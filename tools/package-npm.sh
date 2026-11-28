@@ -69,7 +69,14 @@ mkdir -p "$OUT"
 cp bindings/js/*.mjs bindings/js/*.d.ts bindings/js/*.d.mts "$OUT"/
 cp target/wasm32-unknown-unknown/wasm-release/nucleation.wasm "$OUT/"
 if command -v wasm-opt >/dev/null 2>&1; then
-  wasm-opt -Oz --enable-bulk-memory --enable-sign-ext "$OUT/nucleation.wasm" -o "$OUT/nucleation.wasm"
+  wasm-opt -Oz \
+    --enable-bulk-memory \
+    --enable-sign-ext \
+    --enable-nontrapping-float-to-int \
+    --enable-mutable-globals \
+    --enable-multivalue \
+    --enable-reference-types \
+    "$OUT/nucleation.wasm" -o "$OUT/nucleation.wasm"
 fi
 cp bindings/npm/package.json "$OUT/"
 cp bindings/npm/README.md "$OUT/"
@@ -93,6 +100,27 @@ EOF
 # The generated glue imports ../diplomat.config.mjs (it expects to sit one level below
 # the config); rewrite to package-local.
 sed -i.bak "s#'../diplomat.config.mjs'#'./diplomat.config.mjs'#" "$OUT/diplomat-wasm.mjs" && rm "$OUT/diplomat-wasm.mjs.bak"
+
+# Pre-bundle the 100+ generated Diplomat .mjs files into one minified ESM entry so
+# browser Web Workers fetch 1 file instead of a 100-file HTTP waterfall in dev mode,
+# keeping ./diplomat.config.mjs external so browser/Vite/Vitest shims still apply.
+if command -v bun >/dev/null 2>&1; then
+  bun build "$OUT/index.mjs" \
+    --outfile="$OUT/index.bundle.mjs" \
+    --target=browser \
+    --format=esm \
+    --minify \
+    --external=./diplomat.config.mjs \
+    --external=fs >/dev/null
+  node -e '
+    const fs = require("fs");
+    const p = process.argv[1];
+    const pkg = JSON.parse(fs.readFileSync(p, "utf8"));
+    pkg.main = "index.bundle.mjs";
+    if (pkg.exports && pkg.exports["."]) pkg.exports["."].default = "./index.bundle.mjs";
+    fs.writeFileSync(p, JSON.stringify(pkg, null, 2) + "\n");
+  ' "$OUT/package.json"
+fi
 
 printf '%s' "$STAMP" > "$STAMP_FILE"
 

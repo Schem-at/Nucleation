@@ -14,7 +14,10 @@
  * Works identically in browsers, Bun, and Node with zero ambient I/O.
  */
 
-import * as defaultNuc from "../index.mjs";
+// Note: do NOT statically import `../index.mjs` at top level — that pulls top-level
+// `await WebAssembly.instantiateStreaming(...)` into module Web Workers before
+// `self.onmessage` attaches and causes duplicate WASM instances. Pass `{ nuc }` to
+// `new NucleationScriptSession({ nuc })` from your lazy `await import("nucleation")`.
 
 const BATCH_FLUSH_THRESHOLD = 4096;
 
@@ -199,7 +202,7 @@ function ask(prompt, options = ["Continue"]) {
  */
 export class NucleationScriptSession {
   constructor(options = {}) {
-    this.nuc = options.nuc || defaultNuc;
+    this.nuc = options.nuc || null;
     this.onPreview = options.onPreview || null;
     this.onAsk = options.onAsk || null;
     this.onTrace = options.onTrace || null;
