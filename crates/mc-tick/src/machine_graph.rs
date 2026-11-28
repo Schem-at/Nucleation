@@ -476,7 +476,7 @@ fn adhesion_groups(
                 }
             }
         }
-        members.sort_by_key(|p| (p.x, p.y, p.z));
+        members.sort_unstable_by_key(|p| (p.x, p.y, p.z));
         groups.push(Group { id, cells: members });
     }
     (groups, group_of)
@@ -829,7 +829,7 @@ fn classify_sections(graph: &mut MachineGraph, drive: &[Vec<usize>], occupied: &
         .copied()
         .filter(|p| !engine_cells.contains(p) && !payload.contains(p) && !kicker_cells.contains(p))
         .collect();
-    dead.sort_by_key(|p| (p.x, p.y, p.z));
+    dead.sort_unstable_by_key(|p| (p.x, p.y, p.z));
     graph.dead_weight = dead;
 }
 
@@ -887,7 +887,7 @@ fn engine_cells_of(graph: &MachineGraph, devices: &[usize], occupied: &HashSet<P
         }
     }
     let mut out: Vec<Pos> = cells.into_iter().collect();
-    out.sort_by_key(|p| (p.x, p.y, p.z));
+    out.sort_unstable_by_key(|p| (p.x, p.y, p.z));
     out
 }
 

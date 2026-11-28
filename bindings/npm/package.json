@@ -1,6 +1,6 @@
 {
   "name": "nucleation",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "description": "A high-performance Minecraft schematic parser and utility library",
   "type": "module",
   "main": "index.mjs",

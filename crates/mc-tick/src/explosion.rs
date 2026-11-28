@@ -212,7 +212,7 @@ pub fn destruction_set(
             }
         }
     }
-    cleared.sort_by_key(|p| (p.y, p.z, p.x));
+    cleared.sort_unstable_by_key(|p| (p.y, p.z, p.x));
     cleared
 }
 

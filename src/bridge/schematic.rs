@@ -77,6 +77,35 @@ pub mod ffi {
     #[diplomat::opaque_mut]
     pub struct Schematic(pub(crate) crate::UniversalSchematic);
 
+    /// Owned binary byte buffer returned by zero-Base64 schematic export methods
+    /// (e.g. [`Schematic::to_schematic_bytes`], [`Schematic::to_litematic_bytes`]).
+    /// Query [`Self::len`] and copy straight into a caller-allocated `Uint8Array`
+    /// via [`Self::copy_into`], then release with [`Self::clear`] if desired.
+    #[diplomat::opaque_mut]
+    pub struct SchematicBytes(pub(crate) Vec<u8>);
+
+    impl SchematicBytes {
+        /// Byte length of the encoded payload.
+        pub fn len(&self) -> u32 {
+            self.0.len() as u32
+        }
+
+        /// Copy up to `out.len()` bytes starting at `offset` into `out`.
+        /// Returns the number of bytes written.
+        pub fn copy_into(&self, offset: u32, out: &mut [u8]) -> u32 {
+            let start = (offset as usize).min(self.0.len());
+            let available = &self.0[start..];
+            let n = available.len().min(out.len());
+            out[..n].copy_from_slice(&available[..n]);
+            n as u32
+        }
+
+        /// Release the backing byte buffer immediately instead of waiting for GC.
+        pub fn clear(&mut self) {
+            self.0 = Vec::new();
+        }
+    }
+
     /// Deterministic, lossless pieces returned by
     /// [`Schematic::split_connected_attach_nearby`]. Pieces are ordered by their
     /// largest connected component, largest first.
@@ -341,6 +370,12 @@ pub mod ffi {
             Ok(())
         }
 
+        /// The schematic as raw Litematic bytes (zero Base64 overhead).
+        pub fn to_litematic_bytes(&self) -> Result<Box<SchematicBytes>, NucleationError> {
+            let data = litematic::to_litematic(&self.0).map_err(|_| NucleationError::Serialize)?;
+            Ok(Box::new(SchematicBytes(data)))
+        }
+
         /// Build a schematic from classic `.schematic` data.
         pub fn from_schematic(data: &[u8]) -> Result<Box<Schematic>, NucleationError> {
             crate::formats::schematic::from_schematic(data)
@@ -356,6 +391,13 @@ pub mod ffi {
             Ok(())
         }
 
+        /// The schematic as raw `.schem` bytes (zero Base64 overhead).
+        pub fn to_schematic_bytes(&self) -> Result<Box<SchematicBytes>, NucleationError> {
+            let data = crate::formats::schematic::to_schematic(&self.0)
+                .map_err(|_| NucleationError::Serialize)?;
+            Ok(Box::new(SchematicBytes(data)))
+        }
+
         /// Build a schematic from snapshot (fast binary) data.
         pub fn from_snapshot(data: &[u8]) -> Result<Box<Schematic>, NucleationError> {
             crate::formats::snapshot::from_snapshot(data)
@@ -369,6 +411,13 @@ pub mod ffi {
                 .map_err(|_| NucleationError::Serialize)?;
             let _ = write!(out, "{}", b64(&data));
             Ok(())
+        }
+
+        /// The schematic as raw snapshot (fast binary) bytes (zero Base64 overhead).
+        pub fn to_snapshot_bytes(&self) -> Result<Box<SchematicBytes>, NucleationError> {
+            let data = crate::formats::snapshot::to_snapshot(&self.0)
+                .map_err(|_| NucleationError::Serialize)?;
+            Ok(Box::new(SchematicBytes(data)))
         }
 
         /// Build a schematic from McStructure (Bedrock) data.

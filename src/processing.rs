@@ -1034,7 +1034,7 @@ fn for_each_region_mut(schematic: &mut UniversalSchematic, mut f: impl FnMut(Str
         &mut schematic.default_region,
     );
     let mut names: Vec<String> = schematic.other_regions.keys().cloned().collect();
-    names.sort();
+    names.sort_unstable();
     for name in names {
         if let Some(region) = schematic.other_regions.get_mut(&name) {
             f(format!("regions.{name}"), region);
@@ -1092,7 +1092,7 @@ fn apply_material_profile(
                         target.properties.push((key.clone(), value.clone()));
                     }
                 }
-                target.properties.sort_by(|a, b| a.0.cmp(&b.0));
+                target.properties.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             } else if profile.preserve_unmentioned_properties && target.properties.is_empty() {
                 target.properties = source.properties.clone();
             }
@@ -1260,7 +1260,7 @@ fn enforce_region_density_budgets(
         ) {
             let limit = block_entity_limit.unwrap();
             let mut entries = region.block_entities.drain();
-            entries.sort_by_key(|(position, _)| *position);
+            entries.sort_unstable_by_key(|(position, _)| *position);
             report.count("block_entity.excess_removed", entries.len() - limit);
             entries.truncate(limit);
             region.block_entities.extend(entries);
@@ -1305,7 +1305,7 @@ fn process_blocks(
         return;
     }
     let mut entries = region.block_entities.drain();
-    entries.sort_by_key(|(position, _)| *position);
+    entries.sort_unstable_by_key(|(position, _)| *position);
     for (position, entity) in entries {
         if region
             .get_block(position.0, position.1, position.2)
@@ -1365,7 +1365,7 @@ fn prefilter_removed_block_entities(
     report: &mut TransformReport,
 ) {
     let mut entries = region.block_entities.drain();
-    entries.sort_by_key(|(position, _)| *position);
+    entries.sort_unstable_by_key(|(position, _)| *position);
     let mut kept = Vec::with_capacity(entries.len());
     for (position, entity) in entries {
         let path = format!(
@@ -1432,7 +1432,7 @@ fn trim_block_entities_to(
     let mut remaining = maximum;
     for_each_region_mut(schematic, |_path, region| {
         let mut entries = region.block_entities.drain();
-        entries.sort_by_key(|(position, _)| *position);
+        entries.sort_unstable_by_key(|(position, _)| *position);
         let keep = remaining.min(entries.len());
         let removed = entries.len() - keep;
         entries.truncate(keep);
@@ -1607,7 +1607,7 @@ fn process_block_entities(
     report: &mut TransformReport,
 ) {
     let mut entries = region.block_entities.drain();
-    entries.sort_by_key(|(position, _)| *position);
+    entries.sort_unstable_by_key(|(position, _)| *position);
     let mut kept = Vec::with_capacity(entries.len());
     for (position, mut entity) in entries {
         let path = format!(
@@ -1764,7 +1764,7 @@ fn process_block_map(
     );
     rewrite_block_uuid_fields(map, path, &policy.uuids, uuid_map, report);
     let mut keys: Vec<String> = map.iter().map(|(key, _)| key.clone()).collect();
-    keys.sort();
+    keys.sort_unstable();
     for key in keys {
         let child = format!("{path}.{key}");
         if let Some((code, action, rule)) = nbt_key_action(&key, policy) {
@@ -1859,7 +1859,7 @@ fn process_entity_map(
     check_budget(path, nbt_depth(path), map.len(), policy, budget, report);
     rewrite_entity_uuid_fields(map, path, &policy.uuids, uuid_map, report);
     let mut keys: Vec<String> = map.keys().cloned().collect();
-    keys.sort();
+    keys.sort_unstable();
     for key in keys {
         let child = format!("{path}.{key}");
         if let Some((code, action, rule)) = nbt_key_action(&key, policy) {
@@ -2244,7 +2244,7 @@ fn collect_schematic_uuids(
                 collect_entity_map_uuids(&entity.nbt, &format!("{identity}.nbt"), policy, out);
             }
             let mut block_entities: Vec<_> = region.block_entities.iter().collect();
-            block_entities.sort_by_key(|(position, _)| *position);
+            block_entities.sort_unstable_by_key(|(position, _)| *position);
             for (position, entity) in block_entities {
                 collect_block_map_uuids(
                     &entity.nbt,
@@ -2263,7 +2263,7 @@ fn collect_schematic_uuids(
         out,
     );
     let mut names: Vec<_> = schematic.other_regions.keys().collect();
-    names.sort();
+    names.sort_unstable();
     for name in names {
         collect_region(name, &schematic.other_regions[name], out);
     }
@@ -2296,7 +2296,7 @@ fn collect_block_map_uuids(
 ) {
     collect_block_local_uuids(map, path, policy, out);
     let mut keys: Vec<_> = map.iter().collect();
-    keys.sort_by(|a, b| a.0.cmp(b.0));
+    keys.sort_unstable_by(|a, b| a.0.cmp(b.0));
     for (key, value) in keys {
         collect_block_value_uuids(value, &format!("{path}.{key}"), policy, out);
     }
@@ -2366,7 +2366,7 @@ fn collect_entity_map_uuids(
 ) {
     collect_entity_local_uuids(map, path, policy, out);
     let mut keys: Vec<_> = map.iter().collect();
-    keys.sort_by(|a, b| a.0.cmp(b.0));
+    keys.sort_unstable_by(|a, b| a.0.cmp(b.0));
     for (key, value) in keys {
         collect_entity_value_uuids(value, &format!("{path}.{key}"), policy, out);
     }

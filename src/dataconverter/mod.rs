@@ -23,15 +23,37 @@ pub const CANONICAL_DATA_VERSION: i32 = 5023;
 pub const DATACONVERTER_FORWARD_MAX: i32 = 5016;
 
 pub mod apply;
+#[cfg(feature = "legacy-upgrade")]
 pub mod components;
 pub mod engine;
+#[cfg(feature = "legacy-upgrade")]
 pub mod flattening;
+#[cfg(feature = "legacy-upgrade")]
 pub mod helpers;
 pub mod loss;
 pub mod registry;
 pub mod types;
 pub mod version;
+#[cfg(feature = "legacy-upgrade")]
 mod versions;
+#[cfg(not(feature = "legacy-upgrade"))]
+mod versions {
+    use super::registry::RegistryBuilder;
+
+    pub const BLOCK_STATE_FIELD_NAMES_VERSION: i32 = 5006;
+
+    pub const fn block_state_keys(data_version: i32) -> (&'static str, &'static str) {
+        if data_version >= BLOCK_STATE_FIELD_NAMES_VERSION {
+            ("id", "properties")
+        } else {
+            ("Name", "Properties")
+        }
+    }
+
+    pub(super) const REMOVED_BLOCK_ENTITIES: &[(i32, &str)] = &[];
+
+    pub(super) fn register_all(_reg: &mut RegistryBuilder) {}
+}
 pub mod walker;
 
 pub use apply::{
@@ -47,7 +69,7 @@ pub use registry::{
 pub use version::{encode_versions, get_step, get_version, EncodedVersion};
 pub use versions::{block_state_keys, BLOCK_STATE_FIELD_NAMES_VERSION};
 
-#[cfg(test)]
+#[cfg(all(test, feature = "legacy-upgrade"))]
 mod tests {
     use super::engine::walk_with_breakpoints;
     use super::helpers::invert_pairs;

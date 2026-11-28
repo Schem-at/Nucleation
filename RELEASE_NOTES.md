@@ -1,3 +1,18 @@
+# Nucleation v0.14.0
+
+- **63.9% smaller WASM bundle (`12.66 MiB → 4.57 MiB` raw, `3.30 MiB → 1.75 MiB` gzip, `2.28 MiB → 1.30 MiB` brotli) with 100% feature parity**:
+  - **Compacted embedded tables (`build.rs`, `src/blockpedia/`, `src/dataconverter/flattening/`)**: Replaced giant static Rust tables with build-time deflate-compressed binary tables decoded lazily on first use, cutting the WASM data section from **6.69 MiB → 0.45 MiB (-93.3%)**.
+  - **Minimal codec & build-pipeline tuning**: Upgraded `image` to `0.25` with minimal codecs, switched `zip` to `deflate-flate2`, tuned `wasm-release` + `wasm-opt -Oz` + nightly `-Z build-std` (`panic=immediate-abort`, `-Z location-detail=none`), and cleaned up heavy generic/serde/FFT instantiations.
+  - **Optional feature-split WASM profiles (`NUCLEATION_WASM_SPLIT=1`)**: `tools/package-npm.sh` can emit slim domain-specific WASM modules (`viewer` 3.71 MiB, `sim` 2.91 MiB, `voxelize` 2.91 MiB, `core` 2.43 MiB) alongside the full module, plus a minified single-file `index.bundle.mjs` entry.
+- **Scripting compute primitives, `nucleation/script` veneer & zero-Base64 binary bridge**:
+  - **`Grid2D`, Rust image quantizer, `fill_expr`, and bulk ops**: High-speed 2D block grids, palette-aware image quantization in Rust, sandboxed expression fills, and batched block writes (`prepareBlock` + `setBlocksRaw`).
+  - **Zero-Base64 `SchematicBytes` (`toSchematicBytes`, `toLitematicBytes`, `toSnapshotBytes`)**: Direct Rust→JS `Uint8Array` export without Base64 overhead or intermediate string allocations, regenerated across all six Diplomat bindings (C, C++, JS/WASM, Kotlin/JVM, Python, PHP).
+  - **`nucleation/script` veneer with Copy-on-Write (`shared` handles)**: Confined scripting API (`Build`, `Grid`, `Field`, `Material`, `Palette`, `Sim`) with lazy CoW cloning on shared schematics so read-only consumers pay zero copy cost even on huge builds.
+- **`nucleation flow` CLI subcommand (`nucleation-cli` v0.2.0)**:
+  - Native Rust `nucleation flow inspect <file.flow|file.json|-> [--json]` for zero-dependency inspection of `.flow` PKZIP bundles and JSON flows.
+  - `nucleation flow [run|pack] <file.flow|file.json|-> [-i k=v]... [-o out.schem|-]` executes portable `@flow/runtime` bundles and pipes schematics cleanly into other CLI commands (`nucleation info`, `nucleation mesh`, `nucleation render`).
+- Rust, Python, and npm packages use version 0.14.0. The workspace CLI is version 0.2.0 and can be installed from this tag with `cargo install --locked --git https://github.com/Schem-at/Nucleation --tag v0.14.0 nucleation-cli`.
+
 # Nucleation v0.13.0
 
 - **Complete SDF & procedural field pipeline rework** (breaking clean break from v0.12's split `Sdf` / `Field3` / `FieldProgram` APIs; see the [SDFs, terrain, and fields guide](docs/features/sdf-and-fields.md) for the complete reference and v0.12 → v0.13 migration table):

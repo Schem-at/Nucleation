@@ -608,7 +608,7 @@ impl UniversalSchematic {
     pub fn get_region_names(&self) -> Vec<String> {
         let mut names = vec![self.default_region_name.clone()];
         let mut named: Vec<_> = self.other_regions.keys().cloned().collect();
-        named.sort();
+        named.sort_unstable();
         names.extend(named);
         names
     }
@@ -1596,7 +1596,7 @@ impl UniversalSchematic {
 
     fn sorted_named_regions(source: &UniversalSchematic) -> Vec<&Region> {
         let mut regions: Vec<_> = source.other_regions.iter().collect();
-        regions.sort_by(|(left, _), (right, _)| left.cmp(right));
+        regions.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
         regions.into_iter().map(|(_, region)| region).collect()
     }
 
@@ -4068,7 +4068,7 @@ mod tests {
             excluded: &[BlockState],
         ) {
             let mut named: Vec<_> = source.other_regions.iter().collect();
-            named.sort_by(|a, b| a.0.cmp(b.0));
+            named.sort_unstable_by(|a, b| a.0.cmp(b.0));
             let layers: Vec<&Region> = std::iter::once(&source.default_region)
                 .chain(named.into_iter().map(|(_, r)| r))
                 .collect();
@@ -4978,7 +4978,7 @@ mod tests {
 
         // Verify chunk coordinates are correct (should be at x=0,1,2,3 and y=0, z=0)
         let mut chunk_x_coords: Vec<i32> = chunks2.iter().map(|c| c.chunk_x).collect();
-        chunk_x_coords.sort();
+        chunk_x_coords.sort_unstable();
         assert_eq!(
             chunk_x_coords,
             vec![0, 1, 2, 3],

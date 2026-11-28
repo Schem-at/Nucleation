@@ -268,13 +268,13 @@ pub(crate) fn collapse_swaps(
     // Iterate sources in a deterministic order (HashMap iteration order is
     // randomized per instance, which would otherwise leak into `swaps`).
     let mut sources: Vec<(&Token, &HashMap<Token, usize>)> = confusion.iter().collect();
-    sources.sort_by(|x, y| x.0.cmp(y.0));
+    sources.sort_unstable_by(|x, y| x.0.cmp(y.0));
     for (at, bts) in sources {
         let total: usize = bts.values().sum();
         // Dominant target: highest count; ties broken by lexicographically
         // smallest target token (deterministic).
         let mut targets: Vec<(&Token, usize)> = bts.iter().map(|(t, &c)| (t, c)).collect();
-        targets.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(y.0)));
+        targets.sort_unstable_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(y.0)));
         if let Some(&(bt, cnt)) = targets.first() {
             if cnt * 100 >= total * threshold_pct as usize {
                 swaps.push((at.clone(), bt.clone()));
@@ -282,7 +282,7 @@ pub(crate) fn collapse_swaps(
             }
         }
     }
-    swaps.sort();
+    swaps.sort_unstable();
     let (residual, swapped_cells): (Vec<_>, Vec<_>) =
         changed
             .into_iter()
@@ -466,10 +466,10 @@ fn diff_at_raw(
     );
     // Canonicalize the per-cell vectors so the whole Diff is deterministic
     // (positions are unique per vector → this is a total order).
-    added.sort_by(|x, y| x.0.cmp(&y.0));
-    removed.sort_by(|x, y| x.0.cmp(&y.0));
-    changed.sort_by(|x, y| x.0.cmp(&y.0));
-    swapped.sort_by(|x, y| x.0.cmp(&y.0));
+    added.sort_unstable_by(|x, y| x.0.cmp(&y.0));
+    removed.sort_unstable_by(|x, y| x.0.cmp(&y.0));
+    changed.sort_unstable_by(|x, y| x.0.cmp(&y.0));
+    swapped.sort_unstable_by(|x, y| x.0.cmp(&y.0));
     let max_cells = a_cells.len().max(b_cells.len()).max(1);
     let distance = spec.costs.add as u64 * added.len() as u64
         + spec.costs.delete as u64 * removed.len() as u64
@@ -640,7 +640,7 @@ impl Diff {
         let mut regs = crate::diff::regions::regions(self);
         let region_total = regs.len();
         // Largest first; deterministic tie-break by bounding box corner.
-        regs.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.min.cmp(&b.min)));
+        regs.sort_unstable_by(|a, b| b.count.cmp(&a.count).then_with(|| a.min.cmp(&b.min)));
         let regions_truncated = region_total > Self::SUMMARY_REGION_CAP;
         regs.truncate(Self::SUMMARY_REGION_CAP);
         let region_json: Vec<serde_json::Value> = regs

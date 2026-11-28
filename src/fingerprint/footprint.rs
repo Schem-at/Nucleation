@@ -5,11 +5,10 @@
 //! kept and L2-normalized into a fixed-length feature vector. Builds larger than
 //! `N` on any axis are cropped (documented limit).
 
-use rustfft::{num_complex::Complex, FftPlanner};
-
 use crate::fingerprint::voxel::occupancy_grid;
 use crate::fingerprint::FingerprintSpec;
 use crate::universal_schematic::UniversalSchematic;
+use crate::utils::fft::{fft_3d, Complex32};
 
 const N: usize = 32; // canonical padded cube edge
 const LOW: usize = 8; // low-frequency block edge kept per axis (8^3 = 512 dims)
@@ -39,7 +38,7 @@ fn resample_range(t: usize, td: usize, d: usize) -> (usize, usize) {
 pub fn footprint(schem: &UniversalSchematic, spec: &FingerprintSpec) -> Footprint {
     let grid = occupancy_grid(schem, spec);
     let [dx, dy, dz] = grid.dims;
-    let mut cube = vec![Complex::<f32>::new(0.0, 0.0); N * N * N];
+    let mut cube = vec![Complex32::new(0.0, 0.0); N * N * N];
 
     // Uniformly scale the build to fit the longest axis into N (box-filter
     // resample — averages, so no voxels are dropped even for builds > N). One
@@ -67,13 +66,13 @@ pub fn footprint(schem: &UniversalSchematic, spec: &FingerprintSpec) -> Footprin
                             }
                         }
                     }
-                    cube[ti + N * (tj + N * tk)] = Complex::new(sum / cnt as f32, 0.0);
+                    cube[ti + N * (tj + N * tk)] = Complex32::new(sum / cnt as f32, 0.0);
                 }
             }
         }
     }
 
-    fft3d(&mut cube);
+    fft_3d(&mut cube, [N, N, N], false);
     let mut feat = Vec::with_capacity(LOW * LOW * LOW);
     for k in 0..LOW {
         for j in 0..LOW {
@@ -94,48 +93,6 @@ pub fn footprint(schem: &UniversalSchematic, spec: &FingerprintSpec) -> Footprin
         }
     }
     Footprint(feat)
-}
-
-fn fft3d(cube: &mut [Complex<f32>]) {
-    let mut planner = FftPlanner::<f32>::new();
-    let fft = planner.plan_fft_forward(N);
-    let mut line = vec![Complex::new(0.0, 0.0); N];
-    // X
-    for k in 0..N {
-        for j in 0..N {
-            for i in 0..N {
-                line[i] = cube[i + N * (j + N * k)];
-            }
-            fft.process(&mut line);
-            for i in 0..N {
-                cube[i + N * (j + N * k)] = line[i];
-            }
-        }
-    }
-    // Y
-    for k in 0..N {
-        for i in 0..N {
-            for j in 0..N {
-                line[j] = cube[i + N * (j + N * k)];
-            }
-            fft.process(&mut line);
-            for j in 0..N {
-                cube[i + N * (j + N * k)] = line[j];
-            }
-        }
-    }
-    // Z
-    for j in 0..N {
-        for i in 0..N {
-            for k in 0..N {
-                line[k] = cube[i + N * (j + N * k)];
-            }
-            fft.process(&mut line);
-            for k in 0..N {
-                cube[i + N * (j + N * k)] = line[k];
-            }
-        }
-    }
 }
 
 #[cfg(test)]

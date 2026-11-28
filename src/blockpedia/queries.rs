@@ -96,7 +96,7 @@ pub fn get_property_values(property: &str) -> Option<Vec<String>> {
 
     if found_property {
         let mut sorted_values: Vec<String> = all_values.into_iter().collect();
-        sorted_values.sort();
+        sorted_values.sort_unstable();
         Some(sorted_values)
     } else {
         None
@@ -166,7 +166,7 @@ pub fn get_block_families() -> HashMap<String, Vec<String>> {
 
     // Sort each family's blocks
     for blocks in families.values_mut() {
-        blocks.sort();
+        blocks.sort_unstable();
     }
 
     families
@@ -281,7 +281,7 @@ pub fn get_enhanced_block_families() -> HashMap<String, Vec<String>> {
 
     // Sort each family's blocks
     for blocks in families.values_mut() {
-        blocks.sort();
+        blocks.sort_unstable();
     }
 
     families

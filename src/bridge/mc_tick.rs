@@ -822,7 +822,7 @@ fn block_entity_audit(schematic: &crate::UniversalSchematic) -> String {
     let mut rows: Vec<(String, u32)> = missing.into_iter().collect();
     // Descending count, then name — a stable order so two runs of the same
     // file produce byte-identical JSON.
-    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    rows.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let total: u32 = rows.iter().map(|(_, n)| *n).sum();
 
     let mut json = String::from("{\"present\":");
@@ -1168,7 +1168,7 @@ pub(crate) fn canonicalize_state_descriptor(raw: &str) -> String {
     if pairs.is_empty() {
         return name;
     }
-    pairs.sort_by_key(|p| p.split('=').next().unwrap_or(*p));
+    pairs.sort_unstable_by_key(|p| p.split('=').next().unwrap_or(*p));
     format!("{name}[{}]", pairs.join(","))
 }
 
@@ -4008,7 +4008,7 @@ mod tests {
                 pos[1]
             })
             .collect();
-        seats.sort_by(f64::total_cmp);
+        seats.sort_unstable_by(f64::total_cmp);
         assert_eq!(seats, vec![2.1875, 2.25], "the exact y the save records");
 
         // And each sits 0.1875 above the cart it is on, horizontally identical.

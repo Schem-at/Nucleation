@@ -26,10 +26,13 @@ internal interface SchematicLib: Library {
     fun Schematic_from_data_bounded(data: Slice, limitsJson: Slice): ResultPointerInt
     fun Schematic_from_litematic(data: Slice): ResultPointerInt
     fun Schematic_to_litematic_b64(handle: Pointer, write: Pointer): ResultUnitInt
+    fun Schematic_to_litematic_bytes(handle: Pointer): ResultPointerInt
     fun Schematic_from_schematic(data: Slice): ResultPointerInt
     fun Schematic_to_schematic_b64(handle: Pointer, write: Pointer): ResultUnitInt
+    fun Schematic_to_schematic_bytes(handle: Pointer): ResultPointerInt
     fun Schematic_from_snapshot(data: Slice): ResultPointerInt
     fun Schematic_to_snapshot_b64(handle: Pointer, write: Pointer): ResultUnitInt
+    fun Schematic_to_snapshot_bytes(handle: Pointer): ResultPointerInt
     fun Schematic_from_mcstructure(data: Slice): ResultPointerInt
     fun Schematic_to_mcstructure_b64(handle: Pointer, write: Pointer): ResultUnitInt
     fun Schematic_from_mca(data: Slice): ResultPointerInt
@@ -771,6 +774,22 @@ class Schematic internal constructor (
         }
     }
 
+    /** The schematic as raw Litematic bytes (zero Base64 overhead).
+    */
+    fun toLitematicBytes(): Result<SchematicBytes> {
+
+        val returnVal = lib.Schematic_to_litematic_bytes(handle);
+        val nativeOkVal = returnVal.getNativeOk();
+        if (nativeOkVal != null) {
+            val selfEdges: List<Any> = listOf()
+            val handle = nativeOkVal
+            val returnOpaque = SchematicBytes(handle, selfEdges, true)
+            return returnOpaque.ok()
+        } else {
+            return NucleationErrorError(NucleationError.fromNative(returnVal.getNativeErr()!!)).err()
+        }
+    }
+
     /** The schematic as classic `.schematic` bytes, base64-encoded.
     */
     fun toSchematicB64(): Result<String> {
@@ -786,6 +805,22 @@ class Schematic internal constructor (
         }
     }
 
+    /** The schematic as raw `.schem` bytes (zero Base64 overhead).
+    */
+    fun toSchematicBytes(): Result<SchematicBytes> {
+
+        val returnVal = lib.Schematic_to_schematic_bytes(handle);
+        val nativeOkVal = returnVal.getNativeOk();
+        if (nativeOkVal != null) {
+            val selfEdges: List<Any> = listOf()
+            val handle = nativeOkVal
+            val returnOpaque = SchematicBytes(handle, selfEdges, true)
+            return returnOpaque.ok()
+        } else {
+            return NucleationErrorError(NucleationError.fromNative(returnVal.getNativeErr()!!)).err()
+        }
+    }
+
     /** The schematic as snapshot (fast binary) bytes, base64-encoded.
     */
     fun toSnapshotB64(): Result<String> {
@@ -796,6 +831,22 @@ class Schematic internal constructor (
 
             val returnString = DW.writeToString(write)
             return returnString.ok()
+        } else {
+            return NucleationErrorError(NucleationError.fromNative(returnVal.getNativeErr()!!)).err()
+        }
+    }
+
+    /** The schematic as raw snapshot (fast binary) bytes (zero Base64 overhead).
+    */
+    fun toSnapshotBytes(): Result<SchematicBytes> {
+
+        val returnVal = lib.Schematic_to_snapshot_bytes(handle);
+        val nativeOkVal = returnVal.getNativeOk();
+        if (nativeOkVal != null) {
+            val selfEdges: List<Any> = listOf()
+            val handle = nativeOkVal
+            val returnOpaque = SchematicBytes(handle, selfEdges, true)
+            return returnOpaque.ok()
         } else {
             return NucleationErrorError(NucleationError.fromNative(returnVal.getNativeErr()!!)).err()
         }

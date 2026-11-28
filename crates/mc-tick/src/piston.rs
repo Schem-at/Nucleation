@@ -1555,7 +1555,7 @@ mod tests {
             .iter()
             .map(|m| (m.pos, m.state, m.resolve_on))
             .collect();
-        resolved.sort_by_key(|(p, _, _)| (p.x, p.y, p.z));
+        resolved.sort_unstable_by_key(|(p, _, _)| (p.x, p.y, p.z));
         assert!(
             resolved.iter().all(|(_, _, on)| *on == PISTON_MOVE_TICKS),
             "all writes land {PISTON_MOVE_TICKS} ticks later: {resolved:?}"

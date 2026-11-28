@@ -141,6 +141,7 @@ def main() -> None:
     # elements back into the caller's TypedArray before the arena frees `outBuf`.
     copy_patches = [
         (ROOT / "MeshBytes.mjs", "u8", "Uint8Array"),
+        (ROOT / "SchematicBytes.mjs", "u8", "Uint8Array"),
         (ROOT / "RawMeshExport.mjs", "f32", "Float32Array"),
         (ROOT / "RawMeshExport.mjs", "u32", "Uint32Array"),
         (ROOT / "RawMeshExport.mjs", "u8", "Uint8Array"),

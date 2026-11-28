@@ -2606,7 +2606,7 @@ fn normalize_command_state(token: &str) -> String {
     if props.is_empty() {
         return name;
     }
-    props.sort();
+    props.sort_unstable();
     let joined: Vec<String> = props.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
     format!("{name}[{}]", joined.join(","))
 }

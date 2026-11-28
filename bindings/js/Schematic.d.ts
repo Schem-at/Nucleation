@@ -3,6 +3,7 @@ import type { BlockPos } from "./BlockPos.mjs"
 import type { BlockState } from "./BlockState.mjs"
 import type { Dimensions } from "./Dimensions.mjs"
 import type { NucleationError } from "./NucleationError.mjs"
+import type { SchematicBytes } from "./SchematicBytes.mjs"
 import type { SchematicSplitResult } from "./SchematicSplitResult.mjs"
 import type { pointer, codepoint } from "./diplomat-runtime.d.ts";
 
@@ -111,6 +112,11 @@ export class Schematic {
     toLitematicB64(): string;
 
     /**
+     * The schematic as raw Litematic bytes (zero Base64 overhead).
+     */
+    toLitematicBytes(): SchematicBytes;
+
+    /**
      * Build a schematic from classic `.schematic` data.
      */
     static fromSchematic(data: Array<number>): Schematic;
@@ -121,6 +127,11 @@ export class Schematic {
     toSchematicB64(): string;
 
     /**
+     * The schematic as raw `.schem` bytes (zero Base64 overhead).
+     */
+    toSchematicBytes(): SchematicBytes;
+
+    /**
      * Build a schematic from snapshot (fast binary) data.
      */
     static fromSnapshot(data: Array<number>): Schematic;
@@ -129,6 +140,11 @@ export class Schematic {
      * The schematic as snapshot (fast binary) bytes, base64-encoded.
      */
     toSnapshotB64(): string;
+
+    /**
+     * The schematic as raw snapshot (fast binary) bytes (zero Base64 overhead).
+     */
+    toSnapshotBytes(): SchematicBytes;
 
     /**
      * Build a schematic from McStructure (Bedrock) data.

@@ -214,7 +214,7 @@ impl BlockQuery {
 
     /// Sort blocks by name
     pub fn sort_by_name(mut self) -> Self {
-        self.blocks.sort_by(|a, b| a.id().cmp(b.id()));
+        self.blocks.sort_unstable_by(|a, b| a.id().cmp(b.id()));
         self
     }
 

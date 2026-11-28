@@ -145,7 +145,7 @@ pub(crate) fn full_top_face(boxes: &[([f64; 3], [f64; 3])]) -> bool {
     for (lo, hi) in &faces {
         edges.extend([lo[0], hi[0]]);
     }
-    edges.sort_by(f64::total_cmp);
+    edges.sort_unstable_by(f64::total_cmp);
     edges.dedup();
     for strip in edges.windows(2) {
         let mut intervals: Vec<_> = faces
@@ -153,7 +153,7 @@ pub(crate) fn full_top_face(boxes: &[([f64; 3], [f64; 3])]) -> bool {
             .filter(|(lo, hi)| lo[0] <= strip[0] && hi[0] >= strip[1])
             .map(|(lo, hi)| (lo[1], hi[1]))
             .collect();
-        intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+        intervals.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         let mut end: f64 = 0.0;
         for (lo, hi) in intervals {
             if lo > end {

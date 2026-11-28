@@ -44,6 +44,7 @@ pub fn voxelize_textured(
     palette: &BlockPalette,
     schematic_name: &str,
 ) -> UniversalSchematic {
+    #[cfg(not(target_arch = "wasm32"))]
     use rayon::prelude::*;
     use std::collections::HashMap;
 
@@ -74,11 +75,14 @@ pub fn voxelize_textured(
             | (u32::from(sample.is_some_and(|s| s.translucent)) << 24)
             | (u32::from(sample.is_some_and(|s| !s.visible)) << 25)
     };
+    #[cfg(not(target_arch = "wasm32"))]
     let colors: Vec<u32> = if use_parallel() {
         points.par_iter().map(sample).collect()
     } else {
         points.iter().map(sample).collect()
     };
+    #[cfg(target_arch = "wasm32")]
+    let colors: Vec<u32> = points.iter().map(sample).collect();
 
     // Memoise the palette search on the exact 24 bit colour. A texture has
     // far fewer distinct colours than the model has voxels, so this turns a
@@ -131,11 +135,14 @@ pub fn voxelize_textured(
             .find_closest_index(&target)
             .map(|i| indices[material][i])
     };
+    #[cfg(not(target_arch = "wasm32"))]
     let matched: Vec<Option<usize>> = if use_parallel() {
         distinct.par_iter().map(match_color).collect()
     } else {
         distinct.iter().map(match_color).collect()
     };
+    #[cfg(target_arch = "wasm32")]
+    let matched: Vec<Option<usize>> = distinct.iter().map(match_color).collect();
 
     // Resolve each distinct palette index to a BlockState once.
     let mut states: HashMap<usize, BlockState> = HashMap::new();
@@ -159,7 +166,7 @@ pub fn voxelize_textured(
 /// thread pool worth the name), and [`VOXELIZE_FORCE_SEQUENTIAL`] forces the
 /// sequential path anywhere, which is how the two are tested against each
 /// other.
+#[cfg(not(target_arch = "wasm32"))]
 fn use_parallel() -> bool {
-    cfg!(not(target_arch = "wasm32"))
-        && !VOXELIZE_FORCE_SEQUENTIAL.load(std::sync::atomic::Ordering::Relaxed)
+    !VOXELIZE_FORCE_SEQUENTIAL.load(std::sync::atomic::Ordering::Relaxed)
 }

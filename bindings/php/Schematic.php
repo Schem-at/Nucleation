@@ -268,6 +268,14 @@ final class Schematic {
         return Lib::readAndFreeWrite($write);
     }
 
+    public function toLitematicBytes() {
+        $result = Lib::ffi()->Schematic_to_litematic_bytes($this->ptr);
+        if (!$result->is_ok) {
+            throw new DiplomatError('NucleationError', $result->err, NucleationError::name($result->err));
+        }
+        return new SchematicBytes($result->ok, true);
+    }
+
     public static function fromSchematic(array $data) {
         $__n0 = count($data);
         $__view0 = Lib::ffi()->new('DiplomatU8View');
@@ -295,6 +303,14 @@ final class Schematic {
         return Lib::readAndFreeWrite($write);
     }
 
+    public function toSchematicBytes() {
+        $result = Lib::ffi()->Schematic_to_schematic_bytes($this->ptr);
+        if (!$result->is_ok) {
+            throw new DiplomatError('NucleationError', $result->err, NucleationError::name($result->err));
+        }
+        return new SchematicBytes($result->ok, true);
+    }
+
     public static function fromSnapshot(array $data) {
         $__n0 = count($data);
         $__view0 = Lib::ffi()->new('DiplomatU8View');
@@ -320,6 +336,14 @@ final class Schematic {
             throw new DiplomatError('NucleationError', $result->err, NucleationError::name($result->err));
         }
         return Lib::readAndFreeWrite($write);
+    }
+
+    public function toSnapshotBytes() {
+        $result = Lib::ffi()->Schematic_to_snapshot_bytes($this->ptr);
+        if (!$result->is_ok) {
+            throw new DiplomatError('NucleationError', $result->err, NucleationError::name($result->err));
+        }
+        return new SchematicBytes($result->ok, true);
     }
 
     public static function fromMcstructure(array $data) {

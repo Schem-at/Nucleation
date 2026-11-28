@@ -380,7 +380,7 @@ impl BlockState {
         for (key, value) in &complete_properties {
             props.push(format!("{}={}", key, value));
         }
-        props.sort(); // Normalize property order
+        props.sort_unstable(); // Normalize property order
         let java_blockstate = if props.is_empty() {
             format!("{}[]", self.block_id)
         } else {
@@ -403,7 +403,7 @@ impl BlockState {
         for (k, v) in default_props {
             def_props_vec.push(format!("{}={}", k, v));
         }
-        def_props_vec.sort();
+        def_props_vec.sort_unstable();
         let default_state_str = format!("{}[{}]", self.block_id, def_props_vec.join(","));
 
         if let Some(bedrock_default) =
@@ -462,7 +462,7 @@ impl BlockState {
         for (key, value) in &properties {
             props.push(format!("{}={}", key, value));
         }
-        props.sort(); // Normalize property order
+        props.sort_unstable(); // Normalize property order
         let bedrock_blockstate = if props.is_empty() {
             format!("{}[]", bedrock_id)
         } else {
@@ -565,7 +565,7 @@ impl std::fmt::Display for BlockState {
             for (key, value) in &self.properties {
                 props.push(format!("{}={}", key, value));
             }
-            props.sort();
+            props.sort_unstable();
             write!(f, "{}[{}]", self.block_id, props.join(","))
         }
     }
@@ -574,8 +574,9 @@ impl std::fmt::Display for BlockState {
 // Bedrock mapping module
 pub mod bedrock_mapping;
 
-// Include the generated block table
-include!(concat!(env!("OUT_DIR"), "/block_table.rs"));
+// Compact lazy block & tag table loader (replaces generated PHF block_table.rs)
+mod table_loader;
+pub use table_loader::{BlockMap, BlockTagMap, BLOCKS, BLOCK_TAGS};
 
 // Query utilities module
 pub mod queries;
@@ -649,7 +650,7 @@ pub fn variants_of(base_id: &str) -> Vec<&'static BlockFacts> {
     let mut variants: Vec<&'static BlockFacts> = all_blocks()
         .filter(|b| b.base_block == Some(key.as_str()))
         .collect();
-    variants.sort_by_key(|b| b.id);
+    variants.sort_unstable_by_key(|b| b.id);
     variants
 }
 

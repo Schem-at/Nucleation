@@ -15,6 +15,8 @@ namespace capi { struct BlockState; }
 class BlockState;
 namespace capi { struct Schematic; }
 class Schematic;
+namespace capi { struct SchematicBytes; }
+class SchematicBytes;
 namespace capi { struct SchematicSplitResult; }
 class SchematicSplitResult;
 struct BlockPos;
@@ -172,6 +174,11 @@ public:
   inline nucleation::diplomat::result<std::monostate, nucleation::NucleationError> to_litematic_b64_write(W& writeable_output) const;
 
   /**
+   * The schematic as raw Litematic bytes (zero Base64 overhead).
+   */
+  inline nucleation::diplomat::result<std::unique_ptr<nucleation::SchematicBytes>, nucleation::NucleationError> to_litematic_bytes() const;
+
+  /**
    * Build a schematic from classic `.schematic` data.
    */
   inline static nucleation::diplomat::result<std::unique_ptr<nucleation::Schematic>, nucleation::NucleationError> from_schematic(nucleation::diplomat::span<const uint8_t> data);
@@ -184,6 +191,11 @@ public:
   inline nucleation::diplomat::result<std::monostate, nucleation::NucleationError> to_schematic_b64_write(W& writeable_output) const;
 
   /**
+   * The schematic as raw `.schem` bytes (zero Base64 overhead).
+   */
+  inline nucleation::diplomat::result<std::unique_ptr<nucleation::SchematicBytes>, nucleation::NucleationError> to_schematic_bytes() const;
+
+  /**
    * Build a schematic from snapshot (fast binary) data.
    */
   inline static nucleation::diplomat::result<std::unique_ptr<nucleation::Schematic>, nucleation::NucleationError> from_snapshot(nucleation::diplomat::span<const uint8_t> data);
@@ -194,6 +206,11 @@ public:
   inline nucleation::diplomat::result<std::string, nucleation::NucleationError> to_snapshot_b64() const;
   template<typename W>
   inline nucleation::diplomat::result<std::monostate, nucleation::NucleationError> to_snapshot_b64_write(W& writeable_output) const;
+
+  /**
+   * The schematic as raw snapshot (fast binary) bytes (zero Base64 overhead).
+   */
+  inline nucleation::diplomat::result<std::unique_ptr<nucleation::SchematicBytes>, nucleation::NucleationError> to_snapshot_bytes() const;
 
   /**
    * Build a schematic from McStructure (Bedrock) data.

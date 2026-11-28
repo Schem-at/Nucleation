@@ -4,6 +4,7 @@
 
 use super::model::{MeshModel, MeshTriangle};
 use crate::building::Shape;
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 use std::cell::RefCell;
 use std::sync::{Arc, OnceLock};
@@ -644,48 +645,48 @@ impl MeshShape {
         // Seed pass. Same shape as the shell rasterization above: a
         // per-triangle bounding box walk, collected in triangle order so the
         // reduction below is deterministic.
-        let claims: Vec<Vec<(usize, f32, u32)>> = d
-            .triangles
-            .par_iter()
-            .enumerate()
-            .map(|(ti, t)| {
-                let mut out = Vec::new();
-                let mut tmin = [f32::INFINITY; 3];
-                let mut tmax = [f32::NEG_INFINITY; 3];
-                for pt in &t.positions {
-                    for a in 0..3 {
-                        tmin[a] = tmin[a].min(pt[a]);
-                        tmax[a] = tmax[a].max(pt[a]);
-                    }
+        let claim_tri = |(ti, t): (usize, &MeshTriangle)| -> Vec<(usize, f32, u32)> {
+            let mut out = Vec::new();
+            let mut tmin = [f32::INFINITY; 3];
+            let mut tmax = [f32::NEG_INFINITY; 3];
+            for pt in &t.positions {
+                for a in 0..3 {
+                    tmin[a] = tmin[a].min(pt[a]);
+                    tmax[a] = tmax[a].max(pt[a]);
                 }
-                let lo = [
-                    ((tmin[0] - SEED_RADIUS).floor() as i32).max(x0),
-                    ((tmin[1] - SEED_RADIUS).floor() as i32).max(y0),
-                    ((tmin[2] - SEED_RADIUS).floor() as i32).max(z0),
-                ];
-                let hi = [
-                    ((tmax[0] + SEED_RADIUS).ceil() as i32).min(x1),
-                    ((tmax[1] + SEED_RADIUS).ceil() as i32).min(y1),
-                    ((tmax[2] + SEED_RADIUS).ceil() as i32).min(z1),
-                ];
-                for x in lo[0]..=hi[0] {
-                    for y in lo[1]..=hi[1] {
-                        for z in lo[2]..=hi[2] {
-                            let c = [x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5];
-                            let q = closest_point_on_triangle(c, &t.positions);
-                            let dist = distance(c, q);
-                            if dist <= SEED_RADIUS {
-                                let idx = (((x - x0) as usize) * dims.1 + (y - y0) as usize)
-                                    * dims.2
-                                    + (z - z0) as usize;
-                                out.push((idx, dist, ti as u32));
-                            }
+            }
+            let lo = [
+                ((tmin[0] - SEED_RADIUS).floor() as i32).max(x0),
+                ((tmin[1] - SEED_RADIUS).floor() as i32).max(y0),
+                ((tmin[2] - SEED_RADIUS).floor() as i32).max(z0),
+            ];
+            let hi = [
+                ((tmax[0] + SEED_RADIUS).ceil() as i32).min(x1),
+                ((tmax[1] + SEED_RADIUS).ceil() as i32).min(y1),
+                ((tmax[2] + SEED_RADIUS).ceil() as i32).min(z1),
+            ];
+            for x in lo[0]..=hi[0] {
+                for y in lo[1]..=hi[1] {
+                    for z in lo[2]..=hi[2] {
+                        let c = [x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5];
+                        let q = closest_point_on_triangle(c, &t.positions);
+                        let dist = distance(c, q);
+                        if dist <= SEED_RADIUS {
+                            let idx = (((x - x0) as usize) * dims.1 + (y - y0) as usize) * dims.2
+                                + (z - z0) as usize;
+                            out.push((idx, dist, ti as u32));
                         }
                     }
                 }
-                out
-            })
-            .collect();
+            }
+            out
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let claims: Vec<Vec<(usize, f32, u32)>> =
+            d.triangles.par_iter().enumerate().map(claim_tri).collect();
+        #[cfg(target_arch = "wasm32")]
+        let claims: Vec<Vec<(usize, f32, u32)>> =
+            d.triangles.iter().enumerate().map(claim_tri).collect();
 
         let mut best = vec![f32::INFINITY; total];
         for list in &claims {
@@ -800,13 +801,14 @@ impl MeshShape {
             })
             .map(|(idx, _)| idx)
             .collect();
-        let resolved: Vec<u32> = ties
-            .par_iter()
-            .map(|&idx| {
-                self.nearest_triangle(centre(idx))
-                    .map_or(NO_TRI, |(ti, _, _)| ti as u32)
-            })
-            .collect();
+        let resolve_tie = |&idx: &usize| -> u32 {
+            self.nearest_triangle(centre(idx))
+                .map_or(NO_TRI, |(ti, _, _)| ti as u32)
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let resolved: Vec<u32> = ties.par_iter().map(resolve_tie).collect();
+        #[cfg(target_arch = "wasm32")]
+        let resolved: Vec<u32> = ties.iter().map(resolve_tie).collect();
         for (&idx, &id) in ties.iter().zip(resolved.iter()) {
             if id != NO_TRI {
                 tri[idx] = id;
@@ -853,38 +855,41 @@ impl MeshShape {
                 let len1 = [dims.0, dims.1, dims.2][p1];
                 let len2 = [dims.0, dims.1, dims.2][p2];
 
-                let columns: Vec<(usize, usize, Vec<f32>)> = (0..len1 * len2)
-                    .into_par_iter()
-                    .map(|ci| {
-                        let (i1, i2) = (ci / len2, ci % len2);
-                        let mut o = [0f32; 3];
-                        o[axis] = d.aabb_min[axis] - 1.0;
-                        o[p1] = (lo1 + i1 as i32) as f32 + 0.5 + JITTER;
-                        o[p2] = (lo2 + i2 as i32) as f32 + 0.5 - 1.31 * JITTER;
+                let sweep_col = |ci: usize| -> (usize, usize, Vec<f32>) {
+                    let (i1, i2) = (ci / len2, ci % len2);
+                    let mut o = [0f32; 3];
+                    o[axis] = d.aabb_min[axis] - 1.0;
+                    o[p1] = (lo1 + i1 as i32) as f32 + 0.5 + JITTER;
+                    o[p2] = (lo2 + i2 as i32) as f32 + 0.5 - 1.31 * JITTER;
 
-                        let start = d.grid.cell_of(o);
-                        let mut candidates: Vec<u32> = Vec::new();
-                        let mut c = start;
-                        for a in 0..d.grid.dims[axis] {
-                            c[axis] = a;
-                            candidates.extend_from_slice(d.grid.bucket(c));
-                        }
-                        candidates.sort_unstable();
-                        candidates.dedup();
+                    let start = d.grid.cell_of(o);
+                    let mut candidates: Vec<u32> = Vec::new();
+                    let mut c = start;
+                    for a in 0..d.grid.dims[axis] {
+                        c[axis] = a;
+                        candidates.extend_from_slice(d.grid.bucket(c));
+                    }
+                    candidates.sort_unstable();
+                    candidates.dedup();
 
-                        let mut dir = [0f32; 3];
-                        dir[axis] = 1.0;
-                        let mut ts: Vec<f32> = candidates
-                            .iter()
-                            .filter_map(|&t| {
-                                ray_triangle_t(o, dir, &d.triangles[t as usize].positions)
-                                    .filter(|&t| t > 1e-6)
-                            })
-                            .collect();
-                        ts.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
-                        (i1, i2, ts)
-                    })
-                    .collect();
+                    let mut dir = [0f32; 3];
+                    dir[axis] = 1.0;
+                    let mut ts: Vec<f32> = candidates
+                        .iter()
+                        .filter_map(|&t| {
+                            ray_triangle_t(o, dir, &d.triangles[t as usize].positions)
+                                .filter(|&t| t > 1e-6)
+                        })
+                        .collect();
+                    ts.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
+                    (i1, i2, ts)
+                };
+                #[cfg(not(target_arch = "wasm32"))]
+                let columns: Vec<(usize, usize, Vec<f32>)> =
+                    (0..len1 * len2).into_par_iter().map(sweep_col).collect();
+                #[cfg(target_arch = "wasm32")]
+                let columns: Vec<(usize, usize, Vec<f32>)> =
+                    (0..len1 * len2).map(sweep_col).collect();
 
                 for (i1, i2, ts) in columns {
                     let origin_axis = d.aabb_min[axis] - 1.0;
@@ -916,46 +921,46 @@ impl MeshShape {
         // Shell: rasterize each triangle's neighborhood.
         if self.shell > 0.0 {
             let shell = self.shell;
-            let extra: Vec<Vec<usize>> = d
-                .triangles
-                .par_iter()
-                .map(|tri| {
-                    let mut out = Vec::new();
-                    let mut tmin = [f32::INFINITY; 3];
-                    let mut tmax = [f32::NEG_INFINITY; 3];
-                    for pt in &tri.positions {
-                        for a in 0..3 {
-                            tmin[a] = tmin[a].min(pt[a]);
-                            tmax[a] = tmax[a].max(pt[a]);
-                        }
+            let shell_tri = |tri: &MeshTriangle| -> Vec<usize> {
+                let mut out = Vec::new();
+                let mut tmin = [f32::INFINITY; 3];
+                let mut tmax = [f32::NEG_INFINITY; 3];
+                for pt in &tri.positions {
+                    for a in 0..3 {
+                        tmin[a] = tmin[a].min(pt[a]);
+                        tmax[a] = tmax[a].max(pt[a]);
                     }
-                    let lo = [
-                        ((tmin[0] - shell).floor() as i32).max(x0),
-                        ((tmin[1] - shell).floor() as i32).max(y0),
-                        ((tmin[2] - shell).floor() as i32).max(z0),
-                    ];
-                    let hi = [
-                        ((tmax[0] + shell).ceil() as i32).min(x1),
-                        ((tmax[1] + shell).ceil() as i32).min(y1),
-                        ((tmax[2] + shell).ceil() as i32).min(z1),
-                    ];
-                    for x in lo[0]..=hi[0] {
-                        for y in lo[1]..=hi[1] {
-                            for z in lo[2]..=hi[2] {
-                                let c = [x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5];
-                                let q = closest_point_on_triangle(c, &tri.positions);
-                                if distance(c, q) <= shell {
-                                    let idx = (((x - x0) as usize) * dims.1 + (y - y0) as usize)
-                                        * dims.2
-                                        + (z - z0) as usize;
-                                    out.push(idx);
-                                }
+                }
+                let lo = [
+                    ((tmin[0] - shell).floor() as i32).max(x0),
+                    ((tmin[1] - shell).floor() as i32).max(y0),
+                    ((tmin[2] - shell).floor() as i32).max(z0),
+                ];
+                let hi = [
+                    ((tmax[0] + shell).ceil() as i32).min(x1),
+                    ((tmax[1] + shell).ceil() as i32).min(y1),
+                    ((tmax[2] + shell).ceil() as i32).min(z1),
+                ];
+                for x in lo[0]..=hi[0] {
+                    for y in lo[1]..=hi[1] {
+                        for z in lo[2]..=hi[2] {
+                            let c = [x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5];
+                            let q = closest_point_on_triangle(c, &tri.positions);
+                            if distance(c, q) <= shell {
+                                let idx = (((x - x0) as usize) * dims.1 + (y - y0) as usize)
+                                    * dims.2
+                                    + (z - z0) as usize;
+                                out.push(idx);
                             }
                         }
                     }
-                    out
-                })
-                .collect();
+                }
+                out
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            let extra: Vec<Vec<usize>> = d.triangles.par_iter().map(shell_tri).collect();
+            #[cfg(target_arch = "wasm32")]
+            let extra: Vec<Vec<usize>> = d.triangles.iter().map(shell_tri).collect();
             for list in extra {
                 for i in list {
                     SolidMask::set_linear(&mut bits, i);

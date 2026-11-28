@@ -12,13 +12,134 @@
 //! `versions/v1451.rs`.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
+use crate::blockpedia::bedrock_mapping::{inflate_raw, BinReader};
 use crate::nbt::NbtMap;
 
 use super::types::{MapExt, ValueExt};
 
-mod data;
+static FLATTENING_BLOB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flattening_data.bin.z"));
+
+struct RawFlatteningData {
+    registrations: Vec<Registration>,
+    flatten_item_map: Vec<(&'static str, &'static str)>,
+    items_with_damage: Vec<&'static str>,
+    spawn_egg_map: Vec<(&'static str, &'static str)>,
+    entity_block_name_to_id: Vec<(&'static str, i32)>,
+    item_names_by_id: Vec<(i32, &'static str)>,
+    potion_names_by_id: Vec<(i32, &'static str)>,
+    spawn_egg_name_by_id: Vec<(i32, &'static str)>,
+}
+
+static RAW_DATA: OnceLock<RawFlatteningData> = OnceLock::new();
+
+fn raw_data() -> &'static RawFlatteningData {
+    RAW_DATA.get_or_init(|| {
+        let raw = inflate_raw(FLATTENING_BLOB);
+        let mut r = BinReader::new(&raw);
+
+        let strings = r.read_string_pool_static();
+
+        let kvl_count = r.read_u16() as usize;
+        let mut kv_lists: Vec<&'static [(&'static str, &'static str)]> =
+            Vec::with_capacity(kvl_count);
+        for _ in 0..kvl_count {
+            let n = r.read_u8() as usize;
+            if n == 0 {
+                kv_lists.push(&[]);
+            } else {
+                let mut v = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let k = strings[r.read_u16() as usize];
+                    let val = strings[r.read_u16() as usize];
+                    v.push((k, val));
+                }
+                kv_lists.push(Box::leak(v.into_boxed_slice()));
+            }
+        }
+
+        let reg_count = r.read_u16() as usize;
+        let mut registrations = Vec::with_capacity(reg_count);
+        for _ in 0..reg_count {
+            let id = r.read_u16();
+            let fname = strings[r.read_u16() as usize];
+            let fprops = kv_lists[r.read_u16() as usize];
+            let n_pres = r.read_u8() as usize;
+            let pres: &'static [FlatState] = if n_pres == 0 {
+                &[]
+            } else {
+                let mut pvec = Vec::with_capacity(n_pres);
+                for _ in 0..n_pres {
+                    let pn = strings[r.read_u16() as usize];
+                    let pp = kv_lists[r.read_u16() as usize];
+                    pvec.push(FlatState {
+                        name: pn,
+                        props: pp,
+                    });
+                }
+                Box::leak(pvec.into_boxed_slice())
+            };
+            registrations.push(Registration {
+                id,
+                flat: FlatState {
+                    name: fname,
+                    props: fprops,
+                },
+                pres,
+            });
+        }
+
+        let read_pair_tbl = |r: &mut BinReader<'_>| -> Vec<(&'static str, &'static str)> {
+            let n = r.read_u16() as usize;
+            let mut out = Vec::with_capacity(n);
+            for _ in 0..n {
+                out.push((strings[r.read_u16() as usize], strings[r.read_u16() as usize]));
+            }
+            out
+        };
+
+        let flatten_item_map = read_pair_tbl(&mut r);
+
+        let n_dmg = r.read_u16() as usize;
+        let mut items_with_damage = Vec::with_capacity(n_dmg);
+        for _ in 0..n_dmg {
+            items_with_damage.push(strings[r.read_u16() as usize]);
+        }
+
+        let spawn_egg_map = read_pair_tbl(&mut r);
+
+        let n_eb = r.read_u16() as usize;
+        let mut entity_block_name_to_id = Vec::with_capacity(n_eb);
+        for _ in 0..n_eb {
+            entity_block_name_to_id.push((strings[r.read_u16() as usize], r.read_i32()));
+        }
+
+        let read_i32_str = |r: &mut BinReader<'_>| -> Vec<(i32, &'static str)> {
+            let n = r.read_u16() as usize;
+            let mut out = Vec::with_capacity(n);
+            for _ in 0..n {
+                out.push((r.read_i32(), strings[r.read_u16() as usize]));
+            }
+            out
+        };
+
+        let item_names_by_id = read_i32_str(&mut r);
+        let potion_names_by_id = read_i32_str(&mut r);
+        let spawn_egg_name_by_id = read_i32_str(&mut r);
+
+        RawFlatteningData {
+            registrations,
+            flatten_item_map,
+            items_with_damage,
+            spawn_egg_map,
+            entity_block_name_to_id,
+            item_names_by_id,
+            potion_names_by_id,
+            spawn_egg_name_by_id,
+        }
+    })
+}
 
 /// Placeholder name DataConverter emits for legacy skull *blocks* — their modern
 /// id (`skeleton_skull` / `wither_skeleton_skull` / …) can only be resolved from
@@ -141,7 +262,7 @@ static TABLES: LazyLock<Tables> = LazyLock::new(|| {
 
     // Registrations are in ascending-id source order, so the first state seen for
     // a block is its default and the lowest id wins for a name (putIfAbsent).
-    for r in data::REGISTRATIONS {
+    for r in &raw_data().registrations {
         flattened_by_id[r.id as usize] = Some(r.flat);
         let block = (r.id >> 4) as usize;
         if block_defaults[block].is_none() {
@@ -353,19 +474,20 @@ pub fn flat_to_numeric(modern: &NbtMap) -> Option<i32> {
 // --- item flattening (ConverterFlattenItemStack) ----------------------------
 
 static FLATTEN_ITEM: LazyLock<HashMap<&'static str, &'static str>> =
-    LazyLock::new(|| data::FLATTEN_ITEM_MAP.iter().copied().collect());
+    LazyLock::new(|| raw_data().flatten_item_map.iter().copied().collect());
 
 /// `IDS_REQUIRING_FLATTENING`: the id prefixes (before `.`) of every FLATTEN_MAP
 /// key.
 static IDS_REQUIRING_FLATTENING: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
-    data::FLATTEN_ITEM_MAP
+    raw_data()
+        .flatten_item_map
         .iter()
         .map(|(k, _)| &k[..k.find('.').expect("FLATTEN_MAP key has a '.'")])
         .collect()
 });
 
 static ITEMS_WITH_DAMAGE: LazyLock<HashSet<&'static str>> =
-    LazyLock::new(|| data::ITEMS_WITH_DAMAGE.iter().copied().collect());
+    LazyLock::new(|| raw_data().items_with_damage.iter().copied().collect());
 
 /// `ConverterFlattenItemStack.flattenItem`: legacy item id + damage -> new id, or
 /// `None` if the id is not a subtype-bearing (flattening) id.
@@ -385,7 +507,7 @@ pub fn flatten_item(old_name: &str, data: i32) -> Option<&'static str> {
 /// `None` when the modern id was not produced by item flattening.
 static UNFLATTEN_ITEM: LazyLock<HashMap<&'static str, (&'static str, i32)>> = LazyLock::new(|| {
     let mut m: HashMap<&'static str, (&'static str, i32)> = HashMap::new();
-    for (key, new_id) in data::FLATTEN_ITEM_MAP {
+    for (key, new_id) in &raw_data().flatten_item_map {
         // key is "<old_id>.<data>"; split on the final '.'.
         if let Some((old_id, data_str)) = key.rsplit_once('.') {
             if let Ok(data) = data_str.parse::<i32>() {
@@ -414,7 +536,7 @@ pub fn item_has_damage(id: &str) -> bool {
 // --- spawn-egg flattening (ConverterFlattenSpawnEgg) ------------------------
 
 static SPAWN_EGG: LazyLock<HashMap<&'static str, &'static str>> =
-    LazyLock::new(|| data::SPAWN_EGG_MAP.iter().copied().collect());
+    LazyLock::new(|| raw_data().spawn_egg_map.iter().copied().collect());
 
 /// `ENTITY_ID_TO_NEW_EGG_ID.getOrDefault(id, "minecraft:pig_spawn_egg")`.
 pub fn spawn_egg_for_entity(id: &str) -> &'static str {
@@ -428,7 +550,7 @@ pub fn spawn_egg_for_entity(id: &str) -> &'static str {
 /// it spawns (first-wins on the rare collision). `None` for an unknown egg id.
 static ENTITY_BY_SPAWN_EGG: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| {
     let mut m: HashMap<&'static str, &'static str> = HashMap::new();
-    for (entity, egg) in data::SPAWN_EGG_MAP {
+    for (entity, egg) in &raw_data().spawn_egg_map {
         m.entry(*egg).or_insert(*entity);
     }
     m
@@ -442,7 +564,7 @@ pub fn entity_for_spawn_egg(egg_id: &str) -> Option<&'static str> {
 // --- entity block-id table (ConverterFlattenEntity) -------------------------
 
 static ENTITY_BLOCK_NAME_TO_ID: LazyLock<HashMap<&'static str, i32>> =
-    LazyLock::new(|| data::ENTITY_BLOCK_NAME_TO_ID.iter().copied().collect());
+    LazyLock::new(|| raw_data().entity_block_name_to_id.iter().copied().collect());
 
 /// `ConverterFlattenEntity.getBlockId`: legacy block name -> numeric id
 /// (default 0).
@@ -453,7 +575,7 @@ pub fn entity_block_id(name: &str) -> i32 {
 // --- numeric item id -> name (HelperItemNameV102, jukebox Record) -----------
 
 static ITEM_NAMES_BY_ID: LazyLock<HashMap<i32, &'static str>> =
-    LazyLock::new(|| data::ITEM_NAMES_BY_ID.iter().copied().collect());
+    LazyLock::new(|| raw_data().item_names_by_id.iter().copied().collect());
 
 /// `HelperItemNameV102.getNameFromId`: numeric item id -> name (nullable).
 pub fn get_name_from_id(id: i32) -> Option<&'static str> {
@@ -464,7 +586,7 @@ pub fn get_name_from_id(id: i32) -> Option<&'static str> {
 /// the V102 numeric-id and the jukebox `Record` reverses.
 static ID_BY_ITEM_NAME: LazyLock<HashMap<&'static str, i32>> = LazyLock::new(|| {
     let mut m: HashMap<&'static str, i32> = HashMap::new();
-    for (id, name) in data::ITEM_NAMES_BY_ID {
+    for (id, name) in &raw_data().item_names_by_id {
         m.entry(*name).or_insert(*id);
     }
     m
@@ -476,7 +598,7 @@ pub fn id_from_item_name(name: &str) -> Option<i32> {
 }
 
 static POTION_NAMES_BY_ID: LazyLock<HashMap<i32, &'static str>> =
-    LazyLock::new(|| data::POTION_NAMES_BY_ID.iter().copied().collect());
+    LazyLock::new(|| raw_data().potion_names_by_id.iter().copied().collect());
 
 /// `HelperItemNameV102.getPotionNameFromId`: numeric potion id -> name. Mirrors
 /// Java's `POTION_NAMES[id & 127]` (nullable).
@@ -485,7 +607,7 @@ pub fn get_potion_name_from_id(id: i16) -> Option<&'static str> {
 }
 
 static SPAWN_EGG_NAME_BY_ID: LazyLock<HashMap<i32, &'static str>> =
-    LazyLock::new(|| data::SPAWN_EGG_NAME_BY_ID.iter().copied().collect());
+    LazyLock::new(|| raw_data().spawn_egg_name_by_id.iter().copied().collect());
 
 /// `HelperSpawnEggNameV105.getSpawnNameFromId`: legacy spawn-egg damage -> entity
 /// name. Mirrors Java's `ID_TO_STRING[id & 255]` (nullable).

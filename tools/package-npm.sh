@@ -1,39 +1,73 @@
 #!/usr/bin/env bash
 # Assemble the publishable npm package from the generated JS glue + the wasm binary.
 # Usage: tools/package-npm.sh [out_dir]   (default: dist/npm)
+#
+# Optional environment knobs:
+#   NUCLEATION_WASM_PROFILE   - Named feature preset: full (default), viewer, core, sim, voxelize
+#   NUCLEATION_WASM_FEATURES  - Explicit Cargo features (overrides NUCLEATION_WASM_PROFILE)
+#   NUCLEATION_WASM_BUILD_STD - auto (default: use nightly -Z build-std + panic_immediate_abort
+#                               + -Z location-detail=none when available), 1 (require), 0 (stable)
+#   NUCLEATION_WASM_SPLIT     - 1 to also emit slim split WASM variants in $OUT/variants/
+#   NUCLEATION_FORCE_REBUILD  - 1 to bypass the input-hash guard
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 OUT="${1:-dist/npm}"
 
-# simulation+meshing ride along (schemati's flow runs redstone sim in the
-# browser); rendering (wgpu needs wasm-bindgen glue) and scripting (luajit
-# can't target wasm) stay out of the wasm build.
-# `mc-tick` is the headless tick engine (TickSimulation); `simulation` is the
-# separate MCHPRS-backed redstone world and is NOT what the browser apps use.
-# Naming the wrong one produces an engine that loads, meshes, and silently has
-# no TickSimulation at all — which is how a whole app came up dead.
-# `voxelize` is the mesh-to-voxel importer (Voxelizer: shape_from_obj,
-# shape_from_glb, schematic_from_glb_textured). Its deps are wasm-clean —
-# gltf rides with default-features off, and image only decodes bytes we hand
-# it — so the browser can import OBJ/GLB models without a server round trip.
-FEATURES="${NUCLEATION_WASM_FEATURES:-bridge,mc-tick,meshing,voxelize}"
+profile_features() {
+  case "$1" in
+    full)     printf '%s' "bridge,mc-tick,meshing,voxelize,legacy-upgrade" ;;
+    viewer)   printf '%s' "bridge,meshing,legacy-upgrade" ;;
+    core)     printf '%s' "bridge" ;;
+    sim)      printf '%s' "bridge,mc-tick" ;;
+    voxelize) printf '%s' "bridge,voxelize" ;;
+    *)
+      echo "package-npm.sh: unknown NUCLEATION_WASM_PROFILE='$1' (expected full|viewer|core|sim|voxelize)" >&2
+      exit 1
+      ;;
+  esac
+}
+
+PROFILE="${NUCLEATION_WASM_PROFILE:-full}"
+FEATURES="${NUCLEATION_WASM_FEATURES:-$(profile_features "$PROFILE")}"
+SPLIT="${NUCLEATION_WASM_SPLIT:-0}"
+BUILD_STD_MODE="${NUCLEATION_WASM_BUILD_STD:-auto}"
+
+# Detect whether nightly + rust-src + wasm32-unknown-unknown are available for
+# `-Z build-std=std,panic_abort -Z build-std-features=panic_immediate_abort`
+# + `-Z location-detail=none` (strips panic formatting, rustc_demangle, and
+# source .rs paths from the WASM binary).
+has_nightly_build_std() {
+  command -v rustup >/dev/null 2>&1 \
+    && rustup toolchain list 2>/dev/null | grep -q '^nightly' \
+    && rustup component list --toolchain nightly --installed 2>/dev/null | grep -q '^rust-src' \
+    && rustup target list --toolchain nightly --installed 2>/dev/null | grep -q '^wasm32-unknown-unknown$'
+}
+
+USE_BUILD_STD=0
+case "$BUILD_STD_MODE" in
+  1|true|yes)
+    if ! has_nightly_build_std; then
+      echo "package-npm.sh: NUCLEATION_WASM_BUILD_STD=1 requires nightly + rust-src + wasm32-unknown-unknown" >&2
+      exit 1
+    fi
+    USE_BUILD_STD=1
+    ;;
+  auto)
+    if has_nightly_build_std; then
+      USE_BUILD_STD=1
+    fi
+    ;;
+  0|false|no)
+    USE_BUILD_STD=0
+    ;;
+  *)
+    echo "package-npm.sh: invalid NUCLEATION_WASM_BUILD_STD='$BUILD_STD_MODE' (expected auto|1|0)" >&2
+    exit 1
+    ;;
+esac
 
 # ---------------------------------------------------------------- input guard
-# A release wasm build is minutes, and this script gets called from `npm run
-# dev` (via sync-engine) and from the dev-loop tiers, where the inputs usually
-# have not changed at all. Stamp the inputs and skip the whole assembly when
-# they match.
-#
-# The stamp covers everything that can change the emitted package: the Rust
-# sources, the manifests, the generated JS glue, the npm veneers, and the
-# feature set (which selects a different wasm binary entirely). Paths+sizes
-# +mtimes rather than content hashes, so the guard itself stays milliseconds.
-#
-# Force a rebuild with NUCLEATION_FORCE_REBUILD=1.
-# BSD stat (macOS) and GNU stat (CI) take different flags, and a silently empty
-# stamp would make the guard skip rebuilds it should perform — so pick the right
-# one up front and fail loudly if neither works.
 if stat -f '%N %z %m' Cargo.toml >/dev/null 2>&1; then
   STAT_FLAG=-f; STAT_FMT='%N %z %m'          # BSD / macOS
 elif stat -c '%n %s %Y' Cargo.toml >/dev/null 2>&1; then
@@ -44,7 +78,7 @@ else
 fi
 
 stamp_inputs() {
-  printf 'features=%s\n' "$FEATURES"
+  printf 'features=%s\nsplit=%s\nbuild_std=%s\n' "$FEATURES" "$SPLIT" "$USE_BUILD_STD"
   find src crates bindings/js bindings/npm build.rs Cargo.toml Cargo.lock \
     -type f \( -name '*.rs' -o -name '*.toml' -o -name '*.lock' -o -name '*.mjs' \
                -o -name '*.ts' -o -name '*.mts' -o -name '*.json' -o -name '*.md' \) \
@@ -62,33 +96,76 @@ if [[ -z "${NUCLEATION_FORCE_REBUILD:-}" \
   exit 0
 fi
 
-cargo build --profile wasm-release --target wasm32-unknown-unknown --lib --features "$FEATURES"
+build_wasm() {
+  local feat="$1"
+  local dest="$2"
+  if [[ "$USE_BUILD_STD" == "1" ]]; then
+    # Separate target dir for nightly build-std so we don't thrash stable caches.
+    local nightly_target="${CARGO_TARGET_DIR:-target}/wasm-nightly"
+    RUSTFLAGS="${RUSTFLAGS:-} -Z unstable-options -C panic=immediate-abort -Z location-detail=none" \
+      cargo +nightly build \
+        --target-dir "$nightly_target" \
+        --profile wasm-release \
+        --target wasm32-unknown-unknown \
+        --lib \
+        --no-default-features \
+        --features "$feat" \
+        -Z build-std=std,panic_abort
+    cp "$nightly_target/wasm32-unknown-unknown/wasm-release/nucleation.wasm" "$dest"
+  else
+    cargo build \
+      --profile wasm-release \
+      --target wasm32-unknown-unknown \
+      --lib \
+      --no-default-features \
+      --features "$feat"
+    cp "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/wasm-release/nucleation.wasm" "$dest"
+  fi
+
+  if command -v wasm-opt >/dev/null 2>&1; then
+    wasm-opt -Oz \
+      --low-memory-unused \
+      --enable-bulk-memory \
+      --enable-sign-ext \
+      --enable-nontrapping-float-to-int \
+      --enable-mutable-globals \
+      --enable-multivalue \
+      --enable-reference-types \
+      "$dest" -o "$dest"
+  fi
+}
 
 rm -rf "$OUT"
 mkdir -p "$OUT"
 cp bindings/js/*.mjs bindings/js/*.d.ts bindings/js/*.d.mts "$OUT"/
-cp target/wasm32-unknown-unknown/wasm-release/nucleation.wasm "$OUT/"
-if command -v wasm-opt >/dev/null 2>&1; then
-  wasm-opt -Oz \
-    --enable-bulk-memory \
-    --enable-sign-ext \
-    --enable-nontrapping-float-to-int \
-    --enable-mutable-globals \
-    --enable-multivalue \
-    --enable-reference-types \
-    "$OUT/nucleation.wasm" -o "$OUT/nucleation.wasm"
+build_wasm "$FEATURES" "$OUT/nucleation.wasm"
+
+if [[ "$SPLIT" == "1" ]]; then
+  mkdir -p "$OUT/variants"
+  for variant in core viewer sim voxelize; do
+    vfeat="$(profile_features "$variant")"
+    echo "Building WASM variant '$variant' (features: $vfeat)..."
+    build_wasm "$vfeat" "$OUT/variants/nucleation-${variant}.wasm"
+  done
+  cat > "$OUT/variants.mjs" <<'EOF'
+// URLs for optional feature-split WASM modules built via NUCLEATION_WASM_SPLIT=1.
+// Pass any of these to diplomat.config.mjs (or a dedicated Web Worker) to load
+// only the domain you need on initial page load.
+export const WASM_VARIANTS = {
+  full: new URL("./nucleation.wasm", import.meta.url),
+  core: new URL("./variants/nucleation-core.wasm", import.meta.url),
+  viewer: new URL("./variants/nucleation-viewer.wasm", import.meta.url),
+  sim: new URL("./variants/nucleation-sim.wasm", import.meta.url),
+  voxelize: new URL("./variants/nucleation-voxelize.wasm", import.meta.url),
+};
+EOF
 fi
+
 cp bindings/npm/package.json "$OUT/"
 cp bindings/npm/README.md "$OUT/"
-# Hand-written veneers overlaying the generated core (mirrors of the Python
-# bindings/python/nucleation/*.py veneers; exported as e.g. `nucleation/design`).
-# They live in veneer/ because the repo's macOS checkouts are case-insensitive:
-# a top-level design.mjs would collide with the generated Design.mjs.
 mkdir -p "$OUT/veneer"
 cp bindings/npm/veneer/*.mjs bindings/npm/veneer/*.d.ts "$OUT/veneer/"
 
-# Package-local wasm path (the committed bindings/diplomat.config.mjs points at
-# target/ for the in-repo smoke tests instead).
 cat > "$OUT/diplomat.config.mjs" <<'EOF'
 // Isomorphic: fs.readFileSync accepts file:// URLs in Node; the browser
 // branch fetches the same URL relative to the module.
@@ -97,13 +174,8 @@ export default {
 };
 EOF
 
-# The generated glue imports ../diplomat.config.mjs (it expects to sit one level below
-# the config); rewrite to package-local.
 sed -i.bak "s#'../diplomat.config.mjs'#'./diplomat.config.mjs'#" "$OUT/diplomat-wasm.mjs" && rm "$OUT/diplomat-wasm.mjs.bak"
 
-# Pre-bundle the 100+ generated Diplomat .mjs files into one minified ESM entry so
-# browser Web Workers fetch 1 file instead of a 100-file HTTP waterfall in dev mode,
-# keeping ./diplomat.config.mjs external so browser/Vite/Vitest shims still apply.
 if command -v bun >/dev/null 2>&1; then
   bun build "$OUT/index.mjs" \
     --outfile="$OUT/index.bundle.mjs" \
@@ -115,13 +187,19 @@ if command -v bun >/dev/null 2>&1; then
   node -e '
     const fs = require("fs");
     const p = process.argv[1];
+    const split = process.argv[2] === "1";
     const pkg = JSON.parse(fs.readFileSync(p, "utf8"));
     pkg.main = "index.bundle.mjs";
     if (pkg.exports && pkg.exports["."]) pkg.exports["."].default = "./index.bundle.mjs";
+    if (split) {
+      pkg.exports["./variants"] = { default: "./variants.mjs" };
+      if (!pkg.files.includes("variants/")) pkg.files.push("variants/");
+      if (!pkg.files.includes("variants.mjs")) pkg.files.push("variants.mjs");
+    }
     fs.writeFileSync(p, JSON.stringify(pkg, null, 2) + "\n");
-  ' "$OUT/package.json"
+  ' "$OUT/package.json" "$SPLIT"
 fi
 
 printf '%s' "$STAMP" > "$STAMP_FILE"
 
-echo "npm package assembled in $OUT (set version + npm publish from there)"
+echo "npm package assembled in $OUT (profile=$PROFILE build_std=$USE_BUILD_STD split=$SPLIT)"

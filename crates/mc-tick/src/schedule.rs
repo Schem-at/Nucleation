@@ -197,7 +197,7 @@ impl TickQueue {
             self.pending_set.remove(&entry.pos);
         }
         if out.len() > 1 {
-            out.sort_by_key(|entry| (entry.target, entry.priority, entry.sequence));
+            out.sort_unstable_by_key(|entry| (entry.target, entry.priority, entry.sequence));
         }
         out
     }

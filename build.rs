@@ -18,6 +18,8 @@
 //! the product of the full texture pipeline and is always preferred).
 
 use anyhow::{Context, Result};
+use flate2::write::DeflateEncoder;
+use flate2::Compression;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::env;
@@ -437,273 +439,259 @@ fn base_material_for_block(block_id: &str) -> Option<String> {
     None
 }
 
-fn rust_ident_for(block_id: &str) -> String {
-    block_id
-        .replace(':', "_")
-        .replace('-', "_")
-        .replace(['\'', '!'], "")
-        .replace('.', "_")
-        .to_uppercase()
+fn write_deflate_blob(path: &Path, raw: &[u8]) -> Result<usize> {
+    let mut enc = DeflateEncoder::new(Vec::new(), Compression::best());
+    enc.write_all(raw)?;
+    let compressed = enc.finish()?;
+    std::fs::write(path, &compressed)
+        .with_context(|| format!("Failed to write {}", path.display()))?;
+    Ok(compressed.len())
 }
 
-/// Emit `block_table.rs`: statics + PHF map + color query helpers.
-///
-/// All type paths are `crate::blockpedia::...` because the file is included
-/// from `src/blockpedia/mod.rs` inside the nucleation crate.
+/// String interner for compact binary tables.
+/// Encodes each string with a 1-byte header when `stripped_len < 128`:
+/// - bit 7 (`0x80`): prepend `"minecraft:"` on decode
+/// - bits 0..7: byte length (`0..127`)
+/// If `stripped_len >= 128`, writes `0x7F` (or `0xFF` with mc prefix) followed by u16 LE length.
+struct StringPool {
+    list: Vec<String>,
+    map: HashMap<String, u16>,
+}
+
+impl StringPool {
+    fn new() -> Self {
+        Self {
+            list: Vec::new(),
+            map: HashMap::new(),
+        }
+    }
+
+    fn intern(&mut self, s: &str) -> u16 {
+        if let Some(&id) = self.map.get(s) {
+            return id;
+        }
+        let id = u16::try_from(self.list.len()).expect("string pool overflow (>65535)");
+        self.list.push(s.to_string());
+        self.map.insert(s.to_string(), id);
+        id
+    }
+
+    fn write_to(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&(self.list.len() as u16).to_le_bytes());
+        for s in &self.list {
+            let (mc_bit, body) = match s.strip_prefix("minecraft:") {
+                Some(rest) => (0x80u8, rest.as_bytes()),
+                None => (0x00u8, s.as_bytes()),
+            };
+            if body.len() < 127 {
+                out.push(mc_bit | (body.len() as u8));
+            } else {
+                out.push(mc_bit | 0x7F);
+                out.extend_from_slice(&(body.len() as u16).to_le_bytes());
+            }
+            out.extend_from_slice(body);
+        }
+    }
+}
+
+/// Emit `block_table.bin.z`: compact raw-deflated binary block table replacing
+/// the 2.1 MB generated `block_table.rs` PHF source.
 fn generate_block_table(
     out_dir: &str,
     unified_blocks: &[UnifiedBlockData],
     colors: &HashMap<String, CachedColor>,
 ) -> Result<()> {
-    let table_path = Path::new(out_dir).join("block_table.rs");
-    let mut file = std::fs::File::create(&table_path).context("Failed to create block_table.rs")?;
+    let mut blocks: Vec<&UnifiedBlockData> = unified_blocks.iter().collect();
+    blocks.sort_by(|a, b| a.id.cmp(&b.id));
 
-    writeln!(file, "// Auto-generated PHF table from unified block data")?;
-    writeln!(file, "use phf::{{phf_map, Map}};")?;
-    writeln!(file)?;
-
-    for block_data in unified_blocks {
-        let block_id = &block_data.id;
-        let safe_name = rust_ident_for(block_id);
-
-        writeln!(
-            file,
-            "static {}: crate::blockpedia::BlockFacts = crate::blockpedia::BlockFacts {{",
-            safe_name
-        )?;
-        writeln!(file, "    id: \"{}\",", block_id)?;
-        writeln!(file, "    transparent: {},", block_data.transparent)?;
-        writeln!(file, "    emit_light: {},", block_data.emit_light)?;
-        writeln!(file, "    kind: \"{}\",", block_data.kind)?;
-        match &block_data.base_block {
-            Some(base) => writeln!(file, "    base_block: Some(\"{}\"),", base)?,
-            None => writeln!(file, "    base_block: None,")?,
+    let mut strings = StringPool::new();
+    let mut val_lists: Vec<Vec<u16>> = Vec::new();
+    let mut val_list_map: HashMap<Vec<u16>, u16> = HashMap::new();
+    let mut intern_val_list = |vals: &[String], strings: &mut StringPool| -> u16 {
+        let ids: Vec<u16> = vals.iter().map(|v| strings.intern(v)).collect();
+        if let Some(&id) = val_list_map.get(&ids) {
+            return id;
         }
-        // Identical string literals are pooled by rustc, so repeating tag
-        // names across blocks costs one copy each in rodata.
-        write!(file, "    tags: &[")?;
-        for (i, tag) in block_data.tags.iter().enumerate() {
-            if i > 0 {
-                write!(file, ", ")?;
-            }
-            write!(file, "\"{}\"", tag)?;
-        }
-        writeln!(file, "],")?;
-        writeln!(file, "    full_cube: {},", block_data.full_cube)?;
-        writeln!(
-            file,
-            "    has_block_entity: {},",
-            block_data.has_block_entity
-        )?;
+        let id = u16::try_from(val_lists.len()).expect("val_list pool overflow");
+        val_lists.push(ids.clone());
+        val_list_map.insert(ids, id);
+        id
+    };
 
-        writeln!(file, "    properties: &[")?;
-        for (prop_name, prop_values) in &block_data.properties {
-            write!(file, "        (\"{}\", &[", prop_name)?;
-            for (i, value) in prop_values.iter().enumerate() {
-                if i > 0 {
-                    write!(file, ", ")?;
-                }
-                write!(file, "\"{}\"", value)?;
-            }
-            writeln!(file, "]),")?;
-        }
-        writeln!(file, "    ],")?;
-
-        writeln!(file, "    default_state: &[")?;
-        for (state_name, state_value) in &block_data.default_state {
-            writeln!(file, "        (\"{}\", \"{}\"),", state_name, state_value)?;
-        }
-        writeln!(file, "    ],")?;
-
-        write!(
-            file,
-            "    extras: crate::blockpedia::Extras {{ mock_data: None,"
-        )?;
-
-        if let Some((r, g, b, l, a, b_val)) = colors.get(block_id) {
-            // Nudge values that would trip clippy::approx_constant
-            let adjust = |v: f32| {
-                if (v - std::f32::consts::FRAC_1_PI).abs() < 0.001 {
-                    v + 0.001
-                } else {
-                    v
-                }
-            };
-            write!(
-                file,
-                " color: Some(crate::blockpedia::ColorData {{ rgb: [{}, {}, {}], oklab: [{:.3}, {:.3}, {:.3}] }}),",
-                r, g, b, adjust(*l), adjust(*a), adjust(*b_val)
-            )?;
-        } else {
-            write!(file, " color: None,")?;
-        }
-
-        if let Some(ref bedrock_id) = block_data.bedrock_id {
-            writeln!(file, " bedrock: Some(crate::blockpedia::BedrockData {{")?;
-            writeln!(file, "     id: \"{}\",", bedrock_id)?;
-            writeln!(file, "     properties: &[")?;
-            if let Some(ref props) = block_data.bedrock_properties {
-                for (prop_name, prop_values) in props {
-                    write!(file, "         (\"{}\", &[", prop_name)?;
-                    for (i, value) in prop_values.iter().enumerate() {
-                        if i > 0 {
-                            write!(file, ", ")?;
-                        }
-                        write!(file, "\"{}\"", value)?;
-                    }
-                    writeln!(file, "]),")?;
-                }
-            }
-            writeln!(file, "     ],")?;
-            writeln!(file, "     default_state: &[")?;
-            if let Some(ref def_state) = block_data.bedrock_default_state {
-                for (prop_name, prop_value) in def_state {
-                    writeln!(file, "         (\"{}\", \"{}\"),", prop_name, prop_value)?;
-                }
-            }
-            writeln!(file, "     ],")?;
-            write!(file, " }}),")?;
-        } else {
-            write!(file, " bedrock: None,")?;
-        }
-
-        writeln!(file, " }},")?;
-        writeln!(file, "}};")?;
-        writeln!(file)?;
+    struct EncBlock {
+        id: u16,
+        flags: u8,
+        emit_light: u8,
+        kind: u16,
+        base_block: Option<u16>,
+        rgb: Option<[u8; 3]>,
+        tags: Vec<u16>,
+        props: Vec<(u16, u16)>,
+        defaults: Vec<(u16, u16)>,
+        bedrock: Option<(u16, Vec<(u16, u16)>, Vec<(u16, u16)>)>,
     }
 
-    writeln!(
-        file,
-        "pub static BLOCKS: Map<&'static str, &'static crate::blockpedia::BlockFacts> = phf_map! {{"
-    )?;
-    for block_data in unified_blocks {
-        let safe_name = rust_ident_for(&block_data.id);
-        writeln!(file, "    \"{}\" => &{},", block_data.id, safe_name)?;
-    }
-    writeln!(file, "}};")?;
-    writeln!(file)?;
+    let mut enc_blocks = Vec::with_capacity(blocks.len());
+    for b in &blocks {
+        let id = strings.intern(&b.id);
+        let kind = strings.intern(&b.kind);
+        let base_block = b.base_block.as_deref().map(|s| strings.intern(s));
+        let rgb = colors.get(&b.id).map(|&(r, g, bl, _, _, _)| [r, g, bl]);
 
-    // Tag index: tag name -> block ids carrying it (drives `blocks_by_tag`).
-    let mut tag_index: std::collections::BTreeMap<&str, Vec<&str>> =
-        std::collections::BTreeMap::new();
-    for block_data in unified_blocks {
-        for tag in &block_data.tags {
-            tag_index.entry(tag).or_default().push(&block_data.id);
+        let mut tags: Vec<u16> = b.tags.iter().map(|t| strings.intern(t)).collect();
+        tags.sort_unstable();
+
+        let mut props: Vec<(&String, &Vec<String>)> = b.properties.iter().collect();
+        props.sort_by(|a, b| a.0.cmp(b.0));
+        let props: Vec<(u16, u16)> = props
+            .into_iter()
+            .map(|(k, vs)| {
+                let kid = strings.intern(k);
+                let vlid = intern_val_list(vs, &mut strings);
+                (kid, vlid)
+            })
+            .collect();
+
+        let mut defaults: Vec<(&String, &String)> = b.default_state.iter().collect();
+        defaults.sort_by(|a, b| a.0.cmp(b.0));
+        let defaults: Vec<(u16, u16)> = defaults
+            .into_iter()
+            .map(|(k, v)| (strings.intern(k), strings.intern(v)))
+            .collect();
+
+        let bedrock = b.bedrock_id.as_deref().map(|bid| {
+            let bid_id = strings.intern(bid);
+            let mut bprops: Vec<(&String, &Vec<String>)> = b
+                .bedrock_properties
+                .as_ref()
+                .map(|m| m.iter().collect())
+                .unwrap_or_default();
+            bprops.sort_by(|a, b| a.0.cmp(b.0));
+            let bprops = bprops
+                .into_iter()
+                .map(|(k, vs)| {
+                    let kid = strings.intern(k);
+                    let vlid = intern_val_list(vs, &mut strings);
+                    (kid, vlid)
+                })
+                .collect();
+
+            let mut bdefs: Vec<(&String, &String)> = b
+                .bedrock_default_state
+                .as_ref()
+                .map(|m| m.iter().collect())
+                .unwrap_or_default();
+            bdefs.sort_by(|a, b| a.0.cmp(b.0));
+            let bdefs = bdefs
+                .into_iter()
+                .map(|(k, v)| (strings.intern(k), strings.intern(v)))
+                .collect();
+
+            (bid_id, bprops, bdefs)
+        });
+
+        let mut flags = 0u8;
+        if b.transparent {
+            flags |= 1 << 0;
+        }
+        if b.full_cube {
+            flags |= 1 << 1;
+        }
+        if b.has_block_entity {
+            flags |= 1 << 2;
+        }
+        if base_block.is_some() {
+            flags |= 1 << 3;
+        }
+        if rgb.is_some() {
+            flags |= 1 << 4;
+        }
+        if bedrock.is_some() {
+            flags |= 1 << 5;
+        }
+
+        enc_blocks.push(EncBlock {
+            id,
+            flags,
+            emit_light: b.emit_light,
+            kind,
+            base_block,
+            rgb,
+            tags,
+            props,
+            defaults,
+            bedrock,
+        });
+    }
+
+    let mut buf = Vec::with_capacity(128 * 1024);
+    strings.write_to(&mut buf);
+
+    buf.extend_from_slice(&(val_lists.len() as u16).to_le_bytes());
+    for vl in &val_lists {
+        buf.push(u8::try_from(vl.len()).expect("prop value list > 255"));
+        for &sid in vl {
+            buf.extend_from_slice(&sid.to_le_bytes());
         }
     }
-    writeln!(
-        file,
-        "pub static BLOCK_TAGS: Map<&'static str, &'static [&'static str]> = phf_map! {{"
-    )?;
-    for (tag, ids) in &tag_index {
-        write!(file, "    \"{}\" => &[", tag)?;
-        for (i, id) in ids.iter().enumerate() {
-            if i > 0 {
-                write!(file, ", ")?;
+
+    buf.extend_from_slice(&(enc_blocks.len() as u16).to_le_bytes());
+    for eb in &enc_blocks {
+        buf.extend_from_slice(&eb.id.to_le_bytes());
+        buf.push(eb.flags);
+        buf.push(eb.emit_light);
+        buf.extend_from_slice(&eb.kind.to_le_bytes());
+        if let Some(base) = eb.base_block {
+            buf.extend_from_slice(&base.to_le_bytes());
+        }
+        if let Some(rgb) = eb.rgb {
+            buf.extend_from_slice(&rgb);
+        }
+        buf.push(u8::try_from(eb.tags.len()).expect("block tags > 255"));
+        for &t in &eb.tags {
+            buf.extend_from_slice(&t.to_le_bytes());
+        }
+        buf.push(u8::try_from(eb.props.len()).expect("block props > 255"));
+        for &(k, vl) in &eb.props {
+            buf.extend_from_slice(&k.to_le_bytes());
+            buf.extend_from_slice(&vl.to_le_bytes());
+        }
+        buf.push(u8::try_from(eb.defaults.len()).expect("block defaults > 255"));
+        for &(k, v) in &eb.defaults {
+            buf.extend_from_slice(&k.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        if let Some((bid, bprops, bdefs)) = &eb.bedrock {
+            buf.extend_from_slice(&bid.to_le_bytes());
+            buf.push(u8::try_from(bprops.len()).expect("bedrock props > 255"));
+            for &(k, vl) in bprops {
+                buf.extend_from_slice(&k.to_le_bytes());
+                buf.extend_from_slice(&vl.to_le_bytes());
             }
-            write!(file, "\"{}\"", id)?;
+            buf.push(u8::try_from(bdefs.len()).expect("bedrock defaults > 255"));
+            for &(k, v) in bdefs {
+                buf.extend_from_slice(&k.to_le_bytes());
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
         }
-        writeln!(file, "],")?;
     }
-    writeln!(file, "}};")?;
-    writeln!(file)?;
 
-    // Color query helpers (same generated API as blockpedia)
-    writeln!(file, "// Generated query helper functions")?;
-    writeln!(file, "impl crate::blockpedia::BlockFacts {{")?;
-    writeln!(
-        file,
-        "    pub fn closest_to_color(target_rgb: [u8; 3]) -> Option<&'static Self> {{"
-    )?;
-    writeln!(file, "        let target_oklab = rgb_to_oklab(target_rgb);")?;
-    writeln!(file, "        let mut best_block = None;")?;
-    writeln!(file, "        let mut best_distance = f32::INFINITY;")?;
-    writeln!(
-        file,
-        "        for block in crate::blockpedia::all_blocks() {{"
-    )?;
-    writeln!(
-        file,
-        "            if let Some(ref color) = block.extras.color {{"
-    )?;
-    writeln!(
-        file,
-        "                let distance = oklab_distance(target_oklab, color.oklab);"
-    )?;
-    writeln!(file, "                if distance < best_distance {{")?;
-    writeln!(file, "                    best_distance = distance;")?;
-    writeln!(file, "                    best_block = Some(block);")?;
-    writeln!(file, "                }}")?;
-    writeln!(file, "            }}")?;
-    writeln!(file, "        }}")?;
-    writeln!(file, "        best_block")?;
-    writeln!(file, "    }}")?;
-    writeln!(file)?;
-    writeln!(file, "    pub fn blocks_in_color_range(center_rgb: [u8; 3], max_distance: f32) -> Vec<&'static Self> {{")?;
-    writeln!(file, "        let center_oklab = rgb_to_oklab(center_rgb);")?;
-    writeln!(file, "        let mut result = Vec::new();")?;
-    writeln!(
-        file,
-        "        for block in crate::blockpedia::all_blocks() {{"
-    )?;
-    writeln!(
-        file,
-        "            if let Some(ref color) = block.extras.color {{"
-    )?;
-    writeln!(
-        file,
-        "                let distance = oklab_distance(center_oklab, color.oklab);"
-    )?;
-    writeln!(file, "                if distance <= max_distance {{")?;
-    writeln!(file, "                    result.push(block);")?;
-    writeln!(file, "                }}")?;
-    writeln!(file, "            }}")?;
-    writeln!(file, "        }}")?;
-    writeln!(file, "        result")?;
-    writeln!(file, "    }}")?;
-    writeln!(file, "}}")?;
-    writeln!(file)?;
-    writeln!(file, "fn rgb_to_oklab(rgb: [u8; 3]) -> [f32; 3] {{")?;
-    writeln!(
-        file,
-        "    // Simplified RGB to Oklab conversion for build-time"
-    )?;
-    writeln!(file, "    let r = rgb[0] as f32 / 255.0;")?;
-    writeln!(file, "    let g = rgb[1] as f32 / 255.0;")?;
-    writeln!(file, "    let b = rgb[2] as f32 / 255.0;")?;
-    writeln!(file, "    let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;")?;
-    writeln!(file, "    let a = (r - g) * 0.5;")?;
-    writeln!(file, "    let b_val = (r + g - 2.0 * b) * 0.25;")?;
-    writeln!(file, "    [l, a, b_val]")?;
-    writeln!(file, "}}")?;
-    writeln!(file)?;
-    writeln!(
-        file,
-        "fn oklab_distance(a: [f32; 3], b: [f32; 3]) -> f32 {{"
-    )?;
-    writeln!(file, "    let dl = a[0] - b[0];")?;
-    writeln!(file, "    let da = a[1] - b[1];")?;
-    writeln!(file, "    let db = a[2] - b[2];")?;
-    writeln!(file, "    (dl * dl + da * da + db * db).sqrt()")?;
-    writeln!(file, "}}")?;
-    writeln!(file)?;
-
+    let blob_path = Path::new(out_dir).join("block_table.bin.z");
+    let compressed_len = write_deflate_blob(&blob_path, &buf)?;
     println!(
-        "cargo:warning=blockpedia data: generated PHF table with {} blocks",
-        unified_blocks.len()
+        "cargo:warning=blockpedia data: packed {} blocks ({} B raw -> {} B deflate)",
+        enc_blocks.len(),
+        buf.len(),
+        compressed_len
     );
     Ok(())
 }
 
-/// Emit `bedrock_mappings.rs` from the Geyser mappings snapshot.
+/// Emit `bedrock_mappings.bin.z`: columnar delta-coded interned binary blob
+/// (raw deflate) replacing the 11 MB `bedrock_mappings.rs` PHF source.
+/// Stores all Java->Bedrock pairs losslessly in original order so both J2B
+/// and B2J (first-seen Java state per Bedrock state) are reconstructed identically.
 fn generate_bedrock_mappings(out_dir: &str, data_dir: &Path) -> Result<()> {
-    let mappings_path = Path::new(out_dir).join("bedrock_mappings.rs");
-    let mut file =
-        std::fs::File::create(&mappings_path).context("Failed to create bedrock_mappings.rs")?;
-
-    writeln!(file, "// Auto-generated bedrock blockstate mappings")?;
-    writeln!(file)?;
-
     let geyser_data = read_gz(&data_dir.join("geyser_mappings.json.gz"))?;
     let parsed: Value =
         serde_json::from_str(&geyser_data).context("Failed to parse geyser_mappings.json")?;
@@ -712,12 +700,13 @@ fn generate_bedrock_mappings(out_dir: &str, data_dir: &Path) -> Result<()> {
         .and_then(|m| m.as_array())
         .context("Invalid Geyser mappings format (missing 'mappings' array)")?;
 
-    writeln!(
-        file,
-        "pub static BEDROCK_J2B_MAP: phf::Map<&'static str, &'static str> = phf_map! {{"
-    )?;
+    let mut names = StringPool::new();
+    let mut kvs = StringPool::new();
 
-    let mut b2j_map: HashMap<String, String> = HashMap::new();
+    // Unique bedrock states in exact first-appearance order (preserves B2J tiebreak).
+    let mut bstate_to_id: HashMap<(u16, Vec<u16>), u16> = HashMap::new();
+    let mut bstates: Vec<(u16, Vec<u16>)> = Vec::new();
+    let mut j_entries: Vec<(u16, Vec<u16>, u16)> = Vec::with_capacity(mappings.len());
 
     for mapping in mappings {
         let java_state_obj = mapping.get("java_state").and_then(|s| s.as_object());
@@ -725,19 +714,21 @@ fn generate_bedrock_mappings(out_dir: &str, data_dir: &Path) -> Result<()> {
 
         if let (Some(java), Some(bedrock)) = (java_state_obj, bedrock_state_obj) {
             let java_name = java.get("Name").and_then(|n| n.as_str()).unwrap_or("");
-            let java_props = java.get("Properties").and_then(|p| p.as_object());
-            let java_state_str = if let Some(props) = java_props {
-                let mut props_vec: Vec<String> = props
-                    .iter()
-                    .map(|(k, v)| format!("{}={}", k, v.as_str().unwrap_or("")))
-                    .collect();
-                props_vec.sort();
-                format!("{}[{}]", java_name, props_vec.join(","))
-            } else {
-                format!("{}[]", java_name)
-            };
+            let jname_id = names.intern(java_name);
 
-            // Geyser identifiers often lack the "minecraft:" prefix for vanilla
+            let mut jprops: Vec<String> = java
+                .get("Properties")
+                .and_then(|p| p.as_object())
+                .map(|props| {
+                    props
+                        .iter()
+                        .map(|(k, v)| format!("{}={}", k, v.as_str().unwrap_or("")))
+                        .collect()
+                })
+                .unwrap_or_default();
+            jprops.sort();
+            let jkv_ids: Vec<u16> = jprops.iter().map(|s| kvs.intern(s)).collect();
+
             let bedrock_id_raw = bedrock
                 .get("bedrock_identifier")
                 .and_then(|n| n.as_str())
@@ -747,55 +738,475 @@ fn generate_bedrock_mappings(out_dir: &str, data_dir: &Path) -> Result<()> {
             } else {
                 bedrock_id_raw.to_string()
             };
+            let bname_id = names.intern(&bedrock_id);
 
-            let bedrock_props = bedrock.get("state").and_then(|s| s.as_object());
-            let bedrock_state_str = if let Some(props) = bedrock_props {
-                let mut props_vec: Vec<String> = props
-                    .iter()
-                    .map(|(k, v)| {
-                        let val_str = match v {
-                            Value::Bool(b) => b.to_string(),
-                            Value::Number(n) => n.to_string(),
-                            Value::String(s) => s.clone(),
-                            _ => v.to_string(),
-                        };
-                        format!("{}={}", k, val_str)
-                    })
-                    .collect();
-                props_vec.sort();
-                format!("{}[{}]", bedrock_id, props_vec.join(","))
-            } else {
-                format!("{}[]", bedrock_id)
+            let mut bprops: Vec<String> = bedrock
+                .get("state")
+                .and_then(|s| s.as_object())
+                .map(|props| {
+                    props
+                        .iter()
+                        .map(|(k, v)| {
+                            let val_str = match v {
+                                Value::Bool(b) => b.to_string(),
+                                Value::Number(n) => n.to_string(),
+                                Value::String(s) => s.clone(),
+                                _ => v.to_string(),
+                            };
+                            format!("{}={}", k, val_str)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            bprops.sort();
+            let bkv_ids: Vec<u16> = bprops.iter().map(|s| kvs.intern(s)).collect();
+
+            let bkey = (bname_id, bkv_ids);
+            let bsid = match bstate_to_id.get(&bkey) {
+                Some(&id) => id,
+                None => {
+                    let id = u16::try_from(bstates.len()).expect("bedrock states > 65535");
+                    bstates.push(bkey.clone());
+                    bstate_to_id.insert(bkey, id);
+                    id
+                }
             };
 
-            writeln!(
-                file,
-                "    r#\"{}\"# => r#\"{}\"#,",
-                java_state_str, bedrock_state_str
-            )?;
-            b2j_map.entry(bedrock_state_str).or_insert(java_state_str);
+            j_entries.push((jname_id, jkv_ids, bsid));
         }
     }
-    writeln!(file, "}};")?;
-    writeln!(file)?;
 
-    writeln!(
-        file,
-        "pub static BEDROCK_B2J_MAP: phf::Map<&'static str, &'static str> = phf_map! {{"
-    )?;
-    for (bedrock_state, java_state) in &b2j_map {
-        writeln!(
-            file,
-            "    r#\"{}\"# => r#\"{}\"#,",
-            bedrock_state, java_state
-        )?;
+    // Columnar delta layout (compresses to ~50 KB with deflate level 9)
+    let mut buf = Vec::with_capacity(700 * 1024);
+    names.write_to(&mut buf);
+    kvs.write_to(&mut buf);
+
+    // Bedrock states (columnar)
+    buf.extend_from_slice(&(bstates.len() as u16).to_le_bytes());
+    let mut prev = 0u16;
+    for &(bnid, _) in &bstates {
+        buf.extend_from_slice(&bnid.wrapping_sub(prev).to_le_bytes());
+        prev = bnid;
     }
-    writeln!(file, "}};")?;
+    for (_, bkvs) in &bstates {
+        buf.push(u8::try_from(bkvs.len()).expect("bstate props > 255"));
+    }
+    for (_, bkvs) in &bstates {
+        for &kvid in bkvs {
+            buf.extend_from_slice(&kvid.to_le_bytes());
+        }
+    }
 
+    // Java->Bedrock entries (columnar)
+    buf.extend_from_slice(&(j_entries.len() as u32).to_le_bytes());
+    let mut prev_j = 0u16;
+    for &(jnid, _, _) in &j_entries {
+        buf.extend_from_slice(&jnid.wrapping_sub(prev_j).to_le_bytes());
+        prev_j = jnid;
+    }
+    for (_, jkvs, _) in &j_entries {
+        buf.push(u8::try_from(jkvs.len()).expect("jstate props > 255"));
+    }
+    for (_, jkvs, _) in &j_entries {
+        for &kvid in jkvs {
+            buf.extend_from_slice(&kvid.to_le_bytes());
+        }
+    }
+    let mut prev_b = 0u16;
+    for &(_, _, bsid) in &j_entries {
+        buf.extend_from_slice(&bsid.wrapping_sub(prev_b).to_le_bytes());
+        prev_b = bsid;
+    }
+
+    let blob_path = Path::new(out_dir).join("bedrock_mappings.bin.z");
+    let compressed_len = write_deflate_blob(&blob_path, &buf)?;
     println!(
-        "cargo:warning=blockpedia data: generated {} Java->Bedrock / {} Bedrock->Java mappings",
-        mappings.len(),
-        b2j_map.len()
+        "cargo:warning=blockpedia data: packed {} J2B / {} B2J mappings ({} B raw -> {} B deflate)",
+        j_entries.len(),
+        bstates.len(),
+        buf.len(),
+        compressed_len
+    );
+    Ok(())
+}
+
+/// Simple token reader for `src/dataconverter/flattening/data.rs` (generated by
+/// `tools/extract_flattening.py`) so we can pack all 8 static tables into a
+/// ~22 KB raw-deflate binary blob instead of ~270 KB of static fat-pointer rodata.
+struct RsDataCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> RsDataCursor<'a> {
+    fn new(s: &'a str) -> Self {
+        Self {
+            bytes: s.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws_and_comments(&mut self) {
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b.is_ascii_whitespace() {
+                self.pos += 1;
+            } else if b == b'/' && self.pos + 1 < self.bytes.len() && self.bytes[self.pos + 1] == b'/' {
+                while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
+                    self.pos += 1;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn seek_after(&mut self, needle: &str) -> Result<()> {
+        let rest = std::str::from_utf8(&self.bytes[self.pos..])?;
+        let idx = rest
+            .find(needle)
+            .with_context(|| format!("flattening data.rs: could not find `{needle}`"))?;
+        self.pos += idx + needle.len();
+        Ok(())
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws_and_comments();
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn expect_byte(&mut self, expected: u8) -> Result<()> {
+        self.skip_ws_and_comments();
+        let got = self.bytes.get(self.pos).copied();
+        if got != Some(expected) {
+            anyhow::bail!(
+                "flattening data.rs: expected '{}' at byte {}, got {:?}",
+                expected as char,
+                self.pos,
+                got.map(|b| b as char)
+            );
+        }
+        self.pos += 1;
+        Ok(())
+    }
+
+    fn eat_ident(&mut self, expected: &str) -> Result<()> {
+        self.skip_ws_and_comments();
+        let end = self.pos + expected.len();
+        if end <= self.bytes.len() && &self.bytes[self.pos..end] == expected.as_bytes() {
+            self.pos = end;
+            Ok(())
+        } else {
+            anyhow::bail!(
+                "flattening data.rs: expected `{expected}` at byte {}",
+                self.pos
+            )
+        }
+    }
+
+    fn parse_str(&mut self) -> Result<String> {
+        self.expect_byte(b'"')?;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            if b == b'"' {
+                return Ok(out);
+            }
+            if b == b'\\' {
+                let esc = self.bytes[self.pos];
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    other => anyhow::bail!("unsupported escape \\{}", other as char),
+                }
+            } else {
+                out.push(b as char);
+            }
+        }
+        anyhow::bail!("unterminated string literal in flattening data.rs")
+    }
+
+    fn parse_i32(&mut self) -> Result<i32> {
+        self.skip_ws_and_comments();
+        let start = self.pos;
+        if self.bytes.get(self.pos) == Some(&b'-') {
+            self.pos += 1;
+        }
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+            self.pos += 1;
+        }
+        let s = std::str::from_utf8(&self.bytes[start..self.pos])?;
+        s.parse::<i32>()
+            .with_context(|| format!("invalid int `{s}` at byte {start}"))
+    }
+
+    fn parse_flat_state(&mut self) -> Result<(String, Vec<(String, String)>)> {
+        self.eat_ident("FlatState")?;
+        self.expect_byte(b'{')?;
+        self.eat_ident("name")?;
+        self.expect_byte(b':')?;
+        let name = self.parse_str()?;
+        self.expect_byte(b',')?;
+        self.eat_ident("props")?;
+        self.expect_byte(b':')?;
+        self.expect_byte(b'&')?;
+        self.expect_byte(b'[')?;
+        let mut props = Vec::new();
+        while self.peek() != Some(b']') {
+            self.expect_byte(b'(')?;
+            let k = self.parse_str()?;
+            self.expect_byte(b',')?;
+            let v = self.parse_str()?;
+            if self.peek() == Some(b',') {
+                self.pos += 1;
+            }
+            self.expect_byte(b')')?;
+            props.push((k, v));
+            if self.peek() == Some(b',') {
+                self.pos += 1;
+            }
+        }
+        self.expect_byte(b']')?;
+        if self.peek() == Some(b',') {
+            self.pos += 1;
+        }
+        self.expect_byte(b'}')?;
+        Ok((name, props))
+    }
+}
+
+fn generate_flattening_data(out_dir: &str, manifest_dir: &str) -> Result<()> {
+    let data_rs_path = Path::new(manifest_dir)
+        .join("src")
+        .join("dataconverter")
+        .join("flattening")
+        .join("data.rs");
+    println!("cargo:rerun-if-changed=src/dataconverter/flattening/data.rs");
+
+    let src = std::fs::read_to_string(&data_rs_path)
+        .with_context(|| format!("Failed to read {}", data_rs_path.display()))?;
+    let mut cur = RsDataCursor::new(&src);
+
+    let mut strings = StringPool::new();
+    let mut kv_lists: Vec<Vec<(u16, u16)>> = Vec::new();
+    let mut kv_list_map: HashMap<Vec<(u16, u16)>, u16> = HashMap::new();
+    let mut intern_kvs = |props: &[(String, String)], strings: &mut StringPool| -> u16 {
+        let ids: Vec<(u16, u16)> = props
+            .iter()
+            .map(|(k, v)| (strings.intern(k), strings.intern(v)))
+            .collect();
+        if let Some(&id) = kv_list_map.get(&ids) {
+            return id;
+        }
+        let id = u16::try_from(kv_lists.len()).expect("flattening kv_lists overflow");
+        kv_lists.push(ids.clone());
+        kv_list_map.insert(ids, id);
+        id
+    };
+
+    // 1. REGISTRATIONS
+    cur.seek_after("static REGISTRATIONS:")?;
+    cur.seek_after("= &[")?;
+    let mut regs: Vec<(u16, u16, u16, Vec<(u16, u16)>)> = Vec::new();
+    while cur.peek() != Some(b']') {
+        cur.eat_ident("Registration")?;
+        cur.expect_byte(b'{')?;
+        cur.eat_ident("id")?;
+        cur.expect_byte(b':')?;
+        let id = cur.parse_i32()? as u16;
+        cur.expect_byte(b',')?;
+        cur.eat_ident("flat")?;
+        cur.expect_byte(b':')?;
+        let (fname, fprops) = cur.parse_flat_state()?;
+        let fname_id = strings.intern(&fname);
+        let fprops_id = intern_kvs(&fprops, &mut strings);
+        cur.expect_byte(b',')?;
+        cur.eat_ident("pres")?;
+        cur.expect_byte(b':')?;
+        cur.expect_byte(b'&')?;
+        cur.expect_byte(b'[')?;
+        let mut pres = Vec::new();
+        while cur.peek() != Some(b']') {
+            let (pname, pprops) = cur.parse_flat_state()?;
+            let pname_id = strings.intern(&pname);
+            let pprops_id = intern_kvs(&pprops, &mut strings);
+            pres.push((pname_id, pprops_id));
+            if cur.peek() == Some(b',') {
+                cur.pos += 1;
+            }
+        }
+        cur.expect_byte(b']')?;
+        if cur.peek() == Some(b',') {
+            cur.pos += 1;
+        }
+        cur.expect_byte(b'}')?;
+        if cur.peek() == Some(b',') {
+            cur.pos += 1;
+        }
+        regs.push((id, fname_id, fprops_id, pres));
+    }
+
+    // Helper for &[(&str, &str)]
+    let parse_str_pair_table = |cur: &mut RsDataCursor,
+                                name: &str,
+                                strings: &mut StringPool|
+     -> Result<Vec<(u16, u16)>> {
+        cur.seek_after(name)?;
+        cur.seek_after("= &[")?;
+        let mut out = Vec::new();
+        while cur.peek() != Some(b']') {
+            cur.expect_byte(b'(')?;
+            let k = cur.parse_str()?;
+            cur.expect_byte(b',')?;
+            let v = cur.parse_str()?;
+            if cur.peek() == Some(b',') {
+                cur.pos += 1;
+            }
+            cur.expect_byte(b')')?;
+            out.push((strings.intern(&k), strings.intern(&v)));
+            if cur.peek() == Some(b',') {
+                cur.pos += 1;
+            }
+        }
+        Ok(out)
+    };
+
+    // 2. FLATTEN_ITEM_MAP
+    let flatten_item_map = parse_str_pair_table(&mut cur, "static FLATTEN_ITEM_MAP:", &mut strings)?;
+
+    // 3. ITEMS_WITH_DAMAGE
+    cur.seek_after("static ITEMS_WITH_DAMAGE:")?;
+    cur.seek_after("= &[")?;
+    let mut items_with_damage = Vec::new();
+    while cur.peek() != Some(b']') {
+        let s = cur.parse_str()?;
+        items_with_damage.push(strings.intern(&s));
+        if cur.peek() == Some(b',') {
+            cur.pos += 1;
+        }
+    }
+
+    // 4. SPAWN_EGG_MAP
+    let spawn_egg_map = parse_str_pair_table(&mut cur, "static SPAWN_EGG_MAP:", &mut strings)?;
+
+    // 5. ENTITY_BLOCK_NAME_TO_ID
+    cur.seek_after("static ENTITY_BLOCK_NAME_TO_ID:")?;
+    cur.seek_after("= &[")?;
+    let mut entity_block_name_to_id = Vec::new();
+    while cur.peek() != Some(b']') {
+        cur.expect_byte(b'(')?;
+        let k = cur.parse_str()?;
+        cur.expect_byte(b',')?;
+        let v = cur.parse_i32()?;
+        if cur.peek() == Some(b',') {
+            cur.pos += 1;
+        }
+        cur.expect_byte(b')')?;
+        entity_block_name_to_id.push((strings.intern(&k), v));
+        if cur.peek() == Some(b',') {
+            cur.pos += 1;
+        }
+    }
+
+    // Helper for &[(i32, &str)]
+    let parse_i32_str_table = |cur: &mut RsDataCursor,
+                               name: &str,
+                               strings: &mut StringPool|
+     -> Result<Vec<(i32, u16)>> {
+        cur.seek_after(name)?;
+        cur.seek_after("= &[")?;
+        let mut out = Vec::new();
+        while cur.peek() != Some(b']') {
+            cur.expect_byte(b'(')?;
+            let k = cur.parse_i32()?;
+            cur.expect_byte(b',')?;
+            let v = cur.parse_str()?;
+            if cur.peek() == Some(b',') {
+                cur.pos += 1;
+            }
+            cur.expect_byte(b')')?;
+            out.push((k, strings.intern(&v)));
+            if cur.peek() == Some(b',') {
+                cur.pos += 1;
+            }
+        }
+        Ok(out)
+    };
+
+    // 6-8. ITEM_NAMES_BY_ID, POTION_NAMES_BY_ID, SPAWN_EGG_NAME_BY_ID
+    let item_names_by_id = parse_i32_str_table(&mut cur, "static ITEM_NAMES_BY_ID:", &mut strings)?;
+    let potion_names_by_id =
+        parse_i32_str_table(&mut cur, "static POTION_NAMES_BY_ID:", &mut strings)?;
+    let spawn_egg_name_by_id =
+        parse_i32_str_table(&mut cur, "static SPAWN_EGG_NAME_BY_ID:", &mut strings)?;
+
+    let mut buf = Vec::with_capacity(96 * 1024);
+    strings.write_to(&mut buf);
+
+    buf.extend_from_slice(&(kv_lists.len() as u16).to_le_bytes());
+    for kvl in &kv_lists {
+        buf.push(u8::try_from(kvl.len()).expect("kv_list > 255"));
+        for &(k, v) in kvl {
+            buf.extend_from_slice(&k.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    buf.extend_from_slice(&(regs.len() as u16).to_le_bytes());
+    for (id, fname, fprops, pres) in &regs {
+        buf.extend_from_slice(&id.to_le_bytes());
+        buf.extend_from_slice(&fname.to_le_bytes());
+        buf.extend_from_slice(&fprops.to_le_bytes());
+        buf.push(u8::try_from(pres.len()).expect("pres > 255"));
+        for &(pn, pp) in pres {
+            buf.extend_from_slice(&pn.to_le_bytes());
+            buf.extend_from_slice(&pp.to_le_bytes());
+        }
+    }
+
+    let write_pair_tbl = |buf: &mut Vec<u8>, tbl: &[(u16, u16)]| {
+        buf.extend_from_slice(&(tbl.len() as u16).to_le_bytes());
+        for &(k, v) in tbl {
+            buf.extend_from_slice(&k.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    };
+    write_pair_tbl(&mut buf, &flatten_item_map);
+    buf.extend_from_slice(&(items_with_damage.len() as u16).to_le_bytes());
+    for &s in &items_with_damage {
+        buf.extend_from_slice(&s.to_le_bytes());
+    }
+    write_pair_tbl(&mut buf, &spawn_egg_map);
+
+    buf.extend_from_slice(&(entity_block_name_to_id.len() as u16).to_le_bytes());
+    for &(k, v) in &entity_block_name_to_id {
+        buf.extend_from_slice(&k.to_le_bytes());
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    let write_i32_str_tbl = |buf: &mut Vec<u8>, tbl: &[(i32, u16)]| {
+        buf.extend_from_slice(&(tbl.len() as u16).to_le_bytes());
+        for &(k, v) in tbl {
+            buf.extend_from_slice(&k.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    };
+    write_i32_str_tbl(&mut buf, &item_names_by_id);
+    write_i32_str_tbl(&mut buf, &potion_names_by_id);
+    write_i32_str_tbl(&mut buf, &spawn_egg_name_by_id);
+
+    let blob_path = Path::new(out_dir).join("flattening_data.bin.z");
+    let compressed_len = write_deflate_blob(&blob_path, &buf)?;
+    println!(
+        "cargo:warning=flattening data: packed {} regs ({} B raw -> {} B deflate)",
+        regs.len(),
+        buf.len(),
+        compressed_len
     );
     Ok(())
 }
@@ -828,6 +1239,7 @@ fn main() -> Result<()> {
 
     generate_block_table(&out_dir, &java_blocks, &colors)?;
     generate_bedrock_mappings(&out_dir, &data_dir)?;
+    generate_flattening_data(&out_dir, &manifest_dir)?;
 
     Ok(())
 }

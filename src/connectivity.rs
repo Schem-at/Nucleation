@@ -345,7 +345,7 @@ impl UniversalSchematic {
             groups.entry(r).or_default().push(i);
         }
         let mut groups = groups.into_values().collect::<Vec<_>>();
-        groups.sort_by_key(|indices| indices[0]);
+        groups.sort_unstable_by_key(|indices| indices[0]);
 
         groups
             .into_iter()
@@ -435,7 +435,7 @@ impl UniversalSchematic {
                 groups.push((fragment_index, vec![fragment_index]));
             }
         }
-        groups.sort_by_key(|(anchor, _)| *anchor);
+        groups.sort_unstable_by_key(|(anchor, _)| *anchor);
 
         groups
             .into_iter()

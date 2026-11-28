@@ -766,6 +766,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "legacy-upgrade")]
     #[test]
     fn classic_piston_states_match_java_flattening_for_all_valid_metadata() {
         // Independent table extracted from Java's flattening converter, not

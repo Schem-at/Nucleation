@@ -240,6 +240,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+      - name: Install nightly rust-src, binaryen (wasm-opt), and Bun for optimal WASM packaging
+        run: |
+          rustup toolchain install nightly --profile minimal --component rust-src --target wasm32-unknown-unknown
+          sudo apt-get update && sudo apt-get install -y binaryen
+      - uses: oven-sh/setup-bun@v2
       - uses: Swatinem/rust-cache@v2
       - name: Assemble npm package
         run: |

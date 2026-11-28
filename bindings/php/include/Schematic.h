@@ -11,6 +11,7 @@
 #include "BlockState.d.h"
 #include "Dimensions.d.h"
 #include "NucleationError.d.h"
+#include "SchematicBytes.d.h"
 #include "SchematicSplitResult.d.h"
 
 #include "Schematic.d.h"
@@ -70,17 +71,26 @@ Schematic_from_litematic_result Schematic_from_litematic(DiplomatU8View data);
 typedef struct Schematic_to_litematic_b64_result {union { NucleationError err;}; bool is_ok;} Schematic_to_litematic_b64_result;
 Schematic_to_litematic_b64_result Schematic_to_litematic_b64(const Schematic* self, DiplomatWrite* write);
 
+typedef struct Schematic_to_litematic_bytes_result {union {SchematicBytes* ok; NucleationError err;}; bool is_ok;} Schematic_to_litematic_bytes_result;
+Schematic_to_litematic_bytes_result Schematic_to_litematic_bytes(const Schematic* self);
+
 typedef struct Schematic_from_schematic_result {union {Schematic* ok; NucleationError err;}; bool is_ok;} Schematic_from_schematic_result;
 Schematic_from_schematic_result Schematic_from_schematic(DiplomatU8View data);
 
 typedef struct Schematic_to_schematic_b64_result {union { NucleationError err;}; bool is_ok;} Schematic_to_schematic_b64_result;
 Schematic_to_schematic_b64_result Schematic_to_schematic_b64(const Schematic* self, DiplomatWrite* write);
 
+typedef struct Schematic_to_schematic_bytes_result {union {SchematicBytes* ok; NucleationError err;}; bool is_ok;} Schematic_to_schematic_bytes_result;
+Schematic_to_schematic_bytes_result Schematic_to_schematic_bytes(const Schematic* self);
+
 typedef struct Schematic_from_snapshot_result {union {Schematic* ok; NucleationError err;}; bool is_ok;} Schematic_from_snapshot_result;
 Schematic_from_snapshot_result Schematic_from_snapshot(DiplomatU8View data);
 
 typedef struct Schematic_to_snapshot_b64_result {union { NucleationError err;}; bool is_ok;} Schematic_to_snapshot_b64_result;
 Schematic_to_snapshot_b64_result Schematic_to_snapshot_b64(const Schematic* self, DiplomatWrite* write);
+
+typedef struct Schematic_to_snapshot_bytes_result {union {SchematicBytes* ok; NucleationError err;}; bool is_ok;} Schematic_to_snapshot_bytes_result;
+Schematic_to_snapshot_bytes_result Schematic_to_snapshot_bytes(const Schematic* self);
 
 typedef struct Schematic_from_mcstructure_result {union {Schematic* ok; NucleationError err;}; bool is_ok;} Schematic_from_mcstructure_result;
 Schematic_from_mcstructure_result Schematic_from_mcstructure(DiplomatU8View data);

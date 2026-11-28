@@ -3,6 +3,7 @@ import { BlockPos } from "./BlockPos.mjs"
 import { BlockState } from "./BlockState.mjs"
 import { Dimensions } from "./Dimensions.mjs"
 import { NucleationError } from "./NucleationError.mjs"
+import { SchematicBytes } from "./SchematicBytes.mjs"
 import { SchematicSplitResult } from "./SchematicSplitResult.mjs"
 import wasm from "./diplomat-wasm.mjs";
 import * as diplomatRuntime from "./diplomat-runtime.mjs";
@@ -409,6 +410,29 @@ export class Schematic {
     }
 
     /**
+     * The schematic as raw Litematic bytes (zero Base64 overhead).
+     */
+    toLitematicBytes() {
+        const diplomatReceive = new diplomatRuntime.DiplomatReceiveBuf(wasm, 5, 4, true);
+
+
+        const result = wasm.Schematic_to_litematic_bytes(diplomatReceive.buffer, this.ffiValue);
+
+        try {
+            if (!diplomatReceive.resultFlag) {
+                const cause = new NucleationError(diplomatRuntime.internalConstructor, diplomatRuntime.enumDiscriminant(wasm, diplomatReceive.buffer));
+                throw new globalThis.Error('NucleationError.' + cause.value, { cause });
+            }
+            return new SchematicBytes(diplomatRuntime.internalConstructor, diplomatRuntime.ptrRead(wasm, diplomatReceive.buffer), []);
+        }
+
+        finally {
+            diplomatRuntime.FUNCTION_PARAM_ALLOC.clean();
+            diplomatReceive.free();
+        }
+    }
+
+    /**
      * Build a schematic from classic `.schematic` data.
      */
     static fromSchematic(data) {
@@ -463,6 +487,29 @@ export class Schematic {
     }
 
     /**
+     * The schematic as raw `.schem` bytes (zero Base64 overhead).
+     */
+    toSchematicBytes() {
+        const diplomatReceive = new diplomatRuntime.DiplomatReceiveBuf(wasm, 5, 4, true);
+
+
+        const result = wasm.Schematic_to_schematic_bytes(diplomatReceive.buffer, this.ffiValue);
+
+        try {
+            if (!diplomatReceive.resultFlag) {
+                const cause = new NucleationError(diplomatRuntime.internalConstructor, diplomatRuntime.enumDiscriminant(wasm, diplomatReceive.buffer));
+                throw new globalThis.Error('NucleationError.' + cause.value, { cause });
+            }
+            return new SchematicBytes(diplomatRuntime.internalConstructor, diplomatRuntime.ptrRead(wasm, diplomatReceive.buffer), []);
+        }
+
+        finally {
+            diplomatRuntime.FUNCTION_PARAM_ALLOC.clean();
+            diplomatReceive.free();
+        }
+    }
+
+    /**
      * Build a schematic from snapshot (fast binary) data.
      */
     static fromSnapshot(data) {
@@ -513,6 +560,29 @@ export class Schematic {
             diplomatRuntime.FUNCTION_PARAM_ALLOC.clean();
             diplomatReceive.free();
             write.free();
+        }
+    }
+
+    /**
+     * The schematic as raw snapshot (fast binary) bytes (zero Base64 overhead).
+     */
+    toSnapshotBytes() {
+        const diplomatReceive = new diplomatRuntime.DiplomatReceiveBuf(wasm, 5, 4, true);
+
+
+        const result = wasm.Schematic_to_snapshot_bytes(diplomatReceive.buffer, this.ffiValue);
+
+        try {
+            if (!diplomatReceive.resultFlag) {
+                const cause = new NucleationError(diplomatRuntime.internalConstructor, diplomatRuntime.enumDiscriminant(wasm, diplomatReceive.buffer));
+                throw new globalThis.Error('NucleationError.' + cause.value, { cause });
+            }
+            return new SchematicBytes(diplomatRuntime.internalConstructor, diplomatRuntime.ptrRead(wasm, diplomatReceive.buffer), []);
+        }
+
+        finally {
+            diplomatRuntime.FUNCTION_PARAM_ALLOC.clean();
+            diplomatReceive.free();
         }
     }
 

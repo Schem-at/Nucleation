@@ -435,7 +435,7 @@ impl Structure {
             }
         }
         for group in [&mut solid, &mut other, &mut entities] {
-            group.sort_by_key(|p| (p.y, p.x, p.z));
+            group.sort_unstable_by_key(|p| (p.y, p.x, p.z));
         }
         solid.reserve(other.len() + entities.len());
         solid.extend(other);
@@ -1418,7 +1418,7 @@ impl<'a> Parser<'a> {
         }
         // Properties are sorted so the descriptor is canonical: the same state must
         // intern to the same id however the file happened to order them.
-        properties.sort();
+        properties.sort_unstable();
         if properties.is_empty() {
             return Ok(name);
         }

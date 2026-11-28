@@ -13,6 +13,8 @@
 
 namespace diplomat::capi { struct BlockState; }
 class BlockState;
+namespace diplomat::capi { struct SchematicBytes; }
+class SchematicBytes;
 namespace diplomat::capi { struct SchematicSplitResult; }
 class SchematicSplitResult;
 struct BlockPos;
@@ -169,6 +171,11 @@ public:
   inline diplomat::result<std::monostate, NucleationError> to_litematic_b64_write(W& writeable_output) const;
 
   /**
+   * The schematic as raw Litematic bytes (zero Base64 overhead).
+   */
+  inline diplomat::result<std::unique_ptr<SchematicBytes>, NucleationError> to_litematic_bytes() const;
+
+  /**
    * Build a schematic from classic `.schematic` data.
    */
   inline static diplomat::result<std::unique_ptr<Schematic>, NucleationError> from_schematic(diplomat::span<const uint8_t> data);
@@ -181,6 +188,11 @@ public:
   inline diplomat::result<std::monostate, NucleationError> to_schematic_b64_write(W& writeable_output) const;
 
   /**
+   * The schematic as raw `.schem` bytes (zero Base64 overhead).
+   */
+  inline diplomat::result<std::unique_ptr<SchematicBytes>, NucleationError> to_schematic_bytes() const;
+
+  /**
    * Build a schematic from snapshot (fast binary) data.
    */
   inline static diplomat::result<std::unique_ptr<Schematic>, NucleationError> from_snapshot(diplomat::span<const uint8_t> data);
@@ -191,6 +203,11 @@ public:
   inline diplomat::result<std::string, NucleationError> to_snapshot_b64() const;
   template<typename W>
   inline diplomat::result<std::monostate, NucleationError> to_snapshot_b64_write(W& writeable_output) const;
+
+  /**
+   * The schematic as raw snapshot (fast binary) bytes (zero Base64 overhead).
+   */
+  inline diplomat::result<std::unique_ptr<SchematicBytes>, NucleationError> to_snapshot_bytes() const;
 
   /**
    * Build a schematic from McStructure (Bedrock) data.

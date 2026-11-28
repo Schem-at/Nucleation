@@ -2,9 +2,8 @@
 
 use std::collections::HashMap;
 
-use rustfft::{num_complex::Complex, FftPlanner};
-
 use crate::diff::{AlignOptions, Cell, IVec3};
+use crate::utils::fft::{fft_3d, Complex32};
 
 /// Hough anchor-voting. Returns (best translation, peak/runner-up margin).
 /// margin is `f32::INFINITY` for a single candidate, `0.0` when there are no
@@ -42,7 +41,7 @@ pub fn hough_translate(a: &[Cell], b: &[Cell], opts: &AlignOptions) -> (IVec3, f
         return ((0, 0, 0), 0.0);
     }
     let mut ranked: Vec<(IVec3, u32)> = votes.into_iter().collect();
-    ranked.sort_by(|x, y| y.1.cmp(&x.1));
+    ranked.sort_unstable_by(|x, y| y.1.cmp(&x.1));
     let best = ranked[0];
     let margin = match ranked.get(1) {
         Some(second) if second.1 > 0 => best.1 as f32 / second.1 as f32,
@@ -89,29 +88,33 @@ fn occupancy(cells: &[Cell], limit: usize, stride: usize) -> Option<([usize; 3],
 /// Cross-correlate two occupancy grids and return the integer shift (in grid
 /// cells) that best maps `a` onto `b` (peak of the FFT cross-correlation).
 fn correlate(da: [usize; 3], ga: &[f32], db: [usize; 3], gb: &[f32]) -> IVec3 {
-    let n = [da[0] + db[0], da[1] + db[1], da[2] + db[2]];
+    let n = [
+        (2 * da[0].max(db[0])).next_power_of_two(),
+        (2 * da[1].max(db[1])).next_power_of_two(),
+        (2 * da[2].max(db[2])).next_power_of_two(),
+    ];
     let total = n[0] * n[1] * n[2];
-    let mut ca = vec![Complex::new(0.0, 0.0); total];
-    let mut cb = vec![Complex::new(0.0, 0.0); total];
+    let mut ca = vec![Complex32::new(0.0, 0.0); total];
+    let mut cb = vec![Complex32::new(0.0, 0.0); total];
     let idx = |i: usize, j: usize, k: usize| i + n[0] * (j + n[1] * k);
     for k in 0..da[2] {
         for j in 0..da[1] {
             for i in 0..da[0] {
-                ca[idx(i, j, k)] = Complex::new(ga[i + da[0] * (j + da[1] * k)], 0.0);
+                ca[idx(i, j, k)] = Complex32::new(ga[i + da[0] * (j + da[1] * k)], 0.0);
             }
         }
     }
     for k in 0..db[2] {
         for j in 0..db[1] {
             for i in 0..db[0] {
-                cb[idx(i, j, k)] = Complex::new(gb[i + db[0] * (j + db[1] * k)], 0.0);
+                cb[idx(i, j, k)] = Complex32::new(gb[i + db[0] * (j + db[1] * k)], 0.0);
             }
         }
     }
-    fft3d(&mut ca, n, false);
-    fft3d(&mut cb, n, false);
-    let mut prod: Vec<Complex<f32>> = ca.iter().zip(&cb).map(|(x, y)| x.conj() * y).collect();
-    fft3d(&mut prod, n, true);
+    fft_3d(&mut ca, n, false);
+    fft_3d(&mut cb, n, false);
+    let mut prod: Vec<Complex32> = ca.iter().zip(&cb).map(|(x, y)| x.conj().mul(*y)).collect();
+    fft_3d(&mut prod, n, true);
     let mut best = (0usize, f32::MIN);
     for (i, v) in prod.iter().enumerate() {
         if v.re > best.1 {
@@ -129,62 +132,6 @@ fn correlate(da: [usize; 3], ga: &[f32], db: [usize; 3], gb: &[f32]) -> IVec3 {
         }
     };
     (unwrap(li, n[0]), unwrap(lj, n[1]), unwrap(lk, n[2]))
-}
-
-fn fft3d(cube: &mut [Complex<f32>], n: [usize; 3], inverse: bool) {
-    let mut planner = FftPlanner::<f32>::new();
-    let idx = |i: usize, j: usize, k: usize| i + n[0] * (j + n[1] * k);
-    let fx = if inverse {
-        planner.plan_fft_inverse(n[0])
-    } else {
-        planner.plan_fft_forward(n[0])
-    };
-    let mut lx = vec![Complex::new(0.0, 0.0); n[0]];
-    for k in 0..n[2] {
-        for j in 0..n[1] {
-            for i in 0..n[0] {
-                lx[i] = cube[idx(i, j, k)];
-            }
-            fx.process(&mut lx);
-            for i in 0..n[0] {
-                cube[idx(i, j, k)] = lx[i];
-            }
-        }
-    }
-    let fy = if inverse {
-        planner.plan_fft_inverse(n[1])
-    } else {
-        planner.plan_fft_forward(n[1])
-    };
-    let mut ly = vec![Complex::new(0.0, 0.0); n[1]];
-    for k in 0..n[2] {
-        for i in 0..n[0] {
-            for j in 0..n[1] {
-                ly[j] = cube[idx(i, j, k)];
-            }
-            fy.process(&mut ly);
-            for j in 0..n[1] {
-                cube[idx(i, j, k)] = ly[j];
-            }
-        }
-    }
-    let fz = if inverse {
-        planner.plan_fft_inverse(n[2])
-    } else {
-        planner.plan_fft_forward(n[2])
-    };
-    let mut lz = vec![Complex::new(0.0, 0.0); n[2]];
-    for j in 0..n[1] {
-        for i in 0..n[0] {
-            for k in 0..n[2] {
-                lz[k] = cube[idx(i, j, k)];
-            }
-            fz.process(&mut lz);
-            for k in 0..n[2] {
-                cube[idx(i, j, k)] = lz[k];
-            }
-        }
-    }
 }
 
 /// FFT cross-correlation: exact translation aligning A-cells onto B-cells, or

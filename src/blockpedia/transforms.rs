@@ -314,7 +314,7 @@ impl BlockTransforms {
             }
         }
 
-        variants.sort();
+        variants.sort_unstable();
         variants.dedup();
         Ok(variants)
     }

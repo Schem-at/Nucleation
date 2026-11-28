@@ -1768,6 +1768,7 @@ fn collect_region_blocks(
     min: &mut [f32; 3],
     max: &mut [f32; 3],
 ) {
+    #[cfg(not(target_arch = "wasm32"))]
     use rayon::prelude::*;
     let _prof = std::env::var("NUCLEATION_MESH_PROFILE").is_ok();
 
@@ -1790,26 +1791,29 @@ fn collect_region_blocks(
         })
         .collect();
 
-    // Parallel volume scan: emit (pos, global_palette_index) for each non-air
-    // block. No per-block InputBlock construction — just an index lookup.
+    // Parallel volume scan (sequential on wasm32): emit (pos, global_palette_index)
+    // for each non-air block. No per-block InputBlock construction — just an index lookup.
     let t_scan = prof_now();
-    let collected: Vec<(MesherBlockPosition, u32, i32, i32, i32)> = (0..region.volume())
-        .into_par_iter()
-        .filter_map(|index| {
-            let (x, y, z) = region.bounds_cell(index);
-            let idx = region.get_block_index(x, y, z)?;
-            if is_air[idx] {
-                return None;
-            }
-            Some((
-                MesherBlockPosition::new(x, y, z),
-                base + idx as u32,
-                x,
-                y,
-                z,
-            ))
-        })
-        .collect();
+    let scan_cell = |index: usize| {
+        let (x, y, z) = region.bounds_cell(index);
+        let idx = region.get_block_index(x, y, z)?;
+        if is_air[idx] {
+            return None;
+        }
+        Some((
+            MesherBlockPosition::new(x, y, z),
+            base + idx as u32,
+            x,
+            y,
+            z,
+        ))
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let collected: Vec<(MesherBlockPosition, u32, i32, i32, i32)> =
+        (0..region.volume()).into_par_iter().filter_map(scan_cell).collect();
+    #[cfg(target_arch = "wasm32")]
+    let collected: Vec<(MesherBlockPosition, u32, i32, i32, i32)> =
+        (0..region.volume()).filter_map(scan_cell).collect();
     if _prof {
         if let Some(t) = t_scan {
             eprintln!("PROFILE\t  scan\t{}", t.elapsed().as_micros());

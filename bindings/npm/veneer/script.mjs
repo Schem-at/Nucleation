@@ -222,18 +222,65 @@ export class NucleationScriptSession {
     return id;
   }
 
-  registerSchematic(schem) {
+  registerSchematic(schem, options = {}) {
     return this._alloc(this.schematics, "sch", {
       schem,
       prepared: new Map(),
       batch: [],
+      shared: Boolean(options && options.shared),
     });
+  }
+
+  /**
+   * Mark a schematic handle as shared (copy-on-write). Read-only consumers pay
+   * zero clone cost; the first mutating operation lazily deep-clones the
+   * underlying Rust Schematic before writing.
+   */
+  markSchematicShared(id) {
+    const entry = this.getSchematicEntry(id);
+    this.flushSchematic(id);
+    entry.shared = true;
+  }
+
+  /** Lazily detach a shared (CoW) schematic before any mutating operation. */
+  ensureSchematicMutable(id) {
+    const entry = this.getSchematicEntry(id);
+    if (!entry.shared) return entry;
+    this.flushSchematic(id);
+    const src = entry.schem;
+    let cloned;
+    if (typeof src.deepClone === "function") {
+      cloned = src.deepClone();
+    } else if (this.nuc && this.nuc.Schematic) {
+      let name = "";
+      try { name = src.name?.() ?? ""; } catch { name = ""; }
+      cloned = this.nuc.Schematic.create(name);
+      try {
+        const count = typeof src.blockCount === "function" ? src.blockCount() : 1;
+        if (count > 0 && typeof src.boundingBoxJson === "function" && typeof cloned.copyRegion === "function") {
+          const [x0, y0, z0, x1, y1, z1] = JSON.parse(src.boundingBoxJson());
+          cloned.copyRegion(src, x0, y0, z0, x1, y1, z1, x0, y0, z0, "[]");
+        }
+      } catch {
+        /* empty schematic */
+      }
+    } else {
+      cloned = src;
+    }
+    entry.schem = cloned;
+    entry.prepared.clear();
+    entry.shared = false;
+    return entry;
   }
 
   getSchematicEntry(id) {
     const entry = this.schematics.get(id);
     if (!entry) throw new Error(`Unknown Build handle: ${id}`);
     return entry;
+  }
+
+  getSchematicEntryMut(id) {
+    return this.ensureSchematicMutable(id);
   }
 
   /** Flush any pending auto-batched `set(x,y,z,block)` writes into Rust in one WASM call. */
@@ -254,6 +301,12 @@ export class NucleationScriptSession {
   getSchematic(id) {
     this.flushSchematic(id);
     return this.getSchematicEntry(id).schem;
+  }
+
+  getSchematicMut(id) {
+    const entry = this.ensureSchematicMutable(id);
+    this.flushSchematic(id);
+    return entry.schem;
   }
 
   getGrid(id) {
@@ -313,7 +366,7 @@ export class NucleationScriptSession {
       buildCreate: (name = "build") => s.registerSchematic(nuc.Schematic.create(String(name))),
 
       buildSet: (id, x, y, z, block) => {
-        const entry = s.getSchematicEntry(id);
+        const entry = s.getSchematicEntryMut(id);
         const ix = Math.trunc(Number(x));
         const iy = Math.trunc(Number(y));
         const iz = Math.trunc(Number(z));
@@ -340,7 +393,7 @@ export class NucleationScriptSession {
       },
 
       buildBox: (id, x1, y1, z1, x2, y2, z2, block) => {
-        const schem = s.getSchematic(id);
+        const schem = s.getSchematicMut(id);
         schem.fillCuboid(
           Math.trunc(Number(x1)),
           Math.trunc(Number(y1)),
@@ -355,7 +408,7 @@ export class NucleationScriptSession {
 
       buildHollowBox: (id, x1, y1, z1, x2, y2, z2, block) =>
         Number(
-          s.getSchematic(id).hollowBox(
+          s.getSchematicMut(id).hollowBox(
             Math.trunc(Number(x1)),
             Math.trunc(Number(y1)),
             Math.trunc(Number(z1)),
@@ -368,7 +421,7 @@ export class NucleationScriptSession {
 
       buildWalls: (id, x1, y1, z1, x2, y2, z2, block) =>
         Number(
-          s.getSchematic(id).boxWalls(
+          s.getSchematicMut(id).boxWalls(
             Math.trunc(Number(x1)),
             Math.trunc(Number(y1)),
             Math.trunc(Number(z1)),
@@ -380,7 +433,7 @@ export class NucleationScriptSession {
         ),
 
       buildSphere: (id, cx, cy, cz, r, block) => {
-        s.getSchematic(id).fillSphere(
+        s.getSchematicMut(id).fillSphere(
           Number(cx),
           Number(cy),
           Number(cz),
@@ -392,7 +445,7 @@ export class NucleationScriptSession {
 
       buildLine: (id, x1, y1, z1, x2, y2, z2, block) =>
         Number(
-          s.getSchematic(id).drawLine(
+          s.getSchematicMut(id).drawLine(
             Math.trunc(Number(x1)),
             Math.trunc(Number(y1)),
             Math.trunc(Number(z1)),
@@ -404,7 +457,7 @@ export class NucleationScriptSession {
         ),
 
       buildPaste: (id, otherId, dx, dy, dz, skipAir = true) => {
-        const dst = s.getSchematic(id);
+        const dst = s.getSchematicMut(id);
         const src = s.getSchematic(otherId);
         dst.pasteSchematic(
           src,
@@ -417,7 +470,7 @@ export class NucleationScriptSession {
       },
 
       buildFillExpr: (id, bounds, expr, palette) => {
-        const schem = s.getSchematic(id);
+        const schem = s.getSchematicMut(id);
         if (!Array.isArray(bounds) || bounds.length !== 6) {
           throw new Error("fillExpr bounds must be [minX, minY, minZ, maxX, maxY, maxZ]");
         }
@@ -441,7 +494,7 @@ export class NucleationScriptSession {
         for (const [k, v] of Object.entries(mapping || {})) {
           normalized[normalizeBlockId(k)] = normalizeBlockId(v);
         }
-        const entry = s.getSchematicEntry(id);
+        const entry = s.getSchematicEntryMut(id);
         s.flushSchematic(id);
         entry.prepared.clear();
         return Number(entry.schem.replaceBlocksJson(JSON.stringify(normalized)));
@@ -453,19 +506,19 @@ export class NucleationScriptSession {
       buildBlockCount: (id) => Number(s.getSchematic(id).blockCount()),
 
       buildRotateY: (id, deg = 90) => {
-        s.getSchematic(id).rotateY(Math.trunc(Number(deg)));
+        s.getSchematicMut(id).rotateY(Math.trunc(Number(deg)));
         return true;
       },
       buildFlipX: (id) => {
-        s.getSchematic(id).flipX();
+        s.getSchematicMut(id).flipX();
         return true;
       },
       buildFlipZ: (id) => {
-        s.getSchematic(id).flipZ();
+        s.getSchematicMut(id).flipZ();
         return true;
       },
       buildTranslate: (id, dx, dy, dz) => {
-        s.getSchematic(id).translate(
+        s.getSchematicMut(id).translate(
           Math.trunc(Number(dx)),
           Math.trunc(Number(dy)),
           Math.trunc(Number(dz)),

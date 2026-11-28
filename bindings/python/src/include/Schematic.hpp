@@ -15,6 +15,7 @@
 #include "BlockState.hpp"
 #include "Dimensions.hpp"
 #include "NucleationError.hpp"
+#include "SchematicBytes.hpp"
 #include "SchematicSplitResult.hpp"
 #include "diplomat_runtime.hpp"
 
@@ -73,17 +74,26 @@ namespace capi {
     typedef struct Schematic_to_litematic_b64_result {union { nucleation::capi::NucleationError err;}; bool is_ok;} Schematic_to_litematic_b64_result;
     Schematic_to_litematic_b64_result Schematic_to_litematic_b64(const nucleation::capi::Schematic* self, nucleation::diplomat::capi::DiplomatWrite* write);
 
+    typedef struct Schematic_to_litematic_bytes_result {union {nucleation::capi::SchematicBytes* ok; nucleation::capi::NucleationError err;}; bool is_ok;} Schematic_to_litematic_bytes_result;
+    Schematic_to_litematic_bytes_result Schematic_to_litematic_bytes(const nucleation::capi::Schematic* self);
+
     typedef struct Schematic_from_schematic_result {union {nucleation::capi::Schematic* ok; nucleation::capi::NucleationError err;}; bool is_ok;} Schematic_from_schematic_result;
     Schematic_from_schematic_result Schematic_from_schematic(nucleation::diplomat::capi::DiplomatU8View data);
 
     typedef struct Schematic_to_schematic_b64_result {union { nucleation::capi::NucleationError err;}; bool is_ok;} Schematic_to_schematic_b64_result;
     Schematic_to_schematic_b64_result Schematic_to_schematic_b64(const nucleation::capi::Schematic* self, nucleation::diplomat::capi::DiplomatWrite* write);
 
+    typedef struct Schematic_to_schematic_bytes_result {union {nucleation::capi::SchematicBytes* ok; nucleation::capi::NucleationError err;}; bool is_ok;} Schematic_to_schematic_bytes_result;
+    Schematic_to_schematic_bytes_result Schematic_to_schematic_bytes(const nucleation::capi::Schematic* self);
+
     typedef struct Schematic_from_snapshot_result {union {nucleation::capi::Schematic* ok; nucleation::capi::NucleationError err;}; bool is_ok;} Schematic_from_snapshot_result;
     Schematic_from_snapshot_result Schematic_from_snapshot(nucleation::diplomat::capi::DiplomatU8View data);
 
     typedef struct Schematic_to_snapshot_b64_result {union { nucleation::capi::NucleationError err;}; bool is_ok;} Schematic_to_snapshot_b64_result;
     Schematic_to_snapshot_b64_result Schematic_to_snapshot_b64(const nucleation::capi::Schematic* self, nucleation::diplomat::capi::DiplomatWrite* write);
+
+    typedef struct Schematic_to_snapshot_bytes_result {union {nucleation::capi::SchematicBytes* ok; nucleation::capi::NucleationError err;}; bool is_ok;} Schematic_to_snapshot_bytes_result;
+    Schematic_to_snapshot_bytes_result Schematic_to_snapshot_bytes(const nucleation::capi::Schematic* self);
 
     typedef struct Schematic_from_mcstructure_result {union {nucleation::capi::Schematic* ok; nucleation::capi::NucleationError err;}; bool is_ok;} Schematic_from_mcstructure_result;
     Schematic_from_mcstructure_result Schematic_from_mcstructure(nucleation::diplomat::capi::DiplomatU8View data);
@@ -647,6 +657,11 @@ inline nucleation::diplomat::result<std::monostate, nucleation::NucleationError>
     return result.is_ok ? nucleation::diplomat::result<std::monostate, nucleation::NucleationError>(nucleation::diplomat::Ok<std::monostate>()) : nucleation::diplomat::result<std::monostate, nucleation::NucleationError>(nucleation::diplomat::Err<nucleation::NucleationError>(nucleation::NucleationError::FromFFI(result.err)));
 }
 
+inline nucleation::diplomat::result<std::unique_ptr<nucleation::SchematicBytes>, nucleation::NucleationError> nucleation::Schematic::to_litematic_bytes() const {
+    auto result = nucleation::capi::Schematic_to_litematic_bytes(this->AsFFI());
+    return result.is_ok ? nucleation::diplomat::result<std::unique_ptr<nucleation::SchematicBytes>, nucleation::NucleationError>(nucleation::diplomat::Ok<std::unique_ptr<nucleation::SchematicBytes>>(std::unique_ptr<nucleation::SchematicBytes>(nucleation::SchematicBytes::FromFFI(result.ok)))) : nucleation::diplomat::result<std::unique_ptr<nucleation::SchematicBytes>, nucleation::NucleationError>(nucleation::diplomat::Err<nucleation::NucleationError>(nucleation::NucleationError::FromFFI(result.err)));
+}
+
 inline nucleation::diplomat::result<std::unique_ptr<nucleation::Schematic>, nucleation::NucleationError> nucleation::Schematic::from_schematic(nucleation::diplomat::span<const uint8_t> data) {
     auto result = nucleation::capi::Schematic_from_schematic({data.data(), data.size()});
     return result.is_ok ? nucleation::diplomat::result<std::unique_ptr<nucleation::Schematic>, nucleation::NucleationError>(nucleation::diplomat::Ok<std::unique_ptr<nucleation::Schematic>>(std::unique_ptr<nucleation::Schematic>(nucleation::Schematic::FromFFI(result.ok)))) : nucleation::diplomat::result<std::unique_ptr<nucleation::Schematic>, nucleation::NucleationError>(nucleation::diplomat::Err<nucleation::NucleationError>(nucleation::NucleationError::FromFFI(result.err)));
@@ -667,6 +682,11 @@ inline nucleation::diplomat::result<std::monostate, nucleation::NucleationError>
     return result.is_ok ? nucleation::diplomat::result<std::monostate, nucleation::NucleationError>(nucleation::diplomat::Ok<std::monostate>()) : nucleation::diplomat::result<std::monostate, nucleation::NucleationError>(nucleation::diplomat::Err<nucleation::NucleationError>(nucleation::NucleationError::FromFFI(result.err)));
 }
 
+inline nucleation::diplomat::result<std::unique_ptr<nucleation::SchematicBytes>, nucleation::NucleationError> nucleation::Schematic::to_schematic_bytes() const {
+    auto result = nucleation::capi::Schematic_to_schematic_bytes(this->AsFFI());
+    return result.is_ok ? nucleation::diplomat::result<std::unique_ptr<nucleation::SchematicBytes>, nucleation::NucleationError>(nucleation::diplomat::Ok<std::unique_ptr<nucleation::SchematicBytes>>(std::unique_ptr<nucleation::SchematicBytes>(nucleation::SchematicBytes::FromFFI(result.ok)))) : nucleation::diplomat::result<std::unique_ptr<nucleation::SchematicBytes>, nucleation::NucleationError>(nucleation::diplomat::Err<nucleation::NucleationError>(nucleation::NucleationError::FromFFI(result.err)));
+}
+
 inline nucleation::diplomat::result<std::unique_ptr<nucleation::Schematic>, nucleation::NucleationError> nucleation::Schematic::from_snapshot(nucleation::diplomat::span<const uint8_t> data) {
     auto result = nucleation::capi::Schematic_from_snapshot({data.data(), data.size()});
     return result.is_ok ? nucleation::diplomat::result<std::unique_ptr<nucleation::Schematic>, nucleation::NucleationError>(nucleation::diplomat::Ok<std::unique_ptr<nucleation::Schematic>>(std::unique_ptr<nucleation::Schematic>(nucleation::Schematic::FromFFI(result.ok)))) : nucleation::diplomat::result<std::unique_ptr<nucleation::Schematic>, nucleation::NucleationError>(nucleation::diplomat::Err<nucleation::NucleationError>(nucleation::NucleationError::FromFFI(result.err)));
@@ -685,6 +705,11 @@ inline nucleation::diplomat::result<std::monostate, nucleation::NucleationError>
     auto result = nucleation::capi::Schematic_to_snapshot_b64(this->AsFFI(),
         &write);
     return result.is_ok ? nucleation::diplomat::result<std::monostate, nucleation::NucleationError>(nucleation::diplomat::Ok<std::monostate>()) : nucleation::diplomat::result<std::monostate, nucleation::NucleationError>(nucleation::diplomat::Err<nucleation::NucleationError>(nucleation::NucleationError::FromFFI(result.err)));
+}
+
+inline nucleation::diplomat::result<std::unique_ptr<nucleation::SchematicBytes>, nucleation::NucleationError> nucleation::Schematic::to_snapshot_bytes() const {
+    auto result = nucleation::capi::Schematic_to_snapshot_bytes(this->AsFFI());
+    return result.is_ok ? nucleation::diplomat::result<std::unique_ptr<nucleation::SchematicBytes>, nucleation::NucleationError>(nucleation::diplomat::Ok<std::unique_ptr<nucleation::SchematicBytes>>(std::unique_ptr<nucleation::SchematicBytes>(nucleation::SchematicBytes::FromFFI(result.ok)))) : nucleation::diplomat::result<std::unique_ptr<nucleation::SchematicBytes>, nucleation::NucleationError>(nucleation::diplomat::Err<nucleation::NucleationError>(nucleation::NucleationError::FromFFI(result.err)));
 }
 
 inline nucleation::diplomat::result<std::unique_ptr<nucleation::Schematic>, nucleation::NucleationError> nucleation::Schematic::from_mcstructure(nucleation::diplomat::span<const uint8_t> data) {
