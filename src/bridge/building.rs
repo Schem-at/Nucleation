@@ -13,6 +13,40 @@ pub mod ffi {
     use diplomat_runtime::DiplomatWrite;
     use std::fmt::Write;
 
+    /// Dithering mode for [`Palette::quantize_rgba_to_schematic`].
+    pub enum ImageDither {
+        None,
+        Bayer4,
+        FloydSteinberg,
+    }
+
+    impl ImageDither {
+        fn to_core(self) -> crate::building::ImageDither {
+            match self {
+                ImageDither::None => crate::building::ImageDither::None,
+                ImageDither::Bayer4 => crate::building::ImageDither::Bayer4,
+                ImageDither::FloydSteinberg => crate::building::ImageDither::FloydSteinberg,
+            }
+        }
+    }
+
+    /// Spatial orientation for [`Palette::quantize_rgba_to_schematic`].
+    pub enum ImageOrientation {
+        WallXy,
+        WallZy,
+        FloorXz,
+    }
+
+    impl ImageOrientation {
+        fn to_core(self) -> crate::building::ImageOrientation {
+            match self {
+                ImageOrientation::WallXy => crate::building::ImageOrientation::WallXy,
+                ImageOrientation::WallZy => crate::building::ImageOrientation::WallZy,
+                ImageOrientation::FloorXz => crate::building::ImageOrientation::FloorXz,
+            }
+        }
+    }
+
     /// Color interpolation space for gradient brushes. The old ABI passed this as
     /// `space: c_int` (`1` = Oklab, anything else = RGB).
     pub enum InterpolationSpace {
@@ -638,6 +672,35 @@ pub mod ffi {
                 .ok_or(NucleationError::NotFound)?;
             let _ = write!(out, "{}", id);
             Ok(())
+        }
+
+        /// Quantize a tightly packed RGBA8 image (`width * height * 4` bytes)
+        /// directly into a [`Schematic`] using this palette's Oklab matcher.
+        /// Pixels with `alpha < alpha_threshold` are skipped.
+        #[allow(clippy::too_many_arguments)]
+        pub fn quantize_rgba_to_schematic(
+            &self,
+            rgba: &[u8],
+            width: u32,
+            height: u32,
+            orientation: ImageOrientation,
+            dither: ImageDither,
+            alpha_threshold: u8,
+        ) -> Result<Box<Schematic>, NucleationError> {
+            crate::building::quantize_rgba_to_schematic(
+                &self.0,
+                rgba,
+                width as usize,
+                height as usize,
+                orientation.to_core(),
+                dither.to_core(),
+                alpha_threshold,
+            )
+            .map(|s| Box::new(Schematic(s)))
+            .map_err(|detail| {
+                crate::bridge::set_last_error_detail(detail);
+                NucleationError::InvalidArgument
+            })
         }
     }
 

@@ -127,6 +127,9 @@ Schematic_prepare_block_result Schematic_prepare_block(Schematic* self, Diplomat
 typedef struct Schematic_place_result {union { NucleationError err;}; bool is_ok;} Schematic_place_result;
 Schematic_place_result Schematic_place(Schematic* self, int32_t x, int32_t y, int32_t z, int32_t palette_index);
 
+typedef struct Schematic_set_blocks_raw_result {union {int32_t ok; NucleationError err;}; bool is_ok;} Schematic_set_blocks_raw_result;
+Schematic_set_blocks_raw_result Schematic_set_blocks_raw(Schematic* self, DiplomatI32View data);
+
 typedef struct Schematic_set_blocks_result {union {int32_t ok; NucleationError err;}; bool is_ok;} Schematic_set_blocks_result;
 Schematic_set_blocks_result Schematic_set_blocks(Schematic* self, DiplomatI32View positions, DiplomatStringView block_name);
 
@@ -375,6 +378,23 @@ Schematic_fill_cuboid_result Schematic_fill_cuboid(Schematic* self, int32_t min_
 
 typedef struct Schematic_fill_sphere_result {union { NucleationError err;}; bool is_ok;} Schematic_fill_sphere_result;
 Schematic_fill_sphere_result Schematic_fill_sphere(Schematic* self, float cx, float cy, float cz, float radius, DiplomatStringView block_name);
+
+typedef struct Schematic_paste_schematic_result {union { NucleationError err;}; bool is_ok;} Schematic_paste_schematic_result;
+Schematic_paste_schematic_result Schematic_paste_schematic(Schematic* self, const Schematic* source, int32_t dx, int32_t dy, int32_t dz, bool skip_air);
+
+typedef struct Schematic_hollow_box_result {union {int32_t ok; NucleationError err;}; bool is_ok;} Schematic_hollow_box_result;
+Schematic_hollow_box_result Schematic_hollow_box(Schematic* self, int32_t x1, int32_t y1, int32_t z1, int32_t x2, int32_t y2, int32_t z2, DiplomatStringView block_name);
+
+typedef struct Schematic_box_walls_result {union {int32_t ok; NucleationError err;}; bool is_ok;} Schematic_box_walls_result;
+Schematic_box_walls_result Schematic_box_walls(Schematic* self, int32_t x1, int32_t y1, int32_t z1, int32_t x2, int32_t y2, int32_t z2, DiplomatStringView block_name);
+
+typedef struct Schematic_draw_line_result {union {int32_t ok; NucleationError err;}; bool is_ok;} Schematic_draw_line_result;
+Schematic_draw_line_result Schematic_draw_line(Schematic* self, int32_t x1, int32_t y1, int32_t z1, int32_t x2, int32_t y2, int32_t z2, DiplomatStringView block_name);
+
+void Schematic_block_counts_json(const Schematic* self, bool include_air, DiplomatWrite* write);
+
+typedef struct Schematic_fill_expr_result {union {int32_t ok; NucleationError err;}; bool is_ok;} Schematic_fill_expr_result;
+Schematic_fill_expr_result Schematic_fill_expr(Schematic* self, int32_t min_x, int32_t min_y, int32_t min_z, int32_t max_x, int32_t max_y, int32_t max_z, DiplomatStringView expr_source, DiplomatStringView palette_json);
 
 typedef struct Schematic_save_as_b64_result {union { NucleationError err;}; bool is_ok;} Schematic_save_as_b64_result;
 Schematic_save_as_b64_result Schematic_save_as_b64(const Schematic* self, DiplomatStringView format, DiplomatStringView version, DiplomatStringView settings, DiplomatWrite* write);

@@ -144,6 +144,8 @@ def main() -> None:
         (ROOT / "RawMeshExport.mjs", "f32", "Float32Array"),
         (ROOT / "RawMeshExport.mjs", "u32", "Uint32Array"),
         (ROOT / "RawMeshExport.mjs", "u8", "Uint8Array"),
+        (ROOT / "Grid2D.mjs", "f32", "Float32Array"),
+        (ROOT / "Grid2D.mjs", "u8", "Uint8Array"),
     ]
     for path, dtype, typed_arr in copy_patches:
         if not path.exists():

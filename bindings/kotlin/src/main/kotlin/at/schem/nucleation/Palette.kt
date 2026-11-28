@@ -28,6 +28,7 @@ internal interface PaletteLib: Library {
     fun Palette_block_ids_json(handle: Pointer, write: Pointer): Unit
     fun Palette_closest_block_dithered(handle: Pointer, r: FFIUint8, g: FFIUint8, b: FFIUint8, x: Int, y: Int, z: Int, write: Pointer): ResultUnitInt
     fun Palette_closest_block(handle: Pointer, r: FFIUint8, g: FFIUint8, b: FFIUint8, write: Pointer): ResultUnitInt
+    fun Palette_quantize_rgba_to_schematic(handle: Pointer, rgba: Slice, width: FFIUint32, height: FFIUint32, orientation: Int, dither: Int, alphaThreshold: FFIUint8): ResultPointerInt
 }
 /** A set of colored blocks that color/gradient brushes snap their computed
 *colors to (nearest neighbor in Oklab space). Wraps an Arc'd
@@ -367,6 +368,29 @@ class Palette internal constructor (
             return returnString.ok()
         } else {
             return NucleationErrorError(NucleationError.fromNative(returnVal.getNativeErr()!!)).err()
+        }
+    }
+
+    /** Quantize a tightly packed RGBA8 image (`width * height * 4` bytes)
+    *directly into a [Schematic] using this palette's Oklab matcher.
+    *Pixels with `alpha < alpha_threshold` are skipped.
+    */
+    fun quantizeRgbaToSchematic(rgba: UByteArray, width: UInt, height: UInt, orientation: ImageOrientation, dither: ImageDither, alphaThreshold: UByte): Result<Schematic> {
+        val rgbaSliceMemory = PrimitiveArrayTools.borrow(rgba)
+
+        val returnVal = lib.Palette_quantize_rgba_to_schematic(handle, rgbaSliceMemory.slice, FFIUint32(width), FFIUint32(height), orientation.toNative(), dither.toNative(), FFIUint8(alphaThreshold));
+        try {
+            val nativeOkVal = returnVal.getNativeOk();
+            if (nativeOkVal != null) {
+                val selfEdges: List<Any> = listOf()
+                val handle = nativeOkVal
+                val returnOpaque = Schematic(handle, selfEdges, true)
+                return returnOpaque.ok()
+            } else {
+                return NucleationErrorError(NucleationError.fromNative(returnVal.getNativeErr()!!)).err()
+            }
+        } finally {
+            rgbaSliceMemory.close()
         }
     }
 

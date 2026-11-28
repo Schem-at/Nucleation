@@ -1670,11 +1670,16 @@ impl<'a> Parser<'a> {
         self.scopes.pop();
         self.expect(&Tok::RBrace)?;
         self.expect(&Tok::Else)?;
-        self.expect(&Tok::LBrace)?;
-        self.scopes.push(HashMap::new());
-        let else_ty = self.parse_block_contents(ops, true)?;
-        self.scopes.pop();
-        self.expect(&Tok::RBrace)?;
+        let else_ty = if matches!(self.peek(), Tok::If) {
+            self.parse_if_expr(ops)?
+        } else {
+            self.expect(&Tok::LBrace)?;
+            self.scopes.push(HashMap::new());
+            let ty = self.parse_block_contents(ops, true)?;
+            self.scopes.pop();
+            self.expect(&Tok::RBrace)?;
+            ty
+        };
         if then_ty != else_ty {
             return Err(format!(
                 "if/else branches must have matching types ({then_ty:?} vs {else_ty:?})"

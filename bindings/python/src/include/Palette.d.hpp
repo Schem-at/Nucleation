@@ -13,6 +13,10 @@
 namespace nucleation {
 namespace capi { struct Palette; }
 class Palette;
+namespace capi { struct Schematic; }
+class Schematic;
+class ImageDither;
+class ImageOrientation;
 class NucleationError;
 } // namespace nucleation
 
@@ -183,6 +187,13 @@ public:
   inline nucleation::diplomat::result<std::string, nucleation::NucleationError> closest_block(uint8_t r, uint8_t g, uint8_t b) const;
   template<typename W>
   inline nucleation::diplomat::result<std::monostate, nucleation::NucleationError> closest_block_write(uint8_t r, uint8_t g, uint8_t b, W& writeable_output) const;
+
+  /**
+   * Quantize a tightly packed RGBA8 image (`width * height * 4` bytes)
+   * directly into a {@link Schematic} using this palette's Oklab matcher.
+   * Pixels with `alpha < alpha_threshold` are skipped.
+   */
+  inline nucleation::diplomat::result<std::unique_ptr<nucleation::Schematic>, nucleation::NucleationError> quantize_rgba_to_schematic(nucleation::diplomat::span<const uint8_t> rgba, uint32_t width, uint32_t height, nucleation::ImageOrientation orientation, nucleation::ImageDither dither, uint8_t alpha_threshold) const;
 
     inline const nucleation::capi::Palette* AsFFI() const;
     inline nucleation::capi::Palette* AsFFI();

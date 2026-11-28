@@ -58,6 +58,8 @@ export { DistanceField } from "./DistanceField.mjs"
 
 export { Geo } from "./Geo.mjs"
 
+export { Grid2D } from "./Grid2D.mjs"
+
 export { Hdl } from "./Hdl.mjs"
 
 export { TickSimulation } from "./TickSimulation.mjs"
@@ -176,7 +178,13 @@ export { WorldSink } from "./WorldSink.mjs"
 
 export { WorldStream } from "./WorldStream.mjs"
 
+export { ImageDither } from "./ImageDither.mjs"
+
+export { ImageOrientation } from "./ImageOrientation.mjs"
+
 export { InterpolationSpace } from "./InterpolationSpace.mjs"
+
+export { GridColormap } from "./GridColormap.mjs"
 
 export { TickSettleMode } from "./TickSettleMode.mjs"
 

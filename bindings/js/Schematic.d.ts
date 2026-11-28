@@ -213,6 +213,14 @@ export class Schematic {
     place(x: number, y: number, z: number, paletteIndex: number): void;
 
     /**
+     * Batch-place blocks using pre-resolved palette indices (from `prepare_block`).
+     * `data` is flat `[x0, y0, z0, id0, x1, y1, z1, id1, ...]` (length must be a
+     * multiple of 4). Performs a single bounds check + resize and zero per-block
+     * string parsing. Returns the number of blocks placed.
+     */
+    setBlocksRaw(data: Array<number>): number;
+
+    /**
      * Batch-set blocks at multiple positions to the same block (name, block
      * string with properties, or block string with NBT). `positions` is flat
      * `[x0,y0,z0, x1,y1,z1, ...]` (length must be a multiple of 3).
@@ -834,6 +842,50 @@ export class Schematic {
      * Fill a sphere with a block.
      */
     fillSphere(cx: number, cy: number, cz: number, radius: number, blockName: string): void;
+
+    /**
+     * Paste all content of `source` into this schematic shifted by `(dx, dy, dz)`.
+     * When `skip_air` is true, air cells in `source` do not overwrite destination blocks.
+     */
+    pasteSchematic(source: Schematic, dx: number, dy: number, dz: number, skipAir: boolean): void;
+
+    /**
+     * Draw the 6 outer faces of an axis-aligned hollow box (`min..=max` inclusive).
+     * Returns the number of blocks placed.
+     */
+    hollowBox(x1: number, y1: number, z1: number, x2: number, y2: number, z2: number, blockName: string): number;
+
+    /**
+     * Draw the 4 vertical perimeter walls of a box (open top and bottom).
+     * Returns the number of blocks placed.
+     */
+    boxWalls(x1: number, y1: number, z1: number, x2: number, y2: number, z2: number, blockName: string): number;
+
+    /**
+     * Draw a 3D integer line segment between `(x1, y1, z1)` and `(x2, y2, z2)` inclusive.
+     * Returns the number of blocks placed.
+     */
+    drawLine(x1: number, y1: number, z1: number, x2: number, y2: number, z2: number, blockName: string): number;
+
+    /**
+     * Count occurrences of every block in the schematic across all regions,
+     * sorted descending by count, as JSON `[{"block":"minecraft:stone","count":42}, ...]`.
+     * When `include_air` is false, air blocks (`minecraft:air`) are omitted.
+     */
+    blockCountsJson(includeAir: boolean): string;
+
+    /**
+     * Evaluate a sandboxed Rust voxel kernel expression (`crate::sdf::expr`)
+     * over the inclusive 3D box `min..=max` and write blocks directly in Rust.
+     *
+     * The expression receives `(x, y, z, p)` and supports `let`, `if/else`,
+     * bounded `for i in 0..N { ... }`, `break`, math, noise, and SDF primitives.
+     * For each voxel, if the returned value `v >= 0`, `idx = floor(v)` selects
+     * `palette[idx]` (from `palette_json`, a JSON array of block strings).
+     * Values `< 0`, `NaN`, or `>= palette.len()` leave the voxel untouched.
+     * Returns the number of blocks placed.
+     */
+    fillExpr(minX: number, minY: number, minZ: number, maxX: number, maxY: number, maxZ: number, exprSource: string, paletteJson: string): number;
 
     /**
      * Serialize to a named format, base64-encoded. `version` and `settings`

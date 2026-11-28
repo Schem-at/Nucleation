@@ -11,6 +11,10 @@
 #include <cstdlib>
 #include "diplomat_runtime.hpp"
 
+namespace diplomat::capi { struct Schematic; }
+class Schematic;
+class ImageDither;
+class ImageOrientation;
 class NucleationError;
 
 
@@ -180,6 +184,13 @@ public:
   inline diplomat::result<std::string, NucleationError> closest_block(uint8_t r, uint8_t g, uint8_t b) const;
   template<typename W>
   inline diplomat::result<std::monostate, NucleationError> closest_block_write(uint8_t r, uint8_t g, uint8_t b, W& writeable_output) const;
+
+  /**
+   * Quantize a tightly packed RGBA8 image (`width * height * 4` bytes)
+   * directly into a {@link Schematic} using this palette's Oklab matcher.
+   * Pixels with `alpha < alpha_threshold` are skipped.
+   */
+  inline diplomat::result<std::unique_ptr<Schematic>, NucleationError> quantize_rgba_to_schematic(diplomat::span<const uint8_t> rgba, uint32_t width, uint32_t height, ImageOrientation orientation, ImageDither dither, uint8_t alpha_threshold) const;
 
     inline const diplomat::capi::Palette* AsFFI() const;
     inline diplomat::capi::Palette* AsFFI();

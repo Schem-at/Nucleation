@@ -284,6 +284,14 @@ public:
   inline nucleation::diplomat::result<std::monostate, nucleation::NucleationError> place(int32_t x, int32_t y, int32_t z, int32_t palette_index);
 
   /**
+   * Batch-place blocks using pre-resolved palette indices (from `prepare_block`).
+   * `data` is flat `[x0, y0, z0, id0, x1, y1, z1, id1, ...]` (length must be a
+   * multiple of 4). Performs a single bounds check + resize and zero per-block
+   * string parsing. Returns the number of blocks placed.
+   */
+  inline nucleation::diplomat::result<int32_t, nucleation::NucleationError> set_blocks_raw(nucleation::diplomat::span<const int32_t> data);
+
+  /**
    * Batch-set blocks at multiple positions to the same block (name, block
    * string with properties, or block string with NBT). `positions` is flat
    * `[x0,y0,z0, x1,y1,z1, ...]` (length must be a multiple of 3).
@@ -973,6 +981,52 @@ public:
    * Fill a sphere with a block.
    */
   inline nucleation::diplomat::result<std::monostate, nucleation::NucleationError> fill_sphere(float cx, float cy, float cz, float radius, std::string_view block_name);
+
+  /**
+   * Paste all content of `source` into this schematic shifted by `(dx, dy, dz)`.
+   * When `skip_air` is true, air cells in `source` do not overwrite destination blocks.
+   */
+  inline nucleation::diplomat::result<std::monostate, nucleation::NucleationError> paste_schematic(const nucleation::Schematic& source, int32_t dx, int32_t dy, int32_t dz, bool skip_air);
+
+  /**
+   * Draw the 6 outer faces of an axis-aligned hollow box (`min..=max` inclusive).
+   * Returns the number of blocks placed.
+   */
+  inline nucleation::diplomat::result<int32_t, nucleation::NucleationError> hollow_box(int32_t x1, int32_t y1, int32_t z1, int32_t x2, int32_t y2, int32_t z2, std::string_view block_name);
+
+  /**
+   * Draw the 4 vertical perimeter walls of a box (open top and bottom).
+   * Returns the number of blocks placed.
+   */
+  inline nucleation::diplomat::result<int32_t, nucleation::NucleationError> box_walls(int32_t x1, int32_t y1, int32_t z1, int32_t x2, int32_t y2, int32_t z2, std::string_view block_name);
+
+  /**
+   * Draw a 3D integer line segment between `(x1, y1, z1)` and `(x2, y2, z2)` inclusive.
+   * Returns the number of blocks placed.
+   */
+  inline nucleation::diplomat::result<int32_t, nucleation::NucleationError> draw_line(int32_t x1, int32_t y1, int32_t z1, int32_t x2, int32_t y2, int32_t z2, std::string_view block_name);
+
+  /**
+   * Count occurrences of every block in the schematic across all regions,
+   * sorted descending by count, as JSON `[{"block":"minecraft:stone","count":42}, ...]`.
+   * When `include_air` is false, air blocks (`minecraft:air`) are omitted.
+   */
+  inline std::string block_counts_json(bool include_air) const;
+  template<typename W>
+  inline void block_counts_json_write(bool include_air, W& writeable_output) const;
+
+  /**
+   * Evaluate a sandboxed Rust voxel kernel expression (`crate::sdf::expr`)
+   * over the inclusive 3D box `min..=max` and write blocks directly in Rust.
+   *
+   * The expression receives `(x, y, z, p)` and supports `let`, `if/else`,
+   * bounded `for i in 0..N { ... }`, `break`, math, noise, and SDF primitives.
+   * For each voxel, if the returned value `v >= 0`, `idx = floor(v)` selects
+   * `palette[idx]` (from `palette_json`, a JSON array of block strings).
+   * Values `< 0`, `NaN`, or `>= palette.len()` leave the voxel untouched.
+   * Returns the number of blocks placed.
+   */
+  inline nucleation::diplomat::result<int32_t, nucleation::NucleationError> fill_expr(int32_t min_x, int32_t min_y, int32_t min_z, int32_t max_x, int32_t max_y, int32_t max_z, std::string_view expr_source, std::string_view palette_json);
 
   /**
    * Serialize to a named format, base64-encoded. `version` and `settings`

@@ -11,7 +11,10 @@
 #include <functional>
 #include <optional>
 #include <cstdlib>
+#include "ImageDither.hpp"
+#include "ImageOrientation.hpp"
 #include "NucleationError.hpp"
+#include "Schematic.hpp"
 #include "diplomat_runtime.hpp"
 
 
@@ -66,6 +69,9 @@ namespace capi {
 
     typedef struct Palette_closest_block_result {union { nucleation::capi::NucleationError err;}; bool is_ok;} Palette_closest_block_result;
     Palette_closest_block_result Palette_closest_block(const nucleation::capi::Palette* self, uint8_t r, uint8_t g, uint8_t b, nucleation::diplomat::capi::DiplomatWrite* write);
+
+    typedef struct Palette_quantize_rgba_to_schematic_result {union {nucleation::capi::Schematic* ok; nucleation::capi::NucleationError err;}; bool is_ok;} Palette_quantize_rgba_to_schematic_result;
+    Palette_quantize_rgba_to_schematic_result Palette_quantize_rgba_to_schematic(const nucleation::capi::Palette* self, nucleation::diplomat::capi::DiplomatU8View rgba, uint32_t width, uint32_t height, nucleation::capi::ImageOrientation orientation, nucleation::capi::ImageDither dither, uint8_t alpha_threshold);
 
     void Palette_destroy(Palette* self);
 
@@ -288,6 +294,17 @@ inline nucleation::diplomat::result<std::monostate, nucleation::NucleationError>
         b,
         &write);
     return result.is_ok ? nucleation::diplomat::result<std::monostate, nucleation::NucleationError>(nucleation::diplomat::Ok<std::monostate>()) : nucleation::diplomat::result<std::monostate, nucleation::NucleationError>(nucleation::diplomat::Err<nucleation::NucleationError>(nucleation::NucleationError::FromFFI(result.err)));
+}
+
+inline nucleation::diplomat::result<std::unique_ptr<nucleation::Schematic>, nucleation::NucleationError> nucleation::Palette::quantize_rgba_to_schematic(nucleation::diplomat::span<const uint8_t> rgba, uint32_t width, uint32_t height, nucleation::ImageOrientation orientation, nucleation::ImageDither dither, uint8_t alpha_threshold) const {
+    auto result = nucleation::capi::Palette_quantize_rgba_to_schematic(this->AsFFI(),
+        {rgba.data(), rgba.size()},
+        width,
+        height,
+        orientation.AsFFI(),
+        dither.AsFFI(),
+        alpha_threshold);
+    return result.is_ok ? nucleation::diplomat::result<std::unique_ptr<nucleation::Schematic>, nucleation::NucleationError>(nucleation::diplomat::Ok<std::unique_ptr<nucleation::Schematic>>(std::unique_ptr<nucleation::Schematic>(nucleation::Schematic::FromFFI(result.ok)))) : nucleation::diplomat::result<std::unique_ptr<nucleation::Schematic>, nucleation::NucleationError>(nucleation::diplomat::Err<nucleation::NucleationError>(nucleation::NucleationError::FromFFI(result.err)));
 }
 
 inline const nucleation::capi::Palette* nucleation::Palette::AsFFI() const {

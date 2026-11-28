@@ -45,6 +45,7 @@ internal interface SchematicLib: Library {
     fun Schematic_set_block_from_string(handle: Pointer, x: Int, y: Int, z: Int, blockString: Slice): ResultUnitInt
     fun Schematic_prepare_block(handle: Pointer, blockName: Slice): ResultIntInt
     fun Schematic_place(handle: Pointer, x: Int, y: Int, z: Int, paletteIndex: Int): ResultUnitInt
+    fun Schematic_set_blocks_raw(handle: Pointer, data: Slice): ResultIntInt
     fun Schematic_set_blocks(handle: Pointer, positions: Slice, blockName: Slice): ResultIntInt
     fun Schematic_set_blocks_indexed(handle: Pointer, positions: Slice, indices: Slice, paletteJson: Slice): ResultIntInt
     fun Schematic_set_blocks_simulated(handle: Pointer, positions: Slice, blockName: Slice): ResultIntInt
@@ -142,6 +143,12 @@ internal interface SchematicLib: Library {
     fun Schematic_translate_schematic(handle: Pointer, dx: Int, dy: Int, dz: Int): ResultUnitInt
     fun Schematic_fill_cuboid(handle: Pointer, minX: Int, minY: Int, minZ: Int, maxX: Int, maxY: Int, maxZ: Int, blockName: Slice): ResultUnitInt
     fun Schematic_fill_sphere(handle: Pointer, cx: Float, cy: Float, cz: Float, radius: Float, blockName: Slice): ResultUnitInt
+    fun Schematic_paste_schematic(handle: Pointer, source: Pointer, dx: Int, dy: Int, dz: Int, skipAir: Boolean): ResultUnitInt
+    fun Schematic_hollow_box(handle: Pointer, x1: Int, y1: Int, z1: Int, x2: Int, y2: Int, z2: Int, blockName: Slice): ResultIntInt
+    fun Schematic_box_walls(handle: Pointer, x1: Int, y1: Int, z1: Int, x2: Int, y2: Int, z2: Int, blockName: Slice): ResultIntInt
+    fun Schematic_draw_line(handle: Pointer, x1: Int, y1: Int, z1: Int, x2: Int, y2: Int, z2: Int, blockName: Slice): ResultIntInt
+    fun Schematic_block_counts_json(handle: Pointer, includeAir: Boolean, write: Pointer): Unit
+    fun Schematic_fill_expr(handle: Pointer, minX: Int, minY: Int, minZ: Int, maxX: Int, maxY: Int, maxZ: Int, exprSource: Slice, paletteJson: Slice): ResultIntInt
     fun Schematic_save_as_b64(handle: Pointer, format: Slice, version: Slice, settings: Slice, write: Pointer): ResultUnitInt
     fun Schematic_save_to_file_with_format(handle: Pointer, path: Slice, format: Slice, version: Slice): ResultUnitInt
     fun Schematic_to_schematic_version_b64(handle: Pointer, version: Slice, write: Pointer): ResultUnitInt
@@ -942,6 +949,27 @@ class Schematic internal constructor (
             return Unit.ok()
         } else {
             return NucleationErrorError(NucleationError.fromNative(returnVal.getNativeErr()!!)).err()
+        }
+    }
+
+    /** Batch-place blocks using pre-resolved palette indices (from `prepare_block`).
+    *`data` is flat `[x0, y0, z0, id0, x1, y1, z1, id1, ...]` (length must be a
+    *multiple of 4). Performs a single bounds check + resize and zero per-block
+    *string parsing. Returns the number of blocks placed.
+    */
+    fun setBlocksRaw(data: IntArray): Result<Int> {
+        val dataSliceMemory = PrimitiveArrayTools.borrow(data)
+
+        val returnVal = lib.Schematic_set_blocks_raw(handle, dataSliceMemory.slice);
+        try {
+            val nativeOkVal = returnVal.getNativeOk();
+            if (nativeOkVal != null) {
+                return (nativeOkVal).ok()
+            } else {
+                return NucleationErrorError(NucleationError.fromNative(returnVal.getNativeErr()!!)).err()
+            }
+        } finally {
+            dataSliceMemory.close()
         }
     }
 
@@ -2378,6 +2406,117 @@ class Schematic internal constructor (
             }
         } finally {
             blockNameSliceMemory.close()
+        }
+    }
+
+    /** Paste all content of `source` into this schematic shifted by `(dx, dy, dz)`.
+    *When `skip_air` is true, air cells in `source` do not overwrite destination blocks.
+    */
+    fun pasteSchematic(source: Schematic, dx: Int, dy: Int, dz: Int, skipAir: Boolean): Result<Unit> {
+
+        val returnVal = lib.Schematic_paste_schematic(handle, source.handle, dx, dy, dz, skipAir);
+        val nativeOkVal = returnVal.getNativeOk();
+        if (nativeOkVal != null) {
+            return Unit.ok()
+        } else {
+            return NucleationErrorError(NucleationError.fromNative(returnVal.getNativeErr()!!)).err()
+        }
+    }
+
+    /** Draw the 6 outer faces of an axis-aligned hollow box (`min..=max` inclusive).
+    *Returns the number of blocks placed.
+    */
+    fun hollowBox(x1: Int, y1: Int, z1: Int, x2: Int, y2: Int, z2: Int, blockName: String): Result<Int> {
+        val blockNameSliceMemory = PrimitiveArrayTools.borrowUtf8(blockName)
+
+        val returnVal = lib.Schematic_hollow_box(handle, x1, y1, z1, x2, y2, z2, blockNameSliceMemory.slice);
+        try {
+            val nativeOkVal = returnVal.getNativeOk();
+            if (nativeOkVal != null) {
+                return (nativeOkVal).ok()
+            } else {
+                return NucleationErrorError(NucleationError.fromNative(returnVal.getNativeErr()!!)).err()
+            }
+        } finally {
+            blockNameSliceMemory.close()
+        }
+    }
+
+    /** Draw the 4 vertical perimeter walls of a box (open top and bottom).
+    *Returns the number of blocks placed.
+    */
+    fun boxWalls(x1: Int, y1: Int, z1: Int, x2: Int, y2: Int, z2: Int, blockName: String): Result<Int> {
+        val blockNameSliceMemory = PrimitiveArrayTools.borrowUtf8(blockName)
+
+        val returnVal = lib.Schematic_box_walls(handle, x1, y1, z1, x2, y2, z2, blockNameSliceMemory.slice);
+        try {
+            val nativeOkVal = returnVal.getNativeOk();
+            if (nativeOkVal != null) {
+                return (nativeOkVal).ok()
+            } else {
+                return NucleationErrorError(NucleationError.fromNative(returnVal.getNativeErr()!!)).err()
+            }
+        } finally {
+            blockNameSliceMemory.close()
+        }
+    }
+
+    /** Draw a 3D integer line segment between `(x1, y1, z1)` and `(x2, y2, z2)` inclusive.
+    *Returns the number of blocks placed.
+    */
+    fun drawLine(x1: Int, y1: Int, z1: Int, x2: Int, y2: Int, z2: Int, blockName: String): Result<Int> {
+        val blockNameSliceMemory = PrimitiveArrayTools.borrowUtf8(blockName)
+
+        val returnVal = lib.Schematic_draw_line(handle, x1, y1, z1, x2, y2, z2, blockNameSliceMemory.slice);
+        try {
+            val nativeOkVal = returnVal.getNativeOk();
+            if (nativeOkVal != null) {
+                return (nativeOkVal).ok()
+            } else {
+                return NucleationErrorError(NucleationError.fromNative(returnVal.getNativeErr()!!)).err()
+            }
+        } finally {
+            blockNameSliceMemory.close()
+        }
+    }
+
+    /** Count occurrences of every block in the schematic across all regions,
+    *sorted descending by count, as JSON `[{"block":"minecraft:stone","count":42}, ...]`.
+    *When `include_air` is false, air blocks (`minecraft:air`) are omitted.
+    */
+    fun blockCountsJson(includeAir: Boolean): String {
+        val write = DW.lib.diplomat_buffer_write_create(0)
+        val returnVal = lib.Schematic_block_counts_json(handle, includeAir, write);
+
+        val returnString = DW.writeToString(write)
+        return returnString
+    }
+
+    /** Evaluate a sandboxed Rust voxel kernel expression (`crate::sdf::expr`)
+    *over the inclusive 3D box `min..=max` and write blocks directly in Rust.
+    *
+    *The expression receives `(x, y, z, p)` and supports `let`, `if/else`,
+    *bounded `for i in 0..N { ... }`, `break`, math, noise, and SDF primitives.
+    *For each voxel, if the returned value `v >= 0`, `idx = floor(v)` selects
+    *`palette[idx]` (from `palette_json`, a JSON array of block strings).
+    *Values `< 0`, `NaN`, or `>= palette.len()` leave the voxel untouched.
+    *Returns the number of blocks placed.
+    */
+    fun fillExpr(minX: Int, minY: Int, minZ: Int, maxX: Int, maxY: Int, maxZ: Int, exprSource: String, paletteJson: String): Result<Int> {
+        val exprSourceSliceMemory = PrimitiveArrayTools.borrowUtf8(exprSource)
+        val paletteJsonSliceMemory = PrimitiveArrayTools.borrowUtf8(paletteJson)
+
+        val returnVal = lib.Schematic_fill_expr(handle, minX, minY, minZ, maxX, maxY, maxZ, exprSourceSliceMemory.slice, paletteJsonSliceMemory.slice);
+        try {
+            val nativeOkVal = returnVal.getNativeOk();
+            if (nativeOkVal != null) {
+                return (nativeOkVal).ok()
+            } else {
+                return NucleationErrorError(NucleationError.fromNative(returnVal.getNativeErr()!!)).err()
+            }
+        } finally {
+            exprSourceSliceMemory.close()
+            paletteJsonSliceMemory.close()
         }
     }
 

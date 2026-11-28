@@ -130,6 +130,9 @@ namespace capi {
     typedef struct Schematic_place_result {union { diplomat::capi::NucleationError err;}; bool is_ok;} Schematic_place_result;
     Schematic_place_result Schematic_place(diplomat::capi::Schematic* self, int32_t x, int32_t y, int32_t z, int32_t palette_index);
 
+    typedef struct Schematic_set_blocks_raw_result {union {int32_t ok; diplomat::capi::NucleationError err;}; bool is_ok;} Schematic_set_blocks_raw_result;
+    Schematic_set_blocks_raw_result Schematic_set_blocks_raw(diplomat::capi::Schematic* self, diplomat::capi::DiplomatI32View data);
+
     typedef struct Schematic_set_blocks_result {union {int32_t ok; diplomat::capi::NucleationError err;}; bool is_ok;} Schematic_set_blocks_result;
     Schematic_set_blocks_result Schematic_set_blocks(diplomat::capi::Schematic* self, diplomat::capi::DiplomatI32View positions, diplomat::capi::DiplomatStringView block_name);
 
@@ -378,6 +381,23 @@ namespace capi {
 
     typedef struct Schematic_fill_sphere_result {union { diplomat::capi::NucleationError err;}; bool is_ok;} Schematic_fill_sphere_result;
     Schematic_fill_sphere_result Schematic_fill_sphere(diplomat::capi::Schematic* self, float cx, float cy, float cz, float radius, diplomat::capi::DiplomatStringView block_name);
+
+    typedef struct Schematic_paste_schematic_result {union { diplomat::capi::NucleationError err;}; bool is_ok;} Schematic_paste_schematic_result;
+    Schematic_paste_schematic_result Schematic_paste_schematic(diplomat::capi::Schematic* self, const diplomat::capi::Schematic* source, int32_t dx, int32_t dy, int32_t dz, bool skip_air);
+
+    typedef struct Schematic_hollow_box_result {union {int32_t ok; diplomat::capi::NucleationError err;}; bool is_ok;} Schematic_hollow_box_result;
+    Schematic_hollow_box_result Schematic_hollow_box(diplomat::capi::Schematic* self, int32_t x1, int32_t y1, int32_t z1, int32_t x2, int32_t y2, int32_t z2, diplomat::capi::DiplomatStringView block_name);
+
+    typedef struct Schematic_box_walls_result {union {int32_t ok; diplomat::capi::NucleationError err;}; bool is_ok;} Schematic_box_walls_result;
+    Schematic_box_walls_result Schematic_box_walls(diplomat::capi::Schematic* self, int32_t x1, int32_t y1, int32_t z1, int32_t x2, int32_t y2, int32_t z2, diplomat::capi::DiplomatStringView block_name);
+
+    typedef struct Schematic_draw_line_result {union {int32_t ok; diplomat::capi::NucleationError err;}; bool is_ok;} Schematic_draw_line_result;
+    Schematic_draw_line_result Schematic_draw_line(diplomat::capi::Schematic* self, int32_t x1, int32_t y1, int32_t z1, int32_t x2, int32_t y2, int32_t z2, diplomat::capi::DiplomatStringView block_name);
+
+    void Schematic_block_counts_json(const diplomat::capi::Schematic* self, bool include_air, diplomat::capi::DiplomatWrite* write);
+
+    typedef struct Schematic_fill_expr_result {union {int32_t ok; diplomat::capi::NucleationError err;}; bool is_ok;} Schematic_fill_expr_result;
+    Schematic_fill_expr_result Schematic_fill_expr(diplomat::capi::Schematic* self, int32_t min_x, int32_t min_y, int32_t min_z, int32_t max_x, int32_t max_y, int32_t max_z, diplomat::capi::DiplomatStringView expr_source, diplomat::capi::DiplomatStringView palette_json);
 
     typedef struct Schematic_save_as_b64_result {union { diplomat::capi::NucleationError err;}; bool is_ok;} Schematic_save_as_b64_result;
     Schematic_save_as_b64_result Schematic_save_as_b64(const diplomat::capi::Schematic* self, diplomat::capi::DiplomatStringView format, diplomat::capi::DiplomatStringView version, diplomat::capi::DiplomatStringView settings, diplomat::capi::DiplomatWrite* write);
@@ -808,6 +828,12 @@ inline diplomat::result<std::monostate, NucleationError> Schematic::place(int32_
         z,
         palette_index);
     return result.is_ok ? diplomat::result<std::monostate, NucleationError>(diplomat::Ok<std::monostate>()) : diplomat::result<std::monostate, NucleationError>(diplomat::Err<NucleationError>(NucleationError::FromFFI(result.err)));
+}
+
+inline diplomat::result<int32_t, NucleationError> Schematic::set_blocks_raw(diplomat::span<const int32_t> data) {
+    auto result = diplomat::capi::Schematic_set_blocks_raw(this->AsFFI(),
+        {data.data(), data.size()});
+    return result.is_ok ? diplomat::result<int32_t, NucleationError>(diplomat::Ok<int32_t>(result.ok)) : diplomat::result<int32_t, NucleationError>(diplomat::Err<NucleationError>(NucleationError::FromFFI(result.err)));
 }
 
 inline diplomat::result<int32_t, NucleationError> Schematic::set_blocks(diplomat::span<const int32_t> positions, std::string_view block_name) {
@@ -1818,6 +1844,81 @@ inline diplomat::result<std::monostate, NucleationError> Schematic::fill_sphere(
         radius,
         {block_name.data(), block_name.size()});
     return result.is_ok ? diplomat::result<std::monostate, NucleationError>(diplomat::Ok<std::monostate>()) : diplomat::result<std::monostate, NucleationError>(diplomat::Err<NucleationError>(NucleationError::FromFFI(result.err)));
+}
+
+inline diplomat::result<std::monostate, NucleationError> Schematic::paste_schematic(const Schematic& source, int32_t dx, int32_t dy, int32_t dz, bool skip_air) {
+    auto result = diplomat::capi::Schematic_paste_schematic(this->AsFFI(),
+        source.AsFFI(),
+        dx,
+        dy,
+        dz,
+        skip_air);
+    return result.is_ok ? diplomat::result<std::monostate, NucleationError>(diplomat::Ok<std::monostate>()) : diplomat::result<std::monostate, NucleationError>(diplomat::Err<NucleationError>(NucleationError::FromFFI(result.err)));
+}
+
+inline diplomat::result<int32_t, NucleationError> Schematic::hollow_box(int32_t x1, int32_t y1, int32_t z1, int32_t x2, int32_t y2, int32_t z2, std::string_view block_name) {
+    auto result = diplomat::capi::Schematic_hollow_box(this->AsFFI(),
+        x1,
+        y1,
+        z1,
+        x2,
+        y2,
+        z2,
+        {block_name.data(), block_name.size()});
+    return result.is_ok ? diplomat::result<int32_t, NucleationError>(diplomat::Ok<int32_t>(result.ok)) : diplomat::result<int32_t, NucleationError>(diplomat::Err<NucleationError>(NucleationError::FromFFI(result.err)));
+}
+
+inline diplomat::result<int32_t, NucleationError> Schematic::box_walls(int32_t x1, int32_t y1, int32_t z1, int32_t x2, int32_t y2, int32_t z2, std::string_view block_name) {
+    auto result = diplomat::capi::Schematic_box_walls(this->AsFFI(),
+        x1,
+        y1,
+        z1,
+        x2,
+        y2,
+        z2,
+        {block_name.data(), block_name.size()});
+    return result.is_ok ? diplomat::result<int32_t, NucleationError>(diplomat::Ok<int32_t>(result.ok)) : diplomat::result<int32_t, NucleationError>(diplomat::Err<NucleationError>(NucleationError::FromFFI(result.err)));
+}
+
+inline diplomat::result<int32_t, NucleationError> Schematic::draw_line(int32_t x1, int32_t y1, int32_t z1, int32_t x2, int32_t y2, int32_t z2, std::string_view block_name) {
+    auto result = diplomat::capi::Schematic_draw_line(this->AsFFI(),
+        x1,
+        y1,
+        z1,
+        x2,
+        y2,
+        z2,
+        {block_name.data(), block_name.size()});
+    return result.is_ok ? diplomat::result<int32_t, NucleationError>(diplomat::Ok<int32_t>(result.ok)) : diplomat::result<int32_t, NucleationError>(diplomat::Err<NucleationError>(NucleationError::FromFFI(result.err)));
+}
+
+inline std::string Schematic::block_counts_json(bool include_air) const {
+    std::string output;
+    diplomat::capi::DiplomatWrite write = diplomat::WriteFromString(output);
+    diplomat::capi::Schematic_block_counts_json(this->AsFFI(),
+        include_air,
+        &write);
+    return output;
+}
+template<typename W>
+inline void Schematic::block_counts_json_write(bool include_air, W& writeable) const {
+    diplomat::capi::DiplomatWrite write = diplomat::WriteTrait<W>::Construct(writeable);
+    diplomat::capi::Schematic_block_counts_json(this->AsFFI(),
+        include_air,
+        &write);
+}
+
+inline diplomat::result<int32_t, NucleationError> Schematic::fill_expr(int32_t min_x, int32_t min_y, int32_t min_z, int32_t max_x, int32_t max_y, int32_t max_z, std::string_view expr_source, std::string_view palette_json) {
+    auto result = diplomat::capi::Schematic_fill_expr(this->AsFFI(),
+        min_x,
+        min_y,
+        min_z,
+        max_x,
+        max_y,
+        max_z,
+        {expr_source.data(), expr_source.size()},
+        {palette_json.data(), palette_json.size()});
+    return result.is_ok ? diplomat::result<int32_t, NucleationError>(diplomat::Ok<int32_t>(result.ok)) : diplomat::result<int32_t, NucleationError>(diplomat::Err<NucleationError>(NucleationError::FromFFI(result.err)));
 }
 
 inline diplomat::result<std::string, NucleationError> Schematic::save_as_b64(std::string_view format, std::string_view version, std::string_view settings) const {

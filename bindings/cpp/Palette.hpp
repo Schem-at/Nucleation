@@ -11,7 +11,10 @@
 #include <functional>
 #include <optional>
 #include <cstdlib>
+#include "ImageDither.hpp"
+#include "ImageOrientation.hpp"
 #include "NucleationError.hpp"
+#include "Schematic.hpp"
 #include "diplomat_runtime.hpp"
 
 
@@ -66,6 +69,9 @@ namespace capi {
 
     typedef struct Palette_closest_block_result {union { diplomat::capi::NucleationError err;}; bool is_ok;} Palette_closest_block_result;
     Palette_closest_block_result Palette_closest_block(const diplomat::capi::Palette* self, uint8_t r, uint8_t g, uint8_t b, diplomat::capi::DiplomatWrite* write);
+
+    typedef struct Palette_quantize_rgba_to_schematic_result {union {diplomat::capi::Schematic* ok; diplomat::capi::NucleationError err;}; bool is_ok;} Palette_quantize_rgba_to_schematic_result;
+    Palette_quantize_rgba_to_schematic_result Palette_quantize_rgba_to_schematic(const diplomat::capi::Palette* self, diplomat::capi::DiplomatU8View rgba, uint32_t width, uint32_t height, diplomat::capi::ImageOrientation orientation, diplomat::capi::ImageDither dither, uint8_t alpha_threshold);
 
     void Palette_destroy(Palette* self);
 
@@ -288,6 +294,17 @@ inline diplomat::result<std::monostate, NucleationError> Palette::closest_block_
         b,
         &write);
     return result.is_ok ? diplomat::result<std::monostate, NucleationError>(diplomat::Ok<std::monostate>()) : diplomat::result<std::monostate, NucleationError>(diplomat::Err<NucleationError>(NucleationError::FromFFI(result.err)));
+}
+
+inline diplomat::result<std::unique_ptr<Schematic>, NucleationError> Palette::quantize_rgba_to_schematic(diplomat::span<const uint8_t> rgba, uint32_t width, uint32_t height, ImageOrientation orientation, ImageDither dither, uint8_t alpha_threshold) const {
+    auto result = diplomat::capi::Palette_quantize_rgba_to_schematic(this->AsFFI(),
+        {rgba.data(), rgba.size()},
+        width,
+        height,
+        orientation.AsFFI(),
+        dither.AsFFI(),
+        alpha_threshold);
+    return result.is_ok ? diplomat::result<std::unique_ptr<Schematic>, NucleationError>(diplomat::Ok<std::unique_ptr<Schematic>>(std::unique_ptr<Schematic>(Schematic::FromFFI(result.ok)))) : diplomat::result<std::unique_ptr<Schematic>, NucleationError>(diplomat::Err<NucleationError>(NucleationError::FromFFI(result.err)));
 }
 
 inline const diplomat::capi::Palette* Palette::AsFFI() const {

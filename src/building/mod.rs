@@ -1,12 +1,14 @@
 pub mod brushes;
 pub mod distance_field;
 pub mod enums;
+pub mod image_art;
 pub mod masks;
 pub mod shapes;
 
 pub use brushes::*;
 pub use distance_field::*;
 pub use enums::*;
+pub use image_art::*;
 pub use masks::*;
 pub use shapes::*;
 

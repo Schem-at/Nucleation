@@ -595,6 +595,44 @@ pub mod ffi {
             Ok(())
         }
 
+        /// Batch-place blocks using pre-resolved palette indices (from `prepare_block`).
+        /// `data` is flat `[x0, y0, z0, id0, x1, y1, z1, id1, ...]` (length must be a
+        /// multiple of 4). Performs a single bounds check + resize and zero per-block
+        /// string parsing. Returns the number of blocks placed.
+        pub fn set_blocks_raw(&mut self, data: &[i32]) -> Result<i32, NucleationError> {
+            if !data.len().is_multiple_of(4) {
+                return Err(NucleationError::InvalidArgument);
+            }
+            let count = data.len() / 4;
+            if count == 0 {
+                return Ok(0);
+            }
+            let count_i32 = i32::try_from(count).map_err(|_| NucleationError::InvalidArgument)?;
+            let region = &mut self.0.default_region;
+            let palette_len = region.palette.len();
+
+            let (mut min_x, mut min_y, mut min_z) = (data[0], data[1], data[2]);
+            let (mut max_x, mut max_y, mut max_z) = (min_x, min_y, min_z);
+            for chunk in data.chunks_exact(4) {
+                let id = chunk[3];
+                if id < 0 || (id as usize) >= palette_len {
+                    return Err(NucleationError::InvalidArgument);
+                }
+                min_x = min_x.min(chunk[0]);
+                min_y = min_y.min(chunk[1]);
+                min_z = min_z.min(chunk[2]);
+                max_x = max_x.max(chunk[0]);
+                max_y = max_y.max(chunk[1]);
+                max_z = max_z.max(chunk[2]);
+            }
+
+            region.ensure_bounds((min_x, min_y, min_z), (max_x, max_y, max_z));
+            for chunk in data.chunks_exact(4) {
+                region.set_block_at_index_unchecked(chunk[3] as usize, chunk[0], chunk[1], chunk[2]);
+            }
+            Ok(count_i32)
+        }
+
         /// Batch-set blocks at multiple positions to the same block (name, block
         /// string with properties, or block string with NBT). `positions` is flat
         /// `[x0,y0,z0, x1,y1,z1, ...]` (length must be a multiple of 3).
@@ -2180,6 +2218,289 @@ pub mod ffi {
             Ok(())
         }
 
+        /// Paste all content of `source` into this schematic shifted by `(dx, dy, dz)`.
+        /// When `skip_air` is true, air cells in `source` do not overwrite destination blocks.
+        pub fn paste_schematic(
+            &mut self,
+            source: &Schematic,
+            dx: i32,
+            dy: i32,
+            dz: i32,
+            skip_air: bool,
+        ) -> Result<(), NucleationError> {
+            let Some(bounds) = source.0.get_content_bounds() else {
+                return Ok(());
+            };
+            let target_x = bounds
+                .min
+                .0
+                .checked_add(dx)
+                .ok_or(NucleationError::InvalidArgument)?;
+            let target_y = bounds
+                .min
+                .1
+                .checked_add(dy)
+                .ok_or(NucleationError::InvalidArgument)?;
+            let target_z = bounds
+                .min
+                .2
+                .checked_add(dz)
+                .ok_or(NucleationError::InvalidArgument)?;
+            let excluded = if skip_air {
+                vec![crate::BlockState::new("minecraft:air")]
+            } else {
+                Vec::new()
+            };
+            self.0
+                .stamp_box(&source.0, &bounds, (target_x, target_y, target_z), &excluded)
+                .map_err(|_| NucleationError::InvalidArgument)
+        }
+
+        /// Draw the 6 outer faces of an axis-aligned hollow box (`min..=max` inclusive).
+        /// Returns the number of blocks placed.
+        #[allow(clippy::too_many_arguments)]
+        pub fn hollow_box(
+            &mut self,
+            x1: i32,
+            y1: i32,
+            z1: i32,
+            x2: i32,
+            y2: i32,
+            z2: i32,
+            block_name: &DiplomatStr,
+        ) -> Result<i32, NucleationError> {
+            let name = utf8(block_name)?;
+            let (min_x, max_x) = (x1.min(x2), x1.max(x2));
+            let (min_y, max_y) = (y1.min(y2), y1.max(y2));
+            let (min_z, max_z) = (z1.min(z2), z1.max(z2));
+            let parsed = crate::UniversalSchematic::parse_block_string(name)
+                .map_err(|_| NucleationError::InvalidArgument)?;
+            let region = &mut self.0.default_region;
+            let pid = region.get_or_insert_palette_by_state(&parsed.0);
+            region.ensure_bounds((min_x, min_y, min_z), (max_x, max_y, max_z));
+            let mut placed: i64 = 0;
+            for y in min_y..=max_y {
+                let y_face = y == min_y || y == max_y;
+                for z in min_z..=max_z {
+                    let z_face = z == min_z || z == max_z;
+                    if y_face || z_face {
+                        for x in min_x..=max_x {
+                            region.set_block_at_index_unchecked(pid, x, y, z);
+                            placed += 1;
+                        }
+                    } else {
+                        region.set_block_at_index_unchecked(pid, min_x, y, z);
+                        placed += 1;
+                        if max_x != min_x {
+                            region.set_block_at_index_unchecked(pid, max_x, y, z);
+                            placed += 1;
+                        }
+                    }
+                }
+            }
+            i32::try_from(placed).map_err(|_| NucleationError::InvalidArgument)
+        }
+
+        /// Draw the 4 vertical perimeter walls of a box (open top and bottom).
+        /// Returns the number of blocks placed.
+        #[allow(clippy::too_many_arguments)]
+        pub fn box_walls(
+            &mut self,
+            x1: i32,
+            y1: i32,
+            z1: i32,
+            x2: i32,
+            y2: i32,
+            z2: i32,
+            block_name: &DiplomatStr,
+        ) -> Result<i32, NucleationError> {
+            let name = utf8(block_name)?;
+            let (min_x, max_x) = (x1.min(x2), x1.max(x2));
+            let (min_y, max_y) = (y1.min(y2), y1.max(y2));
+            let (min_z, max_z) = (z1.min(z2), z1.max(z2));
+            let parsed = crate::UniversalSchematic::parse_block_string(name)
+                .map_err(|_| NucleationError::InvalidArgument)?;
+            let region = &mut self.0.default_region;
+            let pid = region.get_or_insert_palette_by_state(&parsed.0);
+            region.ensure_bounds((min_x, min_y, min_z), (max_x, max_y, max_z));
+            let mut placed: i64 = 0;
+            for y in min_y..=max_y {
+                for z in min_z..=max_z {
+                    if z == min_z || z == max_z {
+                        for x in min_x..=max_x {
+                            region.set_block_at_index_unchecked(pid, x, y, z);
+                            placed += 1;
+                        }
+                    } else {
+                        region.set_block_at_index_unchecked(pid, min_x, y, z);
+                        placed += 1;
+                        if max_x != min_x {
+                            region.set_block_at_index_unchecked(pid, max_x, y, z);
+                            placed += 1;
+                        }
+                    }
+                }
+            }
+            i32::try_from(placed).map_err(|_| NucleationError::InvalidArgument)
+        }
+
+        /// Draw a 3D integer line segment between `(x1, y1, z1)` and `(x2, y2, z2)` inclusive.
+        /// Returns the number of blocks placed.
+        #[allow(clippy::too_many_arguments)]
+        pub fn draw_line(
+            &mut self,
+            x1: i32,
+            y1: i32,
+            z1: i32,
+            x2: i32,
+            y2: i32,
+            z2: i32,
+            block_name: &DiplomatStr,
+        ) -> Result<i32, NucleationError> {
+            let name = utf8(block_name)?;
+            let parsed = crate::UniversalSchematic::parse_block_string(name)
+                .map_err(|_| NucleationError::InvalidArgument)?;
+            let region = &mut self.0.default_region;
+            let pid = region.get_or_insert_palette_by_state(&parsed.0);
+            region.ensure_bounds(
+                (x1.min(x2), y1.min(y2), z1.min(z2)),
+                (x1.max(x2), y1.max(y2), z1.max(z2)),
+            );
+
+            let dx = (x2 as i64 - x1 as i64).abs();
+            let dy = (y2 as i64 - y1 as i64).abs();
+            let dz = (z2 as i64 - z1 as i64).abs();
+            let steps = dx.max(dy).max(dz);
+            if steps > 1_000_000 {
+                return Err(NucleationError::InvalidArgument);
+            }
+            if steps == 0 {
+                region.set_block_at_index_unchecked(pid, x1, y1, z1);
+                return Ok(1);
+            }
+            let mut placed: i32 = 0;
+            for i in 0..=steps {
+                let t = i as f64 / steps as f64;
+                let x = (x1 as f64 + (x2 as f64 - x1 as f64) * t).round() as i32;
+                let y = (y1 as f64 + (y2 as f64 - y1 as f64) * t).round() as i32;
+                let z = (z1 as f64 + (z2 as f64 - z1 as f64) * t).round() as i32;
+                region.set_block_at_index_unchecked(pid, x, y, z);
+                placed += 1;
+            }
+            Ok(placed)
+        }
+
+        /// Count occurrences of every block in the schematic across all regions,
+        /// sorted descending by count, as JSON `[{"block":"minecraft:stone","count":42}, ...]`.
+        /// When `include_air` is false, air blocks (`minecraft:air`) are omitted.
+        pub fn block_counts_json(&self, include_air: bool, out: &mut DiplomatWrite) {
+            let counts = self.0.count_block_types();
+            let mut by_name: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
+            for (state, count) in counts {
+                if !include_air && state.name == "minecraft:air" {
+                    continue;
+                }
+                *by_name.entry(state.name.to_string()).or_insert(0) += count;
+            }
+            let mut rows: Vec<(String, usize)> = by_name.into_iter().collect();
+            rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let json_rows: Vec<serde_json::Value> = rows
+                .into_iter()
+                .map(|(block, count)| serde_json::json!({ "block": block, "count": count }))
+                .collect();
+            let json = serde_json::to_string(&json_rows).unwrap_or_else(|_| "[]".to_string());
+            let _ = write!(out, "{json}");
+        }
+
+        /// Evaluate a sandboxed Rust voxel kernel expression (`crate::sdf::expr`)
+        /// over the inclusive 3D box `min..=max` and write blocks directly in Rust.
+        ///
+        /// The expression receives `(x, y, z, p)` and supports `let`, `if/else`,
+        /// bounded `for i in 0..N { ... }`, `break`, math, noise, and SDF primitives.
+        /// For each voxel, if the returned value `v >= 0`, `idx = floor(v)` selects
+        /// `palette[idx]` (from `palette_json`, a JSON array of block strings).
+        /// Values `< 0`, `NaN`, or `>= palette.len()` leave the voxel untouched.
+        /// Returns the number of blocks placed.
+        #[allow(clippy::too_many_arguments)]
+        pub fn fill_expr(
+            &mut self,
+            min_x: i32,
+            min_y: i32,
+            min_z: i32,
+            max_x: i32,
+            max_y: i32,
+            max_z: i32,
+            expr_source: &DiplomatStr,
+            palette_json: &DiplomatStr,
+        ) -> Result<i32, NucleationError> {
+            const MAX_FILL_EXPR_VOLUME: u64 = 4_194_304;
+            let src = utf8(expr_source)?;
+            let pal_str = utf8(palette_json)?;
+            let palette_names: Vec<String> =
+                serde_json::from_str(pal_str).map_err(|_| NucleationError::Parse)?;
+            if palette_names.is_empty() {
+                return Err(NucleationError::InvalidArgument);
+            }
+
+            let (x0, x1) = (min_x.min(max_x), min_x.max(max_x));
+            let (y0, y1) = (min_y.min(max_y), min_y.max(max_y));
+            let (z0, z1) = (min_z.min(max_z), min_z.max(max_z));
+            let sx = (x1 as i64 - x0 as i64 + 1) as u64;
+            let sy = (y1 as i64 - y0 as i64 + 1) as u64;
+            let sz = (z1 as i64 - z0 as i64 + 1) as u64;
+            let vol = sx
+                .checked_mul(sy)
+                .and_then(|v| v.checked_mul(sz))
+                .ok_or(NucleationError::InvalidArgument)?;
+            if vol > MAX_FILL_EXPR_VOLUME {
+                crate::bridge::set_last_error_detail(format!(
+                    "fill_expr volume {vol} exceeds limit {MAX_FILL_EXPR_VOLUME}"
+                ));
+                return Err(NucleationError::InvalidArgument);
+            }
+
+            let program = crate::sdf::expr::ExprProgram::compile(src, &[]).map_err(|detail| {
+                crate::bridge::set_last_error_detail(detail);
+                NucleationError::Parse
+            })?;
+
+            let mut parsed_states = Vec::with_capacity(palette_names.len());
+            for name in &palette_names {
+                let (state, _) = crate::UniversalSchematic::parse_block_string(name)
+                    .map_err(|_| NucleationError::InvalidArgument)?;
+                parsed_states.push(state);
+            }
+
+            let region = &mut self.0.default_region;
+            let palette_ids: Vec<usize> = parsed_states
+                .iter()
+                .map(|st| region.get_or_insert_palette_by_state(st))
+                .collect();
+            let palette_len = palette_ids.len();
+
+            region.ensure_bounds((x0, y0, z0), (x1, y1, z1));
+            let no_inputs = |_idx: usize, _x: f32, _y: f32, _z: f32| 0.0f32;
+            let mut placed: i64 = 0;
+            for y in y0..=y1 {
+                let fy = y as f32;
+                for z in z0..=z1 {
+                    let fz = z as f32;
+                    for x in x0..=x1 {
+                        let v = program.eval_f32(x as f32, fy, fz, &no_inputs);
+                        if v.is_finite() && v >= 0.0 {
+                            let idx = v.floor() as usize;
+                            if idx < palette_len {
+                                region.set_block_at_index_unchecked(palette_ids[idx], x, y, z);
+                                placed += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            i32::try_from(placed).map_err(|_| NucleationError::InvalidArgument)
+        }
+
         // --- Format management ---
 
         /// Serialize to a named format, base64-encoded. `version` and `settings`
@@ -2676,5 +2997,59 @@ mod file_convenience_alias_tests {
         assert_eq!((dimensions.x, dimensions.y, dimensions.z), (1, 1, 1));
 
         std::fs::remove_file(path).expect("remove test file");
+    }
+
+    #[test]
+    fn bulk_compute_primitives_work_end_to_end() {
+        let mut s = Schematic::create(b"compute-primitives");
+        let stone = s.prepare_block(b"minecraft:stone").unwrap();
+        let glass = s.prepare_block(b"minecraft:glass").unwrap();
+
+        // 1. set_blocks_raw
+        let placed = s
+            .set_blocks_raw(&[0, 0, 0, stone, 1, 0, 0, glass, 2, 0, 0, stone])
+            .unwrap();
+        assert_eq!(placed, 3);
+        assert_eq!(s.0.total_blocks(), 3);
+
+        // 2. hollow_box & box_walls & draw_line
+        let mut box_s = Schematic::create(b"box");
+        let hb = box_s.hollow_box(0, 0, 0, 3, 3, 3, b"minecraft:bricks").unwrap();
+        assert_eq!(hb, 64 - 8); // 4x4x4 minus 2x2x2 interior
+        assert_eq!(box_s.0.total_blocks(), 56);
+
+        let mut walls_s = Schematic::create(b"walls");
+        let wb = walls_s.box_walls(0, 0, 0, 3, 2, 3, b"minecraft:oak_planks").unwrap();
+        assert_eq!(wb, 12 * 3); // perimeter 12 * height 3
+        let lb = walls_s.draw_line(0, 0, 0, 3, 3, 3, b"minecraft:gold_block").unwrap();
+        assert_eq!(lb, 4);
+
+        // 3. paste_schematic
+        s.paste_schematic(&walls_s, 10, 0, 0, true).unwrap();
+        assert!(s.0.total_blocks() > 30);
+
+        // 4. replace_blocks_json (already on Schematic)
+        let replaced = s
+            .replace_blocks_json(br#"{"minecraft:stone":"minecraft:deepslate"}"#)
+            .unwrap();
+        assert_eq!(replaced, 2);
+
+        // 5. fill_expr (VoxelKernel)
+        let mut kernel_s = Schematic::create(b"kernel");
+        let kp = kernel_s
+            .fill_expr(
+                0,
+                0,
+                0,
+                7,
+                3,
+                7,
+                b"if (x + z) % 2 == 0 { 0 } else if y == 0 { 1 } else { -1 }",
+                br#"["minecraft:white_concrete","minecraft:black_concrete"]"#,
+            )
+            .unwrap();
+        // 32 checkerboard columns * 4 height = 128 + 32 bottom black = 160
+        assert_eq!(kp, 160);
+        assert_eq!(kernel_s.0.total_blocks(), 160);
     }
 }

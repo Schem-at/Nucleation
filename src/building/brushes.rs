@@ -339,6 +339,11 @@ impl BlockPalette {
         Self::new_filtered(|f| f.id.ends_with("_planks") || f.id == "minecraft:bamboo_mosaic")
     }
 
+    /// Raw `(color, block_id)` entries for fast bulk color quantizers.
+    pub fn entries(&self) -> &[(ExtendedColorData, String)] {
+        &self.blocks
+    }
+
     /// A copy of this palette with the blocks reordered by perceptual
     /// lightness (Oklab L, dark → light) — turns unordered sets like wool
     /// or concrete into ready-to-index ramps.

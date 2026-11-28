@@ -1,6 +1,8 @@
 #include "diplomat_nanobind_common.hpp"
 
 
+#include "ImageDither.hpp"
+#include "ImageOrientation.hpp"
 #include "Palette.hpp"
 
 namespace nucleation {
@@ -26,6 +28,7 @@ void add_Palette_binding(nb::module_ mod) {
         .def_static("grayscale", std::move(maybe_op_unwrap(&nucleation::Palette::grayscale)))
         .def("len", &nucleation::Palette::len)
         .def_static("materials", std::move(maybe_op_unwrap(&nucleation::Palette::materials)))
+        .def("quantize_rgba_to_schematic", std::move(maybe_op_unwrap(&nucleation::Palette::quantize_rgba_to_schematic)), "rgba"_a, "width"_a, "height"_a, "orientation"_a, "dither"_a, "alpha_threshold"_a)
         .def("ramp_ids_json", &nucleation::Palette::ramp_ids_json, "r1"_a, "g1"_a, "b1"_a, "r2"_a, "g2"_a, "b2"_a, "steps"_a)
         .def_static("solid", std::move(maybe_op_unwrap(&nucleation::Palette::solid)))
         .def("sorted_by_lightness", std::move(maybe_op_unwrap(&nucleation::Palette::sorted_by_lightness)))

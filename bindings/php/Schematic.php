@@ -591,6 +591,24 @@ final class Schematic {
         }
     }
 
+    public function setBlocksRaw(array $data) {
+        $__n0 = count($data);
+        $__view0 = Lib::ffi()->new('DiplomatI32View');
+        if ($__n0 > 0) {
+            $__arr0 = Lib::ffi()->new("int32_t[" . $__n0 . "]", false);
+            foreach ($data as $__i0 => $__v0) { $__arr0[$__i0] = $__v0; }
+            $__view0->data = \FFI::addr($__arr0[0]);
+        } else {
+            $__view0->data = null;
+        }
+        $__view0->len = $__n0;
+        $result = Lib::ffi()->Schematic_set_blocks_raw($this->ptr, $__view0);
+        if (!$result->is_ok) {
+            throw new DiplomatError('NucleationError', $result->err, NucleationError::name($result->err));
+        }
+        return $result->ok;
+    }
+
     public function setBlocks(array $positions, string $block_name) {
         $__n0 = count($positions);
         $__view0 = Lib::ffi()->new('DiplomatI32View');
@@ -1639,6 +1657,101 @@ final class Schematic {
         if (!$result->is_ok) {
             throw new DiplomatError('NucleationError', $result->err, NucleationError::name($result->err));
         }
+    }
+
+    public function pasteSchematic( $source,  $dx,  $dy,  $dz,  $skip_air) {
+        $result = Lib::ffi()->Schematic_paste_schematic($this->ptr, $source->ptr, $dx, $dy, $dz, $skip_air);
+        if (!$result->is_ok) {
+            throw new DiplomatError('NucleationError', $result->err, NucleationError::name($result->err));
+        }
+    }
+
+    public function hollowBox( $x1,  $y1,  $z1,  $x2,  $y2,  $z2, string $block_name) {
+        $__n6 = strlen($block_name);
+        $__view6 = Lib::ffi()->new('DiplomatStringView');
+        if ($__n6 > 0) {
+            $__buf6 = Lib::ffi()->new("uint8_t[" . $__n6 . "]", false);
+            \FFI::memcpy($__buf6, $block_name, $__n6);
+            $__view6->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf6[0]));
+        } else {
+            $__view6->data = null;
+        }
+        $__view6->len = $__n6;
+        $result = Lib::ffi()->Schematic_hollow_box($this->ptr, $x1, $y1, $z1, $x2, $y2, $z2, $__view6);
+        if (!$result->is_ok) {
+            throw new DiplomatError('NucleationError', $result->err, NucleationError::name($result->err));
+        }
+        return $result->ok;
+    }
+
+    public function boxWalls( $x1,  $y1,  $z1,  $x2,  $y2,  $z2, string $block_name) {
+        $__n6 = strlen($block_name);
+        $__view6 = Lib::ffi()->new('DiplomatStringView');
+        if ($__n6 > 0) {
+            $__buf6 = Lib::ffi()->new("uint8_t[" . $__n6 . "]", false);
+            \FFI::memcpy($__buf6, $block_name, $__n6);
+            $__view6->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf6[0]));
+        } else {
+            $__view6->data = null;
+        }
+        $__view6->len = $__n6;
+        $result = Lib::ffi()->Schematic_box_walls($this->ptr, $x1, $y1, $z1, $x2, $y2, $z2, $__view6);
+        if (!$result->is_ok) {
+            throw new DiplomatError('NucleationError', $result->err, NucleationError::name($result->err));
+        }
+        return $result->ok;
+    }
+
+    public function drawLine( $x1,  $y1,  $z1,  $x2,  $y2,  $z2, string $block_name) {
+        $__n6 = strlen($block_name);
+        $__view6 = Lib::ffi()->new('DiplomatStringView');
+        if ($__n6 > 0) {
+            $__buf6 = Lib::ffi()->new("uint8_t[" . $__n6 . "]", false);
+            \FFI::memcpy($__buf6, $block_name, $__n6);
+            $__view6->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf6[0]));
+        } else {
+            $__view6->data = null;
+        }
+        $__view6->len = $__n6;
+        $result = Lib::ffi()->Schematic_draw_line($this->ptr, $x1, $y1, $z1, $x2, $y2, $z2, $__view6);
+        if (!$result->is_ok) {
+            throw new DiplomatError('NucleationError', $result->err, NucleationError::name($result->err));
+        }
+        return $result->ok;
+    }
+
+    public function blockCountsJson( $include_air) {
+        $write = Lib::ffi()->diplomat_buffer_write_create(0);
+        Lib::ffi()->Schematic_block_counts_json($this->ptr, $include_air, $write);
+        return Lib::readAndFreeWrite($write);
+    }
+
+    public function fillExpr( $min_x,  $min_y,  $min_z,  $max_x,  $max_y,  $max_z, string $expr_source, string $palette_json) {
+        $__n6 = strlen($expr_source);
+        $__view6 = Lib::ffi()->new('DiplomatStringView');
+        if ($__n6 > 0) {
+            $__buf6 = Lib::ffi()->new("uint8_t[" . $__n6 . "]", false);
+            \FFI::memcpy($__buf6, $expr_source, $__n6);
+            $__view6->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf6[0]));
+        } else {
+            $__view6->data = null;
+        }
+        $__view6->len = $__n6;
+        $__n7 = strlen($palette_json);
+        $__view7 = Lib::ffi()->new('DiplomatStringView');
+        if ($__n7 > 0) {
+            $__buf7 = Lib::ffi()->new("uint8_t[" . $__n7 . "]", false);
+            \FFI::memcpy($__buf7, $palette_json, $__n7);
+            $__view7->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf7[0]));
+        } else {
+            $__view7->data = null;
+        }
+        $__view7->len = $__n7;
+        $result = Lib::ffi()->Schematic_fill_expr($this->ptr, $min_x, $min_y, $min_z, $max_x, $max_y, $max_z, $__view6, $__view7);
+        if (!$result->is_ok) {
+            throw new DiplomatError('NucleationError', $result->err, NucleationError::name($result->err));
+        }
+        return $result->ok;
     }
 
     public function saveAsB64(string $format, string $version, string $settings) {

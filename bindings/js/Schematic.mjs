@@ -941,6 +941,37 @@ export class Schematic {
     }
 
     /**
+     * Batch-place blocks using pre-resolved palette indices (from `prepare_block`).
+     * `data` is flat `[x0, y0, z0, id0, x1, y1, z1, id1, ...]` (length must be a
+     * multiple of 4). Performs a single bounds check + resize and zero per-block
+     * string parsing. Returns the number of blocks placed.
+     */
+    setBlocksRaw(data) {
+        let functionCleanupArena = new diplomatRuntime.CleanupArena();
+
+        const dataSlice = functionCleanupArena.alloc(diplomatRuntime.DiplomatBuf.sliceWrapper(wasm, diplomatRuntime.DiplomatBuf.slice(wasm, data, "i32")));
+        const diplomatReceive = new diplomatRuntime.DiplomatReceiveBuf(wasm, 5, 4, true);
+
+
+        const result = wasm.Schematic_set_blocks_raw(diplomatReceive.buffer, this.ffiValue, dataSlice.ptr);
+
+        try {
+            if (!diplomatReceive.resultFlag) {
+                const cause = new NucleationError(diplomatRuntime.internalConstructor, diplomatRuntime.enumDiscriminant(wasm, diplomatReceive.buffer));
+                throw new globalThis.Error('NucleationError.' + cause.value, { cause });
+            }
+            return (new Int32Array(wasm.memory.buffer, diplomatReceive.buffer, 1))[0];
+        }
+
+        finally {
+            diplomatRuntime.FUNCTION_PARAM_ALLOC.clean();
+            functionCleanupArena.free();
+
+            diplomatReceive.free();
+        }
+    }
+
+    /**
      * Batch-set blocks at multiple positions to the same block (name, block
      * string with properties, or block string with NBT). `positions` is flat
      * `[x0,y0,z0, x1,y1,z1, ...]` (length must be a multiple of 3).
@@ -3191,6 +3222,173 @@ export class Schematic {
                 const cause = new NucleationError(diplomatRuntime.internalConstructor, diplomatRuntime.enumDiscriminant(wasm, diplomatReceive.buffer));
                 throw new globalThis.Error('NucleationError.' + cause.value, { cause });
             }
+        }
+
+        finally {
+            diplomatRuntime.FUNCTION_PARAM_ALLOC.clean();
+            functionCleanupArena.free();
+
+            diplomatReceive.free();
+        }
+    }
+
+    /**
+     * Paste all content of `source` into this schematic shifted by `(dx, dy, dz)`.
+     * When `skip_air` is true, air cells in `source` do not overwrite destination blocks.
+     */
+    pasteSchematic(source, dx, dy, dz, skipAir) {
+        const diplomatReceive = new diplomatRuntime.DiplomatReceiveBuf(wasm, 5, 4, true);
+
+
+        const result = wasm.Schematic_paste_schematic(diplomatReceive.buffer, this.ffiValue, source.ffiValue, dx, dy, dz, skipAir);
+
+        try {
+            if (!diplomatReceive.resultFlag) {
+                const cause = new NucleationError(diplomatRuntime.internalConstructor, diplomatRuntime.enumDiscriminant(wasm, diplomatReceive.buffer));
+                throw new globalThis.Error('NucleationError.' + cause.value, { cause });
+            }
+        }
+
+        finally {
+            diplomatRuntime.FUNCTION_PARAM_ALLOC.clean();
+            diplomatReceive.free();
+        }
+    }
+
+    /**
+     * Draw the 6 outer faces of an axis-aligned hollow box (`min..=max` inclusive).
+     * Returns the number of blocks placed.
+     */
+    hollowBox(x1, y1, z1, x2, y2, z2, blockName) {
+        let functionCleanupArena = new diplomatRuntime.CleanupArena();
+
+        const blockNameSlice = functionCleanupArena.alloc(diplomatRuntime.DiplomatBuf.sliceWrapper(wasm, diplomatRuntime.DiplomatBuf.str8(wasm, blockName)));
+        const diplomatReceive = new diplomatRuntime.DiplomatReceiveBuf(wasm, 5, 4, true);
+
+
+        const result = wasm.Schematic_hollow_box(diplomatReceive.buffer, this.ffiValue, x1, y1, z1, x2, y2, z2, blockNameSlice.ptr);
+
+        try {
+            if (!diplomatReceive.resultFlag) {
+                const cause = new NucleationError(diplomatRuntime.internalConstructor, diplomatRuntime.enumDiscriminant(wasm, diplomatReceive.buffer));
+                throw new globalThis.Error('NucleationError.' + cause.value, { cause });
+            }
+            return (new Int32Array(wasm.memory.buffer, diplomatReceive.buffer, 1))[0];
+        }
+
+        finally {
+            diplomatRuntime.FUNCTION_PARAM_ALLOC.clean();
+            functionCleanupArena.free();
+
+            diplomatReceive.free();
+        }
+    }
+
+    /**
+     * Draw the 4 vertical perimeter walls of a box (open top and bottom).
+     * Returns the number of blocks placed.
+     */
+    boxWalls(x1, y1, z1, x2, y2, z2, blockName) {
+        let functionCleanupArena = new diplomatRuntime.CleanupArena();
+
+        const blockNameSlice = functionCleanupArena.alloc(diplomatRuntime.DiplomatBuf.sliceWrapper(wasm, diplomatRuntime.DiplomatBuf.str8(wasm, blockName)));
+        const diplomatReceive = new diplomatRuntime.DiplomatReceiveBuf(wasm, 5, 4, true);
+
+
+        const result = wasm.Schematic_box_walls(diplomatReceive.buffer, this.ffiValue, x1, y1, z1, x2, y2, z2, blockNameSlice.ptr);
+
+        try {
+            if (!diplomatReceive.resultFlag) {
+                const cause = new NucleationError(diplomatRuntime.internalConstructor, diplomatRuntime.enumDiscriminant(wasm, diplomatReceive.buffer));
+                throw new globalThis.Error('NucleationError.' + cause.value, { cause });
+            }
+            return (new Int32Array(wasm.memory.buffer, diplomatReceive.buffer, 1))[0];
+        }
+
+        finally {
+            diplomatRuntime.FUNCTION_PARAM_ALLOC.clean();
+            functionCleanupArena.free();
+
+            diplomatReceive.free();
+        }
+    }
+
+    /**
+     * Draw a 3D integer line segment between `(x1, y1, z1)` and `(x2, y2, z2)` inclusive.
+     * Returns the number of blocks placed.
+     */
+    drawLine(x1, y1, z1, x2, y2, z2, blockName) {
+        let functionCleanupArena = new diplomatRuntime.CleanupArena();
+
+        const blockNameSlice = functionCleanupArena.alloc(diplomatRuntime.DiplomatBuf.sliceWrapper(wasm, diplomatRuntime.DiplomatBuf.str8(wasm, blockName)));
+        const diplomatReceive = new diplomatRuntime.DiplomatReceiveBuf(wasm, 5, 4, true);
+
+
+        const result = wasm.Schematic_draw_line(diplomatReceive.buffer, this.ffiValue, x1, y1, z1, x2, y2, z2, blockNameSlice.ptr);
+
+        try {
+            if (!diplomatReceive.resultFlag) {
+                const cause = new NucleationError(diplomatRuntime.internalConstructor, diplomatRuntime.enumDiscriminant(wasm, diplomatReceive.buffer));
+                throw new globalThis.Error('NucleationError.' + cause.value, { cause });
+            }
+            return (new Int32Array(wasm.memory.buffer, diplomatReceive.buffer, 1))[0];
+        }
+
+        finally {
+            diplomatRuntime.FUNCTION_PARAM_ALLOC.clean();
+            functionCleanupArena.free();
+
+            diplomatReceive.free();
+        }
+    }
+
+    /**
+     * Count occurrences of every block in the schematic across all regions,
+     * sorted descending by count, as JSON `[{"block":"minecraft:stone","count":42}, ...]`.
+     * When `include_air` is false, air blocks (`minecraft:air`) are omitted.
+     */
+    blockCountsJson(includeAir) {
+        const write = new diplomatRuntime.DiplomatWriteBuf(wasm);
+
+    wasm.Schematic_block_counts_json(this.ffiValue, includeAir, write.buffer);
+
+        try {
+            return write.readString8();
+        }
+
+        finally {
+            diplomatRuntime.FUNCTION_PARAM_ALLOC.clean();
+            write.free();
+        }
+    }
+
+    /**
+     * Evaluate a sandboxed Rust voxel kernel expression (`crate::sdf::expr`)
+     * over the inclusive 3D box `min..=max` and write blocks directly in Rust.
+     *
+     * The expression receives `(x, y, z, p)` and supports `let`, `if/else`,
+     * bounded `for i in 0..N { ... }`, `break`, math, noise, and SDF primitives.
+     * For each voxel, if the returned value `v >= 0`, `idx = floor(v)` selects
+     * `palette[idx]` (from `palette_json`, a JSON array of block strings).
+     * Values `< 0`, `NaN`, or `>= palette.len()` leave the voxel untouched.
+     * Returns the number of blocks placed.
+     */
+    fillExpr(minX, minY, minZ, maxX, maxY, maxZ, exprSource, paletteJson) {
+        let functionCleanupArena = new diplomatRuntime.CleanupArena();
+
+        const exprSourceSlice = functionCleanupArena.alloc(diplomatRuntime.DiplomatBuf.sliceWrapper(wasm, diplomatRuntime.DiplomatBuf.str8(wasm, exprSource)));
+        const paletteJsonSlice = functionCleanupArena.alloc(diplomatRuntime.DiplomatBuf.sliceWrapper(wasm, diplomatRuntime.DiplomatBuf.str8(wasm, paletteJson)));
+        const diplomatReceive = new diplomatRuntime.DiplomatReceiveBuf(wasm, 5, 4, true);
+
+
+        const result = wasm.Schematic_fill_expr(diplomatReceive.buffer, this.ffiValue, minX, minY, minZ, maxX, maxY, maxZ, exprSourceSlice.ptr, paletteJsonSlice.ptr);
+
+        try {
+            if (!diplomatReceive.resultFlag) {
+                const cause = new NucleationError(diplomatRuntime.internalConstructor, diplomatRuntime.enumDiscriminant(wasm, diplomatReceive.buffer));
+                throw new globalThis.Error('NucleationError.' + cause.value, { cause });
+            }
+            return (new Int32Array(wasm.memory.buffer, diplomatReceive.buffer, 1))[0];
         }
 
         finally {

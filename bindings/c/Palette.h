@@ -7,7 +7,10 @@
 #include <stdbool.h>
 #include "diplomat_runtime.h"
 
+#include "ImageDither.d.h"
+#include "ImageOrientation.d.h"
 #include "NucleationError.d.h"
+#include "Schematic.d.h"
 
 #include "Palette.d.h"
 
@@ -63,6 +66,9 @@ Palette_closest_block_dithered_result Palette_closest_block_dithered(const Palet
 
 typedef struct Palette_closest_block_result {union { NucleationError err;}; bool is_ok;} Palette_closest_block_result;
 Palette_closest_block_result Palette_closest_block(const Palette* self, uint8_t r, uint8_t g, uint8_t b, DiplomatWrite* write);
+
+typedef struct Palette_quantize_rgba_to_schematic_result {union {Schematic* ok; NucleationError err;}; bool is_ok;} Palette_quantize_rgba_to_schematic_result;
+Palette_quantize_rgba_to_schematic_result Palette_quantize_rgba_to_schematic(const Palette* self, DiplomatU8View rgba, uint32_t width, uint32_t height, ImageOrientation orientation, ImageDither dither, uint8_t alpha_threshold);
 
 void Palette_destroy(Palette* self);
 
