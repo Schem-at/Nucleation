@@ -1,3 +1,18 @@
+# Nucleation v0.14.1
+
+First published release since v0.12.6. The v0.13.0 and v0.14.0 tags never reached crates.io, npm, PyPI, or GitHub Releases because their release builds failed, so this release delivers everything described under [v0.14.0](#nucleation-v0140) and [v0.13.0](#nucleation-v0130) below, together with the fixes that unblock publishing:
+
+- **`ImageDither::None` is now `ImageDither::Off`** in the bridge and all six generated bindings (C, C++, JS/WASM, Kotlin/JVM, Python, PHP). `None` is a Python keyword: the variant could not be written as `ImageDither.None` from Python and made the generated type stub unparseable, which failed every Python wheel and the sdist. The `nucleation/script` veneer uses the new name; the core Rust `nucleation::building::ImageDither::None` is unchanged.
+- **JVM façade ported to the unified `Field` API.** `SdfExpr` now wraps the generated `Field` class instead of the `Sdf` class removed in v0.13.0, which had left the JVM jar uncompilable:
+  - `SdfExpr.expr("length(p) - 2.0")` compiles a sandboxed infix expression and replaces `SdfExpr.fromProgram`.
+  - `FieldProgramDsl` is removed along with the stack-machine `FieldProgramBuilder` it wrapped.
+  - `warp` takes an optional `octaves` argument (default 3), and `mirror`, `cells`, `normal`, and `bounds` use the `FieldAxis`, `FieldCellMode`, `FieldNormal`, and `FieldBounds` types.
+- **`nucleation flow` (`nucleation-cli` v0.2.1):**
+  - New `--output-key NAME` selects which output `-o` writes when a flow has several.
+  - The `flow-cli.mjs` runtime lookup no longer includes a developer-machine path. It checks `--runtime`, `NUCLEATION_FLOW_RUNTIME`, the directory of the `nucleation` binary, `../share/nucleation`, the working directory's `flow` checkout, `~/.nucleation`, and `~/.local/share/nucleation`.
+- **Python stub normalizer** now stops with a message naming the enum and variant when a variant is a Python keyword, instead of a `SyntaxError` from inside the wheel build.
+- Rust, Python, and npm packages use version 0.14.1. The workspace CLI is version 0.2.1 and can be installed from this tag with `cargo install --locked --git https://github.com/Schem-at/Nucleation --tag v0.14.1 nucleation-cli`.
+
 # Nucleation v0.14.0
 
 - **63.9% smaller WASM bundle (`12.66 MiB → 4.57 MiB` raw, `3.30 MiB → 1.75 MiB` gzip, `2.28 MiB → 1.30 MiB` brotli) with 100% feature parity**:

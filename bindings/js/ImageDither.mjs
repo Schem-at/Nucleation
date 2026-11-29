@@ -6,12 +6,16 @@ import * as diplomatRuntime from "./diplomat-runtime.mjs";
 
 /**
  * Dithering mode for {@link Palette::quantize_rgba_to_schematic}.
+ *
+ * The "no dithering" variant is `Off` rather than `None`: `None` is a
+ * Python keyword, so a variant by that name cannot be spelled from Python
+ * and breaks the generated type stub.
  */
 export class ImageDither {
     #value = undefined;
 
     static #values = new Map([
-        ["None", 0],
+        ["Off", 0],
         ["Bayer4", 1],
         ["FloydSteinberg", 2]
     ]);
@@ -64,7 +68,7 @@ export class ImageDither {
         new ImageDither(diplomatRuntime.internalConstructor, diplomatRuntime.internalConstructor, 2),
     ];
 
-    static None = ImageDither.#objectValues[0];
+    static Off = ImageDither.#objectValues[0];
     static Bayer4 = ImageDither.#objectValues[1];
     static FloydSteinberg = ImageDither.#objectValues[2];
 

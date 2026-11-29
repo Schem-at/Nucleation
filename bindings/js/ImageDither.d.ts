@@ -5,6 +5,10 @@ import type { pointer, codepoint } from "./diplomat-runtime.d.ts";
 
 /**
  * Dithering mode for {@link Palette::quantize_rgba_to_schematic}.
+ *
+ * The "no dithering" variant is `Off` rather than `None`: `None` is a
+ * Python keyword, so a variant by that name cannot be spelled from Python
+ * and breaks the generated type stub.
  */
 export class ImageDither {
 
@@ -16,7 +20,7 @@ export class ImageDither {
     /** @internal */
     get ffiValue(): number;
 
-    static None : ImageDither;
+    static Off : ImageDither;
     static Bayer4 : ImageDither;
     static FloydSteinberg : ImageDither;
 

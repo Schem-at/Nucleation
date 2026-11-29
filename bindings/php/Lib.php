@@ -27,7 +27,7 @@ typedef struct DiplomatF64View { const double* data; size_t len; } DiplomatF64Vi
 typedef struct DiplomatBoolView { const bool* data; size_t len; } DiplomatBoolView;
 typedef struct DiplomatStringView { const char* data; size_t len; } DiplomatStringView;
 
-typedef enum ImageDither { ImageDither_None = 0, ImageDither_Bayer4 = 1, ImageDither_FloydSteinberg = 2, } ImageDither;
+typedef enum ImageDither { ImageDither_Off = 0, ImageDither_Bayer4 = 1, ImageDither_FloydSteinberg = 2, } ImageDither;
 typedef enum ImageOrientation { ImageOrientation_WallXy = 0, ImageOrientation_WallZy = 1, ImageOrientation_FloorXz = 2, } ImageOrientation;
 typedef enum InterpolationSpace { InterpolationSpace_Rgb = 0, InterpolationSpace_Oklab = 1, } InterpolationSpace;
 typedef enum GridColormap { GridColormap_Grayscale = 0, GridColormap_Terrain = 1, GridColormap_Viridis = 2, GridColormap_Heatmap = 3, } GridColormap;

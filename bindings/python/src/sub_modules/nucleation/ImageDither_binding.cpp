@@ -9,7 +9,7 @@ void add_ImageDither_binding(nb::module_ mod) {
 
         nb::enum_<nucleation::ImageDither::Value> enumerator(e_class, "ImageDither");
         enumerator
-            .value("None", nucleation::ImageDither::None)
+            .value("Off", nucleation::ImageDither::Off)
             .value("Bayer4", nucleation::ImageDither::Bayer4)
             .value("FloydSteinberg", nucleation::ImageDither::FloydSteinberg)
             .export_values();

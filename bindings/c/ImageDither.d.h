@@ -12,7 +12,7 @@
 
 
 typedef enum ImageDither {
-  ImageDither_None = 0,
+  ImageDither_Off = 0,
   ImageDither_Bayer4 = 1,
   ImageDither_FloydSteinberg = 2,
 } ImageDither;

@@ -26,7 +26,7 @@ inline diplomat::capi::ImageDither ImageDither::AsFFI() const {
 
 inline ImageDither ImageDither::FromFFI(diplomat::capi::ImageDither c_enum) {
     switch (c_enum) {
-        case diplomat::capi::ImageDither_None:
+        case diplomat::capi::ImageDither_Off:
         case diplomat::capi::ImageDither_Bayer4:
         case diplomat::capi::ImageDither_FloydSteinberg:
             return static_cast<ImageDither::Value>(c_enum);

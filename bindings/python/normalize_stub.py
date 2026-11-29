@@ -17,6 +17,7 @@ definition, followed by the hand-written veneer overlay.
 from __future__ import annotations
 
 import ast
+import keyword
 import re
 import sys
 from pathlib import Path
@@ -88,6 +89,13 @@ def normalize(source: str) -> tuple[str, int, int, int]:
             )
             if constant:
                 name = constant.group(1)
+                if keyword.iskeyword(name):
+                    # `Outer.None` cannot be written in Python and is not a
+                    # valid annotation target, so the stub would not parse.
+                    raise SystemExit(
+                        f"enum {outer} has a variant named {name!r}, which is a "
+                        "Python keyword; rename the variant in src/bridge"
+                    )
                 output.append(f"    {name}: {outer}")
                 constant_count += 1
                 index += 1

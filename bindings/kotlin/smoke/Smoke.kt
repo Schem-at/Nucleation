@@ -9,11 +9,6 @@ import at.schem.nucleation.Schematic
 import at.schem.nucleation.AnimationEffect
 import at.schem.nucleation.BuildAnimation
 import at.schem.nucleation.SdfExpr
-import at.schem.nucleation.FieldProgramBinaryOp
-import at.schem.nucleation.FieldProgramDistanceKind
-import at.schem.nucleation.FieldProgramDsl
-import at.schem.nucleation.FieldProgramUnaryOp
-import at.schem.nucleation.FieldProgramValueType
 
 fun main() {
     val s = Schematic.create("smoke")
@@ -36,20 +31,10 @@ fun main() {
     check(field.evalAt(0.0f, 0.0f, 0.0f) < 0.0f)
     field.toShape()
 
-    val programDsl = FieldProgramDsl.create()
-    val distance = programDsl.addSlot(FieldProgramValueType.Scalar)
-    val program = programDsl
-        .output(distance)
-        .bounds(-4.0f, -4.0f, -4.0f, 4.0f, 4.0f, 4.0f)
-        .distanceKind(FieldProgramDistanceKind.Exact)
-        .pushPosition()
-        .unary(FieldProgramUnaryOp.Length)
-        .pushConst(2.0f)
-        .binary(FieldProgramBinaryOp.Sub)
-        .store(distance)
-        .build()
-    check(program.toJson().getOrThrow().contains("\"version\":1"))
-    check(SdfExpr.fromProgram(program).evalAt(0.0f, 0.0f, 0.0f) < 0.0f)
+    val expression = SdfExpr.expr("length(p) - 2.0")
+    check(expression.evalAt(0.0f, 0.0f, 0.0f) < 0.0f)
+    check(expression.evalAt(5.0f, 0.0f, 0.0f) > 0.0f)
+    check(SdfExpr.fromJson(expression.toJson()).evalAt(0.0f, 0.0f, 0.0f) < 0.0f)
 
     val iq = SdfExpr.squarePyramid(2.0f, 4.0f)
         .elongate(1.0f, 0.0f, 1.0f)
@@ -65,5 +50,5 @@ fun main() {
         "SdfExpr.link argument order mismatch: distance=$linkTubeCenter"
     }
 
-    println("JVM smoke OK: schematic + fluent animation effect + typed/program SDF")
+    println("JVM smoke OK: schematic + fluent animation effect + typed/expression fields")
 }

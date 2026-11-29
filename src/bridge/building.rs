@@ -14,8 +14,12 @@ pub mod ffi {
     use std::fmt::Write;
 
     /// Dithering mode for [`Palette::quantize_rgba_to_schematic`].
+    ///
+    /// The "no dithering" variant is `Off` rather than `None`: `None` is a
+    /// Python keyword, so a variant by that name cannot be spelled from Python
+    /// and breaks the generated type stub.
     pub enum ImageDither {
-        None,
+        Off,
         Bayer4,
         FloydSteinberg,
     }
@@ -23,7 +27,7 @@ pub mod ffi {
     impl ImageDither {
         fn to_core(self) -> crate::building::ImageDither {
             match self {
-                ImageDither::None => crate::building::ImageDither::None,
+                ImageDither::Off => crate::building::ImageDither::None,
                 ImageDither::Bayer4 => crate::building::ImageDither::Bayer4,
                 ImageDither::FloydSteinberg => crate::building::ImageDither::FloydSteinberg,
             }

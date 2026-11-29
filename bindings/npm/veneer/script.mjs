@@ -760,7 +760,7 @@ export class NucleationScriptSession {
         const ditherName = String(opts.dither || "floyd_steinberg").toLowerCase();
         const dither =
           ditherName === "none"
-            ? nuc.ImageDither.None
+            ? nuc.ImageDither.Off
             : ditherName === "bayer4" || ditherName === "bayer"
               ? nuc.ImageDither.Bayer4
               : nuc.ImageDither.FloydSteinberg;

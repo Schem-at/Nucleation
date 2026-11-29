@@ -31,7 +31,8 @@ fn flow_usage_and_exit(code: i32) -> ! {
          Options:\n\
          \x20 -i, --input KEY=VALUE     Set a flow input (prefix @path to load a file)\n\
          \x20     --input-file K=PATH   Load a file from disk into input K\n\
-         \x20 -o, --out PATH            Write primary output to PATH (or '-' for stdout)\n\
+         \x20 -o, --out PATH            Write the flow's output to PATH (or '-' for stdout)\n\
+         \x20     --output-key NAME     Which output -o writes when the flow has several\n\
          \x20     --out-dir DIR         Write all named outputs into DIR\n\
          \x20     --to, --format FMT    Output format (schem|litematic|mcstructure|snapshot|png|mcfunction|json|txt|zip)\n\
          \x20     --trace               Include per-node timings in --json output\n\
@@ -327,7 +328,6 @@ fn find_flow_runtime(explicit: Option<&str>) -> Result<PathBuf, String> {
         let h = PathBuf::from(home);
         candidates.push(h.join(".nucleation/flow-cli.mjs"));
         candidates.push(h.join(".local/share/nucleation/flow-cli.mjs"));
-        candidates.push(h.join("Documents/code/schemati/flow/packages/runtime/dist/flow-cli.mjs"));
     }
 
     for path in &candidates {
@@ -431,7 +431,7 @@ pub(crate) fn flow_main(args: impl Iterator<Item = String>) {
                     forwarded.push(v);
                 }
             }
-            "-i" | "--input" | "--input-file" | "--out-dir" | "--timeout" | "--pack" => {
+            "-i" | "--input" | "--input-file" | "--out-dir" | "--output-key" | "--timeout" | "--pack" => {
                 let v = next(&mut i);
                 forwarded.push(arg.into());
                 forwarded.push(v);

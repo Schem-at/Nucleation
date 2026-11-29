@@ -15,7 +15,7 @@
 namespace diplomat {
 namespace capi {
     enum ImageDither {
-      ImageDither_None = 0,
+      ImageDither_Off = 0,
       ImageDither_Bayer4 = 1,
       ImageDither_FloydSteinberg = 2,
     };
@@ -26,16 +26,20 @@ namespace capi {
 
 /**
  * Dithering mode for {@link Palette::quantize_rgba_to_schematic}.
+ *
+ * The "no dithering" variant is `Off` rather than `None`: `None` is a
+ * Python keyword, so a variant by that name cannot be spelled from Python
+ * and breaks the generated type stub.
  */
 class ImageDither {
 public:
     enum Value {
-        None = 0,
+        Off = 0,
         Bayer4 = 1,
         FloydSteinberg = 2,
     };
 
-    ImageDither(): value(Value::None) {}
+    ImageDither(): value(Value::Off) {}
 
     // Implicit conversions between enum and ::Value
     constexpr ImageDither(Value v) : value(v) {}
