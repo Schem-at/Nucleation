@@ -752,6 +752,178 @@ pub mod io {
         read_header_payload(r, 10, endian, 0, max_compound_depth, &mut budget)
     }
 
+    fn read_payload_skip_large_bytes<R: Read>(
+        r: &mut R,
+        type_id: u8,
+        endian: Endian,
+        depth: usize,
+        max_inline_bytes: usize,
+        skipped_any: &mut bool,
+        budget: &mut ReadBudget,
+    ) -> IoResult<NbtValue> {
+        budget.node(depth)?;
+        match type_id {
+            7 => {
+                let len = budget.collection_len(read_i32(r, endian)?)?;
+                if len > max_inline_bytes {
+                    skip_exact(r, len)?;
+                    *skipped_any = true;
+                    Ok(NbtValue::ByteArray(Vec::new()))
+                } else {
+                    let mut buf = Vec::new();
+                    buf.try_reserve_exact(len)
+                        .map_err(|error| Error::other(error.to_string()))?;
+                    buf.resize(len, 0u8);
+                    r.read_exact(&mut buf)?;
+                    Ok(NbtValue::ByteArray(
+                        buf.into_iter().map(|b| b as i8).collect(),
+                    ))
+                }
+            }
+            10 => {
+                let mut map = NbtMap::new();
+                loop {
+                    let tag_id = read_u8(r)?;
+                    if tag_id == 0 {
+                        break;
+                    }
+                    let name = read_string(r, endian, budget)?;
+                    let tag = read_payload_skip_large_bytes(
+                        r,
+                        tag_id,
+                        endian,
+                        depth + 1,
+                        max_inline_bytes,
+                        skipped_any,
+                        budget,
+                    )?;
+                    map.insert(name, tag);
+                }
+                Ok(NbtValue::Compound(map))
+            }
+            9 => {
+                let tag_id = read_u8(r)?;
+                let len = budget.collection_len(read_i32(r, endian)?)?;
+                let mut list = Vec::new();
+                list.try_reserve_exact(len)
+                    .map_err(|error| Error::other(error.to_string()))?;
+                for _ in 0..len {
+                    list.push(read_payload_skip_large_bytes(
+                        r,
+                        tag_id,
+                        endian,
+                        depth + 1,
+                        max_inline_bytes,
+                        skipped_any,
+                        budget,
+                    )?);
+                }
+                Ok(NbtValue::List(list))
+            }
+            _ => read_payload(r, type_id, endian, depth, budget),
+        }
+    }
+
+    /// Reads an NBT tree like [`read_nbt_with_limits`], except any `ByteArray`
+    /// larger than `max_inline_bytes` is skipped without allocation (replaced
+    /// with an empty `Vec<i8>`) and `skipped_any` is returned as `true`.
+    pub fn read_nbt_skip_large_byte_arrays<R: Read>(
+        r: &mut R,
+        endian: Endian,
+        limits: NbtReadLimits,
+        max_inline_bytes: usize,
+    ) -> IoResult<(NbtValue, bool)> {
+        let tag_id = read_u8(r)?;
+        if tag_id != 10 {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "Root tag must be compound",
+            ));
+        }
+        let mut budget = ReadBudget { limits, nodes: 0 };
+        let _name = read_string(r, endian, &budget)?;
+        let mut skipped_any = false;
+        let val = read_payload_skip_large_bytes(
+            r,
+            10,
+            endian,
+            0,
+            max_inline_bytes,
+            &mut skipped_any,
+            &mut budget,
+        )?;
+        Ok((val, skipped_any))
+    }
+
+    fn seek_byte_array_in_compound<R: Read>(
+        r: &mut R,
+        endian: Endian,
+        depth: usize,
+        path: &mut Vec<String>,
+        targets: &[&[&str]],
+        budget: &mut ReadBudget,
+    ) -> IoResult<Option<usize>> {
+        budget.node(depth)?;
+        loop {
+            let tag_id = read_u8(r)?;
+            if tag_id == 0 {
+                return Ok(None);
+            }
+            let name = read_string(r, endian, budget)?;
+            path.push(name);
+            let is_exact_target = tag_id == 7
+                && targets.iter().any(|t| {
+                    t.len() == path.len()
+                        && t.iter().zip(path.iter()).all(|(a, b)| *a == b.as_str())
+                });
+            if is_exact_target {
+                let len = budget.collection_len(read_i32(r, endian)?)?;
+                path.pop();
+                return Ok(Some(len));
+            }
+            let is_prefix = tag_id == 10
+                && targets.iter().any(|t| {
+                    t.len() > path.len()
+                        && t.iter().zip(path.iter()).all(|(a, b)| *a == b.as_str())
+                });
+            if is_prefix {
+                if let Some(len) =
+                    seek_byte_array_in_compound(r, endian, depth + 1, path, targets, budget)?
+                {
+                    path.pop();
+                    return Ok(Some(len));
+                }
+            } else {
+                skip_payload(r, tag_id, endian, depth + 1, budget)?;
+            }
+            path.pop();
+        }
+    }
+
+    /// Streams an NBT file without allocating large payloads until it reaches a
+    /// `ByteArray` matching one of `targets`, returning its byte length with `r`
+    /// positioned at the first byte of the array payload.
+    pub fn seek_nbt_byte_array_by_path<R: Read>(
+        r: &mut R,
+        endian: Endian,
+        limits: NbtReadLimits,
+        targets: &[&[&str]],
+    ) -> IoResult<usize> {
+        let tag_id = read_u8(r)?;
+        if tag_id != 10 {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "Root tag must be compound",
+            ));
+        }
+        let mut budget = ReadBudget { limits, nodes: 0 };
+        let _name = read_string(r, endian, &budget)?;
+        let mut path = Vec::new();
+        seek_byte_array_in_compound(r, endian, 0, &mut path, targets, &mut budget)?.ok_or_else(
+            || Error::new(ErrorKind::InvalidData, "Missing target ByteArray in NBT"),
+        )
+    }
+
     pub fn read_nbt_with_limits<R: Read>(
         r: &mut R,
         endian: Endian,

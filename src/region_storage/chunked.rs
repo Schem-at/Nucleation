@@ -379,6 +379,162 @@ impl Chunked {
         Ok(storage)
     }
 
+    /// Stream Sponge varint-encoded block indices straight from any `BufRead`
+    /// (e.g. `BufReader<GzDecoder>`) into 16³ chunks without ever allocating a
+    /// volume-sized `Vec<i8>` or `Vec<u32>`.
+    pub(super) fn from_sponge_varint_reader<R: std::io::BufRead>(
+        bounds: BoundingBox,
+        reader: &mut R,
+        byte_len: usize,
+        palette_len: usize,
+        background: u32,
+    ) -> Result<Self, String> {
+        let (w, h, l) = bounds.get_dimensions();
+        let (w, h, l) = (w as usize, h as usize, l as usize);
+        let expected_length = w
+            .checked_mul(h)
+            .and_then(|v| v.checked_mul(l))
+            .ok_or_else(|| "Block data volume overflow".to_string())?;
+        if byte_len < expected_length {
+            return Err("Block data length mismatch: truncated indices".to_string());
+        }
+
+        let mut storage = Self::new(bounds, background)?;
+        let (nx, ny, nz) = storage.dims;
+        let mut row_buf = vec![0u32; w];
+        let mut slab_state = vec![0u8; nx * nz];
+        let mut bytes_left = byte_len;
+
+        let read_byte = |reader: &mut R, bytes_left: &mut usize| -> Result<u8, String> {
+            if *bytes_left == 0 {
+                return Err("Block data contains a truncated or invalid varint".to_string());
+            }
+            let buf = reader
+                .fill_buf()
+                .map_err(|e| format!("Failed to read schematic block data: {e}"))?;
+            if buf.is_empty() {
+                return Err("Block data length mismatch: truncated indices".to_string());
+            }
+            let b = buf[0];
+            reader.consume(1);
+            *bytes_left -= 1;
+            Ok(b)
+        };
+
+        for cy in 0..ny {
+            slab_state.fill(0);
+            let y0 = cy * SIDE;
+            let y1 = (y0 + SIDE).min(h);
+            let full_y = y1 - y0 == SIDE;
+            for ry in 0..(y1 - y0) {
+                for z in 0..l {
+                    let mut col = 0usize;
+                    while col < w {
+                        if bytes_left == 0 {
+                            return Err("Block data length mismatch: truncated indices".to_string());
+                        }
+                        let buf = reader
+                            .fill_buf()
+                            .map_err(|e| format!("Failed to read schematic block data: {e}"))?;
+                        if buf.is_empty() {
+                            return Err("Block data length mismatch: truncated indices".to_string());
+                        }
+                        let avail = buf.len().min(bytes_left).min(w - col);
+                        let run = buf[..avail]
+                            .iter()
+                            .position(|&b| b >= 0x80)
+                            .unwrap_or(avail);
+                        if run > 0 {
+                            let dst = &mut row_buf[col..col + run];
+                            for (d, &b) in dst.iter_mut().zip(&buf[..run]) {
+                                let id = b as u32;
+                                if (id as usize) >= palette_len {
+                                    return Err(
+                                        "Block data references a missing palette entry".to_string(),
+                                    );
+                                }
+                                *d = id;
+                            }
+                            reader.consume(run);
+                            bytes_left -= run;
+                            col += run;
+                            continue;
+                        }
+                        // Multi-byte varint starting at buf[0]
+                        let mut out = 0u32;
+                        let mut shift = 0;
+                        let id = loop {
+                            let byte = read_byte(reader, &mut bytes_left)?;
+                            if shift == 28 && byte > 0x0f {
+                                return Err(
+                                    "Block data contains a truncated or invalid varint".to_string(),
+                                );
+                            }
+                            out |= ((byte & 0x7F) as u32) << shift;
+                            if byte & 0x80 == 0 {
+                                break out;
+                            }
+                            shift += 7;
+                        };
+                        if (id as usize) >= palette_len {
+                            return Err("Block data references a missing palette entry".to_string());
+                        }
+                        row_buf[col] = id;
+                        col += 1;
+                    }
+
+                    let cz = z >> SHIFT;
+                    let rz = z & MASK;
+                    let full_z = (cz + 1) * SIDE <= l;
+                    let row_idx = (ry << 4) | rz;
+                    for cx in 0..nx {
+                        let x0 = cx * SIDE;
+                        let x1 = (x0 + SIDE).min(w);
+                        let seg = &row_buf[x0..x1];
+                        let full_chunk = full_y && full_z && (x1 - x0 == SIDE);
+                        let slot = cz * nx + cx;
+                        let chunk_idx = (cy * nz + cz) * nx + cx;
+                        match slab_state[slot] {
+                            0 => {
+                                let first = seg[0];
+                                if seg.iter().all(|&v| v == first)
+                                    && (first == background || full_chunk)
+                                {
+                                    storage.chunks[chunk_idx] = Chunk::uniform(first);
+                                    slab_state[slot] = 1;
+                                } else {
+                                    let dst = storage.chunks[chunk_idx].try_cells_mut()?;
+                                    dst[row_idx * SIDE..row_idx * SIDE + seg.len()]
+                                        .copy_from_slice(seg);
+                                    slab_state[slot] = 2;
+                                }
+                            }
+                            1 => {
+                                let u = storage.chunks[chunk_idx].uniform_value().unwrap();
+                                if !seg.iter().all(|&v| v == u) {
+                                    let dst = storage.chunks[chunk_idx].try_cells_mut()?;
+                                    dst[row_idx * SIDE..row_idx * SIDE + seg.len()]
+                                        .copy_from_slice(seg);
+                                    slab_state[slot] = 2;
+                                }
+                            }
+                            _ => {
+                                let dst = storage.chunks[chunk_idx].try_cells_mut()?;
+                                dst[row_idx * SIDE..row_idx * SIDE + seg.len()]
+                                    .copy_from_slice(seg);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if bytes_left != 0 {
+            return Err("Block data length mismatch: excess indices".to_string());
+        }
+        Ok(storage)
+    }
+
     #[inline]
     pub(super) fn chunk_ref(&self, cx: usize, cy: usize, cz: usize) -> ChunkRef<'_> {
         let (nx, _, nz) = self.dims;

@@ -163,6 +163,19 @@ impl Storage {
         Ok(Storage::Dense(Dense::from_dense(bounds, cells, background)))
     }
 
+    /// Stream Sponge varint-encoded block data directly from a `BufRead` into
+    /// compact 16³ chunked storage without buffering the decompressed `ByteArray`.
+    pub fn from_sponge_varint_reader<R: std::io::BufRead>(
+        bounds: BoundingBox,
+        reader: &mut R,
+        byte_len: usize,
+        palette_len: usize,
+        background: u32,
+    ) -> Result<Self, String> {
+        Chunked::from_sponge_varint_reader(bounds, reader, byte_len, palette_len, background)
+            .map(Storage::Chunked)
+    }
+
     /// Placeholder with one cell, for moving a storage out temporarily.
     pub fn empty() -> Self {
         Storage::Dense(Dense::from_dense(BoundingBox::new((0, 0, 0), (0, 0, 0)), vec![0], 0))

@@ -1,7 +1,10 @@
 //! Allocation and decompression limits for untrusted schematic inputs.
 
 use crate::formats::error::{FormatError, Result};
-use crate::nbt::io::{read_nbt_header_with_limits, read_nbt_with_limits, NbtReadLimits};
+use crate::nbt::io::{
+    read_nbt_header_with_limits, read_nbt_skip_large_byte_arrays, read_nbt_with_limits,
+    seek_nbt_byte_array_by_path, NbtReadLimits,
+};
 use crate::nbt::{Endian, NbtMap, NbtValue};
 use crate::UniversalSchematic;
 use flate2::read::GzDecoder;
@@ -146,13 +149,13 @@ impl DecodeLimits {
     }
 }
 
-struct BoundedReader<R> {
+pub(crate) struct BoundedReader<R> {
     inner: R,
     remaining: usize,
 }
 
 impl<R: Read> BoundedReader<R> {
-    fn new(inner: R, max_bytes: usize) -> Self {
+    pub(crate) fn new(inner: R, max_bytes: usize) -> Self {
         Self {
             inner,
             remaining: max_bytes,
@@ -194,6 +197,39 @@ pub(crate) fn parse_gzip_nbt_map(data: &[u8], limits: &DecodeLimits) -> Result<N
         NbtValue::Compound(value) => Ok(value),
         _ => Err(FormatError::Parse("root NBT is not a compound".into())),
     }
+}
+
+/// Streams a gzipped NBT file like [`parse_gzip_nbt_map`], skipping any
+/// `ByteArray` larger than `max_inline_bytes` so huge block arrays can be
+/// streamed directly into chunked storage without buffering `Vec<i8>`.
+pub(crate) fn parse_gzip_nbt_map_skip_large_bytes(
+    data: &[u8],
+    limits: &DecodeLimits,
+    max_inline_bytes: usize,
+) -> Result<(NbtMap, bool)> {
+    limits.check_input(data)?;
+    let bounded = BoundedReader::new(GzDecoder::new(data), limits.max_decompressed_bytes);
+    let mut reader = BufReader::with_capacity(64 * 1024, bounded);
+    let (root, skipped) =
+        read_nbt_skip_large_byte_arrays(&mut reader, Endian::Big, limits.nbt(), max_inline_bytes)?;
+    match root {
+        NbtValue::Compound(value) => Ok((value, skipped)),
+        _ => Err(FormatError::Parse("root NBT is not a compound".into())),
+    }
+}
+
+/// Open a buffered gzipped reader positioned at the first byte of a target
+/// `ByteArray` in the NBT tree, returning `(reader, byte_len)`.
+pub(crate) fn open_gzip_nbt_byte_array<'a>(
+    data: &'a [u8],
+    limits: &DecodeLimits,
+    targets: &[&[&str]],
+) -> Result<(BufReader<BoundedReader<GzDecoder<&'a [u8]>>>, usize)> {
+    limits.check_input(data)?;
+    let bounded = BoundedReader::new(GzDecoder::new(data), limits.max_decompressed_bytes);
+    let mut reader = BufReader::with_capacity(64 * 1024, bounded);
+    let len = seek_nbt_byte_array_by_path(&mut reader, Endian::Big, limits.nbt(), targets)?;
+    Ok((reader, len))
 }
 
 /// Streams a gzipped NBT file keeping only compound keys and scalar headers

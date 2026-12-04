@@ -444,11 +444,16 @@ pub fn from_schematic_bounded(
     data: &[u8],
     limits: &crate::formats::limits::DecodeLimits,
 ) -> Result<UniversalSchematic> {
-    let mut raw = crate::formats::limits::parse_gzip_nbt_map(data, limits)?;
-    // Block entities and raw varint block data are the bulk of the tree. Take
-    // both out by value before converting the small metadata/palette tree to
-    // quartz, so `root` stays tiny and block data can be dropped right after
-    // streaming into chunked storage.
+    // Inline small/medium BlockData (<= 8 MiB) in one pass; skip multi-megabyte
+    // BlockData here and stream it directly from GzDecoder into 16³ chunks below
+    // so decoding a 56M–300M block schematic never buffers a huge Vec<i8>.
+    const MAX_INLINE_BLOCK_DATA: usize = 8 * 1024 * 1024;
+    let (mut raw, skipped_large_bytes) =
+        crate::formats::limits::parse_gzip_nbt_map_skip_large_bytes(
+            data,
+            limits,
+            MAX_INLINE_BLOCK_DATA,
+        )?;
     let raw_block_entities = take_raw_block_entities(&mut raw);
     let raw_block_data = take_raw_block_data(&mut raw);
     let root = raw.into_quartz_nbt();
@@ -530,8 +535,6 @@ pub fn from_schematic_bounded(
     }
 
     let block_palette = parse_block_palette(block_container)?;
-    let raw_block_data = raw_block_data
-        .ok_or_else(|| crate::formats::error::FormatError::Parse("Missing BlockData/Data".into()))?;
 
     let mut region = Region::new("Main".to_string(), (0, 0, 0), (1, 1, 1));
     let background = block_palette
@@ -542,14 +545,37 @@ pub fn from_schematic_bounded(
         (0, 0, 0),
         (width as i32, height as i32, length as i32),
     );
-    let storage = crate::region_storage::Storage::from_sponge_varints(
-        bounds,
-        &raw_block_data,
-        block_palette.len(),
-        background,
-    )
-    .map_err(crate::formats::error::FormatError::Parse)?;
-    drop(raw_block_data);
+    let storage = if skipped_large_bytes {
+        drop(raw_block_data);
+        let targets: &[&[&str]] = if schem_version == 2 {
+            &[&["Schematic", "BlockData"], &["BlockData"]]
+        } else {
+            &[&["Schematic", "Blocks", "Data"], &["Blocks", "Data"]]
+        };
+        let (mut reader, byte_len) =
+            crate::formats::limits::open_gzip_nbt_byte_array(data, limits, targets)?;
+        crate::region_storage::Storage::from_sponge_varint_reader(
+            bounds,
+            &mut reader,
+            byte_len,
+            block_palette.len(),
+            background,
+        )
+        .map_err(crate::formats::error::FormatError::Parse)?
+    } else {
+        let raw_block_data = raw_block_data.ok_or_else(|| {
+            crate::formats::error::FormatError::Parse("Missing BlockData/Data".into())
+        })?;
+        let s = crate::region_storage::Storage::from_sponge_varints(
+            bounds,
+            &raw_block_data,
+            block_palette.len(),
+            background,
+        )
+        .map_err(crate::formats::error::FormatError::Parse)?;
+        drop(raw_block_data);
+        s
+    };
 
     region.palette = block_palette;
     region.set_built_storage((0, 0, 0), (width as i32, height as i32, length as i32), storage);
@@ -1415,6 +1441,20 @@ mod tests {
             tight,
             Some(crate::bounding_box::BoundingBox::new((0, 0, 0), (111, 111, 111)))
         );
+    }
+
+    #[test]
+    fn huge_schem_streams_block_data_without_buffering_byte_array() {
+        // 224x224x224 = 11.24M bytes (> 8 MiB MAX_INLINE_BLOCK_DATA -> triggers streaming reader!)
+        let mut schem = UniversalSchematic::new("HugeSolid".to_string());
+        schem.fill_cuboid_str((0, 0, 0), (223, 223, 223), "minecraft:stone");
+        let bytes = to_schematic(&schem).unwrap();
+        let decoded = from_schematic(&bytes).unwrap();
+        assert_eq!(decoded.default_region.count_non_air_blocks(), 224 * 224 * 224);
+        assert!(matches!(
+            decoded.default_region.storage().chunk_ref(5, 5, 5),
+            Some(crate::region_storage::ChunkRef::Uniform(_))
+        ));
     }
 
     #[test]
