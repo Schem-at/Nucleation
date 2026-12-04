@@ -314,6 +314,7 @@ impl Storage {
     }
 
     /// Inspect a single 16³ chunk directly when backed by `Storage::Chunked`.
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn chunk_ref(&self, cx: usize, cy: usize, cz: usize) -> Option<ChunkRef<'_>> {
         match self {

@@ -31,6 +31,7 @@ impl Chunk {
         Chunk::Uniform([value; SIDE])
     }
 
+    #[allow(dead_code)]
     #[inline(always)]
     fn as_ref(&self) -> ChunkRef<'_> {
         match self {
@@ -535,6 +536,7 @@ impl Chunked {
         Ok(storage)
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub(super) fn chunk_ref(&self, cx: usize, cy: usize, cz: usize) -> ChunkRef<'_> {
         let (nx, _, nz) = self.dims;

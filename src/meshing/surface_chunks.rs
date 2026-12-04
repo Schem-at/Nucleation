@@ -263,8 +263,18 @@ fn is_full_cube_model(model: &schematic_mesher::BlockModel) -> bool {
 }
 
 #[inline]
+fn resolve_face_texture(reference: &str, resolved_textures: &HashMap<String, String>) -> Option<String> {
+    if let Some(key) = reference.strip_prefix('#') {
+        resolved_textures.get(key).cloned()
+    } else {
+        Some(reference.to_string())
+    }
+}
+
+#[inline]
 fn is_texture_fully_opaque(pack: &ResourcePack, path: &str) -> bool {
-    let Some(tex) = pack.get_texture(path) else {
+    let lookup = path.strip_prefix("minecraft:").unwrap_or(path);
+    let Some(tex) = pack.get_texture(path).or_else(|| pack.get_texture(lookup)) else {
         return false;
     };
     let frame = tex.first_frame();
@@ -358,10 +368,11 @@ fn build_shared_atlas_fast(
                     needs_mesher_discovery = true;
                     continue;
                 };
+                let resolved_textures = model_resolver.resolve_textures(&model);
                 for elem in &model.elements {
                     for face in elem.faces.values() {
-                        if let Some(resolved) = model.resolve_texture(&face.texture) {
-                            texture_refs.insert(resolved.to_string());
+                        if let Some(resolved) = resolve_face_texture(&face.texture, &resolved_textures) {
+                            texture_refs.insert(resolved);
                         }
                     }
                 }
@@ -460,8 +471,16 @@ fn classify_region_palette(
                 all_opaque_cube = false;
                 break;
             };
+            let resolved_textures = model_resolver.resolve_textures(&model);
             if lod_face.is_none() {
-                lod_face = extract_first_face(&input, &model, mesher_config, atlas, tiles);
+                lod_face = extract_first_face(
+                    &input,
+                    &model,
+                    &resolved_textures,
+                    mesher_config,
+                    atlas,
+                    tiles,
+                );
             }
             if !is_full_cube_model(&model) {
                 all_opaque_cube = false;
@@ -490,12 +509,12 @@ fn classify_region_palette(
                         ok = false;
                         break;
                     }
-                    let Some(resolved) = model.resolve_texture(&face.texture) else {
+                    let Some(resolved) = resolve_face_texture(&face.texture, &resolved_textures) else {
                         ok = false;
                         break;
                     };
                     let clean = resolved.strip_prefix("minecraft:").unwrap_or(&resolved);
-                    if !is_texture_fully_opaque(pack, clean) {
+                    if !is_texture_fully_opaque(pack, &resolved) {
                         ok = false;
                         break;
                     }
@@ -543,6 +562,7 @@ fn classify_region_palette(
 fn extract_first_face(
     input: &InputBlock,
     model: &schematic_mesher::BlockModel,
+    resolved_textures: &HashMap<String, String>,
     mesher_config: &MesherConfig,
     atlas: &TextureAtlas,
     tiles: &mut TileTable,
@@ -552,7 +572,7 @@ fn extract_first_face(
             .faces
             .get(&Direction::Up)
             .or_else(|| elem.faces.values().next())?;
-        let resolved = model.resolve_texture(&face.texture)?;
+        let resolved = resolve_face_texture(&face.texture, resolved_textures)?;
         let clean = resolved.strip_prefix("minecraft:").unwrap_or(&resolved);
         let region_uv = atlas
             .get_region(&resolved)
@@ -607,7 +627,8 @@ fn resolve_lod_face(
     let variants = state_resolver.resolve(input).ok()?;
     let v = variants.first()?;
     let model = model_resolver.resolve(&v.model_location()).ok()?;
-    extract_first_face(input, &model, mesher_config, atlas, tiles)
+    let resolved_textures = model_resolver.resolve_textures(&model);
+    extract_first_face(input, &model, &resolved_textures, mesher_config, atlas, tiles)
 }
 
 // ─── Batch Builder ──────────────────────────────────────────────────────────
@@ -2165,5 +2186,38 @@ mod tests {
         let _ = lod_stream.take_atlas().unwrap();
         let lod_chunks: Vec<_> = lod_stream.map(|r| r.unwrap()).collect();
         assert!(!lod_chunks.is_empty());
+    }
+
+    #[test]
+    fn vanilla_pack_uses_fast_greedy_path_for_cube_all_blocks() {
+        let pack_path = std::path::Path::new(
+            "/Volumes/dock_m2/code/openschematic/storage/minecraft/pack.zip",
+        );
+        if !pack_path.exists() {
+            return;
+        }
+        let bytes = std::fs::read(pack_path).unwrap();
+        let pack = ResourcePackSource::from_bytes_with_builtin_fallback(&bytes).unwrap();
+        let mut schem = UniversalSchematic::new("VanillaCube".to_string());
+        schem.fill_cuboid_str((0, 0, 0), (31, 31, 31), "minecraft:stone");
+        schem.fill_cuboid_str((0, 16, 0), (31, 31, 31), "minecraft:light_blue_concrete");
+
+        let mut stream = schem
+            .stream_compact_chunks(&pack, &MeshConfig::default(), 1)
+            .unwrap();
+        let atlas = stream.take_atlas().unwrap();
+        assert!(atlas.width >= 16 && !atlas.regions.is_empty());
+        assert!(
+            stream.tile_rects().len() >= 2,
+            "expected stone + light_blue_concrete tiles, got {}",
+            stream.tile_rects().len()
+        );
+        let chunks: Vec<_> = stream.map(|r| r.unwrap()).collect();
+        assert_eq!(chunks.len(), 1);
+        let verts = chunks[0].total_vertices();
+        let tris = chunks[0].total_triangles();
+        // Fast greedy path emits 4 verts per 2 tris (verts == 2 * tris), and compresses 32x32 faces heavily!
+        assert_eq!(verts, tris * 2, "must use fast greedy quads, not complex fallback");
+        assert!(tris <= 64, "expected greedy compression on 32^3 box, got {tris} tris");
     }
 }
