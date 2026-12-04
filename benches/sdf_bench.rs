@@ -93,104 +93,102 @@ fn make_sample_schematic(half_extent: i32) -> UniversalSchematic {
 fn run_single_case(name: &str) -> bool {
     let limits = SdfLimits::unlimited();
     let t0 = Instant::now();
-    let result_desc = match name {
-        "solid_24" | "solid_64" | "solid_121" | "solid_200" | "solid_256" => {
-            let r: f32 = name.strip_prefix("solid_").unwrap().parse().unwrap();
-            let field = sphere_box_smooth_union(r);
-            let bounds = auto_bounds_with_limits(&field, limits).unwrap();
-            let vol = ((bounds.max[0] - bounds.min[0] + 1) as u64)
-                * ((bounds.max[1] - bounds.min[1] + 1) as u64)
-                * ((bounds.max[2] - bounds.min[2] + 1) as u64);
-            let schem = VoxelPipeline::new(field, Material::solid("minecraft:stone"))
-                .to_schematic_with_limits(Some(bounds), "bench", limits)
-                .unwrap();
-            format!(
-                "case={name} bounds_vol={vol} blocks={}",
-                schem.total_blocks()
-            )
-        }
-        "gradient_24" | "gradient_64" | "gradient_121" | "gradient_200" => {
-            let r: f32 = name.strip_prefix("gradient_").unwrap().parse().unwrap();
-            let field = sphere_box_smooth_union(r);
-            let bounds = auto_bounds_with_limits(&field, limits).unwrap();
-            let vol = ((bounds.max[0] - bounds.min[0] + 1) as u64)
-                * ((bounds.max[1] - bounds.min[1] + 1) as u64)
-                * ((bounds.max[2] - bounds.min[2] + 1) as u64);
-            let schem = VoxelPipeline::new(field, y_gradient_material(r))
-                .to_schematic_with_limits(Some(bounds), "bench", limits)
-                .unwrap();
-            format!(
-                "case={name} bounds_vol={vol} blocks={}",
-                schem.total_blocks()
-            )
-        }
-        "layered_24" | "layered_64" | "layered_121" | "layered_200" => {
-            let r: f32 = name.strip_prefix("layered_").unwrap().parse().unwrap();
-            let field = sphere_box_smooth_union(r);
-            let bounds = auto_bounds_with_limits(&field, limits).unwrap();
-            let vol = ((bounds.max[0] - bounds.min[0] + 1) as u64)
-                * ((bounds.max[1] - bounds.min[1] + 1) as u64)
-                * ((bounds.max[2] - bounds.min[2] + 1) as u64);
-            let schem = VoxelPipeline::new(field, layered_gradient_material(r))
-                .to_schematic_with_limits(Some(bounds), "bench", limits)
-                .unwrap();
-            format!(
-                "case={name} bounds_vol={vol} blocks={}",
-                schem.total_blocks()
-            )
-        }
-        "noise_solid_24" | "noise_solid_64" | "noise_solid_121" | "noise_solid_200" => {
-            let r: f32 = name.strip_prefix("noise_solid_").unwrap().parse().unwrap();
-            let field = sphere_box_with_noise(r);
-            let bounds = auto_bounds_with_limits(&field, limits).unwrap();
-            let vol = ((bounds.max[0] - bounds.min[0] + 1) as u64)
-                * ((bounds.max[1] - bounds.min[1] + 1) as u64)
-                * ((bounds.max[2] - bounds.min[2] + 1) as u64);
-            let schem = VoxelPipeline::new(field, Material::solid("minecraft:stone"))
-                .to_schematic_with_limits(Some(bounds), "bench", limits)
-                .unwrap();
-            format!(
-                "case={name} bounds_vol={vol} blocks={}",
-                schem.total_blocks()
-            )
-        }
-        "noise_layered_24" | "noise_layered_64" | "noise_layered_121" => {
-            let r: f32 = name
-                .strip_prefix("noise_layered_")
-                .unwrap()
-                .parse()
-                .unwrap();
-            let field = sphere_box_with_noise(r);
-            let bounds = auto_bounds_with_limits(&field, limits).unwrap();
-            let vol = ((bounds.max[0] - bounds.min[0] + 1) as u64)
-                * ((bounds.max[1] - bounds.min[1] + 1) as u64)
-                * ((bounds.max[2] - bounds.min[2] + 1) as u64);
-            let schem = VoxelPipeline::new(field, layered_gradient_material(r))
-                .to_schematic_with_limits(Some(bounds), "bench", limits)
-                .unwrap();
-            format!(
-                "case={name} bounds_vol={vol} blocks={}",
-                schem.total_blocks()
-            )
-        }
-        "grid_from_schematic_16" | "grid_from_schematic_32" | "grid_from_schematic_64" => {
-            let r: i32 = name
-                .strip_prefix("grid_from_schematic_")
-                .unwrap()
-                .parse()
-                .unwrap();
-            let schem = make_sample_schematic(r);
-            let t_grid = Instant::now();
-            let grid_field = Field::from_schematic_with_limits(&schem, 4, limits).unwrap();
-            let grid_ms = t_grid.elapsed().as_secs_f64() * 1000.0;
-            let sample = grid_field.eval(0.5, 0.5, 0.5);
-            println!(
-                "case={name} blocks={} grid_ms={grid_ms:.2} sample={sample:.3}",
-                schem.total_blocks()
-            );
-            return true;
-        }
-        _ => return false,
+    let result_desc = if let Some(rest) = name.strip_prefix("solid_") {
+        let Ok(r) = rest.parse::<f32>() else {
+            return false;
+        };
+        let field = sphere_box_smooth_union(r);
+        let bounds = auto_bounds_with_limits(&field, limits).unwrap();
+        let vol = ((bounds.max[0] - bounds.min[0] + 1) as u64)
+            * ((bounds.max[1] - bounds.min[1] + 1) as u64)
+            * ((bounds.max[2] - bounds.min[2] + 1) as u64);
+        let schem = VoxelPipeline::new(field, Material::solid("minecraft:stone"))
+            .to_schematic_with_limits(Some(bounds), "bench", limits)
+            .unwrap();
+        format!(
+            "case={name} bounds_vol={vol} blocks={}",
+            schem.total_blocks()
+        )
+    } else if let Some(rest) = name.strip_prefix("gradient_") {
+        let Ok(r) = rest.parse::<f32>() else {
+            return false;
+        };
+        let field = sphere_box_smooth_union(r);
+        let bounds = auto_bounds_with_limits(&field, limits).unwrap();
+        let vol = ((bounds.max[0] - bounds.min[0] + 1) as u64)
+            * ((bounds.max[1] - bounds.min[1] + 1) as u64)
+            * ((bounds.max[2] - bounds.min[2] + 1) as u64);
+        let schem = VoxelPipeline::new(field, y_gradient_material(r))
+            .to_schematic_with_limits(Some(bounds), "bench", limits)
+            .unwrap();
+        format!(
+            "case={name} bounds_vol={vol} blocks={}",
+            schem.total_blocks()
+        )
+    } else if let Some(rest) = name.strip_prefix("layered_") {
+        let Ok(r) = rest.parse::<f32>() else {
+            return false;
+        };
+        let field = sphere_box_smooth_union(r);
+        let bounds = auto_bounds_with_limits(&field, limits).unwrap();
+        let vol = ((bounds.max[0] - bounds.min[0] + 1) as u64)
+            * ((bounds.max[1] - bounds.min[1] + 1) as u64)
+            * ((bounds.max[2] - bounds.min[2] + 1) as u64);
+        let schem = VoxelPipeline::new(field, layered_gradient_material(r))
+            .to_schematic_with_limits(Some(bounds), "bench", limits)
+            .unwrap();
+        format!(
+            "case={name} bounds_vol={vol} blocks={}",
+            schem.total_blocks()
+        )
+    } else if let Some(rest) = name.strip_prefix("noise_solid_") {
+        let Ok(r) = rest.parse::<f32>() else {
+            return false;
+        };
+        let field = sphere_box_with_noise(r);
+        let bounds = auto_bounds_with_limits(&field, limits).unwrap();
+        let vol = ((bounds.max[0] - bounds.min[0] + 1) as u64)
+            * ((bounds.max[1] - bounds.min[1] + 1) as u64)
+            * ((bounds.max[2] - bounds.min[2] + 1) as u64);
+        let schem = VoxelPipeline::new(field, Material::solid("minecraft:stone"))
+            .to_schematic_with_limits(Some(bounds), "bench", limits)
+            .unwrap();
+        format!(
+            "case={name} bounds_vol={vol} blocks={}",
+            schem.total_blocks()
+        )
+    } else if let Some(rest) = name.strip_prefix("noise_layered_") {
+        let Ok(r) = rest.parse::<f32>() else {
+            return false;
+        };
+        let field = sphere_box_with_noise(r);
+        let bounds = auto_bounds_with_limits(&field, limits).unwrap();
+        let vol = ((bounds.max[0] - bounds.min[0] + 1) as u64)
+            * ((bounds.max[1] - bounds.min[1] + 1) as u64)
+            * ((bounds.max[2] - bounds.min[2] + 1) as u64);
+        let schem = VoxelPipeline::new(field, layered_gradient_material(r))
+            .to_schematic_with_limits(Some(bounds), "bench", limits)
+            .unwrap();
+        format!(
+            "case={name} bounds_vol={vol} blocks={}",
+            schem.total_blocks()
+        )
+    } else if let Some(rest) = name.strip_prefix("grid_from_schematic_") {
+        let Ok(r) = rest.parse::<i32>() else {
+            return false;
+        };
+        let schem = make_sample_schematic(r);
+        let t_grid = Instant::now();
+        let grid_field = Field::from_schematic_with_limits(&schem, 4, limits).unwrap();
+        let grid_ms = t_grid.elapsed().as_secs_f64() * 1000.0;
+        let sample = grid_field.eval(0.5, 0.5, 0.5);
+        println!(
+            "case={name} blocks={} grid_ms={grid_ms:.2} sample={sample:.3}",
+            schem.total_blocks()
+        );
+        return true;
+    } else {
+        return false;
     };
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     println!("{result_desc} elapsed_ms={elapsed_ms:.2}");
