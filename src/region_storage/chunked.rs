@@ -49,8 +49,13 @@ impl std::ops::Deref for RowSeg<'_> {
     }
 }
 
-fn try_alloc_nibbles(fill: u32) -> Result<Box<[u8; CELLS / 2]>, String> {
-    let byte = ((fill as u8) & 0x0f) | (((fill as u8) & 0x0f) << 4);
+fn try_alloc_nibbles(fill: u8) -> Result<Box<[u8; CELLS / 2]>, String> {
+    if fill > 15 {
+        return Err(format!(
+            "Cannot represent fill value {fill} in 4-bit 16x16x16 chunk without truncation"
+        ));
+    }
+    let byte = fill | (fill << 4);
     let mut vec = Vec::new();
     vec.try_reserve_exact(CELLS / 2)
         .map_err(|e| format!("Cannot allocate 4-bit 16x16x16 chunk: {e}"))?;
@@ -60,11 +65,11 @@ fn try_alloc_nibbles(fill: u32) -> Result<Box<[u8; CELLS / 2]>, String> {
         .map_err(|_| "Chunk length mismatch".to_string())
 }
 
-fn try_alloc_bytes(fill: u32) -> Result<Box<[u8; CELLS]>, String> {
+fn try_alloc_bytes(fill: u8) -> Result<Box<[u8; CELLS]>, String> {
     let mut vec = Vec::new();
     vec.try_reserve_exact(CELLS)
         .map_err(|e| format!("Cannot allocate 8-bit 16x16x16 chunk: {e}"))?;
-    vec.resize(CELLS, fill as u8);
+    vec.resize(CELLS, fill);
     vec.into_boxed_slice()
         .try_into()
         .map_err(|_| "Chunk length mismatch".to_string())
@@ -194,7 +199,10 @@ impl Chunk {
     fn upgrade_to_bytes(&mut self) -> Result<&mut [u8; CELLS], String> {
         match self {
             Chunk::Uniform(fill) => {
-                let boxed = try_alloc_bytes(*fill)?;
+                let byte = u8::try_from(*fill).map_err(|_| {
+                    format!("Cannot upgrade Uniform({fill}) to 8-bit chunk without truncation")
+                })?;
+                let boxed = try_alloc_bytes(byte)?;
                 *self = Chunk::Bytes(boxed);
             }
             Chunk::Nibbles(nibs) => {
@@ -257,9 +265,9 @@ impl Chunk {
         if let Chunk::Uniform(fill) = *self {
             let max_v = fill.max(seg_max);
             if max_v <= 15 {
-                *self = Chunk::Nibbles(try_alloc_nibbles(fill)?);
+                *self = Chunk::Nibbles(try_alloc_nibbles(fill as u8)?);
             } else if max_v <= 255 {
-                *self = Chunk::Bytes(try_alloc_bytes(fill)?);
+                *self = Chunk::Bytes(try_alloc_bytes(fill as u8)?);
             } else {
                 *self = Chunk::Cells(try_alloc_cells(fill)?);
             }
@@ -315,7 +323,8 @@ impl Chunk {
                 }
                 let max_v = prev.max(value);
                 if max_v <= 15 {
-                    let mut nibs = try_alloc_nibbles(prev).expect("out of memory allocating 4-bit chunk");
+                    let mut nibs = try_alloc_nibbles(prev as u8)
+                        .expect("out of memory allocating 4-bit chunk");
                     let b = &mut nibs[local >> 1];
                     if (local & 1) == 0 {
                         *b = (*b & 0xf0) | (value as u8);
@@ -324,7 +333,8 @@ impl Chunk {
                     }
                     *self = Chunk::Nibbles(nibs);
                 } else if max_v <= 255 {
-                    let mut bytes = try_alloc_bytes(prev).expect("out of memory allocating 8-bit chunk");
+                    let mut bytes = try_alloc_bytes(prev as u8)
+                        .expect("out of memory allocating 8-bit chunk");
                     bytes[local] = value as u8;
                     *self = Chunk::Bytes(bytes);
                 } else {
@@ -1714,5 +1724,11 @@ mod tests {
         storage.set_aligned_chunk_cells(0, 0, 0, arr);
         assert!(matches!(storage.chunks[0], Chunk::Nibbles(_)));
         assert_eq!(storage.get(5, 0, 0), 5);
+
+        // Guard: upgrade_to_bytes refuses Uniform(fill > 255) instead of silently truncating
+        let mut wide = Chunk::Uniform(300);
+        assert!(wide.upgrade_to_bytes().is_err());
+        assert!(matches!(wide, Chunk::Uniform(300)));
+        assert!(try_alloc_nibbles(16).is_err());
     }
 }

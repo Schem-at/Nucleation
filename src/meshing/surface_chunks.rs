@@ -143,6 +143,10 @@ const CULL_EMPTY: u8 = 0;
 const CULL_OPAQUE: u8 = 1;
 const CULL_WATER: u8 = 2;
 const CULL_LAVA: u8 = 3;
+
+const CELL_KEEP: u8 = 0;
+const CELL_DROP: u8 = 1;
+const CELL_APRON_AIR: u8 = 2;
 // Values >= 2 encode transparent cull groups (glass, stained_glass, water, leaves, ...)
 
 fn transparent_group_id(name: &str) -> u8 {
@@ -202,6 +206,10 @@ struct PaletteEntry {
     kind: MeshKind,
     /// Representative face used when rendering at coarse LOD (`lod_step > 1`).
     lod_face: Option<FastFace>,
+    /// True if the resolved block model may emit geometry outside `[0..16]³`
+    /// (custom overhanging elements, rotated elements, or entity-rendered blocks
+    /// like banners/signs/skulls whose JSON `elements` list is empty).
+    has_overhang: bool,
 }
 
 const DIRS: [Direction; 6] = [
@@ -251,6 +259,9 @@ fn is_full_cube_model(model: &schematic_mesher::BlockModel) -> bool {
         return false;
     }
     let e = &model.elements[0];
+    if e.rotation.is_some() {
+        return false;
+    }
     const EPS: f32 = 0.001;
     if e.from[0].abs() > EPS
         || e.from[1].abs() > EPS
@@ -262,6 +273,23 @@ fn is_full_cube_model(model: &schematic_mesher::BlockModel) -> bool {
         return false;
     }
     e.faces.len() == 6 && DIRS.iter().all(|d| e.faces.contains_key(d))
+}
+
+#[inline]
+fn model_has_overhang(model: &schematic_mesher::BlockModel) -> bool {
+    if model.elements.is_empty() {
+        return true;
+    }
+    const EPS: f32 = 0.01;
+    model.elements.iter().any(|e| {
+        e.from[0] < -EPS
+            || e.from[1] < -EPS
+            || e.from[2] < -EPS
+            || e.to[0] > 16.0 + EPS
+            || e.to[1] > 16.0 + EPS
+            || e.to[2] > 16.0 + EPS
+            || e.rotation.is_some()
+    })
 }
 
 #[inline]
@@ -426,6 +454,7 @@ fn classify_region_palette(
                 cull: CULL_EMPTY,
                 kind: MeshKind::Air,
                 lod_face: None,
+                has_overhang: false,
             });
             inputs.push(input);
             continue;
@@ -439,6 +468,7 @@ fn classify_region_palette(
                 cull: if tgroup != 0 { tgroup } else { CULL_EMPTY },
                 kind: MeshKind::Complex,
                 lod_face,
+                has_overhang: false,
             });
             inputs.push(input);
             continue;
@@ -449,6 +479,7 @@ fn classify_region_palette(
                 cull: CULL_EMPTY,
                 kind: MeshKind::Complex,
                 lod_face: None,
+                has_overhang: true,
             });
             inputs.push(input);
             continue;
@@ -458,21 +489,28 @@ fn classify_region_palette(
                 cull: CULL_EMPTY,
                 kind: MeshKind::Complex,
                 lod_face: None,
+                has_overhang: true,
             });
             inputs.push(input);
             continue;
         }
 
-        // Check if every variant is a full opaque cube (matches FaceCuller).
+        // Check if every variant is a full opaque cube (matches FaceCuller) and
+        // whether any variant can overhang outside [0..16]³.
         let mut all_opaque_cube = true;
+        let mut has_overhang = false;
         let mut fast_faces: Option<[FastFace; 6]> = None;
         let mut lod_face: Option<FastFace> = None;
 
         for (vi, variant) in variants.iter().enumerate() {
             let Ok(model) = model_resolver.resolve(&variant.model_location()) else {
                 all_opaque_cube = false;
-                break;
+                has_overhang = true;
+                continue;
             };
+            if model_has_overhang(&model) {
+                has_overhang = true;
+            }
             let resolved_textures = model_resolver.resolve_textures(&model);
             if lod_face.is_none() {
                 lod_face = extract_first_face(
@@ -486,7 +524,7 @@ fn classify_region_palette(
             }
             if !is_full_cube_model(&model) {
                 all_opaque_cube = false;
-                break;
+                continue;
             }
             // Fast greedy path requires 1 unrotated variant, 1 unrotated element,
             // default UVs, and fully opaque textures on all 6 faces.
@@ -554,6 +592,7 @@ fn classify_region_palette(
             cull,
             kind,
             lod_face,
+            has_overhang,
         });
         inputs.push(input);
     }
@@ -706,21 +745,26 @@ impl LayerBuilder {
         Ok(())
     }
 
-    /// Pack triangles from a `schematic_mesher::MeshLayer` keeping only triangles
-    /// whose centroid lies inside `[clip_min..clip_max]` and (when `exposed_mask`
-    /// is provided) whose owning block inside the 16³ sub-chunk is exposed.
+    /// Pack triangles from a `schematic_mesher::MeshLayer` using the 18³
+    /// `cell_state` classification (`CELL_KEEP` = exposed interior block or
+    /// interior air cell; `CELL_DROP` = buried helper or non-air apron block;
+    /// `CELL_APRON_AIR` = air cell in the 1-block apron). When
+    /// `allow_outside_air` is true (sub-chunk contains an overhanging block or
+    /// entity), triangles whose centroid lands in apron air or beyond the apron
+    /// are kept as well.
     fn push_mesher_layer(
         &mut self,
         layer: &MeshLayer,
         origin: [f32; 3],
         inv_scale: f32,
-        clip_min: [f32; 3],
-        clip_max: [f32; 3],
-        exposed_mask: Option<([i32; 3], &[bool; 18 * 18 * 18])>,
+        sub_origin: [i32; 3],
+        cell_state: &[u8; 18 * 18 * 18],
+        allow_outside_air: bool,
     ) -> Result<()> {
         if layer.indices.is_empty() {
             return Ok(());
         }
+        let [bx, by, bz] = sub_origin;
         for tri in layer.indices.chunks_exact(3) {
             let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
             let p0 = layer.positions[i0];
@@ -753,26 +797,23 @@ impl LayerBuilder {
                 (p0[2] + p1[2] + p2[2]) * (1.0 / 3.0),
                 (n0[2] + n1[2] + n2[2]) * (1.0 / 3.0),
             );
-            if cx < clip_min[0]
-                || cx >= clip_max[0]
-                || cy < clip_min[1]
-                || cy >= clip_max[1]
-                || cz < clip_min[2]
-                || cz >= clip_max[2]
+            let olx = (cx - (bx as f32 - 0.5)).floor() as i32 + 1;
+            let oly = (cy - (by as f32 - 0.5)).floor() as i32 + 1;
+            let olz = (cz - (bz as f32 - 0.5)).floor() as i32 + 1;
+            let keep = if (0..18).contains(&olx)
+                && (0..18).contains(&oly)
+                && (0..18).contains(&olz)
             {
-                continue;
-            }
-            if let Some(([bx, by, bz], exposed)) = exposed_mask {
-                let olx = (cx - (bx as f32 - 0.5)).floor() as i32 + 1;
-                let oly = (cy - (by as f32 - 0.5)).floor() as i32 + 1;
-                let olz = (cz - (bz as f32 - 0.5)).floor() as i32 + 1;
-                if !(1..=16).contains(&olx)
-                    || !(1..=16).contains(&oly)
-                    || !(1..=16).contains(&olz)
-                    || !exposed[(oly as usize * 18 + olz as usize) * 18 + olx as usize]
-                {
-                    continue;
+                match cell_state[(oly as usize * 18 + olz as usize) * 18 + olx as usize] {
+                    CELL_KEEP => true,
+                    CELL_APRON_AIR => allow_outside_air,
+                    _ => false,
                 }
+            } else {
+                allow_outside_air
+            };
+            if !keep {
+                continue;
             }
             self.ensure_space(3, 3)?;
             let base = self.cur_verts.len() as u16;
@@ -1400,8 +1441,6 @@ fn mesh_subchunk_16_complex(
     cutout: &mut LayerBuilder,
     transparent: &mut LayerBuilder,
 ) -> Result<()> {
-    let cell = |lx: usize, ly: usize, lz: usize| -> u32 { apron[(ly * 18 + lz) * 18 + lx] };
-
     let mut blocks: Vec<(MesherBlockPosition, u32)> = Vec::new();
     let mut extra_palette: Vec<InputBlock> = Vec::new();
     let base_pal_len = job.inputs.len() as u32;
@@ -1430,40 +1469,59 @@ fn mesh_subchunk_16_complex(
     }
     let has_entities = !subchunk_entities.is_empty();
 
-    // Mark every exposed interior block (in 1..=16) and mark its entire 3×3×3
-    // neighborhood (in 0..18) as needed in `SubChunkBlockSource`. Passing buried
-    // neighbors of exposed blocks guarantees exact face culling (especially for
-    // adjacent transparent blocks like water/glass), fluid corner heights, and
-    // 26-neighbor AO, while `exposed` ensures triangles owned by those buried
-    // neighbor blocks are discarded afterwards.
-    let mut exposed = [false; 18 * 18 * 18];
+    // Classify every cell in the 18³ apron and mark the 3×3×3 neighborhood of
+    // every exposed interior block as needed in `SubChunkBlockSource`.
+    // - Exposed interior blocks and interior air cells are `CELL_KEEP` so faces
+    //   of overhanging models that extend into adjacent air cells are never dropped.
+    // - Buried interior helper blocks and non-air apron blocks are `CELL_DROP` so
+    //   their own faces are discarded while still providing exact culling, AO, and
+    //   fluid corner heights to adjacent exposed blocks.
+    // - Apron air cells are `CELL_APRON_AIR`, kept when this sub-chunk contains an
+    //   overhanging block or entity (while overhanging non-culling blocks are kept
+    //   out of neighbor aprons so border overhangs are emitted exactly once).
+    let mut cell_state = [CELL_KEEP; 18 * 18 * 18];
     let mut needed = [false; 18 * 18 * 18];
     let mut any_exposed = has_entities;
+    let mut any_interior_overhang = has_entities;
 
-    for ly in 1..=16usize {
+    for ly in 0..18usize {
         let wy = by - 1 + ly as i32;
-        for lz in 1..=16usize {
+        for lz in 0..18usize {
             let wz = bz - 1 + lz as i32;
-            for lx in 1..=16usize {
-                let idx = cell(lx, ly, lz);
-                if idx == u32::MAX || matches!(job.palette[idx as usize].kind, MeshKind::Air) {
+            let row = (ly * 18 + lz) * 18;
+            for lx in 0..18usize {
+                let idx = apron[row + lx];
+                let is_air = idx == u32::MAX || matches!(job.palette[idx as usize].kind, MeshKind::Air);
+                let inside = (1..=16).contains(&lx)
+                    && (1..=16).contains(&ly)
+                    && (1..=16).contains(&lz);
+                if !inside {
+                    cell_state[row + lx] = if is_air { CELL_APRON_AIR } else { CELL_DROP };
+                    continue;
+                }
+                if is_air {
+                    cell_state[row + lx] = CELL_KEEP;
                     continue;
                 }
                 let wx = bx - 1 + lx as i32;
-                let is_exp = has_entities
-                    || job.head_overrides.contains_key(&(wx, wy, wz))
-                    || !is_buried_in_apron(&job.palette, apron, lx, ly, lz);
+                let has_head = job.head_overrides.contains_key(&(wx, wy, wz));
+                let is_exp = has_head || !is_buried_in_apron(&job.palette, apron, lx, ly, lz);
                 if is_exp {
-                    exposed[(ly * 18 + lz) * 18 + lx] = true;
+                    cell_state[row + lx] = CELL_KEEP;
                     any_exposed = true;
+                    if has_head || job.palette[idx as usize].has_overhang {
+                        any_interior_overhang = true;
+                    }
                     for ny in (ly - 1)..=(ly + 1) {
                         for nz in (lz - 1)..=(lz + 1) {
-                            let row = (ny * 18 + nz) * 18;
-                            needed[row + lx - 1] = true;
-                            needed[row + lx] = true;
-                            needed[row + lx + 1] = true;
+                            let nrow = (ny * 18 + nz) * 18;
+                            needed[nrow + lx - 1] = true;
+                            needed[nrow + lx] = true;
+                            needed[nrow + lx + 1] = true;
                         }
                     }
+                } else {
+                    cell_state[row + lx] = CELL_DROP;
                 }
             }
         }
@@ -1491,6 +1549,12 @@ fn mesh_subchunk_16_complex(
                 let inside = (1..=16).contains(&lx)
                     && (1..=16).contains(&ly)
                     && (1..=16).contains(&lz);
+                if !inside
+                    && job.palette[idx as usize].has_overhang
+                    && job.palette[idx as usize].cull == CULL_EMPTY
+                {
+                    continue;
+                }
                 let final_idx = if inside {
                     if let Some(head) = job.head_overrides.get(&(wx, wy, wz)) {
                         let ei = base_pal_len + extra_palette.len() as u32;
@@ -1507,8 +1571,14 @@ fn mesh_subchunk_16_complex(
         }
     }
 
-    // Add entities located in this 16³ sub-chunk.
+    // Add entities located in this 16³ sub-chunk and ensure their cell is kept.
     for (ex, ey, ez, input) in subchunk_entities {
+        let lx = (ex - bx + 1) as usize;
+        let ly = (ey - by + 1) as usize;
+        let lz = (ez - bz + 1) as usize;
+        if lx < 18 && ly < 18 && lz < 18 {
+            cell_state[(ly * 18 + lz) * 18 + lx] = CELL_KEEP;
+        }
         let ei = base_pal_len + extra_palette.len() as u32;
         extra_palette.push(input);
         push_block(ex, ey, ez, ei);
@@ -1528,25 +1598,30 @@ fn mesh_subchunk_16_complex(
         .mesh(&source)
         .map_err(|e| MeshError::Meshing(e.to_string()))?;
 
-    // Keep only triangles whose inward-nudged centroid lies inside [bx-0.5, bx+15.5)
-    // and belongs to an exposed interior block (skipping helper neighbor faces).
-    let clip_min = [bx as f32 - 0.5, by as f32 - 0.5, bz as f32 - 0.5];
-    let clip_max = [
-        (bx + 16) as f32 - 0.5,
-        (by + 16) as f32 - 0.5,
-        (bz + 16) as f32 - 0.5,
-    ];
-    let owner_mask = (!has_entities).then_some(([bx, by, bz], &exposed));
-
-    opaque.push_mesher_layer(&output.opaque_mesh, chunk_origin, inv_scale, clip_min, clip_max, owner_mask)?;
-    cutout.push_mesher_layer(&output.cutout_mesh, chunk_origin, inv_scale, clip_min, clip_max, owner_mask)?;
+    let sub_origin = [bx, by, bz];
+    opaque.push_mesher_layer(
+        &output.opaque_mesh,
+        chunk_origin,
+        inv_scale,
+        sub_origin,
+        &cell_state,
+        any_interior_overhang,
+    )?;
+    cutout.push_mesher_layer(
+        &output.cutout_mesh,
+        chunk_origin,
+        inv_scale,
+        sub_origin,
+        &cell_state,
+        any_interior_overhang,
+    )?;
     transparent.push_mesher_layer(
         &output.transparent_mesh,
         chunk_origin,
         inv_scale,
-        clip_min,
-        clip_max,
-        owner_mask,
+        sub_origin,
+        &cell_state,
+        any_interior_overhang,
     )?;
     Ok(())
 }
@@ -2444,6 +2519,65 @@ mod tests {
         assert_eq!(
             stream_tr, ref_tr,
             "mixed transparent tris must match reference (stream={stream_tr} vs ref={ref_tr})"
+        );
+    }
+
+    #[test]
+    fn overhanging_block_models_keep_faces_extending_into_neighbor_air_cells() {
+        let mut pack = ResourcePackSource::builtin_procedural();
+        let block = "minecraft:test_overhang";
+        let tex = "minecraft:block/test_overhang";
+        let bs = format!(r#"{{"variants":{{"":{{"model":"{tex}"}}}}}}"#);
+        // Two elements: a core cube inside [0..16] plus a wide arm extending into
+        // the neighboring +X air cell [16..28] and +Y air cell [16..26], so its
+        // face centroids land in adjacent air cells (both mid-chunk and across
+        // 16³ sub-chunk boundaries).
+        let model = format!(
+            r##"{{"textures":{{"all":"{tex}"}},"elements":[{{"from":[2,0,2],"to":[14,14,14],"faces":{{"down":{{"texture":"#all"}},"up":{{"texture":"#all"}},"north":{{"texture":"#all"}},"south":{{"texture":"#all"}},"west":{{"texture":"#all"}},"east":{{"texture":"#all"}}}}}},{{"from":[16,4,4],"to":[28,26,12],"faces":{{"down":{{"texture":"#all"}},"up":{{"texture":"#all"}},"north":{{"texture":"#all"}},"south":{{"texture":"#all"}},"west":{{"texture":"#all"}},"east":{{"texture":"#all"}}}}}}]}}"##
+        );
+        let pixels = vec![200u8, 120, 40, 255].repeat(16 * 16);
+        pack.add_blockstate_json(block, &bs).unwrap();
+        pack.add_model_json(tex, &model).unwrap();
+        pack.add_texture(tex, 16, 16, pixels).unwrap();
+
+        // 1. Mid-chunk overhang into adjacent interior air cell (x=5 -> x=6)
+        let mut mid = UniversalSchematic::new("MidOverhang".to_string());
+        let _ = mid.set_block_from_string(5, 5, 5, block);
+        let ref_mid = mid.to_mesh(&pack, &MeshConfig::default()).unwrap();
+        let (stream_op, stream_cut, stream_tr) = count_stream_layer_tris(&mid, &pack);
+        assert_eq!(stream_cut, 0);
+        assert_eq!(stream_tr, 0);
+        assert_eq!(
+            stream_op,
+            ref_mid.opaque.indices.len() / 3,
+            "mid-chunk overhanging faces must not be dropped"
+        );
+        assert_eq!(stream_op, 24, "2 boxes * 6 faces * 2 tris = 24 tris");
+
+        // 2. Border overhang across a 16³ sub-chunk boundary (x=15 -> x=16 air)
+        //    with both an empty neighbor sub-chunk and a populated neighbor sub-chunk
+        let mut border_empty = UniversalSchematic::new("BorderOverhangEmpty".to_string());
+        let _ = border_empty.set_block_from_string(15, 15, 5, block);
+        let ref_be = border_empty.to_mesh(&pack, &MeshConfig::default()).unwrap();
+        let (be_op, _, _) = count_stream_layer_tris(&border_empty, &pack);
+        assert_eq!(
+            be_op,
+            ref_be.opaque.indices.len() / 3,
+            "16-border overhanging faces into empty neighbor must not be dropped"
+        );
+
+        let mut border_pop = UniversalSchematic::new("BorderOverhangPopulated".to_string());
+        let _ = border_pop.set_block_from_string(15, 5, 5, block);
+        // Place another complex block in the adjacent sub-chunk next to the air cell
+        // so the adjacent sub-chunk also runs `mesh_subchunk_16_complex` — must not duplicate!
+        let _ = border_pop.set_block_from_string(16, 5, 6, block);
+        let ref_bp = border_pop.to_mesh(&pack, &MeshConfig::default()).unwrap();
+        let (bp_op, _, _) = count_stream_layer_tris(&border_pop, &pack);
+        assert_eq!(
+            bp_op,
+            ref_bp.opaque.indices.len() / 3,
+            "16-border overhanging faces next to populated complex sub-chunk must emit exactly once (stream={bp_op} vs ref={})",
+            ref_bp.opaque.indices.len() / 3
         );
     }
 }
