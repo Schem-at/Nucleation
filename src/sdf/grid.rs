@@ -492,6 +492,7 @@ fn edt_xz_layer(layer: &mut [f32], nx: usize, nz: usize, sc: &mut Edt1dScratch) 
 }
 
 fn edt_xz_inplace(grid: &mut [f32], nx: usize, ny: usize, nz: usize) {
+    let _ = ny;
     let layer_len = nx * nz;
     let max_xz = nx.max(nz);
     #[cfg(not(target_arch = "wasm32"))]
