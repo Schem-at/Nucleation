@@ -550,29 +550,32 @@ impl BlockPalette {
     /// Position-aware snap used by brushes: dithered when the palette has
     /// dithering enabled, plain nearest otherwise.
     pub fn snap(&self, target: &ExtendedColorData, x: i32, y: i32, z: i32) -> Option<String> {
+        self.snap_index(target, x, y, z)
+            .map(|idx| self.blocks[idx].1.clone())
+    }
+
+    /// Allocation-free position-aware snap returning the palette entry index.
+    #[inline]
+    pub fn snap_index(&self, target: &ExtendedColorData, x: i32, y: i32, z: i32) -> Option<usize> {
         if self.dither {
-            self.find_closest_dithered(target, x, y, z)
+            self.find_closest_dithered_index(target, x, y, z)
         } else {
-            self.find_closest(target)
+            self.find_closest_index(target)
         }
     }
 
-    /// Ordered-dither variant of [`Self::find_closest`]: finds the two
-    /// nearest palette blocks, projects the target onto the Oklab segment
-    /// between them, and picks per position via a 4x4 Bayer threshold —
-    /// adjacent voxels alternate between the neighboring ramp blocks in
-    /// proportion to where the target falls, which reads as extra
-    /// intermediate shades at a distance (the classic map-art trick).
-    /// Deterministic in (x, y, z).
-    pub fn find_closest_dithered(
-        &self,
-        target: &ExtendedColorData,
-        x: i32,
-        y: i32,
-        z: i32,
-    ) -> Option<String> {
-        if self.blocks.len() < 2 {
-            return self.find_closest(target);
+    /// Allocation-free pair `(primary_idx, secondary_idx, blend_factor)` for
+    /// ordered dithering of a target color, independent of `(x, y, z)`.
+    /// Callers can cache this across a constant-color slice (e.g. a WorldY
+    /// gradient row) and apply the 4×4 Bayer threshold per voxel.
+    #[inline]
+    pub fn find_dither_pair(&self, target: &ExtendedColorData) -> Option<(usize, usize, f32)> {
+        if self.blocks.is_empty() {
+            return None;
+        }
+        if !self.dither || self.blocks.len() < 2 {
+            let idx = self.find_closest_index(target)?;
+            return Some((idx, idx, 0.0));
         }
         let (mut ai, mut ad) = (0usize, f32::MAX);
         let (mut bi, mut bd) = (0usize, f32::MAX);
@@ -594,12 +597,19 @@ impl BlockPalette {
         let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
         let len_sq = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
         if len_sq < 1e-9 {
-            return Some(self.blocks[ai].1.clone());
+            return Some((ai, ai, 0.0));
         }
         let at = [t[0] - a[0], t[1] - a[1], t[2] - a[2]];
         let f = ((at[0] * ab[0] + at[1] * ab[1] + at[2] * ab[2]) / len_sq).clamp(0.0, 1.0);
+        Some((ai, bi, f))
+    }
 
-        // 4x4 Bayer matrix, y folded in so vertical runs dither too.
+    /// Apply the 4×4 Bayer ordered-dither threshold to a precomputed dither pair.
+    #[inline]
+    pub fn pick_dither_pair((ai, bi, f): (usize, usize, f32), x: i32, y: i32, z: i32) -> usize {
+        if ai == bi {
+            return ai;
+        }
         const BAYER: [[f32; 4]; 4] = [
             [0.0, 8.0, 2.0, 10.0],
             [12.0, 4.0, 14.0, 6.0],
@@ -609,8 +619,37 @@ impl BlockPalette {
         let bx = ((x + y) & 3) as usize;
         let bz = ((z + (y >> 2)) & 3) as usize;
         let threshold = (BAYER[bx][bz] + 0.5) / 16.0;
-        let pick = if f > threshold { bi } else { ai };
-        Some(self.blocks[pick].1.clone())
+        if f > threshold { bi } else { ai }
+    }
+
+    /// Ordered-dither variant of [`Self::find_closest_index`], allocation-free.
+    pub fn find_closest_dithered_index(
+        &self,
+        target: &ExtendedColorData,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> Option<usize> {
+        let pair = self.find_dither_pair(target)?;
+        Some(Self::pick_dither_pair(pair, x, y, z))
+    }
+
+    /// Ordered-dither variant of [`Self::find_closest`]: finds the two
+    /// nearest palette blocks, projects the target onto the Oklab segment
+    /// between them, and picks per position via a 4x4 Bayer threshold —
+    /// adjacent voxels alternate between the neighboring ramp blocks in
+    /// proportion to where the target falls, which reads as extra
+    /// intermediate shades at a distance (the classic map-art trick).
+    /// Deterministic in (x, y, z).
+    pub fn find_closest_dithered(
+        &self,
+        target: &ExtendedColorData,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> Option<String> {
+        self.find_closest_dithered_index(target, x, y, z)
+            .map(|idx| self.blocks[idx].1.clone())
     }
 
     /// Index of the palette entry nearest `target` in Oklab, or None when

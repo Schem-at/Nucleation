@@ -349,6 +349,177 @@ impl Dense {
         self.cells[start..start + values.len()].copy_from_slice(values);
     }
 
+    /// Bulk-fill `[min..=max]` with `value`.
+    /// Returns `(non_air_delta, cleared_any_non_air, written_bounds)`.
+    pub(super) fn fill_box_uniform(
+        &mut self,
+        min: (i32, i32, i32),
+        max: (i32, i32, i32),
+        value: u32,
+        air: u32,
+        assume_all_air: bool,
+        allowed: Option<&[bool]>,
+    ) -> (i64, bool, Option<BoundingBox>) {
+        let row_len = (max.0 - min.0 + 1) as usize;
+        let new_is_air = value == air;
+        let mut air_delta: i64 = 0;
+        let mut cleared = false;
+
+        if let Some(allow_map) = allowed {
+            let mut wrote_min = (i32::MAX, i32::MAX, i32::MAX);
+            let mut wrote_max = (i32::MIN, i32::MIN, i32::MIN);
+            let mut any_non_air = false;
+            for y in min.1..=max.1 {
+                for z in min.2..=max.2 {
+                    let start = self.index(min.0, y, z);
+                    let dst = &mut self.cells[start..start + row_len];
+                    for (i, cell) in dst.iter_mut().enumerate() {
+                        let old = *cell;
+                        if allow_map.get(old as usize).copied().unwrap_or(false) {
+                            *cell = value;
+                            if old == air && !new_is_air {
+                                air_delta += 1;
+                            } else if old != air && new_is_air {
+                                air_delta -= 1;
+                                cleared = true;
+                            }
+                            if !new_is_air {
+                                let wx = min.0 + i as i32;
+                                any_non_air = true;
+                                wrote_min.0 = wrote_min.0.min(wx);
+                                wrote_min.1 = wrote_min.1.min(y);
+                                wrote_min.2 = wrote_min.2.min(z);
+                                wrote_max.0 = wrote_max.0.max(wx);
+                                wrote_max.1 = wrote_max.1.max(y);
+                                wrote_max.2 = wrote_max.2.max(z);
+                            }
+                        }
+                    }
+                }
+            }
+            let b = any_non_air.then(|| BoundingBox::new(wrote_min, wrote_max));
+            return (air_delta, cleared, b);
+        }
+
+        if assume_all_air {
+            if !new_is_air {
+                let total_cells = row_len as i64
+                    * (max.1 - min.1 + 1) as i64
+                    * (max.2 - min.2 + 1) as i64;
+                for y in min.1..=max.1 {
+                    for z in min.2..=max.2 {
+                        let start = self.index(min.0, y, z);
+                        self.cells[start..start + row_len].fill(value);
+                    }
+                }
+                return (total_cells, false, Some(BoundingBox::new(min, max)));
+            }
+            return (0, false, None);
+        }
+
+        for y in min.1..=max.1 {
+            for z in min.2..=max.2 {
+                let start = self.index(min.0, y, z);
+                let dst = &mut self.cells[start..start + row_len];
+                let was_air = dst.iter().filter(|&&c| c == air).count() as i64;
+                if new_is_air {
+                    let was_non_air = row_len as i64 - was_air;
+                    air_delta -= was_non_air;
+                    if was_non_air > 0 {
+                        cleared = true;
+                    }
+                } else {
+                    air_delta += was_air;
+                }
+                dst.fill(value);
+            }
+        }
+        let b = (!new_is_air).then(|| BoundingBox::new(min, max));
+        (air_delta, cleared, b)
+    }
+
+    /// Write a contiguous X row of `src` values starting at `(x0, y, z)`,
+    /// skipping cells equal to `sentinel` and honoring `allowed`.
+    /// Returns `(non_air_delta, cleared_any_non_air, Option<(min_x, max_x)>)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn write_row_masked(
+        &mut self,
+        y: i32,
+        z: i32,
+        x0: i32,
+        src: &[u32],
+        sentinel: u32,
+        air: u32,
+        assume_all_air: bool,
+        allowed: Option<&[bool]>,
+    ) -> (i64, bool, Option<(i32, i32)>) {
+        let start = self.index(x0, y, z);
+        let dst = &mut self.cells[start..start + src.len()];
+        let mut air_delta: i64 = 0;
+        let mut cleared = false;
+        let mut min_x = i32::MAX;
+        let mut max_x = i32::MIN;
+
+        if let Some(allow_map) = allowed {
+            for i in 0..src.len() {
+                let v = src[i];
+                if v == sentinel {
+                    continue;
+                }
+                let old = dst[i];
+                if allow_map.get(old as usize).copied().unwrap_or(false) {
+                    dst[i] = v;
+                    if old == air && v != air {
+                        air_delta += 1;
+                    } else if old != air && v == air {
+                        air_delta -= 1;
+                        cleared = true;
+                    }
+                    if v != air {
+                        let wx = x0 + i as i32;
+                        min_x = min_x.min(wx);
+                        max_x = max_x.max(wx);
+                    }
+                }
+            }
+        } else if assume_all_air {
+            for i in 0..src.len() {
+                let v = src[i];
+                if v != sentinel {
+                    dst[i] = v;
+                    if v != air {
+                        air_delta += 1;
+                        let wx = x0 + i as i32;
+                        min_x = min_x.min(wx);
+                        max_x = max_x.max(wx);
+                    }
+                }
+            }
+        } else {
+            for i in 0..src.len() {
+                let v = src[i];
+                if v == sentinel {
+                    continue;
+                }
+                let old = dst[i];
+                dst[i] = v;
+                if old == air && v != air {
+                    air_delta += 1;
+                } else if old != air && v == air {
+                    air_delta -= 1;
+                    cleared = true;
+                }
+                if v != air {
+                    let wx = x0 + i as i32;
+                    min_x = min_x.min(wx);
+                    max_x = max_x.max(wx);
+                }
+            }
+        }
+        let span = (min_x <= max_x).then_some((min_x, max_x));
+        (air_delta, cleared, span)
+    }
+
     pub(super) fn into_parts(self) -> (BoundingBox, Vec<u32>, u32) {
         (self.bounds, self.cells, self.background)
     }

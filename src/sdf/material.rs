@@ -601,6 +601,7 @@ impl ScatterRule {
         Ok(self)
     }
 
+    #[cfg(test)]
     pub(crate) fn pick_block(&self, x: i32, y: i32, z: i32) -> &BlockState {
         let mut r = hash01_3(
             x.wrapping_mul(31),
@@ -617,6 +618,7 @@ impl ScatterRule {
         &self.blocks[self.blocks.len() - 1].0
     }
 
+    #[cfg(test)]
     pub(crate) fn pick_height(&self, x: i32, y: i32, z: i32) -> u32 {
         if self.height_min == self.height_max {
             return self.height_min;
@@ -655,6 +657,8 @@ pub struct VoxelContext<'a> {
 pub(crate) struct ChannelRegistry {
     pub aux_fields: Vec<Field>,
     pub ptr_to_aux: std::collections::HashMap<usize, usize>,
+    pub material_aux_count: usize,
+    pub needs_distance: bool,
     pub needs_normal: bool,
     pub needs_curvature: bool,
     pub needs_depth: bool,
@@ -677,12 +681,13 @@ impl ChannelRegistry {
     pub fn scan_channel(&mut self, ch: &Channel) {
         match ch {
             Channel::DepthBelowSurface => self.needs_depth = true,
+            Channel::Distance => self.needs_distance = true,
             Channel::Slope | Channel::NormalY => self.needs_normal = true,
             Channel::Curvature => self.needs_curvature = true,
             Channel::Field(f) => {
                 self.register_field(f);
             }
-            Channel::WorldX | Channel::WorldY | Channel::WorldZ | Channel::Distance => {}
+            Channel::WorldX | Channel::WorldY | Channel::WorldZ => {}
         }
     }
 
@@ -741,6 +746,7 @@ impl ChannelRegistry {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn eval_channel(ch: &Channel, ctx: &VoxelContext<'_>, reg: &ChannelRegistry) -> f32 {
     match ch {
         Channel::WorldX => ctx.x as f32 + 0.5,
@@ -755,6 +761,7 @@ pub(crate) fn eval_channel(ch: &Channel, ctx: &VoxelContext<'_>, reg: &ChannelRe
     }
 }
 
+#[cfg(test)]
 pub(crate) fn eval_condition(
     cond: &Condition,
     ctx: &VoxelContext<'_>,
@@ -791,6 +798,7 @@ pub(crate) fn eval_condition(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn eval_material(
     mat: &Material,
     ctx: &VoxelContext<'_>,
@@ -1009,6 +1017,862 @@ fn sample_stops(stops: &[GradientStop], t: f64, space: InterpolationSpace) -> Ex
                 c.oklab[i] = a.color.oklab[i] * (1.0 - lt) + b.color.oklab[i] * lt;
             }
             c
+        }
+    }
+}
+
+// ── Precompiled Zero-Allocation Material & Lazy Context ──────────────────────
+
+/// Sentinel local block id indicating "no block / skip".
+pub(crate) const NO_BLOCK: u32 = u32::MAX;
+
+/// Flat interned table of all static `BlockState`s referenced by a compiled
+/// pipeline (material, fluids, scatter rules).
+#[derive(Clone, Default)]
+pub(crate) struct BlockTable {
+    pub blocks: Vec<BlockState>,
+    index: rustc_hash::FxHashMap<BlockState, u32>,
+}
+
+impl BlockTable {
+    pub fn intern(&mut self, state: &BlockState) -> u32 {
+        if let Some(&id) = self.index.get(state) {
+            return id;
+        }
+        let id = self.blocks.len() as u32;
+        self.blocks.push(state.clone());
+        self.index.insert(state.clone(), id);
+        id
+    }
+
+    pub fn intern_palette(&mut self, palette: &BlockPalette) -> Vec<u32> {
+        palette
+            .block_ids()
+            .map(|name| self.intern(&BlockState::new(name)))
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CompiledChannel {
+    WorldX,
+    WorldY,
+    WorldZ,
+    Distance,
+    DepthBelowSurface,
+    Slope,
+    NormalY,
+    Curvature,
+    AuxField(usize),
+}
+
+impl CompiledChannel {
+    pub fn compile(ch: &Channel, reg: &ChannelRegistry) -> Self {
+        match ch {
+            Channel::WorldX => Self::WorldX,
+            Channel::WorldY => Self::WorldY,
+            Channel::WorldZ => Self::WorldZ,
+            Channel::Distance => Self::Distance,
+            Channel::DepthBelowSurface => Self::DepthBelowSurface,
+            Channel::Slope => Self::Slope,
+            Channel::NormalY => Self::NormalY,
+            Channel::Curvature => Self::Curvature,
+            Channel::Field(f) => Self::AuxField(reg.lookup_field(f)),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum CompiledCondition {
+    Always,
+    And(Vec<CompiledCondition>),
+    Or(Vec<CompiledCondition>),
+    Not(Box<CompiledCondition>),
+    MaterialTag(u16),
+    ChannelRange {
+        channel: CompiledChannel,
+        min: Option<f32>,
+        max: Option<f32>,
+    },
+    NormalDot {
+        dir: [f32; 3],
+        min: Option<f32>,
+        max: Option<f32>,
+    },
+    ExposedFace {
+        mask: u8,
+        require_all: bool,
+    },
+    Chance {
+        probability: f32,
+        seed: i32,
+    },
+}
+
+impl CompiledCondition {
+    pub fn compile(cond: &Condition, reg: &ChannelRegistry) -> Self {
+        match cond {
+            Condition::Always => Self::Always,
+            Condition::And(cs) => {
+                Self::And(cs.iter().map(|c| Self::compile(c, reg)).collect())
+            }
+            Condition::Or(cs) => {
+                Self::Or(cs.iter().map(|c| Self::compile(c, reg)).collect())
+            }
+            Condition::Not(c) => Self::Not(Box::new(Self::compile(c, reg))),
+            Condition::MaterialTag(id) => Self::MaterialTag(*id),
+            Condition::ChannelRange { channel, min, max } => Self::ChannelRange {
+                channel: CompiledChannel::compile(channel, reg),
+                min: *min,
+                max: *max,
+            },
+            Condition::NormalDot { dir, min, max } => Self::NormalDot {
+                dir: *dir,
+                min: *min,
+                max: *max,
+            },
+            Condition::ExposedFace { mask, require_all } => Self::ExposedFace {
+                mask: *mask,
+                require_all: *require_all,
+            },
+            Condition::Chance { probability, seed } => Self::Chance {
+                probability: *probability,
+                seed: *seed,
+            },
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct CompiledLayer {
+    pub condition: CompiledCondition,
+    pub material: CompiledMaterial,
+}
+
+#[derive(Clone)]
+pub(crate) enum CompiledMaterial {
+    Solid(u32),
+    Skip,
+    Color {
+        palette_ids: Vec<u32>,
+        dither_pair: Option<(usize, usize, f32)>,
+    },
+    ChannelGradient {
+        channel: CompiledChannel,
+        stops: Vec<GradientStop>,
+        lo: f32,
+        hi: f32,
+        palette: Arc<BlockPalette>,
+        palette_ids: Vec<u32>,
+        space: InterpolationSpace,
+        /// Index into `YGradientCache` when `channel` is `WorldY`.
+        y_cache_slot: Option<usize>,
+    },
+    ChannelRamp {
+        channel: CompiledChannel,
+        lo: f32,
+        hi: f32,
+        block_ids: Vec<u32>,
+        dither: bool,
+    },
+    Weighted {
+        entries: Vec<(u32, f32)>,
+        total_weight: f32,
+        seed: i32,
+    },
+    Shaded {
+        base_rgb: [u8; 3],
+        light_dir: [f32; 3],
+        ambient: f32,
+        palette: Arc<BlockPalette>,
+        palette_ids: Vec<u32>,
+    },
+    Spotlight {
+        pos: [f32; 3],
+        dir: [f32; 3],
+        cone_angle_rad: f32,
+        base_rgb: [u8; 3],
+        ambient: f32,
+        palette: Arc<BlockPalette>,
+        palette_ids: Vec<u32>,
+    },
+    Brush(BrushEnum),
+    Layers {
+        layers: Vec<CompiledLayer>,
+        default: Option<Box<CompiledMaterial>>,
+    },
+    MatchTag {
+        cases: Vec<(u16, CompiledMaterial)>,
+        default: Box<CompiledMaterial>,
+        blend_seams: bool,
+        seed: i32,
+    },
+}
+
+impl CompiledMaterial {
+    pub fn compile(
+        mat: &Material,
+        reg: &ChannelRegistry,
+        table: &mut BlockTable,
+        y_cache_slots: &mut usize,
+    ) -> Self {
+        match mat {
+            Material::Solid(b) => Self::Solid(table.intern(b)),
+            Material::Skip => Self::Skip,
+            Material::Color { color, palette } => {
+                let palette_ids = table.intern_palette(palette);
+                let dither_pair = palette.find_dither_pair(color);
+                if let Some((ai, bi, _)) = dither_pair {
+                    if ai == bi {
+                        return Self::Solid(palette_ids[ai]);
+                    }
+                } else {
+                    return Self::Skip;
+                }
+                Self::Color {
+                    palette_ids,
+                    dither_pair,
+                }
+            }
+            Material::ChannelGradient {
+                channel,
+                stops,
+                lo,
+                hi,
+                palette,
+                space,
+            } => {
+                let compiled_ch = CompiledChannel::compile(channel, reg);
+                let y_cache_slot = if matches!(compiled_ch, CompiledChannel::WorldY) {
+                    let slot = *y_cache_slots;
+                    *y_cache_slots += 1;
+                    Some(slot)
+                } else {
+                    None
+                };
+                let palette_ids = table.intern_palette(palette);
+                Self::ChannelGradient {
+                    channel: compiled_ch,
+                    stops: stops.clone(),
+                    lo: *lo,
+                    hi: *hi,
+                    palette: Arc::clone(palette),
+                    palette_ids,
+                    space: *space,
+                    y_cache_slot,
+                }
+            }
+            Material::ChannelRamp {
+                channel,
+                lo,
+                hi,
+                blocks,
+                dither,
+            } => {
+                let block_ids = blocks.iter().map(|b| table.intern(b)).collect();
+                Self::ChannelRamp {
+                    channel: CompiledChannel::compile(channel, reg),
+                    lo: *lo,
+                    hi: *hi,
+                    block_ids,
+                    dither: *dither,
+                }
+            }
+            Material::Weighted {
+                entries,
+                total_weight,
+                seed,
+            } => {
+                let entries = entries
+                    .iter()
+                    .map(|(b, w)| (table.intern(b), *w))
+                    .collect();
+                Self::Weighted {
+                    entries,
+                    total_weight: *total_weight,
+                    seed: *seed,
+                }
+            }
+            Material::Shaded {
+                base_rgb,
+                light_dir,
+                ambient,
+                palette,
+            } => {
+                let palette_ids = table.intern_palette(palette);
+                Self::Shaded {
+                    base_rgb: *base_rgb,
+                    light_dir: *light_dir,
+                    ambient: *ambient,
+                    palette: Arc::clone(palette),
+                    palette_ids,
+                }
+            }
+            Material::Spotlight {
+                pos,
+                dir,
+                cone_angle_rad,
+                base_rgb,
+                ambient,
+                palette,
+            } => {
+                let palette_ids = table.intern_palette(palette);
+                Self::Spotlight {
+                    pos: *pos,
+                    dir: *dir,
+                    cone_angle_rad: *cone_angle_rad,
+                    base_rgb: *base_rgb,
+                    ambient: *ambient,
+                    palette: Arc::clone(palette),
+                    palette_ids,
+                }
+            }
+            Material::Brush(b) => Self::Brush(b.clone()),
+            Material::Layers { layers, default } => Self::Layers {
+                layers: layers
+                    .iter()
+                    .map(|l| CompiledLayer {
+                        condition: CompiledCondition::compile(&l.condition, reg),
+                        material: Self::compile(&l.material, reg, table, y_cache_slots),
+                    })
+                    .collect(),
+                default: default
+                    .as_deref()
+                    .map(|d| Box::new(Self::compile(d, reg, table, y_cache_slots))),
+            },
+            Material::MatchTag {
+                cases,
+                default,
+                blend_seams,
+                seed,
+            } => Self::MatchTag {
+                cases: cases
+                    .iter()
+                    .map(|(id, m)| (*id, Self::compile(m, reg, table, y_cache_slots)))
+                    .collect(),
+                default: Box::new(Self::compile(default, reg, table, y_cache_slots)),
+                blend_seams: *blend_seams,
+                seed: *seed,
+            },
+        }
+    }
+
+    /// If this material always emits a single fixed block regardless of voxel context,
+    /// returns `Some(local_block_id)`.
+    pub fn uniform_solid_id(&self) -> Option<u32> {
+        match self {
+            Self::Solid(id) => Some(*id),
+            _ => None,
+        }
+    }
+
+    pub fn is_skip(&self) -> bool {
+        matches!(self, Self::Skip)
+    }
+
+    /// True if evaluating this material on a fixed `y` row produces a single
+    /// constant block independent of `(x, z)` and all geometry channels.
+    /// (E.g. non-dithered `ChannelGradient(WorldY)` or `ChannelRamp(WorldY)`.)
+    pub fn is_y_only_uniform(&self) -> bool {
+        match self {
+            Self::Solid(_) | Self::Skip => true,
+            Self::ChannelGradient {
+                channel: CompiledChannel::WorldY,
+                palette,
+                ..
+            } => !palette.is_dithered(),
+            Self::ChannelRamp {
+                channel: CompiledChannel::WorldY,
+                dither,
+                ..
+            } => !*dither,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct CompiledScatterRule {
+    pub face: ScatterFace,
+    pub density: f32,
+    pub blocks: Vec<(u32, f32)>,
+    pub total_weight: f32,
+    pub seed: i32,
+    pub condition: CompiledCondition,
+    pub on_block: Option<String>,
+    pub height_min: u32,
+    pub height_max: u32,
+}
+
+impl CompiledScatterRule {
+    pub fn compile(rule: &ScatterRule, reg: &ChannelRegistry, table: &mut BlockTable) -> Self {
+        let blocks = rule
+            .blocks
+            .iter()
+            .map(|(b, w)| (table.intern(b), *w))
+            .collect();
+        Self {
+            face: rule.face,
+            density: rule.density,
+            blocks,
+            total_weight: rule.total_weight,
+            seed: rule.seed,
+            condition: CompiledCondition::compile(&rule.condition, reg),
+            on_block: rule.on_block.clone(),
+            height_min: rule.height_min,
+            height_max: rule.height_max,
+        }
+    }
+
+    #[inline]
+    pub fn pick_block_id(&self, x: i32, y: i32, z: i32) -> u32 {
+        let mut r = hash01_3(
+            x.wrapping_mul(31),
+            y.wrapping_mul(17),
+            z.wrapping_mul(13),
+            self.seed.wrapping_add(1),
+        ) * self.total_weight;
+        for &(id, w) in &self.blocks {
+            if r <= w {
+                return id;
+            }
+            r -= w;
+        }
+        self.blocks[self.blocks.len() - 1].0
+    }
+
+    #[inline]
+    pub fn pick_height(&self, x: i32, y: i32, z: i32) -> u32 {
+        if self.height_min == self.height_max {
+            return self.height_min;
+        }
+        let span = self.height_max - self.height_min + 1;
+        let h = hash01_3(
+            x.wrapping_mul(7),
+            y.wrapping_mul(29),
+            z.wrapping_mul(53),
+            self.seed.wrapping_add(2),
+        );
+        self.height_min + ((h * span as f32) as u32).min(span - 1)
+    }
+}
+
+/// Per-worker cache of `(cached_y, dither_pair)` for `WorldY` `ChannelGradient` nodes.
+pub(crate) struct YGradientCache {
+    slots: Vec<(i32, bool, Option<(usize, usize, f32)>)>,
+}
+
+impl YGradientCache {
+    pub fn new(num_slots: usize) -> Self {
+        Self {
+            slots: vec![(0, false, None); num_slots],
+        }
+    }
+
+    #[inline]
+    pub fn get_or_compute(
+        &mut self,
+        slot: usize,
+        y: i32,
+        compute: impl FnOnce() -> Option<(usize, usize, f32)>,
+    ) -> Option<(usize, usize, f32)> {
+        let entry = &mut self.slots[slot];
+        if entry.1 && entry.0 == y {
+            return entry.2;
+        }
+        let val = compute();
+        *entry = (y, true, val);
+        val
+    }
+}
+
+/// Lazily computes expensive geometric channels (`normal`, `curvature`, `exposed_faces`)
+/// only when a condition or material actually evaluates them for a specific voxel.
+pub(crate) struct LazyVoxelContext<'a> {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub distance: f32,
+    pub depth_below_surface: i32,
+    pub material_id: u16,
+    pub blend_material_id: u16,
+    pub blend_weight: f32,
+    pub aux_fields: &'a [f32],
+    geom: &'a super::compile::CompiledField,
+    normal_cache: Option<[f32; 3]>,
+    curvature_cache: Option<f32>,
+    exposed_cache: Option<u8>,
+}
+
+impl<'a> LazyVoxelContext<'a> {
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        x: i32,
+        y: i32,
+        z: i32,
+        distance: f32,
+        depth_below_surface: i32,
+        material_id: u16,
+        blend_material_id: u16,
+        blend_weight: f32,
+        aux_fields: &'a [f32],
+        geom: &'a super::compile::CompiledField,
+        known_interior_exposed: bool,
+    ) -> Self {
+        Self {
+            x,
+            y,
+            z,
+            distance,
+            depth_below_surface,
+            material_id,
+            blend_material_id,
+            blend_weight,
+            aux_fields,
+            geom,
+            normal_cache: None,
+            curvature_cache: None,
+            exposed_cache: if known_interior_exposed { Some(0) } else { None },
+        }
+    }
+
+    #[inline]
+    pub fn normal(&mut self) -> [f32; 3] {
+        if let Some(n) = self.normal_cache {
+            return n;
+        }
+        let n = self
+            .geom
+            .normal(
+                self.x as f32 + 0.5,
+                self.y as f32 + 0.5,
+                self.z as f32 + 0.5,
+                0.5,
+            )
+            .unwrap_or([0.0, 1.0, 0.0]);
+        self.normal_cache = Some(n);
+        n
+    }
+
+    #[inline]
+    pub fn curvature(&mut self) -> f32 {
+        if let Some(c) = self.curvature_cache {
+            return c;
+        }
+        let c = self.geom.curvature(
+            self.x as f32 + 0.5,
+            self.y as f32 + 0.5,
+            self.z as f32 + 0.5,
+            1.0,
+        );
+        self.curvature_cache = Some(c);
+        c
+    }
+
+    #[inline]
+    pub fn exposed_faces(&mut self) -> u8 {
+        if let Some(e) = self.exposed_cache {
+            return e;
+        }
+        let fx = self.x as f32 + 0.5;
+        let fy = self.y as f32 + 0.5;
+        let fz = self.z as f32 + 0.5;
+        let mut mask = 0u8;
+        if self.geom.eval(fx, fy + 1.0, fz) > 0.0 {
+            mask |= face_mask::TOP;
+        }
+        if self.geom.eval(fx, fy - 1.0, fz) > 0.0 {
+            mask |= face_mask::BOTTOM;
+        }
+        if self.geom.eval(fx, fy, fz - 1.0) > 0.0 {
+            mask |= face_mask::NORTH;
+        }
+        if self.geom.eval(fx, fy, fz + 1.0) > 0.0 {
+            mask |= face_mask::SOUTH;
+        }
+        if self.geom.eval(fx + 1.0, fy, fz) > 0.0 {
+            mask |= face_mask::EAST;
+        }
+        if self.geom.eval(fx - 1.0, fy, fz) > 0.0 {
+            mask |= face_mask::WEST;
+        }
+        self.exposed_cache = Some(mask);
+        mask
+    }
+}
+
+#[inline]
+pub(crate) fn eval_compiled_channel(ch: CompiledChannel, ctx: &mut LazyVoxelContext<'_>) -> f32 {
+    match ch {
+        CompiledChannel::WorldX => ctx.x as f32 + 0.5,
+        CompiledChannel::WorldY => ctx.y as f32 + 0.5,
+        CompiledChannel::WorldZ => ctx.z as f32 + 0.5,
+        CompiledChannel::Distance => ctx.distance,
+        CompiledChannel::DepthBelowSurface => ctx.depth_below_surface as f32,
+        CompiledChannel::Slope => (1.0 - ctx.normal()[1].clamp(-1.0, 1.0)).clamp(0.0, 2.0),
+        CompiledChannel::NormalY => ctx.normal()[1],
+        CompiledChannel::Curvature => ctx.curvature(),
+        CompiledChannel::AuxField(idx) => ctx.aux_fields[idx],
+    }
+}
+
+#[inline]
+pub(crate) fn eval_compiled_condition(
+    cond: &CompiledCondition,
+    ctx: &mut LazyVoxelContext<'_>,
+) -> bool {
+    match cond {
+        CompiledCondition::Always => true,
+        CompiledCondition::And(cs) => cs.iter().all(|c| eval_compiled_condition(c, ctx)),
+        CompiledCondition::Or(cs) => cs.iter().any(|c| eval_compiled_condition(c, ctx)),
+        CompiledCondition::Not(c) => !eval_compiled_condition(c, ctx),
+        CompiledCondition::MaterialTag(id) => ctx.material_id == *id,
+        CompiledCondition::ChannelRange { channel, min, max } => {
+            let v = eval_compiled_channel(*channel, ctx);
+            v.is_finite()
+                && min.is_none_or(|lo| v >= lo)
+                && max.is_none_or(|hi| v <= hi)
+        }
+        CompiledCondition::NormalDot { dir, min, max } => {
+            let n = ctx.normal();
+            let d = n[0] * dir[0] + n[1] * dir[1] + n[2] * dir[2];
+            min.is_none_or(|lo| d >= lo) && max.is_none_or(|hi| d <= hi)
+        }
+        CompiledCondition::ExposedFace { mask, require_all } => {
+            let exposed = ctx.exposed_faces();
+            if *mask == face_mask::INTERIOR {
+                exposed == 0
+            } else if *require_all {
+                (exposed & *mask) == *mask
+            } else {
+                (exposed & *mask) != 0
+            }
+        }
+        CompiledCondition::Chance { probability, seed } => {
+            hash01_3(ctx.x, ctx.y, ctx.z, *seed) < *probability
+        }
+    }
+}
+
+/// Evaluate a precompiled material into a local block ID (`NO_BLOCK` if skipped).
+/// Dynamic `Material::Brush` outputs are interned into `dynamic_blocks` starting
+/// at `static_block_count`.
+#[inline]
+pub(crate) fn eval_compiled_material(
+    mat: &CompiledMaterial,
+    ctx: &mut LazyVoxelContext<'_>,
+    y_cache: &mut YGradientCache,
+    static_block_count: u32,
+    dynamic_blocks: &mut Vec<BlockState>,
+) -> u32 {
+    match mat {
+        CompiledMaterial::Solid(id) => *id,
+        CompiledMaterial::Skip => NO_BLOCK,
+        CompiledMaterial::Color {
+            palette_ids,
+            dither_pair,
+        } => match *dither_pair {
+            Some(pair) => palette_ids[BlockPalette::pick_dither_pair(pair, ctx.x, ctx.y, ctx.z)],
+            None => NO_BLOCK,
+        },
+        CompiledMaterial::ChannelGradient {
+            channel,
+            stops,
+            lo,
+            hi,
+            palette,
+            palette_ids,
+            space,
+            y_cache_slot,
+        } => {
+            if let Some(slot) = *y_cache_slot {
+                let y = ctx.y;
+                let pair = y_cache.get_or_compute(slot, y, || {
+                    let v = y as f32 + 0.5;
+                    let t = ((v - lo) / (hi - lo)).clamp(0.0, 1.0) as f64;
+                    let color = sample_stops(stops, t, *space);
+                    palette.find_dither_pair(&color)
+                });
+                return match pair {
+                    Some(p) => palette_ids[BlockPalette::pick_dither_pair(p, ctx.x, ctx.y, ctx.z)],
+                    None => NO_BLOCK,
+                };
+            }
+            let v = eval_compiled_channel(*channel, ctx);
+            let t = ((v - lo) / (hi - lo)).clamp(0.0, 1.0) as f64;
+            let color = sample_stops(stops, t, *space);
+            match palette.snap_index(&color, ctx.x, ctx.y, ctx.z) {
+                Some(idx) => palette_ids[idx],
+                None => NO_BLOCK,
+            }
+        }
+        CompiledMaterial::ChannelRamp {
+            channel,
+            lo,
+            hi,
+            block_ids,
+            dither,
+        } => {
+            if block_ids.len() == 1 {
+                return block_ids[0];
+            }
+            let v = eval_compiled_channel(*channel, ctx);
+            let t = ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
+            let pos = t * (block_ids.len() - 1) as f32;
+            if !dither {
+                return block_ids[pos.round() as usize];
+            }
+            let lo_idx = pos.floor() as usize;
+            let hi_idx = (lo_idx + 1).min(block_ids.len() - 1);
+            let frac = pos - pos.floor();
+            let threshold = bayer4(ctx.x, ctx.y, ctx.z);
+            block_ids[if frac > threshold { hi_idx } else { lo_idx }]
+        }
+        CompiledMaterial::Weighted {
+            entries,
+            total_weight,
+            seed,
+        } => {
+            let mut r = hash01_3(ctx.x, ctx.y, ctx.z, *seed) * total_weight;
+            for &(id, w) in entries {
+                if r <= w {
+                    return id;
+                }
+                r -= w;
+            }
+            entries[entries.len() - 1].0
+        }
+        CompiledMaterial::Shaded {
+            base_rgb,
+            light_dir,
+            ambient,
+            palette,
+            palette_ids,
+        } => {
+            let n = ctx.normal();
+            let dot = n[0] * light_dir[0] + n[1] * light_dir[1] + n[2] * light_dir[2];
+            let intensity = ((dot + 1.0) * 0.5 * (1.0 - ambient) + ambient).clamp(0.0, 1.0);
+            let color = ExtendedColorData::from_rgb(
+                (base_rgb[0] as f32 * intensity) as u8,
+                (base_rgb[1] as f32 * intensity) as u8,
+                (base_rgb[2] as f32 * intensity) as u8,
+            );
+            match palette.snap_index(&color, ctx.x, ctx.y, ctx.z) {
+                Some(idx) => palette_ids[idx],
+                None => NO_BLOCK,
+            }
+        }
+        CompiledMaterial::Spotlight {
+            pos,
+            dir,
+            cone_angle_rad,
+            base_rgb,
+            ambient,
+            palette,
+            palette_ids,
+        } => {
+            let lx = pos[0] - (ctx.x as f32 + 0.5);
+            let ly = pos[1] - (ctx.y as f32 + 0.5);
+            let lz = pos[2] - (ctx.z as f32 + 0.5);
+            let len = (lx * lx + ly * ly + lz * lz).sqrt();
+            let (lx, ly, lz) = if len < 1e-6 {
+                (0.0, 1.0, 0.0)
+            } else {
+                (lx / len, ly / len, lz / len)
+            };
+            let n = ctx.normal();
+            let lambert = (n[0] * lx + n[1] * ly + n[2] * lz).max(0.0);
+            let cos_angle = (-lx) * dir[0] + (-ly) * dir[1] + (-lz) * dir[2];
+            let angle = cos_angle.clamp(-1.0, 1.0).acos();
+            let inner = 0.7 * cone_angle_rad;
+            let cone = if angle <= inner {
+                1.0
+            } else if angle >= *cone_angle_rad {
+                0.0
+            } else {
+                let t = ((cone_angle_rad - angle) / (cone_angle_rad - inner)).clamp(0.0, 1.0);
+                t * t * (3.0 - 2.0 * t)
+            };
+            let intensity = (lambert * cone).max(*ambient);
+            let color = ExtendedColorData::from_rgb(
+                (base_rgb[0] as f32 * intensity) as u8,
+                (base_rgb[1] as f32 * intensity) as u8,
+                (base_rgb[2] as f32 * intensity) as u8,
+            );
+            match palette.snap_index(&color, ctx.x, ctx.y, ctx.z) {
+                Some(idx) => palette_ids[idx],
+                None => NO_BLOCK,
+            }
+        }
+        CompiledMaterial::Brush(brush) => {
+            let n = if matches!(brush, BrushEnum::Shaded(_) | BrushEnum::Spotlight(_)) {
+                ctx.normal()
+            } else {
+                [0.0, 1.0, 0.0]
+            };
+            match brush.get_block(ctx.x, ctx.y, ctx.z, (n[0] as f64, n[1] as f64, n[2] as f64)) {
+                Some(b) => {
+                    if let Some(pos) = dynamic_blocks.iter().position(|e| e == &b) {
+                        static_block_count + pos as u32
+                    } else {
+                        let id = static_block_count + dynamic_blocks.len() as u32;
+                        dynamic_blocks.push(b);
+                        id
+                    }
+                }
+                None => NO_BLOCK,
+            }
+        }
+        CompiledMaterial::Layers { layers, default } => {
+            for layer in layers {
+                if eval_compiled_condition(&layer.condition, ctx) {
+                    return eval_compiled_material(
+                        &layer.material,
+                        ctx,
+                        y_cache,
+                        static_block_count,
+                        dynamic_blocks,
+                    );
+                }
+            }
+            match default.as_deref() {
+                Some(d) => eval_compiled_material(d, ctx, y_cache, static_block_count, dynamic_blocks),
+                None => NO_BLOCK,
+            }
+        }
+        CompiledMaterial::MatchTag {
+            cases,
+            default,
+            blend_seams,
+            seed,
+        } => {
+            let chosen_tag = if *blend_seams
+                && ctx.blend_weight > 0.0
+                && ctx.blend_material_id != 0
+                && ctx.blend_material_id != ctx.material_id
+            {
+                let threshold = hash01_3(ctx.x, ctx.y, ctx.z, *seed);
+                if threshold < ctx.blend_weight {
+                    ctx.blend_material_id
+                } else {
+                    ctx.material_id
+                }
+            } else {
+                ctx.material_id
+            };
+            for (id, mat) in cases {
+                if *id == chosen_tag {
+                    return eval_compiled_material(
+                        mat,
+                        ctx,
+                        y_cache,
+                        static_block_count,
+                        dynamic_blocks,
+                    );
+                }
+            }
+            eval_compiled_material(default, ctx, y_cache, static_block_count, dynamic_blocks)
         }
     }
 }

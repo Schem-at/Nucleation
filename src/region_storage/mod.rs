@@ -210,6 +210,60 @@ impl Storage {
     pub fn content(&self, air: u32) -> (usize, Option<BoundingBox>) {
         each!(self, s => s.content(air))
     }
+
+    /// If backed by 16³ chunks, returns `(origin, (nx, ny, nz))`.
+    pub fn chunked_grid_info(&self) -> Option<((i32, i32, i32), (usize, usize, usize))> {
+        match self {
+            Storage::Chunked(c) => Some((c.origin(), c.dims())),
+            Storage::Dense(_) => None,
+        }
+    }
+
+    /// Directly replace an aligned 16³ chunk on a fresh chunked storage.
+    #[inline]
+    pub fn set_aligned_chunk_cells(&mut self, cx: usize, cy: usize, cz: usize, cells: Box<[u32; 4096]>) {
+        if let Storage::Chunked(c) = self {
+            c.set_aligned_chunk_cells(cx, cy, cz, cells);
+        }
+    }
+
+    /// Directly set an aligned 16³ chunk to a uniform value on a fresh chunked storage.
+    #[inline]
+    pub fn set_aligned_chunk_uniform(&mut self, cx: usize, cy: usize, cz: usize, value: u32) {
+        if let Storage::Chunked(c) = self {
+            c.set_aligned_chunk_uniform(cx, cy, cz, value);
+        }
+    }
+
+    /// Bulk-fill `[min..=max]` with `value`.
+    pub fn fill_box_uniform(
+        &mut self,
+        min: (i32, i32, i32),
+        max: (i32, i32, i32),
+        value: u32,
+        air: u32,
+        assume_all_air: bool,
+        allowed: Option<&[bool]>,
+    ) -> (i64, bool, Option<BoundingBox>) {
+        each!(self, s => s.fill_box_uniform(min, max, value, air, assume_all_air, allowed))
+    }
+
+    /// Write a contiguous X row of `src` values starting at `(x0, y, z)`,
+    /// skipping cells equal to `sentinel` and honoring `allowed`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_row_masked(
+        &mut self,
+        y: i32,
+        z: i32,
+        x0: i32,
+        src: &[u32],
+        sentinel: u32,
+        air: u32,
+        assume_all_air: bool,
+        allowed: Option<&[bool]>,
+    ) -> (i64, bool, Option<(i32, i32)>) {
+        each!(self, s => s.write_row_masked(y, z, x0, src, sentinel, air, assume_all_air, allowed))
+    }
 }
 
 #[cfg(test)]

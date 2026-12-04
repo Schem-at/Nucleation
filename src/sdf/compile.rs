@@ -871,6 +871,74 @@ impl CompiledGraph {
         })
     }
 
+    /// Evaluate up to 8 horizontal X-row points `(x0..x0+len, y, z)` in a SINGLE
+    /// thread-local scratch borrow.
+    /// Writes root `r` of sample `k` to `out_roots[k * num_roots + r]`.
+    pub fn eval_row_x_f32(&self, x0: i32, len: usize, y: f32, z: f32, out_roots: &mut [f32]) {
+        let num_roots = self.roots.len();
+        debug_assert!(len <= 8 && out_roots.len() >= len * num_roots);
+        GRAPH_F32_SCRATCH.with(|cell| {
+            let mut run = |st: &mut GraphScratch<f32>| {
+                st.prepare(self.num_coords, self.num_vals);
+                for k in 0..len {
+                    st.coords[0] = [(x0 + k as i32) as f32 + 0.5, y, z];
+                    self.run_f32(&mut st.coords, &mut st.vals);
+                    let base = k * num_roots;
+                    for (r_idx, &reg) in self.roots.iter().enumerate() {
+                        out_roots[base + r_idx] = st.vals[reg as usize];
+                    }
+                }
+            };
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                run(&mut guard);
+            } else {
+                let mut local = GraphScratch {
+                    coords: Vec::new(),
+                    vals: Vec::new(),
+                };
+                run(&mut local);
+            }
+        });
+    }
+
+    /// Evaluate up to 8 horizontal X-row points with full material-tag propagation
+    /// in a SINGLE thread-local scratch borrow.
+    pub fn eval_row_x_tagged(
+        &self,
+        x0: i32,
+        len: usize,
+        y: f32,
+        z: f32,
+        primary_out: &mut [TaggedSample],
+        aux_out: &mut [f32],
+    ) {
+        let aux_len = self.roots.len().saturating_sub(1);
+        debug_assert!(len <= 8 && primary_out.len() >= len && aux_out.len() >= len * aux_len);
+        GRAPH_TAG_SCRATCH.with(|cell| {
+            let mut run = |st: &mut GraphScratch<TaggedSample>| {
+                st.prepare(self.num_coords, self.num_vals);
+                for k in 0..len {
+                    st.coords[0] = [(x0 + k as i32) as f32 + 0.5, y, z];
+                    self.run_tagged(&mut st.coords, &mut st.vals);
+                    primary_out[k] = st.vals[self.roots[0] as usize];
+                    let base = k * aux_len;
+                    for (a_idx, &reg) in self.roots.iter().skip(1).enumerate() {
+                        aux_out[base + a_idx] = st.vals[reg as usize].distance;
+                    }
+                }
+            };
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                run(&mut guard);
+            } else {
+                let mut local = GraphScratch {
+                    coords: Vec::new(),
+                    vals: Vec::new(),
+                };
+                run(&mut local);
+            }
+        });
+    }
+
     /// Evaluate up to 8 vertical slab points `(x, y0..y0+len, z)` in a SINGLE
     /// thread-local scratch borrow (zero per-voxel TLS borrows, L1-hot registers).
     /// Writes root `r` of sample `k` to `out_roots[k * num_roots + r]`.

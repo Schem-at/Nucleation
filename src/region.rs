@@ -2420,6 +2420,136 @@ impl Region {
             self.rebuild_tight_bounds();
         }
     }
+
+    #[inline]
+    pub(crate) fn cached_air_index(&self) -> u32 {
+        self.cached_air_index
+    }
+
+    #[inline]
+    pub(crate) fn is_fresh_empty(&self) -> bool {
+        self.non_air_count == 0 && self.tight_bounds.is_none()
+    }
+
+    #[inline]
+    pub(crate) fn chunked_grid_info(&self) -> Option<((i32, i32, i32), (usize, usize, usize))> {
+        self.storage.chunked_grid_info()
+    }
+
+    /// Bulk-fill a box `[min..=max]` inside bounds with a pre-resolved palette index.
+    /// Returns `true` if any previously non-air cell was cleared to air.
+    pub(crate) fn bulk_fill_box_uniform(
+        &mut self,
+        min: (i32, i32, i32),
+        max: (i32, i32, i32),
+        palette_index: u32,
+        assume_all_air: bool,
+        allowed_existing: Option<&[bool]>,
+    ) -> bool {
+        let (delta, cleared, written_box) = self.storage.fill_box_uniform(
+            min,
+            max,
+            palette_index,
+            self.cached_air_index,
+            assume_all_air,
+            allowed_existing,
+        );
+        self.non_air_count = (self.non_air_count as i64 + delta) as usize;
+        if let Some(b) = written_box {
+            self.tight_bounds = Some(match self.tight_bounds.take() {
+                Some(existing) => existing.union(&b),
+                None => b,
+            });
+        }
+        cleared
+    }
+
+    /// Directly adopt an aligned 16³ chunk buffer into a fresh chunked region.
+    pub(crate) fn bulk_write_aligned_chunk_fresh(
+        &mut self,
+        cx: usize,
+        cy: usize,
+        cz: usize,
+        cells: Box<[u32; 4096]>,
+        non_air: usize,
+        local_bounds: Option<BoundingBox>,
+    ) {
+        self.storage.set_aligned_chunk_cells(cx, cy, cz, cells);
+        self.non_air_count += non_air;
+        if let Some(b) = local_bounds {
+            self.tight_bounds = Some(match self.tight_bounds.take() {
+                Some(existing) => existing.union(&b),
+                None => b,
+            });
+        }
+    }
+
+    /// Directly set an aligned, completely in-bounds 16³ chunk to a uniform palette index
+    /// in a fresh chunked region.
+    pub(crate) fn bulk_set_aligned_chunk_uniform_fresh(
+        &mut self,
+        cx: usize,
+        cy: usize,
+        cz: usize,
+        palette_index: u32,
+        chunk_min: (i32, i32, i32),
+    ) {
+        if palette_index == self.cached_air_index {
+            return;
+        }
+        self.storage
+            .set_aligned_chunk_uniform(cx, cy, cz, palette_index);
+        self.non_air_count += 4096;
+        let b = BoundingBox::new(
+            chunk_min,
+            (chunk_min.0 + 15, chunk_min.1 + 15, chunk_min.2 + 15),
+        );
+        self.tight_bounds = Some(match self.tight_bounds.take() {
+            Some(existing) => existing.union(&b),
+            None => b,
+        });
+    }
+
+    /// Bulk-write a contiguous X row starting at `(x0, y, z)`, skipping `sentinel`.
+    /// Returns `true` if any previously non-air cell was cleared to air.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn bulk_write_row(
+        &mut self,
+        y: i32,
+        z: i32,
+        x0: i32,
+        src: &[u32],
+        sentinel: u32,
+        assume_all_air: bool,
+        allowed_existing: Option<&[bool]>,
+    ) -> bool {
+        let (delta, cleared, span) = self.storage.write_row_masked(
+            y,
+            z,
+            x0,
+            src,
+            sentinel,
+            self.cached_air_index,
+            assume_all_air,
+            allowed_existing,
+        );
+        self.non_air_count = (self.non_air_count as i64 + delta) as usize;
+        if let Some((min_x, max_x)) = span {
+            self.update_tight_bounds(min_x, y, z);
+            if max_x != min_x {
+                self.update_tight_bounds(max_x, y, z);
+            }
+        }
+        cleared
+    }
+
+    /// Finalize bulk writes: if any previously non-air block was cleared to air,
+    /// rescan tight bounds once.
+    pub(crate) fn finish_bulk_write(&mut self, cleared_any_non_air: bool) {
+        if cleared_any_non_air {
+            self.rescan_content();
+        }
+    }
 }
 
 #[cfg(test)]

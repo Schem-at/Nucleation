@@ -156,6 +156,385 @@ impl Chunked {
         &self.bounds
     }
 
+    pub(super) fn origin(&self) -> (i32, i32, i32) {
+        self.origin
+    }
+
+    pub(super) fn dims(&self) -> (usize, usize, usize) {
+        self.dims
+    }
+
+    /// Directly replace an aligned 16³ chunk on a fresh storage (zero copy).
+    #[inline]
+    pub(super) fn set_aligned_chunk_cells(
+        &mut self,
+        cx: usize,
+        cy: usize,
+        cz: usize,
+        cells: Box<[u32; CELLS]>,
+    ) {
+        let (nx, _, nz) = self.dims;
+        let idx = (cy * nz + cz) * nx + cx;
+        self.chunks[idx] = Chunk::Cells(cells);
+    }
+
+    /// Directly set an aligned 16³ chunk to a uniform value (zero allocation).
+    #[inline]
+    pub(super) fn set_aligned_chunk_uniform(
+        &mut self,
+        cx: usize,
+        cy: usize,
+        cz: usize,
+        value: u32,
+    ) {
+        let (nx, _, nz) = self.dims;
+        let idx = (cy * nz + cz) * nx + cx;
+        self.chunks[idx] = Chunk::uniform(value);
+    }
+
+    /// Bulk-fill `[min..=max]` with `value`, keeping completely-covered 16³ chunks
+    /// as `Chunk::Uniform(value)` whenever `allowed` is `None`.
+    /// Returns `(non_air_delta, cleared_any_non_air, written_bounds)`.
+    pub(super) fn fill_box_uniform(
+        &mut self,
+        min: (i32, i32, i32),
+        max: (i32, i32, i32),
+        value: u32,
+        air: u32,
+        assume_all_air: bool,
+        allowed: Option<&[bool]>,
+    ) -> (i64, bool, Option<BoundingBox>) {
+        let (lx0, ly0, lz0) = self.local(min.0, min.1, min.2);
+        let (lx1, ly1, lz1) = self.local(max.0, max.1, max.2);
+        let (cx0, cy0, cz0) = (lx0 >> SHIFT, ly0 >> SHIFT, lz0 >> SHIFT);
+        let (cx1, cy1, cz1) = (lx1 >> SHIFT, ly1 >> SHIFT, lz1 >> SHIFT);
+        let (nx, _, nz) = self.dims;
+        let new_is_air = value == air;
+        let mut air_delta: i64 = 0;
+        let mut cleared = false;
+        let mut wrote_min = (i32::MAX, i32::MAX, i32::MAX);
+        let mut wrote_max = (i32::MIN, i32::MIN, i32::MIN);
+        let mut any_non_air_written = false;
+
+        for cy in cy0..=cy1 {
+            let chunk_y0 = self.origin.1 + (cy * SIDE) as i32;
+            let ry0 = if cy == cy0 { ly0 & MASK } else { 0 };
+            let ry1 = if cy == cy1 { ly1 & MASK } else { SIDE - 1 };
+            let full_y = ry0 == 0 && ry1 == SIDE - 1;
+            for cz in cz0..=cz1 {
+                let chunk_z0 = self.origin.2 + (cz * SIDE) as i32;
+                let rz0 = if cz == cz0 { lz0 & MASK } else { 0 };
+                let rz1 = if cz == cz1 { lz1 & MASK } else { SIDE - 1 };
+                let full_z = rz0 == 0 && rz1 == SIDE - 1;
+                let row_chunk_base = (cy * nz + cz) * nx;
+                for cx in cx0..=cx1 {
+                    let chunk_x0 = self.origin.0 + (cx * SIDE) as i32;
+                    let rx0 = if cx == cx0 { lx0 & MASK } else { 0 };
+                    let rx1 = if cx == cx1 { lx1 & MASK } else { SIDE - 1 };
+                    let full_chunk = full_y && full_z && rx0 == 0 && rx1 == SIDE - 1;
+                    let chunk = &mut self.chunks[row_chunk_base + cx];
+
+                    if let Some(allow_map) = allowed {
+                        // Masked write: check if chunk is uniform first.
+                        if let Some(old_v) = chunk.uniform_value() {
+                            if !allow_map.get(old_v as usize).copied().unwrap_or(false) {
+                                continue;
+                            }
+                            if old_v == value {
+                                if !new_is_air {
+                                    any_non_air_written = true;
+                                    wrote_min.0 = wrote_min.0.min(chunk_x0 + rx0 as i32);
+                                    wrote_min.1 = wrote_min.1.min(chunk_y0 + ry0 as i32);
+                                    wrote_min.2 = wrote_min.2.min(chunk_z0 + rz0 as i32);
+                                    wrote_max.0 = wrote_max.0.max(chunk_x0 + rx1 as i32);
+                                    wrote_max.1 = wrote_max.1.max(chunk_y0 + ry1 as i32);
+                                    wrote_max.2 = wrote_max.2.max(chunk_z0 + rz1 as i32);
+                                }
+                                continue;
+                            }
+                            if full_chunk {
+                                let cells = CELLS as i64;
+                                if old_v == air && !new_is_air {
+                                    air_delta += cells;
+                                } else if old_v != air && new_is_air {
+                                    air_delta -= cells;
+                                    cleared = true;
+                                }
+                                *chunk = Chunk::uniform(value);
+                                if !new_is_air {
+                                    any_non_air_written = true;
+                                    wrote_min.0 = wrote_min.0.min(chunk_x0);
+                                    wrote_min.1 = wrote_min.1.min(chunk_y0);
+                                    wrote_min.2 = wrote_min.2.min(chunk_z0);
+                                    wrote_max.0 = wrote_max.0.max(chunk_x0 + 15);
+                                    wrote_max.1 = wrote_max.1.max(chunk_y0 + 15);
+                                    wrote_max.2 = wrote_max.2.max(chunk_z0 + 15);
+                                }
+                                continue;
+                            }
+                        }
+                        let cells = chunk.cells_mut();
+                        for ry in ry0..=ry1 {
+                            let wy = chunk_y0 + ry as i32;
+                            for rz in rz0..=rz1 {
+                                let wz = chunk_z0 + rz as i32;
+                                let start = (ry << 8) | (rz << 4);
+                                for rx in rx0..=rx1 {
+                                    let old_v = cells[start + rx];
+                                    if allow_map.get(old_v as usize).copied().unwrap_or(false) {
+                                        cells[start + rx] = value;
+                                        if old_v == air && !new_is_air {
+                                            air_delta += 1;
+                                        } else if old_v != air && new_is_air {
+                                            air_delta -= 1;
+                                            cleared = true;
+                                        }
+                                        if !new_is_air {
+                                            let wx = chunk_x0 + rx as i32;
+                                            any_non_air_written = true;
+                                            wrote_min.0 = wrote_min.0.min(wx);
+                                            wrote_min.1 = wrote_min.1.min(wy);
+                                            wrote_min.2 = wrote_min.2.min(wz);
+                                            wrote_max.0 = wrote_max.0.max(wx);
+                                            wrote_max.1 = wrote_max.1.max(wy);
+                                            wrote_max.2 = wrote_max.2.max(wz);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    // Unmasked replace fill!
+                    if full_chunk {
+                        if assume_all_air {
+                            if !new_is_air {
+                                air_delta += CELLS as i64;
+                                *chunk = Chunk::uniform(value);
+                                any_non_air_written = true;
+                                wrote_min.0 = wrote_min.0.min(chunk_x0);
+                                wrote_min.1 = wrote_min.1.min(chunk_y0);
+                                wrote_min.2 = wrote_min.2.min(chunk_z0);
+                                wrote_max.0 = wrote_max.0.max(chunk_x0 + 15);
+                                wrote_max.1 = wrote_max.1.max(chunk_y0 + 15);
+                                wrote_max.2 = wrote_max.2.max(chunk_z0 + 15);
+                            }
+                            continue;
+                        }
+                        match chunk {
+                            Chunk::Uniform(u) => {
+                                let old_v = u[0];
+                                if old_v != value {
+                                    if old_v == air && !new_is_air {
+                                        air_delta += CELLS as i64;
+                                    } else if old_v != air && new_is_air {
+                                        air_delta -= CELLS as i64;
+                                        cleared = true;
+                                    }
+                                    *chunk = Chunk::uniform(value);
+                                }
+                            }
+                            Chunk::Cells(cells) => {
+                                let was_air = cells.iter().filter(|&&c| c == air).count() as i64;
+                                if new_is_air {
+                                    let was_non_air = CELLS as i64 - was_air;
+                                    air_delta -= was_non_air;
+                                    if was_non_air > 0 {
+                                        cleared = true;
+                                    }
+                                } else {
+                                    air_delta += was_air;
+                                }
+                                *chunk = Chunk::uniform(value);
+                            }
+                        }
+                        if !new_is_air {
+                            any_non_air_written = true;
+                            wrote_min.0 = wrote_min.0.min(chunk_x0);
+                            wrote_min.1 = wrote_min.1.min(chunk_y0);
+                            wrote_min.2 = wrote_min.2.min(chunk_z0);
+                            wrote_max.0 = wrote_max.0.max(chunk_x0 + 15);
+                            wrote_max.1 = wrote_max.1.max(chunk_y0 + 15);
+                            wrote_max.2 = wrote_max.2.max(chunk_z0 + 15);
+                        }
+                        continue;
+                    }
+
+                    // Partial chunk unmasked replace fill.
+                    if chunk.uniform_value() == Some(value) {
+                        if !new_is_air {
+                            any_non_air_written = true;
+                            wrote_min.0 = wrote_min.0.min(chunk_x0 + rx0 as i32);
+                            wrote_min.1 = wrote_min.1.min(chunk_y0 + ry0 as i32);
+                            wrote_min.2 = wrote_min.2.min(chunk_z0 + rz0 as i32);
+                            wrote_max.0 = wrote_max.0.max(chunk_x0 + rx1 as i32);
+                            wrote_max.1 = wrote_max.1.max(chunk_y0 + ry1 as i32);
+                            wrote_max.2 = wrote_max.2.max(chunk_z0 + rz1 as i32);
+                        }
+                        continue;
+                    }
+                    let row_len = rx1 - rx0 + 1;
+                    let cells = chunk.cells_mut();
+                    for ry in ry0..=ry1 {
+                        for rz in rz0..=rz1 {
+                            let start = (ry << 8) | (rz << 4) | rx0;
+                            let slice = &mut cells[start..start + row_len];
+                            if assume_all_air {
+                                if !new_is_air {
+                                    air_delta += row_len as i64;
+                                    slice.fill(value);
+                                }
+                            } else {
+                                let was_air = slice.iter().filter(|&&c| c == air).count() as i64;
+                                if new_is_air {
+                                    let was_non_air = row_len as i64 - was_air;
+                                    air_delta -= was_non_air;
+                                    if was_non_air > 0 {
+                                        cleared = true;
+                                    }
+                                } else {
+                                    air_delta += was_air;
+                                }
+                                slice.fill(value);
+                            }
+                        }
+                    }
+                    if !new_is_air {
+                        any_non_air_written = true;
+                        wrote_min.0 = wrote_min.0.min(chunk_x0 + rx0 as i32);
+                        wrote_min.1 = wrote_min.1.min(chunk_y0 + ry0 as i32);
+                        wrote_min.2 = wrote_min.2.min(chunk_z0 + rz0 as i32);
+                        wrote_max.0 = wrote_max.0.max(chunk_x0 + rx1 as i32);
+                        wrote_max.1 = wrote_max.1.max(chunk_y0 + ry1 as i32);
+                        wrote_max.2 = wrote_max.2.max(chunk_z0 + rz1 as i32);
+                    }
+                }
+            }
+        }
+        let written_box = any_non_air_written.then(|| BoundingBox::new(wrote_min, wrote_max));
+        (air_delta, cleared, written_box)
+    }
+
+    /// Write a contiguous X row of `src` values starting at `(x0, y, z)`,
+    /// skipping cells equal to `sentinel` and honoring `allowed`.
+    /// Returns `(non_air_delta, cleared_any_non_air, Option<(min_x, max_x)>)` of non-air writes.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn write_row_masked(
+        &mut self,
+        y: i32,
+        z: i32,
+        x0: i32,
+        src: &[u32],
+        sentinel: u32,
+        air: u32,
+        assume_all_air: bool,
+        allowed: Option<&[bool]>,
+    ) -> (i64, bool, Option<(i32, i32)>) {
+        let (mut chunk_idx, row, mut offset) = self.row_start(x0, y, z);
+        let mut done = 0usize;
+        let mut air_delta: i64 = 0;
+        let mut cleared = false;
+        let mut min_x = i32::MAX;
+        let mut max_x = i32::MIN;
+
+        while done < src.len() {
+            let len = (SIDE - offset).min(src.len() - done);
+            let part = &src[done..done + len];
+            let chunk = &mut self.chunks[chunk_idx];
+
+            // Fast skip if nothing in `part` needs writing to this chunk.
+            let any_to_write = if let Some(u) = chunk.uniform_value() {
+                part.iter().any(|&v| v != sentinel && v != u)
+            } else {
+                part.iter().any(|&v| v != sentinel)
+            };
+
+            if any_to_write {
+                let start = row * SIDE + offset;
+                let dst = &mut chunk.cells_mut()[start..start + len];
+                let seg_x0 = x0 + done as i32;
+                if let Some(allow_map) = allowed {
+                    for i in 0..len {
+                        let v = part[i];
+                        if v == sentinel {
+                            continue;
+                        }
+                        let old = dst[i];
+                        if allow_map.get(old as usize).copied().unwrap_or(false) {
+                            dst[i] = v;
+                            if old == air && v != air {
+                                air_delta += 1;
+                            } else if old != air && v == air {
+                                air_delta -= 1;
+                                cleared = true;
+                            }
+                            if v != air {
+                                let wx = seg_x0 + i as i32;
+                                min_x = min_x.min(wx);
+                                max_x = max_x.max(wx);
+                            }
+                        }
+                    }
+                } else if assume_all_air {
+                    for i in 0..len {
+                        let v = part[i];
+                        if v != sentinel {
+                            dst[i] = v;
+                            if v != air {
+                                air_delta += 1;
+                                let wx = seg_x0 + i as i32;
+                                min_x = min_x.min(wx);
+                                max_x = max_x.max(wx);
+                            }
+                        }
+                    }
+                } else {
+                    for i in 0..len {
+                        let v = part[i];
+                        if v == sentinel {
+                            continue;
+                        }
+                        let old = dst[i];
+                        dst[i] = v;
+                        if old == air && v != air {
+                            air_delta += 1;
+                        } else if old != air && v == air {
+                            air_delta -= 1;
+                            cleared = true;
+                        }
+                        if v != air {
+                            let wx = seg_x0 + i as i32;
+                            min_x = min_x.min(wx);
+                            max_x = max_x.max(wx);
+                        }
+                    }
+                }
+            } else if let Some(u) = chunk.uniform_value() {
+                if u != air {
+                    // Track tight_bounds if we "wrote" the same non-air value over an allowed cell
+                    let seg_x0 = x0 + done as i32;
+                    let allow_u = allowed.is_none_or(|m| m.get(u as usize).copied().unwrap_or(false));
+                    if allow_u {
+                        for (i, &v) in part.iter().enumerate() {
+                            if v != sentinel && v != air {
+                                let wx = seg_x0 + i as i32;
+                                min_x = min_x.min(wx);
+                                max_x = max_x.max(wx);
+                            }
+                        }
+                    }
+                }
+            }
+
+            done += len;
+            chunk_idx += 1;
+            offset = 0;
+        }
+        let span = (min_x <= max_x).then_some((min_x, max_x));
+        (air_delta, cleared, span)
+    }
+
     #[inline(always)]
     fn local(&self, x: i32, y: i32, z: i32) -> (usize, usize, usize) {
         // i64: a box may span more than i32::MAX cells along an axis.
