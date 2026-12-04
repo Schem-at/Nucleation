@@ -643,9 +643,7 @@ impl Dense {
                     }
                 }
                 if let Some(first) = row_first {
-                    if lo_z == usize::MAX {
-                        lo_z = dz;
-                    }
+                    lo_z = lo_z.min(dz);
                     hi_z = hi_z.max(dz);
                     lo_x = lo_x.min(first);
                     hi_x = hi_x.max(row_last);
@@ -690,5 +688,16 @@ mod tests {
             storage.index(34975, 319, 13727),
             ((width - 1) + (length - 1) * width + 383 * layer) as usize
         );
+    }
+
+    #[test]
+    fn palette_counts_tracks_minimum_z_across_layers() {
+        let mut storage = Dense::new(BoundingBox::new((0, 0, 0), (5, 5, 5)), 0).unwrap();
+        // Bottom layer has a block at z=4; upper layer reaches z=1.
+        storage.set(2, 0, 4, 1);
+        storage.set(2, 3, 1, 1);
+        let (counts, bounds) = storage.palette_counts(2, 0);
+        assert_eq!(counts[1], 2);
+        assert_eq!(bounds, Some(BoundingBox::new((2, 0, 1), (2, 3, 4))));
     }
 }
