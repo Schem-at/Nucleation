@@ -17,7 +17,10 @@ use super::field::{
     inv_rotate, rot_matrix, Aabb, Axis, BinaryMathOp, Field, FieldNode, NoiseBasis, UnaryMathOp,
 };
 use super::interval::{Interval, Interval3};
-use super::noise::{fbm2_params, fbm3_params, perlin2, perlin3, value_noise2, value_noise3, worley3, CellMode};
+use super::noise::{
+    fbm2_params, fbm2_params_x8, fbm3_params, fbm3_params_x8, perlin2, perlin2_x8, perlin3,
+    perlin3_x8, value_noise2, value_noise2_x8, value_noise3, value_noise3_x8, worley3, CellMode,
+};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -872,27 +875,38 @@ impl CompiledGraph {
     }
 
     /// Evaluate up to 8 horizontal X-row points `(x0..x0+len, y, z)` in a SINGLE
-    /// thread-local scratch borrow.
+    /// SoA 8-lane batch pass (amortizing instruction dispatch 8× and vectorizing
+    /// arithmetic across lanes).
     /// Writes root `r` of sample `k` to `out_roots[k * num_roots + r]`.
     pub fn eval_row_x_f32(&self, x0: i32, len: usize, y: f32, z: f32, out_roots: &mut [f32]) {
         let num_roots = self.roots.len();
-        debug_assert!(len <= 8 && out_roots.len() >= len * num_roots);
-        GRAPH_F32_SCRATCH.with(|cell| {
-            let mut run = |st: &mut GraphScratch<f32>| {
+        debug_assert!(len > 0 && len <= 8 && out_roots.len() >= len * num_roots);
+        GRAPH_F32X8_SCRATCH.with(|cell| {
+            let mut run = |st: &mut GraphBatchScratch| {
                 st.prepare(self.num_coords, self.num_vals);
+                let last_x = (x0 + (len - 1) as i32) as f32 + 0.5;
+                let mut xs = [last_x; 8];
                 for k in 0..len {
-                    st.coords[0] = [(x0 + k as i32) as f32 + 0.5, y, z];
-                    self.run_f32(&mut st.coords, &mut st.vals);
-                    let base = k * num_roots;
+                    xs[k] = (x0 + k as i32) as f32 + 0.5;
+                }
+                st.coords[0] = [xs, [y; 8], [z; 8]];
+                self.run_f32_x8(&mut st.coords, &mut st.vals, len);
+                if num_roots == 1 {
+                    let v = st.vals[self.roots[0] as usize];
+                    out_roots[..len].copy_from_slice(&v[..len]);
+                } else {
                     for (r_idx, &reg) in self.roots.iter().enumerate() {
-                        out_roots[base + r_idx] = st.vals[reg as usize];
+                        let v = st.vals[reg as usize];
+                        for k in 0..len {
+                            out_roots[k * num_roots + r_idx] = v[k];
+                        }
                     }
                 }
             };
             if let Ok(mut guard) = cell.try_borrow_mut() {
                 run(&mut guard);
             } else {
-                let mut local = GraphScratch {
+                let mut local = GraphBatchScratch {
                     coords: Vec::new(),
                     vals: Vec::new(),
                 };
@@ -1083,6 +1097,19 @@ impl CompiledGraph {
                 }
                 CompiledInstr::Eval { dst, coord, op } => {
                     vals[*dst as usize] = eval_op_f32(op, coords[*coord as usize], vals);
+                }
+            }
+        }
+    }
+
+    fn run_f32_x8(&self, coords: &mut [[[f32; 8]; 3]], vals: &mut [[f32; 8]], len: usize) {
+        for instr in &self.instrs {
+            match instr {
+                CompiledInstr::Coord { dst, op } => {
+                    coords[*dst as usize] = eval_coord_f32_x8(op, coords, vals, len);
+                }
+                CompiledInstr::Eval { dst, coord, op } => {
+                    vals[*dst as usize] = eval_op_f32_x8(op, coords[*coord as usize], vals, len);
                 }
             }
         }
@@ -1321,9 +1348,29 @@ impl DualScratch {
     }
 }
 
+struct GraphBatchScratch {
+    coords: Vec<[[f32; 8]; 3]>,
+    vals: Vec<[f32; 8]>,
+}
+
+impl GraphBatchScratch {
+    #[inline]
+    fn prepare(&mut self, nc: usize, nv: usize) {
+        if self.coords.len() < nc {
+            self.coords.resize(nc, [[0.0; 8]; 3]);
+        }
+        if self.vals.len() < nv {
+            self.vals.resize(nv, [0.0; 8]);
+        }
+    }
+}
+
 thread_local! {
     static GRAPH_F32_SCRATCH: RefCell<GraphScratch<f32>> = const {
         RefCell::new(GraphScratch { coords: Vec::new(), vals: Vec::new() })
+    };
+    static GRAPH_F32X8_SCRATCH: RefCell<GraphBatchScratch> = const {
+        RefCell::new(GraphBatchScratch { coords: Vec::new(), vals: Vec::new() })
     };
     static GRAPH_TAG_SCRATCH: RefCell<GraphScratch<TaggedSample>> = const {
         RefCell::new(GraphScratch { coords: Vec::new(), vals: Vec::new() })
@@ -1955,6 +2002,664 @@ fn eval_op_f32(op: &EvalOp, p: [f32; 3], vals: &[f32]) -> f32 {
         EvalOp::Grid(grid) => grid.eval_f32(p[0], p[1], p[2]),
         _ => unreachable!(),
     }
+}
+
+// ── 8-Lane SoA Batch f32 Evaluation ──────────────────────────────────────────
+
+#[inline]
+fn eval_coord_f32_x8(
+    op: &CoordOp,
+    coords: &[[[f32; 8]; 3]],
+    vals: &[[f32; 8]],
+    len: usize,
+) -> [[f32; 8]; 3] {
+    match op {
+        CoordOp::Translate { src, offset } => {
+            let p = coords[*src as usize];
+            let mut out = [[0.0f32; 8]; 3];
+            let [ox, oy, oz] = *offset;
+            for i in 0..8 {
+                out[0][i] = p[0][i] - ox;
+                out[1][i] = p[1][i] - oy;
+                out[2][i] = p[2][i] - oz;
+            }
+            out
+        }
+        CoordOp::InvRotate { src, mat } => {
+            let p = coords[*src as usize];
+            let mut out = [[0.0f32; 8]; 3];
+            let m00 = mat[0][0];
+            let m10 = mat[1][0];
+            let m20 = mat[2][0];
+            let m01 = mat[0][1];
+            let m11 = mat[1][1];
+            let m21 = mat[2][1];
+            let m02 = mat[0][2];
+            let m12 = mat[1][2];
+            let m22 = mat[2][2];
+            for i in 0..8 {
+                let x = p[0][i];
+                let y = p[1][i];
+                let z = p[2][i];
+                out[0][i] = m00 * x + m10 * y + m20 * z;
+                out[1][i] = m01 * x + m11 * y + m21 * z;
+                out[2][i] = m02 * x + m12 * y + m22 * z;
+            }
+            out
+        }
+        CoordOp::InvScale { src, inv_factor } => {
+            let p = coords[*src as usize];
+            let mut out = [[0.0f32; 8]; 3];
+            let s = *inv_factor;
+            for i in 0..8 {
+                out[0][i] = p[0][i] * s;
+                out[1][i] = p[1][i] * s;
+                out[2][i] = p[2][i] * s;
+            }
+            out
+        }
+        CoordOp::InvScaleNonUniform { src, inv_factors } => {
+            let p = coords[*src as usize];
+            let mut out = [[0.0f32; 8]; 3];
+            let [sx, sy, sz] = *inv_factors;
+            for i in 0..8 {
+                out[0][i] = p[0][i] * sx;
+                out[1][i] = p[1][i] * sy;
+                out[2][i] = p[2][i] * sz;
+            }
+            out
+        }
+        CoordOp::Mirror { src, axis } => {
+            let mut p = coords[*src as usize];
+            match axis {
+                Axis::X => {
+                    for i in 0..8 {
+                        p[0][i] = p[0][i].abs();
+                    }
+                }
+                Axis::Y => {
+                    for i in 0..8 {
+                        p[1][i] = p[1][i].abs();
+                    }
+                }
+                Axis::Z => {
+                    for i in 0..8 {
+                        p[2][i] = p[2][i].abs();
+                    }
+                }
+            }
+            p
+        }
+        CoordOp::MirrorPlane {
+            src,
+            normal,
+            offset,
+        } => {
+            let p = coords[*src as usize];
+            let mut out = [[0.0f32; 8]; 3];
+            let [nx, ny, nz] = *normal;
+            let off = *offset;
+            for i in 0..8 {
+                let d = (p[0][i] * nx + p[1][i] * ny + p[2][i] * nz + off).min(0.0);
+                out[0][i] = p[0][i] - 2.0 * d * nx;
+                out[1][i] = p[1][i] - 2.0 * d * ny;
+                out[2][i] = p[2][i] - 2.0 * d * nz;
+            }
+            out
+        }
+        CoordOp::Elongate { src, half_lengths } => {
+            let p = coords[*src as usize];
+            let mut out = [[0.0f32; 8]; 3];
+            let [hx, hy, hz] = *half_lengths;
+            for i in 0..8 {
+                out[0][i] = (p[0][i].abs() - hx).max(0.0);
+                out[1][i] = (p[1][i].abs() - hy).max(0.0);
+                out[2][i] = (p[2][i].abs() - hz).max(0.0);
+            }
+            out
+        }
+        CoordOp::ProjectXZ { src } => {
+            let p = coords[*src as usize];
+            [p[0], [0.0; 8], p[2]]
+        }
+        CoordOp::Warp {
+            src,
+            wx,
+            wy,
+            wz,
+            amplitude,
+        } => {
+            let p = coords[*src as usize];
+            let vwx = vals[*wx as usize];
+            let vwy = vals[*wy as usize];
+            let vwz = vals[*wz as usize];
+            let amp = *amplitude;
+            let mut out = [[0.0f32; 8]; 3];
+            for i in 0..8 {
+                out[0][i] = p[0][i] + vwx[i] * amp;
+                out[1][i] = p[1][i] + vwy[i] * amp;
+                out[2][i] = p[2][i] + vwz[i] * amp;
+            }
+            out
+        }
+        CoordOp::Repeat {
+            src,
+            spacing,
+            count,
+        } => {
+            let p = coords[*src as usize];
+            let mut out = [[0.0f32; 8]; 3];
+            let map = |v: f32, s: f32, n: Option<u32>| -> f32 {
+                if s <= 0.0 {
+                    return v;
+                }
+                let cell = (v / s).round();
+                let cell = match n {
+                    Some(n) => cell.clamp(-(n as f32), n as f32),
+                    None => cell,
+                };
+                v - s * cell
+            };
+            for i in 0..len {
+                out[0][i] = map(p[0][i], spacing[0], count.map(|c| c[0]));
+                out[1][i] = map(p[1][i], spacing[1], count.map(|c| c[1]));
+                out[2][i] = map(p[2][i], spacing[2], count.map(|c| c[2]));
+            }
+            for i in len..8 {
+                out[0][i] = out[0][len - 1];
+                out[1][i] = out[1][len - 1];
+                out[2][i] = out[2][len - 1];
+            }
+            out
+        }
+        CoordOp::RepeatPolar { src, sector } => {
+            let p = coords[*src as usize];
+            let mut out = [[0.0f32; 8]; 3];
+            for i in 0..len {
+                let r = len2(p[0][i], p[2][i]);
+                let a = p[2][i].atan2(p[0][i]);
+                let a = (a + 0.5 * sector).rem_euclid(*sector) - 0.5 * sector;
+                let (s, c) = a.sin_cos();
+                out[0][i] = r * c;
+                out[1][i] = p[1][i];
+                out[2][i] = r * s;
+            }
+            for i in len..8 {
+                out[0][i] = out[0][len - 1];
+                out[1][i] = out[1][len - 1];
+                out[2][i] = out[2][len - 1];
+            }
+            out
+        }
+        CoordOp::Twist { src, amount } => {
+            let p = coords[*src as usize];
+            let mut out = [[0.0f32; 8]; 3];
+            for i in 0..len {
+                let (s, c) = (amount * p[1][i]).sin_cos();
+                out[0][i] = c * p[0][i] - s * p[2][i];
+                out[1][i] = p[1][i];
+                out[2][i] = s * p[0][i] + c * p[2][i];
+            }
+            for i in len..8 {
+                out[0][i] = out[0][len - 1];
+                out[1][i] = out[1][len - 1];
+                out[2][i] = out[2][len - 1];
+            }
+            out
+        }
+        CoordOp::Bend { src, amount } => {
+            let p = coords[*src as usize];
+            let mut out = [[0.0f32; 8]; 3];
+            for i in 0..len {
+                let (s, c) = (amount * p[0][i]).sin_cos();
+                out[0][i] = c * p[0][i] - s * p[1][i];
+                out[1][i] = s * p[0][i] + c * p[1][i];
+                out[2][i] = p[2][i];
+            }
+            for i in len..8 {
+                out[0][i] = out[0][len - 1];
+                out[1][i] = out[1][len - 1];
+                out[2][i] = out[2][len - 1];
+            }
+            out
+        }
+    }
+}
+
+#[inline]
+fn eval_op_f32_x8(
+    op: &EvalOp,
+    p: [[f32; 8]; 3],
+    vals: &[[f32; 8]],
+    len: usize,
+) -> [f32; 8] {
+    let mut out = [0.0f32; 8];
+    match op {
+        EvalOp::Const(v) => return [*v; 8],
+        EvalOp::CoordAxis(Axis::X) => return p[0],
+        EvalOp::CoordAxis(Axis::Y) => return p[1],
+        EvalOp::CoordAxis(Axis::Z) => return p[2],
+        EvalOp::Sphere { radius } => {
+            let r = *radius;
+            for i in 0..8 {
+                out[i] = (p[0][i] * p[0][i] + p[1][i] * p[1][i] + p[2][i] * p[2][i]).sqrt() - r;
+            }
+        }
+        EvalOp::Box {
+            half_extents: b,
+            rounding: r,
+        } => {
+            let bx = b[0] - r;
+            let by = b[1] - r;
+            let bz = b[2] - r;
+            let r = *r;
+            for i in 0..8 {
+                let qx = p[0][i].abs() - bx;
+                let qy = p[1][i].abs() - by;
+                let qz = p[2][i].abs() - bz;
+                let mx = qx.max(0.0);
+                let my = qy.max(0.0);
+                let mz = qz.max(0.0);
+                out[i] = (mx * mx + my * my + mz * mz).sqrt() + qx.max(qy.max(qz)).min(0.0) - r;
+            }
+        }
+        EvalOp::Ellipsoid { radii: r } => {
+            let [rx, ry, rz] = *r;
+            let rx2 = rx * rx;
+            let ry2 = ry * ry;
+            let rz2 = rz * rz;
+            let neg_min = -rx.min(ry).min(rz);
+            for i in 0..8 {
+                let x = p[0][i];
+                let y = p[1][i];
+                let z = p[2][i];
+                let k0 = len3(x / rx, y / ry, z / rz);
+                let k1 = len3(x / rx2, y / ry2, z / rz2);
+                out[i] = if k1 > 0.0 {
+                    k0 * (k0 - 1.0) / k1
+                } else {
+                    neg_min
+                };
+            }
+        }
+        EvalOp::Torus {
+            major_radius,
+            minor_radius,
+        } => {
+            let maj = *major_radius;
+            let min_r = *minor_radius;
+            for i in 0..8 {
+                let qx = len2(p[0][i], p[2][i]) - maj;
+                out[i] = len2(qx, p[1][i]) - min_r;
+            }
+        }
+        EvalOp::CappedCylinder {
+            radius,
+            half_height,
+        } => {
+            let r = *radius;
+            let h = *half_height;
+            for i in 0..8 {
+                let dx = len2(p[0][i], p[2][i]) - r;
+                let dy = p[1][i].abs() - h;
+                out[i] = dx.max(dy).min(0.0) + len2(dx.max(0.0), dy.max(0.0));
+            }
+        }
+        EvalOp::InfiniteCylinder { radius } => {
+            let r = *radius;
+            for i in 0..8 {
+                out[i] = len2(p[0][i], p[2][i]) - r;
+            }
+        }
+        EvalOp::Plane { normal, offset } => {
+            let [nx, ny, nz] = *normal;
+            let off = *offset;
+            for i in 0..8 {
+                out[i] = p[0][i] * nx + p[1][i] * ny + p[2][i] * nz + off;
+            }
+        }
+        EvalOp::Heightmap { base_y, height_reg } => {
+            let h = vals[*height_reg as usize];
+            let by = *base_y;
+            for i in 0..8 {
+                out[i] = p[1][i] - (by + h[i]);
+            }
+        }
+        EvalOp::Noise2 {
+            basis,
+            frequency,
+            seed,
+        } => {
+            let f = *frequency;
+            let mut sx = [0.0f32; 8];
+            let mut sz = [0.0f32; 8];
+            for i in 0..len {
+                sx[i] = p[0][i] * f;
+                sz[i] = p[2][i] * f;
+            }
+            let same_z =
+                len <= 1 || sz[1..len].iter().all(|&v| v.to_bits() == sz[0].to_bits());
+            match basis {
+                NoiseBasis::Value => value_noise2_x8(&sx, &sz, len, *seed, same_z, &mut out),
+                NoiseBasis::Perlin => perlin2_x8(&sx, &sz, len, *seed, same_z, &mut out),
+            }
+        }
+        EvalOp::Noise3 {
+            basis,
+            frequency,
+            seed,
+        } => {
+            let f = *frequency;
+            let mut sx = [0.0f32; 8];
+            let mut sy = [0.0f32; 8];
+            let mut sz = [0.0f32; 8];
+            for i in 0..len {
+                sx[i] = p[0][i] * f;
+                sy[i] = p[1][i] * f;
+                sz[i] = p[2][i] * f;
+            }
+            let same_yz = len <= 1
+                || (sy[1..len].iter().all(|&v| v.to_bits() == sy[0].to_bits())
+                    && sz[1..len].iter().all(|&v| v.to_bits() == sz[0].to_bits()));
+            match basis {
+                NoiseBasis::Value => value_noise3_x8(&sx, &sy, &sz, len, *seed, same_yz, &mut out),
+                NoiseBasis::Perlin => perlin3_x8(&sx, &sy, &sz, len, *seed, same_yz, &mut out),
+            }
+        }
+        EvalOp::Fbm2 {
+            basis,
+            frequency,
+            seed,
+            octaves,
+            lacunarity,
+            gain,
+            ridged,
+        } => {
+            fbm2_params_x8(
+                &p[0],
+                &p[2],
+                len,
+                *seed,
+                *frequency,
+                *octaves,
+                *lacunarity,
+                *gain,
+                *basis == NoiseBasis::Perlin,
+                *ridged,
+                &mut out,
+            );
+        }
+        EvalOp::Fbm3 {
+            basis,
+            frequency,
+            seed,
+            octaves,
+            lacunarity,
+            gain,
+            ridged,
+        } => {
+            fbm3_params_x8(
+                &p[0],
+                &p[1],
+                &p[2],
+                len,
+                *seed,
+                *frequency,
+                *octaves,
+                *lacunarity,
+                *gain,
+                *basis == NoiseBasis::Perlin,
+                *ridged,
+                &mut out,
+            );
+        }
+        EvalOp::Unary { op, child } => {
+            let c = vals[*child as usize];
+            for i in 0..8 {
+                out[i] = eval_unary_f32(*op, c[i]);
+            }
+        }
+        EvalOp::Binary { op, a, b } => {
+            let va = vals[*a as usize];
+            let vb = vals[*b as usize];
+            for i in 0..8 {
+                out[i] = eval_binary_f32(*op, va[i], vb[i]);
+            }
+        }
+        EvalOp::Clamp { child, lo, hi } => {
+            let c = vals[*child as usize];
+            let (lo, hi) = (*lo, *hi);
+            for i in 0..8 {
+                out[i] = c[i].clamp(lo, hi);
+            }
+        }
+        EvalOp::Smoothstep {
+            child,
+            edge0,
+            edge1,
+        } => {
+            let c = vals[*child as usize];
+            let (e0, e1) = (*edge0, *edge1);
+            for i in 0..8 {
+                let t = ((c[i] - e0) / (e1 - e0)).clamp(0.0, 1.0);
+                out[i] = t * t * (3.0 - 2.0 * t);
+            }
+        }
+        EvalOp::Step { child, edge } => {
+            let c = vals[*child as usize];
+            let e = *edge;
+            for i in 0..8 {
+                out[i] = if c[i] < e { 0.0 } else { 1.0 };
+            }
+        }
+        EvalOp::Remap {
+            child,
+            in_lo,
+            in_hi,
+            out_lo,
+            out_hi,
+            clamp,
+        } => {
+            let c = vals[*child as usize];
+            for i in 0..8 {
+                let mut t = (c[i] - in_lo) / (in_hi - in_lo);
+                if *clamp {
+                    t = t.clamp(0.0, 1.0);
+                }
+                out[i] = out_lo + (out_hi - out_lo) * t;
+            }
+        }
+        EvalOp::Lerp { a, b, t } => {
+            let va = vals[*a as usize];
+            let vb = vals[*b as usize];
+            let vt = vals[*t as usize];
+            for i in 0..8 {
+                out[i] = va[i] + (vb[i] - va[i]) * vt[i];
+            }
+        }
+        EvalOp::Select {
+            cond,
+            then_r,
+            else_r,
+        } => {
+            let vc = vals[*cond as usize];
+            let vt = vals[*then_r as usize];
+            let ve = vals[*else_r as usize];
+            for i in 0..8 {
+                out[i] = if vc[i] > 0.0 { vt[i] } else { ve[i] };
+            }
+        }
+        EvalOp::Union { children } => {
+            out = [f32::INFINITY; 8];
+            for &r in children {
+                let v = vals[r as usize];
+                for i in 0..8 {
+                    out[i] = out[i].min(v[i]);
+                }
+            }
+        }
+        EvalOp::Intersect { children } => {
+            out = [f32::NEG_INFINITY; 8];
+            for &r in children {
+                let v = vals[r as usize];
+                for i in 0..8 {
+                    out[i] = out[i].max(v[i]);
+                }
+            }
+        }
+        EvalOp::Subtract { a, b } => {
+            let va = vals[*a as usize];
+            let vb = vals[*b as usize];
+            for i in 0..8 {
+                out[i] = va[i].max(-vb[i]);
+            }
+        }
+        EvalOp::Xor { a, b } => {
+            let va = vals[*a as usize];
+            let vb = vals[*b as usize];
+            for i in 0..8 {
+                out[i] = va[i].min(vb[i]).max(-va[i].max(vb[i]));
+            }
+        }
+        EvalOp::SmoothUnion { a, b, k } => {
+            let va = vals[*a as usize];
+            let vb = vals[*b as usize];
+            let k = *k;
+            if k <= 0.0 {
+                for i in 0..8 {
+                    out[i] = if va[i] <= vb[i] { va[i] } else { vb[i] };
+                }
+            } else {
+                for i in 0..8 {
+                    let h = (0.5 + 0.5 * (vb[i] - va[i]) / k).clamp(0.0, 1.0);
+                    out[i] = vb[i] + (va[i] - vb[i]) * h - k * h * (1.0 - h);
+                }
+            }
+        }
+        EvalOp::SmoothSubtract { a, b, k } => {
+            let va = vals[*a as usize];
+            let vb = vals[*b as usize];
+            let k = *k;
+            for i in 0..8 {
+                out[i] = -smin_with_h(-va[i], vb[i], k).0;
+            }
+        }
+        EvalOp::SmoothIntersect { a, b, k } => {
+            let va = vals[*a as usize];
+            let vb = vals[*b as usize];
+            let k = *k;
+            for i in 0..8 {
+                out[i] = -smin_with_h(-va[i], -vb[i], k).0;
+            }
+        }
+        EvalOp::ChamferUnion { a, b, r } => {
+            let va = vals[*a as usize];
+            let vb = vals[*b as usize];
+            let r = *r;
+            for i in 0..8 {
+                out[i] = chamfer_min(va[i], vb[i], r);
+            }
+        }
+        EvalOp::ChamferSubtract { a, b, r } => {
+            let va = vals[*a as usize];
+            let vb = vals[*b as usize];
+            let r = *r;
+            for i in 0..8 {
+                out[i] = -chamfer_min(-va[i], vb[i], r);
+            }
+        }
+        EvalOp::ChamferIntersect { a, b, r } => {
+            let va = vals[*a as usize];
+            let vb = vals[*b as usize];
+            let r = *r;
+            for i in 0..8 {
+                out[i] = -chamfer_min(-va[i], -vb[i], r);
+            }
+        }
+        EvalOp::StepsUnion { a, b, r, steps } => {
+            let va = vals[*a as usize];
+            let vb = vals[*b as usize];
+            for i in 0..len {
+                out[i] = steps_min(va[i], vb[i], *r, *steps);
+            }
+        }
+        EvalOp::Round { child, radius } => {
+            let c = vals[*child as usize];
+            let r = *radius;
+            for i in 0..8 {
+                out[i] = c[i] - r;
+            }
+        }
+        EvalOp::Shell { child, thickness } => {
+            let c = vals[*child as usize];
+            let t = *thickness;
+            for i in 0..8 {
+                out[i] = c[i].abs() - t;
+            }
+        }
+        EvalOp::ElongateFinish {
+            child,
+            half_lengths: h,
+        } => {
+            let c = vals[*child as usize];
+            let [hx, hy, hz] = *h;
+            for i in 0..8 {
+                let qx = p[0][i].abs() - hx;
+                let qy = p[1][i].abs() - hy;
+                let qz = p[2][i].abs() - hz;
+                out[i] = c[i] + qx.max(qy.max(qz)).min(0.0);
+            }
+        }
+        EvalOp::ScaleDist { child, factor } => {
+            let c = vals[*child as usize];
+            let f = *factor;
+            for i in 0..8 {
+                out[i] = c[i] * f;
+            }
+        }
+        EvalOp::Displace {
+            child,
+            offset,
+            amplitude,
+            ..
+        } => {
+            let vc = vals[*child as usize];
+            let vo = vals[*offset as usize];
+            let amp = *amplitude;
+            for i in 0..8 {
+                out[i] = vc[i] + vo[i] * amp;
+            }
+        }
+        EvalOp::Tag { child, .. } => return vals[*child as usize],
+        EvalOp::RepeatPoints { child, offsets } => {
+            for i in 0..len {
+                out[i] = offsets
+                    .iter()
+                    .map(|o| child.eval(p[0][i] - o[0], p[1][i] - o[1], p[2][i] - o[2]))
+                    .fold(f32::INFINITY, f32::min);
+            }
+        }
+        EvalOp::Expr { program, inputs } => {
+            for i in 0..len {
+                out[i] = program.eval_f32(p[0][i], p[1][i], p[2][i], &|idx, qx, qy, qz| {
+                    inputs[idx].eval(qx, qy, qz)
+                });
+            }
+        }
+        EvalOp::Grid(grid) => {
+            for i in 0..len {
+                out[i] = grid.eval_f32(p[0][i], p[1][i], p[2][i]);
+            }
+        }
+        // Remaining specialized leaf primitives fall back cleanly per active lane.
+        _ => {
+            for i in 0..len {
+                out[i] = eval_primitive_or_leaf_f32(op, [p[0][i], p[1][i], p[2][i]])
+                    .expect("leaf primitive");
+            }
+        }
+    }
+    out
 }
 
 // ── Tagged Multi-Material Evaluation ─────────────────────────────────────────

@@ -1370,24 +1370,108 @@ impl CompiledMaterial {
         matches!(self, Self::Skip)
     }
 
-    /// True if evaluating this material on a fixed `y` row produces a single
-    /// constant block independent of `(x, z)` and all geometry channels.
-    /// (E.g. non-dithered `ChannelGradient(WorldY)` or `ChannelRamp(WorldY)`.)
-    pub fn is_y_only_uniform(&self) -> bool {
+    /// If this material depends only on `y` (plus optional 4×4 Bayer dithering
+    /// in `(x & 3, z & 3)`), precompute the exact fill pattern for slice `y`.
+    #[inline]
+    pub fn y_slice_fill(&self, y: i32, y_cache: &mut YGradientCache) -> Option<YSliceFill> {
         match self {
-            Self::Solid(_) | Self::Skip => true,
+            Self::Solid(id) => Some(YSliceFill::Uniform(*id)),
+            Self::Skip => Some(YSliceFill::Uniform(NO_BLOCK)),
             Self::ChannelGradient {
                 channel: CompiledChannel::WorldY,
+                stops,
+                lo,
+                hi,
                 palette,
-                ..
-            } => !palette.is_dithered(),
+                palette_ids,
+                space,
+                y_cache_slot,
+            } => {
+                let pair = if let Some(slot) = *y_cache_slot {
+                    y_cache.get_or_compute(slot, y, || {
+                        let v = y as f32 + 0.5;
+                        let t = ((v - lo) / (hi - lo)).clamp(0.0, 1.0) as f64;
+                        let color = sample_stops(stops, t, *space);
+                        palette.find_dither_pair(&color)
+                    })
+                } else {
+                    let v = y as f32 + 0.5;
+                    let t = ((v - lo) / (hi - lo)).clamp(0.0, 1.0) as f64;
+                    let color = sample_stops(stops, t, *space);
+                    palette.find_dither_pair(&color)
+                };
+                match pair {
+                    None => Some(YSliceFill::Uniform(NO_BLOCK)),
+                    Some((ai, bi, _)) if ai == bi => Some(YSliceFill::Uniform(palette_ids[ai])),
+                    Some((ai, bi, f)) => {
+                        let id_a = palette_ids[ai];
+                        let id_b = palette_ids[bi];
+                        Some(build_bayer_y_tile(y, f, id_a, id_b))
+                    }
+                }
+            }
             Self::ChannelRamp {
                 channel: CompiledChannel::WorldY,
+                lo,
+                hi,
+                block_ids,
                 dither,
-                ..
-            } => !*dither,
-            _ => false,
+            } => {
+                if block_ids.len() == 1 {
+                    return Some(YSliceFill::Uniform(block_ids[0]));
+                }
+                let v = y as f32 + 0.5;
+                let t = ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
+                let pos = t * (block_ids.len() - 1) as f32;
+                if !*dither {
+                    return Some(YSliceFill::Uniform(block_ids[pos.round() as usize]));
+                }
+                let lo_idx = pos.floor() as usize;
+                let hi_idx = (lo_idx + 1).min(block_ids.len() - 1);
+                let frac = pos - pos.floor();
+                if lo_idx == hi_idx || frac <= 0.0 {
+                    return Some(YSliceFill::Uniform(block_ids[lo_idx]));
+                }
+                Some(build_bayer_y_tile(
+                    y,
+                    frac,
+                    block_ids[lo_idx],
+                    block_ids[hi_idx],
+                ))
+            }
+            _ => None,
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum YSliceFill {
+    Uniform(u32),
+    /// Indexed as `tile[(z & 3) as usize][(x & 3) as usize]`.
+    Bayer4x4([[u32; 4]; 4]),
+}
+
+#[inline]
+fn build_bayer_y_tile(y: i32, frac: f32, lo_id: u32, hi_id: u32) -> YSliceFill {
+    let mut tile = [[lo_id; 4]; 4];
+    let mut all_same = true;
+    for zm in 0..4 {
+        for xm in 0..4 {
+            let pick = if frac > bayer4(xm as i32, y, zm as i32) {
+                hi_id
+            } else {
+                lo_id
+            };
+            tile[zm][xm] = pick;
+            if pick != tile[0][0] {
+                all_same = false;
+            }
+        }
+    }
+    if all_same {
+        YSliceFill::Uniform(tile[0][0])
+    } else {
+        YSliceFill::Bayer4x4(tile)
     }
 }
 

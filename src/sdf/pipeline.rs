@@ -20,7 +20,7 @@ use super::interval::Interval3;
 use super::material::{
     eval_compiled_condition, eval_compiled_material, BlockTable, ChannelRegistry, CompiledMaterial,
     CompiledScatterRule, FluidLayer, LazyVoxelContext, Material, ScatterRule, YGradientCache,
-    NO_BLOCK,
+    YSliceFill, NO_BLOCK,
 };
 use super::noise::hash01_3;
 use crate::bounding_box::BoundingBox;
@@ -1285,41 +1285,46 @@ impl CompiledPipeline {
         let static_len = self.block_table.blocks.len() as u32;
         let run_scatter = !self.compiled_scatter.is_empty() && !known_interior_exposed;
 
-        // Ultra-fast path for Y-only uniform materials (e.g. non-dithered WorldY gradient/ramp).
-        if !run_scatter && col_depth.is_none() && self.compiled_material.is_y_only_uniform() {
-            let rx0 = (bx0 - chunk_x0) as usize;
-            let rx1 = (bx1 - chunk_x0) as usize;
-            for y in by0..=by1 {
-                let mut ctx = LazyVoxelContext::new(
-                    bx0,
-                    y,
-                    bz0,
-                    0.0,
-                    0,
-                    0,
-                    0,
-                    0.0,
-                    &[],
-                    &self.geometry_compiled,
-                    true,
-                );
-                let id = eval_compiled_material(
-                    &self.compiled_material,
-                    &mut ctx,
-                    y_cache,
-                    static_len,
-                    dynamic_blocks,
-                );
-                if id != NO_BLOCK {
+        // Ultra-fast path for Y-only materials (both uniform and 4×4 Bayer dithered
+        // WorldY gradients/ramps).
+        if !run_scatter && col_depth.is_none() {
+            if self.compiled_material.y_slice_fill(by0, y_cache).is_some() {
+                let rx0 = (bx0 - chunk_x0) as usize;
+                let rx1 = (bx1 - chunk_x0) as usize;
+                for y in by0..=by1 {
                     let ly = (y - chunk_y0) as usize;
-                    for z in bz0..=bz1 {
-                        let lz = (z - chunk_z0) as usize;
-                        let base = (ly << 8) | (lz << 4);
-                        cells[base + rx0..=base + rx1].fill(id);
+                    match self
+                        .compiled_material
+                        .y_slice_fill(y, y_cache)
+                        .expect("y_slice_fill checked above")
+                    {
+                        YSliceFill::Uniform(id) => {
+                            if id != NO_BLOCK {
+                                for z in bz0..=bz1 {
+                                    let lz = (z - chunk_z0) as usize;
+                                    let base = (ly << 8) | (lz << 4);
+                                    cells[base + rx0..=base + rx1].fill(id);
+                                }
+                            }
+                        }
+                        YSliceFill::Bayer4x4(tile) => {
+                            for z in bz0..=bz1 {
+                                let lz = (z - chunk_z0) as usize;
+                                let row4 = tile[(z & 3) as usize];
+                                let base = (ly << 8) | (lz << 4);
+                                for rx in rx0..=rx1 {
+                                    let wx = chunk_x0 + rx as i32;
+                                    let id = row4[(wx & 3) as usize];
+                                    if id != NO_BLOCK {
+                                        cells[base | rx] = id;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
+                return;
             }
-            return;
         }
 
         let y_iter_desc = col_depth.is_some();
