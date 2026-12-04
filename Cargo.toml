@@ -317,6 +317,10 @@ name = "voxelize_bench"
 harness = false
 required-features = ["voxelize"]
 
+[[bench]]
+name = "sdf_bench"
+harness = false
+
 [[example]]
 name = "wol_extract"
 required-features = ["world-segment"]
