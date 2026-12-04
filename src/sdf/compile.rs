@@ -2337,12 +2337,19 @@ fn eval_op_interval(op: &EvalOp, p: Interval3, vals: &[Interval]) -> Interval {
             Interval::new(lo, f32::INFINITY)
         }
         EvalOp::Ellipsoid { radii: r } => {
-            // Distance to enclosing sphere of max radius is a lower bound for lo!
-            let r_max = r[0].max(r[1]).max(r[2]);
-            let lo = p.length().lo - r_max;
+            // For IQ's ellipsoid approximation d = (k0 / k1) * (k0 - 1),
+            // since r_min <= r_i <= r_max we have r_min <= k0 / k1 <= r_max
+            // everywhere (and at p = 0, d = -r_min), so d always lies between
+            // r_min * (k0 - 1) and r_max * (k0 - 1).
             let r_min = r[0].min(r[1]).min(r[2]);
-            let hi = p.length().hi - r_min;
-            Interval::new(lo, hi)
+            let r_max = r[0].max(r[1]).max(r[2]);
+            let k0 = Interval::len3(
+                p.x.scale(1.0 / r[0]),
+                p.y.scale(1.0 / r[1]),
+                p.z.scale(1.0 / r[2]),
+            );
+            let km1 = k0.sub(Interval::point(1.0));
+            km1.scale(r_min).union_bounds(km1.scale(r_max))
         }
         EvalOp::Heightmap { base_y, height_reg } => {
             p.y.sub(Interval::point(*base_y).add(vals[*height_reg as usize]))
@@ -2638,7 +2645,8 @@ fn aabb_lower_bound_interval(p: Interval3, min: [f32; 3], max: [f32; 3]) -> Inte
     let dx = (min[0] - p.x.hi).max(p.x.lo - max[0]).max(0.0);
     let dy = (min[1] - p.y.hi).max(p.y.lo - max[1]).max(0.0);
     let dz = (min[2] - p.z.hi).max(p.z.lo - max[2]).max(0.0);
-    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+    let dist_sq = dx * dx + dy * dy + dz * dz;
+    let dist = Interval::new(dist_sq, dist_sq).sqrt().lo;
     if dist > 0.0 {
         Interval::new(dist, f32::INFINITY)
     } else {

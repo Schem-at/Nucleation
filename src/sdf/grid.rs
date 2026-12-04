@@ -321,6 +321,22 @@ impl VoxelDistanceGrid {
         if cells > 4096 {
             return Interval::new(self.min_val, f32::INFINITY);
         }
+        let inner_min_x = self.origin[0] + 0.5 * self.voxel_size;
+        let inner_min_y = self.origin[1] + 0.5 * self.voxel_size;
+        let inner_min_z = self.origin[2] + 0.5 * self.voxel_size;
+        let inner_max_x = self.origin[0] + (nx as f32 - 0.5) * self.voxel_size;
+        let inner_max_y = self.origin[1] + (ny as f32 - 0.5) * self.voxel_size;
+        let inner_max_z = self.origin[2] + (nz as f32 - 0.5) * self.voxel_size;
+        let strictly_inside_centers = b.x.is_finite()
+            && b.y.is_finite()
+            && b.z.is_finite()
+            && b.x.lo >= inner_min_x
+            && b.x.hi <= inner_max_x
+            && b.y.lo >= inner_min_y
+            && b.y.hi <= inner_max_y
+            && b.z.lo >= inner_min_z
+            && b.z.hi <= inner_max_z;
+
         let mut lo = f32::INFINITY;
         let mut hi = f32::NEG_INFINITY;
         for y in iy0..=iy1 {
@@ -333,7 +349,11 @@ impl VoxelDistanceGrid {
                 }
             }
         }
-        Interval::new(lo, hi.max(0.0) + self.voxel_size)
+        if strictly_inside_centers {
+            Interval::new(lo, hi).expand(1e-5)
+        } else {
+            Interval::new(lo, f32::INFINITY)
+        }
     }
 }
 

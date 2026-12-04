@@ -506,3 +506,523 @@ fn mesh_sdf_grid_honours_custom_limits() {
     );
     assert!(Field::from_obj_str_with_limits(&obj, 10, 2, SdfLimits::new(100_000)).is_ok());
 }
+
+/// Brute-force, unpruned, single-point reference implementation of `VoxelPipeline`
+/// used to assert bit-for-bit identical output (every block position, block state,
+/// total block count, and dimensions) against the optimized pipeline.
+fn naive_reference_apply(
+    pipeline: &VoxelPipeline,
+    schematic: &mut crate::UniversalSchematic,
+    bounds: SampleBounds,
+) {
+    use super::material::{eval_condition, eval_material, ChannelRegistry};
+    use super::noise::hash01_3;
+
+    let mut reg = ChannelRegistry::default();
+    reg.scan_material(&pipeline.material);
+    for rule in &pipeline.scatter {
+        reg.scan_condition(&rule.condition);
+        reg.needs_exposed = true;
+    }
+    let mut fluid_root_indices = Vec::with_capacity(pipeline.fluids.len());
+    for fluid in &pipeline.fluids {
+        let aux_idx = reg.register_field(&fluid.field);
+        fluid_root_indices.push(1 + aux_idx);
+    }
+
+    let mut all_roots = Vec::with_capacity(1 + reg.aux_fields.len());
+    all_roots.push(pipeline.geometry.clone());
+    all_roots.extend(reg.aux_fields.iter().cloned());
+
+    let graph = CompiledGraph::compile(&all_roots);
+    if graph.has_tags() {
+        reg.needs_tags = true;
+    }
+    let geom = CompiledField::compile(&pipeline.geometry);
+
+    let (x0, y0, z0) = (bounds.min[0], bounds.min[1], bounds.min[2]);
+    let (x1, y1, z1) = (bounds.max[0], bounds.max[1], bounds.max[2]);
+    schematic.ensure_bounds((x0, y0, z0), (x1, y1, z1));
+
+    let height = (y1 - y0 + 1) as usize;
+    let aux_len = reg.aux_fields.len();
+    let mut all_vals = vec![0.0f32; 1 + aux_len];
+    let mut aux_vals = vec![0.0f32; aux_len];
+    let mut primary_blocks: Vec<(i32, i32, i32, BlockState)> = Vec::new();
+    let mut scatter_blocks: Vec<(i32, i32, i32, BlockState)> = Vec::new();
+
+    for x in x0..=x1 {
+        let fx = x as f32 + 0.5;
+        for z in z0..=z1 {
+            let fz = z as f32 + 0.5;
+
+            let mut col_depth = vec![0i32; height];
+            if reg.needs_depth {
+                let mut depth = 0i32;
+                for y in (y0..=y1).rev() {
+                    if geom.eval(fx, y as f32 + 0.5, fz) <= 0.0 {
+                        col_depth[(y - y0) as usize] = depth;
+                        depth += 1;
+                    } else {
+                        col_depth[(y - y0) as usize] = 0;
+                        depth = 0;
+                    }
+                }
+            }
+
+            for y in y0..=y1 {
+                let fy = y as f32 + 0.5;
+                let (sample, aux_slice): (TaggedSample, &[f32]) = if reg.needs_tags {
+                    let s = graph.eval_primary_tagged_and_aux(fx, fy, fz, &mut aux_vals);
+                    (s, &aux_vals)
+                } else {
+                    graph.eval_all_f32(fx, fy, fz, &mut all_vals);
+                    (TaggedSample::plain(all_vals[0]), &all_vals[1..])
+                };
+
+                if sample.distance > 0.0 {
+                    for (i, fluid) in pipeline.fluids.iter().enumerate() {
+                        let aux_idx = fluid_root_indices[i] - 1;
+                        if aux_slice[aux_idx] <= 0.0 {
+                            primary_blocks.push((x, y, z, fluid.block.clone()));
+                            break;
+                        }
+                    }
+                    continue;
+                }
+
+                let normal = if reg.needs_normal {
+                    geom.normal(fx, fy, fz, 0.5).unwrap_or([0.0, 1.0, 0.0])
+                } else {
+                    [0.0, 1.0, 0.0]
+                };
+                let curvature = if reg.needs_curvature {
+                    geom.curvature(fx, fy, fz, 1.0)
+                } else {
+                    0.0
+                };
+                let exposed_faces = if reg.needs_exposed {
+                    let mut mask = 0u8;
+                    if geom.eval(fx, fy + 1.0, fz) > 0.0 {
+                        mask |= face_mask::TOP;
+                    }
+                    if geom.eval(fx, fy - 1.0, fz) > 0.0 {
+                        mask |= face_mask::BOTTOM;
+                    }
+                    if geom.eval(fx, fy, fz - 1.0) > 0.0 {
+                        mask |= face_mask::NORTH;
+                    }
+                    if geom.eval(fx, fy, fz + 1.0) > 0.0 {
+                        mask |= face_mask::SOUTH;
+                    }
+                    if geom.eval(fx + 1.0, fy, fz) > 0.0 {
+                        mask |= face_mask::EAST;
+                    }
+                    if geom.eval(fx - 1.0, fy, fz) > 0.0 {
+                        mask |= face_mask::WEST;
+                    }
+                    mask
+                } else {
+                    0
+                };
+                let depth_below_surface = if reg.needs_depth {
+                    col_depth[(y - y0) as usize]
+                } else {
+                    0
+                };
+
+                let ctx = VoxelContext {
+                    x,
+                    y,
+                    z,
+                    distance: sample.distance,
+                    normal,
+                    curvature,
+                    depth_below_surface,
+                    exposed_faces,
+                    material_id: sample.material_id,
+                    blend_material_id: sample.blend_material_id,
+                    blend_weight: sample.blend_weight,
+                    aux_fields: aux_slice,
+                };
+
+                let placed = eval_material(&pipeline.material, &ctx, &reg);
+                if let Some(ref block) = placed {
+                    primary_blocks.push((x, y, z, block.clone()));
+                }
+
+                if !pipeline.scatter.is_empty() && exposed_faces != 0 {
+                    for rule in &pipeline.scatter {
+                        if (exposed_faces & rule.face.mask()) == 0 || rule.density <= 0.0 {
+                            continue;
+                        }
+                        if let Some(ref on) = rule.on_block {
+                            match &placed {
+                                Some(b) if b.get_name().starts_with(on.as_str()) => {}
+                                _ => continue,
+                            }
+                        }
+                        if !eval_condition(&rule.condition, &ctx, &reg) {
+                            continue;
+                        }
+                        if hash01_3(x, y, z, rule.seed) < rule.density {
+                            let block = rule.pick_block(x, y, z).clone();
+                            let dir = rule.face.offset();
+                            let h = rule.pick_height(x, y, z);
+                            for step in 1..=h as i32 {
+                                let Some(sx) = x.checked_add(dir[0] * step) else {
+                                    break;
+                                };
+                                let Some(sy) = y.checked_add(dir[1] * step) else {
+                                    break;
+                                };
+                                let Some(sz) = z.checked_add(dir[2] * step) else {
+                                    break;
+                                };
+                                if step > 1
+                                    && geom.eval(
+                                        sx as f32 + 0.5,
+                                        sy as f32 + 0.5,
+                                        sz as f32 + 0.5,
+                                    ) <= 0.0
+                                {
+                                    break;
+                                }
+                                scatter_blocks.push((sx, sy, sz, block.clone()));
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (x, y, z, block) in &primary_blocks {
+        if pipeline.fill_mode.allows(schematic.get_block(*x, *y, *z)) {
+            schematic.set_block(*x, *y, *z, block);
+        }
+    }
+    for (x, y, z, block) in &scatter_blocks {
+        let existing = schematic.get_block(*x, *y, *z);
+        let is_air = existing.is_none_or(|b| {
+            matches!(
+                b.get_name(),
+                "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+            )
+        });
+        if is_air {
+            schematic.set_block(*x, *y, *z, block);
+        }
+    }
+}
+
+fn assert_schematics_identical(
+    label: &str,
+    expected: &crate::UniversalSchematic,
+    actual: &crate::UniversalSchematic,
+    bounds: SampleBounds,
+) {
+    assert_eq!(
+        actual.total_blocks(),
+        expected.total_blocks(),
+        "[{label}] total_blocks mismatch"
+    );
+    assert_eq!(
+        actual.get_dimensions(),
+        expected.get_dimensions(),
+        "[{label}] dimensions mismatch"
+    );
+    assert_eq!(
+        actual.get_content_bounds(),
+        expected.get_content_bounds(),
+        "[{label}] content_bounds mismatch"
+    );
+    // Check every voxel inside bounds (plus 2-voxel margin for scatter).
+    for x in (bounds.min[0] - 2)..=(bounds.max[0] + 2) {
+        for y in (bounds.min[1] - 2)..=(bounds.max[1] + 2) {
+            for z in (bounds.min[2] - 2)..=(bounds.max[2] + 2) {
+                assert_eq!(
+                    actual.get_block(x, y, z),
+                    expected.get_block(x, y, z),
+                    "[{label}] block mismatch at ({x}, {y}, {z})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn optimized_pipeline_matches_naive_reference_across_fields_and_materials() {
+    use crate::building::FillMode;
+
+    // 1. Smooth union of sphere + rotated rounded box, solid material
+    let s = Field::sphere(10.0).unwrap();
+    let bx = Field::box_shape([7.0, 6.0, 8.0], 1.0)
+        .unwrap()
+        .rotate([15.0, 25.0, 0.0])
+        .unwrap()
+        .translate([7.0, 2.0, -1.0])
+        .unwrap();
+    let smooth = s.smooth_union(&bx, 3.0).unwrap();
+    let bounds = auto_bounds(&smooth).unwrap();
+    let pipe = VoxelPipeline::new(smooth.clone(), Material::solid("minecraft:stone"));
+    let mut ref_schem = crate::UniversalSchematic::new("ref".to_string());
+    naive_reference_apply(&pipe, &mut ref_schem, bounds);
+    let opt_schem = pipe.to_schematic(Some(bounds), "opt").unwrap();
+    assert_schematics_identical("smooth_union_solid", &ref_schem, &opt_schem, bounds);
+
+    // 2. Anisotropic ellipsoid + round + subtract (verifies ellipsoid interval soundness)
+    let ell = Field::ellipsoid([3.0, 6.0, 11.0])
+        .unwrap()
+        .round(1.5)
+        .unwrap()
+        .subtract(&Field::sphere(4.5).unwrap().translate([0.0, 2.0, 3.0]).unwrap());
+    let ell_bounds = SampleBounds::new([-12, -12, -16], [12, 12, 16]).unwrap();
+    let ell_pipe = VoxelPipeline::new(ell, Material::solid("minecraft:granite"));
+    let mut ref_ell = crate::UniversalSchematic::new("ref".to_string());
+    naive_reference_apply(&ell_pipe, &mut ref_ell, ell_bounds);
+    let opt_ell = ell_pipe.to_schematic(Some(ell_bounds), "opt").unwrap();
+    assert_schematics_identical("ellipsoid_subtract", &ref_ell, &opt_ell, ell_bounds);
+
+    // 3. Noise-displaced field (Perlin FBM + ridged + Worley) with solid + layered gradient + fluids + scatter
+    let perlin = Field::perlin_fbm3(0.09, 42, 3).unwrap();
+    let noisy = smooth.displace(&perlin, 1.8).unwrap();
+    let noisy_bounds = auto_bounds(&noisy).unwrap();
+
+    let grass = MaterialLayer {
+        condition: Condition::depth_below_surface(Some(0), Some(0))
+            .and(Condition::slope_range(None, Some(0.45))),
+        material: Material::solid("minecraft:grass_block"),
+    };
+    let dirt = MaterialLayer {
+        condition: Condition::depth_below_surface(Some(1), Some(2))
+            .and(Condition::slope_range(None, Some(0.6))),
+        material: Material::solid("minecraft:dirt"),
+    };
+    let curv_layer = MaterialLayer {
+        condition: Condition::curvature_range(Some(0.3), None)
+            .and(Condition::exposed_face(face_mask::ANY, false)),
+        material: Material::solid("minecraft:cobblestone"),
+    };
+    let palette = Arc::new(BlockPalette::new_concrete().dithered());
+    let grad = Material::channel_gradient(
+        Channel::WorldY,
+        vec![
+            GradientStop {
+                position: 0.0,
+                color: ExtendedColorData::from_rgb(40, 50, 70),
+            },
+            GradientStop {
+                position: 1.0,
+                color: ExtendedColorData::from_rgb(230, 220, 200),
+            },
+        ],
+        -12.0,
+        12.0,
+        palette,
+        InterpolationSpace::Oklab,
+    )
+    .unwrap();
+    let layered = Material::layered(vec![grass, dirt, curv_layer], Some(grad));
+    let scatter = ScatterRule::new(
+        ScatterFace::Top,
+        0.35,
+        vec![
+            (BlockState::new("minecraft:poppy"), 1.0),
+            (BlockState::new("minecraft:dandelion"), 1.0),
+        ],
+        77,
+    )
+    .unwrap()
+    .on_block("minecraft:grass_block")
+    .with_height_range(1, 2)
+    .unwrap();
+
+    let noisy_pipe = VoxelPipeline::new(noisy.clone(), layered)
+        .with_fluid(FluidLayer::level(-2.0, "minecraft:water").unwrap())
+        .with_scatter(scatter);
+    let mut ref_noisy = crate::UniversalSchematic::new("ref".to_string());
+    naive_reference_apply(&noisy_pipe, &mut ref_noisy, noisy_bounds);
+    let opt_noisy = noisy_pipe.to_schematic(Some(noisy_bounds), "opt").unwrap();
+    assert_schematics_identical("noisy_layered_fluid_scatter", &ref_noisy, &opt_noisy, noisy_bounds);
+
+    // 4. Multi-material CSG tags with seam blending + dithered channel ramp + weighted
+    let tag_a = Field::sphere(8.0)
+        .unwrap()
+        .translate([-4.0, 0.0, 0.0])
+        .unwrap()
+        .tag(1)
+        .unwrap();
+    let tag_b = Field::box_shape([6.0, 6.0, 6.0], 0.5)
+        .unwrap()
+        .translate([4.0, 0.0, 0.0])
+        .unwrap()
+        .tag(2)
+        .unwrap();
+    let tagged = tag_a.smooth_union(&tag_b, 3.5).unwrap();
+    let tagged_bounds = auto_bounds(&tagged).unwrap();
+    let ramp = Material::channel_ramp(
+        Channel::Distance,
+        -8.0,
+        0.0,
+        vec![
+            BlockState::new("minecraft:deepslate"),
+            BlockState::new("minecraft:stone"),
+            BlockState::new("minecraft:andesite"),
+        ],
+        true,
+    )
+    .unwrap();
+    let weighted = Material::weighted(
+        vec![
+            (BlockState::new("minecraft:copper_block"), 2.0),
+            (BlockState::new("minecraft:oxidized_copper"), 1.0),
+        ],
+        19,
+    )
+    .unwrap();
+    let tag_mat = Material::match_tag(
+        vec![(1, ramp), (2, weighted)],
+        Material::solid("minecraft:dirt"),
+        true,
+        55,
+    );
+    let tag_pipe = VoxelPipeline::new(tagged, tag_mat);
+    let mut ref_tag = crate::UniversalSchematic::new("ref".to_string());
+    naive_reference_apply(&tag_pipe, &mut ref_tag, tagged_bounds);
+    let opt_tag = tag_pipe.to_schematic(Some(tagged_bounds), "opt").unwrap();
+    assert_schematics_identical("tagged_ramp_weighted", &ref_tag, &opt_tag, tagged_bounds);
+
+    // 5. Shaded + Spotlight + Auxiliary Field channel + Skip + FillModes on pre-populated schematic
+    let aux_noise = Field::value_fbm3(0.12, 5, 2).unwrap();
+    let shaded = Material::shaded(
+        [200, 180, 160],
+        [0.4, 0.8, 0.4],
+        0.2,
+        Arc::new(BlockPalette::new_terracotta()),
+    )
+    .unwrap();
+    let aux_layer = MaterialLayer {
+        condition: Condition::field_range(aux_noise, Some(0.15), None),
+        material: shaded,
+    };
+    let skip_layer = MaterialLayer {
+        condition: Condition::y_range(None, Some(-5.0)),
+        material: Material::skip(),
+    };
+    let mat_fill = Material::layered(vec![skip_layer, aux_layer], Some(Material::solid("minecraft:bricks")));
+
+    let prefill_field = Field::box_shape([6.0, 6.0, 6.0], 0.0).unwrap();
+    let base_prefill = VoxelPipeline::new(prefill_field, Material::solid("minecraft:oak_planks"))
+        .to_schematic(Some(SampleBounds::new([-10, -10, -10], [10, 10, 10]).unwrap()), "base")
+        .unwrap();
+
+    for (mode_name, fill_mode) in [
+        ("replace", FillMode::Replace),
+        ("keep_existing", FillMode::KeepExisting),
+        (
+            "replace_only",
+            FillMode::ReplaceOnly(vec!["minecraft:oak_planks".to_string()]),
+        ),
+    ] {
+        let sphere_pipe = VoxelPipeline::new(Field::sphere(8.0).unwrap(), mat_fill.clone())
+            .with_fill_mode(fill_mode);
+        let b = SampleBounds::new([-10, -10, -10], [10, 10, 10]).unwrap();
+        let mut ref_s = base_prefill.clone();
+        naive_reference_apply(&sphere_pipe, &mut ref_s, b);
+        let mut opt_s = base_prefill.clone();
+        sphere_pipe.apply_to_schematic(&mut opt_s, Some(b)).unwrap();
+        assert_schematics_identical(&format!("fill_mode_{mode_name}"), &ref_s, &opt_s, b);
+    }
+
+    // 6. Field::from_schematic grid composed with smooth_union
+    let grid_field = Field::from_schematic(&base_prefill, 4)
+        .unwrap()
+        .smooth_union(&Field::sphere(5.0).unwrap().translate([6.0, 0.0, 0.0]).unwrap(), 2.0)
+        .unwrap();
+    let grid_bounds = auto_bounds(&grid_field).unwrap();
+    let grid_pipe = VoxelPipeline::new(grid_field, Material::solid("minecraft:quartz_block"));
+    let mut ref_grid = crate::UniversalSchematic::new("ref".to_string());
+    naive_reference_apply(&grid_pipe, &mut ref_grid, grid_bounds);
+    let opt_grid = grid_pipe.to_schematic(Some(grid_bounds), "opt").unwrap();
+    assert_schematics_identical("grid_smooth_union", &ref_grid, &opt_grid, grid_bounds);
+
+    // 7. Chunked storage path (> 16,777,216 bounds volume) matches naive on active sub-box!
+    // Bounds [0..=299, 0..=299, 0..=299] (27M -> Storage::Chunked), shape sits in [0..=40]^3
+    // crossing multiple 16^3 chunk boundaries (including completely interior 16^3 chunks!).
+    let big_shape = Field::sphere(20.0)
+        .unwrap()
+        .translate([24.0, 24.0, 24.0])
+        .unwrap()
+        .smooth_union(
+            &Field::box_shape([12.0, 12.0, 12.0], 0.0)
+                .unwrap()
+                .translate([40.0, 24.0, 24.0])
+                .unwrap(),
+            3.0,
+        )
+        .unwrap();
+    let chunked_limits = SdfLimits::new(32_000_000);
+    let chunked_bounds =
+        SampleBounds::new_with_limits([0, 0, 0], [299, 299, 299], chunked_limits).unwrap();
+    let tight_bounds = SampleBounds::new([0, 0, 0], [60, 50, 50]).unwrap();
+
+    for (mat_label, mat) in [
+        ("chunked_solid", Material::solid("minecraft:stone")),
+        (
+            "chunked_y_ramp",
+            Material::channel_ramp(
+                Channel::WorldY,
+                0.0,
+                50.0,
+                vec![
+                    BlockState::new("minecraft:deepslate"),
+                    BlockState::new("minecraft:stone"),
+                    BlockState::new("minecraft:andesite"),
+                ],
+                true,
+            )
+            .unwrap(),
+        ),
+        (
+            "chunked_layered",
+            Material::layered(
+                vec![MaterialLayer {
+                    condition: Condition::depth_below_surface(Some(0), Some(1))
+                        .and(Condition::slope_range(None, Some(0.5))),
+                    material: Material::solid("minecraft:grass_block"),
+                }],
+                Some(Material::solid("minecraft:stone")),
+            ),
+        ),
+    ] {
+        let p = VoxelPipeline::new(big_shape.clone(), mat);
+        let mut ref_tight = crate::UniversalSchematic::new("ref".to_string());
+        naive_reference_apply(&p, &mut ref_tight, tight_bounds);
+        let opt_chunked = p
+            .to_schematic_with_limits(Some(chunked_bounds), "opt_chunked", chunked_limits)
+            .unwrap();
+        assert_eq!(
+            opt_chunked.total_blocks(),
+            ref_tight.total_blocks(),
+            "[{mat_label}] chunked total_blocks mismatch"
+        );
+        assert_eq!(
+            opt_chunked.get_content_bounds(),
+            ref_tight.get_content_bounds(),
+            "[{mat_label}] chunked content_bounds mismatch"
+        );
+        for x in 0..=60 {
+            for y in 0..=50 {
+                for z in 0..=50 {
+                    assert_eq!(
+                        opt_chunked.get_block(x, y, z),
+                        ref_tight.get_block(x, y, z),
+                        "[{mat_label}] chunked mismatch at ({x}, {y}, {z})"
+                    );
+                }
+            }
+        }
+    }
+}

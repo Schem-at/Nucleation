@@ -210,7 +210,10 @@ impl Interval {
     #[inline]
     pub fn fract(self) -> Self {
         if self.is_finite() && (self.hi - self.lo) < 1.0 && self.lo.floor() == self.hi.floor() {
-            Self::new(self.lo.rem_euclid(1.0), self.hi.rem_euclid(1.0))
+            Self::new(
+                next_down_safe(self.lo - self.lo.floor()).max(0.0),
+                next_up_safe(self.hi - self.hi.floor()).min(1.0),
+            )
         } else {
             Self::new(0.0, 1.0)
         }
@@ -288,7 +291,7 @@ impl Interval {
         if k <= 0.0 {
             m
         } else {
-            Self::new(next_down_safe(m.lo - 0.25 * k), m.hi)
+            Self::new(next_down_safe(m.lo - 0.25 * k), next_up_safe(m.hi))
         }
     }
 
