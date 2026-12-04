@@ -38,13 +38,32 @@ pub struct SampleBounds {
 
 impl SampleBounds {
     pub fn new(min: [i32; 3], max: [i32; 3]) -> Result<Self, String> {
-        super::checked_sample_volume(min, max)?;
+        Self::new_with_limit(min, max, super::MAX_SDF_SAMPLE_VOLUME)
+    }
+
+    pub fn new_with_limit(min: [i32; 3], max: [i32; 3], max_volume: u64) -> Result<Self, String> {
+        super::checked_sample_volume_with_limit(min, max, max_volume)?;
         Ok(Self { min, max })
+    }
+
+    pub fn new_with_limits(
+        min: [i32; 3],
+        max: [i32; 3],
+        limits: super::SdfLimits,
+    ) -> Result<Self, String> {
+        Self::new_with_limit(min, max, limits.max_sample_volume)
     }
 }
 
-/// Derive inclusive integer sampling bounds from a field's conservative AABB.
+/// Derive inclusive integer sampling bounds from a field's conservative AABB
+/// using the default [`super::MAX_SDF_SAMPLE_VOLUME`] cap.
 pub fn auto_bounds(field: &Field) -> Result<SampleBounds, String> {
+    auto_bounds_with_limit(field, super::MAX_SDF_SAMPLE_VOLUME)
+}
+
+/// Derive inclusive integer sampling bounds from a field's conservative AABB
+/// using an explicit sampling volume limit.
+pub fn auto_bounds_with_limit(field: &Field, max_volume: u64) -> Result<SampleBounds, String> {
     let b = field.bounds().ok_or_else(|| {
         "field is unbounded (e.g. plane, noise, or uncounted repeat) — explicit bounds required"
             .to_string()
@@ -59,7 +78,16 @@ pub fn auto_bounds(field: &Field) -> Result<SampleBounds, String> {
         (b.max[1] + 1.0).ceil() as i32,
         (b.max[2] + 1.0).ceil() as i32,
     ];
-    SampleBounds::new(min, max)
+    SampleBounds::new_with_limit(min, max, max_volume)
+}
+
+/// Derive inclusive integer sampling bounds from a field's conservative AABB
+/// using caller-provided [`super::SdfLimits`].
+pub fn auto_bounds_with_limits(
+    field: &Field,
+    limits: super::SdfLimits,
+) -> Result<SampleBounds, String> {
+    auto_bounds_with_limit(field, limits.max_sample_volume)
 }
 
 /// Complete, immutable, reusable procedural voxelization recipe.
@@ -139,18 +167,28 @@ impl VoxelPipeline {
         })
     }
 
-    /// Rasterize into a brand-new [`UniversalSchematic`].
+    /// Rasterize into a brand-new [`UniversalSchematic`] using default limits.
     pub fn to_schematic(
         &self,
         bounds: Option<SampleBounds>,
         name: &str,
     ) -> Result<UniversalSchematic, String> {
+        self.to_schematic_with_limits(bounds, name, super::SdfLimits::default())
+    }
+
+    /// Rasterize into a brand-new [`UniversalSchematic`] with explicit [`super::SdfLimits`].
+    pub fn to_schematic_with_limits(
+        &self,
+        bounds: Option<SampleBounds>,
+        name: &str,
+        limits: super::SdfLimits,
+    ) -> Result<UniversalSchematic, String> {
         let bounds = match bounds {
             Some(b) => {
-                super::checked_sample_volume(b.min, b.max)?;
+                super::checked_sample_volume_with_limit(b.min, b.max, limits.max_sample_volume)?;
                 b
             }
-            None => auto_bounds(&self.geometry)?,
+            None => auto_bounds_with_limits(&self.geometry, limits)?,
         };
         let compiled = self.compile()?;
         let mut schematic = UniversalSchematic::new(name.to_string());
@@ -158,18 +196,30 @@ impl VoxelPipeline {
         Ok(schematic)
     }
 
-    /// Rasterize onto an existing [`UniversalSchematic`] respecting `self.fill_mode`.
+    /// Rasterize onto an existing [`UniversalSchematic`] respecting `self.fill_mode`
+    /// using default limits.
     pub fn apply_to_schematic(
         &self,
         schematic: &mut UniversalSchematic,
         bounds: Option<SampleBounds>,
     ) -> Result<(), String> {
+        self.apply_to_schematic_with_limits(schematic, bounds, super::SdfLimits::default())
+    }
+
+    /// Rasterize onto an existing [`UniversalSchematic`] respecting `self.fill_mode`
+    /// with explicit [`super::SdfLimits`].
+    pub fn apply_to_schematic_with_limits(
+        &self,
+        schematic: &mut UniversalSchematic,
+        bounds: Option<SampleBounds>,
+        limits: super::SdfLimits,
+    ) -> Result<(), String> {
         let bounds = match bounds {
             Some(b) => {
-                super::checked_sample_volume(b.min, b.max)?;
+                super::checked_sample_volume_with_limit(b.min, b.max, limits.max_sample_volume)?;
                 b
             }
-            None => auto_bounds(&self.geometry)?,
+            None => auto_bounds_with_limits(&self.geometry, limits)?,
         };
         let compiled = self.compile()?;
         compiled.apply_to_schematic(schematic, bounds);

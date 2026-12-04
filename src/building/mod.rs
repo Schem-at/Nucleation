@@ -151,6 +151,17 @@ impl<'a> BuildingTool<'a> {
         pipeline.apply_to_schematic(self.schematic, bounds)
     }
 
+    /// Run a [`crate::sdf::VoxelPipeline`] into the target schematic with explicit
+    /// [`crate::sdf::SdfLimits`].
+    pub fn run_pipeline_with_limits(
+        &mut self,
+        pipeline: &crate::sdf::VoxelPipeline,
+        bounds: Option<crate::sdf::SampleBounds>,
+        limits: crate::sdf::SdfLimits,
+    ) -> Result<(), String> {
+        pipeline.apply_to_schematic_with_limits(self.schematic, bounds, limits)
+    }
+
     /// Repeat a shape+brush fill at regular offset intervals.
     /// Creates `count` copies of the shape, each offset by `offset * i` from the original.
     pub fn rstack(

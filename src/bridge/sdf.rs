@@ -214,6 +214,20 @@ pub mod ffi {
             wrap(crate::sdf::Field::from_schematic(&schematic.0, pad))
         }
 
+        /// Convert any existing Minecraft schematic into a smooth, composable
+        /// 3D signed distance field with an explicit sampling volume limit.
+        pub fn from_schematic_with_limit(
+            schematic: &Schematic,
+            pad: u32,
+            max_sample_volume: u64,
+        ) -> Result<Box<Field>, NucleationError> {
+            wrap(crate::sdf::Field::from_schematic_with_limits(
+                &schematic.0,
+                pad,
+                crate::sdf::SdfLimits::new(max_sample_volume),
+            ))
+        }
+
         /// Convert binary glTF (`.glb`) bytes into a composable 3D signed
         /// distance field fitted to `max_dim` blocks along its longest axis.
         pub fn from_glb_bytes(
@@ -221,13 +235,34 @@ pub mod ffi {
             max_dim: u32,
             pad: u32,
         ) -> Result<Box<Field>, NucleationError> {
+            Self::from_glb_bytes_with_limit(
+                bytes,
+                max_dim,
+                pad,
+                crate::sdf::MAX_SDF_SAMPLE_VOLUME,
+            )
+        }
+
+        /// Convert binary glTF (`.glb`) bytes into a composable 3D signed
+        /// distance field with an explicit sampling volume limit.
+        pub fn from_glb_bytes_with_limit(
+            bytes: &[u8],
+            max_dim: u32,
+            pad: u32,
+            max_sample_volume: u64,
+        ) -> Result<Box<Field>, NucleationError> {
             #[cfg(feature = "voxelize")]
             {
-                wrap(crate::sdf::Field::from_glb_bytes(bytes, max_dim, pad))
+                wrap(crate::sdf::Field::from_glb_bytes_with_limits(
+                    bytes,
+                    max_dim,
+                    pad,
+                    crate::sdf::SdfLimits::new(max_sample_volume),
+                ))
             }
             #[cfg(not(feature = "voxelize"))]
             {
-                let _ = (bytes, max_dim, pad);
+                let _ = (bytes, max_dim, pad, max_sample_volume);
                 crate::bridge::set_last_error_detail(
                     "Field::from_glb_bytes requires the `voxelize` feature",
                 );
@@ -242,15 +277,36 @@ pub mod ffi {
             max_dim: u32,
             pad: u32,
         ) -> Result<Box<Field>, NucleationError> {
+            Self::from_obj_str_with_limit(
+                obj_text,
+                max_dim,
+                pad,
+                crate::sdf::MAX_SDF_SAMPLE_VOLUME,
+            )
+        }
+
+        /// Convert a Wavefront `.obj` string into a composable 3D signed
+        /// distance field with an explicit sampling volume limit.
+        pub fn from_obj_str_with_limit(
+            obj_text: &DiplomatStr,
+            max_dim: u32,
+            pad: u32,
+            max_sample_volume: u64,
+        ) -> Result<Box<Field>, NucleationError> {
             #[cfg(feature = "voxelize")]
             {
                 let text =
                     std::str::from_utf8(obj_text).map_err(|_| NucleationError::InvalidArgument)?;
-                wrap(crate::sdf::Field::from_obj_str(text, max_dim, pad))
+                wrap(crate::sdf::Field::from_obj_str_with_limits(
+                    text,
+                    max_dim,
+                    pad,
+                    crate::sdf::SdfLimits::new(max_sample_volume),
+                ))
             }
             #[cfg(not(feature = "voxelize"))]
             {
-                let _ = (obj_text, max_dim, pad);
+                let _ = (obj_text, max_dim, pad, max_sample_volume);
                 crate::bridge::set_last_error_detail(
                     "Field::from_obj_str requires the `voxelize` feature",
                 );
@@ -942,6 +998,18 @@ pub mod ffi {
                 .ok_or(NucleationError::InvalidArgument)
         }
 
+        pub fn to_shape_with_limit(
+            &self,
+            max_sample_volume: u64,
+        ) -> Result<Box<Shape>, NucleationError> {
+            crate::building::SdfShape::new_with_limits(
+                self.0.clone(),
+                crate::sdf::SdfLimits::new(max_sample_volume),
+            )
+            .map(|s| Box::new(Shape(crate::building::ShapeEnum::Sdf(s))))
+            .ok_or(NucleationError::InvalidArgument)
+        }
+
         #[allow(clippy::too_many_arguments)]
         pub fn to_shape_bounded(
             &self,
@@ -956,6 +1024,27 @@ pub mod ffi {
                 self.0.clone(),
                 (min_x, min_y, min_z),
                 (max_x, max_y, max_z),
+            )
+            .map(|s| Box::new(Shape(crate::building::ShapeEnum::Sdf(s))))
+            .ok_or(NucleationError::InvalidArgument)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn to_shape_bounded_with_limit(
+            &self,
+            min_x: i32,
+            min_y: i32,
+            min_z: i32,
+            max_x: i32,
+            max_y: i32,
+            max_z: i32,
+            max_sample_volume: u64,
+        ) -> Result<Box<Shape>, NucleationError> {
+            crate::building::SdfShape::with_bounds_and_limits(
+                self.0.clone(),
+                (min_x, min_y, min_z),
+                (max_x, max_y, max_z),
+                crate::sdf::SdfLimits::new(max_sample_volume),
             )
             .map(|s| Box::new(Shape(crate::building::ShapeEnum::Sdf(s))))
             .ok_or(NucleationError::InvalidArgument)
@@ -1622,11 +1711,22 @@ pub mod ffi {
         }
 
         pub fn to_schematic(&self, name: &DiplomatStr) -> Result<Box<Schematic>, NucleationError> {
+            self.to_schematic_with_limit(name, crate::sdf::MAX_SDF_SAMPLE_VOLUME)
+        }
+
+        pub fn to_schematic_with_limit(
+            &self,
+            name: &DiplomatStr,
+            max_sample_volume: u64,
+        ) -> Result<Box<Schematic>, NucleationError> {
             let n = std::str::from_utf8(name).map_err(|_| NucleationError::InvalidArgument)?;
             self.0
-                .to_schematic(None, n)
+                .to_schematic_with_limits(None, n, crate::sdf::SdfLimits::new(max_sample_volume))
                 .map(|s| Box::new(Schematic(s)))
-                .map_err(|_| NucleationError::InvalidArgument)
+                .map_err(|e| {
+                    crate::bridge::set_last_error_detail(e);
+                    NucleationError::InvalidArgument
+                })
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -1640,19 +1740,69 @@ pub mod ffi {
             max_y: i32,
             max_z: i32,
         ) -> Result<Box<Schematic>, NucleationError> {
+            self.to_schematic_bounded_with_limit(
+                name,
+                min_x,
+                min_y,
+                min_z,
+                max_x,
+                max_y,
+                max_z,
+                crate::sdf::MAX_SDF_SAMPLE_VOLUME,
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn to_schematic_bounded_with_limit(
+            &self,
+            name: &DiplomatStr,
+            min_x: i32,
+            min_y: i32,
+            min_z: i32,
+            max_x: i32,
+            max_y: i32,
+            max_z: i32,
+            max_sample_volume: u64,
+        ) -> Result<Box<Schematic>, NucleationError> {
             let n = std::str::from_utf8(name).map_err(|_| NucleationError::InvalidArgument)?;
-            let bounds = crate::sdf::SampleBounds::new([min_x, min_y, min_z], [max_x, max_y, max_z])
-                .map_err(|_| NucleationError::InvalidArgument)?;
+            let limits = crate::sdf::SdfLimits::new(max_sample_volume);
+            let bounds = crate::sdf::SampleBounds::new_with_limits(
+                [min_x, min_y, min_z],
+                [max_x, max_y, max_z],
+                limits,
+            )
+            .map_err(|e| {
+                crate::bridge::set_last_error_detail(e);
+                NucleationError::InvalidArgument
+            })?;
             self.0
-                .to_schematic(Some(bounds), n)
+                .to_schematic_with_limits(Some(bounds), n, limits)
                 .map(|s| Box::new(Schematic(s)))
-                .map_err(|_| NucleationError::InvalidArgument)
+                .map_err(|e| {
+                    crate::bridge::set_last_error_detail(e);
+                    NucleationError::InvalidArgument
+                })
         }
 
         pub fn apply_to_schematic(&self, schematic: &mut Schematic) -> Result<(), NucleationError> {
+            self.apply_to_schematic_with_limit(schematic, crate::sdf::MAX_SDF_SAMPLE_VOLUME)
+        }
+
+        pub fn apply_to_schematic_with_limit(
+            &self,
+            schematic: &mut Schematic,
+            max_sample_volume: u64,
+        ) -> Result<(), NucleationError> {
             self.0
-                .apply_to_schematic(&mut schematic.0, None)
-                .map_err(|_| NucleationError::InvalidArgument)
+                .apply_to_schematic_with_limits(
+                    &mut schematic.0,
+                    None,
+                    crate::sdf::SdfLimits::new(max_sample_volume),
+                )
+                .map_err(|e| {
+                    crate::bridge::set_last_error_detail(e);
+                    NucleationError::InvalidArgument
+                })
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -1666,11 +1816,46 @@ pub mod ffi {
             max_y: i32,
             max_z: i32,
         ) -> Result<(), NucleationError> {
-            let bounds = crate::sdf::SampleBounds::new([min_x, min_y, min_z], [max_x, max_y, max_z])
-                .map_err(|_| NucleationError::InvalidArgument)?;
+            self.apply_to_schematic_bounded_with_limit(
+                schematic,
+                min_x,
+                min_y,
+                min_z,
+                max_x,
+                max_y,
+                max_z,
+                crate::sdf::MAX_SDF_SAMPLE_VOLUME,
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn apply_to_schematic_bounded_with_limit(
+            &self,
+            schematic: &mut Schematic,
+            min_x: i32,
+            min_y: i32,
+            min_z: i32,
+            max_x: i32,
+            max_y: i32,
+            max_z: i32,
+            max_sample_volume: u64,
+        ) -> Result<(), NucleationError> {
+            let limits = crate::sdf::SdfLimits::new(max_sample_volume);
+            let bounds = crate::sdf::SampleBounds::new_with_limits(
+                [min_x, min_y, min_z],
+                [max_x, max_y, max_z],
+                limits,
+            )
+            .map_err(|e| {
+                crate::bridge::set_last_error_detail(e);
+                NucleationError::InvalidArgument
+            })?;
             self.0
-                .apply_to_schematic(&mut schematic.0, Some(bounds))
-                .map_err(|_| NucleationError::InvalidArgument)
+                .apply_to_schematic_with_limits(&mut schematic.0, Some(bounds), limits)
+                .map_err(|e| {
+                    crate::bridge::set_last_error_detail(e);
+                    NucleationError::InvalidArgument
+                })
         }
     }
 

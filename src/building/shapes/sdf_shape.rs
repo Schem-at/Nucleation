@@ -19,6 +19,12 @@ impl SdfShape {
     /// Wrap a [`Field`], inferring inclusive block bounds from its conservative
     /// AABB. Returns `None` when the field is unbounded (use [`Self::with_bounds`]).
     pub fn new(field: Field) -> Option<Self> {
+        Self::new_with_limits(field, crate::sdf::SdfLimits::default())
+    }
+
+    /// Wrap a [`Field`] with explicit [`crate::sdf::SdfLimits`], inferring inclusive
+    /// block bounds from its conservative AABB.
+    pub fn new_with_limits(field: Field, limits: crate::sdf::SdfLimits) -> Option<Self> {
         field.validate().ok()?;
         let b = field.bounds()?;
         let bounds = (
@@ -29,7 +35,7 @@ impl SdfShape {
             checked_ceil(b.max[1])?,
             checked_ceil(b.max[2])?,
         );
-        validate_bounds(bounds)?;
+        validate_bounds(bounds, limits)?;
         Some(Self {
             compiled: Arc::new(field.compile()),
             bounds,
@@ -38,9 +44,19 @@ impl SdfShape {
 
     /// Wrap a [`Field`] with explicit inclusive block bounds.
     pub fn with_bounds(field: Field, min: (i32, i32, i32), max: (i32, i32, i32)) -> Option<Self> {
+        Self::with_bounds_and_limits(field, min, max, crate::sdf::SdfLimits::default())
+    }
+
+    /// Wrap a [`Field`] with explicit inclusive block bounds and [`crate::sdf::SdfLimits`].
+    pub fn with_bounds_and_limits(
+        field: Field,
+        min: (i32, i32, i32),
+        max: (i32, i32, i32),
+        limits: crate::sdf::SdfLimits,
+    ) -> Option<Self> {
         field.validate().ok()?;
         let bounds = (min.0, min.1, min.2, max.0, max.1, max.2);
-        validate_bounds(bounds)?;
+        validate_bounds(bounds, limits)?;
         Some(Self {
             compiled: Arc::new(field.compile()),
             bounds,
@@ -73,10 +89,14 @@ fn checked_rounded(value: f32, round: fn(f32) -> f32) -> Option<i32> {
     Some(rounded as i32)
 }
 
-fn validate_bounds(bounds: (i32, i32, i32, i32, i32, i32)) -> Option<u64> {
-    crate::sdf::checked_sample_volume(
+fn validate_bounds(
+    bounds: (i32, i32, i32, i32, i32, i32),
+    limits: crate::sdf::SdfLimits,
+) -> Option<u64> {
+    crate::sdf::checked_sample_volume_with_limit(
         [bounds.0, bounds.1, bounds.2],
         [bounds.3, bounds.4, bounds.5],
+        limits.max_sample_volume,
     )
     .ok()
 }

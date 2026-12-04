@@ -393,3 +393,116 @@ fn schematic_to_sdf_grid_blends_and_roundtrips_json() {
     let reloaded = Field::from_json(&json).unwrap();
     assert!((blended.eval(2.5, 0.5, 0.5) - reloaded.eval(2.5, 0.5, 0.5)).abs() < 1e-5);
 }
+
+#[test]
+fn sdf_sample_volume_limit_defaults_raises_and_lowers() {
+    assert_eq!(MAX_SDF_SAMPLE_VOLUME, 16_777_216);
+    assert_eq!(SdfLimits::default().max_sample_volume, 16_777_216);
+
+    // Default accepts exactly 256^3 = 16,777,216 and rejects 257*256*256.
+    assert_eq!(
+        checked_sample_volume([0, 0, 0], [255, 255, 255]).unwrap(),
+        16_777_216
+    );
+    let err = checked_sample_volume([0, 0, 0], [256, 255, 255]).unwrap_err();
+    assert_eq!(
+        err,
+        "SDF sampling volume 16842752 exceeds limit 16777216"
+    );
+
+    // Raised limit admits a larger volume (e.g. > 22.4M).
+    let big_max = [299, 299, 299]; // 27,000,000 samples
+    assert!(SampleBounds::new([0, 0, 0], big_max).is_err());
+    let raised = SdfLimits::new(32_000_000);
+    let big_bounds = SampleBounds::new_with_limits([0, 0, 0], big_max, raised).unwrap();
+
+    // Auto-bounds on a radius-128 sphere has span 259^3 = 17,373,979 > default.
+    let big_sphere = Field::sphere(128.0).unwrap();
+    let auto_err = auto_bounds(&big_sphere).unwrap_err();
+    assert_eq!(
+        auto_err,
+        "SDF sampling volume 17373979 exceeds limit 16777216"
+    );
+    assert!(auto_bounds_with_limits(&big_sphere, raised).is_ok());
+
+    // Pipeline with small geometry inside huge bounds: rejected by default, admitted when raised.
+    let tiny = Field::sphere(2.0).unwrap().translate([5.0, 5.0, 5.0]).unwrap();
+    let pipe = VoxelPipeline::new(tiny.clone(), Material::solid("minecraft:stone"));
+    assert_eq!(
+        pipe.to_schematic(Some(big_bounds), "default_reject").unwrap_err(),
+        "SDF sampling volume 27000000 exceeds limit 16777216"
+    );
+    let schem = pipe
+        .to_schematic_with_limits(Some(big_bounds), "raised_ok", raised)
+        .unwrap();
+    assert!(schem.total_blocks() > 0);
+
+    let mut target = crate::UniversalSchematic::new("apply".to_string());
+    assert!(pipe.apply_to_schematic(&mut target, Some(big_bounds)).is_err());
+    pipe.apply_to_schematic_with_limits(&mut target, Some(big_bounds), raised)
+        .unwrap();
+    assert_eq!(target.total_blocks(), schem.total_blocks());
+
+    // Lowered limit rejects smaller volumes with exact active limit in error message.
+    let low = SdfLimits::new(500);
+    let low_err = checked_sample_volume_with_limit([0, 0, 0], [9, 9, 9], 500).unwrap_err();
+    assert_eq!(low_err, "SDF sampling volume 1000 exceeds limit 500");
+
+    let small_bounds = SampleBounds::new([0, 0, 0], [9, 9, 9]).unwrap();
+    let pipe_low_err = pipe
+        .to_schematic_with_limits(Some(small_bounds), "low", low)
+        .unwrap_err();
+    assert_eq!(pipe_low_err, "SDF sampling volume 1000 exceeds limit 500");
+
+    let mut target2 = crate::UniversalSchematic::new("apply_low".to_string());
+    let apply_low_err = pipe
+        .apply_to_schematic_with_limits(&mut target2, Some(small_bounds), low)
+        .unwrap_err();
+    assert_eq!(apply_low_err, "SDF sampling volume 1000 exceeds limit 500");
+
+    // SdfShape respects raised and lowered limits.
+    assert!(crate::building::SdfShape::new(big_sphere.clone()).is_none());
+    assert!(crate::building::SdfShape::new_with_limits(big_sphere, raised).is_some());
+    assert!(crate::building::SdfShape::with_bounds_and_limits(
+        tiny.clone(),
+        (0, 0, 0),
+        (9, 9, 9),
+        low,
+    )
+    .is_none());
+    assert!(crate::building::SdfShape::with_bounds_and_limits(
+        tiny,
+        (0, 0, 0),
+        (299, 299, 299),
+        raised,
+    )
+    .is_some());
+
+    // Field::from_schematic_with_limits honours lowered and raised limits.
+    let cube = VoxelPipeline::new(
+        Field::box_shape([3.0, 3.0, 3.0], 0.0).unwrap(),
+        Material::solid("minecraft:stone"),
+    )
+    .to_schematic(None, "cube")
+    .unwrap();
+    // 6x6x6 cube + pad 2 on each side => 10x10x10 = 1000 cells.
+    let grid_low_err = Field::from_schematic_with_limits(&cube, 2, SdfLimits::new(500)).unwrap_err();
+    assert_eq!(
+        grid_low_err.to_string(),
+        "field budget exceeded: schematic SDF grid volume 1000 exceeds limit 500"
+    );
+    assert!(Field::from_schematic_with_limits(&cube, 2, SdfLimits::new(1000)).is_ok());
+}
+
+#[cfg(feature = "voxelize")]
+#[test]
+fn mesh_sdf_grid_honours_custom_limits() {
+    let obj = crate::voxelize::test_meshes::sphere_5k();
+    let err = Field::from_obj_str_with_limits(&obj, 10, 2, SdfLimits::new(500)).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("mesh SDF grid volume") && msg.contains("exceeds limit 500"),
+        "unexpected error: {msg}"
+    );
+    assert!(Field::from_obj_str_with_limits(&obj, 10, 2, SdfLimits::new(100_000)).is_ok());
+}

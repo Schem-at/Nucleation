@@ -533,9 +533,21 @@ impl Field {
     /// `pad` adds an empty border (in blocks, clamped to `2..=32`) around the
     /// schematic's tight bounds so smooth CSG fillets and displacements have
     /// exact Euclidean distances outside the original build.
+    /// Convert any [`crate::UniversalSchematic`] into a smooth, composable 3D
+    /// signed distance [`Field`] via exact 3D Euclidean Distance Transform.
     pub fn from_schematic(
         schematic: &crate::UniversalSchematic,
         pad: u32,
+    ) -> Result<Self, FieldError> {
+        Self::from_schematic_with_limits(schematic, pad, super::SdfLimits::default())
+    }
+
+    /// Convert any [`crate::UniversalSchematic`] into a smooth, composable 3D
+    /// signed distance [`Field`] with explicit [`super::SdfLimits`].
+    pub fn from_schematic_with_limits(
+        schematic: &crate::UniversalSchematic,
+        pad: u32,
+        limits: super::SdfLimits,
     ) -> Result<Self, FieldError> {
         let mut min = [i32::MAX; 3];
         let mut max = [i32::MIN; 3];
@@ -570,10 +582,10 @@ impl Field {
         let total = (dims[0] as u64)
             .saturating_mul(dims[1] as u64)
             .saturating_mul(dims[2] as u64);
-        if total > super::MAX_SDF_SAMPLE_VOLUME {
+        if total > limits.max_sample_volume {
             return Err(FieldError::BudgetExceeded(format!(
                 "schematic SDF grid volume {total} exceeds limit {}",
-                super::MAX_SDF_SAMPLE_VOLUME
+                limits.max_sample_volume
             )));
         }
 
@@ -598,18 +610,42 @@ impl Field {
     /// distance [`Field`] fitted to `max_dim` blocks along its longest axis.
     #[cfg(feature = "voxelize")]
     pub fn from_glb_bytes(bytes: &[u8], max_dim: u32, pad: u32) -> Result<Self, FieldError> {
+        Self::from_glb_bytes_with_limits(bytes, max_dim, pad, super::SdfLimits::default())
+    }
+
+    /// Convert a binary glTF (`.glb`) 3D mesh into a smooth, composable signed
+    /// distance [`Field`] with explicit [`super::SdfLimits`].
+    #[cfg(feature = "voxelize")]
+    pub fn from_glb_bytes_with_limits(
+        bytes: &[u8],
+        max_dim: u32,
+        pad: u32,
+        limits: super::SdfLimits,
+    ) -> Result<Self, FieldError> {
         let mut model = crate::voxelize::MeshModel::from_glb_bytes(bytes)
             .map_err(FieldError::Parse)?;
-        Self::from_mesh_model(&mut model, max_dim, pad)
+        Self::from_mesh_model(&mut model, max_dim, pad, limits)
     }
 
     /// Convert a Wavefront `.obj` string into a smooth, composable signed
     /// distance [`Field`] fitted to `max_dim` blocks along its longest axis.
     #[cfg(feature = "voxelize")]
     pub fn from_obj_str(obj_text: &str, max_dim: u32, pad: u32) -> Result<Self, FieldError> {
+        Self::from_obj_str_with_limits(obj_text, max_dim, pad, super::SdfLimits::default())
+    }
+
+    /// Convert a Wavefront `.obj` string into a smooth, composable signed
+    /// distance [`Field`] with explicit [`super::SdfLimits`].
+    #[cfg(feature = "voxelize")]
+    pub fn from_obj_str_with_limits(
+        obj_text: &str,
+        max_dim: u32,
+        pad: u32,
+        limits: super::SdfLimits,
+    ) -> Result<Self, FieldError> {
         let mut model = crate::voxelize::MeshModel::from_obj_str(obj_text)
             .map_err(FieldError::Parse)?;
-        Self::from_mesh_model(&mut model, max_dim, pad)
+        Self::from_mesh_model(&mut model, max_dim, pad, limits)
     }
 
     #[cfg(feature = "voxelize")]
@@ -617,6 +653,7 @@ impl Field {
         model: &mut crate::voxelize::MeshModel,
         max_dim: u32,
         pad: u32,
+        limits: super::SdfLimits,
     ) -> Result<Self, FieldError> {
         use crate::building::Shape as _;
         if !(2..=256).contains(&max_dim) {
@@ -652,10 +689,10 @@ impl Field {
         let total = (dims[0] as u64)
             .saturating_mul(dims[1] as u64)
             .saturating_mul(dims[2] as u64);
-        if total > super::MAX_SDF_SAMPLE_VOLUME {
+        if total > limits.max_sample_volume {
             return Err(FieldError::BudgetExceeded(format!(
                 "mesh SDF grid volume {total} exceeds limit {}",
-                super::MAX_SDF_SAMPLE_VOLUME
+                limits.max_sample_volume
             )));
         }
         let mut mask = vec![false; total as usize];

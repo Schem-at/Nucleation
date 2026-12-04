@@ -34,13 +34,57 @@ pub use material::{
     VoxelContext,
 };
 pub use noise::CellMode;
-pub use pipeline::{auto_bounds, CompiledPipeline, SampleBounds, VoxelPipeline};
+pub use pipeline::{
+    auto_bounds, auto_bounds_with_limit, auto_bounds_with_limits, CompiledPipeline, SampleBounds,
+    VoxelPipeline,
+};
 
-/// Maximum number of voxel centers evaluated by any bounded SDF operation.
+/// Default maximum number of voxel centers evaluated by any bounded SDF operation.
 pub const MAX_SDF_SAMPLE_VOLUME: u64 = 16_777_216;
 
-/// Validate inclusive integer sampling bounds without signed overflow.
-pub fn checked_sample_volume(min: [i32; 3], max: [i32; 3]) -> Result<u64, String> {
+/// Configurable resource limits for bounded SDF sampling and grid conversion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SdfLimits {
+    /// Maximum number of voxel centers / grid cells admitted by a bounded SDF operation.
+    pub max_sample_volume: u64,
+}
+
+impl Default for SdfLimits {
+    fn default() -> Self {
+        Self {
+            max_sample_volume: MAX_SDF_SAMPLE_VOLUME,
+        }
+    }
+}
+
+impl SdfLimits {
+    /// Create limits with an explicit sampling volume cap.
+    pub const fn new(max_sample_volume: u64) -> Self {
+        Self { max_sample_volume }
+    }
+
+    /// Create limits using the default [`MAX_SDF_SAMPLE_VOLUME`] cap.
+    pub const fn default_limits() -> Self {
+        Self {
+            max_sample_volume: MAX_SDF_SAMPLE_VOLUME,
+        }
+    }
+
+    /// Create limits without an artificial sampling volume cap (`u64::MAX`).
+    pub const fn unlimited() -> Self {
+        Self {
+            max_sample_volume: u64::MAX,
+        }
+    }
+}
+
+/// Validate inclusive integer sampling bounds against an explicit volume limit
+/// without signed overflow.
+pub fn checked_sample_volume_with_limit(
+    min: [i32; 3],
+    max: [i32; 3],
+    max_volume: u64,
+) -> Result<u64, String> {
     let mut volume = 1_u64;
     for axis in 0..3 {
         let span = i64::from(max[axis])
@@ -53,12 +97,18 @@ pub fn checked_sample_volume(min: [i32; 3], max: [i32; 3]) -> Result<u64, String
             .checked_mul(span)
             .ok_or_else(|| "SDF sampling volume overflow".to_string())?;
     }
-    if volume > MAX_SDF_SAMPLE_VOLUME {
+    if volume > max_volume {
         return Err(format!(
-            "SDF sampling volume {volume} exceeds limit {MAX_SDF_SAMPLE_VOLUME}"
+            "SDF sampling volume {volume} exceeds limit {max_volume}"
         ));
     }
     Ok(volume)
+}
+
+/// Validate inclusive integer sampling bounds against [`MAX_SDF_SAMPLE_VOLUME`]
+/// without signed overflow.
+pub fn checked_sample_volume(min: [i32; 3], max: [i32; 3]) -> Result<u64, String> {
+    checked_sample_volume_with_limit(min, max, MAX_SDF_SAMPLE_VOLUME)
 }
 
 #[cfg(test)]
