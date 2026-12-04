@@ -141,15 +141,17 @@ impl CompactChunkMesh {
 
 const CULL_EMPTY: u8 = 0;
 const CULL_OPAQUE: u8 = 1;
+const CULL_WATER: u8 = 2;
+const CULL_LAVA: u8 = 3;
 // Values >= 2 encode transparent cull groups (glass, stained_glass, water, leaves, ...)
 
 fn transparent_group_id(name: &str) -> u8 {
     let block_id = name.split(':').nth(1).unwrap_or(name);
     if block_id == "water" {
-        return 2;
+        return CULL_WATER;
     }
     if block_id == "lava" {
-        return 3;
+        return CULL_LAVA;
     }
     if block_id == "glass" || block_id.ends_with("_glass") {
         if block_id.contains("stained") {
@@ -705,7 +707,8 @@ impl LayerBuilder {
     }
 
     /// Pack triangles from a `schematic_mesher::MeshLayer` keeping only triangles
-    /// whose centroid lies inside `[clip_min..clip_max]`.
+    /// whose centroid lies inside `[clip_min..clip_max]` and (when `exposed_mask`
+    /// is provided) whose owning block inside the 16³ sub-chunk is exposed.
     fn push_mesher_layer(
         &mut self,
         layer: &MeshLayer,
@@ -713,6 +716,7 @@ impl LayerBuilder {
         inv_scale: f32,
         clip_min: [f32; 3],
         clip_max: [f32; 3],
+        exposed_mask: Option<([i32; 3], &[bool; 18 * 18 * 18])>,
     ) -> Result<()> {
         if layer.indices.is_empty() {
             return Ok(());
@@ -725,15 +729,30 @@ impl LayerBuilder {
             let n0 = layer.normals[i0];
             let n1 = layer.normals[i1];
             let n2 = layer.normals[i2];
-            // Shift centroid slightly inward along -normal so boundary faces
-            // between adjacent 16³ sub-chunks belong unambiguously to the
-            // sub-chunk whose block owns them (zero duplicates, zero gaps).
-            let cx = (p0[0] + p1[0] + p2[0]) * (1.0 / 3.0)
-                - (n0[0] + n1[0] + n2[0]) * (0.01 / 3.0);
-            let cy = (p0[1] + p1[1] + p2[1]) * (1.0 / 3.0)
-                - (n0[1] + n1[1] + n2[1]) * (0.01 / 3.0);
-            let cz = (p0[2] + p1[2] + p2[2]) * (1.0 / 3.0)
-                - (n0[2] + n1[2] + n2[2]) * (0.01 / 3.0);
+            // Only nudge a centroid axis inward along -normal when that axis
+            // sits right on a block boundary plane (`k + 0.5`). Triangles already
+            // inset inside a block (such as double-sided fluid faces at `eps=0.001`
+            // whose back face carries an inward normal) stay in their owning cell.
+            let snap_inward = |raw: f32, avg_n: f32| -> f32 {
+                let shifted = raw + 0.5;
+                if (shifted - shifted.round()).abs() < 5e-4 {
+                    raw - avg_n * 0.002
+                } else {
+                    raw
+                }
+            };
+            let cx = snap_inward(
+                (p0[0] + p1[0] + p2[0]) * (1.0 / 3.0),
+                (n0[0] + n1[0] + n2[0]) * (1.0 / 3.0),
+            );
+            let cy = snap_inward(
+                (p0[1] + p1[1] + p2[1]) * (1.0 / 3.0),
+                (n0[1] + n1[1] + n2[1]) * (1.0 / 3.0),
+            );
+            let cz = snap_inward(
+                (p0[2] + p1[2] + p2[2]) * (1.0 / 3.0),
+                (n0[2] + n1[2] + n2[2]) * (1.0 / 3.0),
+            );
             if cx < clip_min[0]
                 || cx >= clip_max[0]
                 || cy < clip_min[1]
@@ -742,6 +761,18 @@ impl LayerBuilder {
                 || cz >= clip_max[2]
             {
                 continue;
+            }
+            if let Some(([bx, by, bz], exposed)) = exposed_mask {
+                let olx = (cx - (bx as f32 - 0.5)).floor() as i32 + 1;
+                let oly = (cy - (by as f32 - 0.5)).floor() as i32 + 1;
+                let olz = (cz - (bz as f32 - 0.5)).floor() as i32 + 1;
+                if !(1..=16).contains(&olx)
+                    || !(1..=16).contains(&oly)
+                    || !(1..=16).contains(&olz)
+                    || !exposed[(oly as usize * 18 + olz as usize) * 18 + olx as usize]
+                {
+                    continue;
+                }
             }
             self.ensure_space(3, 3)?;
             let base = self.cur_verts.len() as u16;
@@ -1157,15 +1188,22 @@ fn can_skip_subchunk_16(
         return true;
     }
     // Uniform opaque or transparent chunk: skip iff all 6 face neighbors are
-    // uniform opaque (or same transparent group).
+    // uniform opaque (or same transparent group). For fluids (water/lava), the
+    // top face (+Y) is only occluded by the same fluid above, not by an opaque
+    // block, because fluid surfaces sit below full block height.
     let occludes = |nc: Option<u8>| match nc {
         Some(CULL_OPAQUE) => true,
         Some(g) if g >= 2 && my_cull == g => true,
         _ => false,
     };
+    let up_occluded = if my_cull == CULL_WATER || my_cull == CULL_LAVA {
+        uniform_16_cull(job.region, &job.palette, bx, by + 16, bz) == Some(my_cull)
+    } else {
+        occludes(uniform_16_cull(job.region, &job.palette, bx, by + 16, bz))
+    };
     occludes(uniform_16_cull(job.region, &job.palette, bx + 16, by, bz))
         && occludes(uniform_16_cull(job.region, &job.palette, bx - 16, by, bz))
-        && occludes(uniform_16_cull(job.region, &job.palette, bx, by + 16, bz))
+        && up_occluded
         && occludes(uniform_16_cull(job.region, &job.palette, bx, by - 16, bz))
         && occludes(uniform_16_cull(job.region, &job.palette, bx, by, bz + 16))
         && occludes(uniform_16_cull(job.region, &job.palette, bx, by, bz - 16))
@@ -1211,6 +1249,34 @@ fn apron_cull(palette: &[PaletteEntry], idx: u32) -> u8 {
 #[inline]
 fn face_occluded(my_cull: u8, neighbor_cull: u8) -> bool {
     neighbor_cull == CULL_OPAQUE || (my_cull >= 2 && neighbor_cull == my_cull)
+}
+
+#[inline]
+fn up_face_occluded(my_cull: u8, up_cull: u8) -> bool {
+    if my_cull == CULL_WATER || my_cull == CULL_LAVA {
+        up_cull == my_cull
+    } else {
+        face_occluded(my_cull, up_cull)
+    }
+}
+
+#[inline]
+fn is_buried_in_apron(palette: &[PaletteEntry], apron: &[u32], lx: usize, ly: usize, lz: usize) -> bool {
+    let idx = apron[(ly * 18 + lz) * 18 + lx];
+    if idx == u32::MAX {
+        return true;
+    }
+    let c = palette[idx as usize].cull;
+    if c == CULL_EMPTY {
+        return false;
+    }
+    let base = (ly * 18 + lz) * 18 + lx;
+    face_occluded(c, apron_cull(palette, apron[base + 1]))
+        && face_occluded(c, apron_cull(palette, apron[base - 1]))
+        && up_face_occluded(c, apron_cull(palette, apron[base + 18 * 18]))
+        && face_occluded(c, apron_cull(palette, apron[base - 18 * 18]))
+        && face_occluded(c, apron_cull(palette, apron[base + 18]))
+        && face_occluded(c, apron_cull(palette, apron[base - 18]))
 }
 
 /// Mesh one 16³ sub-chunk whose interior blocks are all `Air | FastOpaqueCube`.
@@ -1352,63 +1418,100 @@ fn mesh_subchunk_16_complex(
         bmax[2] = bmax[2].max(wz as f32 + 1.0);
     };
 
-    // Collect exposed blocks inside 16³ + any apron cell adjacent to an interior block.
+    // Check whether any entity lies in this 16³ sub-chunk.
+    let mut subchunk_entities: Vec<(i32, i32, i32, InputBlock)> = Vec::new();
+    for entity in &job.region.entities {
+        let ex = entity.position.0.floor() as i32;
+        let ey = entity.position.1.floor() as i32;
+        let ez = entity.position.2.floor() as i32;
+        if ex >= bx && ex < bx + 16 && ey >= by && ey < by + 16 && ez >= bz && ez < bz + 16 {
+            subchunk_entities.push((ex, ey, ez, entity_to_input_block(entity)));
+        }
+    }
+    let has_entities = !subchunk_entities.is_empty();
+
+    // Mark every exposed interior block (in 1..=16) and mark its entire 3×3×3
+    // neighborhood (in 0..18) as needed in `SubChunkBlockSource`. Passing buried
+    // neighbors of exposed blocks guarantees exact face culling (especially for
+    // adjacent transparent blocks like water/glass), fluid corner heights, and
+    // 26-neighbor AO, while `exposed` ensures triangles owned by those buried
+    // neighbor blocks are discarded afterwards.
+    let mut exposed = [false; 18 * 18 * 18];
+    let mut needed = [false; 18 * 18 * 18];
+    let mut any_exposed = has_entities;
+
+    for ly in 1..=16usize {
+        let wy = by - 1 + ly as i32;
+        for lz in 1..=16usize {
+            let wz = bz - 1 + lz as i32;
+            for lx in 1..=16usize {
+                let idx = cell(lx, ly, lz);
+                if idx == u32::MAX || matches!(job.palette[idx as usize].kind, MeshKind::Air) {
+                    continue;
+                }
+                let wx = bx - 1 + lx as i32;
+                let is_exp = has_entities
+                    || job.head_overrides.contains_key(&(wx, wy, wz))
+                    || !is_buried_in_apron(&job.palette, apron, lx, ly, lz);
+                if is_exp {
+                    exposed[(ly * 18 + lz) * 18 + lx] = true;
+                    any_exposed = true;
+                    for ny in (ly - 1)..=(ly + 1) {
+                        for nz in (lz - 1)..=(lz + 1) {
+                            let row = (ny * 18 + nz) * 18;
+                            needed[row + lx - 1] = true;
+                            needed[row + lx] = true;
+                            needed[row + lx + 1] = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !any_exposed {
+        return Ok(());
+    }
+
+    // Collect every needed non-air block from the 18³ apron.
     for ly in 0..18usize {
         let wy = by - 1 + ly as i32;
         for lz in 0..18usize {
             let wz = bz - 1 + lz as i32;
+            let row = (ly * 18 + lz) * 18;
             for lx in 0..18usize {
-                let idx = cell(lx, ly, lz);
-                if idx == u32::MAX {
+                if !needed[row + lx] {
                     continue;
                 }
-                let entry = job.palette[idx as usize];
-                if matches!(entry.kind, MeshKind::Air) {
+                let idx = apron[row + lx];
+                if idx == u32::MAX || matches!(job.palette[idx as usize].kind, MeshKind::Air) {
                     continue;
                 }
                 let wx = bx - 1 + lx as i32;
                 let inside = (1..=16).contains(&lx)
                     && (1..=16).contains(&ly)
                     && (1..=16).contains(&lz);
-                if inside {
-                    // Skip fully buried interior blocks!
-                    if entry.cull != CULL_EMPTY {
-                        let buried = face_occluded(entry.cull, apron_cull(&job.palette, cell(lx + 1, ly, lz)))
-                            && face_occluded(entry.cull, apron_cull(&job.palette, cell(lx - 1, ly, lz)))
-                            && face_occluded(entry.cull, apron_cull(&job.palette, cell(lx, ly + 1, lz)))
-                            && face_occluded(entry.cull, apron_cull(&job.palette, cell(lx, ly - 1, lz)))
-                            && face_occluded(entry.cull, apron_cull(&job.palette, cell(lx, ly, lz + 1)))
-                            && face_occluded(entry.cull, apron_cull(&job.palette, cell(lx, ly, lz - 1)));
-                        if buried {
-                            continue;
-                        }
-                    }
-                    let final_idx = if let Some(head) = job.head_overrides.get(&(wx, wy, wz)) {
+                let final_idx = if inside {
+                    if let Some(head) = job.head_overrides.get(&(wx, wy, wz)) {
                         let ei = base_pal_len + extra_palette.len() as u32;
                         extra_palette.push(head.clone());
                         ei
                     } else {
                         idx
-                    };
-                    push_block(wx, wy, wz, final_idx);
+                    }
                 } else {
-                    // Apron cell: include if opaque/transparent or liquid so culling/AO/water matches.
-                    push_block(wx, wy, wz, idx);
-                }
+                    idx
+                };
+                push_block(wx, wy, wz, final_idx);
             }
         }
     }
 
     // Add entities located in this 16³ sub-chunk.
-    for entity in &job.region.entities {
-        let ex = entity.position.0.floor() as i32;
-        let ey = entity.position.1.floor() as i32;
-        let ez = entity.position.2.floor() as i32;
-        if ex >= bx && ex < bx + 16 && ey >= by && ey < by + 16 && ez >= bz && ez < bz + 16 {
-            let ei = base_pal_len + extra_palette.len() as u32;
-            extra_palette.push(entity_to_input_block(entity));
-            push_block(ex, ey, ez, ei);
-        }
+    for (ex, ey, ez, input) in subchunk_entities {
+        let ei = base_pal_len + extra_palette.len() as u32;
+        extra_palette.push(input);
+        push_block(ex, ey, ez, ei);
     }
 
     if blocks.is_empty() {
@@ -1425,22 +1528,25 @@ fn mesh_subchunk_16_complex(
         .mesh(&source)
         .map_err(|e| MeshError::Meshing(e.to_string()))?;
 
-    // Keep only triangles whose inward-nudged centroid lies inside [bx-0.5, bx+15.5).
+    // Keep only triangles whose inward-nudged centroid lies inside [bx-0.5, bx+15.5)
+    // and belongs to an exposed interior block (skipping helper neighbor faces).
     let clip_min = [bx as f32 - 0.5, by as f32 - 0.5, bz as f32 - 0.5];
     let clip_max = [
         (bx + 16) as f32 - 0.5,
         (by + 16) as f32 - 0.5,
         (bz + 16) as f32 - 0.5,
     ];
+    let owner_mask = (!has_entities).then_some(([bx, by, bz], &exposed));
 
-    opaque.push_mesher_layer(&output.opaque_mesh, chunk_origin, inv_scale, clip_min, clip_max)?;
-    cutout.push_mesher_layer(&output.cutout_mesh, chunk_origin, inv_scale, clip_min, clip_max)?;
+    opaque.push_mesher_layer(&output.opaque_mesh, chunk_origin, inv_scale, clip_min, clip_max, owner_mask)?;
+    cutout.push_mesher_layer(&output.cutout_mesh, chunk_origin, inv_scale, clip_min, clip_max, owner_mask)?;
     transparent.push_mesher_layer(
         &output.transparent_mesh,
         chunk_origin,
         inv_scale,
         clip_min,
         clip_max,
+        owner_mask,
     )?;
     Ok(())
 }
@@ -1724,15 +1830,7 @@ impl<'a> Iterator for CompactChunkStream<'a> {
                                             MeshKind::FastOpaqueCube(_) => has_any = true,
                                             MeshKind::Complex => {
                                                 // Only trigger complex path if this block is exposed!
-                                                let c = pal[id as usize].cull;
-                                                let buried = c != CULL_EMPTY
-                                                    && face_occluded(c, apron_cull(pal, self.apron18[row + lx + 1]))
-                                                    && face_occluded(c, apron_cull(pal, self.apron18[row + lx - 1]))
-                                                    && face_occluded(c, apron_cull(pal, self.apron18[row + 18 + lx]))
-                                                    && face_occluded(c, apron_cull(pal, self.apron18[row - 18 + lx]))
-                                                    && face_occluded(c, apron_cull(pal, self.apron18[row + 18 * 18 + lx]))
-                                                    && face_occluded(c, apron_cull(pal, self.apron18[row - 18 * 18 + lx]));
-                                                if !buried {
+                                                if !is_buried_in_apron(pal, &self.apron18, lx, ly, lz) {
                                                     has_complex = true;
                                                     has_any = true;
                                                     break 'scan;
@@ -2037,20 +2135,20 @@ pub(super) fn collect_exposed_blocks_by_chunk(
                     if mc == CULL_EMPTY {
                         continue;
                     }
-                    let oc = |nc: Option<u8>| match nc {
-                        Some(CULL_OPAQUE) => true,
-                        Some(g) if g >= 2 && g == mc => true,
-                        _ => false,
-                    };
-                    let (ix, iy, iz) = (cx as isize, cy as isize, cz as isize);
-                    if oc(chunk_cull(ix + 1, iy, iz))
-                        && oc(chunk_cull(ix - 1, iy, iz))
-                        && oc(chunk_cull(ix, iy + 1, iz))
-                        && oc(chunk_cull(ix, iy - 1, iz))
-                        && oc(chunk_cull(ix, iy, iz + 1))
-                        && oc(chunk_cull(ix, iy, iz - 1))
-                    {
-                        continue;
+                    // Only skip uniform opaque chunks deep inside solid opaque volumes;
+                    // uniform transparent chunks may border exposed transparent blocks
+                    // that need their neighbor present to cull inner faces.
+                    if mc == CULL_OPAQUE {
+                        let (ix, iy, iz) = (cx as isize, cy as isize, cz as isize);
+                        if chunk_cull(ix + 1, iy, iz) == Some(CULL_OPAQUE)
+                            && chunk_cull(ix - 1, iy, iz) == Some(CULL_OPAQUE)
+                            && chunk_cull(ix, iy + 1, iz) == Some(CULL_OPAQUE)
+                            && chunk_cull(ix, iy - 1, iz) == Some(CULL_OPAQUE)
+                            && chunk_cull(ix, iy, iz + 1) == Some(CULL_OPAQUE)
+                            && chunk_cull(ix, iy, iz - 1) == Some(CULL_OPAQUE)
+                        {
+                            continue;
+                        }
                     }
                 }
                 let bx = origin.0 + (cx as i32) * 16;
@@ -2068,7 +2166,9 @@ pub(super) fn collect_exposed_blocks_by_chunk(
                                 continue;
                             }
                             let c = cull_table[id as usize];
-                            if c != CULL_EMPTY {
+                            // Only drop fully opaque interior blocks surrounded by 6 opaque
+                            // blocks; keep transparent blocks so neighbors cull inner faces.
+                            if c == CULL_OPAQUE {
                                 let nc = |v: u32| {
                                     if v == u32::MAX {
                                         CULL_EMPTY
@@ -2076,12 +2176,12 @@ pub(super) fn collect_exposed_blocks_by_chunk(
                                         cull_table[v as usize]
                                     }
                                 };
-                                if face_occluded(c, nc(apron[row + lx + 1]))
-                                    && face_occluded(c, nc(apron[row + lx - 1]))
-                                    && face_occluded(c, nc(apron[row + 18 + lx]))
-                                    && face_occluded(c, nc(apron[row - 18 + lx]))
-                                    && face_occluded(c, nc(apron[row + 18 * 18 + lx]))
-                                    && face_occluded(c, nc(apron[row - 18 * 18 + lx]))
+                                if nc(apron[row + lx + 1]) == CULL_OPAQUE
+                                    && nc(apron[row + lx - 1]) == CULL_OPAQUE
+                                    && nc(apron[row + 18 + lx]) == CULL_OPAQUE
+                                    && nc(apron[row - 18 + lx]) == CULL_OPAQUE
+                                    && nc(apron[row + 18 * 18 + lx]) == CULL_OPAQUE
+                                    && nc(apron[row - 18 * 18 + lx]) == CULL_OPAQUE
                                 {
                                     continue;
                                 }
@@ -2219,5 +2319,131 @@ mod tests {
         // Fast greedy path emits 4 verts per 2 tris (verts == 2 * tris), and compresses 32x32 faces heavily!
         assert_eq!(verts, tris * 2, "must use fast greedy quads, not complex fallback");
         assert!(tris <= 64, "expected greedy compression on 32^3 box, got {tris} tris");
+    }
+
+    fn count_stream_layer_tris(
+        schem: &UniversalSchematic,
+        pack: &ResourcePackSource,
+    ) -> (usize, usize, usize) {
+        let mut stream = schem
+            .stream_compact_chunks(pack, &MeshConfig::default(), 1)
+            .unwrap();
+        let _ = stream.take_atlas().unwrap();
+        let (mut op, mut cut, mut tr) = (0usize, 0usize, 0usize);
+        for chunk in stream {
+            let c = chunk.unwrap();
+            op += c.opaque.iter().map(|b| b.indices.len() / 3).sum::<usize>();
+            cut += c.cutout.iter().map(|b| b.indices.len() / 3).sum::<usize>();
+            tr += c.transparent.iter().map(|b| b.indices.len() / 3).sum::<usize>();
+        }
+        (op, cut, tr)
+    }
+
+    fn test_transparent_pack() -> ResourcePackSource {
+        let mut pack = ResourcePackSource::builtin_procedural();
+        let add_translucent = |pack: &mut ResourcePackSource, name: &str, rgba: [u8; 4]| {
+            let block = format!("minecraft:{name}");
+            let tex = format!("minecraft:block/{name}");
+            let bs = format!(r#"{{"variants":{{"":{{"model":"{tex}"}}}}}}"#);
+            let model = format!(
+                r##"{{"textures":{{"all":"{tex}"}},"elements":[{{"from":[0,0,0],"to":[16,16,16],"faces":{{"down":{{"texture":"#all","cullface":"down"}},"up":{{"texture":"#all","cullface":"up"}},"north":{{"texture":"#all","cullface":"north"}},"south":{{"texture":"#all","cullface":"south"}},"west":{{"texture":"#all","cullface":"west"}},"east":{{"texture":"#all","cullface":"east"}}}}}}]}}"##
+            );
+            let mut pixels = Vec::with_capacity(16 * 16 * 4);
+            for _ in 0..(16 * 16) {
+                pixels.extend_from_slice(&rgba);
+            }
+            pack.add_blockstate_json(&block, &bs).unwrap();
+            pack.add_model_json(&tex, &model).unwrap();
+            pack.add_texture(&tex, 16, 16, pixels).unwrap();
+        };
+        add_translucent(&mut pack, "glass", [220, 240, 255, 110]);
+        add_translucent(&mut pack, "white_stained_glass", [255, 255, 255, 140]);
+        add_translucent(&mut pack, "red_stained_glass", [220, 60, 60, 140]);
+        add_translucent(&mut pack, "ice", [160, 200, 255, 160]);
+        pack
+    }
+
+    #[test]
+    fn transparent_solids_cull_inner_faces_across_16_and_32_chunk_borders() {
+        let pack = test_transparent_pack();
+
+        // 1. Solid glass sphere (radius 10 -> spans 16³ sub-chunk borders)
+        let mut glass_sphere = UniversalSchematic::new("GlassSphere".to_string());
+        for y in -10..=10 {
+            for z in -10..=10 {
+                for x in -10..=10 {
+                    if x * x + y * y + z * z <= 100 {
+                        let _ = glass_sphere.set_block_from_string(x + 10, y + 10, z + 10, "minecraft:glass");
+                    }
+                }
+            }
+        }
+        let ref_mesh = glass_sphere.to_mesh(&pack, &MeshConfig::default()).unwrap();
+        let ref_tr = ref_mesh.transparent.indices.len() / 3;
+        assert!(ref_tr > 1000, "reference glass sphere must have outer shell tris");
+        let (op, cut, tr) = count_stream_layer_tris(&glass_sphere, &pack);
+        assert_eq!(op, 0);
+        assert_eq!(cut, 0);
+        assert_eq!(
+            tr, ref_tr,
+            "glass sphere must emit zero inner faces (stream={tr} vs ref={ref_tr})"
+        );
+
+        // 2. Solid 36x20x36 glass box spanning both 16³ and 32³ chunk borders
+        let mut glass_box = UniversalSchematic::new("GlassBox".to_string());
+        glass_box.fill_cuboid_str((0, 0, 0), (35, 19, 35), "minecraft:glass");
+        let (op, cut, tr) = count_stream_layer_tris(&glass_box, &pack);
+        let expected_outer_tris = 2 * (36 * 36 * 2 + 36 * 20 * 4);
+        assert_eq!(op, 0);
+        assert_eq!(cut, 0);
+        assert_eq!(
+            tr, expected_outer_tris,
+            "36x20x36 glass box must emit only outer shell ({expected_outer_tris} tris), got {tr}"
+        );
+    }
+
+    #[test]
+    fn water_and_mixed_transparent_vs_opaque_culling_matches_reference_across_chunk_borders() {
+        let pack = test_transparent_pack();
+
+        // 1. Solid water pool crossing 16 and 32 borders, with an opaque roof over part of it
+        let mut water = UniversalSchematic::new("WaterPool".to_string());
+        water.fill_cuboid_str((0, 0, 0), (33, 4, 33), "minecraft:water");
+        water.fill_cuboid_str((14, 5, 14), (19, 5, 19), "minecraft:stone");
+        let ref_water = water.to_mesh(&pack, &MeshConfig::default()).unwrap();
+        let (_, _, stream_water_tr) = count_stream_layer_tris(&water, &pack);
+        let ref_water_tr = ref_water.transparent.indices.len() / 3;
+        assert!(ref_water_tr > 2000, "water pool must produce visible outer surface");
+        assert_eq!(
+            stream_water_tr, ref_water_tr,
+            "water pool transparent tris must match reference (stream={stream_water_tr} vs ref={ref_water_tr})"
+        );
+
+        // 2. Mixed transparent kinds side by side + against opaque across 16 and 32 borders
+        let mut mixed = UniversalSchematic::new("MixedTransparent".to_string());
+        // Clear glass touching white_stained_glass (different groups -> face KEPT)
+        // white_stained_glass touching red_stained_glass (same stained_glass group -> face CULLED)
+        // glass touching water (different groups -> face KEPT)
+        // glass & water touching stone (opaque culls transparent face, stone emits face into transparent)
+        mixed.fill_cuboid_str((12, 0, 12), (19, 7, 19), "minecraft:glass");
+        mixed.fill_cuboid_str((20, 0, 12), (27, 7, 19), "minecraft:white_stained_glass");
+        mixed.fill_cuboid_str((28, 0, 12), (35, 7, 19), "minecraft:red_stained_glass");
+        mixed.fill_cuboid_str((12, 0, 20), (19, 7, 27), "minecraft:water");
+        mixed.fill_cuboid_str((12, 0, 28), (19, 7, 35), "minecraft:ice");
+        mixed.fill_cuboid_str((20, 0, 20), (35, 7, 35), "minecraft:stone");
+
+        let ref_mixed = mixed.to_mesh(&pack, &MeshConfig::default()).unwrap();
+        let (_, stream_cut, stream_tr) = count_stream_layer_tris(&mixed, &pack);
+        let ref_cut = ref_mixed.cutout.indices.len() / 3;
+        let ref_tr = ref_mixed.transparent.indices.len() / 3;
+        assert!(ref_tr > 500, "mixed transparent scene must produce transparent tris");
+        assert_eq!(
+            stream_cut, ref_cut,
+            "mixed transparent cutout tris must match reference (stream={stream_cut} vs ref={ref_cut})"
+        );
+        assert_eq!(
+            stream_tr, ref_tr,
+            "mixed transparent tris must match reference (stream={stream_tr} vs ref={ref_tr})"
+        );
     }
 }
