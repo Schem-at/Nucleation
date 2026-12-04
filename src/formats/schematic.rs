@@ -876,7 +876,7 @@ fn stream_sponge_block_data<W: std::io::Write>(
             for z in bbox.min.2..=bbox.max.2 {
                 row_buf.clear();
                 for (_, seg) in storage.row(y, z, min_x, max_x) {
-                    for &orig_id in seg {
+                    for &orig_id in seg.iter() {
                         let mapped = match mapping {
                             Some(m) => m.get(orig_id as usize).copied().unwrap_or(0) as u32,
                             None => orig_id,

@@ -13,82 +13,401 @@ const CELLS: usize = SIDE * SIDE * SIDE;
 
 #[derive(Debug, Clone)]
 enum Chunk {
-    /// Every cell holds the value; kept as a full row so rows can be lent out.
-    Uniform([u32; SIDE]),
-    /// Cells y-major, then z, then x (x fastest).
+    /// Every cell holds the value.
+    Uniform(u32),
+    /// 4-bit packed palette indices (2 KiB: low nibble = even cell, high nibble = odd cell).
+    Nibbles(Box<[u8; CELLS / 2]>),
+    /// 8-bit palette indices (4 KiB).
+    Bytes(Box<[u8; CELLS]>),
+    /// Full 32-bit palette indices (16 KiB).
     Cells(Box<[u32; CELLS]>),
 }
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum ChunkRef<'a> {
+pub(crate) enum ChunkRef {
     Uniform(u32),
-    Cells(&'a [u32; CELLS]),
+    NonUniform,
+}
+
+/// Borrowed or unpacked-on-stack row segment (zero heap allocation).
+#[derive(Clone, Copy)]
+pub(crate) enum RowSeg<'a> {
+    Borrowed(&'a [u32]),
+    Inline { buf: [u32; SIDE], len: usize },
+}
+
+impl std::ops::Deref for RowSeg<'_> {
+    type Target = [u32];
+
+    #[inline(always)]
+    fn deref(&self) -> &[u32] {
+        match self {
+            RowSeg::Borrowed(s) => s,
+            RowSeg::Inline { buf, len } => &buf[..*len],
+        }
+    }
+}
+
+fn try_alloc_nibbles(fill: u32) -> Result<Box<[u8; CELLS / 2]>, String> {
+    let byte = ((fill as u8) & 0x0f) | (((fill as u8) & 0x0f) << 4);
+    let mut vec = Vec::new();
+    vec.try_reserve_exact(CELLS / 2)
+        .map_err(|e| format!("Cannot allocate 4-bit 16x16x16 chunk: {e}"))?;
+    vec.resize(CELLS / 2, byte);
+    vec.into_boxed_slice()
+        .try_into()
+        .map_err(|_| "Chunk length mismatch".to_string())
+}
+
+fn try_alloc_bytes(fill: u32) -> Result<Box<[u8; CELLS]>, String> {
+    let mut vec = Vec::new();
+    vec.try_reserve_exact(CELLS)
+        .map_err(|e| format!("Cannot allocate 8-bit 16x16x16 chunk: {e}"))?;
+    vec.resize(CELLS, fill as u8);
+    vec.into_boxed_slice()
+        .try_into()
+        .map_err(|_| "Chunk length mismatch".to_string())
+}
+
+fn try_alloc_cells(fill: u32) -> Result<Box<[u32; CELLS]>, String> {
+    let mut vec = Vec::new();
+    vec.try_reserve_exact(CELLS)
+        .map_err(|e| format!("Cannot allocate 32-bit 16x16x16 chunk: {e}"))?;
+    vec.resize(CELLS, fill);
+    vec.into_boxed_slice()
+        .try_into()
+        .map_err(|_| "Chunk length mismatch".to_string())
 }
 
 impl Chunk {
+    #[inline(always)]
     fn uniform(value: u32) -> Self {
-        Chunk::Uniform([value; SIDE])
+        Chunk::Uniform(value)
+    }
+
+    /// Compact a 16³ cell array into the narrowest representation (`Uniform`,
+    /// 4-bit `Nibbles`, 8-bit `Bytes`, or 32-bit `Cells`).
+    fn from_cells_array(cells: Box<[u32; CELLS]>) -> Self {
+        let first = cells[0];
+        let mut all_same = true;
+        let mut max_val = first;
+        for &v in cells.iter() {
+            if v != first {
+                all_same = false;
+            }
+            if v > max_val {
+                max_val = v;
+            }
+        }
+        if all_same {
+            return Chunk::Uniform(first);
+        }
+        if max_val <= 15 {
+            if let Ok(mut nibs) = try_alloc_nibbles(0) {
+                for (i, pair) in cells.chunks_exact(2).enumerate() {
+                    nibs[i] = (pair[0] as u8) | ((pair[1] as u8) << 4);
+                }
+                return Chunk::Nibbles(nibs);
+            }
+        } else if max_val <= 255 {
+            if let Ok(mut bytes) = try_alloc_bytes(0) {
+                for (dst, &src) in bytes.iter_mut().zip(cells.iter()) {
+                    *dst = src as u8;
+                }
+                return Chunk::Bytes(bytes);
+            }
+        }
+        Chunk::Cells(cells)
     }
 
     #[allow(dead_code)]
     #[inline(always)]
-    fn as_ref(&self) -> ChunkRef<'_> {
+    fn as_ref(&self) -> ChunkRef {
         match self {
-            Chunk::Uniform(values) => ChunkRef::Uniform(values[0]),
-            Chunk::Cells(cells) => ChunkRef::Cells(cells),
+            Chunk::Uniform(v) => ChunkRef::Uniform(*v),
+            Chunk::Nibbles(_) | Chunk::Bytes(_) | Chunk::Cells(_) => ChunkRef::NonUniform,
         }
     }
 
     #[inline(always)]
     fn get(&self, local: usize) -> u32 {
         match self {
-            Chunk::Uniform(row) => row[0],
+            Chunk::Uniform(v) => *v,
+            Chunk::Nibbles(nibs) => {
+                let b = nibs[local >> 1];
+                if (local & 1) == 0 {
+                    (b & 0x0f) as u32
+                } else {
+                    (b >> 4) as u32
+                }
+            }
+            Chunk::Bytes(bytes) => bytes[local] as u32,
             Chunk::Cells(cells) => cells[local],
         }
     }
 
     #[inline(always)]
-    fn row(&self, row: usize) -> &[u32] {
+    fn row_seg(&self, row: usize, offset: usize, len: usize) -> RowSeg<'_> {
         match self {
-            Chunk::Uniform(values) => values,
-            Chunk::Cells(cells) => &cells[row * SIDE..row * SIDE + SIDE],
+            Chunk::Uniform(v) => RowSeg::Inline {
+                buf: [*v; SIDE],
+                len,
+            },
+            Chunk::Nibbles(nibs) => {
+                let mut buf = [0u32; SIDE];
+                let base = row * SIDE + offset;
+                if (base & 1) == 0 && (len & 1) == 0 {
+                    let mut out = 0;
+                    for &b in &nibs[base >> 1..(base + len) >> 1] {
+                        buf[out] = (b & 0x0f) as u32;
+                        buf[out + 1] = (b >> 4) as u32;
+                        out += 2;
+                    }
+                } else {
+                    for i in 0..len {
+                        let idx = base + i;
+                        let b = nibs[idx >> 1];
+                        buf[i] = if (idx & 1) == 0 {
+                            (b & 0x0f) as u32
+                        } else {
+                            (b >> 4) as u32
+                        };
+                    }
+                }
+                RowSeg::Inline { buf, len }
+            }
+            Chunk::Bytes(bytes) => {
+                let mut buf = [0u32; SIDE];
+                let src = &bytes[row * SIDE + offset..row * SIDE + offset + len];
+                for (d, &s) in buf[..len].iter_mut().zip(src) {
+                    *d = s as u32;
+                }
+                RowSeg::Inline { buf, len }
+            }
+            Chunk::Cells(cells) => {
+                RowSeg::Borrowed(&cells[row * SIDE + offset..row * SIDE + offset + len])
+            }
         }
     }
 
-    fn cells_mut(&mut self) -> &mut [u32; CELLS] {
-        if let Chunk::Uniform(values) = self {
-            *self = Chunk::Cells(Box::new([values[0]; CELLS]));
+    fn upgrade_to_bytes(&mut self) -> Result<&mut [u8; CELLS], String> {
+        match self {
+            Chunk::Uniform(fill) => {
+                let boxed = try_alloc_bytes(*fill)?;
+                *self = Chunk::Bytes(boxed);
+            }
+            Chunk::Nibbles(nibs) => {
+                let mut boxed = try_alloc_bytes(0)?;
+                for (i, &b) in nibs.iter().enumerate() {
+                    boxed[i * 2] = b & 0x0f;
+                    boxed[i * 2 + 1] = b >> 4;
+                }
+                *self = Chunk::Bytes(boxed);
+            }
+            Chunk::Bytes(_) => {}
+            Chunk::Cells(_) => unreachable!("cannot downgrade Cells to Bytes"),
         }
         match self {
-            Chunk::Cells(cells) => cells,
-            Chunk::Uniform(_) => unreachable!(),
+            Chunk::Bytes(bytes) => Ok(bytes),
+            _ => unreachable!(),
         }
     }
 
     fn try_cells_mut(&mut self) -> Result<&mut [u32; CELLS], String> {
-        if let Chunk::Uniform(values) = self {
-            let fill = values[0];
-            let mut vec = Vec::new();
-            vec.try_reserve_exact(CELLS)
-                .map_err(|e| format!("Cannot allocate 16x16x16 chunk: {e}"))?;
-            vec.resize(CELLS, fill);
-            let boxed: Box<[u32; CELLS]> = vec
-                .into_boxed_slice()
-                .try_into()
-                .map_err(|_| "Chunk length mismatch".to_string())?;
-            *self = Chunk::Cells(boxed);
+        match self {
+            Chunk::Uniform(fill) => {
+                let boxed = try_alloc_cells(*fill)?;
+                *self = Chunk::Cells(boxed);
+            }
+            Chunk::Nibbles(nibs) => {
+                let mut boxed = try_alloc_cells(0)?;
+                for (i, &b) in nibs.iter().enumerate() {
+                    boxed[i * 2] = (b & 0x0f) as u32;
+                    boxed[i * 2 + 1] = (b >> 4) as u32;
+                }
+                *self = Chunk::Cells(boxed);
+            }
+            Chunk::Bytes(bytes) => {
+                let mut boxed = try_alloc_cells(0)?;
+                for (dst, &src) in boxed.iter_mut().zip(bytes.iter()) {
+                    *dst = src as u32;
+                }
+                *self = Chunk::Cells(boxed);
+            }
+            Chunk::Cells(_) => {}
         }
         match self {
             Chunk::Cells(cells) => Ok(cells),
+            _ => unreachable!(),
+        }
+    }
+
+    fn cells_mut(&mut self) -> &mut [u32; CELLS] {
+        self.try_cells_mut()
+            .expect("out of memory upgrading 16x16x16 chunk")
+    }
+
+    /// Write a contiguous row segment `seg` starting at `row_idx * 16 + offset`,
+    /// keeping the narrowest chunk representation (`Nibbles` <= 15, `Bytes` <= 255, else `Cells`).
+    fn try_write_row_seg(&mut self, row_idx: usize, offset: usize, seg: &[u32]) -> Result<(), String> {
+        let seg_max = seg.iter().copied().max().unwrap_or(0);
+        let start = row_idx * SIDE + offset;
+
+        if let Chunk::Uniform(fill) = *self {
+            let max_v = fill.max(seg_max);
+            if max_v <= 15 {
+                *self = Chunk::Nibbles(try_alloc_nibbles(fill)?);
+            } else if max_v <= 255 {
+                *self = Chunk::Bytes(try_alloc_bytes(fill)?);
+            } else {
+                *self = Chunk::Cells(try_alloc_cells(fill)?);
+            }
+        } else if matches!(self, Chunk::Nibbles(_)) && seg_max > 15 {
+            if seg_max <= 255 {
+                self.upgrade_to_bytes()?;
+            } else {
+                self.try_cells_mut()?;
+            }
+        } else if matches!(self, Chunk::Bytes(_)) && seg_max > 255 {
+            self.try_cells_mut()?;
+        }
+
+        match self {
             Chunk::Uniform(_) => unreachable!(),
+            Chunk::Nibbles(nibs) => {
+                if (start & 1) == 0 && (seg.len() & 1) == 0 {
+                    let base = start >> 1;
+                    for (i, pair) in seg.chunks_exact(2).enumerate() {
+                        nibs[base + i] = (pair[0] as u8) | ((pair[1] as u8) << 4);
+                    }
+                } else {
+                    for (i, &v) in seg.iter().enumerate() {
+                        let idx = start + i;
+                        let b = &mut nibs[idx >> 1];
+                        if (idx & 1) == 0 {
+                            *b = (*b & 0xf0) | (v as u8);
+                        } else {
+                            *b = (*b & 0x0f) | ((v as u8) << 4);
+                        }
+                    }
+                }
+            }
+            Chunk::Bytes(bytes) => {
+                for (dst, &v) in bytes[start..start + seg.len()].iter_mut().zip(seg) {
+                    *dst = v as u8;
+                }
+            }
+            Chunk::Cells(cells) => {
+                cells[start..start + seg.len()].copy_from_slice(seg);
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn set_cell(&mut self, local: usize, value: u32) -> u32 {
+        match self {
+            Chunk::Uniform(fill) => {
+                let prev = *fill;
+                if prev == value {
+                    return prev;
+                }
+                let max_v = prev.max(value);
+                if max_v <= 15 {
+                    let mut nibs = try_alloc_nibbles(prev).expect("out of memory allocating 4-bit chunk");
+                    let b = &mut nibs[local >> 1];
+                    if (local & 1) == 0 {
+                        *b = (*b & 0xf0) | (value as u8);
+                    } else {
+                        *b = (*b & 0x0f) | ((value as u8) << 4);
+                    }
+                    *self = Chunk::Nibbles(nibs);
+                } else if max_v <= 255 {
+                    let mut bytes = try_alloc_bytes(prev).expect("out of memory allocating 8-bit chunk");
+                    bytes[local] = value as u8;
+                    *self = Chunk::Bytes(bytes);
+                } else {
+                    let mut cells = try_alloc_cells(prev).expect("out of memory allocating 32-bit chunk");
+                    cells[local] = value;
+                    *self = Chunk::Cells(cells);
+                }
+                prev
+            }
+            Chunk::Nibbles(nibs) => {
+                let b = &mut nibs[local >> 1];
+                let prev = if (local & 1) == 0 {
+                    (*b & 0x0f) as u32
+                } else {
+                    (*b >> 4) as u32
+                };
+                if value <= 15 {
+                    if (local & 1) == 0 {
+                        *b = (*b & 0xf0) | (value as u8);
+                    } else {
+                        *b = (*b & 0x0f) | ((value as u8) << 4);
+                    }
+                } else if value <= 255 {
+                    let bytes = self.upgrade_to_bytes().expect("out of memory upgrading chunk");
+                    bytes[local] = value as u8;
+                } else {
+                    self.cells_mut()[local] = value;
+                }
+                prev
+            }
+            Chunk::Bytes(bytes) => {
+                let prev = bytes[local] as u32;
+                if value <= 255 {
+                    bytes[local] = value as u8;
+                } else {
+                    self.cells_mut()[local] = value;
+                }
+                prev
+            }
+            Chunk::Cells(cells) => std::mem::replace(&mut cells[local], value),
+        }
+    }
+
+    fn count_matching(&self, target: u32) -> i64 {
+        match self {
+            Chunk::Uniform(v) => {
+                if *v == target {
+                    CELLS as i64
+                } else {
+                    0
+                }
+            }
+            Chunk::Nibbles(nibs) => {
+                if target > 15 {
+                    return 0;
+                }
+                let t = target as u8;
+                let mut count = 0i64;
+                for &b in nibs.iter() {
+                    if (b & 0x0f) == t {
+                        count += 1;
+                    }
+                    if (b >> 4) == t {
+                        count += 1;
+                    }
+                }
+                count
+            }
+            Chunk::Bytes(bytes) => {
+                if target > 255 {
+                    return 0;
+                }
+                let t = target as u8;
+                bytes.iter().filter(|&&c| c == t).count() as i64
+            }
+            Chunk::Cells(cells) => cells.iter().filter(|&&c| c == target).count() as i64,
         }
     }
 
     fn uniform_value(&self) -> Option<u32> {
         match self {
-            Chunk::Uniform(values) => Some(values[0]),
-            Chunk::Cells(_) => None,
+            Chunk::Uniform(v) => Some(*v),
+            Chunk::Nibbles(_) | Chunk::Bytes(_) | Chunk::Cells(_) => None,
         }
     }
 }
@@ -117,7 +436,7 @@ pub(crate) struct ChunkRow<'a> {
 }
 
 impl<'a> Iterator for ChunkRow<'a> {
-    type Item = (i32, &'a [u32]);
+    type Item = (i32, RowSeg<'a>);
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
@@ -125,7 +444,7 @@ impl<'a> Iterator for ChunkRow<'a> {
             return None;
         }
         let len = (SIDE - self.offset).min((self.x1 - self.x) as usize + 1);
-        let cells = &self.chunks[self.chunk].row(self.row)[self.offset..self.offset + len];
+        let cells = self.chunks[self.chunk].row_seg(self.row, self.offset, len);
         let start = self.x;
         self.x += len as i32;
         self.chunk += 1;
@@ -211,25 +530,25 @@ impl Chunked {
                                     storage.chunks[chunk_idx] = Chunk::uniform(first);
                                     slab_state[slot] = 1;
                                 } else {
-                                    let dst = storage.chunks[chunk_idx].cells_mut();
-                                    dst[row_idx * SIDE..row_idx * SIDE + seg.len()]
-                                        .copy_from_slice(seg);
+                                    storage.chunks[chunk_idx]
+                                        .try_write_row_seg(row_idx, 0, seg)
+                                        .expect("out of memory building chunked storage");
                                     slab_state[slot] = 2;
                                 }
                             }
                             1 => {
                                 let u = storage.chunks[chunk_idx].uniform_value().unwrap();
                                 if !seg.iter().all(|&v| v == u) {
-                                    let dst = storage.chunks[chunk_idx].cells_mut();
-                                    dst[row_idx * SIDE..row_idx * SIDE + seg.len()]
-                                        .copy_from_slice(seg);
+                                    storage.chunks[chunk_idx]
+                                        .try_write_row_seg(row_idx, 0, seg)
+                                        .expect("out of memory building chunked storage");
                                     slab_state[slot] = 2;
                                 }
                             }
                             _ => {
-                                let dst = storage.chunks[chunk_idx].cells_mut();
-                                dst[row_idx * SIDE..row_idx * SIDE + seg.len()]
-                                    .copy_from_slice(seg);
+                                storage.chunks[chunk_idx]
+                                    .try_write_row_seg(row_idx, 0, seg)
+                                    .expect("out of memory building chunked storage");
                             }
                         }
                     }
@@ -348,25 +667,19 @@ impl Chunked {
                                     storage.chunks[chunk_idx] = Chunk::uniform(first);
                                     slab_state[slot] = 1;
                                 } else {
-                                    let dst = storage.chunks[chunk_idx].try_cells_mut()?;
-                                    dst[row_idx * SIDE..row_idx * SIDE + seg.len()]
-                                        .copy_from_slice(seg);
+                                    storage.chunks[chunk_idx].try_write_row_seg(row_idx, 0, seg)?;
                                     slab_state[slot] = 2;
                                 }
                             }
                             1 => {
                                 let u = storage.chunks[chunk_idx].uniform_value().unwrap();
                                 if !seg.iter().all(|&v| v == u) {
-                                    let dst = storage.chunks[chunk_idx].try_cells_mut()?;
-                                    dst[row_idx * SIDE..row_idx * SIDE + seg.len()]
-                                        .copy_from_slice(seg);
+                                    storage.chunks[chunk_idx].try_write_row_seg(row_idx, 0, seg)?;
                                     slab_state[slot] = 2;
                                 }
                             }
                             _ => {
-                                let dst = storage.chunks[chunk_idx].try_cells_mut()?;
-                                dst[row_idx * SIDE..row_idx * SIDE + seg.len()]
-                                    .copy_from_slice(seg);
+                                storage.chunks[chunk_idx].try_write_row_seg(row_idx, 0, seg)?;
                             }
                         }
                     }
@@ -504,25 +817,19 @@ impl Chunked {
                                     storage.chunks[chunk_idx] = Chunk::uniform(first);
                                     slab_state[slot] = 1;
                                 } else {
-                                    let dst = storage.chunks[chunk_idx].try_cells_mut()?;
-                                    dst[row_idx * SIDE..row_idx * SIDE + seg.len()]
-                                        .copy_from_slice(seg);
+                                    storage.chunks[chunk_idx].try_write_row_seg(row_idx, 0, seg)?;
                                     slab_state[slot] = 2;
                                 }
                             }
                             1 => {
                                 let u = storage.chunks[chunk_idx].uniform_value().unwrap();
                                 if !seg.iter().all(|&v| v == u) {
-                                    let dst = storage.chunks[chunk_idx].try_cells_mut()?;
-                                    dst[row_idx * SIDE..row_idx * SIDE + seg.len()]
-                                        .copy_from_slice(seg);
+                                    storage.chunks[chunk_idx].try_write_row_seg(row_idx, 0, seg)?;
                                     slab_state[slot] = 2;
                                 }
                             }
                             _ => {
-                                let dst = storage.chunks[chunk_idx].try_cells_mut()?;
-                                dst[row_idx * SIDE..row_idx * SIDE + seg.len()]
-                                    .copy_from_slice(seg);
+                                storage.chunks[chunk_idx].try_write_row_seg(row_idx, 0, seg)?;
                             }
                         }
                     }
@@ -538,7 +845,7 @@ impl Chunked {
 
     #[allow(dead_code)]
     #[inline]
-    pub(super) fn chunk_ref(&self, cx: usize, cy: usize, cz: usize) -> ChunkRef<'_> {
+    pub(super) fn chunk_ref(&self, cx: usize, cy: usize, cz: usize) -> ChunkRef {
         let (nx, _, nz) = self.dims;
         self.chunks[(cy * nz + cz) * nx + cx].as_ref()
     }
@@ -566,7 +873,7 @@ impl Chunked {
     ) {
         let (nx, _, nz) = self.dims;
         let idx = (cy * nz + cz) * nx + cx;
-        self.chunks[idx] = Chunk::Cells(cells);
+        self.chunks[idx] = Chunk::from_cells_array(cells);
     }
 
     /// Directly set an aligned 16³ chunk to a uniform value (zero allocation).
@@ -713,32 +1020,28 @@ impl Chunked {
                             }
                             continue;
                         }
-                        match chunk {
-                            Chunk::Uniform(u) => {
-                                let old_v = u[0];
-                                if old_v != value {
-                                    if old_v == air && !new_is_air {
-                                        air_delta += CELLS as i64;
-                                    } else if old_v != air && new_is_air {
-                                        air_delta -= CELLS as i64;
-                                        cleared = true;
-                                    }
-                                    *chunk = Chunk::uniform(value);
-                                }
-                            }
-                            Chunk::Cells(cells) => {
-                                let was_air = cells.iter().filter(|&&c| c == air).count() as i64;
-                                if new_is_air {
-                                    let was_non_air = CELLS as i64 - was_air;
-                                    air_delta -= was_non_air;
-                                    if was_non_air > 0 {
-                                        cleared = true;
-                                    }
-                                } else {
-                                    air_delta += was_air;
+                        if let Some(old_v) = chunk.uniform_value() {
+                            if old_v != value {
+                                if old_v == air && !new_is_air {
+                                    air_delta += CELLS as i64;
+                                } else if old_v != air && new_is_air {
+                                    air_delta -= CELLS as i64;
+                                    cleared = true;
                                 }
                                 *chunk = Chunk::uniform(value);
                             }
+                        } else {
+                            let was_air = chunk.count_matching(air);
+                            if new_is_air {
+                                let was_non_air = CELLS as i64 - was_air;
+                                air_delta -= was_non_air;
+                                if was_non_air > 0 {
+                                    cleared = true;
+                                }
+                            } else {
+                                air_delta += was_air;
+                            }
+                            *chunk = Chunk::uniform(value);
                         }
                         if !new_is_air {
                             any_non_air_written = true;
@@ -947,11 +1250,7 @@ impl Chunked {
     #[inline(always)]
     pub(super) fn set(&mut self, x: i32, y: i32, z: i32, value: u32) -> u32 {
         let (chunk, cell) = locate(self.local(x, y, z), self.dims);
-        let chunk = &mut self.chunks[chunk];
-        if chunk.uniform_value() == Some(value) {
-            return value;
-        }
-        std::mem::replace(&mut chunk.cells_mut()[cell], value)
+        self.chunks[chunk].set_cell(cell, value)
     }
 
     /// `(chunk index, cell row within the chunk, first x offset in the chunk)`
@@ -995,8 +1294,9 @@ impl Chunked {
             let part = &values[done..done + len];
             let target = &mut self.chunks[chunk];
             if target.uniform_value().is_none_or(|v| part.iter().any(|&p| p != v)) {
-                let start = row * SIDE + offset;
-                target.cells_mut()[start..start + len].copy_from_slice(part);
+                target
+                    .try_write_row_seg(row, offset, part)
+                    .expect("out of memory writing row");
             }
             done += len;
             chunk += 1;
@@ -1007,7 +1307,7 @@ impl Chunked {
     fn read_row(&self, y: i32, z: i32, x0: i32, x1: i32, out: &mut Vec<u32>) {
         out.clear();
         for (_, cells) in self.row(y, z, x0, x1) {
-            out.extend_from_slice(cells);
+            out.extend_from_slice(&cells);
         }
     }
 
@@ -1082,7 +1382,25 @@ impl Chunked {
         self.background = f(self.background);
         for chunk in &mut self.chunks {
             match chunk {
-                Chunk::Uniform(values) => *values = [f(values[0]); SIDE],
+                Chunk::Uniform(v) => *v = f(*v),
+                Chunk::Nibbles(_) | Chunk::Bytes(_) => {
+                    let mut tmp = Box::new([0u32; CELLS]);
+                    match chunk {
+                        Chunk::Nibbles(nibs) => {
+                            for (i, &b) in nibs.iter().enumerate() {
+                                tmp[i * 2] = f((b & 0x0f) as u32);
+                                tmp[i * 2 + 1] = f((b >> 4) as u32);
+                            }
+                        }
+                        Chunk::Bytes(bytes) => {
+                            for (dst, &b) in tmp.iter_mut().zip(bytes.iter()) {
+                                *dst = f(b as u32);
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                    *chunk = Chunk::from_cells_array(tmp);
+                }
                 Chunk::Cells(cells) => cells.iter_mut().for_each(|cell| *cell = f(*cell)),
             }
         }
@@ -1094,7 +1412,7 @@ impl Chunked {
         for y in area.min.1..=area.max.1 {
             for z in area.min.2..=area.max.2 {
                 for (_, cells) in self.row(y, z, area.min.0, area.max.0) {
-                    out.extend_from_slice(cells);
+                    out.extend_from_slice(&cells);
                 }
             }
         }
@@ -1205,10 +1523,11 @@ impl Chunked {
                 continue;
             }
             let (ox, oy, oz) = (lo.0 as i32, lo.1 as i32, lo.2 as i32);
+            let x_off = (x0 - ox) as usize;
+            let x_len = (x1 - x0 + 1) as usize;
             for y in y0..=y1 {
                 for z in z0..=z1 {
-                    let row = chunk.row((((y - oy) as usize) << 4) | (z - oz) as usize);
-                    let row = &row[(x0 - ox) as usize..=(x1 - ox) as usize];
+                    let row = chunk.row_seg((((y - oy) as usize) << 4) | (z - oz) as usize, x_off, x_len);
                     let row_count = row.iter().filter(|&&b| b != air).count();
                     if row_count == 0 {
                         continue;
@@ -1270,10 +1589,11 @@ impl Chunked {
                 continue;
             }
             let (ox, oy, oz) = (lo.0 as i32, lo.1 as i32, lo.2 as i32);
+            let x_off = (x0 - ox) as usize;
+            let x_len = (x1 - x0 + 1) as usize;
             for y in y0..=y1 {
                 for z in z0..=z1 {
-                    let row = chunk.row((((y - oy) as usize) << 4) | (z - oz) as usize);
-                    let row = &row[(x0 - ox) as usize..=(x1 - ox) as usize];
+                    let row = chunk.row_seg((((y - oy) as usize) << 4) | (z - oz) as usize, x_off, x_len);
                     let mut first: Option<i32> = None;
                     let mut last: i32 = 0;
                     for (dx, &b) in row.iter().enumerate() {
@@ -1327,5 +1647,72 @@ mod tests {
         storage.reverse_row(1, 2, -5, 40);
         assert_eq!(storage.get(-5, 1, 2), 50);
         assert_eq!(storage.content(0).0, 46);
+    }
+
+    #[test]
+    fn narrow_chunks_pack_nibbles_and_bytes_and_upgrade_losslessly() {
+        let bbox = BoundingBox::new((0, 0, 0), (31, 15, 15));
+        let mut storage = Chunked::new(bbox.clone(), 0).unwrap();
+
+        // Chunk (0,0,0): values in 0..=15 -> 4-bit Nibbles (2 KiB)
+        for y in 0..16 {
+            for z in 0..16 {
+                for x in 0..16 {
+                    storage.set(x, y, z, ((x + y + z) & 15) as u32);
+                }
+            }
+        }
+        assert!(matches!(storage.chunks[0], Chunk::Nibbles(_)));
+
+        // Chunk (1,0,0): values in 0..=200 -> 8-bit Bytes (4 KiB)
+        for y in 0..16 {
+            for z in 0..16 {
+                for x in 16..32 {
+                    storage.set(x, y, z, ((x * 7 + y * 3 + z) % 201) as u32);
+                }
+            }
+        }
+        assert!(matches!(storage.chunks[1], Chunk::Bytes(_)));
+
+        // Verify get() and row() across both chunks
+        for y in 0..16 {
+            for z in 0..16 {
+                let mut row_vals = Vec::new();
+                for (_, seg) in storage.row(y, z, 0, 31) {
+                    row_vals.extend_from_slice(&seg);
+                }
+                assert_eq!(row_vals.len(), 32);
+                for x in 0..16 {
+                    let exp = ((x + y + z) & 15) as u32;
+                    assert_eq!(storage.get(x, y, z), exp);
+                    assert_eq!(row_vals[x as usize], exp);
+                }
+                for x in 16..32 {
+                    let exp = ((x * 7 + y * 3 + z) % 201) as u32;
+                    assert_eq!(storage.get(x, y, z), exp);
+                    assert_eq!(row_vals[x as usize], exp);
+                }
+            }
+        }
+
+        // Upgrade Nibbles -> Bytes -> Cells losslessly
+        assert_eq!(storage.set(3, 4, 5, 42), ((3 + 4 + 5) & 15) as u32);
+        assert!(matches!(storage.chunks[0], Chunk::Bytes(_)));
+        assert_eq!(storage.get(3, 4, 5), 42);
+        assert_eq!(storage.get(2, 4, 5), ((2 + 4 + 5) & 15) as u32);
+
+        assert_eq!(storage.set(3, 4, 5, 1000), 42);
+        assert!(matches!(storage.chunks[0], Chunk::Cells(_)));
+        assert_eq!(storage.get(3, 4, 5), 1000);
+        assert_eq!(storage.get(4, 4, 5), ((4 + 4 + 5) & 15) as u32);
+
+        // set_aligned_chunk_cells compacts to Nibbles / Bytes / Uniform
+        let mut arr = Box::new([0u32; CELLS]);
+        for (i, v) in arr.iter_mut().enumerate() {
+            *v = (i & 7) as u32;
+        }
+        storage.set_aligned_chunk_cells(0, 0, 0, arr);
+        assert!(matches!(storage.chunks[0], Chunk::Nibbles(_)));
+        assert_eq!(storage.get(5, 0, 0), 5);
     }
 }

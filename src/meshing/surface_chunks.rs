@@ -1160,7 +1160,7 @@ fn uniform_16_cull(
                 None
             }
         }
-        ChunkRef::Cells(_) => None,
+        ChunkRef::NonUniform => None,
     }
 }
 
@@ -1231,7 +1231,7 @@ fn fill_apron_18(region: &Region, bx: i32, by: i32, bz: i32, apron: &mut [u32]) 
             let row_base = (ly * 18 + lz) * 18;
             for (seg_x, seg) in storage.row(y, z, x0, x1) {
                 let lx = (seg_x - (bx - 1)) as usize;
-                apron[row_base + lx..row_base + lx + seg.len()].copy_from_slice(seg);
+                apron[row_base + lx..row_base + lx + seg.len()].copy_from_slice(&seg);
             }
         }
     }
@@ -2124,7 +2124,7 @@ pub(super) fn collect_exposed_blocks_by_chunk(
                     None
                 }
             }
-            ChunkRef::Cells(_) => None,
+            ChunkRef::NonUniform => None,
         }
     };
 

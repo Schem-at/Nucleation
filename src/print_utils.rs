@@ -41,7 +41,7 @@ pub fn format_region(name: &str, region: &Region) -> String {
     output.push_str(&format!("    Size: {:?}\n", region.size));
     output.push_str("    Blocks:\n");
     for (start, y, z, cells) in region.bounded_rows() {
-        for (x, &block_palette_index) in (start..).zip(cells) {
+        for (x, &block_palette_index) in (start..).zip(cells.iter()) {
             let block_state = region.palette.get(block_palette_index as usize).unwrap();
             output.push_str(&format!(
                 "      {} @ {:?}: {:?}\n",

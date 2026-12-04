@@ -15,7 +15,7 @@ mod chunked;
 mod dense;
 
 use crate::bounding_box::BoundingBox;
-pub(crate) use chunked::ChunkRef;
+pub(crate) use chunked::{ChunkRef, RowSeg};
 use chunked::{ChunkRow, Chunked};
 use dense::Dense;
 use std::borrow::Cow;
@@ -39,12 +39,12 @@ pub(crate) enum Row<'a> {
 }
 
 impl<'a> Iterator for Row<'a> {
-    type Item = (i32, &'a [u32]);
+    type Item = (i32, RowSeg<'a>);
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         match self {
-            Row::Dense(row) => row.next(),
+            Row::Dense(row) => row.next().map(|(x, s)| (x, RowSeg::Borrowed(s))),
             Row::Chunked(row) => row.next(),
         }
     }
@@ -280,7 +280,7 @@ impl Storage {
                     for z in area.min.2..=area.max.2 {
                         row.clear();
                         for (_, cells) in src.row(y, z, area.min.0, area.max.0) {
-                            row.extend_from_slice(cells);
+                            row.extend_from_slice(&cells);
                         }
                         each!(&mut *self, s => s.write_row(y, z, area.min.0, &row));
                     }
@@ -316,7 +316,7 @@ impl Storage {
     /// Inspect a single 16³ chunk directly when backed by `Storage::Chunked`.
     #[allow(dead_code)]
     #[inline]
-    pub(crate) fn chunk_ref(&self, cx: usize, cy: usize, cz: usize) -> Option<ChunkRef<'_>> {
+    pub(crate) fn chunk_ref(&self, cx: usize, cy: usize, cz: usize) -> Option<ChunkRef> {
         match self {
             Storage::Chunked(c) => Some(c.chunk_ref(cx, cy, cz)),
             Storage::Dense(_) => None,

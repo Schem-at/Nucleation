@@ -474,7 +474,7 @@ impl Region {
 
     /// `(x, y, z, cells)` segments covering every row of the region's
     /// bounds, x fastest, then z, then y; `x` is the segment's first column.
-    pub(crate) fn bounded_rows(&self) -> impl Iterator<Item = (i32, i32, i32, &[u32])> + '_ {
+    pub(crate) fn bounded_rows(&self) -> impl Iterator<Item = (i32, i32, i32, crate::region_storage::RowSeg<'_>)> + '_ {
         let (min, max) = (self.bbox.min, self.bbox.max);
         (min.1..=max.1).flat_map(move |y| {
             (min.2..=max.2).flat_map(move |z| {
@@ -497,7 +497,7 @@ impl Region {
             let run = (total - copied).min((self.bbox.max.0 - x + 1) as usize);
             let x_end = x + run as i32 - 1;
             for (_, cells) in self.storage.row(y, z, x, x_end) {
-                out[copied..copied + cells.len()].copy_from_slice(cells);
+                out[copied..copied + cells.len()].copy_from_slice(&cells);
                 copied += cells.len();
             }
         }
@@ -835,7 +835,7 @@ impl Region {
         };
         for (x, y, z, cells) in self.bounded_rows() {
             let dst = combined_index(x, y, z);
-            new_blocks[dst..dst + cells.len()].copy_from_slice(cells);
+            new_blocks[dst..dst + cells.len()].copy_from_slice(&cells);
         }
 
         // Copy other blocks using remap table, row by row.
@@ -844,14 +844,14 @@ impl Region {
         if disjoint && other_remap_identity && other_air_index == bg {
             for (x, y, z, cells) in other.bounded_rows() {
                 let dst = combined_index(x, y, z);
-                new_blocks[dst..dst + cells.len()].copy_from_slice(cells);
+                new_blocks[dst..dst + cells.len()].copy_from_slice(&cells);
             }
             added_non_air = other.non_air_count;
         } else if disjoint {
             for (x, y, z, cells) in other.bounded_rows() {
                 let dst = combined_index(x, y, z);
                 let out = &mut new_blocks[dst..dst + cells.len()];
-                for (slot, &src_idx) in out.iter_mut().zip(cells) {
+                for (slot, &src_idx) in out.iter_mut().zip(cells.iter()) {
                     if src_idx != other_air_index {
                         *slot = other_remap[src_idx as usize];
                     }
@@ -862,7 +862,7 @@ impl Region {
             for (x, y, z, cells) in other.bounded_rows() {
                 let dst = combined_index(x, y, z);
                 let out = &mut new_blocks[dst..dst + cells.len()];
-                for (slot, &src_idx) in out.iter_mut().zip(cells) {
+                for (slot, &src_idx) in out.iter_mut().zip(cells.iter()) {
                     if src_idx != other_air_index {
                         let mapped = other_remap[src_idx as usize];
                         if mapped != 0 {
@@ -878,7 +878,7 @@ impl Region {
             for (x, y, z, cells) in other.bounded_rows() {
                 let dst = combined_index(x, y, z);
                 let out = &mut new_blocks[dst..dst + cells.len()];
-                for (slot, &src_idx) in out.iter_mut().zip(cells) {
+                for (slot, &src_idx) in out.iter_mut().zip(cells.iter()) {
                     if src_idx != other_air_index {
                         *slot = other_remap[src_idx as usize];
                     }
@@ -1022,7 +1022,7 @@ impl Region {
 
         let mut blocks_tag = NbtCompound::new();
         for (start, y, z, cells) in self.bounded_rows() {
-            for (x, &block_index) in (start..).zip(cells) {
+            for (x, &block_index) in (start..).zip(cells.iter()) {
                 blocks_tag.insert(
                     format!("{},{},{}", x, y, z),
                     NbtTag::Int(block_index as i32),
@@ -1385,7 +1385,7 @@ impl Region {
         let air = BlockState::new("minecraft:air");
         let mut in_use = vec![false; normalized.len()];
         for (_, _, _, cells) in self.bounded_rows() {
-            for &index in cells {
+            for &index in cells.iter() {
                 in_use[index as usize] = true;
             }
         }
@@ -1417,11 +1417,15 @@ impl Region {
             .iter()
             .map(|state| lookup.get(state).copied().unwrap_or(air_index))
             .collect();
-        let rewritten = self
+        let rewritten: usize = self
             .bounded_rows()
-            .flat_map(|(_, _, _, cells)| cells)
-            .filter(|&&index| table[index as usize] != index)
-            .count();
+            .map(|(_, _, _, cells)| {
+                cells
+                    .iter()
+                    .filter(|&&index| table[index as usize] != index)
+                    .count()
+            })
+            .sum();
         self.storage
             .map_values(|index| table.get(index as usize).copied().unwrap_or(air_index));
         self.palette = used;
@@ -1445,16 +1449,20 @@ impl Region {
             .zip(&next)
             .map(|(before, after)| before != after)
             .collect();
-        let changed_cells = self
+        let changed_cells: usize = self
             .bounded_rows()
-            .flat_map(|(_, _, _, cells)| cells)
-            .filter(|&&index| {
-                changed_indices
-                    .get(index as usize)
-                    .copied()
-                    .unwrap_or(false)
+            .map(|(_, _, _, cells)| {
+                cells
+                    .iter()
+                    .filter(|&&index| {
+                        changed_indices
+                            .get(index as usize)
+                            .copied()
+                            .unwrap_or(false)
+                    })
+                    .count()
             })
-            .count();
+            .sum();
         self.palette = next;
         self.rebuild_palette_index();
         self.rebuild_air_index();
@@ -1475,7 +1483,7 @@ impl Region {
     pub fn count_block_types(&self) -> HashMap<BlockState, usize> {
         let mut per_index = vec![0usize; self.palette.len()];
         for (_, _, _, cells) in self.bounded_rows() {
-            for &block_index in cells {
+            for &block_index in cells.iter() {
                 per_index[block_index as usize] += 1;
             }
         }
@@ -1551,10 +1559,7 @@ impl Region {
             (b.min.1..=b.max.1).flat_map(move |y| {
                 z_range.clone().flat_map(move |z| {
                     self.storage.row(y, z, x0, x1).flat_map(move |(start, cells)| {
-                        cells
-                            .iter()
-                            .zip(start..)
-                            .map(move |(&index, x)| ((x, y, z), index))
+                        (0..cells.len()).map(move |i| ((start + i as i32, y, z), cells[i]))
                     })
                 })
             })
