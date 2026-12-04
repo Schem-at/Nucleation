@@ -14,18 +14,21 @@ use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn is_litematic(data: &[u8]) -> bool {
-    let root = match crate::formats::limits::parse_gzip_nbt(
-        data,
-        &crate::formats::limits::DecodeLimits::default(),
-    ) {
+    is_litematic_bounded(data, &crate::formats::limits::DecodeLimits::default())
+}
+
+pub fn is_litematic_bounded(
+    data: &[u8],
+    limits: &crate::formats::limits::DecodeLimits,
+) -> bool {
+    let root = match crate::formats::limits::parse_gzip_nbt_header(data, limits, 1) {
         Ok(result) => result,
         Err(_) => return false,
     };
 
-    // Check for required fields as per the Litematic format
-    root.get::<_, i32>("Version").is_ok()
-        && root.get::<_, &NbtCompound>("Metadata").is_ok()
-        && root.get::<_, &NbtCompound>("Regions").is_ok()
+    matches!(root.get("Version"), Some(crate::nbt::NbtValue::Int(_)))
+        && matches!(root.get("Metadata"), Some(crate::nbt::NbtValue::Compound(_)))
+        && matches!(root.get("Regions"), Some(crate::nbt::NbtValue::Compound(_)))
 }
 /// Default compression level for litematic serialization.
 /// Level 3 balances speed (~2x faster than L6) with size (~15% larger than L6).
@@ -781,7 +784,7 @@ impl SchematicImporter for LitematicFormat {
     }
 
     fn detect_bounded(&self, data: &[u8], limits: &crate::formats::limits::DecodeLimits) -> bool {
-        from_litematic_bounded(data, limits).is_ok()
+        is_litematic_bounded(data, limits)
     }
 
     fn read(&self, data: &[u8]) -> Result<UniversalSchematic> {

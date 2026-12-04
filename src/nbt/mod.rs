@@ -556,6 +556,202 @@ pub mod io {
         read_nbt_with_limits(r, endian, NbtReadLimits::default())
     }
 
+    fn skip_exact<R: Read>(r: &mut R, mut bytes: usize) -> IoResult<()> {
+        let mut scratch = [0u8; 8192];
+        while bytes > 0 {
+            let want = bytes.min(scratch.len());
+            r.read_exact(&mut scratch[..want])?;
+            bytes -= want;
+        }
+        Ok(())
+    }
+
+    fn skip_payload<R: Read>(
+        r: &mut R,
+        type_id: u8,
+        endian: Endian,
+        depth: usize,
+        budget: &mut ReadBudget,
+    ) -> IoResult<()> {
+        budget.node(depth)?;
+        match type_id {
+            1 => skip_exact(r, 1),
+            2 => skip_exact(r, 2),
+            3 | 5 => skip_exact(r, 4),
+            4 | 6 => skip_exact(r, 8),
+            7 => {
+                let len = budget.collection_len(read_i32(r, endian)?)?;
+                skip_exact(r, len)
+            }
+            8 => {
+                let len = read_i16(r, endian)? as u16 as usize;
+                if len > budget.limits.max_string_bytes {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        "NBT string byte limit exceeded",
+                    ));
+                }
+                skip_exact(r, len)
+            }
+            9 => {
+                let tag_id = read_u8(r)?;
+                let len = budget.collection_len(read_i32(r, endian)?)?;
+                match tag_id {
+                    0 => Ok(()),
+                    1 => skip_exact(r, len),
+                    2 => skip_exact(r, len.checked_mul(2).ok_or_else(|| Error::new(ErrorKind::InvalidData, "NBT list size overflow"))?),
+                    3 | 5 => skip_exact(r, len.checked_mul(4).ok_or_else(|| Error::new(ErrorKind::InvalidData, "NBT list size overflow"))?),
+                    4 | 6 => skip_exact(r, len.checked_mul(8).ok_or_else(|| Error::new(ErrorKind::InvalidData, "NBT list size overflow"))?),
+                    _ => {
+                        for _ in 0..len {
+                            skip_payload(r, tag_id, endian, depth + 1, budget)?;
+                        }
+                        Ok(())
+                    }
+                }
+            }
+            10 => loop {
+                let tag_id = read_u8(r)?;
+                if tag_id == 0 {
+                    return Ok(());
+                }
+                let name_len = read_i16(r, endian)? as u16 as usize;
+                if name_len > budget.limits.max_string_bytes {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        "NBT string byte limit exceeded",
+                    ));
+                }
+                skip_exact(r, name_len)?;
+                skip_payload(r, tag_id, endian, depth + 1, budget)?;
+            },
+            11 => {
+                let len = budget.collection_len(read_i32(r, endian)?)?;
+                let bytes = len
+                    .checked_mul(4)
+                    .ok_or_else(|| Error::new(ErrorKind::InvalidData, "NBT array size overflow"))?;
+                skip_exact(r, bytes)
+            }
+            12 => {
+                let len = budget.collection_len(read_i32(r, endian)?)?;
+                let bytes = len
+                    .checked_mul(8)
+                    .ok_or_else(|| Error::new(ErrorKind::InvalidData, "NBT array size overflow"))?;
+                skip_exact(r, bytes)
+            }
+            _ => Err(Error::new(
+                ErrorKind::InvalidData,
+                format!("Unknown tag id: {}", type_id),
+            )),
+        }
+    }
+
+    fn read_header_payload<R: Read>(
+        r: &mut R,
+        type_id: u8,
+        endian: Endian,
+        depth: usize,
+        max_compound_depth: usize,
+        budget: &mut ReadBudget,
+    ) -> IoResult<NbtValue> {
+        budget.node(depth)?;
+        match type_id {
+            1 => Ok(NbtValue::Byte(read_u8(r)? as i8)),
+            2 => Ok(NbtValue::Short(read_i16(r, endian)?)),
+            3 => Ok(NbtValue::Int(read_i32(r, endian)?)),
+            4 => Ok(NbtValue::Long(read_i64(r, endian)?)),
+            5 => Ok(NbtValue::Float(read_f32(r, endian)?)),
+            6 => Ok(NbtValue::Double(read_f64(r, endian)?)),
+            7 => {
+                let len = budget.collection_len(read_i32(r, endian)?)?;
+                skip_exact(r, len)?;
+                Ok(NbtValue::ByteArray(Vec::new()))
+            }
+            8 => Ok(NbtValue::String(read_string(r, endian, budget)?)),
+            9 => {
+                let tag_id = read_u8(r)?;
+                let len = budget.collection_len(read_i32(r, endian)?)?;
+                for _ in 0..len {
+                    skip_payload(r, tag_id, endian, depth + 1, budget)?;
+                }
+                Ok(NbtValue::List(Vec::new()))
+            }
+            10 => {
+                let mut map = NbtMap::new();
+                if depth >= max_compound_depth {
+                    loop {
+                        let tag_id = read_u8(r)?;
+                        if tag_id == 0 {
+                            break;
+                        }
+                        let name_len = read_i16(r, endian)? as u16 as usize;
+                        if name_len > budget.limits.max_string_bytes {
+                            return Err(Error::new(
+                                ErrorKind::InvalidData,
+                                "NBT string byte limit exceeded",
+                            ));
+                        }
+                        skip_exact(r, name_len)?;
+                        skip_payload(r, tag_id, endian, depth + 1, budget)?;
+                    }
+                    return Ok(NbtValue::Compound(map));
+                }
+                loop {
+                    let tag_id = read_u8(r)?;
+                    if tag_id == 0 {
+                        break;
+                    }
+                    let name = read_string(r, endian, budget)?;
+                    let tag =
+                        read_header_payload(r, tag_id, endian, depth + 1, max_compound_depth, budget)?;
+                    map.insert(name, tag);
+                }
+                Ok(NbtValue::Compound(map))
+            }
+            11 => {
+                let len = budget.collection_len(read_i32(r, endian)?)?;
+                let bytes = len
+                    .checked_mul(4)
+                    .ok_or_else(|| Error::new(ErrorKind::InvalidData, "NBT array size overflow"))?;
+                skip_exact(r, bytes)?;
+                Ok(NbtValue::IntArray(Vec::new()))
+            }
+            12 => {
+                let len = budget.collection_len(read_i32(r, endian)?)?;
+                let bytes = len
+                    .checked_mul(8)
+                    .ok_or_else(|| Error::new(ErrorKind::InvalidData, "NBT array size overflow"))?;
+                skip_exact(r, bytes)?;
+                Ok(NbtValue::LongArray(Vec::new()))
+            }
+            _ => Err(Error::new(
+                ErrorKind::InvalidData,
+                format!("Unknown tag id: {}", type_id),
+            )),
+        }
+    }
+
+    /// Reads the NBT root compound structure up to `max_compound_depth` while
+    /// skipping array and list payloads in O(1) memory — for format detection
+    /// without buffering multi-hundred-megabyte block arrays.
+    pub fn read_nbt_header_with_limits<R: Read>(
+        r: &mut R,
+        endian: Endian,
+        limits: NbtReadLimits,
+        max_compound_depth: usize,
+    ) -> IoResult<NbtValue> {
+        let tag_id = read_u8(r)?;
+        if tag_id != 10 {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "Root tag must be compound",
+            ));
+        }
+        let mut budget = ReadBudget { limits, nodes: 0 };
+        let _name = read_string(r, endian, &budget)?;
+        read_header_payload(r, 10, endian, 0, max_compound_depth, &mut budget)
+    }
+
     pub fn read_nbt_with_limits<R: Read>(
         r: &mut R,
         endian: Endian,

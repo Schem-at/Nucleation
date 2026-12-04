@@ -271,6 +271,39 @@ impl Region {
         self.storage = Storage::from_dense(self.bbox.clone(), blocks, self.background());
     }
 
+    /// Adopt pre-built `Storage` over `position`/`size`. Set `palette` first.
+    pub(crate) fn set_built_storage(
+        &mut self,
+        position: (i32, i32, i32),
+        size: (i32, i32, i32),
+        storage: Storage,
+    ) {
+        self.position = position;
+        self.size = size;
+        self.bbox = BoundingBox::from_position_and_size(position, size);
+        self.rebuild_air_index();
+        self.storage = storage;
+    }
+
+    /// Read-only access to the region's backing storage for crate-internal
+    /// fast paths (chunked meshing, streaming export).
+    #[inline]
+    pub(crate) fn storage(&self) -> &Storage {
+        &self.storage
+    }
+
+    /// Count cells per palette index and compute tight non-air bounds.
+    /// Uniform 16³ chunks are counted in O(1) without visiting individual cells.
+    pub fn palette_counts(&self) -> (Vec<usize>, Option<BoundingBox>) {
+        self.storage.palette_counts(self.palette.len(), self.cached_air_index)
+    }
+
+    /// Borrow the region's block state palette without cloning.
+    #[inline]
+    pub fn palette_slice(&self) -> &[BlockState] {
+        &self.palette
+    }
+
     /// Recompute cached_air_index from the palette.
     pub(crate) fn rebuild_air_index(&mut self) {
         self.cached_air_index = self

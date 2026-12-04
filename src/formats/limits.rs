@@ -1,13 +1,13 @@
 //! Allocation and decompression limits for untrusted schematic inputs.
 
 use crate::formats::error::{FormatError, Result};
-use crate::nbt::io::{read_nbt_with_limits, NbtReadLimits};
+use crate::nbt::io::{read_nbt_header_with_limits, read_nbt_with_limits, NbtReadLimits};
 use crate::nbt::{Endian, NbtMap, NbtValue};
 use crate::UniversalSchematic;
 use flate2::read::GzDecoder;
 use quartz_nbt::NbtCompound;
 use serde::{Deserialize, Serialize};
-use std::io::{Cursor, Read};
+use std::io::{BufReader, Error, ErrorKind, Read};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecodeLimits {
@@ -146,41 +146,68 @@ impl DecodeLimits {
     }
 }
 
+struct BoundedReader<R> {
+    inner: R,
+    remaining: usize,
+}
+
+impl<R: Read> BoundedReader<R> {
+    fn new(inner: R, max_bytes: usize) -> Self {
+        Self {
+            inner,
+            remaining: max_bytes,
+        }
+    }
+}
+
+impl<R: Read> Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let max_read = buf.len().min(self.remaining.saturating_add(1));
+        let read = self.inner.read(&mut buf[..max_read])?;
+        if read > self.remaining {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "decompressed byte limit exceeded",
+            ));
+        }
+        self.remaining -= read;
+        Ok(read)
+    }
+}
+
 pub(crate) fn parse_gzip_nbt(data: &[u8], limits: &DecodeLimits) -> Result<NbtCompound> {
     Ok(parse_gzip_nbt_map(data, limits)?.into_quartz_nbt())
 }
 
 /// [`parse_gzip_nbt`] without the conversion to quartz, for readers that
-/// take parts of the raw tree by value.
+/// take parts of the raw tree by value. Streams directly through `GzDecoder`
+/// so the decompressed NBT is never held twice in memory.
 pub(crate) fn parse_gzip_nbt_map(data: &[u8], limits: &DecodeLimits) -> Result<NbtMap> {
     limits.check_input(data)?;
-    let mut decoder = GzDecoder::new(data);
-    let mut raw = Vec::new();
-    let mut chunk = [0u8; 64 * 1024];
-    loop {
-        let read = decoder.read(&mut chunk)?;
-        if read == 0 {
-            break;
-        }
-        let next = raw
-            .len()
-            .checked_add(read)
-            .ok_or_else(|| FormatError::Parse("decompressed size overflow".into()))?;
-        if next > limits.max_decompressed_bytes {
-            return Err(FormatError::Parse(
-                "decompressed byte limit exceeded".into(),
-            ));
-        }
-        raw.try_reserve(read)
-            .map_err(|error| FormatError::Parse(error.to_string()))?;
-        raw.extend_from_slice(&chunk[..read]);
+    let bounded = BoundedReader::new(GzDecoder::new(data), limits.max_decompressed_bytes);
+    let mut reader = BufReader::with_capacity(64 * 1024, bounded);
+    let root = read_nbt_with_limits(&mut reader, Endian::Big, limits.nbt())?;
+    match root {
+        NbtValue::Compound(value) => Ok(value),
+        _ => Err(FormatError::Parse("root NBT is not a compound".into())),
     }
-    parse_raw_nbt_map(&raw, Endian::Big, limits)
 }
 
-fn parse_raw_nbt_map(data: &[u8], endian: Endian, limits: &DecodeLimits) -> Result<NbtMap> {
+/// Streams a gzipped NBT file keeping only compound keys and scalar headers
+/// up to `max_compound_depth`, skipping large array/list payloads in O(1) RAM.
+pub(crate) fn parse_gzip_nbt_header(
+    data: &[u8],
+    limits: &DecodeLimits,
+    max_compound_depth: usize,
+) -> Result<NbtMap> {
     limits.check_input(data)?;
-    let root = read_nbt_with_limits(&mut Cursor::new(data), endian, limits.nbt())?;
+    let bounded = BoundedReader::new(GzDecoder::new(data), limits.max_decompressed_bytes);
+    let mut reader = BufReader::with_capacity(64 * 1024, bounded);
+    let root =
+        read_nbt_header_with_limits(&mut reader, Endian::Big, limits.nbt(), max_compound_depth)?;
     match root {
         NbtValue::Compound(value) => Ok(value),
         _ => Err(FormatError::Parse("root NBT is not a compound".into())),

@@ -15,12 +15,16 @@ mod chunked;
 mod dense;
 
 use crate::bounding_box::BoundingBox;
+pub(crate) use chunked::ChunkRef;
 use chunked::{ChunkRow, Chunked};
 use dense::Dense;
 use std::borrow::Cow;
 
 /// Largest box held densely: 16M cells (64 MB).
 const DENSE_MAX_CELLS: u64 = 1 << 24;
+/// Streaming `.schem` decode switches to 16³ chunked storage above 1M cells
+/// (4 MiB dense) so large solid builds collapse uniform chunks immediately.
+const STREAM_CHUNKED_THRESHOLD: u64 = 1 << 20;
 
 #[derive(Debug, Clone)]
 pub(crate) enum Storage {
@@ -85,6 +89,78 @@ impl Storage {
         } else {
             Storage::Chunked(Chunked::from_dense(bounds, cells, background))
         }
+    }
+
+    /// Stream Sponge varint-encoded block data directly into storage.
+    /// Uses compact 16³ chunked storage (collapsing uniform interior chunks)
+    /// above [`STREAM_CHUNKED_THRESHOLD`] so large schematics never allocate
+    /// a dense `Vec<u32>` proportional to bounding-box volume.
+    pub fn from_sponge_varints(
+        bounds: BoundingBox,
+        raw: &[i8],
+        palette_len: usize,
+        background: u32,
+    ) -> Result<Self, String> {
+        if bounds.volume() > STREAM_CHUNKED_THRESHOLD {
+            return Chunked::from_sponge_varints(bounds, raw, palette_len, background)
+                .map(Storage::Chunked);
+        }
+        let expected = usize::try_from(bounds.volume())
+            .map_err(|_| "Block data volume overflow".to_string())?;
+        if raw.len() < expected {
+            return Err("Block data length mismatch: truncated indices".to_string());
+        }
+        let mut cells = Vec::new();
+        cells
+            .try_reserve_exact(expected)
+            .map_err(|e| format!("Cannot allocate schematic block data: {e}"))?;
+        let mut slice = raw;
+        let mut remaining = expected;
+        while remaining > 0 {
+            let limit = remaining.min(slice.len());
+            let run = slice[..limit]
+                .iter()
+                .position(|&b| b < 0)
+                .unwrap_or(limit);
+            for &b in &slice[..run] {
+                let id = b as u8 as u32;
+                if (id as usize) >= palette_len {
+                    return Err("Block data references a missing palette entry".to_string());
+                }
+                cells.push(id);
+            }
+            slice = &slice[run..];
+            remaining -= run;
+            if remaining == 0 {
+                break;
+            }
+            let mut out = 0u32;
+            let mut shift = 0;
+            let id = loop {
+                if slice.is_empty() {
+                    return Err("Block data contains a truncated or invalid varint".to_string());
+                }
+                let byte = slice[0] as u8;
+                slice = &slice[1..];
+                if shift == 28 && byte > 0x0f {
+                    return Err("Block data contains a truncated or invalid varint".to_string());
+                }
+                out |= ((byte & 0x7F) as u32) << shift;
+                if byte & 0x80 == 0 {
+                    break out;
+                }
+                shift += 7;
+            };
+            if (id as usize) >= palette_len {
+                return Err("Block data references a missing palette entry".to_string());
+            }
+            cells.push(id);
+            remaining -= 1;
+        }
+        if !slice.is_empty() {
+            return Err("Block data length mismatch: excess indices".to_string());
+        }
+        Ok(Storage::Dense(Dense::from_dense(bounds, cells, background)))
     }
 
     /// Placeholder with one cell, for moving a storage out temporarily.
@@ -211,10 +287,24 @@ impl Storage {
         each!(self, s => s.content(air))
     }
 
+    /// Count of cells per palette index inside the bounds, plus tight non-air bbox.
+    pub fn palette_counts(&self, palette_len: usize, air: u32) -> (Vec<usize>, Option<BoundingBox>) {
+        each!(self, s => s.palette_counts(palette_len, air))
+    }
+
     /// If backed by 16³ chunks, returns `(origin, (nx, ny, nz))`.
     pub fn chunked_grid_info(&self) -> Option<((i32, i32, i32), (usize, usize, usize))> {
         match self {
             Storage::Chunked(c) => Some((c.origin(), c.dims())),
+            Storage::Dense(_) => None,
+        }
+    }
+
+    /// Inspect a single 16³ chunk directly when backed by `Storage::Chunked`.
+    #[inline]
+    pub(crate) fn chunk_ref(&self, cx: usize, cy: usize, cz: usize) -> Option<ChunkRef<'_>> {
+        match self {
+            Storage::Chunked(c) => Some(c.chunk_ref(cx, cy, cz)),
             Storage::Dense(_) => None,
         }
     }

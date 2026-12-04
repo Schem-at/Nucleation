@@ -606,6 +606,68 @@ impl Dense {
         (count, bounds)
     }
 
+    /// Count cells per palette index and compute the tight non-air bounding box.
+    pub(super) fn palette_counts(
+        &self,
+        palette_len: usize,
+        air: u32,
+    ) -> (Vec<usize>, Option<BoundingBox>) {
+        let mut counts = vec![0usize; palette_len];
+        let w = self.width as usize;
+        let l = self.length as usize;
+        let h = self.bounds.get_dimensions().1 as usize;
+        let mut non_air = 0usize;
+        let mut lo_x = usize::MAX;
+        let mut hi_x = 0usize;
+        let mut lo_y = usize::MAX;
+        let mut hi_y = 0usize;
+        let mut lo_z = usize::MAX;
+        let mut hi_z = 0usize;
+        for dy in 0..h {
+            let layer_start = non_air;
+            for dz in 0..l {
+                let start = (dy * l + dz) * w;
+                let row = &self.cells[start..start + w];
+                let mut row_first: Option<usize> = None;
+                let mut row_last = 0usize;
+                for (dx, &b) in row.iter().enumerate() {
+                    if let Some(slot) = counts.get_mut(b as usize) {
+                        *slot += 1;
+                    }
+                    if b != air {
+                        non_air += 1;
+                        if row_first.is_none() {
+                            row_first = Some(dx);
+                        }
+                        row_last = dx;
+                    }
+                }
+                if let Some(first) = row_first {
+                    if lo_z == usize::MAX {
+                        lo_z = dz;
+                    }
+                    hi_z = hi_z.max(dz);
+                    lo_x = lo_x.min(first);
+                    hi_x = hi_x.max(row_last);
+                }
+            }
+            if non_air != layer_start {
+                if lo_y == usize::MAX {
+                    lo_y = dy;
+                }
+                hi_y = dy;
+            }
+        }
+        let (bx, by, bz) = self.bounds.min;
+        let bounds = (non_air > 0).then(|| {
+            BoundingBox::new(
+                (bx + lo_x as i32, by + lo_y as i32, bz + lo_z as i32),
+                (bx + hi_x as i32, by + hi_y as i32, bz + hi_z as i32),
+            )
+        });
+        (counts, bounds)
+    }
+
 }
 
 #[cfg(test)]

@@ -19,9 +19,24 @@ enum Chunk {
     Cells(Box<[u32; CELLS]>),
 }
 
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ChunkRef<'a> {
+    Uniform(u32),
+    Cells(&'a [u32; CELLS]),
+}
+
 impl Chunk {
     fn uniform(value: u32) -> Self {
         Chunk::Uniform([value; SIDE])
+    }
+
+    #[inline(always)]
+    fn as_ref(&self) -> ChunkRef<'_> {
+        match self {
+            Chunk::Uniform(values) => ChunkRef::Uniform(values[0]),
+            Chunk::Cells(cells) => ChunkRef::Cells(cells),
+        }
     }
 
     #[inline(always)]
@@ -46,6 +61,25 @@ impl Chunk {
         }
         match self {
             Chunk::Cells(cells) => cells,
+            Chunk::Uniform(_) => unreachable!(),
+        }
+    }
+
+    fn try_cells_mut(&mut self) -> Result<&mut [u32; CELLS], String> {
+        if let Chunk::Uniform(values) = self {
+            let fill = values[0];
+            let mut vec = Vec::new();
+            vec.try_reserve_exact(CELLS)
+                .map_err(|e| format!("Cannot allocate 16x16x16 chunk: {e}"))?;
+            vec.resize(CELLS, fill);
+            let boxed: Box<[u32; CELLS]> = vec
+                .into_boxed_slice()
+                .try_into()
+                .map_err(|_| "Chunk length mismatch".to_string())?;
+            *self = Chunk::Cells(boxed);
+        }
+        match self {
+            Chunk::Cells(cells) => Ok(cells),
             Chunk::Uniform(_) => unreachable!(),
         }
     }
@@ -137,19 +171,218 @@ impl Chunked {
 
     /// Storage adopting `cells`, laid out over `bounds` x fastest, then z,
     /// then y. `cells.len()` must be the volume of `bounds`.
+    /// Collapses full interior uniform chunks (including non-air) to
+    /// `Chunk::Uniform` so solid volumes do not allocate 16 KiB per chunk.
     pub(super) fn from_dense(bounds: BoundingBox, cells: Vec<u32>, background: u32) -> Self {
         let mut storage = Self::new(bounds.clone(), background)
             .expect("the dense cells already occupy the volume");
-        let (w, _, l) = bounds.get_dimensions();
-        let (w, l) = (w as usize, l as usize);
-        let (min, max) = (bounds.min, bounds.max);
-        for y in min.1..=max.1 {
-            for z in min.2..=max.2 {
-                let start = ((y - min.1) as usize * l + (z - min.2) as usize) * w;
-                storage.write_row(y, z, min.0, &cells[start..start + w]);
+        let (w, h, l) = bounds.get_dimensions();
+        let (w, h, l) = (w as usize, h as usize, l as usize);
+        let (nx, ny, nz) = storage.dims;
+        let mut slab_state = vec![0u8; nx * nz];
+
+        for cy in 0..ny {
+            slab_state.fill(0);
+            let y0 = cy * SIDE;
+            let y1 = (y0 + SIDE).min(h);
+            let full_y = y1 - y0 == SIDE;
+            for ry in 0..(y1 - y0) {
+                let y = y0 + ry;
+                for z in 0..l {
+                    let row = &cells[(y * l + z) * w..(y * l + z + 1) * w];
+                    let cz = z >> SHIFT;
+                    let rz = z & MASK;
+                    let full_z = (cz + 1) * SIDE <= l;
+                    let row_idx = (ry << 4) | rz;
+                    for cx in 0..nx {
+                        let x0 = cx * SIDE;
+                        let x1 = (x0 + SIDE).min(w);
+                        let seg = &row[x0..x1];
+                        let full_chunk = full_y && full_z && (x1 - x0 == SIDE);
+                        let slot = cz * nx + cx;
+                        let chunk_idx = (cy * nz + cz) * nx + cx;
+                        match slab_state[slot] {
+                            0 => {
+                                let first = seg[0];
+                                if seg.iter().all(|&v| v == first)
+                                    && (first == background || full_chunk)
+                                {
+                                    storage.chunks[chunk_idx] = Chunk::uniform(first);
+                                    slab_state[slot] = 1;
+                                } else {
+                                    let dst = storage.chunks[chunk_idx].cells_mut();
+                                    dst[row_idx * SIDE..row_idx * SIDE + seg.len()]
+                                        .copy_from_slice(seg);
+                                    slab_state[slot] = 2;
+                                }
+                            }
+                            1 => {
+                                let u = storage.chunks[chunk_idx].uniform_value().unwrap();
+                                if !seg.iter().all(|&v| v == u) {
+                                    let dst = storage.chunks[chunk_idx].cells_mut();
+                                    dst[row_idx * SIDE..row_idx * SIDE + seg.len()]
+                                        .copy_from_slice(seg);
+                                    slab_state[slot] = 2;
+                                }
+                            }
+                            _ => {
+                                let dst = storage.chunks[chunk_idx].cells_mut();
+                                dst[row_idx * SIDE..row_idx * SIDE + seg.len()]
+                                    .copy_from_slice(seg);
+                            }
+                        }
+                    }
+                }
             }
         }
         storage
+    }
+
+    /// Stream Sponge varint-encoded block indices (x fastest, then z, then y)
+    /// straight into 16³ chunks without allocating a volume-sized `Vec<u32>`.
+    /// Full interior uniform chunks stay `Chunk::Uniform`, and all chunk
+    /// allocations are fallible.
+    pub(super) fn from_sponge_varints(
+        bounds: BoundingBox,
+        mut raw: &[i8],
+        palette_len: usize,
+        background: u32,
+    ) -> Result<Self, String> {
+        #[inline]
+        fn read_varint(slice: &mut &[i8]) -> Option<u32> {
+            let mut out = 0u32;
+            let mut shift = 0;
+            while !slice.is_empty() {
+                let byte = slice[0] as u8;
+                *slice = &slice[1..];
+                if shift == 28 && byte > 0x0f {
+                    return None;
+                }
+                out |= ((byte & 0x7F) as u32) << shift;
+                if byte & 0x80 == 0 {
+                    return Some(out);
+                }
+                shift += 7;
+            }
+            None
+        }
+
+        let (w, h, l) = bounds.get_dimensions();
+        let (w, h, l) = (w as usize, h as usize, l as usize);
+        let expected_length = w
+            .checked_mul(h)
+            .and_then(|v| v.checked_mul(l))
+            .ok_or_else(|| "Block data volume overflow".to_string())?;
+        if raw.len() < expected_length {
+            return Err("Block data length mismatch: truncated indices".to_string());
+        }
+
+        let mut storage = Self::new(bounds, background)?;
+        let (nx, ny, nz) = storage.dims;
+        let mut row_buf = vec![0u32; w];
+        let mut slab_state = vec![0u8; nx * nz];
+
+        for cy in 0..ny {
+            slab_state.fill(0);
+            let y0 = cy * SIDE;
+            let y1 = (y0 + SIDE).min(h);
+            let full_y = y1 - y0 == SIDE;
+            for ry in 0..(y1 - y0) {
+                for z in 0..l {
+                    // Decode one X row of varints into `row_buf`.
+                    let mut col = 0usize;
+                    while col < w {
+                        let remaining = w - col;
+                        let limit = remaining.min(raw.len());
+                        // In two's complement, `b < 0` iff `(b as u8) >= 0x80`.
+                        let run = raw[..limit]
+                            .iter()
+                            .position(|&b| b < 0)
+                            .unwrap_or(limit);
+                        if run > 0 {
+                            let dst = &mut row_buf[col..col + run];
+                            for (d, &b) in dst.iter_mut().zip(&raw[..run]) {
+                                let id = b as u8 as u32;
+                                if (id as usize) >= palette_len {
+                                    return Err(
+                                        "Block data references a missing palette entry".to_string(),
+                                    );
+                                }
+                                *d = id;
+                            }
+                            raw = &raw[run..];
+                            col += run;
+                            if col == w {
+                                break;
+                            }
+                        }
+                        let id = read_varint(&mut raw)
+                            .ok_or_else(|| "Block data contains a truncated or invalid varint".to_string())?;
+                        if (id as usize) >= palette_len {
+                            return Err(
+                                "Block data references a missing palette entry".to_string(),
+                            );
+                        }
+                        row_buf[col] = id;
+                        col += 1;
+                    }
+
+                    let cz = z >> SHIFT;
+                    let rz = z & MASK;
+                    let full_z = (cz + 1) * SIDE <= l;
+                    let row_idx = (ry << 4) | rz;
+                    for cx in 0..nx {
+                        let x0 = cx * SIDE;
+                        let x1 = (x0 + SIDE).min(w);
+                        let seg = &row_buf[x0..x1];
+                        let full_chunk = full_y && full_z && (x1 - x0 == SIDE);
+                        let slot = cz * nx + cx;
+                        let chunk_idx = (cy * nz + cz) * nx + cx;
+                        match slab_state[slot] {
+                            0 => {
+                                let first = seg[0];
+                                if seg.iter().all(|&v| v == first)
+                                    && (first == background || full_chunk)
+                                {
+                                    storage.chunks[chunk_idx] = Chunk::uniform(first);
+                                    slab_state[slot] = 1;
+                                } else {
+                                    let dst = storage.chunks[chunk_idx].try_cells_mut()?;
+                                    dst[row_idx * SIDE..row_idx * SIDE + seg.len()]
+                                        .copy_from_slice(seg);
+                                    slab_state[slot] = 2;
+                                }
+                            }
+                            1 => {
+                                let u = storage.chunks[chunk_idx].uniform_value().unwrap();
+                                if !seg.iter().all(|&v| v == u) {
+                                    let dst = storage.chunks[chunk_idx].try_cells_mut()?;
+                                    dst[row_idx * SIDE..row_idx * SIDE + seg.len()]
+                                        .copy_from_slice(seg);
+                                    slab_state[slot] = 2;
+                                }
+                            }
+                            _ => {
+                                let dst = storage.chunks[chunk_idx].try_cells_mut()?;
+                                dst[row_idx * SIDE..row_idx * SIDE + seg.len()]
+                                    .copy_from_slice(seg);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !raw.is_empty() {
+            return Err("Block data length mismatch: excess indices".to_string());
+        }
+        Ok(storage)
+    }
+
+    #[inline]
+    pub(super) fn chunk_ref(&self, cx: usize, cy: usize, cz: usize) -> ChunkRef<'_> {
+        let (nx, _, nz) = self.dims;
+        self.chunks[(cy * nz + cz) * nx + cx].as_ref()
     }
 
     pub(super) fn bounds(&self) -> &BoundingBox {
@@ -830,6 +1063,80 @@ impl Chunked {
             }
         }
         (count, span)
+    }
+
+    /// Count cells per palette index inside `self.bounds` and compute the
+    /// tight bounding box of non-air cells. Uniform chunks are counted in O(1).
+    pub(super) fn palette_counts(
+        &self,
+        palette_len: usize,
+        air: u32,
+    ) -> (Vec<usize>, Option<BoundingBox>) {
+        let mut counts = vec![0usize; palette_len];
+        let mut span: Option<BoundingBox> = None;
+        let mut extend = |b: BoundingBox| {
+            span = Some(match span.take() {
+                Some(s) => s.union(&b),
+                None => b,
+            });
+        };
+        let (nx, _, nz) = self.dims;
+        for (index, chunk) in self.chunks.iter().enumerate() {
+            let (cx, cz, cy) = (index % nx, (index / nx) % nz, index / (nx * nz));
+            let lo = (
+                self.origin.0 as i64 + (cx * SIDE) as i64,
+                self.origin.1 as i64 + (cy * SIDE) as i64,
+                self.origin.2 as i64 + (cz * SIDE) as i64,
+            );
+            let clip = |lo: i64, b_min: i32, b_max: i32| {
+                (
+                    lo.max(b_min as i64) as i32,
+                    (lo + SIDE as i64 - 1).min(b_max as i64) as i32,
+                )
+            };
+            let (x0, x1) = clip(lo.0, self.bounds.min.0, self.bounds.max.0);
+            let (y0, y1) = clip(lo.1, self.bounds.min.1, self.bounds.max.1);
+            let (z0, z1) = clip(lo.2, self.bounds.min.2, self.bounds.max.2);
+            if x0 > x1 || y0 > y1 || z0 > z1 {
+                continue;
+            }
+            if let Some(u) = chunk.uniform_value() {
+                let cells =
+                    (x1 - x0 + 1) as usize * (y1 - y0 + 1) as usize * (z1 - z0 + 1) as usize;
+                if let Some(slot) = counts.get_mut(u as usize) {
+                    *slot += cells;
+                }
+                if u != air {
+                    extend(BoundingBox::new((x0, y0, z0), (x1, y1, z1)));
+                }
+                continue;
+            }
+            let (ox, oy, oz) = (lo.0 as i32, lo.1 as i32, lo.2 as i32);
+            for y in y0..=y1 {
+                for z in z0..=z1 {
+                    let row = chunk.row((((y - oy) as usize) << 4) | (z - oz) as usize);
+                    let row = &row[(x0 - ox) as usize..=(x1 - ox) as usize];
+                    let mut first: Option<i32> = None;
+                    let mut last: i32 = 0;
+                    for (dx, &b) in row.iter().enumerate() {
+                        if let Some(slot) = counts.get_mut(b as usize) {
+                            *slot += 1;
+                        }
+                        if b != air {
+                            let wx = x0 + dx as i32;
+                            if first.is_none() {
+                                first = Some(wx);
+                            }
+                            last = wx;
+                        }
+                    }
+                    if let Some(f) = first {
+                        extend(BoundingBox::new((f, y, z), (last, y, z)));
+                    }
+                }
+            }
+        }
+        (counts, span)
     }
 }
 

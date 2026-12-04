@@ -55,7 +55,7 @@ where
         path.push(key);
         match tag {
             NbtTag::Compound(inner) => write_compound(w, inner, path, hook)?,
-            NbtTag::List(_) if hook(path, w)? => {}
+            NbtTag::List(_) | NbtTag::ByteArray(_) if hook(path, w)? => {}
             _ => write_tag(w, tag)?,
         }
         path.pop();

@@ -61,36 +61,37 @@ impl fmt::Display for SchematicVersion {
 }
 
 pub fn is_schematic(data: &[u8]) -> bool {
-    let root = match crate::formats::limits::parse_gzip_nbt(
-        data,
-        &crate::formats::limits::DecodeLimits::default(),
-    ) {
+    is_schematic_bounded(data, &crate::formats::limits::DecodeLimits::default())
+}
+
+pub fn is_schematic_bounded(
+    data: &[u8],
+    limits: &crate::formats::limits::DecodeLimits,
+) -> bool {
+    let root = match crate::formats::limits::parse_gzip_nbt_header(data, limits, 2) {
         Ok(result) => result,
-        Err(_) => {
-            return false;
-        }
+        Err(_) => return false,
     };
 
-    //things should be under Schematic tag if not treat root as the schematic
-    let root = root.get::<_, &NbtCompound>("Schematic").unwrap_or(&root);
+    let schem = match root.get("Schematic") {
+        Some(NbtValue::Compound(c)) => c,
+        _ => &root,
+    };
 
-    // get tge version of the schematic
-    let version = root.get::<_, i32>("Version");
-    if version.is_err() {
-        return root.get::<_, &NbtCompound>("Blocks").is_ok();
+    let version = schem.get("Version").and_then(NbtValue::as_i32);
+    let Some(version) = version else {
+        return matches!(schem.get("Blocks"), Some(NbtValue::Compound(_)));
+    };
+
+    if version == 3 {
+        return matches!(schem.get("Blocks"), Some(NbtValue::Compound(_)));
     }
 
-    // Check if it's a v3 schematic (which has a Blocks compound)
-    if version.unwrap() == 3 {
-        return root.get::<_, &NbtCompound>("Blocks").is_ok();
-    }
-
-    // Otherwise check for v2 format
-    root.get::<_, i32>("DataVersion").is_ok()
-        && root.get::<_, i16>("Width").is_ok()
-        && root.get::<_, i16>("Height").is_ok()
-        && root.get::<_, i16>("Length").is_ok()
-        && root.get::<_, &Vec<i8>>("BlockData").is_ok()
+    matches!(schem.get("DataVersion"), Some(NbtValue::Int(_)))
+        && matches!(schem.get("Width"), Some(NbtValue::Short(_)))
+        && matches!(schem.get("Height"), Some(NbtValue::Short(_)))
+        && matches!(schem.get("Length"), Some(NbtValue::Short(_)))
+        && matches!(schem.get("BlockData"), Some(NbtValue::ByteArray(_)))
 }
 
 /// Default compression level for schematic serialization.
@@ -170,43 +171,9 @@ fn to_schematic_v3(schematic: &UniversalSchematic, compression: Compression) -> 
     let _palette_size = palette_nbt.len();
     blocks_container.insert("Palette", palette_nbt);
 
-    // Remap directly into the encoded stream instead of materializing a
-    // second u32 buffer proportional to the schematic volume.
-    let blocks = compact_region.dense_blocks();
-    let block_data: Vec<u8> = if max_mapped_id < 128 {
-        // Fast path: every palette id fits in a single varint byte (< 0x80).
-        let identity = palette_mapping
-            .iter()
-            .enumerate()
-            .all(|(i, &m)| m == i as i32);
-        if identity {
-            blocks.iter().map(|&id| id as u8).collect()
-        } else {
-            let map_u8: Vec<u8> = palette_mapping.iter().map(|&v| v as u8).collect();
-            blocks
-                .iter()
-                .map(|&id| map_u8.get(id as usize).copied().unwrap_or(0))
-                .collect()
-        }
-    } else {
-        let mut buf: Vec<u8> = Vec::with_capacity(blocks.len() + blocks.len() / 4);
-        for &original_id in blocks.iter() {
-            let block_id = palette_mapping
-                .get(original_id as usize)
-                .copied()
-                .unwrap_or(0) as u32;
-            encode_varint_into(block_id, &mut buf);
-        }
-        buf
-    };
-
-    // Add block data to Blocks container (renamed from "BlockData" to "Data" in v3)
-    // SAFETY: u8 and i8 have identical size, alignment, and representation
-    let block_data_i8: Vec<i8> = unsafe {
-        let mut v = std::mem::ManuallyDrop::new(block_data);
-        Vec::from_raw_parts(v.as_mut_ptr() as *mut i8, v.len(), v.capacity())
-    };
-    blocks_container.insert("Data", NbtTag::ByteArray(block_data_i8));
+    // Block data is streamed directly from `compact_region` rows in `gzip_nbt`
+    // below, avoiding a volume-sized dense `Vec<u32>` + `Vec<u8>` buffer.
+    blocks_container.insert("Data", NbtTag::ByteArray(Vec::new()));
 
     // Block entities are streamed into this list by `gzip_nbt` below.
     blocks_container.insert("BlockEntities", NbtTag::List(NbtList::new()));
@@ -255,6 +222,10 @@ fn to_schematic_v3(schematic: &UniversalSchematic, compression: Compression) -> 
     crate::nbt::canonicalize_compound(&mut root);
     let data_version = schematic.metadata.mc_version;
     super::gzip_nbt(&root, compression, |path, w| {
+        if path == ["Schematic", "Blocks", "Data"] {
+            stream_sponge_block_data(w, &compact_region, Some(&palette_mapping), max_mapped_id)?;
+            return Ok(true);
+        }
         if path != ["Schematic", "Blocks", "BlockEntities"] {
             return Ok(false);
         }
@@ -307,24 +278,8 @@ fn to_schematic_v2(schematic: &UniversalSchematic, compression: Compression) -> 
     schematic_data.insert("Palette", palette_nbt);
     schematic_data.insert("PaletteMax", max_id + 1);
 
-    // Encode block data — 1-byte fast path when every palette index < 128.
-    let blocks = compact_region.dense_blocks();
-    let block_data: Vec<u8> = if compact_region.palette.len() <= 128 {
-        blocks.iter().map(|&block_id| block_id as u8).collect()
-    } else {
-        let mut buf: Vec<u8> = Vec::with_capacity(blocks.len() + blocks.len() / 4);
-        for &block_id in blocks.iter() {
-            encode_varint_into(block_id, &mut buf);
-        }
-        buf
-    };
-
-    // SAFETY: u8 and i8 have identical size, alignment, and representation
-    let block_data_i8: Vec<i8> = unsafe {
-        let mut v = std::mem::ManuallyDrop::new(block_data);
-        Vec::from_raw_parts(v.as_mut_ptr() as *mut i8, v.len(), v.capacity())
-    };
-    schematic_data.insert("BlockData", NbtTag::ByteArray(block_data_i8));
+    // BlockData is streamed directly from `compact_region` rows in `gzip_nbt`.
+    schematic_data.insert("BlockData", NbtTag::ByteArray(Vec::new()));
 
     // Block entities are streamed into this list by `gzip_nbt` below.
     let entities = convert_entities_v2(&compact_region);
@@ -366,7 +321,12 @@ fn to_schematic_v2(schematic: &UniversalSchematic, compression: Compression) -> 
     }
 
     crate::nbt::canonicalize_compound(&mut root);
+    let max_v2_id = compact_region.palette.len().saturating_sub(1) as i32;
     super::gzip_nbt(&root, compression, |path, w| {
+        if path == ["Schematic", "BlockData"] {
+            stream_sponge_block_data(w, &compact_region, None, max_v2_id)?;
+            return Ok(true);
+        }
         if path != ["Schematic", "BlockEntities"] {
             return Ok(false);
         }
@@ -485,10 +445,12 @@ pub fn from_schematic_bounded(
     limits: &crate::formats::limits::DecodeLimits,
 ) -> Result<UniversalSchematic> {
     let mut raw = crate::formats::limits::parse_gzip_nbt_map(data, limits)?;
-    // Block entities are most of the tree in container-heavy builds. Take
-    // them out of the raw tree and build them from its maps by value, instead
-    // of converting them to quartz and back.
+    // Block entities and raw varint block data are the bulk of the tree. Take
+    // both out by value before converting the small metadata/palette tree to
+    // quartz, so `root` stays tiny and block data can be dropped right after
+    // streaming into chunked storage.
     let raw_block_entities = take_raw_block_entities(&mut raw);
+    let raw_block_data = take_raw_block_data(&mut raw);
     let root = raw.into_quartz_nbt();
 
     let schem = root.get::<_, &NbtCompound>("Schematic").unwrap_or(&root);
@@ -568,24 +530,32 @@ pub fn from_schematic_bounded(
     }
 
     let block_palette = parse_block_palette(block_container)?;
+    let raw_block_data = raw_block_data
+        .ok_or_else(|| crate::formats::error::FormatError::Parse("Missing BlockData/Data".into()))?;
 
-    let block_data = parse_block_data(block_container, width, height, length)?;
-    if block_data
-        .iter()
-        .any(|&index| index as usize >= block_palette.len())
-    {
-        return Err("Block data references a missing palette entry".into());
-    }
-
-    // Adopt the decoded indices directly. Constructing a full zero-filled
-    // region and converting a second u32 vector used three volume-sized
-    // buffers simultaneously (over 3 GiB for a large wasm32 schematic).
     let mut region = Region::new("Main".to_string(), (0, 0, 0), (1, 1, 1));
+    let background = block_palette
+        .iter()
+        .position(|b| b.name == "minecraft:air")
+        .map_or(0, |i| i as u32);
+    let bounds = crate::bounding_box::BoundingBox::from_position_and_size(
+        (0, 0, 0),
+        (width as i32, height as i32, length as i32),
+    );
+    let storage = crate::region_storage::Storage::from_sponge_varints(
+        bounds,
+        &raw_block_data,
+        block_palette.len(),
+        background,
+    )
+    .map_err(crate::formats::error::FormatError::Parse)?;
+    drop(raw_block_data);
+
     region.palette = block_palette;
-    region.set_storage((0, 0, 0), (width as i32, height as i32, length as i32), block_data);
+    region.set_built_storage((0, 0, 0), (width as i32, height as i32, length as i32), storage);
 
     // Rebuild caches after directly setting palette and blocks
-    // (`set_storage` already rebuilt `cached_air_index`).
+    // (`set_built_storage` already rebuilt `cached_air_index`).
     region.rebuild_palette_index();
     region.rescan_content();
 
@@ -795,80 +765,140 @@ fn decode_varint<R: Read>(reader: &mut R) -> Result<u32> {
     }
 }
 
-fn parse_block_data(
-    region_tag: &NbtCompound,
-    width: u32,
-    height: u32,
-    length: u32,
-) -> Result<Vec<u32>> {
-    // V2 = BlockData, V3 = Data
-    let block_data_i8 = region_tag
-        .get::<_, &Vec<i8>>("BlockData")
-        .or(region_tag.get::<_, &Vec<i8>>("Data"))?;
+#[inline]
+fn varint_len(mut v: u32) -> usize {
+    let mut n = 1;
+    while v >= 0x80 {
+        v >>= 7;
+        n += 1;
+    }
+    n
+}
 
-    let mut block_data_u8: &[u8] = unsafe {
-        std::slice::from_raw_parts(block_data_i8.as_ptr() as *const u8, block_data_i8.len())
+/// Stream a Sponge v2/v3 `BlockData`/`Data` ByteArray tag payload (4-byte big-endian
+/// length + varint bytes) directly from `region`'s storage rows without materializing
+/// a dense `Vec<u32>` or `Vec<u8>`.
+fn stream_sponge_block_data<W: std::io::Write>(
+    w: &mut W,
+    region: &Region,
+    mapping: Option<&[i32]>,
+    max_mapped_id: i32,
+) -> std::io::Result<()> {
+    let bbox = region.get_bounding_box();
+    let (width, height, length) = bbox.get_dimensions();
+    let volume = (width as usize) * (height as usize) * (length as usize);
+
+    let single_byte = max_mapped_id < 128;
+    let total_bytes: usize = if single_byte {
+        volume
+    } else {
+        let (counts, _) = region.palette_counts();
+        counts
+            .iter()
+            .enumerate()
+            .map(|(orig_id, &count)| {
+                let mapped = match mapping {
+                    Some(m) => m.get(orig_id).copied().unwrap_or(0) as u32,
+                    None => orig_id as u32,
+                };
+                count * varint_len(mapped)
+            })
+            .sum()
     };
 
-    // ---------- fast var-int decode ----------
-    #[inline]
-    fn read_varint(slice: &mut &[u8]) -> Option<u32> {
-        let mut out = 0u32;
-        let mut shift = 0;
-        while !slice.is_empty() {
-            let byte = slice[0];
-            *slice = &slice[1..];
-            if shift == 28 && byte > 0x0f {
-                return None;
-            }
-            out |= ((byte & 0x7F) as u32) << shift;
-            if byte & 0x80 == 0 {
-                return Some(out);
-            }
-            shift += 7;
-        }
-        None
-    }
+    let len_i32 = i32::try_from(total_bytes).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Sponge BlockData exceeds i32::MAX bytes",
+        )
+    })?;
+    w.write_all(&len_i32.to_be_bytes())?;
 
-    let expected_length = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|v| v.checked_mul(length as usize))
-        .ok_or("Block data volume overflow")?;
-    // Every index needs at least one byte. Reject truncated data before
-    // reserving an output buffer, and never grow beyond the validated volume.
-    if block_data_u8.len() < expected_length {
-        return Err("Block data length mismatch: truncated indices".into());
-    }
-    let mut block_data = Vec::new();
-    block_data
-        .try_reserve_exact(expected_length)
-        .map_err(|error| format!("Cannot allocate schematic block data: {error}"))?;
-    // Indices below 128 (air, and every index of a small palette) are one
-    // byte. Widen each run of them in bulk, which vectorizes, and decode only
-    // the multi-byte varints between runs individually.
-    let mut remaining = expected_length;
-    while remaining > 0 {
-        let limit = remaining.min(block_data_u8.len());
-        let run = block_data_u8[..limit]
-            .iter()
-            .position(|&b| b >= 0x80)
-            .unwrap_or(limit);
-        block_data.extend(block_data_u8[..run].iter().map(|&b| b as u32));
-        block_data_u8 = &block_data_u8[run..];
-        remaining -= run;
-        if remaining == 0 {
-            break;
-        }
-        let id = read_varint(&mut block_data_u8)
-            .ok_or("Block data contains a truncated or invalid varint")?;
-        block_data.push(id);
-        remaining -= 1;
-    }
-    if !block_data_u8.is_empty() {
-        return Err("Block data length mismatch: excess indices".into());
-    }
+    let mut row_buf: Vec<u8> = Vec::with_capacity(width as usize);
+    let storage = region.storage();
+    let (min_x, max_x) = (bbox.min.0, bbox.max.0);
 
-    Ok(block_data)
+    if single_byte {
+        let identity = mapping.is_none_or(|m| m.iter().enumerate().all(|(i, &v)| v == i as i32));
+        if identity {
+            for y in bbox.min.1..=bbox.max.1 {
+                for z in bbox.min.2..=bbox.max.2 {
+                    row_buf.clear();
+                    for (_, seg) in storage.row(y, z, min_x, max_x) {
+                        row_buf.extend(seg.iter().map(|&id| id as u8));
+                    }
+                    w.write_all(&row_buf)?;
+                }
+            }
+        } else {
+            let map_u8: Vec<u8> = mapping.unwrap().iter().map(|&v| v as u8).collect();
+            for y in bbox.min.1..=bbox.max.1 {
+                for z in bbox.min.2..=bbox.max.2 {
+                    row_buf.clear();
+                    for (_, seg) in storage.row(y, z, min_x, max_x) {
+                        row_buf.extend(
+                            seg.iter()
+                                .map(|&id| map_u8.get(id as usize).copied().unwrap_or(0)),
+                        );
+                    }
+                    w.write_all(&row_buf)?;
+                }
+            }
+        }
+    } else {
+        for y in bbox.min.1..=bbox.max.1 {
+            for z in bbox.min.2..=bbox.max.2 {
+                row_buf.clear();
+                for (_, seg) in storage.row(y, z, min_x, max_x) {
+                    for &orig_id in seg {
+                        let mapped = match mapping {
+                            Some(m) => m.get(orig_id as usize).copied().unwrap_or(0) as u32,
+                            None => orig_id,
+                        };
+                        encode_varint_into(mapped, &mut row_buf);
+                    }
+                }
+                w.write_all(&row_buf)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Remove `BlockData` (v2) or `Blocks.Data` (v3) from a raw Sponge tree by value.
+fn take_raw_block_data(root: &mut NbtMap) -> Option<Vec<i8>> {
+    let schem = if matches!(root.get("Schematic"), Some(NbtValue::Compound(_))) {
+        match root.get_mut("Schematic") {
+            Some(NbtValue::Compound(schem)) => schem,
+            _ => return None,
+        }
+    } else {
+        root
+    };
+    let version = schem.get("Version").and_then(NbtValue::as_i32);
+    let container = if version == Some(2) {
+        schem
+    } else {
+        match schem.get_mut("Blocks") {
+            Some(NbtValue::Compound(blocks)) => blocks,
+            _ => return None,
+        }
+    };
+    let key = if container.get("BlockData").is_some() {
+        "BlockData"
+    } else if container.get("Data").is_some() {
+        "Data"
+    } else {
+        return None;
+    };
+    match container.remove(key) {
+        Some(NbtValue::ByteArray(bytes)) => Some(bytes),
+        Some(other) => {
+            container.insert(key.to_string(), other);
+            None
+        }
+        None => None,
+    }
 }
 
 /// Remove the `BlockEntities` list from a raw Sponge tree: under `Blocks` in
@@ -1004,7 +1034,7 @@ impl SchematicImporter for SchematicFormat {
     }
 
     fn detect_bounded(&self, data: &[u8], limits: &crate::formats::limits::DecodeLimits) -> bool {
-        from_schematic_bounded(data, limits).is_ok()
+        is_schematic_bounded(data, limits)
     }
 
     fn read(&self, data: &[u8]) -> Result<UniversalSchematic> {
@@ -1316,6 +1346,30 @@ mod tests {
         }
     }
 
+    #[cfg(test)]
+    fn parse_block_data(
+        region_tag: &NbtCompound,
+        width: u32,
+        height: u32,
+        length: u32,
+    ) -> Result<Vec<u32>> {
+        let raw = region_tag
+            .get::<_, &Vec<i8>>("BlockData")
+            .or(region_tag.get::<_, &Vec<i8>>("Data"))?;
+        let bounds = crate::bounding_box::BoundingBox::from_position_and_size(
+            (0, 0, 0),
+            (width as i32, height as i32, length as i32),
+        );
+        let storage = crate::region_storage::Storage::from_sponge_varints(
+            bounds.clone(),
+            raw,
+            usize::MAX,
+            0,
+        )
+        .map_err(crate::formats::error::FormatError::Parse)?;
+        Ok(storage.dense(&bounds).into_owned())
+    }
+
     #[test]
     fn test_parse_block_data() {
         let mut nbt = NbtCompound::new();
@@ -1330,6 +1384,37 @@ mod tests {
 
         let parsed_data = parse_block_data(&nbt, 2, 2, 2).expect("Failed to parse block data");
         assert_eq!(parsed_data, vec![0, 1, 2, 1, 0, 2, 1, 0]);
+    }
+
+    #[test]
+    fn large_schem_roundtrip_keeps_uniform_interior_chunks_collapsed() {
+        // 112x112x112 = 1.40M cells (> STREAM_CHUNKED_THRESHOLD)
+        let mut schem = UniversalSchematic::new("SolidBox".to_string());
+        schem.fill_cuboid_str((0, 0, 0), (111, 111, 111), "minecraft:stone");
+        let bytes = to_schematic(&schem).unwrap();
+        assert!(is_schematic(&bytes));
+        assert!(!crate::formats::litematic::is_litematic(&bytes));
+        let decoded = from_schematic(&bytes).unwrap();
+        assert_eq!(decoded.default_region.count_non_air_blocks(), 112 * 112 * 112);
+        let storage = decoded.default_region.storage();
+        assert!(storage.chunked_grid_info().is_some());
+        // Interior chunk (3, 3, 3) must remain Uniform, not allocate a 16 KiB cell box.
+        assert!(matches!(
+            storage.chunk_ref(3, 3, 3),
+            Some(crate::region_storage::ChunkRef::Uniform(_))
+        ));
+        let (counts, tight) = decoded.default_region.palette_counts();
+        let stone_idx = decoded
+            .default_region
+            .palette_slice()
+            .iter()
+            .position(|b| b.name == "minecraft:stone")
+            .unwrap();
+        assert_eq!(counts[stone_idx], 112 * 112 * 112);
+        assert_eq!(
+            tight,
+            Some(crate::bounding_box::BoundingBox::new((0, 0, 0), (111, 111, 111)))
+        );
     }
 
     #[test]
