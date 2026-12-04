@@ -1110,6 +1110,24 @@ pub(crate) enum CompiledCondition {
 }
 
 impl CompiledCondition {
+    /// True if this condition is guaranteed to evaluate to `false` whenever
+    /// `depth_below_surface >= min_depth`.
+    #[inline]
+    pub fn always_false_for_min_depth(&self, min_depth: i32) -> bool {
+        match self {
+            CompiledCondition::ChannelRange {
+                channel: CompiledChannel::DepthBelowSurface,
+                max: Some(hi),
+                ..
+            } => (min_depth as f32) > *hi,
+            CompiledCondition::And(cs) => cs.iter().any(|c| c.always_false_for_min_depth(min_depth)),
+            CompiledCondition::Or(cs) => {
+                !cs.is_empty() && cs.iter().all(|c| c.always_false_for_min_depth(min_depth))
+            }
+            _ => false,
+        }
+    }
+
     pub fn compile(cond: &Condition, reg: &ChannelRegistry) -> Self {
         match cond {
             Condition::Always => Self::Always,
@@ -1368,6 +1386,29 @@ impl CompiledMaterial {
 
     pub fn is_skip(&self) -> bool {
         matches!(self, Self::Skip)
+    }
+
+    /// Simplify a layered material when every voxel in a brick has
+    /// `depth_below_surface >= min_depth`. If all conditional layers are
+    /// provably unreachable, returns the fallback material directly.
+    #[inline]
+    pub fn simplify_for_min_depth(&self, min_depth: i32) -> Option<&Self> {
+        match self {
+            CompiledMaterial::Layers { layers, default } => {
+                if layers
+                    .iter()
+                    .all(|l| l.condition.always_false_for_min_depth(min_depth))
+                {
+                    match default.as_deref() {
+                        Some(d) => d.simplify_for_min_depth(min_depth),
+                        None => None,
+                    }
+                } else {
+                    Some(self)
+                }
+            }
+            other => Some(other),
+        }
     }
 
     /// If this material depends only on `y` (plus optional 4×4 Bayer dithering

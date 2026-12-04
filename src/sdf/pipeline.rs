@@ -1048,8 +1048,9 @@ impl CompiledPipeline {
                         }
                     }
 
-                    // Mixed 8³ sub-brick: evaluate along contiguous X rows!
+                    // Mixed 8³ sub-brick: evaluate along full 8-wide contiguous X rows!
                     let row_len = (sub_x1 - sub_x0 + 1) as usize;
+                    let sign_only_root0 = !self.registry.needs_distance;
                     let static_len = self.block_table.blocks.len() as u32;
                     let y_iter_desc = col_depth.is_some();
                     let sub_h = (sub_y1 - sub_y0 + 1) as usize;
@@ -1078,8 +1079,14 @@ impl CompiledPipeline {
                                     &mut row_aux,
                                 );
                             } else {
-                                self.graph
-                                    .eval_row_x_f32(sub_x0, row_len, fy, fz, &mut row_f32);
+                                self.graph.eval_row_x_f32(
+                                    sub_x0,
+                                    row_len,
+                                    fy,
+                                    fz,
+                                    sign_only_root0,
+                                    &mut row_f32,
+                                );
                             }
 
                             for k in 0..row_len {
@@ -1211,10 +1218,77 @@ impl CompiledPipeline {
             true
         };
 
+        let mut y_cache = YGradientCache::new(self.y_cache_slots);
+        let run_scatter = !self.compiled_scatter.is_empty() && !known_interior_exposed;
+
+        // Zero-allocation fast path when a full or clipped interior chunk resolves
+        // to a single uniform block across all Y slices (e.g. deep interior of a
+        // layered material falling through to a Y gradient band).
+        if !run_scatter {
+            let eff_mat = if let Some(depths) = col_depth.as_deref() {
+                let mut min_d = i32::MAX;
+                for z in bz0..=bz1 {
+                    let lz = (z - chunk_z0) as usize;
+                    for x in bx0..=bx1 {
+                        let lx = (x - chunk_x0) as usize;
+                        min_d = min_d.min(depths[(lz << 4) | lx]);
+                    }
+                }
+                self.compiled_material.simplify_for_min_depth(min_d)
+            } else {
+                Some(&self.compiled_material)
+            };
+            match eff_mat {
+                None => {
+                    if let Some(depths) = col_depth.as_deref_mut() {
+                        let ch = by1 - by0 + 1;
+                        for z in bz0..=bz1 {
+                            let lz = (z - chunk_z0) as usize;
+                            for x in bx0..=bx1 {
+                                let lx = (x - chunk_x0) as usize;
+                                depths[(lz << 4) | lx] += ch;
+                            }
+                        }
+                    }
+                    return ChunkOutput::Empty;
+                }
+                Some(m) => {
+                    if let Some(YSliceFill::Uniform(first_id)) = m.y_slice_fill(by0, &mut y_cache) {
+                        let mut all_same = true;
+                        for y in (by0 + 1)..=by1 {
+                            match m.y_slice_fill(y, &mut y_cache) {
+                                Some(YSliceFill::Uniform(id)) if id == first_id => {}
+                                _ => {
+                                    all_same = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if all_same {
+                            if let Some(depths) = col_depth.as_deref_mut() {
+                                let ch = by1 - by0 + 1;
+                                for z in bz0..=bz1 {
+                                    let lz = (z - chunk_z0) as usize;
+                                    for x in bx0..=bx1 {
+                                        let lx = (x - chunk_x0) as usize;
+                                        depths[(lz << 4) | lx] += ch;
+                                    }
+                                }
+                            }
+                            return if first_id == NO_BLOCK {
+                                ChunkOutput::Empty
+                            } else {
+                                ChunkOutput::Uniform(first_id)
+                            };
+                        }
+                    }
+                }
+            }
+        }
+
         let mut cells = Box::new([NO_BLOCK; 4096]);
         let mut dynamic_blocks = Vec::new();
         let mut scatter = Vec::new();
-        let mut y_cache = YGradientCache::new(self.y_cache_slots);
 
         self.fill_interior_box_into_cells(
             chunk_x0,
@@ -1285,46 +1359,85 @@ impl CompiledPipeline {
         let static_len = self.block_table.blocks.len() as u32;
         let run_scatter = !self.compiled_scatter.is_empty() && !known_interior_exposed;
 
+        // If tracking column depth, compute the minimum depth entering this interior box
+        // and check whether all surface-depth layers are provably unreachable!
+        let effective_mat: Option<&CompiledMaterial> = if let Some(depths) = col_depth.as_deref() {
+            let mut min_d = i32::MAX;
+            for z in bz0..=bz1 {
+                let lz = (z - chunk_z0) as usize;
+                for x in bx0..=bx1 {
+                    let lx = (x - chunk_x0) as usize;
+                    min_d = min_d.min(depths[(lz << 4) | lx]);
+                }
+            }
+            self.compiled_material.simplify_for_min_depth(min_d)
+        } else {
+            Some(&self.compiled_material)
+        };
+
+        let Some(eff_mat) = effective_mat else {
+            // All layers skipped and no default; only update depths!
+            if let Some(depths) = col_depth.as_deref_mut() {
+                let bh = by1 - by0 + 1;
+                for z in bz0..=bz1 {
+                    let lz = (z - chunk_z0) as usize;
+                    for x in bx0..=bx1 {
+                        let lx = (x - chunk_x0) as usize;
+                        depths[(lz << 4) | lx] += bh;
+                    }
+                }
+            }
+            return;
+        };
+
         // Ultra-fast path for Y-only materials (both uniform and 4×4 Bayer dithered
-        // WorldY gradients/ramps).
-        if !run_scatter && col_depth.is_none() {
-            if self.compiled_material.y_slice_fill(by0, y_cache).is_some() {
-                let rx0 = (bx0 - chunk_x0) as usize;
-                let rx1 = (bx1 - chunk_x0) as usize;
-                for y in by0..=by1 {
-                    let ly = (y - chunk_y0) as usize;
-                    match self
-                        .compiled_material
-                        .y_slice_fill(y, y_cache)
-                        .expect("y_slice_fill checked above")
-                    {
-                        YSliceFill::Uniform(id) => {
-                            if id != NO_BLOCK {
-                                for z in bz0..=bz1 {
-                                    let lz = (z - chunk_z0) as usize;
-                                    let base = (ly << 8) | (lz << 4);
-                                    cells[base + rx0..=base + rx1].fill(id);
-                                }
-                            }
-                        }
-                        YSliceFill::Bayer4x4(tile) => {
+        // WorldY gradients/ramps), including deep-interior layered materials whose
+        // surface layers simplified away!
+        if !run_scatter && eff_mat.y_slice_fill(by0, y_cache).is_some() {
+            let rx0 = (bx0 - chunk_x0) as usize;
+            let rx1 = (bx1 - chunk_x0) as usize;
+            for y in by0..=by1 {
+                let ly = (y - chunk_y0) as usize;
+                match eff_mat
+                    .y_slice_fill(y, y_cache)
+                    .expect("y_slice_fill checked above")
+                {
+                    YSliceFill::Uniform(id) => {
+                        if id != NO_BLOCK {
                             for z in bz0..=bz1 {
                                 let lz = (z - chunk_z0) as usize;
-                                let row4 = tile[(z & 3) as usize];
                                 let base = (ly << 8) | (lz << 4);
-                                for rx in rx0..=rx1 {
-                                    let wx = chunk_x0 + rx as i32;
-                                    let id = row4[(wx & 3) as usize];
-                                    if id != NO_BLOCK {
-                                        cells[base | rx] = id;
-                                    }
+                                cells[base + rx0..=base + rx1].fill(id);
+                            }
+                        }
+                    }
+                    YSliceFill::Bayer4x4(tile) => {
+                        for z in bz0..=bz1 {
+                            let lz = (z - chunk_z0) as usize;
+                            let row4 = tile[(z & 3) as usize];
+                            let base = (ly << 8) | (lz << 4);
+                            for rx in rx0..=rx1 {
+                                let wx = chunk_x0 + rx as i32;
+                                let id = row4[(wx & 3) as usize];
+                                if id != NO_BLOCK {
+                                    cells[base | rx] = id;
                                 }
                             }
                         }
                     }
                 }
-                return;
             }
+            if let Some(depths) = col_depth.as_deref_mut() {
+                let bh = by1 - by0 + 1;
+                for z in bz0..=bz1 {
+                    let lz = (z - chunk_z0) as usize;
+                    for x in bx0..=bx1 {
+                        let lx = (x - chunk_x0) as usize;
+                        depths[(lz << 4) | lx] += bh;
+                    }
+                }
+            }
+            return;
         }
 
         let y_iter_desc = col_depth.is_some();

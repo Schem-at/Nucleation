@@ -151,6 +151,15 @@ enum EvalOp {
     Grid(Arc<super::grid::VoxelDistanceGrid>),
 }
 
+#[derive(Debug, Clone, Copy)]
+struct DisplaceNoiseGuard {
+    offset_instr: usize,
+    child_reg: u32,
+    solid_thresh: f32,
+    air_thresh: f32,
+    mid_offset: f32,
+}
+
 /// A compiled multi-root DAG: root `0..N` all share intermediate registers via CSE.
 #[derive(Debug, Clone)]
 pub struct CompiledGraph {
@@ -159,6 +168,7 @@ pub struct CompiledGraph {
     num_vals: usize,
     roots: Vec<u32>,
     has_tags: bool,
+    root0_displace_guard: Option<DisplaceNoiseGuard>,
 }
 
 /// A compiled single-root field ready for fast evaluation, brick interval pruning,
@@ -796,17 +806,136 @@ impl GraphCompiler {
     }
 }
 
+/// Detect when root 0 is a top-level `Displace { child, offset, amplitude, offset_range }`
+/// whose `offset` is an expensive noise leaf read exclusively by that `Displace`.
+/// Because `child` is compiled before `offset`, `run_f32_x8` can skip the noise
+/// evaluation on lanes whose sign is already proven by `child` alone.
+fn detect_displace_noise_guard(
+    instrs: &[CompiledInstr],
+    roots: &[u32],
+) -> Option<DisplaceNoiseGuard> {
+    let root0 = *roots.first()?;
+    let (displace_idx, child_reg, offset_reg, amplitude, [olo, ohi]) =
+        instrs.iter().enumerate().find_map(|(idx, instr)| match instr {
+            CompiledInstr::Eval {
+                dst,
+                op:
+                    EvalOp::Displace {
+                        child,
+                        offset,
+                        amplitude,
+                        offset_range: Some(range),
+                    },
+                ..
+            } if *dst == root0 && range[0].is_finite() && range[1].is_finite() => {
+                Some((idx, *child, *offset, *amplitude, *range))
+            }
+            _ => None,
+        })?;
+
+    // Find the instruction producing `offset_reg` and ensure it's a noise leaf
+    // evaluated after `child_reg`.
+    let child_idx = instrs.iter().position(|instr| {
+        matches!(instr, CompiledInstr::Eval { dst, .. } if *dst == child_reg)
+    })?;
+    let offset_instr = instrs.iter().enumerate().find_map(|(idx, instr)| match instr {
+        CompiledInstr::Eval {
+            dst,
+            op:
+                EvalOp::Noise2 { .. }
+                | EvalOp::Noise3 { .. }
+                | EvalOp::Fbm2 { .. }
+                | EvalOp::Fbm3 { .. }
+                | EvalOp::Cells { .. },
+            ..
+        } if *dst == offset_reg => Some(idx),
+        _ => None,
+    })?;
+    if offset_instr <= child_idx || offset_instr >= displace_idx {
+        return None;
+    }
+
+    // Ensure `offset_reg` is not a root and is not read by any other instruction.
+    if roots.contains(&offset_reg) {
+        return None;
+    }
+    for (idx, instr) in instrs.iter().enumerate() {
+        if idx == displace_idx {
+            continue;
+        }
+        if instr_reads_val(instr, offset_reg) {
+            return None;
+        }
+    }
+
+    let a = olo * amplitude;
+    let b = ohi * amplitude;
+    let min_off = a.min(b);
+    let max_off = a.max(b);
+    let eps = 1e-4 * (1.0 + amplitude.abs());
+    Some(DisplaceNoiseGuard {
+        offset_instr,
+        child_reg,
+        solid_thresh: -max_off - eps,
+        air_thresh: -min_off + eps,
+        mid_offset: 0.5 * (olo + ohi),
+    })
+}
+
+fn instr_reads_val(instr: &CompiledInstr, reg: u32) -> bool {
+    match instr {
+        CompiledInstr::Coord { op, .. } => match op {
+            CoordOp::Warp { wx, wy, wz, .. } => *wx == reg || *wy == reg || *wz == reg,
+            _ => false,
+        },
+        CompiledInstr::Eval { op, .. } => match op {
+            EvalOp::Heightmap { height_reg, .. } => *height_reg == reg,
+            EvalOp::Unary { child, .. }
+            | EvalOp::Clamp { child, .. }
+            | EvalOp::Smoothstep { child, .. }
+            | EvalOp::Step { child, .. }
+            | EvalOp::Remap { child, .. }
+            | EvalOp::Round { child, .. }
+            | EvalOp::Shell { child, .. }
+            | EvalOp::ElongateFinish { child, .. }
+            | EvalOp::ScaleDist { child, .. }
+            | EvalOp::Tag { child, .. } => *child == reg,
+            EvalOp::Binary { a, b, .. }
+            | EvalOp::Subtract { a, b }
+            | EvalOp::Xor { a, b }
+            | EvalOp::SmoothUnion { a, b, .. }
+            | EvalOp::SmoothSubtract { a, b, .. }
+            | EvalOp::SmoothIntersect { a, b, .. }
+            | EvalOp::ChamferUnion { a, b, .. }
+            | EvalOp::ChamferSubtract { a, b, .. }
+            | EvalOp::ChamferIntersect { a, b, .. }
+            | EvalOp::StepsUnion { a, b, .. } => *a == reg || *b == reg,
+            EvalOp::Displace { child, offset, .. } => *child == reg || *offset == reg,
+            EvalOp::Lerp { a, b, t } => *a == reg || *b == reg || *t == reg,
+            EvalOp::Select {
+                cond,
+                then_r,
+                else_r,
+            } => *cond == reg || *then_r == reg || *else_r == reg,
+            EvalOp::Union { children } | EvalOp::Intersect { children } => children.contains(&reg),
+            _ => false,
+        },
+    }
+}
+
 impl CompiledGraph {
     /// Compile multiple [`Field`] roots into one CSE-deduplicated flat graph.
     pub fn compile(roots: &[Field]) -> Self {
         let mut compiler = GraphCompiler::new();
-        let root_regs = roots.iter().map(|f| compiler.compile_node(f, 0)).collect();
+        let root_regs: Vec<u32> = roots.iter().map(|f| compiler.compile_node(f, 0)).collect();
+        let root0_displace_guard = detect_displace_noise_guard(&compiler.instrs, &root_regs);
         CompiledGraph {
             instrs: compiler.instrs,
             num_coords: compiler.num_coords as usize,
             num_vals: compiler.num_vals as usize,
             roots: root_regs,
             has_tags: compiler.has_tags,
+            root0_displace_guard,
         }
     }
 
@@ -877,10 +1006,26 @@ impl CompiledGraph {
     /// Evaluate up to 8 horizontal X-row points `(x0..x0+len, y, z)` in a SINGLE
     /// SoA 8-lane batch pass (amortizing instruction dispatch 8× and vectorizing
     /// arithmetic across lanes).
+    /// When `sign_only_root0` is `true`, root 0's exact magnitude is not needed —
+    /// only its sign (`<= 0.0` vs `> 0.0`), allowing expensive displacement noise
+    /// to be skipped on lanes whose sign is already proven by the base SDF.
     /// Writes root `r` of sample `k` to `out_roots[k * num_roots + r]`.
-    pub fn eval_row_x_f32(&self, x0: i32, len: usize, y: f32, z: f32, out_roots: &mut [f32]) {
+    pub fn eval_row_x_f32(
+        &self,
+        x0: i32,
+        len: usize,
+        y: f32,
+        z: f32,
+        sign_only_root0: bool,
+        out_roots: &mut [f32],
+    ) {
         let num_roots = self.roots.len();
         debug_assert!(len > 0 && len <= 8 && out_roots.len() >= len * num_roots);
+        let guard = if sign_only_root0 {
+            self.root0_displace_guard
+        } else {
+            None
+        };
         GRAPH_F32X8_SCRATCH.with(|cell| {
             let mut run = |st: &mut GraphBatchScratch| {
                 st.prepare(self.num_coords, self.num_vals);
@@ -890,7 +1035,7 @@ impl CompiledGraph {
                     xs[k] = (x0 + k as i32) as f32 + 0.5;
                 }
                 st.coords[0] = [xs, [y; 8], [z; 8]];
-                self.run_f32_x8(&mut st.coords, &mut st.vals, len);
+                self.run_f32_x8(&mut st.coords, &mut st.vals, len, guard);
                 if num_roots == 1 {
                     let v = st.vals[self.roots[0] as usize];
                     out_roots[..len].copy_from_slice(&v[..len]);
@@ -903,8 +1048,8 @@ impl CompiledGraph {
                     }
                 }
             };
-            if let Ok(mut guard) = cell.try_borrow_mut() {
-                run(&mut guard);
+            if let Ok(mut guard_ref) = cell.try_borrow_mut() {
+                run(&mut guard_ref);
             } else {
                 let mut local = GraphBatchScratch {
                     coords: Vec::new(),
@@ -1102,13 +1247,49 @@ impl CompiledGraph {
         }
     }
 
-    fn run_f32_x8(&self, coords: &mut [[[f32; 8]; 3]], vals: &mut [[f32; 8]], len: usize) {
-        for instr in &self.instrs {
+    fn run_f32_x8(
+        &self,
+        coords: &mut [[[f32; 8]; 3]],
+        vals: &mut [[f32; 8]],
+        len: usize,
+        guard: Option<DisplaceNoiseGuard>,
+    ) {
+        for (instr_idx, instr) in self.instrs.iter().enumerate() {
             match instr {
                 CompiledInstr::Coord { dst, op } => {
                     coords[*dst as usize] = eval_coord_f32_x8(op, coords, vals, len);
                 }
                 CompiledInstr::Eval { dst, coord, op } => {
+                    if let Some(g) = guard {
+                        if instr_idx == g.offset_instr {
+                            let child_v = vals[g.child_reg as usize];
+                            let p = coords[*coord as usize];
+                            let mut active_idx = [0usize; 8];
+                            let mut active_len = 0usize;
+                            let mut compacted_p = [[0.0f32; 8]; 3];
+                            for i in 0..len {
+                                let c = child_v[i];
+                                if c >= g.solid_thresh && c <= g.air_thresh {
+                                    active_idx[active_len] = i;
+                                    compacted_p[0][active_len] = p[0][i];
+                                    compacted_p[1][active_len] = p[1][i];
+                                    compacted_p[2][active_len] = p[2][i];
+                                    active_len += 1;
+                                }
+                            }
+                            let mut res = [g.mid_offset; 8];
+                            if active_len == len {
+                                res = eval_op_f32_x8(op, p, vals, len);
+                            } else if active_len > 0 {
+                                let sub = eval_op_f32_x8(op, compacted_p, vals, active_len);
+                                for a in 0..active_len {
+                                    res[active_idx[a]] = sub[a];
+                                }
+                            }
+                            vals[*dst as usize] = res;
+                            continue;
+                        }
+                    }
                     vals[*dst as usize] = eval_op_f32_x8(op, coords[*coord as usize], vals, len);
                 }
             }
