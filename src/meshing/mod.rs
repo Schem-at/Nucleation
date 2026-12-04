@@ -68,12 +68,14 @@ pub mod item_model;
 pub mod player_heads;
 mod procedural_pack;
 mod resource_pack_compat;
+pub mod surface_chunks;
 
 // Re-export the real MeshOutput and MeshLayer types from schematic-mesher.
 pub use item_model::{
     build_resource_pack, ItemModelConfig, ItemModelResult, ItemModelScale, ItemModelStats,
 };
 pub use schematic_mesher::{MeshLayer, MeshOutput};
+pub use surface_chunks::{CompactBatch, CompactChunkMesh, CompactChunkStream, CompactVertex};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
@@ -1269,11 +1271,21 @@ impl UniversalSchematic {
             HashMap::new();
 
         // Process default region
-        collect_region_blocks_by_chunk(&self.default_region, &mut chunks, chunk_size);
+        surface_chunks::collect_exposed_blocks_by_chunk(
+            &self.default_region,
+            &pack.pack,
+            &mut chunks,
+            chunk_size,
+        );
 
         // Process other regions
         for region in self.other_regions.values() {
-            collect_region_blocks_by_chunk(region, &mut chunks, chunk_size);
+            surface_chunks::collect_exposed_blocks_by_chunk(
+                region,
+                &pack.pack,
+                &mut chunks,
+                chunk_size,
+            );
         }
 
         let mut meshes = HashMap::new();
@@ -1475,9 +1487,19 @@ impl UniversalSchematic {
         let mut chunks: HashMap<(i32, i32, i32), HashMap<MesherBlockPosition, InputBlock>> =
             HashMap::new();
 
-        collect_region_blocks_by_chunk(&self.default_region, &mut chunks, chunk_size);
+        surface_chunks::collect_exposed_blocks_by_chunk(
+            &self.default_region,
+            &pack.pack,
+            &mut chunks,
+            chunk_size,
+        );
         for region in self.other_regions.values() {
-            collect_region_blocks_by_chunk(region, &mut chunks, chunk_size);
+            surface_chunks::collect_exposed_blocks_by_chunk(
+                region,
+                &pack.pack,
+                &mut chunks,
+                chunk_size,
+            );
         }
 
         let chunk_list: Vec<_> = chunks.into_iter().filter(|(_, b)| !b.is_empty()).collect();
@@ -1545,9 +1567,19 @@ impl UniversalSchematic {
         let mut chunks: HashMap<(i32, i32, i32), HashMap<MesherBlockPosition, InputBlock>> =
             HashMap::new();
 
-        collect_region_blocks_by_chunk(&self.default_region, &mut chunks, chunk_size);
+        surface_chunks::collect_exposed_blocks_by_chunk(
+            &self.default_region,
+            &pack.pack,
+            &mut chunks,
+            chunk_size,
+        );
         for region in self.other_regions.values() {
-            collect_region_blocks_by_chunk(region, &mut chunks, chunk_size);
+            surface_chunks::collect_exposed_blocks_by_chunk(
+                region,
+                &pack.pack,
+                &mut chunks,
+                chunk_size,
+            );
         }
 
         let chunk_list: Vec<_> = chunks.into_iter().filter(|(_, b)| !b.is_empty()).collect();
@@ -1579,9 +1611,19 @@ impl UniversalSchematic {
         let mut chunks: HashMap<(i32, i32, i32), HashMap<MesherBlockPosition, InputBlock>> =
             HashMap::new();
 
-        collect_region_blocks_by_chunk(&self.default_region, &mut chunks, chunk_size);
+        surface_chunks::collect_exposed_blocks_by_chunk(
+            &self.default_region,
+            &pack.pack,
+            &mut chunks,
+            chunk_size,
+        );
         for region in self.other_regions.values() {
-            collect_region_blocks_by_chunk(region, &mut chunks, chunk_size);
+            surface_chunks::collect_exposed_blocks_by_chunk(
+                region,
+                &pack.pack,
+                &mut chunks,
+                chunk_size,
+            );
         }
 
         let chunk_list: Vec<_> = chunks.into_iter().filter(|(_, b)| !b.is_empty()).collect();
@@ -1596,6 +1638,21 @@ impl UniversalSchematic {
             vertices_so_far: 0,
             triangles_so_far: 0,
         }
+    }
+
+    /// Stream compact GPU-ready chunks (`CompactChunkMesh`) with one shared
+    /// texture atlas, uniform-chunk skipping, cross-chunk culling, and AO-exact
+    /// greedy meshing for full cubes.
+    ///
+    /// `lod_step = 1` produces full 1:1 block detail; `lod_step >= 2` produces
+    /// a coarse downsampled shell for graceful degradation on huge builds.
+    pub fn stream_compact_chunks<'a>(
+        &'a self,
+        pack: &'a ResourcePackSource,
+        config: &MeshConfig,
+        lod_step: u32,
+    ) -> Result<CompactChunkStream<'a>> {
+        surface_chunks::stream_compact_chunks(self, pack, config, lod_step)
     }
 }
 
@@ -1658,7 +1715,8 @@ impl Iterator for NucleationChunkIter {
             return None;
         }
 
-        let (chunk_coord, ref blocks) = self.chunks[self.index];
+        let chunk_coord = self.chunks[self.index].0;
+        let blocks = std::mem::take(&mut self.chunks[self.index].1);
         self.index += 1;
 
         // Calculate bounds for this chunk
@@ -1674,7 +1732,7 @@ impl Iterator for NucleationChunkIter {
         }
 
         let bounds = MesherBoundingBox::new(min, max);
-        let source = ChunkBlockSource::new(blocks.clone(), bounds);
+        let source = ChunkBlockSource::new(blocks, bounds);
 
         // Inject shared atlas into per-chunk config if available
         let mut chunk_config = self.config.clone();
@@ -1845,54 +1903,6 @@ fn collect_region_blocks(
 
     // Also collect entities as entity: blocks
     collect_region_entities(region, blocks, palette, min, max);
-}
-
-/// Helper function to collect blocks and entities from a region into chunk buckets.
-fn collect_region_blocks_by_chunk(
-    region: &Region,
-    chunks: &mut HashMap<(i32, i32, i32), HashMap<MesherBlockPosition, InputBlock>>,
-    chunk_size: i32,
-) {
-    for index in 0..region.volume() {
-        let (x, y, z) = region.bounds_cell(index);
-        if let Some(block_state) = region.get_block(x, y, z) {
-            if block_state.name != "minecraft:air" {
-                let chunk_x = x.div_euclid(chunk_size);
-                let chunk_y = y.div_euclid(chunk_size);
-                let chunk_z = z.div_euclid(chunk_size);
-
-                let chunk_blocks = chunks.entry((chunk_x, chunk_y, chunk_z)).or_default();
-                let pos = MesherBlockPosition::new(x, y, z);
-                let input_block = block_state_to_input_block(block_state);
-                chunk_blocks.insert(pos, input_block);
-            }
-        }
-    }
-
-    // Player heads with a profile replace their plain block-state input.
-    for ((x, y, z), input) in player_heads::player_head_inputs(region) {
-        let chunk = (x.div_euclid(chunk_size), y.div_euclid(chunk_size), z.div_euclid(chunk_size));
-        chunks
-            .entry(chunk)
-            .or_default()
-            .insert(MesherBlockPosition::new(x, y, z), input);
-    }
-
-    // Also collect entities into their respective chunks
-    for entity in &region.entities {
-        let input_block = entity_to_input_block(entity);
-        let x = entity.position.0.floor() as i32;
-        let y = entity.position.1.floor() as i32;
-        let z = entity.position.2.floor() as i32;
-        let pos = MesherBlockPosition::new(x, y, z);
-
-        let chunk_x = x.div_euclid(chunk_size);
-        let chunk_y = y.div_euclid(chunk_size);
-        let chunk_z = z.div_euclid(chunk_size);
-
-        let chunk_blocks = chunks.entry((chunk_x, chunk_y, chunk_z)).or_default();
-        chunk_blocks.entry(pos).or_insert(input_block);
-    }
 }
 
 /// Split a "namespace:path" resource name into (namespace, path).
