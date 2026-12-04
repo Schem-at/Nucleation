@@ -2550,6 +2550,109 @@ impl Region {
             self.rescan_content();
         }
     }
+
+    /// Compute the tight inclusive `[min, max]` bounds of all non-air blocks
+    /// (excluding `minecraft:air`, `minecraft:cave_air`, `minecraft:void_air`)
+    /// without allocating a point list.
+    pub(crate) fn solid_non_air_bounds(&self) -> Option<([i32; 3], [i32; 3])> {
+        if self.non_air_count == 0 {
+            return None;
+        }
+        let has_extra_air = self.palette.iter().enumerate().any(|(i, b)| {
+            i as u32 != self.cached_air_index
+                && matches!(
+                    b.name.as_str(),
+                    "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+                )
+        });
+        if !has_extra_air {
+            let b = self.tight_bounds.as_ref()?;
+            return Some(([b.min.0, b.min.1, b.min.2], [b.max.0, b.max.1, b.max.2]));
+        }
+        let is_solid: Vec<bool> = self
+            .palette
+            .iter()
+            .map(|b| {
+                !matches!(
+                    b.name.as_str(),
+                    "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+                )
+            })
+            .collect();
+        let scan = self.tight_bounds.as_ref().unwrap_or(&self.bbox);
+        let mut min = [i32::MAX; 3];
+        let mut max = [i32::MIN; 3];
+        let mut found = false;
+        for y in scan.min.1..=scan.max.1 {
+            for z in scan.min.2..=scan.max.2 {
+                for (seg_x, cells) in self.storage.row(y, z, scan.min.0, scan.max.0) {
+                    for (i, &idx) in cells.iter().enumerate() {
+                        if is_solid.get(idx as usize).copied().unwrap_or(false) {
+                            let x = seg_x + i as i32;
+                            min[0] = min[0].min(x);
+                            min[1] = min[1].min(y);
+                            min[2] = min[2].min(z);
+                            max[0] = max[0].max(x);
+                            max[1] = max[1].max(y);
+                            max[2] = max[2].max(z);
+                            found = true;
+                        }
+                    }
+                }
+            }
+        }
+        found.then_some((min, max))
+    }
+
+    /// Stamp all non-air blocks (excluding `minecraft:air`, `cave_air`, `void_air`)
+    /// into a flat `mask[ix + dims[0] * (iz + dims[2] * iy)]` rooted at `orig`.
+    pub(crate) fn stamp_solid_mask(&self, orig: [i32; 3], dims: [usize; 3], mask: &mut [bool]) {
+        if self.non_air_count == 0 {
+            return;
+        }
+        let is_solid: Vec<bool> = self
+            .palette
+            .iter()
+            .map(|b| {
+                !matches!(
+                    b.name.as_str(),
+                    "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+                )
+            })
+            .collect();
+        let air = self.cached_air_index;
+        let simple_air_only = is_solid
+            .iter()
+            .enumerate()
+            .all(|(i, &s)| s == (i as u32 != air));
+        let scan = self.tight_bounds.as_ref().unwrap_or(&self.bbox);
+        let [nx, _, nz] = dims;
+        for y in scan.min.1..=scan.max.1 {
+            let iy = (y - orig[1]) as usize;
+            let y_base = nx * nz * iy;
+            for z in scan.min.2..=scan.max.2 {
+                let iz = (z - orig[2]) as usize;
+                let row_base = y_base + nx * iz;
+                for (seg_x, cells) in self.storage.row(y, z, scan.min.0, scan.max.0) {
+                    let x_off = (seg_x - orig[0]) as usize;
+                    let dst = &mut mask[row_base + x_off..row_base + x_off + cells.len()];
+                    if simple_air_only {
+                        for (m, &idx) in dst.iter_mut().zip(cells.iter()) {
+                            if idx != air {
+                                *m = true;
+                            }
+                        }
+                    } else {
+                        for (m, &idx) in dst.iter_mut().zip(cells.iter()) {
+                            if is_solid.get(idx as usize).copied().unwrap_or(false) {
+                                *m = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

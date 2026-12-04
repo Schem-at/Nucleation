@@ -1342,6 +1342,19 @@ impl CompiledField {
     }
 
     #[inline]
+    pub fn eval_row_x_f32(
+        &self,
+        x0: i32,
+        len: usize,
+        y: f32,
+        z: f32,
+        sign_only: bool,
+        out: &mut [f32],
+    ) {
+        self.graph.eval_row_x_f32(x0, len, y, z, sign_only, out);
+    }
+
+    #[inline]
     pub fn eval_tagged(&self, x: f32, y: f32, z: f32) -> TaggedSample {
         if !x.is_finite() || !y.is_finite() || !z.is_finite() {
             return TaggedSample::plain(f32::INFINITY);

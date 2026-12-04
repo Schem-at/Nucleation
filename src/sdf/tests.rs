@@ -1026,3 +1026,50 @@ fn optimized_pipeline_matches_naive_reference_across_fields_and_materials() {
         }
     }
 }
+
+#[test]
+fn voxel_distance_grid_parallel_edt_matches_exact_euclidean() {
+    // 40×36×34 = 48,960 cells (> EDT_PARALLEL_THRESHOLD = 32,768), exercising the
+    // parallel cache-tiled X/Z/Y EDT path and verifying exact signed distances.
+    let dims = [40usize, 36, 34];
+    let [nx, ny, nz] = dims;
+    let total = nx * ny * nz;
+    let mut mask = vec![false; total];
+    // Place an off-center box [12..=24] × [10..=22] × [9..=20] inside the grid.
+    for y in 10..=22 {
+        for z in 9..=20 {
+            for x in 12..=24 {
+                mask[x + nx * (z + nz * y)] = true;
+            }
+        }
+    }
+    let grid = VoxelDistanceGrid::from_solid_mask([0.0, 0.0, 0.0], 1.0, dims, &mask);
+    assert_eq!(grid.values.len(), total);
+
+    // Check exact signed distances at key points:
+    // 1. Center of box (18, 16, 14): nearest air is at z=8 or z=21 (dist 6.0) or y=9/23 (dist 7) -> 6.0 - 0.5 = 5.5 -> -5.5
+    let center = grid.values[18 + nx * (14 + nz * 16)];
+    assert!(
+        (center - (-5.5)).abs() < 1e-5,
+        "expected center=-5.5, got {center}"
+    );
+    // 2. Just inside face (12, 16, 14): nearest air at x=11 (dist 1.0) -> -(1.0 - 0.5) = -0.5
+    let face_in = grid.values[12 + nx * (14 + nz * 16)];
+    assert!(
+        (face_in - (-0.5)).abs() < 1e-5,
+        "expected face_in=-0.5, got {face_in}"
+    );
+    // 3. Just outside face (11, 16, 14): nearest solid at x=12 (dist 1.0) -> (1.0 - 0.5) = +0.5
+    let face_out = grid.values[11 + nx * (14 + nz * 16)];
+    assert!(
+        (face_out - 0.5).abs() < 1e-5,
+        "expected face_out=0.5, got {face_out}"
+    );
+    // 4. Exterior diagonal corner (9, 7, 6): nearest solid (12, 10, 9), sq = 9+9+9 = 27 -> sqrt(27) - 0.5
+    let diag_out = grid.values[9 + nx * (6 + nz * 7)];
+    let expected_diag = (27.0f32.sqrt() - 0.5).max(0.05);
+    assert!(
+        (diag_out - expected_diag).abs() < 1e-5,
+        "expected diag_out={expected_diag}, got {diag_out}"
+    );
+}

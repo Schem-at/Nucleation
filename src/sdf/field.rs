@@ -551,22 +551,23 @@ impl Field {
     ) -> Result<Self, FieldError> {
         let mut min = [i32::MAX; 3];
         let mut max = [i32::MIN; 3];
-        let mut solid_pts: Vec<[i32; 3]> = Vec::new();
-        for (pos, state) in schematic.iter_blocks() {
-            if state.name == "minecraft:air"
-                || state.name == "minecraft:cave_air"
-                || state.name == "minecraft:void_air"
-            {
-                continue;
+        let mut any_solid = false;
+
+        let mut extend_region = |region: &crate::region::Region| {
+            if let Some((rmin, rmax)) = region.solid_non_air_bounds() {
+                any_solid = true;
+                for a in 0..3 {
+                    min[a] = min[a].min(rmin[a]);
+                    max[a] = max[a].max(rmax[a]);
+                }
             }
-            let p = [pos.x, pos.y, pos.z];
-            for a in 0..3 {
-                min[a] = min[a].min(p[a]);
-                max[a] = max[a].max(p[a]);
-            }
-            solid_pts.push(p);
+        };
+        extend_region(&schematic.default_region);
+        for region in schematic.other_regions.values() {
+            extend_region(region);
         }
-        if solid_pts.is_empty() {
+
+        if !any_solid {
             return Err(FieldError::InvalidArgument(
                 "schematic contains no solid blocks".into(),
             ));
@@ -590,11 +591,9 @@ impl Field {
         }
 
         let mut mask = vec![false; total as usize];
-        for [x, y, z] in solid_pts {
-            let ix = (x - orig[0]) as usize;
-            let iy = (y - orig[1]) as usize;
-            let iz = (z - orig[2]) as usize;
-            mask[ix + dims[0] * (iz + dims[2] * iy)] = true;
+        schematic.default_region.stamp_solid_mask(orig, dims, &mut mask);
+        for region in schematic.other_regions.values() {
+            region.stamp_solid_mask(orig, dims, &mut mask);
         }
 
         let grid = super::grid::VoxelDistanceGrid::from_solid_mask(

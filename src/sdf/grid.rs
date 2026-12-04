@@ -12,6 +12,16 @@ use super::interval::{Interval, Interval3};
 use super::Aabb;
 use std::hash::{Hash, Hasher};
 
+#[cfg(not(target_arch = "wasm32"))]
+use rayon::prelude::*;
+
+const EDT_INF: f32 = 1.0e20f32;
+const EDT_TILE_X: usize = 16;
+#[cfg(not(target_arch = "wasm32"))]
+const EDT_PARALLEL_THRESHOLD: usize = 32_768;
+#[cfg(not(target_arch = "wasm32"))]
+const EDT_Y_ZBATCH: usize = 16;
+
 /// Dense 3D signed distance volume evaluated at voxel centers `origin + (i + 0.5) * voxel_size`.
 #[derive(Debug, Clone)]
 pub struct VoxelDistanceGrid {
@@ -62,35 +72,23 @@ impl VoxelDistanceGrid {
         let total = nx * ny * nz;
         assert_eq!(solid.len(), total);
 
-        let inf = 1.0e20f32;
-        let mut outside_sq = vec![inf; total];
-        let mut inside_sq = vec![inf; total];
-        for i in 0..total {
-            if solid[i] {
-                outside_sq[i] = 0.0;
-            } else {
-                inside_sq[i] = 0.0;
-            }
-        }
+        // Two-buffer EDT: reuse a single `work` buffer for both outside and inside
+        // squared-distance transforms, writing the final signed distances directly
+        // into `values` during the Y pass (cuts peak memory by 33%).
+        let mut work = vec![0.0f32; total];
+        let mut values = vec![0.0f32; total];
 
-        edt_3d_inplace(&mut outside_sq, nx, ny, nz);
-        edt_3d_inplace(&mut inside_sq, nx, ny, nz);
+        // Pass 1: distance from solid voxels (for air cells: !solid[i])
+        init_edt_mask(&mut work, solid, false);
+        edt_xz_inplace(&mut work, nx, ny, nz);
+        edt_y_into_signed(&work, solid, false, voxel_size, nx, ny, nz, &mut values);
 
-        let mut values = Vec::with_capacity(total);
-        let mut min_val = f32::INFINITY;
-        let mut max_val = f32::NEG_INFINITY;
-        for i in 0..total {
-            // Shift by -0.5 so the zero crossing sits cleanly on voxel boundaries
-            let d = if solid[i] {
-                -(inside_sq[i].sqrt() - 0.5).max(0.05) * voxel_size
-            } else {
-                (outside_sq[i].sqrt() - 0.5).max(0.05) * voxel_size
-            };
-            min_val = min_val.min(d);
-            max_val = max_val.max(d);
-            values.push(d);
-        }
+        // Pass 2: distance from air voxels (for solid cells: solid[i])
+        init_edt_mask(&mut work, solid, true);
+        edt_xz_inplace(&mut work, nx, ny, nz);
+        edt_y_into_signed(&work, solid, true, voxel_size, nx, ny, nz, &mut values);
 
+        drop(work);
         Self::from_values(origin, voxel_size, dims, values)
     }
 
@@ -363,6 +361,14 @@ fn edt_1d(f: &[f32], d: &mut [f32], v: &mut [usize], z: &mut [f32]) {
     if n == 0 {
         return;
     }
+    // Fast skip for all-zero or all-infinity lines (common in exterior/interior
+    // slices of bounded schematics).
+    let first = f[0];
+    if (first == 0.0 || first >= EDT_INF) && f[1..].iter().all(|&x| x == first) {
+        d.fill(first);
+        return;
+    }
+
     let mut k = 0usize;
     v[0] = 0;
     z[0] = f32::NEG_INFINITY;
@@ -371,10 +377,11 @@ fn edt_1d(f: &[f32], d: &mut [f32], v: &mut [usize], z: &mut [f32]) {
     for q in 1..n {
         let fq = f[q];
         let qf = q as f32;
+        let fq_plus_q2 = fq + qf * qf;
         loop {
             let vk = v[k];
             let vkf = vk as f32;
-            let s = ((fq + qf * qf) - (f[vk] + vkf * vkf)) / (2.0 * (qf - vkf));
+            let s = (fq_plus_q2 - (f[vk] + vkf * vkf)) / (2.0 * (qf - vkf));
             if s <= z[k] {
                 if k == 0 {
                     v[0] = q;
@@ -404,46 +411,230 @@ fn edt_1d(f: &[f32], d: &mut [f32], v: &mut [usize], z: &mut [f32]) {
     }
 }
 
-fn edt_3d_inplace(grid: &mut [f32], nx: usize, ny: usize, nz: usize) {
-    let max_n = nx.max(ny).max(nz);
-    let mut f = vec![0.0f32; max_n];
-    let mut d = vec![0.0f32; max_n];
-    let mut v = vec![0usize; max_n];
-    let mut z = vec![0.0f32; max_n + 1];
-
-    // X pass
-    for y in 0..ny {
-        for z_i in 0..nz {
-            let base = nx * (z_i + nz * y);
-            f[..nx].copy_from_slice(&grid[base..base + nx]);
-            edt_1d(&f[..nx], &mut d[..nx], &mut v[..nx], &mut z[..=nx]);
-            grid[base..base + nx].copy_from_slice(&d[..nx]);
-        }
-    }
-
-    // Z pass
-    for y in 0..ny {
-        for x in 0..nx {
-            for z_i in 0..nz {
-                f[z_i] = grid[x + nx * (z_i + nz * y)];
+fn init_edt_mask(work: &mut [f32], solid: &[bool], target_solid: bool) {
+    let assign = |w: &mut [f32], s: &[bool]| {
+        if target_solid {
+            for (dst, &is_solid) in w.iter_mut().zip(s.iter()) {
+                *dst = if is_solid { EDT_INF } else { 0.0 };
             }
-            edt_1d(&f[..nz], &mut d[..nz], &mut v[..nz], &mut z[..=nz]);
-            for z_i in 0..nz {
-                grid[x + nx * (z_i + nz * y)] = d[z_i];
+        } else {
+            for (dst, &is_solid) in w.iter_mut().zip(s.iter()) {
+                *dst = if is_solid { 0.0 } else { EDT_INF };
             }
         }
-    }
+    };
 
-    // Y pass
+    #[cfg(not(target_arch = "wasm32"))]
+    if work.len() >= EDT_PARALLEL_THRESHOLD {
+        work.par_chunks_mut(16_384)
+            .zip(solid.par_chunks(16_384))
+            .for_each(|(w, s)| assign(w, s));
+        return;
+    }
+    assign(work, solid);
+}
+
+struct Edt1dScratch {
+    f: Vec<f32>,
+    d: Vec<f32>,
+    v: Vec<usize>,
+    z: Vec<f32>,
+    tile_in: Vec<f32>,
+    tile_out: Vec<f32>,
+}
+
+impl Edt1dScratch {
+    fn new(max_n: usize) -> Self {
+        Self {
+            f: vec![0.0; max_n],
+            d: vec![0.0; max_n],
+            v: vec![0; max_n],
+            z: vec![0.0; max_n + 1],
+            tile_in: vec![0.0; EDT_TILE_X * max_n],
+            tile_out: vec![0.0; EDT_TILE_X * max_n],
+        }
+    }
+}
+
+fn edt_xz_layer(layer: &mut [f32], nx: usize, nz: usize, sc: &mut Edt1dScratch) {
+    // X pass (contiguous rows)
     for z_i in 0..nz {
-        for x in 0..nx {
-            for y in 0..ny {
-                f[y] = grid[x + nx * (z_i + nz * y)];
+        let base = z_i * nx;
+        let row = &mut layer[base..base + nx];
+        sc.f[..nx].copy_from_slice(row);
+        edt_1d(&sc.f[..nx], &mut sc.d[..nx], &mut sc.v[..nx], &mut sc.z[..=nx]);
+        row.copy_from_slice(&sc.d[..nx]);
+    }
+
+    // Z pass with 16-wide X cache tiling so every load/store hits contiguous cache lines
+    let mut x0 = 0usize;
+    while x0 < nx {
+        let w = (nx - x0).min(EDT_TILE_X);
+        for z_i in 0..nz {
+            let src = &layer[z_i * nx + x0..z_i * nx + x0 + w];
+            for dx in 0..w {
+                sc.tile_in[dx * nz + z_i] = src[dx];
             }
-            edt_1d(&f[..ny], &mut d[..ny], &mut v[..ny], &mut z[..=ny]);
-            for y in 0..ny {
-                grid[x + nx * (z_i + nz * y)] = d[y];
+        }
+        for dx in 0..w {
+            let f_col = &sc.tile_in[dx * nz..(dx + 1) * nz];
+            let d_col = &mut sc.tile_out[dx * nz..(dx + 1) * nz];
+            edt_1d(f_col, d_col, &mut sc.v[..nz], &mut sc.z[..=nz]);
+        }
+        for z_i in 0..nz {
+            let dst = &mut layer[z_i * nx + x0..z_i * nx + x0 + w];
+            for dx in 0..w {
+                dst[dx] = sc.tile_out[dx * nz + z_i];
             }
+        }
+        x0 += w;
+    }
+}
+
+fn edt_xz_inplace(grid: &mut [f32], nx: usize, ny: usize, nz: usize) {
+    let layer_len = nx * nz;
+    let max_xz = nx.max(nz);
+    #[cfg(not(target_arch = "wasm32"))]
+    if nx * ny * nz >= EDT_PARALLEL_THRESHOLD && ny >= 4 {
+        grid.par_chunks_mut(layer_len)
+            .for_each_init(|| Edt1dScratch::new(max_xz), |sc, layer| {
+                edt_xz_layer(layer, nx, nz, sc);
+            });
+        return;
+    }
+
+    let mut sc = Edt1dScratch::new(max_xz);
+    for layer in grid.chunks_exact_mut(layer_len) {
+        edt_xz_layer(layer, nx, nz, &mut sc);
+    }
+}
+
+/// Run the Y-pass EDT reading immutable `work`, and write final signed distances
+/// into `values` for all voxels matching `target_solid`.
+#[allow(clippy::too_many_arguments)]
+fn edt_y_into_signed(
+    work: &[f32],
+    solid: &[bool],
+    target_solid: bool,
+    voxel_size: f32,
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    values: &mut [f32],
+) {
+    let layer_len = nx * nz;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if nx * ny * nz >= EDT_PARALLEL_THRESHOLD && nz >= 4 {
+        let mut z0 = 0usize;
+        while z0 < nz {
+            let z_end = (z0 + EDT_Y_ZBATCH).min(nz);
+            let slabs: Vec<Vec<f32>> = (z0..z_end)
+                .into_par_iter()
+                .map_init(
+                    || Edt1dScratch::new(ny),
+                    |sc, z_i| {
+                        let mut slab = vec![0.0f32; ny * nx];
+                        let mut x0 = 0usize;
+                        while x0 < nx {
+                            let w = (nx - x0).min(EDT_TILE_X);
+                            for y in 0..ny {
+                                let base = y * layer_len + z_i * nx + x0;
+                                let src = &work[base..base + w];
+                                for dx in 0..w {
+                                    sc.tile_in[dx * ny + y] = src[dx];
+                                }
+                            }
+                            for dx in 0..w {
+                                let f_col = &sc.tile_in[dx * ny..(dx + 1) * ny];
+                                let d_col = &mut sc.tile_out[dx * ny..(dx + 1) * ny];
+                                edt_1d(f_col, d_col, &mut sc.v[..ny], &mut sc.z[..=ny]);
+                            }
+                            for y in 0..ny {
+                                let dst = &mut slab[y * nx + x0..y * nx + x0 + w];
+                                for dx in 0..w {
+                                    dst[dx] = sc.tile_out[dx * ny + y];
+                                }
+                            }
+                            x0 += w;
+                        }
+                        slab
+                    },
+                )
+                .collect();
+
+            // Write each Y-layer's batch rows into `values` in parallel!
+            values
+                .par_chunks_mut(layer_len)
+                .zip(solid.par_chunks(layer_len))
+                .enumerate()
+                .for_each(|(y, (val_layer, solid_layer))| {
+                    let slab_row_off = y * nx;
+                    for (local_z, slab) in slabs.iter().enumerate() {
+                        let z_i = z0 + local_z;
+                        let dst = &mut val_layer[z_i * nx..(z_i + 1) * nx];
+                        let s_row = &solid_layer[z_i * nx..(z_i + 1) * nx];
+                        let sq_row = &slab[slab_row_off..slab_row_off + nx];
+                        if target_solid {
+                            for i in 0..nx {
+                                if s_row[i] {
+                                    dst[i] = -(sq_row[i].sqrt() - 0.5).max(0.05) * voxel_size;
+                                }
+                            }
+                        } else {
+                            for i in 0..nx {
+                                if !s_row[i] {
+                                    dst[i] = (sq_row[i].sqrt() - 0.5).max(0.05) * voxel_size;
+                                }
+                            }
+                        }
+                    }
+                });
+
+            z0 = z_end;
+        }
+        return;
+    }
+
+    // Single-threaded / WASM cache-tiled Y pass (only 16 * ny * 8 bytes of scratch!)
+    let mut sc = Edt1dScratch::new(ny);
+    for z_i in 0..nz {
+        let mut x0 = 0usize;
+        while x0 < nx {
+            let w = (nx - x0).min(EDT_TILE_X);
+            for y in 0..ny {
+                let base = y * layer_len + z_i * nx + x0;
+                let src = &work[base..base + w];
+                for dx in 0..w {
+                    sc.tile_in[dx * ny + y] = src[dx];
+                }
+            }
+            for dx in 0..w {
+                let f_col = &sc.tile_in[dx * ny..(dx + 1) * ny];
+                let d_col = &mut sc.tile_out[dx * ny..(dx + 1) * ny];
+                edt_1d(f_col, d_col, &mut sc.v[..ny], &mut sc.z[..=ny]);
+            }
+            for y in 0..ny {
+                let base = y * layer_len + z_i * nx + x0;
+                let dst = &mut values[base..base + w];
+                let s_row = &solid[base..base + w];
+                if target_solid {
+                    for dx in 0..w {
+                        if s_row[dx] {
+                            dst[dx] =
+                                -(sc.tile_out[dx * ny + y].sqrt() - 0.5).max(0.05) * voxel_size;
+                        }
+                    }
+                } else {
+                    for dx in 0..w {
+                        if !s_row[dx] {
+                            dst[dx] =
+                                (sc.tile_out[dx * ny + y].sqrt() - 0.5).max(0.05) * voxel_size;
+                        }
+                    }
+                }
+            }
+            x0 += w;
         }
     }
 }

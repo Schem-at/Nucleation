@@ -160,11 +160,16 @@ impl Shape for SdfShape {
                                 }
                             }
                         } else {
-                            for x in bx..=bx1 {
-                                for y in by..=by1 {
-                                    for z in bz..=bz1 {
-                                        if self.eval_center(x, y, z) <= 0.0 {
-                                            f(x, y, z);
+                            let row_len = (bx1 - bx + 1) as usize;
+                            let mut row = [0.0f32; 8];
+                            for y in by..=by1 {
+                                let fy = y as f32 + 0.5;
+                                for z in bz..=bz1 {
+                                    let fz = z as f32 + 0.5;
+                                    self.compiled.eval_row_x_f32(bx, row_len, fy, fz, true, &mut row);
+                                    for k in 0..row_len {
+                                        if row[k] <= 0.0 {
+                                            f(bx + k as i32, y, z);
                                         }
                                     }
                                 }
