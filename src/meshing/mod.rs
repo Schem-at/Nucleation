@@ -58,7 +58,7 @@
 //! ```
 
 use schematic_mesher::{
-    export_raw, resource_pack::TextureData, AtlasBuilder, BlockPosition as MesherBlockPosition,
+    export_raw, resource_pack::TextureData, BlockPosition as MesherBlockPosition,
     BlockSource, BoundingBox as MesherBoundingBox, InputBlock, Mesher, MesherConfig, MesherOutput,
     RawMeshData, ResourcePack, TextureAtlas,
 };
@@ -996,18 +996,20 @@ pub fn build_global_atlas(
         }
     }
 
-    // Convert unique states to InputBlocks and discover textures via the mesher
-    // We create a small synthetic block source with one of each unique block state
+    // Convert unique states to InputBlocks and build the shared atlas via the
+    // mesher so BOTH resource-pack textures and dynamic textures (`_particle/*`,
+    // `_banner/*`, `_sign/*`, player skins, etc.) are included with the exact
+    // same packing layout that per-chunk meshing expects.
     let mut blocks = HashMap::new();
     let mut pos_idx = 0i32;
     for state in &unique_states {
         let pos = MesherBlockPosition::new(pos_idx, 0, 0);
         let input = block_state_to_input_block(state);
         blocks.insert(pos, input);
-        pos_idx += 1; // Spread blocks apart so they don't cull each other
+        pos_idx += 2; // Spread blocks apart so neighbors never interact
     }
-    // Player heads' skins come from block entities, not palette states.
-    let mut seen_heads = std::collections::HashSet::new();
+    // Player heads' skins and non-block entities come from region metadata, not palette states.
+    let mut seen_extra = std::collections::HashSet::new();
     for region in std::iter::once(&schematic.default_region).chain(schematic.other_regions.values()) {
         for (_, input) in player_heads::player_head_inputs(region) {
             let key: Vec<(String, String)> = {
@@ -1015,9 +1017,21 @@ pub fn build_global_atlas(
                 v.sort();
                 v
             };
-            if seen_heads.insert((input.name.clone(), key)) {
+            if seen_extra.insert((input.name.clone(), key)) {
                 blocks.insert(MesherBlockPosition::new(pos_idx, 0, 0), input);
-                pos_idx += 1;
+                pos_idx += 2;
+            }
+        }
+        for entity in &region.entities {
+            let input = entity_to_input_block(entity);
+            let key: Vec<(String, String)> = {
+                let mut v: Vec<_> = input.properties.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                v.sort();
+                v
+            };
+            if seen_extra.insert((input.name.clone(), key)) {
+                blocks.insert(MesherBlockPosition::new(pos_idx, 0, 0), input);
+                pos_idx += 2;
             }
         }
     }
@@ -1028,31 +1042,21 @@ pub fn build_global_atlas(
 
     let bounds = MesherBoundingBox::new([0.0, 0.0, 0.0], [pos_idx as f32, 1.0, 1.0]);
 
-    // Use a config with no culling for texture discovery
+    // Skip culling/lighting/AO: we only need the packed TextureAtlas from every
+    // unique state (O(unique_states), not O(volume)).
     let mut discovery_config = mesher_config.clone();
     discovery_config.cull_hidden_faces = false;
     discovery_config.cull_occluded_blocks = false;
+    discovery_config.ambient_occlusion = false;
+    discovery_config.enable_block_light = false;
+    discovery_config.enable_sky_light = false;
 
     let source = ChunkBlockSource::new(blocks, bounds);
     let mesher = Mesher::with_config(pack.pack.clone(), discovery_config);
-
-    let texture_refs = mesher.discover_textures(&source);
-
-    // Build atlas from discovered textures
-    let mut atlas_builder =
-        AtlasBuilder::new(mesher_config.atlas_max_size, mesher_config.atlas_padding);
-
-    for texture_ref in &texture_refs {
-        // Player skins are keyed `_skin/pack/<resource location used>` by the mesher.
-        let lookup = texture_ref.strip_prefix("_skin/pack/").unwrap_or(texture_ref);
-        if let Some(texture) = pack.pack.get_texture(lookup) {
-            atlas_builder.add_texture(texture_ref.clone(), texture.first_frame());
-        }
-    }
-
-    atlas_builder
-        .build()
-        .map_err(|e| MeshError::Meshing(e.to_string()))
+    let output = mesher
+        .mesh(&source)
+        .map_err(|e| MeshError::Meshing(e.to_string()))?;
+    Ok(output.atlas)
 }
 
 impl UniversalSchematic {

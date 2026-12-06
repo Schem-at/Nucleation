@@ -19,8 +19,9 @@
 use std::collections::{HashMap, HashSet};
 
 use schematic_mesher::{
+    mesher::entity::detect_block_entity,
     mesher::face_culler::{get_ao_neighbors, vertex_ao},
-    mesher::liquid::FluidState,
+    mesher::liquid::{is_waterlogged, FluidState},
     resolver::{ModelResolver, StateResolver},
     AtlasBuilder, AtlasRegion, BlockPosition as MesherBlockPosition, BlockSource,
     BoundingBox as MesherBoundingBox, Direction, InputBlock, MeshLayer, Mesher, MesherConfig,
@@ -356,9 +357,27 @@ impl TileTable {
     }
 }
 
+/// Matches `schematic_mesher::mesher::entity::particle::detect_particle_source`.
+/// Any block that emits dynamic particle sprite sheets (`_particle/*`) must go
+/// through `build_global_atlas` so those dynamic tiles are packed into the shared
+/// atlas up front; otherwise `Mesher::build_atlas` silently rebuilds a mismatched
+/// atlas on complex sub-chunks and shifts UVs relative to the uploaded atlas.
+fn is_particle_source_block(input: &InputBlock) -> bool {
+    let id = input.block_id();
+    let is_lit = || input.properties.get("lit").is_some_and(|v| v == "true");
+    match id {
+        "torch" | "soul_torch" | "wall_torch" | "soul_wall_torch" | "lantern"
+        | "soul_lantern" | "end_rod" => true,
+        "campfire" | "soul_campfire" | "furnace" | "smoker" | "blast_furnace" => is_lit(),
+        _ if id == "candle" || id.ends_with("_candle") => is_lit(),
+        _ => false,
+    }
+}
+
 /// Build the shared global atlas for a schematic without cloning `ResourcePack`
-/// when only standard block models are present, falling back to `Mesher::discover_textures`
-/// for complex/entity/player-head schematics.
+/// when only standard block models are present, falling back to `build_global_atlas`
+/// whenever fluids, waterlogged blocks, block entities, dynamic particles,
+/// inventory holograms, entities, or unresolved textures are present.
 fn build_shared_atlas_fast(
     schematic: &UniversalSchematic,
     pack: &ResourcePackSource,
@@ -381,7 +400,12 @@ fn build_shared_atlas_fast(
                 continue;
             }
             let input = block_state_to_input_block(state);
-            if FluidState::from_block(&input).is_some() {
+            if FluidState::from_block(&input).is_some()
+                || is_waterlogged(&input)
+                || detect_block_entity(&input).is_some()
+                || input.properties.contains_key("inventory")
+                || (mesher_config.enable_particles && is_particle_source_block(&input))
+            {
                 needs_mesher_discovery = true;
                 continue;
             }
@@ -402,7 +426,15 @@ fn build_shared_atlas_fast(
                 for elem in &model.elements {
                     for face in elem.faces.values() {
                         if let Some(resolved) = resolve_face_texture(&face.texture, &resolved_textures) {
+                            let lookup = resolved.strip_prefix("minecraft:").unwrap_or(&resolved);
+                            if pack.pack.get_texture(&resolved).is_none()
+                                && pack.pack.get_texture(lookup).is_none()
+                            {
+                                needs_mesher_discovery = true;
+                            }
                             texture_refs.insert(resolved);
+                        } else {
+                            needs_mesher_discovery = true;
                         }
                     }
                 }
@@ -411,8 +443,9 @@ fn build_shared_atlas_fast(
     }
 
     if needs_mesher_discovery {
-        // Fall back to full mesher discovery so liquids, mobs, banners, and
-        // player heads get all their textures into the single global atlas.
+        // Fall back to full mesher discovery so liquids, dynamic particles,
+        // block entities, mobs, banners, and player heads get all their textures
+        // into the single global atlas.
         let atlas = super::build_global_atlas(schematic, pack, config)?;
         return Ok((atlas, true));
     }
@@ -2579,5 +2612,82 @@ mod tests {
             "16-border overhanging faces next to populated complex sub-chunk must emit exactly once (stream={bp_op} vs ref={})",
             ref_bp.opaque.indices.len() / 3
         );
+    }
+
+    #[test]
+    fn complex_subchunk_with_dynamic_particle_textures_keeps_shared_atlas_uvs() {
+        let mut pack = ResourcePackSource::builtin_procedural();
+
+        // Register a lit campfire model + 16x16 big_smoke particle frames so
+        // `schematic-mesher` synthesizes the `_particle/big_smoke` dynamic
+        // texture (which sorts ahead of `minecraft:block/stone_bricks` in
+        // `AtlasBuilder` and previously shifted stone_bricks UVs into empty
+        // transparent padding in the uploaded atlas).
+        let campfire_bs = r#"{"variants":{"facing=north,lit=true":{"model":"minecraft:block/campfire"},"facing=north,lit=false":{"model":"minecraft:block/campfire"}}}"#;
+        let campfire_model = r##"{"textures":{"log":"block/campfire_log","lit_log":"minecraft:block/campfire_log_lit","fire":"minecraft:block/campfire_fire"},"elements":[{"from":[0,0,0],"to":[16,7,16],"faces":{"down":{"texture":"#log"},"up":{"texture":"#lit_log"},"north":{"texture":"#log"},"south":{"texture":"#log"},"west":{"texture":"#log"},"east":{"texture":"#log"}}},{"from":[2,4,8],"to":[14,16,8],"faces":{"north":{"texture":"#fire"},"south":{"texture":"#fire"}}}]}"##;
+        pack.add_blockstate_json("minecraft:campfire", campfire_bs).unwrap();
+        pack.add_model_json("minecraft:block/campfire", campfire_model).unwrap();
+        pack.add_texture("minecraft:block/campfire_log", 16, 16, vec![120, 80, 40, 255].repeat(16 * 16)).unwrap();
+        pack.add_texture("minecraft:block/campfire_log_lit", 16, 16, vec![220, 100, 20, 255].repeat(16 * 16)).unwrap();
+        pack.add_texture("minecraft:block/campfire_fire", 16, 16, vec![255, 160, 20, 255].repeat(16 * 16)).unwrap();
+        for i in 0..12 {
+            pack.add_texture(
+                &format!("minecraft:particle/big_smoke_{i}"),
+                16,
+                16,
+                vec![200, 200, 200, 255].repeat(16 * 16),
+            )
+            .unwrap();
+        }
+        pack.add_texture("minecraft:particle/flame", 8, 8, vec![255, 180, 40, 255].repeat(8 * 8))
+            .unwrap();
+
+        for top_block in ["minecraft:campfire", "minecraft:torch"] {
+            let mut s = UniversalSchematic::new("Pillar".to_string());
+            s.fill_cuboid_str((-1, 0, -1), (1, 0, 1), "minecraft:polished_andesite");
+            s.fill_cuboid_str((0, 1, 0), (0, 9, 0), "minecraft:stone_bricks");
+            s.fill_cuboid_str((-1, 10, -1), (1, 10, 1), "minecraft:chiseled_stone_bricks");
+            let _ = s.set_block_from_string(0, 11, 0, top_block);
+
+            let mut stream = stream_compact_chunks(&s, &pack, &MeshConfig::default(), 1).unwrap();
+            let atlas = stream.take_atlas().expect("shared atlas");
+            if top_block == "minecraft:campfire" {
+                assert!(
+                    atlas.contains("_particle/big_smoke"),
+                    "shared atlas must include dynamic _particle/big_smoke tile"
+                );
+            } else {
+                assert!(
+                    atlas.contains("_particle/flame"),
+                    "shared atlas must include dynamic _particle/flame tile"
+                );
+            }
+
+            let mut opaque_verts = 0usize;
+            let mut zero_alpha_verts = 0usize;
+            for chunk in stream {
+                let chunk = chunk.unwrap();
+                for batch in &chunk.opaque {
+                    for v in &batch.vertices {
+                        if v.tile_id == 0 {
+                            opaque_verts += 1;
+                            let u = (v.uv[0] as f32 / 65535.0).clamp(0.0, 0.9999);
+                            let tv = (v.uv[1] as f32 / 65535.0).clamp(0.0, 0.9999);
+                            let px = (u * atlas.width as f32) as usize;
+                            let py = (tv * atlas.height as f32) as usize;
+                            let alpha = atlas.pixels[(py * atlas.width as usize + px) * 4 + 3];
+                            if alpha == 0 {
+                                zero_alpha_verts += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(opaque_verts > 0, "{top_block}: expected opaque vertices");
+            assert_eq!(
+                zero_alpha_verts, 0,
+                "{top_block}: all opaque vertices must sample valid atlas pixels (zero transparent padding hits)"
+            );
+        }
     }
 }
