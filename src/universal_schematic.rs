@@ -90,6 +90,18 @@ impl UniversalSchematic {
         }
     }
 
+    /// World coordinates of the cell that becomes local (0, 0, 0) when
+    /// loaded by `nucleation::tick::from_schematic`. This accounts for both
+    /// absolute Anvil coordinates and formats that rebase the schematic.
+    ///
+    /// Returns `None` if the source location is unknown or the translation
+    /// would overflow. A paste offset alone cannot identify a world location.
+    /// For reproducible measurements require a known origin or ask the
+    /// provider for the original minimum corner.
+    pub fn simulation_origin(&self) -> Option<(i32, i32, i32)> {
+        self.metadata.world_position(self.get_bounding_box().min)
+    }
+
     /// Convert this schematic's block states, block entities, and items to
     /// `target_data_version`, returning a [`LossReport`](crate::dataconverter::LossReport)
     /// describing any data loss (empty when lossless).
@@ -496,7 +508,7 @@ impl UniversalSchematic {
     pub fn get_entities_as_list(&self) -> Vec<Entity> {
         let mut entities = Vec::new();
         entities.extend(self.default_region.entities.clone());
-        for region in self.other_regions.values() {
+        for region in Self::sorted_named_regions(self) {
             entities.extend(region.entities.clone());
         }
         entities

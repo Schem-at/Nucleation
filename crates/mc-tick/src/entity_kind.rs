@@ -61,12 +61,15 @@ pub enum EntityMotion {
     /// A frozen body is still displaced by a piston arm — that is the one force
     /// in the engine that does not go through the entity's own physics.
     Frozen,
+    /// Only measured while mounted. A free mob, even one saved at rest, can
+    /// walk or fall. It must never be accepted as a frozen standing body.
+    Passenger,
 }
 
 impl EntityMotion {
     /// Whether this kind has physics of its own that run every tick.
     pub fn ticks_physics(self) -> bool {
-        !matches!(self, Self::Frozen)
+        matches!(self, Self::Item | Self::Minecart)
     }
 }
 
@@ -138,11 +141,10 @@ pub trait EntityBehaviour: Send + Sync {
     /// Where a passenger of kind `rider` sits on *this* entity, when the pair
     /// has been measured.
     ///
-    /// A rider is not a body with a position of its own. Vanilla's
-    /// `Entity.positionRider` hard-sets the passenger every tick to
+    /// Vanilla's `Entity.positionRider` hard-sets the passenger every tick to
     /// `vehicle.position() + vehiclePassengerAttachment - riderVehicleAttachment`,
-    /// with no collision check, so this offset *is* the rider's position — see
-    /// [`crate::sim::Simulation::spawn_authored_rider`].
+    /// with no collision check. A piston can then displace the rider until
+    /// the next vehicle tick. See [`crate::sim::Simulation::spawn_authored_rider`].
     ///
     /// The two attachment points are properties of the two entity *types*, so
     /// the offset is neither a constant nor derivable from the hitboxes, and

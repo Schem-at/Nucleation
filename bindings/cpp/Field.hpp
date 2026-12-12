@@ -41,11 +41,20 @@ namespace capi {
     typedef struct Field_from_schematic_result {union {diplomat::capi::Field* ok; diplomat::capi::NucleationError err;}; bool is_ok;} Field_from_schematic_result;
     Field_from_schematic_result Field_from_schematic(const diplomat::capi::Schematic* schematic, uint32_t pad);
 
+    typedef struct Field_from_schematic_with_limit_result {union {diplomat::capi::Field* ok; diplomat::capi::NucleationError err;}; bool is_ok;} Field_from_schematic_with_limit_result;
+    Field_from_schematic_with_limit_result Field_from_schematic_with_limit(const diplomat::capi::Schematic* schematic, uint32_t pad, uint64_t max_sample_volume);
+
     typedef struct Field_from_glb_bytes_result {union {diplomat::capi::Field* ok; diplomat::capi::NucleationError err;}; bool is_ok;} Field_from_glb_bytes_result;
     Field_from_glb_bytes_result Field_from_glb_bytes(diplomat::capi::DiplomatU8View bytes, uint32_t max_dim, uint32_t pad);
 
+    typedef struct Field_from_glb_bytes_with_limit_result {union {diplomat::capi::Field* ok; diplomat::capi::NucleationError err;}; bool is_ok;} Field_from_glb_bytes_with_limit_result;
+    Field_from_glb_bytes_with_limit_result Field_from_glb_bytes_with_limit(diplomat::capi::DiplomatU8View bytes, uint32_t max_dim, uint32_t pad, uint64_t max_sample_volume);
+
     typedef struct Field_from_obj_str_result {union {diplomat::capi::Field* ok; diplomat::capi::NucleationError err;}; bool is_ok;} Field_from_obj_str_result;
     Field_from_obj_str_result Field_from_obj_str(diplomat::capi::DiplomatStringView obj_text, uint32_t max_dim, uint32_t pad);
+
+    typedef struct Field_from_obj_str_with_limit_result {union {diplomat::capi::Field* ok; diplomat::capi::NucleationError err;}; bool is_ok;} Field_from_obj_str_with_limit_result;
+    Field_from_obj_str_with_limit_result Field_from_obj_str_with_limit(diplomat::capi::DiplomatStringView obj_text, uint32_t max_dim, uint32_t pad, uint64_t max_sample_volume);
 
     typedef struct Field_sphere_result {union {diplomat::capi::Field* ok; diplomat::capi::NucleationError err;}; bool is_ok;} Field_sphere_result;
     Field_sphere_result Field_sphere(float radius);
@@ -304,8 +313,14 @@ namespace capi {
     typedef struct Field_to_shape_result {union {diplomat::capi::Shape* ok; diplomat::capi::NucleationError err;}; bool is_ok;} Field_to_shape_result;
     Field_to_shape_result Field_to_shape(const diplomat::capi::Field* self);
 
+    typedef struct Field_to_shape_with_limit_result {union {diplomat::capi::Shape* ok; diplomat::capi::NucleationError err;}; bool is_ok;} Field_to_shape_with_limit_result;
+    Field_to_shape_with_limit_result Field_to_shape_with_limit(const diplomat::capi::Field* self, uint64_t max_sample_volume);
+
     typedef struct Field_to_shape_bounded_result {union {diplomat::capi::Shape* ok; diplomat::capi::NucleationError err;}; bool is_ok;} Field_to_shape_bounded_result;
     Field_to_shape_bounded_result Field_to_shape_bounded(const diplomat::capi::Field* self, int32_t min_x, int32_t min_y, int32_t min_z, int32_t max_x, int32_t max_y, int32_t max_z);
+
+    typedef struct Field_to_shape_bounded_with_limit_result {union {diplomat::capi::Shape* ok; diplomat::capi::NucleationError err;}; bool is_ok;} Field_to_shape_bounded_with_limit_result;
+    Field_to_shape_bounded_with_limit_result Field_to_shape_bounded_with_limit(const diplomat::capi::Field* self, int32_t min_x, int32_t min_y, int32_t min_z, int32_t max_x, int32_t max_y, int32_t max_z, uint64_t max_sample_volume);
 
     typedef struct Field_from_json_result {union {diplomat::capi::Field* ok; diplomat::capi::NucleationError err;}; bool is_ok;} Field_from_json_result;
     Field_from_json_result Field_from_json(diplomat::capi::DiplomatStringView json);
@@ -345,6 +360,13 @@ inline diplomat::result<std::unique_ptr<Field>, NucleationError> Field::from_sch
     return result.is_ok ? diplomat::result<std::unique_ptr<Field>, NucleationError>(diplomat::Ok<std::unique_ptr<Field>>(std::unique_ptr<Field>(Field::FromFFI(result.ok)))) : diplomat::result<std::unique_ptr<Field>, NucleationError>(diplomat::Err<NucleationError>(NucleationError::FromFFI(result.err)));
 }
 
+inline diplomat::result<std::unique_ptr<Field>, NucleationError> Field::from_schematic_with_limit(const Schematic& schematic, uint32_t pad, uint64_t max_sample_volume) {
+    auto result = diplomat::capi::Field_from_schematic_with_limit(schematic.AsFFI(),
+        pad,
+        max_sample_volume);
+    return result.is_ok ? diplomat::result<std::unique_ptr<Field>, NucleationError>(diplomat::Ok<std::unique_ptr<Field>>(std::unique_ptr<Field>(Field::FromFFI(result.ok)))) : diplomat::result<std::unique_ptr<Field>, NucleationError>(diplomat::Err<NucleationError>(NucleationError::FromFFI(result.err)));
+}
+
 inline diplomat::result<std::unique_ptr<Field>, NucleationError> Field::from_glb_bytes(diplomat::span<const uint8_t> bytes, uint32_t max_dim, uint32_t pad) {
     auto result = diplomat::capi::Field_from_glb_bytes({bytes.data(), bytes.size()},
         max_dim,
@@ -352,10 +374,26 @@ inline diplomat::result<std::unique_ptr<Field>, NucleationError> Field::from_glb
     return result.is_ok ? diplomat::result<std::unique_ptr<Field>, NucleationError>(diplomat::Ok<std::unique_ptr<Field>>(std::unique_ptr<Field>(Field::FromFFI(result.ok)))) : diplomat::result<std::unique_ptr<Field>, NucleationError>(diplomat::Err<NucleationError>(NucleationError::FromFFI(result.err)));
 }
 
+inline diplomat::result<std::unique_ptr<Field>, NucleationError> Field::from_glb_bytes_with_limit(diplomat::span<const uint8_t> bytes, uint32_t max_dim, uint32_t pad, uint64_t max_sample_volume) {
+    auto result = diplomat::capi::Field_from_glb_bytes_with_limit({bytes.data(), bytes.size()},
+        max_dim,
+        pad,
+        max_sample_volume);
+    return result.is_ok ? diplomat::result<std::unique_ptr<Field>, NucleationError>(diplomat::Ok<std::unique_ptr<Field>>(std::unique_ptr<Field>(Field::FromFFI(result.ok)))) : diplomat::result<std::unique_ptr<Field>, NucleationError>(diplomat::Err<NucleationError>(NucleationError::FromFFI(result.err)));
+}
+
 inline diplomat::result<std::unique_ptr<Field>, NucleationError> Field::from_obj_str(std::string_view obj_text, uint32_t max_dim, uint32_t pad) {
     auto result = diplomat::capi::Field_from_obj_str({obj_text.data(), obj_text.size()},
         max_dim,
         pad);
+    return result.is_ok ? diplomat::result<std::unique_ptr<Field>, NucleationError>(diplomat::Ok<std::unique_ptr<Field>>(std::unique_ptr<Field>(Field::FromFFI(result.ok)))) : diplomat::result<std::unique_ptr<Field>, NucleationError>(diplomat::Err<NucleationError>(NucleationError::FromFFI(result.err)));
+}
+
+inline diplomat::result<std::unique_ptr<Field>, NucleationError> Field::from_obj_str_with_limit(std::string_view obj_text, uint32_t max_dim, uint32_t pad, uint64_t max_sample_volume) {
+    auto result = diplomat::capi::Field_from_obj_str_with_limit({obj_text.data(), obj_text.size()},
+        max_dim,
+        pad,
+        max_sample_volume);
     return result.is_ok ? diplomat::result<std::unique_ptr<Field>, NucleationError>(diplomat::Ok<std::unique_ptr<Field>>(std::unique_ptr<Field>(Field::FromFFI(result.ok)))) : diplomat::result<std::unique_ptr<Field>, NucleationError>(diplomat::Err<NucleationError>(NucleationError::FromFFI(result.err)));
 }
 
@@ -999,6 +1037,12 @@ inline diplomat::result<std::unique_ptr<Shape>, NucleationError> Field::to_shape
     return result.is_ok ? diplomat::result<std::unique_ptr<Shape>, NucleationError>(diplomat::Ok<std::unique_ptr<Shape>>(std::unique_ptr<Shape>(Shape::FromFFI(result.ok)))) : diplomat::result<std::unique_ptr<Shape>, NucleationError>(diplomat::Err<NucleationError>(NucleationError::FromFFI(result.err)));
 }
 
+inline diplomat::result<std::unique_ptr<Shape>, NucleationError> Field::to_shape_with_limit(uint64_t max_sample_volume) const {
+    auto result = diplomat::capi::Field_to_shape_with_limit(this->AsFFI(),
+        max_sample_volume);
+    return result.is_ok ? diplomat::result<std::unique_ptr<Shape>, NucleationError>(diplomat::Ok<std::unique_ptr<Shape>>(std::unique_ptr<Shape>(Shape::FromFFI(result.ok)))) : diplomat::result<std::unique_ptr<Shape>, NucleationError>(diplomat::Err<NucleationError>(NucleationError::FromFFI(result.err)));
+}
+
 inline diplomat::result<std::unique_ptr<Shape>, NucleationError> Field::to_shape_bounded(int32_t min_x, int32_t min_y, int32_t min_z, int32_t max_x, int32_t max_y, int32_t max_z) const {
     auto result = diplomat::capi::Field_to_shape_bounded(this->AsFFI(),
         min_x,
@@ -1007,6 +1051,18 @@ inline diplomat::result<std::unique_ptr<Shape>, NucleationError> Field::to_shape
         max_x,
         max_y,
         max_z);
+    return result.is_ok ? diplomat::result<std::unique_ptr<Shape>, NucleationError>(diplomat::Ok<std::unique_ptr<Shape>>(std::unique_ptr<Shape>(Shape::FromFFI(result.ok)))) : diplomat::result<std::unique_ptr<Shape>, NucleationError>(diplomat::Err<NucleationError>(NucleationError::FromFFI(result.err)));
+}
+
+inline diplomat::result<std::unique_ptr<Shape>, NucleationError> Field::to_shape_bounded_with_limit(int32_t min_x, int32_t min_y, int32_t min_z, int32_t max_x, int32_t max_y, int32_t max_z, uint64_t max_sample_volume) const {
+    auto result = diplomat::capi::Field_to_shape_bounded_with_limit(this->AsFFI(),
+        min_x,
+        min_y,
+        min_z,
+        max_x,
+        max_y,
+        max_z,
+        max_sample_volume);
     return result.is_ok ? diplomat::result<std::unique_ptr<Shape>, NucleationError>(diplomat::Ok<std::unique_ptr<Shape>>(std::unique_ptr<Shape>(Shape::FromFFI(result.ok)))) : diplomat::result<std::unique_ptr<Shape>, NucleationError>(diplomat::Err<NucleationError>(NucleationError::FromFFI(result.err)));
 }
 

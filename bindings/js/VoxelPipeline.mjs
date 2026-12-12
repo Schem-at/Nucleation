@@ -183,6 +183,31 @@ export class VoxelPipeline {
         }
     }
 
+    toSchematicWithLimit(name, maxSampleVolume) {
+        let functionCleanupArena = new diplomatRuntime.CleanupArena();
+
+        const nameSlice = functionCleanupArena.alloc(diplomatRuntime.DiplomatBuf.sliceWrapper(wasm, diplomatRuntime.DiplomatBuf.str8(wasm, name)));
+        const diplomatReceive = new diplomatRuntime.DiplomatReceiveBuf(wasm, 5, 4, true);
+
+
+        const result = wasm.VoxelPipeline_to_schematic_with_limit(diplomatReceive.buffer, this.ffiValue, nameSlice.ptr, maxSampleVolume);
+
+        try {
+            if (!diplomatReceive.resultFlag) {
+                const cause = new NucleationError(diplomatRuntime.internalConstructor, diplomatRuntime.enumDiscriminant(wasm, diplomatReceive.buffer));
+                throw new globalThis.Error('NucleationError.' + cause.value, { cause });
+            }
+            return new Schematic(diplomatRuntime.internalConstructor, diplomatRuntime.ptrRead(wasm, diplomatReceive.buffer), []);
+        }
+
+        finally {
+            diplomatRuntime.FUNCTION_PARAM_ALLOC.clean();
+            functionCleanupArena.free();
+
+            diplomatReceive.free();
+        }
+    }
+
     toSchematicBounded(name, minX, minY, minZ, maxX, maxY, maxZ) {
         let functionCleanupArena = new diplomatRuntime.CleanupArena();
 
@@ -191,6 +216,31 @@ export class VoxelPipeline {
 
 
         const result = wasm.VoxelPipeline_to_schematic_bounded(diplomatReceive.buffer, this.ffiValue, nameSlice.ptr, minX, minY, minZ, maxX, maxY, maxZ);
+
+        try {
+            if (!diplomatReceive.resultFlag) {
+                const cause = new NucleationError(diplomatRuntime.internalConstructor, diplomatRuntime.enumDiscriminant(wasm, diplomatReceive.buffer));
+                throw new globalThis.Error('NucleationError.' + cause.value, { cause });
+            }
+            return new Schematic(diplomatRuntime.internalConstructor, diplomatRuntime.ptrRead(wasm, diplomatReceive.buffer), []);
+        }
+
+        finally {
+            diplomatRuntime.FUNCTION_PARAM_ALLOC.clean();
+            functionCleanupArena.free();
+
+            diplomatReceive.free();
+        }
+    }
+
+    toSchematicBoundedWithLimit(name, minX, minY, minZ, maxX, maxY, maxZ, maxSampleVolume) {
+        let functionCleanupArena = new diplomatRuntime.CleanupArena();
+
+        const nameSlice = functionCleanupArena.alloc(diplomatRuntime.DiplomatBuf.sliceWrapper(wasm, diplomatRuntime.DiplomatBuf.str8(wasm, name)));
+        const diplomatReceive = new diplomatRuntime.DiplomatReceiveBuf(wasm, 5, 4, true);
+
+
+        const result = wasm.VoxelPipeline_to_schematic_bounded_with_limit(diplomatReceive.buffer, this.ffiValue, nameSlice.ptr, minX, minY, minZ, maxX, maxY, maxZ, maxSampleVolume);
 
         try {
             if (!diplomatReceive.resultFlag) {
@@ -227,11 +277,49 @@ export class VoxelPipeline {
         }
     }
 
+    applyToSchematicWithLimit(schematic, maxSampleVolume) {
+        const diplomatReceive = new diplomatRuntime.DiplomatReceiveBuf(wasm, 5, 4, true);
+
+
+        const result = wasm.VoxelPipeline_apply_to_schematic_with_limit(diplomatReceive.buffer, this.ffiValue, schematic.ffiValue, maxSampleVolume);
+
+        try {
+            if (!diplomatReceive.resultFlag) {
+                const cause = new NucleationError(diplomatRuntime.internalConstructor, diplomatRuntime.enumDiscriminant(wasm, diplomatReceive.buffer));
+                throw new globalThis.Error('NucleationError.' + cause.value, { cause });
+            }
+        }
+
+        finally {
+            diplomatRuntime.FUNCTION_PARAM_ALLOC.clean();
+            diplomatReceive.free();
+        }
+    }
+
     applyToSchematicBounded(schematic, minX, minY, minZ, maxX, maxY, maxZ) {
         const diplomatReceive = new diplomatRuntime.DiplomatReceiveBuf(wasm, 5, 4, true);
 
 
         const result = wasm.VoxelPipeline_apply_to_schematic_bounded(diplomatReceive.buffer, this.ffiValue, schematic.ffiValue, minX, minY, minZ, maxX, maxY, maxZ);
+
+        try {
+            if (!diplomatReceive.resultFlag) {
+                const cause = new NucleationError(diplomatRuntime.internalConstructor, diplomatRuntime.enumDiscriminant(wasm, diplomatReceive.buffer));
+                throw new globalThis.Error('NucleationError.' + cause.value, { cause });
+            }
+        }
+
+        finally {
+            diplomatRuntime.FUNCTION_PARAM_ALLOC.clean();
+            diplomatReceive.free();
+        }
+    }
+
+    applyToSchematicBoundedWithLimit(schematic, minX, minY, minZ, maxX, maxY, maxZ, maxSampleVolume) {
+        const diplomatReceive = new diplomatRuntime.DiplomatReceiveBuf(wasm, 5, 4, true);
+
+
+        const result = wasm.VoxelPipeline_apply_to_schematic_bounded_with_limit(diplomatReceive.buffer, this.ffiValue, schematic.ffiValue, minX, minY, minZ, maxX, maxY, maxZ, maxSampleVolume);
 
         try {
             if (!diplomatReceive.resultFlag) {

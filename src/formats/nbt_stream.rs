@@ -77,6 +77,42 @@ pub(crate) fn write_compound_list<W: Write, T>(
     Ok(())
 }
 
+/// One Java structure block. Stream the dense list without constructing
+/// a compound and a three-element list for every cell in the volume.
+pub(super) fn write_structure_block<W: Write>(
+    w: &mut W,
+    pos: [i32; 3],
+    state: i32,
+    block_entity: Option<&BlockEntity>,
+) -> io::Result<()> {
+    if let Some(be) = block_entity {
+        write_key(w, COMPOUND, "nbt")?;
+        // The entry's pos field is the address. Foreign block-entity NBT
+        // may still carry tags from its previous coordinate system.
+        write_merged(
+            w,
+            &be.nbt,
+            &[],
+            &[
+                ("id", Field::Str(&be.id)),
+                ("Id", Field::Omit),
+                ("Pos", Field::Omit),
+                ("x", Field::Omit),
+                ("y", Field::Omit),
+                ("z", Field::Omit),
+            ],
+        )?;
+    }
+    write_key(w, LIST, "pos")?;
+    write_list_header(w, INT, 3)?;
+    for n in pos {
+        w.write_all(&n.to_be_bytes())?;
+    }
+    write_key(w, INT, "state")?;
+    w.write_all(&state.to_be_bytes())?;
+    w.write_all(&[END])
+}
+
 /// Sponge v2 block entity: the entity's NBT at the root, `Id` unless the
 /// NBT has one, `Pos` relative to the schematic origin.
 pub(crate) fn write_block_entity_v2<W: Write>(
@@ -140,6 +176,7 @@ pub(crate) fn write_tile_entity_litematic<W: Write>(
 
 #[derive(Clone, Copy)]
 enum Field<'a> {
+    Omit,
     Str(&'a str),
     Int(i32),
     Pos([i32; 3]),
@@ -173,6 +210,7 @@ fn write_merged<W: Write>(
 
     for (key, field) in fields {
         match field {
+            Field::Omit => continue,
             Field::Str(s) => {
                 write_key(w, STRING, key)?;
                 write_str(w, s)?;

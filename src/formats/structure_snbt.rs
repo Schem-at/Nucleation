@@ -111,6 +111,30 @@ pub fn to_structure_snbt(schematic: &UniversalSchematic) -> Result<Vec<u8>> {
         }
     }
 
+    let data_version = schematic
+        .metadata
+        .mc_version
+        .or(schematic.metadata.source_data_version)
+        .unwrap_or(crate::dataconverter::CANONICAL_DATA_VERSION);
+    let mut root = NbtCompound::new();
+    root.insert("DataVersion", NbtTag::Int(data_version));
+    root.insert("size", int_list(size));
+    root.insert("data", NbtTag::List(NbtList::from(data_entries)));
+    root.insert("entities", entity_entries(schematic, min));
+    super::source::write(&schematic.metadata, &mut root, min)?;
+    root.insert(
+        "palette",
+        NbtTag::List(NbtList::from(
+            palette.into_iter().map(NbtTag::String).collect::<Vec<_>>(),
+        )),
+    );
+
+    crate::nbt::canonicalize_compound(&mut root);
+    Ok(NbtTag::Compound(root).to_snbt().into_bytes())
+}
+
+/// Java binary structures and data-pack SNBT use the same entity wrappers.
+pub(super) fn entity_entries(schematic: &UniversalSchematic, min: (i32, i32, i32)) -> NbtTag {
     let mut entity_entries = Vec::new();
     for entity in schematic.get_entities_as_list() {
         let relative = (
@@ -128,32 +152,14 @@ pub fn to_structure_snbt(schematic: &UniversalSchematic) -> Result<Vec<u8>> {
             )),
         );
         entry.insert("pos", double_list(relative));
-        entry.insert("nbt", entity.to_nbt());
+        entry.insert("nbt", entity.relative_nbt(min));
         entity_entries.push(NbtTag::Compound(entry));
     }
 
-    let data_version = schematic
-        .metadata
-        .mc_version
-        .or(schematic.metadata.source_data_version)
-        .unwrap_or(crate::dataconverter::CANONICAL_DATA_VERSION);
-    let mut root = NbtCompound::new();
-    root.insert("DataVersion", NbtTag::Int(data_version));
-    root.insert("size", int_list(size));
-    root.insert("data", NbtTag::List(NbtList::from(data_entries)));
-    root.insert("entities", NbtTag::List(NbtList::from(entity_entries)));
-    root.insert(
-        "palette",
-        NbtTag::List(NbtList::from(
-            palette.into_iter().map(NbtTag::String).collect::<Vec<_>>(),
-        )),
-    );
-
-    crate::nbt::canonicalize_compound(&mut root);
-    Ok(NbtTag::Compound(root).to_snbt().into_bytes())
+    NbtTag::List(NbtList::from(entity_entries))
 }
 
-fn int_list(value: (i32, i32, i32)) -> NbtTag {
+pub(super) fn int_list(value: (i32, i32, i32)) -> NbtTag {
     NbtTag::List(NbtList::from(vec![
         NbtTag::Int(value.0),
         NbtTag::Int(value.1),
@@ -239,6 +245,7 @@ pub fn from_structure_snbt_bounded(
     let mut schematic = UniversalSchematic::new("Structure SNBT".to_string());
     schematic.metadata.mc_version = Some(data_version);
     schematic.metadata.source_data_version = Some(data_version);
+    super::source::read(&mut schematic.metadata, &root)?;
     schematic.default_region =
         crate::region::Region::new(schematic.default_region_name.clone(), (0, 0, 0), size);
 
@@ -253,7 +260,7 @@ pub fn from_structure_snbt_bounded(
         let NbtTag::Compound(entry) = entry else {
             return Err(format!("structure SNBT entities[{index}] must be a compound").into());
         };
-        import_entity_entry(&mut schematic, entry, index)?;
+        import_entity_entry(&mut schematic, entry, index, true)?;
     }
 
     limits.validate_schematic(&schematic)?;
@@ -337,7 +344,7 @@ fn checked_structure_volume(size: (i32, i32, i32)) -> Result<usize> {
     Ok(volume)
 }
 
-fn checked_bounds_dimensions(
+pub(super) fn checked_bounds_dimensions(
     min: (i32, i32, i32),
     max: (i32, i32, i32),
 ) -> Result<(i32, i32, i32)> {
@@ -357,16 +364,17 @@ fn checked_bounds_dimensions(
     ))
 }
 
-fn import_entity_entry(
+pub(super) fn import_entity_entry(
     schematic: &mut UniversalSchematic,
     entry: &NbtCompound,
     index: usize,
+    allow_placeholder: bool,
 ) -> Result<()> {
     let pos = double_vec3(entry.get::<_, &NbtList>("pos")?, "entity pos")?;
     let mut nbt = entry.get::<_, &NbtCompound>("nbt")?.clone();
     // Vanilla's structure loader ignores entity records whose payload has no
     // type id. Structure SNBT files can contain these empty placeholder records.
-    if !nbt.contains_key("id") && !nbt.contains_key("Id") {
+    if allow_placeholder && !nbt.contains_key("id") && !nbt.contains_key("Id") {
         return Ok(());
     }
     nbt.insert(
@@ -379,7 +387,7 @@ fn import_entity_entry(
     );
     let entity = Entity::from_nbt(&nbt).map_err(|error| {
         FormatError::Parse(format!(
-            "invalid entity NBT in structure SNBT entities[{index}]: {error}"
+            "invalid entity NBT in structure entities[{index}]: {error}"
         ))
     })?;
     schematic.add_entity(entity);
@@ -408,30 +416,39 @@ fn import_block_entry(
     schematic.set_block(pos.0, pos.1, pos.2, &state);
 
     if let Ok(nbt) = entry.get::<_, &NbtCompound>("nbt") {
-        let nbt = NbtMap::from_quartz_nbt(nbt);
-        let id = nbt
-            .get("id")
-            .or_else(|| nbt.get("Id"))
-            .and_then(|value| value.as_string())
-            .cloned()
-            .unwrap_or_else(|| state.get_name().to_string());
-        let mut block_entity = BlockEntity::new(id, pos);
-        block_entity.set_nbt(nbt);
-        schematic.set_block_entity(
-            BlockPosition {
-                x: pos.0,
-                y: pos.1,
-                z: pos.2,
-            },
-            block_entity,
-        );
+        import_block_entity(schematic, nbt, pos, &state);
     }
     Ok(())
 }
 
-fn int_vec3(list: &NbtList, field: &str) -> Result<(i32, i32, i32)> {
+pub(super) fn import_block_entity(
+    schematic: &mut UniversalSchematic,
+    nbt: &NbtCompound,
+    pos: (i32, i32, i32),
+    state: &BlockState,
+) {
+    let nbt = NbtMap::from_quartz_nbt(nbt);
+    let id = nbt
+        .get("id")
+        .or_else(|| nbt.get("Id"))
+        .and_then(|value| value.as_string())
+        .cloned()
+        .unwrap_or_else(|| state.get_name().to_string());
+    let mut block_entity = BlockEntity::new(id, pos);
+    block_entity.set_nbt(nbt);
+    schematic.set_block_entity(
+        BlockPosition {
+            x: pos.0,
+            y: pos.1,
+            z: pos.2,
+        },
+        block_entity,
+    );
+}
+
+pub(super) fn int_vec3(list: &NbtList, field: &str) -> Result<(i32, i32, i32)> {
     if list.len() != 3 {
-        return Err(format!("structure SNBT {field} must contain exactly 3 integers").into());
+        return Err(format!("structure {field} must contain exactly 3 integers").into());
     }
     Ok((
         list.get::<i32>(0)?,
@@ -442,7 +459,7 @@ fn int_vec3(list: &NbtList, field: &str) -> Result<(i32, i32, i32)> {
 
 fn double_vec3(list: &NbtList, field: &str) -> Result<(f64, f64, f64)> {
     if list.len() != 3 {
-        return Err(format!("structure SNBT {field} must contain exactly 3 numbers").into());
+        return Err(format!("structure {field} must contain exactly 3 numbers").into());
     }
     Ok((
         list.get::<f64>(0)?,

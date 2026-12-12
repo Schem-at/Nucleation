@@ -224,16 +224,23 @@ impl McTickBackend {
         schem: &UniversalSchematic,
         extra_states: &[&str],
     ) -> Result<mc_tick::Simulation, String> {
-        let snbt = crate::formats::gametest::to_gametest_snbt(schem);
-        let structure =
-            mc_tick::Structure::parse(&snbt).map_err(|e| format!("structure parse: {e:?}"))?;
-        crate::bridge::mc_tick::wire_simulation(
-            &structure,
-            mc_tick::Pos::new(0, 0, 0),
-            crate::bridge::mc_tick::ffi::TickSettleMode::InWorld,
+        let (x, y, z) = schem
+            .simulation_origin()
+            .unwrap_or_else(|| schem.get_bounding_box().min);
+        crate::tick::from_schematic(
+            schem,
+            crate::tick::TickSettleMode::InWorld,
+            mc_tick::Pos::new(x, y, z),
             extra_states,
-            schem.metadata.source_data_version,
         )
+        .map_err(|e| e.to_string())
+    }
+
+    fn check_running(&self) -> Result<(), String> {
+        match self.sim.refusal() {
+            Some(reason) => Err(reason.to_owned()),
+            None => Ok(()),
+        }
     }
 
     fn sim_pos(&self, (x, y, z): (i32, i32, i32)) -> mc_tick::Pos {
@@ -267,6 +274,7 @@ impl McTickBackend {
 #[cfg(all(feature = "bridge", feature = "mc-tick"))]
 impl SimBackend for McTickBackend {
     fn drive(&mut self, positions: &[(i32, i32, i32)], nibbles: &[u8]) -> Result<(), String> {
+        self.check_running()?;
         if positions.len() != nibbles.len() {
             return Err(format!(
                 "position count ({}) does not match value count ({})",
@@ -292,19 +300,20 @@ impl SimBackend for McTickBackend {
                 self.sim.use_block(p);
                 self.sim
                     .run_until_quiescent(u64::from(self.per_flip_budget));
+                self.check_running()?;
             }
         }
         Ok(())
     }
 
     fn settle(&mut self, budget: u32) -> bool {
-        matches!(
-            self.sim.run_until_quiescent(u64::from(budget)),
-            mc_tick::StopReason::Quiescent
-        ) || self.sim.is_quiescent()
+        let stop = self.sim.run_until_quiescent(u64::from(budget));
+        self.sim.refusal().is_none()
+            && (stop == mc_tick::StopReason::Quiescent || self.sim.is_quiescent())
     }
 
     fn read(&mut self, positions: &[(i32, i32, i32)]) -> Result<Vec<u8>, String> {
+        self.check_running()?;
         Ok(positions
             .iter()
             .map(|&pos| Self::power_of(self.descriptor_at(self.sim_pos(pos))))
@@ -318,6 +327,7 @@ impl SimBackend for McTickBackend {
     }
 
     fn bake_to(&mut self, schem: &mut UniversalSchematic) -> Result<u32, String> {
+        self.check_running()?;
         Ok(crate::bridge::mc_tick::bake_into(&self.sim, schem))
     }
 }

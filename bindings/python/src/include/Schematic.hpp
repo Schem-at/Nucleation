@@ -86,6 +86,14 @@ namespace capi {
     typedef struct Schematic_to_schematic_bytes_result {union {nucleation::capi::SchematicBytes* ok; nucleation::capi::NucleationError err;}; bool is_ok;} Schematic_to_schematic_bytes_result;
     Schematic_to_schematic_bytes_result Schematic_to_schematic_bytes(const nucleation::capi::Schematic* self);
 
+    void Schematic_simulation_origin_json(const nucleation::capi::Schematic* self, nucleation::diplomat::capi::DiplomatWrite* write);
+
+    typedef struct Schematic_from_structure_nbt_result {union {nucleation::capi::Schematic* ok; nucleation::capi::NucleationError err;}; bool is_ok;} Schematic_from_structure_nbt_result;
+    Schematic_from_structure_nbt_result Schematic_from_structure_nbt(nucleation::diplomat::capi::DiplomatU8View data);
+
+    typedef struct Schematic_to_structure_nbt_bytes_result {union {nucleation::capi::SchematicBytes* ok; nucleation::capi::NucleationError err;}; bool is_ok;} Schematic_to_structure_nbt_bytes_result;
+    Schematic_to_structure_nbt_bytes_result Schematic_to_structure_nbt_bytes(const nucleation::capi::Schematic* self);
+
     typedef struct Schematic_from_snapshot_result {union {nucleation::capi::Schematic* ok; nucleation::capi::NucleationError err;}; bool is_ok;} Schematic_from_snapshot_result;
     Schematic_from_snapshot_result Schematic_from_snapshot(nucleation::diplomat::capi::DiplomatU8View data);
 
@@ -684,6 +692,30 @@ inline nucleation::diplomat::result<std::monostate, nucleation::NucleationError>
 
 inline nucleation::diplomat::result<std::unique_ptr<nucleation::SchematicBytes>, nucleation::NucleationError> nucleation::Schematic::to_schematic_bytes() const {
     auto result = nucleation::capi::Schematic_to_schematic_bytes(this->AsFFI());
+    return result.is_ok ? nucleation::diplomat::result<std::unique_ptr<nucleation::SchematicBytes>, nucleation::NucleationError>(nucleation::diplomat::Ok<std::unique_ptr<nucleation::SchematicBytes>>(std::unique_ptr<nucleation::SchematicBytes>(nucleation::SchematicBytes::FromFFI(result.ok)))) : nucleation::diplomat::result<std::unique_ptr<nucleation::SchematicBytes>, nucleation::NucleationError>(nucleation::diplomat::Err<nucleation::NucleationError>(nucleation::NucleationError::FromFFI(result.err)));
+}
+
+inline std::string nucleation::Schematic::simulation_origin_json() const {
+    std::string output;
+    nucleation::diplomat::capi::DiplomatWrite write = nucleation::diplomat::WriteFromString(output);
+    nucleation::capi::Schematic_simulation_origin_json(this->AsFFI(),
+        &write);
+    return output;
+}
+template<typename W>
+inline void nucleation::Schematic::simulation_origin_json_write(W& writeable) const {
+    nucleation::diplomat::capi::DiplomatWrite write = nucleation::diplomat::WriteTrait<W>::Construct(writeable);
+    nucleation::capi::Schematic_simulation_origin_json(this->AsFFI(),
+        &write);
+}
+
+inline nucleation::diplomat::result<std::unique_ptr<nucleation::Schematic>, nucleation::NucleationError> nucleation::Schematic::from_structure_nbt(nucleation::diplomat::span<const uint8_t> data) {
+    auto result = nucleation::capi::Schematic_from_structure_nbt({data.data(), data.size()});
+    return result.is_ok ? nucleation::diplomat::result<std::unique_ptr<nucleation::Schematic>, nucleation::NucleationError>(nucleation::diplomat::Ok<std::unique_ptr<nucleation::Schematic>>(std::unique_ptr<nucleation::Schematic>(nucleation::Schematic::FromFFI(result.ok)))) : nucleation::diplomat::result<std::unique_ptr<nucleation::Schematic>, nucleation::NucleationError>(nucleation::diplomat::Err<nucleation::NucleationError>(nucleation::NucleationError::FromFFI(result.err)));
+}
+
+inline nucleation::diplomat::result<std::unique_ptr<nucleation::SchematicBytes>, nucleation::NucleationError> nucleation::Schematic::to_structure_nbt_bytes() const {
+    auto result = nucleation::capi::Schematic_to_structure_nbt_bytes(this->AsFFI());
     return result.is_ok ? nucleation::diplomat::result<std::unique_ptr<nucleation::SchematicBytes>, nucleation::NucleationError>(nucleation::diplomat::Ok<std::unique_ptr<nucleation::SchematicBytes>>(std::unique_ptr<nucleation::SchematicBytes>(nucleation::SchematicBytes::FromFFI(result.ok)))) : nucleation::diplomat::result<std::unique_ptr<nucleation::SchematicBytes>, nucleation::NucleationError>(nucleation::diplomat::Err<nucleation::NucleationError>(nucleation::NucleationError::FromFFI(result.err)));
 }
 

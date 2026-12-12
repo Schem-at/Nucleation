@@ -137,6 +137,30 @@ export class Field {
     }
 
     /**
+     * Convert any existing Minecraft schematic into a smooth, composable
+     * 3D signed distance field with an explicit sampling volume limit.
+     */
+    static fromSchematicWithLimit(schematic, pad, maxSampleVolume) {
+        const diplomatReceive = new diplomatRuntime.DiplomatReceiveBuf(wasm, 5, 4, true);
+
+
+        const result = wasm.Field_from_schematic_with_limit(diplomatReceive.buffer, schematic.ffiValue, pad, maxSampleVolume);
+
+        try {
+            if (!diplomatReceive.resultFlag) {
+                const cause = new NucleationError(diplomatRuntime.internalConstructor, diplomatRuntime.enumDiscriminant(wasm, diplomatReceive.buffer));
+                throw new globalThis.Error('NucleationError.' + cause.value, { cause });
+            }
+            return new Field(diplomatRuntime.internalConstructor, diplomatRuntime.ptrRead(wasm, diplomatReceive.buffer), []);
+        }
+
+        finally {
+            diplomatRuntime.FUNCTION_PARAM_ALLOC.clean();
+            diplomatReceive.free();
+        }
+    }
+
+    /**
      * Convert binary glTF (`.glb`) bytes into a composable 3D signed
      * distance field fitted to `max_dim` blocks along its longest axis.
      */
@@ -166,6 +190,35 @@ export class Field {
     }
 
     /**
+     * Convert binary glTF (`.glb`) bytes into a composable 3D signed
+     * distance field with an explicit sampling volume limit.
+     */
+    static fromGlbBytesWithLimit(bytes, maxDim, pad, maxSampleVolume) {
+        let functionCleanupArena = new diplomatRuntime.CleanupArena();
+
+        const bytesSlice = functionCleanupArena.alloc(diplomatRuntime.DiplomatBuf.sliceWrapper(wasm, diplomatRuntime.DiplomatBuf.slice(wasm, bytes, "u8")));
+        const diplomatReceive = new diplomatRuntime.DiplomatReceiveBuf(wasm, 5, 4, true);
+
+
+        const result = wasm.Field_from_glb_bytes_with_limit(diplomatReceive.buffer, bytesSlice.ptr, maxDim, pad, maxSampleVolume);
+
+        try {
+            if (!diplomatReceive.resultFlag) {
+                const cause = new NucleationError(diplomatRuntime.internalConstructor, diplomatRuntime.enumDiscriminant(wasm, diplomatReceive.buffer));
+                throw new globalThis.Error('NucleationError.' + cause.value, { cause });
+            }
+            return new Field(diplomatRuntime.internalConstructor, diplomatRuntime.ptrRead(wasm, diplomatReceive.buffer), []);
+        }
+
+        finally {
+            diplomatRuntime.FUNCTION_PARAM_ALLOC.clean();
+            functionCleanupArena.free();
+
+            diplomatReceive.free();
+        }
+    }
+
+    /**
      * Convert a Wavefront `.obj` string into a composable 3D signed
      * distance field fitted to `max_dim` blocks along its longest axis.
      */
@@ -177,6 +230,35 @@ export class Field {
 
 
         const result = wasm.Field_from_obj_str(diplomatReceive.buffer, objTextSlice.ptr, maxDim, pad);
+
+        try {
+            if (!diplomatReceive.resultFlag) {
+                const cause = new NucleationError(diplomatRuntime.internalConstructor, diplomatRuntime.enumDiscriminant(wasm, diplomatReceive.buffer));
+                throw new globalThis.Error('NucleationError.' + cause.value, { cause });
+            }
+            return new Field(diplomatRuntime.internalConstructor, diplomatRuntime.ptrRead(wasm, diplomatReceive.buffer), []);
+        }
+
+        finally {
+            diplomatRuntime.FUNCTION_PARAM_ALLOC.clean();
+            functionCleanupArena.free();
+
+            diplomatReceive.free();
+        }
+    }
+
+    /**
+     * Convert a Wavefront `.obj` string into a composable 3D signed
+     * distance field with an explicit sampling volume limit.
+     */
+    static fromObjStrWithLimit(objText, maxDim, pad, maxSampleVolume) {
+        let functionCleanupArena = new diplomatRuntime.CleanupArena();
+
+        const objTextSlice = functionCleanupArena.alloc(diplomatRuntime.DiplomatBuf.sliceWrapper(wasm, diplomatRuntime.DiplomatBuf.str8(wasm, objText)));
+        const diplomatReceive = new diplomatRuntime.DiplomatReceiveBuf(wasm, 5, 4, true);
+
+
+        const result = wasm.Field_from_obj_str_with_limit(diplomatReceive.buffer, objTextSlice.ptr, maxDim, pad, maxSampleVolume);
 
         try {
             if (!diplomatReceive.resultFlag) {
@@ -1920,11 +2002,51 @@ export class Field {
         }
     }
 
+    toShapeWithLimit(maxSampleVolume) {
+        const diplomatReceive = new diplomatRuntime.DiplomatReceiveBuf(wasm, 5, 4, true);
+
+
+        const result = wasm.Field_to_shape_with_limit(diplomatReceive.buffer, this.ffiValue, maxSampleVolume);
+
+        try {
+            if (!diplomatReceive.resultFlag) {
+                const cause = new NucleationError(diplomatRuntime.internalConstructor, diplomatRuntime.enumDiscriminant(wasm, diplomatReceive.buffer));
+                throw new globalThis.Error('NucleationError.' + cause.value, { cause });
+            }
+            return new Shape(diplomatRuntime.internalConstructor, diplomatRuntime.ptrRead(wasm, diplomatReceive.buffer), []);
+        }
+
+        finally {
+            diplomatRuntime.FUNCTION_PARAM_ALLOC.clean();
+            diplomatReceive.free();
+        }
+    }
+
     toShapeBounded(minX, minY, minZ, maxX, maxY, maxZ) {
         const diplomatReceive = new diplomatRuntime.DiplomatReceiveBuf(wasm, 5, 4, true);
 
 
         const result = wasm.Field_to_shape_bounded(diplomatReceive.buffer, this.ffiValue, minX, minY, minZ, maxX, maxY, maxZ);
+
+        try {
+            if (!diplomatReceive.resultFlag) {
+                const cause = new NucleationError(diplomatRuntime.internalConstructor, diplomatRuntime.enumDiscriminant(wasm, diplomatReceive.buffer));
+                throw new globalThis.Error('NucleationError.' + cause.value, { cause });
+            }
+            return new Shape(diplomatRuntime.internalConstructor, diplomatRuntime.ptrRead(wasm, diplomatReceive.buffer), []);
+        }
+
+        finally {
+            diplomatRuntime.FUNCTION_PARAM_ALLOC.clean();
+            diplomatReceive.free();
+        }
+    }
+
+    toShapeBoundedWithLimit(minX, minY, minZ, maxX, maxY, maxZ, maxSampleVolume) {
+        const diplomatReceive = new diplomatRuntime.DiplomatReceiveBuf(wasm, 5, 4, true);
+
+
+        const result = wasm.Field_to_shape_bounded_with_limit(diplomatReceive.buffer, this.ffiValue, minX, minY, minZ, maxX, maxY, maxZ, maxSampleVolume);
 
         try {
             if (!diplomatReceive.resultFlag) {

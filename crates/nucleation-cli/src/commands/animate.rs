@@ -263,7 +263,13 @@ fn run_export(mut config: RunConfig<'_>) -> Result<ExportSummary, String> {
             next_action += 1;
         }
         if boundary < config.ticks {
-            sim.step();
+            let stop = sim.step();
+            if let Some(reason) = sim.refusal() {
+                return Err(format!("simulation stopped at {boundary}: {reason}"));
+            }
+            if stop != mc_test::mc_tick::StopReason::Completed {
+                return Err(format!("simulation stopped at {boundary}: {stop:?}"));
+            }
         }
     }
     let timeline = sim

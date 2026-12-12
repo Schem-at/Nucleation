@@ -45,6 +45,14 @@ final class Field {
         return new Field($result->ok, true);
     }
 
+    public static function fromSchematicWithLimit( $schematic,  $pad,  $max_sample_volume) {
+        $result = Lib::ffi()->Field_from_schematic_with_limit($schematic->ptr, $pad, $max_sample_volume);
+        if (!$result->is_ok) {
+            throw new DiplomatError('NucleationError', $result->err, NucleationError::name($result->err));
+        }
+        return new Field($result->ok, true);
+    }
+
     public static function fromGlbBytes(array $bytes,  $max_dim,  $pad) {
         $__n0 = count($bytes);
         $__view0 = Lib::ffi()->new('DiplomatU8View');
@@ -63,6 +71,24 @@ final class Field {
         return new Field($result->ok, true);
     }
 
+    public static function fromGlbBytesWithLimit(array $bytes,  $max_dim,  $pad,  $max_sample_volume) {
+        $__n0 = count($bytes);
+        $__view0 = Lib::ffi()->new('DiplomatU8View');
+        if ($__n0 > 0) {
+            $__arr0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            foreach ($bytes as $__i0 => $__v0) { $__arr0[$__i0] = $__v0; }
+            $__view0->data = \FFI::addr($__arr0[0]);
+        } else {
+            $__view0->data = null;
+        }
+        $__view0->len = $__n0;
+        $result = Lib::ffi()->Field_from_glb_bytes_with_limit($__view0, $max_dim, $pad, $max_sample_volume);
+        if (!$result->is_ok) {
+            throw new DiplomatError('NucleationError', $result->err, NucleationError::name($result->err));
+        }
+        return new Field($result->ok, true);
+    }
+
     public static function fromObjStr(string $obj_text,  $max_dim,  $pad) {
         $__n0 = strlen($obj_text);
         $__view0 = Lib::ffi()->new('DiplomatStringView');
@@ -75,6 +101,24 @@ final class Field {
         }
         $__view0->len = $__n0;
         $result = Lib::ffi()->Field_from_obj_str($__view0, $max_dim, $pad);
+        if (!$result->is_ok) {
+            throw new DiplomatError('NucleationError', $result->err, NucleationError::name($result->err));
+        }
+        return new Field($result->ok, true);
+    }
+
+    public static function fromObjStrWithLimit(string $obj_text,  $max_dim,  $pad,  $max_sample_volume) {
+        $__n0 = strlen($obj_text);
+        $__view0 = Lib::ffi()->new('DiplomatStringView');
+        if ($__n0 > 0) {
+            $__buf0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            \FFI::memcpy($__buf0, $obj_text, $__n0);
+            $__view0->data = Lib::ffi()->cast('const char*', \FFI::addr($__buf0[0]));
+        } else {
+            $__view0->data = null;
+        }
+        $__view0->len = $__n0;
+        $result = Lib::ffi()->Field_from_obj_str_with_limit($__view0, $max_dim, $pad, $max_sample_volume);
         if (!$result->is_ok) {
             throw new DiplomatError('NucleationError', $result->err, NucleationError::name($result->err));
         }
@@ -779,8 +823,24 @@ final class Field {
         return new Shape($result->ok, true);
     }
 
+    public function toShapeWithLimit( $max_sample_volume) {
+        $result = Lib::ffi()->Field_to_shape_with_limit($this->ptr, $max_sample_volume);
+        if (!$result->is_ok) {
+            throw new DiplomatError('NucleationError', $result->err, NucleationError::name($result->err));
+        }
+        return new Shape($result->ok, true);
+    }
+
     public function toShapeBounded( $min_x,  $min_y,  $min_z,  $max_x,  $max_y,  $max_z) {
         $result = Lib::ffi()->Field_to_shape_bounded($this->ptr, $min_x, $min_y, $min_z, $max_x, $max_y, $max_z);
+        if (!$result->is_ok) {
+            throw new DiplomatError('NucleationError', $result->err, NucleationError::name($result->err));
+        }
+        return new Shape($result->ok, true);
+    }
+
+    public function toShapeBoundedWithLimit( $min_x,  $min_y,  $min_z,  $max_x,  $max_y,  $max_z,  $max_sample_volume) {
+        $result = Lib::ffi()->Field_to_shape_bounded_with_limit($this->ptr, $min_x, $min_y, $min_z, $max_x, $max_y, $max_z, $max_sample_volume);
         if (!$result->is_ok) {
             throw new DiplomatError('NucleationError', $result->err, NucleationError::name($result->err));
         }

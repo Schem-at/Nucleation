@@ -92,14 +92,27 @@ export class TickSimulation {
     setRngSeed(seed: bigint): void;
 
     /**
-     * Advance one game tick.
+     * Advance one game tick. See `run_checked` to propagate stops as errors.
      */
     step(): void;
 
     /**
-     * Advance `ticks` game ticks.
+     * Advance up to `ticks` game ticks. For new callers, `run_checked`
+     * additionally propagates any early stop as a simulation error.
      */
     run(ticks: number): void;
+
+    /**
+     * Advance exactly `ticks` game ticks, or fail with a reason in
+     * `last_error_detail`. A refused tick does not increment the clock.
+     */
+    runChecked(ticks: number): void;
+
+    /**
+     * Persistent reason for a runtime refusal, empty for a runnable world.
+     * Restore a checkpoint predating the refusal before continuing.
+     */
+    refusalDetail(): string;
 
     /**
      * Run until nothing is scheduled or `budget` ticks pass. Returns
@@ -137,6 +150,22 @@ export class TickSimulation {
      * The block state descriptor at a position (`minecraft:air` for empty).
      */
     getBlock(x: number, y: number, z: number): string;
+
+    /**
+     * Whether a block collision shape intersects the inclusive box between
+     * two local block positions. Both corners must be in the simulation.
+     * Includes piston motion and shapes extending from neighbouring cells.
+     * Uses the selected version's physics tables and excludes entities.
+     */
+    hasBlockCollision(x1: number, y1: number, z1: number, x2: number, y2: number, z2: number): boolean;
+
+    /**
+     * Advance the simulation for `ticks` and report collision clearance
+     * in the inclusive local box. Tick +1 is the first completed tick.
+     * `stable_clear_tick` is null without an obstruction followed by
+     * at least `required_ticks` clear samples through the end.
+     */
+    measureApertureJson(x1: number, y1: number, z1: number, x2: number, y2: number, z2: number, ticks: number, requiredTicks: number): string;
 
     /**
      * Batched block-state reads: `positions_json` is `[[x,y,z], ...]`,

@@ -43,16 +43,34 @@ export class Field {
     static fromSchematic(schematic: Schematic, pad: number): Field;
 
     /**
+     * Convert any existing Minecraft schematic into a smooth, composable
+     * 3D signed distance field with an explicit sampling volume limit.
+     */
+    static fromSchematicWithLimit(schematic: Schematic, pad: number, maxSampleVolume: bigint): Field;
+
+    /**
      * Convert binary glTF (`.glb`) bytes into a composable 3D signed
      * distance field fitted to `max_dim` blocks along its longest axis.
      */
     static fromGlbBytes(bytes: Array<number>, maxDim: number, pad: number): Field;
 
     /**
+     * Convert binary glTF (`.glb`) bytes into a composable 3D signed
+     * distance field with an explicit sampling volume limit.
+     */
+    static fromGlbBytesWithLimit(bytes: Array<number>, maxDim: number, pad: number, maxSampleVolume: bigint): Field;
+
+    /**
      * Convert a Wavefront `.obj` string into a composable 3D signed
      * distance field fitted to `max_dim` blocks along its longest axis.
      */
     static fromObjStr(objText: string, maxDim: number, pad: number): Field;
+
+    /**
+     * Convert a Wavefront `.obj` string into a composable 3D signed
+     * distance field with an explicit sampling volume limit.
+     */
+    static fromObjStrWithLimit(objText: string, maxDim: number, pad: number, maxSampleVolume: bigint): Field;
 
     static sphere(radius: number): Field;
 
@@ -247,7 +265,11 @@ export class Field {
 
     toShape(): Shape;
 
+    toShapeWithLimit(maxSampleVolume: bigint): Shape;
+
     toShapeBounded(minX: number, minY: number, minZ: number, maxX: number, maxY: number, maxZ: number): Shape;
+
+    toShapeBoundedWithLimit(minX: number, minY: number, minZ: number, maxX: number, maxY: number, maxZ: number, maxSampleVolume: bigint): Shape;
 
     static fromJson(json: string): Field;
 

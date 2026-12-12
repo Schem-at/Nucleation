@@ -449,7 +449,9 @@ fn java_hash_order_array(pos: Pos, origin: Pos) -> [Pos; 7] {
 
 /// `DefaultRedstoneWireEvaluator.updatePowerStrength` for the wire at `pos`.
 pub fn update_power_strength(rules: &dyn WireWorld, ctx: &mut TickCtx<'_>, pos: Pos, current: u8) {
-    update_power_strength_with(rules, ctx, pos, current, |w, p| incoming(rules, w, p));
+    update_power_strength_with(rules, ctx, pos, current, Dir::Up, |w, p| {
+        incoming(rules, w, p)
+    });
 }
 
 pub(crate) fn update_power_strength_concrete<R: WireWorld>(
@@ -457,8 +459,11 @@ pub(crate) fn update_power_strength_concrete<R: WireWorld>(
     ctx: &mut TickCtx<'_>,
     pos: Pos,
     current: u8,
+    from: Dir,
 ) {
-    update_power_strength_with(rules, ctx, pos, current, |w, p| rules.incoming_signal(w, p));
+    update_power_strength_with(rules, ctx, pos, current, from, |w, p| {
+        rules.incoming_signal(w, p)
+    });
 }
 
 #[inline]
@@ -467,8 +472,13 @@ fn update_power_strength_with<R: WireWorld + ?Sized>(
     ctx: &mut TickCtx<'_>,
     pos: Pos,
     current: u8,
+    from: Dir,
     incoming_fn: impl FnOnce(&World, Pos) -> u8,
 ) {
+    if ctx.item_entities.wire_orientation.is_some() {
+        update_isolated(rules, ctx, pos, current, from);
+        return;
+    }
     #[cfg(feature = "experiment-wire-plan")]
     let planned = rules.planned_target(ctx.world, ctx.comparator_out, pos);
     #[cfg(not(feature = "experiment-wire-plan"))]
@@ -492,6 +502,82 @@ fn update_power_strength_with<R: WireWorld + ?Sized>(
     // Seven updateNeighborsAt entries, in the HashSet's iteration order.
     for p in java_hash_order_array(pos, rules.hash_origin()) {
         ctx.update_neighbors_at(p);
+    }
+}
+
+/// 24w33a ExperimentalRedstoneWireEvaluator for a single isolated wire.
+/// Power comes entirely from direct block inputs. Notify only the connected
+/// horizontal faces and the supporting block. Each receiving conductor sends
+/// the update to its five remaining neighbours, excluding the original wire.
+fn update_isolated<R: WireWorld + ?Sized>(
+    rules: &R,
+    ctx: &mut TickCtx<'_>,
+    pos: Pos,
+    current: u8,
+    from: Dir,
+) {
+    // The import guard catches networks already present in the save. A
+    // later place_block call can create one, including a diagonal step.
+    for dir in WIRE_SIDES {
+        let next = pos.offset(dir);
+        if [next, next.offset(Dir::Up), next.offset(Dir::Down)]
+            .iter()
+            .any(|&p| rules.wire_power(ctx.world, p).is_some())
+        {
+            ctx.item_entities.refusal = Some(format!(
+                "minecraft:redstone_experiments at {pos:?} requires isolated wires"
+            ));
+            return;
+        }
+    }
+    let target = rules.block_signal(ctx, pos);
+    if target == current {
+        return;
+    }
+    let Some(state) = rules.wire_with_power(ctx.world, pos, target) else {
+        return;
+    };
+    ctx.set_shape_only(pos, state);
+    let Some((_, sides)) = rules.wire_shape(ctx.world, pos) else {
+        return;
+    };
+    // Orientation orders back, front, the two sides, down, up. The save
+    // has no RNG state for side bias or a vertical input's horizontal axis.
+    // Use a separate seeded stream for those choices.
+    let roll = ctx
+        .item_entities
+        .wire_orientation
+        .as_mut()
+        .unwrap()
+        .next_int(8) as usize;
+    let back = side_index(from).map_or(WIRE_SIDES[roll / 2], |_| from);
+    let side = if matches!(back, Dir::North | Dir::South) {
+        Dir::West
+    } else {
+        Dir::North
+    };
+    let side = if roll & 1 == 0 { side } else { side.opposite() };
+    let order = [
+        back,
+        back.opposite(),
+        side,
+        side.opposite(),
+        Dir::Down,
+        Dir::Up,
+    ];
+    for dir in order {
+        if dir != Dir::Down && !side_index(dir).is_some_and(|i| sides[i].connected()) {
+            continue;
+        }
+        let adjacent = pos.offset(dir);
+        ctx.notify(adjacent, dir.opposite());
+        if rules.conductor(ctx.world, adjacent) {
+            for outward in order {
+                if outward != dir.opposite() {
+                    ctx.notify(adjacent.offset(outward), outward.opposite());
+                }
+            }
+        }
     }
 }
 
@@ -720,8 +806,8 @@ impl<R: WireWorld + Clone + 'static> BlockBehaviour for Wire<R> {
         out
     }
 
-    fn on_neighbor_changed(&self, ctx: &mut TickCtx<'_>, pos: Pos, _from: Dir) {
-        update_power_strength_concrete(&self.rules, ctx, pos, self.power_level);
+    fn on_neighbor_changed(&self, ctx: &mut TickCtx<'_>, pos: Pos, from: Dir) {
+        update_power_strength_concrete(&self.rules, ctx, pos, self.power_level, from);
     }
 
     /// `RedStoneWireBlock.onPlace` runs `updatePowerStrength` too, so dust
@@ -739,7 +825,7 @@ impl<R: WireWorld + Clone + 'static> BlockBehaviour for Wire<R> {
     /// barrel's far side — and it is the only thing that wakes diodes during a
     /// `knownShape` placement, where no update pass runs.
     fn on_placed(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
-        update_power_strength_concrete(&self.rules, ctx, pos, self.power_level);
+        update_power_strength_concrete(&self.rules, ctx, pos, self.power_level, Dir::Up);
         for dir in [Dir::Down, Dir::Up] {
             ctx.update_neighbors_at(pos.offset(dir));
         }

@@ -52,11 +52,19 @@ public:
 
   inline diplomat::result<std::unique_ptr<Schematic>, NucleationError> to_schematic(std::string_view name) const;
 
+  inline diplomat::result<std::unique_ptr<Schematic>, NucleationError> to_schematic_with_limit(std::string_view name, uint64_t max_sample_volume) const;
+
   inline diplomat::result<std::unique_ptr<Schematic>, NucleationError> to_schematic_bounded(std::string_view name, int32_t min_x, int32_t min_y, int32_t min_z, int32_t max_x, int32_t max_y, int32_t max_z) const;
+
+  inline diplomat::result<std::unique_ptr<Schematic>, NucleationError> to_schematic_bounded_with_limit(std::string_view name, int32_t min_x, int32_t min_y, int32_t min_z, int32_t max_x, int32_t max_y, int32_t max_z, uint64_t max_sample_volume) const;
 
   inline diplomat::result<std::monostate, NucleationError> apply_to_schematic(Schematic& schematic) const;
 
+  inline diplomat::result<std::monostate, NucleationError> apply_to_schematic_with_limit(Schematic& schematic, uint64_t max_sample_volume) const;
+
   inline diplomat::result<std::monostate, NucleationError> apply_to_schematic_bounded(Schematic& schematic, int32_t min_x, int32_t min_y, int32_t min_z, int32_t max_x, int32_t max_y, int32_t max_z) const;
+
+  inline diplomat::result<std::monostate, NucleationError> apply_to_schematic_bounded_with_limit(Schematic& schematic, int32_t min_x, int32_t min_y, int32_t min_z, int32_t max_x, int32_t max_y, int32_t max_z, uint64_t max_sample_volume) const;
 
     inline const diplomat::capi::VoxelPipeline* AsFFI() const;
     inline diplomat::capi::VoxelPipeline* AsFFI();

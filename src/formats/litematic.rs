@@ -103,6 +103,7 @@ pub fn to_litematic_with_compression(
     let data_version = schematic
         .metadata
         .mc_version
+        .or(schematic.metadata.source_data_version)
         .unwrap_or(DEFAULT_TARGET_DATA_VERSION);
     let (version, sub_version) = schematic_version_for_data_version(data_version);
 
@@ -113,7 +114,16 @@ pub fn to_litematic_with_compression(
     root.insert("MinecraftDataVersion", NbtTag::Int(data_version));
 
     // Add Metadata
-    let metadata = create_metadata(schematic, version);
+    let mut metadata = create_metadata(schematic, version);
+    super::source::write(&schematic.metadata, &mut metadata, (0, 0, 0))?;
+    if !schematic.other_regions.is_empty() {
+        // Region names are sorted on disk. Keep the primary region first
+        // for consumers whose vehicle tick order follows entity order.
+        metadata.insert(
+            "NucleationDefaultRegion",
+            NbtTag::String(schematic.default_region_name.clone()),
+        );
+    }
     root.insert("Metadata", NbtTag::Compound(metadata));
 
     // Add Regions
@@ -549,26 +559,7 @@ fn create_regions(
             compact_region
                 .entities
                 .iter()
-                .map(|entity| {
-                    let mut entity_nbt = if let NbtTag::Compound(c) = entity.to_nbt() {
-                        c
-                    } else {
-                        NbtCompound::new()
-                    };
-
-                    let rel_x = entity.position.0 - compact_region.position.0 as f64;
-                    let rel_y = entity.position.1 - compact_region.position.1 as f64;
-                    let rel_z = entity.position.2 - compact_region.position.2 as f64;
-
-                    let pos_list = NbtList::from(vec![
-                        NbtTag::Double(rel_x),
-                        NbtTag::Double(rel_y),
-                        NbtTag::Double(rel_z),
-                    ]);
-                    entity_nbt.insert("Pos", NbtTag::List(pos_list));
-
-                    NbtTag::Compound(entity_nbt)
-                })
+                .map(|entity| entity.relative_nbt(compact_region.position))
                 .collect::<Vec<NbtTag>>(),
         );
         region_nbt.insert("Entities", NbtTag::List(entities));
@@ -608,6 +599,7 @@ fn parse_metadata(root: &NbtCompound, schematic: &mut UniversalSchematic) -> Res
 
     let metadata = root.get::<_, &NbtCompound>("Metadata")?;
 
+    super::source::read(&mut schematic.metadata, metadata)?;
     schematic.metadata.name = metadata.get::<_, &str>("Name").ok().map(String::from);
     schematic.metadata.description = metadata
         .get::<_, &str>("Description")
@@ -655,14 +647,16 @@ fn parse_regions_with_tiles(
     raw_tile_entities: &mut std::collections::HashMap<String, Vec<crate::nbt::NbtValue>>,
 ) -> Result<()> {
     let regions = root.get::<_, &NbtCompound>("Regions")?;
-    let mut loop_count = 0;
+    let primary = root
+        .get::<_, &NbtCompound>("Metadata")
+        .ok()
+        .and_then(|meta| meta.get::<_, &str>("NucleationDefaultRegion").ok())
+        .filter(|name| regions.contains_key(*name))
+        .or_else(|| regions.inner().keys().next().map(String::as_str));
+    if let Some(name) = primary {
+        schematic.default_region_name = name.to_owned();
+    }
     for (name, region_tag) in regions.inner() {
-        //if it's the first region we want to override the default region name
-        if loop_count == 0 {
-            schematic.default_region_name = name.clone();
-        }
-        loop_count += 1;
-
         if let NbtTag::Compound(region_nbt) = region_tag {
             let position = region_nbt.get::<_, &NbtCompound>("Position")?;
             let size = region_nbt.get::<_, &NbtCompound>("Size")?;
@@ -708,36 +702,24 @@ fn parse_regions_with_tiles(
             region.rebuild_palette_index();
             region.rescan_content();
 
-            // Litematic entity/tile-entity coordinates are relative to the region's
-            // MIN CORNER, which is NOT `Position` when `Size` is negative (Litematica
-            // stores a region as an origin + signed extent — see
-            // PositionUtils.getMinCorner(regionPos, posEndRel)). The block grid already
-            // uses this min corner (region.bbox.min, via BoundingBox::from_position_and_size),
-            // so block entities/entities must add the SAME corner to land on their
-            // blocks. Adding raw `position` shifted everything by the region height/depth
-            // on negative-extent schematics and pushed every container off its block.
+            // Litematica saves entities relative to box.getPos1(), even
+            // for negative extents. Tile entities use the minimum instead.
             let min_corner = region.get_bounding_box().min;
-
-            // Parse Entities - positions relative to the region Position/origin
-            // corner. This intentionally differs from block entities below:
-            // Litematica saves entities from `entityPos - box.getPos1()` and
-            // places them back with `origin + regionPos + entityPos`.
-            if let Ok(entities_list) = region_nbt.get::<_, &NbtList>("Entities") {
-                region.entities = entities_list
-                    .iter()
-                    .filter_map(|tag| {
-                        if let NbtTag::Compound(compound) = tag {
-                            let mut entity = Entity::from_nbt(compound).ok()?;
-                            // Convert from relative to absolute position
-                            entity.position.0 += position.0 as f64;
-                            entity.position.1 += position.1 as f64;
-                            entity.position.2 += position.2 as f64;
-                            Some(entity)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
+            if region_nbt.contains_key("Entities") {
+                let list = region_nbt.get::<_, &NbtList>("Entities")?;
+                for (index, tag) in list.iter().enumerate() {
+                    let NbtTag::Compound(compound) = tag else {
+                        return Err(format!("{name} entity {index} must be a compound").into());
+                    };
+                    let mut entity = Entity::from_nbt(compound)
+                        .map_err(|e| format!("{name} entity {index}: {e}"))?;
+                    entity.translate([
+                        f64::from(position.0),
+                        f64::from(position.1),
+                        f64::from(position.2),
+                    ]);
+                    region.add_entity(entity);
+                }
             }
 
             // Parse TileEntities - positions relative to the region min corner.

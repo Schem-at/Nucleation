@@ -43,6 +43,11 @@ namespace capi {
 
     void TickSimulation_run(nucleation::capi::TickSimulation* self, uint32_t ticks);
 
+    typedef struct TickSimulation_run_checked_result {union { nucleation::capi::NucleationError err;}; bool is_ok;} TickSimulation_run_checked_result;
+    TickSimulation_run_checked_result TickSimulation_run_checked(nucleation::capi::TickSimulation* self, uint32_t ticks);
+
+    void TickSimulation_refusal_detail(const nucleation::capi::TickSimulation* self, nucleation::diplomat::capi::DiplomatWrite* write);
+
     bool TickSimulation_run_until_quiescent(nucleation::capi::TickSimulation* self, uint32_t budget);
 
     uint32_t TickSimulation_tick_count(const nucleation::capi::TickSimulation* self);
@@ -55,6 +60,12 @@ namespace capi {
     TickSimulation_place_block_result TickSimulation_place_block(nucleation::capi::TickSimulation* self, int32_t x, int32_t y, int32_t z, nucleation::diplomat::capi::DiplomatStringView state);
 
     void TickSimulation_get_block(const nucleation::capi::TickSimulation* self, int32_t x, int32_t y, int32_t z, nucleation::diplomat::capi::DiplomatWrite* write);
+
+    typedef struct TickSimulation_has_block_collision_result {union {bool ok; nucleation::capi::NucleationError err;}; bool is_ok;} TickSimulation_has_block_collision_result;
+    TickSimulation_has_block_collision_result TickSimulation_has_block_collision(const nucleation::capi::TickSimulation* self, int32_t x1, int32_t y1, int32_t z1, int32_t x2, int32_t y2, int32_t z2);
+
+    typedef struct TickSimulation_measure_aperture_json_result {union { nucleation::capi::NucleationError err;}; bool is_ok;} TickSimulation_measure_aperture_json_result;
+    TickSimulation_measure_aperture_json_result TickSimulation_measure_aperture_json(nucleation::capi::TickSimulation* self, int32_t x1, int32_t y1, int32_t z1, int32_t x2, int32_t y2, int32_t z2, uint32_t ticks, uint32_t required_ticks, nucleation::diplomat::capi::DiplomatWrite* write);
 
     typedef struct TickSimulation_read_probes_result {union { nucleation::capi::NucleationError err;}; bool is_ok;} TickSimulation_read_probes_result;
     TickSimulation_read_probes_result TickSimulation_read_probes(const nucleation::capi::TickSimulation* self, nucleation::diplomat::capi::DiplomatStringView positions_json, nucleation::diplomat::capi::DiplomatWrite* write);
@@ -247,6 +258,26 @@ inline void nucleation::TickSimulation::run(uint32_t ticks) {
         ticks);
 }
 
+inline nucleation::diplomat::result<std::monostate, nucleation::NucleationError> nucleation::TickSimulation::run_checked(uint32_t ticks) {
+    auto result = nucleation::capi::TickSimulation_run_checked(this->AsFFI(),
+        ticks);
+    return result.is_ok ? nucleation::diplomat::result<std::monostate, nucleation::NucleationError>(nucleation::diplomat::Ok<std::monostate>()) : nucleation::diplomat::result<std::monostate, nucleation::NucleationError>(nucleation::diplomat::Err<nucleation::NucleationError>(nucleation::NucleationError::FromFFI(result.err)));
+}
+
+inline std::string nucleation::TickSimulation::refusal_detail() const {
+    std::string output;
+    nucleation::diplomat::capi::DiplomatWrite write = nucleation::diplomat::WriteFromString(output);
+    nucleation::capi::TickSimulation_refusal_detail(this->AsFFI(),
+        &write);
+    return output;
+}
+template<typename W>
+inline void nucleation::TickSimulation::refusal_detail_write(W& writeable) const {
+    nucleation::diplomat::capi::DiplomatWrite write = nucleation::diplomat::WriteTrait<W>::Construct(writeable);
+    nucleation::capi::TickSimulation_refusal_detail(this->AsFFI(),
+        &write);
+}
+
 inline bool nucleation::TickSimulation::run_until_quiescent(uint32_t budget) {
     auto result = nucleation::capi::TickSimulation_run_until_quiescent(this->AsFFI(),
         budget);
@@ -297,6 +328,48 @@ inline void nucleation::TickSimulation::get_block_write(int32_t x, int32_t y, in
         y,
         z,
         &write);
+}
+
+inline nucleation::diplomat::result<bool, nucleation::NucleationError> nucleation::TickSimulation::has_block_collision(int32_t x1, int32_t y1, int32_t z1, int32_t x2, int32_t y2, int32_t z2) const {
+    auto result = nucleation::capi::TickSimulation_has_block_collision(this->AsFFI(),
+        x1,
+        y1,
+        z1,
+        x2,
+        y2,
+        z2);
+    return result.is_ok ? nucleation::diplomat::result<bool, nucleation::NucleationError>(nucleation::diplomat::Ok<bool>(result.ok)) : nucleation::diplomat::result<bool, nucleation::NucleationError>(nucleation::diplomat::Err<nucleation::NucleationError>(nucleation::NucleationError::FromFFI(result.err)));
+}
+
+inline nucleation::diplomat::result<std::string, nucleation::NucleationError> nucleation::TickSimulation::measure_aperture_json(int32_t x1, int32_t y1, int32_t z1, int32_t x2, int32_t y2, int32_t z2, uint32_t ticks, uint32_t required_ticks) {
+    std::string output;
+    nucleation::diplomat::capi::DiplomatWrite write = nucleation::diplomat::WriteFromString(output);
+    auto result = nucleation::capi::TickSimulation_measure_aperture_json(this->AsFFI(),
+        x1,
+        y1,
+        z1,
+        x2,
+        y2,
+        z2,
+        ticks,
+        required_ticks,
+        &write);
+    return result.is_ok ? nucleation::diplomat::result<std::string, nucleation::NucleationError>(nucleation::diplomat::Ok<std::string>(std::move(output))) : nucleation::diplomat::result<std::string, nucleation::NucleationError>(nucleation::diplomat::Err<nucleation::NucleationError>(nucleation::NucleationError::FromFFI(result.err)));
+}
+template<typename W>
+inline nucleation::diplomat::result<std::monostate, nucleation::NucleationError> nucleation::TickSimulation::measure_aperture_json_write(int32_t x1, int32_t y1, int32_t z1, int32_t x2, int32_t y2, int32_t z2, uint32_t ticks, uint32_t required_ticks, W& writeable) {
+    nucleation::diplomat::capi::DiplomatWrite write = nucleation::diplomat::WriteTrait<W>::Construct(writeable);
+    auto result = nucleation::capi::TickSimulation_measure_aperture_json(this->AsFFI(),
+        x1,
+        y1,
+        z1,
+        x2,
+        y2,
+        z2,
+        ticks,
+        required_ticks,
+        &write);
+    return result.is_ok ? nucleation::diplomat::result<std::monostate, nucleation::NucleationError>(nucleation::diplomat::Ok<std::monostate>()) : nucleation::diplomat::result<std::monostate, nucleation::NucleationError>(nucleation::diplomat::Err<nucleation::NucleationError>(nucleation::NucleationError::FromFFI(result.err)));
 }
 
 inline nucleation::diplomat::result<std::string, nucleation::NucleationError> nucleation::TickSimulation::read_probes(std::string_view positions_json) const {

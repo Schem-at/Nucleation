@@ -34,9 +34,17 @@ export class VoxelPipeline {
 
     toSchematic(name: string): Schematic;
 
+    toSchematicWithLimit(name: string, maxSampleVolume: bigint): Schematic;
+
     toSchematicBounded(name: string, minX: number, minY: number, minZ: number, maxX: number, maxY: number, maxZ: number): Schematic;
+
+    toSchematicBoundedWithLimit(name: string, minX: number, minY: number, minZ: number, maxX: number, maxY: number, maxZ: number, maxSampleVolume: bigint): Schematic;
 
     applyToSchematic(schematic: Schematic): void;
 
+    applyToSchematicWithLimit(schematic: Schematic, maxSampleVolume: bigint): void;
+
     applyToSchematicBounded(schematic: Schematic, minX: number, minY: number, minZ: number, maxX: number, maxY: number, maxZ: number): void;
+
+    applyToSchematicBoundedWithLimit(schematic: Schematic, minX: number, minY: number, minZ: number, maxX: number, maxY: number, maxZ: number, maxSampleVolume: bigint): void;
 }

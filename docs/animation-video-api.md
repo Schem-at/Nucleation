@@ -15,12 +15,80 @@ rendering.
 
 - A native Nucleation build with the `rendering` bridge enabled. Published Python
   wheels use the repository's `bridge-full` feature set.
-- A Minecraft resource-pack ZIP.
+- A resource-pack ZIP for pack-based effects. Tick movies also work with the built-in procedural materials.
 - FFmpeg on `PATH` for video output. You can also provide an explicit executable
   with `VideoConfig.set_ffmpeg_path(...)`.
 
 Video encoding is native-only. WebAssembly callers can render individual frames
 and use a browser-side encoder instead.
+
+## Tick movies
+
+Run the same simulation and renderer as the CLI on a headless worker with
+a graphics adapter supported by wgpu. This Python example uses the file
+created by the [piston scene](cli-scenes-and-video.md#place-a-piston-and-lever-then-film-them).
+The example uses original procedural textures. To use your own resource
+pack, replace `b""` with `Path("pack.zip").read_bytes()`. For a view of the
+sticky face through the moving block, use `minecraft:glass` in place of
+`minecraft:gold_block` when creating the scene.
+
+```python
+from pathlib import Path
+import json
+from nucleation import Renderer, RenderConfig, Schematic
+
+source = Schematic.from_litematic(Path("piston.litematic").read_bytes())
+view = RenderConfig.create(640, 384)
+view.set_orthographic(True)
+plan = {
+    "ticks": 36, "warmup": 0, "seed": 0, "settle": "in-world",
+    "actions": [{"tick": 5, "pos": [0, 1, 1]}, {"tick": 24, "pos": [0, 1, 1]}],
+    "aperture": [[2, 1, 0], [2, 1, 0]], "clear_ticks": 2,
+}
+playback = {
+    "fps": 20, "speed": 0.8, "tick_ms": 50, "overlay": True,
+    "hold_start_ms": 250, "hold_end_ms": 500,
+    "camera": [{"tick": 0, "values": [25, 25, 1, 0, 0, 0]},
+               {"tick": 36, "values": [65, 32, 1.05, 0, 0, 0]}],
+}
+report = json.loads(Renderer.render_ticks_to_file(
+    source, b"", view, json.dumps(plan), json.dumps(playback), "piston.gif"
+))
+assert report["frames"] == 60
+# The linked scene uses data version 4671. The same scene at 3700 clears at 26.
+assert report["aperture"]["stable_clear_tick"] == 25
+```
+
+The native C, C++, Kotlin, PHP and Python bindings accept a schematic,
+optional pack bytes (empty selects procedural art), render config, plan JSON,
+playback JSON and server-side destination. The result is a JSON report.
+Use a worker-controlled output path and set upload and execution budgets.
+This file encoder is native-only. JS/WASM callers can send a plan to a worker
+and use `TickSimulation` locally for clearance measurements.
+
+An action without `state` interacts with its block. Provide a full block
+descriptor to place a block or `minecraft:air` to break it. Positions use the
+input file coordinates. The optional `origin` array specifies the world
+location of the file minimum. A camera key contains yaw, pitch, zoom and
+three pan offsets. Omit the keys for a fixed camera. For a poster use
+`{"poster_tick": 5.5}` with a PNG destination. GIF and PNG work without
+FFmpeg. Use MP4 for H.264, WebM for VP9 or MOV for ProRes 4444.
+
+Rust consumers using the Git source with `rendering` and `mc-tick` can retain
+a capture for several exports. The types below live under
+`nucleation::rendering::ticks`. Both settings structs support
+`serde_json::from_str` and `Default`.
+
+```rust
+let movie = TickMovie::capture(&schematic, &pack, &plan)?;
+let report = movie.render_to_file(&view, &playback, Path::new("demo.mp4"), None)?;
+let still = Playback { poster_tick: Some(5.5), ..playback };
+movie.render_to_file(&view, &still, Path::new("stroke.png"), None)?;
+```
+
+The final argument accepts an optional FFmpeg executable path. A new export
+reuses the recorded simulation, tracks and meshes. See the [CLI limits](cli-scenes-and-video.md#implementation-and-limits)
+when planning long captures.
 
 ## Complete Python example
 

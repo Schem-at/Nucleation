@@ -59,16 +59,34 @@ public:
   inline static diplomat::result<std::unique_ptr<Field>, NucleationError> from_schematic(const Schematic& schematic, uint32_t pad);
 
   /**
+   * Convert any existing Minecraft schematic into a smooth, composable
+   * 3D signed distance field with an explicit sampling volume limit.
+   */
+  inline static diplomat::result<std::unique_ptr<Field>, NucleationError> from_schematic_with_limit(const Schematic& schematic, uint32_t pad, uint64_t max_sample_volume);
+
+  /**
    * Convert binary glTF (`.glb`) bytes into a composable 3D signed
    * distance field fitted to `max_dim` blocks along its longest axis.
    */
   inline static diplomat::result<std::unique_ptr<Field>, NucleationError> from_glb_bytes(diplomat::span<const uint8_t> bytes, uint32_t max_dim, uint32_t pad);
 
   /**
+   * Convert binary glTF (`.glb`) bytes into a composable 3D signed
+   * distance field with an explicit sampling volume limit.
+   */
+  inline static diplomat::result<std::unique_ptr<Field>, NucleationError> from_glb_bytes_with_limit(diplomat::span<const uint8_t> bytes, uint32_t max_dim, uint32_t pad, uint64_t max_sample_volume);
+
+  /**
    * Convert a Wavefront `.obj` string into a composable 3D signed
    * distance field fitted to `max_dim` blocks along its longest axis.
    */
   inline static diplomat::result<std::unique_ptr<Field>, NucleationError> from_obj_str(std::string_view obj_text, uint32_t max_dim, uint32_t pad);
+
+  /**
+   * Convert a Wavefront `.obj` string into a composable 3D signed
+   * distance field with an explicit sampling volume limit.
+   */
+  inline static diplomat::result<std::unique_ptr<Field>, NucleationError> from_obj_str_with_limit(std::string_view obj_text, uint32_t max_dim, uint32_t pad, uint64_t max_sample_volume);
 
   inline static diplomat::result<std::unique_ptr<Field>, NucleationError> sphere(float radius);
 
@@ -263,7 +281,11 @@ public:
 
   inline diplomat::result<std::unique_ptr<Shape>, NucleationError> to_shape() const;
 
+  inline diplomat::result<std::unique_ptr<Shape>, NucleationError> to_shape_with_limit(uint64_t max_sample_volume) const;
+
   inline diplomat::result<std::unique_ptr<Shape>, NucleationError> to_shape_bounded(int32_t min_x, int32_t min_y, int32_t min_z, int32_t max_x, int32_t max_y, int32_t max_z) const;
+
+  inline diplomat::result<std::unique_ptr<Shape>, NucleationError> to_shape_bounded_with_limit(int32_t min_x, int32_t min_y, int32_t min_z, int32_t max_x, int32_t max_y, int32_t max_z, uint64_t max_sample_volume) const;
 
   inline static diplomat::result<std::unique_ptr<Field>, NucleationError> from_json(std::string_view json);
 

@@ -20,6 +20,7 @@ void add_Renderer_binding(nb::module_ mod) {
         .def_static("render_pixels_b64_with_pack", &nucleation::Renderer::render_pixels_b64_with_pack, "schematic"_a, "pack"_a, "config"_a)
         .def_static("render_png_b64", &nucleation::Renderer::render_png_b64, "schematic"_a, "pack_zip"_a, "config"_a)
         .def_static("render_png_b64_with_pack", &nucleation::Renderer::render_png_b64_with_pack, "schematic"_a, "pack"_a, "config"_a)
+        .def_static("render_ticks_to_file", &nucleation::Renderer::render_ticks_to_file, "schematic"_a, "pack_zip"_a, "config"_a, "plan_json"_a, "playback_json"_a, "path"_a)
         .def_static("render_to_file", &nucleation::Renderer::render_to_file, "schematic"_a, "pack_zip"_a, "config"_a, "path"_a)
         .def_static("render_to_file_with_pack", &nucleation::Renderer::render_to_file_with_pack, "schematic"_a, "pack"_a, "config"_a, "path"_a);
 }

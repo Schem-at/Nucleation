@@ -5,7 +5,8 @@ mod hints;
 mod preview;
 use super::scene::{load, position, value};
 use hints::Hints;
-use mc_test::mc_tick::{Pos, Simulation, StateId, Structure};
+use mc_test::mc_tick::{Pos, Simulation, StateId};
+use nucleation::tick::{from_schematic, ApertureWatch, Bounds, TickSettleMode};
 use preview::{Diagram, Recording};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -31,7 +32,7 @@ const HELP: &str = "nucleation door-stats FILE [--list-inputs | --input X,Y,Z] [
   --frequency      find fastest repeated cycle, testing equal and unequal dwell times
   --cycles N       consecutive cycles required per schedule (default 8, minimum 2)
   --max-dwell N    largest wait after either input to search (default 80 game ticks)
-  --origin X,Y,Z   world hash origin (defaults to schematic minimum)
+  --origin X,Y,Z   world origin (defaults to saved world position, then schematic minimum)
   --timeline FILE  save per-tick JSON Lines, including ordered block writes and piston events";
 type Point = [i32; 3];
 type Layout = BTreeMap<Pos, StateId>;
@@ -69,6 +70,9 @@ fn difference(a: &Layout, b: &Layout) -> usize {
 fn step(sim: &mut Simulation) -> Result<(), String> {
     let before = sim.tick_count();
     let reason = sim.step();
+    if let Some(detail) = sim.refusal() {
+        return Err(format!("simulation stopped at tick {before}: {detail}"));
+    }
     if sim.tick_count() != before + 1 {
         return Err(format!("simulation stopped at tick {before}: {reason:?}"));
     }
@@ -203,6 +207,9 @@ impl Observation<'_> {
         let initial = initial_reading.occupied;
         let initial_endpoint = initial_reading.endpoint(self.cells.len());
         let mut clock = cycle::Clock::default();
+        let mut watch = self.cells.first().zip(self.cells.last())
+            .map(|(&a, &b)| ApertureWatch::new(sim, Bounds::new(a, b), 2))
+            .transpose()?;
         let mut last_states: Vec<_> = self.cells.iter().map(|&p| sim.world().get(p)).collect();
         let mut states_since = 0;
         let mut last_occupancy = initial;
@@ -226,6 +233,9 @@ impl Observation<'_> {
                 last_busy = elapsed;
             }
             step(sim)?;
+            if let Some(w) = &mut watch {
+                w.observe(sim)?;
+            }
             let view = sim.timeline_view().ok_or("timeline unavailable")?;
             let delta = &view.changes[writes..];
             let events = &view.pistons[strokes..];
@@ -284,7 +294,7 @@ impl Observation<'_> {
             writes = view.changes.len();
             strokes = view.pistons.len();
         }
-        let aperture=(!self.cells.is_empty()).then(|| json!({"cells":self.cells.len(),"occupied_before":initial,"occupied_after":last_occupancy,
+        let aperture=(!self.cells.is_empty()).then(|| json!({"collision":watch.map(|w|w.reading()),"cells":self.cells.len(),"occupied_before":initial,"occupied_after":last_occupancy,
         "endpoint":if last_occupancy==0{"clear"}else if last_occupancy==self.cells.len(){"filled"}else{"partial"},
         "timing":initial_endpoint.map(|start|clock.report(start.opposite())),"endpoint_states_since_elapsed_tick":states_since,"endpoint_occupancy_since_elapsed_tick":occupancy_since}));
         Ok(
@@ -434,21 +444,9 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let source = load(&file)?;
     let bounds = source.get_bounding_box();
     let offset: Point = bounds.min.into();
-    let origin = origin.unwrap_or(offset);
-    let structure = Structure::parse(&nucleation::formats::gametest::to_gametest_snbt(&source))
+    let origin = origin.unwrap_or_else(|| source.simulation_origin().map(Point::from).unwrap_or(offset));
+    let mut sim = from_schematic(&source, TickSettleMode::InWorld, pos(origin), &[])
         .map_err(|e| e.to_string())?;
-    let mut sim = mc_test::try_build_sim(
-        &structure,
-        pos(origin),
-        mc_test::SettleMode::InWorld,
-        &[],
-        &[],
-        source
-            .metadata
-            .source_data_version
-            .or(source.metadata.mc_version),
-        "door stats",
-    )?;
     sim.set_rng_seed(0);
     sim.discard_recording();
     for _ in 0..warmup {

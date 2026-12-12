@@ -25,8 +25,8 @@ use crate::formats::anvil::{floor_div, parse_entity_mca, ChunkData, RegionReader
 use crate::formats::anvil::{write_entity_mca, EntityChunkData, McaFile};
 use crate::formats::error::Result;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::formats::world::{generate_level_dat, WorldExportOptions};
-use crate::formats::world::{load_chunk_into_schematic, parse_region_filename};
+use crate::formats::world::{generate_level_dat, parse_region_filename, WorldExportOptions};
+use crate::formats::world::{load_chunk_into_schematic, WorldZipIndex};
 use crate::universal_schematic::UniversalSchematic;
 use crate::BlockState;
 
@@ -95,7 +95,7 @@ impl Seek for ArcCursor {
 enum SourceKind {
     #[cfg(not(target_arch = "wasm32"))]
     Directory(PathBuf),
-    Zip(Arc<Vec<u8>>),
+    Zip(Arc<Vec<u8>>, Arc<WorldZipIndex>),
     Mca(Arc<Vec<u8>>),
 }
 
@@ -138,23 +138,13 @@ impl WorldSource {
     }
 
     pub fn from_zip_bytes(data: Vec<u8>) -> Result<Self> {
-        // validate it opens as a zip containing region/*.mca
-        let mut found = false;
         let mut archive = zip::ZipArchive::new(Cursor::new(&data))?;
-        for i in 0..archive.len() {
-            if let Ok(f) = archive.by_index_raw(i) {
-                let name = f.name().to_lowercase();
-                if name.contains("region/") && name.ends_with(".mca") {
-                    found = true;
-                    break;
-                }
-            }
-        }
-        if !found {
+        let index = WorldZipIndex::read(&mut archive)?;
+        if index.blocks.is_empty() {
             return Err("zip contains no region/*.mca entries".into());
         }
         Ok(Self {
-            kind: SourceKind::Zip(Arc::new(data)),
+            kind: SourceKind::Zip(Arc::new(data), Arc::new(index)),
         })
     }
 
@@ -185,21 +175,7 @@ impl WorldSource {
                 }
                 out
             }
-            SourceKind::Zip(data) => {
-                let mut out = Vec::new();
-                let mut archive = zip::ZipArchive::new(Cursor::new(data.as_slice()))?;
-                for i in 0..archive.len() {
-                    if let Ok(f) = archive.by_index_raw(i) {
-                        let lower = f.name().to_lowercase();
-                        if lower.contains("region/") && lower.ends_with(".mca") {
-                            if let Some(pos) = parse_region_filename(f.name()) {
-                                out.push(pos);
-                            }
-                        }
-                    }
-                }
-                out
-            }
+            SourceKind::Zip(_, index) => index.blocks.iter().map(|&(_, x, z)| (x, z)).collect(),
             SourceKind::Mca(data) => {
                 let reader = RegionReader::new_auto(ArcCursor {
                     data: data.clone(),
@@ -252,38 +228,6 @@ fn chunk_in_bounds(cx: i32, cz: i32, bounds: &Option<Bounds>) -> bool {
     }
 }
 
-/// Read a zip entry (under `subdir/`, basename `r.{rx}.{rz}.mca`) fully into memory.
-fn read_zip_region_entry(
-    data: &Arc<Vec<u8>>,
-    subdir: &str,
-    rx: i32,
-    rz: i32,
-) -> Result<Option<Vec<u8>>> {
-    let wanted = format!("r.{}.{}.mca", rx, rz);
-    let needle = format!("{}/", subdir);
-    let slash_wanted = format!("/{}", wanted);
-    let mut archive = zip::ZipArchive::new(Cursor::new(data.as_slice()))?;
-    let mut entry_idx = None;
-    for i in 0..archive.len() {
-        if let Ok(f) = archive.by_index_raw(i) {
-            let lower = f.name().to_lowercase();
-            if lower.contains(&needle) && (lower.ends_with(&slash_wanted) || lower == wanted) {
-                entry_idx = Some(i);
-                break;
-            }
-        }
-    }
-    match entry_idx {
-        Some(i) => {
-            let mut file = archive.by_index(i)?;
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)?;
-            Ok(Some(bytes))
-        }
-        None => Ok(None),
-    }
-}
-
 impl ChunkIter {
     fn open_region(&self, rx: i32, rz: i32) -> Result<CurrentRegion> {
         let (reader, entity_chunks): (RegionReader<Box<dyn ReadSeek>>, Vec<_>) = match &self.kind {
@@ -301,15 +245,25 @@ impl ChunkIter {
                 };
                 (reader, entity_chunks)
             }
-            SourceKind::Zip(data) => {
-                let region_bytes = read_zip_region_entry(data, "region", rx, rz)?
+            SourceKind::Zip(data, index) => {
+                let mut archive = zip::ZipArchive::new(Cursor::new(data.as_slice()))?;
+                let mut read_region = |regions: &[(usize, i32, i32)]| -> Result<Option<Vec<u8>>> {
+                    let Some(&(i, _, _)) = regions.iter().find(|&&(_, x, z)| (x, z) == (rx, rz))
+                    else {
+                        return Ok(None);
+                    };
+                    let mut bytes = Vec::new();
+                    archive.by_index(i)?.read_to_end(&mut bytes)?;
+                    Ok(Some(bytes))
+                };
+                let region_bytes = read_region(&index.blocks)?
                     .ok_or_else(|| format!("region r.{}.{}.mca not found in zip", rx, rz))?;
                 let reader = RegionReader::new(
                     Box::new(Cursor::new(region_bytes)) as Box<dyn ReadSeek>,
                     rx,
                     rz,
                 )?;
-                let entity_chunks = match read_zip_region_entry(data, "entities", rx, rz)? {
+                let entity_chunks = match read_region(&index.entities)? {
                     Some(bytes) => parse_entity_mca(&bytes, rx, rz).unwrap_or_default(),
                     None => Vec::new(),
                 };
@@ -450,7 +404,12 @@ impl WorldChunkView {
     pub fn blocks(&self) -> impl Iterator<Item = (i32, i32, i32, &BlockState)> + '_ {
         let cx16 = self.data.x * 16;
         let cz16 = self.data.z * 16;
-        self.data.sections.iter().flat_map(move |section| {
+        // Void redstone worlds can have millions of cells of uniform
+        // air for every lever. Skip entire empty sections during a scan.
+        let sections = self.data.sections.iter().filter(|section| {
+            !matches!(section.palette.as_slice(), [state] if state.name == "minecraft:air")
+        });
+        sections.flat_map(move |section| {
             let base_y = (section.y as i32) * 16;
             section
                 .block_states

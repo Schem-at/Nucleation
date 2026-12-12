@@ -222,6 +222,7 @@ fn a_cart_rests_on_a_seated_passenger() {
     sim.spawn_authored_rider(
         vehicle,
         &mc_tick::structure::SpawnedEntity::Body(mc_tick::structure::SpawnedBody {
+            egg_lay_time: None,
             kind: "minecraft:blaze".to_string(),
             pos: [0.0; 3],
             motion: [0.0, -0.0784, 0.0],

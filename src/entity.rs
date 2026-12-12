@@ -148,11 +148,51 @@ impl Entity {
         }
     }
 
+    /// Translate a complete vehicle tree. Only entity positions move, never
+    /// motion vectors, seat offsets, or unrelated Pos tags in inventories.
+    pub(crate) fn translate(&mut self, delta: [f64; 3]) {
+        fn passengers(tag: &mut NbtValue, delta: [f64; 3]) {
+            let NbtValue::List(riders) = tag else { return };
+            for rider in riders {
+                let NbtValue::Compound(fields) = rider else {
+                    continue;
+                };
+                if let Some(NbtValue::List(pos)) = fields.get_mut("Pos") {
+                    for (coordinate, d) in pos.iter_mut().zip(delta) {
+                        if let NbtValue::Double(x) = coordinate {
+                            *x += d;
+                        }
+                    }
+                }
+                if let Some(nested) = fields.get_mut("Passengers") {
+                    passengers(nested, delta);
+                }
+            }
+        }
+
+        self.position.0 += delta[0];
+        self.position.1 += delta[1];
+        self.position.2 += delta[2];
+        if let Some(riders) = self.nbt.get_mut("Passengers") {
+            passengers(riders, delta);
+        }
+    }
+
+    /// Chunk-format NBT in coordinates relative to the exported region.
+    pub(crate) fn relative_nbt(&self, min: (i32, i32, i32)) -> NbtTag {
+        if min == (0, 0, 0) {
+            return self.to_nbt();
+        }
+        let mut relative = self.clone();
+        relative.translate([-f64::from(min.0), -f64::from(min.1), -f64::from(min.2)]);
+        relative.to_nbt()
+    }
+
     pub fn to_nbt(&self) -> NbtTag {
         let mut compound = NbtCompound::new();
 
         // Always store the full minecraft:id format
-        let full_id = if self.id.starts_with("minecraft:") {
+        let full_id = if self.id.contains(':') {
             self.id.clone()
         } else {
             format!("minecraft:{}", self.id)
@@ -187,7 +227,7 @@ impl Entity {
         };
 
         // Don't strip the minecraft: prefix anymore
-        let id = if id.starts_with("minecraft:") {
+        let id = if id.contains(':') {
             id
         } else {
             format!("minecraft:{}", id)

@@ -425,10 +425,10 @@ fn run_conformance_full(
     // with the server ids the golden recorded, because vanilla's rest-flush
     // cadence is `(tickCount + id) % 4`: the wrong id lifts a settled item on
     // a different tick than the capture shows.
-    let raw_ids = golden_entity_ids(&golden(golden_file));
-    for (index, spawned) in structure.entities.iter().enumerate() {
-        let raw_id = raw_ids.get(index).copied();
-        match spawned {
+    let mut raw_ids = golden_entity_ids(&golden(golden_file)).into_iter();
+    for spawned in &structure.entities {
+        let raw_id = raw_ids.next();
+        let vehicle = match spawned {
             mc_tick::structure::SpawnedEntity::Item(item) => match raw_id {
                 Some(id) => sim.spawn_item_with_id(
                     id,
@@ -449,24 +449,22 @@ fn run_conformance_full(
             // `spawn_authored_body` claims to model — it refuses one with real
             // velocity rather than flying or walking it wrongly. No id is passed
             // because a frozen body has no rest-flush cadence to line up.
-            mc_tick::structure::SpawnedEntity::Body(body) => {
-                let vehicle = sim
-                    .spawn_authored_body(body)
-                    .unwrap_or_else(|why| panic!("{label}: {why}"));
-                for rider in &body.passengers {
-                    sim.spawn_authored_rider(vehicle, rider)
-                        .unwrap_or_else(|why| panic!("{label}: {why}"));
-                }
-                vehicle
-            }
-            // A golden that contains one of these would otherwise be compared
-            // against a run with the entity missing, which is worse than no
-            // comparison; swap for a spawn call when the behaviour lands.
-            other => panic!(
-                "no spawn path yet for {} — add one when its behaviour exists",
-                other.kind()
-            ),
+            mc_tick::structure::SpawnedEntity::Body(body) => sim
+                .spawn_authored_body(body)
+                .unwrap_or_else(|why| panic!("{label}: {why}")),
         };
+        let passengers = match spawned {
+            mc_tick::structure::SpawnedEntity::Minecart(cart) => &cart.passengers,
+            mc_tick::structure::SpawnedEntity::Body(body) => &body.passengers,
+            _ => continue,
+        };
+        for rider in passengers {
+            // A rider occupies the next id after its vehicle even though it
+            // has no top-level entry in the structure.
+            raw_ids.next();
+            sim.spawn_authored_rider(vehicle, rider)
+                .unwrap_or_else(|why| panic!("{label}: {why}"));
+        }
     }
 
     // Ticking block entities register in structure order — vanilla's

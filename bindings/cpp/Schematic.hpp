@@ -86,6 +86,14 @@ namespace capi {
     typedef struct Schematic_to_schematic_bytes_result {union {diplomat::capi::SchematicBytes* ok; diplomat::capi::NucleationError err;}; bool is_ok;} Schematic_to_schematic_bytes_result;
     Schematic_to_schematic_bytes_result Schematic_to_schematic_bytes(const diplomat::capi::Schematic* self);
 
+    void Schematic_simulation_origin_json(const diplomat::capi::Schematic* self, diplomat::capi::DiplomatWrite* write);
+
+    typedef struct Schematic_from_structure_nbt_result {union {diplomat::capi::Schematic* ok; diplomat::capi::NucleationError err;}; bool is_ok;} Schematic_from_structure_nbt_result;
+    Schematic_from_structure_nbt_result Schematic_from_structure_nbt(diplomat::capi::DiplomatU8View data);
+
+    typedef struct Schematic_to_structure_nbt_bytes_result {union {diplomat::capi::SchematicBytes* ok; diplomat::capi::NucleationError err;}; bool is_ok;} Schematic_to_structure_nbt_bytes_result;
+    Schematic_to_structure_nbt_bytes_result Schematic_to_structure_nbt_bytes(const diplomat::capi::Schematic* self);
+
     typedef struct Schematic_from_snapshot_result {union {diplomat::capi::Schematic* ok; diplomat::capi::NucleationError err;}; bool is_ok;} Schematic_from_snapshot_result;
     Schematic_from_snapshot_result Schematic_from_snapshot(diplomat::capi::DiplomatU8View data);
 
@@ -684,6 +692,30 @@ inline diplomat::result<std::monostate, NucleationError> Schematic::to_schematic
 
 inline diplomat::result<std::unique_ptr<SchematicBytes>, NucleationError> Schematic::to_schematic_bytes() const {
     auto result = diplomat::capi::Schematic_to_schematic_bytes(this->AsFFI());
+    return result.is_ok ? diplomat::result<std::unique_ptr<SchematicBytes>, NucleationError>(diplomat::Ok<std::unique_ptr<SchematicBytes>>(std::unique_ptr<SchematicBytes>(SchematicBytes::FromFFI(result.ok)))) : diplomat::result<std::unique_ptr<SchematicBytes>, NucleationError>(diplomat::Err<NucleationError>(NucleationError::FromFFI(result.err)));
+}
+
+inline std::string Schematic::simulation_origin_json() const {
+    std::string output;
+    diplomat::capi::DiplomatWrite write = diplomat::WriteFromString(output);
+    diplomat::capi::Schematic_simulation_origin_json(this->AsFFI(),
+        &write);
+    return output;
+}
+template<typename W>
+inline void Schematic::simulation_origin_json_write(W& writeable) const {
+    diplomat::capi::DiplomatWrite write = diplomat::WriteTrait<W>::Construct(writeable);
+    diplomat::capi::Schematic_simulation_origin_json(this->AsFFI(),
+        &write);
+}
+
+inline diplomat::result<std::unique_ptr<Schematic>, NucleationError> Schematic::from_structure_nbt(diplomat::span<const uint8_t> data) {
+    auto result = diplomat::capi::Schematic_from_structure_nbt({data.data(), data.size()});
+    return result.is_ok ? diplomat::result<std::unique_ptr<Schematic>, NucleationError>(diplomat::Ok<std::unique_ptr<Schematic>>(std::unique_ptr<Schematic>(Schematic::FromFFI(result.ok)))) : diplomat::result<std::unique_ptr<Schematic>, NucleationError>(diplomat::Err<NucleationError>(NucleationError::FromFFI(result.err)));
+}
+
+inline diplomat::result<std::unique_ptr<SchematicBytes>, NucleationError> Schematic::to_structure_nbt_bytes() const {
+    auto result = diplomat::capi::Schematic_to_structure_nbt_bytes(this->AsFFI());
     return result.is_ok ? diplomat::result<std::unique_ptr<SchematicBytes>, NucleationError>(diplomat::Ok<std::unique_ptr<SchematicBytes>>(std::unique_ptr<SchematicBytes>(SchematicBytes::FromFFI(result.ok)))) : diplomat::result<std::unique_ptr<SchematicBytes>, NucleationError>(diplomat::Err<NucleationError>(NucleationError::FromFFI(result.err)));
 }
 

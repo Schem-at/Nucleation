@@ -38,11 +38,20 @@ Field* Field_coord_z(void);
 typedef struct Field_from_schematic_result {union {Field* ok; NucleationError err;}; bool is_ok;} Field_from_schematic_result;
 Field_from_schematic_result Field_from_schematic(const Schematic* schematic, uint32_t pad);
 
+typedef struct Field_from_schematic_with_limit_result {union {Field* ok; NucleationError err;}; bool is_ok;} Field_from_schematic_with_limit_result;
+Field_from_schematic_with_limit_result Field_from_schematic_with_limit(const Schematic* schematic, uint32_t pad, uint64_t max_sample_volume);
+
 typedef struct Field_from_glb_bytes_result {union {Field* ok; NucleationError err;}; bool is_ok;} Field_from_glb_bytes_result;
 Field_from_glb_bytes_result Field_from_glb_bytes(DiplomatU8View bytes, uint32_t max_dim, uint32_t pad);
 
+typedef struct Field_from_glb_bytes_with_limit_result {union {Field* ok; NucleationError err;}; bool is_ok;} Field_from_glb_bytes_with_limit_result;
+Field_from_glb_bytes_with_limit_result Field_from_glb_bytes_with_limit(DiplomatU8View bytes, uint32_t max_dim, uint32_t pad, uint64_t max_sample_volume);
+
 typedef struct Field_from_obj_str_result {union {Field* ok; NucleationError err;}; bool is_ok;} Field_from_obj_str_result;
 Field_from_obj_str_result Field_from_obj_str(DiplomatStringView obj_text, uint32_t max_dim, uint32_t pad);
+
+typedef struct Field_from_obj_str_with_limit_result {union {Field* ok; NucleationError err;}; bool is_ok;} Field_from_obj_str_with_limit_result;
+Field_from_obj_str_with_limit_result Field_from_obj_str_with_limit(DiplomatStringView obj_text, uint32_t max_dim, uint32_t pad, uint64_t max_sample_volume);
 
 typedef struct Field_sphere_result {union {Field* ok; NucleationError err;}; bool is_ok;} Field_sphere_result;
 Field_sphere_result Field_sphere(float radius);
@@ -301,8 +310,14 @@ FieldDistanceKind Field_distance_kind(const Field* self);
 typedef struct Field_to_shape_result {union {Shape* ok; NucleationError err;}; bool is_ok;} Field_to_shape_result;
 Field_to_shape_result Field_to_shape(const Field* self);
 
+typedef struct Field_to_shape_with_limit_result {union {Shape* ok; NucleationError err;}; bool is_ok;} Field_to_shape_with_limit_result;
+Field_to_shape_with_limit_result Field_to_shape_with_limit(const Field* self, uint64_t max_sample_volume);
+
 typedef struct Field_to_shape_bounded_result {union {Shape* ok; NucleationError err;}; bool is_ok;} Field_to_shape_bounded_result;
 Field_to_shape_bounded_result Field_to_shape_bounded(const Field* self, int32_t min_x, int32_t min_y, int32_t min_z, int32_t max_x, int32_t max_y, int32_t max_z);
+
+typedef struct Field_to_shape_bounded_with_limit_result {union {Shape* ok; NucleationError err;}; bool is_ok;} Field_to_shape_bounded_with_limit_result;
+Field_to_shape_bounded_with_limit_result Field_to_shape_bounded_with_limit(const Field* self, int32_t min_x, int32_t min_y, int32_t min_z, int32_t max_x, int32_t max_y, int32_t max_z, uint64_t max_sample_volume);
 
 typedef struct Field_from_json_result {union {Field* ok; NucleationError err;}; bool is_ok;} Field_from_json_result;
 Field_from_json_result Field_from_json(DiplomatStringView json);

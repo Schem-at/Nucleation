@@ -139,6 +139,9 @@ pub fn simulate(build: &Build, settle_budget: u64) -> Result<Sim, String> {
         blocks.push((Pos::new(x - lo.0, y - lo.1, z - lo.2), entry));
     }
     let structure = mc_tick::Structure {
+        experimental_minecarts: false,
+        experimental_redstone: false,
+        creaking_hearts: Vec::new(),
         size,
         data_version: None,
         palette,

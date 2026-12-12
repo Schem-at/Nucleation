@@ -22,6 +22,39 @@ and the implementation disagree, the capture is the reference. Version-gated
 entity loading, displacement laws, and measured hitboxes are documented in the
 [mechanics notes](tick-simulation-mechanics.md).
 
+## Loading a simulation from Rust
+
+Use the Git release for the `mc-tick` feature. The crates.io package omits
+the workspace tick engine. No bridge or rendering features are required.
+
+```toml
+[dependencies]
+nucleation = { git = "https://github.com/Schem-at/Nucleation", tag = "v0.16.0", features = ["mc-tick"] }
+```
+
+```rust
+use nucleation::tick::{from_schematic, LoadError, Pos, Simulation, TickSettleMode};
+use nucleation::UniversalSchematic;
+
+fn load(saved: &UniversalSchematic, world_min: Pos) -> Result<Simulation, LoadError> {
+    let mut sim = from_schematic(saved, TickSettleMode::InWorld, world_min, &[])?;
+    sim.discard_recording(); // Optional when only the current state matters.
+    Ok(sim)
+}
+```
+
+`TickSimulation.from_schematic` calls this same function. The schematic's
+minimum corner becomes local `(0, 0, 0)`. Pass the world coordinates of that
+corner for dust ordering and entity physics. Keep the source data version on
+the schematic so minecart motion and rider placement follow the saved game.
+For a crop rebased to zero, use its original world minimum.
+
+`InWorld` trusts saved states. `Quiet` runs placement callbacks.
+`Placement` also settles neighbors. The last argument accepts a slice of
+extra block descriptors to register for later placement. A failed load
+returns `LoadError` with the reason. Unsupported entities refuse the whole
+build. Simulation changes are recorded by default.
+
 ## Try it live: interactive 3D `mc-tick` + Nucleation mesher lab
 
 This sandbox runs **Nucleation's actual Rust mesher (`MeshResult`)** and
@@ -246,6 +279,99 @@ by name**, rather than running a quietly wrong world. The loading rules and
 what each kind actually does are in the
 [mechanics notes](tick-simulation-mechanics.md#entities).
 
+### Measuring sustained clearance
+
+For an upload, first recover the original minimum with
+`schematic.simulation_origin()` in Rust or `json.loads(schematic.simulation_origin_json())`
+in Python. See [Measuring exported structures](measurement-formats.md) for
+the coordinate rules and for files that lack an origin. Validate the control,
+initial panel and aperture independently. Arbitrary empty space does not count
+as a door.
+
+```rust
+use nucleation::tick::{measure_aperture, Bounds, Pos, Simulation};
+
+fn open(sim: &mut Simulation, lever: Pos, aperture: Bounds) -> Result<Option<u64>, String> {
+    sim.use_block(lever);
+    let measurement = measure_aperture(sim, aperture, 400, 5)?;
+    Ok(measurement.stable_clear_tick)
+}
+```
+
+Pass inclusive **local** block bounds. The observer accounts for moving
+collision shapes extending from adjacent cells and ignores entities. A clear
+aperture must be obstructed once before an opening counts. Tick 1 is the end
+of the first step after the input. The helper advances all 400 ticks. A clear
+interval must last through the end of the observation window and be at least
+five ticks long. A brief gap can set `first_clear_tick` without qualifying.
+Choose a budget long enough to catch a second obstruction and verify a complete
+reset separately. For a scripted schedule use `ApertureWatch::new(&sim, bounds, 5)`,
+call `observe(&sim)` exactly once after each step and inspect `reading()`.
+
+```python
+sim.run_checked(40)  # Warm up before timing the input.
+sim.use_block(*lever)
+reading = json.loads(sim.measure_aperture_json(*corner_a, *corner_b, 400, 5))
+print(reading["stable_clear_tick"])  # None if the observation window ended without clearance.
+```
+
+Loading can succeed before an unsupported interaction becomes active.
+Rust callers can match the re-exported `nucleation::tick::StopReason` and
+inspect `sim.refusal()` for details on `StopReason::Unsupported`. Binding
+callers should use `run_checked` and surface `last_error_detail()`. Legacy
+`step` and `run` keep their signatures. Check `refusal_detail()` before using
+their results. Restore a pre-refusal checkpoint or reload before retrying.
+
+### Locating an open door in a Java world
+
+The `locate_door` example scans occupied overworld cells, follows connected
+blocks from levers and buttons and looks for a square hole bounded on all four
+sides. Supply the frame area (width times height, excluding the control) and
+the side of the opening. For example, the 7×7 door with a 15×24 frame uses
+
+```sh
+cargo run --release --example locate_door -- "$WORLD_ZIP" 360 7
+```
+
+Each output line describes a candidate with inclusive world coordinates in
+`door.min`, `door.max`, `door.aperture` and `door.input`. A flat build surrounded
+by air works best. The helper also accepts a single ZIP inside the archive.
+For import use the bytes of the inner world ZIP. The 8,000,000-cell simulation
+limit still applies to the crop.
+
+For the external 99 4×4 v5 save (Java 1.20.4), the following runs a complete
+cycle with the same initial idle period and input schedule as the headless
+capture. The bounding-box minimum is the world origin and the control
+coordinates passed to `use_block` are local.
+
+```python
+from pathlib import Path
+from nucleation import Schematic, TickSettleMode, TickSimulation
+
+world = Path("../door-corpus/Regular/99 4x4 v5 [1.19+]_")
+schem = Schematic.from_world_zip_bounded(world.read_bytes(), 29, 12, -86, 39, 20, -85)
+sim = TickSimulation.from_schematic(schem, TickSettleMode.InWorld, 29, 12, -86, "")
+sim.run(40)
+sim.use_block(1, 8, 0)  # world lever at (30, 20, -86)
+sim.run(46)             # all 16 doorway cells contain stationary quartz
+sim.run(154)
+sim.use_block(1, 8, 0)
+sim.run(100)
+assert sim.has_block_collision(3, 2, 1, 6, 5, 1)  # piston still intrudes
+sim.step()
+assert not sim.has_block_collision(3, 2, 1, 6, 5, 1)
+sim.run(99)
+```
+
+The first all-air frame is one tick early on this door.
+`has_block_collision` checks the inclusive box between two local block
+positions against the simulation's physics tables, including neighbouring
+piston motion. It excludes entity collisions. Both corners must be inside
+the simulation. The [capture instructions](https://github.com/Schem-at/Nucleation/blob/master/tools/gametest/README.md#saved-door-captures)
+explain how to compare every frame. A successful crop only proves that the
+world can be read. Inspect `TickSimulation.last_error_detail()` when a
+mechanic or an entity prevents simulation.
+
 ## Driving the clock
 
 ```python
@@ -284,6 +410,7 @@ sim.get_block(x, y, z)     # "minecraft:sticky_piston[extended=true,facing=east]
 |---|---|
 | `world_snapshot_json()` | every non-air block: `{"pos": [x,y,z], "state": …}` |
 | `changes_json()` | every block change so far: tick, position, from, to |
+| `changes_json_from(start)` | block changes from zero-based index `start` onwards |
 | `changes_count()` | how many, without materialising them |
 | `events_summary_json()` | per tick: block changes, piston events, redstone events |
 | `item_entities_json()` | item entities, minecarts, frozen bodies: riders included |
@@ -291,6 +418,26 @@ sim.get_block(x, y, z)     # "minecraft:sticky_piston[extended=true,facing=east]
 
 Snapshots omit air: absence means air, so diff two snapshots over the union
 of their keys.
+
+For live playback, read each change once. Repeatedly decoding the entire
+history makes each frame more expensive as the log grows. Keep a cursor in
+units of changes, since a single tick can produce many entries.
+
+```python
+cursor = 0
+for _ in range(40):
+    sim.step()
+    changes = json.loads(sim.changes_json_from(cursor))
+    cursor += len(changes)
+    # Apply these changes to the displayed world in order.
+```
+
+Reset the cursor when you clear the log or start a new timeline. Restoring
+a checkpoint rewinds the simulation but keeps the ordinary change log.
+If you only need the final state, call `sim.run(40)` and query it once.
+For a local comparison, run `node tools/benchmark_tick_changes.mjs path/to/nucleation.wasm`
+with a build that includes `bridge,mc-tick`. It checks that both read methods
+return the same ordered changes on the 6×6 door.
 
 For search loops that cannot afford JSON there are scalar queries
 (`non_air_count()`, `non_air_center_x()`, `non_air_min_x()`,

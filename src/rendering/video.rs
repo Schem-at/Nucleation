@@ -146,7 +146,7 @@ impl VideoConfig {
     }
 }
 
-fn temporary_output_path(output: &Path) -> PathBuf {
+pub(super) fn temporary_output_path(output: &Path) -> PathBuf {
     let parent = output.parent().unwrap_or_else(|| Path::new("."));
     let stem = output
         .file_stem()

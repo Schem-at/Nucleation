@@ -27,6 +27,21 @@ const snbt = fs.readFileSync(
   "crates/mc-tick/tests/corpus/structures/shulker_pipeline.snbt",
   "utf8",
 );
+// A local zero is not evidence of the original world position.
+const probeScene = Schematic.create("aperture");
+probeScene.setBlock(0, 0, 0, "minecraft:stone");
+const binary = probeScene.toStructureNbtBytes();
+const exported = new Uint8Array(binary.len());
+expect(binary.copyInto(0, exported) === exported.length, "binary Java structure export");
+const reloaded = Schematic.fromStructureNbt(exported);
+expect(JSON.parse(reloaded.simulationOriginJson()) === null, "unknown origin stays unknown");
+const watch = TickSimulation.fromSchematic(reloaded, TickSettleMode.InWorld, 0, 0, 0, "");
+watch.runChecked(1);
+const reading = JSON.parse(watch.measureApertureJson(0, 0, 0, 0, 0, 0, 4, 2));
+expect(reading.first_blocked_tick === 0 && reading.stable_clear_tick === null,
+       "a blocked passage yields no record");
+expect(watch.tickCount() === 5 && watch.refusalDetail() === "", "measurement advances exactly its window");
+
 const sim = TickSimulation.fromSnbt(snbt, TickSettleMode.Placement, 0, 0, 0, "");
 sim.setRngSeed(12345n);
 
@@ -90,9 +105,11 @@ expect(snapshot.length > 20, "world snapshot lists blocks");
 // --- checkpoint/restore ---
 const cp = sim.checkpoint();
 sim.placeBlock(0, 3, 0, RB);
+expect(sim.hasBlockCollision(0, 3, 0, 0, 3, 0) === true, "the placed block obstructs its cell");
 sim.step();
 sim.restore(cp);
 expect(sim.getBlock(0, 3, 0) === "minecraft:air", "restore rewinds a write");
+expect(sim.hasBlockCollision(0, 3, 0, 0, 3, 0) === false, "restore clears the obstruction");
 
 // --- the 6x6 door opens on its lever ---
 const door = fs.readFileSync(

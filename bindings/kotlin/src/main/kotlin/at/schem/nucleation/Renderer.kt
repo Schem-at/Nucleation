@@ -10,6 +10,7 @@ internal interface RendererLib: Library {
     fun Renderer_last_error_detail(write: Pointer): Unit
     fun Renderer_render_pixels_b64(schematic: Pointer, packZip: Slice, config: Pointer, write: Pointer): ResultUnitInt
     fun Renderer_render_png_b64(schematic: Pointer, packZip: Slice, config: Pointer, write: Pointer): ResultUnitInt
+    fun Renderer_render_ticks_to_file(schematic: Pointer, packZip: Slice, config: Pointer, planJson: Slice, playbackJson: Slice, path: Slice, write: Pointer): ResultUnitInt
     fun Renderer_render_to_file(schematic: Pointer, packZip: Slice, config: Pointer, path: Slice): ResultUnitInt
     fun Renderer_render_to_file_with_pack(schematic: Pointer, pack: Pointer, config: Pointer, path: Slice): ResultUnitInt
     fun Renderer_render_pixels_b64_with_pack(schematic: Pointer, pack: Pointer, config: Pointer, write: Pointer): ResultUnitInt
@@ -99,6 +100,36 @@ class Renderer internal constructor (
                 }
             } finally {
                 packZipSliceMemory.close()
+            }
+        }
+        @JvmStatic
+
+        /** Run a tick plan and stream a movie (.mp4, .webm, .mov), GIF
+        *or PNG poster. Empty pack bytes select the procedural materials.
+        *Both JSON objects accept {} for defaults. Returns the recording
+        *report including frame count, world origin and optional clearance.
+        */
+        fun renderTicksToFile(schematic: Schematic, packZip: UByteArray, config: RenderConfig, planJson: String, playbackJson: String, path: String): Result<String> {
+            val packZipSliceMemory = PrimitiveArrayTools.borrow(packZip)
+            val planJsonSliceMemory = PrimitiveArrayTools.borrowUtf8(planJson)
+            val playbackJsonSliceMemory = PrimitiveArrayTools.borrowUtf8(playbackJson)
+            val pathSliceMemory = PrimitiveArrayTools.borrowUtf8(path)
+            val write = DW.lib.diplomat_buffer_write_create(0)
+            val returnVal = lib.Renderer_render_ticks_to_file(schematic.handle, packZipSliceMemory.slice, config.handle, planJsonSliceMemory.slice, playbackJsonSliceMemory.slice, pathSliceMemory.slice, write);
+            try {
+                val nativeOkVal = returnVal.getNativeOk();
+                if (nativeOkVal != null) {
+
+                    val returnString = DW.writeToString(write)
+                    return returnString.ok()
+                } else {
+                    return NucleationErrorError(NucleationError.fromNative(returnVal.getNativeErr()!!)).err()
+                }
+            } finally {
+                packZipSliceMemory.close()
+                planJsonSliceMemory.close()
+                playbackJsonSliceMemory.close()
+                pathSliceMemory.close()
             }
         }
         @JvmStatic

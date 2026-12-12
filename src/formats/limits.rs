@@ -10,7 +10,7 @@ use crate::UniversalSchematic;
 use flate2::read::GzDecoder;
 use quartz_nbt::NbtCompound;
 use serde::{Deserialize, Serialize};
-use std::io::{BufReader, Error, ErrorKind, Read};
+use std::io::{BufReader, Cursor, Error, ErrorKind, Read};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecodeLimits {
@@ -45,6 +45,22 @@ impl Default for DecodeLimits {
             max_nbt_nodes: 64_000_000,
         }
     }
+}
+
+// Each rider is a separate simulation body. Decoding already limits NBT depth.
+fn passenger_count(tag: Option<&crate::NbtValue>) -> usize {
+    use crate::NbtValue as Value;
+    let Some(Value::List(riders)) = tag else {
+        return 0;
+    };
+    riders
+        .iter()
+        .fold(riders.len(), |total, rider| match rider {
+            Value::Compound(fields) => {
+                total.saturating_add(passenger_count(fields.get("Passengers")))
+            }
+            _ => total,
+        })
 }
 
 impl DecodeLimits {
@@ -136,7 +152,10 @@ impl DecodeLimits {
             if region.palette_len() > self.max_palette_entries {
                 return Err(FormatError::Parse("palette limit exceeded".into()));
             }
-            entities = entities.saturating_add(region.entities.len());
+            for entity in &region.entities {
+                entities = entities.saturating_add(1);
+                entities = entities.saturating_add(passenger_count(entity.nbt.get("Passengers")));
+            }
             block_entities = block_entities.saturating_add(region.block_entities.len());
         }
         if entities > self.max_entities {
@@ -193,6 +212,19 @@ pub(crate) fn parse_gzip_nbt_map(data: &[u8], limits: &DecodeLimits) -> Result<N
     let bounded = BoundedReader::new(GzDecoder::new(data), limits.max_decompressed_bytes);
     let mut reader = BufReader::with_capacity(64 * 1024, bounded);
     let root = read_nbt_with_limits(&mut reader, Endian::Big, limits.nbt())?;
+    match root {
+        NbtValue::Compound(value) => Ok(value),
+        _ => Err(FormatError::Parse("root NBT is not a compound".into())),
+    }
+}
+
+pub(super) fn parse_raw_nbt_map(
+    data: &[u8],
+    endian: Endian,
+    limits: &DecodeLimits,
+) -> Result<NbtMap> {
+    limits.check_input(data)?;
+    let root = read_nbt_with_limits(&mut Cursor::new(data), endian, limits.nbt())?;
     match root {
         NbtValue::Compound(value) => Ok(value),
         _ => Err(FormatError::Parse("root NBT is not a compound".into())),

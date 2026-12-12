@@ -9,17 +9,15 @@ The default CLI build includes rendering:
 cargo install --locked --path crates/nucleation-cli
 ```
 
-FFmpeg must be on `PATH`, or selected with `render --ffmpeg /path/to/ffmpeg`.
-Select a Minecraft resource pack with `--pack`, `NUCLEATION_PACK`, or the existing
-installed-client discovery. The pack supplies visual models and textures; it does
-not select the simulation's physics version. A lightweight CLI build remains
-available with `--no-default-features`.
+MP4, WebM and MOV use FFmpeg on `PATH` or `render --ffmpeg /path/to/ffmpeg`.
+GIF and PNG use the built-in encoders. The default art comes from procedural
+materials. Use `--pack` or `NUCLEATION_PACK` to supply a resource pack ZIP.
+A pack affects appearance. The schematic's source data version controls the
+simulation. The lightweight build with `--no-default-features` omits rendering.
 
 ## Place a piston and lever, then film them
 
 ```sh
-export NUCLEATION_PACK=/path/to/minecraft-models.zip
-
 nucleation scene --name 'Piston and lever' --data-version 4671 \
   --set '0,0,0=minecraft:stone' \
   --set '0,0,1=minecraft:stone' \
@@ -39,6 +37,25 @@ then releases it at 2.5 seconds, while the camera orbits and zooms. The gold
 block is pushed out and pulled back. The shell script
 [`examples/cli/piston-camera.sh`](https://github.com/Schem-at/Nucleation/blob/17215840a107fa1b5608805174e6f64abb78e013/examples/cli/piston-camera.sh) runs these same
 standard commands and keeps its output in a chosen directory.
+
+Use a GIF for a slower close-up. This example measures the cell the gold
+block moves into. The 2-tick stability check starts counting after the
+first obstruction.
+
+```sh
+nucleation render piston.litematic -o piston.gif \
+  --ticks 36 --use 5:0,1,1 --use 24:0,1,1 \
+  --width 640 --height 384 --fps 20 --speed 0.8 \
+  --hold-start-ms 250 --hold-end-ms 500 \
+  --camera 0:25,25,1.24 --camera 36:65,32,1.30 \
+  --overlay --aperture 2,1,0:2,1,0 --clear-ticks 2 --report gif.json
+
+nucleation render piston.litematic -o stroke.png \
+  --ticks 36 --use 5:0,1,1 --use 24:0,1,1 --poster-tick 5.5
+```
+
+The GIF has 60 frames and lasts three seconds. A PNG with `--poster-tick`
+samples the same simulation at a fractional tick. A plain PNG skips simulation.
 
 ## Authoring
 
@@ -233,11 +250,25 @@ Use a new filename. Ticks in events are absolute simulation ticks. Elapsed
 ticks count completed steps since the interaction (20 game ticks per second
 at normal playback speed).
 
+For a selected passage, `door-stats --json` also reports each phase's
+`aperture.collision`. It samples block collision every game tick, including
+partial moving shapes. The interval must remain clear for at least two ticks
+through the end of the phase. Check `stable_clear_tick` alongside the older
+cell counts. See [Measuring exported structures](features/measurement-formats.md)
+before comparing record times.
+
 ## Video controls
 
 | Option | Meaning |
 |---|---|
 | `--ticks N` | Number of game ticks to execute; default 100 |
+| `--warmup N` | Idle steps before tick zero, omitted from playback |
+| `--speed N` | Playback factor, so 2 plays at twice the normal speed |
+| `--hold-start-ms N`, `--hold-end-ms N` | Pre-input and final holds in real milliseconds |
+| `--overlay` | Tick counter, recent input, progress and confirmed clearance |
+| `--aperture X,Y,Z:X,Y,Z` | Inclusive opening in input file coordinates |
+| `--clear-ticks N` | Required consecutive clear ticks through the end, default 2 |
+| `--poster-tick T` | Fractional tick for a simulated PNG, with 0 showing the initial state |
 | `--tick-ms N` | Playback duration of each tick; default 50, or 20 TPS |
 | `--fps N` | Output frame rate, independent of simulation tick rate; default 60 |
 | `--use T:X,Y,Z` | Interact with a lever, button or note block |
@@ -245,11 +276,11 @@ at normal playback speed).
 | `--break T:X,Y,Z` | Replace a block with air through that same path |
 | `--settle in-world\|quiet\|placement` | Saved-world load, on-place-only, or full placement; default in-world |
 | `--seed N` | Simulation RNG seed; default 0 |
-| `--origin X,Y,Z` | World hash origin for order-sensitive redstone |
+| `--origin X,Y,Z` | World minimum for redstone and entity physics. Defaults to recovered origin, then schematic minimum |
 | `--camera T:YAW,PITCH,ZOOM[,PAN_X,PAN_Y,PAN_Z]` | Repeat to specify camera keyframes |
 | `--yaw`, `--pitch`, `--zoom` | Initial camera settings |
 | `--tight` | Fit the camera to the current viewing angle; otherwise video uses a stable sphere fit |
-| `--width`, `--height` | Output resolution; video defaults to 1280×720, PNG to 1024×1024 |
+| `--width`, `--height` | Output resolution; recordings default to 1280×720, plain PNG to 1024×1024 |
 | `--report FILE.json` | Final simulation state, quiescence, frame count and camera endpoints |
 
 Actions use **input schematic coordinates**, including negative coordinates.
@@ -274,25 +305,27 @@ options are errors rather than silently ignored settings.
 
 ## Implementation and limits
 
-Simulation uses `mc_test::try_build_sim`, including inventories, block entities,
-entity loading and source data-version motion semantics. It does not use the
-older example's separate simulation initialization. Piston visualization reads
-`Simulation::moving_blocks()` directly rather than guessing from adjacent
-changes. Native entity models are used where available; a missing model produces
-a warning.
+The CLI and [native rendering API](animation-video-api.md#tick-movies)
+share `TickMovie` and the public `nucleation::tick::from_schematic` loader.
+For a record, supply a verified world minimum. The fallback to file coordinates
+is convenient for a preview. The report distinguishes file and world origins.
+The counter and clearance times are relative to the end of the warmup.
+Subtract the reopening input tick to obtain the opening duration.
 
-Blocks that stay constant for the entire run are meshed as one static group.
-Dynamic position/state meshes are reused, and camera changes only update poses
-and camera uniforms. Video framing includes actual mesh vertices and all captured
-movement endpoints, so block-centred models and moving payloads share a stable
-orbit target. Frame descriptors and pixels stream to the encoder; neither
-is retained for the whole movie. Visible state spans, entity tracks and unique
-meshes are retained, so a long, highly dynamic circuit can still use substantial
-memory. This change does not make a simulation speedup claim.
+The renderer uses live piston strokes, a static group for unchanging blocks,
+and cached meshes for moving blocks and state changes. It interpolates
+positions for carts and riders and uses simple body markers when a texture
+or model is missing. It does not animate mob joints or reproduce AI poses.
+The camera fits the mechanism and in-bounds motion across the recording.
+Items falling into the void can leave the shot. GIF timing rounds boundaries
+to centiseconds and supports up to 100 fps.
 
-The existing `nucleation animate` GLB command and the older rendering example
-remain available. PNG rendering stays static; scheduled inputs and animated
-camera controls require a video output extension.
+Frames stream to the encoder. Memory also depends on retained state spans,
+movement samples and meshes. Limits include 100,000 recorded ticks, 100,000
+warmup ticks, 500 million cell visits including the simulation margin,
+500,000 block spans, one million position samples, 4,096 meshes and 200,000
+output frames. Crop before filming, especially for a long observation window.
+The existing `nucleation animate` GLB command remains available.
 
 See the [validation record](cli-scenes-and-video-validation.md) for the tested
 toolchain, command results and retained example outputs.

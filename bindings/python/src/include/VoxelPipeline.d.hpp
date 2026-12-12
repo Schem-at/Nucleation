@@ -55,11 +55,19 @@ public:
 
   inline nucleation::diplomat::result<std::unique_ptr<nucleation::Schematic>, nucleation::NucleationError> to_schematic(std::string_view name) const;
 
+  inline nucleation::diplomat::result<std::unique_ptr<nucleation::Schematic>, nucleation::NucleationError> to_schematic_with_limit(std::string_view name, uint64_t max_sample_volume) const;
+
   inline nucleation::diplomat::result<std::unique_ptr<nucleation::Schematic>, nucleation::NucleationError> to_schematic_bounded(std::string_view name, int32_t min_x, int32_t min_y, int32_t min_z, int32_t max_x, int32_t max_y, int32_t max_z) const;
+
+  inline nucleation::diplomat::result<std::unique_ptr<nucleation::Schematic>, nucleation::NucleationError> to_schematic_bounded_with_limit(std::string_view name, int32_t min_x, int32_t min_y, int32_t min_z, int32_t max_x, int32_t max_y, int32_t max_z, uint64_t max_sample_volume) const;
 
   inline nucleation::diplomat::result<std::monostate, nucleation::NucleationError> apply_to_schematic(nucleation::Schematic& schematic) const;
 
+  inline nucleation::diplomat::result<std::monostate, nucleation::NucleationError> apply_to_schematic_with_limit(nucleation::Schematic& schematic, uint64_t max_sample_volume) const;
+
   inline nucleation::diplomat::result<std::monostate, nucleation::NucleationError> apply_to_schematic_bounded(nucleation::Schematic& schematic, int32_t min_x, int32_t min_y, int32_t min_z, int32_t max_x, int32_t max_y, int32_t max_z) const;
+
+  inline nucleation::diplomat::result<std::monostate, nucleation::NucleationError> apply_to_schematic_bounded_with_limit(nucleation::Schematic& schematic, int32_t min_x, int32_t min_y, int32_t min_z, int32_t max_x, int32_t max_y, int32_t max_z, uint64_t max_sample_volume) const;
 
     inline const nucleation::capi::VoxelPipeline* AsFFI() const;
     inline nucleation::capi::VoxelPipeline* AsFFI();

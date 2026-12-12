@@ -901,6 +901,68 @@ pub struct TickCtx<'a> {
 }
 
 impl<'a> TickCtx<'a> {
+    // Run one batch in-place until a handler pushes a nested batch. The
+    // remaining directions must then resume *after* the nested work. A
+    // callback may also grow the world, invalidating the cell strides.
+    #[cfg(not(any(
+        feature = "experiment-update-pool",
+        feature = "experiment-update-arena"
+    )))]
+    #[inline(always)]
+    fn notify_batch<const SHAPE: bool>(
+        &mut self,
+        table: &BehaviourTable,
+        origin: Pos,
+        cursor: &mut u8,
+        unknown_seen: &mut Vec<StateId>,
+        except: Option<Dir>,
+    ) -> Option<usize> {
+        let (base, row, layer) = self.world.interior_neighbors_base(origin)?;
+        let start = *cursor;
+        let mut omitted = 0;
+        let bounds = self.world.bounds();
+        let (steps, order, kind, skip) = if SHAPE {
+            (
+                [-1, 1, -row, row, -layer, layer],
+                crate::pos::UPDATE_SHAPE_ORDER,
+                UpdateKind::Shape,
+                FLAG_INERT | FLAG_NO_SHAPE_UPDATE,
+            )
+        } else {
+            (
+                [-1, 1, -layer, layer, -row, row],
+                crate::pos::UPDATE_ORDER,
+                UpdateKind::Neighbor,
+                FLAG_INERT | FLAG_NO_NEIGHBOR,
+            )
+        };
+        for i in *cursor as usize..6 {
+            if except == Some(order[i]) {
+                omitted = 1;
+                continue;
+            }
+            let state = self.world.raw_states()[base.wrapping_add_signed(steps[i])];
+            let flags = table.flags_of(state);
+            if flags & skip != 0 {
+                continue;
+            }
+            if flags == 0 {
+                if state != StateId::AIR {
+                    unknown_seen.push(state);
+                }
+                continue;
+            }
+            let dir = order[i];
+            table.dispatch_active(state, self, origin.offset(dir), dir.opposite(), kind);
+            if !self.updates.is_empty() || self.world.bounds() != bounds {
+                *cursor = (i + 1) as u8;
+                return Some(usize::from(*cursor - start) - omitted);
+            }
+        }
+        *cursor = 6;
+        Some(usize::from(*cursor - start) - omitted)
+    }
+
     /// Deliver every queued update now, exactly as [`Simulation::propagate`]
     /// does — because it *is* that loop, reached from inside a handler.
     ///
@@ -928,234 +990,56 @@ impl<'a> TickCtx<'a> {
         #[cfg(not(feature = "experiment-update-pool"))]
         let air_inert = table.flags_of(StateId::AIR) & FLAG_INERT != 0;
         let mut delivered = 0usize;
-        'outer: loop {
+        loop {
             // addedThisLayer joins the stack reversed, so the first-queued
             // entry ends on top and runs first.
             while let Some(entry) = self.updates.pop() {
                 pump.pending.push(entry);
             }
             #[cfg(not(feature = "experiment-update-pool"))]
-            if fast_path {
+            // Near the cascade limit and at world borders, fall through to
+            // the one-at-a-time path with exact accounting and air semantics.
+            if fast_path && delivered <= MAX_UPDATE_CASCADE - 6 {
                 let Some(top) = pump.pending.last_mut() else {
                     break;
                 };
                 match &mut top.repr {
                     UpdateEntryRepr::NeighborsAt { pos, cursor } => {
-                        let origin = *pos;
-                        let mut dispatched: Option<(StateId, Pos, Dir)> = None;
-                        if let Some((base, row, layer)) = self.world.interior_neighbors_base(origin)
+                        if let Some(n) =
+                            self.notify_batch::<false>(table, *pos, cursor, pump.unknown_seen, None)
                         {
-                            let raw = self.world.raw_states();
-                            let deltas = [-1, 1, -layer, layer, -row, row];
-                            while (*cursor as usize) < 6 {
-                                let idx = *cursor as usize;
-                                *cursor += 1;
-                                delivered += 1;
-                                if delivered > MAX_UPDATE_CASCADE {
-                                    self.updates.clear();
-                                    pump.pending.clear();
-                                    break 'outer;
-                                }
-                                let state = raw[base.wrapping_add_signed(deltas[idx])];
-                                if air_inert && state == StateId::AIR {
-                                    continue;
-                                }
-                                let flags = table.flags_of(state);
-                                if flags & (FLAG_INERT | FLAG_NO_NEIGHBOR) != 0 {
-                                    continue;
-                                }
-                                if flags == 0 {
-                                    if state != StateId::AIR {
-                                        pump.unknown_seen.push(state);
-                                    }
-                                    continue;
-                                }
-                                let dir = crate::pos::UPDATE_ORDER[idx];
-                                dispatched = Some((state, origin.offset(dir), dir.opposite()));
-                                break;
+                            delivered += n;
+                            if *cursor == 6 {
+                                pump.pending.pop();
                             }
-                        } else {
-                            while (*cursor as usize) < 6 {
-                                let dir = crate::pos::UPDATE_ORDER[*cursor as usize];
-                                *cursor += 1;
-                                delivered += 1;
-                                if delivered > MAX_UPDATE_CASCADE {
-                                    self.updates.clear();
-                                    pump.pending.clear();
-                                    break 'outer;
-                                }
-                                let target = origin.offset(dir);
-                                let state = self.world.get(target);
-                                if air_inert && state == StateId::AIR {
-                                    continue;
-                                }
-                                let flags = table.flags_of(state);
-                                if flags & (FLAG_INERT | FLAG_NO_NEIGHBOR) != 0 {
-                                    continue;
-                                }
-                                if flags == 0 {
-                                    if state != StateId::AIR {
-                                        pump.unknown_seen.push(state);
-                                    }
-                                    continue;
-                                }
-                                dispatched = Some((state, target, dir.opposite()));
-                                break;
-                            }
+                            continue;
                         }
-                        if let Some((state, target, from)) = dispatched {
-                            table.dispatch_active(state, self, target, from, UpdateKind::Neighbor);
-                        } else {
-                            pump.pending.pop();
-                        }
-                        continue;
                     }
                     UpdateEntryRepr::NeighborsExcept { pos, skip, cursor } => {
-                        let origin = *pos;
-                        let skip_dir = *skip;
-                        let mut dispatched: Option<(StateId, Pos, Dir)> = None;
-                        if let Some((base, row, layer)) = self.world.interior_neighbors_base(origin)
-                        {
-                            let raw = self.world.raw_states();
-                            let deltas = [-1, 1, -layer, layer, -row, row];
-                            while (*cursor as usize) < 6 {
-                                let idx = *cursor as usize;
-                                *cursor += 1;
-                                let dir = crate::pos::UPDATE_ORDER[idx];
-                                if dir == skip_dir {
-                                    continue;
-                                }
-                                delivered += 1;
-                                if delivered > MAX_UPDATE_CASCADE {
-                                    self.updates.clear();
-                                    pump.pending.clear();
-                                    break 'outer;
-                                }
-                                let state = raw[base.wrapping_add_signed(deltas[idx])];
-                                if air_inert && state == StateId::AIR {
-                                    continue;
-                                }
-                                let flags = table.flags_of(state);
-                                if flags & (FLAG_INERT | FLAG_NO_NEIGHBOR) != 0 {
-                                    continue;
-                                }
-                                if flags == 0 {
-                                    if state != StateId::AIR {
-                                        pump.unknown_seen.push(state);
-                                    }
-                                    continue;
-                                }
-                                dispatched = Some((state, origin.offset(dir), dir.opposite()));
-                                break;
+                        if let Some(n) = self.notify_batch::<false>(
+                            table,
+                            *pos,
+                            cursor,
+                            pump.unknown_seen,
+                            Some(*skip),
+                        ) {
+                            delivered += n;
+                            if *cursor == 6 {
+                                pump.pending.pop();
                             }
-                        } else {
-                            while (*cursor as usize) < 6 {
-                                let dir = crate::pos::UPDATE_ORDER[*cursor as usize];
-                                *cursor += 1;
-                                if dir == skip_dir {
-                                    continue;
-                                }
-                                delivered += 1;
-                                if delivered > MAX_UPDATE_CASCADE {
-                                    self.updates.clear();
-                                    pump.pending.clear();
-                                    break 'outer;
-                                }
-                                let target = origin.offset(dir);
-                                let state = self.world.get(target);
-                                if air_inert && state == StateId::AIR {
-                                    continue;
-                                }
-                                let flags = table.flags_of(state);
-                                if flags & (FLAG_INERT | FLAG_NO_NEIGHBOR) != 0 {
-                                    continue;
-                                }
-                                if flags == 0 {
-                                    if state != StateId::AIR {
-                                        pump.unknown_seen.push(state);
-                                    }
-                                    continue;
-                                }
-                                dispatched = Some((state, target, dir.opposite()));
-                                break;
-                            }
+                            continue;
                         }
-                        if let Some((state, target, from)) = dispatched {
-                            table.dispatch_active(state, self, target, from, UpdateKind::Neighbor);
-                        } else {
-                            pump.pending.pop();
-                        }
-                        continue;
                     }
                     UpdateEntryRepr::NeighborShapes { pos, cursor } => {
-                        let origin = *pos;
-                        let mut dispatched: Option<(StateId, Pos, Dir)> = None;
-                        if let Some((base, row, layer)) = self.world.interior_neighbors_base(origin)
+                        if let Some(n) =
+                            self.notify_batch::<true>(table, *pos, cursor, pump.unknown_seen, None)
                         {
-                            let raw = self.world.raw_states();
-                            let deltas = [-1, 1, -row, row, -layer, layer];
-                            while (*cursor as usize) < 6 {
-                                let idx = *cursor as usize;
-                                *cursor += 1;
-                                delivered += 1;
-                                if delivered > MAX_UPDATE_CASCADE {
-                                    self.updates.clear();
-                                    pump.pending.clear();
-                                    break 'outer;
-                                }
-                                let state = raw[base.wrapping_add_signed(deltas[idx])];
-                                if air_inert && state == StateId::AIR {
-                                    continue;
-                                }
-                                let flags = table.flags_of(state);
-                                if flags & (FLAG_INERT | FLAG_NO_SHAPE_UPDATE) != 0 {
-                                    continue;
-                                }
-                                if flags == 0 {
-                                    if state != StateId::AIR {
-                                        pump.unknown_seen.push(state);
-                                    }
-                                    continue;
-                                }
-                                let dir = crate::pos::UPDATE_SHAPE_ORDER[idx];
-                                dispatched = Some((state, origin.offset(dir), dir.opposite()));
-                                break;
+                            delivered += n;
+                            if *cursor == 6 {
+                                pump.pending.pop();
                             }
-                        } else {
-                            while (*cursor as usize) < 6 {
-                                let dir = crate::pos::UPDATE_SHAPE_ORDER[*cursor as usize];
-                                *cursor += 1;
-                                delivered += 1;
-                                if delivered > MAX_UPDATE_CASCADE {
-                                    self.updates.clear();
-                                    pump.pending.clear();
-                                    break 'outer;
-                                }
-                                let target = origin.offset(dir);
-                                let state = self.world.get(target);
-                                if air_inert && state == StateId::AIR {
-                                    continue;
-                                }
-                                let flags = table.flags_of(state);
-                                if flags & (FLAG_INERT | FLAG_NO_SHAPE_UPDATE) != 0 {
-                                    continue;
-                                }
-                                if flags == 0 {
-                                    if state != StateId::AIR {
-                                        pump.unknown_seen.push(state);
-                                    }
-                                    continue;
-                                }
-                                dispatched = Some((state, target, dir.opposite()));
-                                break;
-                            }
+                            continue;
                         }
-                        if let Some((state, target, from)) = dispatched {
-                            table.dispatch_active(state, self, target, from, UpdateKind::Shape);
-                        } else {
-                            pump.pending.pop();
-                        }
-                        continue;
                     }
                     UpdateEntryRepr::OwnShapes { pos, cursor } => {
                         let target = *pos;
@@ -1164,11 +1048,6 @@ impl<'a> TickCtx<'a> {
                             let dir = crate::pos::UPDATE_SHAPE_ORDER[*cursor as usize];
                             *cursor += 1;
                             delivered += 1;
-                            if delivered > MAX_UPDATE_CASCADE {
-                                self.updates.clear();
-                                pump.pending.clear();
-                                break 'outer;
-                            }
                             let state = self.world.get(target);
                             if air_inert && state == StateId::AIR {
                                 continue;
@@ -1201,11 +1080,6 @@ impl<'a> TickCtx<'a> {
                         let (pos, from, kind) = *item;
                         pump.pending.pop();
                         delivered += 1;
-                        if delivered > MAX_UPDATE_CASCADE {
-                            self.updates.clear();
-                            pump.pending.clear();
-                            break;
-                        }
                         let state = self.world.get(pos);
                         if air_inert && state == StateId::AIR {
                             continue;
@@ -1908,9 +1782,17 @@ impl<'a> TickCtx<'a> {
     /// beyond it too — that is how a comparator reading a container *through* a
     /// solid block notices the contents change.
     pub fn set_inventory_slot(&mut self, pos: Pos, slot: u8, to: Option<(String, u8)>) {
+        if self.write_slot(pos, slot, to) {
+            self.poke_container_output(pos);
+        }
+    }
+
+    /// A jukebox starts playing *between* its inventory change and its
+    /// comparator notification. Other callers use set_inventory_slot.
+    pub(crate) fn write_slot(&mut self, pos: Pos, slot: u8, to: Option<(String, u8)>) -> bool {
         let from = self.inventory_slot(pos, slot);
         if from == to {
-            return;
+            return false;
         }
         let inventory = self
             .inventories
@@ -1934,6 +1816,13 @@ impl<'a> TickCtx<'a> {
                 to,
             });
         }
+        true
+    }
+
+    /// Update comparator outputs even on a failed hopper pull. Vanilla's
+    /// tryTakeInItemFromSlot removes and replaces an item, calling setChanged
+    /// twice, including when the final slot contents are unchanged.
+    pub fn poke_container_output(&mut self, pos: Pos) {
         // `Level.updateNeighbourForOutputSignal`: the four *horizontals*, in
         // `Direction.Plane.HORIZONTAL`'s declared order — NORTH, EAST,
         // SOUTH, WEST — not Direction.values(). The order is load-bearing:
@@ -1943,35 +1832,20 @@ impl<'a> TickCtx<'a> {
         // block. The vanilla oracle's queue log shows the east one
         // scheduled first (`cuc_trace.json`, order 32 vs 33).
         //
-        // Each horizontal is notified, and when it is a conductor the cell
-        // one further along the same direction hears too — how the
-        // comparator behind the concrete beside lithium's chest learns that
-        // a hopper touched it (`comparator_update_collection`'s core).
-        for dir in [Dir::North, Dir::East, Dir::South, Dir::West] {
-            let neighbor = pos.offset(dir);
-            self.notify(neighbor, dir.opposite());
-            let state = self.world.get(neighbor);
-            if self
-                .conductors
-                .get(state.raw() as usize)
-                .copied()
-                .unwrap_or(false)
+        // 1.21 Level.updateNeighbourForOutputSignal only calls
+        // neighborChanged on a comparator. Poking a dropper here resets
+        // its quasi-connectivity latch when a hopper transfers an item.
+        let notify = |ctx: &mut Self, p, from| {
+            if ctx.item_entities.data_version != Some(3953)
+                || ctx.states.descriptor(ctx.world.get(p))
+                    .is_some_and(|s| s.starts_with("minecraft:comparator["))
             {
-                self.notify(neighbor.offset(dir), dir.opposite());
+                ctx.notify(p, from);
             }
-        }
-    }
-
-    /// `updateNeighbourForOutputSignal` with no slot write — what a hopper's
-    /// *failed* take fires: vanilla's `tryTakeInItemFromSlot` removes the
-    /// item and puts it back, and both halves call the container's
-    /// `setChanged`. The no-op still schedules every comparator watching the
-    /// container, which is the churn lithium's update collection exists to
-    /// batch — and what its gametest measures.
-    pub fn poke_container_output(&mut self, pos: Pos) {
+        };
         for dir in [Dir::North, Dir::East, Dir::South, Dir::West] {
             let neighbor = pos.offset(dir);
-            self.notify(neighbor, dir.opposite());
+            notify(self, neighbor, dir.opposite());
             let state = self.world.get(neighbor);
             if self
                 .conductors
@@ -1979,7 +1853,7 @@ impl<'a> TickCtx<'a> {
                 .copied()
                 .unwrap_or(false)
             {
-                self.notify(neighbor.offset(dir), dir.opposite());
+                notify(self, neighbor.offset(dir), dir.opposite());
             }
         }
     }

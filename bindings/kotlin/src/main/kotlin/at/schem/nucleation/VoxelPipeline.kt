@@ -15,9 +15,13 @@ internal interface VoxelPipelineLib: Library {
     fun VoxelPipeline_set_fill_keep_existing(handle: Pointer): Unit
     fun VoxelPipeline_set_fill_replacing(handle: Pointer, targetsJson: Slice): ResultUnitInt
     fun VoxelPipeline_to_schematic(handle: Pointer, name: Slice): ResultPointerInt
+    fun VoxelPipeline_to_schematic_with_limit(handle: Pointer, name: Slice, maxSampleVolume: FFIUint64): ResultPointerInt
     fun VoxelPipeline_to_schematic_bounded(handle: Pointer, name: Slice, minX: Int, minY: Int, minZ: Int, maxX: Int, maxY: Int, maxZ: Int): ResultPointerInt
+    fun VoxelPipeline_to_schematic_bounded_with_limit(handle: Pointer, name: Slice, minX: Int, minY: Int, minZ: Int, maxX: Int, maxY: Int, maxZ: Int, maxSampleVolume: FFIUint64): ResultPointerInt
     fun VoxelPipeline_apply_to_schematic(handle: Pointer, schematic: Pointer): ResultUnitInt
+    fun VoxelPipeline_apply_to_schematic_with_limit(handle: Pointer, schematic: Pointer, maxSampleVolume: FFIUint64): ResultUnitInt
     fun VoxelPipeline_apply_to_schematic_bounded(handle: Pointer, schematic: Pointer, minX: Int, minY: Int, minZ: Int, maxX: Int, maxY: Int, maxZ: Int): ResultUnitInt
+    fun VoxelPipeline_apply_to_schematic_bounded_with_limit(handle: Pointer, schematic: Pointer, minX: Int, minY: Int, minZ: Int, maxX: Int, maxY: Int, maxZ: Int, maxSampleVolume: FFIUint64): ResultUnitInt
 }
 /** Unified brick-pruned, parallel voxelization pipeline.
 */
@@ -144,10 +148,48 @@ class VoxelPipeline internal constructor (
         }
     }
 
+    fun toSchematicWithLimit(name: String, maxSampleVolume: ULong): Result<Schematic> {
+        val nameSliceMemory = PrimitiveArrayTools.borrowUtf8(name)
+
+        val returnVal = lib.VoxelPipeline_to_schematic_with_limit(handle, nameSliceMemory.slice, FFIUint64(maxSampleVolume));
+        try {
+            val nativeOkVal = returnVal.getNativeOk();
+            if (nativeOkVal != null) {
+                val selfEdges: List<Any> = listOf()
+                val handle = nativeOkVal
+                val returnOpaque = Schematic(handle, selfEdges, true)
+                return returnOpaque.ok()
+            } else {
+                return NucleationErrorError(NucleationError.fromNative(returnVal.getNativeErr()!!)).err()
+            }
+        } finally {
+            nameSliceMemory.close()
+        }
+    }
+
     fun toSchematicBounded(name: String, minX: Int, minY: Int, minZ: Int, maxX: Int, maxY: Int, maxZ: Int): Result<Schematic> {
         val nameSliceMemory = PrimitiveArrayTools.borrowUtf8(name)
 
         val returnVal = lib.VoxelPipeline_to_schematic_bounded(handle, nameSliceMemory.slice, minX, minY, minZ, maxX, maxY, maxZ);
+        try {
+            val nativeOkVal = returnVal.getNativeOk();
+            if (nativeOkVal != null) {
+                val selfEdges: List<Any> = listOf()
+                val handle = nativeOkVal
+                val returnOpaque = Schematic(handle, selfEdges, true)
+                return returnOpaque.ok()
+            } else {
+                return NucleationErrorError(NucleationError.fromNative(returnVal.getNativeErr()!!)).err()
+            }
+        } finally {
+            nameSliceMemory.close()
+        }
+    }
+
+    fun toSchematicBoundedWithLimit(name: String, minX: Int, minY: Int, minZ: Int, maxX: Int, maxY: Int, maxZ: Int, maxSampleVolume: ULong): Result<Schematic> {
+        val nameSliceMemory = PrimitiveArrayTools.borrowUtf8(name)
+
+        val returnVal = lib.VoxelPipeline_to_schematic_bounded_with_limit(handle, nameSliceMemory.slice, minX, minY, minZ, maxX, maxY, maxZ, FFIUint64(maxSampleVolume));
         try {
             val nativeOkVal = returnVal.getNativeOk();
             if (nativeOkVal != null) {
@@ -174,9 +216,31 @@ class VoxelPipeline internal constructor (
         }
     }
 
+    fun applyToSchematicWithLimit(schematic: Schematic, maxSampleVolume: ULong): Result<Unit> {
+
+        val returnVal = lib.VoxelPipeline_apply_to_schematic_with_limit(handle, schematic.handle /* note this is a mutable reference. Think carefully about using, especially concurrently */, FFIUint64(maxSampleVolume));
+        val nativeOkVal = returnVal.getNativeOk();
+        if (nativeOkVal != null) {
+            return Unit.ok()
+        } else {
+            return NucleationErrorError(NucleationError.fromNative(returnVal.getNativeErr()!!)).err()
+        }
+    }
+
     fun applyToSchematicBounded(schematic: Schematic, minX: Int, minY: Int, minZ: Int, maxX: Int, maxY: Int, maxZ: Int): Result<Unit> {
 
         val returnVal = lib.VoxelPipeline_apply_to_schematic_bounded(handle, schematic.handle /* note this is a mutable reference. Think carefully about using, especially concurrently */, minX, minY, minZ, maxX, maxY, maxZ);
+        val nativeOkVal = returnVal.getNativeOk();
+        if (nativeOkVal != null) {
+            return Unit.ok()
+        } else {
+            return NucleationErrorError(NucleationError.fromNative(returnVal.getNativeErr()!!)).err()
+        }
+    }
+
+    fun applyToSchematicBoundedWithLimit(schematic: Schematic, minX: Int, minY: Int, minZ: Int, maxX: Int, maxY: Int, maxZ: Int, maxSampleVolume: ULong): Result<Unit> {
+
+        val returnVal = lib.VoxelPipeline_apply_to_schematic_bounded_with_limit(handle, schematic.handle /* note this is a mutable reference. Think carefully about using, especially concurrently */, minX, minY, minZ, maxX, maxY, maxZ, FFIUint64(maxSampleVolume));
         val nativeOkVal = returnVal.getNativeOk();
         if (nativeOkVal != null) {
             return Unit.ok()

@@ -13,6 +13,8 @@
 pub mod camera;
 pub mod gpu;
 pub mod hdri;
+#[cfg(all(feature = "mc-tick", not(target_arch = "wasm32")))]
+pub mod ticks;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod video;
 

@@ -10,6 +10,8 @@
 //! as the zero-config fallback in `nucleation mesh` / `nucleation render`.
 
 use super::ResourcePackSource;
+mod mechanisms;
+mod pistons;
 use schematic_mesher::ResourcePack;
 
 #[inline]
@@ -663,13 +665,10 @@ pub(crate) fn build_builtin_procedural_pack() -> ResourcePackSource {
     }
 
     // 5d. Lever: cobblestone base + angled 3D oak stick handle (-45° off / +45° on)!
-    for (suf, angle, tip_tex) in [
-        ("off", -45.0f32, "minecraft:block/cobblestone"),
-        ("on", 45.0f32, "minecraft:block/rs_head_on"),
-    ] {
+    for (suf, angle) in [("off", -45.0f32), ("on", 45.0f32)] {
         let model_name = format!("minecraft:block/lever_{suf}");
         let model_json = format!(
-            r##"{{"textures":{{"base":"minecraft:block/cobblestone","wood":"minecraft:block/rs_wood","tip":"{tip_tex}"}},"elements":[{{"from":[5,0,4],"to":[11,3,12],"faces":{{"down":{{"texture":"#base"}},"up":{{"texture":"#base"}},"north":{{"texture":"#base"}},"south":{{"texture":"#base"}},"west":{{"texture":"#base"}},"east":{{"texture":"#base"}}}}}},{{"from":[7,1,7],"to":[9,10,9],"rotation":{{"origin":[8,1,8],"axis":"x","angle":{angle}}},"faces":{{"up":{{"texture":"#wood"}},"down":{{"texture":"#wood"}},"north":{{"texture":"#wood"}},"south":{{"texture":"#wood"}},"west":{{"texture":"#wood"}},"east":{{"texture":"#wood"}}}}}},{{"from":[6.8,9.8,6.8],"to":[9.2,11.6,9.2],"rotation":{{"origin":[8,1,8],"axis":"x","angle":{angle}}},"faces":{{"up":{{"texture":"#tip"}},"down":{{"texture":"#tip"}},"north":{{"texture":"#tip"}},"south":{{"texture":"#tip"}},"west":{{"texture":"#tip"}},"east":{{"texture":"#tip"}}}}}}]}}"##
+            r##"{{"textures":{{"base":"minecraft:block/cobblestone","wood":"minecraft:block/rs_wood"}},"elements":[{{"from":[5,0,4],"to":[11,3,12],"faces":{{"down":{{"texture":"#base"}},"up":{{"texture":"#base"}},"north":{{"texture":"#base"}},"south":{{"texture":"#base"}},"west":{{"texture":"#base"}},"east":{{"texture":"#base"}}}}}},{{"from":[7,1,7],"to":[9,10,9],"rotation":{{"origin":[8,1,8],"axis":"x","angle":{angle}}},"faces":{{"up":{{"texture":"#wood"}},"down":{{"texture":"#wood"}},"north":{{"texture":"#wood"}},"south":{{"texture":"#wood"}},"west":{{"texture":"#wood"}},"east":{{"texture":"#wood"}}}}}},{{"from":[6.8,9.8,6.8],"to":[9.2,11.6,9.2],"rotation":{{"origin":[8,1,8],"axis":"x","angle":{angle}}},"faces":{{"up":{{"texture":"#base"}},"down":{{"texture":"#base"}},"north":{{"texture":"#base"}},"south":{{"texture":"#base"}},"west":{{"texture":"#base"}},"east":{{"texture":"#base"}}}}}}]}}"##
         );
         let _ = pack.add_model_json(&model_name, &model_json);
     }
@@ -839,103 +838,8 @@ pub(crate) fn build_builtin_procedural_pack() -> ResourcePackSource {
         let _ = pack.add_blockstate_json("minecraft:observer", &bs);
     }
 
-    // 5g. Sticky piston, regular piston, and 3D T-shaped piston_head!
-    let piston_side = make_tex(|x, y| {
-        let n = (tex_hash(x, y, 180) - 0.5) * 14.0;
-        if y < 4 {
-            // Oak wooden rim near piston face
-            [168.0 + n, 134.0 + n, 84.0 + n, 255.0]
-        } else if y == 4 || y == 5 {
-            // Dark iron band
-            [74.0 + n * 0.5, 76.0 + n * 0.5, 80.0 + n * 0.5, 255.0]
-        } else {
-            // Cobblestone housing
-            [118.0 + n, 120.0 + n, 122.0 + n, 255.0]
-        }
-    });
-    let piston_face_regular = planks_tex([174.0, 140.0, 88.0], [122.0, 92.0, 54.0], 181);
-    let piston_face_sticky = make_tex(|x, y| {
-        let slime = (3..=12).contains(&x) && (3..=12).contains(&y) && tex_hash(x >> 1, y >> 1, 182) > 0.22;
-        let n = (tex_hash(x, y, 183) - 0.5) * 16.0;
-        if slime {
-            [112.0 + n, 194.0 + n, 84.0 + n, 255.0]
-        } else {
-            [168.0 + n, 134.0 + n, 84.0 + n, 255.0]
-        }
-    });
-    let _ = pack.add_texture("minecraft:block/piston_side", 16, 16, piston_side);
-    let _ = pack.add_texture("minecraft:block/piston_top", 16, 16, piston_face_regular);
-    let _ = pack.add_texture("minecraft:block/piston_top_sticky", 16, 16, piston_face_sticky);
-
-    for (kind, face_tex) in [
-        ("piston", "minecraft:block/piston_top"),
-        ("sticky_piston", "minecraft:block/piston_top_sticky"),
-    ] {
-        // Unrotated faces North (-Z)
-        let retracted = format!(
-            r##"{{"textures":{{"face":"{face_tex}","side":"minecraft:block/piston_side","back":"minecraft:block/cobblestone"}},"elements":[{{"from":[0,0,0],"to":[16,16,16],"faces":{{"north":{{"texture":"#face"}},"south":{{"texture":"#back","cullface":"south"}},"up":{{"texture":"#side","cullface":"up"}},"down":{{"texture":"#side","cullface":"down"}},"west":{{"texture":"#side","cullface":"west"}},"east":{{"texture":"#side","cullface":"east"}}}}}}]}}"##
-        );
-        let extended = format!(
-            r##"{{"textures":{{"side":"minecraft:block/piston_side","back":"minecraft:block/cobblestone"}},"elements":[{{"from":[0,0,4],"to":[16,16,16],"faces":{{"north":{{"texture":"#back"}},"south":{{"texture":"#back","cullface":"south"}},"up":{{"texture":"#side"}},"down":{{"texture":"#side"}},"west":{{"texture":"#side"}},"east":{{"texture":"#side"}}}}}}]}}"##
-        );
-        let _ = pack.add_model_json(&format!("minecraft:block/{kind}_retracted"), &retracted);
-        let _ = pack.add_model_json(&format!("minecraft:block/{kind}_extended"), &extended);
-
-        let mut variants = Vec::new();
-        for (facing, rx, ry) in [
-            ("north", 0, 0),
-            ("east", 0, 90),
-            ("south", 0, 180),
-            ("west", 0, 270),
-            ("up", 270, 0),
-            ("down", 90, 0),
-        ] {
-            variants.push(format!(
-                r##""extended=false,facing={facing}":{{"model":"minecraft:block/{kind}_retracted","x":{rx},"y":{ry}}}"##
-            ));
-            variants.push(format!(
-                r##""extended=true,facing={facing}":{{"model":"minecraft:block/{kind}_extended","x":{rx},"y":{ry}}}"##
-            ));
-        }
-        let bs = format!(r##"{{"variants":{{{}}}}}"##, variants.join(","));
-        let _ = pack.add_blockstate_json(&format!("minecraft:{kind}"), &bs);
-    }
-
-    for (kind, face_tex) in [
-        ("normal", "minecraft:block/piston_top"),
-        ("sticky", "minecraft:block/piston_top_sticky"),
-    ] {
-        let head = format!(
-            r##"{{"textures":{{"face":"{face_tex}","wood":"minecraft:block/oak_planks"}},"elements":[{{"from":[0,0,0],"to":[16,16,4],"faces":{{"north":{{"texture":"#face"}},"south":{{"texture":"#wood"}},"up":{{"texture":"#wood"}},"down":{{"texture":"#wood"}},"west":{{"texture":"#wood"}},"east":{{"texture":"#wood"}}}}}},{{"from":[6,6,4],"to":[10,10,20],"faces":{{"up":{{"texture":"#wood"}},"down":{{"texture":"#wood"}},"west":{{"texture":"#wood"}},"east":{{"texture":"#wood"}}}}}}]}}"##
-        );
-        let head_short = format!(
-            r##"{{"textures":{{"face":"{face_tex}","wood":"minecraft:block/oak_planks"}},"elements":[{{"from":[0,0,0],"to":[16,16,4],"faces":{{"north":{{"texture":"#face"}},"south":{{"texture":"#wood"}},"up":{{"texture":"#wood"}},"down":{{"texture":"#wood"}},"west":{{"texture":"#wood"}},"east":{{"texture":"#wood"}}}}}},{{"from":[6,6,4],"to":[10,10,16],"faces":{{"up":{{"texture":"#wood"}},"down":{{"texture":"#wood"}},"west":{{"texture":"#wood"}},"east":{{"texture":"#wood"}}}}}}]}}"##
-        );
-        let _ = pack.add_model_json(&format!("minecraft:block/piston_head_{kind}"), &head);
-        let _ = pack.add_model_json(&format!("minecraft:block/piston_head_{kind}_short"), &head_short);
-    }
-    {
-        let mut variants = Vec::new();
-        for (facing, rx, ry) in [
-            ("north", 0, 0),
-            ("east", 0, 90),
-            ("south", 0, 180),
-            ("west", 0, 270),
-            ("up", 270, 0),
-            ("down", 90, 0),
-        ] {
-            for kind in ["normal", "sticky"] {
-                variants.push(format!(
-                    r##""facing={facing},short=false,type={kind}":{{"model":"minecraft:block/piston_head_{kind}","x":{rx},"y":{ry}}}"##
-                ));
-                variants.push(format!(
-                    r##""facing={facing},short=true,type={kind}":{{"model":"minecraft:block/piston_head_{kind}_short","x":{rx},"y":{ry}}}"##
-                ));
-            }
-        }
-        let bs = format!(r##"{{"variants":{{{}}}}}"##, variants.join(","));
-        let _ = pack.add_blockstate_json("minecraft:piston_head", &bs);
-    }
+    // 5g. Piston bodies, moving heads and shafts.
+    pistons::register(&mut pack);
 
     // 5h. Comparator (3D slab + triangle + 2 rear torch pegs + front compare/subtract peg)
     for (mode, front_lit) in [("compare", false), ("subtract", true)] {
@@ -1220,6 +1124,9 @@ pub(crate) fn build_builtin_procedural_pack() -> ResourcePackSource {
     ];
     for (idx, (color, rgb)) in colors.iter().enumerate() {
         let salt = 200 + idx as u32 * 7;
+        let glass = format!("{color}_stained_glass");
+        add_cube_all(&mut pack, &glass, mechanisms::glass(*rgb));
+        mechanisms::pane(&mut pack, &glass);
         add_cube_all(&mut pack, &format!("{color}_concrete"), solid_speckle(*rgb, 5.0, salt));
         add_cube_all(&mut pack, &format!("{color}_wool"), solid_speckle(*rgb, 14.0, salt + 1));
         let terra = [
@@ -1231,5 +1138,6 @@ pub(crate) fn build_builtin_procedural_pack() -> ResourcePackSource {
     }
     add_cube_all(&mut pack, "terracotta", solid_speckle([152.0, 94.0, 68.0], 10.0, 330));
 
+    mechanisms::register(&mut pack);
     pack
 }

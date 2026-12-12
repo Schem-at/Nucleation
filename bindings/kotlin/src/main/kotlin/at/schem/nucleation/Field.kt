@@ -12,8 +12,11 @@ internal interface FieldLib: Library {
     fun Field_coord_y(): Pointer
     fun Field_coord_z(): Pointer
     fun Field_from_schematic(schematic: Pointer, pad: FFIUint32): ResultPointerInt
+    fun Field_from_schematic_with_limit(schematic: Pointer, pad: FFIUint32, maxSampleVolume: FFIUint64): ResultPointerInt
     fun Field_from_glb_bytes(bytes: Slice, maxDim: FFIUint32, pad: FFIUint32): ResultPointerInt
+    fun Field_from_glb_bytes_with_limit(bytes: Slice, maxDim: FFIUint32, pad: FFIUint32, maxSampleVolume: FFIUint64): ResultPointerInt
     fun Field_from_obj_str(objText: Slice, maxDim: FFIUint32, pad: FFIUint32): ResultPointerInt
+    fun Field_from_obj_str_with_limit(objText: Slice, maxDim: FFIUint32, pad: FFIUint32, maxSampleVolume: FFIUint64): ResultPointerInt
     fun Field_sphere(radius: Float): ResultPointerInt
     fun Field_box_shape(halfX: Float, halfY: Float, halfZ: Float, rounding: Float): ResultPointerInt
     fun Field_ellipsoid(radiusX: Float, radiusY: Float, radiusZ: Float): ResultPointerInt
@@ -107,7 +110,9 @@ internal interface FieldLib: Library {
     fun Field_output_range(handle: Pointer): ResultFieldRangeNativeInt
     fun Field_distance_kind(handle: Pointer): Int
     fun Field_to_shape(handle: Pointer): ResultPointerInt
+    fun Field_to_shape_with_limit(handle: Pointer, maxSampleVolume: FFIUint64): ResultPointerInt
     fun Field_to_shape_bounded(handle: Pointer, minX: Int, minY: Int, minZ: Int, maxX: Int, maxY: Int, maxZ: Int): ResultPointerInt
+    fun Field_to_shape_bounded_with_limit(handle: Pointer, minX: Int, minY: Int, minZ: Int, maxX: Int, maxY: Int, maxZ: Int, maxSampleVolume: FFIUint64): ResultPointerInt
     fun Field_from_json(json: Slice): ResultPointerInt
     fun Field_to_json(handle: Pointer, write: Pointer): ResultUnitInt
 }
@@ -208,6 +213,24 @@ class Field internal constructor (
         }
         @JvmStatic
 
+        /** Convert any existing Minecraft schematic into a smooth, composable
+        *3D signed distance field with an explicit sampling volume limit.
+        */
+        fun fromSchematicWithLimit(schematic: Schematic, pad: UInt, maxSampleVolume: ULong): Result<Field> {
+
+            val returnVal = lib.Field_from_schematic_with_limit(schematic.handle, FFIUint32(pad), FFIUint64(maxSampleVolume));
+            val nativeOkVal = returnVal.getNativeOk();
+            if (nativeOkVal != null) {
+                val selfEdges: List<Any> = listOf()
+                val handle = nativeOkVal
+                val returnOpaque = Field(handle, selfEdges, true)
+                return returnOpaque.ok()
+            } else {
+                return NucleationErrorError(NucleationError.fromNative(returnVal.getNativeErr()!!)).err()
+            }
+        }
+        @JvmStatic
+
         /** Convert binary glTF (`.glb`) bytes into a composable 3D signed
         *distance field fitted to `max_dim` blocks along its longest axis.
         */
@@ -231,6 +254,29 @@ class Field internal constructor (
         }
         @JvmStatic
 
+        /** Convert binary glTF (`.glb`) bytes into a composable 3D signed
+        *distance field with an explicit sampling volume limit.
+        */
+        fun fromGlbBytesWithLimit(bytes: UByteArray, maxDim: UInt, pad: UInt, maxSampleVolume: ULong): Result<Field> {
+            val bytesSliceMemory = PrimitiveArrayTools.borrow(bytes)
+
+            val returnVal = lib.Field_from_glb_bytes_with_limit(bytesSliceMemory.slice, FFIUint32(maxDim), FFIUint32(pad), FFIUint64(maxSampleVolume));
+            try {
+                val nativeOkVal = returnVal.getNativeOk();
+                if (nativeOkVal != null) {
+                    val selfEdges: List<Any> = listOf()
+                    val handle = nativeOkVal
+                    val returnOpaque = Field(handle, selfEdges, true)
+                    return returnOpaque.ok()
+                } else {
+                    return NucleationErrorError(NucleationError.fromNative(returnVal.getNativeErr()!!)).err()
+                }
+            } finally {
+                bytesSliceMemory.close()
+            }
+        }
+        @JvmStatic
+
         /** Convert a Wavefront `.obj` string into a composable 3D signed
         *distance field fitted to `max_dim` blocks along its longest axis.
         */
@@ -238,6 +284,29 @@ class Field internal constructor (
             val objTextSliceMemory = PrimitiveArrayTools.borrowUtf8(objText)
 
             val returnVal = lib.Field_from_obj_str(objTextSliceMemory.slice, FFIUint32(maxDim), FFIUint32(pad));
+            try {
+                val nativeOkVal = returnVal.getNativeOk();
+                if (nativeOkVal != null) {
+                    val selfEdges: List<Any> = listOf()
+                    val handle = nativeOkVal
+                    val returnOpaque = Field(handle, selfEdges, true)
+                    return returnOpaque.ok()
+                } else {
+                    return NucleationErrorError(NucleationError.fromNative(returnVal.getNativeErr()!!)).err()
+                }
+            } finally {
+                objTextSliceMemory.close()
+            }
+        }
+        @JvmStatic
+
+        /** Convert a Wavefront `.obj` string into a composable 3D signed
+        *distance field with an explicit sampling volume limit.
+        */
+        fun fromObjStrWithLimit(objText: String, maxDim: UInt, pad: UInt, maxSampleVolume: ULong): Result<Field> {
+            val objTextSliceMemory = PrimitiveArrayTools.borrowUtf8(objText)
+
+            val returnVal = lib.Field_from_obj_str_with_limit(objTextSliceMemory.slice, FFIUint32(maxDim), FFIUint32(pad), FFIUint64(maxSampleVolume));
             try {
                 val nativeOkVal = returnVal.getNativeOk();
                 if (nativeOkVal != null) {
@@ -1502,9 +1571,37 @@ class Field internal constructor (
         }
     }
 
+    fun toShapeWithLimit(maxSampleVolume: ULong): Result<Shape> {
+
+        val returnVal = lib.Field_to_shape_with_limit(handle, FFIUint64(maxSampleVolume));
+        val nativeOkVal = returnVal.getNativeOk();
+        if (nativeOkVal != null) {
+            val selfEdges: List<Any> = listOf()
+            val handle = nativeOkVal
+            val returnOpaque = Shape(handle, selfEdges, true)
+            return returnOpaque.ok()
+        } else {
+            return NucleationErrorError(NucleationError.fromNative(returnVal.getNativeErr()!!)).err()
+        }
+    }
+
     fun toShapeBounded(minX: Int, minY: Int, minZ: Int, maxX: Int, maxY: Int, maxZ: Int): Result<Shape> {
 
         val returnVal = lib.Field_to_shape_bounded(handle, minX, minY, minZ, maxX, maxY, maxZ);
+        val nativeOkVal = returnVal.getNativeOk();
+        if (nativeOkVal != null) {
+            val selfEdges: List<Any> = listOf()
+            val handle = nativeOkVal
+            val returnOpaque = Shape(handle, selfEdges, true)
+            return returnOpaque.ok()
+        } else {
+            return NucleationErrorError(NucleationError.fromNative(returnVal.getNativeErr()!!)).err()
+        }
+    }
+
+    fun toShapeBoundedWithLimit(minX: Int, minY: Int, minZ: Int, maxX: Int, maxY: Int, maxZ: Int, maxSampleVolume: ULong): Result<Shape> {
+
+        val returnVal = lib.Field_to_shape_bounded_with_limit(handle, minX, minY, minZ, maxX, maxY, maxZ, FFIUint64(maxSampleVolume));
         val nativeOkVal = returnVal.getNativeOk();
         if (nativeOkVal != null) {
             val selfEdges: List<Any> = listOf()

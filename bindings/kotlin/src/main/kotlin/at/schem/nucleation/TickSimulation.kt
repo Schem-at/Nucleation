@@ -16,12 +16,16 @@ internal interface TickSimulationLib: Library {
     fun TickSimulation_set_rng_seed(handle: Pointer, seed: Long): Unit
     fun TickSimulation_step(handle: Pointer): Unit
     fun TickSimulation_run(handle: Pointer, ticks: FFIUint32): Unit
+    fun TickSimulation_run_checked(handle: Pointer, ticks: FFIUint32): ResultUnitInt
+    fun TickSimulation_refusal_detail(handle: Pointer, write: Pointer): Unit
     fun TickSimulation_run_until_quiescent(handle: Pointer, budget: FFIUint32): Byte
     fun TickSimulation_tick_count(handle: Pointer): FFIUint32
     fun TickSimulation_is_quiescent(handle: Pointer): Byte
     fun TickSimulation_use_block(handle: Pointer, x: Int, y: Int, z: Int): Unit
     fun TickSimulation_place_block(handle: Pointer, x: Int, y: Int, z: Int, state: Slice): ResultUnitInt
     fun TickSimulation_get_block(handle: Pointer, x: Int, y: Int, z: Int, write: Pointer): Unit
+    fun TickSimulation_has_block_collision(handle: Pointer, x1: Int, y1: Int, z1: Int, x2: Int, y2: Int, z2: Int): ResultByteInt
+    fun TickSimulation_measure_aperture_json(handle: Pointer, x1: Int, y1: Int, z1: Int, x2: Int, y2: Int, z2: Int, ticks: FFIUint32, requiredTicks: FFIUint32, write: Pointer): ResultUnitInt
     fun TickSimulation_read_probes(handle: Pointer, positionsJson: Slice, write: Pointer): ResultUnitInt
     fun TickSimulation_conduction_trace(handle: Pointer, x: Int, y: Int, z: Int, write: Pointer): Unit
     fun TickSimulation_bake_to(handle: Pointer, schematic: Pointer): FFIUint32
@@ -322,7 +326,7 @@ class TickSimulation internal constructor (
 
     }
 
-    /** Advance one game tick.
+    /** Advance one game tick. See `run_checked` to propagate stops as errors.
     */
     fun step(): Unit {
 
@@ -330,12 +334,38 @@ class TickSimulation internal constructor (
 
     }
 
-    /** Advance `ticks` game ticks.
+    /** Advance up to `ticks` game ticks. For new callers, `run_checked`
+    *additionally propagates any early stop as a simulation error.
     */
     fun run(ticks: UInt): Unit {
 
         val returnVal = lib.TickSimulation_run(handle, FFIUint32(ticks));
 
+    }
+
+    /** Advance exactly `ticks` game ticks, or fail with a reason in
+    *`last_error_detail`. A refused tick does not increment the clock.
+    */
+    fun runChecked(ticks: UInt): Result<Unit> {
+
+        val returnVal = lib.TickSimulation_run_checked(handle, FFIUint32(ticks));
+        val nativeOkVal = returnVal.getNativeOk();
+        if (nativeOkVal != null) {
+            return Unit.ok()
+        } else {
+            return NucleationErrorError(NucleationError.fromNative(returnVal.getNativeErr()!!)).err()
+        }
+    }
+
+    /** Persistent reason for a runtime refusal, empty for a runnable world.
+    *Restore a checkpoint predating the refusal before continuing.
+    */
+    fun refusalDetail(): String {
+        val write = DW.lib.diplomat_buffer_write_create(0)
+        val returnVal = lib.TickSimulation_refusal_detail(handle, write);
+
+        val returnString = DW.writeToString(write)
+        return returnString
     }
 
     /** Run until nothing is scheduled or `budget` ticks pass. Returns
@@ -403,6 +433,40 @@ class TickSimulation internal constructor (
 
         val returnString = DW.writeToString(write)
         return returnString
+    }
+
+    /** Whether a block collision shape intersects the inclusive box between
+    *two local block positions. Both corners must be in the simulation.
+    *Includes piston motion and shapes extending from neighbouring cells.
+    *Uses the selected version's physics tables and excludes entities.
+    */
+    fun hasBlockCollision(x1: Int, y1: Int, z1: Int, x2: Int, y2: Int, z2: Int): Result<Boolean> {
+
+        val returnVal = lib.TickSimulation_has_block_collision(handle, x1, y1, z1, x2, y2, z2);
+        val nativeOkVal = returnVal.getNativeOk();
+        if (nativeOkVal != null) {
+            return (nativeOkVal > 0).ok()
+        } else {
+            return NucleationErrorError(NucleationError.fromNative(returnVal.getNativeErr()!!)).err()
+        }
+    }
+
+    /** Advance the simulation for `ticks` and report collision clearance
+    *in the inclusive local box. Tick +1 is the first completed tick.
+    *`stable_clear_tick` is null without an obstruction followed by
+    *at least `required_ticks` clear samples through the end.
+    */
+    fun measureApertureJson(x1: Int, y1: Int, z1: Int, x2: Int, y2: Int, z2: Int, ticks: UInt, requiredTicks: UInt): Result<String> {
+        val write = DW.lib.diplomat_buffer_write_create(0)
+        val returnVal = lib.TickSimulation_measure_aperture_json(handle, x1, y1, z1, x2, y2, z2, FFIUint32(ticks), FFIUint32(requiredTicks), write);
+        val nativeOkVal = returnVal.getNativeOk();
+        if (nativeOkVal != null) {
+
+            val returnString = DW.writeToString(write)
+            return returnString.ok()
+        } else {
+            return NucleationErrorError(NucleationError.fromNative(returnVal.getNativeErr()!!)).err()
+        }
     }
 
     /** Batched block-state reads: `positions_json` is `[[x,y,z], ...]`,

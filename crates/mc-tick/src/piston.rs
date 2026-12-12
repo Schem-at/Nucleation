@@ -693,6 +693,24 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
                 qc.join(" ")
             );
         }
+        // An unextended base can only request extension. If that precise
+        // event is already pending, neither a fresh power lookup nor another
+        // push plan can affect the queue. Dispatch still rechecks the world.
+        // Retractions can change kind mid-stroke and must always reevaluate.
+        // Limit this check to recent events. Older duplicates are still
+        // handled by EventQueue::push without scanning a long queue twice.
+        if !self.extended
+            && ctx.events.peek().iter().rev().take(8).any(|event| {
+                event.pos == pos
+                    && event.id == TRIGGER_EXTEND
+                    && event.param == self.facing as u8
+                    && event.block == ctx.world.get(pos)
+            })
+            && crate::diagnostics::trace_events().is_none()
+            && crate::diagnostics::trace_power().is_none()
+        {
+            return;
+        }
         let powered = self.is_powered(ctx.world, ctx.comparator_out, pos);
         if powered == self.extended {
             return;
@@ -1492,6 +1510,47 @@ mod tests {
             Phase::BlockTicks < Phase::BlockEvents,
             "and events run later"
         );
+    }
+
+    #[test]
+    fn pending_extension_only_suppresses_identical_requests_until_dispatch() {
+        let mut w = world();
+        let mut t = TickQueue::new();
+        let mut e = EventQueue::new();
+        let s = StateRegistry::new();
+        let pos = Pos::new(0, 1, 0);
+        w.set(pos, RETRACTED);
+        w.set(pos.offset(Dir::Up), LEVER);
+        let p = piston(false, false);
+        #[cfg(feature = "experiment-update-pool")]
+        let mut pool = crate::behaviour::UpdatePool::default();
+        #[cfg(feature = "experiment-update-arena")]
+        let mut arena = crate::behaviour::UpdateArena::default();
+        let mut ctx = run(
+            &mut w,
+            &mut t,
+            &mut e,
+            &s,
+            #[cfg(feature = "experiment-update-pool")]
+            &mut pool,
+            #[cfg(feature = "experiment-update-arena")]
+            &mut arena,
+        );
+        ctx.queue_event(pos, TRIGGER_EXTEND, Dir::West as u8);
+        ctx.queue_event(pos, TRIGGER_CONTRACT, Dir::East as u8);
+        p.on_neighbor_changed(&mut ctx, pos, Dir::Up);
+        p.on_neighbor_changed(&mut ctx, pos, Dir::North);
+        let queued = ctx.events.take();
+        assert_eq!(queued.len(), 3);
+        assert_eq!(queued[2].id, TRIGGER_EXTEND);
+        assert_eq!(queued[2].param, Dir::East as u8);
+        // A removed event may be queued again, and a change of power
+        // before dispatch must still prevent motion.
+        p.on_neighbor_changed(&mut ctx, pos, Dir::Up);
+        assert_eq!(ctx.events.take(), [queued[2]]);
+        ctx.world.set(pos.offset(Dir::Up), StateId::AIR);
+        assert!(!p.on_block_event(&mut ctx, pos, TRIGGER_EXTEND, Dir::East as u8));
+        assert_eq!(ctx.world.get(pos), RETRACTED);
     }
 
     #[test]
@@ -2741,6 +2800,18 @@ pub fn shove_shape_boxes(
     progress: f64,
     source_piston: bool,
 ) -> Vec<SweptBox> {
+    shove_shape_with_parts(destination, sweep, progress, source_piston, None)
+}
+
+/// Passing a measured shape also selects the 1.20 head decomposition.
+/// Older servers use the swept AABBs directly, without the point gate.
+pub(crate) fn shove_shape_with_parts(
+    destination: Pos,
+    sweep: Sweep,
+    progress: f64,
+    source_piston: bool,
+    parts: Option<&[ShapeBox]>,
+) -> Vec<SweptBox> {
     let facing = if sweep.extending {
         sweep.travel
     } else {
@@ -2763,8 +2834,19 @@ pub fn shove_shape_boxes(
     origin[axis] += behind * sign;
     let local: Vec<(ShapeBox, bool)> = if source_piston {
         let short = !sweep.extending && progress > 0.25;
-        let [plate, arm] = head_shape_boxes(facing, short);
-        vec![(plate, false), (arm, true)]
+        if parts.is_some() {
+            crate::collision::Shape::head(facing, short)
+                .parts
+                .iter()
+                .copied()
+                .map(|part| (part, false))
+                .collect()
+        } else {
+            let [plate, arm] = head_shape_boxes(facing, short);
+            vec![(plate, false), (arm, true)]
+        }
+    } else if let Some(parts) = parts {
+        parts.iter().map(|&part| (part, false)).collect()
     } else {
         vec![(([0.0; 3], [1.0; 3]), false)]
     };

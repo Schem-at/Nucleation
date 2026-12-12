@@ -143,6 +143,11 @@ pub struct Rail {
 /// One minecart.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MinecartState {
+    /// Entity.NoGravity affects only the gravity impulse.
+    pub no_gravity: bool,
+    /// A previous move touched a cobweb. Scale the next displacement and
+    /// clear velocity before collision, even if that move comes from a piston.
+    pub web_stuck: bool,
     /// Trace-stable id, from the shared entity counter.
     pub id: u32,
     /// e.g. `minecraft:minecart`.
@@ -240,6 +245,21 @@ pub fn cart_container_slots(kind: &str) -> Option<u32> {
     }
 }
 
+pub(crate) fn touches_cobweb(pos: [f64; 3], web: impl Fn(Pos) -> bool) -> bool {
+    let (min, max) = cart_aabb(pos);
+    let range = |i: usize| (min[i] + 1.0e-5).floor() as i32..=(max[i] - 1.0e-5).floor() as i32;
+    for x in range(0) {
+        for y in range(1) {
+            for z in range(2) {
+                if web(Pos::new(x, y, z)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// A minecart's collision box, from its bottom-centre position.
 pub fn cart_aabb(pos: [f64; 3]) -> ([f64; 3], [f64; 3]) {
     (
@@ -259,8 +279,14 @@ fn move_cart(
     world: &dyn CollisionWorld,
     movement: [f64; 3],
     obstacles: &[([f64; 3], [f64; 3])],
-) {
+) -> bool {
     let (min, max) = cart_aabb(cart.pos);
+    let movement = if std::mem::take(&mut cart.web_stuck) {
+        cart.vel = [0.0; 3];
+        std::array::from_fn(|i| movement[i] * crate::entity::WEB_MULTIPLIER[i])
+    } else {
+        movement
+    };
     let (clipped, hit) = crate::entity::collide_move_among(world, min, max, movement, obstacles);
     // Vanilla applies a movement once it exceeds 1e-7 in *length*. The obvious
     // reading — `lengthSqr() > 1.0E-7` — is too coarse by seven orders of
@@ -272,12 +298,36 @@ fn move_cart(
     // is false. That is what makes a nan cart immovable by anything but a
     // piston, and it survives this change.
     let sqr = clipped[0] * clipped[0] + clipped[1] * clipped[1] + clipped[2] * clipped[2];
-    if sqr > 1.0e-14 {
-        cart.pos[0] += clipped[0];
-        cart.pos[1] += clipped[1];
-        cart.pos[2] += clipped[2];
+    // 1.20's Entity.move compares lengthSqr() directly to 1e-7.
+    let legacy = world.legacy_cart_physics();
+    let threshold = if legacy { 1e-7 } else { 1e-14 };
+    if sqr > threshold {
+        let origin = if legacy {
+            world.physics_origin()
+        } else {
+            [0.0; 3]
+        };
+        for axis in 0..3 {
+            cart.pos[axis] = (cart.pos[axis] + origin[axis] + clipped[axis]) - origin[axis];
+        }
     }
+    cart.web_stuck = touches_cobweb(cart.pos, |pos| world.is_web(pos));
     cart.on_ground = hit[1] && movement[1] < 0.0;
+    // The 1.20 server accepts non-finite velocities here and uses
+    // Mth.equal only on the horizontal axes.
+    if legacy {
+        let factor = world.movement_factor(cart.pos);
+        cart.vel[0] *= factor;
+        cart.vel[2] *= factor;
+        for axis in 0..3 {
+            if hit[axis] && (axis == 1 || (movement[axis] - clipped[axis]).abs() >= 1e-5) {
+                cart.vel[axis] *= 0.0;
+            }
+        }
+        return hit[1]
+            || (movement[0] - clipped[0]).abs() >= 1e-5
+            || (movement[2] - clipped[2]).abs() >= 1e-5;
+    }
     // Through `set_delta`, because vanilla zeroes a clipped axis with
     // `setDeltaMovement` like everything else: if the cart's other components
     // are non-finite the write is refused and a NaN cart keeps its NaN rather
@@ -308,6 +358,7 @@ fn move_cart(
     if hit[2] {
         set_delta(cart, [cart.vel[0], cart.vel[1], cart.vel[2] * 0.0]);
     }
+    hit.into_iter().any(|h| h)
 }
 
 /// One cart tick — `OldMinecartBehavior.tick`, server side, riderless.
@@ -338,7 +389,15 @@ pub fn tick_minecart_blocked(
     // `piston_entity` capture reads its nan cart's velocity as `(0, 0, NaN)`
     // on every one of thirty ticks, never `(0, -0.04, NaN)`, which is what a
     // direct subtraction here produced.
-    set_delta(cart, [cart.vel[0], cart.vel[1] - CART_GRAVITY, cart.vel[2]]);
+    // Entity.applyGravity skips the entire velocity write at zero gravity.
+    // The cart still moves, collides, takes drag and pushes its neighbours.
+    if !cart.no_gravity {
+        if world.legacy_cart_physics() {
+            cart.vel[1] -= CART_GRAVITY;
+        } else {
+            set_delta(cart, [cart.vel[0], cart.vel[1] - CART_GRAVITY, cart.vel[2]]);
+        }
+    }
     let rail_pos = rail_block_pos(cart, world);
     match world.rail(rail_pos) {
         Some(rail) => {
@@ -388,10 +447,8 @@ pub fn tick_minecart_blocked(
 /// are one list rather than two because vanilla's `Entity.collide` takes one
 /// list: whichever is nearer wins, per axis, with no ordering between them.
 ///
-/// A cart's own passenger may be in `bodies` and is harmless: its box overlaps
-/// the cart's on every axis, and [`crate::entity::collide_move_among`] only
-/// clips a box the mover is *outside* of. Pinned by
-/// `a_cart_is_not_stopped_by_the_rider_sitting_on_it`.
+/// Exclude the moving cart's own passenger. Even though their boxes
+/// normally overlap, a piston can separate them until the next vehicle tick.
 pub fn tick_minecart_among(
     carts: &mut [MinecartState],
     index: usize,
@@ -438,8 +495,13 @@ fn come_off_track(
     world: &dyn CollisionWorld,
     obstacles: &[([f64; 3], [f64; 3])],
 ) {
-    cart.vel[0] = cart.vel[0].clamp(-MAX_SPEED, MAX_SPEED);
-    cart.vel[2] = cart.vel[2].clamp(-MAX_SPEED, MAX_SPEED);
+    let speed = if world.legacy_cart_physics() && cart.kind == "minecraft:furnace_minecart" {
+        0.2
+    } else {
+        MAX_SPEED
+    };
+    cart.vel[0] = cart.vel[0].clamp(-speed, speed);
+    cart.vel[2] = cart.vel[2].clamp(-speed, speed);
     if cart.on_ground {
         for axis in &mut cart.vel {
             *axis *= 0.5;
@@ -447,9 +509,62 @@ fn come_off_track(
     }
     move_cart(cart, world, cart.vel, obstacles);
     if !cart.on_ground {
+        let drag = if world.legacy_cart_physics() {
+            0.95
+        } else {
+            f64::from(CART_AIR_DRAG)
+        };
         for axis in &mut cart.vel {
-            *axis *= f64::from(CART_AIR_DRAG);
+            *axis *= drag;
         }
+    }
+}
+
+/// 24w33a's `NewMinecartBehavior` delegates off-rail travel to
+/// `AbstractMinecart.comeOffTrack`, but pushes inside `move` *before* air
+/// resistance and yaw update. Only a collision starts the contact search.
+/// The experimental rail iteration algorithm is refused at import.
+pub(crate) fn tick_experimental_off_rail(
+    carts: &mut [MinecartState],
+    index: usize,
+    world: &dyn CollisionWorld,
+    obstacles: &[([f64; 3], [f64; 3])],
+) {
+    let cart = &mut carts[index];
+    let before = cart.pos;
+    cart.on_rails = false;
+    if !cart.no_gravity {
+        cart.vel[1] -= CART_GRAVITY;
+    }
+    let speed = if cart.kind == "minecraft:furnace_minecart" {
+        0.2
+    } else {
+        MAX_SPEED
+    };
+    cart.vel[0] = cart.vel[0].clamp(-speed, speed);
+    cart.vel[2] = cart.vel[2].clamp(-speed, speed);
+    if cart.on_ground {
+        for v in &mut cart.vel {
+            *v *= 0.5;
+        }
+    }
+    if move_cart(cart, world, cart.vel, obstacles) {
+        experimental_contact(carts, index);
+    }
+
+    let cart = &mut carts[index];
+    if !cart.on_ground {
+        for v in &mut cart.vel {
+            *v *= 0.95;
+        }
+    }
+    let distance = (0..3)
+        .map(|i| (cart.pos[i] - before[i]).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    if distance > f64::from(1e-5_f32) && horizontal(cart.vel) > 0.0 {
+        // As for the old yaw, a 180-degree flip preserves the push gate.
+        cart.yaw = f64::from(180.0_f32 - cart.vel[2].atan2(cart.vel[0]).to_degrees() as f32);
     }
 }
 
@@ -633,12 +748,25 @@ const PUSH_ALIGNMENT: f64 = 0.8;
 
 /// Whether `a`'s push search box reaches `b` — `getBoundingBox().inflate(0.2, 0, 0.2)`
 /// against `b`'s box, vanilla's strict `AABB.intersects`.
-fn push_boxes_overlap(a: &MinecartState, b: &MinecartState) -> bool {
+fn push_boxes_overlap(a: &MinecartState, b: &MinecartState, inflate: [f64; 3]) -> bool {
     let (amin, amax) = cart_aabb(a.pos);
     let (bmin, bmax) = cart_aabb(b.pos);
-    let inflate = [PUSH_INFLATE, 0.0, PUSH_INFLATE];
     (0..3).all(|axis| {
         amin[axis] - inflate[axis] < bmax[axis] && amax[axis] + inflate[axis] > bmin[axis]
+    })
+}
+
+/// A loaded cart already moving inside another cart needs the world's
+/// original entity order to resolve the initial shove. Crops lose that
+/// order. NaN carts have separate, measured loading rules.
+pub(crate) fn moving_overlap(carts: &[MinecartState]) -> Option<&MinecartState> {
+    carts.iter().find(|cart| {
+        !cart.removed
+            && cart.vel.iter().all(|v| v.is_finite())
+            && (cart.vel[0] != 0.0 || cart.vel[2] != 0.0)
+            && carts.iter().any(|other| {
+                other.id != cart.id && !other.removed && push_boxes_overlap(cart, other, [0.0; 3])
+            })
     })
 }
 
@@ -672,7 +800,7 @@ fn push_boxes_overlap(a: &MinecartState, b: &MinecartState) -> bool {
 /// scale alone, and `if (dot < 0.8) return` does **not** return on NaN, so a
 /// NaN-positioned cart still pushes. Do not "simplify" any of these into
 /// `f64::min`/`max` or `clamp`, which discard NaN where Java propagates it.
-fn push(this: &mut MinecartState, other: &mut MinecartState) {
+fn push(this: &mut MinecartState, other: &mut MinecartState, legacy: bool) {
     let raw_x = other.pos[0] - this.pos[0];
     let raw_z = other.pos[2] - this.pos[2];
     let sq = raw_x * raw_x + raw_z * raw_z;
@@ -714,8 +842,33 @@ fn push(this: &mut MinecartState, other: &mut MinecartState) {
 
     let (tx, tz) = (this.vel[0], this.vel[2]);
     let (ox, oz) = (other.vel[0], other.vel[2]);
+    // AbstractMinecart.push (1.20.1–4) treats an unfuelled furnace cart
+    // as the heavy cart too. The other gets its full horizontal velocity
+    // plus the impulse. Two furnace carts take the ordinary mean below.
+    if legacy {
+        let heavy = this.kind == "minecraft:furnace_minecart";
+        if heavy != (other.kind == "minecraft:furnace_minecart") {
+            let (engine, light, sign) = if heavy {
+                (this, other, 1.0)
+            } else {
+                (other, this, -1.0)
+            };
+            light.vel[0] = light.vel[0] * 0.2 + (engine.vel[0] + sign * d0);
+            light.vel[2] = light.vel[2] * 0.2 + (engine.vel[2] + sign * d1);
+            engine.vel[0] *= 0.95;
+            engine.vel[2] *= 0.95;
+            return;
+        }
+    }
     let mid_x = (ox + tx) / 2.0;
     let mid_z = (oz + tz) / 2.0;
+    if legacy {
+        this.vel[0] = tx * 0.2 + (mid_x - d0);
+        this.vel[2] = tz * 0.2 + (mid_z - d1);
+        other.vel[0] = ox * 0.2 + (mid_x + d0);
+        other.vel[2] = oz * 0.2 + (mid_z + d1);
+        return;
+    }
     // Vanilla writes this as two calls each, and the split is observable
     // through `set_delta`: the scale lands, the add is refused.
     //   this.setDeltaMovement(v.multiply(0.2, 1.0, 0.2));
@@ -804,6 +957,29 @@ fn set_delta(cart: &mut MinecartState, velocity: [f64; 3]) {
 /// `cart_triad` (11) and `cart_gap` (21).
 #[must_use]
 pub fn push_neighbours(carts: &mut [MinecartState], index: usize) -> usize {
+    push_neighbours_versioned(carts, index, false)
+}
+
+pub(crate) fn push_neighbours_versioned(
+    carts: &mut [MinecartState],
+    index: usize,
+    legacy: bool,
+) -> usize {
+    push_within(carts, index, legacy, [PUSH_INFLATE, 0.0, PUSH_INFLATE])
+}
+
+/// Also used on piston displacement. In 24w33a this check lives in
+/// AbstractMinecart.move, so the mover type can be PISTON as well as SELF.
+pub(crate) fn experimental_contact(carts: &mut [MinecartState], index: usize) {
+    push_within(carts, index, true, [1e-7; 3]);
+}
+
+fn push_within(
+    carts: &mut [MinecartState],
+    index: usize,
+    legacy: bool,
+    inflate: [f64; 3],
+) -> usize {
     if carts[index].removed {
         return 0;
     }
@@ -812,12 +988,12 @@ pub fn push_neighbours(carts: &mut [MinecartState], index: usize) -> usize {
         if other == index || carts[other].removed {
             continue;
         }
-        if !push_boxes_overlap(&carts[index], &carts[other]) {
+        if !push_boxes_overlap(&carts[index], &carts[other], inflate) {
             continue;
         }
         pushed += 1;
         let (this, arg) = pair_mut(carts, other, index);
-        push(this, arg);
+        push(this, arg, legacy);
     }
     pushed
 }
@@ -912,6 +1088,8 @@ mod tests {
             kind: "minecraft:minecart".into(),
             pos: [0.5, 0.0625, 0.5],
             vel: [f64::NAN, 0.0, 0.0],
+            no_gravity: false,
+            web_stuck: false,
             on_ground: false,
             on_rails: true,
             removed: false,
@@ -949,6 +1127,8 @@ mod tests {
             kind: "minecraft:minecart".into(),
             pos: [0.5, 0.0625, 0.5],
             vel: [0.3, 0.0, 0.0],
+            no_gravity: false,
+            web_stuck: false,
             on_ground: false,
             on_rails: true,
             removed: false,
@@ -980,6 +1160,8 @@ mod tests {
             kind: "minecraft:minecart".into(),
             pos: [x, 1.0625, z],
             vel: [0.0; 3],
+            no_gravity: false,
+            web_stuck: false,
             on_ground: false,
             on_rails: true,
             removed: false,

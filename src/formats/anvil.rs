@@ -199,7 +199,7 @@ impl McaFile {
             let chunk_x = (region_x * 32) + ((i % 32) as i32);
             let chunk_z = (region_z * 32) + ((i / 32) as i32);
 
-            match parse_chunk_nbt(&nbt, chunk_x, chunk_z) {
+            match parse_chunk_nbt(&nbt, chunk_x, chunk_z, false) {
                 Ok(chunk) => {
                     chunks[i as usize] = Some(chunk);
                 }
@@ -319,7 +319,44 @@ fn decompress_chunk(data: &[u8], compression: CompressionType) -> Result<Vec<u8>
     Ok(decompressed)
 }
 
-fn parse_chunk_nbt(nbt: &NbtCompound, chunk_x: i32, chunk_z: i32) -> Result<ChunkData> {
+// A crop is used as a simulation input. A missing list is normal, but
+// silently dropping an unreadable list can remove part of the circuit.
+fn chunk_entries<T>(
+    nbt: &NbtCompound,
+    name: &str,
+    strict: bool,
+    parse: impl Fn(&NbtCompound) -> Result<T>,
+) -> Result<Vec<T>> {
+    let mut entries = Vec::new();
+    let Some(tag) = nbt.inner().get(name) else {
+        return Ok(entries);
+    };
+    let NbtTag::List(list) = tag else {
+        if strict {
+            return Err(format!("{name} is not a list").into());
+        }
+        return Ok(entries);
+    };
+    for tag in list.iter() {
+        if let NbtTag::Compound(data) = tag {
+            match parse(data) {
+                Ok(entry) => entries.push(entry),
+                Err(e) if strict => return Err(e),
+                Err(_) => {}
+            }
+        } else if strict {
+            return Err(format!("non-compound entry in {name} list").into());
+        }
+    }
+    Ok(entries)
+}
+
+fn parse_chunk_nbt(
+    nbt: &NbtCompound,
+    chunk_x: i32,
+    chunk_z: i32,
+    strict: bool,
+) -> Result<ChunkData> {
     let data_version = nbt.get::<_, i32>("DataVersion").unwrap_or(3700);
 
     // Status can be at root level or under "Status"
@@ -332,41 +369,28 @@ fn parse_chunk_nbt(nbt: &NbtCompound, chunk_x: i32, chunk_z: i32) -> Result<Chun
     let z_pos = nbt.get::<_, i32>("zPos").unwrap_or(chunk_z);
     let y_pos = nbt.get::<_, i32>("yPos").unwrap_or(-4);
 
-    // Parse sections
-    let mut sections = Vec::new();
-    if let Ok(section_list) = nbt.get::<_, &NbtList>("sections") {
-        for section_tag in section_list.iter() {
-            if let NbtTag::Compound(section_nbt) = section_tag {
-                if let Ok(section) = parse_section(section_nbt) {
-                    sections.push(section);
-                }
+    let sections = chunk_entries(nbt, "sections", strict, |tag| parse_section(tag, strict))?;
+    let block_entities = chunk_entries(nbt, "block_entities", strict, |tag| {
+        if strict {
+            tag.get::<_, &str>("id")?;
+            for key in ["x", "y", "z"] {
+                tag.get::<_, i32>(key)?;
             }
         }
-    }
-
-    // Parse block entities
-    let mut block_entities = Vec::new();
-    if let Ok(be_list) = nbt.get::<_, &NbtList>("block_entities") {
-        for be_tag in be_list.iter() {
-            if let NbtTag::Compound(be_nbt) = be_tag {
-                if let Ok(be) = parse_block_entity(be_nbt) {
-                    block_entities.push(be);
-                }
-            }
+        parse_block_entity(tag)
+    })?;
+    // Since 1.17 these usually live in an entities/ region of their own.
+    let entities = chunk_entries(nbt, "Entities", strict, |tag| {
+        let e = Entity::from_nbt(tag)?;
+        if strict
+            && ![e.position.0, e.position.1, e.position.2]
+                .into_iter()
+                .all(f64::is_finite)
+        {
+            return Err(format!("non-finite position for {}", e.id).into());
         }
-    }
-
-    // Parse entities (1.17+ stores in separate files, but some chunks still have them)
-    let mut entities = Vec::new();
-    if let Ok(entity_list) = nbt.get::<_, &NbtList>("Entities") {
-        for entity_tag in entity_list.iter() {
-            if let NbtTag::Compound(entity_nbt) = entity_tag {
-                if let Ok(entity) = Entity::from_nbt(entity_nbt) {
-                    entities.push(entity);
-                }
-            }
-        }
-    }
+        Ok(e)
+    })?;
 
     Ok(ChunkData {
         x: x_pos,
@@ -380,12 +404,15 @@ fn parse_chunk_nbt(nbt: &NbtCompound, chunk_x: i32, chunk_z: i32) -> Result<Chun
     })
 }
 
-fn parse_section(section_nbt: &NbtCompound) -> Result<ChunkSection> {
+fn parse_section(section_nbt: &NbtCompound, strict: bool) -> Result<ChunkSection> {
     let y = section_nbt.get::<_, i8>("Y")?;
 
     // Parse block_states compound
     let block_states_compound = match section_nbt.get::<_, &NbtCompound>("block_states") {
         Ok(bs) => bs,
+        Err(e) if strict && section_nbt.inner().contains_key("block_states") => {
+            return Err(e.into())
+        }
         Err(_) => {
             // No block_states = all air section
             return Ok(ChunkSection {
@@ -404,10 +431,16 @@ fn parse_section(section_nbt: &NbtCompound) -> Result<ChunkSection> {
             for tag in palette_list.iter() {
                 if let NbtTag::Compound(compound) = tag {
                     palette.push(BlockState::from_nbt(compound)?);
+                } else if strict {
+                    return Err("non-compound entry in block state palette".into());
                 }
+            }
+            if strict && palette.is_empty() {
+                return Err("empty block state palette".into());
             }
             palette
         }
+        Err(e) if strict => return Err(e.into()),
         Err(_) => {
             vec![BlockState::new("minecraft:air".to_string())]
         }
@@ -419,7 +452,20 @@ fn parse_section(section_nbt: &NbtCompound) -> Result<ChunkSection> {
         vec![0u16; 4096]
     } else {
         match block_states_compound.get::<_, &[i64]>("data") {
-            Ok(packed_data) => unpack_block_states(packed_data, palette.len()),
+            Ok(packed_data) => {
+                if strict {
+                    let bits = ((palette.len() as f64).log2().ceil() as usize).max(4);
+                    if packed_data.len() < 4096_usize.div_ceil(64 / bits) {
+                        return Err("truncated packed block states".into());
+                    }
+                }
+                let states = unpack_block_states(packed_data, palette.len());
+                if strict && states.iter().any(|&i| usize::from(i) >= palette.len()) {
+                    return Err("block state index outside palette".into());
+                }
+                states
+            }
+            Err(e) if strict => return Err(e.into()),
             Err(_) => vec![0u16; 4096],
         }
     };
@@ -1006,6 +1052,16 @@ impl<R: Read + Seek> RegionReader<R> {
     /// Read and parse one chunk by absolute chunk coordinates.
     /// Ok(None) if the chunk is absent from this region.
     pub fn read_chunk(&mut self, cx: i32, cz: i32) -> Result<Option<ChunkData>> {
+        self.read_chunk_impl(cx, cz, false)
+    }
+
+    /// A bounded import cannot silently discard a malformed entity, block
+    /// entity or section inside the selected chunks.
+    pub(crate) fn read_chunk_for_crop(&mut self, cx: i32, cz: i32) -> Result<Option<ChunkData>> {
+        self.read_chunk_impl(cx, cz, true)
+    }
+
+    fn read_chunk_impl(&mut self, cx: i32, cz: i32, strict: bool) -> Result<Option<ChunkData>> {
         let local_x = cx - self.region_x * 32;
         let local_z = cz - self.region_z * 32;
         if !(0..32).contains(&local_x) || !(0..32).contains(&local_z) {
@@ -1015,7 +1071,7 @@ impl<R: Read + Seek> RegionReader<R> {
         debug_assert!(index < 1024, "local chunk index out of range");
         match self.read_chunk_nbt_at(index)? {
             None => Ok(None),
-            Some(nbt) => Ok(Some(parse_chunk_nbt(&nbt, cx, cz)?)),
+            Some(nbt) => Ok(Some(parse_chunk_nbt(&nbt, cx, cz, strict)?)),
         }
     }
 
@@ -1031,6 +1087,11 @@ impl<R: Read + Seek> RegionReader<R> {
         let chunk_len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
         if chunk_len <= 1 {
             return Ok(None);
+        }
+        // A region table has one byte for the sector count. Reject a
+        // larger inline payload before allocating from an invalid header.
+        if chunk_len > 255 * 4096 - 4 {
+            return Err("chunk length exceeds the MCA sector limit".into());
         }
         let compression = CompressionType::from_byte(head[4])?;
         let mut compressed = vec![0u8; (chunk_len as usize) - 1];
@@ -1067,6 +1128,47 @@ pub fn floor_mod(a: i32, b: i32) -> i32 {
 mod tests {
     use super::*;
     use smol_str::SmolStr;
+
+    #[test]
+    fn a_crop_must_not_discard_malformed_chunk_entries() {
+        let mut chunk = NbtCompound::new();
+        assert!(parse_chunk_nbt(&chunk, 0, 0, true).is_ok());
+        for key in ["sections", "block_entities", "Entities"] {
+            for bad in [
+                NbtTag::Int(0),
+                NbtTag::List(NbtList::from(vec![NbtTag::Int(1)])),
+                NbtTag::List(NbtList::from(vec![NbtTag::Compound(NbtCompound::new())])),
+            ] {
+                chunk.insert(key, bad);
+                assert!(parse_chunk_nbt(&chunk, 0, 0, true).is_err(), "{key}");
+                assert!(parse_chunk_nbt(&chunk, 0, 0, false).is_ok());
+            }
+            chunk = NbtCompound::new();
+        }
+    }
+
+    #[test]
+    fn a_crop_must_not_replace_bad_block_states_with_air() {
+        let mut section = NbtCompound::new();
+        section.insert("Y", 0_i8);
+        // A section with only lighting or biomes may omit block_states.
+        assert!(parse_section(&section, true).is_ok());
+        let mut states = NbtCompound::new();
+        let mut air = NbtCompound::new();
+        air.insert("Name", "minecraft:air");
+        let mut stone = NbtCompound::new();
+        stone.insert("Name", "minecraft:stone");
+        states.insert(
+            "palette",
+            NbtList::from(vec![NbtTag::Compound(air), NbtTag::Compound(stone)]),
+        );
+        for data in [vec![0_i64; 255], vec![2; 256]] {
+            states.insert("data", NbtTag::LongArray(data));
+            section.insert("block_states", states.clone());
+            assert!(parse_section(&section, true).is_err());
+            assert!(parse_section(&section, false).is_ok());
+        }
+    }
 
     // ─── Floor division / modulo ────────────────────────────────────────────
 

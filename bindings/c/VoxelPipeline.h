@@ -40,14 +40,26 @@ VoxelPipeline_set_fill_replacing_result VoxelPipeline_set_fill_replacing(VoxelPi
 typedef struct VoxelPipeline_to_schematic_result {union {Schematic* ok; NucleationError err;}; bool is_ok;} VoxelPipeline_to_schematic_result;
 VoxelPipeline_to_schematic_result VoxelPipeline_to_schematic(const VoxelPipeline* self, DiplomatStringView name);
 
+typedef struct VoxelPipeline_to_schematic_with_limit_result {union {Schematic* ok; NucleationError err;}; bool is_ok;} VoxelPipeline_to_schematic_with_limit_result;
+VoxelPipeline_to_schematic_with_limit_result VoxelPipeline_to_schematic_with_limit(const VoxelPipeline* self, DiplomatStringView name, uint64_t max_sample_volume);
+
 typedef struct VoxelPipeline_to_schematic_bounded_result {union {Schematic* ok; NucleationError err;}; bool is_ok;} VoxelPipeline_to_schematic_bounded_result;
 VoxelPipeline_to_schematic_bounded_result VoxelPipeline_to_schematic_bounded(const VoxelPipeline* self, DiplomatStringView name, int32_t min_x, int32_t min_y, int32_t min_z, int32_t max_x, int32_t max_y, int32_t max_z);
+
+typedef struct VoxelPipeline_to_schematic_bounded_with_limit_result {union {Schematic* ok; NucleationError err;}; bool is_ok;} VoxelPipeline_to_schematic_bounded_with_limit_result;
+VoxelPipeline_to_schematic_bounded_with_limit_result VoxelPipeline_to_schematic_bounded_with_limit(const VoxelPipeline* self, DiplomatStringView name, int32_t min_x, int32_t min_y, int32_t min_z, int32_t max_x, int32_t max_y, int32_t max_z, uint64_t max_sample_volume);
 
 typedef struct VoxelPipeline_apply_to_schematic_result {union { NucleationError err;}; bool is_ok;} VoxelPipeline_apply_to_schematic_result;
 VoxelPipeline_apply_to_schematic_result VoxelPipeline_apply_to_schematic(const VoxelPipeline* self, Schematic* schematic);
 
+typedef struct VoxelPipeline_apply_to_schematic_with_limit_result {union { NucleationError err;}; bool is_ok;} VoxelPipeline_apply_to_schematic_with_limit_result;
+VoxelPipeline_apply_to_schematic_with_limit_result VoxelPipeline_apply_to_schematic_with_limit(const VoxelPipeline* self, Schematic* schematic, uint64_t max_sample_volume);
+
 typedef struct VoxelPipeline_apply_to_schematic_bounded_result {union { NucleationError err;}; bool is_ok;} VoxelPipeline_apply_to_schematic_bounded_result;
 VoxelPipeline_apply_to_schematic_bounded_result VoxelPipeline_apply_to_schematic_bounded(const VoxelPipeline* self, Schematic* schematic, int32_t min_x, int32_t min_y, int32_t min_z, int32_t max_x, int32_t max_y, int32_t max_z);
+
+typedef struct VoxelPipeline_apply_to_schematic_bounded_with_limit_result {union { NucleationError err;}; bool is_ok;} VoxelPipeline_apply_to_schematic_bounded_with_limit_result;
+VoxelPipeline_apply_to_schematic_bounded_with_limit_result VoxelPipeline_apply_to_schematic_bounded_with_limit(const VoxelPipeline* self, Schematic* schematic, int32_t min_x, int32_t min_y, int32_t min_z, int32_t max_x, int32_t max_y, int32_t max_z, uint64_t max_sample_volume);
 
 void VoxelPipeline_destroy(VoxelPipeline* self);
 

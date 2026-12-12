@@ -30,6 +30,9 @@ namespace capi {
     typedef struct Renderer_render_png_b64_result {union { diplomat::capi::NucleationError err;}; bool is_ok;} Renderer_render_png_b64_result;
     Renderer_render_png_b64_result Renderer_render_png_b64(const diplomat::capi::Schematic* schematic, diplomat::capi::DiplomatU8View pack_zip, const diplomat::capi::RenderConfig* config, diplomat::capi::DiplomatWrite* write);
 
+    typedef struct Renderer_render_ticks_to_file_result {union { diplomat::capi::NucleationError err;}; bool is_ok;} Renderer_render_ticks_to_file_result;
+    Renderer_render_ticks_to_file_result Renderer_render_ticks_to_file(const diplomat::capi::Schematic* schematic, diplomat::capi::DiplomatU8View pack_zip, const diplomat::capi::RenderConfig* config, diplomat::capi::DiplomatStringView plan_json, diplomat::capi::DiplomatStringView playback_json, diplomat::capi::DiplomatStringView path, diplomat::capi::DiplomatWrite* write);
+
     typedef struct Renderer_render_to_file_result {union { diplomat::capi::NucleationError err;}; bool is_ok;} Renderer_render_to_file_result;
     Renderer_render_to_file_result Renderer_render_to_file(const diplomat::capi::Schematic* schematic, diplomat::capi::DiplomatU8View pack_zip, const diplomat::capi::RenderConfig* config, diplomat::capi::DiplomatStringView path);
 
@@ -94,6 +97,31 @@ inline diplomat::result<std::monostate, NucleationError> Renderer::render_png_b6
     auto result = diplomat::capi::Renderer_render_png_b64(schematic.AsFFI(),
         {pack_zip.data(), pack_zip.size()},
         config.AsFFI(),
+        &write);
+    return result.is_ok ? diplomat::result<std::monostate, NucleationError>(diplomat::Ok<std::monostate>()) : diplomat::result<std::monostate, NucleationError>(diplomat::Err<NucleationError>(NucleationError::FromFFI(result.err)));
+}
+
+inline diplomat::result<std::string, NucleationError> Renderer::render_ticks_to_file(const Schematic& schematic, diplomat::span<const uint8_t> pack_zip, const RenderConfig& config, std::string_view plan_json, std::string_view playback_json, std::string_view path) {
+    std::string output;
+    diplomat::capi::DiplomatWrite write = diplomat::WriteFromString(output);
+    auto result = diplomat::capi::Renderer_render_ticks_to_file(schematic.AsFFI(),
+        {pack_zip.data(), pack_zip.size()},
+        config.AsFFI(),
+        {plan_json.data(), plan_json.size()},
+        {playback_json.data(), playback_json.size()},
+        {path.data(), path.size()},
+        &write);
+    return result.is_ok ? diplomat::result<std::string, NucleationError>(diplomat::Ok<std::string>(std::move(output))) : diplomat::result<std::string, NucleationError>(diplomat::Err<NucleationError>(NucleationError::FromFFI(result.err)));
+}
+template<typename W>
+inline diplomat::result<std::monostate, NucleationError> Renderer::render_ticks_to_file_write(const Schematic& schematic, diplomat::span<const uint8_t> pack_zip, const RenderConfig& config, std::string_view plan_json, std::string_view playback_json, std::string_view path, W& writeable) {
+    diplomat::capi::DiplomatWrite write = diplomat::WriteTrait<W>::Construct(writeable);
+    auto result = diplomat::capi::Renderer_render_ticks_to_file(schematic.AsFFI(),
+        {pack_zip.data(), pack_zip.size()},
+        config.AsFFI(),
+        {plan_json.data(), plan_json.size()},
+        {playback_json.data(), playback_json.size()},
+        {path.data(), path.size()},
         &write);
     return result.is_ok ? diplomat::result<std::monostate, NucleationError>(diplomat::Ok<std::monostate>()) : diplomat::result<std::monostate, NucleationError>(diplomat::Err<NucleationError>(NucleationError::FromFFI(result.err)));
 }

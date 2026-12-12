@@ -3423,7 +3423,7 @@ dependencies = [
 
 [[package]]
 name = "nucleation"
-version = "0.14.1"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "aws-sdk-s3",
@@ -3439,6 +3439,7 @@ dependencies = [
  "diplomat-runtime",
  "ffmpeg-sidecar",
  "flate2",
+ "font8x8",
  "futures-util",
  "getrandom 0.2.16",
  "gltf",
@@ -3488,7 +3489,7 @@ dependencies = [
 
 [[package]]
 name = "nucleation-cli"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "font8x8",
  "image",

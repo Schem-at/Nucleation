@@ -256,6 +256,9 @@ impl TickAdapter {
     fn advance(&mut self, ticks: u64) -> Result<(), String> {
         let before = self.sim.tick_count();
         let stop = self.sim.run(ticks);
+        if let Some(detail) = self.sim.refusal() {
+            return Err(detail.to_owned());
+        }
         if self.sim.tick_count() != before + ticks {
             return Err(format!("simulation stopped early: {stop:?}"));
         }

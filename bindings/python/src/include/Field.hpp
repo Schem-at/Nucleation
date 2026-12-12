@@ -41,11 +41,20 @@ namespace capi {
     typedef struct Field_from_schematic_result {union {nucleation::capi::Field* ok; nucleation::capi::NucleationError err;}; bool is_ok;} Field_from_schematic_result;
     Field_from_schematic_result Field_from_schematic(const nucleation::capi::Schematic* schematic, uint32_t pad);
 
+    typedef struct Field_from_schematic_with_limit_result {union {nucleation::capi::Field* ok; nucleation::capi::NucleationError err;}; bool is_ok;} Field_from_schematic_with_limit_result;
+    Field_from_schematic_with_limit_result Field_from_schematic_with_limit(const nucleation::capi::Schematic* schematic, uint32_t pad, uint64_t max_sample_volume);
+
     typedef struct Field_from_glb_bytes_result {union {nucleation::capi::Field* ok; nucleation::capi::NucleationError err;}; bool is_ok;} Field_from_glb_bytes_result;
     Field_from_glb_bytes_result Field_from_glb_bytes(nucleation::diplomat::capi::DiplomatU8View bytes, uint32_t max_dim, uint32_t pad);
 
+    typedef struct Field_from_glb_bytes_with_limit_result {union {nucleation::capi::Field* ok; nucleation::capi::NucleationError err;}; bool is_ok;} Field_from_glb_bytes_with_limit_result;
+    Field_from_glb_bytes_with_limit_result Field_from_glb_bytes_with_limit(nucleation::diplomat::capi::DiplomatU8View bytes, uint32_t max_dim, uint32_t pad, uint64_t max_sample_volume);
+
     typedef struct Field_from_obj_str_result {union {nucleation::capi::Field* ok; nucleation::capi::NucleationError err;}; bool is_ok;} Field_from_obj_str_result;
     Field_from_obj_str_result Field_from_obj_str(nucleation::diplomat::capi::DiplomatStringView obj_text, uint32_t max_dim, uint32_t pad);
+
+    typedef struct Field_from_obj_str_with_limit_result {union {nucleation::capi::Field* ok; nucleation::capi::NucleationError err;}; bool is_ok;} Field_from_obj_str_with_limit_result;
+    Field_from_obj_str_with_limit_result Field_from_obj_str_with_limit(nucleation::diplomat::capi::DiplomatStringView obj_text, uint32_t max_dim, uint32_t pad, uint64_t max_sample_volume);
 
     typedef struct Field_sphere_result {union {nucleation::capi::Field* ok; nucleation::capi::NucleationError err;}; bool is_ok;} Field_sphere_result;
     Field_sphere_result Field_sphere(float radius);
@@ -304,8 +313,14 @@ namespace capi {
     typedef struct Field_to_shape_result {union {nucleation::capi::Shape* ok; nucleation::capi::NucleationError err;}; bool is_ok;} Field_to_shape_result;
     Field_to_shape_result Field_to_shape(const nucleation::capi::Field* self);
 
+    typedef struct Field_to_shape_with_limit_result {union {nucleation::capi::Shape* ok; nucleation::capi::NucleationError err;}; bool is_ok;} Field_to_shape_with_limit_result;
+    Field_to_shape_with_limit_result Field_to_shape_with_limit(const nucleation::capi::Field* self, uint64_t max_sample_volume);
+
     typedef struct Field_to_shape_bounded_result {union {nucleation::capi::Shape* ok; nucleation::capi::NucleationError err;}; bool is_ok;} Field_to_shape_bounded_result;
     Field_to_shape_bounded_result Field_to_shape_bounded(const nucleation::capi::Field* self, int32_t min_x, int32_t min_y, int32_t min_z, int32_t max_x, int32_t max_y, int32_t max_z);
+
+    typedef struct Field_to_shape_bounded_with_limit_result {union {nucleation::capi::Shape* ok; nucleation::capi::NucleationError err;}; bool is_ok;} Field_to_shape_bounded_with_limit_result;
+    Field_to_shape_bounded_with_limit_result Field_to_shape_bounded_with_limit(const nucleation::capi::Field* self, int32_t min_x, int32_t min_y, int32_t min_z, int32_t max_x, int32_t max_y, int32_t max_z, uint64_t max_sample_volume);
 
     typedef struct Field_from_json_result {union {nucleation::capi::Field* ok; nucleation::capi::NucleationError err;}; bool is_ok;} Field_from_json_result;
     Field_from_json_result Field_from_json(nucleation::diplomat::capi::DiplomatStringView json);
@@ -345,6 +360,13 @@ inline nucleation::diplomat::result<std::unique_ptr<nucleation::Field>, nucleati
     return result.is_ok ? nucleation::diplomat::result<std::unique_ptr<nucleation::Field>, nucleation::NucleationError>(nucleation::diplomat::Ok<std::unique_ptr<nucleation::Field>>(std::unique_ptr<nucleation::Field>(nucleation::Field::FromFFI(result.ok)))) : nucleation::diplomat::result<std::unique_ptr<nucleation::Field>, nucleation::NucleationError>(nucleation::diplomat::Err<nucleation::NucleationError>(nucleation::NucleationError::FromFFI(result.err)));
 }
 
+inline nucleation::diplomat::result<std::unique_ptr<nucleation::Field>, nucleation::NucleationError> nucleation::Field::from_schematic_with_limit(const nucleation::Schematic& schematic, uint32_t pad, uint64_t max_sample_volume) {
+    auto result = nucleation::capi::Field_from_schematic_with_limit(schematic.AsFFI(),
+        pad,
+        max_sample_volume);
+    return result.is_ok ? nucleation::diplomat::result<std::unique_ptr<nucleation::Field>, nucleation::NucleationError>(nucleation::diplomat::Ok<std::unique_ptr<nucleation::Field>>(std::unique_ptr<nucleation::Field>(nucleation::Field::FromFFI(result.ok)))) : nucleation::diplomat::result<std::unique_ptr<nucleation::Field>, nucleation::NucleationError>(nucleation::diplomat::Err<nucleation::NucleationError>(nucleation::NucleationError::FromFFI(result.err)));
+}
+
 inline nucleation::diplomat::result<std::unique_ptr<nucleation::Field>, nucleation::NucleationError> nucleation::Field::from_glb_bytes(nucleation::diplomat::span<const uint8_t> bytes, uint32_t max_dim, uint32_t pad) {
     auto result = nucleation::capi::Field_from_glb_bytes({bytes.data(), bytes.size()},
         max_dim,
@@ -352,10 +374,26 @@ inline nucleation::diplomat::result<std::unique_ptr<nucleation::Field>, nucleati
     return result.is_ok ? nucleation::diplomat::result<std::unique_ptr<nucleation::Field>, nucleation::NucleationError>(nucleation::diplomat::Ok<std::unique_ptr<nucleation::Field>>(std::unique_ptr<nucleation::Field>(nucleation::Field::FromFFI(result.ok)))) : nucleation::diplomat::result<std::unique_ptr<nucleation::Field>, nucleation::NucleationError>(nucleation::diplomat::Err<nucleation::NucleationError>(nucleation::NucleationError::FromFFI(result.err)));
 }
 
+inline nucleation::diplomat::result<std::unique_ptr<nucleation::Field>, nucleation::NucleationError> nucleation::Field::from_glb_bytes_with_limit(nucleation::diplomat::span<const uint8_t> bytes, uint32_t max_dim, uint32_t pad, uint64_t max_sample_volume) {
+    auto result = nucleation::capi::Field_from_glb_bytes_with_limit({bytes.data(), bytes.size()},
+        max_dim,
+        pad,
+        max_sample_volume);
+    return result.is_ok ? nucleation::diplomat::result<std::unique_ptr<nucleation::Field>, nucleation::NucleationError>(nucleation::diplomat::Ok<std::unique_ptr<nucleation::Field>>(std::unique_ptr<nucleation::Field>(nucleation::Field::FromFFI(result.ok)))) : nucleation::diplomat::result<std::unique_ptr<nucleation::Field>, nucleation::NucleationError>(nucleation::diplomat::Err<nucleation::NucleationError>(nucleation::NucleationError::FromFFI(result.err)));
+}
+
 inline nucleation::diplomat::result<std::unique_ptr<nucleation::Field>, nucleation::NucleationError> nucleation::Field::from_obj_str(std::string_view obj_text, uint32_t max_dim, uint32_t pad) {
     auto result = nucleation::capi::Field_from_obj_str({obj_text.data(), obj_text.size()},
         max_dim,
         pad);
+    return result.is_ok ? nucleation::diplomat::result<std::unique_ptr<nucleation::Field>, nucleation::NucleationError>(nucleation::diplomat::Ok<std::unique_ptr<nucleation::Field>>(std::unique_ptr<nucleation::Field>(nucleation::Field::FromFFI(result.ok)))) : nucleation::diplomat::result<std::unique_ptr<nucleation::Field>, nucleation::NucleationError>(nucleation::diplomat::Err<nucleation::NucleationError>(nucleation::NucleationError::FromFFI(result.err)));
+}
+
+inline nucleation::diplomat::result<std::unique_ptr<nucleation::Field>, nucleation::NucleationError> nucleation::Field::from_obj_str_with_limit(std::string_view obj_text, uint32_t max_dim, uint32_t pad, uint64_t max_sample_volume) {
+    auto result = nucleation::capi::Field_from_obj_str_with_limit({obj_text.data(), obj_text.size()},
+        max_dim,
+        pad,
+        max_sample_volume);
     return result.is_ok ? nucleation::diplomat::result<std::unique_ptr<nucleation::Field>, nucleation::NucleationError>(nucleation::diplomat::Ok<std::unique_ptr<nucleation::Field>>(std::unique_ptr<nucleation::Field>(nucleation::Field::FromFFI(result.ok)))) : nucleation::diplomat::result<std::unique_ptr<nucleation::Field>, nucleation::NucleationError>(nucleation::diplomat::Err<nucleation::NucleationError>(nucleation::NucleationError::FromFFI(result.err)));
 }
 
@@ -999,6 +1037,12 @@ inline nucleation::diplomat::result<std::unique_ptr<nucleation::Shape>, nucleati
     return result.is_ok ? nucleation::diplomat::result<std::unique_ptr<nucleation::Shape>, nucleation::NucleationError>(nucleation::diplomat::Ok<std::unique_ptr<nucleation::Shape>>(std::unique_ptr<nucleation::Shape>(nucleation::Shape::FromFFI(result.ok)))) : nucleation::diplomat::result<std::unique_ptr<nucleation::Shape>, nucleation::NucleationError>(nucleation::diplomat::Err<nucleation::NucleationError>(nucleation::NucleationError::FromFFI(result.err)));
 }
 
+inline nucleation::diplomat::result<std::unique_ptr<nucleation::Shape>, nucleation::NucleationError> nucleation::Field::to_shape_with_limit(uint64_t max_sample_volume) const {
+    auto result = nucleation::capi::Field_to_shape_with_limit(this->AsFFI(),
+        max_sample_volume);
+    return result.is_ok ? nucleation::diplomat::result<std::unique_ptr<nucleation::Shape>, nucleation::NucleationError>(nucleation::diplomat::Ok<std::unique_ptr<nucleation::Shape>>(std::unique_ptr<nucleation::Shape>(nucleation::Shape::FromFFI(result.ok)))) : nucleation::diplomat::result<std::unique_ptr<nucleation::Shape>, nucleation::NucleationError>(nucleation::diplomat::Err<nucleation::NucleationError>(nucleation::NucleationError::FromFFI(result.err)));
+}
+
 inline nucleation::diplomat::result<std::unique_ptr<nucleation::Shape>, nucleation::NucleationError> nucleation::Field::to_shape_bounded(int32_t min_x, int32_t min_y, int32_t min_z, int32_t max_x, int32_t max_y, int32_t max_z) const {
     auto result = nucleation::capi::Field_to_shape_bounded(this->AsFFI(),
         min_x,
@@ -1007,6 +1051,18 @@ inline nucleation::diplomat::result<std::unique_ptr<nucleation::Shape>, nucleati
         max_x,
         max_y,
         max_z);
+    return result.is_ok ? nucleation::diplomat::result<std::unique_ptr<nucleation::Shape>, nucleation::NucleationError>(nucleation::diplomat::Ok<std::unique_ptr<nucleation::Shape>>(std::unique_ptr<nucleation::Shape>(nucleation::Shape::FromFFI(result.ok)))) : nucleation::diplomat::result<std::unique_ptr<nucleation::Shape>, nucleation::NucleationError>(nucleation::diplomat::Err<nucleation::NucleationError>(nucleation::NucleationError::FromFFI(result.err)));
+}
+
+inline nucleation::diplomat::result<std::unique_ptr<nucleation::Shape>, nucleation::NucleationError> nucleation::Field::to_shape_bounded_with_limit(int32_t min_x, int32_t min_y, int32_t min_z, int32_t max_x, int32_t max_y, int32_t max_z, uint64_t max_sample_volume) const {
+    auto result = nucleation::capi::Field_to_shape_bounded_with_limit(this->AsFFI(),
+        min_x,
+        min_y,
+        min_z,
+        max_x,
+        max_y,
+        max_z,
+        max_sample_volume);
     return result.is_ok ? nucleation::diplomat::result<std::unique_ptr<nucleation::Shape>, nucleation::NucleationError>(nucleation::diplomat::Ok<std::unique_ptr<nucleation::Shape>>(std::unique_ptr<nucleation::Shape>(nucleation::Shape::FromFFI(result.ok)))) : nucleation::diplomat::result<std::unique_ptr<nucleation::Shape>, nucleation::NucleationError>(nucleation::diplomat::Err<nucleation::NucleationError>(nucleation::NucleationError::FromFFI(result.err)));
 }
 

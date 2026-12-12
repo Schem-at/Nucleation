@@ -62,6 +62,16 @@ public:
   inline static nucleation::diplomat::result<std::monostate, nucleation::NucleationError> render_png_b64_write(const nucleation::Schematic& schematic, nucleation::diplomat::span<const uint8_t> pack_zip, const nucleation::RenderConfig& config, W& writeable_output);
 
   /**
+   * Run a tick plan and stream a movie (.mp4, .webm, .mov), GIF
+   * or PNG poster. Empty pack bytes select the procedural materials.
+   * Both JSON objects accept {} for defaults. Returns the recording
+   * report including frame count, world origin and optional clearance.
+   */
+  inline static nucleation::diplomat::result<std::string, nucleation::NucleationError> render_ticks_to_file(const nucleation::Schematic& schematic, nucleation::diplomat::span<const uint8_t> pack_zip, const nucleation::RenderConfig& config, std::string_view plan_json, std::string_view playback_json, std::string_view path);
+  template<typename W>
+  inline static nucleation::diplomat::result<std::monostate, nucleation::NucleationError> render_ticks_to_file_write(const nucleation::Schematic& schematic, nucleation::diplomat::span<const uint8_t> pack_zip, const nucleation::RenderConfig& config, std::string_view plan_json, std::string_view playback_json, std::string_view path, W& writeable_output);
+
+  /**
    * Render a schematic to a PNG file at `path`.
    */
   inline static nucleation::diplomat::result<std::monostate, nucleation::NucleationError> render_to_file(const nucleation::Schematic& schematic, nucleation::diplomat::span<const uint8_t> pack_zip, const nucleation::RenderConfig& config, std::string_view path);
