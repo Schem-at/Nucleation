@@ -49,7 +49,7 @@ pub fn synthesize_block_based(
             .get(*entry)
             .map(String::as_str)
             .unwrap_or_default();
-        if !descriptor.starts_with("minecraft:test_block") {
+        if descriptor.split('[').next() != Some("minecraft:test_block") {
             continue;
         }
         if descriptor.contains("mode=start") {

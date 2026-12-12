@@ -169,7 +169,7 @@ pub struct TickAdapter {
     initial: Checkpoint,
 }
 
-fn property<'a>(descriptor: &'a str, key: &str) -> Option<&'a str> {
+pub(crate) fn property<'a>(descriptor: &'a str, key: &str) -> Option<&'a str> {
     descriptor
         .split_once('[')?
         .1
@@ -230,7 +230,7 @@ impl TickAdapter {
         let correct = match driver {
             InputDriver::Lever => block == "minecraft:lever",
             InputDriver::ButtonPress => {
-                block.starts_with("minecraft:") && block.ends_with("_button")
+                crate::blockpedia::get_block(block).is_some_and(|b| b.has_tag("buttons"))
             }
         };
         if !correct {
@@ -317,10 +317,7 @@ impl TickAdapter {
                 let d = self.descriptor(p)?;
                 let block = d.split('[').next().unwrap_or(d);
                 let yes = match observation {
-                    Observation::Air => matches!(
-                        block,
-                        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-                    ),
+                    Observation::Air => crate::universal_schematic::is_air(block),
                     Observation::LampLit => {
                         if block != "minecraft:redstone_lamp" {
                             return Err(format!("output {name} at {p:?} requires a lamp, got {d}"));

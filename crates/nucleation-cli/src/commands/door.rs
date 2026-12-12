@@ -55,7 +55,7 @@ fn local(p: Point, offset: Point) -> Result<Pos, String> {
 fn control(s: &str) -> bool {
     let name = s.split('[').next().unwrap_or(s);
     matches!(name, "minecraft:lever" | "minecraft:note_block")
-        || name.starts_with("minecraft:") && name.ends_with("_button")
+        || nucleation::blockpedia::get_block(name).is_some_and(|b| b.has_tag("buttons"))
 }
 fn state(sim: &Simulation, id: StateId) -> &str {
     sim.registry().descriptor(id).unwrap_or("<unknown>")

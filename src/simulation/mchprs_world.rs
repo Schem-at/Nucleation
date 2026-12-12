@@ -510,7 +510,9 @@ impl MchprsWorld {
         // Any button — Minecraft has a dozen wood variants plus stone,
         // polished_blackstone, etc. The redpiler treats them all the
         // same; just delegate.
-        if name.ends_with("_button") {
+        if crate::blockpedia::physics::descriptor(name)
+            .is_some_and(|s| s.has_tag("minecraft:buttons"))
+        {
             self.compiler.on_use_block(normalized_pos);
             return;
         }

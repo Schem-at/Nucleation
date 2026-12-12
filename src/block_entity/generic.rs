@@ -155,12 +155,21 @@ impl BlockEntity {
     /// of a 1.20.5+ container or jukebox (see [`Self::to_nbt_v3`]).
     pub(crate) fn v3_injects_components(&self, data_version: Option<i32>) -> bool {
         const COMPONENTS_VERSION: i32 = 3837; // 1.20.5
-        let is_container = self.id.contains("barrel")
-            || self.id.contains("chest")
-            || self.id.contains("hopper")
-            || self.id.contains("dropper")
-            || self.id.contains("dispenser")
-            || self.id.contains("jukebox");
+        let is_container = crate::blockpedia::physics::descriptor(&self.id).is_some_and(|s| {
+            matches!(
+                s.kind(),
+                "minecraft:barrel"
+                    | "minecraft:chest"
+                    | "minecraft:trapped_chest"
+                    | "minecraft:ender_chest"
+                    | "minecraft:copper_chest"
+                    | "minecraft:weathering_copper_chest"
+                    | "minecraft:hopper"
+                    | "minecraft:dropper"
+                    | "minecraft:dispenser"
+                    | "minecraft:jukebox"
+            )
+        });
         is_container && data_version.is_none_or(|dv| dv >= COMPONENTS_VERSION)
     }
 
@@ -221,6 +230,16 @@ impl BlockEntity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn components_are_only_injected_for_known_container_types() {
+        let injects = |id: &str| BlockEntity::new(id.into(), (0, 0, 0)).v3_injects_components(None);
+        assert!(injects("minecraft:trapped_chest"));
+        assert!(injects("minecraft:hopper"));
+        assert!(injects("minecraft:oxidized_copper_chest"));
+        assert!(!injects("minecraft:chestnut"));
+        assert!(!injects("custom:chest"));
+    }
 
     #[test]
     fn test_block_entity_creation() {

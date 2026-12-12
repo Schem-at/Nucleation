@@ -173,8 +173,8 @@ impl Body<'_> {
     fn at(&self, p: P3) -> Option<String> {
         self.sch
             .get_block(p.0, p.1, p.2)
+            .filter(|b| !crate::universal_schematic::is_air(b.get_name()))
             .map(|b| b.to_string())
-            .filter(|s| !s.contains("minecraft:air"))
     }
 
     fn free(&self, p: P3) -> bool {
@@ -253,13 +253,7 @@ impl<'a> Patcher<'a> {
 /// The attachment block of a lever/button, and the direction it faces AWAY
 /// from that block.
 fn attachment(block: &str, at: P3) -> Result<(P3, P3), String> {
-    let face = block
-        .find("face=")
-        .map(|i| {
-            let rest = &block[i + 5..];
-            let end = rest.find([',', ']']).unwrap_or(rest.len());
-            &rest[..end]
-        })
+    let face = rblocks::property(block, "face")
         .ok_or_else(|| format!("`{block}` at {at:?} has no `face=` property"))?;
     match face {
         // Floor: mounted on the block below, pointing up.
@@ -297,7 +291,10 @@ pub fn plan_input(sch: &UniversalSchematic, hardware: &[P3]) -> Result<PortPatch
             how = "already dust";
             continue;
         }
-        if !(rblocks::is_lever(&block) || block.contains("button")) {
+        if !(rblocks::is_lever(&block)
+            || crate::blockpedia::physics::descriptor(&block)
+                .is_some_and(|s| s.has_tag("minecraft:buttons")))
+        {
             return Err(format!(
                 "bit {k}: {hp:?} holds `{block}`, which is not a lever or button — promotion \
                  replaces executor hardware, so declare the port over the real hardware first"
@@ -907,8 +904,8 @@ mod tests {
         // pure set of cells the caller (a bus) owns and rips with itself.
         let at = |q: P3| -> Option<String> {
             s.get_block(q.0, q.1, q.2)
+                .filter(|b| !crate::universal_schematic::is_air(b.get_name()))
                 .map(|b| b.to_string())
-                .filter(|b| !b.contains("minecraft:air"))
                 .filter(|_| !hw.contains(&q))
         };
         let plan = plan_pivot(&patch.wires, patch.step, (4, 4, 0), false, &at, None, None)
