@@ -313,7 +313,7 @@ sorted(b["pos"][1] for b in ents["frozen"] if b["kind"] == "minecraft:blaze")
 ```
 
 **Seats depend on the vehicle, rider and save version.** The
-[headless passenger probe](../../tools/gametest/PASSENGER-PROBE.md) records
+[headless passenger probe](https://github.com/Schem-at/Nucleation/blob/master/tools/gametest/PASSENGER-PROBE.md) records
 the registry dimensions, calls `positionRider` and tests collisions with the
 carrier and an unrelated cart. It includes a reproduction recipe and all
 measured offsets. Here are examples of the vertical offset in blocks on a

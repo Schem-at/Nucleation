@@ -324,7 +324,7 @@ The first all-air frame is one tick early on this door.
 `has_block_collision` checks the inclusive box between two local block
 positions against the simulation's physics tables, including neighbouring
 piston motion. It excludes entity collisions. Both corners must be inside
-the simulation. The [capture instructions](../../tools/gametest/README.md#saved-door-captures)
+the simulation. The [capture instructions](https://github.com/Schem-at/Nucleation/blob/master/tools/gametest/README.md#saved-door-captures)
 explain how to compare every frame. A successful crop only proves that the
 world can be read. Inspect `TickSimulation.last_error_detail()` when a
 mechanic or an entity prevents simulation.
