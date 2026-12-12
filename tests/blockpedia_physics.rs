@@ -252,3 +252,52 @@ fn wire_repair_uses_measured_faces_steps_and_direction() {
     assert_eq!(east(air, "minecraft:observer[facing=east]", 0), "side");
     assert_eq!(east(air, "custom:glass_slab", -1), "none");
 }
+
+#[test]
+fn refreshed_catalog_and_java_defaults_agree() {
+    let bytes = include_bytes!("../data/blockpedia/prismarinejs_blocks.json.gz");
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_reader(flate2::read::GzDecoder::new(&bytes[..])).unwrap();
+    assert_eq!(rows.len(), blockpedia::all_blocks().count());
+    for row in rows {
+        let name = row["name"].as_str().unwrap();
+        let id = format!("minecraft:{name}");
+        let facts = blockpedia::get_block(&id).unwrap();
+        let state = facts.physics();
+        assert_eq!(
+            row["hardness"].as_f64().unwrap() as f32,
+            state.destroy_speed(),
+            "{id}"
+        );
+        assert_eq!(
+            row["resistance"].as_f64().unwrap() as f32,
+            state.blast_resistance(),
+            "{id}"
+        );
+        assert_eq!(row["emitLight"], facts.emit_light, "{id}");
+        assert_eq!(facts.kind(), state.kind(), "{id}");
+        for tag in facts.tags {
+            assert!(state.has_tag(tag), "{id} missing {tag}");
+        }
+    }
+}
+
+#[test]
+fn new_classes_keep_measured_facts_without_inheriting_an_unverified_handler() {
+    if include_str!("../data/blockpedia/DATA_VERSION").trim() != "26.3" {
+        return;
+    }
+    let mut registry = StateRegistry::new();
+    let mut table = mc_tick::BehaviourTable::new();
+    let names = ["minecraft:shelf_mushroom", "minecraft:straw_bed"];
+    for name in names {
+        let p = blockpedia::physics::descriptor(name).unwrap();
+        assert_eq!(p.kind(), "nucleation:unknown");
+        assert!(!p.redstone_conductor());
+        registry.intern(name).unwrap();
+    }
+    vanilla::register_all(&mut registry, &mut table);
+    for name in names {
+        assert!(!table.is_registered(registry.get(name).unwrap()), "{name}");
+    }
+}

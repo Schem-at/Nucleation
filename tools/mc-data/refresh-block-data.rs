@@ -4,8 +4,8 @@
 //! PrismarineJS minecraft-data stopped short of the 26.x era, so the block
 //! list and blockstate property schema now come from the authoritative
 //! source — the vanilla server jar's built-in report generator — while the
-//! enrichment fields PrismarineJS used to provide (transparency, hardness,
-//! bounding box, light, ...) are carried forward from the previous snapshot.
+//! physical properties come from server classes. Client model metadata
+//! supplements existing color and transparency data.
 //!
 //! Pipeline:
 //!
@@ -18,8 +18,8 @@
 //!    that `build.rs` consumes:
 //!    - block list, properties and state ids: from the vanilla report
 //!      (authoritative),
-//!    - enrichment fields: copied from the existing snapshot when the block
-//!      id already exists there,
+//!    - hardness, resistance, light and diggability: current server data,
+//!    - other enrichment: preserved when available,
 //!    - new blocks: read Java properties and the client model instead of
 //!      borrowing a different block's values based on its name.
 //!    - run BlockPhysics.java with the target JDK, using only server
@@ -191,27 +191,29 @@ fn main() -> Result<()> {
         let (min_id, max_id, default_id) =
             state_ids(entry).with_context(|| format!("{id}: bad states in report"))?;
 
+        let facts = &physics[id];
+        let hardness = &facts["strength"];
+        let resistance = &facts["base"]["blastResistance"];
+        let emit_light = &facts["light"];
+        let diggable = hardness.as_f64().context("missing Java hardness")? >= 0.0
+            && facts["base"]["air"] == false;
+        let components = gen_dir.join(format!(
+            "generated/reports/minecraft/components/item/{name}.json"
+        ));
+        let stack_size = if components.exists() {
+            Some(
+                serde_json::from_slice::<Value>(&fs::read(components)?)?["components"]
+                    ["minecraft:max_stack_size"]
+                    .as_u64()
+                    .context("missing item stack size")?,
+            )
+        } else {
+            None // no same-ID item, e.g. a wall variant
+        };
         let mut block = match old_by_name.get(name) {
-            // Existing block: keep all enrichment fields, refresh the schema.
             Some(old) => (*old).clone(),
             None => {
                 let model = classifier.classify(name);
-                let facts = &physics[id];
-                let hardness = &facts["strength"];
-                let resistance = &facts["base"]["blastResistance"];
-                let components = gen_dir.join(format!(
-                    "generated/reports/minecraft/components/item/{name}.json"
-                ));
-                let stack_size = if components.exists() {
-                    serde_json::from_slice::<Value>(&fs::read(components)?)?["components"]
-                        ["minecraft:max_stack_size"]
-                        .as_u64()
-                        .context("missing item stack size")?
-                } else {
-                    0 // no corresponding item
-                };
-                let emit_light = &facts["light"];
-                let diggable = hardness.as_f64().context("missing Java hardness")? >= 0.0;
                 let transparent = model.transparent;
                 let bounding_box = model.bounding_box;
                 let filter_light = model.filter_light;
@@ -221,13 +223,8 @@ fn main() -> Result<()> {
                 json!({
                     "name": name,
                     "displayName": display_name(name),
-                    "hardness": hardness,
-                    "resistance": resistance,
-                    "stackSize": stack_size,
-                    "diggable": diggable,
                     "material": "default",
                     "transparent": transparent,
-                    "emitLight": emit_light,
                     "filterLight": filter_light,
                     "drops": [],
                     "boundingBox": bounding_box,
@@ -236,6 +233,14 @@ fn main() -> Result<()> {
         };
 
         let obj = block.as_object_mut().context("block entry not an object")?;
+        obj.insert("hardness".into(), hardness.clone());
+        obj.insert("resistance".into(), resistance.clone());
+        obj.insert("emitLight".into(), emit_light.clone());
+        obj.insert("diggable".into(), json!(diggable));
+        if let Some(size) = stack_size {
+            obj.insert("stackSize".into(), json!(size));
+        }
+        obj.entry("stackSize").or_insert(json!(0));
         obj.insert("id".into(), json!(index));
         obj.insert("states".into(), Value::Array(states));
         obj.insert("minStateId".into(), json!(min_id));
