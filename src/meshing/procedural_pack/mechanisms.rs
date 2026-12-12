@@ -90,10 +90,13 @@ pub(super) fn register(pack: &mut ResourcePackSource) {
         );
         let raised = model(pack, name, &[([1, 0, 1], [15, 2, 15], texture)]);
         let mut variants = serde_json::Map::new();
-        if name.contains("weighted") {
-            variants.insert("power=0".into(), raised);
-            for level in 1..16 {
-                variants.insert(format!("power={level}"), pressed.clone());
+        let id = format!("minecraft:{name}");
+        if let Some(levels) =
+            crate::blockpedia::get_block(&id).and_then(|f| f.get_property_values("power"))
+        {
+            for level in levels {
+                let model = if level == "0" { &raised } else { &pressed };
+                variants.insert(format!("power={level}"), model.clone());
             }
         } else {
             variants.insert("powered=false".into(), raised);

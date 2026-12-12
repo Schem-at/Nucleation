@@ -187,8 +187,7 @@ impl RunVisuals {
             if !sim
                 .registry()
                 .descriptor(state)
-                .unwrap_or("")
-                .starts_with("minecraft:moving_piston")
+                .is_some_and(|d| d.split('[').next() == Some("minecraft:moving_piston"))
             {
                 self.visit(Key::block(pos, state), tick)?;
             }
