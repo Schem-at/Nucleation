@@ -94,7 +94,7 @@ fn diode_io(p: Pos, block: &str) -> Option<(Pos, Pos)> {
 /// The block a torch is attached to: below for a standing torch, one step
 /// opposite `facing` for a wall torch.
 fn torch_anchor(p: Pos, block: &str) -> Pos {
-    if block.contains("redstone_wall_torch") {
+    if blocks::name(block) == "redstone_wall_torch" {
         if let Some((dx, dy, dz)) = blocks::facing_of(block).and_then(blocks::facing_vec) {
             return p.offset(-dx, -dy, -dz);
         }

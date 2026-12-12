@@ -307,22 +307,15 @@ pub fn add(p: Pos, d: (i32, i32, i32)) -> Pos {
 // full-cube supports that conduct nothing.
 // ---------------------------------------------------------------------------
 
-/// Material class of a block-state string. `None` is air.
-///
-/// Faithful port of `materials.py::classify`, which is the probed table's own
-/// classifier. Getting this list right is load-bearing: the verified crossing
-/// tiles are built out of **wool**, and a classifier that does not know wool is
-/// solid reads their cut cells as air and "discovers" shorts that are not
-/// there.
+/// Summary of a routed block's role. Use [`sturdy`] and [`conducts`] for
+/// the independent, state-specific answers from Blockpedia.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum Material {
     /// Air, or no block at all.
     Air,
-    /// A full cube that conducts: dust sits on it, weak power crosses it, and
-    /// it severs a diagonal.
+    /// A conductor. This can include a non-cube such as soul sand.
     Solid,
-    /// A full cube that does NOT conduct (glass, stained glass): dust sits on
-    /// it, but it carries no power and severs nothing.
+    /// A non-conducting support, such as glass or an upside-down stair.
     Transparent,
     /// A top slab: sturdy, and treated as a conductor's equal for support.
     SlabTop,
@@ -332,123 +325,44 @@ pub enum Material {
     Other,
 }
 
-/// Classify a block state. Mirrors `materials.py::classify` case for case.
+/// Classify the actual state, so a double slab can be a conductor even if
+/// the default bottom slab of the same registered block is not.
 pub fn classify(block: Option<&str>) -> Material {
-    let Some(b) = block else {
+    let Some(block) = block else {
         return Material::Air;
     };
-    if b.starts_with("minecraft:air") {
-        return Material::Air;
-    }
-    if b.starts_with("minecraft:glass") || b.contains("stained_glass") {
-        return Material::Transparent;
-    }
-    if b.contains("_slab") {
-        if b.contains("type=double") {
-            return Material::Solid;
-        }
-        return if b.contains("type=top") {
+    let Some(state) = crate::blockpedia::physics::descriptor(block) else {
+        return Material::Other;
+    };
+    if state.is_air() {
+        Material::Air
+    } else if state.redstone_conductor() {
+        Material::Solid
+    } else if state.has_tag("minecraft:slabs") {
+        if state.wire_support() {
             Material::SlabTop
         } else {
             Material::SlabBottom
-        };
-    }
-    // REDSTONE COMPONENTS ARE NOT BUILDING MATERIAL, and they must be settled
-    // before any substring test, because `redstone_wire` and `redstone_torch`
-    // both contain "stone". That is not a hypothetical: broadening the family
-    // list below made `is_solid_block(DUST)` true and a unit test caught it
-    // immediately — the same over-match that had been calling `stone_button` a
-    // conductor, just pointed at ourselves.
-    //
-    // `redstone_lamp` and `redstone_block` are deliberately NOT here: both are
-    // full cubes that conduct, and they fall through to Solid below.
-    if blocks::is_dust(b)
-        || blocks::is_repeater(b)
-        || blocks::is_comparator(b)
-        || blocks::is_torch(b)
-        || blocks::is_lever(b)
-    {
-        return Material::Other;
-    }
-    // Full cubes that do NOT conduct and are not sturdy supports for our
-    // purposes: the movable blocks. Checked before the `_block` family.
-    if b.contains("slime_block") || b.contains("honey_block") {
-        return Material::Other;
-    }
-    // Shapes that are NOT full cubes, checked before the family list so a
-    // `stone_button` or `stone_stairs` cannot be mistaken for stone. This order
-    // is the fix for a silent over-match: the old test was
-    // `contains("minecraft:stone")`, which called buttons, pressure plates,
-    // stairs and bottom slabs solid conductors.
-    for shape in [
-        "_button",
-        "_pressure_plate",
-        "_stairs",
-        "_fence",
-        "_pane",
-        "_door",
-        "_sign",
-        "_wall",
-        "_carpet",
-        "_rail",
-        "_trapdoor",
-        "cutter",
-    ] {
-        if b.contains(shape) {
-            return Material::Other;
         }
+    } else if state.wire_support() {
+        Material::Transparent
+    } else {
+        Material::Other
     }
-    if b.contains("concrete")
-        || b.contains("lamp")
-        || b.contains("_wool")
-        || b.contains("planks")
-        || b.contains("terracotta")
-        // FULL CUBES THAT WERE READING AS AIR. The list used to be four
-        // families plus exact `minecraft:stone`, and everything else fell to
-        // `Other` — "not a support, conducts nothing". That default is wrong in
-        // both directions at once: the router refuses to lay dust on a block it
-        // does not recognise (which is why `O03_flat_obstacle` detoured around a
-        // polished-andesite wall it could simply have run over), and the
-        // interference model thinks a foreign solid severs nothing (so a
-        // diagonal that vanilla cuts reads as live). Same class as the
-        // wool/planks/terracotta bug: silent, and wrong whichever way it lands.
-        || b.contains("stone")      // stone, smooth_stone, stone_bricks, blackstone
-        || b.contains("deepslate")
-        || b.contains("cobble")
-        || b.contains("andesite")
-        || b.contains("diorite")
-        || b.contains("granite")
-        || b.contains("bricks")
-        || b.contains("obsidian")
-        || b.contains("_log")
-        || b.contains("_block")     // iron_block, gold_block, ... (NOT redstone_block: caller checks that first)
-        || b.contains("dirt")
-        || b.contains("_ore")
-        || b.contains("sandstone")
-        || b.contains("prismarine")
-        || b.contains("purpur")
-        || b.contains("basalt")
-        || b.contains("tuff")
-        || b.contains("calcite")
-        || b.contains("quartz")
-    {
-        return Material::Solid;
-    }
-    Material::Other
 }
 
-/// May dust or a repeater legally sit on this block? (`canSurviveOn`.)
+/// Can redstone dust survive on this state?
 pub fn sturdy(block: Option<&str>) -> bool {
-    matches!(
-        classify(block),
-        Material::Solid | Material::Transparent | Material::SlabTop
-    )
+    block
+        .and_then(crate::blockpedia::physics::descriptor)
+        .is_some_and(|s| s.wire_support())
 }
 
-/// Does this block carry weak power into a device back?
-/// (`is_redstone_conductor`.)
+/// Does this state conduct redstone power?
 pub fn conducts(block: Option<&str>) -> bool {
-    classify(block) == Material::Solid
+    block
+        .and_then(crate::blockpedia::physics::descriptor)
+        .is_some_and(|s| s.redstone_conductor())
 }
 
 /// Does a block in the CUT cell sever a 1-y dust step?
@@ -530,12 +444,12 @@ pub fn mech_of(block: &str) -> Mechanism {
         Mechanism::TorchFloor
     } else if blocks::is_lever(block) {
         Mechanism::Lever
-    } else if block.contains("redstone_block") {
+    } else if blocks::name(block) == "redstone_block" {
         Mechanism::RedstoneBlock
     } else {
         match classify(Some(block)) {
-            Material::Solid | Material::SlabTop => Mechanism::SolidSupport,
-            Material::Transparent => Mechanism::TransparentSupport,
+            Material::Solid => Mechanism::SolidSupport,
+            Material::Transparent | Material::SlabTop => Mechanism::TransparentSupport,
             _ => Mechanism::Inert,
         }
     }
@@ -560,16 +474,16 @@ pub fn fwd_of(block: &str) -> (i32, i32, i32) {
 /// extends to the opposite side as well.
 pub fn dust_pointing(view: &dyn BlockView, cell: Pos) -> Vec<(i32, i32, i32)> {
     let mut hit: Vec<(i32, i32, i32)> = Vec::new();
+    let open_above = !view
+        .block_at(add(cell, (0, 1, 0)))
+        .is_some_and(crate::wire::caps_climb);
     for d in NB4 {
         let side = add(cell, d);
-        let connects = view.block_at(side).is_some_and(|b| {
-            blocks::is_dust(b) || blocks::is_repeater(b) || blocks::is_comparator(b)
-                || blocks::is_lever(b)
-        })
-            // a step up or down still connects
-            || view.block_at(add(side, (0, 1, 0))).is_some_and(blocks::is_dust)
-            || view.block_at(add(side, (0, -1, 0))).is_some_and(blocks::is_dust);
-        if connects {
+        let connection = crate::wire::connection(view.block_at(side), d.0, d.2, open_above, |dy| {
+            view.block_at(add(side, (0, dy, 0)))
+                .is_some_and(blocks::is_dust)
+        });
+        if connection.connected() {
             hit.push(d);
         }
     }
@@ -649,7 +563,13 @@ pub fn can_occupy(
     }
     if mech.needs_sturdy_support() {
         let below = add(cell, (0, -1, 0));
-        if !sturdy(view.block_at(below)) {
+        let support = view
+            .block_at(below)
+            .and_then(crate::blockpedia::physics::descriptor);
+        if !support.is_some_and(|s| match mech {
+            Mechanism::Dust => s.wire_support(),
+            _ => s.sturdy_up(),
+        }) {
             return Err(format!(
                 "support cell {below:?} is {:?}, not sturdy",
                 view.block_at(below)
@@ -658,7 +578,11 @@ pub fn can_occupy(
     }
     if let Some(off) = mech.attach() {
         let at = add(cell, xform(off, fwd));
-        if !sturdy(view.block_at(at)) {
+        if !view
+            .block_at(at)
+            .and_then(crate::blockpedia::physics::descriptor)
+            .is_some_and(|s| s.sturdy_up())
+        {
             return Err(format!(
                 "attachment cell {at:?} is {:?}, not sturdy",
                 view.block_at(at)
@@ -864,6 +788,24 @@ mod tests {
     }
 
     #[test]
+    fn electrical_and_support_facts_are_independent() {
+        for block in [
+            "minecraft:glass",
+            "minecraft:observer",
+            "minecraft:redstone_block",
+        ] {
+            assert!(sturdy(Some(block)), "{block}");
+            assert!(!conducts(Some(block)), "{block}");
+        }
+        assert!(!sturdy(Some("minecraft:white_stained_glass_pane")));
+        assert!(sturdy(Some("minecraft:oak_stairs[half=top]")));
+        assert!(!sturdy(Some("minecraft:oak_stairs[half=bottom]")));
+        assert!(conducts(Some("minecraft:soul_sand")));
+        assert_eq!(classify(Some("custom:stone_block")), Material::Other);
+        assert_eq!(classify(Some("minecraft:cave_air")), Material::Air);
+    }
+
+    #[test]
     fn slabs_are_sturdy_only_top_side_up() {
         let top = "minecraft:smooth_stone_slab[type=top,waterlogged=false]";
         let bot = "minecraft:smooth_stone_slab[type=bottom,waterlogged=false]";
@@ -938,6 +880,23 @@ mod tests {
         assert!(can_occupy(Mechanism::StrongBlock, Pos::new(0, 0, 0), (1, 0, 0), &empty).is_ok());
         // An occupied cell is occupied.
         assert!(can_occupy(Mechanism::Dust, Pos::new(0, -1, 0), (1, 0, 0), &on_stone).is_err());
+    }
+
+    #[test]
+    fn dust_connections_and_support_use_mechanism_specific_facts() {
+        let pos = Pos::new(0, 0, 0);
+        let world = view(&[
+            (Pos::new(1, 0, 0), "minecraft:stone_button"),
+            (Pos::new(0, 0, 1), "minecraft:repeater[facing=east]"),
+            (Pos::new(0, -1, 0), "minecraft:hopper"),
+        ]);
+        assert_eq!(dust_pointing(&world, pos), vec![(1, 0, 0), (-1, 0, 0)]);
+        assert!(can_occupy(Mechanism::Dust, pos, (1, 0, 0), &world).is_ok());
+        assert!(can_occupy(Mechanism::Repeater, pos, (1, 0, 0), &world).is_err());
+        assert_eq!(
+            mech_of("minecraft:stone_slab[type=top]"),
+            Mechanism::TransparentSupport
+        );
     }
 
     #[test]

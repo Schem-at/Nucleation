@@ -77,10 +77,7 @@ impl Sim {
 
     /// The `power=` level at a cell, or -1 if the state has none.
     pub fn power(&self, x: i32, y: i32, z: i32) -> i32 {
-        let digits: Option<String> = prop(self.block(x, y, z), "power=")
-            .map(|v| v.chars().take_while(char::is_ascii_digit).collect());
-        digits
-            .filter(|d| !d.is_empty())
+        prop(self.block(x, y, z), "power")
             .and_then(|d| d.parse().ok())
             .unwrap_or(-1)
     }
@@ -92,7 +89,7 @@ impl Sim {
 
     /// The `powered=` flag at a cell (levers), or None.
     pub fn powered(&self, x: i32, y: i32, z: i32) -> Option<bool> {
-        prop(self.block(x, y, z), "powered=").map(|v| v.starts_with("true"))
+        prop(self.block(x, y, z), "powered").map(|v| v == "true")
     }
 
     /// Right-click a cell (toggle a lever).
@@ -115,7 +112,13 @@ impl Sim {
 }
 
 fn prop<'a>(descriptor: &'a str, key: &str) -> Option<&'a str> {
-    descriptor.split(key).nth(1)
+    descriptor
+        .split_once('[')?
+        .1
+        .strip_suffix(']')?
+        .split(',')
+        .filter_map(|p| p.split_once('='))
+        .find_map(|(k, v)| (k == key).then_some(v))
 }
 
 /// Build a simulation from authored cells, wired the way nucleation's bridge
@@ -526,7 +529,9 @@ pub fn bake(build: &mut Build, sim: &Sim) -> usize {
         build.cells.iter().map(|(p, s)| (*p, s.clone())).collect();
     for ((x, y, z), authored) in cells {
         let state = sim.block(x, y, z).to_string();
-        if state != authored && !state.contains("air") {
+        if state != authored
+            && !crate::blockpedia::physics::descriptor(&state).is_some_and(|s| s.is_air())
+        {
             build.force(x, y, z, &state);
             changed += 1;
         }

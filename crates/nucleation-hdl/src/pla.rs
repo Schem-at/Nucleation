@@ -599,7 +599,8 @@ impl Build {
     fn solid_at(&self, x: i32, y: i32, z: i32) -> bool {
         self.cells
             .get(&(x, y, z))
-            .is_some_and(|b| b.contains("concrete") || b == "minecraft:stone" || b.contains("lamp"))
+            .and_then(|b| crate::blockpedia::physics::descriptor(b))
+            .is_some_and(|s| s.redstone_conductor() && s.sturdy_up())
     }
 
     /// `(min, max)` corners of the authored cells.
@@ -881,7 +882,7 @@ impl Pla {
                 .b
                 .cells
                 .get(&(x, y, z))
-                .is_some_and(|c| c.contains("redstone_wire"))
+                .is_some_and(|c| c.split('[').next() == Some("minecraft:redstone_wire"))
             {
                 if self.b.labels.get(&(x, y, z)).map(String::as_str) != Some(label) {
                     return Err(HdlError::Layout(format!(
@@ -900,7 +901,7 @@ impl Pla {
                     .b
                     .cells
                     .get(&(x, y - 2, z))
-                    .is_some_and(|c| c.contains("redstone_wire"))
+                    .is_some_and(|c| c.split('[').next() == Some("minecraft:redstone_wire"))
             {
                 return Err(HdlError::Layout(format!(
                     "route {label} support would cap dust at ({x},{},{z})",
@@ -993,7 +994,9 @@ impl Pla {
             // -- the DFF template, baked at its declared initial state ------
             for ((cx, cy, cz), state, lab) in crate::seq::dff_cells(sc.init) {
                 let (gx, gy, gz) = (x0 + cx, cy, dz + cz);
-                if state.contains("concrete") {
+                if crate::blockpedia::physics::descriptor(&state)
+                    .is_some_and(|s| s.has_tag("minecraft:concrete"))
+                {
                     // structure: first role to claim a cell keeps its colour
                     if !self.b.solid_at(gx, gy, gz) {
                         self.b.put(gx, gy, gz, &state)?;
@@ -1071,7 +1074,7 @@ impl Pla {
             }
             for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
                 let nb = self.b.cells.get(&(x + dx, 2, z + dz));
-                if nb.is_some_and(|c| c.contains("redstone_wire")) {
+                if nb.is_some_and(|c| c.split('[').next() == Some("minecraft:redstone_wire")) {
                     self.b.stone(x, 2, z, "lid")?;
                     n += 1;
                     break;

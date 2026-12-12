@@ -21,11 +21,11 @@
 //!
 //! For each of the four horizontal directions, in order:
 //!
-//! 1. If the cell ABOVE this dust is not a full conductor, and the neighbour
-//!    can hold dust on top, and there IS dust one up-and-over, the wire climbs:
-//!    `up` when the neighbour is itself a solid block, else `side`.
+//! 1. With a non-conductor overhead, dust one up-and-over can connect
+//!    across a support or trapdoor. Use `up` for a sturdy face toward the
+//!    wire and `side` otherwise.
 //! 2. Otherwise, if the neighbour is something a wire connects to — dust, a
-//!    repeater or comparator whose axis matches, a torch, a lever — `side`.
+//!    matching repeater or observer, or another signal source — `side`.
 //! 3. Otherwise, if the neighbour is a full conductor, `none` (it blocks the
 //!    view of anything beyond).
 //! 4. Otherwise, if there is dust one down-and-over, `side` (the down
@@ -38,22 +38,10 @@
 //! connection extends to the opposite side"). A wire with NO connections at
 //! all stays a dot, exactly as vanilla leaves it.
 //!
-//! # Two deliberate deviations, and why
-//!
-//! **Opacity defaults to TRUE.** Vanilla asks `isRedstoneConductor` ("full
-//! collision box"). This crate has only block-state STRINGS, and
-//! [`crate::blocks::is_solid_block`] recognises just the handful of blocks the
-//! router itself places — ask it about `smooth_stone` or `quartz_block` and it
-//! says no. Treating an unrecognised block as see-through invents connections
-//! through it, so [`is_see_through`] carries a short allow-list and everything
-//! else is opaque: that closes a side rather than fabricating a circuit.
-//!
-//! **Glass does not cap a climb.** Vanilla would (glass is a full cube), but
-//! the probed material model has glass never cutting a diagonal, and a bus
-//! dip's glass supports exist *precisely* so the diagonal beneath them
-//! survives (`redstone-eda/notes-material-model.md`). Drawing that connection
-//! closed would make the appearance contradict the topology the DRC, LVS and
-//! mc-tick all compute. Laterally, glass is still opaque — it is a full cube.
+//! Conduction, collision geometry and the top supporting face are separate
+//! state facts. For example glass is a full cube that supports dust, but
+//! does not conduct and cannot cap a climb. Unknown blocks conservatively
+//! close a side so guesses cannot invent connections.
 //!
 //! # What this must NEVER touch
 //!
@@ -64,59 +52,17 @@
 //! DESIGN authors are ours to draw: bus fragments, adapters, and a promotion
 //! patch's own writes.
 
-use crate::blocks::{
-    facing_of, facing_vec, is_comparator, is_dust, is_lever, is_repeater, is_solid_block,
-    is_sturdy_support, is_torch,
-};
+use crate::blockpedia::physics::descriptor;
+use crate::blocks::{is_dust, property};
 
-/// Substrings marking a block a wire can SEE THROUGH — it neither closes a side
-/// nor hides what lies beyond it.
-///
-/// The list is deliberately short, because the DEFAULT IS OPAQUE. This module
-/// derives states over designs that contain arbitrary community redstone, and
-/// [`is_solid_block`] only knows the handful of blocks the ROUTER places: asking
-/// it about `smooth_stone` or `quartz_block` returns false, and treating an
-/// unrecognised block as see-through invents connections straight through it.
-/// "Unknown implies opaque" closes a side instead, which is the choice that
-/// cannot fabricate a circuit that is not there.
-const SEE_THROUGH: [&str; 14] = [
-    "air",
-    "redstone_wire",
-    "repeater",
-    "comparator",
-    "redstone_torch",
-    "redstone_wall_torch",
-    "lever",
-    "button",
-    "pressure_plate",
-    "tripwire",
-    "rail",
-    "fence",
-    "pane",
-    "torch",
-];
-
-/// Whether a wire can see through `block` (see [`SEE_THROUGH`]).
+/// Whether a wire can see the dust one block down past this neighbour.
 pub fn is_see_through(block: &str) -> bool {
-    // Glass and top slabs are FULL CUBES, so a wire cannot see past them
-    // laterally even though they never cut a diagonal from above.
-    SEE_THROUGH.iter().any(|h| block.contains(h))
+    descriptor(block).is_some_and(|s| !s.redstone_conductor())
 }
 
-/// Whether `block`, sitting directly ABOVE a wire, stops it climbing.
-///
-/// Glass, stained glass and top-half slabs do NOT, because the probed material
-/// model (`redstone-eda/notes-material-model.md`) has them never cutting a
-/// diagonal — and a bus dip's glass supports exist precisely so the diagonal
-/// beneath them survives. Drawing that connection closed would make the
-/// appearance contradict the topology DRC, LVS and mc-tick all compute.
+/// Whether this block, sitting directly above a wire, stops it climbing.
 pub fn caps_climb(block: &str) -> bool {
-    if is_see_through(block) {
-        return false;
-    }
-    let transparent =
-        block.contains("glass") || (block.contains("slab") && block.contains("type=top"));
-    !transparent
+    !is_see_through(block)
 }
 
 /// A wire's state on one side, in vanilla's vocabulary.
@@ -140,7 +86,7 @@ impl Side {
         }
     }
 
-    fn connected(self) -> bool {
+    pub(crate) fn connected(self) -> bool {
         self != Side::None
     }
 }
@@ -154,26 +100,36 @@ pub const DIRS: [(&str, i32, i32); 4] = [
     ("west", -1, 0),
 ];
 
-/// Whether a wire connects sideways to `block` when looking along `(dx, dz)`.
-///
-/// Repeaters and comparators connect only on their own axis (a wire beside a
-/// repeater's flank is not attached to it); torches and levers are signal
-/// sources and connect on any side.
-fn connects_to(block: &str, dx: i32, dz: i32) -> bool {
-    if is_dust(block) {
-        return true;
-    }
-    if is_repeater(block) || is_comparator(block) {
-        // Vanilla technically connects a wire to a comparator on every side
-        // (it is a signal source); treating it like a repeater — own axis
-        // only — is what the diode actually means here, and it is what every
-        // station this router builds wants drawn.
-        return match facing_of(block).and_then(facing_vec) {
-            Some((fx, _, fz)) => (fx != 0) == (dx != 0) && (fz != 0) == (dz != 0),
-            None => false,
+/// Use the same face and signal rules in interference checks and rendered
+/// wire states. The callback checks the diagonal one cell up or down.
+pub(crate) fn connection(
+    block: Option<&str>,
+    dx: i32,
+    dz: i32,
+    open_above: bool,
+    diagonal: impl Fn(i32) -> bool,
+) -> Side {
+    let state = block.and_then(descriptor);
+    if open_above && state.is_some_and(|s| s.wire_climb()) && diagonal(1) {
+        let facing_wire = crate::blocks::facing_name(-dx, -dz).unwrap();
+        return if state.is_some_and(|s| s.sturdy(facing_wire)) {
+            Side::Up
+        } else {
+            Side::SideFlat
         };
     }
-    is_torch(block) || is_lever(block)
+    let dir = crate::blocks::facing_name(dx, dz).unwrap();
+    if state.is_some_and(|s| s.wire_connects(dir)) {
+        return Side::SideFlat;
+    }
+    if block.is_some() && state.is_none_or(|s| s.redstone_conductor()) {
+        return Side::None;
+    }
+    if diagonal(-1) {
+        Side::SideFlat
+    } else {
+        Side::None
+    }
 }
 
 /// Derive the connection state of dust at `pos`, preserving `power`.
@@ -194,35 +150,11 @@ pub fn derive(
     let open_above = !at((x, y + 1, z)).is_some_and(|b| caps_climb(&b));
 
     let mut sides = [Side::None; 4];
-    for (i, (_, dx, dz)) in DIRS.iter().enumerate() {
-        let n = (x + dx, y, z + dz);
-        let nb = at(n);
-        // 1. climb the neighbour's face
-        if open_above {
-            let can_hold = nb.as_deref().is_some_and(is_sturdy_support);
-            let above_n = at((n.0, n.1 + 1, n.2));
-            if can_hold && above_n.as_deref().is_some_and(is_dust) {
-                sides[i] = if nb.as_deref().is_some_and(is_solid_block) {
-                    Side::Up
-                } else {
-                    Side::SideFlat
-                };
-                continue;
-            }
-        }
-        // 2. a neighbour a wire attaches to
-        if nb.as_deref().is_some_and(|b| connects_to(b, *dx, *dz)) {
-            sides[i] = Side::SideFlat;
-            continue;
-        }
-        // 3. an opaque neighbour hides whatever is beyond it
-        if nb.as_deref().is_some_and(|b| !is_see_through(b)) {
-            continue;
-        }
-        // 4. the down diagonal
-        if at((n.0, n.1 - 1, n.2)).as_deref().is_some_and(is_dust) {
-            sides[i] = Side::SideFlat;
-        }
+    for (i, &(_, dx, dz)) in DIRS.iter().enumerate() {
+        let nb = at((x + dx, y, z + dz));
+        sides[i] = connection(nb.as_deref(), dx, dz, open_above, |dy| {
+            at((x + dx, y + dy, z + dz)).as_deref().is_some_and(is_dust)
+        });
     }
 
     // A wire with nothing to connect to stays a DOT, as vanilla leaves it.
@@ -268,13 +200,8 @@ fn state_string(sides: &[Side; 4], power: u32) -> String {
 
 /// The `power` a dust state carries (0 when unspecified).
 pub fn power_of(block: &str) -> u32 {
-    block
-        .find("power=")
-        .map(|i| &block[i + 6..])
-        .and_then(|rest| {
-            let end = rest.find([',', ']']).unwrap_or(rest.len());
-            rest[..end].parse().ok()
-        })
+    property(block, "power")
+        .and_then(|v| v.parse().ok())
         .unwrap_or(0)
 }
 
@@ -455,6 +382,27 @@ mod tests {
             low.contains("east=up"),
             "glass wrongly capped the climb: {low}"
         );
+    }
+
+    #[test]
+    fn wire_uses_the_actual_shape_and_conductor_state() {
+        assert!(is_see_through("minecraft:glass"));
+        assert!(!caps_climb("minecraft:stone_slab[type=bottom]"));
+        assert!(caps_climb("minecraft:stone_slab[type=double]"));
+        assert!(caps_climb("custom:glass"));
+        for (block, expected) in [
+            ("minecraft:glass", "east=up"),
+            ("minecraft:stone_slab[type=top]", "east=side"),
+            ("minecraft:stone_slab[type=bottom]", "east=none"),
+        ] {
+            let m = run(&[((0, 2, 0), DUST), ((1, 2, 0), block), ((1, 3, 0), DUST)]);
+            assert!(m[&(0, 2, 0)].contains(expected), "{block}: {m:?}");
+        }
+        let connects_to = |b: &str| descriptor(b).unwrap().wire_connects("east");
+        assert!(connects_to("minecraft:observer[facing=east]"));
+        assert!(!connects_to("minecraft:observer[facing=west]"));
+        assert!(connects_to("minecraft:comparator[facing=north]"));
+        assert!(!connects_to("minecraft:repeater[facing=north]"));
     }
 
     #[test]
