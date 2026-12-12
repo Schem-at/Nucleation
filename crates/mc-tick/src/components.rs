@@ -2819,6 +2819,19 @@ impl<P: PowerSource + 'static> BlockBehaviour for DetectorRail<P> {
         rail_pops_off(&self.power, ctx, pos, "minecraft:detector_rail");
     }
 
+    fn on_placed(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        // DetectorRailBlock.onPlace calls checkPressed. A powered rail
+        // moved by a piston can land in an empty cell.
+        if !matches!(ctx.item_entities.data_version, Some(4433..=4440)) {
+            return;
+        }
+        if self.powered {
+            self.on_scheduled_tick(ctx, pos);
+        } else {
+            self.on_entity_inside(ctx, pos);
+        }
+    }
+
     fn on_entity_inside(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
         if !self.powered && self.occupied(ctx, pos) {
             self.write(ctx, pos, true);

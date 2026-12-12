@@ -756,6 +756,20 @@ fn push_boxes_overlap(a: &MinecartState, b: &MinecartState, inflate: [f64; 3]) -
     })
 }
 
+/// A loaded cart already moving inside another cart needs the world's
+/// original entity order to resolve the initial shove. Crops lose that
+/// order. NaN carts have separate, measured loading rules.
+pub(crate) fn moving_overlap(carts: &[MinecartState]) -> Option<&MinecartState> {
+    carts.iter().find(|cart| {
+        !cart.removed
+            && cart.vel.iter().all(|v| v.is_finite())
+            && (cart.vel[0] != 0.0 || cart.vel[2] != 0.0)
+            && carts.iter().any(|other| {
+                other.id != cart.id && !other.removed && push_boxes_overlap(cart, other, [0.0; 3])
+            })
+    })
+}
+
 /// `AbstractMinecart.push(Entity)` for a cart pushing a cart.
 ///
 /// # The law

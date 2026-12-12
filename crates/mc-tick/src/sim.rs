@@ -1132,6 +1132,13 @@ impl Simulation {
             ));
         };
         let rider_kind = rider.kind().to_string();
+        if rider_kind == "minecraft:creaking"
+            && self.minecarts.iter().any(|c| c.id == vehicle_id && c.no_gravity)
+        {
+            return Err(format!(
+                "creaking on NoGravity minecart {vehicle_id}: unverified despawn and heart uprooting"
+            ));
+        }
         let mut egg_lay_time = None;
         if let crate::structure::SpawnedEntity::Body(body) = rider {
             egg_lay_time = body.egg_lay_time;
@@ -4694,10 +4701,18 @@ impl Simulation {
                     // `LevelChunk.setBlockState` and `markAndNotifyBlock` after
                     // it returns — which is how a landed piston queues its own
                     // extend before it wakes the piston underneath it.
-                    self.queue_neighbors_at(entry.pos);
-                    self.propagate();
-                    self.queue_neighbor_shapes(entry.pos);
-                    self.propagate();
+                    // Level.setBlock compares the actual state after onPlace
+                    // with the requested state before notifying. A powered
+                    // observer can clear itself on landing (flag 18). Only
+                    // its front update reaches other blocks in that case.
+                    if !matches!(self.data_version, Some(4433..=4440))
+                        || self.world.get(entry.pos) == entry.state
+                    {
+                        self.queue_neighbors_at(entry.pos);
+                        self.propagate();
+                        self.queue_neighbor_shapes(entry.pos);
+                        self.propagate();
+                    }
                     // `finalTick` ends with `level.neighborChanged(pos, block,
                     // null)` — the landed block hearing a neighbour update at
                     // its *own* position, after everything else. Vanilla passes
@@ -4729,6 +4744,15 @@ impl Simulation {
                     && self.item_entities.pending_spawns.is_empty()
                 {
                     return None;
+                }
+                if self.tick == 0 && matches!(self.data_version, Some(4433..=4440)) {
+                    if let Some(cart) = crate::minecart::moving_overlap(&self.minecarts) {
+                        self.item_entities.refusal = Some(format!(
+                            "moving minecart {} at {:?} already overlaps another cart on load",
+                            cart.id, cart.pos
+                        ));
+                        return Some(StopReason::Unsupported);
+                    }
                 }
                 // Entity.rideTick runs the living passenger's tick before
                 // positionRider. In 1.21.6–8 its block effects see the

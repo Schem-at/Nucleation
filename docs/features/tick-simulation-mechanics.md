@@ -534,3 +534,46 @@ do have one, and it is refused by name at dispense time rather than approximated
 `MobBucketItem.emptyContents` places the fluid *and* spawns the mob. The block
 half would be easy; the entity half is a whole subsystem, and falling through to
 the default eject would be a plausible wrong answer.
+
+## Glass mechanisms in Java 1.21.6–8 saves
+
+The measured path uses an in-world load with the original coordinates and
+DataVersion 4433–4440. The world must have a fixed night for an awake
+creaking heart. Its saved UUID must resolve to a rider with a matching
+absolute `home_pos`. The comparator reads the distance from the heart's
+bottom centre to the rider's feet. Missing links, a creaking on a NoGravity
+cart and potential despawn beyond 34 blocks refuse. A moving cart already
+overlapping another cart at load can also refuse on the first step.
+
+Pressure plates include cherry and polished blackstone. A displaced rider
+can touch a plate before returning to its seat. A moved detector rail checks
+for carts when it lands. A powered observer that resets on landing updates
+its front, which matters when opposed pistons compete for one cell. A
+jukebox starts ticking after the existing hoppers when it gains a record.
+Dry concrete powder falls after a two-tick check and lands in entity order.
+The powder model requires an unobstructed vertical air column with a
+stationary landing surface. Contact with water or a piston sweep can refuse.
+
+Run the following with the optional external corpus at `$DOOR_CORPUS` or
+`../door-corpus`. Missing archives are skipped.
+
+```sh
+NUCLEATION_LONG_DOOR_TESTS=1 cargo test --release --locked --no-default-features --features mc-tick --test glass_replay
+```
+
+After 40 warmup ticks, the test toggles at ticks 1 and 5001. It checks every
+change to panel count and aperture clearance against the headless server
+trace, including 2,000 consecutive clear ticks for each verified opening.
+The closing times below count through the first complete panel and opening
+times through the first sustained clear sample, including the input tick.
+
+| Save | Closing ticks | Opening ticks | Panel or clearance changes including tick zero |
+| --- | ---: | ---: | ---: |
+| 312b | 154 | 82,442 | 258 |
+| 432 | 197 | 151,240 | 951 |
+| 493 | 221 | 208,164 | 1,201 |
+
+These comparisons cover passage and panel timing. They do not establish
+a full world reset. In 364b the panel closes in 177 ticks. Opening diverges
+at tick 19,662 of the server trace and the simulation subsequently refuses
+a falling powder interaction. 322 refuses at load and 375 during warmup.
