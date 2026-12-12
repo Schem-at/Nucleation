@@ -86,7 +86,6 @@ fn a_stand_falls_after_its_support_is_removed_and_restores_with_it() {
 #[test]
 fn incompatible_entity_states_and_experimental_physics_are_explicit() {
     for (kind, fields, why) in [
-        ("minecart", "NoGravity:1b", "NoGravity"),
         ("armor_stand", "Small:1b", "small"),
         ("armor_stand", "Marker:1b", "marker"),
         (
@@ -104,4 +103,33 @@ fn incompatible_entity_states_and_experimental_physics_are_explicit() {
     let text = r#"{enabled_features:["minecraft:minecart_improvements","minecraft:redstone_experiments"],size:[1,1,1],palette:[],blocks:[]}"#;
     let error = Structure::parse(text).unwrap_err().to_string();
     assert!(error.contains("minecart_improvements") && error.contains("redstone_experiments"));
+}
+
+#[test]
+fn no_gravity_skips_the_impulse_but_preserves_motion_and_checkpoints() {
+    use mc_tick::structure::SpawnedEntity;
+    for (y_velocity, no_gravity) in [(0.0, true), (0.125, true), (0.0, false)] {
+        let snbt = format!(
+            r#"{{size:[1,4,1],palette:[],blocks:[],entities:[{{pos:[0.5,2.0,0.5],nbt:{{id:"minecraft:minecart",NoGravity:{}b,Motion:[0.0d,{y_velocity}d,0.0d]}}}}]}}"#,
+            u8::from(no_gravity)
+        );
+        let structure = Structure::parse(&snbt).unwrap();
+        let SpawnedEntity::Minecart(cart) = &structure.entities[0] else {
+            panic!("expected minecart")
+        };
+        let mut sim = Simulation::new(structure.bounds(4));
+        sim.set_data_version(4433);
+        sim.spawn_authored_minecart(cart, None);
+        let start = sim.checkpoint();
+        let expected = 2.0 + y_velocity - if no_gravity { 0.0 } else { 0.04 };
+        for _ in 0..2 {
+            assert_eq!(sim.step(), mc_tick::StopReason::Completed);
+            let moved = &sim.minecarts()[0];
+            assert_eq!(moved.pos[1], expected);
+            if y_velocity > 0.0 {
+                assert!(moved.vel[1] > 0.0 && moved.vel[1] < y_velocity);
+            }
+            sim.restore(&start);
+        }
+    }
 }

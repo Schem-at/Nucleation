@@ -50,6 +50,7 @@ fn stack(slot: u8, id: &str, count: u8) -> ItemStack {
 fn cart(sim: &mut Simulation, kind: &str, pos: [f64; 3], items: Vec<ItemStack>) {
     sim.spawn_authored_minecart(
         &SpawnedMinecart {
+            no_gravity: false,
             kind: kind.into(),
             pos,
             items,

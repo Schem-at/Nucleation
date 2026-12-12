@@ -143,6 +143,8 @@ pub struct Rail {
 /// One minecart.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MinecartState {
+    /// Entity.NoGravity affects only the gravity impulse.
+    pub no_gravity: bool,
     /// Trace-stable id, from the shared entity counter.
     pub id: u32,
     /// e.g. `minecraft:minecart`.
@@ -359,10 +361,14 @@ pub fn tick_minecart_blocked(
     // `piston_entity` capture reads its nan cart's velocity as `(0, 0, NaN)`
     // on every one of thirty ticks, never `(0, -0.04, NaN)`, which is what a
     // direct subtraction here produced.
-    if world.legacy_cart_physics() {
-        cart.vel[1] -= CART_GRAVITY;
-    } else {
-        set_delta(cart, [cart.vel[0], cart.vel[1] - CART_GRAVITY, cart.vel[2]]);
+    // Entity.applyGravity skips the entire velocity write at zero gravity.
+    // The cart still moves, collides, takes drag and pushes its neighbours.
+    if !cart.no_gravity {
+        if world.legacy_cart_physics() {
+            cart.vel[1] -= CART_GRAVITY;
+        } else {
+            set_delta(cart, [cart.vel[0], cart.vel[1] - CART_GRAVITY, cart.vel[2]]);
+        }
     }
     let rail_pos = rail_block_pos(cart, world);
     match world.rail(rail_pos) {
@@ -978,6 +984,7 @@ mod tests {
             kind: "minecraft:minecart".into(),
             pos: [0.5, 0.0625, 0.5],
             vel: [f64::NAN, 0.0, 0.0],
+            no_gravity: false,
             on_ground: false,
             on_rails: true,
             removed: false,
@@ -1015,6 +1022,7 @@ mod tests {
             kind: "minecraft:minecart".into(),
             pos: [0.5, 0.0625, 0.5],
             vel: [0.3, 0.0, 0.0],
+            no_gravity: false,
             on_ground: false,
             on_rails: true,
             removed: false,
@@ -1046,6 +1054,7 @@ mod tests {
             kind: "minecraft:minecart".into(),
             pos: [x, 1.0625, z],
             vel: [0.0; 3],
+            no_gravity: false,
             on_ground: false,
             on_rails: true,
             removed: false,

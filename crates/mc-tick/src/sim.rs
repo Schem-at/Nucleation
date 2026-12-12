@@ -891,6 +891,7 @@ impl Simulation {
         self.push_minecart(id, cart.kind.clone(), cart.pos, motion);
         if let Some(spawned) = self.minecarts.last_mut() {
             spawned.yaw = cart.yaw;
+            spawned.no_gravity = cart.no_gravity;
             spawned.on_ground = cart.on_ground;
             if !cart.items.is_empty() {
                 let inv = spawned.inventory.as_mut().unwrap_or_else(|| {
@@ -1185,6 +1186,7 @@ impl Simulation {
         // itself apart — see `SpawnedFurnaceMinecart::yaw`.
         if let Some(spawned) = self.minecarts.last_mut() {
             spawned.yaw = cart.yaw;
+            spawned.no_gravity = cart.no_gravity;
             spawned.on_ground = cart.on_ground;
         }
         Ok(id)
@@ -1836,6 +1838,7 @@ impl Simulation {
         let inventory =
             crate::minecart::cart_container_slots(&kind).map(crate::inventory::Inventory::empty);
         self.minecarts.push(crate::minecart::MinecartState {
+            no_gravity: false,
             id,
             kind,
             pos,

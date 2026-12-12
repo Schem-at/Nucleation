@@ -138,6 +138,8 @@ impl SpawnedEntity {
 /// An authored minecart.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpawnedMinecart {
+    /// Saved NoGravity disables acceleration without freezing the cart.
+    pub no_gravity: bool,
     /// Saved ground contact controls the first off-rail velocity multiplier.
     pub on_ground: bool,
     /// e.g. `minecraft:minecart`.
@@ -193,6 +195,8 @@ pub struct SpawnedMinecart {
 /// match arm.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpawnedFurnaceMinecart {
+    /// Saved NoGravity disables acceleration without freezing the cart.
+    pub no_gravity: bool,
     /// Saved ground contact controls the first off-rail velocity multiplier.
     pub on_ground: bool,
     /// Spawn position.
@@ -1213,13 +1217,6 @@ impl<'a> Parser<'a> {
             }
         }
         let behaviour = crate::entity::entity_behaviour(&entity_id);
-        if no_gravity && behaviour.is_some_and(|b| b.is_minecart()) {
-            return Err(StructureError::UnsupportedEntityState {
-                entity_type: entity_id,
-                reason: "NoGravity minecart movement is not implemented",
-                offset: self.at,
-            });
-        }
         if entity_id == "minecraft:armor_stand"
             && (nonstandard_stand || (no_gravity && motion != [0.0; 3]))
         {
@@ -1297,6 +1294,7 @@ impl<'a> Parser<'a> {
                 "minecraft:minecart" | "minecraft:chest_minecart" | "minecraft:hopper_minecart" => {
                     match pos {
                         Some(pos) => Ok(SpawnedEntity::Minecart(SpawnedMinecart {
+                            no_gravity,
                             on_ground,
                             kind: entity_id,
                             items: entity_items,
@@ -1310,6 +1308,7 @@ impl<'a> Parser<'a> {
                 }
                 "minecraft:furnace_minecart" => match pos {
                     Some(pos) => Ok(SpawnedEntity::FurnaceMinecart(SpawnedFurnaceMinecart {
+                        no_gravity,
                         on_ground,
                         pos,
                         motion,
