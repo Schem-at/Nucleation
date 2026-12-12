@@ -96,7 +96,7 @@ fn world_to_schematic(sim: &Simulation) -> UniversalSchematic {
         // moving_piston has no block model — the travelling block is a block
         // entity in vanilla. A still that hid them would show holes, so mark
         // them with a stand-in the mesher can draw.
-        let descriptor = if descriptor.starts_with("minecraft:moving_piston") {
+        let descriptor = if descriptor.split('[').next() == Some("minecraft:moving_piston") {
             "minecraft:tinted_glass"
         } else {
             descriptor

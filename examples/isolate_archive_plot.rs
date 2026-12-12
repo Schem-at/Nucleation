@@ -617,13 +617,15 @@ fn container_name(name: &str) -> bool {
     matches!(name, "hopper" | "dropper" | "dispenser" | "chest" | "trapped_chest"
         | "barrel" | "furnace" | "blast_furnace" | "smoker" | "brewing_stand"
         | "crafter" | "shulker_box" | "chiseled_bookshelf" | "decorated_pot"
-        | "jukebox" | "campfire" | "soul_campfire") || name.ends_with("_shulker_box")
-        || name.ends_with("_shelf")
+        | "jukebox" | "campfire" | "soul_campfire")
+        || nucleation::blockpedia::physics::descriptor(name)
+            .is_some_and(|s| matches!(s.kind(), "minecraft:shulker_box" | "minecraft:shelf"))
 }
 
 fn control_name(name: &str) -> bool {
     name == "minecraft:lever" || name == "minecraft:tripwire_hook"
-        || name.ends_with("_button") || name.ends_with("_pressure_plate")
+        || nucleation::blockpedia::get_block(name)
+            .is_some_and(|f| f.has_tag("buttons") || f.has_tag("pressure_plates"))
 }
 
 fn inventory_items(be: &BlockEntity) -> Option<Vec<NbtTag>> {
@@ -735,7 +737,13 @@ pub(crate) fn describe_part(part: &Part, source: &HashMap<Pos, &BlockState>, sel
         }
     }
     for be in bes.values() {
-        if be.id.contains("sign") {
+        let id = be.id.as_str();
+        if matches!(
+            id.strip_prefix("minecraft:").unwrap_or(id),
+            "sign" | "wall_sign" | "hanging_sign" | "wall_hanging_sign"
+        ) || nucleation::blockpedia::physics::descriptor(id)
+            .is_some_and(|s| s.has_tag("minecraft:all_signs"))
+        {
             signs.push(json!({"position": be.position, "id": be.id.to_string(), "text": sign_text(&be.to_nbt())}));
         }
     }

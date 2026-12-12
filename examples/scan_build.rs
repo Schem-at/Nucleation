@@ -12,32 +12,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (z0, z1): (i32, i32) = (args[3].parse()?, args[4].parse()?);
     let schematic = nucleation::formats::world::from_world_directory(path)?;
 
-    const MACHINE: &[&str] = &[
-        "piston",
-        "observer",
-        "redstone",
-        "repeater",
-        "comparator",
-        "note_block",
-        "target",
-        "tripwire",
-        "obsidian",
-        "glass",
-        "slime",
-        "honey",
-        "concrete",
-        "wool",
-        "quartz",
-        "lever",
-        "button",
-        "barrel",
-        "hopper",
-        "dropper",
-        "slab",
-        "lamp",
-        "wood",
-        "leaves",
-    ];
+    // Include components and the construction materials this survey tracks.
+    fn machine(state: &nucleation::BlockState) -> bool {
+        let Some(f) = nucleation::blockpedia::get_block(state.get_name()) else {
+            return false;
+        };
+        f.physics().signal_source()
+            || matches!(
+                f.family(),
+                "glass" | "glass_pane" | "wool" | "concrete" | "slab" | "log" | "leaves"
+            )
+            || matches!(
+                f.kind(),
+                "minecraft:piston_base"
+                    | "minecraft:piston_head"
+                    | "minecraft:moving_piston"
+                    | "minecraft:slime"
+                    | "minecraft:honey"
+                    | "minecraft:note"
+                    | "minecraft:redstone_lamp"
+                    | "minecraft:concrete_powder"
+                    | "minecraft:barrel"
+                    | "minecraft:hopper"
+                    | "minecraft:dropper"
+                    | "minecraft:tripwire"
+            )
+            || matches!(
+                f.id,
+                "minecraft:obsidian"
+                    | "minecraft:crying_obsidian"
+                    | "minecraft:glass_pane"
+                    | "minecraft:honeycomb_block"
+                    | "minecraft:quartz_block"
+                    | "minecraft:quartz_bricks"
+                    | "minecraft:quartz_pillar"
+                    | "minecraft:smooth_quartz"
+                    | "minecraft:chiseled_quartz_block"
+            )
+    }
     let (mut lo, mut hi) = (
         (i32::MAX, i32::MAX, i32::MAX),
         (i32::MIN, i32::MIN, i32::MIN),
@@ -55,7 +67,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|v| v.split(',').collect())
             .unwrap_or_default();
         if name == "minecraft:air"
-            || !MACHINE.iter().any(|m| name.contains(m))
+            || !machine(&state)
             || excluded.iter().any(|e| !e.is_empty() && name.contains(e))
         {
             continue;
@@ -77,10 +89,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
             let name = state.get_name();
-            if name == "minecraft:air" || name.contains("gray_concrete") {
+            if name == "minecraft:air"
+                || matches!(
+                    name,
+                    "minecraft:gray_concrete" | "minecraft:light_gray_concrete"
+                )
+            {
                 continue;
             }
-            if !MACHINE.iter().any(|m| name.contains(m)) {
+            if !machine(&state) {
                 continue;
             }
             *per_x.entry(pos.x).or_default() += 1;

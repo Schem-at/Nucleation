@@ -68,29 +68,27 @@ fn is_air(name: &str) -> bool {
     )
 }
 
-fn is_redstone(name: &str) -> bool {
-    const TOKENS: &[&str] = &[
-        "redstone",
-        "repeater",
-        "comparator",
-        "piston",
-        "observer",
-        "dispenser",
-        "dropper",
-        "hopper",
-        "target",
-        "lever",
-        "button",
-        "pressure_plate",
-        "tripwire",
-        "sculk_sensor",
-        "daylight_detector",
-        "crafter",
-        "rail",
-        "tnt",
-        "note_block",
-    ];
-    TOKENS.iter().any(|token| name.contains(token))
+fn is_redstone(block: &BlockState) -> bool {
+    // Keep the corpus metric independent of optional simulator features.
+    block.physics().is_some_and(|s| {
+        s.signal_source()
+            || s.has_tag("minecraft:rails")
+            || matches!(
+                s.kind(),
+                "minecraft:piston_base"
+                    | "minecraft:piston_head"
+                    | "minecraft:moving_piston"
+                    | "minecraft:redstone_lamp"
+                    | "minecraft:redstone_ore"
+                    | "minecraft:tripwire"
+                    | "minecraft:dispenser"
+                    | "minecraft:dropper"
+                    | "minecraft:hopper"
+                    | "minecraft:crafter"
+                    | "minecraft:tnt"
+                    | "minecraft:note"
+            )
+    })
 }
 
 fn component_metrics(
@@ -177,7 +175,7 @@ fn analyze(
         }
         *name_counts.entry(name.to_string()).or_default() += 1;
         *state_counts.entry(block.clone()).or_default() += 1;
-        if is_redstone(name) {
+        if is_redstone(&block) {
             redstone_blocks += 1;
         }
         min.0 = min.0.min(point.0);

@@ -762,7 +762,9 @@ fn simulate(
     for (_, stacks) in &structure.inventories {
         for stack in stacks {
             let base = stack.id.split('[').next().unwrap_or(&stack.id);
-            if base.ends_with("_shulker_box") || base == "minecraft:shulker_box" {
+            if nucleation::blockpedia::physics::descriptor(base)
+                .is_some_and(|s| s.kind() == "minecraft:shulker_box")
+            {
                 for facing in ["up", "down", "north", "south", "west", "east"] {
                     let _ = sim
                         .registry_mut()
@@ -1006,7 +1008,7 @@ fn build_cast(
             if state == "minecraft:air" {
                 continue;
             }
-            if !state.starts_with("minecraft:moving_piston") {
+            if state.split('[').next() != Some("minecraft:moving_piston") {
                 members.push(Member {
                     pos: *pos,
                     state: state.clone(),
@@ -1045,7 +1047,8 @@ fn build_cast(
                     });
                 }
                 Some(next)
-                    if next != "minecraft:air" && !next.starts_with("minecraft:moving_piston") =>
+                    if next != "minecraft:air"
+                        && next.split('[').next() != Some("minecraft:moving_piston") =>
                 {
                     // A block in flight toward this position. Its source is the
                     // adjacent position that lost the same state on this tick;
@@ -1159,7 +1162,7 @@ fn is_extended_false_of(previous: Option<&str>, next: &str) -> bool {
 
 /// The head that visually retracts into `base`.
 fn head_state_for(base: &str, facing: mc_tick::Dir) -> String {
-    let kind = if base.starts_with("minecraft:sticky_piston") {
+    let kind = if base.split('[').next() == Some("minecraft:sticky_piston") {
         "sticky"
     } else {
         "normal"
@@ -1172,9 +1175,9 @@ fn head_state_for(base: &str, facing: mc_tick::Dir) -> String {
 
 /// The stand-in block for a fluid state, `None` for ordinary blocks.
 fn fluid_proxy(state: &str) -> Option<&'static str> {
-    if state.starts_with("minecraft:water") {
+    if state.split('[').next() == Some("minecraft:water") {
         Some("minecraft:blue_stained_glass")
-    } else if state.starts_with("minecraft:bubble_column") {
+    } else if state.split('[').next() == Some("minecraft:bubble_column") {
         Some("minecraft:light_blue_stained_glass")
     } else {
         None
@@ -1183,10 +1186,10 @@ fn fluid_proxy(state: &str) -> Option<&'static str> {
 
 /// The rendered surface height of a fluid state (vanilla's amount / 9).
 fn fluid_height(state: &str) -> Option<f32> {
-    if state.starts_with("minecraft:bubble_column") {
+    if state.split('[').next() == Some("minecraft:bubble_column") {
         return Some(1.0);
     }
-    if !state.starts_with("minecraft:water") {
+    if state.split('[').next() != Some("minecraft:water") {
         return None;
     }
     let level: u8 = state

@@ -83,7 +83,10 @@ fn locate(bytes: &[u8], area: i64, side: i32) -> Result<Vec<Door>> {
         for (x, y, z, state) in chunk?.blocks() {
             let p = [x, y, z];
             occupied.insert(p);
-            if state.name == "minecraft:lever" || state.name.ends_with("_button") {
+            if state.name == "minecraft:lever"
+                || nucleation::blockpedia::get_block(&state.name)
+                    .is_some_and(|f| f.has_tag("buttons"))
+            {
                 controls.push(p);
             }
         }

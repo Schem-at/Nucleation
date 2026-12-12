@@ -65,7 +65,7 @@ fn main() {
     let block_types = four_adders.count_block_types();
     let non_air: usize = block_types
         .iter()
-        .filter(|(block, _)| !block.to_string().contains("air"))
+        .filter(|(block, _)| !block.physics().is_some_and(|s| s.is_air()))
         .map(|(_, count)| count)
         .sum();
     println!("  Non-air blocks: {}", non_air);

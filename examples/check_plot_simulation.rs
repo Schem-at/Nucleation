@@ -31,7 +31,8 @@ fn name(d: &str) -> &str {
 }
 
 fn clickable(d: &str) -> bool {
-    name(d) == "minecraft:lever" || name(d).ends_with("_button")
+    name(d) == "minecraft:lever"
+        || nucleation::blockpedia::get_block(name(d)).is_some_and(|b| b.has_tag("buttons"))
 }
 
 fn descriptor(sim: &Simulation, p: Pos) -> &str {
@@ -235,8 +236,16 @@ fn run_trial(
             );
             block_changes += 1;
             changes_away_from_control += usize::from(Some(change.pos) != control);
-            piston_changes +=
-                usize::from(name(from).contains("piston") || name(to).contains("piston"));
+            piston_changes += usize::from([from, to].into_iter().any(|d| {
+                nucleation::blockpedia::physics::descriptor(d).is_some_and(|s| {
+                    matches!(
+                        s.kind(),
+                        "minecraft:piston_base"
+                            | "minecraft:piston_head"
+                            | "minecraft:moving_piston"
+                    )
+                })
+            }));
         }
         let inv = &sim.recorded_inventory()[inv_cursor..];
         for change in inv {
@@ -400,7 +409,8 @@ fn assess(input: &str, ticks: u64, setup: u64) -> Value {
         .iter()
         .filter(|(_, i)| {
             let n = name(&structure.palette[*i]);
-            n.ends_with("_pressure_plate") || n == "minecraft:tripwire_hook"
+            nucleation::blockpedia::get_block(n).is_some_and(|b| b.has_tag("pressure_plates"))
+                || n == "minecraft:tripwire_hook"
         })
         .map(|(p, i)| {
             json!({"position":absolute(*p,origin),"state":structure.palette[*i],
