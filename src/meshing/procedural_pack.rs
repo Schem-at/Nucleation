@@ -1221,7 +1221,9 @@ pub(crate) fn build_builtin_procedural_pack() -> ResourcePackSource {
     ];
     for (idx, (color, rgb)) in colors.iter().enumerate() {
         let salt = 200 + idx as u32 * 7;
-        add_cube_all(&mut pack, &format!("{color}_stained_glass"), mechanisms::glass(*rgb));
+        let glass = format!("{color}_stained_glass");
+        add_cube_all(&mut pack, &glass, mechanisms::glass(*rgb));
+        mechanisms::pane(&mut pack, &glass);
         add_cube_all(&mut pack, &format!("{color}_concrete"), solid_speckle(*rgb, 5.0, salt));
         add_cube_all(&mut pack, &format!("{color}_wool"), solid_speckle(*rgb, 14.0, salt + 1));
         let terra = [
