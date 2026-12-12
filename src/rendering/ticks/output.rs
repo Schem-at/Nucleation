@@ -123,6 +123,12 @@ impl Playback {
         }
         Ok(frames as usize)
     }
+    // Keep input markers legible even at time-lapse speeds.
+    fn show_input(&self, at: u64, now: f64) -> bool {
+        let elapsed = now - at as f64;
+        elapsed >= 0. && (elapsed < 10. || elapsed * self.tick_ms / self.speed < 500.)
+    }
+
     fn before_input(&self, index: usize, poster: bool) -> bool {
         if poster {
             self.poster_tick == Some(0.)
@@ -187,7 +193,7 @@ impl TickMovie {
                 {
                     caption += &format!("  CLEAR @ {at}");
                 } else if let Some(a) =
-                    input.filter(|a| tick - a.tick < 10 && !o.before_input(index, poster))
+                    input.filter(|a| !o.before_input(index, poster) && o.show_input(a.tick, time))
                 {
                     caption += &format!("  INPUT @ {}", a.tick);
                 }
@@ -353,6 +359,8 @@ mod tests {
         assert!(p.before_input(3, false));
         assert!(!p.before_input(4, false));
         assert!(!Playback::default().before_input(0, false));
+        assert!(p.show_input(10, 29.9));
+        assert!(!p.show_input(10, 30.0));
         assert_eq!(p.time(7, 20, false), 3.);
         assert_eq!(p.time(31, 20, false), 20.);
         assert_eq!(p.frame_count(20, true).unwrap(), 1);
