@@ -56,11 +56,8 @@ pub struct Structure {
     pub palette: Vec<String>,
     /// Positions with their palette index.
     pub blocks: Vec<(Pos, usize)>,
-    /// Container contents, from block-entity `nbt` `Items` lists.
-    ///
-    /// Only `Items` is understood; other block-entity data is skipped. The
-    /// caller turns these into engine inventories at load time — the parser
-    /// does not know how many slots a barrel has.
+    /// Container contents from block-entity `Items` and jukebox `RecordItem`.
+    /// The caller supplies the container size at load time.
     pub inventories: Vec<(Pos, Vec<crate::inventory::ItemStack>)>,
     /// Per-container insertion restrictions.
     ///
@@ -141,6 +138,8 @@ impl SpawnedEntity {
 /// An authored minecart.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpawnedMinecart {
+    /// Saved ground contact controls the first off-rail velocity multiplier.
+    pub on_ground: bool,
     /// e.g. `minecraft:minecart`.
     pub kind: String,
     /// Container contents for chest/hopper carts, empty for a plain cart.
@@ -194,6 +193,8 @@ pub struct SpawnedMinecart {
 /// match arm.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpawnedFurnaceMinecart {
+    /// Saved ground contact controls the first off-rail velocity multiplier.
+    pub on_ground: bool,
     /// Spawn position.
     pub pos: [f64; 3],
     /// Spawn velocity.
@@ -222,13 +223,9 @@ pub struct SpawnedFurnaceMinecart {
     pub yaw: f64,
 }
 
-/// An authored entity the engine carries as a frozen hitbox and nothing more.
-///
-/// One struct for fireballs, villagers, blazes, boats and armor stands, because
-/// what the engine does with each of them is identical — hold its box where the
-/// file put it, refuse it if it was moving — and the *differences* between them
-/// are entirely in [`crate::vanilla::entity_table`]. Three separate structs used
-/// to spell out that sameness three times.
+/// An authored body. A rider is positioned from its vehicle. Standing
+/// bodies use their authored position and reject unsupported motion.
+/// The simulation selects the live [`crate::entity::BodyPhysics`] on spawn.
 ///
 /// The `kind` is kept rather than collapsed, because the *type* is mechanism.
 /// The record doors freeze fireballs mid-flight with piston-and-cobweb timing
@@ -311,6 +308,9 @@ pub enum StructureError {
         /// The out-of-range entry.
         entry: usize,
     },
+    /// The source world uses a different redstone or vehicle implementation.
+    #[error("unsupported world experiment(s): {0}")]
+    UnsupportedFeatures(String),
     /// The structure named an entity the engine has no behaviour for.
     ///
     /// Deliberately *not* a `Malformed`, because the two demand opposite
@@ -327,6 +327,16 @@ pub enum StructureError {
         /// Where in the text it appeared.
         offset: usize,
     },
+    /// A known entity has state outside its measured behaviour.
+    #[error("unsupported `{entity_type}` at byte {offset}: {reason}")]
+    UnsupportedEntityState {
+        /// Registry name.
+        entity_type: String,
+        /// Capability needed to load the entity.
+        reason: &'static str,
+        /// Where in the text it appeared.
+        offset: usize,
+    },
 }
 
 impl Structure {
@@ -335,12 +345,21 @@ impl Structure {
         let mut parser = Parser::new(text);
         let structure = parser.structure()?;
 
-        for (index, (_, entry)) in structure.blocks.iter().enumerate() {
+        for (index, (pos, entry)) in structure.blocks.iter().enumerate() {
             if *entry >= structure.palette.len() {
                 return Err(StructureError::BadPaletteRef {
                     index,
                     entry: *entry,
                 });
+            }
+            if structure.palette[*entry] == "minecraft:jukebox[has_record=true]"
+                && !structure.inventories.iter().any(|(p, stacks)| {
+                    p == pos
+                        && stacks.len() == 1
+                        && crate::components::jukebox_song(&stacks[0].id).is_some()
+                })
+            {
+                return Err(StructureError::Missing("RecordItem in occupied jukebox"));
             }
         }
         Ok(structure)
@@ -905,10 +924,44 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// A scale attribute can contain modifiers as well as a base. We only
+    /// measured default-scale riders. Other attributes (e.g. movement speed)
+    /// are common in real saves and do not change the seated box.
+    fn rider_has_scale_attribute(&mut self) -> Result<bool, StructureError> {
+        self.eat(b'[')?;
+        let mut scale = false;
+        while self.peek() != Some(b']') {
+            self.eat(b'{')?;
+            while self.peek() != Some(b'}') {
+                let key = self.key()?;
+                self.eat(b':')?;
+                if matches!(key.as_ref(), "id" | "Name") {
+                    let name = self.string()?;
+                    let name = name.strip_prefix("minecraft:").unwrap_or(&name);
+                    scale |= matches!(name, "generic.scale" | "scale");
+                } else {
+                    self.skip_value()?;
+                }
+                if self.peek() == Some(b',') {
+                    self.at += 1;
+                }
+            }
+            self.at += 1;
+            if self.peek() == Some(b',') {
+                self.at += 1;
+            }
+        }
+        self.at += 1;
+        Ok(scale)
+    }
+
     /// One passenger compound: `{id: "...", Pos: [x, y, z], Motion: [..]}`.
     fn passenger_entry(&mut self) -> Result<SpawnedEntity, StructureError> {
         self.eat(b'{')?;
         let mut id = String::new();
+        let mut unsupported = None;
+        let mut chicken_jockey = false;
+        let mut egg_timer = false;
         let mut pos: Option<[f64; 3]> = None;
         let mut motion = [0.0f64; 3];
         loop {
@@ -930,9 +983,54 @@ impl<'a> Parser<'a> {
                 }
                 "Motion" => {
                     let values = self.float_list()?;
-                    if values.len() == 3 {
-                        motion = [values[0], values[1], values[2]];
+                    if values.len() != 3 {
+                        return self.err("passenger `Motion` must have three elements");
                     }
+                    motion = [values[0], values[1], values[2]];
+                }
+                "Passengers" => {
+                    // Do not recurse into arbitrary-depth stacks. An empty
+                    // list contains no other body and is safe to retain.
+                    let start = self.at;
+                    self.eat(b'[')?;
+                    if self.peek() != Some(b']') {
+                        unsupported = Some("nested Passengers require another measured seat");
+                    }
+                    self.at = start;
+                    self.skip_value()?;
+                }
+                "IsBaby" | "is_baby" | "Age" | "age" => {
+                    let baby = if matches!(field.as_ref(), "Age" | "age") {
+                        self.int()? < 0
+                    } else {
+                        self.boolean()?
+                    };
+                    if baby {
+                        unsupported = Some("baby rider dimensions and seat are unmeasured");
+                    }
+                }
+                "IsChickenJockey" => chicken_jockey = self.boolean()?,
+                "EggLayTime" => {
+                    self.int()?;
+                    egg_timer = true;
+                }
+                "Peek" | "peek" | "AttachFace" | "attach_face" => {
+                    if self.int()? != 0 {
+                        unsupported = Some("only a closed, downward-attached shulker was measured");
+                    }
+                }
+                "Attributes" | "attributes" => {
+                    if self.rider_has_scale_attribute()? {
+                        unsupported = Some("rider scale attributes are unmodelled");
+                    }
+                }
+                "Pose" | "pose" | "SleepingX" | "sleeping_pos" => {
+                    unsupported = Some("rider pose or sleeping state is unmodelled");
+                    self.skip_value()?;
+                }
+                "Leash" | "leash" => {
+                    unsupported = Some("leashed rider movement is unmodelled");
+                    self.skip_value()?;
                 }
                 _ => self.skip_value()?,
             }
@@ -941,24 +1039,40 @@ impl<'a> Parser<'a> {
                 self.at += 1;
             }
         }
+        // Chicken.aiStep checks the jockey flag before decrementing EggLayTime.
+        // Riding a minecart does not stop egg laying. If the timer is absent,
+        // the constructor's random timer survives readAdditionalSaveData.
+        if id == "minecraft:chicken" && !chicken_jockey && unsupported.is_none() {
+            unsupported = Some(if egg_timer {
+                "EggLayTime on a non-jockey rider requires egg laying and item motion"
+            } else {
+                "non-jockey rider generates a random EggLayTime and can lay eggs"
+            });
+        }
+        if let Some(reason) = unsupported {
+            return Err(StructureError::UnsupportedEntityState {
+                entity_type: id,
+                reason,
+                offset: self.at,
+            });
+        }
         let Some(pos) = pos else {
             return self.err("passenger entity needs `Pos`");
         };
-        // A passenger is a frozen body and nothing else: `positionRider`
-        // overwrites its position every tick, so nothing with physics of its own
-        // can meaningfully ride. A registered kind with any other motion class
-        // refuses here rather than losing its physics silently.
+        // Only mounted bodies are supported here. A nested minecart or
+        // item would also need its independent physics and inventory.
         match crate::entity::entity_behaviour(&id).map(crate::entity_kind::EntityBehaviour::motion)
         {
-            Some(crate::entity_kind::EntityMotion::Frozen) => {
-                Ok(SpawnedEntity::Body(SpawnedBody {
-                    kind: id,
-                    pos,
-                    motion,
-                    leashed: false,
-                    passengers: Vec::new(),
-                }))
-            }
+            Some(
+                crate::entity_kind::EntityMotion::Frozen
+                | crate::entity_kind::EntityMotion::Passenger,
+            ) => Ok(SpawnedEntity::Body(SpawnedBody {
+                kind: id,
+                pos,
+                motion,
+                leashed: false,
+                passengers: Vec::new(),
+            })),
             _ => Err(StructureError::UnsupportedEntity {
                 entity_type: if id.is_empty() {
                     "<no id>".to_string()
@@ -967,6 +1081,17 @@ impl<'a> Parser<'a> {
                 },
                 offset: self.at,
             }),
+        }
+    }
+
+    fn boolean(&mut self) -> Result<bool, StructureError> {
+        match self.peek() {
+            Some(b't' | b'f') => match self.key()?.as_ref() {
+                "true" => Ok(true),
+                "false" => Ok(false),
+                _ => self.err("invalid boolean"),
+            },
+            _ => Ok(self.int()? != 0),
         }
     }
 
@@ -981,6 +1106,10 @@ impl<'a> Parser<'a> {
         let mut fuel = 0u32;
         let mut push = [0.0f64; 2];
         let mut yaw = 0.0f64;
+        let mut on_ground = false;
+        let mut no_gravity = false;
+        let mut nonstandard_stand = false;
+        let mut health = 20.0;
         let mut entity_id = String::new();
         let mut passengers: Vec<SpawnedEntity> = Vec::new();
         let mut leashed = false;
@@ -1018,6 +1147,10 @@ impl<'a> Parser<'a> {
                                     motion = [values[0], values[1], values[2]];
                                 }
                             }
+                            "OnGround" => on_ground = self.boolean()?,
+                            "Health" => health = self.float()?,
+                            "NoGravity" => no_gravity = self.boolean()?,
+                            "Marker" | "Small" => nonstandard_stand |= self.boolean()?,
                             "PickupDelay" => pickup_delay = self.int()? as u32,
                             // `Rotation: [yaw, pitch]`. Only yaw matters here:
                             // it is the gate on cart-cart pushing.
@@ -1065,7 +1198,7 @@ impl<'a> Parser<'a> {
                             // where an entity is not at the top level, and the
                             // reason a top-level count of `55_3x3.zip` reports
                             // 22 where vanilla's own capture of it reports 24.
-                            "Passengers" => passengers = self.passenger_list()?,
+                            "Passengers" => passengers.extend(self.passenger_list()?),
                             _ => self.skip_value()?,
                         }
                         if self.peek() == Some(b',') {
@@ -1079,23 +1212,48 @@ impl<'a> Parser<'a> {
                 self.at += 1;
             }
         }
-        // A rider changes what a vehicle *is* — its passenger's box is in the
-        // world, and it moves when the vehicle moves. Only the plain minecart's
-        // seat has been measured (`blaze_ride.entities.log`), so a `Passengers`
-        // list on anything else refuses instead of being dropped: dropping it is
-        // precisely the silent under-report this whole seam exists to stop.
-        // Only the plain minecart's seats have been measured
-        // (`blaze_ride.entities.log`), and the registry is what says so — a
-        // `Passengers` list on a vehicle with no measured seat refuses instead of
-        // being dropped, because dropping it is precisely the silent
-        // under-report this whole seam exists to stop.
         let behaviour = crate::entity::entity_behaviour(&entity_id);
-        if !passengers.is_empty() && !behaviour.is_some_and(|b| b.carries_passengers()) {
-            return self.err(
-                "`Passengers` on an entity with no measured seat: the offset cannot \
-                 be derived from the hitboxes, and carrying the rider at a guessed \
-                 one would move a hitbox the build depends on",
-            );
+        if no_gravity && behaviour.is_some_and(|b| b.is_minecart()) {
+            return Err(StructureError::UnsupportedEntityState {
+                entity_type: entity_id,
+                reason: "NoGravity minecart movement is not implemented",
+                offset: self.at,
+            });
+        }
+        if entity_id == "minecraft:armor_stand"
+            && (nonstandard_stand || (no_gravity && motion != [0.0; 3]))
+        {
+            return Err(StructureError::UnsupportedEntityState {
+                entity_type: entity_id,
+                reason: "small, marker or moving NoGravity armor stand",
+                offset: self.at,
+            });
+        }
+        if entity_id == "minecraft:armor_stand"
+            && motion != [0.0; 3]
+            && (!on_ground || health != 20.0)
+        {
+            return Err(StructureError::UnsupportedEntityState {
+                entity_type: entity_id,
+                reason: "gravity-driven stand must be at rest on the ground with full health",
+                offset: self.at,
+            });
+        }
+        if !passengers.is_empty() {
+            let reason = if passengers.len() > 1 {
+                Some("multiple Passengers require independent seat measurements")
+            } else if !behaviour.is_some_and(|b| b.carries_passengers()) {
+                Some("Passengers on a vehicle with no measured seat")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                return Err(StructureError::UnsupportedEntityState {
+                    entity_type: entity_id,
+                    reason,
+                    offset: self.at,
+                });
+            }
         }
         // Dispatch on the *motion class*, not the name. A new entity type of an
         // existing class is a registry row and nothing here.
@@ -1109,6 +1267,11 @@ impl<'a> Parser<'a> {
                 })),
                 _ => self.err("item entity needs `pos` and `Item`"),
             },
+            Some(crate::entity_kind::EntityMotion::Passenger) => Err(StructureError::UnsupportedEntityState {
+                entity_type: entity_id,
+                reason: "free-standing mob requires movement and AI, only a minecart passenger is supported",
+                offset: self.at,
+            }),
             Some(crate::entity_kind::EntityMotion::Frozen) => match pos {
                 Some(pos) => Ok(SpawnedEntity::Body(SpawnedBody {
                     kind: entity_id,
@@ -1134,6 +1297,7 @@ impl<'a> Parser<'a> {
                 "minecraft:minecart" | "minecraft:chest_minecart" | "minecraft:hopper_minecart" => {
                     match pos {
                         Some(pos) => Ok(SpawnedEntity::Minecart(SpawnedMinecart {
+                            on_ground,
                             kind: entity_id,
                             items: entity_items,
                             pos,
@@ -1146,6 +1310,7 @@ impl<'a> Parser<'a> {
                 }
                 "minecraft:furnace_minecart" => match pos {
                     Some(pos) => Ok(SpawnedEntity::FurnaceMinecart(SpawnedFurnaceMinecart {
+                        on_ground,
                         pos,
                         motion,
                         fuel,
@@ -1177,9 +1342,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// A block-entity `nbt` compound: `Items`, crafter `disabled_slots`, the
-    /// comparator's `OutputSignal`, and a command block's `Command`, skipping
-    /// the rest.
+    /// Read `Items`, jukebox `RecordItem`, crafter `disabled_slots`, comparator
+    /// `OutputSignal` and command block `Command` from a block entity.
     ///
     /// `OutputSignal` is not decoration. A comparator emits its *stored*
     /// block-entity strength rather than anything its block state carries, so a
@@ -1224,6 +1388,28 @@ impl<'a> Parser<'a> {
                     if self.peek() == Some(b',') {
                         self.at += 1;
                     }
+                }
+            } else if key == "RecordItem" {
+                let record = self.item_entry()?;
+                if record.slot != 0 || record.count != 1 {
+                    return self.err("expected one disc in jukebox slot zero");
+                }
+                if crate::components::jukebox_song(&record.id).is_none() {
+                    return Err(StructureError::UnsupportedEntityState {
+                        entity_type: "minecraft:jukebox".into(),
+                        reason: "unknown RecordItem song",
+                        offset: self.at,
+                    });
+                }
+                items.push(record);
+            } else if key == "IsPlaying" || key == "ticks_since_song_started" {
+                // Since 1.21 even zero elapsed ticks means the song is active.
+                if key == "ticks_since_song_started" || self.boolean()? {
+                    return Err(StructureError::UnsupportedEntityState {
+                        entity_type: "minecraft:jukebox".into(),
+                        reason: "cannot resume a song already playing in the save",
+                        offset: self.at,
+                    });
                 }
             } else if key == "disabled_slots" {
                 let mut mask = 0u16;
@@ -1280,8 +1466,8 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// An item's `components` compound. Only `minecraft:container` — a
-    /// shulker box's slots — is understood; every other component is skipped.
+    /// Read `minecraft:container` from item components and refuse overrides
+    /// that would make a disc's item ID insufficient to identify its song.
     fn item_components(
         &mut self,
     ) -> Result<Option<Vec<crate::inventory::ItemStack>>, StructureError> {
@@ -1297,6 +1483,15 @@ impl<'a> Parser<'a> {
             self.eat(b':')?;
             if key == "minecraft:container" {
                 contents = Some(self.container_component()?);
+            } else if matches!(
+                key.as_ref(),
+                "minecraft:jukebox_playable" | "!minecraft:jukebox_playable"
+            ) {
+                return Err(StructureError::UnsupportedEntityState {
+                    entity_type: "minecraft:jukebox".into(),
+                    reason: "custom jukebox_playable component",
+                    offset: self.at,
+                });
             } else {
                 self.skip_value()?;
             }
@@ -1457,6 +1652,26 @@ impl<'a> Parser<'a> {
                 // sanitises the NaN velocities an older nan-cart door is glued
                 // together by.
                 "DataVersion" => data_version = Some(self.int()? as i32),
+                "enabled_features" => {
+                    self.eat(b'[')?;
+                    let mut unsupported = Vec::new();
+                    while self.peek() != Some(b']') {
+                        let feature = self.string()?;
+                        if matches!(
+                            feature.as_str(),
+                            "minecraft:minecart_improvements" | "minecraft:redstone_experiments"
+                        ) {
+                            unsupported.push(feature);
+                        }
+                        if self.peek() == Some(b',') {
+                            self.at += 1;
+                        }
+                    }
+                    self.at += 1;
+                    if !unsupported.is_empty() {
+                        return Err(StructureError::UnsupportedFeatures(unsupported.join(", ")));
+                    }
+                }
                 "size" => {
                     let [x, y, z] = self.int_triple("size")?;
                     size = Some((x, y, z));
@@ -1794,6 +2009,99 @@ mod tests {
             }
             other => panic!("expected two minecarts, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn only_default_adult_passengers_with_measured_geometry_are_admitted() {
+        let parse = |passengers: &str| {
+            let text = format!(
+                r#"{{size:[1,1,1], palette:[], blocks:[], entities:[{{pos:[0,0,0],
+                    nbt:{{id:"minecraft:minecart",Passengers:[{passengers}]}}}}]}}"#
+            );
+            Structure::parse(&text)
+        };
+        parse(
+            r#"{id:"minecraft:pig", Pos:[0,0,0], Age:30, Passengers:[],
+            attributes:[{id:"minecraft:movement_speed",base:0.2d}]}"#,
+        )
+        .unwrap();
+        parse(r#"{id:"minecraft:shulker", Pos:[0,0,0], Peek:0b, AttachFace:0b}"#).unwrap();
+        for (kind, fields, why) in [
+            ("chicken", "Age:-20", "baby"),
+            ("zombified_piglin", "IsBaby:1b", "baby"),
+            ("zombified_piglin", "is_baby:true", "baby"),
+            ("shulker", "Peek:10b", "closed"),
+            ("shulker", "AttachFace:2b", "closed"),
+            (
+                "pig",
+                r#"attributes:[{id:"minecraft:scale",base:0.5d}]"#,
+                "scale",
+            ),
+            (
+                "wolf",
+                r#"Attributes:[{Name:"minecraft:generic.scale"}]"#,
+                "scale",
+            ),
+            (
+                "chicken",
+                r#"Passengers:[{id:"minecraft:zombified_piglin"}]"#,
+                "nested",
+            ),
+            ("chicken", "Leash:{}", "leash"),
+        ] {
+            // The id can appear after the rejected state in a binary NBT compound.
+            let rider = format!(r#"{{{fields},Pos:[0,0,0],id:"minecraft:{kind}"}}"#);
+            let err = parse(&rider).unwrap_err();
+            assert!(
+                matches!(&err, StructureError::UnsupportedEntityState { entity_type, reason, .. }
+                if entity_type == &format!("minecraft:{kind}") && reason.contains(why)),
+                "{err}"
+            );
+        }
+        let pig = r#"{id:"minecraft:pig",Pos:[0,0,0]}"#;
+        let err = parse(&format!("{pig},{pig}")).unwrap_err();
+        assert!(err.to_string().contains("multiple Passengers"), "{err}");
+    }
+
+    #[test]
+    fn an_adult_chicken_rider_needs_the_non_laying_jockey_flag() {
+        let parse = |fields: &str| {
+            let text = format!(
+                r#"{{size:[1,1,1],palette:[],blocks:[],entities:[{{pos:[0,0,0],
+                nbt:{{id:"minecraft:minecart",Passengers:[{{{fields} Pos:[0,0,0],id:"minecraft:chicken"}}]}}}}]}}"#
+            );
+            Structure::parse(&text)
+        };
+        for fields in [
+            "EggLayTime:1, IsChickenJockey:0b,",
+            "IsChickenJockey:false, EggLayTime:0,",
+            "EggLayTime:12000, NoAI:1b,",
+            "",
+        ] {
+            let err = parse(fields).unwrap_err();
+            assert!(
+                matches!(&err, StructureError::UnsupportedEntityState { entity_type, reason, .. }
+                    if entity_type == "minecraft:chicken" && reason.contains("EggLayTime")),
+                "{err}"
+            );
+        }
+        parse("IsChickenJockey:true, EggLayTime:1,").unwrap();
+        parse("EggLayTime:1, IsChickenJockey:1b,").unwrap();
+        let baby = parse("IsChickenJockey:1b, Age:-1,").unwrap_err();
+        assert!(baby.to_string().contains("baby"), "{baby}");
+    }
+
+    #[test]
+    fn a_passenger_only_mob_cannot_be_loaded_as_a_standing_box() {
+        let error = Structure::parse(
+            r#"{size:[1,1,1],palette:[],blocks:[],
+            entities:[{pos:[0,0,0],nbt:{id:"minecraft:chicken",Motion:[0,0,0]}}]}"#,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, StructureError::UnsupportedEntityState { entity_type, reason, .. }
+            if entity_type == "minecraft:chicken" && reason.contains("minecart passenger"))
+        );
     }
 
     /// A rider on a vehicle whose seat nobody measured refuses.

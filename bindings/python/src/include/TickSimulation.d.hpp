@@ -163,6 +163,14 @@ public:
   inline void get_block_write(int32_t x, int32_t y, int32_t z, W& writeable_output) const;
 
   /**
+   * Whether a block collision shape intersects the inclusive box between
+   * two local block positions. Both corners must be in the simulation.
+   * Includes piston motion and shapes extending from neighbouring cells.
+   * Uses the selected version's physics tables and excludes entities.
+   */
+  inline nucleation::diplomat::result<bool, nucleation::NucleationError> has_block_collision(int32_t x1, int32_t y1, int32_t z1, int32_t x2, int32_t y2, int32_t z2) const;
+
+  /**
    * Batched block-state reads: `positions_json` is `[[x,y,z], ...]`,
    * the answer a JSON array of descriptors in the same order
    * (`"minecraft:air"` for empty).

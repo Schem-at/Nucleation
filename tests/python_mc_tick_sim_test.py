@@ -89,9 +89,11 @@ expect(len(json.loads(sim.world_snapshot_json())) > 20, "world snapshot lists bl
 
 cp = sim.checkpoint()
 sim.place_block(0, 3, 0, RB)
+expect(sim.has_block_collision(0, 3, 0, 0, 3, 0) is True, "the placed block obstructs its cell")
 sim.step()
 sim.restore(cp)
 expect(sim.get_block(0, 3, 0) == AIR, "restore rewinds a write")
+expect(sim.has_block_collision(0, 3, 0, 0, 3, 0) is False, "restore clears the obstruction")
 
 door = (ROOT / "crates/mc-tick/tests/corpus/structures/door_6x6_inworld.snbt").read_text()
 door_sim = nucleation.TickSimulation.from_snbt(

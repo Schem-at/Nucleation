@@ -26,8 +26,9 @@ use crate::behaviour::{
     FLAG_NO_SHAPE_UPDATE,
 };
 use crate::components::{
-    Button, CommandBlock, Comparator, ComparatorMode, CopperBulb, Door, Dropper, Hopper, Ice, Lamp,
-    NoteBlock, PowerSource, PressurePlate, Repeater, StatePair, TestAccept, Torch, Trapdoor,
+    Button, CommandBlock, Comparator, ComparatorMode, CopperBulb, CrossCollision, CrossKind, Door,
+    Dropper, Hopper, Ice, Lamp, NoteBlock, PowerSource, PressurePlate, Repeater, StatePair,
+    TestAccept, Torch, Trapdoor,
 };
 use crate::entity_kind::{EntityKind, EntityTable};
 use crate::observer::Observer;
@@ -348,6 +349,7 @@ pub struct VanillaRules {
     /// Crafter states use occupied-or-disabled slot count instead of ordinary
     /// container fullness for their comparator output.
     crafters: StateSet,
+    jukeboxes: StateSet,
     /// Hopper states, for the destination-cooldown rule.
     hoppers: StateSet,
     /// Full-cube states, for hopper-suction blocking and item collision.
@@ -374,6 +376,7 @@ pub struct VanillaRules {
     wall_coverage: StateTable<[bool; 5]>,
     wall_moving: StateSet,
     wall_connections: StateTable<u8>,
+    cross_connections: StateTable<[u8; 3]>,
     wall_posts: StateSet,
     wall_post_override: StateSet,
     logs: StateSet,
@@ -396,7 +399,7 @@ pub struct VanillaRules {
     water_levels: HashMap<u8, StateId>,
     /// Bubble columns: `Some(drag_down)`.
     bubbles: StateTable<bool>,
-    /// Comparator states, whose emission is their stored strength.
+    /// States with live block-entity output (comparators and loaded jukeboxes).
     comparators: StateSet,
     /// States that emit in every direction **except** one — a lit redstone
     /// torch, which powers everything but the block beneath it
@@ -434,6 +437,7 @@ impl std::fmt::Debug for VanillaRules {
             .field("conductors", &self.conductors)
             .field("containers", &self.containers)
             .field("crafters", &self.crafters)
+            .field("jukeboxes", &self.jukeboxes)
             .field("hoppers", &self.hoppers)
             .field("full_cubes", &self.full_cubes)
             .field("wires", &self.wires)
@@ -2709,6 +2713,35 @@ impl crate::scaffolding::ScaffoldingWorld for Arc<VanillaRules> {
     }
 }
 
+fn cross_kind(name: &str) -> Option<CrossKind> {
+    match name.strip_prefix("minecraft:")? {
+        "nether_brick_fence" => Some(CrossKind::NetherFence),
+        n if n.ends_with("_fence") => Some(CrossKind::WoodenFence),
+        "iron_bars" | "glass_pane" => Some(CrossKind::Pane),
+        n if n.ends_with("_stained_glass_pane") => Some(CrossKind::Pane),
+        _ => None,
+    }
+}
+
+fn cross_state(d: &DescriptorRef<'_>, sides: [bool; 4], waterlogged: bool) -> String {
+    let [north, east, south, west] = sides.map(|side| if side { "true" } else { "false" });
+    d.with_values([
+        ("north", north),
+        ("east", east),
+        ("south", south),
+        ("west", west),
+        ("waterlogged", if waterlogged { "true" } else { "false" }),
+    ])
+}
+
+impl crate::components::CrossWorld for Arc<VanillaRules> {
+    fn connects(&self, kind: CrossKind, state: StateId, face: Dir) -> bool {
+        self.cross_connections
+            .get(&state)
+            .is_some_and(|mask| mask[kind as usize] & (1 << face as u8) != 0)
+    }
+}
+
 impl crate::wall::WallWorld for Arc<VanillaRules> {
     fn wall_connects(&self, ctx: &crate::TickCtx<'_>, pos: Pos, face: Dir) -> bool {
         self.wall_connections.get(&ctx.world.get(pos)).is_some_and(|mask| mask & (1 << face as u8) != 0)
@@ -2857,6 +2890,17 @@ impl PowerSource for VanillaRules {
         // State-derived reads first: a composter's level is its signal.
         if let Some(level) = self.state_analog.get(&world.get(pos)) {
             return Some(*level);
+        }
+        // JukeboxBlock.getAnalogOutputSignal depends on the disc, even
+        // after playback ends. Ordinary container fullness does not apply.
+        if self.jukeboxes.contains(&world.get(pos)) {
+            return Some(
+                inventories
+                    .get(&pos)
+                    .and_then(|inv| inv.stacks.first())
+                    .and_then(|disc| crate::components::jukebox_song(&disc.id))
+                    .map_or(0, |(strength, _)| strength),
+            );
         }
         if self.crafters.contains(&world.get(pos)) {
             return Some(
@@ -3455,7 +3499,6 @@ const INERT: &[&str] = &[
     "minecraft:smooth_stone_slab",
     "minecraft:composter",
     "minecraft:target",
-    "minecraft:jukebox",
     // Shulker boxes (all sixteen colours plus undyed) are inert too; they
     // match by name pattern in the second registration pass.
     "minecraft:birch_wall_sign",
@@ -3491,7 +3534,50 @@ const MINECART_SEATS: &[(&str, [f64; 3])] = &[
     ("minecraft:blaze", [0.0, 0.1875, 0.0]),
     ("minecraft:small_fireball", [0.0, 0.1875, 0.0]),
     ("minecraft:villager", [0.0, 0.0, 0.0]),
+    // PassengerProbe.java, 1.20.2, 1.20.4, 24w33a and 1.21.3.
+    // The attachment components are floats. Keep their promoted values.
+    // Creaking was probed separately in 1.21.5 and 1.21.6.
+    ("minecraft:creaking", [0.0, 0.1875, 0.0]),
+    ("minecraft:pig", [0.0, 0.1875, 0.0]),
+    ("minecraft:chicken", [0.0, 0.1875, 0.0]),
+    (
+        "minecraft:zombified_piglin",
+        [0.0, 0.1875 - 0.7_f32 as f64, 0.0],
+    ),
+    ("minecraft:pillager", [0.0, 0.1875 - 0.6_f32 as f64, 0.0]),
+    ("minecraft:skeleton", [0.0, 0.1875 - 0.7_f32 as f64, 0.0]),
+    ("minecraft:wither_skeleton", [0.0, -0.6875, 0.0]),
+    ("minecraft:shulker", [0.0, 0.1875, 0.0]),
+    ("minecraft:witch", [0.0, 0.1875, 0.0]),
+    ("minecraft:allay", [0.0, 0.1875 + 0.04_f32 as f64, 0.0]),
+    ("minecraft:strider", [0.0, 0.1875, 0.0]),
+    ("minecraft:goat", [0.0, 0.1875, 0.0]),
+    ("minecraft:enderman", [0.0, 0.1875, 0.0]),
+    ("minecraft:cow", [0.0, 0.1875, 0.0]),
+    ("minecraft:llama", [0.0, 0.1875, 0.0]),
+    ("minecraft:wolf", [0.0, 0.1875, 0.0]),
+    ("minecraft:parrot", [0.0, 0.1875, 0.0]),
+    ("minecraft:glow_squid", [0.0, 0.1875, 0.0]),
 ];
+
+/// PassengerProbe on 1.19.4 and 1.20.1 (DataVersions 3337 and 3465). These offsets are
+/// doubles. In particular, a pillager and a skeleton sit at different heights.
+pub(crate) fn legacy_minecart_seat(rider: &str) -> Option<[f64; 3]> {
+    let y = match rider {
+        "minecraft:pig" | "minecraft:chicken" | "minecraft:strider" | "minecraft:goat"
+        | "minecraft:cow" | "minecraft:llama" | "minecraft:wolf" | "minecraft:parrot" => 0.14,
+        "minecraft:zombified_piglin" | "minecraft:pillager" | "minecraft:witch" => -0.45,
+        "minecraft:skeleton" | "minecraft:wither_skeleton" => -0.6,
+        "minecraft:shulker" => 0.1875,
+        "minecraft:allay" => 0.4,
+        "minecraft:blaze"
+        | "minecraft:villager"
+        | "minecraft:enderman"
+        | "minecraft:glow_squid" => 0.0,
+        _ => return None,
+    };
+    Some([0.0, y, 0.0])
+}
 
 /// The pale-oak boat seat used by the decorated elevator.
 ///
@@ -3573,6 +3659,38 @@ pub fn entity_table() -> EntityTable {
         motion: Frozen,
         seats: &[],
     });
+
+    // PassengerProbe.java measures EntityType dimensions, positionRider and
+    // canCollideWith on both the carrier and an unrelated cart. All these
+    // adult riders obstruct the latter. Only mounted instances are supported.
+    for (name, width, height) in [
+        ("minecraft:pig", 0.9_f32, 0.9_f32),
+        ("minecraft:chicken", 0.4, 0.7),
+        ("minecraft:creaking", 0.9, 2.7),
+        ("minecraft:zombified_piglin", 0.6, 1.95),
+        ("minecraft:pillager", 0.6, 1.95),
+        ("minecraft:skeleton", 0.6, 1.99),
+        ("minecraft:wither_skeleton", 0.7, 2.4),
+        ("minecraft:shulker", 1.0, 1.0),
+        ("minecraft:allay", 0.35, 0.6),
+        ("minecraft:strider", 0.9, 1.7),
+        ("minecraft:goat", 0.9, 1.3),
+        ("minecraft:enderman", 0.6, 2.9),
+        ("minecraft:cow", 0.9, 1.4),
+        ("minecraft:llama", 0.9, 1.87),
+        ("minecraft:wolf", 0.6, 0.85),
+        ("minecraft:parrot", 0.5, 0.9),
+        ("minecraft:glow_squid", 0.8, 0.8),
+    ] {
+        table.add(EntityKind {
+            name,
+            width: f64::from(width),
+            height: f64::from(height),
+            obstructs_a_cart: true,
+            motion: crate::entity_kind::EntityMotion::Passenger,
+            seats: &[],
+        });
+    }
 
     // --- mobs, frozen -------------------------------------------------------
     // `EntityType.VILLAGER` is `sized(0.6F, 1.95F)`, and both literals are
@@ -3754,6 +3872,9 @@ pub fn register_all_at(
                 if n == "minecraft:hopper" {
                     rules.hoppers.push(*id);
                 }
+                if n == "minecraft:jukebox" {
+                    rules.jukeboxes.push(*id);
+                }
                 if matches!(n, "minecraft:chest" | "minecraft:trapped_chest") {
                     rules.lidded_chests.push(*id);
                 }
@@ -3886,6 +4007,7 @@ pub fn register_all_at(
             "minecraft:detector_rail" => descriptor.flag("powered"),
             "minecraft:redstone_torch" | "minecraft:redstone_wall_torch" => descriptor.flag("lit"),
             "minecraft:lever" => descriptor.flag("powered"),
+            "minecraft:jukebox" => descriptor.flag("has_record"),
             _ => false,
         };
         // `isSignalSource` is a property of the *block*, not of this state:
@@ -3903,6 +4025,7 @@ pub fn register_all_at(
                 | "minecraft:daylight_detector"
                 | "minecraft:trapped_chest"
                 | "minecraft:target"
+                | "minecraft:jukebox"
                 // Emitters that never emit in these builds and still matter,
                 // because `shouldConnectTo` asks the block whether it is a
                 // source and not whether it is emitting. Missing the hook cost
@@ -3912,7 +4035,6 @@ pub fn register_all_at(
                 // game's own answer for every block in the corpus.
                 | "minecraft:tripwire_hook"
                 | "minecraft:lightning_rod"
-                | "minecraft:jukebox"
                 // `DetectorRailBlock.isSignalSource` is true whatever POWERED
                 // says, so dust turns to face one even while it is dark.
                 | "minecraft:detector_rail"
@@ -4050,6 +4172,11 @@ pub fn register_all_at(
         }
         if emits {
             rules.powered.push(*id);
+            // HAS_RECORD survives the song. The live power lookup, shared
+            // with comparators, returns 15 only while the music plays.
+            if descriptor.name == "minecraft:jukebox" {
+                rules.comparators.push(*id);
+            }
             // An observer's pulse leaves through its back face only — and it
             // powers that block *strongly*, which a conductor then re-emits.
             if descriptor.name == "minecraft:observer" {
@@ -4170,23 +4297,54 @@ pub fn register_all_at(
         }
     }
 
-    // Only circuits containing walls need the collision-face lookup table.
-    if descriptors.iter().any(|(_, d)| d.name.ends_with("_wall")) {
+    // FenceBlock, IronBarsBlock and WallBlock all inspect the face of the
+    // neighbour touching them. An open trapdoor has exactly one sturdy side.
+    let walls = descriptors.iter().any(|(_, d)| d.name.ends_with("_wall"));
+    let crosses = descriptors
+        .iter()
+        .any(|(_, d)| cross_kind(d.name).is_some());
+    if walls || crosses {
         for (id, d) in &descriptors {
             let owned = d.to_owned();
-            let boxes = crate::wall::boxes(&owned, is_full_cube(d));
-            let mut connections = 0;
             let n = d.name;
+            let kind = cross_kind(n);
+            // A pane directly above a wall covers exactly the arms it joins.
+            let boxes = if kind.is_some() {
+                crate::collision::Shape::from_descriptor(&owned).parts
+            } else {
+                crate::wall::boxes(&owned, is_full_cube(d))
+            };
+            let mut sturdy = 0;
+            let mut gates = 0;
             let exception = n.ends_with("_leaves") || is_shulker_box(n)
                 || matches!(n, "minecraft:barrier" | "minecraft:pumpkin" | "minecraft:carved_pumpkin"
                     | "minecraft:jack_o_lantern" | "minecraft:melon");
             for face in crate::wall::SIDES {
                 let gate = n.ends_with("_fence_gate") && d.facing().is_some_and(|f|
                     matches!(f, Dir::North | Dir::South) != matches!(face, Dir::North | Dir::South));
-                if n.ends_with("_wall") || matches!(n, "minecraft:iron_bars" | "minecraft:glass_pane") || n.ends_with("_glass_pane")
-                    || gate || (!exception && crate::wall::covers(&boxes, face, [0.;2], [1.;2])) {
-                    connections |= 1 << face as u8;
+                if gate {
+                    gates |= 1 << face as u8;
                 }
+                if !exception && crate::wall::covers(&boxes, face, [0.; 2], [1.; 2]) {
+                    sturdy |= 1 << face as u8;
+                }
+            }
+            let pane = if n.ends_with("_wall") || kind == Some(CrossKind::Pane) {
+                u8::MAX
+            } else {
+                sturdy
+            };
+            if crosses {
+                let mut masks = [sturdy | gates; 3];
+                masks[CrossKind::Pane as usize] = pane;
+                // Only fences with the same wooden_fences tag connect.
+                if let Some(kind) = kind {
+                    masks[kind as usize] = u8::MAX;
+                }
+                rules.cross_connections.insert(*id, masks);
+            }
+            if !walls {
+                continue;
             }
             if n.ends_with("_wall") && d.flag("up") { rules.wall_posts.push(*id); }
             if n == "minecraft:moving_piston" { rules.wall_moving.push(*id); }
@@ -4197,7 +4355,7 @@ pub fn register_all_at(
             }
             rules.wall_coverage.insert(*id, crate::wall::bottom_cover(&boxes));
             rules.wall_boxes.insert(*id, boxes);
-            rules.wall_connections.insert(*id, connections);
+            rules.wall_connections.insert(*id, pane | gates);
         }
     }
 
@@ -4554,6 +4712,27 @@ pub fn register_all_at(
                     FLAG_NO_SHAPE_UPDATE | FLAG_HAS_ON_STATE_CHANGED,
                 );
             }
+            n if cross_kind(n).is_some() => {
+                let kind = cross_kind(n).unwrap();
+                let sides = crate::wall::PROPERTIES.map(|p| descriptor.flag(p));
+                let waterlogged = descriptor.flag("waterlogged");
+                let toggled = std::array::from_fn(|i| {
+                    let mut updated = sides;
+                    updated[i] = !updated[i];
+                    registry.get(&cross_state(descriptor, updated, waterlogged))
+                });
+                table.register_vanilla(
+                    *id,
+                    Box::new(CrossCollision {
+                        kind,
+                        sides,
+                        toggled,
+                        waterlogged,
+                        rules: rules.clone(),
+                    }),
+                    FLAG_NO_NEIGHBOR,
+                );
+            }
             n if n.ends_with("_wall") => {
                 let key = descriptor.with_values([("north", "none"), ("east", "none"),
                     ("south", "none"), ("west", "none"), ("up", "false")]);
@@ -4708,6 +4887,13 @@ pub fn register_all_at(
                         movability: rules.clone(),
                     }),
                     FLAG_NO_SHAPE_UPDATE,
+                );
+            }
+            "minecraft:jukebox" => {
+                table.register_vanilla(
+                    *id,
+                    Box::new(crate::components::Jukebox),
+                    FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE | FLAG_HAS_ON_REMOVED,
                 );
             }
             "minecraft:hopper" => {
@@ -4954,6 +5140,7 @@ pub fn container_slots(name: &str) -> Option<u32> {
         "minecraft:barrel" | "minecraft:chest" | "minecraft:trapped_chest" => Some(27),
         n if is_shulker_box(n) => Some(27),
         "minecraft:hopper" => Some(5),
+        "minecraft:jukebox" => Some(1),
         "minecraft:dropper" | "minecraft:dispenser" | "minecraft:crafter" => Some(9),
         // A furnace is comparator-readable, so it needs its slot count even
         // though its smelting is not modelled — registering it inert without
@@ -4979,6 +5166,12 @@ pub fn container_slots(name: &str) -> Option<u32> {
 /// register with no override at all, and the vault door turns a torch off by
 /// strongly powering the target block the torch stands on.
 fn is_conductor(descriptor: &DescriptorRef<'_>) -> bool {
+    // Soul sand overrides the default predicate despite its 14/16
+    // collision box. A weighted plate above it can quasi-power a piston
+    // two cells below the sand. Measured with BlockState.isRedstoneConductor.
+    if descriptor.name == "minecraft:soul_sand" {
+        return true;
+    }
     if !is_full_cube(descriptor) {
         return false;
     }
@@ -5020,7 +5213,7 @@ fn is_full_cube(descriptor: &DescriptorRef<'_>) -> bool {
     match descriptor.name {
         "minecraft:air" | "minecraft:water" | "minecraft:lava" | "minecraft:bubble_column" => false,
         // Soul sand's collision column tops at 14/16: not a full cube, so it
-        // neither conducts nor blocks hopper suction (isCollisionShapeFullBlock).
+        // it does not block hopper suction (isCollisionShapeFullBlock).
         "minecraft:soul_sand" | "minecraft:cobweb" => false,
         "minecraft:rail"
         | "minecraft:powered_rail"
@@ -5276,6 +5469,48 @@ fn is_shulker_box(name: &str) -> bool {
     name.ends_with("_shulker_box") || name == "minecraft:shulker_box"
 }
 
+/// Check a loaded container before settle can trigger its dispenser.
+///
+/// A thrown egg can hatch even when the dispenser points straight into a
+/// target. The 1.20.x captures show an eight-tick signal and occasional
+/// chicks at the impact point. Ejecting an item would miss both effects.
+/// Eggs in droppers and other containers are ordinary inventory items.
+pub fn validate_dispenser_contents(
+    world: &World,
+    states: &StateRegistry,
+    pos: Pos,
+    stacks: &[crate::ItemStack],
+) -> Result<(), String> {
+    let Some(egg) = stacks.iter().find(|s| {
+        let item = s.id.split('[').next().unwrap_or_default();
+        s.count > 0
+            && matches!(
+                item.strip_prefix("minecraft:").unwrap_or(item),
+                "egg" | "blue_egg" | "brown_egg"
+            )
+    }) else {
+        return Ok(());
+    };
+    let dispenser = DescriptorRef::parse(states.descriptor(world.get(pos)).unwrap_or_default());
+    if dispenser.name != "minecraft:dispenser" {
+        return Ok(());
+    }
+    let target = dispenser
+        .facing()
+        .map(|facing| pos.offset(facing))
+        .filter(|&front| {
+            let block = states.descriptor(world.get(front)).unwrap_or_default();
+            DescriptorRef::parse(block).name == "minecraft:target"
+        })
+        .map(|front| format!(" facing an adjacent target at {front:?}"))
+        .unwrap_or_default();
+    Err(format!(
+        "dispenser at {pos:?}{target} holds {} in slot {}. Egg projectiles, target hits and \
+         hatching live chickens are unsupported",
+        egg.id, egg.slot
+    ))
+}
+
 /// What a **dispenser** does with a bucket in its slot.
 ///
 /// Vanilla splits the bucket family in two (`DispenseItemBehavior`'s static
@@ -5477,6 +5712,11 @@ pub(crate) fn decor_kind(name: &str) -> Option<Decor> {
         return None;
     }
 
+    // Unlike crimson and warped roots this fills the whole cell. The
+    // detector rail above it survives a neighbour update (1.20.4).
+    if short == "mangrove_roots" {
+        return Some(Decor::Cube);
+    }
     // Shapes that plainly do not fill their cell. Checked first: a
     // `stone_brick_wall` must never be mistaken for the stone family below.
     //
@@ -5738,6 +5978,7 @@ pub fn is_simulation_component(descriptor: &str) -> bool {
         || short.ends_with("_door")
         || short.ends_with("_trapdoor")
         || short.ends_with("_fence_gate")
+        || cross_kind(name).is_some()
         || short.ends_with("_wall")
         || short.contains("copper_bulb")
     {
@@ -5905,6 +6146,7 @@ pub fn intern_companions(registry: &mut StateRegistry) {
         .collect();
     let mut wire_families = HashSet::new();
     let mut wall_families = HashSet::new();
+    let mut cross_families = HashSet::new();
     const POWER_STRS: [&str; 16] = [
         "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15",
     ];
@@ -5997,6 +6239,21 @@ pub fn intern_companions(registry: &mut StateRegistry) {
                                 }
                             }
                         }
+                    }
+                }
+                all
+            }
+            n if cross_kind(n).is_some() => {
+                if !cross_families.insert(n) {
+                    continue;
+                }
+                let mut all: Vec<String> = (0..=8)
+                    .map(|l| format!("minecraft:water[level={l}]"))
+                    .collect();
+                for mask in 0..16 {
+                    let sides = std::array::from_fn(|i| mask & (1 << i) != 0);
+                    for waterlogged in [false, true] {
+                        all.push(cross_state(&descriptor, sides, waterlogged));
                     }
                 }
                 all
@@ -6098,6 +6355,12 @@ pub fn intern_companions(registry: &mut StateRegistry) {
                     }
                 }
                 variants
+            }
+            "minecraft:jukebox" => {
+                vec![
+                    descriptor.with("has_record", "false"),
+                    descriptor.with("has_record", "true"),
+                ]
             }
             "minecraft:hopper" => {
                 vec![
@@ -6201,6 +6464,101 @@ pub fn intern_companions(registry: &mut StateRegistry) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn connection_circuit(blocks: &[(Pos, &str)]) -> (crate::Simulation, StateId) {
+        let mut sim =
+            crate::Simulation::new(crate::Bounds::new(Pos::new(-3, -2, -2), Pos::new(3, 2, 2)));
+        for &(pos, name) in blocks {
+            let state = sim.registry_mut().intern(name).unwrap();
+            sim.world_mut().set(pos, state);
+        }
+        let source = sim
+            .registry_mut()
+            .intern("minecraft:redstone_block")
+            .unwrap();
+        intern_companions(sim.registry_mut());
+        let mut table = BehaviourTable::new();
+        register_all(sim.registry_mut(), &mut table);
+        *sim.behaviours_mut() = table;
+        (sim, source)
+    }
+
+    #[test]
+    fn fence_sends_a_shape_update_to_its_observer_on_both_trapdoor_edges() {
+        let fence = Pos::default();
+        let observer = fence.offset(Dir::Up);
+        let source = Pos::new(2, 0, 0);
+        let (mut sim, power) = connection_circuit(&[
+            (observer, "minecraft:observer[facing=down,powered=false]"),
+            (fence, "minecraft:cherry_fence[east=false,north=false,south=false,waterlogged=false,west=true]"),
+            (fence.offset(Dir::East), "minecraft:iron_trapdoor[facing=east,half=top,open=false,powered=false,waterlogged=false]"),
+        ]);
+        let off = sim.world().get(observer);
+        for (state, attached) in [(power, true), (StateId::AIR, false)] {
+            sim.place_block(source, state);
+            let d = Descriptor::parse(sim.registry().descriptor(sim.world().get(fence)).unwrap());
+            assert_eq!(d.flag("east"), attached);
+            assert!(d.flag("west"), "the west side has received no shape update");
+            assert_eq!(sim.world().get(observer), off);
+            sim.run(2);
+            assert_ne!(sim.world().get(observer), off);
+            sim.run(2);
+            assert_eq!(sim.world().get(observer), off);
+            assert!(sim.is_quiescent());
+        }
+    }
+
+    #[test]
+    fn glass_pane_over_a_wall_changes_its_arm_height_and_post() {
+        let pane = Pos::default();
+        let wall = pane.offset(Dir::Down);
+        let source = Pos::new(-2, 0, 0);
+        let (mut sim, power) = connection_circuit(&[
+            (pane, "minecraft:cyan_stained_glass_pane[east=true,north=false,south=false,waterlogged=false,west=false]"),
+            (wall, "minecraft:cobblestone_wall[east=tall,north=none,south=none,up=true,waterlogged=false,west=low]"),
+            (pane.offset(Dir::West), "minecraft:iron_trapdoor[facing=west,half=top,open=false,powered=false,waterlogged=false]"),
+        ]);
+        let before = [sim.world().get(pane), sim.world().get(wall)];
+        sim.place_block(source, power);
+        let read =
+            |pos| Descriptor::parse(sim.registry().descriptor(sim.world().get(pos)).unwrap());
+        assert!(read(pane).flag("west"));
+        assert_eq!(read(wall).get("east"), Some("tall"));
+        assert_eq!(read(wall).get("west"), Some("tall"));
+        assert!(!read(wall).flag("up"));
+        sim.place_block(source, StateId::AIR);
+        assert_eq!([sim.world().get(pane), sim.world().get(wall)], before);
+    }
+
+    #[test]
+    fn horizontal_connections_respect_fence_tags_gate_axis_and_sturdy_faces() {
+        let mut registry = StateRegistry::new();
+        let cases = [
+            ("minecraft:oak_fence", [true, false, false]),
+            ("minecraft:nether_brick_fence", [false, true, false]),
+            ("minecraft:iron_bars", [false, false, true]),
+            ("minecraft:cobblestone_wall", [false, false, true]),
+            (
+                "minecraft:oak_fence_gate[facing=north]",
+                [true, true, false],
+            ),
+            ("minecraft:oak_fence_gate[facing=east]", [false; 3]),
+            ("minecraft:oak_leaves", [false; 3]),
+            ("minecraft:iron_trapdoor[facing=west,open=true]", [false; 3]),
+            ("minecraft:iron_trapdoor[facing=east,open=true]", [true; 3]),
+            ("minecraft:piston[extended=false,facing=up]", [true; 3]),
+            ("minecraft:piston[extended=true,facing=up]", [false; 3]),
+        ];
+        let states = cases.map(|(name, _)| registry.intern(name).unwrap());
+        let rules = Arc::new(register_all(&mut registry, &mut BehaviourTable::new()));
+        use crate::components::CrossWorld;
+        use CrossKind::*;
+        for (state, (name, expected)) in states.into_iter().zip(cases) {
+            let actual =
+                [WoodenFence, NetherFence, Pane].map(|kind| rules.connects(kind, state, Dir::West));
+            assert_eq!(actual, expected, "{name}");
+        }
+    }
 
     #[cfg(feature = "experiment-cursor")]
     #[test]

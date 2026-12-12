@@ -30,6 +30,7 @@
 #![forbid(unsafe_code)]
 
 pub mod behaviour;
+mod collision;
 pub mod components;
 pub mod embed;
 mod diagnostics;

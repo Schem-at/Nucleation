@@ -17,6 +17,18 @@
 //! - Structured data crosses as JSON strings (PORTING.md rule 9).
 
 use crate::formats::gametest::to_gametest_snbt;
+use crate::tick::{check_volume, structure_parse_detail, MAX_VOLUME};
+pub(crate) use crate::tick::wire_simulation;
+
+impl From<ffi::TickSettleMode> for crate::tick::TickSettleMode {
+    fn from(mode: ffi::TickSettleMode) -> Self {
+        match mode {
+            ffi::TickSettleMode::Placement => Self::Placement,
+            ffi::TickSettleMode::Quiet => Self::Quiet,
+            ffi::TickSettleMode::InWorld => Self::InWorld,
+        }
+    }
+}
 
 /// `{simulate=true}`: simulate only the active component around this edit,
 /// using nearby blocks as environmental context without allowing unrelated
@@ -859,32 +871,6 @@ fn block_entity_audit(schematic: &crate::UniversalSchematic) -> String {
     json
 }
 
-/// The sentence shown to whoever is holding a structure that will not load.
-///
-/// Two very different failures reach the same `parse` call and they need
-/// opposite answers. An unsupported entity means their *build* names something
-/// the engine cannot model — nothing is wrong with the file, so it is reported
-/// by name and without blame. Anything else means the text itself is bad;
-/// when we generated that text (`converted`), that is our bug and saying so
-/// keeps us from accusing a perfectly good upload.
-fn structure_parse_detail(error: &mc_tick::structure::StructureError, converted: bool) -> String {
-    if let mc_tick::structure::StructureError::UnsupportedEntity { entity_type, .. } = error {
-        return format!(
-            "this build contains a `{entity_type}` entity, which the engine cannot simulate \
-             yet — loading it would mean dropping the entity, and a run without it would not \
-             match the real build"
-        );
-    }
-    if converted {
-        format!(
-            "converted structure did not parse: {error:?} — this is an engine fault, \
-             not a problem with the uploaded file"
-        )
-    } else {
-        format!("structure SNBT did not parse: {error:?}")
-    }
-}
-
 /// Serialise recorded updates for ticks in `[from, to)`.
 ///
 /// Shared by the whole-log and per-tick-range accessors so both emit exactly
@@ -1108,16 +1094,6 @@ fn updates_wave(sim: &mc_tick::Simulation, tick: u64) -> String {
     json
 }
 
-/// Largest build the simulator will accept, in cells.
-///
-/// `IRIS_B.schem` is 499x379x442 — 83.5 million cells, a saved world rather
-/// than a door. Loading one exhausts the wasm heap, and a Rust OOM in wasm is
-/// an `unreachable` trap that poisons the whole instance: every later call on
-/// it traps too, so one oversized upload takes down every door after it. Eight
-/// million cells is roughly a 200-cube, far past any real door and well inside
-/// what the heap survives.
-const MAX_VOLUME: usize = 8_000_000;
-
 /// Why the last constructor failed. Set on every failure path, cleared on
 /// success, read back through `TickSimulation::last_error_detail` — and,
 /// because the store is bridge-wide, through `NucleationError::detail` on the
@@ -1128,19 +1104,6 @@ fn set_last_error(detail: impl Into<String>) {
 
 fn clear_last_error() {
     crate::bridge::clear_last_error_detail();
-}
-
-/// Refuse a build too large to load before allocating for it.
-fn check_volume(size: (i32, i32, i32)) -> Result<(), String> {
-    let volume = (size.0 as i64) * (size.1 as i64) * (size.2 as i64);
-    if volume > MAX_VOLUME as i64 {
-        return Err(format!(
-            "build is {} x {} x {} = {volume} cells, over the {MAX_VOLUME}-cell limit — \
-             this looks like a saved world rather than a contraption",
-            size.0, size.1, size.2
-        ));
-    }
-    Ok(())
 }
 
 pub(crate) fn canonicalize_state_descriptor(raw: &str) -> String {
@@ -1212,192 +1175,6 @@ pub(crate) fn ensure_state_interned(
         sim.set_rail_tables(rails, conductors);
     }
     Ok(id)
-}
-
-pub(crate) fn wire_simulation(
-    structure: &mc_tick::Structure,
-    hash_origin: mc_tick::Pos,
-    settle: ffi::TickSettleMode,
-    extra_states: &[&str],
-    source_data_version: Option<i32>,
-) -> Result<mc_tick::Simulation, String> {
-    use mc_tick::{Pos, Simulation};
-    const MARGIN: i32 = 4;
-
-    let mut sim = Simulation::new(structure.bounds(MARGIN));
-    {
-        let (registry, world) = sim.registry_and_world_mut();
-        structure.place(world, registry, Pos::new(0, 0, 0));
-    }
-    // Which game's `Entity.load` these entities came through.
-    //
-    // The blocks in `structure` have been converted to the canonical data
-    // version; the *entities* have not been reinterpreted, and whether a NaN
-    // velocity survives being read is decided by the version of the save it
-    // was read from. `Motion` handling changed at 1.21.11, and the record 3x3
-    // door is 1.21.3 — under the new rules its nan carts do not exist. Only
-    // the caller knows the source version, which is why it is a parameter and
-    // not something the engine tries to infer. See [`mc_tick::MotionSemantics`].
-    if let Some(version) = source_data_version {
-        sim.set_motion_semantics(mc_tick::MotionSemantics::for_data_version(version));
-    }
-    // The universal actuator, plus anything the caller names.
-    let mut wanted: Vec<String> = vec!["minecraft:redstone_block".to_string()];
-    wanted.extend(extra_states.iter().map(|s| s.to_string()));
-    // A dispenser can *place* a block it holds as an item — a shulker box, or a
-    // bucket's contents. Behaviours bind only to interned states, and those
-    // states are by definition absent from the build's own palette.
-    for (_, stacks) in &structure.inventories {
-        for stack in stacks {
-            wanted.extend(mc_tick::vanilla::dispensable_states(&stack.id));
-        }
-    }
-    for descriptor in &wanted {
-        sim.registry_mut()
-            .intern(descriptor)
-            .map_err(|e| format!("interning {descriptor}: {e:?}"))?;
-    }
-    for pos in &structure.block_entities {
-        sim.mark_block_entity(*pos);
-    }
-    for (pos, strength) in &structure.comparator_outputs {
-        sim.set_comparator_output(*pos, *strength);
-    }
-    for (pos, stacks) in &structure.inventories {
-        let entry = structure
-            .blocks
-            .iter()
-            .find(|(p, _)| p == pos)
-            .map(|(_, e)| *e)
-            .ok_or_else(|| format!("inventory at {pos:?} with no block"))?;
-        let name = structure.palette[entry]
-            .split('[')
-            .next()
-            .unwrap_or_default()
-            .to_string();
-        let slots = mc_tick::vanilla::container_slots(&name)
-            .ok_or_else(|| format!("{name} has an inventory but no slot count"))?;
-        sim.set_inventory(
-            *pos,
-            mc_tick::Inventory {
-                slots,
-                stacks: stacks.clone(),
-                blocked_slots: structure.blocked_slots_at(*pos),
-            },
-        );
-    }
-    mc_tick::intern_companions(sim.registry_mut());
-    {
-        let mut table = std::mem::take(sim.behaviours_mut());
-        mc_tick::register_all_at(sim.registry_mut(), &mut table, hash_origin);
-        *sim.behaviours_mut() = table;
-    }
-    if let Some(report) = sim.unknown_report() {
-        return Err(format!("blocks without behaviour: {report}"));
-    }
-    {
-        let (solidity, frictions, heights, webs) = mc_tick::vanilla::physics_tables(sim.registry());
-        sim.set_physics_tables(solidity, frictions, heights, webs);
-        let (water_kinds, bubble_kinds) = mc_tick::vanilla::fluid_tables(sim.registry());
-        sim.set_fluid_tables(water_kinds, bubble_kinds);
-        let (rails, conductors) = mc_tick::vanilla::rail_tables(sim.registry());
-        sim.set_rail_tables(rails, conductors);
-    }
-    // Entities the parser can read but the engine cannot yet run.
-    //
-    // This is the entity half of the `unknown_report` gate above: a build is
-    // refused whole rather than simulated with pieces missing. It lives here,
-    // at construction, rather than in the parser, because "can this be read"
-    // and "is there a behaviour for it" are different questions — the parser
-    // answering both meant the behaviours agent could not even load a villager
-    // to develop against.
-    //
-    // The match is deliberately exhaustive with no catch-all: a new
-    // `SpawnedEntity` variant will fail to compile here until someone decides
-    // whether it can be simulated. That is the whole point of the split — the
-    // gate cannot silently fall out of date.
-    // Every arm below either spawns or records a refusal. The match has no
-    // catch-all on purpose: a new `SpawnedEntity` variant fails to compile here
-    // until someone decides whether it can be simulated, so the gate cannot
-    // silently fall out of date.
-    let mut refused: Vec<String> = Vec::new();
-    for spawned in &structure.entities {
-        match spawned {
-            mc_tick::structure::SpawnedEntity::Item(item) => {
-                sim.spawn_item(item.item.clone(), item.pos, item.motion, item.pickup_delay);
-            }
-            mc_tick::structure::SpawnedEntity::Minecart(cart) => {
-                let vehicle = sim.spawn_authored_minecart(cart, None);
-                // Riders are seated immediately after their vehicle, so a
-                // capture's ids line up and so the rider cannot outlive a
-                // vehicle that failed to spawn.
-                for rider in &cart.passengers {
-                    if let Err(why) = sim.spawn_authored_rider(vehicle, rider) {
-                        refused.push(why);
-                    }
-                }
-            }
-            // A furnace cart is dimensionally an ordinary cart, so an
-            // *unfuelled* one needs nothing more than being a cart. A fuelled
-            // one drives itself and is refused rather than run as a passenger.
-            mc_tick::structure::SpawnedEntity::FurnaceMinecart(cart) => {
-                if let Err(why) = sim.spawn_authored_furnace_minecart(cart, None) {
-                    refused.push(why);
-                }
-            }
-            // Fireballs and villagers exist in the record doors as scaffolding:
-            // a hitbox a pressure plate can see and a piston can shove. That is
-            // all that is implemented, and anything that would need more — a
-            // fireball with velocity, a villager that should walk — refuses by
-            // name rather than being quietly frozen.
-            // A blaze reached here is one standing on its own, not riding — a
-            // rider is spawned by its vehicle's arm above and never appears in
-            // this list. Standing alone it is scaffolding like a villager, and a
-            // blaze that should fly or fight refuses by name.
-            mc_tick::structure::SpawnedEntity::Body(body) => match sim.spawn_authored_body(body) {
-                Ok(vehicle) => {
-                    for rider in &body.passengers {
-                        if let Err(why) = sim.spawn_authored_rider(vehicle, rider) {
-                            refused.push(why);
-                        }
-                    }
-                }
-                Err(why) => {
-                    refused.push(why);
-                }
-            },
-        }
-    }
-    if !refused.is_empty() {
-        return Err(format!(
-            "{} entit{} in this build need behaviour that is not implemented, and the \
-             build is refused rather than simulated with them standing still:\n  - {}",
-            refused.len(),
-            if refused.len() == 1 { "y" } else { "ies" },
-            refused.join("\n  - ")
-        ));
-    }
-    for (pos, entry) in &structure.blocks {
-        let state = sim.registry().get(&structure.palette[*entry]);
-        let is_ticker = state
-            .and_then(|s| sim.behaviours().get(s))
-            .is_some_and(|b| b.ticks_as_block_entity());
-        if is_ticker {
-            sim.add_block_entity_ticker(*pos);
-        }
-    }
-    let order = structure.placement_order(
-        mc_tick::vanilla::is_collision_full_cube,
-        mc_tick::vanilla::has_dynamic_shape,
-    );
-    if settle != ffi::TickSettleMode::InWorld {
-        sim.place_on_place(&order);
-    }
-    if settle == ffi::TickSettleMode::Placement {
-        sim.settle_with_order(&order);
-    }
-    sim.record();
-    Ok(sim)
 }
 
 fn is_named(descriptor: &str, needle: &str) -> bool {
@@ -1734,6 +1511,8 @@ pub mod ffi {
                 if matches!(
                     e,
                     mc_tick::structure::StructureError::UnsupportedEntity { .. }
+                        | mc_tick::structure::StructureError::UnsupportedEntityState { .. }
+                        | mc_tick::structure::StructureError::UnsupportedFeatures(_)
                 ) {
                     NucleationError::Simulation
                 } else {
@@ -1789,53 +1568,24 @@ pub mod ffi {
                 super::set_last_error("extra_states is not valid UTF-8");
                 NucleationError::InvalidArgument
             })?;
-            // Before rendering anything: the SNBT for a world-sized build is
-            // what exhausts the heap, and the trap it raises poisons the
-            // instance for every door after it.
-            let bb = schematic.0.get_bounding_box();
-            super::check_volume((
-                bb.max.0 - bb.min.0 + 1,
-                bb.max.1 - bb.min.1 + 1,
-                bb.max.2 - bb.min.2 + 1,
-            ))
-            .map_err(|e| {
-                super::set_last_error(e);
-                NucleationError::InvalidArgument
-            })?;
-            let snbt = super::to_gametest_snbt(&schematic.0);
-            let structure = mc_tick::Structure::parse(&snbt).map_err(|e| {
-                // The schematic loaded; either it names an entity we cannot
-                // model, or our own rendering of it was rejected. Saying
-                // "Parse" here blames the user's file for our bug, so both
-                // report as an engine failure and the detail says which.
-                super::set_last_error(super::structure_parse_detail(&e, true));
-                NucleationError::Simulation
-            })?;
             let extras: Vec<&str> = extra
                 .split(';')
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .collect();
-            let sim = super::wire_simulation(
-                &structure,
-                mc_tick::Pos::new(origin_x, origin_y, origin_z),
-                settle,
-                &extras,
-                // The schematic remembers which game wrote it, and that
-                // decides whether a non-finite `Motion` survives
-                // `Entity.load` — the mechanism of the record nan-cart
-                // doors. Passed through rather than defaulted: a 1.21.3
-                // door and a 1.21.11 door are different machines, and
-                // only this layer knows which one this is.
-                schematic.0.metadata.source_data_version,
-            )
-            .map_err(|e| {
-                super::set_last_error(e);
-                NucleationError::Simulation
-            })?;
+            let hash_origin = mc_tick::Pos::new(origin_x, origin_y, origin_z);
+            let sim = crate::tick::from_schematic(&schematic.0, settle.into(), hash_origin, &extras)
+                .map_err(|e| {
+                    let kind = match e {
+                        crate::tick::LoadError::Volume(_) => NucleationError::InvalidArgument,
+                        crate::tick::LoadError::Simulation(_) => NucleationError::Simulation,
+                    };
+                    super::set_last_error(e.to_string());
+                    kind
+                })?;
             Ok(Box::new(TickSimulation {
                 sim,
-                hash_origin: mc_tick::Pos::new(origin_x, origin_y, origin_z),
+                hash_origin,
                 checkpoints: Vec::new(),
                 stopped_timeline: None,
             }))
@@ -2091,6 +1841,30 @@ pub mod ffi {
                 .descriptor(id)
                 .unwrap_or("minecraft:air");
             let _ = write!(out, "{descriptor}");
+        }
+
+        /// Whether a block collision shape intersects the inclusive box between
+        /// two local block positions. Both corners must be in the simulation.
+        /// Includes piston motion and shapes extending from neighbouring cells.
+        /// Uses the selected version's physics tables and excludes entities.
+        pub fn has_block_collision(
+            &self,
+            x1: i32,
+            y1: i32,
+            z1: i32,
+            x2: i32,
+            y2: i32,
+            z2: i32,
+        ) -> Result<bool, NucleationError> {
+            super::clear_last_error();
+            let a = mc_tick::Pos::new(x1, y1, z1);
+            let b = mc_tick::Pos::new(x2, y2, z2);
+            let bounds = self.sim.world().bounds();
+            if !bounds.contains(a) || !bounds.contains(b) {
+                super::set_last_error("collision query extends outside the simulation");
+                return Err(NucleationError::InvalidArgument);
+            }
+            Ok(self.sim.has_block_collision(mc_tick::Bounds::new(a, b)))
         }
 
         /// Batched block-state reads: `positions_json` is `[[x,y,z], ...]`,
@@ -3680,6 +3454,56 @@ mod tests {
                 );
             }
             other => panic!("expected a minecart, got {other:?}"),
+        }
+    }
+
+    /// External corpus only. These are the headless 1.20.4 input and
+    /// transition times, measured by tools/gametest/run_door_capture.py.
+    #[test]
+    fn record_four_by_four_returns_to_its_open_state_twice() {
+        use super::ffi::{TickSettleMode, TickSimulation};
+        use crate::bridge::schematic::ffi::Schematic;
+        use mc_tick::Pos;
+
+        let path = std::env::var_os("DOOR_CORPUS")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| "../door-corpus".into())
+            .join("Regular/99 4x4 v5 [1.19+]_");
+        let bytes = match std::fs::read(path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            result => result.unwrap(),
+        };
+        let schematic = Schematic(
+            crate::formats::world::from_world_zip_bounded(&bytes, 29, 12, -86, 39, 20, -85)
+                .unwrap(),
+        );
+        let mut door =
+            TickSimulation::from_schematic(&schematic, TickSettleMode::InWorld, 29, 12, -86, b"")
+                .unwrap();
+        assert!(door.has_block_collision(i32::MIN, 0, 0, 0, 0, 0).is_err());
+        door.run(40);
+        let initial = door.sim.world().raw_states().to_vec();
+        for _ in 0..2 {
+            for t in 1..=400 {
+                if t == 1 || t == 201 {
+                    door.use_block(1, 8, 0);
+                }
+                door.step();
+                let closed = (3..=6).all(|x| {
+                    (2..=5).all(|y| {
+                        let state = door.sim.world().get(Pos::new(x, y, 1));
+                        door.sim.registry().descriptor(state) == Some("minecraft:quartz_block")
+                    })
+                });
+                assert_eq!(closed, (46..204).contains(&t), "stationary quartz t{t}");
+                assert_eq!(
+                    door.has_block_collision(3, 2, 1, 6, 5, 1).unwrap(),
+                    (2..301).contains(&t),
+                    "block collision t{t}"
+                );
+            }
+            assert_eq!(door.sim.world().raw_states(), initial);
+            assert!(door.sim.moving_blocks().is_empty());
         }
     }
 

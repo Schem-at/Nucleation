@@ -253,6 +253,31 @@ fn nbt_vec3(value: Option<&crate::entity::NbtValue>) -> [f64; 3] {
     [0.0; 3]
 }
 
+/// Apply the same coordinate translation and default namespace as for roots.
+/// Leave malformed entries intact so that the parser can reject them.
+fn localize_passengers(value: &mut crate::entity::NbtValue, min: (i32, i32, i32)) {
+    use crate::entity::NbtValue as V;
+    let V::List(riders) = value else { return };
+    for rider in riders {
+        let V::Compound(fields) = rider else { continue };
+        if let Some(V::String(id)) = fields.get_mut("id") {
+            if !id.contains(':') {
+                id.insert_str(0, "minecraft:");
+            }
+        }
+        if let Some(V::List(pos)) = fields.get_mut("Pos") {
+            for (coordinate, origin) in pos.iter_mut().zip([min.0, min.1, min.2]) {
+                if let Some(x) = nbt_number(coordinate) {
+                    *coordinate = V::Double(x - f64::from(origin));
+                }
+            }
+        }
+        if let Some(nested) = fields.get_mut("Passengers") {
+            localize_passengers(nested, min);
+        }
+    }
+}
+
 /// Render a schematic's mobile entities as the gametest `entities` list.
 ///
 /// The shape is the one `mc_tick::structure`'s `entity_entry` reads:
@@ -361,7 +386,15 @@ fn entities_snbt(schematic: &crate::UniversalSchematic, min: (i32, i32, i32)) ->
         if let Some(value) = entity.nbt.get("UUID") {
             let _ = write!(out, ", UUID: {}", entity_value_snbt(value));
         }
-        for key in ["leash", "Leash"] {
+        for key in [
+            "leash",
+            "Leash",
+            "OnGround",
+            "NoGravity",
+            "Small",
+            "Marker",
+            "Health",
+        ] {
             if let Some(value) = entity.nbt.get(key) {
                 let _ = write!(out, ", {key}: {}", entity_value_snbt(value));
             }
@@ -422,55 +455,12 @@ fn entities_snbt(schematic: &crate::UniversalSchematic, min: (i32, i32, i32)) ->
         // stays coherent, though the engine does not use it — a rider's seat is
         // re-derived from its vehicle every tick. See
         // `mc_tick::entity::passenger_attachment`.
-        if let Some(V::List(passengers)) = entity.nbt.get("Passengers") {
-            let mut riders = String::new();
-            for rider in passengers {
-                let V::Compound(fields) = rider else { continue };
-                let Some(V::String(rider_id)) = fields.get("id") else {
-                    continue;
-                };
-                let rider_id = if rider_id.contains(':') {
-                    rider_id.clone()
-                } else {
-                    format!("minecraft:{rider_id}")
-                };
-                // The engine refuses a passenger with no `Pos`, which is the
-                // right outcome — leave the tag off rather than invent one.
-                let seat: Vec<f64> = match fields.get("Pos") {
-                    Some(V::List(values)) if values.len() == 3 => values
-                        .iter()
-                        .map(|v| nbt_number(v).unwrap_or(0.0))
-                        .collect(),
-                    _ => Vec::new(),
-                };
-                let motion = nbt_vec3(fields.get("Motion"));
-                if !riders.is_empty() {
-                    riders.push_str(", ");
-                }
-                let _ = write!(riders, "{{id: \"{rider_id}\"");
-                if seat.len() == 3 {
-                    let _ = write!(
-                        riders,
-                        ", Pos: [{}, {}, {}]",
-                        snbt_double(seat[0] - f64::from(mx)),
-                        snbt_double(seat[1] - f64::from(my)),
-                        snbt_double(seat[2] - f64::from(mz)),
-                    );
-                }
-                if let Some(value) = fields.get("UUID") {
-                    let _ = write!(riders, ", UUID: {}", entity_value_snbt(value));
-                }
-                let _ = write!(
-                    riders,
-                    ", Motion: [{}, {}, {}]}}",
-                    snbt_double(motion[0]),
-                    snbt_double(motion[1]),
-                    snbt_double(motion[2])
-                );
-            }
-            if !riders.is_empty() {
-                let _ = write!(out, ", Passengers: [{riders}]");
-            }
+        if let Some(passengers) = entity.nbt.get("Passengers") {
+            // Preserve variant tags and nested passengers. Filtering to id and
+            // position would silently turn a baby into an adult or lose a rider.
+            let mut riders = passengers.clone();
+            localize_passengers(&mut riders, min);
+            let _ = write!(out, ", Passengers: {}", entity_value_snbt(&riders));
         }
         out.push_str("}}");
     }
@@ -496,10 +486,11 @@ pub fn to_gametest_snbt(schematic: &crate::UniversalSchematic) -> String {
     // why this is read here rather than off the converted clone below, whose
     // `source_data_version` has been rewritten to the canonical one.
     let data_version = source_data_version(schematic);
+    let features = &schematic.metadata.source_enabled_features;
     if let Some(modern) = modernized(schematic) {
-        return render(&modern, data_version);
+        return render(&modern, data_version, features);
     }
-    render(schematic, data_version)
+    render(schematic, data_version, features)
 }
 
 /// The version to stamp: what the file says, else the canonical one.
@@ -517,7 +508,7 @@ fn source_data_version(schematic: &crate::UniversalSchematic) -> i32 {
 }
 
 /// Render `schematic`, stamping `data_version`, with no further conversion.
-fn render(schematic: &crate::UniversalSchematic, data_version: i32) -> String {
+fn render(schematic: &crate::UniversalSchematic, data_version: i32, features: &[String]) -> String {
     use std::collections::HashMap;
     use std::fmt::Write as _;
 
@@ -579,8 +570,15 @@ fn render(schematic: &crate::UniversalSchematic, data_version: i32) -> String {
         blocks.push('}');
     }
 
+    // A snapshot can run either physics model at one DataVersion. Keep the
+    // original flags through gametest_snbt -> from_snbt as well as direct loads.
+    let mut flags = String::new();
+    if !features.is_empty() {
+        let entries = features.iter().map(|s| quoted_snbt(s)).collect::<Vec<_>>();
+        let _ = writeln!(flags, "  enabled_features: [{}],", entries.join(", "));
+    }
     format!(
-        "{{\n  DataVersion: {},\n  size: [{}, {}, {}],\n  palette: [\n    {}\n  ],\n  blocks: [\n    {}\n  ],\n  entities: [\n    {}\n  ]\n}}\n",
+        "{{\n  DataVersion: {},\n{flags}  size: [{}, {}, {}],\n  palette: [\n    {}\n  ],\n  blocks: [\n    {}\n  ],\n  entities: [\n    {}\n  ]\n}}\n",
         data_version,
         size.0,
         size.1,

@@ -192,6 +192,14 @@ final class TickSimulation {
         return Lib::readAndFreeWrite($write);
     }
 
+    public function hasBlockCollision( $x1,  $y1,  $z1,  $x2,  $y2,  $z2) {
+        $result = Lib::ffi()->TickSimulation_has_block_collision($this->ptr, $x1, $y1, $z1, $x2, $y2, $z2);
+        if (!$result->is_ok) {
+            throw new DiplomatError('NucleationError', $result->err, NucleationError::name($result->err));
+        }
+        return $result->ok;
+    }
+
     public function readProbes(string $positions_json) {
         $__n0 = strlen($positions_json);
         $__view0 = Lib::ffi()->new('DiplomatStringView');

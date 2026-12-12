@@ -447,6 +447,18 @@ impl<P: PowerSource> Repeater<P> {
         ctx.update_neighbors_except(target, self.facing);
     }
 
+    /// A repeater writes with flag 2, but its onPlace callback notifies the
+    /// output *inside* the write, before Level runs the shape pass. On the
+    /// 1.20.4 server a watcher of the lamp fed by the output schedules before
+    /// the watcher directly under the repeater, even on the same tick.
+    fn set_powered(&self, ctx: &mut TickCtx<'_>, pos: Pos, powered: bool) {
+        ctx.set_quiet(pos, self.states.get(powered));
+        self.update_neighbours_in_front(ctx, pos);
+        ctx.drain();
+        ctx.update_neighbour_shapes(pos);
+        ctx.drain();
+    }
+
     /// Delay in game ticks.
     pub fn delay_ticks(&self) -> u64 {
         u64::from(self.delay) * REPEATER_TICKS_PER_DELAY
@@ -522,14 +534,12 @@ impl<P: PowerSource> BlockBehaviour for Repeater<P> {
         // stops one block short: a repeater feeding a solid block never tells
         // the dust on the far side of it, and that dust stays dark.
         if self.powered && !should_turn_on {
-            ctx.set_shape_only(pos, self.states.get(false));
-            self.update_neighbours_in_front(ctx, pos);
+            self.set_powered(ctx, pos, false);
         } else if !self.powered {
             // Turning on always happens; if the input has already gone away the
             // repeater books its own turn-off, which is what stretches a pulse
             // shorter than the delay out to the full delay.
-            ctx.set_shape_only(pos, self.states.get(true));
-            self.update_neighbours_in_front(ctx, pos);
+            self.set_powered(ctx, pos, true);
             if !should_turn_on {
                 ctx.schedule(
                     pos,
@@ -864,6 +874,105 @@ impl<P: PowerSource> BlockBehaviour for Comparator<P> {
     }
 }
 
+/// (Comparator strength, song length in seconds) from Java 1.20.2 Items
+/// and 1.21 through 1.21.6's built-in jukebox_song registry.
+pub(crate) fn jukebox_song(item: &str) -> Option<(u8, u32)> {
+    let id = item.strip_prefix("minecraft:").unwrap_or(item);
+    Some(match id.strip_prefix("music_disc_")? {
+        "13" => (1, 178),
+        "cat" => (2, 185),
+        "blocks" => (3, 345),
+        "chirp" => (4, 185),
+        "far" => (5, 174),
+        "mall" => (6, 197),
+        "mellohi" => (7, 96),
+        "stal" => (8, 150),
+        "strad" => (9, 188),
+        "ward" => (10, 251),
+        "11" => (11, 71),
+        "wait" => (12, 238),
+        "pigstep" => (13, 149),
+        "otherside" => (14, 195),
+        "relic" => (14, 218),
+        "5" => (15, 178),
+        "creator" => (12, 176),
+        "creator_music_box" => (11, 73),
+        "precipice" => (13, 299),
+        "tears" => (10, 175),
+        _ => return None,
+    })
+}
+
+pub(crate) struct Jukebox;
+
+impl Jukebox {
+    fn is_at(ctx: &TickCtx<'_>, pos: Pos) -> bool {
+        ctx.states
+            .descriptor(ctx.world.get(pos))
+            .is_some_and(|s| s.split('[').next() == Some("minecraft:jukebox"))
+    }
+
+    fn start(ctx: &mut TickCtx<'_>, pos: Pos, seconds: u32) {
+        // Vanilla changes HAS_RECORD with flag 2, then notifies all six
+        // neighbours on the playing edge. The trailing second is part of
+        // the powered interval (JukeboxSong.hasFinished).
+        let loaded = ctx
+            .states
+            .get("minecraft:jukebox[has_record=true]")
+            .expect("intern_companions registers both jukebox states");
+        ctx.set_shape_only(pos, loaded);
+        ctx.world.jukebox_ticks.insert(pos, seconds * 20 + 20);
+        ctx.comparator_out.insert(pos, 15);
+        ctx.update_neighbors_at(pos);
+    }
+
+    fn stop(ctx: &mut TickCtx<'_>, pos: Pos) {
+        ctx.world.jukebox_ticks.remove(&pos);
+        ctx.comparator_out.remove(&pos);
+        ctx.update_neighbors_at(pos);
+    }
+
+    pub(crate) fn take_record(ctx: &mut TickCtx<'_>, pos: Pos) {
+        let empty = ctx
+            .states
+            .get("minecraft:jukebox[has_record=false]")
+            .expect("intern_companions registers both jukebox states");
+        ctx.set_shape_only(pos, empty);
+        Self::stop(ctx, pos);
+    }
+}
+
+impl BlockBehaviour for Jukebox {
+    fn on_block_entity_tick(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        // Test before advancing. A dropper inserts in scheduled ticks,
+        // whereas a hopper can insert before or after this ticker runs.
+        if let Some(left) = ctx.world.jukebox_ticks.get_mut(&pos) {
+            if *left == 0 {
+                Self::stop(ctx, pos);
+            } else {
+                *left -= 1;
+            }
+        }
+    }
+
+    fn on_removed(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        ctx.inventories.remove(&pos);
+        Self::stop(ctx, pos);
+    }
+
+    fn ticks_as_block_entity(&self) -> bool {
+        true
+    }
+
+    fn redstone_power(&self, world: &World, pos: Pos, _dir: Dir) -> u8 {
+        15 * u8::from(world.jukebox_ticks.contains_key(&pos))
+    }
+
+    fn name(&self) -> &'static str {
+        "jukebox"
+    }
+}
+
 /// The cooldown a hopper takes after moving an item, in block-entity ticks.
 ///
 /// `HopperBlockEntity.MOVE_ITEM_SPEED` — one transfer per 8 game ticks.
@@ -993,6 +1102,9 @@ impl<P: PowerSource> Hopper<P> {
                             slot,
                             (remaining > 0).then(|| (id, remaining)),
                         );
+                        if *seg_slots == 1 && Jukebox::is_at(ctx, *seg) {
+                            Jukebox::take_record(ctx, *seg);
+                        }
                         ctx.set_slot_contents(pos, target_slot, carried);
                         return true;
                     }
@@ -1254,6 +1366,16 @@ fn insert_one<P: PowerSource>(
         .inventories
         .get(&target)
         .is_none_or(crate::inventory::Inventory::is_empty);
+    // JukeboxBlockEntity.canPlaceItem accepts one playable disc only.
+    if target_slots == 1 && Jukebox::is_at(ctx, target) {
+        let (_, seconds) = jukebox_song(id)?;
+        if !target_was_empty {
+            return None;
+        }
+        ctx.set_inventory_slot(target, 0, Some((id.to_string(), 1)));
+        Jukebox::start(ctx, target, seconds);
+        return Some(0);
+    }
     for slot in 0..target_slots.min(255) as u8 {
         if ctx
             .inventories
@@ -1407,7 +1529,7 @@ impl<P: PowerSource + 'static> BlockBehaviour for PlainRail<P> {
 /// Trigger mechanics from `DispenserBlock.neighborChanged`: powered is
 /// `hasNeighborSignal(pos) || hasNeighborSignal(pos.above())` — full
 /// quasi-connectivity, no direction skips — and a rising edge schedules a
-/// 4-tick delay while flipping `triggered` silently (flag 2).
+/// 4-tick delay while updating `triggered` with shape notifications (flag 2).
 ///
 /// Dispensing: a dropper facing a container moves one item into it
 /// (`HopperBlockEntity.addItem` semantics). With no container in front — and
@@ -1451,9 +1573,9 @@ impl<P: PowerSource> BlockBehaviour for Dropper<P> {
         let powered = self.has_signal(ctx, pos) || self.has_signal(ctx, pos.offset(Dir::Up));
         if powered && !self.triggered {
             ctx.schedule(pos, DISPENSER_DELAY, TickPriority::Normal);
-            ctx.set_quiet(pos, self.states.get(true));
+            ctx.set_shape_only(pos, self.states.get(true));
         } else if !powered && self.triggered {
-            ctx.set_quiet(pos, self.states.get(false));
+            ctx.set_shape_only(pos, self.states.get(false));
         }
     }
 
@@ -2028,6 +2150,58 @@ impl<P: PowerSource> BlockBehaviour for TestAccept<P> {
 
     fn name(&self) -> &'static str {
         "test_block"
+    }
+}
+
+/// The three horizontal attachment rules of FenceBlock and IronBarsBlock.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CrossKind {
+    WoodenFence,
+    NetherFence,
+    Pane,
+}
+
+pub(crate) trait CrossWorld: crate::fluid::FluidWorld {
+    fn connects(&self, kind: CrossKind, state: StateId, face: Dir) -> bool;
+}
+
+/// Fence and pane updates only recompute the side notified by updateShape.
+/// This matters when a piston leaves another side temporarily unsupported.
+pub(crate) struct CrossCollision<R: CrossWorld> {
+    pub kind: CrossKind,
+    pub sides: [bool; 4],
+    pub toggled: [Option<StateId>; 4],
+    pub waterlogged: bool,
+    pub rules: R,
+}
+
+impl<R: CrossWorld> BlockBehaviour for CrossCollision<R> {
+    fn on_shape_update(&self, ctx: &mut TickCtx<'_>, pos: Pos, from: Dir) {
+        if self.waterlogged {
+            crate::fluid::schedule_fluid(ctx, pos);
+        }
+        let Some(i) = crate::wall::SIDES.iter().position(|&d| d == from) else {
+            return;
+        };
+        let neighbor = ctx.world.get(pos.offset(from));
+        if self.rules.connects(self.kind, neighbor, from.opposite()) != self.sides[i] {
+            if let Some(state) = self.toggled[i] {
+                ctx.set_shape_only(pos, state);
+            }
+        }
+    }
+
+    fn on_fluid_tick(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        if self.waterlogged {
+            crate::fluid::spread(&self.rules, ctx, pos, crate::fluid::WaterKind::Source);
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        match self.kind {
+            CrossKind::Pane => "pane",
+            _ => "fence",
+        }
     }
 }
 

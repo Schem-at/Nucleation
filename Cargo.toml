@@ -8,7 +8,7 @@ resolver = "2"
 
 [package]
 name = "nucleation"
-version = "0.14.1"
+version = "0.15.0"
 edition = "2021"
 description = "A high-performance Minecraft schematic parser and utility library"
 authors = ["Nano nano@schem.at"]
@@ -293,6 +293,10 @@ harness = false
 
 [[bench]]
 name = "performance_test"
+harness = false
+
+[[bench]]
+name = "tick_doors"
 harness = false
 
 [[bench]]

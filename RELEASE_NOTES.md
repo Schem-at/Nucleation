@@ -1,3 +1,10 @@
+# Nucleation v0.15.0
+
+- **Faster Rust tick simulation.** Ordered neighbor and shape updates, piston scheduling, and minecart collision checks do less repeated work. With recording disabled, three door workloads ran 10–18% faster on an Apple M4 than the same door implementation before optimization. The 99 4×4 v5 took 0.945 ms for 147 active ticks, about 155,600 ticks/s. See [the benchmark](benches/README.md) for scope and reproduction.
+- **A public Rust loader.** [`nucleation::tick::from_schematic`](docs/features/tick-simulation.md#loading-a-simulation-from-rust) shares the bindings’ entity loading, world origin, settle modes and refusal details. Rust users need the Git tag `v0.15.0` with the `mc-tick` feature. The crates.io package omits the workspace tick engine.
+- **Measured door mechanics.** Version-aware rider placement, collision shapes, piston movement and container updates allow the 99 4×4 v5 to close in 46 ticks and open in 101. Two cycles matched headless Java 1.20.4. Fifteen other tested builds still report unsupported mechanics.
+- **World import and clearance checks.** Locate a door in a large Java save with the `locate_door` example, load its bounds with entities, and query block collision including moving pistons through `TickSimulation` in all six bindings. The existing eight-million-cell simulation limit still applies.
+
 # Nucleation v0.14.1
 
 First published release since v0.12.6. The v0.13.0 and v0.14.0 tags never reached crates.io, npm, PyPI, or GitHub Releases because their release builds failed, so this release delivers everything described under [v0.14.0](#nucleation-v0140) and [v0.13.0](#nucleation-v0130) below, together with the fixes that unblock publishing:

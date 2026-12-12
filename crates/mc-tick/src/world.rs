@@ -33,6 +33,9 @@ pub struct World {
     states: Vec<StateId>,
     size: [u32; 3],
     layer_stride: usize,
+    /// Remaining playback ticks, counted in block-entity order. Part of the
+    /// checkpoint even when two jukeboxes have identical block states.
+    pub(crate) jukebox_ticks: std::collections::HashMap<Pos, u32>,
     /// Ceiling on [`World::grow_to_include`]; see [`DEFAULT_GROWTH_LIMIT`].
     growth_limit: u64,
     #[cfg(any(feature = "experiment-wire-plan", feature = "experiment-piston-plan"))]
@@ -50,6 +53,7 @@ impl std::fmt::Debug for World {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("World").field("bounds", &self.bounds).field("states", &self.states)
             .field("size", &self.size).field("layer_stride", &self.layer_stride)
+            .field("jukebox_ticks", &self.jukebox_ticks)
             .field("growth_limit", &self.growth_limit).finish()
     }
 }
@@ -99,6 +103,7 @@ impl World {
             bounds,
             states: vec![StateId::AIR; bounds.volume() as usize],
             growth_limit: DEFAULT_GROWTH_LIMIT,
+            jukebox_ticks: Default::default(),
             #[cfg(any(feature = "experiment-wire-plan", feature = "experiment-piston-plan"))]
             plan_journal: Default::default(),
             #[cfg(feature = "experiment-world-plan-cache")]

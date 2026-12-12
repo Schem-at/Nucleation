@@ -149,7 +149,7 @@ fn min_entity_y(sim: &Simulation) -> Option<f64> {
 /// The full vanilla wiring recipe, mirrored from mc-tick's `conformance.rs`.
 ///
 /// `motion_data_version` is the data version of the *save the entities came
-/// from*, and it decides whether a NaN velocity survives being loaded. The
+/// from*. It selects rider seats and decides whether a NaN survives loading. The
 /// record 3x3 door is glued together by nan carts; read at the wrong version
 /// they load as ordinary carts and the door quietly un-glues. `None` leaves the
 /// engine's default.
@@ -194,7 +194,8 @@ pub fn try_build_sim(
         structure.place(world, registry, Pos::new(0, 0, 0));
     }
     if let Some(version) = motion_data_version {
-        sim.set_motion_semantics(mc_tick::MotionSemantics::for_data_version(version));
+        sim.set_data_version(version);
+        sim.set_physics_origin(hash_origin);
     }
     for pos in &structure.block_entities {
         sim.mark_block_entity(*pos);
@@ -216,6 +217,7 @@ pub fn try_build_sim(
             .to_string();
         let slots = mc_tick::vanilla::container_slots(&name)
             .unwrap_or_else(|| panic!("{label}: {name} has an inventory but no slot count"));
+        mc_tick::vanilla::validate_dispenser_contents(sim.world(), sim.registry(), *pos, stacks)?;
         sim.set_inventory(
             *pos,
             mc_tick::Inventory {

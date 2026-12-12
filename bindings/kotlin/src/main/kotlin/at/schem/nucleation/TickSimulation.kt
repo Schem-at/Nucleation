@@ -22,6 +22,7 @@ internal interface TickSimulationLib: Library {
     fun TickSimulation_use_block(handle: Pointer, x: Int, y: Int, z: Int): Unit
     fun TickSimulation_place_block(handle: Pointer, x: Int, y: Int, z: Int, state: Slice): ResultUnitInt
     fun TickSimulation_get_block(handle: Pointer, x: Int, y: Int, z: Int, write: Pointer): Unit
+    fun TickSimulation_has_block_collision(handle: Pointer, x1: Int, y1: Int, z1: Int, x2: Int, y2: Int, z2: Int): ResultByteInt
     fun TickSimulation_read_probes(handle: Pointer, positionsJson: Slice, write: Pointer): ResultUnitInt
     fun TickSimulation_conduction_trace(handle: Pointer, x: Int, y: Int, z: Int, write: Pointer): Unit
     fun TickSimulation_bake_to(handle: Pointer, schematic: Pointer): FFIUint32
@@ -403,6 +404,22 @@ class TickSimulation internal constructor (
 
         val returnString = DW.writeToString(write)
         return returnString
+    }
+
+    /** Whether a block collision shape intersects the inclusive box between
+    *two local block positions. Both corners must be in the simulation.
+    *Includes piston motion and shapes extending from neighbouring cells.
+    *Uses the selected version's physics tables and excludes entities.
+    */
+    fun hasBlockCollision(x1: Int, y1: Int, z1: Int, x2: Int, y2: Int, z2: Int): Result<Boolean> {
+
+        val returnVal = lib.TickSimulation_has_block_collision(handle, x1, y1, z1, x2, y2, z2);
+        val nativeOkVal = returnVal.getNativeOk();
+        if (nativeOkVal != null) {
+            return (nativeOkVal > 0).ok()
+        } else {
+            return NucleationErrorError(NucleationError.fromNative(returnVal.getNativeErr()!!)).err()
+        }
     }
 
     /** Batched block-state reads: `positions_json` is `[[x,y,z], ...]`,

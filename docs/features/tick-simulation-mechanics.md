@@ -300,65 +300,108 @@ needed yet, and until it exists a zombie refuses by name.
 
 ### Passengers
 
-Riders are nested in the vehicle's `Passengers` list, not listed at the top
-level, so **a top-level count under-reports what loads**. The record door's save
-holds 22 top-level entities; the world it loads into holds 24, the difference
-being two blazes riding two of the plain minecarts:
+A vehicle stores its riders in its own `Passengers` list. The record 3×3
+door has 22 top-level entities and **24 bodies in the simulation**. Two of
+its plain minecarts each carry a blaze. The output lists both riders under
+`frozen` for compatibility.
 
 ```python
 ents = json.loads(sim.item_entities_json())
 len(ents["minecarts"]) + len(ents["frozen"]) + len(ents["items"])   # 24
 sorted(b["pos"][1] for b in ents["frozen"] if b["kind"] == "minecraft:blaze")
-# [2.1875, 2.25]: each its cart's y plus the measured 0.1875 seat
+# [2.1875, 2.25]
 ```
 
-The whole cast, for a sense of what an entity-abuse build is made of: 15 furnace
-minecarts, 4 plain minecarts, 2 dragon fireballs, 2 blazes and 1 small fireball.
-Six of the 19 carts carry a NaN velocity component.
+**Seats depend on the vehicle, rider and save version.** The
+[headless passenger probe](../../tools/gametest/PASSENGER-PROBE.md) records
+the registry dimensions, calls `positionRider` and tests collisions with the
+carrier and an unrelated cart. It includes a reproduction recipe and all
+measured offsets. Here are examples of the vertical offset in blocks on a
+plain minecart. The horizontal offsets were zero.
 
-A rider has **no position of its own**. `Entity.rideTick` zeroes its velocity and
-ticks it, and `positionRider` then hard-sets it to `vehicle.position() + seat`
-with no collision check: every tick, unconditionally. So the engine stores
-`(vehicle, seat)` and re-derives the box whenever anything moves. A cart rolling
-east drags its rider's x to the last digit; a cart falling through air lands with
-its rider; **a NaN vehicle pins its rider forever.**
+| Adult rider | 1.19.4 and 1.20.1 | 1.20.2 and 1.20.4 |
+|---|---:|---:|
+| `pig` | 0.14 | 0.1875 |
+| `zombified_piglin` | -0.45 | -0.512499988079071 |
+| `skeleton` | -0.6 | -0.512499988079071 |
+| `wither_skeleton` | -0.6 | -0.6875 |
+| `shulker` | 0.1875 | 0.1875 |
+| `blaze` | 0.0 | 0.1875 |
+| `villager` | 0.0 | 0.0 |
 
-The seat is a property of the **pair**. It is not a constant and it is not
-derivable from the hitboxes: on one and the same minecart:
+The bridge passes the source `DataVersion` to `Simulation::set_data_version`.
+Plain minecarts use the legacy table for 3337 through 3465 and the current
+table from 3578 onward. A structure without a version uses the current
+table. Earlier saves and the unmeasured transition snapshots refuse these
+riders. The creaking seat requires version 4082 or later when a version is
+present. The separate pale oak boat seat for a silverfish is unchanged.
 
-| rider | seat offset |
-|---|---|
-| `blaze` | +0.1875 |
-| `small_fireball` | +0.1875 |
-| `villager` | **0.0**: lower, despite being taller |
+**Pistons can move riders independently.** Each vehicle tick seats its rider at
+`vehicle.position() + seat`. A piston sweep tests the vehicle and passenger
+separately. It can push either one or both. The rider keeps its displaced
+position through collision queries, pressure plate checks and checkpoint
+restores until the vehicle ticks again. Another cart can hit the rider during
+that interval. The carrier ignores its own rider. A closed shulker also
+blocks a falling armor stand.
 
-`entity::passenger_attachment` is that measured table and refuses every pair it
-has not seen. Only the plain minecart is measured: the container and furnace
-variants share its *hitbox*, but an attachment point is not a hitbox, so each
-carries an empty seat list and a `Passengers` tag on one refuses in the parser.
+The engine reports the rider's position. Vanilla can save a vertical velocity
+of `-0.0784000015258789` after a gravity step. The next `rideTick` clears it,
+so the engine omits this transient velocity. These seats model riding
+geometry only. They do not run mob AI.
 
-**Not modelled: the rider's velocity.** The engine exposes a rider as a box with
-no velocity where vanilla reports `(0, -0.0784000015258789, 0)`: one step of
-living-entity gravity, overwritten before it can do anything. It is inert;
-nothing reads it and it never moves the rider. But it is a difference, and it is
-also exactly the number the door's saved riders carry, which is why that number
-is *not* evidence they are falling.
+Run `cargo test -p mc-tick --lib rider` for the displacement, reseating order
+and refusal tests. The unit test
+`passenger_probe_sizes_and_seats_change_at_the_correct_save_version` checks
+the versioned measurements.
+
+### Java 1.20 door physics
+
+For source DataVersions 3465 through 3700 the simulation uses measured voxel
+partitions for the partial shapes in the door probes. A cart already inside
+soul sand can stop at an interior voxel boundary. The occupied boxes and
+axis coordinates are separate measurements. The same distinction matters
+for the base and arm of a moving piston. Each half-step clips entities against
+the current shapes, with the stroke's own direction exempt during a shove.
+Older moving block entities finish landing before newer strokes move their
+cargo. In particular, a cart arriving over a detector rail cannot retroactively
+power a neighbour update that already happened during landing.
+
+The legacy off-rail cart path keeps the other velocity components ticking when one
+component is NaN. It uses saved ground contact, furnace-cart speed and
+collision rules, and absolute world coordinates for motion rounding. In
+the bridge the origin supplies both the wire hash and this translation.
+The measurements cover piston-driven and parked vehicles. Rolling with
+a passenger and furnace-specific drag on rails still need separate tests.
+
+A normal, grounded, full-health armor stand with the measured resting
+vertical motion `-0.0784000015258789` can fall when support moves away.
+This uses gravity, collisions with blocks and closed shulkers, and piston
+displacement. Marker, small, leashed moving and moving gravity-disabled
+stands are outside this case. The snapshot field `frozen` includes the
+current positions of these bodies as well as seated passengers.
+
+The partial-shape set is limited to the measured families in
+`crates/mc-tick/src/collision.rs`. Other blocks retain the existing physics
+tables. Enabled redstone or minecart experiments in a world's `level.dat`
+prevent simulation because the corresponding update and motion rules differ.
 
 ### What refuses
 
-Refusal is on **capability**, not on the type existing. Furnace carts, fireballs
-and villagers load fine as the mass and hitboxes the record doors use them for.
-What refuses is any of them carrying state that would need behaviour nobody has
-implemented: a cart with `Fuel` or `PushX` to drive itself, a fireball with
-`Motion` to fly, or a villager with `Motion` to walk. Running one of those
-as a stationary box is a confident wrong answer whose wrongness is invisible.
-
-```python
-# each of these raises, and the message names the type or the tag
-'{... nbt: {id: "minecraft:creeper"}}'                                  # no row
-'{... nbt: {id: "minecraft:dragon_fireball", Motion: [0.5d,0,0]}}'      # would fly
-'{... nbt: {id: "minecraft:furnace_minecart", Passengers: [...]}}'      # unmeasured seat
-```
+- A vehicle with an unmeasured seat, multiple riders or a nested passenger
+  stack fails to load. Container and furnace minecarts have no measured seats.
+- A rider must match the adult measurements. The reader rejects babies,
+  explicit scale attributes, pose or sleep data, leashes and shulkers with a
+  nonzero `Peek` or `AttachFace`. A type registered only as `Passenger`, such
+  as a pig or skeleton, also fails when loaded as a free-standing mob.
+- **A riding chicken can still lay eggs.** The save reader accepts an adult
+  chicken rider only with `IsChickenJockey:1b`. Vanilla skips the egg
+  countdown for jockeys. Other chickens use their saved `EggLayTime` or
+  generate a random timer when it is absent. The engine cannot yet simulate
+  this timer and the resulting item's movement, so omitting the tag also
+  fails.
+- A self-propelled furnace cart with nonzero `Fuel`, `PushX` or `PushZ`, a
+  flying fireball and a walking villager require movement that the engine
+  does not simulate. Unknown types such as `minecraft:creeper` fail by name.
 
 ## Pistons and entities
 
@@ -446,6 +489,19 @@ last one, so the cadence is anchored on the tick the entity arrived rather than 
 any global phase. A plate also strongly powers the block it stands on, for
 `Direction.UP` alone. Dust touching only that support block reads the plate's
 level, and dust beside the support learns about a change by no other route.
+
+**Jukebox automation.** A dropper can insert a supported music disc. Playback
+emits strength 15 for the song plus a 20-tick buffer, while the comparator
+reads the disc's own strength. Pigstep gives 3,000 powered ticks and comparator
+strength 13. A hopper cart can remove a stopped record. Checkpoints preserve
+playback time. Import refuses an already playing jukebox, unknown or missing
+records and custom playable components. Manual ejection and spawning a loose
+disc on break remain outside this model.
+
+Dispenser eggs require projectile and hatch behaviour. In the playerless
+captures an egg can hatch beside the target and a piston can move the chick.
+A target pulse alone would lose that entity. This is separate from a mounted
+chicken laying a new egg.
 
 **Bucket dispensing.** Vanilla splits the bucket family in two, so this is a
 table rather than an `if`. A *filled* bucket (`water`, `lava`, `powder_snow`)

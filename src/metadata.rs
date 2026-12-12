@@ -167,6 +167,11 @@ pub struct Metadata {
     /// load-time provenance.
     #[serde(default, skip)]
     pub source_data_version: Option<i32>,
+    /// Java world feature flags from level.dat. A snapshot with experimental
+    /// mechanics needs different tick rules even at the same DataVersion.
+    /// Like source_data_version, transient and absent for standalone structures.
+    #[serde(default, skip)]
+    pub source_enabled_features: Vec<String>,
     /// A test scenario carried *inside* the schematic file, as the JSON
     /// descriptor `crates/mc-tick/tests/cases/README.md` documents.
     ///
@@ -217,6 +222,7 @@ impl Metadata {
             provenance: None,
             transformation_history: Vec::new(),
             source_data_version: None,
+            source_enabled_features: Vec::new(),
             embedded_test: None,
             cell_contract: None,
         }

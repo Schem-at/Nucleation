@@ -56,6 +56,9 @@ namespace capi {
 
     void TickSimulation_get_block(const nucleation::capi::TickSimulation* self, int32_t x, int32_t y, int32_t z, nucleation::diplomat::capi::DiplomatWrite* write);
 
+    typedef struct TickSimulation_has_block_collision_result {union {bool ok; nucleation::capi::NucleationError err;}; bool is_ok;} TickSimulation_has_block_collision_result;
+    TickSimulation_has_block_collision_result TickSimulation_has_block_collision(const nucleation::capi::TickSimulation* self, int32_t x1, int32_t y1, int32_t z1, int32_t x2, int32_t y2, int32_t z2);
+
     typedef struct TickSimulation_read_probes_result {union { nucleation::capi::NucleationError err;}; bool is_ok;} TickSimulation_read_probes_result;
     TickSimulation_read_probes_result TickSimulation_read_probes(const nucleation::capi::TickSimulation* self, nucleation::diplomat::capi::DiplomatStringView positions_json, nucleation::diplomat::capi::DiplomatWrite* write);
 
@@ -297,6 +300,17 @@ inline void nucleation::TickSimulation::get_block_write(int32_t x, int32_t y, in
         y,
         z,
         &write);
+}
+
+inline nucleation::diplomat::result<bool, nucleation::NucleationError> nucleation::TickSimulation::has_block_collision(int32_t x1, int32_t y1, int32_t z1, int32_t x2, int32_t y2, int32_t z2) const {
+    auto result = nucleation::capi::TickSimulation_has_block_collision(this->AsFFI(),
+        x1,
+        y1,
+        z1,
+        x2,
+        y2,
+        z2);
+    return result.is_ok ? nucleation::diplomat::result<bool, nucleation::NucleationError>(nucleation::diplomat::Ok<bool>(result.ok)) : nucleation::diplomat::result<bool, nucleation::NucleationError>(nucleation::diplomat::Err<nucleation::NucleationError>(nucleation::NucleationError::FromFFI(result.err)));
 }
 
 inline nucleation::diplomat::result<std::string, nucleation::NucleationError> nucleation::TickSimulation::read_probes(std::string_view positions_json) const {

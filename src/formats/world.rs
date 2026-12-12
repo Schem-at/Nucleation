@@ -2,7 +2,7 @@ use crate::block_entity::BlockEntity;
 use crate::block_position::BlockPosition;
 use crate::formats::anvil::{
     floor_div, floor_mod, is_mca, parse_entity_mca, write_entity_mca, ChunkData, ChunkSection,
-    EntityChunkData, McaFile,
+    EntityChunkData, McaFile, RegionReader,
 };
 use crate::formats::error::Result;
 use crate::formats::manager::{SchematicExporter, SchematicImporter};
@@ -14,7 +14,7 @@ use quartz_nbt::io::Flavor;
 use quartz_nbt::{NbtCompound, NbtList, NbtTag};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Write};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
@@ -376,12 +376,50 @@ fn is_world_zip(data: &[u8]) -> bool {
     false
 }
 
+/// The first chunk in a ZIP may be hundreds of blocks away from the crop
+/// and saved by a different release. Use the world's load rules when known.
+fn read_level_metadata(reader: impl Read, schematic: &mut UniversalSchematic) -> Result<()> {
+    use crate::formats::limits::{parse_gzip_nbt_map, DecodeLimits};
+    use crate::nbt::NbtValue;
+    let limits = DecodeLimits::default();
+    let mut bytes = Vec::new();
+    reader
+        .take(limits.max_input_bytes as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    let root = parse_gzip_nbt_map(&bytes, &limits)?;
+    let data = root
+        .get("Data")
+        .and_then(NbtValue::as_compound)
+        .ok_or("level.dat missing Data compound")?;
+    if let Some(NbtValue::Int(version)) = data.get("DataVersion") {
+        schematic.metadata.source_data_version = Some(*version);
+        schematic.metadata.mc_version = Some(*version);
+    }
+    if let Some(features) = data.get("enabled_features") {
+        let NbtValue::List(features) = features else {
+            return Err("level.dat enabled_features is not a list".into());
+        };
+        for feature in features {
+            let feature = feature
+                .as_string()
+                .ok_or("invalid level.dat feature name")?;
+            schematic
+                .metadata
+                .source_enabled_features
+                .push(feature.clone());
+        }
+    }
+    Ok(())
+}
+
 /// Import from a zipped Minecraft world folder.
 pub fn from_world_zip(data: &[u8]) -> Result<UniversalSchematic> {
     from_world_zip_impl(data, None)
 }
 
-/// Import from a zipped world folder with bounds filtering.
+/// Import an inclusive world-coordinate box. Blocks and entity positions
+/// remain absolute. Select vehicles by their position, retaining their entire
+/// passenger trees. Empty margins do not expand the resulting schematic.
 pub fn from_world_zip_bounded(
     data: &[u8],
     min_x: i32,
@@ -395,61 +433,73 @@ pub fn from_world_zip_bounded(
     from_world_zip_impl(data, Some(bounds))
 }
 
-fn from_world_zip_impl(
-    data: &[u8],
-    bounds: Option<(i32, i32, i32, i32, i32, i32)>,
-) -> Result<UniversalSchematic> {
-    let cursor = std::io::Cursor::new(data);
-    let mut archive = zip::ZipArchive::new(cursor)?;
-    let mut schematic = UniversalSchematic::new("World Import".to_string());
+/// Index the same dimension for discovery and import. A wrapped world can
+/// also contain DIM-1, DIM1 and mod dimensions with identical region names.
+#[derive(Default)]
+pub(crate) struct WorldZipIndex {
+    level: Option<usize>,
+    pub blocks: Vec<(usize, i32, i32)>,
+    pub entities: Vec<(usize, i32, i32)>,
+}
 
-    // Find block region files (region/*.mca) and entity region files (entities/*.mca)
-    let mut region_indices: Vec<usize> = Vec::new();
-    let mut entity_indices: Vec<usize> = Vec::new();
-
-    for i in 0..archive.len() {
-        if let Ok(file) = archive.by_index_raw(i) {
-            let name = file.name().to_lowercase();
-            if name.ends_with(".mca") {
-                if name.contains("region/") {
-                    region_indices.push(i);
-                } else if name.contains("entities/") {
-                    entity_indices.push(i);
+impl WorldZipIndex {
+    pub fn read<R: Read + std::io::Seek>(archive: &mut zip::ZipArchive<R>) -> Result<Self> {
+        let mut index = Self::default();
+        let mut prefix = None;
+        for i in 0..archive.len() {
+            let file = archive.by_index_raw(i)?;
+            let name = file.name();
+            if name.rsplit('/').next() == Some("level.dat") && !name.starts_with("__MACOSX/") {
+                if index.level.replace(i).is_some() {
+                    return Err("multiple level.dat files: select a single world".into());
                 }
+                prefix = name.strip_suffix("level.dat").map(str::to_owned);
             }
         }
+        for i in 0..archive.len() {
+            let file = archive.by_index_raw(i)?;
+            let name = file.name();
+            let Some((folder, filename)) = name.rsplit_once('/') else {
+                continue;
+            };
+            if !filename.ends_with(".mca") {
+                continue;
+            }
+            let Some((rx, rz)) = parse_region_filename(filename) else {
+                continue;
+            };
+            let folder = if let Some(prefix) = &prefix {
+                folder.strip_prefix(prefix).unwrap_or("")
+            } else {
+                folder.rsplit('/').next().unwrap_or(folder)
+            };
+            match folder {
+                "region" => index.blocks.push((i, rx, rz)),
+                "entities" => index.entities.push((i, rx, rz)),
+                _ => {}
+            }
+        }
+        Ok(index)
     }
+}
 
-    // Process block region files
-    for idx in region_indices {
-        let mut file = archive.by_index(idx)?;
-        let name = file.name().to_string();
-
-        let (rx, rz) = parse_region_filename(&name).unwrap_or((0, 0));
-
-        let mut mca_data = Vec::new();
-        std::io::Read::read_to_end(&mut file, &mut mca_data)?;
-
-        if let Ok(mca) = McaFile::from_bytes(&mca_data, rx, rz) {
-            load_mca_into_schematic(&mca, &mut schematic, bounds);
+fn from_world_zip_impl(data: &[u8], bounds: Option<WorldBounds>) -> Result<UniversalSchematic> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(data))?;
+    let index = WorldZipIndex::read(&mut archive)?;
+    let mut schematic = UniversalSchematic::new("World Import".to_string());
+    if let Some(i) = index.level {
+        read_level_metadata(archive.by_index(i)?, &mut schematic)?;
+    }
+    for (regions, entities) in [(index.blocks, false), (index.entities, true)] {
+        for (i, rx, rz) in regions {
+            if !region_intersects(rx, rz, bounds) {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            archive.by_index(i)?.read_to_end(&mut bytes)?;
+            load_world_region(&bytes, rx, rz, entities, bounds, &mut schematic)?;
         }
     }
-
-    // Process entity region files (1.17+)
-    for idx in entity_indices {
-        let mut file = archive.by_index(idx)?;
-        let name = file.name().to_string();
-
-        let (rx, rz) = parse_region_filename(&name).unwrap_or((0, 0));
-
-        let mut mca_data = Vec::new();
-        std::io::Read::read_to_end(&mut file, &mut mca_data)?;
-
-        if let Ok(entity_chunks) = parse_entity_mca(&mca_data, rx, rz) {
-            load_entities_into_schematic(&entity_chunks, &mut schematic, bounds);
-        }
-    }
-
     Ok(schematic)
 }
 
@@ -488,35 +538,32 @@ fn from_world_directory_impl(
 
     let mut schematic = UniversalSchematic::new("World Import".to_string());
 
-    // Process block region files
-    for entry in std::fs::read_dir(&region_dir)? {
-        let entry = entry?;
-        let file_path = entry.path();
-        if file_path.extension().is_some_and(|ext| ext == "mca") {
-            let filename = file_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            let (rx, rz) = parse_region_filename(filename).unwrap_or((0, 0));
-
-            let mca_data = std::fs::read(&file_path)?;
-            if let Ok(mca) = McaFile::from_bytes(&mca_data, rx, rz) {
-                load_mca_into_schematic(&mca, &mut schematic, bounds);
-            }
-        }
+    let level = path.join("level.dat");
+    if level.is_file() {
+        read_level_metadata(std::fs::File::open(level)?, &mut schematic)?;
     }
-
-    // Process entity region files (1.17+)
-    let entities_dir = path.join("entities");
-    if entities_dir.exists() {
-        for entry in std::fs::read_dir(&entities_dir)? {
-            let entry = entry?;
-            let file_path = entry.path();
-            if file_path.extension().is_some_and(|ext| ext == "mca") {
-                let filename = file_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                let (rx, rz) = parse_region_filename(filename).unwrap_or((0, 0));
-
-                let mca_data = std::fs::read(&file_path)?;
-                if let Ok(entity_chunks) = parse_entity_mca(&mca_data, rx, rz) {
-                    load_entities_into_schematic(&entity_chunks, &mut schematic, bounds);
-                }
+    for (dir, entities) in [(region_dir, false), (path.join("entities"), true)] {
+        if !dir.is_dir() {
+            continue;
+        }
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.extension().is_none_or(|ext| ext != "mca") {
+                continue;
+            }
+            let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let Some((rx, rz)) = parse_region_filename(filename) else {
+                continue;
+            };
+            if region_intersects(rx, rz, bounds) {
+                load_world_region(
+                    &std::fs::read(path)?,
+                    rx,
+                    rz,
+                    entities,
+                    bounds,
+                    &mut schematic,
+                )?;
             }
         }
     }
@@ -526,24 +573,56 @@ fn from_world_directory_impl(
 
 // ─── Core Import Helper ────────────────────────────────────────────────────
 
+type WorldBounds = (i32, i32, i32, i32, i32, i32);
+
+fn region_intersects(rx: i32, rz: i32, bounds: Option<WorldBounds>) -> bool {
+    bounds.is_none_or(|(x0, _, z0, x1, _, z1)| {
+        (x0.div_euclid(512)..=x1.div_euclid(512)).contains(&rx)
+            && (z0.div_euclid(512)..=z1.div_euclid(512)).contains(&rz)
+    })
+}
+
+fn load_world_region(
+    bytes: &[u8],
+    rx: i32,
+    rz: i32,
+    entities: bool,
+    bounds: Option<WorldBounds>,
+    schematic: &mut UniversalSchematic,
+) -> Result<()> {
+    if let Some((x0, _, z0, x1, _, z1)) = bounds {
+        // Both kinds of region have the same chunk framing. A separate
+        // entities/ chunk holds an Entities list and no block sections.
+        let mut reader = RegionReader::new(std::io::Cursor::new(bytes), rx, rz)?;
+        for (cx, cz) in reader.chunk_positions() {
+            if !(x0.div_euclid(16)..=x1.div_euclid(16)).contains(&cx)
+                || !(z0.div_euclid(16)..=z1.div_euclid(16)).contains(&cz)
+            {
+                continue;
+            }
+            let chunk = reader
+                .read_chunk_for_crop(cx, cz)?
+                .ok_or_else(|| format!("missing chunk payload at ({cx}, {cz})"))?;
+            load_chunk_into_schematic(&chunk, schematic, bounds);
+        }
+    } else if entities {
+        if let Ok(chunks) = parse_entity_mca(bytes, rx, rz) {
+            load_entities_into_schematic(&chunks, schematic);
+        }
+    } else if let Ok(mca) = McaFile::from_bytes(bytes, rx, rz) {
+        load_mca_into_schematic(&mca, schematic, None);
+    }
+    Ok(())
+}
+
 /// Load chunks from an MCA file into a schematic, optionally filtering by bounds.
 fn load_mca_into_schematic(
     mca: &McaFile,
     schematic: &mut UniversalSchematic,
     bounds: Option<(i32, i32, i32, i32, i32, i32)>,
 ) {
-    for chunk_opt in &mca.chunks {
-        if let Some(chunk) = chunk_opt {
-            // Propagate the chunk's Minecraft data version as the schematic's
-            // source version (chunks in one region share it); first one wins.
-            if schematic.metadata.source_data_version.is_none() {
-                schematic.metadata.source_data_version = Some(chunk.data_version);
-                if schematic.metadata.mc_version.is_none() {
-                    schematic.metadata.mc_version = Some(chunk.data_version);
-                }
-            }
-            load_chunk_into_schematic(chunk, schematic, bounds);
-        }
+    for chunk in mca.chunks.iter().flatten() {
+        load_chunk_into_schematic(chunk, schematic, bounds);
     }
 }
 
@@ -553,6 +632,15 @@ pub(crate) fn load_chunk_into_schematic(
     schematic: &mut UniversalSchematic,
     bounds: Option<(i32, i32, i32, i32, i32, i32)>,
 ) {
+    // Bare MCA files and worlds without level.dat fall back to the
+    // first selected chunk instead of an unrelated chunk across the map.
+    if schematic.metadata.source_data_version.is_none() {
+        schematic.metadata.source_data_version = Some(chunk.data_version);
+        schematic
+            .metadata
+            .mc_version
+            .get_or_insert(chunk.data_version);
+    }
     let chunk_world_x = chunk.x * 16;
     let chunk_world_z = chunk.z * 16;
 
@@ -616,43 +704,28 @@ pub(crate) fn load_chunk_into_schematic(
         );
     }
 
-    // Add entities
     for entity in &chunk.entities {
-        if let Some((min_x, min_y, min_z, max_x, max_y, max_z)) = bounds {
-            let (ex, ey, ez) = (
-                entity.position.0 as i32,
-                entity.position.1 as i32,
-                entity.position.2 as i32,
-            );
-            if ex < min_x || ex > max_x || ey < min_y || ey > max_y || ez < min_z || ez > max_z {
-                continue;
-            }
+        if bounds.is_none_or(|(x0, y0, z0, x1, y1, z1)| {
+            // Minecraft block positions floor, including below zero.
+            let (x, y, z) = entity.position;
+            (x0 as f64..x1 as f64 + 1.0).contains(&x)
+                && (y0 as f64..y1 as f64 + 1.0).contains(&y)
+                && (z0 as f64..z1 as f64 + 1.0).contains(&z)
+        }) {
+            schematic.default_region.add_entity(entity.clone());
         }
-        schematic.default_region.add_entity(entity.clone());
     }
 }
 
-/// Load entities from entity region chunks into a schematic.
 fn load_entities_into_schematic(
     entity_chunks: &[EntityChunkData],
     schematic: &mut UniversalSchematic,
-    bounds: Option<(i32, i32, i32, i32, i32, i32)>,
 ) {
     for chunk in entity_chunks {
-        for entity in &chunk.entities {
-            if let Some((min_x, min_y, min_z, max_x, max_y, max_z)) = bounds {
-                let (ex, ey, ez) = (
-                    entity.position.0 as i32,
-                    entity.position.1 as i32,
-                    entity.position.2 as i32,
-                );
-                if ex < min_x || ex > max_x || ey < min_y || ey > max_y || ez < min_z || ez > max_z
-                {
-                    continue;
-                }
-            }
-            schematic.default_region.add_entity(entity.clone());
-        }
+        schematic
+            .default_region
+            .entities
+            .extend(chunk.entities.iter().cloned());
     }
 }
 
@@ -772,8 +845,8 @@ pub fn to_world(
             let world_y = entity.position.1 + opts.offset.1 as f64;
             let world_z = entity.position.2 + opts.offset.2 as f64;
 
-            let chunk_x = floor_div(world_x as i32, 16);
-            let chunk_z = floor_div(world_z as i32, 16);
+            let chunk_x = floor_div(world_x.floor() as i32, 16);
+            let chunk_z = floor_div(world_z.floor() as i32, 16);
 
             let mut entity_copy = entity.clone();
             entity_copy.position = (world_x, world_y, world_z);
@@ -1312,7 +1385,7 @@ mod tests {
             if path.starts_with("entities/") && path.ends_with(".mca") {
                 let (rx, rz) = parse_region_filename(path).unwrap_or((0, 0));
                 let entity_chunks = parse_entity_mca(data, rx, rz).unwrap();
-                load_entities_into_schematic(&entity_chunks, &mut imported, None);
+                load_entities_into_schematic(&entity_chunks, &mut imported);
             }
         }
 
@@ -1361,5 +1434,95 @@ mod tests {
         } else {
             panic!("Passengers should be a list");
         }
+    }
+
+    #[test]
+    fn bounded_world_keeps_level_rules_and_negative_fractional_riders() {
+        use crate::entity::{Entity, NbtValue};
+        let mut world = UniversalSchematic::new("crop".into());
+        world.set_block_str(-1, -3, -17, "minecraft:comparator");
+        world.set_block_str(-2, -3, -17, "minecraft:stone");
+        let pos = BlockPosition {
+            x: -1,
+            y: -3,
+            z: -17,
+        };
+        let comparator = BlockEntity::new("minecraft:comparator".into(), (-1, -3, -17))
+            .with_nbt_data("OutputSignal".into(), crate::utils::NbtValue::Int(8));
+        world.set_block_entity(pos, comparator.clone());
+        let mut cart = Entity::new("minecraft:minecart".into(), (-0.25, -2.5, -16.5));
+        let riders = NbtValue::List(vec![NbtValue::Compound(HashMap::from([
+            ("id".into(), NbtValue::String("minecraft:pig".into())),
+            ("Age".into(), NbtValue::Int(-42)),
+        ]))]);
+        cart.nbt.insert("Passengers".into(), riders.clone());
+        cart.nbt.insert(
+            "Motion".into(),
+            NbtValue::List(vec![
+                NbtValue::Double(f64::NAN),
+                NbtValue::Double(0.0),
+                NbtValue::Double(0.0),
+            ]),
+        );
+        world.default_region.add_entity(cart);
+        // x=-1.25 is in block -2, despite truncating to -1.
+        world
+            .default_region
+            .add_entity(Entity::new("minecraft:cow".into(), (-1.25, -2.5, -16.5)));
+
+        let mut files = to_world(&world, None).unwrap();
+        let mut data = NbtCompound::new();
+        data.insert("DataVersion", NbtTag::Int(4058));
+        data.insert(
+            "enabled_features",
+            NbtTag::List(NbtList::from(vec![NbtTag::String(
+                "minecraft:minecart_improvements".into(),
+            )])),
+        );
+        let mut root = NbtCompound::new();
+        root.insert("Data", data);
+        let mut level = Vec::new();
+        quartz_nbt::io::write_nbt(&mut level, Some(""), &root, Flavor::GzCompressed).unwrap();
+        files.insert("level.dat".into(), level);
+        // A different dimension at the same coordinates must not overlay
+        // this world. The broken distant region must not be opened either.
+        files.insert("dimensions/mod/other/region/r.-1.-1.mca".into(), vec![0]);
+        files.insert("region/r.48.-2.mca".into(), vec![0]);
+        let zip = zip_world_files(&prefix_world_files(&files, "save")).unwrap();
+        let crop = from_world_zip_bounded(&zip, -1, -3, -17, -1, -3, -17).unwrap();
+        assert_eq!(crop.metadata.source_data_version, Some(4058));
+        assert_eq!(
+            crop.metadata.source_enabled_features,
+            ["minecraft:minecart_improvements"]
+        );
+        assert_eq!(crop.get_bounding_box().min, (-1, -3, -17));
+        let loaded = crop.get_block_entity(pos).unwrap();
+        assert_eq!(loaded.position, comparator.position);
+        assert_eq!(loaded.id, comparator.id);
+        assert_eq!(
+            loaded.nbt.get("OutputSignal"),
+            comparator.nbt.get("OutputSignal")
+        );
+        assert_eq!(crop.default_region.entities.len(), 1);
+        let entity = &crop.default_region.entities[0];
+        assert_eq!(entity.position, (-0.25, -2.5, -16.5));
+        assert_eq!(entity.nbt["Passengers"], riders);
+        assert!(matches!(&entity.nbt["Motion"], NbtValue::List(v)
+            if matches!(v[0], NbtValue::Double(n) if n.is_nan())));
+    }
+
+    #[test]
+    fn bounded_world_refuses_invalid_entity_position_in_selected_chunk() {
+        let mut world = UniversalSchematic::new("crop".into());
+        world.set_block_str(0, 8, 0, "minecraft:stone");
+        world.default_region.add_entity(crate::entity::Entity::new(
+            "minecraft:minecart".into(),
+            (0.5, f64::NAN, 0.5),
+        ));
+        let bytes = to_world_zip(&world, None).unwrap();
+        let err = from_world_zip_bounded(&bytes, 0, 8, 0, 1, 9, 1).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("non-finite position for minecraft:minecart"));
     }
 }

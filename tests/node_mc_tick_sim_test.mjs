@@ -90,9 +90,11 @@ expect(snapshot.length > 20, "world snapshot lists blocks");
 // --- checkpoint/restore ---
 const cp = sim.checkpoint();
 sim.placeBlock(0, 3, 0, RB);
+expect(sim.hasBlockCollision(0, 3, 0, 0, 3, 0) === true, "the placed block obstructs its cell");
 sim.step();
 sim.restore(cp);
 expect(sim.getBlock(0, 3, 0) === "minecraft:air", "restore rewinds a write");
+expect(sim.hasBlockCollision(0, 3, 0, 0, 3, 0) === false, "restore clears the obstruction");
 
 // --- the 6x6 door opens on its lever ---
 const door = fs.readFileSync(

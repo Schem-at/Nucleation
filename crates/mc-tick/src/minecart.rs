@@ -272,12 +272,33 @@ fn move_cart(
     // is false. That is what makes a nan cart immovable by anything but a
     // piston, and it survives this change.
     let sqr = clipped[0] * clipped[0] + clipped[1] * clipped[1] + clipped[2] * clipped[2];
-    if sqr > 1.0e-14 {
-        cart.pos[0] += clipped[0];
-        cart.pos[1] += clipped[1];
-        cart.pos[2] += clipped[2];
+    // 1.20's Entity.move compares lengthSqr() directly to 1e-7.
+    let legacy = world.legacy_cart_physics();
+    let threshold = if legacy { 1e-7 } else { 1e-14 };
+    if sqr > threshold {
+        let origin = if legacy {
+            world.physics_origin()
+        } else {
+            [0.0; 3]
+        };
+        for axis in 0..3 {
+            cart.pos[axis] = (cart.pos[axis] + origin[axis] + clipped[axis]) - origin[axis];
+        }
     }
     cart.on_ground = hit[1] && movement[1] < 0.0;
+    // The 1.20 server accepts non-finite velocities here and uses
+    // Mth.equal only on the horizontal axes.
+    if legacy {
+        let factor = world.movement_factor(cart.pos);
+        cart.vel[0] *= factor;
+        cart.vel[2] *= factor;
+        for axis in 0..3 {
+            if hit[axis] && (axis == 1 || (movement[axis] - clipped[axis]).abs() >= 1e-5) {
+                cart.vel[axis] *= 0.0;
+            }
+        }
+        return;
+    }
     // Through `set_delta`, because vanilla zeroes a clipped axis with
     // `setDeltaMovement` like everything else: if the cart's other components
     // are non-finite the write is refused and a NaN cart keeps its NaN rather
@@ -338,7 +359,11 @@ pub fn tick_minecart_blocked(
     // `piston_entity` capture reads its nan cart's velocity as `(0, 0, NaN)`
     // on every one of thirty ticks, never `(0, -0.04, NaN)`, which is what a
     // direct subtraction here produced.
-    set_delta(cart, [cart.vel[0], cart.vel[1] - CART_GRAVITY, cart.vel[2]]);
+    if world.legacy_cart_physics() {
+        cart.vel[1] -= CART_GRAVITY;
+    } else {
+        set_delta(cart, [cart.vel[0], cart.vel[1] - CART_GRAVITY, cart.vel[2]]);
+    }
     let rail_pos = rail_block_pos(cart, world);
     match world.rail(rail_pos) {
         Some(rail) => {
@@ -388,10 +413,8 @@ pub fn tick_minecart_blocked(
 /// are one list rather than two because vanilla's `Entity.collide` takes one
 /// list: whichever is nearer wins, per axis, with no ordering between them.
 ///
-/// A cart's own passenger may be in `bodies` and is harmless: its box overlaps
-/// the cart's on every axis, and [`crate::entity::collide_move_among`] only
-/// clips a box the mover is *outside* of. Pinned by
-/// `a_cart_is_not_stopped_by_the_rider_sitting_on_it`.
+/// Exclude the moving cart's own passenger. Even though their boxes
+/// normally overlap, a piston can separate them until the next vehicle tick.
 pub fn tick_minecart_among(
     carts: &mut [MinecartState],
     index: usize,
@@ -438,8 +461,13 @@ fn come_off_track(
     world: &dyn CollisionWorld,
     obstacles: &[([f64; 3], [f64; 3])],
 ) {
-    cart.vel[0] = cart.vel[0].clamp(-MAX_SPEED, MAX_SPEED);
-    cart.vel[2] = cart.vel[2].clamp(-MAX_SPEED, MAX_SPEED);
+    let speed = if world.legacy_cart_physics() && cart.kind == "minecraft:furnace_minecart" {
+        0.2
+    } else {
+        MAX_SPEED
+    };
+    cart.vel[0] = cart.vel[0].clamp(-speed, speed);
+    cart.vel[2] = cart.vel[2].clamp(-speed, speed);
     if cart.on_ground {
         for axis in &mut cart.vel {
             *axis *= 0.5;
@@ -447,8 +475,13 @@ fn come_off_track(
     }
     move_cart(cart, world, cart.vel, obstacles);
     if !cart.on_ground {
+        let drag = if world.legacy_cart_physics() {
+            0.95
+        } else {
+            f64::from(CART_AIR_DRAG)
+        };
         for axis in &mut cart.vel {
-            *axis *= f64::from(CART_AIR_DRAG);
+            *axis *= drag;
         }
     }
 }
@@ -672,7 +705,7 @@ fn push_boxes_overlap(a: &MinecartState, b: &MinecartState) -> bool {
 /// scale alone, and `if (dot < 0.8) return` does **not** return on NaN, so a
 /// NaN-positioned cart still pushes. Do not "simplify" any of these into
 /// `f64::min`/`max` or `clamp`, which discard NaN where Java propagates it.
-fn push(this: &mut MinecartState, other: &mut MinecartState) {
+fn push(this: &mut MinecartState, other: &mut MinecartState, legacy: bool) {
     let raw_x = other.pos[0] - this.pos[0];
     let raw_z = other.pos[2] - this.pos[2];
     let sq = raw_x * raw_x + raw_z * raw_z;
@@ -714,8 +747,33 @@ fn push(this: &mut MinecartState, other: &mut MinecartState) {
 
     let (tx, tz) = (this.vel[0], this.vel[2]);
     let (ox, oz) = (other.vel[0], other.vel[2]);
+    // AbstractMinecart.push (1.20.1–4) treats an unfuelled furnace cart
+    // as the heavy cart too. The other gets its full horizontal velocity
+    // plus the impulse. Two furnace carts take the ordinary mean below.
+    if legacy {
+        let heavy = this.kind == "minecraft:furnace_minecart";
+        if heavy != (other.kind == "minecraft:furnace_minecart") {
+            let (engine, light, sign) = if heavy {
+                (this, other, 1.0)
+            } else {
+                (other, this, -1.0)
+            };
+            light.vel[0] = light.vel[0] * 0.2 + (engine.vel[0] + sign * d0);
+            light.vel[2] = light.vel[2] * 0.2 + (engine.vel[2] + sign * d1);
+            engine.vel[0] *= 0.95;
+            engine.vel[2] *= 0.95;
+            return;
+        }
+    }
     let mid_x = (ox + tx) / 2.0;
     let mid_z = (oz + tz) / 2.0;
+    if legacy {
+        this.vel[0] = tx * 0.2 + (mid_x - d0);
+        this.vel[2] = tz * 0.2 + (mid_z - d1);
+        other.vel[0] = ox * 0.2 + (mid_x + d0);
+        other.vel[2] = oz * 0.2 + (mid_z + d1);
+        return;
+    }
     // Vanilla writes this as two calls each, and the split is observable
     // through `set_delta`: the scale lands, the add is refused.
     //   this.setDeltaMovement(v.multiply(0.2, 1.0, 0.2));
@@ -804,6 +862,14 @@ fn set_delta(cart: &mut MinecartState, velocity: [f64; 3]) {
 /// `cart_triad` (11) and `cart_gap` (21).
 #[must_use]
 pub fn push_neighbours(carts: &mut [MinecartState], index: usize) -> usize {
+    push_neighbours_versioned(carts, index, false)
+}
+
+pub(crate) fn push_neighbours_versioned(
+    carts: &mut [MinecartState],
+    index: usize,
+    legacy: bool,
+) -> usize {
     if carts[index].removed {
         return 0;
     }
@@ -817,7 +883,7 @@ pub fn push_neighbours(carts: &mut [MinecartState], index: usize) -> usize {
         }
         pushed += 1;
         let (this, arg) = pair_mut(carts, other, index);
-        push(this, arg);
+        push(this, arg, legacy);
     }
     pushed
 }

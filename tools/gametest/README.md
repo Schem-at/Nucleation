@@ -98,3 +98,87 @@ Two defences:
    contraption is deliberately broken and the test confirmed to *fail*. A test that
    cannot fail is worthless. `torch_inverts` was validated this way: with the wire,
    pass; with the wire removed, "Didn't succeed or fail within 40 ticks".
+
+## Saved door captures
+
+`run_door_capture.py` uses a matching Java server for each reviewed save. Supply
+the official `server.jar` and `server_mappings` (named `server.txt`) under
+`$RUNTIME/<version>/`, e.g. `$RUNTIME/1.20.4/` for case `99`. Keep the archives,
+runtime and reference frames outside the checkout. Use JDK 21.
+
+```sh
+python3 tools/gametest/run_door_capture.py --case 99 \
+    --runtime "$RUNTIME" --jdk "$JAVA_HOME" --output /tmp/door-reference
+```
+
+The corpus defaults to `../door-corpus`. Set `DOOR_CORPUS` or pass `--corpus`
+to select the parent of `Regular/`. Omit `--case` for
+all five cases. Missing inputs print `SKIP`. Checksums and a fresh output path
+are required. The harness runs a playerless, muted, headless server in a
+temporary directory. It loads overworld chunks and entities at their saved
+coordinates and restores the game rules, difficulty and clock. It does not
+load the save's packs. The 24w33a case enables the save's experiments.
+
+`capture.properties` gives the inclusive bounds, aperture and input tick
+numbers. The game toggles the original lever or presses the button immediately
+before each numbered tick. `frames.jsonl` includes frame zero after loading and
+40 idle ticks. Compare `passable` for full block collision clearance and the
+stationary blocks in the aperture for closure. Adjacent moving pistons can
+obstruct an all-air aperture. A return to the same blocks alone says nothing
+about inventory consumption, entity positions or velocities. The 209 variants
+use egg dispensers and can spawn different numbers of chickens on successive
+runs. See `--help` for the row format and `aabbs.json` for per-state collision
+boxes, voxel coordinates and redstone conduction.
+
+After building the Python bindings with `bridge-full`, run the cross-check
+and the Rust aperture regression from the repository root.
+
+```sh
+python3 tools/gametest/verify_door.py /tmp/door-reference
+cargo test --locked --features bridge,mc-tick --lib record_four_by_four
+```
+
+The Python check verifies aperture clearance, every block descriptor, all 14 body identities and
+positions, and every cart velocity over both cycles. It compares finite
+coordinates with an absolute tolerance of 1e-10 and checks NaNs explicitly.
+The Rust test checks collision clearance, stationary closure and block reset
+after each cycle. The corpus tests skip when their external saves are absent.
+
+To measure simulation throughput with the installed Python binding, run
+`python3 tools/gametest/verify_door.py --benchmark /tmp/door-reference`.
+After verifying the 99 trace, the script restores a checkpoint taken after
+40 idle ticks. It measures lever input and batched `run` calls, excluding
+setup, restoration and frame inspection. Active time sums the close and
+open times for each run, excluding the 154 ticks spent waiting between them.
+Replay includes all 800 ticks. Each row uses the median of 101 measurements
+after five warmups. TPS is simulated ticks divided by elapsed seconds.
+
+`summary.json` reports the number of game ticks from each input to the first
+frame reaching the requested state and to the first frame holding that state
+through the end of the stroke. The first tick after the input counts as one.
+`returned_to_initial` compares each cycle end with frame zero, including the
+identity of entities when checking positions and velocities. Snapshots keep
+all loaded entities. Reset comparisons include those whose positions are in
+the measured area at each endpoint, so a cart leaving the area breaks a
+reset and an unrelated build elsewhere does not. For the two-cycle
+runs, `different_block_frames` counts mismatches at corresponding ticks.
+
+For the other saves use the numeric prefix in `--case` (for example `312`
+for 312b). Select `888-long` to press the 11×11 door's button a second time.
+These runs can take several minutes per world. By default the second input
+follows 5,000 closed-cycle ticks. The run ends after 2,000 consecutive clear
+ticks or the requested opening budget.
+
+```sh
+python3 tools/gametest/run_door_capture.py --case 608 --opening-budget 300000 \
+    --runtime "$RUNTIME" --jdk "$JAVA_HOME" --output /tmp/door-reference
+```
+
+Long runs query collision every tick. To keep traces small their
+`frames.jsonl` stores changes in panel coverage and clearance. Quartz and
+white stained glass count only in their finished positions. The center-glass
+doors require a quartz border. Complete snapshots are written
+to `frame<T>.json` at the endpoints, before the second input and on each
+transition to clear. For opening, a null `first_ticks` means no clearance in
+the observed window. A null `stable_ticks` means the door did not stay clear
+for 2,000 observed ticks. Use `--hold` and `--opening-budget` to vary the input schedule.

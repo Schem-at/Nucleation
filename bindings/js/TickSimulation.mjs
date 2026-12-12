@@ -387,6 +387,32 @@ export class TickSimulation {
     }
 
     /**
+     * Whether a block collision shape intersects the inclusive box between
+     * two local block positions. Both corners must be in the simulation.
+     * Includes piston motion and shapes extending from neighbouring cells.
+     * Uses the selected version's physics tables and excludes entities.
+     */
+    hasBlockCollision(x1, y1, z1, x2, y2, z2) {
+        const diplomatReceive = new diplomatRuntime.DiplomatReceiveBuf(wasm, 5, 1, true);
+
+
+        const result = wasm.TickSimulation_has_block_collision(diplomatReceive.buffer, this.ffiValue, x1, y1, z1, x2, y2, z2);
+
+        try {
+            if (!diplomatReceive.resultFlag) {
+                const cause = new NucleationError(diplomatRuntime.internalConstructor, diplomatRuntime.enumDiscriminant(wasm, diplomatReceive.buffer));
+                throw new globalThis.Error('NucleationError.' + cause.value, { cause });
+            }
+            return (new Uint8Array(wasm.memory.buffer, diplomatReceive.buffer, 1))[0] === 1;
+        }
+
+        finally {
+            diplomatRuntime.FUNCTION_PARAM_ALLOC.clean();
+            diplomatReceive.free();
+        }
+    }
+
+    /**
      * Batched block-state reads: `positions_json` is `[[x,y,z], ...]`,
      * the answer a JSON array of descriptors in the same order
      * (`"minecraft:air"` for empty).

@@ -53,6 +53,9 @@ TickSimulation_place_block_result TickSimulation_place_block(TickSimulation* sel
 
 void TickSimulation_get_block(const TickSimulation* self, int32_t x, int32_t y, int32_t z, DiplomatWrite* write);
 
+typedef struct TickSimulation_has_block_collision_result {union {bool ok; NucleationError err;}; bool is_ok;} TickSimulation_has_block_collision_result;
+TickSimulation_has_block_collision_result TickSimulation_has_block_collision(const TickSimulation* self, int32_t x1, int32_t y1, int32_t z1, int32_t x2, int32_t y2, int32_t z2);
+
 typedef struct TickSimulation_read_probes_result {union { NucleationError err;}; bool is_ok;} TickSimulation_read_probes_result;
 TickSimulation_read_probes_result TickSimulation_read_probes(const TickSimulation* self, DiplomatStringView positions_json, DiplomatWrite* write);
 

@@ -31,6 +31,7 @@ void add_TickSimulation_binding(nb::module_ mod) {
         .def_static("from_snbt", std::move(maybe_op_unwrap(&nucleation::TickSimulation::from_snbt)), "snbt"_a, "settle"_a, "origin_x"_a, "origin_y"_a, "origin_z"_a, "extra_states"_a)
         .def_static("gametest_snbt", &nucleation::TickSimulation::gametest_snbt, "schematic"_a)
         .def("get_block", &nucleation::TickSimulation::get_block, "x"_a, "y"_a, "z"_a)
+        .def("has_block_collision", &nucleation::TickSimulation::has_block_collision, "x1"_a, "y1"_a, "z1"_a, "x2"_a, "y2"_a, "z2"_a)
         .def("is_quiescent", &nucleation::TickSimulation::is_quiescent)
         .def("item_entities_json", &nucleation::TickSimulation::item_entities_json)
         .def_static("last_error_detail", &nucleation::TickSimulation::last_error_detail)

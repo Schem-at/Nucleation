@@ -109,3 +109,29 @@ flying machine, and BB. It separates construction/settling, idle and active
 ticks, complete solve time, search-style batches, and timeline-recording
 overhead. Each active fixture asserts that it really moved or computed the
 expected result before Criterion records timings.
+
+### Door throughput in Rust
+
+```bash
+cargo bench --locked --bench tick_doors
+```
+
+This standalone benchmark calls `mc_tick::Simulation` directly. It reports
+the median and 5th and 95th percentiles of run times in microseconds,
+plus nanoseconds per tick and TPS computed from the median. The default
+is 301 samples after 15 warmups. Set `DOOR_SAMPLES` to a positive odd
+number to change the sample count.
+
+The primary rows time only `Simulation::run`. Rows marked `+ input` also
+include synchronous work in `use_block`. Recording is disabled. Loading,
+settling, checkpoint restoration and correctness checks are outside the
+timers. The 3×3 and 6×6 samples run through the last recorded block change
+in their 200- and 40-tick observation windows, respectively. Those windows
+measure activity and carry no claim about doorway clearance.
+
+The 99 uses an external save under `$DOOR_CORPUS/Regular` (default corpus
+`../door-corpus`) and skips when absent. A verification
+pass checks the stationary panel, aperture collision and block reset for
+two cycles. Active time pairs 46 closing ticks and 101 opening ticks,
+excluding the intervening 154 ticks. Replay includes all four inputs and
+all 800 ticks, including idle time. Use the active row for engine comparisons.

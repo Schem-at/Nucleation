@@ -139,6 +139,14 @@ export class TickSimulation {
     getBlock(x: number, y: number, z: number): string;
 
     /**
+     * Whether a block collision shape intersects the inclusive box between
+     * two local block positions. Both corners must be in the simulation.
+     * Includes piston motion and shapes extending from neighbouring cells.
+     * Uses the selected version's physics tables and excludes entities.
+     */
+    hasBlockCollision(x1: number, y1: number, z1: number, x2: number, y2: number, z2: number): boolean;
+
+    /**
      * Batched block-state reads: `positions_json` is `[[x,y,z], ...]`,
      * the answer a JSON array of descriptors in the same order
      * (`"minecraft:air"` for empty).
