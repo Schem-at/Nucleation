@@ -10,6 +10,8 @@
 
 #[path = "eggs.rs"]
 mod eggs;
+#[path = "loaded_tickers.rs"]
+mod loaded_tickers;
 use crate::behaviour::{BehaviourTable, BlockChange, PendingMove, TickCtx};
 use crate::phase::{Phase, PHASE_ORDER};
 

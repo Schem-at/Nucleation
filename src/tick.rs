@@ -309,7 +309,9 @@ pub(crate) fn wire_simulation(
             sim.add_block_entity_ticker(*pos);
         }
     }
-    if settle != TickSettleMode::InWorld {
+    if settle == TickSettleMode::InWorld {
+        sim.order_loaded_tickers(structure, hash_origin);
+    } else {
         let order = structure.placement_order(
             mc_tick::vanilla::is_collision_full_cube,
             mc_tick::vanilla::has_dynamic_shape,

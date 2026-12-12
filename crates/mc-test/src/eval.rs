@@ -384,7 +384,9 @@ pub fn try_build_sim(
         mc_tick::vanilla::is_collision_full_cube,
         mc_tick::vanilla::has_dynamic_shape,
     );
-    if settle != SettleMode::InWorld {
+    if settle == SettleMode::InWorld {
+        sim.order_loaded_tickers(structure, hash_origin);
+    } else {
         sim.place_on_place(&order);
     }
     if settle == SettleMode::Placement {
