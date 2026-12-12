@@ -6,6 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from run_door_capture import LONG_CASES, snapshot, summarize_long
+from verify_egg_doors import compare
 
 
 class ApertureTrace(unittest.TestCase):
@@ -59,6 +60,31 @@ class ApertureTrace(unittest.TestCase):
     def test_truncated_capture_is_an_error(self):
         with self.assertRaisesRegex(ValueError, 'stopped before sustained'):
             self.measure([(10, True), (2008, True)], 3000)
+
+
+class SeededComparison(unittest.TestCase):
+    def test_cart_identity_and_nonfinite_velocity(self):
+        kind = 'minecraft:chest_minecart'
+        ids = {}
+        actual = [0, True, [], [[7, kind, [1, 2, 3], [0, 'NaN', 0]]], {'7': [[1, 'egg', 2]]}]
+        row = dict(tick=0, passable=True, blocks=[], entities=[['a', kind, 1, 2, 3, 0, float('nan'), 0]],
+                   inventories={'a': [[1, 'minecraft:egg', 2]]})
+        self.assertEqual(compare(0, actual, row, ids, set(), set()), 0)
+        self.assertEqual(ids, {7: 'a'})
+        actual[3][0][3][1] = 0
+        with self.assertRaisesRegex(AssertionError, 'velocity'):
+            compare(0, actual, row, ids, set(), set())
+
+    def test_only_logged_lays_can_shift_horizontally(self):
+        kind = 'minecraft:item'
+        actual = [5, True, [], [[3, kind, [0.0049, 0, 0], [0, 0, 0]]], {}]
+        row = dict(tick=5, passable=True, blocks=[], entities=[['b', kind, 0, 0, 0, 0, 0, 0]], inventories={})
+        with self.assertRaisesRegex(AssertionError, 'unmatched'):
+            compare(5, actual, row, {}, set(), set())
+        self.assertEqual(compare(5, actual, row, {}, set(), {5}), 0.0049)
+        actual[3][0][2][1] = 0.001
+        with self.assertRaisesRegex(AssertionError, 'position'):
+            compare(5, actual, row, {}, set(), {5})
 
 
 if __name__ == '__main__':

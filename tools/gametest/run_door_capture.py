@@ -319,16 +319,33 @@ def run_case(name, args):
         with zipfile.ZipFile(jar) as bundle:
             jars = [bundle.extract(p, work) for p in bundle.namelist()
                     if p.startswith(('META-INF/versions/', 'META-INF/libraries/')) and p.endswith('.jar')]
-        for command in [
-            [jdk / 'javac', '-J-Djava.awt.headless=true', '-d', work,
-             SOURCE / 'TraceCapture12111.java', SOURCE / 'DoorCapture.java'],
-            [jdk / 'java', '-Djava.awt.headless=true', '-XX:ActiveProcessorCount=4', '-Xmx2G',
-             '-cp', os.pathsep.join([str(work), *jars]), 'org.nucleation.oracle.DoorCapture', mappings],
-        ]:
+        compile_cmd = [jdk / 'javac', '-J-Djava.awt.headless=true', '-d', work,
+                       SOURCE / 'TraceCapture12111.java', SOURCE / 'DoorCapture.java']
+        run_cmd = [jdk / 'java', '-Djava.awt.headless=true', '-XX:ActiveProcessorCount=4', '-Xmx2G']
+        commands = [compile_cmd]
+        if args.egg_seed is not None:
+            export = '--add-exports=java.base/jdk.internal.org.objectweb.asm=ALL-UNNAMED'
+            compile_cmd.extend([export, SOURCE / 'DoorRandom.java'])
+            (work / 'agent.mf').write_text('Premain-Class: org.nucleation.oracle.DoorRandom\n')
+            commands.append([jdk / 'jar', '-J-Djava.awt.headless=true', 'cfm', 'random.jar',
+                             'agent.mf', 'org/nucleation/oracle'])
+            run_cmd.extend([export, f'-Ddoor.seed={args.egg_seed}', f'-javaagent:random.jar={mappings}'])
+        run_cmd.extend(['-cp', os.pathsep.join([str(work), *jars]), 'org.nucleation.oracle.DoorCapture', mappings])
+        commands.append(run_cmd)
+        for command in commands:
             try:
                 subprocess.run(command, cwd=work, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=1800 if name in LONG_CASES else 300)
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
                 raise RuntimeError(f'{name} failed. See {out / "capture.log"}') from None
+        if args.egg_seed is not None:
+            draws = work / 'draws.tsv'
+            sites = {row[1]: int(row[2]) for line in draws.read_text().splitlines()
+                     if (row := line.split('\t'))[0] == 'sites'}
+            if sites != dict(slot=1, trajectory=3, item=2, timer=1, hatch=2, ejection=1):
+                raise ValueError(f'Unexpected mechanical RNG sites: {sites}')
+            draws.rename(out / draws.name)
+            with (work / 'capture.properties').open('a') as config:
+                print(f'egg_seed={args.egg_seed}', file=config)
         analyze = summarize_long if name in LONG_CASES else summarize
         summary = analyze(case, work / 'frames.jsonl')
         for snapshot in work.glob('frame*.json'):
@@ -349,7 +366,12 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--hold', type=int, default=5000, help='Ticks before second input in long cases')
     parser.add_argument('--opening-budget', type=int, default=200000, help='Opening timeout in long cases')
+    parser.add_argument('--egg-seed', type=int, help='Seed mechanical RNG calls for the selected 209 builds (JDK 21)')
     args = parser.parse_args()
+    if args.egg_seed is not None and (not args.case or not all(case.startswith('209-') for case in args.case)):
+        parser.error('--egg-seed requires explicit 209 cases only')
+    if args.egg_seed is not None and not -(1 << 63) <= args.egg_seed < (1 << 63):
+        parser.error('--egg-seed must fit a signed 64-bit integer')
     if min(args.hold, args.opening_budget) < 1:
         parser.error('Tick budgets must be positive')
     output = args.output.resolve()

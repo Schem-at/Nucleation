@@ -3,6 +3,7 @@
 
 Run python3 tools/gametest/verify_door.py /tmp/door-reference after
 run_door_capture.py. No world, trace or Minecraft runtime is stored here.
+Use verify_egg_doors.py for the three seeded 209 captures.
 Unverified worlds with known unsupported mechanics must still refuse.
 """
 import argparse
@@ -158,9 +159,6 @@ def main():
     args = parser.parse_args()
     verify(args.corpus, args.output, measure=args.benchmark)
     refusals = {
-        '209-1.20.2': 'EggLayTime',
-        '209-1.20.1': 'EggLayTime',
-        '209-24w33a': 'minecart_improvements',
         '888': 'free-standing',
         '308': 'nested Passengers',
         '360': 'free-standing',

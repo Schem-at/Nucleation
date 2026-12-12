@@ -163,6 +163,47 @@ the measured area at each endpoint, so a cart leaving the area breaks a
 reset and an unrelated build elsewhere does not. For the two-cycle
 runs, `different_block_frames` counts mismatches at corresponding ticks.
 
+### Two-cycle 209 replay
+
+Run from the repository root with JDK 21, Python and Cargo. Use an empty
+external output directory. The three full traces require about 600 MB.
+
+```sh
+python3 tools/gametest/run_door_capture.py --egg-seed 0 \
+    --case 209-1.20.1 --case 209-1.20.2 --case 209-24w33a \
+    --runtime "$RUNTIME" --jdk "$JAVA_HOME" --output /tmp/door-eggs
+python3 tools/gametest/verify_egg_doors.py /tmp/door-eggs
+```
+
+The default capture leaves the server's random sources untouched. The
+optional `--egg-seed` uses a test-only Java agent with JDK 21's internal ASM
+package. It redirects the random draws for dispenser/dropper slots, projectile
+spread, hatching, item launch and chicken timer resets to one seeded
+`java.util.Random`. Escape impulses of trapped item entities use a separate
+stream initialized with the same seed. The server still performs the original
+selection, physics and redstone updates. The jars are never rewritten.
+`draws.tsv` records the seed, number of transformed sites and each intercepted
+draw by input tick, site, bound or spread, and result. This is a controlled
+replay. Unseeded traces may have different hatch counts and item trajectories.
+
+The 24w33a harness freezes game ticks while waiting for both chunks to load,
+then unfreezes the world for the usual 40 idle ticks. Both experimental flags
+are checked on the server. The simulator supports off-rail experimental
+minecarts and isolated dust on DataVersion 4058. Other versions with these
+flags, experimental rail layouts and connected experimental dust refuse.
+
+The verifier streams the save to the Rust `door_trace` example through stdin.
+It checks every block, aperture collision, occupied block and minecart
+inventory slot, comparator output, entity identity and position, plus cart
+and dropped-item velocities. Body velocities for riders and chicks are
+outside this comparison. The absolute tolerance is 1e-10, with explicit
+NaN matching. Seated chicken AI can shift a newly laid egg horizontally by
+up to 0.0049 blocks before reseating. Only eggs created on a logged lay tick
+have this allowance. Height, velocity, lifetime and pickup still have their
+original checks. The verifier prints the maximum observed shift and affected
+frame count. Each cycle closes at tick 47, clears briefly after 3,737 opening
+ticks and stays clear from opening tick 3,745.
+
 For the other saves use the numeric prefix in `--case` (for example `312`
 for 312b). Select `888-long` to press the 11×11 door's button a second time.
 These runs can take several minutes per world. By default the second input

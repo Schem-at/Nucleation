@@ -18,7 +18,7 @@ import static org.nucleation.oracle.TraceCapture12111.json;
 /**
  * Playerless capture of saved overworld chunks, at the original world positions.
  * Run via run_door_capture.py, which verifies inputs and isolates each server.
- * All calls use the unmodified server and the corresponding official mappings.
+ * By default the server is unmodified. --egg-seed redirects mechanical RNG calls.
  */
 public final class DoorCapture {
     static final String MC = "net.minecraft.server.MinecraftServer";
@@ -52,6 +52,7 @@ public final class DoorCapture {
         }
     }
 
+    static int inputTick;
     static TraceCapture12111.Names names;
     static Object server, world, aperture;
     static Method getBlockState;
@@ -151,7 +152,7 @@ public final class DoorCapture {
         names.call(server, MC, "waitUntilNextTick", "");
     }
 
-    static void load(Bounds area, boolean distant) throws Throwable {
+    static void load(Bounds area, boolean distant, boolean synchronous) throws Throwable {
         List<Long> chunks = new ArrayList<>();
         for (int x = area.x >> 4; x <= area.maxX >> 4; x++) {
             for (int z = area.z >> 4; z <= area.maxZ >> 4; z++) {
@@ -174,6 +175,11 @@ public final class DoorCapture {
             }
         }
         Object source = distant ? names.call(world, SERVER_LEVEL, "getChunkSource", "") : null;
+        // In 24w33a the two chunks become ready asynchronously. Hold
+        // gameplay during loading so neither chicken nor cart gets a head start.
+        Object rate = synchronous ? names.call(server, MC, "tickRateManager", "") : null;
+        String manager = "net.minecraft.server.ServerTickRateManager";
+        if (synchronous) names.call(rate, manager, "setFrozen", "boolean", true);
         for (int n = 0; n < (distant ? 1600 : 600); n++) {
             if (distant) {
                 for (int j = 0; j < 10000 && (boolean) names.call(server, MC, "pollTask", ""); j++) {}
@@ -185,7 +191,8 @@ public final class DoorCapture {
                 ready &= (boolean) names.call(world, SERVER_LEVEL, "isPositionTickingWithEntitiesLoaded", "long", chunk);
             }
             if (ready) {
-                System.out.println("Chunks ready after " + n + " ticks");
+                if (synchronous) names.call(rate, manager, "setFrozen", "boolean", false);
+                System.out.println("Chunks ready after " + n + (synchronous ? " frozen ticks" : " ticks"));
                 return;
             }
             // Chunk I/O is asynchronous. This server loop is uncapped and
@@ -369,7 +376,8 @@ public final class DoorCapture {
         names = new TraceCapture12111.Names(mappings);
         start(lever, Boolean.parseBoolean(config.getProperty("experimental")));
         try (PrintWriter out = new PrintWriter("frames.jsonl")) {
-            load(bounds(config, "area"), expected < 0);
+            boolean synchronous = Boolean.parseBoolean(config.getProperty("experimental"));
+            load(bounds(config, "area"), expected < 0 || synchronous, synchronous);
             Bounds opening = bounds(config, "aperture");
             aperture = opening.aabb();
             for (int i = 0; i < 40; i++) tick();
@@ -378,6 +386,7 @@ public final class DoorCapture {
             } else {
                 out.println(frame(0, expected));
                 for (int i = 1; i <= ticks; i++) {
+                    inputTick = i;
                     if (actions.contains(i)) use(lever);
                     tick();
                     out.println(frame(i, expected));
