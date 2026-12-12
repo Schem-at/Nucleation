@@ -442,7 +442,7 @@ impl SchematicBuilder {
                                 // Skip air blocks to avoid overwriting blocks from adjacent schematics
                                 for (pos, block_state) in sub_schematic.iter_blocks() {
                                     // Skip air blocks
-                                    if block_state.name.contains("air") {
+                                    if crate::universal_schematic::is_air(block_state.get_name()) {
                                         continue;
                                     }
                                     schematic.set_block(
@@ -1094,6 +1094,24 @@ cc
         // Both should have blocks at same positions
         assert!(schematic1.get_block(0, 0, 0).is_some());
         assert!(schematic2.get_block(0, 0, 0).is_some());
+    }
+
+    #[test]
+    fn schematic_palette_keeps_stairs() {
+        let stairs = SchematicBuilder::new()
+            .map('s', "minecraft:oak_stairs")
+            .layers(&[&["s"]])
+            .build()
+            .unwrap();
+        let result = SchematicBuilder::new()
+            .map_schematic('S', stairs)
+            .layers(&[&["S"]])
+            .build()
+            .unwrap();
+        assert_eq!(
+            result.get_block(0, 0, 0).unwrap().get_name(),
+            "minecraft:oak_stairs"
+        );
     }
 
     #[test]

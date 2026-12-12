@@ -27,10 +27,7 @@ impl CoverageCheckedTiles<'_> {
                 continue;
             }
             let name = state.get_name();
-            if matches!(
-                name,
-                "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-            ) || (y >= self.profile.substrate_y_band.0
+            if crate::universal_schematic::is_air(name) || (y >= self.profile.substrate_y_band.0
                 && y <= self.profile.substrate_y_band.1
                 && self.profile.substrate_palette.contains(name))
             {

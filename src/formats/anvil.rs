@@ -897,10 +897,7 @@ fn compute_heightmaps(chunk: &ChunkData) -> NbtCompound {
                         continue;
                     }
                     let name = &section.palette[palette_idx].name;
-                    if !matches!(
-                        name.as_str(),
-                        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-                    ) {
+                    if !crate::universal_schematic::is_air(name.as_str()) {
                         let world_y = section_base_y + ly;
                         let hm_value = world_y - world_min_y + 1;
                         motion_blocking[col_idx] = hm_value;

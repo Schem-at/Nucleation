@@ -24,8 +24,6 @@ pub type Pos = (i32, i32, i32);
 pub type Vec3 = [i32; 3];
 type Grid = HashMap<Pos, BlockState>;
 
-const AIR: [&str; 3] = ["minecraft:air", "minecraft:cave_air", "minecraft:void_air"];
-
 /// One detected repeating structure.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Structure {
@@ -67,7 +65,7 @@ impl std::error::Error for AutostackError {}
 fn build_grid(s: &UniversalSchematic) -> Grid {
     let mut g = Grid::new();
     for (p, bs) in s.iter_blocks() {
-        if AIR.contains(&bs.get_name()) {
+        if crate::universal_schematic::is_air(bs.get_name()) {
             continue;
         }
         g.insert((p.x, p.y, p.z), bs.clone());

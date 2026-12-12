@@ -541,10 +541,7 @@ impl Field {
         let mut max = [i32::MIN; 3];
         let mut solid_pts: Vec<[i32; 3]> = Vec::new();
         for (pos, state) in schematic.iter_blocks() {
-            if state.name == "minecraft:air"
-                || state.name == "minecraft:cave_air"
-                || state.name == "minecraft:void_air"
-            {
+            if crate::universal_schematic::is_air(state.get_name()) {
                 continue;
             }
             let p = [pos.x, pos.y, pos.z];

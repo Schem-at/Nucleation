@@ -178,10 +178,7 @@ pub(crate) fn token_has_nbt(tok: &Token) -> bool {
 }
 
 pub(crate) fn is_air(name: &str) -> bool {
-    matches!(
-        name,
-        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-    )
+    crate::universal_schematic::is_air(name)
 }
 
 /// How a blockstate is reduced to a token before canonicalization.
