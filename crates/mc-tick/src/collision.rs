@@ -156,6 +156,7 @@ impl Shape {
         let mut grid: [&[i8]; 3] = [&[]; 3];
         let facing = d.facing().unwrap_or(Dir::North);
         let axis = facing.axis() as usize;
+        let physics = d.physics();
         match d.name.as_str() {
             "minecraft:repeater" | "minecraft:comparator" => s.add([0, 0, 0, 16, 2, 16]),
             "minecraft:soul_sand" => {
@@ -190,7 +191,7 @@ impl Shape {
                 s.rim(2);
                 grid = [eighths; 3];
             }
-            n if n.ends_with("_slab") => match d.get("type") {
+            _ if physics.is_some_and(|p| p.has_tag("minecraft:slabs")) => match d.get("type") {
                 Some("bottom") => s.add([0, 0, 0, 16, 8, 16]),
                 Some("top") => s.add([0, 8, 0, 16, 16, 16]),
                 _ => return s,
@@ -233,7 +234,7 @@ impl Shape {
                     &[2, 3, 4, 6, 8, 10, 12, 13, 14],
                 ];
             }
-            n if n.ends_with("_trapdoor") => {
+            _ if physics.is_some_and(|p| p.has_tag("minecraft:trapdoors")) => {
                 s.add(if d.flag("open") {
                     match facing {
                         Dir::West => [13, 0, 0, 16, 16, 16],
@@ -247,8 +248,14 @@ impl Shape {
                     [0, 0, 0, 16, 3, 16]
                 });
             }
-            n if n.ends_with("_fence") || n.ends_with("_pane") || n == "minecraft:iron_bars" => {
-                let (l, h, y) = if n.ends_with("_fence") {
+            _ if physics.is_some_and(|p| {
+                matches!(
+                    p.kind(),
+                    "minecraft:fence" | "minecraft:iron_bars" | "minecraft:stained_glass_pane"
+                        | "minecraft:weathering_copper_bar"
+                )
+            }) => {
+                let (l, h, y) = if physics.is_some_and(|p| p.kind() == "minecraft:fence") {
                     (6, 10, 24)
                 } else {
                     (7, 9, 16)

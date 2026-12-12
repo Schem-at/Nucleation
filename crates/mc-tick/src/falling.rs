@@ -36,7 +36,10 @@ impl BlockBehaviour for ConcretePowder {
         let wet = UPDATE_ORDER.iter().any(|&dir| {
             ctx.states
                 .descriptor(ctx.get(pos.offset(dir)))
-                .is_some_and(|s| s.starts_with("minecraft:water") || s.contains("waterlogged=true"))
+                .is_some_and(|s| {
+                    matches!(crate::state::block_name(s), "minecraft:water" | "minecraft:bubble_column")
+                        || crate::state::prop(s, "waterlogged") == Some("true")
+                })
         });
         if wet {
             ctx.item_entities

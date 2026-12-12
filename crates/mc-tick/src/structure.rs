@@ -1920,7 +1920,7 @@ impl<'a> Parser<'a> {
 
         let mut creaking_hearts = Vec::new();
         if !self.creaking_riders.is_empty() || !heart_uuids.is_empty()
-            || palette.iter().any(|s| s.starts_with("minecraft:creaking_heart"))
+            || palette.iter().any(|s| crate::state::block_name(s) == "minecraft:creaking_heart")
         {
             let refuse = |reason| StructureError::UnsupportedEntityState {
                 entity_type: "minecraft:creaking_heart".into(),
@@ -1944,7 +1944,7 @@ impl<'a> Parser<'a> {
                 // Level.isMoonVisible in 1.21.6 checks these inclusive bounds.
                 // A linked heart remains awake even without logs on either side.
                 if !matches!(data_version, Some(4433..=4440))
-                    || !state.contains("creaking_heart_state=awake")
+                    || crate::state::prop(state, "creaking_heart_state") != Some("awake")
                     || !fixed_day_time.is_some_and(|t| (12600..=23400).contains(&(t % 24000)))
                 {
                     return Err(refuse("requires an awake heart at fixed Overworld night in 1.21.6-pre4 through 1.21.8"));

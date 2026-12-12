@@ -1391,7 +1391,7 @@ pub(crate) fn rail_pops_off<P: PowerSource>(
         || ctx
             .states
             .descriptor(ctx.world.get(below))
-            .is_some_and(|descriptor| descriptor.starts_with("minecraft:hopper"));
+            .is_some_and(|descriptor| crate::state::block_name(descriptor) == "minecraft:hopper");
     if supported {
         return false;
     }
