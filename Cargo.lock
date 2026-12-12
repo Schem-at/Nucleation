@@ -795,6 +795,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "blockpedia-core"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "serde_json",
+]
+
+[[package]]
 name = "bollard"
 version = "0.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3136,6 +3144,7 @@ name = "mc-tick"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "blockpedia-core",
  "cpu-time",
  "criterion",
  "mc-test",
@@ -3504,6 +3513,7 @@ dependencies = [
 name = "nucleation-hdl"
 version = "0.1.0"
 dependencies = [
+ "blockpedia-core",
  "mc-tick",
 ]
 
@@ -3511,6 +3521,7 @@ dependencies = [
 name = "nucleation-routing"
 version = "0.1.0"
 dependencies = [
+ "blockpedia-core",
  "mc-tick",
  "pnr-core",
 ]

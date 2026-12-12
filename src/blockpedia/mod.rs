@@ -1,6 +1,6 @@
 //! Vendored blockpedia (formerly the standalone `blockpedia` crate, v0.2.0).
 //!
-//! Minecraft block data (Java 26.2 + Bedrock via Geyser mappings) with
+//! Minecraft block data (Java 26.3 + Bedrock via Geyser mappings) with
 //! texture-derived colors, palette/gradient generation, and block-state
 //! transforms. The block tables are generated at build time by `build.rs`
 //! from the gzipped JSON snapshots in `data/blockpedia/`; refresh them with
@@ -11,6 +11,13 @@
 //! the network/build-data code paths (now `tools/mc-data/`).
 
 use std::collections::HashMap;
+
+/// Shared per-state Java block behaviour, generated from the same snapshot
+/// for the independent tick engine, router and HDL compiler.
+#[cfg(feature = "mc-tick")]
+pub use mc_tick::blockpedia::physics;
+#[cfg(not(feature = "mc-tick"))]
+pub mod physics;
 
 // Core data structures
 #[derive(Debug, Clone)]
@@ -24,9 +31,9 @@ pub struct BlockFacts {
     /// emitters count their default state: a lit campfire is 15, an unlit
     /// candle or redstone lamp is 0.
     pub emit_light: u8,
-    /// Official block kind from the vanilla report's `definition.type`
+    /// Block kind from vanilla definitions or an unambiguous Java class
     /// (e.g. `minecraft:stair`, `minecraft:slab`, `minecraft:door`;
-    /// plain full blocks are `minecraft:block`).
+    /// plain full blocks are `minecraft:block`). Unresolved types use `nucleation:unknown`.
     pub kind: &'static str,
     /// The block this one is a shape variant of, from the vanilla report's
     /// `definition.base_state` (stairs) or model-texture linkage
@@ -38,9 +45,7 @@ pub struct BlockFacts {
     /// Whether the default-state model resolves to a full opaque-geometry
     /// cube (cube-family template or full 16x16x16 element).
     pub full_cube: bool,
-    /// Whether the block carries a block entity ("tile entity"), from the
-    /// vanilla `block_entity_type` registry joined to the report's
-    /// definition kinds (replaces the old name-substring guess).
+    /// Whether the default Java state has a block entity ("tile entity").
     pub has_block_entity: bool,
     pub extras: Extras,
 }
@@ -99,6 +104,41 @@ pub struct BlockState {
 }
 
 impl BlockFacts {
+    /// Physical properties of this block's default state.
+    pub fn physics(&self) -> physics::Physics {
+        physics::lookup(self.id, |_| None).expect("all Blockpedia IDs have a physics profile")
+    }
+
+    /// Whether the default state conducts redstone.
+    pub fn redstone_conductor(&self) -> bool {
+        self.physics().redstone_conductor()
+    }
+
+    /// Whether default collision fills a unit cube.
+    pub fn collision_full_cube(&self) -> bool {
+        self.physics().collision_full_cube()
+    }
+
+    /// Whether the default state can occlude adjacent faces.
+    pub fn can_occlude(&self) -> bool {
+        self.physics().can_occlude()
+    }
+
+    /// Whether the default state fails survival in empty surroundings.
+    pub fn requires_support(&self) -> bool {
+        self.physics().requires_support()
+    }
+
+    /// Whether the block can fall as a Java falling block.
+    pub fn has_gravity(&self) -> bool {
+        self.physics().has_gravity()
+    }
+
+    /// Whether the block or item is marked for game masters.
+    pub fn operator_only(&self) -> bool {
+        self.physics().operator_only()
+    }
+
     /// Full glass geometry, classified by the vanilla block definition rather
     /// than light propagation. Leaves and grates are also `transparent`, but
     /// are not substitutes for a transmissive surface.
@@ -114,8 +154,8 @@ impl BlockFacts {
         self.id
     }
 
-    /// Official block kind (`minecraft:stair`, `minecraft:slab`,
-    /// `minecraft:block`, ...) from the vanilla report.
+    /// Block kind (`minecraft:stair`, `minecraft:slab`,
+    /// `minecraft:block`, ...) from the semantics snapshot.
     pub fn kind(&self) -> &'static str {
         self.kind
     }
@@ -145,8 +185,7 @@ impl BlockFacts {
         self.full_cube
     }
 
-    /// True if the block carries a block entity ("tile entity") — official
-    /// `block_entity_type` registry data, not a name-substring guess.
+    /// True if the default Java state has a block entity ("tile entity").
     pub fn has_block_entity(&self) -> bool {
         self.has_block_entity
     }

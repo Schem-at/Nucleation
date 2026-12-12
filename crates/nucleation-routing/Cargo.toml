@@ -12,6 +12,7 @@ license = "MIT"
 # Deterministic and wasm32-unknown-unknown clean: no fs, no threads, no
 # unseeded randomness.
 [dependencies]
+blockpedia-core = { path = "../blockpedia-core" }
 pnr-core = { path = "../pnr-core" }
 mc-tick = { path = "../mc-tick", version = "0.1.0", optional = true }
 

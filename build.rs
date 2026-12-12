@@ -17,6 +17,9 @@
 //! network/build-data/texture-extraction paths (the committed color cache is
 //! the product of the full texture pipeline and is always preferred).
 
+#[path = "src/blockpedia/compile_physics.rs"]
+mod compile_physics;
+
 use anyhow::{Context, Result};
 use flate2::write::DeflateEncoder;
 use flate2::Compression;
@@ -315,7 +318,7 @@ type CachedColor = (u8, u8, u8, f32, f32, f32);
 /// inheriting from base materials (stairs/slabs/walls/fences/doors/...).
 fn load_colors(
     data_dir: &Path,
-    available_block_ids: &[String],
+    blocks: &[UnifiedBlockData],
 ) -> Result<HashMap<String, CachedColor>> {
     let cache_path = data_dir.join("color_cache.json.gz");
     let cache_data = read_gz(&cache_path)?;
@@ -326,12 +329,13 @@ fn load_colors(
     // the base material's color.
     let existing = colors.clone();
     let mut inherited = 0usize;
-    for block_id in available_block_ids {
+    for block in blocks {
+        let block_id = &block.id;
         if existing.contains_key(block_id) {
             continue;
         }
-        if let Some(base) = base_material_for_block(block_id) {
-            if let Some(color) = existing.get(&base) {
+        if let Some(base) = &block.base_block {
+            if let Some(color) = existing.get(base) {
                 colors.insert(block_id.clone(), *color);
                 inherited += 1;
             }
@@ -343,100 +347,6 @@ fn load_colors(
         inherited
     );
     Ok(colors)
-}
-
-/// Base material lookup for color inheritance (verbatim from blockpedia).
-fn base_material_for_block(block_id: &str) -> Option<String> {
-    let block_name = block_id.strip_prefix("minecraft:").unwrap_or(block_id);
-
-    if block_name.ends_with("_stairs") {
-        let base = block_name.replace("_stairs", "");
-        return Some(format!("minecraft:{base}"));
-    }
-
-    if block_name.ends_with("_slab") {
-        let base = block_name.replace("_slab", "");
-        return Some(match base.as_str() {
-            "petrified_oak" => "minecraft:oak_planks".to_string(),
-            "smooth_stone" => "minecraft:stone".to_string(),
-            "cut_copper" | "waxed_cut_copper" => "minecraft:copper_block".to_string(),
-            "exposed_cut_copper" | "waxed_exposed_cut_copper" => {
-                "minecraft:exposed_copper".to_string()
-            }
-            "weathered_cut_copper" | "waxed_weathered_cut_copper" => {
-                "minecraft:weathered_copper".to_string()
-            }
-            "oxidized_cut_copper" | "waxed_oxidized_cut_copper" => {
-                "minecraft:oxidized_copper".to_string()
-            }
-            "cut_red_sandstone" => "minecraft:red_sandstone".to_string(),
-            "cut_sandstone" => "minecraft:sandstone".to_string(),
-            "prismarine_brick" => "minecraft:prismarine_bricks".to_string(),
-            "nether_brick" => "minecraft:nether_bricks".to_string(),
-            "red_nether_brick" => "minecraft:red_nether_bricks".to_string(),
-            "polished_blackstone_brick" => "minecraft:polished_blackstone_bricks".to_string(),
-            "end_stone_brick" => "minecraft:end_stone_bricks".to_string(),
-            "stone_brick" => "minecraft:stone_bricks".to_string(),
-            "mossy_stone_brick" => "minecraft:mossy_stone_bricks".to_string(),
-            "deepslate_brick" => "minecraft:deepslate_bricks".to_string(),
-            "deepslate_tile" => "minecraft:deepslate_tiles".to_string(),
-            "tuff_brick" => "minecraft:tuff_bricks".to_string(),
-            "bamboo_mosaic" => "minecraft:bamboo_planks".to_string(),
-            _ => format!("minecraft:{base}"),
-        });
-    }
-
-    if block_name.ends_with("_wall") {
-        let base = block_name.replace("_wall", "");
-        return Some(match base.as_str() {
-            "stone_brick" => "minecraft:stone_bricks".to_string(),
-            "mossy_stone_brick" => "minecraft:mossy_stone_bricks".to_string(),
-            "deepslate_brick" => "minecraft:deepslate_bricks".to_string(),
-            "deepslate_tile" => "minecraft:deepslate_tiles".to_string(),
-            "brick" => "minecraft:bricks".to_string(),
-            "mud_brick" => "minecraft:mud_bricks".to_string(),
-            "nether_brick" => "minecraft:nether_bricks".to_string(),
-            "red_nether_brick" => "minecraft:red_nether_bricks".to_string(),
-            "polished_blackstone_brick" => "minecraft:polished_blackstone_bricks".to_string(),
-            "end_stone_brick" => "minecraft:end_stone_bricks".to_string(),
-            "tuff_brick" => "minecraft:tuff_bricks".to_string(),
-            _ => format!("minecraft:{base}"),
-        });
-    }
-
-    if block_name.ends_with("_fence") && !block_name.ends_with("_fence_gate") {
-        let base = block_name.replace("_fence", "");
-        return Some(match base.as_str() {
-            "nether_brick" => "minecraft:nether_bricks".to_string(),
-            _ => format!("minecraft:{base}_planks"),
-        });
-    }
-
-    if block_name.ends_with("_fence_gate") {
-        let base = block_name.replace("_fence_gate", "");
-        return Some(format!("minecraft:{base}_planks"));
-    }
-
-    if block_name.ends_with("_door") || block_name.ends_with("_trapdoor") {
-        let suffix = if block_name.ends_with("_trapdoor") {
-            "_trapdoor"
-        } else {
-            "_door"
-        };
-        let base = block_name.replace(suffix, "");
-        return Some(match base.as_str() {
-            "iron" => "minecraft:iron_block".to_string(),
-            "copper" | "waxed_copper" => "minecraft:copper_block".to_string(),
-            "exposed_copper" | "waxed_exposed_copper" => "minecraft:exposed_copper".to_string(),
-            "weathered_copper" | "waxed_weathered_copper" => {
-                "minecraft:weathered_copper".to_string()
-            }
-            "oxidized_copper" | "waxed_oxidized_copper" => "minecraft:oxidized_copper".to_string(),
-            _ => format!("minecraft:{base}_planks"),
-        });
-    }
-
-    None
 }
 
 fn write_deflate_blob(path: &Path, raw: &[u8]) -> Result<usize> {
@@ -1234,8 +1144,11 @@ fn main() -> Result<()> {
     let bedrock_blocks = parse_bedrock_states(&bedrock_json)?;
     merge_bedrock_data(&mut java_blocks, bedrock_blocks);
 
-    let available_block_ids: Vec<String> = java_blocks.iter().map(|b| b.id.clone()).collect();
-    let colors = load_colors(&data_dir, &available_block_ids)?;
+    let colors = load_colors(&data_dir, &java_blocks)?;
+    println!("cargo:rerun-if-changed=src/blockpedia/compile_physics.rs");
+    if env::var_os("CARGO_FEATURE_MC_TICK").is_none() {
+        compile_physics::generate(&data_dir);
+    }
 
     generate_block_table(&out_dir, &java_blocks, &colors)?;
     generate_bedrock_mappings(&out_dir, &data_dir)?;
