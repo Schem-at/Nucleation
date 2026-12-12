@@ -10,6 +10,7 @@
 //! as the zero-config fallback in `nucleation mesh` / `nucleation render`.
 
 use super::ResourcePackSource;
+mod mechanisms;
 use schematic_mesher::ResourcePack;
 
 #[inline]
@@ -1220,6 +1221,7 @@ pub(crate) fn build_builtin_procedural_pack() -> ResourcePackSource {
     ];
     for (idx, (color, rgb)) in colors.iter().enumerate() {
         let salt = 200 + idx as u32 * 7;
+        add_cube_all(&mut pack, &format!("{color}_stained_glass"), mechanisms::glass(*rgb));
         add_cube_all(&mut pack, &format!("{color}_concrete"), solid_speckle(*rgb, 5.0, salt));
         add_cube_all(&mut pack, &format!("{color}_wool"), solid_speckle(*rgb, 14.0, salt + 1));
         let terra = [
@@ -1231,5 +1233,6 @@ pub(crate) fn build_builtin_procedural_pack() -> ResourcePackSource {
     }
     add_cube_all(&mut pack, "terracotta", solid_speckle([152.0, 94.0, 68.0], 10.0, 330));
 
+    mechanisms::register(&mut pack);
     pack
 }
