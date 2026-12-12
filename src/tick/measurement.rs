@@ -32,6 +32,9 @@ pub struct ApertureWatch {
 impl ApertureWatch {
     /// Observe the current state as tick zero. Entities do not count as blocks.
     pub fn new(sim: &Simulation, bounds: Bounds, required_ticks: u64) -> Result<Self, String> {
+        if let Some(reason) = sim.refusal() {
+            return Err(reason.to_owned());
+        }
         if required_ticks == 0 {
             return Err("clearance needs at least one consecutive tick".into());
         }
@@ -106,6 +109,9 @@ pub fn measure_aperture(
     let mut watch = ApertureWatch::new(sim, bounds, required_ticks)?;
     for _ in 0..ticks {
         let reason = sim.step();
+        if let Some(detail) = sim.refusal() {
+            return Err(detail.to_owned());
+        }
         if reason != StopReason::Completed {
             return Err(format!(
                 "simulation stopped at tick {} ({reason:?})",
