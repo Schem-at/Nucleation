@@ -135,3 +135,19 @@ pass checks the stationary panel, aperture collision and block reset for
 two cycles. Active time pairs 46 closing ticks and 101 opening ticks,
 excluding the intervening 154 ticks. Replay includes all four inputs and
 all 800 ticks, including idle time. Use the active row for engine comparisons.
+
+If present under the same corpus root, the three 209 builds use seed 8 and
+40 warmup ticks. The untimed check reproduces the first cycle with inputs
+at boundaries 0 and 3,000. It requires the final uninterrupted quartz panel
+from tick 47 and collision clearance from 3,745 ticks after the second input.
+Each timed sample restores the appropriate checkpoint and measures the
+47 or 3,745 calls to advance the engine. This excludes the long idle gap
+and all collision and panel queries. See the [headless verifier](../tools/gametest/README.md)
+for the independent comparison to both Java cycles.
+
+Set `DOOR_LONG_SAMPLES=3` to add complete 312b, 432, 493 and 608 openings
+and closures plus the verified 364b closure. This option has a separate odd
+sample count because each opening can take seconds. It uses 40 warmup ticks,
+seed zero, inputs before ticks 1 and 5,001 and checkpoint restoration outside
+the timers. Verify the counts and passability transitions separately with
+`NUCLEATION_LONG_DOOR_TESTS=1 cargo test --release --locked --no-default-features --features mc-tick --test glass_replay --test door_608`.

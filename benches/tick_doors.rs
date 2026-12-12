@@ -1,5 +1,5 @@
 //! Rust-only door throughput. Run with `cargo bench --locked --bench tick_doors`.
-//! Set DOOR_CORPUS to a directory containing Regular/ to include the external 99.
+//! Set DOOR_CORPUS to a directory containing Regular/ to include external worlds.
 
 use mc_test::{build_sim, SettleMode};
 use mc_tick::{Bounds, Pos, Simulation, StopReason, Structure};
@@ -161,6 +161,198 @@ fn record_door(samples: usize) {
     report("99 replay + inputs", 800, &mut replay);
 }
 
+/// Timings use the exact input schedule of the seeded Java comparisons.
+/// Restore the pre-opening checkpoint to omit 2,953 idle ticks per sample.
+fn egg_doors(samples: usize) {
+    let root = std::env::var_os("DOOR_CORPUS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("../door-corpus"));
+    for (version, file, snapshot) in [
+        ("1.20.1", "209 5x5 [1.19.4 - 1.20.1]", false),
+        ("1.20.2", "209 5x5 [1.20.2+]", false),
+        ("24w33a", "209 5x5 [24w33a].zip", true),
+    ] {
+        let path = root.join("Regular").join(file);
+        let bytes = match std::fs::read(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            result => result.expect("read 209"),
+        };
+        let [x, y, z, u, v, w] = if snapshot {
+            [2, -3, 67, 6, 9, 87]
+        } else {
+            [-10, -3, 18, 10, 9, 22]
+        };
+        let schematic = world::from_world_zip_bounded(&bytes, x, y, z, u, v, w).expect("crop 209");
+        // Import trims empty margins. Translate world coordinates by the
+        // recovered minimum, which can differ from the requested crop.
+        let (ox, oy, oz) = schematic.simulation_origin().expect("world origin");
+        let mut sim = build(
+            &to_gametest_snbt(&schematic),
+            Pos::new(ox, oy, oz),
+            schematic.metadata.source_data_version,
+        );
+        sim.discard_recording();
+        sim.set_rng_seed(8);
+        assert_eq!(sim.run(40), StopReason::Completed);
+        let local = |x, y, z| Pos::new(x - ox, y - oy, z - oz);
+        let input = if snapshot {
+            local(5, 7, 83)
+        } else {
+            local(6, 7, 19)
+        };
+        let panel = |col, y| {
+            if snapshot {
+                local(4, y, 77 + col)
+            } else {
+                local(col, y, 20)
+            }
+        };
+        let aperture = Bounds::new(panel(-2, 1), panel(2, 5));
+        let before_close = sim.checkpoint();
+        sim.use_block(input);
+        let mut closed = None;
+        for tick in 1..=3000 {
+            assert_eq!(sim.step(), StopReason::Completed);
+            if (-2..=2).all(|a| {
+                (1..=5).all(|b| {
+                    sim.registry().descriptor(sim.world().get(panel(a, b)))
+                        == Some("minecraft:quartz_block")
+                })
+            }) {
+                closed.get_or_insert(tick);
+            } else {
+                closed = None;
+            }
+        }
+        assert_eq!(closed, Some(47), "{version} closing");
+        let before_open = sim.checkpoint();
+        sim.use_block(input);
+        let mut clear = None;
+        for tick in 1..=4000 {
+            assert_eq!(sim.step(), StopReason::Completed);
+            if sim.has_block_collision(aperture) {
+                clear = None;
+            } else {
+                clear.get_or_insert(tick);
+            }
+        }
+        assert_eq!(clear, Some(3745), "{version} opening");
+        let (mut close, mut open) = (Vec::new(), Vec::new());
+        for i in 0..samples + WARMUPS {
+            sim.restore(&before_close);
+            let closing = stroke(&mut sim, input, 47).0;
+            sim.restore(&before_open);
+            let opening = stroke(&mut sim, input, 3745).0;
+            if i >= WARMUPS {
+                close.push(closing);
+                open.push(opening);
+            }
+        }
+        report(&format!("209 {version} close"), 47, &mut close);
+        report(&format!("209 {version} open"), 3745, &mut open);
+    }
+}
+
+/// Long aperture traces have separate correctness tests (glass_replay
+/// and door_608). Time only verified strokes. A sample of the largest
+/// opening can take seconds, so enable these with DOOR_LONG_SAMPLES.
+fn long_doors(samples: usize) {
+    let root = std::env::var_os("DOOR_CORPUS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("../door-corpus"));
+    for (name, file, [x, y, z, u, v, w], [ix, iy, iz], lo, hi, close, open) in [
+        (
+            "312b",
+            "Glass/312b_5x5_glass_V1.1_1.21.6.zip",
+            [70, 12, -178, 82, 35, -176],
+            [70, 13, -176],
+            [73, 26, -177],
+            [77, 30, -177],
+            154,
+            Some(82442),
+        ),
+        (
+            "364b",
+            "Glass/364b_6x6_glass_V1_1.21.6.zip",
+            [93, 11, -177, 106, 36, -176],
+            [103, 11, -176],
+            [96, 26, -177],
+            [101, 31, -177],
+            177,
+            None,
+        ),
+        (
+            "432",
+            "Center glass/432_8x8_center_glass_V1_1.21.6.zip",
+            [118, 11, -155, 133, 37, -154],
+            [124, 11, -154],
+            [121, 26, -155],
+            [128, 33, -155],
+            197,
+            Some(151240),
+        ),
+        (
+            "493",
+            "Center glass/493_9x9_center_glass_V1_1.21.6.zip",
+            [144, 10, -155, 160, 38, -154],
+            [151, 10, -154],
+            [147, 26, -155],
+            [155, 34, -155],
+            221,
+            Some(208164),
+        ),
+        (
+            "608",
+            "Regular/608 10x10 v2 [1.21+]",
+            [-230, 99, -101, -228, 130, -83],
+            [-230, 129, -98],
+            [-229, 116, -98],
+            [-229, 125, -89],
+            593,
+            Some(296444),
+        ),
+    ] {
+        let bytes = match std::fs::read(root.join(file)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            result => result.expect("read long door"),
+        };
+        let schematic =
+            world::from_world_zip_bounded(&bytes, x, y, z, u, v, w).expect("crop long door");
+        let (a, b, c) = schematic.simulation_origin().expect("world origin");
+        let mut sim = build(
+            &to_gametest_snbt(&schematic),
+            Pos::new(a, b, c),
+            schematic.metadata.source_data_version,
+        );
+        sim.discard_recording();
+        sim.set_rng_seed(0);
+        assert_eq!(sim.run(40), StopReason::Completed);
+        let local = |[x, y, z]: [i32; 3]| Pos::new(x - a, y - b, z - c);
+        let input = local([ix, iy, iz]);
+        let passage = Bounds::new(local(lo), local(hi));
+        assert!(!sim.has_block_collision(passage));
+        let start = sim.checkpoint();
+        let mut times = Vec::new();
+        for _ in 0..samples {
+            sim.restore(&start);
+            times.push(stroke(&mut sim, input, close).0);
+            assert!(sim.has_block_collision(passage));
+        }
+        report(&format!("{name} close"), close, &mut times);
+        if let Some(open) = open {
+            assert_eq!(sim.run(5000 - close), StopReason::Completed);
+            let closed = sim.checkpoint();
+            times.clear();
+            for _ in 0..samples {
+                sim.restore(&closed);
+                times.push(stroke(&mut sim, input, open).0);
+                assert!(!sim.has_block_collision(passage), "{name} did not open");
+            }
+            report(&format!("{name} open"), open, &mut times);
+        }
+    }
+}
+
 fn main() {
     let samples = std::env::var("DOOR_SAMPLES").map_or(301, |n| n.parse().expect("DOOR_SAMPLES"));
     assert!(
@@ -170,6 +362,16 @@ fn main() {
     println!("mc-tick | recording off | {samples} samples after {WARMUPS} warmups");
     println!("workload              ticks  median us     p05 us     p95 us   ns/tick        TPS");
     record_door(samples);
+    egg_doors(samples);
+    if let Ok(value) = std::env::var("DOOR_LONG_SAMPLES") {
+        let count = value.parse::<usize>().expect("DOOR_LONG_SAMPLES");
+        assert!(
+            count > 0 && count % 2 == 1,
+            "expected an odd positive sample count"
+        );
+        println!("Long strokes | {count} samples after the 40-tick simulation warmup");
+        long_doors(count);
+    }
     let zip = std::fs::read(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/samples/55_3x3.zip"
