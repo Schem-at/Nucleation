@@ -1,5 +1,5 @@
 //! Stream the Rust side of the external, seeded door comparison.
-//! See tools/gametest/verify_door.py for input checks and the Java comparison.
+//! See tools/gametest/verify_egg_doors.py for input checks and the Java comparison.
 
 #[cfg(not(feature = "mc-tick"))]
 fn main() {

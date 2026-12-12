@@ -142,7 +142,12 @@ The Python check verifies aperture clearance, every block descriptor, all 14 bod
 positions, and every cart velocity over both cycles. It compares finite
 coordinates with an absolute tolerance of 1e-10 and checks NaNs explicitly.
 The Rust test checks collision clearance, stationary closure and block reset
-after each cycle. The corpus tests skip when their external saves are absent.
+after each cycle. The Python verifier also checks the closing panel on
+312b, 364b, 432, 493 and 608 and the expected refusals on unsupported
+builds. The corpus tests skip when their external saves are absent. For full
+glass cycle checks, set `NUCLEATION_LONG_DOOR_TESTS=1` and run
+`cargo test --release --locked --no-default-features --features mc-tick --test glass_replay`
+with `DOOR_CORPUS` pointing to the external corpus.
 
 To measure simulation throughput with the installed Python binding, run
 `python3 tools/gametest/verify_door.py --benchmark /tmp/door-reference`.
@@ -169,7 +174,7 @@ Run from the repository root with JDK 21, Python and Cargo. Use an empty
 external output directory. The three full traces require about 600 MB.
 
 ```sh
-python3 tools/gametest/run_door_capture.py --egg-seed 0 \
+python3 tools/gametest/run_door_capture.py --egg-seed 8 \
     --case 209-1.20.1 --case 209-1.20.2 --case 209-24w33a \
     --runtime "$RUNTIME" --jdk "$JAVA_HOME" --output /tmp/door-eggs
 python3 tools/gametest/verify_egg_doors.py /tmp/door-eggs

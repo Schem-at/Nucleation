@@ -2,7 +2,7 @@
 """Replay seeded headless 209 captures with the public Rust schematic loader.
 
 Run from the repository root with the external directory passed to
-run_door_capture.py --egg-seed 0. Uses only Python's standard library and
+run_door_capture.py --egg-seed 8. Uses only Python's standard library and
 Cargo. Nothing from the saves, server jars or traces is copied into the repo.
 """
 import argparse
@@ -102,7 +102,7 @@ def verify(name, corpus, output, binary):
             data = archive.read(inner)
     directory = output / name
     props = dict(line.split('=', 1) for line in (directory / 'capture.properties').read_text().splitlines())
-    check('egg_seed' in props, f'{name}: capture with --egg-seed 0 first')
+    check('egg_seed' in props, f'{name}: capture with --egg-seed 8 first')
     seed = int(props['egg_seed'])
     draws = (directory / 'draws.tsv').read_text().splitlines()
     check(draws[0] == f'seed\t{seed}', f'{name}: missing seed in draw log')

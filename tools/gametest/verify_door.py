@@ -38,7 +38,8 @@ def load(name, corpus):
             inner, = (k for k in archive.namelist() if k.endswith('.zip'))
             data = archive.read(inner)
     schematic = Schematic.from_world_zip_bounded(data, *case.area)
-    origin = json.loads(schematic.bounding_box_json())[:3]
+    origin = json.loads(schematic.simulation_origin_json())
+    check(origin == json.loads(schematic.bounding_box_json())[:3], f'{name} changed world origin')
     return schematic, origin
 
 
@@ -150,6 +151,39 @@ def verify(corpus, output, *, measure=False):
         benchmark(sim, checkpoint, control, case, reference.with_name('summary.json'))
 
 
+def verify_closure(name, corpus, close):
+    """Check the final material in every aperture cell through the first closure."""
+    loaded = load(name, corpus)
+    if loaded is None:
+        return
+    schematic, origin = loaded
+    case = LONG_CASES[name]
+    sim = TickSimulation.from_schematic(schematic, TickSettleMode.InWorld, *origin, '')
+    sim.run_checked(40)
+    control = [x - offset for x, offset in zip(case.input, origin)]
+    aperture = [x - offset for x, offset in zip(case.aperture, origin * 2)]
+    x0, y0, z, x1, y1, z1 = aperture
+    check(z == z1 or x0 == x1, f'{name} expected a flat panel')
+    cells = [(x, y, depth) for x in range(x0, x1 + 1) for y in range(y0, y1 + 1)
+             for depth in range(z, z1 + 1)]
+    positions = json.dumps(cells)
+    panel = []
+    for x, y, depth in cells:
+        edge = x in (x0, x1) if z == z1 else depth in (z, z1)
+        border = edge or y in (y0, y1)
+        glass = case.panel == 'glass' or (case.panel == 'center' and not border)
+        panel.append('minecraft:white_stained_glass' if glass else 'minecraft:quartz_block')
+    check(not sim.has_block_collision(*aperture), f'{name} obstructed before input')
+    sim.use_block(*control)
+    for t in range(1, close + 101):
+        sim.run_checked(1)
+        closed = json.loads(sim.read_probes(positions)) == panel
+        check(closed == (t >= close), f'{name} unexpected panel at t{t}')
+        if closed:
+            check(sim.has_block_collision(*aperture), f'{name} missing collision at t{t}')
+    print(f'{name} closed at {close} and stayed closed for 100 further ticks')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output', type=Path, help='external run_door_capture.py output directory')
@@ -158,15 +192,16 @@ def main():
                         help='time the 99 close, open and full replay after checking the trace')
     args = parser.parse_args()
     verify(args.corpus, args.output, measure=args.benchmark)
+    for name, close in {'312': 154, '364': 177, '432': 197, '493': 221, '608': 593}.items():
+        verify_closure(name, args.corpus, close)
     refusals = {
         '888': 'free-standing',
         '308': 'nested Passengers',
         '360': 'free-standing',
         '416': 'baby rider',
         '476': 'armadillo',
-        '608': 'free-standing',
         '322': 'NoGravity',
-        **{k: 'creaking_heart' for k in ('312', '364', '375', '432', '493')},
+        '375': 'already overlaps another cart',
     }
     for name, detail in refusals.items():
         loaded = load(name, args.corpus)
@@ -174,7 +209,8 @@ def main():
             continue
         schematic, origin = loaded
         try:
-            TickSimulation.from_schematic(schematic, TickSettleMode.InWorld, *origin, '')
+            sim = TickSimulation.from_schematic(schematic, TickSettleMode.InWorld, *origin, '')
+            sim.run_checked(40)
         except Exception:
             why = TickSimulation.last_error_detail()
             check(detail in why, f'{name} unexpected refusal {why}')
