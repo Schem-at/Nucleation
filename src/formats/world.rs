@@ -397,6 +397,16 @@ fn read_level_metadata(reader: impl Read, schematic: &mut UniversalSchematic) ->
         schematic.metadata.source_data_version = Some(*version);
         schematic.metadata.mc_version = Some(*version);
     }
+    if data.get("GameRules")
+        .and_then(NbtValue::as_compound)
+        .and_then(|rules| rules.get("doDaylightCycle"))
+        .and_then(NbtValue::as_string)
+        .is_some_and(|rule| rule == "false")
+    {
+        if let Some(NbtValue::Long(time)) = data.get("DayTime") {
+            schematic.metadata.source_fixed_day_time = Some(*time);
+        }
+    }
     if let Some(features) = data.get("enabled_features") {
         let NbtValue::List(features) = features else {
             return Err("level.dat enabled_features is not a list".into());

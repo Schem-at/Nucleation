@@ -390,6 +390,9 @@ fn entities_snbt(schematic: &crate::UniversalSchematic, min: (i32, i32, i32)) ->
             "leash",
             "Leash",
             "OnGround",
+            "Age",
+            "IsChickenJockey",
+            "EggLayTime",
             "NoGravity",
             "Small",
             "Marker",
@@ -573,6 +576,9 @@ fn render(schematic: &crate::UniversalSchematic, data_version: i32, features: &[
     // A snapshot can run either physics model at one DataVersion. Keep the
     // original flags through gametest_snbt -> from_snbt as well as direct loads.
     let mut flags = String::new();
+    if let Some(time) = schematic.metadata.source_fixed_day_time {
+        let _ = writeln!(flags, "  fixed_day_time: {time}L,");
+    }
     if !features.is_empty() {
         let entries = features.iter().map(|s| quoted_snbt(s)).collect::<Vec<_>>();
         let _ = writeln!(flags, "  enabled_features: [{}],", entries.join(", "));

@@ -20,6 +20,9 @@ pub(super) fn write(
             .ok_or("source origin overflow")?;
         source.insert("Origin", NbtTag::IntArray(vec![x, y, z]));
     }
+    if let Some(time) = metadata.source_fixed_day_time {
+        source.insert("FixedDayTime", NbtTag::Long(time));
+    }
     if !metadata.source_enabled_features.is_empty() {
         let flags: Vec<_> = metadata
             .source_enabled_features
@@ -53,6 +56,9 @@ pub(super) fn read(metadata: &mut Metadata, parent: &NbtCompound) -> Result<()> 
                 .try_into()
                 .map_err(|_| "NucleationSource.Origin needs three coordinates")?,
         );
+    }
+    if source.contains_key("FixedDayTime") {
+        metadata.source_fixed_day_time = Some(source.get::<_, i64>("FixedDayTime")?);
     }
     if source.contains_key("EnabledFeatures") {
         for flag in source.get::<_, &NbtList>("EnabledFeatures")?.iter() {

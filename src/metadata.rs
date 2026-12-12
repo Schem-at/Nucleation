@@ -178,6 +178,10 @@ pub struct Metadata {
     /// Use UniversalSchematic::simulation_origin for the simulation minimum.
     #[serde(default, skip)]
     pub source_origin: Option<[i32; 3]>,
+    /// Saved Overworld DayTime when doDaylightCycle was explicitly disabled.
+    /// A running clock or missing rule gives no fixed moon phase for a heart.
+    #[serde(default, skip)]
+    pub source_fixed_day_time: Option<i64>,
     /// A test scenario carried *inside* the schematic file, as the JSON
     /// descriptor `crates/mc-tick/tests/cases/README.md` documents.
     ///
@@ -230,6 +234,7 @@ impl Metadata {
             source_data_version: None,
             source_enabled_features: Vec::new(),
             source_origin: None,
+            source_fixed_day_time: None,
             embedded_test: None,
             cell_contract: None,
         }

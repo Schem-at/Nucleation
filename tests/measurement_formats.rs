@@ -90,6 +90,7 @@ fn cropped_world_preserves_rules_inventory_and_nested_passengers() {
     let mut crop = world::from_world_zip_bounded(&zip, -5, 9, -11, -4, 11, -9).unwrap();
     assert_eq!(crop.simulation_origin(), Some((-5, 9, -11)));
     assert_eq!(crop.metadata.source_data_version, Some(3700));
+    crop.metadata.source_fixed_day_time = Some(18_000);
     crop.metadata.source_enabled_features = vec!["minecraft:minecart_improvements".into()];
     for (ext, version) in FORMATS {
         let decoded = round_trip(&crop, ext, version);
@@ -108,6 +109,7 @@ fn cropped_world_preserves_rules_inventory_and_nested_passengers() {
             crop.metadata.source_enabled_features
         );
         assert_eq!(decoded.metadata.source_data_version, Some(3700));
+        assert_eq!(decoded.metadata.source_fixed_day_time, Some(18_000));
         let (x, y, z) = decoded.get_bounding_box().min;
         let comparator = decoded.get_block_entity(BlockPosition { x, y, z }).unwrap();
         assert_eq!(
