@@ -2941,7 +2941,13 @@ impl<P: PowerSource> BlockBehaviour for NoteBlock<P> {
             .iter()
             .find(|(name, _)| *name == wanted)
         {
-            ctx.set_quiet(pos, *state);
+            // A falling support changes the instrument. The replacement
+            // reaches an observer watching the note block in the same tick.
+            if ctx.item_entities.data_version == Some(3953) {
+                ctx.set_shape_only(pos, *state);
+            } else {
+                ctx.set_quiet(pos, *state);
+            }
         }
     }
 

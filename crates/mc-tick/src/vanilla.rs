@@ -3432,6 +3432,7 @@ const CONSTANT_SOURCES: &[&str] = &["minecraft:redstone_block"];
 const IMMOVABLE: &[&str] = &[
     // Blocks with block entities have PushReaction.BLOCK.
     "minecraft:barrel",
+    "minecraft:beacon",
     "minecraft:chest",
     "minecraft:trapped_chest",
     "minecraft:hopper",
@@ -3902,7 +3903,10 @@ pub fn register_all_at(
             }
             _ => {}
         }
-        if IMMOVABLE.contains(&descriptor.name) || is_shulker_box(descriptor.name) {
+        if IMMOVABLE.contains(&descriptor.name)
+            || descriptor.name.ends_with("_hanging_sign")
+            || is_shulker_box(descriptor.name)
+        {
             rules.immovable.push(*id);
         }
         // Glazed terracotta is the whole of `PushReaction.PUSH_ONLY` in the
@@ -4598,6 +4602,22 @@ pub fn register_all_at(
                     0,
                 );
             }
+            // AbstractSkullBlock tracks the neighbour signal with the same
+            // flag-2 write as a trapdoor, changing only the powered property.
+            "minecraft:wither_skeleton_skull" if descriptor.get("powered").is_some() => {
+                let Some(states) = powered_pair(registry, descriptor) else {
+                    continue;
+                };
+                table.register_vanilla(
+                    *id,
+                    Box::new(Trapdoor {
+                        powered: descriptor.flag("powered"),
+                        states,
+                        power: rules.clone(),
+                    }),
+                    FLAG_NO_SHAPE_UPDATE,
+                );
+            }
             // A fence gate's power response is a trapdoor's exactly: `open` and
             // `powered` written together, quietly, off the plain neighbour signal.
             n if n.ends_with("_fence_gate") => {
@@ -4661,7 +4681,7 @@ pub fn register_all_at(
                 let Some(cycled) = registry.get(&descriptor.with("note", &next.to_string())) else {
                     continue;
                 };
-                let instrument_states: Vec<(&'static str, StateId)> = ["harp", "basedrum"]
+                let instrument_states: Vec<(&'static str, StateId)> = ["harp", "basedrum", "snare"]
                     .into_iter()
                     .filter_map(|name| {
                         registry
@@ -4671,6 +4691,7 @@ pub fn register_all_at(
                     .collect();
                 let instrument = match descriptor.get("instrument") {
                     Some("basedrum") => "basedrum",
+                    Some("snare") => "snare",
                     _ => "harp",
                 };
                 table.register_vanilla(
@@ -6066,6 +6087,7 @@ pub fn instrument_below(name: &str) -> &'static str {
     let name = name.split('[').next().unwrap_or(name);
     match name {
         "minecraft:observer" => "basedrum",
+        n if n.ends_with("_concrete_powder") => "snare",
         n if n.ends_with("_concrete") => "basedrum",
         "minecraft:stone"
         | "minecraft:smooth_stone"
@@ -6354,6 +6376,7 @@ pub fn intern_companions(registry: &mut StateRegistry) {
                 .collect(),
             "minecraft:stone_button"
             | "minecraft:oak_button"
+            | "minecraft:wither_skeleton_skull"
             | "minecraft:stone_pressure_plate"
             | "minecraft:cherry_pressure_plate"
             | "minecraft:polished_blackstone_pressure_plate"
@@ -6451,7 +6474,7 @@ pub fn intern_companions(registry: &mut StateRegistry) {
                 // interning all twenty-three.
                 let mut all = Vec::new();
                 let own = descriptor.get("instrument").unwrap_or("harp").to_string();
-                for instrument in ["harp", "basedrum", own.as_str()] {
+                for instrument in ["harp", "basedrum", "snare", own.as_str()] {
                     let at_inst = Descriptor::parse(&descriptor.with("instrument", instrument));
                     for note in 0..crate::components::NOTE_VALUES {
                         let at_note = Descriptor::parse(&at_inst.with("note", &note.to_string()));

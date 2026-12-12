@@ -2157,6 +2157,15 @@ impl Simulation {
                     slots.push(Slot::Body(index));
                 }
             }
+            if self.data_version == Some(3953) {
+                // A loaded section visits a passenger immediately after its
+                // vehicle. It may move out of the path of a later cart on
+                // the same sweep. The loader assigns ids in spawn order.
+                slots.sort_by_key(|slot| match slot {
+                    Slot::Cart(index) => self.minecarts[*index].id,
+                    Slot::Body(index) => self.bodies[*index].id,
+                });
+            }
             for slot in slots {
                 let (id, is_cart, min, max) = match &slot {
                     Slot::Cart(index) => {
@@ -2799,6 +2808,32 @@ impl Simulation {
             return None;
         }
         body.bounds(self.body_position(body)?)
+    }
+
+    /// LivingEntity.pushEntities runs before the old rider position is
+    /// replaced by the vehicle attachment. AbstractMinecart.push(Entity)
+    /// has no alignment gate against a non-cart. A rider's own velocity
+    /// is cleared on its next rideTick.
+    fn push_from_rider(carts: &mut [crate::minecart::MinecartState], vehicle: u32,
+        (min, max): crate::piston::ShapeBox) {
+        for cart in carts {
+            if cart.removed || cart.id == vehicle {
+                continue;
+            }
+            let (lo, hi) = crate::minecart::cart_aabb(cart.pos);
+            if !(0..3).all(|i| min[i] < hi[i] && max[i] > lo[i]) {
+                continue;
+            }
+            let dx = cart.pos[0] - (min[0] + max[0]) * 0.5;
+            let dz = cart.pos[2] - (min[2] + max[2]) * 0.5;
+            let sq = dx * dx + dz * dz;
+            if sq >= 1.0e-4 {
+                let dist = sq.sqrt();
+                let scale = (1.0 / dist).min(1.0);
+                cart.vel[0] += dx / dist * scale * f64::from(0.05_f32);
+                cart.vel[2] += dz / dist * scale * f64::from(0.05_f32);
+            }
+        }
     }
 
     fn moving_cart_obstacles(&self) -> smallvec::SmallVec<[CartObstacle; 4]> {
@@ -4841,6 +4876,11 @@ impl Simulation {
                     // ServerLevel.tickPassenger runs after this vehicle,
                     // before a later cart can query its rider's box.
                     if let Some(rider) = passenger {
+                        if self.data_version == Some(3953) && self.bodies[rider.body].kind == "minecraft:allay" {
+                            if let Some(bounds) = rider.bounds {
+                                Self::push_from_rider(&mut self.minecarts, cart_id, bounds);
+                            }
+                        }
                         if let crate::entity::BodyPhysics::Rider { piston_pos, .. } =
                             &mut self.bodies[rider.body].physics
                         {

@@ -334,3 +334,64 @@ fn dropper_and_offset_hopper_cart_transfer_through_the_same_chest_cart() {
         1
     );
 }
+
+#[test]
+fn falling_powder_changes_a_snare_and_pulses_the_observer_above() {
+    let powder = Pos::new(0, 0, 0);
+    let note = Pos::new(0, 1, 0);
+    let watcher = Pos::new(0, 2, 0);
+    let mut sim = world(
+        3953,
+        &[
+            (Pos::new(0, -2, 0), "minecraft:stone"),
+            (powder, "minecraft:magenta_concrete_powder"),
+            (
+                note,
+                "minecraft:note_block[instrument=snare,note=0,powered=false]",
+            ),
+            (watcher, "minecraft:observer[facing=down,powered=false]"),
+        ],
+    );
+    sim.schedule_tick(powder, 0, TickPriority::Normal);
+    assert_eq!(sim.step(), StopReason::Completed);
+    assert_eq!(sim.world().get(powder), StateId::AIR);
+    assert_eq!(
+        sim.registry().descriptor(sim.world().get(note)),
+        Some("minecraft:note_block[instrument=harp,note=0,powered=false]")
+    );
+    assert_eq!(sim.run(2), StopReason::Completed);
+    assert_eq!(
+        sim.registry().descriptor(sim.world().get(watcher)),
+        Some("minecraft:observer[facing=down,powered=true]")
+    );
+}
+
+#[test]
+fn hopper_transfer_does_not_reset_an_adjacent_triggered_dropper() {
+    let hopper = Pos::new(0, 0, 0);
+    let dropper = Pos::new(0, 0, 1);
+    let state = "minecraft:dropper[facing=up,triggered=true]";
+    let mut sim = world(
+        3953,
+        &[
+            (hopper, "minecraft:hopper[enabled=true,facing=south]"),
+            (dropper, state),
+        ],
+    );
+    let mut inventory = Inventory::empty(5);
+    inventory.stacks.push(ItemStack {
+        slot: 0,
+        id: "minecraft:egg".into(),
+        count: 1,
+        contents: None,
+    });
+    sim.set_inventory(hopper, inventory);
+    sim.add_block_entity_ticker(hopper);
+    assert_eq!(sim.step(), StopReason::Completed);
+    assert!(sim.inventory(hopper).unwrap().stacks.is_empty());
+    assert_eq!(sim.inventory(dropper).unwrap().stacks[0].count, 1);
+    assert_eq!(
+        sim.registry().descriptor(sim.world().get(dropper)),
+        Some(state)
+    );
+}
