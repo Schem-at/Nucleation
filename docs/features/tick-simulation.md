@@ -29,7 +29,7 @@ the workspace tick engine. No bridge or rendering features are required.
 
 ```toml
 [dependencies]
-nucleation = { git = "https://github.com/Schem-at/Nucleation", tag = "v0.15.0", features = ["mc-tick"] }
+nucleation = { git = "https://github.com/Schem-at/Nucleation", tag = "v0.16.0", features = ["mc-tick"] }
 ```
 
 ```rust
@@ -278,6 +278,48 @@ machines rely on as glue. Anything the engine cannot model **refuses to load,
 by name**, rather than running a quietly wrong world. The loading rules and
 what each kind actually does are in the
 [mechanics notes](tick-simulation-mechanics.md#entities).
+
+### Measuring sustained clearance
+
+For an upload, first recover the original minimum with
+`schematic.simulation_origin()` in Rust or `json.loads(schematic.simulation_origin_json())`
+in Python. See [Measuring exported structures](measurement-formats.md) for
+the coordinate rules and for files that lack an origin. Validate the control,
+initial panel and aperture independently. Arbitrary empty space does not count
+as a door.
+
+```rust
+use nucleation::tick::{measure_aperture, Bounds, Pos, Simulation};
+
+fn open(sim: &mut Simulation, lever: Pos, aperture: Bounds) -> Result<Option<u64>, String> {
+    sim.use_block(lever);
+    let measurement = measure_aperture(sim, aperture, 400, 5)?;
+    Ok(measurement.stable_clear_tick)
+}
+```
+
+Pass inclusive **local** block bounds. The observer accounts for moving
+collision shapes extending from adjacent cells and ignores entities. A clear
+aperture must be obstructed once before an opening counts. Tick 1 is the end
+of the first step after the input. The helper advances all 400 ticks. A clear
+interval must last through the end of the observation window and be at least
+five ticks long. A brief gap can set `first_clear_tick` without qualifying.
+Choose a budget long enough to catch a second obstruction and verify a complete
+reset separately. For a scripted schedule use `ApertureWatch::new(&sim, bounds, 5)`,
+call `observe(&sim)` exactly once after each step and inspect `reading()`.
+
+```python
+sim.run_checked(40)  # Warm up before timing the input.
+sim.use_block(*lever)
+reading = json.loads(sim.measure_aperture_json(*corner_a, *corner_b, 400, 5))
+print(reading["stable_clear_tick"])  # None if the observation window ended without clearance.
+```
+
+Loading can succeed before an unsupported interaction becomes active.
+Rust callers can inspect `sim.refusal()` if a step stops early. Binding
+callers should use `run_checked` and surface `last_error_detail()`. Legacy
+`step` and `run` keep their signatures. Check `refusal_detail()` before using
+their results. Restore a pre-refusal checkpoint or reload before retrying.
 
 ### Locating an open door in a Java world
 

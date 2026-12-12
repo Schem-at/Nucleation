@@ -382,8 +382,22 @@ current positions of these bodies as well as seated passengers.
 
 The partial-shape set is limited to the measured families in
 `crates/mc-tick/src/collision.rs`. Other blocks retain the existing physics
-tables. Enabled redstone or minecart experiments in a world's `level.dat`
-prevent simulation because the corresponding update and motion rules differ.
+tables. On Java 1.21 (data version 3953), saved in-world loads use the
+chunk block-entity registration order for hopper transfers.
+
+### Saved minecarts and eggs
+
+`NoGravity` suppresses the cart's gravity impulse. It still moves under
+existing momentum and can undergo drag and collisions. In the 24w33a
+experimental profile the measured cases cover off-rail carts and isolated
+dust. Experimental rails and a connected experimental wire network require
+other rules and refuse. Preserve the source version and experiment flags.
+
+A mounted adult chicken counts down its saved `EggLayTime` unless marked
+`IsChickenJockey`. The seed controls the new timer and egg motion. A missing
+timer on a non-jockey rider is ambiguous. The free-standing case requires
+a stationary adult sheltered inside a covered cauldron. A mobile flock
+needs movement AI.
 
 ### What refuses
 
@@ -393,12 +407,6 @@ prevent simulation because the corresponding update and motion rules differ.
   explicit scale attributes, pose or sleep data, leashes and shulkers with a
   nonzero `Peek` or `AttachFace`. A type registered only as `Passenger`, such
   as a pig or skeleton, also fails when loaded as a free-standing mob.
-- **A riding chicken can still lay eggs.** The save reader accepts an adult
-  chicken rider only with `IsChickenJockey:1b`. Vanilla skips the egg
-  countdown for jockeys. Other chickens use their saved `EggLayTime` or
-  generate a random timer when it is absent. The engine cannot yet simulate
-  this timer and the resulting item's movement, so omitting the tag also
-  fails.
 - A self-propelled furnace cart with nonzero `Fuel`, `PushX` or `PushZ`, a
   flying fireball and a walking villager require movement that the engine
   does not simulate. Unknown types such as `minecraft:creeper` fail by name.
@@ -498,10 +506,13 @@ playback time. Import refuses an already playing jukebox, unknown or missing
 records and custom playable components. Manual ejection and spawning a loose
 disc on break remain outside this model.
 
-Dispenser eggs require projectile and hatch behaviour. In the playerless
-captures an egg can hatch beside the target and a piston can move the chick.
-A target pulse alone would lose that entity. This is separate from a mounted
-chicken laying a new egg.
+**Dispenser eggs.** For the measured adjacent-target setup the engine
+launches an egg, resolves the hit, samples hatching and tracks the resulting
+chicks during piston strokes. The [seeded comparisons](https://github.com/Schem-at/Nucleation/blob/master/tools/gametest/README.md)
+cover two cycles each on 1.20.1, 1.20.2 and 24w33a. They control mechanical
+random draws. A seed cannot recover the random state of a running world.
+Seated chicken AI can shift a freshly laid egg by a small fraction of a
+block before collection.
 
 **Bucket dispensing.** Vanilla splits the bucket family in two, so this is a
 table rather than an `if`. A *filled* bucket (`water`, `lava`, `powder_snow`)

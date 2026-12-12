@@ -68,8 +68,11 @@ nav:
       - Smart placement and simulation: features/smart-placement-and-simulation.md
       - Redstone simulation: features/redstone-simulation.md
       - Tick simulation: features/tick-simulation.md
+      - Measuring exported structures: features/measurement-formats.md
       - Tick mechanics: features/tick-simulation-mechanics.md
       - Meshing and rendering: features/meshing-and-rendering.md
+      - CLI scenes and video: cli-scenes-and-video.md
+      - Animation API: animation-video-api.md
       - Animation: features/animation.md
       - Analysis: features/analysis.md
       - Embedded scripting: features/scripting.md
@@ -141,7 +144,6 @@ extra:
 
 exclude_docs: |
   /README.md
-  animation-video-api.md
   building/
   compiled-circuit-integration-note.md
   fork-surface.md
