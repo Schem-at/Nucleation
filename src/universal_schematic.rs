@@ -921,119 +921,53 @@ impl UniversalSchematic {
                         _ => continue,
                     };
 
-                    let mut new_block = block.clone();
+                    let mut new_block = block;
+                    let open_above = !self
+                        .get_block_from_region(region_name, x, y + 1, z)
+                        .is_some_and(is_opaque);
                     let directions = [
-                        ("north", 0, -1),
-                        ("south", 0, 1),
-                        ("east", 1, 0),
-                        ("west", -1, 0),
+                        ("north", "south", 0, -1),
+                        ("south", "north", 0, 1),
+                        ("east", "west", 1, 0),
+                        ("west", "east", -1, 0),
                     ];
-
-                    let mut connection_states = Vec::new();
-                    let mut connected_count = 0;
-
-                    for (dir, dx, dz) in directions {
-                        let side_val = if self.should_connect_redstone(region_name, x, y, z, dx, dz)
+                    let mut sides = directions.map(|(dir, opposite, dx, dz)| {
+                        let at = |dy| self.get_block_from_region(region_name, x + dx, y + dy, z + dz);
+                        let dust = |dy| at(dy).is_some_and(|b| b.name == "minecraft:redstone_wire");
+                        let neighbor = at(0);
+                        let state = neighbor.and_then(BlockState::physics);
+                        // Java tests the step up before the flat connection.
+                        // A top slab supports dust but lacks a full side face.
+                        if open_above && state.is_some_and(|p| p.wire_climb()) && dust(1) {
+                            return if state.is_some_and(|p| p.sturdy(opposite)) {
+                                "up"
+                            } else {
+                                "side"
+                            };
+                        }
+                        if state.is_some_and(|p| p.wire_connects(dir))
+                            || (state.map_or(neighbor.is_none(), |p| !p.redstone_conductor()) && dust(-1))
                         {
                             "side"
-                        } else if self.should_connect_redstone_up(region_name, x, y, z, dx, dz) {
-                            "up"
                         } else {
                             "none"
-                        };
-
-                        if side_val != "none" {
-                            connected_count += 1;
                         }
-                        connection_states.push((dir, side_val.to_string()));
-                    }
-
-                    // Fix single connection issue: if only 1 connected, opposite becomes side
-                    if connected_count == 1 {
-                        // Find the connected one
-                        if let Some(idx) =
-                            connection_states.iter().position(|(_, val)| val != "none")
-                        {
-                            // 0=north, 1=south, 2=east, 3=west
-                            // Opposites: 0<->1, 2<->3
-                            let opposite_idx = match idx {
-                                0 => 1,
-                                1 => 0,
-                                2 => 3,
-                                3 => 2,
-                                _ => unreachable!(),
-                            };
-
-                            // Force opposite to be "side"
-                            connection_states[opposite_idx].1 = "side".to_string();
+                    });
+                    // Preserve isolated dots. A single connection extends
+                    // straight through the wire on the opposite side.
+                    if sides.iter().filter(|s| **s != "none").count() == 1 {
+                        if let Some(index) = sides.iter().position(|s| *s != "none") {
+                            sides[index ^ 1] = "side";
                         }
                     }
-
-                    for (dir, val) in connection_states {
-                        new_block.set_property(dir, val);
+                    for ((dir, ..), side) in directions.into_iter().zip(sides) {
+                        new_block.set_property(dir, side);
                     }
 
                     self.set_block_in_region(region_name, x, y, z, &new_block);
                 }
             }
         }
-    }
-
-    fn should_connect_redstone(
-        &self,
-        region_name: &str,
-        x: i32,
-        y: i32,
-        z: i32,
-        dx: i32,
-        dz: i32,
-    ) -> bool {
-        // Same level
-        if let Some(neighbor) = self.get_block_from_region(region_name, x + dx, y, z + dz) {
-            if is_redstone_connectable(neighbor) {
-                return true;
-            }
-        }
-        // One level down
-        if let Some(neighbor_down) = self.get_block_from_region(region_name, x + dx, y - 1, z + dz)
-        {
-            if neighbor_down.name == "minecraft:redstone_wire" {
-                // Only if the block above neighbor_down is air or non-opaque
-                if let Some(above_neighbor_down) =
-                    self.get_block_from_region(region_name, x + dx, y, z + dz)
-                {
-                    if !is_opaque(above_neighbor_down) {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    fn should_connect_redstone_up(
-        &self,
-        region_name: &str,
-        x: i32,
-        y: i32,
-        z: i32,
-        dx: i32,
-        dz: i32,
-    ) -> bool {
-        // One level up
-        // Only if the block above the current wire is not opaque
-        if let Some(above_current) = self.get_block_from_region(region_name, x, y + 1, z) {
-            if is_opaque(above_current) {
-                return false;
-            }
-        }
-
-        if let Some(neighbor_up) = self.get_block_from_region(region_name, x + dx, y + 1, z + dz) {
-            if neighbor_up.name == "minecraft:redstone_wire" {
-                return true;
-            }
-        }
-        false
     }
 
     pub fn get_merged_region(&self) -> Region {
@@ -3029,44 +2963,19 @@ impl UniversalSchematic {
     }
 }
 
-pub fn is_redstone_connectable(block: &BlockState) -> bool {
-    let name = block.name.as_str();
-    name == "minecraft:redstone_wire"
-        || name == "minecraft:repeater"
-        || name == "minecraft:comparator"
-        || name == "minecraft:observer"
-        || name == "minecraft:target"
-}
-
 /// True for `minecraft:air` and its two variants (`cave_air`, `void_air`).
 /// The single place bulk block queries and opacity checks agree on what
 /// counts as air, so a schematic full of cave air tallies as empty rather
 /// than as a wall of "cave_air" blocks.
 pub fn is_air(name: &str) -> bool {
-    name == "minecraft:air" || name == "minecraft:cave_air" || name == "minecraft:void_air"
+    crate::blockpedia::physics::is_air(name)
 }
 
-pub fn is_opaque(block: &BlockState) -> bool {
-    let name = block.name.as_str();
-    // Simplified opaque check - most common non-opaque blocks
-    !(is_air(name)
-        || name.contains("glass")
-        || name.contains("slab")
-        || name.contains("stairs")
-        || name.contains("fence")
-        || name.contains("wall")
-        || name.contains("iron_bars")
-        || name.contains("door")
-        || name.contains("trapdoor")
-        || name.contains("torch")
-        || name.contains("button")
-        || name.contains("pressure_plate")
-        || name.contains("sign")
-        || name == "minecraft:redstone_wire"
-        || name == "minecraft:repeater"
-        || name == "minecraft:comparator"
-        || name == "minecraft:lever"
-        || name == "minecraft:hopper")
+/// Wire climb blocker. This asks Java's redstone conductor predicate,
+/// independent of light or render opacity. For an unregistered block we
+/// conservatively avoid creating a diagonal connection through it.
+fn is_opaque(block: &BlockState) -> bool {
+    block.physics().is_none_or(|state| state.redstone_conductor())
 }
 
 #[cfg(test)]
