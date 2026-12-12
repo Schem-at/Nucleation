@@ -2,10 +2,14 @@
 //! the language bindings. Requires only the `mc-tick` feature.
 
 use crate::{formats::gametest::to_gametest_snbt, UniversalSchematic};
-pub use mc_tick::{Pos, Simulation};
+pub use mc_tick::{Bounds, Pos, Simulation};
+
+mod measurement;
+pub use measurement::{measure_aperture, ApertureMeasurement, ApertureWatch};
 
 /// How the simulation is initialized before tick zero.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum TickSettleMode {
     /// Run placement callbacks and ordered neighbor updates.
     Placement,

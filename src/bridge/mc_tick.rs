@@ -1867,6 +1867,33 @@ pub mod ffi {
             Ok(self.sim.has_block_collision(mc_tick::Bounds::new(a, b)))
         }
 
+        /// Advance the simulation for `ticks` and report collision clearance
+        /// in the inclusive local box. Tick +1 is the first completed tick.
+        /// `stable_clear_tick` is null without an obstruction followed by
+        /// at least `required_ticks` clear samples through the end.
+        pub fn measure_aperture_json(
+            &mut self,
+            x1: i32, y1: i32, z1: i32,
+            x2: i32, y2: i32, z2: i32,
+            ticks: u32,
+            required_ticks: u32,
+            out: &mut DiplomatWrite,
+        ) -> Result<(), NucleationError> {
+            super::clear_last_error();
+            let bounds = mc_tick::Bounds::new(
+                mc_tick::Pos::new(x1, y1, z1),
+                mc_tick::Pos::new(x2, y2, z2),
+            );
+            let reading = crate::tick::measure_aperture(
+                &mut self.sim, bounds, ticks.into(), required_ticks.into(),
+            ).map_err(|detail| {
+                super::set_last_error(detail);
+                NucleationError::Simulation
+            })?;
+            let _ = write!(out, "{}", serde_json::json!(reading));
+            Ok(())
+        }
+
         /// Batched block-state reads: `positions_json` is `[[x,y,z], ...]`,
         /// the answer a JSON array of descriptors in the same order
         /// (`"minecraft:air"` for empty).

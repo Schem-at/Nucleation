@@ -75,3 +75,31 @@ fn unsupported_entities_are_named_and_oversize_builds_fail_before_conversion() {
     schematic.set_block(200, 200, 200, &BlockState::new("minecraft:stone"));
     assert!(matches!(load(&schematic), Err(LoadError::Volume(_))));
 }
+
+#[test]
+fn aperture_watch_requires_an_observed_transition_and_consecutive_ticks() {
+    use nucleation::tick::{measure_aperture, ApertureWatch, Bounds};
+    let mut schematic = UniversalSchematic::new("watch".into());
+    schematic.set_block(0, 0, 0, &BlockState::new("minecraft:stone"));
+    let p = Pos::new(0, 0, 0);
+    let mut sim = from_schematic(&schematic, TickSettleMode::InWorld, p, &[]).unwrap();
+    let bounds = Bounds::new(p, p);
+    assert!(measure_aperture(&mut sim, bounds, 1, 2).is_err());
+    assert_eq!(sim.tick_count(), 0);
+    let mut watch = ApertureWatch::new(&sim, bounds, 2).unwrap();
+    sim.place_block(p, sim.registry().get("minecraft:air").unwrap());
+    sim.step();
+    watch.observe(&sim).unwrap();
+    assert!(watch.observe(&sim).is_err());
+    assert_eq!(watch.reading().stable_clear_tick, None);
+    sim.step();
+    watch.observe(&sim).unwrap();
+    assert_eq!(watch.reading().stable_clear_tick, Some(1));
+    assert_eq!(
+        measure_aperture(&mut sim, bounds, 6, 2)
+            .unwrap()
+            .first_clear_tick,
+        None
+    );
+    assert!(watch.observe(&sim).is_err());
+}
