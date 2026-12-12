@@ -2379,6 +2379,7 @@ pub fn blast_resistance(name: &str) -> Option<f32> {
     Some(match short {
         "air" | "cave_air" | "void_air" => return None,
         "obsidian" | "crying_obsidian" => 1200.0,
+        "light" => 3_600_000.8,
         "bedrock"
         | "command_block"
         | "chain_command_block"
@@ -3438,6 +3439,7 @@ const IMMOVABLE: &[&str] = &[
     "minecraft:crying_obsidian",
     "minecraft:bedrock",
     "minecraft:barrier",
+    "minecraft:light",
     "minecraft:moving_piston",
     "minecraft:piston_head",
     "minecraft:jukebox",
@@ -3461,6 +3463,7 @@ const INERT: &[&str] = &[
     "minecraft:obsidian",
     "minecraft:bedrock",
     "minecraft:barrier",
+    "minecraft:light",
     "minecraft:quartz_block",
     "minecraft:netherite_block",
     "minecraft:iron_block",
@@ -3957,6 +3960,9 @@ pub fn register_all_at(
                         .unwrap_or(0)
                 };
                 rules.state_analog.insert(*id, level);
+            }
+            n if n.ends_with("copper_bulb") => {
+                rules.state_analog.insert(*id, 15 * u8::from(descriptor.flag("lit")));
             }
             "minecraft:composter" => {
                 let level = descriptor
@@ -5074,6 +5080,7 @@ pub fn register_all_at(
                 table.register_vanilla(
                     *id,
                     Box::new(crate::components::TripWire {
+                        attached: descriptor.flag("attached"),
                         powered: descriptor.flag("powered"),
                         states,
                     }),
@@ -5172,7 +5179,9 @@ fn is_conductor(descriptor: &DescriptorRef<'_>) -> bool {
     if descriptor.name == "minecraft:soul_sand" {
         return true;
     }
-    if !is_full_cube(descriptor) {
+    // All copper bulbs register isRedstoneConductor = never. A lever
+    // attached to one cannot strongly power a piston through it.
+    if !is_full_cube(descriptor) || descriptor.name.ends_with("copper_bulb") {
         return false;
     }
     !matches!(
@@ -5211,7 +5220,8 @@ fn is_conductor(descriptor: &DescriptorRef<'_>) -> bool {
 /// not a full cube; a retracted one is.
 fn is_full_cube(descriptor: &DescriptorRef<'_>) -> bool {
     match descriptor.name {
-        "minecraft:air" | "minecraft:water" | "minecraft:lava" | "minecraft:bubble_column" => false,
+        "minecraft:air" | "minecraft:light" | "minecraft:water" | "minecraft:lava"
+        | "minecraft:bubble_column" => false,
         // Soul sand's collision column tops at 14/16: not a full cube, so it
         // it does not block hopper suction (isCollisionShapeFullBlock).
         "minecraft:soul_sand" | "minecraft:cobweb" => false,
@@ -6297,6 +6307,8 @@ pub fn intern_companions(registry: &mut StateRegistry) {
             "minecraft:stone_button"
             | "minecraft:oak_button"
             | "minecraft:stone_pressure_plate"
+            | "minecraft:cherry_pressure_plate"
+            | "minecraft:polished_blackstone_pressure_plate"
             | "minecraft:oak_pressure_plate" => {
                 vec![
                     descriptor.with("powered", "false"),

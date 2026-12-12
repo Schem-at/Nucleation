@@ -1454,16 +1454,21 @@ fn cart_insert_one<P: PowerSource>(
 pub struct TripWire {
     /// Whether this state is powered.
     pub powered: bool,
+    /// An attached string has a much thinner sensing box.
+    pub attached: bool,
     /// Unpowered/powered states.
     pub states: StatePair,
 }
 
 impl TripWire {
-    fn occupied(ctx: &TickCtx<'_>, pos: Pos) -> bool {
-        let min = [f64::from(pos.x), f64::from(pos.y), f64::from(pos.z)];
+    fn occupied(&self, ctx: &TickCtx<'_>, pos: Pos) -> bool {
+        // TripWireBlock.SHAPE_ATTACHED and SHAPE_NOT_ATTACHED. Entering
+        // the cell only triggers the check. It does not guarantee contact.
+        let (base, top) = if self.attached { (1.0 / 16.0, 2.5 / 16.0) } else { (0.0, 0.5) };
+        let min = [f64::from(pos.x), f64::from(pos.y) + base, f64::from(pos.z)];
         let max = [
             f64::from(pos.x) + 1.0,
-            f64::from(pos.y) + 0.5,
+            f64::from(pos.y) + top,
             f64::from(pos.z) + 1.0,
         ];
         let items = ctx
@@ -1485,7 +1490,7 @@ impl TripWire {
 
 impl BlockBehaviour for TripWire {
     fn on_entity_inside(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
-        if !self.powered {
+        if !self.powered && self.occupied(ctx, pos) {
             ctx.set(pos, self.states.on);
             ctx.schedule(pos, 10, TickPriority::Normal);
         }
@@ -1495,7 +1500,7 @@ impl BlockBehaviour for TripWire {
         if !self.powered {
             return;
         }
-        if Self::occupied(ctx, pos) {
+        if self.occupied(ctx, pos) {
             ctx.schedule(pos, 10, TickPriority::Normal);
         } else {
             ctx.set(pos, self.states.off);
@@ -2436,10 +2441,13 @@ impl<P: PowerSource> PressurePlate<P> {
         }
         // The entity side. Wooden plates (`Sensitivity.EVERYTHING`) press
         // under any entity; stone (`Sensitivity.MOBS`) under living ones
-        // only — read as "has a measured max health", which admits the mobs
-        // and the armor stand and excludes boats, fireballs and carts.
+        // only, including mounted mobs. Passenger-only kinds are all living
+        // and have no summonable health row. Boats, fireballs and carts do
+        // not count as living even when they have a living passenger.
         ctx.item_entities.others.iter().any(|body| {
-            let living = crate::entity::mob_health(&body.kind).is_some();
+            let living = crate::entity::mob_health(&body.kind).is_some()
+                || crate::entity::entity_behaviour(&body.kind)
+                    .is_some_and(|b| b.motion() == crate::entity_kind::EntityMotion::Passenger);
             (self.senses_items || living) && hit(body.min, body.max)
         })
     }
