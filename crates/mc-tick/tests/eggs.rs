@@ -395,3 +395,90 @@ fn hopper_transfer_does_not_reset_an_adjacent_triggered_dropper() {
         Some(state)
     );
 }
+
+#[test]
+fn an_allay_passenger_can_push_a_later_cart_without_moving_its_own() {
+    let mut sim = world(3953, &[(Pos::new(0, -1, 0), "minecraft:stone")]);
+    let vehicle = sim.spawn_minecart("minecraft:minecart".into(), [0.5, 0.0, 0.5], [0.0; 3]);
+    sim.spawn_authored_rider(
+        vehicle,
+        &SpawnedEntity::Body(SpawnedBody {
+            kind: "minecraft:allay".into(),
+            egg_lay_time: None,
+            leashed: false,
+            pos: [0.0; 3],
+            motion: [0.0; 3],
+            passengers: vec![],
+        }),
+    )
+    .unwrap();
+    sim.spawn_minecart(
+        "minecraft:furnace_minecart".into(),
+        [0.5, f64::from(0.7_f32), 0.15],
+        [0.0; 3],
+    );
+    assert_eq!(sim.step(), StopReason::Completed);
+    assert_eq!(sim.minecarts()[0].pos[2], 0.5);
+    assert_eq!(sim.minecarts()[1].pos[2], 0.15 - f64::from(0.05_f32));
+}
+
+#[test]
+fn powered_skull_changes_are_visible_to_observers() {
+    let skull = Pos::new(0, 0, 0);
+    let watcher = Pos::new(0, -1, 0);
+    let mut sim = world(
+        3953,
+        &[
+            (
+                skull,
+                "minecraft:wither_skeleton_skull[powered=false,rotation=12]",
+            ),
+            (watcher, "minecraft:observer[facing=up,powered=false]"),
+            (Pos::new(3, 3, 3), "minecraft:redstone_block"),
+        ],
+    );
+    let power = sim.registry().get("minecraft:redstone_block").unwrap();
+    sim.place_block(Pos::new(0, 0, 1), power);
+    assert_eq!(
+        sim.registry().descriptor(sim.world().get(skull)),
+        Some("minecraft:wither_skeleton_skull[powered=true,rotation=12]")
+    );
+    assert_eq!(sim.run(2), StopReason::Completed);
+    assert_eq!(
+        sim.registry().descriptor(sim.world().get(watcher)),
+        Some("minecraft:observer[facing=up,powered=true]")
+    );
+}
+
+#[test]
+fn a_piston_stops_at_a_beacon_or_hanging_sign() {
+    for (block, pushed) in [
+        ("minecraft:stone", true),
+        ("minecraft:beacon", false),
+        (
+            "minecraft:cherry_hanging_sign[attached=false,rotation=4,waterlogged=false]",
+            false,
+        ),
+    ] {
+        let pos = Pos::new(0, 0, 1);
+        let mut sim = world(
+            3953,
+            &[
+                (
+                    Pos::new(0, 0, 0),
+                    "minecraft:piston[extended=false,facing=south]",
+                ),
+                (pos, block),
+                (Pos::new(3, 3, 3), "minecraft:redstone_block"),
+            ],
+        );
+        let power = sim.registry().get("minecraft:redstone_block").unwrap();
+        sim.place_block(Pos::new(1, 0, 0), power);
+        assert_eq!(sim.run(4), StopReason::Completed);
+        assert_eq!(
+            sim.registry().descriptor(sim.world().get(pos)) != Some(block),
+            pushed,
+            "{block}"
+        );
+    }
+}

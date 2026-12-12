@@ -535,6 +535,42 @@ do have one, and it is refused by name at dispense time rather than approximated
 half would be easy; the entity half is a whole subsystem, and falling through to
 the default eject would be a plausible wrong answer.
 
+## The 608 quartz door in Java 1.21
+
+The 10×10 door uses an isolated adult chicken in a covered dry cauldron.
+The engine preserves its saved laying timer. Removing the cover or basin
+stops the run because the chicken would then need movement AI. Overlapping
+flocks and mobile chickens are outside this case.
+
+The 1.21 in-world load reconstructs block entity registration within each
+chunk from the absolute positions. A hopper can feed a chest cart just
+before a second hopper extracts from it. A dropper also uses the overlapping
+cart when the block in front has no inventory. The original world origin
+matters. A crop that omits block entities can change the order, and the
+file cannot recover the original timing of separate chunk loads.
+
+An allay can push a neighbouring cart during its passenger tick. Falling
+concrete powder switches a note block from snare to harp, and the observer
+above sees that change. Powered wither skeleton skulls also notify
+observers. Beacons and hanging signs stop piston pushes.
+
+With the external corpus at `$DOOR_CORPUS` or `../door-corpus`, run
+
+```sh
+NUCLEATION_LONG_DOOR_TESTS=1 cargo test --release --locked --no-default-features --features mc-tick --test door_608
+```
+
+The test skips a missing archive. By default it checks the first 700 ticks.
+The long run checks all 1,468 changes in panel count or collision clearance
+against the Java capture. After 40 warmup ticks, input at tick 1 closes
+the panel in 593 ticks. Input at tick 5,001 clears the aperture in 296,444
+ticks. The test follows it through 2,000 consecutive clear samples.
+
+These are aperture measurements. Sparse checks also found an off-panel
+piston one cell apart in 11 samples and a small cart height difference.
+Loose egg trajectories and subsequent laying times vary with random draws.
+The original block and entity state had not returned at the final sample.
+
 ## Glass mechanisms in Java 1.21.6–8 saves
 
 The measured path uses an in-world load with the original coordinates and
