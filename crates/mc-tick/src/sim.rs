@@ -10,6 +10,8 @@
 
 #[path = "eggs.rs"]
 mod eggs;
+#[path = "falling.rs"]
+pub(crate) mod falling;
 #[path = "loaded_tickers.rs"]
 mod loaded_tickers;
 use crate::behaviour::{BehaviourTable, BlockChange, PendingMove, TickCtx};
@@ -634,6 +636,9 @@ impl Simulation {
         }
         for cart in &self.minecarts {
             self.entity_snapshot.insert(cart.id, (cart.pos, false));
+        }
+        for powder in &self.item_entities.powder {
+            self.entity_snapshot.insert(powder.id, (powder.pos, false));
         }
     }
 
@@ -2111,6 +2116,15 @@ impl Simulation {
                 source_piston,
                 parts,
             );
+            for powder in &self.item_entities.powder {
+                let (min, max) = powder.bounds();
+                if crate::piston::moved_shape_displacement(&boxes, sweep.travel, min, max).is_some() {
+                    self.item_entities.refusal.get_or_insert_with(|| {
+                        format!("piston contacts falling concrete powder at {:?}", powder.pos)
+                    });
+                    return;
+                }
+            }
             // Carts first, followed by the other bodies including riders.
             enum Slot {
                 Cart(usize),
@@ -2344,6 +2358,7 @@ impl Simulation {
             && self.item_entities.items.is_empty()
             && self.item_entities.others.is_empty()
             && self.tnts.is_empty()
+            && self.item_entities.powder.is_empty()
             && self.piston_probes.is_empty()
     }
 
@@ -2930,6 +2945,9 @@ impl Simulation {
                 write(body.id, &body.kind, (min, max), false, body.leashed);
             }
         }
+        for powder in &self.item_entities.powder {
+            write(powder.id, "minecraft:falling_block", powder.bounds(), false, false);
+        }
         bodies.truncate(count);
         self.item_entities.others = bodies;
     }
@@ -3330,6 +3348,7 @@ impl Simulation {
             && self.moves.is_empty()
             && self.world.jukebox_ticks.is_empty()
             && self.item_entities.eggs.is_empty()
+            && self.item_entities.powder.is_empty()
             && self.refusal().is_none()
             && !self.bodies.iter().any(|body| matches!(
                 body.physics,
@@ -3412,6 +3431,7 @@ impl Simulation {
     fn emit_entity_events(&mut self) {
         if self.item_entities.items.is_empty()
             && self.minecarts.is_empty()
+            && self.item_entities.powder.is_empty()
             && self.entity_snapshot.is_empty()
         {
             return;
@@ -3434,7 +3454,10 @@ impl Simulation {
             .map(|cart| (cart.id, cart.kind.as_str(), cart.pos, cart.vel));
         // Keep the last *emitted* position for sub-threshold movements.
         // Marking it in place avoids building a second set of live ids.
-        for (id, kind, pos, velocity) in items.chain(carts) {
+        let powder = self.item_entities.powder.iter().map(|p| {
+            (p.id, "minecraft:falling_block", p.pos, [0.0, p.vy, 0.0])
+        });
+        for (id, kind, pos, velocity) in items.chain(carts).chain(powder) {
             use std::collections::hash_map::Entry;
             match self.entity_snapshot.entry(id) {
                 Entry::Occupied(mut entry) => {
@@ -3527,6 +3550,9 @@ impl Simulation {
         }
         for cart in &self.minecarts {
             self.entity_snapshot.insert(cart.id, (cart.pos, false));
+        }
+        for powder in &self.item_entities.powder {
+            self.entity_snapshot.insert(powder.id, (powder.pos, false));
         }
     }
 
@@ -4699,6 +4725,7 @@ impl Simulation {
                     && self.bodies.is_empty()
                     && self.tnts.is_empty()
                     && self.item_entities.eggs.is_empty()
+                    && self.item_entities.powder.is_empty()
                     && self.item_entities.pending_spawns.is_empty()
                 {
                     return None;
@@ -4813,6 +4840,7 @@ impl Simulation {
                 drop(collision);
                 self.tick_hopper_carts();
                 self.tick_tnt_and_bodies();
+                self.tick_powder();
                 if self.refusal().is_some() {
                     return Some(StopReason::Unsupported);
                 }

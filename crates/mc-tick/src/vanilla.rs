@@ -5143,6 +5143,13 @@ pub fn register_all_at(
                     FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE,
                 );
             }
+            n if n.ends_with("_concrete_powder") => {
+                table.register_vanilla(
+                    *id,
+                    Box::new(crate::sim::falling::ConcretePowder),
+                    FLAG_NO_NEIGHBOR | FLAG_HAS_ON_STATE_CHANGED,
+                );
+            }
             n if decor_kind(n).is_some() => {
                 table.register_inert(*id, Inert::new("material"));
             }
