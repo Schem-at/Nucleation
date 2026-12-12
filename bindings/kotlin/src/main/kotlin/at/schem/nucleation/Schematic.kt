@@ -30,6 +30,9 @@ internal interface SchematicLib: Library {
     fun Schematic_from_schematic(data: Slice): ResultPointerInt
     fun Schematic_to_schematic_b64(handle: Pointer, write: Pointer): ResultUnitInt
     fun Schematic_to_schematic_bytes(handle: Pointer): ResultPointerInt
+    fun Schematic_simulation_origin_json(handle: Pointer, write: Pointer): Unit
+    fun Schematic_from_structure_nbt(data: Slice): ResultPointerInt
+    fun Schematic_to_structure_nbt_bytes(handle: Pointer): ResultPointerInt
     fun Schematic_from_snapshot(data: Slice): ResultPointerInt
     fun Schematic_to_snapshot_b64(handle: Pointer, write: Pointer): ResultUnitInt
     fun Schematic_to_snapshot_bytes(handle: Pointer): ResultPointerInt
@@ -353,6 +356,28 @@ class Schematic internal constructor (
             val dataSliceMemory = PrimitiveArrayTools.borrow(data)
 
             val returnVal = lib.Schematic_from_schematic(dataSliceMemory.slice);
+            try {
+                val nativeOkVal = returnVal.getNativeOk();
+                if (nativeOkVal != null) {
+                    val selfEdges: List<Any> = listOf()
+                    val handle = nativeOkVal
+                    val returnOpaque = Schematic(handle, selfEdges, true)
+                    return returnOpaque.ok()
+                } else {
+                    return NucleationErrorError(NucleationError.fromNative(returnVal.getNativeErr()!!)).err()
+                }
+            } finally {
+                dataSliceMemory.close()
+            }
+        }
+        @JvmStatic
+
+        /** Load a binary Java structure (.nbt), including its entities.
+        */
+        fun fromStructureNbt(data: UByteArray): Result<Schematic> {
+            val dataSliceMemory = PrimitiveArrayTools.borrow(data)
+
+            val returnVal = lib.Schematic_from_structure_nbt(dataSliceMemory.slice);
             try {
                 val nativeOkVal = returnVal.getNativeOk();
                 if (nativeOkVal != null) {
@@ -810,6 +835,34 @@ class Schematic internal constructor (
     fun toSchematicBytes(): Result<SchematicBytes> {
 
         val returnVal = lib.Schematic_to_schematic_bytes(handle);
+        val nativeOkVal = returnVal.getNativeOk();
+        if (nativeOkVal != null) {
+            val selfEdges: List<Any> = listOf()
+            val handle = nativeOkVal
+            val returnOpaque = SchematicBytes(handle, selfEdges, true)
+            return returnOpaque.ok()
+        } else {
+            return NucleationErrorError(NucleationError.fromNative(returnVal.getNativeErr()!!)).err()
+        }
+    }
+
+    /** Absolute coordinates of the simulation's local zero as [x,y,z],
+    *or JSON null when the format has no world position information.
+    */
+    fun simulationOriginJson(): String {
+        val write = DW.lib.diplomat_buffer_write_create(0)
+        val returnVal = lib.Schematic_simulation_origin_json(handle, write);
+
+        val returnString = DW.writeToString(write)
+        return returnString
+    }
+
+    /** Write binary Java structure NBT, keeping the simulation origin
+    *when known. The returned bytes can be passed directly to another API.
+    */
+    fun toStructureNbtBytes(): Result<SchematicBytes> {
+
+        val returnVal = lib.Schematic_to_structure_nbt_bytes(handle);
         val nativeOkVal = returnVal.getNativeOk();
         if (nativeOkVal != null) {
             val selfEdges: List<Any> = listOf()

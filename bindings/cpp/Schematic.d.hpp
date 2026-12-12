@@ -193,6 +193,25 @@ public:
   inline diplomat::result<std::unique_ptr<SchematicBytes>, NucleationError> to_schematic_bytes() const;
 
   /**
+   * Absolute coordinates of the simulation's local zero as [x,y,z],
+   * or JSON null when the format has no world position information.
+   */
+  inline std::string simulation_origin_json() const;
+  template<typename W>
+  inline void simulation_origin_json_write(W& writeable_output) const;
+
+  /**
+   * Load a binary Java structure (.nbt), including its entities.
+   */
+  inline static diplomat::result<std::unique_ptr<Schematic>, NucleationError> from_structure_nbt(diplomat::span<const uint8_t> data);
+
+  /**
+   * Write binary Java structure NBT, keeping the simulation origin
+   * when known. The returned bytes can be passed directly to another API.
+   */
+  inline diplomat::result<std::unique_ptr<SchematicBytes>, NucleationError> to_structure_nbt_bytes() const;
+
+  /**
    * Build a schematic from snapshot (fast binary) data.
    */
   inline static diplomat::result<std::unique_ptr<Schematic>, NucleationError> from_snapshot(diplomat::span<const uint8_t> data);

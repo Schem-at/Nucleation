@@ -1770,20 +1770,46 @@ pub mod ffi {
             self.sim.set_rng_seed(seed);
         }
 
-        /// Advance one game tick.
+        /// Advance one game tick. See `run_checked` to propagate stops as errors.
         pub fn step(&mut self) {
-            self.sim.step();
+            let _ = self.run_checked(1);
         }
 
-        /// Advance `ticks` game ticks.
+        /// Advance up to `ticks` game ticks. For new callers, `run_checked`
+        /// additionally propagates any early stop as a simulation error.
         pub fn run(&mut self, ticks: u32) {
-            self.sim.run(u64::from(ticks));
+            let _ = self.run_checked(ticks);
+        }
+
+        /// Advance exactly `ticks` game ticks, or fail with a reason in
+        /// `last_error_detail`. A refused tick does not increment the clock.
+        pub fn run_checked(&mut self, ticks: u32) -> Result<(), NucleationError> {
+            super::clear_last_error();
+            let stop = self.sim.run(u64::from(ticks));
+            if stop != mc_tick::StopReason::Completed {
+                let reason = self.sim.refusal().map(str::to_owned)
+                    .unwrap_or_else(|| format!("{stop:?}"));
+                super::set_last_error(format!("tick {} stopped: {reason}", self.sim.tick_count()));
+                return Err(NucleationError::Simulation);
+            }
+            Ok(())
+        }
+
+        /// Persistent reason for a runtime refusal, empty for a runnable world.
+        /// Restore a checkpoint predating the refusal before continuing.
+        pub fn refusal_detail(&self, out: &mut DiplomatWrite) {
+            let _ = write!(out, "{}", self.sim.refusal().unwrap_or_default());
         }
 
         /// Run until nothing is scheduled or `budget` ticks pass. Returns
         /// whether the world went quiet.
         pub fn run_until_quiescent(&mut self, budget: u32) -> bool {
+            super::clear_last_error();
             self.sim.run_until_quiescent(u64::from(budget));
+            if let Some(reason) = self.sim.refusal() {
+                super::set_last_error(reason.to_owned());
+                return false;
+            }
             self.sim.is_quiescent()
         }
 
@@ -1860,6 +1886,10 @@ pub mod ffi {
             z2: i32,
         ) -> Result<bool, NucleationError> {
             super::clear_last_error();
+            if let Some(reason) = self.sim.refusal() {
+                super::set_last_error(reason.to_owned());
+                return Err(NucleationError::Simulation);
+            }
             let a = mc_tick::Pos::new(x1, y1, z1);
             let b = mc_tick::Pos::new(x2, y2, z2);
             let bounds = self.sim.world().bounds();

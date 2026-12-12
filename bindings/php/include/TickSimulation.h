@@ -40,6 +40,11 @@ void TickSimulation_step(TickSimulation* self);
 
 void TickSimulation_run(TickSimulation* self, uint32_t ticks);
 
+typedef struct TickSimulation_run_checked_result {union { NucleationError err;}; bool is_ok;} TickSimulation_run_checked_result;
+TickSimulation_run_checked_result TickSimulation_run_checked(TickSimulation* self, uint32_t ticks);
+
+void TickSimulation_refusal_detail(const TickSimulation* self, DiplomatWrite* write);
+
 bool TickSimulation_run_until_quiescent(TickSimulation* self, uint32_t budget);
 
 uint32_t TickSimulation_tick_count(const TickSimulation* self);
@@ -55,6 +60,9 @@ void TickSimulation_get_block(const TickSimulation* self, int32_t x, int32_t y, 
 
 typedef struct TickSimulation_has_block_collision_result {union {bool ok; NucleationError err;}; bool is_ok;} TickSimulation_has_block_collision_result;
 TickSimulation_has_block_collision_result TickSimulation_has_block_collision(const TickSimulation* self, int32_t x1, int32_t y1, int32_t z1, int32_t x2, int32_t y2, int32_t z2);
+
+typedef struct TickSimulation_measure_aperture_json_result {union { NucleationError err;}; bool is_ok;} TickSimulation_measure_aperture_json_result;
+TickSimulation_measure_aperture_json_result TickSimulation_measure_aperture_json(TickSimulation* self, int32_t x1, int32_t y1, int32_t z1, int32_t x2, int32_t y2, int32_t z2, uint32_t ticks, uint32_t required_ticks, DiplomatWrite* write);
 
 typedef struct TickSimulation_read_probes_result {union { NucleationError err;}; bool is_ok;} TickSimulation_read_probes_result;
 TickSimulation_read_probes_result TickSimulation_read_probes(const TickSimulation* self, DiplomatStringView positions_json, DiplomatWrite* write);

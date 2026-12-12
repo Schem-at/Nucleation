@@ -27,6 +27,9 @@ Renderer_render_pixels_b64_result Renderer_render_pixels_b64(const Schematic* sc
 typedef struct Renderer_render_png_b64_result {union { NucleationError err;}; bool is_ok;} Renderer_render_png_b64_result;
 Renderer_render_png_b64_result Renderer_render_png_b64(const Schematic* schematic, DiplomatU8View pack_zip, const RenderConfig* config, DiplomatWrite* write);
 
+typedef struct Renderer_render_ticks_to_file_result {union { NucleationError err;}; bool is_ok;} Renderer_render_ticks_to_file_result;
+Renderer_render_ticks_to_file_result Renderer_render_ticks_to_file(const Schematic* schematic, DiplomatU8View pack_zip, const RenderConfig* config, DiplomatStringView plan_json, DiplomatStringView playback_json, DiplomatStringView path, DiplomatWrite* write);
+
 typedef struct Renderer_render_to_file_result {union { NucleationError err;}; bool is_ok;} Renderer_render_to_file_result;
 Renderer_render_to_file_result Renderer_render_to_file(const Schematic* schematic, DiplomatU8View pack_zip, const RenderConfig* config, DiplomatStringView path);
 

@@ -248,7 +248,7 @@ export class TickSimulation {
     }
 
     /**
-     * Advance one game tick.
+     * Advance one game tick. See `run_checked` to propagate stops as errors.
      */
     step() {
     wasm.TickSimulation_step(this.ffiValue);
@@ -261,7 +261,8 @@ export class TickSimulation {
     }
 
     /**
-     * Advance `ticks` game ticks.
+     * Advance up to `ticks` game ticks. For new callers, `run_checked`
+     * additionally propagates any early stop as a simulation error.
      */
     run(ticks) {
     wasm.TickSimulation_run(this.ffiValue, ticks);
@@ -270,6 +271,48 @@ export class TickSimulation {
 
         finally {
             diplomatRuntime.FUNCTION_PARAM_ALLOC.clean();
+        }
+    }
+
+    /**
+     * Advance exactly `ticks` game ticks, or fail with a reason in
+     * `last_error_detail`. A refused tick does not increment the clock.
+     */
+    runChecked(ticks) {
+        const diplomatReceive = new diplomatRuntime.DiplomatReceiveBuf(wasm, 5, 4, true);
+
+
+        const result = wasm.TickSimulation_run_checked(diplomatReceive.buffer, this.ffiValue, ticks);
+
+        try {
+            if (!diplomatReceive.resultFlag) {
+                const cause = new NucleationError(diplomatRuntime.internalConstructor, diplomatRuntime.enumDiscriminant(wasm, diplomatReceive.buffer));
+                throw new globalThis.Error('NucleationError.' + cause.value, { cause });
+            }
+        }
+
+        finally {
+            diplomatRuntime.FUNCTION_PARAM_ALLOC.clean();
+            diplomatReceive.free();
+        }
+    }
+
+    /**
+     * Persistent reason for a runtime refusal, empty for a runnable world.
+     * Restore a checkpoint predating the refusal before continuing.
+     */
+    refusalDetail() {
+        const write = new diplomatRuntime.DiplomatWriteBuf(wasm);
+
+    wasm.TickSimulation_refusal_detail(this.ffiValue, write.buffer);
+
+        try {
+            return write.readString8();
+        }
+
+        finally {
+            diplomatRuntime.FUNCTION_PARAM_ALLOC.clean();
+            write.free();
         }
     }
 
@@ -409,6 +452,35 @@ export class TickSimulation {
         finally {
             diplomatRuntime.FUNCTION_PARAM_ALLOC.clean();
             diplomatReceive.free();
+        }
+    }
+
+    /**
+     * Advance the simulation for `ticks` and report collision clearance
+     * in the inclusive local box. Tick +1 is the first completed tick.
+     * `stable_clear_tick` is null without an obstruction followed by
+     * at least `required_ticks` clear samples through the end.
+     */
+    measureApertureJson(x1, y1, z1, x2, y2, z2, ticks, requiredTicks) {
+        const diplomatReceive = new diplomatRuntime.DiplomatReceiveBuf(wasm, 5, 4, true);
+
+        const write = new diplomatRuntime.DiplomatWriteBuf(wasm);
+
+
+        const result = wasm.TickSimulation_measure_aperture_json(diplomatReceive.buffer, this.ffiValue, x1, y1, z1, x2, y2, z2, ticks, requiredTicks, write.buffer);
+
+        try {
+            if (!diplomatReceive.resultFlag) {
+                const cause = new NucleationError(diplomatRuntime.internalConstructor, diplomatRuntime.enumDiscriminant(wasm, diplomatReceive.buffer));
+                throw new globalThis.Error('NucleationError.' + cause.value, { cause });
+            }
+            return write.readString8();
+        }
+
+        finally {
+            diplomatRuntime.FUNCTION_PARAM_ALLOC.clean();
+            diplomatReceive.free();
+            write.free();
         }
     }
 

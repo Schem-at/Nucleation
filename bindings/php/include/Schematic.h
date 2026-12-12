@@ -83,6 +83,14 @@ Schematic_to_schematic_b64_result Schematic_to_schematic_b64(const Schematic* se
 typedef struct Schematic_to_schematic_bytes_result {union {SchematicBytes* ok; NucleationError err;}; bool is_ok;} Schematic_to_schematic_bytes_result;
 Schematic_to_schematic_bytes_result Schematic_to_schematic_bytes(const Schematic* self);
 
+void Schematic_simulation_origin_json(const Schematic* self, DiplomatWrite* write);
+
+typedef struct Schematic_from_structure_nbt_result {union {Schematic* ok; NucleationError err;}; bool is_ok;} Schematic_from_structure_nbt_result;
+Schematic_from_structure_nbt_result Schematic_from_structure_nbt(DiplomatU8View data);
+
+typedef struct Schematic_to_structure_nbt_bytes_result {union {SchematicBytes* ok; NucleationError err;}; bool is_ok;} Schematic_to_structure_nbt_bytes_result;
+Schematic_to_structure_nbt_bytes_result Schematic_to_structure_nbt_bytes(const Schematic* self);
+
 typedef struct Schematic_from_snapshot_result {union {Schematic* ok; NucleationError err;}; bool is_ok;} Schematic_from_snapshot_result;
 Schematic_from_snapshot_result Schematic_from_snapshot(DiplomatU8View data);
 

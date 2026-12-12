@@ -30,6 +30,9 @@ namespace capi {
     typedef struct Renderer_render_png_b64_result {union { nucleation::capi::NucleationError err;}; bool is_ok;} Renderer_render_png_b64_result;
     Renderer_render_png_b64_result Renderer_render_png_b64(const nucleation::capi::Schematic* schematic, nucleation::diplomat::capi::DiplomatU8View pack_zip, const nucleation::capi::RenderConfig* config, nucleation::diplomat::capi::DiplomatWrite* write);
 
+    typedef struct Renderer_render_ticks_to_file_result {union { nucleation::capi::NucleationError err;}; bool is_ok;} Renderer_render_ticks_to_file_result;
+    Renderer_render_ticks_to_file_result Renderer_render_ticks_to_file(const nucleation::capi::Schematic* schematic, nucleation::diplomat::capi::DiplomatU8View pack_zip, const nucleation::capi::RenderConfig* config, nucleation::diplomat::capi::DiplomatStringView plan_json, nucleation::diplomat::capi::DiplomatStringView playback_json, nucleation::diplomat::capi::DiplomatStringView path, nucleation::diplomat::capi::DiplomatWrite* write);
+
     typedef struct Renderer_render_to_file_result {union { nucleation::capi::NucleationError err;}; bool is_ok;} Renderer_render_to_file_result;
     Renderer_render_to_file_result Renderer_render_to_file(const nucleation::capi::Schematic* schematic, nucleation::diplomat::capi::DiplomatU8View pack_zip, const nucleation::capi::RenderConfig* config, nucleation::diplomat::capi::DiplomatStringView path);
 
@@ -94,6 +97,31 @@ inline nucleation::diplomat::result<std::monostate, nucleation::NucleationError>
     auto result = nucleation::capi::Renderer_render_png_b64(schematic.AsFFI(),
         {pack_zip.data(), pack_zip.size()},
         config.AsFFI(),
+        &write);
+    return result.is_ok ? nucleation::diplomat::result<std::monostate, nucleation::NucleationError>(nucleation::diplomat::Ok<std::monostate>()) : nucleation::diplomat::result<std::monostate, nucleation::NucleationError>(nucleation::diplomat::Err<nucleation::NucleationError>(nucleation::NucleationError::FromFFI(result.err)));
+}
+
+inline nucleation::diplomat::result<std::string, nucleation::NucleationError> nucleation::Renderer::render_ticks_to_file(const nucleation::Schematic& schematic, nucleation::diplomat::span<const uint8_t> pack_zip, const nucleation::RenderConfig& config, std::string_view plan_json, std::string_view playback_json, std::string_view path) {
+    std::string output;
+    nucleation::diplomat::capi::DiplomatWrite write = nucleation::diplomat::WriteFromString(output);
+    auto result = nucleation::capi::Renderer_render_ticks_to_file(schematic.AsFFI(),
+        {pack_zip.data(), pack_zip.size()},
+        config.AsFFI(),
+        {plan_json.data(), plan_json.size()},
+        {playback_json.data(), playback_json.size()},
+        {path.data(), path.size()},
+        &write);
+    return result.is_ok ? nucleation::diplomat::result<std::string, nucleation::NucleationError>(nucleation::diplomat::Ok<std::string>(std::move(output))) : nucleation::diplomat::result<std::string, nucleation::NucleationError>(nucleation::diplomat::Err<nucleation::NucleationError>(nucleation::NucleationError::FromFFI(result.err)));
+}
+template<typename W>
+inline nucleation::diplomat::result<std::monostate, nucleation::NucleationError> nucleation::Renderer::render_ticks_to_file_write(const nucleation::Schematic& schematic, nucleation::diplomat::span<const uint8_t> pack_zip, const nucleation::RenderConfig& config, std::string_view plan_json, std::string_view playback_json, std::string_view path, W& writeable) {
+    nucleation::diplomat::capi::DiplomatWrite write = nucleation::diplomat::WriteTrait<W>::Construct(writeable);
+    auto result = nucleation::capi::Renderer_render_ticks_to_file(schematic.AsFFI(),
+        {pack_zip.data(), pack_zip.size()},
+        config.AsFFI(),
+        {plan_json.data(), plan_json.size()},
+        {playback_json.data(), playback_json.size()},
+        {path.data(), path.size()},
         &write);
     return result.is_ok ? nucleation::diplomat::result<std::monostate, nucleation::NucleationError>(nucleation::diplomat::Ok<std::monostate>()) : nucleation::diplomat::result<std::monostate, nucleation::NucleationError>(nucleation::diplomat::Err<nucleation::NucleationError>(nucleation::NucleationError::FromFFI(result.err)));
 }

@@ -132,6 +132,23 @@ export class Schematic {
     toSchematicBytes(): SchematicBytes;
 
     /**
+     * Absolute coordinates of the simulation's local zero as [x,y,z],
+     * or JSON null when the format has no world position information.
+     */
+    simulationOriginJson(): string;
+
+    /**
+     * Load a binary Java structure (.nbt), including its entities.
+     */
+    static fromStructureNbt(data: Array<number>): Schematic;
+
+    /**
+     * Write binary Java structure NBT, keeping the simulation origin
+     * when known. The returned bytes can be passed directly to another API.
+     */
+    toStructureNbtBytes(): SchematicBytes;
+
+    /**
      * Build a schematic from snapshot (fast binary) data.
      */
     static fromSnapshot(data: Array<number>): Schematic;

@@ -32,6 +32,21 @@ def expect(cond: bool, what: str) -> None:
         print(f"  FAIL {what}")
 
 
+probe = nucleation.Schematic.create("aperture")
+probe.set_block(0, 0, 0, "minecraft:stone")
+encoded = probe.to_structure_nbt_bytes()
+expect(encoded.len() > 0, "binary Java structure export")
+expect(json.loads(probe.simulation_origin_json()) is None, "unknown origin stays unknown")
+watch = nucleation.TickSimulation.from_schematic(
+    probe, nucleation.TickSettleMode.InWorld, 0, 0, 0, ""
+)
+watch.run_checked(1)
+reading = json.loads(watch.measure_aperture_json(0, 0, 0, 0, 0, 0, 4, 2))
+expect(reading["first_blocked_tick"] == 0 and reading["stable_clear_tick"] is None,
+       "a blocked passage yields no record")
+expect(watch.tick_count() == 5 and not watch.refusal_detail(), "measurement advances exactly its window")
+
+
 snbt = (ROOT / "crates/mc-tick/tests/corpus/structures/shulker_pipeline.snbt").read_text()
 sim = nucleation.TickSimulation.from_snbt(
     snbt, nucleation.TickSettleMode.Placement, 0, 0, 0, ""

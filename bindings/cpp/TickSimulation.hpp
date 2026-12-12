@@ -43,6 +43,11 @@ namespace capi {
 
     void TickSimulation_run(diplomat::capi::TickSimulation* self, uint32_t ticks);
 
+    typedef struct TickSimulation_run_checked_result {union { diplomat::capi::NucleationError err;}; bool is_ok;} TickSimulation_run_checked_result;
+    TickSimulation_run_checked_result TickSimulation_run_checked(diplomat::capi::TickSimulation* self, uint32_t ticks);
+
+    void TickSimulation_refusal_detail(const diplomat::capi::TickSimulation* self, diplomat::capi::DiplomatWrite* write);
+
     bool TickSimulation_run_until_quiescent(diplomat::capi::TickSimulation* self, uint32_t budget);
 
     uint32_t TickSimulation_tick_count(const diplomat::capi::TickSimulation* self);
@@ -58,6 +63,9 @@ namespace capi {
 
     typedef struct TickSimulation_has_block_collision_result {union {bool ok; diplomat::capi::NucleationError err;}; bool is_ok;} TickSimulation_has_block_collision_result;
     TickSimulation_has_block_collision_result TickSimulation_has_block_collision(const diplomat::capi::TickSimulation* self, int32_t x1, int32_t y1, int32_t z1, int32_t x2, int32_t y2, int32_t z2);
+
+    typedef struct TickSimulation_measure_aperture_json_result {union { diplomat::capi::NucleationError err;}; bool is_ok;} TickSimulation_measure_aperture_json_result;
+    TickSimulation_measure_aperture_json_result TickSimulation_measure_aperture_json(diplomat::capi::TickSimulation* self, int32_t x1, int32_t y1, int32_t z1, int32_t x2, int32_t y2, int32_t z2, uint32_t ticks, uint32_t required_ticks, diplomat::capi::DiplomatWrite* write);
 
     typedef struct TickSimulation_read_probes_result {union { diplomat::capi::NucleationError err;}; bool is_ok;} TickSimulation_read_probes_result;
     TickSimulation_read_probes_result TickSimulation_read_probes(const diplomat::capi::TickSimulation* self, diplomat::capi::DiplomatStringView positions_json, diplomat::capi::DiplomatWrite* write);
@@ -250,6 +258,26 @@ inline void TickSimulation::run(uint32_t ticks) {
         ticks);
 }
 
+inline diplomat::result<std::monostate, NucleationError> TickSimulation::run_checked(uint32_t ticks) {
+    auto result = diplomat::capi::TickSimulation_run_checked(this->AsFFI(),
+        ticks);
+    return result.is_ok ? diplomat::result<std::monostate, NucleationError>(diplomat::Ok<std::monostate>()) : diplomat::result<std::monostate, NucleationError>(diplomat::Err<NucleationError>(NucleationError::FromFFI(result.err)));
+}
+
+inline std::string TickSimulation::refusal_detail() const {
+    std::string output;
+    diplomat::capi::DiplomatWrite write = diplomat::WriteFromString(output);
+    diplomat::capi::TickSimulation_refusal_detail(this->AsFFI(),
+        &write);
+    return output;
+}
+template<typename W>
+inline void TickSimulation::refusal_detail_write(W& writeable) const {
+    diplomat::capi::DiplomatWrite write = diplomat::WriteTrait<W>::Construct(writeable);
+    diplomat::capi::TickSimulation_refusal_detail(this->AsFFI(),
+        &write);
+}
+
 inline bool TickSimulation::run_until_quiescent(uint32_t budget) {
     auto result = diplomat::capi::TickSimulation_run_until_quiescent(this->AsFFI(),
         budget);
@@ -311,6 +339,37 @@ inline diplomat::result<bool, NucleationError> TickSimulation::has_block_collisi
         y2,
         z2);
     return result.is_ok ? diplomat::result<bool, NucleationError>(diplomat::Ok<bool>(result.ok)) : diplomat::result<bool, NucleationError>(diplomat::Err<NucleationError>(NucleationError::FromFFI(result.err)));
+}
+
+inline diplomat::result<std::string, NucleationError> TickSimulation::measure_aperture_json(int32_t x1, int32_t y1, int32_t z1, int32_t x2, int32_t y2, int32_t z2, uint32_t ticks, uint32_t required_ticks) {
+    std::string output;
+    diplomat::capi::DiplomatWrite write = diplomat::WriteFromString(output);
+    auto result = diplomat::capi::TickSimulation_measure_aperture_json(this->AsFFI(),
+        x1,
+        y1,
+        z1,
+        x2,
+        y2,
+        z2,
+        ticks,
+        required_ticks,
+        &write);
+    return result.is_ok ? diplomat::result<std::string, NucleationError>(diplomat::Ok<std::string>(std::move(output))) : diplomat::result<std::string, NucleationError>(diplomat::Err<NucleationError>(NucleationError::FromFFI(result.err)));
+}
+template<typename W>
+inline diplomat::result<std::monostate, NucleationError> TickSimulation::measure_aperture_json_write(int32_t x1, int32_t y1, int32_t z1, int32_t x2, int32_t y2, int32_t z2, uint32_t ticks, uint32_t required_ticks, W& writeable) {
+    diplomat::capi::DiplomatWrite write = diplomat::WriteTrait<W>::Construct(writeable);
+    auto result = diplomat::capi::TickSimulation_measure_aperture_json(this->AsFFI(),
+        x1,
+        y1,
+        z1,
+        x2,
+        y2,
+        z2,
+        ticks,
+        required_ticks,
+        &write);
+    return result.is_ok ? diplomat::result<std::monostate, NucleationError>(diplomat::Ok<std::monostate>()) : diplomat::result<std::monostate, NucleationError>(diplomat::Err<NucleationError>(NucleationError::FromFFI(result.err)));
 }
 
 inline diplomat::result<std::string, NucleationError> TickSimulation::read_probes(std::string_view positions_json) const {

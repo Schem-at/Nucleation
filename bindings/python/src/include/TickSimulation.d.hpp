@@ -114,14 +114,29 @@ public:
   inline void set_rng_seed(int64_t seed);
 
   /**
-   * Advance one game tick.
+   * Advance one game tick. See `run_checked` to propagate stops as errors.
    */
   inline void step();
 
   /**
-   * Advance `ticks` game ticks.
+   * Advance up to `ticks` game ticks. For new callers, `run_checked`
+   * additionally propagates any early stop as a simulation error.
    */
   inline void run(uint32_t ticks);
+
+  /**
+   * Advance exactly `ticks` game ticks, or fail with a reason in
+   * `last_error_detail`. A refused tick does not increment the clock.
+   */
+  inline nucleation::diplomat::result<std::monostate, nucleation::NucleationError> run_checked(uint32_t ticks);
+
+  /**
+   * Persistent reason for a runtime refusal, empty for a runnable world.
+   * Restore a checkpoint predating the refusal before continuing.
+   */
+  inline std::string refusal_detail() const;
+  template<typename W>
+  inline void refusal_detail_write(W& writeable_output) const;
 
   /**
    * Run until nothing is scheduled or `budget` ticks pass. Returns
@@ -169,6 +184,16 @@ public:
    * Uses the selected version's physics tables and excludes entities.
    */
   inline nucleation::diplomat::result<bool, nucleation::NucleationError> has_block_collision(int32_t x1, int32_t y1, int32_t z1, int32_t x2, int32_t y2, int32_t z2) const;
+
+  /**
+   * Advance the simulation for `ticks` and report collision clearance
+   * in the inclusive local box. Tick +1 is the first completed tick.
+   * `stable_clear_tick` is null without an obstruction followed by
+   * at least `required_ticks` clear samples through the end.
+   */
+  inline nucleation::diplomat::result<std::string, nucleation::NucleationError> measure_aperture_json(int32_t x1, int32_t y1, int32_t z1, int32_t x2, int32_t y2, int32_t z2, uint32_t ticks, uint32_t required_ticks);
+  template<typename W>
+  inline nucleation::diplomat::result<std::monostate, nucleation::NucleationError> measure_aperture_json_write(int32_t x1, int32_t y1, int32_t z1, int32_t x2, int32_t y2, int32_t z2, uint32_t ticks, uint32_t required_ticks, W& writeable_output);
 
   /**
    * Batched block-state reads: `positions_json` is `[[x,y,z], ...]`,

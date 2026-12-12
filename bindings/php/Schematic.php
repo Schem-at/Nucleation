@@ -311,6 +311,38 @@ final class Schematic {
         return new SchematicBytes($result->ok, true);
     }
 
+    public function simulationOriginJson() {
+        $write = Lib::ffi()->diplomat_buffer_write_create(0);
+        Lib::ffi()->Schematic_simulation_origin_json($this->ptr, $write);
+        return Lib::readAndFreeWrite($write);
+    }
+
+    public static function fromStructureNbt(array $data) {
+        $__n0 = count($data);
+        $__view0 = Lib::ffi()->new('DiplomatU8View');
+        if ($__n0 > 0) {
+            $__arr0 = Lib::ffi()->new("uint8_t[" . $__n0 . "]", false);
+            foreach ($data as $__i0 => $__v0) { $__arr0[$__i0] = $__v0; }
+            $__view0->data = \FFI::addr($__arr0[0]);
+        } else {
+            $__view0->data = null;
+        }
+        $__view0->len = $__n0;
+        $result = Lib::ffi()->Schematic_from_structure_nbt($__view0);
+        if (!$result->is_ok) {
+            throw new DiplomatError('NucleationError', $result->err, NucleationError::name($result->err));
+        }
+        return new Schematic($result->ok, true);
+    }
+
+    public function toStructureNbtBytes() {
+        $result = Lib::ffi()->Schematic_to_structure_nbt_bytes($this->ptr);
+        if (!$result->is_ok) {
+            throw new DiplomatError('NucleationError', $result->err, NucleationError::name($result->err));
+        }
+        return new SchematicBytes($result->ok, true);
+    }
+
     public static function fromSnapshot(array $data) {
         $__n0 = count($data);
         $__view0 = Lib::ffi()->new('DiplomatU8View');

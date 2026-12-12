@@ -150,6 +150,19 @@ final class TickSimulation {
         Lib::ffi()->TickSimulation_run($this->ptr, $ticks);
     }
 
+    public function runChecked( $ticks) {
+        $result = Lib::ffi()->TickSimulation_run_checked($this->ptr, $ticks);
+        if (!$result->is_ok) {
+            throw new DiplomatError('NucleationError', $result->err, NucleationError::name($result->err));
+        }
+    }
+
+    public function refusalDetail() {
+        $write = Lib::ffi()->diplomat_buffer_write_create(0);
+        Lib::ffi()->TickSimulation_refusal_detail($this->ptr, $write);
+        return Lib::readAndFreeWrite($write);
+    }
+
     public function runUntilQuiescent( $budget) {
         $ret = Lib::ffi()->TickSimulation_run_until_quiescent($this->ptr, $budget);
         return $ret;
@@ -198,6 +211,15 @@ final class TickSimulation {
             throw new DiplomatError('NucleationError', $result->err, NucleationError::name($result->err));
         }
         return $result->ok;
+    }
+
+    public function measureApertureJson( $x1,  $y1,  $z1,  $x2,  $y2,  $z2,  $ticks,  $required_ticks) {
+        $write = Lib::ffi()->diplomat_buffer_write_create(0);
+        $result = Lib::ffi()->TickSimulation_measure_aperture_json($this->ptr, $x1, $y1, $z1, $x2, $y2, $z2, $ticks, $required_ticks, $write);
+        if (!$result->is_ok) {
+            throw new DiplomatError('NucleationError', $result->err, NucleationError::name($result->err));
+        }
+        return Lib::readAndFreeWrite($write);
     }
 
     public function readProbes(string $positions_json) {

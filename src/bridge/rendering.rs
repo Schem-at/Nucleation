@@ -255,6 +255,49 @@ pub mod ffi {
             Ok(())
         }
 
+        /// Run a tick plan and stream a movie (.mp4, .webm, .mov), GIF
+        /// or PNG poster. Empty pack bytes select the procedural materials.
+        /// Both JSON objects accept {} for defaults. Returns the recording
+        /// report including frame count, world origin and optional clearance.
+        #[diplomat::attr(js, disable)]
+        #[cfg(all(feature = "mc-tick", not(target_arch = "wasm32")))]
+        pub fn render_ticks_to_file(
+            schematic: &Schematic,
+            pack_zip: &[u8],
+            config: &RenderConfig,
+            plan_json: &DiplomatStr,
+            playback_json: &DiplomatStr,
+            path: &DiplomatStr,
+            out: &mut DiplomatWrite,
+        ) -> Result<(), NucleationError> {
+            use crate::meshing::ResourcePackSource;
+            use crate::rendering::ticks::{Playback, TickMovie, TickPlan};
+            crate::bridge::clear_last_error_detail();
+            let path = std::str::from_utf8(path).map_err(|_| NucleationError::InvalidArgument)?;
+            let invalid = |e: serde_json::Error| {
+                crate::bridge::set_last_error_detail(e.to_string());
+                NucleationError::InvalidArgument
+            };
+            let plan: TickPlan = serde_json::from_slice(plan_json).map_err(invalid)?;
+            let playback: Playback = serde_json::from_slice(playback_json).map_err(invalid)?;
+            playback.prepare(&config.0, plan.ticks, std::path::Path::new(path))
+                .map_err(super::render_failed)?;
+            let pack = if pack_zip.is_empty() {
+                ResourcePackSource::builtin_procedural()
+            } else {
+                ResourcePackSource::from_bytes_with_builtin_fallback(pack_zip)
+                    .map_err(super::render_failed)?
+            };
+            let movie = TickMovie::capture(&schematic.0, &pack, &plan).map_err(|detail| {
+                crate::bridge::set_last_error_detail(detail);
+                NucleationError::Simulation
+            })?;
+            let report = movie.render_to_file(&config.0, &playback, std::path::Path::new(path), None)
+                .map_err(super::render_failed)?;
+            let _ = write!(out, "{}", serde_json::json!(report));
+            Ok(())
+        }
+
         /// Render a schematic to a PNG file at `path`.
         pub fn render_to_file(
             schematic: &Schematic,
