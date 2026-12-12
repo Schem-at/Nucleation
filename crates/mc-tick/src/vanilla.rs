@@ -2888,6 +2888,9 @@ impl PowerSource for VanillaRules {
         carts: &[crate::minecart::MinecartState],
         pos: Pos,
     ) -> Option<u8> {
+        if let Some((_, signal)) = world.creaking_hearts.get(&pos) {
+            return Some(*signal);
+        }
         // State-derived reads first: a composter's level is its signal.
         if let Some(level) = self.state_analog.get(&world.get(pos)) {
             return Some(*level);
@@ -3443,6 +3446,7 @@ const IMMOVABLE: &[&str] = &[
     "minecraft:moving_piston",
     "minecraft:piston_head",
     "minecraft:jukebox",
+    "minecraft:creaking_heart",
     "minecraft:furnace",
     "minecraft:blast_furnace",
     "minecraft:smoker",
@@ -3501,7 +3505,6 @@ const INERT: &[&str] = &[
     "minecraft:oak_wood",
     "minecraft:smooth_stone_slab",
     "minecraft:composter",
-    "minecraft:target",
     // Shulker boxes (all sixteen colours plus undyed) are inert too; they
     // match by name pattern in the second registration pass.
     "minecraft:birch_wall_sign",
@@ -4003,8 +4006,8 @@ pub fn register_all_at(
             }
             // A weighted plate carries `power`, not `powered`, and emits that
             // number rather than a flat 15 — see `analog_emission`.
-            n if n.ends_with("_weighted_pressure_plate") => {
-                weighted_plate_power(descriptor).is_some_and(|power| power > 0)
+            n if n.ends_with("_weighted_pressure_plate") || n == "minecraft:target" => {
+                analog_power(descriptor).is_some_and(|power| power > 0)
             }
             n if n.ends_with("_button") || n.ends_with("_pressure_plate") => {
                 descriptor.flag("powered")
@@ -4238,7 +4241,7 @@ pub fn register_all_at(
                 }
             }
             // A weighted plate emits its `power`, not 15.
-            if let Some(power) = weighted_plate_power(descriptor) {
+            if let Some(power) = analog_power(descriptor) {
                 rules.analog_emission.insert(*id, power);
             }
             // A lit torch powers every face but the one below it, and
@@ -4895,6 +4898,13 @@ pub fn register_all_at(
                     FLAG_NO_SHAPE_UPDATE,
                 );
             }
+            "minecraft:creaking_heart" => {
+                table.register_vanilla(
+                    *id,
+                    Box::new(crate::components::CreakingHeart),
+                    FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE | FLAG_HAS_ON_REMOVED,
+                );
+            }
             "minecraft:jukebox" => {
                 table.register_vanilla(
                     *id,
@@ -5087,6 +5097,15 @@ pub fn register_all_at(
                     FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE,
                 );
             }
+            "minecraft:target" => {
+                if let Some(off) = registry.get(&descriptor.with("power", "0")) {
+                    table.register_vanilla(
+                        *id,
+                        Box::new(crate::components::Target { off }),
+                        FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE,
+                    );
+                }
+            }
             // A weighted plate's `power` is the number of entities standing on
             // it — every entity type, items included
             // (`getEntitiesOfClass(Entity.class, ...)`). `maxWeight` is 15 for
@@ -5095,7 +5114,7 @@ pub fn register_all_at(
             // per ten. Captured in `weighted_plates.json`.
             "minecraft:light_weighted_pressure_plate"
             | "minecraft:heavy_weighted_pressure_plate" => {
-                let Some(power) = weighted_plate_power(descriptor) else {
+                let Some(power) = analog_power(descriptor) else {
                     continue;
                 };
                 let mut states = Vec::with_capacity(16);
@@ -5423,9 +5442,9 @@ fn is_button_or_plate(name: &str) -> bool {
     name.ends_with("_button") || name.ends_with("_pressure_plate")
 }
 
-/// A weighted pressure plate's `power`, or `None` for any other block.
-fn weighted_plate_power(descriptor: &DescriptorRef<'_>) -> Option<u8> {
-    if !descriptor.name.ends_with("_weighted_pressure_plate") {
+/// The `power` property of an analog emitter.
+fn analog_power(descriptor: &DescriptorRef<'_>) -> Option<u8> {
+    if !descriptor.name.ends_with("_weighted_pressure_plate") && descriptor.name != "minecraft:target" {
         return None;
     }
     descriptor.get("power").and_then(|p| p.parse().ok())
@@ -5491,34 +5510,55 @@ pub fn validate_dispenser_contents(
     pos: Pos,
     stacks: &[crate::ItemStack],
 ) -> Result<(), String> {
-    let Some(egg) = stacks.iter().find(|s| {
-        let item = s.id.split('[').next().unwrap_or_default();
-        s.count > 0
-            && matches!(
-                item.strip_prefix("minecraft:").unwrap_or(item),
-                "egg" | "blue_egg" | "brown_egg"
-            )
-    }) else {
-        return Ok(());
-    };
+    validate_dispenser_contents_for_version(world, states, pos, stacks, None)
+}
+
+/// Validate a dispenser with its save version. Only horizontal launch into
+/// an adjacent target has a measured trajectory, impact and hatch lifecycle.
+pub fn validate_dispenser_contents_for_version(
+    world: &World,
+    states: &StateRegistry,
+    pos: Pos,
+    stacks: &[crate::ItemStack],
+    version: Option<i32>,
+) -> Result<(), String> {
     let dispenser = DescriptorRef::parse(states.descriptor(world.get(pos)).unwrap_or_default());
     if dispenser.name != "minecraft:dispenser" {
         return Ok(());
     }
-    let target = dispenser
-        .facing()
-        .map(|facing| pos.offset(facing))
-        .filter(|&front| {
-            let block = states.descriptor(world.get(front)).unwrap_or_default();
-            DescriptorRef::parse(block).name == "minecraft:target"
-        })
-        .map(|front| format!(" facing an adjacent target at {front:?}"))
-        .unwrap_or_default();
-    Err(format!(
-        "dispenser at {pos:?}{target} holds {} in slot {}. Egg projectiles, target hits and \
-         hatching live chickens are unsupported",
-        egg.id, egg.slot
-    ))
+    let target = dispenser.facing().map(|d| pos.offset(d)).filter(|&front| {
+        let block = states.descriptor(world.get(front)).unwrap_or_default();
+        DescriptorRef::parse(block).name == "minecraft:target"
+    });
+    for stack in stacks {
+        if stack.count == 0 || !is_projectile_egg(&stack.id) {
+            continue;
+        }
+        if target.is_some() && dispenser.facing().is_some_and(|d| d.axis() != 1)
+            && matches!(stack.id.as_str(), "egg" | "minecraft:egg")
+            && measured_egg_version(version)
+        {
+            continue;
+        }
+        let detail = target.map(|front| format!(" facing an adjacent target at {front:?}"))
+            .unwrap_or_default();
+        return Err(format!(
+            "dispenser at {pos:?}{detail} holds {} in slot {}. Egg projectiles and hatching \
+             require plain eggs, a horizontal launch directly into a target and measured DataVersion \
+             3465, 3578, 3700 or 4058 (got {version:?})",
+            stack.id, stack.slot
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn is_projectile_egg(id: &str) -> bool {
+    let item = id.split('[').next().unwrap_or_default();
+    matches!(item.strip_prefix("minecraft:").unwrap_or(item), "egg" | "blue_egg" | "brown_egg")
+}
+
+pub(crate) fn measured_egg_version(version: Option<i32>) -> bool {
+    matches!(version, Some(3465 | 3578 | 3700 | 4058))
 }
 
 /// What a **dispenser** does with a bucket in its slot.
@@ -5966,6 +6006,7 @@ pub fn is_simulation_component(descriptor: &str) -> bool {
             | "scaffolding"
             | "lectern"
             | "jukebox"
+            | "creaking_heart"
             | "hopper"
             | "dropper"
             | "dispenser"
@@ -6419,8 +6460,9 @@ pub fn intern_companions(registry: &mut StateRegistry) {
                     descriptor.with("powered", "true"),
                 ]
             }
-            // Every count a weighted plate can show.
-            "minecraft:light_weighted_pressure_plate"
+            // Every analog signal strength.
+            "minecraft:target"
+            | "minecraft:light_weighted_pressure_plate"
             | "minecraft:heavy_weighted_pressure_plate" => (0u8..16)
                 .map(|power| descriptor.with("power", &power.to_string()))
                 .collect(),

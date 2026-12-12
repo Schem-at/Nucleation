@@ -195,6 +195,8 @@ pub fn try_build_sim(
     }
     if let Some(version) = motion_data_version {
         sim.set_data_version(version);
+        sim.set_experimental_minecarts(structure.experimental_minecarts);
+        sim.set_experimental_redstone(structure.experimental_redstone);
         sim.set_physics_origin(hash_origin);
     }
     for pos in &structure.block_entities {
@@ -217,7 +219,13 @@ pub fn try_build_sim(
             .to_string();
         let slots = mc_tick::vanilla::container_slots(&name)
             .unwrap_or_else(|| panic!("{label}: {name} has an inventory but no slot count"));
-        mc_tick::vanilla::validate_dispenser_contents(sim.world(), sim.registry(), *pos, stacks)?;
+        mc_tick::vanilla::validate_dispenser_contents_for_version(
+            sim.world(),
+            sim.registry(),
+            *pos,
+            stacks,
+            motion_data_version,
+        )?;
         sim.set_inventory(
             *pos,
             mc_tick::Inventory {
@@ -329,34 +337,32 @@ pub fn try_build_sim(
     for spawned in &structure.entities {
         match spawned {
             mc_tick::structure::SpawnedEntity::Item(item) => {
-                sim.spawn_item(item.item.clone(), item.pos, item.motion, item.pickup_delay);
+                sim.spawn_authored_item(item);
             }
             mc_tick::structure::SpawnedEntity::Minecart(cart) => {
                 let vehicle = sim.spawn_authored_minecart(cart, None);
                 for rider in &cart.passengers {
                     sim.spawn_authored_rider(vehicle, rider)
-                        .unwrap_or_else(|e| panic!("{label}: {e}"));
+                        .map_err(|e| format!("{label}: {e}"))?;
                 }
             }
-            // A case that authors one of these would otherwise run with the
-            // entity missing and quietly "pass". Loud beats silent in a test
-            // harness, so a spawn that refuses still panics rather than
-            // dropping the entity.
             mc_tick::structure::SpawnedEntity::FurnaceMinecart(cart) => {
                 sim.spawn_authored_furnace_minecart(cart, None)
-                    .unwrap_or_else(|e| panic!("{label}: {e}"));
+                    .map_err(|e| format!("{label}: {e}"))?;
             }
             mc_tick::structure::SpawnedEntity::Body(body) => {
                 let vehicle = sim
                     .spawn_authored_body(body)
-                    .unwrap_or_else(|e| panic!("{label}: {e}"));
+                    .map_err(|e| format!("{label}: {e}"))?;
                 for rider in &body.passengers {
                     sim.spawn_authored_rider(vehicle, rider)
-                        .unwrap_or_else(|e| panic!("{label}: {e}"));
+                        .map_err(|e| format!("{label}: {e}"))?;
                 }
             }
         }
     }
+    sim.bind_creaking_hearts(structure)
+        .map_err(|e| format!("{label}: {e}"))?;
     let palette_is_ticker: Vec<bool> = structure
         .palette
         .iter()
@@ -475,6 +481,9 @@ fn run_inner(
     if case.setup > 0 {
         for _ in 0..case.setup {
             sim.step();
+            if let Some(detail) = sim.refusal() {
+                return (sim.tick_count(), Err(format!("{label} setup: {detail}")));
+            }
         }
         sim.record();
         // Re-arm accept test blocks that latched during setup: placement
@@ -843,6 +852,10 @@ fn run_inner(
             }
             if tick < horizon {
                 sim.step();
+                if let Some(detail) = sim.refusal() {
+                    first_failing_tick.get_or_insert(tick);
+                    return Err(format!("{label} tick {tick}: {detail}"));
+                }
             }
         }
 

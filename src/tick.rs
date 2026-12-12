@@ -156,6 +156,8 @@ pub(crate) fn wire_simulation(
     // not something the engine tries to infer. See [`mc_tick::MotionSemantics`].
     if let Some(version) = source_data_version {
         sim.set_data_version(version);
+        sim.set_experimental_minecarts(structure.experimental_minecarts);
+        sim.set_experimental_redstone(structure.experimental_redstone);
     }
     sim.set_physics_origin(hash_origin);
     // The universal actuator, plus anything the caller names.
@@ -194,7 +196,13 @@ pub(crate) fn wire_simulation(
             .to_string();
         let slots = mc_tick::vanilla::container_slots(&name)
             .ok_or_else(|| format!("{name} has an inventory but no slot count"))?;
-        mc_tick::vanilla::validate_dispenser_contents(sim.world(), sim.registry(), *pos, stacks)?;
+        mc_tick::vanilla::validate_dispenser_contents_for_version(
+            sim.world(),
+            sim.registry(),
+            *pos,
+            stacks,
+            source_data_version,
+        )?;
         sim.set_inventory(
             *pos,
             mc_tick::Inventory {
@@ -238,7 +246,7 @@ pub(crate) fn wire_simulation(
     for spawned in &structure.entities {
         match spawned {
             mc_tick::structure::SpawnedEntity::Item(item) => {
-                sim.spawn_item(item.item.clone(), item.pos, item.motion, item.pickup_delay);
+                sim.spawn_authored_item(item);
             }
             mc_tick::structure::SpawnedEntity::Minecart(cart) => {
                 let vehicle = sim.spawn_authored_minecart(cart, None);
@@ -291,6 +299,7 @@ pub(crate) fn wire_simulation(
             refused.join("\n  - ")
         ));
     }
+    sim.bind_creaking_hearts(structure)?;
     for (pos, entry) in &structure.blocks {
         let state = sim.registry().get(&structure.palette[*entry]);
         let is_ticker = state

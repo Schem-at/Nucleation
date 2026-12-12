@@ -903,6 +903,63 @@ pub(crate) fn jukebox_song(item: &str) -> Option<(u8, u32)> {
     })
 }
 
+/// Already-linked heart in a world with a fixed visible moon. Spawning and
+/// daylight transitions require a player or game clock and refuse on load.
+pub(crate) struct CreakingHeart;
+
+impl BlockBehaviour for CreakingHeart {
+    fn on_block_entity_tick(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        let Some((id, signal)) = ctx.world.creaking_hearts.get_mut(&pos) else {
+            ctx.item_entities.refusal.get_or_insert_with(|| format!("unbound creaking heart at {pos:?}"));
+            return;
+        };
+        let Some(body) = ctx.item_entities.others.iter().find(|body| body.id == *id) else {
+            ctx.item_entities.refusal.get_or_insert_with(|| format!("missing creaking rider at heart {pos:?}"));
+            return;
+        };
+        // CreakingHeartBlockEntity.distanceToCreaking uses feet to
+        // Vec3.atBottomCenterOf(heart), including any temporary piston shove.
+        let dx = (body.min[0] + body.max[0]) * 0.5 - (f64::from(pos.x) + 0.5);
+        let dy = body.min[1] - f64::from(pos.y);
+        let dz = (body.min[2] + body.max[2]) * 0.5 - (f64::from(pos.z) + 0.5);
+        let distance = (dx * dx + dy * dy + dz * dz).sqrt();
+        if !distance.is_finite() || distance > 34.0 {
+            ctx.item_entities.refusal.get_or_insert_with(|| format!("creaking at heart {pos:?} can despawn beyond 34 blocks"));
+            return;
+        }
+        let next = 15 - (distance.min(32.0) / 32.0 * 15.0).floor() as u8;
+        if *signal == next {
+            return;
+        }
+        *signal = next;
+        // Level.updateNeighbourForOutputSignal: only comparators hear this.
+        for dir in [Dir::North, Dir::East, Dir::South, Dir::West] {
+            let mut target = pos.offset(dir);
+            if ctx.conductors.get(ctx.world.get(target).raw() as usize).copied().unwrap_or(false) {
+                target = target.offset(dir);
+            }
+            if ctx.states.descriptor(ctx.world.get(target))
+                .is_some_and(|d| d.starts_with("minecraft:comparator["))
+            {
+                ctx.notify(target, dir.opposite());
+            }
+        }
+    }
+
+    fn on_removed(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        ctx.world.creaking_hearts.remove(&pos);
+        ctx.item_entities.refusal.get_or_insert_with(|| format!("removing a linked creaking heart at {pos:?}"));
+    }
+
+    fn ticks_as_block_entity(&self) -> bool {
+        true
+    }
+
+    fn name(&self) -> &'static str {
+        "creaking_heart"
+    }
+}
+
 pub(crate) struct Jukebox;
 
 impl Jukebox {
@@ -1560,6 +1617,21 @@ pub struct Dropper<P: PowerSource> {
     pub power: P,
 }
 
+/// `TargetBlock.tick` resets the signal once per hit window.
+pub(crate) struct Target {
+    pub(crate) off: StateId,
+}
+
+impl BlockBehaviour for Target {
+    fn name(&self) -> &'static str {
+        "target"
+    }
+
+    fn on_scheduled_tick(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        ctx.set(pos, self.off);
+    }
+}
+
 impl<P: PowerSource> Dropper<P> {
     fn has_signal(&self, ctx: &TickCtx<'_>, pos: Pos) -> bool {
         crate::pos::ALL_DIRS.iter().any(|dir| {
@@ -1612,6 +1684,29 @@ impl<P: PowerSource> BlockBehaviour for Dropper<P> {
         let Some((id, count)) = ctx.inventory_slot(pos, slot) else {
             return;
         };
+        if self.dispenser && crate::vanilla::is_projectile_egg(&id) {
+            let target = pos.offset(self.facing);
+            let states = ctx.states;
+            let destination = states.descriptor(ctx.world.get(target)).unwrap_or_default();
+            let version = ctx.item_entities.egg_version;
+            // A hopper can insert an egg, or a piston move the target, after
+            // load-time validation. Never silently eject an ordinary item.
+            if !crate::vanilla::measured_egg_version(version)
+                || !matches!(id.as_str(), "minecraft:egg" | "egg")
+                || self.facing.axis() == 1
+                || destination.split('[').next() != Some("minecraft:target")
+            {
+                ctx.item_entities.refusal.get_or_insert_with(|| format!(
+                    "dispenser at {pos:?}: unsupported {id} launch into {destination} at \
+                     {target:?}, DataVersion {version:?}. Only horizontal launches of a plain \
+                     egg into an adjacent target are measured"
+                ));
+                return;
+            }
+            ctx.item_entities.launch_egg(pos, self.facing);
+            ctx.set_inventory_slot(pos, slot, (count > 1).then(|| (id, count - 1)));
+            return;
+        }
         // `ShulkerBoxDispenseBehavior`: a dispenser holding a shulker box
         // *places* it as a block in front. Facing comes from
         // `DirectionalPlaceContext`: the dispense direction when the block
@@ -1776,6 +1871,17 @@ impl<P: PowerSource> BlockBehaviour for Dropper<P> {
                     }
                 }
                 // Insert refused (every segment full): the item stays put.
+                return;
+            }
+            // DropperBlock also accepts a container minecart overlapping
+            // the facing cell, including one protruding into a cauldron.
+            let center = [front.x, front.y, front.z].map(|c| f64::from(c) + 0.5);
+            if let Some(cart) = ctx.cart_container_at(center) {
+                if let Some(target_slot) = cart_insert_one(ctx, &self.power, cart, &id) {
+                    let carried = ctx.take_slot_contents(pos, slot);
+                    ctx.set_inventory_slot(pos, slot, (count > 1).then(|| (id, count - 1)));
+                    ctx.set_cart_slot_contents(cart, target_slot, carried);
+                }
                 return;
             }
         }

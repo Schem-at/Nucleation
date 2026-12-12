@@ -124,6 +124,9 @@ fn simulate(ws: &Workspace, settle_budget: u64) -> Sim {
         blocks.push((TPos::new(p.x - lo.0, p.y - lo.1, p.z - lo.2), entry));
     }
     let structure = mc_tick::Structure {
+        experimental_minecarts: false,
+        experimental_redstone: false,
+        creaking_hearts: Vec::new(),
         size,
         data_version: None,
         palette,

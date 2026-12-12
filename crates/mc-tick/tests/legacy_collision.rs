@@ -66,6 +66,7 @@ fn a_stand_falls_after_its_support_is_removed_and_restores_with_it() {
     let mut sim = rig(floor, "minecraft:stone");
     let gravity = -0.08 * f64::from(0.98_f32);
     let stand = mc_tick::structure::SpawnedBody {
+        egg_lay_time: None,
         kind: "minecraft:armor_stand".into(),
         pos: [0.5, 1.0, 0.5],
         motion: [0.0, gravity, 0.0],

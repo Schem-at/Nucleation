@@ -616,6 +616,26 @@ pub enum BodyPhysics {
         /// Health left — explosion damage subtracts, zero removes the body.
         hp: f32,
     },
+    /// An adult chicken at rest in a covered cauldron.
+    Hen {
+        /// Feet position on the cauldron floor.
+        pos: [f64; 3],
+        /// Remaining EggLayTime.
+        egg_lay_time: i32,
+    },
+    /// A newly hatched chicken confined by solid blocks.
+    Chick {
+        /// Feet position.
+        pos: [f64; 3],
+        /// Velocity after the last chicken movement tick.
+        vel: [f64; 3],
+        /// Health points, with four at hatch.
+        hp: u8,
+        /// Remaining invulnerability to repeated suffocation hits.
+        hurt_time: u8,
+        /// Death animation progress.
+        death_time: u8,
+    },
     /// Riding a vehicle. `Entity.positionRider` seats the rider at the end
     /// of the vehicle tick. Pistons tick later and move either box separately.
     Rider {
@@ -627,6 +647,8 @@ pub enum BodyPhysics {
         /// Absolute feet position during and after piston sweeps, until
         /// `positionRider` places the rider on the vehicle again.
         piston_pos: Option<[f64; 3]>,
+        /// A non-jockey chicken continues to lay while mounted.
+        egg_lay_time: Option<i32>,
     },
 }
 
@@ -675,10 +697,43 @@ pub enum PendingSpawn {
     },
 }
 
+/// A projectile launched inside a neighbouring target. It hits the target
+/// on its first entity tick, after the dispenser has consumed its item.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ThrownEgg {
+    pub pos: [f64; 3],
+    pub vel: [f64; 3],
+    pub target: Pos,
+    pub axis: usize,
+}
+
+impl EntityInstance {
+    pub(crate) fn bounds(&self, pos: [f64; 3]) -> Option<crate::piston::ShapeBox> {
+        if matches!(self.physics, BodyPhysics::Chick { .. }) {
+            Some(box_at((f64::from(0.2_f32), f64::from(0.35_f32)), pos))
+        } else {
+            body_aabb(&self.kind, pos)
+        }
+    }
+}
+
 /// All item entities plus the id counter — one bundle so the tick context
 /// carries a single handle.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ItemEntities {
+    /// First unmodelled interaction seen by a block or entity handler.
+    pub(crate) refusal: Option<String>,
+    /// The random stream for items being forced out of solid blocks.
+    pub(crate) escape_rng: Option<crate::rng::JavaRandom>,
+    /// 24w33a wire orientation draws are separate from dispenser draws.
+    pub(crate) wire_orientation: Option<crate::rng::JavaRandom>,
+    /// A saved grounded item's motion can identify its rest cycle even if
+    /// the server's numeric entity ids are absent from the file.
+    pub(crate) rest_phase: std::collections::HashMap<u32, u32>,
+    /// Egg launches join the entity list this tick after the existing bodies.
+    pub(crate) eggs: Vec<ThrownEgg>,
+    /// Version for the dispenser launch point and trajectory.
+    pub(crate) egg_version: Option<i32>,
     /// In spawn order, which is also vanilla's entity-list iteration order.
     pub items: Vec<ItemEntityState>,
     /// Non-item entities' boxes, mirrored from the simulation's own lists so
@@ -827,7 +882,7 @@ pub trait CollisionWorld {
 
 /// The web's stuck-speed multiplier, `WebBlock.entityInside`'s
 /// `Vec3(0.25, 0.05f, 0.25)`.
-const WEB_MULTIPLIER: [f64; 3] = [0.25, 0.05000000074505806, 0.25];
+pub(crate) const WEB_MULTIPLIER: [f64; 3] = [0.25, 0.05000000074505806, 0.25];
 
 /// Scan the cells the item's box overlaps and re-arm the stuck multiplier if
 /// any is a cobweb — the `checkInsideBlocks` dispatch that runs with (and, via
@@ -941,6 +996,23 @@ fn apply_bubble_columns(entity: &mut ItemEntityState, world: &dyn CollisionWorld
 
 /// Advance one item entity by one tick. Returns `true` while it lives.
 pub fn tick_item(entity: &mut ItemEntityState, world: &dyn CollisionWorld) -> bool {
+    tick_item_versioned(entity, world, None, None, None)
+}
+
+/// Legacy ItemEntity.tick widened the horizontal drag from a float,
+/// but used a double for vertical velocity.
+pub(crate) fn tick_item_versioned(
+    entity: &mut ItemEntityState,
+    world: &dyn CollisionWorld,
+    version: Option<i32>,
+    rest_phase: Option<u32>,
+    escape_rng: Option<&mut crate::rng::JavaRandom>,
+) -> bool {
+    // Overworld minimum build height (-64), then the 64-block void margin.
+    if matches!(version, Some(3465..=4058)) && entity.pos[1] + world.physics_origin()[1] < -128.0 {
+        entity.removed = true;
+        return false;
+    }
     entity.tick_count += 1;
     if entity.pickup_delay > 0 && entity.pickup_delay != 32767 {
         entity.pickup_delay -= 1;
@@ -966,9 +1038,19 @@ pub fn tick_item(entity: &mut ItemEntityState, world: &dyn CollisionWorld) -> bo
         entity.vel[1] -= ITEM_GRAVITY;
     }
 
+    // A trapdoor can rotate into a resting item. ItemEntity tests its
+    // deflated box before the resting skip, and ignores collisions for the
+    // whole move while intersecting a block.
+    let no_physics = escape_rng.is_some_and(|rng| {
+        if !embedded_item(entity.pos, world) {
+            return false;
+        }
+        escape_block(entity, world, rng);
+        true
+    });
     let horizontal_sqr = entity.vel[0] * entity.vel[0] + entity.vel[2] * entity.vel[2];
     let resting =
-        entity.on_ground && horizontal_sqr <= 1.0e-5 && (entity.tick_count + entity.id) % 4 != 0;
+        entity.on_ground && horizontal_sqr <= 1.0e-5 && (entity.tick_count + rest_phase.unwrap_or(entity.id)) % 4 != 0;
     if resting {
         // Even a rest-skipped tick re-applies block effects from the last
         // movements (`applyEffectsFromBlocksForLastMovements`): a sunk item in
@@ -992,7 +1074,13 @@ pub fn tick_item(entity: &mut ItemEntityState, world: &dyn CollisionWorld) -> bo
             }
             None => entity.vel,
         };
-        move_with_collision(entity, world, movement);
+        if no_physics {
+            for (coordinate, distance) in entity.pos.iter_mut().zip(movement) {
+                *coordinate += distance;
+            }
+        } else {
+            move_with_collision(entity, world, movement);
+        }
         // Bubble columns and webs act during the move (`checkInsideBlocks`),
         // before drag.
         apply_bubble_columns(entity, world);
@@ -1004,7 +1092,11 @@ pub fn tick_item(entity: &mut ItemEntityState, world: &dyn CollisionWorld) -> bo
             ground_drag *= world.friction(below);
         }
         entity.vel[0] *= f64::from(ground_drag);
-        entity.vel[1] *= f64::from(drag);
+        entity.vel[1] *= if matches!(version, Some(3465..=4058)) {
+            0.98
+        } else {
+            f64::from(drag)
+        };
         entity.vel[2] *= f64::from(ground_drag);
         if entity.on_ground && entity.vel[1] < 0.0 {
             entity.vel[1] *= -0.5;
@@ -1022,6 +1114,64 @@ pub fn tick_item(entity: &mut ItemEntityState, world: &dyn CollisionWorld) -> bo
         entity.removed = true;
     }
     !entity.removed
+}
+
+/// ItemEntity's deflated overlap query tests the actual voxel shapes:
+/// a vertical trapdoor intersects the item even when its cell centre is air.
+fn embedded_item(pos: [f64; 3], world: &dyn CollisionWorld) -> bool {
+    let (lo, hi) = item_aabb(pos);
+    let min = lo.map(|x| x + 1.0e-7);
+    let max = hi.map(|x| x - 1.0e-7);
+    let cell_min = min.map(|x| x.floor() as i32);
+    let cell_max = max.map(|x| x.floor() as i32);
+    for x in cell_min[0]..=cell_max[0] {
+        for y in cell_min[1].saturating_sub(1)..=cell_max[1] {
+            for z in cell_min[2]..=cell_max[2] {
+                let cell = Pos::new(x, y, z);
+                let origin = [x, y, z].map(f64::from);
+                let pieces = world.collision_slices(cell, 1);
+                let hit = if pieces.is_empty() {
+                    world.is_solid(cell) && min[1] < origin[1] + world.solid_height(cell)
+                } else {
+                    pieces.iter().any(|(a, b)| (0..3).all(|axis|
+                        min[axis] < b[axis] + origin[axis] && max[axis] > a[axis] + origin[axis]
+                    ))
+                };
+                if hit { return true; }
+            }
+        }
+    }
+    false
+}
+
+/// Entity.moveTowardsClosestSpace chooses the nearest of five open
+/// neighbours. Only the selected axis gets a random kick.
+fn escape_block(item: &mut ItemEntityState, world: &dyn CollisionWorld, rng: &mut crate::rng::JavaRandom) {
+    use crate::pos::Dir;
+    let [x, y, z] = item.pos;
+    let centre = [x, y + ITEM_HEIGHT * 0.5, z];
+    let [i, j, k] = centre.map(|c| c.floor() as i32);
+    let cell = Pos::new(i, j, k);
+    let mut best = (f64::INFINITY, Dir::Up, 1.0_f32);
+    for dir in [Dir::North, Dir::South, Dir::West, Dir::East, Dir::Up] {
+        let neighbour = cell.offset(dir);
+        if world.is_solid(neighbour) && world.solid_height(neighbour) == 1.0
+            && world.collision_slices(neighbour, 1).is_empty() {
+            continue;
+        }
+        let c = centre[usize::from(dir.axis())];
+        let fraction = c - c.floor();
+        let (distance, sign) = if matches!(dir, Dir::South | Dir::East | Dir::Up) {
+            (1.0 - fraction, 1.0)
+        } else {
+            (fraction, -1.0)
+        };
+        if distance < best.0 {
+            best = (distance, dir, sign);
+        }
+    }
+    item.vel = item.vel.map(|v| v * 0.75);
+    item.vel[usize::from(best.1.axis())] = f64::from(best.2 * (rng.next_float() * 0.2 + 0.1));
 }
 
 /// `Entity.getBlockPosBelowThatAffectsMyMovement`: 0.500001 below the feet.
@@ -1071,7 +1221,12 @@ fn move_with_collision(
     let mut clipped_horizontal = [false, false];
     for (index, &axis) in order.iter().enumerate() {
         let clipped = world.clip_block_axis(min, max, axis, movement[axis]);
-        clipped_horizontal[index] = clipped != movement[axis];
+        clipped_horizontal[index] = if world.has_partial_shapes() {
+            // Entity.move uses Mth.equal for horizontal collision.
+            (clipped - movement[axis]).abs() >= 1.0e-5
+        } else {
+            clipped != movement[axis]
+        };
         min[axis] += clipped;
         max[axis] += clipped;
         movement[axis] = clipped;
@@ -1132,8 +1287,14 @@ pub(crate) fn collide_move_among(
         obstacles,
     );
     hit[1] = clipped != movement[1];
-    min[1] += clipped;
-    max[1] += clipped;
+    // Older servers gather possible obstacles from the original box,
+    // expanded only by positive/negative travel. A NaN Y component gives
+    // no expansion. Preserve that Y range for the horizontal sweeps so a
+    // distant block cannot become an obstacle via a NaN-to-zero cast.
+    if !clipped.is_nan() || !world.legacy_cart_physics() {
+        min[1] += clipped;
+        max[1] += clipped;
+    }
     movement[1] = clipped;
     let x_first = movement[0].abs() > movement[2].abs();
     let order: [usize; 2] = if x_first { [0, 2] } else { [2, 0] };

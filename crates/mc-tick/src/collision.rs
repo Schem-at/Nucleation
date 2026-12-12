@@ -18,6 +18,68 @@ pub(crate) struct Shape {
     pub(crate) slices: [Vec<ShapeBox>; 3],
 }
 
+/// Entity.getBlockSpeedFactor applies even to a blocked piston shove.
+/// A supported cart can stand on the edge of a slower block whose cell
+/// does not contain its centre. Probe the thin layer at its feet and choose
+/// the nearest actual support before falling back to the centre column.
+pub(crate) fn cart_speed_factor(
+    world: &crate::World,
+    shapes: &[Shape],
+    solidity: &[bool],
+    pos: [f64; 3],
+    on_ground: bool,
+    landed: impl Fn(Pos) -> Option<StateId>,
+) -> f64 {
+    let at = |p| shapes.get(world.get(p).raw() as usize);
+    let feet = Pos::new(
+        pos[0].floor() as i32,
+        pos[1].floor() as i32,
+        pos[2].floor() as i32,
+    );
+    let slow = f64::from(0.4_f32);
+    if at(feet).is_some_and(|s| s.slow) {
+        return slow;
+    }
+    let y = (pos[1] - f64::from(0.500001_f32)).floor() as i32;
+    let mut below = Pos::new(feet.x, y, feet.z);
+    if on_ground {
+        let (min, max) = crate::minecart::cart_aabb(pos);
+        let mut nearest = f64::INFINITY;
+        for x in min[0].floor() as i32..=max[0].floor() as i32 {
+            for z in min[2].floor() as i32..=max[2].floor() as i32 {
+                let cell = Pos::new(x, y, z);
+                let state = landed(cell).unwrap_or_else(|| world.get(cell)).raw() as usize;
+                let Some(shape) = shapes.get(state) else {
+                    continue;
+                };
+                let base = [x, y, z].map(f64::from);
+                let full = shape.parts.is_empty() && solidity.get(state) == Some(&true);
+                if full
+                    || shape.parts.iter().any(|(lo, hi)| {
+                        lo[1] + base[1] < pos[1]
+                            && hi[1] + base[1] > pos[1] - 1e-6
+                            && [0, 2].into_iter().all(|axis| {
+                                lo[axis] + base[axis] < max[axis]
+                                    && hi[axis] + base[axis] > min[axis]
+                            })
+                    })
+                {
+                    let d = (pos[0] - base[0] - 0.5).powi(2) + (pos[2] - base[2] - 0.5).powi(2);
+                    if d < nearest {
+                        nearest = d;
+                        below = cell;
+                    }
+                }
+            }
+        }
+    }
+    if at(below).is_some_and(|s| s.slow) {
+        slow
+    } else {
+        1.0
+    }
+}
+
 impl Shape {
     fn add(&mut self, [x, y, z, xx, yy, zz]: [i8; 6]) {
         self.parts.push((
@@ -104,10 +166,42 @@ impl Shape {
             "minecraft:chest" | "minecraft:trapped_chest" if d.get("type") == Some("single") => {
                 s.add([1, 0, 1, 15, 14, 15])
             }
+            "minecraft:wither_skeleton_skull" => {
+                s.add([4, 0, 4, 12, 8, 12]);
+                grid = [quarters, &[8], quarters];
+            }
+            "minecraft:cauldron" => {
+                // A dry basin rests on four L-shaped feet, then the floor
+                // occupies 3/16..4/16 and the rim rises to a full block.
+                for x in [0, 12] {
+                    for z in [0, 12] {
+                        let xx = if x == 0 { 0 } else { 14 };
+                        let zz = if z == 0 { 0 } else { 14 };
+                        s.add([x, 0, zz, x + 4, 3, zz + 2]);
+                        s.add([xx, 0, z, xx + 2, 3, z + 4]);
+                    }
+                }
+                s.add([0, 3, 0, 16, 4, 16]);
+                s.rim(4);
+                grid = [eighths, &[3, 4, 8, 12], eighths];
+            }
             "minecraft:composter" => {
                 s.add([0, 0, 0, 16, 2, 16]);
                 s.rim(2);
                 grid = [eighths; 3];
+            }
+            n if n.ends_with("_slab") => match d.get("type") {
+                Some("bottom") => s.add([0, 0, 0, 16, 8, 16]),
+                Some("top") => s.add([0, 8, 0, 16, 16, 16]),
+                _ => return s,
+            },
+            "minecraft:hopper" if facing == Dir::Down => {
+                s.add([6, 0, 6, 10, 4, 10]);
+                s.add([4, 4, 4, 12, 10, 12]);
+                s.add([0, 10, 0, 16, 11, 16]);
+                s.rim(11);
+                let horizontal: &[i8] = &[2, 4, 6, 10, 12, 14];
+                grid = [horizontal, &[4, 10, 11], horizontal];
             }
             "minecraft:hopper" if axis != 1 => {
                 s.add([4, 4, 4, 12, 10, 12]);

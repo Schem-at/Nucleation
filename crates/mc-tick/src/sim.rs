@@ -8,6 +8,8 @@
 //! project via a registry; this module's job is to be the thing whose ordering
 //! is already right when that happens.
 
+#[path = "eggs.rs"]
+mod eggs;
 use crate::behaviour::{BehaviourTable, BlockChange, PendingMove, TickCtx};
 use crate::phase::{Phase, PHASE_ORDER};
 
@@ -193,6 +195,9 @@ pub enum StopReason {
     /// Surfaced rather than swallowed: it means either a pathological build or a
     /// defect in our event handling, and both need to be seen.
     EventChainLimit,
+    /// An interaction encountered at runtime needs unimplemented behaviour.
+    /// See [`Simulation::refusal`] for the cause.
+    Unsupported,
 }
 
 /// One block a piston is currently carrying between two cells.
@@ -371,6 +376,7 @@ pub struct Simulation {
     motion_semantics: crate::motion::MotionSemantics,
     /// Authored passenger seats changed independently of motion loading.
     data_version: Option<i32>,
+    experimental_minecarts: bool,
     /// Entities whose box entered a *retracting* piston's sweep.
     ///
     /// `(tick, entity id)`, appended and never cleared within a run. A tripwire
@@ -577,6 +583,7 @@ impl Simulation {
             bodies: Vec::new(),
             motion_semantics: crate::motion::MotionSemantics::default(),
             data_version: None,
+            experimental_minecarts: false,
             retract_contacts: Vec::new(),
             piston_probes: Vec::new(),
             piston_deltas: std::collections::HashMap::new(),
@@ -746,6 +753,22 @@ impl Simulation {
         self.item_entities.spawn(item, pos, vel, pickup_delay)
     }
 
+    /// Load a saved item, including its remaining lifetime and ground contact.
+    pub fn spawn_authored_item(&mut self, item: &crate::structure::SpawnedItem) -> u32 {
+        let id = self.spawn_item(item.item.clone(), item.pos, item.motion, item.pickup_delay);
+        let spawned = self.item_entities.items.last_mut().expect("just spawned");
+        spawned.age = item.age;
+        spawned.on_ground = item.on_ground;
+        if item.on_ground && item.age > 0 && item.motion[0].powi(2) + item.motion[2].powi(2) <= 1e-5 {
+            // An idle item skips movement for three ticks, accumulating
+            // gravity, then hits the ground and clears vertical velocity.
+            if let Some(phase) = (0..4).find(|&n| item.motion[1] == -f64::from(n) * crate::entity::ITEM_GRAVITY) {
+                self.item_entities.rest_phase.insert(id, phase);
+            }
+        }
+        id
+    }
+
     /// The live item entities.
     pub fn item_entities(&self) -> &[crate::entity::ItemEntityState] {
         &self.item_entities.items
@@ -818,12 +841,17 @@ impl Simulation {
     ///
     /// Behaviours that jitter — dispense trajectories, dispenser slot choice,
     /// destroy drops — draw from it in a fixed order, so a seeded run is
-    /// exactly reproducible. Without a seed the engine uses each
+    /// exactly reproducible. An egg dispenser or laying chicken selects seed
+    /// zero by default. Without a seed the engine otherwise uses each
     /// distribution's mean, which is what the conformance goldens compare
     /// against. Matching a live server draw-for-draw is out of scope: a real
     /// `ServerLevel.random` is shared with the whole world.
     pub fn set_rng_seed(&mut self, seed: i64) {
         self.item_entities.rng = Some(crate::rng::JavaRandom::new(seed));
+        self.item_entities.escape_rng = Some(crate::rng::JavaRandom::new(seed));
+        if let Some(rng) = &mut self.item_entities.wire_orientation {
+            *rng = crate::rng::JavaRandom::new(seed);
+        }
         self.random_rng = crate::rng::JavaRandom::new(seed);
     }
 
@@ -917,16 +945,34 @@ impl Simulation {
     /// Select the save's motion loader and seat offsets before spawning entities.
     pub fn set_data_version(&mut self, version: i32) {
         self.data_version = Some(version);
+        self.item_entities.egg_version = Some(version);
+        if version != 4058 {
+            self.experimental_minecarts = false;
+            self.item_entities.wire_orientation = None;
+        }
         if !self.solidity.is_empty() {
             self.refresh_collision_shapes();
         }
         self.set_motion_semantics(crate::motion::MotionSemantics::for_data_version(version));
     }
 
+    /// Select 24w33a's opt-in off-rail contact model. The structure reader
+    /// rejects experiments on other versions and experimental rail layouts.
+    pub fn set_experimental_minecarts(&mut self, enabled: bool) {
+        self.experimental_minecarts = enabled && self.data_version == Some(4058);
+    }
+
+    /// Select 24w33a's isolated-wire notifications. Connected networks
+    /// require the full experimental propagation algorithm and refuse.
+    pub fn set_experimental_redstone(&mut self, enabled: bool) {
+        self.item_entities.wire_orientation = (enabled && self.data_version == Some(4058))
+            .then(|| crate::rng::JavaRandom::new(0));
+    }
+
     fn refresh_collision_shapes(&mut self) {
-        // 1.20.1 to 1.20.4. The server's voxel partitions are versioned
-        // independently of the visible bounds of the shapes.
-        self.shapes = if matches!(self.data_version, Some(3465..=3700)) {
+        // These versions have measured collision grids. The voxel partitions
+        // are versioned independently of visible shape bounds.
+        self.shapes = if matches!(self.data_version, Some(3465..=3700 | 3953 | 4058 | 4433..=4440)) {
             crate::collision::shapes(&self.registry)
         } else {
             Vec::new()
@@ -993,11 +1039,14 @@ impl Simulation {
         body: &crate::structure::SpawnedBody,
     ) -> Result<u32, String> {
         let motion = self.motion_semantics.load_motion(body.motion, [0.0; 3]);
+        if body.kind == "minecraft:chicken" {
+            return self.spawn_confined_hen(body);
+        }
         // A normal armor stand at rest on a shulker retains one step of
         // gravity. It actually falls when the shulker moves out from under
         // it. Only the measured vertical motion is admitted here.
         if body.kind == "minecraft:armor_stand"
-            && matches!(self.data_version, Some(3465..=3700))
+            && matches!(self.data_version, Some(3465..=3700 | 3953 | 4433..=4440))
             && motion == [0.0, -0.08 * f64::from(0.98_f32), 0.0]
             && !body.leashed
         {
@@ -1074,7 +1123,18 @@ impl Simulation {
             ));
         };
         let rider_kind = rider.kind().to_string();
+        let mut egg_lay_time = None;
         if let crate::structure::SpawnedEntity::Body(body) = rider {
+            egg_lay_time = body.egg_lay_time;
+            if egg_lay_time.is_some()
+                && (rider_kind != "minecraft:chicken"
+                    || !crate::vanilla::measured_egg_version(self.data_version))
+            {
+                return Err(format!(
+                    "EggLayTime on {rider_kind}: no laying behaviour measured for DataVersion {:?}",
+                    self.data_version
+                ));
+            }
             if !body.passengers.is_empty() || body.leashed {
                 return Err(format!(
                     "{rider_kind}: nested Passengers and leashed riders are unsupported"
@@ -1118,6 +1178,9 @@ impl Simulation {
                  guessing one would silently change the simulation."
             ));
         }
+        if egg_lay_time.is_some() {
+            self.item_entities.egg_rng();
+        }
         let id = self.item_entities.next_id;
         self.item_entities.next_id += 1;
         self.bodies.push(crate::entity::EntityInstance {
@@ -1127,12 +1190,35 @@ impl Simulation {
                 vehicle: vehicle_id,
                 seat,
                 piston_pos: None,
+                egg_lay_time,
             },
             // A passenger is held by its seat, not by a rope.
             leashed: false,
         });
         self.refresh_bodies();
         Ok(id)
+    }
+
+    /// Resolve the structure's UUID links after its vehicles and riders have
+    /// spawned in file order. The rider stores an absolute world home.
+    pub fn bind_creaking_hearts(&mut self, structure: &crate::structure::Structure) -> Result<(), String> {
+        if structure.creaking_hearts.is_empty() {
+            return Ok(());
+        }
+        let riders: Vec<_> = self.bodies.iter()
+            .filter(|b| b.kind == "minecraft:creaking")
+            .map(|b| b.id)
+            .collect();
+        for &(pos, ordinal, home) in &structure.creaking_hearts {
+            let absolute = [pos.x, pos.y, pos.z].map(f64::from);
+            let expected = [home.x, home.y, home.z].map(f64::from);
+            if (0..3).any(|i| absolute[i] + self.physics_origin[i] != expected[i]) {
+                return Err(format!("creaking heart at {pos:?} disagrees with rider home_pos {home:?}. Check the world origin"));
+            }
+            let id = *riders.get(ordinal).ok_or_else(|| format!("missing creaking rider for {pos:?}"))?;
+            self.world.creaking_hearts.insert(pos, (id, 0));
+        }
+        Ok(())
     }
 
     /// Spawn an authored furnace minecart.
@@ -1283,6 +1369,7 @@ impl Simulation {
             if self.bodies.iter().any(|body| {
                 body.kind == "minecraft:armor_stand"
                     && matches!(body.physics, crate::entity::BodyPhysics::Ballistic { .. })
+                    || matches!(body.physics, crate::entity::BodyPhysics::Chick { .. })
             }) {
                 supports = self.blocks_in_flight_to_ordinary_motion();
                 for body in &self.bodies {
@@ -1303,6 +1390,16 @@ impl Simulation {
             // (`updateFluidHeightAndDoFluidPushing`, scale 0.0023333333333333335),
             // then move, then a uniform 0.5 drag and a quarter of gravity.
             for body in &mut self.bodies {
+                if matches!(body.physics, crate::entity::BodyPhysics::Chick { .. }) {
+                    if let Err(why) = eggs::tick_chick(body, &collision, &supports, |eye| {
+                        self.registry.descriptor(self.world.get(eye))
+                            .is_some_and(|d| d.starts_with("minecraft:target["))
+                    }) {
+                        self.item_entities.refusal = Some(why);
+                        return;
+                    }
+                    continue;
+                }
                 let kind = body.kind.clone();
                 let crate::entity::BodyPhysics::Ballistic {
                     pos,
@@ -1407,6 +1504,10 @@ impl Simulation {
                     vel[1] = 0.0;
                 }
             }
+            self.bodies.retain(|body| !matches!(
+                body.physics,
+                crate::entity::BodyPhysics::Chick { death_time: 20.., .. }
+            ));
             // A primed TNT cart counts down here; the activator-rail check
             // that primes it lives in the cart loop's wake, below.
             for cart in &mut self.minecarts {
@@ -1579,7 +1680,7 @@ impl Simulation {
                     // around; nothing measured explodes near one.
                     continue;
                 };
-                let Some(bb) = crate::entity::body_aabb(&body.kind, pos) else {
+                let Some(bb) = body.bounds(pos) else {
                     continue;
                 };
                 let eye = pos[1] + (bb.1[1] - bb.0[1]) * 0.85;
@@ -1678,9 +1779,9 @@ impl Simulation {
     /// container block above the cart's head (`suckInItems` checks the cell
     /// at `y + 1`).
     ///
-    /// Not modelled, loudly: the activator-rail disable and item-entity
-    /// vacuuming — nothing measured exercises them, and each belongs in here
-    /// when something does. A double chest above reads as its own half only:
+    /// Loose eggs can be collected when there is no container above.
+    /// Other loose items and activator-rail disabling are unmeasured.
+    /// A double chest above reads as its own half only:
     /// the cart path does not walk segments.
     fn tick_hopper_carts(&mut self) {
         for index in 0..self.minecarts.len() {
@@ -1710,11 +1811,11 @@ impl Simulation {
             let source_cart = if source_block {
                 None
             } else {
-                let center = [
-                    f64::from(above.x) + 0.5,
-                    f64::from(above.y) + 0.5,
-                    f64::from(above.z) + 0.5,
-                ];
+                // Only the block lookup floors coordinates. The entity
+                // search uses the cart's own centre and extends half a
+                // block in each direction, even across a cell boundary.
+                let [x, y, z] = self.minecarts[index].pos;
+                let center = [x, y + 1.5, z];
                 let mut found: Option<usize> = None;
                 for (other, cart) in self.minecarts.iter().enumerate() {
                     if other == index || cart.removed || cart.inventory.is_none() {
@@ -1729,6 +1830,7 @@ impl Simulation {
                     }
                 }
                 if found.is_none() {
+                    self.collect_loose_eggs(index);
                     continue;
                 }
                 found
@@ -1839,6 +1941,7 @@ impl Simulation {
             crate::minecart::cart_container_slots(&kind).map(crate::inventory::Inventory::empty);
         self.minecarts.push(crate::minecart::MinecartState {
             no_gravity: false,
+            web_stuck: false,
             id,
             kind,
             pos,
@@ -1991,6 +2094,10 @@ impl Simulation {
                 }
             }
         }
+        let mut cart_contact = smallvec::SmallVec::<[bool; 32]>::new();
+        if self.experimental_minecarts {
+            cart_contact.resize(self.minecarts.len(), false);
+        }
         for (shover, destination, sweep, progress, source_piston, state) in sweeps {
             let parts = (!self.shapes.is_empty()).then(|| self.carried_shape(state));
             let boxes = crate::piston::shove_shape_with_parts(
@@ -2013,7 +2120,9 @@ impl Simulation {
             }
             for (index, body) in self.bodies.iter().enumerate() {
                 let eligible = match body.physics {
-                    crate::entity::BodyPhysics::Frozen { .. } => true,
+                    crate::entity::BodyPhysics::Frozen { .. }
+                    | crate::entity::BodyPhysics::Hen { .. }
+                    | crate::entity::BodyPhysics::Chick { .. } => true,
                     crate::entity::BodyPhysics::Rider { piston_pos, .. } => piston_pos.is_some(),
                     crate::entity::BodyPhysics::Ballistic { .. } => {
                         body.kind == "minecraft:armor_stand"
@@ -2035,7 +2144,7 @@ impl Simulation {
                         let Some(pos) = self.body_position(body) else {
                             continue;
                         };
-                        let Some((min, max)) = crate::entity::body_aabb(&body.kind, pos) else {
+                        let Some((min, max)) = body.bounds(pos) else {
                             continue;
                         };
                         (body.id, false, min, max)
@@ -2056,7 +2165,29 @@ impl Simulation {
                     );
                 }
                 let mut current = (min, max);
-                let apply = |sim: &mut Self, from: ([f64; 3], [f64; 3]), travel, amount| {
+                let mut apply = |sim: &mut Self, from: ([f64; 3], [f64; 3]), travel: Dir, amount| {
+                    let Some(amount) = amount else {
+                        // When the piston cap swallows a second shove, Entity.move
+                        // returns without updating the collision flags. The outer
+                        // 24w33a AbstractMinecart.move still checks those flags.
+                        if let Slot::Cart(i) = slot {
+                            if sim.experimental_minecarts && cart_contact[i] {
+                                crate::minecart::experimental_contact(&mut sim.minecarts, i);
+                            }
+                        }
+                        return from;
+                    };
+                    let amount = if let Slot::Cart(i) = slot {
+                        let cart = &mut sim.minecarts[i];
+                        if std::mem::take(&mut cart.web_stuck) {
+                            cart.vel = [0.0; 3];
+                            amount * crate::entity::WEB_MULTIPLIER[travel.axis() as usize]
+                        } else {
+                            amount
+                        }
+                    } else {
+                        amount
+                    };
                     let moved = sim.shove(
                         from.0,
                         from.1,
@@ -2080,6 +2211,7 @@ impl Simulation {
                     match &slot {
                         Slot::Cart(index) => {
                             let cart = &mut sim.minecarts[*index];
+                            let mut collision = false;
                             // Entity.move updates ground contact even for a horizontal
                             // piston shove. A blocked move kills the clipped velocity.
                             if !sim.shapes.is_empty() {
@@ -2091,6 +2223,7 @@ impl Simulation {
                                 } else {
                                     (moved[axis] - requested).abs() >= 1e-5
                                 };
+                                collision = hit;
                                 cart.on_ground = axis == 1 && requested < 0.0 && hit;
                                 if hit {
                                     cart.vel[axis] *= 0.0;
@@ -2104,9 +2237,51 @@ impl Simulation {
                                 };
                                 cart.pos[axis] = (cart.pos[axis] + offset + moved[axis]) - offset;
                             }
+                            if !sim.shapes.is_empty() {
+                                let factor = crate::collision::cart_speed_factor(
+                                    &sim.world,
+                                    &sim.shapes,
+                                    &sim.solidity,
+                                    cart.pos,
+                                    cart.on_ground,
+                                    |cell| {
+                                        // Earlier piston block entities that just
+                                        // finished step two have a landed shape.
+                                        sim.moves[..shover].iter().find_map(|m| {
+                                            (m.pos == cell && m.sweep.is_some() && m.resolve_on == tick + 1)
+                                                .then_some(m.state)
+                                        })
+                                    },
+                                );
+                                cart.vel[0] *= factor;
+                                cart.vel[2] *= factor;
+                            }
+                            cart.web_stuck = crate::minecart::touches_cobweb(cart.pos, |cell| {
+                                sim.webs.get(sim.world.get(cell).raw() as usize).copied().unwrap_or(false)
+                            });
+                            if sim.experimental_minecarts {
+                                cart_contact[*index] = collision;
+                                if collision {
+                                    crate::minecart::experimental_contact(&mut sim.minecarts, *index);
+                                }
+                            }
                         }
                         Slot::Body(index) => {
+                            // A vertical piston shove clipped against the ceiling
+                            // cancels the stand's accumulated fall velocity.
+                            if sim.bodies[*index].kind == "minecraft:armor_stand"
+                                && travel.axis() == 1
+                                && moved[1].abs() != amount
+                            {
+                                if let crate::entity::BodyPhysics::Ballistic { vel, .. } =
+                                    &mut sim.bodies[*index].physics
+                                {
+                                    vel[1] *= 0.0;
+                                }
+                            }
                             if let crate::entity::BodyPhysics::Frozen { pos }
+                            | crate::entity::BodyPhysics::Hen { pos, .. }
+                            | crate::entity::BodyPhysics::Chick { pos, .. }
                             | crate::entity::BodyPhysics::Ballistic { pos, .. }
                             | crate::entity::BodyPhysics::Rider {
                                 piston_pos: Some(pos),
@@ -2132,9 +2307,8 @@ impl Simulation {
                     }
                     (nmin, nmax)
                 };
-                if let Some(amount) = self.limit_piston_movement(id, sweep.travel, distance) {
-                    current = apply(self, current, sweep.travel, amount);
-                }
+                let amount = self.limit_piston_movement(id, sweep.travel, distance);
+                current = apply(self, current, sweep.travel, amount);
                 // `fixEntityWithinPistonBase`: after every shove by a retracting
                 // source piston, an entity still overlapping the piston's own
                 // full cell is pushed back out of it, against the head's travel.
@@ -2149,9 +2323,8 @@ impl Simulation {
                         current.1,
                     ) {
                         let out = sweep.travel.opposite();
-                        if let Some(amount) = self.limit_piston_movement(id, out, fix) {
-                            apply(self, current, out, amount);
-                        }
+                        let amount = self.limit_piston_movement(id, out, fix);
+                        apply(self, current, out, amount);
                     }
                 }
             }
@@ -2599,10 +2772,7 @@ impl Simulation {
         if !kind.obstructs_a_cart() {
             return None;
         }
-        Some(crate::entity::box_at(
-            kind.dimensions(),
-            self.body_position(body)?,
-        ))
+        body.bounds(self.body_position(body)?)
     }
 
     fn moving_cart_obstacles(&self) -> smallvec::SmallVec<[CartObstacle; 4]> {
@@ -2612,7 +2782,7 @@ impl Simulation {
             let vehicle = match body.physics {
                 BodyPhysics::Frozen { .. } => continue, // already in the prefix
                 BodyPhysics::Rider { vehicle, .. } => Some(vehicle),
-                BodyPhysics::Ballistic { .. } => None,
+                BodyPhysics::Ballistic { .. } | BodyPhysics::Chick { .. } | BodyPhysics::Hen { .. } => None,
             };
             bodies.push(CartObstacle {
                 body: index,
@@ -2650,11 +2820,14 @@ impl Simulation {
     fn body_position(&self, body: &crate::entity::EntityInstance) -> Option<[f64; 3]> {
         match body.physics {
             crate::entity::BodyPhysics::Frozen { pos }
+            | crate::entity::BodyPhysics::Hen { pos, .. }
+            | crate::entity::BodyPhysics::Chick { pos, .. }
             | crate::entity::BodyPhysics::Ballistic { pos, .. } => Some(pos),
             crate::entity::BodyPhysics::Rider {
                 vehicle,
                 seat,
                 piston_pos,
+                ..
             } => {
                 let vehicle_pos = self
                     .minecarts
@@ -2669,7 +2842,9 @@ impl Simulation {
                             match candidate.physics {
                                 crate::entity::BodyPhysics::Frozen { pos }
                                 | crate::entity::BodyPhysics::Ballistic { pos, .. } => Some(pos),
-                                crate::entity::BodyPhysics::Rider { .. } => None,
+                                crate::entity::BodyPhysics::Rider { .. }
+                                | crate::entity::BodyPhysics::Hen { .. }
+                                | crate::entity::BodyPhysics::Chick { .. } => None,
                             }
                         })
                     })?;
@@ -2744,7 +2919,7 @@ impl Simulation {
                 };
                 // Refused at spawn if the kind had no dimensions, so this cannot
                 // fall back to a guessed box.
-                let Some((min, max)) = crate::entity::body_aabb(&body.kind, pos) else {
+                let Some((min, max)) = body.bounds(pos) else {
                     continue;
                 };
                 // Detector rails select carts, never their riders.
@@ -3134,6 +3309,12 @@ impl Simulation {
         self.events.push(event);
     }
 
+    /// The first unsupported runtime interaction. Steps stay stopped until
+    /// a reset or restore to a checkpoint predating the refusal.
+    pub fn refusal(&self) -> Option<&str> {
+        self.item_entities.refusal.as_deref()
+    }
+
     /// Whether anything is scheduled.
     ///
     /// Quiescence is the natural stopping condition for timing a contraption:
@@ -3144,13 +3325,25 @@ impl Simulation {
             && self.events.is_empty()
             && self.moves.is_empty()
             && self.world.jukebox_ticks.is_empty()
+            && self.item_entities.eggs.is_empty()
+            && self.refusal().is_none()
+            && !self.bodies.iter().any(|body| matches!(
+                body.physics,
+                crate::entity::BodyPhysics::Chick { .. }
+                    | crate::entity::BodyPhysics::Hen { .. }
+                    | crate::entity::BodyPhysics::Rider { egg_lay_time: Some(_), .. }
+            ))
     }
 
     /// Run exactly one tick, walking all ten phases in order.
     pub fn step(&mut self) -> StopReason {
+        if self.refusal().is_some() {
+            return StopReason::Unsupported;
+        }
         self.in_tick = true;
         for phase in PHASE_ORDER {
-            if let Some(stop) = self.run_phase(phase) {
+            let stop = self.run_phase(phase).or_else(|| self.refusal().map(|_| StopReason::Unsupported));
+            if let Some(stop) = stop {
                 // A phase-level failure ends the tick immediately; continuing
                 // would build further state on top of a known-bad tick.
                 self.in_tick = false;
@@ -3174,6 +3367,9 @@ impl Simulation {
 
     /// Run `ticks` ticks, stopping early only on failure.
     pub fn run(&mut self, ticks: u64) -> StopReason {
+        if self.refusal().is_some() {
+            return StopReason::Unsupported;
+        }
         for _ in 0..ticks {
             match self.step() {
                 StopReason::Completed => {}
@@ -3185,6 +3381,9 @@ impl Simulation {
 
     /// Run until nothing is scheduled, or `budget` ticks elapse.
     pub fn run_until_quiescent(&mut self, budget: u64) -> StopReason {
+        if self.refusal().is_some() {
+            return StopReason::Unsupported;
+        }
         for _ in 0..budget {
             if self.is_quiescent() {
                 return StopReason::Quiescent;
@@ -3358,6 +3557,12 @@ impl Simulation {
     /// Give the container at `pos` its contents, and record it as a block
     /// entity.
     pub fn set_inventory(&mut self, pos: Pos, inventory: crate::inventory::Inventory) {
+        if crate::vanilla::measured_egg_version(self.data_version)
+            && inventory.stacks.iter().any(|s| crate::vanilla::is_projectile_egg(&s.id))
+            && self.registry.descriptor(self.world.get(pos)).is_some_and(|d| d.starts_with("minecraft:dispenser["))
+        {
+            self.item_entities.egg_rng();
+        }
         self.block_entities.insert(pos);
         self.inventories.insert(pos, inventory);
     }
@@ -4210,6 +4415,9 @@ impl Simulation {
                         log: self.log.as_mut(),
                     };
                     behaviour.on_scheduled_tick(&mut ctx, entry.pos);
+                    if self.refusal().is_some() {
+                        return Some(StopReason::Unsupported);
+                    }
                     self.propagate();
                     // Off the "will tick this tick" set only once it has run,
                     // so the ticks still queued behind it stay visible.
@@ -4472,9 +4680,26 @@ impl Simulation {
                     && self.item_entities.others.is_empty()
                     && self.bodies.is_empty()
                     && self.tnts.is_empty()
+                    && self.item_entities.eggs.is_empty()
                     && self.item_entities.pending_spawns.is_empty()
                 {
                     return None;
+                }
+                // Entity.rideTick runs the living passenger's tick before
+                // positionRider. In 1.21.6–8 its block effects see the
+                // previous feet position, even after a piston moved only
+                // the vehicle. The new seat still applies to later physics.
+                let mut rider_contacts = Vec::new();
+                if matches!(self.data_version, Some(4433..=4440)) {
+                    for body in &self.bodies {
+                        if matches!(body.physics, crate::entity::BodyPhysics::Rider { .. }) {
+                            if let Some(bounds) = self.body_position(body)
+                                .and_then(|p| crate::entity::body_aabb(&body.kind, p))
+                            {
+                                rider_contacts.push((body.id, bounds));
+                            }
+                        }
+                    }
                 }
                 // Item entities tick in spawn order — vanilla's entity list
                 // order. Merging runs at the captured intervals: every 2 ticks
@@ -4513,21 +4738,30 @@ impl Simulation {
                     let cart_id = self.minecarts[index].id;
                     let passenger =
                         Self::cart_obstacle_bodies(&mut moving, cart_id, &mut obstacles);
-                    crate::minecart::tick_minecart_blocked(
-                        &mut self.minecarts[index],
-                        &collision,
-                        &obstacles,
-                    );
-                    // The push half of the same cart's tick, in the same pass:
-                    // a cart shoves its neighbours the moment it has finished
-                    // moving, before the next cart ticks. That interleaving is
-                    // observable — in `cart_collide` the pushed cart travels on
-                    // its own tick, later the same tick it did the pushing.
-                    crate::minecart::push_neighbours_versioned(
-                        &mut self.minecarts,
-                        index,
-                        matches!(self.data_version, Some(3465..=3700)),
-                    );
+                    if self.experimental_minecarts {
+                        crate::minecart::tick_experimental_off_rail(
+                            &mut self.minecarts,
+                            index,
+                            &collision,
+                            &obstacles,
+                        );
+                    } else {
+                        crate::minecart::tick_minecart_blocked(
+                            &mut self.minecarts[index],
+                            &collision,
+                            &obstacles,
+                        );
+                        // The push half of the same cart's tick, in the same pass:
+                        // a cart shoves its neighbours the moment it has finished
+                        // moving, before the next cart ticks. That interleaving is
+                        // observable — in `cart_collide` the pushed cart travels on
+                        // its own tick, later the same tick it did the pushing.
+                        crate::minecart::push_neighbours_versioned(
+                            &mut self.minecarts,
+                            index,
+                            !self.shapes.is_empty(),
+                        );
+                    }
                     // Neighbour pushes only change velocity. Replacing the next
                     // live cart's box with ours moves the exclusion forward:
                     // [B,C,D] -> [A',C,D] -> [A',B',D] -> [A',B',C'].
@@ -4561,6 +4795,9 @@ impl Simulation {
                 drop(collision);
                 self.tick_hopper_carts();
                 self.tick_tnt_and_bodies();
+                if self.refusal().is_some() {
+                    return Some(StopReason::Unsupported);
+                }
                 let collision = SimCollision {
                     world: &self.world,
                     solidity: &self.solidity,
@@ -4579,8 +4816,17 @@ impl Simulation {
                         continue;
                     }
                     let before = self.item_entities.items[index].pos;
-                    let alive =
-                        crate::entity::tick_item(&mut self.item_entities.items[index], &collision);
+                    let id = self.item_entities.items[index].id;
+                    let escape_rng = matches!(self.data_version, Some(3465..=3700 | 3953 | 4058)).then(|| {
+                        self.item_entities.escape_rng.get_or_insert_with(|| crate::rng::JavaRandom::new(0))
+                    });
+                    let alive = crate::entity::tick_item_versioned(
+                        &mut self.item_entities.items[index],
+                        &collision,
+                        self.data_version,
+                        self.item_entities.rest_phase.get(&id).copied(),
+                        escape_rng,
+                    );
                     if !alive {
                         continue;
                     }
@@ -4597,9 +4843,19 @@ impl Simulation {
                 // *act* next tick, which is when vanilla's entity list picks
                 // up a mid-tick addition.
                 self.drain_pending_spawns();
+                self.tick_eggs();
+                if self.refusal().is_some() {
+                    return Some(StopReason::Unsupported);
+                }
                 // The carts have finished moving, so the box view behaviours
                 // read has to catch up before entityInside runs.
                 self.refresh_bodies();
+                for (id, (min, max)) in &rider_contacts {
+                    if let Some(body) = self.item_entities.others.iter_mut().find(|b| b.id == *id) {
+                        body.min = *min;
+                        body.max = *max;
+                    }
+                }
                 // entityInside: every cell an entity overlaps hears about it —
                 // how a wooden pressure plate notices the item on it, and how a
                 // detector rail notices the cart.
@@ -4670,6 +4926,9 @@ impl Simulation {
                     };
                     behaviour.on_entity_inside(&mut ctx, cell);
                     self.propagate();
+                }
+                if !rider_contacts.is_empty() {
+                    self.refresh_bodies();
                 }
                 None
             }
@@ -5533,6 +5792,7 @@ mod tests {
     fn a_parked_leashed_boat_accepts_only_the_measured_rest_residue() {
         let mut s = sim();
         let fixture = crate::structure::SpawnedBody {
+            egg_lay_time: None,
             kind: "minecraft:oak_boat".to_string(),
             pos: [
                 1.488_202_109_234_411,
@@ -5592,6 +5852,7 @@ mod tests {
     fn a_spawned_boat_reports_whether_it_is_leashed() {
         let mut s = sim();
         let tethered = crate::structure::SpawnedBody {
+            egg_lay_time: None,
             // Pale oak because it is the one boat with a measured seat, and
             // this test needs a vehicle that can actually carry a passenger.
             kind: "minecraft:pale_oak_boat".to_string(),
@@ -5629,6 +5890,7 @@ mod tests {
 
         // A rider is held by its seat; the flag must not leak from the vehicle.
         let passenger = crate::structure::SpawnedEntity::Body(crate::structure::SpawnedBody {
+            egg_lay_time: None,
             kind: "minecraft:silverfish".to_string(),
             pos: tethered.pos,
             motion: [0.0; 3],
@@ -5655,6 +5917,7 @@ mod tests {
     fn the_elevator_boat_seats_its_silverfish_and_rejects_real_travel() {
         let mut s = sim();
         let rider = crate::structure::SpawnedEntity::Body(crate::structure::SpawnedBody {
+            egg_lay_time: None,
             kind: "minecraft:silverfish".to_string(),
             pos: [-103.3125, 4.25, 128.748_073_537_581_1],
             motion: [
@@ -5666,6 +5929,7 @@ mod tests {
             passengers: Vec::new(),
         });
         let fixture = crate::structure::SpawnedBody {
+            egg_lay_time: None,
             kind: "minecraft:pale_oak_boat".to_string(),
             pos: [5.6875, 61.0625, 16.748_073_537_581_092],
             motion: [-5e-324, 0.0, -5.059_650_645_427_016e-6],
@@ -5716,6 +5980,7 @@ mod tests {
 
     fn adult_rider(name: &str) -> crate::structure::SpawnedEntity {
         crate::structure::SpawnedEntity::Body(crate::structure::SpawnedBody {
+            egg_lay_time: None,
             kind: format!("minecraft:{name}"),
             pos: [100.0; 3], // often stale when exported from a different origin
             motion: [0.0, -0.078_400_001_525_878_9, 0.0],
@@ -5971,6 +6236,7 @@ mod tests {
             .spawn_authored_rider(
                 cart,
                 &crate::structure::SpawnedEntity::Body(crate::structure::SpawnedBody {
+                    egg_lay_time: None,
                     kind: "minecraft:blaze".to_string(),
                     // Deliberately nonsense, and deliberately ignored: a rider is
                     // seated from its vehicle, not from the file.
@@ -6031,6 +6297,7 @@ mod tests {
             .spawn_authored_rider(
                 cart,
                 &crate::structure::SpawnedEntity::Body(crate::structure::SpawnedBody {
+                    egg_lay_time: None,
                     kind: "minecraft:blaze".to_string(),
                     pos: [4.0, 2.2, 8.0],
                     motion: [0.0; 3],

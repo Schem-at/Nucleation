@@ -52,6 +52,10 @@ pub struct Structure {
     /// 4903" from "the file says nothing" cannot decide whether to fall back to
     /// its own default.
     pub data_version: Option<i32>,
+    /// Opt-in 24w33a off-rail contact rules. Rails remain unsupported with this flag.
+    pub experimental_minecarts: bool,
+    /// Opt-in 24w33a notifications. Only isolated wires are supported.
+    pub experimental_redstone: bool,
     /// Block state descriptors, indexed by palette entry.
     pub palette: Vec<String>,
     /// Positions with their palette index.
@@ -70,6 +74,9 @@ pub struct Structure {
     /// What a comparator *emits* until it next re-evaluates. A door saved with
     /// its comparators mid-cycle starts from these, not from zero.
     pub comparator_outputs: Vec<(Pos, u8)>,
+    /// Validated (local heart position, ordinal among creaking riders,
+    /// absolute rider home). Resolve the ordinal to a runtime id after spawn.
+    pub creaking_hearts: Vec<(Pos, usize, Pos)>,
     /// Positions that carried an `nbt` compound — i.e. that have a block
     /// entity. `placeInWorld` ends each of these with `BlockEntity.setChanged`,
     /// which pokes neighbouring comparators, so the list is load-bearing even
@@ -246,6 +253,8 @@ pub struct SpawnedFurnaceMinecart {
 /// hand-edited file claim a small fireball is a block tall.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpawnedBody {
+    /// Remaining EggLayTime on a non-jockey chicken. Jockeys never count down.
+    pub egg_lay_time: Option<i32>,
     /// The registry name, e.g. `minecraft:dragon_fireball`.
     pub kind: String,
     /// Spawn position. Ignored while the entity is a rider, whose position
@@ -280,6 +289,10 @@ pub struct SpawnedBody {
 /// One authored item entity.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpawnedItem {
+    /// Saved lifetime in game ticks.
+    pub age: u32,
+    /// Whether the item was resting on a surface.
+    pub on_ground: bool,
     /// Feet-centre position, structure-relative.
     pub pos: [f64; 3],
     /// Initial velocity.
@@ -503,6 +516,9 @@ impl Structure {
 struct Parser<'a> {
     text: &'a [u8],
     at: usize,
+    // Preserve the distinction between a rider without a bound home and a
+    // linked rider whose block or vehicle was left out of an export.
+    creaking_riders: Vec<(Option<[i32; 4]>, Option<Pos>)>,
 }
 
 impl<'a> Parser<'a> {
@@ -510,6 +526,7 @@ impl<'a> Parser<'a> {
         Self {
             text: text.as_bytes(),
             at: 0,
+            creaking_riders: Vec::new(),
         }
     }
 
@@ -786,6 +803,21 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn int_array_exact<const N: usize>(&mut self) -> Result<[i32; N], StructureError> {
+        let mut values = [0; N];
+        let array = self.int_array()?;
+        if array.len() != N {
+            return self.err(format!("expected {N} integers"));
+        }
+        for (dst, src) in values.iter_mut().zip(array) {
+            let Ok(n) = i32::try_from(src) else {
+                return self.err("integer outside signed 32-bit range");
+            };
+            *dst = n;
+        }
+        Ok(values)
+    }
+
     /// Skip a trailing NBT type letter (`d`, `f`, `b`, …) if one is present.
     fn eat_type_suffix(&mut self) {
         if self.at < self.text.len() && (self.text[self.at] as char).is_alphabetic() {
@@ -964,8 +996,10 @@ impl<'a> Parser<'a> {
         self.eat(b'{')?;
         let mut id = String::new();
         let mut unsupported = None;
+        let mut uuid = None;
+        let mut home = None;
         let mut chicken_jockey = false;
-        let mut egg_timer = false;
+        let mut egg_timer = None;
         let mut pos: Option<[f64; 3]> = None;
         let mut motion = [0.0f64; 3];
         loop {
@@ -1013,10 +1047,18 @@ impl<'a> Parser<'a> {
                         unsupported = Some("baby rider dimensions and seat are unmeasured");
                     }
                 }
+                "UUID" => uuid = Some(self.int_array_exact::<4>()?),
+                "home_pos" => {
+                    let [x, y, z] = self.int_array_exact()?;
+                    home = Some(Pos::new(x, y, z));
+                }
                 "IsChickenJockey" => chicken_jockey = self.boolean()?,
                 "EggLayTime" => {
-                    self.int()?;
-                    egg_timer = true;
+                    egg_timer = Some(i32::try_from(self.int()?).map_err(|_| StructureError::UnsupportedEntityState {
+                        entity_type: "minecraft:chicken".into(),
+                        reason: "EggLayTime outside signed 32-bit range",
+                        offset: self.at,
+                    })?);
                 }
                 "Peek" | "peek" | "AttachFace" | "attach_face" => {
                     if self.int()? != 0 {
@@ -1046,12 +1088,10 @@ impl<'a> Parser<'a> {
         // Chicken.aiStep checks the jockey flag before decrementing EggLayTime.
         // Riding a minecart does not stop egg laying. If the timer is absent,
         // the constructor's random timer survives readAdditionalSaveData.
-        if id == "minecraft:chicken" && !chicken_jockey && unsupported.is_none() {
-            unsupported = Some(if egg_timer {
-                "EggLayTime on a non-jockey rider requires egg laying and item motion"
-            } else {
-                "non-jockey rider generates a random EggLayTime and can lay eggs"
-            });
+        if id != "minecraft:chicken" || chicken_jockey {
+            egg_timer = None;
+        } else if egg_timer.is_none() && unsupported.is_none() {
+            unsupported = Some("missing EggLayTime on a non-jockey rider");
         }
         if let Some(reason) = unsupported {
             return Err(StructureError::UnsupportedEntityState {
@@ -1063,6 +1103,9 @@ impl<'a> Parser<'a> {
         let Some(pos) = pos else {
             return self.err("passenger entity needs `Pos`");
         };
+        if id == "minecraft:creaking" {
+            self.creaking_riders.push((uuid, home));
+        }
         // Only mounted bodies are supported here. A nested minecart or
         // item would also need its independent physics and inventory.
         match crate::entity::entity_behaviour(&id).map(crate::entity_kind::EntityBehaviour::motion)
@@ -1071,6 +1114,7 @@ impl<'a> Parser<'a> {
                 crate::entity_kind::EntityMotion::Frozen
                 | crate::entity_kind::EntityMotion::Passenger,
             ) => Ok(SpawnedEntity::Body(SpawnedBody {
+                egg_lay_time: egg_timer,
                 kind: id,
                 pos,
                 motion,
@@ -1106,6 +1150,9 @@ impl<'a> Parser<'a> {
         let mut motion = [0.0f64; 3];
         let mut item: Option<(String, u8)> = None;
         let mut pickup_delay = 0u32;
+        let mut egg_lay_time = None;
+        let mut jockey = false;
+        let mut age = 0;
         let mut entity_items: Vec<crate::inventory::ItemStack> = Vec::new();
         let mut fuel = 0u32;
         let mut push = [0.0f64; 2];
@@ -1156,6 +1203,9 @@ impl<'a> Parser<'a> {
                             "NoGravity" => no_gravity = self.boolean()?,
                             "Marker" | "Small" => nonstandard_stand |= self.boolean()?,
                             "PickupDelay" => pickup_delay = self.int()? as u32,
+                            "Age" => age = self.int()?,
+                            "EggLayTime" => egg_lay_time = i32::try_from(self.int()?).ok(),
+                            "IsChickenJockey" => jockey = self.boolean()?,
                             // `Rotation: [yaw, pitch]`. Only yaw matters here:
                             // it is the gate on cart-cart pushing.
                             "Rotation" => {
@@ -1217,6 +1267,13 @@ impl<'a> Parser<'a> {
             }
         }
         let behaviour = crate::entity::entity_behaviour(&entity_id);
+        if entity_id == "minecraft:item" && !(0..=i16::MAX as i64).contains(&age) {
+            return Err(StructureError::UnsupportedEntityState {
+                entity_type: entity_id,
+                reason: "negative or out-of-range dropped item Age",
+                offset: self.at,
+            });
+        }
         if entity_id == "minecraft:armor_stand"
             && (nonstandard_stand || (no_gravity && motion != [0.0; 3]))
         {
@@ -1257,6 +1314,8 @@ impl<'a> Parser<'a> {
         match behaviour.map(crate::entity_kind::EntityBehaviour::motion) {
             Some(crate::entity_kind::EntityMotion::Item) => match (pos, item) {
                 (Some(pos), Some(item)) => Ok(SpawnedEntity::Item(SpawnedItem {
+                    age: age as u32,
+                    on_ground,
                     pos,
                     motion,
                     item,
@@ -1264,6 +1323,25 @@ impl<'a> Parser<'a> {
                 })),
                 _ => self.err("item entity needs `pos` and `Item`"),
             },
+            Some(crate::entity_kind::EntityMotion::Passenger) if entity_id == "minecraft:chicken" => {
+                if egg_lay_time.is_none() || jockey || !on_ground || no_gravity || leashed
+                    || health != 4.0 || age < 0 || motion != [0.0, -0.08 * f64::from(0.98_f32), 0.0] {
+                    return Err(StructureError::UnsupportedEntityState {
+                        entity_type: entity_id,
+                        reason: "free-standing chicken needs movement AI unless it is a healthy adult at rest inside a covered cauldron with saved EggLayTime",
+                        offset: self.at,
+                    });
+                }
+                let Some(pos) = pos else { return self.err("chicken needs pos") };
+                Ok(SpawnedEntity::Body(SpawnedBody {
+                    egg_lay_time,
+                    kind: entity_id,
+                    pos,
+                    motion,
+                    leashed,
+                    passengers,
+                }))
+            }
             Some(crate::entity_kind::EntityMotion::Passenger) => Err(StructureError::UnsupportedEntityState {
                 entity_type: entity_id,
                 reason: "free-standing mob requires movement and AI, only a minecart passenger is supported",
@@ -1271,6 +1349,7 @@ impl<'a> Parser<'a> {
             }),
             Some(crate::entity_kind::EntityMotion::Frozen) => match pos {
                 Some(pos) => Ok(SpawnedEntity::Body(SpawnedBody {
+                    egg_lay_time: None,
                     kind: entity_id,
                     pos,
                     motion,
@@ -1357,6 +1436,7 @@ impl<'a> Parser<'a> {
             Option<u8>,
             Option<String>,
             Option<u16>,
+            Option<[i32; 4]>,
         ),
         StructureError,
     > {
@@ -1365,15 +1445,18 @@ impl<'a> Parser<'a> {
         let mut output_signal = None;
         let mut command = None;
         let mut blocked_slots = None;
+        let mut creaking = None;
         loop {
             if self.peek() == Some(b'}') {
                 self.at += 1;
-                return Ok((items, output_signal, command, blocked_slots));
+                return Ok((items, output_signal, command, blocked_slots, creaking));
             }
             let key = self.key()?;
             self.eat(b':')?;
             if key == "OutputSignal" {
                 output_signal = Some(self.int()? as u8);
+            } else if key == "creaking" {
+                creaking = Some(self.int_array_exact()?);
             } else if key == "Command" {
                 command = Some(self.string()?).filter(|c| !c.is_empty());
             } else if key == "Items" {
@@ -1635,6 +1718,9 @@ impl<'a> Parser<'a> {
         let mut commands: Vec<(Pos, String)> = Vec::new();
         let mut entities: Vec<SpawnedEntity> = Vec::new();
         let mut data_version: Option<i32> = None;
+        let mut experiments = Vec::new();
+        let mut fixed_day_time = None;
+        let mut heart_uuids = std::collections::HashMap::new();
 
         loop {
             if self.peek() == Some(b'}') {
@@ -1651,25 +1737,22 @@ impl<'a> Parser<'a> {
                 // sanitises the NaN velocities an older nan-cart door is glued
                 // together by.
                 "DataVersion" => data_version = Some(self.int()? as i32),
+                "fixed_day_time" => fixed_day_time = Some(self.int()?),
                 "enabled_features" => {
                     self.eat(b'[')?;
-                    let mut unsupported = Vec::new();
                     while self.peek() != Some(b']') {
                         let feature = self.string()?;
                         if matches!(
                             feature.as_str(),
                             "minecraft:minecart_improvements" | "minecraft:redstone_experiments"
                         ) {
-                            unsupported.push(feature);
+                            experiments.push(feature);
                         }
                         if self.peek() == Some(b',') {
                             self.at += 1;
                         }
                     }
                     self.at += 1;
-                    if !unsupported.is_empty() {
-                        return Err(StructureError::UnsupportedFeatures(unsupported.join(", ")));
-                    }
                 }
                 "size" => {
                     let [x, y, z] = self.int_triple("size")?;
@@ -1719,6 +1802,7 @@ impl<'a> Parser<'a> {
                         let mut command: Option<String> = None;
                         let mut blocked_slots: Option<u16> = None;
                         let mut has_nbt = false;
+                        let mut creaking = None;
                         loop {
                             if self.peek() == Some(b'}') {
                                 self.at += 1;
@@ -1738,6 +1822,7 @@ impl<'a> Parser<'a> {
                                     output_signal = parsed.1;
                                     command = parsed.2;
                                     blocked_slots = parsed.3;
+                                    creaking = parsed.4;
                                     has_nbt = true;
                                 }
                                 _ => self.skip_value()?,
@@ -1757,6 +1842,9 @@ impl<'a> Parser<'a> {
                                 }
                                 if has_nbt {
                                     block_entities.push(p);
+                                }
+                                if let Some(uuid) = creaking {
+                                    heart_uuids.insert(p, uuid);
                                 }
                                 if let Some(signal) = output_signal {
                                     comparator_outputs.push((p, signal));
@@ -1780,11 +1868,106 @@ impl<'a> Parser<'a> {
             }
         }
 
+        // Flags and DataVersion can occur in either order in structure SNBT.
+        if !experiments.is_empty() && data_version != Some(4058) {
+            return Err(StructureError::UnsupportedFeatures(experiments.join(", ")));
+        }
+        let palette = palette.ok_or(StructureError::Missing("palette"))?;
+        let blocks = blocks.ok_or(StructureError::Missing("blocks"))?;
+        let experimental_minecarts = experiments
+            .iter()
+            .any(|f| f == "minecraft:minecart_improvements");
+        let experimental_dust = experiments
+            .iter()
+            .any(|f| f == "minecraft:redstone_experiments");
+        if experimental_minecarts || experimental_dust {
+            let mut dust = std::collections::HashSet::new();
+            for (pos, index) in &blocks {
+                // A missing palette entry is diagnosed by Structure::parse.
+                let Some(state) = palette.get(*index) else {
+                    continue;
+                };
+                let block = state.split('[').next().unwrap_or_default();
+                if experimental_minecarts
+                    && matches!(
+                        block,
+                        "minecraft:rail"
+                            | "minecraft:powered_rail"
+                            | "minecraft:activator_rail"
+                            | "minecraft:detector_rail"
+                    )
+                {
+                    return Err(StructureError::UnsupportedFeatures(
+                        "minecraft:minecart_improvements on rails (24w33a supports off-rail carts only)".into(),
+                    ));
+                }
+                // A lone wire recomputes from its direct sources. Networks can
+                // propagate power and updates in a different order. Include
+                // potential steps even where a piston can change the support.
+                if experimental_dust && block == "minecraft:redstone_wire" {
+                    let (x, y, z) = (i64::from(pos.x), i64::from(pos.y), i64::from(pos.z));
+                    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                        if (-1..=1).any(|dy| dust.contains(&(x + dx, y + dy, z + dz))) {
+                            return Err(StructureError::UnsupportedFeatures(
+                                "minecraft:redstone_experiments on connected dust (24w33a supports isolated wires only)".into(),
+                            ));
+                        }
+                    }
+                    dust.insert((x, y, z));
+                }
+            }
+        }
+
+        let mut creaking_hearts = Vec::new();
+        if !self.creaking_riders.is_empty() || !heart_uuids.is_empty()
+            || palette.iter().any(|s| s.starts_with("minecraft:creaking_heart"))
+        {
+            let refuse = |reason| StructureError::UnsupportedEntityState {
+                entity_type: "minecraft:creaking_heart".into(),
+                reason,
+                offset: self.at,
+            };
+            let mut links = std::collections::HashMap::new();
+            for (i, &(uuid, home)) in self.creaking_riders.iter().enumerate() {
+                if let Some(home) = home {
+                    let uuid = uuid.ok_or_else(|| refuse("creaking rider with home_pos needs its UUID"))?;
+                    if links.insert(uuid, (i, home)).is_some() {
+                        return Err(refuse("duplicate creaking rider UUID"));
+                    }
+                }
+            }
+            for &(pos, entry) in &blocks {
+                let Some(state) = palette.get(entry) else { continue };
+                if state.split('[').next() != Some("minecraft:creaking_heart") {
+                    continue;
+                }
+                // Level.isMoonVisible in 1.21.6 checks these inclusive bounds.
+                // A linked heart remains awake even without logs on either side.
+                if !matches!(data_version, Some(4433..=4440))
+                    || !state.contains("creaking_heart_state=awake")
+                    || !fixed_day_time.is_some_and(|t| (12600..=23400).contains(&(t % 24000)))
+                {
+                    return Err(refuse("requires an awake heart at fixed Overworld night in 1.21.6-pre4 through 1.21.8"));
+                }
+                let uuid = heart_uuids.remove(&pos).ok_or_else(|| refuse("heart has no creaking UUID"))?;
+                let (ordinal, home) = links.remove(&uuid).ok_or_else(|| {
+                    refuse("heart UUID must identify a loaded creaking rider with home_pos")
+                })?;
+                creaking_hearts.push((pos, ordinal, home));
+            }
+            if !links.is_empty() || !heart_uuids.is_empty() {
+                return Err(refuse("creaking rider and heart must both be present in the crop"));
+            }
+        }
+
         Ok(Structure {
+            creaking_hearts,
             data_version,
+            experimental_minecarts,
+            experimental_redstone: experimental_dust,
             size: size.ok_or(StructureError::Missing("size"))?,
-            palette: palette.ok_or(StructureError::Missing("palette"))?,
-            blocks: blocks.ok_or(StructureError::Missing("blocks"))?,
+            palette,
+            blocks,
             inventories,
             inventory_blocked_slots,
             comparator_outputs,
@@ -2063,7 +2246,7 @@ mod tests {
     }
 
     #[test]
-    fn an_adult_chicken_rider_needs_the_non_laying_jockey_flag() {
+    fn chicken_rider_keeps_the_timer_only_when_not_a_jockey() {
         let parse = |fields: &str| {
             let text = format!(
                 r#"{{size:[1,1,1],palette:[],blocks:[],entities:[{{pos:[0,0,0],
@@ -2071,36 +2254,36 @@ mod tests {
             );
             Structure::parse(&text)
         };
-        for fields in [
-            "EggLayTime:1, IsChickenJockey:0b,",
-            "IsChickenJockey:false, EggLayTime:0,",
-            "EggLayTime:12000, NoAI:1b,",
-            "",
+        for (fields, expected) in [
+            ("EggLayTime:1, IsChickenJockey:0b,", Some(1)),
+            ("IsChickenJockey:false, EggLayTime:0,", Some(0)),
+            ("EggLayTime:12000, NoAI:1b,", Some(12000)),
+            ("IsChickenJockey:true, EggLayTime:1,", None),
+            ("EggLayTime:1, IsChickenJockey:1b,", None),
         ] {
-            let err = parse(fields).unwrap_err();
-            assert!(
-                matches!(&err, StructureError::UnsupportedEntityState { entity_type, reason, .. }
-                    if entity_type == "minecraft:chicken" && reason.contains("EggLayTime")),
-                "{err}"
-            );
+            let structure = parse(fields).unwrap();
+            let SpawnedEntity::Minecart(cart) = &structure.entities[0] else { panic!() };
+            let SpawnedEntity::Body(rider) = &cart.passengers[0] else { panic!() };
+            assert_eq!(rider.egg_lay_time, expected);
         }
-        parse("IsChickenJockey:true, EggLayTime:1,").unwrap();
-        parse("EggLayTime:1, IsChickenJockey:1b,").unwrap();
+        assert!(parse("").unwrap_err().to_string().contains("EggLayTime"));
         let baby = parse("IsChickenJockey:1b, Age:-1,").unwrap_err();
         assert!(baby.to_string().contains("baby"), "{baby}");
     }
 
     #[test]
     fn a_passenger_only_mob_cannot_be_loaded_as_a_standing_box() {
-        let error = Structure::parse(
-            r#"{size:[1,1,1],palette:[],blocks:[],
-            entities:[{pos:[0,0,0],nbt:{id:"minecraft:chicken",Motion:[0,0,0]}}]}"#,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(error, StructureError::UnsupportedEntityState { entity_type, reason, .. }
-            if entity_type == "minecraft:chicken" && reason.contains("minecart passenger"))
-        );
+        for (kind, missing) in [("pig", "minecart passenger"), ("chicken", "EggLayTime")] {
+            let error = Structure::parse(&format!(
+                r#"{{size:[1,1,1],palette:[],blocks:[],
+                entities:[{{pos:[0,0,0],nbt:{{id:"minecraft:{kind}",Motion:[0,0,0]}}}}]}}"#,
+            ))
+            .unwrap_err();
+            assert!(
+                matches!(error, StructureError::UnsupportedEntityState { entity_type, reason, .. }
+                if entity_type == format!("minecraft:{kind}") && reason.contains(missing))
+            );
+        }
     }
 
     /// A rider on a vehicle whose seat nobody measured refuses.
@@ -2211,7 +2394,7 @@ mod tests {
             blocks: [{pos: [0, 0, 0], state: 0}],
             entities: [
                 {pos: [0.5d, 0.0625d, 0.5d], blockPos: [0, 0, 0], nbt: {id: "minecraft:minecart", Motion: [0.25d, 0.0d, -0.5d]}},
-                {pos: [0.5d, 1.0d, 0.5d], blockPos: [0, 1, 0], nbt: {id: "minecraft:item", Motion: [0.0d, 0.0d, 0.0d], Item: {id: "minecraft:redstone", count: 7b}, PickupDelay: 40s}}
+                {pos: [0.5d, 1.0d, 0.5d], blockPos: [0, 1, 0], nbt: {id: "minecraft:item", Motion: [0.0d, 0.0d, 0.0d], Item: {id: "minecraft:redstone", count: 7b}, Age: 1815s, OnGround: 1b, PickupDelay: 40s}}
             ]
         }"#;
         let s = Structure::parse(TEXT).unwrap();
@@ -2228,6 +2411,8 @@ mod tests {
             SpawnedEntity::Item(item) => {
                 assert_eq!(item.item, ("minecraft:redstone".to_string(), 7));
                 assert_eq!(item.pickup_delay, 40);
+                assert_eq!(item.age, 1815);
+                assert!(item.on_ground);
             }
             other => panic!("expected an item, got {other:?}"),
         }

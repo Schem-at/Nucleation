@@ -145,6 +145,9 @@ pub struct Rail {
 pub struct MinecartState {
     /// Entity.NoGravity affects only the gravity impulse.
     pub no_gravity: bool,
+    /// A previous move touched a cobweb. Scale the next displacement and
+    /// clear velocity before collision, even if that move comes from a piston.
+    pub web_stuck: bool,
     /// Trace-stable id, from the shared entity counter.
     pub id: u32,
     /// e.g. `minecraft:minecart`.
@@ -242,6 +245,21 @@ pub fn cart_container_slots(kind: &str) -> Option<u32> {
     }
 }
 
+pub(crate) fn touches_cobweb(pos: [f64; 3], web: impl Fn(Pos) -> bool) -> bool {
+    let (min, max) = cart_aabb(pos);
+    let range = |i: usize| (min[i] + 1.0e-5).floor() as i32..=(max[i] - 1.0e-5).floor() as i32;
+    for x in range(0) {
+        for y in range(1) {
+            for z in range(2) {
+                if web(Pos::new(x, y, z)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// A minecart's collision box, from its bottom-centre position.
 pub fn cart_aabb(pos: [f64; 3]) -> ([f64; 3], [f64; 3]) {
     (
@@ -261,8 +279,14 @@ fn move_cart(
     world: &dyn CollisionWorld,
     movement: [f64; 3],
     obstacles: &[([f64; 3], [f64; 3])],
-) {
+) -> bool {
     let (min, max) = cart_aabb(cart.pos);
+    let movement = if std::mem::take(&mut cart.web_stuck) {
+        cart.vel = [0.0; 3];
+        std::array::from_fn(|i| movement[i] * crate::entity::WEB_MULTIPLIER[i])
+    } else {
+        movement
+    };
     let (clipped, hit) = crate::entity::collide_move_among(world, min, max, movement, obstacles);
     // Vanilla applies a movement once it exceeds 1e-7 in *length*. The obvious
     // reading — `lengthSqr() > 1.0E-7` — is too coarse by seven orders of
@@ -287,6 +311,7 @@ fn move_cart(
             cart.pos[axis] = (cart.pos[axis] + origin[axis] + clipped[axis]) - origin[axis];
         }
     }
+    cart.web_stuck = touches_cobweb(cart.pos, |pos| world.is_web(pos));
     cart.on_ground = hit[1] && movement[1] < 0.0;
     // The 1.20 server accepts non-finite velocities here and uses
     // Mth.equal only on the horizontal axes.
@@ -299,7 +324,9 @@ fn move_cart(
                 cart.vel[axis] *= 0.0;
             }
         }
-        return;
+        return hit[1]
+            || (movement[0] - clipped[0]).abs() >= 1e-5
+            || (movement[2] - clipped[2]).abs() >= 1e-5;
     }
     // Through `set_delta`, because vanilla zeroes a clipped axis with
     // `setDeltaMovement` like everything else: if the cart's other components
@@ -331,6 +358,7 @@ fn move_cart(
     if hit[2] {
         set_delta(cart, [cart.vel[0], cart.vel[1], cart.vel[2] * 0.0]);
     }
+    hit.into_iter().any(|h| h)
 }
 
 /// One cart tick — `OldMinecartBehavior.tick`, server side, riderless.
@@ -489,6 +517,54 @@ fn come_off_track(
         for axis in &mut cart.vel {
             *axis *= drag;
         }
+    }
+}
+
+/// 24w33a's `NewMinecartBehavior` delegates off-rail travel to
+/// `AbstractMinecart.comeOffTrack`, but pushes inside `move` *before* air
+/// resistance and yaw update. Only a collision starts the contact search.
+/// The experimental rail iteration algorithm is refused at import.
+pub(crate) fn tick_experimental_off_rail(
+    carts: &mut [MinecartState],
+    index: usize,
+    world: &dyn CollisionWorld,
+    obstacles: &[([f64; 3], [f64; 3])],
+) {
+    let cart = &mut carts[index];
+    let before = cart.pos;
+    cart.on_rails = false;
+    if !cart.no_gravity {
+        cart.vel[1] -= CART_GRAVITY;
+    }
+    let speed = if cart.kind == "minecraft:furnace_minecart" {
+        0.2
+    } else {
+        MAX_SPEED
+    };
+    cart.vel[0] = cart.vel[0].clamp(-speed, speed);
+    cart.vel[2] = cart.vel[2].clamp(-speed, speed);
+    if cart.on_ground {
+        for v in &mut cart.vel {
+            *v *= 0.5;
+        }
+    }
+    if move_cart(cart, world, cart.vel, obstacles) {
+        experimental_contact(carts, index);
+    }
+
+    let cart = &mut carts[index];
+    if !cart.on_ground {
+        for v in &mut cart.vel {
+            *v *= 0.95;
+        }
+    }
+    let distance = (0..3)
+        .map(|i| (cart.pos[i] - before[i]).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    if distance > f64::from(1e-5_f32) && horizontal(cart.vel) > 0.0 {
+        // As for the old yaw, a 180-degree flip preserves the push gate.
+        cart.yaw = f64::from(180.0_f32 - cart.vel[2].atan2(cart.vel[0]).to_degrees() as f32);
     }
 }
 
@@ -672,10 +748,9 @@ const PUSH_ALIGNMENT: f64 = 0.8;
 
 /// Whether `a`'s push search box reaches `b` — `getBoundingBox().inflate(0.2, 0, 0.2)`
 /// against `b`'s box, vanilla's strict `AABB.intersects`.
-fn push_boxes_overlap(a: &MinecartState, b: &MinecartState) -> bool {
+fn push_boxes_overlap(a: &MinecartState, b: &MinecartState, inflate: [f64; 3]) -> bool {
     let (amin, amax) = cart_aabb(a.pos);
     let (bmin, bmax) = cart_aabb(b.pos);
-    let inflate = [PUSH_INFLATE, 0.0, PUSH_INFLATE];
     (0..3).all(|axis| {
         amin[axis] - inflate[axis] < bmax[axis] && amax[axis] + inflate[axis] > bmin[axis]
     })
@@ -876,6 +951,21 @@ pub(crate) fn push_neighbours_versioned(
     index: usize,
     legacy: bool,
 ) -> usize {
+    push_within(carts, index, legacy, [PUSH_INFLATE, 0.0, PUSH_INFLATE])
+}
+
+/// Also used on piston displacement. In 24w33a this check lives in
+/// AbstractMinecart.move, so the mover type can be PISTON as well as SELF.
+pub(crate) fn experimental_contact(carts: &mut [MinecartState], index: usize) {
+    push_within(carts, index, true, [1e-7; 3]);
+}
+
+fn push_within(
+    carts: &mut [MinecartState],
+    index: usize,
+    legacy: bool,
+    inflate: [f64; 3],
+) -> usize {
     if carts[index].removed {
         return 0;
     }
@@ -884,7 +974,7 @@ pub(crate) fn push_neighbours_versioned(
         if other == index || carts[other].removed {
             continue;
         }
-        if !push_boxes_overlap(&carts[index], &carts[other]) {
+        if !push_boxes_overlap(&carts[index], &carts[other], inflate) {
             continue;
         }
         pushed += 1;
@@ -985,6 +1075,7 @@ mod tests {
             pos: [0.5, 0.0625, 0.5],
             vel: [f64::NAN, 0.0, 0.0],
             no_gravity: false,
+            web_stuck: false,
             on_ground: false,
             on_rails: true,
             removed: false,
@@ -1023,6 +1114,7 @@ mod tests {
             pos: [0.5, 0.0625, 0.5],
             vel: [0.3, 0.0, 0.0],
             no_gravity: false,
+            web_stuck: false,
             on_ground: false,
             on_rails: true,
             removed: false,
@@ -1055,6 +1147,7 @@ mod tests {
             pos: [x, 1.0625, z],
             vel: [0.0; 3],
             no_gravity: false,
+            web_stuck: false,
             on_ground: false,
             on_rails: true,
             removed: false,

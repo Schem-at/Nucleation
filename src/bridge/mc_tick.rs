@@ -1253,6 +1253,9 @@ fn structure_from_blocks(
         // report. The caller's own default decides Motion semantics, and this
         // path authors no entities for it to apply to.
         data_version: None,
+        experimental_minecarts: false,
+        experimental_redstone: false,
+        creaking_hearts: Vec::new(),
         size: (bx + travel, by + 2, bz + 2),
         palette: palette.to_vec(),
         blocks,
