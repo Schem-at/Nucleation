@@ -267,6 +267,7 @@ pub struct MovingBlock {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Checkpoint {
     tick: u64,
+    tickers: Vec<Pos>,
     world: World,
     ticks: TickQueue,
     fluids: TickQueue,
@@ -527,6 +528,7 @@ impl Simulation {
     pub fn new(bounds: Bounds) -> Self {
         let world = World::new(bounds);
         let initial = Checkpoint {
+            tickers: Vec::new(),
             tick: 0,
             world: world.clone(),
             ticks: TickQueue::new(),
@@ -947,7 +949,7 @@ impl Simulation {
     /// Select the save's motion loader and seat offsets before spawning entities.
     pub fn set_data_version(&mut self, version: i32) {
         self.data_version = Some(version);
-        self.item_entities.egg_version = Some(version);
+        self.item_entities.data_version = Some(version);
         if version != 4058 {
             self.experimental_minecarts = false;
             self.item_entities.wire_orientation = None;
@@ -3471,6 +3473,7 @@ impl Simulation {
     pub fn checkpoint(&self) -> Checkpoint {
         Checkpoint {
             tick: self.tick,
+            tickers: self.tickers.clone(),
             world: self.world.clone(),
             ticks: self.ticks.clone(),
             fluids: self.fluids.clone(),
@@ -3502,6 +3505,7 @@ impl Simulation {
     pub fn restore(&mut self, checkpoint: &Checkpoint) {
         self.timeline = None;
         self.tick = checkpoint.tick;
+        self.tickers.clone_from(&checkpoint.tickers);
         self.world = checkpoint.world.clone();
         self.ticks = checkpoint.ticks.clone();
         self.fluids = checkpoint.fluids.clone();
@@ -4485,8 +4489,20 @@ impl Simulation {
                 // Ticking block entities first: they were registered at load
                 // time, so they precede any moving-piston block entity in
                 // vanilla's insertion-ordered list.
-                for index in 0..self.tickers.len() {
-                    let pos = self.tickers[index];
+                // A hopper inserting a record creates the jukebox ticker
+                // during this pass. Like Level.pendingBlockEntityTickers,
+                // snapshot the active order so it first runs next tick.
+                let active = if matches!(self.data_version, Some(3953 | 4433..=4440)) {
+                    self.registry.get("minecraft:jukebox[has_record=false]").map(|empty| {
+                        self.tickers.iter().copied()
+                            .filter(|&p| self.world.get(p) != empty)
+                            .collect::<smallvec::SmallVec<[Pos; 32]>>()
+                    })
+                } else {
+                    None
+                };
+                for index in 0..active.as_deref().unwrap_or(&self.tickers).len() {
+                    let pos = active.as_deref().unwrap_or(&self.tickers)[index];
                     let state = self.world.get(pos);
                     let Some(behaviour) = self.behaviours.get(state) else {
                         if state != StateId::AIR {

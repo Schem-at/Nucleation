@@ -1782,9 +1782,17 @@ impl<'a> TickCtx<'a> {
     /// beyond it too — that is how a comparator reading a container *through* a
     /// solid block notices the contents change.
     pub fn set_inventory_slot(&mut self, pos: Pos, slot: u8, to: Option<(String, u8)>) {
+        if self.write_slot(pos, slot, to) {
+            self.poke_container_output(pos);
+        }
+    }
+
+    /// A jukebox starts playing *between* its inventory change and its
+    /// comparator notification. Other callers use set_inventory_slot.
+    pub(crate) fn write_slot(&mut self, pos: Pos, slot: u8, to: Option<(String, u8)>) -> bool {
         let from = self.inventory_slot(pos, slot);
         if from == to {
-            return;
+            return false;
         }
         let inventory = self
             .inventories
@@ -1808,6 +1816,13 @@ impl<'a> TickCtx<'a> {
                 to,
             });
         }
+        true
+    }
+
+    /// Update comparator outputs even on a failed hopper pull. Vanilla's
+    /// tryTakeInItemFromSlot removes and replaces an item, calling setChanged
+    /// twice, including when the final slot contents are unchanged.
+    pub fn poke_container_output(&mut self, pos: Pos) {
         // `Level.updateNeighbourForOutputSignal`: the four *horizontals*, in
         // `Direction.Plane.HORIZONTAL`'s declared order — NORTH, EAST,
         // SOUTH, WEST — not Direction.values(). The order is load-bearing:
@@ -1817,35 +1832,20 @@ impl<'a> TickCtx<'a> {
         // block. The vanilla oracle's queue log shows the east one
         // scheduled first (`cuc_trace.json`, order 32 vs 33).
         //
-        // Each horizontal is notified, and when it is a conductor the cell
-        // one further along the same direction hears too — how the
-        // comparator behind the concrete beside lithium's chest learns that
-        // a hopper touched it (`comparator_update_collection`'s core).
-        for dir in [Dir::North, Dir::East, Dir::South, Dir::West] {
-            let neighbor = pos.offset(dir);
-            self.notify(neighbor, dir.opposite());
-            let state = self.world.get(neighbor);
-            if self
-                .conductors
-                .get(state.raw() as usize)
-                .copied()
-                .unwrap_or(false)
+        // 1.21 Level.updateNeighbourForOutputSignal only calls
+        // neighborChanged on a comparator. Poking a dropper here resets
+        // its quasi-connectivity latch when a hopper transfers an item.
+        let notify = |ctx: &mut Self, p, from| {
+            if ctx.item_entities.data_version != Some(3953)
+                || ctx.states.descriptor(ctx.world.get(p))
+                    .is_some_and(|s| s.starts_with("minecraft:comparator["))
             {
-                self.notify(neighbor.offset(dir), dir.opposite());
+                ctx.notify(p, from);
             }
-        }
-    }
-
-    /// `updateNeighbourForOutputSignal` with no slot write — what a hopper's
-    /// *failed* take fires: vanilla's `tryTakeInItemFromSlot` removes the
-    /// item and puts it back, and both halves call the container's
-    /// `setChanged`. The no-op still schedules every comparator watching the
-    /// container, which is the churn lithium's update collection exists to
-    /// batch — and what its gametest measures.
-    pub fn poke_container_output(&mut self, pos: Pos) {
+        };
         for dir in [Dir::North, Dir::East, Dir::South, Dir::West] {
             let neighbor = pos.offset(dir);
-            self.notify(neighbor, dir.opposite());
+            notify(self, neighbor, dir.opposite());
             let state = self.world.get(neighbor);
             if self
                 .conductors
@@ -1853,7 +1853,7 @@ impl<'a> TickCtx<'a> {
                 .copied()
                 .unwrap_or(false)
             {
-                self.notify(neighbor.offset(dir), dir.opposite());
+                notify(self, neighbor.offset(dir), dir.opposite());
             }
         }
     }

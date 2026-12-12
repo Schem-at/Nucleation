@@ -17,7 +17,7 @@ impl ItemEntities {
 
     pub(crate) fn launch_egg(&mut self, dispenser: Pos, facing: Dir) {
         let (dx, _, dz) = facing.delta();
-        let modern = self.egg_version == Some(4058);
+        let modern = self.data_version == Some(4058);
         // AbstractProjectileDispenseBehavior aims slightly upwards. The
         // snapshot's ProjectileItem changes the launch position instead.
         let pos = [

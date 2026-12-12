@@ -67,11 +67,11 @@ fn ticker_order(tickers: &mut [Pos], block_entities: &[Pos], origin: Pos) {
 }
 
 impl Simulation {
-    /// Restore the saved-chunk ticker order for an in-world load. Only 1.21
-    /// has been measured. The order across chunks uses increasing chunk
+    /// Restore the saved-chunk ticker order for a measured in-world load.
+    /// The order across chunks uses increasing chunk
     /// coordinates because a schematic does not retain chunk load timings.
     pub fn order_loaded_tickers(&mut self, structure: &crate::structure::Structure, origin: Pos) {
-        if structure.data_version == Some(3953) && self.tickers.len() > 1 {
+        if matches!(structure.data_version, Some(3953 | 4433..=4440)) && self.tickers.len() > 1 {
             ticker_order(&mut self.tickers, &structure.block_entities, origin);
         }
     }

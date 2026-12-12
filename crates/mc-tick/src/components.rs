@@ -846,8 +846,18 @@ impl<P: PowerSource> BlockBehaviour for Comparator<P> {
         }
         let should_be_on = output > 0;
         if should_be_on != self.powered {
-            // setBlock flag 2: the shape pass still runs, neighbours do not.
-            ctx.set_shape_only(pos, self.states.get(should_be_on));
+            if ctx.item_entities.data_version == Some(3953) {
+                // DiodeBlock.onPlace runs inside the flag-2 setBlock.
+                // Its front updates reach downstream observers before
+                // watchers of this comparator react to the shape change.
+                ctx.set_quiet(pos, self.states.get(should_be_on));
+                self.on_placed(ctx, pos);
+                ctx.drain();
+                ctx.update_neighbour_shapes(pos);
+                ctx.drain();
+            } else {
+                ctx.set_shape_only(pos, self.states.get(should_be_on));
+            }
         }
         // updateNeighborsInFront: the block this comparator outputs into, then
         // that block's neighbours except back toward us.
@@ -978,6 +988,12 @@ impl Jukebox {
             .get("minecraft:jukebox[has_record=true]")
             .expect("intern_companions registers both jukebox states");
         ctx.set_shape_only(pos, loaded);
+        if matches!(ctx.item_entities.data_version, Some(3953 | 4433..=4440)) {
+            // JukeboxBlock.getTicker returns null while empty. HAS_RECORD
+            // creates a new ticker, after the already registered hoppers.
+            ctx.tickers.retain(|&p| p != pos);
+            ctx.tickers.push(pos);
+        }
         ctx.world.jukebox_ticks.insert(pos, seconds * 20 + 20);
         ctx.comparator_out.insert(pos, 15);
         ctx.update_neighbors_at(pos);
@@ -1429,8 +1445,16 @@ fn insert_one<P: PowerSource>(
         if !target_was_empty {
             return None;
         }
-        ctx.set_inventory_slot(target, 0, Some((id.to_string(), 1)));
-        Jukebox::start(ctx, target, seconds);
+        if matches!(ctx.item_entities.data_version, Some(3953 | 4433..=4440)) {
+            // JukeboxSongPlayer starts by updating all six neighbours,
+            // then the block entity's setChanged updates comparators.
+            ctx.write_slot(target, 0, Some((id.to_string(), 1)));
+            Jukebox::start(ctx, target, seconds);
+            ctx.poke_container_output(target);
+        } else {
+            ctx.set_inventory_slot(target, 0, Some((id.to_string(), 1)));
+            Jukebox::start(ctx, target, seconds);
+        }
         return Some(0);
     }
     for slot in 0..target_slots.min(255) as u8 {
@@ -1688,7 +1712,7 @@ impl<P: PowerSource> BlockBehaviour for Dropper<P> {
             let target = pos.offset(self.facing);
             let states = ctx.states;
             let destination = states.descriptor(ctx.world.get(target)).unwrap_or_default();
-            let version = ctx.item_entities.egg_version;
+            let version = ctx.item_entities.data_version;
             // A hopper can insert an egg, or a piston move the target, after
             // load-time validation. Never silently eject an ordinary item.
             if !crate::vanilla::measured_egg_version(version)
