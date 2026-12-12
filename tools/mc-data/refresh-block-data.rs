@@ -12,7 +12,7 @@
 //! 1. Resolves the target version (first CLI arg; defaults to the version
 //!    manifest's latest release) and downloads the server jar.
 //! 2. Runs `java -DbundlerMainClass=net.minecraft.data.Main -jar server.jar
-//!    --reports` (needs a JRE new enough for the jar; MC 26.x wants 25+) and
+//!    --reports` (needs a JDK new enough for the jar; MC 26.x wants 25+) and
 //!    reads `generated/reports/blocks.json`.
 //! 3. Rebuilds every block entry in the PrismarineJS `blocks.json` schema
 //!    that `build.rs` consumes:
@@ -20,11 +20,10 @@
 //!      (authoritative),
 //!    - enrichment fields: copied from the existing snapshot when the block
 //!      id already exists there,
-//!    - blocks new in this version: enriched from an *analogue* block (see
-//!      `analogue_override` / `ROOT_ANALOGUES`) when one exists, otherwise
-//!      from a model-shape heuristic over the client jar's
-//!      blockstates/models assets (see `ModelClassifier`) plus conservative
-//!      stone-like defaults (hardness 1.5, resistance 6.0, no light).
+//!    - new blocks: read Java properties and the client model instead of
+//!      borrowing a different block's values based on its name.
+//!    - run BlockPhysics.java with the target JDK, using only server
+//!      classes, and write the compact per-state Blockpedia profiles.
 //! 4. Prints the added/removed/changed diff and the derived facts for every
 //!    new block, then rewrites the gzipped snapshot.
 //!
@@ -39,9 +38,7 @@
 //!      cube-family template or a full 16x16x16 element (plus
 //!      `full_cube_override` for model-ambiguous blocks like the huge
 //!      mushrooms),
-//!    - `block_entity`: the `block_entity_type` registry
-//!      (`generated/reports/registries.json`) joined to the report's
-//!      `definition.type` kinds,
+//!    - `block_entity`: the actual Java default state predicate,
 //!    - blocks without `base_state` are linked to a base by their resolved
 //!      model texture set (e.g. `oak_slab` uses exactly `block/oak_planks`,
 //!      which `oak_planks` owns).
@@ -64,6 +61,7 @@ const VERSION_MANIFEST_URL: &str =
     "https://launchermeta.mojang.com/mc/game/version_manifest_v2.json";
 
 const SNAPSHOT_PATH: &str = "data/blockpedia/prismarinejs_blocks.json.gz";
+const PHYSICS_PATH: &str = "data/blockpedia/block_physics.json.gz";
 const SEMANTICS_PATH: &str = "data/blockpedia/block_semantics.json.gz";
 /// Plain-text marker of the Minecraft version the snapshots were generated
 /// from; the weekly `data-refresh` workflow compares it against the version
@@ -113,6 +111,8 @@ fn main() -> Result<()> {
     // --- vanilla blocks report (server jar data generator) ---
     let server_jar = download_jar(&client, &meta, "server", &version, work_dir)?;
     let report = vanilla_blocks_report(&server_jar, &version, work_dir)?;
+    let gen_dir = work_dir.join(format!("gen-{version}"));
+    let physics = measure_physics(&gen_dir, &report)?;
 
     // --- client jar for the model/texture transparency heuristic ---
     // (same cache path fetch-texture-colors uses)
@@ -194,54 +194,29 @@ fn main() -> Result<()> {
         let mut block = match old_by_name.get(name) {
             // Existing block: keep all enrichment fields, refresh the schema.
             Some(old) => (*old).clone(),
-            // New block: enrich from an analogue or the model heuristic.
             None => {
                 let model = classifier.classify(name);
-                let analogue = find_analogue(name, &old_by_name);
-                let (
-                    transparent,
-                    bounding_box,
-                    filter_light,
-                    emit_light,
-                    hardness,
-                    resistance,
-                    material,
-                    diggable,
-                    stack_size,
-                ) = match &analogue {
-                    Some((_, a)) => (
-                        a["transparent"].as_bool().unwrap_or(false),
-                        a["boundingBox"].as_str().unwrap_or("block").to_string(),
-                        a["filterLight"].as_u64().unwrap_or(0),
-                        a["emitLight"].as_u64().unwrap_or(0),
-                        a["hardness"].clone(),
-                        a["resistance"].clone(),
-                        a["material"].as_str().unwrap_or("default").to_string(),
-                        a["diggable"].as_bool().unwrap_or(true),
-                        a["stackSize"].as_u64().unwrap_or(64),
-                    ),
-                    None => (
-                        model.transparent,
-                        model.bounding_box.to_string(),
-                        model.filter_light,
-                        0,
-                        json!(1.5),
-                        json!(6.0),
-                        "mineable/pickaxe".to_string(),
-                        true,
-                        64,
-                    ),
+                let facts = &physics[id];
+                let hardness = &facts["strength"];
+                let resistance = &facts["base"]["blastResistance"];
+                let components = gen_dir.join(format!(
+                    "generated/reports/minecraft/components/item/{name}.json"
+                ));
+                let stack_size = if components.exists() {
+                    serde_json::from_slice::<Value>(&fs::read(components)?)?["components"]
+                        ["minecraft:max_stack_size"]
+                        .as_u64()
+                        .context("missing item stack size")?
+                } else {
+                    0 // no corresponding item
                 };
+                let emit_light = &facts["light"];
+                let diggable = hardness.as_f64().context("missing Java hardness")? >= 0.0;
+                let transparent = model.transparent;
+                let bounding_box = model.bounding_box;
+                let filter_light = model.filter_light;
                 new_block_report.push(format!(
-                    "  {id}: transparent={transparent} boundingBox={bounding_box} filterLight={filter_light} \
-                     hardness={hardness} material={material} \
-                     [source: {}; model heuristic says transparent={} ({})]",
-                    analogue
-                        .as_ref()
-                        .map(|(n, _)| format!("analogue minecraft:{n}"))
-                        .unwrap_or_else(|| "model heuristic + defaults".to_string()),
-                    model.transparent,
-                    model.basis,
+                    "  {id}: hardness={hardness} resistance={resistance} light={emit_light} transparent={transparent} ({})", model.basis,
                 ));
                 json!({
                     "name": name,
@@ -250,7 +225,7 @@ fn main() -> Result<()> {
                     "resistance": resistance,
                     "stackSize": stack_size,
                     "diggable": diggable,
-                    "material": material,
+                    "material": "default",
                     "transparent": transparent,
                     "emitLight": emit_light,
                     "filterLight": filter_light,
@@ -291,8 +266,9 @@ fn main() -> Result<()> {
     println!("Wrote {SNAPSHOT_PATH} ({} blocks).", out.len());
 
     // --- block semantics (kind / base / tags / full_cube / block_entity) ---
-    let gen_dir = work_dir.join(format!("gen-{version}"));
-    generate_semantics(&report, &server_jar, &mut classifier, &gen_dir)?;
+    generate_semantics(&report, &server_jar, &mut classifier, &physics)?;
+    write_gz(Path::new(PHYSICS_PATH), &serde_json::to_string(&physics)?)?;
+    println!("Wrote {PHYSICS_PATH}.");
 
     // --- version marker (drives the automated data-refresh workflow) ---
     fs::write(DATA_VERSION_PATH, format!("{version}\n"))
@@ -328,29 +304,26 @@ fn main() -> Result<()> {
 ///   geometry is not classifiable from models alone are settled by
 ///   `full_cube_override` (mushroom blocks render as a multipart shell of
 ///   face planes — indistinguishable from vines — but are full cubes).
-/// - `block_entity`: the block carries a block entity ("tile entity") —
-///   derived by joining the `minecraft:block_entity_type` registry
-///   (`generated/reports/registries.json`) to the blocks report's
-///   `definition.type` kinds (see `block_entity_kinds`).
+/// - `block_entity`: measured directly on the server default state.
 ///
-/// Since 26.3 the blocks report omits `definition` (no kind, no base state).
-/// Without it, kind and base carry over from the committed snapshot for
-/// blocks it already knows, and new blocks take the kind of their closest
-/// existing analogue (see `analogue_kind`); new bases still come from model
-/// textures.
+/// Since 26.3 the report omits definitions. Keep known kind/base records.
+/// Carry a concrete kind between blocks only when their Java classes
+/// match and the class has a single known specialization. Old generic
+/// fallbacks do not count as evidence for a specialized class.
 fn generate_semantics(
     report: &Map<String, Value>,
     server_jar: &Path,
     classifier: &mut ModelClassifier,
-    gen_dir: &Path,
+    physics: &Map<String, Value>,
 ) -> Result<()> {
     println!();
     println!("Extracting block semantics (kind / base / tags / full_cube / block_entity)...");
 
     let tags_by_block = extract_block_tags(server_jar)?;
-    let entity_kinds = block_entity_kinds(gen_dir)?;
 
-    let has_definitions = report.values().any(|entry| entry.get("definition").is_some());
+    let has_definitions = report
+        .values()
+        .any(|entry| entry.get("definition").is_some());
     let previous: Map<String, Value> = if has_definitions {
         Map::new()
     } else {
@@ -361,25 +334,40 @@ fn generate_semantics(
     let previous_field = |id: &str, field: &str| -> Option<String> {
         previous.get(id)?.get(field)?.as_str().map(String::from)
     };
-    let mut inferred: Vec<String> = Vec::new();
+    let mut by_class: HashMap<&str, BTreeSet<&str>> = HashMap::new();
+    for (id, record) in &previous {
+        if let (Some(class), Some(kind)) = (
+            physics.get(id).and_then(|p| p["javaClass"].as_str()),
+            record["kind"].as_str(),
+        ) {
+            if kind != "nucleation:unknown"
+                && (kind != "minecraft:block" || class == "net.minecraft.world.level.block.Block")
+            {
+                by_class.entry(class).or_default().insert(kind);
+            }
+        }
+    }
     let mut kind_of: HashMap<&str, String> = HashMap::new();
     for (id, entry) in report {
         let kind = match entry["definition"]["type"].as_str() {
             Some(kind) => kind.to_string(),
             None if has_definitions => "minecraft:block".to_string(),
-            None => previous_field(id, "kind").unwrap_or_else(|| {
-                let kind = analogue_kind(id, &previous);
-                inferred.push(format!("{id} -> {kind}"));
-                kind
-            }),
+            None => previous_field(id, "kind")
+                .filter(|k| k != "minecraft:block" && k != "nucleation:unknown")
+                .unwrap_or_else(|| {
+                    let class = physics[id]["javaClass"].as_str().unwrap();
+                    if let Some(kinds) = by_class.get(class).filter(|k| k.len() == 1) {
+                        let kind = kinds.first().unwrap().to_string();
+                        if previous_field(id, "kind").as_deref() != Some(kind.as_str()) {
+                            println!("Resolved {id} as {kind} from {class}");
+                        }
+                        return kind;
+                    }
+                    println!("Unclassified Java type {class} for {id}, review the kind");
+                    "nucleation:unknown".to_string()
+                }),
         };
         kind_of.insert(id.as_str(), kind);
-    }
-    if !inferred.is_empty() {
-        println!("Inferred kinds for {} new blocks (review):", inferred.len());
-        for line in &inferred {
-            println!("  {line}");
-        }
     }
 
     // Pass 1: kind + full_cube for every block; collect texture ownership of
@@ -387,7 +375,7 @@ fn generate_semantics(
     let mut kinds: HashMap<&str, &str> = HashMap::new();
     let mut full_cubes: BTreeSet<&str> = BTreeSet::new();
     let mut cube_textures: HashMap<&str, BTreeSet<String>> = HashMap::new();
-    for (id, entry) in report {
+    for id in report.keys() {
         let name = id.strip_prefix("minecraft:").unwrap_or(id);
         kinds.insert(id.as_str(), kind_of[id.as_str()].as_str());
         let full_cube = full_cube_override(name).unwrap_or_else(|| classifier.is_full_cube(name));
@@ -411,15 +399,15 @@ fn generate_semantics(
     let mut base_from_report = 0usize;
     let mut base_from_textures = 0usize;
     let mut block_entities = 0usize;
-    let mut matched_entity_kinds: BTreeSet<&str> = BTreeSet::new();
     for (id, entry) in report {
         let name = id.strip_prefix("minecraft:").unwrap_or(id);
         let kind = kinds[id.as_str()];
         let full_cube = full_cubes.contains(id.as_str());
-        let block_entity = entity_kinds.contains(kind);
+        let block_entity = physics[id]["blockEntity"]
+            .as_bool()
+            .context("missing block entity fact")?;
         if block_entity {
             block_entities += 1;
-            matched_entity_kinds.insert(kind);
         }
 
         let mut base: Option<String> = entry["definition"]["base_state"]["Name"]
@@ -452,21 +440,6 @@ fn generate_semantics(
         semantics.insert(id.clone(), Value::Object(record));
     }
 
-    // Every kind derived from the block_entity_type registry must have
-    // matched at least one block — a miss means a rename in the report or a
-    // stale `BLOCK_ENTITY_KIND_OVERRIDES` table.
-    let unmatched: Vec<&str> = entity_kinds
-        .iter()
-        .map(String::as_str)
-        .filter(|k| !matched_entity_kinds.contains(k))
-        .collect();
-    if !unmatched.is_empty() {
-        bail!(
-            "block_entity_type kinds matched no block (update BLOCK_ENTITY_KIND_OVERRIDES): {}",
-            unmatched.join(", ")
-        );
-    }
-
     let tagged = semantics
         .values()
         .filter(|v| !v["tags"].as_array().map(|a| a.is_empty()).unwrap_or(true))
@@ -487,43 +460,8 @@ fn generate_semantics(
     Ok(())
 }
 
-/// The kind of the existing block most like `id`, for a block the committed
-/// snapshot does not know: same number of `_`-separated words, same last word
-/// (the block's noun), then the most other words in the same positions. Ties
-/// go to the most common kind among the best matches, then alphabetically.
-/// `potted_poplar_sapling` matches `potted_oak_sapling` (flower pot), not
-/// `oak_sapling`; `black_concrete_slab` matches the slab family.
-fn analogue_kind(id: &str, previous: &Map<String, Value>) -> String {
-    let words: Vec<&str> = id.trim_start_matches("minecraft:").split('_').collect();
-    let mut best = 0usize;
-    let mut votes: HashMap<&str, usize> = HashMap::new();
-    for (other, facts) in previous {
-        let other_words: Vec<&str> = other.trim_start_matches("minecraft:").split('_').collect();
-        if other_words.len() != words.len() || other_words.last() != words.last() {
-            continue;
-        }
-        let Some(kind) = facts["kind"].as_str() else {
-            continue;
-        };
-        let score = words.iter().zip(&other_words).filter(|(a, b)| a == b).count();
-        if score > best {
-            best = score;
-            votes.clear();
-        }
-        if score == best {
-            *votes.entry(kind).or_default() += 1;
-        }
-    }
-    votes
-        .into_iter()
-        .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(a.0)))
-        .map(|(kind, _)| kind.to_string())
-        .unwrap_or_else(|| "minecraft:block".to_string())
-}
-
 /// Explicit full-cube overrides for blocks whose render geometry cannot be
-/// classified from the client-jar models (same pattern as
-/// `texture_mapping::texture_override` and `analogue_override`).
+/// classified from the client-jar models.
 ///
 /// The huge-mushroom blocks render as a six-face multipart shell of
 /// individual face planes — model geometry identical to vines, which are
@@ -534,110 +472,6 @@ fn full_cube_override(name: &str) -> Option<bool> {
         "brown_mushroom_block" | "red_mushroom_block" | "mushroom_stem" => true,
         _ => return None,
     })
-}
-
-/// `block_entity_type` registry entries whose blocks are NOT simply "every
-/// block whose report `definition.type` kind carries the same name". Maps a
-/// registry entry to the report kinds it owns; entries absent here map to
-/// the kind with the identical name (`minecraft:barrel` -> kind
-/// `minecraft:barrel`).
-const BLOCK_ENTITY_KIND_OVERRIDES: &[(&str, &[&str])] = &[
-    (
-        "minecraft:banner",
-        &["minecraft:banner", "minecraft:wall_banner"],
-    ),
-    ("minecraft:brushable_block", &["minecraft:brushable"]),
-    (
-        "minecraft:chest",
-        &[
-            "minecraft:chest",
-            "minecraft:copper_chest",
-            "minecraft:weathering_copper_chest",
-        ],
-    ),
-    (
-        "minecraft:chiseled_bookshelf",
-        &["minecraft:chiseled_book_shelf"],
-    ),
-    ("minecraft:command_block", &["minecraft:command"]),
-    (
-        "minecraft:copper_golem_statue",
-        &[
-            "minecraft:copper_golem_statue",
-            "minecraft:weathering_copper_golem_statue",
-        ],
-    ),
-    (
-        "minecraft:enchanting_table",
-        &["minecraft:enchantment_table"],
-    ),
-    (
-        "minecraft:hanging_sign",
-        &[
-            "minecraft:ceiling_hanging_sign",
-            "minecraft:wall_hanging_sign",
-        ],
-    ),
-    ("minecraft:mob_spawner", &["minecraft:spawner"]),
-    // The `piston` block entity belongs to the in-motion technical block,
-    // not the piston bases (which carry no block entity).
-    ("minecraft:piston", &["minecraft:moving_piston"]),
-    (
-        "minecraft:sign",
-        &["minecraft:standing_sign", "minecraft:wall_sign"],
-    ),
-    (
-        "minecraft:skull",
-        &[
-            "minecraft:skull",
-            "minecraft:wall_skull",
-            "minecraft:wither_skull",
-            "minecraft:wither_wall_skull",
-            "minecraft:player_head",
-            "minecraft:player_wall_head",
-            "minecraft:piglinwallskull",
-        ],
-    ),
-    ("minecraft:structure_block", &["minecraft:structure"]),
-    ("minecraft:test_block", &["minecraft:test"]),
-    (
-        "minecraft:test_instance_block",
-        &["minecraft:test_instance"],
-    ),
-];
-
-/// The set of report `definition.type` kinds whose blocks carry a block
-/// entity, derived from the authoritative `minecraft:block_entity_type`
-/// registry in `generated/reports/registries.json`: each registry entry
-/// maps to the kind of the same name unless `BLOCK_ENTITY_KIND_OVERRIDES`
-/// says otherwise.
-fn block_entity_kinds(gen_dir: &Path) -> Result<BTreeSet<String>> {
-    let registries_path = gen_dir.join("generated/reports/registries.json");
-    let registries: Value = serde_json::from_str(
-        &fs::read_to_string(&registries_path)
-            .with_context(|| format!("Failed to read {}", registries_path.display()))?,
-    )
-    .context("Failed to parse registries.json report")?;
-    let entries = registries["minecraft:block_entity_type"]["entries"]
-        .as_object()
-        .context("registries.json has no minecraft:block_entity_type registry")?;
-
-    let overrides: HashMap<&str, &[&str]> = BLOCK_ENTITY_KIND_OVERRIDES.iter().copied().collect();
-    let mut kinds = BTreeSet::new();
-    for entry in entries.keys() {
-        match overrides.get(entry.as_str()) {
-            Some(mapped) => kinds.extend(mapped.iter().map(|k| k.to_string())),
-            None => {
-                kinds.insert(entry.clone());
-            }
-        }
-    }
-    println!(
-        "Block entities: {} registry entries -> {} block kinds",
-        entries.len(),
-        kinds.len()
-    );
-    Ok(kinds)
 }
 
 /// Resolves a variant block's base by its model texture set: the unique
@@ -844,11 +678,15 @@ fn vanilla_blocks_report(
     let gen_dir = work_dir.join(format!("gen-{version}"));
     let report_path = gen_dir.join("generated/reports/blocks.json");
 
-    if !report_path.exists() {
+    if !report_path.exists()
+        || !gen_dir.join("libraries").exists()
+        || !gen_dir.join("versions").exists()
+    {
         fs::create_dir_all(&gen_dir)?;
         let server_jar = server_jar.canonicalize()?;
         println!("Running the vanilla data generator (java -DbundlerMainClass=net.minecraft.data.Main)...");
         let output = Command::new("java")
+            .arg("-Djava.awt.headless=true")
             .arg("-DbundlerMainClass=net.minecraft.data.Main")
             .arg("-jar")
             .arg(&server_jar)
@@ -872,6 +710,59 @@ fn vanilla_blocks_report(
         Value::Object(map) => Ok(map),
         _ => bail!("blocks.json report is not an object"),
     }
+}
+
+/// Run the source probe against exactly the classes the bundled generator
+/// unpacked. Only aggregate registry facts go into the vendored snapshot.
+fn measure_physics(dir: &Path, report: &Map<String, Value>) -> Result<Map<String, Value>> {
+    fn jars(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+        for file in fs::read_dir(dir)? {
+            let path = file?.path();
+            if path.is_dir() {
+                jars(&path, out)?;
+            } else if path.extension().is_some_and(|s| s == "jar") {
+                out.push(path.canonicalize()?);
+            }
+        }
+        Ok(())
+    }
+    let mut paths = Vec::new();
+    jars(&dir.join("versions"), &mut paths)?;
+    jars(&dir.join("libraries"), &mut paths)?;
+    paths.sort();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/mc-data/BlockPhysics.java");
+    let status = Command::new("java")
+        .args(["-Djava.awt.headless=true", "--class-path"])
+        .arg(std::env::join_paths(paths)?)
+        .arg(source)
+        .arg("profiles.json")
+        .current_dir(dir)
+        .status()
+        .context("Block physics requires a JDK with source-file support")?;
+    if !status.success() {
+        bail!("BlockPhysics.java failed for this server version: {status}");
+    }
+    let profiles: Map<String, Value> =
+        serde_json::from_slice(&fs::read(dir.join("profiles.json"))?)?;
+    if profiles.len() != report.len() {
+        bail!("Java probe and blocks report have different block counts");
+    }
+    let mut total = 0;
+    for (id, entry) in report {
+        let n = entry["states"]
+            .as_array()
+            .context("missing report states")?
+            .len();
+        let row = profiles
+            .get(id)
+            .with_context(|| format!("missing physics for {id}"))?;
+        if row["states"] != n || row["javaClass"].as_str().is_none() {
+            bail!("invalid state profile for {id}");
+        }
+        total += n;
+    }
+    println!("Measured {} blocks and {total} states", profiles.len());
+    Ok(profiles)
 }
 
 /// Report `properties` object -> PrismarineJS `states` array. Property order
@@ -984,49 +875,6 @@ fn old_property_sets(block: &Value) -> HashMap<String, BTreeSet<String>> {
 // Enrichment for new blocks
 // ---------------------------------------------------------------------------
 
-/// Explicit per-block analogue overrides for new blocks whose closest
-/// existing relative can't be derived by the `ROOT_ANALOGUES` swap (same
-/// pattern as `texture_mapping::texture_override`).
-fn analogue_override(name: &str) -> Option<&'static str> {
-    Some(match name {
-        // 26.x (cinnabar/sulfur update)
-        "sulfur_spike" => "pointed_dripstone",
-        "potent_sulfur" => "tuff",
-        _ => return None,
-    })
-}
-
-/// New material families mapped onto their closest existing family; applied
-/// as a substring swap so shape variants (slabs/stairs/walls/bricks/
-/// polished/chiseled/potted) resolve automatically, e.g.
-/// `polished_cinnabar_slab` -> `polished_tuff_slab`.
-const ROOT_ANALOGUES: &[(&str, &str)] = &[
-    ("golden_dandelion", "dandelion"),
-    ("cinnabar", "tuff"),
-    ("sulfur", "tuff"),
-];
-
-/// Finds the enrichment analogue for a new block, if any.
-fn find_analogue<'a>(
-    name: &str,
-    old_by_name: &HashMap<&str, &'a Value>,
-) -> Option<(String, &'a Value)> {
-    if let Some(over) = analogue_override(name) {
-        if let Some(block) = old_by_name.get(over) {
-            return Some((over.to_string(), block));
-        }
-    }
-    for (root, analogue) in ROOT_ANALOGUES {
-        if name.contains(root) {
-            let candidate = name.replace(root, analogue);
-            if let Some(block) = old_by_name.get(candidate.as_str()) {
-                return Some((candidate, block));
-            }
-        }
-    }
-    None
-}
-
 fn display_name(name: &str) -> String {
     name.split('_')
         .map(|w| {
@@ -1044,7 +892,7 @@ fn display_name(name: &str) -> String {
 // Model-shape transparency heuristic (client jar assets)
 // ---------------------------------------------------------------------------
 
-/// Derived render/shape facts for a block with no analogue.
+/// Derived render/shape facts for a new block.
 struct ModelDerived {
     transparent: bool,
     bounding_box: &'static str,
