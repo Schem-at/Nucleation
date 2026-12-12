@@ -316,7 +316,8 @@ print(reading["stable_clear_tick"])  # None if the observation window ended with
 ```
 
 Loading can succeed before an unsupported interaction becomes active.
-Rust callers can inspect `sim.refusal()` if a step stops early. Binding
+Rust callers can match the re-exported `nucleation::tick::StopReason` and
+inspect `sim.refusal()` for details on `StopReason::Unsupported`. Binding
 callers should use `run_checked` and surface `last_error_detail()`. Legacy
 `step` and `run` keep their signatures. Check `refusal_detail()` before using
 their results. Restore a pre-refusal checkpoint or reload before retrying.

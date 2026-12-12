@@ -2,7 +2,7 @@
 //! the language bindings. Requires only the `mc-tick` feature.
 
 use crate::{formats::gametest::to_gametest_snbt, UniversalSchematic};
-pub use mc_tick::{Bounds, Pos, Simulation};
+pub use mc_tick::{Bounds, Pos, Simulation, StopReason};
 
 mod measurement;
 pub use measurement::{measure_aperture, ApertureMeasurement, ApertureWatch};

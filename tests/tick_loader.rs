@@ -1,7 +1,7 @@
 //! Exercise the public API as a downstream Rust consumer, without Diplomat.
 #![cfg(feature = "mc-tick")]
 
-use nucleation::tick::{from_schematic, LoadError, Pos, Simulation, TickSettleMode};
+use nucleation::tick::{from_schematic, LoadError, Pos, Simulation, StopReason, TickSettleMode};
 use nucleation::{BlockState, Entity, UniversalSchematic};
 
 #[test]
@@ -28,7 +28,7 @@ fn native_loader_preserves_local_coordinates_and_world_physics() {
     assert_eq!(sim.tick_count(), 0);
     assert_eq!(sim.minecarts().len(), 1);
     assert_eq!(sim.minecarts()[0].pos, [0.5, 2.0, 0.5]);
-    sim.step();
+    assert_eq!(sim.step(), StopReason::Completed);
     // A 1.20.4 cart falls in absolute doubles, then returns to local coordinates.
     let world_fall = (14.0_f64 - 0.04) - 12.0;
     assert_ne!(world_fall, 2.0 - 0.04);
