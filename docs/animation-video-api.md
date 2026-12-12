@@ -27,7 +27,10 @@ and use a browser-side encoder instead.
 Run the same simulation and renderer as the CLI on a headless worker with
 a graphics adapter supported by wgpu. This Python example uses the file
 created by the [piston scene](cli-scenes-and-video.md#place-a-piston-and-lever-then-film-them).
-No game installation or pack is required.
+The example uses original procedural textures. To use your own resource
+pack, replace `b""` with `Path("pack.zip").read_bytes()`. For a view of the
+sticky face through the moving block, use `minecraft:glass` in place of
+`minecraft:gold_block` when creating the scene.
 
 ```python
 from pathlib import Path
@@ -35,7 +38,7 @@ import json
 from nucleation import Renderer, RenderConfig, Schematic
 
 source = Schematic.from_litematic(Path("piston.litematic").read_bytes())
-view = RenderConfig.create(400, 240)
+view = RenderConfig.create(640, 384)
 view.set_orthographic(True)
 plan = {
     "ticks": 36, "warmup": 0, "seed": 0, "settle": "in-world",
@@ -52,7 +55,8 @@ report = json.loads(Renderer.render_ticks_to_file(
     source, b"", view, json.dumps(plan), json.dumps(playback), "piston.gif"
 ))
 assert report["frames"] == 60
-assert report["aperture"]["stable_clear_tick"] == 26
+# The linked scene uses data version 4671. The same scene at 3700 clears at 26.
+assert report["aperture"]["stable_clear_tick"] == 25
 ```
 
 The native C, C++, Kotlin, PHP and Python bindings accept a schematic,

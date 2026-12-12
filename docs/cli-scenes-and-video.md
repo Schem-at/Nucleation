@@ -45,9 +45,9 @@ first obstruction.
 ```sh
 nucleation render piston.litematic -o piston.gif \
   --ticks 36 --use 5:0,1,1 --use 24:0,1,1 \
-  --width 400 --height 240 --fps 20 --speed 0.8 \
+  --width 640 --height 384 --fps 20 --speed 0.8 \
   --hold-start-ms 250 --hold-end-ms 500 \
-  --camera 0:25,25,1 --camera 36:65,32,1.05 \
+  --camera 0:25,25,1.24 --camera 36:65,32,1.30 \
   --overlay --aperture 2,1,0:2,1,0 --clear-ticks 2 --report gif.json
 
 nucleation render piston.litematic -o stroke.png \
