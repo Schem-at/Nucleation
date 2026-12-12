@@ -435,25 +435,61 @@ pub struct BlockRole {
 impl BlockRole {
     pub fn classify(block: &BlockState) -> Self {
         let facts = crate::blockpedia::get_block(&block.name);
-        let id = block.name.as_str();
-        let needs_support = needs_support_conservatively(id);
+        let state = block.physics();
+        let needs_support = state.is_some_and(|s| s.requires_support() || s.has_gravity());
         #[cfg(feature = "mc-tick")]
         let redstone_component = mc_tick::vanilla::is_simulation_component(&block.to_string());
         #[cfg(not(feature = "mc-tick"))]
-        let redstone_component = is_redstone_name(id);
-        let piston_class = if id.ends_with(":obsidian")
-            || id.ends_with(":crying_obsidian")
-            || id.ends_with(":reinforced_deepslate")
-            || id.ends_with(":moving_piston")
-            || id.ends_with(":piston_head")
-        {
-            "immovable"
-        } else if id.ends_with(":slime_block") {
-            "slime"
-        } else if id.ends_with(":honey_block") {
-            "honey"
-        } else {
-            "ordinary"
+        let redstone_component = state.is_some_and(|s| {
+            // Signal sources, stateful receivers and inventories that can
+            // affect an adjacent comparator or hopper.
+            s.signal_source()
+                || facts.is_some_and(|f| f.has_property("powered"))
+                || matches!(
+                    s.kind(),
+                    "minecraft:piston_base"
+                        | "minecraft:piston_head"
+                        | "minecraft:moving_piston"
+                        | "minecraft:redstone_lamp"
+                        | "minecraft:redstone_ore"
+                        | "minecraft:tripwire"
+                        | "minecraft:hopper"
+                        | "minecraft:dropper"
+                        | "minecraft:dispenser"
+                        | "minecraft:crafter"
+                        | "minecraft:barrel"
+                        | "minecraft:chest"
+                        | "minecraft:trapped_chest"
+                        | "minecraft:weathering_copper_chest"
+                        | "minecraft:copper_chest"
+                        | "minecraft:shulker_box"
+                        | "minecraft:blast_furnace"
+                        | "minecraft:furnace"
+                        | "minecraft:smoker"
+                        | "minecraft:brewing_stand"
+                        | "minecraft:chiseled_book_shelf"
+                        | "minecraft:decorated_pot"
+                )
+        });
+        let piston_class = match state {
+            Some(s) if s.kind() == "minecraft:slime" => "slime",
+            Some(s) if s.kind() == "minecraft:honey" => "honey",
+            // Vanilla permits a retracted piston to move despite its
+            // immoveable push reaction.
+            Some(s) if s.kind() == "minecraft:piston_base" => {
+                if block.get_property("extended").is_some_and(|v| v == "true") {
+                    "immovable"
+                } else {
+                    "ordinary"
+                }
+            }
+            Some(s) if s.push_reaction() == "immoveable" || s.destroy_speed() == -1.0 => {
+                "immovable"
+            }
+            Some(s) if s.push_reaction() == "popped" => "destroy",
+            Some(s) if s.push_reaction() == "push" => "push_only",
+            Some(s) if s.has_block_entity() => "immovable",
+            _ => "ordinary",
         };
         Self {
             known: facts.is_some(),
@@ -469,74 +505,27 @@ impl BlockRole {
     }
 
     pub fn behavior_equivalent(source: &BlockState, target: &BlockState) -> bool {
+        // Distinguish e.g. full non-conductors from ordinary cubes even when
+        // both are the same registry kind and have identical model metadata.
+        let behavior = |b: &BlockState| {
+            b.physics().map(|s| {
+                (
+                    s.redstone_conductor(),
+                    s.collision_full_cube(),
+                    s.wire_support(),
+                    s.has_gravity(),
+                    s.signal_source(),
+                )
+            })
+        };
         let source_role = Self::classify(source);
         let target_role = Self::classify(target);
         source_role.known
             && target_role.known
             && source_role == target_role
             && source.properties == target.properties
+            && behavior(source) == behavior(target)
     }
-}
-
-fn needs_support_conservatively(id: &str) -> bool {
-    [
-        "torch",
-        "flower",
-        "fern",
-        "sapling",
-        "mushroom",
-        "wheat",
-        "carrot",
-        "potato",
-        "beetroot",
-        "sugar_cane",
-        "cactus",
-        "bamboo",
-        "vine",
-        "lily_pad",
-        "seagrass",
-        "kelp",
-        "coral",
-        "button",
-        "lever",
-        "sign",
-        "banner",
-        "rail",
-        "tripwire",
-        "pressure_plate",
-        "redstone_wire",
-        "repeater",
-        "comparator",
-    ]
-    .iter()
-    .any(|part| id.contains(part))
-}
-
-#[cfg(not(feature = "mc-tick"))]
-fn is_redstone_name(id: &str) -> bool {
-    [
-        "redstone",
-        "repeater",
-        "comparator",
-        "piston",
-        "observer",
-        "lever",
-        "button",
-        "pressure_plate",
-        "target",
-        "tripwire",
-        "dispenser",
-        "dropper",
-        "hopper",
-        "crafter",
-        "copper_bulb",
-        "note_block",
-        "jukebox",
-        "barrel",
-        "lectern",
-    ]
-    .iter()
-    .any(|part| id.contains(part))
 }
 
 impl MaterialProfile {
@@ -3237,6 +3226,32 @@ mod tests {
             .findings
             .iter()
             .any(|finding| finding.code == "material.behavior_not_proven"));
+    }
+
+    #[test]
+    fn block_roles_use_state_and_registered_facts() {
+        let role = |name| BlockRole::classify(&BlockState::from_block_string(name).unwrap());
+        assert!(!role("minecraft:bamboo_planks").needs_support);
+        assert!(!role("minecraft:red_mushroom_block").needs_support);
+        assert!(role("minecraft:sand").needs_support);
+        assert!(role("minecraft:stone_button").needs_support);
+        assert!(role("minecraft:stone_button").redstone_component);
+        assert_eq!(
+            role("minecraft:piston[extended=false]").piston_class,
+            "ordinary"
+        );
+        assert_eq!(
+            role("minecraft:piston[extended=true]").piston_class,
+            "immovable"
+        );
+        assert_eq!(role("minecraft:bedrock").piston_class, "immovable");
+        assert_eq!(role("minecraft:slime_block").piston_class, "slime");
+        assert_eq!(
+            role("minecraft:red_glazed_terracotta").piston_class,
+            "push_only"
+        );
+        assert_eq!(role("minecraft:stone_button").piston_class, "destroy");
+        assert!(!role("custom:stone_button").needs_support);
     }
 
     #[test]

@@ -53,6 +53,25 @@ pub enum BlockShape {
     PressurePlate,
 }
 
+impl BlockShape {
+    // Variant IDs use the conventional material stem + suffix. Determine the
+    // actual shape from registry tags and validate every assembled target ID.
+    fn suffix(&self) -> &'static str {
+        match self {
+            Self::Full => "",
+            Self::Stairs => "_stairs",
+            Self::Slab => "_slab",
+            Self::Wall => "_wall",
+            Self::Fence => "_fence",
+            Self::FenceGate => "_fence_gate",
+            Self::Door => "_door",
+            Self::Trapdoor => "_trapdoor",
+            Self::Button => "_button",
+            Self::PressurePlate => "_pressure_plate",
+        }
+    }
+}
+
 impl Direction {
     /// Parse direction from string
     pub fn from_str(s: &str) -> Option<Self> {
@@ -174,18 +193,7 @@ impl BlockTransforms {
         let shape = Self::extract_block_shape(&base_id)?;
 
         // Build new block ID with target material
-        let new_base_id = match shape {
-            BlockShape::Full => format!("minecraft:{}", target_material),
-            BlockShape::Stairs => format!("minecraft:{}_stairs", target_material),
-            BlockShape::Slab => format!("minecraft:{}_slab", target_material),
-            BlockShape::Wall => format!("minecraft:{}_wall", target_material),
-            BlockShape::Fence => format!("minecraft:{}_fence", target_material),
-            BlockShape::FenceGate => format!("minecraft:{}_fence_gate", target_material),
-            BlockShape::Door => format!("minecraft:{}_door", target_material),
-            BlockShape::Trapdoor => format!("minecraft:{}_trapdoor", target_material),
-            BlockShape::Button => format!("minecraft:{}_button", target_material),
-            BlockShape::PressurePlate => format!("minecraft:{}_pressure_plate", target_material),
-        };
+        let new_base_id = format!("minecraft:{}{}", target_material, shape.suffix());
 
         // Check if the target block exists
         if !BLOCKS.contains_key(&new_base_id) {
@@ -227,18 +235,7 @@ impl BlockTransforms {
         let material = Self::extract_material(&base_id)?;
 
         // Build new block ID with target shape
-        let new_base_id = match target_shape {
-            BlockShape::Full => format!("minecraft:{}", material),
-            BlockShape::Stairs => format!("minecraft:{}_stairs", material),
-            BlockShape::Slab => format!("minecraft:{}_slab", material),
-            BlockShape::Wall => format!("minecraft:{}_wall", material),
-            BlockShape::Fence => format!("minecraft:{}_fence", material),
-            BlockShape::FenceGate => format!("minecraft:{}_fence_gate", material),
-            BlockShape::Door => format!("minecraft:{}_door", material),
-            BlockShape::Trapdoor => format!("minecraft:{}_trapdoor", material),
-            BlockShape::Button => format!("minecraft:{}_button", material),
-            BlockShape::PressurePlate => format!("minecraft:{}_pressure_plate", material),
-        };
+        let new_base_id = format!("minecraft:{}{}", material, target_shape.suffix());
 
         // Check if the target block exists
         if !BLOCKS.contains_key(&new_base_id) {
@@ -389,64 +386,41 @@ impl BlockTransforms {
     }
 
     fn extract_block_shape(block_id: &str) -> Result<BlockShape> {
-        let id = block_id.strip_prefix("minecraft:").unwrap_or(block_id);
-
-        if id.ends_with("_stairs") {
-            Ok(BlockShape::Stairs)
-        } else if id.ends_with("_slab") {
-            Ok(BlockShape::Slab)
-        } else if id.ends_with("_wall") {
-            Ok(BlockShape::Wall)
-        } else if id.ends_with("_fence_gate") {
-            Ok(BlockShape::FenceGate)
-        } else if id.ends_with("_fence") {
-            Ok(BlockShape::Fence)
-        } else if id.ends_with("_door") {
-            Ok(BlockShape::Door)
-        } else if id.ends_with("_trapdoor") {
-            Ok(BlockShape::Trapdoor)
-        } else if id.ends_with("_button") {
-            Ok(BlockShape::Button)
-        } else if id.ends_with("_pressure_plate") {
-            Ok(BlockShape::PressurePlate)
-        } else {
-            Ok(BlockShape::Full)
+        let facts = BLOCKS
+            .get(block_id)
+            .ok_or_else(|| BlockpediaError::block_not_found(block_id))?;
+        for (tag, shape) in [
+            ("stairs", BlockShape::Stairs),
+            ("slabs", BlockShape::Slab),
+            ("walls", BlockShape::Wall),
+            ("fence_gates", BlockShape::FenceGate),
+            ("fences", BlockShape::Fence),
+            ("doors", BlockShape::Door),
+            ("trapdoors", BlockShape::Trapdoor),
+            ("buttons", BlockShape::Button),
+            ("pressure_plates", BlockShape::PressurePlate),
+        ] {
+            if facts.has_tag(tag) {
+                return Ok(shape);
+            }
         }
+        Ok(BlockShape::Full)
     }
 
     fn extract_material(block_id: &str) -> Result<String> {
         let id = block_id.strip_prefix("minecraft:").unwrap_or(block_id);
-
-        // Remove common suffixes to get the base material
-        let material = if id.ends_with("_stairs") {
-            id.strip_suffix("_stairs").unwrap()
-        } else if id.ends_with("_slab") {
-            id.strip_suffix("_slab").unwrap()
-        } else if id.ends_with("_wall") {
-            id.strip_suffix("_wall").unwrap()
-        } else if id.ends_with("_fence_gate") {
-            id.strip_suffix("_fence_gate").unwrap()
-        } else if id.ends_with("_fence") {
-            id.strip_suffix("_fence").unwrap()
-        } else if id.ends_with("_door") {
-            id.strip_suffix("_door").unwrap()
-        } else if id.ends_with("_trapdoor") {
-            id.strip_suffix("_trapdoor").unwrap()
-        } else if id.ends_with("_button") {
-            id.strip_suffix("_button").unwrap()
-        } else if id.ends_with("_pressure_plate") {
-            id.strip_suffix("_pressure_plate").unwrap()
-        } else if id.ends_with("_planks") {
-            id.strip_suffix("_planks").unwrap()
-        } else if id.ends_with("_log") {
-            id.strip_suffix("_log").unwrap()
-        } else if id.ends_with("_wood") {
-            id.strip_suffix("_wood").unwrap()
+        let shape = Self::extract_block_shape(block_id)?;
+        let facts = BLOCKS
+            .get(block_id)
+            .ok_or_else(|| BlockpediaError::block_not_found(block_id))?;
+        let stem = if facts.has_tag("planks") {
+            id.strip_suffix("_planks")
+        } else if facts.has_tag("logs") {
+            id.strip_suffix("_log").or_else(|| id.strip_suffix("_wood"))
         } else {
-            id
+            id.strip_suffix(shape.suffix())
         };
-
-        Ok(material.to_string())
+        Ok(stem.unwrap_or(id).to_string())
     }
 
     fn rotate_stair_shape(shape: &str, rotation: Rotation) -> String {
