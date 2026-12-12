@@ -38,3 +38,9 @@ Vehicle positions and nested `Passengers` move together across rebasing. The ful
 A third-party editor may drop extensions, vehicles or passengers. A missing entity list cannot distinguish an empty build from a save made with entities disabled. Native binary snapshots also omit the transient source fields. For record submissions require an export with entities enabled, retain the original minimum, source version and experiment flags in a trusted sidecar and check those values on reload. Use the source save to resolve missing entities or conflicting information. Treat user-supplied metadata as a claim until verified. A schematic is not a running world checkpoint. Use a quiescent save and verify a repeatable cycle because the formats cannot reliably carry pending tick queues, game time or random state.
 
 Run `cargo test --no-default-features --features mc-tick --test measurement_formats`. The synthetic tests need no builder saves. With `DOOR_CORPUS` pointing to the external corpus, the additional 4×4 door check compares both cycles in the bounded world and four exports, including block states, entity collision bounds, cart velocities, closure and clearance.
+
+For the optional long round trips, set `NUCLEATION_LONG_DOOR_TESTS=1` and
+run `cargo test --release --locked --no-default-features --features mc-tick --test measurement_formats`.
+This checks opening times after reloading all four exports for the three 209
+builds and the 608. Each recording uses the minimum recovered from its own
+export. The 209 crops include empty margins that the importer can trim.

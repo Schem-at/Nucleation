@@ -280,3 +280,93 @@ fn exported_four_by_four_repeats_the_full_world_trace() {
         }
     }
 }
+
+/// Opt-in because replaying the 10x10 through each export takes over a
+/// million ticks. Coordinates must survive formats which trim empty margins.
+#[cfg(feature = "mc-tick")]
+#[test]
+fn exported_egg_and_long_doors_retain_their_opening_times() {
+    use mc_tick::StopReason;
+    use nucleation::tick::{from_schematic, measure_aperture, Bounds, Pos, TickSettleMode};
+    if std::env::var_os("NUCLEATION_LONG_DOOR_TESTS").is_none() {
+        return;
+    }
+    let root = std::env::var_os("DOOR_CORPUS")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| "../door-corpus".into())
+        .join("Regular");
+    for (file, [x, y, z, u, v, w], input, lo, hi, seed, hold, opened) in [
+        (
+            "209 5x5 [1.19.4 - 1.20.1]",
+            [-10, -3, 18, 10, 9, 22],
+            [6, 7, 19],
+            [-2, 1, 20],
+            [2, 5, 20],
+            8,
+            3000,
+            3745,
+        ),
+        (
+            "209 5x5 [1.20.2+]",
+            [-10, -3, 18, 10, 9, 22],
+            [6, 7, 19],
+            [-2, 1, 20],
+            [2, 5, 20],
+            8,
+            3000,
+            3745,
+        ),
+        (
+            "209 5x5 [24w33a].zip",
+            [2, -3, 67, 6, 9, 87],
+            [5, 7, 83],
+            [4, 1, 75],
+            [4, 5, 79],
+            8,
+            3000,
+            3745,
+        ),
+        (
+            "608 10x10 v2 [1.21+]",
+            [-230, 99, -101, -228, 130, -83],
+            [-230, 129, -98],
+            [-229, 116, -98],
+            [-229, 125, -89],
+            0,
+            5000,
+            296444,
+        ),
+    ] {
+        let data = match std::fs::read(root.join(file)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            result => result.unwrap(),
+        };
+        let crop = world::from_world_zip_bounded(&data, x, y, z, u, v, w).unwrap();
+        for (ext, version) in FORMATS {
+            let exported = round_trip(&crop, ext, version);
+            let label = format!("{file} via {ext} {version:?}");
+            assert_eq!(
+                exported.simulation_origin(),
+                crop.simulation_origin(),
+                "{label}"
+            );
+            let (a, b, c) = exported.simulation_origin().unwrap();
+            let local = |[x, y, z]: [i32; 3]| Pos::new(x - a, y - b, z - c);
+            let mut sim =
+                from_schematic(&exported, TickSettleMode::InWorld, Pos::new(a, b, c), &[])
+                    .unwrap_or_else(|e| panic!("{label}: {e}"));
+            sim.discard_recording();
+            sim.set_rng_seed(seed);
+            assert_eq!(sim.run(40), StopReason::Completed, "{label}");
+            let bounds = Bounds::new(local(lo), local(hi));
+            assert!(!sim.has_block_collision(bounds), "{label}");
+            sim.use_block(local(input));
+            assert_eq!(sim.run(hold), StopReason::Completed, "{label}");
+            assert!(sim.has_block_collision(bounds), "{label}");
+            sim.use_block(local(input));
+            let result = measure_aperture(&mut sim, bounds, opened + 199, 200)
+                .unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_eq!(result.stable_clear_tick, Some(opened), "{label}");
+        }
+    }
+}
