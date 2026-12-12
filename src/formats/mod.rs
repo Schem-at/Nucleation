@@ -14,6 +14,8 @@ pub mod mcstructure;
 mod nbt_stream;
 pub mod schematic;
 pub mod snapshot;
+mod source;
+pub mod structure_nbt;
 pub mod structure_snbt;
 pub mod world;
 #[cfg(not(target_arch = "wasm32"))]

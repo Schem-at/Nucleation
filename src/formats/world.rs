@@ -332,6 +332,7 @@ pub fn to_world_zip(
 pub fn from_mca(data: &[u8]) -> Result<UniversalSchematic> {
     let mca = McaFile::from_bytes_auto(data)?;
     let mut schematic = UniversalSchematic::new("MCA Import".to_string());
+    schematic.metadata.source_origin = Some([0; 3]);
     load_mca_into_schematic(&mca, &mut schematic, None);
     Ok(schematic)
 }
@@ -348,6 +349,7 @@ pub fn from_mca_bounded(
 ) -> Result<UniversalSchematic> {
     let mca = McaFile::from_bytes_auto(data)?;
     let mut schematic = UniversalSchematic::new("MCA Import".to_string());
+    schematic.metadata.source_origin = Some([0; 3]);
     let bounds = (min_x, min_y, min_z, max_x, max_y, max_z);
     load_mca_into_schematic(&mca, &mut schematic, Some(bounds));
     Ok(schematic)
@@ -487,6 +489,7 @@ fn from_world_zip_impl(data: &[u8], bounds: Option<WorldBounds>) -> Result<Unive
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(data))?;
     let index = WorldZipIndex::read(&mut archive)?;
     let mut schematic = UniversalSchematic::new("World Import".to_string());
+    schematic.metadata.source_origin = Some([0; 3]);
     if let Some(i) = index.level {
         read_level_metadata(archive.by_index(i)?, &mut schematic)?;
     }
@@ -537,6 +540,7 @@ fn from_world_directory_impl(
     }
 
     let mut schematic = UniversalSchematic::new("World Import".to_string());
+    schematic.metadata.source_origin = Some([0; 3]);
 
     let level = path.join("level.dat");
     if level.is_file() {

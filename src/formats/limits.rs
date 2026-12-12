@@ -44,6 +44,22 @@ impl Default for DecodeLimits {
     }
 }
 
+// Each rider is a separate simulation body. Decoding already limits NBT depth.
+fn passenger_count(tag: Option<&crate::NbtValue>) -> usize {
+    use crate::NbtValue as Value;
+    let Some(Value::List(riders)) = tag else {
+        return 0;
+    };
+    riders
+        .iter()
+        .fold(riders.len(), |total, rider| match rider {
+            Value::Compound(fields) => {
+                total.saturating_add(passenger_count(fields.get("Passengers")))
+            }
+            _ => total,
+        })
+}
+
 impl DecodeLimits {
     pub fn validate(&self) -> Result<()> {
         if self.max_input_bytes == 0
@@ -133,7 +149,10 @@ impl DecodeLimits {
             if region.palette_len() > self.max_palette_entries {
                 return Err(FormatError::Parse("palette limit exceeded".into()));
             }
-            entities = entities.saturating_add(region.entities.len());
+            for entity in &region.entities {
+                entities = entities.saturating_add(1);
+                entities = entities.saturating_add(passenger_count(entity.nbt.get("Passengers")));
+            }
             block_entities = block_entities.saturating_add(region.block_entities.len());
         }
         if entities > self.max_entities {
@@ -178,7 +197,11 @@ pub(crate) fn parse_gzip_nbt_map(data: &[u8], limits: &DecodeLimits) -> Result<N
     parse_raw_nbt_map(&raw, Endian::Big, limits)
 }
 
-fn parse_raw_nbt_map(data: &[u8], endian: Endian, limits: &DecodeLimits) -> Result<NbtMap> {
+pub(super) fn parse_raw_nbt_map(
+    data: &[u8],
+    endian: Endian,
+    limits: &DecodeLimits,
+) -> Result<NbtMap> {
     limits.check_input(data)?;
     let root = read_nbt_with_limits(&mut Cursor::new(data), endian, limits.nbt())?;
     match root {

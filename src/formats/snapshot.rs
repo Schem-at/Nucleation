@@ -498,6 +498,7 @@ fn metadata_from_v1(metadata: SnapshotMetadataV1) -> Metadata {
         transformation_history: Vec::new(),
         source_data_version: None,
         source_enabled_features: Vec::new(),
+        source_origin: None,
         embedded_test: None,
         cell_contract: None,
     }
@@ -549,6 +550,7 @@ fn schematic_from_v2(snapshot: SnapshotV2) -> Result<UniversalSchematic> {
         transformation_history: Vec::new(),
         source_data_version: None,
         source_enabled_features: Vec::new(),
+        source_origin: None,
         embedded_test: None,
         cell_contract: None,
     };
@@ -616,6 +618,7 @@ fn metadata_from_v3(metadata: SnapshotMetadataV3) -> Result<Metadata> {
         transformation_history,
         source_data_version: None,
         source_enabled_features: Vec::new(),
+        source_origin: None,
         embedded_test: None,
         cell_contract: None,
     })
@@ -648,6 +651,7 @@ fn schematic_from_v3(snapshot: SnapshotV3) -> Result<UniversalSchematic> {
         transformation_history,
         source_data_version: None,
         source_enabled_features: Vec::new(),
+        source_origin: None,
         embedded_test: None,
         cell_contract: None,
     };

@@ -128,7 +128,13 @@ fn to_schematic_v3(schematic: &UniversalSchematic, compression: Compression) -> 
     schematic_data.insert("Version", NbtTag::Int(3));
     schematic_data.insert(
         "DataVersion",
-        NbtTag::Int(schematic.metadata.mc_version.unwrap_or(1343)),
+        NbtTag::Int(
+            schematic
+                .metadata
+                .mc_version
+                .or(schematic.metadata.source_data_version)
+                .unwrap_or(1343),
+        ),
     );
 
     // Borrow the common single, already-compact region. Only allocate for
@@ -221,6 +227,9 @@ fn to_schematic_v3(schematic: &UniversalSchematic, compression: Compression) -> 
 
     // Add metadata
     let mut metadata_tag = schematic.metadata.to_nbt();
+    if let NbtTag::Compound(metadata) = &mut metadata_tag {
+        super::source::write(&schematic.metadata, metadata, offset_pos)?;
+    }
     if !schematic.definition_regions.is_empty() {
         if let NbtTag::Compound(ref mut metadata_compound) = metadata_tag {
             if let Ok(json) = serde_json::to_string(&schematic.definition_regions) {
@@ -272,7 +281,13 @@ fn to_schematic_v2(schematic: &UniversalSchematic, compression: Compression) -> 
     schematic_data.insert("Version", NbtTag::Int(2)); // Schematic format version 2
     schematic_data.insert(
         "DataVersion",
-        NbtTag::Int(schematic.metadata.mc_version.unwrap_or(1343)),
+        NbtTag::Int(
+            schematic
+                .metadata
+                .mc_version
+                .or(schematic.metadata.source_data_version)
+                .unwrap_or(1343),
+        ),
     );
 
     let merged_region_storage;
@@ -334,6 +349,9 @@ fn to_schematic_v2(schematic: &UniversalSchematic, compression: Compression) -> 
 
     // Add metadata
     let mut metadata_tag = schematic.metadata.to_nbt();
+    if let NbtTag::Compound(metadata) = &mut metadata_tag {
+        super::source::write(&schematic.metadata, metadata, offset_pos)?;
+    }
     if !schematic.definition_regions.is_empty() {
         if let NbtTag::Compound(ref mut metadata_compound) = metadata_tag {
             if let Ok(json) = serde_json::to_string(&schematic.definition_regions) {
@@ -541,6 +559,12 @@ pub fn from_schematic_bounded(
     schematic.metadata.mc_version = mc_version.or(schematic.metadata.mc_version);
     // The Sponge `DataVersion` is the file's source version for conversion.
     schematic.metadata.source_data_version = mc_version;
+    if let Ok(metadata) = schem.get::<_, &NbtCompound>("Metadata") {
+        super::source::read(&mut schematic.metadata, metadata)?;
+        if schematic.metadata.world_position((0, 0, 0)).is_none() {
+            schematic.metadata.source_origin = worldedit_origin(schem, metadata, schem_version);
+        }
+    }
 
     let width = schem.get::<_, i16>("Width")? as u32;
     let height = schem.get::<_, i16>("Height")? as u32;
@@ -589,13 +613,15 @@ pub fn from_schematic_bounded(
     region.rebuild_palette_index();
     region.rescan_content();
 
-    let block_entities = block_entities_from_raw(raw_block_entities);
+    let block_entities = block_entities_from_raw(raw_block_entities, schem_version)?;
     for block_entity in block_entities {
         region.add_block_entity(block_entity);
     }
 
-    let mut entities = parse_entities(schem)?;
-    shift_world_space_entities(schem, (width, height, length), &mut entities);
+    let mut entities = parse_entities(schem, schem_version)?;
+    if schem_version == 2 {
+        shift_world_space_entities(schem, (width, height, length), &mut entities);
+    }
     for entity in entities {
         region.add_entity(entity);
     }
@@ -631,7 +657,7 @@ fn write_block_entities<W: std::io::Write>(
 // schematic (without the offset applied). We subtract the region position.
 
 fn sponge_entity_id(entity: &Entity) -> String {
-    if entity.id.starts_with("minecraft:") {
+    if entity.id.contains(':') {
         entity.id.clone()
     } else {
         format!("minecraft:{}", entity.id)
@@ -641,19 +667,10 @@ fn sponge_entity_id(entity: &Entity) -> String {
 // Vanilla MC chunk-format entity NBT, with Pos rewritten to be relative to
 // the schematic origin and with Motion/Rotation defaults filled in (real
 // loaders like WorldEdit reject entities missing these fields).
-fn vanilla_entity_nbt(entity: &Entity, rel_pos: (f64, f64, f64)) -> NbtCompound {
-    let mut nbt = if let NbtTag::Compound(c) = entity.to_nbt() {
-        c
-    } else {
-        NbtCompound::new()
+fn vanilla_entity_nbt(entity: &Entity, origin: (i32, i32, i32)) -> NbtCompound {
+    let NbtTag::Compound(mut nbt) = entity.relative_nbt(origin) else {
+        unreachable!("entity NBT is always a compound");
     };
-
-    let pos_list = NbtList::from(vec![
-        NbtTag::Double(rel_pos.0),
-        NbtTag::Double(rel_pos.1),
-        NbtTag::Double(rel_pos.2),
-    ]);
-    nbt.insert("Pos", NbtTag::List(pos_list));
 
     if !nbt.inner().contains_key("Motion") {
         let motion = NbtList::from(vec![
@@ -676,12 +693,7 @@ fn vanilla_entity_nbt(entity: &Entity, rel_pos: (f64, f64, f64)) -> NbtCompound 
 fn convert_entities_v2(region: &Region) -> NbtList {
     let mut entities = NbtList::new();
     for entity in &region.entities {
-        let rel = (
-            entity.position.0 - region.position.0 as f64,
-            entity.position.1 - region.position.1 as f64,
-            entity.position.2 - region.position.2 as f64,
-        );
-        let mut nbt = vanilla_entity_nbt(entity, rel);
+        let mut nbt = vanilla_entity_nbt(entity, region.position);
         nbt.insert("Id", NbtTag::String(sponge_entity_id(entity)));
         entities.push(NbtTag::Compound(nbt));
     }
@@ -698,7 +710,7 @@ fn convert_entities_v3(region: &Region) -> NbtList {
             entity.position.1 - region.position.1 as f64,
             entity.position.2 - region.position.2 as f64,
         );
-        let data = vanilla_entity_nbt(entity, rel);
+        let data = vanilla_entity_nbt(entity, region.position);
 
         let pos_list = NbtList::from(vec![
             NbtTag::Double(rel.0),
@@ -901,32 +913,69 @@ fn take_raw_block_entities(root: &mut NbtMap) -> Vec<NbtValue> {
     }
 }
 
-fn block_entities_from_raw(list: Vec<NbtValue>) -> Vec<BlockEntity> {
+fn block_entities_from_raw(list: Vec<NbtValue>, version: i32) -> Result<Vec<BlockEntity>> {
     list.into_iter()
-        .filter_map(|tag| match tag {
-            NbtValue::Compound(mut map) => {
-                // Sponge Schematic v3 wraps block-specific data in a "Data"
-                // compound. Flatten it so consumers (e.g. MCHPRS) can find
-                // fields like "Items" at the top level, matching the vanilla
-                // block entity NBT layout.
+        .enumerate()
+        .map(|(index, tag)| {
+            let NbtValue::Compound(mut map) = tag else {
+                return Err(format!("Sponge block entity {index} must be a compound").into());
+            };
+            // The v3 wrapper owns the local address and id. The payload
+            // can contain a stale world-space Pos after a world import.
+            if version == 3 {
                 if let Some(data) = map.remove("Data") {
-                    if let NbtValue::Compound(data) = data {
-                        for (key, value) in data {
+                    let NbtValue::Compound(data) = data else {
+                        return Err(
+                            format!("Sponge block entity {index} Data must be a compound").into(),
+                        );
+                    };
+                    for (key, value) in data {
+                        if map.get(&key).is_none() {
                             map.insert(key, value);
                         }
                     }
                 }
-                Some(BlockEntity::from_nbt_map(map))
             }
-            _ => None,
+            Ok(BlockEntity::from_nbt_map(map))
         })
         .collect()
 }
 
+// WorldEdit v2 writes the absolute minimum in Offset, with the paste
+// displacement in Metadata. In v3 Offset is the displacement and only
+// Metadata.WorldEdit.Origin supplies an absolute anchor. A bare paste
+// offset gives us no reliable world coordinates.
+fn worldedit_v2(metadata: &NbtCompound) -> bool {
+    ["WEOffsetX", "WEOffsetY", "WEOffsetZ"]
+        .iter()
+        .all(|key| metadata.get::<_, i32>(*key).is_ok())
+        || metadata
+            .get::<_, &NbtCompound>("WorldEdit")
+            .is_ok_and(|we| we.get::<_, &[i32]>("Offset").is_ok_and(|v| v.len() == 3))
+}
+
+fn worldedit_origin(schem: &NbtCompound, metadata: &NbtCompound, version: i32) -> Option<[i32; 3]> {
+    let offset = schem.get::<_, &[i32]>("Offset").ok();
+    if version == 2 && worldedit_v2(metadata) {
+        return offset?.try_into().ok();
+    }
+    if version != 3 {
+        return None;
+    }
+    let worldedit = metadata.get::<_, &NbtCompound>("WorldEdit").ok()?;
+    let origin: [i32; 3] = worldedit.get::<_, &[i32]>("Origin").ok()?.try_into().ok()?;
+    let [x, y, z]: [i32; 3] = offset.unwrap_or(&[0; 3]).try_into().ok()?;
+    Some([
+        origin[0].checked_add(x)?,
+        origin[1].checked_add(y)?,
+        origin[2].checked_add(z)?,
+    ])
+}
+
 /// Entity positions are relative to the schematic per the Sponge spec, but some
-/// writers (WorldEdit's v2 output) store them in world coordinates. When every
-/// entity lies outside the schematic's box and inside the box at `Offset`, the
-/// file used world coordinates: shift them back by `Offset`.
+/// writers (WorldEdit's v2 output) store them in world coordinates. For
+/// unlabelled v2 files require every entity to lie outside the schematic's
+/// box and inside the box at `Offset` before correcting for this convention.
 fn shift_world_space_entities(schem: &NbtCompound, size: (u32, u32, u32), entities: &mut [Entity]) {
     let Ok(offset) = schem.get::<_, &[i32]>("Offset") else {
         return;
@@ -939,31 +988,37 @@ fn shift_world_space_entities(schem: &NbtCompound, size: (u32, u32, u32), entiti
     let inside = |(x, y, z): (f64, f64, f64)| {
         (0.0..=w).contains(&x) && (0.0..=h).contains(&y) && (0.0..=l).contains(&z)
     };
-    let world_space = !entities.is_empty()
-        && entities.iter().all(|e| {
+    let worldedit = schem
+        .get::<_, &NbtCompound>("Metadata")
+        .is_ok_and(worldedit_v2);
+    let world_space = worldedit
+        || entities.iter().all(|e| {
             let (x, y, z) = e.position;
             !inside((x, y, z)) && inside((x - ox, y - oy, z - oz))
         });
     if world_space {
         for entity in entities {
-            entity.position.0 -= ox;
-            entity.position.1 -= oy;
-            entity.position.2 -= oz;
+            entity.translate([-ox, -oy, -oz]);
         }
     }
 }
 
-fn parse_entities(region_tag: &NbtCompound) -> Result<Vec<Entity>> {
+fn parse_entities(region_tag: &NbtCompound, version: i32) -> Result<Vec<Entity>> {
     if !region_tag.contains_key("Entities") {
         return Ok(Vec::new());
     }
     let entities_list = region_tag.get::<_, &NbtList>("Entities")?;
     let mut entities = Vec::new();
 
-    for tag in entities_list.iter() {
-        if let NbtTag::Compound(compound) = tag {
-            entities.push(parse_entity_compound(compound)?);
-        }
+    for (index, tag) in entities_list.iter().enumerate() {
+        let NbtTag::Compound(compound) = tag else {
+            return Err(format!("Sponge entity {index} must be a compound").into());
+        };
+        entities.push(if version >= 3 {
+            parse_entity_compound(compound)?
+        } else {
+            Entity::from_nbt(compound)?
+        });
     }
 
     Ok(entities)
@@ -978,7 +1033,7 @@ fn parse_entity_compound(compound: &NbtCompound) -> std::result::Result<Entity, 
 
         // Top-level Id/Pos are authoritative per spec.
         if let Ok(top_id) = compound.get::<_, &str>("Id") {
-            merged.insert("Id", NbtTag::String(top_id.to_string()));
+            merged.insert("id", NbtTag::String(top_id.to_string()));
         }
         if let Ok(top_pos) = compound.get::<_, &NbtList>("Pos") {
             merged.insert("Pos", NbtTag::List(top_pos.clone()));

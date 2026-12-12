@@ -272,6 +272,8 @@ pub fn get_manager() -> Arc<Mutex<FormatManager>> {
             manager.register_exporter(crate::formats::mcstructure::McStructureFormat);
             manager.register_importer(crate::formats::snapshot::SnapshotFormat);
             manager.register_exporter(crate::formats::snapshot::SnapshotFormat);
+            manager.register_importer(crate::formats::structure_nbt::StructureNbtFormat);
+            manager.register_exporter(crate::formats::structure_nbt::StructureNbtFormat);
             manager.register_importer(crate::formats::structure_snbt::StructureSnbtFormat);
             manager.register_exporter(crate::formats::structure_snbt::StructureSnbtFormat);
             // Legacy MCEdit .schematic — import only (format is deprecated)

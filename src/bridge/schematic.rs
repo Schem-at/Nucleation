@@ -398,6 +398,35 @@ pub mod ffi {
             Ok(Box::new(SchematicBytes(data)))
         }
 
+        /// Absolute coordinates of the simulation's local zero as [x,y,z],
+        /// or JSON null when the format has no world position information.
+        pub fn simulation_origin_json(&self, out: &mut DiplomatWrite) {
+            let _ = write!(out, "{}", serde_json::json!(self.0.simulation_origin()));
+        }
+
+        /// Load a binary Java structure (.nbt), including its entities.
+        pub fn from_structure_nbt(data: &[u8]) -> Result<Box<Schematic>, NucleationError> {
+            crate::bridge::clear_last_error_detail();
+            let schematic = crate::formats::structure_nbt::from_structure_nbt(data)
+                .map_err(|e| {
+                    crate::bridge::set_last_error_detail(e.to_string());
+                    NucleationError::Parse
+                })?;
+            Ok(Box::new(Schematic(schematic)))
+        }
+
+        /// Write binary Java structure NBT, keeping the simulation origin
+        /// when known. The returned bytes can be passed directly to another API.
+        pub fn to_structure_nbt_bytes(&self) -> Result<Box<SchematicBytes>, NucleationError> {
+            crate::bridge::clear_last_error_detail();
+            let bytes = crate::formats::structure_nbt::to_structure_nbt(&self.0)
+                .map_err(|e| {
+                    crate::bridge::set_last_error_detail(e.to_string());
+                    NucleationError::Serialize
+                })?;
+            Ok(Box::new(SchematicBytes(bytes)))
+        }
+
         /// Build a schematic from snapshot (fast binary) data.
         pub fn from_snapshot(data: &[u8]) -> Result<Box<Schematic>, NucleationError> {
             crate::formats::snapshot::from_snapshot(data)

@@ -163,15 +163,21 @@ pub struct Metadata {
     /// export fallback). Drives forward-conversion to canonical on load and is
     /// the `from` version for reverse-conversion on save. `None` for formats with
     /// no Java data version (classic `.schematic`, Bedrock `.mcstructure`) or a
-    /// freshly-constructed schematic. Not serialized — it is purely transient
-    /// load-time provenance.
+    /// freshly-constructed schematic. Native snapshots omit this field.
+    /// Java format exporters retain it in the header or NucleationSource.
     #[serde(default, skip)]
     pub source_data_version: Option<i32>,
     /// Java world feature flags from level.dat. A snapshot with experimental
     /// mechanics needs different tick rules even at the same DataVersion.
-    /// Like source_data_version, transient and absent for standalone structures.
+    /// Carried by Java format exporters in NucleationSource.
     #[serde(default, skip)]
     pub source_enabled_features: Vec<String>,
+    /// World position corresponding to schematic coordinate (0, 0, 0).
+    /// Anvil uses absolute positions, so this is [0, 0, 0] there. A rebased
+    /// export instead stores the absolute position of its first cell.
+    /// Use UniversalSchematic::simulation_origin for the simulation minimum.
+    #[serde(default, skip)]
+    pub source_origin: Option<[i32; 3]>,
     /// A test scenario carried *inside* the schematic file, as the JSON
     /// descriptor `crates/mc-tick/tests/cases/README.md` documents.
     ///
@@ -223,9 +229,22 @@ impl Metadata {
             transformation_history: Vec::new(),
             source_data_version: None,
             source_enabled_features: Vec::new(),
+            source_origin: None,
             embedded_test: None,
             cell_contract: None,
         }
+    }
+
+    /// Checked translation from schematic coordinates to the source world.
+    pub(crate) fn world_position(&self, pos: (i32, i32, i32)) -> Option<(i32, i32, i32)> {
+        let [x, y, z] = self
+            .source_origin
+            .or_else(|| self.provenance.as_ref()?.origin)?;
+        Some((
+            x.checked_add(pos.0)?,
+            y.checked_add(pos.1)?,
+            z.checked_add(pos.2)?,
+        ))
     }
 
     pub fn to_nbt(&self) -> NbtTag {

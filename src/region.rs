@@ -1665,9 +1665,7 @@ impl Region {
         self.block_entities
             .remap_positions(|(x, y, z)| (x + dx, y + dy, z + dz));
         for entity in &mut self.entities {
-            entity.position.0 += dx as f64;
-            entity.position.1 += dy as f64;
-            entity.position.2 += dz as f64;
+            entity.translate([f64::from(dx), f64::from(dy), f64::from(dz)]);
         }
         self.bbox = BoundingBox::from_position_and_size(self.position, self.size);
         self.storage.translate(dx, dy, dz);
