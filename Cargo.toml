@@ -117,7 +117,7 @@ voxelize = ["dep:gltf", "dep:image"]
 # Meshing support - generate 3D meshes from schematics
 meshing = ["schematic-mesher", "dep:base64"]
 # GPU rendering support - render schematics to images
-rendering = ["meshing", "dep:wgpu", "dep:image", "image?/gif", "image?/hdr", "image?/exr", "dep:pollster"]
+rendering = ["meshing", "dep:font8x8", "dep:wgpu", "dep:image", "image?/gif", "image?/hdr", "image?/exr", "dep:pollster"]
 # Embedded scripting engines
 scripting-lua = ["mlua"]
 scripting-js = ["rquickjs"]
@@ -129,6 +129,7 @@ scripting = ["scripting-lua", "scripting-js"]
 mc-data-refresh = ["dep:image", "dep:reqwest"]
 
 [dependencies]
+font8x8 = { version = "0.3.1", optional = true }
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 chrono = { version = "0.4", features = ["serde"] }

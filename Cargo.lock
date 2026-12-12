@@ -3439,6 +3439,7 @@ dependencies = [
  "diplomat-runtime",
  "ffmpeg-sidecar",
  "flate2",
+ "font8x8",
  "futures-util",
  "getrandom 0.2.16",
  "gltf",

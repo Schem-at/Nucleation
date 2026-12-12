@@ -1,0 +1,912 @@
+//! Capture a simulation once, then stream its moving meshes to the existing
+//! animation renderer. Positions in the plan use input schematic coordinates.
+mod output;
+mod shapes;
+
+use crate::animation::{CameraPose, Frame, Pose};
+use crate::meshing::{MeshConfig, MeshOutput, ResourcePackSource};
+use crate::rendering::RenderConfig;
+use crate::tick::{ApertureMeasurement, ApertureWatch, TickSettleMode};
+use crate::{Entity, NbtValue, UniversalSchematic};
+use mc_tick::{Bounds, MovingBlock, Pos, Simulation, StateId, StopReason};
+pub use output::Playback;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+
+/// An interaction before tick `tick`. Omit state to use the block.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Action {
+    pub tick: u64,
+    pub pos: [i32; 3],
+    pub state: Option<String>,
+}
+
+/// Absolute yaw (unwrapped degrees), pitch, zoom and relative pan XYZ.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CameraKey {
+    pub tick: u64,
+    pub values: [f32; 6],
+}
+
+/// Reproducible simulation inputs. Tick 0 follows the optional warmup.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TickPlan {
+    pub ticks: u64,
+    pub warmup: u64,
+    pub seed: i64,
+    pub settle: TickSettleMode,
+    pub origin: Option<[i32; 3]>,
+    pub actions: Vec<Action>,
+    pub aperture: Option<[[i32; 3]; 2]>,
+    pub clear_ticks: u64,
+}
+
+impl Default for TickPlan {
+    fn default() -> Self {
+        Self {
+            ticks: 100,
+            warmup: 0,
+            seed: 0,
+            settle: TickSettleMode::InWorld,
+            origin: None,
+            actions: vec![],
+            aperture: None,
+            clear_ticks: 2,
+        }
+    }
+}
+
+/// Metadata shared by the CLI and the native bindings.
+#[derive(Serialize)]
+pub struct TickReport {
+    pub ticks: u64,
+    pub warmup: u64,
+    pub quiescent: bool,
+    pub input_origin: [i32; 3],
+    pub world_origin: [i32; 3],
+    pub frames: usize,
+    pub fps: f64,
+    pub tick_ms: f64,
+    pub meshes: usize,
+    pub spans: usize,
+    pub entities: usize,
+    pub aperture: Option<ApertureMeasurement>,
+    pub camera_start: CameraPose,
+    pub camera_end: CameraPose,
+}
+
+fn camera_at(keys: &[CameraKey], t: f64, base: &RenderConfig) -> CameraPose {
+    let values = if keys.is_empty() {
+        [base.yaw, base.pitch, base.zoom, 0.0, 0.0, 0.0]
+    } else {
+        let right = keys.partition_point(|k| k.tick as f64 <= t);
+        if right == 0 {
+            keys[0].values
+        } else if right == keys.len() {
+            keys[right - 1].values
+        } else {
+            let a = &keys[right - 1];
+            let b = &keys[right];
+            let f = ((t - a.tick as f64) / (b.tick - a.tick) as f64) as f32;
+            std::array::from_fn(|i| a.values[i] + (b.values[i] - a.values[i]) * f)
+        }
+    };
+    CameraPose {
+        yaw: values[0] - base.yaw,
+        pitch: values[1] - base.pitch,
+        zoom: values[2] / base.zoom,
+        target_offset: [values[3], values[4], values[5]],
+    }
+}
+
+// One constant state span, or one engine-owned moving-block span. The same
+// position/state mesh is reused across spans. Pixel frames are never retained.
+#[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
+struct Key {
+    pos: Pos,
+    state: StateId,
+    from: Pos,
+    started: u64,
+    lands: u64,
+    kind: u8,
+    extending: bool,
+}
+impl Key {
+    fn block(pos: Pos, state: StateId) -> Self {
+        Self {
+            pos,
+            state,
+            from: pos,
+            started: 0,
+            lands: 0,
+            kind: 0,
+            extending: false,
+        }
+    }
+    fn flight(m: MovingBlock, state: StateId, kind: u8) -> Self {
+        Self {
+            pos: m.to,
+            state,
+            from: m.from,
+            started: m.started_on,
+            lands: m.lands_on,
+            kind,
+            extending: m.extending,
+        }
+    }
+}
+struct Span {
+    key: Key,
+    start: u64,
+    end: u64,
+    mesh: usize,
+}
+#[derive(Default)]
+struct RunVisuals {
+    spans: Vec<Span>,
+    active: HashMap<Key, usize>,
+    entities: BTreeMap<u32, EntityTrack>,
+    samples: usize,
+}
+struct EntityTrack {
+    kind: String,
+    item: Option<String>,
+    size: [f64; 3],
+    samples: BTreeMap<u64, [f64; 3]>,
+    last_tick: u64,
+}
+impl RunVisuals {
+    // The world iterator visits every cell in deterministic storage order.
+    // Extend live spans in place. Only moving blocks need a temporary sort.
+    fn visit(&mut self, key: Key, tick: u64) -> Result<(), String> {
+        if let Some(&i) = self.active.get(&key) {
+            self.spans[i].end = tick + 1;
+        } else {
+            if self.spans.len() >= 500_000 {
+                return Err(
+                    "Recording exceeds 500000 block spans. Use a smaller crop or shorter clip."
+                        .into(),
+                );
+            }
+            self.active.insert(key, self.spans.len());
+            self.spans.push(Span {
+                key,
+                start: tick,
+                end: tick + 1,
+                mesh: 0,
+            });
+        }
+        Ok(())
+    }
+
+    fn capture(&mut self, sim: &Simulation, tick: u64) -> Result<(), String> {
+        for (pos, state) in sim.world().iter_non_air() {
+            if !sim
+                .registry()
+                .descriptor(state)
+                .unwrap_or("")
+                .starts_with("minecraft:moving_piston")
+            {
+                self.visit(Key::block(pos, state), tick)?;
+            }
+        }
+        let mut keys = Vec::new();
+        for m in sim.moving_blocks() {
+            if let Some(s) = m.remains {
+                keys.push(Key::block(m.to, s));
+            }
+            keys.push(Key::flight(
+                m,
+                m.carried,
+                if m.carried_short.is_some() { 1 } else { 3 },
+            ));
+            if let Some(s) = m.carried_short {
+                keys.push(Key::flight(m, s, 2));
+            }
+        }
+        keys.sort_by_key(|k| (k.pos, k.state.raw(), k.kind, k.started));
+        for key in keys {
+            self.visit(key, tick)?;
+        }
+        self.active.retain(|_, index| self.spans[*index].end > tick);
+        let mut entities = Vec::new();
+        for c in sim.minecarts().iter().filter(|c| !c.removed) {
+            entities.push((c.id, c.kind.clone(), None, c.pos, [0.98, 0.7, 0.98]));
+        }
+        for e in sim.item_entities().iter().filter(|e| !e.removed) {
+            entities.push((
+                e.id,
+                "minecraft:item".into(),
+                Some(e.item.0.clone()),
+                e.pos,
+                [0.25; 3],
+            ));
+        }
+        for e in sim.entity_bodies().iter().filter(|e| !e.is_minecart) {
+            entities.push((
+                e.id,
+                e.kind.clone(),
+                None,
+                [
+                    (e.min[0] + e.max[0]) / 2.0,
+                    e.min[1],
+                    (e.min[2] + e.max[2]) / 2.0,
+                ],
+                std::array::from_fn(|i| e.max[i] - e.min[i]),
+            ));
+        }
+        for (id, kind, item, pos, size) in entities {
+            let track = self.entities.entry(id).or_insert_with(|| EntityTrack {
+                kind,
+                item,
+                size,
+                samples: BTreeMap::new(),
+                last_tick: tick,
+            });
+            track.last_tick = tick;
+            // A constant run needs just its first value. When movement resumes
+            // the frame sampler uses the previous value until the last tick.
+            if track.samples.last_key_value().map(|(_, p)| p) != Some(&pos) {
+                if self.samples >= 1_000_000 {
+                    return Err("Recording exceeds one million moving entity samples".into());
+                }
+                track.samples.insert(tick, pos);
+                self.samples += 1;
+            }
+        }
+        Ok(())
+    }
+}
+fn frame_pose(span: &Span, state_tick: u64, t: f64) -> Option<Pose> {
+    if state_tick < span.start || state_tick >= span.end {
+        return None;
+    }
+    let mut pose = Pose::IDENTITY;
+    if span.key.kind != 0 {
+        let k = span.key;
+        let span = k.lands.saturating_sub(k.started);
+        let p = if span == 0 {
+            1.0
+        } else {
+            ((t - k.started as f64) / span as f64).clamp(0.0, 1.0)
+        };
+        let short = if k.extending { p <= 0.5 } else { p >= 0.5 };
+        if (k.kind == 1 && short) || (k.kind == 2 && !short) {
+            return None;
+        }
+        pose.translate = [
+            (k.from.x - k.pos.x) as f32 * (1.0 - p as f32),
+            (k.from.y - k.pos.y) as f32 * (1.0 - p as f32),
+            (k.from.z - k.pos.z) as f32 * (1.0 - p as f32),
+        ];
+    }
+    Some(pose)
+}
+
+// Mesher region bounds describe block cells; vertices are block-centred and
+// some models extend beyond their cell. Fit to geometry, then include every
+// translated endpoint once before rendering so the camera never follows a
+// changing per-frame silhouette.
+fn fit_mesh_bounds(mesh: &mut MeshOutput) {
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    for p in mesh
+        .opaque
+        .positions
+        .iter()
+        .chain(&mesh.cutout.positions)
+        .chain(&mesh.transparent.positions)
+        .chain(
+            mesh.greedy_materials
+                .iter()
+                .flat_map(|m| m.opaque.positions.iter().chain(&m.transparent.positions)),
+        )
+    {
+        for axis in 0..3 {
+            min[axis] = min[axis].min(p[axis]);
+            max[axis] = max[axis].max(p[axis]);
+        }
+    }
+    if min[0].is_finite() {
+        mesh.bounds.min = min;
+        mesh.bounds.max = max;
+    }
+}
+
+// Entity meshing places models on integer cells. Restore the measured
+// fractional feet position in the renderer’s block-centred coordinates.
+fn align_entity(mesh: &mut MeshOutput, feet: [f64; 3]) {
+    fit_mesh_bounds(mesh);
+    let anchor = std::array::from_fn::<_, 3, _>(|i| {
+        let lo = mesh.bounds.min[i];
+        if i == 1 {
+            lo
+        } else {
+            (lo + mesh.bounds.max[i]) * 0.5
+        }
+    });
+    for vertex in mesh
+        .opaque
+        .positions
+        .iter_mut()
+        .chain(&mut mesh.cutout.positions)
+        .chain(&mut mesh.transparent.positions)
+        .chain(mesh.greedy_materials.iter_mut().flat_map(|m| {
+            m.opaque
+                .positions
+                .iter_mut()
+                .chain(&mut m.transparent.positions)
+        }))
+    {
+        for i in 0..3 {
+            vertex[i] += (feet[i] - 0.5) as f32 - anchor[i];
+        }
+    }
+    fit_mesh_bounds(mesh);
+}
+
+fn include_translation(mesh: &mut MeshOutput, base: ([f32; 3], [f32; 3]), delta: [f32; 3]) {
+    for axis in 0..3 {
+        mesh.bounds.min[axis] = mesh.bounds.min[axis].min(base.0[axis] + delta[axis]);
+        mesh.bounds.max[axis] = mesh.bounds.max[axis].max(base.1[axis] + delta[axis]);
+    }
+}
+
+fn world_origin(source: &UniversalSchematic, plan: &TickPlan) -> [i32; 3] {
+    let (x, y, z) = source
+        .simulation_origin()
+        .unwrap_or_else(|| source.get_bounding_box().min);
+    plan.origin.unwrap_or([x, y, z])
+}
+
+fn simulate(
+    source: &UniversalSchematic,
+    o: &TickPlan,
+) -> Result<
+    (
+        Simulation,
+        RunVisuals,
+        [i32; 3],
+        Option<ApertureMeasurement>,
+    ),
+    String,
+> {
+    if !(1..=100_000).contains(&o.ticks) || o.warmup > 100_000 {
+        return Err("Expected 1..100000 ticks and at most 100000 warmup ticks".into());
+    }
+    let bb = source.get_bounding_box();
+    let offset = [bb.min.0, bb.min.1, bb.min.2];
+    let local = |p: [i32; 3]| -> Result<Pos, String> {
+        Ok(Pos::new(
+            p[0].checked_sub(offset[0]).ok_or("X overflow")?,
+            p[1].checked_sub(offset[1]).ok_or("Y overflow")?,
+            p[2].checked_sub(offset[2]).ok_or("Z overflow")?,
+        ))
+    };
+    let [x, y, z] = world_origin(source, o);
+    let extra: Vec<_> = o
+        .actions
+        .iter()
+        .filter_map(|a| a.state.as_deref())
+        .collect();
+    let mut sim = crate::tick::from_schematic(source, o.settle, Pos::new(x, y, z), &extra)
+        .map_err(|e| e.to_string())?;
+    if sim.world().bounds().volume().saturating_mul(o.ticks + 1) > 500_000_000 {
+        return Err(
+            "Recording exceeds 500 million cell visits. Use a smaller crop or shorter clip.".into(),
+        );
+    }
+    for name in &extra {
+        let state = sim
+            .registry()
+            .get(name)
+            .ok_or_else(|| format!("Unregistered action state {name}"))?;
+        if state != StateId::AIR && sim.behaviours().get(state).is_none() {
+            return Err(format!("Action block has no simulation behaviour: {name}"));
+        }
+    }
+    sim.set_rng_seed(o.seed);
+    sim.discard_recording();
+    let mut actions: Vec<_> = o.actions.iter().collect();
+    actions.sort_by_key(|a| a.tick);
+    if actions.last().is_some_and(|a| a.tick >= o.ticks) {
+        return Err("Actions must precede the end tick".into());
+    }
+    let mut actions = actions.into_iter().peekable();
+    if o.warmup > 0 && sim.run(o.warmup) != StopReason::Completed {
+        return Err(sim
+            .refusal()
+            .unwrap_or("Simulation halted during warmup")
+            .into());
+    }
+    let mut watch = if let Some([a, b]) = o.aperture {
+        if o.clear_ticks > o.ticks {
+            return Err("Clear interval exceeds recording".into());
+        }
+        Some(ApertureWatch::new(
+            &sim,
+            Bounds::new(local(a)?, local(b)?),
+            o.clear_ticks,
+        )?)
+    } else {
+        None
+    };
+    let mut visuals = RunVisuals::default();
+    visuals.capture(&sim, 0)?;
+    for tick in 0..o.ticks {
+        while let Some(a) = actions.next_if(|a| a.tick == tick) {
+            let p = local(a.pos)?;
+            if !sim.world().bounds().contains(p) {
+                return Err(format!(
+                    "Action at {:?} is outside simulation bounds",
+                    a.pos
+                ));
+            }
+            if let Some(s) = &a.state {
+                let state = sim
+                    .registry()
+                    .get(s)
+                    .ok_or_else(|| format!("Unregistered action state {s}"))?;
+                sim.place_block(p, state);
+            } else {
+                sim.use_block(p);
+            }
+        }
+        if sim.step() != StopReason::Completed {
+            return Err(format!(
+                "Simulation halted at tick {tick}: {}",
+                sim.refusal().unwrap_or("engine stop")
+            ));
+        }
+        if let Some(w) = &mut watch {
+            w.observe(&sim)?;
+        }
+        visuals.capture(&sim, tick + 1)?;
+    }
+    if let Some(unknown) = sim.unknown_report() {
+        return Err(format!(
+            "Recording encountered blocks without behaviour: {unknown}"
+        ));
+    }
+    Ok((sim, visuals, offset, watch.map(|w| w.reading())))
+}
+
+/// A captured run retains meshes and motion tracks, never a list of pixel frames.
+/// Reuse this value for different cameras, speeds, encodings and poster frames.
+pub struct TickMovie {
+    plan: TickPlan,
+    world_origin: [i32; 3],
+    offset: [i32; 3],
+    meshes: Vec<MeshOutput>,
+    has_static: bool,
+    spans: Vec<Vec<Span>>,
+    tracks: Vec<(usize, [f64; 3], EntityTrack)>,
+    pub aperture: Option<ApertureMeasurement>,
+    terminal: Simulation,
+}
+
+impl TickMovie {
+    /// Record the real engine. The procedural pack needs no game files.
+    pub fn capture(
+        source: &UniversalSchematic,
+        pack: &ResourcePackSource,
+        o: &TickPlan,
+    ) -> Result<Self, String> {
+        let (sim, mut visuals, offset, aperture) = simulate(source, o)?;
+        let mut meshes: Vec<MeshOutput> = Vec::new();
+        let mut cache = HashMap::new();
+        let mut static_scene = UniversalSchematic::new("constant blocks".into());
+        for span in &visuals.spans {
+            if span.start == 0 && span.end == o.ticks + 1 && span.key.kind == 0 {
+                let p = span.key.pos;
+                static_scene.set_block_from_string(
+                    p.x,
+                    p.y,
+                    p.z,
+                    sim.registry()
+                        .descriptor(span.key.state)
+                        .ok_or("Missing registry state")?,
+                )?;
+                let original = crate::block_position::BlockPosition {
+                    x: p.x + offset[0],
+                    y: p.y + offset[1],
+                    z: p.z + offset[2],
+                };
+                if let Some(be) = source.get_block_entity(original) {
+                    let mut be = be.clone();
+                    be.position = (p.x, p.y, p.z);
+                    static_scene.set_block_entity(
+                        crate::block_position::BlockPosition {
+                            x: p.x,
+                            y: p.y,
+                            z: p.z,
+                        },
+                        be,
+                    );
+                }
+            }
+        }
+        let has_static = static_scene.iter_blocks().next().is_some();
+        if has_static {
+            meshes.push(
+                static_scene
+                    .to_mesh(pack, &MeshConfig::default())
+                    .map_err(|e| format!("Meshing constant blocks: {e:?}"))?,
+            );
+            visuals
+                .spans
+                .retain(|s| !(s.start == 0 && s.end == o.ticks + 1 && s.key.kind == 0));
+        }
+        for span in &mut visuals.spans {
+            let key = (span.key.pos, span.key.state);
+            if let Some(i) = cache.get(&key) {
+                span.mesh = *i;
+                continue;
+            }
+            if meshes.len() + visuals.entities.len() >= 4096 {
+                return Err("More than 4096 meshes. Use a smaller crop or shorter clip.".into());
+            }
+            let mut one = UniversalSchematic::new("video block".into());
+            let p = span.key.pos;
+            let state = sim
+                .registry()
+                .descriptor(span.key.state)
+                .ok_or("Missing registry state")?;
+            one.set_block_from_string(p.x, p.y, p.z, state)?;
+            let original = crate::block_position::BlockPosition {
+                x: p.x + offset[0],
+                y: p.y + offset[1],
+                z: p.z + offset[2],
+            };
+            if let Some(be) = source.get_block_entity(original) {
+                let mut be = be.clone();
+                be.position = (p.x, p.y, p.z);
+                one.set_block_entity(
+                    crate::block_position::BlockPosition {
+                        x: p.x,
+                        y: p.y,
+                        z: p.z,
+                    },
+                    be,
+                );
+            }
+            let mesh = one
+                .to_mesh(pack, &MeshConfig::default())
+                .map_err(|e| format!("Meshing {state}: {e:?}"))?;
+            span.mesh = meshes.len();
+            cache.insert(key, span.mesh);
+            meshes.push(mesh);
+        }
+        if meshes.len() + visuals.entities.len() > 4096 {
+            return Err("Recording exceeds 4096 meshes".into());
+        }
+        let mut entity_meshes = Vec::new();
+        for track in visuals.entities.into_values() {
+            let first = *track.samples.values().next().ok_or("Empty entity track")?;
+            let chick = track.kind == "minecraft:chicken" && track.size[1] < 0.6;
+            let mesh = if !chick && shapes::has_model(pack, &track.kind) {
+                let mut one = UniversalSchematic::new("video entity".into());
+                let mut entity = Entity::new(track.kind.clone(), (first[0], first[1], first[2]));
+                if let Some(item) = &track.item {
+                    entity.nbt.insert(
+                        "Item".into(),
+                        NbtValue::Compound(HashMap::from([
+                            ("id".into(), NbtValue::String(item.clone())),
+                            ("Count".into(), NbtValue::Byte(1)),
+                        ])),
+                    );
+                }
+                one.add_entity(entity);
+                let mut mesh = one
+                    .to_mesh(pack, &MeshConfig::default())
+                    .map_err(|e| format!("Meshing {}: {e:?}", track.kind))?;
+                if mesh.total_vertices() == 0 {
+                    mesh = shapes::proxy(&track.kind, track.size, first)?;
+                } else {
+                    align_entity(&mut mesh, first);
+                }
+                mesh
+            } else {
+                shapes::proxy(&track.kind, track.size, first)?
+            };
+            entity_meshes.push((meshes.len(), first, track));
+            meshes.push(mesh);
+        }
+        if meshes.is_empty() {
+            return Err("Nothing to render".into());
+        }
+        for mesh in &mut meshes {
+            fit_mesh_bounds(mesh);
+        }
+        let rest_bounds: Vec<_> = meshes
+            .iter()
+            .map(|m| (m.bounds.min, m.bounds.max))
+            .collect();
+        for span in &visuals.spans {
+            let k = span.key;
+            if k.kind != 0 {
+                include_translation(
+                    &mut meshes[span.mesh],
+                    rest_bounds[span.mesh],
+                    [
+                        (k.from.x - k.pos.x) as f32,
+                        (k.from.y - k.pos.y) as f32,
+                        (k.from.z - k.pos.z) as f32,
+                    ],
+                );
+            }
+        }
+        for (i, first, track) in &entity_meshes {
+            for position in track.samples.values() {
+                // An item falling into the void should leave the shot without
+                // shrinking the mechanism for the duration of the clip.
+                if !sim.world().bounds().contains(Pos::new(
+                    position[0].floor() as i32,
+                    position[1].floor() as i32,
+                    position[2].floor() as i32,
+                )) {
+                    continue;
+                }
+                include_translation(
+                    &mut meshes[*i],
+                    rest_bounds[*i],
+                    std::array::from_fn(|a| (position[a] - first[a]) as f32),
+                );
+            }
+        }
+        let mut spans: Vec<Vec<Span>> = (0..meshes.len()).map(|_| Vec::new()).collect();
+        for span in visuals.spans {
+            spans[span.mesh].push(span);
+        }
+        Ok(Self {
+            world_origin: world_origin(source, o),
+            plan: o.clone(),
+            offset,
+            meshes,
+            has_static,
+            spans,
+            tracks: entity_meshes,
+            aperture,
+            terminal: sim,
+        })
+    }
+
+    /// State after the last tick. No presentation-time holds change it.
+    pub fn final_simulation(&self) -> &Simulation {
+        &self.terminal
+    }
+    pub fn input_origin(&self) -> [i32; 3] {
+        self.offset
+    }
+
+    fn frame(
+        &self,
+        time_ms: f64,
+        t: f64,
+        pre_input: bool,
+        camera: &[CameraKey],
+        config: &RenderConfig,
+    ) -> Frame {
+        // Tick n+1 has the piston records for [n,n+1). The leading
+        // hold uses the pre-input frame. Motion timestamps include warmup.
+        let t0 = t.clamp(0., self.plan.ticks as f64);
+        let state_tick = if pre_input {
+            0
+        } else {
+            (t0.floor() as u64 + 1).min(self.plan.ticks)
+        };
+        let hidden = Pose {
+            scale: [0.; 3],
+            opacity: 0.,
+            ..Pose::IDENTITY
+        };
+        let mut poses = vec![hidden; self.meshes.len()];
+        if self.has_static {
+            poses[0] = Pose::IDENTITY;
+        }
+        for (slot, spans) in self.spans.iter().enumerate() {
+            let i = spans.partition_point(|s| s.start <= state_tick);
+            if i != 0 {
+                if let Some(p) = frame_pose(&spans[i - 1], state_tick, t0 + self.plan.warmup as f64)
+                {
+                    poses[slot] = p;
+                }
+            }
+        }
+        for (i, base, track) in &self.tracks {
+            let tick = t0.floor() as u64;
+            if tick > track.last_tick {
+                continue;
+            }
+            if let Some((_, a)) = track.samples.range(..=tick).next_back() {
+                let b = track.samples.get(&(tick + 1)).unwrap_or(a);
+                let f = t0.fract();
+                let mut p = Pose::IDENTITY;
+                p.translate = std::array::from_fn(|axis| {
+                    (a[axis] + (b[axis] - a[axis]) * f - base[axis]) as f32
+                });
+                poses[*i] = p;
+            }
+        }
+        Frame {
+            time_ms: time_ms as f32,
+            poses: poses
+                .into_iter()
+                .enumerate()
+                .map(|(i, p)| (i as u32, p))
+                .collect(),
+            camera: Some(camera_at(camera, t0, config)),
+            gizmos: Vec::new(),
+            anchors: Vec::new(),
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn models_retain_sub_cell_positions() {
+        let mut mesh = shapes::proxy("minecraft:minecart", [0.98, 0.7, 0.98], [0.; 3]).unwrap();
+        for feet in [[0.1, 0.25, 0.1], [0.9, 0.9, 0.9]] {
+            align_entity(&mut mesh, feet);
+            for i in 0..3 {
+                let lo = mesh.bounds.min[i];
+                let p = if i == 1 {
+                    lo
+                } else {
+                    (lo + mesh.bounds.max[i]) * 0.5
+                };
+                assert!((f64::from(p) + 0.5 - feet[i]).abs() < 1e-6);
+            }
+        }
+    }
+    #[test]
+    fn invalid_scheduled_blocks_fail_before_rendering() {
+        let mut source = UniversalSchematic::new("actions".into());
+        source.set_block_str(0, 0, 0, "minecraft:stone");
+        let mut plan = TickPlan {
+            ticks: 1,
+            actions: vec![Action {
+                tick: 0,
+                pos: [0; 3],
+                state: Some("minecraft:unsupported_action_fixture".into()),
+            }],
+            ..TickPlan::default()
+        };
+        assert!(simulate(&source, &plan)
+            .err()
+            .unwrap()
+            .contains("unsupported_action_fixture"));
+        plan.actions[0].state = Some("minecraft:air".into());
+        assert!(simulate(&source, &plan).is_ok());
+    }
+
+    #[test]
+    fn video_fit_uses_vertices_and_includes_motion_endpoints() {
+        let mut pack = ResourcePackSource::from_resource_pack(Default::default());
+        pack.add_blockstate_json(
+            "minecraft:stone",
+            r#"{"variants":{"":{"model":"minecraft:block/test"}}}"#,
+        )
+        .unwrap();
+        pack.add_model_json("minecraft:block/test", r##"{"textures":{"all":"minecraft:block/test"},"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"north":{"texture":"#all"},"south":{"texture":"#all"},"east":{"texture":"#all"},"west":{"texture":"#all"},"up":{"texture":"#all"},"down":{"texture":"#all"}}}]}"##).unwrap();
+        pack.add_texture("minecraft:block/test", 1, 1, vec![255; 4])
+            .unwrap();
+        let mut scene = UniversalSchematic::new("bounds".into());
+        scene
+            .set_block_from_string(-8, 1, 0, "minecraft:stone")
+            .unwrap();
+        let mut mesh = scene.to_mesh(&pack, &MeshConfig::default()).unwrap();
+        fit_mesh_bounds(&mut mesh);
+        assert_eq!(mesh.bounds.min, [-8.5, 0.5, -0.5]);
+        assert_eq!(mesh.bounds.max, [-7.5, 1.5, 0.5]);
+        let base = (mesh.bounds.min, mesh.bounds.max);
+        include_translation(&mut mesh, base, [-1.0, 0.0, 0.0]);
+        include_translation(&mut mesh, base, [10.0, 2.0, -3.0]);
+        assert_eq!(mesh.bounds.min, [-9.5, 0.5, -3.5]);
+        assert_eq!(mesh.bounds.max, [2.5, 3.5, 0.5]);
+    }
+
+    fn piston_scene(x: i32) -> UniversalSchematic {
+        let mut s = UniversalSchematic::new("piston test".into());
+        s.metadata.mc_version = Some(4671);
+        for (dx, y, z, state) in [
+            (0, 0, 0, "minecraft:stone"),
+            (0, 0, 1, "minecraft:stone"),
+            (
+                0,
+                1,
+                0,
+                "minecraft:sticky_piston[facing=east,extended=false]",
+            ),
+            (
+                0,
+                1,
+                1,
+                "minecraft:lever[face=floor,facing=north,powered=false]",
+            ),
+            (1, 1, 0, "minecraft:stone"),
+        ] {
+            s.set_block_from_string(x + dx, y, z, state).unwrap();
+        }
+        s
+    }
+    #[test]
+    fn lever_drives_full_extension_and_return_in_authored_coordinates() {
+        for x in [0, -8] {
+            let key = |tick| Action {
+                tick,
+                pos: [x, 1, 1],
+                state: None,
+            };
+            let o = TickPlan {
+                ticks: 24,
+                actions: vec![key(10)],
+                ..Default::default()
+            };
+            let (sim, visuals, offset, _) = simulate(&piston_scene(x), &o).unwrap();
+            let local = Pos::new(x - offset[0], 1 - offset[1], -offset[2]);
+            assert!(sim
+                .registry()
+                .descriptor(sim.world().get(local))
+                .unwrap()
+                .contains("extended=true"));
+            assert_eq!(
+                sim.registry()
+                    .descriptor(sim.world().get(Pos::new(local.x + 2, local.y, local.z))),
+                Some("minecraft:stone")
+            );
+            assert!(
+                visuals.spans.iter().any(|s| s.key.kind == 2),
+                "actual shortened heads recorded"
+            );
+
+            let o = TickPlan {
+                ticks: 64,
+                actions: vec![key(10), key(40)],
+                ..Default::default()
+            };
+            let (sim, visuals, _, _) = simulate(&piston_scene(x), &o).unwrap();
+            assert!(sim.is_quiescent());
+            assert!(sim
+                .registry()
+                .descriptor(sim.world().get(local))
+                .unwrap()
+                .contains("extended=false"));
+            assert_eq!(
+                sim.registry()
+                    .descriptor(sim.world().get(Pos::new(local.x + 1, local.y, local.z))),
+                Some("minecraft:stone")
+            );
+            assert!(visuals
+                .spans
+                .iter()
+                .any(|s| s.key.kind != 0 && !s.key.extending));
+        }
+    }
+    #[test]
+    fn camera_interpolates_angle_zoom_and_pan_and_holds_endpoints() {
+        let keys = [
+            CameraKey {
+                tick: 0,
+                values: [45., 30., 1., 0., 0., 0.],
+            },
+            CameraKey {
+                tick: 80,
+                values: [225., 50., 2., 4., 2., -2.],
+            },
+        ];
+        let config = RenderConfig::isometric();
+        let p = camera_at(&keys, 40., &config);
+        assert_eq!(p.yaw, 135. - config.yaw);
+        assert_eq!(p.zoom, 1.5);
+        assert_eq!(p.target_offset, [2., 1., -1.]);
+        assert_eq!(
+            camera_at(&keys, 90., &config),
+            camera_at(&keys, 80., &config)
+        );
+    }
+}
