@@ -1,6 +1,7 @@
 //! Placement depends only on graph connectivity, pin coordinates and padded
 //! cell extents. All three axes are free behind the front panel.
 use std::cmp::Reverse;
+use std::collections::{BTreeMap, VecDeque};
 
 type Point = (i32, i32, i32);
 type V = [i64; 3];
@@ -22,6 +23,10 @@ impl Cell {
         self.lo[a] < other.lo[a] + other.size[a] && other.lo[a] < self.lo[a] + self.size[a]
     }
 
+    fn overlaps_3d(self, other: Self) -> bool {
+        self.overlaps(other, 0) && self.overlaps(other, 1) && self.overlaps(other, 2)
+    }
+
     fn at(self, target: V) -> Self {
         let mut lo = std::array::from_fn(|a| (target[a] - self.size[a] + 1).div_euclid(2));
         for (a, v) in lo.iter_mut().enumerate() {
@@ -32,15 +37,92 @@ impl Cell {
     }
 }
 
-fn mean(points: &[V], neighbors: &[usize], fallback: V) -> V {
-    if neighbors.is_empty() {
-        return fallback;
+fn l1(a: V, b: V) -> i64 {
+    (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()
+}
+
+fn mean_pins(points: &[V], p: usize) -> V {
+    if p == 0 {
+        return [0; 3];
     }
-    let n = neighbors.len() as i64;
+    let n = p as i64;
     std::array::from_fn(|a| {
-        let total = neighbors.iter().map(|&j| points[j][a]).sum::<i64>();
+        let total = points[..p].iter().map(|pt| pt[a]).sum::<i64>();
         (total + n / 2).div_euclid(n)
     })
+}
+
+fn weighted_mean(
+    points: &[V],
+    neighbors: &[(usize, i64)],
+    p: usize,
+    placed: Option<&[bool]>,
+    fallback: V,
+) -> V {
+    let mut wsum = 0i64;
+    let mut acc = [0i64; 3];
+    for &(j, w) in neighbors {
+        let m = match placed {
+            Some(done) if j < p || done[j - p] => 3,
+            _ => 1,
+        };
+        let eff = w * m;
+        wsum += eff;
+        for a in 0..3 {
+            acc[a] += points[j][a] * eff;
+        }
+    }
+    if wsum <= 0 {
+        return fallback;
+    }
+    std::array::from_fn(|a| (acc[a] + wsum / 2).div_euclid(wsum))
+}
+
+// Compute canonical longest-path lengths (fwd + bwd) through each vertex on the
+// directed acyclic core via Kahn's topological sort. Cycles are ignored safely.
+fn path_lengths(total: usize, edges: &[(usize, usize)]) -> Vec<i64> {
+    let mut dir: Vec<(usize, usize)> = edges
+        .iter()
+        .copied()
+        .filter(|&(u, v)| u != v && u < total && v < total)
+        .collect();
+    dir.sort_unstable();
+    dir.dedup();
+    let mut out_adj = vec![Vec::<usize>::new(); total];
+    let mut indeg = vec![0usize; total];
+    for &(u, v) in &dir {
+        out_adj[u].push(v);
+        indeg[v] += 1;
+    }
+    let mut queue = VecDeque::new();
+    for (v, &d) in indeg.iter().enumerate() {
+        if d == 0 {
+            queue.push_back(v);
+        }
+    }
+    let mut topo = Vec::with_capacity(total);
+    while let Some(u) = queue.pop_front() {
+        topo.push(u);
+        for &v in &out_adj[u] {
+            indeg[v] -= 1;
+            if indeg[v] == 0 {
+                queue.push_back(v);
+            }
+        }
+    }
+    let mut fwd = vec![0i64; total];
+    for &u in &topo {
+        for &v in &out_adj[u] {
+            fwd[v] = fwd[v].max(fwd[u] + 1);
+        }
+    }
+    let mut bwd = vec![0i64; total];
+    for &u in topo.iter().rev() {
+        for &v in &out_adj[u] {
+            bwd[u] = bwd[u].max(bwd[v] + 1);
+        }
+    }
+    (0..total).map(|v| fwd[v] + bwd[v]).collect()
 }
 
 // Intersect the line through the desired point with all padded boxes,
@@ -78,19 +160,29 @@ fn exits(mut c: Cell, axis: usize, obstacles: &[Cell], sites: &mut Vec<Cell>) {
     sites.push(c);
 }
 
-fn cost(c: Cell, points: &[V], neighbors: &[usize], seed: V, obstacles: &[Cell]) -> (i64, i64, V) {
+fn cost(
+    c: Cell,
+    points: &[V],
+    neighbors: &[(usize, i64)],
+    seed: V,
+    origin: V,
+    obstacles: &[Cell],
+) -> (i64, i64, V) {
     let center = c.center();
-    let length = |p: V| (0..3).map(|a| (p[a] - center[a]).abs()).sum::<i64>();
-    let wire = neighbors.iter().map(|&j| length(points[j])).sum::<i64>();
+    let wire: i64 = neighbors
+        .iter()
+        .map(|&(j, w)| w * l1(points[j], center))
+        .sum();
     // Prefer short runs. Penalize placing cells behind other boxes in the
     // same panel footprint, where all their pins would need a detour.
+    // A light translation-invariant origin term prevents lateral sprawl.
     let shadows = obstacles
         .iter()
         .filter(|&&b| b.lo[0] < c.lo[0] && c.overlaps(b, 1) && c.overlaps(b, 2))
         .count() as i64;
     let depth = c.lo[0] - FRONT;
     (
-        4 * wire + 2 * depth + 8 * shadows + length(seed),
+        8 * wire + 8 * depth + 32 * shadows + 4 * l1(seed, center) + l1(origin, center),
         depth,
         c.lo,
     )
@@ -100,19 +192,42 @@ fn cost(c: Cell, points: &[V], neighbors: &[usize], seed: V, obstacles: &[Cell])
 /// vertices 0..pins.len(), with cells immediately following them.
 pub(super) fn place(pins: &[Point], sizes: &[Point], edges: &[(usize, usize)]) -> Vec<Point> {
     let p = pins.len();
-    let mut neighbors = vec![Vec::new(); sizes.len()];
+    let n = sizes.len();
+    if n == 0 {
+        return Vec::new();
+    }
+
+    // Build canonical sorted adjacency with port-proximity weighting (3:2 pin:cell).
+    let mut adj_maps: Vec<BTreeMap<usize, i64>> = vec![BTreeMap::new(); n];
+    let mut pin_deg = vec![0usize; n];
+    let mut total_deg = vec![0usize; n];
     for &(u, v) in edges {
+        if u == v {
+            continue;
+        }
         for (i, j) in [(u, v), (v, u)] {
-            if i >= p && i != j {
-                neighbors[i - p].push(j);
+            if i >= p {
+                let ci = i - p;
+                total_deg[ci] += 1;
+                if j < p {
+                    pin_deg[ci] += 1;
+                }
+                let w = if j < p { 3 } else { 2 };
+                *adj_maps[ci].entry(j).or_insert(0) += w;
             }
         }
     }
+    let neighbors: Vec<Vec<(usize, i64)>> = adj_maps
+        .into_iter()
+        .map(|m| m.into_iter().collect())
+        .collect();
+    let crit = path_lengths(p + n, edges);
+
     let mut points: Vec<V> = pins
         .iter()
         .map(|&(x, y, z)| [x, y, z].map(|v| i64::from(v) * 2))
         .collect();
-    let origin = mean(&points, &(0..p).collect::<Vec<_>>(), [0; 3]);
+    let origin = mean_pins(&points, p);
     let mut cells: Vec<_> = sizes
         .iter()
         .map(|&(x, y, z)| {
@@ -122,25 +237,53 @@ pub(super) fn place(pins: &[Point], sizes: &[Point], edges: &[(usize, usize)]) -
         })
         .collect();
     points.extend(cells.iter().map(|c| c.center()));
-    // Solve a spring embedding with fixed pins before introducing exclusion.
+
+    // Solve a port-weighted spring embedding with fixed pins before exclusion.
     // Bounded sweeps also handle disconnected components and cycles.
     for _ in 0..24 {
         for (i, ns) in neighbors.iter().enumerate() {
-            let mut target = mean(&points, ns, origin);
+            let mut target = weighted_mean(&points, ns, p, None, origin);
             target[0] = target[0].max(2 * FRONT + cells[i].size[0] - 1);
             points[p + i] = target;
         }
     }
     let seeds = points[p..].to_vec();
-    let mut order: Vec<_> = (0..sizes.len()).collect();
-    order.sort_unstable_by_key(|&i| {
-        let ns = &neighbors[i];
-        (
-            Reverse(ns.iter().filter(|&&v| v < p).count()),
-            Reverse(ns.len()),
-            i,
-        )
-    });
+
+    // Dynamic max-connectivity frontier order: repeatedly commit the unplaced
+    // cell most strongly connected to fixed pins and already-committed cells,
+    // breaking ties by port degree and DAG critical-path length.
+    let mut in_order = vec![false; n];
+    let mut frontier = vec![0i64; n];
+    for (i, ns) in neighbors.iter().enumerate() {
+        for &(v, w) in ns {
+            if v < p {
+                frontier[i] += w;
+            }
+        }
+    }
+    let mut order = Vec::with_capacity(n);
+    for _ in 0..n {
+        let next = (0..n)
+            .filter(|&i| !in_order[i])
+            .max_by_key(|&i| {
+                (
+                    frontier[i],
+                    pin_deg[i],
+                    crit[p + i],
+                    total_deg[i],
+                    Reverse(i),
+                )
+            })
+            .unwrap();
+        in_order[next] = true;
+        order.push(next);
+        for &(v, w) in &neighbors[next] {
+            if v >= p && !in_order[v - p] {
+                frontier[v - p] += w;
+            }
+        }
+    }
+
     let fixed: Vec<_> = points[..p]
         .iter()
         .filter(|c| c[0] >= 2 * FRONT)
@@ -149,11 +292,14 @@ pub(super) fn place(pins: &[Point], sizes: &[Point], edges: &[(usize, usize)]) -
             size: [1; 3],
         })
         .collect();
-    let mut placed = vec![false; sizes.len()];
-    let mut obstacles = Vec::with_capacity(fixed.len() + cells.len());
-    let mut sites = Vec::with_capacity(19);
-    // Commit the most constrained cells first. Revisit in both directions
-    // once neighbors have actual positions instead of provisional centres.
+    let mut placed = vec![false; n];
+    let mut obstacles = Vec::with_capacity(fixed.len() + n);
+    let mut sites = Vec::with_capacity(64);
+    let mut anchors = Vec::with_capacity(8);
+
+    // Commit frontier-connected cells first. In pass 0 weight committed
+    // neighbors and pins above provisional seeds, and probe exits around the
+    // heaviest placed neighbors as well as the barycentre and seed.
     for pass in 0..5 {
         let mut changed = false;
         let mut previous = None;
@@ -170,22 +316,40 @@ pub(super) fn place(pins: &[Point], sizes: &[Point], edges: &[(usize, usize)]) -
             if placed[i] {
                 sites.push(cells[i]);
             }
-            let target = mean(&points, &neighbors[i], seeds[i]);
-            // Crowded cells can share a barycentre. Also explore the
-            // previous placement's faces to fill corners that cannot be
-            // reached on a single axis from that common point.
+            let target = weighted_mean(
+                &points,
+                &neighbors[i],
+                p,
+                (pass == 0).then_some(placed.as_slice()),
+                seeds[i],
+            );
             let desired = cells[i].at(target);
             let seed = cells[i].at(seeds[i]);
-            let anchors = [
-                Some(desired),
-                (seed.lo != desired.lo).then_some(seed),
-                previous.map(|center| cells[i].at(center)),
-            ];
-            for candidate in anchors.into_iter().flatten() {
-                if !obstacles
-                    .iter()
-                    .any(|&b| (0..3).all(|a| candidate.overlaps(b, a)))
-                {
+            anchors.clear();
+            anchors.push(desired);
+            if seed.lo != desired.lo {
+                anchors.push(seed);
+            }
+            if let Some(prev) = previous {
+                let c = cells[i].at(prev);
+                if !anchors.iter().any(|a| a.lo == c.lo) {
+                    anchors.push(c);
+                }
+            }
+            let mut placed_ns: Vec<(i64, usize)> = neighbors[i]
+                .iter()
+                .filter(|&&(v, _)| v >= p && placed[v - p])
+                .map(|&(v, w)| (w, v - p))
+                .collect();
+            placed_ns.sort_unstable_by_key(|&(w, j)| (Reverse(w), l1(points[p + j], target), j));
+            for &(_, j) in placed_ns.iter().take(3) {
+                let c = cells[i].at(points[p + j]);
+                if !anchors.iter().any(|a| a.lo == c.lo) {
+                    anchors.push(c);
+                }
+            }
+            for &candidate in &anchors {
+                if !obstacles.iter().any(|&b| candidate.overlaps_3d(b)) {
                     sites.push(candidate);
                     if candidate.lo == desired.lo && desired.lo == seed.lo {
                         break;
@@ -199,7 +363,7 @@ pub(super) fn place(pins: &[Point], sizes: &[Point], edges: &[(usize, usize)]) -
             let best = sites
                 .iter()
                 .copied()
-                .min_by_key(|&c| cost(c, &points, &neighbors[i], seeds[i], &obstacles))
+                .min_by_key(|&c| cost(c, &points, &neighbors[i], seeds[i], origin, &obstacles))
                 .expect("open positive X direction");
             changed |= cells[i].lo != best.lo;
             cells[i] = best;
@@ -212,6 +376,69 @@ pub(super) fn place(pins: &[Point], sizes: &[Point], edges: &[(usize, usize)]) -
         }
         order.reverse();
     }
+
+    // Deterministic local pairwise swap refinement between connected cells.
+    for _ in 0..2 {
+        let mut swapped = false;
+        for i in 0..n {
+            for &(v, _) in &neighbors[i] {
+                if v < p {
+                    continue;
+                }
+                let j = v - p;
+                if j <= i {
+                    continue;
+                }
+                let ci = Cell {
+                    lo: cells[j].lo,
+                    size: cells[i].size,
+                };
+                let cj = Cell {
+                    lo: cells[i].lo,
+                    size: cells[j].size,
+                };
+                if ci.overlaps_3d(cj)
+                    || fixed
+                        .iter()
+                        .any(|&b| ci.overlaps_3d(b) || cj.overlaps_3d(b))
+                    || (0..n).any(|k| {
+                        k != i && k != j && (ci.overlaps_3d(cells[k]) || cj.overlaps_3d(cells[k]))
+                    })
+                {
+                    continue;
+                }
+                let old_wire: i64 = neighbors[i]
+                    .iter()
+                    .map(|&(k, w)| w * l1(points[k], points[p + i]))
+                    .sum::<i64>()
+                    + neighbors[j]
+                        .iter()
+                        .map(|&(k, w)| w * l1(points[k], points[p + j]))
+                        .sum::<i64>();
+                let pi = ci.center();
+                let pj = cj.center();
+                let new_wire: i64 = neighbors[i]
+                    .iter()
+                    .map(|&(k, w)| w * l1(if k == p + j { pj } else { points[k] }, pi))
+                    .sum::<i64>()
+                    + neighbors[j]
+                        .iter()
+                        .map(|&(k, w)| w * l1(if k == p + i { pi } else { points[k] }, pj))
+                        .sum::<i64>();
+                if new_wire < old_wire {
+                    cells[i] = ci;
+                    cells[j] = cj;
+                    points[p + i] = pi;
+                    points[p + j] = pj;
+                    swapped = true;
+                }
+            }
+        }
+        if !swapped {
+            break;
+        }
+    }
+
     cells
         .into_iter()
         .map(|c| (c.lo[0] as i32, c.lo[1] as i32, c.lo[2] as i32))
