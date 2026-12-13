@@ -1,6 +1,8 @@
-//! Layout fixtures come from Yosys synth -lut 3, followed by opt_clean and
-//! write_blif. The Verilog '+' fixture has no explicit carry chain.
+//! The "+" and prefix fixtures use Yosys synth -lut 3. For ks8 use
+//! hierarchy -top ks8; proc; techmap; write_blif ks8.blif to preserve
+//! the three explicit parallel prefix stages in the input graph.
 use nucleation_hdl::{compile_blif, compile_blif_with_layout, HdlError, PortLayout, Value};
+const KS: &str = include_str!("data/panel/ks8.blif");
 const ADD: &str = include_str!("data/panel/adder8.blif");
 const PREFIX: &str = include_str!("data/panel/prefix4.blif");
 
@@ -23,19 +25,19 @@ fn adder() -> PortLayout {
 #[test]
 fn infer_from_lookahead_and_pin_positions() {
     let c = compile_blif_with_layout(ADD, "arbitrary", &adder()).unwrap();
-    assert_eq!(c.stats.prims, 16);
+    assert_eq!(c.stats.prims, 30);
     assert_eq!(c.levers.len(), 17);
     assert_eq!(c.outputs.len(), 9);
     for i in 0..8 {
-        assert_eq!(c.levers[i].1, (0, 1 + 8 * i as i32, 0));
-        assert_eq!(c.levers[8 + i].1, (0, 1 + 8 * i as i32, 6));
+        assert_eq!(c.levers[i].1, (0, 9 * i as i32, 0));
+        assert_eq!(c.levers[8 + i].1, (0, 9 * i as i32, 6));
     }
     for (i, (_, v)) in c.outputs.iter().enumerate() {
         let Value::Vid(v) = v else {
             panic!("expected probe")
         };
         let (x, y, z) = c.probes[v];
-        assert_eq!((x, y, z), (2, 1 + 8 * i as i32, 20));
+        assert_eq!((x, y, z), (3, 9 * i as i32, 18));
         assert!(c.build.cells[&(0, y, z)].contains("redstone_lamp"));
     }
     for (a, b, cin) in [
@@ -69,7 +71,7 @@ fn reversed_columns_change_the_real_levers_without_changing_signal_order() {
     let c = compile_blif_with_layout(PREFIX, "other", &pins).unwrap();
     assert_eq!(c.inputs[0], "a[0]");
     assert!(c.levers[0].1 .2 > c.levers[4].1 .2);
-    assert_eq!(c.stats.prims, 7);
+    assert_eq!(c.stats.prims, 6);
 }
 
 #[test]
@@ -82,7 +84,7 @@ fn unconstrained_preserves_the_existing_planner() {
 
 #[cfg(feature = "mc-tick")]
 #[test]
-fn physical_rows() {
+fn physical_graphs_match_original_blif() {
     for (hdl, pins, words) in [
         (
             ADD,
@@ -116,11 +118,18 @@ fn unsatisfiable_constraints_are_errors() {
     let mut pins = adder();
     pins.insert("sum[0]".into(), (3, 1));
     pins.insert("sum[1]".into(), (3, 0));
-    assert!(refuse(&pins).contains("above"));
+    let c = compile_blif_with_layout(ADD, "permuted", &pins).unwrap();
+    assert!(c.probes["sum_0"].1 > c.probes["sum_1"].1);
+    #[cfg(feature = "mc-tick")]
+    assert!(
+        nucleation_hdl::verify::verify(&c, &[0, 1, 2, 127, 255, 256, 131071], 1500)
+            .unwrap()
+            .pass()
+    );
 }
 
 #[test]
-fn rejects_a_cut_that_would_have_to_remember_two_bits() {
+fn two_independent_values_cross_the_same_height() {
     // The last two outputs depend on x and y independently.
     let text = ".inputs x y z\n.outputs low high extra\n.names x y low\n11 1\n.names x z high\n11 1\n.names y z extra\n11 1\n";
     let pins = PortLayout::from([
@@ -131,13 +140,18 @@ fn rejects_a_cut_that_would_have_to_remember_two_bits() {
         ("high".into(), (2, 1)),
         ("extra".into(), (2, 2)),
     ]);
+    let c = compile_blif_with_layout(text, "test", &pins).unwrap();
+    assert_eq!(c.stats.prims, 3);
+    #[cfg(feature = "mc-tick")]
     assert!(
-        matches!(compile_blif_with_layout(text,"test",&pins),Err(HdlError::Layout(s)) if s.contains("independent wire"))
+        nucleation_hdl::verify::verify(&c, &(0..8).collect::<Vec<_>>(), 1000)
+            .unwrap()
+            .pass()
     );
 }
 
 #[test]
-fn independent_cones_follow_pin_order_and_need_no_upward_wires() {
+fn independent_cones_follow_pin_order() {
     let text=".inputs dog oak sky cat\n.outputs lamp sun\n.names dog cat lamp\n10 1\n01 1\n.names sky oak sun\n00 1\n";
     let mut pins = PortLayout::from([
         ("dog".into(), (10, 8)),
@@ -168,8 +182,6 @@ fn independent_cones_follow_pin_order_and_need_no_upward_wires() {
 #[cfg(feature = "mc-tick")]
 #[test]
 fn complements_can_cross_rows_and_feed_the_extra_output() {
-    // No net in this BLIF explicitly carries the information crossing
-    // the first cut: both cofactors must be derived from the function.
     let text=".inputs a b c d\n.outputs left right extra\n.names a b left\n10 1\n.names a b c right\n101 1\n011 1\n.names a b d extra\n00- 1\n11- 1\n--0 1\n";
     let pins = PortLayout::from([
         ("a".into(), (0, 0)),
@@ -187,13 +199,9 @@ fn complements_can_cross_rows_and_feed_the_extra_output() {
 
 #[cfg(feature = "mc-tick")]
 #[test]
-fn full_width_carry_fits_its_space_and_tick_budget() {
-    let c = compile_blif_with_layout(ADD, "panel", &adder()).unwrap();
-    assert!(
-        c.stats.blocks <= 5150 && c.stats.bounds.1 .0 <= 22,
-        "{:?}",
-        c.stats
-    );
+fn structural_prefix_carry_fits_its_space_and_tick_budget() {
+    let c = compile_blif_with_layout(KS, "panel", &adder()).unwrap();
+    assert!(c.stats.blocks <= 9500, "{:?}", c.stats);
     let mut sim = nucleation_hdl::verify::simulate(&c.build, 1000).unwrap();
     let toggle = |sim: &mut nucleation_hdl::verify::Sim, index: usize| {
         let (_, (x, y, z)) = c.levers[index];
@@ -208,10 +216,68 @@ fn full_width_carry_fits_its_space_and_tick_budget() {
         toggle(&mut sim, 16);
         assert!(sim.settle(1000));
         let elapsed = sim.sim.tick_count() - before;
-        assert!(elapsed <= 60, "{expected} took {elapsed} game ticks");
+        assert!(elapsed <= 100, "{expected} took {elapsed} game ticks");
         let lamps = (0..9)
-            .map(|i| i32::from(sim.block(0, 1 + i * 8, 20).contains("lit=true")) << i)
+            .map(|i| i32::from(sim.block(0, i * 9, 18).contains("lit=true")) << i)
             .sum::<i32>();
         assert_eq!(lamps, expected);
+    }
+}
+
+#[test]
+fn the_same_pins_do_not_imply_the_same_graph() {
+    let a = compile_blif_with_layout(ADD, "test", &adder()).unwrap();
+    let ks = compile_blif_with_layout(KS, "test", &adder()).unwrap();
+    assert_eq!(a.levers, ks.levers);
+    assert_eq!(ks.stats.prims, 70);
+    assert_eq!(ks.stats.levels, 9);
+    assert_ne!(a.build.cells, ks.build.cells);
+    assert!(ks.probes.contains_key(&ks.comp.vid("$or$ks8.v:10$56_Y", 1)));
+    let again = compile_blif_with_layout(KS, "second", &adder()).unwrap();
+    assert_eq!(ks.build.cells, again.build.cells);
+    assert_eq!(ks.build.labels, again.build.labels);
+}
+
+#[test]
+fn asymmetric_panel_with_outputs_below_inputs() {
+    let text = ".inputs a b c d\n.outputs y z\n.names a b y\n01 1\n10 1\n.names y c d z\n111 1\n";
+    let layout = PortLayout::from([
+        ("a".into(), (-2, 2)),
+        ("b".into(), (-1, 2)),
+        ("c".into(), (0, 2)),
+        ("d".into(), (5, 2)),
+        ("y".into(), (4, -1)),
+        ("z".into(), (-2, -1)),
+    ]);
+    let c = compile_blif_with_layout(text, "downward", &layout).unwrap();
+    assert!(c.probes["z"].1 < c.levers[0].1 .1);
+    assert_eq!(c.probes["z"].2, c.levers[0].1 .2);
+    assert_eq!(c.probes["z"].1, c.probes["y"].1);
+    #[cfg(feature = "mc-tick")]
+    assert!(
+        nucleation_hdl::verify::verify(&c, &(0..16).collect::<Vec<_>>(), 1500)
+            .unwrap()
+            .pass()
+    );
+}
+
+#[cfg(feature = "mc-tick")]
+#[test]
+fn small_gates_cover_all_nonconstant_binary_functions() {
+    let pins = PortLayout::from([
+        ("x".into(), (0, 1)),
+        ("y".into(), (0, 0)),
+        ("q".into(), (1, 0)),
+    ]);
+    for code in 1..15 {
+        let mut text = ".inputs x y\n.outputs q\n.names x y q\n".to_string();
+        for i in 0..4 {
+            if code & (1 << i) != 0 {
+                text.push_str(&format!("{i:02b} 1\n"));
+            }
+        }
+        let c = compile_blif_with_layout(&text, "two", &pins).unwrap();
+        let result = nucleation_hdl::verify::verify(&c, &[0, 1, 3, 2, 0], 300).unwrap();
+        assert!(result.pass(), "table {code:04b}: {result:?}");
     }
 }

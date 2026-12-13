@@ -59,7 +59,7 @@ yosys built for WebAssembly, `pip/npm install yowasp-yosys`) synthesises
 Verilog to BLIF client-side, and `Hdl.compile_blif` in the wasm binding
 turns that BLIF into a schematic without a server round-trip.
 
-## Inferring a vertical layout from port positions
+## Placing combinational logic from port positions
 
 The Rust API accepts the whole synthesized BLIF and a grid of primary pins.
 Columns increase to the right when facing east. Rows increase upward. Only
@@ -86,19 +86,37 @@ For the example, synthesize the Verilog in
 yosys -p 'synth -top adder8 -lut 3; opt_clean; write_blif adder8.blif' adder8.v
 ```
 
-The planner orders the input variables by row and builds reduced Boolean
-decision diagrams for the outputs. After each row it groups assignments by
-what the remaining outputs still need to compute. One group needs no wire.
-Two groups need one wire, whose truth table the solver derives. This works
-for lookahead logic, inverted internal nets and independent rows. The
-original netlist remains the reference for simulation.
+The netlist determines the logic. Only the pins occupy fixed sites.
+Each consecutive primary pin row is nine blocks higher, and each consecutive
+column is six blocks farther right. Arbitrary ordering, multiple outputs on
+one row, and routes in both vertical directions are supported. Internal
+coordinates can extend beyond the panel, including below Y = 0. Use the
+reported bounds when rebasing a schematic.
 
-The current panel supports combinational circuits with up to three input
-tracks per row, including a free rightmost track for any signal arriving
-from below. Place one nonconstant output per input row in a single column
-to the right, plus an optional output above that column. Missing or
-conflicting pins, dependencies on higher rows and cuts requiring multiple
-wires return layout errors. An empty grid preserves the ordinary planner.
+The planner removes dead logic and aliases, folds constants, then places
+the live gates in 3D. Graph neighbors attract each other and padded gate
+boxes exclude overlaps. The router grows a tree per net. It searches flat
+and stair moves on a three-block lattice, protects the access faces of the
+gates, and budgets repeater positions across all branches. A difficult net
+can trigger another placement with more clearance. Search is bounded, so
+a layout error can also mean the search ran out of room or iterations.
+The current PLA fallback fits four product terms per LUT. Use the small
+LUT mapping above for larger Boolean functions.
+
+Synthesis can change topology before placement. To exercise the structural
+Kogge–Stone example, preserve the prefix network with this command in
+`crates/nucleation-hdl/tests/data/panel`.
+
+```sh
+yosys -p 'hierarchy -top ks8; proc; techmap; write_blif ks8.blif' ks8.v
+```
+
+Pass that BLIF to the same Rust call and pin grid. The Kogge–Stone netlist
+keeps its parallel carry dependencies. The pitch of the primary pins does
+not specify the height, count, or connectivity of the internal gates.
+An empty pin map preserves the original unconstrained PLA compiler.
+Run `cargo test -p nucleation-hdl --features mc-tick --test layout` to
+check physical circuits against the original BLIF.
 
 ## Typed cells (`CellContract`)
 
