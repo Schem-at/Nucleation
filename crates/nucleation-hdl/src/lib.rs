@@ -1,12 +1,14 @@
-//! HDL -> redstone: compile a combinational BLIF into a sim-verified
-//! dual-rail PLA build.
+//! Compile BLIF into redstone. Use [`plan_blif`] for 3D placement and
+//! routing, or [`plan_lanes`] to align repeated logic with a pin column
+//! and route named buses between two regions. Both support rising-edge
+//! registers. The original combinational compiler emits a dual-rail PLA.
 //!
 //! Rust port of `redstone-eda/hdl/hdl2redstone.py` + `redstone-eda/build_ppa.py`
 //! (the verified Python pipeline is the spec; its test vectors — seg7 16/16,
 //! cmp4 256/256, popcnt4 16/16 — are this crate's integration tests):
 //!
-//! - [`blif`]: BLIF subset parse (`.model`/`.inputs`/`.outputs`/`.names`;
-//!   `.latch`/`.subckt` rejected) + constant folding.
+//! - [`blif`]: parse models, ports, truth tables and rising-edge latches,
+//!   then fold constants.
 //! - [`logic`]: dual-rail values with Quine-McCluskey off-set covers,
 //!   peephole double-inversion collapse, levelization with buffer insertion,
 //!   2-per-slice stage packing.
@@ -40,8 +42,8 @@ pub mod verify;
 use std::collections::HashMap;
 
 pub use layout::{
-    compile_blif_with_layout, plan_blif, Candidate, Objective, PlanOptions, PlanReport, PortLayout,
-    TimingArc,
+    compile_blif_with_layout, plan_blif, plan_lanes, BusRun, Candidate, CellSite, LaneLayout,
+    Objective, PlanOptions, PlanReport, PortLayout, TimingArc,
 };
 pub use logic::Value;
 pub use pla::Build;
@@ -49,7 +51,7 @@ pub use pla::Build;
 /// Everything that can go wrong between BLIF text and placed geometry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HdlError {
-    /// The BLIF uses a feature outside the supported combinational subset.
+    /// The BLIF uses a feature outside the supported subset.
     Unsupported(String),
     /// The BLIF text is malformed or inconsistent.
     Parse(String),

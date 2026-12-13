@@ -1,5 +1,7 @@
 //! Place the reachable BLIF graph behind fixed pins, then route it in 3D.
 mod factor;
+mod lanes;
+pub use lanes::{BusRun, CellSite, LaneLayout};
 mod orient;
 mod plan;
 pub use plan::{Candidate, Objective, PlanOptions, PlanReport, TimingArc};
@@ -104,6 +106,31 @@ pub fn plan_blif(
     layout: &PortLayout,
     options: &PlanOptions,
 ) -> Result<(Compiled, PlanReport), HdlError> {
+    compile_panel(text, name, layout, options, None)
+}
+
+/// Plan two regions of repeated logic with a protected channel between them.
+/// The pin panel determines bit order, pitch and alignment. Each bus has a
+/// fixed direction inferred from its driver. Use [`LaneLayout::infer`] for
+/// indexed words or specify both regions for arbitrary net names.
+/// The returned report records the chosen cell sites and directed bus runs.
+pub fn plan_lanes(
+    text: &str,
+    name: &str,
+    layout: &PortLayout,
+    lanes: &LaneLayout,
+    options: &PlanOptions,
+) -> Result<(Compiled, PlanReport), HdlError> {
+    compile_panel(text, name, layout, options, Some(lanes))
+}
+
+fn compile_panel(
+    text: &str,
+    name: &str,
+    layout: &PortLayout,
+    options: &PlanOptions,
+    lanes: Option<&LaneLayout>,
+) -> Result<(Compiled, PlanReport), HdlError> {
     let parsed = blif::parse_blif(text)?;
     let clock_net = crate::seq_checks(&parsed)?;
     if parsed.inputs.is_empty() || parsed.outputs.is_empty() {
@@ -145,7 +172,10 @@ pub fn plan_blif(
     }
     comp.levelise();
     let graph = place::netlist(&comp, &nodes, &consts, &pins, &parsed.latches)?;
-    let (placed, report) = graph.build(&comp, &pins, options)?;
+    let lane_map = lanes
+        .map(|spec| lanes::Map::new(spec, &graph, &pins, &inputs, &parsed))
+        .transpose()?;
+    let (placed, report) = graph.build(&comp, &pins, options, lane_map.as_ref())?;
     let latches = parsed
         .latches
         .iter()

@@ -42,7 +42,7 @@ impl Frame {
 }
 
 impl Cell {
-    fn frame(&self, lo: Point, i: usize) -> Frame {
+    pub(super) fn frame(&self, lo: Point, i: usize) -> Frame {
         let u = if i & 1 == 0 { 1 } else { -1 };
         let v = if i & 2 == 0 { 1 } else { -1 };
         let (forward, side) = if i < 4 {

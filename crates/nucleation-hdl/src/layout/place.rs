@@ -35,13 +35,14 @@ enum Driver {
 }
 
 pub(super) struct Graph {
-    cells: Vec<Cell>,
+    pub(super) cells: Vec<Cell>,
+    pub(super) ranges: BTreeMap<String, std::ops::Range<usize>>,
     pub prims: usize,
     pub depth: i32,
     pub aliases: usize,
-    edges: Vec<(usize, usize)>,
+    pub(super) edges: Vec<(usize, usize)>,
     outputs: Vec<Driver>,
-    registers: Vec<Option<u8>>,
+    pub(super) registers: Vec<Option<u8>>,
 }
 #[derive(Default)]
 pub(super) struct Placement {
@@ -50,6 +51,8 @@ pub(super) struct Placement {
     pub clock_delay_gt: u32,
     arcs: Vec<TimingArc>,
     critical_path: Vec<usize>,
+    sites: Vec<super::CellSite>,
+    runs: Vec<super::BusRun>,
     pub levers: Vec<(String, Point)>,
     pub probes: BTreeMap<String, Point>,
 }
@@ -320,6 +323,7 @@ pub(super) fn netlist(
     }
     let mut graph = Graph {
         cells: vec![],
+        ranges: BTreeMap::new(),
         prims: regs.len(),
         registers: vec![],
         edges: vec![],
@@ -334,6 +338,7 @@ pub(super) fn netlist(
             i
         } else {
             let reg = &regs[i - inputs];
+            graph.ranges.insert(n.clone(), i - inputs..i - inputs + 1);
             graph
                 .cells
                 .push(register::register(comp.vid(n, 1), reg.init_bit())?);
@@ -350,6 +355,7 @@ pub(super) fn netlist(
             graph.aliases += 1;
             continue;
         }
+        let begin = graph.cells.len();
         graph.prims += 1;
         let depth = args.iter().map(|a| drivers[a].2 + 1).max().unwrap_or(0);
         let vid = comp.vid(n, 1);
@@ -373,6 +379,7 @@ pub(super) fn netlist(
         } else {
             graph.push(pins.len(), vid.clone(), &sources, tt)?
         };
+        graph.ranges.insert(n.clone(), begin..graph.cells.len());
         drivers.insert(n, (id, vid, depth));
         graph.depth = graph.depth.max(depth);
     }
@@ -425,6 +432,7 @@ impl Graph {
         comp: &Compiler,
         pins: &[Point],
         options: &PlanOptions,
+        lanes: Option<&super::lanes::Map>,
     ) -> Result<(Placement, PlanReport), HdlError> {
         let mut report = PlanReport::default();
         let mut last = None;
@@ -446,12 +454,22 @@ impl Graph {
             ((4, 4, 4), 2),
             ((6, 6, 6), 2),
         ];
-        for (spacing, clearance) in portfolio {
-            if spacing.0 >= 2 && spacing.1 >= 2 && spacing.2 >= 2 && best.is_some() {
+        let portfolio = if lanes.is_some() {
+            super::lanes::PORTFOLIO
+        } else {
+            &portfolio
+        };
+        for &(spacing, clearance) in portfolio {
+            if lanes.is_none()
+                && spacing.0 >= 2
+                && spacing.1 >= 2
+                && spacing.2 >= 2
+                && best.is_some()
+            {
                 break;
             }
             report.attempts += 1;
-            let mut placed = match self.try_build(comp, pins, spacing, clearance) {
+            let mut placed = match self.try_build(comp, pins, spacing, clearance, lanes) {
                 Ok(p) => p,
                 Err(e) => {
                     last = Some(e);
@@ -486,6 +504,8 @@ impl Graph {
                 report.selected = idx;
                 report.arcs = std::mem::take(&mut placed.arcs);
                 report.critical_path = std::mem::take(&mut placed.critical_path);
+                report.sites = std::mem::take(&mut placed.sites);
+                report.runs = std::mem::take(&mut placed.runs);
                 best = Some(placed);
             }
             if options.objective == Objective::FirstFit {
@@ -507,6 +527,7 @@ impl Graph {
         pins: &[Point],
         (x, y, z): Point,
         clearance: i32,
+        lanes: Option<&super::lanes::Map>,
     ) -> Result<Placement, HdlError> {
         let pad = x.min(y).min(z);
         let sizes = self
@@ -520,12 +541,20 @@ impl Graph {
                 )
             })
             .collect::<Vec<_>>();
-        let mut pos = placement::place(pins, &sizes, &self.edges);
-        for p in &mut pos {
-            p.0 += clearance;
-        }
-        let frames = super::orient::orient(&self.cells, &pos, pins, &self.edges, pad < 2);
         let mut placement = Placement::default();
+        let pos = if let Some(map) = lanes {
+            map.place(self, pins, &sizes, clearance, &mut placement.runs)
+        } else {
+            let mut pos = placement::place(pins, &sizes, &self.edges);
+            for p in &mut pos {
+                p.0 += clearance;
+            }
+            pos
+        };
+        let mut frames = super::orient::orient(&self.cells, &pos, pins, &self.edges, pad < 2);
+        if let Some(map) = lanes {
+            map.align(self, &pos, &mut frames);
+        }
         let b = &mut placement.build;
         let mut space = Space::default();
         let mut nets = BTreeMap::<String, Net>::new();
@@ -593,7 +622,15 @@ impl Graph {
             // Seal both gate faces. Otherwise a stair can connect to an
             // internal wire even when both of its endpoints are outside.
             let span = f.along(c.span);
-            space.reserve(lo, offset(lo, (span.0.abs(), span.1, span.2.abs())));
+            let hi = offset(lo, (span.0.abs(), span.1, span.2.abs()));
+            space.reserve(lo, hi);
+            let group = lanes.and_then(|map| map.groups[k]);
+            placement.sites.push(super::CellSite {
+                signal: c.vid.clone(),
+                min: offset(scale(lo), (0, -1, 0)),
+                max: scale(hi),
+                group,
+            });
             for (i, n) in c.ins.iter().enumerate() {
                 let p = f.at(c.input(i));
                 if i == 0 && k < self.registers.len() {
@@ -644,9 +681,13 @@ impl Graph {
                     .insert(offset(anchor, f.along(p)), format!("{}:{wire}", c.vid));
             }
         }
+        if let Some(map) = lanes {
+            map.reserve(&mut space, &placement.runs)?;
+        }
         let mut jobs: Vec<_> = nets.into_iter().collect();
         jobs.sort_by_key(|(_, n)| std::cmp::Reverse(n.sinks.len()));
         let mut branch = space.route_all(b, &jobs)?;
+        super::lanes::mark_runs(b, &placement.runs)?;
         if let Some((_, net)) = jobs.iter().find(|(label, _)| label == CLOCK) {
             placement.clock_delay_gt = register::balance(b, &branch, &net.sinks)?;
         }

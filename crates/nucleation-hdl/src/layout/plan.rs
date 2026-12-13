@@ -86,4 +86,8 @@ pub struct PlanReport {
     pub arcs: Vec<TimingArc>,
     /// Ordered arc indices on the longest path to a register or output.
     pub critical_path: Vec<usize>,
+    /// Physical gate locations in the selected build.
+    pub sites: Vec<super::CellSite>,
+    /// Forced straight bus segments in the selected build.
+    pub runs: Vec<super::BusRun>,
 }
