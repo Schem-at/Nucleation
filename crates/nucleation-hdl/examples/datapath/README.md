@@ -30,7 +30,7 @@ change the clock period in game ticks and `--limit CYCLES` to change the
 period by default. The `--flat` comparison keeps a floor of 600 game
 ticks. The clock stays high for half the period, rounded down, then low
 for the remainder. For a conservative comparison across layouts use
-`--period 600`. See the [clock measurements](../../../../cpu_todo.md#clock-period)
+`--period 600`. See the [clock measurements](../../../../cpu_todo.md#register-reads-and-instruction-fetch)
 for program-specific sweeps and the limits of these estimates.
 
 The normal build uses fixed ROM logic. `--switches` gives the same
@@ -82,15 +82,16 @@ different accumulator instruction set.
 ## Placement and checks
 
 [isa.rs](isa.rs) builds the netlist. [layout.rs](layout.rs) describes
-the relative pin order and names three logical buses for `plan_lanes`.
+the relative pin order and names three logical buses for `plan_lanes_rear`.
 The planner infers two regions by walking the indexed words connected to
 those buses. Output lamps anchor the bit order vertically, bit zero at the
 bottom. Two independent multiplexers read the register bank
 onto `read_a` and `read_b`. The ALU returns `wb` to all four write
 multiplexers. The highest bit omits the unused carry-out. Fetch, decode,
 the PC and the zero test are scalar control logic. The planner places and
-routes the gates. Use `--flat` to run the same netlist and pin order with
-the unconstrained planner for comparison.
+routes the gates. The structured example uses a rear input panel for
+program switches. The `--flat` comparison keeps the original single
+panel and runs the same netlist without the bus constraints.
 
 In the structured build, follow the yellow and orange concrete from the
 register bank to the ALU. The magenta return lanes carry the result back.
@@ -116,7 +117,16 @@ for the tradeoffs.
 
 The planner puts the highest fanout bus near the center and sizes the gate
 rows around the register bank. It recognizes two-input selectors from their
-truth tables and implements each with a pair of comparator subtractors.
+truth tables and implements each with two subtracting comparators. A
+repeater and a torch receive the same control through a solid block.
+The two paths take four game ticks each including the comparator.
+
+In the programmable build the planner combines pairs of single-use
+selectors and their parent into a four-way selector on two levels.
+Both child selectors must read primary inputs and share a select signal.
+Their intermediate results remain available as probes. The 64 switches
+feed sixteen such cells and eight final two-way selectors. Register
+reads keep two separate stages of two-way selectors.
 
 Each register bit uses two repeater-lock D latches on opposite clock
 phases. The master follows D while the clock is low. On the rising edge
@@ -138,8 +148,12 @@ When exporting a settled design, use `hdl::verify::bake` before
 
 The rightmost panel column shows `read_a` continuously. Read it as a
 program output only while `emit` is lit. The status lamps and clock sit
-to its left. In switch mode, each column farther left holds one byte in
-address order, with bit zero at the bottom.
+to its left. Stand behind the structured machine facing west to set the
+64 program levers. Address zero is the rightmost column, address seven
+the leftmost, and bit zero is at the bottom. The clock stays at the
+front. For other lane designs, `plan_lanes` keeps the single panel and
+`plan_lanes_rear` moves every non-clock primary input to the opposite
+face. Both use the same column and row coordinates viewed facing east.
 
 At initialization and after every full cycle, [verify.rs](verify.rs)
 compares physical probes to the independent integer model in

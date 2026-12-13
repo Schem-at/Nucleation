@@ -12,12 +12,56 @@ The [datapath example](crates/nucleation-hdl/examples/datapath/) is a separate C
 - [x] Verify arithmetic, register preservation and branches against an independent model at every physical clock boundary. Report the size and speed cost of structure against the same flat netlist.
 - [x] Inspect individual parts and the full loop in the real block viewer. Publish the measured results and remaining geometry work in the journal.
 
+### Register reads and instruction fetch
+
+- [x] Shorten register selector control paths and programmable fetch. Recover the volume spent on the earlier clock reduction. Keep four registers, two read buses, one feedback bus and 64 independent switches.
+- [x] Check every program switch, trace the read path by game tick, sweep every previously tested period and reload the same saved files at the shorter periods.
+- [ ] Investigate the late writeback and D transitions on long borrows. Check local sampling margins and Java behavior before treating any measured period as a general operating limit.
+
+The structured example now uses `plan_lanes_rear(text, name, layout, lanes, options)`. All non-clock primary inputs go on a second face at a depth inferred from the placement. Clock and lamps remain at the front. The original `plan_lanes` keeps the single panel. The two versions of the example compile the same BLIF as before. They supply no internal coordinates.
+
+The earlier design routed all 64 program inputs past the bank to the control cluster. Moving the decoder to the front shortened those wires but lengthened the paths to the register reads. Putting the levers behind the control cluster keeps the address logic near its loads. For this arrangement the planner penalizes scalar gates extending beyond the YZ footprint of the pins and word slots. The router limits wires to the space between panels and gives preference to earlier branch points when distributing signals. The clock tree still balances the local taps.
+
+A register read still has two selector stages. A solid block now drives a repeater and an inverse torch in parallel. The two inward-facing subtract comparators feed a short output strip. Select delay fell from six to four game ticks. Data delay stays at four. These figures exclude the connecting wires.
+
+The planner also recognizes a four-way selector whose two child selectors share a control, take their data from primary inputs and have no other consumers. The children occupy two levels. The parent chooses between their results. Both intermediate probes remain readable. Requested buses, explicit groups, indexed children and shared outputs remain separate. This turns the switch program store's 56 selectors into sixteen four-way cells and eight final two-way cells. In the isolated four-way cell the data and low address settle within six game ticks and the high address within eight on single-input changes. Tests cover weak and strong inputs, all orientations, both levels and every single-input transition.
+
+#### Measurements against `6a2249d4`
+
+All times below are game ticks after the external rising clock edge. Fetch is the latest change on any instruction bit. Read is the latest change across both operand buses including their ends. Each is a maximum across the program at 600 ticks per cycle. Period is the start of the final passing interval in the clock sweep. The final column is the default planner estimate, which retains margin.
+
+| Bits | ROM | Program | Fetch before → after | Read before → after | Period before → after | New default |
+| ---: | --- | --- | ---: | ---: | ---: | ---: |
+| 8 | fixed | product | 50 → 50 | 78 → 76 | 130 → 128 | 166 |
+| 8 | fixed | prefix | 46 → 46 | 84 → 82 | 144 → 142 | 168 |
+| 8 | switches | product | 64 → 52 | 100 → 80 | 136 → 124 | 160 |
+| 8 | switches | prefix | 64 → 52 | 98 → 80 | 144 → 126 | 160 |
+| 8 | switches | wrap | 62 → 50 | 104 → 82 | 150 → 132 | 160 |
+| 16 | fixed | product | 54 → 54 | 94 → 92 | 142 → 140 | 202 |
+| 16 | fixed | prefix | 56 → 56 | 92 → 90 | 170 → 168 | 202 |
+| 16 | switches | product | 58 → 50 | 86 → 74 | 166 → 122 | 182 |
+| 16 | switches | prefix | 56 → 50 | 84 → 72 | 162 → 154 | 182 |
+| 16 | switches | wrap | 58 → 46 | 106 → 74 | 166 → 152 | 182 |
+
+All ten programs and layouts improved. On the programmable builds all three programs passed at 132 ticks for 8 bits and 154 for 16 bits. The fixed prefix tasks took longer on their separately synthesized machines. The same 2,194 image-period combinations as the previous sweep were simulated from settled checkpoints. Every image had one continuous passing interval through the upper endpoint listed in [the earlier sweep](#period-sweeps). Fresh placements reproduced all 20 boundary outcomes. These tests sample external clock boundaries. In the measured bit-zero read trace the bus briefly pulses during the third instruction. Boundary checks alone cannot exclude those pulses.
+
+| Product build | Dimensions before → after | Volume before → after | Blocks before → after | Rust planning ms before → after |
+| --- | --- | ---: | ---: | ---: |
+| 8 fixed | 106 × 44 × 76 → 106 × 44 × 76 | 354,464 → 354,464 | 32,393 → 32,037 | 63.00 → 61.34 |
+| 8 switches | 109 × 52 × 106 → 109 × 38 × 94 | 600,808 → 389,348 | 48,692 → 38,770 | 184.46 → 36.38 |
+| 16 fixed | 106 × 70 × 88 → 106 × 70 × 88 | 652,960 → 652,960 | 57,869 → 57,193 | 145.89 → 149.88 |
+| 16 switches | 118 × 80 × 97 → 109 × 70 × 94 | 915,680 → 717,220 | 76,544 → 65,072 | 194.13 → 42.80 |
+
+The programmable layouts shed 35.2% and 21.7% of enclosing volume. Non-air counts fell by 20.4% and 15.0%. Both are smaller than before the carry work. The Rust figures are the medians of seven interleaved release builds after one warm-up per case with `product --compile-only`, LTO off, excluding simulation and file I/O. The 16-bit fixed case took about four milliseconds longer. The programmable examples found routes in the first attempt.
+
+At widths 8 through 16 all 45 program runs passed at the estimated periods and again at 600. Of 27 distinct layouts, 26 used four-block spacing. The 12-bit fixed multiplier used six. A rotating one-hot instruction checked each of the 64 program levers in the physical CPU. Ten saved images passed both load modes in each format at 600 and again at the measured periods above. These 80 reloads covered 567,648 ticks after startup. All measurements used the Rust simulator. Vanilla Java validation is still open.
+
 ### Clock period
 
 - [x] Characterize the register, selector and carry paths independently. Compare the routed CPU with the previous four-block layout at `ff4ea9c8`.
 - [x] Infer short parallel carry chains from truth tables. Keep the CPU example free of block coordinates. Use the same network for add and subtract.
 - [x] Test every byte pair for ADD and SUB, the physical tower across all input masks, both vertical orders, complete programs, and reloads.
-- [ ] Shorten the decode and read paths, especially the programmable ROM. Compare carry grouping, register placement and bus length at the same clock budget. Recover the extra switch-build volume.
+- [x] Shorten the decode and read paths, especially the programmable ROM. Compare carry grouping, register placement and bus length at the same clock budget. Recover the extra switch-build volume.
 - [ ] Measure setup and hold around local clock taps, stress adjacent transactions and check representative physical circuits in Java.
 
 #### What the adders and registers teach us
