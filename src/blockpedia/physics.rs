@@ -92,6 +92,14 @@ impl Physics {
     pub fn redstone_conductor(self) -> bool {
         self.state.flags & 1 != 0
     }
+    /// Full rendered cube for this state, measured separately from conduction.
+    pub fn full_cube(self) -> bool {
+        self.state.flags & 2048 != 0
+    }
+    /// Blockpedia's transparency convention, independent of collision.
+    pub fn transparent(self) -> bool {
+        !self.can_occlude()
+    }
     /// Whether collision fills a unit cube.
     pub fn collision_full_cube(self) -> bool {
         self.state.flags & 2 != 0

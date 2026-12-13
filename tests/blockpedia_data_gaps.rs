@@ -5,7 +5,7 @@
 //!    `"default": true` (was empty for every block).
 //! 2. `has_block_entity` comes from the `block_entity_type` registry joined
 //!    to the report's definition kinds (was a name-substring guess).
-//! 3. Mushroom blocks are full cubes via the extractor's geometry override
+//! 3. Mushroom blocks are full cubes via Java occlusion geometry
 //!    (their six-face multipart shell is not classifiable from models).
 //!
 //! Plus: `is_light_source` now reads the prismarine `emitLight` data field.
@@ -179,7 +179,7 @@ fn tile_entity_filters_use_the_registry_data() {
 // --- gap 3: mushroom full cubes ----------------------------------------------
 
 #[test]
-fn mushroom_blocks_are_full_cubes_via_the_geometry_override() {
+fn mushroom_blocks_are_full_cubes_via_occlusion() {
     for id in [
         "minecraft:brown_mushroom_block",
         "minecraft:red_mushroom_block",

@@ -26,6 +26,7 @@ fn state_id(table: &mut BTreeMap<String, u16>, state: &Value) -> u16 {
         "gravity",
         "operatorOnly",
         "dynamic",
+        "fullCube",
     ]
     .iter()
     .enumerate()

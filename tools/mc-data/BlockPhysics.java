@@ -48,6 +48,7 @@ class BlockPhysics {
     }
 
     record Facts(boolean conductor, boolean collisionFullCube, boolean canOcclude,
+                 boolean solidRender, boolean fullOutline, boolean model,
                  boolean air, boolean signalSource, boolean wireSupport, boolean trapdoor,
                  boolean requiresSupport, boolean gravity, boolean operatorOnly, boolean dynamic,
                  int sturdy, int connects, String push, String instrument, float blastResistance) {}
@@ -65,7 +66,9 @@ class BlockPhysics {
             if (i < 4 && state.shouldRedstoneWireConnectTo(level, pos, faces[i])) connects |= 1 << i;
         }
         return new Facts(state.isRedstoneConductor(level, pos),
-            state.isCollisionShapeFullBlock(level, pos), state.canOcclude(), state.isAir(),
+            state.isCollisionShapeFullBlock(level, pos), state.canOcclude(),
+            state.isSolidRender(), Block.isShapeFullBlock(state.getShape(level, pos)),
+            state.getRenderShape() == RenderShape.MODEL, state.isAir(),
             state.isSignalSource(), Blocks.REDSTONE_WIRE.defaultBlockState().canSurvive(level, pos.above()),
             block instanceof TrapDoorBlock, !state.canSurvive(level, pos), block instanceof Fallable,
             block instanceof GameMasterBlock || block.asItem() instanceof GameMasterBlockItem,
@@ -91,6 +94,7 @@ class BlockPhysics {
 
     record Variant(Map<String, String> when, Facts facts) {}
     record Profile(String javaClass, boolean blockEntity, int light, float strength,
+                   int lightDampening, boolean emptyCollision,
                    int states, Facts base, Map<String, String> defaults, List<Variant> variants) {}
 
     private static Profile profile(Block block, LevelReader level) {
@@ -121,6 +125,7 @@ class BlockPhysics {
         current = base;
         return new Profile(block.getClass().getName(), base.hasBlockEntity(), base.getLightEmission(),
             base.getDestroySpeed(level, BlockPos.ZERO),
+            base.getLightDampening(), base.getCollisionShape(level, BlockPos.ZERO).isEmpty(),
             states.size(), states.get(base), defaults, variants);
     }
 

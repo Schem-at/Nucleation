@@ -47,6 +47,8 @@ fn compare_every_default_with_the_old_wire_blocker() {
             block.physics().is_air()
         );
         assert_eq!(now, block.redstone_conductor(), "{}", block.id);
+        assert_eq!(block.full_cube, block.physics().full_cube(), "{}", block.id);
+        assert_eq!(block.transparent, !block.can_occlude(), "{}", block.id);
         assert_eq!(
             block.has_block_entity,
             block.physics().has_block_entity(),
@@ -136,12 +138,14 @@ fn conductor_and_collision_match_tick_for_every_state() {
             );
             if std::env::var_os("NUCLEATION_PRINT_PHYSICS").is_some() {
                 println!(
-                    "state\t{text}\t{}\t{}\t{}\t{}\t{}",
+                    "state\t{text}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                     p.redstone_conductor(),
                     p.collision_full_cube(),
                     p.requires_support(),
                     p.sturdy_up(),
-                    p.wire_support()
+                    p.wire_support(),
+                    p.full_cube(),
+                    p.transparent()
                 );
             }
             rows.push((id, text, p.redstone_conductor()));
@@ -299,5 +303,38 @@ fn new_classes_keep_measured_facts_without_inheriting_an_unverified_handler() {
     vanilla::register_all(&mut registry, &mut table);
     for name in names {
         assert!(!table.is_registered(registry.get(name).unwrap()), "{name}");
+    }
+}
+
+#[test]
+fn rendered_cubes_and_transparency_follow_java_state_geometry() {
+    for (text, full_cube, transparent) in [
+        ("piston", true, false),
+        ("sticky_piston[extended=false]", true, false),
+        ("piston[extended=true]", false, false),
+        ("sticky_piston[extended=true]", false, false),
+        ("glass", true, true),
+        ("honey_block", true, true),
+        ("barrier", false, true),
+        ("soul_sand", true, false),
+        ("cactus", false, false),
+        ("vine", false, true),
+        ("chiseled_bookshelf", true, false),
+        ("shulker_box", true, true),
+        ("oak_slab[type=top]", false, false),
+        ("oak_slab[type=double]", true, false),
+        ("snow[layers=8]", true, false),
+        ("poplar_fence", false, false),
+        ("poplar_fence_gate", false, false),
+        ("poplar_shelf", false, false),
+    ] {
+        let state = blockpedia::physics::descriptor(text).unwrap();
+        assert_eq!(state.full_cube(), full_cube, "{text}");
+        assert_eq!(state.transparent(), transparent, "{text}");
+    }
+    for id in ["minecraft:piston", "minecraft:sticky_piston"] {
+        let f = blockpedia::get_block(id).unwrap();
+        assert!(f.full_cube && !f.transparent);
+        assert!(!f.redstone_conductor());
     }
 }

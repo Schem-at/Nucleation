@@ -29,9 +29,15 @@ let double = descriptor("minecraft:oak_slab[type=double]").unwrap();
 assert!(double.redstone_conductor());
 ```
 
-`full_cube` describes the model. Java measures `collision_full_cube`,
-`can_occlude` and `redstone_conductor` separately. For example, glass fills
-the collision cube and insulates dust. `requires_support` means the state
+`full_cube` describes rendered geometry for the selected state. A full
+occlusion or collision shape counts for model-rendered blocks. When collision
+is inset, a full outline and a six-face unit model also qualify, as for honey.
+`transparent` is the inverse of Java's `canOcclude`. This keeps partial opaque
+materials such as stairs distinct from glass. A retracted piston is a full
+opaque cube and does not conduct redstone. An extended piston is partial.
+Use `redstone_conductor` for wiring and `collision_full_cube` for collision.
+
+`requires_support` means the state
 fails Java's survival check surrounded by air in daylight. `has_gravity`
 covers the Java `Fallable` interface, including conditional falls. Dynamic
 shapes such as moving pistons still need world context during simulation.
