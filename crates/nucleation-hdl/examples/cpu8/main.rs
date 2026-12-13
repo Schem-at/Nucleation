@@ -42,6 +42,8 @@ fn verify(c: &Compiled, width: usize, rom: &Rom, period: u64, limit: usize) -> R
     let mut outputs = Vec::new();
     let mut stopped = false;
     let mut retired = 0;
+    let mut elapsed = std::time::Duration::ZERO;
+    let initial_tick = sim.sim.tick_count();
     for k in 0..=limit {
         let mut acc = 0u16;
         for bit in 0..width {
@@ -81,8 +83,14 @@ fn verify(c: &Compiled, width: usize, rom: &Rom, period: u64, limit: usize) -> R
         if stopped {
             let ticks = (k as u128) * u128::from(period);
             let cpi = k as f64 / retired as f64;
+            if u128::from(sim.sim.tick_count() - initial_tick) != ticks {
+                return Err("simulation stopped before the final scheduled tick".into());
+            }
             println!("Confirmed HALT hold, outputs {outputs:?}");
             println!("{retired} instructions in {k} cycles, {ticks} gt, {cpi:.3} cycles/instruction, {:.2} gt/instruction",cpi*period as f64);
+            let seconds = elapsed.as_secs_f64();
+            println!("Rust clock drive and simulation {seconds:.6} s, {:.0} TPS, {:.2} retired instructions/s",
+                     ticks as f64 / seconds, retired as f64 / seconds);
             return Ok(());
         }
         if let Some(op) = op {
@@ -101,10 +109,12 @@ fn verify(c: &Compiled, width: usize, rom: &Rom, period: u64, limit: usize) -> R
             break;
         }
         stopped = halt;
+        let start = Instant::now();
         sim.use_block(clk.0, clk.1, clk.2);
         sim.run_gt(period / 2);
         sim.use_block(clk.0, clk.1, clk.2);
         sim.run_gt(period - period / 2);
+        elapsed += start.elapsed();
         want = next;
     }
     Err(format!("No confirmed HALT within {limit} cycles"))

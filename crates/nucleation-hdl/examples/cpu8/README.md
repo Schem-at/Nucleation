@@ -19,6 +19,8 @@ The panel planner defaults to its estimated clock period with a minimum of 600 g
 
 The default plan stops at the first routable layout. Add `--goal speed`, `--goal blocks` or `--goal volume` to search multiple placements. These rank candidates by estimated longest data path, non-air block count and bounding box volume respectively. The report lists the selected plan's estimates. To compare two plans, use the same program, width, clock period and switches, then compare measured execution and check that both reach the expected halt.
 
+The Rust throughput line times the two clock lever actions and fixed simulation steps of each cycle. It excludes compilation, loading, ROM setup, reference evaluation and reporting. The last cycle confirms HALT hold. The final PASS duration also includes the setup and checks. Simulated TPS depends on signal activity and idle time. Compare completed instructions per second as well as TPS.
+
 ## Programs
 
 The three address bits select one of eight one-byte instructions. Bits 7 through 5 hold the opcode. The low five bits encode the operand. All arithmetic wraps at the selected accumulator width. Execution starts at address 0 with a zero accumulator. The PC wraps from address 7 to 0.
