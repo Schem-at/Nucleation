@@ -44,6 +44,7 @@ fn two_reads_and_a_return_stay_independent() {
         buses: vec![word("a"), word("b"), word("back")],
     };
     let (c, r) = plan_lanes(&text, "isolated", &panel, &spec, &Default::default()).unwrap();
+    assert_eq!(r.candidates[r.selected].row_pitch, 4);
     let mut seen = [[false; 4]; 3];
     for run in &r.runs {
         let (x, y, start) = run.start;

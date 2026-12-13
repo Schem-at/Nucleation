@@ -2,10 +2,11 @@
 //! A wire alias changes the name of a connection, never its position.
 use super::{
     factor::{factor, Op},
+    lanes::Trial,
     offset, placement, put,
     register::{self, CLOCK},
     route::{Net, Space},
-    scale, Candidate, Objective, PlanOptions, PlanReport, Point, TimingArc,
+    Candidate, Grid, Objective, PlanOptions, PlanReport, Point, TimingArc,
 };
 use crate::{
     blif::Node,
@@ -34,7 +35,15 @@ enum Driver {
     Constant(u8),
 }
 
+#[derive(Default)]
+pub(super) struct Search {
+    pub report: PlanReport,
+    pub best: Option<(Graph, Placement)>,
+    pub last_error: Option<HdlError>,
+}
+
 pub(super) struct Graph {
+    pub grid: Grid,
     pub(super) cells: Vec<Cell>,
     pub(super) ranges: BTreeMap<String, std::ops::Range<usize>>,
     pub prims: usize,
@@ -292,7 +301,7 @@ fn selector(vid: String, ins: Vec<String>) -> Result<Cell, HdlError> {
     })
 }
 
-fn cell(vid: String, ins: Vec<String>, tt: &[bool]) -> Result<Cell, HdlError> {
+fn cell(vid: String, ins: Vec<String>, tt: &[bool], grid: Grid) -> Result<Cell, HdlError> {
     let ones: Vec<_> = tt
         .iter()
         .enumerate()
@@ -378,8 +387,9 @@ fn cell(vid: String, ins: Vec<String>, tt: &[bool]) -> Result<Cell, HdlError> {
         pitch: 2,
         gate_gt: 16,
         strength: 15,
-        output: (x_end / 3, 2, out_z / 3),
-        span: (x_end / 3 + 1, 2, out_z / 3),
+        // PLA output contacts are always six physical blocks above the inputs.
+        output: (x_end / 3, 6 / grid.rise(), out_z / 3),
+        span: (x_end / 3 + 1, 6 / grid.rise(), out_z / 3),
     })
 }
 
@@ -389,6 +399,7 @@ pub(super) fn netlist(
     consts: &HashMap<String, u8>,
     pins: &[Point],
     regs: &[crate::blif::Latch],
+    grid: Grid,
 ) -> Result<Graph, HdlError> {
     let mut live: HashSet<&str> = comp.pos.iter().map(String::as_str).collect();
     live.extend(regs.iter().map(|l| l.input.as_str()));
@@ -398,6 +409,7 @@ pub(super) fn netlist(
         }
     }
     let mut graph = Graph {
+        grid,
         cells: vec![],
         ranges: BTreeMap::new(),
         prims: regs.len(),
@@ -508,18 +520,18 @@ impl Graph {
             self.edges.push((*src, id));
             ins.push(name.clone());
         }
-        self.cells.push(cell(vid, ins, tt)?);
+        self.cells.push(cell(vid, ins, tt, self.grid)?);
         Ok(id)
     }
     pub fn build(
-        &self,
+        self,
         comp: &Compiler,
         pins: &[Point],
         options: &PlanOptions,
         lanes: Option<&super::lanes::Map>,
-    ) -> Result<(Placement, PlanReport), HdlError> {
-        let mut report = PlanReport::default();
-        let mut last = None;
+        search: &mut Search,
+    ) {
+        let report = &mut search.report;
         let mut best = None;
         // Widen one dimension at a time before paying for more space
         // on every axis. Larger spacings also guarantee escape stubs.
@@ -538,12 +550,23 @@ impl Graph {
             ((4, 4, 4), 2),
             ((6, 6, 6), 2),
         ];
-        let portfolio = if lanes.is_some() {
-            super::lanes::PORTFOLIO
-        } else {
-            &portfolio
+        let regular;
+        let compact;
+        let portfolio: &[Trial] = match (lanes, self.grid) {
+            (Some(map), Grid::Compact) => {
+                compact = map.compact();
+                &compact
+            }
+            (Some(_), _) => {
+                regular = super::lanes::PORTFOLIO.map(Trial::regular);
+                &regular
+            }
+            (None, _) => &portfolio.map(Trial::regular),
         };
-        for &(spacing, clearance) in portfolio {
+        for &trial in portfolio {
+            let Trial {
+                spacing, clearance, ..
+            } = trial;
             if lanes.is_none()
                 && spacing.0 >= 2
                 && spacing.1 >= 2
@@ -553,10 +576,10 @@ impl Graph {
                 break;
             }
             report.attempts += 1;
-            let mut placed = match self.try_build(comp, pins, spacing, clearance, lanes) {
+            let mut placed = match self.try_build(comp, pins, trial, lanes) {
                 Ok(p) => p,
                 Err(e) => {
-                    last = Some(e);
+                    search.last_error = Some(e);
                     continue;
                 }
             };
@@ -575,6 +598,7 @@ impl Graph {
                     .last()
                     .map_or(0, |&a| placed.arcs[a].arrival_gt),
                 clock_gt: placed.clock_delay_gt,
+                row_pitch: self.grid.row_steps() * self.grid.rise(),
             };
             let over = options.max_volume.is_some_and(|v| v < volume)
                 || options.max_delay_gt.is_some_and(|d| d < candidate.delay_gt);
@@ -584,7 +608,9 @@ impl Graph {
             if over {
                 continue;
             }
-            if best.is_none() || key < report.candidates[report.selected].key(options.objective) {
+            if (search.best.is_none() && best.is_none())
+                || key < report.candidates[report.selected].key(options.objective)
+            {
                 report.selected = idx;
                 report.arcs = std::mem::take(&mut placed.arcs);
                 report.critical_path = std::mem::take(&mut placed.critical_path);
@@ -596,23 +622,19 @@ impl Graph {
                 break;
             }
         }
-        match best {
-            Some(p) => Ok((p, report)),
-            None if !report.candidates.is_empty() => Err(HdlError::Layout(format!(
-                "{} routed layouts exceeded the requested volume or delay budget",
-                report.candidates.len()
-            ))),
-            None => Err(last.unwrap()),
+        if let Some(placed) = best {
+            search.best = Some((self, placed));
         }
     }
     fn try_build(
         &self,
         comp: &Compiler,
         pins: &[Point],
-        (x, y, z): Point,
-        clearance: i32,
+        trial: Trial,
         lanes: Option<&super::lanes::Map>,
     ) -> Result<Placement, HdlError> {
+        let (x, y, z) = trial.spacing;
+        let clearance = trial.clearance;
         let pad = x.min(y).min(z);
         let sizes = self
             .cells
@@ -627,7 +649,7 @@ impl Graph {
             .collect::<Vec<_>>();
         let mut placement = Placement::default();
         let pos = if let Some(map) = lanes {
-            map.place(self, pins, &sizes, clearance, &mut placement.runs)
+            map.place(self, pins, &sizes, trial, &mut placement.runs)
         } else {
             let mut pos = placement::place(pins, &sizes, &self.edges);
             for p in &mut pos {
@@ -640,11 +662,11 @@ impl Graph {
             map.align(self, &pos, &mut frames);
         }
         let b = &mut placement.build;
-        let mut space = Space::default();
+        let mut space = Space::new(self.grid);
         let mut nets = BTreeMap::<String, Net>::new();
         let inputs = comp.pis.len() - self.registers.len();
         for (i, &p) in pins.iter().enumerate() {
-            let (_, y, z) = scale(p);
+            let (_, y, z) = self.grid.at(p);
             space.port(p, (-1, 0, 0));
             if i >= inputs + self.outputs.len() {
                 put(b, (0, y, z), LEVER)?;
@@ -667,8 +689,8 @@ impl Graph {
                 put(b, (2, y - 1, z), color)?;
                 put(b, (2, y, z), &repeater("west"))?;
                 nets.entry(vid.clone()).or_default().source = Some((p, 15));
-                placement.probes.insert(vid, scale(p));
-                placement.probes.insert(rail.clone(), scale(p));
+                placement.probes.insert(vid, self.grid.at(p));
+                placement.probes.insert(rail.clone(), self.grid.at(p));
                 placement.levers.push((rail, (0, y, z)));
             } else {
                 let j = i - inputs;
@@ -679,7 +701,9 @@ impl Graph {
                         put(b, (2, y - 1, z), "minecraft:lime_concrete")?;
                         put(b, (2, y, z), &repeater("east"))?;
                         nets.entry(net.clone()).or_default().sinks.push(p);
-                        placement.probes.insert(comp.vid(&comp.pos[j], 1), scale(p));
+                        placement
+                            .probes
+                            .insert(comp.vid(&comp.pos[j], 1), self.grid.at(p));
                     }
                     Driver::Constant(v) => put(
                         b,
@@ -701,7 +725,7 @@ impl Graph {
             .enumerate()
         {
             let base = f.origin;
-            let anchor = offset(scale(base), (0, -1, 0));
+            let anchor = offset(self.grid.at(base), (0, -1, 0));
             let out = f.at(c.output);
             // Seal both gate faces. Otherwise a stair can connect to an
             // internal wire even when both of its endpoints are outside.
@@ -711,27 +735,29 @@ impl Graph {
             let group = lanes.and_then(|map| map.groups[k]);
             placement.sites.push(super::CellSite {
                 signal: c.vid.clone(),
-                min: offset(scale(lo), (0, -1, 0)),
-                max: scale(hi),
+                min: offset(self.grid.at(lo), (0, -1, 0)),
+                max: self.grid.at(hi),
                 group,
             });
             for (i, n) in c.ins.iter().enumerate() {
                 let p = f.at(c.input(i));
                 if i == 0 && k < self.registers.len() {
                     let rail = comp.rail_of(&comp.pis[inputs + k]);
-                    placement.probes.insert(rail, scale(out));
-                    placement.probes.insert(format!("dff{k}.q"), scale(out));
+                    placement.probes.insert(rail, self.grid.at(out));
                     placement
                         .probes
-                        .insert(format!("dff{k}.d"), offset(scale(p), (1, 0, 0)));
-                    let clock_pin = scale(f.at(c.input(1)));
+                        .insert(format!("dff{k}.q"), self.grid.at(out));
+                    placement
+                        .probes
+                        .insert(format!("dff{k}.d"), offset(self.grid.at(p), (1, 0, 0)));
+                    let clock_pin = self.grid.at(f.at(c.input(1)));
                     placement
                         .probes
                         .insert(format!("dff{k}.clk"), offset(clock_pin, (7, 0, 0)));
                     if let Some(value) = self.registers[k] {
                         put(
                             b,
-                            scale(p),
+                            self.grid.at(p),
                             if value == 0 {
                                 "minecraft:stone"
                             } else {
@@ -756,7 +782,10 @@ impl Graph {
                 space.escape(out, 1);
             }
             nets.entry(c.vid.clone()).or_default().source = Some((out, c.strength));
-            placement.probes.entry(c.vid.clone()).or_insert(scale(out));
+            placement
+                .probes
+                .entry(c.vid.clone())
+                .or_insert(self.grid.at(out));
             for (&p, state) in &c.b.cells {
                 put(b, offset(anchor, f.along(p)), &f.state(state))?;
             }
@@ -773,7 +802,7 @@ impl Graph {
         let mut branch = space.route_all(b, &jobs)?;
         super::lanes::mark_runs(b, &placement.runs)?;
         if let Some((_, net)) = jobs.iter().find(|(label, _)| label == CLOCK) {
-            placement.clock_delay_gt = register::balance(b, &branch, &net.sinks)?;
+            placement.clock_delay_gt = register::balance(self.grid, b, &branch, &net.sinks)?;
         }
         for d in branch.values_mut() {
             *d *= 2;
@@ -819,7 +848,7 @@ impl Graph {
                 placed.arcs.push(TimingArc {
                     source: source.to_owned(),
                     sink,
-                    position: scale(p),
+                    position: self.grid.at(p),
                     wire_gt,
                     gate_gt,
                     arrival_gt,

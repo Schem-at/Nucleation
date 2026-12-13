@@ -1,5 +1,5 @@
 //! Word-level constraints for repeated gates and separated signal bundles.
-use super::{place::Graph, placement, route::Space, scale, HdlError, Point};
+use super::{place::Graph, placement, route::Space, HdlError, Point};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Connectivity constraints for two blocks joined by parallel words.
@@ -51,7 +51,30 @@ pub struct BusRun {
 
 // One approach step at each end, then a protected straight span.
 const HALF: i32 = 2;
-pub(super) const PORTFOLIO: &[(Point, i32)] = &[
+
+/// Geometry of one placement attempt, measured in routing lattice steps.
+#[derive(Clone, Copy)]
+pub(super) struct Trial {
+    pub spacing: Point,
+    pub clearance: i32,
+    extra_columns: i32,
+    toward_panel: i32,
+    control_gap: i32,
+}
+
+impl Trial {
+    pub fn regular((spacing, clearance): (Point, i32)) -> Self {
+        // Trade one track on the panel side for one on the control side.
+        Self {
+            spacing,
+            clearance,
+            extra_columns: 0,
+            toward_panel: 0,
+            control_gap: clearance.max(4 - clearance),
+        }
+    }
+}
+pub(super) const PORTFOLIO: [(Point, i32); 11] = [
     ((0, 0, 0), 2),
     ((0, 0, 0), 1),
     ((0, 0, 1), 2),
@@ -188,12 +211,50 @@ impl Map {
             slots,
         })
     }
+    /// With only one free track between word rows, give ramps room
+    /// along X, then split the clearance across X and Z. Try a wider
+    /// gate array before increasing height. Off-center bundles expose
+    /// different routes into the two regions without changing bus order.
+    pub fn compact(&self) -> [Trial; 5] {
+        let bundle = self.buses.len() as i32;
+        let square = Trial {
+            spacing: (1, 0, 1),
+            clearance: 2,
+            extra_columns: 0,
+            toward_panel: bundle,
+            control_gap: 0,
+        };
+        let wide = Trial {
+            extra_columns: 1,
+            ..square
+        };
+        [
+            Trial {
+                spacing: (2, 0, 0),
+                toward_panel: 1,
+                control_gap: 1,
+                ..square
+            },
+            square,
+            Trial {
+                clearance: 1,
+                toward_panel: 1,
+                ..wide
+            },
+            Trial {
+                toward_panel: 0,
+                control_gap: 1,
+                ..wide
+            },
+            wide,
+        ]
+    }
     pub fn place(
         &self,
         g: &Graph,
         pins: &[Point],
         sizes: &[Point],
-        clearance: i32,
+        trial: Trial,
         runs: &mut Vec<BusRun>,
     ) -> Vec<Point> {
         let mut pos = vec![(0, 0, 0); g.cells.len()];
@@ -203,6 +264,8 @@ impl Map {
             .map(|slots| 1 + (slots.len() - 1).isqrt() as i32)
             .max()
             .unwrap();
+        let rows = rows + trial.extra_columns;
+        let clearance = trial.clearance;
         let front = 2 + clearance;
         // Register slots are constrained to a contiguous band. Reserve
         // their full width only in rows they can occupy. Every other row
@@ -259,7 +322,8 @@ impl Map {
         ranks.sort_by_key(|&i| (i.abs_diff(order.len() / 2), std::cmp::Reverse(i)));
         let mut taps = vec![None; g.cells.len()];
         for (rank, bus) in ranks.into_iter().zip(order) {
-            let x = front + (depth - self.buses.len() as i32 + 1) / 2 + rank as i32;
+            let center = (depth - self.buses.len() as i32 + 1) / 2;
+            let x = front + (center - trial.toward_panel).max(0) + rank as i32;
             let drivers = &self.buses[bus];
             let sign = if self.groups[drivers[0]].unwrap().0 == 0 {
                 1
@@ -275,8 +339,8 @@ impl Map {
                     signal: g.cells[k].vid.clone(),
                     bus,
                     bit,
-                    start: scale(start),
-                    finish: scale(finish),
+                    start: g.grid.at(start),
+                    finish: g.grid.at(finish),
                 });
             }
         }
@@ -407,14 +471,12 @@ impl Map {
             .filter(|&(a, b)| a >= anchors.len() || b >= anchors.len())
             .collect();
         let remaining: Vec<_> = other.iter().map(|&k| sizes[k]).collect();
-        // The second dense candidate moves one routing track from the
-        // pin side to the control side before enlarging the gate grid.
-        let control_gap = clearance.max(4 - clearance);
+
         for (&k, (x, y, z)) in other
             .iter()
             .zip(placement::place(&anchors, &remaining, &edges))
         {
-            pos[k] = (deep + x + control_gap, y, z);
+            pos[k] = (deep + x + trial.control_gap, y, z);
         }
         pos
     }
@@ -440,7 +502,7 @@ impl Map {
         }
     }
     pub fn reserve(&self, space: &mut Space, runs: &mut [BusRun]) -> Result<(), HdlError> {
-        let grid = |(x, y, z): Point| (x / 3, y / 3, z / 3);
+        let grid = space.grid;
         // A radius of one block around each grid line is available.
         // Pack groups of at most three lanes at pitch two, leaving
         // one empty block between neighboring parallel dust lines.
@@ -451,7 +513,12 @@ impl Map {
             let group = (self.buses.len() - rank / 3 * 3).min(3);
             let inset = (group / 2) as i32 - (rank % 3) as i32;
             let step = (run.finish.2 - run.start.2).signum();
-            space.trunk(&run.signal, grid(run.start), grid(run.finish), inset)?;
+            space.trunk(
+                &run.signal,
+                grid.lattice(run.start),
+                grid.lattice(run.finish),
+                inset,
+            )?;
             run.start.0 += inset;
             run.finish.0 += inset;
             run.start.2 += step * 3;

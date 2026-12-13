@@ -151,7 +151,9 @@ fn register_columns_and_an_exclusive_three_word_channel() {
         assert_eq!(a.abs_diff(b), 4);
         assert_eq!(a.abs_diff(wb), 2);
         assert_eq!(b.abs_diff(wb), 2);
+        assert_eq!(r.candidates[r.selected].row_pitch, 4);
         for bit in 0..8 {
+            assert_eq!(r.runs[bit].start.1 - r.runs[0].start.1, bit as i32 * 4);
             for word in ["r0", "r1", "r2", "r3", "read_a", "read_b"] {
                 let cell = site(word, bit);
                 let base = site(word, 0);

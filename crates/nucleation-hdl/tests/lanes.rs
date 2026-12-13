@@ -29,6 +29,7 @@ fn bit_order_tracks_the_panel_and_each_lane_is_contiguous() {
     for reverse in [false, true] {
         let (text, panel, spec) = fabric(reverse);
         let (c, r) = plan_lanes(&text, "loop", &panel, &spec, &PlanOptions::default()).unwrap();
+        assert_eq!(r.candidates[r.selected].row_pitch, 4);
         assert_eq!(r.runs.len(), 8);
         assert_eq!(r.sites.len(), 8);
         let mut cells = std::collections::BTreeSet::new();
@@ -42,7 +43,7 @@ fn bit_order_tracks_the_panel_and_each_lane_is_contiguous() {
             assert_eq!((x, z, w), (first.start.0, first.start.2, first.finish.2));
             assert_eq!(
                 y - first.start.1,
-                run.bit as i32 * if reverse { -9 } else { 9 }
+                run.bit as i32 * if reverse { -4 } else { 4 }
             );
             let mut repeats = 0;
             for i in z.min(w)..=z.max(w) {
@@ -155,4 +156,66 @@ fn reject_ambiguous_cuts_instead_of_silently_using_free_placement() {
     s = spec;
     s.regions = [vec![word("stored"), word("back")], vec![]];
     assert!(refuse(&s));
+}
+
+#[test]
+fn volume_search_keeps_the_winning_geometry_across_row_pitches() {
+    let (text, panel, spec) = fabric(false);
+    let options = PlanOptions {
+        objective: nucleation_hdl::Objective::Volume,
+        ..Default::default()
+    };
+    let (c, r) = plan_lanes(&text, "loop", &panel, &spec, &options).unwrap();
+    for pitch in [4, 6, 9] {
+        assert!(r
+            .candidates
+            .iter()
+            .any(|candidate| candidate.row_pitch == pitch));
+    }
+    let best = &r.candidates[r.selected];
+    assert_eq!(best.blocks, c.build.cells.len());
+    assert_eq!(best.row_pitch, r.runs[1].start.1 - r.runs[0].start.1);
+    assert_eq!(
+        best.volume,
+        r.candidates.iter().map(|v| v.volume).min().unwrap()
+    );
+    let ((x, y, z), (u, v, w)) = c.build.bounds();
+    assert_eq!(
+        best.volume,
+        ((u - x + 1) * (v - y + 1) * (w - z + 1)) as u64
+    );
+    let capped = PlanOptions {
+        max_volume: Some(best.volume - 1),
+        ..options
+    };
+    assert!(plan_lanes(&text, "loop", &panel, &spec, &capped).is_err());
+}
+
+#[test]
+fn tall_repeated_gates_fall_back_without_moving_their_output_contact() {
+    let (mut text, mut panel, spec) = fabric(false);
+    text = text.replacen(
+        ".inputs edge",
+        &format!(
+            ".inputs edge {} {}",
+            word("a").join(" "),
+            word("b").join(" ")
+        ),
+        1,
+    );
+    for bit in 0..4 {
+        panel.insert(format!("a[{bit}]"), (3, bit));
+        panel.insert(format!("b[{bit}]"), (4, bit));
+        text = text.replace(
+            &format!("mask[{bit}] back[{bit}]\n01 1\n10 1"),
+            &format!("mask[{bit}] a[{bit}] b[{bit}] back[{bit}]\n0000 1\n1111 1"),
+        );
+    }
+    let (c, r) = plan_lanes(&text, "tall", &panel, &spec, &PlanOptions::default()).unwrap();
+    assert_eq!(r.candidates[r.selected].row_pitch, 9);
+    for run in &r.runs[4..] {
+        let site = r.sites.iter().find(|s| s.signal == run.signal).unwrap();
+        assert_eq!(site.max.1, run.start.1 + 6);
+        assert_eq!(c.probes[&run.signal].1, site.max.1);
+    }
 }

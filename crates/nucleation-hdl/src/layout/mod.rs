@@ -21,8 +21,38 @@ type Point = (i32, i32, i32);
 fn offset(p: Point, q: Point) -> Point {
     (p.0 + q.0, p.1 + q.1, p.2 + q.2)
 }
-fn scale(p: Point) -> Point {
-    (3 * p.0, 3 * p.1, 3 * p.2)
+
+/// Horizontal edges always span three blocks to leave space for a repeater.
+/// Repeated words can share a tighter vertical routing lattice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Grid {
+    #[default]
+    Standard,
+    Stacked,
+    Compact,
+}
+impl Grid {
+    fn rise(self) -> i32 {
+        match self {
+            Self::Standard => 3,
+            Self::Stacked | Self::Compact => 2,
+        }
+    }
+
+    fn row_steps(self) -> i32 {
+        match self {
+            Self::Compact => 2,
+            Self::Stacked | Self::Standard => 3,
+        }
+    }
+
+    fn at(self, p: Point) -> Point {
+        (3 * p.0, self.rise() * p.1, 3 * p.2)
+    }
+
+    fn lattice(self, (x, y, z): Point) -> Point {
+        (x / 3, y / self.rise(), z / 3)
+    }
 }
 fn put(b: &mut Build, p: Point, s: &str) -> Result<(), HdlError> {
     if let Some(prev) = b.cells.insert(p, s.to_owned()) {
@@ -65,7 +95,7 @@ fn pins(parsed: &blif::Blif, layout: &PortLayout) -> Result<Vec<Point>, HdlError
     let (cols, rows) = (rank(cols), rank(rows));
     Ok(positions
         .into_iter()
-        .map(|(x, y)| (1, 3 * rows[&y], 2 * cols[&x]))
+        .map(|(x, y)| (1, rows[&y], 2 * cols[&x]))
         .collect())
 }
 
@@ -171,11 +201,46 @@ fn compile_panel(
         next.push(comp.value(&l.input, 1)?);
     }
     comp.levelise();
-    let graph = place::netlist(&comp, &nodes, &consts, &pins, &parsed.latches)?;
-    let lane_map = lanes
-        .map(|spec| lanes::Map::new(spec, &graph, &pins, &inputs, &parsed))
-        .transpose()?;
-    let (placed, report) = graph.build(&comp, &pins, options, lane_map.as_ref())?;
+    // The panel fixes order and alignment. Try four, six and nine blocks
+    // between rows, retaining the original lattice for unconstrained panels.
+    let grids: &[Grid] = if lanes.is_some() {
+        &[Grid::Compact, Grid::Stacked, Grid::Standard]
+    } else {
+        &[Grid::Standard]
+    };
+    let mut search = place::Search::default();
+    for &grid in grids {
+        let pins: Vec<_> = pins
+            .iter()
+            .map(|&(x, y, z)| (x, y * grid.row_steps(), z))
+            .collect();
+        let graph = place::netlist(&comp, &nodes, &consts, &pins, &parsed.latches, grid)?;
+        let lane_map = match lanes
+            .map(|spec| lanes::Map::new(spec, &graph, &pins, &inputs, &parsed))
+            .transpose()
+        {
+            Ok(m) => m,
+            Err(e) => {
+                search.last_error = Some(e);
+                continue;
+            }
+        };
+        graph.build(&comp, &pins, options, lane_map.as_ref(), &mut search);
+        if search.best.is_some() && options.objective == Objective::FirstFit {
+            break;
+        }
+    }
+    let report = search.report;
+    let (graph, placed) = match search.best {
+        Some(result) => result,
+        None if !report.candidates.is_empty() => {
+            return Err(HdlError::Layout(format!(
+                "{} routed layouts exceeded the requested volume or delay budget",
+                report.candidates.len()
+            )))
+        }
+        None => return Err(search.last_error.unwrap()),
+    };
     let latches = parsed
         .latches
         .iter()

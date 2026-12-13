@@ -60,6 +60,8 @@ pub struct Candidate {
     pub delay_gt: u32,
     /// Estimated time from a clock lever toggle to the balanced clock taps.
     pub clock_gt: u32,
+    /// Physical separation in blocks of adjacent panel rows.
+    pub row_pitch: i32,
 }
 impl Candidate {
     pub(super) fn key(&self, goal: Objective) -> (u64, u64, u64) {

@@ -1,7 +1,7 @@
-//! Each lattice edge represents three blocks, either flat or a staircase.
+//! Lattice edges span three horizontal blocks and rise by up to three.
 //! Branches grow from previously routed parts of the same net. Repeaters
 //! are selected after the tree is complete so all downstream taps count.
-use super::{offset, put, scale, Point};
+use super::{offset, put, Grid, Point};
 use crate::{
     pla::{repeater, DUST},
     Build, HdlError,
@@ -50,12 +50,15 @@ const MAX_NET_RIPS: u8 = 2;
 
 #[derive(Default)]
 pub(super) struct Space {
+    pub grid: Grid,
     /// Maps occupied lattice voxel to FIXED (gates/ports/escapes) or owning net_id.
     occupied: FastMap<Point, u32>,
     /// Maps blocked (voxel, dx, dz) direction to FIXED or owning net_id.
     dirs: FastMap<(Point, i32, i32), u32>,
     /// Maps stair/edge double-midpoint to owning net_id.
     midpoints: FastMap<Point, u32>,
+    /// Starting a descending wire requires a conductive block underneath it.
+    glass_supports: FastSet<Point>,
     escapes: FastMap<Point, Point>,
     port_mouths: FastMap<Point, Vec<u32>>,
     history: FastMap<Point, u16>,
@@ -152,7 +155,34 @@ fn heuristic(a: Point, b: Point) -> i32 {
     13 * steps + 2 * dy
 }
 
+fn is_torch(state: &str) -> bool {
+    matches!(
+        state.split('[').next(),
+        Some("minecraft:redstone_wall_torch" | "minecraft:redstone_torch")
+    )
+}
+
 impl Space {
+    pub fn new(grid: Grid) -> Self {
+        Self {
+            grid,
+            ..Self::default()
+        }
+    }
+
+    /// A ramp directly above another masks the wire's diagonal link.
+    /// Double-midpoint keys are two apart for successive levels.
+    fn blocked_ramp(&self, p: Point, q: Point) -> bool {
+        if self.grid == Grid::Standard || p.1 == q.1 {
+            return false;
+        }
+        let m = offset(p, q);
+        (q.1 < p.1 && self.glass_supports.contains(&p))
+            || [2, -2]
+                .into_iter()
+                .any(|d| self.midpoints.contains_key(&offset(m, (0, d, 0))))
+    }
+
     pub fn reserve(&mut self, lo: Point, hi: Point) {
         for x in lo.0..=hi.0 {
             for y in lo.1..=hi.1 {
@@ -387,6 +417,13 @@ impl Space {
             } else {
                 800
             }
+        } else if self.grid == Grid::Compact {
+            // Prefer retrying the next placement to a long detour.
+            if detailed {
+                12_000
+            } else {
+                4_800
+            }
         } else if !self.trunks.is_empty() {
             // Tight approaches often require detours. Give the cheaper
             // search (one state per point and stair count) more room to
@@ -417,8 +454,26 @@ impl Space {
             if seen.get(&key).is_some_and(|&old| old <= cost) {
                 continue;
             }
-            seen.insert(key, cost);
             let prev = paths[paths[index].1].0;
+            // Stacked ramps from the same candidate path are not yet in midpoints.
+            if self.grid != Grid::Standard && prev.1 != p.1 {
+                let m = offset(p, prev);
+                let mut at = paths[index].1;
+                let mut conflict = false;
+                while at != paths[at].1 {
+                    let (q, parent) = paths[at];
+                    let n = offset(q, paths[parent].0);
+                    if m.0 == n.0 && m.2 == n.2 && m.1.abs_diff(n.1) == 2 {
+                        conflict = true;
+                        break;
+                    }
+                    at = parent;
+                }
+                if conflict {
+                    continue;
+                }
+            }
+            seen.insert(key, cost);
             if p == goal {
                 let mut path = Vec::new();
                 let mut at = index;
@@ -479,6 +534,9 @@ impl Space {
                         }
                         _ => continue,
                     }
+                    if self.blocked_ramp(p, q) {
+                        continue;
+                    }
                     let turn = prev != p && (dx != p.0 - prev.0 || dz != p.2 - prev.2);
                     let mut extra = if conflict { CONFLICT_PENALTY } else { 0 };
                     if q != goal {
@@ -524,6 +582,7 @@ impl Space {
     fn commit_edge(&mut self, net_id: u32, p: Point, q: Point, goal: Point) -> bool {
         let (dx, dz) = (q.0 - p.0, q.2 - p.2);
         if (q != goal && self.occupied.contains_key(&q))
+            || self.blocked_ramp(p, q)
             || self.midpoints.contains_key(&offset(p, q))
             || self.dirs.contains_key(&(p, dx, dz))
             || self.dirs.contains_key(&(q, -dx, -dz))
@@ -657,6 +716,14 @@ impl Space {
                 return Err(HdlError::Layout(format!("no consumers for trunk {label}")));
             }
         }
+        if self.grid != Grid::Standard {
+            for (&p, block) in &build.cells {
+                let site = self.grid.lattice(p);
+                if self.grid.at(site) == p && is_torch(block) {
+                    self.glass_supports.insert(offset(site, (0, 1, 0)));
+                }
+            }
+        }
         self.register_port_keepouts(jobs);
         let max_reroutes: u32 = if self.escapes.is_empty() { 10 } else { 8 };
         let mut routed: Vec<Option<RoutedNet>> = (0..jobs.len()).map(|_| None).collect();
@@ -745,6 +812,7 @@ impl Space {
             let rn = rn.unwrap();
             let label = &jobs[idx].0;
             emit_net(
+                self.grid,
                 build,
                 label,
                 &rn,
@@ -757,6 +825,7 @@ impl Space {
 }
 
 fn emit_net(
+    grid: Grid,
     build: &mut Build,
     label: &str,
     rn: &RoutedNet,
@@ -779,7 +848,7 @@ fn emit_net(
     let mut available = FastMap::default();
     delays.insert(rn.source, 0);
     available.insert(rn.source, rn.strength as i32 - 1);
-    dust(build, scale(rn.source), label, None)?;
+    dust(build, grid.at(rn.source), label, None)?;
     for &(p, q) in &rn.all_edges {
         let mut remaining = available[&p];
         let step = (q.0 - p.0, q.1 - p.1, q.2 - p.2);
@@ -795,9 +864,16 @@ fn emit_net(
         let last = if turn && b != 0 { 4 } else { 3 };
         for i in first..=last {
             let pos = if i == 4 {
-                offset(scale(q), (b, 0, 0))
+                offset(grid.at(q), (b, 0, 0))
             } else {
-                offset(scale(p), (lateral + i * step.0, i * step.1, i * step.2))
+                // Keep the flat step at the low end in both directions:
+                // a support two blocks above the vertex can cap a rising step.
+                let dy = match (grid.rise(), step.1) {
+                    (2, 1) => i - 1,
+                    (2, -1) => -i.min(2),
+                    _ => i * step.1,
+                };
+                offset(grid.at(p), (lateral + i * step.0, dy, i * step.2))
             };
             let rep = if refresh && i == 2 {
                 remaining = 15;
@@ -825,7 +901,18 @@ fn emit_net(
 }
 
 fn dust(b: &mut Build, p: Point, net: &str, rep: Option<&str>) -> Result<(), HdlError> {
-    put(b, offset(p, (0, -1, 0)), "minecraft:light_gray_concrete")?;
+    // A torch strongly powers the block above it. Glass isolates the
+    // new track without changing the gate's own supports.
+    let support = if b
+        .cells
+        .get(&offset(p, (0, -2, 0)))
+        .is_some_and(|s| is_torch(s))
+    {
+        "minecraft:glass"
+    } else {
+        "minecraft:light_gray_concrete"
+    };
+    put(b, offset(p, (0, -1, 0)), support)?;
     if let Some(facing) = rep {
         put(b, p, &repeater(facing))
     } else {
@@ -843,6 +930,93 @@ mod tests {
             source: Some((source, 15)),
             sinks: sinks.to_vec(),
         }
+    }
+
+    #[test]
+    fn adjacent_ramps_cannot_mask_a_wire() {
+        let mut s = Space::new(Grid::Stacked);
+        assert!(s.commit_edge(0, (1, 0, 0), (2, 1, 0), (2, 1, 0)));
+        assert!(!s.commit_edge(1, (1, 1, 0), (2, 2, 0), (2, 2, 0)));
+        assert!(s.commit_edge(1, (1, 2, 0), (2, 3, 0), (2, 3, 0)));
+    }
+
+    #[cfg(feature = "mc-tick")]
+    #[test]
+    fn stacked_ramps_carry_independent_signals_in_both_directions() {
+        // Two parallel ramps with a four-block offset. Drive the two
+        // ends independently so a one-way link cannot pass by accident.
+        for down in [false, true] {
+            let mut b = Build::default();
+            let mut space = Space::new(Grid::Compact);
+            let mut jobs = Vec::new();
+            let mut levers = Vec::new();
+            let mut taps = Vec::new();
+            for y in [-2, 0] {
+                let (lo, hi) = ((1, y, 0), (2, y + 1, 0));
+                space.port(lo, (-1, 0, 0));
+                space.port(hi, (1, 0, 0));
+                let (src, dst, dx) = if down { (hi, lo, 1) } else { (lo, hi, -1) };
+                let lever = offset(space.grid.at(src), (dx, 0, 0));
+                put(
+                    &mut b,
+                    lever,
+                    "minecraft:lever[face=floor,facing=west,powered=false]",
+                )
+                .unwrap();
+                put(&mut b, offset(lever, (0, -1, 0)), "minecraft:stone").unwrap();
+                levers.push(lever);
+                taps.push(space.grid.at(dst));
+                jobs.push((format!("row{y}"), net(src, &[dst])));
+            }
+            space.route_all(&mut b, &jobs).unwrap();
+            let mut sim = crate::verify::simulate(&b, 100).unwrap();
+            let mut mask = 0;
+            for bit in [0, 1, 0, 1] {
+                let (x, y, z) = levers[bit];
+                sim.use_block(x, y, z);
+                assert!(sim.settle(100));
+                mask ^= 1 << bit;
+                for (k, &(x, y, z)) in taps.iter().enumerate() {
+                    assert_eq!(
+                        sim.power(x, y, z),
+                        if mask & (1 << k) != 0 { 12 } else { 0 }
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "mc-tick")]
+    #[test]
+    fn a_wire_above_a_torch_is_isolated_and_can_still_climb() {
+        let mut b = Build::default();
+        let mut s = Space::new(Grid::Stacked);
+        put(
+            &mut b,
+            (6, 0, 0),
+            "minecraft:redstone_wall_torch[facing=south,lit=true]",
+        )
+        .unwrap();
+        put(&mut b, (6, 0, -1), "minecraft:stone").unwrap();
+        let (lo, hi) = ((1, 0, 0), (2, 1, 0));
+        s.port(lo, (-1, 0, 0));
+        s.port(hi, (1, 0, 0));
+        s.route_all(&mut b, &[("signal".into(), net(lo, &[hi]))])
+            .unwrap();
+        assert_eq!(b.cells[&(6, 1, 0)], "minecraft:glass");
+        assert!(s.blocked_ramp(hi, (3, 0, 0)));
+        put(
+            &mut b,
+            (2, 0, 0),
+            "minecraft:lever[face=floor,facing=west,powered=false]",
+        )
+        .unwrap();
+        put(&mut b, (2, -1, 0), "minecraft:stone").unwrap();
+        let mut sim = crate::verify::simulate(&b, 100).unwrap();
+        assert_eq!(sim.power(6, 2, 0), 0);
+        sim.use_block(2, 0, 0);
+        assert!(sim.settle(100));
+        assert_eq!(sim.power(6, 2, 0), 12);
     }
 
     #[test]
@@ -1020,7 +1194,7 @@ mod tests {
                         .copied()
                         .chain([(5, 0, z as i32), (22, 0, z as i32)])
                     {
-                        let (x, y, w) = scale(tap);
+                        let (x, y, w) = Grid::Standard.at(tap);
                         let want = state[z] ^ (z == changed && tick >= 2 + 2 * depths[&tap]);
                         assert_eq!(sim.on(x, y, w), want, "tap {tap:?}, tick {tick}");
                     }

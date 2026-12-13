@@ -47,6 +47,7 @@ pub(super) fn register(vid: String, init: u8) -> Result<Cell, HdlError> {
 /// substitute additional repeaters for dust on the reserved straight run.
 /// One redstone tick is two game ticks. Refuse any residual clock skew.
 pub(super) fn balance(
+    grid: super::Grid,
     b: &mut Build,
     arrivals: &HashMap<Point, u32>,
     sinks: &[Point],
@@ -55,7 +56,7 @@ pub(super) fn balance(
     for p in sinks {
         let mut rt = max - arrivals[p] + 1;
         for dx in 1..=TRIM {
-            let pos = offset(super::scale(*p), (dx, 0, 0));
+            let pos = offset(grid.at(*p), (dx, 0, 0));
             let delay = rt.min(4);
             if delay == 0 {
                 break;
