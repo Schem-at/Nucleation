@@ -12,6 +12,65 @@ The [datapath example](crates/nucleation-hdl/examples/datapath/) is a separate C
 - [x] Verify arithmetic, register preservation and branches against an independent model at every physical clock boundary. Report the size and speed cost of structure against the same flat netlist.
 - [x] Inspect individual parts and the full loop in the real block viewer. Publish the measured results and remaining geometry work in the journal.
 
+### Register bank and ALU density
+
+- [x] Measure the two regions in the programmable multiplier at `45a27cd1`. Check the behavior of dual-read storage and carry-cancel ALUs in the [Logical Redstone Archive](https://github.com/mattbatwings/Logical-Redstone-Archive/tree/5114070d9463382dfa42349f63704caf83e13595) with the Rust tick simulator. Only the measurements and design principles carry over.
+- [ ] Infer enabled words and independent read ports from feedback and selector logic. Compare local gating onto shared lines with direct selection. Keep edge-triggered state, simultaneous reads, same-address read/write behavior and all observable probes.
+- [ ] Try a repeated arithmetic slice that shares parity between result and carry decisions. Check signal strengths, isolation and timing across slice boundaries. Compare fully wired boxes with the same interface, programs and clock tests.
+
+#### Measured space
+
+Dimensions are the smallest enclosing X × Y × Z box in blocks. Volume counts every position inside it. The core includes the physical cells, their supports, clock trim and contacts. The local wiring rows add each unique wire, repeater and support on data nets driven within the region, excluding the three inter-region buses. Clock distribution, external control nets, program inputs and the display are outside this accounting. The two regions can overlap in space, so their volumes do not add. The archive boxes include the entire standalone device with controls and indicators. This favors the generated core in comparisons.
+
+| Dual-read bank | Writable bits | Dimensions | Volume | Blocks counted | Volume per writable bit |
+| --- | ---: | --- | ---: | ---: | ---: |
+| Nucleation 4 × 8 core | 32 | 55 × 30 × 43 | 70,950 | 5,344 | 2,217.2 |
+| With local data wiring | 32 | 55 × 38 × 52 | 108,680 | 11,036 | 3,396.3 |
+| [mattbatwings REGISTERFILE001](https://github.com/mattbatwings/Logical-Redstone-Archive/tree/5114070d9463382dfa42349f63704caf83e13595/Archive/REGISTERFILE_register-files/REGISTERFILE001_16x_8_bit_Register_File_Dual-read) | 120 | 19 × 32 × 37 | 22,496 | 9,388 | 187.5 |
+
+| ALU | Width | Dimensions | Volume | Blocks counted |
+| --- | ---: | --- | ---: | ---: |
+| Nucleation core | 8 | 55 × 30 × 19 | 31,350 | 1,926 |
+| With local data wiring | 8 | 55 × 32 × 25 | 44,000 | 3,664 |
+| [mattbatwings ALU001](https://github.com/mattbatwings/Logical-Redstone-Archive/tree/5114070d9463382dfa42349f63704caf83e13595/Archive/ALU_alus/ALU001_8_bit_ALU_CCA-based) | 8 | 33 × 21 × 22 | 15,246 | 2,252 |
+| [Flyingdean ALU003](https://github.com/mattbatwings/Logical-Redstone-Archive/tree/5114070d9463382dfa42349f63704caf83e13595/Archive/ALU_alus/ALU003_small_4rt_alu) | 8 | 12 × 19 × 11 | 2,508 | 1,059 |
+| Nucleation core | 16 | 55 × 62 × 19 | 64,790 | 4,032 |
+| With local data wiring | 16 | 55 × 64 × 25 | 88,000 | 7,700 |
+| [creeperdoesredstone ALU002](https://github.com/mattbatwings/Logical-Redstone-Archive/tree/5114070d9463382dfa42349f63704caf83e13595/Archive/ALU_alus/ALU002_16-Bit_Arithmetic_Logic_Unit) | 16 | 34 × 40 × 13 | 17,680 | 4,314 |
+
+To reproduce the core measurement, build the product example with `--switches` and use `PlanReport::sites` groups 0 and 1. Take the union of the site boxes before counting positions. To count material, tag blocks by emitting cell and routed signal, include contacts at the timing arcs, probes and register inputs with the support below each, then deduplicate by position. Shared carry taps need that last step. The instrumented 8-bit builds matched the saved fixed and programmable layouts at every occupied coordinate and block type. The fixed version uses the same core counts in smaller boxes of 55 × 30 × 34 and 55 × 30 × 16. Placement alone makes a measurable difference.
+
+#### Why the register bank spreads out
+
+Our two side-locked repeaters per bit form a master and slave in series. The 32 flip-flops use 1,984 blocks. A further 1,344 blocks select between writeback and feedback. Two read trees use 2,016 blocks, three selectors per output bit per port. Together the 80 selectors consume 63% of the core. Of the 5,692 local wiring blocks, 3,432 carry Q, 1,460 feed D and 800 connect the read stages. Shortening the connections to storage has the greatest potential.
+
+[LiBRoK’s REGISTER004](https://github.com/mattbatwings/Logical-Redstone-Archive/tree/5114070d9463382dfa42349f63704caf83e13595/Archive/REGISTER_registers/REGISTER004_8-bit_register_with_dual_read) writes two copies of each bit together. Each read enable gates one copy through subtract comparators. Walking a single one across the byte after clearing the input passed both individual ports and simultaneous reads. The addressed file also has paired storage. Its 16 addresses include a fixed zero. For all 120 writable bits the two held repeaters rose on the same game tick. We wrote distinct values to all fifteen words, attempted to overwrite zero, cleared the input and changed both read addresses together. All 256 ordered address pairs produced the expected outputs and left the stored state unchanged. These observations establish parallel storage and independent reads. A CPU replacement also has to preserve the old value through the sampling edge.
+
+For comparison, [REGISTERFILE002](https://github.com/mattbatwings/Logical-Redstone-Archive/tree/5114070d9463382dfa42349f63704caf83e13595/Archive/REGISTERFILE_register-files/REGISTERFILE002_8x_8-bit_Register_File) has one read port, 64 stored bits and 64 held repeaters in 20 × 29 × 10 positions, or 90.6 positions per bit. In both banks, storage repeaters sit two blocks apart vertically and the nearest word centers are two blocks apart horizontally within each sub-bank. [REGISTER002](https://github.com/mattbatwings/Logical-Redstone-Archive/tree/5114070d9463382dfa42349f63704caf83e13595/Archive/REGISTER_registers/REGISTER002_Tristate_Register) demonstrates a trade-off with level-sensitive writes. Its output went low during a write even with all inputs high. We must check overlapping reads and writes before substituting a smaller storage cell.
+
+Per writable bit the core uses 2.13× as many blocks and occupies 11.83× as much space as REGISTERFILE001. Shrinking the bit pitch from four to two with the same horizontal footprint would give 55 × 16 × 43, still 6.31× the volume per bit. Even the union of the 112 existing cell boxes covers 12,320 positions, or 385 per bit, 2.05× the complete file's figure. These are space budgets. Wires already run between the cells, and tighter arrangements need new routing.
+
+A candidate transformation decodes each read address once and enables one word onto each bus. The write enable selects which word captures a new value. Against the generated BLIF, a one-bit model matched both reads and all four next-state bits for all 2,560 combinations of stored values, two addresses, write destination including hold, and input bit. This checks Boolean behavior only.
+
+#### Why the ALUs differ
+
+Our 58 cells include the operand gates for move and literal loads, sum parity, subtraction sense, generate, propagate, carry taps and result gates. The carry towers already share wiring in groups of three. The other functions still connect across separate sites. The union of these boxes covers 4,312 positions, 1.72× the entire compact ALU. Our core spreads 326 fewer blocks across 2.06× the volume of ALU001. The gap to ALU003 is 12.50×. The operation sets and control interfaces differ.
+
+ALU001 accepts 11 operation choices. ALU003 exposes six controls directly and uses calibrated container signals. Emptying the references to one group of subtract comparators in memory broke 254 of 256 subtraction cases while addition, XOR and AND still passed. It uses 100 comparators and 276 dust, compared with 97 and 754 in ALU001. Every comparator in the two designs has a same-facing neighbor two blocks above or below. The compact unit spends much less wiring on a similar number of comparators.
+
+Both ALUs passed all 65,536 addition pairs in the Rust simulator, including carry on ALU003. Separate checks passed 6,446 cases across the 11 ALU001 choices and 19,924 across 32 unshifted masks and two unary shifts on ALU003. With addition selected, toggling one input from zero to one against `2^k − 1` raised bit k after 18 and 8 game ticks respectively for every k from 0 to 7, in either operand order. Changing the controls took up to 28 and 14 game ticks for the byte to rise. These are observed output transitions. Safe clock periods and Java behavior remain unverified.
+
+For our ALU, let P be the XOR of the operands after move and literal selection. For ADD, equal operands decide the next carry. For SUB, unequal operands decide the next borrow. In both cases the deciding value is B. This gives a way to use one parity signal twice.
+
+```text
+C[0] = 0
+decide[i] = arithmetic AND (P[i] == subtract)
+C[i+1] = if decide[i] then B[i] else C[i]
+result[i] = P[i] XOR C[i]
+```
+
+The identity matched the 8-bit switch BLIF for all 4,194,304 combinations of eight opcodes, eight low instruction fields and two independent input bytes. That includes the writeback value on instructions with writes disabled. A physical implementation must measure the cost of distributing the mode signals and sharing parity.
+
 ### Register reads and instruction fetch
 
 - [x] Shorten register selector control paths and programmable fetch. Recover the volume spent on the earlier clock reduction. Keep four registers, two read buses, one feedback bus and 64 independent switches.
