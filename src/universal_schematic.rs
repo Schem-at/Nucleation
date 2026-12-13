@@ -90,6 +90,40 @@ impl UniversalSchematic {
         }
     }
 
+    /// Materialize a placed HDL circuit with its typed port contract.
+    ///
+    /// Cells, lever positions and probes retain their compiler coordinates,
+    /// including negative positions. This copies the current build as authored.
+    /// To save settled wire and device states, simulate the build and call
+    /// `hdl::verify::bake` on it before conversion (requires `mc-tick`).
+    ///
+    /// ```
+    /// use nucleation::{hdl, UniversalSchematic};
+    /// let text = ".inputs x\n.outputs y\n.names x y\n0 1\n";
+    /// let pins = hdl::PortLayout::from([("x".into(),(0,0)), ("y".into(),(1,0))]);
+    /// let design = hdl::compile_blif_with_layout(text, "inverter", &pins)?;
+    /// let schematic = UniversalSchematic::from_hdl(&design)?;
+    /// assert!(schematic.embedded_cell_contract()?.is_some());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[cfg(feature = "hdl")]
+    pub fn from_hdl(circuit: &crate::hdl::Compiled) -> Result<Self, String> {
+        let mut schematic = Self::new(circuit.name.clone());
+        // Validate the common typed contract while retaining compiler-specific
+        // fields such as the sequential clock and baked register state.
+        let json = circuit.cell_contract_json();
+        crate::io_contract::CellContract::from_json(&json)?;
+        schematic.metadata.cell_contract = Some(json);
+        let (min, max) = circuit.build.bounds();
+        schematic.ensure_bounds(min, max);
+        for (&(x, y, z), state) in &circuit.build.cells {
+            if !schematic.set_block_from_string(x, y, z, state)? {
+                return Err(format!("could not place HDL cell at ({x}, {y}, {z})"));
+            }
+        }
+        Ok(schematic)
+    }
+
     /// World coordinates of the cell that becomes local (0, 0, 0) when
     /// loaded by `nucleation::tick::from_schematic`. This accounts for both
     /// absolute Anvil coordinates and formats that rebase the schematic.
