@@ -45,6 +45,49 @@ shapes such as moving pistons still need world context during simulation.
 Missing properties and unknown property values use the block's Java defaults.
 Unregistered block IDs return `None`. Short IDs use the Minecraft namespace.
 
+## Placement materials
+
+`blockpedia::materials(&build)` returns one `MaterialCount` per item. The
+rows follow descending `count` and then ascending namespaced `item` ID.
+`stacks` includes the last partial stack. `stack_size` is the registry
+maximum. `facts` is the representative block, so dust uses the wire's color
+and string uses tripwire's. `materials_json(&build)` returns the same rows
+with block facts embedded.
+
+```rust
+use nucleation::{blockpedia, BlockState, UniversalSchematic};
+
+let mut build = UniversalSchematic::new("floor".into());
+let slab = BlockState::new("minecraft:oak_slab").with_property("type", "double");
+build.set_block(0, 0, 0, &slab);
+let rows = blockpedia::materials(&build);
+assert_eq!(rows[0].item, "minecraft:oak_slab");
+assert_eq!((rows[0].count, rows[0].stacks, rows[0].stack_size), (2, 1, 64));
+```
+
+For a single state use `blockpedia::placement_items(&state)`. This returns
+all ingredients, including both the plant and its pot or the cake and its
+candle. `BlockFacts.items` holds the underlying rules. `item`, `item_count`
+and `stack_size` describe the primary ingredient. `ItemCount` is fixed,
+depends on a property, or counts attached faces. For other inventory items,
+`blockpedia::get_item(id)` returns the ID, stack size and optional block ID.
+
+- Double slabs cost two. Candles, pickles, eggs, snow layers, petals and
+  litter use their quantity property.
+- The lower half of a door or tall plant and the head of a bed carry the
+  whole item cost. An isolated secondary part contributes zero. Missing
+  properties use Java defaults, including `part=foot` for a bed.
+- A source fluid counts one filled bucket. Flowing fluid, generated piston
+  parts, fire, portals and air cost nothing. Unregistered blocks are skipped.
+  `placement_rules(id)` distinguishes unknown IDs from empty recipes.
+- Overlapping regions follow `UniversalSchematic::get_block`. A higher
+  layer's internal air masks lower layers. Allocation padding does not.
+
+The counts describe direct block placement. They include registered
+creative items and exclude inventory contents, entities, tool uses, growth,
+waterlogging and later changes such as filling a cauldron. They do not
+estimate crafting ingredients or the minimum number of reusable buckets.
+
 ## Refreshing for a new Minecraft version
 
 Normal builds compile the compressed snapshots in `data/blockpedia/` into
@@ -53,7 +96,7 @@ static lookup tables offline. Only refreshing the data needs a JDK on
 For Java Edition 26.3 use JDK 25 or newer.
 
 ```bash
-# 1. Generate the vanilla state report, semantics and physics profiles.
+# 1. Generate the state report, physics profiles, item registry and placement rules.
 cargo run --release --bin refresh-block-data --features mc-data-refresh
 
 # 2. Texture colors: downloads the client jar, extracts block textures,
@@ -69,6 +112,12 @@ the target server classes, without starting a client or loading a world.
 `block_physics.json.gz` stores the defaults and only the state axes that
 change an answer. The refresh fails if a Java method is unavailable or the
 state counts disagree. A new Java API may require adapting the probe.
+
+`BlockMaterials.java` reads the initialized item components, the block-item
+registry, block loot conditions and Java state properties. It checks derived
+placements against pick-block results and loot so ore drops and crop yields
+do not become placement costs. The refresh checks the maximum stack size
+of each item against the item report and writes `placement.json.gz`.
 
 `block_semantics.json.gz` stores model geometry, resolved server tags, block
 entity presence and variant links. When the report omits block definitions,
