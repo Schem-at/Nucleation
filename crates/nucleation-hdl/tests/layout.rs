@@ -26,6 +26,7 @@ fn adder() -> PortLayout {
 fn infer_from_lookahead_and_pin_positions() {
     let c = compile_blif_with_layout(ADD, "arbitrary", &adder()).unwrap();
     assert_eq!(c.stats.prims, 30);
+    assert!(c.stats.blocks < 5500, "{:?}", c.stats);
     assert_eq!(c.levers.len(), 17);
     assert_eq!(c.outputs.len(), 9);
     for i in 0..8 {

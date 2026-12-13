@@ -103,7 +103,12 @@ and stair moves on a three-block lattice, protects the access faces of the
 gates, and budgets repeater positions across all branches. A difficult net
 can trigger another placement with more clearance. Search is bounded, so
 a layout error can also mean the search ran out of room or iterations.
-The current PLA fallback fits four product terms per LUT. Use the small
+The planner maps three-input lookup tables to compact two-input gates
+when they factor into a pair of gates or implement a majority of three
+literals. Each replacement keeps its original inputs and output. The
+panel report counts live BLIF operations and logical depth before
+expanding each LUT into physical components. The PLA fallback fits four
+product terms per LUT. Use the small
 LUT mapping above for larger Boolean functions.
 
 Synthesis can change topology before placement. To exercise the structural

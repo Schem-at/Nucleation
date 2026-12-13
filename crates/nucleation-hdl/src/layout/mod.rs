@@ -1,4 +1,5 @@
 //! Place the reachable BLIF graph behind fixed pins, then route it in 3D.
+mod factor;
 mod orient;
 mod place;
 mod placement;
@@ -112,7 +113,7 @@ pub fn compile_blif_with_layout(
     let graph = place::netlist(&comp, &nodes, &consts, &pins)?;
     let placed = graph.build(&comp, &pins)?;
     let stats = Stats {
-        prims: graph.cells.len(),
+        prims: graph.prims,
         levels: graph.depth,
         peephole_removed: graph.aliases,
         const_nets,

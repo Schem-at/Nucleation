@@ -1,6 +1,7 @@
 //! Turn each live BLIF driver into an independently placeable gate.
 //! A wire alias changes the name of a connection, never its position.
 use super::{
+    factor::{factor, Op},
     offset, placement, put,
     route::{Net, Space},
     scale, Point,
@@ -32,7 +33,8 @@ enum Driver {
 }
 
 pub(super) struct Graph {
-    pub cells: Vec<Cell>,
+    cells: Vec<Cell>,
+    pub prims: usize,
     pub depth: i32,
     pub aliases: usize,
     edges: Vec<(usize, usize)>,
@@ -303,6 +305,7 @@ pub(super) fn netlist(
     }
     let mut graph = Graph {
         cells: vec![],
+        prims: 0,
         edges: vec![],
         outputs: vec![],
         depth: 0,
@@ -321,19 +324,31 @@ pub(super) fn netlist(
             graph.aliases += 1;
             continue;
         }
-        let id = pins.len() + graph.cells.len();
-        let mut depth = 0;
-        let mut ins = Vec::new();
-        for a in args {
-            let (j, s, l) = &drivers[a];
-            graph.edges.push((*j, id));
-            depth = depth.max(*l + 1);
-            ins.push(s.clone());
-        }
+        graph.prims += 1;
+        let depth = args.iter().map(|a| drivers[a].2 + 1).max().unwrap_or(0);
         let vid = comp.vid(n, 1);
-        drivers.insert(n, (id, vid.clone(), depth));
+        let mut sources: Vec<_> = args
+            .iter()
+            .map(|a| (drivers[a].0, drivers[a].1.clone()))
+            .collect();
+        // Internal operations stay local to this LUT. Keep the final
+        // driver name so outputs and downstream probes retain their IDs.
+        let id = if let Some(ops) = factor(tt) {
+            for (i, &Op(a, b, t)) in ops.iter().enumerate() {
+                let name = if i + 1 == ops.len() {
+                    vid.clone()
+                } else {
+                    format!("{vid}:t{i}")
+                };
+                let id = graph.push(pins.len(), name.clone(), [&sources[a], &sources[b]], &t)?;
+                sources.push((id, name));
+            }
+            sources.last().unwrap().0
+        } else {
+            graph.push(pins.len(), vid.clone(), &sources, tt)?
+        };
+        drivers.insert(n, (id, vid, depth));
         graph.depth = graph.depth.max(depth);
-        graph.cells.push(cell(vid, ins, tt)?);
     }
     for (j, n) in comp.pos.iter().enumerate() {
         if let Some(c) = consts.get(n) {
@@ -348,6 +363,22 @@ pub(super) fn netlist(
 }
 
 impl Graph {
+    fn push<'a>(
+        &mut self,
+        pins: usize,
+        vid: String,
+        sources: impl IntoIterator<Item = &'a (usize, String)>,
+        tt: &[bool],
+    ) -> Result<usize, HdlError> {
+        let id = pins + self.cells.len();
+        let mut ins = Vec::new();
+        for (src, name) in sources {
+            self.edges.push((*src, id));
+            ins.push(name.clone());
+        }
+        self.cells.push(cell(vid, ins, tt)?);
+        Ok(id)
+    }
     pub fn build(&self, comp: &Compiler, pins: &[Point]) -> Result<Placement, HdlError> {
         let mut last = None;
         // Try tight packing first. At wider separations reserve an
