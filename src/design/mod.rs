@@ -5085,15 +5085,9 @@ impl Design {
             skip_decay: true,
         };
         let all = crate::routing::drc_schematic(&flat, &opts);
-        // Split the DRC report at the cell boundary. A placed cell is a
-        // VERIFIED BLACK BOX behind its keepout: hand-built community redstone
-        // legitimately breaks the route-oriented conventions these rules
-        // encode (one 8-bit community adder reports 253 "floating" cells for
-        // dust our support predicate does not recognise), and blaming the
-        // design for a library cell's interior means `check()` is never clean
-        // and the whole report becomes noise. Interior findings are reported
-        // under `cells` for information; only what the DESIGN itself owns —
-        // the loose layer and the routed bus fragments — gates `clean`.
+        // A library cell owns the devices behind its keepout. Report their
+        // internal DRC findings under `cells`. Only findings involving loose
+        // blocks or routed bus fragments gate the design.
         let (violations, cell_violations): (Vec<_>, Vec<_>) = all
             .into_iter()
             .partition(|v| !self.is_inside_an_instance(v));

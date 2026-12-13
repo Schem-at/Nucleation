@@ -31,12 +31,9 @@
 //!    sidesteps in `design.rs::cell_bounds` by computing the true extent
 //!    itself. Anything sizing, rotating or transforming content wants tight
 //!    bounds; only storage/allocation questions want the envelope.
-//! 2. `check()` blamed the design for a LIBRARY CELL's interior. Hand-built
-//!    community redstone breaks the route-oriented DRC conventions by design
-//!    (one 8-bit community adder reports hundreds of "floating" cells), so
-//!    `clean` could never be true once a real cell was placed. Cells are
-//!    verified black boxes behind their keepouts; their interiors are now
-//!    reported under `cells`, informationally.
+//! 2. `check()` blamed the design for a library cell's interior. Findings
+//!    inside placed cells belong in the informational `cells` array. Loose
+//!    blocks and routed buses still gate the design's `clean` flag.
 
 #![cfg(feature = "routing")]
 
@@ -289,12 +286,9 @@ fn a_library_cells_interior_does_not_make_the_design_dirty() {
     assert!(check.json.contains("floating"), "{}", check.json);
 }
 
-/// The real thing: community cells from the enhanced corpus, placed, no buses.
-/// Before the cell-boundary split this reported hundreds of DRC violations plus
-/// an LVS "accidental latch" for every register (a latch IS a repeater ring), so
-/// `check()` could never come back green once a real cell was on the canvas.
-#[test]
-fn real_community_cells_placed_with_no_buses_check_clean() {
+// Both fixtures are tracked. A read, contract or placement failure must not
+// let an empty design (or the register alone) satisfy the clean check.
+fn check_community_cells(remove_targets: bool) -> serde_json::Value {
     let dir =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("computational_schematics/enhanced");
     let files = [
@@ -302,39 +296,65 @@ fn real_community_cells_placed_with_no_buses_check_clean() {
         "REGISTER001_8bit_register_enhanced.schem",
     ];
     let mut d = Design::new("community");
-    let mut placed = 0;
-    let mut x = 0i32;
-    for (i, f) in files.iter().enumerate() {
-        let Ok(bytes) = std::fs::read(dir.join(f)) else {
-            continue;
-        };
-        let Ok(sch) = nucleation::formats::schematic::from_schematic(&bytes) else {
-            continue;
-        };
+    for (i, file) in files.iter().enumerate() {
+        let bytes = std::fs::read(dir.join(file)).expect(file);
+        let mut sch = nucleation::formats::schematic::from_schematic(&bytes).expect(file);
+        if remove_targets && i == 0 {
+            let targets: Vec<_> = sch
+                .iter_blocks()
+                .filter(|(_, b)| b.get_name() == "minecraft:target")
+                .map(|(p, _)| p)
+                .collect();
+            assert_eq!(targets.len(), 18);
+            for p in targets {
+                sch.set_block_from_string(p.x, p.y, p.z, "minecraft:air")
+                    .unwrap();
+            }
+        }
         let name = format!("c{i}");
-        if d.add_cell(&name, sch).is_err() {
-            continue;
-        }
-        if d.place(format!("u{i}"), &name, (x, 0, 0), 0).is_ok() {
-            placed += 1;
-        }
-        x += 80;
+        d.add_cell(&name, sch).expect(file);
+        d.place(format!("u{i}"), &name, (80 * i as i32, 0, 0), 0)
+            .expect(file);
     }
-    if placed == 0 {
-        eprintln!("enhanced corpus unavailable; skipping");
-        return;
-    }
+
     let check = d.check().unwrap();
     assert!(
         check.clean,
-        "{placed} community cell(s) with no buses must check clean: {}",
+        "cell interiors must not gate the design: {}",
         check.json
     );
-    // The interior findings are still surfaced, just not as design errors.
-    assert!(
-        check.json.contains("\"cells\":[{"),
-        "interior findings must still be reported"
-    );
+    let report: serde_json::Value = serde_json::from_str(&check.json).unwrap();
+    assert_eq!(report["drc"], serde_json::json!([]));
+    assert_eq!(report["lvs"]["clean"], true, "{report}");
+    report
+}
+
+#[test]
+fn real_community_cells_placed_with_no_buses_check_clean() {
+    // The adder's targets have sturdy top and east faces. The old material
+    // classifier missed both and reported 26 spurious support failures.
+    let report = check_community_cells(false);
+    assert_eq!(report["cells"], serde_json::json!([]));
+}
+
+#[test]
+fn removing_adder_targets_reports_only_the_unsupported_cell_components() {
+    // Eight targets each hold a repeater and a wall torch. The other ten
+    // hold eight wall torches and two standing torches.
+    let report = check_community_cells(true);
+    let findings = report["cells"].as_array().unwrap();
+    let mut repeaters = 0;
+    let mut standing = 0;
+    let mut wall = 0;
+    for v in findings {
+        match (v["kind"].as_str(), v["block"].as_str()) {
+            (Some("floating"), Some("minecraft:repeater")) => repeaters += 1,
+            (Some("floating"), Some("minecraft:redstone_torch")) => standing += 1,
+            (Some("unattached_wall_torch"), _) => wall += 1,
+            _ => panic!("unexpected adder finding: {v}"),
+        }
+    }
+    assert_eq!((repeaters, standing, wall), (8, 2, 16), "{report}");
 }
 
 #[test]
