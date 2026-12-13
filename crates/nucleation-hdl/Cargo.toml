@@ -31,3 +31,7 @@ required-features = ["mc-tick"]
 [[example]]
 name = "lever_probe"
 required-features = ["mc-tick"]
+
+[[bench]]
+name = "planner"
+harness = false
