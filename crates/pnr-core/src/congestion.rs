@@ -10,7 +10,7 @@
 use crate::astar::{route, PathStep, RouteRequest};
 use crate::fabric::{Fabric, RouteCtx};
 use crate::grid::Pos;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// One net to route.
 #[derive(Clone, Debug)]
@@ -53,6 +53,53 @@ pub struct RouteAllError {
     pub contested: Vec<Pos>,
 }
 
+// Maintain present costs as paths change, instead of recounting every
+// other net before each search. A path may visit one position with different
+// routing memories. Each visit contributes to cost, while only distinct nets
+// count as a conflict at the end of a round.
+#[derive(Default)]
+struct Usage {
+    footprints: BTreeMap<usize, Vec<Pos>>,
+    present: HashMap<Pos, u32>,
+}
+
+impl Usage {
+    fn rip(&mut self, net: usize) {
+        if let Some(cells) = self.footprints.remove(&net) {
+            for p in cells {
+                let count = self.present.get_mut(&p).expect("routed cell is counted");
+                *count -= 1;
+                if *count == 0 {
+                    self.present.remove(&p);
+                }
+            }
+        }
+    }
+
+    fn add(&mut self, net: usize, cells: Vec<Pos>) {
+        debug_assert!(!self.footprints.contains_key(&net));
+        for &p in &cells {
+            *self.present.entry(p).or_default() += 1;
+        }
+        self.footprints.insert(net, cells);
+    }
+
+    fn shared(&self) -> BTreeSet<Pos> {
+        // Resolve ownership only where multiple visits could be a short.
+        // Repeated visits by a single net are legal.
+        let mut first = HashMap::new();
+        let mut shared = BTreeSet::new();
+        for (&net, cells) in &self.footprints {
+            for &p in cells {
+                if self.present[&p] > 1 && *first.entry(p).or_insert(net) != net {
+                    shared.insert(p);
+                }
+            }
+        }
+        shared
+    }
+}
+
 /// Route all nets with negotiated congestion.
 ///
 /// `extra_conflicts` lets the caller declare additional conflicts between
@@ -68,31 +115,24 @@ pub fn route_all<F: Fabric>(
 ) -> Result<BTreeMap<usize, Vec<PathStep<F::Tag>>>, RouteAllError> {
     let mut history: BTreeMap<Pos, u32> = BTreeMap::new();
     let mut paths: BTreeMap<usize, Vec<PathStep<F::Tag>>> = BTreeMap::new();
-    let mut footprints: BTreeMap<usize, Vec<Pos>> = BTreeMap::new();
+    let mut usage = Usage::default();
 
     for _round in 0..opts.max_rounds {
         let mut unrouted = Vec::new();
         for nr in nets {
             // Rip up this net's previous path before rerouting it.
-            footprints.remove(&nr.net);
+            usage.rip(nr.net);
             paths.remove(&nr.net);
 
-            // Present usage by every OTHER net's tentative path.
-            let mut present: BTreeMap<Pos, u32> = BTreeMap::new();
-            for cells in footprints.values() {
-                for p in cells {
-                    *present.entry(*p).or_insert(0) += 1;
-                }
-            }
             let extra = |p: Pos| -> u32 {
                 history.get(&p).copied().unwrap_or(0)
-                    + present.get(&p).copied().unwrap_or(0) * opts.present_penalty
+                    + usage.present.get(&p).copied().unwrap_or(0) * opts.present_penalty
             };
             let ctx = RouteCtx { net: nr.net };
             match route(fabric, &nr.req, &ctx, &extra) {
                 Some(path) => {
                     let cells: Vec<Pos> = path.iter().map(|s| s.pos).collect();
-                    footprints.insert(nr.net, cells);
+                    usage.add(nr.net, cells);
                     paths.insert(nr.net, path);
                 }
                 None => unrouted.push(nr.net),
@@ -100,20 +140,8 @@ pub fn route_all<F: Fabric>(
         }
 
         // Conflicts: cells shared by 2+ nets, plus caller-declared ones.
-        let mut users: BTreeMap<Pos, BTreeSet<usize>> = BTreeMap::new();
-        for (net, cells) in &footprints {
-            for p in cells {
-                users.entry(*p).or_default().insert(*net);
-            }
-        }
-        let mut contested: BTreeSet<Pos> = users
-            .iter()
-            .filter(|(_, u)| u.len() > 1)
-            .map(|(p, _)| *p)
-            .collect();
-        for p in extra_conflicts(&footprints) {
-            contested.insert(p);
-        }
+        let mut contested = usage.shared();
+        contested.extend(extra_conflicts(&usage.footprints));
 
         if contested.is_empty() && unrouted.is_empty() {
             return Ok(paths);
@@ -131,17 +159,7 @@ pub fn route_all<F: Fabric>(
     }
 
     // Round budget exhausted: report the residual state.
-    let mut users: BTreeMap<Pos, BTreeSet<usize>> = BTreeMap::new();
-    for (net, cells) in &footprints {
-        for p in cells {
-            users.entry(*p).or_default().insert(*net);
-        }
-    }
-    let contested: Vec<Pos> = users
-        .iter()
-        .filter(|(_, u)| u.len() > 1)
-        .map(|(p, _)| *p)
-        .collect();
+    let contested = usage.shared().into_iter().collect();
     let routed: BTreeSet<usize> = paths.keys().copied().collect();
     let unrouted: Vec<usize> = nets
         .iter()
@@ -191,6 +209,45 @@ mod tests {
         }
         fn budget(&self) -> Budget {
             Budget::default()
+        }
+    }
+
+    #[test]
+    fn incremental_usage_matches_recount_after_every_rip_and_replacement() {
+        let mut usage = Usage::default();
+        let mut expected = BTreeMap::new();
+        let a = Pos::new(1, 0, 0);
+        let b = Pos::new(2, 0, 0);
+        let c = Pos::new(3, 0, 0);
+        for (net, path) in [
+            (7, Some(vec![a, b, a])),
+            (9, Some(vec![a, c])),
+            (7, Some(vec![c, b])),
+            (9, None), // reroute failed, old path must stay ripped
+            (9, Some(vec![a])),
+            (7, None),
+            (9, None),
+        ] {
+            usage.rip(net);
+            expected.remove(&net);
+            if let Some(cells) = path {
+                usage.add(net, cells.clone());
+                expected.insert(net, cells);
+            }
+            let mut recount = HashMap::new();
+            let mut owners = BTreeMap::new();
+            for (&id, cells) in &expected {
+                for &p in cells {
+                    *recount.entry(p).or_insert(0u32) += 1;
+                    owners.entry(p).or_insert_with(BTreeSet::new).insert(id);
+                }
+            }
+            let shared = owners
+                .into_iter()
+                .filter_map(|(p, nets)| (nets.len() > 1).then_some(p));
+            assert_eq!(usage.shared(), shared.collect());
+            assert_eq!(usage.present, recount);
+            assert_eq!(usage.footprints, expected);
         }
     }
 
