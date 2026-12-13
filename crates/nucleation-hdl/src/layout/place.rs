@@ -270,7 +270,9 @@ fn selector(vid: String, ins: Vec<String>) -> Result<Cell, HdlError> {
             z,
             "minecraft:comparator[facing=west,mode=subtract,powered=false]",
         )?;
-        row(&mut b, 1, z, &repeater("west"))?;
+        // A comparator strongly powers this block, isolating the
+        // common output strip without an extra repeater stage.
+        put(&mut b, (1, 1, z), "minecraft:red_concrete")?;
     }
     row(&mut b, -2, 3, DUST)?;
     row(&mut b, -1, 3, &repeater("west"))?;
@@ -282,19 +284,19 @@ fn selector(vid: String, ins: Vec<String>) -> Result<Cell, HdlError> {
         (0, 1, 4),
         "minecraft:redstone_wall_torch[facing=south,lit=true]",
     )?;
-    row(&mut b, 0, 5, &repeater("north"))?;
+    // The inverse control torch already supplies full side power.
+    row(&mut b, 0, 5, DUST)?;
     for z in 0..=6 {
         row(&mut b, 2, z, DUST)?;
     }
-    // Longest control path traverses the input diode, torch, side
-    // diode, comparator and output diode. Four attenuation steps
-    // separate either restored data branch from the output contact.
+    // The two control paths now match at six game ticks. Data
+    // takes four. Four dust steps remain to the output contact.
     Ok(Cell {
         vid,
         ins,
         b,
         pitch: 1,
-        gate_gt: 10,
+        gate_gt: 6,
         strength: 11,
         output: (1, 0, 1),
         span: (2, 0, 2),
@@ -908,6 +910,68 @@ mod tests {
     use super::*;
     use crate::verify::simulate;
 
+    fn check_stack(
+        cell: &Cell,
+        pitch: i32,
+        expected: impl Fn(usize) -> bool,
+        delay: impl Fn(i32) -> u32,
+    ) {
+        let out_z = 3 * cell.output.2;
+        for level in [2, 15] {
+            // The weakest legal sink has power 2. Each extra dust costs one.
+            let left = -3 - (15 - level);
+            let mut build = Build::default();
+            for y in [0, pitch, pitch * 2] {
+                for (&p, state) in &cell.b.cells {
+                    put(&mut build, offset(p, (0, y, 0)), state).unwrap();
+                }
+                for z in [0, 3, 6] {
+                    put(&mut build, (left - 2, y + 1, z), LEVER).unwrap();
+                    put(
+                        &mut build,
+                        (left - 1, y + 1, z),
+                        "minecraft:orange_concrete",
+                    )
+                    .unwrap();
+                    for x in left..=-3 {
+                        put(&mut build, (x, y, z), "minecraft:orange_concrete").unwrap();
+                        put(&mut build, (x, y + 1, z), DUST).unwrap();
+                    }
+                }
+                put(&mut build, (3, y, out_z), "minecraft:lime_concrete").unwrap();
+                put(&mut build, (3, y + 1, out_z), DUST).unwrap();
+            }
+            for orientation in 0..8 {
+                let frame = cell.frame((0, 0, 0), orientation);
+                let mut rotated = Build::default();
+                for (&p, state) in &build.cells {
+                    put(&mut rotated, frame.along(p), &frame.state(state)).unwrap();
+                }
+                let mut sim = simulate(&rotated, 1000).unwrap();
+                sim.sim.discard_recording();
+                let mut last = 0usize;
+                for i in 1usize..=512 {
+                    let n = i % 512;
+                    let bits = n ^ (n >> 1);
+                    let bit = (last ^ bits).trailing_zeros() as i32;
+                    let (x, y, z) = frame.along((left - 2, pitch * (bit / 3) + 1, 3 * (bit % 3)));
+                    sim.use_block(x, y, z);
+                    for tick in 1..=8 {
+                        sim.run_gt(1);
+                        let sample = if tick < delay(bit % 3) { last } else { bits };
+                        for row in 0..3 {
+                            let (x, y, z) = frame.along((3, row * pitch + 1, out_z));
+                            let enabled = expected((sample >> (3 * row)) & 7);
+                            let power = if enabled { i32::from(cell.strength) } else { 0 };
+                            assert_eq!(sim.power(x,y,z),power,"level {level} orientation {orientation} row {row} tick {tick} inputs {bits:09b}");
+                        }
+                    }
+                    last = bits;
+                }
+            }
+        }
+    }
+
     #[test]
     fn stacked_minterms_settle_in_four_ticks() {
         for mask in 0..8 {
@@ -920,61 +984,21 @@ mod tests {
             .unwrap();
             assert_eq!(cell.span, (2, 0, 2));
             assert_eq!(cell.gate_gt, 4);
-            for level in [2, 15] {
-                // The weakest legal sink has power 2. Each extra dust costs one.
-                let left = -3 - (15 - level);
-                let mut build = Build::default();
-                for y in [0, 3, 6] {
-                    for (&p, state) in &cell.b.cells {
-                        put(&mut build, offset(p, (0, y, 0)), state).unwrap();
-                    }
-                    for z in [0, 3, 6] {
-                        put(&mut build, (left - 2, y + 1, z), LEVER).unwrap();
-                        put(
-                            &mut build,
-                            (left - 1, y + 1, z),
-                            "minecraft:orange_concrete",
-                        )
-                        .unwrap();
-                        for x in left..=-3 {
-                            put(&mut build, (x, y, z), "minecraft:orange_concrete").unwrap();
-                            put(&mut build, (x, y + 1, z), DUST).unwrap();
-                        }
-                    }
-                    put(&mut build, (3, y, 0), "minecraft:lime_concrete").unwrap();
-                    put(&mut build, (3, y + 1, 0), DUST).unwrap();
-                }
-                for orientation in 0..8 {
-                    let frame = cell.frame((0, 0, 0), orientation);
-                    let mut rotated = Build::default();
-                    for (&p, state) in &build.cells {
-                        put(&mut rotated, frame.along(p), &frame.state(state)).unwrap();
-                    }
-                    let mut sim = simulate(&rotated, 1000).unwrap();
-                    sim.sim.discard_recording();
-                    let mut last = 0usize;
-                    for i in 0usize..512 {
-                        let bits = i ^ (i >> 1);
-                        if i > 0 {
-                            let bit = (last ^ bits).trailing_zeros() as i32;
-                            let (x, y, z) =
-                                frame.along((left - 2, 3 * (bit / 3) + 1, 3 * (bit % 3)));
-                            sim.use_block(x, y, z);
-                        }
-                        for tick in 1..=8 {
-                            sim.run_gt(1);
-                            let sample = if tick < 4 { last } else { bits };
-                            for y in [0, 3, 6] {
-                                let (x, y1, z) = frame.along((3, y + 1, 0));
-                                let enabled = (sample >> y) & 7 == mask;
-                                assert_eq!(sim.power(x,y1,z),if enabled {15} else {0},
-                                "mask {mask:03b} level {level} orientation {orientation} row {y} tick {tick} inputs {bits:09b}");
-                            }
-                        }
-                        last = bits;
-                    }
-                }
-            }
+            check_stack(&cell, 3, |n| n == mask, |_| 4);
+        }
+    }
+
+    #[test]
+    fn selector_switches_in_six_ticks_and_passes_data_in_four() {
+        let cell = selector("mux".into(), ["a", "sel", "b"].map(String::from).into()).unwrap();
+        assert_eq!(cell.gate_gt, 6);
+        for pitch in [2, 4] {
+            check_stack(
+                &cell,
+                pitch,
+                |n| if n & 2 == 0 { n & 1 != 0 } else { n & 4 != 0 },
+                |pin| if pin == 1 { 6 } else { 4 },
+            );
         }
     }
 }
