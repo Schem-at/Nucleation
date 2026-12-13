@@ -1,9 +1,9 @@
 //! Wiring Minecraft block descriptors to behaviour.
 //!
 //! Everything else in this crate is deliberately ignorant of Minecraft's block
-//! list: [`StateRegistry`] interns opaque strings, and behaviours are registered
-//! one state at a time. That keeps the engine free of a data dependency and a
-//! version dependency, and it is the right shape for a core.
+//! list. [`StateRegistry`] interns opaque strings and behaviours are registered
+//! one state at a time. This adapter resolves the versioned Blockpedia facts
+//! before the tick loop reads its rule tables.
 //!
 //! It is the wrong shape for *using* the thing. Running a real schematic means
 //! turning `minecraft:sticky_piston[extended=false,facing=east]` into a
@@ -25,6 +25,7 @@ use crate::behaviour::{
     BehaviourTable, Inert, FLAG_HAS_ON_REMOVED, FLAG_HAS_ON_STATE_CHANGED, FLAG_NO_NEIGHBOR,
     FLAG_NO_SHAPE_UPDATE,
 };
+use crate::blockpedia::physics::{self, Physics};
 use crate::components::{
     Button, CommandBlock, Comparator, ComparatorMode, CopperBulb, CrossCollision, CrossKind, Door,
     Dropper, Hopper, Ice, Lamp, NoteBlock, PowerSource, PressurePlate, Repeater, StatePair,
@@ -81,6 +82,10 @@ impl Descriptor {
             .iter()
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.as_str())
+    }
+
+    pub(crate) fn physics(&self) -> Option<Physics> {
+        physics::lookup(&self.name, |k| self.get(k))
     }
 
     /// A boolean property, defaulting to false.
@@ -163,25 +168,74 @@ fn format_descriptor(name: &str, props: &mut [(&str, &str)]) -> String {
 struct DescriptorRef<'a> {
     name: &'a str,
     properties: smallvec::SmallVec<[(&'a str, &'a str); 6]>,
+    // Resolve once per state for both registration passes and all rule tables.
+    physics: Option<Physics>,
 }
 
 impl<'a> DescriptorRef<'a> {
     fn parse(text: &'a str) -> Self {
-        match text.split_once('[') {
-            None => Self {
-                name: text,
-                properties: smallvec::SmallVec::new(),
-            },
-            Some((name, rest)) => {
-                let rest = rest.strip_suffix(']').unwrap_or(rest);
-                let mut properties = smallvec::SmallVec::new();
-                for part in rest.split(',') {
-                    if let Some((k, v)) = part.split_once('=') {
-                        properties.push((k, v));
-                    }
-                }
-                Self { name, properties }
-            }
+        let (name, rest) = text.split_once('[').unwrap_or((text, ""));
+        let properties = rest
+            .trim_end_matches(']')
+            .split(',')
+            .filter_map(|p| p.split_once('='))
+            .collect();
+        let mut d = Self {
+            name,
+            properties,
+            physics: None,
+        };
+        d.physics = physics::lookup(name, |k| d.get(k));
+        d
+    }
+
+    fn kind(&self) -> &'static str {
+        self.physics.map_or("", |p| p.kind())
+    }
+
+    fn tagged(&self, tag: &str) -> bool {
+        self.physics.is_some_and(|p| p.has_tag(tag))
+    }
+
+    fn door(&self) -> bool {
+        matches!(self.kind(), "minecraft:door" | "minecraft:weathering_copper_door")
+    }
+
+    fn trapdoor(&self) -> bool {
+        matches!(
+            self.kind(),
+            "minecraft:trapdoor" | "minecraft:weathering_copper_trapdoor"
+        )
+    }
+
+    fn cauldron(&self) -> bool {
+        matches!(
+            self.kind(),
+            "minecraft:cauldron" | "minecraft:layered_cauldron" | "minecraft:lava_cauldron"
+        )
+    }
+
+    fn leaves(&self) -> bool {
+        matches!(
+            self.kind(),
+            "minecraft:tinted_particle_leaves" | "minecraft:untinted_particle_leaves"
+                | "minecraft:mangrove_leaves"
+        )
+    }
+
+    fn bulb(&self) -> bool {
+        matches!(
+            self.kind(),
+            "minecraft:copper_bulb_block" | "minecraft:weathering_copper_bulb"
+        )
+    }
+
+    fn cross_kind(&self) -> Option<CrossKind> {
+        match self.kind() {
+            "minecraft:fence" if self.tagged("minecraft:wooden_fences") => Some(CrossKind::WoodenFence),
+            "minecraft:fence" => Some(CrossKind::NetherFence),
+            "minecraft:iron_bars" | "minecraft:stained_glass_pane" | "minecraft:weathering_copper_bar" => Some(CrossKind::Pane),
+            _ => None,
         }
     }
 
@@ -257,8 +311,6 @@ pub(crate) const SHIFT_STRONG_INTO: u32 = 8;
 pub(crate) const SHIFT_EMIT_ONLY: u32 = 11;
 pub(crate) const SHIFT_EMIT_EXCEPT: u32 = 14;
 pub(crate) const SHIFT_LEVEL: u32 = 17;
-pub(crate) const INFO_REPEATER: u32 = 1 << 21;
-pub(crate) const INFO_OBSERVER: u32 = 1 << 22;
 pub(crate) const SHIFT_FACING: u32 = 23;
 pub(crate) const INFO_WIRE_CONNECTED: u32 = 1 << 26;
 pub(crate) const SHIFT_WIRE_SIDES: u32 = 27;
@@ -286,6 +338,29 @@ pub(crate) const fn code_to_dir(code: u32) -> Option<Dir> {
         5 => Some(Dir::West),
         6 => Some(Dir::East),
         _ => None,
+    }
+}
+
+/// Java supplies two independent horizontal predicates. A connection is
+/// queried in the direction from the wire, a support face on the neighbour.
+#[derive(Clone, Copy, Debug, Default)]
+struct WireFaces {
+    connects: u8,
+    sturdy: u8,
+}
+
+impl WireFaces {
+    fn from_physics(physics: Physics) -> Self {
+        let mut faces = Self::default();
+        for dir in crate::wire::WIRE_SIDES {
+            if physics.wire_connects(dir.name()) {
+                faces.connects |= 1 << dir as u8;
+            }
+            if physics.sturdy(dir.name()) {
+                faces.sturdy |= 1 << dir as u8;
+            }
+        }
+        faces
     }
 }
 
@@ -339,10 +414,7 @@ pub struct VanillaRules {
     /// `isRedstoneConductor`. This is how an observer drives a piston through a
     /// slime block (captured: `flying_machine.json`, tick 1).
     strong_into: StateTable<Dir>,
-    /// States that conduct strong power.
-    ///
-    /// Growing this list is capture-driven: slime is on it because the flying
-    /// machine's trace proves the signal crossed it. Glass famously is not.
+    /// Blockpedia's per-state redstone conductor predicate.
     conductors: StateSet,
     /// Container states and their slot counts, for the comparator's analog read.
     containers: StateTable<u32>,
@@ -359,12 +431,11 @@ pub struct VanillaRules {
     /// `(power, connections)` -> the wire state with that shape, for the
     /// connection recompute in `RedStoneWireBlock.updateShape`.
     wire_shapes: Vec<Option<StateId>>,
-    /// `isSignalSource`: whether the block *can* emit, powered or not — which
-    /// is what decides whether dust turns to face it.
+    /// `isSignalSource` for comparator side inputs, regardless of current power.
     signal_sources: StateSet,
     /// Redstone blocks bypass the direct-signal gate for comparator side inputs.
     redstone_blocks: StateSet,
-    /// Blocks dust can climb: `canSurviveOn`, i.e. a sturdy upward face.
+    /// Blocks dust can climb, including trapdoors and dynamic piston support.
     sturdy_up: StateSet,
     /// `PushReaction.DESTROY`: broken by a push rather than carried.
     destroyed_by_push: StateSet,
@@ -374,17 +445,14 @@ pub struct VanillaRules {
     scaffold_supports: StateSet,
     wall_boxes: StateTable<Vec<crate::wall::ShapeBox>>,
     wall_coverage: StateTable<[bool; 5]>,
-    wall_moving: StateSet,
+    moving_pistons: StateSet,
     wall_connections: StateTable<u8>,
     cross_connections: StateTable<[u8; 3]>,
     wall_posts: StateSet,
     wall_post_override: StateSet,
     logs: StateSet,
-    /// Repeater states, which dust faces only along their axis.
-    repeaters: StateSet,
-    /// Observer states and the direction they look, which is the only face
-    /// dust turns toward.
-    observer_facing: StateTable<Dir>,
+    /// Cached directional predicates indexed by StateId.
+    wire_faces: Vec<WireFaces>,
     immovable: StateSet,
     /// `PushReaction.PUSH_ONLY` — shoved, never dragged back. See
     /// [`crate::piston::Movability::push_only`].
@@ -448,8 +516,7 @@ impl std::fmt::Debug for VanillaRules {
             .field("destroyed_by_push", &self.destroyed_by_push)
             .field("leaf_distance", &self.leaf_distance)
             .field("logs", &self.logs)
-            .field("repeaters", &self.repeaters)
-            .field("observer_facing", &self.observer_facing)
+            .field("wire_faces", &self.wire_faces)
             .field("immovable", &self.immovable)
             .field("push_only", &self.push_only)
             .field("slime", &self.slime)
@@ -1432,21 +1499,20 @@ impl VanillaRules {
     }
 
     #[inline]
-    pub(crate) fn should_connect_info(&self, info: u32, from: Option<Dir>) -> bool {
-        if info & INFO_WIRE != 0 {
-            return true;
+    pub(crate) fn wire_connects(&self, state: StateId, dir: Dir) -> bool {
+        if let Some(faces) = self.wire_faces.get(state.raw() as usize) {
+            return faces.connects & (1 << dir as u8) != 0;
         }
-        if info & INFO_REPEATER != 0 {
-            let f = (info >> SHIFT_FACING) & 7;
-            return from.is_some_and(|dir| {
-                f != 0 && (f == dir_code(dir) || f == dir_code(dir.opposite()))
-            });
+        // Synthetic rules can be constructed without a vanilla registry.
+        self.wires.contains_key(&state) || self.signal_sources.contains(&state)
+    }
+
+    #[inline]
+    pub(crate) fn sturdy_face(&self, state: StateId, face: Dir) -> bool {
+        if let Some(faces) = self.wire_faces.get(state.raw() as usize) {
+            return faces.sturdy & (1 << face as u8) != 0;
         }
-        if info & INFO_OBSERVER != 0 {
-            let f = (info >> SHIFT_FACING) & 7;
-            return from.is_some_and(|dir| f == dir_code(dir));
-        }
-        (info & INFO_SIGNAL_SOURCE != 0) && from.is_some()
+        self.full_cubes.contains(&state)
     }
 
     fn build_power_info(&mut self, state_count: usize) {
@@ -1499,13 +1565,8 @@ impl VanillaRules {
             if let Some(&dir) = self.emit_except.get(&id) {
                 bits |= dir_code(dir) << SHIFT_EMIT_EXCEPT;
             }
-            if self.repeaters.contains(&id) {
-                bits |= INFO_REPEATER;
-            }
             if let Some(&dir) = self.diodes.get(&id) {
                 bits |= INFO_DIODE | (dir_code(dir) << SHIFT_FACING);
-            } else if let Some(&dir) = self.observer_facing.get(&id) {
-                bits |= INFO_OBSERVER | (dir_code(dir) << SHIFT_FACING);
             }
             table[raw] = bits;
         }
@@ -2117,21 +2178,14 @@ impl crate::wire::WireWorld for VanillaRules {
 
     fn should_connect_to(&self, world: &World, pos: Pos, from: Option<Dir>) -> bool {
         let state = world.get(pos);
-        if !self.power_info.is_empty() {
-            return self.should_connect_info(self.info(state), from);
+        match from {
+            Some(dir) => self.wire_connects(state, dir),
+            None => self.wires.contains_key(&state),
         }
-        if self.wires.contains_key(&state) {
-            return true;
-        }
-        if self.repeaters.contains(&state) {
-            let facing = self.diodes.get(&state);
-            return from
-                .is_some_and(|dir| facing.is_some_and(|f| dir == *f || dir == f.opposite()));
-        }
-        if let Some(facing) = self.observer_facing.get(&state) {
-            return from == Some(*facing);
-        }
-        self.signal_sources.contains(&state) && from.is_some()
+    }
+
+    fn wire_side_sturdy(&self, world: &World, pos: Pos, face: Dir) -> bool {
+        self.sturdy_face(world.get(pos), face)
     }
 
     fn sturdy_up(&self, world: &World, pos: Pos) -> bool {
@@ -2271,6 +2325,10 @@ impl crate::wire::WireWorld for Arc<VanillaRules> {
         <VanillaRules as crate::wire::WireWorld>::should_connect_to(self.as_ref(), world, pos, from)
     }
 
+    fn wire_side_sturdy(&self, world: &World, pos: Pos, face: Dir) -> bool {
+        self.sturdy_face(world.get(pos), face)
+    }
+
     fn sturdy_up(&self, world: &World, pos: Pos) -> bool {
         <VanillaRules as crate::wire::WireWorld>::sturdy_up(self.as_ref(), world, pos)
     }
@@ -2368,67 +2426,12 @@ pub enum ParsedCommand {
     },
 }
 
-/// Parse one command-block `Command` string into the supported subset.
-/// `Block.getExplosionResistance` for every block an explosion has been
-/// allowed near — the `Blocks.java` registration literals. `None` means air
-/// or a fluid-free cell with nothing to resist **only for `minecraft:air`**;
-/// an unlisted block panics at the explosion site instead of guessing,
-/// because a wrong resistance silently flips a machine.
+/// The block's explosion resistance. Air contributes no resistance. As before,
+/// an unknown block at the explosion site is an error rather than a guess.
 pub fn blast_resistance(name: &str) -> Option<f32> {
-    let short = name.strip_prefix("minecraft:").unwrap_or(name);
-    Some(match short {
-        "air" | "cave_air" | "void_air" => return None,
-        "obsidian" | "crying_obsidian" => 1200.0,
-        "light" => 3_600_000.8,
-        "bedrock"
-        | "command_block"
-        | "chain_command_block"
-        | "repeating_command_block"
-        | "test_block"
-        | "barrier" => 3_600_000.0,
-        "water" | "lava" => 100.0,
-        "stone" | "smooth_stone" | "andesite" | "granite" | "diorite" | "stone_bricks"
-        | "cobblestone" | "furnace" | "dropper" | "quartz_block" => 6.0,
-        "dispenser" => 3.5,
-        "observer" | "sticky_piston" | "piston" | "piston_head" | "moving_piston" => 3.0,
-        "redstone_block" | "iron_block" | "gold_block" => 6.0,
-        "hopper" => 4.8,
-        "iron_trapdoor" => 5.0,
-        "barrel" | "chest" | "trapped_chest" | "crafting_table" => 2.5,
-        "target"
-        | "dirt"
-        | "sand"
-        | "gravel"
-        | "grass_block"
-        | "stone_pressure_plate"
-        | "stone_button" => 0.5,
-        "slime_block"
-        | "honey_block"
-        | "redstone_wire"
-        | "redstone_torch"
-        | "redstone_wall_torch"
-        | "repeater"
-        | "comparator"
-        | "lever"
-        | "tripwire"
-        | "tripwire_hook"
-        | "tnt" => 0.0,
-        "rail" | "powered_rail" | "detector_rail" | "activator_rail" => 0.7,
-        "glass" | "tinted_glass" => 0.3,
-        n if n.ends_with("_wool") => 0.8,
-        n if n.ends_with("_concrete") => 1.8,
-        n if n.ends_with("_concrete_powder") => 0.5,
-        n if n.ends_with("_stained_glass") || n.ends_with("_glass_pane") => 0.3,
-        n if n.ends_with("_carpet") => 0.1,
-        n if n.ends_with("_terracotta") => 4.2,
-        n if n.ends_with("_planks") || n.ends_with("_log") => 3.0,
-        n if n.ends_with("_slab") || n.ends_with("_stairs") => 6.0,
-        other => panic!(
-            "an explosion reached minecraft:{other}, whose blast resistance this \
-             engine has not measured — add the Blocks.java literal before trusting \
-             this run"
-        ),
-    })
+    let p = physics::descriptor(name)
+        .unwrap_or_else(|| panic!("an explosion reached {name}, whose blast resistance is unknown"));
+    (!p.is_air()).then(|| p.blast_resistance())
 }
 
 /// Parse a command block's command, or `None` for anything this engine does
@@ -2691,7 +2694,7 @@ impl crate::scaffolding::ScaffoldingWorld for Arc<VanillaRules> {
     }
     fn scaffold_support(&self, ctx: &crate::TickCtx<'_>, pos: Pos) -> bool {
         let state = ctx.world.get(pos);
-        if !ctx.states.descriptor(state).is_some_and(|s| s.starts_with("minecraft:moving_piston[")) {
+        if !self.moving_pistons.contains(&state) {
             return self.scaffold_supports.contains(&state);
         }
         let Some(movement) = ctx.moves.iter().find(|m| m.pos == pos) else { return false; };
@@ -2711,16 +2714,6 @@ impl crate::scaffolding::ScaffoldingWorld for Arc<VanillaRules> {
         } else {
             progress == 1.0 && self.scaffold_supports.contains(&movement.state)
         }
-    }
-}
-
-fn cross_kind(name: &str) -> Option<CrossKind> {
-    match name.strip_prefix("minecraft:")? {
-        "nether_brick_fence" => Some(CrossKind::NetherFence),
-        n if n.ends_with("_fence") => Some(CrossKind::WoodenFence),
-        "iron_bars" | "glass_pane" => Some(CrossKind::Pane),
-        n if n.ends_with("_stained_glass_pane") => Some(CrossKind::Pane),
-        _ => None,
     }
 }
 
@@ -2749,7 +2742,7 @@ impl crate::wall::WallWorld for Arc<VanillaRules> {
     }
     fn wall_cover(&self, ctx: &crate::TickCtx<'_>, pos: Pos) -> ([bool; 5], bool) {
         let state = ctx.world.get(pos);
-        let mut coverage = if self.wall_moving.contains(&state) {
+        let mut coverage = if self.moving_pistons.contains(&state) {
             let Some(movement) = ctx.moves.iter().find(|m| m.pos == pos) else { return ([false; 5], false); };
             let Some(sweep) = movement.sweep else { return ([false; 5], false); };
             let progress = (1.0 - movement.resolve_on.saturating_sub(ctx.tick) as f64 * 0.5).max(0.0);
@@ -3029,7 +3022,10 @@ impl PowerSource for VanillaRules {
     }
 
     fn rail_support_at(&self, world: &World, pos: Pos) -> bool {
-        self.sturdy_up.contains(&world.get(pos))
+        // The activator rail in the 6x6 door remains supported while its
+        // lower neighbour is itself in motion (tick 12).
+        let state = world.get(pos);
+        self.scaffold_supports.contains(&state) || self.moving_pistons.contains(&state)
     }
 
     #[inline]
@@ -3428,33 +3424,6 @@ impl Movability for Arc<VanillaRules> {
 /// Blocks that emit a constant full-strength signal.
 const CONSTANT_SOURCES: &[&str] = &["minecraft:redstone_block"];
 
-/// Blocks nothing can push.
-const IMMOVABLE: &[&str] = &[
-    // Blocks with block entities have PushReaction.BLOCK.
-    "minecraft:barrel",
-    "minecraft:beacon",
-    "minecraft:chest",
-    "minecraft:trapped_chest",
-    "minecraft:hopper",
-    "minecraft:dropper",
-    "minecraft:dispenser",
-    "minecraft:crafter",
-    "minecraft:obsidian",
-    "minecraft:crying_obsidian",
-    "minecraft:bedrock",
-    "minecraft:barrier",
-    "minecraft:light",
-    "minecraft:moving_piston",
-    "minecraft:piston_head",
-    "minecraft:jukebox",
-    "minecraft:creaking_heart",
-    "minecraft:furnace",
-    "minecraft:blast_furnace",
-    "minecraft:smoker",
-    // Shulker boxes of every colour are also immovable; they match by name
-    // pattern in `register_all_at` rather than sixteen entries here.
-];
-
 /// Blocks with no behaviour at all, but which are legitimate build material.
 ///
 /// Listing one here asserts it is inert. It is not a way to silence a block that
@@ -3506,8 +3475,7 @@ const INERT: &[&str] = &[
     "minecraft:oak_wood",
     "minecraft:smooth_stone_slab",
     "minecraft:composter",
-    // Shulker boxes (all sixteen colours plus undyed) are inert too; they
-    // match by name pattern in the second registration pass.
+    // Shulker boxes are matched by kind in the second registration pass.
     "minecraft:birch_wall_sign",
     "minecraft:player_wall_head",
     "minecraft:lightning_rod",
@@ -3858,9 +3826,11 @@ pub fn register_all_at(
 
     let mut rules = VanillaRules {
         hash_origin: origin,
+        wire_faces: vec![WireFaces::default(); registry.len()],
         ..VanillaRules::default()
     };
     for (id, descriptor) in &descriptors {
+        let slots = slots_for(descriptor.name, descriptor.kind() == "minecraft:shulker_box");
         match descriptor.name {
             n if CONSTANT_SOURCES.contains(&n) => {
                 rules.powered.push(*id);
@@ -3871,8 +3841,8 @@ pub fn register_all_at(
             }
             "minecraft:honey_block" => rules.honey.push(*id),
             "minecraft:detector_rail" => rules.detector_rails.push(*id),
-            n if container_slots(n).is_some() => {
-                rules.containers.insert(*id, container_slots(n).unwrap());
+            n if slots.is_some() => {
+                rules.containers.insert(*id, slots.unwrap());
                 if n == "minecraft:crafter" {
                     rules.crafters.push(*id);
                 }
@@ -3903,32 +3873,22 @@ pub fn register_all_at(
             }
             _ => {}
         }
-        if IMMOVABLE.contains(&descriptor.name)
-            || descriptor.name.ends_with("_hanging_sign")
-            || is_shulker_box(descriptor.name)
-        {
+        // PistonBaseBlock is registered as immoveable. Piston movement
+        // explicitly allows retracted bases and rejects extended ones.
+        let immovable = descriptor.physics.is_none_or(|p| {
+            if p.kind() == "minecraft:piston_base" {
+                descriptor.flag("extended")
+            } else {
+                p.push_reaction() == "immoveable" || p.has_block_entity() || p.destroy_speed() < 0.0
+            }
+        });
+        if immovable {
             rules.immovable.push(*id);
         }
-        // Glazed terracotta is the whole of `PushReaction.PUSH_ONLY` in the
-        // vanilla block list. Matched on the full suffix, not `_terracotta`,
-        // which also names the sixteen ordinary dyed terracottas and the
-        // undyed one — those are plain NORMAL blocks and pull like anything
-        // else.
-        if descriptor.name.ends_with("_glazed_terracotta") {
-            rules.push_only.push(*id);
-        }
-        // `PistonBaseBlock.getPistonPushReaction` answers BLOCK while
-        // EXTENDED: an extended piston base cannot be pushed, though a
-        // retracted one can. The immovable list keys on block *name*, so this
-        // state-dependent case needs saying separately — without it a slime
-        // structure happily dragged an extended piston along, and a flying
-        // machine performed a push the game refuses.
-        if matches!(
-            descriptor.name,
-            "minecraft:piston" | "minecraft:sticky_piston"
-        ) && descriptor.flag("extended")
-        {
-            rules.immovable.push(*id);
+        match descriptor.physics.map(|p| p.push_reaction()) {
+            Some("push") => rules.push_only.push(*id),
+            Some("popped") => rules.destroyed_by_push.push(*id),
+            _ => {}
         }
         if is_full_cube(descriptor) {
             rules.full_cubes.push(*id);
@@ -3957,7 +3917,7 @@ pub fn register_all_at(
             // A comparator reads a cauldron's fill level directly: 0 when
             // empty, 1-3 for the layers of a water or powder-snow cauldron,
             // and a full 3 for lava, which has no partial states.
-            n if n.ends_with("cauldron") => {
+            n if descriptor.cauldron() => {
                 let level = if n == "minecraft:lava_cauldron" {
                     3
                 } else {
@@ -3968,7 +3928,7 @@ pub fn register_all_at(
                 };
                 rules.state_analog.insert(*id, level);
             }
-            n if n.ends_with("copper_bulb") => {
+            _ if descriptor.bulb() => {
                 rules.state_analog.insert(*id, 15 * u8::from(descriptor.flag("lit")));
             }
             "minecraft:composter" => {
@@ -4010,10 +3970,10 @@ pub fn register_all_at(
             }
             // A weighted plate carries `power`, not `powered`, and emits that
             // number rather than a flat 15 — see `analog_emission`.
-            n if n.ends_with("_weighted_pressure_plate") || n == "minecraft:target" => {
+            n if descriptor.kind() == "minecraft:weighted_pressure_plate" || n == "minecraft:target" => {
                 analog_power(descriptor).is_some_and(|power| power > 0)
             }
-            n if n.ends_with("_button") || n.ends_with("_pressure_plate") => {
+            _ if matches!(descriptor.kind(), "minecraft:button" | "minecraft:pressure_plate") => {
                 descriptor.flag("powered")
             }
             // `DetectorRailBlock.getSignal` answers 15 whenever POWERED.
@@ -4023,48 +3983,13 @@ pub fn register_all_at(
             "minecraft:jukebox" => descriptor.flag("has_record"),
             _ => false,
         };
-        // `isSignalSource` is a property of the *block*, not of this state:
-        // an unlit torch and an unpowered lever are still signal sources, and
-        // dust connects to them either way.
-        if matches!(
-            descriptor.name,
-            "minecraft:repeater"
-                | "minecraft:comparator"
-                | "minecraft:observer"
-                | "minecraft:redstone_torch"
-                | "minecraft:redstone_wall_torch"
-                | "minecraft:lever"
-                | "minecraft:redstone_block"
-                | "minecraft:daylight_detector"
-                | "minecraft:trapped_chest"
-                | "minecraft:target"
-                | "minecraft:jukebox"
-                // Emitters that never emit in these builds and still matter,
-                // because `shouldConnectTo` asks the block whether it is a
-                // source and not whether it is emitting. Missing the hook cost
-                // the 6x6 door its first divergence: dust that should have
-                // faced north found nothing there, and the symmetry rule then
-                // ran it east-west instead of north-south. The set is the
-                // game's own answer for every block in the corpus.
-                | "minecraft:tripwire_hook"
-                | "minecraft:lightning_rod"
-                // `DetectorRailBlock.isSignalSource` is true whatever POWERED
-                // says, so dust turns to face one even while it is dark.
-                | "minecraft:detector_rail"
-                // `TestBlock.isSignalSource` is true in every mode — an
-                // accept block only listens, but dust still turns to face it,
-                // and lithium's lava machine relies on exactly that: a dust L
-                // that reshaped away from the accept never delivers the
-                // plate's pulse.
-                | "minecraft:test_block"
-        ) || is_button_or_plate(descriptor.name)
-        {
-            rules.signal_sources.push(*id);
+        if let Some(physics) = descriptor.physics {
+            if physics.signal_source() {
+                rules.signal_sources.push(*id);
+            }
+            rules.wire_faces[id.raw() as usize] = WireFaces::from_physics(physics);
         }
-        if descriptor.name == "minecraft:repeater" {
-            rules.repeaters.push(*id);
-        }
-        if descriptor.name.ends_with("_leaves") {
+        if descriptor.leaves() {
             let distance = descriptor
                 .get("distance")
                 .and_then(|d| d.parse().ok())
@@ -4073,114 +3998,24 @@ pub fn register_all_at(
         }
         // `BlockTags.LOGS` members answer 0, which is what pulls a nearby
         // leaf's distance down to 1.
-        if descriptor.name.ends_with("_log")
-            || descriptor.name.ends_with("_wood")
-            || matches!(
-                descriptor.name,
-                "minecraft:crimson_stem"
-                    | "minecraft:warped_stem"
-                    | "minecraft:stripped_crimson_stem"
-                    | "minecraft:stripped_warped_stem"
-            )
-            || descriptor.name.ends_with("_hyphae")
-        {
+        if descriptor.tagged("minecraft:logs") {
             rules.logs.push(*id);
-        }
-        // `PushReaction.DESTROY`. Dust and torches are the ones that matter for
-        // redstone: a piston pushing into them breaks them, and the break is a
-        // power change the circuit has to hear about.
-        if matches!(
-            descriptor.name,
-            "minecraft:redstone_wire"
-                | "minecraft:redstone_torch"
-                | "minecraft:redstone_wall_torch"
-                | "minecraft:lever"
-                | "minecraft:torch"
-                | "minecraft:wall_torch"
-                // `DiodeBlock` is `PushReaction.DESTROY`: a repeater or
-                // comparator in a piston's way breaks, it does not ride along.
-                // Carrying them inflates the push line — a honey slab reaching
-                // down to a repeater collected two extra blocks, and a line of
-                // thirteen is refused where vanilla's eleven goes through.
-                | "minecraft:repeater"
-                | "minecraft:comparator"
-                // Both registrations name PushReaction.DESTROY in the 26.2
-                // Blocks initialiser.
-                | "minecraft:glow_lichen"
-                | "minecraft:pumpkin"
-        )
-            // Doors are `PushReaction.DESTROY` — captured, not assumed. A
-            // piston reaching either half breaks it, and the other half then
-            // breaks for want of a partner (`Door::on_shape_update`). Oak and
-            // iron alike, and a slime array carrying both halves at once fares
-            // no better. `door_push.json` pins all five arrangements.
-            //
-            // `_trapdoor` does not end with `_door`, so trapdoors keep riding
-            // pistons intact as `trapdoor_push.json` requires.
-            || descriptor.name.ends_with("_door")
-            // Shulker boxes register `PushReaction.DESTROY` in their block
-            // properties (`Blocks` bytecode) — a piston breaks one, and the
-            // break drops the box as an item that keeps its slots.
-            || is_shulker_box(descriptor.name)
-            || is_button_or_plate(descriptor.name)
-        {
-            rules.destroyed_by_push.push(*id);
-        }
-        if descriptor.name == "minecraft:observer" {
-            if let Some(facing) = descriptor.facing() {
-                rules.observer_facing.insert(*id, facing);
-            }
         }
         if descriptor.name == "minecraft:scaffolding" {
             rules.scaffold_distances.insert(*id,
                 descriptor.get("distance").and_then(|v| v.parse().ok()).unwrap_or(7));
         }
-        // Scaffolding asks for a full support face, not a conductor or dust's
-        // moving-piston approximation. Up-facing heads and closed top trapdoors
-        // have a complete top face even though they are not full cubes.
-        if (is_full_cube(descriptor) && !descriptor.name.ends_with("_leaves"))
-            || descriptor.name == "minecraft:soul_sand"
-            || (matches!(descriptor.name, "minecraft:piston" | "minecraft:sticky_piston")
-                && descriptor.facing() == Some(Dir::Down))
-            || (descriptor.name == "minecraft:piston_head" && descriptor.facing() == Some(Dir::Up))
-            || (descriptor.name.ends_with("_slab") && descriptor.get("type") == Some("top"))
-            || (descriptor.name.ends_with("_stairs") && descriptor.get("half") == Some("top"))
-            || (descriptor.name.ends_with("_trapdoor") && descriptor.get("half") == Some("top")
-                && !descriptor.flag("open"))
-        {
+        // A full support face is distinct from a full collision cube.
+        if descriptor.physics.is_some_and(|p| p.sturdy_up()) {
             rules.scaffold_supports.push(*id);
         }
-        // `canSurviveOn`: dust sits on, and climbs, anything with a sturdy top
-        // face — full cubes, plus the top halves of slabs and stairs.
-        //
-        // A `moving_piston` counts. `MovingPistonBlock.getShape` asks the block
-        // entity, which answers with the shape of the block it is carrying, so
-        // dust rests on a block in motion as it did on the block itself. It is
-        // deliberately not a full cube: `getConnectingSide` gates on the top
-        // face and then picks UP or SIDE by the face pointing back at the wire,
-        // and a carried block that has begun to move no longer fills that one.
-        // Without this a wire beside a piston that starts moving drops the
-        // connection entirely instead of lowering it from `up` to `side`.
-        // An *extended* piston base is a 12/16 box pushed to the far side of
-        // its facing, so its top face is a full square only when it faces down —
-        // then the body fills the upper twelve sixteenths and the block's own
-        // top is the box's top. Facing up the box stops at 12/16; facing
-        // sideways the top is 1x0.75. Dust beside a piston that has just
-        // extended downward keeps its connection because of this, dropping from
-        // `up` to `side` rather than to `none`, since the box is still not a
-        // full cube.
-        let extended_base_facing_down = matches!(
-            descriptor.name,
-            "minecraft:piston" | "minecraft:sticky_piston"
-        ) && descriptor.flag("extended")
-            && descriptor.facing() == Some(Dir::Down);
-        if is_full_cube(descriptor)
-            || extended_base_facing_down
-            || descriptor.name == "minecraft:moving_piston"
-            || (descriptor.name.ends_with("_slab")
-                && matches!(descriptor.get("type"), Some("top") | Some("double")))
-            || (descriptor.name.ends_with("_stairs") && descriptor.get("half") == Some("top"))
-        {
+        // MovingPistonBlock asks the block entity for its carried shape.
+        // Empty-world data alone would lose a connection during travel.
+        let moving = descriptor.name == "minecraft:moving_piston";
+        if moving {
+            rules.moving_pistons.push(*id);
+        }
+        if moving || descriptor.physics.is_some_and(|p| p.wire_climb()) {
             rules.sturdy_up.push(*id);
         }
         if emits {
@@ -4223,7 +4058,7 @@ pub fn register_all_at(
             // `detector_strong.json`, where dust that touches the block under
             // the rail — and nothing else — reads 15. Neither block carries a
             // `face`, so Down is their only attachment.
-            if descriptor.name.ends_with("_pressure_plate")
+            if matches!(descriptor.kind(), "minecraft:pressure_plate" | "minecraft:weighted_pressure_plate")
                 || descriptor.name == "minecraft:detector_rail"
             {
                 rules.strong_into.insert(*id, Dir::Down);
@@ -4239,7 +4074,7 @@ pub fn register_all_at(
             // This used to read `face == "floor"` only, so a wall or ceiling
             // button was not a strong source at all and no conductor ever
             // relayed it — `button_wall.json` / `button_ceiling.json`.
-            if descriptor.name.ends_with("_button") {
+            if descriptor.kind() == "minecraft:button" {
                 if let Some(attached) = lever_attachment(descriptor) {
                     rules.strong_into.insert(*id, attached);
                 }
@@ -4312,15 +4147,15 @@ pub fn register_all_at(
 
     // FenceBlock, IronBarsBlock and WallBlock all inspect the face of the
     // neighbour touching them. An open trapdoor has exactly one sturdy side.
-    let walls = descriptors.iter().any(|(_, d)| d.name.ends_with("_wall"));
+    let walls = descriptors.iter().any(|(_, d)| d.kind() == "minecraft:wall");
     let crosses = descriptors
         .iter()
-        .any(|(_, d)| cross_kind(d.name).is_some());
+        .any(|(_, d)| d.cross_kind().is_some());
     if walls || crosses {
         for (id, d) in &descriptors {
             let owned = d.to_owned();
             let n = d.name;
-            let kind = cross_kind(n);
+            let kind = d.cross_kind();
             // A pane directly above a wall covers exactly the arms it joins.
             let boxes = if kind.is_some() {
                 crate::collision::Shape::from_descriptor(&owned).parts
@@ -4329,11 +4164,11 @@ pub fn register_all_at(
             };
             let mut sturdy = 0;
             let mut gates = 0;
-            let exception = n.ends_with("_leaves") || is_shulker_box(n)
+            let exception = d.leaves() || d.kind() == "minecraft:shulker_box"
                 || matches!(n, "minecraft:barrier" | "minecraft:pumpkin" | "minecraft:carved_pumpkin"
                     | "minecraft:jack_o_lantern" | "minecraft:melon");
             for face in crate::wall::SIDES {
-                let gate = n.ends_with("_fence_gate") && d.facing().is_some_and(|f|
+                let gate = d.kind() == "minecraft:fence_gate" && d.facing().is_some_and(|f|
                     matches!(f, Dir::North | Dir::South) != matches!(face, Dir::North | Dir::South));
                 if gate {
                     gates |= 1 << face as u8;
@@ -4342,7 +4177,7 @@ pub fn register_all_at(
                     sturdy |= 1 << face as u8;
                 }
             }
-            let pane = if n.ends_with("_wall") || kind == Some(CrossKind::Pane) {
+            let pane = if d.kind() == "minecraft:wall" || kind == Some(CrossKind::Pane) {
                 u8::MAX
             } else {
                 sturdy
@@ -4359,11 +4194,8 @@ pub fn register_all_at(
             if !walls {
                 continue;
             }
-            if n.ends_with("_wall") && d.flag("up") { rules.wall_posts.push(*id); }
-            if n == "minecraft:moving_piston" { rules.wall_moving.push(*id); }
-            if matches!(n, "minecraft:torch" | "minecraft:soul_torch" | "minecraft:redstone_torch"
-                | "minecraft:copper_torch" | "minecraft:tripwire" | "minecraft:cactus_flower")
-                || n.ends_with("_sign") || n.ends_with("_banner") || n.ends_with("_pressure_plate") {
+            if d.kind() == "minecraft:wall" && d.flag("up") { rules.wall_posts.push(*id); }
+            if d.tagged("minecraft:wall_post_override") {
                 rules.wall_post_override.push(*id);
             }
             rules.wall_coverage.insert(*id, crate::wall::bottom_cover(&boxes));
@@ -4402,7 +4234,7 @@ pub fn register_all_at(
             continue;
         }
 
-        if INERT.contains(&name) || is_shulker_box(name) {
+        if INERT.contains(&name) || descriptor.kind() == "minecraft:shulker_box" {
             table.register_inert(*id, Inert::new("vanilla"));
             continue;
         }
@@ -4478,7 +4310,7 @@ pub fn register_all_at(
                     FLAG_NO_NEIGHBOR | FLAG_HAS_ON_REMOVED,
                 );
             }
-            n if n.ends_with("_button") => {
+            _ if descriptor.kind() == "minecraft:button" => {
                 let Some(states) = powered_pair(registry, descriptor) else {
                     continue;
                 };
@@ -4492,7 +4324,7 @@ pub fn register_all_at(
                         states,
                         // BlockSetType: the stone family presses for 20 game
                         // ticks, every wooden one for 30.
-                        duration: if is_stone_button(n) { 20 } else { 30 },
+                        duration: if descriptor.tagged("minecraft:stone_buttons") { 20 } else { 30 },
                         attached,
                         power: rules.clone(),
                     }),
@@ -4554,7 +4386,7 @@ pub fn register_all_at(
                     table.register_inert(*id, Inert::new("test_block"));
                 }
             }
-            n if n.contains("copper_bulb") => {
+            _ if descriptor.bulb() => {
                 let Some(states) = bulb_states(registry, descriptor) else {
                     continue;
                 };
@@ -4569,7 +4401,7 @@ pub fn register_all_at(
                     FLAG_NO_SHAPE_UPDATE,
                 );
             }
-            n if n.ends_with("_door") => {
+            _ if descriptor.door() => {
                 let Some(states) = trapdoor_pair(registry, descriptor) else {
                     continue;
                 };
@@ -4620,7 +4452,7 @@ pub fn register_all_at(
             }
             // A fence gate's power response is a trapdoor's exactly: `open` and
             // `powered` written together, quietly, off the plain neighbour signal.
-            n if n.ends_with("_fence_gate") => {
+            _ if descriptor.kind() == "minecraft:fence_gate" => {
                 let Some(states) = trapdoor_pair(registry, descriptor) else {
                     continue;
                 };
@@ -4634,7 +4466,7 @@ pub fn register_all_at(
                     FLAG_NO_SHAPE_UPDATE,
                 );
             }
-            n if n.ends_with("_trapdoor") => {
+            _ if descriptor.trapdoor() => {
                 let Some(states) = trapdoor_pair(registry, descriptor) else {
                     continue;
                 };
@@ -4652,7 +4484,7 @@ pub fn register_all_at(
             // be turned away *before* this arm — matching `_pressure_plate` and
             // then bailing out of `powered_pair` would consume them here and
             // starve the arm further down that actually handles them.
-            n if n.ends_with("_pressure_plate") && !n.ends_with("_weighted_pressure_plate") => {
+            _ if descriptor.kind() == "minecraft:pressure_plate" => {
                 let Some(states) = powered_pair(registry, descriptor) else {
                     continue;
                 };
@@ -4663,7 +4495,7 @@ pub fn register_all_at(
                         states,
                         // Only the stone family ignores items; every wooden
                         // plate is triggered by anything, dropped items too.
-                        senses_items: !is_stone_button(n),
+                        senses_items: !descriptor.tagged("minecraft:stone_pressure_plates"),
                         power: rules.clone(),
                     }),
                     FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE,
@@ -4742,8 +4574,8 @@ pub fn register_all_at(
                     FLAG_NO_SHAPE_UPDATE | FLAG_HAS_ON_STATE_CHANGED,
                 );
             }
-            n if cross_kind(n).is_some() => {
-                let kind = cross_kind(n).unwrap();
+            _ if descriptor.cross_kind().is_some() => {
+                let kind = descriptor.cross_kind().unwrap();
                 let sides = crate::wall::PROPERTIES.map(|p| descriptor.flag(p));
                 let waterlogged = descriptor.flag("waterlogged");
                 let toggled = std::array::from_fn(|i| {
@@ -4763,7 +4595,7 @@ pub fn register_all_at(
                     FLAG_NO_NEIGHBOR,
                 );
             }
-            n if n.ends_with("_wall") => {
+            _ if descriptor.kind() == "minecraft:wall" => {
                 let key = descriptor.with_values([("north", "none"), ("east", "none"),
                     ("south", "none"), ("west", "none"), ("up", "false")]);
                 let family = wall_families.entry(key).or_insert_with(|| {
@@ -4806,7 +4638,7 @@ pub fn register_all_at(
                     FLAG_NO_NEIGHBOR | FLAG_HAS_ON_STATE_CHANGED,
                 );
             }
-            n if n.ends_with("_leaves") => {
+            _ if descriptor.leaves() => {
                 let distance = descriptor
                     .get("distance")
                     .and_then(|d| d.parse().ok())
@@ -5089,7 +4921,7 @@ pub fn register_all_at(
 
             // A cauldron only fills or empties by hand or by weather. Its
             // `level` is read by a comparator and otherwise never moves.
-            n if n.ends_with("cauldron") => {
+            _ if descriptor.cauldron() => {
                 table.register_inert(*id, Inert::new("cauldron"));
             }
             // A campfire lights, smokes and cooks; none of that is redstone,
@@ -5164,14 +4996,14 @@ pub fn register_all_at(
                     FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE,
                 );
             }
-            n if n.ends_with("_concrete_powder") => {
+            _ if descriptor.kind() == "minecraft:concrete_powder" => {
                 table.register_vanilla(
                     *id,
                     Box::new(crate::sim::falling::ConcretePowder),
                     FLAG_NO_NEIGHBOR | FLAG_HAS_ON_STATE_CHANGED,
                 );
             }
-            n if decor_kind(n).is_some() => {
+            _ if is_material(descriptor) => {
                 table.register_inert(*id, Inert::new("material"));
             }
             // Anything else stays unregistered, and will be named in the report.
@@ -5190,9 +5022,13 @@ pub fn register_all_at(
 /// even though their behaviours are not implemented yet — they stay
 /// unregistered and loud until they are.
 pub fn container_slots(name: &str) -> Option<u32> {
+    slots_for(name, is_shulker_box(name))
+}
+
+fn slots_for(name: &str, shulker: bool) -> Option<u32> {
     match name {
         "minecraft:barrel" | "minecraft:chest" | "minecraft:trapped_chest" => Some(27),
-        n if is_shulker_box(n) => Some(27),
+        _ if shulker => Some(27),
         "minecraft:hopper" => Some(5),
         "minecraft:jukebox" => Some(1),
         "minecraft:dropper" | "minecraft:dispenser" | "minecraft:crafter" => Some(9),
@@ -5204,117 +5040,14 @@ pub fn container_slots(name: &str) -> Option<u32> {
     }
 }
 
-/// Whether a block state conducts redstone (`isRedstoneConductor`).
-///
-/// `BlockBehaviour.Properties` defaults the predicate to
-/// `state.blocksMotion() && state.isCollisionShapeFullBlock(...)` — so a solid
-/// block conducts unless its registration overrides it. The exclusions below
-/// are exactly the blocks whose registration calls `isRedstoneConductor`,
-/// read off `Blocks`' static initialiser in the 26.2 server jar. Slime and
-/// honey call `noOcclusion` and no more: occlusion is a lighting concern, and
-/// slime's collision box is a full cube, so slime conducts (which the flying
-/// machine capture independently shows) while honey's inset box does not.
-///
-/// Two blocks used to be listed here on the assumption that emitting a signal
-/// implies not conducting one. It does not — `TARGET` and `REDSTONE_LAMP`
-/// register with no override at all, and the vault door turns a torch off by
-/// strongly powering the target block the torch stands on.
+/// Java evaluates these predicates separately. Soul sand conducts despite
+/// its inset collision shape, while glass fills a cell without conducting.
 fn is_conductor(descriptor: &DescriptorRef<'_>) -> bool {
-    // Soul sand overrides the default predicate despite its 14/16
-    // collision box. A weighted plate above it can quasi-power a piston
-    // two cells below the sand. Measured with BlockState.isRedstoneConductor.
-    if descriptor.name == "minecraft:soul_sand" {
-        return true;
-    }
-    // All copper bulbs register isRedstoneConductor = never. A lever
-    // attached to one cannot strongly power a piston through it.
-    if !is_full_cube(descriptor) || descriptor.name.ends_with("copper_bulb") {
-        return false;
-    }
-    !matches!(
-        descriptor.name,
-        "minecraft:glass"
-            | "minecraft:white_stained_glass"
-            | "minecraft:sea_lantern"
-            | "minecraft:redstone_block"
-            | "minecraft:observer"
-            // Honey's collision shape is inset, so it fails the default
-            // predicate rather than overriding it.
-            | "minecraft:honey_block"
-            // `leavesProperties` and `pistonProperties` both call
-            // `isRedstoneConductor`. A piston base is a full *collision* cube
-            // when retracted, but declares itself no conductor — which is why
-            // an observer's strong power once leaked through one into a door's
-            // dust line.
-            | "minecraft:oak_leaves"
-            | "minecraft:piston"
-            | "minecraft:sticky_piston"
-    )
-    // The rest of the same families: every stained glass, tinted glass, the
-    // ices and every leaf. Generalising the entries above rather than adding
-    // new judgement — `glass`, `white_stained_glass`, `sea_lantern` and
-    // `oak_leaves` were each read off a capture, and their siblings share the
-    // registration that produced them.
-    && decor_kind(descriptor.name) != Some(Decor::Glassy)
+    descriptor.physics.is_some_and(|p| p.redstone_conductor())
 }
 
-/// Whether a block state is a full collision cube.
-///
-/// Drives hopper-suction blocking and item-entity collision. Everything
-/// registered defaults to a full cube except the shapes that plainly are not;
-/// chests and hoppers are close-but-not-full and count as not-full, which
-/// matches `isCollisionShapeFullBlock` for suction. An extended piston base is
-/// not a full cube; a retracted one is.
 fn is_full_cube(descriptor: &DescriptorRef<'_>) -> bool {
-    match descriptor.name {
-        "minecraft:air" | "minecraft:light" | "minecraft:water" | "minecraft:lava"
-        | "minecraft:bubble_column" => false,
-        // Soul sand's collision column tops at 14/16: not a full cube, so it
-        // it does not block hopper suction (isCollisionShapeFullBlock).
-        "minecraft:soul_sand" | "minecraft:cobweb" => false,
-        "minecraft:rail"
-        | "minecraft:powered_rail"
-        | "minecraft:detector_rail"
-        | "minecraft:activator_rail" => false,
-        "minecraft:birch_wall_sign"
-        | "minecraft:player_wall_head"
-        | "minecraft:lightning_rod"
-        | "minecraft:tripwire_hook"
-        | "minecraft:composter" => false,
-        // A slab is a full cube only when doubled.
-        n if n.ends_with("_slab") => descriptor.get("type") == Some("double"),
-        // A trapdoor is a 3/16 plate whatever its pose: never a full cube, so
-        // it neither conducts nor blocks hopper suction. A door is the same
-        // 3/16 slice stood upright, and getting this wrong would route redstone
-        // through the door leaf as if it were a solid block.
-        n if n.ends_with("_trapdoor") || n.ends_with("_door") => false,
-        // Hollow, low or flat: a cauldron's basin, a campfire's logs, a
-        // lectern's desk, a plate and a string. None is a full collision cube,
-        // so none conducts and none blocks a hopper.
-        n if n.ends_with("cauldron") => false,
-        "minecraft:campfire"
-        | "minecraft:soul_campfire"
-        | "minecraft:lectern"
-        | "minecraft:tripwire" => false,
-        n if n.ends_with("_pressure_plate") || n.ends_with("_button") => false,
-        "minecraft:redstone_wire"
-        | "minecraft:redstone_torch"
-        | "minecraft:redstone_wall_torch"
-        | "minecraft:repeater"
-        | "minecraft:comparator"
-        | "minecraft:lever"
-        | "minecraft:chest"
-        | "minecraft:trapped_chest"
-        | "minecraft:hopper"
-        | "minecraft:piston_head"
-        | "minecraft:moving_piston" => false,
-        "minecraft:piston" | "minecraft:sticky_piston" => !descriptor.flag("extended"),
-        // Building material whose shape is not a full cell — walls, fences,
-        // panes, stairs, carpets. They must not conduct and must not block a
-        // hopper, which both follow from answering false here.
-        n if decor_kind(n) == Some(Decor::Partial) => false,
-        _ => true,
-    }
+    descriptor.physics.is_some_and(|p| p.collision_full_cube())
 }
 
 /// Collision and friction tables for item physics, indexed by `StateId`.
@@ -5360,10 +5093,10 @@ fn physics_tables_from(
                     "minecraft:soul_sand" => (true, friction, 0.875, false),
                     "minecraft:cobweb" => (false, friction, 1.0, true),
                     "minecraft:piston" | "minecraft:sticky_piston" => (true, friction, 1.0, false),
-                    n if n.ends_with("_carpet") || n == "minecraft:moss_carpet" => {
+                    _ if matches!(d.kind(), "minecraft:carpet" | "minecraft:wool_carpet" | "minecraft:mossy_carpet") => {
                         (true, friction, 0.0625, false)
                     }
-                    n if n.ends_with("_trapdoor")
+                    _ if d.trapdoor()
                         && d.get("half") == Some("top")
                         && d.get("open") == Some("false") =>
                     {
@@ -5464,31 +5197,12 @@ pub fn environment_tables(
     )
 }
 
-/// Whether a block is a button or a pressure plate of any material. Both are
-/// signal sources whatever their state, and both are `PushReaction.DESTROY`.
-fn is_button_or_plate(name: &str) -> bool {
-    name.ends_with("_button") || name.ends_with("_pressure_plate")
-}
-
 /// The `power` property of an analog emitter.
 fn analog_power(descriptor: &DescriptorRef<'_>) -> Option<u8> {
-    if !descriptor.name.ends_with("_weighted_pressure_plate") && descriptor.name != "minecraft:target" {
+    if descriptor.kind() != "minecraft:weighted_pressure_plate" && descriptor.name != "minecraft:target" {
         return None;
     }
     descriptor.get("power").and_then(|p| p.parse().ok())
-}
-
-/// Whether a button or pressure plate belongs to the *stone* `BlockSetType`
-/// rather than a wooden one. Stone presses for 20 game ticks and its plate
-/// ignores dropped items; wood presses for 30 and senses anything.
-fn is_stone_button(name: &str) -> bool {
-    matches!(
-        name,
-        "minecraft:stone_button"
-            | "minecraft:polished_blackstone_button"
-            | "minecraft:stone_pressure_plate"
-            | "minecraft:polished_blackstone_pressure_plate"
-    )
 }
 
 /// The direction from a lever or button to its support block —
@@ -5508,22 +5222,16 @@ fn lever_attachment(descriptor: &DescriptorRef<'_>) -> Option<Dir> {
 /// against an empty world, which is what `StructureTemplate.addToLists` uses to
 /// decide a placed block's update-pass group.
 pub fn is_collision_full_cube(descriptor: &str) -> bool {
-    is_full_cube(&DescriptorRef::parse(descriptor))
+    physics::descriptor(descriptor).is_some_and(|p| p.collision_full_cube())
 }
 
 /// Whether a block's shape depends on its surroundings (`hasDynamicShape`).
-///
-/// Only the shulker box in this corpus, and it carries a block entity anyway,
-/// so the distinction never changes a group.
 pub fn has_dynamic_shape(descriptor: &str) -> bool {
-    let name = descriptor.split('[').next().unwrap_or(descriptor);
-    is_shulker_box(name)
+    physics::descriptor(descriptor).is_some_and(|p| p.dynamic_shape())
 }
 
-/// Whether a block is a shulker box — any of the sixteen dye colours or the
-/// undyed `minecraft:shulker_box`.
 fn is_shulker_box(name: &str) -> bool {
-    name.ends_with("_shulker_box") || name == "minecraft:shulker_box"
+    physics::descriptor(name).is_some_and(|p| p.kind() == "minecraft:shulker_box")
 }
 
 /// Check a loaded container before settle can trigger its dispenser.
@@ -5689,10 +5397,10 @@ pub fn bucket_pickup(descriptor: &str) -> BucketPickupOutcome {
         // `level=0`; for a flowing level it returns an empty stack and the
         // bucket is ejected instead. That fall-through is legible in the
         // bytecode but no capture of ours exercises it, so it is refused.
-        "minecraft:water" if descriptor.contains("level=0") => {
+        "minecraft:water" if crate::state::prop(descriptor, "level") == Some("0") => {
             BucketPickupOutcome::Yields("minecraft:water_bucket")
         }
-        "minecraft:lava" if descriptor.contains("level=0") => {
+        "minecraft:lava" if crate::state::prop(descriptor, "level") == Some("0") => {
             BucketPickupOutcome::Yields("minecraft:lava_bucket")
         }
         "minecraft:water" | "minecraft:lava" | "minecraft:bubble_column" => {
@@ -5702,7 +5410,7 @@ pub fn bucket_pickup(descriptor: &str) -> BucketPickupOutcome {
         // removing it, and re-checks `canSurvive` afterwards. Unmeasured.
         // `waterlogged=false` is a plain empty return and ejects, which is the
         // measured shape.
-        _ if descriptor.contains("waterlogged=true") => BucketPickupOutcome::Unmeasured,
+        _ if crate::state::prop(descriptor, "waterlogged") == Some("true") => BucketPickupOutcome::Unmeasured,
         _ => BucketPickupOutcome::Ejects,
     }
 }
@@ -5729,271 +5437,205 @@ pub fn dispensable_states(item: &str) -> Vec<String> {
     }
 }
 
-/// The shape of an inert building material, for the two questions the engine
-/// asks about a block that does nothing: does it fill its cell, and does it
-/// carry redstone?
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Decor {
-    /// An ordinary opaque cube: fills the cell, conducts.
-    Cube,
-    /// Fills the cell but its registration calls `isRedstoneConductor(never)`
-    /// — glass and its kin. Conducts nothing.
-    Glassy,
-    /// Not a full cell at all: walls, fences, panes, stairs, carpets. Neither
-    /// conducts nor blocks a hopper.
-    Partial,
-}
-
-/// Classify a block as inert building material, or `None` if the engine has no
-/// business guessing.
+/// Admission policy for material without simulated behaviour. It deliberately
+/// does not decide collision, conduction, or resistance. Those remain state
+/// facts even for an unimplemented block. The registration pass gives explicit
+/// behaviours (including leaves, powder, fences and walls) priority.
 ///
-/// A door is mostly decoration, and refusing a whole build because one cell
-/// holds yellow wool is useless — 20 of 28 real community doors were rejected
-/// that way, several for a single colour. But the gate exists for a reason: a
-/// block wrongly called a conductor silently changes where redstone goes, and
-/// a wrong answer is worse than a refusal. So this names families whose vanilla
-/// answer is not in doubt and leaves everything else unregistered.
-///
-/// Deliberately absent, and still failing loudly:
-/// - **copper bulbs** — they latch on a pulse and a comparator reads them.
-///   They are redstone components wearing a building block's shape.
-/// - **doors, lecterns, cauldrons, campfires** — each has behaviour worth
-///   modelling properly rather than asserting away.
-///
-/// Known simplification: gravity is not simulated, so `sand` and `gravel` are
-/// inert here. A door whose pattern is sand (§5.5) holds its shape while
-/// vanilla would drop an unsupported grain.
-pub(crate) fn decor_kind(name: &str) -> Option<Decor> {
-    let short = name.strip_prefix("minecraft:")?;
-
-    // Blocks the engine implements, or means to, are never decoration however
-    // their name reads. `piston_head` ends in `_head` and would otherwise be
-    // claimed by the head-and-skull family — replacing a piston's arm with a
-    // brick. The registration match already puts material last, but this is
-    // also called straight from `is_full_cube` and `is_conductor`, where no
-    // ordering protects anything.
-    if matches!(
-        short,
-        "piston_head"
-            | "moving_piston"
-            | "piston"
-            | "sticky_piston"
-            | "observer"
-            | "redstone_lamp"
-            | "note_block"
-            | "target"
-            | "lectern"
-    ) || short.ends_with("_door")
-        || short.ends_with("_trapdoor")
-        || short.contains("copper_bulb")
-    {
-        return None;
+/// Keep unknown kinds out, even if they have an ordinary cube's geometry.
+/// These are reviewed vanilla block types and selected decorations from types
+/// where the whole family has not been admitted.
+fn is_material(d: &DescriptorRef<'_>) -> bool {
+    // A fallback block kind alone does not guarantee inert material. A bush
+    // that cannot survive in air, for example, needs a survival update.
+    if matches!(d.kind(), "minecraft:block" | "minecraft:rotated_pillar") {
+        return d.physics.is_some_and(|p| {
+            !p.requires_support() && !p.has_gravity() && !p.signal_source() && !p.has_block_entity()
+        });
     }
-
-    // Unlike crimson and warped roots this fills the whole cell. The
-    // detector rail above it survives a neighbour update (1.20.4).
-    if short == "mangrove_roots" {
-        return Some(Decor::Cube);
-    }
-    // Shapes that plainly do not fill their cell. Checked first: a
-    // `stone_brick_wall` must never be mistaken for the stone family below.
-    //
-    // `_slab` belongs here even though a doubled slab *is* a full cube:
-    // [`is_full_cube`] reads the `type` property and answers that question
-    // state by state. What this function decides is only "is it decoration",
-    // and every slab is.
-    const PARTIAL_SUFFIX: &[&str] = &[
-        "_stairs",
-        "_slab",
-        "_wall",
-        "_fence",
-        "_fence_gate",
-        "_pane",
-        "_carpet",
-        "_sign",
-        "_head",
-        "_skull",
-        "_banner",
-        "_candle",
-        "_lantern",
-        "_bars",
-        "_ladder",
-        "_coral_fan",
-        "_coral_wall_fan",
-        "_coral",
-        "_amethyst_bud",
-        "_sapling",
-        "_mushroom",
-        "_flower",
-        "_tulip",
-        "_orchid",
-        "_bush",
-        "_fern",
-        "_grass",
-        "_vines",
-        "_roots",
-        "_sprouts",
-        "_pot",
-    ];
-    if PARTIAL_SUFFIX.iter().any(|s| short.ends_with(s))
-        // `powder_snow` reads as a full cube and is not one. Its registration is
-        // `Properties.of().dynamicShape().noOcclusion().isRedstoneConductor(Blocks::never)`,
-        // so it never carries redstone; and `PowderSnowBlock.getCollisionShape`
-        // returns `Shapes.empty()` for a placement context, a descending entity
-        // and — the case the state cache uses — a context with a **null**
-        // entity, which is what makes `isCollisionShapeFullBlock` false. A
-        // dispenser can put one of these anywhere (`bucket_dispense.json`), so
-        // the engine needs it whether or not a build was saved with one.
-        || matches!(
-            short,
-            "chain"
-                | "scaffolding"
-                | "iron_bars"
-                | "ladder"
-                | "snow"
-                | "powder_snow"
-                | "end_rod"
-                | "lightning_rod"
-                | "amethyst_cluster"
-                | "torch"
-                | "wall_torch"
-                | "soul_torch"
-                | "soul_wall_torch"
-                | "flower_pot"
-                | "turtle_egg"
-                | "sea_pickle"
-                | "conduit"
-                | "bell"
-                | "glow_lichen"
-        )
-    {
-        // A wall sign is a sign; a player head is a head. Both land here.
-        return Some(Decor::Partial);
-    }
-
-    // Glass and its kin: full cells whose registration refuses to conduct.
-    // The engine already carried `glass`, `white_stained_glass` and
-    // `sea_lantern` from capture-verified builds; these are the rest of the
-    // same families, and `*_leaves` generalises the verified `oak_leaves`.
-    if short.ends_with("_stained_glass")
-        || short.ends_with("_leaves")
-        || matches!(
-            short,
-            "glass" | "tinted_glass" | "ice" | "packed_ice" | "blue_ice" | "sea_lantern"
-        )
-    {
-        return Some(Decor::Glassy);
-    }
-
-    // Ordinary opaque cubes. Dye-colour and wood-species families are matched
-    // by suffix so a new colour never has to be added by hand again — that is
-    // the mistake this whole function exists to stop repeating.
-    const CUBE_SUFFIX: &[&str] = &[
-        "_wool",
-        "_concrete",
-        "_concrete_powder",
-        "_terracotta", // covers `*_glazed_terracotta`
-        "_planks",
-        "_log",
-        "_wood",
-        "_bricks",
-        "_ore",
-        "_nylium",
-        "_wart_block",
-    ];
-    // The rest of the building palette, by family rather than by name — the
-    // same reasoning as CUBE_SUFFIX. A battleship's hull is nothing but
-    // these, and every one of them refusing to register stopped whole builds
-    // from simulating at all.
-    //
-    // `polished_*` and `*sandstone` need care: `polished_blackstone_button`
-    // and friends carry behaviour, and this function is called straight from
-    // `is_full_cube`, where no match ordering protects them. The
-    // partial-shape and behaviour checks above already claimed those, so by
-    // here a `polished_` name is the plain block.
-    // Workstations, furniture and the other block-entity-bearing cubes that
-    // carry no *redstone* behaviour. A player's build is full of them and
-    // each one refusing stopped the whole simulation; none of them can
-    // power, move or observe anything, so inert is the honest answer.
-    if matches!(
-        short,
-        "loom"
-            | "stonecutter"
-            | "heavy_core"
-            | "cartography_table"
-            | "fletching_table"
-            | "smithing_table"
-            | "crafting_table"
-            | "grindstone"
-            | "anvil"
-            | "chipped_anvil"
-            | "damaged_anvil"
-            | "enchanting_table"
-            | "brewing_stand"
-            | "bookshelf"
-            | "chiseled_bookshelf"
-            | "lectern_base"
-            | "beehive"
-            | "bee_nest"
-            | "lodestone"
-            | "respawn_anchor"
-            | "bell_base"
-            | "decorated_pot"
-            | "flower_bed"
-            | "sniffer_egg"
-            | "spawner"
-            | "trial_spawner"
-            | "vault"
-            | "end_portal_frame"
-            | "dragon_egg"
-            | "cake"
-            | "beacon"
-            | "mushroom_stem"
-            | "ochre_froglight"
-            | "pumpkin"
-    ) {
-        return Some(Decor::Cube);
-    }
-    if CUBE_SUFFIX.iter().any(|s| short.ends_with(s))
-        || short.starts_with("stripped_")
-        || short.starts_with("polished_")
-        || short.starts_with("smooth_")
-        || short.starts_with("cut_")
-        || short.starts_with("chiseled_")
-        || short.ends_with("sandstone")
-        || short.ends_with("_block")
-        || short.ends_with("_tiles")
-        || short.ends_with("_pillar")
-        || short.ends_with("_stone")
-        || short.ends_with("_deepslate")
-        || short.ends_with("_basalt")
-        || short.ends_with("_prismarine")
-    {
-        return Some(Decor::Cube);
-    }
-    if matches!(
-        short,
-        // Stone family.
-        "stone" | "granite" | "diorite" | "andesite" | "calcite" | "tuff" | "basalt"
-            | "smooth_basalt" | "deepslate" | "cobbled_deepslate" | "polished_deepslate"
-            | "blackstone" | "polished_blackstone" | "netherrack" | "end_stone"
-            | "dripstone_block" | "obsidian" | "crying_obsidian" | "bricks" | "prismarine"
-            | "purpur_block" | "clay" | "mud" | "snow_block"
-            // Quartz family.
-            | "quartz_block" | "quartz_bricks" | "smooth_quartz" | "chiseled_quartz_block"
-            | "quartz_pillar"
-            // Mineral blocks.
-            | "iron_block" | "gold_block" | "diamond_block" | "emerald_block" | "lapis_block"
-            | "coal_block" | "netherite_block" | "copper_block" | "raw_iron_block"
-            | "raw_gold_block" | "raw_copper_block"
-            // Miscellany that turns up in builds.
-            | "hay_block" | "bone_block" | "sponge" | "wet_sponge" | "dried_kelp_block"
-            | "moss_block" | "glowstone" | "tnt" | "sand" | "red_sand" | "gravel"
-            | "shroomlight" | "sculk" | "amethyst_block" | "budding_amethyst"
-    ) {
-        return Some(Decor::Cube);
-    }
-    None
+    matches!(
+        d.kind(),
+        "minecraft:amethyst"
+            | "minecraft:amethyst_cluster"
+            | "minecraft:anvil"
+            | "minecraft:bamboo_sapling"
+            | "minecraft:banner"
+            | "minecraft:base_coral_fan"
+            | "minecraft:base_coral_plant"
+            | "minecraft:base_coral_wall_fan"
+            | "minecraft:beacon"
+            | "minecraft:beehive"
+            | "minecraft:bell"
+            | "minecraft:bonemealable_feature_placer"
+            | "minecraft:brewing_stand"
+            | "minecraft:budding_amethyst"
+            | "minecraft:cactus_flower"
+            | "minecraft:cake"
+            | "minecraft:carpet"
+            | "minecraft:cartography_table"
+            | "minecraft:cave_vines"
+            | "minecraft:ceiling_hanging_sign"
+            | "minecraft:chiseled_book_shelf"
+            | "minecraft:chorus_flower"
+            | "minecraft:colored_falling"
+            | "minecraft:concrete_powder"
+            | "minecraft:conduit"
+            | "minecraft:coral"
+            | "minecraft:coral_fan"
+            | "minecraft:coral_plant"
+            | "minecraft:coral_wall_fan"
+            | "minecraft:crafting_table"
+            | "minecraft:crying_obsidian"
+            | "minecraft:decorated_pot"
+            | "minecraft:dragon_egg"
+            | "minecraft:drop_experience"
+            | "minecraft:dry_vegetation"
+            | "minecraft:enchantment_table"
+            | "minecraft:end_portal_frame"
+            | "minecraft:end_rod"
+            | "minecraft:fence"
+            | "minecraft:firefly_bush"
+            | "minecraft:glazed_terracotta"
+            | "minecraft:glow_lichen"
+            | "minecraft:grass"
+            | "minecraft:grindstone"
+            | "minecraft:half_transparent"
+            | "minecraft:hanging_roots"
+            | "minecraft:hay"
+            | "minecraft:heavy_core"
+            | "minecraft:huge_mushroom"
+            | "minecraft:ice"
+            | "minecraft:infested_rotated_pillar"
+            | "minecraft:iron_bars"
+            | "minecraft:ladder"
+            | "minecraft:loom"
+            | "minecraft:magma"
+            | "minecraft:mangrove_leaves"
+            | "minecraft:mangrove_roots"
+            | "minecraft:mossy_carpet"
+            | "minecraft:mud"
+            | "minecraft:mushroom"
+            | "minecraft:nether_roots"
+            | "minecraft:nether_sprouts"
+            | "minecraft:netherrack"
+            | "minecraft:nylium"
+            | "minecraft:piglinwallskull"
+            | "minecraft:player_head"
+            | "minecraft:player_wall_head"
+            | "minecraft:powder_snow"
+            | "minecraft:pumpkin"
+            | "minecraft:redstone_ore"
+            | "minecraft:respawn_anchor"
+            | "minecraft:sand"
+            | "minecraft:sapling"
+            | "minecraft:sculk"
+            | "minecraft:sea_pickle"
+            | "minecraft:short_dry_grass"
+            | "minecraft:skull"
+            | "minecraft:slab"
+            | "minecraft:smithing_table"
+            | "minecraft:sniffer_egg"
+            | "minecraft:snow_layer"
+            | "minecraft:spawner"
+            | "minecraft:sponge"
+            | "minecraft:stained_glass"
+            | "minecraft:stained_glass_pane"
+            | "minecraft:stair"
+            | "minecraft:standing_sign"
+            | "minecraft:stonecutter"
+            | "minecraft:sweet_berry_bush"
+            | "minecraft:tall_dry_grass"
+            | "minecraft:tinted_glass"
+            | "minecraft:tinted_particle_leaves"
+            | "minecraft:transparent"
+            | "minecraft:trial_spawner"
+            | "minecraft:turtle_egg"
+            | "minecraft:twisting_vines"
+            | "minecraft:untinted_particle_leaves"
+            | "minecraft:vault"
+            | "minecraft:wall"
+            | "minecraft:wall_banner"
+            | "minecraft:wall_hanging_sign"
+            | "minecraft:wall_sign"
+            | "minecraft:wall_skull"
+            | "minecraft:weathering_copper_bar"
+            | "minecraft:weathering_copper_slab"
+            | "minecraft:weathering_copper_stair"
+            | "minecraft:weathering_lantern"
+            | "minecraft:weeping_vines"
+            | "minecraft:wet_sponge"
+            | "minecraft:wither_skull"
+            | "minecraft:wither_wall_skull"
+            | "minecraft:wool_carpet"
+    ) || matches!(
+        d.name,
+        "minecraft:black_candle"
+            | "minecraft:blue_candle"
+            | "minecraft:blue_orchid"
+            | "minecraft:brown_candle"
+            | "minecraft:chiseled_copper"
+            | "minecraft:copper_block"
+            | "minecraft:cut_copper"
+            | "minecraft:cyan_candle"
+            | "minecraft:flower_pot"
+            | "minecraft:gray_candle"
+            | "minecraft:green_candle"
+            | "minecraft:infested_chiseled_stone_bricks"
+            | "minecraft:infested_cracked_stone_bricks"
+            | "minecraft:infested_mossy_stone_bricks"
+            | "minecraft:infested_stone"
+            | "minecraft:infested_stone_bricks"
+            | "minecraft:jack_o_lantern"
+            | "minecraft:large_fern"
+            | "minecraft:light_blue_candle"
+            | "minecraft:light_gray_candle"
+            | "minecraft:lime_candle"
+            | "minecraft:magenta_candle"
+            | "minecraft:orange_candle"
+            | "minecraft:orange_tulip"
+            | "minecraft:pink_candle"
+            | "minecraft:pink_tulip"
+            | "minecraft:potted_acacia_sapling"
+            | "minecraft:potted_azalea_bush"
+            | "minecraft:potted_birch_sapling"
+            | "minecraft:potted_blue_orchid"
+            | "minecraft:potted_brown_mushroom"
+            | "minecraft:potted_cherry_sapling"
+            | "minecraft:potted_crimson_roots"
+            | "minecraft:potted_dark_oak_sapling"
+            | "minecraft:potted_dead_bush"
+            | "minecraft:potted_fern"
+            | "minecraft:potted_flowering_azalea_bush"
+            | "minecraft:potted_jungle_sapling"
+            | "minecraft:potted_oak_sapling"
+            | "minecraft:potted_orange_tulip"
+            | "minecraft:potted_pale_oak_sapling"
+            | "minecraft:potted_pink_tulip"
+            | "minecraft:potted_poplar_sapling"
+            | "minecraft:potted_red_mushroom"
+            | "minecraft:potted_red_tulip"
+            | "minecraft:potted_spruce_sapling"
+            | "minecraft:potted_warped_roots"
+            | "minecraft:potted_white_tulip"
+            | "minecraft:purple_candle"
+            | "minecraft:red_candle"
+            | "minecraft:red_tulip"
+            | "minecraft:rose_bush"
+            | "minecraft:short_grass"
+            | "minecraft:soul_lantern"
+            | "minecraft:soul_torch"
+            | "minecraft:soul_wall_torch"
+            | "minecraft:tall_grass"
+            | "minecraft:torch"
+            | "minecraft:wall_torch"
+            | "minecraft:waxed_copper_lantern"
+            | "minecraft:waxed_exposed_copper_lantern"
+            | "minecraft:waxed_oxidized_copper_lantern"
+            | "minecraft:waxed_weathered_copper_lantern"
+            | "minecraft:white_candle"
+            | "minecraft:white_tulip"
+            | "minecraft:yellow_candle"
+    )
 }
 
 /// Whether a block belongs to the active component that should be simulated
@@ -6008,16 +5650,12 @@ pub(crate) fn decor_kind(name: &str) -> Option<Decor> {
 pub fn is_simulation_component(descriptor: &str) -> bool {
     use crate::machine_graph::PartKind;
 
-    let name = descriptor
-        .split_once('[')
-        .map_or(descriptor, |(name, _)| name);
-    if matches!(
-        name,
-        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-    ) {
+    let d = DescriptorRef::parse(descriptor);
+    let name = d.name;
+    if d.physics.is_some_and(|p| p.is_air()) {
         return false;
     }
-    if !matches!(crate::machine_graph::classify(descriptor), PartKind::Solid) {
+    if !matches!(crate::machine_graph::classify_with(descriptor, d.physics), PartKind::Solid) {
         return true;
     }
 
@@ -6053,48 +5691,27 @@ pub fn is_simulation_component(descriptor: &str) -> bool {
             | "powered_rail"
             | "activator_rail"
             | "test_block"
-    ) || short.ends_with("shulker_box")
-        || short.ends_with("_door")
-        || short.ends_with("_trapdoor")
-        || short.ends_with("_fence_gate")
-        || cross_kind(name).is_some()
-        || short.ends_with("_wall")
-        || short.contains("copper_bulb")
+    ) || d.kind() == "minecraft:shulker_box"
+        || d.door()
+        || d.trapdoor()
+        || d.kind() == "minecraft:fence_gate"
+        || d.cross_kind().is_some()
+        || d.kind() == "minecraft:wall"
+        || d.bulb()
     {
         return true;
     }
 
-    // `decor_kind` is the engine's conservative catalogue of blocks known to
-    // do nothing. Anything it refuses to call decoration remains part of the
-    // component so a newly supported or modded block is never silently cut
-    // out of local simulation.
-    decor_kind(name).is_none()
+    // Unknown or modded blocks stay visible to the simulation's refusal gate.
+    !is_material(&d)
 }
 
-/// The instrument a block gives a note block sitting on it.
-///
-/// Vanilla reads this from each block's `BlockBehaviour.Properties.instrument`,
-/// a per-block data table. The entries here are **derived from placement
-/// captures** (`--dump-placed`): a note block whose instrument vanilla rewrote
-/// at placement told us what the block below it provides. Anything unlisted
-/// answers `harp`, which is vanilla's own default, so a missing entry surfaces
-/// as a loud trace divergence rather than a quiet wrong note.
-///
-/// Only instruments that do **not** work above a note block are modelled, so
-/// the block above never wins — true for everything in the corpus (the
-/// exceptions are mob heads).
+/// Instrument supplied by a supporting block. Match the instruments for which
+/// `NoteBlock` interns shape-update states. Instruments played by mob heads
+/// above the note block are outside this model.
 pub fn instrument_below(name: &str) -> &'static str {
-    let name = name.split('[').next().unwrap_or(name);
-    match name {
-        "minecraft:observer" => "basedrum",
-        n if n.ends_with("_concrete_powder") => "snare",
-        n if n.ends_with("_concrete") => "basedrum",
-        "minecraft:stone"
-        | "minecraft:smooth_stone"
-        | "minecraft:cobblestone"
-        | "minecraft:obsidian"
-        | "minecraft:quartz_block"
-        | "minecraft:chiseled_quartz_block" => "basedrum",
+    match physics::descriptor(name).map(|p| p.instrument()) {
+        Some(instrument @ ("basedrum" | "snare")) => instrument,
         _ => "harp",
     }
 }
@@ -6323,7 +5940,7 @@ pub fn intern_companions(registry: &mut StateRegistry) {
                 }
                 all
             }
-            n if cross_kind(n).is_some() => {
+            n if descriptor.cross_kind().is_some() => {
                 if !cross_families.insert(n) {
                     continue;
                 }
@@ -6344,7 +5961,7 @@ pub fn intern_companions(registry: &mut StateRegistry) {
             // would exist as a state with no behaviour attached. A leaf pulled
             // to distance 1 by a log then went inert: it could no longer book
             // its own re-check, and the observer watching it never fired again.
-            n if n.ends_with("_wall") => {
+            _ if descriptor.kind() == "minecraft:wall" => {
                 let key = descriptor.with_values([("north", "none"), ("east", "none"),
                     ("south", "none"), ("west", "none"), ("up", "false"), ("waterlogged", "false")]);
                 if !wall_families.insert(key) { continue; }
@@ -6371,16 +5988,12 @@ pub fn intern_companions(registry: &mut StateRegistry) {
                 }
                 all
             }
-            n if n.ends_with("_leaves") => (1u8..=7)
+            _ if descriptor.leaves() => (1u8..=7)
                 .map(|d| descriptor.with("distance", &d.to_string()))
                 .collect(),
-            "minecraft:stone_button"
-            | "minecraft:oak_button"
-            | "minecraft:wither_skeleton_skull"
-            | "minecraft:stone_pressure_plate"
-            | "minecraft:cherry_pressure_plate"
-            | "minecraft:polished_blackstone_pressure_plate"
-            | "minecraft:oak_pressure_plate" => {
+            _ if matches!(descriptor.kind(), "minecraft:button" | "minecraft:pressure_plate")
+                || descriptor.name == "minecraft:wither_skeleton_skull" =>
+            {
                 vec![
                     descriptor.with("powered", "false"),
                     descriptor.with("powered", "true"),
@@ -6405,7 +6018,7 @@ pub fn intern_companions(registry: &mut StateRegistry) {
             // A bulb's `lit` survives losing power, so any of the four
             // `(lit, powered)` pairings is reachable and all four must exist
             // before a behaviour can bind to them.
-            n if n.contains("copper_bulb") => {
+            _ if descriptor.bulb() => {
                 let mut variants = Vec::new();
                 for lit in ["false", "true"] {
                     let with_lit = Descriptor::parse(&descriptor.with("lit", lit));
@@ -6417,7 +6030,7 @@ pub fn intern_companions(registry: &mut StateRegistry) {
             }
             // Doors and fence gates write `open` and `powered` together, as a
             // trapdoor does, but a structure may hold any of the four.
-            n if n.ends_with("_door") || n.ends_with("_fence_gate") => {
+            _ if descriptor.door() || descriptor.kind() == "minecraft:fence_gate" => {
                 let mut variants = Vec::new();
                 for open in ["false", "true"] {
                     let opened = Descriptor::parse(&descriptor.with("open", open));
@@ -6429,7 +6042,7 @@ pub fn intern_companions(registry: &mut StateRegistry) {
             }
             // A trapdoor's power write flips `open` and `powered` together,
             // but a structure may hold any of the four combinations.
-            n if n.ends_with("_trapdoor") => {
+            _ if descriptor.trapdoor() => {
                 let mut variants = Vec::new();
                 for open in ["false", "true"] {
                     let opened = Descriptor::parse(&descriptor.with("open", open));
@@ -6885,8 +6498,8 @@ mod tests {
     fn dust_climbs_a_full_block_and_only_leans_on_a_slab() {
         // `getConnectingSide`: the wire connects *up* a block it can walk onto
         // when dust sits above it, but renders that connection as `up` only
-        // when the block is a full cube. A top slab carries the signal just the
-        // same and stays `side`, which is why a slab staircase looks flat.
+        // when the face touching the wire is sturdy. A top slab carries the
+        // signal and stays `side`, which is why a slab staircase looks flat.
         use crate::wire::WireSide;
         let mut registry = StateRegistry::new();
         for descriptor in [
@@ -7193,7 +6806,7 @@ mod tests {
             "minecraft:pumpkin",
         ] {
             assert!(
-                decor_kind(name).is_some(),
+                is_material(&DescriptorRef::parse(name)),
                 "{name} should be building material"
             );
         }
@@ -7211,9 +6824,8 @@ mod tests {
             "minecraft:glass_pane",
             "minecraft:glow_lichen",
         ] {
-            assert_eq!(
-                decor_kind(name),
-                Some(Decor::Partial),
+            assert!(
+                is_material(&DescriptorRef::parse(name)),
                 "{name} is not a full cell"
             );
             assert!(
@@ -7230,9 +6842,8 @@ mod tests {
             "minecraft:birch_leaves",
             "minecraft:ice",
         ] {
-            assert_eq!(
-                decor_kind(name),
-                Some(Decor::Glassy),
+            assert!(
+                is_material(&DescriptorRef::parse(name)),
                 "{name} is glass-like"
             );
             assert!(
@@ -7311,11 +6922,35 @@ mod tests {
             "minecraft:redstone_lamp",
             "minecraft:iron_door",
         ] {
-            assert_eq!(
-                decor_kind(name),
-                None,
+            assert!(
+                !is_material(&DescriptorRef::parse(name)),
                 "{name} has behaviour worth modelling"
             );
+        }
+    }
+
+    #[test]
+    fn unknown_material_lookalikes_remain_unregistered() {
+        let mut registry = StateRegistry::new();
+        let mut table = BehaviourTable::new();
+        let names = [
+            "example:oak_button[powered=true]",
+            "minecraft:future_block",
+            "minecraft:polished_future",
+            "example:glass_pane",
+            "minecraft:future_stairs",
+            "minecraft:red_shrub",
+            "minecraft:future_shulker_box",
+        ];
+        for name in names {
+            assert!(is_simulation_component(name), "{name}");
+            assert!(!is_collision_full_cube(name), "{name}");
+            assert_eq!(container_slots(name), None, "{name}");
+            registry.intern(name).unwrap();
+        }
+        register_all(&mut registry, &mut table);
+        for name in names {
+            assert!(!table.is_registered(registry.get(name).unwrap()), "{name}");
         }
     }
 

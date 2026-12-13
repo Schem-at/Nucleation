@@ -201,12 +201,26 @@ impl ScriptingSchematic {
     pub fn get_all_blocks(&self) -> Vec<(i32, i32, i32, String)> {
         self.inner
             .iter_blocks()
-            .filter(|(_, bs)| !bs.name.contains("air"))
+            .filter(|(_, bs)| !crate::universal_schematic::is_air(bs.get_name()))
             .map(|(pos, bs)| (pos.x, pos.y, pos.z, bs.to_string()))
             .collect()
     }
 
     pub fn get_region_names(&self) -> Vec<String> {
         self.inner.get_region_names()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ScriptingSchematic;
+
+    #[test]
+    fn get_all_blocks_keeps_stairs_and_custom_ids() {
+        let mut s = ScriptingSchematic::new(None);
+        s.set_block(0, 0, 0, "minecraft:oak_stairs");
+        s.set_block(1, 0, 0, "custom:chair");
+        s.set_block(2, 0, 0, "minecraft:cave_air");
+        assert_eq!(s.get_all_blocks().len(), 2);
     }
 }

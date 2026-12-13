@@ -25,30 +25,32 @@ use nucleation::BlockState;
 ///   * infested blocks look like stone but are a trap,
 ///   * TNT, because a 600k-block course should not be a bomb.
 fn palette() -> BlockPalette {
-    const GRAVITY: &[&str] = &["sand", "gravel", "concrete_powder", "anvil", "scaffolding"];
-    const TECHNICAL: &[&str] = &[
-        "spawner",
-        "command_block",
-        "barrier",
-        "jigsaw",
-        "structure_block",
-        "structure_void",
-        "light",
-        "budding_amethyst",
-        "reinforced_deepslate",
-        "infested",
-        "tnt",
-        "slime_block",
-        "honey_block",
-        "sculk_",
-    ];
     let ids: Vec<&'static str> = nucleation::blockpedia::all_blocks()
         .filter(|f| f.full_cube && !f.transparent)
         .filter(|f| f.emit_light == 0 && !f.has_block_entity)
         .filter(|f| f.extras.color.is_some())
         .filter(|f| {
-            let name = f.id.strip_prefix("minecraft:").unwrap_or(f.id);
-            !GRAVITY.iter().any(|g| name.contains(g)) && !TECHNICAL.iter().any(|t| name.contains(t))
+            !f.has_gravity()
+                && !f.requires_support()
+                && !f.operator_only()
+                && f.id != "minecraft:reinforced_deepslate"
+                && !matches!(
+                    f.kind(),
+                    "minecraft:barrier"
+                        | "minecraft:light"
+                        | "minecraft:structure_void"
+                        | "minecraft:budding_amethyst"
+                        | "minecraft:infested"
+                        | "minecraft:infested_rotated_pillar"
+                        | "minecraft:tnt"
+                        | "minecraft:slime"
+                        | "minecraft:honey"
+                        | "minecraft:sculk_catalyst"
+                        | "minecraft:sculk_sensor"
+                        | "minecraft:calibrated_sculk_sensor"
+                        | "minecraft:sculk_shrieker"
+                        | "minecraft:sculk_vein"
+                )
         })
         .map(|f| f.id)
         .collect();

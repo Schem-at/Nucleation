@@ -744,10 +744,7 @@ fn load_entities_into_schematic(
 }
 
 fn is_air(name: &str) -> bool {
-    matches!(
-        name,
-        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-    )
+    crate::universal_schematic::is_air(name)
 }
 
 pub(crate) fn parse_region_filename(name: &str) -> Option<(i32, i32)> {

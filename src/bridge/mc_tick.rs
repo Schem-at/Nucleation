@@ -50,10 +50,7 @@ const LOCAL_CONTEXT_MARGIN: i32 = 4;
 
 fn block_is_air(block: Option<&crate::BlockState>) -> bool {
     block.is_none_or(|block| {
-        matches!(
-            block.get_name(),
-            "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-        )
+        crate::universal_schematic::is_air(block.get_name())
     })
 }
 
@@ -377,8 +374,10 @@ fn checked_local_bounds(
             mc_tick::machine_graph::PartKind::Piston { .. }
                 | mc_tick::machine_graph::PartKind::Slime
                 | mc_tick::machine_graph::PartKind::Honey
-        ) || descriptor.starts_with("minecraft:moving_piston")
-            || descriptor.starts_with("minecraft:piston_head")
+        ) || matches!(
+            descriptor.split('[').next(),
+            Some("minecraft:moving_piston" | "minecraft:piston_head")
+        )
     };
     let motion_component = is_motion(descriptor)
         || active.iter().any(|&(x, y, z)| {
@@ -788,26 +787,28 @@ pub(crate) fn simulate_placements_into_world(
 /// heads carry block entities too, and losing them changes nothing that
 /// ticks — listing them would bury the two that matter.
 fn needs_block_entity(name: &str) -> bool {
-    let short = name.strip_prefix("minecraft:").unwrap_or(name);
-    matches!(
-        short,
-        "comparator"
-            | "chest"
-            | "trapped_chest"
-            | "barrel"
-            | "hopper"
-            | "dropper"
-            | "dispenser"
-            | "furnace"
-            | "blast_furnace"
-            | "smoker"
-            | "brewing_stand"
-            | "crafter"
-            | "chiseled_bookshelf"
-            | "jukebox"
-            | "lectern"
-            | "decorated_pot"
-    ) || short.ends_with("shulker_box")
+    crate::blockpedia::physics::descriptor(name).is_some_and(|s| {
+        matches!(
+            s.kind(),
+            "minecraft:comparator"
+                | "minecraft:chest"
+                | "minecraft:trapped_chest"
+                | "minecraft:barrel"
+                | "minecraft:hopper"
+                | "minecraft:dropper"
+                | "minecraft:dispenser"
+                | "minecraft:furnace"
+                | "minecraft:blast_furnace"
+                | "minecraft:smoker"
+                | "minecraft:brewing_stand"
+                | "minecraft:crafter"
+                | "minecraft:chiseled_book_shelf"
+                | "minecraft:jukebox"
+                | "minecraft:lectern"
+                | "minecraft:decorated_pot"
+                | "minecraft:shulker_box"
+        )
+    })
 }
 
 /// See [`ffi::TickSimulation::block_entity_audit_json`].
@@ -1177,12 +1178,28 @@ pub(crate) fn ensure_state_interned(
     Ok(id)
 }
 
-fn is_named(descriptor: &str, needle: &str) -> bool {
-    descriptor
-        .split('[')
-        .next()
-        .unwrap_or(descriptor)
-        .contains(needle)
+/// Event summary categories are defined by the public API. A transition
+/// between categories counts once in each category.
+fn event_classes(descriptor: &str) -> (bool, bool) {
+    match crate::blockpedia::physics::descriptor(descriptor).map(|s| s.kind()) {
+        Some("minecraft:piston_base" | "minecraft:piston_head" | "minecraft:moving_piston") => {
+            (true, false)
+        }
+        Some(
+            "minecraft:redstone_wire"
+            | "minecraft:redstone_torch"
+            | "minecraft:redstone_wall_torch"
+            | "minecraft:repeater"
+            | "minecraft:comparator"
+            | "minecraft:observer"
+            | "minecraft:redstone_lamp"
+            | "minecraft:lever"
+            | "minecraft:button"
+            | "minecraft:pressure_plate"
+            | "minecraft:weighted_pressure_plate",
+        ) => (false, true),
+        _ => (false, false),
+    }
 }
 
 /// One pass over the world: (non-air count, center-of-mass x, min x, max x).
@@ -2648,22 +2665,10 @@ pub mod ffi {
                 let to = self.sim.registry().descriptor(change.to).unwrap_or("");
                 let row = rows.entry(change.tick).or_default();
                 row.changes += 1;
-                let named =
-                    |needle: &str| super::is_named(from, needle) || super::is_named(to, needle);
-                if named("piston") {
-                    row.piston += 1;
-                }
-                if named("redstone")
-                    || named("repeater")
-                    || named("comparator")
-                    || named("observer")
-                    || named("lever")
-                    || named("button")
-                    || named("pressure_plate")
-                    || named("lamp")
-                {
-                    row.redstone += 1;
-                }
+                let a = super::event_classes(from);
+                let b = super::event_classes(to);
+                row.piston += u32::from(a.0 || b.0);
+                row.redstone += u32::from(a.1 || b.1);
             }
             let mut json = String::from("[");
             for (i, (tick, row)) in rows.iter().enumerate() {
@@ -2933,6 +2938,17 @@ mod tests {
         to_gametest_snbt,
     };
     use crate::{BlockState, UniversalSchematic};
+
+    #[test]
+    fn events_and_container_audits_require_registered_types() {
+        assert_eq!(super::event_classes("minecraft:piston_head"), (true, false));
+        assert_eq!(super::event_classes("minecraft:stone_button"), (false, true));
+        assert_eq!(super::event_classes("minecraft:redstone_ore"), (false, false));
+        assert_eq!(super::event_classes("other:piston"), (false, false));
+        assert!(needs_block_entity("minecraft:red_shulker_box"));
+        assert!(needs_block_entity("minecraft:chiseled_bookshelf"));
+        assert!(!needs_block_entity("other:red_shulker_box"));
+    }
 
     /// `{simulate=true}` places through the engine: a wire set next to a
     /// redstone block comes back with its real power and connections, not the

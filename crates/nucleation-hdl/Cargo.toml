@@ -6,10 +6,11 @@ description = "HDL -> redstone: BLIF to a sim-verified dual-rail PLA build (port
 license = "MIT"
 
 # The core compile path (BLIF parse -> logic prep -> PLA geometry) is
-# dependency-free and wasm-clean on purpose: it is the piece the browser
-# pipeline (YoWASP yosys -> this crate) needs. Verification against the tick
+# wasm-clean and uses only offline Blockpedia tables. The browser
+# pipeline (YoWASP yosys -> this crate) uses it. Verification against the tick
 # engine is opt-in behind `mc-tick`, exactly like nucleation's own gate.
 [dependencies]
+blockpedia-core = { path = "../blockpedia-core" }
 mc-tick = { path = "../mc-tick", version = "0.1.0", optional = true }
 
 [features]

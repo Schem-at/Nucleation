@@ -2588,18 +2588,13 @@ impl Region {
     }
 
     /// Compute the tight inclusive `[min, max]` bounds of all non-air blocks
-    /// (excluding `minecraft:air`, `minecraft:cave_air`, `minecraft:void_air`)
-    /// without allocating a point list.
+    /// (per [`crate::universal_schematic::is_air`]) without allocating a point list.
     pub(crate) fn solid_non_air_bounds(&self) -> Option<([i32; 3], [i32; 3])> {
         if self.non_air_count == 0 {
             return None;
         }
         let has_extra_air = self.palette.iter().enumerate().any(|(i, b)| {
-            i as u32 != self.cached_air_index
-                && matches!(
-                    b.name.as_str(),
-                    "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-                )
+            i as u32 != self.cached_air_index && crate::universal_schematic::is_air(b.name.as_str())
         });
         if !has_extra_air {
             let b = self.tight_bounds.as_ref()?;
@@ -2608,12 +2603,7 @@ impl Region {
         let is_solid: Vec<bool> = self
             .palette
             .iter()
-            .map(|b| {
-                !matches!(
-                    b.name.as_str(),
-                    "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-                )
-            })
+            .map(|b| !crate::universal_schematic::is_air(b.name.as_str()))
             .collect();
         let scan = self.tight_bounds.as_ref().unwrap_or(&self.bbox);
         let mut min = [i32::MAX; 3];
@@ -2640,7 +2630,7 @@ impl Region {
         found.then_some((min, max))
     }
 
-    /// Stamp all non-air blocks (excluding `minecraft:air`, `cave_air`, `void_air`)
+    /// Stamp all non-air blocks (per [`crate::universal_schematic::is_air`])
     /// into a flat `mask[ix + dims[0] * (iz + dims[2] * iy)]` rooted at `orig`.
     pub(crate) fn stamp_solid_mask(&self, orig: [i32; 3], dims: [usize; 3], mask: &mut [bool]) {
         if self.non_air_count == 0 {
@@ -2649,12 +2639,7 @@ impl Region {
         let is_solid: Vec<bool> = self
             .palette
             .iter()
-            .map(|b| {
-                !matches!(
-                    b.name.as_str(),
-                    "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-                )
-            })
+            .map(|b| !crate::universal_schematic::is_air(b.name.as_str()))
             .collect();
         let air = self.cached_air_index;
         let simple_air_only = is_solid

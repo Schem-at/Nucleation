@@ -6,10 +6,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut hits: Vec<(i32, i32, i32, String)> = Vec::new();
     for (pos, state) in schematic.iter_blocks() {
         let name = state.get_name();
-        if name.ends_with("barrel")
-            || name.ends_with("sticky_piston")
-            || name.ends_with("comparator")
-        {
+        if matches!(
+            name,
+            "minecraft:barrel" | "minecraft:sticky_piston" | "minecraft:comparator"
+        ) {
             hits.push((pos.x, pos.y, pos.z, name.to_string()));
         }
     }

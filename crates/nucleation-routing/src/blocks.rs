@@ -22,11 +22,11 @@ pub const LAMP: &str = "minecraft:redstone_lamp[lit=false]";
 /// Floor lever, off.
 pub const LEVER_OFF: &str = "minecraft:lever[face=floor,facing=north,powered=false]";
 
-/// Substring hints that mark a block as a full solid conductor. Matches the
-/// Python checkers: stone, lamps, and every concrete colour.
+/// Legacy Python checker hints, retained for API compatibility. Use
+/// [`is_solid_block`] to check conductivity for an actual state.
 pub const SOLID_HINTS: [&str; 3] = ["minecraft:stone", "redstone_lamp", "concrete"];
 
-/// Substring key identifying dust.
+/// Unqualified block identifier for dust.
 pub const DUST_KEY: &str = "redstone_wire";
 
 /// Role colouring for structural blocks (purely cosmetic; concrete conducts
@@ -69,29 +69,45 @@ pub fn is_sturdy_support(block: &str) -> bool {
     crate::transport::sturdy(Some(block))
 }
 
+/// Read the vanilla id, leaving foreign namespaces intact. A block id may
+/// also occur in an unrelated block's property values.
+pub(crate) fn name(block: &str) -> &str {
+    let id = block.split_once('[').map_or(block, |(id, _)| id);
+    id.strip_prefix("minecraft:").unwrap_or(id)
+}
+
+/// Read an exact property key from a block state descriptor.
+pub fn property<'a>(block: &'a str, key: &str) -> Option<&'a str> {
+    let (_, states) = block.split_once('[')?;
+    states.strip_suffix(']')?.split(',').find_map(|entry| {
+        let (k, value) = entry.split_once('=')?;
+        (k == key).then_some(value)
+    })
+}
+
 /// Whether a block string is redstone dust.
 pub fn is_dust(block: &str) -> bool {
-    block.contains(DUST_KEY)
+    name(block) == DUST_KEY
 }
 
 /// Whether a block string is a repeater.
 pub fn is_repeater(block: &str) -> bool {
-    block.contains("minecraft:repeater")
+    name(block) == "repeater"
 }
 
 /// Whether a block string is a comparator.
 pub fn is_comparator(block: &str) -> bool {
-    block.contains("minecraft:comparator")
+    name(block) == "comparator"
 }
 
 /// Whether a block string is a standing or wall redstone torch.
 pub fn is_torch(block: &str) -> bool {
-    block.contains("redstone_torch") || block.contains("redstone_wall_torch")
+    matches!(name(block), "redstone_torch" | "redstone_wall_torch")
 }
 
 /// Whether a block string is a lever.
 pub fn is_lever(block: &str) -> bool {
-    block.contains("minecraft:lever")
+    name(block) == "lever"
 }
 
 /// A repeater whose INPUT side is `input_from`; it outputs the opposite way.
@@ -112,10 +128,7 @@ pub fn wall_torch(face_dir: &str, lit: bool) -> String {
 
 /// Extract a `facing=` property value from a block string.
 pub fn facing_of(block: &str) -> Option<&str> {
-    let idx = block.find("facing=")?;
-    let rest = &block[idx + "facing=".len()..];
-    let end = rest.find([',', ']']).unwrap_or(rest.len());
-    Some(&rest[..end])
+    property(block, "facing")
 }
 
 /// The unit vector a facing name denotes: north = -z, south = +z,
@@ -144,19 +157,25 @@ pub fn facing_name(dx: i32, dz: i32) -> Option<&'static str> {
 
 /// The repeater delay in redstone ticks parsed from its state string.
 pub fn repeater_delay(block: &str) -> u32 {
-    block
-        .find("delay=")
-        .and_then(|i| {
-            let rest = &block[i + "delay=".len()..];
-            let end = rest.find([',', ']']).unwrap_or(rest.len());
-            rest[..end].parse::<u32>().ok()
-        })
+    property(block, "delay")
+        .and_then(|v| v.parse().ok())
         .unwrap_or(1)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn descriptor_keys_and_block_ids_are_exact() {
+        let other = "custom:redstone_wire[not_facing=west,model=minecraft:repeater]";
+        assert!(!is_dust(other));
+        assert!(!is_repeater(other));
+        assert_eq!(facing_of(other), None);
+        assert!(!is_torch("minecraft:redstone_torchflower"));
+        assert!(!is_lever("minecraft:lever_arm"));
+        assert_eq!(repeater_delay("minecraft:repeater[old_delay=4,delay=2]"), 2);
+    }
 
     #[test]
     fn facing_parse_and_vectors() {

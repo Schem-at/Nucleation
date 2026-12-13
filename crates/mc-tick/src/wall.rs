@@ -169,14 +169,15 @@ pub(crate) fn boxes(d: &crate::vanilla::Descriptor, full_cube: bool) -> Vec<Shap
             return crate::piston::head_shape_boxes(facing, d.flag("short")).to_vec();
         }
     }
-    if n.ends_with("_slab") {
+    let physics = d.physics();
+    if physics.is_some_and(|p| p.has_tag("minecraft:slabs")) {
         return match d.get("type") {
             Some("top") => vec![([0., 0.5, 0.], [1.; 3])],
             Some("double") => vec![([0.; 3], [1.; 3])],
             _ => vec![([0.; 3], [1., 0.5, 1.])],
         };
     }
-    if n.ends_with("_trapdoor") {
+    if physics.is_some_and(|p| p.has_tag("minecraft:trapdoors")) {
         let mut lo = [0.; 3];
         let mut hi = [1.; 3];
         if d.flag("open") {
@@ -194,7 +195,7 @@ pub(crate) fn boxes(d: &crate::vanilla::Descriptor, full_cube: bool) -> Vec<Shap
         }
         return vec![(lo, hi)];
     }
-    if n.ends_with("_wall") {
+    if physics.is_some_and(|p| p.has_tag("minecraft:walls")) {
         let mut boxes = Vec::new();
         if d.flag("up") {
             boxes.push(([0.25, 0., 0.25], [0.75, 1.5, 0.75]));

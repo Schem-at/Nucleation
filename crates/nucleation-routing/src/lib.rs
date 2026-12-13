@@ -31,6 +31,10 @@
 //! - [`sta`]: static timing (torch 1 rt, repeater delay, dust free) over
 //!   `pnr-core`'s delay DAG.
 
+// Shared with the schematic loader, with no dependency on the full library.
+#[doc(hidden)]
+pub use blockpedia_core as blockpedia;
+
 pub mod audit;
 pub mod blocks;
 pub mod budget;

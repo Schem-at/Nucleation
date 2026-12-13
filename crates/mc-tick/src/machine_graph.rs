@@ -56,7 +56,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::piston::{adheres, resolve_pull, resolve_push, Movability, Sticky};
 use crate::pos::{Dir, Pos, ALL_DIRS};
-use crate::state::{StateId, StateRegistry};
+use crate::state::{block_name, prop, StateId, StateRegistry};
 use crate::world::World;
 
 /// How many device subsets the engine search will consider before giving up.
@@ -104,28 +104,6 @@ pub enum PartKind {
     Solid,
 }
 
-/// Block names that emit or carry a redstone signal of their own.
-///
-/// Deliberately generous: a name missed here becomes [`PartKind::Solid`], and a
-/// solid still conducts in the power over-approximation, so a miss costs
-/// precision and never soundness.
-const SOURCE_NAMES: &[&str] = &[
-    "minecraft:redstone_block",
-    "minecraft:redstone_wire",
-    "minecraft:redstone_torch",
-    "minecraft:redstone_wall_torch",
-    "minecraft:repeater",
-    "minecraft:comparator",
-    "minecraft:lever",
-    "minecraft:daylight_detector",
-    "minecraft:target",
-    "minecraft:trapped_chest",
-    "minecraft:detector_rail",
-    "minecraft:sculk_sensor",
-    "minecraft:calibrated_sculk_sensor",
-    "minecraft:lightning_rod",
-];
-
 /// One row per block state: what it is, structurally.
 #[derive(Debug, Clone, Default)]
 pub struct PartTable {
@@ -166,15 +144,6 @@ impl PartTable {
     }
 }
 
-/// Read a blockstate property out of a descriptor's `[k=v,...]` tail.
-fn prop<'a>(descriptor: &'a str, key: &str) -> Option<&'a str> {
-    let tail = descriptor.split_once('[')?.1.trim_end_matches(']');
-    tail.split(',').find_map(|kv| {
-        let (k, v) = kv.split_once('=')?;
-        (k.trim() == key).then(|| v.trim())
-    })
-}
-
 /// Parse a facing name. Defaults to north so a malformed descriptor cannot
 /// panic mid-search; a wrong facing costs precision, never soundness, because
 /// every rejection also requires a resolved [`crate::piston::PushPlan`].
@@ -191,7 +160,14 @@ fn parse_dir(name: Option<&str>) -> Dir {
 
 /// Classify one blockstate descriptor.
 pub fn classify(descriptor: &str) -> PartKind {
-    let name = descriptor.split_once('[').map_or(descriptor, |(n, _)| n);
+    classify_with(descriptor, crate::blockpedia::physics::descriptor(descriptor))
+}
+
+pub(crate) fn classify_with(
+    descriptor: &str,
+    physics: Option<crate::blockpedia::physics::Physics>,
+) -> PartKind {
+    let name = block_name(descriptor);
     match name {
         "minecraft:sticky_piston" | "minecraft:piston" => PartKind::Piston {
             sticky: name == "minecraft:sticky_piston",
@@ -203,8 +179,7 @@ pub fn classify(descriptor: &str) -> PartKind {
         },
         "minecraft:slime_block" => PartKind::Slime,
         "minecraft:honey_block" => PartKind::Honey,
-        _ if SOURCE_NAMES.contains(&name) => PartKind::Source,
-        _ if name.ends_with("_button") || name.ends_with("_pressure_plate") => PartKind::Source,
+        _ if physics.is_some_and(|p| p.signal_source()) => PartKind::Source,
         _ => PartKind::Solid,
     }
 }

@@ -352,10 +352,7 @@ impl ChunkSource for CompositeChunkSource {
                     ChunkOverlayMode::KeepExisting => chunk
                         .get_block(x, y, z)
                         .map(|existing| {
-                            matches!(
-                                existing.get_name(),
-                                "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-                            )
+                            crate::universal_schematic::is_air(existing.get_name())
                         })
                         .unwrap_or(true),
                 };
@@ -390,10 +387,7 @@ impl SectionAccumulator {
     }
 
     fn set(&mut self, local_x: usize, local_y: usize, local_z: usize, block: BlockState) {
-        if matches!(
-            block.get_name(),
-            "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-        ) {
+        if crate::universal_schematic::is_air(block.get_name()) {
             return;
         }
         let palette_index = if let Some(index) = self.palette_indices.get(&block) {
@@ -483,10 +477,7 @@ impl ProjectedFootprintChunkSource {
                 ));
             }
             if footprint.block.is_empty()
-                || matches!(
-                    footprint.block.as_str(),
-                    "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-                )
+                || crate::universal_schematic::is_air(footprint.block.as_str())
             {
                 return Err(WorldGenerationError::InvalidProjectedFootprints(
                     "footprint block must be non-air".to_string(),
@@ -555,10 +546,7 @@ impl ProjectedFootprintChunkSource {
         let base_block = match base_block {
             Some(block)
                 if block.is_empty()
-                    || matches!(
-                        block.as_str(),
-                        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-                    ) =>
+                    || crate::universal_schematic::is_air(block.as_str()) =>
             {
                 return Err(WorldGenerationError::InvalidProjectedFootprints(
                     "base block must be non-air".to_string(),

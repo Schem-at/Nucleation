@@ -258,12 +258,13 @@ impl McTickBackend {
     /// Signal strength a settled block state reports: wire `power=N`,
     /// otherwise `powered=true` / `lit=true` count as full strength.
     fn power_of(descriptor: &str) -> u8 {
-        if let Some(idx) = descriptor.find("power=") {
-            let tail = &descriptor[idx + "power=".len()..];
-            let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
-            return digits.parse().unwrap_or(0);
+        use crate::tick_adapter::property;
+        if let Some(power) = property(descriptor, "power") {
+            return power.parse().unwrap_or(0);
         }
-        if descriptor.contains("powered=true") || descriptor.contains("lit=true") {
+        if property(descriptor, "powered") == Some("true")
+            || property(descriptor, "lit") == Some("true")
+        {
             15
         } else {
             0
@@ -285,14 +286,14 @@ impl SimBackend for McTickBackend {
         for (&pos, &nib) in positions.iter().zip(nibbles) {
             let p = self.sim_pos(pos);
             let descriptor = self.descriptor_at(p);
-            if !descriptor.contains("lever") {
+            if descriptor.split('[').next() != Some("minecraft:lever") {
                 return Err(format!(
                     "mc-tick has no signal injection: input bit at ({}, {}, {}) must be a \
                      lever, found `{descriptor}`",
                     pos.0, pos.1, pos.2
                 ));
             }
-            let current = descriptor.contains("powered=true");
+            let current = crate::tick_adapter::property(descriptor, "powered") == Some("true");
             let target = nib > 0;
             if current != target {
                 // Toggle-to-target: flip only when the state differs, and

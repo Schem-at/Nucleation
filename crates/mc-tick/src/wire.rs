@@ -63,12 +63,15 @@ pub trait WireWorld: Send + Sync {
     /// `from` is the direction from the wire toward it; `None` asks the
     /// direction-agnostic question the diagonal checks use.
     fn should_connect_to(&self, world: &World, pos: Pos, from: Option<Dir>) -> bool;
-    /// `canSurviveOn`: whether dust could sit on the block at `pos`, which is
-    /// also what decides whether it can climb it.
+    /// Whether dust can climb this neighbour, including the trapdoor case.
     fn sturdy_up(&self, world: &World, pos: Pos) -> bool;
-    /// `isCollisionShapeFullBlock`: a wire climbing a *full* block renders as
-    /// `up`; climbing anything shallower stays `side`.
+    /// Whether the block fills the cell with its collision shape.
     fn full_block(&self, world: &World, pos: Pos) -> bool;
+    /// Whether the horizontal face back toward the wire supports an `up`
+    /// connection. Rule sets without per-face data retain their cube check.
+    fn wire_side_sturdy(&self, world: &World, pos: Pos, _face: Dir) -> bool {
+        self.full_block(world, pos)
+    }
 
     /// `getIncomingWireSignal`: the strongest neighbouring wire, minus one.
     ///
@@ -132,7 +135,7 @@ pub fn connecting_side(
         && rules.sturdy_up(world, side)
         && rules.should_connect_to(world, side.offset(Dir::Up), None);
     if climbs {
-        let out = if rules.full_block(world, side) {
+        let out = if rules.wire_side_sturdy(world, side, dir.opposite()) {
             WireSide::Up
         } else {
             WireSide::Side
@@ -187,12 +190,12 @@ fn trace_side(
     let side = pos.offset(dir);
     eprintln!(
         "[side] {:?} {dir:?} -> {out:?} via {}  canUp={can_connect_up} sturdyUp={} aboveConnects={} \
-full={} sideConnects={} cond={} belowConnects={}",
+sturdyFace={} sideConnects={} cond={} belowConnects={}",
         (pos.x, pos.y, pos.z),
         if climbed { "climb" } else { "flat" },
         rules.sturdy_up(world, side),
         rules.should_connect_to(world, side.offset(Dir::Up), None),
-        rules.full_block(world, side),
+        rules.wire_side_sturdy(world, side, dir.opposite()),
         rules.should_connect_to(world, side, Some(dir)),
         rules.conductor(world, side),
         rules.should_connect_to(world, side.offset(Dir::Down), None),
@@ -246,14 +249,15 @@ fn connecting_side_vanilla(
     dir: Dir,
     can_connect_up: bool,
 ) -> WireSide {
-    use crate::vanilla::{INFO_CONDUCTOR, INFO_FULL_CUBE, INFO_STURDY_UP, INFO_WIRE};
+    use crate::vanilla::{INFO_CONDUCTOR, INFO_STURDY_UP, INFO_WIRE};
     let side = pos.offset(dir);
-    let side_info = rules.info(world.get(side));
+    let side_state = world.get(side);
+    let side_info = rules.info(side_state);
     let climbs = can_connect_up
         && (side_info & INFO_STURDY_UP != 0)
         && (rules.info(world.get(side.offset(Dir::Up))) & INFO_WIRE != 0);
     if climbs {
-        let out = if side_info & INFO_FULL_CUBE != 0 {
+        let out = if rules.sturdy_face(side_state, dir.opposite()) {
             WireSide::Up
         } else {
             WireSide::Side
@@ -263,7 +267,7 @@ fn connecting_side_vanilla(
         }
         return out;
     }
-    let out = if !rules.should_connect_info(side_info, Some(dir))
+    let out = if !rules.wire_connects(side_state, dir)
         && ((side_info & INFO_CONDUCTOR != 0)
             || (rules.info(world.get(side.offset(Dir::Down))) & INFO_WIRE == 0))
     {
@@ -892,6 +896,37 @@ impl<R: WireWorld + Clone + 'static> BlockBehaviour for Wire<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn climb_uses_the_stair_face_touching_the_wire() {
+        use crate::{BehaviourTable, Bounds, StateRegistry};
+        let mut states = StateRegistry::new();
+        let wire = states.intern("minecraft:redstone_wire[power=0]").unwrap();
+        let mut fixtures = Vec::new();
+        for dir in WIRE_SIDES {
+            for facing in WIRE_SIDES {
+                let stair = states
+                    .intern(&format!(
+                        "minecraft:oak_stairs[facing={},half=top,shape=straight,waterlogged=false]",
+                        facing.name()
+                    ))
+                    .unwrap();
+                fixtures.push((dir, facing, stair));
+            }
+        }
+        let rules = crate::vanilla::register_all(&mut states, &mut BehaviourTable::new());
+        let pos = Pos::new(0, 0, 0);
+        for (dir, facing, stair) in fixtures {
+            let mut world = World::new(Bounds::new(Pos::new(-1, -1, -1), Pos::new(1, 1, 1)));
+            let side = pos.offset(dir);
+            world.set(pos, wire);
+            world.set(side, stair);
+            world.set(side.offset(Dir::Up), wire);
+            let expected = if facing == dir.opposite() { WireSide::Up } else { WireSide::Side };
+            assert_eq!(connecting_side(&rules, &world, pos, dir, true), expected);
+            assert_eq!(connecting_side_vanilla(&rules, &world, pos, dir, true), expected);
+        }
+    }
 
     #[test]
     fn the_hash_order_matches_javas_buckets() {

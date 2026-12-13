@@ -19,7 +19,11 @@
 //! - [`verify`] (feature `mc-tick`): exhaustive/sampled in-sim verification
 //!   against the pure-Rust prim-graph eval, with lever discipline.
 //!
-//! The core compile path has zero dependencies and is wasm-clean.
+//! The core compile path uses offline Blockpedia tables and runs on wasm.
+
+// Shared with the schematic loader, with no dependency on the full library.
+#[doc(hidden)]
+pub use blockpedia_core as blockpedia;
 
 pub mod blif;
 pub mod contract;

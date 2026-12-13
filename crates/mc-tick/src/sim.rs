@@ -19,7 +19,7 @@ use crate::phase::{Phase, PHASE_ORDER};
 
 /// Whether a state descriptor names a comparator.
 fn is_comparator(descriptor: &str) -> bool {
-    descriptor.starts_with("minecraft:comparator")
+    crate::state::block_name(descriptor) == "minecraft:comparator"
 }
 
 use crate::pos::{Bounds, Dir, Pos};
@@ -1546,8 +1546,8 @@ impl Simulation {
                             .unwrap_or("");
                         // `ActivatorRailBlock` → `activateMinecart(powered)`
                         // → `MinecartTNT.primeFuse`: 80 ticks.
-                        if descriptor.starts_with("minecraft:activator_rail")
-                            && descriptor.contains("powered=true")
+                        if crate::state::block_name(descriptor) == "minecraft:activator_rail"
+                            && crate::state::prop(descriptor, "powered") == Some("true")
                         {
                             cart.fuse = Some(80);
                         }

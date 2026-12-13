@@ -31,7 +31,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let barrels: Vec<BlockEntity> = schematic
         .get_block_entities_as_list()
         .into_iter()
-        .filter(|entity| entity.id.ends_with("barrel") || entity.id.ends_with("chest"))
+        .filter(|entity| {
+            nucleation::blockpedia::physics::descriptor(&entity.id).is_some_and(|s| {
+                matches!(
+                    s.kind(),
+                    "minecraft:barrel"
+                        | "minecraft:chest"
+                        | "minecraft:trapped_chest"
+                        | "minecraft:ender_chest"
+                        | "minecraft:copper_chest"
+                        | "minecraft:weathering_copper_chest"
+                )
+            })
+        })
         .collect();
 
     if barrels.is_empty() {
@@ -86,7 +98,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let comparators: Vec<BlockEntity> = schematic
         .get_block_entities_as_list()
         .into_iter()
-        .filter(|entity| entity.id.ends_with("comparator"))
+        .filter(|entity| matches!(entity.id.as_str(), "minecraft:comparator" | "comparator"))
         .collect();
     for mut entity in comparators {
         let position = BlockPosition {

@@ -40,7 +40,7 @@ impl Reading {
             }
             let descriptor = state(sim, id);
             match descriptor.split('[').next().unwrap_or(descriptor) {
-                "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air" => {}
+                name if nucleation::blockpedia::physics::is_air(name) => {}
                 "minecraft:moving_piston" => {
                     count += 1;
                     moving = true;

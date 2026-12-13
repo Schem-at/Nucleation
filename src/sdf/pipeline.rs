@@ -498,10 +498,7 @@ impl CompiledPipeline {
             for (x, y, z, local_id) in all_scatter {
                 let existing = schematic.get_block(x, y, z);
                 let is_air = existing.is_none_or(|b| {
-                    matches!(
-                        b.get_name(),
-                        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-                    )
+                    crate::universal_schematic::is_air(b.get_name())
                 });
                 if is_air {
                     schematic.set_block(x, y, z, &self.block_table.blocks[local_id as usize]);

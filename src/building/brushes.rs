@@ -296,20 +296,18 @@ impl BlockPalette {
     /// Create a palette containing only concrete blocks (full cubes: not
     /// powder, slabs or stairs)
     pub fn new_concrete() -> Self {
-        Self::new_filtered(|f| {
-            f.id.contains("concrete") && !f.id.contains("powder") && f.is_full_cube()
-        })
+        Self::new_filtered(|f| f.has_tag("concrete") && f.is_full_cube())
     }
 
     /// Create a palette containing only wool blocks (full cubes: not slabs
     /// or stairs)
     pub fn new_wool() -> Self {
-        Self::new_filtered(|f| f.id.contains("wool") && f.is_full_cube())
+        Self::new_filtered(|f| f.has_tag("wool") && f.is_full_cube())
     }
 
     /// Create a palette containing only terracotta blocks
     pub fn new_terracotta() -> Self {
-        Self::new_filtered(|f| f.id.contains("terracotta") && !f.id.contains("glazed"))
+        Self::new_filtered(|f| f.has_tag("terracotta"))
     }
 
     /// Create a palette of genuinely gray blocks: opaque full cubes whose
@@ -320,7 +318,7 @@ impl BlockPalette {
     /// neutral blocks with other names.
     pub fn new_grayscale() -> Self {
         Self::new_filtered(|f| {
-            if !f.is_full_cube() || f.transparent || f.id.contains("glazed") {
+            if !f.is_full_cube() || f.transparent || f.has_tag("glazed_terracotta") {
                 return false;
             }
             match &f.extras.color {
@@ -336,7 +334,7 @@ impl BlockPalette {
     /// Create a palette of the planks family — a natural light→dark wood
     /// ramp for gradients.
     pub fn new_wood() -> Self {
-        Self::new_filtered(|f| f.id.ends_with("_planks") || f.id == "minecraft:bamboo_mosaic")
+        Self::new_filtered(|f| f.has_tag("planks") || f.id == "minecraft:bamboo_mosaic")
     }
 
     /// Raw `(color, block_id)` entries for fast bulk color quantizers.

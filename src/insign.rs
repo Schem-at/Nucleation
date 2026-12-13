@@ -79,8 +79,14 @@ pub fn extract_signs(schematic: &UniversalSchematic) -> Vec<SignInput> {
 
     for region in all_regions.values() {
         for (pos, block_entity) in region.block_entities.iter() {
-            // Check if this is a sign block entity
-            if block_entity.id.contains("sign") {
+            // Writers use both the block entity type and the actual block ID.
+            let id = block_entity.id.as_str();
+            if matches!(
+                id.strip_prefix("minecraft:").unwrap_or(id),
+                "sign" | "wall_sign" | "hanging_sign" | "wall_hanging_sign"
+            ) || crate::blockpedia::physics::descriptor(id)
+                .is_some_and(|s| s.has_tag("minecraft:all_signs"))
+            {
                 if let Some(text) = extract_sign_text(block_entity) {
                     signs.push(SignInput {
                         pos: [pos.0, pos.1, pos.2],

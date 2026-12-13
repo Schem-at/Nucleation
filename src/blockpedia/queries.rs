@@ -114,61 +114,86 @@ where
         .count()
 }
 
-/// Get block families - groups of related blocks
-pub fn get_block_families() -> HashMap<String, Vec<String>> {
-    let mut families = HashMap::new();
-
-    for block in BLOCKS.values() {
-        let id = block.id();
-
-        // Extract family name from block ID
-        // minecraft:oak_stairs -> stairs
-        // minecraft:red_wool -> wool
-        // minecraft:stone_brick_slab -> slab
-
-        if let Some(colon_pos) = id.find(':') {
-            let name_part = &id[colon_pos + 1..];
-
-            // Common patterns for families
-            let family_name = if name_part.ends_with("_stairs") {
-                "stairs"
-            } else if name_part.ends_with("_slab") {
-                "slab"
-            } else if name_part.ends_with("_wool") {
-                "wool"
-            } else if name_part.ends_with("_log") {
-                "log"
-            } else if name_part.ends_with("_planks") {
-                "planks"
-            } else if name_part.ends_with("_leaves") {
-                "leaves"
-            } else if name_part.ends_with("_door") {
-                "door"
-            } else if name_part.ends_with("_fence") {
-                "fence"
-            } else if name_part.ends_with("_wall") {
-                "wall"
-            } else if name_part.contains("_wood") {
-                "wood"
-            } else if name_part.contains("stone") && !name_part.contains("redstone") {
-                "stone"
-            } else {
-                // For blocks that don't match patterns, use the full name
-                name_part
-            };
-
-            families
-                .entry(family_name.to_string())
-                .or_insert_with(Vec::new)
-                .push(id.to_string());
-        }
+impl BlockFacts {
+    /// The family used by both the family index and `BlockQuery`.
+    ///
+    /// Shape tags take precedence over material. Full glass blocks use
+    /// `glass`, while panes use `glass_pane`. The `logs` tag maps to `log`,
+    /// including bark blocks and stems. The `stone` family covers the two
+    /// base stone tags and stone bricks. Ungrouped blocks keep their own
+    /// path as a display key without inferring properties from it.
+    pub fn family(&self) -> &'static str {
+        self.classified_family()
+            .unwrap_or_else(|| self.id.strip_prefix("minecraft:").unwrap_or(self.id))
     }
 
-    // Sort each family's blocks
+    pub(super) fn classified_family(&self) -> Option<&'static str> {
+        if self.is_glass() {
+            return Some("glass");
+        }
+        // Clear panes share the iron_bars definition with actual metal bars.
+        if self.kind() == "minecraft:stained_glass_pane"
+            || (self.kind() == "minecraft:iron_bars" && !self.has_tag("bars"))
+        {
+            return Some("glass_pane");
+        }
+
+        const FAMILIES: &[(&str, &str)] = &[
+            ("stairs", "stairs"),
+            ("slabs", "slab"),
+            ("walls", "wall"),
+            ("fences", "fence"),
+            ("fence_gates", "fence_gate"),
+            ("doors", "door"),
+            ("trapdoors", "trapdoor"),
+            ("buttons", "button"),
+            ("pressure_plates", "pressure_plate"),
+            ("logs", "log"),
+            ("planks", "planks"),
+            ("leaves", "leaves"),
+            ("saplings", "sapling"),
+            ("wool", "wool"),
+            ("wool_carpets", "carpet"),
+            ("concrete", "concrete"),
+            ("concrete_powders", "concrete_powder"),
+            ("terracotta", "terracotta"),
+            ("glazed_terracotta", "glazed_terracotta"),
+            ("base_stone_overworld", "stone"),
+            ("base_stone_nether", "stone"),
+            ("stone_bricks", "stone"),
+        ];
+        FAMILIES
+            .iter()
+            .find_map(|&(tag, family)| self.has_tag(tag).then_some(family))
+    }
+
+    /// In addition to Java's game-master block and item checks, keep
+    /// invisible building aids out of the survival palette.
+    pub(super) fn excluded_from_survival_palette(&self) -> bool {
+        self.operator_only()
+            || matches!(
+                self.kind(),
+                "minecraft:barrier" | "minecraft:structure_void" | "minecraft:light"
+            )
+    }
+}
+
+/// Group related blocks by the same family keys used by `BlockQuery`.
+pub fn get_block_families() -> HashMap<String, Vec<String>> {
+    group_families(BlockFacts::family)
+}
+
+fn group_families(classify: impl Fn(&BlockFacts) -> &'static str) -> HashMap<String, Vec<String>> {
+    let mut families = HashMap::new();
+    for block in BLOCKS.values() {
+        families
+            .entry(classify(block).to_owned())
+            .or_insert_with(Vec::new)
+            .push(block.id().to_owned());
+    }
     for blocks in families.values_mut() {
         blocks.sort_unstable();
     }
-
     families
 }
 
@@ -259,186 +284,21 @@ pub fn get_property_stats() -> PropertyStats {
     }
 }
 
-/// Enhanced block family detection with better categorization
+/// Alternative catalog grouping logs as wood and collecting ores, redstone
+/// and food blocks by their registered kinds and tags.
 pub fn get_enhanced_block_families() -> HashMap<String, Vec<String>> {
-    let mut families = HashMap::new();
-
-    for block in BLOCKS.values() {
-        let id = block.id();
-
-        if let Some(colon_pos) = id.find(':') {
-            let name_part = &id[colon_pos + 1..];
-
-            // Enhanced family detection with priority order
-            let family_name = detect_block_family(name_part);
-
-            families
-                .entry(family_name.to_string())
-                .or_insert_with(Vec::new)
-                .push(id.to_string());
-        }
-    }
-
-    // Sort each family's blocks
-    for blocks in families.values_mut() {
-        blocks.sort_unstable();
-    }
-
-    families
-}
-
-fn detect_block_family(name_part: &str) -> &str {
-    // Priority-ordered family detection
-
-    // Building materials
-    if name_part.ends_with("_stairs") {
-        return "stairs";
-    }
-    if name_part.ends_with("_slab") {
-        return "slab";
-    }
-    if name_part.ends_with("_wall") {
-        return "wall";
-    }
-    if name_part.ends_with("_fence") {
-        return "fence";
-    }
-    if name_part.ends_with("_fence_gate") {
-        return "fence_gate";
-    }
-    if name_part.ends_with("_door") {
-        return "door";
-    }
-    if name_part.ends_with("_trapdoor") {
-        return "trapdoor";
-    }
-    if name_part.ends_with("_button") {
-        return "button";
-    }
-    if name_part.ends_with("_pressure_plate") {
-        return "pressure_plate";
-    }
-
-    // Natural materials
-    if name_part.ends_with("_wood") || name_part.ends_with("_log") {
-        return "wood";
-    }
-    if name_part.ends_with("_planks") {
-        return "planks";
-    }
-    if name_part.ends_with("_leaves") {
-        return "leaves";
-    }
-    if name_part.ends_with("_sapling") {
-        return "sapling";
-    }
-
-    // Decorative blocks
-    if name_part.ends_with("_wool") {
-        return "wool";
-    }
-    if name_part.ends_with("_carpet") {
-        return "carpet";
-    }
-    if name_part.ends_with("_concrete") {
-        return "concrete";
-    }
-    if name_part.ends_with("_concrete_powder") {
-        return "concrete_powder";
-    }
-    if name_part.ends_with("_terracotta") {
-        return "terracotta";
-    }
-    if name_part.ends_with("_glazed_terracotta") {
-        return "glazed_terracotta";
-    }
-    if name_part.ends_with("_glass") {
-        return "glass";
-    }
-    if name_part.ends_with("_glass_pane") {
-        return "glass_pane";
-    }
-    if name_part.ends_with("_stained_glass") {
-        return "stained_glass";
-    }
-    if name_part.ends_with("_stained_glass_pane") {
-        return "stained_glass_pane";
-    }
-
-    // Stone variants
-    if name_part.contains("stone")
-        && !name_part.contains("redstone")
-        && !name_part.contains("sandstone")
-    {
-        return "stone";
-    }
-    if name_part.contains("sandstone") {
-        return "sandstone";
-    }
-    if name_part.contains("granite") {
-        return "granite";
-    }
-    if name_part.contains("diorite") {
-        return "diorite";
-    }
-    if name_part.contains("andesite") {
-        return "andesite";
-    }
-
-    // Redstone components
-    if name_part.contains("redstone") {
-        return "redstone";
-    }
-
-    // Ores and metals
-    if name_part.ends_with("_ore") {
-        return "ore";
-    }
-    if name_part.starts_with("raw_") {
-        return "raw_materials";
-    }
-    if name_part.contains("_ingot") || name_part.contains("_nugget") {
-        return "metals";
-    }
-
-    // Tools and weapons
-    if name_part.ends_with("_sword") {
-        return "sword";
-    }
-    if name_part.ends_with("_pickaxe") {
-        return "pickaxe";
-    }
-    if name_part.ends_with("_axe") && !name_part.ends_with("_pickaxe") {
-        return "axe";
-    }
-    if name_part.ends_with("_shovel") {
-        return "shovel";
-    }
-    if name_part.ends_with("_hoe") {
-        return "hoe";
-    }
-
-    // Armor
-    if name_part.ends_with("_helmet") {
-        return "helmet";
-    }
-    if name_part.ends_with("_chestplate") {
-        return "chestplate";
-    }
-    if name_part.ends_with("_leggings") {
-        return "leggings";
-    }
-    if name_part.ends_with("_boots") {
-        return "boots";
-    }
-
-    // Food
-    if name_part.contains("bread") || name_part.contains("cake") || name_part.contains("cookie") {
-        return "food";
-    }
-
-    // Use the full name as fallback
-    name_part
+    group_families(|block| match block.kind() {
+        "minecraft:powered"
+        | "minecraft:redstone_wire"
+        | "minecraft:redstone_torch"
+        | "minecraft:redstone_wall_torch"
+        | "minecraft:redstone_ore"
+        | "minecraft:redstone_lamp" => "redstone",
+        "minecraft:cake" | "minecraft:candle_cake" => "food",
+        _ if block.has_tag("ores") => "ore",
+        _ if block.has_tag("logs") => "wood",
+        _ => block.family(),
+    })
 }
 
 /// Find blocks with complex property combinations

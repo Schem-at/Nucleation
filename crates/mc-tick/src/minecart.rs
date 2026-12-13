@@ -1446,14 +1446,11 @@ impl<P: PowerSource> PoweredRail<P> {
             return fast;
         }
         let descriptor = ctx.states.descriptor(ctx.world.get(pos))?;
-        if !descriptor.starts_with(self.block) {
+        if crate::state::block_name(descriptor) != self.block {
             return None;
         }
-        let shape = descriptor
-            .split("shape=")
-            .nth(1)
-            .and_then(|rest| RailShape::from_name(rest.split([',', ']']).next()?))?;
-        Some((shape, descriptor.contains("powered=true")))
+        let shape = RailShape::from_name(crate::state::prop(descriptor, "shape")?)?;
+        Some((shape, crate::state::prop(descriptor, "powered") == Some("true")))
     }
 
     /// `findPoweredRailSignal`: walk one rail along the line and recurse.

@@ -658,7 +658,9 @@ fn facing_2_3_4_5(meta: u8) -> &'static str {
 fn torch_block(name: &str, meta: u8) -> BlockState {
     // For wall torches the legacy meta encodes which wall it's on.
     // meta=5 means standing torch on floor; 1..4 means wall-mounted.
-    if name.contains("wall") {
+    if crate::blockpedia::get_block(&format!("minecraft:{name}"))
+        .is_some_and(|f| f.has_property("facing"))
+    {
         let facing = match meta {
             1 => "east",
             2 => "west",

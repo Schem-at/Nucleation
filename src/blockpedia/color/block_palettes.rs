@@ -60,11 +60,11 @@ pub struct BlockFilter {
     pub exclude_transparent: bool,
     /// Exclude blocks that emit light
     pub exclude_light_sources: bool,
-    /// Only include blocks that can be obtained in survival
+    /// Exclude operator blocks. World-specific recipes and loot are not checked.
     pub survival_obtainable_only: bool,
     /// Custom block ID patterns to exclude
     pub exclude_patterns: Vec<String>,
-    /// Custom block ID patterns to include (overrides excludes)
+    /// Custom block ID patterns to include before applying exclusions
     pub include_patterns: Vec<String>,
     /// Vanilla block tags a block must ALL carry (`minecraft:wool` or the
     /// short `wool` form; empty = no requirement)
@@ -97,17 +97,6 @@ impl BlockFilter {
             exclude_transparent: true,
             exclude_light_sources: false,
             survival_obtainable_only: true,
-            exclude_patterns: vec![
-                "_slab".to_string(),
-                "_stairs".to_string(),
-                "_fence".to_string(),
-                "_gate".to_string(),
-                "_wall".to_string(),
-                "_button".to_string(),
-                "_pressure_plate".to_string(),
-                "_door".to_string(),
-                "_trapdoor".to_string(),
-            ],
             ..Default::default()
         }
     }
@@ -136,51 +125,22 @@ impl BlockFilter {
             exclude_transparent: true,
             exclude_light_sources: true,
             survival_obtainable_only: true,
-            exclude_patterns: vec![
-                "_slab".to_string(),
-                "_stairs".to_string(),
-                "_fence".to_string(),
-                "_gate".to_string(),
-                "_wall".to_string(),
-                "_button".to_string(),
-                "_pressure_plate".to_string(),
-                "_door".to_string(),
-                "_trapdoor".to_string(),
-                "glass".to_string(),
-                "water".to_string(),
-                "lava".to_string(),
-                "air".to_string(),
-            ],
             ..Default::default()
         }
     }
 
     /// Check if a block passes this filter
     pub fn allows_block(&self, block: &BlockFacts) -> bool {
-        let id = block.id().to_lowercase();
-
-        // Check include patterns first (overrides excludes)
-        if !self.include_patterns.is_empty() {
-            let included = self
-                .include_patterns
-                .iter()
-                .any(|pattern| id.contains(&pattern.to_lowercase()));
-            if !included {
-                return false;
-            }
-        }
-
-        // Check exclude patterns
-        if self
-            .exclude_patterns
-            .iter()
-            .any(|pattern| id.contains(&pattern.to_lowercase()))
+        // Only caller-supplied text filters match names. Blockpedia IDs are lowercase.
+        let matches = |pattern: &String| block.id().contains(&pattern.to_lowercase());
+        if (!self.include_patterns.is_empty() && !self.include_patterns.iter().any(matches))
+            || self.exclude_patterns.iter().any(matches)
         {
             return false;
         }
 
         // Check falling blocks
-        if self.exclude_falling && Self::is_falling_block(&id) {
+        if self.exclude_falling && block.has_gravity() {
             return false;
         }
 
@@ -195,7 +155,7 @@ impl BlockFilter {
         }
 
         // Check needs support
-        if self.exclude_needs_support && Self::needs_support(&id) {
+        if self.exclude_needs_support && block.requires_support() {
             return false;
         }
 
@@ -210,7 +170,7 @@ impl BlockFilter {
         }
 
         // Check survival obtainable
-        if self.survival_obtainable_only && !Self::is_survival_obtainable(&id) {
+        if self.survival_obtainable_only && block.excluded_from_survival_palette() {
             return false;
         }
 
@@ -233,59 +193,6 @@ impl BlockFilter {
         }
 
         true
-    }
-
-    fn is_falling_block(id: &str) -> bool {
-        matches!(id,
-            id if id.contains("sand") ||
-                  id.contains("gravel") ||
-                  id.contains("anvil") ||
-                  id.contains("concrete_powder")
-        )
-    }
-
-    fn needs_support(id: &str) -> bool {
-        matches!(id,
-            id if id.contains("torch") ||
-                  id.contains("flower") ||
-                  id.contains("grass") && !id.contains("grass_block") ||
-                  id.contains("fern") ||
-                  id.contains("sapling") ||
-                  id.contains("mushroom") && !id.contains("mushroom_block") ||
-                  id.contains("wheat") ||
-                  id.contains("carrot") ||
-                  id.contains("potato") ||
-                  id.contains("beetroot") ||
-                  id.contains("sugar_cane") ||
-                  id.contains("cactus") ||
-                  id.contains("bamboo") ||
-                  id.contains("vine") ||
-                  id.contains("lily_pad") ||
-                  id.contains("seagrass") ||
-                  id.contains("kelp") ||
-                  id.contains("coral") && !id.contains("coral_block") ||
-                  id.contains("button") ||
-                  id.contains("lever") ||
-                  id.contains("sign") ||
-                  id.contains("banner") ||
-                  id.contains("painting")
-        )
-    }
-
-    fn is_survival_obtainable(id: &str) -> bool {
-        // Exclude creative-only blocks
-        !matches!(id,
-            id if id.contains("barrier") ||
-                  id.contains("structure_void") ||
-                  id.contains("structure_block") ||
-                  id.contains("command_block") ||
-                  id.contains("chain_command_block") ||
-                  id.contains("repeating_command_block") ||
-                  id.contains("jigsaw") ||
-                  id.contains("debug_stick") ||
-                  id.contains("knowledge_book") ||
-                  id.contains("spawn_egg")
-        )
     }
 }
 
@@ -527,23 +434,31 @@ impl BlockPaletteGenerator {
 
     /// Generate usage notes for a block in a specific role
     fn generate_usage_notes(block: &BlockFacts, role: &BlockRole) -> String {
-        let block_type = Self::categorize_block(block);
+        // For shape variants the linked material determines the advice.
+        // Unclassified materials receive the role's generic recommendation.
+        let material = block
+            .base_block()
+            .and_then(|id| BLOCKS.get(id))
+            .copied()
+            .unwrap_or(block);
+        let family = material.classified_family();
 
-        match (role, block_type.as_str()) {
-            (BlockRole::Primary, "stone") => {
+        match (role, family) {
+            (BlockRole::Primary, Some("stone")) => {
                 "Excellent for foundations, walls, and main structures".to_string()
             }
-            (BlockRole::Primary, "wood") => {
+            (BlockRole::Primary, Some("log" | "planks")) => {
                 "Great for frames, floors, and warm architectural elements".to_string()
             }
-            (BlockRole::Primary, "concrete") => {
-                "Perfect for modern builds and large surfaces".to_string()
-            }
+            (
+                BlockRole::Primary,
+                Some("concrete" | "concrete_powder" | "terracotta" | "glazed_terracotta"),
+            ) => "Perfect for modern builds and large surfaces".to_string(),
 
-            (BlockRole::Secondary, "stone") => {
+            (BlockRole::Secondary, Some("stone")) => {
                 "Use for detailing, trim, and structural accents".to_string()
             }
-            (BlockRole::Secondary, "wood") => {
+            (BlockRole::Secondary, Some("log" | "planks")) => {
                 "Ideal for stairs, slabs, and secondary features".to_string()
             }
             (BlockRole::Secondary, _) => {
@@ -561,27 +476,6 @@ impl BlockPaletteGenerator {
             }
 
             _ => "Versatile block suitable for various building applications".to_string(),
-        }
-    }
-
-    /// Categorize a block by its material type
-    fn categorize_block(block: &BlockFacts) -> String {
-        let id = block.id().to_lowercase();
-
-        if id.contains("stone") || id.contains("cobblestone") || id.contains("brick") {
-            "stone".to_string()
-        } else if id.contains("wood") || id.contains("plank") || id.contains("log") {
-            "wood".to_string()
-        } else if id.contains("concrete") || id.contains("terracotta") {
-            "concrete".to_string()
-        } else if id.contains("wool") || id.contains("carpet") {
-            "fabric".to_string()
-        } else if id.contains("glass") {
-            "glass".to_string()
-        } else if id.contains("metal") || id.contains("iron") || id.contains("gold") {
-            "metal".to_string()
-        } else {
-            "other".to_string()
         }
     }
 

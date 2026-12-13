@@ -48,14 +48,22 @@ fn component_rules(keep: &[&str]) -> Vec<Rule> {
 }
 
 fn glass_match() -> Match {
-    Match::Any(vec![
-        Match::Glob("*glass".into()),
-        names(&["minecraft:glass"]),
-    ])
+    Match::Names(
+        crate::blockpedia::all_blocks()
+            .filter(|b| b.is_glass())
+            .map(|b| b.id.to_string())
+            .collect(),
+    )
 }
 
 fn top_slab_match() -> Match {
-    Match::Glob("*_slab".into()).and(Match::Prop("type".into(), "top".into()))
+    Match::Names(
+        crate::blockpedia::all_blocks()
+            .filter(|b| b.has_tag("slabs"))
+            .map(|b| b.id.to_string())
+            .collect(),
+    )
+    .and(Match::Prop("type".into(), "top".into()))
 }
 
 /// Computational redstone: top slab ≡ glass ≡ "transparent"; materials collapse.
@@ -103,6 +111,15 @@ mod tests {
         let concrete = c.tokenize(&BlockState::new("minecraft:purple_concrete"));
         assert_eq!(wool, concrete);
         assert_eq!(wool.as_deref(), Some("solid"));
+    }
+
+    #[test]
+    fn unknown_materials_do_not_inherit_classes_from_their_names() {
+        let surv = redstone_survival();
+        assert!(surv.tokenize(&bs("custom:glass", &[])).is_none());
+        assert!(surv
+            .tokenize(&bs("custom:oak_slab", &[("type", "top")]))
+            .is_none());
     }
 
     #[test]

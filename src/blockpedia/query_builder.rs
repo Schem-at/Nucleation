@@ -104,7 +104,7 @@ impl BlockQuery {
 
     /// Exclude blocks that fall due to gravity
     pub fn exclude_falling(mut self) -> Self {
-        self.blocks.retain(|block| !Self::is_falling_block(block));
+        self.blocks.retain(|block| !block.has_gravity());
         self
     }
 
@@ -122,14 +122,16 @@ impl BlockQuery {
 
     /// Only include blocks that require no support
     pub fn exclude_needs_support(mut self) -> Self {
-        self.blocks.retain(|block| !Self::needs_support(block));
+        self.blocks.retain(|block| !block.requires_support());
         self
     }
 
-    /// Only include blocks obtainable in survival mode
+    /// Exclude game-master blocks and items, barriers, structure voids and
+    /// light blocks from the survival palette. This does not
+    /// model world-specific loot, recipes or access to individual items.
     pub fn survival_only(mut self) -> Self {
         self.blocks
-            .retain(|block| Self::is_survival_obtainable(block));
+            .retain(|block| !block.excluded_from_survival_palette());
         self
     }
 
@@ -174,23 +176,19 @@ impl BlockQuery {
         self
     }
 
-    /// Include only blocks from specific families
+    /// Include blocks with a matching [family](BlockFacts::family) key.
     pub fn from_families(mut self, families: &[&str]) -> Self {
         let family_set: HashSet<String> = families.iter().map(|f| f.to_lowercase()).collect();
-        self.blocks.retain(|block| {
-            let family = Self::get_block_family(block);
-            family_set.contains(&family.to_lowercase())
-        });
+        self.blocks
+            .retain(|block| family_set.contains(block.family()));
         self
     }
 
-    /// Exclude blocks from specific families
+    /// Exclude blocks with a matching [family](BlockFacts::family) key.
     pub fn exclude_families(mut self, families: &[&str]) -> Self {
         let family_set: HashSet<String> = families.iter().map(|f| f.to_lowercase()).collect();
-        self.blocks.retain(|block| {
-            let family = Self::get_block_family(block);
-            !family_set.contains(&family.to_lowercase())
-        });
+        self.blocks
+            .retain(|block| !family_set.contains(block.family()));
         self
     }
 
@@ -458,16 +456,6 @@ impl BlockQuery {
         block.has_block_entity
     }
 
-    fn is_falling_block(block: &BlockFacts) -> bool {
-        let id = block.id().to_lowercase();
-        matches!(id.as_str(),
-            id if id.contains("sand") ||
-                  id.contains("gravel") ||
-                  id.contains("anvil") ||
-                  id.contains("concrete_powder")
-        )
-    }
-
     fn is_transparent(block: &BlockFacts) -> bool {
         // Data field from the block report pipeline instead of the old
         // name-substring guess.
@@ -479,51 +467,6 @@ impl BlockQuery {
         // of the old name-substring guess: an unlit-by-default emitter
         // (candle, redstone lamp) no longer counts as a light source.
         block.is_light_source()
-    }
-
-    fn needs_support(block: &BlockFacts) -> bool {
-        let id = block.id().to_lowercase();
-        matches!(id.as_str(),
-            id if id.contains("torch") ||
-                  id.contains("flower") ||
-                  (id.contains("grass") && !id.contains("grass_block")) ||
-                  id.contains("fern") ||
-                  id.contains("sapling") ||
-                  (id.contains("mushroom") && !id.contains("mushroom_block")) ||
-                  id.contains("wheat") ||
-                  id.contains("carrot") ||
-                  id.contains("potato") ||
-                  id.contains("beetroot") ||
-                  id.contains("sugar_cane") ||
-                  id.contains("cactus") ||
-                  id.contains("bamboo") ||
-                  id.contains("vine") ||
-                  id.contains("lily_pad") ||
-                  id.contains("seagrass") ||
-                  id.contains("kelp") ||
-                  (id.contains("coral") && !id.contains("coral_block")) ||
-                  id.contains("button") ||
-                  id.contains("lever") ||
-                  id.contains("sign") ||
-                  id.contains("banner") ||
-                  id.contains("painting")
-        )
-    }
-
-    fn is_survival_obtainable(block: &BlockFacts) -> bool {
-        let id = block.id().to_lowercase();
-        !matches!(id.as_str(),
-            id if id.contains("barrier") ||
-                  id.contains("structure_void") ||
-                  id.contains("structure_block") ||
-                  id.contains("command_block") ||
-                  id.contains("chain_command_block") ||
-                  id.contains("repeating_command_block") ||
-                  id.contains("jigsaw") ||
-                  id.contains("debug_stick") ||
-                  id.contains("knowledge_book") ||
-                  id.contains("spawn_egg")
-        )
     }
 
     fn matches_pattern(text: &str, pattern: &str) -> bool {
@@ -559,46 +502,6 @@ impl BlockQuery {
             }
         }
         true
-    }
-
-    fn get_block_family(block: &BlockFacts) -> String {
-        let id = block.id();
-        if let Some(colon_pos) = id.find(':') {
-            let name_part = &id[colon_pos + 1..];
-
-            // Enhanced family detection
-            if name_part.ends_with("_stairs") {
-                return "stairs".to_string();
-            }
-            if name_part.ends_with("_slab") {
-                return "slab".to_string();
-            }
-            if name_part.ends_with("_wool") {
-                return "wool".to_string();
-            }
-            if name_part.ends_with("_concrete") {
-                return "concrete".to_string();
-            }
-            if name_part.ends_with("_log") {
-                return "log".to_string();
-            }
-            if name_part.ends_with("_planks") {
-                return "planks".to_string();
-            }
-            if name_part.ends_with("_leaves") {
-                return "leaves".to_string();
-            }
-            if name_part.contains("stone") && !name_part.contains("redstone") {
-                return "stone".to_string();
-            }
-            if name_part.contains("glass") {
-                return "glass".to_string();
-            }
-
-            name_part.to_string()
-        } else {
-            id.to_string()
-        }
     }
 
     #[allow(dead_code)] // Helper method for future use

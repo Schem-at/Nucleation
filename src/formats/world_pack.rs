@@ -60,10 +60,7 @@ fn floor_div(a: i32, b: i32) -> i32 {
 }
 
 fn is_air(name: &str) -> bool {
-    matches!(
-        name,
-        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-    )
+    crate::universal_schematic::is_air(name)
 }
 
 /// One placement of a schematic into the world.

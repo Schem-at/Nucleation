@@ -210,7 +210,11 @@ fn rotate_stair_facing_half(
     axis: Axis,
     degrees: i32,
 ) -> Option<(String, String)> {
-    if !block.get_name().ends_with("_stairs") || axis == Axis::Y {
+    if axis == Axis::Y
+        || !block
+            .physics()
+            .is_some_and(|s| s.has_tag("minecraft:stairs"))
+    {
         return None;
     }
     let mut facing = block.get_property("facing")?.to_string();
@@ -434,6 +438,13 @@ mod tests {
             transformed.get_property("half"),
             Some(&SmolStr::from("top"))
         );
+    }
+
+    #[test]
+    fn foreign_stairs_do_not_receive_vanilla_shape_rotation() {
+        let block =
+            BlockState::from_block_string("custom:oak_stairs[facing=east,half=bottom]").unwrap();
+        assert_eq!(rotate_stair_facing_half(&block, Axis::Z, 90), None);
     }
 
     #[test]

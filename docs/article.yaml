@@ -71,6 +71,7 @@ nav:
       - { title: Smart placement and simulation, page: features/smart-placement-and-simulation.md }
       - { title: Redstone simulation, page: features/redstone-simulation.md }
       - { title: Tick simulation, page: features/tick-simulation.md }
+      - { title: Measuring exported structures, page: features/measurement-formats.md }
       - { title: Tick mechanics, page: features/tick-simulation-mechanics.md }
       - { title: Meshing and rendering, page: features/meshing-and-rendering.md }
       - { title: Animation, page: features/animation.md }

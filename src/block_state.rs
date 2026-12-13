@@ -45,6 +45,14 @@ impl BlockState {
         }
     }
 
+    /// Resolve this state's Blockpedia predicates, including properties
+    /// omitted from the descriptor that have a vanilla default.
+    pub fn physics(&self) -> Option<crate::blockpedia::physics::Physics> {
+        crate::blockpedia::physics::lookup(&self.name, |key| {
+            self.get_property(key).map(|value| value.as_str())
+        })
+    }
+
     pub fn get_name(&self) -> &str {
         self.name.as_str()
     }

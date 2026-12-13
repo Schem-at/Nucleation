@@ -532,7 +532,7 @@ fn region_blocks(r: &crate::region::Region) -> Vec<(P3, String)> {
             for x in bbox.min.0..=bbox.max.0 {
                 if let Some(b) = r.get_block(x, y, z) {
                     let s = b.to_string();
-                    if !s.contains("minecraft:air") {
+                    if !crate::universal_schematic::is_air(b.get_name()) {
                         out.push(((x, y, z), s));
                     }
                 }
@@ -1020,7 +1020,7 @@ mod tests {
     fn blocks_of(s: &UniversalSchematic) -> BTreeMap<P3, String> {
         s.iter_blocks()
             .map(|(p, b)| ((p.x, p.y, p.z), b.to_string()))
-            .filter(|(_, b)| !b.contains("minecraft:air"))
+            .filter(|(_, b)| !crate::universal_schematic::is_air(b))
             .collect()
     }
 

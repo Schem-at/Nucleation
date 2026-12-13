@@ -211,7 +211,8 @@ fn main() {
             .find(|(_, id)| {
                 sim.registry()
                     .descriptor(*id)
-                    .is_some_and(|d| d.contains("_button"))
+                    .and_then(nucleation::blockpedia::physics::descriptor)
+                    .is_some_and(|s| s.has_tag("minecraft:buttons"))
             })
             .map(|(pos, _)| pos)
     });

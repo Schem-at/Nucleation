@@ -72,7 +72,7 @@ fn cell_bounds(sch: &UniversalSchematic) -> CellBounds {
     let mut min: Option<P3> = None;
     let mut max: Option<P3> = None;
     for (bp, bs) in sch.iter_blocks() {
-        if bs.to_string().contains("minecraft:air") {
+        if crate::universal_schematic::is_air(bs.get_name()) {
             continue;
         }
         let p = (bp.x, bp.y, bp.z);
@@ -2232,8 +2232,8 @@ impl Design {
     fn base_block_string(&self, p: P3) -> Option<String> {
         self.base
             .get_block(p.0, p.1, p.2)
+            .filter(|b| !crate::universal_schematic::is_air(b.get_name()))
             .map(|b| b.to_string())
-            .filter(|s| !s.contains("minecraft:air"))
     }
 
     /// The blocks the instance layers contribute, transformed — the overlay
@@ -2247,7 +2247,7 @@ impl Design {
             let bbox = cell_bounds(&cell.schematic);
             for (bp, bs) in self.instance_local_blocks(inst) {
                 let s = transform_state(&bs, inst.rot_y).to_string();
-                if s.contains("minecraft:air") {
+                if crate::universal_schematic::is_air(bs.get_name()) {
                     continue;
                 }
                 let p = transform_pos(bp, bbox.min, bbox.max, inst.rot_y, inst.at);
@@ -2294,7 +2294,10 @@ impl Design {
                 if hw.lever.is_none() && rblocks::is_lever(&b) {
                     hw.lever = Some(q);
                 }
-                if hw.lamp.is_none() && b.contains("redstone_lamp") {
+                if hw.lamp.is_none()
+                    && crate::blockpedia::physics::descriptor(&b)
+                        .is_some_and(|s| s.kind() == "minecraft:redstone_lamp")
+                {
                     hw.lamp = Some(q);
                 }
             }
@@ -2923,7 +2926,7 @@ impl Design {
         let map = |p: P3| transform_pos(p, bbox.min, bbox.max, inst.rot_y, inst.at);
         let mut region = BTreeSet::new();
         for (bp, bs) in self.instance_local_blocks(inst) {
-            if bs.to_string().contains("minecraft:air") {
+            if crate::universal_schematic::is_air(bs.get_name()) {
                 continue;
             }
             region.insert(map(bp));
@@ -3533,7 +3536,7 @@ impl Design {
         let mut idx = OccupancyIndex::default();
         for (bp, bs) in self.base.iter_blocks() {
             let s = bs.to_string();
-            if s.contains("minecraft:air") {
+            if crate::universal_schematic::is_air(bs.get_name()) {
                 continue;
             }
             let p = (bp.x, bp.y, bp.z);
@@ -3547,7 +3550,7 @@ impl Design {
             let bbox = cell_bounds(&cell.schematic);
             for (bp, bs) in self.instance_local_blocks(inst) {
                 let s = transform_state(&bs, inst.rot_y).to_string();
-                if s.contains("minecraft:air") {
+                if crate::universal_schematic::is_air(bs.get_name()) {
                     continue;
                 }
                 let p = transform_pos(bp, bbox.min, bbox.max, inst.rot_y, inst.at);
@@ -4292,7 +4295,7 @@ impl Design {
         let bbox = cell_bounds(&cell.schematic);
         let mut out = BTreeMap::new();
         for (bp, bs) in self.instance_local_blocks(inst) {
-            if bs.to_string().contains("minecraft:air") {
+            if crate::universal_schematic::is_air(bs.get_name()) {
                 continue;
             }
             let p = transform_pos(bp, bbox.min, bbox.max, inst.rot_y, inst.at);
@@ -4350,8 +4353,8 @@ impl Design {
         }
         self.base
             .get_block(p.0, p.1, p.2)
+            .filter(|b| !crate::universal_schematic::is_air(b.get_name()))
             .map(|b| b.to_string())
-            .filter(|b| !b.contains("minecraft:air"))
     }
 
     /// `[[x,y,z,"block"],..]` for ONE bus layer's cells.

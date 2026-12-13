@@ -29,6 +29,10 @@
 
 #![forbid(unsafe_code)]
 
+// Shared with the schematic loader, with no dependency on the full library.
+#[doc(hidden)]
+pub use blockpedia_core as blockpedia;
+
 pub mod behaviour;
 mod collision;
 pub mod components;

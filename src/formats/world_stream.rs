@@ -417,10 +417,7 @@ impl WorldChunkView {
                 .enumerate()
                 .filter_map(move |(idx, pal)| {
                     let block = section.palette.get(*pal as usize)?;
-                    if matches!(
-                        block.name.as_str(),
-                        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-                    ) {
+                    if crate::universal_schematic::is_air(block.name.as_str()) {
                         return None;
                     }
                     let local_y = (idx / 256) as i32;

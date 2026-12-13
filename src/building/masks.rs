@@ -34,8 +34,5 @@ impl FillMode {
 }
 
 fn is_air(name: &str) -> bool {
-    matches!(
-        name,
-        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-    )
+    crate::universal_schematic::is_air(name)
 }

@@ -10,13 +10,26 @@
 //!
 //! # Why the registry is populated from outside
 //!
-//! This crate deliberately knows nothing about Minecraft's block list. The
-//! caller supplies the states it uses, so `mc-tick` stays free of both a data
-//! dependency and a version dependency — the same engine can run 26.2 data
-//! today and something else later without a rebuild.
+//! The registry deliberately knows nothing about Minecraft's block list.
+//! Callers supply their own states. The vanilla adapter resolves Blockpedia
+//! properties separately when registering behaviours.
 
 use std::collections::HashMap;
 use std::sync::Arc;
+
+/// The identifier before a descriptor's optional state properties.
+pub(crate) fn block_name(descriptor: &str) -> &str {
+    descriptor.split_once('[').map_or(descriptor, |(name, _)| name)
+}
+
+/// Read a blockstate property out of a descriptor's `[k=v,...]` tail.
+pub(crate) fn prop<'a>(descriptor: &'a str, key: &str) -> Option<&'a str> {
+    let tail = descriptor.split_once('[')?.1.trim_end_matches(']');
+    tail.split(',').find_map(|kv| {
+        let (k, v) = kv.split_once('=')?;
+        (k.trim() == key).then(|| v.trim())
+    })
+}
 
 /// An interned block state.
 ///

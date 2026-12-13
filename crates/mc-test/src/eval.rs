@@ -499,7 +499,7 @@ fn run_inner(
             .iter_non_air()
             .filter_map(|(pos, id)| {
                 let descriptor = sim.registry().descriptor(id)?;
-                if !descriptor.starts_with("minecraft:test_block")
+                if descriptor.split('[').next() != Some("minecraft:test_block")
                     || !descriptor.contains("fired=true")
                 {
                     return None;

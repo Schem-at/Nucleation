@@ -248,10 +248,8 @@ fn dir_normal_snorm8(d: Direction) -> [i8; 4] {
 
 #[inline]
 fn is_air_name(name: &str) -> bool {
-    matches!(
-        name,
-        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air" | "air"
-    )
+    crate::universal_schematic::is_air(name)
+        || crate::blockpedia::physics::lookup(name, |_| None).is_some_and(|p| p.is_air())
 }
 
 #[inline]

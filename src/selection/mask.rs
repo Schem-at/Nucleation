@@ -51,10 +51,7 @@ impl<'a> Mask for NotAirMask<'a> {
 
 #[inline]
 fn is_air(block: &BlockState) -> bool {
-    matches!(
-        block.get_name(),
-        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-    )
+    crate::universal_schematic::is_air(block.get_name())
 }
 
 // ── Mask: explicit allow / deny list of block names ────────────────────────
