@@ -2396,13 +2396,18 @@ mod tests {
 
     #[test]
     fn vanilla_pack_uses_fast_greedy_path_for_cube_all_blocks() {
-        let pack_path = std::path::Path::new(
-            "/Volumes/dock_m2/code/openschematic/storage/minecraft/pack.zip",
-        );
-        if !pack_path.exists() {
+        let Some(pack_path) =
+            std::env::var_os("NUCLEATION_TEST_RESOURCE_PACK").filter(|v| !v.is_empty())
+        else {
             return;
-        }
-        let bytes = std::fs::read(pack_path).unwrap();
+        };
+        let pack_path = std::path::PathBuf::from(pack_path);
+        let bytes = std::fs::read(&pack_path).unwrap_or_else(|e| {
+            panic!(
+                "failed to read NUCLEATION_TEST_RESOURCE_PACK ({}): {e}",
+                pack_path.display()
+            )
+        });
         let pack = ResourcePackSource::from_bytes_with_builtin_fallback(&bytes).unwrap();
         let mut schem = UniversalSchematic::new("VanillaCube".to_string());
         schem.fill_cuboid_str((0, 0, 0), (31, 31, 31), "minecraft:stone");
