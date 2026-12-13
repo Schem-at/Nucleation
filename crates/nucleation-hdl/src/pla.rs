@@ -638,6 +638,9 @@ pub struct Build {
     pub cells: BTreeMap<(i32, i32, i32), String>,
     /// Cell -> net label (dust only).
     pub labels: HashMap<(i32, i32, i32), String>,
+    /// Nonzero comparator OutputSignal values in build coordinates. A
+    /// powered block state alone cannot reconstruct the analog output.
+    pub comparator_outputs: BTreeMap<(i32, i32, i32), u8>,
 }
 
 impl Build {
@@ -655,6 +658,7 @@ impl Build {
 
     /// Deliberately overwrite whatever is already in this cell.
     pub fn force(&mut self, x: i32, y: i32, z: i32, block: &str) {
+        self.comparator_outputs.remove(&(x, y, z));
         self.cells.insert((x, y, z), block.to_string());
     }
 

@@ -94,7 +94,7 @@ impl UniversalSchematic {
     ///
     /// Cells, lever positions and probes retain their compiler coordinates,
     /// including negative positions. This copies the current build as authored.
-    /// To save settled wire and device states, simulate the build and call
+    /// To save settled states and comparator strengths, simulate the build and call
     /// `hdl::verify::bake` on it before conversion (requires `mc-tick`).
     ///
     /// ```
@@ -119,6 +119,22 @@ impl UniversalSchematic {
         for (&(x, y, z), state) in &circuit.build.cells {
             if !schematic.set_block_from_string(x, y, z, state)? {
                 return Err(format!("could not place HDL cell at ({x}, {y}, {z})"));
+            }
+        }
+        for (&(x, y, z), &output) in &circuit.build.comparator_outputs {
+            if output > 15
+                || !schematic
+                    .get_block(x, y, z)
+                    .is_some_and(|b| b.name == "minecraft:comparator")
+            {
+                return Err(format!(
+                    "invalid HDL comparator output {output} at ({x}, {y}, {z})"
+                ));
+            }
+            let comparator = BlockEntity::new("minecraft:comparator".into(), (x, y, z))
+                .with_nbt_data("OutputSignal".into(), NbtValue::Int(i32::from(output)));
+            if !schematic.set_block_entity(BlockPosition { x, y, z }, comparator) {
+                return Err(format!("could not store HDL comparator at ({x}, {y}, {z})"));
             }
         }
         Ok(schematic)

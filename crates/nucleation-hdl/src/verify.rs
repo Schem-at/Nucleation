@@ -163,6 +163,11 @@ pub fn simulate(build: &Build, settle_budget: u64) -> Result<Sim, String> {
         let (registry, world) = sim.registry_and_world_mut();
         structure.place(world, registry, Pos::new(0, 0, 0));
     }
+    for (&(x, y, z), &strength) in &build.comparator_outputs {
+        let pos = Pos::new(x - lo.0, y - lo.1, z - lo.2);
+        sim.set_comparator_output(pos, strength);
+        sim.mark_block_entity(pos);
+    }
     let mut wanted: Vec<String> = vec!["minecraft:redstone_block".to_string()];
     wanted.extend(extra_states());
     for descriptor in &wanted {
@@ -529,7 +534,8 @@ pub fn verify_clocked(
 }
 
 /// Write every settled non-air state back into the build (the Python `bake`).
-/// Returns how many cells changed.
+/// Also retain analog comparator outputs for schematic round trips.
+/// Returns how many block state descriptors changed.
 pub fn bake(build: &mut Build, sim: &Sim) -> usize {
     let mut changed = 0;
     let cells: Vec<((i32, i32, i32), String)> =
@@ -541,6 +547,17 @@ pub fn bake(build: &mut Build, sim: &Sim) -> usize {
         {
             build.force(x, y, z, &state);
             changed += 1;
+        }
+    }
+    // OutputSignal is stored in a block entity, separately from powered.
+    // Rebuild the map on every bake so a falling output clears stale data.
+    build.comparator_outputs.clear();
+    let (dx, dy, dz) = sim.off;
+    for (pos, &value) in sim.sim.comparator_outputs() {
+        if value != 0 {
+            build
+                .comparator_outputs
+                .insert((pos.x + dx, pos.y + dy, pos.z + dz), value);
         }
     }
     changed
