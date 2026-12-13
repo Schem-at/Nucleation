@@ -27,3 +27,7 @@ missing_docs = "warn"
 [[test]]
 name = "pivot_sim"
 required-features = ["mc-tick"]
+
+[[bench]]
+name = "parallel_nets"
+harness = false
