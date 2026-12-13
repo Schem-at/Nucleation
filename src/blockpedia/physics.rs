@@ -21,6 +21,83 @@ struct State {
     instrument: &'static str,
     blast: f32,
 }
+
+/// Default component data and the block placed by a registered item.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ItemFacts {
+    pub id: &'static str,
+    pub stack_size: u32,
+    pub block_id: Option<&'static str>,
+}
+
+/// Placement quantity for an ingredient of a block state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ItemCount {
+    Fixed(u32),
+    /// Missing or unrecognized property values use the registry default.
+    ByProperty {
+        property: &'static str,
+        default: u32,
+        values: &'static [(&'static str, u32)],
+    },
+    /// Multiface blocks cost one per enabled face. A bare block descriptor
+    /// with no known attachment represents one placement.
+    Faces(&'static [&'static str]),
+}
+
+impl ItemCount {
+    pub fn resolve<'a>(self, get: impl Fn(&str) -> Option<&'a str>) -> u32 {
+        match self {
+            Self::Fixed(n) => n,
+            Self::ByProperty {
+                property,
+                default,
+                values,
+            } => get(property)
+                .and_then(|v| values.iter().find(|(key, _)| *key == v))
+                .map_or(default, |(_, n)| *n),
+            Self::Faces(keys) => keys
+                .iter()
+                .filter(|key| get(key) == Some("true"))
+                .count()
+                .max(1) as u32,
+        }
+    }
+}
+
+/// One ingredient of a registered block's placement recipe.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PlacementRule {
+    pub item: &'static str,
+    pub stack_size: u32,
+    pub item_count: ItemCount,
+}
+
+/// Look up an item by short or namespaced ID. Unknown namespaces never
+/// fall back to vanilla items.
+pub fn get_item(id: &str) -> Option<&'static ItemFacts> {
+    let name = id.strip_prefix("minecraft:").unwrap_or(id);
+    ITEMS
+        .binary_search_by_key(&name, |item| item.id.strip_prefix("minecraft:").unwrap())
+        .ok()
+        .map(|index| &ITEMS[index])
+}
+
+/// Registry maximum for a default item stack, before per-stack overrides.
+pub fn item_max_stack_size(id: &str) -> Option<u32> {
+    get_item(id).map(|item| item.stack_size)
+}
+
+/// The complete recipe. A known, generated part has an empty slice and
+/// an unregistered block has no recipe.
+pub fn placement_rules(id: &str) -> Option<&'static [PlacementRule]> {
+    let name = id.strip_prefix("minecraft:").unwrap_or(id);
+    BLOCKS
+        .binary_search_by_key(&name, |b| b.id)
+        .ok()
+        .map(|index| PLACEMENTS[index])
+}
+
 include!(concat!(env!("OUT_DIR"), "/physics.rs"));
 
 /// Cheap borrowed view of one block state. Look it up once during registration.
@@ -91,6 +168,14 @@ impl Physics {
     /// Java redstone conductor predicate. Independent of the visible model.
     pub fn redstone_conductor(self) -> bool {
         self.state.flags & 1 != 0
+    }
+    /// Full rendered cube for this state, measured separately from conduction.
+    pub fn full_cube(self) -> bool {
+        self.state.flags & 2048 != 0
+    }
+    /// Blockpedia's transparency convention, independent of collision.
+    pub fn transparent(self) -> bool {
+        !self.can_occlude()
     }
     /// Whether collision fills a unit cube.
     pub fn collision_full_cube(self) -> bool {

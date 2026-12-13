@@ -19,12 +19,30 @@ pub use mc_tick::blockpedia::physics;
 #[cfg(not(feature = "mc-tick"))]
 pub mod physics;
 
+mod materials;
+mod placement;
+pub use facts_json::materials_json;
+pub use materials::{materials, MaterialCount};
+pub use physics::{
+    get_item, item_max_stack_size, placement_rules, ItemCount, ItemFacts, PlacementRule,
+};
+pub use placement::{block_for_item, placement_items, PlacementItem};
+
 // Core data structures
 #[derive(Debug, Clone)]
 pub struct BlockFacts {
     pub id: &'static str,
+    /// Primary placement item. None for air and automatically generated parts.
+    pub item: Option<&'static str>,
+    /// Quantity rule for `item`. Use `placement_items` to apply all rules.
+    pub item_count: ItemCount,
+    /// Registered maximum stack size of the primary placement item.
+    pub stack_size: Option<u32>,
+    /// All ingredients, including the pot or candle for composite placements.
+    pub items: &'static [PlacementRule],
     pub properties: &'static [(&'static str, &'static [&'static str])],
     pub default_state: &'static [(&'static str, &'static str)],
+    /// The Java default state cannot occlude faces, independent of shape.
     pub transparent: bool,
     /// Light level (0-15) emitted by the block's default state, from the
     /// PrismarineJS-schema enrichment data (`emitLight`). State-dependent
@@ -42,8 +60,8 @@ pub struct BlockFacts {
     /// Official block tags from the vanilla datapack (`minecraft:wool`,
     /// `minecraft:mineable/pickaxe`, ...), nested tag refs resolved.
     pub tags: &'static [&'static str],
-    /// Whether the default-state model resolves to a full opaque-geometry
-    /// cube (cube-family template or full 16x16x16 element).
+    /// Full rendered cube from Java state geometry and client model evidence.
+    /// Includes transparent cubes such as glass.
     pub full_cube: bool,
     /// Whether the default Java state has a block entity ("tile entity").
     pub has_block_entity: bool,
@@ -179,8 +197,7 @@ impl BlockFacts {
         }
     }
 
-    /// True if the default-state model is a full cube (official geometry;
-    /// replaces the old name-substring "full block" guess).
+    /// Whether the default state has full cube geometry.
     pub fn is_full_cube(&self) -> bool {
         self.full_cube
     }

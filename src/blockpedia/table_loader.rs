@@ -163,7 +163,13 @@ fn load_table() -> &'static LoadedBlockTable {
                 None
             };
 
+            let items = super::placement_rules(id).unwrap_or_default();
+            let primary = items.first();
             facts_vec.push(BlockFacts {
+                item: primary.map(|r| r.item),
+                item_count: primary.map_or(super::ItemCount::Fixed(0), |r| r.item_count),
+                stack_size: primary.map(|r| r.stack_size),
+                items,
                 id,
                 properties: props_slice,
                 default_state: defs_slice,

@@ -445,7 +445,7 @@ impl BlockQuery {
     // === HELPER METHODS ===
 
     fn is_solid_block(block: &BlockFacts) -> bool {
-        // Official model geometry (cube-family template / full 16^3 element)
+        // Default-state geometry from Java shapes and the rendered model
         // instead of the old name-substring guess.
         block.is_full_cube()
     }

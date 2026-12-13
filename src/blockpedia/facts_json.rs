@@ -32,6 +32,42 @@ fn get_block_normalized(id: &str) -> Option<&'static BlockFacts> {
     get_block(&normalize_mc_name(id))
 }
 
+fn count_value(rule: super::ItemCount) -> Value {
+    match rule {
+        super::ItemCount::Fixed(n) => json!({"kind": "fixed", "count": n}),
+        super::ItemCount::ByProperty {
+            property,
+            default,
+            values,
+        } => {
+            let pairs: Map<String, Value> = values
+                .iter()
+                .map(|&(k, v)| (k.to_owned(), json!(v)))
+                .collect();
+            json!({"kind": "property", "property": property, "default": default, "values": pairs})
+        }
+        super::ItemCount::Faces(keys) => json!({"kind": "faces", "properties": keys}),
+    }
+}
+
+/// Aggregated placement costs in the Flow API's row format. Facts refer to
+/// the representative block, so redstone dust gets the wire's color and ID.
+pub fn materials_json(schematic: &crate::UniversalSchematic) -> String {
+    let rows: Vec<_> = super::materials(schematic)
+        .into_iter()
+        .map(|row| {
+            json!({
+                "item": row.item,
+                "count": row.count,
+                "stack_size": row.stack_size,
+                "stacks": row.stacks,
+                "facts": row.facts.map(facts_value),
+            })
+        })
+        .collect();
+    Value::Array(rows).to_string()
+}
+
 fn facts_value(f: &BlockFacts) -> Value {
     let mut properties = Map::new();
     for (name, values) in f.properties {
@@ -41,8 +77,21 @@ fn facts_value(f: &BlockFacts) -> Value {
     for (name, value) in f.default_state {
         default_state.insert(name.to_string(), Value::String(value.to_string()));
     }
+    let items: Vec<_> = f
+        .items
+        .iter()
+        .map(|r| {
+            json!({
+                "item": r.item, "stack_size": r.stack_size, "item_count": count_value(r.item_count),
+            })
+        })
+        .collect();
     json!({
         "id": f.id,
+        "item": f.item,
+        "item_count": count_value(f.item_count),
+        "stack_size": f.stack_size,
+        "items": items,
         "kind": f.kind,
         "base_block": f.base_block,
         "tags": f.tags,
@@ -61,10 +110,8 @@ fn facts_value(f: &BlockFacts) -> Value {
     })
 }
 
-/// Full facts for one block as a JSON object (`None` for unknown ids):
-/// `{id, kind, base_block, tags, full_cube, transparent, has_block_entity,
-/// emit_light, color, properties, default_state}`. Accepts short and
-/// `minecraft:`-prefixed ids.
+/// Full block facts including the default physics and placement rules.
+/// Accepts short and `minecraft:`-prefixed IDs. Unknown IDs return `None`.
 pub fn block_facts_json(id: &str) -> Option<String> {
     get_block_normalized(id).map(|f| facts_value(f).to_string())
 }

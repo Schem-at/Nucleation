@@ -5,7 +5,7 @@
 //! list and blockstate property schema now come from the authoritative
 //! source — the vanilla server jar's built-in report generator — while the
 //! physical properties come from server classes. Client model metadata
-//! supplements existing color and transparency data.
+//! supplies texture links and supplements the measured geometry.
 //!
 //! Pipeline:
 //!
@@ -34,10 +34,8 @@
 //!      `definition.base_state.Name` (official variant linkage),
 //!    - `tags`: every `data/minecraft/tags/block/**.json` from the server
 //!      jar (the bundler's inner jar), `#tag` references resolved,
-//!    - `full_cube`: the client jar's blockstate models resolve to a
-//!      cube-family template or a full 16x16x16 element (plus
-//!      `full_cube_override` for model-ambiguous blocks like the huge
-//!      mushrooms),
+//!    - `full_cube` uses the Java state’s occlusion and collision shapes
+//!      with a rendered-model check for inset collision,
 //!    - `block_entity`: the actual Java default state predicate,
 //!    - blocks without `base_state` are linked to a base by their resolved
 //!      model texture set (e.g. `oak_slab` uses exactly `block/oak_planks`,
@@ -62,6 +60,7 @@ const VERSION_MANIFEST_URL: &str =
 
 const SNAPSHOT_PATH: &str = "data/blockpedia/prismarinejs_blocks.json.gz";
 const PHYSICS_PATH: &str = "data/blockpedia/block_physics.json.gz";
+const PLACEMENT_PATH: &str = "data/blockpedia/placement.json.gz";
 const SEMANTICS_PATH: &str = "data/blockpedia/block_semantics.json.gz";
 /// Plain-text marker of the Minecraft version the snapshots were generated
 /// from; the weekly `data-refresh` workflow compares it against the version
@@ -112,12 +111,14 @@ fn main() -> Result<()> {
     let server_jar = download_jar(&client, &meta, "server", &version, work_dir)?;
     let report = vanilla_blocks_report(&server_jar, &version, work_dir)?;
     let gen_dir = work_dir.join(format!("gen-{version}"));
-    let physics = measure_physics(&gen_dir, &report)?;
+    let mut physics = measure_physics(&gen_dir, &report)?;
+    let placement = read_placement(&gen_dir, &report)?;
 
-    // --- client jar for the model/texture transparency heuristic ---
+    // --- client models for geometry and base material links ---
     // (same cache path fetch-texture-colors uses)
     let client_jar = download_jar(&client, &meta, "client", &version, work_dir)?;
     let mut classifier = ModelClassifier::open(&client_jar)?;
+    measure_geometry(&mut physics, &mut classifier)?;
 
     // --- previous snapshot (enrichment carry-forward source) ---
     let old_json = read_gz(Path::new(SNAPSHOT_PATH))?;
@@ -195,36 +196,30 @@ fn main() -> Result<()> {
         let hardness = &facts["strength"];
         let resistance = &facts["base"]["blastResistance"];
         let emit_light = &facts["light"];
+        let transparent = !facts["base"]["canOcclude"]
+            .as_bool()
+            .context("missing canOcclude")?;
         let diggable = hardness.as_f64().context("missing Java hardness")? >= 0.0
             && facts["base"]["air"] == false;
-        let components = gen_dir.join(format!(
-            "generated/reports/minecraft/components/item/{name}.json"
-        ));
-        let stack_size = if components.exists() {
-            Some(
-                serde_json::from_slice::<Value>(&fs::read(components)?)?["components"]
-                    ["minecraft:max_stack_size"]
-                    .as_u64()
-                    .context("missing item stack size")?,
-            )
-        } else {
-            None // no same-ID item, e.g. a wall variant
-        };
+        // Legacy field is the same-ID item's size. Placement can instead
+        // require a different item entirely (wheat seeds, wall signs, etc.).
+        let stack_size = placement["items"].get(id).map(|v| &v["stack_size"]);
         let mut block = match old_by_name.get(name) {
             Some(old) => (*old).clone(),
             None => {
-                let model = classifier.classify(name);
-                let transparent = model.transparent;
-                let bounding_box = model.bounding_box;
-                let filter_light = model.filter_light;
+                let bounding_box = if facts["emptyCollision"] == true {
+                    "empty"
+                } else {
+                    "block"
+                };
+                let filter_light = &facts["lightDampening"];
                 new_block_report.push(format!(
-                    "  {id}: hardness={hardness} resistance={resistance} light={emit_light} transparent={transparent} ({})", model.basis,
+                    "  {id}: hardness={hardness} resistance={resistance} light={emit_light} transparent={transparent}"
                 ));
                 json!({
                     "name": name,
                     "displayName": display_name(name),
                     "material": "default",
-                    "transparent": transparent,
                     "filterLight": filter_light,
                     "drops": [],
                     "boundingBox": bounding_box,
@@ -233,12 +228,15 @@ fn main() -> Result<()> {
         };
 
         let obj = block.as_object_mut().context("block entry not an object")?;
+        // Preserve the historical convention for partial blocks such as
+        // stairs. canOcclude is independent of filling an entire light face.
+        obj.insert("transparent".into(), json!(transparent));
         obj.insert("hardness".into(), hardness.clone());
         obj.insert("resistance".into(), resistance.clone());
         obj.insert("emitLight".into(), emit_light.clone());
         obj.insert("diggable".into(), json!(diggable));
         if let Some(size) = stack_size {
-            obj.insert("stackSize".into(), json!(size));
+            obj.insert("stackSize".into(), size.clone());
         }
         obj.entry("stackSize").or_insert(json!(0));
         obj.insert("id".into(), json!(index));
@@ -274,6 +272,11 @@ fn main() -> Result<()> {
     generate_semantics(&report, &server_jar, &mut classifier, &physics)?;
     write_gz(Path::new(PHYSICS_PATH), &serde_json::to_string(&physics)?)?;
     println!("Wrote {PHYSICS_PATH}.");
+    write_gz(
+        Path::new(PLACEMENT_PATH),
+        &serde_json::to_string(&placement)?,
+    )?;
+    println!("Wrote {PLACEMENT_PATH}.");
 
     // --- version marker (drives the automated data-refresh workflow) ---
     fs::write(DATA_VERSION_PATH, format!("{version}\n"))
@@ -303,12 +306,7 @@ fn main() -> Result<()> {
 ///   not `infested_stone`); still-ambiguous links are dropped.
 /// - `tags`: `data/minecraft/tags/block/**.json` from the server jar,
 ///   nested `#tag` references resolved recursively.
-/// - `full_cube`: every model of the blockstate roots in a cube-family
-///   template or carries a full 16x16x16 element (catches `grass_block`,
-///   `command_block` and other non-template cubes). Blocks whose render
-///   geometry is not classifiable from models alone are settled by
-///   `full_cube_override` (mushroom blocks render as a multipart shell of
-///   face planes — indistinguishable from vines — but are full cubes).
+/// - `full_cube`: the default state's measured geometry (see `measure_geometry`).
 /// - `block_entity`: measured directly on the server default state.
 ///
 /// Since 26.3 the report omits definitions. Keep known kind/base records.
@@ -383,9 +381,16 @@ fn generate_semantics(
     for id in report.keys() {
         let name = id.strip_prefix("minecraft:").unwrap_or(id);
         kinds.insert(id.as_str(), kind_of[id.as_str()].as_str());
-        let full_cube = full_cube_override(name).unwrap_or_else(|| classifier.is_full_cube(name));
+        let full_cube = physics[id]["base"]["fullCube"]
+            .as_bool()
+            .context("missing fullCube")?;
         if full_cube {
             full_cubes.insert(id.as_str());
+            // A full collision box alone does not establish a base material.
+            // For example, a chorus flower shares textures with a chorus plant.
+            if physics[id]["base"]["solidRender"] != true && !classifier.is_full_cube(name) {
+                continue;
+            }
             let textures = classifier.texture_set(name);
             if !textures.is_empty() {
                 cube_textures.insert(id.as_str(), textures);
@@ -465,18 +470,37 @@ fn generate_semantics(
     Ok(())
 }
 
-/// Explicit full-cube overrides for blocks whose render geometry cannot be
-/// classified from the client-jar models.
-///
-/// The huge-mushroom blocks render as a six-face multipart shell of
-/// individual face planes — model geometry identical to vines, which are
-/// genuinely non-full — but they collide, occlude and light as full opaque
-/// cubes in game.
-fn full_cube_override(name: &str) -> Option<bool> {
-    Some(match name {
-        "brown_mushroom_block" | "red_mushroom_block" | "mushroom_stem" => true,
-        _ => return None,
-    })
+/// Solid render measures full occlusion. Collision also covers non-occluding
+/// cubes such as glass and closed shulker boxes. A full outline alone would
+/// include plants and cobwebs, so require an actual six-face model element in
+/// that fallback (honey). Invisible collision barriers have no rendered cube.
+fn measure_geometry(profiles: &mut Map<String, Value>, models: &mut ModelClassifier) -> Result<()> {
+    for (id, profile) in profiles {
+        let name = id.strip_prefix("minecraft:").unwrap_or(id);
+        let mut model_cube = None;
+        let mut resolve = |state: &mut Value| -> Result<()> {
+            let read = |field: &str| {
+                state[field]
+                    .as_bool()
+                    .with_context(|| format!("missing {field} for {id}"))
+            };
+            let full = read("model")?
+                && (read("solidRender")?
+                    || read("collisionFullCube")?
+                    || (read("fullOutline")?
+                        && *model_cube.get_or_insert_with(|| models.is_full_cube(name))));
+            state["fullCube"] = json!(full);
+            Ok(())
+        };
+        resolve(&mut profile["base"])?;
+        for variant in profile["variants"]
+            .as_array_mut()
+            .context("missing variants")?
+        {
+            resolve(&mut variant["facts"])?;
+        }
+    }
+    Ok(())
 }
 
 /// Resolves a variant block's base by its model texture set: the unique
@@ -717,6 +741,50 @@ fn vanilla_blocks_report(
     }
 }
 
+/// Cross-check the bootstrapped registry against the independent data
+/// generator reports. A stale source probe must fail the refresh.
+fn read_placement(dir: &Path, blocks: &Map<String, Value>) -> Result<Value> {
+    let catalog: Value = serde_json::from_slice(&fs::read(dir.join("placement.json"))?)?;
+    let rules = catalog["blocks"]
+        .as_object()
+        .context("missing placement rules")?;
+    let items = catalog["items"].as_object().context("missing items")?;
+    let reports = dir.join("generated/reports");
+    let registry: Value = serde_json::from_slice(&fs::read(reports.join("registries.json"))?)?;
+    let ids = registry["minecraft:item"]["entries"]
+        .as_object()
+        .context("missing item registry")?;
+    if blocks.len() != rules.len()
+        || blocks.keys().any(|id| !rules.contains_key(id))
+        || ids.len() != items.len()
+        || ids.keys().any(|id| !items.contains_key(id))
+    {
+        bail!("item and placement tables do not cover the server registries");
+    }
+    for (id, item) in items {
+        let name = id.strip_prefix("minecraft:").context("non-vanilla item")?;
+        let components = reports.join(format!("minecraft/components/item/{name}.json"));
+        let report: Value = serde_json::from_slice(&fs::read(components)?)?;
+        let size = item["stack_size"]
+            .as_u64()
+            .context("missing registry stack size")?;
+        if !(1..=255).contains(&size) || report["components"]["minecraft:max_stack_size"] != size {
+            bail!("invalid or mismatched item stack size for {id}");
+        }
+        if let Some(block) = item["block_id"].as_str() {
+            if !blocks.contains_key(block) {
+                bail!("item {id} references unknown block {block}");
+            }
+        }
+    }
+    println!(
+        "Verified {} item stack sizes and {} block placement rules",
+        items.len(),
+        rules.len()
+    );
+    Ok(catalog)
+}
+
 /// Run the source probe against exactly the classes the bundled generator
 /// unpacked. Only aggregate registry facts go into the vendored snapshot.
 fn measure_physics(dir: &Path, report: &Map<String, Value>) -> Result<Map<String, Value>> {
@@ -740,7 +808,7 @@ fn measure_physics(dir: &Path, report: &Map<String, Value>) -> Result<Map<String
         .args(["-Djava.awt.headless=true", "--class-path"])
         .arg(std::env::join_paths(paths)?)
         .arg(source)
-        .arg("profiles.json")
+        .args(["profiles.json", "placement.json"])
         .current_dir(dir)
         .status()
         .context("Block physics requires a JDK with source-file support")?;
@@ -894,62 +962,9 @@ fn display_name(name: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Model-shape transparency heuristic (client jar assets)
+// Client models for texture ownership and six-face geometry
 // ---------------------------------------------------------------------------
 
-/// Derived render/shape facts for a new block.
-struct ModelDerived {
-    transparent: bool,
-    bounding_box: &'static str,
-    filter_light: u64,
-    /// Human-readable basis for the decision (printed in the report).
-    basis: String,
-}
-
-/// Model templates that always mean "full opaque cube" (unless the texture
-/// itself is translucent).
-const CUBE_TEMPLATES: &[&str] = &[
-    "block/cube",
-    "block/cube_all",
-    "block/cube_all_inner_faces",
-    "block/cube_column",
-    "block/cube_column_horizontal",
-    "block/cube_bottom_top",
-    "block/cube_directional",
-    "block/cube_north_west_mirrored",
-    "block/cube_mirrored_all",
-];
-
-/// Partial-but-solid shapes: PrismarineJS marks these `transparent: false`
-/// with `filterLight: 0` (stairs/slabs/walls).
-const PARTIAL_SOLID_TEMPLATES: &[&str] = &[
-    "block/slab",
-    "block/slab_top",
-    "block/stairs",
-    "block/inner_stairs",
-    "block/outer_stairs",
-    "block/template_wall_post",
-    "block/template_wall_side",
-    "block/template_wall_side_tall",
-];
-
-/// Plant-style cross models: transparent, no collision shape.
-const CROSS_TEMPLATES: &[&str] = &["block/cross", "block/tinted_cross"];
-const POT_TEMPLATES: &[&str] = &["block/flower_pot_cross", "block/tinted_flower_pot_cross"];
-
-/// Classifies a block by walking its blockstate's model parent chains inside
-/// the client jar:
-///
-/// - every variant rooted in a `cube*` template and fully opaque textures
-///   -> opaque full cube (`transparent: false`, `filterLight: 15`)
-/// - `cube*` template but a texture with translucent pixels -> glass-like
-///   (`transparent: true`, `filterLight: 0`)
-/// - any slab/stairs/wall template -> partial solid (`transparent: false`,
-///   `filterLight: 0`, PrismarineJS convention)
-/// - cross/flower-pot templates -> plant (`transparent: true`, bounding box
-///   `empty` for bare crosses)
-/// - anything else (custom models) -> conservative `transparent: true`,
-///   `filterLight: 0`
 struct ModelClassifier {
     archive: zip::ZipArchive<fs::File>,
     model_cache: HashMap<String, Option<Value>>,
@@ -1019,45 +1034,7 @@ impl ModelClassifier {
         chain
     }
 
-    /// True if any texture referenced by the model has meaningfully
-    /// translucent pixels (>1% below alpha 250).
-    fn has_translucent_texture(&mut self, model_ref: &str) -> bool {
-        let Some(m) = self.model(model_ref) else {
-            return false;
-        };
-        let Some(textures) = m["textures"].as_object() else {
-            return false;
-        };
-        for tex in textures.values().filter_map(|t| t.as_str()) {
-            if tex.starts_with('#') {
-                continue;
-            }
-            let tex = tex.strip_prefix("minecraft:").unwrap_or(tex);
-            let path = format!("assets/minecraft/textures/{tex}.png");
-            let Ok(mut entry) = self.archive.by_name(&path) else {
-                continue;
-            };
-            let mut buf = Vec::new();
-            if entry.read_to_end(&mut buf).is_err() {
-                continue;
-            }
-            drop(entry);
-            if let Ok(img) = image::load_from_memory(&buf) {
-                let rgba = img.to_rgba8();
-                let total = rgba.pixels().len().max(1);
-                let translucent = rgba.pixels().filter(|p| p[3] < 250).count();
-                if translucent * 100 > total {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    /// True when every model referenced by the block's blockstate is a full
-    /// cube: rooted in a cube-family template, or (for non-template models
-    /// like `grass_block` and `command_block`) carrying a full
-    /// 16x16x16 element.
+    /// Require all variants to supply an unrotated unit element.
     fn is_full_cube(&mut self, name: &str) -> bool {
         let models = self.blockstate_models(name);
         if models.is_empty() {
@@ -1068,9 +1045,6 @@ impl ModelClassifier {
 
     fn model_is_full_cube(&mut self, model_ref: &str) -> bool {
         let chain = self.parent_chain(model_ref);
-        if chain.iter().any(|c| CUBE_TEMPLATES.contains(&c.as_str())) {
-            return true;
-        }
         // Nearest model in the chain that defines elements wins (child
         // elements override the parent's entirely).
         for m in &chain {
@@ -1080,12 +1054,15 @@ impl ModelClassifier {
             };
             let full = |v: &Value, expected: f64| {
                 v.as_array()
-                    .map(|a| a.iter().all(|c| c.as_f64() == Some(expected)))
+                    .map(|a| a.len() == 3 && a.iter().all(|c| c.as_f64() == Some(expected)))
                     .unwrap_or(false)
             };
-            return elements
-                .iter()
-                .any(|e| full(&e["from"], 0.0) && full(&e["to"], 16.0));
+            return elements.iter().any(|e| {
+                full(&e["from"], 0.0)
+                    && full(&e["to"], 16.0)
+                    && e["rotation"]["angle"].as_f64().unwrap_or(0.0) == 0.0
+                    && e["faces"].as_object().is_some_and(|f| f.len() == 6)
+            });
         }
         false
     }
@@ -1118,69 +1095,6 @@ impl ModelClassifier {
             }
         }
         out
-    }
-
-    fn classify(&mut self, name: &str) -> ModelDerived {
-        let models = self.blockstate_models(name);
-        if models.is_empty() {
-            return ModelDerived {
-                transparent: true,
-                bounding_box: "block",
-                filter_light: 0,
-                basis: "no blockstate asset; conservative default".to_string(),
-            };
-        }
-
-        let chains: Vec<Vec<String>> = models.iter().map(|m| self.parent_chain(m)).collect();
-        let in_set =
-            |chain: &[String], set: &[&str]| chain.iter().any(|c| set.contains(&c.as_str()));
-
-        if chains.iter().all(|c| in_set(c, CUBE_TEMPLATES)) {
-            if models.iter().any(|m| self.has_translucent_texture(m)) {
-                return ModelDerived {
-                    transparent: true,
-                    bounding_box: "block",
-                    filter_light: 0,
-                    basis: "cube model with translucent texture".to_string(),
-                };
-            }
-            return ModelDerived {
-                transparent: false,
-                bounding_box: "block",
-                filter_light: 15,
-                basis: "all variants are cube models with opaque textures".to_string(),
-            };
-        }
-        if chains.iter().any(|c| in_set(c, PARTIAL_SOLID_TEMPLATES)) {
-            return ModelDerived {
-                transparent: false,
-                bounding_box: "block",
-                filter_light: 0,
-                basis: "slab/stairs/wall template (partial solid)".to_string(),
-            };
-        }
-        if chains.iter().any(|c| in_set(c, POT_TEMPLATES)) {
-            return ModelDerived {
-                transparent: true,
-                bounding_box: "block",
-                filter_light: 0,
-                basis: "flower pot template".to_string(),
-            };
-        }
-        if chains.iter().any(|c| in_set(c, CROSS_TEMPLATES)) {
-            return ModelDerived {
-                transparent: true,
-                bounding_box: "empty",
-                filter_light: 0,
-                basis: "cross (plant) template".to_string(),
-            };
-        }
-        ModelDerived {
-            transparent: true,
-            bounding_box: "block",
-            filter_light: 0,
-            basis: "custom model; conservative default".to_string(),
-        }
     }
 }
 

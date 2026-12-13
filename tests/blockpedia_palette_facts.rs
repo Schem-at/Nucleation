@@ -86,8 +86,32 @@ fn by_id(groups: HashMap<String, Vec<String>>) -> HashMap<String, String> {
     index
 }
 
+// Supply an earlier snapshot to include data changes as well as predicate
+// changes in the migration ledger. Do not vendor a second copy of the data.
+fn previous_geometry() -> HashMap<String, (bool, bool)> {
+    let Some(dir) = std::env::var_os("NUCLEATION_PREVIOUS_BLOCKPEDIA") else {
+        return HashMap::new();
+    };
+    let read = |name: &str| -> serde_json::Value {
+        let file = std::fs::File::open(std::path::Path::new(&dir).join(name)).unwrap();
+        serde_json::from_reader(flate2::read::GzDecoder::new(file)).unwrap()
+    };
+    let semantics = read("block_semantics.json.gz");
+    read("prismarinejs_blocks.json.gz")
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| {
+            let id = format!("minecraft:{}", b["name"].as_str().unwrap());
+            let full = semantics[&id]["full_cube"].as_bool().unwrap();
+            (id, (full, b["transparent"].as_bool().unwrap()))
+        })
+        .collect()
+}
+
 #[test]
 fn palette_and_query_decisions_cover_the_catalog() {
+    let previous = previous_geometry();
     let query = AllBlocks::new();
     let stable = ids(query.clone().exclude_falling());
     let free_standing = ids(query.clone().exclude_needs_support());
@@ -155,11 +179,15 @@ fn palette_and_query_decisions_cover_the_catalog() {
             "{id}"
         );
 
+        let (old_cube, old_transparent) = previous
+            .get(id)
+            .copied()
+            .unwrap_or((b.full_cube, b.transparent));
         let old_decor = old_survival && !old_falls && !b.has_block_entity;
         let old_full = old_decor
             && !old_support
-            && b.full_cube
-            && !b.transparent
+            && old_cube
+            && !old_transparent
             && !contains_any(
                 id,
                 "_slab _stairs _fence _gate _wall _button _pressure_plate _door _trapdoor",
@@ -167,6 +195,8 @@ fn palette_and_query_decisions_cover_the_catalog() {
         let old_struct =
             old_full && !b.is_light_source() && !contains_any(id, "glass water lava air");
         for (field, old, new) in [
+            ("full_cube", old_cube, b.full_cube),
+            ("transparent", old_transparent, b.transparent),
             ("gravity", old_falls, b.has_gravity()),
             ("support", old_support, b.requires_support()),
             ("survival", old_survival, survival.contains(id)),

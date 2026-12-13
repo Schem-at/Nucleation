@@ -1,5 +1,5 @@
 //! Tests for the official block semantics facet (kind / base block / tags /
-//! full-cube geometry) extracted from the 26.2 server + client jars into
+//! full-cube geometry) extracted from the vanilla server + client jars into
 //! `data/blockpedia/block_semantics.json.gz`.
 
 use nucleation::blockpedia::color::block_palettes::BlockFilter;
@@ -76,7 +76,7 @@ fn variants_of_links_shape_blocks_to_their_base() {
 }
 
 #[test]
-fn full_cube_is_model_geometry_not_name_guessing() {
+fn full_cube_uses_vanilla_state_geometry() {
     assert!(get_block("minecraft:stone").unwrap().is_full_cube());
     assert!(!get_block("minecraft:oak_stairs").unwrap().is_full_cube());
     assert!(!get_block("minecraft:oak_slab").unwrap().is_full_cube());
@@ -92,7 +92,7 @@ fn full_cube_is_model_geometry_not_name_guessing() {
 
     // Mushroom blocks render as a multipart shell of six face planes —
     // model geometry indistinguishable from vines — but are full opaque
-    // cubes in game; the extractor's `full_cube_override` settles them.
+    // cubes in game according to Java occlusion.
     assert!(get_block("minecraft:brown_mushroom_block")
         .unwrap()
         .is_full_cube());
@@ -118,9 +118,7 @@ fn semantics_coverage_is_sane() {
     let with_base = all_blocks().filter(|b| b.base_block().is_some()).count();
 
     assert!(total >= 1196, "expected 26.2 block count, got {total}");
-    // 26.2 extraction: 427 full cubes (424 from models + 3 mushroom
-    // overrides), 1132 tagged, 1015 non-generic kinds, 234 base links
-    // (64 report base_state + 170 model-texture).
+    // Coverage floors allow for future registry growth.
     assert!(full_cubes >= 400, "full cube count regressed: {full_cubes}");
     assert!(
         tagged * 100 >= total * 90,
