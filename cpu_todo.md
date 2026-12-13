@@ -2,7 +2,41 @@
 
 The benchmark drives development of Nucleation's Rust planner. The library should accept a circuit, constraints, and designer-defined components. Programs, machine registers, instruction decoding, and display conventions belong in examples. A design only counts as a working CPU after its physical redstone executes a program with branches and observable results. An emulator alone cannot pass that test.
 
-## Current run
+## Four-register datapath
+
+The [datapath example](crates/nucleation-hdl/examples/datapath/) is a separate CPU benchmark with its own instruction set. Its four registers and ALU are generated from structural BLIF. The example specifies a vertical panel and the three bus words. The planner infers the two regions and the direction of each bus from the indexed signal graph.
+
+- [x] Add an 8-bit CPU benchmark with four writable registers, two independent operand selectors, a separate ALU and decoded writeback. Execute a loop that uses all four registers.
+- [x] Preserve repeated logical words and align their physical cells from the external pin order. Place control logic separately. Keep all coordinates and gate placement out of the CPU definition.
+- [x] Route two ordered operand bundles and one ordered return bundle through an unobstructed channel. Check lane continuity, spacing, signal direction and that every consumer actually uses its trunk.
+- [x] Verify arithmetic, register preservation and branches against an independent model at every physical clock boundary. Report the size and speed cost of structure against the same flat netlist.
+- [x] Inspect individual parts and the full loop in the real block viewer. Publish the measured results and remaining geometry work in the journal.
+
+### Measurements on the multiplication loop
+
+For each row the flat and structured planners received identical BLIF and pins. The structured planner added the three bus constraints. Each pair below is **flat → structured**. Volume counts all positions in the bounding box, including air.
+
+| Width and program storage | Non-air blocks | Bounding volume | Rust planning, ms | Game ticks per cycle |
+| --- | ---: | ---: | ---: | ---: |
+| 8, fixed | 50,187 → 44,559 | 2,031,632 → 1,229,360 | 309.9 → 23.7 | 224 → 192 |
+| 8, switches | 71,514 → 69,684 | 3,397,328 → 1,811,726 | 833.2 → 91.8 | 256 → 256 |
+| 16, fixed | 108,425 → 80,591 | 6,788,795 → 2,124,740 | 1,438.2 → 51.3 | 416 → 288 |
+| 16, switches | 111,164 → 110,138 | 3,989,804 → 2,814,014 | 1,713.5 → 119.5 | 416 → 352 |
+
+Rust time is the median of five release-mode `product --compile-only` runs after one warm-up per case, alternating planner order with LTO disabled. It covers BLIF parsing through routing. The final column measures the fastest sampled period that completed the 20-cycle product test including a hold after HALT. Starting at 600 game ticks, test 288, 256, 224, 192, 160 and 128 at 8 bits, or 544, 480, 416, 352, 288 and 224 at 16 bits. Stop at the first failure. These samples give no general minimum safe period.
+
+The 8-bit fixed build is 127 × 80 × 121. Eight yellow lanes carry A, eight orange lanes carry B and eight magenta lanes return the result. Each crosses a 30-block span. The geometry test checks both 8-bit layouts for aligned register columns, ALU separation and stray blocks in the channel interior. The router requires each consumer to pass through the reserved run before fanout. A separate regression reverses the panel order.
+
+In the Rust block simulator, product emitted 5, 10, 15, 20. The XOR loop emitted 5, 1, 2, 0, 1. The borrow and carry program emitted the maximum word followed by zero at every width from 8 to 16. At each cycle boundary the tests compare register inputs and outputs, bus drivers and endpoints, decoded controls and panel outputs with an independent integer model. The lab also reloaded ten saved builds across two formats and two load modes. All 40 runs passed at 600 game ticks per cycle, covering 460,800 ticks including HALT holds. Java behavior and between-sample glitches remain unchecked.
+
+### Next layout work
+
+- [ ] Shorten and regularize the approaches from the read selectors and the writeback fanout. Measure off-channel wire length, turns and delay per bit. Preserve the open central span.
+- [ ] Tile the control decoder and clock distribution. They still use free placement and routing in their own area. Compare alternate bit slice geometry and pin access before shrinking pitch.
+- [ ] Generalize beyond two regions and one regular vertical anchor column. Evaluate automatic bus selection on unseen netlists. The current API requires the caller to name the interface words.
+- [ ] Add a larger program store, data RAM and a display interface to the register machine. It currently has eight instructions of program storage, an external clock and reset by reload. The previous screen belongs to the accumulator example.
+
+## First CPU run
 
 - [x] Record the starting point at `0ecd9835` on `hdl-routing`. The constrained 3D compiler accepts combinational BLIF. The older sequential path uses a separate PLA and flip-flop bank.
 - [x] Assign independent experiments for placement, routing, and flip-flop geometry to the three Rex helpers. Use Astra subagents for component composition, characterization, and processor design.
@@ -41,7 +75,7 @@ The benchmark drives development of Nucleation's Rust planner. The library shoul
 - [ ] Explore regular bit slices with reusable input, output and carry pin arrangements. Compare pitches, mirroring, vertical offsets and safe neighboring orientations. Let the solver choose tile replication from connectivity and I/O constraints. Preserve arbitrary 3D placement for irregular logic.
 - [ ] Design memory experiments around a parameterized bit cell, row decoder, column reads, distributed clock or enable and amortized bus cost. Plot blocks and ticks per useful stored bit as dimensions grow.
 - [ ] Compare free placement and tiled geometry on identical logical designs. Record useful density including access corridors, route success, repeater count, pulse integrity, clock skew and verified end-to-end cycles. Test repeated tiles across chunk boundaries.
-- [ ] Extend the CPU workload with addressable RAM, larger program storage, several registers and arithmetic suitable for multiplication and fixed-point division. Verify first on small integer kernels. Today the only writable architectural data is the accumulator.
+- [ ] Extend the CPU workload with addressable RAM, larger program storage and arithmetic suitable for multiplication and fixed-point division. Verify first on small integer kernels. The register machine has four writable words.
 
 ## Evidence
 
