@@ -6,19 +6,19 @@ The benchmark drives development of Nucleation's Rust planner. The library shoul
 
 - [x] Record the starting point at `0ecd9835` on `hdl-routing`. The constrained 3D compiler accepts combinational BLIF. The older sequential path uses a separate PLA and flip-flop bank.
 - [x] Assign independent experiments for placement, routing, and flip-flop geometry to the three Rex helpers. Use Astra subagents for component composition, characterization, and processor design.
-- [ ] Verify 8-bit fetch, decode, arithmetic, branch, output, and halt with the Rust block simulator. Check every edge against independently computed machine state.
-- [ ] Verify additional programs and 16-bit operation after the 8-bit result. Evaluate pipelining using completed instructions per game tick, including stalls and flushes.
-- [ ] Export settled schematics, load them back, and repeat the hardware checks. Document the clock, reset, program-loading workflow, resource costs, and limits.
+- [x] Verify 8-bit fetch, decode, arithmetic, branch, output, and halt with the Rust block simulator. Check every edge against independently computed machine state.
+- [x] Verify additional programs and 16-bit operation after the 8-bit result. Evaluate pipelining using completed instructions per game tick, including stalls and flushes.
+- [x] Export settled schematics, load them back, and repeat the hardware checks. Document the clock, reset, program-loading workflow, resource costs, and limits.
 
 ## Planner priorities
 
-- [ ] Preserve the input graph, signal identity, and hierarchy through synthesis. Support user-defined parameterized components with checked ports, bus widths, and repeatable instance names. Exercise one generator at multiple sizes.
-- [ ] Expose measured input-to-output behavior for arbitrary circuits. Keep propagation, quiescence, glitches, and unobserved arcs separate. Record rising and falling delays in game ticks.
-- [ ] Add branch-specific routed timing. Attribute the repeaters actually traversed to each destination. Separate estimates from observations and identify the path controlling a design.
-- [ ] Evaluate multiple deterministic placements, orientations, and routing orders for the same pin map. Give users speed and density objectives, a bounded search, and comparable candidate metrics. Preserve the old plan as a baseline.
-- [ ] Test graph ordering, clustering, and route congestion on circuits with different connectivity. Check fanout, obstacles, stairs, repeater strength, and electrical isolation. Record rejected experiments too.
-- [ ] Bring edge-triggered storage into the 3D planner. Cut feedback at state elements, reserve D, Q and clock access, balance clock arrival and guard hold time. Place registers from connectivity without specifying logic floors.
-- [ ] Validate a counter, an accumulator, and a CPU under a fixed clock. Reject unsupported clock domains or unroutable cases explicitly.
+- [x] Preserve the input graph, signal identity, and hierarchy through synthesis. Support user-defined parameterized components with checked ports, bus widths, and repeatable instance names. Exercise one generator at multiple sizes.
+- [x] Expose measured input-to-output behavior for arbitrary combinational circuits. Keep propagation, quiescence, glitches, and unobserved arcs separate. Record rising and falling delays in game ticks.
+- [x] Add branch-specific routed timing. Attribute the repeaters actually traversed to each destination. Separate estimates from observations and identify the path controlling a design.
+- [x] Evaluate multiple deterministic placements, orientations, and routing orders for the same pin map. Give users speed and density objectives, a bounded search, and comparable candidate metrics. Preserve the old plan as a baseline.
+- [x] Test graph ordering, clustering, and route congestion on circuits with different connectivity. Check fanout, obstacles, stairs, repeater strength, and electrical isolation. Record rejected experiments too.
+- [x] Bring edge-triggered storage into the 3D planner. Cut feedback at state elements, reserve D, Q and clock access, balance clock arrival and guard hold time. Place registers from connectivity without specifying logic floors.
+- [x] Validate a counter, an accumulator, and a CPU under a fixed clock. Reject unsupported clock domains or unroutable cases explicitly.
 - [ ] Improve incremental placement, negotiated congestion, bus routing, branch sharing, and alternative transport forms. Reuse existing Design, routing and pnr-core functionality where applicable.
 - [ ] Explore alternative technology mappings and arithmetic architectures under identical external constraints. Compare timing, volume, blocks, route success, and Rust planning cost.
 - [ ] Integrate electrical checks and branch timing with typed physical contracts. Add setup, hold, pulse-width, and skew checks where the available data supports them.
@@ -27,12 +27,87 @@ The benchmark drives development of Nucleation's Rust planner. The library shoul
 
 - [ ] Build a library of characterized components, including user-supplied schematics. Make register files, memory arrays, ROM and display tiles applications of parameterized composition.
 - [ ] Compare instruction, RTL, gate and block execution with deterministic checkpoints, first-divergence reports and trace export. Use generic probes and waveforms in the library. Keep disassembly and ISA-specific debugging with the example.
+- [x] Time clock drive and simulation separately from planning, loading and reference checks on countdown.
 - [ ] Profile simulation on long programs. Measure simulated TPS, game ticks per instruction, host instructions simulated per second, and time per frame. Investigate activity-driven acceleration against the reference engine.
-- [ ] Add an assembler and reproducible program images for the example processor. Test different programs, reset, overflow, and memory traffic.
-- [ ] Exercise a persistent redstone screen through a documented peripheral interface. Begin with patterns and compare every physical pixel to a reference image.
+- [x] Add a label-aware assembler and reproducible program images. Test different programs, reset by reload, and arithmetic overflow.
+- [ ] Add writable storage and measure memory traffic. Build user-defined memory generators with different aspect ratios, read ports and write-enable schemes.
+- [x] Exercise a persistent redstone screen through a documented peripheral interface. Begin with patterns and compare every physical pixel to a reference image.
 - [ ] Run Mandelbrot as software using signed fixed-point arithmetic with widened intermediate results. Compare rendered pixels to an independent implementation. Track size, precision, escape limit, cycles, and wall time.
 - [ ] Validate representative circuits and runs in vanilla Java. Keep Rust and Java evidence separate.
 
+## Layout research for larger designs
+
+- [ ] Study LRA wiring and logic at the level of principles only. The owner explicitly excludes reusing LRA components. Keep all cells, block patterns, schematics and generators original. Record observations and the independently designed experiments separately.
+- [ ] Explore regular bit slices with reusable input, output and carry pin arrangements. Compare pitches, mirroring, vertical offsets and safe neighboring orientations. Let the solver choose tile replication from connectivity and I/O constraints. Preserve arbitrary 3D placement for irregular logic.
+- [ ] Design memory experiments around a parameterized bit cell, row decoder, column reads, distributed clock or enable and amortized bus cost. Plot blocks and ticks per useful stored bit as dimensions grow.
+- [ ] Compare free placement and tiled geometry on identical logical designs. Record useful density including access corridors, route success, repeater count, pulse integrity, clock skew and verified end-to-end cycles. Test repeated tiles across chunk boundaries.
+- [ ] Extend the CPU workload with addressable RAM, larger program storage, several registers and arithmetic suitable for multiplication and fixed-point division. Verify first on small integer kernels. Today the only writable architectural data is the accumulator.
+
 ## Evidence
 
-The initial vertical Kogge–Stone has 4,934 blocks and a 28 × 83 × 52 envelope. Carry-in at A = 255 and B = 0 settles in 46 game ticks. The ordinary 8-bit addition fixture uses 4,710 blocks and 76 ticks for that transition. These are individual transitions, not maximum propagation delays.
+The initial vertical Kogge–Stone had 4,934 blocks and a 28 × 83 × 52 envelope. Carry-in at A = 255 and B = 0 settles in 46 game ticks. The ordinary 8-bit addition fixture uses 4,710 blocks and 76 ticks for that transition. These measurements cover individual transitions.
+
+### 3D implementation
+
+The planner derives gate and register positions from the graph and the user's pin coordinates. There are no bit-index placement rules or fixed logic floors. Three Rex experiments informed the implementation.
+
+1. The placer weights pin edges, starts with cells connected to the greatest weight of fixed or committed neighbors, then legalizes and swaps adjacent cells. The port weighting is 3 to 2. Path length breaks ties. Cyclic components still participate through their connectivity.
+2. The router protects port exits, grows repeater-aware branches and can evict blocking routes. It charges a penalty for repeatedly contended points. A failed search never emits a partial net. Each destination records its own repeater delay.
+3. A compact 26-block register prototype passed small tests. The prototype's routed clock spread reached 12 game ticks on registered adders, exceeding the seven-tick direct-feedback margin. The integrated cell retains extra space for per-tap clock correction. A counter test observes identical rising and falling arrival at every tap and checks 32 increments at a fixed period.
+
+Use `nucleation_hdl::plan_blif` to inspect candidate volume, block count, clock delay, timing arcs and the estimated critical path. The default stops on first success. The speed, block and volume objectives compare routed candidates from a bounded set of spacings and clearances. Hard budgets are optional. For the switch-ROM countdown both widths selected the same layouts under all three objectives. Six of nine attempts routed at 8 bits and five at 16 bits. This search cannot certify a global optimum.
+
+`components::Component` lets user generators take ordinary Rust parameters and compose named instances with checked port widths. `examples/components.rs` builds an enabled delay line. The physical netlist is flattened and hierarchical signal names survive. `characterize` measures selected transitions on the built circuit. Its delay ranges, observed glitches and unexercised pin pairs are separate from planner estimates. The adaptive clock verifier now waits for pending redstone updates during the low phases. A two-register test exposed an unchanged D value that matched briefly before a pulse arrived.
+
+With the root `hdl` feature, use `nucleation::hdl` and `UniversalSchematic::from_hdl(&compiled)` to retain the typed I/O and clock metadata. Simulate and bake first when settled device states are required. The contract's older level-based delay table is still an estimate. The new routed data lives in the plan report.
+
+### Programmable CPU
+
+The [example and ISA](crates/nucleation-hdl/examples/cpu8/README.md) have an 8- or 16-bit accumulator, three-bit PC, eight one-byte instructions, and optional physical ROM switches. A second stage can fetch the next instruction during execution. A taken branch discards the speculative fetch. The example emits structural BLIF and external pin constraints. Placement and routing are automatic. Rust sets program switches at reset, toggles the clock and checks the real D/Q signals and output ports against a separate instruction model. The loaded files also check the physical lamps. Reset requires reloading the initial build. There is no autonomous oscillator.
+
+- Countdown branches until zero, computes 42, emits it, then holds HALT for another edge.
+- Wrap emits the maximum unsigned result and 21. Walk emits the powers of two. Fill emits growing masks from zero to all ones. Both widths, both ROM modes and both pipeline settings passed all four programs in Rust.
+- The legacy fixed countdown used 216,880 blocks at 8 bits and 637,434 at 16 bits. The new plans reduce these counts by 92.5% and 95.2%. In the 8-bit iteration the first clocked 3D route used 30,233 blocks. Congestion repair and mapping brought that to 18,155. Weighted placement brought it to 16,361.
+- The structural vertical Kogge–Stone now uses 4,784 blocks and settled the carry-in transition in 44 ticks. The ordinary adder used 4,446 and 70. Three adder mappings passed 256 inputs each. Separate Rust checks passed 800 deterministic random circuits and all 270 nonconstant one- through three-input LUTs. The factorization unit test checks every accepted decomposition across all 256 three-input and 65,536 four-input functions.
+
+### Rust measurements
+
+Median of five release runs after a warmup per row, LTO disabled. The same countdown retired 16 instructions. Columns for game ticks and TPS include both clock lever actions and the fixed simulation steps through the HALT confirmation. Host times for planning, loading, input setup, assertions and printing are excluded from TPS. An idle clock can inflate TPS, so compare retired instructions per second too.
+
+| Width and ROM | Blocks | Envelope X × Y × Z | Plan ms | Cycles × game ticks | Simulation ms | TPS | Instructions/s |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 8 fixed | 16,361 | 55 × 101 × 88 | 69 | 16 × 320 | 131 | 39,090 | 122.16 |
+| 8 switches | 30,442 | 61 × 119 × 106 | 152 | 16 × 320 | 197 | 25,967 | 81.15 |
+| 8 switches, pipeline | 36,610 | 70 × 149 × 133 | 226 | 21 × 320 | 278 | 24,138 | 57.47 |
+| 16 fixed | 30,753 | 58 × 161 × 121 | 154 | 16 × 512 | 246 | 33,317 | 65.07 |
+| 16 switches | 45,362 | 70 × 176 × 133 | 327 | 16 × 512 | 310 | 26,461 | 51.68 |
+| 16 switches, pipeline | 50,546 | 73 × 194 × 124 | 471 | 21 × 512 | 366 | 29,378 | 43.72 |
+
+In a separate period sweep, all four programs passed on the 8-bit switch machines at 240 ticks per clock. Both failed countdown at 224. The 16-bit single-stage passed at 416 and failed at 384. The pipelined version passed at 384 and failed at 352. These are sampled periods. Under those fastest passing samples, countdown cost 240 versus 315 ticks per instruction at 8 bits and 416 versus 504 at 16 bits. One pipeline fill and four taken branches account for the five extra cycles. Single-stage remains the default.
+
+### Physical display and file checks
+
+The [display example](crates/nucleation-hdl/examples/display/) adds a persistent 8 × 8 screen. On OUT the old rows shift down one line and the accumulator loads into the top row. Each pixel has its own redstone register. The host never writes pixels. Walk drew a diagonal in 27 cycles with 62,089 blocks. Fill wrote nine rows in 54 cycles with 62,528 blocks. Both ran at 320 game ticks per cycle. Every completed clock was checked against an independent row model, including each lamp, connector and D/Q contact.
+
+The switch-programmable 8 × 8 display uses 75,162 blocks in a 94 × 176 × 199 envelope. The same BLIF and panel handle both programs by changing the initial switch values. Fill was also checked at each supported height from one through eight rows in both ROM modes.
+
+The private playback kit includes the six countdown builds, both fixed wrap builds, two fixed displays and two preset images of the same programmable display. Each exported schematic was read back in both `.schem` and `.litematic` format and replayed using both Placement and InWorld loading in Rust. The player reads changes captured on the reloaded hardware. The offline viewer takes a local resource pack. These runs leave vanilla Java parity unverified.
+
+### Reproduce from the workspace root
+
+```sh
+cargo test --release -p nucleation-hdl --features mc-tick
+cargo test --release -p nucleation-hdl --features mc-tick --example cpu8
+cargo test --release -p nucleation-hdl --features mc-tick --example display
+cargo test -p nucleation --no-default-features --features hdl,mc-tick --test hdl_plan
+cargo run --release -p nucleation-hdl --features mc-tick --example cpu8 -- 8 countdown --switches --period 320
+cargo run --release -p nucleation-hdl --features mc-tick --example cpu8 -- 16 wrap --switches --pipeline --period 512
+cargo run --release -p nucleation-hdl --features mc-tick --example cpu8 -- 8 walk --goal speed
+cargo run --release -p nucleation-hdl --features mc-tick --example display -- fill --switches --period 320
+```
+
+### Verification record
+
+The final HDL runs passed 83 tests with the tick engine, eight CPU example tests, three display example tests and 54 tests without default features. The featureless WebAssembly check and HDL formatting check passed. Clippy completed with existing warnings in unmodified files. The root HDL conversion integration test and doctest passed. Playback validation checked 102,604 recorded frames across 12 exports. WebKit and Chromium exercised the screen viewer and journal, including a phone-sized viewport.
+
+The engineering journal and sample kit are separate local artifacts. The kit contains the traces, both schematic formats, material tables, BLIF, the exporter, assembler sources, sample programs, offline viewer and a copy of this roadmap. Keep the generated files and resource pack out of version control.
