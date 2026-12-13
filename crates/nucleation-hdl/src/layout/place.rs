@@ -3,7 +3,7 @@
 use super::solve::{Plan, Row};
 use crate::{
     logic::{qm, Compiler},
-    pla::{repeater, Pla, Stage, DUST, Y_LANE},
+    pla::{repeater, Pla, Stage, CH, DUST, Y_LANE},
     Build, HdlError,
 };
 use std::collections::BTreeMap;
@@ -151,26 +151,29 @@ impl Placement {
         y: i32,
         target_z: i32,
         terminal: bool,
+        far_x: i32,
     ) -> Result<(), HdlError> {
         let color = "minecraft:orange_concrete";
         let high = y + PITCH + 1;
         let low = y + h;
-        let turn = if terminal { 2 } else { 0 };
+        let turn = CH[1];
         let rise = high - low;
-        // Stair and corners need dust. The rest of the westbound run can
-        // host repeaters. Reserve enough strength to finish the entire bend.
-        let tail = (target_z - z).abs() + turn;
-        let end = (15 - tail).min(x - 1);
-        let mut distance = 16;
+        // The furthest product column is one dust step from the lane.
+        // Count through the bend to the last dust before the landing
+        // repeater. Only longer runs need a buffer at the source.
+        let dust = 2 + far_x - turn + (z - target_z - 3).max(0);
         for j in (turn..x).rev() {
             let dy = if terminal {
                 (turn + rise - j).max(0)
             } else {
                 0
             };
-            let refresh = distance == 16 || j == end && distance > 0;
-            self.wire((j, low + dy, z), refresh, &signal, color)?;
-            distance = if refresh { 1 } else { distance + 1 };
+            self.wire(
+                (j, low + dy, z),
+                (terminal || dust > 15) && j == x - 1,
+                &signal,
+                color,
+            )?;
         }
         if terminal {
             for k in z + 1..=target_z {
@@ -182,7 +185,12 @@ impl Placement {
             self.lamp(high, target_z, signal, color)
         } else {
             for k in (target_z + 1..z).rev() {
-                self.wire((turn, low + (z - k).min(rise), k), false, &signal, color)?;
+                if k == target_z + 2 {
+                    self.put((turn + 1, high - 1, k), color)?;
+                    self.put((turn + 1, high, k), &repeater("south"))?;
+                } else {
+                    self.wire((turn, low + (z - k).min(rise), k), false, &signal, color)?;
+                }
             }
             Ok(())
         }
@@ -208,7 +216,13 @@ pub(super) fn emit(plan: &Plan, comp: &Compiler) -> Result<Placement, HdlError> 
         let g = p.stages[0].geom.get_mut(&po).unwrap();
         g.gate = output_z - 1;
         g.lane = output_z;
-        p.build()?;
+        let mut order = Vec::new();
+        if r.onward.is_some() {
+            order.push(link(i));
+        }
+        order.push(po.clone());
+        let incoming = r.incoming.then(|| link(i - 1));
+        p.build_panel_row(&order, incoming.as_deref())?;
         for (col, name) in &r.pins {
             let z = track(*col);
             let color = [
@@ -239,12 +253,13 @@ pub(super) fn emit(plan: &Plan, comp: &Compiler) -> Result<Placement, HdlError> 
         if r.onward.is_some() {
             let id = link(i);
             let src = p.probe[&id];
+            let far_x = src.0 + 2 * (p.stages[0].geom[&id].terms.len() as i32 - 1);
             if i + 1 == plan.rows.len() {
                 let top = comp.vid(plan.top.as_ref().unwrap(), 1);
-                out.upward(top, src, offset, output_z, true)?;
+                out.upward(top, src, offset, output_z, true, far_x)?;
             } else {
                 out.probes.insert(id.clone(), pos(src));
-                out.upward(id, src, offset, track(plan.tracks - 1), false)?;
+                out.upward(id, src, offset, track(plan.tracks - 1), false, far_x)?;
             }
         }
     }

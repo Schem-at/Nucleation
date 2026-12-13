@@ -23,7 +23,6 @@ fn adder() -> PortLayout {
 #[test]
 fn infer_from_lookahead_and_pin_positions() {
     let c = compile_blif_with_layout(ADD, "arbitrary", &adder()).unwrap();
-    println!("{:?}", c.stats);
     assert_eq!(c.stats.prims, 16);
     assert_eq!(c.levers.len(), 17);
     assert_eq!(c.outputs.len(), 9);
@@ -184,4 +183,35 @@ fn complements_can_cross_rows_and_feed_the_extra_output() {
     let c = compile_blif_with_layout(text, "arbitrary", &pins).unwrap();
     let r = nucleation_hdl::verify::verify(&c, &(0..16).collect::<Vec<_>>(), 1000).unwrap();
     assert!(r.pass(), "{r:?}");
+}
+
+#[cfg(feature = "mc-tick")]
+#[test]
+fn full_width_carry_fits_its_space_and_tick_budget() {
+    let c = compile_blif_with_layout(ADD, "panel", &adder()).unwrap();
+    assert!(
+        c.stats.blocks <= 5150 && c.stats.bounds.1 .0 <= 22,
+        "{:?}",
+        c.stats
+    );
+    let mut sim = nucleation_hdl::verify::simulate(&c.build, 1000).unwrap();
+    let toggle = |sim: &mut nucleation_hdl::verify::Sim, index: usize| {
+        let (_, (x, y, z)) = c.levers[index];
+        sim.use_block(x, y, z);
+    };
+    for k in 0..8 {
+        toggle(&mut sim, k);
+    }
+    assert!(sim.settle(1000));
+    for expected in [256, 255] {
+        let before = sim.sim.tick_count();
+        toggle(&mut sim, 16);
+        assert!(sim.settle(1000));
+        let elapsed = sim.sim.tick_count() - before;
+        assert!(elapsed <= 60, "{expected} took {elapsed} game ticks");
+        let lamps = (0..9)
+            .map(|i| i32::from(sim.block(0, 1 + i * 8, 20).contains("lit=true")) << i)
+            .sum::<i32>();
+        assert_eq!(lamps, expected);
+    }
 }

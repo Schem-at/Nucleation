@@ -752,7 +752,7 @@ impl Pla {
     }
 
     // -- rails --------------------------------------------------------------
-    fn build_rails(&mut self) -> Result<(), HdlError> {
+    fn build_rails(&mut self, panel: bool) -> Result<(), HdlError> {
         for si in 0..self.stages.len() {
             let spans: Vec<(String, (i32, i32))> = self.stages[si]
                 .spans
@@ -762,7 +762,15 @@ impl Pla {
             for (sig, (x0, x1)) in spans {
                 let z = Self::rail_z(&self.stages[si], &sig);
                 let drive = self.stages[si].drive[&sig];
-                let reps = rail_repeater_xs(x0, x1, drive);
+                // Panel levers strongly power the first block. Incoming
+                // rails are refreshed just before the bend. Both reach
+                // the last odd tap before x=14 at strength >= 2. The
+                // inverter stair also reaches that station unaided.
+                let reps = if panel {
+                    BTreeSet::from([14])
+                } else {
+                    rail_repeater_xs(x0, x1, drive)
+                };
                 for x in x0..=x1 {
                     self.b.stone(x, 0, z, "rail_floor")?;
                     self.rail_dust.insert((x, z)); // lid decided later
@@ -826,6 +834,7 @@ impl Pla {
         term: &[String],
         gate_off: i32,
         label: &str,
+        panel: bool,
     ) -> Result<(), HdlError> {
         let zb = self.stages[si].z;
         for sig in term {
@@ -845,7 +854,9 @@ impl Pla {
         for off in lo..gate_off {
             self.b.stone(x, 3, zb + off, "coll_floor")?;
             since += 1;
-            if since >= 10 && off % 3 == 0 && off > lo {
+            // An isolated panel collector has no side taps. Its final
+            // dust can drive the gate at strength one.
+            if (!panel || gate_off - lo > 15) && since >= 10 && off % 3 == 0 && off > lo {
                 self.b.put(x, Y_COLL, zb + off, &repeater("north"))?;
                 since = 0;
             } else {
@@ -858,7 +869,7 @@ impl Pla {
         Ok(())
     }
 
-    fn build_nodes(&mut self) -> Result<(), HdlError> {
+    fn build_nodes(&mut self, panel: Option<&BTreeMap<String, Vec<i32>>>) -> Result<(), HdlError> {
         for si in 0..self.stages.len() {
             let geoms: Vec<(String, Geom)> = self.stages[si]
                 .geom
@@ -866,11 +877,24 @@ impl Pla {
                 .map(|(o, g)| (o.clone(), g.clone()))
                 .collect();
             for (out, g) in geoms {
-                let cols = columns(g.gi, g.terms.len())?;
-                let xs: Vec<i32> = cols.iter().map(|c| sx(g.slice) + c).collect();
+                let xs: Vec<i32> = if let Some(xs) = panel {
+                    xs[&out].clone()
+                } else {
+                    columns(g.gi, g.terms.len())?
+                        .iter()
+                        .map(|c| sx(g.slice) + c)
+                        .collect()
+                };
                 let zb = self.stages[si].z;
                 for (x, term) in xs.iter().zip(&g.terms) {
-                    self.build_column(si, *x, term, g.gate, &format!("{out}#{x}"))?;
+                    self.build_column(
+                        si,
+                        *x,
+                        term,
+                        g.gate,
+                        &format!("{out}#{x}"),
+                        panel.is_some(),
+                    )?;
                     self.dust(*x, Y_LANE, zb + g.gate, &out)?;
                 }
                 let (lo, hi) = (
@@ -1136,12 +1160,50 @@ impl Pla {
         Ok(n)
     }
 
+    // A panel stage has no horizontal stage-to-stage corridors. Its
+    // groups can use contiguous pairs of columns in critical-path order.
+    pub(crate) fn build_panel_row(
+        &mut self,
+        order: &[String],
+        incoming: Option<&str>,
+    ) -> Result<(), HdlError> {
+        let st = &mut self.stages[0];
+        for (_, src, dst) in &st.st.inverters {
+            let start = if Some(src.as_str()) == incoming {
+                CH[1]
+            } else {
+                0
+            };
+            st.drive.insert(src.clone(), start);
+            st.spans.insert(src.clone(), (start, INV_X));
+            st.spans.insert(dst.clone(), (INV_RAIL_X, INV_RAIL_X));
+        }
+        let mut col = COL_A[0];
+        let mut columns = BTreeMap::new();
+        for out in order {
+            let mut xs = Vec::new();
+            for term in &st.geom[out].terms {
+                for literal in term {
+                    st.spans.get_mut(literal).expect("panel rail").1 = col;
+                }
+                xs.push(col);
+                col += 2;
+            }
+            columns.insert(out.clone(), xs);
+        }
+        self.build_rails(true)?;
+        self.build_inverters()?;
+        self.build_nodes(Some(&columns))?;
+        self.lids = self.place_lids()?;
+        Ok(())
+    }
+
     /// Emit rails, inverters, node columns, routes, the DFF bank (when a
     /// stage carries sequential cells) and lids.
     pub fn build(&mut self) -> Result<(), HdlError> {
-        self.build_rails()?;
+        self.build_rails(false)?;
         self.build_inverters()?;
-        self.build_nodes()?;
+        self.build_nodes(None)?;
         self.build_routes()?;
         self.build_seq()?;
         self.lids = self.place_lids()?;
