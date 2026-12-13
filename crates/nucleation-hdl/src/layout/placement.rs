@@ -167,6 +167,7 @@ fn cost(
     seed: V,
     origin: V,
     obstacles: &[Cell],
+    panel: Option<&Panel>,
 ) -> (i64, i64, V) {
     let center = c.center();
     let wire: i64 = neighbors
@@ -182,15 +183,67 @@ fn cost(
         .count() as i64;
     let depth = c.lo[0] - FRONT;
     (
-        8 * wire + 8 * depth + 32 * shadows + 4 * l1(seed, center) + l1(origin, center),
+        8 * wire
+            + 8 * depth
+            + 32 * shadows
+            + 4 * l1(seed, center)
+            + l1(origin, center)
+            + panel.map_or(0, |bounds| bounds.penalty(center)),
         depth,
         c.lo,
     )
 }
 
+// Project both the pins and the constrained word slots onto the YZ
+// plane. Keep scalar logic near that footprint without forbidding an
+// escape when every interior position is occupied.
+struct Panel {
+    min: V,
+    max: V,
+}
+
+impl Panel {
+    fn penalty(&self, center: V) -> i64 {
+        // One step outside costs as much as lengthening eight local
+        // gate connections by a step (wire weight 8, cell weight 2).
+        (1..=2)
+            .map(|a| (center[a] - center[a].clamp(self.min[a], self.max[a])).abs())
+            .sum::<i64>()
+            * 128
+    }
+}
+
+pub(super) fn between_panels(
+    pins: &[Point],
+    sizes: &[Point],
+    edges: &[(usize, usize)],
+) -> Vec<Point> {
+    let mut bounds = Panel {
+        min: [i64::MAX; 3],
+        max: [i64::MIN; 3],
+    };
+    for &(x, y, z) in pins {
+        for (a, coord) in [x, y, z].into_iter().enumerate() {
+            let p = 2 * i64::from(coord);
+            bounds.min[a] = bounds.min[a].min(p);
+            bounds.max[a] = bounds.max[a].max(p);
+        }
+    }
+    solve(pins, sizes, edges, (!pins.is_empty()).then_some(&bounds))
+}
+
 /// Return minimum corners of padded cells, in caller order. Pins are fixed
 /// vertices 0..pins.len(), with cells immediately following them.
 pub(super) fn place(pins: &[Point], sizes: &[Point], edges: &[(usize, usize)]) -> Vec<Point> {
+    solve(pins, sizes, edges, None)
+}
+
+fn solve(
+    pins: &[Point],
+    sizes: &[Point],
+    edges: &[(usize, usize)],
+    panel: Option<&Panel>,
+) -> Vec<Point> {
     let p = pins.len();
     let n = sizes.len();
     if n == 0 {
@@ -363,7 +416,17 @@ pub(super) fn place(pins: &[Point], sizes: &[Point], edges: &[(usize, usize)]) -
             let best = sites
                 .iter()
                 .copied()
-                .min_by_key(|&c| cost(c, &points, &neighbors[i], seeds[i], origin, &obstacles))
+                .min_by_key(|&c| {
+                    cost(
+                        c,
+                        &points,
+                        &neighbors[i],
+                        seeds[i],
+                        origin,
+                        &obstacles,
+                        panel,
+                    )
+                })
                 .expect("open positive X direction");
             changed |= cells[i].lo != best.lo;
             cells[i] = best;

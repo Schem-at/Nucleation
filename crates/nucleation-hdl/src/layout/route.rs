@@ -50,6 +50,7 @@ const MAX_NET_RIPS: u8 = 2;
 
 #[derive(Default)]
 pub(super) struct Space {
+    /// Last accessible X coordinate, immediately inside the rear lever wall.
     pub(super) rear: Option<i32>,
     pub grid: Grid,
     /// Maps occupied lattice voxel to FIXED (gates/ports/escapes) or owning net_id.
@@ -168,6 +169,17 @@ impl Space {
         Self {
             grid,
             ..Self::default()
+        }
+    }
+
+    // A rear bank of data inputs leaves less depth for fanout trees.
+    // Prefer a nearby early tap even if it adds two lattice edges. A
+    // rip-up can still relax the bias to recover congested routes.
+    fn branch_bias(&self) -> i32 {
+        if self.rear.is_some() {
+            24
+        } else {
+            REP_BRANCH_BIAS
         }
     }
 
@@ -397,7 +409,7 @@ impl Space {
         let rep_bias = if allow_conflict || has_history {
             4
         } else {
-            REP_BRANCH_BIAS
+            self.branch_bias()
         };
         for &(p, n, _rem, depth) in tree {
             let index = paths.len();
@@ -650,7 +662,7 @@ impl Space {
                             .iter()
                             .map(|&(p, n, _, depth)| {
                                 10 * distance(p, **g)
-                                    + REP_BRANCH_BIAS * i32::from(depth)
+                                    + self.branch_bias() * i32::from(depth)
                                     + STAIR_BRANCH_BIAS * i32::from(n)
                             })
                             .min()

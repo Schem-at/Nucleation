@@ -215,7 +215,7 @@ impl Map {
     /// along X, then split the clearance across X and Z. Try a wider
     /// gate array before increasing height. Off-center bundles expose
     /// different routes into the two regions without changing bus order.
-    pub fn compact(&self, stacks: bool) -> Vec<Trial> {
+    pub fn compact(&self, stacks: bool, rear: bool) -> Vec<Trial> {
         let bundle = self.buses.len() as i32;
         let square = Trial {
             spacing: (1, 0, 1),
@@ -239,13 +239,26 @@ impl Map {
                 control_gap: 0,
                 ..square
             };
+            let tight = Trial {
+                spacing: (2, 0, 0),
+                toward_panel: 1,
+                ..open
+            };
+            // Leave a track for the incoming data at the rear. Moving
+            // the bus toward the controls gives a second escape pattern.
+            if rear {
+                trials.extend([
+                    open,
+                    Trial {
+                        toward_panel: 1,
+                        ..open
+                    },
+                    tight,
+                ]);
+            } else {
+                trials.extend([tight, open]);
+            }
             trials.extend([
-                Trial {
-                    spacing: (2, 0, 0),
-                    toward_panel: 1,
-                    ..open
-                },
-                open,
                 Trial {
                     control_gap: 1,
                     toward_panel: 1,
@@ -511,10 +524,12 @@ impl Map {
             .collect();
         let remaining: Vec<_> = other.iter().map(|&k| sizes[k]).collect();
 
-        for (&k, (x, y, z)) in other
-            .iter()
-            .zip(placement::place(&anchors, &remaining, &edges))
-        {
+        let controls = if g.rear {
+            placement::between_panels(&anchors, &remaining, &edges)
+        } else {
+            placement::place(&anchors, &remaining, &edges)
+        };
+        for (&k, (x, y, z)) in other.iter().zip(controls) {
             pos[k] = (deep + x + trial.control_gap, y, z);
         }
         pos

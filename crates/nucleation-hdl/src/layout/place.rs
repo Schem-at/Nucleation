@@ -636,7 +636,7 @@ impl Graph {
         let compact;
         let portfolio: &[Trial] = match (lanes, self.grid) {
             (Some(map), Grid::Compact) => {
-                compact = map.compact(self.carries.has_stacks());
+                compact = map.compact(self.carries.has_stacks(), self.rear);
                 &compact
             }
             (Some(_), _) => {
