@@ -1,0 +1,117 @@
+# Four-register CPU with two read buses and one writeback bus
+
+This example turns a structural BLIF netlist into a clocked redstone CPU.
+Its four registers, ALU and three parallel word buses are parameterized by
+data width, from 8 through 16 bits. A 3-bit program counter addresses
+eight one-byte instructions. The two built-in programs use all four
+registers and loop until a register reaches zero.
+
+## Run the circuit
+
+From the repository root, build once and run the generated binary.
+
+```sh
+cargo build --release --locked -p nucleation-hdl --example datapath --features mc-tick
+target/release/examples/datapath product
+target/release/examples/datapath prefix --switches
+target/release/examples/datapath --rom 0168315ad858d8e0 --width 16
+```
+
+| Program | Work per loop | Output words | Clock cycles |
+| --- | --- | --- | ---: |
+| `product` | Add 5 to R3 four times | 5, 10, 15, 20 | 20 |
+| `prefix` | XOR R3 with each integer from 5 down to 1 | 5, 1, 2, 0, 1 | 24 |
+| `--rom 0168315ad858d8e0` | Subtract 1 from zero, copy across registers, add 1 | 255, 0 at 8 bits or 65535, 0 at 16 bits | 8 |
+
+Each run includes one clock pulse with `HALT` asserted to check that the
+state holds. The default is `product` at 8 bits. Use `--period TICKS` to
+change the clock period in game ticks and `--limit CYCLES` to change the
+256-cycle limit. By default the period is the larger of 600 and the
+planner's estimate. The clock stays high for half the period, rounded
+down, then low for the remainder.
+
+The normal build uses fixed ROM logic. `--switches` gives the same
+hardware for any program, with a bank of 64 levers and a multiplexer tree
+for each instruction bit. `--rom HEX` automatically enables switches and
+sets them from 16 hex digits. The simulator starts each run from the
+unprogrammed placement, sets the selected levers and waits for the circuit
+to settle. All registers start at zero. During execution the host toggles
+only the clock.
+
+## Instruction encoding
+
+In each byte, bits 7–5 select the operation. Bits 4–3 select register A
+and the write destination. Bits 1–0 independently select register B.
+For literals and branch targets the low three bits form an unsigned number
+from 0 through 7. The PC advances modulo 8 unless a taken branch or
+`HALT` overrides it. Arithmetic wraps at the selected data width.
+
+| Bits 7–5 | Instruction | Effect |
+| --- | --- | --- |
+| 000 | LDI A, n | A gets the zero-extended literal n |
+| 001 | MOV A, B | A gets B |
+| 010 | ADD A, B | A gets A + B |
+| 011 | SUB A, B | A gets A − B |
+| 100 | XOR A, B | A gets A XOR B |
+| 101 | JNZ A, n | Jump to n if A is nonzero |
+| 110 | OUT A | Assert `emit` with A on the output lamps |
+| 111 | HALT | Assert `halted` and hold all registers and PC |
+
+For example, the product program encodes as `040d1159d862a3e0`.
+The two read selectors address R3 and R1 at instruction 3. The decoded
+write enable updates just R3 from the shared ALU result.
+
+| Address | Byte | Instruction |
+| ---: | --- | --- |
+| 0 | 04 | LDI R0, 4 |
+| 1 | 0d | LDI R1, 5 |
+| 2 | 11 | LDI R2, 1 |
+| 3 | 59 | ADD R3, R1 |
+| 4 | d8 | OUT R3 |
+| 5 | 62 | SUB R0, R2 |
+| 6 | a3 | JNZ R0, 3 |
+| 7 | e0 | HALT |
+
+The prefix program encodes as `0509309ad871b3e0`. The instruction format
+here is specific to this benchmark. The separate `cpu8` example has a
+different accumulator instruction set.
+
+## Placement and checks
+
+[isa.rs](isa.rs) builds the netlist. [layout.rs](layout.rs) describes
+the relative pin order and names three logical buses for `plan_lanes`.
+The planner infers two regions by walking the indexed words connected to
+those buses. Output lamps anchor the bit order vertically, bit zero at the
+bottom. Two independent multiplexers read the register bank
+onto `read_a` and `read_b`. The ALU returns `wb` to all four write
+multiplexers. The highest bit omits the unused carry-out. Fetch, decode,
+the PC and the zero test are scalar control logic. The planner places and
+routes the gates. Use `--flat` to run the same netlist and pin order with
+the unconstrained planner for comparison.
+
+In the structured build, follow the yellow and orange concrete from the
+register bank to the ALU. The magenta return lanes carry the result back.
+Each lane runs straight for 30 blocks between its two endpoints. The
+planner routes the branches outside that channel and the ungrouped
+control signals freely. The program supplies no gate coordinates.
+
+The rightmost panel column shows `read_a` continuously. Read it as a
+program output only while `emit` is lit. The status lamps and clock sit
+to its left. In switch mode, each column farther left holds one byte in
+address order, with bit zero at the bottom.
+
+At initialization and after every full cycle, [verify.rs](verify.rs)
+compares physical probes to the independent integer model in
+[reference.rs](reference.rs). Checks cover the fetched byte, write
+enables, jump decision, each register's D and Q contacts, the three bus
+drivers, both ends of every declared bus run and the output connectors
+and lamps. The emitted words come from reading the lamps. These samples
+check settled values at clock boundaries. They do not rule out transients
+within a cycle.
+
+Use `--blif` to print the netlist or `--compile-only` to report the routed
+build without simulation. Both modes work without `mc-tick`.
+
+```sh
+cargo test --release --locked -p nucleation-hdl --example datapath --features mc-tick
+```
