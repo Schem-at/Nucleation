@@ -216,6 +216,72 @@ fn parity(vid: String, ins: Vec<String>, invert: bool) -> Result<Cell, HdlError>
     })
 }
 
+// Identify a 2:1 selector by its two cofactors. Input order and polarity of
+// the select line are arbitrary. Return the ports in low, select, high order.
+fn selector_ports(tt: &[bool]) -> Option<[usize; 3]> {
+    if tt.len() != 8 {
+        return None;
+    }
+    for sel in 0..3 {
+        let a = (sel + 1) % 3;
+        let b = (sel + 2) % 3;
+        for (lo, hi) in [(a, b), (b, a)] {
+            if tt.iter().enumerate().all(|(i, &v)| {
+                let input = if i & (1 << sel) == 0 { lo } else { hi };
+                v == (i & (1 << input) != 0)
+            }) {
+                return Some([lo, sel, hi]);
+            }
+        }
+    }
+    None
+}
+
+// Two subtractors each pass one restored data input. The central selector
+// drives opposite side inputs at full strength, suppressing exactly one
+// branch. Isolate both outputs before joining at the midpoint of the strip.
+fn selector(vid: String, ins: Vec<String>) -> Result<Cell, HdlError> {
+    let mut b = Build::default();
+    for z in [0, 6] {
+        row(&mut b, -2, z, &repeater("west"))?;
+        put(&mut b, (-1, 1, z), "minecraft:red_concrete")?;
+        row(
+            &mut b,
+            0,
+            z,
+            "minecraft:comparator[facing=west,mode=subtract,powered=false]",
+        )?;
+        row(&mut b, 1, z, &repeater("west"))?;
+    }
+    row(&mut b, -2, 3, DUST)?;
+    row(&mut b, -1, 3, &repeater("west"))?;
+    put(&mut b, (0, 1, 3), "minecraft:red_concrete")?;
+    row(&mut b, 0, 2, DUST)?;
+    row(&mut b, 0, 1, &repeater("south"))?;
+    put(
+        &mut b,
+        (0, 1, 4),
+        "minecraft:redstone_wall_torch[facing=south,lit=true]",
+    )?;
+    row(&mut b, 0, 5, &repeater("north"))?;
+    for z in 0..=6 {
+        row(&mut b, 2, z, DUST)?;
+    }
+    // Longest control path traverses the input diode, torch, side
+    // diode, comparator and output diode. Four attenuation steps
+    // separate either restored data branch from the output contact.
+    Ok(Cell {
+        vid,
+        ins,
+        b,
+        pitch: 1,
+        gate_gt: 10,
+        strength: 11,
+        output: (1, 0, 1),
+        span: (2, 0, 2),
+    })
+}
+
 fn cell(vid: String, ins: Vec<String>, tt: &[bool]) -> Result<Cell, HdlError> {
     let ones: Vec<_> = tt
         .iter()
@@ -365,7 +431,15 @@ pub(super) fn netlist(
             .collect();
         // Internal operations stay local to this LUT. Keep the final
         // driver name so outputs and downstream probes retain their IDs.
-        let id = if let Some(ops) = factor(tt) {
+        let id = if let Some(order) = selector_ports(tt) {
+            let id = pins.len() + graph.cells.len();
+            let ins = order.map(|i| {
+                graph.edges.push((sources[i].0, id));
+                sources[i].1.clone()
+            });
+            graph.cells.push(selector(vid.clone(), ins.into())?);
+            id
+        } else if let Some(ops) = factor(tt) {
             for (i, &Op(a, b, t)) in ops.iter().enumerate() {
                 let name = if i + 1 == ops.len() {
                     vid.clone()
