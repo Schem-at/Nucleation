@@ -217,15 +217,16 @@ pub fn route_channel(stages: &[Stage], sig: &str, dst_stage: usize) -> usize {
             }
         }
     }
-    match src {
-        None => 2,
-        Some((si, gi)) => {
-            if dst_stage == si + 1 {
-                gi
-            } else {
-                2 + gi
-            }
-        }
+    src.map_or(2, |(si, gi)| channel(si, gi, dst_stage))
+}
+
+// Planning already indexes signals by producer, so looking up a channel
+// there needs neither a scan of the netlist nor a copy of the stages.
+fn channel(src: usize, group: usize, dst: usize) -> usize {
+    if dst == src + 1 {
+        group
+    } else {
+        2 + group
     }
 }
 
@@ -367,9 +368,8 @@ pub fn plan(
             let d = if let Some(sl) = inv_dst.get(sig) {
                 // made in-stage by a torch
                 sx(*sl) + INV_RAIL_X
-            } else if produced.get(sig).is_some_and(|(ps, _, _)| *ps < si) {
-                let (_, psl, _) = produced[sig];
-                let ch = route_channel(&stages, sig, si);
+            } else if let Some(&(ps, psl, gi)) = produced.get(sig).filter(|(ps, _, _)| *ps < si) {
+                let ch = channel(ps, gi, si);
                 let ch_x = *CH.get(ch).ok_or_else(|| {
                     HdlError::Layout(format!("signal {sig} needs far channel {ch} (no corridor)"))
                 })?;
@@ -446,15 +446,14 @@ pub fn layout(
     let mut routes: Vec<Route> = Vec::new();
     for (si, p) in planned.iter().enumerate() {
         for sig in p.taps.keys() {
-            if let Some(&(ps, psl, _)) = produced.get(sig) {
+            if let Some(&(ps, psl, gi)) = produced.get(sig) {
                 if ps < si {
-                    let sts: Vec<Stage> = planned.iter().map(|q| q.st.clone()).collect();
                     routes.push(Route {
                         sig: sig.clone(),
                         src: ps,
                         dst: si,
                         slice: psl,
-                        ch: route_channel(&sts, sig, si),
+                        ch: channel(ps, gi, si),
                         riser: 0,
                         t: 0,
                     });
@@ -477,7 +476,13 @@ pub fn layout(
         .copied()
         .collect();
     let mut per_slice: BTreeMap<(usize, i32), Vec<usize>> = BTreeMap::new();
+    // A recycled channel must clear the previous route's landing tail.
+    // Index the tail once, before assigning any outgoing corridors.
+    let mut landings = HashMap::new();
     for (ri, r) in routes.iter_mut().enumerate() {
+        let end = 3 * planned[r.dst].slot[&r.sig] - 4;
+        let landing = landings.entry((r.dst, r.slice, r.ch)).or_insert(end);
+        *landing = (*landing).max(end);
         let gi = produced[&r.sig].2;
         let nterms = planned[r.src].geom[&r.sig].terms.len();
         // last actual column of the producing node == the east end of its lane
@@ -499,21 +504,15 @@ pub fn layout(
             .ok_or_else(|| HdlError::Layout(format!("route from empty slice {sl}")))?
             + 2;
         let mut order: Vec<usize> = ris.clone();
-        order.sort_by_key(|&ri| routes[ri].riser); // stable: ties keep tap order
-                                                   // A next-stage hop may recycle the same channel as a route landing in
-                                                   // this stage. Its first stair support sits one block above the lower
-                                                   // route's y=4 trunk; without this clearance it can silently cap the
-                                                   // trunk's final dust cell. Shift the whole slice's corridor bundle so
-                                                   // every recycled channel begins beyond its incoming landing tail.
+        // Stable sort keeps the tap order for routes on the same riser.
+        order.sort_by_key(|&ri| routes[ri].riser);
+
+        // Shift the whole bundle so the first stair support cannot cap
+        // the incoming trunk's final dust cell at y=4.
         let mut start = base;
         for (idx, &ri) in order.iter().enumerate() {
             let r = &routes[ri];
-            let incoming_end = routes
-                .iter()
-                .filter(|q| q.dst == *si && q.slice == r.slice && q.ch == r.ch)
-                .map(|q| 3 * planned[*si].slot[&q.sig] - 4)
-                .max();
-            if let Some(clearance) = incoming_end {
+            if let Some(&clearance) = landings.get(&(*si, r.slice, r.ch)) {
                 start = start.max(clearance - 4 * idx as i32);
             }
         }
