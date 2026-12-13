@@ -44,6 +44,7 @@ pub(super) struct Search {
 }
 
 pub(super) struct Graph {
+    pub(super) rear: bool,
     pub grid: Grid,
     pub carries: carry::Carries,
     pub(super) cells: Vec<Cell>,
@@ -408,6 +409,7 @@ pub(super) fn netlist(
         }
     }
     let mut graph = Graph {
+        rear: false,
         carries: carry::Carries::default(),
         grid,
         cells: vec![],
@@ -683,17 +685,44 @@ impl Graph {
             }
             pos
         };
+        // Only the data pins move. The clock and lamps stay on the
+        // original face, with the same row and column ordering.
+        let inputs = comp.pis.len() - self.registers.len();
+        let mut rear_pins;
+        let mut space = Space::new(self.grid);
+        let pins = if self.rear {
+            let end = pos
+                .iter()
+                .zip(&self.cells)
+                .map(|(p, c)| p.0 + c.span.0)
+                .chain(
+                    placement
+                        .runs
+                        .iter()
+                        .map(|run| self.grid.lattice(run.start).0),
+                )
+                .max()
+                .unwrap_or(1);
+            let rear = end + if pad >= 2 { 2 } else { 1 };
+            space.rear = Some(rear);
+            rear_pins = pins.to_vec();
+            for pin in &mut rear_pins[..inputs] {
+                pin.0 = rear;
+            }
+            &rear_pins[..]
+        } else {
+            pins
+        };
         let mut frames = super::orient::orient(&self.cells, &pos, pins, &self.edges, pad < 2);
         if let Some(map) = lanes {
             map.align(self, &pos, &mut frames);
         }
         let b = &mut placement.build;
-        let mut space = Space::new(self.grid);
         let mut nets = BTreeMap::<String, Net>::new();
-        let inputs = comp.pis.len() - self.registers.len();
         for (i, &p) in pins.iter().enumerate() {
-            let (_, y, z) = self.grid.at(p);
-            space.port(p, (-1, 0, 0));
+            let (x, y, z) = self.grid.at(p);
+            let step = if self.rear && i < inputs { 1 } else { -1 };
+            space.port(p, (step, 0, 0));
             if i >= inputs + self.outputs.len() {
                 put(b, (0, y, z), LEVER)?;
                 put(b, (1, y, z), "minecraft:orange_concrete")?;
@@ -710,14 +739,16 @@ impl Graph {
                     "minecraft:pink_concrete",
                     "minecraft:yellow_concrete",
                 ][(p.2 / 2) as usize % 3];
-                put(b, (0, y, z), LEVER)?;
-                put(b, (1, y, z), color)?;
-                put(b, (2, y - 1, z), color)?;
-                put(b, (2, y, z), &repeater("west"))?;
+                let lever = (x + 3 * step, y, z);
+                let face = if self.rear { "east" } else { "west" };
+                put(b, lever, &LEVER.replace("west", face))?;
+                put(b, (x + 2 * step, y, z), color)?;
+                put(b, (x + step, y - 1, z), color)?;
+                put(b, (x + step, y, z), &repeater(face))?;
                 nets.entry(vid.clone()).or_default().source = Some((p, 15));
                 placement.probes.insert(vid, self.grid.at(p));
                 placement.probes.insert(rail.clone(), self.grid.at(p));
-                placement.levers.push((rail, (0, y, z)));
+                placement.levers.push((rail, lever));
             } else {
                 let j = i - inputs;
                 put(b, (0, y, z), LAMP)?;

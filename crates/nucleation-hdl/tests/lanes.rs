@@ -1,5 +1,5 @@
 //! Word placement is independent of the CPU example and signal names.
-use nucleation_hdl::{plan_lanes, LaneLayout, PlanOptions, PortLayout};
+use nucleation_hdl::{plan_lanes, plan_lanes_rear, LaneLayout, PlanOptions, PortLayout};
 
 fn word(prefix: &str) -> Vec<String> {
     (0..4).map(|i| format!("{prefix}[{i}]")).collect()
@@ -22,6 +22,44 @@ fn fabric(reverse: bool) -> (String, PortLayout, LaneLayout) {
     }
     let spec = LaneLayout::infer(word("stored"), vec![word("stored"), word("back")]);
     (text, panel, spec)
+}
+
+#[test]
+fn rear_inputs_keep_the_clock_and_lamps_accessible_on_the_front() {
+    for reverse in [false, true] {
+        let (text, panel, spec) = fabric(reverse);
+        let plan = PlanOptions::default();
+        let (front, _) = plan_lanes(&text, "front", &panel, &spec, &plan).unwrap();
+        let (rear, _) = plan_lanes_rear(&text, "rear", &panel, &spec, &plan).unwrap();
+        let wall = rear.stats.bounds.1 .0;
+        assert_eq!(rear.clock.as_ref().unwrap().lever.0, 0);
+        assert_eq!(rear.levers.len(), 4);
+        assert!(wall > 3);
+        for ((name, p), (before, q)) in rear.levers.iter().zip(&front.levers) {
+            let (x, y, z) = *p;
+            let (a, b, c) = *q;
+            assert_eq!(name, before);
+            assert_eq!((a, x, y, z), (0, wall, b, c));
+            assert!(rear.build.cells[&(x, y, z)].contains("facing=east"));
+            assert!(rear.build.cells[&(x - 2, y, z)].contains("repeater[facing=east"));
+        }
+        for name in &spec.anchors {
+            let id = rear.comp.vid(name, 1);
+            let (_, y, z) = rear.probes[&id];
+            assert!(rear.build.cells[&(0, y, z)].contains("redstone_lamp"));
+        }
+        #[cfg(feature = "mc-tick")]
+        {
+            let report = nucleation_hdl::verify::verify_clocked(
+                &rear,
+                &[0, 15, 1, 8, 10, 5, 15, 0, 7],
+                64,
+                600,
+            )
+            .unwrap();
+            assert!(report.pass(), "{report:?}");
+        }
+    }
 }
 
 #[test]

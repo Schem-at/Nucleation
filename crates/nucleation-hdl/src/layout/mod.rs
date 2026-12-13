@@ -136,7 +136,7 @@ pub fn plan_blif(
     layout: &PortLayout,
     options: &PlanOptions,
 ) -> Result<(Compiled, PlanReport), HdlError> {
-    compile_panel(text, name, layout, options, None)
+    compile_panel(text, name, layout, options, None, false)
 }
 
 /// Plan two regions of repeated logic with a protected channel between them.
@@ -154,7 +154,23 @@ pub fn plan_lanes(
     lanes: &LaneLayout,
     options: &PlanOptions,
 ) -> Result<(Compiled, PlanReport), HdlError> {
-    compile_panel(text, name, layout, options, Some(lanes))
+    compile_panel(text, name, layout, options, Some(lanes), false)
+}
+
+/// Plan a lane layout with a second panel on the opposite side.
+/// All primary inputs except the clock move to the rear. The clock and
+/// outputs stay at the front. Both panels use a common column/row system
+/// viewed facing east, so a player facing west sees the input columns in
+/// reverse order. The planner selects the depth of the rear panel from
+/// the placed cells. A design without data inputs uses only the front.
+pub fn plan_lanes_rear(
+    text: &str,
+    name: &str,
+    layout: &PortLayout,
+    lanes: &LaneLayout,
+    options: &PlanOptions,
+) -> Result<(Compiled, PlanReport), HdlError> {
+    compile_panel(text, name, layout, options, Some(lanes), true)
 }
 
 fn compile_panel(
@@ -163,6 +179,7 @@ fn compile_panel(
     layout: &PortLayout,
     options: &PlanOptions,
     lanes: Option<&LaneLayout>,
+    rear: bool,
 ) -> Result<(Compiled, PlanReport), HdlError> {
     let parsed = blif::parse_blif(text)?;
     let clock_net = crate::seq_checks(&parsed)?;
@@ -230,6 +247,7 @@ fn compile_panel(
         };
         if let Some(map) = &lane_map {
             graph.carries.connect(map, &mut graph.cells)?;
+            graph.rear = rear && !inputs.is_empty();
         }
         graph.build(&comp, &pins, options, lane_map.as_ref(), &mut search);
         if search.best.is_some() && options.objective == Objective::FirstFit {

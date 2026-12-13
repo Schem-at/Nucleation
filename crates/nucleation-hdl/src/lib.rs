@@ -42,8 +42,8 @@ pub mod verify;
 use std::collections::HashMap;
 
 pub use layout::{
-    compile_blif_with_layout, plan_blif, plan_lanes, BusRun, Candidate, CellSite, LaneLayout,
-    Objective, PlanOptions, PlanReport, PortLayout, TimingArc,
+    compile_blif_with_layout, plan_blif, plan_lanes, plan_lanes_rear, BusRun, Candidate, CellSite,
+    LaneLayout, Objective, PlanOptions, PlanReport, PortLayout, TimingArc,
 };
 pub use logic::Value;
 pub use pla::Build;

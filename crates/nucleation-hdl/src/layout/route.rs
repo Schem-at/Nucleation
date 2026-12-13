@@ -50,6 +50,7 @@ const MAX_NET_RIPS: u8 = 2;
 
 #[derive(Default)]
 pub(super) struct Space {
+    pub(super) rear: Option<i32>,
     pub grid: Grid,
     /// Maps occupied lattice voxel to FIXED (gates/ports/escapes) or owning net_id.
     occupied: FastMap<Point, u32>,
@@ -333,6 +334,7 @@ impl Space {
                 for ry in [0, 1, -1] {
                     let p = offset(cur, (rx, ry, rz));
                     if p.0 < 1
+                        || self.rear.is_some_and(|x| p.0 > x)
                         || blocked_owner(self.dirs.get(&(p, -rx, -rz)))
                         || blocked_owner(self.midpoints.get(&offset(p, cur)))
                     {
@@ -507,7 +509,7 @@ impl Space {
                         continue;
                     }
                     let q = offset(p, (dx, dy, dz));
-                    if q.0 < 1 {
+                    if q.0 < 1 || self.rear.is_some_and(|x| q.0 > x) {
                         continue;
                     }
                     let mut conflict = dir_out_conflict;
