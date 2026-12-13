@@ -32,6 +32,7 @@ pub(super) fn cell(vid: String, ins: Vec<String>) -> Cell {
         vid,
         ins,
         b: Build::default(),
+        halves: None,
         pitch: 1,
         gate_gt: 6,
         strength: 15,

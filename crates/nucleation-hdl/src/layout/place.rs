@@ -1,6 +1,7 @@
 //! Turn each live BLIF driver into an independently placeable gate.
 //! A wire alias changes the name of a connection, never its position.
 mod carry;
+mod paired;
 use super::{
     factor::{factor, Op},
     lanes::Trial,
@@ -15,6 +16,7 @@ use crate::{
     pla::{repeater, Pla, Stage, DUST},
     Build, HdlError,
 };
+use paired::{paired_selectors, selector4};
 use std::collections::{BTreeMap, HashMap, HashSet};
 const LAMP: &str = "minecraft:redstone_lamp[lit=false]";
 const LEVER: &str = "minecraft:lever[face=wall,facing=west,powered=false]";
@@ -25,6 +27,8 @@ pub(super) struct Cell {
     pub(super) b: Build,
     // Lattice coordinates relative to the gate's input face.
     pub(super) pitch: i32,
+    // Intermediate selector probes in physical order from bottom to top.
+    pub(super) halves: Option<[String; 2]>,
     pub(super) strength: u8,
     pub(super) gate_gt: u32,
     pub(super) output: Point,
@@ -92,6 +96,7 @@ fn clause(vid: String, ins: Vec<String>, index: usize, invert: bool) -> Result<C
             vid,
             ins,
             b,
+            halves: None,
             pitch: 1,
             gate_gt: 2,
             strength: 11,
@@ -141,6 +146,7 @@ fn clause(vid: String, ins: Vec<String>, index: usize, invert: bool) -> Result<C
             vid,
             ins,
             b,
+            halves: None,
             pitch: 1,
             gate_gt: 4,
             strength: 15,
@@ -179,6 +185,7 @@ fn clause(vid: String, ins: Vec<String>, index: usize, invert: bool) -> Result<C
         vid,
         ins,
         b,
+        halves: None,
         pitch: 1,
         gate_gt: 6,
         strength: 15,
@@ -216,6 +223,7 @@ fn parity(vid: String, ins: Vec<String>, invert: bool) -> Result<Cell, HdlError>
             vid,
             ins,
             b,
+            halves: None,
             pitch: 1,
             gate_gt: 6,
             strength: 12,
@@ -230,6 +238,7 @@ fn parity(vid: String, ins: Vec<String>, invert: bool) -> Result<Cell, HdlError>
         vid,
         ins,
         b,
+        halves: None,
         pitch: 1,
         gate_gt: 8,
         strength: 15,
@@ -262,7 +271,7 @@ fn selector_ports(tt: &[bool]) -> Option<[usize; 3]> {
 // A single input block feeds a repeater and an inverter in parallel.
 // Each suppresses one restored data lane. Turn the two subtractors
 // inwards so they drive a short common strip through separate solids.
-fn selector(vid: String, ins: Vec<String>) -> Result<Cell, HdlError> {
+fn selector_inputs() -> Result<Build, HdlError> {
     let mut b = Build::default();
     row(&mut b, -2, 3, DUST)?;
     put(&mut b, (-1, 1, 3), "minecraft:red_concrete")?;
@@ -283,7 +292,14 @@ fn selector(vid: String, ins: Vec<String>) -> Result<Cell, HdlError> {
             z + step,
             &format!("minecraft:comparator[facing={facing},mode=subtract,powered=false]"),
         )?;
-        put(&mut b, (0, 1, z + 2 * step), "minecraft:red_concrete")?;
+    }
+    Ok(b)
+}
+
+fn selector(vid: String, ins: Vec<String>) -> Result<Cell, HdlError> {
+    let mut b = selector_inputs()?;
+    for z in [2, 4] {
+        put(&mut b, (0, 1, z), "minecraft:red_concrete")?;
     }
     for z in 2..=4 {
         row(&mut b, 1, z, DUST)?;
@@ -293,6 +309,7 @@ fn selector(vid: String, ins: Vec<String>) -> Result<Cell, HdlError> {
         vid,
         ins,
         b,
+        halves: None,
         pitch: 1,
         gate_gt: 4,
         strength: 12,
@@ -384,6 +401,7 @@ fn cell(vid: String, ins: Vec<String>, tt: &[bool], grid: Grid) -> Result<Cell, 
         vid,
         ins,
         b: p.b,
+        halves: None,
         pitch: 2,
         gate_gt: 16,
         strength: 15,
@@ -400,6 +418,7 @@ pub(super) fn netlist(
     pins: &[Point],
     regs: &[crate::blif::Latch],
     grid: Grid,
+    lanes: Option<&super::LaneLayout>,
 ) -> Result<Graph, HdlError> {
     let mut live: HashSet<&str> = comp.pos.iter().map(String::as_str).collect();
     live.extend(regs.iter().map(|l| l.input.as_str()));
@@ -408,6 +427,22 @@ pub(super) fn netlist(
             live.extend(args.iter().map(String::as_str));
         }
     }
+    let fused = lanes
+        .filter(|_| grid == Grid::Compact)
+        .map(|map| {
+            paired_selectors(
+                nodes,
+                &comp.pis[..comp.pis.len() - regs.len()],
+                &comp.pos,
+                regs,
+                map,
+            )
+        })
+        .unwrap_or_default();
+    let consumed = fused
+        .values()
+        .flat_map(|p| p.halves.map(String::as_str))
+        .collect::<HashSet<_>>();
     let mut graph = Graph {
         rear: false,
         carries: carry::Carries::default(),
@@ -437,7 +472,7 @@ pub(super) fn netlist(
         drivers.insert(n, (id, comp.vid(n, 1), 0));
     }
     for (n, (args, tt, _)) in nodes {
-        if !live.contains(n.as_str()) {
+        if !live.contains(n.as_str()) || consumed.contains(n.as_str()) {
             continue;
         }
         if tt == &[false, true] {
@@ -447,6 +482,25 @@ pub(super) fn netlist(
         }
         let begin = graph.cells.len();
         graph.prims += 1;
+        if let Some(pair) = fused.get(n.as_str()) {
+            let order = pair.ports;
+            let depth = (drivers[order[1]].2 + 2).max(drivers[order[6]].2 + 1);
+            let id = pins.len() + graph.cells.len();
+            let vid = comp.vid(n, 1);
+            let ins = order.map(|a| {
+                graph.edges.push((drivers[a].0, id));
+                drivers[a].1.clone()
+            });
+            graph.cells.push(selector4(
+                vid.clone(),
+                ins.into(),
+                pair.halves.map(|name| comp.vid(name, 1)),
+            )?);
+            graph.ranges.insert(n.clone(), begin..graph.cells.len());
+            drivers.insert(n, (id, vid, depth));
+            graph.depth = graph.depth.max(depth);
+            continue;
+        }
         let depth = args.iter().map(|a| drivers[a].2 + 1).max().unwrap_or(0);
         let vid = comp.vid(n, 1);
         let mut sources: Vec<_> = args
@@ -833,12 +887,32 @@ impl Graph {
                     }
                 }
                 nets.entry(n.clone()).or_default().sinks.push(p);
-                space.port(p, f.forward);
+                if c.halves.is_some() && i == 6 {
+                    space.port(p, f.along((-1, 0, 0)));
+                    space.port(p, f.along((0, 0, -1)));
+                } else {
+                    space.port(p, f.forward);
+                }
                 if pad >= 2 {
                     space.escape(p, -1);
                 }
             }
+            if let Some(halves) = &c.halves {
+                for (i, name) in halves.iter().enumerate() {
+                    let contact = offset(anchor, f.along((0, 1 + 2 * i as i32, 3)));
+                    placement.probes.insert(name.clone(), contact);
+                    b.labels.insert(contact, name.clone());
+                }
+            }
             space.port(out, f.along((-1, 0, 0)));
+            if c.halves.is_some() {
+                // Keep the output ramp free of side exits.
+                space.port(out, f.side);
+                space.port(out, f.along((0, 0, -1)));
+                // A conducting support above the middle of the
+                // descent would prevent the upper input reaching Q.
+                space.port(f.at((1, 2, 1)), f.along((0, 0, -1)));
+            }
             // A side exit here would run parallel to the internal bus.
             if (c.span.2 > 0 && c.output.2 == 0) || self.carries.contains(k) {
                 space.port(out, f.side);
@@ -933,7 +1007,11 @@ impl Graph {
                         net,
                         cell.vid.clone(),
                         frames[src].at(c.input(i)),
-                        cell.gate_gt,
+                        if cell.halves.is_some() && i != 6 {
+                            6
+                        } else {
+                            cell.gate_gt
+                        },
                         &arrivals,
                     );
                     best = best.max(arc);

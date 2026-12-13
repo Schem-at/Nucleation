@@ -234,7 +234,8 @@ fn compile_panel(
             .iter()
             .map(|&(x, y, z)| (x, y * grid.row_steps(), z))
             .collect();
-        let mut graph = place::netlist(&comp, &nodes, &consts, &pins, &parsed.latches, grid)?;
+        let mut graph =
+            place::netlist(&comp, &nodes, &consts, &pins, &parsed.latches, grid, lanes)?;
         let lane_map = match lanes
             .map(|spec| lanes::Map::new(spec, &graph, &pins, &inputs, &parsed))
             .transpose()

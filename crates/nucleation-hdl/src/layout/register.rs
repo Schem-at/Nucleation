@@ -51,6 +51,7 @@ pub(super) fn register(vid: String, init: u8) -> Result<Cell, HdlError> {
         vid,
         ins: Vec::new(),
         b,
+        halves: None,
         pitch: 2,
         strength: 13,
         gate_gt: TAP_TO_Q_GT,

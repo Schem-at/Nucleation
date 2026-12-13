@@ -63,6 +63,15 @@ impl Cell {
         f
     }
     pub fn input(&self, i: usize) -> Point {
+        // The paired selector exposes both levels and one address
+        // input on the opposite face.
+        if self.halves.is_some() {
+            return if i == 6 {
+                (1, 0, 2)
+            } else {
+                (-1, (i / 3) as i32, (i % 3) as i32)
+            };
+        }
         (-1, 0, self.pitch * i as i32)
     }
 }
