@@ -15,7 +15,9 @@ pub struct LaneLayout {
     /// cluster. Each expansion of a LUT stays with its bit.
     pub regions: [Vec<Vec<String>>; 2],
     /// Each bus has a single driving region. All its bits must be live and
-    /// have at least one load in the opposite region.
+    /// have at least one load in the opposite region. The planner orders
+    /// tracks by fanout, then packs up to three side by side with one block
+    /// of air between tracks. Read physical coordinates from [`BusRun`].
     pub buses: Vec<Vec<String>>,
 }
 
@@ -47,11 +49,11 @@ pub struct BusRun {
     pub finish: Point,
 }
 
-// Five lattice steps to each face give a 30-block clear span. This
-// leaves room for two full repeater intervals on every lane.
-const HALF: i32 = 5;
+// One approach step at each end, then a protected straight span.
+const HALF: i32 = 2;
 pub(super) const PORTFOLIO: &[(Point, i32)] = &[
     ((0, 0, 0), 2),
+    ((0, 0, 0), 1),
     ((0, 0, 1), 2),
     ((0, 0, 0), 3),
     ((1, 0, 0), 2),
@@ -202,24 +204,62 @@ impl Map {
             .max()
             .unwrap();
         let front = 2 + clearance;
-        let pitch = self
-            .slots
+        // Register slots are constrained to a contiguous band. Reserve
+        // their full width only in rows they can occupy. Every other row
+        // only has to fit the widest movable gate on either side.
+        let mut widths = vec![0; rows as usize];
+        for slots in &self.slots {
+            let cols = slots.len().div_ceil(widths.len());
+            let mut pitch = [0, 0];
+            let mut count = 0;
+            for slot in slots {
+                let fixed = usize::from(slot[0] < g.registers.len());
+                count += fixed;
+                for &k in slot {
+                    pitch[fixed] = pitch[fixed].max(sizes[k].0);
+                }
+            }
+            let first = (widths.len() - count.div_ceil(cols)) / 2 * cols;
+            for (i, w) in widths.iter_mut().enumerate() {
+                let begin = i * cols;
+                let end = begin + cols;
+                if begin < first + count && end > first {
+                    *w = (*w).max(pitch[1]);
+                }
+                if begin < first || end > first + count {
+                    *w = (*w).max(pitch[0]);
+                }
+            }
+        }
+        let mut x = front;
+        let columns: Vec<_> = widths
             .iter()
-            .flatten()
-            .flatten()
-            .map(|&k| sizes[k].0)
-            .max()
-            .unwrap();
-        let depth = (rows * pitch).max(3 * self.buses.len() as i32 + 2);
+            .map(|w| {
+                let left = x;
+                x += w;
+                left
+            })
+            .collect();
+        let depth = (x - front).max(self.buses.len() as i32 + 2);
         let deep = front + depth;
         let mid = self.anchor_z;
-        // Group traffic by direction. Registers accept data on the low-X
-        // face, so returning words pass closest to that edge.
+        // Keep the highest fanout words central so the outer tracks
+        // incur fewer detours. Physical order is independent of naming.
+        let mut loads = vec![0usize; g.cells.len()];
+        for &(u, _) in &g.edges {
+            if u >= pins.len() {
+                loads[u - pins.len()] += 1;
+            }
+        }
         let mut order: Vec<_> = (0..self.buses.len()).collect();
-        order.sort_by_key(|&bus| self.groups[self.buses[bus][0]].unwrap().0 == 0);
+        order.sort_by_key(|&bus| {
+            std::cmp::Reverse(self.buses[bus].iter().map(|&k| loads[k]).sum::<usize>())
+        });
+        let mut ranks: Vec<_> = (0..order.len()).collect();
+        ranks.sort_by_key(|&i| (i.abs_diff(order.len() / 2), std::cmp::Reverse(i)));
         let mut taps = vec![None; g.cells.len()];
-        for (rank, &bus) in order.iter().enumerate() {
-            let x = front + (2 * rank as i32 + 1) * depth / (2 * self.buses.len() as i32);
+        for (rank, bus) in ranks.into_iter().zip(order) {
+            let x = front + (depth - self.buses.len() as i32 + 1) / 2 + rank as i32;
             let drivers = &self.buses[bus];
             let sign = if self.groups[drivers[0]].unwrap().0 == 0 {
                 1
@@ -246,7 +286,7 @@ impl Map {
             let dz = slots.iter().flatten().map(|&i| sizes[i].2).max().unwrap();
             let mut sites = Vec::new();
             for i in 0..rows as usize * cols {
-                let x = front + (i / cols) as i32 * pitch;
+                let x = columns[i / cols];
                 let z = if side == 0 {
                     mid - HALF - 1 - (1 + (i % cols) as i32) * dz
                 } else {
@@ -367,11 +407,14 @@ impl Map {
             .filter(|&(a, b)| a >= anchors.len() || b >= anchors.len())
             .collect();
         let remaining: Vec<_> = other.iter().map(|&k| sizes[k]).collect();
+        // The second dense candidate moves one routing track from the
+        // pin side to the control side before enlarging the gate grid.
+        let control_gap = clearance.max(4 - clearance);
         for (&k, (x, y, z)) in other
             .iter()
             .zip(placement::place(&anchors, &remaining, &edges))
         {
-            pos[k] = (deep + x + clearance, y, z);
+            pos[k] = (deep + x + control_gap, y, z);
         }
         pos
     }
@@ -396,15 +439,27 @@ impl Map {
             }
         }
     }
-    pub fn reserve(&self, space: &mut Space, runs: &[BusRun]) -> Result<(), HdlError> {
+    pub fn reserve(&self, space: &mut Space, runs: &mut [BusRun]) -> Result<(), HdlError> {
         let grid = |(x, y, z): Point| (x / 3, y / 3, z / 3);
+        // A radius of one block around each grid line is available.
+        // Pack groups of at most three lanes at pitch two, leaving
+        // one empty block between neighboring parallel dust lines.
+        let min_x = runs.iter().map(|r| r.start.0).min().unwrap();
+        let max_x = runs.iter().map(|r| r.start.0).max().unwrap() / 3;
         for run in runs {
-            space.trunk(&run.signal, grid(run.start), grid(run.finish))?;
+            let rank = ((run.start.0 - min_x) / 3) as usize;
+            let group = (self.buses.len() - rank / 3 * 3).min(3);
+            let inset = (group / 2) as i32 - (rank % 3) as i32;
+            let step = (run.finish.2 - run.start.2).signum();
+            space.trunk(&run.signal, grid(run.start), grid(run.finish), inset)?;
+            run.start.0 += inset;
+            run.finish.0 += inset;
+            run.start.2 += step * 3;
+            run.finish.2 -= step * 3;
         }
         // The wall is only an exclusion zone in the routing graph. All
         // reserved trunk edges remain accessible at their two ends.
         let mid = self.anchor_z;
-        let max_x = runs.iter().map(|r| r.start.0 / 3).max().unwrap();
         space.reserve(
             (3, *self.rows.iter().min().unwrap() - 6, mid - HALF + 1),
             (

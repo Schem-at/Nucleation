@@ -756,7 +756,7 @@ impl Graph {
             }
         }
         if let Some(map) = lanes {
-            map.reserve(&mut space, &placement.runs)?;
+            map.reserve(&mut space, &mut placement.runs)?;
         }
         let mut jobs: Vec<_> = nets.into_iter().collect();
         jobs.sort_by_key(|(_, n)| std::cmp::Reverse(n.sinks.len()));

@@ -67,9 +67,21 @@ pub(super) struct Space {
 struct Trunk {
     start: Point,
     finish: Point,
+    // Shift interior vertices sideways within the protected channel.
+    inset: i32,
 }
 
 impl Trunk {
+    fn shift(self, (x, y, z): Point) -> i32 {
+        let (tx, ty, a) = self.start;
+        let b = self.finish.2;
+        if x == tx && y == ty && a.min(b) < z && z < a.max(b) {
+            self.inset
+        } else {
+            0
+        }
+    }
+
     fn edges(self) -> impl Iterator<Item = (Point, Point)> {
         let step = (
             (self.finish.0 - self.start.0).signum(),
@@ -166,11 +178,21 @@ impl Space {
     /// Require all paths of a net to traverse the same flat, straight run.
     /// Call after registering ports and escapes. Reserve both ends, including
     /// their inward directions so a staircase cannot short across a turn.
-    pub fn trunk(&mut self, label: &str, start: Point, finish: Point) -> Result<(), HdlError> {
+    /// For Z tracks in a protected channel, inset may shift the interior
+    /// one block along X. The caller reserves the surrounding channel.
+    pub fn trunk(
+        &mut self,
+        label: &str,
+        start: Point,
+        finish: Point,
+        inset: i32,
+    ) -> Result<(), HdlError> {
         if self.trunks.contains_key(label) {
             return Err(HdlError::Layout(format!("duplicate trunk for {label}")));
         }
-        if start.1 != finish.1
+        if !(-1..=1).contains(&inset)
+            || (inset != 0 && (start.0 != finish.0 || start.2.abs_diff(finish.2) < 3))
+            || start.1 != finish.1
             || (start.0 == finish.0) == (start.2 == finish.2)
             || [start, finish]
                 .iter()
@@ -183,7 +205,11 @@ impl Space {
 
         // Validate the entire run before mutating Space. At this point each
         // blocked direction has an occupied endpoint.
-        let trunk = Trunk { start, finish };
+        let trunk = Trunk {
+            start,
+            finish,
+            inset,
+        };
         for (p, q) in trunk.edges() {
             if self.occupied.contains_key(&p)
                 || self.occupied.contains_key(&q)
@@ -301,7 +327,10 @@ impl Space {
     }
 
     fn path(&self, net_id: u32, tree: &[Tap], goal: Point) -> Option<Vec<Point>> {
-        if !self.goal_can_escape(tree, goal, 2, false, net_id) {
+        // Reject short sealed pockets at channel entrances before
+        // spending the larger detour budget on an unreachable goal.
+        let escape_limit = if self.trunks.is_empty() { 2 } else { 4 };
+        if !self.goal_can_escape(tree, goal, escape_limit, false, net_id) {
             return None;
         }
         if let Some(p) = self.search(net_id, tree, goal, false, false) {
@@ -359,13 +388,13 @@ impl Space {
                 800
             }
         } else if !self.trunks.is_empty() {
-            // The shortest path around a protected bus channel may first
-            // travel away from the sink. Allow the same search headroom
-            // as the wide-spaced plans with explicit escape runs.
+            // Tight approaches often require detours. Give the cheaper
+            // search (one state per point and stair count) more room to
+            // finish before restarting with separate headings.
             if detailed {
                 40_000
             } else {
-                4_500
+                16_000
             }
         } else if self.escapes.is_empty() {
             if detailed {
@@ -714,7 +743,14 @@ impl Space {
         let mut delays = HashMap::new();
         for (idx, rn) in routed.into_iter().enumerate() {
             let rn = rn.unwrap();
-            emit_net(build, &jobs[idx].0, &rn, &mut delays)?;
+            let label = &jobs[idx].0;
+            emit_net(
+                build,
+                label,
+                &rn,
+                self.trunks.get(label).copied(),
+                &mut delays,
+            )?;
         }
         Ok(delays)
     }
@@ -724,12 +760,16 @@ fn emit_net(
     build: &mut Build,
     label: &str,
     rn: &RoutedNet,
+    trunk: Option<Trunk>,
     delays: &mut HashMap<Point, u32>,
 ) -> Result<(), HdlError> {
+    let shift = |p| trunk.map_or(0, |t| t.shift(p));
     let mut need = rn.sinks.iter().map(|&p| (p, 1)).collect::<FastMap<_, _>>();
     for &(p, q) in rn.all_edges.iter().rev() {
         let n = if p.1 == q.1 {
-            1
+            // On the way out of a packed run one extra dust precedes
+            // the first possible repeater. Propagate that requirement back.
+            1 + i32::from(shift(p) != 0 && shift(q) == 0)
         } else {
             3 + need.get(&q).copied().unwrap_or(0)
         };
@@ -743,9 +783,22 @@ fn emit_net(
     for &(p, q) in &rn.all_edges {
         let mut remaining = available[&p];
         let step = (q.0 - p.0, q.1 - p.1, q.2 - p.2);
-        let refresh = p.1 == q.1 && remaining < 3 + need.get(&q).copied().unwrap_or(0);
-        for i in 1..=3 {
-            let pos = offset(scale(p), (i * step.0, i * step.1, i * step.2));
+        let (a, b) = (shift(p), shift(q));
+        // The router owns a three-block lattice. Bend one block at
+        // each inner elbow, keeping the outer endpoints on the lattice.
+        // Only the middle of a straight lattice edge can hold a repeater.
+        let turn = a != b;
+        let lateral = if turn { 0 } else { a };
+        let refresh =
+            p.1 == q.1 && remaining < 3 + i32::from(turn) + need.get(&q).copied().unwrap_or(0);
+        let first = if turn && a != 0 { 0 } else { 1 };
+        let last = if turn && b != 0 { 4 } else { 3 };
+        for i in first..=last {
+            let pos = if i == 4 {
+                offset(scale(q), (b, 0, 0))
+            } else {
+                offset(scale(p), (lateral + i * step.0, i * step.1, i * step.2))
+            };
             let rep = if refresh && i == 2 {
                 remaining = 15;
                 Some(match (step.0, step.2) {
@@ -798,17 +851,65 @@ mod tests {
         s.port((1, 0, 0), (-1, 0, 0));
         s.escape((1, 0, 0), 1);
         for end in [(2, 0, 0), (2, 1, 0), (2, 0, 1), (5, 0, 0)] {
-            assert!(s.trunk("a", (5, 0, 0), end).is_err());
+            assert!(s.trunk("a", (5, 0, 0), end, 0).is_err());
         }
         assert!(s.midpoints.is_empty());
         assert_eq!(s.occupied.len(), 2);
-        s.trunk("a", (5, 0, 0), (3, 0, 0)).unwrap();
-        assert!(s.trunk("a", (4, 1, 3), (4, 1, -3)).is_err());
-        assert!(s.trunk("b", (4, 0, 3), (4, 0, -3)).is_err());
-        s.trunk("b", (4, 1, 3), (4, 1, -3)).unwrap();
+        s.trunk("a", (5, 0, 0), (3, 0, 0), 0).unwrap();
+        assert!(s.trunk("a", (4, 1, 3), (4, 1, -3), 0).is_err());
+        assert!(s.trunk("b", (4, 0, 3), (4, 0, -3), 0).is_err());
+        s.trunk("b", (4, 1, 3), (4, 1, -3), 0).unwrap();
         assert_eq!(s.midpoints.len(), 8);
         assert_eq!(s.occupied.len(), 12);
         assert!(s.route_all(&mut Build::default(), &[]).is_err());
+    }
+
+    #[test]
+    fn packed_elbows_count_against_signal_strength_and_branch_delay() {
+        // Vary the incoming strength to move the repeater across each
+        // bend. The two extra dust positions must never be skipped.
+        for sign in [-1, 1] {
+            for inset in [-1, 1] {
+                for strength in 2..=15 {
+                    let source = (3, 0, 0);
+                    let sink = (3, 0, sign * 24);
+                    let mut space = Space::default();
+                    space.port(source, (0, 0, -sign));
+                    space.port(sink, (0, 0, sign));
+                    space
+                        .trunk("a", (3, 0, sign * 4), (3, 0, sign * 19), inset)
+                        .unwrap();
+                    let mut signal = net(source, &[sink]);
+                    signal.source = Some((source, strength));
+                    let mut b = Build::default();
+                    let delays = space.route_all(&mut b, &[("a".into(), signal)]).unwrap();
+                    let mut power = strength;
+                    let mut repeaters = 0;
+                    let mut visit = |x, z| {
+                        let cell = &b.cells[&(x, 0, sign * z)];
+                        if cell == DUST {
+                            power -= 1;
+                            assert!(power > 0);
+                        } else {
+                            assert_eq!(cell, &repeater(if sign == 1 { "north" } else { "south" }));
+                            repeaters += 1;
+                            power = 16;
+                        }
+                    };
+                    for z in 1..=15 {
+                        visit(9, z);
+                    }
+                    for z in 15..=54 {
+                        visit(9 + inset, z);
+                    }
+                    for z in 54..=72 {
+                        visit(9, z);
+                    }
+                    assert_eq!(delays[&sink], repeaters);
+                    assert_eq!(b.cells.len(), (72 + 2 + 1) * 2);
+                }
+            }
+        }
     }
 
     #[test]
@@ -822,7 +923,7 @@ mod tests {
         s.port(far, (1, 0, 0));
         s.escape(far, -1);
         let (start, finish) = ((5, 0, 0), (22, 0, 0));
-        s.trunk("bus", start, finish).unwrap();
+        s.trunk("bus", start, finish, 0).unwrap();
         let jobs = [("bus".to_string(), net(source, &[near, far]))];
         let mut b = Build::default();
         let d = s.route_all(&mut b, &jobs).unwrap();
@@ -854,7 +955,7 @@ mod tests {
         for y in [-1, 1] {
             s.reserve((x, y, 0), (x, y, 0));
         }
-        s.trunk("bus", (7, 0, 0), (17, 0, 0)).unwrap();
+        s.trunk("bus", (7, 0, 0), (17, 0, 0), 0).unwrap();
         let mut b = Build::default();
         let jobs = [
             ("bus".to_owned(), net(source, &[far])),
@@ -902,7 +1003,8 @@ mod tests {
             put(&mut b, (2, 0, 3 * z), &repeater("west")).unwrap();
         }
         for (z, (wire, _)) in jobs.iter().enumerate() {
-            s.trunk(wire, (5, 0, z as i32), (22, 0, z as i32)).unwrap();
+            s.trunk(wire, (5, 0, z as i32), (22, 0, z as i32), 0)
+                .unwrap();
         }
         let depths = s.route_all(&mut b, &jobs).unwrap();
         let mut sim = crate::verify::simulate(&b, 1000).unwrap();

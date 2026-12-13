@@ -144,7 +144,13 @@ fn register_columns_and_an_exclusive_three_word_channel() {
         };
         let z0 = r.runs[0].start.2;
         let z1 = r.runs[0].finish.2;
-        assert!(z1 - z0 >= 30);
+        assert!(z1 - z0 >= 6);
+        let a = r.runs[0].start.0;
+        let b = r.runs[8].start.0;
+        let wb = r.runs[16].start.0;
+        assert_eq!(a.abs_diff(b), 4);
+        assert_eq!(a.abs_diff(wb), 2);
+        assert_eq!(b.abs_diff(wb), 2);
         for bit in 0..8 {
             for word in ["r0", "r1", "r2", "r3", "read_a", "read_b"] {
                 let cell = site(word, bit);
@@ -167,6 +173,8 @@ fn register_columns_and_an_exclusive_three_word_channel() {
         assert_eq!(r.runs.len(), 24);
         for run in &r.runs {
             let (x, y, z) = run.start;
+            assert_eq!(x, [a, b, wb][run.bus]);
+            assert_eq!(y, r.runs[run.bit].start.1);
             let (a, b) = if run.bus == 2 { (z1, z0) } else { (z0, z1) };
             assert_eq!((z, run.finish), (a, (x, y, b)));
             let material = [
@@ -185,13 +193,13 @@ fn register_columns_and_an_exclusive_three_word_channel() {
                 );
             }
         }
-        // Endpoints allow approach and exit, including a stair over one lattice step.
+        // Include both ends. The bends belong outside the compact channel.
         let xs = r.runs.iter().map(|r| r.start.0);
         let ys = r.runs.iter().map(|r| r.start.1);
         let dx = xs.clone().min().unwrap()..=xs.max().unwrap();
         let dy = ys.clone().min().unwrap() - 1..=ys.max().unwrap();
         for &(x, y, z) in c.build.cells.keys() {
-            if dx.contains(&x) && dy.contains(&y) && (z0 + 3..=z1 - 3).contains(&z) {
+            if dx.contains(&x) && dy.contains(&y) && (z0..=z1).contains(&z) {
                 assert!(
                     channel.contains(&(x, y, z)),
                     "unexpected block at {x},{y},{z}"

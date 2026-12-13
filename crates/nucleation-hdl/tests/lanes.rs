@@ -69,7 +69,15 @@ fn bit_order_tracks_the_panel_and_each_lane_is_contiguous() {
                     }
                 );
             }
-            assert!(repeats >= 2);
+            // Short spans may need no repeater. Check separation instead
+            // of requiring the delays of the old long channel.
+            let other = &r.runs[(1 - run.bus) * 4 + run.bit];
+            assert_eq!(other.start.0.abs_diff(x), 2);
+            for i in z.min(w)..=z.max(w) {
+                for h in [y - 1, y] {
+                    assert!(!c.build.cells.contains_key(&((x + other.start.0) / 2, h, i)));
+                }
+            }
             let arc = r
                 .arcs
                 .iter()

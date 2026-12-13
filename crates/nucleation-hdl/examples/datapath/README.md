@@ -91,9 +91,18 @@ the unconstrained planner for comparison.
 
 In the structured build, follow the yellow and orange concrete from the
 register bank to the ALU. The magenta return lanes carry the result back.
-Each lane runs straight for 30 blocks between its two endpoints. The
-planner routes the branches outside that channel and the ungrouped
-control signals freely. The program supplies no gate coordinates.
+The three wires of each bit occupy a five-block strip across the channel.
+One air block separates neighboring wires and their concrete supports.
+The protected straight span is six blocks long, with seven signal positions
+including both ends. The bends outside that span join the three-block
+routing lattice. The panel still sets a vertical pitch of nine blocks per
+bit. The program supplies no gate coordinates.
+
+The planner puts the highest fanout bus near the center and sizes the gate
+rows around the register bank. It recognizes two-input selectors from their
+truth tables and implements each with a pair of comparator subtractors.
+When exporting a settled design, use `hdl::verify::bake` before
+`UniversalSchematic::from_hdl` to preserve comparator signal strengths.
 
 The rightmost panel column shows `read_a` continuously. Read it as a
 program output only while `emit` is lit. The status lamps and clock sit
