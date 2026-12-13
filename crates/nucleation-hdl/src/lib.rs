@@ -36,7 +36,10 @@ pub mod verify;
 
 use std::collections::HashMap;
 
-pub use layout::{compile_blif_with_layout, PortLayout};
+pub use layout::{
+    compile_blif_with_layout, plan_blif, Candidate, Objective, PlanOptions, PlanReport, PortLayout,
+    TimingArc,
+};
 pub use logic::Value;
 pub use pla::Build;
 

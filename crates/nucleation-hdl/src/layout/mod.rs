@@ -1,8 +1,11 @@
 //! Place the reachable BLIF graph behind fixed pins, then route it in 3D.
 mod factor;
 mod orient;
+mod plan;
+pub use plan::{Candidate, Objective, PlanOptions, PlanReport, TimingArc};
 mod place;
 mod placement;
+mod register;
 mod route;
 
 use crate::{blif, logic::Compiler, Build, Compiled, HdlError, Stats};
@@ -50,17 +53,21 @@ fn pins(parsed: &blif::Blif, layout: &PortLayout) -> Result<Vec<Point>, HdlError
     if let Some(n) = layout.keys().find(|k| !ports.contains(k)) {
         return Err(HdlError::Layout(format!("unknown pin {n}")));
     }
+    let rank = |values: BTreeSet<i32>| {
+        values
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| (v, i as i32))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let (cols, rows) = (rank(cols), rank(rows));
     Ok(positions
         .into_iter()
-        .map(|(x, y)| {
-            let i = cols.iter().position(|&a| a == x).unwrap() as i32;
-            let j = rows.iter().position(|&a| a == y).unwrap() as i32;
-            (1, 3 * j, 2 * i)
-        })
+        .map(|(x, y)| (1, 3 * rows[&y], 2 * cols[&x]))
         .collect())
 }
 
-/// Compile a combinational BLIF with a constrained I/O panel. An empty map
+/// Compile a combinational or single-clock rising-edge BLIF with a constrained I/O panel. An empty map
 /// uses [`crate::compile_blif`]. Otherwise give every primary pin a unique
 /// (column, row). Logic clusters are free to move in all three axes.
 /// Signal dependencies come from the BLIF, including long-range fanout.
@@ -85,10 +92,23 @@ pub fn compile_blif_with_layout(
     if layout.is_empty() {
         return crate::compile_blif(text, name);
     }
+    plan_blif(text, name, layout, &PlanOptions::default()).map(|(c, _)| c)
+}
+
+/// Route a nonempty pin layout with explicit objectives. Evaluates a fixed
+/// portfolio of shapes and returns the selected design and its timing report.
+/// A failed search means the portfolio did not meet the constraints.
+pub fn plan_blif(
+    text: &str,
+    name: &str,
+    layout: &PortLayout,
+    options: &PlanOptions,
+) -> Result<(Compiled, PlanReport), HdlError> {
     let parsed = blif::parse_blif(text)?;
-    if !parsed.latches.is_empty() || parsed.inputs.is_empty() || parsed.outputs.is_empty() {
+    let clock_net = crate::seq_checks(&parsed)?;
+    if parsed.inputs.is_empty() || parsed.outputs.is_empty() {
         return Err(HdlError::Layout(
-            "a pin panel needs combinational inputs and outputs".into(),
+            "a pin panel needs inputs and outputs".into(),
         ));
     }
     if parsed.nodes.iter().any(|(n, _)| parsed.inputs.contains(n)) {
@@ -96,22 +116,58 @@ pub fn compile_blif_with_layout(
             "a primary input is also driven by logic".into(),
         ));
     }
-    let pins = pins(&parsed, layout)?;
+    let mut pins = pins(&parsed, layout)?;
+    let mut inputs = parsed.inputs.clone();
+    if let Some(clk) = &clock_net {
+        let i = inputs.iter().position(|p| p == clk).unwrap();
+        let pos = pins.remove(i);
+        pins.push(pos);
+        inputs.remove(i);
+    }
+    let q: Vec<_> = parsed.latches.iter().map(|l| l.output.clone()).collect();
+    if q.iter().any(|n| parsed.inputs.contains(n)) {
+        return Err(HdlError::Parse(
+            "duplicate latch and primary input driver".into(),
+        ));
+    }
+    let data: Vec<_> = inputs.iter().chain(&q).cloned().collect();
     let (nodes, consts) = blif::fold(&parsed)?;
     let const_nets = consts.len();
-    let mut comp = Compiler::new(
-        &parsed.inputs,
-        &parsed.outputs,
-        nodes.clone(),
-        consts.clone(),
-    );
+    let mut comp = Compiler::new(&data, &parsed.outputs, nodes.clone(), consts.clone());
+    comp.mark_external(&q);
     let mut outputs = Vec::new();
     for pin in &parsed.outputs {
         outputs.push((pin.clone(), comp.value(pin, 1)?));
     }
+    let mut next = Vec::new();
+    for l in &parsed.latches {
+        next.push(comp.value(&l.input, 1)?);
+    }
     comp.levelise();
-    let graph = place::netlist(&comp, &nodes, &consts, &pins)?;
-    let placed = graph.build(&comp, &pins)?;
+    let graph = place::netlist(&comp, &nodes, &consts, &pins, &parsed.latches)?;
+    let (placed, report) = graph.build(&comp, &pins, options)?;
+    let latches = parsed
+        .latches
+        .iter()
+        .zip(next)
+        .enumerate()
+        .map(|(k, (l, d_val))| crate::LatchSpec {
+            q: l.output.clone(),
+            d: l.input.clone(),
+            d_val,
+            init: l.init_bit(),
+            q_rail: comp.rail_of(&l.output),
+            d_port: placed.probes[&format!("dff{k}.d")],
+            q_port: placed.probes[&format!("dff{k}.q")],
+        })
+        .collect();
+    let clock = clock_net.map(|net| crate::Clock {
+        net,
+        lever: placed.clock.unwrap(),
+        est_min_period_gt: crate::seq::DFF_MIN_PERIOD_GT
+            + report.candidates[report.selected].delay_gt
+            + placed.clock_delay_gt,
+    });
     let stats = Stats {
         prims: graph.prims,
         levels: graph.depth,
@@ -120,16 +176,19 @@ pub fn compile_blif_with_layout(
         blocks: placed.build.cells.len(),
         bounds: placed.build.bounds(),
     };
-    Ok(Compiled {
-        name: name.to_owned(),
-        build: placed.build,
-        probes: placed.probes,
-        levers: placed.levers,
-        inputs: parsed.inputs,
-        outputs,
-        latches: vec![],
-        clock: None,
-        comp,
-        stats,
-    })
+    Ok((
+        Compiled {
+            name: name.to_owned(),
+            build: placed.build,
+            probes: placed.probes,
+            levers: placed.levers,
+            inputs,
+            outputs,
+            latches,
+            clock,
+            comp,
+            stats,
+        },
+        report,
+    ))
 }

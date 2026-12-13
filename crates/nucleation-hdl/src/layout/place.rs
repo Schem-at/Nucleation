@@ -3,8 +3,9 @@
 use super::{
     factor::{factor, Op},
     offset, placement, put,
+    register::{self, CLOCK},
     route::{Net, Space},
-    scale, Point,
+    scale, Candidate, Objective, PlanOptions, PlanReport, Point, TimingArc,
 };
 use crate::{
     blif::Node,
@@ -17,12 +18,13 @@ const LAMP: &str = "minecraft:redstone_lamp[lit=false]";
 const LEVER: &str = "minecraft:lever[face=wall,facing=west,powered=false]";
 
 pub(super) struct Cell {
-    vid: String,
-    ins: Vec<String>,
-    b: Build,
+    pub(super) vid: String,
+    pub(super) ins: Vec<String>,
+    pub(super) b: Build,
     // Lattice coordinates relative to the gate's input face.
     pub(super) pitch: i32,
-    strength: u8,
+    pub(super) strength: u8,
+    pub(super) gate_gt: u32,
     pub(super) output: Point,
     // Inclusive span between the outermost ports in lattice steps.
     pub(super) span: Point,
@@ -39,10 +41,15 @@ pub(super) struct Graph {
     pub aliases: usize,
     edges: Vec<(usize, usize)>,
     outputs: Vec<Driver>,
+    registers: Vec<Option<u8>>,
 }
 #[derive(Default)]
 pub(super) struct Placement {
     pub build: Build,
+    pub clock: Option<Point>,
+    pub clock_delay_gt: u32,
+    arcs: Vec<TimingArc>,
+    critical_path: Vec<usize>,
     pub levers: Vec<(String, Point)>,
     pub probes: BTreeMap<String, Point>,
 }
@@ -71,6 +78,7 @@ fn clause(vid: String, ins: Vec<String>, index: usize, invert: bool) -> Result<C
             ins,
             b,
             pitch: 1,
+            gate_gt: 2,
             strength: 11,
             output: (0, 0, 0),
             span: (1, 0, 1),
@@ -108,6 +116,7 @@ fn clause(vid: String, ins: Vec<String>, index: usize, invert: bool) -> Result<C
             ins,
             b,
             pitch: 1,
+            gate_gt: 4,
             strength: 15,
             output: (1, 0, 0),
             span: (2, 0, 1),
@@ -146,6 +155,7 @@ fn clause(vid: String, ins: Vec<String>, index: usize, invert: bool) -> Result<C
         ins,
         b,
         pitch: 1,
+        gate_gt: 6,
         strength: 15,
         output: (1, 0, 0),
         span: (2, i32::from(invert && index & 1 != 0), last / 3),
@@ -182,6 +192,7 @@ fn parity(vid: String, ins: Vec<String>, invert: bool) -> Result<Cell, HdlError>
             ins,
             b,
             pitch: 1,
+            gate_gt: 6,
             strength: 12,
             output: (1, 0, 0),
             span: (2, 0, 1),
@@ -195,6 +206,7 @@ fn parity(vid: String, ins: Vec<String>, invert: bool) -> Result<Cell, HdlError>
         ins,
         b,
         pitch: 1,
+        gate_gt: 8,
         strength: 15,
         output: (2, 0, 0),
         span: (3, 0, 1),
@@ -285,6 +297,7 @@ fn cell(vid: String, ins: Vec<String>, tt: &[bool]) -> Result<Cell, HdlError> {
         ins,
         b: p.b,
         pitch: 2,
+        gate_gt: 16,
         strength: 15,
         output: (x_end / 3, 2, out_z / 3),
         span: (x_end / 3 + 1, 2, out_z / 3),
@@ -296,8 +309,10 @@ pub(super) fn netlist(
     nodes: &[(String, Node)],
     consts: &HashMap<String, u8>,
     pins: &[Point],
+    regs: &[crate::blif::Latch],
 ) -> Result<Graph, HdlError> {
     let mut live: HashSet<&str> = comp.pos.iter().map(String::as_str).collect();
+    live.extend(regs.iter().map(|l| l.input.as_str()));
     for (name, (args, _, _)) in nodes.iter().rev() {
         if live.contains(name.as_str()) {
             live.extend(args.iter().map(String::as_str));
@@ -305,15 +320,26 @@ pub(super) fn netlist(
     }
     let mut graph = Graph {
         cells: vec![],
-        prims: 0,
+        prims: regs.len(),
+        registers: vec![],
         edges: vec![],
         outputs: vec![],
         depth: 0,
         aliases: 0,
     };
     let mut drivers = HashMap::new();
+    let inputs = comp.pis.len() - regs.len();
     for (i, n) in comp.pis.iter().enumerate() {
-        drivers.insert(n, (i, comp.vid(n, 1), 0));
+        let id = if i < inputs {
+            i
+        } else {
+            let reg = &regs[i - inputs];
+            graph
+                .cells
+                .push(register::register(comp.vid(n, 1), reg.init_bit())?);
+            pins.len() + i - inputs
+        };
+        drivers.insert(n, (id, comp.vid(n, 1), 0));
     }
     for (n, (args, tt, _)) in nodes {
         if !live.contains(n.as_str()) {
@@ -350,12 +376,27 @@ pub(super) fn netlist(
         drivers.insert(n, (id, vid, depth));
         graph.depth = graph.depth.max(depth);
     }
+    // Q is a source for placement and timing. D is a separate sink,
+    // so a feedback edge never recurses through the logical evaluator.
+    for (k, l) in regs.iter().enumerate() {
+        let id = pins.len() + k;
+        let tie = consts.get(&l.input).copied();
+        let (src, d) = if tie.is_some() {
+            (id, String::new())
+        } else {
+            let (src, d, _) = &drivers[&l.input];
+            (*src, d.clone())
+        };
+        graph.registers.push(tie);
+        graph.edges.extend([(src, id), (pins.len() - 1, id)]);
+        graph.cells[k].ins = vec![d, CLOCK.into()];
+    }
     for (j, n) in comp.pos.iter().enumerate() {
         if let Some(c) = consts.get(n) {
             graph.outputs.push(Driver::Constant(*c));
         } else {
             let (id, driver, _) = &drivers[n];
-            graph.edges.push((*id, comp.pis.len() + j));
+            graph.edges.push((*id, inputs + j));
             graph.outputs.push(Driver::Net(driver.clone()));
         }
     }
@@ -379,33 +420,103 @@ impl Graph {
         self.cells.push(cell(vid, ins, tt)?);
         Ok(id)
     }
-    pub fn build(&self, comp: &Compiler, pins: &[Point]) -> Result<Placement, HdlError> {
+    pub fn build(
+        &self,
+        comp: &Compiler,
+        pins: &[Point],
+        options: &PlanOptions,
+    ) -> Result<(Placement, PlanReport), HdlError> {
+        let mut report = PlanReport::default();
         let mut last = None;
-        // Try tight packing first. At wider separations reserve an
-        // additional escape segment at every terminal before routing.
-        for (pad, clearance) in [(0, 0), (0, 1), (1, 1), (2, 2), (3, 2), (4, 2), (6, 2)] {
-            match self.try_build(comp, pins, pad, clearance) {
-                Ok(build) => return Ok(build),
-                Err(e) => last = Some(e),
+        let mut best = None;
+        // Widen one dimension at a time before paying for more space
+        // on every axis. Larger spacings also guarantee escape stubs.
+        let portfolio = [
+            ((0, 0, 0), 0),
+            ((0, 0, 0), 1),
+            ((0, 0, 1), 1),
+            ((1, 0, 1), 1),
+            ((1, 1, 0), 1),
+            ((1, 1, 1), 1),
+            ((2, 1, 1), 1),
+            ((1, 1, 2), 1),
+            ((1, 2, 1), 1),
+            ((2, 2, 2), 2),
+            ((3, 3, 3), 2),
+            ((4, 4, 4), 2),
+            ((6, 6, 6), 2),
+        ];
+        for (spacing, clearance) in portfolio {
+            if spacing.0 >= 2 && spacing.1 >= 2 && spacing.2 >= 2 && best.is_some() {
+                break;
+            }
+            report.attempts += 1;
+            let mut placed = match self.try_build(comp, pins, spacing, clearance) {
+                Ok(p) => p,
+                Err(e) => {
+                    last = Some(e);
+                    continue;
+                }
+            };
+            let ((x, y, z), (u, v, w)) = placed.build.bounds();
+            let volume = [(u, x), (v, y), (w, z)]
+                .into_iter()
+                .map(|(hi, lo)| (i64::from(hi) - i64::from(lo) + 1) as u64)
+                .product();
+            let candidate = Candidate {
+                spacing,
+                clearance,
+                blocks: placed.build.cells.len(),
+                volume,
+                delay_gt: placed
+                    .critical_path
+                    .last()
+                    .map_or(0, |&a| placed.arcs[a].arrival_gt),
+                clock_gt: placed.clock_delay_gt,
+            };
+            let over = options.max_volume.is_some_and(|v| v < volume)
+                || options.max_delay_gt.is_some_and(|d| d < candidate.delay_gt);
+            let key = candidate.key(options.objective);
+            let idx = report.candidates.len();
+            report.candidates.push(candidate);
+            if over {
+                continue;
+            }
+            if best.is_none() || key < report.candidates[report.selected].key(options.objective) {
+                report.selected = idx;
+                report.arcs = std::mem::take(&mut placed.arcs);
+                report.critical_path = std::mem::take(&mut placed.critical_path);
+                best = Some(placed);
+            }
+            if options.objective == Objective::FirstFit {
+                break;
             }
         }
-        Err(last.unwrap())
+        match best {
+            Some(p) => Ok((p, report)),
+            None if !report.candidates.is_empty() => Err(HdlError::Layout(format!(
+                "{} routed layouts exceeded the requested volume or delay budget",
+                report.candidates.len()
+            ))),
+            None => Err(last.unwrap()),
+        }
     }
     fn try_build(
         &self,
         comp: &Compiler,
         pins: &[Point],
-        pad: i32,
+        (x, y, z): Point,
         clearance: i32,
     ) -> Result<Placement, HdlError> {
+        let pad = x.min(y).min(z);
         let sizes = self
             .cells
             .iter()
             .map(|c| {
                 (
-                    c.span.0 + 1 + pad,
-                    c.span.1 + 2 + pad,
-                    c.span.2.max(c.span.0.min(2)) + 1 + pad,
+                    c.span.0 + 1 + x,
+                    c.span.1 + 2 + y,
+                    c.span.2.max(c.span.0.min(2)) + 1 + z,
                 )
             })
             .collect::<Vec<_>>();
@@ -418,10 +529,18 @@ impl Graph {
         let b = &mut placement.build;
         let mut space = Space::default();
         let mut nets = BTreeMap::<String, Net>::new();
+        let inputs = comp.pis.len() - self.registers.len();
         for (i, &p) in pins.iter().enumerate() {
             let (_, y, z) = scale(p);
             space.port(p, (-1, 0, 0));
-            if i < comp.pis.len() {
+            if i >= inputs + self.outputs.len() {
+                put(b, (0, y, z), LEVER)?;
+                put(b, (1, y, z), "minecraft:orange_concrete")?;
+                put(b, (2, y - 1, z), "minecraft:orange_concrete")?;
+                put(b, (2, y, z), &repeater("west"))?;
+                nets.entry(CLOCK.into()).or_default().source = Some((p, 15));
+                placement.clock = Some((0, y, z));
+            } else if i < inputs {
                 let n = &comp.pis[i];
                 let vid = comp.vid(n, 1);
                 let rail = comp.rail_of(n);
@@ -439,7 +558,7 @@ impl Graph {
                 placement.probes.insert(rail.clone(), scale(p));
                 placement.levers.push((rail, (0, y, z)));
             } else {
-                let j = i - comp.pis.len();
+                let j = i - inputs;
                 put(b, (0, y, z), LAMP)?;
                 match &self.outputs[j] {
                     Driver::Net(net) => {
@@ -461,7 +580,13 @@ impl Graph {
                 }
             }
         }
-        for ((c, lo), f) in self.cells.iter().zip(pos).zip(frames) {
+        for (k, ((c, lo), f)) in self
+            .cells
+            .iter()
+            .zip(pos)
+            .zip(frames.iter().copied())
+            .enumerate()
+        {
             let base = f.origin;
             let anchor = offset(scale(base), (0, -1, 0));
             let out = f.at(c.output);
@@ -471,6 +596,30 @@ impl Graph {
             space.reserve(lo, offset(lo, (span.0.abs(), span.1, span.2.abs())));
             for (i, n) in c.ins.iter().enumerate() {
                 let p = f.at(c.input(i));
+                if i == 0 && k < self.registers.len() {
+                    let rail = comp.rail_of(&comp.pis[inputs + k]);
+                    placement.probes.insert(rail, scale(out));
+                    placement.probes.insert(format!("dff{k}.q"), scale(out));
+                    placement
+                        .probes
+                        .insert(format!("dff{k}.d"), offset(scale(p), (1, 0, 0)));
+                    let clock_pin = scale(f.at(c.input(1)));
+                    placement
+                        .probes
+                        .insert(format!("dff{k}.clk"), offset(clock_pin, (7, 0, 0)));
+                    if let Some(value) = self.registers[k] {
+                        put(
+                            b,
+                            scale(p),
+                            if value == 0 {
+                                "minecraft:stone"
+                            } else {
+                                "minecraft:redstone_block"
+                            },
+                        )?;
+                        continue;
+                    }
+                }
                 nets.entry(n.clone()).or_default().sinks.push(p);
                 space.port(p, f.forward);
                 if pad >= 2 {
@@ -497,9 +646,105 @@ impl Graph {
         }
         let mut jobs: Vec<_> = nets.into_iter().collect();
         jobs.sort_by_key(|(_, n)| std::cmp::Reverse(n.sinks.len()));
-        for (label, net) in jobs {
-            space.route(b, &label, &net)?;
+        let mut branch = space.route_all(b, &jobs)?;
+        if let Some((_, net)) = jobs.iter().find(|(label, _)| label == CLOCK) {
+            placement.clock_delay_gt = register::balance(b, &branch, &net.sinks)?;
         }
+        for d in branch.values_mut() {
+            *d *= 2;
+        }
+        self.time(comp, pins, &frames, &branch, &mut placement);
         Ok(placement)
+    }
+}
+
+impl Graph {
+    // Arrival at a wire's source includes the driving cell. Cut at all
+    // registers and walk combinational cells in topological order.
+    fn time(
+        &self,
+        comp: &Compiler,
+        pins: &[Point],
+        frames: &[super::orient::Frame],
+        branch: &HashMap<Point, u32>,
+        placed: &mut Placement,
+    ) {
+        let registers = self.registers.len();
+        let inputs = comp.pis.len() - registers;
+        let mut arrivals = HashMap::new();
+        for name in &comp.pis[..inputs] {
+            arrivals.insert(comp.vid(name, 1), (2, None));
+        }
+        for reg in &self.cells[..registers] {
+            arrivals.insert(reg.vid.clone(), (reg.gate_gt, None));
+        }
+        let mut parents = Vec::new();
+        let mut longest = None;
+        let mut connect =
+            |source: &str,
+             sink: String,
+             p: Point,
+             gate_gt: u32,
+             arrivals: &HashMap<String, (u32, Option<usize>)>| {
+                let (at, parent) = arrivals[source];
+                let wire_gt = branch[&p];
+                let arrival_gt = at + wire_gt + gate_gt;
+                let index = parents.len();
+                parents.push(parent);
+                placed.arcs.push(TimingArc {
+                    source: source.to_owned(),
+                    sink,
+                    position: scale(p),
+                    wire_gt,
+                    gate_gt,
+                    arrival_gt,
+                });
+                (arrival_gt, Some(index))
+            };
+        for (cell, f) in self.cells.iter().zip(frames).skip(registers) {
+            let mut best = (0, None);
+            for (i, net) in cell.ins.iter().enumerate() {
+                let arc = connect(
+                    net,
+                    cell.vid.clone(),
+                    f.at(cell.input(i)),
+                    cell.gate_gt,
+                    &arrivals,
+                );
+                best = best.max(arc);
+            }
+            arrivals.insert(cell.vid.clone(), best);
+        }
+        for (k, tie) in self.registers.iter().enumerate() {
+            if tie.is_none() {
+                let reg = &self.cells[k];
+                let end = connect(
+                    &reg.ins[0],
+                    format!("dff{k}.d"),
+                    frames[k].at(reg.input(0)),
+                    0,
+                    &arrivals,
+                );
+                longest = longest.max(Some(end));
+            }
+        }
+        for (j, driver) in self.outputs.iter().enumerate() {
+            if let Driver::Net(source) = driver {
+                let end = connect(
+                    source,
+                    format!("out:{}", comp.pos[j]),
+                    pins[inputs + j],
+                    0,
+                    &arrivals,
+                );
+                longest = longest.max(Some(end));
+            }
+        }
+        let mut at = longest.and_then(|(_, i)| i);
+        while let Some(i) = at {
+            placed.critical_path.push(i);
+            at = parents[i];
+        }
+        placed.critical_path.reverse();
     }
 }
