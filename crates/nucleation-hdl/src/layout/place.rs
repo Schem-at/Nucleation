@@ -258,48 +258,43 @@ fn selector_ports(tt: &[bool]) -> Option<[usize; 3]> {
     None
 }
 
-// Two subtractors each pass one restored data input. The central selector
-// drives opposite side inputs at full strength, suppressing exactly one
-// branch. Isolate both outputs before joining at the midpoint of the strip.
+// A single input block feeds a repeater and an inverter in parallel.
+// Each suppresses one restored data lane. Turn the two subtractors
+// inwards so they drive a short common strip through separate solids.
 fn selector(vid: String, ins: Vec<String>) -> Result<Cell, HdlError> {
     let mut b = Build::default();
-    for z in [0, 6] {
-        row(&mut b, -2, z, &repeater("west"))?;
-        put(&mut b, (-1, 1, z), "minecraft:red_concrete")?;
+    row(&mut b, -2, 3, DUST)?;
+    put(&mut b, (-1, 1, 3), "minecraft:red_concrete")?;
+    row(&mut b, -1, 2, &repeater("south"))?;
+    put(
+        &mut b,
+        (-1, 1, 4),
+        "minecraft:redstone_wall_torch[facing=south,lit=true]",
+    )?;
+    for (z, step, facing) in [(0, 1, "north"), (6, -1, "south")] {
+        row(&mut b, -2, z, DUST)?;
+        row(&mut b, -1, z, &repeater("west"))?;
+        put(&mut b, (0, 1, z), "minecraft:red_concrete")?;
+        row(&mut b, -1, z + step, DUST)?;
         row(
             &mut b,
             0,
-            z,
-            "minecraft:comparator[facing=west,mode=subtract,powered=false]",
+            z + step,
+            &format!("minecraft:comparator[facing={facing},mode=subtract,powered=false]"),
         )?;
-        // A comparator strongly powers this block, isolating the
-        // common output strip without an extra repeater stage.
-        put(&mut b, (1, 1, z), "minecraft:red_concrete")?;
+        put(&mut b, (0, 1, z + 2 * step), "minecraft:red_concrete")?;
     }
-    row(&mut b, -2, 3, DUST)?;
-    row(&mut b, -1, 3, &repeater("west"))?;
-    put(&mut b, (0, 1, 3), "minecraft:red_concrete")?;
-    row(&mut b, 0, 2, DUST)?;
-    row(&mut b, 0, 1, &repeater("south"))?;
-    put(
-        &mut b,
-        (0, 1, 4),
-        "minecraft:redstone_wall_torch[facing=south,lit=true]",
-    )?;
-    // The inverse control torch already supplies full side power.
-    row(&mut b, 0, 5, DUST)?;
-    for z in 0..=6 {
-        row(&mut b, 2, z, DUST)?;
+    for z in 2..=4 {
+        row(&mut b, 1, z, DUST)?;
     }
-    // The two control paths now match at six game ticks. Data
-    // takes four. Four dust steps remain to the output contact.
+    row(&mut b, 2, 3, DUST)?;
     Ok(Cell {
         vid,
         ins,
         b,
         pitch: 1,
-        gate_gt: 6,
-        strength: 11,
+        gate_gt: 4,
+        strength: 12,
         output: (1, 0, 1),
         span: (2, 0, 2),
     })
@@ -1035,15 +1030,15 @@ mod tests {
     }
 
     #[test]
-    fn selector_switches_in_six_ticks_and_passes_data_in_four() {
+    fn selector_switches_and_passes_data_in_four_ticks() {
         let cell = selector("mux".into(), ["a", "sel", "b"].map(String::from).into()).unwrap();
-        assert_eq!(cell.gate_gt, 6);
+        assert_eq!(cell.gate_gt, 4);
         for pitch in [2, 4] {
             check_stack(
                 &cell,
                 pitch,
                 |n| if n & 2 == 0 { n & 1 != 0 } else { n & 4 != 0 },
-                |pin| if pin == 1 { 6 } else { 4 },
+                |_| 4,
             );
         }
     }
