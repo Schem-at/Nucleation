@@ -94,9 +94,22 @@ register bank to the ALU. The magenta return lanes carry the result back.
 The three wires of each bit occupy a five-block strip across the channel.
 One air block separates neighboring wires and their concrete supports.
 The protected straight span is six blocks long, with seven signal positions
-including both ends. The bends outside that span join the three-block
-routing lattice. The panel still sets a vertical pitch of nine blocks per
-bit. The program supplies no gate coordinates.
+including both ends. Bends outside the span join the routing grid.
+
+The panel sets bit order. The lane planner tries four, six and nine blocks
+between adjacent rows. At the two tighter pitches a ramp climbs two blocks
+over three horizontal steps. The default 8- and 16-bit builds both use
+four blocks between wires. Some intermediate widths need six. The 8-bit
+channel occupies 30 layers including supports. The complete processor
+extends above and below it. Read the actual pitch in blocks from
+`report.candidates[report.selected].row_pitch`. The program supplies no
+gate coordinates.
+
+The default takes the first feasible layout. With a volume, speed or block
+objective, the planner compares candidates across pitches. A shorter stack
+can require a wider footprint and more wiring. See the
+[vertical density measurements](../../../../cpu_todo.md#vertical-density)
+for the tradeoffs.
 
 The planner puts the highest fanout bus near the center and sizes the gate
 rows around the register bank. It recognizes two-input selectors from their

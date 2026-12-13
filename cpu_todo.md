@@ -12,6 +12,28 @@ The [datapath example](crates/nucleation-hdl/examples/datapath/) is a separate C
 - [x] Verify arithmetic, register preservation and branches against an independent model at every physical clock boundary. Report the size and speed cost of structure against the same flat netlist.
 - [x] Inspect individual parts and the full loop in the real block viewer. Publish the measured results and remaining geometry work in the journal.
 
+### Vertical density
+
+- [x] Try shorter panel spacing in the general lane planner. Keep the original logical inputs, fanout order, horizontal bus gaps and interface words. Test both vertical orders, independent ramps, the tight three-bus channel and a gate that requires the original clearance.
+- [x] Compare block counts, height, enclosing volume, planning time and clock samples against the previous packed layout. Reload all ten saved images.
+
+The table compares the nine-block layout at `fb3202d3` with the four-block layout at `6ab26504` on the same multiplication netlists. Dimensions are X × Y × Z including air. The middle number is the full height.
+
+| Width and storage | Dimensions before → after | Volume before → after | Reduction | Non-air blocks before → after | Planning time in ms before → after |
+| --- | --- | --- | ---: | ---: | ---: |
+| 8, fixed | 94 × 74 × 76 → 112 × 44 × 79 | 528,656 → 389,312 | 26.4% | 27,757 → 32,287 | 24.21 → 65.03 |
+| 8, switches | 88 × 83 × 88 → 103 × 46 × 103 | 642,752 → 488,014 | 24.1% | 40,362 → 46,128 | 54.29 → 66.35 |
+| 16, fixed | 94 × 146 × 76 → 112 × 70 × 85 | 1,043,024 → 666,400 | 36.1% | 49,085 → 60,823 | 59.98 → 130.80 |
+| 16, switches | 103 × 152 × 94 → 124 × 76 × 94 | 1,471,664 → 885,856 | 39.8% | 65,248 → 78,444 | 99.93 → 269.38 |
+
+The eight-bit bus stack alone occupies 30 layers including supports, down from 65. The sixteen-bit stack takes 62 layers, down from 137. The planner trades more horizontal routing room for height. Non-air block counts grew by 14–24%. Planning times are medians of seven interleaved Rust release runs per case after a warm-up, LTO disabled, using `product --compile-only`. The first feasible result took one, two, three and four attempts respectively.
+
+`plan_lanes` tries four, six and nine blocks between adjacent panel rows. The first two pitches use a two-block rise over three horizontal steps. The shorter ramp has a flat step at the low end, and the search rejects ramps that would obstruct the diagonal link below. Glass isolates routed dust above a torch. The router disallows a descending step from that glass. A flatter three-input minterm settles in four game ticks, down from six. It passed all 65,536 combinations of input vectors, literal polarities, orientations and input strengths across three independently driven copies.
+
+At 600 game ticks per cycle, the Rust simulator passed all 45 runs across widths 8 through 16. Each width used the fixed and switch versions of the multiplication and XOR loops, plus the switch wraparound test. The three switch programs share one layout. Of 27 distinct layouts, 21 used four-block spacing. The switch builds at widths 10, 12, 13, 14 and 15 and the fixed 15-bit multiplier needed six. A separate 12-input test checked all 4,096 bus combinations at four-block spacing.
+
+The fastest passing multiplication samples remained 192 game ticks per cycle at 8 bits and 288 at 16 bits for both program stores. The next samples of 160 and 224 failed. These results use the same period sweep as the original four-register measurements below. Reloading ten images from both formats in both modes passed all 40 runs, including a clock pulse after HALT, for 460,800 game ticks after initialization. These checks sample cycle boundaries in Rust. They leave Java behavior, intermediate glitches and safe periods for other programs open.
+
 ### Packing the data loop
 
 The original four-register layout at `62dd54e5` and the packed layout at `6c133a0e` use identical input BLIF and panel pins. Each pair below is **previous → packed**. Volume counts all positions in the bounding box, including air.
@@ -23,7 +45,7 @@ The original four-register layout at `62dd54e5` and the packed layout at `6c133a
 | 16, fixed | 80,591 → 49,085 | 2,124,740 → 1,043,024 | 50.55 → 59.43 | 288 → 288 |
 | 16, switches | 110,138 → 65,248 | 2,814,014 → 1,471,664 | 118.66 → 97.44 | 352 → 288 |
 
-The compact 8-bit fixed CPU measures 94 × 74 × 76. At each bit the three bus wires are now at X = 28, 30 and 32. The gap at the middle of the channel fell from 23 air blocks to one. The wires and their supports each leave one clear position across the entire seven-position straight run. The two outer wires bend by one block outside the span to join the routing lattice. The router counts those extra steps when placing repeaters. A separate 12-lever circuit verified all 4,096 read and return combinations, including every dust and repeater position in both directions. The general planner packs groups of at most three bus words. Gaps between groups can be larger.
+The earlier packed 8-bit fixed CPU measured 94 × 74 × 76. At each bit the three bus wires were at X = 28, 30 and 32. The gap at the middle of the channel fell from 23 air blocks to one. The wires and their supports each leave one clear position across the entire seven-position straight run. The two outer wires bend by one block outside the span to join the routing lattice. The router counts those extra steps when placing repeaters. A separate 12-lever circuit verified all 4,096 read and return combinations, including every dust and repeater position in both directions. The general planner packs groups of at most three bus words. Gaps between groups can be larger.
 
 Most of the block savings came from outside the crossing itself, which shed 1,152 of the 16,802 saved blocks. A new truth-table matcher maps a two-input selector to a single pair of complementary subtractors with isolated outputs. It works with all six input permutations. The CPU uses 80 selectors just in the 8-bit register bank and its two read ports. Rows accommodate the widest gate that can occupy them. The planner orders tracks by fanout and tries moving one routing track toward the control logic before it widens the gate grid. Increasing the first search budget avoided repeating some expensive routes with separate heading states.
 
@@ -56,8 +78,9 @@ In the Rust block simulator, product emitted 5, 10, 15, 20. The XOR loop emitted
 
 ### Next layout work
 
-- [ ] Test original two-block vertical stacks with explicit support materials and separately powered neighbors. Measure both directions on glass and solid steps, including vertical fanout, in Rust and Java. The current CPU still aligns the bits to a nine-block vertical pin pitch.
+- [ ] Explore two-block vertical spacing for the straight bus runs independently of gate pitch. Characterize both directions on glass and solid steps, vertical fanout and independently powered neighbors in Rust and Java. Preserve a legal approach to every tap.
 
+- [ ] Recover the added construction and search costs at four-block spacing. Track occupancy per layer and how many failed routing attempts precede the first complete candidate.
 - [ ] Shorten and regularize the approaches from the read selectors and the writeback fanout. Measure off-channel wire length, turns and delay per bit. Preserve the open central span.
 - [ ] Tile the control decoder and clock distribution. They still use free placement and routing in their own area. Compare alternate bit slice geometry and pin access before shrinking pitch.
 - [ ] Generalize beyond two regions and one regular vertical anchor column. Evaluate automatic bus selection on unseen netlists. The current API requires the caller to name the interface words.
