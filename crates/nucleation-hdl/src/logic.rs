@@ -2,12 +2,12 @@
 //! double-inversion collapse, levelization with buffer insertion, slice
 //! packing into PLA stage dicts.
 //!
-//! Line-for-line port of the `qm` function and `Compiler` class in
+//! Based on the `qm` function and `Compiler` class in
 //! `redstone-eda/hdl/hdl2redstone.py` — the Python is sim-verified
 //! (seg7 16/16, cmp4 256/256, popcnt4 16/16) and is the spec.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::blif::Node;
 use crate::pla::Stage;
@@ -391,54 +391,55 @@ impl Compiler {
     /// + gi1 1 term) where possible; rails only conduct west->east, so a
     /// node's slice is forced >= the slice of every producer it taps.
     pub fn stages(&self) -> Vec<Stage> {
-        let mut slice_of: HashMap<String, i32> = self.pi_slice.clone();
-        let mut by_level: BTreeMap<i32, Vec<String>> = BTreeMap::new();
+        let mut slice_of: HashMap<&str, i32> = self
+            .pi_slice
+            .iter()
+            .map(|(s, &sl)| (s.as_str(), sl))
+            .collect();
+        let mut by_level: BTreeMap<i32, Vec<&str>> = BTreeMap::new();
         for v in self.val_terms.keys() {
-            by_level.entry(self.level[v]).or_default().push(v.clone());
+            by_level.entry(self.level[v]).or_default().push(v);
         }
 
         let mut stages = vec![self.input_stage()];
         let max_l = by_level.keys().max().copied().unwrap_or(0);
         for l in 1..=max_l {
-            let mut todo: Vec<String> = by_level.get(&l).cloned().unwrap_or_default();
-            let minreq: HashMap<String, i32> = todo
-                .iter()
-                .map(|v| {
-                    let m = self.val_terms[v]
-                        .iter()
-                        .flatten()
-                        .map(|u| slice_of[u])
-                        .max()
-                        .unwrap_or(0);
-                    (v.clone(), m)
-                })
-                .collect();
-            todo.sort_by_key(|v| (minreq[v], Reverse(self.val_terms[v].len()), v.clone()));
-            let mut nodes: Vec<(i32, Vec<(String, Vec<Vec<String>>)>)> = Vec::new();
-            let mut cur = 0i32;
-            while !todo.is_empty() {
-                let a = todo.remove(0);
-                let sl = minreq[&a].max(cur);
-                let na = self.val_terms[&a].len();
-                let mut partner: Option<String> = None;
-                if na <= 2 {
-                    // a rides gi0, find a 1-term gi1
-                    let best = todo
-                        .iter()
-                        .filter(|b| self.val_terms[*b].len() == 1 && minreq[*b] <= sl)
-                        .max_by_key(|b| (minreq[*b], (*b).clone()))
-                        .cloned();
-                    if let Some(b) = best {
-                        todo.retain(|x| x != &b);
-                        partner = Some(b);
+            // Pack in the original (earliest slice, widest first, name)
+            // order. Index the single-column partners separately so each
+            // pairing no longer scans and compacts the remaining level.
+            let mut todo = Vec::new();
+            let mut singles = BTreeSet::new();
+            for v in by_level.remove(&l).unwrap_or_default() {
+                let terms = &self.val_terms[v];
+                let earliest = terms
+                    .iter()
+                    .flatten()
+                    .map(|u| slice_of[u.as_str()])
+                    .max()
+                    .unwrap_or(0);
+                todo.push((earliest, Reverse(terms.len()), v));
+                if terms.len() == 1 {
+                    singles.insert((earliest, v));
+                }
+            }
+            todo.sort_unstable();
+            let mut nodes = Vec::new();
+            let mut cur = 0;
+            for (earliest, Reverse(width), a) in todo {
+                if width == 1 && !singles.remove(&(earliest, a)) {
+                    continue; // already placed as a partner
+                }
+                let sl = earliest.max(cur);
+                let mut group = vec![(a.to_owned(), self.val_terms[a].clone())];
+                slice_of.insert(a, sl);
+                if width <= 2 {
+                    // Prefer the latest eligible producer, then the largest
+                    // name. The next slice's first possible key is exclusive.
+                    if let Some(&(req, b)) = singles.range(..(sl + 1, "")).next_back() {
+                        singles.remove(&(req, b));
+                        group.push((b.to_owned(), self.val_terms[b].clone()));
+                        slice_of.insert(b, sl);
                     }
-                }
-                let mut group = vec![(a.clone(), self.val_terms[&a].clone())];
-                if let Some(p) = &partner {
-                    group.push((p.clone(), self.val_terms[p].clone()));
-                }
-                for (v, _t) in &group {
-                    slice_of.insert(v.clone(), sl);
                 }
                 nodes.push((sl, group));
                 cur = sl + 1;
