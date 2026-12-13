@@ -27,6 +27,7 @@ pub use blockpedia_core as blockpedia;
 
 pub mod blif;
 pub mod contract;
+mod layout;
 pub mod logic;
 pub mod pla;
 pub mod seq;
@@ -35,6 +36,7 @@ pub mod verify;
 
 use std::collections::HashMap;
 
+pub use layout::{compile_blif_with_layout, PortLayout};
 pub use logic::Value;
 pub use pla::Build;
 

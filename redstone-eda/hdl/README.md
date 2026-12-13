@@ -59,6 +59,47 @@ yosys built for WebAssembly, `pip/npm install yowasp-yosys`) synthesises
 Verilog to BLIF client-side, and `Hdl.compile_blif` in the wasm binding
 turns that BLIF into a schematic without a server round-trip.
 
+## Inferring a vertical layout from port positions
+
+The Rust API accepts the whole synthesized BLIF and a grid of primary pins.
+Columns increase to the right when facing east. Rows increase upward. Only
+their order and alignment matter. The solver chooses the block spacing.
+
+```rust
+use nucleation_hdl::{compile_blif_with_layout, PortLayout};
+
+let mut pins = PortLayout::new();
+for bit in 0..8 {
+    pins.insert(format!("a[{bit}]"), (0, bit));
+    pins.insert(format!("b[{bit}]"), (1, bit));
+    pins.insert(format!("sum[{bit}]"), (3, bit));
+}
+pins.insert("cin".into(), (2, 0));
+pins.insert("cout".into(), (3, 8));
+let design = compile_blif_with_layout(&blif, "adder8", &pins)?;
+```
+
+For the example, synthesize the Verilog in
+`crates/nucleation-hdl/tests/data/panel` with Yosys.
+
+```sh
+yosys -p 'synth -top adder8 -lut 3; opt_clean; write_blif adder8.blif' adder8.v
+```
+
+The planner orders the input variables by row and builds reduced Boolean
+decision diagrams for the outputs. After each row it groups assignments by
+what the remaining outputs still need to compute. One group needs no wire.
+Two groups need one wire, whose truth table the solver derives. This works
+for lookahead logic, inverted internal nets and independent rows. The
+original netlist remains the reference for simulation.
+
+The current panel supports combinational circuits with up to three input
+tracks per row, including a free rightmost track for any signal arriving
+from below. Place one nonconstant output per input row in a single column
+to the right, plus an optional output above that column. Missing or
+conflicting pins, dependencies on higher rows and cuts requiring multiple
+wires return layout errors. An empty grid preserves the ordinary planner.
+
 ## Typed cells (`CellContract`)
 
 Every compile now derives a **typed-cell contract** alongside the schematic:
