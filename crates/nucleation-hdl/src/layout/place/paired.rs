@@ -134,7 +134,7 @@ mod tests {
                     }
                     for j in 0..7 {
                         let (y, z) = (
-                            base + 1 + if j >= 3 && j < 6 { 2 } else { 0 },
+                            base + 1 + if (3..6).contains(&j) { 2 } else { 0 },
                             if j == 6 { 6 } else { 3 * (j % 3) },
                         );
                         let sign = if j == 6 { 1 } else { -1 };

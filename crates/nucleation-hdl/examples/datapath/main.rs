@@ -7,7 +7,7 @@ mod reference;
 mod verify;
 
 use isa::Rom;
-use nucleation_hdl::{plan_blif, plan_lanes, Compiled, PlanOptions, PlanReport};
+use nucleation_hdl::{plan_blif, plan_lanes_rear, Compiled, PlanOptions, PlanReport};
 use std::time::Instant;
 
 fn compile(
@@ -21,7 +21,7 @@ fn compile(
     let (c, r) = if flat {
         plan_blif(text, "datapath", &panel, &options)
     } else {
-        plan_lanes(text, "datapath", &panel, &layout::lanes(width), &options)
+        plan_lanes_rear(text, "datapath", &panel, &layout::lanes(width), &options)
     }
     .map_err(|e| e.to_string())?;
     if !flat && r.runs.len() != width * 3 {

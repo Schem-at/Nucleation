@@ -176,6 +176,39 @@ fn fixed_product_and_three_programs_on_one_switch_design() {
     }
 }
 
+/// Each byte contains one high bit, so none can branch or halt. Rotating
+/// that bit through all eight positions exercises each switch as both 0
+/// and 1 and distinguishes the two address lines of every paired selector.
+#[cfg(feature = "mc-tick")]
+#[test]
+fn all_switches_reach_the_correct_instruction_bit() {
+    use nucleation_hdl::verify::{simulate, Levers};
+    let (c, _) = compile(&isa::blif(8, None), 8, true, false).unwrap();
+    let mut sim = simulate(&c.build, 30_000).unwrap();
+    sim.sim.discard_recording();
+    let mut program = Levers::new(&sim, c.levers.iter().map(|v| v.1).collect());
+    let clock = c.clock.as_ref().unwrap();
+    let (x, y, z) = clock.lever;
+    let period = u64::from(clock.est_min_period_gt);
+    let ir: [_; 8] = std::array::from_fn(|i| c.probes[&c.comp.vid(&format!("ir{i}"), 1)]);
+
+    for shift in 0..8 {
+        let bits: [_; 64] = std::array::from_fn(|i| i % 8 == (i / 8 + shift) % 8);
+        assert!(program.set(&mut sim, &bits, 30_000));
+        for pc in 0..8 {
+            for (i, &(a, b, d)) in ir.iter().enumerate() {
+                let power = sim.power(a, b, d);
+                assert!(power >= 0);
+                assert_eq!(power > 0, bits[pc * 8 + i], "shift {shift} PC {pc} bit {i}");
+            }
+            sim.use_block(x, y, z);
+            sim.run_gt(period / 2);
+            sim.use_block(x, y, z);
+            sim.run_gt(period - period / 2);
+        }
+    }
+}
+
 #[cfg(feature = "mc-tick")]
 #[test]
 fn full_width_borrow_then_carry() {
@@ -276,13 +309,19 @@ fn register_columns_and_an_exclusive_three_word_channel() {
 fn multiplication_meets_a_shorter_clock_budget_at_both_widths() {
     for (width, switches, period) in [
         (8, false, 140),
-        (8, true, 150),
+        (8, true, 130),
         (16, false, 160),
-        (16, true, 180),
+        (16, true, 130),
     ] {
         let text = isa::blif(width, (!switches).then_some(&isa::PRODUCT));
         let (c, r) = compile(&text, width, switches, false).unwrap();
-        assert_eq!(r.candidates[r.selected].row_pitch, 4);
+        let layout = &r.candidates[r.selected];
+        assert_eq!(layout.row_pitch, 4);
+        if switches {
+            assert!(layout.volume <= if width == 8 { 410_000 } else { 750_000 });
+            let rear = c.stats.bounds.1 .0;
+            assert!(c.levers.iter().all(|(_, p)| p.0 == rear));
+        }
         assert_eq!(
             verify::run(&c, &r.runs, width, &isa::PRODUCT, period, 20).unwrap(),
             [5, 10, 15, 20]
