@@ -1,8 +1,8 @@
 //! The PLA geometry compiler: stages of AND/OR columns over lidded rails.
 //!
-//! Line-for-line port of `redstone-eda/build_ppa.py` at its current state
-//! (station-pitch rail/route repeater rules included). The Python is the
-//! spec: every constant and rule below was paid for by a real in-sim bug.
+//! Based on `redstone-eda/build_ppa.py`. Route and rail lengths are chosen
+//! here from the physical tap positions, subject to the signal-strength
+//! and clearance constraints exercised by the simulator tests.
 //!
 //! One verified primitive, repeated: a lidded rail, a dust spur that
 //! dead-ends into a block, a torch on top injecting NOT(rail) into a
@@ -21,19 +21,24 @@ use crate::HdlError;
 
 /// Slice pitch along X.
 pub const SLICE_W: i32 = 17;
-/// Rail west end / wiring channel, one per outgoing route.
+/// West-end channels for lever and external inputs.
 pub const CH: [i32; 3] = [0, 2, 4];
 /// Inverter spur; stairs at 7,8,9; its output rail starts at 9.
 pub const INV_X: i32 = 6;
 /// Where an inverter's output rail starts.
 pub const INV_RAIL_X: i32 = 9;
+// A normal hop crosses west on the output layer, descends, then runs
+// east again on the next rail. Land closer to the taps to avoid paying
+// for that distance twice. Leave room before the first tap for a rail
+// repeater and keep the third, long-distance corridor isolated.
+const ROUTE_X: [i32; 3] = [INV_X, INV_X + 2, CH[2]];
 /// Group A columns (OR-ed onto one lane).
 pub const COL_A: [i32; 2] = [11, 13];
 /// Group B column.
 pub const COL_B: [i32; 1] = [15];
 /// Further gi=0 columns (the ALU's 4-term mux nodes). Empty for the HDL path.
 pub const EXTRA_COLS: [i32; 0] = [];
-/// Every rail must reach the last column.
+/// Easternmost possible tap in a logic slice.
 pub const RAIL_E: i32 = 15;
 /// Collector dust height.
 pub const Y_COLL: i32 = 4;
@@ -90,6 +95,22 @@ pub fn palette(role: &str) -> &'static str {
         "inv" => "minecraft:purple_concrete",
         _ => "minecraft:stone",
     }
+}
+
+// A single wide node may borrow the second group's column. Use one mapping
+// when sizing the rail, locating its output riser and emitting the taps.
+fn columns(group: usize, terms: usize) -> Result<&'static [i32], HdlError> {
+    const ALL: [i32; 3] = [COL_A[0], COL_A[1], COL_B[0]];
+    let available: &[i32] = if group == 0 { &ALL } else { &COL_B };
+    available
+        .get(..terms)
+        .filter(|c| !c.is_empty())
+        .ok_or_else(|| {
+            HdlError::Layout(format!(
+                "group {group} needs {terms} columns, layout has {}",
+                available.len()
+            ))
+        })
 }
 
 // ---- netlist shape --------------------------------------------------------
@@ -164,7 +185,8 @@ pub struct Route {
     pub dst: usize,
     /// Producing slice.
     pub slice: i32,
-    /// Channel index into [`CH`].
+    /// Inter-stage descent channel index. The landing X coordinate is
+    /// `stages[dst].drive[&sig]` in the resulting plan.
     pub ch: usize,
     /// X offset of the riser column within the producing slice.
     pub riser: i32,
@@ -341,31 +363,46 @@ pub fn plan(
         }
     }
 
+    // The HDL compiler reserves the inverter stairs only in stage zero.
+    // Custom stage lists can mix them with incoming wires. In that case
+    // retain the west channels throughout, so recycled channels line up.
+    let channels = if stages.iter().skip(1).any(|s| !s.inverters.is_empty()) {
+        CH
+    } else {
+        ROUTE_X
+    };
     let mut planned = Vec::with_capacity(stages.len());
     for (si, st) in stages.into_iter().enumerate() {
-        let mut taps: BTreeMap<String, BTreeSet<i32>> = BTreeMap::new();
+        // Borrow signal names while collecting fanout. Allocate the public
+        // map keys only once per rail, even for repeated taps in one slice.
+        let mut consumers: BTreeMap<&String, (BTreeSet<i32>, i32)> = BTreeMap::new();
+        let mut tap = |sig, sl: i32, x: i32| {
+            let (slices, end) = consumers.entry(sig).or_insert_with(|| (BTreeSet::new(), x));
+            slices.insert(sl);
+            *end = (*end).max(x);
+        };
         for (sl, groups) in &st.nodes {
-            for (_out, terms) in groups {
-                for term in terms {
+            for (gi, (_, terms)) in groups.iter().enumerate() {
+                for (&col, term) in columns(gi, terms.len())?.iter().zip(terms) {
                     for sig in term {
-                        taps.entry(sig.clone()).or_default().insert(*sl);
+                        tap(sig, *sl, sx(*sl) + col);
                     }
                 }
             }
         }
         for (sl, src, dst) in &st.inverters {
-            taps.entry(src.clone()).or_default().insert(*sl);
-            taps.entry(dst.clone()).or_default().insert(*sl);
+            tap(src, *sl, sx(*sl) + INV_X);
+            tap(dst, *sl, sx(*sl) + INV_RAIL_X);
         }
         // a DFF bank taps its D signals: each non-constant D gets a rail in
         // this band that the standard route machinery drives
         for sc in &st.seq {
             if let Some(d) = &sc.d {
-                taps.entry(d.clone()).or_default().insert(sc.slice);
+                tap(d, sc.slice, sx(sc.slice));
             }
         }
 
-        // rail X span: from its drive point to the last slice that taps it
+        // rail X span: from its drive point to its final tap, including D spurs
         let inv_dst: HashMap<&String, i32> =
             st.inverters.iter().map(|(sl, _s, d)| (d, *sl)).collect();
         let inv_src: BTreeSet<&String> = st.inverters.iter().map(|(_sl, s, _d)| s).collect();
@@ -375,14 +412,14 @@ pub fn plan(
         }
         let mut spans: BTreeMap<String, (i32, i32)> = BTreeMap::new();
         let mut drive: BTreeMap<String, i32> = BTreeMap::new();
-        for (sig, slices) in &taps {
-            let hi = *slices.iter().max().expect("taps never empty");
+        let mut taps = BTreeMap::new();
+        for (sig, (slices, last_x)) in consumers {
             let d = if let Some(sl) = inv_dst.get(sig) {
                 // made in-stage by a torch
                 sx(*sl) + INV_RAIL_X
             } else if let Some(&(ps, psl, gi)) = produced.get(sig).filter(|(ps, _, _)| *ps < si) {
                 let ch = channel(ps, gi, si);
-                let ch_x = *CH.get(ch).ok_or_else(|| {
+                let ch_x = *channels.get(ch).ok_or_else(|| {
                     HdlError::Layout(format!("signal {sig} needs far channel {ch} (no corridor)"))
                 })?;
                 sx(psl) + ch_x
@@ -400,7 +437,8 @@ pub fn plan(
                 // must reach the inverter spur
                 west = west.min(sx(*slices.iter().min().unwrap()) + INV_X);
             }
-            spans.insert(sig.clone(), (west, sx(hi) + RAIL_E));
+            spans.insert(sig.clone(), (west, last_x.max(d)));
+            taps.insert(sig.clone(), slices);
         }
         let slot = assign_slots(&st, &spans)?;
         planned.push(Planned {
@@ -485,12 +523,6 @@ pub fn layout(
     // Same-signal routes to different stages share the same riser x
     // deliberately: the overlap becomes a common trunk and `run` treats
     // re-laying the same dust as a no-op.
-    let all_cols: Vec<i32> = COL_A
-        .iter()
-        .chain(COL_B.iter())
-        .chain(EXTRA_COLS.iter())
-        .copied()
-        .collect();
     let mut per_slice: BTreeMap<(usize, i32), Vec<usize>> = BTreeMap::new();
     // A recycled channel must clear the previous route's landing tail.
     // Index the tail once, before assigning any outgoing corridors.
@@ -502,11 +534,7 @@ pub fn layout(
         let gi = produced[&r.sig].2;
         let nterms = planned[r.src].geom[&r.sig].terms.len();
         // last actual column of the producing node == the east end of its lane
-        r.riser = if gi != 0 {
-            COL_B[0]
-        } else {
-            all_cols[nterms - 1]
-        };
+        r.riser = columns(gi, nterms)?[nterms - 1];
         per_slice.entry((r.src, r.slice)).or_default().push(ri);
     }
     for ((si, sl), mut order) in per_slice {
@@ -797,12 +825,6 @@ impl Pla {
     }
 
     fn build_nodes(&mut self) -> Result<(), HdlError> {
-        let all_cols: Vec<i32> = COL_A
-            .iter()
-            .chain(COL_B.iter())
-            .chain(EXTRA_COLS.iter())
-            .copied()
-            .collect();
         for si in 0..self.stages.len() {
             let geoms: Vec<(String, Geom)> = self.stages[si]
                 .geom
@@ -810,20 +832,7 @@ impl Pla {
                 .map(|(o, g)| (o.clone(), g.clone()))
                 .collect();
             for (out, g) in geoms {
-                // a gi=0 group may hold up to 3 terms by borrowing COL_B's
-                // column — the slice then has one wide node
-                let cols: Vec<i32> = if g.gi == 0 {
-                    all_cols.iter().take(g.terms.len()).copied().collect()
-                } else {
-                    COL_B.iter().take(g.terms.len()).copied().collect()
-                };
-                if cols.len() != g.terms.len() {
-                    return Err(HdlError::Layout(format!(
-                        "node {out} needs {} columns, layout has {}",
-                        g.terms.len(),
-                        cols.len()
-                    )));
-                }
+                let cols = columns(g.gi, g.terms.len())?;
                 let xs: Vec<i32> = cols.iter().map(|c| sx(g.slice) + c).collect();
                 let zb = self.stages[si].z;
                 for (x, term) in xs.iter().zip(&g.terms) {
@@ -850,7 +859,7 @@ impl Pla {
         for r in &routes {
             let src = &self.stages[r.src];
             let g = src.geom[&r.sig].clone();
-            let cx = sx(g.slice) + CH[r.ch];
+            let cx = self.stages[r.dst].drive[&r.sig];
             let rx = sx(g.slice) + r.riser;
             let lane_z = src.z + g.lane;
             let wz = src.z + r.t;

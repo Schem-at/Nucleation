@@ -148,3 +148,69 @@ fn uart_tx_serializes_a_frame_bit_by_bit_in_sim() {
         report.steps, report.measured_setup_gt, report.measured_edge_gt
     );
 }
+
+#[test]
+fn compact_full_adder_settles_after_every_single_input_change() {
+    let text = ".model adder
+.inputs a b cin
+.outputs sum cout
+.names cin b a sum
+001 1
+010 1
+100 1
+111 1
+.names cin b a cout
+011 1
+101 1
+110 1
+111 1
+.end";
+    let c = compile_blif(text, "adder").unwrap();
+    // The full-width rails and west-end returns used 1911 blocks, with
+    // a worst case of 44 game ticks for a single lever change.
+    assert!(c.stats.blocks <= 1700, "{:?}", c.stats);
+    let mut sim = nucleation_hdl::verify::simulate(&c.build, 400).unwrap();
+    let mut current = 0u8;
+    let mut drive = |next: u8| {
+        let changed = current ^ next;
+        assert_eq!(changed.count_ones(), 1);
+        let (x, y, z) = c.levers[changed.trailing_zeros() as usize].1;
+        sim.use_block(x, y, z);
+        assert!(sim.settle(42), "transition {current} -> {next}");
+        for (i, output) in ["sum", "cout"].iter().enumerate() {
+            let (x, y, z) = c.probes[*output];
+            assert_eq!(
+                sim.on(x, y, z),
+                next.count_ones() & (1 << i) != 0,
+                "transition {current} -> {next}, {output}"
+            );
+        }
+        current = next;
+    };
+    // Walk the cube in Gray-code order. At each vertex exercise all
+    // outgoing edges and their inverses before advancing.
+    let mut previous = 0;
+    for bits in [0, 1, 3, 2, 6, 7, 5, 4] {
+        if bits != previous {
+            drive(bits);
+        }
+        for mask in [1, 2, 4] {
+            drive(bits ^ mask);
+            drive(bits);
+        }
+        previous = bits;
+    }
+}
+
+#[test]
+fn shortened_bank_rail_drives_both_latches_from_one_signal() {
+    let text = ".model shared
+.inputs a clk
+.outputs q r
+.latch a q re clk 0
+.latch a r re clk 1
+.end";
+    let c = compile_blif(text, "shared").unwrap();
+    let report = verify_clocked(&c, &[0, 1, 1, 0, 1, 0], 40, 800).unwrap();
+    assert!(report.pass(), "{report:?}");
+}
