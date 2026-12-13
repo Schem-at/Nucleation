@@ -12,7 +12,32 @@ The [datapath example](crates/nucleation-hdl/examples/datapath/) is a separate C
 - [x] Verify arithmetic, register preservation and branches against an independent model at every physical clock boundary. Report the size and speed cost of structure against the same flat netlist.
 - [x] Inspect individual parts and the full loop in the real block viewer. Publish the measured results and remaining geometry work in the journal.
 
-### Measurements on the multiplication loop
+### Packing the data loop
+
+The original four-register layout at `62dd54e5` and the packed layout at `6c133a0e` use identical input BLIF and panel pins. Each pair below is **previous → packed**. Volume counts all positions in the bounding box, including air.
+
+| Width and program storage | Blocks | Bounding volume | Rust planning, ms | Game ticks per cycle |
+| --- | ---: | ---: | ---: | ---: |
+| 8, fixed | 44,559 → 27,757 | 1,229,360 → 528,656 | 23.24 → 24.29 | 192 → 192 |
+| 8, switches | 69,684 → 40,362 | 1,811,726 → 642,752 | 91.95 → 53.93 | 256 → 192 |
+| 16, fixed | 80,591 → 49,085 | 2,124,740 → 1,043,024 | 50.55 → 59.43 | 288 → 288 |
+| 16, switches | 110,138 → 65,248 | 2,814,014 → 1,471,664 | 118.66 → 97.44 | 352 → 288 |
+
+The compact 8-bit fixed CPU measures 94 × 74 × 76. At each bit the three bus wires are now at X = 28, 30 and 32. The gap at the middle of the channel fell from 23 air blocks to one. The wires and their supports each leave one clear position across the entire seven-position straight run. The two outer wires bend by one block outside the span to join the routing lattice. The router counts those extra steps when placing repeaters. A separate 12-lever circuit verified all 4,096 read and return combinations, including every dust and repeater position in both directions. The general planner packs groups of at most three bus words. Gaps between groups can be larger.
+
+Most of the block savings came from outside the crossing itself, which shed 1,152 of the 16,802 saved blocks. A new truth-table matcher maps a two-input selector to a single pair of complementary subtractors with isolated outputs. It works with all six input permutations. The CPU uses 80 selectors just in the 8-bit register bank and its two read ports. Rows accommodate the widest gate that can occupy them. The planner orders tracks by fanout and tries moving one routing track toward the control logic before it widens the gate grid. Increasing the first search budget avoided repeating some expensive routes with separate heading states.
+
+Rust times are medians of seven interleaved release-mode samples per image and planner after one warm-up, with LTO off. They cover `product --compile-only`, excluding simulation and file I/O. Both fixed programs took longer to plan. Both programmable machines took less time. Clock results use the same descending sweep as the earlier comparison. At both widths the fixed and programmable machines passed the same fastest tested period. The 8-bit machines failed at 160 game ticks and the 16-bit machines failed at 224. The reference model checks cycle boundaries. A safe period for all programs and Java behavior remain unverified.
+
+The first saved 8-bit fixed image diverged on cycle one. Six powered comparators lost their stored analog output on export. `verify::bake` now captures nonzero strengths in `Build::comparator_outputs` and `UniversalSchematic::from_hdl` emits them as block entity `OutputSignal` values. A regression checks partial strength immediately upon reload and clears stale output on a second bake. All 40 reimports passed after the fix across 10 images, two formats and two load modes at 600 game ticks per cycle. The borrow and carry program also passed in the block simulator at every width from 8 to 16.
+
+### What the archive suggests
+
+The one-block horizontal gap was the owner's suggestion. An independent geometry survey of the [Logical Redstone Archive](https://github.com/mattbatwings/Logical-Redstone-Archive/tree/5114070d9463382dfa42349f63704caf83e13595) examined 56 Java schematics from 53 posts across 12 wiring, memory and arithmetic channels. Entries marked broken were excluded. Only aggregate measurements were retained. All geometry and logic in the planner were designed independently.
+
+For straight horizontal dust lines of at least four positions, we counted the nearest parallel line overlapping at least four positions directly above or below. The vertical center spacing was two blocks for 2,363 of 2,403 eligible lines, including 238 of 259 outside the six memory files. Two was the majority in 23 of 24 eligible files. In a separate same-height horizontal comparison, two-block spacing was the majority in only 6 of 15 files. Outside the memory group, full glass supported 52.7% of dust with a step neighbor and 1.6% of dust without one. These are physical correlations. Adjacent blocks do not establish electrical connectivity.
+
+### First four-register measurements on the multiplication loop
 
 For each row the flat and structured planners received identical BLIF and pins. The structured planner added the three bus constraints. Each pair below is **flat → structured**. Volume counts all positions in the bounding box, including air.
 
@@ -25,11 +50,13 @@ For each row the flat and structured planners received identical BLIF and pins. 
 
 Rust time is the median of five release-mode `product --compile-only` runs after one warm-up per case, alternating planner order with LTO disabled. It covers BLIF parsing through routing. The final column measures the fastest sampled period that completed the 20-cycle product test including a hold after HALT. Starting at 600 game ticks, test 288, 256, 224, 192, 160 and 128 at 8 bits, or 544, 480, 416, 352, 288 and 224 at 16 bits. Stop at the first failure. These samples give no general minimum safe period.
 
-The 8-bit fixed build is 127 × 80 × 121. Eight yellow lanes carry A, eight orange lanes carry B and eight magenta lanes return the result. Each crosses a 30-block span. The geometry test checks both 8-bit layouts for aligned register columns, ALU separation and stray blocks in the channel interior. The router requires each consumer to pass through the reserved run before fanout. A separate regression reverses the panel order.
+The first 8-bit fixed build was 127 × 80 × 121. Eight yellow lanes carry A, eight orange lanes carry B and eight magenta lanes return the result. Each crosses a 30-block span. The geometry test checks both 8-bit layouts for aligned register columns, ALU separation and stray blocks in the channel interior. The router requires each consumer to pass through the reserved run before fanout. A separate regression reverses the panel order.
 
 In the Rust block simulator, product emitted 5, 10, 15, 20. The XOR loop emitted 5, 1, 2, 0, 1. The borrow and carry program emitted the maximum word followed by zero at every width from 8 to 16. At each cycle boundary the tests compare register inputs and outputs, bus drivers and endpoints, decoded controls and panel outputs with an independent integer model. The lab also reloaded ten saved builds across two formats and two load modes. All 40 runs passed at 600 game ticks per cycle, covering 460,800 ticks including HALT holds. Java behavior and between-sample glitches remain unchecked.
 
 ### Next layout work
+
+- [ ] Test original two-block vertical stacks with explicit support materials and separately powered neighbors. Measure both directions on glass and solid steps, including vertical fanout, in Rust and Java. The current CPU still aligns the bits to a nine-block vertical pin pitch.
 
 - [ ] Shorten and regularize the approaches from the read selectors and the writeback fanout. Measure off-channel wire length, turns and delay per bit. Preserve the open central span.
 - [ ] Tile the control decoder and clock distribution. They still use free placement and routing in their own area. Compare alternate bit slice geometry and pin access before shrinking pitch.
@@ -71,7 +98,7 @@ In the Rust block simulator, product emitted 5, 10, 15, 20. The XOR loop emitted
 
 ## Layout research for larger designs
 
-- [ ] Study LRA wiring and logic at the level of principles only. The owner explicitly excludes reusing LRA components. Keep all cells, block patterns, schematics and generators original. Record observations and the independently designed experiments separately.
+- [x] Study LRA wiring and logic at the level of principles only. The owner explicitly excludes reusing LRA components. Keep all cells, block patterns, schematics and generators original. Record observations and the independently designed experiments separately.
 - [ ] Explore regular bit slices with reusable input, output and carry pin arrangements. Compare pitches, mirroring, vertical offsets and safe neighboring orientations. Let the solver choose tile replication from connectivity and I/O constraints. Preserve arbitrary 3D placement for irregular logic.
 - [ ] Design memory experiments around a parameterized bit cell, row decoder, column reads, distributed clock or enable and amortized bus cost. Plot blocks and ticks per useful stored bit as dimensions grow.
 - [ ] Compare free placement and tiled geometry on identical logical designs. Record useful density including access corridors, route success, repeater count, pulse integrity, clock skew and verified end-to-end cycles. Test repeated tiles across chunk boundaries.
