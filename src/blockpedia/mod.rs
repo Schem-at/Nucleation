@@ -19,10 +19,27 @@ pub use mc_tick::blockpedia::physics;
 #[cfg(not(feature = "mc-tick"))]
 pub mod physics;
 
+mod materials;
+mod placement;
+pub use facts_json::materials_json;
+pub use materials::{materials, MaterialCount};
+pub use physics::{
+    get_item, item_max_stack_size, placement_rules, ItemCount, ItemFacts, PlacementRule,
+};
+pub use placement::{block_for_item, placement_items, PlacementItem};
+
 // Core data structures
 #[derive(Debug, Clone)]
 pub struct BlockFacts {
     pub id: &'static str,
+    /// Primary placement item. None for air and automatically generated parts.
+    pub item: Option<&'static str>,
+    /// Quantity rule for `item`. Use `placement_items` to apply all rules.
+    pub item_count: ItemCount,
+    /// Registered maximum stack size of the primary placement item.
+    pub stack_size: Option<u32>,
+    /// All ingredients, including the pot or candle for composite placements.
+    pub items: &'static [PlacementRule],
     pub properties: &'static [(&'static str, &'static [&'static str])],
     pub default_state: &'static [(&'static str, &'static str)],
     /// The Java default state cannot occlude faces, independent of shape.
