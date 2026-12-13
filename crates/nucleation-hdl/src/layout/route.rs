@@ -8,7 +8,7 @@ use crate::{
 };
 use std::{
     cmp::Reverse,
-    collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque},
     hash::{BuildHasherDefault, Hasher},
 };
 
@@ -59,6 +59,33 @@ pub(super) struct Space {
     escapes: FastMap<Point, Point>,
     port_mouths: FastMap<Point, Vec<u32>>,
     history: FastMap<Point, u16>,
+    /// Pre-reserved bus tracks survive rip-up of either end of the route.
+    trunks: BTreeMap<String, Trunk>,
+}
+
+#[derive(Clone, Copy)]
+struct Trunk {
+    start: Point,
+    finish: Point,
+}
+
+impl Trunk {
+    fn edges(self) -> impl Iterator<Item = (Point, Point)> {
+        let step = (
+            (self.finish.0 - self.start.0).signum(),
+            0,
+            (self.finish.2 - self.start.2).signum(),
+        );
+        let mut p = self.start;
+        std::iter::from_fn(move || {
+            if p == self.finish {
+                return None;
+            }
+            let edge = (p, offset(p, step));
+            p = edge.1;
+            Some(edge)
+        })
+    }
 }
 
 #[derive(Default)]
@@ -70,6 +97,23 @@ pub(super) struct Net {
 // Position, consecutive stairs, remaining dust strength and estimated depth.
 type Tap = (Point, u8, i8, u8);
 type PartialRoute = (Vec<Tap>, Point, Vec<(Point, Point)>);
+
+// Heuristic only. emit_net calculates the actual repeater sites and delays
+// after all branches have been joined.
+fn advance((p, stairs, rem, depth): Tap, q: Point) -> Tap {
+    let flat = p.1 == q.1;
+    let chain = if flat { 0 } else { stairs + 1 };
+    if rem >= 4 {
+        (q, chain, rem - 3, depth)
+    } else {
+        (
+            q,
+            chain,
+            if flat { 14 } else { 11 },
+            depth.saturating_add(1),
+        )
+    }
+}
 
 struct RoutedNet {
     source: Point,
@@ -119,19 +163,65 @@ impl Space {
         self.escapes.insert(p, exit);
     }
 
+    /// Require all paths of a net to traverse the same flat, straight run.
+    /// Call after registering ports and escapes. Reserve both ends, including
+    /// their inward directions so a staircase cannot short across a turn.
+    pub fn trunk(&mut self, label: &str, start: Point, finish: Point) -> Result<(), HdlError> {
+        if self.trunks.contains_key(label) {
+            return Err(HdlError::Layout(format!("duplicate trunk for {label}")));
+        }
+        if start.1 != finish.1
+            || (start.0 == finish.0) == (start.2 == finish.2)
+            || [start, finish]
+                .iter()
+                .any(|&(x, y, z)| x < 1 || [x, y, z].iter().any(|a| a.checked_mul(3).is_none()))
+        {
+            return Err(HdlError::Layout(format!(
+                "invalid straight trunk for {label}"
+            )));
+        }
+
+        // Validate the entire run before mutating Space. At this point each
+        // blocked direction has an occupied endpoint.
+        let trunk = Trunk { start, finish };
+        for (p, q) in trunk.edges() {
+            if self.occupied.contains_key(&p)
+                || self.occupied.contains_key(&q)
+                || self.midpoints.contains_key(&offset(p, q))
+            {
+                return Err(HdlError::Layout(format!(
+                    "blocked trunk for {label} on {p:?} to {q:?}"
+                )));
+            }
+        }
+        self.occupied.insert(start, FIXED);
+        for (p, q) in trunk.edges() {
+            let ok = self.commit_edge(FIXED, p, q, q);
+            debug_assert!(ok);
+        }
+        self.trunks.insert(label.to_owned(), trunk);
+        Ok(())
+    }
+
     /// Record soft port-clearance keepout voxels around tightly packed ports
     /// so early nets avoid choking off unrouted neighboring ports.
     fn register_port_keepouts(&mut self, jobs: &[(String, Net)]) {
         if !self.escapes.is_empty() {
             return;
         }
-        for (idx, (_, net)) in jobs.iter().enumerate() {
+        for (idx, (label, net)) in jobs.iter().enumerate() {
             let net_id = idx as u32;
             let terminals = net
                 .source
                 .map(|(p, _)| p)
                 .into_iter()
-                .chain(net.sinks.iter().copied());
+                .chain(net.sinks.iter().copied())
+                .chain(
+                    self.trunks
+                        .get(label)
+                        .into_iter()
+                        .flat_map(|t| [t.start, t.finish]),
+                );
             for p in terminals {
                 let mut open = [None; 4];
                 let mut count = 0usize;
@@ -268,6 +358,15 @@ impl Space {
             } else {
                 800
             }
+        } else if !self.trunks.is_empty() {
+            // The shortest path around a protected bus channel may first
+            // travel away from the sink. Allow the same search headroom
+            // as the wide-spaced plans with explicit escape runs.
+            if detailed {
+                40_000
+            } else {
+                4_500
+            }
         } else if self.escapes.is_empty() {
             if detailed {
                 3500
@@ -346,7 +445,9 @@ impl Space {
                     }
                     match self.midpoints.get(&offset(p, q)) {
                         None => {}
-                        Some(&owner) if allow_conflict && owner != net_id => conflict = true,
+                        Some(&owner) if allow_conflict && owner != FIXED && owner != net_id => {
+                            conflict = true
+                        }
                         _ => continue,
                     }
                     let turn = prev != p && (dx != p.0 - prev.0 || dz != p.2 - prev.2);
@@ -445,25 +546,30 @@ impl Space {
             tree = vec![(exit, 0, (init_rem - 3).max(0), 0u8)];
             all_edges.push((source, exit));
         }
+        let mut trunk = self.trunks.get(label).copied();
         let mut todo = net.sinks.clone();
-        while !todo.is_empty() {
-            let (i, _) = todo
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, g)| {
-                    let d_tree = tree
-                        .iter()
-                        .map(|&(p, n, _, depth)| {
-                            10 * distance(p, **g)
-                                + REP_BRANCH_BIAS * i32::from(depth)
-                                + STAIR_BRANCH_BIAS * i32::from(n)
-                        })
-                        .min()
-                        .unwrap();
-                    (d_tree, distance(source, **g))
-                })
-                .unwrap();
-            let sink = todo.swap_remove(i);
+        while trunk.is_some() || !todo.is_empty() {
+            let sink = if let Some(run) = trunk {
+                run.start
+            } else {
+                let (i, _) = todo
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, g)| {
+                        let d_tree = tree
+                            .iter()
+                            .map(|&(p, n, _, depth)| {
+                                10 * distance(p, **g)
+                                    + REP_BRANCH_BIAS * i32::from(depth)
+                                    + STAIR_BRANCH_BIAS * i32::from(n)
+                            })
+                            .min()
+                            .unwrap();
+                        (d_tree, distance(source, **g))
+                    })
+                    .unwrap();
+                todo.swap_remove(i)
+            };
             let goal = self.escapes.get(&sink).copied().unwrap_or(sink);
             let Some(path) = self.path(net_id, &tree, goal) else {
                 return Err((
@@ -471,8 +577,7 @@ impl Space {
                     Some((tree, goal, wire_edges)),
                 ));
             };
-            let &(_, mut stairs, mut rem, mut depth) =
-                tree.iter().find(|&&(p, _, _, _)| p == path[0]).unwrap();
+            let mut tap = *tree.iter().find(|&&(p, _, _, _)| p == path[0]).unwrap();
             for pair in path.windows(2) {
                 let (p, q) = (pair[0], pair[1]);
                 if !self.commit_edge(net_id, p, q, goal) {
@@ -482,28 +587,22 @@ impl Space {
                         None,
                     ));
                 }
-                if p.1 == q.1 {
-                    stairs = 0;
-                    if rem < 4 {
-                        rem = 14;
-                        depth = depth.saturating_add(1);
-                    } else {
-                        rem -= 3;
-                    }
-                } else {
-                    stairs += 1;
-                    if rem < 4 {
-                        rem = 11;
-                        depth = depth.saturating_add(1);
-                    } else {
-                        rem -= 3;
-                    }
-                }
-                tree.push((q, stairs, rem, depth));
+                tap = advance(tap, q);
+                tree.push(tap);
                 all_edges.push((p, q));
                 wire_edges.push((p, q));
             }
-            if goal != sink {
+            if let Some(run) = trunk.take() {
+                // Keep the approach and trunk in the emitted tree but remove
+                // every upstream tap from the frontier. Even a sink next to
+                // the source must be reached via the downstream end.
+                for (p, q) in run.edges() {
+                    tap = advance(tap, q);
+                    all_edges.push((p, q));
+                }
+                tree.clear();
+                tree.push(tap);
+            } else if goal != sink {
                 all_edges.push((goal, sink));
             }
         }
@@ -521,6 +620,14 @@ impl Space {
         build: &mut Build,
         jobs: &[(String, Net)],
     ) -> Result<HashMap<Point, u32>, HdlError> {
+        for label in self.trunks.keys() {
+            if !jobs
+                .iter()
+                .any(|(name, net)| name == label && !net.sinks.is_empty())
+            {
+                return Err(HdlError::Layout(format!("no consumers for trunk {label}")));
+            }
+        }
         self.register_port_keepouts(jobs);
         let max_reroutes: u32 = if self.escapes.is_empty() { 10 } else { 8 };
         let mut routed: Vec<Option<RoutedNet>> = (0..jobs.len()).map(|_| None).collect();
@@ -563,7 +670,7 @@ impl Space {
                             }
                         }
                         if let Some(&o) = self.midpoints.get(&offset(p, q)) {
-                            if o != net_id {
+                            if o != FIXED && o != net_id {
                                 blockers.insert(o as usize);
                                 hit = true;
                             }
@@ -671,5 +778,153 @@ fn dust(b: &mut Build, p: Point, net: &str, rep: Option<&str>) -> Result<(), Hdl
     } else {
         b.labels.insert(p, net.to_owned());
         put(b, p, DUST)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn net(source: Point, sinks: &[Point]) -> Net {
+        Net {
+            source: Some((source, 15)),
+            sinks: sinks.to_vec(),
+        }
+    }
+
+    #[test]
+    fn trunks_reserve_all_or_nothing_in_either_direction() {
+        let mut s = Space::default();
+        s.port((1, 0, 0), (-1, 0, 0));
+        s.escape((1, 0, 0), 1);
+        for end in [(2, 0, 0), (2, 1, 0), (2, 0, 1), (5, 0, 0)] {
+            assert!(s.trunk("a", (5, 0, 0), end).is_err());
+        }
+        assert!(s.midpoints.is_empty());
+        assert_eq!(s.occupied.len(), 2);
+        s.trunk("a", (5, 0, 0), (3, 0, 0)).unwrap();
+        assert!(s.trunk("a", (4, 1, 3), (4, 1, -3)).is_err());
+        assert!(s.trunk("b", (4, 0, 3), (4, 0, -3)).is_err());
+        s.trunk("b", (4, 1, 3), (4, 1, -3)).unwrap();
+        assert_eq!(s.midpoints.len(), 8);
+        assert_eq!(s.occupied.len(), 12);
+        assert!(s.route_all(&mut Build::default(), &[]).is_err());
+    }
+
+    #[test]
+    fn a_nearby_sink_still_uses_the_whole_bus() {
+        let mut s = Space::default();
+        let (source, near, far) = ((1, 0, 0), (1, 0, 2), (25, 0, 0));
+        s.port(source, (-1, 0, 0));
+        s.escape(source, 1);
+        s.port(near, (-1, 0, 0));
+        s.escape(near, 1);
+        s.port(far, (1, 0, 0));
+        s.escape(far, -1);
+        let (start, finish) = ((5, 0, 0), (22, 0, 0));
+        s.trunk("bus", start, finish).unwrap();
+        let jobs = [("bus".to_string(), net(source, &[near, far]))];
+        let mut b = Build::default();
+        let d = s.route_all(&mut b, &jobs).unwrap();
+        assert!(d[&finish] >= 4 && d[&near] > d[&finish] && d[&far] >= d[&finish]);
+        assert_eq!(
+            d[&finish],
+            (3..=66)
+                .filter(|&x| b.cells[&(x, 0, 0)].starts_with("minecraft:repeater"))
+                .count() as u32
+        );
+        assert!((15..=66)
+            .all(|x| b.cells[&(x, 0, 0)] == DUST || b.cells[&(x, 0, 0)] == repeater("west")));
+    }
+
+    // This port has exactly one legal approach, from (x, 0, 0). For x=4 the
+    // first route initially claims it, but congestion repair can release it.
+    // For x=10 this would require cutting a fixed trunk, so it must fail.
+    fn crossing(x: i32) -> (Space, Build, bool) {
+        let mut s = Space::default();
+        let (source, far) = ((1, 0, 0), (20, 0, 0));
+        s.port(source, (-1, 0, 0));
+        s.escape(source, 1);
+        s.port(far, (1, 0, 0));
+        let (other, goal) = ((x, 0, -4), (x, 0, 1));
+        s.port(other, (0, 0, -1));
+        for d in [(1, 0, 0), (-1, 0, 0), (0, 0, 1)] {
+            s.port(goal, d);
+        }
+        for y in [-1, 1] {
+            s.reserve((x, y, 0), (x, y, 0));
+        }
+        s.trunk("bus", (7, 0, 0), (17, 0, 0)).unwrap();
+        let mut b = Build::default();
+        let jobs = [
+            ("bus".to_owned(), net(source, &[far])),
+            ("cross".to_owned(), net(other, &[goal])),
+        ];
+        let ok = s.route_all(&mut b, &jobs).is_ok();
+        (s, b, ok)
+    }
+
+    #[test]
+    fn negotiated_routing_can_move_the_approach_but_never_the_trunk() {
+        let (s, b, ok) = crossing(4);
+        assert!(ok);
+        assert!(s.history.contains_key(&(4, 0, 0)));
+        assert_eq!(s.occupied[&(4, 0, 0)], 1);
+        assert_eq!(s.occupied[&(10, 0, 0)], FIXED);
+        assert_eq!(b.labels[&(12, 0, 0)], "cross");
+        let (_, b, ok) = crossing(10);
+        assert!(!ok && b.cells.is_empty());
+    }
+
+    #[cfg(feature = "mc-tick")]
+    #[test]
+    fn parallel_lanes_have_independent_power_and_branch_delays() {
+        let mut s = Space::default();
+        let mut b = Build::default();
+        let mut jobs = Vec::new();
+        for z in 0..2 {
+            let source = (1, 0, z);
+            let wire = format!("lane{z}");
+            let near = (1, 0, if z == 0 { -2 } else { 3 });
+            let far = (25, 0, z);
+            s.port(source, (-1, 0, 0));
+            s.port(near, (-1, 0, 0));
+            s.port(far, (1, 0, 0));
+            jobs.push((wire, net(source, &[near, far])));
+            put(
+                &mut b,
+                (0, 0, 3 * z),
+                "minecraft:lever[face=wall,facing=west,powered=false]",
+            )
+            .unwrap();
+            put(&mut b, (1, 0, 3 * z), "minecraft:cyan_concrete").unwrap();
+            put(&mut b, (2, -1, 3 * z), "minecraft:cyan_concrete").unwrap();
+            put(&mut b, (2, 0, 3 * z), &repeater("west")).unwrap();
+        }
+        for (z, (wire, _)) in jobs.iter().enumerate() {
+            s.trunk(wire, (5, 0, z as i32), (22, 0, z as i32)).unwrap();
+        }
+        let depths = s.route_all(&mut b, &jobs).unwrap();
+        let mut sim = crate::verify::simulate(&b, 1000).unwrap();
+        let mut state = [false; 2];
+        for changed in [0, 1, 0, 1] {
+            sim.use_block(0, 0, 3 * changed as i32);
+            for tick in 1..=2 + 2 * depths.values().max().unwrap() {
+                sim.run_gt(1);
+                for (z, (_, job)) in jobs.iter().enumerate() {
+                    for tap in job
+                        .sinks
+                        .iter()
+                        .copied()
+                        .chain([(5, 0, z as i32), (22, 0, z as i32)])
+                    {
+                        let (x, y, w) = scale(tap);
+                        let want = state[z] ^ (z == changed && tick >= 2 + 2 * depths[&tap]);
+                        assert_eq!(sim.on(x, y, w), want, "tap {tap:?}, tick {tick}");
+                    }
+                }
+            }
+            state[changed] = !state[changed];
+        }
     }
 }
