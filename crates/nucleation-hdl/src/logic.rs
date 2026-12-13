@@ -13,8 +13,8 @@ use crate::blif::Node;
 use crate::pla::Stage;
 use crate::HdlError;
 
-/// A lone gi=0 node owns COL_A+COL_B = 3 columns.
-pub const MAX_TERMS: usize = 3;
+/// A lone node can use all four product columns of the slice.
+pub const MAX_TERMS: usize = 4;
 
 /// Minimal-ish SOP cover of `minterms` over `k` variables.
 ///
@@ -440,14 +440,27 @@ impl Compiler {
             by_level.entry(self.level[v]).or_default().push(v);
         }
 
+        // When input locations are free, keep signals feeding later
+        // stages west of terminal outputs with the same earliest slice.
+        // Otherwise a wide output can separate related rails by one more
+        // slice at each level of a carry chain.
+        let mut used: HashSet<&str> = HashSet::new();
+        if local_inputs {
+            used.extend(
+                self.val_terms
+                    .values()
+                    .flatten()
+                    .flatten()
+                    .map(String::as_str),
+            );
+        }
         let mut stages = Vec::new();
         if !local_inputs {
             stages.push(self.input_stage());
         }
         let max_l = by_level.keys().max().copied().unwrap_or(0);
         for l in 1..=max_l {
-            // Pack in the original (earliest slice, widest first, name)
-            // order. Index the single-column partners separately so each
+            // Index the single-column partners separately so each
             // pairing no longer scans and compacts the remaining level.
             let mut todo = Vec::new();
             let mut singles = BTreeSet::new();
@@ -459,7 +472,7 @@ impl Compiler {
                     .map(|u| slice_of[u.as_str()])
                     .max()
                     .unwrap_or(0);
-                todo.push((earliest, Reverse(terms.len()), v));
+                todo.push((earliest, !used.contains(v), Reverse(terms.len()), v));
                 if terms.len() == 1 {
                     singles.insert((earliest, v));
                 }
@@ -467,7 +480,7 @@ impl Compiler {
             todo.sort_unstable();
             let mut nodes = Vec::new();
             let mut cur = 0;
-            for (earliest, Reverse(width), a) in todo {
+            for (earliest, _, Reverse(width), a) in todo {
                 if width == 1 && !singles.remove(&(earliest, a)) {
                     continue; // already placed as a partner
                 }

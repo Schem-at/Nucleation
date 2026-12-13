@@ -166,9 +166,10 @@ fn compact_full_adder_settles_after_every_single_input_change() {
 111 1
 .end";
     let c = compile_blif(text, "adder").unwrap();
-    // The full-width rails and west-end returns used 1911 blocks, with
-    // a worst case of 44 game ticks for a single lever change.
-    assert!(c.stats.blocks <= 1700, "{:?}", c.stats);
+    // Parity fits in four columns and majority in three. Neither
+    // requires a splitting node, an input stage or an inter-stage wire.
+    assert_eq!((c.stats.levels, c.stats.prims), (1, 2));
+    assert!(c.stats.blocks <= 600, "{:?}", c.stats);
     let mut sim = nucleation_hdl::verify::simulate(&c.build, 400).unwrap();
     let mut current = 0u8;
     let mut drive = |next: u8| {
@@ -176,7 +177,7 @@ fn compact_full_adder_settles_after_every_single_input_change() {
         assert_eq!(changed.count_ones(), 1);
         let (x, y, z) = c.levers[changed.trailing_zeros() as usize].1;
         sim.use_block(x, y, z);
-        assert!(sim.settle(42), "transition {current} -> {next}");
+        assert!(sim.settle(12), "transition {current} -> {next}");
         for (i, output) in ["sum", "cout"].iter().enumerate() {
             let (x, y, z) = c.probes[*output];
             assert_eq!(
@@ -267,5 +268,67 @@ fn a_signal_used_in_multiple_bands_still_reaches_its_last_consumer() {
     assert_eq!(c.stats.prims, 5);
     assert_eq!(c.comp.val_terms["late.b2"], [vec!["late"]]);
     let report = verify(&c, &(0..8).collect::<Vec<_>>(), 400).unwrap();
+    assert!(report.pass(), "{report:?}");
+}
+
+#[test]
+fn ripple_carries_stay_together_as_the_chain_grows() {
+    use std::fmt::Write;
+    let mut inputs = String::from("cin");
+    let mut outputs = String::new();
+    let mut body = String::new();
+    let mut carry = String::from("cin");
+    for i in 0..8 {
+        write!(inputs, " a{i} b{i}").unwrap();
+        write!(outputs, " s{i}").unwrap();
+        writeln!(
+            body,
+            ".names a{i} b{i} {carry} s{i}\n001 1\n010 1\n100 1\n111 1"
+        )
+        .unwrap();
+        writeln!(
+            body,
+            ".names a{i} b{i} {carry} c{i}\n011 1\n101 1\n110 1\n111 1"
+        )
+        .unwrap();
+        carry = format!("c{i}");
+    }
+    let text = format!(".model ripple\n.inputs {inputs}\n.outputs{outputs} {carry}\n{body}.end");
+    let c = compile_blif(&text, "ripple").unwrap();
+    // A sum plus both carry polarities per bit, except the final carry.
+    // A well-packed chain keeps reusing the same three slices.
+    assert_eq!(c.stats.prims, 3 * 8 - 1);
+    assert!(
+        c.stats.bounds.1 .0 < 3 * nucleation_hdl::pla::SLICE_W,
+        "{:?}",
+        c.stats
+    );
+    assert!(c.stats.blocks <= 8400, "{:?}", c.stats);
+
+    let mut cases = Vec::new();
+    for (a, b, cin) in [
+        (0, 0, 0),
+        (255, 0, 0),
+        (255, 0, 1),
+        (255, 255, 1),
+        (85, 170, 0),
+        (3, 37, 1),
+    ] {
+        let mut code = cin;
+        for i in 0..8 {
+            code |= ((a >> i) & 1) << (2 * i + 1);
+            code |= ((b >> i) & 1) << (2 * i + 2);
+        }
+        let bits: Vec<_> = (0..17).map(|i| ((code >> i) & 1) as u8).collect();
+        let sum: u64 = c
+            .eval_outputs(&bits)
+            .iter()
+            .enumerate()
+            .map(|(i, (_, v))| u64::from(*v) << i)
+            .sum();
+        assert_eq!(sum, a + b + cin);
+        cases.push(code);
+    }
+    let report = verify(&c, &cases, 1000).unwrap();
     assert!(report.pass(), "{report:?}");
 }

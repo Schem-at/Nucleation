@@ -23,21 +23,21 @@ use crate::HdlError;
 pub const SLICE_W: i32 = 17;
 /// West-end channels for lever and external inputs.
 pub const CH: [i32; 3] = [0, 2, 4];
-/// Inverter spur; stairs at 7,8,9; its output rail starts at 9.
-pub const INV_X: i32 = 6;
+/// Inverter spur. Its three descending steps end on the complement rail.
+pub const INV_X: i32 = 4;
 /// Where an inverter's output rail starts.
-pub const INV_RAIL_X: i32 = 9;
+pub const INV_RAIL_X: i32 = INV_X + 3;
 // A normal hop crosses west on the output layer, descends, then runs
 // east again on the next rail. Land closer to the taps to avoid paying
 // for that distance twice. Leave room before the first tap for a rail
 // repeater and keep the third, long-distance corridor isolated.
-const ROUTE_X: [i32; 3] = [INV_X, INV_X + 2, CH[2]];
+const ROUTE_X: [i32; 3] = [INV_X, INV_X + 2, CH[1]];
 /// Group A columns (OR-ed onto one lane).
-pub const COL_A: [i32; 2] = [11, 13];
+pub const COL_A: [i32; 2] = [9, 11];
 /// Group B column.
 pub const COL_B: [i32; 1] = [15];
-/// Further gi=0 columns (the ALU's 4-term mux nodes). Empty for the HDL path.
-pub const EXTRA_COLS: [i32; 0] = [];
+/// Extra product column between A and B.
+pub const EXTRA_COLS: [i32; 1] = [13];
 /// Easternmost possible tap in a logic slice.
 pub const RAIL_E: i32 = 15;
 /// Collector dust height.
@@ -100,7 +100,7 @@ pub fn palette(role: &str) -> &'static str {
 // A single wide node may borrow the second group's column. Use one mapping
 // when sizing the rail, locating its output riser and emitting the taps.
 fn columns(group: usize, terms: usize) -> Result<&'static [i32], HdlError> {
-    const ALL: [i32; 3] = [COL_A[0], COL_A[1], COL_B[0]];
+    const ALL: [i32; crate::logic::MAX_TERMS] = [COL_A[0], COL_A[1], EXTRA_COLS[0], COL_B[0]];
     let available: &[i32] = if group == 0 { &ALL } else { &COL_B };
     available
         .get(..terms)
