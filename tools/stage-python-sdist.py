@@ -86,8 +86,8 @@ for relative in sorted(set(re.findall(r'^path\s*=\s*"([^"]+)"', cargo_toml, re.M
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, destination)
 
-# The refresh binary runs this source file via the target server JDK.
-probe = Path("tools/mc-data/BlockPhysics.java")
-shutil.copy2(ROOT / probe, DEST / probe)
+# The refresh binary runs these source files via the target server JDK.
+for probe in (ROOT / "tools/mc-data").glob("*.java"):
+    shutil.copy2(probe, DEST / probe.relative_to(ROOT))
 
 print(DEST)

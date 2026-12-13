@@ -60,6 +60,7 @@ const VERSION_MANIFEST_URL: &str =
 
 const SNAPSHOT_PATH: &str = "data/blockpedia/prismarinejs_blocks.json.gz";
 const PHYSICS_PATH: &str = "data/blockpedia/block_physics.json.gz";
+const PLACEMENT_PATH: &str = "data/blockpedia/placement.json.gz";
 const SEMANTICS_PATH: &str = "data/blockpedia/block_semantics.json.gz";
 /// Plain-text marker of the Minecraft version the snapshots were generated
 /// from; the weekly `data-refresh` workflow compares it against the version
@@ -111,6 +112,7 @@ fn main() -> Result<()> {
     let report = vanilla_blocks_report(&server_jar, &version, work_dir)?;
     let gen_dir = work_dir.join(format!("gen-{version}"));
     let mut physics = measure_physics(&gen_dir, &report)?;
+    let placement = read_placement(&gen_dir, &report)?;
 
     // --- client models for geometry and base material links ---
     // (same cache path fetch-texture-colors uses)
@@ -199,19 +201,9 @@ fn main() -> Result<()> {
             .context("missing canOcclude")?;
         let diggable = hardness.as_f64().context("missing Java hardness")? >= 0.0
             && facts["base"]["air"] == false;
-        let components = gen_dir.join(format!(
-            "generated/reports/minecraft/components/item/{name}.json"
-        ));
-        let stack_size = if components.exists() {
-            Some(
-                serde_json::from_slice::<Value>(&fs::read(components)?)?["components"]
-                    ["minecraft:max_stack_size"]
-                    .as_u64()
-                    .context("missing item stack size")?,
-            )
-        } else {
-            None // no same-ID item, e.g. a wall variant
-        };
+        // Legacy field is the same-ID item's size. Placement can instead
+        // require a different item entirely (wheat seeds, wall signs, etc.).
+        let stack_size = placement["items"].get(id).map(|v| &v["stack_size"]);
         let mut block = match old_by_name.get(name) {
             Some(old) => (*old).clone(),
             None => {
@@ -244,7 +236,7 @@ fn main() -> Result<()> {
         obj.insert("emitLight".into(), emit_light.clone());
         obj.insert("diggable".into(), json!(diggable));
         if let Some(size) = stack_size {
-            obj.insert("stackSize".into(), json!(size));
+            obj.insert("stackSize".into(), size.clone());
         }
         obj.entry("stackSize").or_insert(json!(0));
         obj.insert("id".into(), json!(index));
@@ -280,6 +272,11 @@ fn main() -> Result<()> {
     generate_semantics(&report, &server_jar, &mut classifier, &physics)?;
     write_gz(Path::new(PHYSICS_PATH), &serde_json::to_string(&physics)?)?;
     println!("Wrote {PHYSICS_PATH}.");
+    write_gz(
+        Path::new(PLACEMENT_PATH),
+        &serde_json::to_string(&placement)?,
+    )?;
+    println!("Wrote {PLACEMENT_PATH}.");
 
     // --- version marker (drives the automated data-refresh workflow) ---
     fs::write(DATA_VERSION_PATH, format!("{version}\n"))
@@ -744,6 +741,50 @@ fn vanilla_blocks_report(
     }
 }
 
+/// Cross-check the bootstrapped registry against the independent data
+/// generator reports. A stale source probe must fail the refresh.
+fn read_placement(dir: &Path, blocks: &Map<String, Value>) -> Result<Value> {
+    let catalog: Value = serde_json::from_slice(&fs::read(dir.join("placement.json"))?)?;
+    let rules = catalog["blocks"]
+        .as_object()
+        .context("missing placement rules")?;
+    let items = catalog["items"].as_object().context("missing items")?;
+    let reports = dir.join("generated/reports");
+    let registry: Value = serde_json::from_slice(&fs::read(reports.join("registries.json"))?)?;
+    let ids = registry["minecraft:item"]["entries"]
+        .as_object()
+        .context("missing item registry")?;
+    if blocks.len() != rules.len()
+        || blocks.keys().any(|id| !rules.contains_key(id))
+        || ids.len() != items.len()
+        || ids.keys().any(|id| !items.contains_key(id))
+    {
+        bail!("item and placement tables do not cover the server registries");
+    }
+    for (id, item) in items {
+        let name = id.strip_prefix("minecraft:").context("non-vanilla item")?;
+        let components = reports.join(format!("minecraft/components/item/{name}.json"));
+        let report: Value = serde_json::from_slice(&fs::read(components)?)?;
+        let size = item["stack_size"]
+            .as_u64()
+            .context("missing registry stack size")?;
+        if !(1..=255).contains(&size) || report["components"]["minecraft:max_stack_size"] != size {
+            bail!("invalid or mismatched item stack size for {id}");
+        }
+        if let Some(block) = item["block_id"].as_str() {
+            if !blocks.contains_key(block) {
+                bail!("item {id} references unknown block {block}");
+            }
+        }
+    }
+    println!(
+        "Verified {} item stack sizes and {} block placement rules",
+        items.len(),
+        rules.len()
+    );
+    Ok(catalog)
+}
+
 /// Run the source probe against exactly the classes the bundled generator
 /// unpacked. Only aggregate registry facts go into the vendored snapshot.
 fn measure_physics(dir: &Path, report: &Map<String, Value>) -> Result<Map<String, Value>> {
@@ -767,7 +808,7 @@ fn measure_physics(dir: &Path, report: &Map<String, Value>) -> Result<Map<String
         .args(["-Djava.awt.headless=true", "--class-path"])
         .arg(std::env::join_paths(paths)?)
         .arg(source)
-        .arg("profiles.json")
+        .args(["profiles.json", "placement.json"])
         .current_dir(dir)
         .status()
         .context("Block physics requires a JDK with source-file support")?;

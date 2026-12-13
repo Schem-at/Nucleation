@@ -34,6 +34,8 @@ class BlockPhysics {
                     case "getBlockState" -> BlockPos.ZERO.equals(args[0]) ? current : air;
                     case "getFluidState" -> (BlockPos.ZERO.equals(args[0]) ? current : air).getFluidState();
                     case "getBlockEntity" -> null;
+                    case "registryAccess" -> net.minecraft.core.RegistryAccess.fromRegistryOfRegistries(
+                        BuiltInRegistries.REGISTRY);
                     case "getMinY" -> -64;
                     case "getHeight" -> 384;
                     case "getRawBrightness", "getMaxLocalRawBrightness", "getBrightness" -> 15;
@@ -137,6 +139,7 @@ class BlockPhysics {
         for (var block : BuiltInRegistries.BLOCK) {
             results.put(BuiltInRegistries.BLOCK.getKey(block).toString(), profile(block, level));
         }
+        BlockMaterials.write(level, state -> current = state, Path.of(args[1]));
         try (var out = Files.newBufferedWriter(Path.of(args[0]))) {
             new Gson().toJson(results, out);
         }
