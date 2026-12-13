@@ -2619,62 +2619,10 @@ fn normalize_command_state(token: &str) -> String {
     format!("{name}[{}]", joined.join(","))
 }
 
-/// An item's max stack size — `Item.getMaxStackSize`, the part comparators
-/// and hopper merges genuinely depend on. Shears in a barrel read fullness
-/// per *their* stack limit (1), not per 64; lithium's
-/// hopper_dc_interaction_change counts shears with a comparator and is off
-/// by a factor of 64 otherwise. Unlisted ids default to 64, which is right
-/// for ordinary blocks and materials.
+/// Registered default stack size for comparator fullness and hopper merges.
+/// Preserve the historical 64-item fallback for unregistered items.
 pub fn max_stack(id: &str) -> u8 {
-    let name = id.strip_prefix("minecraft:").unwrap_or(id);
-    // Unstackables: tools, weapons, armor, and the odd utility item.
-    const ONES: &[&str] = &[
-        "shears",
-        "flint_and_steel",
-        "fishing_rod",
-        "bow",
-        "crossbow",
-        "trident",
-        "shield",
-        "elytra",
-        "saddle",
-        "spyglass",
-        "brush",
-        "mace",
-        "totem_of_undying",
-        "water_bucket",
-        "lava_bucket",
-        "milk_bucket",
-        "powder_snow_bucket",
-    ];
-    const SIXTEENS: &[&str] = &[
-        "ender_pearl",
-        "snowball",
-        "egg",
-        "sign",
-        "bucket",
-        "honey_bottle",
-    ];
-    if ONES.contains(&name)
-        || name.ends_with("_sword")
-        || name.ends_with("_pickaxe")
-        || name.ends_with("_axe")
-        || name.ends_with("_shovel")
-        || name.ends_with("_hoe")
-        || name.ends_with("_helmet")
-        || name.ends_with("_chestplate")
-        || name.ends_with("_leggings")
-        || name.ends_with("_boots")
-        || name.ends_with("_horse_armor")
-        || name.ends_with("_music_disc")
-        || name.starts_with("music_disc")
-    {
-        1
-    } else if SIXTEENS.contains(&name) || name.ends_with("_banner_pattern") {
-        16
-    } else {
-        64
-    }
+    physics::item_max_stack_size(id).unwrap_or(64) as u8
 }
 
 /// `Direction.getClockWise`, horizontals only (vertical dirs pass through).

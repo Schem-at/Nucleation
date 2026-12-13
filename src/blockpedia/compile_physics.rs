@@ -44,6 +44,75 @@ fn state_id(table: &mut BTreeMap<String, u16>, state: &Value) -> u16 {
     *table.entry(row).or_insert(next)
 }
 
+// The engine needs stack limits but not the complete placement table.
+// Keep these arrays separate so binaries can omit unused data.
+fn compile_items(dir: &Path, blocks: &BTreeMap<String, Value>, code: &mut String) {
+    let placement = snapshot(dir, "placement.json.gz");
+    let items = placement["items"].as_object().unwrap();
+    let rules = placement["blocks"].as_object().unwrap();
+    assert_eq!(
+        blocks.len(),
+        rules.len(),
+        "refresh placement and block data together"
+    );
+    let mut ids: Vec<_> = items.keys().collect();
+    ids.sort_unstable();
+    code.push_str("static ITEMS: &[ItemFacts] = &[\n");
+    for id in ids {
+        assert!(
+            id.starts_with("minecraft:"),
+            "unexpected item namespace {id}"
+        );
+        let item = &items[id];
+        let stack_size = item["stack_size"].as_u64().unwrap();
+        let block_id = item["block_id"].as_str();
+        assert!((1..=255).contains(&stack_size));
+        assert!(block_id.is_none_or(|b| blocks.contains_key(b)));
+        writeln!(
+            code,
+            "ItemFacts {{ id: {id:?}, stack_size: {stack_size}, block_id: {block_id:?} }},"
+        )
+        .unwrap();
+    }
+    // Same order as BLOCKS, independent of the JSON map implementation.
+    code.push_str("];\nstatic PLACEMENTS: &[&[PlacementRule]] = &[\n");
+    for id in blocks.keys() {
+        code.push_str("&[");
+        for rule in rules[id].as_array().unwrap() {
+            let item = rule["item"].as_str().unwrap();
+            let stack_size = items[item]["stack_size"].as_u64().unwrap();
+            let spec = &rule["item_count"];
+            let amount = match spec["kind"].as_str().unwrap() {
+                "fixed" => format!("Fixed({})", spec["count"].as_u64().unwrap()),
+                "property" => {
+                    let property = spec["property"].as_str().unwrap();
+                    let fallback = spec["fallback"].as_str().unwrap();
+                    let values = spec["values"].as_object().unwrap();
+                    let default = values[fallback].as_u64().unwrap();
+                    let pairs: Vec<_> = values
+                        .iter()
+                        .map(|(k, v)| (k, v.as_u64().unwrap()))
+                        .collect();
+                    format!("ByProperty {{ property: {property:?}, default: {default}, values: &{pairs:?} }}")
+                }
+                "faces" => {
+                    let properties: Vec<_> = spec["properties"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.as_str().unwrap())
+                        .collect();
+                    format!("Faces(&{properties:?})")
+                }
+                _ => panic!("unknown placement rule for {id}"),
+            };
+            write!(code, "PlacementRule {{ item: {item:?}, stack_size: {stack_size}, item_count: ItemCount::{amount} }},").unwrap();
+        }
+        code.push_str("],\n");
+    }
+    code.push_str("];\n");
+}
+
 pub fn generate(dir: &Path) {
     let semantics = snapshot(dir, "block_semantics.json.gz");
     let profiles = snapshot(dir, "block_physics.json.gz");
@@ -124,6 +193,7 @@ pub fn generate(dir: &Path) {
         states.join(",\n")
     )
     .unwrap();
+    compile_items(dir, &profiles, &mut code);
     std::fs::write(
         Path::new(&std::env::var_os("OUT_DIR").unwrap()).join("physics.rs"),
         code,
