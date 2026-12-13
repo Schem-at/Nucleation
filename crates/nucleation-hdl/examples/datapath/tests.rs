@@ -73,6 +73,58 @@ fn every_instruction_and_pair_of_read_addresses() {
     }
 }
 
+/// Evaluate the generated switch netlist for all 131,072 arithmetic cases.
+/// Resolve names once so the exhaustive test only indexes small arrays.
+#[test]
+fn every_byte_addition_and_subtraction() {
+    let parsed = parse_blif(&isa::blif(8, None)).unwrap();
+    let (nodes, constants) = fold(&parsed).unwrap();
+    let mut slots = std::collections::HashMap::new();
+    let mut slot = |name: &str| {
+        let next = slots.len();
+        *slots.entry(name.to_owned()).or_insert(next)
+    };
+    let mut gates = Vec::new();
+    for (name, (inputs, table, _)) in nodes {
+        let pins: Vec<_> = inputs.iter().map(|s| slot(s)).collect();
+        gates.push((slot(&name), pins, table));
+    }
+    let switches: [usize; 8] = std::array::from_fn(|i| slot(&format!("sw{i}")));
+    let [a, b, wb] = ["r0", "r1", "wb"]
+        .map(|word| std::array::from_fn::<_, 8, _>(|i| slot(&format!("{word}[{i}]"))));
+    let mut data = vec![0u8; slots.len()];
+    for (net, value) in constants {
+        if let Some(&pin) = slots.get(&net) {
+            data[pin] = value;
+        }
+    }
+
+    for op in [Add, Sub] {
+        for pair in 0..=u16::MAX {
+            let [x, y] = pair.to_le_bytes();
+            for i in 0..8 {
+                data[switches[i]] = (op.word(0, 1) >> i) & 1;
+                data[a[i]] = (x >> i) & 1;
+                data[b[i]] = (y >> i) & 1;
+            }
+            for (out, inputs, table) in &gates {
+                let index = inputs
+                    .iter()
+                    .rev()
+                    .fold(0, |n, &pin| (n << 1) | usize::from(data[pin]));
+                data[*out] = u8::from(table[index]);
+            }
+            let result = wb.iter().rev().fold(0u8, |v, &pin| (v << 1) | data[pin]);
+            let expected = if op == Add {
+                x.wrapping_add(y)
+            } else {
+                x.wrapping_sub(y)
+            };
+            assert_eq!(result, expected, "{op:?} {x} {y}");
+        }
+    }
+}
+
 // Move an all-ones value through all three buses, then wrap back to zero.
 const WRAP: Rom = [
     Ldi.word(0, 1),
@@ -99,6 +151,10 @@ fn rom_encoding() {
 fn fixed_product_and_three_programs_on_one_switch_design() {
     let text = isa::blif(8, Some(&isa::PRODUCT));
     let (fixed, r) = compile(&text, 8, false, false).unwrap();
+    assert_eq!(
+        r.carry_stacks.iter().map(Vec::len).collect::<Vec<_>>(),
+        [3, 3]
+    );
     assert!(fixed.levers.is_empty());
     assert_eq!(
         verify::run(&fixed, &r.runs, 8, &isa::PRODUCT, 600, 20).unwrap(),
@@ -126,6 +182,10 @@ fn full_width_borrow_then_carry() {
     let text = isa::blif(16, None);
     let (c, r) = compile(&text, 16, true, false).unwrap();
     assert_eq!(r.runs.len(), 48);
+    assert_eq!(
+        r.carry_stacks.iter().map(Vec::len).collect::<Vec<_>>(),
+        [3, 3, 3, 3, 2]
+    );
     assert_eq!(
         verify::run(&c, &r.runs, 16, &WRAP, 600, 8).unwrap(),
         [65535, 0]
@@ -208,5 +268,24 @@ fn register_columns_and_an_exclusive_three_word_channel() {
                 );
             }
         }
+    }
+}
+
+#[cfg(feature = "mc-tick")]
+#[test]
+fn multiplication_meets_a_shorter_clock_budget_at_both_widths() {
+    for (width, switches, period) in [
+        (8, false, 140),
+        (8, true, 150),
+        (16, false, 160),
+        (16, true, 180),
+    ] {
+        let text = isa::blif(width, (!switches).then_some(&isa::PRODUCT));
+        let (c, r) = compile(&text, width, switches, false).unwrap();
+        assert_eq!(r.candidates[r.selected].row_pitch, 4);
+        assert_eq!(
+            verify::run(&c, &r.runs, width, &isa::PRODUCT, period, 20).unwrap(),
+            [5, 10, 15, 20]
+        );
     }
 }

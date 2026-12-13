@@ -113,9 +113,6 @@ impl Netlist {
         for r in 0..4 {
             self.lut(&format!("we{r}"), "write ir4 ir3", &format!("1{r:02b}"));
         }
-        for i in 0..3 {
-            self.lut(&format!("invert{i}"), &format!("sub ldi ir{i}"), "1-- -11");
-        }
     }
 
     fn bank(&mut self, width: usize) {
@@ -150,43 +147,67 @@ impl Netlist {
     }
 
     fn alu(&mut self, width: usize) {
-        for i in 0..width {
-            let inv = if i < 3 {
-                format!("invert{i}")
+        // ADD carries and SUB borrows share the recurrence G | (P & C).
+        // For a borrow replace A with !A only in G and P. The result bit
+        // is always A XOR B XOR incoming. Neither operation needs a seed
+        // of one, so the first outgoing bit is just gen[0].
+        let incoming = |i: usize| {
+            if i == 1 {
+                "gen[0]".to_owned()
             } else {
-                "sub".into()
-            };
-            let cin = if i == 0 {
-                "sub".into()
-            } else {
-                format!("carry[{}]", i - 1)
-            };
-            // MOV and LDI suppress A. LDI injects the literal, SUB uses
-            // one's complement B and seeds carry-in to implement A - B.
-            self.lut(&format!("lhs[{i}]"), &format!("read_a[{i}] copy"), "10");
-            self.lut(&format!("masked_b[{i}]"), &format!("read_b[{i}] ldi"), "10");
+                format!("carry[{}]", i - 2)
+            }
+        };
+        for i in 0..width - 1 {
+            self.lut(&format!("sense[{i}]"), &format!("read_a[{i}] sub"), "01 10");
             self.lut(
-                &format!("rhs[{i}]"),
-                &format!("masked_b[{i}] {inv}"),
-                "01 10",
+                &format!("gen[{i}]"),
+                &format!("sense[{i}] read_b[{i}] arith"),
+                "111",
             );
+            if i > 0 {
+                // The repeated chain begins at operand bit 1.
+                let j = i - 1;
+                self.lut(
+                    &format!("prop[{j}]"),
+                    &format!("sense[{i}] read_b[{i}]"),
+                    "01 10",
+                );
+                let prev = incoming(i);
+                self.lut(
+                    &format!("carry[{j}]"),
+                    &format!("gen[{i}] prop[{j}] {prev}"),
+                    "1-- -11",
+                );
+            }
+        }
+        // Non-arithmetic instructions suppress generate across the word.
+        // Bit zero has no incoming carry, so its final gate can insert
+        // the low literal bit without a separate selector.
+        for i in 0..width {
+            self.lut(&format!("lhs[{i}]"), &format!("read_a[{i}] copy"), "10");
+            if i == 1 || i == 2 {
+                self.lut(
+                    &format!("rhs[{i}]"),
+                    &format!("ldi read_b[{i}] ir{i}"),
+                    "01- 1-1",
+                );
+            } else {
+                self.lut(&format!("rhs[{i}]"), &format!("read_b[{i}] ldi"), "10");
+            }
             self.lut(
                 &format!("partial[{i}]"),
                 &format!("lhs[{i}] rhs[{i}]"),
                 "01 10",
             );
-            self.lut(&format!("wb[{i}]"), &format!("partial[{i}] {cin}"), "01 10");
-            // Non-arithmetic instructions never generate a carry.
-            if i + 1 < width {
+            if i == 0 {
+                self.lut("wb[0]", "partial[0] ldi ir0", "1-- -11");
+            } else {
+                let prev = incoming(i);
                 self.lut(
-                    &format!("gen[{i}]"),
-                    &format!("lhs[{i}] rhs[{i}] arith"),
-                    "111",
-                );
-                self.lut(
-                    &format!("carry[{i}]"),
-                    &format!("gen[{i}] partial[{i}] {cin}"),
-                    "1-- -11",
+                    &format!("wb[{i}]"),
+                    &format!("partial[{i}] {prev}"),
+                    "01 10",
                 );
             }
         }

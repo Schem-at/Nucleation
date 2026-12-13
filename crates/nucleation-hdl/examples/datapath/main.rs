@@ -111,8 +111,8 @@ fn main() -> Result<(), String> {
     }
     let now = Instant::now();
     let (c, r) = compile(&text, width, switches, flat)?;
-    let period =
-        period.unwrap_or_else(|| u64::from(c.clock.as_ref().unwrap().est_min_period_gt).max(600));
+    let estimate = u64::from(c.clock.as_ref().unwrap().est_min_period_gt);
+    let period = period.unwrap_or(if flat { estimate.max(600) } else { estimate });
     println!(
         "{}-bit {:?}, {:?}, {} bus runs, compiled in {:?}, period {period} gt",
         width,
