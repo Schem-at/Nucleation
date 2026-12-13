@@ -201,7 +201,20 @@ fn complements_can_cross_rows_and_feed_the_extra_output() {
 #[test]
 fn structural_prefix_carry_fits_its_space_and_tick_budget() {
     let c = compile_blif_with_layout(KS, "panel", &adder()).unwrap();
-    assert!(c.stats.blocks <= 9500, "{:?}", c.stats);
+    assert!(c.stats.blocks <= 5200, "{:?}", c.stats);
+    let ((x, y, z), (u, v, w)) = c.stats.bounds;
+    assert!(
+        (u - x + 1) * (v - y + 1) * (w - z + 1) <= 140_000,
+        "{:?}",
+        c.stats.bounds
+    );
+    let report = nucleation_hdl::verify::verify(
+        &c,
+        &[0, 0xAAAA, 0x15555, 0xFFFF, 0x1FFFF, 0x100FF, 0],
+        1000,
+    )
+    .unwrap();
+    assert!(report.pass(), "{report:?}");
     let mut sim = nucleation_hdl::verify::simulate(&c.build, 1000).unwrap();
     let toggle = |sim: &mut nucleation_hdl::verify::Sim, index: usize| {
         let (_, (x, y, z)) = c.levers[index];
@@ -216,7 +229,7 @@ fn structural_prefix_carry_fits_its_space_and_tick_budget() {
         toggle(&mut sim, 16);
         assert!(sim.settle(1000));
         let elapsed = sim.sim.tick_count() - before;
-        assert!(elapsed <= 100, "{expected} took {elapsed} game ticks");
+        assert!(elapsed <= 52, "{expected} took {elapsed} game ticks");
         let lamps = (0..9)
             .map(|i| i32::from(sim.block(0, i * 9, 18).contains("lit=true")) << i)
             .sum::<i32>();

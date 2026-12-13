@@ -4,7 +4,7 @@ use std::cmp::Reverse;
 
 type Point = (i32, i32, i32);
 type V = [i64; 3];
-const FRONT: i64 = 5;
+const FRONT: i64 = 2;
 
 #[derive(Clone, Copy)]
 struct Cell {
@@ -225,7 +225,7 @@ mod tests {
     fn legal(positions: &[Point], sizes: &[Point]) {
         assert_eq!(positions.len(), sizes.len());
         for (i, &(x, y, z)) in positions.iter().enumerate() {
-            assert!(x >= 5);
+            assert!(i64::from(x) >= FRONT);
             let (w, h, d) = sizes[i];
             for j in 0..i {
                 let (u, v, r) = positions[j];
@@ -268,7 +268,7 @@ mod tests {
         let sizes = [(7, 5, 3); 3];
         let edges = [(0, 4), (1, 5), (3, 2)];
         let got = place(&pins, &sizes, &edges);
-        assert_eq!(got, [(5, 2, -51), (5, 30, -22), (5, -19, 23)]);
+        assert_eq!(got, [(2, 2, -51), (2, 30, -22), (2, -19, 23)]);
         let shifted = pins.map(|(x, y, z)| (x, y - 9, z + 23));
         assert_eq!(
             place(&shifted, &sizes, &edges),
@@ -297,7 +297,7 @@ mod tests {
             .collect();
         let pos = place(&pins, &sizes, &edges);
         legal(&pos, &sizes);
-        assert!(pos.iter().any(|x| x.0 > 5));
+        assert!(pos.iter().any(|x| i64::from(x.0) > FRONT));
         for (&(x, y, z), &(w, h, d)) in pos.iter().zip(&sizes) {
             assert!(x > 6 || x + w <= 6 || y > 0 || y + h <= 0 || z > 0 || z + d <= 0);
         }
@@ -310,7 +310,9 @@ mod tests {
         let sizes = [(4, 4, 4); 64];
         let pos = place(&[], &sizes, &[]);
         legal(&pos, &sizes);
-        assert!(pos.iter().any(|&(x, y, z)| x > 5 && y != -2 && z != -2));
+        assert!(pos
+            .iter()
+            .any(|&(x, y, z)| i64::from(x) > FRONT && y != -2 && z != -2));
         let (min_y, max_y) = pos
             .iter()
             .map(|p| p.1)

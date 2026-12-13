@@ -20,8 +20,11 @@ pub(super) struct Cell {
     ins: Vec<String>,
     b: Build,
     // Lattice coordinates relative to the gate's input face.
-    output: Point,
-    extent: Point,
+    pub(super) pitch: i32,
+    strength: u8,
+    pub(super) output: Point,
+    // Inclusive span between the outermost ports in lattice steps.
+    pub(super) span: Point,
 }
 enum Driver {
     Net(String),
@@ -52,9 +55,65 @@ fn row(b: &mut Build, x: i32, z: i32, state: &str) -> Result<(), HdlError> {
 // A single maxterm needs the same literals without that last inversion.
 fn clause(vid: String, ins: Vec<String>, index: usize, invert: bool) -> Result<Cell, HdlError> {
     let mut b = Build::default();
-    let last = 6 * (ins.len() as i32 - 1);
+    // An isolated OR only needs the common dust strip behind the
+    // diodes. The far input reaches the first output dust at power 11.
+    if ins.len() == 2 && !invert && index == 0 {
+        for z in [0, 3] {
+            row(&mut b, -2, z, &repeater("west"))?;
+        }
+        for z in 0..=3 {
+            row(&mut b, -1, z, DUST)?;
+        }
+        return Ok(Cell {
+            vid,
+            ins,
+            b,
+            pitch: 1,
+            strength: 11,
+            output: (0, 0, 0),
+            span: (1, 0, 1),
+        });
+    }
+    // Turn the inversion torches inward. A straight dust lead can
+    // drive their supports directly. Positive literals on the shared
+    // bus still need a diode to prevent backfeeding their inputs.
+    if ins.len() == 2 && invert {
+        for (mask, z, tap, facing) in [(1, 0, 1, "south"), (2, 3, 2, "north")] {
+            if index & mask != 0 {
+                row(&mut b, -2, z, DUST)?;
+                put(&mut b, (-1, 1, z), "minecraft:red_concrete")?;
+                put(
+                    &mut b,
+                    (-1, 1, tap),
+                    &format!("minecraft:redstone_wall_torch[facing={facing},lit=true]"),
+                )?;
+            } else {
+                row(&mut b, -2, z, &repeater("west"))?;
+                row(&mut b, -1, z, DUST)?;
+                row(&mut b, 0, z, DUST)?;
+            }
+            row(&mut b, 0, tap, DUST)?;
+        }
+        row(&mut b, 1, 1, DUST)?;
+        put(&mut b, (2, 1, 1), "minecraft:red_concrete")?;
+        put(
+            &mut b,
+            (2, 1, 0),
+            "minecraft:redstone_wall_torch[facing=north,lit=true]",
+        )?;
+        return Ok(Cell {
+            vid,
+            ins,
+            b,
+            pitch: 1,
+            strength: 15,
+            output: (1, 0, 0),
+            span: (2, 0, 1),
+        });
+    }
+    let last = 3 * (ins.len() as i32 - 1);
     for i in 0..ins.len() {
-        let z = i as i32 * 6;
+        let z = i as i32 * 3;
         row(&mut b, -2, z, &repeater("west"))?;
         if index & (1 << i) != 0 {
             put(&mut b, (-1, 1, z), "minecraft:red_concrete")?;
@@ -64,25 +123,30 @@ fn clause(vid: String, ins: Vec<String>, index: usize, invert: bool) -> Result<C
             row(&mut b, 0, z, DUST)?;
         }
     }
-    for z in 0..=last {
+    // End the bus at the first input. The last two pieces of dust
+    // run straight into the support of the output torch.
+    for z in i32::from(invert)..=last {
         row(&mut b, 1, z, DUST)?;
     }
-    let mid = last / 2;
     if invert {
-        row(&mut b, 2, mid, DUST)?;
-        put(&mut b, (3, 1, mid), "minecraft:red_concrete")?;
-        put(&mut b, (4, 1, mid), WALL)?;
-        row(&mut b, 5, mid, &repeater("west"))?;
+        put(&mut b, (1, 1, 0), "minecraft:red_concrete")?;
+        if index & 1 != 0 {
+            // A torch strongly powers the block immediately above it.
+            put(&mut b, (0, 2, 0), "minecraft:gray_concrete")?;
+            put(&mut b, (1, 2, 0), DUST)?;
+        }
+        put(&mut b, (2, 1, 0), WALL)?;
     } else {
-        row(&mut b, 2, mid, &repeater("west"))?;
+        row(&mut b, 2, 0, &repeater("west"))?;
     }
-    let end = if invert { 2 } else { 1 };
     Ok(Cell {
         vid,
         ins,
         b,
-        output: (end, 0, mid / 3),
-        extent: (end - 1, 0, last / 3),
+        pitch: 1,
+        strength: 15,
+        output: (1, 0, 0),
+        span: (2, i32::from(invert && index & 1 != 0), last / 3),
     })
 }
 
@@ -91,14 +155,14 @@ fn clause(vid: String, ins: Vec<String>, index: usize, invert: bool) -> Result<C
 // the opposite side. Equal inputs give zero on both sides.
 fn parity(vid: String, ins: Vec<String>, invert: bool) -> Result<Cell, HdlError> {
     let mut b = Build::default();
-    for z in 0..=6 {
+    for z in 0..=3 {
         row(&mut b, -1, z, DUST)?;
     }
-    for z in [0, 6] {
+    for z in [0, 3] {
         row(&mut b, -2, z, &repeater("west"))?;
         row(&mut b, 0, z, DUST)?;
     }
-    for z in [1, 5] {
+    for z in [1, 2] {
         row(
             &mut b,
             0,
@@ -107,23 +171,31 @@ fn parity(vid: String, ins: Vec<String>, invert: bool) -> Result<Cell, HdlError>
         )?;
         row(&mut b, 1, z, &repeater("west"))?;
     }
-    for z in 1..=5 {
+    for z in 0..=2 {
         row(&mut b, 2, z, DUST)?;
     }
-    row(&mut b, 3, 3, DUST)?;
-    if invert {
-        put(&mut b, (4, 1, 3), "minecraft:red_concrete")?;
-        put(&mut b, (5, 1, 3), WALL)?;
-    } else {
-        row(&mut b, 4, 3, DUST)?;
-        row(&mut b, 5, 3, &repeater("west"))?;
+    if !invert {
+        return Ok(Cell {
+            vid,
+            ins,
+            b,
+            pitch: 1,
+            strength: 12,
+            output: (1, 0, 0),
+            span: (2, 0, 1),
+        });
     }
+    row(&mut b, 3, 0, DUST)?;
+    put(&mut b, (4, 1, 0), "minecraft:red_concrete")?;
+    put(&mut b, (5, 1, 0), WALL)?;
     Ok(Cell {
         vid,
         ins,
         b,
-        output: (2, 0, 1),
-        extent: (1, 0, 2),
+        pitch: 1,
+        strength: 15,
+        output: (2, 0, 0),
+        span: (3, 0, 1),
     })
 }
 
@@ -210,8 +282,10 @@ fn cell(vid: String, ins: Vec<String>, tt: &[bool]) -> Result<Cell, HdlError> {
         vid,
         ins,
         b: p.b,
+        pitch: 2,
+        strength: 15,
         output: (x_end / 3, 2, out_z / 3),
-        extent: (x_end / 3 - 1, 2, out_z / 3),
+        span: (x_end / 3 + 1, 2, out_z / 3),
     })
 }
 
@@ -278,34 +352,44 @@ impl Graph {
         let mut last = None;
         // Try tight packing first. At wider separations reserve an
         // additional escape segment at every terminal before routing.
-        for pad in [0, 1, 2, 3, 4, 6] {
-            match self.try_build(comp, pins, pad) {
+        for (pad, clearance) in [(0, 0), (0, 1), (1, 1), (2, 2), (3, 2), (4, 2), (6, 2)] {
+            match self.try_build(comp, pins, pad, clearance) {
                 Ok(build) => return Ok(build),
                 Err(e) => last = Some(e),
             }
         }
         Err(last.unwrap())
     }
-    fn try_build(&self, comp: &Compiler, pins: &[Point], pad: i32) -> Result<Placement, HdlError> {
+    fn try_build(
+        &self,
+        comp: &Compiler,
+        pins: &[Point],
+        pad: i32,
+        clearance: i32,
+    ) -> Result<Placement, HdlError> {
         let sizes = self
             .cells
             .iter()
             .map(|c| {
                 (
-                    c.output.0 + 3 + pad,
-                    c.extent.1 + 2 + pad,
-                    c.extent.2 + 2 + pad,
+                    c.span.0 + 1 + pad,
+                    c.span.1 + 2 + pad,
+                    c.span.2.max(c.span.0.min(2)) + 1 + pad,
                 )
             })
             .collect::<Vec<_>>();
-        let pos = placement::place(pins, &sizes, &self.edges);
+        let mut pos = placement::place(pins, &sizes, &self.edges);
+        for p in &mut pos {
+            p.0 += clearance;
+        }
+        let frames = super::orient::orient(&self.cells, &pos, pins, &self.edges, pad < 2);
         let mut placement = Placement::default();
         let b = &mut placement.build;
         let mut space = Space::default();
         let mut nets = BTreeMap::<String, Net>::new();
         for (i, &p) in pins.iter().enumerate() {
             let (_, y, z) = scale(p);
-            space.port(p, -1);
+            space.port(p, (-1, 0, 0));
             if i < comp.pis.len() {
                 let n = &comp.pis[i];
                 let vid = comp.vid(n, 1);
@@ -319,7 +403,7 @@ impl Graph {
                 put(b, (1, y, z), color)?;
                 put(b, (2, y - 1, z), color)?;
                 put(b, (2, y, z), &repeater("west"))?;
-                nets.entry(vid.clone()).or_default().source = Some(p);
+                nets.entry(vid.clone()).or_default().source = Some((p, 15));
                 placement.probes.insert(vid, scale(p));
                 placement.probes.insert(rail.clone(), scale(p));
                 placement.levers.push((rail, (0, y, z)));
@@ -346,33 +430,38 @@ impl Graph {
                 }
             }
         }
-        for (c, lo) in self.cells.iter().zip(pos) {
-            let base = offset(lo, (1, 0, 0));
+        for ((c, lo), f) in self.cells.iter().zip(pos).zip(frames) {
+            let base = f.origin;
             let anchor = offset(scale(base), (0, -1, 0));
-            let out = offset(base, c.output);
+            let out = f.at(c.output);
             // Seal both gate faces. Otherwise a stair can connect to an
             // internal wire even when both of its endpoints are outside.
-            space.reserve(lo, offset(base, offset(c.extent, (1, 0, 0))));
+            let span = f.along(c.span);
+            space.reserve(lo, offset(lo, (span.0.abs(), span.1, span.2.abs())));
             for (i, n) in c.ins.iter().enumerate() {
-                let p = offset(base, (-1, 0, 2 * i as i32));
+                let p = f.at(c.input(i));
                 nets.entry(n.clone()).or_default().sinks.push(p);
-                space.port(p, 1);
+                space.port(p, f.forward);
                 if pad >= 2 {
                     space.escape(p, -1);
                 }
             }
-            space.port(out, -1);
+            space.port(out, f.along((-1, 0, 0)));
+            // A side exit here would run parallel to the internal bus.
+            if c.span.2 > 0 && c.output.2 == 0 {
+                space.port(out, f.side);
+            }
             if pad >= 2 {
                 space.escape(out, 1);
             }
-            nets.entry(c.vid.clone()).or_default().source = Some(out);
+            nets.entry(c.vid.clone()).or_default().source = Some((out, c.strength));
             placement.probes.entry(c.vid.clone()).or_insert(scale(out));
             for (&p, state) in &c.b.cells {
-                put(b, offset(anchor, p), state)?;
+                put(b, offset(anchor, f.along(p)), &f.state(state))?;
             }
             for (&p, wire) in &c.b.labels {
                 b.labels
-                    .insert(offset(anchor, p), format!("{}:{wire}", c.vid));
+                    .insert(offset(anchor, f.along(p)), format!("{}:{wire}", c.vid));
             }
         }
         let mut jobs: Vec<_> = nets.into_iter().collect();

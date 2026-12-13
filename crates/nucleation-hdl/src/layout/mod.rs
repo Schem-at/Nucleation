@@ -1,4 +1,5 @@
 //! Place the reachable BLIF graph behind fixed pins, then route it in 3D.
+mod orient;
 mod place;
 mod placement;
 mod route;

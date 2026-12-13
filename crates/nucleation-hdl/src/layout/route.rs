@@ -20,7 +20,7 @@ pub(super) struct Space {
 }
 #[derive(Default)]
 pub(super) struct Net {
-    pub source: Option<Point>,
+    pub source: Option<(Point, u8)>,
     pub sinks: Vec<Point>,
 }
 const FLAT: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
@@ -37,9 +37,9 @@ impl Space {
             }
         }
     }
-    pub fn port(&mut self, p: Point, inside: i32) {
+    pub fn port(&mut self, p: Point, inside: Point) {
         self.occupied.insert(p);
-        self.dirs.insert((p, inside, 0));
+        self.dirs.insert((p, inside.0, inside.2));
     }
 
     pub fn escape(&mut self, p: Point, dx: i32) {
@@ -65,7 +65,17 @@ impl Space {
             paths.push((p, index));
             queue.push(Reverse((distance(p, goal) * 13, 0, p, n, 0, 0, index)));
         }
-        let mut budget = 30_000;
+        // Abandon boxed-in terminals early on dense attempts. The
+        // relaxed layout with reserved exits gets the full search.
+        let mut budget = if self.escapes.is_empty() {
+            if detailed {
+                4000
+            } else {
+                1500
+            }
+        } else {
+            30_000
+        };
         while let Some(Reverse((_, cost, p, stairs, hx, hz, index))) = queue.pop() {
             let key = if detailed {
                 (p, stairs, hx, hz)
@@ -140,10 +150,13 @@ impl Space {
     }
 
     pub fn route(&mut self, build: &mut Build, label: &str, net: &Net) -> Result<(), HdlError> {
-        let source = net
+        let (source, strength) = net
             .source
             .ok_or_else(|| HdlError::Layout(format!("missing source for {label}")))?;
-        let mut tree = vec![(source, 0u8)];
+        // A gate can drive the first dust below full strength. Model the
+        // missing stair allowance until the first flat refresh. One final
+        // step must remain for a direct lead into a torch support.
+        let mut tree = vec![(source, 4 - (strength - 2) / 3)];
         let mut edges = Vec::new();
         if let Some(&exit) = self.escapes.get(&source) {
             tree = vec![(exit, 0)];
@@ -183,7 +196,7 @@ impl Space {
         }
         // A flat edge can refresh at its second block. Four full stairs
         // plus one dust before the next repeater still fit in strength 15.
-        let mut need = HashMap::new();
+        let mut need = net.sinks.iter().map(|&p| (p, 1)).collect::<HashMap<_, _>>();
         for &(p, q) in edges.iter().rev() {
             let n = if p.1 == q.1 {
                 1
@@ -193,7 +206,7 @@ impl Space {
             let a = need.entry(p).or_insert(0);
             *a = n.max(*a);
         }
-        let mut available = HashMap::from([(source, 14)]);
+        let mut available = HashMap::from([(source, strength as i32 - 1)]);
         dust(build, scale(source), label, None)?;
         for (p, q) in edges {
             let mut remaining = available[&p];

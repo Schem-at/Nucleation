@@ -95,7 +95,10 @@ reported bounds when rebasing a schematic.
 
 The planner removes dead logic and aliases, folds constants, then places
 the live gates in 3D. Graph neighbors attract each other and padded gate
-boxes exclude overlaps. The router grows a tree per net. It searches flat
+boxes exclude overlaps. The planner rotates and reflects compact gates to
+shorten runs between connected terminals. The router grows a tree per net.
+It accounts for the remaining drive strength of each gate, including the
+last dust step into a torch support. It searches flat
 and stair moves on a three-block lattice, protects the access faces of the
 gates, and budgets repeater positions across all branches. A difficult net
 can trigger another placement with more clearance. Search is bounded, so
