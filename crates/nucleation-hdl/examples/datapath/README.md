@@ -26,9 +26,12 @@ target/release/examples/datapath --rom 0168315ad858d8e0 --width 16
 Each run includes one clock pulse with `HALT` asserted to check that the
 state holds. The default is `product` at 8 bits. Use `--period TICKS` to
 change the clock period in game ticks and `--limit CYCLES` to change the
-256-cycle limit. By default the period is the larger of 600 and the
-planner's estimate. The clock stays high for half the period, rounded
-down, then low for the remainder.
+256-cycle limit. The structured build uses the planner's estimated
+period by default. The `--flat` comparison keeps a floor of 600 game
+ticks. The clock stays high for half the period, rounded down, then low
+for the remainder. For a conservative comparison across layouts use
+`--period 600`. See the [clock measurements](../../../../cpu_todo.md#clock-period)
+for program-specific sweeps and the limits of these estimates.
 
 The normal build uses fixed ROM logic. `--switches` gives the same
 hardware for any program, with a bank of 64 levers and a multiplexer tree
@@ -114,6 +117,22 @@ for the tradeoffs.
 The planner puts the highest fanout bus near the center and sizes the gate
 rows around the register bank. It recognizes two-input selectors from their
 truth tables and implements each with a pair of comparator subtractors.
+
+Each register bit uses two repeater-lock D latches on opposite clock
+phases. The master follows D while the clock is low. On the rising edge
+the master locks before the slave transfers its value to Q. A disabled
+write selects the old Q at D.
+
+ADD and SUB use the same generate and propagate logic. For subtraction
+the carry network inverts A to generate a borrow, while the data XOR
+still uses the original A. The least significant bit generates the
+first carry or borrow. Each later stage computes `G | (P & incoming)`.
+The planner recognizes this truth table and can share two rising dust
+lines across up to three consecutive stages. Each comparator reads both
+lines in parallel. Inspect `report.carry_stacks` for the chains selected
+on a given layout. In the netlist, `carry[0]` is the output of operand
+bit 1, since `gen[0]` already covers bit 0.
+
 When exporting a settled design, use `hdl::verify::bake` before
 `UniversalSchematic::from_hdl` to preserve comparator signal strengths.
 

@@ -12,6 +12,73 @@ The [datapath example](crates/nucleation-hdl/examples/datapath/) is a separate C
 - [x] Verify arithmetic, register preservation and branches against an independent model at every physical clock boundary. Report the size and speed cost of structure against the same flat netlist.
 - [x] Inspect individual parts and the full loop in the real block viewer. Publish the measured results and remaining geometry work in the journal.
 
+### Clock period
+
+- [x] Characterize the register, selector and carry paths independently. Compare the routed CPU with the previous four-block layout at `ff4ea9c8`.
+- [x] Infer short parallel carry chains from truth tables. Keep the CPU example free of block coordinates. Use the same network for add and subtract.
+- [x] Test every byte pair for ADD and SUB, the physical tower across all input masks, both vertical orders, complete programs, and reloads.
+- [ ] Shorten the decode and read paths, especially the programmable ROM. Compare carry grouping, register placement and bus length at the same clock budget. Recover the extra switch-build volume.
+- [ ] Measure setup and hold around local clock taps, stress adjacent transactions and check representative physical circuits in Java.
+
+#### What the adders and registers teach us
+
+The [carry-cancel explanation](https://forum.openredstone.org/post-33045.html) suggests a useful formulation. Scan down from a bit toward the least significant end. The first equal operand pair decides its incoming carry. A pair of ones sets it, zeros clear it and unequal bits pass the decision through. If every pair is unequal, use the incoming seed. Two strength signals can encode which decision is closer. This lets comparators evaluate multiple carries concurrently.
+
+We surveyed seven binary carry-cancel adders and four registers from the [Logical Redstone Archive](https://github.com/mattbatwings/Logical-Redstone-Archive/tree/5114070d9463382dfa42349f63704caf83e13595). Among adder comparators with a vertically aligned neighbor of the same type and facing, 413 of 414 had a nearest neighbor two layers away. The repeaters gave 144 of 144. In the registers, 295 of 300 repeaters were on minimum delay and 48 had a diode facing a locking side. These are geometry counts. They cannot establish what each device stores or how the archive circuits are clocked. The planner uses original geometry and imports no archive components.
+
+The structured planner uses two repeater-lock D latches per bit. With CLK low, the master tracks D and the slave holds Q. On the rising edge the master locks before the slave opens. Disabled writes feed Q back through a selector. Moving the slave lock next to its inverse-clock torch and letting the slave power a solid output block removed a buffer. Q now changes six game ticks after the balanced local tap, down from eight. The two-comparator selector also drives solid blocks directly. Its data and select delays fell from six and ten game ticks to four and six. The separate PLA layout retains its original register.
+
+#### Carry and borrow construction
+
+For operand bit i let `X = A XOR SUB`, `G = arith AND X AND B`, `P = X XOR B`. Start with `C[0] = 0` and use `C[i+1] = G OR (P AND C[i])`. An arithmetic result bit is `A XOR B XOR C[i]`. With SUB set, A=0 and B=1 generate a borrow, A=1 and B=0 kill it and equal inputs propagate it. Only the carry logic complements A. For other operations G stays low, so all carries stay low. Bit zero needs only G. The high bit needs no outgoing carry. At eight bits this leaves six repeated stages, at sixteen it leaves fourteen.
+
+The planner recognizes the three-input truth table in any permutation. On ascending four-block rows in one word, adjacent stages can share two one-way glass staircases. A required bus crossing, gap, reversal or change of word stops sharing. Every tap has its own comparator and full-strength output. Timing follows every relevant G, P and seed path into a tap. The planner reports each group in `PlanReport::carry_stacks`.
+
+For local levels j = 0, 1, 2 the two rising lines and subtract comparator obey
+
+```text
+set[j]    = max(0, set[j-1] - 4, 14 * G[j])
+cancel[j] = max(0, cancel[j-1] - 4, 13 * (1 - P[j]))
+rear[j]   = max(set[j], seed * [11, 9, 5][j])
+out[j]    = rear[j] > cancel[j]
+```
+
+Both lines start at zero. A new generate wins even when P is low. A local cancel beats an older generate. Otherwise the strongest older decision wins. The seed enters the first glass step from the side. It survives all three levels and loses a tie with an earlier cancel. An output repeater restores a true result to 15. Every three stages the planner starts fresh from a routed Boolean output. The 8-bit ALU uses groups of 3 and 3. The 16-bit ALU uses 3, 3, 3, 3 and 2.
+
+A physical test checked rear, side and restored outputs at all three taps after six game ticks for all 128 input masks, complementary transitions, two drive strengths and eight orientations. Separate tests covered all 256 three-input truth tables and both panel orders. The generated switch BLIF also matched wrapping integer addition and subtraction on all 131,072 byte cases.
+
+#### Period sweeps
+
+Every value below is in game ticks per CPU cycle. Each row uses the same program and period range for both versions. We scanned every integer from two through the right endpoint, 2,194 combinations per version. The old and new columns give the start of the final uninterrupted passing interval in that scan. The default column is the new structured planner estimate. It includes margin and can be overridden with `--period`.
+
+| Bits | ROM | Program | Old | New | Reduction | Tested through | Default |
+| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 8 | fixed | product | 168 | 130 | 22.6% | 173 | 172 |
+| 8 | fixed | prefix | 174 | 144 | 17.2% | 179 | 174 |
+| 8 | switches | product | 174 | 136 | 21.8% | 179 | 192 |
+| 8 | switches | prefix | 178 | 144 | 19.1% | 183 | 192 |
+| 8 | switches | wrap | 186 | 150 | 19.4% | 191 | 192 |
+| 16 | fixed | product | 248 | 142 | 42.7% | 253 | 208 |
+| 16 | fixed | prefix | 236 | 170 | 28.0% | 241 | 208 |
+| 16 | switches | product | 256 | 166 | 35.2% | 261 | 210 |
+| 16 | switches | prefix | 256 | 162 | 36.7% | 261 | 210 |
+| 16 | switches | wrap | 278 | 166 | 40.3% | 283 | 210 |
+
+Each Rust simulation restored a settled checkpoint, ran the program with the high phase rounded down to half the period and checked an extra cycle after HALT. We repeated both sides of each observed change from a fresh placement. The new 8-bit switch prefix passed at 136–137, failed at 138–143 and passed at 144–183. The previous 16-bit product had earlier passing windows at 232–235 and 240–243 for fixed ROM and 248–251 for switches. Short isolated passes can conceal timing problems.
+
+The checks sample register D and Q, control, buses and lamps at external clock boundaries. A D mismatch can precede arrival of the local sampling edge. A successful run can miss an internal glitch. These are program-specific Rust results. Safe timing on arbitrary programs and Java behavior remain open.
+
+On the fixed 16-bit product, the latest writeback transition moved from tick 230 to 130 and the last D transition from 248 to 142. On the new switch wraparound test at that width the clock reaches the local taps at tick 20, Q changes by 26, the read buses by 90 and 106, writeback by 154 and D by 166. These are maxima across edges. Both the logic and physical routing changed between versions.
+
+| Product build | New X × Y × Z | Volume before → after | Non-air before → after |
+| --- | --- | ---: | ---: |
+| 8 fixed | 106 × 44 × 76 | 389,312 → 354,464 | 32,287 → 32,393 |
+| 8 switches | 109 × 52 × 106 | 488,014 → 600,808 | 46,128 → 48,692 |
+| 16 fixed | 106 × 70 × 88 | 666,400 → 652,960 | 60,823 → 57,869 |
+| 16 switches | 118 × 80 × 97 | 885,856 → 915,680 | 78,444 → 76,544 |
+
+At each width from 8 through 16 we ran both loops with fixed and programmable ROM and the wraparound program with switches. All 45 passed at the default periods and again at 600. Of the 27 distinct layouts, only the fixed 12-bit product used six-block spacing. The rest used four. Ten saved images at widths 8 and 16 passed 40 reload runs across both formats and both loading modes at 600 ticks per cycle, covering 460,800 game ticks after startup.
+
 ### Vertical density
 
 - [x] Try shorter panel spacing in the general lane planner. Keep the original logical inputs, fanout order, horizontal bus gaps and interface words. Test both vertical orders, independent ramps, the tight three-bus channel and a gate that requires the original clearance.
