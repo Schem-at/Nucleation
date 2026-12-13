@@ -1,3 +1,12 @@
+# Nucleation v0.17.0
+
+- **Block properties come from vanilla data.** Wire connections, conduction, support, gravity, piston behavior, air and palette families are read from block states measured in Java, replacing name-based guesses. The old wire blocker treated 416 default states as conductors that Java does not. The lookup matches Java on all 35,723 states, and `full_cube` and transparency now come from vanilla geometry, so pistons and sticky pistons report full opaque cubes. Stairs whose names contain `air` are no longer treated as air. See [the block database](docs/features/block-database.md#state-properties).
+- **Materials for a build.** `blockpedia::materials(&schematic)` lists the items a player needs to place a schematic, using vanilla loot tables and the item registry: redstone wire needs redstone, a door counts once, a double slab needs two slabs, and piston heads need nothing. Item stack limits are included. See [placement materials](docs/features/block-database.md#placement-materials).
+- **Configurable and faster SDF voxelization.** `SdfLimits` sets the sampling volume cap. Evaluation is batched and parallel, streams by chunk and fills interiors in bulk; interval bounds have reference equivalence tests.
+- **Streaming Sponge files and chunk storage.** Large `.schem` files read and write in 16³ chunks, uniform chunks collapse and mixed chunks pack into 4- or 8-bit indices. A surface-only streaming mesher skips uniform chunks and keeps exact ambient occlusion.
+- **Fixes.** Minimum-Z tight bounds in palette counts, chained model texture references in the greedy mesher, buried neighbors when culling transparent faces, and particle and entity textures in the shared atlas.
+- **Packaging.** The CLI is v0.3.1. Rust simulation users should select the Git tag `v0.17.0` with `mc-tick`; the crates.io package omits workspace-only engines.
+
 # Nucleation v0.16.0
 
 - **Measure doors from saves and exports.** Litematica, Sponge v2 and v3, and binary Java structures preserve vehicle passengers and available source coordinates, game version, experiments and fixed daylight. [Check the origin](docs/features/measurement-formats.md) before accepting a record. An ordinary paste offset cannot always recover the world location.
