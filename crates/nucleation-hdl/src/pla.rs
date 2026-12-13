@@ -346,6 +346,29 @@ fn assign_slots(
         return Ok(slot);
     }
 
+    if !st.inverters.is_empty() {
+        // Finish all arriving routes before the inverter stairs start.
+        // A PI and its complement occupy consecutive rows. Disjoint
+        // pairs can share the same two rows across the width of the stage.
+        let mut incoming = spans.clone();
+        let mut pairs = BTreeMap::new();
+        for (_, src, dst) in &st.inverters {
+            let (x0, x1) = spans[src];
+            let (x2, x3) = spans[dst];
+            incoming.remove(src);
+            incoming.remove(dst);
+            pairs.insert(src.clone(), (x0.min(x2), x1.max(x3)));
+        }
+        let mut slots = interval_colour(&incoming);
+        let base = slots.values().max().map_or(0, |m| m + 1);
+        let rows = interval_colour(&pairs);
+        for (_, src, dst) in &st.inverters {
+            let slot = base + 2 * rows[src];
+            slots.insert(src.clone(), slot);
+            slots.insert(dst.clone(), slot + 1);
+        }
+        return Ok(slots);
+    }
     Ok(interval_colour(spans))
 }
 
@@ -363,10 +386,14 @@ pub fn plan(
         }
     }
 
-    // The HDL compiler reserves the inverter stairs only in stage zero.
-    // Custom stage lists can mix them with incoming wires. In that case
-    // retain the west channels throughout, so recycled channels line up.
-    let channels = if stages.iter().skip(1).any(|s| !s.inverters.is_empty()) {
+    // A custom local stage pins its inverter pairs before incoming
+    // wires. Reserve the west channels for that case. Ordinary logic
+    // bands place pairs after all landings, leaving the closer tracks free.
+    let channels = if stages
+        .iter()
+        .skip(1)
+        .any(|s| (s.local || s.stride.is_some()) && !s.inverters.is_empty())
+    {
         CH
     } else {
         ROUTE_X
@@ -493,6 +520,13 @@ pub fn layout(
                     },
                 );
             }
+        }
+        // An input with no logic tap in this slice (for example, an
+        // unused lever) can extend past the last gate. Keep the outgoing
+        // stair supports clear of the inverter dust at y=4 as well.
+        for (sl, src, _) in &p.st.inverters {
+            let end = lane_ends.entry((si, *sl)).or_insert(0);
+            *end = (*end).max(3 * p.slot[src] + 2);
         }
         p.geom = geom;
     }

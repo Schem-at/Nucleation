@@ -11,7 +11,7 @@
 //!   peephole double-inversion collapse, levelization with buffer insertion,
 //!   2-per-slice stage packing.
 //! - [`pla`]: the PLA geometry compiler — rails with station-pitch
-//!   repeaters, input-stage inverter torches, AND columns, inter-stage
+//!   repeaters, input inverter torches, AND columns, inter-stage
 //!   corridors — emitting cells + probe/lever metadata.
 //! - [`contract`]: compile-time typed-cell derivation — vector ports grouped
 //!   into word buses, levers/probes mapped to named ports, emitted as a
@@ -347,6 +347,10 @@ fn seq_checks(parsed: &blif::Blif) -> Result<Option<String>, HdlError> {
 /// off-set covers -> peephole -> levelise + buffers -> pack slices -> place
 /// rails/inverters/columns/routes/lids.
 ///
+/// Combinational inputs are placed at their first consumer, so lever
+/// coordinates can be distributed across the build. Use [`Compiled::levers`]
+/// for physical positions in the original BLIF input order.
+///
 /// Sequential designs (`.latch`, rising-edge, single clock) additionally get
 /// a DFF bank stage (the verified master-slave repeater-lock cell), a clock
 /// spine with its own lever, D routes raised to the top level, and Q wrap
@@ -444,6 +448,19 @@ pub fn compile_blif(text: &str, name: &str) -> Result<Compiled, HdlError> {
 
     let mut pla = pla::Pla::new(stages)?;
     pla.build()?;
+    if comp.has_local_inputs() {
+        // Inputs can appear in any band. Keep lever order and the original
+        // rail aliases stable for named ports, probes and simulation.
+        let positions: HashMap<_, _> = pla.levers.drain(..).collect();
+        for pi in &real_pis {
+            let p = comp.vid(pi, 1);
+            let rail = comp.rail_of(pi);
+            pla.probe.insert(rail.clone(), pla.probe[&p]);
+            pla.probe
+                .insert(format!("{rail}n"), pla.probe[&comp.vid(pi, 0)]);
+            pla.levers.push((rail, positions[&p]));
+        }
+    }
     let bounds = pla.b.bounds();
     let blocks = pla.b.cells.len();
     let latches: Vec<LatchSpec> = parsed

@@ -214,3 +214,58 @@ fn shortened_bank_rail_drives_both_latches_from_one_signal() {
     let report = verify_clocked(&c, &[0, 1, 1, 0, 1, 0], 40, 800).unwrap();
     assert!(report.pass(), "{report:?}");
 }
+
+#[test]
+fn late_inputs_keep_both_polarities_and_original_port_order() {
+    // The first named lever is used only in the second band. An unused
+    // input and a direct input-to-output alias must still be exposed.
+    let text = ".model late
+.inputs late a b spare
+.outputs y z direct
+.names a b t
+11 1
+.names t late y
+11 1
+.names t late z
+10 1
+.names late direct
+1 1
+.end";
+    let c = compile_blif(text, "late").unwrap();
+    assert_eq!(c.stats.prims, 3);
+    assert_eq!(c.comp.stages().len(), 2);
+    assert!(c.levers[0].1 .2 > c.levers[1].1 .2);
+    for (name, (signal, _)) in c.inputs.iter().zip(&c.levers) {
+        assert_eq!(signal, &c.comp.rail_of(name));
+        assert_eq!(c.probes[name], c.probes[signal]);
+        assert_eq!(
+            c.probes[&format!("{name}.n")],
+            c.probes[&format!("{signal}n")]
+        );
+    }
+    assert_eq!(c.levers.len(), 4);
+    let report = verify(&c, &(0..16).collect::<Vec<_>>(), 400).unwrap();
+    assert!(report.pass(), "{report:?}");
+}
+
+#[test]
+fn a_signal_used_in_multiple_bands_still_reaches_its_last_consumer() {
+    let text = ".model shared
+.inputs a b late
+.outputs y
+.names a b t
+11 1
+.names t late u
+01 1
+10 1
+.names u late y
+11 1
+.end";
+    let c = compile_blif(text, "shared").unwrap();
+    // Both polarities of t, u, y and exactly one buffer carrying
+    // late from the second band to the third.
+    assert_eq!(c.stats.prims, 5);
+    assert_eq!(c.comp.val_terms["late.b2"], [vec!["late"]]);
+    let report = verify(&c, &(0..8).collect::<Vec<_>>(), 400).unwrap();
+    assert!(report.pass(), "{report:?}");
+}

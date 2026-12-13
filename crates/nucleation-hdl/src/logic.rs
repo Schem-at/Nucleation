@@ -113,6 +113,9 @@ pub struct Compiler {
     pub level: HashMap<String, i32>,
     memo: HashMap<(String, u8), Value>,
     pi_slice: HashMap<String, i32>,
+    // Combinational PI rails enter at their first consumer. Both
+    // polarities share one physical lever and must enter together.
+    input_band: Vec<i32>,
     alias: HashMap<String, String>,
     /// PIs driven externally (a DFF's Q wrap corridor) instead of by a lever.
     external: HashSet<String>,
@@ -186,6 +189,7 @@ impl Compiler {
             level: HashMap::new(),
             memo: HashMap::new(),
             pi_slice: HashMap::new(),
+            input_band: Vec::new(),
             alias: HashMap::new(),
             external: HashSet::new(),
         };
@@ -321,8 +325,9 @@ impl Compiler {
         v
     }
 
-    /// Assign every prim `level = 1 + max(level of inputs)` and insert buffer
-    /// nodes so every net crosses exactly ONE stage boundary.
+    /// Assign each prim its logic depth. Combinational inputs enter in
+    /// their first consumer band. Buffer later uses so inter-stage wires
+    /// still cross just one boundary at a time.
     pub fn levelise(&mut self) {
         fn lv(
             v: &str,
@@ -345,12 +350,39 @@ impl Compiler {
         for v in &keys {
             lv(v, &self.val_terms, &mut self.level);
         }
+        // Combinational levers can drive their first consumer directly.
+        // A sequential bank wraps Q back to the front row, so retain its
+        // input stage and the original level alignment there.
+        if self.external.is_empty() && !keys.is_empty() {
+            let mut first = vec![i32::MAX; self.pis.len()];
+            for (v, terms) in &self.val_terms {
+                for u in terms.iter().flatten() {
+                    if let Some(&sl) = self.pi_slice.get(u) {
+                        let depth = &mut first[sl as usize];
+                        *depth = (*depth).min(self.level[v]);
+                    }
+                }
+            }
+            // Keep unused or pass-through inputs addressable too.
+            self.input_band = first
+                .into_iter()
+                .map(|l| if l == i32::MAX { 1 } else { l })
+                .collect();
+        }
+        // A direct input in band L acts like the output of L-1. Keep the
+        // logical level of each PI at zero for evaluation and contracts.
+        let source_level = |u: &str, level: &HashMap<String, i32>| {
+            self.pi_slice
+                .get(u)
+                .and_then(|&i| self.input_band.get(i as usize))
+                .map_or_else(|| level[u], |l| l - 1)
+        };
         // vid -> highest level a buffer is needed at
         let mut need: BTreeMap<String, i32> = BTreeMap::new();
         for (v, terms) in &self.val_terms {
             for t in terms {
                 for u in t {
-                    if self.level[u] < self.level[v] - 1 {
+                    if source_level(u, &self.level) < self.level[v] - 1 {
                         let e = need.entry(u.clone()).or_insert(0);
                         *e = (*e).max(self.level[v] - 1);
                     }
@@ -359,7 +391,7 @@ impl Compiler {
         }
         for (u, top) in need {
             let mut prev = u.clone();
-            for l in self.level[&u] + 1..=top {
+            for l in source_level(&u, &self.level) + 1..=top {
                 let b = format!("{u}.b{l}");
                 self.val_terms.insert(b.clone(), vec![vec![prev]]);
                 self.level.insert(b.clone(), l);
@@ -374,7 +406,7 @@ impl Compiler {
                 .map(|t| {
                     t.iter()
                         .map(|u| {
-                            if self.level[u] == lvv - 1 {
+                            if source_level(u, &self.level) == lvv - 1 {
                                 u.clone()
                             } else {
                                 format!("{u}.b{}", lvv - 1)
@@ -387,21 +419,31 @@ impl Compiler {
         }
     }
 
+    pub(crate) fn has_local_inputs(&self) -> bool {
+        !self.input_band.is_empty()
+    }
+
     /// Pack levelized prims into PLA stages: nodes go 2/slice (gi0 <= 2 terms
     /// + gi1 1 term) where possible; rails only conduct west->east, so a
     /// node's slice is forced >= the slice of every producer it taps.
     pub fn stages(&self) -> Vec<Stage> {
+        // Direct inputs have no fixed X coordinate until their consumers
+        // have been placed. They impose no lower bound on a node's slice.
+        let local_inputs = self.has_local_inputs();
         let mut slice_of: HashMap<&str, i32> = self
             .pi_slice
             .iter()
-            .map(|(s, &sl)| (s.as_str(), sl))
+            .map(|(s, &sl)| (s.as_str(), if local_inputs { 0 } else { sl }))
             .collect();
         let mut by_level: BTreeMap<i32, Vec<&str>> = BTreeMap::new();
         for v in self.val_terms.keys() {
             by_level.entry(self.level[v]).or_default().push(v);
         }
 
-        let mut stages = vec![self.input_stage()];
+        let mut stages = Vec::new();
+        if !local_inputs {
+            stages.push(self.input_stage());
+        }
         let max_l = by_level.keys().max().copied().unwrap_or(0);
         for l in 1..=max_l {
             // Pack in the original (earliest slice, widest first, name)
@@ -455,7 +497,35 @@ impl Compiler {
                 seq: Vec::new(),
             });
         }
+        if local_inputs {
+            self.place_inputs(&mut stages);
+        }
         stages
+    }
+
+    // The first tap is the furthest east we can place the driver on a
+    // west-to-east rail. Place both polarities at the earlier of their taps.
+    fn place_inputs(&self, stages: &mut [Stage]) {
+        let mut first = vec![i32::MAX; self.pis.len()];
+        for st in stages.iter() {
+            for (sl, group) in &st.nodes {
+                for (_, terms) in group {
+                    for sig in terms.iter().flatten() {
+                        if let Some(&idx) = self.pi_slice.get(sig) {
+                            let x = &mut first[idx as usize];
+                            *x = (*x).min(*sl);
+                        }
+                    }
+                }
+            }
+        }
+        for ((net, &band), x) in self.pis.iter().zip(&self.input_band).zip(first) {
+            let p = self.vid(net, 1);
+            let st = &mut stages[(band - 1) as usize];
+            let sl = if x == i32::MAX { 0 } else { x };
+            st.levers.push((sl, p.clone(), 0));
+            st.inverters.push((sl, p, self.vid(net, 0)));
+        }
     }
 
     /// The highest level any prim sits at (0 when only stage-0 rails exist).
