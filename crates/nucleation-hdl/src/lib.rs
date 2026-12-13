@@ -26,6 +26,8 @@
 pub use blockpedia_core as blockpedia;
 
 pub mod blif;
+#[cfg(feature = "mc-tick")]
+pub mod characterize;
 pub mod contract;
 mod layout;
 pub mod logic;
