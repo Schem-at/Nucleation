@@ -92,4 +92,6 @@ pub struct PlanReport {
     pub sites: Vec<super::CellSite>,
     /// Forced straight bus segments in the selected build.
     pub runs: Vec<super::BusRun>,
+    /// Restored output IDs in each shared carry-cancel tower, bottom first.
+    pub carry_stacks: Vec<Vec<String>>,
 }

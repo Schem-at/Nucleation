@@ -1,5 +1,6 @@
 //! Turn each live BLIF driver into an independently placeable gate.
 //! A wire alias changes the name of a connection, never its position.
+mod carry;
 use super::{
     factor::{factor, Op},
     lanes::Trial,
@@ -44,6 +45,7 @@ pub(super) struct Search {
 
 pub(super) struct Graph {
     pub grid: Grid,
+    pub carries: carry::Carries,
     pub(super) cells: Vec<Cell>,
     pub(super) ranges: BTreeMap<String, std::ops::Range<usize>>,
     pub prims: usize,
@@ -411,6 +413,7 @@ pub(super) fn netlist(
         }
     }
     let mut graph = Graph {
+        carries: carry::Carries::default(),
         grid,
         cells: vec![],
         ranges: BTreeMap::new(),
@@ -455,7 +458,33 @@ pub(super) fn netlist(
             .collect();
         // Internal operations stay local to this LUT. Keep the final
         // driver name so outputs and downstream probes retain their IDs.
-        let id = if let Some(order) = selector_ports(tt) {
+        let ports = carry::ports(tt).filter(|_| grid == Grid::Compact);
+        let id = if let Some([a, b, g]) = ports {
+            // Prefer the previous stage as C. For a seed, use the
+            // earlier of the two interchangeable inputs.
+            let parent = |i: usize| {
+                sources[i]
+                    .0
+                    .checked_sub(pins.len())
+                    .filter(|&v| graph.carries.contains(v))
+            };
+            let (cin, prop) = if parent(a).is_some()
+                || (parent(b).is_none() && drivers[&args[a]].2 < drivers[&args[b]].2)
+            {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            let prev = parent(cin);
+            let id = pins.len() + graph.cells.len();
+            let ins = [cin, g, prop].map(|i| {
+                graph.edges.push((sources[i].0, id));
+                sources[i].1.clone()
+            });
+            graph.carries.insert(graph.cells.len(), prev);
+            graph.cells.push(carry::cell(vid.clone(), ins.into()));
+            id
+        } else if let Some(order) = selector_ports(tt) {
             let id = pins.len() + graph.cells.len();
             let ins = order.map(|i| {
                 graph.edges.push((sources[i].0, id));
@@ -556,7 +585,7 @@ impl Graph {
         let compact;
         let portfolio: &[Trial] = match (lanes, self.grid) {
             (Some(map), Grid::Compact) => {
-                compact = map.compact();
+                compact = map.compact(self.carries.has_stacks());
                 &compact
             }
             (Some(_), _) => {
@@ -734,14 +763,22 @@ impl Graph {
             let span = f.along(c.span);
             let hi = offset(lo, (span.0.abs(), span.1, span.2.abs()));
             space.reserve(lo, hi);
+            self.carries.reserve(k, &frames, &mut space)?;
             let group = lanes.and_then(|map| map.groups[k]);
             placement.sites.push(super::CellSite {
                 signal: c.vid.clone(),
                 min: offset(self.grid.at(lo), (0, -1, 0)),
-                max: self.grid.at(hi),
+                // Include the rising wires assigned to the lower tap.
+                max: offset(
+                    self.grid.at(hi),
+                    (0, if self.carries.feeds_next(k) { 3 } else { 0 }, 0),
+                ),
                 group,
             });
             for (i, n) in c.ins.iter().enumerate() {
+                if i == 0 && self.carries.below(k).is_some() {
+                    continue;
+                }
                 let p = f.at(c.input(i));
                 if i == 0 && k < self.registers.len() {
                     let rail = comp.rail_of(&comp.pis[inputs + k]);
@@ -777,7 +814,7 @@ impl Graph {
             }
             space.port(out, f.along((-1, 0, 0)));
             // A side exit here would run parallel to the internal bus.
-            if c.span.2 > 0 && c.output.2 == 0 {
+            if (c.span.2 > 0 && c.output.2 == 0) || self.carries.contains(k) {
                 space.port(out, f.side);
             }
             if pad >= 2 {
@@ -857,17 +894,26 @@ impl Graph {
                 });
                 (arrival_gt, Some(index))
             };
-        for (cell, f) in self.cells.iter().zip(frames).skip(registers) {
+        for (k, cell) in self.cells.iter().enumerate().skip(registers) {
             let mut best = (0, None);
-            for (i, net) in cell.ins.iter().enumerate() {
-                let arc = connect(
-                    net,
-                    cell.vid.clone(),
-                    f.at(cell.input(i)),
-                    cell.gate_gt,
-                    &arrivals,
-                );
-                best = best.max(arc);
+            // Every tap sees the seed and all set/cancel inputs up to
+            // its own level. Intermediate comparators evaluate in parallel.
+            let mut src = k;
+            loop {
+                let c = &self.cells[src];
+                let below = self.carries.below(src);
+                for (i, net) in c.ins.iter().enumerate().skip(usize::from(below.is_some())) {
+                    let arc = connect(
+                        net,
+                        cell.vid.clone(),
+                        frames[src].at(c.input(i)),
+                        cell.gate_gt,
+                        &arrivals,
+                    );
+                    best = best.max(arc);
+                }
+                let Some(prev) = below else { break };
+                src = prev;
             }
             arrivals.insert(cell.vid.clone(), best);
         }

@@ -215,7 +215,7 @@ impl Map {
     /// along X, then split the clearance across X and Z. Try a wider
     /// gate array before increasing height. Off-center bundles expose
     /// different routes into the two regions without changing bus order.
-    pub fn compact(&self) -> [Trial; 5] {
+    pub fn compact(&self, stacks: bool) -> Vec<Trial> {
         let bundle = self.buses.len() as i32;
         let square = Trial {
             spacing: (1, 0, 1),
@@ -228,7 +228,36 @@ impl Map {
             extra_columns: 1,
             ..square
         };
-        [
+        let mut trials = Vec::new();
+        if stacks {
+            // The towers occupy the intermediate plane. First leave
+            // two extra tracks between gate columns, then add one for
+            // turns along Z and try both central and offset bundles.
+            let open = Trial {
+                spacing: (2, 0, 1),
+                clearance: 1,
+                control_gap: 0,
+                ..square
+            };
+            trials.extend([
+                Trial {
+                    spacing: (2, 0, 0),
+                    toward_panel: 1,
+                    ..open
+                },
+                open,
+                Trial {
+                    control_gap: 1,
+                    toward_panel: 1,
+                    ..open
+                },
+                Trial {
+                    toward_panel: 0,
+                    ..open
+                },
+            ]);
+        }
+        trials.extend([
             Trial {
                 spacing: (2, 0, 0),
                 toward_panel: 1,
@@ -247,7 +276,17 @@ impl Map {
                 ..wide
             },
             wide,
-        ]
+        ]);
+        trials
+    }
+    pub fn can_stack(&self, lower: usize, upper: usize) -> bool {
+        let Some((side, word, bit)) = self.groups[lower] else {
+            return false;
+        };
+        // Never let the dedicated line bypass an obligatory bus run.
+        self.rows[1] - self.rows[0] == 2
+            && self.groups[upper] == Some((side, word, bit + 1))
+            && self.buses.iter().all(|bus| !bus.contains(&lower))
     }
     pub fn place(
         &self,

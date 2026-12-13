@@ -143,7 +143,10 @@ pub fn plan_blif(
 /// The pin panel determines bit order, pitch and alignment. Each bus has a
 /// fixed direction inferred from its driver. Use [`LaneLayout::infer`] for
 /// indexed words or specify both regions for arbitrary net names.
-/// The returned report records the chosen cell sites and directed bus runs.
+/// Adjacent ascending stages of `G | (P & C)` can share a carry-cancel
+/// tower on the four-block grid. See [`PlanReport::carry_stacks`] for
+/// the selected tap groups. Timing arcs list the physical inputs to each
+/// tap, including inputs shared with lower taps.
 pub fn plan_lanes(
     text: &str,
     name: &str,
@@ -214,7 +217,7 @@ fn compile_panel(
             .iter()
             .map(|&(x, y, z)| (x, y * grid.row_steps(), z))
             .collect();
-        let graph = place::netlist(&comp, &nodes, &consts, &pins, &parsed.latches, grid)?;
+        let mut graph = place::netlist(&comp, &nodes, &consts, &pins, &parsed.latches, grid)?;
         let lane_map = match lanes
             .map(|spec| lanes::Map::new(spec, &graph, &pins, &inputs, &parsed))
             .transpose()
@@ -225,12 +228,15 @@ fn compile_panel(
                 continue;
             }
         };
+        if let Some(map) = &lane_map {
+            graph.carries.connect(map, &mut graph.cells)?;
+        }
         graph.build(&comp, &pins, options, lane_map.as_ref(), &mut search);
         if search.best.is_some() && options.objective == Objective::FirstFit {
             break;
         }
     }
-    let report = search.report;
+    let mut report = search.report;
     let (graph, placed) = match search.best {
         Some(result) => result,
         None if !report.candidates.is_empty() => {
@@ -241,6 +247,7 @@ fn compile_panel(
         }
         None => return Err(search.last_error.unwrap()),
     };
+    report.carry_stacks = graph.carries.runs(&graph.cells);
     let latches = parsed
         .latches
         .iter()

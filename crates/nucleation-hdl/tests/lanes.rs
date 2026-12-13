@@ -219,3 +219,55 @@ fn tall_repeated_gates_fall_back_without_moving_their_output_contact() {
         assert_eq!(c.probes[&run.signal].1, site.max.1);
     }
 }
+
+#[test]
+fn carry_taps_share_a_parallel_path_only_in_ascending_word_order() {
+    // Arbitrarily named signals. Pass a word through the channel and
+    // use it to set, clear or retain the preceding result.
+    for reverse in [false, true] {
+        let mut text = format!(
+            ".inputs initial {} {}\n.outputs {}\n",
+            word("x").join(" "),
+            word("keep").join(" "),
+            word("flag").join(" ")
+        );
+        let mut panel = PortLayout::from([("initial".into(), (0, 0))]);
+        let mut prev = "initial".to_string();
+        for i in 0..4 {
+            let row = if reverse { 3 - i } else { i };
+            for (col, name) in [(1, "x"), (2, "keep"), (3, "flag")] {
+                panel.insert(format!("{name}[{i}]"), (col, row));
+            }
+            text += &format!(".names x[{i}] set[{i}]\n0 1\n");
+            // Permute the truth table arguments at every step.
+            text += &match i % 3 {
+                0 => format!(".names keep[{i}] {prev} set[{i}] flag[{i}]\n--1 1\n11- 1\n"),
+                1 => format!(".names set[{i}] keep[{i}] {prev} flag[{i}]\n1-- 1\n-11 1\n"),
+                _ => format!(".names {prev} set[{i}] keep[{i}] flag[{i}]\n-1- 1\n1-1 1\n"),
+            };
+            prev = format!("flag[{i}]");
+        }
+        let lanes = LaneLayout::infer(word("flag"), vec![word("set")]);
+        let (c, r) = plan_lanes(&text, "flags", &panel, &lanes, &Default::default()).unwrap();
+        if reverse {
+            assert!(r.carry_stacks.is_empty());
+        } else {
+            let ids: Vec<_> = word("flag").iter().map(|n| c.comp.vid(n, 1)).collect();
+            assert_eq!(r.carry_stacks, [ids[..3].to_vec()]);
+            let taps: Vec<_> = r.arcs.iter().filter(|a| a.sink == ids[2]).collect();
+            assert_eq!(taps.len(), 7);
+            assert!(taps.iter().all(|a| a.gate_gt == 6));
+            assert!(taps.iter().any(|a| a.source == c.comp.vid("initial", 1)));
+            assert!(r
+                .arcs
+                .iter()
+                .any(|a| a.sink == ids[3] && a.source == ids[2]));
+        }
+        #[cfg(feature = "mc-tick")]
+        {
+            let changes: Vec<_> = (0..512).map(|n| n ^ (n >> 1)).collect();
+            let report = nucleation_hdl::verify::verify(&c, &changes, 500).unwrap();
+            assert!(report.pass(), "{report:?}");
+        }
+    }
+}
