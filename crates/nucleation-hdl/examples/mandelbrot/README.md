@@ -61,17 +61,17 @@ JMP and CALL go straight to the target. CALL writes PC + 1 to R15. JNZ and JNC p
 
 ### Data and control layout
 
-The [upper data loop](fixed/datapath.rs) keeps bit zero at the bottom on both operands and writeback. The two register outputs travel east. The ALU and the literal byte enter opposite sides of the westbound return line. The load line joins at the register end. A single nonzero detector now covers all three sources.
+The [upper data loop](fixed/datapath.rs) keeps bit zero at the bottom on both operands and writeback. The ALU sits three columns east of the register file. Both operands turn toward their inputs in the middle column. Scalar controls travel under the file, so the decoder and RAM taps can stay in their own columns. The ALU and the literal byte enter opposite sides of the westbound return line. The load line joins at the register end. A single nonzero detector now covers all three sources.
 
-The register file uses `Memory::register_file().word_width(8).depth(16).compact()`. Two mirrored read selectors and a common write rail give each word three blocks along X. A branches to the RAM write inputs. B branches to indirect addressing and the return address. The [return wires](fixed/program.rs) turn along Z above the file to clear the adjacent A signal, then descend between the address lines. The low address bits enter the banks on staggered tracks three blocks apart.
+The register file uses `Memory::register_file().word_width(8).depth(16).compact()`. Two mirrored read selectors and a common write rail give each word three blocks along X. A branches away from the ALU to feed the RAM write inputs. B branches in the opposite direction to supply indirect addressing and the return address. The [return wires](fixed/program.rs) rise between the A branches and descend to the decoder. The low address bits enter the banks on staggered tracks three blocks apart.
 
 | Physical path per bit | Blocks including contacts | Repeaters | Measured game ticks |
 | --- | ---: | ---: | ---: |
-| Register A to ALU | 72 | 7 | 14 |
-| Register B to ALU | 75 | 7 | 14 |
-| ALU to register input | 221 | 21 | 44 |
+| Register A to ALU | 9 | 2 | 4 |
+| Register B to ALU | 18 | 2 | 4 |
+| ALU to register input | 160 | 14 | 30 |
 
-The return includes a comparator. Both operands travel simultaneously. Five additions with B held at zero took 74 game ticks each from the first change at the register output to the new value at the register input. The clock period also has to accommodate memory accesses and feedback into the decoder.
+The return includes a comparator. Both operands travel simultaneously. The [timing test](fixed/tests.rs) alternates all eight bits of A with B held at zero. Each of five consecutive ADD transitions took 50 game ticks from register output to register input, including 16 inside the ALU. A carry chain can take longer. The clock period also has to accommodate memory accesses and feedback into the decoder.
 
 The [decoder](fixed/program.rs) sits under the datapath. Its 116 terms occupy two planes and drive a 66-bit pipeline register. The upper ports use the same four-block pitch as the pipeline register. This layout is available to other circuits through [ControlRom::folded_below](../../src/hardware/control_rom.rs).
 
@@ -137,9 +137,9 @@ To migrate a fixed cartridge, replace `SQR R4` with `ST R4, 0xc1` and `LD R4, 0x
 
 ### Physical verification
 
-The [verifier](fixed/run.rs) compares the fetched word, decoder inputs and outputs, pipeline state, both copies of the 16 registers, all 2,048 RAM latches, flags, writeback and 65 lamps on every clock. With the panel attached it also compares all four lamps of each displayed pixel to the expected shift history. The instruction model supplies expected results. The verifier also checks both edges of each oscillator pulse, the PC increment and hold, the predicted address, the cause of each flush and quiescence after HALT. The Rust timer includes the verification through HALT and excludes loading, settling and the final hold test.
+The [verifier](fixed/run.rs) compares the fetched word, decoder inputs and outputs, pipeline state, both copies of the 16 registers, the address multiplexer, the store input of each bank, all 2,048 RAM latches, flags, writeback and 65 lamps on every clock. With the panel attached it also compares all four lamps of each displayed pixel to the expected shift history. The instruction model supplies expected results. The verifier also checks both edges of each oscillator pulse, the PC increment and hold, the predicted address, the cause of each flush and quiescence after HALT. The Rust timer includes the verification through HALT and excludes loading, settling and the final hold test.
 
-The [bank-switch regression](fixed/tests.rs) stores 255 at address 255, stores zero at address zero and immediately reads address 255. At 312 game ticks the sign signal reached the lower decoder contact six game ticks before the next rising edge. This sequence passed at 308 and failed at 304 when the nonzero bit arrived late. The verifier samples both ends of the vertical wires. Check each new cartridge at its intended period. Java Edition timing remains unverified.
+The [bank-switch regression](fixed/tests.rs) stores 255 at address 255, stores zero at address zero and immediately reads address 255. The board runs at 312 game ticks per clock. This sequence also passed at 308 and failed at 304 when the nonzero bit arrived late at the lower decoder contact on edge seven. The verifier samples both ends of the vertical wires. Check each new cartridge at its intended period. Java Edition timing remains unverified.
 
 ```sh
 cargo test --release -p nucleation-hdl --features mc-tick --example mandelbrot fixed::
@@ -149,7 +149,7 @@ cargo test --release -p nucleation-hdl --features mc-tick --example mandelbrot f
 cargo test --release -p nucleation-hdl --features mc-tick --example mandelbrot fixed::tests::cartridges -- --ignored
 ```
 
-The fixed CPU with its square device occupies 380 × 100 × 247 positions with 421,799 non-air blocks. The attached display brings the total to 579,297 blocks in 452 × 203 × 271 positions. Its saved schematic spans 24,865,876 cells. Use the native loader with a sufficient volume limit. To adapt the same ROM to another machine, use [ControlRom::image and ControlRom::image_patch](../../src/hardware/control_rom/image.rs). Transform the patch points along with the tile and apply them to the authored state before settling.
+The fixed CPU with its square device occupies 380 × 100 × 247 positions with 421,181 non-air blocks. The attached display brings the total to 578,679 blocks in 452 × 203 × 271 positions. Its saved schematic spans 24,865,876 cells. Use the native loader with a sufficient volume limit. To adapt the same ROM to another machine, use [ControlRom::image and ControlRom::image_patch](../../src/hardware/control_rom/image.rs). Transform the patch points along with the tile and apply them to the authored state before settling.
 
 ## Run the benchmark
 

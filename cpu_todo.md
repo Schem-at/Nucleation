@@ -2,6 +2,29 @@
 
 The benchmark drives development of Nucleation's Rust planner. The library should accept a circuit, constraints, and designer-defined components. Programs, machine registers, instruction decoding, and display conventions belong in examples. A design only counts as a working CPU after its physical redstone executes a program with branches and observable results. An emulator alone cannot pass that test.
 
+## Three columns between the register file and ALU
+
+Moving the ALU 60 blocks west puts the [operand forks](crates/nucleation-hdl/examples/mandelbrot/fixed/datapath.rs) directly between the ports. The earlier layout carried both words through a common corridor to reach the RAM and feedback taps. Those longer branches now leave the forks on the outside. Four scalar control lines turn below the data loop. The fixed CPU still spans 380 × 100 × 247 blocks.
+
+| Measurement | Previous loop | Adjacent units |
+| --- | ---: | ---: |
+| Columns between units | 63 | 3 |
+| A / B path including contacts | 72 / 75 | 9 / 18 |
+| ALU output to file input including contacts | 221 | 160 |
+| Repeaters per bit across the three paths | 35 | 18 |
+| Operand delay in game ticks | 14 | 4 |
+| Return delay in game ticks | 44 | 30 |
+| ADD with B held at zero in game ticks | 74 | 50 |
+| CPU blocks including square device | 421,799 | 421,181 |
+| CPU blocks with display | 579,297 | 578,679 |
+| Clock period in game ticks | 312 | 312 |
+
+- [x] Check each operand and writeback transition at game tick resolution in [data_loop_delay](crates/nucleation-hdl/examples/mandelbrot/fixed/tests.rs). Five ADD transitions spent four ticks reaching the ALU, 16 inside and 30 returning. This measures a specific operand pattern.
+- [x] Compare both ALU inputs, all eight store branches and the address multiplexer with the register outputs and instruction controls on every edge. Run complementary words and single-bit addresses through the forks. Verify a complete 256-byte plain RAM walk, including the final quiet period.
+- [x] Remove the redundant repeater before the B turn. The bank-switch sequence passes at 308 game ticks. At 304 the nonzero input is late on edge seven at the bottom of the decoder. Keep the operating period at 312.
+- [x] Compare block states, pins and comparator outputs with and without the square socket and panel. Replay six programs through HALT and hold, including the 6,924-clock 8 × 8 Mandelbrot run. Verify the full 64 × 64 Pascal display and a full-height Mandelbrot column with both margins. The complete physical 64 × 64 Mandelbrot run remains open.
+- [ ] Shorten the load and flag paths. Recheck every bank change and the feedback timing before changing the default clock. Verify timing in Java Edition.
+
 ## Compact register file and direct writeback
 
 The [upper data loop](crates/nucleation-hdl/examples/mandelbrot/fixed/datapath.rs) carries A and B east and sends results west along the near side of the register bank. All three words use vertical bit order. The ALU moved 36 blocks west. ROM and RAM still set the outer bounds at 380 × 100 × 247.
