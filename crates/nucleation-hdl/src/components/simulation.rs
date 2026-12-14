@@ -1,6 +1,14 @@
 //! Cycle-accurate functional simulation of an elaborated component.
 use super::{Bit, Component, HdlError};
 
+// LUT 0xe4 selects input 1 when input 0 is low and input 2 otherwise.
+const MUX: u8 = 0xe4;
+#[derive(Clone, Copy)]
+struct Consumer {
+    job: usize,
+    select: Option<(usize, u8)>,
+}
+
 /// Boolean simulator for a [Component]. Gates run in construction order,
 /// so one pass settles a circuit of any depth. All state updates are atomic.
 /// This model has no physical propagation delay. Use the tick engine to
@@ -8,7 +16,12 @@ use super::{Bit, Component, HdlError};
 pub struct Simulator<'a> {
     circuit: &'a Component,
     values: Vec<u8>,
-    pending: Vec<u8>,
+    // The first words contain combinational gates in construction
+    // order. Register D inputs occupy a separate, word-aligned suffix.
+    users: Vec<Vec<Consumer>>,
+    work: Vec<u64>,
+    captures: Vec<(usize, usize)>,
+    toggles: Vec<usize>,
     dirty: bool,
 }
 
@@ -18,17 +31,48 @@ impl Component {
     pub fn simulator(&self) -> Result<Simulator<'_>, HdlError> {
         self.complete()?;
         let mut values = vec![0; self.wires.len()];
-        let mut width = 0;
-        for r in &self.registers {
-            width += r.q.len();
-            for (q, &v) in r.q.iter().zip(&r.init) {
-                values[q.index] = u8::from(v);
+        let mut users = vec![Vec::new(); self.wires.len()];
+        for (i, gate) in self.gates.iter().enumerate() {
+            for (pin, input) in gate.inputs.iter().enumerate() {
+                // A broadcast data bit may drive thousands of memory
+                // muxes. Only its selected branch can affect the output.
+                // The selector itself always queues the gate, even when
+                // data and select change during the same update.
+                let selected = if gate.inputs.len() == 3 && gate.table == MUX && pin > 0 {
+                    Some((gate.inputs[0].index, (pin - 1) as u8))
+                } else {
+                    None
+                };
+                users[input.index].push(Consumer {
+                    job: i,
+                    select: selected,
+                });
             }
+        }
+        let offset = self.gates.len().next_multiple_of(64);
+        let mut captures = Vec::new();
+        for r in &self.registers {
+            for ((q, d), &v) in r.q.iter().zip(&r.next).zip(&r.init) {
+                values[q.index] = u8::from(v);
+                users[d.index].push(Consumer {
+                    job: offset + captures.len(),
+                    select: None,
+                });
+                captures.push((q.index, d.index));
+            }
+        }
+        // Evaluate every LUT (including constants) and D input once.
+        let mut work = vec![0; (offset + captures.len()).div_ceil(64)];
+        for i in (0..self.gates.len()).chain(offset..offset + captures.len()) {
+            work[i / 64] |= 1 << (i % 64);
         }
         Ok(Simulator {
             circuit: self,
             values,
-            pending: vec![0; width],
+            users,
+            work,
+            captures,
+            toggles: Vec::new(),
             dirty: true,
         })
     }
@@ -51,22 +95,43 @@ impl Simulator<'_> {
             return Err(HdlError::Parse(format!("cannot drive {name} with {value}")));
         }
         for (i, p) in pins.iter().enumerate() {
-            self.values[p.index] = ((value >> i) & 1) as u8;
+            if self.values[p.index] != ((value >> i) & 1) as u8 {
+                self.toggle(p.index);
+            }
         }
         self.dirty = true;
         Ok(())
+    }
+
+    #[inline]
+    fn toggle(&mut self, index: usize) {
+        self.values[index] ^= 1;
+        for &Consumer { job, select: guard } in &self.users[index] {
+            if guard.is_none_or(|(select, value)| self.values[select] == value) {
+                self.work[job / 64] |= 1 << (job % 64);
+            }
+        }
     }
 
     fn settle(&mut self) {
         if !self.dirty {
             return;
         }
-        for g in &self.circuit.gates {
-            let mut address = 0;
-            for (i, v) in g.inputs.iter().enumerate() {
-                address |= (self.values[v.index] as usize) << i;
+        // A gate can only schedule later gates. Traversing the set bits
+        // in ascending order visits a dirty gate once even after fan-in.
+        for k in 0..self.circuit.gates.len().div_ceil(64) {
+            while self.work[k] != 0 {
+                let i = 64 * k + self.work[k].trailing_zeros() as usize;
+                self.work[k] &= self.work[k] - 1;
+                let g = &self.circuit.gates[i];
+                let mut address = 0;
+                for (j, input) in g.inputs.iter().enumerate() {
+                    address |= self.values[input.index] << j;
+                }
+                if self.values[g.output.index] != ((g.table >> address) & 1) {
+                    self.toggle(g.output.index);
+                }
             }
-            self.values[g.output.index] = (g.table >> address) & 1;
         }
         self.dirty = false;
     }
@@ -104,19 +169,22 @@ impl Simulator<'_> {
     /// Capture all D inputs on a single rising edge, then lower the clock.
     pub fn tick(&mut self) {
         self.settle();
-        let mut pending = self.pending.iter_mut();
-        for r in &self.circuit.registers {
-            for d in &r.next {
-                *pending.next().unwrap() = self.values[d.index];
+        let offset = self.circuit.gates.len().div_ceil(64);
+        for (k, word) in self.work[offset..].iter_mut().enumerate() {
+            while *word != 0 {
+                let i = 64 * k + word.trailing_zeros() as usize;
+                *word &= *word - 1;
+                let (q, d) = self.captures[i];
+                if self.values[d] != self.values[q] {
+                    self.toggles.push(q);
+                }
             }
         }
-        let mut pending = self.pending.iter();
-        for r in &self.circuit.registers {
-            for q in &r.q {
-                self.values[q.index] = *pending.next().unwrap();
-            }
+        // Only now may a changed Q schedule work for the next edge.
+        self.dirty = !self.toggles.is_empty();
+        while let Some(q) = self.toggles.pop() {
+            self.toggle(q);
         }
-        self.dirty = true;
     }
 }
 
@@ -144,5 +212,48 @@ fn simultaneous_capture_and_hierarchy() -> Result<(), HdlError> {
     s.tick();
     assert_eq!(s.read("reg.out[0]")?, 1);
     assert_eq!(s.read("result")?, 1);
+    Ok(())
+}
+
+#[test]
+fn changed_select_and_data_settle_independently_of_update_order() -> Result<(), HdlError> {
+    let mut c = Component::new("select")?;
+    let clk = c.input("clk", 1)?[0];
+    let a = c.input("a", 1)?[0];
+    let b = c.input("b", 1)?[0];
+    let sel = c.input("sel", 1)?[0];
+    let q = c.state("q", clk, &[false; 130])?;
+    let mut d = Vec::new();
+    for i in 0..130 {
+        let y = c.lut(
+            &format!("gate{i}"),
+            [sel, a, b],
+            |[s, l, h]| if s { h } else { l },
+        )?;
+        d.push(y);
+    }
+    c.next(&q, &d)?;
+    c.output("out", &q)?;
+    let mut s = c.simulator()?;
+    for old in 0..8 {
+        for new in 0..8 {
+            for word in [old, new] {
+                let mut inputs = [("sel", word & 1), ("a", word >> 1 & 1), ("b", word >> 2)];
+                if word == new {
+                    inputs.reverse()
+                }
+                for (name, v) in inputs {
+                    s.drive(name, v)?;
+                }
+                s.tick();
+                let expected = word >> (1 + (word & 1)) & 1 != 0;
+                for &bit in &q {
+                    assert_eq!(s.bit(bit)?, expected);
+                }
+                s.tick();
+                assert_eq!(s.bit(q[129])?, expected);
+            }
+        }
+    }
     Ok(())
 }
