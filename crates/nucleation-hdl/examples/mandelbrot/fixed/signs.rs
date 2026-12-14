@@ -40,7 +40,7 @@ impl Board {
 
         // Operand A crosses above the nonzero bus before descending
         // on the far side of the register file.
-        let (src, tap, top, lane, x, pin) = (66, 10, 20, 12, -30, 2);
+        let (src, tap, top, lane, x, pin) = (66, 10, 20, 12, -14, 2);
         self.riser((src, 14, tap), -1, 0, top - 14)?;
         self.path(
             "sign",

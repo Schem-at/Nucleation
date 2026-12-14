@@ -215,6 +215,7 @@ pub struct Machine {
     pub v: bool,
     pub halted: bool,
     multiplier: bool,
+    square: Option<u8>,
 }
 
 impl Default for Machine {
@@ -229,11 +230,28 @@ impl Default for Machine {
             v: false,
             halted: false,
             multiplier: false,
+            square: None,
         }
     }
 }
 
 impl Machine {
+    pub fn with_square(address: u8) -> Self {
+        Self {
+            square: Some(address),
+            ..Self::default()
+        }
+    }
+
+    fn read(&self, address: u8) -> u8 {
+        let data = self.mem[address as usize];
+        if Some(address) == self.square {
+            let v = i32::from(data as i8);
+            ((v * v + 8) / 16).min(127) as u8
+        } else {
+            data
+        }
+    }
     pub fn with_multiplier() -> Self {
         Self {
             multiplier: true,
@@ -277,9 +295,9 @@ impl Machine {
             }
             Ldi => self.regs[dst] = b,
             Mov => self.regs[dst] = self.regs[src],
-            Ld => self.regs[dst] = self.mem[src],
+            Ld => self.regs[dst] = self.read(b),
             St => self.store(src, x),
-            Ldr => self.regs[dst] = self.mem[self.regs[src] as usize],
+            Ldr => self.regs[dst] = self.read(self.regs[src]),
             Str => self.store(self.regs[src] as usize, x),
             Ret => next = self.regs[15],
             Call => {

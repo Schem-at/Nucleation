@@ -5,7 +5,7 @@
 pub use crate::isa::{Ins, Op};
 
 pub const PROGRAMS: &[(&str, &str)] = &[
-    ("mandelbrot", crate::isa::SOURCE),
+    ("mandelbrot", include_str!("programs/mandelbrot.asm")),
     ("fibonacci", include_str!("programs/fibonacci.asm")),
     ("sort", include_str!("programs/sort.asm")),
     ("matrix", include_str!("programs/matrix.asm")),
@@ -14,7 +14,6 @@ pub const PROGRAMS: &[(&str, &str)] = &[
 #[derive(Copy, Clone)]
 enum Operands {
     None,
-    Register,
     Pair,
     Byte,
     Target,
@@ -27,7 +26,6 @@ const OPCODES: &[(Op, u64, Operands)] = {
         (Halt, 0, None),
         (Ldi, 1, Byte),
         (Mov, 2, Pair),
-        (Sqr, 3, Register),
         (Add, 4, Pair),
         (Sub, 5, Pair),
         (Cmp, 6, Pair),
@@ -90,7 +88,6 @@ pub fn encode(Ins { op, a, b }: Ins) -> Result<u64, String> {
         .ok_or_else(|| format!("unsupported fixed processor instruction {op:?}"))?;
     let valid = match operands {
         Operands::None => a == 0 && b == 0,
-        Operands::Register => a < 16 && b == 0,
         Operands::Pair => a < 16 && b < 16,
         Operands::Byte => a < 16,
         Operands::Target => a == 0,
@@ -281,12 +278,12 @@ mod tests {
     fn program_images() {
         for &(name, src) in PROGRAMS {
             let rom = binary(src);
-            let mut m = Machine::default();
+            let mut m = Machine::with_square(super::super::peripheral::ADDRESS);
             let steps = run(&mut m, &rom);
             let expected = match name {
                 "mandelbrot" => {
-                    assert_eq!(assemble(src).unwrap().len(), 54);
-                    assert_eq!(steps, 5892);
+                    assert_eq!(assemble(src).unwrap().len(), 57);
+                    assert_eq!(steps, 6844);
                     golden()
                 }
                 "fibonacci" => [21, 34, 55, 89, 144, 233, 121, 98],

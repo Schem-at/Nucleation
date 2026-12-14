@@ -17,20 +17,30 @@ pub const STORE: i32 = 124;
 
 const START: i32 = -58;
 const STEP: i32 = 32;
-// The compact layout spaces words three blocks apart. The read rail
-// is beyond the third isolation diode on the far side of each bit.
-const PITCH: i32 = 3;
+// Alternate rows on opposite sides of a central data rail. The two
+// read rails meet five blocks beyond the last address.
+const PITCH: i32 = 2;
 const LAST_WORD: i32 = 31 * PITCH;
-const READ_RAIL: i32 = 8;
+const READ_RAIL: i32 = 0;
 const BODY: i32 = -68;
 const DAT: i32 = BODY + 10;
 const CONTROL_Y: i32 = -25;
-const OUT: i32 = START - 12;
+const OUT: i32 = -78;
+// Swap page numbers 0 and 6 so the peripheral address
+// lands at the open end of the west bank. This permutation is its
+// own inverse, so the probe mapping uses the same function.
+fn page_no(n: i32) -> i32 {
+    match n {
+        0 => 6,
+        6 => 0,
+        _ => n,
+    }
+}
 
 /// Probe the locked repeater, least significant bit at the bottom.
 pub fn storage(addr: u8, bit: u8) -> Point {
     (
-        START + STEP * i32::from(addr / 32) + 2,
+        START + STEP * page_no(i32::from(addr / 32)) + if addr % 2 == 0 { 2 } else { -2 },
         2 * i32::from(bit),
         BODY - PITCH * i32::from(addr % 32),
     )
@@ -38,12 +48,12 @@ pub fn storage(addr: u8, bit: u8) -> Point {
 /// The lamp replaces the output diode immediately after the storage bit.
 pub fn lamp(col: u8, bit: u8) -> Point {
     let (x, y, z) = storage(240 + col, bit);
-    (x + 1, y, z)
+    (x + if col % 2 == 0 { 1 } else { -1 }, y, z)
 }
 
 // Tile +X goes north. Its rails are directionless, so only the component
 // facings change under the quarter turn.
-fn turn(s: &str) -> String {
+pub(super) fn turn(s: &str) -> String {
     s.replace("facing=east", "facing=@")
         .replace("facing=south", "facing=east")
         .replace("facing=west", "facing=south")
@@ -52,15 +62,21 @@ fn turn(s: &str) -> String {
 }
 
 impl Board {
-    fn page(&mut self, bank: i32, tile: &Tile) -> WiringResult {
+    fn page(&mut self, bank: i32, tile: &Tile, socket: bool) -> WiringResult {
         let ox = START + STEP * bank;
         for (&(x, y, z), s) in &tile.build.cells {
             let p = (ox + z, y, BODY - x);
             if s.starts_with("minecraft:lever") {
                 continue;
             }
+            // The first odd read diode feeds the socket. Crop only the
+            // four cells at the end of its rail. The next odd word still
+            // has the same restoration distance as on the uncut rail.
+            if socket && bank == 0 && z == -6 && x < 4 && y >= -1 {
+                continue;
+            }
             if bank == 7
-                && z == 3
+                && z == if x % 4 == 0 { 3 } else { -3 }
                 && (16 * PITCH..24 * PITCH).contains(&x)
                 && x % PITCH == 0
                 && y >= 0
@@ -173,7 +189,7 @@ impl Board {
         let y = CONTROL_Y;
         for bit in 0..3 {
             let z = -47 - bit * 4;
-            if bank >> bit & 1 != 0 {
+            if page_no(bank) >> bit & 1 != 0 {
                 self.put((x, y, z - 1), GLASS)?;
                 self.put((x, y + 1, z - 1), DUST)?;
             } else {
@@ -344,12 +360,12 @@ impl Board {
     }
 
     // The selected bank enters the westbound line through diodes. Gate
-    // it once for LD/LDR, then join the square return ahead of its NZ tap.
+    // it once for LD/LDR, then merge the peripheral output ahead of the NZ tap.
     fn readback(&mut self) -> WiringResult {
-        let z = BODY - LAST_WORD - 5;
+        let z = BODY - LAST_WORD - 10;
         for bank in 0..8 {
             let x = START + STEP * bank + READ_RAIL;
-            self.bus("q", &[(x, BODY - LAST_WORD - 1), (x, z + 1)], true, true)?;
+            self.bus("q", &[(x, BODY - LAST_WORD - 5), (x, z + 1)], true, true)?;
         }
         for i in 0..8 {
             let y = 2 * i;
@@ -377,20 +393,25 @@ impl Board {
         )?;
         self.climb("load", OUT - 2, (BASE, -92), (-15, -61), true)?;
         self.valve(OUT - 2, -60, "north")?;
-        self.bus("load", &[(OUT, -60), (OUT, 4), (-19, 4)], true, true)?;
+        self.bus(
+            "load",
+            &[(OUT, -60), (OUT, 24), (-18, 24), (-18, 1)],
+            true,
+            true,
+        )?;
         Ok(())
     }
-    pub fn memory(&mut self) -> WiringResult {
+    pub fn memory(&mut self, socket: bool) -> WiringResult {
         // Bridge the gap reserved for the compact local memory.
         self.bus("a", &[(70, 6), (132, 6)], true, false)?;
         let tile = Memory::ram()
             .word_width(8)
             .depth(32)
-            .compact()
+            .interleaved()
             .build()?
             .tile()?;
         for bank in 0..8 {
-            self.page(bank, &tile)?;
+            self.page(bank, &tile, socket)?;
             self.select_page(bank)?;
         }
         self.address_mux()?;

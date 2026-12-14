@@ -89,7 +89,11 @@ pub fn verify(chip: &Tile, code: &[Ins], period: u64, limit: usize) -> Result<Re
     let mut s = simulate(&chip.build, 5000)?;
     s.sim.discard_recording();
     let q = &chip.outputs["issue.q"];
-    let mut m = Machine::default();
+    let mut m = if chip.outputs.contains_key("square.q") {
+        Machine::with_square(super::peripheral::ADDRESS)
+    } else {
+        Machine::default()
+    };
     let mut expected = [false; WIDTH];
     let mut instructions = 0;
     let mut mispredictions = 0;
@@ -257,15 +261,7 @@ pub fn verify(chip: &Tile, code: &[Ins], period: u64, limit: usize) -> Result<Re
             assert_eq!(store, matches!(op.op, Op::St | Op::Str), "store at {edge}");
             let writes = matches!(
                 op.op,
-                Op::Ldi
-                    | Op::Mov
-                    | Op::Sqr
-                    | Op::Add
-                    | Op::Sub
-                    | Op::Xor
-                    | Op::Ld
-                    | Op::Ldr
-                    | Op::Call
+                Op::Ldi | Op::Mov | Op::Add | Op::Sub | Op::Xor | Op::Ld | Op::Ldr | Op::Call
             );
             assert_eq!(write, writes, "write enable at {edge}");
             m.step(code);

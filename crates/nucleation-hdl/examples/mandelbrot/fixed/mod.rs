@@ -4,6 +4,7 @@ mod clock;
 mod decode;
 mod isa;
 mod memory;
+mod peripheral;
 mod program;
 mod run;
 mod signs;
@@ -18,9 +19,16 @@ use wire::{Board, WiringResult};
 const PERIOD: u64 = 320;
 
 fn board(clock: Option<u64>) -> WiringResult<Tile> {
+    configured(clock, true)
+}
+
+fn configured(clock: Option<u64>, square: bool) -> WiringResult<Tile> {
     let mut b = Board(Tile::default());
     b.core(Some(decode::LITERALS))?;
-    b.memory()?;
+    b.memory(square)?;
+    if square {
+        b.peripheral()?;
+    }
     b.taps(true)?;
     b.signs()?;
     b.fixed_control()?;
@@ -50,9 +58,10 @@ fn install(chip: &mut Tile, words: &[u64; 256]) -> WiringResult<usize> {
 }
 
 const HELP: &str = "mandelbrot --fixed [mandelbrot|fibonacci|sort|matrix|all|--asm FILE|--rom FILE]
-    [--period GT] [--external-clock] [--max-edges N] [--emit-rom FILE] [--assemble-only]
+    [--plain-ram] [--period GT] [--external-clock] [--max-edges N] [--emit-rom FILE] [--assemble-only]
 Run physical redstone with a fixed instruction decoder and 256-word ROM.
 The on-board clock runs until HALT. Default 320 GT, in multiples of four.
+--plain-ram omits the square device at 0xc1.
 --external-clock drives a clock lever for exact timing probes.
 The default is Mandelbrot. Use all to swap programs on one authored board.
 ROM files contain 256 little-endian three-byte words. --assemble-only
@@ -61,6 +70,7 @@ requires --emit-rom and skips simulation.";
 pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut period = PERIOD;
     let mut external = false;
+    let mut square = true;
     let mut limit = 100_000;
     let mut emit = None;
     let mut selection = None;
@@ -71,6 +81,7 @@ pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), String> {
                 println!("{HELP}");
                 return Ok(());
             }
+            "--plain-ram" => square = false,
             "--external-clock" => external = true,
             "--period" => {
                 period = args
@@ -119,6 +130,9 @@ pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         };
         images.push((path, image));
     } else {
+        if !square && !assemble_only && matches!(name.as_str(), "all" | "mandelbrot") {
+            return Err("the fixed Mandelbrot image uses the square device at 0xc1".into());
+        }
         for &(n, src) in PROGRAMS {
             if name == "all" || name == n {
                 images.push((n.to_owned(), rom(&assemble(src)?)?));
@@ -137,7 +151,13 @@ pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     if assemble_only {
         return Ok(());
     }
-    let mut chip = board((!external).then_some(period)).map_err(|e| e.to_string())?;
+    let clock = (!external).then_some(period);
+    let mut chip = if square {
+        board(clock)
+    } else {
+        configured(clock, false)
+    }
+    .map_err(|e| e.to_string())?;
     let (lo, hi) = chip.build.bounds();
     println!(
         "Clock source is {}",

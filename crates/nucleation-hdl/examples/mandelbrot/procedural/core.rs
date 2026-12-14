@@ -138,14 +138,6 @@ impl Board {
             let p = self.0.inputs[key][8];
             self.0.build.cells.remove(&p);
         }
-        let lookup = Lookup::new(|x| {
-            let v = x as i8 as i32;
-            ((v * v + 8) / 16).min(127) as u8
-        })
-        .build()?
-        .tile()?;
-        self.0
-            .place("square", &mirror(lookup, -1, 1), (74, 0, 50))?;
         self.bus("a", &[(61, 6), (70, 6)], true, false)?;
         self.bus("b", &[(61, -6), (144, -6), (144, 0), (148, 0)], true, true)?;
         self.bus("a", &[(132, 6), (142, 6), (142, 3), (148, 3)], true, true)?;
@@ -157,16 +149,26 @@ impl Board {
             true,
             true,
         )?;
-        self.bus("sqr_input", &[(70, 6), (70, 11)], true, true)?;
-        self.gate("block_square", SQUARE, 12)?;
-        self.bus(
-            "sqr_input",
-            &[(70, 12), (70, 15), (77, 15), (77, 50), (74, 50)],
-            true,
-            true,
-        )?;
-        let sx = self.0.outputs["square.q"][0].0;
-        self.bus("square", &[(sx, 50), (-18, 50), (-18, 1)], true, true)?;
+        if literal.is_none() {
+            let lookup = Lookup::new(|x| {
+                let v = x as i8 as i32;
+                ((v * v + 8) / 16).min(127) as u8
+            })
+            .build()?
+            .tile()?;
+            self.0
+                .place("square", &mirror(lookup, -1, 1), (74, 0, 50))?;
+            self.bus("sqr_input", &[(70, 6), (70, 11)], true, true)?;
+            self.gate("block_square", SQUARE, 12)?;
+            self.bus(
+                "sqr_input",
+                &[(70, 12), (70, 15), (77, 15), (77, 50), (74, 50)],
+                true,
+                true,
+            )?;
+            let sx = self.0.outputs["square.q"][0].0;
+            self.bus("square", &[(sx, 50), (-18, 50), (-18, 1)], true, true)?;
+        }
         // Spread the ROM literal over eight heights. A CALL uses the
         // same conductors for its fixed link value. The final diode on
         // each source isolates the other drivers on the return word.

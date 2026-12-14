@@ -117,7 +117,7 @@ fn cartridges() {
     let mut chip = board(Some(PERIOD)).unwrap();
     for &(name, src) in PROGRAMS {
         let (ins, edges, lamps) = match name {
-            "mandelbrot" => (5892, 5972, u64::from_be_bytes(crate::isa::golden())),
+            "mandelbrot" => (6844, 6924, u64::from_be_bytes(crate::isa::golden())),
             "fibonacci" => (135, 153, 0x1522375990e97962),
             "sort" => (394, 419, 0x80cefc000125257f),
             "matrix" => (741, 832, 0x25f160d4626d0d3f),
@@ -187,7 +187,12 @@ fn walk_banked_ram() {
         fail: LDI R4,0xff
               ST R4,0xf0
               HALT";
-    let r = clock(&mut board(Some(PERIOD)).unwrap(), src, PERIOD, 3335);
+    let r = clock(
+        &mut configured(Some(PERIOD), false).unwrap(),
+        src,
+        PERIOD,
+        3335,
+    );
     assert_eq!(
         (r.instructions, r.edges, r.lamps),
         (3076, 3334, 0xc5c4c7c6c1c0c3c2)
@@ -252,4 +257,44 @@ fn opposite_banks_back_to_back() {
         (r.instructions, r.edges, r.lamps),
         (9, 9, 0xff00000000000000)
     );
+}
+
+// The RAM decoder selects the device on both direct and indirect reads.
+// The backing latch retains the input. Removing the device restores the
+// original RAM byte and leaves the cartridge and both neighbours alone.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "clock both RAM and MMIO configurations in release mode"
+)]
+fn square_is_an_optional_mmio_read_path() {
+    let src = "LDI R0,-32
+               LDI R1,0xc1
+               LDI R2,7
+               LDI R3,0x55
+               ST R3,0xc0
+               ST R3,0xc3
+               ST R0,0xc1
+               LDR R4,R1
+               STR R2,R1
+               LD R5,0xc1
+               LD R6,0xc0
+               LD R7,0xc3
+               LDI R0,-128
+               ST R0,0xc1
+               LD R8,0xc1
+               ST R4,0xf0
+               ST R5,0xf1
+               ST R6,0xf2
+               ST R7,0xf3
+               ST R8,0xf4
+               HALT";
+    assert!(assemble("SQR R0").is_err());
+    assert!(isa::decode(3).is_err());
+    for (socket, expected) in [(true, 0x400355557f000000), (false, 0xe007555580000000)] {
+        let mut chip = configured(Some(PERIOD), socket).unwrap();
+        assert_eq!(chip.outputs.contains_key("square.q"), socket);
+        let report = clock(&mut chip, src, PERIOD, 22);
+        assert_eq!((report.edges, report.lamps), (21, expected));
+    }
 }

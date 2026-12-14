@@ -166,7 +166,6 @@ pub fn decoder() -> Vec<Product> {
         (Halt, vec![STOP]),
         (Ldi, vec![w]),
         (Mov, vec![w, alu, idx(COPY), idx(LOGIC)]),
-        (Sqr, vec![w, idx(SQUARE), UPDATE]),
         (Add, vec![w, alu, ARITH, UPDATE]),
         (Sub, vec![w, alu, ARITH, UPDATE, MINUS, sub]),
         (Cmp, vec![alu, ARITH, UPDATE, MINUS, sub]),
