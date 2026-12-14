@@ -8,15 +8,19 @@ mod array;
 mod banked;
 mod cache;
 mod control;
+mod control_rom;
 mod feedback;
 mod infer;
+mod lookup;
 mod memory;
 mod multiplier;
 
 pub use alu::Alu;
 pub use banked::Banked;
 pub use cache::Cache;
+pub use control_rom::ControlRom;
 pub use infer::InferredMemory;
+pub use lookup::Lookup;
 pub use memory::Memory;
 pub use multiplier::Multiplier;
 
