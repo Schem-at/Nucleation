@@ -2,6 +2,32 @@
 
 The benchmark drives development of Nucleation's Rust planner. The library should accept a circuit, constraints, and designer-defined components. Programs, machine registers, instruction decoding, and display conventions belong in examples. A design only counts as a working CPU after its physical redstone executes a program with branches and observable results. An emulator alone cannot pass that test.
 
+## A 256-tick clock and shorter memory routes
+
+The [fixed board](crates/nucleation-hdl/examples/mandelbrot/README.md#data-and-control-layout) shortened its clock by 56 game ticks. The old layout took B past all eight address columns and then ran it back to them. The RAM outputs went around the west edge of the array and the square device. Both distances came from explicit waypoints in the example. The general planner did not select those routes.
+
+| Measurement | Previous | Current |
+| --- | ---: | ---: |
+| Clock period in game ticks | 312 | 256 |
+| Register B to selected address, blocks per bit | 151–193 | 87–115 |
+| Far bank output diode to register input, blocks per bit | 510 | 348 |
+| Same return path in game ticks | 80 | 56 |
+| Rising edge to register data, opposite-bank load | 288 | 244 |
+| Register A through ADD with B at zero in game ticks | 50 | 50 |
+| CPU with square device | 421,181 | 418,941 |
+| CPU with square device and panel | 578,679 | 576,439 |
+| CPU dimensions without panel | 380 × 100 × 247 | 380 × 100 × 244 |
+
+- [x] Move the indirect select to the near end of B. Fold each bit down from its own height. Terminate the A and B branches on their final taps.
+- [x] Collect both ends of the RAM rail above the store lines. The far-bank measurement uses the same repeater contact at Z = −136 on both boards. Reposition the square return repeaters to preserve the 30-tick ALU return.
+- [x] Separate the sign and nonzero taps from the load junction. [Verify](crates/nucleation-hdl/examples/mandelbrot/fixed/run.rs) the ALU and literal sources and check every flag-writing cycle against register data. Sample the far load and both flag taps every game tick in the [bank-switch regression](crates/nucleation-hdl/examples/mandelbrot/fixed/tests.rs).
+- [x] Reduce both delay settings on the instruction clock from four to two. The register address stayed stable 26 game ticks after the local clock edge against a 22-tick requirement. The closest measured destination change came four ticks after the register relocked. At delay one both margins vanished.
+- [x] Run all 256 fetch addresses, all 256 plain RAM locations, complementary bank transitions and the full-height Mandelbrot column. The bank-switch sequence passed at 248 and failed at 244 on writeback. At 256 a high immediate bit arrived at the instruction register at tick 250 in a separate far-bank test.
+- [x] Check all six physical captures through HALT and a full quiet period. At the same 6,924 clocks the 8 × 8 Mandelbrot program took 1,772,544 game ticks, down from 2,160,288, with the expected bytes `04 0e 2e fe 2e 0e 04 00`. The panel ran complete stairs and Pascal frames and a reduced Mandelbrot column.
+
+- [ ] Reduce the longest ROM-to-literal paths by planning decoder rows and output columns together. Reversing just the eight literal columns cost 320 blocks and left the latest arrival at 250. The longest wire lost two repeater stages, but the decoder row moved from 32 to 44 and added two stages in depth. Look for a write port closer to the ALU to shorten the 104-block westward run.
+- [ ] Check the new margins in Java Edition and run the full physical 64 × 64 Mandelbrot cartridge.
+
 ## Three columns between the register file and ALU
 
 Moving the ALU 60 blocks west puts the [operand forks](crates/nucleation-hdl/examples/mandelbrot/fixed/datapath.rs) directly between the ports. The earlier layout carried both words through a common corridor to reach the RAM and feedback taps. Those longer branches now leave the forks on the outside. Four scalar control lines turn below the data loop. The fixed CPU still spans 380 × 100 × 247 blocks.
