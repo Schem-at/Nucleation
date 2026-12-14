@@ -7,7 +7,9 @@ struct Harness {
 }
 impl Harness {
     fn new(w: usize, d: usize, r: usize, rom: Option<&[Vec<bool>]>) -> Self {
-        let t = generate(w, d, r, rom).unwrap();
+        Self::from_tile(generate(w, d, r, rom).unwrap())
+    }
+    fn from_tile(t: Tile) -> Self {
         let mut s = simulate(&t.build, 1000).unwrap();
         s.sim.discard_recording();
         Self { t, s }
@@ -193,6 +195,45 @@ fn wide_parallel_taps_keep_the_lock_signal_out_of_the_lamp() {
                     h.s.block(x, y, z + 1),
                     format!("minecraft:redstone_lamp[lit={lit}]"),
                     "word {j} bit {i}"
+                );
+            }
+        }
+    }
+}
+
+// Probe the actual latches on both sides of the input bus. Reading one
+// parity while rewriting the other also checks the select underpass.
+#[test]
+fn interleaved_words_keep_independent_read_and_write_addresses() {
+    let mut h = Harness::from_tile(interleaved(8, 32).unwrap());
+    let mut words = [0; 32];
+    for (a, value) in [
+        (0, 0xff),
+        (1, 0x55),
+        (31, 0x81),
+        (30, 0xa5),
+        (12, 1),
+        (13, 2),
+        (14, 4),
+        (0, 0),
+        (1, 0xaa),
+        (31, 0),
+    ] {
+        let opposite = a ^ 1;
+        h.set("read_addr0", opposite);
+        h.write(a, value);
+        words[a] = value;
+        assert_eq!(h.out("q0"), words[opposite]);
+        h.set("read_addr0", a);
+        h.settle();
+        assert_eq!(h.out("q0"), value);
+        for (word, &expected) in words.iter().enumerate() {
+            let z = if word.is_multiple_of(2) { 2 } else { -2 };
+            for bit in 0..8 {
+                assert_eq!(
+                    h.s.powered(2 * word as i32, 2 * bit, z),
+                    Some(expected >> bit & 1 != 0),
+                    "word {word} bit {bit}"
                 );
             }
         }

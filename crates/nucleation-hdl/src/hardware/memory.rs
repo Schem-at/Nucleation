@@ -41,7 +41,14 @@ pub struct Memory {
     reads: Option<usize>,
     writes: usize,
     rom: Option<Vec<u64>>,
-    compact: bool,
+    packing: Packing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Packing {
+    Standard,
+    Compact,
+    Interleaved,
 }
 
 impl Memory {
@@ -70,7 +77,7 @@ impl Memory {
             reads: Some(1),
             writes: 1,
             rom: None,
-            compact: false,
+            packing: Packing::Standard,
         }
     }
 
@@ -132,7 +139,29 @@ impl Memory {
     /// # Ok::<(), HdlError>(())
     /// ```
     pub fn compact(mut self) -> Self {
-        self.compact = true;
+        self.packing = Packing::Compact;
+        self
+    }
+
+    /// Alternate words on opposite sides of the write bus to fit a word
+    /// every two blocks. The read buses meet at the east end of the tile.
+    /// For word `w` and bit `b`, storage is at `(2*w, 2*b, z)`, with
+    /// `z = 2` for even words and `z = -2` for odd words. The read rails
+    /// at Z = ±6 join at X = `2*(depth-1)+5`, Z = 0. Compared to
+    /// [Self::compact], this trades extra width and read delay on odd
+    /// addresses for shorter banks. All input contacts stay put.
+    ///
+    /// Supports 1–8 bits per word, 1–256 words, one addressed read port
+    /// and one writer. The same setup and hold requirements apply.
+    ///
+    /// ```
+    /// use nucleation_hdl::{Memory, HdlError};
+    /// let bank = Memory::ram().depth(32).interleaved().build()?;
+    /// assert_eq!(bank.tile()?.outputs["q0"][0], (67, 0, 0));
+    /// # Ok::<(), HdlError>(())
+    /// ```
+    pub fn interleaved(mut self) -> Self {
+        self.packing = Packing::Interleaved;
         self
     }
 
@@ -191,14 +220,16 @@ impl Memory {
             reads,
             writes,
             rom,
-            compact,
+            packing,
         } = self;
         if width == 0 || depth == 0 || reads == Some(0) || (writes == 0) != rom.is_some() {
             return Err(HdlError::Parse("memory requires nonzero dimensions and reads, writable memory requires writers, ROM forbids them".into()));
         }
-        if compact && (width > 8 || depth > 256 || reads != Some(1) || writes != 1) {
+        if packing != Packing::Standard
+            && (width > 8 || depth > 256 || reads != Some(1) || writes != 1)
+        {
             return Err(HdlError::Unsupported(
-                "compact memory needs 1..=8 bits, 1..=256 words, one read port and one writer"
+                "compact or interleaved memory needs 1..=8 bits, 1..=256 words, one read port and one writer"
                     .into(),
             ));
         }
@@ -345,10 +376,10 @@ impl Memory {
                     "multiple writers require structural compilation".into(),
                 ));
             }
-            let tile = if compact {
-                array::compact(width, depth)?
-            } else {
-                array::generate(width, depth, reads, image.as_deref())?
+            let tile = match packing {
+                Packing::Standard => array::generate(width, depth, reads, image.as_deref())?,
+                Packing::Compact => array::compact(width, depth)?,
+                Packing::Interleaved => array::interleaved(width, depth)?,
             };
             match &feedback {
                 Some(f) => f.connect(tile),
@@ -400,23 +431,35 @@ mod tests {
             Memory::register_file(),
             Memory::ram().parallel_outputs(),
         ] {
+            assert!(memory.clone().interleaved().build().is_err());
             assert!(memory.compact().build().is_err());
         }
         let ram = Memory::ram().depth(32);
         let base = ram.clone().build().unwrap();
+        let alternating = ram.clone().interleaved().build().unwrap();
         let packed = ram.compact().build().unwrap();
         assert_eq!(base.blif().unwrap(), packed.blif().unwrap());
         assert_eq!(base.tile().unwrap().outputs["q0"][0], (125, 0, 6));
-        assert_eq!(packed.tile().unwrap().outputs["q0"][0], (94, 0, 8));
+        let compact = packed.tile().unwrap();
+        assert_eq!(compact.outputs["q0"][0], (94, 0, 8));
+        assert_eq!(base.blif().unwrap(), alternating.blif().unwrap());
+        let tile = alternating.tile().unwrap();
+        assert_eq!(tile.inputs, compact.inputs);
+        assert_eq!(
+            tile.outputs["q0"],
+            (0..8).map(|i| (67, 2 * i, 0)).collect::<Vec<_>>()
+        );
+        let (lo, hi) = tile.build.bounds();
+        assert_eq!((lo, hi), ((-5, -16, -6), (67, 14, 26)));
+        assert!(tile.build.cells.len() < compact.build.cells.len());
     }
 
     #[cfg(feature = "mc-tick")]
-    fn check_compact(width: usize, depth: usize) {
+    fn check_packed(memory: Memory, width: usize, depth: usize) {
         use crate::verify::{simulate, Sim};
-        let tile = Memory::ram()
+        let tile = memory
             .word_width(width)
             .depth(depth)
-            .compact()
             .build()
             .unwrap()
             .tile()
@@ -483,9 +526,12 @@ mod tests {
             (6, 13),
             (7, 16),
             (8, 1),
+            (8, 7),  // The final corner would normally be a rail repeater.
+            (8, 14), // The final inverted address tap faces away from the input.
             (8, 32),
         ] {
-            check_compact(width, depth);
+            check_packed(Memory::ram().compact(), width, depth);
+            check_packed(Memory::ram().interleaved(), width, depth);
         }
     }
 
@@ -493,6 +539,7 @@ mod tests {
     #[test]
     #[ignore = "write and read every address on the largest compact array in release mode"]
     fn compact_all_addresses() {
-        check_compact(8, 256);
+        check_packed(Memory::ram().compact(), 8, 256);
+        check_packed(Memory::ram().interleaved(), 8, 256);
     }
 }

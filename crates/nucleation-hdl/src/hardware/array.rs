@@ -18,6 +18,7 @@ use crate::{
     HdlError,
 };
 
+const INTERLEAVED_PITCH: i32 = 2;
 const COMPACT_PITCH: i32 = 3;
 const FLOOR: &str = "minecraft:gray_concrete";
 const GLASS: &str = "minecraft:glass";
@@ -59,11 +60,11 @@ impl Array {
     fn end(&self) -> i32 {
         self.pitch * (self.depth as i32 - 1)
     }
-    // The compact array restores after four words. Twelve blocks leave
+    // Restore after four compact or six interleaved words. Twelve blocks leave
     // enough power to climb the step between each address tap and torch.
     fn rail(&mut self, start: Point, offset: i32) -> Result<(), HdlError> {
         let (x, y, z) = start;
-        let interval = if self.pitch == COMPACT_PITCH {
+        let interval = if self.pitch <= COMPACT_PITCH {
             12
         } else {
             self.pitch * 2
@@ -121,17 +122,41 @@ impl Array {
                 -4
             };
             self.rail((start, y, z), dx)?;
+            let mut previous_stem = None;
             for word in 0..self.depth {
                 let x = word as i32 * self.pitch + dx;
                 if i < prefix || (word >> (i - prefix)) & 1 == 1 {
                     self.put((x, y, z - sign), GLASS)?;
                     self.put((x, y + 1, z - sign), DUST)?;
                 } else {
-                    self.on((x - 1, y, z - sign), DUST)?;
-                    self.put((x - 1, y, z - 2 * sign), BLOCK)?;
+                    // At two-block pitch the left spur can land beside
+                    // a repeater, which cannot drive it sideways. Borrow
+                    // the right spur instead. Two neighboring zero tests
+                    // can then share the same powered block.
+                    let right = self.pitch == INTERLEAVED_PITCH && (x - dx).rem_euclid(12) == 2;
+                    let src = if right { x + 1 } else { x - 1 };
+                    if right && word + 1 == self.depth {
+                        // A partial final group can need an inverted
+                        // literal one block past the last word.
+                        self.on((src, y, z), DUST)?;
+                    }
+                    if previous_stem != Some(src) {
+                        previous_stem = Some(src);
+                        self.on((src, y, z - sign), DUST)?;
+                        if self.pitch == INTERLEAVED_PITCH {
+                            // A lid prevents this wire from turning up a
+                            // neighboring glass step and missing its torch.
+                            self.put((src, y + 1, z - sign), FLOOR)?;
+                        }
+                        self.put((src, y, z - 2 * sign), BLOCK)?;
+                    }
                     self.put(
                         (x, y, z - 2 * sign),
-                        "minecraft:redstone_wall_torch[facing=east,lit=true]",
+                        if right {
+                            "minecraft:redstone_wall_torch[facing=west,lit=true]"
+                        } else {
+                            "minecraft:redstone_wall_torch[facing=east,lit=true]"
+                        },
                     )?;
                 }
                 self.put((x, y + 1, z - 2 * sign), BLOCK)?;
@@ -156,7 +181,9 @@ impl Array {
                     self.on(p, DUST)?;
                 }
             }
-            if write {
+            if self.pitch == INTERLEAVED_PITCH {
+                self.interleaved_select(x, word, write)?;
+            } else if write {
                 self.riser(x, 0, -11)?;
                 for dz in [1, -1] {
                     self.on((x, -5, dz), DUST)?;
@@ -243,6 +270,9 @@ impl Array {
         if rom.is_none() {
             self.pin((-5, y, 0), "data")?;
             self.rail((-4, y, 0), 0)?;
+        }
+        if self.pitch == INTERLEAVED_PITCH {
+            return self.interleaved_slice(bit);
         }
         for port in 0..reads.max(1) {
             let sign = if port == 0 { 1 } else { -1 };
@@ -350,6 +380,10 @@ pub(super) fn compact(width: usize, depth: usize) -> Result<Tile, HdlError> {
     generate_with_pitch(width, depth, 1, None, COMPACT_PITCH)
 }
 
+pub(super) fn interleaved(width: usize, depth: usize) -> Result<Tile, HdlError> {
+    generate_with_pitch(width, depth, 1, None, INTERLEAVED_PITCH)
+}
+
 fn generate_with_pitch(
     width: usize,
     depth: usize,
@@ -383,5 +417,7 @@ fn generate_with_pitch(
     }
     Ok(array.tile)
 }
+
+mod interleaved;
 #[cfg(all(test, feature = "mc-tick"))]
 mod tests;
