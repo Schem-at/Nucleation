@@ -89,6 +89,22 @@ fn high_addresses_flags_and_flushes() {
     assert_eq!(r.lamps, 0);
 }
 
+// A long RAM sweep first exposed this timing failure. The predicted
+// target at 230 and the recovery at 213 both drive instruction bit 16.
+// With a 248 GT period, decoder output 65 was still low on edge four.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "clock the high ROM rows in release mode")]
+fn immediate_after_a_high_address_misprediction() {
+    let mut src = String::from("JMP 211\n");
+    src.push_str(&"HALT\n".repeat(210));
+    src.push_str("CMP R3,R1\nJNZ fail\nLDI R0,254\nST R0,240\nHALT\n");
+    src.push_str(&"HALT\n".repeat(14));
+    src.push_str("fail: LDI R7,0xac\nST R7,240\nHALT");
+    let r = clock(&mut board(Some(PERIOD)).unwrap(), &src, PERIOD, 8);
+    assert_eq!((r.instructions, r.edges, r.mispredictions), (6, 7, 1));
+    assert_eq!(r.lamps, 0xfe00000000000000);
+}
+
 // A stride of 73 is coprime to 256. Exercise every PC value and
 // the 255 to 0 carry while the oscillator is running. The high bit
 // runs alongside the HALT feedback and must never inhibit the clock.
