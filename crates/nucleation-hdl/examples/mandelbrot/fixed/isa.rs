@@ -1,7 +1,7 @@
 //! Binary program format for the fixed processor. Assembly syntax and the
 //! instruction-level reference machine are shared with the other backends.
-//! Only this table assigns wire values to operations. In particular the
-//! discriminants of the shared `Op` enum are not the hardware opcodes.
+//! Cartridge opcodes and physical fetch opcodes are independent of
+//! the discriminants of the shared `Op` enum.
 pub use crate::isa::{Ins, Op};
 
 pub const PROGRAMS: &[(&str, &str)] = &[
@@ -48,9 +48,37 @@ const OPCODES: &[(Op, u64, Operands)] = {
     ]
 };
 
-/// Five low bits of an instruction, shared with the physical decoder.
+/// Five low bits of an instruction in a cartridge file.
 pub fn opcode(op: Op) -> Result<u64, String> {
     encode(Ins { op, a: 0, b: 0 })
+}
+
+// Bit 4 on the ROM bus selects the next PC. The upper bank contains
+// jumps, calls, returns and usually-taken conditions. RET ignores its
+// predicted PC while waiting for R15. Keep the cartridge encoding stable
+// and remap only the five opcode wires when loading.
+pub fn fetch_opcode(op: Op) -> u64 {
+    match op {
+        Op::Jc => 12,
+        Op::Jn => 13,
+        Op::Jz => 14,
+        Op::Jv => 15,
+        Op::Jmp => 22,
+        Op::Call => 23,
+        Op::Jnc => 28,
+        Op::Jnz => 30,
+        Op::Ret => 31,
+        _ => opcode(op).unwrap(),
+    }
+}
+
+/// Convert validated instructions into physical ROM words.
+pub fn fetch_words(rom: &[Ins]) -> Result<[u64; 256], String> {
+    let mut words = image(rom)?;
+    for (word, ins) in words.iter_mut().zip(rom) {
+        *word = (*word & !31) | fetch_opcode(ins.op);
+    }
+    Ok(words)
 }
 
 /// Pack an opcode in bits 0..4, register A in 5..8, and operand B in
@@ -165,6 +193,23 @@ mod tests {
             }
         }
         panic!("program did not halt at PC {}", m.pc);
+    }
+
+    #[test]
+    fn fetch_opcodes_keep_the_prediction_bit_and_unique_decodes() {
+        use Op::*;
+        let mut seen = [false; 32];
+        for &(op, code, _) in OPCODES {
+            let fetch = fetch_opcode(op);
+            assert!(!seen[fetch as usize], "{op:?}");
+            seen[fetch as usize] = true;
+            assert_eq!(fetch & 16 != 0, matches!(op, Jmp | Call | Ret | Jnz | Jnc));
+            let ins = Ins { op, a: 0, b: 0 };
+            assert_eq!(fetch_words(&[ins]).unwrap()[0], fetch);
+            assert_eq!(rom(&[ins]).unwrap()[0], code as u8);
+        }
+        assert_eq!(fetch_opcode(Jz) ^ fetch_opcode(Jnz), 16);
+        assert_eq!(fetch_opcode(Jc) ^ fetch_opcode(Jnc), 16);
     }
 
     #[test]
