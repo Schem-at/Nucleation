@@ -9,7 +9,7 @@ use super::{
     logic::{Byte, Logic},
 };
 use nucleation_hdl::components::{Bit, Component};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const SCREEN: u8 = 0xf0;
 pub const MUL: u8 = 0xec;
@@ -19,6 +19,7 @@ pub struct Config {
     pub bus: Bus,
     pub size: usize,
     pub multiplier: bool,
+    pub pipeline: bool,
 }
 
 impl Config {
@@ -37,6 +38,7 @@ impl From<Bus> for Config {
             bus,
             size: 8,
             multiplier: false,
+            pipeline: false,
         }
     }
 }
@@ -67,21 +69,39 @@ impl Bus {
     }
 }
 
+// A pipelined ROM produces a horizontal control word. Each distinct
+// predicate crosses the stage boundary once, even when used in several
+// places (e.g. writeback, the cache and the data bus).
 struct Decode<'a> {
     rom: &'a [Ins],
     lines: Vec<Bit>,
+    stage: Option<BTreeMap<Bit, Bit>>,
 }
 impl Decode<'_> {
-    fn when(&self, l: &mut Logic, f: impl Fn(&Ins) -> bool) -> Bit {
+    fn field(&mut self, l: &mut Logic, f: impl Fn(usize, &Ins) -> bool) -> Bit {
         let terms: Vec<_> = self
             .rom
             .iter()
             .zip(&self.lines)
-            .filter_map(|(op, &v)| f(op).then_some(v))
+            .enumerate()
+            .filter_map(|(i, (op, &v))| f(i, op).then_some(v))
             .collect();
-        l.or(&terms)
+        let input = l.or(&terms);
+        let Some(stage) = &mut self.stage else {
+            return input;
+        };
+        if input == l.lo {
+            return input;
+        }
+        let id = stage.len();
+        *stage
+            .entry(input)
+            .or_insert_with(|| l.state::<1>(&format!("issue{id}"))[0])
     }
-    fn byte(&self, l: &mut Logic, f: impl Fn(&Ins) -> u8) -> Byte {
+    fn when(&mut self, l: &mut Logic, f: impl Fn(&Ins) -> bool) -> Bit {
+        self.field(l, |_, x| f(x))
+    }
+    fn byte(&mut self, l: &mut Logic, f: impl Fn(&Ins) -> u8) -> Byte {
         std::array::from_fn(|i| self.when(l, |x| (f(x) >> i) & 1 != 0))
     }
 }
@@ -109,8 +129,17 @@ pub fn build(rom: &[Ins], config: impl Into<Config>) -> Component {
     config.bus = bus;
     let mut l = Logic::new();
     let pc: Byte = l.state("pc");
-    let lines = (0..rom.len()).map(|i| l.eq(&pc, i)).collect();
-    let d = Decode { rom, lines };
+    let fetch = if config.pipeline {
+        l.state("fetch_pc")
+    } else {
+        pc
+    };
+    let lines = (0..rom.len()).map(|i| l.eq(&fetch, i)).collect();
+    let mut d = Decode {
+        rom,
+        lines,
+        stage: config.pipeline.then(BTreeMap::new),
+    };
     let z = l.state::<1>("z")[0];
     let c = l.state::<1>("c")[0];
     let n = l.state::<1>("n")[0];
@@ -134,7 +163,7 @@ pub fn build(rom: &[Ins], config: impl Into<Config>) -> Component {
     }
     let a = l.bus(&a_bus);
     let b = l.bus(&b_bus);
-    let (load, stall, pixels) = memory(&mut l, &d, a, b, config);
+    let (load, stall, pixels) = memory(&mut l, &mut d, a, b, config);
     let sub = d.when(&mut l, |x| matches!(x.op, Sub | Cmp));
     let (sum, carry, overflow) = l.add(a, b, sub);
     let arith = d.when(&mut l, |x| matches!(x.op, Add | Sub | Cmp));
@@ -199,30 +228,118 @@ pub fn build(rom: &[Ins], config: impl Into<Config>) -> Component {
     }
     let nz = l.not(z);
     let nc = l.not(c);
-    let mut take = vec![d.when(&mut l, |x| matches!(x.op, Jmp | Call))];
-    for (op, flag) in [(Jz, z), (Jnz, nz), (Jc, c), (Jnc, nc), (Jn, n), (Jv, v)] {
-        let op = d.when(&mut l, |x| x.op == op);
-        take.push(l.and(op, flag));
-    }
-    let taken = l.or(&take);
-    let target = d.byte(&mut l, |x| if jumps(x.op) { x.b } else { 0 });
-    let branch = l.mux(taken, inc, target);
-    let ret = d.when(&mut l, |x| x.op == Ret);
-    let jump = l.mux(ret, branch, regs[15]);
-    // Fill unused addresses of the 256-word instruction store with HALT.
-    let live = d.when(&mut l, |x| x.op != Halt);
-    let halt = l.not(live);
-    let hold = l.or(&[halt, stall]);
-    let next = l.mux(hold, jump, pc);
-    l.c.next(&pc, &next).unwrap();
+    let conditions = [(Jz, z), (Jnz, nz), (Jc, c), (Jnc, nc), (Jn, n), (Jv, v)];
+    let halt = if config.pipeline {
+        pipeline(&mut l, d, fetch, pc, regs[15], conditions, stall)
+    } else {
+        let mut take = vec![d.when(&mut l, |x| matches!(x.op, Jmp | Call))];
+        for (op, flag) in conditions {
+            let op = d.when(&mut l, |x| x.op == op);
+            take.push(l.and(op, flag));
+        }
+        let taken = l.or(&take);
+        let target = d.byte(&mut l, |x| if jumps(x.op) { x.b } else { 0 });
+        let branch = l.mux(taken, inc, target);
+        let ret = d.when(&mut l, |x| x.op == Ret);
+        let jump = l.mux(ret, branch, regs[15]);
+        // Fill unused addresses of the 256-word instruction store with HALT.
+        let live = d.when(&mut l, |x| x.op != Halt);
+        let halt = l.not(live);
+        let hold = l.or(&[halt, stall]);
+        let next = l.mux(hold, jump, pc);
+        l.c.next(&pc, &next).unwrap();
+        halt
+    };
     l.c.output("pixel", &pixels).unwrap();
     l.c.output("halt", &[halt]).unwrap();
     l.c
 }
 
+// Predict direct transfers and backward branches while fetching. Returns
+// resolve in execute because R15 may be written by the previous instruction.
+// The first stage never reads operands, so a dependent instruction always
+// sees the previous write on the following edge, even for loads and flags.
+fn pipeline(
+    l: &mut Logic,
+    mut d: Decode<'_>,
+    fetch: Byte,
+    pc: Byte,
+    link: Byte,
+    conditions: [(Op, Bit); 6],
+    stall: Bit,
+) -> Bit {
+    let valid = l.state::<1>("exec_valid")[0];
+    let live = d.when(l, |x| x.op != Halt);
+    let stopped = l.not(live);
+    let halt = l.and(valid, stopped);
+    let hold = l.or(&[halt, stall]);
+
+    // The predicted address is a ROM output on the fetch side of the
+    // register. The alternative is part of the registered control word.
+    let prediction = std::array::from_fn(|bit| {
+        let terms: Vec<_> = d
+            .rom
+            .iter()
+            .zip(&d.lines)
+            .enumerate()
+            .filter_map(|(i, (x, &line))| {
+                let predict_taken =
+                    matches!(x.op, Jmp | Call) || (jumps(x.op) && usize::from(x.b) < i);
+                let target = if predict_taken {
+                    x.b
+                } else {
+                    (i as u8).wrapping_add(1)
+                };
+                (target >> bit & 1 != 0).then_some(line)
+            })
+            .collect();
+        l.or(&terms)
+    });
+    let ret = d.when(l, |x| x.op == Ret);
+    let mut misses = vec![ret];
+    for (op, condition) in conditions {
+        let forward = d.field(l, |i, x| x.op == op && usize::from(x.b) >= i);
+        let backward = d.field(l, |i, x| x.op == op && usize::from(x.b) < i);
+        misses.push(l.and(forward, condition));
+        let not_taken = l.not(condition);
+        misses.push(l.and(backward, not_taken));
+    }
+    let flush = l.or(&misses);
+    let alternative = std::array::from_fn(|bit| {
+        d.field(l, |i, x| {
+            if !jumps(x.op) || matches!(x.op, Jmp | Call) {
+                return false;
+            }
+            let target = if usize::from(x.b) < i {
+                (i as u8).wrapping_add(1)
+            } else {
+                x.b
+            };
+            target >> bit & 1 != 0
+        })
+    });
+    let redirect = l.mux(ret, alternative, link);
+    let predicted_or_corrected = l.mux(flush, prediction, redirect);
+    let next_fetch = l.mux(hold, predicted_or_corrected, fetch);
+    l.c.next(&fetch, &next_fetch).unwrap();
+    let next_pc = l.mux(hold, fetch, pc);
+    l.c.next(&pc, &next_pc).unwrap();
+    // On a misprediction zero all side-effect enables. The discarded
+    // fetch can neither halt the processor nor write the cache or a device.
+    let accept = l.not(flush);
+    let next_valid = l.select(hold, accept, valid);
+    l.c.next(&[valid], &[next_valid]).unwrap();
+    for (input, q) in d.stage.unwrap() {
+        let issued = l.and(accept, input);
+        let next = l.select(hold, issued, q);
+        l.c.next(&[q], &[next]).unwrap();
+    }
+    halt
+}
+
 fn memory(
     l: &mut Logic,
-    d: &Decode<'_>,
+    d: &mut Decode<'_>,
     data: Byte,
     pointer: Byte,
     config: Config,
@@ -325,7 +442,7 @@ fn memory(
 // transaction. Reads are side-effect free, including speculated RAM data.
 fn system_bus(
     l: &mut Logic,
-    d: &Decode<'_>,
+    d: &mut Decode<'_>,
     data: Byte,
     io: Byte,
     indexed: Option<(Bit, Byte)>,

@@ -6,6 +6,8 @@ mod isa;
 mod logic;
 #[cfg(feature = "mc-tick")]
 mod physical;
+#[cfg(test)]
+mod pipeline_tests;
 mod screen;
 mod zoom;
 use cpu::{Bus, Config};
@@ -15,6 +17,13 @@ use std::time::Instant;
 fn print_report(name: &str, r: &check::Report) {
     println!("{name}: {} instructions incl HALT, {} edges, {} stalls, {} loads ({} hit), {} stores, RAM {} reads / {} writes, {} MMIO",
         r.instructions,r.edges,r.stalls,r.loads,r.read_hits,r.stores,r.reads,r.writes,r.bypasses);
+    if r.bubbles > 0 {
+        println!(
+            "Pipeline: 1 fill, {} flushes, {:.3} cycles per instruction",
+            r.bubbles - 1,
+            r.edges as f64 / r.instructions as f64
+        );
+    }
     if r.mul_writes + r.mul_reads > 0 {
         println!(
             "Multiplier {} writes / {} reads, display {} accesses",
@@ -71,7 +80,8 @@ fn check_frame(r: &check::Report, size: usize, words: &[u8]) {
 const DEMO: &str = include_str!("multiply.asm");
 const PRODUCTS: [u8; 8] = [0x40, 0x00, 0xc0, 0x80, 0x3f, 0x01, 0xff, 0xeb];
 const HELP: &str = "mandelbrot [--size 8|32|64] [--mmio|--software|--swap-only] [--asm FILE]
-           [--cache] [--wait N] [--blif FILE] [--frame FILE] [--emit-asm FILE] [--physical|--physical-display]
+           [--pipeline] [--cache] [--wait N] [--blif FILE] [--frame FILE] [--emit-asm FILE] [--physical|--physical-display]
+--pipeline overlaps ROM fetch and decode with instruction execution.
 --large aliases --size 32. The 64×64 demo uses MMIO multiplication by default.
 --mmio selects the signed multiplier and runs a four-product demo at 8×8.
 --swap-only keeps the software kernel and replaces just its multiply subroutine.
@@ -82,6 +92,7 @@ benchmarks replay display writes on the corresponding physical lamp panel.
 fn main() -> Result<(), String> {
     let mut source = None;
     let mut args = std::env::args().skip(1);
+    let mut pipeline = false;
     let mut physical = false;
     let mut physical_display = false;
     let mut cache = false;
@@ -109,6 +120,7 @@ fn main() -> Result<(), String> {
                     return Err("choose a single multiplier mode".into());
                 }
             }
+            "--pipeline" => pipeline = true,
             "--physical" => physical = true,
             "--physical-display" => physical_display = true,
             "--cache" => cache = true,
@@ -171,6 +183,7 @@ fn main() -> Result<(), String> {
         bus: bus.for_rom(&rom),
         size,
         multiplier,
+        pipeline,
     };
     println!(
         "{} ROM words, {} RAM bytes, {} multiplier",
@@ -373,6 +386,7 @@ mod tests {
                     },
                     size,
                     multiplier,
+                    pipeline: false,
                 };
                 let c = cpu::build(&rom, config);
                 let report = check::run(&c, &rom, config, |_, _| {});
@@ -412,6 +426,7 @@ mod tests {
                 bus,
                 size: 8,
                 multiplier: true,
+                pipeline: false,
             };
             let r = check::run(&cpu::build(&rom, cfg), &rom, cfg, |_, _| {});
             assert_eq!(r.pixels, PRODUCTS);
@@ -452,6 +467,7 @@ mod tests {
             bus: Bus::Cached { wait: 4 },
             size: 8,
             multiplier: true,
+            pipeline: false,
         };
         let r = check::run(&cpu::build(&rom, cfg), &rom, cfg, |_, _| {});
         assert_eq!(r.pixels, [255, 200, 248, 248, 0, 0, 0, 0]);
@@ -469,6 +485,7 @@ mod tests {
             bus: Bus::Cached { wait: 3 },
             size: 8,
             multiplier: true,
+            pipeline: false,
         };
         let rom = assemble(DEMO).unwrap();
         let r = physical::run(&cpu::build(&rom, cfg), &rom, cfg).unwrap();

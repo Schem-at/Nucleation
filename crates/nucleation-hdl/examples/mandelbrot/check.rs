@@ -10,6 +10,7 @@ pub struct Report {
     pub edges: usize,
     pub instructions: usize,
     pub stalls: usize,
+    pub bubbles: usize,
     pub loads: usize,
     pub stores: usize,
     pub read_hits: usize,
@@ -68,9 +69,18 @@ impl Signals {
             }),
         }
     }
-    fn check(&self, s: &mut Simulator<'_>, m: &Machine, t: usize, halt: bool) {
-        assert_eq!(sample(s, self.pc), m.pc, "PC at edge {t}");
-        assert_eq!(s.bit(self.halt).unwrap(), halt, "HALT at edge {t}");
+    fn check(&self, s: &mut Simulator<'_>, m: &Machine, t: usize, halt: Option<bool>) {
+        if let Some(halt) = halt {
+            assert_eq!(sample(s, self.pc), m.pc, "PC at edge {t}");
+            assert_eq!(s.bit(self.halt).unwrap(), halt, "HALT at edge {t}");
+        } else {
+            assert_eq!(
+                s.read("fetch_pc").unwrap(),
+                u64::from(m.pc),
+                "refetch at edge {t}"
+            );
+            assert!(!s.bit(self.halt).unwrap());
+        }
         for &(i, bits) in &self.regs {
             assert_eq!(sample(s, bits), m.regs[i], "R{i} at edge {t}");
         }
@@ -121,7 +131,28 @@ pub fn run(
         Bus::Cached { wait } => (true, wait, false),
         Bus::Full { cache, wait } => (cache, wait, true),
     };
+    let valid = c.signal("exec_valid");
+    assert_eq!(valid.is_some(), config.pipeline);
+    let mut bubble = config.pipeline;
     loop {
+        if bubble {
+            assert!(
+                !s.bit(valid.unwrap()).unwrap(),
+                "expected bubble at edge {}",
+                report.edges
+            );
+            pins.check(&mut s, &m, report.edges, None);
+            if cache {
+                assert_eq!(s.read("dc.bus_req").unwrap(), 0);
+            }
+            if let Some(en) = panel_en {
+                assert!(!s.bit(en).unwrap());
+            }
+            observe(report.edges, &mut s);
+            s.tick();
+            report.bubbles += 1;
+            report.edges += 1;
+        }
         assert!(
             report.instructions < 10_000_000,
             "instruction limit exceeded at PC {}",
@@ -145,7 +176,14 @@ pub fn run(
         let external = request && (store || !hit);
         let delay = if external && !bypass { wait } else { 0 };
         for part in 0..=delay {
-            pins.check(&mut s, &m, report.edges, ins.op == Op::Halt);
+            if let Some(valid) = valid {
+                assert!(
+                    s.bit(valid).unwrap(),
+                    "unexpected bubble at edge {}",
+                    report.edges
+                );
+            }
+            pins.check(&mut s, &m, report.edges, Some(ins.op == Op::Halt));
             if cache && request {
                 for (name, expected) in [
                     ("dc.hit", hit),
@@ -190,7 +228,25 @@ pub fn run(
                 report.edges += 1;
             }
         }
+        let old_pc = m.pc;
         m.step(rom);
+        bubble = config.pipeline
+            && match ins.op {
+                Op::Ret => true,
+                Op::Jz | Op::Jnz | Op::Jc | Op::Jnc | Op::Jn | Op::Jv => {
+                    let taken = match ins.op {
+                        Op::Jz => m.z,
+                        Op::Jnz => !m.z,
+                        Op::Jc => m.c,
+                        Op::Jnc => !m.c,
+                        Op::Jn => m.n,
+                        Op::Jv => m.v,
+                        _ => unreachable!(),
+                    };
+                    taken != (ins.b < old_pc)
+                }
+                _ => false,
+            };
         report.instructions += 1;
         if m.halted {
             break;
