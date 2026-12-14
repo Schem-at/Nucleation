@@ -15,7 +15,7 @@ use std::fs;
 use wire::{Board, WiringResult};
 
 // The built-in cartridges and a full RAM walk were timed on this layout.
-const PERIOD: u64 = 336;
+const PERIOD: u64 = 320;
 
 fn board(clock: Option<u64>) -> WiringResult<Tile> {
     let mut b = Board(Tile::default());
@@ -23,7 +23,6 @@ fn board(clock: Option<u64>) -> WiringResult<Tile> {
     b.memory()?;
     b.taps(true)?;
     b.signs()?;
-    b.link(8, -38)?;
     b.fixed_control()?;
     b.fixed_feedback()?;
     if let Some(period) = clock {
@@ -53,7 +52,7 @@ fn install(chip: &mut Tile, words: &[u64; 256]) -> WiringResult<usize> {
 const HELP: &str = "mandelbrot --fixed [mandelbrot|fibonacci|sort|matrix|all|--asm FILE|--rom FILE]
     [--period GT] [--external-clock] [--max-edges N] [--emit-rom FILE] [--assemble-only]
 Run physical redstone with a fixed instruction decoder and 256-word ROM.
-The on-board clock runs until HALT. Default 336 GT, in multiples of four.
+The on-board clock runs until HALT. Default 320 GT, in multiples of four.
 --external-clock drives a clock lever for exact timing probes.
 The default is Mandelbrot. Use all to swap programs on one authored board.
 ROM files contain 256 little-endian three-byte words. --assemble-only

@@ -208,12 +208,12 @@ pub fn late(p: &[Option<bool>]) -> bool {
 }
 // Physical pin columns relative to the left edge of the decoder.
 // ROM outputs enter on the left. The incrementer sits on the PC axes.
-// Return-address bits cross under the square lookup on the right.
+// Return bits descend from the B bus in the gaps between address lines.
 pub fn columns() -> Vec<i32> {
     (0..INPUTS)
         .map(|i| match i {
             0..LINK => i as i32,
-            LINK..SIGN_A => (SIGN_A - 1 - i) as i32 + 49,
+            LINK..SIGN_A => (SIGN_A - 1 - i) as i32 + 50,
             SIGN_A => 29,
             SIGN_R => 28,
             _ => INST as i32 - i as i32 - 1,

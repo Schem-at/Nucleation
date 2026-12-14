@@ -177,9 +177,21 @@ pub fn verify(chip: &Tile, code: &[Ins], period: u64, limit: usize) -> Result<Re
         assert_eq!(inputs.len(), INPUTS);
         for (i, &p) in chip.inputs["decode.addr"].iter().enumerate() {
             assert_eq!(get(p), inputs[i], "decoder input {i} at {edge}");
+            let bottom = (p.0, p.1 - super::program::DROP as i32, p.2 - 8);
+            assert_eq!(
+                get(bottom),
+                inputs[i],
+                "address after descent {i} at {edge}"
+            );
         }
         expected = next_control(&rows, &inputs);
         for (j, &p) in chip.outputs["decode.q"].iter().enumerate() {
+            let bottom = (p.0, p.1 - super::program::DROP as i32, p.2 - 3);
+            assert_eq!(
+                get(bottom),
+                expected[j],
+                "control before rise {j} at {edge}"
+            );
             assert_eq!(get(p), expected[j], "decoder output {j} at {edge}");
         }
         assert_eq!(lit(&s, HALT_LAMP), get(q[STOP]), "HALT lamp at {edge}");
