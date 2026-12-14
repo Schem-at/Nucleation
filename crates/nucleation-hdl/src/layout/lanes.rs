@@ -1,5 +1,8 @@
 //! Word-level constraints for repeated gates and separated signal bundles.
+mod axis;
+
 use super::{place::Graph, placement, route::Space, HdlError, Point};
+use axis::Axis;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Connectivity constraints for two blocks joined by parallel words.
@@ -7,7 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Each word lists BLIF drivers in the same bit order as `anchors`.
 #[derive(Debug, Clone)]
 pub struct LaneLayout {
-    /// Distinct vertical panel pins, in ascending or descending row order.
+    /// Distinct panel pins in a uniformly spaced row or column, in either
+    /// bit order. Horizontal words stay flat when both ends are horizontal.
+    /// With mixed endpoints, a connected vertical word can set the stack.
     pub anchors: Vec<String>,
     /// Repeated words per region. Leave both lists empty to infer membership.
     /// Each listed live net must belong to exactly one word.
@@ -16,8 +21,9 @@ pub struct LaneLayout {
     pub regions: [Vec<Vec<String>>; 2],
     /// Each bus has a single driving region. All its bits must be live and
     /// have at least one load in the opposite region. The planner orders
-    /// tracks by fanout, then packs up to three side by side with one block
-    /// of air between tracks. Read physical coordinates from [`BusRun`].
+    /// tracks by fanout. Vertical words pack up to three side by side
+    /// with one block of air between tracks. Horizontal words stack at
+    /// different heights. Read physical coordinates from [`BusRun`].
     pub buses: Vec<Vec<String>>,
 }
 
@@ -102,7 +108,8 @@ pub(super) const PORTFOLIO: [(Point, i32); 11] = [
 pub(super) struct Map {
     pub groups: Vec<Option<(usize, usize, usize)>>,
     rows: Vec<i32>,
-    anchor_z: i32,
+    axis: Axis,
+    center: i32,
     buses: Vec<Vec<usize>>,
     slots: [Vec<Vec<usize>>; 2],
     local_feedback: bool,
@@ -129,17 +136,7 @@ impl Map {
                 .chain(outputs)
                 .position(|p| p == name)
                 .ok_or_else(|| HdlError::Layout(format!("unknown data anchor {name}")))?;
-            anchors.push(pins[i]);
-        }
-        let dz = anchors[0].2;
-        let step = anchors[1].1 - anchors[0].1;
-        if step == 0
-            || anchors.iter().any(|p| p.2 != dz)
-            || anchors.windows(2).any(|w| w[1].1 - w[0].1 != step)
-        {
-            return Err(HdlError::Layout(
-                "anchors must form one regularly spaced vertical column".into(),
-            ));
+            anchors.push(i);
         }
         let inferred;
         let regions = if spec.regions.iter().all(Vec::is_empty) {
@@ -170,15 +167,22 @@ impl Map {
                         if groups[k].replace((side, w, bit)).is_some() {
                             return Err(HdlError::Layout(format!("repeated lane driver {name}")));
                         }
-                        if g.cells[k].span.1 >= step.abs() {
-                            return Err(HdlError::Layout(format!(
-                                "cell {name} exceeds the anchor pitch"
-                            )));
-                        }
                         expanded.entry(j).or_default().push(k);
                     }
                 }
                 slots[side].extend(expanded.into_values());
+            }
+        }
+        let (axis, rows, center) = Axis::choose(g, pins, &anchors, inputs.len(), &groups)?;
+        if axis == Axis::Vertical {
+            let pitch = (rows[1] - rows[0]).abs();
+            for (group, cell) in groups.iter().zip(&g.cells) {
+                if group.is_some() && cell.span.1 >= pitch {
+                    return Err(HdlError::Layout(format!(
+                        "cell {} exceeds the anchor pitch",
+                        cell.vid
+                    )));
+                }
             }
         }
         let mut used = BTreeSet::new();
@@ -221,8 +225,9 @@ impl Map {
         Ok(Self {
             local_feedback,
             groups,
-            rows: anchors.iter().map(|p| p.1).collect(),
-            anchor_z: dz,
+            axis,
+            rows,
+            center,
             buses,
             slots,
         })
@@ -246,6 +251,17 @@ impl Map {
             ..square
         };
         let mut trials = Vec::new();
+        if self.axis == Axis::Horizontal {
+            // A flat bundle turns directly into the region in X. Try
+            // the shortest approach before widening the gate spacing.
+            trials.push(Trial {
+                spacing: (0, 0, 0),
+                clearance: 1,
+                toward_panel: 1,
+                control_gap: 1,
+                ..square
+            });
+        }
         if stacks {
             // The towers occupy the intermediate plane. First leave
             // two extra tracks between gate columns, then add one for
@@ -331,7 +347,8 @@ impl Map {
             return false;
         };
         // Never let the dedicated line bypass an obligatory bus run.
-        self.rows[1] - self.rows[0] == 2
+        self.axis == Axis::Vertical
+            && self.rows[1] - self.rows[0] == 2
             && self.groups[upper] == Some((side, word, bit + 1))
             && self.buses.iter().all(|bus| !bus.contains(&lower))
     }
@@ -343,6 +360,11 @@ impl Map {
         trial: Trial,
         runs: &mut Vec<BusRun>,
     ) -> Vec<Point> {
+        // The slot optimizer works in (bundle rank, bit, travel) order.
+        // Horizontal words run along X, so pack cells with their actual
+        // height across the bundle and their actual depth along the run.
+        let horizontal = self.axis == Axis::Horizontal;
+        let local_size = |(x, y, z)| if horizontal { (y, z, x) } else { (x, y, z) };
         let mut pos = vec![(0, 0, 0); g.cells.len()];
         let rows = self
             .slots
@@ -374,7 +396,7 @@ impl Map {
                 let fixed = usize::from(slot[0] < g.registers.len());
                 count += fixed;
                 for &k in slot {
-                    pitch[fixed] = pitch[fixed].max(sizes[k].0);
+                    pitch[fixed] = pitch[fixed].max(local_size(sizes[k]).0);
                 }
             }
             let first = start(count, cols);
@@ -407,7 +429,7 @@ impl Map {
             .collect();
         let depth = (x - front).max(self.buses.len() as i32 + 2);
         let deep = front + depth;
-        let mid = self.anchor_z;
+        let mid = self.center;
         // Keep the highest fanout words central so the outer tracks
         // incur fewer detours. Physical order is independent of naming.
         let mut loads = vec![0usize; g.cells.len()];
@@ -449,7 +471,12 @@ impl Map {
         runs.sort_by_key(|r| (r.bus, r.bit));
         for (side, slots) in self.slots.iter().enumerate() {
             let cols = slots.len().div_ceil(rows as usize);
-            let dz = slots.iter().flatten().map(|&i| sizes[i].2).max().unwrap();
+            let dz = slots
+                .iter()
+                .flatten()
+                .map(|&i| local_size(sizes[i]).2)
+                .max()
+                .unwrap();
             let mut sites = Vec::new();
             for i in 0..rows as usize * cols {
                 let x = columns[i / cols];
@@ -542,6 +569,42 @@ impl Map {
                 }
             }
         }
+        let deep = if horizontal {
+            // Keep the straight runs on the panel columns. Widen just
+            // the gate rows if a cell is wider than the endpoint pitch.
+            let members = self.slots.iter().flatten().flatten().copied();
+            let left = members.clone().map(|i| pos[i].2).min().unwrap();
+            let stride = self.rows[1] - self.rows[0];
+            let pitch = members
+                .clone()
+                .map(|i| sizes[i].2)
+                .max()
+                .unwrap()
+                .max(stride.abs());
+            let spread = pitch * stride.signum() - stride;
+            let center = spread * (self.rows.len() as i32 - 1) / 2;
+            let world = |(rank, column, travel): Point| {
+                (
+                    front + travel - left,
+                    self.center + rank - front - depth / 2,
+                    column,
+                )
+            };
+            let mut end = 0;
+            for i in members {
+                let bit = self.groups[i].unwrap().2 as i32;
+                let (x, y, z) = world(pos[i]);
+                pos[i] = (x, y, z + bit * spread - center - g.cells[i].span.2 / 2);
+                end = end.max(x + sizes[i].0);
+            }
+            for r in runs.iter_mut() {
+                r.start = g.grid.at(world(g.grid.lattice(r.start)));
+                r.finish = g.grid.at(world(g.grid.lattice(r.finish)));
+            }
+            end
+        } else {
+            deep
+        };
         // Project the constrained gates onto a virtual panel for the
         // remaining graph. Keep actual edge endpoints for orientation and
         // routing. No control cell can consume a slot in a repeated word.
@@ -611,6 +674,32 @@ impl Map {
     }
     pub fn reserve(&self, space: &mut Space, runs: &mut [BusRun]) -> Result<(), HdlError> {
         let grid = space.grid;
+        if self.axis == Axis::Horizontal {
+            let (mut bottom, mut top) = (i32::MAX, i32::MIN);
+            let first = &runs[0];
+            let start = grid.lattice(first.start).0;
+            let end = grid.lattice(first.finish).0;
+            for run in runs {
+                let y = grid.lattice(run.start).1;
+                bottom = bottom.min(y);
+                top = top.max(y);
+                space.trunk(
+                    &run.signal,
+                    grid.lattice(run.start),
+                    grid.lattice(run.finish),
+                    0,
+                )?;
+                let step = (run.finish.0 - run.start.0).signum();
+                run.start.0 += step * 3;
+                run.finish.0 -= step * 3;
+            }
+            // Keep unrelated crossings out of the central ribbon.
+            space.reserve(
+                (start.min(end) + 1, bottom, *self.rows.iter().min().unwrap()),
+                (start.max(end) - 1, top, *self.rows.iter().max().unwrap()),
+            );
+            return Ok(());
+        }
         // A radius of one block around each grid line is available.
         // Pack groups of at most three lanes at pitch two, leaving
         // one empty block between neighboring parallel dust lines.
@@ -634,7 +723,7 @@ impl Map {
         }
         // The wall is only an exclusion zone in the routing graph. All
         // reserved trunk edges remain accessible at their two ends.
-        let mid = self.anchor_z;
+        let mid = self.center;
         space.reserve(
             (3, *self.rows.iter().min().unwrap() - 6, mid - HALF + 1),
             (
@@ -780,9 +869,11 @@ pub(super) fn mark_runs(build: &mut crate::Build, runs: &[BusRun]) -> Result<(),
         "minecraft:pink_concrete",
     ];
     for run in runs {
-        let (x, y, a) = run.start;
-        let b = run.finish.2;
-        for z in a.min(b)..=a.max(b) {
+        let (a, y, b) = run.start;
+        let dx = run.finish.0 - a;
+        let dz = run.finish.2 - b;
+        for i in 0..=dx.abs() + dz.abs() {
+            let (x, z) = (a + i * dx.signum(), b + i * dz.signum());
             let support = build
                 .cells
                 .get_mut(&(x, y - 1, z))

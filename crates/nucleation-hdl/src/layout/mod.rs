@@ -151,8 +151,12 @@ pub fn plan_blif(
 
 /// Plan two regions of repeated logic with a protected channel between them.
 /// The pin panel determines bit order, pitch and alignment. Each bus has a
-/// fixed direction inferred from its driver. Use [`LaneLayout::infer`] for
-/// indexed words or specify both regions for arbitrary net names.
+/// fixed direction inferred from its driver. The channel uses the same
+/// bit axis for every word, including return traffic. A row of anchors
+/// keeps horizontal words flat unless the opposite end supplies a vertical
+/// word instead. A column of anchors sets the vertical stack directly.
+/// Use [`LaneLayout::infer`] for indexed words or specify both regions
+/// for arbitrary net names.
 /// Adjacent ascending stages of `G | (P & C)` can share a carry-cancel
 /// tower on the four-block grid. See [`PlanReport::carry_stacks`] for
 /// the selected tap groups. Timing arcs list the physical inputs to each
