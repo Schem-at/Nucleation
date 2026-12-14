@@ -9,6 +9,8 @@ use crate::{
 
 use std::sync::Arc;
 
+mod fold;
+
 type Product = (Vec<Option<bool>>, Vec<bool>);
 
 /// A horizontal control ROM. Rows are addressed starting at zero. Each
@@ -130,6 +132,37 @@ impl ControlRom {
         self
     }
 
+    /// Stack up to `layers` planes with both ports facing north (Z = 0).
+    /// The top plane is 12 blocks above the next plane. The first rows
+    /// go on the lowest plane. Output positions are unchanged.
+    ///
+    /// Supply one column per address bit, or an empty slice for the usual
+    /// negative columns. Column N places the input lever at (4N, −8, 0).
+    /// Columns must be distinct and in −64..=127. An input may run under
+    /// the outputs. On rows with several output taps, all tested inputs
+    /// must be strictly left of the first tap. A single output can collect
+    /// tests from either side.
+    ///
+    /// Preserve the first `fixed_rows` nonzero terms in order, for example
+    /// to keep late signals near the contacts. Remaining rows may be
+    /// reordered to shorten wires. Pass the number of rows to keep all.
+    ///
+    /// ```
+    /// use nucleation_hdl::ControlRom;
+    /// let table = ControlRom::new(2, vec![vec![true], vec![false], vec![true]])?;
+    /// let tile = table.folded(2, &[-1, 0], 0)?.tile()?;
+    /// assert_eq!(tile.inputs["addr"][1], (0, -8, 0));
+    /// # Ok::<(), nucleation_hdl::HdlError>(())
+    /// ```
+    pub fn folded(
+        self,
+        layers: usize,
+        columns: &[i32],
+        fixed_rows: usize,
+    ) -> Result<Hardware, HdlError> {
+        fold::build(self, layers, columns, fixed_rows)
+    }
+
     /// Take ownership of the component and physical generator.
     pub fn into_hardware(self) -> Hardware {
         self.hardware
@@ -155,25 +188,40 @@ fn track(b: &mut Build, x: i32, y: i32, z: i32, state: &str) -> Result<(), HdlEr
 }
 
 fn plane(table: &Table, from_north: bool) -> Result<Tile, HdlError> {
-    let (bits, width, rows) = (table.bits, table.width, &table.rows);
+    let pins: Vec<_> = (1..=table.bits as i32).map(|i| -4 * i).collect();
+    let side = if from_north { Feed::North } else { Feed::South };
+    sheet(table.width, &table.rows, &pins, side)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Feed {
+    North,
+    South,
+    Stack,
+}
+
+fn sheet(width: usize, rows: &[Product], pins: &[i32], side: Feed) -> Result<Tile, HdlError> {
+    let from_north = side != Feed::South;
 
     let mut t = Tile::default();
     let b = &mut t.build;
     let end = rows.len() as i32 * 3 + 4;
     let north = repeater("south");
     let east = repeater("west");
+    let west = repeater("east");
     // Five rows fit between repeaters. Both decoder tap positions
     // require a spare level of power for the side branch. Position
     // repeaters so that the last side tap is at most 14 dust away.
     let south = repeater("north");
     let pin_z = if from_north { 0 } else { end };
-    for i in 0..bits {
-        let x = -4 * (i as i32 + 1);
-        track(b, x, -8, pin_z, LEVER_OFF)?;
-        t.inputs
-            .entry("addr".into())
-            .or_default()
-            .push((x, -8, pin_z));
+    for (i, &x) in pins.iter().enumerate() {
+        if side != Feed::Stack {
+            track(b, x, -8, pin_z, LEVER_OFF)?;
+            t.inputs
+                .entry("addr".into())
+                .or_default()
+                .push((x, -8, pin_z));
+        }
         let used = |(p, _): &Product| p[i].is_some();
         if from_north {
             let Some(last) = rows.iter().rposition(used) else {
@@ -206,11 +254,15 @@ fn plane(table: &Table, from_north: bool) -> Result<Tile, HdlError> {
         let z = 3 * j as i32 + 4;
         // Each mismatch powers a torch under the same row. A glass step
         // tests a one. A wall torch inverts the test for a zero.
-        let mut start = 0;
+        let first = 4 * word.iter().position(|&v| v).unwrap() as i32;
+        let last = 4 * word.iter().rposition(|&v| v).unwrap() as i32;
+        let mut start = if side == Feed::Stack { first } else { 0 };
+        let mut stop = last;
         for (i, &test) in addr.iter().enumerate() {
             let Some(expect) = test else { continue };
-            let x = -4 * (i as i32 + 1);
-            start = x + 2;
+            let x = pins[i];
+            start = start.min(x + 2);
+            stop = stop.max(x + 2);
             if expect {
                 put(b, x + 1, -8, z, GLASS)?;
                 put(b, x + 1, -7, z, DUST)?;
@@ -228,10 +280,17 @@ fn plane(table: &Table, from_north: bool) -> Result<Tile, HdlError> {
             put(b, x + 2, -7, z, GATE)?;
             put(b, x + 2, -6, z, TORCH)?;
         }
-        // Restore before the first data column. Stops at the last one.
-        let last = 4 * word.iter().rposition(|&v| v).unwrap() as i32;
-        for x in start..=last {
-            track(b, x, -4, z, if (x + 1) % 16 == 0 { &east } else { DUST })?;
+        // All taps are at even X. Restore between them at odd X. A
+        // single tap can also receive mismatch signals from its right.
+        for x in start..=stop {
+            let block = if x > last && (x - 1) % 16 == 0 {
+                &west
+            } else if x < last && (x + 1) % 16 == 0 {
+                &east
+            } else {
+                DUST
+            };
+            track(b, x, -4, z, block)?;
         }
         // A programmed tap lights its output only when this address
         // matches. Unprogrammed intersections are completely empty.
@@ -249,7 +308,11 @@ fn plane(table: &Table, from_north: bool) -> Result<Tile, HdlError> {
     }
     for (i, last) in ends.into_iter().enumerate() {
         let x = 4 * i as i32;
-        t.outputs.entry("q".into()).or_default().push((x, 0, 0));
+        if side != Feed::Stack {
+            t.outputs.entry("q".into()).or_default().push((x, 0, 0));
+        } else if last == 0 {
+            continue;
+        }
         for z in 0..=last.max(1) {
             track(b, x, 0, z, if z % 15 == 1 { &north } else { DUST })?;
         }
