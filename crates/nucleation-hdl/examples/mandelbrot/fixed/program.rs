@@ -181,12 +181,13 @@ impl Board {
         for i in 0..8_i32 {
             let x = self.0.inputs["decode.addr"][LINK + i as usize].0 + 2;
             let y = i * 2;
-            self.rep((x, y, -5), "north")?;
-            self.riser((x, y, -4), 1, 0, 14 - y)?;
-            self.rep((x, 14, -3), "north")?;
-            self.riser((x, 14, -2), 0, 1, 9)?;
-            self.on((x, 24, 0), DUST)?;
-            self.path("link", &[(x, 24, 0), (x, 24, 11)], true, true)?;
+            let lane = super::datapath::link_lane(x);
+            self.rep((x, y, lane + 1), "north")?;
+            self.riser((x, y, lane + 2), 1, 0, 14 - y)?;
+            self.rep((x, 14, lane + 3), "north")?;
+            self.riser((x, 14, lane + 4), 0, 1, 9)?;
+            self.on((x, 24, lane + 6), DUST)?;
+            self.path("link", &[(x, 24, lane + 6), (x, 24, 11)], true, true)?;
             let mut steps = vec![(x, 24, 11)];
             for k in 0..6 {
                 let h = 24 - k * 11;

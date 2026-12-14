@@ -1,12 +1,15 @@
 //! Bring the sign of operand A and of the writeback word to the decoder.
 //! The B sign already reaches it through bit 7 of the return address.
-use super::wire::*;
+use super::{
+    datapath::{STORE_X, STORE_Z},
+    wire::*,
+};
 use nucleation_hdl::pla::DUST;
 
 impl Board {
     pub fn signs(&mut self) -> WiringResult {
         // Take the result sign adjacent to the common register data input.
-        // Clear the return at Z=16, then drop between the register
+        // Clear the westbound return rail, then drop between the register
         // file and the NZ tower. Cross both flag wires from above.
         let x = -12;
         self.rep((x, 14, 1), "north")?;
@@ -42,18 +45,16 @@ impl Board {
         )?;
         self.on((0, -42, 101), DUST)?;
 
-        self.path("sign", &[(66, 14, 6), (66, 14, 9)], true, true)?;
+        let src = STORE_X - 2;
+        let lane = STORE_Z + 1;
+        self.rep((src, 14, lane), "north")?;
 
         // Operand A crosses above the nonzero bus before descending
         // on the far side of the register file.
-        let (src, tap, top, lane, x, pin) = (66, 10, 20, 12, -14, 2);
-        self.riser((src, 14, tap), -1, 0, top - 14)?;
-        self.path(
-            "sign",
-            &[(src, top, tap), (src, top, lane), (x, top, lane)],
-            true,
-            false,
-        )?;
+        let (tap, top, x, pin) = (lane + 1, 20, -14, 2);
+        self.riser((src, 14, tap), -1, 0, top - 15)?;
+        self.on((src - 1, top, lane), DUST)?;
+        self.path("sign", &[(src - 1, top, lane), (x, top, lane)], true, false)?;
         let mut stairs = vec![(x, top, lane)];
         let (mut y, mut z) = (top, lane);
         for i in 0..4 {

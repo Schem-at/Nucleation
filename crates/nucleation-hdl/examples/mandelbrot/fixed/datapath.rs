@@ -7,8 +7,30 @@ use super::{
 };
 use nucleation_hdl::{pla::DUST, Memory};
 
-pub const ALU: AluColumns = AluColumns::at(120);
-const RETURN_Z: i32 = 16;
+// Keep the control strip east of the RAM address bits. Only the three
+// scalar controls and the output enable need to travel back to the ALU.
+pub const ALU: AluColumns = AluColumns {
+    x: 60,
+    sub: 104,
+    copy: 108,
+    logic: 112,
+    mask: 116,
+};
+const FORK: i32 = 49;
+pub(super) const STORE_Z: i32 = 11;
+pub(super) const STORE_X: i32 = FORK + 3;
+const LINK_TURN: i32 = 85;
+const LINK_IN: i32 = -10;
+const LINK_OUT: i32 = -6;
+const RETURN_Z: i32 = 17;
+
+pub(super) fn link_lane(x: i32) -> i32 {
+    if x < LINK_TURN {
+        LINK_IN
+    } else {
+        LINK_OUT
+    }
+}
 
 impl Board {
     // Leave every even X available as a dust tap. Separate the refresh
@@ -32,40 +54,67 @@ impl Board {
     }
 
     pub fn fixed_core(&mut self) -> WiringResult {
-        self.execution_units(Memory::register_file().compact(), &ALU)?;
-        // Parallel stacks make both 90 degree turns without reordering
-        // the bits. A branches to store data and B to the address mux.
-        for (net, port, side, turn) in [("a", "file.q0", 1, 106), ("b", "file.q1", -1, 108)] {
+        self.execution_units(
+            Memory::register_file().compact(),
+            &ALU,
+            6,
+            Some([(48, 42), (60, 38), (76, 34)]),
+        )?;
+
+        // Face both operand stacks into the three columns between the units.
+        // The register output diodes also drive the outward-facing forks.
+        for (net, port) in [("a", "file.q0"), ("b", "file.q1")] {
             let (src, _, from_z) = self.0.outputs[port][0];
             let (dest, _, z) = self.0.inputs[&format!("alu.{net}")][0];
-            let lane = 6 * side;
-            self.bus(
-                net,
-                &[(src, from_z), (50, from_z), (50, lane), (61, lane)],
-                true,
-                true,
-            )?;
-            self.rail(net, lane, 62, 105, 77)?;
-            self.bus(
-                net,
-                &[(105, lane), (turn, lane), (turn, z), (dest, z)],
-                false,
-                true,
-            )?;
+            self.direct_bus(net, &[(src, from_z), (FORK, from_z), (FORK, z), (dest, z)])?;
         }
 
-        // The gate and literal taps enter from opposite sides. None of
-        // these drivers can energize another source through the rail.
-        let mask = ALU.mask;
-        let result = mask + 2;
+        // Send A to the store risers. B feeds the indirect address and
+        // return link. Keep its first bend as dust until the diode at X=53.
+        let a = self.0.outputs["file.q0"][0].2;
+        let b = self.0.outputs["file.q1"][0].2;
         self.bus(
-            "result",
-            &[(self.0.outputs["alu.y"][0].0, 0), (result, 0), (result, 4)],
+            "store-tap",
+            &[(FORK, a), (FORK, STORE_Z), (STORE_X - 1, STORE_Z)],
             true,
             true,
         )?;
-        self.gate("block_alu", mask, 5)?;
-        self.bus("result", &[(result, 5), (result, RETURN_Z - 1)], true, true)?;
+        self.rail("store-tap", STORE_Z, STORE_X, 81, 65)?;
+        self.bus(
+            "link-tap",
+            &[(FORK, b), (FORK, LINK_IN), (53, LINK_IN)],
+            false,
+            true,
+        )?;
+        self.rail("link-tap", LINK_IN, 54, 81, 69)?;
+        self.bus(
+            "link-tap",
+            &[
+                (81, LINK_IN),
+                (LINK_TURN, LINK_IN),
+                (LINK_TURN, LINK_OUT),
+                (89, LINK_OUT),
+            ],
+            false,
+            true,
+        )?;
+        self.rail("link-tap", LINK_OUT, 90, 103, 103)?;
+
+        // The gate and literal taps enter from opposite sides. None of
+        // these drivers can energize another source through the rail.
+        let mask = 84;
+        let gate_z = 8;
+        let result = mask + 2;
+        let (out, _, z) = self.0.outputs["alu.y"][0];
+        self.direct_bus("result", &[(out, z), (result, z), (result, gate_z - 1)])?;
+        self.turn_control("block_alu", ALU.mask, (mask, 30), (-15, gate_z + 1))?;
+        self.gate_column(mask, gate_z)?;
+        self.bus(
+            "result",
+            &[(result, gate_z), (result, RETURN_Z - 1)],
+            false,
+            true,
+        )?;
         for (i, x) in LITERALS.into_iter().enumerate() {
             self.climb(
                 "literal",
@@ -75,7 +124,7 @@ impl Board {
                 true,
             )?;
         }
-        self.rail("write", RETURN_Z, LITERALS[7], -17, result - 1)?;
+        self.rail("write", RETURN_Z, LITERALS[7], -17, LITERALS[7] - 5)?;
         self.bus("data", &[(-19, 0), (-5, 0)], false, true)
     }
 
@@ -100,7 +149,8 @@ impl Board {
             false,
         )?;
         self.on((-8, 18, 8), DUST)?;
-        self.flag_line("nonzero", (-8, 18, 8), -8, -8, Some(RETURN_Z))?;
-        self.carry_line(Some(RETURN_Z))
+        self.flag_line("nonzero", (-8, 18, 8), -8, -8, Some(RETURN_Z - 1))?;
+        // Clear the B feedback tower before turning toward the decoder.
+        self.carry_line(5, Some(RETURN_Z - 1))
     }
 }

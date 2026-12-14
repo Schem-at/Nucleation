@@ -85,13 +85,13 @@ impl Board {
             false,
         )?;
         self.flag_line("nonzero", (194, 18, 8), 183, -8, None)?;
-        self.carry_line(None)
+        self.carry_line(3, None)
     }
 
-    pub fn carry_line(&mut self, crossing: Option<i32>) -> WiringResult {
+    pub fn carry_line(&mut self, offset: i32, crossing: Option<i32>) -> WiringResult {
         let (x, y, z) = self.0.outputs["alu.y"][8];
-        let tap = (x + 3, y, -12);
-        self.path("carry", &[(x, y, z), (x + 3, y, z), tap], true, false)?;
+        let tap = (x + offset, y, -12);
+        self.path("carry", &[(x, y, z), (tap.0, y, z), tap], true, false)?;
         self.flag_line("carry", tap, x, -4, crossing)
     }
 }

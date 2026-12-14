@@ -103,6 +103,17 @@ impl Board {
     // Run along rectilinear segments, with a ramp where the height changes.
     // Path includes the original contact. The source belongs to the caller.
     pub fn path(&mut self, name: &str, points: &[Point], first: bool, last: bool) -> WiringResult {
+        self.path_with_span(name, points, first, last, 12)
+    }
+
+    fn path_with_span(
+        &mut self,
+        name: &str,
+        points: &[Point],
+        first: bool,
+        last: bool,
+        span: usize,
+    ) -> WiringResult {
         let mut steps = vec![points[0]];
         for pair in points.windows(2) {
             let [(x, y, z), (a, b, c)] = [pair[0], pair[1]];
@@ -130,7 +141,7 @@ impl Board {
             if drive && (!flat || !straight) {
                 return Err(err(format!("no straight lead {name} {p:?}")));
             }
-            let b = if drive || flat && straight && age >= 12 {
+            let b = if drive || flat && straight && age >= span {
                 age = 0;
                 repeater(face(prev, p))
             } else {
@@ -166,8 +177,25 @@ impl Board {
         first: bool,
         last: bool,
     ) -> WiringResult {
+        self.bus_with_span(name, points, first, last, 12)
+    }
+
+    // A diode at each end isolates both loads. Use the entire dust budget
+    // between them. General routes leave room for bends and side taps.
+    pub fn direct_bus(&mut self, name: &str, points: &[(i32, i32)]) -> WiringResult {
+        self.bus_with_span(name, points, true, true, 15)
+    }
+
+    fn bus_with_span(
+        &mut self,
+        name: &str,
+        points: &[(i32, i32)],
+        first: bool,
+        last: bool,
+        span: usize,
+    ) -> WiringResult {
         for bit in 0..8 {
-            self.path(
+            self.path_with_span(
                 &format!("{name}[{bit}]"),
                 &points
                     .iter()
@@ -175,6 +203,7 @@ impl Board {
                     .collect::<Vec<_>>(),
                 first,
                 last,
+                span,
             )?;
         }
         Ok(())

@@ -10,8 +10,8 @@ pub const ORIGIN: i32 = -112;
 pub const fn idx(x: i32) -> usize {
     ((x - ORIGIN) / 4) as usize
 }
-// Fit the immediate byte between the existing ALU control columns.
-pub const LITERALS: [i32; 8] = [112, 116, 120, 124, 128, 136, 140, 148];
+// The immediate byte follows the four adjacent ALU controls.
+pub const LITERALS: [i32; 8] = [120, 124, 128, 132, 136, 140, 144, 148];
 pub const WIDTH: usize = idx(LITERALS[7]) + 1;
 pub const FETCH: usize = 0;
 pub const FLUSH: usize = 8;

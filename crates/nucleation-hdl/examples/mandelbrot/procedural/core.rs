@@ -1,6 +1,6 @@
 //! Eight two-high lanes carry both operands, gated functional-unit results
-//! and the common return word. Controls below the array use the same X
-//! columns as the instruction register. All positions are in blocks.
+//! and the common return word. Controls can turn below the array so a
+//! unit need not sit directly over its instruction register columns.
 use super::wire::*;
 use nucleation_hdl::{
     pla::{repeater, DUST},
@@ -77,18 +77,66 @@ impl Board {
         }
         Ok(())
     }
-    fn controls(&mut self, pins: &AluColumns) -> WiringResult {
+    // Drive a remote contact from the control strip. Each bend has its own
+    // Z lane on the shelf below the register file and the ALU.
+    pub fn turn_control(
+        &mut self,
+        name: &str,
+        from: i32,
+        bend: (i32, i32),
+        target: (i32, i32),
+    ) -> WiringResult {
+        let (col, lane) = bend;
+        let (h, z) = target;
+        let shelf = -19;
+        let ramp = lane - 4;
+        self.climb(name, from, (BASE, FRONT), (shelf, lane + 1), true)?;
+        self.path(
+            name,
+            &[
+                (from, shelf, lane + 1),
+                (from, shelf, lane),
+                (col, shelf, lane),
+                (col, shelf, ramp + 1),
+            ],
+            false,
+            true,
+        )?;
+        self.path(
+            name,
+            &[
+                (col, shelf, ramp + 1),
+                (col, shelf, ramp),
+                (col, h, ramp - (h - shelf)),
+                (col, h, z),
+            ],
+            false,
+            true,
+        )
+    }
+
+    fn controls(&mut self, pins: &AluColumns, bends: Option<[(i32, i32); 3]>) -> WiringResult {
         self.bank_controls()?;
         // Deliver the three scalar ALU controls to their original lever contacts.
-        for (x, name, dx, dz) in [
+        for (i, (src, name, dx, dz)) in [
             (pins.sub, "sub", -1, 0),
             (pins.copy, "copy", -1, 0),
             (pins.logic, "logic", 0, -1),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let (tx, ty, tz) = self.0.inputs[&format!("alu.{name}")][0];
             let (a, b) = (tx + 2 * dx, tz + 2 * dz);
             let h = ty - 14;
-            self.climb(name, x, (BASE, FRONT), (h, b + 6), true)?;
+            let target = (h, b + 6);
+            let (x, step) = if let Some(turns) = bends {
+                self.turn_control(name, src, turns[i], target)?;
+                (turns[i].0, (dx, dz))
+            } else {
+                self.climb(name, src, (BASE, FRONT), target, true)?;
+                (src, (-1, 0))
+            };
             self.on((x, h, b + 5), DUST)?;
             self.on((x, h, b + 4), DUST)?;
             self.path(
@@ -97,7 +145,7 @@ impl Board {
                 false,
                 true,
             )?;
-            self.riser((a, h, b), -1, 0, 14)?;
+            self.riser((a, h, b), step.0, step.1, 14)?;
             self.rep(
                 (tx + dx, ty, tz + dz),
                 if dx == -1 { "west" } else { "north" },
@@ -112,8 +160,12 @@ impl Board {
     // Invert an active-high select once for the entire column. One glass stair
     // serves all eight side taps, each restored to full strength.
     pub fn gate(&mut self, name: &str, col: i32, z: i32) -> WiringResult {
-        let x = col + 2;
         self.climb(name, col, (BASE, FRONT), (-15, z + 1), true)?;
+        self.gate_column(col, z)
+    }
+
+    pub fn gate_column(&mut self, col: i32, z: i32) -> WiringResult {
+        let x = col + 2;
         for dy in -15..0 {
             self.put(
                 (col, dy, z),
@@ -143,21 +195,27 @@ impl Board {
 
         Ok(())
     }
-    pub fn execution_units(&mut self, registers: Memory, pins: &AluColumns) -> WiringResult {
+    pub fn execution_units(
+        &mut self,
+        registers: Memory,
+        pins: &AluColumns,
+        z: i32,
+        bends: Option<[(i32, i32); 3]>,
+    ) -> WiringResult {
         let rf = registers.word_width(8).depth(16).build()?.tile()?;
         self.0.place("file", &rf, (0, 0, 0))?;
         let alu = Alu::new().word_width(9).build()?.tile()?;
-        self.0.place("alu", &mirror(alu, 1, -1), (pins.x, 0, 3))?;
+        self.0.place("alu", &mirror(alu, 1, -1), (pins.x, 0, z))?;
         // The extra zero-extended slice exposes carry for ADD and borrow for SUB.
         for key in ["alu.a", "alu.b"] {
             let p = self.0.inputs[key][8];
             self.0.build.cells.remove(&p);
         }
-        self.controls(pins)
+        self.controls(pins, bends)
     }
 
     pub fn local_core(&mut self) -> WiringResult {
-        self.execution_units(Memory::register_file(), &LOCAL_ALU)?;
+        self.execution_units(Memory::register_file(), &LOCAL_ALU, 3, None)?;
         self.bus("a", &[(61, 6), (70, 6)], true, false)?;
         self.bus("b", &[(61, -6), (144, -6), (144, 0), (148, 0)], true, true)?;
         self.bus("a", &[(132, 6), (142, 6), (142, 3), (148, 3)], true, true)?;

@@ -2,7 +2,11 @@
 //! buses. The upper three address bits extend each tile's word decoder,
 //! so only one word in the whole array can drive the readback bus.
 //! Addresses F0..F7 are regular readable bytes with lamps in their outputs.
-use super::{core::*, wire::*};
+use super::{
+    core::*,
+    datapath::{STORE_X, STORE_Z},
+    wire::*,
+};
 use nucleation_hdl::{
     hardware::Point,
     pla::{repeater, DUST, TORCH},
@@ -36,6 +40,15 @@ fn page_no(n: i32) -> i32 {
         6 => 0,
         _ => n,
     }
+}
+
+// Physical contacts shared by the layout and the per-edge verifier.
+pub(super) fn store_input(bank: i32, bit: i32) -> Point {
+    (START + bank * STEP, 2 * bit, BODY + 5)
+}
+
+pub(super) fn address_output(bit: i32) -> Point {
+    (ADDRESS + 4 * bit, -31, -28)
 }
 
 /// Probe the locked repeater, least significant bit at the bottom.
@@ -120,7 +133,7 @@ impl Board {
             }
         }
         for i in 0..8 {
-            self.put((ox, 2 * i, BODY + 5), &repeater("south"))?;
+            self.put(store_input(bank, i), &repeater("south"))?;
         }
         // A branch off this dust clocks the local pulse suppressor. A
         // repeater here would keep the write window open across the
@@ -296,11 +309,12 @@ impl Board {
                     (x + 2, -4, -22),
                     (x + 2, -4, -19),
                     (x + 2, -14, -9),
-                    (x + 2, -14, -5),
-                    (x, -14, -5),
-                    (x, -24, -15),
-                    (x, -24, -18),
-                    (x, -31, -25),
+                    // Turn before the logic control riser.
+                    (x + 2, -14, -7),
+                    (x, -14, -7),
+                    (x, -24, -17),
+                    (x, -24, -19),
+                    (x, -31, -26),
                     (x, -31, -27),
                 ],
                 true,
@@ -316,7 +330,7 @@ impl Board {
             } else {
                 -47 - 4 * (i - 5)
             };
-            self.path("address", &[(x, -31, -28), (x, -31, z + 1)], true, true)?;
+            self.path("address", &[address_output(i), (x, -31, z + 1)], true, true)?;
             let level = CONTROL_Y + (4 - i).max(0) * 2;
             self.riser((x, -31, z), 0, -1, level + 31)?;
             self.control_line(x, 10 + 4 * i, z, level)?;
@@ -333,12 +347,17 @@ impl Board {
     fn databus(&mut self) -> WiringResult {
         for i in 0..8 {
             let h = 2 * i;
-            let x = ADDRESS + 4 * i;
-            self.rep((x, h, 5), "south")?;
-            self.riser((x, h, 4), 1, 0, 14 - h)?;
-            self.rep((x, 14, 3), "south")?;
-            self.riser((x, 14, 2), 1, 0, 8)?;
-            self.path("a", &[(x, 22, 2), (x, 22, -22)], true, false)?;
+            let x = STORE_X + 4 * i;
+            let z = STORE_Z + 4;
+            self.rep((x, h, STORE_Z + 1), "north")?;
+            self.riser((x, h, STORE_Z + 2), 1, 0, 14 - h)?;
+            self.rep((x, 14, z - 1), "north")?;
+            // Fold the last pair of steps along Z to avoid a side contact
+            // with the B link. Cross over the ALU and descend into RAM.
+            self.riser((x, 14, z), 1, 0, 6)?;
+            self.on((x, 21, z + 1), DUST)?;
+            self.on((x, 22, z), DUST)?;
+            self.path("a", &[(x, 22, z), (x, 22, -22)], true, false)?;
             self.descent(x, 22, -22, h, DAT + 1)?;
             self.on((x, h, DAT), DUST)?;
             for sign in [-1, 1] {
