@@ -2,9 +2,8 @@
 use super::{fold, put, Build, HdlError, Tile, GLASS};
 use crate::pla::{repeater, DUST, LEVER_OFF};
 
-// The last section must be twelve blocks high. Otherwise the output
-// landing at Y = -8 touches an input lever in the same column. Earlier
-// sections can be eight or twelve blocks high.
+// The top twelve blocks carry the address across the output tower.
+// Lower flights of the descending stairs may be eight or twelve high.
 fn sections(drop: usize) -> Result<Vec<i32>, HdlError> {
     if drop != 12 && (!(20..=3072).contains(&drop) || !drop.is_multiple_of(4)) {
         return Err(HdlError::Layout(
@@ -41,7 +40,7 @@ pub(super) fn lower(rom: super::Hardware, drop: usize) -> Result<super::Hardware
             t.build.cells.insert((x, base + y, -3 - z), block);
         }
         for &(x, _, _) in &table.outputs["q"] {
-            rise(&mut t.build, x, base, &heights)?;
+            rise(&mut t.build, x, base)?;
             t.outputs.entry("q".into()).or_default().push((x, 0, 0));
         }
         for &(x, _, _) in &table.inputs["addr"] {
@@ -57,34 +56,65 @@ fn line(b: &mut Build, x: i32, y: i32, z: i32, block: &str) -> Result<(), HdlErr
     put(b, x, y, z, block)
 }
 
-// Rise on glass. Each repeater drives at most 15 dust, including
-// both turns. Two spare columns carry the zigzag past the upper inputs.
-fn rise(b: &mut Build, x: i32, mut y: i32, heights: &[i32]) -> Result<(), HdlError> {
-    let south = repeater("north");
-    for z in -2..=0 {
-        line(b, x, y, z, DUST)?;
+// The folded plane's last repeater drives seven dust to the contact.
+// Use its eight remaining positions to climb towards the first tower.
+// A drop of twelve needs only the final tower, so feed it horizontally.
+fn rise(b: &mut Build, x: i32, mut y: i32) -> Result<(), HdlError> {
+    const TOP: i32 = -12;
+    const STEP: i32 = 14;
+
+    // Work backwards from the fixed upper flight to choose which side
+    // to enter. Each intermediate flight crosses to the opposite tower.
+    let climb = y < TOP;
+    let start = if climb { y + 8 } else { y };
+    let flights = (TOP - start + STEP - 1) / STEP;
+    let mut side = 2 * (flights % 2);
+    for dx in 1..=side {
+        y += 1;
+        line(b, x + dx, y, -3, DUST)?;
     }
-    line(b, x, y, 1, &south)?;
-    for &height in heights {
-        line(b, x, y, 2, DUST)?;
-        line(b, x, y, 3, &south)?;
-        line(b, x, y, 4, DUST)?;
-        line(b, x + 1, y + 1, 4, DUST)?;
-        for j in 2..=height - 2 {
-            line(b, x + 2, y + j, 4 + j % 2, DUST)?;
+    for z in -2..=3 {
+        y += i32::from(climb);
+        line(b, x + side, y, z, DUST)?;
+    }
+    // Entering on the near side leaves two steps in the first climb.
+    if y < start {
+        line(b, x, y + 1, 4, DUST)?;
+        line(b, x, y + 2, 3, DUST)?;
+        y += 2;
+    }
+
+    // One flat landing and up to 14 rises exhaust a repeater's reach.
+    // Even heights bring each glass zigzag back to the diode at Z = 3.
+    while y < TOP {
+        let height = (TOP - y).min(STEP);
+        let facing = if side == 0 { "west" } else { "east" };
+        line(b, x + 1, y, 3, &repeater(facing))?;
+        side = 2 - side;
+        for j in 0..=height {
+            line(b, x + side, y + j, 3 + j % 2, DUST)?;
         }
         y += height;
-        line(b, x + 2, y - 1, 3, DUST)?;
-        line(b, x + 2, y, 2, DUST)?;
-        line(b, x + 1, y, 2, DUST)?;
     }
-    line(b, x, y, 2, DUST)?;
-    line(b, x, y, 1, &repeater("south"))?;
-    line(b, x, y, 0, DUST)
+
+    // Leave room for address wiring at Y = -8 approaching through
+    // Z = 2. Turn back towards the output above the crossing.
+    debug_assert_eq!(side, 0);
+    line(b, x + 1, TOP, 3, &repeater("west"))?;
+    line(b, x + 2, TOP, 3, DUST)?;
+    for j in 1..=9 {
+        line(b, x + 2, TOP + j, 5 - j % 2, DUST)?;
+    }
+    line(b, x + 2, -2, 3, DUST)?;
+    line(b, x + 2, -1, 2, DUST)?;
+    line(b, x + 1, 0, 2, DUST)?;
+    line(b, x, 0, 2, DUST)?;
+    line(b, x, 0, 1, &repeater("south"))?;
+    line(b, x, 0, 0, DUST)
 }
 
 // The falling address needs solid treads. The input and output can
-// use the same X column because all descending steps stay at Z >= 7.
+// use the same X column because all descending steps stay at Z >= 6.
 fn tread(b: &mut Build, x: i32, y: i32, z: i32) -> Result<(), HdlError> {
     put(b, x, y - 1, z, "minecraft:light_gray_concrete")?;
     put(b, x, y, z, DUST)
@@ -96,16 +126,18 @@ fn descend(b: &mut Build, x: i32, bottom: i32, heights: &[i32]) -> Result<(), Hd
         .cells
         .get_mut(&(x, bottom, -3))
         .expect("folded input contact");
-    *slot = north.clone();
-    for z in -2..=6 {
+    // Run the last leg straight into the repeater inside the table.
+    // It is twelve dust from the lowest stair repeater.
+    *slot = DUST.into();
+    for z in -2..=5 {
         line(b, x, bottom, z, DUST)?;
     }
     let mut y = bottom;
     for &height in heights {
-        tread(b, x, y, 7)?;
-        line(b, x, y, 8, &north)?;
+        tread(b, x, y, 6)?;
+        line(b, x, y, 7, &north)?;
+        line(b, x, y, 8, DUST)?;
         line(b, x, y, 9, DUST)?;
-        line(b, x, y, 10, DUST)?;
         y += height;
         let steps: &[(i32, i32)] = if height == 8 {
             &[
@@ -122,11 +154,10 @@ fn descend(b: &mut Build, x: i32, bottom: i32, heights: &[i32]) -> Result<(), Hd
             &fold::STAIRS
         };
         for (j, &(dx, dz)) in steps.iter().enumerate() {
-            tread(b, x + dx, y - 1 - j as i32, 7 + dz)?;
+            tread(b, x + dx, y - 1 - j as i32, 6 + dz)?;
         }
     }
-    tread(b, x, y, 7)?;
-    line(b, x, y, 6, DUST)?;
+    tread(b, x, y, 6)?;
     line(b, x, y, 5, LEVER_OFF)
 }
 
@@ -158,6 +189,48 @@ mod tests {
 
     #[cfg(feature = "mc-tick")]
     #[test]
+    fn tower_turnaround_and_adjacent_wire_stay_independent() {
+        use crate::verify::simulate;
+
+        // One input and its identical output share the same column.
+        // The 32-block drop formerly needed 286 blocks and 32 ticks.
+        let mut tile = ControlRom::new(1, vec![vec![false], vec![true]])
+            .unwrap()
+            .folded_below(1, &[0], 0, 32)
+            .unwrap()
+            .tile()
+            .unwrap();
+        assert_eq!(tile.inputs["addr"], [(0, -8, 5)]);
+        assert_eq!(tile.outputs["q"], [(0, 0, 0)]);
+        assert!(tile.build.cells.len() <= 258);
+
+        // A second line can approach the address level between columns.
+        // At this height a tower on Z = 3 would short to the line.
+        line(&mut tile.build, 2, -8, 1, LEVER_OFF).unwrap();
+        line(&mut tile.build, 2, -8, 2, DUST).unwrap();
+        let mut sim = simulate(&tile.build, 1000).unwrap();
+        sim.sim.discard_recording();
+        for adjacent in [false, true] {
+            if adjacent {
+                sim.use_block(2, -8, 1);
+                assert!(sim.settle(100));
+                assert!(!sim.on(0, 0, 0));
+            }
+            for expected in [true, false] {
+                sim.use_block(0, -8, 5);
+                sim.run_gt(6);
+                assert_eq!(sim.on(0, -40, -3), expected);
+                sim.run_gt(14);
+                assert_eq!(sim.on(0, -32, -3), expected);
+                sim.run_gt(6);
+                assert_eq!(sim.on(0, 0, 0), expected);
+                assert_eq!(sim.on(2, -8, 2), adjacent);
+            }
+        }
+    }
+
+    #[cfg(feature = "mc-tick")]
+    #[test]
     fn signals_cross_on_shared_columns() {
         use crate::verify::simulate;
         // Both buses use the same four X columns. Change several bits
@@ -171,7 +244,7 @@ mod tests {
                 (input, output)
             })
             .collect();
-        for drop in [12, 20, 24, 28, 32, 36, 56] {
+        for drop in [12, 20, 24, 28, 32, 36, 40, 48, 56, 64, 76] {
             let tile = ControlRom::patterns(4, terms.clone())
                 .unwrap()
                 .folded_below(2, &[3, 2, 1, 0], 0, drop)

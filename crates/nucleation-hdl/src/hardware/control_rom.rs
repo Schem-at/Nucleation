@@ -169,8 +169,10 @@ impl ControlRom {
     /// Place the [folded table](Self::folded) below its ports, extending
     /// toward negative Z. This leaves room for a datapath directly above
     /// the logic. Output `q[i]` is at (4i, 0, 0) and faces negative Z.
-    /// Address levers are at (4 × column, −8, 5). Leave Z = 0..10 clear
-    /// for the folded connections between the table and its contacts.
+    /// Address levers are at (4 × column, −8, 5). Reserve Z = 0..=9 for
+    /// the connections between the table and its contacts. Address bits
+    /// descend on solid treads. Paired glass towers return each output,
+    /// with a repeater between flights of up to fourteen blocks.
     ///
     /// `drop` measures blocks from the output level to the lowest logic
     /// plane. Use 12 or a multiple of four from 20 to 3072. Each additional
