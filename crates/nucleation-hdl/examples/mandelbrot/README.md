@@ -11,23 +11,37 @@ Build once from the repository root. Start with Fibonacci, then run all four pro
 ```sh
 cargo build --release -p nucleation-hdl --features mc-tick --example mandelbrot
 target/release/examples/mandelbrot --fixed fibonacci
-target/release/examples/mandelbrot --fixed all --period 336
+target/release/examples/mandelbrot --fixed all --period 320
 ```
 
 | Program | ROM words | Instructions including HALT | Clocks | Game ticks | Display bytes in address order |
 | --- | ---: | ---: | ---: | ---: | --- |
-| [Fibonacci](fixed/programs/fibonacci.asm) | 19 | 135 | 153 | 51,408 | `15 22 37 59 90 e9 79 62` |
-| [Signed sort](fixed/programs/sort.asm) | 45 | 394 | 419 | 140,784 | `80 ce fc 00 01 25 25 7f` |
-| [Matrix product](fixed/programs/matrix.asm) | 74 | 741 | 832 | 279,552 | `25 f1 60 d4 62 6d 0d 3f` |
-| [Mandelbrot](mandelbrot.asm) | 54 | 5,892 | 5,972 | 2,006,592 | `04 0e 2e fe 2e 0e 04 00` |
+| [Fibonacci](fixed/programs/fibonacci.asm) | 19 | 135 | 153 | 48,960 | `15 22 37 59 90 e9 79 62` |
+| [Signed sort](fixed/programs/sort.asm) | 45 | 394 | 419 | 134,080 | `80 ce fc 00 01 25 25 7f` |
+| [Matrix product](fixed/programs/matrix.asm) | 74 | 741 | 832 | 266,240 | `25 f1 60 d4 62 6d 0d 3f` |
+| [Mandelbrot](mandelbrot.asm) | 54 | 5,892 | 5,972 | 1,911,040 | `04 0e 2e fe 2e 0e 04 00` |
 
 ### Clock, program counter and pipeline
 
-The [oscillator](fixed/clock.rs) produces its first rising edge four game ticks after start. At the default period of 336 game ticks it stays high for 168 and low for 168. Register and RAM writes have separate clock branches. The pipeline register takes a delayed clock. A locked repeater defers HALT feedback until the falling edge, so even the last pulse has full width. The table counts full periods from the first rising edge. Use `--period` in multiples of four. For timing probes, `--external-clock` omits the on-board oscillator and lets the verifier toggle the clock lever.
+The [oscillator](fixed/clock.rs) produces its first rising edge four game ticks after start. At the default period of 320 game ticks it stays high for 160 and low for 160. Register and RAM writes have separate clock branches. The pipeline register takes a delayed clock. A locked repeater defers HALT feedback until the falling edge, so even the last pulse has full width. The table counts full periods from the first rising edge. Use `--period` in multiples of four. For timing probes, `--external-clock` omits the on-board oscillator and lets the verifier toggle the clock lever.
 
-The [eight-bit PC](fixed/program.rs) drives the ROM and a three-plane parallel incrementer at the same time. The first stage fetches and decodes the next instruction while the second executes the previous instruction. The [decoder](fixed/decode.rs) forwards flags from the current result. The pipeline register holds the next PC, alternate PC, flags and execution controls.
+The [eight-bit PC](fixed/program.rs) drives the ROM and a four-plane parallel incrementer at the same time. The first stage fetches and decodes the next instruction while the second executes the previous instruction. The [decoder](fixed/decode.rs) forwards flags from the current result. The pipeline register holds the next PC, alternate PC, flags and execution controls.
 
 JMP and CALL go straight to the target. CALL writes PC + 1 to R15. JNZ and JNC predict the target, while JZ, JC, JN and JV predict fallthrough. On a wrong prediction the decoder selects the alternate PC and suppresses writes for one cycle. RET takes one extra cycle to read R15. The PC and link wrap at 256. Mandelbrot loses 72 clocks to branch misses and eight to returns, retiring 0.987 instructions per clock.
+
+### Data and control layout
+
+The register file, ALU and RAM exchange bytes on the upper data buses. Low address bits enter the RAM banks on staggered tracks three blocks apart. The PC drives an adjacent six-plane program ROM. The return address comes directly off the B bus above the register file and drops between the address lines.
+
+The [decoder](fixed/program.rs) sits under the datapath. Its 117 terms occupy two planes. The upper ports use the same four-block pitch as the pipeline register. This layout is available to other circuits through [ControlRom::folded_below](../../src/hardware/control_rom.rs).
+
+```rust
+let decoder = ControlRom::patterns(INPUTS, design)?
+    .folded_below(2, &columns(), fixed, 32)?
+    .tile()?;
+```
+
+The first argument sets the plane count. The columns assign address inputs, and `fixed` preserves the order of the first few terms to keep late inputs close. The final argument puts the lowest plane 32 blocks below the output contacts. Separate solid and glass stairs let inputs descend and outputs rise in the same column.
 
 ### Write a cartridge
 
@@ -47,7 +61,7 @@ next:
 
 ```sh
 target/release/examples/mandelbrot --fixed --asm diagonal.asm --emit-rom diagonal.rom --assemble-only
-target/release/examples/mandelbrot --fixed --rom diagonal.rom --period 336
+target/release/examples/mandelbrot --fixed --rom diagonal.rom --period 320
 ```
 
 Expect `01 02 04 08 10 20 40 80` after 37 clocks. Use `--fixed --asm FILE` to assemble and run in one step. Use `--max-edges N` for a bounded run. The default limit is 100,000 and includes one quiet period after HALT to verify that the state holds. A run that reaches the limit without that check fails.
@@ -75,7 +89,7 @@ A cartridge is exactly 768 bytes. Each little-endian three-byte word stores a fi
 
 The [verifier](fixed/run.rs) compares the fetched word, decoder inputs and outputs, pipeline state, both copies of the 16 registers, all 2,048 RAM latches, flags, writeback and 65 lamps on every clock. The instruction model supplies expected results. The verifier also checks both edges of each oscillator pulse, the PC increment and hold, the predicted address, the cause of each flush and quiescence after HALT. The Rust timer includes the verification through HALT and excludes loading, settling and the final hold test.
 
-The [far-bank test](fixed/tests.rs) uses an indirect read at address 255. With the oscillator at 324 ticks the sign wire was still low at decoder input 37 on clock 12. The same test passed at 328, 332 and 336 ticks. The four programs and a full RAM sweep passed at 336. Check new programs at the intended period. Java Edition timing remains unverified.
+The [bank-switch regression](fixed/tests.rs) stores 255 at address 255, stores zero at address zero and immediately reads address 255. At 316 game ticks the result sign arrived late on clock seven. At 320 the test passed. The verifier samples both ends of the vertical wires. Check each new cartridge at its intended period. Java Edition timing remains unverified.
 
 ```sh
 cargo test --release -p nucleation-hdl --features mc-tick --example mandelbrot fixed::
@@ -84,7 +98,7 @@ cargo test --release -p nucleation-hdl --features mc-tick --example mandelbrot f
 cargo test --release -p nucleation-hdl --features mc-tick --example mandelbrot fixed::tests::cartridges -- --ignored
 ```
 
-The fixed CPU occupies 380 × 79 × 411 positions with 444,549 non-air blocks. A saved schematic spans 12,338,220 cells. Use the native loader with a sufficient volume limit. To adapt the same ROM to another machine, use [ControlRom::image and ControlRom::image_patch](../../src/hardware/control_rom/image.rs). Transform the patch points along with the tile and apply them to the authored state before settling.
+The fixed CPU occupies 380 × 100 × 274 positions with 452,023 non-air blocks. A saved schematic spans 10,412,000 cells. Use the native loader with a sufficient volume limit. To adapt the same ROM to another machine, use [ControlRom::image and ControlRom::image_patch](../../src/hardware/control_rom/image.rs). Transform the patch points along with the tile and apply them to the authored state before settling.
 
 ## Run the benchmark
 

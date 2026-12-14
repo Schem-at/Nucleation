@@ -2,14 +2,66 @@
 
 The benchmark drives development of Nucleation's Rust planner. The library should accept a circuit, constraints, and designer-defined components. Programs, machine registers, instruction decoding, and display conventions belong in examples. A design only counts as a working CPU after its physical redstone executes a program with branches and observable results. An emulator alone cannot pass that test.
 
+## Stacked data and control layout
+
+- [x] Put the two decoder planes below the data bus, the clock and PC. Route 55 inputs down and 74 control lines up by 32 blocks. Keep the same assembly language and cartridge files. The [layout notes](crates/nucleation-hdl/examples/mandelbrot/README.md#data-and-control-layout) explain how to apply `ControlRom::folded_below` to another table.
+- [x] Move all eight RAM banks 70 blocks closer. Stagger the low address branches at three-block spacing. Fold the B input to the address selector and shorten the result-sign feedback. Test an immediate read at address 255 following stores to 255 and zero.
+- [x] Fit the incrementer into four planes, move ROM 19 blocks toward it and return R15 directly from the B bus. Keep the ALU and register bank fixed and check both ends of the vertical connections.
+- [x] Reload each cartridge in both Placement and InWorld modes, compare 32 clocks and keep the reset schematics and ROM map together. Add an exploded 3D view of the physical wiring and replay one transfer on both vertical buses.
+- [ ] Compare different plane counts and input positions in the planner. Account for both horizontal repeater delays and travel between planes. Keep the assembled board and program-bit positions invariant across ROM swaps.
+- [ ] Shorten the ROM-to-decoder descent and measure setup margin on consecutive indirect memory accesses. Verify the selected period in Java Edition.
+
+| Physical layout | Previous | Stacked |
+| --- | ---: | ---: |
+| Dimensions X × Y × Z | 380 × 79 × 411 | 380 × 100 × 274 |
+| Ground area | 156,180 | 104,120 |
+| Bounding volume | 12,338,220 | 10,412,000 |
+| Placed blocks | 444,549 | 452,023 |
+| Redstone dust | 168,898 | 172,243 |
+| Repeaters | 33,194 | 33,586 |
+| Clock period in game ticks | 336 | 320 |
+
+The area shrank by one third and volume fell 15.6%. The vertical connections increased total block count by 1.7%. In the Fibonacci build, generator-labelled dust fell from 3,027 to 1,204 on link and return, from 776 to 640 on the PC feed, from 1,581 to 1,275 on the instruction bus and from 2,112 to 1,584 on the RAM address branches. These route counts exclude the internal wiring of the folded table.
+
+### Bus timing
+
+Both boards ran the same probe with a 360-game-tick oscillator. The program stored 255 at address 255 and zero at address zero, read 255 immediately, wrote the result to the display and called a subroutine containing RET. Times below use the last observed transition of the word or signal. The decoder measurements include the new descent.
+
+| Path in game ticks | Previous | Stacked |
+| --- | ---: | ---: |
+| PC output to ROM address on clock 7 | 20 | 16 |
+| ROM output to decoder input on clock 7 | 18 | 24 |
+| Rising edge to writeback data on clock 7 | 302 | 294 |
+| Rising edge to result sign at decoder on clock 7 | 332 | 318 |
+| Rising edge to nonzero at decoder on clock 7 | 314 | 314 |
+| B output to decoder during RET on clock 10 | 86 | 48 |
+
+The bank switch passed at 320 game ticks and missed the sign at 316. A separate 228-instruction program switched addresses across all banks in 228 clocks. The 3,293-instruction stress run held `5a c4 c7 c6 c1 c0 19 46` after 3,552 clocks at 320. It took 410.279 s for 1,136,640 game ticks with verification (2,770 TPS).
+
+### Execution at 320 game ticks per clock
+
+| Cartridge | Instructions | Clocks | Game ticks | Rust time | TPS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Fibonacci | 135 | 153 | 48,960 | 18.589 s | 2,634 |
+| Signed sort | 394 | 419 | 134,080 | 53.877 s | 2,489 |
+| Matrix product | 741 | 832 | 266,240 | 111.488 s | 2,388 |
+| Mandelbrot | 5,892 | 5,972 | 1,911,040 | 636.520 s | 3,002 |
+
+All programs retained the previous display bytes, instruction counts and clock counts. The shorter clock saved 4.8% of simulated game ticks. The Rust runs include verification through HALT. Loading, initial settling and the quiet period are excluded. Host times varied under concurrent workloads. The Mandelbrot capture took longer than the previous 574.217 s run.
+
+The generated Fibonacci board matched all 452,023 authored blocks of the capture build. The release tests also walked all 256 PC values, wrote and read all 256 RAM bytes and checked both ends of the vertical wires. The physical board still drives its 8 × 8 output. The larger panel remains a separate circuit.
+
 ## Clocked fixed CPU with shorter buses
+
+The following measurements describe the earlier side-by-side board. The [stacked layout](#stacked-data-and-control-layout) supersedes its timing and geometry.
 
 - [x] Mount a [redstone oscillator](crates/nucleation-hdl/src/hardware/oscillator.rs) on the board. Start it with one lever change. Verify full pulses and a quiet period after the registered HALT signal inhibits the oscillator.
 - [x] Place the [parallel incrementer](crates/nucleation-hdl/src/hardware/control_rom/increment.rs) over the PC bus. Check all 256 inputs both counting and holding. Exercise all 256 PC values in 256 clocks on the assembled board, plus a call from address 255.
 - [x] Keep the two pipeline stages. Feed the ROM and incrementer in parallel, forward flags, predict direct transfers and common loop branches, and recover in one cycle. Preserve the 768-byte cartridge files. Verify every control on every clock, including suppressed writes during recovery.
 - [x] Pack eight banks of 32 bytes at three blocks per word. Decode the high address bits once per bank for both read and write. Move the load merge, shorten the return to the nonzero detector and fit literals between ALU controls.
 - [x] Verify all four cartridges through HALT. Check the first 32 clocks after reloading each image with both Placement and InWorld. Capture the first oscillator period and the first 16 clocks of PC activity for replay.
-- [ ] Shorten the register-to-decoder return route around the square lookup. Measure the indirect load through the sign feedback tap and compare retiming with an extra memory stage, including stalls on dependent instructions.
+- [x] Shorten the register-to-decoder return route around the square lookup and measure the indirect load through the sign feedback tap.
+- [ ] Compare retiming with an extra memory stage, including stalls on dependent instructions.
 - [ ] Verify the clock, write hold and load timing in Java Edition. Connect a reusable peripheral interface to the separate 64 × 64 display.
 
 ### Physical results in the Rust tick engine
@@ -37,7 +89,7 @@ The wiring rows count dust labelled by the generator on selected routes. They ex
 
 Clocks include HALT. Each conditional miss and each return consumes one extra clock. The runs include per-clock checks through HALT, excluding loading, settling and the final quiet period. Other jobs overlapped, so compare simulated ticks for circuit latency. Mandelbrot needed 42.9% fewer ticks than at the old default of 560 and 5.9% fewer than the previous successful 340-tick run. It held the same eight display bytes.
 
-The 3,293-instruction memory stress program finished in 3,552 clocks, down from 3,804. It checked all addresses, then exercised mixed operations and held `5a c4 c7 c6 c1 c0 19 46`. The new 336-tick run took 400.481 s for 1,193,472 ticks (2,980 TPS). In the shorter indirect read test with the on-board clock, input 37 missed the result sign on clock 12 at periods from 308 through 324 in steps of four. The test passed at 328, 332 and 336. Use 336 for this board and check new cartridges separately.
+The 3,293-instruction memory stress program finished in 3,552 clocks, down from 3,804. It checked all addresses, then exercised mixed operations and held `5a c4 c7 c6 c1 c0 19 46`. The new 336-tick run took 400.481 s for 1,193,472 ticks (2,980 TPS). In the shorter indirect read test with the on-board clock, input 37 missed the result sign on clock 12 at periods from 308 through 324 in steps of four. The test passed at 328, 332 and 336. This version used 336 for the four programs.
 
 ## Continuous lamp display and column output
 
@@ -52,7 +104,7 @@ The 64 × 64 program has 138 instructions in ROM and executes 819,737 instructio
 
 ## Fixed decoder and replaceable program ROM
 
-These measurements describe the earlier board driven by an external clock. The updated results appear under [Clocked fixed CPU with shorter buses](#clocked-fixed-cpu-with-shorter-buses).
+These measurements describe the earlier board driven by an external clock. Subsequent results appear under [Clocked fixed CPU with shorter buses](#clocked-fixed-cpu-with-shorter-buses) and [Stacked data and control layout](#stacked-data-and-control-layout).
 
 - [x] Build a [program-independent physical CPU](crates/nucleation-hdl/examples/mandelbrot/fixed/mod.rs) with a separate 8-bit PC, 17-bit instruction bus, hardwired decoder and two-stage pipeline. Reuse the tiled ALU, register file, clock tree and writeback bus.
 - [x] Add [fixed-layout ROMs](crates/nucleation-hdl/src/hardware/control_rom/image.rs) to the component library. Test every address and a live patch. Use one authored board in the example and change only its 4,352 program cells between runs.
