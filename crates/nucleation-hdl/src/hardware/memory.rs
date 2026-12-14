@@ -1,0 +1,355 @@
+//! Register, register-file, RAM and fixed-ROM builders.
+use super::{array, feedback::Feedback, Hardware};
+use crate::{
+    components::{Bit, Component},
+    HdlError,
+};
+
+/// Parameterized word storage with asynchronous reads. The register, file,
+/// RAM and ROM constructors supply defaults for the same implementation.
+/// Addresses are unsigned and buses are little endian. Missing addresses
+/// read as zero and ignore writes.
+///
+/// The structural implementation supports multiple writers with priority.
+/// Direct physical generation supports 1–64 bits per word, 1–256 words,
+/// one writer (none for ROM), and either one or two independent reads
+/// or [`Self::parallel_outputs`]. The read and write addresses are separate.
+///
+/// The physical writer uses a finite capture pulse on the rising edge.
+/// In the Rust simulator, set data, address and enable at least
+/// `4 + 2 * ceil(address_bits / 2)` game ticks beforehand and hold them for
+/// `22 + 2 * ceil(max(0, width - 8) / 6)` game ticks afterwards. Allow at least
+/// 12 game ticks per clock phase and meet both margins on every write.
+/// Read delay depends on geometry. Wait for stable inputs before sampling
+/// a computed result. These measurements do not guarantee Java timing.
+///
+/// ```
+/// use nucleation_hdl::{Memory, HdlError};
+/// let ram = Memory::ram()
+///     .word_width(8)
+///     .depth(256)
+///     .read_ports(1)
+///     .write_ports(1)
+///     .build()?;
+/// assert_eq!(ram.blif()?.matches(".latch ").count(), 2048);
+/// # Ok::<(), HdlError>(())
+/// ```
+#[derive(Debug, Clone)]
+pub struct Memory {
+    width: usize,
+    depth: usize,
+    reads: Option<usize>,
+    writes: usize,
+    rom: Option<Vec<u64>>,
+}
+
+impl Memory {
+    /// One byte-wide register, initially zero, with a write enable.
+    pub fn register() -> Self {
+        Self {
+            depth: 1,
+            ..Self::ram()
+        }
+    }
+
+    /// Four writable bytes with two independent read addresses.
+    pub fn register_file() -> Self {
+        Self {
+            depth: 4,
+            reads: Some(2),
+            ..Self::ram()
+        }
+    }
+
+    /// 256 writable bytes, one read port and one write port by default.
+    pub fn ram() -> Self {
+        Self {
+            width: 8,
+            depth: 256,
+            reads: Some(1),
+            writes: 1,
+            rom: None,
+        }
+    }
+
+    /// A clockless read-only table with the given words in address order.
+    /// The initial depth is the number of words supplied.
+    pub fn rom(words: impl AsRef<[u64]>) -> Self {
+        let words = words.as_ref();
+        Self {
+            depth: words.len(),
+            writes: 0,
+            rom: Some(words.to_vec()),
+            ..Self::ram()
+        }
+    }
+
+    /// Number of data bits per word. ROM entries must fit this width.
+    pub fn word_width(mut self, width: usize) -> Self {
+        self.width = width;
+        self
+    }
+    /// Addressable words. Increasing the depth of a ROM pads it with zeros.
+    pub fn depth(mut self, depth: usize) -> Self {
+        self.depth = depth;
+        self
+    }
+    /// Number of independent combinational read ports.
+    pub fn read_ports(mut self, ports: usize) -> Self {
+        self.reads = Some(ports);
+        self
+    }
+    /// Expose every word continuously on its own bus, `q0` through
+    /// `q{depth-1}`. This removes the read addresses and their decoders.
+    /// Useful for a column-addressed display or a bank of control words.
+    /// Calling [`Self::read_ports`] switches back to addressed reads.
+    pub fn parallel_outputs(mut self) -> Self {
+        self.reads = None;
+        self
+    }
+
+    /// Number of synchronous writers. Higher port indices win a conflict.
+    /// ROMs require zero writers.
+    pub fn write_ports(mut self, ports: usize) -> Self {
+        self.writes = ports;
+        self
+    }
+
+    /// Build a composable component. Read port i uses `read_addr{i}` and
+    /// `q{i}`. A single writer uses `write_addr`, `data`, `enable` and
+    /// `clk`. Multiple writers append the port index to each name except
+    /// the common clock. Depth one omits all address buses.
+    pub fn build(self) -> Result<Hardware, HdlError> {
+        self.assemble(None)
+    }
+
+    /// Feed a combinational component from the read ports and write its
+    /// result back on an enabled edge. `operands[i]` names the child input
+    /// for `q{i}`. Other child inputs and all child outputs are exposed with
+    /// an `op_` prefix. Structural composition supports arbitrary widths.
+    /// The direct layout needs aligned word columns on the child's west
+    /// and east faces and a single writer.
+    ///
+    /// ```
+    /// use nucleation_hdl::{Memory, Alu, HdlError};
+    /// let unit=Memory::register_file().build_with(Alu::new().build()?, &["a","b"], "y")?;
+    /// let circuit=unit.tile()?;
+    /// assert_eq!(circuit.outputs["op_y"].len(),8);
+    /// # Ok::<(),HdlError>(())
+    /// ```
+    pub fn build_with(
+        self,
+        logic: Hardware,
+        operands: &[&str],
+        result: &str,
+    ) -> Result<Hardware, HdlError> {
+        if self.writes != 1 || self.reads != Some(operands.len()) || logic.is_sequential() {
+            return Err(HdlError::Parse(
+                "feedback requires one writer, one operand per read port and combinational logic"
+                    .into(),
+            ));
+        }
+        if operands.iter().enumerate().any(|(r, &name)| {
+            operands[..r].contains(&name) || !logic.input_ports().any(|p| p == (name, self.width))
+        }) || !logic.output_ports().any(|p| p == (result, self.width))
+        {
+            return Err(HdlError::Parse(
+                "feedback port names or widths do not match".into(),
+            ));
+        }
+        self.assemble(Some(Feedback {
+            logic,
+            operands: operands.iter().map(|n| n.to_string()).collect(),
+            result: result.into(),
+        }))
+    }
+    fn assemble(self, feedback: Option<Feedback>) -> Result<Hardware, HdlError> {
+        let Self {
+            width,
+            depth,
+            reads,
+            writes,
+            rom,
+        } = self;
+        if width == 0 || depth == 0 || reads == Some(0) || (writes == 0) != rom.is_some() {
+            return Err(HdlError::Parse("memory requires nonzero dimensions and reads, writable memory requires writers, ROM forbids them".into()));
+        }
+        if let Some(rows) = &rom {
+            if rows.len() > depth || (width < 64 && rows.iter().any(|n| n >> width != 0)) {
+                return Err(HdlError::Parse(
+                    "ROM image exceeds declared dimensions".into(),
+                ));
+            }
+        }
+        // This backend expands one gate per stored bit per port. Reject
+        // impossible allocations before deriving or padding any buses.
+        let count = reads
+            .unwrap_or(1)
+            .checked_add(writes)
+            .and_then(|n| n.checked_mul(width))
+            .and_then(|n| n.checked_mul(depth));
+        if count.is_none_or(|n| n > 1 << 20) {
+            return Err(HdlError::Unsupported(
+                "memory exceeds 2^20 bit-port products".into(),
+            ));
+        }
+        let image = rom.map(|words| {
+            (0..depth)
+                .map(|j| {
+                    let word = words.get(j).copied().unwrap_or(0);
+                    (0..width)
+                        .map(|i| i < 64 && (word >> i) & 1 != 0)
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        });
+        let mut c = Component::new(if image.is_some() { "rom" } else { "memory" })?;
+        let address = (usize::BITS - (depth - 1).leading_zeros()) as usize;
+        let addr = |c: &mut Component, name: &str| {
+            if depth == 1 {
+                Ok(Vec::new())
+            } else {
+                c.input(name, address)
+            }
+        };
+        let parallel = reads.is_none();
+        let reads = reads.unwrap_or(0);
+        let read = (0..reads)
+            .map(|r| addr(&mut c, &format!("read_addr{r}")))
+            .collect::<Result<Vec<_>, _>>()?;
+        let zero = c.lut("zero", [], |[]| false)?;
+        let mut words = Vec::with_capacity(depth);
+        let mut writers = Vec::new();
+        if let Some(rows) = &image {
+            let one = c.lut("one", [], |[]| true)?;
+            for row in rows {
+                words.push(
+                    row.iter()
+                        .map(|&b| if b { one } else { zero })
+                        .collect::<Vec<_>>(),
+                );
+            }
+        } else {
+            let clock = c.input("clk", 1)?[0];
+
+            for w in 0..writes {
+                let suffix = if writes == 1 {
+                    String::new()
+                } else {
+                    w.to_string()
+                };
+                let a = addr(&mut c, &format!("write_addr{suffix}"))?;
+                let d = if feedback.is_none() {
+                    c.input(&format!("data{suffix}"), width)?
+                } else {
+                    vec![]
+                };
+                let enable = c.input(&format!("enable{suffix}"), 1)?[0];
+                let selects = decode(&mut c, &a, enable, depth, w)?;
+                writers.push((selects, d));
+            }
+            let init = vec![false; width];
+            for j in 0..depth {
+                let row = c.state(&format!("word{j}"), clock, &init)?;
+                words.push(row);
+            }
+        }
+        if parallel {
+            for (j, row) in words.iter().enumerate() {
+                c.output(&format!("q{j}"), row)?;
+            }
+        }
+        let mut outputs = Vec::new();
+        for (r, a) in read.iter().enumerate() {
+            let mut out = Vec::with_capacity(width);
+            for i in 0..width {
+                let mut level: Vec<_> = words.iter().map(|row| row[i]).collect();
+                for (k, &sel) in a.iter().enumerate() {
+                    // An absent right subtree reads as zero. This also
+                    // covers unused addresses when depth isn't a power of two.
+                    level = level
+                        .chunks(2)
+                        .enumerate()
+                        .map(|(j, pair)| {
+                            let hi = pair.get(1).copied().unwrap_or(zero);
+                            if pair[0] == hi {
+                                Ok(hi)
+                            } else {
+                                mux(&mut c, &format!("r{r}_{i}_{k}_{j}"), sel, pair[0], hi)
+                            }
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                }
+                out.push(level[0]);
+            }
+            c.output(&format!("q{r}"), &out)?;
+            outputs.push(out);
+        }
+        if let Some(f) = &feedback {
+            let mut bindings = Vec::new();
+            for (name, size) in f.logic.input_ports() {
+                let bits = match f.operands.iter().position(|operand| operand == name) {
+                    Some(r) => outputs[r].clone(),
+                    None => c.input(&format!("op_{name}"), size)?,
+                };
+                bindings.push((name, bits));
+            }
+            let child = c.instance("op", &f.logic, bindings)?;
+            for (name, _) in f.logic.output_ports() {
+                c.output(&format!("op_{name}"), child.output(name)?)?;
+            }
+            writers[0].1 = child.output(&f.result)?.to_vec();
+        }
+        if !writers.is_empty() {
+            for (j, row) in words.iter().enumerate() {
+                let mut next = row.clone();
+                for (w, (sel, data)) in writers.iter().enumerate() {
+                    for i in 0..width {
+                        next[i] = mux(&mut c, &format!("d{w}_{j}_{i}"), sel[j], next[i], data[i])?;
+                    }
+                }
+                c.next(row, &next)?;
+            }
+        }
+        Hardware::new(c, move || {
+            if writes > 1 {
+                return Err(HdlError::Unsupported(
+                    "multiple writers require structural compilation".into(),
+                ));
+            }
+            let tile = array::generate(width, depth, reads, image.as_deref())?;
+            match &feedback {
+                Some(f) => f.connect(tile),
+                None => Ok(tile),
+            }
+        })
+    }
+}
+
+fn mux(c: &mut Component, name: &str, s: Bit, lo: Bit, hi: Bit) -> Result<Bit, HdlError> {
+    c.lut(name, [s, lo, hi], |[s, l, h]| if s { h } else { l })
+}
+
+// Extend the shared high-address prefixes one bit at a time. The final
+// select for a row fans out to every data bit and incorporates enable.
+fn decode(
+    c: &mut Component,
+    addr: &[Bit],
+    enable: Bit,
+    depth: usize,
+    port: usize,
+) -> Result<Vec<Bit>, HdlError> {
+    let mut level = vec![enable];
+    for (k, &sel) in addr.iter().enumerate().rev() {
+        level = (0..=((depth - 1) >> k))
+            .map(|j| {
+                c.lut(
+                    &format!("select{port}_{k}_{j}"),
+                    [level[j / 2], sel],
+                    |[e, b]| e && b == (j & 1 != 0),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+    }
+    Ok(level)
+}

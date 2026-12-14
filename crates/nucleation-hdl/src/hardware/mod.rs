@@ -4,8 +4,12 @@ use std::collections::BTreeMap;
 
 mod alu;
 mod arithmetic;
+mod array;
+mod feedback;
+mod memory;
 
 pub use alu::Alu;
+pub use memory::Memory;
 
 /// Block coordinate in the component's local frame.
 pub type Point = (i32, i32, i32);

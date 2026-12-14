@@ -1,0 +1,165 @@
+use super::*;
+use crate::verify::{simulate, Sim};
+
+struct Harness {
+    t: Tile,
+    s: Sim,
+}
+impl Harness {
+    fn new(w: usize, d: usize, r: usize, rom: Option<&[Vec<bool>]>) -> Self {
+        let t = generate(w, d, r, rom).unwrap();
+        let mut s = simulate(&t.build, 1000).unwrap();
+        s.sim.discard_recording();
+        Self { t, s }
+    }
+    fn set(&mut self, port: &str, value: usize) {
+        if let Some(p) = self.t.inputs.get(port) {
+            for (i, &(x, y, z)) in p.iter().enumerate() {
+                if self.s.powered(x, y, z).unwrap() != (value >> i & 1 == 1) {
+                    self.s.use_block(x, y, z);
+                }
+            }
+        } else {
+            assert_eq!(value, 0);
+        }
+    }
+    fn out(&self, port: &str) -> usize {
+        self.t.outputs[port]
+            .iter()
+            .enumerate()
+            .map(|(i, &(x, y, z))| (self.s.on(x, y, z) as usize) << i)
+            .sum()
+    }
+    fn settle(&mut self) {
+        assert!(self.s.settle(1000));
+    }
+    fn write(&mut self, addr: usize, word: usize) {
+        self.set("data", word);
+        self.set("write_addr", addr);
+        self.set("enable", 1);
+        self.settle();
+        self.set("clk", 1);
+        self.settle();
+        self.set("clk", 0);
+        self.settle();
+    }
+}
+#[test]
+fn bounds() {
+    for (w, d, r) in [(65, 4, 1), (8, 257, 1), (4, 2, 3), (1, 0, 1)] {
+        assert!(matches!(
+            generate(w, d, r, None),
+            Err(HdlError::Unsupported(_))
+        ));
+    }
+}
+
+#[test]
+fn register_without_address() {
+    let mut h = Harness::new(8, 1, 1, None);
+    assert_eq!(h.t.inputs.len(), 3);
+    for b in [255, 0, 85, 170] {
+        h.write(0, b);
+        assert_eq!(h.out("q0"), b);
+    }
+}
+
+#[test]
+fn dual_rom_and_missing_address() {
+    let words = [0x11, 0x3e, 0xe7, 0];
+    let bits: Vec<Vec<_>> = words[..3]
+        .iter()
+        .map(|v| (0..8).map(|i| v >> i & 1 != 0).collect())
+        .collect();
+    let mut h = Harness::new(8, 3, 2, Some(&bits));
+    for a in 0..4 {
+        h.set("read_addr0", a);
+        h.set("read_addr1", 3 - a);
+        h.settle();
+        assert_eq!((h.out("q0"), h.out("q1")), (words[a], words[3 - a]));
+    }
+}
+
+#[test]
+fn two_word_bank_reads_only_the_selected_bit() {
+    let mut h = Harness::new(1, 2, 2, None);
+    h.write(0, 1);
+    for a in 0..2 {
+        h.set("read_addr0", a);
+        h.set("read_addr1", 1 - a);
+        h.settle();
+        assert_eq!((h.out("q0"), h.out("q1")), (1 - a, a));
+    }
+}
+
+#[test]
+fn bank_independent_reads_and_strobe_closure() {
+    for w in [8, 16] {
+        let mut h = Harness::new(w, 4, 2, None);
+        for name in ["data", "q0", "q1"] {
+            let points = h.t.inputs.get(name).unwrap_or_else(|| &h.t.outputs[name]);
+            assert!(points.windows(2).all(|p| p[1].1 - p[0].1 == 2));
+        }
+        let words = [0x1122, 0xf03b, 0x4142, 0xeeff].map(|b| b & ((1 << w) - 1));
+        for (a, &word) in words.iter().enumerate() {
+            h.set("read_addr0", a);
+            h.set("data", word);
+            h.set("write_addr", a);
+            h.set("enable", 1);
+            h.s.run_gt(8); // setup
+            h.set("clk", 1);
+            h.s.run_gt(if w == 8 { 22 } else { 26 });
+            // Change both data and destination with the clock still high.
+            h.set("write_addr", 3 - a);
+            h.set("data", 0);
+            h.settle();
+            assert_eq!(h.out("q0"), word);
+            h.set("clk", 0);
+            h.settle();
+        }
+        h.set("enable", 0);
+        h.settle();
+        h.set("clk", 1);
+        h.settle();
+        h.set("clk", 0);
+        h.settle();
+        for a in 0..4 {
+            for b in 0..4 {
+                h.set("read_addr0", a);
+                h.set("read_addr1", b);
+                h.settle();
+                assert_eq!((h.out("q0"), h.out("q1")), (words[a], words[b]));
+            }
+        }
+    }
+}
+
+#[test]
+fn large_word_and_unused_write_address() {
+    let mut h = Harness::new(32, 3, 1, None);
+    let words = [0x7fff_ffff, 0xf002_0001, 0xc5c5_a5a5, 0];
+    for (addr, value) in words.into_iter().enumerate() {
+        h.write(addr, if addr == 3 { usize::MAX } else { value });
+    }
+    for (addr, value) in words.into_iter().enumerate() {
+        h.set("read_addr0", addr);
+        h.settle();
+        assert_eq!(h.out("q0"), value);
+    }
+}
+
+#[test]
+#[ignore = "full 256-word physical RAM, run with --release"]
+fn all_addresses() {
+    let mut h = Harness::new(8, 256, 1, None);
+    let byte = |a: usize| (113 * (a + 1)) & 255;
+    for a in 0..256 {
+        h.write(a, byte(a));
+    }
+    h.set("data", 0);
+    for a in (0..256).rev() {
+        h.set("read_addr0", a);
+        h.settle();
+        assert_eq!(h.out("q0"), byte(a), "address {a}");
+    }
+}
