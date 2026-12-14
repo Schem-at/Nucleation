@@ -18,6 +18,7 @@ mod multiplier;
 mod oscillator;
 mod parallel;
 mod strip;
+mod vertical_bus;
 
 pub use alu::Alu;
 pub use banked::Banked;
@@ -31,6 +32,7 @@ pub use multiplier::Multiplier;
 pub use oscillator::Oscillator;
 pub use parallel::Parallel;
 pub use strip::RegisterStrip;
+pub use vertical_bus::VerticalBus;
 
 /// Block coordinate in the component's local frame.
 pub type Point = (i32, i32, i32);
