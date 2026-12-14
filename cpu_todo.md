@@ -2,6 +2,29 @@
 
 The benchmark drives development of Nucleation's Rust planner. The library should accept a circuit, constraints, and designer-defined components. Programs, machine registers, instruction decoding, and display conventions belong in examples. A design only counts as a working CPU after its physical redstone executes a program with branches and observable results. An emulator alone cannot pass that test.
 
+## Procedural logic and buses
+
+- [x] Add reusable [masked control arrays](crates/nucleation-hdl/src/hardware/control_rom.rs), [byte lookup tables](crates/nucleation-hdl/src/hardware/lookup.rs), [parallel memory](crates/nucleation-hdl/src/hardware/parallel.rs) and [register strips](crates/nucleation-hdl/src/hardware/strip.rs).
+- [x] Generate the complete local 8 × 8 pipeline without general routing. Keep two blocks between bit centers through reads, arithmetic, RAM, the square unit and writeback. Derive the control array from assembly and check a second program with a call, conditional branches and RAM.
+- [x] Compare the 5,973 samples from reset through HALT, clock the stopped machine once more and replay the first 32 cycles after importing the saved schematic in both Placement and InWorld modes.
+- [ ] Reduce the control array footprint. Factor shared conditions, shorten the flag return path and measure the cost of folding the array over the word buses. Include floor area, bounding volume, block count and clock period in comparisons.
+- [ ] Generalize selection and placement of the tiles from HDL, then measure a wider control store and the connections to the cache, multiplier and paged display. Verify the clock and physical memory behavior in Java.
+
+### What changed in the 8 × 8 processor
+
+The [example](crates/nucleation-hdl/examples/mandelbrot/README.md#two-stage-processor-and-register-bank) defines the relative positions and bus bends. The assembler produces 54 instructions, which compile into 79 masked rows with 28 inputs and 82 output columns. The controller takes zero, carry and return information from the physical datapath. The HDL and instruction model observe the run. The only external input is the clock. There are two scratch bytes and eight display bytes. The larger programs still use the existing HDL and separate display tests.
+
+| Local pipeline | X × Y × Z | Blocks | Game ticks per cycle | Game ticks to HALT |
+| --- | --- | ---: | ---: | ---: |
+| General routing | 151 × 198 × 340 | 298,223 | 306 | 1,827,432 |
+| Dense registers with routed logic | 272 × 188 × 304 | 238,584 | 416 | 2,484,352 |
+| Procedural logic, default clock | 439 × 75 × 370 | 139,437 | 328 | 1,958,816 |
+| Same procedural build, faster clock | 439 × 75 × 370 | 139,437 | 306 | 1,827,432 |
+
+Compared with the dense register build, the new layout uses 41.6% fewer blocks and 21.6% less bounding volume. At 306 ticks it saves 26.4% of the game ticks. The ground footprint grows from 82,688 to 162,430 square blocks. Bounding volume is still 19.8% above the flat build.
+
+All recorded state fields matched between the 328 and 306 tick runs. At 296 ticks the zero flag input was wrong at edge 142. Keep 328 as the default for margin and remeasure after changing the ROM. The release Rust example took 224.115 s at 328 ticks per cycle (8,740 TPS) and 153.996 s at 306 (11,867 TPS) with per-edge checks. These timings include validation and depend on host load.
+
 ## Pipelined processor with a physical register file
 
 - [x] Overlap ROM fetch and decode with execution and writeback. Check dependent instructions, flags, calls, returns, PC wrap, memory stalls and wrong-path device writes.
@@ -9,11 +32,11 @@ The benchmark drives development of Nucleation's Rust planner. The library shoul
 - [x] Check the dense and flat versions of the same 54-word program against each other at all 5,973 snapshots. Verify the first 32 clocks from the saved dense schematic in both Placement and InWorld modes.
 - [x] Add optional internal lane constraints. Align arithmetic, move and load words on the operand rows. Try both orientations, check all 24 spans and fail if no legal route exists.
 - [ ] Fold the logic toward the bank, shorten the writeback path and account for bank and bus delay in placement. Compare bounding volume, placed blocks and total game ticks at verified clock periods.
-- [ ] Run the aligned Mandelbrot variant through HALT. Extend procedural layout to the ALU and data RAM. Recheck setup and hold across the complete loop and verify in Java.
+- [ ] Run the alternative lane-constrained Mandelbrot variant through HALT. Recheck setup and hold across the complete loop and verify in Java.
 
 ### Same program, different register layouts
 
-The original pipelined build used general placement for the flattened circuit. That lost the two-block pitch of the register file and its parallel word buses. The [physical pipeline](crates/nucleation-hdl/examples/mandelbrot/README.md#two-stage-processor-and-register-bank) now keeps all 16 registers, including words the program never touches. Two read planes with 256 storage repeaters occupy 13,386 blocks including decode and local wiring. The enclosing machine still routes its other logic and two working RAM bytes generally.
+The original pipelined build used general placement for the flattened circuit. That lost the two-block pitch of the register file and its parallel word buses. The [physical pipeline](crates/nucleation-hdl/examples/mandelbrot/README.md#two-stage-processor-and-register-bank) now keeps all 16 registers, including words the program never touches. Two read planes with 256 storage repeaters occupy 13,386 blocks including decode and local wiring. In the comparison build selected by `--banked`, the general planner routes the rest of the logic and both working RAM bytes.
 
 | 8 × 8 pipelined build | X × Y × Z | Blocks | Game ticks per cycle | Cycles | Game ticks | Rust time | TPS |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |

@@ -35,21 +35,32 @@ cargo test --release -p nucleation-hdl --features mc-tick --example mandelbrot
 
 Add `--pipeline` to overlap ROM fetch and decode with execution and writeback. The first edge fills the instruction register. Direct jumps and calls predict their destination. Conditional branches predict taken for backward targets and fall through otherwise. A misprediction or return invalidates the prefetched control word for one cycle. Invalid instructions cannot change flags, registers, RAM or devices. Memory waits hold both stages. The instruction checker compares every committed operation with the same assembly model used by the single-stage processor.
 
-For the 8 × 8 physical pipeline, [Banked::compile](../../src/hardware/banked.rs) attaches a full 16 × 8 register file to the generated logic. Two decoded planes of locked repeaters share the write pulse and data. The two operand buses and the return bus have a two-block bit pitch at the array and spread to six blocks at the logic contacts. Only the clock lever is driven. At each edge the verifier samples both copies of every register bit, the two operand words, the returning data, the logic state and all 65 lamps. The logic simulator supplies the expected values. `--blif` exports the complete structural circuit before physical substitution.
+For the stock 8 × 8 program with local RAM, `--physical --pipeline` builds the [procedural processor](procedural/mod.rs). The general placer and router never run on this path. The example defines the physical positions and wire bends in Rust. The [control generator](procedural/program.rs) translates the assembled instructions and flag conditions into masked rows of a [control array](../../src/hardware/control_rom.rs). Changing the program regenerates that array. This is a processor template with a programmable instruction store. Inferring a template from arbitrary HDL is still open.
+
+The two register reads and writeback stay at a two-block bit pitch. The ninth slice of the ALU supplies carry or borrow. A [lookup table](../../src/hardware/lookup.rs) squares signed bytes in Q3.4 format. A [parallel memory](../../src/hardware/parallel.rs) holds the scratch and display words. Each display byte drives a vertical column of lamps, most significant bit at the top. A [register strip](../../src/hardware/strip.rs) holds the 82-line control word, including the next fetch address. Two gaps in the word carry clock signals.
+
+Only the clock lever is driven. Each sample checks the two physical copies of all 16 registers, both operand buses, enabled execution results, scratch and display memory, control feedback and 65 lamps. The original HDL and the instruction model supply independent checks. `--blif` exports the structural HDL before physical substitution.
 
 | Physical pipeline option | Effect |
 | --- | --- |
-| `--physical --pipeline` | Connect the procedural register bank and the three word buses. Route the rest of the logic, including data RAM, with the general planner. |
-| `--lanes` | Additionally group internal operations on operand rows. The Mandelbrot build reserves aligned ALU, move and load paths into writeback. The cached product demo groups RAM, device and cache inputs. A missing group or failed route is an error. |
-| `--period N` | Clock the banked build every N game ticks. The default adds 156 ticks to the logic estimate as a provisional allowance for the register loop. Verify each design at its selected period. |
+| `--physical --pipeline` | Use the procedural layout for the built-in 8 × 8 local RAM program. With `--asm`, `--cache` or `--mmio`, default to the banked layout. |
+| `--procedural` | Require the procedural layout, including for a custom `--asm FILE`. Reject unsupported programs or devices. |
+| `--banked` | Connect the two-read register file and word buses with [Banked::compile](../../src/hardware/banked.rs). Fan out to six-block pitch at the contacts. Route the rest of the logic and RAM with the general planner. |
+| `--lanes` | Use the banked layout and group internal operations on operand rows. A missing group or failed route is an error. |
+| `--period N` | Set a full cycle in game ticks. The procedural default is 328. The banked default adds 156 ticks to the logic estimate as an allowance for the register loop. |
 | `--flat` | Compare against synthesized registers with general routing throughout. This mode uses its own clock estimate. |
 
-The lane constraints come from generated signal identities. The planner tries both orientations of the channel and chooses the lower estimated logic period, breaking ties by placed block count. The estimate excludes the register bank and connecting buses. A passing period covers the tested program and input sequence.
+The procedural store accepts 1 to 64 instructions and up to 256 control terms. Supported operations are `LDI MOV ADD SUB XOR CMP SQR JMP JZ JNZ JC JNC CALL RET HALT`, direct `LD` and `ST` at addresses 0 and 1, and `ST` to display ports `0xf0..=0xf7`. Returns use the low six bits of R15. Keep all transfer targets in the program. Only Z and C are implemented. Use the other layouts for cache, the multiplier, indirect memory or the full instruction set described below.
+
+The stock program ran to HALT at both 328 and 306 game ticks per cycle. At 296 the zero flag input to the instruction register was incorrect at edge 142. Changes to the program can alter placement and timing. Check each build at the intended period.
 
 ```sh
-cargo run --release -p nucleation-hdl --features mc-tick --example mandelbrot -- --physical --pipeline --period 416
+cargo run --release -p nucleation-hdl --features mc-tick --example mandelbrot -- --physical --pipeline
+cargo run --release -p nucleation-hdl --features mc-tick --example mandelbrot -- --physical --pipeline --procedural --asm crates/nucleation-hdl/examples/mandelbrot/mandelbrot.asm --period 306
+cargo run --release -p nucleation-hdl --features mc-tick --example mandelbrot -- --physical --pipeline --banked --period 416
 cargo run --release -p nucleation-hdl --features mc-tick --example mandelbrot -- --physical --pipeline --flat
 cargo run --release -p nucleation-hdl --features mc-tick --example mandelbrot -- --physical --pipeline --cache --mmio --lanes --period 440
+cargo test --release -p nucleation-hdl --features mc-tick --example mandelbrot procedural::tests::physical_frame -- --ignored
 cargo test --release -p nucleation-hdl --features mc-tick --example mandelbrot banked:: -- --ignored
 cargo run --release -p nucleation-hdl --features mc-tick --example mandelbrot -- --size 64 --pipeline --physical-display
 ```
@@ -80,7 +91,7 @@ The [multiplier](../../src/hardware/multiplier.rs) is a reusable combinational c
 
 ## Machine
 
-The instruction store is a fixed, predecoded ROM of up to 256 words. Each instruction supplies an opcode, a four-bit register field and an eight-bit operand. An eight-bit program counter selects the active word. Unused instruction addresses halt. Arithmetic wraps modulo 256. The two source buses feed one ALU and one writeback port. All state starts at zero.
+In the general HDL model the instruction store is a fixed, predecoded ROM of up to 256 words. Each instruction supplies an opcode, a four-bit register field and an eight-bit operand. An eight-bit program counter selects the active word. Unused instruction addresses halt. Arithmetic wraps modulo 256. The two source buses feed one ALU and one writeback port. All state starts at zero.
 
 | Assembly | Effect |
 | --- | --- |
@@ -101,7 +112,7 @@ Arithmetic, bitwise operations, shifts, SQR and CMP update Z, C, N and V. Subtra
 
 - RAM spans `0x00..=0xef` by default. Enabling the multiplier reserves its last four bytes, leaving 236 bytes at `0x00..=0xeb`. The full configuration uses [Memory](../../src/hardware/memory.rs) and keeps all 16 registers. Compact logic removes unused registers and memory words when the fixed ROM proves they are unreachable. The physical register bank keeps all 16 words. The 8 × 8 program needs nine registers and two bytes of working RAM. Either indirect instruction retains the entire address space.
 - With the multiplier enabled, `0xec` and `0xed` are readable and writable signed operands. Read the 16-bit product at `0xee` (low byte) and `0xef` (high byte) immediately after either store. Writes to the product ports have no effect. For example, storing −3 and 7 yields `0xeb` and `0xff`.
-- `0xf0..=0xff` addresses 16 readable display registers. On the small display, the first eight ports each control one row, with bit 7 on the left. The paged screens stage 16 bytes at a time. At 32 × 32 the last byte of each four-byte group commits a row. At 64 × 64 each row takes eight bytes, so stores to `0xf7` and `0xff` commit rows. The last byte goes directly into the new row. A store to `0xff` also advances the page after capturing that row, wrapping after eight pages at 32 × 32 or 32 pages at 64 × 64.
+- `0xf0..=0xff` addresses 16 readable display registers. The small display encodes one logical row per port for the first eight ports, with bit 7 on the left. The procedural hardware mounts these bytes vertically. The paged screens stage 16 bytes at a time. At 32 × 32 the last byte of each four-byte group commits a row. At 64 × 64 each row takes eight bytes, so stores to `0xf7` and `0xff` commit rows. The last byte goes directly into the new row. A store to `0xff` also advances the page after capturing that row, wrapping after eight pages at 32 × 32 or 32 pages at 64 × 64.
 - [Cache](../../src/hardware/cache.rs) has four direct-mapped one-byte lines, each with a valid bit and a six-bit tag. Stores write through and allocate. A read miss refills on acknowledgment. Display and multiplier addresses bypass the cache. While waiting, the CPU holds the request, PC and register state. The RAM accepts a write exactly once.
 - `--wait N` sets the number of extra clock edges for backing RAM transactions, from 0 through 255. The default is 3. These are configurable wait states for a memory experiment. They are independent of propagation time measured in game ticks. Direct local RAM in the compact build has no added waits.
 
