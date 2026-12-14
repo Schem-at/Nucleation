@@ -8,13 +8,19 @@ use nucleation_hdl::pla::DUST;
 
 impl Board {
     pub fn signs(&mut self) -> WiringResult {
-        // Tap the same pre-load rail as the nonzero detector. Start the
-        // descent immediately after the isolator on the most significant bit.
+        // Tap the most significant bit before MMIO or RAM can join the
+        // result, then turn west on the far side of the return bus.
         let x = -12;
-        self.rep((x, 14, RETURN_Z + 1), "north")?;
-        self.on((x, 14, RETURN_Z + 2), DUST)?;
+        self.path_with_span(
+            "sign",
+            &[(54, 14, RETURN_Z), (54, 14, 19), (x, 14, 19)],
+            true,
+            false,
+            13,
+        )?;
+        self.rep((x, 14, 20), "north")?;
         let mut y = 14;
-        for z in RETURN_Z + 3..=78 {
+        for z in 21..=78 {
             if z % 16 == 15 {
                 self.rep((x, y, z), "north")?;
             } else {
@@ -48,12 +54,12 @@ impl Board {
         let lane = STORE_Z + 1;
         self.rep((src, 14, lane), "north")?;
 
-        // Operand A crosses above the nonzero bus before descending
-        // on the far side of the register file.
+        // Climb along Z to keep the first step isolated from nonzero.
+        // Cross above both result flags before descending to the decoder.
         let (tap, top, x, pin) = (lane + 1, 20, -14, 2);
-        self.riser((src, 14, tap), -1, 0, top - 15)?;
-        self.on((src - 1, top, lane), DUST)?;
-        self.path("sign", &[(src - 1, top, lane), (x, top, lane)], true, false)?;
+        self.riser((src, 14, tap), 0, 1, top - 14)?;
+        self.on((src, top, lane), DUST)?;
+        self.path("sign", &[(src, top, lane), (x, top, lane)], true, false)?;
         let mut stairs = vec![(x, top, lane)];
         let (mut y, mut z) = (top, lane);
         for i in 0..4 {

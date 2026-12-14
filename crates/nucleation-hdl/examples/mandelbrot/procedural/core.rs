@@ -53,7 +53,7 @@ impl Board {
             ("read_addr0", READ_A, -4),
             ("read_addr1", READ_B, 4),
         ] {
-            for (i, (_, h, z)) in self.0.inputs[&format!("file.{port}")]
+            for (i, (pin, h, z)) in self.0.inputs[&format!("file.{port}")]
                 .clone()
                 .into_iter()
                 .enumerate()
@@ -65,14 +65,14 @@ impl Board {
                 let label = format!("{port}[{i}]");
                 self.climb(&label, col, (BASE, FRONT), (y, lane), false)?;
                 // Restore just after the turn and at the base of each column.
-                let x = -7 + off;
+                let x = pin - 2 + off;
                 self.path(&label, &[(col, y, lane), (x + 1, y, lane)], true, true)?;
                 self.riser((x, y, lane), -1, 0, 14 - off)?;
                 if off == 1 {
-                    self.on((-7, h, z), DUST)?;
+                    self.on((pin - 2, h, z), DUST)?;
                 }
-                self.rep((-6, h, z), "west")?;
-                self.replace((-5, h, z), DUST)?;
+                self.rep((pin - 1, h, z), "west")?;
+                self.replace((pin, h, z), DUST)?;
             }
         }
         Ok(())
@@ -198,12 +198,13 @@ impl Board {
     pub fn execution_units(
         &mut self,
         registers: Memory,
+        file_x: i32,
         pins: &AluColumns,
         z: i32,
         bends: Option<[(i32, i32); 3]>,
     ) -> WiringResult {
         let rf = registers.word_width(8).depth(16).build()?.tile()?;
-        self.0.place("file", &rf, (0, 0, 0))?;
+        self.0.place("file", &rf, (file_x, 0, 0))?;
         let alu = Alu::new().word_width(9).build()?.tile()?;
         self.0.place("alu", &mirror(alu, 1, -1), (pins.x, 0, z))?;
         // The extra zero-extended slice exposes carry for ADD and borrow for SUB.
@@ -215,7 +216,7 @@ impl Board {
     }
 
     pub fn local_core(&mut self) -> WiringResult {
-        self.execution_units(Memory::register_file(), &LOCAL_ALU, 3, None)?;
+        self.execution_units(Memory::register_file(), 0, &LOCAL_ALU, 3, None)?;
         self.bus("a", &[(61, 6), (70, 6)], true, false)?;
         self.bus("b", &[(61, -6), (144, -6), (144, 0), (148, 0)], true, true)?;
         self.bus("a", &[(132, 6), (142, 6), (142, 3), (148, 3)], true, true)?;

@@ -18,7 +18,7 @@ use std::fs;
 use wire::{Board, WiringResult};
 
 // The built-in cartridges and a full RAM walk were timed on this layout.
-const PERIOD: u64 = 256;
+const PERIOD: u64 = 252;
 
 fn board(clock: Option<u64>) -> WiringResult<Tile> {
     configured(clock, true)

@@ -4,7 +4,9 @@
 //! Addresses F0..F7 are regular readable bytes with lamps in their outputs.
 use super::{
     core::*,
-    datapath::{LINK_IN, STORE_X, STORE_Z},
+    datapath::{
+        write_lane, ReturnPath, LINK_IN, MMIO_END, RETURN_Z, STORE_X, STORE_Z, WRITE_CENTER,
+    },
     wire::*,
 };
 use nucleation_hdl::{
@@ -375,14 +377,20 @@ impl Board {
     fn databus(&mut self) -> WiringResult {
         for i in 0..8 {
             let h = 2 * i;
-            let x = STORE_X + 4 * i;
+            // The first riser faces west, leaving the last read lane
+            // clear at X=52 while keeping bit one on its original track.
+            let (x, dx) = if i == 0 {
+                (STORE_X + 2, -1)
+            } else {
+                (STORE_X + 4 * i, 1)
+            };
             let z = STORE_Z + 4;
             self.rep((x, h, STORE_Z + 1), "north")?;
-            self.riser((x, h, STORE_Z + 2), 1, 0, 14 - h)?;
+            self.riser((x, h, STORE_Z + 2), dx, 0, 14 - h)?;
             self.rep((x, 14, z - 1), "north")?;
             // Fold the last pair of steps along Z to avoid a side contact
             // with the B link. Cross over the ALU and descend into RAM.
-            self.riser((x, 14, z), 1, 0, 6)?;
+            self.riser((x, 14, z), dx, 0, 6)?;
             self.on((x, 21, z + 1), DUST)?;
             self.on((x, 22, z), DUST)?;
             self.path("a", &[(x, 22, z), (x, 22, -22)], true, false)?;
@@ -413,12 +421,12 @@ impl Board {
     // the roof. All eight bits return to their original heights at the gate.
     fn readback(&mut self) -> WiringResult {
         let rail = BODY - LAST_WORD - 7;
-        let merge = -18;
-        let gate = -16;
+        let merge = WRITE_CENTER;
+        let gate = -RETURN_Z - 2;
         let last = START + 7 * STEP + READ_RAIL;
         for bit in 0..8 {
             let y = 2 * bit;
-            let lane = merge + 2 * (bit % 4);
+            let lane = merge + 2 + 2 * (bit % 4);
 
             // One diode per bank isolates its output. The two restoration
             // sequences meet at the turn. With even tap and lane coordinates
@@ -446,7 +454,7 @@ impl Board {
                 let down = DAT + 3;
                 y + step(up) + step(up + 16) - step(down) - step(down + 16)
             };
-            let turn = gate - 6;
+            let turn = gate - 4;
             for z in rail + 1..=turn {
                 let h = level(z);
                 if (z - rail) % 16 == 1 {
@@ -477,36 +485,33 @@ impl Board {
         self.climb("load", select, (BASE, 29), (-15, gate + 1), true)?;
         self.valve(select, gate, "north")?;
 
-        // RAM enters from the west. The square output and the westbound
-        // ALU/literal rail enter from the south. Diodes prevent backflow.
-        self.direct_bus(
-            "load",
-            &[
-                (merge, gate),
-                (merge, -12),
-                (select, -12),
-                (select, 4),
-                (merge - 1, 4),
-            ],
-        )?;
-        // Start the last two full spans before the turn. This puts the
-        // first south-facing diode at Z=21, upstream of the ALU junction
-        // at Z=17, so arithmetic avoids a second restoration delay.
-        let drive = merge - 14;
-        self.bus(
-            "mmio-return",
-            &[(super::peripheral::CENTER, 24), (drive, 24)],
-            true,
-            false,
-        )?;
-        self.direct_bus("mmio-return", &[(drive, 24), (merge, 24), (merge, 5)])?;
+        // Split just after the load gate so the two half-words cross
+        // B and meet arithmetic right in front of the write contact.
         for bit in 0..8 {
-            for z in 2..=4 {
-                self.on((merge, 2 * bit, z), DUST)?;
-            }
-            self.rep((merge, 2 * bit, 1), "south")?;
+            let y = 2 * bit;
+            self.path(
+                "load",
+                &[
+                    (merge, y, gate),
+                    (merge, y, -RETURN_Z),
+                    (write_lane(bit), y, -RETURN_Z),
+                ],
+                true,
+                false,
+            )?;
+            self.cross_read(bit, ReturnPath::Load)?;
         }
-        Ok(())
+        // The optional device uses the opposite end of the arithmetic
+        // rail. Its output and the RAM load have separate isolators.
+        self.direct_bus(
+            "mmio-return",
+            &[
+                (super::peripheral::CENTER, 24),
+                (-18, 24),
+                (-18, RETURN_Z),
+                (MMIO_END, RETURN_Z),
+            ],
+        )
     }
     pub fn memory(&mut self, socket: bool) -> WiringResult {
         let tile = Memory::ram()

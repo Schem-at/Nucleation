@@ -45,9 +45,9 @@ fn lit(s: &Sim, (x, y, z): Point) -> bool {
 fn check_storage(s: &Sim, m: &Machine, edge: usize) -> u64 {
     for (j, &want) in m.regs.iter().enumerate() {
         for z in [2, -2] {
-            let got = (0..8)
-                .rev()
-                .fold(0u8, |v, k| v * 2 + read(s, (j as i32 * 3, k * 2, z)) as u8);
+            let got = (0..8).rev().fold(0u8, |v, k| {
+                v * 2 + read(s, (super::datapath::FILE_X + j as i32 * 3, k * 2, z)) as u8
+            });
             assert_eq!(got, want, "R{j} copy {z} at {edge}");
         }
     }

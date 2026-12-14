@@ -288,9 +288,9 @@ fn data_loop_delay() {
     };
     check(0, 1, 9, 4, 17 * PERIOD);
     check(2, 3, 8, 4, 17 * PERIOD);
-    check(4, 5, 17, 30, 17 * PERIOD);
+    check(4, 5, 17, 18, 17 * PERIOD);
     // The first five changes are the uninterrupted ADD sequence.
-    check(0, 5, 5, 50, 9 * PERIOD);
+    check(0, 5, 5, 38, 9 * PERIOD);
 }
 
 // The top of each B tower passes between A wires. An outward step
@@ -327,6 +327,27 @@ fn store_and_return_taps_are_isolated() {
     );
 }
 
+// Adjacent stairways can couple a return bit into a read port or the
+// nonzero tower. Exercise both paths with one bit set, then clear the
+// write rail. The edge verifier also checks the flag taps on every load.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "clock both writeback approaches in release mode"
+)]
+fn folded_writeback_isolates_each_bit() {
+    use std::fmt::Write;
+    let mut src = String::from("LDI R14,255\n");
+    for bit in 0..8 {
+        writeln!(src, "LDI R0,{}", 1 << bit).unwrap();
+        src.push_str("STR R0,R14\nLDR R15,R14\nXOR R15,R0\n");
+        writeln!(src, "ST R0,{}", 0xf0 + bit).unwrap();
+    }
+    src.push_str("HALT");
+    let r = clock(&mut board(Some(PERIOD)).unwrap(), &src, PERIOD, 43);
+    assert_eq!((r.edges, r.lamps), (42, 0x0102040810204080));
+}
+
 // Switch from the nearest store to a far indirect read without a
 // spare cycle. This also changes all eight address and data lines.
 #[test]
@@ -352,7 +373,7 @@ fn opposite_banks_back_to_back() {
     );
 
     // Repeat the seventh edge at tick resolution. The load must change
-    // all eight data bits with at least 12 GT to spare while leaving
+    // all eight data bits with at least 18 GT to spare while leaving
     // the two ALU flag taps undisturbed.
     let mut sim = nucleation_hdl::verify::simulate(&chip.build, 5000).unwrap();
     sim.sim.discard_recording();
@@ -365,7 +386,7 @@ fn opposite_banks_back_to_back() {
     assert_eq!(run::sample(&sim, data), 0);
     for t in 0..PERIOD {
         assert_eq!(run::sample(&sim, &flags), 0, "load drove flags at {t}");
-        if t + 12 >= PERIOD {
+        if t + 18 >= PERIOD {
             assert_eq!(run::sample(&sim, data), 0xff, "late far load at {t}");
         }
         sim.run_gt(1);
