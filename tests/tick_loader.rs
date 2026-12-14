@@ -103,3 +103,46 @@ fn aperture_watch_requires_an_observed_transition_and_consecutive_ticks() {
     );
     assert!(watch.observe(&sim).is_err());
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn native_volume_budget_is_explicit_and_does_not_change_the_default() {
+    use nucleation::tick::from_schematic_with_volume_limit;
+    let origin = Pos::new(0, 0, 0);
+    let mut s = UniversalSchematic::new("budget".into());
+    let stone = BlockState::new("minecraft:stone");
+    s.set_block(0, 0, 0, &stone);
+    s.set_block(1, 1, 1, &stone);
+    let load = |s: &UniversalSchematic, n| {
+        from_schematic_with_volume_limit(s, TickSettleMode::InWorld, origin, &[], n)
+    };
+    assert!(matches!(load(&s, 7), Err(LoadError::Volume(_))));
+    assert!(load(&s, 8).is_ok());
+    s.set_block(200, 200, 200, &stone);
+    assert!(matches!(
+        from_schematic(&s, TickSettleMode::InWorld, origin, &[]),
+        Err(LoadError::Volume(_))
+    ));
+    assert!(load(&s, 201 * 201 * 201).is_ok());
+    assert!(matches!(
+        from_schematic(&s, TickSettleMode::InWorld, origin, &[]),
+        Err(LoadError::Volume(_))
+    ));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn native_budget_checks_the_padded_world_before_allocating_it() {
+    let mut s = UniversalSchematic::new("thin".into());
+    let stone = BlockState::new("minecraft:stone");
+    s.set_block(0, 0, 0, &stone);
+    s.set_block(399_999, 0, 0, &stone);
+    let result = nucleation::tick::from_schematic_with_volume_limit(
+        &s,
+        TickSettleMode::InWorld,
+        Pos::new(0, 0, 0),
+        &[],
+        400_000,
+    );
+    assert!(matches!(result, Err(LoadError::Volume(detail)) if detail.contains("padded")));
+}
