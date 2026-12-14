@@ -475,3 +475,6 @@ impl Component {
         compile_blif_with_layout(&self.blif()?, &self.name, pins)
     }
 }
+
+mod simulation;
+pub use simulation::Simulator;
