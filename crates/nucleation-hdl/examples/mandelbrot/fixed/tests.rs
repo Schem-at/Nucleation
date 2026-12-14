@@ -108,3 +108,29 @@ fn cartridges() {
         );
     }
 }
+
+// A carry out of R0 ends the forward store loop. The first reverse load
+// goes to the farthest bank and must propagate a one to the sign tap.
+// This input was late at 340 GT even though the four demos exercised
+// shorter paths. Keep the data and the boundary transition in the test.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "clock the banked datapath in release mode")]
+fn indirect_read_at_the_top_of_ram() {
+    let src = "LDI R1,1
+             LDI R2,0x35
+             LDI R3,0xff
+             LDI R0,255
+             MOV R4,R0
+             XOR R4,R2
+             STR R4,R0
+             ADD R0,R1
+             JNC done
+             SUB R0,R1
+             LDR R4,R0
+             XOR R4,R2
+             CMP R4,R0
+       done: ST R4,0xf0
+             HALT";
+    let r = clock(&mut board().unwrap(), src, 360, 16);
+    assert_eq!((r.instructions, r.lamps), (15, 0xff00000000000000));
+}
