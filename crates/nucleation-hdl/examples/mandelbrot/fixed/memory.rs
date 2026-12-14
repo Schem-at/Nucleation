@@ -40,7 +40,7 @@ fn page_no(n: i32) -> i32 {
 /// Probe the locked repeater, least significant bit at the bottom.
 pub fn storage(addr: u8, bit: u8) -> Point {
     (
-        START + STEP * page_no(i32::from(addr / 32)) + if addr % 2 == 0 { 2 } else { -2 },
+        START + STEP * page_no(i32::from(addr / 32)) + if addr.is_multiple_of(2) { 2 } else { -2 },
         2 * i32::from(bit),
         BODY - PITCH * i32::from(addr % 32),
     )
@@ -48,7 +48,7 @@ pub fn storage(addr: u8, bit: u8) -> Point {
 /// The lamp replaces the output diode immediately after the storage bit.
 pub fn lamp(col: u8, bit: u8) -> Point {
     let (x, y, z) = storage(240 + col, bit);
-    (x + if col % 2 == 0 { 1 } else { -1 }, y, z)
+    (x + if col.is_multiple_of(2) { 1 } else { -1 }, y, z)
 }
 
 // Tile +X goes north. Its rails are directionless, so only the component

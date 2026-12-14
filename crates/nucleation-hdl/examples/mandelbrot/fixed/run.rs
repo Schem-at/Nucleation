@@ -23,6 +23,7 @@ pub struct Report {
     pub mispredictions: usize,
     pub returns: usize,
     pub lamps: u64,
+    pub shifts: usize,
 }
 
 fn read(s: &Sim, (x, y, z): Point) -> bool {
@@ -94,6 +95,7 @@ pub fn verify(chip: &Tile, code: &[Ins], period: u64, limit: usize) -> Result<Re
     } else {
         Machine::default()
     };
+    let mut display = super::panel::Monitor::new(chip);
     let mut expected = [false; WIDTH];
     let mut instructions = 0;
     let mut mispredictions = 0;
@@ -157,6 +159,7 @@ pub fn verify(chip: &Tile, code: &[Ins], period: u64, limit: usize) -> Result<Re
             assert_eq!(get(q[k]), want, "flag {k} at {edge}");
         }
         let lamps = check_storage(&s, &m, edge);
+        display.check(&s, edge);
 
         // Compare both ends of the long feedback wires. Then predict
         // what this physical decoder should latch on the next edge.
@@ -221,6 +224,7 @@ pub fn verify(chip: &Tile, code: &[Ins], period: u64, limit: usize) -> Result<Re
                 mispredictions,
                 returns,
                 lamps,
+                shifts: display.shifts(),
                 elapsed,
             });
         }
@@ -264,6 +268,7 @@ pub fn verify(chip: &Tile, code: &[Ins], period: u64, limit: usize) -> Result<Re
                 Op::Ldi | Op::Mov | Op::Add | Op::Sub | Op::Xor | Op::Ld | Op::Ldr | Op::Call
             );
             assert_eq!(write, writes, "write enable at {edge}");
+            display.issue(op, &m);
             m.step(code);
             instructions += 1;
             if write {

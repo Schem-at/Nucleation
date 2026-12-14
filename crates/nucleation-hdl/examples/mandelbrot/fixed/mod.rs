@@ -4,6 +4,7 @@ mod clock;
 mod decode;
 mod isa;
 mod memory;
+mod panel;
 mod peripheral;
 mod program;
 mod run;
@@ -57,11 +58,12 @@ fn install(chip: &mut Tile, words: &[u64; 256]) -> WiringResult<usize> {
     Ok(changed)
 }
 
-const HELP: &str = "mandelbrot --fixed [mandelbrot|fibonacci|sort|matrix|all|--asm FILE|--rom FILE]
-    [--plain-ram] [--period GT] [--external-clock] [--max-edges N] [--emit-rom FILE] [--assemble-only]
+const HELP: &str = "mandelbrot --fixed [mandelbrot|fibonacci|sort|matrix|stairs|pascal|mandelbrot64|all|--asm FILE|--rom FILE]
+    [--panel] [--plain-ram] [--period GT] [--external-clock] [--max-edges N] [--emit-rom FILE] [--assemble-only]
 Run physical redstone with a fixed instruction decoder and 256-word ROM.
 The on-board clock runs until HALT. Default 320 GT, in multiples of four.
---plain-ram omits the square device at 0xc1.
+--panel connects the 64 by 64 shift display. The stairs, pascal and
+mandelbrot64 programs enable it automatically. --plain-ram omits the square device at 0xc1.
 --external-clock drives a clock lever for exact timing probes.
 The default is Mandelbrot. Use all to swap programs on one authored board.
 ROM files contain 256 little-endian three-byte words. --assemble-only
@@ -70,6 +72,7 @@ requires --emit-rom and skips simulation.";
 pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut period = PERIOD;
     let mut external = false;
+    let mut panel = false;
     let mut square = true;
     let mut limit = 100_000;
     let mut emit = None;
@@ -81,6 +84,7 @@ pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), String> {
                 println!("{HELP}");
                 return Ok(());
             }
+            "--panel" => panel = true,
             "--plain-ram" => square = false,
             "--external-clock" => external = true,
             "--period" => {
@@ -130,7 +134,20 @@ pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         };
         images.push((path, image));
     } else {
-        if !square && !assemble_only && matches!(name.as_str(), "all" | "mandelbrot") {
+        let display_program = match name.as_str() {
+            "stairs" => Some(panel::STAIRS),
+            "pascal" => Some(panel::PATTERN),
+            "mandelbrot64" => Some(panel::MANDELBROT64),
+            _ => None,
+        };
+        if let Some(src) = display_program {
+            panel = true;
+            images.push((name.clone(), rom(&assemble(src)?)?));
+        }
+        if !square
+            && !assemble_only
+            && matches!(name.as_str(), "all" | "mandelbrot" | "mandelbrot64")
+        {
             return Err("the fixed Mandelbrot image uses the square device at 0xc1".into());
         }
         for &(n, src) in PROGRAMS {
@@ -158,6 +175,11 @@ pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         configured(clock, false)
     }
     .map_err(|e| e.to_string())?;
+    if panel {
+        let mut b = Board(chip);
+        b.panel().map_err(|e| e.to_string())?;
+        chip = b.0;
+    }
     let (lo, hi) = chip.build.bounds();
     println!(
         "Clock source is {}",
@@ -180,6 +202,12 @@ pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         let changed = install(&mut chip, &words).map_err(|e| e.to_string())?;
         println!("{name} changed {changed} of 4352 program bits");
         let r = run::verify(&chip, &code, period, limit)?;
+        if panel {
+            println!(
+                "Panel shifted {} columns. Verified 64 by 64 pixels at every clock.",
+                r.shifts
+            );
+        }
         let ticks = r.edges as u64 * period;
         let seconds = r.elapsed.as_secs_f64();
         println!("{name} halted after {} instructions and {} clocks ({ticks} GT). Display {:016x}. Hold verified.",
