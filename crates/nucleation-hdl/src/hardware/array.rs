@@ -60,6 +60,14 @@ impl Array {
     fn end(&self) -> i32 {
         self.pitch * (self.depth as i32 - 1)
     }
+    // Keep each read tower and its comparator in the same Z plane.
+    fn read_offset(&self, word: usize) -> i32 {
+        if self.pitch == COMPACT_PITCH && word % 2 == 1 {
+            6
+        } else {
+            4
+        }
+    }
     // Restore after four compact or six interleaved words. Twelve blocks leave
     // enough power to climb the step between each address tap and torch.
     fn rail(&mut self, start: Point, offset: i32) -> Result<(), HdlError> {
@@ -167,11 +175,11 @@ impl Array {
             let x = word as i32 * self.pitch + dx;
             // A single address bit still needs two dust cells. A lone
             // dot cannot drive the block beside the first torch.
-            let compact_read = !write && self.pitch == COMPACT_PITCH;
+            let outer_read = !write && self.read_offset(word) == 6;
             for n in 1..=(track(lines - 1) - 2).max(2) {
-                // The compact read tower occupies the second position.
+                // The outer read tower occupies the second position.
                 // Feed its base from Z=5 and, on larger arrays, Z=7.
-                if compact_read && n == 2 {
+                if outer_read && n == 2 {
                     continue;
                 }
                 let p = (x, y + 4, sign * (base + n));
@@ -191,9 +199,9 @@ impl Array {
                 for dz in [2, -2] {
                     self.riser(x, dz, -5)?;
                 }
-            } else if compact_read {
-                self.on((x, -5, 4), DUST)?;
-                self.riser(x, 6, -5)?;
+            } else if outer_read {
+                self.on((x, -5, 4 * sign), DUST)?;
+                self.riser(x, 6 * sign, -5)?;
             } else {
                 self.riser(x, base * sign, -5)?;
             }
@@ -226,12 +234,12 @@ impl Array {
         if bit < 8 || !(bit - 8).is_multiple_of(6) {
             // At three blocks per word the adjacent X position is
             // occupied by the next word. Fold the write stair towards
-            // the output and the read stair back towards its own word.
+            // the output. Both read stair variants step through Z = ±5.
             let (a, b) = if self.pitch == COMPACT_PITCH {
                 if write {
-                    (x, z + 1)
+                    (x, z + sign)
                 } else {
-                    (x - 1, z)
+                    (x, 5 * sign)
                 }
             } else {
                 (x + if write { -1 } else { 1 }, z)
@@ -277,11 +285,10 @@ impl Array {
         for port in 0..reads.max(1) {
             let sign = if port == 0 { 1 } else { -1 };
             let diode = repeater(forward(sign));
-            // Extend the diode chain to isolate the read rail from the
-            // sideways glass stair at Z=6. A neighbouring dust trace
-            // here would couple the read select to the output bus.
+            // Keep one clear track between the read stairs and the bus.
             let compact = self.pitch == COMPACT_PITCH;
             let rail = if compact { 8 } else { 6 };
+            let chain = if compact { 2 } else { 3 };
             let gate = format!(
                 "minecraft:comparator[facing={},mode=subtract,powered=false]",
                 forward(sign)
@@ -295,7 +302,7 @@ impl Array {
                 } else {
                     self.step((x - 2, y, 2 * sign), bit, true, sign)?;
                     self.on((x - 1, y, 2 * sign), &repeater("west"))?;
-                    for dz in 1..=3 {
+                    for dz in 1..=chain {
                         self.on((x, y, dz * sign), &diode)?;
                     }
                 }
@@ -320,22 +327,27 @@ impl Array {
                         .push(tap);
                     continue;
                 }
+                // At pitch three the read stair is directly beside the
+                // next word. Stagger subtract gates so its dust touches
+                // a repeater, never another comparator's side input.
+                let select = self.read_offset(word);
                 if self.depth > 1 {
-                    if compact {
-                        // Dust beside the neighbouring comparator would
-                        // suppress that word. A strongly powered block
-                        // drives our diode without acting as a side input.
-                        self.step((x + 2, y, 6), bit, false, sign)?;
-                        self.on((x + 2, y, 5), &repeater("south"))?;
-                        self.put((x + 2, y, 4), BLOCK)?;
-                    } else {
-                        self.step((x + 2, y, 4 * sign), bit, false, sign)?;
-                    }
-                    self.on((x + 1, y, 4 * sign), &repeater("east"))?;
+                    self.step((x + 2, y, select * sign), bit, false, sign)?;
+                    self.on((x + 1, y, select * sign), &repeater("east"))?;
                 }
-                self.on((x, y, 4 * sign), &gate)?;
-                for z in 5..rail {
-                    self.on((x, y, z * sign), &diode)?;
+                if compact {
+                    // Diodes and comparators both strongly power the
+                    // next block. Alternate them with solid blocks so
+                    // either gate position has the same delay.
+                    for z in [3, 5, 7] {
+                        self.put((x, y, z * sign), BLOCK)?;
+                    }
+                    for z in [4, 6] {
+                        self.on((x, y, z * sign), if z == select { &gate } else { &diode })?;
+                    }
+                } else {
+                    self.on((x, y, 4 * sign), &gate)?;
+                    self.on((x, y, 5 * sign), &diode)?;
                 }
             }
             if reads == 0 {
@@ -376,8 +388,8 @@ pub(super) fn generate(
     generate_with_pitch(width, depth, reads, rom, word_pitch(width))
 }
 
-pub(super) fn compact(width: usize, depth: usize) -> Result<Tile, HdlError> {
-    generate_with_pitch(width, depth, 1, None, COMPACT_PITCH)
+pub(super) fn compact(width: usize, depth: usize, reads: usize) -> Result<Tile, HdlError> {
+    generate_with_pitch(width, depth, reads, None, COMPACT_PITCH)
 }
 
 pub(super) fn interleaved(width: usize, depth: usize) -> Result<Tile, HdlError> {

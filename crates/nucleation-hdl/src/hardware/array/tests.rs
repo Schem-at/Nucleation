@@ -239,3 +239,62 @@ fn interleaved_words_keep_independent_read_and_write_addresses() {
         }
     }
 }
+
+// Exercise both physical copies at the minimum setup and hold margins.
+// Checking only the read buses after a later write could hide a bad copy.
+#[test]
+fn compact_register_file_captures_once_and_keeps_both_copies_in_sync() {
+    for (width, depth) in [(1, 1), (3, 7), (8, 16)] {
+        let mut h = Harness::from_tile(compact(width, depth, 2).unwrap());
+        let count = depth.next_power_of_two();
+        let setup = 4 + 2 * u64::from(count.ilog2()).div_ceil(2);
+        let mask = (1usize << width) - 1;
+        let mut words = vec![0; count];
+        for step in 0..3 * count {
+            let a = step % count;
+            let b = count - 1 - a;
+            let enabled = step < 2 * count;
+            let pattern = if step / count == 1 { 0xaa } else { 0x55 };
+            let data = ((a * 113) ^ pattern) & mask;
+            h.set("write_addr", a);
+            h.set("data", data);
+            h.set("enable", enabled as usize);
+            h.set("read_addr0", a);
+            h.set("read_addr1", b);
+            h.s.run_gt(setup);
+            h.set("clk", 1);
+            h.s.run_gt(22);
+            if enabled && a < depth {
+                words[a] = data;
+            }
+            // Move the writer to the opposite read address while still high.
+            h.set("write_addr", b);
+            h.set("data", data ^ mask);
+            h.set("enable", (!enabled) as usize);
+            h.settle();
+            assert_eq!((h.out("q0"), h.out("q1")), (words[a], words[b]));
+            for (word, &expected) in words.iter().take(depth).enumerate() {
+                for bit in 0..width {
+                    for z in [2, -2] {
+                        assert_eq!(
+                            h.s.powered(3 * word as i32, 2 * bit as i32, z),
+                            Some(expected >> bit & 1 != 0),
+                            "step {step}, word {word}, bit {bit}, Z={z}"
+                        );
+                    }
+                }
+            }
+            h.set("clk", 0);
+            h.s.run_gt(12);
+        }
+        // Every read-address pair, including simultaneous reads of one word.
+        for (a, &lhs) in words.iter().enumerate() {
+            for (b, &rhs) in words.iter().enumerate() {
+                h.set("read_addr0", a);
+                h.set("read_addr1", b);
+                h.settle();
+                assert_eq!((h.out("q0"), h.out("q1")), (lhs, rhs));
+            }
+        }
+    }
+}

@@ -128,14 +128,19 @@ impl Memory {
     /// physical read rail moves two blocks farther from the data rail.
     /// The circuit and named contacts keep the same logical interface.
     ///
-    /// Supports 1–8 bits per word, 1–256 words, one addressed read
-    /// port and one writer. Use the write margins on [Memory].
+    /// Supports 1–8 bits per word, 1–256 words, one or two independent
+    /// addressed reads and one writer. Use the write margins on [Memory].
+    /// Word `w`, bit `b` lives at `(3*w, 2*b, 2)`, mirrored at Z = −2
+    /// for a second reader. Read outputs are at X = `3*(depth-1)+1`,
+    /// Y = `2*b`, Z = +8 for `q0` and −8 for `q1`.
     ///
     /// ```
     /// use nucleation_hdl::{Memory, HdlError};
     /// let bank = Memory::ram().word_width(8).depth(32).compact().build()?;
     /// let tile = bank.tile()?;
     /// assert_eq!(tile.outputs["q0"][0], (94, 0, 8));
+    /// let file = Memory::register_file().depth(16).compact().build()?;
+    /// assert_eq!(file.tile()?.outputs["q1"][0], (46, 0, -8));
     /// # Ok::<(), HdlError>(())
     /// ```
     pub fn compact(mut self) -> Self {
@@ -225,11 +230,12 @@ impl Memory {
         if width == 0 || depth == 0 || reads == Some(0) || (writes == 0) != rom.is_some() {
             return Err(HdlError::Parse("memory requires nonzero dimensions and reads, writable memory requires writers, ROM forbids them".into()));
         }
+        let packed_reads = reads == Some(1) || (packing == Packing::Compact && reads == Some(2));
         if packing != Packing::Standard
-            && (width > 8 || depth > 256 || reads != Some(1) || writes != 1)
+            && (width > 8 || depth > 256 || writes != 1 || !packed_reads)
         {
             return Err(HdlError::Unsupported(
-                "compact or interleaved memory needs 1..=8 bits, 1..=256 words, one read port and one writer"
+                "packed memory needs 1..=8 bits, 1..=256 words, one writer and one addressed read port (compact also supports two)"
                     .into(),
             ));
         }
@@ -378,7 +384,7 @@ impl Memory {
             }
             let tile = match packing {
                 Packing::Standard => array::generate(width, depth, reads, image.as_deref())?,
-                Packing::Compact => array::compact(width, depth)?,
+                Packing::Compact => array::compact(width, depth, reads)?,
                 Packing::Interleaved => array::interleaved(width, depth)?,
             };
             match &feedback {
@@ -428,12 +434,13 @@ mod tests {
             Memory::ram().depth(257),
             Memory::rom([1, 2]),
             Memory::ram().write_ports(2),
-            Memory::register_file(),
+            Memory::register_file().read_ports(3),
             Memory::ram().parallel_outputs(),
         ] {
             assert!(memory.clone().interleaved().build().is_err());
             assert!(memory.compact().build().is_err());
         }
+        assert!(Memory::register_file().interleaved().build().is_err());
         let ram = Memory::ram().depth(32);
         let base = ram.clone().build().unwrap();
         let alternating = ram.clone().interleaved().build().unwrap();
@@ -452,6 +459,25 @@ mod tests {
         let (lo, hi) = tile.build.bounds();
         assert_eq!((lo, hi), ((-5, -16, -6), (67, 14, 26)));
         assert!(tile.build.cells.len() < compact.build.cells.len());
+    }
+
+    #[test]
+    fn compact_file_keeps_input_contacts_and_logical_ports() {
+        let file = Memory::register_file().depth(16);
+        let base = file.clone().build().unwrap();
+        let compact = file.compact().build().unwrap();
+        assert_eq!(base.blif().unwrap(), compact.blif().unwrap());
+        let base = base.tile().unwrap();
+        let compact = compact.tile().unwrap();
+        assert_eq!(base.inputs, compact.inputs);
+        for (port, z) in [("q0", 8), ("q1", -8)] {
+            assert_eq!(
+                compact.outputs[port],
+                (0..8).map(|b| (46, 2 * b, z)).collect::<Vec<_>>()
+            );
+        }
+        assert!(compact.build.cells.len() < base.build.cells.len());
+        assert_eq!(compact.build.bounds(), ((-5, -16, -19), (47, 14, 22)));
     }
 
     #[cfg(feature = "mc-tick")]
