@@ -4,6 +4,8 @@
 mod banked;
 mod check;
 mod cpu;
+#[cfg(feature = "mc-tick")]
+mod fixed;
 mod isa;
 mod logic;
 #[cfg(feature = "mc-tick")]
@@ -85,6 +87,7 @@ const DEMO: &str = include_str!("multiply.asm");
 const PRODUCTS: [u8; 8] = [0x40, 0x00, 0xc0, 0x80, 0x3f, 0x01, 0xff, 0xeb];
 const HELP: &str = "mandelbrot [--size 8|32|64] [--mmio|--software|--swap-only] [--asm FILE]
            [--pipeline] [--procedural|--banked|--flat|--lanes] [--period GT] [--cache] [--wait N] [--blif FILE] [--frame FILE] [--emit-asm FILE] [--physical|--physical-display]
+--fixed as the first argument selects the fixed CPU. See --fixed --help.
 --pipeline overlaps ROM fetch and decode with instruction execution.
 --pipeline --physical uses procedural hardware for the stock local 8×8 ROM.
 --procedural requires the tiled processor, including for a custom --asm ROM.
@@ -101,6 +104,12 @@ benchmarks replay display writes on the corresponding physical lamp panel.
 fn main() -> Result<(), String> {
     let mut source = None;
     let mut args = std::env::args().skip(1);
+    if std::env::args().nth(1).as_deref() == Some("--fixed") {
+        #[cfg(feature = "mc-tick")]
+        return fixed::main(args.skip(1));
+        #[cfg(not(feature = "mc-tick"))]
+        return Err("the fixed CPU requires --features mc-tick".into());
+    }
     let mut procedural = false;
     let mut banked = false;
     let mut lanes = false;
