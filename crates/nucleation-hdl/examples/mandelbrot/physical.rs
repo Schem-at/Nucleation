@@ -9,12 +9,29 @@ use nucleation_hdl::{components::Component, verify::simulate, PortLayout};
 use std::time::Instant;
 
 pub fn run(c: &Component, rom: &[Ins], config: impl Into<Config>) -> Result<Report, String> {
+    let config = config.into();
     let mut pins = PortLayout::from([("clk".into(), (0, 3)), ("halt".into(), (9, 7))]);
     for i in 0..64 {
         pins.insert(format!("pixel[{i}]"), (1 + i % 8, 7 - i / 8));
     }
     let start = Instant::now();
-    let chip = c.compile(&pins).map_err(|e| e.to_string())?;
+    let mut chip = c.compile(&pins).map_err(|e| e.to_string())?;
+    // On a pipelined layout also try the spare column on the opposite
+    // side. Moving only the clock can avoid a nine-block grid fallback.
+    if config.pipeline {
+        pins.insert("clk".into(), (9, 5));
+        if let Ok(other) = c.compile(&pins) {
+            let score = |design: &nucleation_hdl::Compiled| {
+                (
+                    design.clock.as_ref().unwrap().est_min_period_gt,
+                    design.stats.blocks,
+                )
+            };
+            if score(&other) < score(&chip) {
+                chip = other;
+            }
+        }
+    }
     assert!(chip.inputs.is_empty());
     let clock = chip.clock.as_ref().unwrap();
     let period = u64::from(clock.est_min_period_gt);

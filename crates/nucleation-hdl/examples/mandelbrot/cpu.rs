@@ -122,8 +122,18 @@ fn jumps(op: Op) -> bool {
 }
 
 pub fn build(rom: &[Ins], config: impl Into<Config>) -> Component {
+    processor(rom, config.into(), false)
+}
+
+// Use the same instruction path, substituting a physical 2R1W tile for
+// the synthesized storage and its read multiplexers.
+#[cfg(feature = "mc-tick")]
+pub fn with_register_ports(rom: &[Ins], config: Config) -> Component {
+    processor(rom, config, true)
+}
+
+fn processor(rom: &[Ins], mut config: Config, external: bool) -> Component {
     assert!(!rom.is_empty() && rom.len() <= 256);
-    let mut config = config.into();
     assert!(matches!(config.size, 8 | 32 | 64));
     let bus = config.bus.for_rom(rom);
     config.bus = bus;
@@ -145,24 +155,39 @@ pub fn build(rom: &[Ins], config: impl Into<Config>) -> Component {
     let n = l.state::<1>("n")[0];
     let v = l.state::<1>("v")[0];
     let mut regs = [[l.lo; 8]; 16];
-    let mut a_bus = Vec::new();
-    let mut b_bus = Vec::new();
-    for (j, reg) in regs.iter_mut().enumerate() {
-        if !matches!(bus, Bus::Full { .. })
-            && !rom
-                .iter()
-                .any(|x| writes(x.op) && x.a == j as u8 || x.op == Call && j == 15)
-        {
-            continue;
+    let (a, b, link) = if external {
+        let a: Byte = l.c.input("q0", 8).unwrap().try_into().unwrap();
+        let b: Byte = l.c.input("q1", 8).unwrap().try_into().unwrap();
+        let ra = d.byte(&mut l, |x| if reads_a(x.op) { x.a } else { 0 });
+        let rb = d.byte(&mut l, |x| match x.op {
+            Ret => 15,
+            op if reads_b(op) => x.b,
+            _ => 0,
+        });
+        l.c.output("read_addr0", &ra[..4]).unwrap();
+        l.c.output("read_addr1", &rb[..4]).unwrap();
+        (a, b, b)
+    } else {
+        let mut a_bus = Vec::new();
+        let mut b_bus = Vec::new();
+        for (j, reg) in regs.iter_mut().enumerate() {
+            if !matches!(bus, Bus::Full { .. })
+                && !rom
+                    .iter()
+                    .any(|x| writes(x.op) && x.a == j as u8 || x.op == Call && j == 15)
+            {
+                continue;
+            }
+            *reg = l.state(&format!("r{j}"));
+            let ra = d.when(&mut l, |x| reads_a(x.op) && x.a == j as u8);
+            let rb = d.when(&mut l, |x| reads_b(x.op) && x.b == j as u8);
+            a_bus.push((ra, *reg));
+            b_bus.push((rb, *reg));
         }
-        *reg = l.state(&format!("r{j}"));
-        let ra = d.when(&mut l, |x| reads_a(x.op) && x.a == j as u8);
-        let rb = d.when(&mut l, |x| reads_b(x.op) && x.b == j as u8);
-        a_bus.push((ra, *reg));
-        b_bus.push((rb, *reg));
-    }
-    let a = l.bus(&a_bus);
-    let b = l.bus(&b_bus);
+        let a = l.bus(&a_bus);
+        let b = l.bus(&b_bus);
+        (a, b, regs[15])
+    };
     let (load, stall, pixels) = memory(&mut l, &mut d, a, b, config);
     let sub = d.when(&mut l, |x| matches!(x.op, Sub | Cmp));
     let (sum, carry, overflow) = l.add(a, b, sub);
@@ -215,22 +240,31 @@ pub fn build(rom: &[Ins], config: impl Into<Config>) -> Component {
         (l.hi, imm),
     ]);
     let advance = l.not(stall);
-    for (j, &q) in regs.iter().enumerate() {
-        if q[0] == l.lo {
-            continue;
+    if external {
+        let wa = d.byte(&mut l, |x| if x.op == Call { 15 } else { x.a });
+        let writer = d.when(&mut l, |x| writes(x.op) || x.op == Call);
+        let en = l.and(writer, advance);
+        l.c.output("write_addr", &wa[..4]).unwrap();
+        l.c.output("enable", &[en]).unwrap();
+        l.c.output("data", &wb).unwrap();
+    } else {
+        for (j, &q) in regs.iter().enumerate() {
+            if q[0] == l.lo {
+                continue;
+            }
+            let enable = d.when(&mut l, |x| {
+                writes(x.op) && x.a == j as u8 || j == 15 && x.op == Call
+            });
+            let en = l.and(enable, advance);
+            let next = l.mux(en, q, wb);
+            l.c.next(&q, &next).unwrap();
         }
-        let enable = d.when(&mut l, |x| {
-            writes(x.op) && x.a == j as u8 || j == 15 && x.op == Call
-        });
-        let en = l.and(enable, advance);
-        let next = l.mux(en, q, wb);
-        l.c.next(&q, &next).unwrap();
     }
     let nz = l.not(z);
     let nc = l.not(c);
     let conditions = [(Jz, z), (Jnz, nz), (Jc, c), (Jnc, nc), (Jn, n), (Jv, v)];
     let halt = if config.pipeline {
-        pipeline(&mut l, d, fetch, pc, regs[15], conditions, stall)
+        pipeline(&mut l, d, fetch, pc, link, conditions, stall)
     } else {
         let mut take = vec![d.when(&mut l, |x| matches!(x.op, Jmp | Call))];
         for (op, flag) in conditions {
@@ -241,7 +275,7 @@ pub fn build(rom: &[Ins], config: impl Into<Config>) -> Component {
         let target = d.byte(&mut l, |x| if jumps(x.op) { x.b } else { 0 });
         let branch = l.mux(taken, inc, target);
         let ret = d.when(&mut l, |x| x.op == Ret);
-        let jump = l.mux(ret, branch, regs[15]);
+        let jump = l.mux(ret, branch, link);
         // Fill unused addresses of the 256-word instruction store with HALT.
         let live = d.when(&mut l, |x| x.op != Halt);
         let halt = l.not(live);
