@@ -2,6 +2,53 @@
 
 The benchmark drives development of Nucleation's Rust planner. The library should accept a circuit, constraints, and designer-defined components. Programs, machine registers, instruction decoding, and display conventions belong in examples. A design only counts as a working CPU after its physical redstone executes a program with branches and observable results. An emulator alone cannot pass that test.
 
+## Mandelbrot and memory-mapped I/O
+
+- [x] Add a fast cycle-level simulator for arbitrary hierarchical components and test simultaneous register updates.
+- [x] Add a reusable, parameterized write-through data cache. Exercise cold fills, conflicts, stalls, write allocation and device bypass in both logic and routed redstone.
+- [x] Assemble a byte processor with a 256-word PC range, calls, flags and branches. Execute Mandelbrot using scratch RAM and a packed, memory-mapped lamp display.
+- [x] Compare the exact same instruction stream with and without a cache on a full RAM. Distinguish added wait states from measured redstone propagation.
+- [x] Verify every register and lamp on the placed processor from a single clock. Measure area, height, period, ticks and elapsed simulation time.
+- [x] Increase resolution, assess quantization error against floating point and publish simulator captures in the journal.
+
+The [Mandelbrot example](crates/nucleation-hdl/examples/mandelbrot/) uses a new two-address instruction set. The small image comes from 54 assembly instructions and two scratch bytes. The fixed ROM supplies opcodes, immediates and branch targets. R15 holds the return address. Each store to 0xf0 through 0xf7 replaces one row of independent pixel registers. Every input except the clock is internal to the placed circuit.
+
+### Completed 8 × 8 runs
+
+The Rust block simulator measured the following clocked runs. Timing excludes planning and placement settling and includes per-edge verification and trace capture. Runs shared the host with other experiments and builds. Elapsed time and TPS describe these runs only. Game ticks and block counts are more useful for comparing layouts.
+
+| Layout | X × Y × Z | Blocks | Period in game ticks | Clock edges | Game ticks | Wall time | TPS |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original, local RAM | 139 × 272 × 301 | 235,237 | 486 | 5,891 | 2,863,026 | 694.17 s | 4,124.4 |
+| Timing-driven, local RAM | 160 × 188 × 295 | 242,251 | 380 | 5,891 | 2,238,580 | 867.49 s | 2,580.5 |
+| Timing-driven, cache + three waits | 175 × 214 × 337 | 306,503 | 380 | 6,107 | 2,320,660 | 1,125.38 s | 2,062.1 |
+
+The runs processed 8.49, 6.79 and 5.24 program instructions per wall-clock second respectively. The cache cost an average 393.9 game ticks per instruction including stalls. After removing those 216 stalls, every common bit matched the local build across all 5,892 snapshots.
+
+The first build used the earlier planner. Large clocked circuits now try a packed grid first, weight data paths by their depth and fanout, and reserve exits for routing. Across two rising and two falling transitions, all 164 clock contacts in the new local RAM build changed at 40 game ticks. All 226 contacts in the cached build changed at 42. The simulated period of 380 game ticks includes propagation margins. It is a passing test point, with the minimum still unknown.
+
+Both versions reached HALT on the same image, `04 0e 2e fe 2e 0e 04 00`. The direct trace contains 5,892 samples of 164 state bits and 65 lamps. The cached trace has 6,108 samples of 226 state bits and the same lamps. Checks include the initial state and compare the PC, flags, register file, data RAM, screen, and any cache metadata and stall counter. The local and cache schematics also passed the first 32 edges from their reset saves in both Placement and InWorld modes. The new native Rust function `tick::from_schematic_with_volume_limit` accepted a 16-million-cell budget for those files. The existing loader and web bindings retain their eight-million-cell cap.
+
+A separate search compared 26 arithmetic, ROM and cache-control variants in 432 placement attempts, including failed routes. A four-bit carry bypass brought the best cached estimate down to 374 game ticks at 313,839 blocks. This is six ticks faster on paper and adds 7,336 blocks. The example keeps the smaller fully tested design. Shorter Boolean paths and fewer lookup tables did not consistently shorten routed paths.
+
+### When a cache helps
+
+The structural benchmark includes 240 writable bytes, 16 display ports and 16 registers. With three modeled wait cycles per RAM transaction it takes 8,063 edges without caching. The four-line cache services all 652 loads locally, reducing the count to 6,107. Write-through still costs 216 wait edges for 72 stores. All eight screen writes bypass the cache. The small placed builds omit RAM words and registers unreachable through the fixed ROM. Direct local RAM has no extra wait cycles, so this version is both smaller and faster than the cached machine.
+
+The [RAM walk](crates/nucleation-hdl/examples/mandelbrot/ramtest.asm) uses indirect loads and stores. The compiler retains the whole address space. A fill followed by two reads per address produces 240 misses and 240 hits, then 16 device accesses. At three extra RAM wait cycles the cache reduces 6,302 edges to 5,582 in the logic simulator. This is a controlled latency experiment. A future comparison should connect a full physical bank and measure its actual request latency.
+
+### 32 × 32 program and screen
+
+The second program fits in 226 ROM words and performs 11,835 software multiplications. It computes 16-bit products on the eight-bit ALU. One complete run took 847,157 instructions including HALT, 859,807 clock edges with the cache enabled, and 128 device writes. A hardware page counter and a 32 × 32 frame RAM retain the image. A separate physical replay of the 32 line transfers used 38,976 blocks and 2,920 game ticks. All 1,024 lamps were checked after every transfer. A repeater now separates the wide memory readout from the nearby vertical lock wiring.
+
+The component simulator queues the consumers of changed signals and skips unselected mux inputs. One release run of the full checked circuit took 6.34 seconds on this host. The display replay ran separately. The nine-iteration images matched all 64 and 1,024 classifications from double precision at the chosen coordinates. A 16-iteration close-up differed at 29 of 1,024 points, with exact agreement against the widened fixed-point reference. These are finite escape tests.
+
+The release suite passed 142 HDL tests with the tick engine, 33 example tests and 92 HDL tests without the tick engine. Separate release runs exercised the 256-word RAM, all byte pairs on the arithmetic tile, and the large frame. The two full processors ran in a trace harness using the identical netlists and planner output. Native loader and HDL integration tests passed, as did the featureless WebAssembly check.
+
+- [ ] Join the large program, physical memory tiles and 32 × 32 screen into a single routed circuit. Check the complete program from a saved world.
+- [ ] Compare a real banked memory with and without the cache at matched clock constraints. Include a working set larger than the cache.
+- [ ] Verify clock margins, update order and the final display in vanilla Java.
+
 ## Four-register datapath
 
 The [datapath example](crates/nucleation-hdl/examples/datapath/) is a separate CPU benchmark with its own instruction set. Its four registers and ALU are generated from structural BLIF. The example specifies a vertical panel and the three bus words. The planner infers the two regions and the direction of each bus from the indexed signal graph.
@@ -331,7 +378,7 @@ In the Rust block simulator, product emitted 5, 10, 15, 20. The XOR loop emitted
 - [ ] Shorten and regularize the approaches from the read selectors and the writeback fanout. Measure off-channel wire length, turns and delay per bit. Preserve the open central span.
 - [ ] Tile the control decoder and clock distribution. They still use free placement and routing in their own area. Compare alternate bit slice geometry and pin access before shrinking pitch.
 - [ ] Generalize beyond two regions and one regular vertical anchor column. Evaluate automatic bus selection on unseen netlists. The current API requires the caller to name the interface words.
-- [ ] Add a larger program store, data RAM and a display interface to the register machine. It currently has eight instructions of program storage, an external clock and reset by reload. The previous screen belongs to the accumulator example.
+- [x] Add a larger program store, data RAM and a display interface in the new Mandelbrot processor. The original datapath example remains available for small routing tests.
 
 ## First CPU run
 
@@ -359,11 +406,13 @@ In the Rust block simulator, product emitted 5, 10, 15, 20. The XOR loop emitted
 - [ ] Build a library of characterized components, including user-supplied schematics. Make register files, memory arrays, ROM and display tiles applications of parameterized composition.
 - [ ] Compare instruction, RTL, gate and block execution with deterministic checkpoints, first-divergence reports and trace export. Use generic probes and waveforms in the library. Keep disassembly and ISA-specific debugging with the example.
 - [x] Time clock drive and simulation separately from planning, loading and reference checks on countdown.
-- [ ] Profile simulation on long programs. Measure simulated TPS, game ticks per instruction, host instructions simulated per second, and time per frame. Investigate activity-driven acceleration against the reference engine.
+- [x] Profile simulation on long programs. Measure simulated TPS, game ticks per instruction, host instructions simulated per second, and time per frame.
+- [ ] Extend activity-driven acceleration to long physical runs and compare against the reference engine.
 - [x] Add a label-aware assembler and reproducible program images. Test different programs, reset by reload, and arithmetic overflow.
-- [ ] Add writable storage and measure memory traffic. Build user-defined memory generators with different aspect ratios, read ports and write-enable schemes.
+- [x] Add writable storage and measure memory traffic.
+- [ ] Explore additional layouts. Build user-defined memory generators with different aspect ratios, read ports and write-enable schemes.
 - [x] Exercise a persistent redstone screen through a documented peripheral interface. Begin with patterns and compare every physical pixel to a reference image.
-- [ ] Run Mandelbrot as software using signed fixed-point arithmetic with widened intermediate results. Compare rendered pixels to an independent implementation. Track size, precision, escape limit, cycles, and wall time.
+- [x] Run Mandelbrot as software using signed fixed-point arithmetic with widened intermediate results. Compare rendered pixels to an independent implementation. Track size, precision, escape limit, cycles, and wall time.
 - [ ] Validate representative circuits and runs in vanilla Java. Keep Rust and Java evidence separate.
 
 ## Layout research for larger designs
@@ -372,7 +421,7 @@ In the Rust block simulator, product emitted 5, 10, 15, 20. The XOR loop emitted
 - [ ] Explore regular bit slices with reusable input, output and carry pin arrangements. Compare pitches, mirroring, vertical offsets and safe neighboring orientations. Let the solver choose tile replication from connectivity and I/O constraints. Preserve arbitrary 3D placement for irregular logic.
 - [ ] Design memory experiments around a parameterized bit cell, row decoder, column reads, distributed clock or enable and amortized bus cost. Plot blocks and ticks per useful stored bit as dimensions grow.
 - [ ] Compare free placement and tiled geometry on identical logical designs. Record useful density including access corridors, route success, repeater count, pulse integrity, clock skew and verified end-to-end cycles. Test repeated tiles across chunk boundaries.
-- [ ] Extend the CPU workload with addressable RAM, larger program storage and arithmetic suitable for multiplication and fixed-point division. Verify first on small integer kernels. The register machine has four writable words.
+- [ ] Add fixed-point division to the wider arithmetic workload. The new machine already runs software multiplication with a sixteen-bit product.
 
 ## Evidence
 
