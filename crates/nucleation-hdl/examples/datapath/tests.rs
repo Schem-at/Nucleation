@@ -162,6 +162,11 @@ fn fixed_product_and_three_programs_on_one_switch_design() {
     );
     let text = isa::blif(8, None);
     let (switch, r) = compile(&text, 8, true, false).unwrap();
+    check_switch_programs(&switch, &r, 600);
+}
+
+#[cfg(feature = "mc-tick")]
+fn check_switch_programs(switch: &Compiled, r: &PlanReport, period: u64) {
     assert_eq!(switch.levers.len(), 64);
     assert_eq!(r.runs.len(), 24);
     for (program, cycles, expected) in [
@@ -170,9 +175,34 @@ fn fixed_product_and_three_programs_on_one_switch_design() {
         (WRAP, 8, vec![255, 0]),
     ] {
         assert_eq!(
-            verify::run(&switch, &r.runs, 8, &program, 600, cycles).unwrap(),
+            verify::run(switch, &r.runs, 8, &program, period, cycles).unwrap(),
             expected
         );
+    }
+}
+
+// Both scored portfolios search every pitch and register mapping.
+// Run the full search in release mode to keep the debug suite fast.
+#[cfg(feature = "mc-tick")]
+#[cfg_attr(debug_assertions, ignore = "full placement search, run with --release")]
+#[test]
+fn scored_layouts_run_all_three_switch_programs() {
+    let text = isa::blif(8, None);
+    for (objective, period, volume) in [
+        (Objective::Speed, 122, 509_600),
+        (Objective::Volume, 146, 378_632),
+    ] {
+        let options = PlanOptions {
+            objective,
+            ..Default::default()
+        };
+        let (c, r) = compile_with(&text, 8, true, false, options).unwrap();
+        let layout = &r.candidates[r.selected];
+        assert!(
+            layout.volume <= volume,
+            "{objective:?} exceeded the volume budget"
+        );
+        check_switch_programs(&c, &r, period);
     }
 }
 

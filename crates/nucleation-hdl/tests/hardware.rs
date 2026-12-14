@@ -235,3 +235,65 @@ fn feedback_register_file_runs_in_redstone() -> Result<(), HdlError> {
     }
     Ok(())
 }
+
+/// A custom component has no special case in the RAM or ALU generators.
+/// Toggle a three-bit register by returning a procedural inverter's output.
+#[cfg(feature = "mc-tick")]
+#[test]
+fn custom_word_function_can_drive_a_register() -> Result<(), HdlError> {
+    let mut c = Component::new("complement")?;
+    let input = c.input("previous", 3)?;
+    let mut out = Vec::new();
+    for (i, v) in input.into_iter().enumerate() {
+        out.push(c.lut(&format!("inv{i}"), [v], |[x]| !x)?);
+    }
+    c.output("updated", &out)?;
+    let inv = Hardware::new(c, || {
+        let mut t = Tile::default();
+        for y in [0, 2, 4] {
+            t.build.force(
+                0,
+                y,
+                0,
+                "minecraft:lever[face=wall,facing=west,powered=false]",
+            );
+            t.build.force(1, y, 0, "minecraft:stone");
+            t.build.force(
+                2,
+                y,
+                0,
+                "minecraft:redstone_wall_torch[facing=east,lit=true]",
+            );
+            t.build.force(3, y - 1, 0, "minecraft:glass");
+            t.build.force(3, y, 0, nucleation_hdl::pla::DUST);
+            t.inputs
+                .entry("previous".into())
+                .or_default()
+                .push((0, y, 0));
+            t.outputs
+                .entry("updated".into())
+                .or_default()
+                .push((3, y, 0));
+        }
+        Ok(t)
+    })?;
+    let tile = Memory::register()
+        .word_width(3)
+        .build_with(inv, &["previous"], "updated")?
+        .tile()?;
+    let mut s = nucleation_hdl::verify::simulate(&tile.build, 1000).unwrap();
+    let (x, y, z) = tile.inputs["enable"][0];
+    s.use_block(x, y, z);
+    assert!(s.settle(1000));
+    let (x, y, z) = tile.inputs["clk"][0];
+    for expected in [true, false, true, false] {
+        for _ in 0..2 {
+            s.use_block(x, y, z);
+            assert!(s.settle(1000));
+        }
+        for &(u, v, w) in &tile.outputs["q0"] {
+            assert_eq!(s.on(u, v, w), expected);
+        }
+    }
+    Ok(())
+}
