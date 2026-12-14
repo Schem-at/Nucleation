@@ -23,6 +23,14 @@ const GLASS: &str = "minecraft:glass";
 const BLOCK: &str = "minecraft:orange_concrete";
 const SUBTRACT: &str = "minecraft:comparator[facing=west,mode=subtract,powered=false]";
 
+pub(super) fn word_pitch(width: usize) -> i32 {
+    if width > 8 {
+        7
+    } else {
+        4
+    }
+}
+
 struct Array {
     tile: Tile,
     pitch: i32,
@@ -303,7 +311,7 @@ pub(super) fn generate(
     }
     let mut array = Array {
         tile: Tile::default(),
-        pitch: if width > 8 { 7 } else { 4 },
+        pitch: word_pitch(width),
         depth,
     };
     if rom.is_none() {

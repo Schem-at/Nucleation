@@ -35,6 +35,10 @@ fn clock_drives_four_word_feedback_and_read_only_pass() -> Result<(), HdlError> 
             .collect::<Result<Vec<_>, _>>()?;
         c.output("data", &data)?;
 
+        let conflict = PortLayout::from([("data[0]".into(), (7, 0))]);
+        assert!(
+            matches!(Banked::compile(&c, &conflict), Err(HdlError::Layout(msg)) if msg.contains("shadows"))
+        );
         let chip = Banked::compile(&c, &PortLayout::from([("reading".into(), (7, 0))]))?;
         let mut s = simulate(&chip.build, 3000).unwrap();
         s.sim.discard_recording();

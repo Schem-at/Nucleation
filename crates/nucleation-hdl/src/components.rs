@@ -404,6 +404,16 @@ impl Component {
         self.paths.get(path).copied()
     }
 
+    /// LUT inputs in declaration order. Inputs, state bits and wires
+    /// belonging to another component have no local combinational driver.
+    /// Output aliases and child gates use the same underlying bit IDs.
+    pub fn gate_inputs(&self, output: Bit) -> Option<&[Bit]> {
+        self.gates
+            .iter()
+            .find(|gate| gate.output == output)
+            .map(|gate| gate.inputs.as_slice())
+    }
+
     /// Get a wire's canonical driver name in the flattened BLIF.
     pub fn net_name(&self, bit: Bit) -> Result<&str, HdlError> {
         self.check(&[bit])?;

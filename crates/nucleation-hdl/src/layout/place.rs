@@ -745,6 +745,18 @@ impl Graph {
                 compact = map.compact(self.carries.has_stacks(), self.rear);
                 &compact
             }
+            // The socket uses the same six-block pitch for every word.
+            // Reserve the panel fanout independently of the gap between
+            // the repeated lanes and the control cluster behind them.
+            (Some(_), Grid::Stacked) if self.fixed => &[
+                ((2, 2, 2), 3),
+                ((3, 2, 2), 3),
+                ((2, 2, 2), 4),
+                ((2, 2, 3), 3),
+                ((3, 2, 3), 3),
+                ((4, 2, 3), 4),
+            ]
+            .map(Trial::socket),
             (Some(_), _) => {
                 regular = super::lanes::PORTFOLIO.map(Trial::regular);
                 &regular
@@ -862,7 +874,7 @@ impl Graph {
             })
             .collect::<Vec<_>>();
         let mut placement = Placement::default();
-        let timed = lanes.is_none() && self.grid == Grid::Stacked;
+        let timed = (lanes.is_none() || self.fixed) && self.grid == Grid::Stacked;
         let pos = if let Some(map) = lanes {
             map.place(self, pins, &sizes, trial, &mut placement.runs)
         } else {
@@ -872,6 +884,7 @@ impl Graph {
                     &sizes,
                     &self.edges,
                     self.registers.len(),
+                    pins.len() - 1,
                     if self.fixed && trial.spacing == (2, 2, 2) {
                         4
                     } else {
@@ -891,7 +904,7 @@ impl Graph {
         let inputs = comp.pis.len() - self.registers.len();
         let mut rear_pins;
         let mut space = Space::new(self.grid);
-        space.early_clock = self.fixed && trial.spacing.2 == 3;
+        space.early_clock = self.fixed && (lanes.is_some() || trial.spacing.2 == 3);
         let pins = if self.rear {
             let end = pos
                 .iter()

@@ -68,6 +68,12 @@ impl Trial {
         let (x, y, z) = self.spacing;
         (x - i32::from(self.pair_columns), y, z)
     }
+    pub fn socket(geometry: (Point, i32)) -> Self {
+        Self {
+            control_gap: 2,
+            ..Self::regular(geometry)
+        }
+    }
     pub fn regular((spacing, clearance): (Point, i32)) -> Self {
         // Trade one track on the panel side for one on the control side.
         Self {
@@ -568,7 +574,11 @@ impl Map {
             .collect();
         let remaining: Vec<_> = other.iter().map(|&k| sizes[k]).collect();
 
-        let controls = if g.rear || trial.pair_columns {
+        let controls = if g.fixed {
+            // Removing grouped cells preserves the registers-first order.
+            let regs = other.iter().take_while(|&&k| k < g.registers.len()).count();
+            placement::timed(&anchors, &remaining, &edges, regs, pins.len() - 1, 3)
+        } else if g.rear || trial.pair_columns {
             placement::between_panels(&anchors, &remaining, &edges)
         } else {
             placement::place(&anchors, &remaining, &edges)

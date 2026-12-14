@@ -283,14 +283,16 @@ pub(super) fn timed(
     sizes: &[Point],
     edges: &[(usize, usize)],
     regs: usize,
+    clock_pin: usize,
     passes: usize,
 ) -> Vec<Point> {
     // The clock is balanced after routing. Its star is not a data
     // dependency and otherwise attracts every register to the front.
+    // Lane layouts append virtual pins after the physical clock.
     let data: Vec<_> = edges
         .iter()
         .copied()
-        .filter(|&(u, _)| u != pins.len() - 1)
+        .filter(|&(u, _)| u != clock_pin)
         .collect();
     let weights = timing_weights(pins.len(), sizes.len(), regs, &data);
     solve(pins, sizes, &data, None, Some(&weights), passes)

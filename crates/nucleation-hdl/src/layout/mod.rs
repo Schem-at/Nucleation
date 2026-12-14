@@ -189,6 +189,7 @@ pub fn plan_lanes_rear(
 pub(crate) fn plan_socket(
     text: &str,
     layout: &PortLayout,
+    lanes: Option<&LaneLayout>,
 ) -> Result<(Compiled, PlanReport), HdlError> {
     if layout
         .values()
@@ -201,7 +202,7 @@ pub(crate) fn plan_socket(
         "logic",
         layout,
         &PlanOptions::default(),
-        None,
+        lanes,
         false,
         true,
     )
@@ -271,13 +272,14 @@ fn compile_panel(
     let mut search = place::Search::default();
     // Feedback changes the shape of the register band, so the most
     // compact cell need not produce the shortest clock or smallest chip.
-    // Keep the established lane geometry first. A free placement starts
-    // with local feedback. Skip duplicate searches if no register matches.
+    // Keep the established lane geometry first on standalone panels.
+    // Free layouts and fixed sockets try local feedback before separate
+    // muxes. Skip duplicate searches if no register matches.
     let separate = Default::default();
     let folded = place::enables(&nodes, &parsed.latches, &comp.pos, lanes);
     let variants: &[_] = if folded.is_empty() {
         &[&separate]
-    } else if lanes.is_some() {
+    } else if lanes.is_some() && !fixed {
         &[&separate, &folded]
     } else {
         &[&folded, &separate]

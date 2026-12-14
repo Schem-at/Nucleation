@@ -4,7 +4,7 @@
 use super::{control, Memory, Point, Tile};
 use crate::{
     components::Component,
-    layout,
+    layout::{self, LaneLayout, PlanReport},
     pla::{repeater, DUST},
     Build, HdlError, LatchSpec, PortLayout,
 };
@@ -19,6 +19,9 @@ pub struct Banked {
     pub clock: Point,
     /// Period estimate for the logic alone. The memory loop adds latency.
     pub logic_period_gt: u32,
+    /// Timing, placement and bus runs for the logic in the assembled frame.
+    /// The procedural memory and the three connecting words are excluded.
+    pub logic_report: PlanReport,
     /// Internal logic registers, excluding the external register file.
     pub latches: Vec<LatchSpec>,
     /// Output lamps on the logic panel, excluding connections to the file.
@@ -148,6 +151,27 @@ impl Banked {
     /// three word columns are -1, 1 and 5. Supply lamp positions at
     /// columns 7 and above. Each step is exactly six blocks.
     pub fn compile(logic: &Component, lamps: &PortLayout) -> Result<Self, HdlError> {
+        Self::assemble(logic, lamps, None)
+    }
+
+    /// Compile the same interface as [`Self::compile`] with repeated logic
+    /// words and mandatory bus runs. Use signal names from the logic BLIF
+    /// and a vertical panel word such as `q0` for [`LaneLayout::anchors`].
+    /// The planner keeps all memory contacts fixed and routes every declared
+    /// bus. A layout that cannot honor these constraints returns an error.
+    pub fn compile_lanes(
+        logic: &Component,
+        lamps: &PortLayout,
+        lanes: &LaneLayout,
+    ) -> Result<Self, HdlError> {
+        Self::assemble(logic, lamps, Some(lanes))
+    }
+
+    fn assemble(
+        logic: &Component,
+        lamps: &PortLayout,
+        lanes: Option<&LaneLayout>,
+    ) -> Result<Self, HdlError> {
         let inputs: BTreeMap<_, _> = logic.input_ports().collect();
         let outputs: BTreeMap<_, _> = logic.output_ports().collect();
         let width = *inputs.get("q0").ok_or_else(|| err("missing q0"))?;
@@ -180,7 +204,9 @@ impl Banked {
                 } else {
                     format!("{name}[{i}]")
                 };
-                pins.insert(pin, (col, row));
+                if pins.insert(pin, (col, row)).is_some() {
+                    return Err(err("a lamp shadows a register-file contact"));
+                }
             }
             if !matches!(name.as_str(), "data" | "q0" | "q1") {
                 from.insert(
@@ -192,7 +218,7 @@ impl Banked {
                 );
             }
         }
-        let (chip, _) = layout::plan_socket(&logic.blif()?, &pins)?;
+        let (chip, logic_report) = layout::plan_socket(&logic.blif()?, &pins, lanes)?;
         let clock = chip.clock.ok_or_else(|| err("expected clocked logic"))?;
         let depth = 1 << bits;
         let bank = Memory::register_file()
@@ -241,7 +267,7 @@ impl Banked {
         let bank_bounds = ((x + offset, y, z), (u + offset, v, w));
         let storage = (0..depth)
             .map(|i| {
-                let x = offset + i as i32 * if width > 8 { 7 } else { 4 };
+                let x = offset + i as i32 * super::array::word_pitch(width);
                 (0..width)
                     .map(|bit| [(x, bit as i32 * 2, 2), (x, bit as i32 * 2, -2)])
                     .collect()
@@ -255,6 +281,7 @@ impl Banked {
             build,
             clock: clock.lever,
             logic_period_gt: clock.est_min_period_gt,
+            logic_report,
             latches: chip.latches,
             lamps,
             storage,
