@@ -6,6 +6,7 @@ mod orient;
 mod plan;
 pub use plan::{Candidate, Objective, PlanOptions, PlanReport, TimingArc};
 mod place;
+pub(crate) use place::selector_ports;
 mod placement;
 mod register;
 mod route;

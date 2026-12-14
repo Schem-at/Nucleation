@@ -6,9 +6,11 @@ mod alu;
 mod arithmetic;
 mod array;
 mod feedback;
+mod infer;
 mod memory;
 
 pub use alu::Alu;
+pub use infer::InferredMemory;
 pub use memory::Memory;
 
 /// Block coordinate in the component's local frame.

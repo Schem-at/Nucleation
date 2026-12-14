@@ -251,7 +251,7 @@ fn parity(vid: String, ins: Vec<String>, invert: bool) -> Result<Cell, HdlError>
 
 // Identify a 2:1 selector by its two cofactors. Input order and polarity of
 // the select line are arbitrary. Return the ports in low, select, high order.
-fn selector_ports(tt: &[bool]) -> Option<[usize; 3]> {
+pub(crate) fn selector_ports(tt: &[bool]) -> Option<[usize; 3]> {
     if tt.len() != 8 {
         return None;
     }
