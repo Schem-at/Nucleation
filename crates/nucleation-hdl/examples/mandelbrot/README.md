@@ -26,7 +26,7 @@ target/release/examples/mandelbrot --fixed all --period 252
 ```sh
 target/release/examples/mandelbrot --fixed stairs
 target/release/examples/mandelbrot --fixed pascal
-target/release/examples/mandelbrot --fixed mandelbrot64
+target/release/examples/mandelbrot --fixed mandelbrot64 --frame panel.raw
 target/release/examples/mandelbrot --fixed --plain-ram fibonacci
 ```
 
@@ -42,6 +42,10 @@ The first three commands attach the 64 × 64 panel automatically. Pass `--panel`
 The square device receives the selected word from the first odd RAM row. Unselected rows present zero, and the table returns zero for zero. Its output therefore joins the load bus through diodes. The instruction decoder has no square control line. Both direct and indirect access use this physical path.
 
 The panel stages eight bytes, most significant bit on top. Writing the final byte at `0xf7` or `0xff` also shifts the whole column into the left edge. Send the rightmost column first. The two windows share the staging latches and have independent RAM addresses. The [diagonal example](#write-a-cartridge) shows how to write one column.
+
+At HALT the example prints the picture on the attached panel. The hex value on the status line is the separate eight-byte F0–F7 readout. Mandelbrot writes blank columns for the left margin, so those bytes finish at zero while the panel retains the picture.
+
+Use `--frame FILE` with one program to save the final lamp values as packed rows, top to bottom, with the leftmost pixel in bit 7. The attached panel produces 512 bytes. Without the panel the command saves the eight F0–F7 bytes in address order.
 
 The 64 × 64 [steps](fixed/panel/stairs.asm) and [Pascal](fixed/panel/pattern.asm) cartridges ran through HALT and a hold cycle in the Rust tick engine. They took 110 and 754 clocks respectively. The monitor checked each of the 16,384 lamps at every clock. Each pixel has four lamps.
 

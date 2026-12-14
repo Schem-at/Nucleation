@@ -60,13 +60,14 @@ fn install(chip: &mut Tile, words: &[u64; 256]) -> WiringResult<usize> {
 }
 
 const HELP: &str = "mandelbrot --fixed [mandelbrot|fibonacci|sort|matrix|stairs|pascal|mandelbrot64|all|--asm FILE|--rom FILE]
-    [--panel] [--plain-ram] [--period GT] [--external-clock] [--max-edges N] [--emit-rom FILE] [--assemble-only]
+    [--panel] [--plain-ram] [--period GT] [--external-clock] [--max-edges N] [--emit-rom FILE] [--assemble-only] [--frame FILE]
 Run physical redstone with a fixed instruction decoder and 256-word ROM.
 The on-board clock runs until HALT. Use a multiple of four game ticks.
 --panel connects the 64 by 64 shift display. The stairs, pascal and
 mandelbrot64 programs enable it automatically. --plain-ram omits the square device at 0xc1.
 --external-clock drives a clock lever for exact timing probes.
 The default is Mandelbrot. Use all to swap programs on one authored board.
+--frame saves the final panel or small display as packed rows, most significant bit first.
 ROM files contain 256 little-endian three-byte words. --assemble-only
 requires --emit-rom and skips simulation.";
 
@@ -77,6 +78,7 @@ pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut square = true;
     let mut limit = 100_000;
     let mut emit = None;
+    let mut frame = None;
     let mut selection = None;
     let mut assemble_only = false;
     while let Some(arg) = args.next() {
@@ -102,6 +104,7 @@ pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), String> {
                     .parse()
                     .map_err(|_| "invalid edge limit")?
             }
+            "--frame" => frame = Some(args.next().ok_or("missing frame path")?),
             "--emit-rom" => emit = Some(args.next().ok_or("missing output file")?),
             "--assemble-only" => assemble_only = true,
             _ => {
@@ -160,6 +163,14 @@ pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             return Err(format!("unknown program {name}\n{HELP}"));
         }
     }
+    if frame.is_some() {
+        if images.len() != 1 || assemble_only {
+            return Err("--frame requires running one program".into());
+        }
+        if frame == emit {
+            return Err("choose different paths for --emit-rom and --frame".into());
+        }
+    }
     if let Some(path) = emit {
         if images.len() != 1 {
             return Err("choose one program for --emit-rom".into());
@@ -203,15 +214,21 @@ pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         let changed = install(&mut chip, &words).map_err(|e| e.to_string())?;
         println!("{name} changed {changed} of 4352 program bits");
         let r = run::verify(&chip, &code, period, limit)?;
-        if panel {
+        if let Some(pixels) = &r.panel {
             println!(
                 "Panel shifted {} columns. Verified 64 by 64 pixels at every clock.",
                 r.shifts
             );
+            crate::image(pixels, panel::SIZE);
+        }
+        if let Some(path) = &frame {
+            let small = r.lamps.to_be_bytes();
+            let pixels = r.panel.as_ref().map_or(small.as_slice(), |p| p.as_slice());
+            fs::write(path, pixels).map_err(|e| e.to_string())?;
         }
         let ticks = r.edges as u64 * period;
         let seconds = r.elapsed.as_secs_f64();
-        println!("{name} halted after {} instructions and {} clocks ({ticks} GT). Display {:016x}. Hold verified.",
+        println!("{name} halted after {} instructions and {} clocks ({ticks} GT). F0–F7 lamps {:016x}. Hold verified.",
                  r.instructions,r.edges,r.lamps);
         println!("Pipeline retired {:.3} instructions per clock. Conditional misses = {}, return bubbles = {}",
             r.instructions as f64/r.edges as f64,r.mispredictions,r.returns);

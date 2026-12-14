@@ -12,7 +12,8 @@ use nucleation_hdl::{
 const LEFT: i32 = 216;
 const X: i32 = LEFT + 44;
 const Z: i32 = -32;
-const SIZE: usize = 64;
+pub(super) const SIZE: usize = 64;
+pub(super) type Frame = [u8; SIZE * SIZE / 8];
 const SIDE: i32 = X + 8;
 const SHIFT: i32 = Z - 2 * SIZE as i32 - 2;
 const Y: i32 = -15;
@@ -286,6 +287,23 @@ impl Monitor {
         self.shifts
     }
 
+    /// Read the visible panel in row order, with the leftmost pixel in bit 7.
+    /// The last check established that all four lamps in each pixel agree.
+    pub(super) fn frame(&self, s: &nucleation_hdl::verify::Sim) -> Option<Frame> {
+        if !self.enabled {
+            return None;
+        }
+        let mut frame = [0; SIZE * SIZE / 8];
+        for (row, bytes) in frame.chunks_exact_mut(SIZE / 8).enumerate() {
+            for col in 0..SIZE {
+                if super::run::lit(s, pixel(col, row)[0]) {
+                    bytes[col / 8] |= 0x80 >> (col % 8);
+                }
+            }
+        }
+        Some(frame)
+    }
+
     pub fn issue(&mut self, op: super::isa::Ins, m: &crate::isa::Machine) {
         use super::isa::Op;
         if !self.enabled {
@@ -420,7 +438,7 @@ mod tests {
         }
     }
 
-    fn clock_panel(src: &str, edges: usize, shifts: usize) {
+    fn clock_panel(src: &str, edges: usize, shifts: usize) -> Frame {
         let mut b = Board(board(Some(PERIOD)).unwrap());
         b.panel().unwrap();
         let mut chip = b.0;
@@ -439,16 +457,22 @@ mod tests {
         let report = run::verify(&chip, &code, PERIOD, edges + 1).unwrap();
         assert_eq!(report.edges, edges);
         assert_eq!(report.shifts, shifts);
+        report.panel.unwrap()
     }
     #[test]
     #[cfg_attr(debug_assertions, ignore = "clock physical display in release mode")]
     fn consecutive_strobes_and_address_aliases() {
-        clock_panel(STAIRS, 110, SIZE)
+        let frame = clock_panel(STAIRS, 110, SIZE);
+        // Top step, next step, then the hollow squares along the bottom.
+        assert_eq!(&frame[..8], &[0xff, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&frame[64..72], &[0xff, 0xff, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&frame[496..504], &[0x81; 8]);
+        assert_eq!(&frame[504..], &[0xff; 8]);
     }
     #[test]
     #[ignore = "clock all 754 periods of a Pascal frame in release mode"]
     fn pascal_frame() {
-        clock_panel(PATTERN, 754, SIZE)
+        clock_panel(PATTERN, 754, SIZE);
     }
 
     #[test]
@@ -459,12 +483,13 @@ mod tests {
         let column = MANDELBROT64
             .replace("LDI R0, 16", "LDI R0, 6")
             .replace("LDI R13, -33", "LDI R13, 5");
-        clock_panel(&column, 2_376, 16)
+        clock_panel(&column, 2_376, 16);
     }
 
     #[test]
     #[ignore = "clock all 89,360 periods of a full MMIO Mandelbrot frame"]
     fn mandelbrot_frame() {
-        clock_panel(MANDELBROT64, 89_360, SIZE)
+        let frame = clock_panel(MANDELBROT64, 89_360, SIZE);
+        assert_eq!(frame.iter().map(|byte| byte.count_ones()).sum::<u32>(), 572);
     }
 }

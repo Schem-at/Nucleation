@@ -23,6 +23,7 @@ pub struct Report {
     pub mispredictions: usize,
     pub returns: usize,
     pub lamps: u64,
+    pub panel: Option<super::panel::Frame>,
     pub shifts: usize,
 }
 
@@ -34,7 +35,7 @@ pub(super) fn sample(s: &Sim, bits: &[Point]) -> u64 {
         .rev()
         .fold(0, |a, &p| a * 2 + u64::from(read(s, p)))
 }
-fn lit(s: &Sim, (x, y, z): Point) -> bool {
+pub(super) fn lit(s: &Sim, (x, y, z): Point) -> bool {
     match s.block(x, y, z) {
         "minecraft:redstone_lamp[lit=true]" => true,
         "minecraft:redstone_lamp[lit=false]" => false,
@@ -271,6 +272,7 @@ pub fn verify(chip: &Tile, code: &[Ins], period: u64, limit: usize) -> Result<Re
                 returns,
                 lamps,
                 shifts: display.shifts(),
+                panel: display.frame(&s),
                 elapsed,
             });
         }
