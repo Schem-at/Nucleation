@@ -31,6 +31,31 @@ cargo run --release -p nucleation-hdl --example mandelbrot -- --asm crates/nucle
 cargo test --release -p nucleation-hdl --features mc-tick --example mandelbrot
 ```
 
+## Two-stage processor and register bank
+
+Add `--pipeline` to overlap ROM fetch and decode with execution and writeback. The first edge fills the instruction register. Direct jumps and calls predict their destination. Conditional branches predict taken for backward targets and fall through otherwise. A misprediction or return invalidates the prefetched control word for one cycle. Invalid instructions cannot change flags, registers, RAM or devices. Memory waits hold both stages. The instruction checker compares every committed operation with the same assembly model used by the single-stage processor.
+
+For the 8 × 8 physical pipeline, [Banked::compile](../../src/hardware/banked.rs) attaches a full 16 × 8 register file to the generated logic. Two decoded planes of locked repeaters share the write pulse and data. The two operand buses and the return bus have a two-block bit pitch at the array and spread to six blocks at the logic contacts. Only the clock lever is driven. At each edge the verifier samples both copies of every register bit, the two operand words, the returning data, the logic state and all 65 lamps. The logic simulator supplies the expected values. `--blif` exports the complete structural circuit before physical substitution.
+
+| Physical pipeline option | Effect |
+| --- | --- |
+| `--physical --pipeline` | Connect the procedural register bank and the three word buses. Route the rest of the logic, including data RAM, with the general planner. |
+| `--lanes` | Additionally group internal operations on operand rows. The Mandelbrot build reserves aligned ALU, move and load paths into writeback. The cached product demo groups RAM, device and cache inputs. A missing group or failed route is an error. |
+| `--period N` | Clock the banked build every N game ticks. The default adds 156 ticks to the logic estimate as a provisional allowance for the register loop. Verify each design at its selected period. |
+| `--flat` | Compare against synthesized registers with general routing throughout. This mode uses its own clock estimate. |
+
+The lane constraints come from generated signal identities. The planner tries both orientations of the channel and chooses the lower estimated logic period, breaking ties by placed block count. The estimate excludes the register bank and connecting buses. A passing period covers the tested program and input sequence.
+
+```sh
+cargo run --release -p nucleation-hdl --features mc-tick --example mandelbrot -- --physical --pipeline --period 416
+cargo run --release -p nucleation-hdl --features mc-tick --example mandelbrot -- --physical --pipeline --flat
+cargo run --release -p nucleation-hdl --features mc-tick --example mandelbrot -- --physical --pipeline --cache --mmio --lanes --period 440
+cargo test --release -p nucleation-hdl --features mc-tick --example mandelbrot banked:: -- --ignored
+cargo run --release -p nucleation-hdl --features mc-tick --example mandelbrot -- --size 64 --pipeline --physical-display
+```
+
+The pipelined 64 × 64 MMIO program executes 821,249 instructions including HALT in 849,871 edges. There are 28,622 discarded instructions and no RAM waits. The output matches the single-stage frame byte for byte. The display replay checks the two devices separately.
+
 ## Signed multiplication and higher resolution
 
 `--size 64` enables the multiplier by default. `--size 32` (also `--large`) defaults to software multiplication. Both sizes accept three modes. Compare them with the same viewport, iteration limit, cache and three wait cycles per backing RAM transaction.
@@ -74,7 +99,7 @@ Arithmetic, bitwise operations, shifts, SQR and CMP update Z, C, N and V. Subtra
 
 ### RAM and display
 
-- RAM spans `0x00..=0xef` by default. Enabling the multiplier reserves its last four bytes, leaving 236 bytes at `0x00..=0xeb`. The full configuration uses [Memory](../../src/hardware/memory.rs) and keeps all 16 registers. A smaller build removes unused registers and memory words when the fixed ROM proves they are unreachable. The 8 × 8 program needs nine registers and two bytes of working RAM. Either indirect instruction retains the entire address space.
+- RAM spans `0x00..=0xef` by default. Enabling the multiplier reserves its last four bytes, leaving 236 bytes at `0x00..=0xeb`. The full configuration uses [Memory](../../src/hardware/memory.rs) and keeps all 16 registers. Compact logic removes unused registers and memory words when the fixed ROM proves they are unreachable. The physical register bank keeps all 16 words. The 8 × 8 program needs nine registers and two bytes of working RAM. Either indirect instruction retains the entire address space.
 - With the multiplier enabled, `0xec` and `0xed` are readable and writable signed operands. Read the 16-bit product at `0xee` (low byte) and `0xef` (high byte) immediately after either store. Writes to the product ports have no effect. For example, storing −3 and 7 yields `0xeb` and `0xff`.
 - `0xf0..=0xff` addresses 16 readable display registers. On the small display, the first eight ports each control one row, with bit 7 on the left. The paged screens stage 16 bytes at a time. At 32 × 32 the last byte of each four-byte group commits a row. At 64 × 64 each row takes eight bytes, so stores to `0xf7` and `0xff` commit rows. The last byte goes directly into the new row. A store to `0xff` also advances the page after capturing that row, wrapping after eight pages at 32 × 32 or 32 pages at 64 × 64.
 - [Cache](../../src/hardware/cache.rs) has four direct-mapped one-byte lines, each with a valid bit and a six-bit tag. Stores write through and allocate. A read miss refills on acknowledgment. Display and multiplier addresses bypass the cache. While waiting, the CPU holds the request, PC and register state. The RAM accepts a write exactly once.

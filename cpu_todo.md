@@ -2,6 +2,31 @@
 
 The benchmark drives development of Nucleation's Rust planner. The library should accept a circuit, constraints, and designer-defined components. Programs, machine registers, instruction decoding, and display conventions belong in examples. A design only counts as a working CPU after its physical redstone executes a program with branches and observable results. An emulator alone cannot pass that test.
 
+## Pipelined processor with a physical register file
+
+- [x] Overlap ROM fetch and decode with execution and writeback. Check dependent instructions, flags, calls, returns, PC wrap, memory stalls and wrong-path device writes.
+- [x] Connect a [procedural register file](crates/nucleation-hdl/src/hardware/banked.rs) to clocked logic with two operand buses and one return bus. Execute Mandelbrot to HALT with only the clock as input.
+- [x] Check the dense and flat versions of the same 54-word program against each other at all 5,973 snapshots. Verify the first 32 clocks from the saved dense schematic in both Placement and InWorld modes.
+- [x] Add optional internal lane constraints. Align arithmetic, move and load words on the operand rows. Try both orientations, check all 24 spans and fail if no legal route exists.
+- [ ] Fold the logic toward the bank, shorten the writeback path and account for bank and bus delay in placement. Compare bounding volume, placed blocks and total game ticks at verified clock periods.
+- [ ] Run the aligned Mandelbrot variant through HALT. Extend procedural layout to the ALU and data RAM. Recheck setup and hold across the complete loop and verify in Java.
+
+### Same program, different register layouts
+
+The original pipelined build used general placement for the flattened circuit. That lost the two-block pitch of the register file and its parallel word buses. The [physical pipeline](crates/nucleation-hdl/examples/mandelbrot/README.md#two-stage-processor-and-register-bank) now keeps all 16 registers, including words the program never touches. Two read planes with 256 storage repeaters occupy 13,386 blocks including decode and local wiring. The enclosing machine still routes its other logic and two working RAM bytes generally.
+
+| 8 × 8 pipelined build | X × Y × Z | Blocks | Game ticks per cycle | Cycles | Game ticks | Rust time | TPS |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Flat registers, local RAM | 151 × 198 × 340 | 298,223 | 306 | 5,972 | 1,827,432 | 798.06 s | 2,290 |
+| Dense register file, local RAM | 272 × 188 × 304 | 238,584 | 416 | 5,972 | 2,484,352 | 727.67 s | 3,414 |
+| Flat registers, cache and three waits | 178 × 218 × 319 | 359,695 | 320 | 6,188 | 1,980,160 | 942.44 s | 2,101 |
+
+Each local run executes 5,892 instructions including HALT, spends one edge filling the pipeline and discards 80 prefetched instructions. HALT needs no further edge. The cached run adds 216 wait edges. All three draw `04 0e 2e fe 2e 0e 04 00`. Times include Rust simulation, checks and tracing on a shared host. The two harnesses sample different internal probes. Wall time and simulated ticks per second depend on host load.
+
+The dense version saves 59,639 blocks. Its bounding volume grows by 53% and it uses 36% more game ticks at the passing test points. At 344 game ticks per cycle the writeback input to register 7 still had bit 5 high on edge 191. At 416 the expected value of 20 arrived and both copies stored it by edge 192. These measurements establish passing and failing periods for this program. The fastest passing period is open.
+
+The optional aligned layout uses 253,510 blocks for the local program and passed the first 260 clocks at 440 game ticks. The four-product MMIO program reached HALT in 34 clocks with both the dense bank alone at 360 and the additional grouped load paths at 440. The 64 × 64 MMIO program ran in HDL for 849,871 edges, including 28,622 flushes. Its 512 bytes match the original output exactly. Separate routed controller and display replays passed. Timing for the combined 64 × 64 assembly is still open.
+
 ## Signed multiplier and 64 × 64 screen
 
 - [x] Generate a reusable signed or unsigned [multiplier](crates/nucleation-hdl/src/hardware/multiplier.rs) with full-width products. Check every byte pair on both physical designs in the Rust block simulator.
@@ -98,7 +123,8 @@ The [datapath example](crates/nucleation-hdl/examples/datapath/) is a separate C
 - [x] Infer the programmable example's full register file from the HDL and use the inferred dimensions to drive a physical loop at two blocks per bit.
 - [x] Give the full planner an enabled register cell with local feedback. Compare placement objectives under the same programs and control settings.
 - [x] Drive a writable lamp panel from continuous memory outputs. Keep pixel placement in the example.
-- [ ] Connect complete procedural regions to the surrounding instruction logic automatically. Respect the write pulse's setup and hold window, preserve D and Q probes, and repeat the full processor checks including Java.
+- [x] Connect the procedural register file to surrounding instruction logic and drive the write pulse and address buses from the logic.
+- [ ] Generalize this connection to additional procedural regions. Respect the write pulse's setup and hold window, preserve D and Q probes, and repeat the full processor checks including Java.
 - [ ] Partition large memories into banks. Report random access delay, space and control cost for matched capacities.
 
 #### Reusing a circuit
