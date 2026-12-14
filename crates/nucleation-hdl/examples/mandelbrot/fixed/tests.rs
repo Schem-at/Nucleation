@@ -235,6 +235,64 @@ fn recover_both_directions_without_writes() {
     assert_eq!((r.mispredictions, r.returns), (6, 0));
 }
 
+// Alternate every bit of A with B held at zero, then alternate B during
+// XOR. Measure the physical wires independently of the instruction period.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "sample every game tick in release mode")]
+fn data_loop_delay() {
+    let mut chip = board(Some(PERIOD)).unwrap();
+    let src = format!(
+        "LDI R0,255\nLDI R1,0\nLDI R2,0\n{}{}HALT",
+        "ADD R0,R2\nADD R1,R2\n".repeat(3),
+        "XOR R2,R0\nXOR R2,R1\n".repeat(4)
+    );
+    let code = assemble(&src).unwrap();
+    install(&mut chip, &isa::fetch_words(&code).unwrap()).unwrap();
+    let ports = [
+        &chip.outputs["file.q0"],
+        &chip.inputs["alu.a"],
+        &chip.outputs["file.q1"],
+        &chip.inputs["alu.b"],
+        &chip.outputs["alu.y"],
+        &chip.inputs["file.data"],
+    ];
+    let mut sim = nucleation_hdl::verify::simulate(&chip.build, 5000).unwrap();
+    sim.sim.discard_recording();
+    let (x, y, z) = chip.inputs["osc.enable"][0];
+    sim.use_block(x, y, z);
+    // Begin after the initial switch from literal to arithmetic writeback.
+    sim.run_gt(4 * PERIOD);
+    let mut prev = ports.map(|p| run::sample(&sim, &p[..8]));
+    let mut events = ports.map(|_| Vec::new());
+    for t in 4 * PERIOD..17 * PERIOD {
+        for (i, p) in ports.iter().enumerate() {
+            let value = run::sample(&sim, &p[..8]);
+            if prev[i] != value {
+                events[i].push((t, value));
+                prev[i] = value;
+            }
+        }
+        sim.run_gt(1);
+    }
+    let check = |from: usize, to: usize, n: usize, budget: u64, end: u64| {
+        let trace = |i: usize| &events[i][..events[i].partition_point(|&(t, _)| t < end)];
+        assert_eq!(trace(from).len(), n);
+        assert_eq!(trace(to).len(), n);
+        for (&(sent, word), &(received, got)) in trace(from).iter().zip(trace(to)) {
+            assert_eq!(got, word);
+            assert!(
+                (sent..=sent + budget).contains(&received),
+                "ports {from} to {to}: {word:#x} sent at {sent}, received at {received}"
+            );
+        }
+    };
+    check(0, 1, 9, 4, 17 * PERIOD);
+    check(2, 3, 8, 4, 17 * PERIOD);
+    check(4, 5, 17, 30, 17 * PERIOD);
+    // The first five changes are the uninterrupted ADD sequence.
+    check(0, 5, 5, 50, 9 * PERIOD);
+}
+
 // The top of each B tower passes between A wires. An outward step
 // here used to power B[0] from A[1] even though the B source was low.
 // Check opposite and alternating words through both taps and the ALU.
@@ -257,11 +315,15 @@ fn store_and_return_taps_are_isolated() {
                LDR R5,R2
                ADD R4,R5
                ST R4,0xf0
+               LDI R6,1
+               STR R2,R6
+               LD R7,1
+               ST R7,0xf1
                HALT";
-    let r = clock(&mut board(Some(PERIOD)).unwrap(), src, PERIOD, 15);
+    let r = clock(&mut board(Some(PERIOD)).unwrap(), src, PERIOD, 19);
     assert_eq!(
         (r.instructions, r.edges, r.lamps),
-        (14, 14, 0xff00000000000000)
+        (18, 18, 0xffaa000000000000)
     );
 }
 

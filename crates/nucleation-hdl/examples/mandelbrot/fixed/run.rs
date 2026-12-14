@@ -29,7 +29,7 @@ pub struct Report {
 fn read(s: &Sim, (x, y, z): Point) -> bool {
     s.powered(x, y, z).unwrap_or_else(|| s.on(x, y, z))
 }
-fn sample(s: &Sim, bits: &[Point]) -> u64 {
+pub(super) fn sample(s: &Sim, bits: &[Point]) -> u64 {
     bits.iter()
         .rev()
         .fold(0, |a, &p| a * 2 + u64::from(read(s, p)))
@@ -90,6 +90,10 @@ pub fn verify(chip: &Tile, code: &[Ins], period: u64, limit: usize) -> Result<Re
     let mut s = simulate(&chip.build, 5000)?;
     s.sim.discard_recording();
     let q = &chip.outputs["issue.q"];
+    let stores: [[Point; 8]; 8] = std::array::from_fn(|bank| {
+        std::array::from_fn(|bit| memory::store_input(bank as i32, bit as i32))
+    });
+    let address: [Point; 8] = std::array::from_fn(|i| memory::address_output(i as i32));
     let mut m = if chip.outputs.contains_key("square.q") {
         Machine::with_square(super::peripheral::ADDRESS)
     } else {
@@ -149,6 +153,19 @@ pub fn verify(chip: &Tile, code: &[Ins], period: u64, limit: usize) -> Result<Re
         // Check both endpoints even for instructions that bypass the ALU.
         assert_eq!(val(&chip.inputs["alu.a"][..8]), a, "ALU A at {edge}");
         assert_eq!(val(&chip.inputs["alu.b"][..8]), b, "ALU B at {edge}");
+        // Probe the far side of each fork, even on cycles with writes disabled.
+        // A short on an isolated bank can otherwise hide until a later store.
+        for (bank, pins) in stores.iter().enumerate() {
+            assert_eq!(val(pins), a, "store data at bank {bank} on edge {edge}");
+        }
+        let direct = val(&q[idx(memory::ADDRESS)..idx(memory::ADDRESS) + 8]);
+        let indirect = get(q[idx(memory::INDIRECT)]);
+        assert!(!indirect || direct == 0, "address conflict at {edge}");
+        assert_eq!(
+            val(&address),
+            if indirect { b } else { direct },
+            "address mux at {edge}"
+        );
         let word = val(&chip.outputs["program.q"]);
 
         for j in 0..WIDTH {
