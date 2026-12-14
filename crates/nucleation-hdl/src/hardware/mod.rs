@@ -15,6 +15,7 @@ mod infer;
 mod lookup;
 mod memory;
 mod multiplier;
+mod oscillator;
 mod parallel;
 mod strip;
 
@@ -27,6 +28,7 @@ pub use infer::InferredMemory;
 pub use lookup::Lookup;
 pub use memory::Memory;
 pub use multiplier::Multiplier;
+pub use oscillator::Oscillator;
 pub use parallel::Parallel;
 pub use strip::RegisterStrip;
 
