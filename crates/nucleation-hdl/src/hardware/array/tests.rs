@@ -163,3 +163,38 @@ fn all_addresses() {
         assert_eq!(h.out("q0"), byte(a), "address {a}");
     }
 }
+
+#[test]
+fn wide_parallel_taps_keep_the_lock_signal_out_of_the_lamp() {
+    // Every sixth step above bit 7 has a repeater detour beside
+    // the readout. Check the actual load in both states at each height.
+    let mut t = generate(32, 3, 0, None).unwrap();
+    for &(x, y, z) in t.outputs.values().flatten() {
+        assert!(t
+            .build
+            .cells
+            .insert((x, y, z + 1), "minecraft:redstone_lamp[lit=false]".into())
+            .is_none());
+    }
+    let mut h = Harness {
+        s: simulate(&t.build, 1000).unwrap(),
+        t,
+    };
+    let mut rows = [0; 3];
+    for addr in [0, 1, 2, 1, 0, 2] {
+        rows[addr] ^= 0xffff_ffff;
+        h.write(addr, rows[addr]);
+        for (j, &expected) in rows.iter().enumerate() {
+            let q = format!("q{j}");
+            assert_eq!(h.out(&q), expected);
+            for (i, &(x, y, z)) in h.t.outputs[&q].iter().enumerate() {
+                let lit = expected >> i & 1 != 0;
+                assert_eq!(
+                    h.s.block(x, y, z + 1),
+                    format!("minecraft:redstone_lamp[lit={lit}]"),
+                    "word {j} bit {i}"
+                );
+            }
+        }
+    }
+}

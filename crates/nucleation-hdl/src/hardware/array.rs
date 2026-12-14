@@ -232,7 +232,16 @@ impl Array {
                 if reads == 0 {
                     // Direct taps keep every stored bit visible. A pixel or
                     // any other consumer can face the output side (+Z).
-                    let tap = (x, y, 4);
+                    // Wide arrays route lock repeaters up glass beside Z=4.
+                    // A tap there can pick up a lock signal or turn sideways.
+                    // Keep a diode at the crossing and expose dust beyond it.
+                    let z = if rom.is_none() && self.pitch > 4 {
+                        self.on((x, y, 4), &diode)?;
+                        5
+                    } else {
+                        4
+                    };
+                    let tap = (x, y, z);
                     self.on(tap, DUST)?;
                     self.tile
                         .outputs
