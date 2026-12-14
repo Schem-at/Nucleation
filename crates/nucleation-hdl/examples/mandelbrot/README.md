@@ -17,10 +17,11 @@ cargo run --release -p nucleation-hdl --features mc-tick --example mandelbrot --
 cargo run --release -p nucleation-hdl --features mc-tick --example mandelbrot -- --physical --cache
 ```
 
-For the larger picture, execute the processor, RAM, cache and complete 1,024-bit display as a Boolean circuit. With the tick feature, replay its observed bus transfers on a separate redstone screen. This tests all 1,024 lamps after each of the 32 writes. A fully routed 32 × 32 processor run remains future work.
+For the 32 × 32 and 64 × 64 images, the HDL simulator executes the CPU with a cache, RAM and the full display. With `mc-tick`, the example also replays the observed row writes on a separate redstone panel and checks every lamp after every row. Add `--physical-display` to route the byte controller as well. It receives the CPU’s accepted display stores, and its measured row outputs must match the HDL before they drive the panel. The CPU, controller and panel run in separate stages for these sizes.
 
 ```sh
 cargo run --release -p nucleation-hdl --features mc-tick --example mandelbrot -- --large
+cargo run --release -p nucleation-hdl --features mc-tick --example mandelbrot -- --size 64 --physical-display
 ```
 
 Use another assembly source with `--asm`. The example assembles a new instruction ROM and regenerates the circuit for each program. `--blif FILE` saves the selected processor before routing. The RAM walk fills each address with an XOR pattern, checks both cold and repeated loads, then writes a diagonal through indirect screen addresses. A failure sets the first row to all ones.
@@ -29,6 +30,28 @@ Use another assembly source with `--asm`. The example assembles a new instructio
 cargo run --release -p nucleation-hdl --example mandelbrot -- --asm crates/nucleation-hdl/examples/mandelbrot/ramtest.asm --cache --blif walk.blif
 cargo test --release -p nucleation-hdl --features mc-tick --example mandelbrot
 ```
+
+## Signed multiplication and higher resolution
+
+`--size 64` enables the multiplier by default. `--size 32` (also `--large`) defaults to software multiplication. Both sizes accept three modes. Compare them with the same viewport, iteration limit, cache and three wait cycles per backing RAM transaction.
+
+| Mode | 64 × 64 ROM words | 64 × 64 clock edges | 64 × 64 RAM wait edges | 32 × 32 clock edges |
+| --- | ---: | ---: | ---: | ---: |
+| `--software` | 220 | 3,399,532 | 50,481 | 859,807 |
+| `--swap-only` | 175 | 1,763,393 | 50,481 | 443,972 |
+| `--mmio` | 138 | 821,248 | 0 | 207,952 |
+
+`--swap-only` replaces just the multiplication subroutine. The optimized `--mmio` loop keeps the coordinates in registers, reuses a latched operand between y² and xy, and skips unnecessary product reads. Its 79,777 operand stores, 90,418 product loads and 512 display stores all bypass the cache. The 64 × 64 programs produce identical 512-byte images. The cycle counts measure logical clock edges. A physical speed comparison also needs a routed clock period for each design.
+
+At 8 × 8, `--mmio` runs [multiply.asm](multiply.asm), a four-product test ROM. The routed, cached build reaches HALT in 33 edges, including three RAM wait edges. The four displayed products are `4000 c080 3f01 ffeb` in hexadecimal. Use `--emit-asm` to save a selected program and `--frame` to save packed pixels in row order, most significant bit first.
+
+```sh
+cargo run --release -p nucleation-hdl --features mc-tick --example mandelbrot -- --mmio --cache --physical
+cargo run --release -p nucleation-hdl --example mandelbrot -- --size 64 --emit-asm image.asm --frame image.raw
+cargo test --release -p nucleation-hdl --features mc-tick --example mandelbrot large_frame -- --ignored
+```
+
+The [multiplier](../../src/hardware/multiplier.rs) is a reusable combinational component. The operands have equal widths from 1 to 256 bits and the product is twice as wide. The processor instantiates it with `Multiplier::new().word_width(8).signed(true).build()?`. The address decoder and operand registers belong to the processor example.
 
 ## Machine
 
@@ -51,9 +74,10 @@ Arithmetic, bitwise operations, shifts, SQR and CMP update Z, C, N and V. Subtra
 
 ### RAM and display
 
-- `0x00..0xef` addresses 240 writable bytes. The full configuration uses [Memory](../../src/hardware/memory.rs) and keeps all 16 registers. A smaller build removes unused registers and memory words when the fixed ROM proves they are unreachable. The 8 × 8 program needs nine registers and two bytes of working RAM. Either indirect instruction retains the entire address space.
-- `0xf0..0xff` addresses readable display registers. In the small design the first eight ports each control one row, with bit 7 on the left. The larger design stages four bytes per row. A write to the fourth byte also captures the entire row in a 32-word, 32-bit frame RAM. The store to `0xff` advances the three-bit page counter after capturing that page’s fourth row.
-- [Cache](../../src/hardware/cache.rs) has four direct-mapped one-byte lines, each with a valid bit and a six-bit tag. Stores write through and allocate. A read miss refills on acknowledgment. Screen addresses bypass the cache. While waiting, the CPU holds the request, PC and register state. The RAM accepts a write exactly once.
+- RAM spans `0x00..=0xef` by default. Enabling the multiplier reserves its last four bytes, leaving 236 bytes at `0x00..=0xeb`. The full configuration uses [Memory](../../src/hardware/memory.rs) and keeps all 16 registers. A smaller build removes unused registers and memory words when the fixed ROM proves they are unreachable. The 8 × 8 program needs nine registers and two bytes of working RAM. Either indirect instruction retains the entire address space.
+- With the multiplier enabled, `0xec` and `0xed` are readable and writable signed operands. Read the 16-bit product at `0xee` (low byte) and `0xef` (high byte) immediately after either store. Writes to the product ports have no effect. For example, storing −3 and 7 yields `0xeb` and `0xff`.
+- `0xf0..=0xff` addresses 16 readable display registers. On the small display, the first eight ports each control one row, with bit 7 on the left. The paged screens stage 16 bytes at a time. At 32 × 32 the last byte of each four-byte group commits a row. At 64 × 64 each row takes eight bytes, so stores to `0xf7` and `0xff` commit rows. The last byte goes directly into the new row. A store to `0xff` also advances the page after capturing that row, wrapping after eight pages at 32 × 32 or 32 pages at 64 × 64.
+- [Cache](../../src/hardware/cache.rs) has four direct-mapped one-byte lines, each with a valid bit and a six-bit tag. Stores write through and allocate. A read miss refills on acknowledgment. Display and multiplier addresses bypass the cache. While waiting, the CPU holds the request, PC and register state. The RAM accepts a write exactly once.
 - `--wait N` sets the number of extra clock edges for backing RAM transactions, from 0 through 255. The default is 3. These are configurable wait states for a memory experiment. They are independent of propagation time measured in game ticks. Direct local RAM in the compact build has no added waits.
 
 | Program | RAM reads without cache | Read hits with cache | RAM writes | MMIO accesses | Edges without cache | Edges with cache |
@@ -67,9 +91,9 @@ Both comparisons use three wait states. The Mandelbrot program writes its two te
 
 The 8 × 8 sample grid starts at (−32, 15) and advances by (6, −5) in units of 1/16. The escape test uses the unsigned sum of two rounded squares. The identity `(x + y)² − x² − y²` produces the cross term. The final row bytes are `04 0e 2e fe 2e 0e 04 00`.
 
-[zoom.rs](zoom.rs) generates a 226-word program using coordinates in units of 1/64. Its multiplication subroutine produces a 16-bit product with shifts and additions. It saves the outer return address in RAM and rounds after computing the wider real and imaginary terms. The default frame takes 847,157 instructions including HALT. Its selected viewport starts at (−125, 93) with steps of (6, −6).
+For the 32 × 32 software mode, [zoom.rs](zoom.rs) generates a 226-word program using coordinates in units of 1/64. Its multiplication subroutine produces a 16-bit product with shifts and additions. It saves the outer return address in RAM and rounds after computing the wider real and imaginary terms. The default frame takes 847,157 instructions including HALT. Its selected viewport starts at (−125, 93) with steps of (6, −6).
 
-Each program tests nine orbit values and lights a pixel if the orbit survives. This finite test approximates the Mandelbrot set. The chosen views agree with double precision at every pixel for that iteration limit. In a closer 16-iteration view, 29 of 1,024 classifications differ. The independent fixed-point check matches both views exactly.
+Each program tests nine orbit values and lights a pixel if the orbit survives. This finite test approximates the Mandelbrot set. The 8 × 8 and 32 × 32 views agree with double precision at every pixel for that iteration limit. The 64 × 64 grid starts at (−126, 95) with steps of (3, −3) in units of 1/64. All 4,096 pixels match the widened fixed-point reference, with 956 lit. Compared with double precision, ten extra pixels light and eight stay dark. In a closer 16-iteration view, 29 of 1,024 classifications differ. The independent fixed-point check matches all these views exactly.
 
 ## Rust simulation and saved builds
 

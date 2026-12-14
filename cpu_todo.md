@@ -2,6 +2,39 @@
 
 The benchmark drives development of Nucleation's Rust planner. The library should accept a circuit, constraints, and designer-defined components. Programs, machine registers, instruction decoding, and display conventions belong in examples. A design only counts as a working CPU after its physical redstone executes a program with branches and observable results. An emulator alone cannot pass that test.
 
+## Signed multiplier and 64 × 64 screen
+
+- [x] Generate a reusable signed or unsigned [multiplier](crates/nucleation-hdl/src/hardware/multiplier.rs) with full-width products. Check every byte pair on both physical designs in the Rust block simulator.
+- [x] Expose two latched operands and two product bytes through uncached memory accesses. Keep 240 bytes of RAM for existing software and expose 236 when the device is enabled.
+- [x] Run the signed exercise from a saved, routed CPU. Compare every register and lamp with the expected value after each clock cycle.
+- [x] Measure the effect of the multiplier alone and the optimized program at 32 × 32 and 64 × 64. Verify all six frames against a widened fixed-point calculation.
+- [x] Route the display controller and panel separately. Replay actual CPU byte writes, check the row transfers, and compare every lamp after each one. Share the frame, assembly, netlists, schematics and interactive tests in the journal.
+- [ ] Connect the CPU, controller and panel through physical buses with measured setup and hold margins. Start with the same four-product ROM writing the first and last rows, then run the 64 × 64 program from a saved world with only the clock as input.
+
+### What the multiplier changes
+
+The [example and commands](crates/nucleation-hdl/examples/mandelbrot/README.md) use the same instruction set for all three programs. The multiplier accepts signed bytes at `0xec` and `0xed`. The next instruction can read either product byte at `0xee` or `0xef`. The optimized program keeps both operands latched after y², so just one store changes the product to xy. It performs 79,777 operand stores, 90,418 product loads and 512 display stores without touching RAM. This explains why adding cache capacity would have no effect on this version.
+
+| 64 × 64 program | ROM words | Instructions including HALT | Wait cycles | Clock edges | Checked Rust HDL time |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Software multiply | 220 | 3,349,052 | 50,481 | 3,399,532 | 12.013 s |
+| Replace only the multiply routine | 175 | 1,712,913 | 50,481 | 1,763,393 | 9.076 s |
+| Keep coordinates in registers and reuse operands | 138 | 821,249 | 0 | 821,248 | 4.692 s |
+
+The median elapsed times cover three release runs per program in rotating order, including instruction, bus, register and result checks. They exclude compilation, circuit construction and physical display replay. The edge counts give factors of 1.93 and 4.14 against software at equal clock periods. Clock periods for the full 64 × 64 designs remain unmeasured. All three images have the same 956 lit pixels. Six fractional bits yield 18 differences from double precision after nine iterations.
+
+### Redstone checks in Rust
+
+| Test | Blocks | Work checked | Game ticks |
+| --- | ---: | --- | ---: |
+| Signed byte multiplier | 25,512 | 65,536 pairs × 16 lamps | 6,363,778 |
+| Unsigned byte multiplier | 27,644 | 65,536 pairs × 16 lamps | 6,380,490 |
+| Cached signed test CPU with 8 × 8 output | 222,736 | 33 edges × 376 game ticks, then HALT | 12,408 |
+| 64 × 64 controller | 81,584 | 512 byte stores into 64 rows | 65,896 |
+| 64 × 64 lamp RAM | 146,266 | 64 row stores × 4,096 lamps | 10,056 |
+
+The two exhaustive sweeps changed one lever at a time in Gray code order. Maximum times to settle were 144 and 140 game ticks respectively. A separate 225-pair signed test changed multiple inputs at once and saw a final lamp change after 156 ticks. The planner estimate of 152 ticks for the signed design does not bound that transition. The complete exercise processor ran at 376 ticks per cycle with an initial sample and 33 further comparisons of 194 state bits and 65 lamps. The 64 × 64 program ran as an HDL circuit. Its display controller and panel ran as separate builds in the block simulator. Cross-device timing and Java behavior are still open.
+
 ## Mandelbrot and memory-mapped I/O
 
 - [x] Add a fast cycle-level simulator for arbitrary hierarchical components and test simultaneous register updates.
