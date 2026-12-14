@@ -2,11 +2,11 @@ use super::wire::*;
 use nucleation_hdl::pla::DUST;
 
 impl Board {
-    // Tap the low six B lines. On RET the file selects R15 for this port.
-    pub fn link(&mut self) -> WiringResult {
-        for bit in 0..6 {
+    // Tap the low B lines. On RET the file selects R15 for this port.
+    pub fn link(&mut self, bits: i32, first: i32) -> WiringResult {
+        for bit in 0..bits {
             let src = 64 + 3 * bit;
-            let dst = -66 - 4 * bit;
+            let dst = first - 4 * bit;
             let lane = -14 - 2 * bit;
             let y = 2 * bit;
             let label = format!("link[{bit}]");

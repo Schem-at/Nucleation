@@ -1,16 +1,16 @@
 //! A completely tiled implementation of the small two-stage machine.
 //! The assembly programs the control array. No gate placer or general
 //! route search runs on this path. The HDL and ISA models are observers.
-mod core;
+pub(super) mod core;
 mod link;
 mod program;
 mod taps;
-mod wire;
+pub(super) mod wire;
 
 use super::{check, cpu, isa::Ins};
-use core::{CLK, RAMCLK};
+use core::{CLK, LEVER, RAMCLK};
 use nucleation_hdl::{components::Component, hardware::Point, verify::simulate, Tile};
-use program::{idx, terms, CARRY, FEEDBACK, HALT_LAMP, LEVER, STOP, VALID, WIDTH, ZERO};
+use program::{idx, terms, CARRY, FEEDBACK, HALT_LAMP, STOP, VALID, WIDTH, ZERO};
 use std::time::Instant;
 use wire::{Board, WiringResult};
 
@@ -21,7 +21,8 @@ pub const BENCHMARK_PERIOD: u64 = 244;
 fn assemble_chip(design: Vec<program::Product>) -> WiringResult<Tile> {
     let mut board = Board(Tile::default());
     board.core()?;
-    board.link()?;
+    board.local_io()?;
+    board.link(6, -66)?;
     board.taps()?;
     board.control(design)?;
     board.feedback()?;

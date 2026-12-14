@@ -7,6 +7,7 @@ use nucleation_hdl::{
     Alu, Lookup, Memory, Parallel,
 };
 
+pub const LEVER: (i32, i32, i32) = (48, -51, 93);
 pub const BASE: i32 = -34;
 pub const FRONT: i32 = 92;
 pub const DESTINATION: i32 = 12;
@@ -59,11 +60,6 @@ impl Board {
     }
     fn controls(&mut self) -> WiringResult {
         self.bank_controls()?;
-        for key in ["io.write", "io.read", "io.clk"] {
-            for (x, y, z) in self.0.inputs[key].clone() {
-                self.climb(key, x, (BASE, FRONT), (y, z), true)?;
-            }
-        }
         // Deliver the three scalar ALU controls to their original lever contacts.
         for (x, name, dx, dz) in [
             (SUB, "sub", -1, 0),
@@ -135,13 +131,6 @@ impl Board {
             .build()?
             .tile()?;
         self.0.place("file", &rf, (0, 0, 0))?;
-        let io = Parallel::new()
-            .word_width(8)
-            .depth(10)
-            .first_readable(8)
-            .build()?
-            .tile()?;
-        self.0.place("io", &io, (RAMCLK, 0, 6))?;
         let alu = Alu::new().word_width(9).build()?.tile()?;
         self.0.place("alu", &mirror(alu, 1, -1), (156, 0, 3))?;
         // The extra zero-extended slice exposes carry for ADD and borrow for SUB.
@@ -158,10 +147,8 @@ impl Board {
         self.0
             .place("square", &mirror(lookup, -1, 1), (74, 0, 50))?;
         self.bus("a", &[(61, 6), (70, 6)], true, false)?;
-        self.bus("a", &[(70, 6), (80, 6)], true, true)?;
         self.bus("b", &[(61, -6), (144, -6), (144, 0), (148, 0)], true, true)?;
         self.bus("a", &[(132, 6), (142, 6), (142, 3), (148, 3)], true, true)?;
-        self.bus("load", &[(132, 13), (200, 13), (200, 1)], true, true)?;
         self.bus("result", &[(171, 0), (182, 0), (182, 4)], true, true)?;
         self.gate("block_alu", MASK, 5)?;
         self.bus(
@@ -201,6 +188,74 @@ impl Board {
         )?;
         self.bus("data", &[(-19, 0), (-5, 0)], false, true)?;
         self.controls()?;
+        Ok(())
+    }
+
+    // Local memory bridges A and injects its result into the writeback
+    // bus. A separate banked RAM can connect to the same datapath instead.
+    pub fn local_io(&mut self) -> WiringResult {
+        let io = Parallel::new()
+            .word_width(8)
+            .depth(10)
+            .first_readable(8)
+            .build()?
+            .tile()?;
+        self.0.place("io", &io, (RAMCLK, 0, 6))?;
+        self.bus("a", &[(70, 6), (80, 6)], true, true)?;
+        self.bus("load", &[(132, 13), (200, 13), (200, 1)], true, true)?;
+        for key in ["io.write", "io.read", "io.clk"] {
+            for (x, y, z) in self.0.inputs[key].clone() {
+                self.climb(key, x, (BASE, FRONT), (y, z), true)?;
+            }
+        }
+        Ok(())
+    }
+    // The two memories capture on the first pulse. Delay the control
+    // register until both memory write windows have closed.
+    pub fn clock(&mut self) -> WiringResult {
+        self.input("clk", LEVER)?;
+        self.on((48, -51, 92), DUST)?;
+        for (x, step) in [(CLK, 1), (RAMCLK, -1)] {
+            self.path("clk", &[(48, -51, 92), (x + 4 * step, -51, 92)], true, true)?;
+            // The first stair climbs 13 blocks, the second climbs four.
+            // A single repeater between them restores full power, delivering
+            // the memory strobe before the next instruction changes enable.
+            self.riser((x + 3 * step, -51, 92), -step, 0, 13)?;
+            self.rep((x + step, -38, 92), if step > 0 { "east" } else { "west" })?;
+            self.riser((x, -38, 92), -step, 0, 3)?;
+            // Replace the original support so the last diagonal step
+            // can power the contact without shorting the register output.
+            let floor = self
+                .0
+                .build
+                .cells
+                .get_mut(&(x, BASE - 1, FRONT))
+                .ok_or_else(|| err("missing memory clock contact"))?;
+            *floor = GLASS.into();
+        }
+        let (x, h, z) = self.0.inputs["issue.clk"][0];
+        self.climb("phase", 48, (-51, 92), (h, 73), false)?;
+        self.path(
+            "phase",
+            &[(48, h, 73), (x - 4, h, 73), (x - 4, h, z), (x - 1, h, z)],
+            true,
+            true,
+        )?;
+        self.replace((x, h, z), DUST)?;
+        for i in 0..2 {
+            let p = (50 + i * 2, h, 73);
+            let block = self
+                .0
+                .build
+                .cells
+                .get_mut(&p)
+                .ok_or_else(|| err("missing clock delay track"))?;
+            if block != DUST {
+                return Err(err(format!("expected a clock wire at {p:?}")));
+            }
+            *block = repeater("west").replace("delay=1", "delay=4");
+            self.0.build.labels.remove(&p);
+        }
         Ok(())
     }
 }

@@ -7,15 +7,11 @@ use super::{
     core::*,
     wire::*,
 };
-use nucleation_hdl::{
-    pla::{repeater, DUST},
-    ControlRom, RegisterStrip,
-};
+use nucleation_hdl::{pla::repeater, ControlRom, RegisterStrip};
 
 // The 4-block spacing matches both the ROM outputs and register strip.
 pub const ORIGIN: i32 = -88;
 const HEIGHT: i32 = BASE - 8;
-pub const LEVER: (i32, i32, i32) = (48, -51, 93);
 pub const fn idx(x: i32) -> usize {
     ((x - ORIGIN) / 4) as usize
 }
@@ -268,54 +264,6 @@ impl Board {
         self.rep((lamp.0 + 1, BASE, FRONT), "east")?;
         self.put(lamp, "minecraft:redstone_lamp[lit=false]")?;
         self.clock()?;
-        Ok(())
-    }
-    // The two memories capture on the first pulse. Delay the control
-    // register until both memory write windows have closed.
-    fn clock(&mut self) -> WiringResult {
-        self.input("clk", LEVER)?;
-        self.on((48, -51, 92), DUST)?;
-        for (x, step) in [(CLK, 1), (RAMCLK, -1)] {
-            self.path("clk", &[(48, -51, 92), (x + 4 * step, -51, 92)], true, true)?;
-            // The first stair climbs 13 blocks, the second climbs four.
-            // A single repeater between them restores full power, delivering
-            // the memory strobe before the next instruction changes enable.
-            self.riser((x + 3 * step, -51, 92), -step, 0, 13)?;
-            self.rep((x + step, -38, 92), if step > 0 { "east" } else { "west" })?;
-            self.riser((x, -38, 92), -step, 0, 3)?;
-            // Replace the original support so the last diagonal step
-            // can power the contact without shorting the register output.
-            let floor = self
-                .0
-                .build
-                .cells
-                .get_mut(&(x, BASE - 1, FRONT))
-                .ok_or_else(|| err("missing memory clock contact"))?;
-            *floor = GLASS.into();
-        }
-        let (x, h, z) = self.0.inputs["issue.clk"][0];
-        self.climb("phase", 48, (-51, 92), (h, 73), false)?;
-        self.path(
-            "phase",
-            &[(48, h, 73), (x - 4, h, 73), (x - 4, h, z), (x - 1, h, z)],
-            true,
-            true,
-        )?;
-        self.replace((x, h, z), DUST)?;
-        for i in 0..2 {
-            let p = (50 + i * 2, h, 73);
-            let block = self
-                .0
-                .build
-                .cells
-                .get_mut(&p)
-                .ok_or_else(|| err("missing clock delay track"))?;
-            if block != DUST {
-                return Err(err(format!("expected a clock wire at {p:?}")));
-            }
-            *block = repeater("west").replace("delay=1", "delay=4");
-            self.0.build.labels.remove(&p);
-        }
         Ok(())
     }
     pub fn feedback(&mut self) -> WiringResult {
