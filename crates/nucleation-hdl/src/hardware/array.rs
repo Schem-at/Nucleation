@@ -3,16 +3,16 @@
 //! the input. Only the write decoder and input lines need to be shared.
 //!
 //! Each selected word opens a six-game-tick capture window after the
-//! rising edge. Input and pulse rails restore at the same columns. The
-//! farther the word, the later both arrive, preserving relative timing.
-//! The read path makes up the difference in the other direction.
+//! rising edge. Normally data and clock pulses travel together. The
+//! folded layout drives data against the clock direction, so its setup
+//! and hold margins include the trip to opposite ends of the bank.
 //!
-//! At the lever contacts allow 4 + 2 * ceil(address_bits / 2) game ticks
+//! At the standard lever contacts allow 4 + 2 * ceil(address_bits / 2) game ticks
 //! setup. Hold write controls and data for 22 game ticks plus two per
 //! extra group of six bits above bit seven. Leave both clock phases at
 //! least twelve game ticks and meet setup/hold between successive writes.
 //! These margins refer to stable inputs in the Rust simulation.
-use super::{Point, Tile};
+use super::{memory::Packing, Point, Tile};
 use crate::{
     pla::{repeater, DUST, LEVER_OFF, TORCH},
     HdlError,
@@ -82,6 +82,21 @@ impl Array {
                 self.on((col, y, z), &repeater("west"))?;
             } else {
                 self.on((col, y, z), DUST)?;
+            }
+        }
+        Ok(())
+    }
+    // The write bus runs west from the same face as both read outputs.
+    // Each repeater drives fourteen dust cells before the next one.
+    // At pitch three a repeater is never on a word tap.
+    fn folded_data(&mut self, y: i32) -> Result<(), HdlError> {
+        let end = self.end();
+        self.pin((end + 1, y, 0), "data")?;
+        for x in 0..=end {
+            if (end - x) % 15 == 14 {
+                self.on((x, y, 0), &repeater("east"))?;
+            } else {
+                self.on((x, y, 0), DUST)?;
             }
         }
         Ok(())
@@ -275,10 +290,6 @@ impl Array {
         rom: Option<&[Vec<bool>]>,
     ) -> Result<(), HdlError> {
         let y = 2 * bit as i32;
-        if rom.is_none() {
-            self.pin((-5, y, 0), "data")?;
-            self.rail((-4, y, 0), 0)?;
-        }
         if self.pitch == INTERLEAVED_PITCH {
             return self.interleaved_slice(bit);
         }
@@ -384,25 +395,13 @@ pub(super) fn generate(
     depth: usize,
     reads: usize,
     rom: Option<&[Vec<bool>]>,
+    packing: Packing,
 ) -> Result<Tile, HdlError> {
-    generate_with_pitch(width, depth, reads, rom, word_pitch(width))
-}
-
-pub(super) fn compact(width: usize, depth: usize, reads: usize) -> Result<Tile, HdlError> {
-    generate_with_pitch(width, depth, reads, None, COMPACT_PITCH)
-}
-
-pub(super) fn interleaved(width: usize, depth: usize) -> Result<Tile, HdlError> {
-    generate_with_pitch(width, depth, 1, None, INTERLEAVED_PITCH)
-}
-
-fn generate_with_pitch(
-    width: usize,
-    depth: usize,
-    reads: usize,
-    rom: Option<&[Vec<bool>]>,
-    pitch: i32,
-) -> Result<Tile, HdlError> {
+    let pitch = match packing {
+        Packing::Standard => word_pitch(width),
+        Packing::Compact | Packing::Folded => COMPACT_PITCH,
+        Packing::Interleaved => INTERLEAVED_PITCH,
+    };
     if reads > 2 || !(1..=64).contains(&width) || !(1..=256).contains(&depth) {
         return Err(HdlError::Unsupported(
             "memory tiles support 1..=64 bits, 1..=256 words and parallel outputs or one or two read ports".into(),
@@ -425,6 +424,13 @@ fn generate_with_pitch(
         array.decode(Some(port), if port == 0 { 1 } else { -1 })?;
     }
     for bit in 0..width {
+        let y = 2 * bit as i32;
+        if packing == Packing::Folded {
+            array.folded_data(y)?;
+        } else if rom.is_none() {
+            array.pin((-5, y, 0), "data")?;
+            array.rail((-4, y, 0), 0)?;
+        }
         array.slice(bit, reads, rom)?;
     }
     Ok(array.tile)

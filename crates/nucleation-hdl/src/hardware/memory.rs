@@ -20,6 +20,7 @@ use crate::{
 /// `4 + 2 * ceil(address_bits / 2)` game ticks beforehand and hold them for
 /// `22 + 2 * ceil(max(0, width - 8) / 6)` game ticks afterwards. Allow at least
 /// 12 game ticks per clock phase and meet both margins on every write.
+/// The [folded layout](Self::folded) needs extra time on the data bus.
 /// Read delay depends on geometry. Wait for stable inputs before sampling
 /// a computed result. These measurements do not guarantee Java timing.
 ///
@@ -45,9 +46,10 @@ pub struct Memory {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Packing {
+pub(super) enum Packing {
     Standard,
     Compact,
+    Folded,
     Interleaved,
 }
 
@@ -148,6 +150,32 @@ impl Memory {
         self
     }
 
+    /// Place the write data and both read outputs on the same face.
+    /// This keeps the dimensions, storage, control contacts and limits of
+    /// [Self::compact]. The data contact for bit `b` is at
+    /// `(3*(depth-1)+1, 2*b, 0)`. A westbound repeater at that position
+    /// can drive the last word directly.
+    ///
+    /// Data now travels west while the write pulse travels east. At the
+    /// data levers add `2 * floor((depth-1)/5)` game ticks to the
+    /// [Memory] setup time and `2 * ceil((depth-1)/4)` to hold. A
+    /// 16-word file should allow 14 ticks of data setup and 30 ticks of data
+    /// hold. The address and enable still use 8 ticks of setup and 22
+    /// of hold. The connector in [Self::build_with] requires west-side
+    /// data, so use [Self::build] to generate a folded tile.
+    ///
+    /// ```
+    /// use nucleation_hdl::{Memory, HdlError};
+    /// let file = Memory::register_file().depth(16).folded().build()?.tile()?;
+    /// assert_eq!(file.inputs["data"][0], (46, 0, 0));
+    /// assert_eq!(file.outputs["q1"][0], (46, 0, -8));
+    /// # Ok::<(), HdlError>(())
+    /// ```
+    pub fn folded(mut self) -> Self {
+        self.packing = Packing::Folded;
+        self
+    }
+
     /// Alternate words on opposite sides of the write bus to fit a word
     /// every two blocks. The read buses meet at the east end of the tile.
     /// For word `w` and bit `b`, storage is at `(2*w, 2*b, z)`, with
@@ -230,12 +258,13 @@ impl Memory {
         if width == 0 || depth == 0 || reads == Some(0) || (writes == 0) != rom.is_some() {
             return Err(HdlError::Parse("memory requires nonzero dimensions and reads, writable memory requires writers, ROM forbids them".into()));
         }
-        let packed_reads = reads == Some(1) || (packing == Packing::Compact && reads == Some(2));
+        let packed_reads =
+            reads == Some(1) || (packing != Packing::Interleaved && reads == Some(2));
         if packing != Packing::Standard
             && (width > 8 || depth > 256 || writes != 1 || !packed_reads)
         {
             return Err(HdlError::Unsupported(
-                "packed memory needs 1..=8 bits, 1..=256 words, one writer and one addressed read port (compact also supports two)"
+                "packed memory needs 1..=8 bits, 1..=256 words, one writer and one addressed read port (compact and folded also support two)"
                     .into(),
             ));
         }
@@ -382,11 +411,12 @@ impl Memory {
                     "multiple writers require structural compilation".into(),
                 ));
             }
-            let tile = match packing {
-                Packing::Standard => array::generate(width, depth, reads, image.as_deref())?,
-                Packing::Compact => array::compact(width, depth, reads)?,
-                Packing::Interleaved => array::interleaved(width, depth)?,
-            };
+            if packing == Packing::Folded && feedback.is_some() {
+                return Err(HdlError::Unsupported(
+                    "the feedback connector needs a west-side data input, use compact() instead of folded()".into(),
+                ));
+            }
+            let tile = array::generate(width, depth, reads, image.as_deref(), packing)?;
             match &feedback {
                 Some(f) => f.connect(tile),
                 None => Ok(tile),
@@ -438,6 +468,7 @@ mod tests {
             Memory::ram().parallel_outputs(),
         ] {
             assert!(memory.clone().interleaved().build().is_err());
+            assert!(memory.clone().folded().build().is_err());
             assert!(memory.compact().build().is_err());
         }
         assert!(Memory::register_file().interleaved().build().is_err());
@@ -480,9 +511,33 @@ mod tests {
         assert_eq!(compact.build.bounds(), ((-5, -16, -19), (47, 14, 22)));
     }
 
+    #[test]
+    fn folded_file_moves_only_the_data_bus() {
+        let file = Memory::register_file().depth(16);
+        let compact = file.clone().compact().build().unwrap();
+        let folded = file.folded().build().unwrap();
+        assert_eq!(folded.blif().unwrap(), compact.blif().unwrap());
+        let mut compact = compact.tile().unwrap();
+        let mut folded = folded.tile().unwrap();
+        assert_eq!(folded.build.bounds(), compact.build.bounds());
+        assert!(folded.build.cells.len() < compact.build.cells.len());
+        assert_eq!(folded.outputs, compact.outputs);
+        assert_eq!(
+            folded.inputs.remove("data").unwrap(),
+            (0..8).map(|bit| (46, 2 * bit, 0)).collect::<Vec<_>>()
+        );
+        compact.inputs.remove("data");
+        assert_eq!(folded.inputs, compact.inputs);
+        for tile in [&mut compact, &mut folded] {
+            tile.build.cells.retain(|&(_, y, z), _| z != 0 || y < -1);
+        }
+        assert_eq!(folded.build.cells, compact.build.cells);
+    }
+
     #[cfg(feature = "mc-tick")]
     fn check_packed(memory: Memory, width: usize, depth: usize) {
         use crate::verify::{simulate, Sim};
+        let folded = memory.packing == Packing::Folded;
         let tile = memory
             .word_width(width)
             .depth(depth)
@@ -504,12 +559,14 @@ mod tests {
             }
         };
         let address = depth.next_power_of_two().ilog2() as u64;
-        let setup = 4 + 2 * address.div_ceil(2);
+        let span = if folded { (depth - 1) as u64 } else { 0 };
+        let setup = 4 + 2 * address.div_ceil(2) + 2 * (span / 5);
+        let hold = 22 + 2 * span.div_ceil(4);
         let mask = (1usize << width) - 1;
         let byte = |a: usize| ((a * 113) ^ 0x35) & mask;
         set(&mut sim, "enable", 1);
-        // Exercise minimum setup and hold with twelve ticks high. The
-        // falling edge precedes the end of the hold by ten ticks.
+        // Exercise the documented setup and hold with twelve ticks high.
+        // Change the data as soon as the hold time expires.
         for a in 0..depth.next_power_of_two() {
             set(&mut sim, "data", byte(a));
             set(&mut sim, "write_addr", a);
@@ -517,7 +574,7 @@ mod tests {
             set(&mut sim, "clk", 1);
             sim.run_gt(12);
             set(&mut sim, "clk", 0);
-            sim.run_gt(10);
+            sim.run_gt(hold - 12);
         }
         set(&mut sim, "enable", 0);
         set(&mut sim, "data", mask);
@@ -557,6 +614,7 @@ mod tests {
             (8, 32),
         ] {
             check_packed(Memory::ram().compact(), width, depth);
+            check_packed(Memory::ram().folded(), width, depth);
             check_packed(Memory::ram().interleaved(), width, depth);
         }
     }
@@ -566,6 +624,7 @@ mod tests {
     #[ignore = "write and read every address on the largest compact array in release mode"]
     fn compact_all_addresses() {
         check_packed(Memory::ram().compact(), 8, 256);
+        check_packed(Memory::ram().folded(), 8, 256);
         check_packed(Memory::ram().interleaved(), 8, 256);
     }
 }

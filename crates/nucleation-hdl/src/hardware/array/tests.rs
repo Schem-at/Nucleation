@@ -7,7 +7,7 @@ struct Harness {
 }
 impl Harness {
     fn new(w: usize, d: usize, r: usize, rom: Option<&[Vec<bool>]>) -> Self {
-        Self::from_tile(generate(w, d, r, rom).unwrap())
+        Self::from_tile(generate(w, d, r, rom, Packing::Standard).unwrap())
     }
     fn from_tile(t: Tile) -> Self {
         let mut s = simulate(&t.build, 1000).unwrap();
@@ -50,7 +50,7 @@ impl Harness {
 fn bounds() {
     for (w, d, r) in [(65, 4, 1), (8, 257, 1), (4, 2, 3), (1, 0, 1)] {
         assert!(matches!(
-            generate(w, d, r, None),
+            generate(w, d, r, None, Packing::Standard),
             Err(HdlError::Unsupported(_))
         ));
     }
@@ -170,7 +170,7 @@ fn all_addresses() {
 fn wide_parallel_taps_keep_the_lock_signal_out_of_the_lamp() {
     // Every sixth step above bit 7 has a repeater detour beside
     // the readout. Check the actual load in both states at each height.
-    let mut t = generate(32, 3, 0, None).unwrap();
+    let mut t = generate(32, 3, 0, None, Packing::Standard).unwrap();
     for &(x, y, z) in t.outputs.values().flatten() {
         assert!(t
             .build
@@ -205,7 +205,7 @@ fn wide_parallel_taps_keep_the_lock_signal_out_of_the_lamp() {
 // parity while rewriting the other also checks the select underpass.
 #[test]
 fn interleaved_words_keep_independent_read_and_write_addresses() {
-    let mut h = Harness::from_tile(interleaved(8, 32).unwrap());
+    let mut h = Harness::from_tile(generate(8, 32, 1, None, Packing::Interleaved).unwrap());
     let mut words = [0; 32];
     for (a, value) in [
         (0, 0xff),
@@ -243,10 +243,23 @@ fn interleaved_words_keep_independent_read_and_write_addresses() {
 // Exercise both physical copies at the minimum setup and hold margins.
 // Checking only the read buses after a later write could hide a bad copy.
 #[test]
-fn compact_register_file_captures_once_and_keeps_both_copies_in_sync() {
-    for (width, depth) in [(1, 1), (3, 7), (8, 16)] {
-        let mut h = Harness::from_tile(compact(width, depth, 2).unwrap());
+fn packed_register_files_capture_once_and_keep_both_copies_in_sync() {
+    for (packing, width, depth) in [
+        (Packing::Compact, 1, 1),
+        (Packing::Compact, 3, 7),
+        (Packing::Compact, 8, 16),
+        (Packing::Folded, 1, 1),
+        (Packing::Folded, 3, 5), // Last word reached without restoration.
+        (Packing::Folded, 4, 6), // First word needs one data repeater.
+        (Packing::Folded, 8, 16),
+    ] {
+        let mut h = Harness::from_tile(generate(width, depth, 2, None, packing).unwrap());
         let count = depth.next_power_of_two();
+        let span = if packing == Packing::Folded {
+            (depth - 1) as u64
+        } else {
+            0
+        };
         let setup = 4 + 2 * u64::from(count.ilog2()).div_ceil(2);
         let mask = (1usize << width) - 1;
         let mut words = vec![0; count];
@@ -256,8 +269,9 @@ fn compact_register_file_captures_once_and_keeps_both_copies_in_sync() {
             let enabled = step < 2 * count;
             let pattern = if step / count == 1 { 0xaa } else { 0x55 };
             let data = ((a * 113) ^ pattern) & mask;
-            h.set("write_addr", a);
             h.set("data", data);
+            h.s.run_gt(2 * (span / 5));
+            h.set("write_addr", a);
             h.set("enable", enabled as usize);
             h.set("read_addr0", a);
             h.set("read_addr1", b);
@@ -269,8 +283,9 @@ fn compact_register_file_captures_once_and_keeps_both_copies_in_sync() {
             }
             // Move the writer to the opposite read address while still high.
             h.set("write_addr", b);
-            h.set("data", data ^ mask);
             h.set("enable", (!enabled) as usize);
+            h.s.run_gt(2 * span.div_ceil(4));
+            h.set("data", data ^ mask);
             h.settle();
             assert_eq!((h.out("q0"), h.out("q1")), (words[a], words[b]));
             for (word, &expected) in words.iter().take(depth).enumerate() {
@@ -296,5 +311,51 @@ fn compact_register_file_captures_once_and_keeps_both_copies_in_sync() {
                 assert_eq!((h.out("q0"), h.out("q1")), (lhs, rhs));
             }
         }
+    }
+}
+
+#[test]
+fn folded_file_accepts_a_westbound_driver_on_each_data_contact() {
+    let mut tile = generate(8, 16, 2, None, Packing::Folded).unwrap();
+    for pin in tile.inputs.get_mut("data").unwrap() {
+        // A westbound repeater takes its input from the east.
+        tile.build.cells.insert(*pin, repeater("east"));
+        pin.0 += 1;
+        assert!(tile.build.cells.insert(*pin, LEVER_OFF.into()).is_none());
+        assert!(tile
+            .build
+            .cells
+            .insert((pin.0, pin.1 - 1, pin.2), GLASS.into())
+            .is_none());
+    }
+    let mut h = Harness::from_tile(tile);
+    h.set("enable", 1);
+    // The farthest data and clock contacts are at opposite ends.
+    for (addr, travel, capture, read) in [(0, 8, 18, 28), (15, 2, 26, 30)] {
+        let x = 3 * addr as i32;
+        for port in ["write_addr", "read_addr0", "read_addr1"] {
+            h.set(port, addr);
+        }
+        h.set("data", 0xff);
+        h.s.run_gt(travel);
+        for bit in 0..8 {
+            assert!(h.s.on(x, 2 * bit, 0));
+        }
+        h.s.run_gt(16 - travel);
+        h.set("clk", 1);
+        h.s.run_gt(capture);
+        for bit in 0..8 {
+            for z in [-2, 2] {
+                assert_eq!(h.s.powered(x, 2 * bit, z), Some(true));
+            }
+        }
+        h.s.run_gt(read - capture);
+        assert_eq!((h.out("q0"), h.out("q1")), (0xff, 0xff));
+        h.s.run_gt(30 - read);
+        h.set("data", 0);
+        h.settle();
+        assert_eq!((h.out("q0"), h.out("q1")), (0xff, 0xff));
+        h.set("clk", 0);
+        h.s.run_gt(12);
     }
 }
