@@ -252,7 +252,12 @@ fn main() -> Result<(), String> {
         #[cfg(feature = "mc-tick")]
         {
             if use_tiles {
-                procedural::run(&c, &rom, config, period)?
+                procedural::run(
+                    &c,
+                    &rom,
+                    config,
+                    period.or(benchmark.then_some(procedural::BENCHMARK_PERIOD)),
+                )?
             } else if pipeline && !flat {
                 banked::run(&c, &rom, config, period, lanes)?
             } else {

@@ -8,7 +8,7 @@ use super::{
     wire::*,
 };
 use nucleation_hdl::{
-    pla::{repeater, DUST, TORCH},
+    pla::{repeater, DUST},
     ControlRom, RegisterStrip,
 };
 
@@ -24,8 +24,9 @@ pub const WIDTH: usize = idx(IMM + 28) + 1;
 // The first 20 outputs also feed the next control decision.
 const FETCH: usize = 0;
 const FLUSH: usize = 6;
-const ALT: usize = 7;
-const RET: usize = 13;
+pub const STOP: usize = 7;
+const ALT: usize = 8;
+const RET: usize = 19;
 pub const ZERO: usize = 14;
 pub const CARRY: usize = 15;
 const FLAGS: usize = 16;
@@ -33,7 +34,6 @@ const NEG: usize = 17;
 const ADDER: usize = 18;
 pub const FEEDBACK: usize = 20;
 pub const VALID: usize = 20;
-pub const STOP: usize = 19;
 pub const HALT_LAMP: (i32, i32, i32) = (ORIGIN + 4 * STOP as i32 - 2, BASE, FRONT);
 
 // External feedback starts where the registered columns end.
@@ -128,8 +128,8 @@ pub fn terms(rom: &[Ins]) -> WiringResult<Vec<Product>> {
         data[idx(SUB)] = data[NEG];
         data[idx(COPY)] = op == Mov;
         data[idx(LOGIC)] = matches!(op, Mov | Xor);
-        data[idx(MASK)] = !(adder || matches!(op, Mov | Xor));
-        data[idx(SQUARE)] = op != Sqr;
+        data[idx(MASK)] = adder || matches!(op, Mov | Xor);
+        data[idx(SQUARE)] = op == Sqr;
         for bit in 0..4 {
             data[idx(DESTINATION - 4 * bit)] = target >> bit & 1 != 0;
             data[idx(READ_A - 4 * bit)] = first >> bit & 1 != 0;
@@ -191,8 +191,23 @@ pub fn terms(rom: &[Ins]) -> WiringResult<Vec<Product>> {
 }
 impl Board {
     pub fn control(&mut self, design: Vec<Product>) -> WiringResult {
+        // Only fetch, flush and stop qualify the wide instruction rows.
+        // The remaining conditions each drive a single output, so we can
+        // tuck their inputs underneath the word. Reverse the return pins
+        // to preserve the order of the six taps from read port B.
+        let columns: Vec<_> = (0..INPUTS)
+            .map(|i| match i {
+                0..ALT => -(i as i32 + 1),
+                ALT..LINK => i as i32,
+                _ => (INPUTS - 1 - i) as i32,
+            })
+            .collect();
+        let fixed = design
+            .iter()
+            .take_while(|(p, _)| p[NZ..].iter().any(Option::is_some))
+            .count();
         let bits = ControlRom::patterns(INPUTS, design)?
-            .north_inputs()
+            .folded(5, &columns, fixed)?
             .tile()?;
         let store = RegisterStrip::new(WIDTH)
             .center_clock(true)
@@ -212,7 +227,28 @@ impl Board {
         }
         for i in 0..FEEDBACK as i32 {
             let x = ORIGIN + 4 * i;
-            let to = ORIGIN - 4 * (i + 1);
+            // A short U-turn feeds the input directly below this output.
+            if i >= ALT as i32 {
+                self.path(
+                    "feedback",
+                    &[
+                        (x, BASE, FRONT),
+                        (x, BASE, FRONT - 2),
+                        (x, BASE - 4, FRONT - 6),
+                        (x, BASE - 4, FRONT - 9),
+                        (x - 2, BASE - 4, FRONT - 9),
+                        (x - 2, BASE - 4, FRONT - 5),
+                        (x - 2, HEIGHT, FRONT - 1),
+                        (x - 2, HEIGHT, FRONT + 2),
+                        (x, HEIGHT, FRONT + 2),
+                        (x, HEIGHT, z),
+                    ],
+                    true,
+                    true,
+                )?;
+                continue;
+            }
+            let to = self.0.inputs["rom.addr"][i as usize].0;
             let bend = FRONT - 14 - 3 * i;
             self.path(
                 "feedback",
@@ -240,11 +276,22 @@ impl Board {
         self.input("clk", LEVER)?;
         self.on((48, -51, 92), DUST)?;
         for (x, step) in [(CLK, 1), (RAMCLK, -1)] {
-            self.path("clk", &[(48, -51, 92), (x + step, -51, 92)], true, true)?;
-            self.0.build.cells.remove(&(x, BASE - 1, 92));
-            for y in -51..BASE {
-                self.put((x, y, 92), if y % 2 == 0 { TORCH } else { FLOOR })?;
-            }
+            self.path("clk", &[(48, -51, 92), (x + 4 * step, -51, 92)], true, true)?;
+            // The first stair climbs 13 blocks, the second climbs four.
+            // A single repeater between them restores full power, delivering
+            // the memory strobe before the next instruction changes enable.
+            self.riser((x + 3 * step, -51, 92), -step, 0, 13)?;
+            self.rep((x + step, -38, 92), if step > 0 { "east" } else { "west" })?;
+            self.riser((x, -38, 92), -step, 0, 3)?;
+            // Replace the original support so the last diagonal step
+            // can power the contact without shorting the register output.
+            let floor = self
+                .0
+                .build
+                .cells
+                .get_mut(&(x, BASE - 1, FRONT))
+                .ok_or_else(|| err("missing memory clock contact"))?;
+            *floor = GLASS.into();
         }
         let (x, h, z) = self.0.inputs["issue.clk"][0];
         self.climb("phase", 48, (-51, 92), (h, 73), false)?;
@@ -255,7 +302,7 @@ impl Board {
             true,
         )?;
         self.replace((x, h, z), DUST)?;
-        for i in 0..4 {
+        for i in 0..2 {
             let p = (50 + i * 2, h, 73);
             let block = self
                 .0
@@ -272,38 +319,26 @@ impl Board {
         Ok(())
     }
     pub fn feedback(&mut self) -> WiringResult {
-        for i in 0..8i32 {
-            let x = match i {
-                0 => -36,
-                1 => -40,
-                _ => -52 - 4 * (i - 2),
-            };
-            let end = ORIGIN - 4 * (FEEDBACK as i32 + i + 1);
-            let z = 77 - i * 2;
-            self.path("return", &[(x, -12, 60), (x, -12, z)], true, false)?;
+        for pin in [NZ, WIDE] {
+            self.replace(self.0.inputs["rom.addr"][pin], &repeater("north"))?;
+        }
+        // Offset the descending wires by half a column until they
+        // clear the feedback turns and the instruction clock.
+        for i in 0..6 {
+            let x = self.0.inputs["rom.addr"][LINK + i].0 + 2;
             self.path(
                 "return",
                 &[
-                    (x, -12, z),
-                    (x - 2, -12, z),
-                    (x - 12, -22, z),
-                    (x - 15, -22, z),
-                    (x - 19, -26, z),
-                    (end + 1, -26, z),
-                ],
-                true,
-                true,
-            )?;
-            self.on((end, -26, z), DUST)?;
-            self.path(
-                "return",
-                &[
-                    (end, -26, z),
-                    (end, -26, z + 2),
-                    (end, -36, z + 12),
-                    (end, -36, z + 15),
-                    (end, -42, z + 21),
-                    (end, -42, FRONT + 10),
+                    (x, -12, 52),
+                    (x, -12, 54),
+                    (x, -22, 64),
+                    (x, -22, 67),
+                    (x, -32, 77),
+                    (x, -32, 80),
+                    (x, -42, 90),
+                    (x, -42, 99),
+                    (x - 2, -42, 99),
+                    (x - 2, -42, FRONT + 10),
                 ],
                 true,
                 true,

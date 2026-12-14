@@ -6,7 +6,7 @@ impl Board {
     pub fn link(&mut self) -> WiringResult {
         for bit in 0..6 {
             let src = 64 + 3 * bit;
-            let dst = -52 - 4 * bit;
+            let dst = -66 - 4 * bit;
             let lane = -14 - 2 * bit;
             let y = 2 * bit;
             let label = format!("link[{bit}]");
@@ -46,9 +46,9 @@ impl Board {
                 stairs.push((dst, top, 13 * i));
                 stairs.push((dst, top - drop, 13 * i + drop));
             }
-            stairs.push((dst, -12, 59));
+            stairs.push((dst, -12, 51));
             self.path(&label, &stairs, false, true)?;
-            let pin = (dst, -12, 60);
+            let pin = (dst, -12, 52);
             self.on(pin, DUST)?;
             self.0.build.labels.insert(pin, label);
         }

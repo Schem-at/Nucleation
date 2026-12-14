@@ -1,69 +1,84 @@
-use super::wire::*;
-use nucleation_hdl::pla::DUST;
+use super::{
+    core::{BASE, FRONT},
+    wire::*,
+};
+use nucleation_hdl::{hardware::Point, pla::DUST};
 
 impl Board {
+    // Feed a controller input through a straight, westbound run. Use
+    // the full 15 dust per repeater, including the bend at the ROM pin.
+    // The last dust is at Z=101. The ROM supplies its own input diode.
+    fn flag_line(
+        &mut self,
+        name: &str,
+        (src, mut y, z): Point,
+        first: i32,
+        pin: i32,
+    ) -> WiringResult {
+        for x in (pin..src).rev() {
+            let p = (x, y, z);
+            if (first - x).rem_euclid(16) == 0 {
+                self.rep(p, "east")?;
+            } else {
+                self.on(p, DUST)?;
+                self.0.build.labels.insert(p, name.into());
+            }
+        }
+        // Start descending after the return bus. Solid treads allow
+        // downward propagation. Each landing has a flat cell on either
+        // side of its diode, which stays at the same 16-block cadence.
+        let end = FRONT + 10;
+        let floor = BASE - 8;
+        for start in (z + 1..end).step_by(16) {
+            self.rep((pin, y, start), "north")?;
+            let drop = if start < 0 { 0 } else { (y - floor).min(12) };
+            for i in 1..16.min(end - start) {
+                let p = (pin, y, start + i);
+                self.put((pin, y - 1, p.2), if i <= drop { FLOOR } else { GLASS })?;
+                self.put(p, DUST)?;
+                self.0.build.labels.insert(p, name.into());
+                y -= i32::from(i <= drop);
+            }
+        }
+        if y != floor {
+            return Err(err(format!("{name} missed its ROM contact")));
+        }
+        Ok(())
+    }
+
     pub fn taps(&mut self) -> WiringResult {
-        // Each writeback bit drives an isolated tap on one descending
-        // staircase. Fourteen steps leave one unit at the bottom.
+        // The literal, load and masked ALU result share the east end of
+        // the writeback bus. The square enters at the west end. Sample
+        // both branches before they merge at the file, combining their
+        // nonzero tests above the datapath while the word is in flight.
         for i in 0..8 {
             let y = 2 * i;
-            let z = 17 - y;
-            self.path(
-                "nonzero",
-                &[(-14, y, 0), (-14, y, z), (-15, y, z)],
-                true,
-                true,
-            )?;
+            self.rep((194, y, 1), "north")?;
+            self.rep((-17, y, 14), "west")?;
         }
-        self.put((-16, 13, 3), FLOOR)?;
-        self.put((-16, 14, 3), DUST)?;
-        self.path("nonzero", &[(-16, 14, 3), (-16, 0, 17)], false, false)?;
+        self.riser((194, 0, 2), -1, 0, 14)?;
+        self.riser((-16, 0, 14), 1, 0, 14)?;
         self.path(
             "nonzero",
-            &[
-                (-16, 0, 17),
-                (-16, 0, 19),
-                (-16, -12, 31),
-                (-16, -12, 35),
-                (-36, -12, 35),
-                (-36, -12, 59),
-            ],
+            &[(194, 14, 2), (194, 14, 4), (194, 18, 8)],
             true,
-            true,
-        )?;
-        self.on((-36, -12, 60), DUST)?;
-
-        // Cross the return bus above bit seven. Descend on the north
-        // side of the datapath, restoring between the three flights.
-        self.path(
-            "carry",
-            &[(171, 16, 0), (174, 16, 0), (174, 16, -28), (170, 16, -28)],
-            true,
-            true,
-        )?;
-        let (mut x, mut y) = (170, 16);
-        for drop in [10, 10, 8] {
-            let end = x - drop - 3;
-            self.path(
-                "carry",
-                &[
-                    (x, y, -28),
-                    (x - 1, y, -28),
-                    (end + 2, y - drop, -28),
-                    (end, y - drop, -28),
-                ],
-                false,
-                true,
-            )?;
-            x = end;
-            y -= drop;
-        }
-        self.path(
-            "carry",
-            &[(x, y, -28), (-40, y, -28), (-40, y, 59)],
             false,
-            true,
         )?;
-        self.on((-40, -12, 60), DUST)
+        self.path(
+            "nonzero",
+            &[(-16, 14, 14), (-16, 14, 12), (-16, 18, 8), (-9, 18, 8)],
+            true,
+            false,
+        )?;
+        self.flag_line("nonzero", (194, 18, 8), 183, -8)?;
+
+        // Route the ninth ALU slice past the file on a separate layer.
+        self.path(
+            "carry",
+            &[(171, 16, 0), (174, 16, 0), (174, 16, -12)],
+            true,
+            false,
+        )?;
+        self.flag_line("carry", (174, 16, -12), 171, -4)
     }
 }

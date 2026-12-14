@@ -14,6 +14,10 @@ use program::{idx, terms, CARRY, FEEDBACK, HALT_LAMP, LEVER, STOP, VALID, WIDTH,
 use std::time::Instant;
 use wire::{Board, WiringResult};
 
+// Measured on the 54-word local benchmark. Custom programs can
+// add control terms and take longer to propagate.
+pub const BENCHMARK_PERIOD: u64 = 244;
+
 fn assemble_chip(design: Vec<program::Product>) -> WiringResult<Tile> {
     let mut board = Board(Tile::default());
     board.core()?;
@@ -206,13 +210,13 @@ mod tests {
     use super::*;
     use crate::isa::{assemble, golden, SOURCE};
 
-    fn execute(source: &str) -> check::Report {
+    fn execute(source: &str, period: Option<u64>) -> check::Report {
         let cfg = cpu::Config {
             pipeline: true,
             ..cpu::Bus::Compact.into()
         };
         let rom = assemble(source).unwrap();
-        run(&cpu::build(&rom, cfg), &rom, cfg, None).unwrap()
+        run(&cpu::build(&rom, cfg), &rom, cfg, period).unwrap()
     }
 
     #[test]
@@ -259,6 +263,7 @@ mod tests {
         square:
             SQR R3
             RET",
+            None,
         );
         assert_eq!(r.pixels, [127, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(r.bubbles, 4);
@@ -266,9 +271,79 @@ mod tests {
     }
 
     #[test]
+    fn folded_frame_fits_the_standard_loader() {
+        let chip = assemble_chip(terms(&assemble(SOURCE).unwrap()).unwrap()).unwrap();
+        let (a, b) = chip.build.bounds();
+        let volume = (b.0 - a.0 + 1) * (b.1 - a.1 + 1) * (b.2 - a.2 + 1);
+        assert!(volume <= 8_000_000, "volume {volume}");
+        assert!(chip.build.cells.len() < 120_000);
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "use a release build for clock timing")]
+    fn memory_write_hold_across_all_ten_words() {
+        use nucleation_hdl::verify::Sim;
+        let mut src = String::new();
+        for val in [85, 170] {
+            src.push_str(&format!("LDI R0, {val}\n"));
+            for port in (240..248).chain(0..2) {
+                src.push_str(&format!("ST R0, {port}\n"));
+            }
+        }
+        src.push_str("HALT");
+        let rom = assemble(&src).unwrap();
+        let chip = assemble_chip(terms(&rom).unwrap()).unwrap();
+        let mut sim = simulate(&chip.build, 5000).unwrap();
+        sim.sim.discard_recording();
+        let read = |s: &Sim, (x, y, z): Point| s.powered(x, y, z).unwrap_or_else(|| s.on(x, y, z));
+        let clk = chip.inputs["io.clk"][0];
+        let pins: Vec<_> = chip.inputs["io.write"]
+            .iter()
+            .chain(&chip.inputs["io.data"])
+            .copied()
+            .collect();
+        for cycle in 0..rom.len() {
+            let state: Vec<_> = pins.iter().map(|&p| read(&sim, p)).collect();
+            assert!(!read(&sim, clk));
+            sim.use_block(LEVER.0, LEVER.1, LEVER.2);
+            let mut rise = None;
+            for tick in 1..=BENCHMARK_PERIOD / 2 {
+                sim.run_gt(1);
+                if read(&sim, clk) {
+                    rise.get_or_insert(tick);
+                }
+                // Parallel requires 32 ticks of hold at its own clock
+                // contact. An early select change can write two words.
+                if rise.is_some_and(|t| tick >= t + 32) {
+                    break;
+                }
+                for (&pin, &want) in pins.iter().zip(&state) {
+                    assert_eq!(
+                        read(&sim, pin),
+                        want,
+                        "cycle {cycle}, tick {tick}, pin {pin:?}"
+                    );
+                }
+            }
+            let held = rise.expect("memory clock edge") + 32;
+            assert!(held <= BENCHMARK_PERIOD / 2);
+            sim.run_gt(BENCHMARK_PERIOD / 2 - held);
+            sim.use_block(LEVER.0, LEVER.1, LEVER.2);
+            sim.run_gt(BENCHMARK_PERIOD / 2);
+        }
+        let (x, y, z) = HALT_LAMP;
+        assert_eq!(sim.block(x, y, z), "minecraft:redstone_lamp[lit=true]");
+        for i in 0..10 {
+            for (bit, &p) in chip.outputs[&format!("io.q{i}")].iter().enumerate() {
+                assert_eq!(read(&sim, p), bit % 2 == 1, "word {i}, bit {bit}");
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "clock the full tiled 8×8 Mandelbrot processor in release mode"]
     fn physical_frame() {
-        let r = execute(SOURCE);
+        let r = execute(SOURCE, Some(BENCHMARK_PERIOD));
         assert_eq!(r.pixels, golden());
         assert_eq!((r.edges, r.bubbles, r.instructions), (5972, 81, 5892));
     }

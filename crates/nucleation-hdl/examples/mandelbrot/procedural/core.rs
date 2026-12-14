@@ -94,12 +94,12 @@ impl Board {
         }
         Ok(())
     }
-    // Mask an entire column with a shared inhibit signal. One glass stair
+    // Invert an active-high select once for the entire column. One glass stair
     // serves all eight side taps, each restored to full strength.
     fn gate(&mut self, name: &str, col: i32, z: i32) -> WiringResult {
         let x = col + 2;
-        self.climb(name, col, (BASE, FRONT), (-17, z + 1), true)?;
-        for dy in -17..0 {
+        self.climb(name, col, (BASE, FRONT), (-15, z + 1), true)?;
+        for dy in -15..0 {
             self.put(
                 (col, dy, z),
                 if dy % 2 == 0 {
