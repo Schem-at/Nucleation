@@ -9,11 +9,13 @@ mod cache;
 mod feedback;
 mod infer;
 mod memory;
+mod multiplier;
 
 pub use alu::Alu;
 pub use cache::Cache;
 pub use infer::InferredMemory;
 pub use memory::Memory;
+pub use multiplier::Multiplier;
 
 /// Block coordinate in the component's local frame.
 pub type Point = (i32, i32, i32);
