@@ -2,6 +2,11 @@
 use crate::{components::Component, Build, HdlError};
 use std::collections::BTreeMap;
 
+mod alu;
+mod arithmetic;
+
+pub use alu::Alu;
+
 /// Block coordinate in the component's local frame.
 pub type Point = (i32, i32, i32);
 

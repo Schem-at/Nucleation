@@ -45,7 +45,7 @@ pub mod verify;
 
 use std::collections::HashMap;
 
-pub use hardware::{Hardware, Tile};
+pub use hardware::{Alu, Hardware, Tile};
 pub use layout::{
     compile_blif_with_layout, plan_blif, plan_lanes, plan_lanes_rear, BusRun, Candidate, CellSite,
     LaneLayout, Objective, PlanOptions, PlanReport, PortLayout, TimingArc,
