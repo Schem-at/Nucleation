@@ -1,10 +1,10 @@
 # Mandelbrot on an eight-bit processor
 
-[mandelbrot.asm](mandelbrot.asm) computes an 8 × 8 image. It visits all 64 points, including both sides of the real axis. The completed physical build needs only a clock. Every lamp is driven by a stored bit.
+[The fixed 8 × 8 program](fixed/programs/mandelbrot.asm) visits all 64 points, including both sides of the real axis. Its eight output bytes light lamps on the RAM cells. [The 64 × 64 cartridge](fixed/panel/mandelbrot64.asm) streams columns to an attached shift display. Both use the same physical CPU and a memory-mapped square device. The [earlier procedural program](mandelbrot.asm) targets the separate local-memory backend.
 
 ## Run different programs on one board
 
-The [fixed processor](fixed/mod.rs) has a separate 256-word program ROM and 256 bytes of data RAM. Its constructor takes no program. The assembler can change only the 4,352 glass or torch blocks that encode instructions. Every address has a physical row, including unused addresses. The decoder, registers, data paths, memory and clock keep the same layout.
+The [fixed processor](fixed/mod.rs) has a separate 256-word program ROM and 256 bytes of physical storage. The square device occupies one read address by default. Its constructor takes no program. The assembler can change only the 4,352 glass or torch blocks that encode instructions. Every address has a physical row, including unused addresses. The decoder, registers, data paths, memory and clock keep the same layout.
 
 Build once from the repository root. Start with Fibonacci, then run all four programs on one authored board. The example creates a fresh simulation for each cartridge, so registers, RAM and flags start clear. After settling, one lever transition starts the on-board oscillator. HALT stops the machine. Reload to reset.
 
@@ -19,7 +19,37 @@ target/release/examples/mandelbrot --fixed all --period 320
 | [Fibonacci](fixed/programs/fibonacci.asm) | 19 | 135 | 153 | 48,960 | `15 22 37 59 90 e9 79 62` |
 | [Signed sort](fixed/programs/sort.asm) | 45 | 394 | 419 | 134,080 | `80 ce fc 00 01 25 25 7f` |
 | [Matrix product](fixed/programs/matrix.asm) | 74 | 741 | 832 | 266,240 | `25 f1 60 d4 62 6d 0d 3f` |
-| [Mandelbrot](mandelbrot.asm) | 54 | 5,892 | 5,972 | 1,911,040 | `04 0e 2e fe 2e 0e 04 00` |
+| [Mandelbrot](fixed/programs/mandelbrot.asm) | 57 | 6,844 | 6,924 | 2,215,680 | `04 0e 2e fe 2e 0e 04 00` |
+
+### Memory-mapped peripherals
+
+```sh
+target/release/examples/mandelbrot --fixed stairs
+target/release/examples/mandelbrot --fixed pascal
+target/release/examples/mandelbrot --fixed mandelbrot64
+target/release/examples/mandelbrot --fixed --plain-ram fibonacci
+```
+
+The first three commands attach the 64 × 64 panel automatically. Pass `--panel` when loading a file. `all` runs the four programs in the table. Use `--plain-ram` to remove the square device and read all 256 bytes unchanged.
+
+| Address | On store | On load |
+| --- | --- | --- |
+| `0xc1` with the [square device](fixed/peripheral.rs) | Latch one signed Q3.4 byte | Return the rounded square, capped at 127 in raw units |
+| `0xf0..0xf7` | Store a byte, light the eight lamps at that address, and update a staging byte if the panel is attached | Read the stored byte |
+| `0xf8..0xff` | Store a byte and update the same eight staging positions on the panel | Read the stored byte at this address |
+| Other addresses | Store a byte | Read the stored byte |
+
+The square device receives the selected word from the first odd RAM row. Unselected rows present zero, and the table returns zero for zero. Its output therefore joins the load bus through diodes. The instruction decoder has no square control line. Both direct and indirect access use this physical path.
+
+The panel stages eight bytes, most significant bit on top. Writing the final byte at `0xf7` or `0xff` also shifts the whole column into the left edge. Send the rightmost column first. The two windows share the staging latches and have independent RAM addresses. The [diagonal example](#write-a-cartridge) shows how to write one column.
+
+The 64 × 64 [steps](fixed/panel/stairs.asm) and [Pascal](fixed/panel/pattern.asm) cartridges ran through HALT and a hold cycle in the Rust tick engine. They took 110 and 754 clocks respectively. The monitor checked each of the 16,384 lamps at every clock. Each pixel has four lamps.
+
+The 91-word Mandelbrot cartridge uses nine iterations, fixed-point rounding and reflection around the central pair of rows. Its 87,983 retired instructions produced 4,096 pixels matching an independent calculation in the ISA test. The tick engine verified a reduced run at real coordinate 6/16, including both blank margins, in 2,376 clocks. The full physical test is opt-in and expects 89,360 clocks. Run it with the following command.
+
+```sh
+cargo test --release -p nucleation-hdl --features mc-tick --example mandelbrot fixed::panel::tests::mandelbrot_frame -- --ignored
+```
 
 ### Clock, program counter and pipeline
 
@@ -27,13 +57,13 @@ The [oscillator](fixed/clock.rs) produces its first rising edge four game ticks 
 
 The [eight-bit PC](fixed/program.rs) drives the ROM and a four-plane parallel incrementer at the same time. The first stage fetches and decodes the next instruction while the second executes the previous instruction. The [decoder](fixed/decode.rs) forwards flags from the current result. The pipeline register holds the next PC, alternate PC, flags and execution controls.
 
-JMP and CALL go straight to the target. CALL writes PC + 1 to R15. JNZ and JNC predict the target, while JZ, JC, JN and JV predict fallthrough. On a wrong prediction the decoder selects the alternate PC and suppresses writes for one cycle. RET takes one extra cycle to read R15. The PC and link wrap at 256. Mandelbrot loses 72 clocks to branch misses and eight to returns, retiring 0.987 instructions per clock.
+JMP and CALL go straight to the target. CALL writes PC + 1 to R15. JNZ and JNC predict the target, while JZ, JC, JN and JV predict fallthrough. On a wrong prediction the decoder selects the alternate PC and suppresses writes for one cycle. RET takes one extra cycle to read R15. The PC and link wrap at 256. Mandelbrot loses 72 clocks to branch misses and eight to returns, retiring 0.988 instructions per clock.
 
 ### Data and control layout
 
 The register file, ALU and RAM exchange bytes on the upper data buses. Low address bits enter the RAM banks on staggered tracks three blocks apart. The PC drives an adjacent six-plane program ROM. The return address comes directly off the B bus above the register file and drops between the address lines.
 
-The [decoder](fixed/program.rs) sits under the datapath. Its 117 terms occupy two planes. The upper ports use the same four-block pitch as the pipeline register. This layout is available to other circuits through [ControlRom::folded_below](../../src/hardware/control_rom.rs).
+The [decoder](fixed/program.rs) sits under the datapath. Its 116 terms occupy two planes. The upper ports use the same four-block pitch as the pipeline register. This layout is available to other circuits through [ControlRom::folded_below](../../src/hardware/control_rom.rs).
 
 ```rust
 let decoder = ControlRom::patterns(INPUTS, design)?
@@ -41,7 +71,7 @@ let decoder = ControlRom::patterns(INPUTS, design)?
     .tile()?;
 ```
 
-The first argument sets the plane count. The columns assign address inputs, and `fixed` preserves the order of the first few terms to keep late inputs close. The final argument puts the lowest plane 32 blocks below the output contacts. Separate solid and glass stairs let inputs descend and outputs rise in the same column.
+The first argument sets the plane count. The columns assign address inputs, and `fixed` preserves the order of the first few terms to keep late inputs close. The final argument puts the lowest plane 32 blocks below the output contacts. Separate solid and glass stairs let inputs descend and outputs rise in the same column. The 32-block return climbs eight steps from the plane, then twelve steps on each of two glass towers. A transverse repeater restores signal strength between them.
 
 ### Write a cartridge
 
@@ -62,9 +92,10 @@ next:
 ```sh
 target/release/examples/mandelbrot --fixed --asm diagonal.asm --emit-rom diagonal.rom --assemble-only
 target/release/examples/mandelbrot --fixed --rom diagonal.rom --period 320
+target/release/examples/mandelbrot --fixed --panel --rom diagonal.rom
 ```
 
-Expect `01 02 04 08 10 20 40 80` after 37 clocks. Use `--fixed --asm FILE` to assemble and run in one step. Use `--max-edges N` for a bounded run. The default limit is 100,000 and includes one quiet period after HALT to verify that the state holds. A run that reaches the limit without that check fails.
+Expect `01 02 04 08 10 20 40 80` after 37 clocks. On the small lamp array this draws a diagonal. On the large panel the same eight stores send one column with pixels lit at rows 7, 14, 21, 28, 35, 42, 49 and 56. Use `--fixed --asm FILE` to assemble and run in one step. Use `--max-edges N` for a bounded run. The default limit is 100,000 and includes one quiet period after HALT to verify that the state holds. A run that reaches the limit without that check fails.
 
 ### Fixed instruction format
 
@@ -74,22 +105,24 @@ A cartridge is exactly 768 bytes. Each little-endian three-byte word stores a fi
 | --- | --- | --- |
 | 0 | `HALT` | None |
 | 1, 2 | `LDI`, `MOV` | Register and byte, or two registers |
-| 3 | `SQR` | One signed Q3.4 register, with saturation |
+| 3 | Reserved | Older fixed cartridges using `SQR` need reassembly |
 | 4–7 | `ADD`, `SUB`, `CMP`, `XOR` | Two registers |
 | 8, 9 | `LD`, `ST` | Register and absolute byte address |
 | 10, 11 | `LDR`, `STR` | Register and address register |
 | 12, 13, 14 | `JMP`, `CALL`, `RET` | Absolute target for jump and call, no operand for return |
 | 16–21 | `JZ`, `JNZ`, `JC`, `JNC`, `JN`, `JV` | Absolute target |
 
-- The register file has 16 eight-bit registers and two independent read ports. ADD, SUB and CMP set zero, carry, negative and signed overflow. Subtraction sets carry on no borrow. CMP leaves both operands intact. SQR and XOR set zero and negative and clear carry and overflow. Other instructions preserve all flags.
+- The register file has 16 eight-bit registers and two independent read ports. ADD, SUB and CMP set zero, carry, negative and signed overflow. Subtraction sets carry on no borrow. CMP leaves both operands intact. XOR sets zero and negative and clears carry and overflow. Other instructions preserve all flags.
 - The matrix program uses R14 as a software stack pointer, pushes R15 to RAM before nesting calls and restores it on return. A shift-and-add routine multiplies arbitrary unsigned bytes and returns both product bytes. The four dot products accumulate modulo 65,536. This configuration keeps the square lookup and uses software for general multiplication.
-- All 256 bytes support direct and indirect loads and stores. [Eight 32-byte banks](fixed/memory.rs) share the address and data buses. Each bank uses `Memory::ram().word_width(8).depth(32).compact()` with three blocks per word and a shared page selector for reads and writes. Bytes `0xf0..=0xf7` also drive the 8 × 8 display. Each logical row is a vertical byte with bit 7 at the top. This board has no cache or paged panel.
+- [Eight 32-byte banks](fixed/memory.rs) share the address and data buses. Each uses `Memory::ram().word_width(8).depth(32).interleaved()`. Alternating words use opposite sides of a central rail for an effective two-block pitch. Bits are stacked vertically, least significant at the bottom.
+
+To migrate a fixed cartridge, replace `SQR R4` with `ST R4, 0xc1` and `LD R4, 0xc1`, then reassemble so branch labels track the longer program. Loads and stores preserve flags. If the following branch needs the former square flags, use `XOR R4, R3` with zero in R3. Raw opcode 3 is rejected by this fixed decoder. The other backends retain their original instruction sets.
 
 ### Physical verification
 
-The [verifier](fixed/run.rs) compares the fetched word, decoder inputs and outputs, pipeline state, both copies of the 16 registers, all 2,048 RAM latches, flags, writeback and 65 lamps on every clock. The instruction model supplies expected results. The verifier also checks both edges of each oscillator pulse, the PC increment and hold, the predicted address, the cause of each flush and quiescence after HALT. The Rust timer includes the verification through HALT and excludes loading, settling and the final hold test.
+The [verifier](fixed/run.rs) compares the fetched word, decoder inputs and outputs, pipeline state, both copies of the 16 registers, all 2,048 RAM latches, flags, writeback and 65 lamps on every clock. With the panel attached it also compares all four lamps of each displayed pixel to the expected shift history. The instruction model supplies expected results. The verifier also checks both edges of each oscillator pulse, the PC increment and hold, the predicted address, the cause of each flush and quiescence after HALT. The Rust timer includes the verification through HALT and excludes loading, settling and the final hold test.
 
-The [bank-switch regression](fixed/tests.rs) stores 255 at address 255, stores zero at address zero and immediately reads address 255. At 316 game ticks the result sign arrived late on clock seven. At 320 the test passed. The verifier samples both ends of the vertical wires. Check each new cartridge at its intended period. Java Edition timing remains unverified.
+The [bank-switch regression](fixed/tests.rs) stores 255 at address 255, stores zero at address zero and immediately reads address 255. The current build passed at 320 game ticks. The verifier samples both ends of the vertical wires. Check each new cartridge at its intended period. Java Edition timing remains unverified.
 
 ```sh
 cargo test --release -p nucleation-hdl --features mc-tick --example mandelbrot fixed::
@@ -98,7 +131,7 @@ cargo test --release -p nucleation-hdl --features mc-tick --example mandelbrot f
 cargo test --release -p nucleation-hdl --features mc-tick --example mandelbrot fixed::tests::cartridges -- --ignored
 ```
 
-The fixed CPU occupies 380 × 100 × 274 positions with 452,023 non-air blocks. A saved schematic spans 10,412,000 cells. Use the native loader with a sufficient volume limit. To adapt the same ROM to another machine, use [ControlRom::image and ControlRom::image_patch](../../src/hardware/control_rom/image.rs). Transform the patch points along with the tile and apply them to the authored state before settling.
+The fixed CPU with its square device occupies 380 × 100 × 247 positions with 431,963 non-air blocks. The attached display brings the total to 589,461 blocks in 452 × 203 × 271 positions. Its saved schematic spans 24,865,876 cells. Use the native loader with a sufficient volume limit. To adapt the same ROM to another machine, use [ControlRom::image and ControlRom::image_patch](../../src/hardware/control_rom/image.rs). Transform the patch points along with the tile and apply them to the authored state before settling.
 
 ## Run the benchmark
 

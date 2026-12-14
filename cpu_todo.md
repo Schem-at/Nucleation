@@ -2,14 +2,36 @@
 
 The benchmark drives development of Nucleation's Rust planner. The library should accept a circuit, constraints, and designer-defined components. Programs, machine registers, instruction decoding, and display conventions belong in examples. A design only counts as a working CPU after its physical redstone executes a program with branches and observable results. An emulator alone cannot pass that test.
 
-## Stacked data and control layout
+## Shorter buses, interleaved RAM and attached peripherals
+
+The [fixed CPU](crates/nucleation-hdl/examples/mandelbrot/README.md#memory-mapped-peripherals) runs six verified cartridges on one board. The comparison below includes the square table in both designs and excludes the optional 64 × 64 display.
+
+| Measurement | Stacked | Interleaved |
+| --- | ---: | ---: |
+| Dimensions X × Y × Z | 380 × 100 × 274 | 380 × 100 × 247 |
+| Ground area | 104,120 | 93,860 |
+| Placed blocks | 452,023 | 431,963 |
+| Redstone dust | 172,243 | 169,163 |
+| Repeaters | 33,586 | 27,354 |
+| Clock period in game ticks | 320 | 320 |
+
+- [x] Pair glass towers on the upward control path and shorten the solid descent. A 32-block loop through an identity decoder dropped from 32 to 26 game ticks including 14 in logic. Check the endpoints on the physical CPU.
+- [x] Give the [lane planner](crates/nucleation-hdl/src/layout/lanes/axis.rs) a consistent bit axis across outbound and return words. Keep flat endpoints flat and prefer a connected vertical stack for a mixed pair. Test both directions and unrelated pins. The fixed board still uses procedural wiring.
+- [x] Alternate words on opposite sides of a write rail with a two-block pitch. One 32 × 8 bank fell from 18,026 to 16,138 blocks. Walk all 256 bytes with plain RAM. The dual-read register file is unchanged.
+- [x] Move the signed Q3.4 square lookup onto the memory bus at `0xc1`. Support direct and indirect transactions. The original Mandelbrot image still matches. Replacing each square with a store and load added 952 clocks, bringing the total to 6,924.
+- [x] Attach the display and its write strobe. The complete board now uses 589,461 blocks in 452 × 203 × 271 positions. Check all 16,384 lamps every clock through HALT and hold for six programs, including full frames of steps and Pascal. Verify every captured state used in the viewer.
+- [x] Compare all 4,096 pixels of the 91-word Mandelbrot cartridge with an independent calculation in the instruction model. Run one computed column and both margins physically in 2,376 clocks.
+- [ ] Run the complete 64 × 64 Mandelbrot cartridge in the Rust tick engine. The estimated 89,360 clocks include branch misses and returns.
+- [ ] Shorten the register-to-ALU loop and compare staggered spirals with paired towers for adjacent words. The first tighter B path selected a wrong RAM address. Check consecutive indirect stores before adopting a shorter path.
+- [ ] Measure setup margin after shortening the descent. Check the 320 game tick clock and the display strobe in Java Edition.
+
+## Earlier stacked data and control layout
 
 - [x] Put the two decoder planes below the data bus, the clock and PC. Route 55 inputs down and 74 control lines up by 32 blocks. Keep the same assembly language and cartridge files. The [layout notes](crates/nucleation-hdl/examples/mandelbrot/README.md#data-and-control-layout) explain how to apply `ControlRom::folded_below` to another table.
 - [x] Move all eight RAM banks 70 blocks closer. Stagger the low address branches at three-block spacing. Fold the B input to the address selector and shorten the result-sign feedback. Test an immediate read at address 255 following stores to 255 and zero.
 - [x] Fit the incrementer into four planes, move ROM 19 blocks toward it and return R15 directly from the B bus. Keep the ALU and register bank fixed and check both ends of the vertical connections.
 - [x] Reload each cartridge in both Placement and InWorld modes, compare 32 clocks and keep the reset schematics and ROM map together. Add an exploded 3D view of the physical wiring and replay one transfer on both vertical buses.
 - [ ] Compare different plane counts and input positions in the planner. Account for both horizontal repeater delays and travel between planes. Keep the assembled board and program-bit positions invariant across ROM swaps.
-- [ ] Shorten the ROM-to-decoder descent and measure setup margin on consecutive indirect memory accesses. Verify the selected period in Java Edition.
 
 | Physical layout | Previous | Stacked |
 | --- | ---: | ---: |
