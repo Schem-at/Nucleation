@@ -47,10 +47,15 @@ pub(super) fn build(
     Ok(hardware)
 }
 
-const PITCH: i32 = 12;
-const FRONT: i32 = 10;
+pub(super) const PITCH: i32 = 12;
+pub(super) const FRONT: i32 = 10;
 
-fn stack(pins: &[i32], width: usize, rows: &[Product], layers: usize) -> Result<Tile, HdlError> {
+pub(super) fn stack(
+    pins: &[i32],
+    width: usize,
+    rows: &[Product],
+    layers: usize,
+) -> Result<Tile, HdlError> {
     let mut t = Tile::default();
     let b = &mut t.build;
     let mut tops = vec![0; width];

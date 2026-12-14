@@ -10,6 +10,7 @@ use crate::{
 use std::sync::Arc;
 
 mod fold;
+mod image;
 
 type Product = (Vec<Option<bool>>, Vec<bool>);
 
@@ -200,6 +201,15 @@ enum Feed {
     Stack,
 }
 
+// Both the sparse layout and the patchable image use these local row coordinates.
+fn word_z(row: usize) -> i32 {
+    3 * row as i32 + 4
+}
+
+fn tap(row: usize, bit: usize) -> super::Point {
+    (4 * bit as i32, -2, word_z(row) - 2)
+}
+
 fn sheet(width: usize, rows: &[Product], pins: &[i32], side: Feed) -> Result<Tile, HdlError> {
     let from_north = side != Feed::South;
 
@@ -251,7 +261,7 @@ fn sheet(width: usize, rows: &[Product], pins: &[i32], side: Feed) -> Result<Til
     }
     let mut ends = vec![0; width];
     for (j, (addr, word)) in rows.iter().enumerate() {
-        let z = 3 * j as i32 + 4;
+        let z = word_z(j);
         // Each mismatch powers a torch under the same row. A glass step
         // tests a one. A wall torch inverts the test for a zero.
         let first = 4 * word.iter().position(|&v| v).unwrap() as i32;
@@ -298,12 +308,12 @@ fn sheet(width: usize, rows: &[Product], pins: &[i32], side: Feed) -> Result<Til
             if !set {
                 continue;
             }
-            let x = 4 * i as i32;
+            let (x, y, at) = tap(j, i);
             put(b, x, -4, z - 1, GLASS)?;
             put(b, x, -3, z - 1, DUST)?;
-            put(b, x, -3, z - 2, GATE)?;
-            put(b, x, -2, z - 2, TORCH)?;
-            ends[i] = z - 2;
+            put(b, x, -3, at, GATE)?;
+            put(b, x, y, at, TORCH)?;
+            ends[i] = at;
         }
     }
     for (i, last) in ends.into_iter().enumerate() {
