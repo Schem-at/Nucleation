@@ -23,6 +23,18 @@ The benchmark drives development of Nucleation's Rust planner. The library shoul
 
 The area shrank by one third and volume fell 15.6%. The vertical connections increased total block count by 1.7%. In the Fibonacci build, generator-labelled dust fell from 3,027 to 1,204 on link and return, from 776 to 640 on the PC feed, from 1,581 to 1,275 on the instruction bus and from 2,112 to 1,584 on the RAM address branches. These route counts exclude the internal wiring of the folded table.
 
+### Bus supports and inspection
+
+The [wiring generator](crates/nucleation-hdl/examples/mandelbrot/procedural/wire.rs) puts glass under flat paths and ascending dust. A downward step uses light gray concrete. Glass supports dust without carrying power as a solid block would. In a two-column zigzag, it also leaves the lower wire free to connect upward. The stacked board uses 60,904 glass blocks, including 51,855 under dust and 4,644 under repeaters.
+
+- [x] Check the difference in the Rust tick engine. Signal strength on a 14-step glass riser fell from 15 to 1. A solid replacement cut the signal at the first step. Replacing just the glass at generator coordinate `(194, 1, 2)` made the nonzero flag read low at decoder input 26 on the first clock.
+- [x] Substitute concrete under 6,616 flat bus positions in a test build. A 16-clock probe stored a byte at address 255, wrapped the address to zero and back, and read the byte correctly. The display held its result after HALT. The distributed schematics still use glass.
+- [ ] Test solid flat runs across all cartridges and check adjacent signals switching independently before changing the support rule.
+
+The local 3D viewer now skips faces whose sprite has zero alpha in every frame. That removes 836,786 quads at full detail. Auto uses coarser geometry and an alpha cutoff for binary textures in the overview. Zooming in restores the original models and transparency. Picking always reads the captured blocks.
+
+In two local WebKit runs at 1440 × 900, the previous full-board default took 6.6–7.1 seconds to load and averaged 11–13 frames per second during a 30-frame orbit. Auto took about two seconds and reached 30 frames per second, the same rate as the isolated clock in this harness. These figures describe the viewer and exclude network transfer.
+
 ### Bus timing
 
 Both boards ran the same probe with a 360-game-tick oscillator. The program stored 255 at address 255 and zero at address zero, read 255 immediately, wrote the result to the display and called a subroutine containing RET. Times below use the last observed transition of the word or signal. The decoder measurements include the new descent.
