@@ -49,7 +49,11 @@ Use `--frame FILE` with one program to save the final lamp values as packed rows
 
 The 64 × 64 [steps](fixed/panel/stairs.asm) and [Pascal](fixed/panel/pattern.asm) cartridges ran through HALT and a hold cycle in the Rust tick engine. They took 110 and 754 clocks respectively. The monitor checked each of the 16,384 lamps at every clock. Each pixel has four lamps.
 
-The 91-word Mandelbrot cartridge uses nine iterations, fixed-point rounding and reflection around the central pair of rows. Its 87,983 retired instructions produced 4,096 pixels matching an independent calculation in the ISA test. The tick engine verified a reduced run at real coordinate 6/16, including both blank margins, in 2,376 clocks. The full physical test is opt-in and expects 89,360 clocks. Run it with the following command.
+The [91-word Mandelbrot cartridge](fixed/panel/mandelbrot64.asm) computes a finite approximation using nine orbit tests, signed fixed-point arithmetic and reflection across the two centre rows. The 576,853-block board ran from reset to HALT in the Rust tick engine. It retired 87,983 instructions in 89,360 clocks, or 22,518,720 game ticks at the default period. The first 16 columns are blank. Shift 17 lit the first four pixels at clock 10,997.
+
+All 64 column snapshots matched an independent fixed-point calculation. The last shift was visible at clock 89,355. The final 572 lit pixels occupied 2,288 lamps and held through the quiet period after HALT. One optimized run with verification took about 64 minutes. Java Edition timing remains unverified.
+
+Run the full physical test explicitly with the following command.
 
 ```sh
 cargo test --release -p nucleation-hdl --features mc-tick --example mandelbrot fixed::panel::tests::mandelbrot_frame -- --ignored
@@ -225,7 +229,7 @@ cargo test --release -p nucleation-hdl --features mc-tick --lib hardware::displa
 cargo test --release -p nucleation-hdl --features mc-tick --example mandelbrot pipelined_columns -- --ignored
 ```
 
-The 138-word program retired 819,737 instructions including HALT in 849,871 pipelined edges. The HDL CPU still includes addressable frame storage. Its display transactions feed the [shift display simulation](screen/shift.rs) separately. With `--physical-display`, the routed controller converted 512 byte writes into 64 measured column transfers in 66,414 game ticks. Waiting for the panel to settle after each data and clock change took another 4,442 game ticks. A fixed 80-tick clock instead takes 5,120 ticks for 64 shifts. These are separate simulations. They exclude physical interconnect between the boards. The `--fixed` computer still drives its own 8 × 8 screen. Java Edition timing remains unverified.
+The 138-word program retired 819,737 instructions including HALT in 849,871 pipelined edges. The HDL CPU still includes addressable frame storage. Its display transactions feed the [shift display simulation](screen/shift.rs) separately. With `--physical-display`, the routed controller converted 512 byte writes into 64 measured column transfers in 66,414 game ticks. Waiting for the panel to settle after each data and clock change took another 4,442 game ticks. A fixed 80-tick clock instead takes 5,120 ticks for 64 shifts. These are separate simulations. They exclude physical interconnect between the boards. The [fixed CPU](#memory-mapped-peripherals) can drive both its 8 × 8 readout and the attached 64 × 64 panel in one simulation. Java Edition timing remains unverified.
 
 ## Two-stage processor and register bank
 
