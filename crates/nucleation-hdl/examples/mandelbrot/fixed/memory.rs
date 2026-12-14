@@ -22,8 +22,8 @@ const STEP: i32 = 32;
 const PITCH: i32 = 3;
 const LAST_WORD: i32 = 31 * PITCH;
 const READ_RAIL: i32 = 8;
-const BODY: i32 = -138;
-const DAT: i32 = -128;
+const BODY: i32 = -68;
+const DAT: i32 = BODY + 10;
 const CONTROL_Y: i32 = -25;
 const OUT: i32 = START - 12;
 
@@ -120,7 +120,7 @@ impl Board {
 
     // Broadcast one bit in both directions. Each address bit rises to
     // both decoders, while the strobe and store only reach the lower one.
-    fn control_line(&mut self, x: i32, dx: i32, z: i32) -> WiringResult {
+    fn control_line(&mut self, x: i32, dx: i32, z: i32, level: i32) -> WiringResult {
         let name = match dx {
             3 => "strobe",
             6 => "store",
@@ -135,7 +135,7 @@ impl Board {
         ] {
             let sign = (b - a).signum();
             for j in 1..=(b - a).abs() {
-                let p = (x + j * sign, CONTROL_Y, z);
+                let p = (x + j * sign, level, z);
                 if j % 16 == first {
                     self.rep(p, d)?;
                 } else {
@@ -148,8 +148,8 @@ impl Board {
         }
         for bank in 0..8 {
             let x = START + bank * STEP + dx;
-            self.rep((x, CONTROL_Y, z - 1), "south")?;
-            self.riser((x, CONTROL_Y, z - 2), 1, 0, -15 - CONTROL_Y)?;
+            self.rep((x, level, z - 1), "south")?;
+            self.riser((x, level, z - 2), 1, 0, -15 - level)?;
             self.path(name, &[(x, -15, z - 2), (x, -15, BODY + 6)], true, true)?;
             if dx > 6 {
                 self.rep((x - 1, -15, z - 2), "east")?;
@@ -172,7 +172,7 @@ impl Board {
         let x = START + bank * STEP + 30;
         let y = CONTROL_Y;
         for bit in 0..3 {
-            let z = -112 - bit * 4;
+            let z = -47 - bit * 4;
             if bank >> bit & 1 != 0 {
                 self.put((x, y, z - 1), GLASS)?;
                 self.put((x, y + 1, z - 1), DUST)?;
@@ -187,23 +187,23 @@ impl Board {
             self.put((x, y + 1, z - 2), FLOOR)?;
             self.put((x, y + 2, z - 2), TORCH)?;
         }
-        for z in -122..=-114 {
+        for z in -57..=-49 {
             self.put((x, y + 3, z), FLOOR)?;
             self.put((x, y + 4, z), DUST)?;
         }
-        self.put((x, y + 4, -123), FLOOR)?;
+        self.put((x, y + 4, -58), FLOOR)?;
         self.put(
-            (x, y + 4, -124),
+            (x, y + 4, -59),
             "minecraft:redstone_wall_torch[facing=north,lit=true]",
         )?;
-        self.riser((x, y + 4, -125), 1, 0, 6)?;
-        self.path("page", &[(x, -15, -125), (x, -15, BODY + 6)], true, true)?;
-        self.rep((x - 1, -15, -125), "east")?;
-        self.riser((x - 2, -15, -125), 0, 1, 6)?;
-        self.on((x - 3, -9, -125), DUST)?;
+        self.riser((x, y + 4, -60), 1, 0, 6)?;
+        self.path("page", &[(x, -15, -60), (x, -15, BODY + 6)], true, true)?;
+        self.rep((x - 1, -15, -60), "east")?;
+        self.riser((x - 2, -15, -60), 0, 1, 6)?;
+        self.on((x - 3, -9, -60), DUST)?;
         self.path(
             "page",
-            &[(x - 3, -9, -125), (x - 3, -9, BODY + 6)],
+            &[(x - 3, -9, -60), (x - 3, -9, BODY + 6)],
             true,
             true,
         )
@@ -266,18 +266,48 @@ impl Board {
             self.rep((x, 14, -15), "south")?;
             self.riser((x, 14, -16), 1, 0, 4)?;
             self.path("b", &[(x, 18, -16), (x, 18, -20)], true, false)?;
-            self.descent(x, 18, -20, -31, -86)?;
-            self.climb("direct", x, (BASE, FRONT), (BASE + 1, -86), true)?;
-            self.riser((x, BASE + 1, -87), 1, 0, 2)?;
-            let z = -92 - 4 * i;
-            self.path("address", &[(x, -31, -87), (x, -31, z + 1)], true, true)?;
-            self.riser((x, -31, z), 0, -1, 6)?;
-            self.control_line(x, 10 + 4 * i, z)?;
+            // Fold the 49-block drop twice within the four-block pitch.
+            // Cross over the writeback bus on the outgoing leg, then
+            // descend under it before returning to the address column.
+            self.path(
+                "indirect",
+                &[
+                    (x, 18, -20),
+                    (x, 18, -22),
+                    (x, 7, -33),
+                    (x + 2, 7, -33),
+                    (x + 2, -4, -22),
+                    (x + 2, -4, -19),
+                    (x + 2, -14, -9),
+                    (x + 2, -14, -5),
+                    (x, -14, -5),
+                    (x, -24, -15),
+                    (x, -24, -18),
+                    (x, -31, -25),
+                    (x, -31, -27),
+                ],
+                true,
+                true,
+            )?;
+            self.climb("direct", x, (BASE, FRONT), (BASE + 1, -27), true)?;
+            self.riser((x, BASE + 1, -28), 1, 0, 2)?;
+            // Offset adjacent low address tracks by two in height so
+            // their glass branches fit three blocks apart. The page
+            // decoder keeps four-block spacing for the wall torches.
+            let z = if i < 5 {
+                -31 - 3 * i
+            } else {
+                -47 - 4 * (i - 5)
+            };
+            self.path("address", &[(x, -31, -28), (x, -31, z + 1)], true, true)?;
+            let level = CONTROL_Y + (4 - i).max(0) * 2;
+            self.riser((x, -31, z), 0, -1, level + 31)?;
+            self.control_line(x, 10 + 4 * i, z, level)?;
         }
-        for (x, dx, z) in [(RAMCLK, 3, -84), (STORE, 6, -88)] {
+        for (x, dx, z) in [(RAMCLK, 3, -23), (STORE, 6, -27)] {
             self.climb("ram", x, (BASE, FRONT), (-31, z + 1), true)?;
             self.riser((x, -31, z), 0, -1, 6)?;
-            self.control_line(x, dx, z)?;
+            self.control_line(x, dx, z, CONTROL_Y)?;
         }
         Ok(())
     }
@@ -291,8 +321,8 @@ impl Board {
             self.riser((x, h, 4), 1, 0, 14 - h)?;
             self.rep((x, 14, 3), "south")?;
             self.riser((x, 14, 2), 1, 0, 8)?;
-            self.path("a", &[(x, 22, 2), (x, 22, -28)], true, false)?;
-            self.descent(x, 22, -28, h, DAT + 1)?;
+            self.path("a", &[(x, 22, 2), (x, 22, -22)], true, false)?;
+            self.descent(x, 22, -22, h, DAT + 1)?;
             self.on((x, h, DAT), DUST)?;
             for sign in [-1, 1] {
                 let target = if sign == 1 { START + 7 * STEP } else { START };
@@ -332,7 +362,7 @@ impl Board {
                 }
             }
             for a in z + 1..=-61 {
-                if (a + 69).rem_euclid(16) == 0 || a == -61 {
+                if (a - z - 5).rem_euclid(16) == 0 || a == -61 {
                     self.rep((OUT, y, a), "north")?;
                 } else {
                     self.on((OUT, y, a), DUST)?;

@@ -229,3 +229,27 @@ fn recover_both_directions_without_writes() {
     assert_eq!((r.instructions, r.edges, r.lamps), (18, 24, 0x80));
     assert_eq!((r.mispredictions, r.returns), (6, 0));
 }
+
+// Switch from the nearest store to a far indirect read without a
+// spare cycle. This also changes all eight address and data lines.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "clock physical bank changes in release mode"
+)]
+fn opposite_banks_back_to_back() {
+    let src = "LDI R1,255
+               LDI R2,0
+               LDI R0,255
+               LDI R15,0
+               STR R1,R0
+               STR R2,R15
+               LDR R3,R0
+               ST R3,0xf0
+               HALT";
+    let r = clock(&mut board(Some(PERIOD)).unwrap(), src, PERIOD, 10);
+    assert_eq!(
+        (r.instructions, r.edges, r.lamps),
+        (9, 9, 0xff00000000000000)
+    );
+}

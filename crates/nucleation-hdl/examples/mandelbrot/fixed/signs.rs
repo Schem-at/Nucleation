@@ -5,23 +5,42 @@ use nucleation_hdl::pla::DUST;
 
 impl Board {
     pub fn signs(&mut self) -> WiringResult {
-        self.rep((-10, 14, 1), "north")?;
-        self.path("sign", &[(66, 14, 6), (66, 14, 9)], true, true)?;
-        // R uses the higher track. The descents cross the other signal
-        // twice, with clearance for diagonal redstone connections.
-        self.sign_line(-10, 2, 22, 4, -26, -2)?;
-        self.sign_line(66, 10, 20, 12, -30, 2)
-    }
+        // Take the result sign adjacent to the common register data input.
+        // Run the stairs down between the register file and the NZ tower
+        // and cross beneath both flag lines after the last step.
+        let x = -12;
+        let mut y = 14;
+        for z in 1..=74 {
+            if z % 15 == 1 {
+                self.rep((x, y, z), "north")?;
+            } else {
+                let drop = (z - 2) % 15 < 12 && y > -42;
+                self.put((x, y - 1, z), if drop { FLOOR } else { GLASS })?;
+                self.put((x, y, z), DUST)?;
+                if drop {
+                    y -= 1;
+                }
+            }
+        }
+        self.path(
+            "sign",
+            &[
+                (x, y, 74),
+                (-2, y, 74),
+                (-2, y, 99),
+                (0, y, 99),
+                (0, y, 100),
+            ],
+            true,
+            false,
+        )?;
+        self.rep((0, y, 101), "north")?;
 
-    fn sign_line(
-        &mut self,
-        src: i32,
-        tap: i32,
-        top: i32,
-        lane: i32,
-        x: i32,
-        pin: i32,
-    ) -> WiringResult {
+        self.path("sign", &[(66, 14, 6), (66, 14, 9)], true, true)?;
+
+        // Operand A crosses above the nonzero bus before descending
+        // on the far side of the register file.
+        let (src, tap, top, lane, x, pin) = (66, 10, 20, 12, -30, 2);
         self.riser((src, 14, tap), -1, 0, top - 14)?;
         self.path(
             "sign",
