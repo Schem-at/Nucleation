@@ -10,6 +10,8 @@ mod logic;
 mod physical;
 #[cfg(test)]
 mod pipeline_tests;
+#[cfg(feature = "mc-tick")]
+mod procedural;
 mod screen;
 mod zoom;
 use cpu::{Bus, Config};
@@ -82,9 +84,11 @@ fn check_frame(r: &check::Report, size: usize, words: &[u8]) {
 const DEMO: &str = include_str!("multiply.asm");
 const PRODUCTS: [u8; 8] = [0x40, 0x00, 0xc0, 0x80, 0x3f, 0x01, 0xff, 0xeb];
 const HELP: &str = "mandelbrot [--size 8|32|64] [--mmio|--software|--swap-only] [--asm FILE]
-           [--pipeline] [--flat|--lanes] [--period GT] [--cache] [--wait N] [--blif FILE] [--frame FILE] [--emit-asm FILE] [--physical|--physical-display]
+           [--pipeline] [--procedural|--banked|--flat|--lanes] [--period GT] [--cache] [--wait N] [--blif FILE] [--frame FILE] [--emit-asm FILE] [--physical|--physical-display]
 --pipeline overlaps ROM fetch and decode with instruction execution.
---pipeline --physical connects the two-read register file and three word buses.
+--pipeline --physical uses procedural hardware for the stock local 8×8 ROM.
+--procedural requires the tiled processor, including for a custom --asm ROM.
+--banked routes the logic and connects the two-read register file and three word buses.
 --lanes also groups internal operations and routes their word buses together.
 --period GT tests a given clock period on this build. --flat uses synthesized registers.
 --large aliases --size 32. The 64×64 demo uses MMIO multiplication by default.
@@ -97,6 +101,8 @@ benchmarks replay display writes on the corresponding physical lamp panel.
 fn main() -> Result<(), String> {
     let mut source = None;
     let mut args = std::env::args().skip(1);
+    let mut procedural = false;
+    let mut banked = false;
     let mut lanes = false;
     let mut flat = false;
     let mut period = None;
@@ -129,6 +135,8 @@ fn main() -> Result<(), String> {
                 }
             }
             "--pipeline" => pipeline = true,
+            "--procedural" => procedural = true,
+            "--banked" => banked = true,
             "--lanes" => lanes = true,
             "--flat" => flat = true,
             "--period" => {
@@ -164,11 +172,12 @@ fn main() -> Result<(), String> {
             _ => return Err(format!("unknown option {arg}")),
         }
     }
-    if (flat || lanes || period.is_some()) && !(physical && pipeline) {
-        return Err("--lanes, --flat and --period require --physical --pipeline".into());
+    if (flat || banked || procedural || lanes || period.is_some()) && !(physical && pipeline) {
+        return Err("layout selection and --period require --physical --pipeline".into());
     }
-    if flat && (period.is_some() || lanes) {
-        return Err("use --lanes and --period with the banked CPU".into());
+    if (flat && (period.is_some() || lanes || banked)) || (procedural && (flat || lanes || banked))
+    {
+        return Err("conflicting pipeline layout options".into());
     }
     if physical_display && (size == 8 || !cfg!(feature = "mc-tick")) {
         return Err(
@@ -186,6 +195,18 @@ fn main() -> Result<(), String> {
     }
     let multiplier = mmio.unwrap_or(size == 64);
     let benchmark = source.is_none();
+    let use_tiles = procedural
+        || (physical
+            && pipeline
+            && !flat
+            && !lanes
+            && !banked
+            && benchmark
+            && !multiplier
+            && !cache);
+    if use_tiles && (multiplier || cache) {
+        return Err("the procedural layout requires local RAM without --cache or --mmio".into());
+    }
     let program = source.unwrap_or_else(|| match (size, multiplier, swap) {
         (8, true, _) => DEMO.into(),
         (8, false, _) => SOURCE.into(),
@@ -209,12 +230,19 @@ fn main() -> Result<(), String> {
         multiplier,
         pipeline,
     };
-    println!(
-        "{} ROM words, {} RAM bytes, {} multiplier",
-        rom.len(),
-        config.ram_size(),
-        if multiplier { "signed MMIO" } else { "no MMIO" }
-    );
+    if use_tiles {
+        println!(
+            "{} ROM words, 2 scratch RAM bytes, 8 display bytes",
+            rom.len()
+        );
+    } else {
+        println!(
+            "{} ROM words, {} RAM bytes, {} multiplier",
+            rom.len(),
+            config.ram_size(),
+            if multiplier { "signed MMIO" } else { "no MMIO" }
+        );
+    }
     let c = cpu::build(&rom, config);
     if let Some(path) = blif {
         std::fs::write(path, c.blif().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
@@ -223,7 +251,9 @@ fn main() -> Result<(), String> {
     let report = if physical {
         #[cfg(feature = "mc-tick")]
         {
-            if pipeline && !flat {
+            if use_tiles {
+                procedural::run(&c, &rom, config, period)?
+            } else if pipeline && !flat {
                 banked::run(&c, &rom, config, period, lanes)?
             } else {
                 physical::run(&c, &rom, config)?
