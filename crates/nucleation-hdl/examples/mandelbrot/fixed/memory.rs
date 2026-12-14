@@ -1,0 +1,344 @@
+//! Eight northbound 32-byte RAM tiles with shared address, A, and readback
+//! buses. The upper three address bits extend each tile's word decoder,
+//! so only one word in the whole array can drive the readback bus.
+//! Addresses F0..F7 are regular readable bytes with lamps in their outputs.
+use super::{core::*, wire::*};
+use nucleation_hdl::{
+    hardware::Point,
+    pla::{repeater, DUST, TORCH},
+    Memory, Tile,
+};
+
+// These X positions are columns in the control register.
+pub const ADDRESS: i32 = 84;
+pub const INDIRECT: i32 = 116;
+pub const LOAD: i32 = 120;
+pub const STORE: i32 = 124;
+
+const START: i32 = -80;
+const STEP: i32 = 40;
+const BODY: i32 = -138;
+const DAT: i32 = -128;
+const CONTROL_Y: i32 = -25;
+const OUT: i32 = -84;
+
+/// Probe the locked repeater, least significant bit at the bottom.
+pub fn storage(addr: u8, bit: u8) -> Point {
+    (
+        START + STEP * i32::from(addr / 32) + 2,
+        2 * i32::from(bit),
+        BODY - 4 * i32::from(addr % 32),
+    )
+}
+/// The lamp replaces the output diode immediately after the storage bit.
+pub fn lamp(col: u8, bit: u8) -> Point {
+    let (x, y, z) = storage(240 + col, bit);
+    (x + 1, y, z)
+}
+
+// Tile +X goes north. Its rails are directionless, so only the component
+// facings change under the quarter turn.
+fn turn(s: &str) -> String {
+    s.replace("facing=east", "facing=@")
+        .replace("facing=south", "facing=east")
+        .replace("facing=west", "facing=south")
+        .replace("facing=north", "facing=west")
+        .replace("facing=@", "facing=north")
+}
+
+impl Board {
+    fn page(&mut self, bank: i32, tile: &Tile) -> WiringResult {
+        let ox = START + STEP * bank;
+        for (&(x, y, z), s) in &tile.build.cells {
+            let p = (ox + z, y, BODY - x);
+            if s.starts_with("minecraft:lever") {
+                continue;
+            }
+            // Restore the data, enable, address and pulse lines every three
+            // words. The same cadence preserves the capture window. Side taps
+            // need extra power to climb one step, whereas the readback rail
+            // accepts a full sixteen blocks between diodes.
+            let rail = match (y, z) {
+                (-15, 3 | 6 | 10 | 14 | 18 | 22 | 26) if x >= 0 => {
+                    Some((x + 2).rem_euclid(12) == 1)
+                }
+                (-9, 7 | 11 | 15 | 19 | 23) if x >= 0 => Some((x - 2).rem_euclid(12) == 1),
+                (0.., 0) if y % 2 == 0 && x >= 0 => Some(x % 12 == 1),
+                (0.., 6) if y % 2 == 0 && x >= 0 => Some(x % 16 == 2),
+                _ => None,
+            };
+            if let Some(rep) = rail {
+                if rep {
+                    self.put(p, &repeater("south"))?;
+                } else {
+                    self.put(p, DUST)?;
+                }
+            } else if bank == 7
+                && z == 3
+                && (64..96).contains(&x)
+                && x % 4 == 0
+                && y >= 0
+                && y % 2 == 0
+            {
+                // The locked repeater strongly powers the lamp, so the same
+                // read comparator still sees the actual contents of this byte.
+                self.put(p, "minecraft:redstone_lamp[lit=false]")?;
+            } else {
+                self.put(p, &turn(s))?;
+            }
+        }
+        // Extend the local RAM decoder to include the three page bits.
+        for (y, edge, dx) in [(-15, 26, -2), (-9, 23, 2)] {
+            for bit in 0..3 {
+                let r = ox + edge + 4 * (bit + 1);
+                self.put((r, y - 1, BODY + 5), FLOOR)?;
+                for u in -4i32..=124 + dx {
+                    if (u - dx).rem_euclid(12) == 1 {
+                        self.rep((r, y, BODY - u), "south")?;
+                    } else {
+                        self.on((r, y, BODY - u), DUST)?;
+                    }
+                }
+                for word in 0..32 {
+                    let z = BODY - 4 * word - dx;
+                    if bank >> bit & 1 != 0 {
+                        self.put((r - 1, y, z), GLASS)?;
+                        self.put((r - 1, y + 1, z), DUST)?;
+                    } else {
+                        self.on((r - 1, y, z + 1), DUST)?;
+                        self.put((r - 2, y, z + 1), FLOOR)?;
+                        self.put(
+                            (r - 2, y, z),
+                            "minecraft:redstone_wall_torch[facing=north,lit=true]",
+                        )?;
+                    }
+                    self.put((r - 2, y + 1, z), FLOOR)?;
+                    self.put((r - 2, y + 2, z), TORCH)?;
+                    // The upper torch must strongly power a solid conductor.
+                    for k in r - 5..=r - 2 {
+                        let n = k - ox - if y == -15 { 0 } else { 4 };
+                        if n % 12 == 10 {
+                            self.rep((k, y + 4, z), "east")?;
+                        } else {
+                            self.put((k, y + 3, z), FLOOR)?;
+                            self.put((k, y + 4, z), DUST)?;
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0..8 {
+            self.put((ox, 2 * i, BODY + 5), &repeater("south"))?;
+        }
+        // A branch off this dust clocks the local pulse suppressor. A
+        // repeater here would keep the write window open across the
+        // next instruction's address change.
+        self.put((ox + 3, -15, BODY + 5), DUST)?;
+        for dx in [6, 10, 14, 18, 22, 26, 30, 34, 38] {
+            self.put((ox + dx, -15, BODY + 5), &repeater("south"))?;
+            if dx > 6 {
+                self.put((ox + dx - 3, -9, BODY + 5), &repeater("south"))?;
+            }
+        }
+        Ok(())
+    }
+
+    // Broadcast one bit in both directions. Each address bit rises to
+    // both decoders, while the strobe and store only reach the lower one.
+    fn control_line(&mut self, x: i32, dx: i32, z: i32) -> WiringResult {
+        let name = match dx {
+            3 => "strobe",
+            6 => "store",
+            _ => "addr",
+        };
+        // The strobe taps sit one block closer to the source alignment.
+        let first = if dx == 3 { 2 } else { 1 };
+        for (a, b, d) in [(x, START + dx, "east"), (x, START + 7 * STEP + dx, "west")] {
+            let sign = (b - a).signum();
+            for j in 1..=(b - a).abs() {
+                let p = (x + j * sign, CONTROL_Y, z);
+                if j % 16 == first {
+                    self.rep(p, d)?;
+                } else {
+                    self.on(p, DUST)?;
+                }
+            }
+        }
+        for bank in 0..8 {
+            let x = START + bank * STEP + dx;
+            self.rep((x, CONTROL_Y, z - 1), "south")?;
+            self.riser((x, CONTROL_Y, z - 2), 1, 0, -15 - CONTROL_Y)?;
+            self.path(name, &[(x, -15, z - 2), (x, -15, BODY + 6)], true, true)?;
+            if dx > 6 {
+                self.rep((x - 1, -15, z - 2), "east")?;
+                self.riser((x - 2, -15, z - 2), 0, 1, 6)?;
+                self.on((x - 3, -9, z - 2), DUST)?;
+                self.path(
+                    name,
+                    &[(x - 3, -9, z - 2), (x - 3, -9, BODY + 6)],
+                    true,
+                    true,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn descent(&mut self, x: i32, mut y: i32, mut z: i32, low: i32, end: i32) -> WiringResult {
+        let mut bend = vec![(x, y, z)];
+        while y > low {
+            let n = (y - low).min(10);
+            z -= 3;
+            bend.push((x, y, z));
+            z -= n;
+            y -= n;
+            bend.push((x, y, z));
+        }
+        bend.push((x, y, end));
+        self.path("fan", &bend, true, true)
+    }
+
+    // Repeater and comparator gate driven from one inverted control.
+    fn valve(&mut self, x: i32, z: i32, face: &str) -> WiringResult {
+        for y in -15..0 {
+            self.put((x, y, z), if y % 2 == 0 { TORCH } else { FLOOR })?;
+        }
+        for y in (0..=14).step_by(2) {
+            if y == 0 {
+                self.put((x, y, z), DUST)?;
+            } else {
+                self.on((x, y - 1, z + 1), DUST)?;
+                self.on((x, y, z), DUST)?;
+            }
+            self.rep((x + 1, y, z), "west")?;
+
+            self.on(
+                (x + 2, y, z),
+                &format!("minecraft:comparator[facing={face},mode=subtract,powered=false]"),
+            )?;
+        }
+        Ok(())
+    }
+
+    // The instruction supplies zero in the direct address field on an
+    // indirect access. B is isolated unless INDIRECT is asserted. Each
+    // pair of sources meets behind two diodes before the page fanout.
+    fn address_mux(&mut self) -> WiringResult {
+        self.climb("indirect", INDIRECT, (BASE, FRONT), (-15, -9), true)?;
+        self.valve(INDIRECT, -10, "south")?;
+        let b = INDIRECT + 2;
+        self.bus("b", &[(b, -6), (b, -9)], true, true)?;
+        for i in 0..8 {
+            let h = 2 * i;
+            let x = ADDRESS + 4 * i;
+            self.path(
+                "b",
+                &[(b, h, -10), (b, h, -12), (x, h, -12), (x, h, -13)],
+                true,
+                true,
+            )?;
+            self.riser((x, h, -14), 1, 0, 14 - h)?;
+            self.rep((x, 14, -15), "south")?;
+            self.riser((x, 14, -16), 1, 0, 4)?;
+            self.path("b", &[(x, 18, -16), (x, 18, -20)], true, false)?;
+            self.descent(x, 18, -20, -31, -86)?;
+            self.climb("direct", x, (BASE, FRONT), (BASE + 1, -86), true)?;
+            self.riser((x, BASE + 1, -87), 1, 0, 2)?;
+            let z = -92 - 4 * i;
+            self.path("address", &[(x, -31, -87), (x, -31, z + 1)], true, true)?;
+            self.riser((x, -31, z), 0, -1, 6)?;
+            self.control_line(x, 10 + 4 * i, z)?;
+        }
+        for (x, dx, z) in [(RAMCLK, 3, -84), (STORE, 6, -88)] {
+            self.climb("ram", x, (BASE, FRONT), (-31, z + 1), true)?;
+            self.riser((x, -31, z), 0, -1, 6)?;
+            self.control_line(x, dx, z)?;
+        }
+        Ok(())
+    }
+    // A crosses above the writeback bus on separate lanes before
+    // descending onto the two-block pitch of the RAM data pins.
+    fn databus(&mut self) -> WiringResult {
+        for i in 0..8 {
+            let h = 2 * i;
+            let x = 92 + 4 * i;
+            self.rep((x, h, 5), "south")?;
+            self.riser((x, h, 4), 1, 0, 14 - h)?;
+            self.rep((x, 14, 3), "south")?;
+            self.riser((x, 14, 2), 1, 0, 8)?;
+            self.path("a", &[(x, 22, 2), (x, 22, -28)], true, false)?;
+            self.descent(x, 22, -28, h, DAT + 1)?;
+            self.on((x, h, DAT), DUST)?;
+            for sign in [-1, 1] {
+                let target = if sign == 1 { START + 7 * STEP } else { START };
+                for j in 1..=(target - x).abs() {
+                    let p = (x + sign * j, h, DAT);
+                    if j % 16 == 1 {
+                        self.rep(p, if sign == 1 { "west" } else { "east" })?;
+                    } else {
+                        self.on(p, DUST)?;
+                    }
+                }
+            }
+            for bank in 0..8 {
+                let x = START + bank * STEP;
+                self.path("store", &[(x, h, DAT), (x, h, BODY + 6)], true, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    // The selected bank enters the westbound line through diodes. Gate
+    // it once for LD/LDR, then join the square return ahead of its NZ tap.
+    fn readback(&mut self) -> WiringResult {
+        let z = BODY - 130;
+        for bank in 0..8 {
+            let x = START + STEP * bank + 6;
+            self.bus("q", &[(x, BODY - 125), (x, z + 1)], true, true)?;
+        }
+        for i in 0..8 {
+            let y = 2 * i;
+            let last = START + 7 * STEP + 6;
+            for x in (OUT..=last).rev() {
+                if (last - x) % 16 == 1 {
+                    self.rep((x, y, z), "east")?;
+                } else {
+                    self.on((x, y, z), DUST)?;
+                }
+            }
+            for a in z + 1..=-61 {
+                if (a + 61) % 16 == 0 {
+                    self.rep((OUT, y, a), "north")?;
+                } else {
+                    self.on((OUT, y, a), DUST)?;
+                }
+            }
+        }
+        self.path(
+            "load",
+            &[(LOAD, BASE, FRONT), (LOAD, BASE, -92), (OUT - 2, BASE, -92)],
+            true,
+            false,
+        )?;
+        self.climb("load", OUT - 2, (BASE, -92), (-15, -61), true)?;
+        self.valve(OUT - 2, -60, "north")?;
+        self.bus(
+            "load",
+            &[(OUT, -60), (OUT, -48), (-76, -48), (-76, 44), (-19, 44)],
+            true,
+            true,
+        )?;
+        Ok(())
+    }
+    pub fn memory(&mut self) -> WiringResult {
+        // Bridge the gap reserved for the compact local memory.
+        self.bus("a", &[(70, 6), (132, 6)], true, false)?;
+        let tile = Memory::ram().word_width(8).depth(32).build()?.tile()?;
+        for bank in 0..8 {
+            self.page(bank, &tile)?;
+        }
+        self.address_mux()?;
+        self.databus()?;
+        self.readback()
+    }
+}
