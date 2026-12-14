@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 mod fold;
 mod image;
+mod increment;
 
 type Product = (Vec<Option<bool>>, Vec<bool>);
 
