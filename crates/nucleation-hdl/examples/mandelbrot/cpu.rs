@@ -1,0 +1,342 @@
+//! A two-address byte processor with fixed instruction ROM. The ROM is
+//! decoded at elaboration to share address minterms across control bits.
+//! The runtime PC still selects every instruction, including all branches.
+use super::{
+    isa::{
+        Ins,
+        Op::{self, *},
+    },
+    logic::{Byte, Logic},
+};
+use nucleation_hdl::components::{Bit, Component};
+use std::collections::BTreeSet;
+
+pub const SCREEN: u8 = 0xf0;
+#[derive(Clone, Copy, Debug)]
+pub enum Bus {
+    // Direct addresses in the ROM give an exact set of observable words.
+    Compact,
+    Cached { wait: u8 },
+    Full { cache: bool, wait: u8 },
+}
+
+struct Decode<'a> {
+    rom: &'a [Ins],
+    lines: Vec<Bit>,
+}
+impl Decode<'_> {
+    fn when(&self, l: &mut Logic, f: impl Fn(&Ins) -> bool) -> Bit {
+        let terms: Vec<_> = self
+            .rom
+            .iter()
+            .zip(&self.lines)
+            .filter_map(|(op, &v)| f(op).then_some(v))
+            .collect();
+        l.or(&terms)
+    }
+    fn byte(&self, l: &mut Logic, f: impl Fn(&Ins) -> u8) -> Byte {
+        std::array::from_fn(|i| self.when(l, |x| (f(x) >> i) & 1 != 0))
+    }
+}
+fn binary(op: Op) -> bool {
+    matches!(op, Mov | Add | Sub | Cmp | And | Or | Xor)
+}
+fn flags(op: Op) -> bool {
+    matches!(op, Add | Sub | Cmp | Shl | Shr | Sqr | And | Or | Xor | Not)
+}
+fn writes(op: Op) -> bool {
+    (flags(op) && op != Cmp) || matches!(op, Mov | Ldi | Ld)
+}
+fn reads_a(op: Op) -> bool {
+    flags(op) || op == St
+}
+fn jumps(op: Op) -> bool {
+    matches!(op, Jmp | Jz | Jnz | Jc | Jnc | Jn | Jv | Call)
+}
+
+pub fn build(rom: &[Ins], bus: Bus) -> Component {
+    build_display(rom, bus, false)
+}
+
+pub fn build_display(rom: &[Ins], bus: Bus, large: bool) -> Component {
+    assert!(!rom.is_empty() && rom.len() <= 256);
+    let mut l = Logic::new();
+    let pc: Byte = l.state("pc");
+    let lines = (0..rom.len()).map(|i| l.eq(&pc, i)).collect();
+    let d = Decode { rom, lines };
+    let z = l.state::<1>("z")[0];
+    let c = l.state::<1>("c")[0];
+    let n = l.state::<1>("n")[0];
+    let v = l.state::<1>("v")[0];
+    let mut regs = [[l.lo; 8]; 16];
+    let mut a_bus = Vec::new();
+    let mut b_bus = Vec::new();
+    for (j, reg) in regs.iter_mut().enumerate() {
+        if !matches!(bus, Bus::Full { .. })
+            && !rom
+                .iter()
+                .any(|x| writes(x.op) && x.a == j as u8 || x.op == Call && j == 15)
+        {
+            continue;
+        }
+        *reg = l.state(&format!("r{j}"));
+        let ra = d.when(&mut l, |x| reads_a(x.op) && x.a == j as u8);
+        let rb = d.when(&mut l, |x| binary(x.op) && x.b == j as u8);
+        a_bus.push((ra, *reg));
+        b_bus.push((rb, *reg));
+    }
+    let a = l.bus(&a_bus);
+    let b = l.bus(&b_bus);
+    let (load, stall, pixels) = memory(&mut l, &d, a, bus, large);
+    let sub = d.when(&mut l, |x| matches!(x.op, Sub | Cmp));
+    let (sum, carry, overflow) = l.add(a, b, sub);
+    let arith = d.when(&mut l, |x| matches!(x.op, Add | Sub | Cmp));
+    let mut sources = vec![(arith, sum)];
+    let mut carry_bits = vec![l.and(arith, carry)];
+    for op in [And, Or, Xor, Not, Shl, Shr, Sqr] {
+        let en = d.when(&mut l, |x| x.op == op);
+        if en == l.lo {
+            continue;
+        }
+        let data = match op {
+            Sqr => l.square(a),
+            Shl => {
+                carry_bits.push(l.and(en, a[7]));
+                [l.lo, a[0], a[1], a[2], a[3], a[4], a[5], a[6]]
+            }
+            Shr => {
+                carry_bits.push(l.and(en, a[0]));
+                [a[1], a[2], a[3], a[4], a[5], a[6], a[7], l.lo]
+            }
+            _ => std::array::from_fn(|i| match op {
+                And => l.and(a[i], b[i]),
+                Or => l.or(&[a[i], b[i]]),
+                Xor => l.xor(a[i], b[i]),
+                Not => l.not(a[i]),
+                _ => unreachable!(),
+            }),
+        };
+        sources.push((en, data));
+    }
+    let alu = l.bus(&sources);
+    let nz = l.or(&alu);
+    let next_flags = [l.not(nz), l.or(&carry_bits), alu[7], l.and(arith, overflow)];
+    let update = d.when(&mut l, |x| flags(x.op));
+    for (q, value) in [z, c, n, v].into_iter().zip(next_flags) {
+        let next = l.select(update, q, value);
+        l.c.next(&[q], &[next]).unwrap();
+    }
+    let inc = l.inc(pc);
+    let imm = d.byte(&mut l, |x| if x.op == Ldi { x.b } else { 0 });
+    let mov = d.when(&mut l, |x| x.op == Mov);
+    let ld = d.when(&mut l, |x| x.op == Ld);
+    let call = d.when(&mut l, |x| x.op == Call);
+    let wb = l.bus(&[
+        (update, alu),
+        (mov, b),
+        (ld, load),
+        (call, inc),
+        (l.hi, imm),
+    ]);
+    let advance = l.not(stall);
+    for (j, &q) in regs.iter().enumerate() {
+        if q[0] == l.lo {
+            continue;
+        }
+        let enable = d.when(&mut l, |x| {
+            writes(x.op) && x.a == j as u8 || j == 15 && x.op == Call
+        });
+        let en = l.and(enable, advance);
+        let next = l.mux(en, q, wb);
+        l.c.next(&q, &next).unwrap();
+    }
+    let nz = l.not(z);
+    let nc = l.not(c);
+    let mut take = vec![d.when(&mut l, |x| matches!(x.op, Jmp | Call))];
+    for (op, flag) in [(Jz, z), (Jnz, nz), (Jc, c), (Jnc, nc), (Jn, n), (Jv, v)] {
+        let op = d.when(&mut l, |x| x.op == op);
+        take.push(l.and(op, flag));
+    }
+    let taken = l.or(&take);
+    let target = d.byte(&mut l, |x| if jumps(x.op) { x.b } else { 0 });
+    let branch = l.mux(taken, inc, target);
+    let ret = d.when(&mut l, |x| x.op == Ret);
+    let jump = l.mux(ret, branch, regs[15]);
+    // Fill unused addresses of the 256-word instruction store with HALT.
+    let live = d.when(&mut l, |x| x.op != Halt);
+    let halt = l.not(live);
+    let hold = l.or(&[halt, stall]);
+    let next = l.mux(hold, jump, pc);
+    l.c.next(&pc, &next).unwrap();
+    l.c.output("pixel", &pixels).unwrap();
+    l.c.output("halt", &[halt]).unwrap();
+    l.c
+}
+
+fn memory(
+    l: &mut Logic,
+    d: &Decode<'_>,
+    data: Byte,
+    bus: Bus,
+    large: bool,
+) -> (Byte, Bit, Vec<Bit>) {
+    let mut words: BTreeSet<_> = d
+        .rom
+        .iter()
+        .filter(|x| matches!(x.op, St | Ld))
+        .map(|x| x.b)
+        .collect();
+    words.extend(SCREEN..SCREEN + 8);
+    if large || matches!(bus, Bus::Full { .. }) {
+        words.extend(SCREEN..=255);
+    }
+    let mut panel = Vec::new();
+    let mut pixels = Vec::new();
+    let mut loads = Vec::new();
+    for addr in words {
+        if addr < SCREEN && !matches!(bus, Bus::Compact) {
+            continue;
+        }
+        let q = l.state(&format!("m{addr}"));
+        let en = d.when(l, |x| x.op == St && x.b == addr);
+        let next = l.mux(en, q, data);
+        l.c.next(&q, &next).unwrap();
+        let read = d.when(l, |x| x.op == Ld && x.b == addr);
+        loads.push((read, q));
+        if addr >= SCREEN {
+            panel.push((en, q));
+        }
+        if (SCREEN..SCREEN + 8).contains(&addr) {
+            pixels.extend(q.into_iter().rev())
+        }
+    }
+    if large {
+        super::screen::attach(l, &panel, data)
+    }
+    let io = l.bus(&loads);
+    match bus {
+        Bus::Compact => (io, l.lo, pixels),
+        Bus::Full { cache, wait } => {
+            let (q, stall) = system_bus(l, d, data, io, cache, wait, true);
+            (q, stall, pixels)
+        }
+        Bus::Cached { wait } => {
+            let (q, stall) = system_bus(l, d, data, io, true, wait, false);
+            (q, stall, pixels)
+        }
+    }
+}
+
+// Write-through and address forwarding let the backing store and its read
+// mux elaborate before the cache. Stores always require an accepted bus
+// transaction. Reads are side-effect free, including speculated RAM data.
+fn system_bus(
+    l: &mut Logic,
+    d: &Decode<'_>,
+    data: Byte,
+    io: Byte,
+    cache: bool,
+    wait: u8,
+    full: bool,
+) -> (Byte, Bit) {
+    use nucleation_hdl::{Cache, Memory};
+    let req = d.when(l, |x| matches!(x.op, Ld | St));
+    let store = d.when(l, |x| x.op == St);
+    let addr = d.byte(l, |x| if matches!(x.op, Ld | St) { x.b } else { 0 });
+    let device = l.eq(&addr[4..], 15);
+    let count: Vec<Bit> = if wait == 0 {
+        vec![]
+    } else {
+        l.c.state(
+            "wait_count",
+            l.clk,
+            &vec![false; (u8::BITS - wait.leading_zeros()) as usize],
+        )
+        .unwrap()
+    };
+    let elapsed = l.eq(&count, wait as usize);
+    let ready = l.or(&[device, elapsed]);
+    let ram = l.not(device);
+    let write = l.and(store, ram);
+    let enable = l.and(write, ready);
+    let ram_q: Byte = if full {
+        let memory = Memory::ram().depth(SCREEN as usize).build().unwrap();
+        let ports =
+            l.c.instance(
+                "ram",
+                &memory,
+                [
+                    ("clk", &[l.clk][..]),
+                    ("read_addr0", &addr),
+                    ("write_addr", &addr),
+                    ("data", &data),
+                    ("enable", &[enable]),
+                ],
+            )
+            .unwrap();
+        ports.output("q0").unwrap().try_into().unwrap()
+    } else {
+        let addresses: BTreeSet<_> = d
+            .rom
+            .iter()
+            .filter(|op| matches!(op.op, Ld | St) && op.b < SCREEN)
+            .map(|op| op.b)
+            .collect();
+        let mut reads = Vec::new();
+        for address in addresses {
+            let q = l.state(&format!("m{address}"));
+            let selected = l.eq(&addr, address as usize);
+            let en = l.and(selected, enable);
+            let next = l.mux(en, q, data);
+            l.c.next(&q, &next).unwrap();
+            reads.push((selected, q));
+        }
+        l.bus(&reads)
+    };
+    let response = l.mux(device, ram_q, io);
+    let (rdata, ack, bus_req) = if cache {
+        let cache = Cache::new().bypass_from(u64::from(SCREEN)).build().unwrap();
+        let pins =
+            l.c.instance(
+                "dc",
+                &cache,
+                [
+                    ("clk", &[l.clk][..]),
+                    ("req", &[req]),
+                    ("we", &[store]),
+                    ("addr", &addr),
+                    ("wdata", &data),
+                    ("mem_ready", &[ready]),
+                    ("mem_rdata", &response),
+                ],
+            )
+            .unwrap();
+        // The cache forwards unmodified word addresses and store data.
+        assert_eq!(pins.output("bus_addr").unwrap(), addr);
+        assert_eq!(pins.output("bus_wdata").unwrap(), data);
+        (
+            pins.output("rdata").unwrap().try_into().unwrap(),
+            pins.output("ready").unwrap()[0],
+            pins.output("bus_req").unwrap()[0],
+        )
+    } else {
+        (response, ready, req)
+    };
+    let busy = l.not(ready);
+    let waiting = l.and(bus_req, busy);
+    if !count.is_empty() {
+        let mut carry = l.hi;
+        let next: Vec<_> = count
+            .iter()
+            .map(|&q| {
+                let d = l.xor(q, carry);
+                carry = l.and(q, carry);
+                l.and(waiting, d)
+            })
+            .collect();
+        l.c.next(&count, &next).unwrap();
+    }
+    let pending = l.not(ack);
+    let stall = l.and(req, pending);
+    (rdata, stall)
+}
