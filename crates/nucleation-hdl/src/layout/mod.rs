@@ -132,8 +132,9 @@ pub fn compile_blif_with_layout(
 /// portfolio of shapes and returns the selected design and its timing report.
 /// A private mux selecting feedback or new data can join its latch as an
 /// enabled register. See [`PlanReport::enabled_registers`] for the selected
-/// physical implementation. A failed search means the portfolio did not
-/// meet the constraints.
+/// physical implementation. For large sequential designs, the planner
+/// first clusters cells on deep data paths and tries a six-block row pitch.
+/// A failed search means the portfolio did not meet the constraints.
 pub fn plan_blif(
     text: &str,
     name: &str,
@@ -227,10 +228,13 @@ fn compile_panel(
         next.push(comp.value(&l.input, 1)?);
     }
     comp.levelise();
-    // The panel fixes order and alignment. Try four, six and nine blocks
-    // between rows, retaining the original lattice for unconstrained panels.
+    // For large sequential networks, start with a packed, timing-driven
+    // placement. Repeated blind retries of tight, unreserved cells are
+    // expensive here, and a nine-block panel pitch can exceed world height.
     let grids: &[Grid] = if lanes.is_some() {
         &[Grid::Compact, Grid::Stacked, Grid::Standard]
+    } else if clock_net.is_some() && nodes.len() + parsed.latches.len() >= 512 {
+        &[Grid::Stacked, Grid::Standard]
     } else {
         &[Grid::Standard]
     };

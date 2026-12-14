@@ -53,6 +53,8 @@ pub(super) struct Space {
     /// Last accessible X coordinate, immediately inside the rear lever wall.
     pub(super) rear: Option<i32>,
     pub grid: Grid,
+    /// Clock net ID for the packed, timing-driven placement.
+    pub(super) timed_clock: Option<u32>,
     /// Maps occupied lattice voxel to FIXED (gates/ports/escapes) or owning net_id.
     occupied: FastMap<Point, u32>,
     /// Maps blocked (voxel, dx, dz) direction to FIXED or owning net_id.
@@ -175,9 +177,13 @@ impl Space {
     // A rear bank of data inputs leaves less depth for fanout trees.
     // Prefer a nearby early tap even if it adds two lattice edges. A
     // rip-up can still relax the bias to recover congested routes.
-    fn branch_bias(&self) -> i32 {
-        if self.rear.is_some() {
+    fn branch_bias(&self, net_id: u32) -> i32 {
+        // Clock skew has a hard trim limit. Long data paths benefit
+        // from an earlier branch too, with less pressure on congestion.
+        if self.rear.is_some() || self.timed_clock == Some(net_id) {
             24
+        } else if self.timed_clock.is_some() {
+            16
         } else {
             REP_BRANCH_BIAS
         }
@@ -275,7 +281,8 @@ impl Space {
     /// Record soft port-clearance keepout voxels around tightly packed ports
     /// so early nets avoid choking off unrouted neighboring ports.
     fn register_port_keepouts(&mut self, jobs: &[(String, Net)]) {
-        if !self.escapes.is_empty() {
+        let timed = self.timed_clock.is_some();
+        if !self.escapes.is_empty() && !timed {
             return;
         }
         for (idx, (label, net)) in jobs.iter().enumerate() {
@@ -292,6 +299,8 @@ impl Space {
                         .flat_map(|t| [t.start, t.finish]),
                 );
             for p in terminals {
+                // Escape stubs shift the actual terminal one step out.
+                let p = self.escapes.get(&p).copied().unwrap_or(p);
                 let mut open = [None; 4];
                 let mut count = 0usize;
                 for (dx, dz) in FLAT {
@@ -307,7 +316,7 @@ impl Space {
                         count += 1;
                     }
                 }
-                if count > 0 && count <= 2 {
+                if count <= 2 || timed {
                     for q in open.into_iter().take(count).flatten() {
                         let owners = self.port_mouths.entry(q).or_default();
                         if !owners.contains(&net_id) {
@@ -409,7 +418,7 @@ impl Space {
         let rep_bias = if allow_conflict || has_history {
             4
         } else {
-            self.branch_bias()
+            self.branch_bias(net_id)
         };
         for &(p, n, _rem, depth) in tree {
             let index = paths.len();
@@ -469,15 +478,21 @@ impl Space {
                 continue;
             }
             let prev = paths[paths[index].1].0;
-            // Stacked ramps from the same candidate path are not yet in midpoints.
-            if self.grid != Grid::Standard && prev.1 != p.1 {
+            // Candidate edges are not yet in midpoints. Reject stacked
+            // ramps, and loops where a changed stair count or heading
+            // would let the search reuse one of its own points.
+            let ramp = self.grid != Grid::Standard && prev.1 != p.1;
+            if ramp || (self.timed_clock.is_some() && prev != p) {
                 let m = offset(p, prev);
                 let mut at = paths[index].1;
                 let mut conflict = false;
                 while at != paths[at].1 {
                     let (q, parent) = paths[at];
                     let n = offset(q, paths[parent].0);
-                    if m.0 == n.0 && m.2 == n.2 && m.1.abs_diff(n.1) == 2 {
+                    if p == q
+                        || m == n
+                        || (ramp && m.0 == n.0 && m.2 == n.2 && m.1.abs_diff(n.1) == 2)
+                    {
                         conflict = true;
                         break;
                     }
@@ -662,7 +677,7 @@ impl Space {
                             .iter()
                             .map(|&(p, n, _, depth)| {
                                 10 * distance(p, **g)
-                                    + self.branch_bias() * i32::from(depth)
+                                    + self.branch_bias(net_id) * i32::from(depth)
                                     + STAIR_BRANCH_BIAS * i32::from(n)
                             })
                             .min()
@@ -739,7 +754,14 @@ impl Space {
             }
         }
         self.register_port_keepouts(jobs);
-        let max_reroutes: u32 = if self.escapes.is_empty() { 10 } else { 8 };
+        let (max_reroutes, max_rips) = if self.timed_clock.is_some() {
+            // Allow negotiation across many independent congested ports.
+            (128, 6)
+        } else if self.escapes.is_empty() {
+            (10, MAX_NET_RIPS)
+        } else {
+            (8, MAX_NET_RIPS)
+        };
         let mut routed: Vec<Option<RoutedNet>> = (0..jobs.len()).map(|_| None).collect();
         let mut rip_count = vec![0u8; jobs.len()];
         let mut total_reroutes = 0u32;
@@ -802,8 +824,7 @@ impl Space {
                             *self.history.entry(p).or_insert(0) += 1;
                         }
                     }
-                    if blockers.is_empty() || blockers.iter().any(|&b| rip_count[b] >= MAX_NET_RIPS)
-                    {
+                    if blockers.is_empty() || blockers.iter().any(|&b| rip_count[b] >= max_rips) {
                         return Err(err);
                     }
                     for &b in &blockers {

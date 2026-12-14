@@ -747,6 +747,15 @@ impl Graph {
                 regular = super::lanes::PORTFOLIO.map(Trial::regular);
                 &regular
             }
+            // Enough room for fixed escape stubs on every terminal.
+            // Vary panel clearance first, then widen one horizontal axis.
+            (None, Grid::Stacked) => &[
+                ((2, 2, 2), 3),
+                ((2, 2, 2), 2),
+                ((3, 2, 2), 3),
+                ((2, 2, 3), 3),
+            ]
+            .map(Trial::regular),
             (None, _) => &portfolio.map(Trial::regular),
         };
         for &trial in portfolio {
@@ -839,10 +848,15 @@ impl Graph {
             })
             .collect::<Vec<_>>();
         let mut placement = Placement::default();
+        let timed = lanes.is_none() && self.grid == Grid::Stacked;
         let pos = if let Some(map) = lanes {
             map.place(self, pins, &sizes, trial, &mut placement.runs)
         } else {
-            let mut pos = placement::place(pins, &sizes, &self.edges);
+            let mut pos = if timed {
+                placement::timed(pins, &sizes, &self.edges, self.registers.len())
+            } else {
+                placement::place(pins, &sizes, &self.edges)
+            };
             for p in &mut pos {
                 p.0 += clearance;
             }
@@ -887,6 +901,10 @@ impl Graph {
             let (x, y, z) = self.grid.at(p);
             let step = if self.rear && i < inputs { 1 } else { -1 };
             space.port(p, (step, 0, 0));
+            if timed {
+                debug_assert!(pad >= 2 && clearance >= 2);
+                space.escape(p, 1);
+            }
             if i >= inputs + self.outputs.len() {
                 put(b, (0, y, z), LEVER)?;
                 put(b, (1, y, z), "minecraft:orange_concrete")?;
@@ -1061,6 +1079,9 @@ impl Graph {
         }
         let mut jobs: Vec<_> = nets.into_iter().collect();
         jobs.sort_by_key(|(_, n)| std::cmp::Reverse(n.sinks.len()));
+        if timed {
+            space.timed_clock = jobs.iter().position(|(n, _)| n == CLOCK).map(|i| i as u32);
+        }
         let mut branch = space.route_all(b, &jobs)?;
         super::lanes::mark_runs(b, &placement.runs)?;
         if !clock_taps.is_empty() {

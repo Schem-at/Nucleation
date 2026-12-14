@@ -229,13 +229,69 @@ pub(super) fn between_panels(
             bounds.max[a] = bounds.max[a].max(p);
         }
     }
-    solve(pins, sizes, edges, (!pins.is_empty()).then_some(&bounds))
+    solve(
+        pins,
+        sizes,
+        edges,
+        (!pins.is_empty()).then_some(&bounds),
+        None,
+    )
 }
 
 /// Return minimum corners of padded cells, in caller order. Pins are fixed
 /// vertices 0..pins.len(), with cells immediately following them.
 pub(super) fn place(pins: &[Point], sizes: &[Point], edges: &[(usize, usize)]) -> Vec<Point> {
-    solve(pins, sizes, edges, None)
+    solve(pins, sizes, edges, None, None)
+}
+
+/// Edges arrive in topological order, followed by the register D and
+/// panel sinks. Split each register at Q/D for path depth, while keeping
+/// both ends on the same physical cell for placement.
+fn timing_weights(p: usize, n: usize, regs: usize, edges: &[(usize, usize)]) -> Vec<usize> {
+    let logic = p + regs;
+    let mut forward = vec![0usize; p + n];
+    let mut backward = vec![0usize; p + n];
+    let mut fanout = vec![0usize; p + n];
+    for &(u, v) in edges {
+        fanout[u] += 1;
+        if v >= logic {
+            forward[v] = forward[v].max(forward[u] + 1);
+        }
+    }
+    for &(u, v) in edges.iter().rev() {
+        if u >= logic {
+            backward[u] = backward[u].max(backward[v] + 1);
+        }
+    }
+    let longest = 1 + *forward.iter().max().unwrap();
+    // Compress the relative path length to a cubic percentage to favor
+    // long paths. Discount high fanout so one shared enable cannot drag
+    // every consumer out of its local cluster. Use integers for stable ties.
+    edges
+        .iter()
+        .map(|&(u, v)| {
+            let depth = (forward[u] + 1 + backward[v]) as u128;
+            let pct = (100 * depth.pow(3) / (longest as u128).pow(3)) as usize;
+            1 + 8 * pct / (100 * (1 + fanout[u].ilog2() as usize))
+        })
+        .collect()
+}
+
+pub(super) fn timed(
+    pins: &[Point],
+    sizes: &[Point],
+    edges: &[(usize, usize)],
+    regs: usize,
+) -> Vec<Point> {
+    // The clock is balanced after routing. Its star is not a data
+    // dependency and otherwise attracts every register to the front.
+    let data: Vec<_> = edges
+        .iter()
+        .copied()
+        .filter(|&(u, _)| u != pins.len() - 1)
+        .collect();
+    let weights = timing_weights(pins.len(), sizes.len(), regs, &data);
+    solve(pins, sizes, &data, None, Some(&weights))
 }
 
 fn solve(
@@ -243,6 +299,7 @@ fn solve(
     sizes: &[Point],
     edges: &[(usize, usize)],
     panel: Option<&Panel>,
+    weights: Option<&[usize]>,
 ) -> Vec<Point> {
     let p = pins.len();
     let n = sizes.len();
@@ -254,19 +311,20 @@ fn solve(
     let mut adj_maps: Vec<BTreeMap<usize, i64>> = vec![BTreeMap::new(); n];
     let mut pin_deg = vec![0usize; n];
     let mut total_deg = vec![0usize; n];
-    for &(u, v) in edges {
+    for (idx, &(u, v)) in edges.iter().enumerate() {
+        let weight = weights.map_or(1, |w| w[idx]);
         if u == v {
             continue;
         }
         for (i, j) in [(u, v), (v, u)] {
             if i >= p {
                 let ci = i - p;
-                total_deg[ci] += 1;
+                total_deg[ci] += weight;
                 if j < p {
-                    pin_deg[ci] += 1;
+                    pin_deg[ci] += weight;
                 }
                 let w = if j < p { 3 } else { 2 };
-                *adj_maps[ci].entry(j).or_insert(0) += w;
+                *adj_maps[ci].entry(j).or_insert(0) += w * weight as i64;
             }
         }
     }
@@ -353,7 +411,10 @@ fn solve(
     // Commit frontier-connected cells first. In pass 0 weight committed
     // neighbors and pins above provisional seeds, and probe exits around the
     // heaviest placed neighbors as well as the barycentre and seed.
-    for pass in 0..5 {
+    // The timing-driven order already clusters the longest data paths.
+    // Limit refinement of the large graph to one reverse and forward sweep.
+    let passes = if weights.is_some() { 3 } else { 5 };
+    for pass in 0..passes {
         let mut changed = false;
         let mut previous = None;
         for &i in &order {
@@ -531,6 +592,14 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn criticality_cuts_feedback_and_discounts_shared_drivers() {
+        // Pins 0..2, Q/D 2 and 3, three gates and a one-gate shortcut.
+        let edges = [(2, 4), (4, 5), (5, 6), (2, 7), (6, 2), (7, 3)];
+        let weights = timing_weights(2, 6, 2, &edges);
+        assert_eq!(weights, [5, 9, 9, 1, 9, 1]);
     }
 
     #[test]

@@ -156,3 +156,64 @@ fn constant_data_overrides_baked_registers_on_the_first_clock() {
     let report = nucleation_hdl::verify::verify_clocked(&c, &[0; 4], 40, 300).unwrap();
     assert!(report.pass(), "{report:?}");
 }
+
+#[test]
+fn long_paths_between_registers_fit_a_packed_clocked_layout() {
+    use std::fmt::Write;
+    // A coupled state machine with 64 enable muxes and six XOR levels.
+    // Every cone ends at a register and crosses several other cones.
+    const N: usize = 64;
+    let mut pins = PortLayout::from([("clk".into(), (0, 3))]);
+    let mut netlist = String::from(".inputs clk\n.outputs");
+    for i in 0..N {
+        pins.insert(format!("q{i}"), (1 + (i % 8) as i32, 7 - (i / 8) as i32));
+        write!(netlist, " q{i}").unwrap();
+    }
+    netlist.push('\n');
+    let initial: [bool; N] = std::array::from_fn(|i| i % 9 < 4);
+    for (i, init) in initial.into_iter().enumerate() {
+        writeln!(netlist, ".latch d{i} q{i} re clk {}", u8::from(init)).unwrap();
+        let mut prev = format!("q{i}");
+        for k in 0..6 {
+            let next = format!("x{i}_{k}");
+            let other = (i + 7 * k + 1) % N;
+            writeln!(netlist, ".names {prev} q{other} {next}\n01 1\n10 1").unwrap();
+            prev = next;
+        }
+        let select = (i + 13) % N;
+        writeln!(netlist, ".names q{select} q{i} {prev} d{i}\n01- 1\n1-1 1").unwrap();
+    }
+    netlist.push_str(".end\n");
+    let (c, r) = plan_blif(&netlist, "feedback", &pins, &Default::default()).unwrap();
+    assert_eq!(r.enabled_registers.len(), N);
+    assert!(r.attempts <= 4);
+    let chosen = &r.candidates[r.selected];
+    assert_eq!(chosen.row_pitch, 6);
+    assert!(chosen.volume < 10_000_000);
+    let clk = c.clock.as_ref().unwrap();
+    assert!(clk.est_min_period_gt < 220);
+    #[cfg(feature = "mc-tick")]
+    {
+        let mut sim = nucleation_hdl::verify::simulate(&c.build, 1000).unwrap();
+        let (x, y, z) = clk.lever;
+        let period = u64::from(clk.est_min_period_gt);
+        let mut state = initial;
+        for _ in 0..3 {
+            sim.use_block(x, y, z);
+            sim.run_gt(period / 2);
+            sim.use_block(x, y, z);
+            sim.run_gt(period - period / 2);
+            state = std::array::from_fn(|i| {
+                if state[(i + 13) % N] {
+                    (0..6).fold(state[i], |bit, k| bit ^ state[(i + 7 * k + 1) % N])
+                } else {
+                    state[i]
+                }
+            });
+            for (ff, bit) in c.latches.iter().zip(state) {
+                let (x, y, z) = ff.q_port;
+                assert_eq!(sim.on(x, y, z), bit, "{}", ff.q);
+            }
+        }
+    }
+}
