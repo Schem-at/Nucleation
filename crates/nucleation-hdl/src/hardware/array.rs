@@ -18,6 +18,7 @@ use crate::{
     HdlError,
 };
 
+const COMPACT_PITCH: i32 = 3;
 const FLOOR: &str = "minecraft:gray_concrete";
 const GLASS: &str = "minecraft:glass";
 const BLOCK: &str = "minecraft:orange_concrete";
@@ -58,11 +59,17 @@ impl Array {
     fn end(&self) -> i32 {
         self.pitch * (self.depth as i32 - 1)
     }
-    // Restore after every two words without occupying any taps.
+    // The compact array restores after four words. Twelve blocks leave
+    // enough power to climb the step between each address tap and torch.
     fn rail(&mut self, start: Point, offset: i32) -> Result<(), HdlError> {
         let (x, y, z) = start;
+        let interval = if self.pitch == COMPACT_PITCH {
+            12
+        } else {
+            self.pitch * 2
+        };
         for col in x..=self.end() + offset {
-            if (col - offset).rem_euclid(self.pitch * 2) == 1 {
+            if (col - offset).rem_euclid(interval) == 1 {
                 self.on((col, y, z), &repeater("west"))?;
             } else {
                 self.on((col, y, z), DUST)?;
@@ -135,7 +142,13 @@ impl Array {
             let x = word as i32 * self.pitch + dx;
             // A single address bit still needs two dust cells. A lone
             // dot cannot drive the block beside the first torch.
+            let compact_read = !write && self.pitch == COMPACT_PITCH;
             for n in 1..=(track(lines - 1) - 2).max(2) {
+                // The compact read tower occupies the second position.
+                // Feed its base from Z=5 and, on larger arrays, Z=7.
+                if compact_read && n == 2 {
+                    continue;
+                }
                 let p = (x, y + 4, sign * (base + n));
                 if n % 12 == 10 && n < track(lines - 1) - 2 {
                     self.on(p, &repeater(forward(-sign)))?;
@@ -151,6 +164,9 @@ impl Array {
                 for dz in [2, -2] {
                     self.riser(x, dz, -5)?;
                 }
+            } else if compact_read {
+                self.on((x, -5, 4), DUST)?;
+                self.riser(x, 6, -5)?;
             } else {
                 self.riser(x, base * sign, -5)?;
             }
@@ -181,9 +197,20 @@ impl Array {
             return Ok(());
         }
         if bit < 8 || !(bit - 8).is_multiple_of(6) {
-            let mid = x + if write { -1 } else { 1 };
-            self.put((mid, y - 2, z), GLASS)?;
-            self.put((mid, y - 1, z), DUST)?;
+            // At three blocks per word the adjacent X position is
+            // occupied by the next word. Fold the write stair towards
+            // the output and the read stair back towards its own word.
+            let (a, b) = if self.pitch == COMPACT_PITCH {
+                if write {
+                    (x, z + 1)
+                } else {
+                    (x - 1, z)
+                }
+            } else {
+                (x + if write { -1 } else { 1 }, z)
+            };
+            self.put((a, y - 2, b), GLASS)?;
+            self.put((a, y - 1, b), DUST)?;
             self.put((x, y - 1, z), GLASS)?;
             self.put((x, y, z), DUST)?;
         } else {
@@ -220,6 +247,11 @@ impl Array {
         for port in 0..reads.max(1) {
             let sign = if port == 0 { 1 } else { -1 };
             let diode = repeater(forward(sign));
+            // Extend the diode chain to isolate the read rail from the
+            // sideways glass stair at Z=6. A neighbouring dust trace
+            // here would couple the read select to the output bus.
+            let compact = self.pitch == COMPACT_PITCH;
+            let rail = if compact { 8 } else { 6 };
             let gate = format!(
                 "minecraft:comparator[facing={},mode=subtract,powered=false]",
                 forward(sign)
@@ -259,28 +291,40 @@ impl Array {
                     continue;
                 }
                 if self.depth > 1 {
-                    self.step((x + 2, y, 4 * sign), bit, false, sign)?;
+                    if compact {
+                        // Dust beside the neighbouring comparator would
+                        // suppress that word. A strongly powered block
+                        // drives our diode without acting as a side input.
+                        self.step((x + 2, y, 6), bit, false, sign)?;
+                        self.on((x + 2, y, 5), &repeater("south"))?;
+                        self.put((x + 2, y, 4), BLOCK)?;
+                    } else {
+                        self.step((x + 2, y, 4 * sign), bit, false, sign)?;
+                    }
                     self.on((x + 1, y, 4 * sign), &repeater("east"))?;
                 }
                 self.on((x, y, 4 * sign), &gate)?;
-                self.on((x, y, 5 * sign), &diode)?;
+                for z in 5..rail {
+                    self.on((x, y, z * sign), &diode)?;
+                }
             }
             if reads == 0 {
                 return Ok(());
             }
             let end = self.end() + 1;
+            let interval = if compact { 15 } else { 2 * self.pitch };
             for x in 0..=end {
-                if x % (2 * self.pitch) == 2 {
-                    self.on((x, y, 6 * sign), &repeater("west"))?;
+                if x % interval == 2 {
+                    self.on((x, y, rail * sign), &repeater("west"))?;
                 } else {
-                    self.on((x, y, 6 * sign), DUST)?;
+                    self.on((x, y, rail * sign), DUST)?;
                 }
             }
             self.tile
                 .outputs
                 .entry(format!("q{port}"))
                 .or_default()
-                .push((end, y, 6 * sign));
+                .push((end, y, rail * sign));
         }
         Ok(())
     }
@@ -299,6 +343,20 @@ pub(super) fn generate(
     reads: usize,
     rom: Option<&[Vec<bool>]>,
 ) -> Result<Tile, HdlError> {
+    generate_with_pitch(width, depth, reads, rom, word_pitch(width))
+}
+
+pub(super) fn compact(width: usize, depth: usize) -> Result<Tile, HdlError> {
+    generate_with_pitch(width, depth, 1, None, COMPACT_PITCH)
+}
+
+fn generate_with_pitch(
+    width: usize,
+    depth: usize,
+    reads: usize,
+    rom: Option<&[Vec<bool>]>,
+    pitch: i32,
+) -> Result<Tile, HdlError> {
     if reads > 2 || !(1..=64).contains(&width) || !(1..=256).contains(&depth) {
         return Err(HdlError::Unsupported(
             "memory tiles support 1..=64 bits, 1..=256 words and parallel outputs or one or two read ports".into(),
@@ -311,7 +369,7 @@ pub(super) fn generate(
     }
     let mut array = Array {
         tile: Tile::default(),
-        pitch: word_pitch(width),
+        pitch,
         depth,
     };
     if rom.is_none() {

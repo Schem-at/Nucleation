@@ -41,6 +41,7 @@ pub struct Memory {
     reads: Option<usize>,
     writes: usize,
     rom: Option<Vec<u64>>,
+    compact: bool,
 }
 
 impl Memory {
@@ -69,6 +70,7 @@ impl Memory {
             reads: Some(1),
             writes: 1,
             rom: None,
+            compact: false,
         }
     }
 
@@ -112,6 +114,25 @@ impl Memory {
     /// ROMs require zero writers.
     pub fn write_ports(mut self, ports: usize) -> Self {
         self.writes = ports;
+        self
+    }
+
+    /// Pack writable words on a three-block pitch. The
+    /// physical read rail moves two blocks farther from the data rail.
+    /// The circuit and named contacts keep the same logical interface.
+    ///
+    /// Supports 1–8 bits per word, 1–256 words, one addressed read
+    /// port and one writer. Use the write margins on [Memory].
+    ///
+    /// ```
+    /// use nucleation_hdl::{Memory, HdlError};
+    /// let bank = Memory::ram().word_width(8).depth(32).compact().build()?;
+    /// let tile = bank.tile()?;
+    /// assert_eq!(tile.outputs["q0"][0], (94, 0, 8));
+    /// # Ok::<(), HdlError>(())
+    /// ```
+    pub fn compact(mut self) -> Self {
+        self.compact = true;
         self
     }
 
@@ -170,9 +191,16 @@ impl Memory {
             reads,
             writes,
             rom,
+            compact,
         } = self;
         if width == 0 || depth == 0 || reads == Some(0) || (writes == 0) != rom.is_some() {
             return Err(HdlError::Parse("memory requires nonzero dimensions and reads, writable memory requires writers, ROM forbids them".into()));
+        }
+        if compact && (width > 8 || depth > 256 || reads != Some(1) || writes != 1) {
+            return Err(HdlError::Unsupported(
+                "compact memory needs 1..=8 bits, 1..=256 words, one read port and one writer"
+                    .into(),
+            ));
         }
         if let Some(rows) = &rom {
             if rows.len() > depth || (width < 64 && rows.iter().any(|n| n >> width != 0)) {
@@ -317,7 +345,11 @@ impl Memory {
                     "multiple writers require structural compilation".into(),
                 ));
             }
-            let tile = array::generate(width, depth, reads, image.as_deref())?;
+            let tile = if compact {
+                array::compact(width, depth)?
+            } else {
+                array::generate(width, depth, reads, image.as_deref())?
+            };
             match &feedback {
                 Some(f) => f.connect(tile),
                 None => Ok(tile),
@@ -352,4 +384,115 @@ fn decode(
             .collect::<Result<Vec<_>, _>>()?;
     }
     Ok(level)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_layout_limits_and_interface() {
+        for memory in [
+            Memory::ram().word_width(9),
+            Memory::ram().depth(257),
+            Memory::rom([1, 2]),
+            Memory::ram().write_ports(2),
+            Memory::register_file(),
+            Memory::ram().parallel_outputs(),
+        ] {
+            assert!(memory.compact().build().is_err());
+        }
+        let ram = Memory::ram().depth(32);
+        let base = ram.clone().build().unwrap();
+        let packed = ram.compact().build().unwrap();
+        assert_eq!(base.blif().unwrap(), packed.blif().unwrap());
+        assert_eq!(base.tile().unwrap().outputs["q0"][0], (125, 0, 6));
+        assert_eq!(packed.tile().unwrap().outputs["q0"][0], (94, 0, 8));
+    }
+
+    #[cfg(feature = "mc-tick")]
+    fn check_compact(width: usize, depth: usize) {
+        use crate::verify::{simulate, Sim};
+        let tile = Memory::ram()
+            .word_width(width)
+            .depth(depth)
+            .compact()
+            .build()
+            .unwrap()
+            .tile()
+            .unwrap();
+        let mut sim = simulate(&tile.build, 2000).unwrap();
+        sim.sim.discard_recording();
+        let set = |sim: &mut Sim, name: &str, bits: usize| {
+            if let Some(pins) = tile.inputs.get(name) {
+                for (i, &(x, y, z)) in pins.iter().enumerate() {
+                    if sim.powered(x, y, z).unwrap() != (bits >> i & 1 == 1) {
+                        sim.use_block(x, y, z);
+                    }
+                }
+            } else {
+                assert_eq!(bits, 0);
+            }
+        };
+        let address = depth.next_power_of_two().ilog2() as u64;
+        let setup = 4 + 2 * address.div_ceil(2);
+        let mask = (1usize << width) - 1;
+        let byte = |a: usize| ((a * 113) ^ 0x35) & mask;
+        set(&mut sim, "enable", 1);
+        // Exercise minimum setup and hold with twelve ticks high. The
+        // falling edge precedes the end of the hold by ten ticks.
+        for a in 0..depth.next_power_of_two() {
+            set(&mut sim, "data", byte(a));
+            set(&mut sim, "write_addr", a);
+            sim.run_gt(setup);
+            set(&mut sim, "clk", 1);
+            sim.run_gt(12);
+            set(&mut sim, "clk", 0);
+            sim.run_gt(10);
+        }
+        set(&mut sim, "enable", 0);
+        set(&mut sim, "data", mask);
+        set(&mut sim, "write_addr", 0);
+        assert!(sim.settle(2000));
+        for a in (0..depth.next_power_of_two()).rev() {
+            set(&mut sim, "read_addr0", a);
+            assert!(sim.settle(2000));
+            let got = tile.outputs["q0"]
+                .iter()
+                .enumerate()
+                .fold(0, |bits, (i, &(x, y, z))| {
+                    bits | ((sim.on(x, y, z) as usize) << i)
+                });
+            assert_eq!(
+                got,
+                if a < depth { byte(a) } else { 0 },
+                "{depth} words of {width} bits, address {a}"
+            );
+        }
+    }
+
+    #[cfg(feature = "mc-tick")]
+    #[test]
+    fn compact_writes_and_adjacent_reads() {
+        for (width, depth) in [
+            (1, 2),
+            (2, 3),
+            (3, 5),
+            (4, 8),
+            (5, 11),
+            (6, 13),
+            (7, 16),
+            (8, 1),
+            (8, 32),
+        ] {
+            check_compact(width, depth);
+        }
+    }
+
+    #[cfg(feature = "mc-tick")]
+    #[test]
+    #[ignore = "write and read every address on the largest compact array in release mode"]
+    fn compact_all_addresses() {
+        check_compact(8, 256);
+    }
 }
