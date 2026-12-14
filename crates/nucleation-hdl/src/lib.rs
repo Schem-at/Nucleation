@@ -47,7 +47,7 @@ use std::collections::HashMap;
 
 pub use hardware::{
     Alu, Banked, Cache, ControlRom, Hardware, Lookup, Memory, Multiplier, Parallel, RegisterStrip,
-    Tile,
+    ShiftDisplay, Tile,
 };
 pub use layout::{
     compile_blif_with_layout, plan_blif, plan_lanes, plan_lanes_rear, BusRun, Candidate, CellSite,
