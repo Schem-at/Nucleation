@@ -39,6 +39,10 @@ For the stock 8 × 8 program with local RAM, `--physical --pipeline` builds the 
 
 The two register reads and writeback stay at a two-block bit pitch. The ninth slice of the ALU supplies carry or borrow. A [lookup table](../../src/hardware/lookup.rs) squares signed bytes in Q3.4 format. A [parallel memory](../../src/hardware/parallel.rs) holds the scratch and display words. Each display byte drives a vertical column of lamps, most significant bit at the top. A [register strip](../../src/hardware/strip.rs) holds the 82-line control word, including the next fetch address. Two gaps in the word carry clock signals.
 
+The [folded control store](../../src/hardware/control_rom/fold.rs) stacks up to five planes. The stock program uses 79 terms in groups of up to 16. Eight inputs to the wide instruction rows enter to the left. Twenty more inputs run under the outputs. Each of their conditions drives a single tap, which can accept a mismatch signal from either side. Glass stairs carry inputs upward and separate spirals bring the enabled outputs down. The generator keeps the late flag and return conditions near the bottom and reorders the remaining rows to reduce wire length.
+
+To use the same layout in another design, call `ControlRom::patterns(bits, rows)?.folded(layers, &columns, fixed_rows)?.tile()?`. An input assigned to column N has X coordinate 4N. Pass an empty slice for the standard negative columns. Multi-output terms require every tested input to the left of the first programmed output. `fixed_rows` keeps a prefix of nonzero terms in place.
+
 Only the clock lever is driven. Each sample checks the two physical copies of all 16 registers, both operand buses, enabled execution results, scratch and display memory, control feedback and 65 lamps. The original HDL and the instruction model supply independent checks. `--blif` exports the structural HDL before physical substitution.
 
 | Physical pipeline option | Effect |
@@ -47,16 +51,16 @@ Only the clock lever is driven. Each sample checks the two physical copies of al
 | `--procedural` | Require the procedural layout, including for a custom `--asm FILE`. Reject unsupported programs or devices. |
 | `--banked` | Connect the two-read register file and word buses with [Banked::compile](../../src/hardware/banked.rs). Fan out to six-block pitch at the contacts. Route the rest of the logic and RAM with the general planner. |
 | `--lanes` | Use the banked layout and group internal operations on operand rows. A missing group or failed route is an error. |
-| `--period N` | Set a full cycle in game ticks. The procedural default is 328. The banked default adds 156 ticks to the logic estimate as an allowance for the register loop. |
+| `--period N` | Set a full cycle in game ticks. The folded benchmark defaults to 244. Custom procedural programs default to 328. The banked default adds 156 ticks to the logic estimate as an allowance for the register loop. |
 | `--flat` | Compare against synthesized registers with general routing throughout. This mode uses its own clock estimate. |
 
 The procedural store accepts 1 to 64 instructions and up to 256 control terms. Supported operations are `LDI MOV ADD SUB XOR CMP SQR JMP JZ JNZ JC JNC CALL RET HALT`, direct `LD` and `ST` at addresses 0 and 1, and `ST` to display ports `0xf0..=0xf7`. Returns use the low six bits of R15. Keep all transfer targets in the program. Only Z and C are implemented. Use the other layouts for cache, the multiplier, indirect memory or the full instruction set described below.
 
-The stock program ran to HALT at both 328 and 306 game ticks per cycle. At 296 the zero flag input to the instruction register was incorrect at edge 142. Changes to the program can alter placement and timing. Check each build at the intended period.
+The stock processor occupies 359 × 75 × 187 blocks and fits the standard schematic loader. It ran to HALT in 5,972 cycles at 244 game ticks per cycle. Hold the clock high for 122 ticks and low for 122. The zero flag input was incorrect at cycle 142 in a 224-tick trial. The full timing limit is unknown. Changes to the program can alter placement and timing. Check each build at the intended period.
 
 ```sh
 cargo run --release -p nucleation-hdl --features mc-tick --example mandelbrot -- --physical --pipeline
-cargo run --release -p nucleation-hdl --features mc-tick --example mandelbrot -- --physical --pipeline --procedural --asm crates/nucleation-hdl/examples/mandelbrot/mandelbrot.asm --period 306
+cargo run --release -p nucleation-hdl --features mc-tick --example mandelbrot -- --physical --pipeline --procedural --asm crates/nucleation-hdl/examples/mandelbrot/mandelbrot.asm --period 244
 cargo run --release -p nucleation-hdl --features mc-tick --example mandelbrot -- --physical --pipeline --banked --period 416
 cargo run --release -p nucleation-hdl --features mc-tick --example mandelbrot -- --physical --pipeline --flat
 cargo run --release -p nucleation-hdl --features mc-tick --example mandelbrot -- --physical --pipeline --cache --mmio --lanes --period 440

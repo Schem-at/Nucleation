@@ -2,15 +2,43 @@
 
 The benchmark drives development of Nucleation's Rust planner. The library should accept a circuit, constraints, and designer-defined components. Programs, machine registers, instruction decoding, and display conventions belong in examples. A design only counts as a working CPU after its physical redstone executes a program with branches and observable results. An emulator alone cannot pass that test.
 
+## Folded control store and parallel flag feedback
+
+- [x] Stack five planes of the [control store](crates/nucleation-hdl/src/hardware/control_rom/fold.rs) in the existing height. Put 20 of the 28 inputs under the output columns. Keep the 13 late conditions in place and reorder the rest to share more wiring.
+- [x] Take the nonzero test from both ends of writeback. Combine their signals above the bus while data travels to the file. Use the ninth arithmetic slice for carry and borrow.
+- [x] Replace the memory clock torch columns with glass stairs. Guard the 32-tick write hold on all ten words. Check that crossed input and output columns remain independent at every address of a 64-word test table.
+- [x] Compare physical execution with the instruction model and HDL from reset to HALT. Load the saved schematic with the standard loader and check 32 clocks in each of Placement and InWorld modes.
+- [ ] Look for common control terms across instructions and shorten the return bus further. Measure a wider ROM and a larger physical RAM before extending the layout to a paged display.
+
+| Same 54-word program | Single plane | Five planes |
+| --- | ---: | ---: |
+| Dimensions (X × Y × Z) | 439 × 75 × 370 | 359 × 75 × 187 |
+| Ground area in blocks | 162,430 | 67,133 |
+| Bounding volume in cells | 12,182,250 | 5,034,975 |
+| Placed blocks | 139,437 | 118,211 |
+| Control store blocks | 74,100 | 59,340 |
+| Verified game ticks per cycle | 306 | 244 |
+| Game ticks to HALT | 1,827,432 | 1,457,168 |
+
+The [example](crates/nucleation-hdl/examples/mandelbrot/README.md#two-stage-processor-and-register-bank) uses the same assembly and executes 5,892 instructions including HALT in 5,972 cycles. All 5,973 samples agree on architectural state. All 82 control signals agree after accounting for the new bit positions and enable polarity. In 71 samples the idle writeback value changed because the new circuit disables both drivers during a flush. No write occurs in those samples. The shorter feedback path and earlier clock distribution allow a 20.3% reduction in game ticks. Footprint and volume both fell 58.7%. Row ordering alone saved 2,960 blocks on the folded array.
+
+At 224 game ticks the zero flag input still had the wrong value at edge 142. Trials at 228 and 232 passed the first 245 cycles. The 244-tick default covers the stock program. Custom programs start at 328 and need independent verification. The glass stairs deliver the memory clock 14 ticks earlier than the intermediate torch version. The first write select can then change 32 ticks after the clock reaches the memory. That meets the documented hold time with no extra margin on the earliest select. Java timing remains unverified.
+
+### Rust simulation measurements
+
+For a short comparison, the release harness ran the first 300 cycles of each processor four times. The order was single, folded, folded, single, then the same sequence again. The median times were 12.132 s at 306 game ticks per cycle and 9.104 s at 244, including checks and trace collection. Each timer started after loading and settling. Host load varied during the trials.
+
+The release `procedural::tests::physical_frame` run with other benchmark jobs stopped took 126.882 s for 1,457,168 game ticks (11,484 TPS), including per-edge checks. The same build took 216.071 s (6,744 TPS) through the example while replay and compilation jobs ran concurrently. Both produced the same eight display bytes. Use game ticks for hardware comparisons.
+
 ## Procedural logic and buses
 
 - [x] Add reusable [masked control arrays](crates/nucleation-hdl/src/hardware/control_rom.rs), [byte lookup tables](crates/nucleation-hdl/src/hardware/lookup.rs), [parallel memory](crates/nucleation-hdl/src/hardware/parallel.rs) and [register strips](crates/nucleation-hdl/src/hardware/strip.rs).
 - [x] Generate the complete local 8 × 8 pipeline without general routing. Keep two blocks between bit centers through reads, arithmetic, RAM, the square unit and writeback. Derive the control array from assembly and check a second program with a call, conditional branches and RAM.
 - [x] Compare the 5,973 samples from reset through HALT, clock the stopped machine once more and replay the first 32 cycles after importing the saved schematic in both Placement and InWorld modes.
-- [ ] Reduce the control array footprint. Factor shared conditions, shorten the flag return path and measure the cost of folding the array over the word buses. Include floor area, bounding volume, block count and clock period in comparisons.
+- [x] Measure the folded array and shorter flag return path against the single-plane baseline above.
 - [ ] Generalize selection and placement of the tiles from HDL, then measure a wider control store and the connections to the cache, multiplier and paged display. Verify the clock and physical memory behavior in Java.
 
-### What changed in the 8 × 8 processor
+### Original single-plane 8 × 8 processor
 
 The [example](crates/nucleation-hdl/examples/mandelbrot/README.md#two-stage-processor-and-register-bank) defines the relative positions and bus bends. The assembler produces 54 instructions, which compile into 79 masked rows with 28 inputs and 82 output columns. The controller takes zero, carry and return information from the physical datapath. The HDL and instruction model observe the run. The only external input is the clock. There are two scratch bytes and eight display bytes. The larger programs still use the existing HDL and separate display tests.
 
@@ -18,12 +46,12 @@ The [example](crates/nucleation-hdl/examples/mandelbrot/README.md#two-stage-proc
 | --- | --- | ---: | ---: | ---: |
 | General routing | 151 × 198 × 340 | 298,223 | 306 | 1,827,432 |
 | Dense registers with routed logic | 272 × 188 × 304 | 238,584 | 416 | 2,484,352 |
-| Procedural logic, default clock | 439 × 75 × 370 | 139,437 | 328 | 1,958,816 |
+| Single plane, original default clock | 439 × 75 × 370 | 139,437 | 328 | 1,958,816 |
 | Same procedural build, faster clock | 439 × 75 × 370 | 139,437 | 306 | 1,827,432 |
 
-Compared with the dense register build, the new layout uses 41.6% fewer blocks and 21.6% less bounding volume. At 306 ticks it saves 26.4% of the game ticks. The ground footprint grows from 82,688 to 162,430 square blocks. Bounding volume is still 19.8% above the flat build.
+Compared with the dense register build, the single plane uses 41.6% fewer blocks and 21.6% less bounding volume. At 306 ticks it saves 26.4% of the game ticks. The ground footprint grows from 82,688 to 162,430 square blocks. Bounding volume is still 19.8% above the flat build.
 
-All recorded state fields matched between the 328 and 306 tick runs. At 296 ticks the zero flag input was wrong at edge 142. Keep 328 as the default for margin and remeasure after changing the ROM. The release Rust example took 224.115 s at 328 ticks per cycle (8,740 TPS) and 153.996 s at 306 (11,867 TPS) with per-edge checks. These timings include validation and depend on host load.
+All recorded state fields matched between the 328 and 306 tick runs. At 296 ticks the zero flag input was wrong at edge 142. The original default was 328 for margin. The release Rust example took 224.115 s at 328 ticks per cycle (8,740 TPS) and 153.996 s at 306 (11,867 TPS) with per-edge checks. These timings include validation and depend on host load.
 
 ## Pipelined processor with a physical register file
 
