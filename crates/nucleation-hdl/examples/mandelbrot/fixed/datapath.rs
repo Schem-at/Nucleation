@@ -20,9 +20,12 @@ const FORK: i32 = 49;
 pub(super) const STORE_Z: i32 = 11;
 pub(super) const STORE_X: i32 = FORK + 3;
 const LINK_TURN: i32 = 85;
-const LINK_IN: i32 = -10;
+pub(super) const LINK_IN: i32 = -10;
 const LINK_OUT: i32 = -6;
-const RETURN_Z: i32 = 17;
+pub(super) const RETURN_Z: i32 = 17;
+pub(super) const WRITE_END: i32 = -17;
+const LAST_STORE: i32 = STORE_X + 4 * 7;
+const LAST_LINK: i32 = super::memory::ADDRESS + 2 + 4 * 7;
 
 pub(super) fn link_lane(x: i32) -> i32 {
     if x < LINK_TURN {
@@ -33,8 +36,8 @@ pub(super) fn link_lane(x: i32) -> i32 {
 }
 
 impl Board {
-    // Leave every even X available as a dust tap. Separate the refresh
-    // repeaters by 16 blocks and isolate the sink with one final diode.
+    // Even columns are dust taps. An odd endpoint isolates a downstream
+    // leg. Stop a branch on the last tap when there is no further load.
     fn rail(&mut self, name: &str, z: i32, start: i32, end: i32, first: i32) -> WiringResult {
         let step = (end - start).signum();
         let facing = if step > 0 { "west" } else { "east" };
@@ -42,7 +45,7 @@ impl Board {
             let x = start + step * i;
             for bit in 0..8 {
                 let p = (x, 2 * bit, z);
-                if x == end || (x - first).rem_euclid(16) == 0 {
+                if (x == end && x % 2 != 0) || (x - first).rem_euclid(16) == 0 {
                     self.rep(p, facing)?;
                 } else {
                     self.on(p, DUST)?;
@@ -79,7 +82,7 @@ impl Board {
             true,
             true,
         )?;
-        self.rail("store-tap", STORE_Z, STORE_X, 81, 65)?;
+        self.rail("store-tap", STORE_Z, STORE_X, LAST_STORE, 65)?;
         self.bus(
             "link-tap",
             &[(FORK, b), (FORK, LINK_IN), (53, LINK_IN)],
@@ -98,7 +101,7 @@ impl Board {
             false,
             true,
         )?;
-        self.rail("link-tap", LINK_OUT, 90, 103, 103)?;
+        self.rail("link-tap", LINK_OUT, 90, LAST_LINK, 89)?;
 
         // The gate and literal taps enter from opposite sides. None of
         // these drivers can energize another source through the rail.
@@ -124,33 +127,25 @@ impl Board {
                 true,
             )?;
         }
-        self.rail("write", RETURN_Z, LITERALS[7], -17, LITERALS[7] - 5)?;
+        self.rail("write", RETURN_Z, LITERALS[7], WRITE_END, LITERALS[7] - 5)?;
         self.bus("data", &[(-19, 0), (-5, 0)], false, true)
     }
 
     pub fn fixed_taps(&mut self) -> WiringResult {
-        // All write sources have merged at X=-18. One glass column
-        // computes nonzero on the way to the decoder.
+        // Only ALU operations update the flags. Sample the westbound
+        // result before the RAM and MMIO junction so a late load cannot
+        // propagate through the nonzero detector to the decoder.
+        let z = RETURN_Z;
         for bit in 0..8 {
-            self.rep((-17, 2 * bit, 4), "west")?;
+            self.rep((-10, 2 * bit, z + 1), "north")?;
         }
-        self.riser((-16, 0, 4), 0, -1, 14)?;
-        self.path(
-            "nonzero",
-            &[
-                (-16, 14, 4),
-                (-16, 14, 6),
-                (-16, 18, 10),
-                (-12, 18, 10),
-                (-12, 18, 8),
-                (-9, 18, 8),
-            ],
-            true,
-            false,
-        )?;
-        self.on((-8, 18, 8), DUST)?;
-        self.flag_line("nonzero", (-8, 18, 8), -8, -8, Some(RETURN_Z - 1))?;
+        self.riser((-10, 0, z + 2), 1, 0, 14)?;
+        self.rep((-10, 14, z + 3), "north")?;
+        for x in -10..=-8 {
+            self.on((x, 14, z + 4), DUST)?;
+        }
+        self.flag_line("nonzero", (-8, 14, z + 4), -8, -8, Some(z))?;
         // Clear the B feedback tower before turning toward the decoder.
-        self.carry_line(5, Some(RETURN_Z - 1))
+        self.carry_line(5, Some(z - 1))
     }
 }

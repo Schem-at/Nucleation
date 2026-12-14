@@ -1,25 +1,24 @@
-//! Bring the sign of operand A and of the writeback word to the decoder.
+//! Bring the sign of operand A and of the result before memory joins writeback to the decoder.
 //! The B sign already reaches it through bit 7 of the return address.
 use super::{
-    datapath::{STORE_X, STORE_Z},
+    datapath::{RETURN_Z, STORE_X, STORE_Z},
     wire::*,
 };
 use nucleation_hdl::pla::DUST;
 
 impl Board {
     pub fn signs(&mut self) -> WiringResult {
-        // Take the result sign adjacent to the common register data input.
-        // Clear the westbound return rail, then drop between the register
-        // file and the NZ tower. Cross both flag wires from above.
+        // Tap the same pre-load rail as the nonzero detector. Start the
+        // descent immediately after the isolator on the most significant bit.
         let x = -12;
-        self.rep((x, 14, 1), "north")?;
-        self.riser((x, 14, 2), 1, 0, 2)?;
-        let mut y = 16;
-        for z in 3..=78 {
+        self.rep((x, 14, RETURN_Z + 1), "north")?;
+        self.on((x, 14, RETURN_Z + 2), DUST)?;
+        let mut y = 14;
+        for z in RETURN_Z + 3..=78 {
             if z % 16 == 15 {
                 self.rep((x, y, z), "north")?;
             } else {
-                let drop = z > 18 && z % 16 < 13 && y > -29;
+                let drop = z % 16 < 13 && y > -29;
                 self.put((x, y - 1, z), if drop { FLOOR } else { GLASS })?;
                 self.put((x, y, z), DUST)?;
                 if drop {

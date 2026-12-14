@@ -94,6 +94,13 @@ pub fn verify(chip: &Tile, code: &[Ins], period: u64, limit: usize) -> Result<Re
         std::array::from_fn(|bit| memory::store_input(bank as i32, bit as i32))
     });
     let address: [Point; 8] = std::array::from_fn(|i| memory::address_output(i as i32));
+    let result: [Point; 8] = std::array::from_fn(|bit| {
+        (
+            super::datapath::WRITE_END,
+            2 * bit as i32,
+            super::datapath::RETURN_Z,
+        )
+    });
     let mut m = if chip.outputs.contains_key("square.q") {
         Machine::with_square(super::peripheral::ADDRESS)
     } else {
@@ -147,6 +154,24 @@ pub fn verify(chip: &Tile, code: &[Ins], period: u64, limit: usize) -> Result<Re
         let pc = val(&q[..8]) as u8;
         let active = get(q[VALID]);
         let data = val(&chip.inputs["file.data"]);
+        // The two result flags now sample the ALU/literal rail. Check
+        // both sources and the physical rail even when flags are retained.
+        let literal = LITERALS
+            .iter()
+            .rev()
+            .fold(0u64, |v, &x| 2 * v + u64::from(get(q[idx(x)])));
+        let enabled = get(q[idx(super::datapath::ALU.mask)]);
+        let flags = if enabled {
+            assert_eq!(literal, 0, "literal and ALU both driving at {edge}");
+            val(&chip.outputs["alu.y"][..8])
+        } else {
+            literal
+        };
+        assert_eq!(val(&result), flags, "result before load at {edge}");
+        if get(q[UPDATE]) {
+            assert!(enabled, "flag update without ALU result at {edge}");
+            assert_eq!(data, flags, "flag source at {edge}");
+        }
         let a = val(&chip.outputs["file.q0"]);
         let b = val(&chip.outputs["file.q1"]);
         // A side tap next to a repeater can silently lose one bit.
@@ -198,9 +223,9 @@ pub fn verify(chip: &Tile, code: &[Ins], period: u64, limit: usize) -> Result<Re
         );
         let mut inputs = (0..8).map(|i| increment >> i & 1 != 0).collect::<Vec<_>>();
         inputs.extend(q[FLUSH..NZ].iter().map(|&p| get(p)));
-        inputs.extend([data != 0, get(chip.outputs["alu.y"][8])]);
+        inputs.extend([flags != 0, get(chip.outputs["alu.y"][8])]);
         inputs.extend((0..8).map(|k| b >> k & 1 != 0));
-        inputs.extend([a >= 128, data >= 128]);
+        inputs.extend([a >= 128, flags >= 128]);
         inputs.extend((0..17).map(|k| word >> k & 1 != 0));
         assert_eq!(inputs.len(), INPUTS);
         for (i, &p) in chip.inputs["decode.addr"].iter().enumerate() {

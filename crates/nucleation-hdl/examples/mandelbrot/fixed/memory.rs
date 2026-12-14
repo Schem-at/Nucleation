@@ -4,7 +4,7 @@
 //! Addresses F0..F7 are regular readable bytes with lamps in their outputs.
 use super::{
     core::*,
-    datapath::{STORE_X, STORE_Z},
+    datapath::{LINK_IN, STORE_X, STORE_Z},
     wire::*,
 };
 use nucleation_hdl::{
@@ -30,7 +30,6 @@ const READ_RAIL: i32 = 0;
 const BODY: i32 = -68;
 const DAT: i32 = BODY + 10;
 const CONTROL_Y: i32 = -25;
-const OUT: i32 = -78;
 // Swap page numbers 0 and 6 so the peripheral address
 // lands at the open end of the west bank. This permutation is its
 // own inverse, so the probe mapping uses the same function.
@@ -279,46 +278,75 @@ impl Board {
     // indirect access. B is isolated unless INDIRECT is asserted. Each
     // pair of sources meets behind two diodes before the page fanout.
     fn address_mux(&mut self) -> WiringResult {
-        self.climb("indirect", INDIRECT, (BASE, FRONT), (-15, -9), true)?;
-        self.valve(INDIRECT, -10, "south")?;
-        let b = INDIRECT + 2;
-        self.bus("b", &[(b, -6), (b, -9)], true, true)?;
+        // Select B before it passes the address columns. Route only the
+        // scalar enable back under the ALU controls to the new branch.
+        let select = 56;
+        let b = select + 2;
+        let shelf = -23;
+        self.climb("indirect", INDIRECT, (BASE, FRONT), (shelf, 29), true)?;
+        self.path(
+            "indirect",
+            &[
+                (INDIRECT, shelf, 29),
+                (INDIRECT, shelf, 28),
+                (select, shelf, 28),
+                (select, shelf, 25),
+            ],
+            false,
+            true,
+        )?;
+        self.path(
+            "indirect",
+            &[(select, shelf, 25), (select, shelf, 5)],
+            false,
+            true,
+        )?;
+        self.climb("indirect", select, (shelf, 5), (-15, -13), true)?;
+        self.valve(select, -14, "south")?;
+        self.bus("b", &[(b, LINK_IN), (b, -13)], true, true)?;
         for i in 0..8 {
             let h = 2 * i;
             let x = ADDRESS + 4 * i;
             self.path(
                 "b",
-                &[(b, h, -10), (b, h, -12), (x, h, -12), (x, h, -13)],
+                &[(b, h, -14), (b, h, -16), (x, h, -16), (x, h, -17)],
                 true,
                 true,
             )?;
-            self.riser((x, h, -14), 1, 0, 14 - h)?;
-            self.rep((x, 14, -15), "south")?;
-            self.riser((x, 14, -16), 1, 0, 4)?;
-            self.path("b", &[(x, 18, -16), (x, 18, -20)], true, false)?;
-            // Fold the 49-block drop twice within the four-block pitch.
-            // Cross over the writeback bus on the outgoing leg, then
-            // descend under it before returning to the address column.
-            self.path(
+
+            // Fold the descent in the four columns reserved for each bit.
+            // Start at the bit's own height. The lower bits level off at
+            // Y=-4 to clear the bank control wires at the first turn.
+            let top = (h - 14).max(-4);
+            let mid = top - 14;
+            let low = mid - 4;
+            self.path_with_span(
                 "indirect",
                 &[
-                    (x, 18, -20),
-                    (x, 18, -22),
-                    (x, 7, -33),
-                    (x + 2, 7, -33),
-                    (x + 2, -4, -22),
-                    (x + 2, -4, -19),
-                    (x + 2, -14, -9),
-                    // Turn before the logic control riser.
-                    (x + 2, -14, -7),
-                    (x, -14, -7),
-                    (x, -24, -17),
-                    (x, -24, -19),
+                    (x, h, -17),
+                    (x, h, -18),
+                    (x, top, -32),
+                    (x + 2, top, -32),
+                    (x + 2, mid, -18),
+                    (x + 2, mid, -16),
+                    (x + 2, low, -12),
+                    (x + 1, low, -12),
+                ],
+                false,
+                true,
+                15,
+            )?;
+            self.path_with_span(
+                "indirect",
+                &[
+                    (x + 1, low, -12),
+                    (x, low, -12),
                     (x, -31, -26),
                     (x, -31, -27),
                 ],
+                false,
                 true,
-                true,
+                15,
             )?;
             self.climb("direct", x, (BASE, FRONT), (BASE + 1, -27), true)?;
             self.riser((x, BASE + 1, -28), 1, 0, 2)?;
@@ -379,46 +407,105 @@ impl Board {
         Ok(())
     }
 
-    // The selected bank enters the westbound line through diodes. Gate
-    // it once for LD/LDR, then merge the peripheral output ahead of the NZ tap.
+    // The two ends of the RAM bus drive inward. Each pair of bits (i, i+4)
+    // shares an X coordinate, crossing the store bus at Y=16 and Y=20.
+    // Spreading the four ramps keeps adjacent dust isolated without raising
+    // the roof. All eight bits return to their original heights at the gate.
     fn readback(&mut self) -> WiringResult {
-        let z = BODY - LAST_WORD - 10;
-        for bank in 0..8 {
-            let x = START + STEP * bank + READ_RAIL;
-            self.bus("q", &[(x, BODY - LAST_WORD - 5), (x, z + 1)], true, true)?;
-        }
-        for i in 0..8 {
-            let y = 2 * i;
-            let last = START + 7 * STEP + READ_RAIL;
-            for x in (OUT..=last).rev() {
-                if (last - x) % 16 == 1 {
-                    self.rep((x, y, z), "east")?;
+        let rail = BODY - LAST_WORD - 7;
+        let merge = -18;
+        let gate = -16;
+        let last = START + 7 * STEP + READ_RAIL;
+        for bit in 0..8 {
+            let y = 2 * bit;
+            let lane = merge + 2 * (bit % 4);
+
+            // One diode per bank isolates its output. The two restoration
+            // sequences meet at the turn. With even tap and lane coordinates
+            // the repeaters always land on an unused odd column.
+            for bank in 0..8 {
+                self.rep((START + STEP * bank + READ_RAIL, y, rail + 1), "south")?;
+            }
+            for x in START..=last {
+                let distance = x - lane;
+                if distance.abs() % 16 == 1 {
+                    self.rep((x, y, rail), if distance > 0 { "east" } else { "west" })?;
                 } else {
-                    self.on((x, y, z), DUST)?;
+                    self.on((x, y, rail), DUST)?;
                 }
             }
-            for a in z + 1..=-61 {
-                if (a - z - 5).rem_euclid(16) == 0 || a == -61 {
-                    self.rep((OUT, y, a), "north")?;
+
+            // Rise in two equal flights, coast over the store bus at DAT,
+            // and descend in the next two spans. The flat lead at either
+            // end of each flight leaves room to restore every 16 blocks.
+            let high = 16 + 4 * (bit / 4);
+            let rise = (high - y) / 2;
+            let level = |z: i32| {
+                let step = |start: i32| (z - start).clamp(0, rise);
+                let up = rail + 2;
+                let down = DAT + 3;
+                y + step(up) + step(up + 16) - step(down) - step(down + 16)
+            };
+            let turn = gate - 6;
+            for z in rail + 1..=turn {
+                let h = level(z);
+                if (z - rail) % 16 == 1 {
+                    self.rep((lane, h, z), "north")?;
                 } else {
-                    self.on((OUT, y, a), DUST)?;
+                    self.put(
+                        (lane, h - 1, z),
+                        if h > level(z + 1) { FLOOR } else { GLASS },
+                    )?;
+                    self.put((lane, h, z), DUST)?;
                 }
             }
+            self.path(
+                "read",
+                &[(lane, y, turn), (merge, y, turn), (merge, y, gate - 1)],
+                false,
+                true,
+            )?;
         }
+
+        let select = merge - 2;
         self.path(
             "load",
-            &[(LOAD, BASE, FRONT), (LOAD, BASE, -92), (OUT - 2, BASE, -92)],
+            &[(LOAD, BASE, FRONT), (LOAD, BASE, 29), (select, BASE, 29)],
             true,
             false,
         )?;
-        self.climb("load", OUT - 2, (BASE, -92), (-15, -61), true)?;
-        self.valve(OUT - 2, -60, "north")?;
-        self.bus(
+        self.climb("load", select, (BASE, 29), (-15, gate + 1), true)?;
+        self.valve(select, gate, "north")?;
+
+        // RAM enters from the west. The square output and the westbound
+        // ALU/literal rail enter from the south. Diodes prevent backflow.
+        self.direct_bus(
             "load",
-            &[(OUT, -60), (OUT, 24), (-18, 24), (-18, 1)],
-            true,
-            true,
+            &[
+                (merge, gate),
+                (merge, -12),
+                (select, -12),
+                (select, 4),
+                (merge - 1, 4),
+            ],
         )?;
+        // Start the last two full spans before the turn. This puts the
+        // first south-facing diode at Z=21, upstream of the ALU junction
+        // at Z=17, so arithmetic avoids a second restoration delay.
+        let drive = merge - 14;
+        self.bus(
+            "mmio-return",
+            &[(super::peripheral::CENTER, 24), (drive, 24)],
+            true,
+            false,
+        )?;
+        self.direct_bus("mmio-return", &[(drive, 24), (merge, 24), (merge, 5)])?;
+        for bit in 0..8 {
+            for z in 2..=4 {
+                self.on((merge, 2 * bit, z), DUST)?;
+            }
+            self.rep((merge, 2 * bit, 1), "south")?;
+        }
         Ok(())
     }
     pub fn memory(&mut self, socket: bool) -> WiringResult {

@@ -106,7 +106,7 @@ impl Board {
         self.path_with_span(name, points, first, last, 12)
     }
 
-    fn path_with_span(
+    pub fn path_with_span(
         &mut self,
         name: &str,
         points: &[Point],

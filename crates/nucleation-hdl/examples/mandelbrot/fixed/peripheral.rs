@@ -9,6 +9,8 @@ use super::{
 use nucleation_hdl::{pla::DUST, Lookup};
 
 pub const ADDRESS: u8 = 0xc1;
+// Leave a clear lane at the east side of the lookup for the RAM gate.
+pub(super) const CENTER: i32 = -52;
 
 impl Board {
     pub fn peripheral(&mut self) -> WiringResult {
@@ -21,7 +23,7 @@ impl Board {
         // Face south, between the fetch ROM and the register file. The
         // memory tile uses the inverse turn. Two mirrors undo its sign.
         let lookup = mirror(lookup, -1, -1);
-        let map = |(x, y, z): (i32, i32, i32)| (-48 + z, y, -51 - x);
+        let map = |(x, y, z): (i32, i32, i32)| (CENTER + z, y, -51 - x);
         for (p, state) in lookup.build.cells {
             self.put(map(p), &turn(&state))?;
         }
@@ -50,6 +52,6 @@ impl Board {
             true,
         )?;
         let (a, _, b) = self.0.outputs["square.q"][0];
-        self.bus("mmio-q", &[(a, b), (a, 23)], true, true)
+        self.bus("mmio-q", &[(a, b), (a, 24)], true, false)
     }
 }
