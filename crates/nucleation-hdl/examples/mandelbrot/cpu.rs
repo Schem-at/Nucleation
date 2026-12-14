@@ -8,7 +8,10 @@ use super::{
     },
     logic::{Byte, Logic},
 };
-use nucleation_hdl::components::{Bit, Component};
+use nucleation_hdl::{
+    components::{Bit, Component},
+    LaneLayout,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const SCREEN: u8 = 0xf0;
@@ -122,17 +125,17 @@ fn jumps(op: Op) -> bool {
 }
 
 pub fn build(rom: &[Ins], config: impl Into<Config>) -> Component {
-    processor(rom, config.into(), false)
+    processor(rom, config.into(), false).0
 }
 
 // Use the same instruction path, substituting a physical 2R1W tile for
 // the synthesized storage and its read multiplexers.
 #[cfg(feature = "mc-tick")]
-pub fn with_register_ports(rom: &[Ins], config: Config) -> Component {
+pub fn with_register_ports(rom: &[Ins], config: Config) -> (Component, Option<LaneLayout>) {
     processor(rom, config, true)
 }
 
-fn processor(rom: &[Ins], mut config: Config, external: bool) -> Component {
+fn processor(rom: &[Ins], mut config: Config, external: bool) -> (Component, Option<LaneLayout>) {
     assert!(!rom.is_empty() && rom.len() <= 256);
     assert!(matches!(config.size, 8 | 32 | 64));
     let bus = config.bus.for_rom(rom);
@@ -190,7 +193,8 @@ fn processor(rom: &[Ins], mut config: Config, external: bool) -> Component {
     };
     let (load, stall, pixels) = memory(&mut l, &mut d, a, b, config);
     let sub = d.when(&mut l, |x| matches!(x.op, Sub | Cmp));
-    let (sum, carry, overflow) = l.add(a, b, sub);
+    let adder = l.add(a, b, sub);
+    let (sum, carry, overflow) = (adder.sum, adder.carries[7], adder.overflow);
     let arith = d.when(&mut l, |x| matches!(x.op, Add | Sub | Cmp));
     let mut sources = vec![(arith, sum)];
     let mut carry_bits = vec![l.and(arith, carry)];
@@ -286,7 +290,59 @@ fn processor(rom: &[Ins], mut config: Config, external: bool) -> Component {
     };
     l.c.output("pixel", &pixels).unwrap();
     l.c.output("halt", &[halt]).unwrap();
-    l.c
+    let lanes = if external {
+        // Retain actual signal identities across lowering. A program
+        // without arithmetic can instead group RAM, device and hit paths.
+        if arith != l.lo {
+            lanes(&l.c, wb, Some([adder.second, adder.carries, sum]))
+        } else {
+            lanes(&l.c, load, None)
+        }
+    } else {
+        None
+    };
+    (l.c, lanes)
+}
+
+// The writeback tree combines three masked source words, then merges
+// immediate and link values. The cache read mux selects the local word
+// or a response which in turn selects between RAM and devices.
+fn lanes(c: &Component, result: Byte, arithmetic: Option<[Byte; 3]>) -> Option<LaneLayout> {
+    let name = |b| c.net_name(b).ok().map(str::to_owned);
+    let word = |bits: Byte| bits.into_iter().map(name).collect::<Option<Vec<_>>>();
+    let mut buses = vec![Vec::new(); 3];
+    let mut first = Vec::new();
+    for bit in result {
+        let node = c.gate_inputs(bit)?;
+        let (merge, sources) = if arithmetic.is_some() {
+            let &[merge, _] = node else { return None };
+            let &[alu, mov, load] = c.gate_inputs(merge)? else {
+                return None;
+            };
+            (merge, [alu, mov, load])
+        } else {
+            let &[_, merge, hit] = node else { return None };
+            let &[_, ram, device] = c.gate_inputs(merge)? else {
+                return None;
+            };
+            (merge, [ram, device, hit])
+        };
+        first.push(name(merge)?);
+        for (bus, source) in buses.iter_mut().zip(sources) {
+            bus.push(name(source)?);
+        }
+    }
+    let mut sources = buses.clone();
+    if let Some(words) = arithmetic {
+        for bits in words {
+            sources.push(word(bits)?);
+        }
+    }
+    Some(LaneLayout {
+        anchors: (0..8).map(|i| format!("q0[{i}]")).collect(),
+        regions: [vec![first, word(result)?], sources],
+        buses,
+    })
 }
 
 // Predict direct transfers and backward branches while fetching. Returns

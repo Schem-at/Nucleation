@@ -82,9 +82,10 @@ fn check_frame(r: &check::Report, size: usize, words: &[u8]) {
 const DEMO: &str = include_str!("multiply.asm");
 const PRODUCTS: [u8; 8] = [0x40, 0x00, 0xc0, 0x80, 0x3f, 0x01, 0xff, 0xeb];
 const HELP: &str = "mandelbrot [--size 8|32|64] [--mmio|--software|--swap-only] [--asm FILE]
-           [--pipeline] [--flat] [--period GT] [--cache] [--wait N] [--blif FILE] [--frame FILE] [--emit-asm FILE] [--physical|--physical-display]
+           [--pipeline] [--flat|--lanes] [--period GT] [--cache] [--wait N] [--blif FILE] [--frame FILE] [--emit-asm FILE] [--physical|--physical-display]
 --pipeline overlaps ROM fetch and decode with instruction execution.
 --pipeline --physical connects the two-read register file and three word buses.
+--lanes also groups internal operations and routes their word buses together.
 --period GT tests a given clock period on this build. --flat uses synthesized registers.
 --large aliases --size 32. The 64×64 demo uses MMIO multiplication by default.
 --mmio selects the signed multiplier and runs a four-product demo at 8×8.
@@ -96,6 +97,7 @@ benchmarks replay display writes on the corresponding physical lamp panel.
 fn main() -> Result<(), String> {
     let mut source = None;
     let mut args = std::env::args().skip(1);
+    let mut lanes = false;
     let mut flat = false;
     let mut period = None;
     let mut pipeline = false;
@@ -127,6 +129,7 @@ fn main() -> Result<(), String> {
                 }
             }
             "--pipeline" => pipeline = true,
+            "--lanes" => lanes = true,
             "--flat" => flat = true,
             "--period" => {
                 period = Some(
@@ -161,11 +164,11 @@ fn main() -> Result<(), String> {
             _ => return Err(format!("unknown option {arg}")),
         }
     }
-    if (flat || period.is_some()) && !(physical && pipeline) {
-        return Err("--flat and --period require --physical --pipeline".into());
+    if (flat || lanes || period.is_some()) && !(physical && pipeline) {
+        return Err("--lanes, --flat and --period require --physical --pipeline".into());
     }
-    if flat && period.is_some() {
-        return Err("use --period with the banked CPU".into());
+    if flat && (period.is_some() || lanes) {
+        return Err("use --lanes and --period with the banked CPU".into());
     }
     if physical_display && (size == 8 || !cfg!(feature = "mc-tick")) {
         return Err(
@@ -221,7 +224,7 @@ fn main() -> Result<(), String> {
         #[cfg(feature = "mc-tick")]
         {
             if pipeline && !flat {
-                banked::run(&c, &rom, config, period)?
+                banked::run(&c, &rom, config, period, lanes)?
             } else {
                 physical::run(&c, &rom, config)?
             }

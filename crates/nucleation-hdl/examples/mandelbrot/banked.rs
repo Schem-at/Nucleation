@@ -14,13 +14,20 @@ pub fn run(
     rom: &[Ins],
     cfg: Config,
     period: Option<u64>,
+    use_lanes: bool,
 ) -> Result<Report, String> {
-    let logic = cpu::with_register_ports(rom, cfg);
-    let mut lamps = PortLayout::from([("halt".into(), (15, 7))]);
-    for i in 0..64 {
-        lamps.insert(format!("pixel[{i}]"), (7 + i % 8, 7 - i / 8));
+    let (logic, layout) = cpu::with_register_ports(rom, cfg);
+    let chip = route(
+        &logic,
+        if use_lanes {
+            Some(layout.ok_or("the program has no complete three-word group")?)
+        } else {
+            None
+        },
+    )?;
+    if use_lanes {
+        println!("Routed three internal 8-bit words across the logic channel");
     }
-    let chip = Banked::compile(&logic, &lamps).map_err(|e| e.to_string())?;
     // The panel estimate ends at its output contacts. The complete
     // path also has to cross the address lines, file and the word buses.
     let period = period.unwrap_or(u64::from(chip.logic_period_gt) + 156);
@@ -135,7 +142,71 @@ fn physical_product_demo() {
         pipeline: true,
     };
     let rom = super::assemble(super::DEMO).unwrap();
-    let r = run(&cpu::build(&rom, cfg), &rom, cfg, Some(360)).unwrap();
+    let r = run(&cpu::build(&rom, cfg), &rom, cfg, Some(360), false).unwrap();
+    assert_eq!(
+        (r.pixels, r.bubbles, r.stalls, r.edges),
+        (super::PRODUCTS, 1, 3, 34)
+    );
+}
+
+fn route(logic: &Component, layout: Option<nucleation_hdl::LaneLayout>) -> Result<Banked, String> {
+    let mut lamps = PortLayout::from([("halt".into(), (15, 7))]);
+    for i in 0..64 {
+        lamps.insert(format!("pixel[{i}]"), (7 + i % 8, 7 - i / 8));
+    }
+    let Some(mut lanes) = layout else {
+        return Banked::compile(logic, &lamps).map_err(|e| e.to_string());
+    };
+    // Test both sides of the channel without relaxing any bus constraints.
+    // Break ties in the estimated period by the number of placed blocks.
+    let first = Banked::compile_lanes(logic, &lamps, &lanes);
+    lanes.regions.swap(0, 1);
+    let second = Banked::compile_lanes(logic, &lamps, &lanes);
+    let score = |c: &Banked| (c.logic_period_gt, c.build.cells.len());
+    match (first, second) {
+        (Ok(a), Ok(b)) if score(&b) < score(&a) => Ok(b),
+        (Ok(a), _) | (_, Ok(a)) => Ok(a),
+        (Err(a), Err(b)) => Err(format!("both channel orientations failed: {a}, {b}")),
+    }
+}
+
+#[test]
+#[ignore = "route both orientations of the full Mandelbrot processor"]
+fn arithmetic_buses_follow_operand_rows() {
+    let rom = super::assemble(super::SOURCE).unwrap();
+    let cfg = Config {
+        pipeline: true,
+        ..cpu::Bus::Compact.into()
+    };
+    let (logic, layout) = cpu::with_register_ports(&rom, cfg);
+    let layout = layout.unwrap();
+    let expected = layout.buses.clone();
+    let chip = route(&logic, Some(layout)).unwrap();
+    let runs = &chip.logic_report.runs;
+    assert_eq!(runs.len(), 24);
+    for (bus, word) in expected.iter().enumerate() {
+        for (bit, signal) in word.iter().enumerate() {
+            let run = runs.iter().find(|r| (r.bus, r.bit) == (bus, bit)).unwrap();
+            assert_eq!(&run.signal, signal);
+            assert_eq!(run.start.1, 6 * bit as i32);
+            assert_eq!(run.finish.1, run.start.1);
+            assert_eq!(run.start.0, run.finish.0);
+            assert_ne!(run.start.2, run.finish.2);
+        }
+    }
+}
+
+#[test]
+#[ignore = "route both orientations and run the multiplier with grouped load paths"]
+fn physical_product_with_lanes() {
+    let cfg = Config {
+        bus: cpu::Bus::Cached { wait: 3 },
+        multiplier: true,
+        size: 8,
+        pipeline: true,
+    };
+    let rom = super::assemble(super::DEMO).unwrap();
+    let r = run(&cpu::build(&rom, cfg), &rom, cfg, Some(440), true).unwrap();
     assert_eq!(
         (r.pixels, r.bubbles, r.stalls, r.edges),
         (super::PRODUCTS, 1, 3, 34)

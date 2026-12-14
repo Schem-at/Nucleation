@@ -4,6 +4,13 @@ use nucleation_hdl::components::{Bit, Component};
 use std::collections::BTreeMap;
 
 pub type Byte = [Bit; 8];
+pub struct Adder {
+    pub sum: Byte,
+    pub second: Byte,
+    pub carries: Byte,
+    pub overflow: Bit,
+}
+
 pub struct Logic {
     pub c: Component,
     pub clk: Bit,
@@ -116,18 +123,27 @@ impl Logic {
             self.or(&terms)
         })
     }
-    pub fn add(&mut self, a: Byte, b: Byte, subtract: Bit) -> (Byte, Bit, Bit) {
+    pub fn add(&mut self, a: Byte, b: Byte, subtract: Bit) -> Adder {
+        let mut second = [self.lo; 8];
+        let mut carries = [self.lo; 8];
         let mut carry = subtract;
         let mut into_sign = carry;
         let sum = std::array::from_fn(|i| {
             let y = self.xor(b[i], subtract);
+            second[i] = y;
             let bits = [a[i], y, carry];
             into_sign = carry;
             carry = self.gate(bits, 0xe8);
+            carries[i] = carry;
             self.gate(bits, 0x96)
         });
         let v = self.xor(into_sign, carry);
-        (sum, carry, v)
+        Adder {
+            sum,
+            second,
+            carries,
+            overflow: v,
+        }
     }
     pub fn inc(&mut self, a: Byte) -> Byte {
         let mut carry = self.hi;
