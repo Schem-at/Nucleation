@@ -14,6 +14,8 @@ mod infer;
 mod lookup;
 mod memory;
 mod multiplier;
+mod parallel;
+mod strip;
 
 pub use alu::Alu;
 pub use banked::Banked;
@@ -23,6 +25,8 @@ pub use infer::InferredMemory;
 pub use lookup::Lookup;
 pub use memory::Memory;
 pub use multiplier::Multiplier;
+pub use parallel::Parallel;
+pub use strip::RegisterStrip;
 
 /// Block coordinate in the component's local frame.
 pub type Point = (i32, i32, i32);
