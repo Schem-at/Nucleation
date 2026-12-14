@@ -12,11 +12,88 @@ The [datapath example](crates/nucleation-hdl/examples/datapath/) is a separate C
 - [x] Verify arithmetic, register preservation and branches against an independent model at every physical clock boundary. Report the size and speed cost of structure against the same flat netlist.
 - [x] Inspect individual parts and the full loop in the real block viewer. Publish the measured results and remaining geometry work in the journal.
 
+### Procedural hardware
+
+- [x] Generate register, register file, RAM, ROM and ALU hardware from reusable Rust definitions. Give custom components access to the same physical interface.
+- [x] Infer the programmable example's full register file from the HDL and use the inferred dimensions to drive a physical loop at two blocks per bit.
+- [x] Give the full planner an enabled register cell with local feedback. Compare placement objectives under the same programs and control settings.
+- [x] Drive a writable lamp panel from continuous memory outputs. Keep pixel placement in the example.
+- [ ] Connect complete procedural regions to the surrounding instruction logic automatically. Respect the write pulse's setup and hold window, preserve D and Q probes, and repeat the full processor checks including Java.
+- [ ] Partition large memories into banks. Report random access delay, space and control cost for matched capacities.
+
+#### Reusing a circuit
+
+The [hardware module](crates/nucleation-hdl/src/hardware/mod.rs) is available through `nucleation_hdl` or `nucleation::hdl` with the HDL feature. Each builder returns a `Hardware` pairing a structural `Component` with a generator for physical blocks. Use `Component::instance` for structural composition, `blif()` for export and `tile()` for the procedural layout. Structural instances flatten into logic for general placement. A tile keeps its internal layout when placed with `Tile::place`. The latter translates contacts, net labels and comparator state, checking for collisions before any changes. Use `Hardware::new` for an original generator or `map_tile` to decorate an existing one.
+
+```rust
+use nucleation_hdl::{Alu, HdlError, Memory};
+
+fn build() -> Result<(), HdlError> {
+    let ram = Memory::ram()
+        .word_width(8)
+        .depth(256)
+        .read_ports(1)
+        .write_ports(1)
+        .build()?;
+    let circuit = ram.tile()?;
+    assert_eq!(circuit.inputs["write_addr"].len(), 8);
+
+    let _register = Memory::register().word_width(16).build()?;
+    let _rom = Memory::rom([4, 13, 17, 89, 216, 98, 163, 224]).build()?;
+    let alu = Alu::new().word_width(8).build()?;
+    let datapath = Memory::register_file().build_with(alu, &["a", "b"], "y")?;
+    let layout = datapath.tile()?;
+    assert_eq!(layout.outputs["op_y"].len(), 8);
+    Ok(())
+}
+```
+
+The [custom inverter test](crates/nucleation-hdl/tests/hardware.rs) defines an independent physical implementation and connects it to the write input of a register. Successive edges complement all three bits.
+
+The [memory builder](crates/nucleation-hdl/src/hardware/memory.rs) uses little-endian signals. Depth one omits address inputs. Unused binary addresses read as zero and ignore writes. The structural definition supports multiple writers with highest-index priority. The physical array accepts one writer, or none for ROM, up to 256 words of up to 64 bits, and one or two read addresses or parallel outputs. A physical request outside those limits returns an error. ROM contents are fixed at generation time. Writable arrays start at zero.
+
+[`Memory::infer`](crates/nucleation-hdl/src/hardware/infer.rs) checks truth tables for write decoding, feedback and binary reads. It returns the original signal bindings, word order and register bits. Tests rename the processor signals and permute LUT inputs. The matcher skips nonzero initial state, additional loads on internal storage and structures it cannot identify safely. It recognizes memories inside larger designs without replacing their other logic.
+
+#### Local layouts and timing
+
+| Procedural device | X × Y × Z | Volume | Non-air |
+| --- | --- | ---: | ---: |
+| 8-bit register | 7 × 31 × 9 | 1,953 | 316 |
+| 8-word byte ROM | 37 × 25 × 13 | 12,025 | 1,640 |
+| 256-word byte RAM | 1,029 × 31 × 41 | 1,307,859 | 175,690 |
+| 4 × 8, two reads | 21 × 31 × 26 | 16,926 | 2,842 |
+| 8-bit ALU | 25 × 18 × 14 | 6,300 | 1,578 |
+| Connected 8-bit loop | 57 × 31 × 26 | 45,942 | 6,164 |
+| 4 × 16, two reads | 30 × 47 × 26 | 36,660 | 6,250 |
+| 16-bit ALU | 25 × 34 × 14 | 11,900 | 3,124 |
+| Connected 16-bit loop | 66 × 47 × 26 | 80,652 | 13,150 |
+
+The 8-bit file and ALU occupy 84.4% and 85.7% less volume than the earlier locally wired regions below. The standalone measurements include local control inputs. The earlier CPU regions also perform literal selection and expose additional probes. Each loop row measures the complete connected geometry including both read buses and the write return. Its instruction controls are external.
+
+One write decoder unlocks both copies of a selected word for a finite pulse. Each read port gates its own copy onto a shared line. Apply new data, address and enable at least `4 + 2 × ceil(address_bits / 2)` game ticks before the rising edge and hold for `22 + 2 × ceil(max(0, width − 8) / 6)` afterwards. Allow at least 12 ticks per phase and meet both margins. These are Rust simulation margins. Moving inputs immediately at an edge can overwrite the wrong word. A 256-word test wrote distinct bytes to every address, cleared the input and read back in reverse. An 8 × 8 [lamp panel](crates/nucleation-hdl/examples/pixel_columns.rs) uses `parallel_outputs()` to remove read decoders altogether. Every column write was checked against all 64 lamps.
+
+The [ALU](crates/nucleation-hdl/src/hardware/arithmetic.rs) masks A on copy and complements B on subtract. Subtraction seeds carry with one. A single parity strip feeds the result and the decision between generating, cancelling and passing carry. The two strength lines travel up glass steps and refresh after groups of five bits. Logic mode masks the carry on every result. All 131,072 byte pairs for addition and subtraction passed in the physical simulator. An additional 20,480 mixed-control cases covered widths 1 through 17, 31, 32 and 64.
+
+The [word loop](crates/nucleation-hdl/examples/word_loop.rs) takes the bank identified in the switch CPU, attaches a new ALU and drives only control levers. The first ten transactions create one, form five and accumulate 5, 10, 15, 20. Another 164 transactions stress all eight control masks. The test checks both operands and the result on every transaction and reads back all words at the end. Sweeping even periods from 44 through 116 with the clock high for 28 game ticks gave continuous passing ranges starting at 88 and 94 ticks for 8 and 16 bits respectively. These are externally sequenced data paths. The complete processor still uses the general lane planner.
+
+#### Complete programmable CPU
+
+The planner recognizes a private `D = enable ? new : Q` selector and its inverted form. The combined cell retains edge-triggered master and slave locks, local feedback and both probes. Shared selectors and explicit bus cuts remain separate. On unconstrained panels the planner tries the combined cell first. Lane placement keeps the previous first-fit order and compares both implementations for scored objectives. This matters because a smaller cell can lengthen the critical route. Forcing local feedback in the 16-bit fixed prefix build moved it to six-block pitch and it failed the previous sweep through 241 ticks.
+
+| 8-bit switches | Blocks | Volume | Local enables | Product | Prefix | Wrap | Period passing all three |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| First fit | 38,770 | 389,348 | 0 | 124 | 126 | 132 | 132 |
+| Speed | 40,324 | 509,600 | 0 | 118 | 110 | 122 | 122 |
+| Volume | 38,226 | 378,632 | 35 | 128 | 146 | 136 | 146 |
+
+Columns for the three programs give the start of the observed final passing interval in game ticks. For speed and volume, each scan covered every integer period from 12 ticks before through 24 ticks after the latest observed signal change on a long trace. Each transition was rechecked from fresh placements. The [CPU benchmark](crates/nucleation-hdl/examples/datapath/README.md) accepts `--optimize first|speed|volume|blocks`. These are selectable layouts. The speed result uses the separate feedback path. It costs 30.9% more volume for a 7.6% shorter period than first fit. At 16 bits the programmable volume objective reduced the block count from 65,072 to 62,418 and the volume from 717,220 to 713,440. The planner's estimates include margin.
+
 ### Register bank and ALU density
 
 - [x] Measure the two regions in the programmable multiplier at `45a27cd1`. Check the behavior of dual-read storage and carry-cancel ALUs in the [Logical Redstone Archive](https://github.com/mattbatwings/Logical-Redstone-Archive/tree/5114070d9463382dfa42349f63704caf83e13595) with the Rust tick simulator. Only the measurements and design principles carry over.
-- [ ] Infer enabled words and independent read ports from feedback and selector logic. Compare local gating onto shared lines with direct selection. Keep edge-triggered state, simultaneous reads, same-address read/write behavior and all observable probes.
-- [ ] Try a repeated arithmetic slice that shares parity between result and carry decisions. Check signal strengths, isolation and timing across slice boundaries. Compare fully wired boxes with the same interface, programs and clock tests.
+- [x] Infer enabled words and independent read ports from feedback and selector logic. Compare local gating onto shared lines with direct selection. Check simultaneous reads and same-address updates. Retain D and Q probes for the planner's enabled cells.
+- [x] Try a repeated arithmetic slice that shares parity between result and carry decisions. Check signal strengths, isolation and timing across slice boundaries. Measure complete wired loops.
+- [ ] Repeat the CPU program and clock comparison with identical instruction interfaces after bringing the local layouts into the full machine.
 
 #### Measured space
 
