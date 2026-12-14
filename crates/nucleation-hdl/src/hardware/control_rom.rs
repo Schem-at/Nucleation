@@ -9,6 +9,7 @@ use crate::{
 
 use std::sync::Arc;
 
+mod below;
 mod fold;
 mod image;
 mod increment;
@@ -163,6 +164,35 @@ impl ControlRom {
         fixed_rows: usize,
     ) -> Result<Hardware, HdlError> {
         fold::build(self, layers, columns, fixed_rows)
+    }
+
+    /// Place the [folded table](Self::folded) below its ports, extending
+    /// toward negative Z. This leaves room for a datapath directly above
+    /// the logic. Output `q[i]` is at (4i, 0, 0) and faces negative Z.
+    /// Address levers are at (4 × column, −8, 5). Leave Z = 0..10 clear
+    /// for the folded connections between the table and its contacts.
+    ///
+    /// `drop` measures blocks from the output level to the lowest logic
+    /// plane. Use 12 or a multiple of four from 20 to 3072. Each additional
+    /// occupied plane rises by 12. Allow for these planes when choosing
+    /// clearance above the table.
+    ///
+    /// ```
+    /// use nucleation_hdl::ControlRom;
+    /// let table = ControlRom::new(2, vec![vec![true], vec![false], vec![true]])?;
+    /// let tile = table.folded_below(2, &[-1, 0], 0, 32)?.tile()?;
+    /// assert_eq!(tile.inputs["addr"][1], (0, -8, 5));
+    /// assert_eq!(tile.outputs["q"][0], (0, 0, 0));
+    /// # Ok::<(), nucleation_hdl::HdlError>(())
+    /// ```
+    pub fn folded_below(
+        self,
+        layers: usize,
+        columns: &[i32],
+        fixed_rows: usize,
+        drop: usize,
+    ) -> Result<Hardware, HdlError> {
+        below::lower(self.folded(layers, columns, fixed_rows)?, drop)
     }
 
     /// Take ownership of the component and physical generator.

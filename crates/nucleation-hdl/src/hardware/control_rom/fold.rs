@@ -50,6 +50,22 @@ pub(super) fn build(
 pub(super) const PITCH: i32 = 12;
 pub(super) const FRONT: i32 = 10;
 
+// Horizontal offsets along the twelve-step descending path.
+pub(super) const STAIRS: [(i32, i32); 12] = [
+    (1, 0),
+    (1, 1),
+    (2, 1),
+    (2, 2),
+    (1, 2),
+    (1, 3),
+    (2, 3),
+    (2, 2),
+    (2, 1),
+    (1, 1),
+    (1, 2),
+    (1, 3),
+];
+
 pub(super) fn stack(
     pins: &[i32],
     width: usize,
@@ -119,20 +135,6 @@ pub(super) fn stack(
     // Descend on solid treads. Steps 7–9 stay two columns away
     // from the crossing address line at Y−8. Each plane's output
     // repeater isolates it from the OR of the higher planes.
-    const STAIRS: [(i32, i32); 12] = [
-        (1, 6),
-        (1, 7),
-        (2, 7),
-        (2, 8),
-        (1, 8),
-        (1, 9),
-        (2, 9),
-        (2, 8),
-        (2, 7),
-        (1, 7),
-        (1, 8),
-        (1, 9),
-    ];
     for (i, last) in tops.into_iter().enumerate() {
         let x = 4 * i as i32;
         t.outputs.entry("q".into()).or_default().push((x, 0, 0));
@@ -148,7 +150,7 @@ pub(super) fn stack(
                 continue;
             }
             for (step, (dx, z)) in STAIRS.into_iter().enumerate() {
-                track(b, x + dx, y - 1 - step as i32, z, DUST)?;
+                track(b, x + dx, y - 1 - step as i32, 6 + z, DUST)?;
             }
         }
     }
