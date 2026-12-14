@@ -2,13 +2,41 @@
 
 The benchmark drives development of Nucleation's Rust planner. The library should accept a circuit, constraints, and designer-defined components. Programs, machine registers, instruction decoding, and display conventions belong in examples. A design only counts as a working CPU after its physical redstone executes a program with branches and observable results. An emulator alone cannot pass that test.
 
+## Fixed decoder and replaceable program ROM
+
+- [x] Build a [program-independent physical CPU](crates/nucleation-hdl/examples/mandelbrot/fixed/mod.rs) with a separate 8-bit PC, 17-bit instruction bus, hardwired decoder and two-stage pipeline. Reuse the tiled ALU, register file, clock tree and writeback bus.
+- [x] Add [fixed-layout ROMs](crates/nucleation-hdl/src/hardware/control_rom/image.rs) to the component library. Test every address and a live patch. Use one authored board in the example and change only its 4,352 program cells between runs.
+- [x] Expose all 256 data bytes through direct and indirect reads and writes. Connect 64 lamps to bytes 0xf0–0xf7. Test high memory addresses, PC wrap, signed overflow and a call at address 255.
+- [x] Exercise unrelated assembly programs, including nested calls with a RAM stack and unsigned byte multiplication in software. Verify the multiply subroutine on every input pair in the instruction model.
+- [x] Check clock-only physical execution against the ISA model. Reload all four settled schematics in both Placement and InWorld modes and compare 32 clocks for each. Validate a separate user-written ROM and assembler round trip.
+- [ ] Shorten the indirect read and sign feedback paths. Measure worst-case timing across memory banks and transitions before changing the default clock.
+- [ ] Reduce the 452 × 84 × 470 bounding box, particularly the RAM buses. Preserve the independent ROM and invariant wiring. A 17,844,960-cell schematic currently needs an explicit loader budget.
+- [ ] Evaluate a reusable peripheral bus and larger paged screen on this fixed core. The cache, hardware multiplier and 64 × 64 display experiments below use other configurations.
+
+The [fixed CPU example](crates/nucleation-hdl/examples/mandelbrot/README.md#run-different-programs-on-one-board) takes assembly or 768-byte binary images. The decoder uses 174 terms, with 55 inputs and an 88-column control strip. Two columns carry clocks. The ROM and decoder each have six planes. Of 513,885 authored blocks, 509,533 lie outside the ROM patch positions. All of them matched across the four programs. After settling, powered states reflect the installed program.
+
+| Cartridge | Word count | Changed cells vs Mandelbrot | Instructions | Clocks | Game ticks at 560 | Rust time | TPS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Fibonacci | 19 | 276 | 135 | 181 | 101,360 | 15.845 s | 6,397 |
+| Signed sort | 45 | 292 | 394 | 456 | 255,360 | 44.658 s | 5,718 |
+| Matrix product | 74 | 421 | 741 | 920 | 515,200 | 88.978 s | 5,790 |
+| Mandelbrot | 54 | 0 | 5,892 | 6,272 | 3,512,320 | 604.893 s | 5,807 |
+
+The release harness recorded these times from the settled reset through the HALT sample. It included per-clock verification and trace collection. The runs overlapped with other jobs. TPS is simulated game ticks divided by elapsed seconds. One extra clock verified the hold state. Mandelbrot produced `04 0e 2e fe 2e 0e 04 00`. Each taken transfer discards one fetch, accounting for 380 cycles on the 54-word program.
+
+The same programs passed at 340 game ticks per clock. Across 7,837 samples, including reset and hold, the recorded fields agreed at both periods after excluding the tick count. Mandelbrot then took 2,132,480 game ticks. This is a reduction in simulated ticks. A faster hardware clock does not guarantee a shorter host run when the same redstone events still have to execute.
+
+A separate 236-word stress program wrote the address XOR 0x35 to every byte, loaded all 256 bytes in reverse order and checked the recovered addresses. After the sweep it ran a mix of register, arithmetic and memory operations. At 560 ticks it passed 3,293 instructions in 3,804 clocks and held `5a c4 c7 c6 c1 c0 19 46`. The run measured 332.848 s for 2,130,240 game ticks (6,400 TPS). At 340 ticks the first reverse load missed a timing check at clock 1,541.
+
+The [far-bank regression](crates/nucleation-hdl/examples/mandelbrot/fixed/tests.rs) put the first reverse load at address 255. At edge 11 the result sign was high at the source and low at decoder input 37 at even periods from 340 through 346. Every even period from 348 through 360 passed this short test. Loads preserve flags, so this was a strict signal-timing discrepancy. Keep 560 as the default for new programs, and measure each new ROM. Java Edition timing remains open.
+
 ## Folded control store and parallel flag feedback
 
 - [x] Stack five planes of the [control store](crates/nucleation-hdl/src/hardware/control_rom/fold.rs) in the existing height. Put 20 of the 28 inputs under the output columns. Keep the 13 late conditions in place and reorder the rest to share more wiring.
 - [x] Take the nonzero test from both ends of writeback. Combine their signals above the bus while data travels to the file. Use the ninth arithmetic slice for carry and borrow.
 - [x] Replace the memory clock torch columns with glass stairs. Guard the 32-tick write hold on all ten words. Check that crossed input and output columns remain independent at every address of a 64-word test table.
 - [x] Compare physical execution with the instruction model and HDL from reset to HALT. Load the saved schematic with the standard loader and check 32 clocks in each of Placement and InWorld modes.
-- [ ] Look for common control terms across instructions and shorten the return bus further. Measure a wider ROM and a larger physical RAM before extending the layout to a paged display.
+- [ ] Look for common control terms across instructions and shorten the return bus further. Compare with the wider ROM and banked RAM measurements above before extending the layout to a paged display.
 
 | Same 54-word program | Single plane | Five planes |
 | --- | ---: | ---: |

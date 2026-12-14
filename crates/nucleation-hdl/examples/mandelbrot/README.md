@@ -2,6 +2,79 @@
 
 [mandelbrot.asm](mandelbrot.asm) computes an 8 × 8 image. It visits all 64 points, including both sides of the real axis. The completed physical build needs only a clock. Every lamp is driven by a stored bit.
 
+## Run different programs on one board
+
+The [fixed processor](fixed/mod.rs) has a separate 256-word program ROM and 256 bytes of data RAM. Its constructor takes no program. The assembler can change only the 4,352 glass or torch blocks that encode instructions. Every address has a physical row, including unused addresses. The decoder, registers, data paths, memory and clock keep the same layout.
+
+Build once from the repository root. Start with Fibonacci, then run all four programs on one authored board. The example creates a fresh simulation for each cartridge, so registers, RAM and flags start clear. The only external stimulus after settling is the clock lever.
+
+```sh
+cargo build --release -p nucleation-hdl --features mc-tick --example mandelbrot
+target/release/examples/mandelbrot --fixed fibonacci
+target/release/examples/mandelbrot --fixed all --period 340
+```
+
+| Program | ROM words | Instructions including HALT | Clocks to HALT | Display bytes in address order |
+| --- | ---: | ---: | ---: | --- |
+| [Fibonacci](fixed/programs/fibonacci.asm) | 19 | 135 | 181 | `15 22 37 59 90 e9 79 62` |
+| [Signed sort](fixed/programs/sort.asm) | 45 | 394 | 456 | `80 ce fc 00 01 25 25 7f` |
+| [Matrix product](fixed/programs/matrix.asm) | 74 | 741 | 920 | `25 f1 60 d4 62 6d 0d 3f` |
+| [Mandelbrot](mandelbrot.asm) | 54 | 5,892 | 6,272 | `04 0e 2e fe 2e 0e 04 00` |
+
+### Write a cartridge
+
+Save this as `diagonal.asm`. Each iteration stores one byte through a pointer and doubles the mask until the high bit rolls into carry.
+
+```asm
+    LDI R0, 1
+    LDI R1, 0xf0
+    LDI R2, 1
+next:
+    STR R0, R1
+    ADD R1, R2
+    ADD R0, R0
+    JNC next
+    HALT
+```
+
+```sh
+target/release/examples/mandelbrot --fixed --asm diagonal.asm --emit-rom diagonal.rom --assemble-only
+target/release/examples/mandelbrot --fixed --rom diagonal.rom --period 340
+```
+
+Expect `01 02 04 08 10 20 40 80` after 43 clocks. Use `--fixed --asm FILE` to assemble and run in one step. Use `--max-edges N` for a bounded run. The default limit is 100,000 and includes one clock after HALT to verify that the state holds. A run that reaches the limit without that check fails.
+
+### Fixed instruction format
+
+A cartridge is exactly 768 bytes. Each little-endian three-byte word stores a five-bit opcode in bits 0–4, register A in 5–8 and operand B in 9–16. B holds a byte, an instruction address or a register index. The [codec](fixed/isa.rs) rejects unknown opcodes, nonzero unused bits and malformed operands. The assembler pads remaining words with HALT.
+
+| Opcode | Instruction | Operands |
+| --- | --- | --- |
+| 0 | `HALT` | None |
+| 1, 2 | `LDI`, `MOV` | Register and byte, or two registers |
+| 3 | `SQR` | One signed Q3.4 register, with saturation |
+| 4–7 | `ADD`, `SUB`, `CMP`, `XOR` | Two registers |
+| 8, 9 | `LD`, `ST` | Register and absolute byte address |
+| 10, 11 | `LDR`, `STR` | Register and address register |
+| 12, 13, 14 | `JMP`, `CALL`, `RET` | Absolute target for jump and call, no operand for return |
+| 16–21 | `JZ`, `JNZ`, `JC`, `JNC`, `JN`, `JV` | Absolute target |
+
+- The register file has 16 eight-bit registers and two independent read ports. ADD, SUB and CMP set zero, carry, negative and signed overflow. Subtraction sets carry on no borrow. CMP leaves both operands intact. SQR and XOR set zero and negative and clear carry and overflow. Other instructions preserve all flags.
+- Fetch and execution overlap. The [decoder](fixed/decode.rs) forwards flags into the next branch decision. A taken branch, jump, call or return discards one speculative instruction. CALL saves the next eight-bit PC in R15. RET reads R15. Both the PC and link wrap at 256.
+- The matrix program uses R14 as a software stack pointer, pushes R15 to RAM before nesting calls and restores it on return. A shift-and-add routine multiplies arbitrary unsigned bytes and returns both product bytes. The four dot products accumulate modulo 65,536. This configuration keeps the square lookup and uses software for general multiplication.
+- All 256 bytes support direct and indirect loads and stores. [Eight 32-byte banks](fixed/memory.rs) share the address and data buses. Bytes `0xf0..=0xf7` also drive the 8 × 8 display. Each logical row is a vertical byte with bit 7 at the top. This board has no cache or paged panel.
+
+### Physical verification
+
+The [verifier](fixed/run.rs) compares the fetched word, decoder inputs and outputs, pipeline state, both copies of the 16 registers, all 2,048 RAM latches, flags, writeback and 65 lamps on every clock. The instruction model supplies expected results. Reported simulation time includes these checks and excludes loading, settling and the extra hold clock. The default is 560 game ticks per cycle. The four examples also pass at 340 ticks. In a separate [indirect read test](fixed/tests.rs), the result sign arrived late at 346 ticks and passed at 348. Loads preserve flags, but the verifier still checks that wire. Validate new cartridges at the chosen period. Java Edition timing remains unverified.
+
+```sh
+cargo test --release -p nucleation-hdl --features mc-tick --example mandelbrot fixed::
+cargo test --release -p nucleation-hdl --features mc-tick --example mandelbrot fixed::tests::cartridges -- --ignored
+```
+
+The fixed CPU occupies 452 × 84 × 470 positions with 513,885 non-air blocks. A saved schematic spans 17,844,960 cells. Use the native loader with a sufficient volume limit. To adapt the same ROM to another machine, use [ControlRom::image and ControlRom::image_patch](../../src/hardware/control_rom/image.rs). Transform the patch points along with the tile and apply them to the authored state before settling.
+
 ## Run the benchmark
 
 From the repository root, compare local RAM, delayed RAM and delayed RAM with a cache in the Rust logic simulator.
@@ -24,7 +97,7 @@ cargo run --release -p nucleation-hdl --features mc-tick --example mandelbrot --
 cargo run --release -p nucleation-hdl --features mc-tick --example mandelbrot -- --size 64 --physical-display
 ```
 
-Use another assembly source with `--asm`. The example assembles a new instruction ROM and regenerates the circuit for each program. `--blif FILE` saves the selected processor before routing. The RAM walk fills each address with an XOR pattern, checks both cold and repeated loads, then writes a diagonal through indirect screen addresses. A failure sets the first row to all ones.
+For the other backends, use another assembly source with `--asm`. These modes regenerate the circuit for each program. Use `--fixed --asm` to keep the layout unchanged. `--blif FILE` saves the selected processor before routing. The RAM walk fills each address with an XOR pattern, checks both cold and repeated loads, then writes a diagonal through indirect screen addresses. A failure sets the first row to all ones.
 
 ```sh
 cargo run --release -p nucleation-hdl --example mandelbrot -- --asm crates/nucleation-hdl/examples/mandelbrot/ramtest.asm --cache --blif walk.blif
