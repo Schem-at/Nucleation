@@ -71,17 +71,19 @@ fn check_frame(r: &check::Report, size: usize, words: &[u8]) {
 const DEMO: &str = include_str!("multiply.asm");
 const PRODUCTS: [u8; 8] = [0x40, 0x00, 0xc0, 0x80, 0x3f, 0x01, 0xff, 0xeb];
 const HELP: &str = "mandelbrot [--size 8|32|64] [--mmio|--software|--swap-only] [--asm FILE]
-           [--cache] [--wait N] [--blif FILE] [--frame FILE] [--emit-asm FILE] [--physical]
+           [--cache] [--wait N] [--blif FILE] [--frame FILE] [--emit-asm FILE] [--physical|--physical-display]
 --large aliases --size 32. The 64×64 demo uses MMIO multiplication by default.
 --mmio selects the signed multiplier and runs a four-product demo at 8×8.
 --swap-only keeps the software kernel and replaces just its multiply subroutine.
 --physical clocks the complete 8×8 redstone machine. With mc-tick, the larger
-benchmarks replay display writes on the corresponding physical lamp panel.";
+benchmarks replay display writes on the corresponding physical lamp panel.
+--physical-display also routes and tests the byte controller on a separate chip.";
 
 fn main() -> Result<(), String> {
     let mut source = None;
     let mut args = std::env::args().skip(1);
     let mut physical = false;
+    let mut physical_display = false;
     let mut cache = false;
     let mut size = 8;
     let mut wait = 3;
@@ -108,6 +110,7 @@ fn main() -> Result<(), String> {
                 }
             }
             "--physical" => physical = true,
+            "--physical-display" => physical_display = true,
             "--cache" => cache = true,
             "--wait" => {
                 wait = args
@@ -130,6 +133,11 @@ fn main() -> Result<(), String> {
             }
             _ => return Err(format!("unknown option {arg}")),
         }
+    }
+    if physical_display && (size == 8 || !cfg!(feature = "mc-tick")) {
+        return Err(
+            "--physical-display requires --size 32 or --size 64 and --features mc-tick".into(),
+        );
     }
     if physical && size != 8 {
         return Err("full physical routing is limited to 8×8 here. Run --size 64 with mc-tick to replay the 64×64 display.".into());
@@ -218,7 +226,14 @@ fn main() -> Result<(), String> {
     image(&words, size);
     #[cfg(feature = "mc-tick")]
     if size > 8 {
-        screen::replay(&report.transfers, size)?;
+        let transfers = if physical_display {
+            let actual = screen::replay_writes(&report.display_writes, size)?;
+            assert_eq!(actual, report.transfers);
+            actual
+        } else {
+            report.transfers
+        };
+        screen::replay(&transfers, size)?;
     }
     Ok(())
 }

@@ -19,6 +19,7 @@ pub struct Report {
     pub mul_writes: usize,
     pub mul_reads: usize,
     pub transfers: Vec<(u8, u64)>,
+    pub display_writes: Vec<(u8, u8)>,
     pub pixels: [u8; 8],
     pub pages: Vec<[u8; 16]>,
 }
@@ -163,10 +164,13 @@ pub fn run(
                 }
                 assert_eq!(s.read("dc.bus_addr").unwrap(), u64::from(addr));
                 if store {
-                    assert_eq!(
-                        s.read("dc.bus_wdata").unwrap(),
-                        u64::from(m.regs[ins.a as usize])
-                    );
+                    let data = s.read("dc.bus_wdata").unwrap() as u8;
+                    assert_eq!(data, m.regs[ins.a as usize]);
+                    if addr >= SCREEN && panel_en.is_some() {
+                        report
+                            .display_writes
+                            .push((s.read("dc.bus_addr").unwrap() as u8, data));
+                    }
                 }
                 if !store && part == delay {
                     assert_eq!(s.read("dc.rdata").unwrap(), u64::from(m.mem[addr as usize]));

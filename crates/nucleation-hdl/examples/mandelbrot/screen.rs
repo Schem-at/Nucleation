@@ -33,9 +33,14 @@ pub fn panel(size: usize) -> Result<Hardware, HdlError> {
         }))
 }
 
-pub fn attach(l: &mut Logic, ports: &[(Bit, Byte)], data: Byte, size: usize) {
+fn row_bus(
+    l: &mut Logic,
+    ports: &[(Bit, Byte)],
+    data: Byte,
+    size: usize,
+) -> (Bit, Vec<Bit>, Vec<Bit>) {
     assert_eq!(ports.len(), 256 - SCREEN as usize);
-    let array = panel(size).unwrap();
+
     let bytes = size / 8;
     let rows = ports.chunks_exact(bytes);
     let strobe: Vec<_> = rows.map(|row| row[bytes - 1].0).collect();
@@ -78,6 +83,12 @@ pub fn attach(l: &mut Logic, ports: &[(Bit, Byte)], data: Byte, size: usize) {
         line.extend(l.bus(&words).into_iter().rev());
     }
     line.extend(data.into_iter().rev());
+    (en, addr, line)
+}
+
+pub fn attach(l: &mut Logic, ports: &[(Bit, Byte)], data: Byte, size: usize) {
+    let (en, addr, line) = row_bus(l, ports, data, size);
+    let array = panel(size).unwrap();
     let memory =
         l.c.instance(
             "panel",
@@ -159,6 +170,11 @@ pub fn replay(transfers: &[(u8, u64)], size: usize) -> Result<(), String> {
     );
     Ok(())
 }
+
+#[cfg(feature = "mc-tick")]
+mod port;
+#[cfg(feature = "mc-tick")]
+pub use port::replay_writes;
 
 #[cfg(test)]
 mod tests {
