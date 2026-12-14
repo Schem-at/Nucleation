@@ -7,17 +7,27 @@ mod reference;
 mod verify;
 
 use isa::Rom;
-use nucleation_hdl::{plan_blif, plan_lanes_rear, Compiled, PlanOptions, PlanReport};
+use nucleation_hdl::{plan_blif, plan_lanes_rear, Compiled, Objective, PlanOptions, PlanReport};
 use std::time::Instant;
 
+#[cfg(test)]
 fn compile(
     text: &str,
     width: usize,
     switches: bool,
     flat: bool,
 ) -> Result<(Compiled, PlanReport), String> {
+    compile_with(text, width, switches, flat, PlanOptions::default())
+}
+
+fn compile_with(
+    text: &str,
+    width: usize,
+    switches: bool,
+    flat: bool,
+    options: PlanOptions,
+) -> Result<(Compiled, PlanReport), String> {
     let panel = layout::panel(width, switches);
-    let options = PlanOptions::default();
     let (c, r) = if flat {
         plan_blif(text, "datapath", &panel, &options)
     } else {
@@ -55,11 +65,12 @@ fn main() -> Result<(), String> {
     let mut dump = false;
     let mut compile_only = false;
     let mut period = None;
+    let mut options = PlanOptions::default();
     let mut limit = 256;
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--help" | "-h" => {
-                println!("datapath [product|prefix|--rom HEX] [--width 8..16] [--switches] [--flat] [--period TICKS] [--limit CYCLES] [--blif|--compile-only]");
+                println!("datapath [product|prefix|--rom HEX] [--width 8..16] [--switches] [--flat] [--optimize first|volume|blocks|speed] [--period TICKS] [--limit CYCLES] [--blif|--compile-only]");
                 return Ok(());
             }
             "product" | "prefix" | "--rom" => {
@@ -81,6 +92,15 @@ fn main() -> Result<(), String> {
                     .and_then(|v| v.parse().ok())
                     .filter(|v| (8..=16).contains(v))
                     .ok_or("choose width from 8 to 16")?
+            }
+            "--optimize" => {
+                options.objective = match args.next().as_deref() {
+                    Some("first") => Objective::FirstFit,
+                    Some("volume") => Objective::Volume,
+                    Some("blocks") => Objective::Blocks,
+                    Some("speed") => Objective::Speed,
+                    _ => return Err("choose first, volume, blocks or speed".into()),
+                };
             }
             "--period" => {
                 period = Some(
@@ -110,7 +130,7 @@ fn main() -> Result<(), String> {
         return Ok(());
     }
     let now = Instant::now();
-    let (c, r) = compile(&text, width, switches, flat)?;
+    let (c, r) = compile_with(&text, width, switches, flat, options)?;
     let estimate = u64::from(c.clock.as_ref().unwrap().est_min_period_gt);
     let period = period.unwrap_or(if flat { estimate.max(600) } else { estimate });
     println!(
@@ -121,6 +141,14 @@ fn main() -> Result<(), String> {
         r.runs.len(),
         now.elapsed()
     );
+    if options.objective != Objective::FirstFit {
+        println!(
+            "{:?} selected {} locally enabled registers after {} placement attempts",
+            options.objective,
+            r.enabled_registers.len(),
+            r.attempts
+        );
+    }
     if compile_only {
         return Ok(());
     }

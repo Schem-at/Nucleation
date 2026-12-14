@@ -14,6 +14,8 @@ From the repository root, build once and run the generated binary.
 cargo build --release --locked -p nucleation-hdl --example datapath --features mc-tick
 target/release/examples/datapath product
 target/release/examples/datapath prefix --switches
+target/release/examples/datapath product --switches --optimize speed --period 122
+target/release/examples/datapath product --switches --optimize volume --period 146
 target/release/examples/datapath --rom 0168315ad858d8e0 --width 16
 ```
 
@@ -109,8 +111,14 @@ extends above and below it. Read the actual pitch in blocks from
 `report.candidates[report.selected].row_pitch`. The program supplies no
 gate coordinates.
 
-The default takes the first feasible layout. With a volume, speed or block
-objective, the planner compares candidates across pitches. A shorter stack
+The default `--optimize first` takes the first feasible layout. With
+`--optimize volume`, `--optimize speed` or `--optimize blocks`, the planner
+compares pitches and two register implementations. A selector whose
+only load is its own register can share a cell and feedback path with
+that register. The command reports how many of these cells it chose.
+The speed score estimates data delay. The two explicit periods above
+are measured examples for the 8-bit programmable processor. Omit
+`--period` to try the planner's estimate on other builds. A shorter stack
 can require a wider footprint and more wiring. See the
 [vertical density measurements](../../../../cpu_todo.md#vertical-density)
 for the tradeoffs.
@@ -170,3 +178,23 @@ build without simulation. Both modes work without `mc-tick`.
 ```sh
 cargo test --release --locked -p nucleation-hdl --example datapath --features mc-tick
 ```
+
+## Procedural components
+
+[`word_loop`](../word_loop.rs) uses `Memory::infer` to identify the two-read,
+one-write register file in this example's programmable BLIF. It uses the
+matched dimensions to generate a local implementation with a two-block
+bit pitch, attaches an ALU and feeds its result back into the write port.
+The testbench controls the operation and the addresses each cycle. Use
+`datapath` above for a complete processor that fetches its own instructions.
+
+```sh
+cargo run --release -p nucleation-hdl --features mc-tick --example word_loop -- 8 88
+cargo run --release -p nucleation-hdl --features mc-tick --example word_loop -- 16 94
+cargo test --release -p nucleation-hdl --features mc-tick --example pixel_columns
+```
+
+[`pixel_columns`](../pixel_columns.rs) uses the same memory generator with
+continuous parallel outputs. Its custom tile attaches a lamp to each bit.
+See the [hardware module](../../src/hardware/mod.rs) for the general API
+and [measurements](../../../../cpu_todo.md#procedural-hardware) for limits.
