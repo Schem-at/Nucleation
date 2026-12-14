@@ -78,6 +78,14 @@ pub fn source(size: usize, mmio: bool) -> String {
     program(frame(size), kernel)
 }
 
+/// Scan from the rightmost column to the left, visiting pixels top to
+/// bottom. Use the signed multiplier and send bit 7 of each byte first.
+/// Shifting one completed column into the left of the display puts every
+/// pixel at the same coordinate as the row-oriented program.
+pub fn columns(size: usize) -> String {
+    program(frame(size), Kernel::Columns)
+}
+
 /// Replace only the multiply subroutine. The surrounding sign handling,
 /// branches, calls and RAM accesses are identical to the software baseline.
 pub fn swap_only(size: usize) -> String {
@@ -89,6 +97,7 @@ enum Kernel {
     Software,
     SwapOnly,
     Accelerated,
+    Columns,
 }
 
 fn program(view: View, kernel: Kernel) -> String {
@@ -105,13 +114,14 @@ fn program(view: View, kernel: Kernel) -> String {
     assert!((-128..128).contains(&(top - step * (size as i32 - 1))));
     assert!((1..=255).contains(&limit) && step > 0);
     match kernel {
-        Kernel::Accelerated => accelerated(view),
+        Kernel::Accelerated => accelerated(view, false),
+        Kernel::Columns => accelerated(view, true),
         Kernel::Software => software(view, false),
         Kernel::SwapOnly => software(view, true),
     }
 }
 
-fn emit_row(code: &mut String, first: usize, bytes: usize) {
+fn emit_line(code: &mut String, first: usize, bytes: usize) {
     for byte in first..first + bytes {
         writeln!(code, "CALL byte\nST R2, 0x{:x}", 0xf0 + byte).unwrap();
     }
@@ -135,7 +145,7 @@ page:
     );
     for first in (0..16).step_by(size / 8) {
         writeln!(code, "LDI R0, {}", left + 128).unwrap();
-        emit_row(&mut code, first, size / 8);
+        emit_line(&mut code, first, size / 8);
         writeln!(code, "LDI R4, {step}\nSUB R1, R4").unwrap();
     }
     writeln!(
@@ -268,11 +278,32 @@ done{bit}:"
     code
 }
 
-// Maintain the 16-bit addends for both coordinates incrementally.
-// Adding the rounding term and the coordinate before shifting makes
-// the sign and overflow checks independent of the low byte. R8:R9 and
-// R10:R11 are little endian. R0 and R1 still hold the unscaled values.
-fn accelerated(view: View) -> String {
+// R0 and R1 hold the unscaled real and imaginary coordinates. Keep
+// (c + 128) * scale + scale/2 in a register pair for each coordinate
+// so the inner iteration can narrow the product with one rounded add.
+#[derive(Clone, Copy)]
+struct Axis {
+    reg: u8,
+    lo: u8,
+    start: i32,
+    scale: i32,
+}
+
+impl Axis {
+    fn load(self, code: &mut String) {
+        let addend = (self.start + 128) * self.scale + self.scale / 2;
+        writeln!(code, "LDI R{}, {}", self.reg, self.start).unwrap();
+        writeln!(code, "LDI R{}, {}", self.lo, addend & 255).unwrap();
+        writeln!(code, "LDI R{}, {}", self.lo + 1, addend >> 8).unwrap();
+    }
+
+    fn step(self, code: &mut String, op: &str, step: i32) {
+        writeln!(code, "LDI R4, {step}\n{op} R{}, R4", self.reg).unwrap();
+        advance(code, op, self.lo, step * self.scale);
+    }
+}
+
+fn accelerated(view: View, columns: bool) -> String {
     let View {
         size,
         left,
@@ -280,45 +311,53 @@ fn accelerated(view: View) -> String {
         step,
         limit,
     } = view;
-    let real = (left + 128) * 64 + 32;
-    let imag = (top + 128) * 32 + 16;
-    let mut code = format!(
-        "LDI R1, {top}
-LDI R10, {}
-LDI R11, {}
-LDI R7, 1
-CALL start_row
-page:
-",
-        imag & 255,
-        imag >> 8
-    );
+    let real = Axis {
+        reg: 0,
+        lo: 8,
+        start: if columns {
+            left + step * (size as i32 - 1)
+        } else {
+            left
+        },
+        scale: 64,
+    };
+    let imag = Axis {
+        reg: 1,
+        lo: 10,
+        start: top,
+        scale: 32,
+    };
+    let (outer, inner, line, op) = if columns {
+        (real, imag, "column", "SUB")
+    } else {
+        (imag, real, "row", "ADD")
+    };
+    let mut code = String::new();
+    outer.load(&mut code);
+    writeln!(code, "LDI R7, 1\nCALL start_{line}\npage:").unwrap();
     for first in (0..16).step_by(size / 8) {
-        emit_row(&mut code, first, size / 8);
-        code.push_str("CALL next_row\n");
+        emit_line(&mut code, first, size / 8);
+        writeln!(code, "CALL next_{line}").unwrap();
     }
     writeln!(
         code,
         "LDI R4, {}
-CMP R1, R4
+CMP R{}, R4
 JNZ page
 HALT
-next_row:
-LDI R4, {step}
-SUB R1, R4",
-        (top - size as i32 * step) as u8
+next_{line}:",
+        (outer.start - size as i32 * step) as u8,
+        outer.reg
     )
     .unwrap();
-    advance(&mut code, "SUB", 10, step * 32);
+    outer.step(&mut code, "SUB", step);
+    writeln!(code, "start_{line}:").unwrap();
+    inner.load(&mut code);
     // An entire byte is shifted in before each display store, so the
     // previous byte in R2 shifts out without an explicit clear.
     writeln!(
         code,
-        "start_row:
-LDI R0, {left}
-LDI R8, {}
-LDI R9, {}
-RET
+        "RET
 byte:
 LDI R3, 8
 pixel:
@@ -326,9 +365,7 @@ SHL R2
 MOV R5, R0
 MOV R6, R1
 LDI R4, {limit}
-iterate:",
-        real & 255,
-        real >> 8
+iterate:"
     )
     .unwrap();
 
@@ -365,8 +402,7 @@ SUB R13, R6
     narrow_biased(&mut code, 12, 13, 8, 6);
     code.push_str("LD R14, 0xee\nLD R6, 0xef\n");
     narrow_biased(&mut code, 14, 6, 10, 5);
-    writeln!(
-        code,
+    code.push_str(
         "LDI R5, 128
 XOR R6, R5
 XOR R5, R13
@@ -374,11 +410,9 @@ JMP iterate
 inside:
 ADD R2, R7
 escaped:
-LDI R4, {step}
-ADD R0, R4"
-    )
-    .unwrap();
-    advance(&mut code, "ADD", 8, step * 64);
+",
+    );
+    inner.step(&mut code, op, step);
 
     // At high-byte sum 64 both low bytes must be zero. At 63 their
     // sum may reach 256 exactly. All higher sums escape immediately.
@@ -512,7 +546,7 @@ mod tests {
         let rom = assemble(&program(view, kernel)).unwrap();
         let mut cpu = match kernel {
             Kernel::Software => Machine::default(),
-            Kernel::SwapOnly | Kernel::Accelerated => Machine::with_multiplier(),
+            Kernel::SwapOnly | Kernel::Accelerated | Kernel::Columns => Machine::with_multiplier(),
         };
         let mut pages = Vec::new();
         let mut stores = 0;
@@ -552,6 +586,26 @@ mod tests {
             missing += (b & !a).count_ones();
         }
         assert_eq!((extra, missing), expected);
+    }
+
+    #[test]
+    fn native_columns_shift_in_from_the_left() {
+        for size in [32, 64] {
+            let bytes = execute(frame(size), Kernel::Columns).concat();
+            let mut panel = vec![0u64; size];
+            for column in bytes.chunks_exact(size / 8) {
+                for (row, word) in panel.iter_mut().enumerate() {
+                    let on = column[row / 8] & (128 >> (row % 8)) != 0;
+                    *word = *word >> 1 | (u64::from(on) << (size - 1));
+                }
+            }
+            for (word, expected) in panel
+                .iter()
+                .zip(golden(size).concat().chunks_exact(size / 8))
+            {
+                assert_eq!(&word.to_be_bytes()[8 - size / 8..], expected);
+            }
+        }
     }
 
     #[test]

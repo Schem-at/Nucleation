@@ -50,9 +50,9 @@ fn image(bytes: &[u8], width: usize) {
     }
 }
 
-// Each word in the physical panel starts with the leftmost pixel at
-// bit zero. Convert to MSB-first packed bytes for files and references.
-fn frame(r: &check::Report, size: usize) -> Vec<u8> {
+// Reconstruct the addressable framebuffer in controller order, MSB
+// first. For the shift display each of these words is a column.
+fn addressed_frame(r: &check::Report, size: usize) -> Vec<u8> {
     if size == 8 {
         return r.pixels.to_vec();
     }
@@ -65,12 +65,12 @@ fn frame(r: &check::Report, size: usize) -> Vec<u8> {
 }
 
 fn check_frame(r: &check::Report, size: usize, words: &[u8]) {
-    assert_eq!(r.pages, zoom::golden(size));
+    assert_eq!(words, zoom::golden(size).concat());
     assert_eq!(r.transfers.len(), size);
     for (i, &(row, _)) in r.transfers.iter().enumerate() {
         assert_eq!(i, row as usize);
     }
-    assert_eq!(words, r.pages.concat());
+    assert_eq!(addressed_frame(r, size), r.pages.concat());
     let differences: u32 = words
         .iter()
         .zip(zoom::floating(size).into_iter().flatten())
@@ -86,7 +86,7 @@ fn check_frame(r: &check::Report, size: usize, words: &[u8]) {
 const DEMO: &str = include_str!("multiply.asm");
 const PRODUCTS: [u8; 8] = [0x40, 0x00, 0xc0, 0x80, 0x3f, 0x01, 0xff, 0xeb];
 const HELP: &str = "mandelbrot [--size 8|32|64] [--mmio|--software|--swap-only] [--asm FILE]
-           [--pipeline] [--procedural|--banked|--flat|--lanes] [--period GT] [--cache] [--wait N] [--blif FILE] [--frame FILE] [--emit-asm FILE] [--physical|--physical-display]
+           [--pipeline] [--shift-display] [--procedural|--banked|--flat|--lanes] [--period GT] [--cache] [--wait N] [--blif FILE] [--frame FILE] [--emit-asm FILE] [--physical|--physical-display]
 --fixed as the first argument selects the fixed CPU. See --fixed --help.
 --pipeline overlaps ROM fetch and decode with instruction execution.
 --pipeline --physical uses procedural hardware for the stock local 8×8 ROM.
@@ -95,6 +95,8 @@ const HELP: &str = "mandelbrot [--size 8|32|64] [--mmio|--software|--swap-only] 
 --lanes also groups internal operations and routes their word buses together.
 --period GT tests a given clock period on this build. --flat uses synthesized registers.
 --large aliases --size 32. The 64×64 demo uses MMIO multiplication by default.
+--shift-display streams columns to a panel with four lamps per pixel. Defaults to 64×64.
+The built-in program uses the signed multiplier. --frame still saves packed rows.
 --mmio selects the signed multiplier and runs a four-product demo at 8×8.
 --swap-only keeps the software kernel and replaces just its multiply subroutine.
 --physical clocks the complete 8×8 redstone machine. With mc-tick, the larger
@@ -119,7 +121,8 @@ fn main() -> Result<(), String> {
     let mut physical = false;
     let mut physical_display = false;
     let mut cache = false;
-    let mut size = 8;
+    let mut size = None;
+    let mut shift = false;
     let mut wait = 3;
     let mut blif = None;
     let mut out = None;
@@ -128,14 +131,15 @@ fn main() -> Result<(), String> {
     let mut mmio = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--large" => size = 32,
+            "--large" => size = Some(32),
+            "--shift-display" => shift = true,
             "--size" => {
-                size = match args.next().as_deref() {
+                size = Some(match args.next().as_deref() {
                     Some("8") => 8,
                     Some("32") => 32,
                     Some("64") => 64,
                     _ => return Err("expected --size 8, 32 or 64".into()),
-                }
+                })
             }
             "--mmio" | "--software" | "--swap-only" => {
                 swap = arg == "--swap-only";
@@ -181,6 +185,13 @@ fn main() -> Result<(), String> {
             _ => return Err(format!("unknown option {arg}")),
         }
     }
+    let size = size.unwrap_or(if shift { 64 } else { 8 });
+    if shift && size == 8 {
+        return Err("--shift-display requires --size 32 or 64".into());
+    }
+    if shift && source.is_none() && (swap || mmio == Some(false)) {
+        return Err("the built-in column program requires MMIO multiplication".into());
+    }
     if (flat || banked || procedural || lanes || period.is_some()) && !(physical && pipeline) {
         return Err("layout selection and --period require --physical --pipeline".into());
     }
@@ -202,7 +213,7 @@ fn main() -> Result<(), String> {
     if swap && (source.is_some() || size == 8) {
         return Err("--swap-only requires the built-in 32 or 64 pixel program".into());
     }
-    let multiplier = mmio.unwrap_or(size == 64);
+    let multiplier = mmio.unwrap_or(size == 64 || shift);
     let benchmark = source.is_none();
     let use_tiles = procedural
         || (physical
@@ -219,6 +230,7 @@ fn main() -> Result<(), String> {
     let program = source.unwrap_or_else(|| match (size, multiplier, swap) {
         (8, true, _) => DEMO.into(),
         (8, false, _) => SOURCE.into(),
+        _ if shift => zoom::columns(size),
         (_, _, true) => zoom::swap_only(size),
         _ => zoom::source(size, multiplier),
     });
@@ -297,7 +309,11 @@ fn main() -> Result<(), String> {
         r
     };
     print_report(&format!("{size}×{size} {:?}", config.bus), &report);
-    let words = frame(&report, size);
+    let words = if shift {
+        screen::shift::raster(&report.transfers, size)?
+    } else {
+        addressed_frame(&report, size)
+    };
     if benchmark {
         if size == 8 {
             assert_eq!(report.pixels, if multiplier { PRODUCTS } else { golden() });
@@ -318,7 +334,11 @@ fn main() -> Result<(), String> {
         } else {
             report.transfers
         };
-        screen::replay(&transfers, size)?;
+        if shift {
+            screen::shift::replay(&transfers, size)?;
+        } else {
+            screen::replay(&transfers, size)?;
+        }
     }
     Ok(())
 }
@@ -462,11 +482,40 @@ mod tests {
                 };
                 let c = cpu::build(&rom, config);
                 let report = check::run(&c, &rom, config, |_, _| {});
-                check_frame(&report, size, &frame(&report, size));
+                check_frame(&report, size, &addressed_frame(&report, size));
                 #[cfg(feature = "mc-tick")]
                 screen::replay(&report.transfers, size).unwrap();
             }
         }
+    }
+
+    #[test]
+    #[ignore = "run the pipelined column program and both display stages in release mode"]
+    fn pipelined_columns() -> Result<(), String> {
+        for size in [32, 64] {
+            let rom = assemble(&zoom::columns(size))?;
+            let config = Config {
+                bus: Bus::Full {
+                    cache: true,
+                    wait: 3,
+                },
+                size,
+                multiplier: true,
+                pipeline: true,
+            };
+            let c = cpu::build(&rom, config);
+            let report = check::run(&c, &rom, config, |_, _| {});
+            assert_eq!(report.display_writes.len(), size * size / 8);
+            let image = screen::shift::raster(&report.transfers, size)?;
+            check_frame(&report, size, &image);
+            #[cfg(feature = "mc-tick")]
+            {
+                let transfers = screen::replay_writes(&report.display_writes, size)?;
+                assert_eq!(transfers, report.transfers);
+                screen::shift::replay(&transfers, size)?;
+            }
+        }
+        Ok(())
     }
 
     #[cfg(feature = "mc-tick")]

@@ -100,7 +100,7 @@ pub fn replay_writes(writes: &[(u8, u8)], size: usize) -> Result<Vec<(u8, u64)>,
         }
     }
     println!(
-        "Controller replay converted {} byte writes to {} rows on {} blocks in {} game ticks",
+        "Controller replay converted {} byte writes to {} transfers on {} blocks in {} game ticks",
         writes.len(),
         transfers.len(),
         chip.stats.blocks,

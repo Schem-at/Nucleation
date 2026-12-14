@@ -7,6 +7,8 @@ use super::{
 };
 use nucleation_hdl::{components::Bit, Hardware, HdlError, Memory};
 
+pub mod shift;
+
 pub fn panel(size: usize) -> Result<Hardware, HdlError> {
     if !matches!(size, 32 | 64) {
         return Err(HdlError::Unsupported(
