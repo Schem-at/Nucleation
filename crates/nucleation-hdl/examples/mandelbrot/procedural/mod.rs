@@ -20,7 +20,7 @@ pub const BENCHMARK_PERIOD: u64 = 244;
 
 fn assemble_chip(design: Vec<program::Product>) -> WiringResult<Tile> {
     let mut board = Board(Tile::default());
-    board.core()?;
+    board.core(None)?;
     board.local_io()?;
     board.link(6, -66)?;
     board.taps(false)?;

@@ -1,4 +1,4 @@
-//! The only input after loading is the clock lever. Inspect physical storage
+//! Start the oscillator once, or use external clock pulses. Inspect storage
 //! before retiring the current instruction in the independent ISA model.
 use super::{
     core::*,
@@ -20,6 +20,8 @@ pub struct Report {
     pub edges: usize,
     pub elapsed: Duration,
     pub instructions: usize,
+    pub mispredictions: usize,
+    pub returns: usize,
     pub lamps: u64,
 }
 
@@ -82,7 +84,7 @@ fn next_control(rows: &[Product], inputs: &[bool]) -> [bool; WIDTH] {
 }
 
 pub fn verify(chip: &Tile, code: &[Ins], period: u64, limit: usize) -> Result<Report, String> {
-    let image = isa::image(code)?;
+    let image = isa::fetch_words(code)?;
     let rows = decoder();
     let mut s = simulate(&chip.build, 5000)?;
     s.sim.discard_recording();
@@ -90,16 +92,44 @@ pub fn verify(chip: &Tile, code: &[Ins], period: u64, limit: usize) -> Result<Re
     let mut m = Machine::default();
     let mut expected = [false; WIDTH];
     let mut instructions = 0;
-    let mut issued_pc = None;
+    let mut mispredictions = 0;
+    let mut returns = 0;
+    let mut issued_pc: Option<u8> = None;
     let start = Instant::now();
     let mut elapsed = Duration::ZERO;
 
-    // One extra clock after HALT must preserve the machine state.
+    // A single lever transition starts the on-board oscillator. Check
+    // its actual waveform and the extra quiet period following HALT.
+    let clock = chip.inputs.get("osc.enable").map(|v| v[0]);
     for edge in 0..=limit {
         if edge > 0 {
-            for ticks in [period / 2, period - period / 2] {
-                s.use_block(LEVER.0, LEVER.1, LEVER.2);
-                s.run_gt(ticks);
+            if let Some((x, y, z)) = clock {
+                if edge == 1 {
+                    s.use_block(x, y, z);
+                    s.run_gt(3);
+                }
+                let (cx, cy, cz) = chip.outputs["osc.clk"][0];
+                s.run_gt(1);
+                assert_eq!(
+                    s.power(cx, cy, cz),
+                    if m.halted { 0 } else { 15 },
+                    "clock at {edge}"
+                );
+                s.run_gt(period / 2 - 1);
+                assert_eq!(
+                    s.power(cx, cy, cz),
+                    if m.halted { 0 } else { 15 },
+                    "clock high at {edge}"
+                );
+                s.run_gt(1);
+                assert_eq!(s.power(cx, cy, cz), 0, "falling clock at {edge}");
+                s.run_gt(period / 2 - 1);
+                assert_eq!(s.power(cx, cy, cz), 0, "clock low at {edge}");
+            } else {
+                for ticks in [period / 2, period - period / 2] {
+                    s.use_block(LEVER.0, LEVER.1, LEVER.2);
+                    s.run_gt(ticks);
+                }
             }
         }
         let get = |p| read(&s, p);
@@ -126,7 +156,20 @@ pub fn verify(chip: &Tile, code: &[Ins], period: u64, limit: usize) -> Result<Re
 
         // Compare both ends of the long feedback wires. Then predict
         // what this physical decoder should latch on the next edge.
-        let mut inputs = q[..NZ].iter().map(|&p| get(p)).collect::<Vec<_>>();
+        let hold = get(q[STOP]);
+        assert_eq!(
+            val(&chip.inputs["inc.addr"]),
+            pc as u64 | (u64::from(hold) << 8),
+            "counter at {edge}"
+        );
+        let increment = pc.wrapping_add(u8::from(!hold));
+        assert_eq!(
+            val(&chip.outputs["inc.q"]),
+            increment as u64,
+            "increment at {edge}"
+        );
+        let mut inputs = (0..8).map(|i| increment >> i & 1 != 0).collect::<Vec<_>>();
+        inputs.extend(q[FLUSH..NZ].iter().map(|&p| get(p)));
         inputs.extend([data != 0, get(chip.outputs["alu.y"][8])]);
         inputs.extend((0..8).map(|k| b >> k & 1 != 0));
         inputs.extend([a >= 128, data >= 128]);
@@ -140,13 +183,27 @@ pub fn verify(chip: &Tile, code: &[Ins], period: u64, limit: usize) -> Result<Re
             assert_eq!(get(p), expected[j], "decoder output {j} at {edge}");
         }
         assert_eq!(lit(&s, HALT_LAMP), get(q[STOP]), "HALT lamp at {edge}");
+        if clock.is_some() {
+            let (x, y, z) = LEVER;
+            assert_eq!(
+                s.powered(x - 1, y, z + 2),
+                Some(get(q[STOP])),
+                "clock inhibit at {edge}"
+            );
+        }
         let write = get(q[idx(WRITE_ENABLE)]);
         let store = get(q[idx(STORE)]);
         if m.halted {
             assert!(get(q[STOP]) && !write && !store);
+            assert_eq!(edge - 1, instructions + mispredictions + returns);
+            if clock.is_some() {
+                assert!(s.sim.is_quiescent(), "oscillator still active after HALT");
+            }
             return Ok(Report {
                 edges: edge - 1,
                 instructions,
+                mispredictions,
+                returns,
                 lamps,
                 elapsed,
             });
@@ -160,10 +217,28 @@ pub fn verify(chip: &Tile, code: &[Ins], period: u64, limit: usize) -> Result<Re
                 a: 0,
                 b: 0,
             });
-            let rhs = if op.op == Op::Ret {
-                15
-            } else {
-                op.b as usize & 15
+            // Independently check the speculative PC and the reason for
+            // each discarded fetch, including targets equal to PC + 1.
+            let prediction = match op.op {
+                Op::Jmp | Op::Call | Op::Jnc | Op::Jnz => op.b,
+                Op::Ret => 0,
+                _ => address.wrapping_add(1),
+            };
+            let miss = match op.op {
+                Op::Jz | Op::Jnz => m.z,
+                Op::Jc | Op::Jnc => m.c,
+                Op::Jn => m.n,
+                Op::Jv => m.v,
+                _ => false,
+            };
+            assert_eq!(pc, prediction, "speculative PC at {edge}");
+            assert_eq!(get(q[FLUSH]), miss || op.op == Op::Ret, "flush at {edge}");
+            mispredictions += usize::from(miss);
+            returns += usize::from(op.op == Op::Ret);
+            let rhs = match op.op {
+                Op::Ret => 15,
+                Op::Jmp | Op::Call | Op::Jnc | Op::Jnz => 0,
+                _ => op.b as usize & 15,
             };
             assert_eq!(a, m.regs[op.a as usize] as u64, "operand A at {edge}");
             assert_eq!(b, m.regs[rhs] as u64, "operand B at {edge}");

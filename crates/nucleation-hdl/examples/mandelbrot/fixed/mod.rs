@@ -1,5 +1,6 @@
 //! A fixed redstone processor. Software enters only at the program-bit
 //! positions of an already assembled machine.
+mod clock;
 mod decode;
 mod isa;
 mod memory;
@@ -13,15 +14,21 @@ use nucleation_hdl::Tile;
 use std::fs;
 use wire::{Board, WiringResult};
 
-fn board() -> WiringResult<Tile> {
+// The built-in cartridges and a full RAM walk were timed on this layout.
+const PERIOD: u64 = 336;
+
+fn board(clock: Option<u64>) -> WiringResult<Tile> {
     let mut b = Board(Tile::default());
-    b.core()?;
+    b.core(Some(decode::LITERALS))?;
     b.memory()?;
     b.taps(true)?;
     b.signs()?;
-    b.link(8, -82)?;
+    b.link(8, -38)?;
     b.fixed_control()?;
     b.fixed_feedback()?;
+    if let Some(period) = clock {
+        b.free_run(period)?;
+    }
     Ok(b.0)
 }
 
@@ -44,14 +51,17 @@ fn install(chip: &mut Tile, words: &[u64; 256]) -> WiringResult<usize> {
 }
 
 const HELP: &str = "mandelbrot --fixed [mandelbrot|fibonacci|sort|matrix|all|--asm FILE|--rom FILE]
-    [--period GT] [--max-edges N] [--emit-rom FILE] [--assemble-only]
+    [--period GT] [--external-clock] [--max-edges N] [--emit-rom FILE] [--assemble-only]
 Run physical redstone with a fixed instruction decoder and 256-word ROM.
+The on-board clock runs until HALT. Default 336 GT, in multiples of four.
+--external-clock drives a clock lever for exact timing probes.
 The default is Mandelbrot. Use all to swap programs on one authored board.
 ROM files contain 256 little-endian three-byte words. --assemble-only
 requires --emit-rom and skips simulation.";
 
 pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), String> {
-    let mut period = 560;
+    let mut period = PERIOD;
+    let mut external = false;
     let mut limit = 100_000;
     let mut emit = None;
     let mut selection = None;
@@ -62,6 +72,7 @@ pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), String> {
                 println!("{HELP}");
                 return Ok(());
             }
+            "--external-clock" => external = true,
             "--period" => {
                 period = args
                     .next()
@@ -127,8 +138,16 @@ pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     if assemble_only {
         return Ok(());
     }
-    let mut chip = board().map_err(|e| e.to_string())?;
+    let mut chip = board((!external).then_some(period)).map_err(|e| e.to_string())?;
     let (lo, hi) = chip.build.bounds();
+    println!(
+        "Clock source is {}",
+        if external {
+            "external"
+        } else {
+            "on-board with HALT feedback"
+        }
+    );
     println!(
         "Fixed CPU with {} blocks, {} × {} × {}, {period} game ticks per clock",
         chip.build.cells.len(),
@@ -138,7 +157,7 @@ pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     );
     for (name, bytes) in images {
         let code = load(&bytes)?;
-        let words = isa::image(&code)?;
+        let words = isa::fetch_words(&code)?;
         let changed = install(&mut chip, &words).map_err(|e| e.to_string())?;
         println!("{name} changed {changed} of 4352 program bits");
         let r = run::verify(&chip, &code, period, limit)?;
@@ -146,6 +165,8 @@ pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         let seconds = r.elapsed.as_secs_f64();
         println!("{name} halted after {} instructions and {} clocks ({ticks} GT). Display {:016x}. Hold verified.",
                  r.instructions,r.edges,r.lamps);
+        println!("Pipeline retired {:.3} instructions per clock. Conditional misses = {}, return bubbles = {}",
+            r.instructions as f64/r.edges as f64,r.mispredictions,r.returns);
         println!(
             "Rust simulation through HALT including verification took {seconds:.3} s ({:.0} TPS)",
             ticks as f64 / seconds

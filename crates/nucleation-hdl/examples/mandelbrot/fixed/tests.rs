@@ -3,7 +3,7 @@ use nucleation_hdl::pla::TORCH;
 
 #[test]
 fn only_the_program_bits_change() {
-    let mut chip = board().unwrap();
+    let mut chip = board(None).unwrap();
     let bits = program::patch(&[0; 256]).unwrap();
     assert_eq!(bits.len(), 256 * 17);
     let mut other = chip.build.cells.clone();
@@ -13,7 +13,7 @@ fn only_the_program_bits_change() {
     let ports = chip.inputs.clone();
     let outputs = chip.outputs.clone();
     for &(_, src) in PROGRAMS {
-        let words = isa::image(&assemble(src).unwrap()).unwrap();
+        let words = isa::fetch_words(&assemble(src).unwrap()).unwrap();
         install(&mut chip, &words).unwrap();
         assert_eq!(other.len() + bits.len(), chip.build.cells.len());
         assert!(other
@@ -34,7 +34,7 @@ fn only_the_program_bits_change() {
 fn clock(chip: &mut Tile, source: &str, period: u64, limit: usize) -> run::Report {
     let bytes = rom(&assemble(source).unwrap()).unwrap();
     let program = load(&bytes).unwrap();
-    install(chip, &isa::image(&program).unwrap()).unwrap();
+    install(chip, &isa::fetch_words(&program).unwrap()).unwrap();
     run::verify(chip, &program, period, limit).unwrap()
 }
 
@@ -65,7 +65,7 @@ fn high_addresses_flags_and_flushes() {
             last: HALT",
     );
     assert_eq!(assemble(&s).unwrap().len(), 256);
-    let mut chip = board().unwrap();
+    let mut chip = board(None).unwrap();
     let r = clock(&mut chip, &s, 560, 32);
     assert_eq!(r.lamps, 0x8000000000000080);
     // The fetch following address 255 wraps to zero. Check the link
@@ -84,23 +84,24 @@ fn high_addresses_flags_and_flushes() {
         + &"HALT\n".repeat(245)
         + "last: CALL show";
     let r = clock(&mut chip, &code, 340, 16);
-    assert_eq!(r.instructions, 9);
+    // JMP and CALL redirect immediately. Only the taken JZ flushes.
+    assert_eq!((r.instructions, r.edges), (9, 10));
     assert_eq!(r.lamps, 0);
 }
 
 #[test]
-#[ignore = "run all physical programs through HALT and one more clock"]
+#[ignore = "run all physical programs through HALT and one quiet period"]
 fn cartridges() {
-    let mut chip = board().unwrap();
+    let mut chip = board(Some(PERIOD)).unwrap();
     for &(name, src) in PROGRAMS {
         let (ins, edges, lamps) = match name {
-            "mandelbrot" => (5892, 6272, u64::from_be_bytes(crate::isa::golden())),
-            "fibonacci" => (135, 181, 0x1522375990e97962),
-            "sort" => (394, 456, 0x80cefc000125257f),
-            "matrix" => (741, 920, 0x25f160d4626d0d3f),
+            "mandelbrot" => (5892, 5972, u64::from_be_bytes(crate::isa::golden())),
+            "fibonacci" => (135, 153, 0x1522375990e97962),
+            "sort" => (394, 419, 0x80cefc000125257f),
+            "matrix" => (741, 832, 0x25f160d4626d0d3f),
             _ => unreachable!(),
         };
-        let r = clock(&mut chip, src, 560, edges + 1);
+        let r = clock(&mut chip, src, PERIOD, edges + 1);
         assert_eq!(
             (r.instructions, r.edges, r.lamps),
             (ins, edges, lamps),
@@ -131,6 +132,10 @@ fn indirect_read_at_the_top_of_ram() {
              CMP R4,R0
        done: ST R4,0xf0
              HALT";
-    let r = clock(&mut board().unwrap(), src, 360, 16);
-    assert_eq!((r.instructions, r.lamps), (15, 0xff00000000000000));
+    let r = clock(&mut board(Some(PERIOD)).unwrap(), src, PERIOD, 17);
+    // The not-taken JNC flushes the speculatively fetched store.
+    assert_eq!(
+        (r.instructions, r.edges, r.lamps),
+        (15, 16, 0xff00000000000000)
+    );
 }

@@ -124,7 +124,7 @@ impl Board {
 
         Ok(())
     }
-    pub fn core(&mut self) -> WiringResult {
+    pub fn core(&mut self, literal: Option<[i32; 8]>) -> WiringResult {
         let rf = Memory::register_file()
             .word_width(8)
             .depth(16)
@@ -170,16 +170,33 @@ impl Board {
         // Spread the ROM literal over eight heights. A CALL uses the
         // same conductors for its fixed link value. The final diode on
         // each source isolates the other drivers on the return word.
-        for i in 0..8 {
-            let x = IMM + 4 * i;
-            self.climb("literal", x, (BASE, FRONT), (i * 2, -23), true)?;
+        if let Some(columns) = literal {
+            // Unused columns between the ALU control wires face the
+            // return path. Carry the literal across the front of the ALU.
+            for (i, x) in columns.into_iter().enumerate() {
+                self.climb("literal", x, (BASE, FRONT), (i as i32 * 2, 21), true)?;
+            }
+            self.bus(
+                "write",
+                &[(columns[0] - 1, 20), (196, 20), (196, 9)],
+                false,
+                true,
+            )?;
+            for i in 0..8 {
+                self.on((196, 2 * i, 0), DUST)?;
+            }
+        } else {
+            for i in 0..8 {
+                let x = IMM + 4 * i;
+                self.climb("literal", x, (BASE, FRONT), (i * 2, -23), true)?;
+            }
+            self.bus(
+                "write",
+                &[(IMM + 31, -24), (205, -24), (205, 0), (196, 0)],
+                false,
+                false,
+            )?;
         }
-        self.bus(
-            "write",
-            &[(IMM + 31, -24), (205, -24), (205, 0), (196, 0)],
-            false,
-            false,
-        )?;
         self.bus(
             "write",
             &[(196, 0), (192, 0), (192, -18), (-18, -18), (-18, -1)],
@@ -242,8 +259,9 @@ impl Board {
             true,
         )?;
         self.replace((x, h, z), DUST)?;
-        for i in 0..2 {
-            let p = (50 + i * 2, h, 73);
+        let step = (x - 4 - 48).signum();
+        for i in 1..=2 {
+            let p = (48 + step * 2 * i, h, 73);
             let block = self
                 .0
                 .build
@@ -253,7 +271,7 @@ impl Board {
             if block != DUST {
                 return Err(err(format!("expected a clock wire at {p:?}")));
             }
-            *block = repeater("west").replace("delay=1", "delay=4");
+            *block = repeater(if step > 0 { "west" } else { "east" }).replace("delay=1", "delay=4");
             self.0.build.labels.remove(&p);
         }
         Ok(())

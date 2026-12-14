@@ -9,7 +9,9 @@ pub const ORIGIN: i32 = -112;
 pub const fn idx(x: i32) -> usize {
     ((x - ORIGIN) / 4) as usize
 }
-pub const WIDTH: usize = idx(IMM + 28) + 1;
+// Fit the immediate byte between the existing ALU control columns.
+pub const LITERALS: [i32; 8] = [128, 132, 136, 148, 152, 156, 160, 164];
+pub const WIDTH: usize = idx(MASK) + 1;
 pub const FETCH: usize = 0;
 pub const FLUSH: usize = 8;
 pub const STOP: usize = 9;
@@ -24,8 +26,8 @@ const ARITH: usize = 24;
 const MINUS: usize = 25;
 pub const VALID: usize = 26;
 
-// The first 26 register outputs feed the same numbered decoder
-// inputs. The remaining inputs come from the datapath and program ROM.
+// Inputs 0..7 receive the incrementer output. Inputs 8..25 are registered feedback.
+// The remaining inputs come from the datapath and program ROM.
 pub const NZ: usize = 26;
 pub const WIDE: usize = 27;
 pub const LINK: usize = 28;
@@ -41,22 +43,18 @@ type Test = Vec<(usize, bool)>;
 // A conditional branch uses the flags being written on this edge.
 // Z/N follow the current result. C is carry for ADD and no borrow
 // for SUB/CMP. All four flags are retained when UPDATE is low.
-fn flag(f: usize, want: bool) -> Vec<Test> {
-    let mut cases = vec![vec![(UPDATE, false), (f, want)]];
+fn flag(f: usize) -> Vec<Test> {
+    let mut cases = vec![vec![(UPDATE, false), (f, true)]];
     match f {
-        Z => cases.push(vec![(UPDATE, true), (NZ, !want)]),
-        N => cases.push(vec![(UPDATE, true), (SIGN_R, want)]),
+        Z => cases.push(vec![(UPDATE, true), (NZ, false)]),
+        N => cases.push(vec![(UPDATE, true), (SIGN_R, true)]),
         C => {
             for neg in [false, true] {
-                cases.push(vec![(ARITH, true), (MINUS, neg), (WIDE, want ^ neg)])
-            }
-            if !want {
-                cases.push(vec![(UPDATE, true), (ARITH, false)])
+                cases.push(vec![(ARITH, true), (MINUS, neg), (WIDE, !neg)])
             }
         }
         V => {
             // For subtraction the incoming sign of B is complemented.
-            assert!(want);
             for a in [false, true] {
                 for neg in [false, true] {
                     cases.push(vec![
@@ -74,7 +72,7 @@ fn flag(f: usize, want: bool) -> Vec<Test> {
     cases
 }
 fn instruction(op: Op) -> Test {
-    let code = isa::opcode(op).unwrap();
+    let code = isa::fetch_opcode(op);
     let mut tests = vec![(FLUSH, false), (STOP, false)];
     for bit in 0..5 {
         tests.push((INST + bit, code >> bit & 1 != 0))
@@ -94,46 +92,44 @@ pub fn decoder() -> Vec<Product> {
         rows.push(row)
     };
     let issue = [(FLUSH, false), (STOP, false)];
-    emit(&issue, &[VALID]);
+    emit(&[(FLUSH, false)], &[VALID]);
     emit(&[(STOP, true)], &[STOP]);
-    emit(&[(STOP, true)], &[VALID]);
-    // Every instruction speculates PC+1. Redirect on the following
-    // cycle while discarding the fetched word. CALL saves the same
-    // incremented byte in R15, including wraparound at address 255.
-    for i in 0..8 {
+    // One wire in the physical opcode predicts direct transfers and
+    // common loop branches. The other destination is retained for
+    // recovery. RET alone must wait for the register read.
+    let predict = INST + 4;
+    for (i, &column) in LITERALS.iter().enumerate() {
         emit(&[(STOP, true), (FETCH + i, true)], &[FETCH + i]);
         for (base, ret) in [(ALT, false), (LINK, true)] {
             emit(&[(FLUSH, true), (RET, ret), (base + i, true)], &[FETCH + i]);
         }
-        for call in [false, true] {
-            let mut carry = if call {
-                instruction(Call)
+        for taken in [false, true] {
+            let mut fallthrough = issue.to_vec();
+            fallthrough.push((predict, taken));
+            // CALL uses the incremented PC for its link. Other predicted
+            // transfers may also drive the literal bus since they disable
+            // register and memory writes and all other bus drivers.
+            let bits = if taken {
+                vec![ALT + i, idx(column)]
             } else {
-                issue.to_vec()
+                vec![FETCH + i]
             };
-            let bit = if call { idx(IMM) + i } else { FETCH + i };
-            for j in 0..i {
-                emit(
-                    &[carry.as_slice(), &[(FETCH + j, false), (FETCH + i, true)]].concat(),
-                    &[bit],
-                );
-                carry.push((FETCH + j, true));
+            fallthrough.push((FETCH + i, true));
+            emit(&fallthrough, &bits);
+            let mut target = vec![if taken { FETCH } else { ALT } + i];
+            // Only non-predicted instructions need B as an operand.
+            // RET has its own row selecting R15 on the same read port.
+            if !taken && i < 4 {
+                target.push(idx(READ_B) + i);
             }
-            carry.push((FETCH + i, false));
-            emit(&carry, &[bit]);
+            emit(
+                &[issue.as_slice(), &[(predict, taken), (B + i, true)]].concat(),
+                &target,
+            );
         }
-        // The low four operand bits also select read port B. A redirect
-        // uses the full operand while LDI sends it onto the writeback bus.
-        let mut op = issue.to_vec();
-        op.push((B + i, true));
-        let mut dest = vec![ALT + i];
-        if i < 4 {
-            dest.push(idx(READ_B) + i);
-        }
-        emit(&op, &dest);
         let mut literal = instruction(Ldi);
         literal.push((B + i, true));
-        emit(&literal, &[idx(IMM) + i]);
+        emit(&literal, &[idx(column)]);
         // LD and ST share an address bus. Their opcodes differ only in bit 0.
         let mut direct = instruction(Ld);
         direct.retain(|&(k, _)| k != INST);
@@ -147,20 +143,20 @@ pub fn decoder() -> Vec<Product> {
         );
     }
     for f in [Z, C, N, V] {
-        for test in flag(f, true) {
+        for test in flag(f) {
             emit(&test, &[f]);
         }
     }
-    for (op, f, want) in [
-        (Jz, Z, true),
-        (Jnz, Z, false),
-        (Jc, C, true),
-        (Jnc, C, false),
-        (Jn, N, true),
-        (Jv, V, true),
-    ] {
-        for test in flag(f, want) {
-            emit(&[instruction(op), test].concat(), &[FLUSH]);
+    // Pair complementary conditions with opposite predictions.
+    // JZ and JNZ both need correction when Z is set, and likewise
+    // JC and JNC when C is set. They differ only in the prediction bit.
+    for (op, f, paired) in [(Jz, Z, true), (Jc, C, true), (Jn, N, false), (Jv, V, false)] {
+        let mut branch = instruction(op);
+        if paired {
+            branch.retain(|&(k, _)| k != predict);
+        }
+        for test in flag(f) {
+            emit(&[branch.as_slice(), &test].concat(), &[FLUSH]);
         }
     }
     let w = idx(WRITE_ENABLE);
@@ -179,7 +175,6 @@ pub fn decoder() -> Vec<Product> {
         (St, vec![idx(STORE)]),
         (Ldr, vec![w, idx(LOAD), idx(INDIRECT)]),
         (Str, vec![idx(STORE), idx(INDIRECT)]),
-        (Jmp, vec![FLUSH]),
         (
             Call,
             vec![
@@ -203,9 +198,7 @@ pub fn decoder() -> Vec<Product> {
     ] {
         emit(&instruction(op), &pins);
     }
-    for op in [Call, Ret] {
-        emit(&instruction(op), &[FLUSH]);
-    }
+    emit(&instruction(Ret), &[FLUSH]);
     rows.sort_by_key(|(pins, out)| (!late(pins), std::cmp::Reverse(out.iter().rposition(|&v| v))));
     rows
 }
@@ -214,17 +207,16 @@ pub fn late(p: &[Option<bool>]) -> bool {
     p[NZ..INST].iter().any(Option::is_some)
 }
 // Physical pin columns relative to the left edge of the decoder.
-// ROM and PC lines enter at negative offsets. The other inputs sit
-// directly below the corresponding control or datapath outputs.
+// ROM outputs enter on the left. The incrementer sits on the PC axes.
+// Return-address bits cross under the square lookup on the right.
 pub fn columns() -> Vec<i32> {
     (0..INPUTS)
         .map(|i| match i {
-            0..8 => -18 - i as i32,
-            8..LINK => i as i32,
-            LINK..SIGN_A => (SIGN_A - 1 - i) as i32,
+            0..LINK => i as i32,
+            LINK..SIGN_A => (SIGN_A - 1 - i) as i32 + 49,
             SIGN_A => 29,
             SIGN_R => 28,
-            _ => i as i32 - INST as i32 - 17,
+            _ => INST as i32 - i as i32 - 1,
         })
         .collect()
 }
