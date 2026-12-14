@@ -4,7 +4,7 @@ use super::{
     core::*,
     decode::*,
     isa::{self, Ins, Op},
-    memory::{self, STORE},
+    memory::{self, MEMORY_CLOCK, STORE},
     program::HALT_LAMP,
 };
 use crate::isa::Machine;
@@ -47,7 +47,7 @@ fn check_storage(s: &Sim, m: &Machine, edge: usize) -> u64 {
         for z in [2, -2] {
             let got = (0..8)
                 .rev()
-                .fold(0u8, |v, k| v * 2 + read(s, (j as i32 * 4, k * 2, z)) as u8);
+                .fold(0u8, |v, k| v * 2 + read(s, (j as i32 * 3, k * 2, z)) as u8);
             assert_eq!(got, want, "R{j} copy {z} at {edge}");
         }
     }
@@ -145,11 +145,15 @@ pub fn verify(chip: &Tile, code: &[Ins], period: u64, limit: usize) -> Result<Re
         let data = val(&chip.inputs["file.data"]);
         let a = val(&chip.outputs["file.q0"]);
         let b = val(&chip.outputs["file.q1"]);
+        // A side tap next to a repeater can silently lose one bit.
+        // Check both endpoints even for instructions that bypass the ALU.
+        assert_eq!(val(&chip.inputs["alu.a"][..8]), a, "ALU A at {edge}");
+        assert_eq!(val(&chip.inputs["alu.b"][..8]), b, "ALU B at {edge}");
         let word = val(&chip.outputs["program.q"]);
 
         for j in 0..WIDTH {
             // These two columns are clock tracks through the control strip.
-            if ![idx(CLK), idx(RAMCLK)].contains(&j) {
+            if ![idx(CLK), idx(MEMORY_CLOCK)].contains(&j) {
                 assert_eq!(get(q[j]), expected[j], "registered control {j} at {edge}");
             }
         }

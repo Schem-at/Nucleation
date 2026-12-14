@@ -2,6 +2,7 @@
 //! CPU. Only wires enter this generator. There is no program parameter.
 use super::{
     core::*,
+    datapath::ALU,
     isa::{self, Op, Op::*},
     memory::*,
 };
@@ -10,8 +11,8 @@ pub const fn idx(x: i32) -> usize {
     ((x - ORIGIN) / 4) as usize
 }
 // Fit the immediate byte between the existing ALU control columns.
-pub const LITERALS: [i32; 8] = [128, 132, 136, 148, 152, 156, 160, 164];
-pub const WIDTH: usize = idx(MASK) + 1;
+pub const LITERALS: [i32; 8] = [112, 116, 120, 124, 128, 136, 140, 148];
+pub const WIDTH: usize = idx(LITERALS[7]) + 1;
 pub const FETCH: usize = 0;
 pub const FLUSH: usize = 8;
 pub const STOP: usize = 9;
@@ -160,16 +161,16 @@ pub fn decoder() -> Vec<Product> {
         }
     }
     let w = idx(WRITE_ENABLE);
-    let alu = idx(MASK);
-    let sub = idx(SUB);
+    let alu = idx(ALU.mask);
+    let sub = idx(ALU.sub);
     for (op, pins) in [
         (Halt, vec![STOP]),
         (Ldi, vec![w]),
-        (Mov, vec![w, alu, idx(COPY), idx(LOGIC)]),
+        (Mov, vec![w, alu, idx(ALU.copy), idx(ALU.logic)]),
         (Add, vec![w, alu, ARITH, UPDATE]),
         (Sub, vec![w, alu, ARITH, UPDATE, MINUS, sub]),
         (Cmp, vec![alu, ARITH, UPDATE, MINUS, sub]),
-        (Xor, vec![w, alu, UPDATE, idx(LOGIC)]),
+        (Xor, vec![w, alu, UPDATE, idx(ALU.logic)]),
         (Ld, vec![w, idx(LOAD)]),
         (St, vec![idx(STORE)]),
         (Ldr, vec![w, idx(LOAD), idx(INDIRECT)]),
@@ -212,7 +213,7 @@ pub fn columns() -> Vec<i32> {
     (0..INPUTS)
         .map(|i| match i {
             0..LINK => i as i32,
-            LINK..SIGN_A => (SIGN_A - 1 - i) as i32 + 50,
+            LINK..SIGN_A => (idx(ADDRESS) + i - LINK) as i32,
             SIGN_A => 29,
             SIGN_R => 28,
             _ => INST as i32 - i as i32 - 1,

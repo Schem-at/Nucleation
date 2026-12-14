@@ -6,15 +6,17 @@ use nucleation_hdl::pla::DUST;
 impl Board {
     pub fn signs(&mut self) -> WiringResult {
         // Take the result sign adjacent to the common register data input.
-        // Run the stairs down between the register file and the NZ tower
-        // and cross beneath both flag lines after the last step.
+        // Clear the return at Z=16, then drop between the register
+        // file and the NZ tower. Cross both flag wires from above.
         let x = -12;
-        let mut y = 14;
-        for z in 1..=74 {
-            if z % 15 == 1 {
+        self.rep((x, 14, 1), "north")?;
+        self.riser((x, 14, 2), 1, 0, 2)?;
+        let mut y = 16;
+        for z in 3..=78 {
+            if z % 16 == 15 {
                 self.rep((x, y, z), "north")?;
             } else {
-                let drop = (z - 2) % 15 < 12 && y > -42;
+                let drop = z > 18 && z % 16 < 13 && y > -29;
                 self.put((x, y - 1, z), if drop { FLOOR } else { GLASS })?;
                 self.put((x, y, z), DUST)?;
                 if drop {
@@ -22,19 +24,23 @@ impl Board {
                 }
             }
         }
+        // Use the first flat position on the last descent for the
+        // repeater. The decoder already supplies the input diode.
+        self.path("sign", &[(x, y, 78), (-2, y, 78), (-2, y, 81)], true, false)?;
         self.path(
             "sign",
             &[
-                (x, y, 74),
-                (-2, y, 74),
-                (-2, y, 99),
-                (0, y, 99),
-                (0, y, 100),
+                (-2, y, 81),
+                (-2, y, 83),
+                (-2, -42, 96),
+                (-2, -42, 99),
+                (0, -42, 99),
+                (0, -42, 100),
             ],
             true,
             false,
         )?;
-        self.rep((0, y, 101), "north")?;
+        self.on((0, -42, 101), DUST)?;
 
         self.path("sign", &[(66, 14, 6), (66, 14, 9)], true, true)?;
 

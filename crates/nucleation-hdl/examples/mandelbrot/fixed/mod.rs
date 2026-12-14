@@ -1,6 +1,7 @@
 //! A fixed redstone processor. Software enters only at the program-bit
 //! positions of an already assembled machine.
 mod clock;
+mod datapath;
 mod decode;
 mod isa;
 mod memory;
@@ -17,7 +18,7 @@ use std::fs;
 use wire::{Board, WiringResult};
 
 // The built-in cartridges and a full RAM walk were timed on this layout.
-const PERIOD: u64 = 320;
+const PERIOD: u64 = 312;
 
 fn board(clock: Option<u64>) -> WiringResult<Tile> {
     configured(clock, true)
@@ -25,12 +26,12 @@ fn board(clock: Option<u64>) -> WiringResult<Tile> {
 
 fn configured(clock: Option<u64>, square: bool) -> WiringResult<Tile> {
     let mut b = Board(Tile::default());
-    b.core(Some(decode::LITERALS))?;
+    b.fixed_core()?;
     b.memory(square)?;
     if square {
         b.peripheral()?;
     }
-    b.taps(true)?;
+    b.fixed_taps()?;
     b.signs()?;
     b.fixed_control()?;
     b.fixed_feedback()?;
@@ -61,7 +62,7 @@ fn install(chip: &mut Tile, words: &[u64; 256]) -> WiringResult<usize> {
 const HELP: &str = "mandelbrot --fixed [mandelbrot|fibonacci|sort|matrix|stairs|pascal|mandelbrot64|all|--asm FILE|--rom FILE]
     [--panel] [--plain-ram] [--period GT] [--external-clock] [--max-edges N] [--emit-rom FILE] [--assemble-only]
 Run physical redstone with a fixed instruction decoder and 256-word ROM.
-The on-board clock runs until HALT. Default 320 GT, in multiples of four.
+The on-board clock runs until HALT. Default 312 GT, in multiples of four.
 --panel connects the 64 by 64 shift display. The stairs, pascal and
 mandelbrot64 programs enable it automatically. --plain-ram omits the square device at 0xc1.
 --external-clock drives a clock lever for exact timing probes.

@@ -121,10 +121,10 @@ pub fn terms(rom: &[Ins]) -> WiringResult<Vec<Product>> {
         data[FLAGS] = arithmetic;
         data[ADDER] = adder;
         data[NEG] = matches!(op, Sub | Cmp);
-        data[idx(SUB)] = data[NEG];
-        data[idx(COPY)] = op == Mov;
-        data[idx(LOGIC)] = matches!(op, Mov | Xor);
-        data[idx(MASK)] = adder || matches!(op, Mov | Xor);
+        data[idx(LOCAL_ALU.sub)] = data[NEG];
+        data[idx(LOCAL_ALU.copy)] = op == Mov;
+        data[idx(LOCAL_ALU.logic)] = matches!(op, Mov | Xor);
+        data[idx(LOCAL_ALU.mask)] = adder || matches!(op, Mov | Xor);
         data[idx(SQUARE)] = op == Sqr;
         for bit in 0..4 {
             data[idx(DESTINATION - 4 * bit)] = target >> bit & 1 != 0;
@@ -263,7 +263,7 @@ impl Board {
         let lamp = HALT_LAMP;
         self.rep((lamp.0 + 1, BASE, FRONT), "east")?;
         self.put(lamp, "minecraft:redstone_lamp[lit=false]")?;
-        self.clock()?;
+        self.clock(RAMCLK)?;
         Ok(())
     }
     pub fn feedback(&mut self) -> WiringResult {

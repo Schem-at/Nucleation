@@ -1,7 +1,10 @@
 //! The instruction ROM faces the hardwired decoder across the fetch bus.
 //! A separate register strip clocks the execution controls and the next PC.
 use super::{core::*, decode::*, wire::*};
-use nucleation_hdl::{pla::repeater, ControlRom, RegisterStrip};
+use nucleation_hdl::{
+    pla::{repeater, DUST},
+    ControlRom, RegisterStrip,
+};
 
 pub const HALT_LAMP: (i32, i32, i32) = (ORIGIN + 4 * STOP as i32 - 2, BASE, FRONT);
 const ROM_Z: i32 = 19;
@@ -168,29 +171,22 @@ impl Board {
         let lamp = HALT_LAMP;
         self.rep((lamp.0 + 1, BASE, FRONT), "east")?;
         self.put(lamp, "minecraft:redstone_lamp[lit=false]")?;
-        self.clock()?;
+        self.clock(super::memory::MEMORY_CLOCK)?;
         Ok(())
     }
-    // Tap operand B before the RAM address mux. Nested bends above
-    // the data lines put each return bit halfway between two address
-    // columns. Six flights reach the decoder without crossing the
-    // square lookup or running back across the register file.
+    // B fans out towards positive Z, away from the indirect address
+    // gate. Keep the upper riser in the Z plane. One step sideways
+    // would pick up the neighbouring A store wire at Y=22.
     pub fn fixed_feedback(&mut self) -> WiringResult {
         for i in 0..8_i32 {
             let x = self.0.inputs["decode.addr"][LINK + i as usize].0 + 2;
-            let src = 64 + 3 * i;
             let y = i * 2;
-            let lane = -28 + 2 * i;
-            self.rep((src, y, -7), "south")?;
-            self.riser((src, y, -8), 1, 0, 14 - y)?;
-            self.rep((src, 14, -9), "south")?;
-            self.riser((src, 14, -10), 1, 0, 10)?;
-            self.path(
-                "link",
-                &[(src, 24, -10), (src, 24, lane), (x, 24, lane), (x, 24, 11)],
-                true,
-                true,
-            )?;
+            self.rep((x, y, -5), "north")?;
+            self.riser((x, y, -4), 1, 0, 14 - y)?;
+            self.rep((x, 14, -3), "north")?;
+            self.riser((x, 14, -2), 0, 1, 9)?;
+            self.on((x, 24, 0), DUST)?;
+            self.path("link", &[(x, 24, 0), (x, 24, 11)], true, true)?;
             let mut steps = vec![(x, 24, 11)];
             for k in 0..6 {
                 let h = 24 - k * 11;

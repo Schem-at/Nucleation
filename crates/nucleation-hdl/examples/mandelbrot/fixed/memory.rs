@@ -10,10 +10,11 @@ use nucleation_hdl::{
 };
 
 // These X positions are columns in the control register.
-pub const ADDRESS: i32 = 84;
-pub const INDIRECT: i32 = 116;
-pub const LOAD: i32 = 120;
-pub const STORE: i32 = 124;
+pub const MEMORY_CLOCK: i32 = 64;
+pub const ADDRESS: i32 = 68;
+pub const INDIRECT: i32 = 100;
+pub const LOAD: i32 = 56;
+pub const STORE: i32 = 60;
 
 const START: i32 = -58;
 const STEP: i32 = 32;
@@ -320,7 +321,7 @@ impl Board {
             self.riser((x, -31, z), 0, -1, level + 31)?;
             self.control_line(x, 10 + 4 * i, z, level)?;
         }
-        for (x, dx, z) in [(RAMCLK, 3, -23), (STORE, 6, -27)] {
+        for (x, dx, z) in [(MEMORY_CLOCK, 3, -23), (STORE, 6, -27)] {
             self.climb("ram", x, (BASE, FRONT), (-31, z + 1), true)?;
             self.riser((x, -31, z), 0, -1, 6)?;
             self.control_line(x, dx, z, CONTROL_Y)?;
@@ -332,7 +333,7 @@ impl Board {
     fn databus(&mut self) -> WiringResult {
         for i in 0..8 {
             let h = 2 * i;
-            let x = 92 + 4 * i;
+            let x = ADDRESS + 4 * i;
             self.rep((x, h, 5), "south")?;
             self.riser((x, h, 4), 1, 0, 14 - h)?;
             self.rep((x, 14, 3), "south")?;
@@ -402,8 +403,6 @@ impl Board {
         Ok(())
     }
     pub fn memory(&mut self, socket: bool) -> WiringResult {
-        // Bridge the gap reserved for the compact local memory.
-        self.bus("a", &[(70, 6), (132, 6)], true, false)?;
         let tile = Memory::ram()
             .word_width(8)
             .depth(32)

@@ -17,10 +17,29 @@ pub const READ_B: i32 = 40;
 pub const CLK: i32 = 20;
 pub const RAMCLK: i32 = 80;
 pub const IMM: i32 = 208;
-pub const COPY: i32 = 144;
-pub const SUB: i32 = 140;
-pub const LOGIC: i32 = 168;
-pub const MASK: i32 = 180;
+// The local-memory board leaves room for the display between the
+// file and the ALU. The banked board has a shorter operand channel.
+pub struct AluColumns {
+    pub x: i32,
+    pub sub: i32,
+    pub copy: i32,
+    pub logic: i32,
+    pub mask: i32,
+}
+
+impl AluColumns {
+    pub const fn at(x: i32) -> Self {
+        Self {
+            x,
+            sub: x - 16,
+            copy: x - 12,
+            logic: x + 12,
+            mask: x + 24,
+        }
+    }
+}
+
+pub const LOCAL_ALU: AluColumns = AluColumns::at(156);
 pub const SQUARE: i32 = 68;
 
 impl Board {
@@ -58,13 +77,13 @@ impl Board {
         }
         Ok(())
     }
-    fn controls(&mut self) -> WiringResult {
+    fn controls(&mut self, pins: &AluColumns) -> WiringResult {
         self.bank_controls()?;
         // Deliver the three scalar ALU controls to their original lever contacts.
         for (x, name, dx, dz) in [
-            (SUB, "sub", -1, 0),
-            (COPY, "copy", -1, 0),
-            (LOGIC, "logic", 0, -1),
+            (pins.sub, "sub", -1, 0),
+            (pins.copy, "copy", -1, 0),
+            (pins.logic, "logic", 0, -1),
         ] {
             let (tx, ty, tz) = self.0.inputs[&format!("alu.{name}")][0];
             let (a, b) = (tx + 2 * dx, tz + 2 * dz);
@@ -92,7 +111,7 @@ impl Board {
     }
     // Invert an active-high select once for the entire column. One glass stair
     // serves all eight side taps, each restored to full strength.
-    fn gate(&mut self, name: &str, col: i32, z: i32) -> WiringResult {
+    pub fn gate(&mut self, name: &str, col: i32, z: i32) -> WiringResult {
         let x = col + 2;
         self.climb(name, col, (BASE, FRONT), (-15, z + 1), true)?;
         for dy in -15..0 {
@@ -124,81 +143,63 @@ impl Board {
 
         Ok(())
     }
-    pub fn core(&mut self, literal: Option<[i32; 8]>) -> WiringResult {
-        let rf = Memory::register_file()
-            .word_width(8)
-            .depth(16)
-            .build()?
-            .tile()?;
+    pub fn execution_units(&mut self, registers: Memory, pins: &AluColumns) -> WiringResult {
+        let rf = registers.word_width(8).depth(16).build()?.tile()?;
         self.0.place("file", &rf, (0, 0, 0))?;
         let alu = Alu::new().word_width(9).build()?.tile()?;
-        self.0.place("alu", &mirror(alu, 1, -1), (156, 0, 3))?;
+        self.0.place("alu", &mirror(alu, 1, -1), (pins.x, 0, 3))?;
         // The extra zero-extended slice exposes carry for ADD and borrow for SUB.
         for key in ["alu.a", "alu.b"] {
             let p = self.0.inputs[key][8];
             self.0.build.cells.remove(&p);
         }
+        self.controls(pins)
+    }
+
+    pub fn local_core(&mut self) -> WiringResult {
+        self.execution_units(Memory::register_file(), &LOCAL_ALU)?;
         self.bus("a", &[(61, 6), (70, 6)], true, false)?;
         self.bus("b", &[(61, -6), (144, -6), (144, 0), (148, 0)], true, true)?;
         self.bus("a", &[(132, 6), (142, 6), (142, 3), (148, 3)], true, true)?;
         self.bus("result", &[(171, 0), (182, 0), (182, 4)], true, true)?;
-        self.gate("block_alu", MASK, 5)?;
+        self.gate("block_alu", LOCAL_ALU.mask, 5)?;
         self.bus(
             "result",
             &[(182, 5), (182, 8), (196, 8), (196, 1)],
             true,
             true,
         )?;
-        if literal.is_none() {
-            let lookup = Lookup::new(|x| {
-                let v = x as i8 as i32;
-                ((v * v + 8) / 16).min(127) as u8
-            })
-            .build()?
-            .tile()?;
-            self.0
-                .place("square", &mirror(lookup, -1, 1), (74, 0, 50))?;
-            self.bus("sqr_input", &[(70, 6), (70, 11)], true, true)?;
-            self.gate("block_square", SQUARE, 12)?;
-            self.bus(
-                "sqr_input",
-                &[(70, 12), (70, 15), (77, 15), (77, 50), (74, 50)],
-                true,
-                true,
-            )?;
-            let sx = self.0.outputs["square.q"][0].0;
-            self.bus("square", &[(sx, 50), (-18, 50), (-18, 1)], true, true)?;
-        }
+        let lookup = Lookup::new(|x| {
+            let v = x as i8 as i32;
+            ((v * v + 8) / 16).min(127) as u8
+        })
+        .build()?
+        .tile()?;
+        self.0
+            .place("square", &mirror(lookup, -1, 1), (74, 0, 50))?;
+        self.bus("sqr_input", &[(70, 6), (70, 11)], true, true)?;
+        self.gate("block_square", SQUARE, 12)?;
+        self.bus(
+            "sqr_input",
+            &[(70, 12), (70, 15), (77, 15), (77, 50), (74, 50)],
+            true,
+            true,
+        )?;
+        let sx = self.0.outputs["square.q"][0].0;
+        self.bus("square", &[(sx, 50), (-18, 50), (-18, 1)], true, true)?;
         // Spread the ROM literal over eight heights. A CALL uses the
         // same conductors for its fixed link value. The final diode on
         // each source isolates the other drivers on the return word.
-        if let Some(columns) = literal {
-            // Unused columns between the ALU control wires face the
-            // return path. Carry the literal across the front of the ALU.
-            for (i, x) in columns.into_iter().enumerate() {
-                self.climb("literal", x, (BASE, FRONT), (i as i32 * 2, 21), true)?;
-            }
-            self.bus(
-                "write",
-                &[(columns[0] - 1, 20), (196, 20), (196, 9)],
-                false,
-                true,
-            )?;
-            for i in 0..8 {
-                self.on((196, 2 * i, 0), DUST)?;
-            }
-        } else {
-            for i in 0..8 {
-                let x = IMM + 4 * i;
-                self.climb("literal", x, (BASE, FRONT), (i * 2, -23), true)?;
-            }
-            self.bus(
-                "write",
-                &[(IMM + 31, -24), (205, -24), (205, 0), (196, 0)],
-                false,
-                false,
-            )?;
+        for i in 0..8 {
+            let x = IMM + 4 * i;
+            self.climb("literal", x, (BASE, FRONT), (i * 2, -23), true)?;
         }
+        self.bus(
+            "write",
+            &[(IMM + 31, -24), (205, -24), (205, 0), (196, 0)],
+            false,
+            false,
+        )?;
         self.bus(
             "write",
             &[(196, 0), (192, 0), (192, -18), (-18, -18), (-18, -1)],
@@ -206,7 +207,6 @@ impl Board {
             true,
         )?;
         self.bus("data", &[(-19, 0), (-5, 0)], false, true)?;
-        self.controls()?;
         Ok(())
     }
 
@@ -231,10 +231,10 @@ impl Board {
     }
     // The two memories capture on the first pulse. Delay the control
     // register until both memory write windows have closed.
-    pub fn clock(&mut self) -> WiringResult {
+    pub fn clock(&mut self, ram_clock: i32) -> WiringResult {
         self.input("clk", LEVER)?;
         self.on((48, -51, 92), DUST)?;
-        for (x, step) in [(CLK, 1), (RAMCLK, -1)] {
+        for (x, step) in [(CLK, 1), (ram_clock, -1)] {
             self.path("clk", &[(48, -51, 92), (x + 4 * step, -51, 92)], true, true)?;
             // The first stair climbs 13 blocks, the second climbs four.
             // A single repeater between them restores full power, delivering
