@@ -89,6 +89,28 @@ fn high_addresses_flags_and_flushes() {
     assert_eq!(r.lamps, 0);
 }
 
+// A stride of 73 is coprime to 256. Exercise every PC value and
+// the 255 to 0 carry while the oscillator is running. The high bit
+// runs alongside the HALT feedback and must never inhibit the clock.
+#[test]
+#[ignore = "clock every PC value on the physical processor"]
+fn all_fetch_addresses_without_bubbles() {
+    let mut words = vec![String::from("HALT"); 256];
+    let mut pc = 0u8;
+    for _ in 1..256 {
+        let next = pc.wrapping_add(73);
+        words[pc as usize] = format!("JMP {next}");
+        pc = next;
+    }
+    let r = clock(
+        &mut board(Some(PERIOD)).unwrap(),
+        &words.join("\n"),
+        PERIOD,
+        257,
+    );
+    assert_eq!((r.instructions, r.edges, r.lamps), (256, 256, 0));
+}
+
 #[test]
 #[ignore = "run all physical programs through HALT and one quiet period"]
 fn cartridges() {
@@ -138,4 +160,72 @@ fn indirect_read_at_the_top_of_ram() {
         (r.instructions, r.edges, r.lamps),
         (15, 16, 0xff00000000000000)
     );
+}
+
+// Visit adjacent words on successive iterations, cross every bank
+// boundary and read back in reverse. The verifier compares every latch
+// on every clock, including cycles where a neighbour must remain still.
+#[test]
+#[ignore = "write and read all 256 physical bytes"]
+fn walk_banked_ram() {
+    let src = "LDI R1,1
+              LDI R2,0x35
+              LDI R0,0
+       write: MOV R4,R0
+              XOR R4,R2
+              STR R4,R0
+              ADD R0,R1
+              JNC write
+        read: SUB R0,R1
+              LDR R4,R0
+              XOR R4,R2
+              CMP R4,R0
+              JNZ fail
+              CMP R0,R5
+              JNZ read
+              HALT
+        fail: LDI R4,0xff
+              ST R4,0xf0
+              HALT";
+    let r = clock(&mut board(Some(PERIOD)).unwrap(), src, PERIOD, 3335);
+    assert_eq!(
+        (r.instructions, r.edges, r.lamps),
+        (3076, 3334, 0xc5c4c7c6c1c0c3c2)
+    );
+}
+
+// For every conditional opcode, make one correct prediction and one
+// incorrect prediction. Test immediate and retained flags. Both a
+// predicted target and predicted fallthrough contain forbidden writes.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "clock physical branches in release mode")]
+fn recover_both_directions_without_writes() {
+    let src = "LDI R0,127
+               LDI R1,1
+               ADD R0,R1
+               JV neg
+               ST R1,0xf0
+          neg: JN check
+               LDI R0,0
+        check: JC poison
+               JZ poison
+               JNZ nc
+       poison: ST R1,0xf0
+               HALT
+           nc: JNC eq
+               HALT
+           eq: CMP R1,R1
+               JNC poison
+               JNZ poison
+               JC zero
+               ST R1,0xf0
+         zero: JZ clear
+               HALT
+        clear: JN poison
+               JV poison
+               ST R0,0xf7
+               HALT";
+    let r = clock(&mut board(Some(PERIOD)).unwrap(), src, PERIOD, 25);
+    assert_eq!((r.instructions, r.edges, r.lamps), (18, 24, 0x80));
+    assert_eq!((r.mispredictions, r.returns), (6, 0));
 }
