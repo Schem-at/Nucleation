@@ -18,7 +18,7 @@ use std::fs;
 use wire::{Board, WiringResult};
 
 // The built-in cartridges and a full RAM walk were timed on this layout.
-const PERIOD: u64 = 312;
+const PERIOD: u64 = 256;
 
 fn board(clock: Option<u64>) -> WiringResult<Tile> {
     configured(clock, true)
@@ -62,7 +62,7 @@ fn install(chip: &mut Tile, words: &[u64; 256]) -> WiringResult<usize> {
 const HELP: &str = "mandelbrot --fixed [mandelbrot|fibonacci|sort|matrix|stairs|pascal|mandelbrot64|all|--asm FILE|--rom FILE]
     [--panel] [--plain-ram] [--period GT] [--external-clock] [--max-edges N] [--emit-rom FILE] [--assemble-only]
 Run physical redstone with a fixed instruction decoder and 256-word ROM.
-The on-board clock runs until HALT. Default 312 GT, in multiples of four.
+The on-board clock runs until HALT. Use a multiple of four game ticks.
 --panel connects the 64 by 64 shift display. The stairs, pascal and
 mandelbrot64 programs enable it automatically. --plain-ram omits the square device at 0xc1.
 --external-clock drives a clock lever for exact timing probes.
@@ -82,7 +82,7 @@ pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--help" | "-h" => {
-                println!("{HELP}");
+                println!("{HELP}\nThe default clock period is {PERIOD} game ticks.");
                 return Ok(());
             }
             "--panel" => panel = true,

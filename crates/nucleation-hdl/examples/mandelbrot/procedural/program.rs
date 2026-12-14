@@ -263,7 +263,7 @@ impl Board {
         let lamp = HALT_LAMP;
         self.rep((lamp.0 + 1, BASE, FRONT), "east")?;
         self.put(lamp, "minecraft:redstone_lamp[lit=false]")?;
-        self.clock(RAMCLK)?;
+        self.clock(RAMCLK, 4)?;
         Ok(())
     }
     pub fn feedback(&mut self) -> WiringResult {

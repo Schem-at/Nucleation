@@ -171,7 +171,9 @@ impl Board {
         let lamp = HALT_LAMP;
         self.rep((lamp.0 + 1, BASE, FRONT), "east")?;
         self.put(lamp, "minecraft:redstone_lamp[lit=false]")?;
-        self.clock(super::memory::MEMORY_CLOCK)?;
+        // Two repeaters at delay two retain four game ticks of margin
+        // beyond the register file's address hold requirement.
+        self.clock(super::memory::MEMORY_CLOCK, 2)?;
         Ok(())
     }
     // B fans out towards positive Z, away from the indirect address

@@ -289,7 +289,7 @@ impl Board {
     }
     // The two memories capture on the first pulse. Delay the control
     // register until both memory write windows have closed.
-    pub fn clock(&mut self, ram_clock: i32) -> WiringResult {
+    pub fn clock(&mut self, ram_clock: i32, phase_delay: u8) -> WiringResult {
         self.input("clk", LEVER)?;
         self.on((48, -51, 92), DUST)?;
         for (x, step) in [(CLK, 1), (ram_clock, -1)] {
@@ -320,6 +320,9 @@ impl Board {
         )?;
         self.replace((x, h, z), DUST)?;
         let step = (x - 4 - 48).signum();
+        // Let the register and RAM write pulses close before the next
+        // instruction changes the write destination and enable.
+        let delay = format!("delay={phase_delay}");
         for i in 1..=2 {
             let p = (48 + step * 2 * i, h, 73);
             let block = self
@@ -331,7 +334,7 @@ impl Board {
             if block != DUST {
                 return Err(err(format!("expected a clock wire at {p:?}")));
             }
-            *block = repeater(if step > 0 { "west" } else { "east" }).replace("delay=1", "delay=4");
+            *block = repeater(if step > 0 { "west" } else { "east" }).replace("delay=1", &delay);
             self.0.build.labels.remove(&p);
         }
         Ok(())

@@ -344,11 +344,32 @@ fn opposite_banks_back_to_back() {
                LDR R3,R0
                ST R3,0xf0
                HALT";
-    let r = clock(&mut board(Some(PERIOD)).unwrap(), src, PERIOD, 10);
+    let mut chip = board(Some(PERIOD)).unwrap();
+    let r = clock(&mut chip, src, PERIOD, 10);
     assert_eq!(
         (r.instructions, r.edges, r.lamps),
         (9, 9, 0xff00000000000000)
     );
+
+    // Repeat the seventh edge at tick resolution. The load must change
+    // all eight data bits with at least 12 GT to spare while leaving
+    // the two ALU flag taps undisturbed.
+    let mut sim = nucleation_hdl::verify::simulate(&chip.build, 5000).unwrap();
+    sim.sim.discard_recording();
+    let (x, y, z) = chip.inputs["osc.enable"][0];
+    sim.use_block(x, y, z);
+    sim.run_gt(4 + 6 * PERIOD);
+    let data = &chip.inputs["file.data"];
+    let addr = &chip.inputs["decode.addr"];
+    let flags = [addr[decode::NZ], addr[decode::SIGN_R]];
+    assert_eq!(run::sample(&sim, data), 0);
+    for t in 0..PERIOD {
+        assert_eq!(run::sample(&sim, &flags), 0, "load drove flags at {t}");
+        if t + 12 >= PERIOD {
+            assert_eq!(run::sample(&sim, data), 0xff, "late far load at {t}");
+        }
+        sim.run_gt(1);
+    }
 }
 
 // The RAM decoder selects the device on both direct and indirect reads.
