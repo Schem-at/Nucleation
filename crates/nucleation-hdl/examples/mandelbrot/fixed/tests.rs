@@ -235,6 +235,36 @@ fn recover_both_directions_without_writes() {
     assert_eq!((r.mispredictions, r.returns), (6, 0));
 }
 
+// The top of each B tower passes between A wires. An outward step
+// here used to power B[0] from A[1] even though the B source was low.
+// Check opposite and alternating words through both taps and the ALU.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "clock the complete data loop in release mode"
+)]
+fn store_and_return_taps_are_isolated() {
+    let src = "LDI R0,255
+               LDI R1,0
+               LDI R2,0xaa
+               LDI R3,0x55
+               XOR R0,R1
+               STR R0,R1
+               STR R2,R0
+               STR R3,R2
+               STR R1,R3
+               LDR R4,R0
+               LDR R5,R2
+               ADD R4,R5
+               ST R4,0xf0
+               HALT";
+    let r = clock(&mut board(Some(PERIOD)).unwrap(), src, PERIOD, 15);
+    assert_eq!(
+        (r.instructions, r.edges, r.lamps),
+        (14, 14, 0xff00000000000000)
+    );
+}
+
 // Switch from the nearest store to a far indirect read without a
 // spare cycle. This also changes all eight address and data lines.
 #[test]
@@ -296,5 +326,31 @@ fn square_is_an_optional_mmio_read_path() {
         assert_eq!(chip.outputs.contains_key("square.q"), socket);
         let report = clock(&mut chip, src, PERIOD, 22);
         assert_eq!((report.edges, report.lamps), (21, expected));
+    }
+}
+
+// Alternate complementary addresses without a bubble. Every bank uses
+// both ends of both read rails. The second pass toggles alternating data
+// bits instead of driving an entire word high, exposing adjacent shorts.
+#[test]
+#[ignore = "clock 32 pairs of back-to-back indirect stores and loads twice"]
+fn complementary_bank_edges() {
+    use std::fmt::Write;
+    let mut chip = board(Some(PERIOD)).unwrap();
+    for (high, low) in [(0xff, 0), (0xaa, 0x55)] {
+        let mut source = format!("LDI R0,{high}\nLDI R1,{low}\n");
+        for bank in 0..8 {
+            for offset in [31, 30, 1, 0] {
+                let a = bank * 32 + offset;
+                writeln!(source, "LDI R4,{a}\nLDI R5,{}", 255 - a).unwrap();
+                source.push_str("STR R0,R4\nSTR R1,R5\nLDR R6,R4\nLDR R7,R5\nXOR R6,R7\n");
+            }
+        }
+        source.push_str("ST R6,0xf0\nHALT");
+        let r = clock(&mut chip, &source, PERIOD, 229);
+        assert_eq!(
+            (r.instructions, r.edges, r.lamps),
+            (228, 228, 0xff00000000000000)
+        );
     }
 }
