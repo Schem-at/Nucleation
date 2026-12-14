@@ -5,13 +5,16 @@ use std::collections::BTreeMap;
 mod alu;
 mod arithmetic;
 mod array;
+mod banked;
 mod cache;
+mod control;
 mod feedback;
 mod infer;
 mod memory;
 mod multiplier;
 
 pub use alu::Alu;
+pub use banked::Banked;
 pub use cache::Cache;
 pub use infer::InferredMemory;
 pub use memory::Memory;

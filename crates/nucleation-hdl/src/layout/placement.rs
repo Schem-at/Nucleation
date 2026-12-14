@@ -235,13 +235,14 @@ pub(super) fn between_panels(
         edges,
         (!pins.is_empty()).then_some(&bounds),
         None,
+        5,
     )
 }
 
 /// Return minimum corners of padded cells, in caller order. Pins are fixed
 /// vertices 0..pins.len(), with cells immediately following them.
 pub(super) fn place(pins: &[Point], sizes: &[Point], edges: &[(usize, usize)]) -> Vec<Point> {
-    solve(pins, sizes, edges, None, None)
+    solve(pins, sizes, edges, None, None, 5)
 }
 
 /// Edges arrive in topological order, followed by the register D and
@@ -282,6 +283,7 @@ pub(super) fn timed(
     sizes: &[Point],
     edges: &[(usize, usize)],
     regs: usize,
+    passes: usize,
 ) -> Vec<Point> {
     // The clock is balanced after routing. Its star is not a data
     // dependency and otherwise attracts every register to the front.
@@ -291,7 +293,7 @@ pub(super) fn timed(
         .filter(|&(u, _)| u != pins.len() - 1)
         .collect();
     let weights = timing_weights(pins.len(), sizes.len(), regs, &data);
-    solve(pins, sizes, &data, None, Some(&weights))
+    solve(pins, sizes, &data, None, Some(&weights), passes)
 }
 
 fn solve(
@@ -300,6 +302,7 @@ fn solve(
     edges: &[(usize, usize)],
     panel: Option<&Panel>,
     weights: Option<&[usize]>,
+    passes: usize,
 ) -> Vec<Point> {
     let p = pins.len();
     let n = sizes.len();
@@ -411,9 +414,6 @@ fn solve(
     // Commit frontier-connected cells first. In pass 0 weight committed
     // neighbors and pins above provisional seeds, and probe exits around the
     // heaviest placed neighbors as well as the barycentre and seed.
-    // The timing-driven order already clusters the longest data paths.
-    // Limit refinement of the large graph to one reverse and forward sweep.
-    let passes = if weights.is_some() { 3 } else { 5 };
     for pass in 0..passes {
         let mut changed = false;
         let mut previous = None;

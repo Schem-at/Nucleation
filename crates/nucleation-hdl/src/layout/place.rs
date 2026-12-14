@@ -49,6 +49,7 @@ pub(super) struct Search {
 
 pub(super) struct Graph {
     pub(super) rear: bool,
+    pub(super) fixed: bool,
     pub grid: Grid,
     pub carries: carry::Carries,
     pub(super) cells: Vec<Cell>,
@@ -528,6 +529,7 @@ pub(super) fn netlist(
     let mut graph = Graph {
         enabled: BTreeMap::new(),
         rear: false,
+        fixed: false,
         carries: carry::Carries::default(),
         grid,
         cells: vec![],
@@ -749,6 +751,18 @@ impl Graph {
             }
             // Enough room for fixed escape stubs on every terminal.
             // Vary panel clearance first, then widen one horizontal axis.
+            // A fixed memory interface needs more clearance at the
+            // front. Start with one extra refinement pass, then trade
+            // local packing for earlier clock branches on wider grids.
+            (None, Grid::Stacked) if self.fixed => &[
+                ((2, 2, 2), 4),
+                ((2, 2, 2), 3),
+                ((2, 2, 3), 3),
+                ((3, 2, 3), 4),
+                ((3, 2, 2), 3),
+                ((2, 2, 3), 4),
+            ]
+            .map(Trial::regular),
             (None, Grid::Stacked) => &[
                 ((2, 2, 2), 3),
                 ((2, 2, 2), 2),
@@ -853,7 +867,17 @@ impl Graph {
             map.place(self, pins, &sizes, trial, &mut placement.runs)
         } else {
             let mut pos = if timed {
-                placement::timed(pins, &sizes, &self.edges, self.registers.len())
+                placement::timed(
+                    pins,
+                    &sizes,
+                    &self.edges,
+                    self.registers.len(),
+                    if self.fixed && trial.spacing == (2, 2, 2) {
+                        4
+                    } else {
+                        3
+                    },
+                )
             } else {
                 placement::place(pins, &sizes, &self.edges)
             };
@@ -867,6 +891,7 @@ impl Graph {
         let inputs = comp.pis.len() - self.registers.len();
         let mut rear_pins;
         let mut space = Space::new(self.grid);
+        space.early_clock = self.fixed && trial.spacing.2 == 3;
         let pins = if self.rear {
             let end = pos
                 .iter()

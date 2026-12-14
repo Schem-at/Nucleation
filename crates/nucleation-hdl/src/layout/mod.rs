@@ -64,7 +64,7 @@ fn put(b: &mut Build, p: Point, s: &str) -> Result<(), HdlError> {
     Ok(())
 }
 
-fn pins(parsed: &blif::Blif, layout: &PortLayout) -> Result<Vec<Point>, HdlError> {
+fn pins(parsed: &blif::Blif, layout: &PortLayout, fixed: bool) -> Result<Vec<Point>, HdlError> {
     let mut ports = BTreeSet::new();
     let mut used = BTreeSet::new();
     let mut cols = BTreeSet::new();
@@ -85,6 +85,11 @@ fn pins(parsed: &blif::Blif, layout: &PortLayout) -> Result<Vec<Point>, HdlError
     }
     if let Some(n) = layout.keys().find(|k| !ports.contains(k)) {
         return Err(HdlError::Layout(format!("unknown pin {n}")));
+    }
+    if fixed {
+        // Physical tile connections reserve tracks even where another
+        // row or column carries no pins. Leave zero at the tile origin.
+        return Ok(positions.into_iter().map(|(x, y)| (1, y, 2 * x)).collect());
     }
     let rank = |values: BTreeSet<i32>| {
         values
@@ -141,7 +146,7 @@ pub fn plan_blif(
     layout: &PortLayout,
     options: &PlanOptions,
 ) -> Result<(Compiled, PlanReport), HdlError> {
-    compile_panel(text, name, layout, options, None, false)
+    compile_panel(text, name, layout, options, None, false, false)
 }
 
 /// Plan two regions of repeated logic with a protected channel between them.
@@ -161,7 +166,7 @@ pub fn plan_lanes(
     lanes: &LaneLayout,
     options: &PlanOptions,
 ) -> Result<(Compiled, PlanReport), HdlError> {
-    compile_panel(text, name, layout, options, Some(lanes), false)
+    compile_panel(text, name, layout, options, Some(lanes), false, false)
 }
 
 /// Plan a lane layout with a second panel on the opposite side.
@@ -177,7 +182,29 @@ pub fn plan_lanes_rear(
     lanes: &LaneLayout,
     options: &PlanOptions,
 ) -> Result<(Compiled, PlanReport), HdlError> {
-    compile_panel(text, name, layout, options, Some(lanes), true)
+    compile_panel(text, name, layout, options, Some(lanes), true, false)
+}
+
+// The attaching tile defines a six-block grid on the front face.
+pub(crate) fn plan_socket(
+    text: &str,
+    layout: &PortLayout,
+) -> Result<(Compiled, PlanReport), HdlError> {
+    if layout
+        .values()
+        .any(|&(x, y)| x.unsigned_abs() > 1024 || y.unsigned_abs() > 1024)
+    {
+        return Err(HdlError::Layout("socket pin outside routing grid".into()));
+    }
+    compile_panel(
+        text,
+        "logic",
+        layout,
+        &PlanOptions::default(),
+        None,
+        false,
+        true,
+    )
 }
 
 fn compile_panel(
@@ -187,6 +214,7 @@ fn compile_panel(
     options: &PlanOptions,
     lanes: Option<&LaneLayout>,
     rear: bool,
+    fixed: bool,
 ) -> Result<(Compiled, PlanReport), HdlError> {
     let parsed = blif::parse_blif(text)?;
     let clock_net = crate::seq_checks(&parsed)?;
@@ -200,7 +228,7 @@ fn compile_panel(
             "a primary input is also driven by logic".into(),
         ));
     }
-    let mut pins = pins(&parsed, layout)?;
+    let mut pins = pins(&parsed, layout, fixed)?;
     let mut inputs = parsed.inputs.clone();
     if let Some(clk) = &clock_net {
         let i = inputs.iter().position(|p| p == clk).unwrap();
@@ -231,7 +259,9 @@ fn compile_panel(
     // For large sequential networks, start with a packed, timing-driven
     // placement. Repeated blind retries of tight, unreserved cells are
     // expensive here, and a nine-block panel pitch can exceed world height.
-    let grids: &[Grid] = if lanes.is_some() {
+    let grids: &[Grid] = if fixed {
+        &[Grid::Stacked]
+    } else if lanes.is_some() {
         &[Grid::Compact, Grid::Stacked, Grid::Standard]
     } else if clock_net.is_some() && nodes.len() + parsed.latches.len() >= 512 {
         &[Grid::Stacked, Grid::Standard]
@@ -270,6 +300,7 @@ fn compile_panel(
                     enabled,
                 },
             )?;
+            graph.fixed = fixed;
             let lane_map = match lanes
                 .map(|spec| lanes::Map::new(spec, &graph, &pins, &inputs, &parsed))
                 .transpose()

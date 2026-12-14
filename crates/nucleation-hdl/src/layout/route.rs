@@ -55,6 +55,7 @@ pub(super) struct Space {
     pub grid: Grid,
     /// Clock net ID for the packed, timing-driven placement.
     pub(super) timed_clock: Option<u32>,
+    pub(super) early_clock: bool,
     /// Maps occupied lattice voxel to FIXED (gates/ports/escapes) or owning net_id.
     occupied: FastMap<Point, u32>,
     /// Maps blocked (voxel, dx, dz) direction to FIXED or owning net_id.
@@ -180,7 +181,9 @@ impl Space {
     fn branch_bias(&self, net_id: u32) -> i32 {
         // Clock skew has a hard trim limit. Long data paths benefit
         // from an earlier branch too, with less pressure on congestion.
-        if self.rear.is_some() || self.timed_clock == Some(net_id) {
+        if self.early_clock && self.timed_clock == Some(net_id) {
+            32
+        } else if self.rear.is_some() || self.timed_clock == Some(net_id) {
             24
         } else if self.timed_clock.is_some() {
             16
