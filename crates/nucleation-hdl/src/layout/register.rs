@@ -60,6 +60,78 @@ pub(super) fn register(vid: String, init: u8) -> Result<Cell, HdlError> {
     })
 }
 
+/// Local write enable. CLOCK, write data and enable sit at
+/// (-3,1,0), (-3,1,3) and (-3,1,6). The balanced clock tap and slave
+/// timing are identical to the standalone register. The selector drives
+/// the master directly at (1,1,6), and Q returns along the far edge
+/// through one isolating repeater into the selector's hold input.
+pub(super) const ENABLED_D: Point = (1, 1, 6);
+pub(super) const SELECT_GT: u32 = 4;
+
+pub(super) fn enabled(vid: String, init: u8, active_low: bool) -> Result<Cell, HdlError> {
+    let mut cell = register(vid, init)?;
+    let mut b = Build::default();
+    let mirror = super::orient::Frame {
+        origin: (0, 0, 0),
+        forward: (1, 0, 0),
+        side: (0, 0, -1),
+    };
+    // Copy only the coupled master, slave and locks. The master data
+    // lead, output block and Q buffer are unnecessary at this pitch.
+    for (p @ (x, y, z), block) in cell.b.cells {
+        if !(-1..=3).contains(&x) || z > 4 || (x == 3 && z == 0) {
+            continue;
+        }
+        let q = (x + 3, y, 6 - z);
+        put(&mut b, q, &mirror.state(&block))?;
+        if let Some(label) = cell.b.labels.remove(&p) {
+            b.labels.insert(q, label);
+        }
+    }
+    for ((x, y, z), state) in super::place::selector_body()?.cells {
+        if (x < 0 && z == 0) || (x == 2 && z == 3) {
+            continue;
+        }
+        put(&mut b, (x, y, 9 - z), &mirror.state(&state))?;
+    }
+    // Swapping the select repeater and inverter negates enable
+    // without adding another gate or changing either data path.
+    if active_low {
+        b.cells.remove(&(-1, 0, 7));
+        b.cells.insert((-1, 0, 5), "minecraft:gray_concrete".into());
+        b.cells.insert((-1, 1, 5), repeater("south"));
+        b.cells.insert(
+            (-1, 1, 7),
+            "minecraft:redstone_wall_torch[facing=south,lit=true]".into(),
+        );
+    }
+    let mut line = |x, z, label: &str, state: &str| -> Result<(), HdlError> {
+        put(&mut b, (x, 0, z), "minecraft:gray_concrete")?;
+        put(&mut b, (x, 1, z), state)?;
+        if state == DUST {
+            b.labels.insert((x, 1, z), label.into());
+        }
+        Ok(())
+    };
+    for x in -2..=4 {
+        line(x, 0, "clk", DUST)?;
+    }
+    line(4, 1, "clk", DUST)?;
+    for z in 7..=9 {
+        line(6, z, "q", DUST)?;
+    }
+    for x in 2..=5 {
+        line(x, 9, "q", DUST)?;
+    }
+    line(1, 9, "q", &repeater("east"))?;
+    cell.b = b;
+    cell.strength = 15;
+    cell.pitch = 1;
+    cell.span = (3, 0, 3);
+    cell.output = (2, 0, 2);
+    Ok(cell)
+}
+
 /// Each tap starts with an isolating repeater. Increase its delay, then
 /// substitute additional repeaters for dust on the reserved straight run.
 /// One redstone tick is two game ticks. Refuse any residual clock skew.
@@ -67,13 +139,13 @@ pub(super) fn balance(
     grid: super::Grid,
     b: &mut Build,
     arrivals: &HashMap<Point, u32>,
-    sinks: &[Point],
+    sinks: &[(Point, super::orient::Frame)],
 ) -> Result<u32, HdlError> {
-    let max = sinks.iter().map(|p| arrivals[p]).max().unwrap_or(0);
-    for p in sinks {
+    let max = sinks.iter().map(|(p, _)| arrivals[p]).max().unwrap_or(0);
+    for (p, frame) in sinks {
         let mut rt = max - arrivals[p] + 1;
         for dx in 1..=TRIM {
-            let pos = offset(grid.at(*p), (dx, 0, 0));
+            let pos = offset(grid.at(*p), frame.along((dx, 0, 0)));
             let delay = rt.min(4);
             if delay == 0 {
                 break;
@@ -85,7 +157,9 @@ pub(super) fn balance(
             if state != DUST {
                 return Err(HdlError::Layout("obstructed clock trim run".into()));
             }
-            *state = repeater("west").replace("delay=1", &format!("delay={delay}"));
+            *state = frame
+                .state(&repeater("west"))
+                .replace("delay=1", &format!("delay={delay}"));
             b.labels.remove(&pos);
             rt -= delay;
         }
@@ -157,6 +231,84 @@ mod tests {
                             );
                         }
                         old = next;
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn enabled_register_stores_only_selected_writes() {
+        for init in [0, 1] {
+            for level in [2, 15] {
+                let left = -3 - (15 - level);
+                let mut b = Build::default();
+                for y in [0, 2] {
+                    let cell = enabled("local".into(), init, false).unwrap();
+                    for (p, s) in cell.b.cells {
+                        put(&mut b, offset(p, (0, y, 0)), &s).unwrap();
+                    }
+                    for z in [0, 3, 6] {
+                        put(
+                            &mut b,
+                            (left - 2, y + 1, z),
+                            "minecraft:lever[face=wall,facing=west,powered=false]",
+                        )
+                        .unwrap();
+                        put(&mut b, (left - 1, y + 1, z), "minecraft:orange_concrete").unwrap();
+                        for x in left..=-3 {
+                            put(&mut b, (x, y, z), "minecraft:orange_concrete").unwrap();
+                            put(&mut b, (x, y + 1, z), DUST).unwrap();
+                        }
+                    }
+                    b.cells.insert((-2, y + 1, 0), repeater("west"));
+                    put(&mut b, (6, y, 6), "minecraft:stone").unwrap();
+                    put(&mut b, (6, y + 1, 6), DUST).unwrap();
+                }
+                let mut sim = simulate(&b, 1000).unwrap();
+                sim.sim.discard_recording();
+                let mut held = [init as i32; 2];
+                let mut prev = 0;
+                for n in 0..=128 {
+                    let pins = (n ^ (n >> 1) ^ (n >> 3)) & 15;
+                    for i in 0..4 {
+                        if (prev ^ pins) & (1 << i) != 0 {
+                            sim.use_block(left - 2, 1 + 2 * (i / 2), 3 + 3 * (i % 2));
+                        }
+                    }
+                    prev = pins;
+                    sim.run_gt(SELECT_GT as u64);
+                    for (row, old) in held.iter_mut().enumerate() {
+                        let y = 1 + 2 * row as i32;
+                        let data = (pins >> (2 * row)) & 1;
+                        let next = if pins & (2 << (2 * row)) == 0 {
+                            *old
+                        } else {
+                            data
+                        };
+                        assert_eq!(
+                            sim.power(6, y, 6),
+                            15 * *old,
+                            "preset init={init} level={level} {pins:b} row={row} n={n}"
+                        );
+                        assert_eq!(
+                            sim.power(1, y, 6) > 0,
+                            next != 0,
+                            "input init={init} level={level} {pins:b} row={row} n={n}"
+                        );
+                        sim.use_block(left - 2, y, 0);
+                        for gt in 1..=16 {
+                            sim.run_gt(1);
+                            if gt == 8 {
+                                sim.use_block(left - 2, y, 0);
+                            }
+                            let expected = if gt < 2 + TAP_TO_Q_GT { *old } else { next };
+                            assert_eq!(
+                                sim.power(6, y, 6),
+                                15 * expected,
+                                "output init={init} level={level} pins={pins:b} row={row} n={n} gt={gt}"
+                            );
+                        }
+                        *old = next;
                     }
                 }
             }

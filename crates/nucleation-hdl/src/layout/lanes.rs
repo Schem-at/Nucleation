@@ -60,14 +60,20 @@ pub(super) struct Trial {
     extra_columns: i32,
     toward_panel: i32,
     control_gap: i32,
+    pair_columns: bool,
 }
 
 impl Trial {
+    pub(super) fn minimum_spacing(self) -> Point {
+        let (x, y, z) = self.spacing;
+        (x - i32::from(self.pair_columns), y, z)
+    }
     pub fn regular((spacing, clearance): (Point, i32)) -> Self {
         // Trade one track on the panel side for one on the control side.
         Self {
             spacing,
             clearance,
+            pair_columns: false,
             extra_columns: 0,
             toward_panel: 0,
             control_gap: clearance.max(4 - clearance),
@@ -93,6 +99,7 @@ pub(super) struct Map {
     anchor_z: i32,
     buses: Vec<Vec<usize>>,
     slots: [Vec<Vec<usize>>; 2],
+    local_feedback: bool,
 }
 impl Map {
     pub fn new(
@@ -203,7 +210,10 @@ impl Map {
             }
             buses.push(drivers);
         }
+        let local_feedback =
+            g.grid == super::Grid::Compact && g.enabled.keys().any(|&k| groups[k].is_some());
         Ok(Self {
+            local_feedback,
             groups,
             rows: anchors.iter().map(|p| p.1).collect(),
             anchor_z: dz,
@@ -220,6 +230,7 @@ impl Map {
         let square = Trial {
             spacing: (1, 0, 1),
             clearance: 2,
+            pair_columns: false,
             extra_columns: 0,
             toward_panel: bundle,
             control_gap: 0,
@@ -244,9 +255,26 @@ impl Map {
                 toward_panel: 1,
                 ..open
             };
-            // Leave a track for the incoming data at the rear. Moving
-            // the bus toward the controls gives a second escape pattern.
-            if rear {
+            if self.local_feedback {
+                // A local write path leaves room to bring neighboring
+                // columns closer. Reserve a wider opening between pairs
+                // so signals from the control cluster can change planes.
+                let paired = Trial {
+                    toward_panel: 2,
+                    pair_columns: true,
+                    ..if rear { open } else { tight }
+                };
+                let centered = Trial {
+                    toward_panel: 0,
+                    ..tight
+                };
+                if rear {
+                    trials.extend([tight, paired, centered, open]);
+                } else {
+                    trials.extend([paired, tight, centered, open]);
+                }
+            } else if rear {
+                // Leave a track for the incoming data at the rear.
                 trials.extend([
                     open,
                     Trial {
@@ -322,6 +350,15 @@ impl Map {
         // Register slots are constrained to a contiguous band. Reserve
         // their full width only in rows they can occupy. Every other row
         // only has to fit the widest movable gate on either side.
+        // A local hold path removes the need for a feedback column on
+        // the input side. Seat the bank by the panel to shorten its clock.
+        let start = |count: usize, cols: usize| {
+            if self.local_feedback {
+                0
+            } else {
+                ((rows as usize - count.div_ceil(cols)) / 2) * cols
+            }
+        };
         let mut widths = vec![0; rows as usize];
         for slots in &self.slots {
             let cols = slots.len().div_ceil(widths.len());
@@ -334,7 +371,7 @@ impl Map {
                     pitch[fixed] = pitch[fixed].max(sizes[k].0);
                 }
             }
-            let first = (widths.len() - count.div_ceil(cols)) / 2 * cols;
+            let first = start(count, cols);
             for (i, w) in widths.iter_mut().enumerate() {
                 let begin = i * cols;
                 let end = begin + cols;
@@ -344,6 +381,13 @@ impl Map {
                 if begin < first || end > first + count {
                     *w = (*w).max(pitch[0]);
                 }
+            }
+        }
+        if trial.pair_columns {
+            // Keep the wide gap toward the output panel with rear
+            // inputs, or toward the scalar controls with front inputs.
+            for w in widths.iter_mut().skip(usize::from(g.rear)).step_by(2) {
+                *w -= 1;
             }
         }
         let mut x = front;
@@ -452,7 +496,7 @@ impl Map {
             let mut free: Vec<_> = (0..sites.len()).collect();
             free.sort_by_key(|&i| (!fixed[i], i));
             let count = fixed.iter().filter(|&&v| v).count();
-            free.rotate_right(((rows as usize - count.div_ceil(cols)) / 2) * cols);
+            free.rotate_right(start(count, cols));
             let mut cell = sites.clone();
             for (&i, &site) in free.iter().zip(&sites) {
                 cell[i] = site;
@@ -524,7 +568,7 @@ impl Map {
             .collect();
         let remaining: Vec<_> = other.iter().map(|&k| sizes[k]).collect();
 
-        let controls = if g.rear {
+        let controls = if g.rear || trial.pair_columns {
             placement::between_panels(&anchors, &remaining, &edges)
         } else {
             placement::place(&anchors, &remaining, &edges)

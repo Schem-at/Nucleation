@@ -59,6 +59,8 @@ pub(super) struct Graph {
     pub(super) edges: Vec<(usize, usize)>,
     outputs: Vec<Driver>,
     pub(super) registers: Vec<Option<u8>>,
+    // Register index to the original mux's D signal ID.
+    pub(super) enabled: BTreeMap<usize, String>,
 }
 #[derive(Default)]
 pub(super) struct Placement {
@@ -296,7 +298,7 @@ fn selector_inputs() -> Result<Build, HdlError> {
     Ok(b)
 }
 
-fn selector(vid: String, ins: Vec<String>) -> Result<Cell, HdlError> {
+pub(super) fn selector_body() -> Result<Build, HdlError> {
     let mut b = selector_inputs()?;
     for z in [2, 4] {
         put(&mut b, (0, 1, z), "minecraft:red_concrete")?;
@@ -305,10 +307,14 @@ fn selector(vid: String, ins: Vec<String>) -> Result<Cell, HdlError> {
         row(&mut b, 1, z, DUST)?;
     }
     row(&mut b, 2, 3, DUST)?;
+    Ok(b)
+}
+
+fn selector(vid: String, ins: Vec<String>) -> Result<Cell, HdlError> {
     Ok(Cell {
         vid,
         ins,
-        b,
+        b: selector_body()?,
         halves: None,
         pitch: 1,
         gate_gt: 4,
@@ -411,15 +417,91 @@ fn cell(vid: String, ins: Vec<String>, tt: &[bool], grid: Grid) -> Result<Cell, 
     })
 }
 
+// A hold mux is local only when the latch is its sole consumer.
+// Keep externally selected D nets, including explicit lane cuts, separate.
+pub(super) struct Enable<'a> {
+    write: &'a String,
+    select: &'a String,
+    active_low: bool,
+}
+
+pub(super) fn enables<'a>(
+    nodes: &'a [(String, Node)],
+    regs: &'a [crate::blif::Latch],
+    outputs: &[String],
+    lanes: Option<&super::LaneLayout>,
+) -> HashMap<&'a str, Enable<'a>> {
+    if regs.is_empty() {
+        return HashMap::new();
+    }
+    let mut reserved: HashSet<_> = outputs
+        .iter()
+        .chain(nodes.iter().flat_map(|(_, node)| &node.0))
+        .collect();
+    if let Some(lanes) = lanes {
+        reserved.extend(lanes.buses.iter().flatten());
+        reserved.extend(lanes.regions.iter().flatten().flatten());
+    }
+    let mut drivers = HashMap::new();
+    for l in regs {
+        if drivers.insert(&l.input, &l.output).is_some() {
+            reserved.insert(&l.input);
+        }
+    }
+    let mut result = HashMap::new();
+    for (name, (args, tt, _)) in nodes {
+        let Some(&q) = drivers.get(name) else {
+            continue;
+        };
+        // A required Q bus must reach every consumer through its
+        // trunk. Feeding back inside the cell would bypass that route.
+        if reserved.contains(name)
+            || lanes.is_some_and(|l| l.buses.iter().flatten().any(|s| s == q))
+        {
+            continue;
+        }
+        let Some(order) = selector_ports(tt) else {
+            continue;
+        };
+        let [low, select, high] = order.map(|i| &args[i]);
+        let (write, active_low) = if low == q {
+            (high, false)
+        } else if high == q {
+            (low, true)
+        } else {
+            continue;
+        };
+        result.insert(
+            name.as_str(),
+            Enable {
+                write,
+                select,
+                active_low,
+            },
+        );
+    }
+    result
+}
+
+pub(super) struct Mapping<'a> {
+    pub grid: Grid,
+    pub lanes: Option<&'a super::LaneLayout>,
+    pub enabled: &'a HashMap<&'a str, Enable<'a>>,
+}
+
 pub(super) fn netlist(
     comp: &Compiler,
     nodes: &[(String, Node)],
     consts: &HashMap<String, u8>,
     pins: &[Point],
     regs: &[crate::blif::Latch],
-    grid: Grid,
-    lanes: Option<&super::LaneLayout>,
+    mapping: Mapping<'_>,
 ) -> Result<Graph, HdlError> {
+    let Mapping {
+        grid,
+        lanes,
+        enabled,
+    } = mapping;
     let mut live: HashSet<&str> = comp.pos.iter().map(String::as_str).collect();
     live.extend(regs.iter().map(|l| l.input.as_str()));
     for (name, (args, _, _)) in nodes.iter().rev() {
@@ -444,6 +526,7 @@ pub(super) fn netlist(
         .flat_map(|p| p.halves.map(String::as_str))
         .collect::<HashSet<_>>();
     let mut graph = Graph {
+        enabled: BTreeMap::new(),
         rear: false,
         carries: carry::Carries::default(),
         grid,
@@ -464,15 +547,24 @@ pub(super) fn netlist(
         } else {
             let reg = &regs[i - inputs];
             graph.ranges.insert(n.clone(), i - inputs..i - inputs + 1);
+            let vid = comp.vid(n, 1);
             graph
                 .cells
-                .push(register::register(comp.vid(n, 1), reg.init_bit())?);
+                .push(if let Some(en) = enabled.get(reg.input.as_str()) {
+                    graph.enabled.insert(i - inputs, comp.vid(&reg.input, 1));
+                    register::enabled(vid, reg.init_bit(), en.active_low)?
+                } else {
+                    register::register(vid, reg.init_bit())?
+                });
             pins.len() + i - inputs
         };
         drivers.insert(n, (id, comp.vid(n, 1), 0));
     }
     for (n, (args, tt, _)) in nodes {
-        if !live.contains(n.as_str()) || consumed.contains(n.as_str()) {
+        if !live.contains(n.as_str())
+            || consumed.contains(n.as_str())
+            || enabled.contains_key(n.as_str())
+        {
             continue;
         }
         if tt == &[false, true] {
@@ -565,6 +657,18 @@ pub(super) fn netlist(
     // so a feedback edge never recurses through the logical evaluator.
     for (k, l) in regs.iter().enumerate() {
         let id = pins.len() + k;
+        if let Some(en) = enabled.get(l.input.as_str()) {
+            graph.registers.push(None);
+            graph.edges.push((pins.len() - 1, id));
+            graph.cells[k].ins.push(CLOCK.into());
+            for n in [en.write, en.select] {
+                let (src, driver, depth) = &drivers[n];
+                graph.depth = graph.depth.max(depth + 1);
+                graph.edges.push((*src, id));
+                graph.cells[k].ins.push(driver.clone());
+            }
+            continue;
+        }
         let tie = consts.get(&l.input).copied();
         let (src, d) = if tie.is_some() {
             (id, String::new())
@@ -671,7 +775,7 @@ impl Graph {
                 .map(|(hi, lo)| (i64::from(hi) - i64::from(lo) + 1) as u64)
                 .product();
             let candidate = Candidate {
-                spacing,
+                spacing: trial.minimum_spacing(),
                 clearance,
                 blocks: placed.build.cells.len(),
                 volume,
@@ -698,6 +802,11 @@ impl Graph {
                 report.critical_path = std::mem::take(&mut placed.critical_path);
                 report.sites = std::mem::take(&mut placed.sites);
                 report.runs = std::mem::take(&mut placed.runs);
+                report.enabled_registers = self
+                    .enabled
+                    .keys()
+                    .map(|&k| self.cells[k].vid.clone())
+                    .collect();
                 best = Some(placed);
             }
             if options.objective == Objective::FirstFit {
@@ -772,6 +881,7 @@ impl Graph {
             map.align(self, &pos, &mut frames);
         }
         let b = &mut placement.build;
+        let mut clock_taps = Vec::new();
         let mut nets = BTreeMap::<String, Net>::new();
         for (i, &p) in pins.iter().enumerate() {
             let (x, y, z) = self.grid.at(p);
@@ -866,13 +976,21 @@ impl Graph {
                     placement
                         .probes
                         .insert(format!("dff{k}.q"), self.grid.at(out));
-                    placement
-                        .probes
-                        .insert(format!("dff{k}.d"), offset(self.grid.at(p), (1, 0, 0)));
-                    let clock_pin = self.grid.at(f.at(c.input(1)));
-                    placement
-                        .probes
-                        .insert(format!("dff{k}.clk"), offset(clock_pin, (7, 0, 0)));
+                    let (d, clock) = if let Some(signal) = self.enabled.get(&k) {
+                        let d = offset(anchor, f.along(register::ENABLED_D));
+                        placement.probes.insert(signal.clone(), d);
+                        b.labels.insert(d, signal.clone());
+                        (d, 0)
+                    } else {
+                        (offset(self.grid.at(p), (1, 0, 0)), 1)
+                    };
+                    placement.probes.insert(format!("dff{k}.d"), d);
+                    let clock_pin = f.at(c.input(clock));
+                    clock_taps.push((clock_pin, f));
+                    placement.probes.insert(
+                        format!("dff{k}.clk"),
+                        offset(self.grid.at(clock_pin), f.along((7, 0, 0))),
+                    );
                     if let Some(value) = self.registers[k] {
                         put(
                             b,
@@ -905,6 +1023,11 @@ impl Graph {
                 }
             }
             space.port(out, f.along((-1, 0, 0)));
+            if self.enabled.contains_key(&k) {
+                // The feedback lead and clock inverter flank this Q port.
+                space.port(out, f.side);
+                space.port(out, f.along((0, 0, -1)));
+            }
             if c.halves.is_some() {
                 // Keep the output ramp free of side exits.
                 space.port(out, f.side);
@@ -940,8 +1063,8 @@ impl Graph {
         jobs.sort_by_key(|(_, n)| std::cmp::Reverse(n.sinks.len()));
         let mut branch = space.route_all(b, &jobs)?;
         super::lanes::mark_runs(b, &placement.runs)?;
-        if let Some((_, net)) = jobs.iter().find(|(label, _)| label == CLOCK) {
-            placement.clock_delay_gt = register::balance(self.grid, b, &branch, &net.sinks)?;
+        if !clock_taps.is_empty() {
+            placement.clock_delay_gt = register::balance(self.grid, b, &branch, &clock_taps)?;
         }
         for d in branch.values_mut() {
             *d *= 2;
@@ -1024,6 +1147,25 @@ impl Graph {
         for (k, tie) in self.registers.iter().enumerate() {
             if tie.is_none() {
                 let reg = &self.cells[k];
+                if self.enabled.contains_key(&k) {
+                    // Q recirculates locally through the same selector as
+                    // the external data input. Each path ends at master D.
+                    for (source, port) in [
+                        (&reg.vid, reg.output),
+                        (&reg.ins[1], reg.input(1)),
+                        (&reg.ins[2], reg.input(2)),
+                    ] {
+                        let end = connect(
+                            source,
+                            format!("dff{k}.d"),
+                            frames[k].at(port),
+                            register::SELECT_GT,
+                            &arrivals,
+                        );
+                        longest = longest.max(Some(end));
+                    }
+                    continue;
+                }
                 let end = connect(
                     &reg.ins[0],
                     format!("dff{k}.d"),

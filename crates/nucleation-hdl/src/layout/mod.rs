@@ -129,7 +129,10 @@ pub fn compile_blif_with_layout(
 
 /// Route a nonempty pin layout with explicit objectives. Evaluates a fixed
 /// portfolio of shapes and returns the selected design and its timing report.
-/// A failed search means the portfolio did not meet the constraints.
+/// A private mux selecting feedback or new data can join its latch as an
+/// enabled register. See [`PlanReport::enabled_registers`] for the selected
+/// physical implementation. A failed search means the portfolio did not
+/// meet the constraints.
 pub fn plan_blif(
     text: &str,
     name: &str,
@@ -146,7 +149,9 @@ pub fn plan_blif(
 /// Adjacent ascending stages of `G | (P & C)` can share a carry-cancel
 /// tower on the four-block grid. See [`PlanReport::carry_stacks`] for
 /// the selected tap groups. Timing arcs list the physical inputs to each
-/// tap, including inputs shared with lower taps.
+/// tap, including inputs shared with lower taps. Scored objectives compare
+/// local write enables with separate feedback selectors. [`Objective::FirstFit`]
+/// tries the separate selectors first to retain established lane timing.
 pub fn plan_lanes(
     text: &str,
     name: &str,
@@ -229,30 +234,55 @@ fn compile_panel(
         &[Grid::Standard]
     };
     let mut search = place::Search::default();
-    for &grid in grids {
-        let pins: Vec<_> = pins
-            .iter()
-            .map(|&(x, y, z)| (x, y * grid.row_steps(), z))
-            .collect();
-        let mut graph =
-            place::netlist(&comp, &nodes, &consts, &pins, &parsed.latches, grid, lanes)?;
-        let lane_map = match lanes
-            .map(|spec| lanes::Map::new(spec, &graph, &pins, &inputs, &parsed))
-            .transpose()
-        {
-            Ok(m) => m,
-            Err(e) => {
-                search.last_error = Some(e);
-                continue;
+    // Feedback changes the shape of the register band, so the most
+    // compact cell need not produce the shortest clock or smallest chip.
+    // Keep the established lane geometry first. A free placement starts
+    // with local feedback. Skip duplicate searches if no register matches.
+    let separate = Default::default();
+    let folded = place::enables(&nodes, &parsed.latches, &comp.pos, lanes);
+    let variants: &[_] = if folded.is_empty() {
+        &[&separate]
+    } else if lanes.is_some() {
+        &[&separate, &folded]
+    } else {
+        &[&folded, &separate]
+    };
+    'variants: for &enabled in variants {
+        for &grid in grids {
+            let pins: Vec<_> = pins
+                .iter()
+                .map(|&(x, y, z)| (x, y * grid.row_steps(), z))
+                .collect();
+            let mut graph = place::netlist(
+                &comp,
+                &nodes,
+                &consts,
+                &pins,
+                &parsed.latches,
+                place::Mapping {
+                    grid,
+                    lanes,
+                    enabled,
+                },
+            )?;
+            let lane_map = match lanes
+                .map(|spec| lanes::Map::new(spec, &graph, &pins, &inputs, &parsed))
+                .transpose()
+            {
+                Ok(m) => m,
+                Err(e) => {
+                    search.last_error = Some(e);
+                    continue;
+                }
+            };
+            if let Some(map) = &lane_map {
+                graph.carries.connect(map, &mut graph.cells)?;
+                graph.rear = rear && !inputs.is_empty();
             }
-        };
-        if let Some(map) = &lane_map {
-            graph.carries.connect(map, &mut graph.cells)?;
-            graph.rear = rear && !inputs.is_empty();
-        }
-        graph.build(&comp, &pins, options, lane_map.as_ref(), &mut search);
-        if search.best.is_some() && options.objective == Objective::FirstFit {
-            break;
+            graph.build(&comp, &pins, options, lane_map.as_ref(), &mut search);
+            if search.best.is_some() && options.objective == Objective::FirstFit {
+                break 'variants;
+            }
         }
     }
     let mut report = search.report;
