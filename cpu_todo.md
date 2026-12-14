@@ -2,7 +2,35 @@
 
 The benchmark drives development of Nucleation's Rust planner. The library should accept a circuit, constraints, and designer-defined components. Programs, machine registers, instruction decoding, and display conventions belong in examples. A design only counts as a working CPU after its physical redstone executes a program with branches and observable results. An emulator alone cannot pass that test.
 
-## A 256-tick clock and shorter memory routes
+## Fold the register file toward the ALU
+
+The [fixed board](crates/nucleation-hdl/examples/mandelbrot/README.md#data-and-control-layout) now takes writeback on the same face as both reads. The old 160-block route passed the whole bank, turned twice and came back to a west-side input. The 91-block route enters from the east. Even and odd bits spread apart only where the two returns have to cross the outgoing buses. The arithmetic return crosses A and the RAM return crosses B. These are procedural routes in the example. The folded memory layout itself is reusable.
+
+| Physical measurement | Previous | Folded |
+| --- | ---: | ---: |
+| Direct A, B and ALU return including supports | 2,992 | 2,192 |
+| ALU to register input per bit, blocks | 160 | 91 |
+| ALU to register input, game ticks | 30 | 18 |
+| A through ADD with B at zero, game ticks | 50 | 38 |
+| A or B to ALU, game ticks | 4 | 4 |
+| Bank 7 output diode to register input, blocks | 348 | 267 or 269 |
+| Same return, game ticks | 56 | 44 |
+| Opposite-bank load after rising edge, game ticks | 244 | 234 |
+| Square output to register input, game ticks | 18 | 22 |
+| Clock period, game ticks | 256 | 252 |
+| CPU including square | 418,941 | 419,355 |
+| CPU with panel | 576,439 | 576,853 |
+
+- [x] Add [folded memory](crates/nucleation-hdl/src/hardware/memory.rs) with a westbound data rail, two independent reads and the same three-block word pitch. Verify both register copies. For a 16-word tile the data input needs 14 ticks of setup and 30 of hold. Address and enable need 8 and 22. The shortest measured address hold on the board was 24 ticks.
+- [x] Probe all 64 RAM paths over four transitions each. The shift east cuts the longest return by 12 ticks and adds four to banks 0 and 1. The CPU bounds stay at 380 × 100 × 244. The reduction of 800 blocks on the three direct buses is offset by 1,214 more elsewhere, including MMIO, flag feedback, operand taps and register controls.
+- [x] Add [timing regressions](crates/nucleation-hdl/examples/mandelbrot/fixed/tests.rs) for individual bits, the complete ADD loop and the late immediate following a branch miss. The last case reduces a 262-clock bank test to seven clocks. At 248 ticks decoder output 65 was low on edge four. At 252 the full far-bank test delivered the final literal bit to the issue register at tick 250. The local issue clock rises 24 ticks after the oscillator, leaving 26 ticks of setup.
+- [x] Exercise every fetch address, the 256-byte plain RAM walk, complementary bank edges and a full-height Mandelbrot column. Compare the authored board and ports with and without the panel and MMIO device. The six cartridges passed through HALT and a quiet period. At 6,924 clocks, the 8 × 8 Mandelbrot program took 1,744,848 game ticks and displayed `04 0e 2e fe 2e 0e 04 00`.
+
+- [ ] Reduce the longer square and control routes. Score the full board alongside the selected paths. Preserve the two-tick write-address hold margin.
+- [ ] Plan the decoder rows and literal columns together. The late immediate currently limits the tested clock. Compare critical transitions through both decoder planes and the issue input.
+- [ ] Cross-check timing in Java Edition and run the full 64 × 64 physical Mandelbrot program.
+
+## Earlier 256-tick clock and shorter memory routes
 
 The [fixed board](crates/nucleation-hdl/examples/mandelbrot/README.md#data-and-control-layout) shortened its clock by 56 game ticks. The old layout took B past all eight address columns and then ran it back to them. The RAM outputs went around the west edge of the array and the square device. Both distances came from explicit waypoints in the example. The general planner did not select those routes.
 
@@ -25,7 +53,7 @@ The [fixed board](crates/nucleation-hdl/examples/mandelbrot/README.md#data-and-c
 - [x] Run all 256 fetch addresses, all 256 plain RAM locations, complementary bank transitions and the full-height Mandelbrot column. The bank-switch sequence passed at 248 and failed at 244 on writeback. At 256 a high immediate bit arrived at the instruction register at tick 250 in a separate far-bank test.
 - [x] Check all six physical captures through HALT and a full quiet period. At the same 6,924 clocks the 8 × 8 Mandelbrot program took 1,772,544 game ticks, down from 2,160,288, with the expected bytes `04 0e 2e fe 2e 0e 04 00`. The panel ran complete stairs and Pascal frames and a reduced Mandelbrot column.
 
-- [ ] Reduce the longest ROM-to-literal paths by planning decoder rows and output columns together. Reversing just the eight literal columns cost 320 blocks and left the latest arrival at 250. The longest wire lost two repeater stages, but the decoder row moved from 32 to 44 and added two stages in depth. Look for a write port closer to the ALU to shorten the 104-block westward run.
+- [ ] Reduce the longest ROM-to-literal paths by planning decoder rows and output columns together. Reversing just the eight literal columns cost 320 blocks and left the latest arrival at 250. The longest wire lost two repeater stages, but the decoder row moved from 32 to 44 and added two stages in depth. The folded layout above addresses the westward run.
 - [ ] Check the new margins in Java Edition and run the full physical 64 × 64 Mandelbrot cartridge.
 
 ## Three columns between the register file and ALU
