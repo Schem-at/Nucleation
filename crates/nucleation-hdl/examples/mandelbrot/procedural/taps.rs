@@ -46,30 +46,51 @@ impl Board {
         Ok(())
     }
 
-    pub fn taps(&mut self) -> WiringResult {
+    pub fn taps(&mut self, banked_load: bool) -> WiringResult {
         // The literal, load and masked ALU result share the east end of
         // the writeback bus. The square enters at the west end. Sample
         // both branches before they merge at the file, combining their
         // nonzero tests above the datapath while the word is in flight.
+        // The banked load joins the west branch at Z=4. The local
+        // memory layout keeps its original square-only tap at Z=14.
+        let west = if banked_load { 4 } else { 14 };
         for i in 0..8 {
             let y = 2 * i;
             self.rep((194, y, 1), "north")?;
-            self.rep((-17, y, 14), "west")?;
+            self.rep((-17, y, west), "west")?;
         }
         self.riser((194, 0, 2), -1, 0, 14)?;
-        self.riser((-16, 0, 14), 1, 0, 14)?;
+
         self.path(
             "nonzero",
             &[(194, 14, 2), (194, 14, 4), (194, 18, 8)],
             true,
             false,
         )?;
-        self.path(
-            "nonzero",
-            &[(-16, 14, 14), (-16, 14, 12), (-16, 18, 8), (-9, 18, 8)],
-            true,
-            false,
-        )?;
+        if banked_load {
+            self.riser((-16, 0, west), 0, -1, 14)?;
+            self.path(
+                "nonzero",
+                &[
+                    (-16, 14, 4),
+                    (-16, 14, 6),
+                    (-16, 18, 10),
+                    (-12, 18, 10),
+                    (-12, 18, 8),
+                    (-9, 18, 8),
+                ],
+                true,
+                false,
+            )?;
+        } else {
+            self.riser((-16, 0, west), 1, 0, 14)?;
+            self.path(
+                "nonzero",
+                &[(-16, 14, 14), (-16, 14, 12), (-16, 18, 8), (-9, 18, 8)],
+                true,
+                false,
+            )?;
+        }
         self.flag_line("nonzero", (194, 18, 8), 183, -8)?;
 
         // Route the ninth ALU slice past the file on a separate layer.

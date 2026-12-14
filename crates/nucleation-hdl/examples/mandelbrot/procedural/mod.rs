@@ -23,7 +23,7 @@ fn assemble_chip(design: Vec<program::Product>) -> WiringResult<Tile> {
     board.core()?;
     board.local_io()?;
     board.link(6, -66)?;
-    board.taps()?;
+    board.taps(false)?;
     board.control(design)?;
     board.feedback()?;
     Ok(board.0)

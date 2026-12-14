@@ -15,19 +15,24 @@ pub const INDIRECT: i32 = 116;
 pub const LOAD: i32 = 120;
 pub const STORE: i32 = 124;
 
-const START: i32 = -80;
-const STEP: i32 = 40;
+const START: i32 = -58;
+const STEP: i32 = 32;
+// The compact layout spaces words three blocks apart. The read rail
+// is beyond the third isolation diode on the far side of each bit.
+const PITCH: i32 = 3;
+const LAST_WORD: i32 = 31 * PITCH;
+const READ_RAIL: i32 = 8;
 const BODY: i32 = -138;
 const DAT: i32 = -128;
 const CONTROL_Y: i32 = -25;
-const OUT: i32 = -84;
+const OUT: i32 = START - 12;
 
 /// Probe the locked repeater, least significant bit at the bottom.
 pub fn storage(addr: u8, bit: u8) -> Point {
     (
         START + STEP * i32::from(addr / 32) + 2,
         2 * i32::from(bit),
-        BODY - 4 * i32::from(addr % 32),
+        BODY - PITCH * i32::from(addr % 32),
     )
 }
 /// The lamp replaces the output diode immediately after the storage bit.
@@ -54,29 +59,10 @@ impl Board {
             if s.starts_with("minecraft:lever") {
                 continue;
             }
-            // Restore the data, enable, address and pulse lines every three
-            // words. The same cadence preserves the capture window. Side taps
-            // need extra power to climb one step, whereas the readback rail
-            // accepts a full sixteen blocks between diodes.
-            let rail = match (y, z) {
-                (-15, 3 | 6 | 10 | 14 | 18 | 22 | 26) if x >= 0 => {
-                    Some((x + 2).rem_euclid(12) == 1)
-                }
-                (-9, 7 | 11 | 15 | 19 | 23) if x >= 0 => Some((x - 2).rem_euclid(12) == 1),
-                (0.., 0) if y % 2 == 0 && x >= 0 => Some(x % 12 == 1),
-                (0.., 6) if y % 2 == 0 && x >= 0 => Some(x % 16 == 2),
-                _ => None,
-            };
-            if let Some(rep) = rail {
-                if rep {
-                    self.put(p, &repeater("south"))?;
-                } else {
-                    self.put(p, DUST)?;
-                }
-            } else if bank == 7
+            if bank == 7
                 && z == 3
-                && (64..96).contains(&x)
-                && x % 4 == 0
+                && (16 * PITCH..24 * PITCH).contains(&x)
+                && x % PITCH == 0
                 && y >= 0
                 && y % 2 == 0
             {
@@ -87,42 +73,31 @@ impl Board {
                 self.put(p, &turn(s))?;
             }
         }
-        // Extend the local RAM decoder to include the three page bits.
+        // Extend both local decoders with the page select signal.
         for (y, edge, dx) in [(-15, 26, -2), (-9, 23, 2)] {
-            for bit in 0..3 {
-                let r = ox + edge + 4 * (bit + 1);
-                self.put((r, y - 1, BODY + 5), FLOOR)?;
-                for u in -4i32..=124 + dx {
-                    if (u - dx).rem_euclid(12) == 1 {
-                        self.rep((r, y, BODY - u), "south")?;
-                    } else {
-                        self.on((r, y, BODY - u), DUST)?;
-                    }
+            let r = ox + edge + 4;
+            self.put((r, y - 1, BODY + 5), FLOOR)?;
+            for u in -4i32..=LAST_WORD + dx {
+                if (u - dx).rem_euclid(12) == 1 {
+                    self.rep((r, y, BODY - u), "south")?;
+                } else {
+                    self.on((r, y, BODY - u), DUST)?;
                 }
-                for word in 0..32 {
-                    let z = BODY - 4 * word - dx;
-                    if bank >> bit & 1 != 0 {
-                        self.put((r - 1, y, z), GLASS)?;
-                        self.put((r - 1, y + 1, z), DUST)?;
+            }
+            for word in 0..32 {
+                let z = BODY - PITCH * word - dx;
+                self.put((r - 1, y, z), GLASS)?;
+                self.put((r - 1, y + 1, z), DUST)?;
+                self.put((r - 2, y + 1, z), FLOOR)?;
+                self.put((r - 2, y + 2, z), TORCH)?;
+                // The upper torch must strongly power a solid conductor.
+                for k in r - 5..=r - 2 {
+                    let n = k - ox - if y == -15 { 0 } else { 4 };
+                    if n % 12 == 10 {
+                        self.rep((k, y + 4, z), "east")?;
                     } else {
-                        self.on((r - 1, y, z + 1), DUST)?;
-                        self.put((r - 2, y, z + 1), FLOOR)?;
-                        self.put(
-                            (r - 2, y, z),
-                            "minecraft:redstone_wall_torch[facing=north,lit=true]",
-                        )?;
-                    }
-                    self.put((r - 2, y + 1, z), FLOOR)?;
-                    self.put((r - 2, y + 2, z), TORCH)?;
-                    // The upper torch must strongly power a solid conductor.
-                    for k in r - 5..=r - 2 {
-                        let n = k - ox - if y == -15 { 0 } else { 4 };
-                        if n % 12 == 10 {
-                            self.rep((k, y + 4, z), "east")?;
-                        } else {
-                            self.put((k, y + 3, z), FLOOR)?;
-                            self.put((k, y + 4, z), DUST)?;
-                        }
+                        self.put((k, y + 3, z), FLOOR)?;
+                        self.put((k, y + 4, z), DUST)?;
                     }
                 }
             }
@@ -134,7 +109,7 @@ impl Board {
         // repeater here would keep the write window open across the
         // next instruction's address change.
         self.put((ox + 3, -15, BODY + 5), DUST)?;
-        for dx in [6, 10, 14, 18, 22, 26, 30, 34, 38] {
+        for dx in [6, 10, 14, 18, 22, 26, 30] {
             self.put((ox + dx, -15, BODY + 5), &repeater("south"))?;
             if dx > 6 {
                 self.put((ox + dx - 3, -9, BODY + 5), &repeater("south"))?;
@@ -153,7 +128,11 @@ impl Board {
         };
         // The strobe taps sit one block closer to the source alignment.
         let first = if dx == 3 { 2 } else { 1 };
-        for (a, b, d) in [(x, START + dx, "east"), (x, START + 7 * STEP + dx, "west")] {
+        let dx = dx.min(30);
+        for (a, b, d) in [
+            (x, START + dx - i32::from(dx == 30), "east"),
+            (x, START + 7 * STEP + dx, "west"),
+        ] {
             let sign = (b - a).signum();
             for j in 1..=(b - a).abs() {
                 let p = (x + j * sign, CONTROL_Y, z);
@@ -163,6 +142,9 @@ impl Board {
                     self.on(p, DUST)?;
                 }
             }
+        }
+        if dx == 30 {
+            return Ok(());
         }
         for bank in 0..8 {
             let x = START + bank * STEP + dx;
@@ -182,6 +164,49 @@ impl Board {
             }
         }
         Ok(())
+    }
+
+    // Compare the upper three address bits once per bank. A mismatch
+    // on any of the three rails keeps both local decoders disabled.
+    fn select_page(&mut self, bank: i32) -> WiringResult {
+        let x = START + bank * STEP + 30;
+        let y = CONTROL_Y;
+        for bit in 0..3 {
+            let z = -112 - bit * 4;
+            if bank >> bit & 1 != 0 {
+                self.put((x, y, z - 1), GLASS)?;
+                self.put((x, y + 1, z - 1), DUST)?;
+            } else {
+                self.on((x - 1, y, z - 1), DUST)?;
+                self.put((x - 1, y, z - 2), FLOOR)?;
+                self.put(
+                    (x, y, z - 2),
+                    "minecraft:redstone_wall_torch[facing=east,lit=true]",
+                )?;
+            }
+            self.put((x, y + 1, z - 2), FLOOR)?;
+            self.put((x, y + 2, z - 2), TORCH)?;
+        }
+        for z in -122..=-114 {
+            self.put((x, y + 3, z), FLOOR)?;
+            self.put((x, y + 4, z), DUST)?;
+        }
+        self.put((x, y + 4, -123), FLOOR)?;
+        self.put(
+            (x, y + 4, -124),
+            "minecraft:redstone_wall_torch[facing=north,lit=true]",
+        )?;
+        self.riser((x, y + 4, -125), 1, 0, 6)?;
+        self.path("page", &[(x, -15, -125), (x, -15, BODY + 6)], true, true)?;
+        self.rep((x - 1, -15, -125), "east")?;
+        self.riser((x - 2, -15, -125), 0, 1, 6)?;
+        self.on((x - 3, -9, -125), DUST)?;
+        self.path(
+            "page",
+            &[(x - 3, -9, -125), (x - 3, -9, BODY + 6)],
+            true,
+            true,
+        )
     }
 
     fn descent(&mut self, x: i32, mut y: i32, mut z: i32, low: i32, end: i32) -> WiringResult {
@@ -291,14 +316,14 @@ impl Board {
     // The selected bank enters the westbound line through diodes. Gate
     // it once for LD/LDR, then join the square return ahead of its NZ tap.
     fn readback(&mut self) -> WiringResult {
-        let z = BODY - 130;
+        let z = BODY - LAST_WORD - 5;
         for bank in 0..8 {
-            let x = START + STEP * bank + 6;
-            self.bus("q", &[(x, BODY - 125), (x, z + 1)], true, true)?;
+            let x = START + STEP * bank + READ_RAIL;
+            self.bus("q", &[(x, BODY - LAST_WORD - 1), (x, z + 1)], true, true)?;
         }
         for i in 0..8 {
             let y = 2 * i;
-            let last = START + 7 * STEP + 6;
+            let last = START + 7 * STEP + READ_RAIL;
             for x in (OUT..=last).rev() {
                 if (last - x) % 16 == 1 {
                     self.rep((x, y, z), "east")?;
@@ -307,7 +332,7 @@ impl Board {
                 }
             }
             for a in z + 1..=-61 {
-                if (a + 61) % 16 == 0 {
+                if (a + 69).rem_euclid(16) == 0 || a == -61 {
                     self.rep((OUT, y, a), "north")?;
                 } else {
                     self.on((OUT, y, a), DUST)?;
@@ -322,20 +347,21 @@ impl Board {
         )?;
         self.climb("load", OUT - 2, (BASE, -92), (-15, -61), true)?;
         self.valve(OUT - 2, -60, "north")?;
-        self.bus(
-            "load",
-            &[(OUT, -60), (OUT, -48), (-76, -48), (-76, 44), (-19, 44)],
-            true,
-            true,
-        )?;
+        self.bus("load", &[(OUT, -60), (OUT, 4), (-19, 4)], true, true)?;
         Ok(())
     }
     pub fn memory(&mut self) -> WiringResult {
         // Bridge the gap reserved for the compact local memory.
         self.bus("a", &[(70, 6), (132, 6)], true, false)?;
-        let tile = Memory::ram().word_width(8).depth(32).build()?.tile()?;
+        let tile = Memory::ram()
+            .word_width(8)
+            .depth(32)
+            .compact()
+            .build()?
+            .tile()?;
         for bank in 0..8 {
             self.page(bank, &tile)?;
+            self.select_page(bank)?;
         }
         self.address_mux()?;
         self.databus()?;

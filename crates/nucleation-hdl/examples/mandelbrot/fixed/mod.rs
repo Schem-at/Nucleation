@@ -17,7 +17,7 @@ fn board() -> WiringResult<Tile> {
     let mut b = Board(Tile::default());
     b.core()?;
     b.memory()?;
-    b.taps()?;
+    b.taps(true)?;
     b.signs()?;
     b.link(8, -82)?;
     b.fixed_control()?;
