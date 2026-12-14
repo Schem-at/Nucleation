@@ -109,6 +109,9 @@ pub fn parse_blif(text: &str) -> Result<Blif, HdlError> {
                 cur = None;
             }
             ".names" => {
+                if tok.len() < 2 {
+                    return Err(HdlError::Parse(".names requires an output".into()));
+                }
                 let out = tok[tok.len() - 1].to_string();
                 let node = RawNode {
                     inputs: tok[1..tok.len() - 1]
@@ -211,6 +214,15 @@ pub fn tt_of(ins_len: usize, rows: &[(String, String)]) -> Result<(Vec<bool>, us
     if k > 16 {
         return Err(HdlError::Unsupported(format!(
             ".names with {k} inputs (max 16)"
+        )));
+    }
+    if rows.iter().any(|(pattern, result)| {
+        pattern.len() != k
+            || !pattern.bytes().all(|b| matches!(b, b'0' | b'1' | b'-'))
+            || !matches!(result.as_str(), "0" | "1")
+    }) {
+        return Err(HdlError::Parse(format!(
+            "invalid .names row for {k} inputs"
         )));
     }
     let size = 1usize << k;
@@ -368,4 +380,18 @@ pub fn fold(blif: &Blif) -> Result<(Vec<(String, Node)>, HashMap<String, u8>), H
         }
     }
     Ok((nodes, consts))
+}
+
+#[cfg(test)]
+mod malformed_covers {
+    use super::*;
+    #[test]
+    fn reject_missing_output_and_bad_width_before_evaluation() {
+        assert!(parse_blif(".names\n").is_err());
+        for pattern in ["", "?", "00", &"-".repeat(128)] {
+            assert!(tt_of(1, &[(pattern.into(), "1".into())]).is_err());
+        }
+        assert!(tt_of(1, &[("1".into(), "2".into())]).is_err());
+        assert_eq!(tt_of(0, &[("".into(), "1".into())]).unwrap().0, [true]);
+    }
 }
