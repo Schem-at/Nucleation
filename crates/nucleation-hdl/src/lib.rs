@@ -2,6 +2,9 @@
 //! routing, or [`plan_lanes`] to align repeated logic with a pin column
 //! and route named buses between two regions. Both support rising-edge
 //! registers. The original combinational compiler emits a dual-rail PLA.
+//! For reusable modules with a procedural physical layout, see [`hardware`].
+//! The [`Hardware`] interface also exposes a structural [`components::Component`]
+//! for nesting and BLIF export.
 //!
 //! Rust port of `redstone-eda/hdl/hdl2redstone.py` + `redstone-eda/build_ppa.py`
 //! (the verified Python pipeline is the spec; its test vectors — seg7 16/16,
@@ -32,6 +35,7 @@ pub mod blif;
 pub mod characterize;
 pub mod components;
 pub mod contract;
+pub mod hardware;
 mod layout;
 pub mod logic;
 pub mod pla;
@@ -41,6 +45,7 @@ pub mod verify;
 
 use std::collections::HashMap;
 
+pub use hardware::{Hardware, Tile};
 pub use layout::{
     compile_blif_with_layout, plan_blif, plan_lanes, plan_lanes_rear, BusRun, Candidate, CellSite,
     LaneLayout, Objective, PlanOptions, PlanReport, PortLayout, TimingArc,

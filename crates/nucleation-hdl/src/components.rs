@@ -288,7 +288,26 @@ impl Component {
         Ok(())
     }
 
-    fn complete(&self) -> Result<(), HdlError> {
+    /// Whether this definition or a nested instance has clocked state.
+    pub fn is_sequential(&self) -> bool {
+        self.clock.is_some()
+    }
+
+    /// Input port names and widths in declaration order, including the clock.
+    pub fn input_ports(&self) -> impl Iterator<Item = (&str, usize)> {
+        self.inputs
+            .iter()
+            .map(|(name, bits)| (name.as_str(), bits.len()))
+    }
+
+    /// Output port names and widths in declaration order.
+    pub fn output_ports(&self) -> impl Iterator<Item = (&str, usize)> {
+        self.outputs
+            .iter()
+            .map(|(name, bits)| (name.as_str(), bits.len()))
+    }
+
+    pub(crate) fn complete(&self) -> Result<(), HdlError> {
         if self.outputs.is_empty() {
             return Err(HdlError::Parse(format!("{} has no outputs", self.name)));
         }
