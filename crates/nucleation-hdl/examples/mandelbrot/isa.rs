@@ -31,6 +31,8 @@ pub enum Op {
     Ret,
     Halt,
     Cmp,
+    Ldr,
+    Str,
 }
 
 #[derive(Debug, Copy, Eq, PartialEq, Clone, Ord, PartialOrd)]
@@ -89,6 +91,8 @@ fn instruction(line: &str, labels: &BTreeMap<&str, u8>, size: usize) -> Result<I
         "SHL" => Shl,
         "SHR" => Shr,
         "SQR" => Sqr,
+        "LDR" => Ldr,
+        "STR" => Str,
         "LD" => Ld,
         "ST" => St,
         "JMP" => Jmp,
@@ -112,7 +116,9 @@ fn instruction(line: &str, labels: &BTreeMap<&str, u8>, size: usize) -> Result<I
     let (a, b) = match (op, args.as_slice()) {
         (Ret | Halt, []) => (0, 0),
         (Not | Shl | Shr | Sqr, [a]) => (register(a)?, 0),
-        (Mov | Add | Sub | Cmp | And | Or | Xor, [a, b]) => (register(a)?, register(b)?),
+        (Mov | Add | Sub | Cmp | And | Or | Xor | Ldr | Str, [a, b]) => {
+            (register(a)?, register(b)?)
+        }
         (Ldi | Ld | St, [a, b]) => (register(a)?, number(b, op == Ldi)?),
         (Jmp | Jz | Jnz | Jc | Jnc | Jn | Jv | Call, [target]) => {
             let addr = if let Some(&v) = labels.get(target) {
@@ -249,6 +255,8 @@ impl Machine {
             Mov => self.regs[dst] = self.regs[src],
             Ld => self.regs[dst] = self.mem[src],
             St => self.mem[src] = x,
+            Ldr => self.regs[dst] = self.mem[self.regs[src] as usize],
+            Str => self.mem[self.regs[src] as usize] = x,
             Ret => next = self.regs[15],
             Call => {
                 self.regs[15] = next;

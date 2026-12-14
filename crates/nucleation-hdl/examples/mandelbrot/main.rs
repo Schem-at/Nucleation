@@ -101,6 +101,7 @@ fn main() -> Result<(), String> {
     } else {
         Bus::Compact
     };
+    let bus = bus.for_rom(&rom);
     let c = cpu::build(&rom, bus);
     if let Some(path) = blif {
         std::fs::write(path, c.blif().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
@@ -135,10 +136,11 @@ fn main() -> Result<(), String> {
         r
     };
     print_report(
-        if cache {
-            "Compact + cache"
-        } else {
-            "Compact local RAM"
+        match bus {
+            Bus::Compact => "Compact local RAM",
+            Bus::Cached { .. } => "Compact + cache",
+            Bus::Full { cache: true, .. } => "Indexed RAM + cache",
+            Bus::Full { cache: false, .. } => "Indexed local RAM",
         },
         &report,
     );
@@ -211,6 +213,30 @@ mod tests {
                 assert_eq!(r.stalls, 3 * wait as usize);
                 assert_eq!(r.pixels, [0xab, 0xab, 0xab, 0, 0, 0, 0, 0]);
             }
+        }
+    }
+
+    #[test]
+    fn indirect_loads_and_stores_walk_ram_then_bypass_the_cache_for_io() {
+        let source = include_str!("ramtest.asm");
+        for (bus, edges, hits, reads) in [
+            (
+                Bus::Full {
+                    cache: false,
+                    wait: 3,
+                },
+                6302,
+                0,
+                480,
+            ),
+            (Bus::Cached { wait: 3 }, 5582, 240, 240),
+        ] {
+            let r = execute(source, bus);
+            assert_eq!(
+                (r.edges, r.read_hits, r.reads, r.writes, r.bypasses),
+                (edges, hits, reads, 240, 16)
+            );
+            assert_eq!(r.pixels, [128, 64, 32, 16, 8, 4, 2, 1]);
         }
     }
 

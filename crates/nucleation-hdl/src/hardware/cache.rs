@@ -125,7 +125,7 @@ impl Cache {
         let mut selected = rows.clone();
         for (level, &choice) in sel.iter().enumerate() {
             let mut next = Vec::with_capacity(selected.len() / 2);
-            for (j, pair) in selected.chunks_exact(2).enumerate() {
+            for (j, pair) in selected.as_chunks::<2>().0.iter().enumerate() {
                 let mut word = Vec::with_capacity(pair[0].len());
                 for (i, (&lo, &hi)) in pair[0].iter().zip(&pair[1]).enumerate() {
                     word.push(mux(

@@ -82,6 +82,7 @@ pub fn run(
     bus: Bus,
     mut observe: impl FnMut(usize, &mut Simulator<'_>),
 ) -> Report {
+    let bus = bus.for_rom(rom);
     let mut s = c.simulator().unwrap();
     let mut m = Machine::default();
     let pins = Signals::new(c);
@@ -104,11 +105,16 @@ pub fn run(
             a: 0,
             b: 0,
         });
-        let store = ins.op == Op::St;
-        let request = store || ins.op == Op::Ld;
-        let bypass = request && ins.b >= SCREEN;
-        let slot = &mut tags[ins.b as usize % tags.len()];
-        let hit = cache && request && !bypass && *slot == Some(ins.b);
+        let addr = if matches!(ins.op, Op::Ldr | Op::Str) {
+            m.regs[ins.b as usize]
+        } else {
+            ins.b
+        };
+        let store = matches!(ins.op, Op::St | Op::Str);
+        let request = store || matches!(ins.op, Op::Ld | Op::Ldr);
+        let bypass = request && addr >= SCREEN;
+        let slot = &mut tags[addr as usize % tags.len()];
+        let hit = cache && request && !bypass && *slot == Some(addr);
         let external = request && (store || !hit);
         let delay = if external && !bypass { wait } else { 0 };
         for part in 0..=delay {
@@ -129,7 +135,7 @@ pub fn run(
                         report.edges
                     );
                 }
-                assert_eq!(s.read("dc.bus_addr").unwrap(), u64::from(ins.b));
+                assert_eq!(s.read("dc.bus_addr").unwrap(), u64::from(addr));
                 if store {
                     assert_eq!(
                         s.read("dc.bus_wdata").unwrap(),
@@ -137,10 +143,7 @@ pub fn run(
                     );
                 }
                 if !store && part == delay {
-                    assert_eq!(
-                        s.read("dc.rdata").unwrap(),
-                        u64::from(m.mem[ins.b as usize])
-                    );
+                    assert_eq!(s.read("dc.rdata").unwrap(), u64::from(m.mem[addr as usize]));
                 }
             }
             if let Some(en) = panel_en {
@@ -171,14 +174,14 @@ pub fn run(
             }
             if bypass {
                 report.bypasses += 1;
-                if panel_en.is_some() && store && ins.b == 255 {
+                if panel_en.is_some() && store && addr == 255 {
                     assert_eq!(pins.display.len(), 16);
                     report
                         .pages
                         .push(std::array::from_fn(|i| sample(&mut s, pins.display[i])));
                 }
             } else {
-                *slot = Some(ins.b);
+                *slot = Some(addr);
                 if store {
                     report.writes += 1
                 } else if hit {

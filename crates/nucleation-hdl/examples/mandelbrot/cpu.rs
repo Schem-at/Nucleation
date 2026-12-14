@@ -20,6 +20,24 @@ pub enum Bus {
     Full { cache: bool, wait: u8 },
 }
 
+impl Bus {
+    // Indirect accesses can observe every byte. Keep the complete RAM
+    // even in an otherwise specialized build.
+    pub fn for_rom(self, rom: &[Ins]) -> Self {
+        if !rom.iter().any(|i| matches!(i.op, Ldr | Str)) {
+            return self;
+        }
+        match self {
+            Self::Compact => Self::Full {
+                cache: false,
+                wait: 0,
+            },
+            Self::Cached { wait } => Self::Full { cache: true, wait },
+            full => full,
+        }
+    }
+}
+
 struct Decode<'a> {
     rom: &'a [Ins],
     lines: Vec<Bit>,
@@ -38,17 +56,17 @@ impl Decode<'_> {
         std::array::from_fn(|i| self.when(l, |x| (f(x) >> i) & 1 != 0))
     }
 }
-fn binary(op: Op) -> bool {
-    matches!(op, Mov | Add | Sub | Cmp | And | Or | Xor)
+fn reads_b(op: Op) -> bool {
+    matches!(op, Mov | Add | Sub | Cmp | And | Or | Xor | Ldr | Str)
 }
 fn flags(op: Op) -> bool {
     matches!(op, Add | Sub | Cmp | Shl | Shr | Sqr | And | Or | Xor | Not)
 }
 fn writes(op: Op) -> bool {
-    (flags(op) && op != Cmp) || matches!(op, Mov | Ldi | Ld)
+    (flags(op) && op != Cmp) || matches!(op, Mov | Ldi | Ld | Ldr)
 }
 fn reads_a(op: Op) -> bool {
-    flags(op) || op == St
+    flags(op) || matches!(op, St | Str)
 }
 fn jumps(op: Op) -> bool {
     matches!(op, Jmp | Jz | Jnz | Jc | Jnc | Jn | Jv | Call)
@@ -60,6 +78,7 @@ pub fn build(rom: &[Ins], bus: Bus) -> Component {
 
 pub fn build_display(rom: &[Ins], bus: Bus, large: bool) -> Component {
     assert!(!rom.is_empty() && rom.len() <= 256);
+    let bus = bus.for_rom(rom);
     let mut l = Logic::new();
     let pc: Byte = l.state("pc");
     let lines = (0..rom.len()).map(|i| l.eq(&pc, i)).collect();
@@ -81,13 +100,13 @@ pub fn build_display(rom: &[Ins], bus: Bus, large: bool) -> Component {
         }
         *reg = l.state(&format!("r{j}"));
         let ra = d.when(&mut l, |x| reads_a(x.op) && x.a == j as u8);
-        let rb = d.when(&mut l, |x| binary(x.op) && x.b == j as u8);
+        let rb = d.when(&mut l, |x| reads_b(x.op) && x.b == j as u8);
         a_bus.push((ra, *reg));
         b_bus.push((rb, *reg));
     }
     let a = l.bus(&a_bus);
     let b = l.bus(&b_bus);
-    let (load, stall, pixels) = memory(&mut l, &d, a, bus, large);
+    let (load, stall, pixels) = memory(&mut l, &d, a, b, bus, large);
     let sub = d.when(&mut l, |x| matches!(x.op, Sub | Cmp));
     let (sum, carry, overflow) = l.add(a, b, sub);
     let arith = d.when(&mut l, |x| matches!(x.op, Add | Sub | Cmp));
@@ -129,7 +148,7 @@ pub fn build_display(rom: &[Ins], bus: Bus, large: bool) -> Component {
     let inc = l.inc(pc);
     let imm = d.byte(&mut l, |x| if x.op == Ldi { x.b } else { 0 });
     let mov = d.when(&mut l, |x| x.op == Mov);
-    let ld = d.when(&mut l, |x| x.op == Ld);
+    let ld = d.when(&mut l, |x| matches!(x.op, Ld | Ldr));
     let call = d.when(&mut l, |x| x.op == Call);
     let wb = l.bus(&[
         (update, alu),
@@ -177,6 +196,7 @@ fn memory(
     l: &mut Logic,
     d: &Decode<'_>,
     data: Byte,
+    pointer: Byte,
     bus: Bus,
     large: bool,
 ) -> (Byte, Bit, Vec<Bit>) {
@@ -193,15 +213,27 @@ fn memory(
     let mut panel = Vec::new();
     let mut pixels = Vec::new();
     let mut loads = Vec::new();
+    let indirect_read = d.when(l, |x| x.op == Ldr);
+    let indirect_write = d.when(l, |x| x.op == Str);
+    let indirect = l.or(&[indirect_read, indirect_write]);
     for addr in words {
         if addr < SCREEN && !matches!(bus, Bus::Compact) {
             continue;
         }
         let q = l.state(&format!("m{addr}"));
-        let en = d.when(l, |x| x.op == St && x.b == addr);
+        let selected = if indirect == l.lo {
+            l.lo
+        } else {
+            l.eq(&pointer, addr as usize)
+        };
+        let direct = d.when(l, |x| x.op == St && x.b == addr);
+        let indexed = l.and(indirect_write, selected);
+        let en = l.or(&[direct, indexed]);
         let next = l.mux(en, q, data);
         l.c.next(&q, &next).unwrap();
-        let read = d.when(l, |x| x.op == Ld && x.b == addr);
+        let direct = d.when(l, |x| x.op == Ld && x.b == addr);
+        let indexed = l.and(indirect_read, selected);
+        let read = l.or(&[direct, indexed]);
         loads.push((read, q));
         if addr >= SCREEN {
             panel.push((en, q));
@@ -217,11 +249,11 @@ fn memory(
     match bus {
         Bus::Compact => (io, l.lo, pixels),
         Bus::Full { cache, wait } => {
-            let (q, stall) = system_bus(l, d, data, io, cache, wait, true);
+            let (q, stall) = system_bus(l, d, data, io, Some((indirect, pointer)), cache, wait);
             (q, stall, pixels)
         }
         Bus::Cached { wait } => {
-            let (q, stall) = system_bus(l, d, data, io, true, wait, false);
+            let (q, stall) = system_bus(l, d, data, io, None, true, wait);
             (q, stall, pixels)
         }
     }
@@ -235,14 +267,19 @@ fn system_bus(
     d: &Decode<'_>,
     data: Byte,
     io: Byte,
+    indexed: Option<(Bit, Byte)>,
     cache: bool,
     wait: u8,
-    full: bool,
 ) -> (Byte, Bit) {
     use nucleation_hdl::{Cache, Memory};
-    let req = d.when(l, |x| matches!(x.op, Ld | St));
-    let store = d.when(l, |x| x.op == St);
+    let req = d.when(l, |x| matches!(x.op, Ld | St | Ldr | Str));
+    let store = d.when(l, |x| matches!(x.op, St | Str));
     let addr = d.byte(l, |x| if matches!(x.op, Ld | St) { x.b } else { 0 });
+    let addr = if let Some((en, pointer)) = indexed {
+        l.mux(en, addr, pointer)
+    } else {
+        addr
+    };
     let device = l.eq(&addr[4..], 15);
     let count: Vec<Bit> = if wait == 0 {
         vec![]
@@ -259,7 +296,7 @@ fn system_bus(
     let ram = l.not(device);
     let write = l.and(store, ram);
     let enable = l.and(write, ready);
-    let ram_q: Byte = if full {
+    let ram_q: Byte = if indexed.is_some() {
         let memory = Memory::ram().depth(SCREEN as usize).build().unwrap();
         let ports =
             l.c.instance(
