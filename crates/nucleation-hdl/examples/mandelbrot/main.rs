@@ -8,13 +8,21 @@ mod logic;
 mod physical;
 mod screen;
 mod zoom;
-use cpu::Bus;
+use cpu::{Bus, Config};
 use isa::{assemble, golden, SOURCE};
 use std::time::Instant;
 
 fn print_report(name: &str, r: &check::Report) {
     println!("{name}: {} instructions incl HALT, {} edges, {} stalls, {} loads ({} hit), {} stores, RAM {} reads / {} writes, {} MMIO",
         r.instructions,r.edges,r.stalls,r.loads,r.read_hits,r.stores,r.reads,r.writes,r.bypasses);
+    if r.mul_writes + r.mul_reads > 0 {
+        println!(
+            "Multiplier {} writes / {} reads, display {} accesses",
+            r.mul_writes,
+            r.mul_reads,
+            r.bypasses - r.mul_writes - r.mul_reads
+        );
+    }
 }
 fn image(bytes: &[u8], width: usize) {
     for row in bytes.chunks(width / 8) {
@@ -26,43 +34,79 @@ fn image(bytes: &[u8], width: usize) {
         println!();
     }
 }
-fn large() -> Result<(), String> {
-    let rom = assemble(&zoom::source())?;
-    let bus = Bus::Full {
-        cache: true,
-        wait: 3,
-    };
-    let c = cpu::build_display(&rom, bus, true);
-    let now = Instant::now();
-    let r = check::run(&c, &rom, bus, |_, _| {});
-    print_report("32×32 HDL", &r);
-    println!("{} ROM words, elapsed {:.2?}", rom.len(), now.elapsed());
-    assert_eq!(r.pages, zoom::golden());
-    assert_eq!(r.pages, zoom::floating());
-    assert_eq!(r.transfers.len(), zoom::HEIGHT);
-    let mut words = Vec::new();
-    for (i, &(row, q)) in r.transfers.iter().enumerate() {
+
+// Each word in the physical panel starts with the leftmost pixel at
+// bit zero. Convert to MSB-first packed bytes for files and references.
+fn frame(r: &check::Report, size: usize) -> Vec<u8> {
+    if size == 8 {
+        return r.pixels.to_vec();
+    }
+    let mut bytes = vec![0; size * size / 8];
+    for &(row, q) in &r.transfers {
+        let start = row as usize * (size / 8);
+        bytes[start..start + size / 8].copy_from_slice(&q.reverse_bits().to_be_bytes()[..size / 8]);
+    }
+    bytes
+}
+
+fn check_frame(r: &check::Report, size: usize, words: &[u8]) {
+    assert_eq!(r.pages, zoom::golden(size));
+    assert_eq!(r.transfers.len(), size);
+    for (i, &(row, _)) in r.transfers.iter().enumerate() {
         assert_eq!(i, row as usize);
-        words.extend(q.reverse_bits().to_be_bytes());
     }
     assert_eq!(words, r.pages.concat());
-    image(&words, zoom::WIDTH);
-    #[cfg(feature = "mc-tick")]
-    screen::replay(&r.transfers)?;
-    Ok(())
+    let differences: u32 = words
+        .iter()
+        .zip(zoom::floating(size).into_iter().flatten())
+        .map(|(a, b)| (a ^ b).count_ones())
+        .sum();
+    println!(
+        "{}/{} match double precision",
+        size * size - differences as usize,
+        size * size
+    );
 }
+
+const DEMO: &str = include_str!("multiply.asm");
+const PRODUCTS: [u8; 8] = [0x40, 0x00, 0xc0, 0x80, 0x3f, 0x01, 0xff, 0xeb];
+const HELP: &str = "mandelbrot [--size 8|32|64] [--mmio|--software|--swap-only] [--asm FILE]
+           [--cache] [--wait N] [--blif FILE] [--frame FILE] [--emit-asm FILE] [--physical]
+--large aliases --size 32. The 64×64 demo uses MMIO multiplication by default.
+--mmio selects the signed multiplier and runs a four-product demo at 8×8.
+--swap-only keeps the software kernel and replaces just its multiply subroutine.
+--physical clocks the complete 8×8 redstone machine. With mc-tick, the larger
+benchmarks replay display writes on the corresponding physical lamp panel.";
 
 fn main() -> Result<(), String> {
     let mut source = None;
     let mut args = std::env::args().skip(1);
     let mut physical = false;
     let mut cache = false;
-    let mut wide = false;
+    let mut size = 8;
     let mut wait = 3;
     let mut blif = None;
+    let mut out = None;
+    let mut asm_out = None;
+    let mut swap = false;
+    let mut mmio = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--large" => wide = true,
+            "--large" => size = 32,
+            "--size" => {
+                size = match args.next().as_deref() {
+                    Some("8") => 8,
+                    Some("32") => 32,
+                    Some("64") => 64,
+                    _ => return Err("expected --size 8, 32 or 64".into()),
+                }
+            }
+            "--mmio" | "--software" | "--swap-only" => {
+                swap = arg == "--swap-only";
+                if mmio.replace(arg != "--software").is_some() {
+                    return Err("choose a single multiplier mode".into());
+                }
+            }
             "--physical" => physical = true,
             "--cache" => cache = true,
             "--wait" => {
@@ -77,80 +121,107 @@ fn main() -> Result<(), String> {
                         .map_err(|e| e.to_string())?,
                 )
             }
+            "--emit-asm" => asm_out = Some(args.next().ok_or("missing assembly output path")?),
             "--blif" => blif = Some(args.next().ok_or("missing BLIF path")?),
+            "--frame" => out = Some(args.next().ok_or("missing frame path")?),
             "--help" => {
-                println!("mandelbrot [--asm file] [--physical] [--cache] [--wait 0..255] [--blif file]\nmandelbrot --large");
+                println!("{HELP}");
                 return Ok(());
             }
             _ => return Err(format!("unknown option {arg}")),
         }
     }
-    if wide {
-        if physical || cache || source.is_some() || blif.is_some() || wait != 3 {
-            return Err("use --large by itself for the 32×32 benchmark".into());
-        }
-        return large();
+    if physical && size != 8 {
+        return Err("full physical routing is limited to 8×8 here. Run --size 64 with mc-tick to replay the 64×64 display.".into());
     }
     if physical && !cfg!(feature = "mc-tick") {
         return Err("--physical requires --features mc-tick".into());
     }
-    let rom = assemble(source.as_deref().unwrap_or(SOURCE))?;
-    println!("Program occupies {} of 256 instruction words", rom.len());
-    let bus = if cache {
+    if swap && (source.is_some() || size == 8) {
+        return Err("--swap-only requires the built-in 32 or 64 pixel program".into());
+    }
+    let multiplier = mmio.unwrap_or(size == 64);
+    let benchmark = source.is_none();
+    let program = source.unwrap_or_else(|| match (size, multiplier, swap) {
+        (8, true, _) => DEMO.into(),
+        (8, false, _) => SOURCE.into(),
+        (_, _, true) => zoom::swap_only(size),
+        _ => zoom::source(size, multiplier),
+    });
+    let rom = assemble(&program)?;
+    if let Some(path) = asm_out {
+        std::fs::write(path, &program).map_err(|e| e.to_string())?;
+    }
+    let bus = if size > 8 {
+        Bus::Full { cache: true, wait }
+    } else if cache {
         Bus::Cached { wait }
     } else {
         Bus::Compact
     };
-    let bus = bus.for_rom(&rom);
-    let c = cpu::build(&rom, bus);
+    let config = Config {
+        bus: bus.for_rom(&rom),
+        size,
+        multiplier,
+    };
+    println!(
+        "{} ROM words, {} RAM bytes, {} multiplier",
+        rom.len(),
+        config.ram_size(),
+        if multiplier { "signed MMIO" } else { "no MMIO" }
+    );
+    let c = cpu::build(&rom, config);
     if let Some(path) = blif {
         std::fs::write(path, c.blif().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     }
+    let now = Instant::now();
     let report = if physical {
         #[cfg(feature = "mc-tick")]
         {
-            physical::run(&c, &rom, bus)?
+            physical::run(&c, &rom, config)?
         }
         #[cfg(not(feature = "mc-tick"))]
         unreachable!()
     } else {
-        let r = check::run(&c, &rom, bus, |_, _| {});
-        for cached in [false, true] {
-            let bus = Bus::Full {
-                cache: cached,
-                wait,
-            };
-            let full = cpu::build(&rom, bus);
-            let result = check::run(&full, &rom, bus, |_, _| {});
-            print_report(
-                if cached {
-                    "240 bytes + cache"
-                } else {
-                    "240 bytes"
-                },
-                &result,
-            );
-            assert_eq!(r.instructions, result.instructions);
-            assert_eq!(r.pixels, result.pixels);
+        let r = check::run(&c, &rom, config, |_, _| {});
+        println!("Checked HDL execution in {:.3?}", now.elapsed());
+        if size == 8 {
+            for cached in [false, true] {
+                let other = Config {
+                    bus: Bus::Full {
+                        cache: cached,
+                        wait,
+                    },
+                    ..config
+                };
+                let full = cpu::build(&rom, other);
+                let result = check::run(&full, &rom, other, |_, _| {});
+                print_report(if cached { "RAM + cache" } else { "RAM" }, &result);
+                assert_eq!(r.instructions, result.instructions);
+                assert_eq!(r.pixels, result.pixels);
+            }
         }
         r
     };
-    print_report(
-        match bus {
-            Bus::Compact => "Compact local RAM",
-            Bus::Cached { .. } => "Compact + cache",
-            Bus::Full { cache: true, .. } => "Indexed RAM + cache",
-            Bus::Full { cache: false, .. } => "Indexed local RAM",
-        },
-        &report,
-    );
-    if source.is_none() {
-        assert_eq!(report.pixels, golden());
+    print_report(&format!("{size}×{size} {:?}", config.bus), &report);
+    let words = frame(&report, size);
+    if benchmark {
+        if size == 8 {
+            assert_eq!(report.pixels, if multiplier { PRODUCTS } else { golden() });
+        } else {
+            check_frame(&report, size, &words);
+        }
     }
-    image(&report.pixels, 8);
+    if let Some(path) = out {
+        std::fs::write(path, &words).map_err(|e| e.to_string())?;
+    }
+    image(&words, size);
+    #[cfg(feature = "mc-tick")]
+    if size > 8 {
+        screen::replay(&report.transfers, size)?;
+    }
     Ok(())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,9 +342,30 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "complete 32×32 render, run in release mode"]
+    #[ignore = "complete six 32×32 and 64×64 renders, run in release mode"]
     fn large_frame() {
-        large().unwrap();
+        for size in [32, 64] {
+            for (multiplier, program) in [
+                (false, zoom::source(size, false)),
+                (true, zoom::swap_only(size)),
+                (true, zoom::source(size, true)),
+            ] {
+                let rom = assemble(&program).unwrap();
+                let config = Config {
+                    bus: Bus::Full {
+                        cache: true,
+                        wait: 3,
+                    },
+                    size,
+                    multiplier,
+                };
+                let c = cpu::build(&rom, config);
+                let report = check::run(&c, &rom, config, |_, _| {});
+                check_frame(&report, size, &frame(&report, size));
+                #[cfg(feature = "mc-tick")]
+                screen::replay(&report.transfers, size).unwrap();
+            }
+        }
     }
 
     #[cfg(feature = "mc-tick")]
@@ -285,5 +377,86 @@ mod tests {
             let r = physical::run(&cpu::build(&rom, bus), &rom, bus).unwrap();
             assert_eq!(r.pixels, golden());
         }
+    }
+    #[test]
+    fn multiply_ports_bypass_ram_and_do_not_replace_line_zero() {
+        let rom = assemble(DEMO).unwrap();
+        for bus in [
+            Bus::Compact,
+            Bus::Cached { wait: 3 },
+            Bus::Full {
+                cache: false,
+                wait: 3,
+            },
+            Bus::Full {
+                cache: true,
+                wait: 3,
+            },
+        ] {
+            let cfg = Config {
+                bus,
+                size: 8,
+                multiplier: true,
+            };
+            let r = check::run(&cpu::build(&rom, cfg), &rom, cfg, |_, _| {});
+            assert_eq!(r.pixels, PRODUCTS);
+            assert_eq!((r.mul_writes, r.mul_reads, r.bypasses), (8, 8, 24));
+            let cached = matches!(bus, Bus::Cached { .. } | Bus::Full { cache: true, .. });
+            assert_eq!(r.read_hits, usize::from(cached));
+            assert_eq!(r.writes, 1);
+        }
+    }
+
+    #[test]
+    fn indirect_io_decodes_the_last_ram_byte_and_both_devices() {
+        let rom = assemble(
+            "LDI R0, 0xeb
+        LDI R1, 1
+        LDI R2, -8
+        STR R2, R0
+        ADD R0, R1
+        STR R2, R0
+        LDR R3, R0
+        ADD R0, R1
+        LDI R2, 7
+        STR R2, R0
+        ADD R0, R1
+        LDR R4, R0
+        ADD R0, R1
+        LDR R5, R0
+        ADD R0, R1
+        STR R5, R0
+        ST R4, 0xf1
+        ST R3, 0xf2
+        LD R6, 0xeb
+        ST R6, 0xf3
+        HALT",
+        )
+        .unwrap();
+        let cfg = Config {
+            bus: Bus::Cached { wait: 4 },
+            size: 8,
+            multiplier: true,
+        };
+        let r = check::run(&cpu::build(&rom, cfg), &rom, cfg, |_, _| {});
+        assert_eq!(r.pixels, [255, 200, 248, 248, 0, 0, 0, 0]);
+        assert_eq!(
+            (r.mul_writes, r.mul_reads, r.bypasses, r.stalls, r.read_hits),
+            (2, 3, 9, 4, 1)
+        );
+    }
+
+    #[cfg(feature = "mc-tick")]
+    #[test]
+    #[ignore = "verify the routed CPU, cache, multiplier and lamps together in release mode"]
+    fn routed_multiply() {
+        let cfg = Config {
+            bus: Bus::Cached { wait: 3 },
+            size: 8,
+            multiplier: true,
+        };
+        let rom = assemble(DEMO).unwrap();
+        let r = physical::run(&cpu::build(&rom, cfg), &rom, cfg).unwrap();
+        assert_eq!((r.pixels, r.edges, r.stalls), (PRODUCTS, 33, 3));
     }
 }

@@ -1,28 +1,34 @@
-//! A 32 by 32 image computed by the same byte processor. Four rows fill
-//! its 16 display bytes. Snapshot each page after the store to 0xff.
-//! Every pixel is computed independently, including the lower half.
+//! Square 32- and 64-pixel frames computed by the same byte processor.
+//! Each store to 0xff completes a 16-byte display page. Every pixel is
+//! computed independently, including the lower half.
 use std::fmt::Write;
 
-pub const WIDTH: usize = 32;
-pub const HEIGHT: usize = 32;
-pub const PAGES: usize = WIDTH * HEIGHT / 128;
 #[derive(Debug, Clone, Copy)]
 struct View {
+    size: usize,
     left: i32,
     top: i32,
     step: i32,
     limit: i32,
 }
 
-// Choose the center and scale on the signed 1/64 lattice. Rounding
-// happens to preserve all nine-iteration classifications here. A closer
-// view exercises cases where this precision no longer suffices.
-const FRAME: View = View {
-    left: -125,
-    top: 93,
-    step: 6,
-    limit: 9,
-};
+fn frame(size: usize) -> View {
+    // Both images cover approximately the same region of the signed
+    // 1/64 lattice. The finer grid also samples points near the boundary
+    // where fixed and floating point give different classifications.
+    let (left, top, step) = match size {
+        32 => (-125, 93, 6),
+        64 => (-126, 95, 3),
+        _ => panic!("supported frame widths are 32 and 64"),
+    };
+    View {
+        size,
+        left,
+        top,
+        step,
+        limit: 9,
+    }
+}
 
 // A signed byte has six fractional bits. A 16-bit product needs a
 // six-bit right shift for x² - y² and a five-bit shift for 2xy.
@@ -63,22 +69,62 @@ MOV R{result}, R{coord}"
 
 /// Emit a single program. The host supplies loop bounds and the camera.
 /// The processor performs every multiply, escape test and pixel store.
-pub fn source() -> String {
-    program(FRAME)
+pub fn source(size: usize, mmio: bool) -> String {
+    let kernel = if mmio {
+        Kernel::Accelerated
+    } else {
+        Kernel::Software
+    };
+    program(frame(size), kernel)
 }
 
-fn program(view: View) -> String {
+/// Replace only the multiply subroutine. The surrounding sign handling,
+/// branches, calls and RAM accesses are identical to the software baseline.
+pub fn swap_only(size: usize) -> String {
+    program(frame(size), Kernel::SwapOnly)
+}
+
+#[derive(Clone, Copy)]
+enum Kernel {
+    Software,
+    SwapOnly,
+    Accelerated,
+}
+
+fn program(view: View, kernel: Kernel) -> String {
     let View {
+        size,
         left,
         top,
         step,
         limit,
     } = view;
     assert!((-128..128).contains(&left));
-    assert!((-128..128).contains(&(left + step * (WIDTH as i32 - 1))));
+    assert!((-128..128).contains(&(left + step * (size as i32 - 1))));
     assert!((-128..128).contains(&top));
-    assert!((-128..128).contains(&(top - step * (HEIGHT as i32 - 1))));
+    assert!((-128..128).contains(&(top - step * (size as i32 - 1))));
     assert!((1..=255).contains(&limit) && step > 0);
+    match kernel {
+        Kernel::Accelerated => accelerated(view),
+        Kernel::Software => software(view, false),
+        Kernel::SwapOnly => software(view, true),
+    }
+}
+
+fn emit_row(code: &mut String, first: usize, bytes: usize) {
+    for byte in first..first + bytes {
+        writeln!(code, "CALL byte\nST R2, 0x{:x}", 0xf0 + byte).unwrap();
+    }
+}
+
+fn software(view: View, swap: bool) -> String {
+    let View {
+        size,
+        left,
+        top,
+        step,
+        limit,
+    } = view;
     let mut code = format!(
         "LDI R1, {}
 LDI R7, 1
@@ -87,18 +133,15 @@ page:
 ",
         top + 128
     );
-    // Four byte calls per row. Direct stores use distinct MMIO addresses.
-    for row in 0..4 {
+    for first in (0..16).step_by(size / 8) {
         writeln!(code, "LDI R0, {}", left + 128).unwrap();
-        for byte in 0..4 {
-            writeln!(code, "CALL byte\nST R2, 0x{:x}", 0xf0 + row * 4 + byte).unwrap();
-        }
+        emit_row(&mut code, first, size / 8);
         writeln!(code, "LDI R4, {step}\nSUB R1, R4").unwrap();
     }
     writeln!(
         code,
         "LDI R4, {}\nCMP R1, R4\nJNZ page\nHALT",
-        (top + 128 - HEIGHT as i32 * step) as u8
+        (top + 128 - size as i32 * step) as u8
     )
     .unwrap();
     // R0 and R1 are biased cx and cy. R2 collects eight pixels. R3 and
@@ -193,10 +236,17 @@ SUB R3, R7
 JNZ pixel
 LD R15, 0
 RET
-multiply:
-LDI R10, 0"
+multiply:"
     )
     .unwrap();
+    if swap {
+        // Magnitude 128 is interpreted as -128 by the device. Squaring
+        // still gives 16384. For xy we already checked x²+y² <= 16384,
+        // so the other factor must be zero. Both cases are exact.
+        code.push_str("ST R8, 0xec\nST R9, 0xed\nLD R9, 0xee\nLD R10, 0xef\nRET\n");
+        return code;
+    }
+    code.push_str("LDI R10, 0\n");
     // Unsigned 8×8 product. R10:R9 starts at 0:multiplier. On each
     // shift add R8 to the high byte if the next multiplier bit is set.
     // The high byte before addition is at most 127, so the sum fits.
@@ -218,13 +268,197 @@ done{bit}:"
     code
 }
 
-fn raster(view: View, test: impl Fn(i32, i32) -> bool) -> [[u8; 16]; PAGES] {
-    let mut pages = [[0; 16]; PAGES];
-    for row in 0..HEIGHT {
-        for col in 0..WIDTH {
+// Maintain the 16-bit addends for both coordinates incrementally.
+// Adding the rounding term and the coordinate before shifting makes
+// the sign and overflow checks independent of the low byte. R8:R9 and
+// R10:R11 are little endian. R0 and R1 still hold the unscaled values.
+fn accelerated(view: View) -> String {
+    let View {
+        size,
+        left,
+        top,
+        step,
+        limit,
+    } = view;
+    let real = (left + 128) * 64 + 32;
+    let imag = (top + 128) * 32 + 16;
+    let mut code = format!(
+        "LDI R1, {top}
+LDI R10, {}
+LDI R11, {}
+LDI R7, 1
+CALL start_row
+page:
+",
+        imag & 255,
+        imag >> 8
+    );
+    for first in (0..16).step_by(size / 8) {
+        emit_row(&mut code, first, size / 8);
+        code.push_str("CALL next_row\n");
+    }
+    writeln!(
+        code,
+        "LDI R4, {}
+CMP R1, R4
+JNZ page
+HALT
+next_row:
+LDI R4, {step}
+SUB R1, R4",
+        (top - size as i32 * step) as u8
+    )
+    .unwrap();
+    advance(&mut code, "SUB", 10, step * 32);
+    // An entire byte is shifted in before each display store, so the
+    // previous byte in R2 shifts out without an explicit clear.
+    writeln!(
+        code,
+        "start_row:
+LDI R0, {left}
+LDI R8, {}
+LDI R9, {}
+RET
+byte:
+LDI R3, 8
+pixel:
+SHL R2
+MOV R5, R0
+MOV R6, R1
+LDI R4, {limit}
+iterate:",
+        real & 255,
+        real >> 8
+    )
+    .unwrap();
+
+    // Square x and y. When the high bytes sum to <63 the magnitude
+    // cannot exceed 0x4000 even with a carry. The sum is at most 128,
+    // so adding 65 sets N precisely for sums >=63. Only read the low
+    // byte of y² when needed. The exact boundary test is below.
+    code.push_str(
+        "ST R5, 0xec
+ST R5, 0xed
+LD R12, 0xee
+LD R13, 0xef
+ST R6, 0xec
+ST R6, 0xed
+LD R6, 0xef
+LDI R14, 65
+ADD R14, R13
+ADD R14, R6
+JN boundary
+bounded:
+SUB R4, R7
+JZ inside
+LD R14, 0xee
+ST R5, 0xec
+SUB R12, R14
+JC difference
+SUB R13, R7
+difference:
+SUB R13, R6
+",
+    );
+    // One new operand changes y² to x*y. Keep that result in the
+    // multiplier until the real component has passed the range check.
+    narrow_biased(&mut code, 12, 13, 8, 6);
+    code.push_str("LD R14, 0xee\nLD R6, 0xef\n");
+    narrow_biased(&mut code, 14, 6, 10, 5);
+    writeln!(
+        code,
+        "LDI R5, 128
+XOR R6, R5
+XOR R5, R13
+JMP iterate
+inside:
+ADD R2, R7
+escaped:
+LDI R4, {step}
+ADD R0, R4"
+    )
+    .unwrap();
+    advance(&mut code, "ADD", 8, step * 64);
+
+    // At high-byte sum 64 both low bytes must be zero. At 63 their
+    // sum may reach 256 exactly. All higher sums escape immediately.
+    code.push_str(
+        "SUB R3, R7
+JNZ pixel
+RET
+boundary:
+SHL R14
+JZ high63
+SHR R14
+CMP R14, R7
+JNZ escaped
+LD R14, 0xee
+OR R14, R12
+JZ bounded
+JMP escaped
+high63:
+LD R14, 0xee
+ADD R14, R12
+JNC bounded
+JZ bounded
+JMP escaped
+",
+    );
+    code
+}
+
+// The real and imaginary increments are compile-time constants.
+// Propagate a low carry or borrow before applying the high part.
+fn advance(code: &mut String, op: &str, lo: u8, delta: i32) {
+    let hi = lo + 1;
+    if delta & 255 != 0 {
+        let skip = if op == "SUB" { "JC" } else { "JNC" };
+        writeln!(
+            code,
+            "LDI R4, {}
+{op} R{lo}, R4
+{skip} advanced{lo}
+{op} R{hi}, R7
+advanced{lo}:",
+            delta & 255
+        )
+        .unwrap();
+    }
+    for _ in 0..(delta >> 8) {
+        writeln!(code, "{op} R{hi}, R7").unwrap();
+    }
+}
+
+// Leave a biased byte in hi. Since the addend includes +128, a
+// representable result has zeros in all bits above the retained byte.
+fn narrow_biased(code: &mut String, lo: u8, hi: u8, addend: u8, shift: u8) {
+    writeln!(
+        code,
+        "ADD R{lo}, R{addend}
+JNC sum{lo}
+ADD R{hi}, R7
+sum{lo}:
+ADD R{hi}, R{}",
+        addend + 1
+    )
+    .unwrap();
+    for _ in 0..8 - shift {
+        writeln!(code, "SHL R{hi}\nJC escaped").unwrap();
+    }
+    for _ in 0..shift {
+        writeln!(code, "SHR R{lo}").unwrap();
+    }
+    writeln!(code, "OR R{hi}, R{lo}").unwrap();
+}
+
+fn raster(view: View, test: impl Fn(i32, i32) -> bool) -> Vec<[u8; 16]> {
+    let size = view.size;
+    let mut pages = vec![[0; 16]; size * size / 128];
+    for row in 0..size {
+        for col in 0..size {
             let cx = view.left + view.step * col as i32;
             let cy = view.top - view.step * row as i32;
-            let i = row * WIDTH + col;
+            let i = row * size + col;
             if test(cx, cy) {
                 pages[i / 128][(i / 8) % 16] |= 128 >> (i % 8);
             }
@@ -234,11 +468,11 @@ fn raster(view: View, test: impl Fn(i32, i32) -> bool) -> [[u8; 16]; PAGES] {
 }
 
 /// Reference with widened, signed arithmetic and the same Q2.6 rounding.
-pub fn golden() -> [[u8; 16]; PAGES] {
-    fixed_view(FRAME)
+pub fn golden(size: usize) -> Vec<[u8; 16]> {
+    fixed_view(frame(size))
 }
 
-fn fixed_view(view: View) -> [[u8; 16]; PAGES] {
+fn fixed_view(view: View) -> Vec<[u8; 16]> {
     raster(view, |cx, cy| {
         let (mut x, mut y) = (cx, cy);
         (0..view.limit).all(|_| {
@@ -252,11 +486,11 @@ fn fixed_view(view: View) -> [[u8; 16]; PAGES] {
 }
 
 /// Independent double-precision escape test, starting at z = 0.
-pub fn floating() -> [[u8; 16]; PAGES] {
-    float_view(FRAME)
+pub fn floating(size: usize) -> Vec<[u8; 16]> {
+    float_view(frame(size))
 }
 
-fn float_view(view: View) -> [[u8; 16]; PAGES] {
+fn float_view(view: View) -> Vec<[u8; 16]> {
     raster(view, |cx, cy| {
         let (mut x, mut y) = (0.0, 0.0);
         (0..view.limit).all(|_| {
@@ -274,12 +508,15 @@ mod tests {
     use super::*;
     use crate::isa::{assemble, Machine, Op};
 
-    fn execute(view: View) -> [[u8; 16]; PAGES] {
-        let rom = assemble(&program(view)).unwrap();
-        let mut cpu = Machine::default();
-        let mut pages = [[0; 16]; PAGES];
+    fn execute(view: View, kernel: Kernel) -> Vec<[u8; 16]> {
+        let rom = assemble(&program(view, kernel)).unwrap();
+        let mut cpu = match kernel {
+            Kernel::Software => Machine::default(),
+            Kernel::SwapOnly | Kernel::Accelerated => Machine::with_multiplier(),
+        };
+        let mut pages = Vec::new();
         let mut stores = 0;
-        for _ in 0..5_000_000 {
+        for _ in 0..20_000_000 {
             if cpu.halted {
                 break;
             }
@@ -288,36 +525,25 @@ mod tests {
             if ins.op == Op::St && ins.b >= 0xf0 {
                 assert_eq!(ins.b as usize, 0xf0 + stores % 16);
                 if ins.b == 0xff {
-                    pages[stores / 16].copy_from_slice(&cpu.mem[0xf0..]);
+                    pages.push(cpu.mem[0xf0..].try_into().unwrap());
                 }
                 stores += 1;
             }
         }
         assert!(cpu.halted);
-        assert_eq!(stores, PAGES * 16);
+        assert_eq!(stores, view.size * view.size / 8);
         pages
     }
 
-    #[test]
-    fn one_run_produces_eight_complete_pages() {
-        assert_eq!(execute(FRAME), golden());
-        assert_eq!(golden(), floating());
-    }
-
-    #[test]
-    fn deeper_zoom_shows_the_precision_limit() {
-        let close = View {
-            left: -79,
-            top: 31,
-            step: 2,
-            limit: 16,
-        };
-        let actual = execute(close);
-        assert_eq!(actual, fixed_view(close));
-        let double = float_view(close);
+    fn check(view: View, expected: (u32, u32)) {
+        let fixed = fixed_view(view);
+        for kernel in [Kernel::Software, Kernel::SwapOnly, Kernel::Accelerated] {
+            assert_eq!(execute(view, kernel), fixed);
+        }
+        let double = float_view(view);
         let mut extra = 0;
         let mut missing = 0;
-        for (a, b) in actual
+        for (a, b) in fixed
             .into_iter()
             .flatten()
             .zip(double.into_iter().flatten())
@@ -325,6 +551,62 @@ mod tests {
             extra += (a & !b).count_ones();
             missing += (b & !a).count_ones();
         }
-        assert_eq!((extra, missing), (18, 11));
+        assert_eq!((extra, missing), expected);
+    }
+
+    #[test]
+    fn complete_frames_match_with_and_without_signed_multiplier() {
+        check(frame(32), (0, 0));
+        check(frame(64), (10, 8));
+    }
+
+    #[test]
+    fn multiplier_swap_is_local_and_exact_even_for_magnitude_128() {
+        for size in [32, 64] {
+            let original = source(size, false);
+            let swapped = swap_only(size);
+            let (prefix, routine) = swapped.split_once("multiply:").unwrap();
+            assert_eq!(prefix, original.split_once("multiply:").unwrap().0);
+            let rom = assemble(routine).unwrap();
+            for a in 0..=128u16 {
+                for b in 0..=128u16 {
+                    if a != b && a * a + b * b > 16384 {
+                        continue;
+                    }
+                    let mut cpu = Machine::with_multiplier();
+                    cpu.regs[8] = a as u8;
+                    cpu.regs[9] = b as u8;
+                    for _ in 0..rom.len() {
+                        cpu.step(&rom);
+                    }
+                    assert_eq!(cpu.pc, 0);
+                    assert_eq!(u16::from_le_bytes([cpu.regs[9], cpu.regs[10]]), a * b);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn deeper_zoom_shows_the_precision_limit() {
+        check(
+            View {
+                size: 32,
+                left: -79,
+                top: 31,
+                step: 2,
+                limit: 16,
+            },
+            (18, 11),
+        );
+        check(
+            View {
+                size: 64,
+                left: -80,
+                top: 31,
+                step: 1,
+                limit: 16,
+            },
+            (40, 42),
+        );
     }
 }

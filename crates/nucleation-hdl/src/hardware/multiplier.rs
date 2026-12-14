@@ -214,8 +214,7 @@ fn prefix(
         seed,
     )?;
     let mut pairs = Vec::new();
-    for (i, pair) in rest.chunks_exact(2).enumerate() {
-        let (lo, hi) = (pair[0], pair[1]);
+    for (i, &[lo, hi]) in rest.as_chunks::<2>().0.iter().enumerate() {
         pairs.push(Decision {
             propagate: c.lut(
                 &format!("prop{level}_{i}"),

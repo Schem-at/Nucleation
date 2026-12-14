@@ -1,7 +1,7 @@
 //! Compare the generated circuit with an instruction interpreter and an
 //! independent transaction model. The only driving input is the clock.
 use super::{
-    cpu::{Bus, SCREEN},
+    cpu::{Bus, Config, MUL, SCREEN},
     isa::{Ins, Machine, Op},
 };
 use nucleation_hdl::components::{Bit, Component, Simulator};
@@ -16,7 +16,9 @@ pub struct Report {
     pub writes: usize,
     pub reads: usize,
     pub bypasses: usize,
-    pub transfers: Vec<(u8, u32)>,
+    pub mul_writes: usize,
+    pub mul_reads: usize,
+    pub transfers: Vec<(u8, u64)>,
     pub pixels: [u8; 8],
     pub pages: Vec<[u8; 16]>,
 }
@@ -27,6 +29,7 @@ struct Signals {
     pc: [Bit; 8],
     display: Vec<[Bit; 8]>,
     halt: Bit,
+    multiplier: Option<[[Bit; 8]; 4]>,
 }
 
 fn signals<const N: usize>(c: &Component, name: &str) -> [Bit; N] {
@@ -39,7 +42,7 @@ fn sample(s: &mut Simulator<'_>, word: [Bit; 8]) -> u8 {
 }
 
 impl Signals {
-    fn new(c: &Component) -> Self {
+    fn new(c: &Component, multiplier: bool) -> Self {
         let regs = (0..16)
             .filter(|i| c.signal(&format!("r{i}[0]")).is_some())
             .map(|i| (i, signals(c, &format!("r{i}"))))
@@ -53,6 +56,15 @@ impl Signals {
                 .map(|i| signals(c, &format!("m{i}")))
                 .collect(),
             halt: c.signal("halt").unwrap(),
+            multiplier: multiplier.then(|| {
+                let bits: [Bit; 16] = signals(c, "mul.product");
+                [
+                    signals(c, "mul.a"),
+                    signals(c, "mul.b"),
+                    bits[..8].try_into().unwrap(),
+                    bits[8..].try_into().unwrap(),
+                ]
+            }),
         }
     }
     fn check(&self, s: &mut Simulator<'_>, m: &Machine, t: usize, halt: bool) {
@@ -66,6 +78,15 @@ impl Signals {
             [m.z, m.c, m.n, m.v],
             "ZCNV at edge {t}"
         );
+        if let Some(ports) = &self.multiplier {
+            for (j, &port) in ports.iter().enumerate() {
+                assert_eq!(
+                    sample(s, port),
+                    m.mem[MUL as usize + j],
+                    "multiplier byte {j} at edge {t}"
+                );
+            }
+        }
         for (j, &bits) in self.display.iter().enumerate() {
             assert_eq!(
                 sample(s, bits),
@@ -79,13 +100,18 @@ impl Signals {
 pub fn run(
     c: &Component,
     rom: &[Ins],
-    bus: Bus,
+    config: impl Into<Config>,
     mut observe: impl FnMut(usize, &mut Simulator<'_>),
 ) -> Report {
-    let bus = bus.for_rom(rom);
+    let config = config.into();
+    let bus = config.bus.for_rom(rom);
     let mut s = c.simulator().unwrap();
-    let mut m = Machine::default();
-    let pins = Signals::new(c);
+    let mut m = if config.multiplier {
+        Machine::with_multiplier()
+    } else {
+        Machine::default()
+    };
+    let pins = Signals::new(c, config.multiplier);
     let mut report = Report::default();
     let panel_en = c.signal("panel.enable");
     let mut tags = [None; 4];
@@ -112,7 +138,7 @@ pub fn run(
         };
         let store = matches!(ins.op, Op::St | Op::Str);
         let request = store || matches!(ins.op, Op::Ld | Op::Ldr);
-        let bypass = request && addr >= SCREEN;
+        let bypass = request && addr >= config.ram_size();
         let slot = &mut tags[addr as usize % tags.len()];
         let hit = cache && request && !bypass && *slot == Some(addr);
         let external = request && (store || !hit);
@@ -150,7 +176,7 @@ pub fn run(
                 if s.bit(en).unwrap() {
                     report.transfers.push((
                         s.read("panel.write_addr").unwrap() as u8,
-                        s.read("panel.data").unwrap() as u32,
+                        s.read("panel.data").unwrap(),
                     ));
                 }
             }
@@ -174,6 +200,13 @@ pub fn run(
             }
             if bypass {
                 report.bypasses += 1;
+                if addr < SCREEN {
+                    if store {
+                        report.mul_writes += 1;
+                    } else {
+                        report.mul_reads += 1;
+                    }
+                }
                 if panel_en.is_some() && store && addr == 255 {
                     assert_eq!(pins.display.len(), 16);
                     report
@@ -193,26 +226,30 @@ pub fn run(
         }
     }
     for (i, &expected) in m.mem.iter().enumerate() {
-        let name = if full && i < SCREEN as usize {
+        if config.multiplier && (MUL + 2..SCREEN).contains(&(i as u8)) {
+            // Read-only wires were checked at every edge.
+            continue;
+        }
+        let name = if full && i < config.ram_size() as usize {
             format!("ram.word{i}")
         } else {
             format!("m{i}")
         };
-        if full && i < SCREEN as usize || c.signal(&format!("{name}[0]")).is_some() {
+        if full && i < config.ram_size() as usize || c.signal(&format!("{name}[0]")).is_some() {
             assert_eq!(s.read(&name).unwrap(), u64::from(expected), "{name}");
         } else {
             assert_eq!(expected, 0);
         }
     }
     if panel_en.is_some() {
-        for i in 0..32 {
+        for i in 0..config.size {
             let expected = report
                 .transfers
                 .iter()
                 .rev()
-                .find(|(addr, _)| *addr == i)
+                .find(|(addr, _)| *addr as usize == i)
                 .map_or(0, |(_, v)| *v);
-            assert_eq!(s.read(&format!("panel.q{i}")).unwrap(), u64::from(expected));
+            assert_eq!(s.read(&format!("panel.q{i}")).unwrap(), expected);
         }
     }
     report.pixels = s.read("pixel").unwrap().reverse_bits().to_be_bytes();

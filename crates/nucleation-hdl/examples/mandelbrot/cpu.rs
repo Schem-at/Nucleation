@@ -12,6 +12,35 @@ use nucleation_hdl::components::{Bit, Component};
 use std::collections::BTreeSet;
 
 pub const SCREEN: u8 = 0xf0;
+pub const MUL: u8 = 0xec;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Config {
+    pub bus: Bus,
+    pub size: usize,
+    pub multiplier: bool,
+}
+
+impl Config {
+    pub fn ram_size(self) -> u8 {
+        if self.multiplier {
+            MUL
+        } else {
+            SCREEN
+        }
+    }
+}
+
+impl From<Bus> for Config {
+    fn from(bus: Bus) -> Self {
+        Self {
+            bus,
+            size: 8,
+            multiplier: false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Bus {
     // Direct addresses in the ROM give an exact set of observable words.
@@ -72,13 +101,12 @@ fn jumps(op: Op) -> bool {
     matches!(op, Jmp | Jz | Jnz | Jc | Jnc | Jn | Jv | Call)
 }
 
-pub fn build(rom: &[Ins], bus: Bus) -> Component {
-    build_display(rom, bus, false)
-}
-
-pub fn build_display(rom: &[Ins], bus: Bus, large: bool) -> Component {
+pub fn build(rom: &[Ins], config: impl Into<Config>) -> Component {
     assert!(!rom.is_empty() && rom.len() <= 256);
-    let bus = bus.for_rom(rom);
+    let mut config = config.into();
+    assert!(matches!(config.size, 8 | 32 | 64));
+    let bus = config.bus.for_rom(rom);
+    config.bus = bus;
     let mut l = Logic::new();
     let pc: Byte = l.state("pc");
     let lines = (0..rom.len()).map(|i| l.eq(&pc, i)).collect();
@@ -106,7 +134,7 @@ pub fn build_display(rom: &[Ins], bus: Bus, large: bool) -> Component {
     }
     let a = l.bus(&a_bus);
     let b = l.bus(&b_bus);
-    let (load, stall, pixels) = memory(&mut l, &d, a, b, bus, large);
+    let (load, stall, pixels) = memory(&mut l, &d, a, b, config);
     let sub = d.when(&mut l, |x| matches!(x.op, Sub | Cmp));
     let (sum, carry, overflow) = l.add(a, b, sub);
     let arith = d.when(&mut l, |x| matches!(x.op, Add | Sub | Cmp));
@@ -197,9 +225,10 @@ fn memory(
     d: &Decode<'_>,
     data: Byte,
     pointer: Byte,
-    bus: Bus,
-    large: bool,
+    config: Config,
 ) -> (Byte, Bit, Vec<Bit>) {
+    let bus = config.bus;
+    let ram_size = config.ram_size();
     let mut words: BTreeSet<_> = d
         .rom
         .iter()
@@ -207,9 +236,13 @@ fn memory(
         .map(|x| x.b)
         .collect();
     words.extend(SCREEN..SCREEN + 8);
-    if large || matches!(bus, Bus::Full { .. }) {
+    if config.size > 8 || matches!(bus, Bus::Full { .. }) {
         words.extend(SCREEN..=255);
     }
+    if config.multiplier {
+        words.extend(MUL..SCREEN);
+    }
+    let mut operands = Vec::new();
     let mut panel = Vec::new();
     let mut pixels = Vec::new();
     let mut loads = Vec::new();
@@ -217,24 +250,38 @@ fn memory(
     let indirect_write = d.when(l, |x| x.op == Str);
     let indirect = l.or(&[indirect_read, indirect_write]);
     for addr in words {
-        if addr < SCREEN && !matches!(bus, Bus::Compact) {
+        if addr < ram_size && !matches!(bus, Bus::Compact) {
             continue;
         }
-        let q = l.state(&format!("m{addr}"));
+
         let selected = if indirect == l.lo {
             l.lo
         } else {
             l.eq(&pointer, addr as usize)
         };
+        // The two product bytes are live, read-only wires. The
+        // operand and display ports each have a normal write latch.
+        let product_port = config.multiplier && (MUL + 2..SCREEN).contains(&addr);
+        let q = if product_port {
+            [l.lo; 8]
+        } else {
+            l.state(&format!("m{addr}"))
+        };
         let direct = d.when(l, |x| x.op == St && x.b == addr);
         let indexed = l.and(indirect_write, selected);
         let en = l.or(&[direct, indexed]);
-        let next = l.mux(en, q, data);
-        l.c.next(&q, &next).unwrap();
+        if !product_port {
+            let next = l.mux(en, q, data);
+            l.c.next(&q, &next).unwrap();
+        }
         let direct = d.when(l, |x| x.op == Ld && x.b == addr);
         let indexed = l.and(indirect_read, selected);
         let read = l.or(&[direct, indexed]);
-        loads.push((read, q));
+        if addr >= ram_size && addr < SCREEN {
+            operands.push((read, q));
+        } else {
+            loads.push((read, q));
+        }
         if addr >= SCREEN {
             panel.push((en, q));
         }
@@ -242,18 +289,32 @@ fn memory(
             pixels.extend(q.into_iter().rev())
         }
     }
-    if large {
-        super::screen::attach(l, &panel, data)
+    if config.multiplier {
+        let unit = nucleation_hdl::Multiplier::new()
+            .word_width(8)
+            .signed(true)
+            .build()
+            .unwrap();
+        let pins =
+            l.c.instance("mul", &unit, [("a", &operands[0].1), ("b", &operands[1].1)])
+                .unwrap();
+        let product = pins.output("product").unwrap();
+        operands[2].1 = product[..8].try_into().unwrap();
+        operands[3].1 = product[8..].try_into().unwrap();
+        loads.extend(operands);
+    }
+    if config.size > 8 {
+        super::screen::attach(l, &panel, data, config.size)
     }
     let io = l.bus(&loads);
     match bus {
         Bus::Compact => (io, l.lo, pixels),
-        Bus::Full { cache, wait } => {
-            let (q, stall) = system_bus(l, d, data, io, Some((indirect, pointer)), cache, wait);
+        Bus::Full { .. } => {
+            let (q, stall) = system_bus(l, d, data, io, Some((indirect, pointer)), config);
             (q, stall, pixels)
         }
-        Bus::Cached { wait } => {
-            let (q, stall) = system_bus(l, d, data, io, None, true, wait);
+        Bus::Cached { .. } => {
+            let (q, stall) = system_bus(l, d, data, io, None, config);
             (q, stall, pixels)
         }
     }
@@ -268,10 +329,15 @@ fn system_bus(
     data: Byte,
     io: Byte,
     indexed: Option<(Bit, Byte)>,
-    cache: bool,
-    wait: u8,
+    config: Config,
 ) -> (Byte, Bit) {
     use nucleation_hdl::{Cache, Memory};
+    let (cache, wait) = match config.bus {
+        Bus::Compact => unreachable!(),
+        Bus::Cached { wait } => (true, wait),
+        Bus::Full { cache, wait } => (cache, wait),
+    };
+    let ram_size = config.ram_size();
     let req = d.when(l, |x| matches!(x.op, Ld | St | Ldr | Str));
     let store = d.when(l, |x| matches!(x.op, St | Str));
     let addr = d.byte(l, |x| if matches!(x.op, Ld | St) { x.b } else { 0 });
@@ -281,6 +347,12 @@ fn system_bus(
         addr
     };
     let device = l.eq(&addr[4..], 15);
+    let device = if config.multiplier {
+        let unit = l.eq(&addr[2..], (MUL >> 2) as usize);
+        l.or(&[device, unit])
+    } else {
+        device
+    };
     let count: Vec<Bit> = if wait == 0 {
         vec![]
     } else {
@@ -297,7 +369,7 @@ fn system_bus(
     let write = l.and(store, ram);
     let enable = l.and(write, ready);
     let ram_q: Byte = if indexed.is_some() {
-        let memory = Memory::ram().depth(SCREEN as usize).build().unwrap();
+        let memory = Memory::ram().depth(ram_size as usize).build().unwrap();
         let ports =
             l.c.instance(
                 "ram",
@@ -316,7 +388,7 @@ fn system_bus(
         let addresses: BTreeSet<_> = d
             .rom
             .iter()
-            .filter(|op| matches!(op.op, Ld | St) && op.b < SCREEN)
+            .filter(|op| matches!(op.op, Ld | St) && op.b < ram_size)
             .map(|op| op.b)
             .collect();
         let mut reads = Vec::new();
@@ -332,7 +404,10 @@ fn system_bus(
     };
     let response = l.mux(device, ram_q, io);
     let (rdata, ack, bus_req) = if cache {
-        let cache = Cache::new().bypass_from(u64::from(SCREEN)).build().unwrap();
+        let cache = Cache::new()
+            .bypass_from(u64::from(ram_size))
+            .build()
+            .unwrap();
         let pins =
             l.c.instance(
                 "dc",

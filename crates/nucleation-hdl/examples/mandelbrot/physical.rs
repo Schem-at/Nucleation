@@ -2,13 +2,13 @@
 //! No writeback, control or display data comes from the host.
 use super::{
     check::{self, Report},
-    cpu::Bus,
+    cpu::Config,
     isa::Ins,
 };
 use nucleation_hdl::{components::Component, verify::simulate, PortLayout};
 use std::time::Instant;
 
-pub fn run(c: &Component, rom: &[Ins], bus: Bus) -> Result<Report, String> {
+pub fn run(c: &Component, rom: &[Ins], config: impl Into<Config>) -> Result<Report, String> {
     let mut pins = PortLayout::from([("clk".into(), (0, 3)), ("halt".into(), (9, 7))]);
     for i in 0..64 {
         pins.insert(format!("pixel[{i}]"), (1 + i % 8, 7 - i / 8));
@@ -43,7 +43,7 @@ pub fn run(c: &Component, rom: &[Ins], bus: Bus) -> Result<Report, String> {
     let (x, y, z) = clock.lever;
     let initial = sim.sim.tick_count();
     let now = Instant::now();
-    let report = check::run(c, rom, bus, |edge, s| {
+    let report = check::run(c, rom, config, |edge, s| {
         if edge > 0 {
             sim.use_block(x, y, z);
             sim.run_gt(period / 2);

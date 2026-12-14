@@ -214,6 +214,7 @@ pub struct Machine {
     pub n: bool,
     pub v: bool,
     pub halted: bool,
+    multiplier: bool,
 }
 
 impl Default for Machine {
@@ -227,11 +228,34 @@ impl Default for Machine {
             n: false,
             v: false,
             halted: false,
+            multiplier: false,
         }
     }
 }
 
 impl Machine {
+    pub fn with_multiplier() -> Self {
+        Self {
+            multiplier: true,
+            ..Self::default()
+        }
+    }
+
+    // Independent instruction model. The circuit computes this value
+    // from latched operand bits using a structural multiplier.
+    fn store(&mut self, address: usize, data: u8) {
+        if self.multiplier && (0xec..=0xef).contains(&address) {
+            if address < 0xee {
+                self.mem[address] = data;
+                let a = i16::from(self.mem[0xec] as i8);
+                let b = i16::from(self.mem[0xed] as i8);
+                self.mem[0xee..=0xef].copy_from_slice(&(a * b).to_le_bytes());
+            }
+        } else {
+            self.mem[address] = data;
+        }
+    }
+
     pub fn step(&mut self, rom: &[Ins]) {
         use Op::*;
         if self.halted {
@@ -254,9 +278,9 @@ impl Machine {
             Ldi => self.regs[dst] = b,
             Mov => self.regs[dst] = self.regs[src],
             Ld => self.regs[dst] = self.mem[src],
-            St => self.mem[src] = x,
+            St => self.store(src, x),
             Ldr => self.regs[dst] = self.mem[self.regs[src] as usize],
-            Str => self.mem[self.regs[src] as usize] = x,
+            Str => self.store(self.regs[src] as usize, x),
             Ret => next = self.regs[15],
             Call => {
                 self.regs[15] = next;
