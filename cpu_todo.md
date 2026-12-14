@@ -2,6 +2,17 @@
 
 The benchmark drives development of Nucleation's Rust planner. The library should accept a circuit, constraints, and designer-defined components. Programs, machine registers, instruction decoding, and display conventions belong in examples. A design only counts as a working CPU after its physical redstone executes a program with branches and observable results. An emulator alone cannot pass that test.
 
+## Continuous lamp display and column output
+
+- [x] Study the 63 × 63 cellular automaton and the two-point passthrough display. Verify all 4,096 coordinate pairs on the latter. Both use four lamps per pixel. Design independent storage, clock distribution and lamp wiring for a streaming image.
+- [x] Add [ShiftDisplay](crates/nucleation-hdl/src/hardware/display.rs) with independent width and height, named contacts, structural HDL and procedural redstone. Check corners, overwrites and the 64 × 64 design under an 80-game-tick clock.
+- [x] Compute complete columns in the [Mandelbrot program](crates/nucleation-hdl/examples/mandelbrot/README.md#continuous-lamp-display). Check the 512 CPU byte stores through a routed controller and all 4,096 latches and 16,384 lamps after each shift. Reload the empty and completed schematics, hold, scroll and clear.
+- [x] Render the four fixed CPU programs and the display in 3D. Replay the captured panel after each settled column, with views of storage, clock distribution and pixel wiring.
+- [ ] Connect the peripheral bus, controller and panel in one physical simulation. Account for data skew and the clock return time. The fixed CPU currently has an 8 × 8 display and a different instruction set.
+- [ ] Compare the thinner lamp driver with the current 13-block-deep panel under fixed-clock stress and verify the circuit in Java Edition.
+
+The 64 × 64 program has 138 instructions in ROM and executes 819,737 instructions in 849,871 pipelined edges. Each completed column enters from the left. The 81,584-block byte controller took 66,414 game ticks. The 131,816-block display took 4,442 game ticks to load, including variable settling time after each transition. A release run took 2.875 s for panel replay and verification, about 1,545 simulated game ticks per second. All 4,096 pixels matched the fixed-point reference. The image lights 956 pixels, or 3,824 lamps. The CPU ran in HDL and the two redstone stages ran independently in the Rust tick engine.
+
 ## Fixed decoder and replaceable program ROM
 
 - [x] Build a [program-independent physical CPU](crates/nucleation-hdl/examples/mandelbrot/fixed/mod.rs) with a separate 8-bit PC, 17-bit instruction bus, hardwired decoder and two-stage pipeline. Reuse the tiled ALU, register file, clock tree and writeback bus.

@@ -104,6 +104,40 @@ cargo run --release -p nucleation-hdl --example mandelbrot -- --asm crates/nucle
 cargo test --release -p nucleation-hdl --features mc-tick --example mandelbrot
 ```
 
+## Continuous lamp display
+
+Use `--shift-display` to draw a frame on a continuous wall of lamps. This selects a 64 × 64 program with a signed multiplier. Add `--size 32` for a smaller screen. The first command runs both the CPU and display in HDL. The second also tests the routed byte controller and physical screen in the Rust tick engine.
+
+```sh
+cargo run --release -p nucleation-hdl --example mandelbrot -- --shift-display --pipeline --emit-asm columns.asm --frame image.raw
+cargo run --release -p nucleation-hdl --features mc-tick --example mandelbrot -- --shift-display --pipeline --physical-display
+```
+
+The [program](zoom.rs) computes columns from right to left and each column from top to bottom. At 64 × 64 it writes eight bytes per column, alternating between `0xf0..=0xf7` and `0xf8..=0xff`. The controller puts the first byte’s high bit at the top of the display and passes the last byte straight through on the strobe. At 32 × 32 each group takes four bytes. The display shifts on every completed group, irrespective of its address. A custom program may send a partial frame or keep scrolling. The 16-byte readback window still exposes the staging registers. `--frame` saves the visible image in standard row order, most significant bit first.
+
+The [ShiftDisplay](../../src/hardware/display.rs) component supports independent widths and heights from 1 to 64. Each row uses locked repeaters to store its bits. The unlock pulse travels towards the incoming data so that a cell samples its neighbour before that neighbour changes. Alternating the split between two depths keeps adjacent pixels independent. Four lamps per bit make a continuous 128 × 128 face on the 64 × 64 design. The full panel occupies 134 × 129 × 13 blocks and contains 131,816 placed blocks.
+
+```rust
+use nucleation_hdl::ShiftDisplay;
+let screen = ShiftDisplay::new(64, 64);
+let hardware = screen.build()?;
+let tile = hardware.tile()?;
+let clock = tile.inputs["clk"][0];
+let top = tile.inputs["data"][0];
+let lamps = screen.pixel(0, 0).unwrap();
+```
+
+Each rising edge inserts a column on the left. The top pixel is bit 0 of `data`. Output `dark0` gives the inverted leftmost column at its dust contacts. The panel holds without refresh. Shift 64 zeros to clear a full-width screen. At the local levers, 40 game ticks high and 40 low passed two consecutive frames. Set the data at least two ticks before the rising edge, hold it through tick 60 and sample the lamps at tick 72 or later.
+
+Run the full two-frame clock test and both pipelined image sizes with these release tests.
+
+```sh
+cargo test --release -p nucleation-hdl --features mc-tick --lib hardware::display -- --include-ignored
+cargo test --release -p nucleation-hdl --features mc-tick --example mandelbrot pipelined_columns -- --ignored
+```
+
+The 138-word program retired 819,737 instructions including HALT in 849,871 pipelined edges. The HDL CPU still includes addressable frame storage. Its display transactions feed the [shift display simulation](screen/shift.rs) separately. With `--physical-display`, the routed controller converted 512 byte writes into 64 measured column transfers in 66,414 game ticks. Waiting for the panel to settle after each data and clock change took another 4,442 game ticks. A fixed 80-tick clock instead takes 5,120 ticks for 64 shifts. These are separate simulations. They exclude physical interconnect between the boards. The `--fixed` computer still drives its own 8 × 8 screen. Java Edition timing remains unverified.
+
 ## Two-stage processor and register bank
 
 Add `--pipeline` to overlap ROM fetch and decode with execution and writeback. The first edge fills the instruction register. Direct jumps and calls predict their destination. Conditional branches predict taken for backward targets and fall through otherwise. A misprediction or return invalidates the prefetched control word for one cycle. Invalid instructions cannot change flags, registers, RAM or devices. Memory waits hold both stages. The instruction checker compares every committed operation with the same assembly model used by the single-stage processor.
