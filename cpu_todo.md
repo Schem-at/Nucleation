@@ -2,6 +2,31 @@
 
 The benchmark drives development of Nucleation's Rust planner. The library should accept a circuit, constraints, and designer-defined components. Programs, machine registers, instruction decoding, and display conventions belong in examples. A design only counts as a working CPU after its physical redstone executes a program with branches and observable results. An emulator alone cannot pass that test.
 
+## Compact register file and direct writeback
+
+The [upper data loop](crates/nucleation-hdl/examples/mandelbrot/fixed/datapath.rs) carries A and B east and sends results west along the near side of the register bank. All three words use vertical bit order. The ALU moved 36 blocks west. ROM and RAM still set the outer bounds at 380 × 100 × 247.
+
+| Measurement | Interleaved | Compact loop |
+| --- | ---: | ---: |
+| A / B route length including contacts | 91 / 94 | 72 / 75 |
+| ALU result to register input | 305 | 221 |
+| ALU result to register input in game ticks | 60 | 44 |
+| Register file X × Y × Z | 69 × 31 × 42 | 53 × 31 × 42 |
+| Worst register address change in game ticks | 32 | 22 |
+| Placed blocks excluding large display | 431,963 | 421,799 |
+| Dust excluding large display | 169,163 | 164,542 |
+| Repeaters excluding large display | 27,354 | 26,517 |
+| Clock period in game ticks | 320 | 312 |
+
+- [x] Share the write rail across mirrored read planes using [compact register files](crates/nucleation-hdl/src/hardware/memory.rs). Exercise all 240 ordered changes between distinct read addresses. Check both copies on writes.
+- [x] Route the ALU and literal directly onto writeback. Reuse the nonzero detector after the load junction. Sample both ends of both operands. Five additions with B held at zero fell from 94 to 74 game ticks from register output to register input.
+- [x] Keep the B return clear of the indirect address gate. Rotate the upper glass stair away from the adjacent A wire. A previous contact powered B bit 0 from A bit 1. Cover opposite and alternating patterns, adjacent stores and all bank edges in [physical regressions](crates/nucleation-hdl/examples/mandelbrot/fixed/tests.rs).
+- [x] Retime the sign path from 24 to 18 game ticks to the decoder input. On the opposite-bank load at 312 game ticks the signal reached the lower contact six ticks before the next edge. The sequence passed at 308. The nonzero bit was late at 304.
+- [x] Use the last downward flight to enter the folded ROM. Add [VerticalBus](crates/nucleation-hdl/src/hardware/vertical_bus.rs) for parallel words. Test all byte values on 32-block glass rises and staggered spiral drops. Both directions took four game ticks at two-block pitch before external repeaters.
+- [x] Verify every ROM fetch address, walk all 256 bytes of plain RAM, and compare a physical column and borders of the 64 × 64 Mandelbrot cartridge with the reference. The large panel adds 157,498 blocks for a total of 579,297.
+- [x] Rebuild the six display captures at 312 game ticks per clock and compare the physical state through HALT and hold. The 8 × 8 Mandelbrot ROM ran for 6,924 clocks and produced `04 0e 2e fe 2e 0e 04 00`. The complete physical 64 × 64 frame remains a separate test.
+- [ ] Reduce the full-board footprint by shortening the bank readback and program memory paths. Track time to the nonzero and sign inputs across bank switches. Verify clock and display timing in Java Edition.
+
 ## Shorter buses, interleaved RAM and attached peripherals
 
 The [fixed CPU](crates/nucleation-hdl/examples/mandelbrot/README.md#memory-mapped-peripherals) runs six verified cartridges on one board. The comparison below includes the square table in both designs and excludes the optional 64 × 64 display.
@@ -22,8 +47,6 @@ The [fixed CPU](crates/nucleation-hdl/examples/mandelbrot/README.md#memory-mappe
 - [x] Attach the display and its write strobe. The complete board now uses 589,461 blocks in 452 × 203 × 271 positions. Check all 16,384 lamps every clock through HALT and hold for six programs, including full frames of steps and Pascal. Verify every captured state used in the viewer.
 - [x] Compare all 4,096 pixels of the 91-word Mandelbrot cartridge with an independent calculation in the instruction model. Run one computed column and both margins physically in 2,376 clocks.
 - [ ] Run the complete 64 × 64 Mandelbrot cartridge in the Rust tick engine. The estimated 89,360 clocks include branch misses and returns.
-- [ ] Shorten the register-to-ALU loop and compare staggered spirals with paired towers for adjacent words. The first tighter B path selected a wrong RAM address. Check consecutive indirect stores before adopting a shorter path.
-- [ ] Measure setup margin after shortening the descent. Check the 320 game tick clock and the display strobe in Java Edition.
 
 ## Earlier stacked data and control layout
 

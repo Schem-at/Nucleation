@@ -11,15 +11,15 @@ Build once from the repository root. Start with Fibonacci, then run all four pro
 ```sh
 cargo build --release -p nucleation-hdl --features mc-tick --example mandelbrot
 target/release/examples/mandelbrot --fixed fibonacci
-target/release/examples/mandelbrot --fixed all --period 320
+target/release/examples/mandelbrot --fixed all --period 312
 ```
 
 | Program | ROM words | Instructions including HALT | Clocks | Game ticks | Display bytes in address order |
 | --- | ---: | ---: | ---: | ---: | --- |
-| [Fibonacci](fixed/programs/fibonacci.asm) | 19 | 135 | 153 | 48,960 | `15 22 37 59 90 e9 79 62` |
-| [Signed sort](fixed/programs/sort.asm) | 45 | 394 | 419 | 134,080 | `80 ce fc 00 01 25 25 7f` |
-| [Matrix product](fixed/programs/matrix.asm) | 74 | 741 | 832 | 266,240 | `25 f1 60 d4 62 6d 0d 3f` |
-| [Mandelbrot](fixed/programs/mandelbrot.asm) | 57 | 6,844 | 6,924 | 2,215,680 | `04 0e 2e fe 2e 0e 04 00` |
+| [Fibonacci](fixed/programs/fibonacci.asm) | 19 | 135 | 153 | 47,736 | `15 22 37 59 90 e9 79 62` |
+| [Signed sort](fixed/programs/sort.asm) | 45 | 394 | 419 | 130,728 | `80 ce fc 00 01 25 25 7f` |
+| [Matrix product](fixed/programs/matrix.asm) | 74 | 741 | 832 | 259,584 | `25 f1 60 d4 62 6d 0d 3f` |
+| [Mandelbrot](fixed/programs/mandelbrot.asm) | 57 | 6,844 | 6,924 | 2,160,288 | `04 0e 2e fe 2e 0e 04 00` |
 
 ### Memory-mapped peripherals
 
@@ -53,7 +53,7 @@ cargo test --release -p nucleation-hdl --features mc-tick --example mandelbrot f
 
 ### Clock, program counter and pipeline
 
-The [oscillator](fixed/clock.rs) produces its first rising edge four game ticks after start. At the default period of 320 game ticks it stays high for 160 and low for 160. Register and RAM writes have separate clock branches. The pipeline register takes a delayed clock. A locked repeater defers HALT feedback until the falling edge, so even the last pulse has full width. The table counts full periods from the first rising edge. Use `--period` in multiples of four. For timing probes, `--external-clock` omits the on-board oscillator and lets the verifier toggle the clock lever.
+The [oscillator](fixed/clock.rs) produces its first rising edge four game ticks after start. At the default period of 312 game ticks it stays high for 156 and low for 156. Register and RAM writes have separate clock branches. The pipeline register takes a delayed clock. A locked repeater defers HALT feedback until the falling edge, so even the last pulse has full width. The table counts full periods from the first rising edge. Use `--period` in multiples of four. For timing probes, `--external-clock` omits the on-board oscillator and lets the verifier toggle the clock lever.
 
 The [eight-bit PC](fixed/program.rs) drives the ROM and a four-plane parallel incrementer at the same time. The first stage fetches and decodes the next instruction while the second executes the previous instruction. The [decoder](fixed/decode.rs) forwards flags from the current result. The pipeline register holds the next PC, alternate PC, flags and execution controls.
 
@@ -61,9 +61,19 @@ JMP and CALL go straight to the target. CALL writes PC + 1 to R15. JNZ and JNC p
 
 ### Data and control layout
 
-The register file, ALU and RAM exchange bytes on the upper data buses. Low address bits enter the RAM banks on staggered tracks three blocks apart. The PC drives an adjacent six-plane program ROM. The return address comes directly off the B bus above the register file and drops between the address lines.
+The [upper data loop](fixed/datapath.rs) keeps bit zero at the bottom on both operands and writeback. The two register outputs travel east. The ALU and the literal byte enter opposite sides of the westbound return line. The load line joins at the register end. A single nonzero detector now covers all three sources.
 
-The [decoder](fixed/program.rs) sits under the datapath. Its 116 terms occupy two planes. The upper ports use the same four-block pitch as the pipeline register. This layout is available to other circuits through [ControlRom::folded_below](../../src/hardware/control_rom.rs).
+The register file uses `Memory::register_file().word_width(8).depth(16).compact()`. Two mirrored read selectors and a common write rail give each word three blocks along X. A branches to the RAM write inputs. B branches to indirect addressing and the return address. The [return wires](fixed/program.rs) turn along Z above the file to clear the adjacent A signal, then descend between the address lines. The low address bits enter the banks on staggered tracks three blocks apart.
+
+| Physical path per bit | Blocks including contacts | Repeaters | Measured game ticks |
+| --- | ---: | ---: | ---: |
+| Register A to ALU | 72 | 7 | 14 |
+| Register B to ALU | 75 | 7 | 14 |
+| ALU to register input | 221 | 21 | 44 |
+
+The return includes a comparator. Both operands travel simultaneously. Five additions with B held at zero took 74 game ticks each from the first change at the register output to the new value at the register input. The clock period also has to accommodate memory accesses and feedback into the decoder.
+
+The [decoder](fixed/program.rs) sits under the datapath. Its 116 terms occupy two planes and drive a 66-bit pipeline register. The upper ports use the same four-block pitch as the pipeline register. This layout is available to other circuits through [ControlRom::folded_below](../../src/hardware/control_rom.rs).
 
 ```rust
 let decoder = ControlRom::patterns(INPUTS, design)?
@@ -71,7 +81,14 @@ let decoder = ControlRom::patterns(INPUTS, design)?
     .tile()?;
 ```
 
-The first argument sets the plane count. The columns assign address inputs, and `fixed` preserves the order of the first few terms to keep late inputs close. The final argument puts the lowest plane 32 blocks below the output contacts. Separate solid and glass stairs let inputs descend and outputs rise in the same column. The 32-block return climbs eight steps from the plane, then twelve steps on each of two glass towers. A transverse repeater restores signal strength between them.
+The first argument sets the plane count. The columns assign address inputs, and `fixed` preserves the order of the first few terms to keep late inputs close. The final argument puts the lowest plane 32 blocks below the output contacts. The address spirals descend on solid treads. The control outputs rise in the same columns on glass. The 32-block return climbs eight steps from the plane, then twelve steps on each of two glass towers. A transverse repeater restores signal strength between them.
+
+For independent bundles, [VerticalBus](../../src/hardware/vertical_bus.rs) places adjacent bits two blocks apart. Neighbouring downward spirals wind in opposite directions with a one-block vertical offset to prevent dust connections. The eight-bit examples below each take four game ticks between contacts, excluding external repeaters.
+
+```rust
+let up = VerticalBus::rising(8, 32)?.tile()?;
+let down = VerticalBus::falling(8, 32)?.tile()?;
+```
 
 ### Write a cartridge
 
@@ -91,7 +108,7 @@ next:
 
 ```sh
 target/release/examples/mandelbrot --fixed --asm diagonal.asm --emit-rom diagonal.rom --assemble-only
-target/release/examples/mandelbrot --fixed --rom diagonal.rom --period 320
+target/release/examples/mandelbrot --fixed --rom diagonal.rom --period 312
 target/release/examples/mandelbrot --fixed --panel --rom diagonal.rom
 ```
 
@@ -122,16 +139,17 @@ To migrate a fixed cartridge, replace `SQR R4` with `ST R4, 0xc1` and `LD R4, 0x
 
 The [verifier](fixed/run.rs) compares the fetched word, decoder inputs and outputs, pipeline state, both copies of the 16 registers, all 2,048 RAM latches, flags, writeback and 65 lamps on every clock. With the panel attached it also compares all four lamps of each displayed pixel to the expected shift history. The instruction model supplies expected results. The verifier also checks both edges of each oscillator pulse, the PC increment and hold, the predicted address, the cause of each flush and quiescence after HALT. The Rust timer includes the verification through HALT and excludes loading, settling and the final hold test.
 
-The [bank-switch regression](fixed/tests.rs) stores 255 at address 255, stores zero at address zero and immediately reads address 255. The current build passed at 320 game ticks. The verifier samples both ends of the vertical wires. Check each new cartridge at its intended period. Java Edition timing remains unverified.
+The [bank-switch regression](fixed/tests.rs) stores 255 at address 255, stores zero at address zero and immediately reads address 255. At 312 game ticks the sign signal reached the lower decoder contact six game ticks before the next rising edge. This sequence passed at 308 and failed at 304 when the nonzero bit arrived late. The verifier samples both ends of the vertical wires. Check each new cartridge at its intended period. Java Edition timing remains unverified.
 
 ```sh
 cargo test --release -p nucleation-hdl --features mc-tick --example mandelbrot fixed::
 cargo test --release -p nucleation-hdl --features mc-tick --example mandelbrot fixed::tests::all_fetch_addresses_without_bubbles -- --ignored
 cargo test --release -p nucleation-hdl --features mc-tick --example mandelbrot fixed::tests::walk_banked_ram -- --ignored
+cargo test --release -p nucleation-hdl --features mc-tick --example mandelbrot fixed::tests::complementary_bank_edges -- --ignored
 cargo test --release -p nucleation-hdl --features mc-tick --example mandelbrot fixed::tests::cartridges -- --ignored
 ```
 
-The fixed CPU with its square device occupies 380 × 100 × 247 positions with 431,963 non-air blocks. The attached display brings the total to 589,461 blocks in 452 × 203 × 271 positions. Its saved schematic spans 24,865,876 cells. Use the native loader with a sufficient volume limit. To adapt the same ROM to another machine, use [ControlRom::image and ControlRom::image_patch](../../src/hardware/control_rom/image.rs). Transform the patch points along with the tile and apply them to the authored state before settling.
+The fixed CPU with its square device occupies 380 × 100 × 247 positions with 421,799 non-air blocks. The attached display brings the total to 579,297 blocks in 452 × 203 × 271 positions. Its saved schematic spans 24,865,876 cells. Use the native loader with a sufficient volume limit. To adapt the same ROM to another machine, use [ControlRom::image and ControlRom::image_patch](../../src/hardware/control_rom/image.rs). Transform the patch points along with the tile and apply them to the authored state before settling.
 
 ## Run the benchmark
 
