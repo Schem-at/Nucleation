@@ -1,24 +1,32 @@
 //! Return both ports of a folded table to the plane above it.
-use super::{fold, put, Build, HdlError, Tile, GLASS};
+use super::{put, Build, HdlError, Tile, GLASS};
 use crate::pla::{repeater, DUST, LEVER_OFF};
 
-// The top twelve blocks carry the address across the output tower.
-// Lower flights of the descending stairs may be eight or twelve high.
+// The last address repeater can drive a straight descent of up to
+// nine blocks before reaching the folded table. Keep the remaining
+// turns in pairs so the final repeater always faces the table.
 fn sections(drop: usize) -> Result<Vec<i32>, HdlError> {
     if drop != 12 && (!(20..=3072).contains(&drop) || !drop.is_multiple_of(4)) {
         return Err(HdlError::Layout(
             "folded table drop must be 12 or a multiple of 4 in 20..=3072".into(),
         ));
     }
-    // Pack the span with the fewest sections. Exchange a twelve
-    // for two eights when a four-block remainder would be left over.
-    let short = match drop % 12 {
-        0 => 0,
-        8 => 1,
-        _ => 2,
-    };
-    let mut heights = vec![8; short];
-    heights.extend(std::iter::repeat_n(12, (drop - short * 8) / 12));
+    if drop == 12 {
+        return Ok(vec![12]);
+    }
+
+    // The first spiral ends at Z=7, after 11 or 13 steps depending
+    // on winding. The others return to their entry after at most 14
+    // steps (15 dust). Remove complete turns to fit shorter drops.
+    let pairs = (drop - 8).div_ceil(28);
+    let mut heights = vec![14; 2 * pairs];
+    heights[0] = if drop % 28 == 8 { 13 } else { 11 };
+    let mut trim = (pairs * 28).saturating_sub(drop);
+    for height in &mut heights[1..] {
+        let cut = trim.min(8);
+        *height -= cut as i32;
+        trim -= cut;
+    }
     Ok(heights)
 }
 
@@ -114,51 +122,65 @@ fn rise(b: &mut Build, x: i32, mut y: i32) -> Result<(), HdlError> {
 }
 
 // The falling address needs solid treads. The input and output can
-// use the same X column because all descending steps stay at Z >= 6.
+// use the same X column because only the low exit crosses under the rise.
 fn tread(b: &mut Build, x: i32, y: i32, z: i32) -> Result<(), HdlError> {
     put(b, x, y - 1, z, "minecraft:light_gray_concrete")?;
     put(b, x, y, z, DUST)
 }
 
 fn descend(b: &mut Build, x: i32, bottom: i32, heights: &[i32]) -> Result<(), HdlError> {
-    let north = repeater("south");
-    let slot = b
-        .cells
+    // Replace the folded input lever. The two dust behind this
+    // contact also count towards the last repeater's reach.
+    *b.cells
         .get_mut(&(x, bottom, -3))
-        .expect("folded input contact");
-    // Run the last leg straight into the repeater inside the table.
-    // It is twelve dust from the lowest stair repeater.
-    *slot = DUST.into();
-    for z in -2..=5 {
-        line(b, x, bottom, z, DUST)?;
+        .expect("folded input contact") = DUST.into();
+    let mut y = -8;
+    line(b, x, y, 5, LEVER_OFF)?;
+
+    let first = heights[0];
+    let winding = if first == 11 {
+        [(0, 6), (1, 6), (1, 7), (0, 7)]
+    } else {
+        [(0, 6), (0, 7), (1, 7), (1, 6)]
+    };
+    for j in 0..=first {
+        let (dx, z) = winding[(j % 4) as usize];
+        tread(b, x + dx, y - j, z)?;
     }
-    let mut y = bottom;
-    for &height in heights {
-        tread(b, x, y, 6)?;
-        line(b, x, y, 7, &north)?;
-        line(b, x, y, 8, DUST)?;
-        line(b, x, y, 9, DUST)?;
-        y += height;
-        let steps: &[(i32, i32)] = if height == 8 {
-            &[
-                (1, 0),
-                (2, 0),
-                (2, 1),
-                (1, 1),
-                (1, 2),
-                (2, 2),
-                (2, 3),
-                (1, 3),
-            ]
+    y -= first;
+
+    // Alternate spirals on opposite sides of a single repeater
+    // column. Each lands on X before crossing back on Z=8.
+    for (i, &height) in heights[1..].iter().enumerate() {
+        let (z, facing) = if i % 2 == 0 {
+            (9, "north")
         } else {
-            &fold::STAIRS
+            (7, "south")
         };
-        for (j, &(dx, dz)) in steps.iter().enumerate() {
-            tread(b, x + dx, y - 1 - j as i32, 6 + dz)?;
+        line(b, x, y, 8, &repeater(facing))?;
+        tread(b, x, y, z)?;
+        for j in 1..height {
+            let (dx, dz) = [(2, 0), (1, 0), (1, 1), (2, 1)][(j % 4) as usize];
+            tread(b, x + dx, y - j, z + dz * (8 - z))?;
+        }
+        y -= height;
+        tread(b, x, y, z)?;
+    }
+
+    // Finish the descent on the way back to the table. Together
+    // with the contact and two internal dust this uses at most 13.
+    let launch = if heights.len() == 1 { 5 } else { 8 };
+    line(b, x, y, launch, &repeater("south"))?;
+    for z in (-2..launch).rev() {
+        if y > bottom {
+            tread(b, x, y, z)?;
+            y -= 1;
+        } else {
+            line(b, x, y, z, DUST)?;
         }
     }
-    tread(b, x, y, 6)?;
-    line(b, x, y, 5, LEVER_OFF)
+    debug_assert_eq!(y, bottom);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -173,9 +195,11 @@ mod tests {
         }
         for d in std::iter::once(12).chain((20..=3072).step_by(4)) {
             let pieces = sections(d).unwrap();
-            assert_eq!(pieces.iter().sum::<i32>(), d as i32);
-            assert_eq!(pieces.len(), d.div_ceil(12));
-            assert_eq!(pieces.last(), Some(&12));
+            let tail = d as i32 - pieces.iter().sum::<i32>();
+            assert!((0..=9).contains(&tail));
+            assert!(pieces.len() <= d.div_ceil(12));
+            assert!(matches!(pieces[0], 11..=13));
+            assert!(pieces[1..].iter().all(|&h| matches!(h, 6 | 10 | 14)));
         }
         let tile = ControlRom::new(2, vec![vec![false; 4]; 4])
             .unwrap()
@@ -193,7 +217,7 @@ mod tests {
         use crate::verify::simulate;
 
         // One input and its identical output share the same column.
-        // The 32-block drop formerly needed 286 blocks and 32 ticks.
+        // The 32-block drop formerly needed 258 blocks and 26 ticks.
         let mut tile = ControlRom::new(1, vec![vec![false], vec![true]])
             .unwrap()
             .folded_below(1, &[0], 0, 32)
@@ -202,7 +226,7 @@ mod tests {
             .unwrap();
         assert_eq!(tile.inputs["addr"], [(0, -8, 5)]);
         assert_eq!(tile.outputs["q"], [(0, 0, 0)]);
-        assert!(tile.build.cells.len() <= 258);
+        assert!(tile.build.cells.len() <= 230);
 
         // A second line can approach the address level between columns.
         // At this height a tower on Z = 3 would short to the line.
@@ -218,7 +242,7 @@ mod tests {
             }
             for expected in [true, false] {
                 sim.use_block(0, -8, 5);
-                sim.run_gt(6);
+                sim.run_gt(4);
                 assert_eq!(sim.on(0, -40, -3), expected);
                 sim.run_gt(14);
                 assert_eq!(sim.on(0, -32, -3), expected);
@@ -244,7 +268,7 @@ mod tests {
                 (input, output)
             })
             .collect();
-        for drop in [12, 20, 24, 28, 32, 36, 40, 48, 56, 64, 76] {
+        for drop in [12, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 76] {
             let tile = ControlRom::patterns(4, terms.clone())
                 .unwrap()
                 .folded_below(2, &[3, 2, 1, 0], 0, drop)
