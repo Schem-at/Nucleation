@@ -1,21 +1,119 @@
-//! Multi-Agent Cross-Workspace Composition & Progressive Delta E2E Test:
+//! Multi-Agent Cross-Workspace Composition & Progressive Delta E2E Test (100% Data-Driven):
 //!
 //! Proves three distinct agents working on the SAME `McpServer` in parallel:
-//! 1. `agent-alu` builds workspace `"mod_alu"` (8-bit ALU), exports explicit module ports
-//!    via `hdl.export_port`, passes DRC, snapshots `"v1"`, and posts a readiness note.
-//! 2. `agent-reg` builds workspace `"mod_reg"` (8-bit PipelineReg), passes DRC, snapshots
-//!    `"v1"`, and posts a readiness note (auto-inheriting single-instance ports).
+//! 1. `agent-xor` registers the dynamic `"xor_unit"` generator, builds workspace `"mod_xor"`
+//!    (8-bit comparator-subtract XOR), exports explicit module ports via `hdl.export_port`,
+//!    passes DRC, snapshots `"v1"`, and posts a readiness note.
+//! 2. `agent-reg` registers `"repeater_latch"`, builds workspace `"mod_reg"` (8-bit repeater-lock
+//!    latch), passes DRC, snapshots `"v1"`, and posts a readiness note (auto-inheriting single-instance ports).
 //! 3. `agent-integrator` reads the shared note board, creates `"composed_dataloop"`,
 //!    instantiates BOTH modules via `hdl.place_workspace`, wires the closed dataloop,
-//!    verifies `0` crosstalk DRC, and runs live `mc-tick` accumulation `3 -> 6 -> 9 -> 12`.
+//!    verifies `0` crosstalk DRC, and runs live `mc-tick` XOR accumulation (`0x55 -> 0x66 -> 0x69 -> 0x00`).
 //! 4. Verifies progressive renderer `BlocksDelta` events (16×16×16 `dirty_chunks` + inline
 //!    `set_blocks` for `SchematicViewer.applySimulationDiff`), chunk index/fetch APIs,
-//!    upstream staleness detection via `lineage`, and multi-agent `history` & `stats`.
+//!    upstream staleness detection via `lineage`, `hdl.sync_workspace`, and multi-agent `history` & `stats`.
 
 use nucleation_mcp::protocol::JsonRpcRequest;
 use nucleation_mcp::server::{CallContext, McpServer, ServerConfig};
 use nucleation_mcp::session::WorkspaceEvent;
 use serde_json::{json, Value};
+
+const REPEATER_LATCH_GEN_JS: &str = r#"
+const width = params.width || 8;
+const cells = [];
+const d = [];
+const q = [];
+const put = (x, y, z, st) => cells.push(cell(x, y, z, st));
+const onGlass = (x, y, z, st) => { put(x, y - 1, z, "minecraft:glass"); put(x, y, z, st); };
+
+for (let i = 0; i < width; i++) {
+  const y = 2 * i + 1;
+  onGlass(0, y, 0, "minecraft:lever[face=floor,facing=east,powered=false]");
+  onGlass(1, y, 0, "minecraft:repeater[facing=west,delay=4,locked=false,powered=false]");
+  onGlass(2, y, 0, "minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]");
+  onGlass(3, y, 0, "minecraft:repeater[facing=west,delay=4,locked=false,powered=false]");
+  onGlass(4, y, 0, "minecraft:repeater[facing=west,delay=1,locked=false,powered=false]");
+  onGlass(5, y, 0, "minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]");
+  onGlass(4, y, 1, "minecraft:repeater[facing=south,delay=1,locked=false,powered=false]");
+  d.push([0, y, 0]);
+  q.push([5, y, 0]);
+}
+
+onGlass(0, 1, 2, "minecraft:lever[face=floor,facing=east,powered=false]");
+onGlass(1, 1, 2, "minecraft:repeater[facing=west,delay=1,locked=false,powered=false]");
+put(2, 1, 2, "minecraft:orange_concrete");
+put(3, 1, 2, "minecraft:redstone_wall_torch[facing=east,lit=true]");
+
+for (let i = 0; i < width; i++) {
+  const y = 2 * i + 1;
+  put(4, y - 1, 2, i === 0 ? "minecraft:glass" : "minecraft:glowstone");
+  put(4, y, 2, "minecraft:redstone_wire[east=none,north=side,power=0,south=side,west=none]");
+  if (i + 1 < width) {
+    put(4, y, 3, "minecraft:glowstone");
+    put(4, y + 1, 3, "minecraft:redstone_wire[east=none,north=side,power=0,south=side,west=none]");
+  }
+}
+return { cells, inputs: { d, en: [[0, 1, 2]] }, outputs: { q } };
+"#;
+
+const XOR_UNIT_GEN_JS: &str = r#"
+function generate(params) {
+  const width = params.width || 8;
+  const cells = [];
+  const a = [];
+  const b = [];
+  const yPins = [];
+  const put = (x, y, z, st) => cells.push(cell(x, y, z, st));
+  const onGlass = (x, y, z, st) => { put(x, y - 1, z, "minecraft:glass"); put(x, y, z, st); };
+  const DUST = "minecraft:redstone_wire[east=none,north=none,power=0,south=none,west=none]";
+
+  for (let i = 0; i < width; i++) {
+    const y = 2 * i + 1;
+    onGlass(0, y, 0, "minecraft:lever[face=floor,facing=east,powered=false]");
+    onGlass(1, y, 0, "minecraft:repeater[facing=west,delay=1,locked=false,powered=false]");
+    for (let x = 2; x <= 6; x++) onGlass(x, y, 0, DUST);
+    onGlass(7, y, 0, "minecraft:repeater[facing=west,delay=1,locked=false,powered=false]");
+    onGlass(8, y, 0, "minecraft:comparator[facing=west,mode=subtract,powered=false]");
+    onGlass(9, y, 0, DUST);
+
+    onGlass(0, y, 6, "minecraft:lever[face=floor,facing=east,powered=false]");
+    onGlass(1, y, 6, "minecraft:repeater[facing=west,delay=1,locked=false,powered=false]");
+    for (let x = 2; x <= 6; x++) onGlass(x, y, 6, DUST);
+    onGlass(7, y, 6, "minecraft:repeater[facing=west,delay=1,locked=false,powered=false]");
+    onGlass(8, y, 6, "minecraft:comparator[facing=west,mode=subtract,powered=false]");
+    onGlass(9, y, 6, DUST);
+
+    onGlass(2, y, 1, "minecraft:repeater[facing=north,delay=1,locked=false,powered=false]");
+    put(2, y, 2, "minecraft:orange_concrete");
+    put(3, y, 2, "minecraft:redstone_wall_torch[facing=east,lit=true]");
+    onGlass(4, y, 2, DUST);
+
+    onGlass(2, y, 5, "minecraft:repeater[facing=south,delay=1,locked=false,powered=false]");
+    put(2, y, 4, "minecraft:orange_concrete");
+    put(3, y, 4, "minecraft:redstone_wall_torch[facing=east,lit=true]");
+    onGlass(4, y, 4, DUST);
+
+    onGlass(4, y, 3, DUST);
+    onGlass(5, y, 3, "minecraft:repeater[facing=west,delay=1,locked=false,powered=false]");
+    put(6, y, 3, "minecraft:orange_concrete");
+    put(7, y, 3, "minecraft:redstone_wall_torch[facing=east,lit=true]");
+    onGlass(8, y, 3, DUST);
+    onGlass(8, y, 2, DUST);
+    onGlass(8, y, 1, "minecraft:repeater[facing=south,delay=1,locked=false,powered=false]");
+    onGlass(8, y, 4, DUST);
+    onGlass(8, y, 5, "minecraft:repeater[facing=north,delay=1,locked=false,powered=false]");
+
+    for (let z = 0; z <= 6; z++) onGlass(10, y, z, DUST);
+    onGlass(11, y, 0, "minecraft:repeater[facing=west,delay=1,locked=false,powered=false]");
+    onGlass(12, y, 0, DUST);
+
+    a.push([0, y, 0]);
+    b.push([0, y, 6]);
+    yPins.push([12, y, 0]);
+  }
+  return { cells, inputs: { a, b }, outputs: { y: yPins } };
+}
+"#;
 
 async fn call_as(
     server: &McpServer,
@@ -55,72 +153,104 @@ async fn call_as(
 }
 
 #[tokio::test]
-async fn three_agent_alu_reg_composition_dataloop_and_progressive_deltas() {
+async fn three_agent_xor_reg_composition_dataloop_and_progressive_deltas() {
     let server = McpServer::new(ServerConfig::default());
     let mut events_rx = server.sessions.subscribe();
 
-    // ---- 1. Agent-ALU builds & publishes `"mod_alu"` ----
+    // ---- 1. Agent-XOR registers `"xor_unit"` & publishes `"mod_xor"` ----
     call_as(
         &server,
-        "agent-alu",
+        "agent-xor",
+        0,
+        "run",
+        json!({
+            "op": "hdl.register_generator",
+            "args": {
+                "name": "xor_unit",
+                "description": "8-bit planar comparator XOR",
+                "code": XOR_UNIT_GEN_JS
+            }
+        }),
+    )
+    .await;
+
+    call_as(
+        &server,
+        "agent-xor",
         1,
         "workspace",
         json!({
             "action": "create",
-            "id": "mod_alu",
+            "id": "mod_xor",
             "kind": "hdl",
-            "description": "8-bit ripple-carry ALU module"
+            "description": "8-bit XOR module"
         }),
     )
     .await;
 
-    let alu_res = call_as(
+    let xor_res = call_as(
         &server,
-        "agent-alu",
+        "agent-xor",
         2,
         "exec",
         json!({
-            "workspace": "mod_alu",
+            "workspace": "mod_xor",
             "code": r#"
-                const alu = nuc.hdl.place_alu({ name: "core", width: 8, origin: [0, 0, 0] });
+                const u = nuc.hdl.generate({ generator: "xor_unit", name: "core", params: { width: 8 }, origin: [0, 0, 0] });
                 nuc.hdl.export_port({ name: "a", direction: "in", from_instance: "core", from_port: "a" });
                 nuc.hdl.export_port({ name: "b", direction: "in", from_instance: "core", from_port: "b" });
                 nuc.hdl.export_port({ name: "y", direction: "out", from_instance: "core", from_port: "y" });
                 const drc = nuc.hdl.drc({});
-                if (!drc.clean) throw new Error("ALU DRC failed");
-                return { blocks: alu.blocks, drcClean: drc.clean };
+                if (!drc.clean) throw new Error("XOR DRC failed");
+                return { blocks: u.blocks, drcClean: drc.clean };
             "#
         }),
     )
     .await;
-    assert_eq!(alu_res["return"]["drcClean"], true);
+    assert_eq!(xor_res["return"]["drcClean"], true);
 
     call_as(
         &server,
-        "agent-alu",
+        "agent-xor",
         3,
         "workspace",
-        json!({ "action": "snapshot", "id": "mod_alu", "label": "v1" }),
+        json!({ "action": "snapshot", "id": "mod_xor", "label": "v1" }),
     )
     .await;
 
     call_as(
         &server,
-        "agent-alu",
+        "agent-xor",
         4,
         "workspace",
         json!({
             "action": "post_note",
-            "id": "mod_alu",
+            "id": "mod_xor",
             "topic": "ready",
             "status": "verified",
             "snapshot": "v1",
-            "body": "8-bit ALU DRC-clean; ports exported: a[8], b[8], y[8]"
+            "body": "8-bit XOR DRC-clean; ports exported: a[8], b[8], y[8]"
         }),
     )
     .await;
 
-    // ---- 2. Agent-REG builds & publishes `"mod_reg"` ----
+    // ---- 2. Agent-REG registers `"repeater_latch"` & publishes `"mod_reg"` ----
+    call_as(
+        &server,
+        "agent-reg",
+        9,
+        "run",
+        json!({
+            "op": "hdl.register_generator",
+            "args": {
+                "name": "repeater_latch",
+                "description": "8-bit repeater-lock latch",
+                "code": REPEATER_LATCH_GEN_JS
+            }
+        }),
+    )
+    .await;
+
     call_as(
         &server,
         "agent-reg",
@@ -130,7 +260,7 @@ async fn three_agent_alu_reg_composition_dataloop_and_progressive_deltas() {
             "action": "create",
             "id": "mod_reg",
             "kind": "hdl",
-            "description": "8-bit rising-edge accumulator register"
+            "description": "8-bit repeater-lock accumulator register"
         }),
     )
     .await;
@@ -143,7 +273,7 @@ async fn three_agent_alu_reg_composition_dataloop_and_progressive_deltas() {
         json!({
             "workspace": "mod_reg",
             "code": r#"
-                const reg = nuc.hdl.place_pipe_reg({ name: "dff", width: 8, origin: [0, 0, 0] });
+                const reg = nuc.hdl.generate({ generator: "repeater_latch", name: "dff", params: { width: 8 }, origin: [0, 0, 0] });
                 const drc = nuc.hdl.drc({});
                 if (!drc.clean) throw new Error("REG DRC failed");
                 return { blocks: reg.blocks, drcClean: drc.clean };
@@ -173,7 +303,7 @@ async fn three_agent_alu_reg_composition_dataloop_and_progressive_deltas() {
             "topic": "ready",
             "status": "verified",
             "snapshot": "v1",
-            "body": "8-bit PipelineReg DRC-clean; auto-ports: d[8], q[8], clk[1]"
+            "body": "8-bit RepeaterLatch DRC-clean; auto-ports: d[8], q[8], en[1]"
         }),
     )
     .await;
@@ -188,7 +318,7 @@ async fn three_agent_alu_reg_composition_dataloop_and_progressive_deltas() {
             "action": "create",
             "id": "composed_dataloop",
             "kind": "hdl",
-            "description": "Closed 8-bit accumulator composed from mod_reg@v1 + mod_alu@v1"
+            "description": "Closed 8-bit XOR accumulator composed from mod_reg@v1 + mod_xor@v1"
         }),
     )
     .await;
@@ -203,9 +333,9 @@ async fn three_agent_alu_reg_composition_dataloop_and_progressive_deltas() {
             "code": r#"
                 const ready = nuc.collab.list_notes({ topic: "ready" });
                 if (ready.count < 2) throw new Error("expected 2 ready module notes");
-                const aluNote = ready.notes.find(n => n.workspace === "mod_alu");
+                const xorNote = ready.notes.find(n => n.workspace === "mod_xor");
                 const regNote = ready.notes.find(n => n.workspace === "mod_reg");
-                if (!aluNote || !regNote) throw new Error("missing alu or reg readiness note");
+                if (!xorNote || !regNote) throw new Error("missing xor or reg readiness note");
 
                 // Instantiate BOTH other workspaces by pinned snapshot!
                 const reg = nuc.hdl.place_workspace({
@@ -215,29 +345,30 @@ async fn three_agent_alu_reg_composition_dataloop_and_progressive_deltas() {
                     origin: [0, 0, 0]
                 });
                 const alu = nuc.hdl.place_workspace({
-                    name: "main_alu",
-                    source_workspace: aluNote.workspace,
-                    snapshot: aluNote.snapshot,
-                    origin: [16, 0, 0]
+                    name: "main_xor",
+                    source_workspace: xorNote.workspace,
+                    snapshot: xorNote.snapshot,
+                    origin: [10, 0, 0]
                 });
 
                 // Wire closed dataloop: reg.q -> alu.a, alu.y -> reg.d
                 nuc.hdl.route_bus({ prefix: "q_to_a", from: reg.outputs.q, to: alu.inputs.a, x_stub_out: 2 });
-                nuc.hdl.route_bus({ prefix: "y_to_d", from: alu.outputs.y, to: reg.inputs.d, z_lane: -8, x_stub_out: 2, x_stub_in: -4 });
+                nuc.hdl.route_bus({ prefix: "y_to_d", from: alu.outputs.y, to: reg.inputs.d, z_lane: -4, x_stub_out: 2, x_stub_in: -3 });
 
                 const drc = nuc.hdl.drc({});
                 if (!drc.clean) throw new Error("Composed dataloop DRC failed: " + JSON.stringify(drc.issues));
 
-                nuc.sim.load({ settle_ticks: 200 });
+                nuc.sim.load({ settle_ticks: 120 });
                 nuc.sim.watch({ name: "acc", pins: reg.outputs.q });
-                nuc.sim.set_bus({ pins: alu.inputs.b, value: 3, settle_ticks: 60 });
 
-                const clkPin = reg.inputs.clk[0];
+                const enPin = reg.inputs.en[0];
+                const masks = [0x55, 0x33, 0x0F, 0x69];
                 const samples = [];
-                for (let cycle = 0; cycle < 4; cycle++) {
-                    nuc.sim.poke({ pos: clkPin, action: "use" });
-                    nuc.sim.step({ ticks: 30 });
-                    nuc.sim.poke({ pos: clkPin, action: "use" });
+                for (let cycle = 0; cycle < masks.length; cycle++) {
+                    nuc.sim.set_bus({ pins: alu.inputs.b, value: masks[cycle], settle_ticks: 80 });
+                    nuc.sim.poke({ pos: enPin, action: "use" });
+                    nuc.sim.step({ ticks: 8 });
+                    nuc.sim.poke({ pos: enPin, action: "use" });
                     nuc.sim.step({ ticks: 80 });
                     samples.push(nuc.sim.read_bus({ pins: reg.outputs.q }).value);
                 }
@@ -255,8 +386,8 @@ async fn three_agent_alu_reg_composition_dataloop_and_progressive_deltas() {
         .collect();
     assert_eq!(
         samples,
-        vec![3, 6, 9, 12],
-        "composed 3-agent dataloop must accumulate 3->6->9->12!"
+        vec![0x55, 0x66, 0x69, 0x00],
+        "composed 3-agent dataloop must accumulate 0x55 -> 0x66 -> 0x69 -> 0x00!"
     );
 
     // ---- 4. Verify Progressive Chunk Deltas & Chunk Index/Fetch ----
@@ -336,14 +467,14 @@ async fn three_agent_alu_reg_composition_dataloop_and_progressive_deltas() {
         .iter()
         .all(|d| d["stale"] == false));
 
-    // Agent-ALU pushes an update to `mod_alu` -> `composed_dataloop` must see `mod_alu` as stale!
+    // Agent-XOR pushes an update to `mod_xor` -> `composed_dataloop` must see `mod_xor` as stale!
     call_as(
         &server,
-        "agent-alu",
+        "agent-xor",
         24,
         "run",
         json!({
-            "workspace": "mod_alu",
+            "workspace": "mod_xor",
             "op": "schematic.set_blocks",
             "args": { "blocks": [{ "pos": [0, 30, 0], "state": "minecraft:gold_block" }] }
         }),
@@ -358,11 +489,11 @@ async fn three_agent_alu_reg_composition_dataloop_and_progressive_deltas() {
         json!({ "workspace": "composed_dataloop", "kind": "lineage" }),
     )
     .await;
-    let alu_dep = lin_stale["dependsOn"]
+    let xor_dep = lin_stale["dependsOn"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|d| d["sourceWorkspace"] == "mod_alu")
+        .find(|d| d["sourceWorkspace"] == "mod_xor")
         .unwrap();
     let reg_dep = lin_stale["dependsOn"]
         .as_array()
@@ -370,10 +501,10 @@ async fn three_agent_alu_reg_composition_dataloop_and_progressive_deltas() {
         .iter()
         .find(|d| d["sourceWorkspace"] == "mod_reg")
         .unwrap();
-    assert_eq!(alu_dep["stale"], true, "mod_alu should be marked stale after upstream edit");
+    assert_eq!(xor_dep["stale"], true, "mod_xor should be marked stale after upstream edit");
     assert_eq!(reg_dep["stale"], false, "mod_reg should remain fresh");
 
-    // One-click sync pulls latest `mod_alu` into `main_alu` and clears staleness!
+    // One-click sync pulls latest `mod_xor` into `main_xor` and clears staleness!
     let synced = call_as(
         &server,
         "agent-integrator",
@@ -382,7 +513,7 @@ async fn three_agent_alu_reg_composition_dataloop_and_progressive_deltas() {
         json!({
             "workspace": "composed_dataloop",
             "op": "hdl.sync_workspace",
-            "args": { "instance": "main_alu" }
+            "args": { "instance": "main_xor" }
         }),
     )
     .await;
@@ -424,24 +555,24 @@ async fn three_agent_alu_reg_composition_dataloop_and_progressive_deltas() {
         .iter()
         .filter_map(|a| a["agentId"].as_str())
         .collect();
-    assert!(agent_ids.contains(&"agent-alu"));
+    assert!(agent_ids.contains(&"agent-xor"));
     assert!(agent_ids.contains(&"agent-reg"));
     assert!(agent_ids.contains(&"agent-integrator"));
 
-    let hist_alu = call_as(
+    let hist_xor = call_as(
         &server,
         "observer-ui",
         31,
         "inspect",
-        json!({ "kind": "history", "agent_id": "agent-alu", "limit": 20 }),
+        json!({ "kind": "history", "agent_id": "agent-xor", "limit": 20 }),
     )
     .await;
-    assert!(hist_alu["returned"].as_u64().unwrap() >= 5);
-    assert!(hist_alu["history"]
+    assert!(hist_xor["returned"].as_u64().unwrap() >= 5);
+    assert!(hist_xor["history"]
         .as_array()
         .unwrap()
         .iter()
-        .all(|r| r["agent_id"] == "agent-alu" && r["ok"] == true));
+        .all(|r| r["agent_id"] == "agent-xor" && r["ok"] == true));
 }
 
 #[tokio::test]

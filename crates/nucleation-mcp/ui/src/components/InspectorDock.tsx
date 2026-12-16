@@ -39,58 +39,169 @@ const res = nuc.building.shape({
 });
 return { blocks: res.blocks, bounds: res.bounds };`;
 
-const JS_PRESET_ALU = `// Build an 8-bit ripple-carry ALU, verify DRC, and simulate 17 + 25 = 42
-const alu = nuc.hdl.place_alu({ name: "alu8", width: 8, origin: [0, 0, 0] });
+const JS_PRESET_XOR = `// Register a dynamic N-bit XOR generator, instantiate 8-bit XOR, check DRC & simulate 0x5A ^ 0x3C = 0x66
+nuc.hdl.register_generator({
+  name: "xor_unit",
+  description: "N-bit 2Y-pitch comparator-subtract XOR",
+  code: \`
+    const width = params.width || 8;
+    const cells = [], a = [], b = [], yPins = [];
+    const put = (x, y, z, st) => cells.push(cell(x, y, z, st));
+    const onGlass = (x, y, z, st) => { put(x, y - 1, z, "minecraft:glass"); put(x, y, z, st); };
+    const DUST = "minecraft:redstone_wire[east=none,north=none,power=0,south=none,west=none]";
+    for (let i = 0; i < width; i++) {
+      const y = 2 * i + 1;
+      onGlass(0, y, 0, "minecraft:lever[face=floor,facing=east,powered=false]");
+      onGlass(1, y, 0, "minecraft:repeater[facing=west,delay=1,locked=false,powered=false]");
+      for (let x = 2; x <= 6; x++) onGlass(x, y, 0, DUST);
+      onGlass(7, y, 0, "minecraft:repeater[facing=west,delay=1,locked=false,powered=false]");
+      onGlass(8, y, 0, "minecraft:comparator[facing=west,mode=subtract,powered=false]");
+      onGlass(9, y, 0, DUST);
+      onGlass(0, y, 6, "minecraft:lever[face=floor,facing=east,powered=false]");
+      onGlass(1, y, 6, "minecraft:repeater[facing=west,delay=1,locked=false,powered=false]");
+      for (let x = 2; x <= 6; x++) onGlass(x, y, 6, DUST);
+      onGlass(7, y, 6, "minecraft:repeater[facing=west,delay=1,locked=false,powered=false]");
+      onGlass(8, y, 6, "minecraft:comparator[facing=west,mode=subtract,powered=false]");
+      onGlass(9, y, 6, DUST);
+      onGlass(2, y, 1, "minecraft:repeater[facing=north,delay=1,locked=false,powered=false]");
+      put(2, y, 2, "minecraft:orange_concrete");
+      put(3, y, 2, "minecraft:redstone_wall_torch[facing=east,lit=true]");
+      onGlass(4, y, 2, DUST);
+      onGlass(2, y, 5, "minecraft:repeater[facing=south,delay=1,locked=false,powered=false]");
+      put(2, y, 4, "minecraft:orange_concrete");
+      put(3, y, 4, "minecraft:redstone_wall_torch[facing=east,lit=true]");
+      onGlass(4, y, 4, DUST);
+      onGlass(4, y, 3, DUST);
+      onGlass(5, y, 3, "minecraft:repeater[facing=west,delay=1,locked=false,powered=false]");
+      put(6, y, 3, "minecraft:orange_concrete");
+      put(7, y, 3, "minecraft:redstone_wall_torch[facing=east,lit=true]");
+      onGlass(8, y, 3, DUST);
+      onGlass(8, y, 2, DUST);
+      onGlass(8, y, 1, "minecraft:repeater[facing=south,delay=1,locked=false,powered=false]");
+      onGlass(8, y, 4, DUST);
+      onGlass(8, y, 5, "minecraft:repeater[facing=north,delay=1,locked=false,powered=false]");
+      for (let z = 0; z <= 6; z++) onGlass(10, y, z, DUST);
+      onGlass(11, y, 0, "minecraft:repeater[facing=west,delay=1,locked=false,powered=false]");
+      onGlass(12, y, 0, DUST);
+      a.push([0, y, 0]); b.push([0, y, 6]); yPins.push([12, y, 0]);
+    }
+    return { cells, inputs: { a, b }, outputs: { y: yPins } };
+  \`
+});
+const xor = nuc.hdl.generate({ generator: "xor_unit", name: "xor8", params: { width: 8 }, origin: [0, 0, 0] });
 const drc = nuc.hdl.drc({});
 nuc.sim.load({ settle_ticks: 80 });
-nuc.sim.watch({ name: "a", pins: alu.inputs.a });
-nuc.sim.watch({ name: "b", pins: alu.inputs.b });
-nuc.sim.watch({ name: "y", pins: alu.outputs.y });
-nuc.sim.set_bus({ pins: alu.inputs.a, value: 17, settle_ticks: 40 });
-nuc.sim.set_bus({ pins: alu.inputs.b, value: 25, settle_ticks: 80 });
-const out = nuc.sim.read_bus({ pins: alu.outputs.y });
-return { drcClean: drc.clean, sum: out.value, hex: out.hex };`;
+nuc.sim.watch({ name: "a", pins: xor.inputs.a });
+nuc.sim.watch({ name: "b", pins: xor.inputs.b });
+nuc.sim.watch({ name: "y", pins: xor.outputs.y });
+nuc.sim.set_bus({ pins: xor.inputs.a, value: 0x5A, settle_ticks: 40 });
+nuc.sim.set_bus({ pins: xor.inputs.b, value: 0x3C, settle_ticks: 80 });
+const out = nuc.sim.read_bus({ pins: xor.outputs.y });
+return { drcClean: drc.clean, xor: out.value, hex: out.hex };`;
 
-const JS_PRESET_DATALOOP = `// 8-bit Alu + PipeReg closed accumulator loop, DRC check, and 3-cycle mc-tick run
-const reg = nuc.hdl.place_pipe_reg({ name: "acc", width: 8, origin: [0, 0, 0] });
-const alu = nuc.hdl.place_alu({ name: "add", width: 8, origin: [16, 0, 0] });
+const JS_PRESET_DATALOOP = `// Data-driven 8-bit RepeaterLatch + XOR closed feedback dataloop, DRC check, and live mc-tick run
+nuc.hdl.register_generator({
+  name: "repeater_latch",
+  description: "N-bit 2Y-pitch repeater-lock latch",
+  code: \`
+    const width = params.width || 8;
+    const cells = [], d = [], q = [];
+    const put = (x, y, z, st) => cells.push(cell(x, y, z, st));
+    const onGlass = (x, y, z, st) => { put(x, y - 1, z, "minecraft:glass"); put(x, y, z, st); };
+    for (let i = 0; i < width; i++) {
+      const y = 2 * i + 1;
+      onGlass(0, y, 0, "minecraft:lever[face=floor,facing=east,powered=false]");
+      onGlass(1, y, 0, "minecraft:repeater[facing=west,delay=4,locked=false,powered=false]");
+      onGlass(2, y, 0, "minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]");
+      onGlass(3, y, 0, "minecraft:repeater[facing=west,delay=4,locked=false,powered=false]");
+      onGlass(4, y, 0, "minecraft:repeater[facing=west,delay=1,locked=false,powered=false]");
+      onGlass(5, y, 0, "minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]");
+      onGlass(4, y, 1, "minecraft:repeater[facing=south,delay=1,locked=false,powered=false]");
+      d.push([0, y, 0]); q.push([5, y, 0]);
+    }
+    onGlass(0, 1, 2, "minecraft:lever[face=floor,facing=east,powered=false]");
+    onGlass(1, 1, 2, "minecraft:repeater[facing=west,delay=1,locked=false,powered=false]");
+    put(2, 1, 2, "minecraft:orange_concrete");
+    put(3, 1, 2, "minecraft:redstone_wall_torch[facing=east,lit=true]");
+    for (let i = 0; i < width; i++) {
+      const y = 2 * i + 1;
+      put(4, y - 1, 2, i === 0 ? "minecraft:glass" : "minecraft:glowstone");
+      put(4, y, 2, "minecraft:redstone_wire[east=none,north=side,power=0,south=side,west=none]");
+      if (i + 1 < width) {
+        put(4, y, 3, "minecraft:glowstone");
+        put(4, y + 1, 3, "minecraft:redstone_wire[east=none,north=side,power=0,south=side,west=none]");
+      }
+    }
+    return { cells, inputs: { d, en: [[0, 1, 2]] }, outputs: { q } };
+  \`
+});
+nuc.hdl.register_generator({
+  name: "xor_unit",
+  description: "N-bit 2Y-pitch comparator-subtract XOR",
+  code: \`
+    const width = params.width || 8;
+    const cells = [], a = [], b = [], yPins = [];
+    const put = (x, y, z, st) => cells.push(cell(x, y, z, st));
+    const onGlass = (x, y, z, st) => { put(x, y - 1, z, "minecraft:glass"); put(x, y, z, st); };
+    const DUST = "minecraft:redstone_wire[east=none,north=none,power=0,south=none,west=none]";
+    for (let i = 0; i < width; i++) {
+      const y = 2 * i + 1;
+      onGlass(0, y, 0, "minecraft:lever[face=floor,facing=east,powered=false]");
+      onGlass(1, y, 0, "minecraft:repeater[facing=west,delay=1,locked=false,powered=false]");
+      for (let x = 2; x <= 6; x++) onGlass(x, y, 0, DUST);
+      onGlass(7, y, 0, "minecraft:repeater[facing=west,delay=1,locked=false,powered=false]");
+      onGlass(8, y, 0, "minecraft:comparator[facing=west,mode=subtract,powered=false]");
+      onGlass(9, y, 0, DUST);
+      onGlass(0, y, 6, "minecraft:lever[face=floor,facing=east,powered=false]");
+      onGlass(1, y, 6, "minecraft:repeater[facing=west,delay=1,locked=false,powered=false]");
+      for (let x = 2; x <= 6; x++) onGlass(x, y, 6, DUST);
+      onGlass(7, y, 6, "minecraft:repeater[facing=west,delay=1,locked=false,powered=false]");
+      onGlass(8, y, 6, "minecraft:comparator[facing=west,mode=subtract,powered=false]");
+      onGlass(9, y, 6, DUST);
+      onGlass(2, y, 1, "minecraft:repeater[facing=north,delay=1,locked=false,powered=false]");
+      put(2, y, 2, "minecraft:orange_concrete");
+      put(3, y, 2, "minecraft:redstone_wall_torch[facing=east,lit=true]");
+      onGlass(4, y, 2, DUST);
+      onGlass(2, y, 5, "minecraft:repeater[facing=south,delay=1,locked=false,powered=false]");
+      put(2, y, 4, "minecraft:orange_concrete");
+      put(3, y, 4, "minecraft:redstone_wall_torch[facing=east,lit=true]");
+      onGlass(4, y, 4, DUST);
+      onGlass(4, y, 3, DUST);
+      onGlass(5, y, 3, "minecraft:repeater[facing=west,delay=1,locked=false,powered=false]");
+      put(6, y, 3, "minecraft:orange_concrete");
+      put(7, y, 3, "minecraft:redstone_wall_torch[facing=east,lit=true]");
+      onGlass(8, y, 3, DUST);
+      onGlass(8, y, 2, DUST);
+      onGlass(8, y, 1, "minecraft:repeater[facing=south,delay=1,locked=false,powered=false]");
+      onGlass(8, y, 4, DUST);
+      onGlass(8, y, 5, "minecraft:repeater[facing=north,delay=1,locked=false,powered=false]");
+      for (let z = 0; z <= 6; z++) onGlass(10, y, z, DUST);
+      onGlass(11, y, 0, "minecraft:repeater[facing=west,delay=1,locked=false,powered=false]");
+      onGlass(12, y, 0, DUST);
+      a.push([0, y, 0]); b.push([0, y, 6]); yPins.push([12, y, 0]);
+    }
+    return { cells, inputs: { a, b }, outputs: { y: yPins } };
+  \`
+});
 
-// Route 8-bit Q -> ALU.A (east, 2Y pitch)
-for (let i = 0; i < 8; i++) {
-  const q = reg.outputs.q[i];
-  const a = alu.inputs.a[i];
-  nuc.hdl.route_path({
-    label: \`q_to_a_\${i}\`,
-    points: [q, [q[0] + 2, q[1], q[2]], [q[0] + 2, a[1], a[2]], a],
-    first: true,
-    last: true,
-  });
-}
-
-// Route 8-bit ALU.Y -> REG.D (feedback loop along Z = -8)
-for (let i = 0; i < 8; i++) {
-  const y = alu.outputs.y[i];
-  const d = reg.inputs.d[i];
-  nuc.hdl.route_path({
-    label: \`y_to_d_\${i}\`,
-    points: [y, [y[0] + 2, y[1], y[2]], [y[0] + 2, y[1], -8], [d[0] - 4, d[1], -8], [d[0] - 4, d[1], d[2]], d],
-    first: true,
-    last: true,
-  });
-}
+const reg = nuc.hdl.generate({ generator: "repeater_latch", name: "acc", params: { width: 8 }, origin: [0, 0, 0] });
+const xor = nuc.hdl.generate({ generator: "xor_unit", name: "alu", params: { width: 8 }, origin: [10, 0, 0] });
+nuc.hdl.route_bus({ prefix: "q_to_a", from: reg.outputs.q, to: xor.inputs.a, x_stub_out: 2 });
+nuc.hdl.route_bus({ prefix: "y_to_d", from: xor.outputs.y, to: reg.inputs.d, z_lane: -4, x_stub_out: 2, x_stub_in: -3 });
 
 const drc = nuc.hdl.drc({});
-nuc.sim.load({ settle_ticks: 200 });
+nuc.sim.load({ settle_ticks: 120 });
 nuc.sim.watch({ name: "acc", pins: reg.outputs.q });
-nuc.sim.set_bus({ pins: alu.inputs.b, value: 3, settle_ticks: 80 });
 
+const masks = [0x55, 0x33, 0x0F];
 const sequence = [];
-for (let cycle = 1; cycle <= 3; cycle++) {
-  nuc.sim.poke({ pos: reg.inputs.clk[0], action: "use" });
-  nuc.sim.step({ ticks: 20 });
-  nuc.sim.poke({ pos: reg.inputs.clk[0], action: "use" });
-  nuc.sim.step({ ticks: 120 });
-  sequence.push(nuc.sim.read_bus({ pins: reg.outputs.q }).value);
+for (const m of masks) {
+  nuc.sim.set_bus({ pins: xor.inputs.b, value: m, settle_ticks: 80 });
+  nuc.sim.poke({ pos: reg.inputs.en[0], action: "use" });
+  nuc.sim.step({ ticks: 8 });
+  nuc.sim.poke({ pos: reg.inputs.en[0], action: "use" });
+  nuc.sim.step({ ticks: 80 });
+  sequence.push(nuc.sim.read_bus({ pins: reg.outputs.q }).hex);
 }
 return { drcClean: drc.clean, issues: drc.crosstalk_pairs, sequence };`;
 
@@ -678,10 +789,10 @@ export function InspectorDock({
                     style={{ height: 24, fontSize: 10.5 }}
                     onClick={() => {
                       setPgMode("exec");
-                      setPgCode(JS_PRESET_ALU);
+                      setPgCode(JS_PRESET_XOR);
                     }}
                   >
-                    8-bit ALU
+                    8-bit XOR
                   </button>
                   <button
                     type="button"

@@ -1,22 +1,23 @@
-//! `hdl.*` domain — procedural redstone hardware tiles, deterministic 3D `BoardRouter`,
-//! 2×1 `glow_riser_up` / `glass_tower_up` / `spiral_drop_down`, crosstalk DRC, and `TimingBudget`.
+//! `hdl.*` domain — 100% data-driven 3D redstone hardware tiles, dynamic JS generators,
+//! deterministic 3D `BoardRouter`, 2×1 `glow_riser_up` / `glass_tower_up` / `spiral_drop_down`,
+//! crosstalk DRC, `TimingBudget`, and cross-workspace composition.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use nucleation_hdl::{
     hardware::Point,
-    pla::DUST,
+    pla::{Build, DUST},
     routing::{check_crosstalk, mirror, BoardRouter, DEFAULT_SPAN},
-    Alu, BarrelShifter, Bitwise, CachePhys, CarryCancelAdder, FwdMux, InlineImmGen32, Memory,
-    MmioBarrelDisplay64, Mul32, Oscillator, PipelineReg, RegEq5, RegisterStrip, Tile, WordMux,
+    Tile,
 };
 use serde_json::{json, Value};
 
+use crate::code_exec;
 use crate::domains::{parse_dir, parse_p3, parse_p3_list};
 use crate::registry::{OpRegistry, OpSpec};
 use crate::session::{
-    now_unix_ms, HdlBoardState, InstanceMeta, WorkspaceDependency, WorkspaceKind,
+    now_unix_ms, GeneratorDef, HdlBoardState, InstanceMeta, WorkspaceDependency, WorkspaceKind,
 };
 
 /// Run HDL crosstalk DRC formatted for the HTTP workbench endpoint `GET /api/workspaces/{id}/drc`.
@@ -101,20 +102,13 @@ fn place_tile_and_record(
     hdl: &mut HdlBoardState,
     name: &str,
     kind: &str,
-    mut tile: Tile,
+    tile: Tile,
     origin: Point,
     mirror_x: bool,
     mirror_z: bool,
 ) -> Result<Value, String> {
     if hdl.instances.contains_key(name) {
         return Err(format!("instance {name:?} already placed on this board"));
-    }
-    if mirror_x || mirror_z {
-        tile = mirror(
-            tile,
-            if mirror_x { -1 } else { 1 },
-            if mirror_z { -1 } else { 1 },
-        );
     }
     let (lo, hi) = if tile.build.cells.is_empty() {
         (origin, origin)
@@ -178,7 +172,17 @@ fn place_tile_and_record(
     }))
 }
 
-fn parse_placement_common(args: &Value) -> Result<(String, Point, bool, bool), String> {
+fn parse_rotate_y(args: &Value) -> Result<i32, String> {
+    let deg = args.get("rotate_y").and_then(Value::as_i64).unwrap_or(0) as i32;
+    if deg % 90 != 0 {
+        return Err(format!(
+            "invalid `rotate_y` {deg}; expected 0, 90, 180, or 270"
+        ));
+    }
+    Ok(deg.rem_euclid(360))
+}
+
+fn parse_placement_common(args: &Value) -> Result<(String, Point, i32, bool, bool), String> {
     let name = args
         .get("name")
         .and_then(Value::as_str)
@@ -189,39 +193,333 @@ fn parse_placement_common(args: &Value) -> Result<(String, Point, bool, bool), S
         .map(|v| parse_p3(v, "origin"))
         .transpose()?
         .unwrap_or((0, 0, 0));
+    let rot_y = parse_rotate_y(args)?;
     let mx = args.get("mirror_x").and_then(Value::as_bool).unwrap_or(false);
     let mz = args.get("mirror_z").and_then(Value::as_bool).unwrap_or(false);
-    Ok((name, origin, mx, mz))
+    Ok((name, origin, rot_y, mx, mz))
 }
 
-fn register_tile_op(
-    reg: &mut OpRegistry,
-    name: &'static str,
-    summary: &'static str,
-    tags: &'static [&'static str],
-    args_schema: Value,
-    ts_sig: &'static str,
-    builder: impl Fn(&Value) -> Result<(String, Tile), String> + Send + Sync + 'static,
-) {
-    let builder = Arc::new(builder);
-    reg.register(OpSpec {
-        name,
-        domain: "hdl",
-        summary,
-        tags,
-        mutates: true,
-        long_running: false,
-        args_schema,
-        ts_sig,
-        handler: Arc::new(move |sessions, ws_id, args| {
-            let (inst, origin, mx, mz) = parse_placement_common(args)?;
-            let (kind, tile) = builder(args)?;
-            sessions.with_ws_mut(ws_id, |ws| {
-                let hdl = ensure_hdl(ws)?;
-                place_tile_and_record(hdl, &inst, &kind, tile, origin, mx, mz)
-            })
-        }),
-    });
+fn parse_port_map(
+    val: Option<&Value>,
+    field: &str,
+) -> Result<BTreeMap<String, Vec<Point>>, String> {
+    let Some(v) = val else {
+        return Ok(BTreeMap::new());
+    };
+    if v.is_null() {
+        return Ok(BTreeMap::new());
+    }
+    let obj = v
+        .as_object()
+        .ok_or_else(|| format!("`{field}` must be an object mapping port names to P3[]"))?;
+    let mut out = BTreeMap::new();
+    for (k, arr) in obj {
+        let pts = parse_p3_list(arr, &format!("{field}.{k}"))?;
+        out.insert(k.clone(), pts);
+    }
+    Ok(out)
+}
+
+fn normalize_tile_origin(tile: &mut Tile) {
+    if tile.build.cells.is_empty() {
+        return;
+    }
+    let (min_p, _) = tile.build.bounds();
+    if min_p == (0, 0, 0) {
+        return;
+    }
+    let shift = |(x, y, z): Point| (x - min_p.0, y - min_p.1, z - min_p.2);
+    tile.build.cells = std::mem::take(&mut tile.build.cells)
+        .into_iter()
+        .map(|(p, st)| (shift(p), st))
+        .collect();
+    tile.build.labels = std::mem::take(&mut tile.build.labels)
+        .into_iter()
+        .map(|(p, l)| (shift(p), l))
+        .collect();
+    tile.build.comparator_outputs = std::mem::take(&mut tile.build.comparator_outputs)
+        .into_iter()
+        .map(|(p, v)| (shift(p), v))
+        .collect();
+    for pts in tile
+        .inputs
+        .values_mut()
+        .chain(tile.outputs.values_mut())
+    {
+        for p in pts.iter_mut() {
+            *p = shift(*p);
+        }
+    }
+}
+
+fn rotate_dir_cw(dir: &str, turns: usize) -> &str {
+    let dirs = ["north", "east", "south", "west"];
+    match dirs.iter().position(|&d| d == dir) {
+        Some(idx) => dirs[(idx + turns) % 4],
+        None => dir,
+    }
+}
+
+fn rotate_block_state_y(state: &str, turns: usize) -> String {
+    let turns = turns % 4;
+    if turns == 0 {
+        return state.to_string();
+    }
+    let Some((prefix, rest)) = state.split_once('[') else {
+        return state.to_string();
+    };
+    let Some(inner) = rest.strip_suffix(']') else {
+        return state.to_string();
+    };
+
+    let mut props: BTreeMap<String, String> = BTreeMap::new();
+    let mut cardinal_props: Vec<(String, String)> = Vec::new();
+    for kv in inner.split(',') {
+        let Some((k, v)) = kv.split_once('=') else {
+            continue;
+        };
+        match k {
+            "facing" => {
+                props.insert(k.to_string(), rotate_dir_cw(v, turns).to_string());
+            }
+            "axis" => {
+                let nv = if turns % 2 == 1 {
+                    match v {
+                        "x" => "z",
+                        "z" => "x",
+                        other => other,
+                    }
+                } else {
+                    v
+                };
+                props.insert(k.to_string(), nv.to_string());
+            }
+            "rotation" => {
+                let nv = v
+                    .parse::<usize>()
+                    .map(|r| ((r + turns * 4) % 16).to_string())
+                    .unwrap_or_else(|_| v.to_string());
+                props.insert(k.to_string(), nv);
+            }
+            "shape" => {
+                let nv = if turns % 2 == 1 {
+                    match v {
+                        "inner_left" => "inner_right",
+                        "inner_right" => "inner_left",
+                        "outer_left" => "outer_right",
+                        "outer_right" => "outer_left",
+                        other => other,
+                    }
+                } else {
+                    v
+                };
+                props.insert(k.to_string(), nv.to_string());
+            }
+            "north" | "east" | "south" | "west" => {
+                cardinal_props.push((rotate_dir_cw(k, turns).to_string(), v.to_string()));
+            }
+            _ => {
+                props.insert(k.to_string(), v.to_string());
+            }
+        }
+    }
+    for (k, v) in cardinal_props {
+        props.insert(k, v);
+    }
+    let body: Vec<String> = props.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
+    format!("{prefix}[{}]", body.join(","))
+}
+
+fn rotate_tile_y(mut tile: Tile, degrees: i32) -> Result<Tile, String> {
+    if degrees % 90 != 0 {
+        return Err(format!(
+            "invalid `rotate_y` {degrees}; expected 0, 90, 180, or 270"
+        ));
+    }
+    let turns = (degrees.rem_euclid(360) / 90) as usize;
+    if turns == 0 {
+        return Ok(tile);
+    }
+    let rot_pt = |(mut x, y, mut z): Point| -> Point {
+        for _ in 0..turns {
+            let nx = -z;
+            let nz = x;
+            x = nx;
+            z = nz;
+        }
+        (x, y, z)
+    };
+    tile.build.cells = tile
+        .build
+        .cells
+        .into_iter()
+        .map(|(p, st)| (rot_pt(p), rotate_block_state_y(&st, turns)))
+        .collect();
+    tile.build.labels = tile
+        .build
+        .labels
+        .into_iter()
+        .map(|(p, l)| (rot_pt(p), l))
+        .collect();
+    tile.build.comparator_outputs = tile
+        .build
+        .comparator_outputs
+        .into_iter()
+        .map(|(p, v)| (rot_pt(p), v))
+        .collect();
+    for pts in tile
+        .inputs
+        .values_mut()
+        .chain(tile.outputs.values_mut())
+    {
+        for p in pts.iter_mut() {
+            *p = rot_pt(*p);
+        }
+    }
+    Ok(tile)
+}
+
+fn load_schematic_as_tile(
+    path: &str,
+    normalize_origin: bool,
+    rotate_y: i32,
+    mirror_x: bool,
+    mirror_z: bool,
+    inputs: BTreeMap<String, Vec<Point>>,
+    outputs: BTreeMap<String, Vec<Point>>,
+) -> Result<Tile, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("read schematic {path:?}: {e}"))?;
+    let mut schem = {
+        let mgr = nucleation::formats::manager::get_manager();
+        let guard = mgr.lock().map_err(|e| e.to_string())?;
+        guard
+            .read(&bytes)
+            .map_err(|e| format!("decode schematic {path:?}: {e:?}"))?
+    };
+    if rotate_y != 0 {
+        schem
+            .rotate_y(rotate_y)
+            .map_err(|e| format!("rotate schematic {path:?}: {e}"))?;
+    }
+    if mirror_x {
+        schem.flip_x();
+    }
+    if mirror_z {
+        schem.flip_z();
+    }
+
+    let mut build = Build::default();
+    for (bp, bs) in schem.iter_blocks() {
+        if bs.name.as_str() != "minecraft:air" {
+            let p = (bp.x, bp.y, bp.z);
+            build.cells.insert(p, bs.to_string());
+            build.labels.insert(p, "internal".to_string());
+        }
+    }
+    let mut tile = Tile {
+        build,
+        inputs: BTreeMap::new(),
+        outputs: BTreeMap::new(),
+    };
+    if normalize_origin {
+        normalize_tile_origin(&mut tile);
+    }
+    tile.inputs = inputs;
+    tile.outputs = outputs;
+    Ok(tile)
+}
+
+fn build_tile_from_inline(
+    cells_val: &Value,
+    normalize_origin: bool,
+    rotate_y: i32,
+    mirror_x: bool,
+    mirror_z: bool,
+    inputs: BTreeMap<String, Vec<Point>>,
+    outputs: BTreeMap<String, Vec<Point>>,
+) -> Result<Tile, String> {
+    let arr = cells_val
+        .as_array()
+        .ok_or("`cells` must be an array of { pos: [x,y,z], state: string, label?: string }")?;
+    let mut build = Build::default();
+    for (i, entry) in arr.iter().enumerate() {
+        let pos = parse_p3(
+            entry
+                .get("pos")
+                .ok_or_else(|| format!("cells[{i}] missing `pos`"))?,
+            &format!("cells[{i}].pos"),
+        )?;
+        let state = entry
+            .get("state")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("cells[{i}] missing string `state`"))?;
+        if state.is_empty() || state == "minecraft:air" || state == "air" {
+            continue;
+        }
+        let label = entry
+            .get("label")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("internal");
+        build.cells.insert(pos, state.to_string());
+        build.labels.insert(pos, label.to_string());
+    }
+
+    let mut tile = Tile {
+        build,
+        inputs,
+        outputs,
+    };
+    if rotate_y != 0 {
+        tile = rotate_tile_y(tile, rotate_y)?;
+    }
+    if mirror_x || mirror_z {
+        tile = mirror(
+            tile,
+            if mirror_x { -1 } else { 1 },
+            if mirror_z { -1 } else { 1 },
+        );
+    }
+    if normalize_origin {
+        normalize_tile_origin(&mut tile);
+    }
+    Ok(tile)
+}
+
+fn build_tile_from_spec(
+    spec: &Value,
+    rotate_y: i32,
+    mirror_x: bool,
+    mirror_z: bool,
+) -> Result<(String, Tile), String> {
+    let inputs = parse_port_map(spec.get("inputs"), "inputs")?;
+    let outputs = parse_port_map(spec.get("outputs"), "outputs")?;
+
+    if let Some(cells_val) = spec.get("cells").filter(|v| !v.is_null()) {
+        let norm = spec
+            .get("normalize_origin")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let tile = build_tile_from_inline(
+            cells_val, norm, rotate_y, mirror_x, mirror_z, inputs, outputs,
+        )?;
+        Ok(("InlineTile".to_string(), tile))
+    } else if let Some(path) = spec.get("path").and_then(Value::as_str) {
+        let norm = spec
+            .get("normalize_origin")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let tile = load_schematic_as_tile(
+            path, norm, rotate_y, mirror_x, mirror_z, inputs, outputs,
+        )?;
+        let fname = std::path::Path::new(path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(path);
+        Ok((format!("SchematicTile({fname})"), tile))
+    } else {
+        Err("tile specification must provide either `cells` array or schematic file `path`".into())
+    }
 }
 
 fn common_tile_schema(extra_props: Value) -> Value {
@@ -230,6 +528,10 @@ fn common_tile_schema(extra_props: Value) -> Value {
     props.insert(
         "origin".into(),
         json!({ "type": "array", "items": { "type": "integer" }, "minItems": 3, "maxItems": 3 }),
+    );
+    props.insert(
+        "rotate_y".into(),
+        json!({ "type": "integer", "enum": [0, 90, 180, 270], "default": 0 }),
     );
     props.insert("mirror_x".into(), json!({ "type": "boolean" }));
     props.insert("mirror_z".into(), json!({ "type": "boolean" }));
@@ -248,370 +550,227 @@ fn common_tile_schema(extra_props: Value) -> Value {
 pub fn register(reg: &mut OpRegistry) {
     reg.register_domain(
         "hdl",
-        "Procedural 3D redstone hardware tiles, BoardRouter deterministic wiring, vertical risers/drops, crosstalk DRC, and TimingBudget.",
+        "100% data-driven 3D redstone hardware tiles, dynamic JS generators, BoardRouter deterministic wiring, vertical risers/drops, crosstalk DRC, and TimingBudget.",
     );
 
-    // ---- 1. Procedural Hardware Tiles ----
-
-    register_tile_op(
-        reg,
-        "hdl.place_alu",
-        "Place an N-bit ripple-carry ALU (ADD/SUB/XOR/COPY) with 2Y-pitch stacked buses.",
-        &["alu", "adder", "subtractor", "datapath", "tile"],
-        common_tile_schema(json!({ "width": { "type": "integer", "minimum": 1, "maximum": 64, "default": 8 } })),
-        "(args: { name: string; width?: number; origin?: P3; mirror_x?: boolean; mirror_z?: boolean }): PlacedTile",
-        |args| {
-            let w = args.get("width").and_then(Value::as_u64).unwrap_or(8) as usize;
-            let tile = Alu::new()
-                .word_width(w)
-                .build()
-                .and_then(|h| h.tile())
-                .map_err(|e| e.to_string())?;
-            Ok((format!("Alu({w})"), tile))
-        },
-    );
-
-    register_tile_op(
-        reg,
-        "hdl.place_cca",
-        "Place an N-bit solid-state Carry-Cancel Adder (`alu_mode=false`: a+b+cin -> y,cout; `alu_mode=true`: drop-in CCA ALU with sub/logic/copy, 1.5x-2.2x faster than ripple-carry).",
-        &["cca", "adder", "alu", "carry-cancel", "fast", "datapath", "tile"],
-        common_tile_schema(json!({
-            "width": { "type": "integer", "minimum": 1, "maximum": 64, "default": 16 },
-            "alu_mode": { "type": "boolean", "default": false }
-        })),
-        "(args: { name: string; width?: number; alu_mode?: boolean; origin?: P3; mirror_x?: boolean; mirror_z?: boolean }): PlacedTile",
-        |args| {
-            let w = args.get("width").and_then(Value::as_u64).unwrap_or(16) as usize;
-            let alu_mode = args.get("alu_mode").and_then(Value::as_bool).unwrap_or(false);
-            let cca = if alu_mode {
-                CarryCancelAdder::alu(w)
-            } else {
-                CarryCancelAdder::new(w)
-            };
-            let tile = cca.build().and_then(|h| h.tile()).map_err(|e| e.to_string())?;
-            let label = if alu_mode {
-                format!("CcaAlu({w})")
-            } else {
-                format!("CarryCancelAdder({w})")
-            };
-            Ok((label, tile))
-        },
-    );
-
-    register_tile_op(
-        reg,
-        "hdl.place_pipe_reg",
-        "Place an inline vertical N-bit rising-edge PipelineReg (repeater-lock DFF with optional stall/flush).",
-        &["register", "pipeline", "dff", "latch", "dataloop", "tile"],
-        common_tile_schema(json!({
-            "width": { "type": "integer", "minimum": 1, "maximum": 64, "default": 8 },
-            "stall": { "type": "boolean", "default": false },
-            "flush": { "type": "boolean", "default": false }
-        })),
-        "(args: { name: string; width?: number; stall?: boolean; flush?: boolean; origin?: P3; mirror_x?: boolean; mirror_z?: boolean }): PlacedTile",
-        |args| {
-            let w = args.get("width").and_then(Value::as_u64).unwrap_or(8) as usize;
-            let mut pr = PipelineReg::new(w);
-            if args.get("stall").and_then(Value::as_bool).unwrap_or(false) {
-                pr = pr.with_stall();
-            }
-            if args.get("flush").and_then(Value::as_bool).unwrap_or(false) {
-                pr = pr.with_flush();
-            }
-            let tile = pr.build().and_then(|h| h.tile()).map_err(|e| e.to_string())?;
-            Ok((format!("PipelineReg({w})"), tile))
-        },
-    );
-
-    register_tile_op(
-        reg,
-        "hdl.place_word_mux",
-        "Place an N-bit 2:1 WordMux (`y = sel ? b : a`).",
-        &["mux", "selector", "datapath", "tile"],
-        common_tile_schema(json!({ "width": { "type": "integer", "minimum": 1, "maximum": 64, "default": 8 } })),
-        "(args: { name: string; width?: number; origin?: P3; mirror_x?: boolean; mirror_z?: boolean }): PlacedTile",
-        |args| {
-            let w = args.get("width").and_then(Value::as_u64).unwrap_or(8) as usize;
-            let tile = WordMux::new(w)
-                .build()
-                .and_then(|h| h.tile())
-                .map_err(|e| e.to_string())?;
-            Ok((format!("WordMux({w})"), tile))
-        },
-    );
-
-    register_tile_op(
-        reg,
-        "hdl.place_bitwise",
-        "Place an N-bit Bitwise AND/OR unit.",
-        &["bitwise", "and", "or", "logic", "tile"],
-        common_tile_schema(json!({ "width": { "type": "integer", "minimum": 1, "maximum": 64, "default": 8 } })),
-        "(args: { name: string; width?: number; origin?: P3; mirror_x?: boolean; mirror_z?: boolean }): PlacedTile",
-        |args| {
-            let w = args.get("width").and_then(Value::as_u64).unwrap_or(8) as usize;
-            let tile = Bitwise::new(w)
-                .build()
-                .and_then(|h| h.tile())
-                .map_err(|e| e.to_string())?;
-            Ok((format!("Bitwise({w})"), tile))
-        },
-    );
-
-    register_tile_op(
-        reg,
-        "hdl.place_shifter",
-        "Place an N-bit BarrelShifter (SLL/SRL/SRA).",
-        &["shifter", "barrel", "shift", "tile"],
-        common_tile_schema(json!({ "width": { "type": "integer", "minimum": 2, "maximum": 64, "default": 8 } })),
-        "(args: { name: string; width?: number; origin?: P3; mirror_x?: boolean; mirror_z?: boolean }): PlacedTile",
-        |args| {
-            let w = args.get("width").and_then(Value::as_u64).unwrap_or(8) as usize;
-            let tile = BarrelShifter::new(w)
-                .build()
-                .and_then(|h| h.tile())
-                .map_err(|e| e.to_string())?;
-            Ok((format!("BarrelShifter({w})"), tile))
-        },
-    );
-
-    register_tile_op(
-        reg,
-        "hdl.place_register_strip",
-        "Place a horizontal N-bit rising-edge RegisterStrip (ideal for pipeline control/PC registers).",
-        &["register", "strip", "control", "pc", "tile"],
-        common_tile_schema(json!({
-            "width": { "type": "integer", "minimum": 1, "maximum": 128, "default": 8 },
-            "center_clock": { "type": "boolean", "default": true }
-        })),
-        "(args: { name: string; width?: number; center_clock?: boolean; origin?: P3; mirror_x?: boolean; mirror_z?: boolean }): PlacedTile",
-        |args| {
-            let w = args.get("width").and_then(Value::as_u64).unwrap_or(8) as usize;
-            let cc = args.get("center_clock").and_then(Value::as_bool).unwrap_or(true);
-            let tile = RegisterStrip::new(w)
-                .center_clock(cc)
-                .build()
-                .and_then(|h| h.tile())
-                .map_err(|e| e.to_string())?;
-            Ok((format!("RegisterStrip({w})"), tile))
-        },
-    );
-
-    register_tile_op(
-        reg,
-        "hdl.place_memory",
-        "Place a multi-port register file (`kind='regfile'`) or RAM (`kind='ram'`).",
-        &["memory", "regfile", "ram", "storage", "tile"],
-        common_tile_schema(json!({
-            "kind": { "type": "string", "enum": ["regfile", "ram"], "default": "regfile" },
-            "word_width": { "type": "integer", "minimum": 1, "maximum": 64, "default": 8 },
-            "depth": { "type": "integer", "minimum": 2, "maximum": 64, "default": 4 },
-            "east_data": { "type": "boolean", "default": true }
-        })),
-        "(args: { name: string; kind?: 'regfile'|'ram'; word_width?: number; depth?: number; east_data?: boolean; origin?: P3; mirror_x?: boolean; mirror_z?: boolean }): PlacedTile",
-        |args| {
-            let kind = args.get("kind").and_then(Value::as_str).unwrap_or("regfile");
-            let ww = args.get("word_width").and_then(Value::as_u64).unwrap_or(8) as usize;
-            let depth = args.get("depth").and_then(Value::as_u64).unwrap_or(4) as usize;
-            let east = args.get("east_data").and_then(Value::as_bool).unwrap_or(true);
-            let mut m = if kind == "ram" {
-                Memory::ram()
-            } else {
-                Memory::register_file()
-            }
-            .word_width(ww)
-            .depth(depth);
-            if east {
-                m = m.east_data();
-            }
-            let tile = m.build().and_then(|h| h.tile()).map_err(|e| e.to_string())?;
-            Ok((format!("Memory({kind},{depth}x{ww})"), tile))
-        },
-    );
-
-    register_tile_op(
-        reg,
-        "hdl.place_fwd_mux",
-        "Place an N-bit 3:1 inline pipeline forwarding mux (`FwdMux`).",
-        &["forwarding", "mux", "pipeline", "tile"],
-        common_tile_schema(json!({ "width": { "type": "integer", "minimum": 1, "maximum": 64, "default": 8 } })),
-        "(args: { name: string; width?: number; origin?: P3; mirror_x?: boolean; mirror_z?: boolean }): PlacedTile",
-        |args| {
-            let w = args.get("width").and_then(Value::as_u64).unwrap_or(8) as usize;
-            let tile = FwdMux::new(w)
-                .build()
-                .and_then(|h| h.tile())
-                .map_err(|e| e.to_string())?;
-            Ok((format!("FwdMux({w})"), tile))
-        },
-    );
-
-    register_tile_op(
-        reg,
-        "hdl.place_reg_eq5",
-        "Place a 5-bit register hazard comparator (`RegEq5`: `hit = we & (rd != 0) & (rs == rd)`).",
-        &["hazard", "forwarding", "comparator", "tile"],
-        common_tile_schema(json!({})),
-        "(args: { name: string; origin?: P3; mirror_x?: boolean; mirror_z?: boolean }): PlacedTile",
-        |_args| {
-            let tile = RegEq5::new()
-                .build()
-                .and_then(|h| h.tile())
-                .map_err(|e| e.to_string())?;
-            Ok(("RegEq5".into(), tile))
-        },
-    );
-
-    register_tile_op(
-        reg,
-        "hdl.place_inline_imm",
-        "Place the 32-bit inline RV32I immediate generator (`InlineImmGen32`).",
-        &["immediate", "riscv", "decode", "tile"],
-        common_tile_schema(json!({})),
-        "(args: { name: string; origin?: P3; mirror_x?: boolean; mirror_z?: boolean }): PlacedTile",
-        |_args| {
-            let tile = InlineImmGen32::new().tile().map_err(|e| e.to_string())?;
-            Ok(("InlineImmGen32".into(), tile))
-        },
-    );
-
-    register_tile_op(
-        reg,
-        "hdl.place_mul32",
-        "Place the single-cycle 32-bit Radix-4 Booth + 4:2 CSA hardware multiplier (`Mul32`).",
-        &["multiplier", "mul32", "rv32m", "tile"],
-        common_tile_schema(json!({})),
-        "(args: { name: string; origin?: P3; mirror_x?: boolean; mirror_z?: boolean }): PlacedTile",
-        |_args| {
-            let tile = Mul32::new()
-                .build()
-                .and_then(|h| h.tile())
-                .map_err(|e| e.to_string())?;
-            Ok(("Mul32".into(), tile))
-        },
-    );
-
-    register_tile_op(
-        reg,
-        "hdl.place_cache_phys",
-        "Place a coherent direct-mapped physical L1 write-through data cache (`CachePhys`).",
-        &["cache", "memory", "l1", "tile"],
-        common_tile_schema(json!({
-            "lines": { "type": "integer", "default": 4 },
-            "address_width": { "type": "integer", "default": 4 },
-            "word_width": { "type": "integer", "default": 8 }
-        })),
-        "(args: { name: string; lines?: number; address_width?: number; word_width?: number; origin?: P3; mirror_x?: boolean; mirror_z?: boolean }): PlacedTile",
-        |args| {
-            let lines = args.get("lines").and_then(Value::as_u64).unwrap_or(4) as usize;
-            let aw = args.get("address_width").and_then(Value::as_u64).unwrap_or(4) as usize;
-            let ww = args.get("word_width").and_then(Value::as_u64).unwrap_or(8) as usize;
-            let tile = CachePhys::new()
-                .lines(lines)
-                .address_width(aw)
-                .word_width(ww)
-                .tile()
-                .map_err(|e| e.to_string())?;
-            Ok((format!("CachePhys({lines}x{ww})"), tile))
-        },
-    );
-
-    register_tile_op(
-        reg,
-        "hdl.place_barrel_display64",
-        "Place the ultra-thin 20-block-deep random-access 64×64 `MmioBarrelDisplay64`.",
-        &["display", "mmio", "screen", "barrel", "tile"],
-        common_tile_schema(json!({})),
-        "(args: { name: string; origin?: P3; mirror_x?: boolean; mirror_z?: boolean }): PlacedTile",
-        |_args| {
-            let tile = MmioBarrelDisplay64::new().tile().map_err(|e| e.to_string())?;
-            Ok(("MmioBarrelDisplay64".into(), tile))
-        },
-    );
+    // ---- 1. Data-Driven Tiles & Dynamic Generators ----
 
     reg.register(OpSpec {
-        name: "hdl.place_oscillator",
+        name: "hdl.place_tile",
         domain: "hdl",
-        summary: "Place an on-board clock Oscillator (standalone at `origin`, or mounted directly onto an existing board input pin via `mount_to_input`).",
-        tags: &["clock", "oscillator", "period", "tile"],
+        summary: "Place any data-driven tile onto the HDL board from an inline `cells` list OR any schematic file `path` on disk, with optional `rotate_y`, `mirror_x`, `mirror_z`, `normalize_origin`, and declared `inputs`/`outputs` pins.",
+        tags: &["tile", "place", "data-driven", "schematic", "cells", "component"],
         mutates: true,
+        long_running: false,
+        args_schema: common_tile_schema(json!({
+            "cells": {
+                "type": "array",
+                "description": "Inline block cells [{ pos: [x,y,z], state: string, label?: string }]",
+                "items": {
+                    "type": "object",
+                    "required": ["pos", "state"],
+                    "properties": {
+                        "pos": { "type": "array", "items": { "type": "integer" }, "minItems": 3, "maxItems": 3 },
+                        "state": { "type": "string" },
+                        "label": { "type": "string" }
+                    }
+                }
+            },
+            "path": { "type": "string", "description": "Generic schematic file path on disk (.schem, .litematic, .schematic, .nbt, .snbt)" },
+            "normalize_origin": { "type": "boolean", "description": "Shift tile min corner to [0,0,0] before placing at origin (default: true for `path`, false for `cells`)" },
+            "inputs": {
+                "type": "object",
+                "description": "Named input pin buses Record<string, P3[]> in tile-local coordinates",
+                "additionalProperties": { "type": "array", "items": { "type": "array", "items": { "type": "integer" }, "minItems": 3, "maxItems": 3 } }
+            },
+            "outputs": {
+                "type": "object",
+                "description": "Named output pin buses Record<string, P3[]> in tile-local coordinates",
+                "additionalProperties": { "type": "array", "items": { "type": "array", "items": { "type": "integer" }, "minItems": 3, "maxItems": 3 } }
+            }
+        })),
+        ts_sig: "(args: { name: string; cells?: Array<{ pos: P3; state: string; label?: string }>; path?: string; normalize_origin?: boolean; inputs?: Record<string, P3[]>; outputs?: Record<string, P3[]>; origin?: P3; rotate_y?: 0|90|180|270; mirror_x?: boolean; mirror_z?: boolean }): PlacedTile",
+        handler: Arc::new(|sessions, ws_id, args| {
+            let (inst, origin, rot_y, mx, mz) = parse_placement_common(args)?;
+            let (kind, tile) = build_tile_from_spec(args, rot_y, mx, mz)?;
+            sessions.with_ws_mut(ws_id, |ws| {
+                let hdl = ensure_hdl(ws)?;
+                place_tile_and_record(hdl, &inst, &kind, tile, origin, mx, mz)
+            })
+        }),
+    });
+
+    reg.register(OpSpec {
+        name: "hdl.register_generator",
+        domain: "hdl",
+        summary: "Register or update a dynamic procedural JS tile generator (persisted in `--state-dir`). Code receives `params` and `cell(x,y,z,state,label?)` and returns `{ cells, inputs?, outputs? }` or `{ path, inputs?, outputs? }`.",
+        tags: &["generator", "register", "dynamic", "procedural", "js", "tile"],
+        mutates: false,
         long_running: false,
         args_schema: json!({
             "type": "object",
-            "required": ["name", "period"],
+            "required": ["name", "code"],
             "properties": {
-                "name": { "type": "string" },
-                "period": { "type": "integer", "minimum": 8, "description": "Clock period in game ticks (multiple of 4)" },
-                "mount_to_input": { "type": "string", "description": "Optional existing board input name (e.g. 'clk') to mount directly onto" },
-                "origin": { "type": "array", "items": { "type": "integer" }, "minItems": 3, "maxItems": 3 }
+                "name": { "type": "string", "description": "Unique generator identifier (e.g. 'repeater_latch', 'xor_unit')" },
+                "description": { "type": "string", "default": "" },
+                "params_schema": { "type": "object", "default": {} },
+                "code": { "type": "string", "description": "JS body returning { cells, inputs?, outputs? } (or defining `function generate(params)`)" }
             }
         }),
-        ts_sig: "(args: { name: string; period: number; mount_to_input?: string; origin?: P3 }): PlacedTile",
-        handler: Arc::new(|sessions, ws_id, args| {
+        ts_sig: "(args: { name: string; description?: string; params_schema?: Record<string, any>; code: string }): { name: string; description: string; params_schema: any; updated_at_ms: number }",
+        handler: Arc::new(|sessions, _ws_id, args| {
+            let name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("missing non-empty string `name`")?
+                .to_string();
+            let code = args
+                .get("code")
+                .and_then(Value::as_str)
+                .ok_or("missing string `code`")?
+                .to_string();
+            code_exec::validate_generator_js(&code)?;
+            let description = args
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let params_schema = args
+                .get("params_schema")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let stored = sessions.register_generator(GeneratorDef {
+                name,
+                description,
+                params_schema,
+                code,
+                updated_at_ms: 0,
+            });
+            Ok(json!({
+                "name": stored.name,
+                "description": stored.description,
+                "params_schema": stored.params_schema,
+                "updated_at_ms": stored.updated_at_ms
+            }))
+        }),
+    });
+
+    reg.register(OpSpec {
+        name: "hdl.list_generators",
+        domain: "hdl",
+        summary: "List all registered dynamic procedural tile generators (`name`, `description`, `params_schema`, `updated_at_ms`).",
+        tags: &["generator", "list", "catalog", "dynamic"],
+        mutates: false,
+        long_running: false,
+        args_schema: json!({ "type": "object", "properties": {} }),
+        ts_sig: "(args?: {}): { count: number; generators: Array<{ name: string; description: string; params_schema: any; updated_at_ms: number }> }",
+        handler: Arc::new(|sessions, _ws_id, _args| {
+            let list: Vec<Value> = sessions
+                .list_generators()
+                .into_iter()
+                .map(|g| {
+                    json!({
+                        "name": g.name,
+                        "description": g.description,
+                        "params_schema": g.params_schema,
+                        "updated_at_ms": g.updated_at_ms
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "count": list.len(),
+                "generators": list
+            }))
+        }),
+    });
+
+    reg.register(OpSpec {
+        name: "hdl.get_generator",
+        domain: "hdl",
+        summary: "Retrieve a registered dynamic generator's full definition including its JS `code`.",
+        tags: &["generator", "get", "inspect", "dynamic"],
+        mutates: false,
+        long_running: false,
+        args_schema: json!({
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+                "name": { "type": "string" }
+            }
+        }),
+        ts_sig: "(args: { name: string }): { name: string; description: string; params_schema: any; code: string; updated_at_ms: number }",
+        handler: Arc::new(|sessions, _ws_id, args| {
             let name = args
                 .get("name")
                 .and_then(Value::as_str)
                 .ok_or("missing string `name`")?;
-            let period = args
-                .get("period")
-                .and_then(Value::as_u64)
-                .ok_or("missing integer `period`")?;
-            let mount_to = args.get("mount_to_input").and_then(Value::as_str);
+            let gen = sessions
+                .get_generator(name)
+                .ok_or_else(|| format!("unknown generator {name:?}"))?;
+            serde_json::to_value(gen).map_err(|e| e.to_string())
+        }),
+    });
+
+    reg.register(OpSpec {
+        name: "hdl.remove_generator",
+        domain: "hdl",
+        summary: "Remove a registered dynamic generator by name.",
+        tags: &["generator", "remove", "delete", "dynamic"],
+        mutates: false,
+        long_running: false,
+        args_schema: json!({
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+                "name": { "type": "string" }
+            }
+        }),
+        ts_sig: "(args: { name: string }): { removed: string }",
+        handler: Arc::new(|sessions, _ws_id, args| {
+            let name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or("missing string `name`")?;
+            let removed = sessions.remove_generator(name)?;
+            Ok(json!({ "removed": removed.name }))
+        }),
+    });
+
+    reg.register(OpSpec {
+        name: "hdl.generate",
+        domain: "hdl",
+        summary: "Instantiate a registered dynamic JS generator with `params` and place the generated tile onto the HDL board at `origin`.",
+        tags: &["generator", "generate", "instantiate", "place", "dynamic", "tile"],
+        mutates: true,
+        long_running: false,
+        args_schema: common_tile_schema(json!({
+            "generator": { "type": "string", "description": "Name of a registered generator" },
+            "params": { "type": "object", "default": {}, "description": "Parameters passed to the generator JS function" }
+        })),
+        ts_sig: "(args: { generator: string; name: string; params?: Record<string, any>; origin?: P3; rotate_y?: 0|90|180|270; mirror_x?: boolean; mirror_z?: boolean }): PlacedTile & { generator: string }",
+        handler: Arc::new(|sessions, ws_id, args| {
+            let gen_name = args
+                .get("generator")
+                .and_then(Value::as_str)
+                .ok_or("missing string `generator`")?;
+            let (inst, origin, rot_y, mx, mz) = parse_placement_common(args)?;
+            let params = args.get("params").cloned().unwrap_or_else(|| json!({}));
+            let gen = sessions
+                .get_generator(gen_name)
+                .ok_or_else(|| format!("unknown generator {gen_name:?}; register it first via `hdl.register_generator`"))?;
+            let generated = code_exec::run_generator_js(&gen.code, &params)?;
+            let (_, tile) = build_tile_from_spec(&generated, rot_y, mx, mz)?;
+            let kind = format!("Generator({gen_name})");
             sessions.with_ws_mut(ws_id, |ws| {
                 let hdl = ensure_hdl(ws)?;
-                if let Some(input_key) = mount_to {
-                    let pt = Oscillator::new(period)
-                        .mount(&mut hdl.router.tile, input_key, name)
-                        .map_err(|e| format!("mount oscillator {name}: {e}"))?;
-                    let enable_key = format!("{name}.enable");
-                    let clk_key = format!("{name}.clk");
-                    let enable = hdl
-                        .router
-                        .tile
-                        .inputs
-                        .get(&enable_key)
-                        .cloned()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|(x, y, z)| [x, y, z])
-                        .collect::<Vec<_>>();
-                    let clk = hdl
-                        .router
-                        .tile
-                        .outputs
-                        .get(&clk_key)
-                        .cloned()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|(x, y, z)| [x, y, z])
-                        .collect::<Vec<_>>();
-                    Ok(json!({
-                        "instance": name,
-                        "kind": format!("Oscillator({period})"),
-                        "mountedTo": input_key,
-                        "origin": [pt.0, pt.1, pt.2],
-                        "inputs": { "enable": enable },
-                        "outputs": { "clk": clk }
-                    }))
-                } else {
-                    let origin = args
-                        .get("origin")
-                        .map(|v| parse_p3(v, "origin"))
-                        .transpose()?
-                        .unwrap_or((0, 0, 0));
-                    let tile = Oscillator::new(period)
-                        .tile()
-                        .map_err(|e| e.to_string())?;
-                    place_tile_and_record(
-                        hdl,
-                        name,
-                        &format!("Oscillator({period})"),
-                        tile,
-                        origin,
-                        false,
-                        false,
-                    )
+                let mut placed =
+                    place_tile_and_record(hdl, &inst, &kind, tile, origin, mx, mz)?;
+                if let Some(obj) = placed.as_object_mut() {
+                    obj.insert("generator".into(), json!(gen_name));
                 }
+                Ok(placed)
             })
         }),
     });
@@ -634,7 +793,7 @@ pub fn register(reg: &mut OpRegistry) {
                 "first": { "type": "boolean", "default": true },
                 "last": { "type": "boolean", "default": true },
                 "span": { "type": "integer", "minimum": 1, "maximum": 14, "default": 14 },
-                "last_dust": { "type": "boolean", "default": false, "description": "Set true for PipelineReg.clk pins so the final pin cell is DUST driven by a repeater 1 block prior" }
+                "last_dust": { "type": "boolean", "default": false, "description": "Set true when the final pin cell must remain DUST driven by a repeater 1 block prior" }
             }
         }),
         ts_sig: "(args: { label: string; points: P3[]; first?: boolean; last?: boolean; span?: number; last_dust?: boolean }): NetTiming",
@@ -965,7 +1124,7 @@ pub fn register(reg: &mut OpRegistry) {
     reg.register(OpSpec {
         name: "hdl.add_input",
         domain: "hdl",
-        summary: "Place a named input lever pin on the HDL board (ready for Oscillator::mount or sim.poke).",
+        summary: "Place a named input lever pin on the HDL board (ready for routing or sim.poke).",
         tags: &["input", "lever", "pin", "clock"],
         mutates: true,
         long_running: false,
@@ -989,7 +1148,7 @@ pub fn register(reg: &mut OpRegistry) {
         }),
     });
 
-    // ---- 3. DRC, Timing, and Pin Inspection ----
+    // ---- 3. DRC, Timing, Composition, and Pin Inspection ----
 
     reg.register(OpSpec {
         name: "hdl.drc",
@@ -1001,10 +1160,11 @@ pub fn register(reg: &mut OpRegistry) {
         args_schema: json!({
             "type": "object",
             "properties": {
-                "limit": { "type": "integer", "default": 50 }
+                "limit": { "type": "integer", "default": 50 },
+                "include_internal": { "type": "boolean", "default": false }
             }
         }),
-        ts_sig: "(args?: { limit?: number }): { clean: boolean; crosstalk_pairs: number; issues: any[] }",
+        ts_sig: "(args?: { limit?: number; include_internal?: boolean }): { clean: boolean; crosstalk_pairs: number; issues: any[] }",
         handler: Arc::new(|sessions, ws_id, args| {
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
             sessions.with_ws(ws_id, |ws| {
@@ -1105,7 +1265,7 @@ pub fn register(reg: &mut OpRegistry) {
     reg.register(OpSpec {
         name: "hdl.export_port",
         domain: "hdl",
-        summary: "Export/publish a named module input or output port on this workspace (from explicit `pins` or forwarded from a placed instance) so other workspaces can import it via `hdl.place_workspace`.",
+        summary: "Export/publish a named module input or output port on any HDL or schematic-backed workspace (from direct `pins` coordinates or forwarded from a placed instance) so other workspaces can instantiate it via `hdl.place_workspace`.",
         tags: &["port", "export", "module", "interface", "compose"],
         mutates: true,
         long_running: false,
@@ -1115,7 +1275,7 @@ pub fn register(reg: &mut OpRegistry) {
             "properties": {
                 "name": { "type": "string", "description": "Public port name (e.g. \"a\", \"y\", \"clk\")" },
                 "direction": { "type": "string", "enum": ["in", "out"] },
-                "pins": { "type": "array", "items": { "type": "array", "items": { "type": "integer" }, "minItems": 3, "maxItems": 3 } },
+                "pins": { "type": "array", "items": { "type": "array", "items": { "type": "integer" }, "minItems": 3, "maxItems": 3 }, "description": "Direct raw pin coordinates on this workspace" },
                 "from_instance": { "type": "string", "description": "Forward pins from an existing placed instance on this board" },
                 "from_port": { "type": "string", "description": "Port name on `from_instance` (defaults to `name`)" }
             }
@@ -1147,7 +1307,8 @@ pub fn register(reg: &mut OpRegistry) {
                 .unwrap_or(&port_name);
 
             sessions.with_ws_mut(ws_id, |ws| {
-                let hdl = ensure_hdl(ws)?;
+                // Works on both HDL boards and schematic-backed workspaces (storing exported ports in `ws.hdl`).
+                let hdl = ws.hdl.get_or_insert_with(HdlBoardState::default);
                 let pts: Vec<Point> = if let Some(p) = explicit_pins {
                     p
                 } else if let Some(iname) = from_inst {
@@ -1184,18 +1345,29 @@ pub fn register(reg: &mut OpRegistry) {
     reg.register(OpSpec {
         name: "hdl.place_workspace",
         domain: "hdl",
-        summary: "Instantiate another workspace (live or pinned named snapshot) as a reusable child module tile at `origin`, translating all its exported/instance pins to world coordinates and recording cross-project lineage.",
+        summary: "Instantiate another workspace (HDL or schematic, live or pinned snapshot) as a reusable child module tile at `origin`, with optional `inputs`/`outputs` declarations, `normalize_origin`, `rotate_y`, `mirror_x`/`mirror_z`, and cross-project lineage.",
         tags: &["compose", "workspace", "module", "subcircuit", "multi-agent", "tile"],
         mutates: true,
         long_running: false,
         args_schema: common_tile_schema(json!({
             "source_workspace": { "type": "string", "description": "ID of the source workspace to instantiate" },
             "snapshot": { "type": "string", "description": "Optional pinned checkpoint label on `source_workspace`" },
-            "include_instance_ports": { "type": "boolean", "description": "Inherit placed child instance ports when source workspace has no explicit exported ports (default: true when explicit ports are empty)" }
+            "include_instance_ports": { "type": "boolean", "description": "Inherit placed child instance ports when source workspace has no explicit exported ports (default: true when explicit ports are empty)" },
+            "normalize_origin": { "type": "boolean", "default": false, "description": "Shift extracted workspace min corner to [0,0,0] before attaching overrides and placing at `origin`" },
+            "inputs": {
+                "type": "object",
+                "description": "Optional input pin declarations Record<string, P3[]> (ideal when placing a schematic workspace opened via workspace(open))",
+                "additionalProperties": { "type": "array", "items": { "type": "array", "items": { "type": "integer" }, "minItems": 3, "maxItems": 3 } }
+            },
+            "outputs": {
+                "type": "object",
+                "description": "Optional output pin declarations Record<string, P3[]>",
+                "additionalProperties": { "type": "array", "items": { "type": "array", "items": { "type": "integer" }, "minItems": 3, "maxItems": 3 } }
+            }
         })),
-        ts_sig: "(args: { name: string; source_workspace: string; snapshot?: string; origin?: P3; mirror_x?: boolean; mirror_z?: boolean; include_instance_ports?: boolean }): PlacedTile & { source_workspace: string; source_revision: number }",
+        ts_sig: "(args: { name: string; source_workspace: string; snapshot?: string; origin?: P3; rotate_y?: 0|90|180|270; mirror_x?: boolean; mirror_z?: boolean; normalize_origin?: boolean; inputs?: Record<string, P3[]>; outputs?: Record<string, P3[]>; include_instance_ports?: boolean }): PlacedTile & { source_workspace: string; source_revision: number }",
         handler: Arc::new(|sessions, ws_id, args| {
-            let (inst, origin, mx, mz) = parse_placement_common(args)?;
+            let (inst, origin, rot_y, mx, mz) = parse_placement_common(args)?;
             let src_ws = args
                 .get("source_workspace")
                 .and_then(Value::as_str)
@@ -1209,9 +1381,31 @@ pub fn register(reg: &mut OpRegistry) {
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
             let include_inst_ports = args.get("include_instance_ports").and_then(Value::as_bool);
+            let normalize_origin = args
+                .get("normalize_origin")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let extra_inputs = parse_port_map(args.get("inputs"), "inputs")?;
+            let extra_outputs = parse_port_map(args.get("outputs"), "outputs")?;
 
-            let (tile, src_rev, kind_tag) =
+            let (mut tile, src_rev, kind_tag) =
                 sessions.extract_workspace_tile(&src_ws, snap_label.as_deref(), include_inst_ports)?;
+
+            if normalize_origin {
+                normalize_tile_origin(&mut tile);
+            }
+            for (k, pts) in extra_inputs {
+                tile.inputs.insert(k, pts);
+            }
+            for (k, pts) in extra_outputs {
+                tile.outputs.insert(k, pts);
+            }
+            if rot_y != 0 {
+                tile = rotate_tile_y(tile, rot_y)?;
+            }
+            if mx || mz {
+                tile = mirror(tile, if mx { -1 } else { 1 }, if mz { -1 } else { 1 });
+            }
 
             sessions.with_ws_mut(ws_id, |ws| {
                 let hdl = ensure_hdl(ws)?;
@@ -1286,8 +1480,11 @@ pub fn register(reg: &mut OpRegistry) {
             })?;
 
             // 2. Extract fresh tile from source workspace
-            let (tile, new_rev, kind_tag) =
+            let (mut tile, new_rev, kind_tag) =
                 sessions.extract_workspace_tile(&src_ws, snap_override.as_deref(), include_inst_ports)?;
+            if mx || mz {
+                tile = mirror(tile, if mx { -1 } else { 1 }, if mz { -1 } else { 1 });
+            }
 
             // 3. Atomically swap the instance's blocks & pins in-place
             sessions.with_ws_mut(ws_id, |ws| {

@@ -1,7 +1,7 @@
 //! Sandboxed "Code Execution with MCP" runtime (`exec` tool) powered by QuickJS (`rquickjs`).
 //!
 //! Binds every domain and op in [`OpRegistry`] onto a live in-process `nuc` JS object:
-//!   `nuc.hdl.place_alu(...)`, `nuc.hdl.route_path(...)`, `nuc.sim.step(...)`, etc.
+//!   `nuc.hdl.generate(...)`, `nuc.hdl.place_tile(...)`, `nuc.hdl.route_path(...)`, `nuc.sim.step(...)`, etc.
 //!
 //! Features:
 //! - Strict sandbox (no filesystem, network, or OS access — ONLY `nuc.*` + pure ES2023 JS)
@@ -182,4 +182,88 @@ pub fn run_js_exec(
     _cancel: Option<Arc<AtomicBool>>,
 ) -> Result<Value, String> {
     Err("JS Code Mode is compiled out; rebuild nucleation-mcp with feature `code-js`".into())
+}
+
+/// Validate that a dynamic tile generator's JS source compiles cleanly in QuickJS
+/// without executing its body.
+#[cfg(feature = "code-js")]
+pub fn validate_generator_js(code: &str) -> Result<(), String> {
+    use rquickjs::{CatchResultExt, Context, Runtime};
+
+    let rt = Runtime::new().map_err(|e| format!("QuickJS init: {e}"))?;
+    rt.set_memory_limit(16 * 1024 * 1024);
+    rt.set_max_stack_size(1024 * 1024);
+
+    let ctx = Context::full(&rt).map_err(|e| format!("QuickJS context: {e}"))?;
+    let wrapped = format!(
+        "(function(params) {{\n{code}\n;\nif (typeof generate === \"function\") return generate(params);\n}});"
+    );
+    ctx.with(|ctx| {
+        ctx.eval::<(), _>(wrapped)
+            .catch(&ctx)
+            .map_err(|e| format!("generator JS syntax error: {e}"))
+    })
+}
+
+#[cfg(not(feature = "code-js"))]
+pub fn validate_generator_js(_code: &str) -> Result<(), String> {
+    Err("JS generator runtime is compiled out; rebuild nucleation-mcp with feature `code-js`".into())
+}
+
+/// Execute a dynamic tile generator JS script inside a sandboxed QuickJS runtime with
+/// `params` injected and a `cell(x, y, z, state, label?)` helper available.
+///
+/// Supports BOTH:
+/// - A function body returning `{ cells, inputs?, outputs? }` (or `{ path, inputs?, outputs? }`), AND
+/// - Defining `function generate(params) { ... }` (called automatically when the top-level body returns `undefined`).
+#[cfg(feature = "code-js")]
+pub fn run_generator_js(code: &str, params: &Value) -> Result<Value, String> {
+    use rquickjs::{CatchResultExt, Context, Runtime};
+
+    let rt = Runtime::new().map_err(|e| format!("QuickJS init: {e}"))?;
+    rt.set_memory_limit(32 * 1024 * 1024);
+    rt.set_max_stack_size(2 * 1024 * 1024);
+
+    let deadline = Instant::now() + Duration::from_millis(15_000);
+    rt.set_interrupt_handler(Some(Box::new(move || Instant::now() > deadline)));
+
+    let ctx = Context::full(&rt).map_err(|e| format!("QuickJS context: {e}"))?;
+    let params_json = serde_json::to_string(params)
+        .map_err(|e| format!("serialize generator params: {e}"))?;
+
+    ctx.with(|ctx| {
+        let globals = ctx.globals();
+        globals
+            .set("__PARAMS_JSON__", params_json)
+            .map_err(|e| format!("set __PARAMS_JSON__: {e}"))?;
+
+        let script = format!(
+            "const __PARAMS__ = JSON.parse(__PARAMS_JSON__);\n\
+             const params = __PARAMS__;\n\
+             function cell(x, y, z, state, label) {{\n\
+               return label !== undefined ? {{ pos: [x, y, z], state, label }} : {{ pos: [x, y, z], state }};\n\
+             }}\n\
+             const __fn = (function(params) {{\n\
+             {code}\n\
+             ;\n\
+             if (typeof generate === \"function\") return generate(params);\n\
+             }});\n\
+             const __r = __fn(__PARAMS__);\n\
+             if (__r === undefined || __r === null) {{\n\
+               throw new Error(\"generator returned null/undefined (expected {{ cells, inputs?, outputs? }} or {{ path, inputs?, outputs? }})\");\n\
+             }}\n\
+             JSON.stringify(__r);"
+        );
+
+        let raw: String = ctx
+            .eval(script)
+            .catch(&ctx)
+            .map_err(|e| format!("generator JS execution error: {e}"))?;
+        serde_json::from_str(&raw).map_err(|e| format!("decode generator output JSON: {e}"))
+    })
+}
+
+#[cfg(not(feature = "code-js"))]
+pub fn run_generator_js(_code: &str, _params: &Value) -> Result<Value, String> {
+    Err("JS generator runtime is compiled out; rebuild nucleation-mcp with feature `code-js`".into())
 }

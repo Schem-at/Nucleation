@@ -242,7 +242,21 @@ pub fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Cross-workspace composition lineage entry (e.g. `composed_dataloop` embeds `mod_alu@v1`).
+/// Dynamically registered procedural tile generator (JS code producing `{ cells, inputs, outputs }`
+/// or `{ path, inputs, outputs }` from runtime `params`), persisted alongside workspaces.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GeneratorDef {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub params_schema: Value,
+    pub code: String,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+}
+
+/// Cross-workspace composition lineage entry (e.g. `composed_dataloop` embeds `mod_xor@v1`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkspaceDependency {
     pub source_workspace: String,
@@ -935,8 +949,15 @@ impl Workspace {
             ws.checkpoints = decode_checkpoints(&id, ckpts)?;
         }
 
-        if kind == WorkspaceKind::Hdl {
-            ws.hdl = Some(decode_hdl_state(manifest.get("hdl"), Some(&schematic)));
+        if kind == WorkspaceKind::Hdl || manifest.get("hdl").is_some_and(|v| !v.is_null()) {
+            ws.hdl = Some(decode_hdl_state(
+                manifest.get("hdl"),
+                if kind == WorkspaceKind::Hdl {
+                    Some(&schematic)
+                } else {
+                    None
+                },
+            ));
         }
         Ok(ws)
     }
@@ -1008,8 +1029,15 @@ impl Workspace {
         if let Some(ckpts) = val.get("checkpoints") {
             ws.checkpoints = decode_checkpoints(&id, ckpts)?;
         }
-        if kind == WorkspaceKind::Hdl {
-            ws.hdl = Some(decode_hdl_state(val.get("hdl"), Some(&schematic)));
+        if kind == WorkspaceKind::Hdl || val.get("hdl").is_some_and(|v| !v.is_null()) {
+            ws.hdl = Some(decode_hdl_state(
+                val.get("hdl"),
+                if kind == WorkspaceKind::Hdl {
+                    Some(&schematic)
+                } else {
+                    None
+                },
+            ));
         }
         Ok(ws)
     }
@@ -1259,7 +1287,7 @@ fn decode_checkpoints(
 }
 
 /// Shared multi-workspace session manager + live `WorkspaceEvent` broadcast bus +
-/// multi-agent toolcall history, metrics, and cross-project note board.
+/// multi-agent toolcall history, metrics, cross-project note board, and dynamic generator store.
 #[derive(Clone)]
 pub struct SessionManager {
     workspaces: Arc<Mutex<BTreeMap<String, Workspace>>>,
@@ -1268,6 +1296,7 @@ pub struct SessionManager {
     next_call_id: Arc<AtomicU64>,
     notes: Arc<Mutex<Vec<ProjectNote>>>,
     next_note_id: Arc<AtomicU64>,
+    generators: Arc<Mutex<BTreeMap<String, GeneratorDef>>>,
     started_at: Instant,
     state_dir: Option<PathBuf>,
     save_lock: Arc<Mutex<()>>,
@@ -1297,6 +1326,7 @@ impl SessionManager {
             next_call_id: Arc::new(AtomicU64::new(1)),
             notes: Arc::new(Mutex::new(Vec::new())),
             next_note_id: Arc::new(AtomicU64::new(1)),
+            generators: Arc::new(Mutex::new(BTreeMap::new())),
             started_at: Instant::now(),
             state_dir,
             save_lock: Arc::new(Mutex::new(())),
@@ -1340,12 +1370,17 @@ impl SessionManager {
             let n = self.notes.lock().unwrap();
             (n.clone(), self.next_note_id.load(Ordering::Relaxed))
         };
+        let generators = {
+            let g = self.generators.lock().unwrap();
+            g.clone()
+        };
 
         let payload = json!({
             "version": 1,
             "savedAtMs": now_unix_ms(),
             "nextNoteId": next_note_id,
             "notes": notes,
+            "generators": generators,
             "workspaces": serialized_workspaces
         });
         let bytes = serde_json::to_vec_pretty(&payload)
@@ -1410,6 +1445,11 @@ impl SessionManager {
             .unwrap_or(max_note_id + 1)
             .max(max_note_id + 1);
 
+        let restored_generators: BTreeMap<String, GeneratorDef> = root
+            .get("generators")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+
         let count = restored_ws.len();
         {
             let mut g = self.workspaces.lock().unwrap();
@@ -1419,8 +1459,46 @@ impl SessionManager {
             let mut n = self.notes.lock().unwrap();
             *n = restored_notes;
         }
+        {
+            let mut gens = self.generators.lock().unwrap();
+            *gens = restored_generators;
+        }
         self.next_note_id.store(next_note_id, Ordering::Relaxed);
         Ok(count)
+    }
+
+    /// Register or update a dynamic procedural tile generator and persist state if configured.
+    pub fn register_generator(&self, mut def: GeneratorDef) -> GeneratorDef {
+        def.updated_at_ms = now_unix_ms();
+        {
+            let mut gens = self.generators.lock().unwrap();
+            gens.insert(def.name.clone(), def.clone());
+        }
+        self.persist_if_configured();
+        def
+    }
+
+    /// Look up a registered dynamic generator by name.
+    pub fn get_generator(&self, name: &str) -> Option<GeneratorDef> {
+        let gens = self.generators.lock().unwrap();
+        gens.get(name).cloned()
+    }
+
+    /// List all registered dynamic generators in deterministic name order.
+    pub fn list_generators(&self) -> Vec<GeneratorDef> {
+        let gens = self.generators.lock().unwrap();
+        gens.values().cloned().collect()
+    }
+
+    /// Remove a registered dynamic generator by name and persist state if configured.
+    pub fn remove_generator(&self, name: &str) -> Result<GeneratorDef, String> {
+        let removed = {
+            let mut gens = self.generators.lock().unwrap();
+            gens.remove(name)
+                .ok_or_else(|| format!("unknown generator {name:?}"))?
+        };
+        self.persist_if_configured();
+        Ok(removed)
     }
 
     /// Subscribe to real-time workspace events (used by `/events` SSE and live progressive web viewer).
@@ -1783,20 +1861,27 @@ impl SessionManager {
             }
         }
 
-        // Fallback: schematic-mode workspace -> Tile with cells only
+        // Fallback: schematic-mode workspace -> Tile with internal-labeled cells + any exported ports
         let mut build = Build::default();
         for (bp, bs) in schem_ref.iter_blocks() {
             if bs.name.as_str() != "minecraft:air" {
-                build
-                    .cells
-                    .insert((bp.x, bp.y, bp.z), bs.to_string());
+                let p = (bp.x, bp.y, bp.z);
+                build.cells.insert(p, bs.to_string());
+                build.labels.insert(p, "internal".to_string());
             }
         }
+        let (inputs, outputs) = match hdl_opt {
+            Some(hdl) => (
+                hdl.router.tile.inputs.clone(),
+                hdl.router.tile.outputs.clone(),
+            ),
+            None => (BTreeMap::new(), BTreeMap::new()),
+        };
         Ok((
             Tile {
                 build,
-                inputs: BTreeMap::new(),
-                outputs: BTreeMap::new(),
+                inputs,
+                outputs,
             },
             rev,
             tag,

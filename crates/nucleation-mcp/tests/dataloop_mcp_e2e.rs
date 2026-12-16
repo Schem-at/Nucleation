@@ -1,16 +1,124 @@
-//! End-to-end Milestone 1 verification for `nucleation-mcp`:
+//! End-to-end verification for `nucleation-mcp` (100% data-driven HDL):
 //! Speaks raw MCP 2026-07-28 JSON-RPC 2.0 requests to `McpServer` to:
 //! 1. Verify handshake, Skills over MCP (`SEP-2640`), Tasks (`2026 GA`), Resources, and Compact/Flat modes
-//! 2. Build a complete 8-bit Register + 8-bit ALU closed accumulator dataloop using ONLY MCP tool calls
-//! 3. Confirm atomic rollback on collisions, `0` crosstalk DRC, and `TimingBudget`
-//! 4. Simulate the dataloop live in `mc-tick` over 4 clock cycles (`3 -> 6 -> 9 -> 12` bit-exact!)
-//! 5. Save/reload disk session checkpoints, diff workspaces, and export `.litematic`, `.glb`, and `.png` (+ Kitty APC).
+//! 2. Register pure-JS dynamic hardware generators (`repeater_latch` & `xor_unit`), test generator CRUD,
+//!    and verify `hdl.place_tile` with inline cells (`rotate_y`) and generic `.schem` files on disk
+//! 3. Build a complete 8-bit Repeater-Latch + 8-bit XOR closed feedback dataloop using ONLY MCP tool calls
+//! 4. Confirm atomic rollback on collisions, `0` crosstalk DRC, and `TimingBudget`
+//! 5. Simulate the dataloop live in `mc-tick` across 4 clock pulses (`0x55 -> 0x66 -> 0x69 -> 0x00` bit-exact!)
+//! 6. Save/reload disk session checkpoints, diff workspaces, and export `.litematic`, `.glb`, and `.png` (+ Kitty APC).
 
 use nucleation_mcp::{
     protocol::{ExposureMode, JsonRpcRequest, EXT_SKILLS, EXT_TASKS, PROTOCOL_VERSION},
     McpServer, ServerConfig,
 };
 use serde_json::{json, Value};
+
+const REPEATER_LATCH_GEN_JS: &str = r#"
+const width = params.width || 8;
+if (width < 1 || width > 8) throw new Error("width must be 1..=8");
+const cells = [];
+const d = [];
+const q = [];
+const put = (x, y, z, st) => cells.push(cell(x, y, z, st));
+const onGlass = (x, y, z, st) => { put(x, y - 1, z, "minecraft:glass"); put(x, y, z, st); };
+
+for (let i = 0; i < width; i++) {
+  const y = 2 * i + 1;
+  onGlass(0, y, 0, "minecraft:lever[face=floor,facing=east,powered=false]");
+  onGlass(1, y, 0, "minecraft:repeater[facing=west,delay=4,locked=false,powered=false]");
+  onGlass(2, y, 0, "minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]");
+  onGlass(3, y, 0, "minecraft:repeater[facing=west,delay=4,locked=false,powered=false]");
+  onGlass(4, y, 0, "minecraft:repeater[facing=west,delay=1,locked=false,powered=false]");
+  onGlass(5, y, 0, "minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]");
+  // Side lock repeater pointing north into storage repeater (4, y, 0)
+  onGlass(4, y, 1, "minecraft:repeater[facing=south,delay=1,locked=false,powered=false]");
+  d.push([0, y, 0]);
+  q.push([5, y, 0]);
+}
+
+// Enable inverter (en=0 => lock=1 LOCKED; en=1 => lock=0 TRANSPARENT)
+onGlass(0, 1, 2, "minecraft:lever[face=floor,facing=east,powered=false]");
+onGlass(1, 1, 2, "minecraft:repeater[facing=west,delay=1,locked=false,powered=false]");
+put(2, 1, 2, "minecraft:orange_concrete");
+put(3, 1, 2, "minecraft:redstone_wall_torch[facing=east,lit=true]");
+
+// 2x1 alternating glowstone/glass upward ladder driving all bit lock repeaters
+for (let i = 0; i < width; i++) {
+  const y = 2 * i + 1;
+  put(4, y - 1, 2, i === 0 ? "minecraft:glass" : "minecraft:glowstone");
+  put(4, y, 2, "minecraft:redstone_wire[east=none,north=side,power=0,south=side,west=none]");
+  if (i + 1 < width) {
+    put(4, y, 3, "minecraft:glowstone");
+    put(4, y + 1, 3, "minecraft:redstone_wire[east=none,north=side,power=0,south=side,west=none]");
+  }
+}
+
+return { cells, inputs: { d, en: [[0, 1, 2]] }, outputs: { q } };
+"#;
+
+const XOR_UNIT_GEN_JS: &str = r#"
+function generate(params) {
+  const width = params.width || 8;
+  const cells = [];
+  const a = [];
+  const b = [];
+  const yPins = [];
+  const put = (x, y, z, st) => cells.push(cell(x, y, z, st));
+  const onGlass = (x, y, z, st) => { put(x, y - 1, z, "minecraft:glass"); put(x, y, z, st); };
+  const DUST = "minecraft:redstone_wire[east=none,north=none,power=0,south=none,west=none]";
+
+  for (let i = 0; i < width; i++) {
+    const y = 2 * i + 1;
+    // A rail (z = 0)
+    onGlass(0, y, 0, "minecraft:lever[face=floor,facing=east,powered=false]");
+    onGlass(1, y, 0, "minecraft:repeater[facing=west,delay=1,locked=false,powered=false]");
+    for (let x = 2; x <= 6; x++) onGlass(x, y, 0, DUST);
+    onGlass(7, y, 0, "minecraft:repeater[facing=west,delay=1,locked=false,powered=false]");
+    onGlass(8, y, 0, "minecraft:comparator[facing=west,mode=subtract,powered=false]");
+    onGlass(9, y, 0, DUST);
+
+    // B rail (z = 6)
+    onGlass(0, y, 6, "minecraft:lever[face=floor,facing=east,powered=false]");
+    onGlass(1, y, 6, "minecraft:repeater[facing=west,delay=1,locked=false,powered=false]");
+    for (let x = 2; x <= 6; x++) onGlass(x, y, 6, DUST);
+    onGlass(7, y, 6, "minecraft:repeater[facing=west,delay=1,locked=false,powered=false]");
+    onGlass(8, y, 6, "minecraft:comparator[facing=west,mode=subtract,powered=false]");
+    onGlass(9, y, 6, DUST);
+
+    // Planar De Morgan AND subcircuit (z = 1..5): A & B = ~(~A | ~B)
+    onGlass(2, y, 1, "minecraft:repeater[facing=north,delay=1,locked=false,powered=false]");
+    put(2, y, 2, "minecraft:orange_concrete");
+    put(3, y, 2, "minecraft:redstone_wall_torch[facing=east,lit=true]");
+    onGlass(4, y, 2, DUST);
+
+    onGlass(2, y, 5, "minecraft:repeater[facing=south,delay=1,locked=false,powered=false]");
+    put(2, y, 4, "minecraft:orange_concrete");
+    put(3, y, 4, "minecraft:redstone_wall_torch[facing=east,lit=true]");
+    onGlass(4, y, 4, DUST);
+
+    onGlass(4, y, 3, DUST);
+    onGlass(5, y, 3, "minecraft:repeater[facing=west,delay=1,locked=false,powered=false]");
+    put(6, y, 3, "minecraft:orange_concrete");
+    put(7, y, 3, "minecraft:redstone_wall_torch[facing=east,lit=true]");
+    onGlass(8, y, 3, DUST);
+    onGlass(8, y, 2, DUST);
+    onGlass(8, y, 1, "minecraft:repeater[facing=south,delay=1,locked=false,powered=false]");
+    onGlass(8, y, 4, DUST);
+    onGlass(8, y, 5, "minecraft:repeater[facing=north,delay=1,locked=false,powered=false]");
+
+    // Wire-OR both subtract outputs along x = 10 -> isolated output at (12, y, 0)
+    for (let z = 0; z <= 6; z++) onGlass(10, y, z, DUST);
+    onGlass(11, y, 0, "minecraft:repeater[facing=west,delay=1,locked=false,powered=false]");
+    onGlass(12, y, 0, DUST);
+
+    a.push([0, y, 0]);
+    b.push([0, y, 6]);
+    yPins.push([12, y, 0]);
+  }
+  return { cells, inputs: { a, b }, outputs: { y: yPins } };
+}
+"#;
 
 async fn rpc(server: &McpServer, id: u64, method: &str, params: Option<Value>) -> Value {
     let resp = server
@@ -99,10 +207,12 @@ async fn mcp_protocol_skills_discovery_and_flat_exposure() {
         Some(json!({ "uri": "nucleation://sdk/hdl.d.ts" })),
     )
     .await;
-    assert!(sdk["contents"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("place_alu"));
+    let dts = sdk["contents"][0]["text"].as_str().unwrap();
+    assert!(dts.contains("place_tile"));
+    assert!(dts.contains("register_generator"));
+    assert!(dts.contains("generate"));
+    assert!(!dts.contains("place_alu"), "hardcoded place_alu must be removed");
+    assert!(!dts.contains("place_pipe_reg"), "hardcoded place_pipe_reg must be removed");
 
     let _ = call_tool(
         &server,
@@ -114,7 +224,7 @@ async fn mcp_protocol_skills_discovery_and_flat_exposure() {
     let note = nrx.try_recv().expect("expected list_changed notification");
     assert_eq!(note.method, "notifications/tools/list_changed");
     let expanded = rpc(&server, 9, "tools/list", None).await;
-    assert!(expanded["tools"].as_array().unwrap().len() > 20);
+    assert!(expanded["tools"].as_array().unwrap().len() >= 20);
 
     // 5. Blockpedia resource lookup
     let rep = rpc(
@@ -136,58 +246,125 @@ async fn mcp_protocol_skills_discovery_and_flat_exposure() {
         state_dir: None,
     });
     let flat_tools = rpc(&flat_srv, 1, "tools/list", None).await;
-    assert!(flat_tools["tools"].as_array().unwrap().len() > 35);
+    assert!(flat_tools["tools"].as_array().unwrap().len() > 30);
 }
 
 #[tokio::test]
 async fn milestone1_build_drc_simulate_and_export_8bit_dataloop_via_mcp_only() {
     let server = McpServer::new(ServerConfig::default());
 
-    // 1. Create an HDL workspace via MCP
-    let ws = call_tool(
+    // 1. Register dynamic generators + test CRUD ops
+    let reg_latch = call_tool(
         &server,
         1,
+        "run",
+        json!({
+            "op": "hdl.register_generator",
+            "args": {
+                "name": "repeater_latch",
+                "description": "N-bit 2Y-pitch repeater-lock latch",
+                "params_schema": { "type": "object", "properties": { "width": { "type": "integer", "default": 8 } } },
+                "code": REPEATER_LATCH_GEN_JS
+            }
+        }),
+    )
+    .await;
+    assert_eq!(reg_latch["name"], "repeater_latch");
+
+    let reg_xor = call_tool(
+        &server,
+        2,
+        "run",
+        json!({
+            "op": "hdl.register_generator",
+            "args": {
+                "name": "xor_unit",
+                "description": "N-bit 2Y-pitch comparator-subtract XOR",
+                "params_schema": { "type": "object", "properties": { "width": { "type": "integer", "default": 8 } } },
+                "code": XOR_UNIT_GEN_JS
+            }
+        }),
+    )
+    .await;
+    assert_eq!(reg_xor["name"], "xor_unit");
+
+    let _ = call_tool(
+        &server,
+        3,
+        "run",
+        json!({
+            "op": "hdl.register_generator",
+            "args": {
+                "name": "temp_buf",
+                "code": "return { cells: [cell(0,0,0,'minecraft:glass'), cell(0,1,0,'minecraft:redstone_wire')] };"
+            }
+        }),
+    )
+    .await;
+    let listed = call_tool(&server, 4, "run", json!({ "op": "hdl.list_generators", "args": {} })).await;
+    assert_eq!(listed["count"], 3);
+    let fetched = call_tool(
+        &server,
+        5,
+        "run",
+        json!({ "op": "hdl.get_generator", "args": { "name": "xor_unit" } }),
+    )
+    .await;
+    assert!(fetched["code"].as_str().unwrap().contains("function generate"));
+    let removed = call_tool(
+        &server,
+        6,
+        "run",
+        json!({ "op": "hdl.remove_generator", "args": { "name": "temp_buf" } }),
+    )
+    .await;
+    assert_eq!(removed["removed"], "temp_buf");
+
+    // 2. Create an HDL workspace via MCP
+    let ws = call_tool(
+        &server,
+        7,
         "workspace",
         json!({ "action": "create", "id": "dataloop", "kind": "hdl" }),
     )
     .await;
     assert_eq!(ws["id"], "dataloop");
 
-    // 2. Build the 8-bit PipelineReg + 8-bit ALU closed accumulator dataloop via `exec` (Code Mode)
+    // 3. Build the 8-bit RepeaterLatch + 8-bit XOR closed feedback dataloop via `exec` (Code Mode)
     let build_js = r#"
-        const reg = nuc.hdl.place_pipe_reg({ name: "acc", width: 8, origin: [0, 0, 0] });
-        const alu = nuc.hdl.place_alu({ name: "add", width: 8, origin: [16, 0, 0] });
+        const reg = nuc.hdl.generate({ generator: "repeater_latch", name: "acc", params: { width: 8 }, origin: [0, 0, 0] });
+        const xor = nuc.hdl.generate({ generator: "xor_unit", name: "alu", params: { width: 8 }, origin: [10, 0, 0] });
 
-        // Forward 8-bit bus: acc.q -> add.a (direct stacked 2Y pitch)
+        // Forward 8-bit bus: acc.q -> alu.a (direct stacked 2Y pitch)
         const fwd = nuc.hdl.route_bus({
             prefix: "q_to_a",
             from: reg.outputs.q,
-            to: alu.inputs.a,
+            to: xor.inputs.a,
             x_stub_out: 2,
         });
 
-        // Feedback 8-bit bus: add.y -> acc.d (wrap cleanly around north along Z = -8!)
+        // Feedback 8-bit bus: alu.y -> acc.d (wrap cleanly around north along Z = -4!)
         const fb = nuc.hdl.route_bus({
             prefix: "y_to_d",
-            from: alu.outputs.y,
+            from: xor.outputs.y,
             to: reg.inputs.d,
-            z_lane: -8,
+            z_lane: -4,
             x_stub_out: 2,
-            x_stub_in: -4,
+            x_stub_in: -3,
         });
 
         return {
-            reg_clk: reg.inputs.clk[0],
-            alu_b: alu.inputs.b,
+            reg_en: reg.inputs.en[0],
+            alu_b: xor.inputs.b,
             acc_q: reg.outputs.q,
-            alu_y: alu.outputs.y,
+            alu_y: xor.outputs.y,
             fwd,
             fb,
         };
     "#;
     let built = call_tool(
         &server,
-        2,
+        8,
         "exec",
         json!({ "workspace": "dataloop", "code": build_js, "atomic": true }),
     )
@@ -195,21 +372,21 @@ async fn milestone1_build_drc_simulate_and_export_8bit_dataloop_via_mcp_only() {
     assert_eq!(built["ok"], true);
     let pins = &built["return"];
     println!(
-        "Built 8-bit dataloop via MCP exec: {} blocks",
+        "Built 8-bit data-driven dataloop via MCP exec: {} blocks",
         built["workspace"]["blocks"]
     );
 
-    // 3. Prove atomic rollback on deliberate collision inside `exec`
+    // 4. Prove atomic rollback on deliberate collision inside `exec`
     let bad = rpc(
         &server,
-        3,
+        9,
         "tools/call",
         Some(json!({
             "name": "exec",
             "arguments": {
                 "workspace": "dataloop",
                 "atomic": true,
-                "code": "nuc.hdl.place_alu({ name: 'collide', width: 8, origin: [16, 0, 0] });"
+                "code": "nuc.hdl.generate({ generator: 'xor_unit', name: 'collide', params: { width: 8 }, origin: [10, 0, 0] });"
             }
         })),
     )
@@ -220,10 +397,10 @@ async fn milestone1_build_drc_simulate_and_export_8bit_dataloop_via_mcp_only() {
         .unwrap()
         .contains("rolled back"));
 
-    // 4. Verify 0 crosstalk DRC & TimingBudget via `inspect`
+    // 5. Verify 0 crosstalk DRC & TimingBudget via `inspect`
     let drc = call_tool(
         &server,
-        4,
+        10,
         "inspect",
         json!({ "workspace": "dataloop", "kind": "drc" }),
     )
@@ -234,7 +411,7 @@ async fn milestone1_build_drc_simulate_and_export_8bit_dataloop_via_mcp_only() {
     );
     let timing = call_tool(
         &server,
-        5,
+        11,
         "inspect",
         json!({ "workspace": "dataloop", "kind": "timing" }),
     )
@@ -245,77 +422,87 @@ async fn milestone1_build_drc_simulate_and_export_8bit_dataloop_via_mcp_only() {
     );
     assert!(timing["nets"].as_u64().unwrap() >= 16);
 
-    // 5. Load into live mc-tick simulation & watch `acc` and `alu_y`
+    // 6. Load into live mc-tick simulation & watch `acc` and `alu_y`
     let loaded = call_tool(
         &server,
-        6,
+        12,
         "sim",
-        json!({ "workspace": "dataloop", "action": "load", "args": { "settle_ticks": 200 } }),
+        json!({ "workspace": "dataloop", "action": "load", "args": { "settle_ticks": 120 } }),
     )
     .await;
     assert_eq!(loaded["loaded"], true);
     let _ = call_tool(
         &server,
-        7,
+        13,
         "sim",
         json!({ "workspace": "dataloop", "action": "watch", "args": { "name": "acc", "pins": pins["acc_q"] } }),
     )
     .await;
     let _ = call_tool(
         &server,
-        8,
+        14,
         "sim",
         json!({ "workspace": "dataloop", "action": "watch", "args": { "name": "alu_y", "pins": pins["alu_y"] } }),
     )
     .await;
 
-    // 6. Drive ALU.B = 3 and verify live accumulation 3 -> 6 -> 9 -> 12 across 4 clock edges!
-    //    Run the 4-cycle verification loop asynchronously via MCP Tasks (`io.modelcontextprotocol/tasks`)!
+    // 7. Drive alu.b = 0x55 and verify combinational XOR output before first latch pulse
     let _ = call_tool(
         &server,
-        9,
+        15,
         "sim",
         json!({
             "workspace": "dataloop",
             "action": "set_bus",
-            "args": { "pins": pins["alu_b"], "value": 3, "settle_ticks": 120 }
+            "args": { "pins": pins["alu_b"], "value": 0x55, "settle_ticks": 80 }
         }),
     )
     .await;
 
-    // Initial combinational output before first clock edge: acc = 0, alu_y = 0 + 3 = 3!
     let init_state = call_tool(
         &server,
-        10,
+        16,
         "inspect",
         json!({ "workspace": "dataloop", "kind": "sim_state" }),
     )
     .await;
-    assert_eq!(init_state["watches"]["acc"]["value"], 0);
-    assert_eq!(init_state["watches"]["alu_y"]["value"], 3);
+    assert_eq!(init_state["watches"]["acc"]["value"], 0x00);
+    assert_eq!(init_state["watches"]["alu_y"]["value"], 0x55);
 
+    // Run 4-cycle XOR accumulation asynchronously via MCP Tasks (`io.modelcontextprotocol/tasks`):
+    // 0x00 ^ 0x55 -> 0x55; ^ 0x33 -> 0x66; ^ 0x0F -> 0x69; ^ 0x69 -> 0x00
     let sim_loop_js = r#"
         const pins = nuc.hdl.pins();
-        const clk = pins.inputs["acc.clk"][0];
+        const en = pins.inputs["acc.en"][0];
+        const b = pins.inputs["alu.b"];
         const q = pins.outputs["acc.q"];
-        const y = pins.outputs["add.y"];
+        const y = pins.outputs["alu.y"];
+        const masks = [0x55, 0x33, 0x0F, 0x69];
         const seq = [];
-        for (let cycle = 1; cycle <= 4; cycle++) {
-            nuc.sim.poke({ pos: clk, action: "use" });
-            nuc.sim.step({ ticks: 20 });
-            nuc.sim.poke({ pos: clk, action: "use" });
-            nuc.sim.step({ ticks: 120 });
+        for (let i = 0; i < masks.length; i++) {
+            nuc.sim.set_bus({ pins: b, value: masks[i], settle_ticks: 80 });
+            nuc.sim.poke({ pos: en, action: "use" });
+            nuc.sim.step({ ticks: 8 });
+            nuc.sim.poke({ pos: en, action: "use" });
+            nuc.sim.step({ ticks: 80 });
             seq.push({
-                cycle,
+                cycle: i + 1,
+                mask: masks[i],
                 acc: nuc.sim.read_bus({ pins: q }).value,
                 alu_y: nuc.sim.read_bus({ pins: y }).value,
             });
         }
+        // Leave acc latched at 0x69 (bit 0 = 1) for trace_net verification
+        nuc.sim.set_bus({ pins: b, value: 0x69, settle_ticks: 80 });
+        nuc.sim.poke({ pos: en, action: "use" });
+        nuc.sim.step({ ticks: 8 });
+        nuc.sim.poke({ pos: en, action: "use" });
+        nuc.sim.step({ ticks: 80 });
         return seq;
     "#;
     let created_task = rpc(
         &server,
-        11,
+        17,
         "tools/call",
         Some(json!({
             "name": "exec",
@@ -331,7 +518,6 @@ async fn milestone1_build_drc_simulate_and_export_8bit_dataloop_via_mcp_only() {
     assert_eq!(created_task["resultType"], "task");
     let task_id = created_task["task"]["taskId"].as_str().unwrap().to_string();
 
-    // Poll `tasks/get` (2026 GA unified retrieval) until completed
     let mut final_task = Value::Null;
     for poll in 0..200 {
         let st = rpc(&server, 100 + poll, "tasks/get", Some(json!({ "taskId": task_id }))).await;
@@ -346,25 +532,24 @@ async fn milestone1_build_drc_simulate_and_export_8bit_dataloop_via_mcp_only() {
     let seq = final_task["result"]["structuredContent"]["return"]
         .as_array()
         .expect("expected sequence array");
-    println!("Live mc-tick 8-bit dataloop sequence (B=+3): {seq:?}");
-    assert_eq!(seq[0]["acc"], 3);
-    assert_eq!(seq[1]["acc"], 6);
-    assert_eq!(seq[2]["acc"], 9);
-    assert_eq!(seq[3]["acc"], 12);
-    assert_eq!(seq[3]["alu_y"], 15);
+    println!("Live mc-tick 8-bit XOR dataloop sequence: {seq:?}");
+    assert_eq!(seq[0]["acc"], 0x55);
+    assert_eq!(seq[1]["acc"], 0x66);
+    assert_eq!(seq[2]["acc"], 0x69);
+    assert_eq!(seq[3]["acc"], 0x00);
 
-    // 7. Verify `sim.trace_net` works on a live wire (acc=12 -> bit 2 = 1 -> q_to_a_2 is ON!)
+    // 8. Verify `sim.trace_net` on live wire (acc=0x69 -> bit 0 = 1 -> q_to_a_0 is ON!)
     let trace = call_tool(
         &server,
         20,
         "sim",
-        json!({ "workspace": "dataloop", "action": "trace_net", "args": { "label": "q_to_a_2" } }),
+        json!({ "workspace": "dataloop", "action": "trace_net", "args": { "label": "q_to_a_0" } }),
     )
     .await;
     assert!(trace["on"].as_u64().unwrap() > 0);
     assert_eq!(trace["off"], 0);
 
-    // 8. Save disk session checkpoint -> reload into `dataloop_copy` -> verify identical diff!
+    // 9. Save disk session checkpoint -> reload into `dataloop_copy` -> verify identical diff!
     let tmp = std::env::temp_dir().join(format!("nucleation_mcp_e2e_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let sess_dir = tmp.join("session");
@@ -395,7 +580,7 @@ async fn milestone1_build_drc_simulate_and_export_8bit_dataloop_via_mcp_only() {
     .await;
     assert_eq!(diff["identical"], true);
 
-    // 9. Export live post-sim schematic (.litematic) + 3D mesh (.glb)
+    // 10. Export live post-sim schematic (.litematic + .schem) + 3D mesh (.glb) + PNG (+ Kitty)
     let litematic = tmp.join("dataloop_live.litematic");
     let exp_s = call_tool(
         &server,
@@ -426,7 +611,6 @@ async fn milestone1_build_drc_simulate_and_export_8bit_dataloop_via_mcp_only() {
     assert!(exp_m["bytes"].as_u64().unwrap() > 100);
     assert!(glb.exists());
 
-    // Render live post-sim glowing PNG + verify Kitty Graphics Protocol framing!
     let png = tmp.join("dataloop_live.png");
     let exp_p = call_tool(
         &server,
@@ -452,25 +636,136 @@ async fn milestone1_build_drc_simulate_and_export_8bit_dataloop_via_mcp_only() {
         .unwrap()
         .starts_with("\x1b_Ga=T,f=100,t=d,q=2,m="));
 
-    // 10. Also test pure-JSON atomic `batch` with `$steps.<id>.<path>` interpolation!
+    // 11. Test `hdl.place_tile` with BOTH inline `cells` (`rotate_y: 90`) AND a generic `.schem` file on disk!
     let _ = call_tool(
         &server,
         27,
+        "workspace",
+        json!({ "action": "create", "id": "tile_src", "kind": "schematic" }),
+    )
+    .await;
+    let _ = call_tool(
+        &server,
+        28,
+        "run",
+        json!({
+            "workspace": "tile_src",
+            "op": "schematic.set_blocks",
+            "args": {
+                "blocks": [
+                    { "pos": [10, 5, 10], "state": "minecraft:glass" },
+                    { "pos": [10, 6, 10], "state": "minecraft:lever[face=floor,facing=east,powered=false]" },
+                    { "pos": [11, 5, 10], "state": "minecraft:glass" },
+                    { "pos": [11, 6, 10], "state": "minecraft:repeater[facing=west,delay=1,locked=false,powered=false]" },
+                    { "pos": [12, 5, 10], "state": "minecraft:glass" },
+                    { "pos": [12, 6, 10], "state": "minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]" }
+                ]
+            }
+        }),
+    )
+    .await;
+    let mini_schem = tmp.join("mini_buf.schem");
+    let _ = call_tool(
+        &server,
+        29,
+        "export",
+        json!({
+            "workspace": "tile_src",
+            "kind": "schematic",
+            "args": { "path": mini_schem.display().to_string() }
+        }),
+    )
+    .await;
+    assert!(mini_schem.exists());
+
+    let _ = call_tool(
+        &server,
+        30,
+        "workspace",
+        json!({ "action": "create", "id": "tile_board", "kind": "hdl" }),
+    )
+    .await;
+    // Place inline cells with rotate_y: 90
+    let placed_inline = call_tool(
+        &server,
+        31,
+        "run",
+        json!({
+            "workspace": "tile_board",
+            "op": "hdl.place_tile",
+            "args": {
+                "name": "inline_buf",
+                "origin": [0, 0, 0],
+                "rotate_y": 90,
+                "cells": [
+                    { "pos": [0, 0, 0], "state": "minecraft:glass" },
+                    { "pos": [0, 1, 0], "state": "minecraft:lever[face=floor,facing=east,powered=false]" },
+                    { "pos": [1, 0, 0], "state": "minecraft:glass" },
+                    { "pos": [1, 1, 0], "state": "minecraft:repeater[facing=west,delay=1,locked=false,powered=false]" },
+                    { "pos": [2, 0, 0], "state": "minecraft:glass" },
+                    { "pos": [2, 1, 0], "state": "minecraft:redstone_wire" }
+                ],
+                "inputs": { "a": [[0, 1, 0]] },
+                "outputs": { "y": [[2, 1, 0]] }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(placed_inline["blocks"], 6);
+    // Rotated 90 deg CW: (2, 1, 0) -> (0, 1, 2)
+    assert_eq!(placed_inline["outputs"]["y"][0], json!([0, 1, 2]));
+
+    // Place generic `.schem` file from disk with normalize_origin=true
+    let placed_file = call_tool(
+        &server,
+        32,
+        "run",
+        json!({
+            "workspace": "tile_board",
+            "op": "hdl.place_tile",
+            "args": {
+                "name": "disk_buf",
+                "path": mini_schem.display().to_string(),
+                "normalize_origin": true,
+                "origin": [10, 0, 0],
+                "inputs": { "a": [[0, 1, 0]] },
+                "outputs": { "y": [[2, 1, 0]] }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(placed_file["blocks"], 6);
+    assert_eq!(placed_file["inputs"]["a"][0], json!([10, 1, 0]));
+    assert_eq!(placed_file["outputs"]["y"][0], json!([12, 1, 0]));
+
+    let tile_drc = call_tool(
+        &server,
+        33,
+        "inspect",
+        json!({ "workspace": "tile_board", "kind": "drc" }),
+    )
+    .await;
+    assert_eq!(tile_drc["clean"], true, "expected 0 crosstalk on tile_board: {tile_drc}");
+
+    // 12. Pure-JSON atomic `batch` with `hdl.generate` + `$steps.<id>.<path>` interpolation!
+    let _ = call_tool(
+        &server,
+        34,
         "workspace",
         json!({ "action": "create", "id": "batch_demo", "kind": "hdl" }),
     )
     .await;
     let batch_res = call_tool(
         &server,
-        28,
+        35,
         "batch",
         json!({
             "workspace": "batch_demo",
             "atomic": true,
             "steps": [
-                { "id": "r", "op": "hdl.place_pipe_reg", "args": { "name": "r", "width": 4, "origin": [0, 0, 0] } },
-                { "id": "a", "op": "hdl.place_alu", "args": { "name": "a", "width": 4, "origin": [14, 0, 0] } },
-                { "id": "w", "op": "hdl.route_bus", "args": { "prefix": "rq", "from": "$steps.r.outputs.q", "to": "$steps.a.inputs.a" } },
+                { "id": "r", "op": "hdl.generate", "args": { "generator": "repeater_latch", "name": "r", "params": { "width": 4 }, "origin": [0, 0, 0] } },
+                { "id": "x", "op": "hdl.generate", "args": { "generator": "xor_unit", "name": "x", "params": { "width": 4 }, "origin": [10, 0, 0] } },
+                { "id": "w", "op": "hdl.route_bus", "args": { "prefix": "rq", "from": "$steps.r.outputs.q", "to": "$steps.x.inputs.a" } },
                 { "id": "d", "op": "hdl.drc", "args": {} }
             ]
         }),

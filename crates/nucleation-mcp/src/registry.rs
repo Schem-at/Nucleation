@@ -21,7 +21,7 @@ pub type OpHandler =
 /// Specification for one registered Nucleation operation.
 #[derive(Clone)]
 pub struct OpSpec {
-    /// Dot-namespaced operation name, e.g. `"hdl.place_alu"`, `"sim.step"`.
+    /// Dot-namespaced operation name, e.g. `"hdl.generate"`, `"hdl.place_tile"`, `"sim.step"`.
     pub name: &'static str,
     /// Domain prefix, e.g. `"hdl"`, `"sim"`, `"schematic"`, `"export"`, `"blockpedia"`.
     pub domain: &'static str,
@@ -259,7 +259,7 @@ impl OpRegistry {
         out
     }
 
-    /// Resolve a flat tool name (`hdl_place_alu`) back to its canonical dot name (`hdl.place_alu`).
+    /// Resolve a flat tool name (`hdl_place_tile`) back to its canonical dot name (`hdl.place_tile`).
     pub fn resolve_flat_name(&self, flat: &str) -> Option<&OpSpec> {
         if let Some(op) = self.ops.get(flat) {
             return Some(op);

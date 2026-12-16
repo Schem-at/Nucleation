@@ -1,6 +1,6 @@
 //! Integration tests covering:
-//! 1. `--state-dir` persistence round-trip (workspaces, HDL pins/instances, schematics,
-//!    named checkpoints, cross-workspace dependencies, and coordination notes).
+//! 1. `--state-dir` persistence round-trip (workspaces, dynamic JS generators, HDL pins/instances,
+//!    schematics, named checkpoints, cross-workspace dependencies, and coordination notes).
 //! 2. HTTP workbench endpoints:
 //!    - `GET /api/workspaces/{id}/export?format=schem|litematic`
 //!    - `POST /api/workspaces/import?name=...&format=...&resolution=...` (schematic + OBJ mesh)
@@ -13,6 +13,25 @@ use serde_json::{json, Value};
 
 #[cfg(feature = "http")]
 use nucleation_mcp::session::WorkspaceEvent;
+
+const BUFFER_BUS_GEN_JS: &str = r#"
+const width = params.width || 4;
+const cells = [];
+const a = [];
+const y = [];
+for (let i = 0; i < width; i++) {
+  const py = 2 * i + 1;
+  cells.push(cell(0, py - 1, 0, "minecraft:glass"));
+  cells.push(cell(0, py, 0, "minecraft:lever[face=floor,facing=east,powered=false]"));
+  cells.push(cell(1, py - 1, 0, "minecraft:glass"));
+  cells.push(cell(1, py, 0, "minecraft:repeater[facing=west,delay=1,locked=false,powered=false]"));
+  cells.push(cell(2, py - 1, 0, "minecraft:glass"));
+  cells.push(cell(2, py, 0, "minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]"));
+  a.push([0, py, 0]);
+  y.push([2, py, 0]);
+}
+return { cells, inputs: { a }, outputs: { y } };
+"#;
 
 async fn call_as(
     server: &McpServer,
@@ -71,6 +90,24 @@ async fn state_dir_persistence_round_trip_restores_workspaces_checkpoints_and_no
             ..ServerConfig::default()
         });
 
+        // 0. Register a dynamic JS generator (must persist across restart!)
+        call_as(
+            &server,
+            "agent-a",
+            0,
+            "run",
+            json!({
+                "op": "hdl.register_generator",
+                "args": {
+                    "name": "buffer_bus",
+                    "description": "N-bit 2Y-pitch repeater buffer bus",
+                    "params_schema": { "type": "object", "properties": { "width": { "type": "integer", "default": 4 } } },
+                    "code": BUFFER_BUS_GEN_JS
+                }
+            }),
+        )
+        .await;
+
         // 1. HDL workspace with exported ports, two checkpoints, and a coordination note
         call_as(
             &server,
@@ -79,9 +116,9 @@ async fn state_dir_persistence_round_trip_restores_workspaces_checkpoints_and_no
             "workspace",
             json!({
                 "action": "create",
-                "id": "mod_alu",
+                "id": "mod_buf",
                 "kind": "hdl",
-                "description": "4-bit ALU persisted test"
+                "description": "4-bit buffer persisted test"
             }),
         )
         .await;
@@ -92,9 +129,9 @@ async fn state_dir_persistence_round_trip_restores_workspaces_checkpoints_and_no
             2,
             "run",
             json!({
-                "workspace": "mod_alu",
-                "op": "hdl.place_alu",
-                "args": { "name": "core", "width": 4, "origin": [0, 0, 0] }
+                "workspace": "mod_buf",
+                "op": "hdl.generate",
+                "args": { "generator": "buffer_bus", "name": "core", "params": { "width": 4 }, "origin": [0, 0, 0] }
             }),
         )
         .await;
@@ -104,7 +141,7 @@ async fn state_dir_persistence_round_trip_restores_workspaces_checkpoints_and_no
             3,
             "run",
             json!({
-                "workspace": "mod_alu",
+                "workspace": "mod_buf",
                 "op": "hdl.export_port",
                 "args": { "name": "a", "direction": "in", "from_instance": "core", "from_port": "a" }
             }),
@@ -116,7 +153,7 @@ async fn state_dir_persistence_round_trip_restores_workspaces_checkpoints_and_no
             4,
             "run",
             json!({
-                "workspace": "mod_alu",
+                "workspace": "mod_buf",
                 "op": "hdl.export_port",
                 "args": { "name": "y", "direction": "out", "from_instance": "core", "from_port": "y" }
             }),
@@ -128,7 +165,7 @@ async fn state_dir_persistence_round_trip_restores_workspaces_checkpoints_and_no
             "agent-a",
             5,
             "inspect",
-            json!({ "workspace": "mod_alu", "kind": "summary" }),
+            json!({ "workspace": "mod_buf", "kind": "summary" }),
         )
         .await;
         alu_v1_blocks = sum_v1["blocks"].as_u64().unwrap();
@@ -139,7 +176,7 @@ async fn state_dir_persistence_round_trip_restores_workspaces_checkpoints_and_no
             "agent-a",
             6,
             "workspace",
-            json!({ "action": "snapshot", "id": "mod_alu", "label": "v1" }),
+            json!({ "action": "snapshot", "id": "mod_buf", "label": "v1" }),
         )
         .await;
 
@@ -150,7 +187,7 @@ async fn state_dir_persistence_round_trip_restores_workspaces_checkpoints_and_no
             7,
             "run",
             json!({
-                "workspace": "mod_alu",
+                "workspace": "mod_buf",
                 "op": "hdl.put_block",
                 "args": { "pos": [-5, 0, -5], "state": "minecraft:gold_block" }
             }),
@@ -161,7 +198,7 @@ async fn state_dir_persistence_round_trip_restores_workspaces_checkpoints_and_no
             "agent-a",
             8,
             "inspect",
-            json!({ "workspace": "mod_alu", "kind": "summary" }),
+            json!({ "workspace": "mod_buf", "kind": "summary" }),
         )
         .await;
         alu_v2_blocks = sum_v2["blocks"].as_u64().unwrap();
@@ -172,7 +209,7 @@ async fn state_dir_persistence_round_trip_restores_workspaces_checkpoints_and_no
             "agent-a",
             9,
             "workspace",
-            json!({ "action": "snapshot", "id": "mod_alu", "label": "v2" }),
+            json!({ "action": "snapshot", "id": "mod_buf", "label": "v2" }),
         )
         .await;
 
@@ -183,11 +220,11 @@ async fn state_dir_persistence_round_trip_restores_workspaces_checkpoints_and_no
             "workspace",
             json!({
                 "action": "post_note",
-                "id": "mod_alu",
+                "id": "mod_buf",
                 "topic": "ready",
                 "status": "verified",
                 "snapshot": "v1",
-                "body": "4-bit ALU ready for integration"
+                "body": "4-bit buffer ready for integration"
             }),
         )
         .await;
@@ -238,7 +275,7 @@ async fn state_dir_persistence_round_trip_restores_workspaces_checkpoints_and_no
         vox_blocks = vox_sum["blocks"].as_u64().unwrap();
         assert_eq!(vox_blocks, 32);
 
-        // 3. Downstream workspace with cross-workspace dependency on mod_alu@v1
+        // 3. Downstream workspace with cross-workspace dependency on mod_buf@v1
         call_as(
             &server,
             "agent-c",
@@ -256,8 +293,8 @@ async fn state_dir_persistence_round_trip_restores_workspaces_checkpoints_and_no
                 "workspace": "top_board",
                 "op": "hdl.place_workspace",
                 "args": {
-                    "name": "u_alu",
-                    "source_workspace": "mod_alu",
+                    "name": "u_buf",
+                    "source_workspace": "mod_buf",
                     "snapshot": "v1",
                     "origin": [10, 0, 0]
                 }
@@ -309,19 +346,37 @@ async fn state_dir_persistence_round_trip_restores_workspaces_checkpoints_and_no
         .iter()
         .filter_map(|w| w["id"].as_str())
         .collect();
-    assert_eq!(ids, vec!["mod_alu", "top_board", "vox_pad"]);
+    assert_eq!(ids, vec!["mod_buf", "top_board", "vox_pad"]);
 
-    // Verify mod_alu blocks, pins, checkpoints, and checkpoint restore
+    // Verify registered dynamic generator survived `--state-dir` reload and executes cleanly!
+    let gens = call_as(&restored, "verifier", 100, "run", json!({ "op": "hdl.list_generators", "args": {} })).await;
+    assert_eq!(gens["count"], 1);
+    assert_eq!(gens["generators"][0]["name"], "buffer_bus");
+    let gen_after_restart = call_as(
+        &restored,
+        "verifier",
+        101,
+        "run",
+        json!({
+            "workspace": "top_board",
+            "op": "hdl.generate",
+            "args": { "generator": "buffer_bus", "name": "post_restart_buf", "params": { "width": 2 }, "origin": [30, 0, 0] }
+        }),
+    )
+    .await;
+    assert_eq!(gen_after_restart["blocks"], 12);
+
+    // Verify mod_buf blocks, pins, checkpoints, and checkpoint restore
     let alu_sum = call_as(
         &restored,
         "verifier",
         2,
         "inspect",
-        json!({ "workspace": "mod_alu", "kind": "summary" }),
+        json!({ "workspace": "mod_buf", "kind": "summary" }),
     )
     .await;
     assert_eq!(alu_sum["blocks"].as_u64().unwrap(), alu_v2_blocks);
-    assert_eq!(alu_sum["description"], "4-bit ALU persisted test");
+    assert_eq!(alu_sum["description"], "4-bit buffer persisted test");
     let ckpts: Vec<&str> = alu_sum["checkpoints"]
         .as_array()
         .unwrap()
@@ -335,7 +390,7 @@ async fn state_dir_persistence_round_trip_restores_workspaces_checkpoints_and_no
         "verifier",
         3,
         "inspect",
-        json!({ "workspace": "mod_alu", "kind": "pins" }),
+        json!({ "workspace": "mod_buf", "kind": "pins" }),
     )
     .await;
     assert_eq!(alu_pins["inputs"]["a"].as_array().unwrap().len(), 4);
@@ -347,7 +402,7 @@ async fn state_dir_persistence_round_trip_restores_workspaces_checkpoints_and_no
         "verifier",
         4,
         "workspace",
-        json!({ "action": "restore", "id": "mod_alu", "label": "v1" }),
+        json!({ "action": "restore", "id": "mod_buf", "label": "v1" }),
     )
     .await;
     assert_eq!(restored_v1["blocks"].as_u64().unwrap(), alu_v1_blocks);
@@ -365,7 +420,7 @@ async fn state_dir_persistence_round_trip_restores_workspaces_checkpoints_and_no
     assert_eq!(vox_sum["bounds"]["min"], json!([-2, 0, -2]));
     assert_eq!(vox_sum["bounds"]["max"], json!([1, 1, 1]));
 
-    // Verify top_board blocks and cross-workspace dependency lineage
+    // Verify top_board blocks (including post_restart_buf) and cross-workspace dependency lineage
     let top_sum = call_as(
         &restored,
         "verifier",
@@ -374,7 +429,7 @@ async fn state_dir_persistence_round_trip_restores_workspaces_checkpoints_and_no
         json!({ "workspace": "top_board", "kind": "summary" }),
     )
     .await;
-    assert_eq!(top_sum["blocks"].as_u64().unwrap(), top_blocks);
+    assert_eq!(top_sum["blocks"].as_u64().unwrap(), top_blocks + 12);
     let lin = call_as(
         &restored,
         "verifier",
@@ -383,7 +438,7 @@ async fn state_dir_persistence_round_trip_restores_workspaces_checkpoints_and_no
         json!({ "workspace": "top_board", "kind": "lineage" }),
     )
     .await;
-    assert_eq!(lin["dependsOn"][0]["sourceWorkspace"], "mod_alu");
+    assert_eq!(lin["dependsOn"][0]["sourceWorkspace"], "mod_buf");
     assert_eq!(lin["dependsOn"][0]["sourceSnapshot"], "v1");
 
     // Verify coordination notes survived and ID counter stays monotonic
@@ -396,13 +451,13 @@ async fn state_dir_persistence_round_trip_restores_workspaces_checkpoints_and_no
     )
     .await;
     assert_eq!(notes["count"], 1);
-    assert_eq!(notes["notes"][0]["body"], "4-bit ALU ready for integration");
+    assert_eq!(notes["notes"][0]["body"], "4-bit buffer ready for integration");
     let next_note = call_as(
         &restored,
         "verifier",
         9,
         "workspace",
-        json!({ "action": "post_note", "id": "mod_alu", "body": "post-restart note" }),
+        json!({ "action": "post_note", "id": "mod_buf", "body": "post-restart note" }),
     )
     .await;
     assert!(next_note["id"].as_u64().unwrap() > first_note_id);
@@ -489,9 +544,20 @@ mod http_tests {
         call_as(
             &server,
             "builder",
+            0,
+            "run",
+            json!({
+                "op": "hdl.register_generator",
+                "args": { "name": "buffer_bus", "code": BUFFER_BUS_GEN_JS }
+            }),
+        )
+        .await;
+        call_as(
+            &server,
+            "builder",
             1,
             "workspace",
-            json!({ "action": "create", "id": "alu_src", "kind": "hdl" }),
+            json!({ "action": "create", "id": "buf_src", "kind": "hdl" }),
         )
         .await;
         call_as(
@@ -500,15 +566,15 @@ mod http_tests {
             2,
             "run",
             json!({
-                "workspace": "alu_src",
-                "op": "hdl.place_alu",
-                "args": { "name": "core", "width": 4, "origin": [0, 0, 0] }
+                "workspace": "buf_src",
+                "op": "hdl.generate",
+                "args": { "generator": "buffer_bus", "name": "core", "params": { "width": 4 }, "origin": [0, 0, 0] }
             }),
         )
         .await;
         let expected_blocks = server
             .sessions
-            .with_ws("alu_src", |w| Ok(w.block_count()))
+            .with_ws("buf_src", |w| Ok(w.block_count()))
             .unwrap();
         assert!(expected_blocks > 20);
 
@@ -516,7 +582,7 @@ mod http_tests {
 
         // 1. Export as .schem (Sponge)
         let exp_schem =
-            http_request(addr, "GET", "/api/workspaces/alu_src/export?format=schem", None).await;
+            http_request(addr, "GET", "/api/workspaces/buf_src/export?format=schem", None).await;
         assert_eq!(exp_schem.status, 200);
         assert_eq!(
             exp_schem.headers.get("content-type").map(String::as_str),
@@ -527,7 +593,7 @@ mod http_tests {
                 .headers
                 .get("content-disposition")
                 .map(String::as_str),
-            Some("attachment; filename=\"alu_src.schem\"")
+            Some("attachment; filename=\"buf_src.schem\"")
         );
         assert!(!exp_schem.body.is_empty());
 
@@ -535,14 +601,14 @@ mod http_tests {
         let exp_lit = http_request(
             addr,
             "GET",
-            "/api/workspaces/alu_src/export?format=litematic",
+            "/api/workspaces/buf_src/export?format=litematic",
             None,
         )
         .await;
         assert_eq!(exp_lit.status, 200);
         assert_eq!(
             exp_lit.headers.get("content-disposition").map(String::as_str),
-            Some("attachment; filename=\"alu_src.litematic\"")
+            Some("attachment; filename=\"buf_src.litematic\"")
         );
         assert!(!exp_lit.body.is_empty());
 
@@ -644,9 +710,20 @@ f 4 8 5 1
         call_as(
             &server,
             "drc-test",
+            0,
+            "run",
+            json!({
+                "op": "hdl.register_generator",
+                "args": { "name": "buffer_bus", "code": BUFFER_BUS_GEN_JS }
+            }),
+        )
+        .await;
+        call_as(
+            &server,
+            "drc-test",
             1,
             "workspace",
-            json!({ "action": "create", "id": "clean_alu", "kind": "hdl" }),
+            json!({ "action": "create", "id": "clean_buf", "kind": "hdl" }),
         )
         .await;
         call_as(
@@ -655,9 +732,9 @@ f 4 8 5 1
             2,
             "run",
             json!({
-                "workspace": "clean_alu",
-                "op": "hdl.place_alu",
-                "args": { "name": "core", "width": 4, "origin": [0, 0, 0] }
+                "workspace": "clean_buf",
+                "op": "hdl.generate",
+                "args": { "generator": "buffer_bus", "name": "core", "params": { "width": 4 }, "origin": [0, 0, 0] }
             }),
         )
         .await;
@@ -667,7 +744,7 @@ f 4 8 5 1
             3,
             "run",
             json!({
-                "workspace": "clean_alu",
+                "workspace": "clean_buf",
                 "op": "hdl.export_port",
                 "args": { "name": "a", "direction": "in", "from_instance": "core", "from_port": "a" }
             }),
@@ -679,7 +756,7 @@ f 4 8 5 1
             4,
             "run",
             json!({
-                "workspace": "clean_alu",
+                "workspace": "clean_buf",
                 "op": "hdl.export_port",
                 "args": { "name": "y", "direction": "out", "from_instance": "core", "from_port": "y" }
             }),
@@ -745,10 +822,10 @@ f 4 8 5 1
         let addr = spawn_test_http(server.clone()).await;
 
         // Clean HDL DRC payload
-        let clean_resp = http_request(addr, "GET", "/api/workspaces/clean_alu/drc", None).await;
+        let clean_resp = http_request(addr, "GET", "/api/workspaces/clean_buf/drc", None).await;
         assert_eq!(clean_resp.status, 200);
         let clean: Value = serde_json::from_slice(&clean_resp.body).unwrap();
-        assert_eq!(clean["workspace"], "clean_alu");
+        assert_eq!(clean["workspace"], "clean_buf");
         assert_eq!(clean["clean"], true);
         assert_eq!(clean["issueCount"], 0);
         assert_eq!(clean["issues"].as_array().unwrap().len(), 0);

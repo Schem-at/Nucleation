@@ -3,10 +3,11 @@
 Interactive **MCP 2026-07-28** server & progressive live 3D studio for Nucleation (Redstone HDL, `mc-tick` simulation, SDF worldgen, parametric shapes/brushes, mesh voxelization, multi-agent composition, and `@openschematic/renderer` live streaming).
 
 ## Features
+- **100% Data-Driven Redstone HDL:** Register dynamic procedural JS tile generators (`hdl.register_generator` / `hdl.generate`), place arbitrary inline block tiles or schematic files on disk (`hdl.place_tile`), route 3D buses (`hdl.route_bus`, `hdl.route_path`, `hdl.glow_riser_up`, `hdl.spiral_drop_down`), compose workspaces (`hdl.export_port`, `hdl.place_workspace`, `hdl.sync_workspace`), and verify with 3D crosstalk DRC (`hdl.drc`) and `TimingBudget` (`hdl.timing`).
 - **Code Execution with MCP (`exec`):** Sandboxed QuickJS runtime (`rquickjs`) bound directly to `nuc.hdl.*`, `nuc.sim.*`, `nuc.sdf.*`, `nuc.building.*`, `nuc.voxelize.*`, `nuc.schematic.*`, `nuc.collab.*`, `nuc.export.*`, `nuc.render.*`, `nuc.blockpedia.*` with atomic rollback on error.
 - **Skills over MCP (`io.modelcontextprotocol/skills`, SEP-2640)** & **Async MCP Tasks (`io.modelcontextprotocol/tasks`, 2026 GA)**.
 - **Dual Exposure:** `--exposure compact` (8 lean tools + progressive `catalog` discovery) or `--exposure flat` (ideal for `openai/mcpfs`).
-- **Workspace Persistence (`--state-dir`):** Atomically saves workspaces, HDL boards, schematics, named checkpoints, cross-workspace dependencies, and coordination notes to `<state-dir>/session.json` and automatically restores them on restart.
+- **Workspace Persistence (`--state-dir`):** Atomically saves workspaces, dynamic JS generators, HDL boards, schematics, named checkpoints, cross-workspace dependencies, and coordination notes to `<state-dir>/session.json` and automatically restores them on restart.
 - **Progressive Live 3D Web UI (`@openschematic/renderer`):** Streams 16×16×16 chunk deltas over SSE `/events` directly into `SchematicViewer.applySimulationDiff`, with interactive `mc-tick` stepping, 3D block picking/poking, checkpoint time-scrubbing, cross-project lineage sync, DRC inspection, schematic/mesh import & export, and a live JS/SDF playground.
 
 ## Quickstart
