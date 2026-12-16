@@ -593,7 +593,7 @@ fn generate(width: usize) -> Result<Tile, HdlError> {
     // Left disable  = `!(enable & !right)` = `!enable | right`
     // Right disable = `!(enable & right)`  = `!enable | !right`
     b.pin("enable", (x_gate - 4, -4, ZL - 5), "west")?;
-    b.pin("right", (x_gate - 4, -4, ZR + 5), "west")?;
+    b.pin("right", (x_gate - 4, -4, ZR + 5), "south")?;
 
     // `!enable` spine at `x = x_gate - 2, y = -4` from `ZL - 3` to `ZR - 2`:
     b.on((x_gate - 3, -4, ZL - 5), &repeater("west"))?;

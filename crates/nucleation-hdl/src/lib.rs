@@ -47,7 +47,7 @@ pub mod verify;
 use std::collections::HashMap;
 
 pub use hardware::{
-    Alu, Banked, BarrelDisplay, BarrelShifter, Bitwise, Cache, CachePhys, CarryCancelAdder,
+    Alu, Banked, BarrelDisplay, BarrelShifter, Bitwise, Cache, CachePhys, CarryCancelAdder, Clz32,
     ControlRom, FwdMux, FwdMux32, Hardware, InlineImmGen32, Lookup, Memory, MmioBarrelDisplay64,
     MmioDisplay64, Mul32, Multiplier, Oscillator, Parallel, PipelineReg, RegEq5, RegisterStrip,
     ShiftDisplay, Tile, VerticalBus, WordMux,
@@ -58,6 +58,10 @@ pub use layout::{
 };
 pub use logic::Value;
 pub use pla::Build;
+pub use routing::{
+    AutoBoardPlanner, AutoPlanReport, BusNetSpec, BusRouteMode, CandidateSummary, MacroSpec,
+    PlanObjective, PlannedBoard,
+};
 
 /// Everything that can go wrong between BLIF text and placed geometry.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -13,11 +13,17 @@
 //! - [`drc`]: 3D physical crosstalk DRC ([`drc::check_crosstalk`]) and 3D board floorplan
 //!   accounting ([`drc::BoardPlanner`]).
 
+pub mod autoplan;
 pub mod board;
 pub mod drc;
 pub mod patterns;
 pub mod timing;
 pub mod vertical;
+
+pub use autoplan::{
+    AutoBoardPlanner, AutoPlanReport, BusNetSpec, BusRouteMode, CandidateSummary, MacroSpec,
+    PlanObjective, PlannedBoard,
+};
 
 pub use board::{
     mirror, push_stair, repeater_delay, BoardRouter, DEFAULT_SPAN, FLOOR, GLASS, GLOWSTONE, SOLID,

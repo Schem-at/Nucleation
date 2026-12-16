@@ -11,6 +11,7 @@ mod bitwise;
 mod cache;
 mod cache_phys;
 mod cca;
+mod clz;
 mod control;
 mod control_rom;
 mod display;
@@ -39,6 +40,7 @@ pub use bitwise::Bitwise;
 pub use cache::Cache;
 pub use cache_phys::CachePhys;
 pub use cca::CarryCancelAdder;
+pub use clz::Clz32;
 pub use control_rom::ControlRom;
 pub use display::ShiftDisplay;
 pub use fwd_mux32::{FwdMux, FwdMux32, RegEq5};
@@ -62,7 +64,7 @@ pub use vertical_bus::VerticalBus;
 pub type Point = (i32, i32, i32);
 
 /// Physical component with named buses. All bits are least significant first.
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Tile {
     /// Blocks and any associated comparator state.
     pub build: Build,

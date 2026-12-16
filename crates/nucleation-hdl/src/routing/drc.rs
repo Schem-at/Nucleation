@@ -101,11 +101,16 @@ pub fn check_crosstalk(tile: &Tile) -> Vec<CrosstalkIssue> {
     for (&p, state) in cells {
         let (x, y, z) = p;
 
-        // 1. Wall-torch upward bleed into an opaque solid block directly above.
+        // 1. Wall-torch upward bleed into an opaque solid block directly above
+        //    (exempting the intentional `wall_torch -> solid_block -> standing redstone_torch`
+        //    vertical inverter tower used in Memory and ROM decoders).
         if state.starts_with("minecraft:redstone_wall_torch") {
             let above = (x, y + 1, z);
             if let Some(above_state) = cells.get(&above) {
-                if is_solid_opaque(above_state) {
+                let intentional_tower = cells
+                    .get(&(x, y + 2, z))
+                    .is_some_and(|s| s.starts_with("minecraft:redstone_torch["));
+                if is_solid_opaque(above_state) && !intentional_tower {
                     issues.push(CrosstalkIssue {
                         kind: CrosstalkKind::TorchUpwardBleed,
                         pos: p,

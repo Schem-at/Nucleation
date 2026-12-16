@@ -461,6 +461,24 @@ impl BoardRouter {
         Ok(timing)
     }
 
+    /// Route an N-bit parallel bus along per-bit 3D waypoint lists using strength-exact
+    /// 15-block repeater spacing, recording each bit's [`NetTiming`] as `{prefix}_{bit}`
+    /// and returning the vector of per-bit timings.
+    pub fn route_bus(
+        &mut self,
+        prefix: &str,
+        bit_paths: &[Vec<Point>],
+        first: bool,
+        last: bool,
+    ) -> Result<Vec<NetTiming>, HdlError> {
+        let mut timings = Vec::with_capacity(bit_paths.len());
+        for (bit, pts) in bit_paths.iter().enumerate() {
+            let label = format!("{prefix}_{bit}");
+            timings.push(self.path(&label, pts, first, last)?);
+        }
+        Ok(timings)
+    }
+
     /// Wire-OR a branch onto an existing `DUST` cell `target` using strength-exact 15-block
     /// spacing. `points` must end 1 block adjacent to `target` along the entry direction so
     /// the final repeater drives `target`.
