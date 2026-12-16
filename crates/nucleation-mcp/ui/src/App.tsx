@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   createSnapshot,
+  exportWorkspace,
   getHistory,
   getLineage,
   getNotes,
   getStats,
+  importWorkspace,
   listWorkspaces,
   redoWorkspace,
   restoreSnapshot,
+  setSimBus,
   simLoad,
   simPoke,
   simSettle,
@@ -59,7 +62,10 @@ export function App() {
     Record<string, Record<string, { value: number; hex: string; width: number }>>
   >({});
   const [toast, setToast] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const [importResolution, setImportResolution] = useState<number>(48);
+  const [importing, setImporting] = useState(false);
   const toastTimerRef = useRef<number | null>(null);
+  const mobileImportRef = useRef<HTMLInputElement | null>(null);
 
   const showToast = useCallback((kind: "ok" | "err", text: string) => {
     setToast({ kind, text });
@@ -264,6 +270,46 @@ export function App() {
     }
   };
 
+  const handleSetSimBus = async (
+    busName: string,
+    pins: [number, number, number][],
+    value: number,
+  ) => {
+    if (!selectedId) return;
+    try {
+      await setSimBus(selectedId, pins, value, 40);
+      await refreshMetadata();
+      showToast("ok", `Set ${busName} = ${value} (0x${value.toString(16)})`);
+    } catch (err) {
+      showToast("err", err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleImportFile = async (file: File) => {
+    if (importing) return;
+    setImporting(true);
+    try {
+      const res = await importWorkspace(file, importResolution);
+      await refreshMetadata();
+      setSelectedId(res.id);
+      setMobileSheet("none");
+      showToast("ok", `Imported ${res.id} (${res.blocks.toLocaleString()} blks)`);
+    } catch (err) {
+      showToast("err", err instanceof Error ? err.message : String(err));
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const handleExportWorkspace = async (wsId: string, format: "schem" | "litematic") => {
+    try {
+      await exportWorkspace(wsId, format);
+      showToast("ok", `Exported ${wsId}.${format}`);
+    } catch (err) {
+      showToast("err", err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const handleWorkspaceMutated = async (id: string) => {
     setSelectedId(id);
     await refreshMetadata();
@@ -341,6 +387,11 @@ export function App() {
         workspaces={workspaces}
         selectedId={selectedId}
         lineage={lineage}
+        importResolution={importResolution}
+        importing={importing}
+        onImportResolutionChange={setImportResolution}
+        onImportFile={handleImportFile}
+        onExportWorkspace={handleExportWorkspace}
         onSelect={handleSelectWorkspace}
         onRestoreSnapshot={handleRestoreSnapshot}
         onCreateSnapshot={handleCreateSnapshot}
@@ -351,6 +402,8 @@ export function App() {
         workspace={selectedWs}
         liveMode={liveMode}
         theme={theme}
+        importResolution={importResolution}
+        importing={importing}
         onToggleLiveMode={setLiveMode}
         onUndo={handleUndo}
         onRedo={handleRedo}
@@ -358,6 +411,9 @@ export function App() {
         onSimStep={handleSimStep}
         onSimSettle={handleSimSettle}
         onSimPoke={handleSimPoke}
+        onSetSimBus={handleSetSimBus}
+        onImportFile={handleImportFile}
+        onExportWorkspace={handleExportWorkspace}
         latestEvent={latestEvent}
         watches={selectedId ? (watchesByWs[selectedId] ?? {}) : {}}
       />
@@ -388,6 +444,30 @@ export function App() {
             <div className="nuc-mobile-sheet-head">
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                 <span className="nuc-label">{sheetTitle[mobileSheet]}</span>
+                {mobileSheet === "projects" && (
+                  <>
+                    <button
+                      type="button"
+                      className="nuc-btn"
+                      style={{ height: 24, padding: "0 8px", fontSize: 10.5 }}
+                      disabled={importing}
+                      onClick={() => mobileImportRef.current?.click()}
+                    >
+                      {importing ? "…" : "Import"}
+                    </button>
+                    <input
+                      ref={mobileImportRef}
+                      type="file"
+                      accept=".schem,.litematic,.schematic,.glb,.obj"
+                      style={{ display: "none" }}
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        e.target.value = "";
+                        if (f) void handleImportFile(f);
+                      }}
+                    />
+                  </>
+                )}
                 {(mobileSheet === "history" || mobileSheet === "stats") && (
                   <div className="nuc-seg">
                     <button
@@ -423,6 +503,11 @@ export function App() {
                   workspaces={workspaces}
                   selectedId={selectedId}
                   lineage={lineage}
+                  importResolution={importResolution}
+                  importing={importing}
+                  onImportResolutionChange={setImportResolution}
+                  onImportFile={handleImportFile}
+                  onExportWorkspace={handleExportWorkspace}
                   onSelect={handleSelectWorkspace}
                   onRestoreSnapshot={handleRestoreSnapshot}
                   onCreateSnapshot={handleCreateSnapshot}

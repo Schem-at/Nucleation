@@ -1,26 +1,39 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { LineageResponse, WorkspaceSummary } from "../types";
 
 interface WorkspaceSidebarProps {
   workspaces: WorkspaceSummary[];
   selectedId: string | null;
   lineage: LineageResponse | null;
+  importResolution: number;
+  importing: boolean;
+  onImportResolutionChange: (res: number) => void;
+  onImportFile: (file: File) => Promise<void>;
+  onExportWorkspace: (workspaceId: string, format: "schem" | "litematic") => Promise<void>;
   onSelect: (id: string) => void;
   onRestoreSnapshot: (workspaceId: string, label: string) => Promise<void>;
   onCreateSnapshot: (workspaceId: string, label: string) => Promise<void>;
   onSyncDependency: (workspaceId: string, instanceName: string) => Promise<void>;
 }
 
+const MESH_RES_OPTIONS = [24, 32, 48, 64, 96] as const;
+
 export function WorkspaceSidebar({
   workspaces,
   selectedId,
   lineage,
+  importResolution,
+  importing,
+  onImportResolutionChange,
+  onImportFile,
+  onExportWorkspace,
   onSelect,
   onRestoreSnapshot,
   onCreateSnapshot,
   onSyncDependency,
 }: WorkspaceSidebarProps) {
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const maxBlocks = Math.max(1, ...workspaces.map((w) => w.blocks));
 
   async function runBusy(key: string, fn: () => Promise<void>) {
@@ -36,8 +49,46 @@ export function WorkspaceSidebar({
   return (
     <aside className="nuc-rail">
       <div className="nuc-rail-head">
-        <span className="nuc-label">WORKSPACES</span>
-        <span className="nuc-tag">{workspaces.length} IN RAM</span>
+        <div className="nuc-rail-head-title">
+          <span className="nuc-label">WORKSPACES</span>
+          <span className="nuc-tag">{workspaces.length}</span>
+        </div>
+        <div className="nuc-rail-import">
+          <select
+            className="nuc-input nuc-res-select"
+            value={importResolution}
+            onChange={(e) => onImportResolutionChange(Number(e.target.value) || 48)}
+            title="Mesh voxelization resolution (.glb / .obj)"
+            aria-label="Mesh voxelization resolution"
+          >
+            {MESH_RES_OPTIONS.map((r) => (
+              <option key={r} value={r}>
+                {r}³
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            className="nuc-btn"
+            style={{ height: 24, padding: "0 8px", fontSize: 10.5 }}
+            disabled={importing}
+            onClick={() => fileInputRef.current?.click()}
+            title="Import .schem, .litematic, .schematic, .glb, or .obj"
+          >
+            {importing ? "…" : "Import"}
+          </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".schem,.litematic,.schematic,.glb,.obj"
+            style={{ display: "none" }}
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              e.target.value = "";
+              if (f) void onImportFile(f);
+            }}
+          />
+        </div>
       </div>
 
       <div className="nuc-rail-list">
@@ -115,22 +166,56 @@ export function WorkspaceSidebar({
                   );
                 })}
                 {active && (
-                  <button
-                    type="button"
-                    className="nuc-tag nuc-tag-btn accent"
-                    disabled={busyKey !== null}
-                    title={`Save checkpoint @r${ws.revision}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      const base = `r${ws.revision}`;
-                      const label = ws.checkpoints.includes(base)
-                        ? `${base}_${Date.now() % 1000}`
-                        : base;
-                      void runBusy(`snap:${ws.id}`, () => onCreateSnapshot(ws.id, label));
-                    }}
-                  >
-                    {snapBusy ? "…" : "+Snap"}
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      className="nuc-tag nuc-tag-btn accent"
+                      disabled={busyKey !== null}
+                      title={`Save checkpoint @r${ws.revision}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        const base = `r${ws.revision}`;
+                        const label = ws.checkpoints.includes(base)
+                          ? `${base}_${Date.now() % 1000}`
+                          : base;
+                        void runBusy(`snap:${ws.id}`, () => onCreateSnapshot(ws.id, label));
+                      }}
+                    >
+                      {snapBusy ? "…" : "+Snap"}
+                    </button>
+                    {ws.blocks > 0 && (
+                      <>
+                        <button
+                          type="button"
+                          className="nuc-tag nuc-tag-btn"
+                          disabled={busyKey !== null}
+                          title={`Download ${ws.id}.schem`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void runBusy(`exp:${ws.id}:schem`, () =>
+                              onExportWorkspace(ws.id, "schem"),
+                            );
+                          }}
+                        >
+                          {busyKey === `exp:${ws.id}:schem` ? "…" : ".schem"}
+                        </button>
+                        <button
+                          type="button"
+                          className="nuc-tag nuc-tag-btn"
+                          disabled={busyKey !== null}
+                          title={`Download ${ws.id}.litematic`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void runBusy(`exp:${ws.id}:litematic`, () =>
+                              onExportWorkspace(ws.id, "litematic"),
+                            );
+                          }}
+                        >
+                          {busyKey === `exp:${ws.id}:litematic` ? "…" : ".litematic"}
+                        </button>
+                      </>
+                    )}
+                  </>
                 )}
                 {ws.dependencies.length > 0 && (
                   <span className="nuc-tag positive">{ws.dependencies.length} linked</span>

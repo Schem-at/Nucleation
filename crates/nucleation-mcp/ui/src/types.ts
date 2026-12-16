@@ -195,3 +195,27 @@ export interface BlockProbeResult {
   bit?: boolean;
   net?: string | null;
 }
+
+export interface DrcIssue {
+  pos: [number, number, number];
+  kind: string;
+  detail: string;
+}
+
+export interface DrcResponse {
+  workspace: string;
+  clean: boolean;
+  issueCount: number;
+  issues: DrcIssue[];
+  pins: {
+    inputs: Record<string, [number, number, number][]>;
+    outputs: Record<string, [number, number, number][]>;
+  };
+}
+
+export interface WorkspaceImportResponse {
+  id: string;
+  kind: "hdl" | "schematic" | string;
+  blocks: number;
+  bounds: WorkspaceBounds | null;
+}

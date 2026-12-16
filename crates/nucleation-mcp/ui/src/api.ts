@@ -2,11 +2,13 @@ import type {
   BlockProbeResult,
   ChunkBlocksResponse,
   ChunksIndexResponse,
+  DrcResponse,
   LineageResponse,
   ProjectNote,
   ServerStats,
   ToolCallRecord,
   WorkspaceEvent,
+  WorkspaceImportResponse,
   WorkspaceSummary,
 } from "./types";
 
@@ -95,6 +97,85 @@ export async function inspectBlock(
   return fetchJson<BlockProbeResult>(
     `/api/workspaces/${encodeURIComponent(workspaceId)}/block?${qs}`,
   );
+}
+
+export async function getWorkspaceDrc(workspaceId: string): Promise<DrcResponse> {
+  return fetchJson<DrcResponse>(`/api/workspaces/${encodeURIComponent(workspaceId)}/drc`);
+}
+
+export const SUPPORTED_IMPORT_EXTENSIONS = ["schem", "litematic", "schematic", "glb", "obj"] as const;
+export type SupportedImportFormat = (typeof SUPPORTED_IMPORT_EXTENSIONS)[number];
+
+export function parseImportFileMeta(fileName: string): {
+  name: string;
+  format: SupportedImportFormat;
+  isMesh: boolean;
+} | null {
+  const dotIdx = fileName.lastIndexOf(".");
+  if (dotIdx < 0) return null;
+  const ext = fileName.slice(dotIdx + 1).toLowerCase();
+  if (!(SUPPORTED_IMPORT_EXTENSIONS as readonly string[]).includes(ext)) {
+    return null;
+  }
+  const stem = fileName
+    .slice(0, dotIdx)
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  const format = ext as SupportedImportFormat;
+  return {
+    name: stem || "imported",
+    format,
+    isMesh: format === "glb" || format === "obj",
+  };
+}
+
+export async function importWorkspace(
+  file: File,
+  resolution = 48,
+): Promise<WorkspaceImportResponse> {
+  const meta = parseImportFileMeta(file.name);
+  if (!meta) {
+    throw new Error("Unsupported file format. Use .schem, .litematic, .schematic, .glb, or .obj.");
+  }
+  const qs = new URLSearchParams({
+    name: meta.name,
+    format: meta.format,
+    resolution: String(Math.max(8, Math.min(256, Math.round(resolution || 48)))),
+  });
+  const body = await file.arrayBuffer();
+  return fetchJson<WorkspaceImportResponse>(`/api/workspaces/import?${qs.toString()}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/octet-stream",
+    },
+    body,
+  });
+}
+
+export function getExportUrl(workspaceId: string, format: "schem" | "litematic"): string {
+  return `/api/workspaces/${encodeURIComponent(workspaceId)}/export?format=${format}`;
+}
+
+export async function exportWorkspace(
+  workspaceId: string,
+  format: "schem" | "litematic",
+): Promise<void> {
+  const url = getExportUrl(workspaceId, format);
+  const resp = await fetch(url);
+  if (!resp.ok) {
+    const txt = await resp.text().catch(() => resp.statusText);
+    throw new Error(`Export failed (${resp.status}): ${txt}`);
+  }
+  const blob = await resp.blob();
+  const objUrl = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = objUrl;
+  a.download = `${workspaceId}.${format}`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(objUrl), 2500);
 }
 
 export async function getStats(): Promise<ServerStats> {
@@ -191,6 +272,19 @@ export async function simPoke(workspaceId: string, pos: [number, number, number]
     workspace: workspaceId,
     op: "sim.poke",
     args: { pos, action: "use" },
+  });
+}
+
+export async function setSimBus(
+  workspaceId: string,
+  pins: [number, number, number][],
+  value: number,
+  settleTicks = 40,
+) {
+  return mcpCall("run", {
+    workspace: workspaceId,
+    op: "sim.set_bus",
+    args: { pins, value, settle_ticks: settleTicks },
   });
 }
 

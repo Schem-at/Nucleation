@@ -51,6 +51,49 @@ nuc.sim.set_bus({ pins: alu.inputs.b, value: 25, settle_ticks: 80 });
 const out = nuc.sim.read_bus({ pins: alu.outputs.y });
 return { drcClean: drc.clean, sum: out.value, hex: out.hex };`;
 
+const JS_PRESET_DATALOOP = `// 8-bit Alu + PipeReg closed accumulator loop, DRC check, and 3-cycle mc-tick run
+const reg = nuc.hdl.place_pipe_reg({ name: "acc", width: 8, origin: [0, 0, 0] });
+const alu = nuc.hdl.place_alu({ name: "add", width: 8, origin: [16, 0, 0] });
+
+// Route 8-bit Q -> ALU.A (east, 2Y pitch)
+for (let i = 0; i < 8; i++) {
+  const q = reg.outputs.q[i];
+  const a = alu.inputs.a[i];
+  nuc.hdl.route_path({
+    label: \`q_to_a_\${i}\`,
+    points: [q, [q[0] + 2, q[1], q[2]], [q[0] + 2, a[1], a[2]], a],
+    first: true,
+    last: true,
+  });
+}
+
+// Route 8-bit ALU.Y -> REG.D (feedback loop along Z = -8)
+for (let i = 0; i < 8; i++) {
+  const y = alu.outputs.y[i];
+  const d = reg.inputs.d[i];
+  nuc.hdl.route_path({
+    label: \`y_to_d_\${i}\`,
+    points: [y, [y[0] + 2, y[1], y[2]], [y[0] + 2, y[1], -8], [d[0] - 4, d[1], -8], [d[0] - 4, d[1], d[2]], d],
+    first: true,
+    last: true,
+  });
+}
+
+const drc = nuc.hdl.drc({});
+nuc.sim.load({ settle_ticks: 200 });
+nuc.sim.watch({ name: "acc", pins: reg.outputs.q });
+nuc.sim.set_bus({ pins: alu.inputs.b, value: 3, settle_ticks: 80 });
+
+const sequence = [];
+for (let cycle = 1; cycle <= 3; cycle++) {
+  nuc.sim.poke({ pos: reg.inputs.clk[0], action: "use" });
+  nuc.sim.step({ ticks: 20 });
+  nuc.sim.poke({ pos: reg.inputs.clk[0], action: "use" });
+  nuc.sim.step({ ticks: 120 });
+  sequence.push(nuc.sim.read_bus({ pins: reg.outputs.q }).value);
+}
+return { drcClean: drc.clean, issues: drc.crosstalk_pairs, sequence };`;
+
 function fmtTime(ms: number): string {
   const d = new Date(ms);
   return d.toLocaleTimeString([], {
@@ -639,6 +682,17 @@ export function InspectorDock({
                     }}
                   >
                     8-bit ALU
+                  </button>
+                  <button
+                    type="button"
+                    className="nuc-btn"
+                    style={{ height: 24, fontSize: 10.5 }}
+                    onClick={() => {
+                      setPgMode("exec");
+                      setPgCode(JS_PRESET_DATALOOP);
+                    }}
+                  >
+                    Dataloop
                   </button>
 
                   {pgMode === "sdf" && (

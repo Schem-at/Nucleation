@@ -1,21 +1,32 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   SchematicViewer,
   WorldModel,
+  type PickResult,
   type RendererBlockChange,
 } from "@openschematic/renderer";
-import { fetchResourcePack, getChunkBlocks, getChunksIndex, inspectBlock } from "../api";
+import {
+  fetchResourcePack,
+  getChunkBlocks,
+  getChunksIndex,
+  getWorkspaceDrc,
+  inspectBlock,
+} from "../api";
 import type {
   BlockPatchEntry,
   BlockProbeResult,
+  DrcResponse,
   WorkspaceEvent,
   WorkspaceSummary,
 } from "../types";
+import { HdlInspectorPanel } from "./HdlInspectorPanel";
 
 interface ProgressiveViewportProps {
   workspace: WorkspaceSummary | null;
   liveMode: boolean;
   theme: "light" | "dark";
+  importResolution: number;
+  importing: boolean;
   onToggleLiveMode: (live: boolean) => void;
   onUndo: () => Promise<void>;
   onRedo: () => Promise<void>;
@@ -23,6 +34,9 @@ interface ProgressiveViewportProps {
   onSimStep: (ticks: number) => Promise<void>;
   onSimSettle: () => Promise<void>;
   onSimPoke: (pos: [number, number, number]) => Promise<void>;
+  onSetSimBus: (busName: string, pins: [number, number, number][], value: number) => Promise<void>;
+  onImportFile: (file: File) => Promise<void>;
+  onExportWorkspace: (workspaceId: string, format: "schem" | "litematic") => Promise<void>;
   latestEvent: WorkspaceEvent | null;
   watches: Record<string, { value: number; hex: string; width: number }>;
 }
@@ -57,6 +71,8 @@ export function ProgressiveViewport({
   workspace,
   liveMode,
   theme,
+  importResolution,
+  importing,
   onToggleLiveMode,
   onUndo,
   onRedo,
@@ -64,6 +80,9 @@ export function ProgressiveViewport({
   onSimStep,
   onSimSettle,
   onSimPoke,
+  onSetSimBus,
+  onImportFile,
+  onExportWorkspace,
   latestEvent,
   watches,
 }: ProgressiveViewportProps) {
@@ -73,6 +92,8 @@ export function ProgressiveViewport({
   const loadTokenRef = useRef(0);
   const pulseTimerRef = useRef<number | null>(null);
   const pointerDownRef = useRef<{ x: number; y: number; button: number } | null>(null);
+  const dragDepthRef = useRef(0);
+  const exportMenuRef = useRef<HTMLDivElement | null>(null);
 
   const [backend, setBackend] = useState<string>("init");
   const [packStatus, setPackStatus] = useState<"loading" | "ready" | "missing" | "error">("loading");
@@ -89,9 +110,15 @@ export function ProgressiveViewport({
   const [isometric, setIsometric] = useState(false);
   const [ySlice, setYSlice] = useState<number | null>(null);
   const [mobileToolsOpen, setMobileToolsOpen] = useState(false);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
   const [actionBusy, setActionBusy] = useState<string | null>(null);
   const [probe, setProbe] = useState<BlockProbeResult | null>(null);
   const [probeLoading, setProbeLoading] = useState(false);
+  const [hdlPanelOpen, setHdlPanelOpen] = useState(false);
+  const [drc, setDrc] = useState<DrcResponse | null>(null);
+  const [drcLoading, setDrcLoading] = useState(false);
+  const [drcError, setDrcError] = useState<string | null>(null);
 
   const triggerPulse = () => {
     setDeltaPulse(true);
@@ -174,10 +201,80 @@ export function ProgressiveViewport({
     viewer.setClipBounds([minX - 1, minY - 1, minZ - 1], [maxX + 2, ySlice + 1, maxZ + 2]);
   }, [ySlice, workspace?.bounds]);
 
-  // Clear stale block probe when switching workspace
+  // Clear stale block probe, 3D cursor outline, and export menu when switching workspace
   useEffect(() => {
     setProbe(null);
+    viewerRef.current?.showCursorForPick(null);
+    setExportMenuOpen(false);
+    setDrc(null);
+    setDrcError(null);
   }, [workspace?.id]);
+
+  // Close export popover when clicking outside
+  useEffect(() => {
+    if (!exportMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(e.target as Node)) {
+        setExportMenuOpen(false);
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    return () => window.removeEventListener("pointerdown", onPointerDown);
+  }, [exportMenuOpen]);
+
+  // Fetch HDL DRC & pin map whenever active workspace or revision updates
+  const refreshDrc = useCallback(async (wsId: string) => {
+    setDrcLoading(true);
+    setDrcError(null);
+    try {
+      const res = await getWorkspaceDrc(wsId);
+      setDrc(res);
+    } catch (err) {
+      setDrc(null);
+      setDrcError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDrcLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!workspace?.id) {
+      setDrc(null);
+      setDrcError(null);
+      setHdlPanelOpen(false);
+      return;
+    }
+    let cancelled = false;
+    setDrcLoading(true);
+    setDrcError(null);
+    void getWorkspaceDrc(workspace.id)
+      .then((res) => {
+        if (!cancelled) {
+          setDrc(res);
+          const hasPins =
+            Object.keys(res.pins.inputs).length > 0 || Object.keys(res.pins.outputs).length > 0;
+          if (workspace.kind !== "hdl" && !hasPins && res.issueCount === 0) {
+            setHdlPanelOpen(false);
+          }
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setDrc(null);
+          if (workspace.kind === "hdl") {
+            setDrcError(err instanceof Error ? err.message : String(err));
+          } else {
+            setHdlPanelOpen(false);
+          }
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setDrcLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [workspace?.id, workspace?.revision, workspace?.kind]);
 
   // Refresh open probe when live mode flips or simulation ticks
   useEffect(() => {
@@ -389,6 +486,33 @@ export function ProgressiveViewport({
     }
   }
 
+  function clearProbe() {
+    setProbe(null);
+    viewerRef.current?.showCursorForPick(null);
+  }
+
+  function inspectCoord(pos: [number, number, number], pick?: PickResult) {
+    if (!workspace) return;
+    const cursorPick: PickResult = pick ?? {
+      type: "block",
+      position: pos,
+      normal: [0, 1, 0],
+    };
+    viewerRef.current?.showCursorForPick(cursorPick);
+    setProbeLoading(true);
+    void inspectBlock(workspace.id, pos, liveMode)
+      .then((res) => setProbe(res))
+      .catch(() => {
+        setProbe({
+          pos,
+          live: liveMode,
+          state: pick?.block?.name ?? "minecraft:air",
+          net: null,
+        });
+      })
+      .finally(() => setProbeLoading(false));
+  }
+
   function handleCanvasPointerDown(e: React.PointerEvent<HTMLCanvasElement>) {
     if (e.button !== 0) return;
     pointerDownRef.current = { x: e.clientX, y: e.clientY, button: e.button };
@@ -403,7 +527,7 @@ export function ProgressiveViewport({
 
     const hit = viewerRef.current?.pick(e.clientX, e.clientY);
     if (!hit || hit.type !== "block") {
-      setProbe(null);
+      clearProbe();
       return;
     }
 
@@ -412,20 +536,42 @@ export function ProgressiveViewport({
       Math.floor(hit.position[1]),
       Math.floor(hit.position[2]),
     ];
-    setProbeLoading(true);
-    void inspectBlock(workspace.id, pos, liveMode)
-      .then((res) => setProbe(res))
-      .catch(() => {
-        if (hit.block) {
-          setProbe({
-            pos,
-            live: liveMode,
-            state: hit.block.name,
-            net: null,
-          });
-        }
-      })
-      .finally(() => setProbeLoading(false));
+    inspectCoord(pos, hit);
+  }
+
+  function handleStageDragEnter(e: React.DragEvent<HTMLElement>) {
+    if (!e.dataTransfer.types.includes("Files")) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setDragOver(true);
+  }
+
+  function handleStageDragOver(e: React.DragEvent<HTMLElement>) {
+    if (!e.dataTransfer.types.includes("Files")) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+  }
+
+  function handleStageDragLeave(e: React.DragEvent<HTMLElement>) {
+    if (!e.dataTransfer.types.includes("Files")) return;
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setDragOver(false);
+    }
+  }
+
+  function handleStageDrop(e: React.DragEvent<HTMLElement>) {
+    e.preventDefault();
+    dragDepthRef.current = 0;
+    setDragOver(false);
+    const file = e.dataTransfer.files?.[0];
+    if (!file) return;
+    if (file.name.toLowerCase().endsWith(".zip") && packStatus === "missing") {
+      void handleLocalPackUpload(file);
+      return;
+    }
+    void onImportFile(file);
   }
 
   async function handlePokeProbe() {
@@ -437,14 +583,42 @@ export function ProgressiveViewport({
     });
   }
 
+  async function handleSetBus(busName: string, pins: [number, number, number][], value: number) {
+    await runAction(`bus:${busName}`, async () => {
+      await onSetSimBus(busName, pins, value);
+    });
+  }
+
+  async function handleExport(format: "schem" | "litematic") {
+    if (!workspace) return;
+    setExportMenuOpen(false);
+    setMobileToolsOpen(false);
+    await runAction(`export:${format}`, async () => {
+      await onExportWorkspace(workspace.id, format);
+    });
+  }
+
   const minY = workspace?.bounds?.min[1] ?? 0;
   const maxY = workspace?.bounds?.max[1] ?? 16;
   const dims = workspace?.bounds?.size;
   const hasUndoRedo = Boolean(workspace && (workspace.undoDepth > 0 || workspace.redoDepth > 0));
   const probeParsed = probe ? splitStateName(probe.state) : null;
+  const hasDrcPinsOrIssues = Boolean(
+    drc &&
+      (drc.issueCount > 0 ||
+        Object.keys(drc.pins.inputs).length > 0 ||
+        Object.keys(drc.pins.outputs).length > 0),
+  );
+  const showHdlButton = Boolean(workspace && (workspace.kind === "hdl" || hasDrcPinsOrIssues));
 
   return (
-    <main className="nuc-stage">
+    <main
+      className="nuc-stage"
+      onDragEnter={handleStageDragEnter}
+      onDragOver={handleStageDragOver}
+      onDragLeave={handleStageDragLeave}
+      onDrop={handleStageDrop}
+    >
       <canvas
         ref={canvasRef}
         className="nuc-canvas"
@@ -510,6 +684,27 @@ export function ProgressiveViewport({
                   onClick={() => void runAction("redo", onRedo)}
                 >
                   ↷
+                </button>
+              </>
+            )}
+
+            {showHdlButton && (
+              <>
+                <div className="nuc-divider" />
+                <button
+                  type="button"
+                  className={`nuc-btn ${hdlPanelOpen ? "active" : ""}`}
+                  onClick={() => setHdlPanelOpen((v) => !v)}
+                  aria-expanded={hdlPanelOpen}
+                  title="Inspect HDL pins, DRC issues, and drive input buses"
+                >
+                  {drc && (
+                    <span className={`nuc-dot ${drc.clean ? "live" : "offline"}`} />
+                  )}
+                  <span>Pins / DRC</span>
+                  {drc && !drc.clean && drc.issueCount > 0 && (
+                    <span className="nuc-btn-badge negative">{drc.issueCount}</span>
+                  )}
                 </button>
               </>
             )}
@@ -580,6 +775,22 @@ export function ProgressiveViewport({
               )}
             </div>
           )}
+
+          {/* Solid Floating HDL Pins & DRC Inspector Panel */}
+          {hdlPanelOpen && workspace && (
+            <HdlInspectorPanel
+              drc={drc}
+              loading={drcLoading}
+              error={drcError}
+              canWriteBus={Boolean(liveMode && workspace.sim.loaded)}
+              busyKey={actionBusy}
+              watches={watches}
+              onRefresh={() => void refreshDrc(workspace.id)}
+              onClose={() => setHdlPanelOpen(false)}
+              onInspectCoord={(pos) => inspectCoord(pos)}
+              onSetBus={handleSetBus}
+            />
+          )}
         </div>
 
         <div className="nuc-floating-bar">
@@ -604,7 +815,54 @@ export function ProgressiveViewport({
                 <div className="nuc-divider" />
               </>
             )}
+
+            {workspace && (
+              <>
+                <div className="nuc-export-wrap" ref={exportMenuRef}>
+                  <button
+                    type="button"
+                    className={`nuc-btn ${exportMenuOpen ? "active" : ""}`}
+                    disabled={workspace.blocks === 0 || actionBusy?.startsWith("export:")}
+                    onClick={() => setExportMenuOpen((v) => !v)}
+                    aria-expanded={exportMenuOpen}
+                    title={`Export ${workspace.id} as .schem or .litematic`}
+                  >
+                    {actionBusy?.startsWith("export:") ? "Exporting…" : "Export ▾"}
+                  </button>
+                  {exportMenuOpen && (
+                    <div className="nuc-export-menu" role="menu">
+                      <button
+                        type="button"
+                        className="nuc-export-item"
+                        role="menuitem"
+                        onClick={() => void handleExport("schem")}
+                      >
+                        <strong>.schem</strong>
+                        <span>Sponge Schematic</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="nuc-export-item"
+                        role="menuitem"
+                        onClick={() => void handleExport("litematic")}
+                      >
+                        <strong>.litematic</strong>
+                        <span>Litematica</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+                <div className="nuc-divider" />
+              </>
+            )}
           </div>
+
+          {importing && (
+            <>
+              <span className="nuc-tag accent">IMPORTING…</span>
+              <div className="nuc-divider" />
+            </>
+          )}
 
           {streamProgress && (
             <>
@@ -650,7 +908,7 @@ export function ProgressiveViewport({
               type="button"
               className="nuc-btn icon-only"
               style={{ height: 22, width: 22 }}
-              onClick={() => setProbe(null)}
+              onClick={clearProbe}
               title="Close probe"
             >
               ×
@@ -693,7 +951,7 @@ export function ProgressiveViewport({
         </div>
       )}
 
-      {/* Mobile Compact View Popover (Grid, Iso/Persp, Y-Slice, Backend) */}
+      {/* Mobile Compact View Popover (Grid, Iso/Persp, Y-Slice, Export, Backend) */}
       {mobileToolsOpen && (
         <div className="nuc-mobile-tools-pop">
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
@@ -734,6 +992,47 @@ export function ProgressiveViewport({
               />
             </div>
           )}
+          {workspace && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+              <span className="nuc-label">EXPORT</span>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+                <button
+                  type="button"
+                  className="nuc-btn"
+                  disabled={workspace.blocks === 0 || actionBusy !== null}
+                  onClick={() => void handleExport("schem")}
+                >
+                  .schem
+                </button>
+                <button
+                  type="button"
+                  className="nuc-btn"
+                  disabled={workspace.blocks === 0 || actionBusy !== null}
+                  onClick={() => void handleExport("litematic")}
+                >
+                  .litematic
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Drag-and-Drop Solid Stage Import Overlay */}
+      {dragOver && (
+        <div className="nuc-drop-overlay" aria-live="polite">
+          <div className="nuc-drop-card">
+            <div className="nuc-label" style={{ color: "var(--accent-ink)", marginBottom: 4 }}>
+              STAGE IMPORT · DROP FILE
+            </div>
+            <div className="nuc-empty-title">
+              Drop .schem, .litematic, .glb, or .obj to open / voxelize
+            </div>
+            <div className="nuc-empty-copy">
+              Schematics open directly into RAM. Mesh models (<code>.glb</code> / <code>.obj</code>) voxelize at
+              resolution <code>{importResolution}</code>.
+            </div>
+          </div>
         </div>
       )}
 
@@ -789,8 +1088,9 @@ export function ProgressiveViewport({
             </div>
             <div className="nuc-empty-title">Waiting for workspaces in memory</div>
             <div className="nuc-empty-copy">
-              Connect agents to <code>POST /mcp</code> or open <code>04 PLAYGROUND</code> below to generate an SDF
-              world or QuickJS redstone circuit live.
+              Connect agents to <code>POST /mcp</code>, drop a <code>.schem</code> / <code>.litematic</code> /{" "}
+              <code>.glb</code> / <code>.obj</code> file here, or open <code>04 PLAYGROUND</code> below to generate
+              an SDF world or QuickJS redstone circuit live.
             </div>
           </div>
         </div>
