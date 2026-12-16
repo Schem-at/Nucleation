@@ -635,7 +635,8 @@ export function ProgressiveViewport({
                 className={`nuc-seg-btn ${!liveMode ? "active" : ""}`}
                 onClick={() => onToggleLiveMode(false)}
               >
-                GEOMETRY
+                <span className="nuc-desktop-only">GEOMETRY</span>
+                <span className="nuc-mobile-only">GEO</span>
               </button>
               <button
                 className={`nuc-seg-btn ${liveMode ? "signal-active" : ""}`}
@@ -658,16 +659,23 @@ export function ProgressiveViewport({
                 }}
               >
                 {workspace?.sim.loaded && <span className="nuc-dot signal" />}
-                {actionBusy === "sim-load"
-                  ? "LOADING…"
-                  : workspace?.sim.loaded
-                    ? `MC-TICK t=${workspace.sim.tick ?? 0}`
-                    : "MC-TICK"}
+                {actionBusy === "sim-load" ? (
+                  "…"
+                ) : (
+                  <>
+                    <span className="nuc-desktop-only">
+                      {workspace?.sim.loaded ? `MC-TICK t=${workspace.sim.tick ?? 0}` : "MC-TICK"}
+                    </span>
+                    <span className="nuc-mobile-only">
+                      {workspace?.sim.loaded ? `SIM ${workspace.sim.tick ?? 0}t` : "SIM"}
+                    </span>
+                  </>
+                )}
               </button>
             </div>
 
             {hasUndoRedo && (
-              <>
+              <div className="nuc-stage-desktop-controls">
                 <div className="nuc-divider" />
                 <button
                   className="nuc-btn icon-only"
@@ -685,7 +693,7 @@ export function ProgressiveViewport({
                 >
                   ↷
                 </button>
-              </>
+              </div>
             )}
 
             {showHdlButton && (
@@ -701,7 +709,8 @@ export function ProgressiveViewport({
                   {drc && (
                     <span className={`nuc-dot ${drc.clean ? "live" : "offline"}`} />
                   )}
-                  <span>Pins / DRC</span>
+                  <span className="nuc-desktop-only">Pins / DRC</span>
+                  <span className="nuc-mobile-only">Pins</span>
                   {drc && !drc.clean && drc.issueCount > 0 && (
                     <span className="nuc-btn-badge negative">{drc.issueCount}</span>
                   )}
@@ -972,6 +981,24 @@ export function ProgressiveViewport({
               {isometric ? "Isometric" : "Perspective"}
             </button>
           </div>
+          {hasUndoRedo && (
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+              <button
+                className="nuc-btn"
+                disabled={!workspace || workspace.undoDepth === 0 || actionBusy !== null}
+                onClick={() => void runAction("undo", onUndo)}
+              >
+                ↶ Undo ({workspace?.undoDepth ?? 0})
+              </button>
+              <button
+                className="nuc-btn"
+                disabled={!workspace || workspace.redoDepth === 0 || actionBusy !== null}
+                onClick={() => void runAction("redo", onRedo)}
+              >
+                ↷ Redo ({workspace?.redoDepth ?? 0})
+              </button>
+            </div>
+          )}
           {workspace?.bounds && (
             <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
               <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11 }}>

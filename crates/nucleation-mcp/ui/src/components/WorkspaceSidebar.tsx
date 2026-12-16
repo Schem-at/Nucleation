@@ -1,10 +1,14 @@
 import { useRef, useState } from "react";
-import type { LineageResponse, WorkspaceSummary } from "../types";
+import type { LineageResponse, ToolCallRecord, WorkspaceSummary } from "../types";
 
 interface WorkspaceSidebarProps {
   workspaces: WorkspaceSummary[];
   selectedId: string | null;
   lineage: LineageResponse | null;
+  activityByWs: Record<string, ToolCallRecord>;
+  nowMs: number;
+  sortMode: "recent" | "name";
+  onSortModeChange: (mode: "recent" | "name") => void;
   importResolution: number;
   importing: boolean;
   onImportResolutionChange: (res: number) => void;
@@ -18,10 +22,24 @@ interface WorkspaceSidebarProps {
 
 const MESH_RES_OPTIONS = [24, 32, 48, 64, 96] as const;
 
+function fmtAge(tsMs: number, nowMs: number): string {
+  const sec = Math.max(0, Math.floor((nowMs - tsMs) / 1000));
+  if (sec < 5) return "just now";
+  if (sec < 60) return `${sec}s ago`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m ago`;
+  const hr = Math.floor(min / 60);
+  return `${hr}h ago`;
+}
+
 export function WorkspaceSidebar({
   workspaces,
   selectedId,
   lineage,
+  activityByWs,
+  nowMs,
+  sortMode,
+  onSortModeChange,
   importResolution,
   importing,
   onImportResolutionChange,
@@ -35,6 +53,14 @@ export function WorkspaceSidebar({
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const maxBlocks = Math.max(1, ...workspaces.map((w) => w.blocks));
+
+  const sortedWorkspaces = [...workspaces].sort((a, b) => {
+    if (sortMode === "name") return a.id.localeCompare(b.id);
+    const ta = Math.max(a.updatedAtMs, activityByWs[a.id]?.timestamp_ms ?? 0);
+    const tb = Math.max(b.updatedAtMs, activityByWs[b.id]?.timestamp_ms ?? 0);
+    if (tb !== ta) return tb - ta;
+    return a.id.localeCompare(b.id);
+  });
 
   async function runBusy(key: string, fn: () => Promise<void>) {
     if (busyKey) return;
@@ -52,6 +78,14 @@ export function WorkspaceSidebar({
         <div className="nuc-rail-head-title">
           <span className="nuc-label">WORKSPACES</span>
           <span className="nuc-tag">{workspaces.length}</span>
+          <button
+            type="button"
+            className="nuc-tag nuc-tag-btn"
+            onClick={() => onSortModeChange(sortMode === "recent" ? "name" : "recent")}
+            title="Toggle sort order (Recent activity vs Alphabetical)"
+          >
+            {sortMode === "recent" ? "Recent" : "A-Z"}
+          </button>
         </div>
         <div className="nuc-rail-import">
           <select
@@ -98,16 +132,20 @@ export function WorkspaceSidebar({
           </div>
         )}
 
-        {workspaces.map((ws) => {
+        {sortedWorkspaces.map((ws) => {
           const active = ws.id === selectedId;
           const pct = Math.max(3, Math.round((ws.blocks / maxBlocks) * 100));
           const snapBusy = busyKey === `snap:${ws.id}`;
+          const lastAct = activityByWs[ws.id];
+          const lastTs = Math.max(ws.updatedAtMs, lastAct?.timestamp_ms ?? 0);
+          const ageSec = Math.max(0, Math.floor((nowMs - lastTs) / 1000));
+          const isHot = ageSec <= 15;
           return (
             <div
               key={ws.id}
               role="button"
               tabIndex={0}
-              className={`nuc-ws-card ${active ? "active" : ""}`}
+              className={`nuc-ws-card ${active ? "active" : ""} ${isHot ? "hot" : ""}`}
               onClick={() => onSelect(ws.id)}
               onKeyDown={(e) => {
                 if (e.key === "Enter" || e.key === " ") {
@@ -118,19 +156,40 @@ export function WorkspaceSidebar({
             >
               <div className="nuc-ws-head">
                 <span className="nuc-ws-id">{ws.id}</span>
-                <span className={`nuc-tag ${ws.kind === "hdl" ? "accent" : ""}`}>
-                  {ws.kind.toUpperCase()}
-                </span>
+                <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                  {isHot ? (
+                    <span className="nuc-tag positive">
+                      <span className="nuc-dot live" />
+                      LIVE
+                    </span>
+                  ) : (
+                    <span className="nuc-ws-age">{fmtAge(lastTs, nowMs)}</span>
+                  )}
+                  <span className={`nuc-tag ${ws.kind === "hdl" ? "accent" : ""}`}>
+                    {ws.kind.toUpperCase()}
+                  </span>
+                </div>
               </div>
 
               <div className="nuc-ws-metrics">
                 <span>{ws.blocks.toLocaleString()} blks</span>
                 <span>{ws.chunks} ch</span>
                 <span>r{ws.revision}</span>
-                {ws.ownerAgent && (
-                  <span style={{ color: "var(--accent-ink)" }}>@{ws.ownerAgent}</span>
+                {(lastAct?.agent_id ?? ws.ownerAgent) && (
+                  <span style={{ color: "var(--accent-ink)" }}>
+                    @{lastAct?.agent_id ?? ws.ownerAgent}
+                  </span>
                 )}
               </div>
+
+              {lastAct && (
+                <div className="nuc-ws-last-op">
+                  <span>{lastAct.op ?? lastAct.tool}</span>
+                  {lastAct.dirty_chunks > 0 && (
+                    <span style={{ color: "var(--accent-ink)" }}>· {lastAct.dirty_chunks}ch</span>
+                  )}
+                </div>
+              )}
 
               {ws.description && <div className="nuc-ws-desc">{ws.description}</div>}
 

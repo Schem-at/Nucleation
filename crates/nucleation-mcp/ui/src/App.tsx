@@ -64,8 +64,21 @@ export function App() {
   const [toast, setToast] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [importResolution, setImportResolution] = useState<number>(48);
   const [importing, setImporting] = useState(false);
+  const [followActive, setFollowActive] = useState(false);
+  const [wsSort, setWsSort] = useState<"recent" | "name">("recent");
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const followActiveRef = useRef(false);
   const toastTimerRef = useRef<number | null>(null);
   const mobileImportRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    followActiveRef.current = followActive;
+  }, [followActive]);
+
+  useEffect(() => {
+    const t = window.setInterval(() => setNowMs(Date.now()), 2000);
+    return () => window.clearInterval(t);
+  }, []);
 
   const showToast = useCallback((kind: "ok" | "err", text: string) => {
     setToast({ kind, text });
@@ -102,7 +115,8 @@ export function App() {
       setNotes(noteList);
       setSelectedId((prev) => {
         if (prev && wsList.some((w) => w.id === prev)) return prev;
-        return wsList[0]?.id ?? null;
+        const sorted = [...wsList].sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+        return sorted[0]?.id ?? null;
       });
     } catch {
       // server may still be booting
@@ -131,28 +145,51 @@ export function App() {
         setLatestEvent(ev);
         if (ev.event === "tool_call_completed") {
           setHistory((prev) => [ev.record, ...prev].slice(0, 200));
+          if (ev.record.workspace) {
+            const wsTarget = ev.record.workspace;
+            const ts = ev.record.timestamp_ms || Date.now();
+            setWorkspaces((prev) =>
+              prev.map((w) => (w.id === wsTarget ? { ...w, updatedAtMs: Math.max(w.updatedAtMs, ts) } : w)),
+            );
+            if (followActiveRef.current && ev.record.tool !== "inspect") {
+              setSelectedId(wsTarget);
+            }
+          }
         } else if (ev.event === "note_posted") {
           setNotes((prev) => [ev.note, ...prev].slice(0, 150));
         } else if (ev.event === "sim_stepped") {
           setWatchesByWs((prev) => ({ ...prev, [ev.id]: ev.watches }));
           setWorkspaces((prev) =>
             prev.map((w) =>
-              w.id === ev.id ? { ...w, sim: { ...w.sim, loaded: true, tick: ev.tick } } : w,
+              w.id === ev.id
+                ? { ...w, updatedAtMs: Date.now(), sim: { ...w.sim, loaded: true, tick: ev.tick } }
+                : w,
             ),
           );
+          if (followActiveRef.current) setSelectedId(ev.id);
         } else if (ev.event === "mutated") {
           setWorkspaces((prev) =>
             prev.map((w) =>
               w.id === ev.id
-                ? { ...w, revision: ev.rev, blocks: ev.blocks, sim: { ...w.sim, dirty: true } }
+                ? {
+                    ...w,
+                    updatedAtMs: Date.now(),
+                    revision: ev.rev,
+                    blocks: ev.blocks,
+                    sim: { ...w.sim, dirty: true },
+                  }
                 : w,
             ),
           );
+          if (followActiveRef.current) setSelectedId(ev.id);
         } else if (
           ev.event === "workspace_created" ||
           ev.event === "workspace_closed" ||
           ev.event === "snapshot_restored"
         ) {
+          if (followActiveRef.current && ev.event === "workspace_created") {
+            setSelectedId(ev.id);
+          }
           void refreshMetadata();
         }
       },
@@ -315,6 +352,18 @@ export function App() {
     await refreshMetadata();
   };
 
+  const latestActivity = history.find((r) => Boolean(r.workspace)) ?? history[0] ?? null;
+  const activityByWs: Record<string, ToolCallRecord> = {};
+  for (const r of history) {
+    if (r.workspace && !activityByWs[r.workspace]) {
+      activityByWs[r.workspace] = r;
+    }
+  }
+  const latestActivityAgeSec = latestActivity
+    ? Math.max(0, Math.floor((nowMs - latestActivity.timestamp_ms) / 1000))
+    : null;
+  const latestIsHot = latestActivityAgeSec !== null && latestActivityAgeSec <= 15;
+
   const sheetTitle: Record<Exclude<MobileSheet, "none">, string> = {
     projects: `WORKSPACES (${workspaces.length})`,
     playground: "PLAYGROUND",
@@ -339,7 +388,11 @@ export function App() {
               onClick={() => setMobileSheet((s) => (s === "projects" ? "none" : "projects"))}
               title="Switch workspace"
             >
-              {selectedWs.id} ▾
+              {latestIsHot && latestActivity?.workspace === selectedWs.id && (
+                <span className="nuc-dot live" />
+              )}
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{selectedWs.id}</span>
+              <span>▾</span>
             </button>
           )}
         </div>
@@ -350,6 +403,17 @@ export function App() {
               {toast.text}
             </span>
           )}
+
+          <button
+            type="button"
+            className={`nuc-btn ${followActive ? "active" : ""}`}
+            onClick={() => setFollowActive((v) => !v)}
+            title="Automatically switch viewport to whichever workspace an agent is actively editing"
+          >
+            <span className={`nuc-dot ${followActive ? "live" : ""}`} />
+            <span className="nuc-desktop-only">{followActive ? "Following" : "Follow"}</span>
+            <span className="nuc-mobile-only">{followActive ? "Auto" : "Follow"}</span>
+          </button>
 
           {stats && (
             <div className="nuc-stat-strip">
@@ -383,10 +447,48 @@ export function App() {
         </div>
       </header>
 
+      {/* Mobile Live Activity Ticker — shows what agents are working on right now */}
+      {latestActivity && (
+        <div className={`nuc-mobile-activity-bar ${latestIsHot ? "hot" : ""}`}>
+          <button
+            type="button"
+            className="nuc-mobile-activity-main"
+            onClick={() => {
+              if (latestActivity.workspace) handleSelectWorkspace(latestActivity.workspace);
+            }}
+            title={
+              latestActivity.workspace
+                ? `Jump to ${latestActivity.workspace}`
+                : "Latest MCP activity"
+            }
+          >
+            <span className={`nuc-dot ${latestIsHot ? "live" : "accent"}`} />
+            <span className="nuc-mobile-activity-ws">
+              {latestActivity.workspace ?? "server"}
+            </span>
+            <span className="nuc-mobile-activity-op">
+              {latestActivity.op ?? latestActivity.tool}
+            </span>
+            <span className="nuc-mobile-activity-age">
+              {latestActivityAgeSec !== null && latestActivityAgeSec < 60
+                ? `${latestActivityAgeSec}s`
+                : latestActivityAgeSec !== null
+                  ? `${Math.floor(latestActivityAgeSec / 60)}m`
+                  : ""}
+            </span>
+          </button>
+          <span className="nuc-mobile-activity-agent">@{latestActivity.agent_id}</span>
+        </div>
+      )}
+
       <WorkspaceSidebar
         workspaces={workspaces}
         selectedId={selectedId}
         lineage={lineage}
+        activityByWs={activityByWs}
+        nowMs={nowMs}
+        sortMode={wsSort}
+        onSortModeChange={setWsSort}
         importResolution={importResolution}
         importing={importing}
         onImportResolutionChange={setImportResolution}
@@ -446,6 +548,24 @@ export function App() {
                 <span className="nuc-label">{sheetTitle[mobileSheet]}</span>
                 {mobileSheet === "projects" && (
                   <>
+                    <div className="nuc-seg">
+                      <button
+                        type="button"
+                        className={`nuc-seg-btn ${wsSort === "recent" ? "active" : ""}`}
+                        style={{ height: 22, padding: "0 7px", fontSize: 10 }}
+                        onClick={() => setWsSort("recent")}
+                      >
+                        Recent
+                      </button>
+                      <button
+                        type="button"
+                        className={`nuc-seg-btn ${wsSort === "name" ? "active" : ""}`}
+                        style={{ height: 22, padding: "0 7px", fontSize: 10 }}
+                        onClick={() => setWsSort("name")}
+                      >
+                        A-Z
+                      </button>
+                    </div>
                     <button
                       type="button"
                       className="nuc-btn"
@@ -503,6 +623,10 @@ export function App() {
                   workspaces={workspaces}
                   selectedId={selectedId}
                   lineage={lineage}
+                  activityByWs={activityByWs}
+                  nowMs={nowMs}
+                  sortMode={wsSort}
+                  onSortModeChange={setWsSort}
                   importResolution={importResolution}
                   importing={importing}
                   onImportResolutionChange={setImportResolution}

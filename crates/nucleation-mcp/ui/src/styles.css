@@ -456,7 +456,9 @@ body,
 
 .nuc-rail-list {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
   padding: 10px;
   display: flex;
   flex-direction: column;
@@ -468,6 +470,7 @@ body,
 
 .nuc-ws-card {
   position: relative;
+  flex-shrink: 0;
   width: 100%;
   text-align: left;
   background: var(--surface);
@@ -479,6 +482,32 @@ body,
   cursor: pointer;
   transition: border-color var(--fast) var(--ease-glide), background var(--fast) var(--ease-glide);
   overflow: hidden;
+}
+
+.nuc-ws-card.hot {
+  border-color: color-mix(in srgb, var(--positive) 45%, var(--hairline));
+}
+
+.nuc-ws-card.hot::before {
+  background: var(--positive);
+}
+
+.nuc-ws-age {
+  font-size: 10px;
+  color: var(--faint);
+  white-space: nowrap;
+}
+
+.nuc-ws-last-op {
+  margin-top: 4px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10.5px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .nuc-ws-card::before {
@@ -1557,7 +1586,9 @@ table.nuc-table tbody tr:hover td {
 .nuc-mobile-tools-btn,
 .nuc-mobile-tools-pop,
 .nuc-mobile-ws-pill,
-.nuc-mobile-history-list {
+.nuc-mobile-history-list,
+.nuc-mobile-only,
+.nuc-mobile-activity-bar {
   display: none;
 }
 
@@ -1773,14 +1804,98 @@ table.nuc-table tbody tr:hover td {
     min-height: 0;
   }
 
+  .nuc-mobile-only {
+    display: inline;
+  }
+
+  .nuc-mobile-activity-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 12px;
+    background: var(--surface-muted);
+    border-bottom: 1px solid var(--hairline);
+    flex-shrink: 0;
+    font-size: 11px;
+  }
+
+  .nuc-mobile-activity-bar.hot {
+    background: var(--positive-soft);
+    border-bottom-color: color-mix(in srgb, var(--positive) 28%, var(--hairline));
+  }
+
+  .nuc-mobile-activity-main {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex: 1;
+    border: none;
+    background: transparent;
+    padding: 0;
+    color: var(--ink);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .nuc-mobile-activity-ws {
+    font-weight: 700;
+    color: var(--ink);
+    white-space: nowrap;
+  }
+
+  .nuc-mobile-activity-op {
+    color: var(--muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .nuc-mobile-activity-age {
+    color: var(--faint);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .nuc-mobile-activity-agent {
+    color: var(--accent-ink);
+    font-weight: 600;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
   .nuc-mobile-sheet .nuc-rail {
     display: flex;
     border-right: none;
     height: 100%;
+    min-height: 0;
   }
 
   .nuc-mobile-sheet .nuc-rail-head {
     display: none;
+  }
+
+  .nuc-mobile-sheet .nuc-lineage {
+    max-height: 28dvh;
+    flex-shrink: 0;
+  }
+
+  .nuc-stage-top {
+    flex-wrap: nowrap;
+    align-items: center;
+  }
+
+  .nuc-floating-bar {
+    white-space: nowrap;
+  }
+
+  .nuc-floating-bar .nuc-btn,
+  .nuc-floating-bar .nuc-seg-btn {
+    white-space: nowrap;
+    flex-shrink: 0;
   }
 
   .nuc-mobile-sheet .nuc-dock {
@@ -1820,10 +1935,6 @@ table.nuc-table tbody tr:hover td {
     width: calc(100vw - 20px);
     max-width: 380px;
     max-height: 44dvh;
-  }
-
-  .nuc-stage-top {
-    flex-wrap: wrap;
   }
 
   .nuc-kpi-grid {
