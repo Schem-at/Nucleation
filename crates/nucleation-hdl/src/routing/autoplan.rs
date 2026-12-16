@@ -323,8 +323,18 @@ pub struct CandidateSummary {
     pub drc_violations: usize,
     /// Total authored non-air blocks on the synthesized board.
     pub blocks: usize,
+    /// Blocks authored by placed hardware macros.
+    pub macro_blocks: usize,
+    /// Blocks authored by multi-bit datapath channels, shared trunks, collectors, and local routes.
+    pub channel_blocks: usize,
+    /// Blocks authored by 3D [`even_odd_bus_cross`] crossing bridges.
+    pub crossing_blocks: usize,
+    /// Blocks authored by `VerticalControl` routing and towers.
+    pub vctl_blocks: usize,
     /// Bounding box volume in voxels.
     pub volume: i64,
+    /// Bounding box dimensions `(dx, dy, dz)`.
+    pub dims: (i32, i32, i32),
     /// Fill density percentage (`100 * blocks / volume`).
     pub fill_density_pct: f64,
     /// Worst-case routed bus delay in game ticks.
@@ -342,12 +352,26 @@ pub struct CandidateSummary {
 pub struct AutoPlanReport {
     /// Number of candidate floorplan topologies synthesized and evaluated.
     pub candidates_tried: usize,
+    /// Total number of candidate topologies attempted (including those that failed routing).
+    pub candidates_attempted: usize,
+    /// Number of candidate topologies that passed synthesis with 0 crosstalk DRC violations.
+    pub candidates_legal: usize,
     /// Name of the winning topology.
     pub selected_topology: String,
     /// Total authored non-air blocks on the selected board.
     pub blocks: usize,
+    /// Blocks authored by placed hardware macros.
+    pub macro_blocks: usize,
+    /// Blocks authored by multi-bit datapath channels, shared trunks, collectors, and local routes.
+    pub channel_blocks: usize,
+    /// Blocks authored by 3D [`even_odd_bus_cross`] crossing bridges.
+    pub crossing_blocks: usize,
+    /// Blocks authored by `VerticalControl` routing and towers.
+    pub vctl_blocks: usize,
     /// Bounding box volume of the selected board in voxels.
     pub volume: i64,
+    /// Bounding box dimensions `(dx, dy, dz)`.
+    pub dims: (i32, i32, i32),
     /// Fill density percentage (`100 * blocks / volume`).
     pub fill_density_pct: f64,
     /// Total declarative buses routed.
@@ -372,11 +396,19 @@ impl AutoPlanReport {
         let mut out = String::new();
         let _ = writeln!(
             out,
-            "AutoBoardPlanner: selected={} (tried {} candidates in {} ms) | blocks={}, vol={}, fill={:.2}% | buses={} ({} bits), channels={}, crossings={}, max_bus_delay={} gt",
+            "AutoBoardPlanner: selected={} (attempted {}, legal {} in {} ms) | blocks={} (macro={}, chan={}, xing={}, vctl={}), dims={}x{}x{}, vol={}, fill={:.2}% | buses={} ({} bits), channels={}, crossings={}, max_bus_delay={} gt",
             self.selected_topology,
-            self.candidates_tried,
+            self.candidates_attempted,
+            self.candidates_legal,
             self.solve_ms,
             self.blocks,
+            self.macro_blocks,
+            self.channel_blocks,
+            self.crossing_blocks,
+            self.vctl_blocks,
+            self.dims.0,
+            self.dims.1,
+            self.dims.2,
             self.volume,
             self.fill_density_pct,
             self.routed_buses,
@@ -388,10 +420,17 @@ impl AutoPlanReport {
         for c in &self.candidates {
             let _ = writeln!(
                 out,
-                "  candidate {:22}: drc={} blocks={:6} vol={:9} fill={:5.2}% max_delay={:3} gt hpwl={:6} ch={:2} cross={}",
+                "  candidate {:22}: drc={} blocks={:7} (m={:6} ch={:6} x={:5} vc={:6}) dims={:4}x{:3}x{:4} vol={:9} fill={:5.2}% max_delay={:3} gt hpwl={:6} ch={:2} cross={}",
                 c.topology,
                 c.drc_violations,
                 c.blocks,
+                c.macro_blocks,
+                c.channel_blocks,
+                c.crossing_blocks,
+                c.vctl_blocks,
+                c.dims.0,
+                c.dims.1,
+                c.dims.2,
                 c.volume,
                 c.fill_density_pct,
                 c.max_bus_delay_gt,
@@ -563,14 +602,65 @@ impl AutoBoardPlanner {
             TopologyKind::CompactMultiBankGrid,
         ];
 
+        if std::env::var_os("AUTOPLAN_DEBUG").is_some() {
+            eprintln!("=== AutoBoardPlanner Macro Geometry ({} macros) ===", prepared.len());
+            for m in &prepared {
+                let (dx, dy, dz) = m.dims();
+                let ins: Vec<String> = m
+                    .tile
+                    .inputs
+                    .iter()
+                    .map(|(k, v)| format!("{k}[{}]@{:?}", v.len(), v[0]))
+                    .collect();
+                let outs: Vec<String> = m
+                    .tile
+                    .outputs
+                    .iter()
+                    .map(|(k, v)| format!("{k}[{}]@{:?}", v.len(), v[0]))
+                    .collect();
+                eprintln!(
+                    "  g{} {:10}: {:3}x{:3}x{:3} (min={:?}, max={:?}) blk={:6} | in=[{}] out=[{}]",
+                    m.spec.group,
+                    m.spec.name,
+                    dx,
+                    dy,
+                    dz,
+                    m.local_min,
+                    m.local_max,
+                    m.tile.build.cells.len(),
+                    ins.join(", "),
+                    outs.join(", ")
+                );
+            }
+        }
+
+        let candidates_attempted = topologies.len();
         let mut evaluated: Vec<EvaluatedCandidate> = Vec::new();
         let mut summaries: Vec<CandidateSummary> = Vec::new();
-        let mut last_err: Option<HdlError> = None;
+        let mut failure_reasons: Vec<String> = Vec::new();
 
         for kind in topologies {
             let placement_plan = build_candidate_placement(kind, &prepared, &self.buses);
             match synthesize_candidate(&placement_plan, &prepared, &name_to_idx, &self.buses) {
                 Ok(cand) => {
+                    if std::env::var_os("AUTOPLAN_DEBUG").is_some() && !cand.drc_issues.is_empty() {
+                        eprintln!(
+                            "AutoBoardPlanner: candidate {} had {} DRC violations:",
+                            kind.name(),
+                            cand.drc_issues.len()
+                        );
+                        for iss in cand.drc_issues.iter().take(5) {
+                            eprintln!("    DRC: {}", iss.message);
+                        }
+                    }
+                    if !cand.drc_issues.is_empty() {
+                        failure_reasons.push(format!(
+                            "{}: {} DRC violations (first: {})",
+                            kind.name(),
+                            cand.drc_issues.len(),
+                            cand.drc_issues[0].message
+                        ));
+                    }
                     summaries.push(cand.summary.clone());
                     evaluated.push(cand);
                 }
@@ -578,27 +668,36 @@ impl AutoBoardPlanner {
                     if std::env::var_os("AUTOPLAN_DEBUG").is_some() {
                         eprintln!("AutoBoardPlanner: candidate {} failed: {e}", kind.name());
                     }
-                    last_err = Some(e);
+                    failure_reasons.push(format!("{}: {e}", kind.name()));
                 }
             }
         }
 
-        if evaluated.is_empty() {
-            return Err(last_err.unwrap_or_else(|| {
-                err("AutoBoardPlanner::solve: all candidate floorplans failed to synthesize")
-            }));
+        let candidates_legal = evaluated.iter().filter(|c| c.summary.valid_drc).count();
+        if candidates_legal == 0 {
+            return Err(err(format!(
+                "AutoBoardPlanner::solve: 0/{candidates_attempted} candidates achieved 0 DRC violations:\n  {}",
+                failure_reasons.join("\n  ")
+            )));
         }
 
-        // 3. Select the best valid (0-DRC) candidate according to `self.objective`.
-        let best_idx = select_best_candidate(&evaluated, self.objective);
+        // 3. Select the best legal (0-DRC) candidate according to `self.objective`.
+        let best_idx = select_best_candidate(&evaluated, self.objective)?;
         let winner = evaluated.swap_remove(best_idx);
         let solve_ms = t0.elapsed().as_millis();
 
         let report = AutoPlanReport {
             candidates_tried: summaries.len(),
+            candidates_attempted,
+            candidates_legal,
             selected_topology: winner.summary.topology.clone(),
             blocks: winner.summary.blocks,
+            macro_blocks: winner.summary.macro_blocks,
+            channel_blocks: winner.summary.channel_blocks,
+            crossing_blocks: winner.summary.crossing_blocks,
+            vctl_blocks: winner.summary.vctl_blocks,
             volume: winner.summary.volume,
+            dims: winner.summary.dims,
             fill_density_pct: winner.summary.fill_density_pct,
             routed_buses: winner.routed_buses,
             routed_bits: winner.routed_bits,
@@ -668,6 +767,39 @@ impl TopologyKind {
     }
 }
 
+/// Multi-driver Wire-OR collector spine merging >= 2 channel buses from the SAME source
+/// column `c_src` (all exiting East) into one destination port `(ti, to_port)`.
+#[derive(Debug, Clone)]
+struct ColCollectorSpec {
+    c_src: usize,
+    ti: usize,
+    to_port: String,
+    bus_idxs: Vec<usize>,
+    /// True if destination `ti` is in `c_src + 1` AND has no other channel drivers.
+    direct_to_dst: bool,
+}
+
+/// Multi-sink fanout Z-trunk feeding >= 2 channel sinks in the SAME destination column `c_dst`
+/// (all entering West, `Dir::East`) from one producer `(fi, from_port)`.
+#[derive(Debug, Clone)]
+struct ColFanoutSpec {
+    fi: usize,
+    from_port: String,
+    c_dst: usize,
+    bus_idxs: Vec<usize>,
+    /// True if producer `fi` is in `c_dst - 1` (adjacent column).
+    adjacent_src: bool,
+}
+
+/// Directed physical network decomposition for a columnar placement (`CompactMultiBankGrid`).
+#[derive(Debug, Clone, Default)]
+struct DirectedNetAnalysis {
+    collectors: Vec<ColCollectorSpec>,
+    fanouts: Vec<ColFanoutSpec>,
+    /// Single-source, single-sink adjacent-column buses eligible for direct inter-column routing.
+    local_direct: Vec<usize>,
+}
+
 /// Macro placement metadata for one candidate topology.
 struct CandidatePlacement {
     kind: TopologyKind,
@@ -677,10 +809,14 @@ struct CandidatePlacement {
     aabbs: Vec<(Point, Point)>,
     /// Row index (`0` = north/only row, `1` = south row in `TwoRowUFold`).
     rows: Vec<usize>,
+    /// Column index for each macro (`CompactMultiBankGrid`).
+    cols: Vec<usize>,
     /// Unified `[col_min_x, col_max_x]` per macro (identical across macros stacked in a column).
     col_x_span: Vec<(i32, i32)>,
     /// Optional central Z channel `(z_lo, z_hi)` between North and South rows (`TwoRowUFold`).
     mid_z_band: Option<(i32, i32)>,
+    /// Directed physical network analysis (populated for `CompactMultiBankGrid`).
+    directed: DirectedNetAnalysis,
 }
 
 struct EvaluatedCandidate {
@@ -923,9 +1059,9 @@ fn build_candidate_placement(
                 .filter(|b| b.mode != BusRouteMode::VerticalControl)
                 .count() as i32;
             let mid_height = if has_autocross {
-                (68).max(28 + 6 * chan_bus_cnt).min(180)
+                (68).max(28 + 14 * chan_bus_cnt).min(680)
             } else {
-                (28 + 6 * chan_bus_cnt).min(180)
+                (28 + 8 * chan_bus_cnt).min(480)
             };
             let mid_lo = -(mid_height / 2);
             let mid_hi = mid_lo + mid_height;
@@ -956,7 +1092,7 @@ fn build_candidate_placement(
             let mut cursor_right = north_right_x;
             for (idx_s, &i) in south_list.iter().enumerate() {
                 let m = &prepared[i];
-                let ox = cursor_right - m.local_max.0;
+                let ox = cursor_right - east_pad(i) - m.local_max.0;
                 let oz = south_z_floor - m.local_min.2;
                 let oy = m.spec.y_offset;
                 let orig = shift_clear_of_boxes(m, (ox, oy, oz), &placed_boxes, 6);
@@ -965,7 +1101,7 @@ fn build_candidate_placement(
                 cols[i] = idx_s;
                 let aabb = world_aabb(m, orig);
                 placed_boxes.push(aabb);
-                cursor_right = aabb.0 .0 - west_pad(i) - east_pad(i);
+                cursor_right = aabb.0 .0 - west_pad(i);
             }
         }
         TopologyKind::CompactMultiBankGrid => {
@@ -975,7 +1111,7 @@ fn build_candidate_placement(
             for &i in &unfixed {
                 by_group.entry(prepared[i].spec.group).or_default().push(i);
             }
-            let columns: Vec<Vec<usize>> = if by_group.len() == unfixed.len() && unfixed.len() >= 4
+            let mut columns: Vec<Vec<usize>> = if by_group.len() == unfixed.len() && unfixed.len() >= 4
             {
                 let num_cols = (unfixed.len() as f64).sqrt().ceil() as usize;
                 let mut cols_vec = vec![Vec::new(); num_cols];
@@ -987,41 +1123,436 @@ fn build_candidate_placement(
                 by_group.into_values().collect()
             };
 
-            let z_bank_gap = 14i32;
+            // Assign tentative column indices so we can normalize directed physical networks
+            // BEFORE computing sibling ordering, Z-gaps, and X corridor padding!
+            let mut tmp_cols = vec![usize::MAX; n];
+            for (c_idx, col_macros) in columns.iter().enumerate() {
+                for &i in col_macros {
+                    tmp_cols[i] = c_idx;
+                }
+            }
+            let name_map: BTreeMap<&str, usize> = prepared
+                .iter()
+                .enumerate()
+                .map(|(i, m)| (m.spec.name.as_str(), i))
+                .collect();
+            let directed = analyze_directed_networks(prepared, &name_map, buses, &tmp_cols);
+
+            // Detect per-macro membership in West fanout trunks and East Wire-OR collectors,
+            // plus whether a macro has any `y >= 0` West-facing VerticalControl input pin.
+            let mut col_fanouts_by_col: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+            for (fi_idx, f) in directed.fanouts.iter().enumerate() {
+                col_fanouts_by_col.entry(f.c_dst).or_default().push(fi_idx);
+            }
+            let mut col_colls_by_col: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+            for (ci_idx, c) in directed.collectors.iter().enumerate() {
+                col_colls_by_col.entry(c.c_src).or_default().push(ci_idx);
+            }
+            let has_west_y0_vctl = |m_idx: usize| -> bool {
+                buses.iter().any(|b| {
+                    b.mode == BusRouteMode::VerticalControl
+                        && name_map.get(b.to_inst.as_str()) == Some(&m_idx)
+                        && prepared[m_idx].tile.inputs.get(&b.to_port).is_some_and(|pts| {
+                            !pts.is_empty()
+                                && pts[0].1 + prepared[m_idx].spec.y_offset >= 0
+                                && infer_input_info(&prepared[m_idx].tile, pts).entry_dir == Dir::East
+                        })
+                })
+            };
+
+            // Topologically order siblings inside each column so shared trunks/collectors stay
+            // contiguous and non-overlapping, and macros with `y >= 0` West control pins sit at
+            // the outer edge of dual-trunk overlap (zero enclosed control pockets!).
+            for (c_idx, col_macros) in columns.iter_mut().enumerate() {
+                if col_macros.len() <= 1 {
+                    continue;
+                }
+                let f_list = col_fanouts_by_col.get(&c_idx).cloned().unwrap_or_default();
+                let c_list = col_colls_by_col.get(&c_idx).cloned().unwrap_or_default();
+                if f_list.is_empty() && c_list.is_empty() {
+                    continue;
+                }
+                // Identify primary (larger/non-adjacent = inner) and secondary (adjacent/smaller = outer)
+                // West fanout trunks on this column, plus primary East collector.
+                let mut f_sorted = f_list.clone();
+                f_sorted.sort_by_key(|&idx| {
+                    let f = &directed.fanouts[idx];
+                    (!f.adjacent_src, f.bus_idxs.len(), idx)
+                });
+                let outer_fan = if f_sorted.len() >= 2 {
+                    Some(f_sorted[0])
+                } else {
+                    None
+                };
+                let inner_fan = if f_sorted.len() >= 2 {
+                    Some(f_sorted[1])
+                } else {
+                    f_sorted.first().copied()
+                };
+                let prim_coll = c_list
+                    .iter()
+                    .copied()
+                    .max_by_key(|&idx| directed.collectors[idx].bus_idxs.len());
+
+                let in_fan = |m_idx: usize, f_opt: Option<usize>| -> bool {
+                    f_opt.is_some_and(|fi| {
+                        directed.fanouts[fi]
+                            .bus_idxs
+                            .iter()
+                            .any(|&bi| name_map.get(buses[bi].to_inst.as_str()) == Some(&m_idx))
+                    })
+                };
+                let in_coll = |m_idx: usize| -> bool {
+                    prim_coll.is_some_and(|ci| {
+                        directed.collectors[ci]
+                            .bus_idxs
+                            .iter()
+                            .any(|&bi| name_map.get(buses[bi].from_inst.as_str()) == Some(&m_idx))
+                    })
+                };
+
+                if outer_fan.is_some() && inner_fan.is_some() {
+                    // Dual West fanout trunks (e.g. EX column):
+                    // Put `!coll` dual members NORTHMOST (so their East out clears `coll`),
+                    // then `coll` dual members, then `inner_fan`-only members SOUTH (so `T_inner`
+                    // protrudes cleanly to the South -> `HubSouth`, matching South-side `rf.q0`!),
+                    // then `coll`-only members SOUTHMOST (`wb_col5` stays 100% contiguous!).
+                    col_macros.sort_by(|&a, &b| {
+                        let key = |m: usize| {
+                            let fi = in_fan(m, inner_fan);
+                            let fo = in_fan(m, outer_fan);
+                            let co = in_coll(m);
+                            let bucket: u8 = match (fi, fo, co) {
+                                (true, true, false) => 0,
+                                (true, true, true) => 1,
+                                (true, false, true) => 2,
+                                (false, false, true) => 3,
+                                (true, false, false) => 4,
+                                _ => 5,
+                            };
+                            (bucket, has_west_y0_vctl(m), prepared[m].spec.name.as_str())
+                        };
+                        key(a).cmp(&key(b))
+                    });
+                } else {
+                    // Single West trunk and/or East collector:
+                    // Keep trunk members contiguous (macros with non-trunk West pins whose trunk
+                    // pin is southmost come BEFORE pure-trunk siblings so trunk never blocks them!),
+                    // and keep collector members contiguous!
+                    let has_other_west_in = |m: usize| -> (bool, i32) {
+                        let mut other_z_min = i32::MAX;
+                        let mut trunk_z = 0i32;
+                        let mut found_other = false;
+                        for (bi, bus) in buses.iter().enumerate() {
+                            if bus.mode == BusRouteMode::VerticalControl {
+                                continue;
+                            }
+                            if name_map.get(bus.to_inst.as_str()) != Some(&m) {
+                                continue;
+                            }
+                            let z = prepared[m].tile.inputs[&bus.to_port][0].2;
+                            if inner_fan.is_some_and(|fi| directed.fanouts[fi].bus_idxs.contains(&bi)) {
+                                trunk_z = z;
+                            } else {
+                                found_other = true;
+                                other_z_min = other_z_min.min(z);
+                            }
+                        }
+                        (found_other && other_z_min < trunk_z, trunk_z)
+                    };
+                    let has_other_east_south = |m: usize| -> bool {
+                        let mut coll_z = i32::MAX;
+                        let mut other_z_max = i32::MIN;
+                        let mut found_other = false;
+                        for (bi, bus) in buses.iter().enumerate() {
+                            if bus.mode == BusRouteMode::VerticalControl {
+                                continue;
+                            }
+                            if name_map.get(bus.from_inst.as_str()) != Some(&m) {
+                                continue;
+                            }
+                            let z = prepared[m].tile.outputs[&bus.from_port][0].2;
+                            if prim_coll.is_some_and(|ci| directed.collectors[ci].bus_idxs.contains(&bi)) {
+                                coll_z = z;
+                            } else {
+                                found_other = true;
+                                other_z_max = other_z_max.max(z);
+                            }
+                        }
+                        found_other && coll_z != i32::MAX && other_z_max > coll_z
+                    };
+                    col_macros.sort_by(|&a, &b| {
+                        let key = |m: usize| {
+                            let fi = in_fan(m, inner_fan);
+                            let co = in_coll(m);
+                            let (non_trunk_north, _) = has_other_west_in(m);
+                            let other_east_south = has_other_east_south(m);
+                            // If a collector member has a non-collector East output SOUTH of its
+                            // collector output (and also belongs to the West trunk with non-trunk
+                            // West pins NORTH of its trunk pin), put pure-collector siblings NORTH
+                            // of it and pure-trunk siblings SOUTH of it!
+                            let bucket: u8 = if co && !fi {
+                                0
+                            } else if fi && co && other_east_south {
+                                1
+                            } else if fi && non_trunk_north {
+                                1
+                            } else if fi {
+                                2
+                            } else {
+                                3
+                            };
+                            (bucket, prepared[m].spec.name.as_str())
+                        };
+                        key(a).cmp(&key(b))
+                    });
+                }
+            }
+
+            // Compute directed-network-aware per-column padding (counting physical trunks/collectors
+            // instead of N duplicate logical edges!).
             let mut cursor_x = 0i32;
             for (c_idx, col_macros) in columns.iter().enumerate() {
-                let col_in_sum: i32 = col_macros.iter().map(|&i| in_cnt[i] as i32).sum();
-                let col_out_sum: i32 = col_macros.iter().map(|&i| out_cnt[i] as i32).sum();
-                let col_vctl_sum: i32 = col_macros.iter().map(|&i| vctl_in_cnt[i] as i32).sum();
-                let col_west_pad = (8 + 5 * col_in_sum + if col_vctl_sum > 0 { 2 * col_vctl_sum + 6 } else { 0 }).max(12);
-                let col_east_pad = (12 + 5 * col_out_sum).max(16);
+                let f_list = col_fanouts_by_col.get(&c_idx).cloned().unwrap_or_default();
+                let c_list = col_colls_by_col.get(&c_idx).cloned().unwrap_or_default();
+
+                // Count unique physical channel ports on West and East faces of this column.
+                let mut west_ports: BTreeSet<(usize, String)> = BTreeSet::new();
+                let mut east_ports: BTreeSet<(usize, String)> = BTreeSet::new();
+                let mut west_vctl_y0 = 0i32;
+                let mut west_vctl_neg = 0i32;
+                let mut fan_bus_set: BTreeSet<usize> = BTreeSet::new();
+                for &fi in &f_list {
+                    fan_bus_set.extend(directed.fanouts[fi].bus_idxs.iter().copied());
+                }
+                let mut coll_bus_set: BTreeSet<usize> = BTreeSet::new();
+                for &ci in &c_list {
+                    coll_bus_set.extend(directed.collectors[ci].bus_idxs.iter().copied());
+                }
+                let col_set: BTreeSet<usize> = col_macros.iter().copied().collect();
+                let local_dir_set: BTreeSet<usize> =
+                    directed.local_direct.iter().copied().collect();
+                for (bi, bus) in buses.iter().enumerate() {
+                    if bus.mode == BusRouteMode::VerticalControl {
+                        if let Some(&ti) = name_map.get(bus.to_inst.as_str()) {
+                            if col_set.contains(&ti) {
+                                if let Some(pts) = prepared[ti].tile.inputs.get(&bus.to_port) {
+                                    if !pts.is_empty()
+                                        && infer_input_info(&prepared[ti].tile, pts).entry_dir
+                                            == Dir::East
+                                    {
+                                        if pts[0].1 + prepared[ti].spec.y_offset >= 0 {
+                                            west_vctl_y0 += 1;
+                                        } else {
+                                            west_vctl_neg += pts.len() as i32;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if let Some(&ti) = name_map.get(bus.to_inst.as_str()) {
+                        if col_set.contains(&ti)
+                            && !fan_bus_set.contains(&bi)
+                            && !local_dir_set.contains(&bi)
+                        {
+                            let pts = &prepared[ti].tile.inputs[&bus.to_port];
+                            let d = infer_input_info(&prepared[ti].tile, pts).entry_dir;
+                            if d == Dir::West {
+                                east_ports.insert((ti, bus.to_port.clone()));
+                            } else {
+                                west_ports.insert((ti, bus.to_port.clone()));
+                            }
+                        }
+                    }
+                    if let Some(&fi) = name_map.get(bus.from_inst.as_str()) {
+                        if col_set.contains(&fi)
+                            && !coll_bus_set.contains(&bi)
+                            && !local_dir_set.contains(&bi)
+                        {
+                            east_ports.insert((fi, bus.from_port.clone()));
+                        }
+                    }
+                }
+                let vctl_pad = if west_vctl_y0 > 0 {
+                    2 * west_vctl_y0 + 3
+                } else if west_vctl_neg >= 8 && f_list.is_empty() {
+                    12
+                } else {
+                    0
+                };
+                let col_west_pad = if f_list.len() >= 2 {
+                    // Dual West fanout trunks: `x_outer = col_min_x - 32`, `x_inner = col_min_x - 16`,
+                    // crossing spans `[x_inner - 10 ..= x_inner + 11]`, jog at `col_min_x - 3`!
+                    (35 + 3 * (west_ports.len() as i32)).max(35)
+                } else if f_list.len() == 1 {
+                    (6 + 3 * (west_ports.len() as i32) + vctl_pad).max(8)
+                } else {
+                    (4 + 3 * (west_ports.len() as i32) + vctl_pad).max(6)
+                };
+                let mut east_fanout_ports: BTreeSet<(usize, String)> = BTreeSet::new();
+                let mut east_port_uses: BTreeMap<(usize, String), usize> = BTreeMap::new();
+                let mut adj_fan_bus_set: BTreeSet<usize> = BTreeSet::new();
+                for f in &directed.fanouts {
+                    if f.adjacent_src {
+                        adj_fan_bus_set.extend(f.bus_idxs.iter().copied());
+                    }
+                }
+                for (bi, bus) in buses.iter().enumerate() {
+                    if bus.mode == BusRouteMode::VerticalControl {
+                        continue;
+                    }
+                    if let Some(&fi) = name_map.get(bus.from_inst.as_str()) {
+                        if col_set.contains(&fi)
+                            && !coll_bus_set.contains(&bi)
+                            && !local_dir_set.contains(&bi)
+                            && !adj_fan_bus_set.contains(&bi)
+                        {
+                            let cnt = east_port_uses
+                                .entry((fi, bus.from_port.clone()))
+                                .or_insert(0);
+                            *cnt += 1;
+                            if *cnt >= 2 {
+                                east_fanout_ports.insert((fi, bus.from_port.clone()));
+                            }
+                        }
+                    }
+                }
+                let col_east_pad = if !c_list.is_empty() {
+                    (7 + 3 * (east_ports.len() as i32)).max(9)
+                } else if !east_fanout_ports.is_empty() || east_ports.len() >= 2 {
+                    (16 + 4 * (east_ports.len() as i32)).max(20)
+                } else {
+                    (5 + 3 * (east_ports.len() as i32)).max(7)
+                };
                 let col_start_x = cursor_x + col_west_pad;
 
-                // Stack macros in this column along Z, centered around Z = 0.
+                // Determine per-pair sibling Z-gaps: tight `6` normally, `18` between two siblings
+                // that BOTH participate in dual West fanout trunks so `even_odd_bus_cross` fits cleanly!
+                let mut f_sorted = f_list.clone();
+                f_sorted.sort_by_key(|&idx| {
+                    let f = &directed.fanouts[idx];
+                    (!f.adjacent_src, f.bus_idxs.len(), idx)
+                });
+                let is_dual_member = |m: usize| -> bool {
+                    if f_sorted.len() < 2 {
+                        return false;
+                    }
+                    let in_0 = directed.fanouts[f_sorted[0]]
+                        .bus_idxs
+                        .iter()
+                        .any(|&bi| name_map.get(buses[bi].to_inst.as_str()) == Some(&m));
+                    let in_1 = directed.fanouts[f_sorted[1]]
+                        .bus_idxs
+                        .iter()
+                        .any(|&bi| name_map.get(buses[bi].to_inst.as_str()) == Some(&m));
+                    in_0 && in_1
+                };
+                let mut gaps: Vec<i32> = Vec::with_capacity(col_macros.len().saturating_sub(1));
+                for pair in col_macros.windows(2) {
+                    if is_dual_member(pair[0]) && is_dual_member(pair[1]) {
+                        gaps.push(18);
+                    } else {
+                        gaps.push(5);
+                    }
+                }
+
+                // Stack macros in this column along Z. For single-macro columns with a direct
+                // adjacent-column input from column `c_idx - 1`, align Z directly to the source pin!
                 let total_z: i32 = col_macros
                     .iter()
                     .map(|&i| prepared[i].dims().2)
                     .sum::<i32>()
-                    + z_bank_gap * (col_macros.len().saturating_sub(1) as i32);
+                    + gaps.iter().sum::<i32>();
                 let mut cursor_z = -total_z / 2;
-                let mut col_max_x = col_start_x;
+                if col_macros.len() == 1 && c_idx > 0 {
+                    let m_idx = col_macros[0];
+                    if let Some(&b_idx) = directed.local_direct.iter().find(|&&bi| {
+                        name_map.get(buses[bi].to_inst.as_str()) == Some(&m_idx)
+                    }) {
+                        let fi = name_map[buses[b_idx].from_inst.as_str()];
+                        let src_local_z = prepared[fi].tile.outputs[&buses[b_idx].from_port][0].2;
+                        let dst_local_z = prepared[m_idx].tile.inputs[&buses[b_idx].to_port][0].2;
+                        let src_world_z = origins[fi].2 + src_local_z;
+                        // If source macro has an East-entering input South of `src_local_z`
+                        // (e.g. `rf.east_data()`), offset North by 8 so we don't block it!
+                        let src_has_east_in_south = buses.iter().any(|ob| {
+                            ob.mode != BusRouteMode::VerticalControl
+                                && name_map.get(ob.to_inst.as_str()) == Some(&fi)
+                                && prepared[fi].tile.inputs.get(&ob.to_port).is_some_and(|pts| {
+                                    !pts.is_empty()
+                                        && infer_input_info(&prepared[fi].tile, pts).entry_dir
+                                            == Dir::West
+                                        && pts[0].2 > src_local_z
+                                })
+                        });
+                        let target_pin_z = if src_has_east_in_south {
+                            src_world_z - 10
+                        } else {
+                            src_world_z
+                        };
+                        let desired_oz = target_pin_z - dst_local_z;
+                        cursor_z = desired_oz + prepared[m_idx].local_min.2;
+                    }
+                }
 
+                let mut col_max_x = col_start_x;
                 for (r_idx, &i) in col_macros.iter().enumerate() {
                     let m = &prepared[i];
                     let ox = col_start_x - m.local_min.0;
                     let oz = cursor_z - m.local_min.2;
                     let oy = m.spec.y_offset;
-                    let orig = shift_clear_of_boxes(m, (ox, oy, oz), &placed_boxes, 6);
+                    let orig = shift_clear_of_boxes(m, (ox, oy, oz), &placed_boxes, 3);
                     origins[i] = orig;
                     rows[i] = r_idx;
                     cols[i] = c_idx;
                     let aabb = world_aabb(m, orig);
                     placed_boxes.push(aabb);
                     col_max_x = col_max_x.max(aabb.1 .0);
-                    cursor_z = aabb.1 .2 + z_bank_gap;
+                    if let Some(&g) = gaps.get(r_idx) {
+                        cursor_z = aabb.1 .2 + g;
+                    }
                 }
                 cursor_x = col_max_x + col_east_pad;
             }
+
+            // Re-run `analyze_directed_networks` with final `cols` and stash on `CandidatePlacement`.
+            let final_directed = directed;
+            let aabbs: Vec<(Point, Point)> =
+                (0..n).map(|i| world_aabb(&prepared[i], origins[i])).collect();
+            let mut col_x_span = vec![(0, 0); n];
+            let mut by_col: BTreeMap<usize, (i32, i32)> = BTreeMap::new();
+            for i in 0..n {
+                if prepared[i].spec.fixed_origin.is_some() {
+                    continue;
+                }
+                let (mn, mx) = aabbs[i];
+                by_col
+                    .entry(cols[i])
+                    .and_modify(|e| {
+                        e.0 = e.0.min(mn.0);
+                        e.1 = e.1.max(mx.0);
+                    })
+                    .or_insert((mn.0, mx.0));
+            }
+            for i in 0..n {
+                if prepared[i].spec.fixed_origin.is_some() {
+                    col_x_span[i] = (aabbs[i].0 .0, aabbs[i].1 .0);
+                } else {
+                    col_x_span[i] = by_col[&cols[i]];
+                }
+            }
+            return CandidatePlacement {
+                kind,
+                origins,
+                aabbs,
+                rows,
+                cols,
+                col_x_span,
+                mid_z_band,
+                directed: final_directed,
+            };
         }
     }
 
@@ -1062,9 +1593,193 @@ fn build_candidate_placement(
         origins,
         aabbs,
         rows,
+        cols,
         col_x_span,
         mid_z_band,
+        directed: DirectedNetAnalysis::default(),
     }
+}
+
+/// Normalize logical channel buses into directed physical networks for a columnar placement:
+/// 1. Multi-driver column Wire-OR Z-collectors (`>= 2` sources in column `c_src` -> `(ti, to_port)`).
+/// 2. Multi-sink column fanout Z-trunks (`(fi, from_port)` -> `>= 2` sinks on West face of `c_dst`).
+/// 3. Adjacent-column 1-to-1 local direct buses (`c_src + 1 == c_dst`, exiting East -> entering West).
+fn analyze_directed_networks(
+    prepared: &[PreparedMacro],
+    name_map: &BTreeMap<&str, usize>,
+    buses: &[BusNetSpec],
+    cols: &[usize],
+) -> DirectedNetAnalysis {
+    let mut out = DirectedNetAnalysis::default();
+
+    // Group channel buses by `(ti, to_port)` to detect multi-driver Wire-OR destinations.
+    let mut by_dst: BTreeMap<(usize, String), Vec<usize>> = BTreeMap::new();
+    let mut by_src: BTreeMap<(usize, String), Vec<usize>> = BTreeMap::new();
+    for (bi, bus) in buses.iter().enumerate() {
+        if bus.mode == BusRouteMode::VerticalControl {
+            continue;
+        }
+        let fi = name_map[bus.from_inst.as_str()];
+        let ti = name_map[bus.to_inst.as_str()];
+        by_dst.entry((ti, bus.to_port.clone())).or_default().push(bi);
+        by_src.entry((fi, bus.from_port.clone())).or_default().push(bi);
+    }
+
+    let mut claimed: BTreeSet<usize> = BTreeSet::new();
+
+    // 1. Column Wire-OR Z-collectors: destination `(ti, to_port)` has `>= 2` drivers (with at least
+    //    one `WireOr`) where `>= 2` drivers come from distinct macros in the SAME column `c_src`!
+    for ((ti, to_port), dst_buses) in &by_dst {
+        let is_wor_dst = dst_buses.len() >= 2
+            && dst_buses
+                .iter()
+                .any(|&bi| buses[bi].mode == BusRouteMode::WireOr);
+        if !is_wor_dst {
+            continue;
+        }
+        let dst_pts = &prepared[*ti].tile.inputs[to_port];
+        let dst_y0 = dst_pts[0].1 + prepared[*ti].spec.y_offset;
+        let mut by_src_col: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for &bi in dst_buses {
+            let fi = name_map[buses[bi].from_inst.as_str()];
+            if cols[fi] == usize::MAX || cols[fi] == cols[*ti] {
+                continue;
+            }
+            let src_pts = &prepared[fi].tile.outputs[&buses[bi].from_port];
+            let src_y0 = src_pts[buses[bi].src_offset].1 + prepared[fi].spec.y_offset;
+            let src_aabb = (prepared[fi].local_min, prepared[fi].local_max);
+            let out_dir = infer_output_dir(&prepared[fi].tile, src_pts, src_aabb);
+            if src_y0 == dst_y0 + 2 * (buses[bi].dst_offset as i32) && out_dir == Dir::East {
+                by_src_col.entry(cols[fi]).or_default().push(bi);
+            }
+        }
+        for (c_src, group) in by_src_col {
+            // Require `>= 2` distinct source macros in column `c_src`.
+            let distinct_srcs: BTreeSet<usize> = group
+                .iter()
+                .map(|&bi| name_map[buses[bi].from_inst.as_str()])
+                .collect();
+            if distinct_srcs.len() < 2 {
+                continue;
+            }
+            let dst_info = infer_input_info(&prepared[*ti].tile, dst_pts);
+            let direct_to_dst = cols[*ti] == c_src + 1
+                && group.len() == dst_buses.len()
+                && dst_info.entry_dir == Dir::East
+                && !dst_info.multi_reader_floor;
+            for &bi in &group {
+                claimed.insert(bi);
+            }
+            out.collectors.push(ColCollectorSpec {
+                c_src,
+                ti: *ti,
+                to_port: to_port.clone(),
+                bus_idxs: group,
+                direct_to_dst,
+            });
+        }
+    }
+
+    // 2. Column Multi-Sink Fanout Z-trunks: producer `(fi, from_port)` drives `>= 2` distinct
+    //    sinks on the West face (`Dir::East`) of the SAME column `c_dst` (`cols[fi] < c_dst`).
+    for ((fi, from_port), src_buses) in &by_src {
+        if src_buses.len() < 2 || cols[*fi] == usize::MAX {
+            continue;
+        }
+        let src_pts = &prepared[*fi].tile.outputs[from_port];
+        let src_aabb = (prepared[*fi].local_min, prepared[*fi].local_max);
+        let out_dir = infer_output_dir(&prepared[*fi].tile, src_pts, src_aabb);
+        if out_dir != Dir::East {
+            continue;
+        }
+        let src_y0 = src_pts[0].1 + prepared[*fi].spec.y_offset;
+        let mut by_dst_col: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for &bi in src_buses {
+            if claimed.contains(&bi) || buses[bi].mode == BusRouteMode::WireOr {
+                continue;
+            }
+            let ti = name_map[buses[bi].to_inst.as_str()];
+            if cols[ti] == usize::MAX || cols[ti] <= cols[*fi] {
+                continue;
+            }
+            // Only pure single-driver destination ports enter a fanout Z-trunk cleanly.
+            if by_dst[&(ti, buses[bi].to_port.clone())].len() > 1 {
+                continue;
+            }
+            let dst_pts = &prepared[ti].tile.inputs[&buses[bi].to_port];
+            let dinfo = infer_input_info(&prepared[ti].tile, dst_pts);
+            let dst_y0 = dst_pts[0].1 + prepared[ti].spec.y_offset;
+            if buses[bi].src_offset == 0
+                && buses[bi].dst_offset == 0
+                && src_y0 == dst_y0
+                && dinfo.entry_dir == Dir::East
+                && !dinfo.multi_reader_floor
+            {
+                by_dst_col.entry(cols[ti]).or_default().push(bi);
+            }
+        }
+        for (c_dst, group) in by_dst_col {
+            let distinct_dsts: BTreeSet<usize> = group
+                .iter()
+                .map(|&bi| name_map[buses[bi].to_inst.as_str()])
+                .collect();
+            if distinct_dsts.len() < 2 {
+                continue;
+            }
+            for &bi in &group {
+                claimed.insert(bi);
+            }
+            out.fanouts.push(ColFanoutSpec {
+                fi: *fi,
+                from_port: from_port.clone(),
+                c_dst,
+                bus_idxs: group,
+                adjacent_src: cols[*fi] + 1 == c_dst,
+            });
+        }
+    }
+
+    // 3. Adjacent-column 1-to-1 local direct buses (`c_src + 1 == c_dst`, exiting East -> entering West).
+    for (bi, bus) in buses.iter().enumerate() {
+        if bus.mode != BusRouteMode::DirectChannel || claimed.contains(&bi) {
+            continue;
+        }
+        let fi = name_map[bus.from_inst.as_str()];
+        let ti = name_map[bus.to_inst.as_str()];
+        if cols[fi] == usize::MAX || cols[ti] != cols[fi] + 1 {
+            continue;
+        }
+        if by_src[&(fi, bus.from_port.clone())].len() != 1
+            || by_dst[&(ti, bus.to_port.clone())].len() != 1
+        {
+            continue;
+        }
+        // Also ensure no VerticalControl shares this source port.
+        let vctl_shares_src = buses.iter().any(|ob| {
+            ob.mode == BusRouteMode::VerticalControl
+                && ob.from_inst == bus.from_inst
+                && ob.from_port == bus.from_port
+        });
+        if vctl_shares_src {
+            continue;
+        }
+        let src_pts = &prepared[fi].tile.outputs[&bus.from_port];
+        let dst_pts = &prepared[ti].tile.inputs[&bus.to_port];
+        let src_aabb = (prepared[fi].local_min, prepared[fi].local_max);
+        let out_dir = infer_output_dir(&prepared[fi].tile, src_pts, src_aabb);
+        let dinfo = infer_input_info(&prepared[ti].tile, dst_pts);
+        let src_y0 = src_pts[bus.src_offset].1 + prepared[fi].spec.y_offset;
+        let dst_y0 = dst_pts[bus.dst_offset].1 + prepared[ti].spec.y_offset;
+        if out_dir == Dir::East
+            && dinfo.entry_dir == Dir::East
+            && !dinfo.multi_reader_floor
+            && src_y0 == dst_y0
+        {
+            out.local_direct.push(bi);
+        }
+    }
+
+    out
 }
 
 fn world_aabb(m: &PreparedMacro, origin: Point) -> (Point, Point) {
@@ -1285,10 +2000,15 @@ struct BusPlan {
     /// Optional west perimeter bypass `(x_bypass, z_from_chan, z_to_chan)` when `TwoRowUFold`
     /// `Mid` channel encounters an unresolvable 2-cycle crossing.
     bypass_x: Option<(i32, i32, i32)>,
-    /// Metal layer tier (`0` = M1 base plane `y = y_base`, `>= 1` = elevated M2+ overpass at `y_base + 68 * tier`).
+    /// Metal layer tier (`0` = M1 base plane `y = y_base`, `>= 1` = elevated M2+ overpass).
     metal_tier: usize,
+    /// Exact elevated Y base coordinate when `metal_tier >= 1`.
+    m2_y_elev: i32,
     /// When `metal_tier >= 1`: `(z_via_start, x_out_odd, x_in_odd)` for the 3D M1↔M2 even/odd diagonal via ramps.
     m2_via: Option<(i32, i32, i32)>,
+    /// Optional index in `bus_plans` of a same-channel, same-destination `WireOr` host bus whose
+    /// horizontal X-trunk this bus merges into directly via `BoardRouter::or_into`!
+    or_trunk_tap: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -1302,11 +2022,1336 @@ struct PlannedCrossing {
     cx: i32,
     cz: i32,
     y_base: i32,
-    width: usize,
+    /// Bit width of the X-running bus.
+    x_width: usize,
+    /// Bit width of the Z-running bus.
+    z_width: usize,
     /// `+1` if `x_bus` runs East (`+X`), `-1` if West (`-X`).
     x_dir: i32,
     /// `+1` if `z_bus` stub runs South (`+Z`), `-1` if North (`-Z`).
     z_dir: i32,
+}
+
+/// Emit a flat 1-bit Z-running dust+repeater ray along fixed `(x, y)` from `z_start`
+/// (already placed DUST!) to `z_end` (inclusive), stepping by `z_step ∈ {+1, -1}`:
+/// - `reserved_dust`: Z coordinates that MUST remain DUST (tap stations / contributor hubs).
+/// - `force_end_rep`: when true, places a repeater facing `z_step` at `z_end`.
+/// - Maintains `age <= 14` (`ss >= 2`) across every dust cell via exact lookahead!
+#[allow(clippy::too_many_arguments)]
+fn emit_z_ray(
+    router: &mut BoardRouter,
+    x: i32,
+    y: i32,
+    z_start: i32,
+    z_end: i32,
+    z_step: i32,
+    reserved_dust: &BTreeSet<i32>,
+    force_end_rep: bool,
+    init_age: usize,
+    label: &str,
+) -> Result<(usize, usize), HdlError> {
+    if z_start == z_end {
+        return Ok((0, 0));
+    }
+    debug_assert_eq!((z_end - z_start).signum(), z_step);
+    let dir = if z_step > 0 { Dir::South } else { Dir::North };
+    let mut zs = Vec::new();
+    let mut z = z_start + z_step;
+    loop {
+        zs.push(z);
+        if z == z_end {
+            break;
+        }
+        z += z_step;
+    }
+    let len = zs.len();
+    let mut can_rep = vec![false; len];
+    for (k, &zk) in zs.iter().enumerate() {
+        if k + 1 == len {
+            can_rep[k] = force_end_rep;
+        } else {
+            can_rep[k] = !reserved_dust.contains(&zk);
+        }
+    }
+
+    let mut age = init_age;
+    let mut reps = 0usize;
+    for (k, &zk) in zs.iter().enumerate() {
+        let force_here = k + 1 == len && force_end_rep;
+        let must_refresh = if !force_here && can_rep[k] {
+            if let Some(ns) = ((k + 1)..len).find(|&j| can_rep[j]) {
+                age + (ns - k) > 14
+            } else {
+                age + (len - k) > 14
+            }
+        } else {
+            false
+        };
+        let place_rep = force_here || (can_rep[k] && (age >= 13 || must_refresh));
+        if place_rep {
+            router.rep((x, y, zk), dir.repeater_toward())?;
+            age = 0;
+            reps += 1;
+        } else {
+            age += 1;
+            if age > 15 {
+                return Err(err(format!(
+                    "emit_z_ray {label}: signal strength exhausted at ({x},{y},{zk})"
+                )));
+            }
+            router.on((x, y, zk), DUST)?;
+            router.tile.build.labels.insert((x, y, zk), label.to_owned());
+        }
+    }
+    Ok((reps, len))
+}
+
+/// Emit a 1-bit tapped Z-trunk ray from `z_start` to `z_end` along `z_step ∈ {+1, -1}`,
+/// automatically stitching through any pre-placed `even_odd_bus_cross` bridges along the ray!
+#[allow(clippy::too_many_arguments)]
+fn emit_z_ray_with_crossings(
+    router: &mut BoardRouter,
+    x: i32,
+    y: i32,
+    z_start: i32,
+    z_end: i32,
+    z_step: i32,
+    reserved_dust: &BTreeSet<i32>,
+    ray_crossings: &[(i32, Point, Point)], // sorted along `z_step`: (cz, ortho_in, ortho_out)
+    label: &str,
+) -> Result<(usize, usize), HdlError> {
+    if z_start == z_end {
+        return Ok((0, 0));
+    }
+    let mut cur_z = z_start;
+    let mut cur_age = 1usize;
+    let mut total_reps = 0usize;
+    let mut total_len = 0usize;
+    let mut seg = 0usize;
+    for &(cz, o_in, o_out) in ray_crossings {
+        let in_range = if z_step > 0 {
+            cz > cur_z && cz < z_end
+        } else {
+            cz < cur_z && cz > z_end
+        };
+        if !in_range {
+            continue;
+        }
+        let stop_z = o_in.2 - z_step;
+        let seg_lbl = router
+            .tile
+            .build
+            .labels
+            .get(&(x, y, cur_z))
+            .cloned()
+            .unwrap_or_else(|| format!("{label}_s{seg}"));
+        let (r, l) = emit_z_ray(
+            router,
+            x,
+            y,
+            cur_z,
+            stop_z,
+            z_step,
+            reserved_dust,
+            true,
+            cur_age,
+            &seg_lbl,
+        )?;
+        total_reps += r + 2;
+        total_len += l + (o_out.2 - o_in.2).unsigned_abs() as usize + 1;
+        cur_z = o_out.2;
+        // `even_odd_bus_cross` `ortho_out` exits 5 dust blocks after its output repeater (ss = 10 -> age = 6).
+        cur_age = 6;
+        seg += 1;
+    }
+    if cur_z != z_end {
+        let seg_lbl = router
+            .tile
+            .build
+            .labels
+            .get(&(x, y, cur_z))
+            .cloned()
+            .unwrap_or_else(|| format!("{label}_s{seg}"));
+        let (r, l) = emit_z_ray(
+            router,
+            x,
+            y,
+            cur_z,
+            z_end,
+            z_step,
+            reserved_dust,
+            false,
+            cur_age,
+            &seg_lbl,
+        )?;
+        total_reps += r;
+        total_len += l;
+    }
+    Ok((total_reps, total_len))
+}
+
+/// Check that a candidate multi-bit local inter-column bus path has zero voxel collisions
+/// and zero horizontal dust crosstalk against all existing blocks in `tile`.
+fn local_bus_path_clear(tile: &Tile, bit_paths: &[Vec<Point>]) -> bool {
+    let cells = &tile.build.cells;
+    for pts in bit_paths {
+        let mut steps = vec![pts[0]];
+        for pair in pts.windows(2) {
+            let [a, b] = [pair[0], pair[1]];
+            if a.1 != b.1 || (a.0 != b.0 && a.2 != b.2) {
+                return false;
+            }
+            let dx = (b.0 - a.0).signum();
+            let dz = (b.2 - a.2).signum();
+            let mut cur = a;
+            while cur != b {
+                cur = (cur.0 + dx, cur.1, cur.2 + dz);
+                steps.push(cur);
+            }
+        }
+        if steps.len() < 3 {
+            return false;
+        }
+        let p_first = steps[0];
+        let p_last = *steps.last().unwrap();
+        for &p in &steps[1..steps.len() - 1] {
+            if cells.contains_key(&p) || cells.contains_key(&(p.0, p.1 - 1, p.2)) {
+                return false;
+            }
+            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let nb = (p.0 + dx, p.1, p.2 + dz);
+                if nb == p_first || nb == p_last {
+                    continue;
+                }
+                if let Some(st) = cells.get(&nb) {
+                    if st.starts_with("minecraft:redstone_wire")
+                        || st.starts_with("minecraft:target")
+                        || st.starts_with("minecraft:repeater")
+                        || st.starts_with("minecraft:comparator")
+                        || st.starts_with("minecraft:redstone_torch")
+                        || st.starts_with("minecraft:redstone_wall_torch")
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Pre-route directed physical networks on `CompactMultiBankGrid` before global Left-Edge channel routing:
+/// 1) Column Wire-OR Z-Collectors (`K` sources in one column -> 1 virtual bus or local direct!)
+/// 2) Column Multi-Sink Fanout Z-Trunks (1 producer -> `K` sinks in one column, dual-trunk crossing-safe!)
+/// 3) Adjacent-Column 1-to-1 Local Direct Buses (direct inter-column corridor jog, 0 perimeter tracks!)
+#[allow(clippy::too_many_arguments)]
+fn synthesize_directed_networks(
+    router: &mut BoardRouter,
+    plan: &CandidatePlacement,
+    prepared: &[PreparedMacro],
+    name_to_idx: &BTreeMap<String, usize>,
+    raw_chan_indices: &[usize],
+    vctl_indices: &[usize],
+    work_buses: &mut Vec<BusNetSpec>,
+    pre_src_overrides: &mut BTreeMap<usize, (Vec<Point>, Option<i32>, Dir, bool)>,
+    pre_dst_overrides: &mut BTreeMap<
+        usize,
+        (Vec<Point>, Vec<Point>, HubApproach, Option<i32>, Dir, bool),
+    >,
+    shared_vctl_taps: &mut BTreeMap<usize, Vec<Point>>,
+    used_stub_xs: &mut Vec<i32>,
+    pre_routed_bits: &mut usize,
+    pre_crossings_inserted: &mut usize,
+    pre_crossing_blocks: &mut usize,
+    local_west_wires: &mut Vec<((i32, i32), i32)>,
+    local_east_wires: &mut Vec<((i32, i32), i32)>,
+) -> Result<Vec<usize>, HdlError> {
+    let mut consumed: BTreeSet<usize> = BTreeSet::new();
+    let mut added_virtual: Vec<usize> = Vec::new();
+    let debug = std::env::var_os("AUTOPLAN_DEBUG").is_some();
+
+    // -------------------------------------------------------------------------
+    // Pass 1: Column Wire-OR Z-Collectors
+    // -------------------------------------------------------------------------
+    for (ci, coll) in plan.directed.collectors.iter().enumerate() {
+        let dst_q = format!("{}.{}", prepared[coll.ti].spec.name, coll.to_port);
+        let full_dst_pts = router.tile.inputs[&dst_q].clone();
+        let y_base = full_dst_pts[0].1;
+
+        // Gather `(b_idx, fi, src_pts, dst_offset, width, z_src)` for every contributor.
+        let mut contribs: Vec<(usize, usize, Vec<Point>, usize, usize, i32)> = Vec::new();
+        let mut max_dst_w = 0usize;
+        let mut widest_b_idx = coll.bus_idxs[0];
+        let mut widest_w = 0usize;
+        for &bi in &coll.bus_idxs {
+            let bus = &work_buses[bi];
+            let fi = name_to_idx[&bus.from_inst];
+            let src_q = format!("{}.{}", prepared[fi].spec.name, bus.from_port);
+            let raw_src = router.tile.outputs[&src_q].clone();
+            let (sw, dw) = bus.resolve_ranges(raw_src.len(), full_dst_pts.len())?;
+            let spts = raw_src[bus.src_offset..bus.src_offset + sw].to_vec();
+            let zs = spts[0].2;
+            max_dst_w = max_dst_w.max(bus.dst_offset + dw);
+            if dw > widest_w {
+                widest_w = dw;
+                widest_b_idx = bi;
+            }
+            contribs.push((bi, fi, spts, bus.dst_offset, dw, zs));
+        }
+
+        let col_src_max_x = plan.col_x_span[contribs[0].1].1;
+        let mut x_coll = col_src_max_x + 4;
+        while used_stub_xs.iter().any(|&u| (u - x_coll).abs() < 3) {
+            x_coll += 1;
+        }
+        // Choose `z_exit`: for adjacent `direct_to_dst`, align directly to `full_dst_pts[0].2`;
+        // otherwise pick the contributor Z closest to `full_dst_pts[0].2`.
+        let mut z_exit = if coll.direct_to_dst {
+            full_dst_pts[0].2
+        } else {
+            contribs
+                .iter()
+                .min_by_key(|c| (c.5 - full_dst_pts[0].2).abs())
+                .unwrap()
+                .5
+        };
+        let direct_ok = if coll.direct_to_dst {
+            // Ensure no contributor sits at `z_exit ± 1` (which would collide with North/South hub repeater).
+            !contribs.iter().any(|c| (c.5 - z_exit).abs() == 1)
+                && full_dst_pts[0].0 >= x_coll + 3
+        } else {
+            false
+        };
+        if !direct_ok && contribs.iter().any(|c| (c.5 - z_exit).abs() == 1) {
+            z_exit = contribs
+                .iter()
+                .min_by_key(|c| (c.5 - full_dst_pts[0].2).abs())
+                .unwrap()
+                .5;
+        }
+
+        // Verify that no non-collector macro in `c_src` has an East output inside `[z_min..z_max]`
+        // that would have to cross `x_coll`! (Wait: even if one does, `direct_to_dst` only affects
+        // this column's East corridor, so check any OTHER East output in `c_src`.)
+        let coll_z_min = contribs.iter().map(|c| c.5).min().unwrap().min(z_exit);
+        let coll_z_max = contribs.iter().map(|c| c.5).max().unwrap().max(z_exit);
+        let blocks_other_east = raw_chan_indices.iter().any(|&obi| {
+            if coll.bus_idxs.contains(&obi) {
+                return false;
+            }
+            let ob = &work_buses[obi];
+            let ofi = name_to_idx[&ob.from_inst];
+            if plan.cols[ofi] != coll.c_src {
+                return false;
+            }
+            let oq = format!("{}.{}", prepared[ofi].spec.name, ob.from_port);
+            let opts = &router.tile.outputs[&oq];
+            let od = infer_output_dir(&router.tile, opts, plan.aabbs[ofi]);
+            let oz = opts[0].2;
+            od == Dir::East && oz >= coll_z_min - 2 && oz <= coll_z_max + 2
+        });
+        if blocks_other_east {
+            if debug {
+                eprintln!(
+                    "  [directed] skip collector #{ci} c_src={} -> {}.{} (blocks sibling East output)",
+                    coll.c_src, prepared[coll.ti].spec.name, coll.to_port
+                );
+            }
+            continue;
+        }
+
+        used_stub_xs.push(x_coll);
+        let coll_prefix = format!("zcoll{ci}_{}_{}", prepared[coll.ti].spec.name, coll.to_port);
+        let mut max_coll_gt = 0u32;
+        let mut out_pts = Vec::with_capacity(max_dst_w);
+
+        for bit in 0..max_dst_w {
+            let y = y_base + 2 * bit as i32;
+            let lbl = format!("{coll_prefix}_{bit}");
+            let mut north_zs = BTreeSet::new();
+            let mut south_zs = BTreeSet::new();
+            let mut has_center = false;
+            let mut bit_reps = 0usize;
+
+            for &(bi, _, ref spts, dst_off, dw, zs) in &contribs {
+                if bit < dst_off || bit >= dst_off + dw {
+                    continue;
+                }
+                let sp = spts[bit - dst_off];
+                let entry_rep_pt = (x_coll - 1, y, zs);
+                let t = router.path(
+                    &format!("{}_in{bi}_{bit}", coll_prefix),
+                    &[sp, entry_rep_pt],
+                    true,
+                    true,
+                )?;
+                bit_reps = bit_reps.max(t.repeaters);
+                if zs < z_exit {
+                    north_zs.insert(zs);
+                } else if zs > z_exit {
+                    south_zs.insert(zs);
+                } else {
+                    has_center = true;
+                }
+            }
+            if north_zs.is_empty() && south_zs.is_empty() && !has_center {
+                continue;
+            }
+
+            // Hub cell at `(x_coll, y, z_exit)`.
+            router.on((x_coll, y, z_exit), DUST)?;
+            router.tile.build.labels.insert((x_coll, y, z_exit), lbl.clone());
+
+            let mut ray_reps = 0usize;
+            if let Some(&zn_min) = north_zs.iter().next() {
+                router.on((x_coll, y, zn_min), DUST)?;
+                router.tile.build.labels.insert((x_coll, y, zn_min), lbl.clone());
+                let (r, _) = emit_z_ray(
+                    router,
+                    x_coll,
+                    y,
+                    zn_min,
+                    z_exit - 1,
+                    1,
+                    &north_zs,
+                    true,
+                    1,
+                    &lbl,
+                )?;
+                ray_reps = ray_reps.max(r);
+            }
+            if let Some(&zs_max) = south_zs.iter().next_back() {
+                router.on((x_coll, y, zs_max), DUST)?;
+                router.tile.build.labels.insert((x_coll, y, zs_max), lbl.clone());
+                let (r, _) = emit_z_ray(
+                    router,
+                    x_coll,
+                    y,
+                    zs_max,
+                    z_exit + 1,
+                    -1,
+                    &south_zs,
+                    true,
+                    1,
+                    &lbl,
+                )?;
+                ray_reps = ray_reps.max(r);
+            }
+
+            if direct_ok {
+                let dp = full_dst_pts[bit];
+                let t_out = router.path(
+                    &format!("{coll_prefix}_out_{bit}"),
+                    &[(x_coll, y, z_exit), dp],
+                    true,
+                    true,
+                )?;
+                let gt = ((bit_reps + ray_reps + t_out.repeaters) * 2) as u32;
+                max_coll_gt = max_coll_gt.max(gt);
+            } else {
+                // Emit a clean 3-block East-isolated tap at `(x_coll + 3, y, z_exit)` for the channel router.
+                let out_lbl = format!("{coll_prefix}_tap_{bit}");
+                router.rep((x_coll + 1, y, z_exit), Dir::East.repeater_toward())?;
+                router.on((x_coll + 2, y, z_exit), DUST)?;
+                router.tile.build.labels.insert((x_coll + 2, y, z_exit), out_lbl.clone());
+                router.on((x_coll + 3, y, z_exit), DUST)?;
+                router.tile.build.labels.insert((x_coll + 3, y, z_exit), out_lbl);
+                out_pts.push((x_coll + 3, y, z_exit));
+                let gt = ((bit_reps + ray_reps + 1) * 2) as u32;
+                max_coll_gt = max_coll_gt.max(gt);
+            }
+        }
+
+        router.timing.record(NetTiming::new(
+            &coll_prefix,
+            (max_coll_gt / 2) as usize,
+            0,
+            (coll_z_max - coll_z_min).unsigned_abs() as usize,
+            max_coll_gt,
+        ));
+        for &bi in &coll.bus_idxs {
+            consumed.insert(bi);
+        }
+
+        if direct_ok {
+            if debug {
+                eprintln!(
+                    "  [directed] LOCAL collector #{ci} ({} buses -> {}.{}, x_coll={x_coll}, z={coll_z_min}..{coll_z_max}, delay={max_coll_gt} gt)",
+                    coll.bus_idxs.len(),
+                    prepared[coll.ti].spec.name,
+                    coll.to_port
+                );
+            }
+        } else {
+            let x_tap = x_coll + 3;
+            used_stub_xs.push(x_tap);
+            let rep_bus = work_buses[widest_b_idx].clone();
+            let v_idx = work_buses.len();
+            work_buses.push(BusNetSpec {
+                name: format!("vcoll{ci}_{}_{}", prepared[coll.ti].spec.name, coll.to_port),
+                from_inst: rep_bus.from_inst,
+                from_port: rep_bus.from_port,
+                to_inst: prepared[coll.ti].spec.name.clone(),
+                to_port: coll.to_port.clone(),
+                weight: rep_bus.weight,
+                mode: BusRouteMode::WireOr,
+                src_offset: 0,
+                dst_offset: 0,
+                slice_width: Some(max_dst_w),
+            });
+            pre_src_overrides.insert(v_idx, (out_pts, Some(x_tap), Dir::East, true));
+            added_virtual.push(v_idx);
+            if debug {
+                eprintln!(
+                    "  [directed] REDUCED collector #{ci} ({} buses -> 1 virtual bus -> {}.{}, x_tap={x_tap}, z={coll_z_min}..{coll_z_max})",
+                    coll.bus_idxs.len(),
+                    prepared[coll.ti].spec.name,
+                    coll.to_port
+                );
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Pass 2: Column Multi-Sink Fanout Z-Trunks (1 or 2 West trunks per column!)
+    // -------------------------------------------------------------------------
+    let mut fanouts_by_col: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (idx, f) in plan.directed.fanouts.iter().enumerate() {
+        fanouts_by_col.entry(f.c_dst).or_default().push(idx);
+    }
+
+    // Helper: check if any non-trunk West-entering channel bus pin on column `c_dst` sits inside `[z_lo, z_hi]`.
+    let blocks_other_west = |router: &BoardRouter,
+                             work_buses: &[BusNetSpec],
+                             c_dst: usize,
+                             trunk_bus_set: &BTreeSet<usize>,
+                             z_lo: i32,
+                             z_hi: i32|
+     -> bool {
+        raw_chan_indices.iter().any(|&obi| {
+            if trunk_bus_set.contains(&obi) {
+                return false;
+            }
+            let ob = &work_buses[obi];
+            let oti = name_to_idx[&ob.to_inst];
+            if plan.cols[oti] != c_dst {
+                return false;
+            }
+            let oq = format!("{}.{}", prepared[oti].spec.name, ob.to_port);
+            let opts = &router.tile.inputs[&oq];
+            let od = infer_input_info(&router.tile, opts).entry_dir;
+            let oz = opts[0].2;
+            od == Dir::East && oz >= z_lo - 2 && oz <= z_hi + 2
+        })
+    };
+
+    // Helper: count `y >= 0` West-facing VerticalControl inputs on column `c_dst`.
+    let col_y0_west_vctl = |router: &BoardRouter, work_buses: &[BusNetSpec], c_dst: usize| -> i32 {
+        let mut cnt = 0i32;
+        for &vi in vctl_indices {
+            let vb = &work_buses[vi];
+            let vti = name_to_idx[&vb.to_inst];
+            if plan.cols[vti] != c_dst {
+                continue;
+            }
+            let vq = format!("{}.{}", prepared[vti].spec.name, vb.to_port);
+            if let Some(vpts) = router.tile.inputs.get(&vq) {
+                if !vpts.is_empty()
+                    && vpts[0].1 >= 0
+                    && infer_input_info(&router.tile, vpts).entry_dir == Dir::East
+                {
+                    cnt += 1;
+                }
+            }
+        }
+        cnt
+    };
+
+    // Helper: extract sink info `(bi, ti, dst_pts, width, z_dst)` for a `ColFanoutSpec`.
+    let gather_sinks = |router: &BoardRouter,
+                        f: &ColFanoutSpec,
+                        work_buses: &[BusNetSpec]|
+     -> Result<(Vec<(usize, usize, Vec<Point>, usize, i32)>, usize, usize), HdlError> {
+        let src_q = format!("{}.{}", prepared[f.fi].spec.name, f.from_port);
+        let src_len = router.tile.outputs[&src_q].len();
+        let mut sinks = Vec::with_capacity(f.bus_idxs.len());
+        let mut max_w = 0usize;
+        let mut widest_bi = f.bus_idxs[0];
+        for &bi in &f.bus_idxs {
+            let bus = &work_buses[bi];
+            let ti = name_to_idx[&bus.to_inst];
+            let dst_q = format!("{}.{}", prepared[ti].spec.name, bus.to_port);
+            let raw_dst = router.tile.inputs[&dst_q].clone();
+            let (_, dw) = bus.resolve_ranges(src_len, raw_dst.len())?;
+            let dpts = raw_dst[bus.dst_offset..bus.dst_offset + dw].to_vec();
+            let zd = dpts[0].2;
+            if dw > max_w {
+                max_w = dw;
+                widest_bi = bi;
+            }
+            sinks.push((bi, ti, dpts, dw, zd));
+        }
+        sinks.sort_by_key(|s| s.4);
+        Ok((sinks, max_w, widest_bi))
+    };
+
+    for (c_dst, mut f_idxs) in fanouts_by_col {
+        // Sort: adjacent/smaller trunk first (`outer`), larger/non-adjacent second (`inner`).
+        f_idxs.sort_by_key(|&idx| {
+            let f = &plan.directed.fanouts[idx];
+            (!f.adjacent_src, f.bus_idxs.len(), idx)
+        });
+        let first_ti = name_to_idx[&work_buses[plan.directed.fanouts[f_idxs[0]].bus_idxs[0]].to_inst];
+        let col_dst_min_x = plan.col_x_span[first_ti].0;
+
+        if f_idxs.len() >= 2 {
+            // Dual West Fanout Trunks (`T_outer` at `x_outer = col_dst_min_x - 32`, `T_inner` at `x_inner = col_dst_min_x - 16`)!
+            let f_outer = &plan.directed.fanouts[f_idxs[0]];
+            let f_inner = &plan.directed.fanouts[f_idxs[1]];
+            let (outer_sinks, outer_max_w, outer_widest_bi) =
+                gather_sinks(router, f_outer, work_buses)?;
+            let (inner_sinks, inner_max_w, inner_widest_bi) =
+                gather_sinks(router, f_inner, work_buses)?;
+
+            let mut both_buses: BTreeSet<usize> = BTreeSet::new();
+            both_buses.extend(f_outer.bus_idxs.iter().copied());
+            both_buses.extend(f_inner.bus_idxs.iter().copied());
+
+            let inner_z_min = inner_sinks.first().unwrap().4;
+            let inner_z_max = inner_sinks.last().unwrap().4;
+            let outer_z_min = outer_sinks.first().unwrap().4;
+            let outer_z_max = outer_sinks.last().unwrap().4;
+            let span_z_min = inner_z_min.min(outer_z_min);
+            let span_z_max = inner_z_max.max(outer_z_max);
+
+            let x_inner = col_dst_min_x - 16;
+            let x_outer = col_dst_min_x - 32;
+            let x_jog = col_dst_min_x - 3;
+            let prev_col_max_x = plan
+                .aabbs
+                .iter()
+                .enumerate()
+                .filter(|&(m, _)| plan.cols[m] + 1 == c_dst)
+                .map(|(_, a)| a.1 .0)
+                .max()
+                .unwrap_or(x_outer - 20);
+
+            // Prefer `HubSouth` protruding end for `T_inner` when available (matches South-side
+            // multi-fanout feeds like `rf.q0`), falling back to `HubNorth`!
+            let inner_feed = if inner_z_max > outer_z_max + 2 {
+                Some((inner_z_max, HubApproach::HubSouth, -1i32))
+            } else if inner_z_min < outer_z_min - 2 {
+                Some((inner_z_min, HubApproach::HubNorth, 1i32))
+            } else {
+                None
+            };
+
+            let outer_src_q = format!("{}.{}", prepared[f_outer.fi].spec.name, f_outer.from_port);
+            let outer_src_pts = router.tile.outputs[&outer_src_q].clone();
+            let y_base = inner_sinks[0].2[0].1;
+
+            // Plan crossing Z positions for every `T_outer` sink overlapping `T_inner`.
+            let inner_tap_zs: Vec<i32> = inner_sinks.iter().map(|s| s.4).collect();
+            let mut planned_crossings: Vec<(usize, i32)> = Vec::new(); // (outer_sink_idx, z_cross)
+            let mut dual_ok = inner_feed.is_some()
+                && x_outer >= prev_col_max_x + 8
+                && !blocks_other_west(router, work_buses, c_dst, &both_buses, span_z_min, span_z_max);
+
+            if dual_ok {
+                for (si, s) in outer_sinks.iter().enumerate() {
+                    let zs = s.4;
+                    if zs < inner_z_min - 2 || zs > inner_z_max + 2 {
+                        continue; // passes strictly outside `T_inner` -> 0 crossings!
+                    }
+                    let mut chosen = None;
+                    for off in [7, 8, 9, 10, 11, 12, 6, -7, -8, -9, -10, -11, -12, -6] {
+                        let zc = zs + off;
+                        if zc <= inner_z_min + 6 || zc >= inner_z_max - 6 {
+                            continue;
+                        }
+                        let hits_tap = inner_tap_zs
+                            .iter()
+                            .any(|&zt| zt >= zc - 6 && zt <= zc + 8);
+                        if hits_tap {
+                            continue;
+                        }
+                        let hits_peer = planned_crossings
+                            .iter()
+                            .any(|&(_, pzc)| (pzc - zc).abs() < 16);
+                        if hits_peer {
+                            continue;
+                        }
+                        let j_lo = zs.min(zc) - 1;
+                        let j_hi = zs.max(zc) + 1;
+                        let jog_hits_tap = inner_tap_zs.iter().any(|&zt| zt >= j_lo && zt <= j_hi);
+                        if jog_hits_tap {
+                            continue;
+                        }
+                        chosen = Some(zc);
+                        break;
+                    }
+                    if let Some(zc) = chosen {
+                        planned_crossings.push((si, zc));
+                    } else {
+                        dual_ok = false;
+                        break;
+                    }
+                }
+            }
+
+            if dual_ok {
+                let (inner_feed_z, inner_app, inner_z_dir) = inner_feed.unwrap();
+                let pre_x_blks = router.tile.build.cells.len();
+                // Place all `even_odd_bus_cross` bridges along `x_inner`!
+                let mut xing_eps: Vec<(usize, i32, Vec<Point>, Vec<Point>, Vec<Point>, Vec<Point>)> =
+                    Vec::new();
+                for (k, &(si, zc)) in planned_crossings.iter().enumerate() {
+                    let x_w = outer_sinks[si].3;
+                    let z_w = inner_max_w;
+                    let (ci_p, co_p, oi_p, oo_p) = place_oriented_bus_cross(
+                        router,
+                        &format!("dfx{c_dst}_{k}_o"),
+                        &format!("dfx{c_dst}_{k}_c"),
+                        x_inner,
+                        y_base,
+                        zc,
+                        x_w,
+                        z_w,
+                        1,
+                        inner_z_dir,
+                    )?;
+                    xing_eps.push((si, zc, ci_p, co_p, oi_p, oo_p));
+                    *pre_crossings_inserted += 1;
+                }
+                *pre_crossing_blocks += router.tile.build.cells.len().saturating_sub(pre_x_blks);
+                used_stub_xs.push(x_inner);
+                used_stub_xs.push(x_outer);
+                used_stub_xs.push(x_jog);
+
+                // 1) Emit `T_inner` along `x_inner`, stitching through all bridges, and tap straight East!
+                let inner_lbl_base = format!("zfan_in_c{c_dst}_{}", f_inner.from_port);
+                let mut inner_feed_pts = Vec::with_capacity(inner_max_w);
+                for bit in 0..inner_max_w {
+                    let y = y_base + 2 * bit as i32;
+                    let lbl = format!("{inner_lbl_base}_{bit}");
+                    router.on((x_inner, y, inner_feed_z), DUST)?;
+                    router
+                        .tile
+                        .build
+                        .labels
+                        .insert((x_inner, y, inner_feed_z), lbl.clone());
+                    inner_feed_pts.push((x_inner, y, inner_feed_z));
+
+                    let bit_taps: BTreeSet<i32> = inner_sinks
+                        .iter()
+                        .filter(|s| bit < s.3)
+                        .map(|s| s.4)
+                        .collect();
+                    let z_far = if inner_z_dir > 0 {
+                        *bit_taps.iter().next_back().unwrap_or(&inner_feed_z)
+                    } else {
+                        *bit_taps.iter().next().unwrap_or(&inner_feed_z)
+                    };
+                    let mut bit_xings: Vec<(i32, Point, Point)> = xing_eps
+                        .iter()
+                        .map(|(_, zc, _, _, oi, oo)| (*zc, oi[bit], oo[bit]))
+                        .collect();
+                    bit_xings.sort_by_key(|&(zc, _, _)| (zc - inner_feed_z) * inner_z_dir);
+                    emit_z_ray_with_crossings(
+                        router,
+                        x_inner,
+                        y,
+                        inner_feed_z,
+                        z_far,
+                        inner_z_dir,
+                        &bit_taps,
+                        &bit_xings,
+                        &lbl,
+                    )?;
+                }
+                // Tap straight East from `x_inner` into every `T_inner` sink!
+                for &(bi, _, ref dpts, dw, zd) in &inner_sinks {
+                    let paths: Vec<Vec<Point>> = (0..dw)
+                        .map(|b| vec![(x_inner, y_base + 2 * b as i32, zd), dpts[b]])
+                        .collect();
+                    router.route_bus(&format!("{}_tap", work_buses[bi].name), &paths, true, true)?;
+                }
+
+                // Register 1 virtual channel bus feeding `T_inner`!
+                let rep_in = work_buses[inner_widest_bi].clone();
+                let v_in_idx = work_buses.len();
+                work_buses.push(BusNetSpec {
+                    name: format!("vfan_c{c_dst}_{}_{}", prepared[f_inner.fi].spec.name, f_inner.from_port),
+                    from_inst: prepared[f_inner.fi].spec.name.clone(),
+                    from_port: f_inner.from_port.clone(),
+                    to_inst: rep_in.to_inst,
+                    to_port: rep_in.to_port,
+                    weight: rep_in.weight,
+                    mode: BusRouteMode::DirectChannel,
+                    src_offset: 0,
+                    dst_offset: 0,
+                    slice_width: Some(inner_max_w),
+                });
+                pre_dst_overrides.insert(
+                    v_in_idx,
+                    (
+                        inner_feed_pts.clone(),
+                        inner_feed_pts,
+                        inner_app,
+                        Some(x_inner),
+                        Dir::East,
+                        false,
+                    ),
+                );
+                added_virtual.push(v_in_idx);
+                for &bi in &f_inner.bus_idxs {
+                    consumed.insert(bi);
+                }
+
+                // 2) Emit `T_outer` along `x_outer` (preserving any shared `vctl` tap like `rhs_shamt`!)
+                let outer_lbl_base = format!("zfan_out_c{c_dst}_{}", f_outer.from_port);
+                let mut outer_tap_zs: BTreeSet<i32> = BTreeSet::new();
+                let mut sink_tap_z: Vec<i32> = Vec::with_capacity(outer_sinks.len());
+                for (si, s) in outer_sinks.iter().enumerate() {
+                    let tz = planned_crossings
+                        .iter()
+                        .find(|&&(psi, _)| psi == si)
+                        .map(|&(_, zc)| zc)
+                        .unwrap_or(s.4);
+                    outer_tap_zs.insert(tz);
+                    sink_tap_z.push(tz);
+                }
+
+                // Check if `f_outer` is adjacent and whether any `vctl` shares its producer port.
+                let sharing_vctls: Vec<usize> = vctl_indices
+                    .iter()
+                    .copied()
+                    .filter(|&vi| {
+                        name_to_idx[&work_buses[vi].from_inst] == f_outer.fi
+                            && work_buses[vi].from_port == f_outer.from_port
+                    })
+                    .collect();
+                let other_chan_on_outer = raw_chan_indices.iter().any(|&obi| {
+                    !f_outer.bus_idxs.contains(&obi)
+                        && name_to_idx[&work_buses[obi].from_inst] == f_outer.fi
+                        && work_buses[obi].from_port == f_outer.from_port
+                });
+
+                let outer_feed_z = if f_outer.adjacent_src && !other_chan_on_outer {
+                    outer_src_pts[0].2
+                } else {
+                    *outer_tap_zs.iter().next().unwrap()
+                };
+                outer_tap_zs.insert(outer_feed_z);
+
+                let mut outer_feed_pts = Vec::with_capacity(outer_max_w);
+                if f_outer.adjacent_src && !other_chan_on_outer {
+                    // Feed `T_outer` directly from `f_outer.fi`!
+                    let feed_start_pts: Vec<Point> = if !sharing_vctls.is_empty() {
+                        let tx_vctl = plan.col_x_span[f_outer.fi].1 + 3;
+                        let bar_paths: Vec<Vec<Point>> = (0..outer_src_pts.len())
+                            .map(|b| {
+                                let sp = outer_src_pts[b];
+                                vec![sp, (tx_vctl + 1, sp.1, sp.2)]
+                            })
+                            .collect();
+                        router.route_bus(
+                            &format!("{outer_lbl_base}_vbar"),
+                            &bar_paths,
+                            true,
+                            false,
+                        )?;
+                        used_stub_xs.push(tx_vctl);
+                        let mut tx_use = tx_vctl;
+                        if router
+                            .tile
+                            .build
+                            .cells
+                            .get(&(tx_use, outer_src_pts[0].1, outer_src_pts[0].2))
+                            .is_some_and(|s| s.starts_with("minecraft:repeater"))
+                        {
+                            tx_use += 1;
+                        }
+                        for &vi in &sharing_vctls {
+                            let vb = &work_buses[vi];
+                            let vti = name_to_idx[&vb.to_inst];
+                            let vdl = router.tile.inputs
+                                [&format!("{}.{}", prepared[vti].spec.name, vb.to_port)]
+                                .len();
+                            let (sw, _) = vb.resolve_ranges(outer_src_pts.len(), vdl)?;
+                            let vpts: Vec<Point> = outer_src_pts[vb.src_offset..vb.src_offset + sw]
+                                .iter()
+                                .map(|&p| (tx_use, p.1, p.2))
+                                .collect();
+                            shared_vctl_taps.insert(vi, vpts);
+                        }
+                        (0..outer_max_w)
+                            .map(|b| (tx_vctl + 1, outer_src_pts[b].1, outer_src_pts[b].2))
+                            .collect()
+                    } else {
+                        outer_src_pts[..outer_max_w].to_vec()
+                    };
+                    let feed_paths: Vec<Vec<Point>> = (0..outer_max_w)
+                        .map(|b| {
+                            let sp = feed_start_pts[b];
+                            vec![sp, (x_outer - 1, sp.1, outer_feed_z)]
+                        })
+                        .collect();
+                    router.route_bus(&format!("{outer_lbl_base}_feed"), &feed_paths, true, true)?;
+                }
+
+                for bit in 0..outer_max_w {
+                    let y = y_base + 2 * bit as i32;
+                    let lbl = format!("{outer_lbl_base}_{bit}");
+                    router.on((x_outer, y, outer_feed_z), DUST)?;
+                    router
+                        .tile
+                        .build
+                        .labels
+                        .insert((x_outer, y, outer_feed_z), lbl.clone());
+                    outer_feed_pts.push((x_outer, y, outer_feed_z));
+
+                    let mut bit_taps: BTreeSet<i32> = BTreeSet::new();
+                    bit_taps.insert(outer_feed_z);
+                    for (si, s) in outer_sinks.iter().enumerate() {
+                        if bit < s.3 {
+                            bit_taps.insert(sink_tap_z[si]);
+                        }
+                    }
+                    let z_lo = *bit_taps.iter().next().unwrap();
+                    let z_hi = *bit_taps.iter().next_back().unwrap();
+                    if z_lo < outer_feed_z {
+                        emit_z_ray(router, x_outer, y, outer_feed_z, z_lo, -1, &bit_taps, false, 1, &lbl)?;
+                    }
+                    if z_hi > outer_feed_z {
+                        emit_z_ray(router, x_outer, y, outer_feed_z, z_hi, 1, &bit_taps, false, 1, &lbl)?;
+                    }
+                }
+
+                // Connect every `T_outer` sink (straight East if clear, or through its `even_odd_bus_cross` bridge + jog!).
+                for (si, &(bi, _, ref dpts, dw, zd)) in outer_sinks.iter().enumerate() {
+                    if let Some(&(_, zc, ref ci_p, ref co_p, _, _)) =
+                        xing_eps.iter().find(|x| x.0 == si)
+                    {
+                        let pre_paths: Vec<Vec<Point>> = (0..dw)
+                            .map(|b| {
+                                let y = y_base + 2 * b as i32;
+                                vec![(x_outer, y, zc), (ci_p[b].0 - 1, y, ci_p[b].2)]
+                            })
+                            .collect();
+                        router.route_bus(
+                            &format!("{}_xpre", work_buses[bi].name),
+                            &pre_paths,
+                            true,
+                            true,
+                        )?;
+                        let post_paths: Vec<Vec<Point>> = (0..dw)
+                            .map(|b| {
+                                let y = y_base + 2 * b as i32;
+                                let mut v = vec![co_p[b]];
+                                push_dedup(&mut v, (x_jog, y, zc));
+                                push_dedup(&mut v, (x_jog, y, zd));
+                                push_dedup(&mut v, dpts[b]);
+                                v
+                            })
+                            .collect();
+                        router.route_bus(
+                            &format!("{}_xpost", work_buses[bi].name),
+                            &post_paths,
+                            true,
+                            true,
+                        )?;
+                    } else {
+                        let paths: Vec<Vec<Point>> = (0..dw)
+                            .map(|b| vec![(x_outer, y_base + 2 * b as i32, zd), dpts[b]])
+                            .collect();
+                        router.route_bus(&format!("{}_tap", work_buses[bi].name), &paths, true, true)?;
+                    }
+                }
+
+                if !(f_outer.adjacent_src && !other_chan_on_outer) {
+                    let rep_out = work_buses[outer_widest_bi].clone();
+                    let v_out_idx = work_buses.len();
+                    work_buses.push(BusNetSpec {
+                        name: format!("vfan_c{c_dst}_{}_{}", prepared[f_outer.fi].spec.name, f_outer.from_port),
+                        from_inst: prepared[f_outer.fi].spec.name.clone(),
+                        from_port: f_outer.from_port.clone(),
+                        to_inst: rep_out.to_inst,
+                        to_port: rep_out.to_port,
+                        weight: rep_out.weight,
+                        mode: BusRouteMode::DirectChannel,
+                        src_offset: 0,
+                        dst_offset: 0,
+                        slice_width: Some(outer_max_w),
+                    });
+                    pre_dst_overrides.insert(
+                        v_out_idx,
+                        (
+                            outer_feed_pts.clone(),
+                            outer_feed_pts,
+                            HubApproach::HubNorth,
+                            Some(x_outer),
+                            Dir::East,
+                            false,
+                        ),
+                    );
+                    added_virtual.push(v_out_idx);
+                }
+                for &bi in &f_outer.bus_idxs {
+                    consumed.insert(bi);
+                }
+                if debug {
+                    eprintln!(
+                        "  [directed] DUAL West fanout trunks on col {c_dst}: outer={} ({} sinks, x={x_outer}) + inner={} ({} sinks, x={x_inner}), {} crossings",
+                        prepared[f_outer.fi].spec.name,
+                        outer_sinks.len(),
+                        prepared[f_inner.fi].spec.name,
+                        inner_sinks.len(),
+                        planned_crossings.len()
+                    );
+                }
+                continue;
+            }
+            // If dual-trunk didn't fit cleanly, fall through to try single-trunk for the first one.
+            f_idxs.truncate(1);
+        }
+
+        // Single West Fanout Trunk on column `c_dst`.
+        let f = &plan.directed.fanouts[f_idxs[0]];
+        let (sinks, max_w, widest_bi) = gather_sinks(router, f, work_buses)?;
+        let trunk_bus_set: BTreeSet<usize> = f.bus_idxs.iter().copied().collect();
+        let z_min = sinks.first().unwrap().4;
+        let z_max = sinks.last().unwrap().4;
+        if blocks_other_west(router, work_buses, c_dst, &trunk_bus_set, z_min, z_max) {
+            if debug {
+                eprintln!(
+                    "  [directed] skip single fanout trunk col {c_dst} from {}.{} (blocks other West pin)",
+                    prepared[f.fi].spec.name, f.from_port
+                );
+            }
+            continue;
+        }
+        let vctl_cnt = col_y0_west_vctl(router, work_buses, c_dst);
+        let vpad = if vctl_cnt > 0 { 2 * vctl_cnt + 4 } else { 0 };
+        let mut x_trunk = col_dst_min_x - 4 - vpad;
+        while used_stub_xs.iter().any(|&u| (u - x_trunk).abs() < 3) {
+            x_trunk -= 1;
+        }
+        let src_q = format!("{}.{}", prepared[f.fi].spec.name, f.from_port);
+        let src_pts = router.tile.outputs[&src_q].clone();
+        let y_base = sinks[0].2[0].1;
+
+        let other_chan: Vec<usize> = raw_chan_indices
+            .iter()
+            .copied()
+            .filter(|&obi| {
+                !f.bus_idxs.contains(&obi)
+                    && !consumed.contains(&obi)
+                    && name_to_idx[&work_buses[obi].from_inst] == f.fi
+                    && work_buses[obi].from_port == f.from_port
+            })
+            .collect();
+        let sharing_vctls: Vec<usize> = vctl_indices
+            .iter()
+            .copied()
+            .filter(|&vi| {
+                !shared_vctl_taps.contains_key(&vi)
+                    && name_to_idx[&work_buses[vi].from_inst] == f.fi
+                    && work_buses[vi].from_port == f.from_port
+            })
+            .collect();
+
+        // Check if non-trunk West pins on `c_dst` lie strictly North of `z_min` (so we enter from South!).
+        let has_west_pins_north = raw_chan_indices.iter().any(|&obi| {
+            if trunk_bus_set.contains(&obi) {
+                return false;
+            }
+            let ob = &work_buses[obi];
+            let oti = name_to_idx[&ob.to_inst];
+            if plan.cols[oti] != c_dst {
+                return false;
+            }
+            let oq = format!("{}.{}", prepared[oti].spec.name, ob.to_port);
+            let opts = &router.tile.inputs[&oq];
+            infer_input_info(&router.tile, opts).entry_dir == Dir::East && opts[0].2 < z_min
+        });
+
+        let adjacent_local_ok = f.adjacent_src && x_trunk >= plan.col_x_span[f.fi].1 + 8 + 4 * (other_chan.len() as i32);
+        used_stub_xs.push(x_trunk);
+
+        let trunk_lbl = format!("zfan_c{c_dst}_{}_{}", prepared[f.fi].spec.name, f.from_port);
+        let (z_feed, feed_app) = if adjacent_local_ok {
+            (src_pts[0].2, HubApproach::Direct)
+        } else if has_west_pins_north {
+            (z_max, HubApproach::HubSouth)
+        } else {
+            (z_min, HubApproach::HubNorth)
+        };
+
+        if adjacent_local_ok {
+            let feed_from: Vec<Point> = if !other_chan.is_empty() || !sharing_vctls.is_empty() {
+                // Build a compact horizontal fanout bar outside `col_src_max_x` for the other consumer(s),
+                // then continue straight East into `x_trunk`!
+                let mut cur_tx = plan.col_x_span[f.fi].1 + 3;
+                let n_extra = other_chan.len() + sharing_vctls.len();
+                let mut tap_xs = Vec::with_capacity(n_extra);
+                for _ in 0..n_extra {
+                    while used_stub_xs.iter().any(|&u| (u - cur_tx).abs() < 4) {
+                        cur_tx += 1;
+                    }
+                    tap_xs.push(cur_tx);
+                    cur_tx += 4;
+                }
+                let bar_end = *tap_xs.last().unwrap() + 1;
+                let bar_paths: Vec<Vec<Point>> = src_pts
+                    .iter()
+                    .map(|&sp| vec![sp, (bar_end, sp.1, sp.2)])
+                    .collect();
+                router.route_bus(&format!("{trunk_lbl}_sbar"), &bar_paths, true, false)?;
+
+                let mut slot = 0usize;
+                for &obi in &other_chan {
+                    let mut tx = tap_xs[slot];
+                    slot += 1;
+                    if router
+                        .tile
+                        .build
+                        .cells
+                        .get(&(tx, src_pts[0].1, src_pts[0].2))
+                        .is_some_and(|s| s.starts_with("minecraft:repeater"))
+                    {
+                        tx += 1;
+                    }
+                    used_stub_xs.push(tx);
+                    let ob = &work_buses[obi];
+                    let oti = name_to_idx[&ob.to_inst];
+                    let odl = router.tile.inputs
+                        [&format!("{}.{}", prepared[oti].spec.name, ob.to_port)]
+                        .len();
+                    let (sw, _) = ob.resolve_ranges(src_pts.len(), odl)?;
+                    let tpts: Vec<Point> = src_pts[ob.src_offset..ob.src_offset + sw]
+                        .iter()
+                        .map(|&p| (tx, p.1, p.2))
+                        .collect();
+                    pre_src_overrides.insert(obi, (tpts, Some(tx), Dir::East, true));
+                }
+                for &vi in &sharing_vctls {
+                    let mut tx = tap_xs[slot];
+                    slot += 1;
+                    if router
+                        .tile
+                        .build
+                        .cells
+                        .get(&(tx, src_pts[0].1, src_pts[0].2))
+                        .is_some_and(|s| s.starts_with("minecraft:repeater"))
+                    {
+                        tx += 1;
+                    }
+                    used_stub_xs.push(tx);
+                    let vb = &work_buses[vi];
+                    let vti = name_to_idx[&vb.to_inst];
+                    let vdl = router.tile.inputs
+                        [&format!("{}.{}", prepared[vti].spec.name, vb.to_port)]
+                        .len();
+                    let (sw, _) = vb.resolve_ranges(src_pts.len(), vdl)?;
+                    let vpts: Vec<Point> = src_pts[vb.src_offset..vb.src_offset + sw]
+                        .iter()
+                        .map(|&p| (tx, p.1, p.2))
+                        .collect();
+                    shared_vctl_taps.insert(vi, vpts);
+                }
+                (0..max_w)
+                    .map(|b| (bar_end, src_pts[b].1, src_pts[b].2))
+                    .collect()
+            } else {
+                src_pts[..max_w].to_vec()
+            };
+            let feed_paths: Vec<Vec<Point>> = (0..max_w)
+                .map(|b| vec![feed_from[b], (x_trunk - 1, feed_from[b].1, z_feed)])
+                .collect();
+            router.route_bus(&format!("{trunk_lbl}_feed"), &feed_paths, true, true)?;
+        }
+
+        let mut feed_pts = Vec::with_capacity(max_w);
+        for bit in 0..max_w {
+            let y = y_base + 2 * bit as i32;
+            let lbl = format!("{trunk_lbl}_{bit}");
+            router.on((x_trunk, y, z_feed), DUST)?;
+            router.tile.build.labels.insert((x_trunk, y, z_feed), lbl.clone());
+            feed_pts.push((x_trunk, y, z_feed));
+
+            let mut bit_taps: BTreeSet<i32> = sinks
+                .iter()
+                .filter(|s| bit < s.3)
+                .map(|s| s.4)
+                .collect();
+            bit_taps.insert(z_feed);
+            let blo = *bit_taps.iter().next().unwrap();
+            let bhi = *bit_taps.iter().next_back().unwrap();
+            if blo < z_feed {
+                emit_z_ray(router, x_trunk, y, z_feed, blo, -1, &bit_taps, false, 1, &lbl)?;
+            }
+            if bhi > z_feed {
+                emit_z_ray(router, x_trunk, y, z_feed, bhi, 1, &bit_taps, false, 1, &lbl)?;
+            }
+        }
+        for &(bi, _, ref dpts, dw, zd) in &sinks {
+            let paths: Vec<Vec<Point>> = (0..dw)
+                .map(|b| vec![(x_trunk, y_base + 2 * b as i32, zd), dpts[b]])
+                .collect();
+            router.route_bus(&format!("{}_tap", work_buses[bi].name), &paths, true, true)?;
+        }
+
+        if !adjacent_local_ok {
+            let rep_b = work_buses[widest_bi].clone();
+            let v_idx = work_buses.len();
+            work_buses.push(BusNetSpec {
+                name: format!("vfan_c{c_dst}_{}_{}", prepared[f.fi].spec.name, f.from_port),
+                from_inst: prepared[f.fi].spec.name.clone(),
+                from_port: f.from_port.clone(),
+                to_inst: rep_b.to_inst,
+                to_port: rep_b.to_port,
+                weight: rep_b.weight,
+                mode: BusRouteMode::DirectChannel,
+                src_offset: 0,
+                dst_offset: 0,
+                slice_width: Some(max_w),
+            });
+            pre_dst_overrides.insert(
+                v_idx,
+                (
+                    feed_pts.clone(),
+                    feed_pts,
+                    feed_app,
+                    Some(x_trunk),
+                    Dir::East,
+                    false,
+                ),
+            );
+            added_virtual.push(v_idx);
+        }
+        for &bi in &f.bus_idxs {
+            consumed.insert(bi);
+        }
+        if debug {
+            eprintln!(
+                "  [directed] {} fanout trunk col {c_dst} from {}.{} ({} sinks, x={x_trunk}, z={z_min}..{z_max})",
+                if adjacent_local_ok { "LOCAL" } else { "REDUCED" },
+                prepared[f.fi].spec.name,
+                f.from_port,
+                sinks.len()
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Pass 3: Adjacent-Column 1-to-1 Local Direct Buses
+    // -------------------------------------------------------------------------
+    for &bi in &plan.directed.local_direct {
+        if consumed.contains(&bi) || pre_src_overrides.contains_key(&bi) {
+            continue;
+        }
+        let bus = &work_buses[bi];
+        let fi = name_to_idx[&bus.from_inst];
+        let ti = name_to_idx[&bus.to_inst];
+        let src_q = format!("{}.{}", prepared[fi].spec.name, bus.from_port);
+        let dst_q = format!("{}.{}", prepared[ti].spec.name, bus.to_port);
+        let raw_src = router.tile.outputs[&src_q].clone();
+        let raw_dst = router.tile.inputs[&dst_q].clone();
+        let (sw, dw) = bus.resolve_ranges(raw_src.len(), raw_dst.len())?;
+        let spts = &raw_src[bus.src_offset..bus.src_offset + sw];
+        let dpts = &raw_dst[bus.dst_offset..bus.dst_offset + dw];
+        let sx = spts[0].0;
+        let dx = dpts[0].0;
+        let sz = spts[0].2;
+        let dz = dpts[0].2;
+        if dx < sx + 3 {
+            continue;
+        }
+        if sz == dz {
+            let paths: Vec<Vec<Point>> = (0..sw).map(|b| vec![spts[b], dpts[b]]).collect();
+            if local_bus_path_clear(&router.tile, &paths) {
+                router.route_bus(&bus.name, &paths, true, true)?;
+                local_east_wires.push((plan.col_x_span[fi], sz));
+                local_west_wires.push((plan.col_x_span[ti], dz));
+                consumed.insert(bi);
+                if debug {
+                    eprintln!("  [directed] LOCAL straight {}: ({sx},{sz}) -> ({dx},{dz})", bus.name);
+                }
+            }
+        } else if (sz - dz).abs() >= 2 {
+            // Ensure this vertical jog inside the source column's East corridor will not cross
+            // any unconsumed sibling East-exiting output pin from the SAME column `cols[fi]`!
+            let j_lo = sz.min(dz) - 2;
+            let j_hi = sz.max(dz) + 2;
+            let crosses_sibling_east = raw_chan_indices.iter().any(|&obi| {
+                if obi == bi || consumed.contains(&obi) {
+                    return false;
+                }
+                let ob = &work_buses[obi];
+                let ofi = name_to_idx[&ob.from_inst];
+                if plan.cols[ofi] != plan.cols[fi] {
+                    return false;
+                }
+                let oq = format!("{}.{}", prepared[ofi].spec.name, ob.from_port);
+                let opts = &router.tile.outputs[&oq];
+                let od = infer_output_dir(&router.tile, opts, plan.aabbs[ofi]);
+                let oz = opts[0].2;
+                od == Dir::East && oz >= j_lo && oz <= j_hi
+            });
+            if crosses_sibling_east {
+                continue;
+            }
+            let x_lo = (plan.col_x_span[fi].1 + 3).max(sx + 2);
+            let x_hi = (plan.col_x_span[ti].0 - 3).min(dx - 2);
+            if x_lo <= x_hi {
+                let mut routed = false;
+                for x_jog in x_lo..=x_hi {
+                    if used_stub_xs.iter().any(|&u| (u - x_jog).abs() < 3) {
+                        continue;
+                    }
+                    let paths: Vec<Vec<Point>> = (0..sw)
+                        .map(|b| {
+                            let y = spts[b].1;
+                            vec![spts[b], (x_jog, y, sz), (x_jog, y, dz), dpts[b]]
+                        })
+                        .collect();
+                    if local_bus_path_clear(&router.tile, &paths) {
+                        router.route_bus(&bus.name, &paths, true, true)?;
+                        local_east_wires.push((plan.col_x_span[fi], sz));
+                        local_west_wires.push((plan.col_x_span[ti], dz));
+                        used_stub_xs.push(x_jog);
+                        consumed.insert(bi);
+                        routed = true;
+                        if debug {
+                            eprintln!(
+                                "  [directed] LOCAL jog {}: ({sx},{sz}) -> x={x_jog} -> ({dx},{dz})",
+                                bus.name
+                            );
+                        }
+                        break;
+                    }
+                }
+                let _ = routed;
+            }
+        }
+    }
+
+    let _ = pre_routed_bits;
+    let mut remaining: Vec<usize> = raw_chan_indices
+        .iter()
+        .copied()
+        .filter(|bi| !consumed.contains(bi))
+        .collect();
+    remaining.extend(added_virtual);
+    if debug {
+        eprintln!(
+            "  [directed] reduced {} channel buses -> {} remaining channel buses!",
+            raw_chan_indices.len(),
+            remaining.len()
+        );
+    }
+    Ok(remaining)
 }
 
 fn synthesize_candidate(
@@ -1328,17 +3373,73 @@ fn synthesize_candidate(
             plan.kind.name()
         )));
     }
+    let macro_blocks = router.tile.build.cells.len();
 
     // Separate channel buses (`DirectChannel`, `WireOr`, `AutoCross`) from `VerticalControl`.
-    let mut chan_indices: Vec<usize> = Vec::new();
+    let mut raw_chan_indices: Vec<usize> = Vec::new();
     let mut vctl_indices: Vec<usize> = Vec::new();
     for (idx, b) in buses.iter().enumerate() {
         if b.mode == BusRouteMode::VerticalControl {
             vctl_indices.push(idx);
         } else {
-            chan_indices.push(idx);
+            raw_chan_indices.push(idx);
         }
     }
+
+    // Track allocated vertical-stub X coordinates globally so no two stubs ever collide.
+    let mut used_stub_xs: Vec<i32> = Vec::new();
+    // Shared VerticalControl taps (populated both by directed local trunks and Phase 3a fanouts).
+    let mut shared_vctl_taps: BTreeMap<usize, Vec<Point>> = BTreeMap::new();
+
+    // -------------------------------------------------------------------------
+    // Phase 2.5: Directed Physical Network Pre-Router (`CompactMultiBankGrid`):
+    //   1) Column Wire-OR Z-Collectors (merges K sources in one column -> 1 virtual bus or local direct)
+    //   2) Column Multi-Sink Fanout Z-Trunks (1 producer -> K sinks in one column, dual-trunk crossing-safe)
+    //   3) Adjacent-Column 1-to-1 Local Direct Buses (direct inter-column corridor jog, 0 perimeter tracks!)
+    // -------------------------------------------------------------------------
+    let orig_bus_count = buses.len();
+    let mut work_buses: Vec<BusNetSpec> = buses.to_vec();
+    let mut pre_src_overrides: BTreeMap<usize, (Vec<Point>, Option<i32>, Dir, bool)> =
+        BTreeMap::new();
+    let mut pre_dst_overrides: BTreeMap<
+        usize,
+        (Vec<Point>, Vec<Point>, HubApproach, Option<i32>, Dir, bool),
+    > = BTreeMap::new();
+    let mut pre_routed_bits = 0usize;
+    let mut pre_crossings_inserted = 0usize;
+    let mut pre_crossing_blocks = 0usize;
+    // Record `(col_x_span, z)` of locally-routed horizontal West-entering and East-exiting wires
+    // so `assign_channels` and `would_twist` never send a channel stub across a local straight wire!
+    let mut local_west_wires: Vec<((i32, i32), i32)> = Vec::new();
+    let mut local_east_wires: Vec<((i32, i32), i32)> = Vec::new();
+
+    let chan_indices: Vec<usize> = if plan.kind == TopologyKind::CompactMultiBankGrid
+        && (!plan.directed.collectors.is_empty()
+            || !plan.directed.fanouts.is_empty()
+            || !plan.directed.local_direct.is_empty())
+    {
+        synthesize_directed_networks(
+            &mut router,
+            plan,
+            prepared,
+            name_to_idx,
+            &raw_chan_indices,
+            &vctl_indices,
+            &mut work_buses,
+            &mut pre_src_overrides,
+            &mut pre_dst_overrides,
+            &mut shared_vctl_taps,
+            &mut used_stub_xs,
+            &mut pre_routed_bits,
+            &mut pre_crossings_inserted,
+            &mut pre_crossing_blocks,
+            &mut local_west_wires,
+            &mut local_east_wires,
+        )?
+    } else {
+        raw_chan_indices
+    };
+    let buses = &work_buses;
 
     // Global board macro Z bounds.
     let board_min_z = plan.aabbs.iter().map(|a| a.0 .2).min().unwrap_or(0);
@@ -1352,6 +3453,9 @@ fn synthesize_candidate(
     // -------------------------------------------------------------------------
     let mut fanout_groups: BTreeMap<(usize, String), Vec<usize>> = BTreeMap::new();
     for &b_idx in &chan_indices {
+        if pre_src_overrides.contains_key(&b_idx) {
+            continue;
+        }
         let bus = &buses[b_idx];
         let fi = name_to_idx[&bus.from_inst];
         fanout_groups
@@ -1360,8 +3464,10 @@ fn synthesize_candidate(
             .push(b_idx);
     }
     // Any VerticalControl bus that shares a producer port with a channel bus joins that fanout trunk!
-    let mut shared_vctl_taps: BTreeMap<usize, Vec<Point>> = BTreeMap::new();
     for &b_idx in &vctl_indices {
+        if shared_vctl_taps.contains_key(&b_idx) {
+            continue;
+        }
         let bus = &buses[b_idx];
         let fi = name_to_idx[&bus.from_inst];
         if let Some(group) = fanout_groups.get_mut(&(fi, bus.from_port.clone())) {
@@ -1369,8 +3475,6 @@ fn synthesize_candidate(
         }
     }
 
-    // Track allocated vertical-stub X coordinates globally so no two stubs ever collide.
-    let mut used_stub_xs: Vec<i32> = Vec::new();
     let alloc_x_east = |base_x: i32, min_gap: i32, used: &mut Vec<i32>| -> i32 {
         let mut x = base_x;
         while used.iter().any(|&u| (u - x).abs() < min_gap) {
@@ -1389,7 +3493,8 @@ fn synthesize_candidate(
     };
 
     // Map `bus_idx -> (tap_pts, fixed_x_out_opt, out_dir, from_fanout_trunk)`
-    let mut src_taps: BTreeMap<usize, (Vec<Point>, Option<i32>, Dir, bool)> = BTreeMap::new();
+    let mut src_taps: BTreeMap<usize, (Vec<Point>, Option<i32>, Dir, bool)> =
+        pre_src_overrides.clone();
     // Record `(chan_bus_idxs, avail_tap_xs)` for every multi-fanout trunk so we can assign exact
     // concentrically nested `tap_xs` AFTER final `channel` and `x_in` coordinates are known!
     let mut fanout_trunk_pools: Vec<(Vec<usize>, Vec<i32>)> = Vec::new();
@@ -1526,6 +3631,9 @@ fn synthesize_candidate(
     // -------------------------------------------------------------------------
     let mut dst_groups: BTreeMap<(usize, String), Vec<usize>> = BTreeMap::new();
     for &b_idx in &chan_indices {
+        if pre_dst_overrides.contains_key(&b_idx) {
+            continue;
+        }
         let bus = &buses[b_idx];
         let ti = name_to_idx[&bus.to_inst];
         dst_groups
@@ -1538,7 +3646,7 @@ fn synthesize_candidate(
     let mut dst_entries: BTreeMap<
         usize,
         (Vec<Point>, Vec<Point>, HubApproach, Option<i32>, Dir, bool),
-    > = BTreeMap::new();
+    > = pre_dst_overrides.clone();
     // Record `(side_bus_idxs, avail_hub_xs)` for every `N >= 4` Wire-OR spine half (`HubNorth` / `HubSouth`)
     // so we can re-pair `hub_xs` using ACTUAL final `bp.x_out` for 100% concentric nesting!
     let mut wire_or_hub_pools: Vec<(Vec<usize>, Vec<i32>)> = Vec::new();
@@ -1625,10 +3733,33 @@ fn synthesize_candidate(
                     ordered = vec![ordered[1], ordered[2], ordered[0]];
                 } else {
                     ordered.sort_by_key(|&idx| (src_taps[&idx].0[0].0 - x_hub).abs());
-                    let z1 = src_taps[&ordered[1]].0[0].2;
-                    let z2 = src_taps[&ordered[2]].0[0].2;
-                    if z1 < z2 {
-                        ordered.swap(1, 2);
+                    let has_south_sibling = |b_idx: usize| -> bool {
+                        let fi = name_to_idx[&buses[b_idx].from_inst];
+                        let my_col = plan.cols[fi];
+                        let my_z = src_taps[&b_idx].0[0].2;
+                        chan_indices.iter().any(|&obi| {
+                            obi != b_idx
+                                && plan.cols[name_to_idx[&buses[obi].from_inst]] == my_col
+                                && src_taps[&obi].0[0].2 > my_z
+                        }) || local_east_wires
+                            .iter()
+                            .any(|&(lcol, lz)| lcol == plan.col_x_span[fi] && lz > my_z)
+                    };
+                    // `ordered` maps to `[HubStraight, HubSouth, HubNorth]`:
+                    // Put a driver with NO south sibling on `ordered[1]` (`HubSouth`) so any
+                    // driver with a south sibling gets `HubStraight` or `HubNorth` (0 twist!).
+                    if has_south_sibling(ordered[1]) {
+                        if !has_south_sibling(ordered[2]) {
+                            ordered.swap(1, 2);
+                        } else if !has_south_sibling(ordered[0]) {
+                            ordered.swap(0, 1);
+                        }
+                    } else if !has_south_sibling(ordered[2]) {
+                        let z1 = src_taps[&ordered[1]].0[0].2;
+                        let z2 = src_taps[&ordered[2]].0[0].2;
+                        if z1 < z2 {
+                            ordered.swap(1, 2);
+                        }
                     }
                 }
             } else {
@@ -1638,9 +3769,20 @@ fn synthesize_candidate(
                     (is_wor, (sx - x_hub).abs())
                 });
                 if ordered.len() == 3 {
+                    let has_south_sibling = |b_idx: usize| -> bool {
+                        let fi = name_to_idx[&buses[b_idx].from_inst];
+                        let my_z = src_taps[&b_idx].0[0].2;
+                        chan_indices.iter().any(|&obi| {
+                            obi != b_idx
+                                && name_to_idx[&buses[obi].from_inst] == fi
+                                && src_taps[&obi].0[0].2 > my_z
+                        })
+                    };
+                    let s1 = has_south_sibling(ordered[1]);
+                    let s2 = has_south_sibling(ordered[2]);
                     let z1 = src_taps[&ordered[1]].0[0].2;
                     let z2 = src_taps[&ordered[2]].0[0].2;
-                    if z1 < z2 {
+                    if (s1 && !s2) || (s1 == s2 && z1 < z2) {
                         ordered.swap(1, 2);
                     }
                 }
@@ -1855,13 +3997,22 @@ fn synthesize_candidate(
             dst_entry_dir,
             bypass_x: None,
             metal_tier: 0,
+            m2_y_elev: 0,
             m2_via: None,
+            or_trunk_tap: None,
         });
     }
 
-    // Assign channels respecting TwoRowUFold rows, WireOr sides, interval 2-coloring, and
-    // untwisting multi-pin corridors so northern/southern pins never cross in front of a macro!
-    assign_channels(plan, buses, &mut bus_plans, &out_dirs);
+    // Assign channels respecting TwoRowUFold rows, WireOr sides, local corridor wires, interval 2-coloring,
+    // and untwisting multi-pin corridors so northern/southern pins never cross in front of a macro!
+    assign_channels(
+        plan,
+        buses,
+        &mut bus_plans,
+        &out_dirs,
+        &local_west_wires,
+        &local_east_wires,
+    );
 
     // Allocate final pin-ordered `x_out` and `x_in` stub columns and solve Left-Edge tracks +
     // automatic 3D `AutoCross` bridges. If any channel hits an unresolvable VCG 2-cycle, flip
@@ -1881,12 +4032,12 @@ fn synthesize_candidate(
     let mut crossings: Vec<PlannedCrossing> = Vec::new();
 
     for _attempt in 0..64 {
-        let has_any_m2 = bus_plans.iter().any(|bp| bp.metal_tier > 0);
-        let stub_gap = if has_any_m2 { 4 } else { 3 };
         used_stub_xs = base_used_stub_xs.clone();
         for (idx, bp) in bus_plans.iter_mut().enumerate() {
             bp.bypass_x = None;
             bp.m2_via = None;
+            bp.m2_y_elev = 0;
+            bp.or_trunk_tap = None;
             bp.track = 0;
             bp.z_lane = 0;
             if let Some(x) = fixed_out_xs[idx] {
@@ -1926,10 +4077,11 @@ fn synthesize_candidate(
             idxs.extend(south_b);
             idxs.extend(north_b);
             for i in idxs {
+                let sg = if bus_plans[i].metal_tier > 0 { 4 } else { 3 };
                 bus_plans[i].x_out = if dir_key < 0 {
-                    alloc_x_west(span.0 - 3, stub_gap, &mut used_stub_xs)
+                    alloc_x_west(span.0 - 3, sg, &mut used_stub_xs)
                 } else {
-                    alloc_x_east(span.1 + 3, stub_gap, &mut used_stub_xs)
+                    alloc_x_east(span.1 + 3, sg, &mut used_stub_xs)
                 };
             }
         }
@@ -1991,8 +4143,53 @@ fn synthesize_candidate(
             } else {
                 0
             };
+            let mut col_has_tall_bus = false;
+            if plan.kind == TopologyKind::CompactMultiBankGrid && dir_key < 0 {
+                let my_z_max = plan.aabbs[bus_plans[idxs[0]].to_idx].1 .2;
+                let my_z_min = plan.aabbs[bus_plans[idxs[0]].to_idx].0 .2;
+                for &i in &idxs {
+                    let lo = bus_plans[i].x_out.min(span.0) - 4;
+                    let hi = bus_plans[i].x_out.max(span.0) + 4;
+                    let span_z = if stub_goes_south(bus_plans[i].channel, bus_plans[i].to_idx) {
+                        plan.aabbs
+                            .iter()
+                            .filter(|a| a.1 .0 >= lo && a.0 .0 <= hi)
+                            .map(|a| a.1 .2)
+                            .max()
+                            .unwrap_or(my_z_max)
+                            - my_z_max
+                    } else {
+                        my_z_min
+                            - plan
+                                .aabbs
+                                .iter()
+                                .filter(|a| a.1 .0 >= lo && a.0 .0 <= hi)
+                                .map(|a| a.0 .2)
+                                .min()
+                                .unwrap_or(my_z_min)
+                    };
+                    if span_z > 40 {
+                        col_has_tall_bus = true;
+                    }
+                }
+            }
+            // Seed `prev_in_x` from any pre-fixed West stub on the same column (e.g. a column fanout trunk).
+            let mut prev_in_x: Option<i32> = if dir_key < 0 {
+                bus_plans
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, bp)| {
+                        fixed_in_xs[j].is_some()
+                            && plan.col_x_span[bp.to_idx] == span
+                            && bp.dst_entry_dir != Dir::West
+                    })
+                    .map(|(_, bp)| bp.x_in)
+                    .min()
+            } else {
+                None
+            };
             for i in idxs {
-                let base = if dir_key > 0 {
+                let mut base = if dir_key > 0 {
                     if !bus_plans[i].hub_pts.is_empty() {
                         bus_plans[i].hub_pts[0].0 + 3
                     } else {
@@ -2003,11 +4200,48 @@ fn synthesize_candidate(
                 } else {
                     span.0 - 3 - vctl_pad
                 };
+                // On `CompactMultiBankGrid`, if a West-entering bus spans a much taller upstream
+                // column (e.g., `pc_ctl` spanning tall ROMs into a shorter datapath column), leave
+                // exact `even_odd_bus_cross` clearance from sibling shorter-Z stubs on the same
+                // column face so shorter-Z tracks tuck strictly INSIDE the tall column's Z shadow!
+                let sg = if bus_plans[i].metal_tier > 0 { 4 } else { 3 };
+                if col_has_tall_bus && dir_key < 0 {
+                    let lo = bus_plans[i].x_out.min(span.0) - 4;
+                    let hi = bus_plans[i].x_out.max(span.0) + 4;
+                    let tall_z = if stub_goes_south(bus_plans[i].channel, bus_plans[i].to_idx) {
+                        plan.aabbs
+                            .iter()
+                            .filter(|a| a.1 .0 >= lo && a.0 .0 <= hi)
+                            .map(|a| a.1 .2)
+                            .max()
+                            .unwrap_or(0)
+                            - plan.aabbs[bus_plans[i].to_idx].1 .2
+                    } else {
+                        plan.aabbs[bus_plans[i].to_idx].0 .2
+                            - plan
+                                .aabbs
+                                .iter()
+                                .filter(|a| a.1 .0 >= lo && a.0 .0 <= hi)
+                                .map(|a| a.0 .2)
+                                .min()
+                                .unwrap_or(0)
+                    };
+                    if tall_z > 100 {
+                        if let Some(px) = prev_in_x {
+                            base = base.min(px - 27);
+                        }
+                    } else if tall_z > 40 {
+                        if let Some(px) = prev_in_x {
+                            base = base.min(px - 15);
+                        }
+                    }
+                }
                 bus_plans[i].x_in = if dir_key > 0 {
-                    alloc_x_east(base, stub_gap, &mut used_stub_xs)
+                    alloc_x_east(base, sg, &mut used_stub_xs)
                 } else {
-                    alloc_x_west(base, stub_gap, &mut used_stub_xs)
+                    alloc_x_west(base, sg, &mut used_stub_xs)
                 };
+                prev_in_x = Some(bus_plans[i].x_in);
             }
         }
 
@@ -2026,11 +4260,32 @@ fn synthesize_candidate(
             bp_idxs.sort_by(|&a, &b| {
                 let ca = bus_plans[a].channel;
                 let cb = bus_plans[b].channel;
+                // In TwoRowUFold, place cross-row `Mid` taps strictly WEST of `North`/`South`
+                // taps on the same trunk so any West-perimeter `bypass_x` stub clears all
+                // eastbound `North`/`South` tracks with zero collisions!
+                let key = |c: ChannelSide| -> u8 {
+                    if plan.mid_z_band.is_some() {
+                        match c {
+                            ChannelSide::Mid => 0,
+                            ChannelSide::North => 1,
+                            ChannelSide::South => 2,
+                        }
+                    } else {
+                        match c {
+                            ChannelSide::North => 0,
+                            ChannelSide::South => 1,
+                            ChannelSide::Mid => 2,
+                        }
+                    }
+                };
                 let xa = bus_plans[a].x_in;
                 let xb = bus_plans[b].x_in;
                 let ea = usize::from(xa >= mid_x);
                 let eb = usize::from(xb >= mid_x);
-                ca.cmp(&cb).then_with(|| ea.cmp(&eb)).then_with(|| xb.cmp(&xa))
+                key(ca)
+                    .cmp(&key(cb))
+                    .then_with(|| ea.cmp(&eb))
+                    .then_with(|| xb.cmp(&xa))
             });
             for (k, &bp_i) in bp_idxs.iter().enumerate() {
                 let tx = pool_xs[k];
@@ -2099,6 +4354,29 @@ fn synthesize_candidate(
             let out_dir = if out_dirs[i] == Dir::West { -1 } else { 1 };
             let my_in_col = plan.col_x_span[bp.to_idx];
             let my_out_col = plan.col_x_span[bp.from_idx];
+            // Never flip a channel stub across a locally-routed horizontal wire on the same column face!
+            if in_dir < 0 {
+                for &(lcol, lz) in &local_west_wires {
+                    if lcol == my_in_col && bp.z_in != lz {
+                        if (bp.z_in > lz && new_ch == ChannelSide::North)
+                            || (bp.z_in < lz && new_ch == ChannelSide::South)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            if out_dir > 0 {
+                for &(lcol, lz) in &local_east_wires {
+                    if lcol == my_out_col && bp.z_out != lz {
+                        if (bp.z_out > lz && new_ch == ChannelSide::North)
+                            || (bp.z_out < lz && new_ch == ChannelSide::South)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
             for (j, other) in bus_plans.iter().enumerate() {
                 if j == i {
                     continue;
@@ -2191,12 +4469,13 @@ fn synthesize_candidate(
         };
 
         let mut cands = Vec::new();
-        if flip_counts[a_bus] < 1 {
+        let max_flips = if plan.mid_z_band.is_some() { 2 } else { 1 };
+        if flip_counts[a_bus] < max_flips {
             if let Some(new_ch) = can_flip(a_bus) {
                 cands.push((flip_counts[a_bus], a_bus, new_ch));
             }
         }
-        if flip_counts[b_bus] < 1 {
+        if flip_counts[b_bus] < max_flips {
             if let Some(new_ch) = can_flip(b_bus) {
                 cands.push((flip_counts[b_bus], b_bus, new_ch));
             }
@@ -2227,6 +4506,7 @@ fn synthesize_candidate(
     // Phase 4c: Physically instantiate all `even_odd_bus_cross` bridges!
     // -------------------------------------------------------------------------
     // Maps crossing index -> `(cross_in, cross_out, ortho_in, ortho_out)` in world coordinates.
+    let pre_crossing_blocks_chan = router.tile.build.cells.len();
     let mut cross_eps: Vec<(Vec<Point>, Vec<Point>, Vec<Point>, Vec<Point>)> =
         Vec::with_capacity(crossings.len());
     for (ci, cr) in crossings.iter().enumerate() {
@@ -2237,35 +4517,66 @@ fn synthesize_candidate(
             cr.cx,
             cr.y_base,
             cr.cz,
-            cr.width,
+            cr.x_width,
+            cr.z_width,
             cr.x_dir,
             cr.z_dir,
         )?;
         cross_eps.push(ep);
     }
+    let crossing_blocks = pre_crossing_blocks
+        + router.tile.build.cells.len().saturating_sub(pre_crossing_blocks_chan);
 
     // -------------------------------------------------------------------------
     // Phase 4d: Route every multi-bit channel bus via `BoardRouter::route_bus` / `or_into`!
     // -------------------------------------------------------------------------
+    // Compute exact logical channel routed_bits from original declared channel buses
+    // (Phase 5 adds `vctl` bits below).
     let mut routed_bits = 0usize;
-    for (bp_idx, bp) in bus_plans.iter().enumerate() {
-        let bus = &buses[bp.bus_idx];
-        route_channel_bus(&mut router, bus, bp_idx, bp, &crossings, &cross_eps).map_err(|e| {
-            err(format!(
-                "{} bus {} ({:?}, ch={:?}, x_out={}, x_in={}, z_out={}, z_in={}, z_lane={}): {e}",
-                plan.kind.name(),
-                bus.name,
-                bus.mode,
-                bp.channel,
-                bp.x_out,
-                bp.x_in,
-                bp.z_out,
-                bp.z_in,
-                bp.z_lane
-            ))
-        })?;
-        routed_bits += bp.width;
+    for bus in &buses[..orig_bus_count] {
+        if bus.mode == BusRouteMode::VerticalControl {
+            continue;
+        }
+        let fi = name_to_idx[&bus.from_inst];
+        let ti = name_to_idx[&bus.to_inst];
+        let src_len =
+            router.tile.outputs[&format!("{}.{}", prepared[fi].spec.name, bus.from_port)].len();
+        let dst_len =
+            router.tile.inputs[&format!("{}.{}", prepared[ti].spec.name, bus.to_port)].len();
+        if let Ok((_, dw)) = bus.resolve_ranges(src_len, dst_len) {
+            routed_bits += dw;
+        }
     }
+    let _ = pre_routed_bits;
+    // Route all host / standalone channel buses FIRST, then route same-channel `WireOr` trunk taps
+    // (`bp.or_trunk_tap.is_some()`) so their host horizontal trunk dust cells already exist!
+    for pass in [false, true] {
+        for (bp_idx, bp) in bus_plans.iter().enumerate() {
+            if bp.or_trunk_tap.is_some() != pass {
+                continue;
+            }
+            let bus = &buses[bp.bus_idx];
+            route_channel_bus(&mut router, bus, bp_idx, bp, &bus_plans, &crossings, &cross_eps).map_err(|e| {
+                err(format!(
+                    "{} bus {} ({:?}, ch={:?}, x_out={}, x_in={}, z_out={}, z_in={}, z_lane={}): {e}",
+                    plan.kind.name(),
+                    bus.name,
+                    bus.mode,
+                    bp.channel,
+                    bp.x_out,
+                    bp.x_in,
+                    bp.z_out,
+                    bp.z_in,
+                    bp.z_lane
+                ))
+            })?;
+        }
+    }
+
+    let post_channel_blocks = router.tile.build.cells.len();
+    let channel_blocks = post_channel_blocks
+        .saturating_sub(macro_blocks)
+        .saturating_sub(crossing_blocks);
 
     // -------------------------------------------------------------------------
     // Phase 5: Route all `VerticalControl` nets (1-to-1, multi-bit, 1-to-N fanout,
@@ -2396,111 +4707,111 @@ fn synthesize_candidate(
             ));
         }
 
-        let mut spine_x_cursor = router.tile.build.bounds().0 .0 + 4;
-        let base_spine_z = ctl_z_cursor + 12;
-        let mut spine_feed_rays: Vec<PinRay> = Vec::new();
-        for (src_pt, idxs) in &by_src {
-            if idxs.len() < 2 {
-                continue;
-            }
-            let k = idxs.len();
-            let z_sp = base_spine_z;
-            let y_sp = src_pt.1;
-            let spine_len = (k as i32) * 6 + 2;
-            let mut sx0 = spine_x_cursor.max(src_pt.0 - 4);
-            while (0..=spine_len).any(|dx| {
-                router.tile.build.cells.contains_key(&(sx0 + dx, y_sp, z_sp))
-                    || router.tile.build.cells.contains_key(&(sx0 + dx, y_sp - 1, z_sp))
-            }) {
-                sx0 += 4;
-            }
-            spine_x_cursor = sx0 + spine_len + 16;
+        let board_min_macro_y = plan.aabbs.iter().map(|a| a.0 .1).min().unwrap_or(0);
+        let mut vfan_groups: Vec<Vec<usize>> = Vec::new();
+        let mut vfan_feed_gt: Vec<u32> = vec![0; single_jobs.len()];
 
-            // Lay the horizontal dust fanout spine FIRST `(sx0 + 1 ..= sx0 + spine_len, y_sp, z_sp)`
-            // so `route_vctl_2d_or_basement` sees all spine voxels and routes cleanly around it!
-            let spine_name = format!("vfan_{}", single_jobs[idxs[0]].name);
-            let spine_end = (sx0 + spine_len, y_sp, z_sp);
-            router.on_solid((sx0 + 1, y_sp, z_sp), DUST)?;
-            router
-                .tile
-                .build
-                .labels
-                .insert((sx0 + 1, y_sp, z_sp), format!("{spine_name}_sp"));
-            router.path(
-                &format!("{spine_name}_sp"),
-                &[(sx0 + 1, y_sp, z_sp), spine_end],
-                false,
-                false,
-            )?;
+        if single_jobs.len() <= 4 {
+            let mut spine_x_cursor = router.tile.build.bounds().0 .0 + 4;
+            let base_spine_z = ctl_z_cursor + 12;
+            let mut spine_feed_rays: Vec<PinRay> = Vec::new();
+            for (src_pt, idxs) in &by_src {
+                if idxs.len() < 2 {
+                    continue;
+                }
+                let k = idxs.len();
+                let z_sp = base_spine_z;
+                let y_sp = src_pt.1;
+                let spine_len = (k as i32) * 6 + 2;
+                let mut sx0 = spine_x_cursor.max(src_pt.0 - 4);
+                while (0..=spine_len).any(|dx| {
+                    router.tile.build.cells.contains_key(&(sx0 + dx, y_sp, z_sp))
+                        || router.tile.build.cells.contains_key(&(sx0 + dx, y_sp - 1, z_sp))
+                }) {
+                    sx0 += 4;
+                }
+                spine_x_cursor = sx0 + spine_len + 16;
 
-            // Assign each consumer a distinct DUST tap along the spine (`ΔX = 6`) and reserve a
-            // deep South apron (`len = 48`) while routing spine feeds so NO feed wire can ever
-            // wrap south of the spine and trap the taps!
-            for (slot, &ji) in idxs.iter().enumerate() {
-                let mut tx = sx0 + 2 + (slot as i32) * 6;
-                if router
+                let spine_name = format!("vfan_{}", single_jobs[idxs[0]].name);
+                let spine_end = (sx0 + spine_len, y_sp, z_sp);
+                router.on_solid((sx0 + 1, y_sp, z_sp), DUST)?;
+                router
                     .tile
                     .build
-                    .cells
-                    .get(&(tx, y_sp, z_sp))
-                    .is_some_and(|s| s.starts_with("minecraft:repeater"))
-                {
-                    tx += 1;
-                }
-                let tap_pt = (tx, y_sp, z_sp);
-                job_src_override[ji] = (tap_pt, true);
-                active_rays.push((
-                    ji,
-                    PinRay {
+                    .labels
+                    .insert((sx0 + 1, y_sp, z_sp), format!("{spine_name}_sp"));
+                router.path(
+                    &format!("{spine_name}_sp"),
+                    &[(sx0 + 1, y_sp, z_sp), spine_end],
+                    false,
+                    false,
+                )?;
+
+                for (slot, &ji) in idxs.iter().enumerate() {
+                    let mut tx = sx0 + 2 + (slot as i32) * 6;
+                    if router
+                        .tile
+                        .build
+                        .cells
+                        .get(&(tx, y_sp, z_sp))
+                        .is_some_and(|s| s.starts_with("minecraft:repeater"))
+                    {
+                        tx += 1;
+                    }
+                    let tap_pt = (tx, y_sp, z_sp);
+                    job_src_override[ji] = (tap_pt, true);
+                    active_rays.push((
+                        ji,
+                        PinRay {
+                            pin: tap_pt,
+                            dx: 0,
+                            dz: 1,
+                            len: 6,
+                        },
+                    ));
+                    spine_feed_rays.push(PinRay {
                         pin: tap_pt,
                         dx: 0,
                         dz: 1,
-                        len: 6,
-                    },
-                ));
-                spine_feed_rays.push(PinRay {
-                    pin: tap_pt,
-                    dx: 0,
-                    dz: 1,
-                    len: 48,
-                });
-            }
+                        len: 48,
+                    });
+                }
 
-            // Exempt this spine's own `src_pt` rays while routing the spine feed (keep deep tap rays!).
-            let feed_rays: Vec<PinRay> = active_rays
-                .iter()
-                .filter(|(_, r)| r.pin != *src_pt)
-                .map(|(_, r)| *r)
-                .chain(spine_feed_rays.iter().copied())
-                .collect();
-            let entry_target = (sx0, y_sp, z_sp);
-            let from_shared = single_jobs[idxs[0]].from_shared_trunk;
-            route_vctl_2d_or_basement(
-                &mut router,
-                &format!("{spine_name}_feed"),
-                *src_pt,
-                entry_target,
-                Dir::East,
-                false,
-                from_shared,
-                &feed_rays,
-                &mut ctl_z_cursor,
-                &mut neg_z_cursors,
-                &mut basement_y,
-            )?;
-            // `src_pt` is now fed; remove its old source rays.
-            active_rays.retain(|(_, r)| r.pin != *src_pt);
-        }
-        if by_src.values().any(|v| v.len() >= 2) {
-            ctl_z_cursor = ctl_z_cursor.max(base_spine_z + 14);
+                let feed_rays: Vec<PinRay> = active_rays
+                    .iter()
+                    .filter(|(_, r)| r.pin != *src_pt)
+                    .map(|(_, r)| *r)
+                    .chain(spine_feed_rays.iter().copied())
+                    .collect();
+                let entry_target = (sx0, y_sp, z_sp);
+                let from_shared = single_jobs[idxs[0]].from_shared_trunk;
+                route_vctl_2d_or_basement(
+                    &mut router,
+                    &format!("{spine_name}_feed"),
+                    *src_pt,
+                    entry_target,
+                    Dir::East,
+                    false,
+                    from_shared,
+                    &feed_rays,
+                    &mut ctl_z_cursor,
+                    &mut neg_z_cursors,
+                    &mut basement_y,
+                )?;
+                active_rays.retain(|(_, r)| r.pin != *src_pt);
+            }
+            if by_src.values().any(|v| v.len() >= 2) {
+                ctl_z_cursor = ctl_z_cursor.max(base_spine_z + 14);
+            }
         }
 
         // Route all single-bit VerticalControl jobs:
         // - Small boards (`<= 4` nets): keep compact direct `route_vctl_single_smart`.
         // - Large boards (`> 4` nets): 3-pass decoupled planar router:
-        //   Pass 1 (`src -> ep1` drop towers, sorted outermost `|src.2|` inward -> 0 source enclosures),
-        //   Pass 2 (`ep2 -> dst` rise towers, sorted outermost `|dst.2|` inward -> 0 dest enclosures),
-        //   Pass 3 (`ep1.exit -> ep2.entry` across 10-plane open basement with tower launch rays!).
+        //   Pass 1 (`src -> ep1` drop towers, staggered straight-East for dense banks),
+        //   Pass 2 (`ep2 -> dst` rise towers, local L-staircases highest-Y first & North-to-South),
+        //   Pass 3 (`ep1.exit -> ep2.entry` in shallow first-fit basement planes + dedicated
+        //   below-Pass-3 planes for balanced `vfan` clock/reset trees!).
         if single_jobs.len() <= 4 {
             let mut job_order: Vec<usize> = (0..single_jobs.len()).collect();
             job_order.sort_by(|&a, &b| {
@@ -2535,20 +4846,43 @@ fn synthesize_candidate(
             }
         } else {
             let n_jobs = single_jobs.len();
-            // Assign each job a basement plane from 13 vanilla-valid planes (`ΔY = 3`, strictly
-            // `>= -61` so floor is `>= -62`, inside vanilla `-64..319`) using greedy crossing-graph
-            // coloring so no two crossing nets share a basement plane!
-            let min_pin_y = single_jobs
-                .iter()
-                .flat_map(|j| [j.src.1, j.dst.1])
-                .min()
-                .unwrap_or(0);
-            // Keep Pass 3 planes strictly below the `vfan_*_feed` planes (`-19, -22`).
-            let top_p3_y = (min_pin_y - 11).min(-26);
-            let plane_pool: Vec<i32> = (0..13)
-                .map(|k| top_p3_y - (k as i32) * 3)
-                .filter(|&y| y >= -62)
-                .collect();
+            // Identify multi-consumer `vfan` leaves so they get dedicated clean planes strictly
+            // BELOW all non-vfan Pass 3 planes (preventing vfan feed wires from blocking Pass 2
+            // rise towers and eliminating 10+ redundant Pass 1 drop towers!).
+            let mut is_vfan_leaf = vec![false; n_jobs];
+            for idxs in by_src.values() {
+                if idxs.len() >= 2 {
+                    for &ji in idxs {
+                        is_vfan_leaf[ji] = true;
+                    }
+                }
+            }
+
+            // Shallow FIRST-FIT crossing-graph coloring for non-vfan nets:
+            // On `CompactMultiBankGrid`, also include upper-basement planes `[-11, -14, -17, -20]`
+            // inside the tall ROMs' Y-envelope (`[-19..+64]`) for nets whose endpoints both lie
+            // `>= y_p + 3` — slashing total board Y height by ~12 blocks (~10% volume!) and
+            // shortening drop/rise towers by 12–20 blocks!
+            let top_full_y = (board_min_macro_y - 3).min(-23);
+            let plane_pool: Vec<i32> = if plan.kind == TopologyKind::CompactMultiBankGrid {
+                // Strict `ΔY = 3` separation between EVERY pair of planes (full 1-block air
+                // isolation between floor of upper plane and wire of lower plane!).
+                vec![
+                    -11,
+                    -14,
+                    -17,
+                    -20,
+                    top_full_y,
+                    top_full_y - 3,
+                    top_full_y - 6,
+                    top_full_y - 9,
+                ]
+            } else {
+                (0..8)
+                    .map(|k| top_full_y - (k as i32) * 3)
+                    .filter(|&y| y >= -50)
+                    .collect()
+            };
             let seg_cross = |a0: (i64, i64), a1: (i64, i64), b0: (i64, i64), b1: (i64, i64)| -> bool {
                 let orient = |p: (i64, i64), q: (i64, i64), r: (i64, i64)| -> i128 {
                     ((q.0 - p.0) as i128) * ((r.1 - p.1) as i128)
@@ -2563,8 +4897,7 @@ fn synthesize_candidate(
             };
             let mut job_plane_idx: Vec<usize> = vec![usize::MAX; n_jobs];
             let mut plane_load: Vec<usize> = vec![0; plane_pool.len()];
-            // Order longest spans first for optimal greedy coloring.
-            let mut color_order: Vec<usize> = (0..n_jobs).collect();
+            let mut color_order: Vec<usize> = (0..n_jobs).filter(|&i| !is_vfan_leaf[i]).collect();
             color_order.sort_by(|&a, &b| {
                 let sa = job_src_override[a].0;
                 let da = single_jobs[a].dst;
@@ -2588,23 +4921,255 @@ fn synthesize_candidate(
                         job_src_override[other].0 .2 as i64,
                     );
                     let d2 = (single_jobs[other].dst.0 as i64, single_jobs[other].dst.2 as i64);
-                    if seg_cross(s1, d1, s2, d2) {
+                    let too_close = (s1.0 - s2.0).abs() + (s1.1 - s2.1).abs() < 7
+                        || (d1.0 - d2.0).abs() + (d1.1 - d2.1).abs() < 7;
+                    if seg_cross(s1, d1, s2, d2) || too_close {
                         used_by_conflict[c] = true;
                     }
                 }
+                let min_ep_y = job_src_override[ji].0 .1.min(single_jobs[ji].dst.1);
+                let plane_ok = |c: usize| -> bool {
+                    let yp = plane_pool[c];
+                    yp <= min_ep_y - 3
+                };
+                // Balanced least-loaded conflict-free coloring across the compact fixed plane pool:
+                // keeps total Y height fixed while halving congestion on every basement plane!
                 let chosen = (0..plane_pool.len())
-                    .filter(|&c| !used_by_conflict[c])
-                    .min_by_key(|&c| plane_load[c])
+                    .filter(|&c| plane_ok(c) && !used_by_conflict[c])
+                    .min_by_key(|&c| (plane_load[c], c))
                     .unwrap_or_else(|| {
                         (0..plane_pool.len())
-                            .min_by_key(|&c| plane_load[c])
-                            .unwrap_or(0)
+                            .filter(|&c| plane_ok(c))
+                            .min_by_key(|&c| (plane_load[c], c))
+                            .unwrap_or(plane_pool.len() - 1)
                     });
                 job_plane_idx[ji] = chosen;
                 plane_load[chosen] += 1;
             }
-            let job_yb: Vec<i32> = job_plane_idx.iter().map(|&c| plane_pool[c]).collect();
+            let mut job_yb: Vec<i32> = job_plane_idx
+                .iter()
+                .map(|&c| if c == usize::MAX { top_full_y } else { plane_pool[c] })
+                .collect();
+            let deepest_p3_y = (0..n_jobs)
+                .filter(|&i| !is_vfan_leaf[i])
+                .map(|i| job_yb[i])
+                .min()
+                .unwrap_or(top_full_y)
+                .min(top_full_y);
+
+            let mut ep1s: Vec<Option<(crate::routing::TowerEndpoints, NetTiming)>> =
+                vec![None; n_jobs];
             let mut placed_base_rays: Vec<PinRay> = Vec::with_capacity(n_jobs * 2);
+
+            // Place each multi-consumer `vfan` spine on its own dedicated plane STRICTLY BELOW
+            // `deepest_p3_y` (`deepest_p3_y - 3, -6, ...`), centered along X between its consumers!
+            // Non-vfan Pass 1/Pass 2 towers never even reach down to `y_sp`, AND vfan leaves route
+            // directly from their spine tap on `y_sp` without any redundant Pass 1 drop tower!
+            let mut spine_idx = 0i32;
+            for (src_pt, idxs_raw) in &by_src {
+                if idxs_raw.len() < 2 {
+                    continue;
+                }
+                let min_dx = idxs_raw
+                    .iter()
+                    .map(|&ji| single_jobs[ji].dst.0)
+                    .min()
+                    .unwrap_or(src_pt.0);
+                let max_dx = idxs_raw
+                    .iter()
+                    .map(|&ji| single_jobs[ji].dst.0)
+                    .max()
+                    .unwrap_or(src_pt.0);
+                let x_center = (min_dx + max_dx) / 2;
+                let y_sp = deepest_p3_y - 3 - spine_idx * 3;
+                let z_sp = src_pt.2.max(0) + 20 + spine_idx * 14;
+                spine_idx += 1;
+                let mut idxs = idxs_raw.clone();
+                idxs.sort_by(|&a, &b| {
+                    let ang = |ji: usize| -> f64 {
+                        let d = single_jobs[ji].dst;
+                        let dx = (d.0 - x_center) as f64;
+                        let dy = (z_sp - d.2) as f64;
+                        if dy >= 0.0 {
+                            dy.atan2(dx) // North half: π (West) .. 0 (East), sort descending!
+                        } else {
+                            // South half: sort ascending X after/between cleanly via `-π - atan2`
+                            -std::f64::consts::PI - dy.atan2(dx)
+                        }
+                    };
+                    ang(b).total_cmp(&ang(a)).then_with(|| a.cmp(&b))
+                });
+                let idxs = &idxs;
+                let k = idxs.len();
+                let spine_len = (k as i32) * 6 + 2;
+                let mut sx0 = x_center - spine_len / 2;
+                while (0..=spine_len + 4).any(|dx| {
+                    (-2..=2).any(|dz| {
+                        router
+                            .tile
+                            .build
+                            .cells
+                            .contains_key(&(sx0 + dx - 2, y_sp, z_sp + dz))
+                            || router
+                                .tile
+                                .build
+                                .cells
+                                .contains_key(&(sx0 + dx - 2, y_sp - 1, z_sp + dz))
+                    })
+                }) {
+                    sx0 += 6;
+                }
+
+                let spine_name = format!("vfan_{}", single_jobs[idxs[0]].name);
+                let spine_end = (sx0 + spine_len, y_sp, z_sp);
+                router.on_solid((sx0 + 1, y_sp, z_sp), DUST)?;
+                router
+                    .tile
+                    .build
+                    .labels
+                    .insert((sx0 + 1, y_sp, z_sp), format!("{spine_name}_sp"));
+                router.path(
+                    &format!("{spine_name}_sp"),
+                    &[(sx0 + 1, y_sp, z_sp), spine_end],
+                    false,
+                    false,
+                )?;
+
+                let mut spine_base_rays: Vec<PinRay> = Vec::new();
+                for (slot, &ji) in idxs.iter().enumerate() {
+                    let mut tx = sx0 + 2 + (slot as i32) * 6;
+                    if router
+                        .tile
+                        .build
+                        .cells
+                        .get(&(tx, y_sp, z_sp))
+                        .is_some_and(|s| s.starts_with("minecraft:repeater"))
+                    {
+                        tx += 1;
+                    }
+                    let tap_pt = (tx, y_sp, z_sp);
+                    job_src_override[ji] = (tap_pt, true);
+                    job_yb[ji] = y_sp;
+                    ep1s[ji] = Some((
+                        crate::routing::TowerEndpoints {
+                            entry: tap_pt,
+                            exit: tap_pt,
+                            repeaters: 0,
+                            delay_gt: 0,
+                        },
+                        NetTiming::new(&format!("{}_sp", single_jobs[ji].name), 0, 0, 0, 0),
+                    ));
+                    let r = PinRay {
+                        pin: tap_pt,
+                        dx: 0,
+                        dz: 1,
+                        len: 8,
+                    };
+                    spine_base_rays.push(r);
+                    placed_base_rays.push(r);
+                }
+
+                // Drop ONCE from `src_pt` down to `y_sp` and route directly in `y_sp` to `(sx0, y_sp, z_sp)`!
+                let from_shared = single_jobs[idxs[0]].from_shared_trunk;
+                let feed_rays: Vec<PinRay> = active_rays
+                    .iter()
+                    .filter(|(_, r)| r.pin != *src_pt)
+                    .map(|(_, r)| *r)
+                    .chain(spine_base_rays.iter().copied())
+                    .collect();
+                let (p1, p2) =
+                    find_vctl_departure(&router.tile, *src_pt, from_shared, *src_pt, *src_pt)
+                        .ok_or_else(|| {
+                            err(format!("vfan {spine_name}: no clear departure from {src_pt:?}"))
+                        })?;
+                let (tx1, tz1) = find_reachable_tower_site(
+                    &router.tile,
+                    p2,
+                    y_sp.min(src_pt.1),
+                    y_sp.max(src_pt.1),
+                    false,
+                    true,
+                    *src_pt,
+                    *src_pt,
+                    *src_pt,
+                    &feed_rays,
+                    src_pt.2,
+                );
+                let ep_f = router.spiral_drop_down(
+                    &format!("{spine_name}_fdrop"),
+                    tx1,
+                    tz1,
+                    src_pt.1,
+                    y_sp,
+                    Dir::West,
+                    Dir::South,
+                )?;
+                let e1_in1 = (ep_f.entry.0 - 1, src_pt.1, ep_f.entry.2);
+                let e1_in2 = (ep_f.entry.0 - 2, src_pt.1, ep_f.entry.2);
+                let leg1 = astar_2d_vctl(
+                    &router.tile,
+                    p2,
+                    e1_in2,
+                    src_pt.1,
+                    dir_between(*src_pt, p1),
+                    Some(e1_in1),
+                    p2,
+                    e1_in2,
+                    e1_in2,
+                    &feed_rays,
+                )
+                .ok_or_else(|| err(format!("vfan {spine_name}: leg1 {src_pt:?} -> {e1_in2:?} failed")))?;
+                let mut raw1 = vec![*src_pt, p1];
+                raw1.extend(leg1);
+                raw1.push(e1_in1);
+                let w1 = compress_waypoints(&raw1);
+                let tf1 = router.path(&format!("{spine_name}_fl1"), &w1, true, true)?;
+
+                let ep_s1 = (ep_f.exit.0, y_sp, ep_f.exit.2 + 1);
+                let ep_s2 = (ep_f.exit.0, y_sp, ep_f.exit.2 + 2);
+                let e_tgt = (sx0, y_sp, z_sp);
+                let e_app1 = (sx0 - 1, y_sp, z_sp);
+                let e_app2 = (sx0 - 2, y_sp, z_sp);
+                let leg2 = astar_2d_vctl_fast(
+                    &router.tile,
+                    ep_s2,
+                    e_app2,
+                    y_sp,
+                    Some(Dir::South),
+                    Some(e_app1),
+                    ep_s2,
+                    e_app2,
+                    e_app2,
+                    &spine_base_rays,
+                )
+                .or_else(|| {
+                    bidir_bfs_2d_vctl(
+                        &router.tile,
+                        ep_s2,
+                        e_app2,
+                        y_sp,
+                        Some(Dir::South),
+                        Some(e_app1),
+                        ep_s2,
+                        e_app2,
+                        e_app2,
+                        &spine_base_rays,
+                    )
+                })
+                .ok_or_else(|| err(format!("vfan {spine_name}: basement leg2 {ep_s2:?} -> {e_app2:?} failed")))?;
+                let mut raw2 = vec![ep_f.exit, ep_s1];
+                raw2.extend(leg2);
+                raw2.push(e_app1);
+                raw2.push(e_tgt);
+                let w2 = compress_waypoints(&raw2);
+                let tf2 = router.path(&format!("{spine_name}_fl2"), &w2, true, true)?;
+                let common_gt = tf1.delay_gt + ep_f.delay_gt + tf2.delay_gt;
+                for &ji in idxs {
+                    vfan_feed_gt[ji] = common_gt;
+                }
+                vfan_groups.push(idxs.clone());
+                active_rays.retain(|(_, r)| r.pin != *src_pt);
+            }
 
             // Pre-resolve destination pin info (`final_pt`, `entry_dir`, `dst_is_lever`).
             let mut dst_meta: Vec<(Point, Dir, bool)> = Vec::with_capacity(n_jobs);
@@ -2677,19 +5242,71 @@ fn synthesize_candidate(
                 ));
             }
 
-            // ---- Pass 1: `src -> ep1` drop towers, sorted outermost `|src.2|` inward! ----
+            // Detect dense East-exiting output pin banks (`>= 4` non-spine pins on the same `(x, y)`
+            // face departing `+X` with `ΔZ >= 3`, e.g. decoder output arrays): assign each pin a
+            // staggered straight-East grid column (`rank % 5`) and process closest column first so
+            // all pins drop straight East into a compact local tower grid with ZERO turns!
+            let mut dense_bank_groups: BTreeMap<(i32, i32), Vec<usize>> = BTreeMap::new();
+            for (ji, job) in single_jobs.iter().enumerate() {
+                let (eff_src, on_spine) = job_src_override[ji];
+                if !on_spine {
+                    if let Some((p1, _)) =
+                        find_vctl_departure(&router.tile, eff_src, on_spine, job.dst, job.dst)
+                    {
+                        if p1.0 == eff_src.0 + 1 && p1.2 == eff_src.2 {
+                            dense_bank_groups
+                                .entry((eff_src.0, eff_src.1))
+                                .or_default()
+                                .push(ji);
+                        }
+                    }
+                }
+            }
+            let mut dense_bank_col: BTreeMap<usize, usize> = BTreeMap::new();
+            for group in dense_bank_groups.values_mut() {
+                if group.len() < 4 {
+                    continue;
+                }
+                group.sort_by_key(|&ji| job_src_override[ji].0 .2);
+                let min_dz = group
+                    .windows(2)
+                    .map(|w| job_src_override[w[1]].0 .2 - job_src_override[w[0]].0 .2)
+                    .min()
+                    .unwrap_or(0);
+                if min_dz >= 3 {
+                    for (rank, &ji) in group.iter().enumerate() {
+                        dense_bank_col.insert(ji, rank % 5);
+                    }
+                }
+            }
+
+            // ---- Pass 1: `src -> ep1` drop towers ----
+            // Process dense-bank pins first (closest staggered column `c = 0..5` first so earlier
+            // straight-East wires stop short of later columns' towers!), then remaining pins
+            // sorted outermost `|src.2|` inward!
             let mut src_order: Vec<usize> = (0..n_jobs).collect();
             src_order.sort_by(|&a, &b| {
-                job_src_override[b]
-                    .0
-                     .2
-                    .abs()
-                    .cmp(&job_src_override[a].0 .2.abs())
-                    .then_with(|| a.cmp(&b))
+                let da = dense_bank_col.get(&a).copied();
+                let db = dense_bank_col.get(&b).copied();
+                match (da, db) {
+                    (Some(ca), Some(cb)) => ca
+                        .cmp(&cb)
+                        .then_with(|| job_src_override[a].0 .2.cmp(&job_src_override[b].0 .2)),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => job_src_override[b]
+                        .0
+                         .2
+                        .abs()
+                        .cmp(&job_src_override[a].0 .2.abs())
+                        .then_with(|| a.cmp(&b)),
+                }
             });
-            let mut ep1s: Vec<Option<(crate::routing::TowerEndpoints, NetTiming)>> =
-                vec![None; n_jobs];
             for ji in src_order {
+                if ep1s[ji].is_some() {
+                    src_rays.retain(|&(owner, _)| owner != ji);
+                    continue;
+                }
                 let job = &single_jobs[ji];
                 let (eff_src, on_spine) = job_src_override[ji];
                 let y_b = job_yb[ji];
@@ -2715,6 +5332,114 @@ fn synthesize_candidate(
                     .map(|(_, r)| *r)
                     .chain(placed_base_rays.iter().copied())
                     .collect();
+
+                // Fast straight-East staggered tower placement for dense output banks!
+                if let Some(&col_slot) = dense_bank_col.get(&ji) {
+                    let tz = eff_src.2 - 1;
+                    let mut chosen_tx = None;
+                    for shift in 0..8 {
+                        let tx = eff_src.0 + 10 + (col_slot as i32) * 10 + shift * 50;
+                        let cells = &router.tile.build.cells;
+                        // 1) Check 3x3 tower shaft + 1-block isolation `[tx-1..=tx+3] x [y_b-2..=eff_src.1+2] x [tz-1..=tz+3]`
+                        //    Note `[tz-1..=tz+3] = [pin.2-2..=pin.2+2]`, strictly clear of adjacent `pin.2 ± 3` wires!
+                        let mut shaft_ok = true;
+                        'shaft: for dx in -1..=3 {
+                            for dz in -1..=3 {
+                                for yy in (y_b - 2)..=(eff_src.1 + 2) {
+                                    if cells.contains_key(&(tx + dx, yy, tz + dz)) {
+                                        shaft_ok = false;
+                                        break 'shaft;
+                                    }
+                                }
+                            }
+                        }
+                        if !shaft_ok {
+                            continue;
+                        }
+                        // 2) Check South basement exit zone `[tx-1..=tx+3] x [y_b-2..=y_b+1] x [tz+3..=tz+7]`
+                        //    and ensure zero overlap with `dst_rays` or `placed_base_rays`.
+                        let mut exit_ok = true;
+                        'ex: for dx in -1..=3 {
+                            for dz in 3..=7 {
+                                let p_ex = (tx + dx, y_b, tz + dz);
+                                if hits_pin_ray(p_ex, &rays) {
+                                    exit_ok = false;
+                                    break 'ex;
+                                }
+                                for yy in (y_b - 2)..=(y_b + 1) {
+                                    if cells.contains_key(&(tx + dx, yy, tz + dz)) {
+                                        exit_ok = false;
+                                        break 'ex;
+                                    }
+                                }
+                            }
+                        }
+                        if !exit_ok {
+                            continue;
+                        }
+                        // Ensure shaft doesn't overlap any `dst_ray` or `placed_base_ray` across its Y span.
+                        let hits_other_ray = dst_rays
+                            .iter()
+                            .map(|(_, r)| r)
+                            .chain(placed_base_rays.iter())
+                            .any(|r| {
+                                if r.pin.1 < y_b - 1 || r.pin.1 > eff_src.1 + 1 {
+                                    return false;
+                                }
+                                let rx0 = r.pin.0.min(r.pin.0 + r.dx * r.len) - 1;
+                                let rx1 = r.pin.0.max(r.pin.0 + r.dx * r.len) + 1;
+                                let rz0 = r.pin.2.min(r.pin.2 + r.dz * r.len) - 1;
+                                let rz1 = r.pin.2.max(r.pin.2 + r.dz * r.len) + 1;
+                                tx + 3 >= rx0 && tx - 3 <= rx1 && tz + 3 >= rz0 && tz - 1 <= rz1
+                            });
+                        if hits_other_ray {
+                            continue;
+                        }
+                        // 3) Check straight-East wire `[eff_src ..= (tx - 1, eff_src.1, eff_src.2)]` is 100% clear!
+                        let wire_end = (tx - 1, eff_src.1, eff_src.2);
+                        if !vctl_path_clear(
+                            &router.tile,
+                            &[eff_src, wire_end],
+                            false,
+                            eff_src,
+                            eff_src,
+                            eff_src,
+                            &rays,
+                        ) {
+                            continue;
+                        }
+                        chosen_tx = Some(tx);
+                        break;
+                    }
+                    if let Some(tx1) = chosen_tx {
+                        let ep1 = router.spiral_drop_down(
+                            &format!("{}_b1", job.name),
+                            tx1,
+                            tz,
+                            eff_src.1,
+                            y_b,
+                            Dir::West,
+                            Dir::South,
+                        )?;
+                        let e1_in1 = (ep1.entry.0 - 1, eff_src.1, ep1.entry.2);
+                        let t1 = router.path(
+                            &format!("{}_l1", job.name),
+                            &[eff_src, e1_in1],
+                            true,
+                            true,
+                        )?;
+                        placed_base_rays.push(PinRay {
+                            pin: ep1.exit,
+                            dx: 0,
+                            dz: 1,
+                            len: 6,
+                        });
+                        ep1s[ji] = Some((ep1, t1));
+                        src_rays.retain(|&(owner, _)| owner != ji);
+                        continue;
+                    }
+                }
+
                 let (p1, p2) =
                     find_vctl_departure(&router.tile, eff_src, on_spine, eff_src, eff_src)
                         .ok_or_else(|| {
@@ -2751,9 +5476,9 @@ fn synthesize_candidate(
                     eff_src.1,
                     dir_between(eff_src, p1),
                     Some(e1_in1),
-                    eff_src,
-                    ep1.entry,
-                    e1_in1,
+                    p2,
+                    e1_in2,
+                    e1_in2,
                     &rays,
                 )
                 .ok_or_else(|| {
@@ -2782,14 +5507,18 @@ fn synthesize_candidate(
                 src_rays.retain(|&(owner, _)| owner != ji);
             }
 
-            // ---- Pass 2: `ep2 -> dst` rise towers, sorted outermost `|dst.2|` inward! ----
+            // ---- Pass 2: `ep2 -> dst` rise towers ----
+            // Sort highest `y` first (so shallower pins get first access to tight alleys above
+            // deeper open under-macro space!), then ascending `z` (North-to-South, matching
+            // `glow_riser_up`'s South exit so earlier towers/wires stay strictly North of
+            // unrouted South pins!).
             let mut dst_order: Vec<usize> = (0..n_jobs).collect();
             dst_order.sort_by(|&a, &b| {
                 dst_meta[b]
                     .0
-                     .2
-                    .abs()
-                    .cmp(&dst_meta[a].0 .2.abs())
+                     .1
+                    .cmp(&dst_meta[a].0 .1)
+                    .then_with(|| dst_meta[a].0 .2.cmp(&dst_meta[b].0 .2))
                     .then_with(|| a.cmp(&b))
             });
             let mut ep2s: Vec<Option<(crate::routing::TowerEndpoints, NetTiming)>> =
@@ -2823,6 +5552,135 @@ fn synthesize_candidate(
                     .map(|(_, r)| *r)
                     .chain(placed_base_rays.iter().copied())
                     .collect();
+
+                // Fast local L-staircase tower placement for West-entering (`Dir::East`) pins:
+                // places `glow_riser_up` directly North-West of `final_pt` so its South exit drops
+                // cleanly to `final_pt.2` and turns straight East into the pin with ZERO enclosures!
+                let mut fast_placed = false;
+                if entry_dir == Dir::East && final_pt.1 > y_b {
+                    let cells = &router.tile.build.cells;
+                    'stair: for z_off in [6i32, 5, 7, 8] {
+                        let tz = final_pt.2 - z_off;
+                        for dx in 5..=80 {
+                            let tx = final_pt.0 - dx;
+                            // Don't march West outside the board's macro West edge!
+                            if tx < board_min_x - 2 {
+                                break;
+                            }
+                            // 1) Check `glow_riser_up` shaft + West blister `[tx-3..=tx+2] x [y_b-2..=final_pt.1+2] x [tz-1..=tz+1]`
+                            let mut ok = true;
+                            's1: for ddx in -3..=2 {
+                                for ddz in -1..=1 {
+                                    for yy in (y_b - 2)..=(final_pt.1 + 2) {
+                                        if cells.contains_key(&(tx + ddx, yy, tz + ddz)) {
+                                            ok = false;
+                                            break 's1;
+                                        }
+                                    }
+                                }
+                            }
+                            if !ok {
+                                continue;
+                            }
+                            // 2) Check South exit stub at `final_pt.1`: `[tx-1..=tx+2] x [tz+1..=tz+3]`
+                            's2: for ddx in -1..=2 {
+                                for ddz in 1..=3 {
+                                    for yy in (final_pt.1 - 2)..=(final_pt.1 + 1) {
+                                        if cells.contains_key(&(tx + ddx, yy, tz + ddz)) {
+                                            ok = false;
+                                            break 's2;
+                                        }
+                                    }
+                                }
+                            }
+                            if !ok {
+                                continue;
+                            }
+                            // 3) Check West basement entry `[tx-6..=tx-2] x [y_b] x [tz-1..=tz+1]`
+                            for ddx in -6..=-2 {
+                                let pb = (tx + ddx, y_b, tz);
+                                if hits_pin_ray(pb, &rays)
+                                    || !vctl_cell_clear(&router.tile, pb, final_pt, final_pt, exempt_c)
+                                {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if !ok {
+                                continue;
+                            }
+                            // 4) Ensure shaft doesn't intersect any unrouted `dst_ray` or `placed_base_ray`
+                            //    (extend ray length to `>= 12` for tower bodies so a higher-Y shaft never
+                            //    plugs a lower-Y pin's horizontal escape alley!).
+                            let hits_ray = rays.iter().any(|r| {
+                                if r.pin.1 < y_b - 1 || r.pin.1 > final_pt.1 + 1 {
+                                    return false;
+                                }
+                                let eff_len = r.len.max(12);
+                                let rx0 = r.pin.0.min(r.pin.0 + r.dx * eff_len) - 1;
+                                let rx1 = r.pin.0.max(r.pin.0 + r.dx * eff_len) + 1;
+                                let rz0 = r.pin.2.min(r.pin.2 + r.dz * eff_len) - 1;
+                                let rz1 = r.pin.2.max(r.pin.2 + r.dz * eff_len) + 1;
+                                tx + 2 >= rx0 && tx - 3 <= rx1 && tz + 3 >= rz0 && tz - 2 <= rz1
+                            });
+                            if hits_ray {
+                                continue;
+                            }
+                            // 5) Check L-path clear for BOTH possible exit columns (`tx` and `tx + 1`)!
+                            let mut lpath_ok = true;
+                            for exit_x in [tx, tx + 1] {
+                                let p_start = (exit_x, final_pt.1, tz + 2);
+                                let p_corner = (exit_x, final_pt.1, final_pt.2);
+                                let lpts = [p_start, p_corner, approach1];
+                                if !vctl_path_clear(
+                                    &router.tile,
+                                    &lpts,
+                                    false,
+                                    final_pt,
+                                    final_pt,
+                                    exempt_c,
+                                    &rays,
+                                ) {
+                                    lpath_ok = false;
+                                    break;
+                                }
+                            }
+                            if !lpath_ok {
+                                continue;
+                            }
+                            // Place `glow_riser_up` and route the clean 1-turn L-path directly!
+                            let ep2 = router.glow_riser_up(
+                                &format!("{}_b2", job.name),
+                                tx,
+                                tz,
+                                y_b,
+                                final_pt.1,
+                                Dir::West,
+                                Dir::South,
+                            )?;
+                            let w3 = compress_waypoints(&[
+                                ep2.exit,
+                                (ep2.exit.0, final_pt.1, final_pt.2),
+                                final_pt,
+                            ]);
+                            let t3 = router.path(&format!("{}_l3", job.name), &w3, true, true)?;
+                            placed_base_rays.push(PinRay {
+                                pin: ep2.entry,
+                                dx: -1,
+                                dz: 0,
+                                len: 6,
+                            });
+                            ep2s[ji] = Some((ep2, t3));
+                            dst_rays.retain(|&(owner, _)| owner != ji);
+                            fast_placed = true;
+                            break 'stair;
+                        }
+                    }
+                }
+                if fast_placed {
+                    continue;
+                }
+
                 let (tx2, tz2) = find_reachable_tower_site(
                     &router.tile,
                     approach2,
@@ -2854,15 +5712,54 @@ fn synthesize_candidate(
                     final_pt.1,
                     Some(Dir::South),
                     Some(approach1),
-                    ep2.exit,
+                    ep2_s2,
                     final_pt,
                     exempt_c,
                     &rays,
                 )
                 .ok_or_else(|| {
+                    let mut fast_why = Vec::new();
+                    if entry_dir == Dir::East {
+                        let tz = final_pt.2 - 6;
+                        for dx in [5, 8, 12, 16, 20, 25] {
+                            let tx = final_pt.0 - dx;
+                            let mut reason = "ok";
+                            'c1: for ddx in -3..=2 {
+                                for ddz in -1..=1 {
+                                    for yy in (y_b - 2)..=(final_pt.1 + 2) {
+                                        if router.tile.build.cells.contains_key(&(tx + ddx, yy, tz + ddz)) {
+                                            reason = "shaft";
+                                            break 'c1;
+                                        }
+                                    }
+                                }
+                            }
+                            if reason == "ok" {
+                                for ddx in -6..=-2 {
+                                    let pb = (tx + ddx, y_b, tz);
+                                    if hits_pin_ray(pb, &rays) || !vctl_cell_clear(&router.tile, pb, final_pt, final_pt, exempt_c) {
+                                        reason = "base_in";
+                                        break;
+                                    }
+                                }
+                            }
+                            if reason == "ok" {
+                                for exit_x in [tx, tx + 1] {
+                                    let lpts = [(exit_x, final_pt.1, tz + 2), (exit_x, final_pt.1, final_pt.2), approach1];
+                                    if !vctl_path_clear(&router.tile, &lpts, false, final_pt, final_pt, exempt_c, &rays) {
+                                        reason = "lpath";
+                                        break;
+                                    }
+                                }
+                            }
+                            fast_why.push(format!("tx={tx}:{reason}"));
+                        }
+                    }
                     err(format!(
-                        "vctl {}: 2D A* leg3 ep2_s2={ep2_s2:?} -> approach2={approach2:?} (final={final_pt:?}) failed",
-                        job.name
+                        "vctl {}: 2D A* leg3 ep2_s2={ep2_s2:?} -> approach2={approach2:?}(clr={},a1_clr={}) (final={final_pt:?}, yb={y_b}) fast={fast_why:?} failed",
+                        job.name,
+                        vctl_cell_clear(&router.tile, approach2, ep2_s2, final_pt, exempt_c),
+                        vctl_cell_clear(&router.tile, approach1, ep2_s2, final_pt, exempt_c),
                     ))
                 })?;
                 let mut raw3 = vec![ep2.exit, ep2_s1];
@@ -2881,7 +5778,18 @@ fn synthesize_candidate(
                 dst_rays.retain(|&(owner, _)| owner != ji);
             }
 
-            // ---- Pass 3: `ep1.exit -> ep2.entry` in the 10-plane open basement! ----
+            // ---- Pass 3: `ep1.exit -> ep2.entry` in the compact open basement! ----
+            // Determine launch direction for each job: Pass 1 drop towers always exit South (`+1`),
+            // while direct `vfan` spine taps launch toward their destination (`North` if `ep2.entry.2 < tap.2`,
+            // `South` otherwise) so leaves never wrap around sibling taps or the spine feed!
+            let mut launch_dz: Vec<i32> = vec![1; n_jobs];
+            for ji in 0..n_jobs {
+                if is_vfan_leaf[ji] {
+                    let (ep1, _) = ep1s[ji].as_ref().unwrap();
+                    let (ep2, _) = ep2s[ji].as_ref().unwrap();
+                    launch_dz[ji] = if ep2.entry.2 < ep1.exit.2 { -1 } else { 1 };
+                }
+            }
             let mut base_rays: Vec<(usize, PinRay)> = Vec::with_capacity(n_jobs * 2);
             for ji in 0..n_jobs {
                 let (ep1, _) = ep1s[ji].as_ref().unwrap();
@@ -2891,8 +5799,8 @@ fn synthesize_candidate(
                     PinRay {
                         pin: ep1.exit,
                         dx: 0,
-                        dz: 1,
-                        len: 4,
+                        dz: launch_dz[ji],
+                        len: if is_vfan_leaf[ji] { 8 } else { 4 },
                     },
                 ));
                 base_rays.push((
@@ -2905,13 +5813,19 @@ fn synthesize_candidate(
                     },
                 ));
             }
+            let mut job_w2s: Vec<Vec<Point>> = vec![Vec::new(); n_jobs];
+            let mut job_total_gt: Vec<u32> = vec![0; n_jobs];
+            let mut job_total_rep: Vec<usize> = vec![0; n_jobs];
+            let mut job_total_len: Vec<usize> = vec![0; n_jobs];
             for ji in 0..n_jobs {
                 let job = &single_jobs[ji];
                 let y_b = job_yb[ji];
                 let (ep1, t1) = ep1s[ji].as_ref().unwrap();
                 let (ep2, t3) = ep2s[ji].as_ref().unwrap();
-                let ep1_s1 = (ep1.exit.0, y_b, ep1.exit.2 + 1);
-                let ep1_s2 = (ep1.exit.0, y_b, ep1.exit.2 + 2);
+                let ldz = launch_dz[ji];
+                let ldir = if ldz < 0 { Dir::North } else { Dir::South };
+                let ep1_s1 = (ep1.exit.0, y_b, ep1.exit.2 + ldz);
+                let ep1_s2 = (ep1.exit.0, y_b, ep1.exit.2 + 2 * ldz);
                 let e2_in1 = (ep2.entry.0 - 1, y_b, ep2.entry.2);
                 let e2_in2 = (ep2.entry.0 - 2, y_b, ep2.entry.2);
                 let rays: Vec<PinRay> = base_rays
@@ -2924,7 +5838,7 @@ fn synthesize_candidate(
                     ep1_s2,
                     e2_in2,
                     y_b,
-                    Some(Dir::South),
+                    Some(ldir),
                     Some(e2_in1),
                     ep1_s2,
                     e2_in2,
@@ -2937,7 +5851,7 @@ fn synthesize_candidate(
                         ep1_s2,
                         e2_in2,
                         y_b,
-                        Some(Dir::South),
+                        Some(ldir),
                         Some(e2_in1),
                         ep1_s2,
                         e2_in2,
@@ -2946,7 +5860,6 @@ fn synthesize_candidate(
                     )
                 })
                 .ok_or_else(|| {
-                    // Quick diagnostic: how many clear cells are reachable from ep1_s2 and e2_in2?
                     let reach_count = |seed: Point| -> usize {
                         let mut vis = std::collections::HashSet::new();
                         let mut q = std::collections::VecDeque::new();
@@ -2983,14 +5896,76 @@ fn synthesize_candidate(
                 raw2.push(e2_in1);
                 let w2 = compress_waypoints(&raw2);
                 let t2 = router.path(&format!("{}_l2", job.name), &w2, true, true)?;
+                let tot_rep =
+                    t1.repeaters + ep1.repeaters + t2.repeaters + ep2.repeaters + t3.repeaters;
+                let tot_len = t1.length + t2.length + t3.length;
+                let tot_gt = vfan_feed_gt[ji]
+                    + t1.delay_gt
+                    + ep1.delay_gt
+                    + t2.delay_gt
+                    + ep2.delay_gt
+                    + t3.delay_gt;
+                job_w2s[ji] = w2;
+                job_total_gt[ji] = tot_gt;
+                job_total_rep[ji] = tot_rep;
+                job_total_len[ji] = tot_len;
                 router.timing.record(NetTiming::new(
                     &job.name,
-                    t1.repeaters + ep1.repeaters + t2.repeaters + ep2.repeaters + t3.repeaters,
+                    tot_rep,
                     0,
-                    t1.length + t2.length + t3.length,
-                    t1.delay_gt + ep1.delay_gt + t2.delay_gt + ep2.delay_gt + t3.delay_gt,
+                    tot_len,
+                    tot_gt,
                 ));
                 base_rays.retain(|&(owner, _)| owner != ji);
+            }
+
+            // Equalize skew across multi-leaf `vfan` groups (e.g. clock/reset distribution trees!)
+            // by upgrading repeaters/straight basement dust on shorter leaves to match the slowest
+            // leaf's arrival time — ZERO extra blocks, tight `<= 4 gt` clock skew!
+            for group in &vfan_groups {
+                let max_gt = group.iter().map(|&ji| job_total_gt[ji]).max().unwrap_or(0);
+                for &ji in group {
+                    let mut need = max_gt.saturating_sub(job_total_gt[ji]);
+                    if need < 2 {
+                        continue;
+                    }
+                    let mut added_total = 0u32;
+                    for seg in job_w2s[ji].windows(2) {
+                        if need < 2 {
+                            break;
+                        }
+                        let a = seg[0];
+                        let b = seg[1];
+                        let seg_len = (b.0 - a.0).abs() + (b.2 - a.2).abs();
+                        if seg_len < 4 {
+                            continue;
+                        }
+                        let dx = (b.0 - a.0).signum();
+                        let dz = (b.2 - a.2).signum();
+                        let start = (a.0 + dx, a.1, a.2 + dz);
+                        // Try adding as much of `need` as fits cleanly on this straight segment.
+                        let mut try_gt = (need / 2) * 2;
+                        while try_gt >= 2 {
+                            if let Ok(added) = router.equalize_delay(start, dx, dz, try_gt) {
+                                added_total += added;
+                                need = need.saturating_sub(added);
+                                break;
+                            }
+                            try_gt /= 2;
+                            try_gt = (try_gt / 2) * 2;
+                        }
+                    }
+                    if added_total > 0 {
+                        job_total_gt[ji] += added_total;
+                        router.timing.record(NetTiming::new(
+                            &single_jobs[ji].name,
+                            job_total_rep[ji],
+                            0,
+                            job_total_len[ji],
+                            job_total_gt[ji],
+                        ));
+                    }
+                }
             }
         }
     }
@@ -2998,15 +5973,48 @@ fn synthesize_candidate(
     // -------------------------------------------------------------------------
     // Phase 6: Exhaustive Crosstalk DRC & Quality Metric Evaluation.
     // -------------------------------------------------------------------------
+    let vctl_blocks = router
+        .tile
+        .build
+        .cells
+        .len()
+        .saturating_sub(post_channel_blocks);
     let drc_issues = check_crosstalk(&router.tile);
     let blocks = router.planner.total_blocks(&router.tile);
     let volume = router.planner.bounding_volume(&router.tile);
+    let (b_lo, b_hi) = if router.tile.build.cells.is_empty() {
+        ((0, 0, 0), (-1, -1, -1))
+    } else {
+        router.tile.build.bounds()
+    };
+    if std::env::var_os("AUTOPLAN_DEBUG").is_some()
+        && plan.kind == TopologyKind::CompactMultiBankGrid
+    {
+        eprintln!(
+            "  [grid_debug] bounds=({}..={}, {}..={}, {}..={}) macro_z=({}..={})",
+            b_lo.0, b_hi.0, b_lo.1, b_hi.1, b_lo.2, b_hi.2, board_min_z, board_max_z
+        );
+        for bp in &bus_plans {
+            let b = &buses[bp.bus_idx];
+            let gt = router.timing.get(&b.name).map(|t| t.delay_gt).unwrap_or(0);
+            eprintln!(
+                "    chan {:20} w={:2} {:?} x=[{}..{}] z_lane={} z=[{}..{}] gt={}",
+                b.name, bp.width, bp.channel, bp.x_out, bp.x_in, bp.z_lane, bp.z_out, bp.z_in, gt
+            );
+        }
+        for name in ["clk_pc", "clk_done", "clk_rf", "clk_y", "rst_pc", "rst_done", "rst_dec", "rst_pc_ctrl"] {
+            if let Some(nt) = router.timing.get(name) {
+                eprintln!("    vctl {:16} delay={} gt len={}", name, nt.delay_gt, nt.length);
+            }
+        }
+    }
+    let dims = (b_hi.0 - b_lo.0 + 1, b_hi.1 - b_lo.1 + 1, b_hi.2 - b_lo.2 + 1);
     let fill_density_pct = router.planner.fill_density_pct(&router.tile);
     let max_bus_delay_gt = router.timing.max_delay_gt();
 
-    // Compute weighted HPWL across all buses.
+    // Compute weighted HPWL across all declared buses (original netlist only).
     let mut weighted_hpwl = 0u64;
-    for bus in buses {
+    for bus in &buses[..orig_bus_count] {
         let fi = name_to_idx[&bus.from_inst];
         let ti = name_to_idx[&bus.to_inst];
         let src = router.tile.outputs[&format!("{}.{}", prepared[fi].spec.name, bus.from_port)][0];
@@ -3023,12 +6031,17 @@ fn synthesize_candidate(
         valid_drc: drc_issues.is_empty(),
         drc_violations: drc_issues.len(),
         blocks,
+        macro_blocks,
+        channel_blocks,
+        crossing_blocks,
+        vctl_blocks,
         volume,
+        dims,
         fill_density_pct,
         max_bus_delay_gt,
         weighted_hpwl,
         channels_used,
-        crossings_inserted: crossings.len(),
+        crossings_inserted: pre_crossings_inserted + crossings.len(),
     };
 
     Ok(EvaluatedCandidate {
@@ -3036,7 +6049,7 @@ fn synthesize_candidate(
         placements,
         timing: router.timing,
         drc_issues,
-        routed_buses: buses.len(),
+        routed_buses: orig_bus_count,
         routed_bits,
         summary,
     })
@@ -3047,6 +6060,8 @@ fn assign_channels(
     buses: &[BusNetSpec],
     bus_plans: &mut [BusPlan],
     out_dirs: &[Dir],
+    local_west_wires: &[((i32, i32), i32)],
+    local_east_wires: &[((i32, i32), i32)],
 ) {
     let has_mid = plan.mid_z_band.is_some();
 
@@ -3092,6 +6107,49 @@ fn assign_channels(
                     forced[idx] = true;
                 }
                 _ => {}
+            }
+        }
+    }
+
+    // Also lock any channel bus whose West-entering or East-exiting column face hosts a
+    // locally-routed horizontal wire so its vertical stub exits AWAY from the local wire!
+    if !has_mid && (!local_west_wires.is_empty() || !local_east_wires.is_empty()) {
+        for (idx, bp) in bus_plans.iter_mut().enumerate() {
+            if forced[idx] {
+                continue;
+            }
+            let in_dir = if bp.dst_entry_dir == Dir::West { 1 } else { -1 };
+            if in_dir < 0 {
+                let col = plan.col_x_span[bp.to_idx];
+                for &(lcol, lz) in local_west_wires {
+                    if lcol == col && bp.z_in != lz {
+                        bp.channel = if bp.z_in < lz {
+                            ChannelSide::North
+                        } else {
+                            ChannelSide::South
+                        };
+                        forced[idx] = true;
+                        break;
+                    }
+                }
+            }
+            if forced[idx] {
+                continue;
+            }
+            let od = if out_dirs[idx] == Dir::West { -1 } else { 1 };
+            if od > 0 {
+                let col = plan.col_x_span[bp.from_idx];
+                for &(lcol, lz) in local_east_wires {
+                    if lcol == col && bp.z_out != lz {
+                        bp.channel = if bp.z_out < lz {
+                            ChannelSide::North
+                        } else {
+                            ChannelSide::South
+                        };
+                        forced[idx] = true;
+                        break;
+                    }
+                }
             }
         }
     }
@@ -3291,20 +6349,119 @@ fn allocate_tracks_and_crossings(
             continue;
         }
 
+        // Same-channel `WireOr` horizontal trunk merging (`CompactMultiBankGrid`):
+        // If two `WireOr` buses on the same `North`/`South` channel drive the exact same destination
+        // `(to_inst, to_port, dst_offset)` and bus `b`'s `x_out` lies strictly inside host `a`'s
+        // X-span (with no other bus spanning `b.x_out` on this side), merge `b` directly into `a`'s
+        // horizontal trunk via `or_into` — eliminating an entire duplicate 32-bit trunk & crossing!
+        if plan.kind == TopologyKind::CompactMultiBankGrid && side != ChannelSide::Mid && members.len() >= 2 {
+            let mut merged_b: BTreeSet<usize> = BTreeSet::new();
+            let snap = members.clone();
+            for &b in &snap {
+                if merged_b.contains(&b) {
+                    continue;
+                }
+                let bb = &buses[bus_plans[b].bus_idx];
+                if bb.mode != BusRouteMode::WireOr || bus_plans[b].from_fanout_trunk {
+                    continue;
+                }
+                let bx = bus_plans[b].x_out;
+                // Find the widest/longest host `a` on this side with same destination containing `bx`.
+                let host = snap
+                    .iter()
+                    .copied()
+                    .filter(|&a| {
+                        if a == b || merged_b.contains(&a) {
+                            return false;
+                        }
+                        let ba = &buses[bus_plans[a].bus_idx];
+                        if ba.mode != BusRouteMode::WireOr
+                            || ba.to_inst != bb.to_inst
+                            || ba.to_port != bb.to_port
+                            || ba.dst_offset != bb.dst_offset
+                            || bus_plans[a].width < bus_plans[b].width
+                            || bus_plans[a].y_base != bus_plans[b].y_base
+                        {
+                            return false;
+                        }
+                        let alo = bus_plans[a].x_out.min(bus_plans[a].x_in);
+                        let ahi = bus_plans[a].x_out.max(bus_plans[a].x_in);
+                        bx >= alo + 6 && bx <= ahi - 6
+                    })
+                    .max_by_key(|&a| {
+                        (bus_plans[a].x_out - bus_plans[a].x_in).abs()
+                    });
+                if let Some(a) = host {
+                    // Ensure no third unrelated member on this side spans `bx` (so `b`'s stub
+                    // drops straight into `a`'s horizontal trunk with 0 crossings!).
+                    let clear_of_others = snap.iter().all(|&o| {
+                        if o == a || o == b || merged_b.contains(&o) {
+                            return true;
+                        }
+                        let olo = bus_plans[o].x_out.min(bus_plans[o].x_in) - 2;
+                        let ohi = bus_plans[o].x_out.max(bus_plans[o].x_in) + 2;
+                        bx < olo || bx > ohi
+                    });
+                    if clear_of_others {
+                        bus_plans[b].or_trunk_tap = Some(a);
+                        merged_b.insert(b);
+                    }
+                }
+            }
+            if !merged_b.is_empty() {
+                members.retain(|m| !merged_b.contains(m));
+            }
+        }
+
         // Order for Left-Edge packing:
-        // `AutoCross` buses first on Track 0 (innermost!), then ascending interval span
-        // (nested shortest intervals closest to the macros -> zero crossings!).
+        // On heterogeneous-Z boards (`CompactMultiBankGrid`), compute each bus's local macro Z
+        // envelope so short/narrow-Z buses pack onto inner tracks strictly inside tall columns'
+        // Z shadow, while tall-column-spanning buses (including full-board `AutoCross`) sit on
+        // outer tracks! On uniform-height boards, prioritize `AutoCross` onto Track 0.
+        let local_z_bound = |m_idx: usize| -> i32 {
+            let lo = bus_plans[m_idx].x_out.min(bus_plans[m_idx].x_in) - 4;
+            let hi = bus_plans[m_idx].x_out.max(bus_plans[m_idx].x_in) + 4;
+            if side == ChannelSide::South {
+                let mut mz = bus_plans[m_idx].z_out.max(bus_plans[m_idx].z_in);
+                for a in &plan.aabbs {
+                    if a.1 .0 >= lo && a.0 .0 <= hi {
+                        mz = mz.max(a.1 .2);
+                    }
+                }
+                mz
+            } else {
+                let mut mz = bus_plans[m_idx].z_out.min(bus_plans[m_idx].z_in);
+                for a in &plan.aabbs {
+                    if a.1 .0 >= lo && a.0 .0 <= hi {
+                        mz = mz.min(a.0 .2);
+                    }
+                }
+                -mz
+            }
+        };
+        let min_local_z = members.iter().map(|&m| local_z_bound(m)).min().unwrap_or(0);
         let mut track_intervals: Vec<Vec<(i32, i32, usize)>> = Vec::new();
 
         members.sort_by(|&a, &b| {
-            let a_auto = buses[bus_plans[a].bus_idx].mode == BusRouteMode::AutoCross;
-            let b_auto = buses[bus_plans[b].bus_idx].mode == BusRouteMode::AutoCross;
+            let a_lz = local_z_bound(a);
+            let b_lz = local_z_bound(b);
+            let a_auto = buses[bus_plans[a].bus_idx].mode == BusRouteMode::AutoCross
+                && (plan.kind != TopologyKind::CompactMultiBankGrid || a_lz <= min_local_z + 32);
+            let b_auto = buses[bus_plans[b].bus_idx].mode == BusRouteMode::AutoCross
+                && (plan.kind != TopologyKind::CompactMultiBankGrid || b_lz <= min_local_z + 32);
             let a_lo = bus_plans[a].x_out.min(bus_plans[a].x_in);
             let a_hi = bus_plans[a].x_out.max(bus_plans[a].x_in);
             let b_lo = bus_plans[b].x_out.min(bus_plans[b].x_in);
             let b_hi = bus_plans[b].x_out.max(bus_plans[b].x_in);
             b_auto
                 .cmp(&a_auto)
+                .then_with(|| {
+                    if plan.kind == TopologyKind::CompactMultiBankGrid && side != ChannelSide::Mid {
+                        (a_lz / 32).cmp(&(b_lz / 32))
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
                 .then_with(|| (a_hi - a_lo).cmp(&(b_hi - b_lo)))
                 .then_with(|| a_lo.cmp(&b_lo))
         });
@@ -3424,21 +6581,50 @@ fn allocate_tracks_and_crossings(
                     let from_row = plan.rows[bus_plans[a_bus].from_idx];
                     let to_row = plan.rows[bus_plans[a_bus].to_idx];
                     if from_row != to_row {
-                        while used_stub_xs.iter().any(|&u| (u - bypass_x_cursor).abs() < 3) {
-                            bypass_x_cursor -= 1;
+                        let mut to_divert = vec![a_bus];
+                        let mut q_idx = 0;
+                        while q_idx < to_divert.len() {
+                            let cur = to_divert[q_idx];
+                            q_idx += 1;
+                            let c_ti = bus_plans[cur].to_idx;
+                            let c_trow = plan.rows[c_ti];
+                            let c_zin = bus_plans[cur].z_in;
+                            let c_dir = bus_plans[cur].dst_entry_dir;
+                            for &m in &members {
+                                if to_divert.contains(&m) {
+                                    continue;
+                                }
+                                let mf = plan.rows[bus_plans[m].from_idx];
+                                let mt = plan.rows[bus_plans[m].to_idx];
+                                if mf != mt
+                                    && bus_plans[m].to_idx == c_ti
+                                    && bus_plans[m].dst_entry_dir == c_dir
+                                    && ((c_trow == 1 && bus_plans[m].z_in > c_zin)
+                                        || (c_trow == 0 && bus_plans[m].z_in < c_zin))
+                                {
+                                    to_divert.push(m);
+                                }
+                            }
                         }
-                        let x_bp = bypass_x_cursor;
-                        used_stub_xs.push(x_bp);
-                        bypass_x_cursor -= 4;
-                        let z_n = next_north_outer_z;
-                        next_north_outer_z -= 3;
-                        let z_s = next_south_outer_z;
-                        next_south_outer_z += 3;
-                        let z_from = if from_row == 0 { z_n } else { z_s };
-                        let z_to = if to_row == 0 { z_n } else { z_s };
-                        bus_plans[a_bus].bypass_x = Some((x_bp, z_from, z_to));
-                        total_tracks += 1;
-                        members.retain(|&m| m != a_bus);
+                        for db in to_divert {
+                            let d_fr = plan.rows[bus_plans[db].from_idx];
+                            let d_tr = plan.rows[bus_plans[db].to_idx];
+                            while used_stub_xs.iter().any(|&u| (u - bypass_x_cursor).abs() < 3) {
+                                bypass_x_cursor -= 1;
+                            }
+                            let x_bp = bypass_x_cursor;
+                            used_stub_xs.push(x_bp);
+                            bypass_x_cursor -= 4;
+                            let z_n = next_north_outer_z;
+                            next_north_outer_z -= 3;
+                            let z_s = next_south_outer_z;
+                            next_south_outer_z += 3;
+                            let z_from = if d_fr == 0 { z_n } else { z_s };
+                            let z_to = if d_tr == 0 { z_n } else { z_s };
+                            bus_plans[db].bypass_x = Some((x_bp, z_from, z_to));
+                            total_tracks += 1;
+                            members.retain(|&m| m != db);
+                        }
                         guard = 0;
                         continue;
                     }
@@ -3467,9 +6653,19 @@ fn allocate_tracks_and_crossings(
         }
 
         // Pack any Metal-2+ (`metal_tier >= 1`) buses on `North` / `South` into strictly
-        // crossing-free elevated Y-tiers (`y = y_base + 68 * tier`) and compute the Via Zone shift!
-        let mut via_depth = 0i32;
+        // crossing-free elevated Y-tiers sized to ACTUAL bus heights (no fixed 68*tier bloat!),
+        // and isolate the Via Zone shift only to M1 tracks that overlap M2 ramps!
+        let mut m2_ramp_boxes: Vec<(i32, i32, i32)> = Vec::new(); // (x_lo, x_hi, ramp_depth)
+        let mut max_via_depth = 0i32;
         if !m2_members.is_empty() && side != ChannelSide::Mid {
+            let m1_top_y = members
+                .iter()
+                .map(|&m| {
+                    let y0 = bus_plans[m].start_pts[0].1.max(bus_plans[m].dst_pts[0].1);
+                    y0 + 2 * (bus_plans[m].width.saturating_sub(1) as i32)
+                })
+                .max()
+                .unwrap_or(0);
             // Sort M2 buses by ascending interval span so nested intervals pack on inner tracks
             // of the same tier with 0 crossings; any interleaving M2 bus cleanly bumps `tier += 1`.
             let mut m2_sorted = m2_members.clone();
@@ -3486,9 +6682,6 @@ fn allocate_tracks_and_crossings(
                 let hi = bus_plans[m].x_out.max(bus_plans[m].x_in);
                 let mut placed = false;
                 for (t_idx, tracks) in tier_tracks.iter_mut().enumerate() {
-                    // Find the lowest track `tr` such that:
-                    // 1) `m` is disjoint (`gap >= 3`) from all intervals on `tr`, AND
-                    // 2) neither `m`'s stubs (`lo`, `hi`) fall inside ANY interval on tracks `< tr`!
                     let mut chosen_tr = None;
                     for tr in 0..=tracks.len() {
                         let crosses_below = (0..tr).any(|btr| {
@@ -3534,8 +6727,25 @@ fn allocate_tracks_and_crossings(
                     m2_track_of.insert(m, 0);
                 }
             }
-            let max_tier = tier_tracks.len().max(1);
-            via_depth = m2_ramp_len(68 * max_tier as i32) + 4;
+
+            // Compute exact tight base Y elevation for each M2 tier from actual bus heights!
+            let mut tier_y_base: Vec<i32> = Vec::with_capacity(tier_tracks.len());
+            let mut cur_y = m1_top_y + 4;
+            for tracks in &tier_tracks {
+                // Ensure cur_y is strictly above every member's endpoints (`y_s0`, `y_d0`).
+                let mut tier_max_ep_y = cur_y;
+                let mut tier_max_w = 1usize;
+                for tr in tracks {
+                    for &(_, _, m) in tr {
+                        let y_ep = bus_plans[m].start_pts[0].1.max(bus_plans[m].dst_pts[0].1);
+                        tier_max_ep_y = tier_max_ep_y.max(y_ep + 4);
+                        tier_max_w = tier_max_w.max(bus_plans[m].width);
+                    }
+                }
+                let y_elev = cur_y.max(tier_max_ep_y);
+                tier_y_base.push(y_elev);
+                cur_y = y_elev + 2 * (tier_max_w.saturating_sub(1) as i32) + 4;
+            }
 
             // Pick collision-free odd-bit via columns (`x + 2` or `x - 2`) for every M2 endpoint.
             let mut via_xs: Vec<i32> = bus_plans
@@ -3562,27 +6772,55 @@ fn allocate_tracks_and_crossings(
                 let xo_odd = pick_odd(bus_plans[m].x_out, &mut via_xs);
                 let xi_odd = pick_odd(bus_plans[m].x_in, &mut via_xs);
                 let tr = m2_track_of[&m];
+                let y_elev = tier_y_base[bus_plans[m].metal_tier - 1];
+                let y_s0 = bus_plans[m].start_pts[0].1;
+                let y_d0 = bus_plans[m].dst_pts[0].1;
+                let d_out = m2_ramp_len((y_elev - y_s0).max(2));
+                let d_in = m2_ramp_len((y_elev - y_d0).max(2));
+                let my_depth = d_out.max(d_in) + 4;
+                max_via_depth = max_via_depth.max(my_depth);
+                m2_ramp_boxes.push((
+                    bus_plans[m].x_out.min(xo_odd) - 2,
+                    bus_plans[m].x_out.max(xo_odd) + 2,
+                    d_out + 4,
+                ));
+                m2_ramp_boxes.push((
+                    bus_plans[m].x_in.min(xi_odd) - 2,
+                    bus_plans[m].x_in.max(xi_odd) + 2,
+                    d_in + 4,
+                ));
+                bus_plans[m].m2_y_elev = y_elev;
                 bus_plans[m].m2_via = Some((z_via_start, xo_odd, xi_odd));
-                bus_plans[m].z_lane = z_via_start + sgn * (via_depth + 4 + 3 * tr as i32);
+                bus_plans[m].z_lane = z_via_start + sgn * (my_depth + 4 + 3 * tr as i32);
+            }
+            // Keep ALL M2 tracks on this side strictly outside `max_via_depth` so no higher
+            // tier's ramp ever passes through a lower tier's horizontal `z_lane`!
+            for (t_idx, tracks) in tier_tracks.iter().enumerate() {
+                let _ = t_idx;
+                for (tr, ivs) in tracks.iter().enumerate() {
+                    for &(_, _, m) in ivs {
+                        bus_plans[m].z_lane = z_via_start + sgn * (max_via_depth + 4 + 3 * tr as i32);
+                    }
+                }
             }
             total_tracks += tier_tracks.iter().map(|t| t.len()).sum::<usize>();
         }
 
         if members.is_empty() {
-            if side == ChannelSide::South && via_depth > 0 {
+            if side == ChannelSide::South && max_via_depth > 0 {
                 let max_m2_z = m2_members
                     .iter()
                     .map(|&m| bus_plans[m].z_lane)
                     .max()
-                    .unwrap_or(board_max_z + via_depth + 4);
+                    .unwrap_or(board_max_z + max_via_depth + 4);
                 next_south_outer_z = max_m2_z + 12;
                 south_outer_base = next_south_outer_z;
-            } else if side == ChannelSide::North && via_depth > 0 {
+            } else if side == ChannelSide::North && max_via_depth > 0 {
                 let min_m2_z = m2_members
                     .iter()
                     .map(|&m| bus_plans[m].z_lane)
                     .min()
-                    .unwrap_or(board_min_z - via_depth - 4);
+                    .unwrap_or(board_min_z - max_via_depth - 4);
                 next_north_outer_z = min_m2_z - 12;
                 north_outer_base = next_north_outer_z;
             }
@@ -3613,22 +6851,97 @@ fn allocate_tracks_and_crossings(
             track_has_cross[bus_plans[cr.x_bus].track] = true;
         }
 
-        // Assign exact physical Z coordinates for every M1 track in this channel
-        // (shifted strictly past `via_depth` whenever Metal-2+ buses exist on this side!).
+        // Compute per-track localized M2 ramp clearance: only push track `t` past an M2 ramp
+        // if an interval on track `t` (or any outer track crossing it) overlaps that ramp's X box!
+        let mut track_via_depth = vec![0i32; n_tracks];
+        if !m2_ramp_boxes.is_empty() {
+            for &m in &members {
+                let t = bus_plans[m].track;
+                let lo = bus_plans[m].x_out.min(bus_plans[m].x_in) - 2;
+                let hi = bus_plans[m].x_out.max(bus_plans[m].x_in) + 2;
+                for &(rlo, rhi, rdepth) in &m2_ramp_boxes {
+                    if hi >= rlo && lo <= rhi {
+                        track_via_depth[t] = track_via_depth[t].max(rdepth);
+                    }
+                }
+            }
+            // Preserve monotonic track ordering (`track_z[0] < track_z[1] < ...`).
+            for t in 1..n_tracks {
+                track_via_depth[t] = track_via_depth[t].max(track_via_depth[t - 1]);
+            }
+        }
+
+        // Assign exact physical Z coordinates for every M1 track in this channel,
+        // using per-track local macro Z bounds on `CompactMultiBankGrid` so East-of-ROM tracks
+        // tuck tightly inside taller columns' Z envelope instead of jumping past global `board_min/max_z`!
+        let mut track_local_base = vec![
+            if side == ChannelSide::South {
+                board_max_z
+            } else {
+                board_min_z
+            };
+            n_tracks
+        ];
+        if plan.kind == TopologyKind::CompactMultiBankGrid && side != ChannelSide::Mid {
+            for t in 0..n_tracks {
+                let mut bound = if side == ChannelSide::South {
+                    i32::MIN
+                } else {
+                    i32::MAX
+                };
+                for &m in &members {
+                    if bus_plans[m].track != t {
+                        continue;
+                    }
+                    let lo = bus_plans[m].x_out.min(bus_plans[m].x_in) - 4;
+                    let hi = bus_plans[m].x_out.max(bus_plans[m].x_in) + 4;
+                    if side == ChannelSide::South {
+                        bound = bound.max(bus_plans[m].z_out.max(bus_plans[m].z_in));
+                        for a in &plan.aabbs {
+                            if a.1 .0 >= lo && a.0 .0 <= hi {
+                                bound = bound.max(a.1 .2);
+                            }
+                        }
+                    } else {
+                        bound = bound.min(bus_plans[m].z_out.min(bus_plans[m].z_in));
+                        for a in &plan.aabbs {
+                            if a.1 .0 >= lo && a.0 .0 <= hi {
+                                bound = bound.min(a.0 .2);
+                            }
+                        }
+                    }
+                }
+                if bound != i32::MIN && bound != i32::MAX {
+                    track_local_base[t] = bound;
+                }
+            }
+            for t in 1..n_tracks {
+                if side == ChannelSide::South {
+                    track_local_base[t] = track_local_base[t].max(track_local_base[t - 1]);
+                } else {
+                    track_local_base[t] = track_local_base[t].min(track_local_base[t - 1]);
+                }
+            }
+        }
         let mut track_z = vec![0i32; n_tracks];
         match side {
             ChannelSide::South => {
-                let base = board_max_z + via_depth;
-                let mut cur_z = base + 4;
+                let mut cur_z = track_local_base[0] + 4;
                 for t in 0..n_tracks {
+                    let base = if track_via_depth[t] > 0 {
+                        board_max_z + track_via_depth[t]
+                    } else {
+                        track_local_base[t]
+                    };
+                    cur_z = cur_z.max(base + 4);
                     if track_has_cross[t] {
-                        cur_z = cur_z.max(base + 11);
                         if t > 0 {
-                            cur_z += 9;
+                            cur_z += 6;
                         }
+                        cur_z = cur_z.max(base + 9);
                     }
                     track_z[t] = cur_z;
-                    cur_z += if track_has_cross[t] { 13 } else { 3 };
+                    cur_z += if track_has_cross[t] { 11 } else { 3 };
                 }
                 let max_m2_z = m2_members
                     .iter()
@@ -3639,17 +6952,22 @@ fn allocate_tracks_and_crossings(
                 south_outer_base = next_south_outer_z;
             }
             ChannelSide::North => {
-                let base = board_min_z - via_depth;
-                let mut cur_z = base - 4;
+                let mut cur_z = track_local_base[0] - 4;
                 for t in 0..n_tracks {
+                    let base = if track_via_depth[t] > 0 {
+                        board_min_z - track_via_depth[t]
+                    } else {
+                        track_local_base[t]
+                    };
+                    cur_z = cur_z.min(base - 4);
                     if track_has_cross[t] {
-                        cur_z = cur_z.min(base - 11);
                         if t > 0 {
-                            cur_z -= 9;
+                            cur_z -= 6;
                         }
+                        cur_z = cur_z.min(base - 9);
                     }
                     track_z[t] = cur_z;
-                    cur_z -= if track_has_cross[t] { 13 } else { 3 };
+                    cur_z -= if track_has_cross[t] { 11 } else { 3 };
                 }
                 let min_m2_z = m2_members
                     .iter()
@@ -3725,6 +7043,37 @@ fn allocate_tracks_and_crossings(
         .filter(|&i| bus_plans[i].bypass_x.is_some())
         .collect();
     if !bypassed.is_empty() {
+        // Re-order `x_in` among bypassed direct-approach siblings sharing `(to_idx, dst_entry_dir)`
+        // to match their flipped stub direction (Row 1 bypassed goes South -> largest `z_in` innermost;
+        // Row 0 bypassed goes North -> smallest `z_in` innermost).
+        let mut by_face: BTreeMap<(usize, u8), Vec<usize>> = BTreeMap::new();
+        for &i in &bypassed {
+            if bus_plans[i].approach == HubApproach::Direct {
+                let dk = if bus_plans[i].dst_entry_dir == Dir::West { 1 } else { 0 };
+                by_face.entry((bus_plans[i].to_idx, dk)).or_default().push(i);
+            }
+        }
+        for ((ti, dk), mut grp) in by_face {
+            if grp.len() < 2 {
+                continue;
+            }
+            let mut xs: Vec<i32> = grp.iter().map(|&i| bus_plans[i].x_in).collect();
+            xs.sort_unstable();
+            if dk == 0 {
+                // West-entering (`Dir::East`): largest X is innermost.
+                xs.reverse();
+            }
+            if plan.rows[ti] == 1 {
+                // Going South: largest `z_in` is innermost.
+                grp.sort_by(|&a, &b| bus_plans[b].z_in.cmp(&bus_plans[a].z_in));
+            } else {
+                // Going North: smallest `z_in` is innermost.
+                grp.sort_by(|&a, &b| bus_plans[a].z_in.cmp(&bus_plans[b].z_in));
+            }
+            for (k, &i) in grp.iter().enumerate() {
+                bus_plans[i].x_in = xs[k];
+            }
+        }
         let north_x = |bp: &BusPlan| -> i32 {
             let r_from = plan.rows[bp.from_idx];
             let r_to = plan.rows[bp.to_idx];
@@ -3736,7 +7085,33 @@ fn allocate_tracks_and_crossings(
                 bp.x_in
             }
         };
+        // Sort `bypassed` by `north_x`, and partition into a West-perimeter LIS (monotonically
+        // non-decreasing `south_x` -> 0 crossings on BOTH North and South!) plus East-perimeter
+        // bypasses for any remaining inverted buses!
+        let south_x = |bp: &BusPlan| -> i32 {
+            let r_from = plan.rows[bp.from_idx];
+            let r_to = plan.rows[bp.to_idx];
+            if r_from == 1 && r_to == 1 {
+                bp.x_out.max(bp.x_in)
+            } else if r_from == 1 {
+                bp.x_out
+            } else {
+                bp.x_in
+            }
+        };
         bypassed.sort_by_key(|&i| north_x(&bus_plans[i]));
+        let mut west_bp: Vec<usize> = Vec::new();
+        let mut east_bp: Vec<usize> = Vec::new();
+        let mut last_sx = i32::MIN;
+        for &i in &bypassed {
+            let sx = south_x(&bus_plans[i]);
+            if sx >= last_sx {
+                west_bp.push(i);
+                last_sx = sx;
+            } else {
+                east_bp.push(i);
+            }
+        }
         let mut x_pool: Vec<i32> = bypassed
             .iter()
             .map(|&i| bus_plans[i].bypass_x.unwrap().0)
@@ -3745,7 +7120,7 @@ fn allocate_tracks_and_crossings(
         x_pool.sort_unstable_by(|a, b| b.cmp(a));
         let mut z_n_cur = north_outer_base;
         let mut z_s_cur = south_outer_base;
-        for (k, &i) in bypassed.iter().enumerate() {
+        for (k, &i) in west_bp.iter().enumerate() {
             let x_bp = x_pool[k];
             let z_n = z_n_cur;
             z_n_cur -= 3;
@@ -3756,6 +7131,68 @@ fn allocate_tracks_and_crossings(
             let z_from = if r_from == 0 { z_n } else { z_s };
             let z_to = if r_to == 0 { z_n } else { z_s };
             bus_plans[i].bypass_x = Some((x_bp, z_from, z_to));
+        }
+        if !east_bp.is_empty() {
+            let board_max_x = plan.aabbs.iter().map(|a| a.1 .0).max().unwrap_or(0);
+            let mut east_x_cur = board_max_x + 12;
+            east_bp.sort_by_key(|&i| std::cmp::Reverse(north_x(&bus_plans[i])));
+            for &i in &east_bp {
+                while used_stub_xs.iter().any(|&u| (u - east_x_cur).abs() < 3) {
+                    east_x_cur += 1;
+                }
+                let x_bp = east_x_cur;
+                used_stub_xs.push(x_bp);
+                east_x_cur += 4;
+                let z_n = z_n_cur;
+                z_n_cur -= 3;
+                let z_s = z_s_cur;
+                z_s_cur += 3;
+                let r_from = plan.rows[bus_plans[i].from_idx];
+                let r_to = plan.rows[bus_plans[i].to_idx];
+                let z_from = if r_from == 0 { z_n } else { z_s };
+                let z_to = if r_to == 0 { z_n } else { z_s };
+                bus_plans[i].bypass_x = Some((x_bp, z_from, z_to));
+            }
+        }
+        // Guard against any bypassed bus's Row-0 / Row-1 vertical stub colliding with a `North`
+        // or `South` M1 horizontal track: mark the colliding M1 bus unresolved so the caller
+        // elevates it cleanly to Metal-2!
+        if unresolved.is_none() {
+            'bp_chk: for &i in &bypassed {
+                let r_from = plan.rows[bus_plans[i].from_idx];
+                let r_to = plan.rows[bus_plans[i].to_idx];
+                let x_r0 = if r_from == 0 {
+                    Some(bus_plans[i].x_out)
+                } else if r_to == 0 {
+                    Some(bus_plans[i].x_in)
+                } else {
+                    None
+                };
+                let x_r1 = if r_from == 1 {
+                    Some(bus_plans[i].x_out)
+                } else if r_to == 1 {
+                    Some(bus_plans[i].x_in)
+                } else {
+                    None
+                };
+                for (j, other) in bus_plans.iter().enumerate() {
+                    if other.metal_tier > 0 || other.bypass_x.is_some() {
+                        continue;
+                    }
+                    let lo = other.x_out.min(other.x_in) - 2;
+                    let hi = other.x_out.max(other.x_in) + 2;
+                    if other.channel == ChannelSide::North && x_r0.is_some_and(|x| x >= lo && x <= hi)
+                    {
+                        unresolved = Some((j, j));
+                        break 'bp_chk;
+                    }
+                    if other.channel == ChannelSide::South && x_r1.is_some_and(|x| x >= lo && x <= hi)
+                    {
+                        unresolved = Some((j, j));
+                        break 'bp_chk;
+                    }
+                }
+            }
         }
     }
 
@@ -3773,7 +7210,7 @@ fn detect_channel_crossings(
     bus_plans: &[BusPlan],
 ) -> (Vec<PlannedCrossing>, Option<(usize, usize, bool)>) {
     let mut crossings = Vec::new();
-    let mut per_x_bus: BTreeMap<usize, Vec<i32>> = BTreeMap::new();
+    let mut per_x_bus: BTreeMap<usize, Vec<(i32, usize)>> = BTreeMap::new();
 
     for &a in members {
         let ta = bus_plans[a].track;
@@ -3834,12 +7271,25 @@ fn detect_channel_crossings(
                 // - Needs `>= 26` blocks from any other crossing on the same X-bus `a`.
                 let fits_ends = cx >= a_lo + 14 && cx <= a_hi - 14;
                 let aligned_y = a_y0 == b_y0 && bus_plans[a].dy == 0 && bus_plans[b].dy == 0;
-                let fits_peers = per_x_bus
+                let conflict_peer = per_x_bus
                     .get(&a)
-                    .map_or(true, |xs| xs.iter().all(|&ox| (ox - cx).abs() >= 26));
+                    .and_then(|xs| xs.iter().find(|&&(ox, _)| (ox - cx).abs() < 26).map(|&(_, pb)| pb));
 
-                if !(fits_ends && aligned_y && fits_peers) {
+                if !(fits_ends && aligned_y) {
                     return (Vec::new(), Some((a, b, move_a_higher_to_avoid)));
+                }
+                if let Some(pb) = conflict_peer {
+                    // Resolve crossing-spacing `< 26` by moving `a` just past whichever of `{b, pb}`
+                    // sits on the CLOSER track (minimum displacement -> keeps inner-Z tracks tucked
+                    // strictly inside outer tall-column tracks!).
+                    let target_b = if move_a_higher_to_avoid {
+                        if bus_plans[pb].track < bus_plans[b].track { pb } else { b }
+                    } else if bus_plans[pb].track > bus_plans[b].track {
+                        pb
+                    } else {
+                        b
+                    };
+                    return (Vec::new(), Some((a, target_b, move_a_higher_to_avoid)));
                 }
 
                 // Determine Z travel direction of `b`'s stub across `ta`.
@@ -3869,7 +7319,7 @@ fn detect_channel_crossings(
                     }
                 };
 
-                per_x_bus.entry(a).or_default().push(cx);
+                per_x_bus.entry(a).or_default().push((cx, b));
                 crossings.push(PlannedCrossing {
                     x_bus: a,
                     z_bus: b,
@@ -3877,7 +7327,8 @@ fn detect_channel_crossings(
                     cx,
                     cz: 0, // filled once physical track Z coordinates are assigned
                     y_base: a_y0,
-                    width: bus_plans[a].width.max(bus_plans[b].width),
+                    x_width: bus_plans[a].width,
+                    z_width: bus_plans[b].width,
                     x_dir,
                     z_dir,
                 });
@@ -3888,8 +7339,11 @@ fn detect_channel_crossings(
     (crossings, None)
 }
 
-/// Place an [`even_odd_bus_cross`] oriented to arbitrary `(x_dir in {-1, +1}, z_dir in {-1, +1})`
+/// Place a split-height [`even_odd_bus_cross`] oriented to arbitrary `(x_dir, z_dir)`
 /// centered at `(cx, y_base, cz)` and merge it cleanly into `router`.
+///
+/// Only the overlapping `min(x_width, z_width)` bits pay for the 3D even/odd bridge; any
+/// remaining upper bits of the taller bus pass straight through cleanly above the bridge!
 #[allow(clippy::too_many_arguments)]
 fn place_oriented_bus_cross(
     router: &mut BoardRouter,
@@ -3898,24 +7352,12 @@ fn place_oriented_bus_cross(
     cx: i32,
     y_base: i32,
     cz: i32,
-    width: usize,
+    x_width: usize,
+    z_width: usize,
     x_dir: i32,
     z_dir: i32,
 ) -> Result<(Vec<Point>, Vec<Point>, Vec<Point>, Vec<Point>), HdlError> {
-    if x_dir == 1 && z_dir == 1 {
-        let ep = even_odd_bus_cross(
-            router,
-            ortho_prefix,
-            cross_prefix,
-            cx,
-            y_base,
-            cz,
-            width,
-            BusPitch::Packed2,
-        )?;
-        return Ok((ep.cross_in, ep.cross_out, ep.ortho_in, ep.ortho_out));
-    }
-
+    let overlap = x_width.min(z_width);
     let mut tmp = BoardRouter::new();
     let ep = even_odd_bus_cross(
         &mut tmp,
@@ -3924,10 +7366,134 @@ fn place_oriented_bus_cross(
         0,
         y_base,
         0,
-        width,
+        overlap,
         BusPitch::Packed2,
     )?;
-    let mirrored = mirror(tmp.tile, x_dir, z_dir);
+
+    let mut cross_in = ep.cross_in;
+    let mut cross_out = ep.cross_out;
+    let mut ortho_in = ep.ortho_in;
+    let mut ortho_out = ep.ortho_out;
+
+    // Straight-through upper bits for the taller bus (if `x_width != z_width`).
+    // For the very first bit above `overlap` (`bit == overlap`), avoid the `+2` hop apex of
+    // `bit == overlap - 1`:
+    // - If Z-bus is taller: jog bit `overlap` onto the clear opposite parity lane (`xa = -3` if
+    //   `overlap - 1` is odd, `+3` if even); bits `>= overlap + 1` run straight at `x = 0`.
+    // - If X-bus is taller: if `overlap - 1` is even (hop at `z = 0`), run bit `overlap` flat at
+    //   `z = 2`; otherwise run straight flat at `z = 0`. Bits `>= overlap + 1` run straight at `z = 0`.
+    const GLASS: &str = "minecraft:glass";
+    let put_d = |r: &mut BoardRouter, p: Point, lbl: &str| -> Result<(), HdlError> {
+        r.put((p.0, p.1 - 1, p.2), GLASS)?;
+        r.put(p, DUST)?;
+        r.tile.build.labels.insert(p, lbl.to_owned());
+        Ok(())
+    };
+
+    if z_width > overlap {
+        for bit in overlap..z_width {
+            let y = y_base + 2 * bit as i32;
+            let o_net = format!("{ortho_prefix}_{bit}");
+            let o_start = (0, y, -5);
+            let o_end = (0, y, 7);
+            if bit == overlap {
+                let xa: i32 = if (overlap - 1) % 2 == 1 { -3 } else { 3 };
+                put_d(&mut tmp, o_start, &o_net)?;
+                let xs = xa.signum();
+                let mut xc = 0;
+                loop {
+                    put_d(&mut tmp, (xc, y, -4), &o_net)?;
+                    if xc == xa {
+                        break;
+                    }
+                    xc += xs;
+                }
+                put_d(&mut tmp, (xa, y, -3), &o_net)?;
+                tmp.rep((xa, y, -2), Dir::South.repeater_toward())?;
+                for z in -1..=3 {
+                    put_d(&mut tmp, (xa, y, z), &o_net)?;
+                }
+                tmp.rep((xa, y, 4), Dir::South.repeater_toward())?;
+                put_d(&mut tmp, (xa, y, 5), &o_net)?;
+                xc = xa;
+                loop {
+                    put_d(&mut tmp, (xc, y, 6), &o_net)?;
+                    if xc == 0 {
+                        break;
+                    }
+                    xc -= xs;
+                }
+                put_d(&mut tmp, o_end, &o_net)?;
+            } else {
+                // Completely above crossing (`y >= y_top + 4`): straight line at `x = 0`!
+                put_d(&mut tmp, o_start, &o_net)?;
+                put_d(&mut tmp, (0, y, -4), &o_net)?;
+                put_d(&mut tmp, (0, y, -3), &o_net)?;
+                tmp.rep((0, y, -2), Dir::South.repeater_toward())?;
+                for z in -1..=3 {
+                    put_d(&mut tmp, (0, y, z), &o_net)?;
+                }
+                tmp.rep((0, y, 4), Dir::South.repeater_toward())?;
+                put_d(&mut tmp, (0, y, 5), &o_net)?;
+                put_d(&mut tmp, (0, y, 6), &o_net)?;
+                put_d(&mut tmp, o_end, &o_net)?;
+            }
+            tmp.timing.record(NetTiming::new(&o_net, 2, 0, 12, 4));
+            ortho_in.push(o_start);
+            ortho_out.push(o_end);
+        }
+    }
+
+    if x_width > overlap {
+        for bit in overlap..x_width {
+            let y = y_base + 2 * bit as i32;
+            let c_net = format!("{cross_prefix}_{bit}");
+            let c_start = (-10, y, 0);
+            let c_end = (11, y, 0);
+            if bit == overlap && (overlap - 1) % 2 == 0 {
+                // Avoid even hop apex at `z = 0` by running flat along `z = 2`!
+                put_d(&mut tmp, c_start, &c_net)?;
+                for z in 0..=2 {
+                    put_d(&mut tmp, (-9, y, z), &c_net)?;
+                }
+                put_d(&mut tmp, (-8, y, 2), &c_net)?;
+                tmp.rep((-7, y, 2), Dir::East.repeater_toward())?;
+                for x in -6..=6 {
+                    put_d(&mut tmp, (x, y, 2), &c_net)?;
+                }
+                tmp.rep((7, y, 2), Dir::East.repeater_toward())?;
+                put_d(&mut tmp, (8, y, 2), &c_net)?;
+                put_d(&mut tmp, (9, y, 2), &c_net)?;
+                for z in (0..=2).rev() {
+                    put_d(&mut tmp, (10, y, z), &c_net)?;
+                }
+                put_d(&mut tmp, c_end, &c_net)?;
+            } else {
+                // Straight flat run along `z = 0`!
+                put_d(&mut tmp, c_start, &c_net)?;
+                put_d(&mut tmp, (-9, y, 0), &c_net)?;
+                put_d(&mut tmp, (-8, y, 0), &c_net)?;
+                tmp.rep((-7, y, 0), Dir::East.repeater_toward())?;
+                for x in -6..=6 {
+                    put_d(&mut tmp, (x, y, 0), &c_net)?;
+                }
+                tmp.rep((7, y, 0), Dir::East.repeater_toward())?;
+                put_d(&mut tmp, (8, y, 0), &c_net)?;
+                put_d(&mut tmp, (9, y, 0), &c_net)?;
+                put_d(&mut tmp, (10, y, 0), &c_net)?;
+                put_d(&mut tmp, c_end, &c_net)?;
+            }
+            tmp.timing.record(NetTiming::new(&c_net, 2, 0, 21, 4));
+            cross_in.push(c_start);
+            cross_out.push(c_end);
+        }
+    }
+
+    let mirrored = if x_dir == 1 && z_dir == 1 {
+        tmp.tile
+    } else {
+        mirror(tmp.tile, x_dir, z_dir)
+    };
     let xform = |(x, y, z): Point| (cx + x_dir * x, y, cz + z_dir * z);
 
     for (p, state) in mirrored.build.cells {
@@ -3943,10 +7509,10 @@ fn place_oriented_bus_cross(
     }
 
     Ok((
-        ep.cross_in.into_iter().map(xform).collect(),
-        ep.cross_out.into_iter().map(xform).collect(),
-        ep.ortho_in.into_iter().map(xform).collect(),
-        ep.ortho_out.into_iter().map(xform).collect(),
+        cross_in.into_iter().map(xform).collect(),
+        cross_out.into_iter().map(xform).collect(),
+        ortho_in.into_iter().map(xform).collect(),
+        ortho_out.into_iter().map(xform).collect(),
     ))
 }
 
@@ -4074,9 +7640,60 @@ fn route_channel_bus(
     bus: &BusNetSpec,
     bp_idx: usize,
     bp: &BusPlan,
+    all_bus_plans: &[BusPlan],
     crossings: &[PlannedCrossing],
     cross_eps: &[(Vec<Point>, Vec<Point>, Vec<Point>, Vec<Point>)],
 ) -> Result<(), HdlError> {
+    // Handle same-channel `WireOr` horizontal trunk taps (e.g. `wb_cca` tapping directly into
+    // `vcoll2_rf_data`'s North horizontal trunk via `BoardRouter::or_into` — zero repeater side-lock!).
+    if let Some(host_idx) = bp.or_trunk_tap {
+        let host = &all_bus_plans[host_idx];
+        let z_target = host.z_lane;
+        let z_dir = (z_target - bp.z_out).signum();
+        let tap_x = [bp.x_out, bp.x_out + 1, bp.x_out - 1, bp.x_out + 2, bp.x_out - 2]
+            .into_iter()
+            .find(|&tx| {
+                (0..bp.width).all(|bit| {
+                    let y = bp.start_pts[bit].1;
+                    router
+                        .tile
+                        .build
+                        .cells
+                        .get(&(tx, y, z_target))
+                        .is_some_and(|s| s.starts_with("minecraft:redstone_wire"))
+                })
+            })
+            .ok_or_else(|| {
+                err(format!(
+                    "or_trunk_tap {}: no dust cell found on host trunk at x≈{}, z={}",
+                    bus.name, bp.x_out, z_target
+                ))
+            })?;
+        for bit in 0..bp.width {
+            let sp = bp.start_pts[bit];
+            let y = sp.1;
+            let mut pts = vec![sp];
+            if sp.0 != tap_x {
+                push_dedup(&mut pts, (tap_x, y, bp.z_out));
+            }
+            push_dedup(&mut pts, (tap_x, y, z_target - z_dir));
+            router.or_into(
+                &format!("{}_{bit}", bus.name),
+                &pts,
+                (tap_x, y, z_target),
+            )?;
+        }
+        if let Some(nt) = router.timing.get(&format!("{}_0", bus.name)).cloned() {
+            router.timing.record(NetTiming::new(
+                &bus.name,
+                nt.repeaters,
+                0,
+                nt.length,
+                nt.delay_gt,
+            ));
+        }
+        return Ok(());
+    }
     // Handle elevated Metal-2+ (`metal_tier >= 1`) 3D overpass buses:
     // M1 exit stub -> 3D even/odd ramp UP -> M2+ horizontal trunk -> 3D ramp DOWN -> M1 entry!
     if bp.metal_tier > 0 {
@@ -4087,7 +7704,7 @@ fn route_channel_bus(
         let z_in_dir = -z_out_dir;
         let y_s0 = bp.start_pts[0].1;
         let y_d0 = bp.dst_pts[0].1;
-        let y_elev = y_s0.max(y_d0) + 68 * bp.metal_tier as i32;
+        let y_elev = bp.m2_y_elev;
 
         // 1. Place the UP ramp (`x_out`) and DOWN ramp (`x_in`) inside the open Via Zone.
         let z_via_end_out = emit_m2_ramp(
@@ -4647,7 +8264,7 @@ fn route_single_bit_vertical(
     while (dst.1 >= 0 && used_stub_xs.iter().any(|&u| (u - x_in).abs() < 3))
         || crossings.iter().any(|c| {
             dst.1 >= c.y_base - 1
-                && dst.1 <= c.y_base + 2 * (c.width as i32) + 2
+                && dst.1 <= c.y_base + 2 * (c.x_width.max(c.z_width) as i32) + 2
                 && (c.cx - x_in).abs() <= 14
         })
         || (src.1 != dst.1 && (x_in >= tx - 3 && x_in <= tx + 5))
@@ -5359,6 +8976,14 @@ fn find_reachable_tower_site(
     };
     let y = anchor.1;
     let site_ok = |tx: i32, tz: i32| -> bool {
+        // Never place a tower right on top of or adjacent to `anchor` itself!
+        if tx + x_hi >= anchor.0 - 1
+            && tx + x_lo <= anchor.0 + 1
+            && tz + z_hi >= anchor.2 - 1
+            && tz + z_lo <= anchor.2 + 1
+        {
+            return false;
+        }
         for dx in x_lo..=x_hi {
             for dz in z_lo..=z_hi {
                 for yy in (y_lo - 2)..=(y_hi + 2) {
@@ -5369,15 +8994,17 @@ fn find_reachable_tower_site(
             }
         }
         // Reject if ANY part of the tower shaft `[tx+x_lo..=tx+x_hi] x [y_lo-1..=y_hi+1] x [tz+z_lo..=tz+z_hi]`
-        // intersects any reserved PinRay (including basement launch rays of shallower towers!).
+        // intersects any reserved PinRay (extended to `max(r.len, 14)` for the tower body so a 9x9
+        // tower NEVER plugs the exit runway of a neighboring unrouted pin, while wires still turn freely!).
         for r in reserved_rays {
             if r.pin.1 < y_lo - 1 || r.pin.1 > y_hi + 1 {
                 continue;
             }
-            let rx0 = r.pin.0.min(r.pin.0 + r.dx * r.len) - 1;
-            let rx1 = r.pin.0.max(r.pin.0 + r.dx * r.len) + 1;
-            let rz0 = r.pin.2.min(r.pin.2 + r.dz * r.len) - 1;
-            let rz1 = r.pin.2.max(r.pin.2 + r.dz * r.len) + 1;
+            let eff_len = r.len.max(10);
+            let rx0 = r.pin.0.min(r.pin.0 + r.dx * eff_len) - 1;
+            let rx1 = r.pin.0.max(r.pin.0 + r.dx * eff_len) + 1;
+            let rz0 = r.pin.2.min(r.pin.2 + r.dz * eff_len) - 1;
+            let rz1 = r.pin.2.max(r.pin.2 + r.dz * eff_len) + 1;
             if tx + x_hi >= rx0 && tx + x_lo <= rx1 && tz + z_hi >= rz0 && tz + z_lo <= rz1 {
                 return false;
             }
@@ -5400,24 +9027,14 @@ fn find_reachable_tower_site(
         true
     };
 
-    // For `y < 0` (strictly below all `y >= 0` M1/M2 channel buses!), prefer the wide-open
-    // North/South yard at `fallback_z` directly rather than placing 9x9 towers inside tight
-    // inter-macro pin corridors!
-    if y < 0 {
-        for r in (0..=240).step_by(4) {
-            for dx in [0, r, -r] {
-                if site_ok(anchor.0 + dx, fallback_z) {
-                    return (anchor.0 + dx, fallback_z);
-                }
-            }
-        }
-    }
-
+    // Always run exact 2D BFS from `anchor` FIRST (even for `y < 0`!) so every tower is
+    // guaranteed reachable AND packed locally inside the existing board Z envelope instead of
+    // marching out to ±500!
     let ((bx0, _, bz0), (bx1, _, bz1)) = tile.build.bounds();
-    let min_x = bx0.min(anchor.0) - 64;
-    let max_x = bx1.max(anchor.0) + 64;
-    let min_z = bz0.min(anchor.2) - 64;
-    let max_z = bz1.max(anchor.2) + 64;
+    let min_x = bx0.min(anchor.0) - 24;
+    let max_x = bx1.max(anchor.0) + 24;
+    let min_z = bz0.min(anchor.2) - 24;
+    let max_z = bz1.max(anchor.2) + 24;
 
     let mut visited: HashSet<(i32, i32)> = HashSet::new();
     let mut queue: VecDeque<(i32, i32)> = VecDeque::new();
@@ -5425,7 +9042,7 @@ fn find_reachable_tower_site(
     queue.push_back((anchor.0, anchor.2));
 
     while let Some((cx, cz)) = queue.pop_front() {
-        if visited.len() > 24_000 {
+        if visited.len() > 40_000 {
             break;
         }
         // Test exact tower origins `(tx, tz)` whose actual approach cell (`e1_in2 = (tx - 4, tz + 1)`
@@ -5659,9 +9276,9 @@ fn route_vctl_2d_or_basement(
         src.1,
         dir_between(src, p1),
         Some(e1_in1),
-        src,
-        ep1.entry,
-        e1_in1,
+        p2,
+        e1_in2,
+        e1_in2,
         reserved_pins,
     )
     .ok_or_else(|| err(format!("vctl {name}: 2D A* leg1 {src:?} -> {e1_in2:?} failed")))?;
@@ -5710,7 +9327,7 @@ fn route_vctl_2d_or_basement(
         final_pt.1,
         Some(Dir::South),
         Some(approach1),
-        ep2.exit,
+        ep2_s2,
         final_pt,
         exempt_c,
         reserved_pins,
@@ -5819,7 +9436,7 @@ fn route_vctl_single_smart(
         while used_stub_xs.iter().any(|&u| (u - x_in).abs() < 3)
             || crossings.iter().any(|c| {
                 final_pt.1 >= c.y_base - 1
-                    && final_pt.1 <= c.y_base + 2 * (c.width as i32) + 2
+                    && final_pt.1 <= c.y_base + 2 * (c.x_width.max(c.z_width) as i32) + 2
                     && (c.cx - x_in).abs() <= 14
             })
             || (x_in >= tx - 3 && x_in <= tx + 5)
@@ -5898,22 +9515,23 @@ fn push_dedup(pts: &mut Vec<Point>, p: Point) {
 // 5. Objective-Driven Candidate Selection
 // ============================================================================
 
-fn select_best_candidate(candidates: &[EvaluatedCandidate], objective: PlanObjective) -> usize {
-    // Strictly prefer 0-DRC candidates; fall back to fewest DRC violations if none achieved 0.
-    let min_drc = candidates
-        .iter()
-        .map(|c| c.summary.drc_violations)
-        .min()
-        .unwrap_or(0);
+fn select_best_candidate(
+    candidates: &[EvaluatedCandidate],
+    objective: PlanObjective,
+) -> Result<usize, HdlError> {
+    // Strictly require 0-DRC candidates — never silently return a dirty board!
     let eligible: Vec<usize> = (0..candidates.len())
-        .filter(|&i| candidates[i].summary.drc_violations == min_drc)
+        .filter(|&i| candidates[i].summary.valid_drc)
         .collect();
-
-    if eligible.len() == 1 {
-        return eligible[0];
+    if eligible.is_empty() {
+        return Err(err("select_best_candidate: no legal (0-DRC) candidates available"));
     }
 
-    match objective {
+    if eligible.len() == 1 {
+        return Ok(eligible[0]);
+    }
+
+    let best = match objective {
         PlanObjective::Speed => *eligible
             .iter()
             .min_by_key(|&&i| {
@@ -5961,7 +9579,8 @@ fn select_best_candidate(candidates: &[EvaluatedCandidate], objective: PlanObjec
                 })
                 .unwrap()
         }
-    }
+    };
+    Ok(best)
 }
 
 // Keep FLOOR referenced cleanly for future floor-aware helpers.

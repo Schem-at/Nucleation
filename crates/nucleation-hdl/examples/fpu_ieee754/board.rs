@@ -23,10 +23,12 @@ use nucleation_hdl::{
 
 /// Default verified physical clock period in game ticks (1 redstone tick = 2 gt).
 ///
-/// Covers worst-case combinational path across the 2.68M-block `AutoBoardPlanner` layout:
+/// Covers worst-case combinational path across the 1.06M-block `AutoBoardPlanner` v2 layout
+/// (physical failure boundary lies in `(750, 850] gt`, giving ~150-250 gt guard margin; all 36/36
+/// IEEE-754 vectors verified cycle-by-cycle at 0 ULP across 4,966 cycles):
 /// `clk_pc -> pc_reg -> urom -> dec -> rf -> cca -> cca_post.br_taken -> pc_ctrl -> next_pc_fb -> pc_reg.d`
-/// and `pc_reg -> urom -> dec -> rf -> mul/shifter/crom -> 8-way Wire-OR -> rf.data`.
-pub const DEFAULT_PERIOD_GT: usize = 2000;
+/// and `pc_reg -> urom -> dec -> rf -> mul/shifter/crom -> Wire-OR -> rf.data`.
+pub const DEFAULT_PERIOD_GT: usize = 1000;
 
 /// Build the complete physical IEEE-754 `binary32` FPU board through [`AutoBoardPlanner`].
 pub fn build_fpu_board(objective: PlanObjective) -> Result<(PlannedBoard, FpuRom), HdlError> {
@@ -287,11 +289,19 @@ pub fn build_fpu_board_with_rom(
 }
 
 /// World coordinate of storage bit `(reg, bit)` inside the placed `rf` register file
-/// (port-0 latch repeater at local `(7 * reg, 2 * bit, 2)`).
+/// (port-0 latch repeater at local `(7 * reg, 2 * bit, +2)`).
 #[allow(dead_code)]
 pub fn rf_storage_bit(board: &PlannedBoard, reg: usize, bit: usize) -> Point {
     let o = board.placements["rf"];
     (o.0 + 7 * reg as i32, o.1 + 2 * bit as i32, o.2 + 2)
+}
+
+/// World coordinate of storage bit `(reg, bit)` in the second read copy of `rf`
+/// (port-1 latch repeater at local `(7 * reg, 2 * bit, -2)`).
+#[allow(dead_code)]
+pub fn rf_storage_bit_copy1(board: &PlannedBoard, reg: usize, bit: usize) -> Point {
+    let o = board.placements["rf"];
+    (o.0 + 7 * reg as i32, o.1 + 2 * bit as i32, o.2 - 2)
 }
 
 /// Export a synthesized [`PlannedBoard`] to a valid Sponge Schematic v2 (`.schem`) file

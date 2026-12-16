@@ -3,7 +3,7 @@
 #![cfg(feature = "mc-tick")]
 
 use crate::{
-    board::rf_storage_bit,
+    board::{rf_storage_bit, rf_storage_bit_copy1},
     isa::Op,
     microcode::FpuRom,
     sim_model::{check_vector, FpuStepper},
@@ -119,6 +119,12 @@ fn read_rf_reg(s: &Sim, board: &PlannedBoard, reg: usize) -> u32 {
     (0..32)
         .rev()
         .fold(0u32, |v, bit| (v << 1) | u32::from(read_bit(s, rf_storage_bit(board, reg, bit))))
+}
+
+fn read_rf_reg_copy1(s: &Sim, board: &PlannedBoard, reg: usize) -> u32 {
+    (0..32)
+        .rev()
+        .fold(0u32, |v, bit| (v << 1) | u32::from(read_bit(s, rf_storage_bit_copy1(board, reg, bit))))
 }
 
 fn format_diag(s: &Sim, board: &PlannedBoard, edge: usize) -> String {
@@ -320,15 +326,16 @@ impl PhysicalFpu {
             ));
         }
         for reg in 0..16 {
-            let got = read_rf_reg(&self.sim, &self.board, reg);
+            let got0 = read_rf_reg(&self.sim, &self.board, reg);
+            let got1 = read_rf_reg_copy1(&self.sim, &self.board, reg);
             let want = self.stepper.regs[reg];
-            if got != want {
+            if got0 != want || got1 != want {
                 if !prev_diag.is_empty() {
                     eprintln!("--- PREVIOUS EDGE ---\n{prev_diag}");
                 }
                 eprintln!("--- CURRENT EDGE ---\n{}", format_diag(&self.sim, &self.board, edge));
                 return Err(format!(
-                    "{} ({}) edge {edge}: r{reg} mismatch: physical={got:#010x} != sim={want:#010x} (pc={got_pc})",
+                    "{} ({}) edge {edge}: r{reg} mismatch: copy0={got0:#010x} copy1={got1:#010x} != sim={want:#010x} (pc={got_pc})",
                     case.op.name(),
                     case.label
                 ));
