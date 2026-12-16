@@ -1,0 +1,30 @@
+{
+  "name": "nucleation-mcp-ui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --port 5179",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@openschematic/renderer": "github:Schem-at/openschematic-renderer#v0.1.0",
+    "jszip": "^3.10.2",
+    "nucleation": "^0.17.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "vgpu": "^0.6.0",
+    "web-naga": "^1.0.1"
+  },
+  "devDependencies": {
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@types/webgl2": "^0.0.12",
+    "@vgpu/wgsl": "^0.6.0",
+    "@vitejs/plugin-react": "^4.5.0",
+    "@webgpu/types": "^0.1.74",
+    "typescript": "^5.9.3",
+    "vite": "^6.3.5"
+  }
+}

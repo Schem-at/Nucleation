@@ -1,0 +1,492 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  createSnapshot,
+  getHistory,
+  getLineage,
+  getNotes,
+  getStats,
+  listWorkspaces,
+  redoWorkspace,
+  restoreSnapshot,
+  simLoad,
+  simPoke,
+  simSettle,
+  simStep,
+  subscribeEvents,
+  syncDependency,
+  undoWorkspace,
+} from "./api";
+import { InspectorDock, type DockTab } from "./components/InspectorDock";
+import { NucleationMark } from "./components/NucleationMark";
+import { ProgressiveViewport } from "./components/ProgressiveViewport";
+import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
+import type {
+  LineageResponse,
+  ProjectNote,
+  ServerStats,
+  ToolCallRecord,
+  WorkspaceEvent,
+  WorkspaceSummary,
+} from "./types";
+
+type MobileSheet = "none" | "projects" | "playground" | "history" | "stats" | "notes";
+
+function getInitialTheme(): "light" | "dark" {
+  try {
+    const saved = localStorage.getItem("nucleation-mcp-theme");
+    if (saved === "light" || saved === "dark") return saved;
+  } catch {
+    // ignore storage errors
+  }
+  return window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+}
+
+export function App() {
+  const [theme, setTheme] = useState<"light" | "dark">(getInitialTheme);
+  const [dockCollapsed, setDockCollapsed] = useState(false);
+  const [dockTab, setDockTab] = useState<DockTab>("history");
+  const [mobileSheet, setMobileSheet] = useState<MobileSheet>("none");
+  const [connected, setConnected] = useState(false);
+  const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([]);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [liveMode, setLiveMode] = useState(false);
+  const [lineage, setLineage] = useState<LineageResponse | null>(null);
+  const [history, setHistory] = useState<ToolCallRecord[]>([]);
+  const [stats, setStats] = useState<ServerStats | null>(null);
+  const [notes, setNotes] = useState<ProjectNote[]>([]);
+  const [latestEvent, setLatestEvent] = useState<WorkspaceEvent | null>(null);
+  const [watchesByWs, setWatchesByWs] = useState<
+    Record<string, Record<string, { value: number; hex: string; width: number }>>
+  >({});
+  const [toast, setToast] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const showToast = useCallback((kind: "ok" | "err", text: string) => {
+    setToast({ kind, text });
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    try {
+      localStorage.setItem("nucleation-mcp-theme", theme);
+    } catch {
+      // ignore
+    }
+  }, [theme]);
+
+  const refreshMetadata = useCallback(async () => {
+    try {
+      const [wsList, srvStats, hist, noteList] = await Promise.all([
+        listWorkspaces(),
+        getStats(),
+        getHistory(150),
+        getNotes(100),
+      ]);
+      setWorkspaces(wsList);
+      setStats(srvStats);
+      setHistory(hist);
+      setNotes(noteList);
+      setSelectedId((prev) => {
+        if (prev && wsList.some((w) => w.id === prev)) return prev;
+        return wsList[0]?.id ?? null;
+      });
+    } catch {
+      // server may still be booting
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshMetadata();
+    const poll = setInterval(() => void refreshMetadata(), 5000);
+    return () => clearInterval(poll);
+  }, [refreshMetadata]);
+
+  useEffect(() => {
+    if (!selectedId) {
+      setLineage(null);
+      return;
+    }
+    void getLineage(selectedId)
+      .then(setLineage)
+      .catch(() => setLineage(null));
+  }, [selectedId, workspaces]);
+
+  useEffect(() => {
+    return subscribeEvents(
+      (ev) => {
+        setLatestEvent(ev);
+        if (ev.event === "tool_call_completed") {
+          setHistory((prev) => [ev.record, ...prev].slice(0, 200));
+        } else if (ev.event === "note_posted") {
+          setNotes((prev) => [ev.note, ...prev].slice(0, 150));
+        } else if (ev.event === "sim_stepped") {
+          setWatchesByWs((prev) => ({ ...prev, [ev.id]: ev.watches }));
+          setWorkspaces((prev) =>
+            prev.map((w) =>
+              w.id === ev.id ? { ...w, sim: { ...w.sim, loaded: true, tick: ev.tick } } : w,
+            ),
+          );
+        } else if (ev.event === "mutated") {
+          setWorkspaces((prev) =>
+            prev.map((w) =>
+              w.id === ev.id
+                ? { ...w, revision: ev.rev, blocks: ev.blocks, sim: { ...w.sim, dirty: true } }
+                : w,
+            ),
+          );
+        } else if (
+          ev.event === "workspace_created" ||
+          ev.event === "workspace_closed" ||
+          ev.event === "snapshot_restored"
+        ) {
+          void refreshMetadata();
+        }
+      },
+      setConnected,
+    );
+  }, [refreshMetadata]);
+
+  const selectedWs = workspaces.find((w) => w.id === selectedId) ?? null;
+
+  useEffect(() => {
+    if (liveMode && !selectedWs?.sim.loaded) {
+      setLiveMode(false);
+    }
+  }, [liveMode, selectedWs?.sim.loaded]);
+
+  const handleSelectWorkspace = (id: string) => {
+    setSelectedId(id);
+    setMobileSheet("none");
+  };
+
+  const handleRestoreSnapshot = async (wsId: string, label: string) => {
+    try {
+      await restoreSnapshot(wsId, label);
+      await refreshMetadata();
+      showToast("ok", `Restored ${wsId}@${label}`);
+    } catch (err) {
+      showToast("err", err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleCreateSnapshot = async (wsId: string, label: string) => {
+    try {
+      await createSnapshot(wsId, label);
+      await refreshMetadata();
+      showToast("ok", `Saved checkpoint @${label}`);
+    } catch (err) {
+      showToast("err", err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleSyncDependency = async (wsId: string, instanceName: string) => {
+    try {
+      await syncDependency(wsId, instanceName);
+      await refreshMetadata();
+      showToast("ok", `Synced ${instanceName} in ${wsId}`);
+    } catch (err) {
+      showToast("err", err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleUndo = async () => {
+    if (!selectedId) return;
+    try {
+      await undoWorkspace(selectedId);
+      await refreshMetadata();
+      showToast("ok", `Undo on ${selectedId}`);
+    } catch (err) {
+      showToast("err", err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleRedo = async () => {
+    if (!selectedId) return;
+    try {
+      await redoWorkspace(selectedId);
+      await refreshMetadata();
+      showToast("ok", `Redo on ${selectedId}`);
+    } catch (err) {
+      showToast("err", err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleSimLoad = async () => {
+    if (!selectedId) return;
+    try {
+      await simLoad(selectedId, 40);
+      await refreshMetadata();
+      showToast("ok", `Loaded ${selectedId} into mc-tick`);
+    } catch (err) {
+      showToast("err", err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleSimStep = async (ticks: number) => {
+    if (!selectedId) return;
+    try {
+      await simStep(selectedId, ticks);
+      await refreshMetadata();
+    } catch (err) {
+      showToast("err", err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleSimSettle = async () => {
+    if (!selectedId) return;
+    try {
+      const res = await simSettle(selectedId, 500);
+      await refreshMetadata();
+      const runTicks = typeof res.ticks_run === "number" ? res.ticks_run : 0;
+      showToast("ok", `Settled in ${runTicks}t`);
+    } catch (err) {
+      showToast("err", err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleSimPoke = async (pos: [number, number, number]) => {
+    if (!selectedId) return;
+    try {
+      await simPoke(selectedId, pos);
+      await simStep(selectedId, 2);
+      await refreshMetadata();
+      showToast("ok", `Poked [${pos.join(", ")}]`);
+    } catch (err) {
+      showToast("err", err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleWorkspaceMutated = async (id: string) => {
+    setSelectedId(id);
+    await refreshMetadata();
+  };
+
+  const sheetTitle: Record<Exclude<MobileSheet, "none">, string> = {
+    projects: `WORKSPACES (${workspaces.length})`,
+    playground: "PLAYGROUND",
+    history: `HISTORY (${history.length})`,
+    stats: "TELEMETRY & AGENTS",
+    notes: `COMMS BOARD (${notes.length})`,
+  };
+
+  return (
+    <div className={`nuc-shell ${dockCollapsed ? "dock-collapsed" : ""}`}>
+      <header className="nuc-topbar">
+        <div className="nuc-brand">
+          <NucleationMark size={28} />
+          <div className="nuc-wordmark">
+            <span className="nuc-wordmark-title">Nucleation</span>
+            <span className="nuc-wordmark-sub">MCP Studio</span>
+          </div>
+          <span className="nuc-tag nuc-desktop-only">@openschematic/renderer</span>
+          {selectedWs && (
+            <button
+              className="nuc-mobile-ws-pill"
+              onClick={() => setMobileSheet((s) => (s === "projects" ? "none" : "projects"))}
+              title="Switch workspace"
+            >
+              {selectedWs.id} ▾
+            </button>
+          )}
+        </div>
+
+        <div className="nuc-topbar-right">
+          {toast && (
+            <span className={`nuc-tag ${toast.kind === "ok" ? "positive" : "negative"}`}>
+              {toast.text}
+            </span>
+          )}
+
+          {stats && (
+            <div className="nuc-stat-strip">
+              <span>
+                <strong>{stats.workspacesCount}</strong> ws
+              </span>
+              <span>
+                <strong>{stats.totalBlocksInMemory.toLocaleString()}</strong> blks
+              </span>
+              <span>
+                <strong>{stats.agents.length}</strong> agents
+              </span>
+              <span>
+                <strong>{stats.toolCalls.total}</strong> calls
+              </span>
+            </div>
+          )}
+
+          <span className={`nuc-tag ${connected ? "positive" : "negative"}`}>
+            <span className={`nuc-dot ${connected ? "live" : "offline"}`} />
+            <span className="nuc-desktop-only">{connected ? "SSE LIVE" : "OFFLINE"}</span>
+          </span>
+
+          <button
+            className="nuc-btn"
+            onClick={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
+            title={`Switch to ${theme === "light" ? "dark" : "light"} theme`}
+          >
+            {theme === "light" ? "Dark" : "Light"}
+          </button>
+        </div>
+      </header>
+
+      <WorkspaceSidebar
+        workspaces={workspaces}
+        selectedId={selectedId}
+        lineage={lineage}
+        onSelect={handleSelectWorkspace}
+        onRestoreSnapshot={handleRestoreSnapshot}
+        onCreateSnapshot={handleCreateSnapshot}
+        onSyncDependency={handleSyncDependency}
+      />
+
+      <ProgressiveViewport
+        workspace={selectedWs}
+        liveMode={liveMode}
+        theme={theme}
+        onToggleLiveMode={setLiveMode}
+        onUndo={handleUndo}
+        onRedo={handleRedo}
+        onSimLoad={handleSimLoad}
+        onSimStep={handleSimStep}
+        onSimSettle={handleSimSettle}
+        onSimPoke={handleSimPoke}
+        latestEvent={latestEvent}
+        watches={selectedId ? (watchesByWs[selectedId] ?? {}) : {}}
+      />
+
+      <InspectorDock
+        activeTab={dockTab}
+        onTabChange={setDockTab}
+        collapsed={dockCollapsed}
+        onToggleCollapsed={() => setDockCollapsed((c) => !c)}
+        history={history}
+        stats={stats}
+        notes={notes}
+        workspaces={workspaces}
+        selectedWorkspaceId={selectedId}
+        onSelectWorkspace={handleSelectWorkspace}
+        onWorkspaceMutated={handleWorkspaceMutated}
+      />
+
+      {/* Mobile Slide-Up Sheet */}
+      {mobileSheet !== "none" && (
+        <div
+          className="nuc-mobile-sheet-backdrop"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setMobileSheet("none");
+          }}
+        >
+          <div className="nuc-mobile-sheet">
+            <div className="nuc-mobile-sheet-head">
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <span className="nuc-label">{sheetTitle[mobileSheet]}</span>
+                {(mobileSheet === "history" || mobileSheet === "stats") && (
+                  <div className="nuc-seg">
+                    <button
+                      type="button"
+                      className={`nuc-seg-btn ${mobileSheet === "history" ? "active" : ""}`}
+                      style={{ height: 22, padding: "0 7px", fontSize: 10 }}
+                      onClick={() => setMobileSheet("history")}
+                    >
+                      History
+                    </button>
+                    <button
+                      type="button"
+                      className={`nuc-seg-btn ${mobileSheet === "stats" ? "active" : ""}`}
+                      style={{ height: 22, padding: "0 7px", fontSize: 10 }}
+                      onClick={() => setMobileSheet("stats")}
+                    >
+                      Stats
+                    </button>
+                  </div>
+                )}
+              </div>
+              <button
+                className="nuc-btn"
+                style={{ height: 28, padding: "0 10px" }}
+                onClick={() => setMobileSheet("none")}
+              >
+                Done
+              </button>
+            </div>
+            <div className="nuc-mobile-sheet-body">
+              {mobileSheet === "projects" ? (
+                <WorkspaceSidebar
+                  workspaces={workspaces}
+                  selectedId={selectedId}
+                  lineage={lineage}
+                  onSelect={handleSelectWorkspace}
+                  onRestoreSnapshot={handleRestoreSnapshot}
+                  onCreateSnapshot={handleCreateSnapshot}
+                  onSyncDependency={handleSyncDependency}
+                />
+              ) : (
+                <InspectorDock
+                  activeTab={mobileSheet}
+                  collapsed={false}
+                  onToggleCollapsed={() => setMobileSheet("none")}
+                  history={history}
+                  stats={stats}
+                  notes={notes}
+                  workspaces={workspaces}
+                  selectedWorkspaceId={selectedId}
+                  onSelectWorkspace={handleSelectWorkspace}
+                  onWorkspaceMutated={handleWorkspaceMutated}
+                />
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Mobile Bottom Navigation */}
+      <nav className="nuc-mobile-nav" aria-label="Mobile navigation">
+        <button
+          className={`nuc-mobile-nav-btn ${mobileSheet === "none" ? "active" : ""}`}
+          onClick={() => setMobileSheet("none")}
+        >
+          <span>Stage</span>
+          <span className="nuc-mobile-nav-count">3D</span>
+        </button>
+        <button
+          className={`nuc-mobile-nav-btn ${mobileSheet === "projects" ? "active" : ""}`}
+          onClick={() => setMobileSheet((s) => (s === "projects" ? "none" : "projects"))}
+        >
+          <span>Projects</span>
+          <span className="nuc-mobile-nav-count">{workspaces.length}</span>
+        </button>
+        <button
+          className={`nuc-mobile-nav-btn ${mobileSheet === "playground" ? "active" : ""}`}
+          onClick={() => setMobileSheet((s) => (s === "playground" ? "none" : "playground"))}
+        >
+          <span>Play</span>
+          <span className="nuc-mobile-nav-count">SDF/JS</span>
+        </button>
+        <button
+          className={`nuc-mobile-nav-btn ${mobileSheet === "history" || mobileSheet === "stats" ? "active" : ""}`}
+          onClick={() =>
+            setMobileSheet((s) => (s === "history" || s === "stats" ? "none" : "history"))
+          }
+        >
+          <span>Logs</span>
+          <span className="nuc-mobile-nav-count">{history.length}</span>
+        </button>
+        <button
+          className={`nuc-mobile-nav-btn ${mobileSheet === "notes" ? "active" : ""}`}
+          onClick={() => setMobileSheet((s) => (s === "notes" ? "none" : "notes"))}
+        >
+          <span>Comms</span>
+          <span className="nuc-mobile-nav-count">{notes.length}</span>
+        </button>
+      </nav>
+    </div>
+  );
+}
