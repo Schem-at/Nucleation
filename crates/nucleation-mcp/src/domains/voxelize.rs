@@ -13,6 +13,58 @@ use crate::domains::parse_p3;
 use crate::registry::{OpRegistry, OpSpec};
 use crate::session::WorkspaceKind;
 
+/// Voxelize a `.glb`, `.gltf`, or `.obj` mesh file on disk into a `UniversalSchematic`.
+pub(crate) fn voxelize_mesh_file(
+    path: &Path,
+    ws_name: &str,
+    size: f32,
+    palette_name: &str,
+    solid_override: Option<&str>,
+    shell: Option<f32>,
+    offset: (i32, i32, i32),
+) -> Result<(nucleation::UniversalSchematic, usize), String> {
+    if !size.is_finite() || size <= 0.0 || size > 512.0 {
+        return Err("`size`/`resolution` must be in (0, 512]".into());
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut model = if ext == "obj" {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("read {}: {e}", path.display()))?;
+        MeshModel::from_obj_str(&text)?
+    } else {
+        let bytes =
+            std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        MeshModel::from_glb_bytes(&bytes)?
+    };
+    model.fit(size);
+    let mut shape = MeshShape::new(model);
+    let triangles = shape.triangle_count();
+    if let Some(t) = shell {
+        if t > 0.0 {
+            shape = shape.with_shell(t);
+        }
+    }
+
+    let mut generated = if let Some(blk) = solid_override {
+        let bs = BlockState::from_block_string(blk)?;
+        let mut s = nucleation::UniversalSchematic::new(ws_name.to_string());
+        BuildingTool::new(&mut s).fill(&shape, &SolidBrush::new(bs));
+        s
+    } else {
+        let palette = palette_by_name(palette_name)?;
+        voxelize_textured(&shape, &palette, ws_name)
+    };
+    generated.metadata.mc_version = Some(nucleation::dataconverter::CANONICAL_DATA_VERSION);
+    if offset != (0, 0, 0) {
+        generated.translate(offset.0, offset.1, offset.2)?;
+    }
+    Ok((generated, triangles))
+}
+
 pub fn register(reg: &mut OpRegistry) {
     reg.register_domain(
         "voxelize",
@@ -59,42 +111,15 @@ pub fn register(reg: &mut OpRegistry) {
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
 
-            let ext = Path::new(path_str)
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let mut model = if ext == "obj" {
-                let text = std::fs::read_to_string(path_str)
-                    .map_err(|e| format!("read {path_str}: {e}"))?;
-                MeshModel::from_obj_str(&text)?
-            } else {
-                let bytes =
-                    std::fs::read(path_str).map_err(|e| format!("read {path_str}: {e}"))?;
-                MeshModel::from_glb_bytes(&bytes)?
-            };
-            model.fit(size);
-            let mut shape = MeshShape::new(model);
-            let triangles = shape.triangle_count();
-            if let Some(t) = shell {
-                if t > 0.0 {
-                    shape = shape.with_shell(t);
-                }
-            }
-
-            let mut generated = if let Some(blk) = solid_override {
-                let bs = BlockState::from_block_string(blk)?;
-                let mut s = nucleation::UniversalSchematic::new(ws_id.to_string());
-                BuildingTool::new(&mut s).fill(&shape, &SolidBrush::new(bs));
-                s
-            } else {
-                let palette = palette_by_name(palette_name)?;
-                voxelize_textured(&shape, &palette, ws_id)
-            };
-            generated.metadata.mc_version = Some(nucleation::dataconverter::CANONICAL_DATA_VERSION);
-            if offset != (0, 0, 0) {
-                generated.translate(offset.0, offset.1, offset.2)?;
-            }
+            let (generated, triangles) = voxelize_mesh_file(
+                Path::new(path_str),
+                ws_id,
+                size,
+                palette_name,
+                solid_override,
+                shell,
+                offset,
+            )?;
 
             sessions.with_ws_mut(ws_id, |ws| {
                 ws.kind = WorkspaceKind::Schematic;

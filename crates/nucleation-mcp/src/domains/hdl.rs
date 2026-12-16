@@ -8,8 +8,8 @@ use nucleation_hdl::{
     hardware::Point,
     pla::DUST,
     routing::{check_crosstalk, mirror, BoardRouter, DEFAULT_SPAN},
-    Alu, BarrelShifter, Bitwise, CachePhys, FwdMux, InlineImmGen32, Memory, MmioBarrelDisplay64,
-    Mul32, Oscillator, PipelineReg, RegEq5, RegisterStrip, Tile, WordMux,
+    Alu, BarrelShifter, Bitwise, CachePhys, CarryCancelAdder, FwdMux, InlineImmGen32, Memory,
+    MmioBarrelDisplay64, Mul32, Oscillator, PipelineReg, RegEq5, RegisterStrip, Tile, WordMux,
 };
 use serde_json::{json, Value};
 
@@ -18,6 +18,72 @@ use crate::registry::{OpRegistry, OpSpec};
 use crate::session::{
     now_unix_ms, HdlBoardState, InstanceMeta, WorkspaceDependency, WorkspaceKind,
 };
+
+/// Run HDL crosstalk DRC formatted for the HTTP workbench endpoint `GET /api/workspaces/{id}/drc`.
+/// For non-HDL workspaces, returns a clean report with empty issues and empty pins.
+#[cfg(feature = "http")]
+pub(crate) fn drc_report_for_http(
+    ws: &crate::session::Workspace,
+    limit: usize,
+    include_internal: bool,
+) -> Value {
+    let pins_full = ws.pins_json();
+    let pins = json!({
+        "inputs": pins_full.get("inputs").cloned().unwrap_or_else(|| json!({})),
+        "outputs": pins_full.get("outputs").cloned().unwrap_or_else(|| json!({}))
+    });
+    let Some(hdl) = &ws.hdl else {
+        return json!({
+            "workspace": ws.id,
+            "clean": true,
+            "issueCount": 0,
+            "issues": [],
+            "pins": pins
+        });
+    };
+
+    let raw_issues = check_crosstalk(&hdl.router.tile);
+    let mut pairs: BTreeSet<(String, String, String)> = BTreeSet::new();
+    let mut formatted = Vec::new();
+    for iss in &raw_issues {
+        let kind = format!("{:?}", iss.kind);
+        if !include_internal
+            && (kind == "UnlabeledDust" || (iss.net.is_none() && iss.other_net.is_none()))
+        {
+            continue;
+        }
+        let na = iss.net.as_deref().unwrap_or("<tile>").to_string();
+        let nb = iss.other_net.as_deref().unwrap_or("<tile>").to_string();
+        let (a, b) = if na <= nb {
+            (na.clone(), nb.clone())
+        } else {
+            (nb.clone(), na.clone())
+        };
+        if pairs.insert((kind.clone(), a, b)) && formatted.len() < limit {
+            let detail = if iss.message.is_empty() {
+                format!("{kind} between {na} and {nb}")
+            } else {
+                iss.message.clone()
+            };
+            formatted.push(json!({
+                "pos": [iss.pos.0, iss.pos.1, iss.pos.2],
+                "kind": kind,
+                "detail": detail,
+                "netA": na,
+                "netB": nb,
+                "otherPos": iss.other.map(|p| [p.0, p.1, p.2])
+            }));
+        }
+    }
+
+    json!({
+        "workspace": ws.id,
+        "clean": pairs.is_empty(),
+        "issueCount": pairs.len(),
+        "issues": formatted,
+        "pins": pins
+    })
+}
 
 fn ensure_hdl<'a>(
     ws: &'a mut crate::session::Workspace,
@@ -202,6 +268,34 @@ pub fn register(reg: &mut OpRegistry) {
                 .and_then(|h| h.tile())
                 .map_err(|e| e.to_string())?;
             Ok((format!("Alu({w})"), tile))
+        },
+    );
+
+    register_tile_op(
+        reg,
+        "hdl.place_cca",
+        "Place an N-bit solid-state Carry-Cancel Adder (`alu_mode=false`: a+b+cin -> y,cout; `alu_mode=true`: drop-in CCA ALU with sub/logic/copy, 1.5x-2.2x faster than ripple-carry).",
+        &["cca", "adder", "alu", "carry-cancel", "fast", "datapath", "tile"],
+        common_tile_schema(json!({
+            "width": { "type": "integer", "minimum": 1, "maximum": 64, "default": 16 },
+            "alu_mode": { "type": "boolean", "default": false }
+        })),
+        "(args: { name: string; width?: number; alu_mode?: boolean; origin?: P3; mirror_x?: boolean; mirror_z?: boolean }): PlacedTile",
+        |args| {
+            let w = args.get("width").and_then(Value::as_u64).unwrap_or(16) as usize;
+            let alu_mode = args.get("alu_mode").and_then(Value::as_bool).unwrap_or(false);
+            let cca = if alu_mode {
+                CarryCancelAdder::alu(w)
+            } else {
+                CarryCancelAdder::new(w)
+            };
+            let tile = cca.build().and_then(|h| h.tile()).map_err(|e| e.to_string())?;
+            let label = if alu_mode {
+                format!("CcaAlu({w})")
+            } else {
+                format!("CarryCancelAdder({w})")
+            };
+            Ok((label, tile))
         },
     );
 

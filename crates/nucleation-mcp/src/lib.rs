@@ -29,6 +29,7 @@ Code Mode JS execution, Skills over MCP, and async MCP Tasks).
 
 OPTIONS:
   --http [ADDR]           Serve Streamable HTTP + SSE + Live UI on ADDR (default: 127.0.0.1:2565) instead of stdio
+  --state-dir DIR         Persist & auto-restore workspaces, checkpoints, and notes in DIR/session.json (fallback: NUCLEATION_MCP_STATE_DIR)
   --ui-dir DIR            Directory containing built progressive web UI assets (auto-detected if omitted)
   --pack PATH             Path to Minecraft resource pack .zip served at /api/pack.zip for live 3D textures
   --exposure MODE         Tool exposure mode: 'compact' (default, 8 core tools + discovery) or 'flat' (ideal for openai/mcpfs)
@@ -42,6 +43,7 @@ pub fn cli_main(args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut initial_toolsets: Vec<String> = Vec::new();
     let mut ui_dir: Option<std::path::PathBuf> = None;
     let mut pack_path: Option<std::path::PathBuf> = None;
+    let mut state_dir: Option<std::path::PathBuf> = None;
 
     let mut it = args.peekable();
     while let Some(arg) = it.next() {
@@ -68,6 +70,10 @@ pub fn cli_main(args: impl Iterator<Item = String>) -> Result<(), String> {
                 let v = it.next().ok_or("--pack requires a path to pack.zip")?;
                 pack_path = Some(std::path::PathBuf::from(v));
             }
+            "--state-dir" => {
+                let v = it.next().ok_or("--state-dir requires a directory path")?;
+                state_dir = Some(std::path::PathBuf::from(v));
+            }
             "--http" => {
                 let addr = match it.peek() {
                     Some(next) if !next.starts_with('-') => it.next().unwrap(),
@@ -79,9 +85,18 @@ pub fn cli_main(args: impl Iterator<Item = String>) -> Result<(), String> {
         }
     }
 
+    if state_dir.is_none() {
+        if let Ok(env_dir) = std::env::var("NUCLEATION_MCP_STATE_DIR") {
+            if !env_dir.trim().is_empty() {
+                state_dir = Some(std::path::PathBuf::from(env_dir));
+            }
+        }
+    }
+
     let server = McpServer::new(ServerConfig {
         exposure,
         initial_toolsets,
+        state_dir,
     });
 
     let rt = tokio::runtime::Builder::new_multi_thread()

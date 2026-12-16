@@ -5,7 +5,7 @@
 //! - `resources/list`, `resources/templates/list`, `resources/read`, `resources/directory/read`
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -48,6 +48,9 @@ impl Default for CallContext {
 pub struct ServerConfig {
     pub exposure: ExposureMode,
     pub initial_toolsets: Vec<String>,
+    /// Optional directory where workspace state, checkpoints, dependencies, and notes
+    /// are automatically persisted (`<state_dir>/session.json`) and restored on startup.
+    pub state_dir: Option<PathBuf>,
 }
 
 impl Default for ServerConfig {
@@ -55,6 +58,7 @@ impl Default for ServerConfig {
         Self {
             exposure: ExposureMode::Compact,
             initial_toolsets: Vec::new(),
+            state_dir: None,
         }
     }
 }
@@ -78,7 +82,7 @@ impl McpServer {
         }
         let (ntx, _) = broadcast::channel(128);
         Self {
-            sessions: SessionManager::new(),
+            sessions: SessionManager::new_with_state_dir(config.state_dir),
             registry: domains::build_registry(),
             tasks: TaskManager::new(),
             exposure: config.exposure,
@@ -617,6 +621,10 @@ impl McpServer {
             dirty_chunks_count,
         );
 
+        if ok && name != "workspace" && rev_after != rev_before {
+            self.sessions.persist_if_configured();
+        }
+
         match outcome {
             Ok((summary, mut val)) => {
                 // Promote optional `__inline_png_b64` from `export.render` into native MCP Image content!
@@ -693,6 +701,7 @@ impl McpServer {
                     ws.restore_snapshot(snap);
                     Ok(ws.summary_json())
                 })?;
+                self.sessions.persist_if_configured();
                 Ok((format!("undid last edit on {id:?}"), v))
             }
             "redo" => {
@@ -703,6 +712,7 @@ impl McpServer {
                     ws.restore_snapshot(snap);
                     Ok(ws.summary_json())
                 })?;
+                self.sessions.persist_if_configured();
                 Ok((format!("redid edit on {id:?}"), v))
             }
             "snapshot" => {
@@ -715,6 +725,7 @@ impl McpServer {
                     ws.checkpoints.insert(label.to_string(), snap);
                     Ok(json!({ "workspace": id, "snapshot": label, "revision": ws.revision }))
                 })?;
+                self.sessions.persist_if_configured();
                 Ok((format!("saved snapshot {label:?} on {id:?}"), v))
             }
             "restore" => {
@@ -737,6 +748,7 @@ impl McpServer {
                     rev,
                     label: label.to_string(),
                 });
+                self.sessions.persist_if_configured();
                 Ok((format!("restored snapshot {label:?} on {id:?}"), v))
             }
             "save_session" => {

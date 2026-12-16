@@ -3,11 +3,12 @@
 //! a future live `wgpu` web viewer).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
 use sha2::{Digest, Sha256};
 
 use mc_tick::{Pos, Simulation};
@@ -843,52 +844,21 @@ impl Workspace {
         std::fs::write(&schem_path, &encoded)
             .map_err(|e| format!("write {}: {e}", schem_path.display()))?;
 
-        let hdl_dump = self.hdl.as_ref().map(|h| {
-            let cells: Vec<([i32; 3], String)> = h
-                .router
-                .tile
-                .build
-                .cells
-                .iter()
-                .map(|(&(x, y, z), st)| ([x, y, z], st.clone()))
-                .collect();
-            let labels: Vec<([i32; 3], String)> = h
-                .router
-                .tile
-                .build
-                .labels
-                .iter()
-                .map(|(&(x, y, z), l)| ([x, y, z], l.clone()))
-                .collect();
-            let inputs: BTreeMap<String, Vec<[i32; 3]>> = h
-                .router
-                .tile
-                .inputs
-                .iter()
-                .map(|(k, v)| (k.clone(), v.iter().map(|&(x, y, z)| [x, y, z]).collect()))
-                .collect();
-            let outputs: BTreeMap<String, Vec<[i32; 3]>> = h
-                .router
-                .tile
-                .outputs
-                .iter()
-                .map(|(k, v)| (k.clone(), v.iter().map(|&(x, y, z)| [x, y, z]).collect()))
-                .collect();
-            json!({
-                "cells": cells,
-                "instances": h.instances,
-                "labels": labels,
-                "inputs": inputs,
-                "outputs": outputs
-            })
-        });
+        let hdl_dump = self.hdl.as_ref().map(encode_hdl_state);
+        let checkpoints = encode_checkpoints(&self.checkpoints)?;
         let manifest = json!({
             "version": 1,
             "id": self.id,
             "kind": self.kind,
             "revision": self.revision,
+            "ownerAgent": self.owner_agent,
+            "description": self.description,
+            "createdAtMs": self.created_at_ms,
+            "updatedAtMs": self.updated_at_ms,
             "schematicFile": "schematic.litematic",
-            "hdl": hdl_dump
+            "hdl": hdl_dump,
+            "dependencies": self.dependencies,
+            "checkpoints": checkpoints
         });
         let manifest_path = dir.join("session.json");
         std::fs::write(
@@ -939,87 +909,353 @@ impl Workspace {
                 .map_err(|e| format!("decode schematic: {e:?}"))?
         };
 
-        let mut ws = Self::from_schematic(id, schematic.clone());
+        let mut ws = Self::from_schematic(id.clone(), schematic.clone());
         ws.kind = kind;
         ws.revision = manifest.get("revision").and_then(Value::as_u64).unwrap_or(0);
+        ws.owner_agent = manifest
+            .get("ownerAgent")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        ws.description = manifest
+            .get("description")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        if let Some(ts) = manifest.get("createdAtMs").and_then(Value::as_u64) {
+            ws.created_at_ms = ts;
+        }
+        if let Some(ts) = manifest.get("updatedAtMs").and_then(Value::as_u64) {
+            ws.updated_at_ms = ts;
+        }
+        if let Some(deps) = manifest.get("dependencies") {
+            if let Ok(parsed) = serde_json::from_value(deps.clone()) {
+                ws.dependencies = parsed;
+            }
+        }
+        if let Some(ckpts) = manifest.get("checkpoints") {
+            ws.checkpoints = decode_checkpoints(&id, ckpts)?;
+        }
 
         if kind == WorkspaceKind::Hdl {
-            let mut hdl = HdlBoardState::default();
-            let mut loaded_exact_cells = false;
-            if let Some(hobj) = manifest.get("hdl").and_then(Value::as_object) {
-                if let Some(cells) = hobj.get("cells").and_then(Value::as_array) {
-                    for entry in cells {
-                        if let Some(arr) = entry.as_array() {
-                            if arr.len() == 2 {
-                                if let (Ok(p), Some(st)) = (
-                                    serde_json::from_value::<[i32; 3]>(arr[0].clone()),
-                                    arr[1].as_str(),
-                                ) {
-                                    hdl.router
-                                        .tile
-                                        .build
-                                        .cells
-                                        .insert((p[0], p[1], p[2]), st.to_string());
-                                    loaded_exact_cells = true;
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some(inst) = hobj.get("instances") {
-                    if let Ok(map) = serde_json::from_value(inst.clone()) {
-                        hdl.instances = map;
-                    }
-                }
-                if let Some(labels) = hobj.get("labels").and_then(Value::as_array) {
-                    for entry in labels {
-                        if let Some(arr) = entry.as_array() {
-                            if arr.len() == 2 {
-                                if let (Ok(p), Some(l)) = (
-                                    serde_json::from_value::<[i32; 3]>(arr[0].clone()),
-                                    arr[1].as_str(),
-                                ) {
-                                    hdl.router
-                                        .tile
-                                        .build
-                                        .labels
-                                        .insert((p[0], p[1], p[2]), l.to_string());
-                                }
-                            }
-                        }
-                    }
-                }
-                for (field, target) in [
-                    ("inputs", &mut hdl.router.tile.inputs),
-                    ("outputs", &mut hdl.router.tile.outputs),
-                ] {
-                    if let Some(map) = hobj.get(field).and_then(Value::as_object) {
-                        for (k, v) in map {
-                            if let Ok(pts) = serde_json::from_value::<Vec<[i32; 3]>>(v.clone()) {
-                                target.insert(
-                                    k.clone(),
-                                    pts.into_iter().map(|p| (p[0], p[1], p[2])).collect(),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            if !loaded_exact_cells {
-                for (bp, bs) in schematic.iter_blocks() {
-                    if bs.name.as_str() != "minecraft:air" {
-                        hdl.router
-                            .tile
-                            .build
-                            .cells
-                            .insert((bp.x, bp.y, bp.z), bs.to_string());
-                    }
-                }
-            }
-            ws.hdl = Some(hdl);
+            ws.hdl = Some(decode_hdl_state(manifest.get("hdl"), Some(&schematic)));
         }
         Ok(ws)
     }
+
+    /// Serialize this workspace (including HDL state, schematic, metadata, dependencies,
+    /// and named checkpoints) into a self-contained JSON value for atomic server persistence.
+    fn to_persisted_json(&self) -> Result<Value, String> {
+        let schematic_b64 = if self.kind == WorkspaceKind::Schematic {
+            encode_schematic_litematic_b64(&self.schematic)?
+        } else {
+            None
+        };
+        let hdl_dump = self.hdl.as_ref().map(encode_hdl_state);
+        let checkpoints = encode_checkpoints(&self.checkpoints)?;
+        Ok(json!({
+            "id": self.id,
+            "kind": self.kind,
+            "revision": self.revision,
+            "ownerAgent": self.owner_agent,
+            "description": self.description,
+            "createdAtMs": self.created_at_ms,
+            "updatedAtMs": self.updated_at_ms,
+            "schematicLitematicB64": schematic_b64,
+            "hdl": hdl_dump,
+            "dependencies": self.dependencies,
+            "checkpoints": checkpoints
+        }))
+    }
+
+    /// Restore a workspace from a JSON value produced by [`Workspace::to_persisted_json`].
+    fn from_persisted_json(val: &Value) -> Result<Self, String> {
+        let id = val
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or("persisted workspace missing `id`")?
+            .to_string();
+        let kind: WorkspaceKind = serde_json::from_value(
+            val.get("kind")
+                .cloned()
+                .unwrap_or_else(|| json!("schematic")),
+        )
+        .map_err(|e| format!("invalid kind for workspace {id:?}: {e}"))?;
+        let schematic = decode_schematic_litematic_b64(
+            &id,
+            val.get("schematicLitematicB64").and_then(Value::as_str),
+        )?;
+        let mut ws = Self::from_schematic(id.clone(), schematic.clone());
+        ws.kind = kind;
+        ws.revision = val.get("revision").and_then(Value::as_u64).unwrap_or(0);
+        ws.owner_agent = val
+            .get("ownerAgent")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        ws.description = val
+            .get("description")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        if let Some(ts) = val.get("createdAtMs").and_then(Value::as_u64) {
+            ws.created_at_ms = ts;
+        }
+        if let Some(ts) = val.get("updatedAtMs").and_then(Value::as_u64) {
+            ws.updated_at_ms = ts;
+        }
+        if let Some(deps) = val.get("dependencies") {
+            if let Ok(parsed) = serde_json::from_value(deps.clone()) {
+                ws.dependencies = parsed;
+            }
+        }
+        if let Some(ckpts) = val.get("checkpoints") {
+            ws.checkpoints = decode_checkpoints(&id, ckpts)?;
+        }
+        if kind == WorkspaceKind::Hdl {
+            ws.hdl = Some(decode_hdl_state(val.get("hdl"), Some(&schematic)));
+        }
+        Ok(ws)
+    }
+}
+
+fn encode_schematic_litematic_b64(schem: &UniversalSchematic) -> Result<Option<String>, String> {
+    let has_blocks = schem
+        .iter_blocks()
+        .any(|(_, bs)| bs.name.as_str() != "minecraft:air");
+    if !has_blocks {
+        return Ok(None);
+    }
+    let encoded = {
+        let mgr = nucleation::formats::manager::get_manager();
+        let guard = mgr.lock().map_err(|e| e.to_string())?;
+        guard
+            .write_auto("state.litematic", schem, None)
+            .map_err(|e| format!("encode schematic: {e:?}"))?
+    };
+    Ok(Some(
+        base64::engine::general_purpose::STANDARD.encode(&encoded),
+    ))
+}
+
+fn decode_schematic_litematic_b64(
+    name: &str,
+    b64: Option<&str>,
+) -> Result<UniversalSchematic, String> {
+    match b64 {
+        Some(s) if !s.is_empty() => {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(s)
+                .map_err(|e| format!("decode schematic base64: {e}"))?;
+            let mgr = nucleation::formats::manager::get_manager();
+            let guard = mgr.lock().map_err(|e| e.to_string())?;
+            guard
+                .read(&bytes)
+                .map_err(|e| format!("decode schematic litematic: {e:?}"))
+        }
+        _ => {
+            let mut s = UniversalSchematic::new(name.to_string());
+            s.metadata.mc_version = Some(nucleation::dataconverter::CANONICAL_DATA_VERSION);
+            Ok(s)
+        }
+    }
+}
+
+fn encode_hdl_state(h: &HdlBoardState) -> Value {
+    let cells: Vec<([i32; 3], String)> = h
+        .router
+        .tile
+        .build
+        .cells
+        .iter()
+        .map(|(&(x, y, z), st)| ([x, y, z], st.clone()))
+        .collect();
+    let labels: Vec<([i32; 3], String)> = h
+        .router
+        .tile
+        .build
+        .labels
+        .iter()
+        .map(|(&(x, y, z), l)| ([x, y, z], l.clone()))
+        .collect();
+    let inputs: BTreeMap<String, Vec<[i32; 3]>> = h
+        .router
+        .tile
+        .inputs
+        .iter()
+        .map(|(k, v)| (k.clone(), v.iter().map(|&(x, y, z)| [x, y, z]).collect()))
+        .collect();
+    let outputs: BTreeMap<String, Vec<[i32; 3]>> = h
+        .router
+        .tile
+        .outputs
+        .iter()
+        .map(|(k, v)| (k.clone(), v.iter().map(|&(x, y, z)| [x, y, z]).collect()))
+        .collect();
+    let occupied_cells: BTreeMap<String, Vec<[i32; 3]>> = h
+        .instances
+        .iter()
+        .filter(|(_, m)| !m.occupied_cells.is_empty())
+        .map(|(k, m)| (k.clone(), m.occupied_cells.clone()))
+        .collect();
+    json!({
+        "cells": cells,
+        "instances": h.instances,
+        "occupiedCells": occupied_cells,
+        "labels": labels,
+        "inputs": inputs,
+        "outputs": outputs
+    })
+}
+
+fn decode_hdl_state(
+    hdl_val: Option<&Value>,
+    fallback_schematic: Option<&UniversalSchematic>,
+) -> HdlBoardState {
+    let mut hdl = HdlBoardState::default();
+    let mut loaded_exact_cells = false;
+    if let Some(hobj) = hdl_val.and_then(Value::as_object) {
+        if let Some(cells) = hobj.get("cells").and_then(Value::as_array) {
+            for entry in cells {
+                if let Some(arr) = entry.as_array() {
+                    if arr.len() == 2 {
+                        if let (Ok(p), Some(st)) = (
+                            serde_json::from_value::<[i32; 3]>(arr[0].clone()),
+                            arr[1].as_str(),
+                        ) {
+                            hdl.router
+                                .tile
+                                .build
+                                .cells
+                                .insert((p[0], p[1], p[2]), st.to_string());
+                            loaded_exact_cells = true;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(inst) = hobj.get("instances") {
+            if let Ok(mut map) = serde_json::from_value::<BTreeMap<String, InstanceMeta>>(inst.clone()) {
+                if let Some(occ_map) = hobj
+                    .get("occupiedCells")
+                    .and_then(|v| serde_json::from_value::<BTreeMap<String, Vec<[i32; 3]>>>(v.clone()).ok())
+                {
+                    for (name, cells) in occ_map {
+                        if let Some(meta) = map.get_mut(&name) {
+                            meta.occupied_cells = cells;
+                        }
+                    }
+                }
+                hdl.instances = map;
+            }
+        }
+        if let Some(labels) = hobj.get("labels").and_then(Value::as_array) {
+            for entry in labels {
+                if let Some(arr) = entry.as_array() {
+                    if arr.len() == 2 {
+                        if let (Ok(p), Some(l)) = (
+                            serde_json::from_value::<[i32; 3]>(arr[0].clone()),
+                            arr[1].as_str(),
+                        ) {
+                            hdl.router
+                                .tile
+                                .build
+                                .labels
+                                .insert((p[0], p[1], p[2]), l.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        for (field, target) in [
+            ("inputs", &mut hdl.router.tile.inputs),
+            ("outputs", &mut hdl.router.tile.outputs),
+        ] {
+            if let Some(map) = hobj.get(field).and_then(Value::as_object) {
+                for (k, v) in map {
+                    if let Ok(pts) = serde_json::from_value::<Vec<[i32; 3]>>(v.clone()) {
+                        target.insert(
+                            k.clone(),
+                            pts.into_iter().map(|p| (p[0], p[1], p[2])).collect(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    if !loaded_exact_cells {
+        if let Some(schematic) = fallback_schematic {
+            for (bp, bs) in schematic.iter_blocks() {
+                if bs.name.as_str() != "minecraft:air" {
+                    hdl.router
+                        .tile
+                        .build
+                        .cells
+                        .insert((bp.x, bp.y, bp.z), bs.to_string());
+                }
+            }
+        }
+    }
+    hdl
+}
+
+fn encode_checkpoints(
+    checkpoints: &BTreeMap<String, WorkspaceSnapshot>,
+) -> Result<BTreeMap<String, Value>, String> {
+    let mut out = BTreeMap::new();
+    for (label, snap) in checkpoints {
+        let schematic_b64 = if snap.kind == WorkspaceKind::Schematic {
+            encode_schematic_litematic_b64(&snap.schematic)?
+        } else {
+            None
+        };
+        let hdl = snap.hdl.as_ref().map(encode_hdl_state);
+        out.insert(
+            label.clone(),
+            json!({
+                "revision": snap.revision,
+                "kind": snap.kind,
+                "schematicLitematicB64": schematic_b64,
+                "hdl": hdl
+            }),
+        );
+    }
+    Ok(out)
+}
+
+fn decode_checkpoints(
+    ws_id: &str,
+    val: &Value,
+) -> Result<BTreeMap<String, WorkspaceSnapshot>, String> {
+    let mut out = BTreeMap::new();
+    let Some(map) = val.as_object() else {
+        return Ok(out);
+    };
+    for (label, entry) in map {
+        let revision = entry.get("revision").and_then(Value::as_u64).unwrap_or(0);
+        let kind: WorkspaceKind = serde_json::from_value(
+            entry
+                .get("kind")
+                .cloned()
+                .unwrap_or_else(|| json!("schematic")),
+        )
+        .map_err(|e| format!("invalid kind in checkpoint {label:?}: {e}"))?;
+        let schematic = decode_schematic_litematic_b64(
+            &format!("{ws_id}@{label}"),
+            entry.get("schematicLitematicB64").and_then(Value::as_str),
+        )?;
+        let hdl = if kind == WorkspaceKind::Hdl {
+            Some(decode_hdl_state(entry.get("hdl"), Some(&schematic)))
+        } else {
+            None
+        };
+        out.insert(
+            label.clone(),
+            WorkspaceSnapshot {
+                revision,
+                kind,
+                schematic,
+                hdl,
+            },
+        );
+    }
+    Ok(out)
 }
 
 /// Shared multi-workspace session manager + live `WorkspaceEvent` broadcast bus +
@@ -1033,6 +1269,9 @@ pub struct SessionManager {
     notes: Arc<Mutex<Vec<ProjectNote>>>,
     next_note_id: Arc<AtomicU64>,
     started_at: Instant,
+    state_dir: Option<PathBuf>,
+    save_lock: Arc<Mutex<()>>,
+    save_seq: Arc<AtomicU64>,
 }
 
 impl Default for SessionManager {
@@ -1043,8 +1282,15 @@ impl Default for SessionManager {
 
 impl SessionManager {
     pub fn new() -> Self {
+        Self::new_with_state_dir(None)
+    }
+
+    /// Create a session manager with optional disk persistence under `state_dir`.
+    /// If `<state_dir>/session.json` already exists, all workspaces, checkpoints,
+    /// dependencies, and coordination notes are restored automatically on startup.
+    pub fn new_with_state_dir(state_dir: Option<PathBuf>) -> Self {
         let (tx, _) = broadcast::channel(1024);
-        Self {
+        let mgr = Self {
             workspaces: Arc::new(Mutex::new(BTreeMap::new())),
             events: tx,
             history: Arc::new(Mutex::new(VecDeque::with_capacity(256))),
@@ -1052,7 +1298,129 @@ impl SessionManager {
             notes: Arc::new(Mutex::new(Vec::new())),
             next_note_id: Arc::new(AtomicU64::new(1)),
             started_at: Instant::now(),
+            state_dir,
+            save_lock: Arc::new(Mutex::new(())),
+            save_seq: Arc::new(AtomicU64::new(1)),
+        };
+        if let Some(dir) = mgr.state_dir.as_deref() {
+            let state_file = dir.join("session.json");
+            if state_file.is_file() {
+                if let Err(e) = mgr.load_state_from_dir(dir) {
+                    eprintln!(
+                        "nucleation-mcp warning: failed to restore state from {}: {e}",
+                        state_file.display()
+                    );
+                }
+            }
         }
+        mgr
+    }
+
+    pub fn state_dir(&self) -> Option<&Path> {
+        self.state_dir.as_deref()
+    }
+
+    /// Atomically persist all workspaces, checkpoints, dependencies, and notes to
+    /// `<state_dir>/session.json` using a temp file + rename. No-op if `state_dir` is `None`.
+    pub fn persist_state(&self) -> Result<(), String> {
+        let Some(dir) = self.state_dir.as_deref() else {
+            return Ok(());
+        };
+        let _guard = self.save_lock.lock().unwrap();
+
+        let serialized_workspaces: Vec<Value> = {
+            let g = self.workspaces.lock().unwrap();
+            let mut list = Vec::with_capacity(g.len());
+            for ws in g.values() {
+                list.push(ws.to_persisted_json()?);
+            }
+            list
+        };
+        let (notes, next_note_id) = {
+            let n = self.notes.lock().unwrap();
+            (n.clone(), self.next_note_id.load(Ordering::Relaxed))
+        };
+
+        let payload = json!({
+            "version": 1,
+            "savedAtMs": now_unix_ms(),
+            "nextNoteId": next_note_id,
+            "notes": notes,
+            "workspaces": serialized_workspaces
+        });
+        let bytes = serde_json::to_vec_pretty(&payload)
+            .map_err(|e| format!("serialize session state: {e}"))?;
+
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("create state dir {}: {e}", dir.display()))?;
+        let seq = self.save_seq.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = dir.join(format!(
+            ".session.json.tmp.{}.{seq}",
+            std::process::id()
+        ));
+        let target_path = dir.join("session.json");
+        std::fs::write(&tmp_path, &bytes)
+            .map_err(|e| format!("write temp state {}: {e}", tmp_path.display()))?;
+        std::fs::rename(&tmp_path, &target_path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            format!(
+                "rename {} -> {}: {e}",
+                tmp_path.display(),
+                target_path.display()
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Best-effort persistence trigger called after mutating operations.
+    pub fn persist_if_configured(&self) {
+        if let Err(e) = self.persist_state() {
+            eprintln!("nucleation-mcp state persist error: {e}");
+        }
+    }
+
+    /// Restore server workspaces, checkpoints, dependencies, and notes from `<dir>/session.json`.
+    pub fn load_state_from_dir(&self, dir: &Path) -> Result<usize, String> {
+        let state_file = dir.join("session.json");
+        let raw = std::fs::read_to_string(&state_file)
+            .map_err(|e| format!("read {}: {e}", state_file.display()))?;
+        let root: Value = serde_json::from_str(&raw)
+            .map_err(|e| format!("parse {}: {e}", state_file.display()))?;
+
+        let mut restored_ws = BTreeMap::new();
+        if let Some(arr) = root.get("workspaces").and_then(Value::as_array) {
+            for item in arr {
+                let ws = Workspace::from_persisted_json(item)?;
+                restored_ws.insert(ws.id.clone(), ws);
+            }
+        } else if root.get("id").is_some() && root.get("schematicFile").is_some() {
+            // Also support loading a directory saved by single-workspace `save_session`
+            let ws = Workspace::load_session(None, dir)?;
+            restored_ws.insert(ws.id.clone(), ws);
+        }
+
+        let restored_notes: Vec<ProjectNote> = root
+            .get("notes")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let max_note_id = restored_notes.iter().map(|n| n.id).max().unwrap_or(0);
+        let next_note_id = root
+            .get("nextNoteId")
+            .and_then(Value::as_u64)
+            .unwrap_or(max_note_id + 1)
+            .max(max_note_id + 1);
+
+        let count = restored_ws.len();
+        {
+            let mut g = self.workspaces.lock().unwrap();
+            *g = restored_ws;
+        }
+        {
+            let mut n = self.notes.lock().unwrap();
+            *n = restored_notes;
+        }
+        self.next_note_id.store(next_note_id, Ordering::Relaxed);
+        Ok(count)
     }
 
     /// Subscribe to real-time workspace events (used by `/events` SSE and live progressive web viewer).
@@ -1256,6 +1624,7 @@ impl SessionManager {
             n.push(note.clone());
         }
         self.emit(WorkspaceEvent::NotePosted { note: note.clone() });
+        self.persist_if_configured();
         note
     }
 
@@ -1458,6 +1827,7 @@ impl SessionManager {
             id: id.to_string(),
             kind,
         });
+        self.persist_if_configured();
         Ok(summary)
     }
 
@@ -1472,7 +1842,37 @@ impl SessionManager {
         g.insert(id.clone(), ws);
         drop(g);
         self.emit(WorkspaceEvent::WorkspaceCreated { id, kind });
+        self.persist_if_configured();
         Ok(summary)
+    }
+
+    /// Insert a workspace using `ws.id` or a uniquely suffixed ID (`{base}_2`, `{base}_3`, ...)
+    /// if the requested ID is already taken. Returns `(final_id, summary_json)`.
+    pub fn insert_unique(&self, mut ws: Workspace) -> (String, Value) {
+        let mut g = self.workspaces.lock().unwrap();
+        let base = if ws.id.is_empty() {
+            "imported".to_string()
+        } else {
+            ws.id.clone()
+        };
+        let mut candidate = base.clone();
+        let mut suffix = 2u32;
+        while g.contains_key(&candidate) {
+            candidate = format!("{base}_{suffix}");
+            suffix += 1;
+        }
+        ws.id = candidate.clone();
+        ws.schematic.metadata.name = Some(candidate.clone());
+        let kind = ws.kind;
+        let summary = ws.summary_json();
+        g.insert(candidate.clone(), ws);
+        drop(g);
+        self.emit(WorkspaceEvent::WorkspaceCreated {
+            id: candidate.clone(),
+            kind,
+        });
+        self.persist_if_configured();
+        (candidate, summary)
     }
 
     pub fn close(&self, id: &str) -> Result<Value, String> {
@@ -1481,6 +1881,7 @@ impl SessionManager {
             .ok_or_else(|| format!("unknown workspace {id:?}"))?;
         drop(g);
         self.emit(WorkspaceEvent::WorkspaceClosed { id: id.to_string() });
+        self.persist_if_configured();
         Ok(json!({ "closed": id }))
     }
 

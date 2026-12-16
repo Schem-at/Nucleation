@@ -133,6 +133,7 @@ async fn mcp_protocol_skills_discovery_and_flat_exposure() {
     let flat_srv = McpServer::new(ServerConfig {
         exposure: ExposureMode::Flat,
         initial_toolsets: Vec::new(),
+        state_dir: None,
     });
     let flat_tools = rpc(&flat_srv, 1, "tools/list", None).await;
     assert!(flat_tools["tools"].as_array().unwrap().len() > 35);
