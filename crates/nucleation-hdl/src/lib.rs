@@ -47,10 +47,10 @@ pub mod verify;
 use std::collections::HashMap;
 
 pub use hardware::{
-    Alu, Banked, BarrelDisplay, BarrelShifter, Bitwise, Cache, CachePhys, ControlRom, FwdMux,
-    FwdMux32, Hardware, InlineImmGen32, Lookup, Memory, MmioBarrelDisplay64, MmioDisplay64, Mul32,
-    Multiplier, Oscillator, Parallel, PipelineReg, RegEq5, RegisterStrip, ShiftDisplay, Tile,
-    VerticalBus, WordMux,
+    Alu, Banked, BarrelDisplay, BarrelShifter, Bitwise, Cache, CachePhys, CarryCancelAdder,
+    ControlRom, FwdMux, FwdMux32, Hardware, InlineImmGen32, Lookup, Memory, MmioBarrelDisplay64,
+    MmioDisplay64, Mul32, Multiplier, Oscillator, Parallel, PipelineReg, RegEq5, RegisterStrip,
+    ShiftDisplay, Tile, VerticalBus, WordMux,
 };
 pub use layout::{
     compile_blif_with_layout, plan_blif, plan_lanes, plan_lanes_rear, BusRun, Candidate, CellSite,
