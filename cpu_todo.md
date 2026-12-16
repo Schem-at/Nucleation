@@ -2,6 +2,15 @@
 
 The benchmark drives development of Nucleation's Rust planner. The library should accept a circuit, constraints, and designer-defined components. Programs, machine registers, instruction decoding, and display conventions belong in examples. A design only counts as a working CPU after its physical redstone executes a program with branches and observable results. An emulator alone cannot pass that test.
 
+## Atlas-8 in MCP Studio
+
+- [x] Reuse the folded eight-bit processor and the generic generators at `194b515b`. Verify Logical Redstone Archive designs OTHERARITH006 by WalvisChris, SQRT004 by Mixel, Uni and Hahahahah5, and NUMDISPLAY002 by mattbatwings in isolated mc-tick workspaces before composing them. Both the complete arithmetic path and the two-digit readout passed every byte value.
+- [x] Put the signed magnitude and integer root in series on reads from C1. The raw byte remains in RAM. Isolate the E0 readout from the RAM lock rails. Review all six internal torch warning groups and check that there are no cross-module crosstalk pairs.
+- [x] Run the 103-word cartridge on the 417,260-block board from one lever toggle. Transform 16 samples, insertion-sort the roots in RAM and compute CRC-8 with polynomial 07. The two hex digits showed BC. F0 through F7 held `01 12 33 45 67 78 9A BB`.
+- [x] Check both register copies, all 256 backing bytes and all display bits at HALT and through another stopped clock period. Reproduce the result on a fresh MCP server. Replace only the cartridge and test JN and JV in both directions. Between them the two programs exercised all 20 instructions.
+
+The first Studio run reached the HALT boundary after 1,798 instructions, 100 branch misses and four returns. The measured period was 360 game ticks. With three startup ticks the total was 684,723 ticks in 119.796 seconds including MCP probes. The native per-clock checker ran in 109.020 seconds. Java Edition remains unverified. Journal entry 31 and the separate Atlas-8 kit contain the program, generator sources, pin maps, traces, exports and reproduction steps.
+
 ## Full Mandelbrot on the attached display
 
 - [x] Run the [91-word cartridge](crates/nucleation-hdl/examples/mandelbrot/fixed/panel/mandelbrot64.asm) from reset to HALT with the oscillator, RAM, square device and shift display connected. The folded board used 576,853 blocks. It retired 87,983 instructions, including HALT. Branch recovery used 1,375 clocks and returns used two. The total was 89,360 clocks at 252 game ticks each.
