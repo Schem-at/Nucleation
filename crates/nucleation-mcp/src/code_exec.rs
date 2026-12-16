@@ -1,0 +1,185 @@
+//! Sandboxed "Code Execution with MCP" runtime (`exec` tool) powered by QuickJS (`rquickjs`).
+//!
+//! Binds every domain and op in [`OpRegistry`] onto a live in-process `nuc` JS object:
+//!   `nuc.hdl.place_alu(...)`, `nuc.hdl.route_path(...)`, `nuc.sim.step(...)`, etc.
+//!
+//! Features:
+//! - Strict sandbox (no filesystem, network, or OS access — ONLY `nuc.*` + pure ES2023 JS)
+//! - Deterministic memory cap (32 MB) and wall-clock timeout guard
+//! - Automatic atomic workspace snapshot & rollback on any JS exception or layout collision!
+
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use crate::registry::OpRegistry;
+use crate::session::SessionManager;
+
+/// Execute a sandboxed JS script against `workspace` with optional atomic rollback.
+#[cfg(feature = "code-js")]
+pub fn run_js_exec(
+    registry: &OpRegistry,
+    sessions: &SessionManager,
+    workspace: &str,
+    code: &str,
+    atomic: bool,
+    timeout_ms: u64,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<Value, String> {
+    use rquickjs::{CatchResultExt, Context, Function, Runtime};
+
+    let pre_snap = if atomic {
+        Some(sessions.with_ws(workspace, |ws| Ok(ws.capture_snapshot()))?)
+    } else {
+        None
+    };
+
+    let rt = Runtime::new().map_err(|e| format!("QuickJS init: {e}"))?;
+    rt.set_memory_limit(32 * 1024 * 1024); // 32 MB strict sandbox cap
+    rt.set_max_stack_size(2 * 1024 * 1024);
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(100, 120_000));
+    let cancel_clone = cancel.clone();
+    rt.set_interrupt_handler(Some(Box::new(move || {
+        if Instant::now() > deadline {
+            return true;
+        }
+        cancel_clone
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+    })));
+
+    let ctx = Context::full(&rt).map_err(|e| format!("QuickJS context: {e}"))?;
+    let reg_clone = registry.clone();
+    let sess_clone = sessions.clone();
+    let ws_name = workspace.to_string();
+
+    let call_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let call_count_host = call_count.clone();
+    let logs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let logs_host = logs.clone();
+
+    let eval_res: Result<Value, String> = ctx.with(|ctx| {
+        let globals = ctx.globals();
+
+        // Host bridge: `__nuc_call(op_name, args_json) -> result_json`
+        let host_call = Function::new(ctx.clone(), move |op: String, args_json: String| -> String {
+            call_count_host.fetch_add(1, Ordering::Relaxed);
+            let args: Value = match serde_json::from_str(&args_json) {
+                Ok(v) => v,
+                Err(e) => {
+                    return json!({ "__nuc_err": format!("invalid args JSON for {op}: {e}") })
+                        .to_string();
+                }
+            };
+            match reg_clone.invoke(&sess_clone, &ws_name, &op, &args, false) {
+                Ok(val) => json!({ "__nuc_ok": val }).to_string(),
+                Err(e) => json!({ "__nuc_err": e }).to_string(),
+            }
+        })
+        .map_err(|e| format!("bind __nuc_call: {e}"))?;
+        globals
+            .set("__nuc_call", host_call)
+            .map_err(|e| format!("set __nuc_call: {e}"))?;
+
+        let host_log = Function::new(ctx.clone(), move |msg: String| {
+            let mut g = logs_host.lock().unwrap();
+            if g.len() < 200 {
+                g.push(msg);
+            }
+        })
+        .map_err(|e| format!("bind __nuc_log: {e}"))?;
+        globals
+            .set("__nuc_log", host_log)
+            .map_err(|e| format!("set __nuc_log: {e}"))?;
+
+        // Build clean `nuc.<domain>.<op>(args)` JS proxies dynamically from OpRegistry!
+        let mut bootstrap = String::from(
+            "const console = { log: (...a) => __nuc_log(a.map(x => typeof x === 'string' ? x : JSON.stringify(x)).join(' ')) };\n\
+             function __invoke(op, args) {\n\
+               const raw = __nuc_call(op, JSON.stringify(args === undefined ? {} : args));\n\
+               const parsed = JSON.parse(raw);\n\
+               if (parsed.__nuc_err !== undefined) throw new Error(op + ': ' + parsed.__nuc_err);\n\
+               return parsed.__nuc_ok;\n\
+             }\n\
+             const nuc = {};\n",
+        );
+        let mut seen_domains = std::collections::BTreeSet::new();
+        for op in registry.all_ops() {
+            if seen_domains.insert(op.domain) {
+                bootstrap.push_str(&format!("nuc.{} = {{}};\n", op.domain));
+            }
+            let short = op
+                .name
+                .strip_prefix(&format!("{}.", op.domain))
+                .unwrap_or(op.name);
+            bootstrap.push_str(&format!(
+                "nuc.{}.{} = (args) => __invoke({:?}, args);\n",
+                op.domain, short, op.name
+            ));
+        }
+        bootstrap.push_str("nuc.call = (op, args) => __invoke(op, args);\n");
+
+        // Wrap user code inside an IIFE so `return ...;` works naturally!
+        let script = format!(
+            "{bootstrap}\n\
+             const __result = (function() {{\n{code}\n}})();\n\
+             JSON.stringify(__result === undefined ? null : __result);"
+        );
+
+        let raw: String = ctx
+            .eval(script)
+            .catch(&ctx)
+            .map_err(|e| format!("JS execution error: {e}"))?;
+        serde_json::from_str(&raw).map_err(|e| format!("decode JS return JSON: {e}"))
+    });
+
+    match eval_res {
+        Ok(value) => {
+            if let Some(snap) = pre_snap {
+                let _ = sessions.with_ws_mut(workspace, |ws| {
+                    ws.undo.push(snap);
+                    ws.redo.clear();
+                    Ok(())
+                });
+            }
+            let summary = sessions.with_ws(workspace, |ws| Ok(ws.summary_json()))?;
+            let captured_logs = logs.lock().unwrap().clone();
+            Ok(json!({
+                "ok": true,
+                "opsCalled": call_count.load(Ordering::Relaxed),
+                "logs": captured_logs,
+                "return": value,
+                "workspace": summary
+            }))
+        }
+        Err(e) => {
+            if let Some(snap) = pre_snap {
+                let _ = sessions.with_ws_mut(workspace, |ws| {
+                    ws.restore_snapshot(snap);
+                    Ok(())
+                });
+                Err(format!("{e} (workspace rolled back atomically)"))
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "code-js"))]
+pub fn run_js_exec(
+    _registry: &OpRegistry,
+    _sessions: &SessionManager,
+    _workspace: &str,
+    _code: &str,
+    _atomic: bool,
+    _timeout_ms: u64,
+    _cancel: Option<Arc<AtomicBool>>,
+) -> Result<Value, String> {
+    Err("JS Code Mode is compiled out; rebuild nucleation-mcp with feature `code-js`".into())
+}

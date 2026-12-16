@@ -1,0 +1,45 @@
+# `nucleation-mcp`
+
+Interactive **MCP 2026-07-28** server & progressive live 3D studio for Nucleation (Redstone HDL, `mc-tick` simulation, SDF worldgen, parametric shapes/brushes, mesh voxelization, multi-agent composition, and `@openschematic/renderer` live streaming).
+
+## Features
+- **Code Execution with MCP (`exec`):** Sandboxed QuickJS runtime (`rquickjs`) bound directly to `nuc.hdl.*`, `nuc.sim.*`, `nuc.sdf.*`, `nuc.building.*`, `nuc.voxelize.*`, `nuc.schematic.*`, `nuc.collab.*`, `nuc.export.*`, `nuc.blockpedia.*` with atomic rollback on error.
+- **Skills over MCP (`io.modelcontextprotocol/skills`, SEP-2640)** & **Async MCP Tasks (`io.modelcontextprotocol/tasks`, 2026 GA)**.
+- **Dual Exposure:** `--exposure compact` (8 lean tools + progressive `catalog` discovery) or `--exposure flat` (ideal for `openai/mcpfs`).
+- **Progressive Live 3D Web UI (`@openschematic/renderer`):** Streams 16×16×16 chunk deltas over SSE `/events` directly into `SchematicViewer.applySimulationDiff`, with interactive `mc-tick` stepping, 3D block picking/poking, checkpoint time-scrubbing, cross-project lineage sync, and a live JS/SDF playground.
+
+## Quickstart
+
+### 1. Streamable HTTP + Progressive Live Studio UI (Port `2565`)
+```sh
+cargo run -p nucleation-mcp --release -- --http 0.0.0.0:2565 \
+  --pack /path/to/minecraft/pack.zip
+```
+- **Studio UI (desktop & mobile):** `http://127.0.0.1:2565/`
+- **MCP Streamable HTTP endpoint:** `http://127.0.0.1:2565/mcp` (pass `X-Agent-Id: <name>` to tag multi-agent calls)
+- **Live SSE event stream:** `http://127.0.0.1:2565/events`
+
+### 2. Claude Code (`claude mcp add`)
+Stdio (single agent):
+```sh
+claude mcp add nucleation -- cargo run -q -p nucleation-mcp --manifest-path /path/to/Nucleation-ticksim/Cargo.toml
+```
+Shared multi-agent HTTP server:
+```sh
+claude mcp add --transport http nucleation http://127.0.0.1:2565/mcp
+```
+
+### 3. Codex (`~/.codex/config.toml`)
+```toml
+[mcp_servers.nucleation]
+url = "http://127.0.0.1:2565/mcp"
+http_headers = { "X-Agent-Id" = "codex" }
+```
+
+### 4. Rebuilding the Studio UI
+```sh
+cd crates/nucleation-mcp/ui
+npm install
+npm run build
+```
+The Rust HTTP server auto-detects `crates/nucleation-mcp/ui/dist` (or pass `--ui-dir <PATH>`).
