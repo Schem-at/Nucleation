@@ -87,13 +87,19 @@ impl Array {
         Ok(())
     }
     // The write bus runs west from the same face as both read outputs.
-    // Each repeater drives fourteen dust cells before the next one.
-    // At pitch three a repeater is never on a word tap.
+    // At compact pitch (3), repeaters sit every 15 cells so none lands on a word tap.
+    // At standard pitch (4 or 7), spacing repeaters by `2 * pitch` keeps every word
+    // tap at strength >= 8 and never replaces a tap cell with a repeater.
     fn folded_data(&mut self, y: i32) -> Result<(), HdlError> {
         let end = self.end();
         self.pin((end + 1, y, 0), "data")?;
+        let interval = if self.pitch <= COMPACT_PITCH {
+            15
+        } else {
+            self.pitch * 2
+        };
         for x in 0..=end {
-            if (end - x) % 15 == 14 {
+            if (end - x) % interval == interval - 1 {
                 self.on((x, y, 0), &repeater("east"))?;
             } else {
                 self.on((x, y, 0), DUST)?;
@@ -398,7 +404,7 @@ pub(super) fn generate(
     packing: Packing,
 ) -> Result<Tile, HdlError> {
     let pitch = match packing {
-        Packing::Standard => word_pitch(width),
+        Packing::Standard | Packing::EastData => word_pitch(width),
         Packing::Compact | Packing::Folded => COMPACT_PITCH,
         Packing::Interleaved => INTERLEAVED_PITCH,
     };
@@ -425,7 +431,7 @@ pub(super) fn generate(
     }
     for bit in 0..width {
         let y = 2 * bit as i32;
-        if packing == Packing::Folded {
+        if matches!(packing, Packing::Folded | Packing::EastData) {
             array.folded_data(y)?;
         } else if rom.is_none() {
             array.pin((-5, y, 0), "data")?;

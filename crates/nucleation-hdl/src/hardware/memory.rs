@@ -48,6 +48,7 @@ pub struct Memory {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Packing {
     Standard,
+    EastData,
     Compact,
     Folded,
     Interleaved,
@@ -176,6 +177,28 @@ impl Memory {
         self
     }
 
+    /// Place the write data bus on the east face alongside the read outputs
+    /// while keeping standard word pitch (`4` for 1–8 bits, `7` for 9–64 bits).
+    ///
+    /// Supports 1–64 bits per word, 1–256 words, one writer, and one or two
+    /// addressed read ports (or parallel outputs). Bit `b` enters at
+    /// `(pitch * (depth - 1) + 1, 2 * b, 0)` and travels west against the
+    /// eastbound write pulse, eliminating long wraparound writeback buses in
+    /// wide datapaths. Allow extra data setup and hold margin for the
+    /// counter-propagating trip across `depth` words.
+    ///
+    /// ```
+    /// use nucleation_hdl::{Memory, HdlError};
+    /// let file = Memory::register_file().word_width(32).depth(32).east_data().build()?.tile()?;
+    /// assert_eq!(file.inputs["data"][0], (218, 0, 0));
+    /// assert_eq!(file.outputs["q0"][0], (218, 0, 6));
+    /// # Ok::<(), HdlError>(())
+    /// ```
+    pub fn east_data(mut self) -> Self {
+        self.packing = Packing::EastData;
+        self
+    }
+
     /// Alternate words on opposite sides of the write bus to fit a word
     /// every two blocks. The read buses meet at the east end of the tile.
     /// For word `w` and bit `b`, storage is at `(2*w, 2*b, z)`, with
@@ -260,7 +283,12 @@ impl Memory {
         }
         let packed_reads =
             reads == Some(1) || (packing != Packing::Interleaved && reads == Some(2));
-        if packing != Packing::Standard
+        if packing == Packing::EastData && (width > 64 || depth > 256 || writes != 1 || reads.is_some_and(|r| r > 2)) {
+            return Err(HdlError::Unsupported(
+                "east-data memory needs 1..=64 bits, 1..=256 words, one writer and at most two read ports".into(),
+            ));
+        }
+        if matches!(packing, Packing::Compact | Packing::Folded | Packing::Interleaved)
             && (width > 8 || depth > 256 || writes != 1 || !packed_reads)
         {
             return Err(HdlError::Unsupported(
@@ -411,9 +439,9 @@ impl Memory {
                     "multiple writers require structural compilation".into(),
                 ));
             }
-            if packing == Packing::Folded && feedback.is_some() {
+            if matches!(packing, Packing::Folded | Packing::EastData) && feedback.is_some() {
                 return Err(HdlError::Unsupported(
-                    "the feedback connector needs a west-side data input, use compact() instead of folded()".into(),
+                    "the feedback connector needs a west-side data input, use standard or compact() instead".into(),
                 ));
             }
             let tile = array::generate(width, depth, reads, image.as_deref(), packing)?;

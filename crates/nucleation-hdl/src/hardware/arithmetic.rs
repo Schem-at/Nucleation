@@ -24,13 +24,24 @@ impl Slices {
         Ok(())
     }
 
-    fn on(&mut self, (x, y, z): Point, state: &str) -> Result<(), HdlError> {
+    /// Place `state` on a one-way transparent [`GLASS`] floor (for upward stairs & carry isolation).
+    fn on_glass(&mut self, (x, y, z): Point, state: &str) -> Result<(), HdlError> {
         self.put((x, y - 1, z), GLASS)?;
+        self.put((x, y, z), state)
+    }
+
+    /// Place `state` on an opaque [`SOLID`] (`yellow_concrete`) floor for flat ALU logic & wiring.
+    fn on(&mut self, (x, y, z): Point, state: &str) -> Result<(), HdlError> {
+        self.put((x, y - 1, z), SOLID)?;
         self.put((x, y, z), state)
     }
 
     fn wire(&mut self, x: i32, y: i32, z: i32) -> Result<(), HdlError> {
         self.on((x, y, z), DUST)
+    }
+
+    fn wire_glass(&mut self, x: i32, y: i32, z: i32) -> Result<(), HdlError> {
+        self.on_glass((x, y, z), DUST)
     }
 
     fn pin(&mut self, name: &str, (x, y, z): Point, west: bool) -> Result<(), HdlError> {
@@ -78,14 +89,14 @@ impl Slices {
         at: impl Fn(i32, i32, i32) -> Point,
         directions: [&str; 2],
     ) -> Result<(), HdlError> {
-        self.on(at(0, -2, 0), DUST)?;
-        self.on(at(1, -1, 0), DUST)?;
+        self.on_glass(at(0, -2, 0), DUST)?;
+        self.on_glass(at(1, -1, 0), DUST)?;
         for i in 0..width {
             let y = 2 * i as i32;
             let returning = i / 4 % 2 == 1;
             let source = if returning { 4 } else { 0 };
             if i != 0 {
-                self.on(at(source, y - 1, 1), DUST)?;
+                self.on_glass(at(source, y - 1, 1), DUST)?;
             }
             let transfer = i + 1 < width && i % 4 == 3;
             let end = if transfer || returning { 4 } else { 0 };
@@ -93,6 +104,8 @@ impl Slices {
                 let p = at(lane, y, 0);
                 if transfer && lane == if returning { 1 } else { 3 } {
                     self.on(p, &repeater(directions[usize::from(returning)]))?;
+                } else if lane == source || (i == 0 && lane == 0) {
+                    self.on_glass(p, DUST)?;
                 } else {
                     self.on(p, DUST)?;
                 }
@@ -121,20 +134,20 @@ impl Slices {
             }
         }
         self.wire(9, -2, 5)?;
-        self.wire(9, -1, 6)?;
+        self.wire_glass(9, -1, 6)?;
         if width > 1 {
             for z in 5..=9 {
                 self.wire(6, -2, z)?;
             }
             self.wire(5, -2, 9)?;
-            self.wire(5, -1, 10)?;
+            self.wire_glass(5, -1, 10)?;
             self.seed(0)?;
         }
         Ok(())
     }
 
     fn seed(&mut self, y: i32) -> Result<(), HdlError> {
-        self.wire(5, y, 9)?;
+        self.wire_glass(5, y, 9)?;
         self.on((5, y, 8), &repeater("south"))?;
         self.wire(5, y, 7)
     }
@@ -156,8 +169,8 @@ impl Slices {
         self.on((2, y, 6), &repeater("west"))?;
         self.on((3, y, 6), SUBTRACT)?;
         self.on((4, y, 6), &repeater("west"))?;
-        self.wire(5, y, 6)?;
-        self.wire(6, y + 1, 6)?;
+        self.wire_glass(5, y, 6)?;
+        self.wire_glass(6, y + 1, 6)?;
 
         // The second branch drives the cancel line.
         self.wire(5, y, 2)?;
@@ -167,14 +180,14 @@ impl Slices {
             "minecraft:redstone_wall_torch[facing=east,lit=true]",
         )?;
         self.wire(6, y, 4)?;
-        self.wire(7, y, 4)?;
-        self.wire(7, y + 1, 5)?;
-        self.on((7, y + 1, 6), SUBTRACT)?;
-        self.on((8, y + 1, 6), &repeater("west"))?;
-        self.wire(9, y + 1, 6)?;
+        self.wire_glass(7, y, 4)?;
+        self.wire_glass(7, y + 1, 5)?;
+        self.on_glass((7, y + 1, 6), SUBTRACT)?;
+        self.on_glass((8, y + 1, 6), &repeater("west"))?;
+        self.wire_glass(9, y + 1, 6)?;
         if bit % 5 == 4 && bit + 2 < width {
-            self.wire(9, y + 1, 7)?;
-            self.wire(9, y + 2, 8)?;
+            self.wire_glass(9, y + 1, 7)?;
+            self.wire_glass(9, y + 2, 8)?;
             for x in 6..=9 {
                 self.wire(x, y + 2, 9)?;
             }
@@ -286,6 +299,57 @@ mod tests {
                 ] {
                     check(&mut sim, &t, ctl, a, b);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn alu_33_physical() {
+        let t = generate(33).unwrap();
+        let mut sim = simulate(&t.build, 1000).unwrap();
+        sim.sim.discard_recording();
+        let drive = |sim: &mut Sim, name: &str, value: u64| {
+            for (bit, &(x, y, z)) in t.inputs[name].iter().enumerate() {
+                if sim.powered(x, y, z).unwrap() != ((value >> bit) & 1 != 0) {
+                    sim.use_block(x, y, z);
+                }
+            }
+        };
+        let mask33 = (1u64 << 33) - 1;
+        for (ctl, a, b) in [
+            (0u64, 0xFFFF_FFFFu64, 1u64),
+            (0, 0x1234_5678, 0x8765_4321),
+            (1, 5, 3),
+            (1, 3, 5),
+            (1, 0, 0),
+            (1, 0, 0xFFFF_FFFF),
+            (1, 0x8000_0000, 0x7FFF_FFFF),
+            (2, 0xDEAD_BEEF, 0xCAFE_BABE),
+            (6, 0xDEAD_BEEF, 0xCAFE_BABE),
+        ] {
+            drive(&mut sim, "copy", ctl >> 2);
+            drive(&mut sim, "logic", ctl >> 1);
+            drive(&mut sim, "sub", ctl);
+            drive(&mut sim, "a", a);
+            drive(&mut sim, "b", b);
+            assert!(sim.settle(400));
+            let mut got = 0u64;
+            for (i, &(x, y, z)) in t.outputs["y"].iter().enumerate() {
+                let ss = sim.power(x, y, z);
+                assert!(matches!(ss, 0 | 14 | 15), "bit {i} ss={ss}");
+                got |= u64::from(ss > 0) << i;
+            }
+            let x = if ctl & 4 != 0 { 0 } else { a };
+            let z = if ctl & 1 != 0 { mask33 ^ b } else { b };
+            let want = if ctl & 2 != 0 {
+                x ^ z
+            } else {
+                x.wrapping_add(z).wrapping_add(ctl & 1) & mask33
+            };
+            assert_eq!(got, want, "ctl={ctl} a={a:#x} b={b:#x}");
+            if ctl == 1 {
+                // Bit 32 of SUB on 32-bit unsigned operands is exact SLTU (a < b)!
+                assert_eq!((got >> 32) & 1, u64::from(a < b));
             }
         }
     }

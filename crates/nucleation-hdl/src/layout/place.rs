@@ -977,6 +977,7 @@ impl Graph {
                         put(b, (1, y, z), "minecraft:lime_concrete")?;
                         put(b, (2, y - 1, z), "minecraft:lime_concrete")?;
                         put(b, (2, y, z), &repeater("east"))?;
+                        space.weak_sink(p);
                         nets.entry(net.clone()).or_default().sinks.push(p);
                         placement
                             .probes
@@ -1042,6 +1043,7 @@ impl Graph {
                     };
                     placement.probes.insert(format!("dff{k}.d"), d);
                     let clock_pin = f.at(c.input(clock));
+                    space.weak_sink(clock_pin);
                     clock_taps.push((clock_pin, f));
                     placement.probes.insert(
                         format!("dff{k}.clk"),
@@ -1061,6 +1063,14 @@ impl Graph {
                     }
                 }
                 nets.entry(n.clone()).or_default().sinks.push(p);
+                if c.halves.is_none()
+                    && c.b
+                        .cells
+                        .get(&(-2, 1, 3 * c.pitch * i as i32))
+                        .is_some_and(|s| s == &repeater("west"))
+                {
+                    space.weak_sink(p);
+                }
                 if c.halves.is_some() && i == 6 {
                     space.port(p, f.along((-1, 0, 0)));
                     space.port(p, f.along((0, 0, -1)));

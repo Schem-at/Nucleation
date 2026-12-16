@@ -164,8 +164,12 @@ impl Array {
         }
         Ok(())
     }
-    fn on(&mut self, (x, y, z): Point, state: &str) -> Result<(), HdlError> {
+    fn on_glass(&mut self, (x, y, z): Point, state: &str) -> Result<(), HdlError> {
         self.put((x, y - 1, z), GLASS)?;
+        self.put((x, y, z), state)
+    }
+    fn on(&mut self, (x, y, z): Point, state: &str) -> Result<(), HdlError> {
+        self.put((x, y - 1, z), SOLID)?;
         self.put((x, y, z), state)
     }
 
@@ -257,8 +261,8 @@ impl Array {
                 self.put((x, y, s * 5), SOLID)?;
                 self.put((x, y + 1, s * 5), DUST)?;
             } else {
-                self.on((x, y, s * 4), DUST)?;
-                self.on((x, y + 1, s * 5), DUST)?;
+                self.on_glass((x, y, s * 4), DUST)?;
+                self.on_glass((x, y + 1, s * 5), DUST)?;
             }
         }
         // A match lights the top torch. A solid, descending stair takes
@@ -280,9 +284,9 @@ impl Array {
             if i == 1 {
                 self.put((x, y - 1, s * 25), DUST)?;
             } else if i > 1 {
-                self.on((x, y - 1, s * 25), DUST)?;
+                self.on_glass((x, y - 1, s * 25), DUST)?;
             }
-            self.on((x, y, s * 26), DUST)?;
+            self.on_glass((x, y, s * 26), DUST)?;
             if t.out & (1 << i) != 0 {
                 self.on((x, y, s * 27), &diode)?;
             }

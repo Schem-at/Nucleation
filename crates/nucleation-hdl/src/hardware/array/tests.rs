@@ -359,3 +359,35 @@ fn folded_file_accepts_a_westbound_driver_on_each_data_contact() {
         h.s.run_gt(12);
     }
 }
+
+#[test]
+fn east_data_32x32_register_file_physical() {
+    let tile = generate(32, 32, 2, None, Packing::EastData).unwrap();
+    assert_eq!(tile.inputs["data"][0], (218, 0, 0));
+    assert_eq!(tile.inputs["data"][31], (218, 62, 0));
+    assert_eq!(tile.outputs["q0"][0], (218, 0, 6));
+    assert_eq!(tile.outputs["q1"][0], (218, 0, -6));
+    let mut h = Harness::from_tile(tile);
+    let cases = [
+        (0usize, 0xAAAA_5555usize),
+        (1, 0x5555_AAAA),
+        (15, 0xCAFE_BABE),
+        (30, 0x1234_5678),
+        (31, 0xDEAD_BEEF),
+    ];
+    for &(addr, val) in &cases {
+        h.write(addr, val);
+    }
+    // Verify all 5 written words plus an untouched word (2) read back cleanly on both ports:
+    for (idx, &(a0, v0)) in cases.iter().enumerate() {
+        let (a1, v1) = cases[cases.len() - 1 - idx];
+        h.set("read_addr0", a0);
+        h.set("read_addr1", a1);
+        h.settle();
+        assert_eq!(h.out("q0"), v0, "q0[{a0}]");
+        assert_eq!(h.out("q1"), v1, "q1[{a1}]");
+    }
+    h.set("read_addr0", 2);
+    h.settle();
+    assert_eq!(h.out("q0"), 0, "untouched word 2");
+}

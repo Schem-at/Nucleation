@@ -64,6 +64,8 @@ pub(super) struct Space {
     midpoints: FastMap<Point, u32>,
     /// Starting a descending wire requires a conductive block underneath it.
     glass_supports: FastSet<Point>,
+    /// Sinks that feed directly into a repeater (power >= 1 suffices).
+    weak_sinks: FastSet<Point>,
     escapes: FastMap<Point, Point>,
     port_mouths: FastMap<Point, Vec<u32>>,
     history: FastMap<Point, u16>,
@@ -123,15 +125,16 @@ type PartialRoute = (Vec<Tap>, Point, Vec<(Point, Point)>);
 fn advance((p, stairs, rem, depth): Tap, q: Point) -> Tap {
     let flat = p.1 == q.1;
     let chain = if flat { 0 } else { stairs + 1 };
-    if rem >= 4 {
+    if rem >= 3 {
         (q, chain, rem - 3, depth)
     } else {
-        (
-            q,
-            chain,
-            if flat { 14 } else { 11 },
-            depth.saturating_add(1),
-        )
+        let next_rem = if flat {
+            // Repeaters at i = 1, 2, or 3 leave available 13, 14, or 15.
+            13 + rem.clamp(0, 2)
+        } else {
+            11
+        };
+        (q, chain, next_rem, depth.saturating_add(1))
     }
 }
 
@@ -218,6 +221,11 @@ impl Space {
     pub fn port(&mut self, p: Point, inside: Point) {
         self.occupied.insert(p, FIXED);
         self.dirs.insert((p, inside.0, inside.2), FIXED);
+    }
+
+    /// Mark a sink whose inward port is a repeater so power >= 1 suffices.
+    pub fn weak_sink(&mut self, p: Point) {
+        self.weak_sinks.insert(p);
     }
 
     pub fn escape(&mut self, p: Point, dx: i32) {
@@ -663,7 +671,9 @@ impl Space {
         let mut all_edges = Vec::new();
         let mut wire_edges = Vec::new();
         if let Some(&exit) = self.escapes.get(&source) {
-            tree = vec![(exit, 0, (init_rem - 3).max(0), 0u8)];
+            let mut tap = advance((source, 0, init_rem, 0), exit);
+            tap.1 = 0;
+            tree = vec![tap];
             all_edges.push((source, exit));
         }
         let mut trunk = self.trunks.get(label).copied();
@@ -855,6 +865,7 @@ impl Space {
                 label,
                 &rn,
                 self.trunks.get(label).copied(),
+                &self.weak_sinks,
                 &mut delays,
             )?;
         }
@@ -868,17 +879,32 @@ fn emit_net(
     label: &str,
     rn: &RoutedNet,
     trunk: Option<Trunk>,
+    weak_sinks: &FastSet<Point>,
     delays: &mut HashMap<Point, u32>,
 ) -> Result<(), HdlError> {
     let shift = |p| trunk.map_or(0, |t| t.shift(p));
-    let mut need = rn.sinks.iter().map(|&p| (p, 1)).collect::<FastMap<_, _>>();
+    let sink_set: FastSet<Point> = rn.sinks.iter().copied().collect();
+    let mut outgoing: FastMap<Point, (u32, Point)> = FastMap::default();
+    for &(p, q) in &rn.all_edges {
+        outgoing
+            .entry(p)
+            .and_modify(|e| e.0 += 1)
+            .or_insert((1, q));
+    }
+    let mut need = rn
+        .sinks
+        .iter()
+        .map(|&p| (p, i32::from(!weak_sinks.contains(&p))))
+        .collect::<FastMap<_, _>>();
     for &(p, q) in rn.all_edges.iter().rev() {
+        let need_q = need.get(&q).copied().unwrap_or(0);
         let n = if p.1 == q.1 {
-            // On the way out of a packed run one extra dust precedes
-            // the first possible repeater. Propagate that requirement back.
-            1 + i32::from(shift(p) != 0 && shift(q) == 0)
+            // A repeater at i = 1 needs power >= 1 at p (available >= 0) and
+            // leaves available = 13 at q. Exiting a packed run adds one elbow
+            // dust before i = 1; needing > 13 at q requires i = 2 instead.
+            i32::from(shift(p) != 0 && shift(q) == 0) + i32::from(need_q > 13)
         } else {
-            3 + need.get(&q).copied().unwrap_or(0)
+            3 + need_q
         };
         let a = need.entry(p).or_insert(0);
         *a = n.max(*a);
@@ -893,13 +919,38 @@ fn emit_net(
         let (a, b) = (shift(p), shift(q));
         // The router owns a three-block lattice. Bend one block at
         // each inner elbow, keeping the outer endpoints on the lattice.
-        // Only the middle of a straight lattice edge can hold a repeater.
         let turn = a != b;
         let lateral = if turn { 0 } else { a };
-        let refresh =
-            p.1 == q.1 && remaining < 3 + i32::from(turn) + need.get(&q).copied().unwrap_or(0);
         let first = if turn && a != 0 { 0 } else { 1 };
         let last = if turn && b != 0 { 4 } else { 3 };
+        let steps = last - first + 1;
+        let need_q = need.get(&q).copied().unwrap_or(0);
+        let refresh = p.1 == q.1 && remaining < steps + need_q;
+        // A repeater can sit at i = 3 (the lattice vertex q) when q is a
+        // strictly collinear, flat, non-branching pass-through point.
+        let can_rep_at_q = p.1 == q.1
+            && !turn
+            && !sink_set.contains(&q)
+            && q != rn.source
+            && trunk.is_none_or(|t| q != t.start && q != t.finish)
+            && outgoing.get(&q).is_some_and(|&(deg, r)| {
+                deg == 1
+                    && r.1 == q.1
+                    && r.0 - q.0 == step.0
+                    && r.2 - q.2 == step.2
+                    && shift(q) == shift(r)
+            });
+        // Place the repeater as late as signal strength allows (i = 3, 2, or 1)
+        // to maximize downstream reach up to the full 15-dust / 16-block pitch.
+        let rep_pos = if !refresh {
+            None
+        } else if can_rep_at_q && remaining >= 3 - first {
+            Some(3)
+        } else if remaining >= 2 - first {
+            Some(2)
+        } else {
+            Some(1)
+        };
         for i in first..=last {
             let pos = if i == 4 {
                 offset(grid.at(q), (b, 0, 0))
@@ -913,7 +964,7 @@ fn emit_net(
                 };
                 offset(grid.at(p), (lateral + i * step.0, dy, i * step.2))
             };
-            let rep = if refresh && i == 2 {
+            let rep = if rep_pos == Some(i) {
                 remaining = 15;
                 Some(match (step.0, step.2) {
                     (1, 0) => "west",
@@ -1239,6 +1290,57 @@ mod tests {
                 }
             }
             state[changed] = !state[changed];
+        }
+    }
+
+    #[cfg(feature = "mc-tick")]
+    #[test]
+    fn long_flat_run_reaches_full_sixteen_block_repeater_pitch() {
+        // 60 blocks (20 lattice edges) from (1,0,0) to (21,0,0) uses only 3 repeaters
+        // (at x = 18, 34, 50 — exact 16-block pitch = 15 dust + 1 repeater), and
+        // still isolates a repeater sitting above a lit redstone torch via glass.
+        let mut s = Space::default();
+        let mut b = Build::default();
+        let source = (1, 0, 0);
+        let sink = (21, 0, 0);
+        s.port(source, (-1, 0, 0));
+        s.port(sink, (1, 0, 0));
+        // Put a lit torch 2 blocks underneath the first repeater site (x = 18).
+        put(
+            &mut b,
+            (18, -2, 0),
+            "minecraft:redstone_wall_torch[facing=south,lit=true]",
+        )
+        .unwrap();
+        put(&mut b, (18, -2, -1), "minecraft:stone").unwrap();
+        put(
+            &mut b,
+            (0, 0, 0),
+            "minecraft:lever[face=wall,facing=west,powered=false]",
+        )
+        .unwrap();
+        put(&mut b, (1, 0, 0), "minecraft:cyan_concrete").unwrap();
+        put(&mut b, (2, -1, 0), "minecraft:cyan_concrete").unwrap();
+        put(&mut b, (2, 0, 0), &repeater("west")).unwrap();
+        let delays = s
+            .route_all(&mut b, &[("bus".into(), net(source, &[sink]))])
+            .unwrap();
+        let reps: Vec<i32> = (3..=63)
+            .filter(|&x| b.cells[&(x, 0, 0)].starts_with("minecraft:repeater"))
+            .collect();
+        assert_eq!(reps, vec![18, 34, 50]);
+        assert_eq!(delays[&sink], 3);
+        assert_eq!(b.cells[&(18, -1, 0)], "minecraft:glass");
+        let mut sim = crate::verify::simulate(&b, 500).unwrap();
+        assert_eq!(sim.power(63, 0, 0), 0);
+        // Rising and falling edges arrive at exact tick = 2 (input rep) + 2 * 3 = 8 gt.
+        for expected in [true, false] {
+            sim.use_block(0, 0, 0);
+            for tick in 1..=12 {
+                sim.run_gt(1);
+                let want = if tick >= 8 { expected } else { !expected };
+                assert_eq!(sim.on(63, 0, 0), want, "expected={expected}, tick={tick}");
+            }
         }
     }
 }

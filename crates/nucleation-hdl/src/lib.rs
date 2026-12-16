@@ -39,6 +39,7 @@ pub mod hardware;
 mod layout;
 pub mod logic;
 pub mod pla;
+pub mod routing;
 pub mod seq;
 #[cfg(feature = "mc-tick")]
 pub mod verify;
@@ -46,8 +47,10 @@ pub mod verify;
 use std::collections::HashMap;
 
 pub use hardware::{
-    Alu, Banked, Cache, ControlRom, Hardware, Lookup, Memory, Multiplier, Oscillator, Parallel,
-    RegisterStrip, ShiftDisplay, Tile, VerticalBus,
+    Alu, Banked, BarrelDisplay, BarrelShifter, Bitwise, Cache, CachePhys, ControlRom, FwdMux,
+    FwdMux32, Hardware, InlineImmGen32, Lookup, Memory, MmioBarrelDisplay64, MmioDisplay64, Mul32,
+    Multiplier, Oscillator, Parallel, PipelineReg, RegEq5, RegisterStrip, ShiftDisplay, Tile,
+    VerticalBus, WordMux,
 };
 pub use layout::{
     compile_blif_with_layout, plan_blif, plan_lanes, plan_lanes_rear, BusRun, Candidate, CellSite,
