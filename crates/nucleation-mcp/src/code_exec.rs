@@ -32,11 +32,13 @@ pub fn run_js_exec(
 ) -> Result<Value, String> {
     use rquickjs::{CatchResultExt, Context, Function, Runtime};
 
-    let pre_snap = if atomic {
-        Some(sessions.with_ws(workspace, |ws| Ok(ws.capture_snapshot()))?)
-    } else {
-        None
-    };
+    if atomic && !sessions.deferred {
+        return registry
+            .transaction(sessions, workspace, "exec", true, |tx| {
+                run_js_exec(registry, tx, workspace, code, true, timeout_ms, cancel)
+            })
+            .map_err(|e| format!("{e} (workspace rolled back atomically)"));
+    }
 
     let rt = Runtime::new().map_err(|e| format!("QuickJS init: {e}"))?;
     rt.set_memory_limit(32 * 1024 * 1024); // 32 MB strict sandbox cap
@@ -62,6 +64,8 @@ pub fn run_js_exec(
     let call_count_host = call_count.clone();
     let logs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let logs_host = logs.clone();
+    let failure = Arc::new(std::sync::OnceLock::new());
+    let host_failure = failure.clone();
 
     let eval_res: Result<Value, String> = ctx.with(|ctx| {
         let globals = ctx.globals();
@@ -78,7 +82,10 @@ pub fn run_js_exec(
             };
             match reg_clone.invoke(&sess_clone, &ws_name, &op, &args, false) {
                 Ok(val) => json!({ "__nuc_ok": val }).to_string(),
-                Err(e) => json!({ "__nuc_err": e }).to_string(),
+                Err(e) => {
+                    if atomic {let _=host_failure.set(e.clone());}
+                    json!({ "__nuc_err": e }).to_string()
+                },
             }
         })
         .map_err(|e| format!("bind __nuc_call: {e}"))?;
@@ -140,12 +147,8 @@ pub fn run_js_exec(
 
     match eval_res {
         Ok(value) => {
-            if let Some(snap) = pre_snap {
-                let _ = sessions.with_ws_mut(workspace, |ws| {
-                    ws.undo.push(snap);
-                    ws.redo.clear();
-                    Ok(())
-                });
+            if let Some(e) = failure.get() {
+                return Err(e.clone());
             }
             let summary = sessions.with_ws(workspace, |ws| Ok(ws.summary_json()))?;
             let captured_logs = logs.lock().unwrap().clone();
@@ -157,17 +160,7 @@ pub fn run_js_exec(
                 "workspace": summary
             }))
         }
-        Err(e) => {
-            if let Some(snap) = pre_snap {
-                let _ = sessions.with_ws_mut(workspace, |ws| {
-                    ws.restore_snapshot(snap);
-                    Ok(())
-                });
-                Err(format!("{e} (workspace rolled back atomically)"))
-            } else {
-                Err(e)
-            }
-        }
+        Err(e) => Err(e),
     }
 }
 
@@ -207,7 +200,10 @@ pub fn validate_generator_js(code: &str) -> Result<(), String> {
 
 #[cfg(not(feature = "code-js"))]
 pub fn validate_generator_js(_code: &str) -> Result<(), String> {
-    Err("JS generator runtime is compiled out; rebuild nucleation-mcp with feature `code-js`".into())
+    Err(
+        "JS generator runtime is compiled out; rebuild nucleation-mcp with feature `code-js`"
+            .into(),
+    )
 }
 
 /// Execute a dynamic tile generator JS script inside a sandboxed QuickJS runtime with
@@ -228,8 +224,8 @@ pub fn run_generator_js(code: &str, params: &Value) -> Result<Value, String> {
     rt.set_interrupt_handler(Some(Box::new(move || Instant::now() > deadline)));
 
     let ctx = Context::full(&rt).map_err(|e| format!("QuickJS context: {e}"))?;
-    let params_json = serde_json::to_string(params)
-        .map_err(|e| format!("serialize generator params: {e}"))?;
+    let params_json =
+        serde_json::to_string(params).map_err(|e| format!("serialize generator params: {e}"))?;
 
     ctx.with(|ctx| {
         let globals = ctx.globals();
@@ -265,5 +261,8 @@ pub fn run_generator_js(code: &str, params: &Value) -> Result<Value, String> {
 
 #[cfg(not(feature = "code-js"))]
 pub fn run_generator_js(_code: &str, _params: &Value) -> Result<Value, String> {
-    Err("JS generator runtime is compiled out; rebuild nucleation-mcp with feature `code-js`".into())
+    Err(
+        "JS generator runtime is compiled out; rebuild nucleation-mcp with feature `code-js`"
+            .into(),
+    )
 }

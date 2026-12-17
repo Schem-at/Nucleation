@@ -95,22 +95,7 @@ pub fn register(reg: &mut OpRegistry) {
             }
             sessions.with_ws_mut(ws_id, |ws| {
                 let count = parsed.len();
-                if ws.kind == WorkspaceKind::Hdl {
-                    let hdl = ws.hdl.as_mut().ok_or("missing HDL state")?;
-                    for ((x, y, z), st) in parsed {
-                        if st == "minecraft:air" {
-                            hdl.router.tile.build.cells.remove(&(x, y, z));
-                        } else {
-                            hdl.router.tile.build.cells.insert((x, y, z), st);
-                        }
-                    }
-                } else {
-                    for ((x, y, z), st) in parsed {
-                        ws.schematic
-                            .set_block_from_string(x, y, z, &st)
-                            .map_err(|e| format!("set ({x},{y},{z})={st}: {e}"))?;
-                    }
-                }
+                for (pos,st) in parsed { ws.put(pos,&st)?; }
                 Ok(json!({ "updated": count }))
             })
         }),
@@ -139,7 +124,7 @@ pub fn register(reg: &mut OpRegistry) {
             let st = args.get("state").and_then(Value::as_str).ok_or("missing `state`")?;
             let lo = (a.0.min(b.0), a.1.min(b.1), a.2.min(b.2));
             let hi = (a.0.max(b.0), a.1.max(b.1), a.2.max(b.2));
-            let vol = (hi.0 - lo.0 + 1) as i64 * (hi.1 - lo.1 + 1) as i64 * (hi.2 - lo.2 + 1) as i64;
+            let vol = (hi.0 as i128-lo.0 as i128+1)*(hi.1 as i128-lo.1 as i128+1)*(hi.2 as i128-lo.2 as i128+1);
             if vol > 500_000 {
                 return Err(format!("cuboid volume {vol} exceeds 500,000-block safety cap"));
             }
@@ -148,18 +133,7 @@ pub fn register(reg: &mut OpRegistry) {
                 for x in lo.0..=hi.0 {
                     for y in lo.1..=hi.1 {
                         for z in lo.2..=hi.2 {
-                            if ws.kind == WorkspaceKind::Hdl {
-                                let hdl = ws.hdl.as_mut().ok_or("missing HDL state")?;
-                                if st == "minecraft:air" {
-                                    hdl.router.tile.build.cells.remove(&(x, y, z));
-                                } else {
-                                    hdl.router.tile.build.cells.insert((x, y, z), st.to_string());
-                                }
-                            } else {
-                                ws.schematic
-                                    .set_block_from_string(x, y, z, st)
-                                    .map_err(|e| format!("fill ({x},{y},{z}): {e}"))?;
-                            }
+                            ws.put((x,y,z),st)?;
                             n += 1;
                         }
                     }
@@ -227,10 +201,10 @@ pub fn register(reg: &mut OpRegistry) {
             "properties": {
                 "min": { "type": "array", "items": { "type": "integer" }, "minItems": 3, "maxItems": 3 },
                 "max": { "type": "array", "items": { "type": "integer" }, "minItems": 3, "maxItems": 3 },
-                "limit": { "type": "integer", "default": 200 }
+                "cursor":{"type":"string"}, "limit": { "type": "integer", "default": 200 }
             }
         }),
-        ts_sig: "(args: { min: P3; max: P3; limit?: number }): { total_in_box: number; blocks: any[] }",
+        ts_sig: "(args: { min: P3; max: P3; cursor?: string; limit?: number }): { total_in_box: number; next_cursor: string|null; blocks: any[] }",
         handler: Arc::new(|sessions, ws_id, args| {
             let a = parse_p3(args.get("min").ok_or("missing `min`")?, "min")?;
             let b = parse_p3(args.get("max").ok_or("missing `max`")?, "max")?;
@@ -238,26 +212,22 @@ pub fn register(reg: &mut OpRegistry) {
             let lo = (a.0.min(b.0), a.1.min(b.1), a.2.min(b.2));
             let hi = (a.0.max(b.0), a.1.max(b.1), a.2.max(b.2));
             sessions.with_ws(ws_id, |ws| {
-                let build = ws.materialized_build();
-                let mut total = 0usize;
-                let mut blocks = Vec::new();
-                for (&(x, y, z), st) in &build.cells {
-                    if x >= lo.0 && x <= hi.0 && y >= lo.1 && y <= hi.1 && z >= lo.2 && z <= hi.2 {
-                        total += 1;
-                        if blocks.len() < limit {
-                            blocks.push(json!({
-                                "pos": [x, y, z],
-                                "state": st,
-                                "label": build.labels.get(&(x, y, z))
-                            }));
-                        }
-                    }
-                }
-                Ok(json!({
-                    "total_in_box": total,
-                    "returned": blocks.len(),
-                    "blocks": blocks
-                }))
+                let offset=match args.get("cursor").and_then(Value::as_str) {
+                    None=>0,Some(c)=>{let (rev,n)=c.split_once(':').ok_or("invalid cursor")?;
+                    if rev!=ws.revision.to_string(){return Err("stale cursor: workspace changed".into());}
+                    n.parse::<usize>().map_err(|_|"invalid cursor")?}
+                };
+                if limit==0{return Err("limit must be positive".into())}
+                let mut total=0;let mut blocks=Vec::new();
+                ws.visit_box(lo,hi,|p,state|{
+                 if total>=offset && blocks.len()<limit{
+                    let label=ws.hdl.as_ref().and_then(|h|h.router.tile.build.labels.get(&p));
+                    blocks.push(json!({"pos":p,"state":state,"label":label}));
+                 }
+                 total+=1;
+                });
+                let next=offset.saturating_add(blocks.len());
+                Ok(json!({"total_in_box":total,"blocks":blocks,"returned":blocks.len(),"next_cursor":(next<total).then(||format!("{}:{}",ws.revision,next))}))
             })
         }),
     });
@@ -417,18 +387,7 @@ pub fn register(reg: &mut OpRegistry) {
                     let tx = x + offset.0;
                     let ty = y + offset.1;
                     let tz = z + offset.2;
-                    if ws.kind == WorkspaceKind::Hdl {
-                        let hdl = ws.hdl.as_mut().ok_or("missing HDL state")?;
-                        hdl.router
-                            .tile
-                            .build
-                            .cells
-                            .insert((tx, ty, tz), st.clone());
-                    } else {
-                        ws.schematic
-                            .set_block_from_string(tx, ty, tz, st)
-                            .map_err(|e| format!("paste ({tx},{ty},{tz})={st}: {e}"))?;
-                    }
+                    ws.put((tx,ty,tz),st)?;
                     pasted += 1;
                 }
                 ws.dependencies.push(WorkspaceDependency {

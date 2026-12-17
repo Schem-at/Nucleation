@@ -1,3 +1,4 @@
+pub mod contour;
 pub mod brushes;
 pub mod distance_field;
 pub mod enums;

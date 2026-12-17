@@ -1,3 +1,4 @@
+import { decodeSection } from "./section";
 import type {
   BlockProbeResult,
   ChunkBlocksResponse,
@@ -80,11 +81,14 @@ export async function getChunkBlocks(
   cy: number,
   cz: number,
   live: boolean,
+  signal?: AbortSignal,
 ): Promise<ChunkBlocksResponse> {
-  const qs = live ? "?live=1" : "";
-  return fetchJson<ChunkBlocksResponse>(
-    `/api/workspaces/${encodeURIComponent(workspaceId)}/chunks/${cx}/${cy}/${cz}${qs}`,
-  );
+  const path = `/api/workspaces/${encodeURIComponent(workspaceId)}/chunks/${cx}/${cy}/${cz}`;
+  const response = await fetch(path + "?format=binary" + (live ? "&live=1" : ""), { signal, cache: "no-store" });
+  if (!response.ok) throw new Error("Section download failed (HTTP " + response.status + ")");
+  // Older servers ignore unrecognized formats and send the JSON equivalent.
+  if (response.headers.get("content-type")?.includes("json")) return response.json();
+  return decodeSection(await response.arrayBuffer(), workspaceId, [cx, cy, cz]);
 }
 
 export async function inspectBlock(

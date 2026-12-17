@@ -28,9 +28,9 @@ import type {
   ProjectNote,
   ServerStats,
   ToolCallRecord,
-  WorkspaceEvent,
   WorkspaceSummary,
 } from "./types";
+import type { TerrainListener } from "./terrain";
 
 type MobileSheet = "none" | "projects" | "playground" | "history" | "stats" | "notes";
 
@@ -57,7 +57,7 @@ export function App() {
   const [history, setHistory] = useState<ToolCallRecord[]>([]);
   const [stats, setStats] = useState<ServerStats | null>(null);
   const [notes, setNotes] = useState<ProjectNote[]>([]);
-  const [latestEvent, setLatestEvent] = useState<WorkspaceEvent | null>(null);
+  const terrainListener = useRef<TerrainListener | null>(null);
   const [watchesByWs, setWatchesByWs] = useState<
     Record<string, Record<string, { value: number; hex: string; width: number }>>
   >({});
@@ -103,14 +103,12 @@ export function App() {
 
   const refreshMetadata = useCallback(async () => {
     try {
-      const [wsList, srvStats, hist, noteList] = await Promise.all([
+      const [wsList, hist, noteList] = await Promise.all([
         listWorkspaces(),
-        getStats(),
         getHistory(150),
         getNotes(100),
       ]);
       setWorkspaces(wsList);
-      setStats(srvStats);
       setHistory(hist);
       setNotes(noteList);
       setSelectedId((prev) => {
@@ -124,10 +122,26 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    void refreshMetadata();
-    const poll = setInterval(() => void refreshMetadata(), 5000);
-    return () => clearInterval(poll);
+    let stopped = false;
+    let timer: number;
+    async function poll() {
+      if (!document.hidden) {
+        await refreshMetadata();
+        // /stats also walks every workspace. Give the terrain request priority.
+        if (stopped) return;
+        timer = window.setTimeout(async () => {
+          if (!document.hidden) await getStats().then(setStats).catch(() => {});
+          if (!stopped) timer = window.setTimeout(poll, 10000);
+        }, 5000);
+      } else if (!stopped) {
+        timer = window.setTimeout(poll, 5000);
+      }
+    }
+    void poll();
+    return () => { stopped = true; window.clearTimeout(timer); };
   }, [refreshMetadata]);
+
+  const selectedWs = workspaces.find((w) => w.id === selectedId) ?? null;
 
   useEffect(() => {
     if (!selectedId) {
@@ -137,12 +151,14 @@ export function App() {
     void getLineage(selectedId)
       .then(setLineage)
       .catch(() => setLineage(null));
-  }, [selectedId, workspaces]);
+  }, [selectedId, selectedWs?.revision, workspaces.length]);
 
   useEffect(() => {
+    let opened = false;
     return subscribeEvents(
       (ev) => {
-        setLatestEvent(ev);
+        // Deliver every patch, even if React batches multiple SSE events into one render.
+        terrainListener.current?.(ev);
         if (ev.event === "tool_call_completed") {
           setHistory((prev) => [ev.record, ...prev].slice(0, 200));
           if (ev.record.workspace) {
@@ -193,11 +209,13 @@ export function App() {
           void refreshMetadata();
         }
       },
-      setConnected,
+      (connected) => {
+        setConnected(connected);
+        if (connected && opened) terrainListener.current?.(null);
+        if (connected) opened = true;
+      },
     );
   }, [refreshMetadata]);
-
-  const selectedWs = workspaces.find((w) => w.id === selectedId) ?? null;
 
   useEffect(() => {
     if (liveMode && !selectedWs?.sim.loaded) {
@@ -516,7 +534,7 @@ export function App() {
         onSetSimBus={handleSetSimBus}
         onImportFile={handleImportFile}
         onExportWorkspace={handleExportWorkspace}
-        latestEvent={latestEvent}
+        terrainListener={terrainListener}
         watches={selectedId ? (watchesByWs[selectedId] ?? {}) : {}}
       />
 

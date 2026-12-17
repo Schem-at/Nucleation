@@ -19,10 +19,7 @@ use crate::protocol::{
     ToolCallResult, ToolDef, ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND,
 };
 use crate::registry::OpRegistry;
-use crate::session::{
-    compute_cell_delta, SessionManager, Workspace, WorkspaceEvent, WorkspaceKind,
-    INLINE_PATCH_LIMIT,
-};
+use crate::session::{SessionManager, Workspace, WorkspaceEvent, WorkspaceKind};
 use crate::skills;
 use crate::tasks::TaskManager;
 
@@ -298,7 +295,7 @@ impl McpServer {
                         "agent_id": { "type": "string", "description": "Optional agent filter for kind='history'" },
                         "topic": { "type": "string", "description": "Optional topic filter for kind='notes'" },
                         "live": { "type": "boolean", "default": false, "description": "Use live mc-tick sim cells for kind='chunks'" },
-                        "limit": { "type": "integer", "default": 100 }
+                        "limit": { "type": "integer", "default": 100 }, "cursor":{"type":"string"}
                     }
                 }),
                 annotations: Some(json!({ "readOnlyHint": true, "openWorldHint": false })),
@@ -484,15 +481,9 @@ impl McpServer {
                 .map(|s| s.name.to_string()),
         };
 
-        let (rev_before, cells_before) = tracked_ws
+        let rev_before = tracked_ws
             .as_deref()
-            .and_then(|wid| {
-                self.sessions
-                    .with_ws(wid, |w| Ok((w.revision, w.snapshot_cells())))
-                    .ok()
-            })
-            .map(|(r, c)| (Some(r), Some(c)))
-            .unwrap_or((None, None));
+            .and_then(|wid| self.sessions.with_ws(wid, |w| Ok(w.revision)).ok());
 
         let outcome: Result<(String, Value), String> = match name {
             "workspace" => self.tool_workspace(args, ctx),
@@ -586,14 +577,11 @@ impl McpServer {
             .and_then(|wid| {
                 self.sessions
                     .with_ws(wid, |w| {
-                        let dirty = cells_before
-                            .as_ref()
-                            .map(|before| {
-                                compute_cell_delta(before, &w.snapshot_cells(), INLINE_PATCH_LIMIT)
-                                    .dirty_chunks
-                                    .len()
-                            })
-                            .unwrap_or(0);
+                        let dirty = if rev_before != Some(w.revision) {
+                            w.last_dirty
+                        } else {
+                            0
+                        };
                         Ok((w.revision, w.block_count(), dirty))
                     })
                     .ok()
@@ -698,9 +686,16 @@ impl McpServer {
                     let snap = ws.undo.pop().ok_or("undo stack is empty")?;
                     let cur = ws.capture_snapshot();
                     ws.redo.push(cur);
+                    let next = ws.revision + 1;
                     ws.restore_snapshot(snap);
+                    ws.revision = next;
                     Ok(ws.summary_json())
                 })?;
+                self.sessions.emit(WorkspaceEvent::SnapshotRestored {
+                    id: id.into(),
+                    rev: v["revision"].as_u64().unwrap_or_default(),
+                    label: "undo".into(),
+                });
                 self.sessions.persist_if_configured();
                 Ok((format!("undid last edit on {id:?}"), v))
             }
@@ -709,9 +704,16 @@ impl McpServer {
                     let snap = ws.redo.pop().ok_or("redo stack is empty")?;
                     let cur = ws.capture_snapshot();
                     ws.undo.push(cur);
+                    let next = ws.revision + 1;
                     ws.restore_snapshot(snap);
+                    ws.revision = next;
                     Ok(ws.summary_json())
                 })?;
+                self.sessions.emit(WorkspaceEvent::SnapshotRestored {
+                    id: id.into(),
+                    rev: v["revision"].as_u64().unwrap_or_default(),
+                    label: "redo".into(),
+                });
                 self.sessions.persist_if_configured();
                 Ok((format!("redid edit on {id:?}"), v))
             }
@@ -740,7 +742,9 @@ impl McpServer {
                         .ok_or_else(|| format!("unknown snapshot {label:?}"))?
                         .clone_snap();
                     ws.push_undo();
+                    let next = ws.revision + 1;
                     ws.restore_snapshot(snap);
+                    ws.revision = next;
                     Ok((ws.summary_json(), ws.revision))
                 })?;
                 self.sessions.emit(WorkspaceEvent::SnapshotRestored {

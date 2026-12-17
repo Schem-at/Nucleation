@@ -415,6 +415,8 @@ impl LiveSimState {
 
 /// Immutable workspace snapshot for instant undo/redo, rollback, and named checkpoints.
 pub struct WorkspaceSnapshot {
+    pub dependencies: Vec<WorkspaceDependency>,
+    pub(crate) scene: crate::domains::scene::Scene,
     pub revision: u64,
     pub kind: WorkspaceKind,
     pub schematic: UniversalSchematic,
@@ -424,6 +426,8 @@ pub struct WorkspaceSnapshot {
 impl WorkspaceSnapshot {
     pub fn clone_snap(&self) -> Self {
         Self {
+            dependencies: self.dependencies.clone(),
+            scene: self.scene.clone(),
             revision: self.revision,
             kind: self.kind,
             schematic: self.schematic.clone(),
@@ -486,12 +490,18 @@ pub enum WorkspaceEvent {
     },
 }
 
-const MAX_UNDO: usize = 32;
+pub(crate) const MAX_UNDO: usize = 32;
 const MAX_HISTORY: usize = 1000;
 const MAX_NOTES: usize = 500;
 
 /// One named interactive Nucleation workspace.
 pub struct Workspace {
+    pub(crate) managed: bool,
+    pub(crate) index: std::sync::OnceLock<crate::index::Index>,
+    pub(crate) writes: BTreeSet<Point>,
+    pub(crate) last_dirty: usize,
+    pub(crate) edit_start: Option<WorkspaceSnapshot>,
+    pub(crate) full_delta: bool,
     pub id: String,
     pub kind: WorkspaceKind,
     pub revision: u64,
@@ -507,6 +517,7 @@ pub struct Workspace {
     pub redo: Vec<WorkspaceSnapshot>,
     pub checkpoints: BTreeMap<String, WorkspaceSnapshot>,
     pub dependencies: Vec<WorkspaceDependency>,
+    pub(crate) scene: crate::domains::scene::Scene,
 }
 
 impl Workspace {
@@ -535,6 +546,13 @@ impl Workspace {
             redo: Vec::new(),
             checkpoints: BTreeMap::new(),
             dependencies: Vec::new(),
+            scene: Default::default(),
+            managed: false,
+            index: Default::default(),
+            writes: Default::default(),
+            last_dirty: 0,
+            edit_start: None,
+            full_delta: false,
         }
     }
 
@@ -557,11 +575,31 @@ impl Workspace {
             redo: Vec::new(),
             checkpoints: BTreeMap::new(),
             dependencies: Vec::new(),
+            scene: Default::default(),
+            managed: false,
+            index: Default::default(),
+            writes: Default::default(),
+            last_dirty: 0,
+            edit_start: None,
+            full_delta: false,
+        }
+    }
+
+    pub(crate) fn into_snapshot(self) -> WorkspaceSnapshot {
+        WorkspaceSnapshot {
+            revision: self.revision,
+            kind: self.kind,
+            schematic: self.schematic,
+            hdl: self.hdl,
+            dependencies: self.dependencies,
+            scene: self.scene,
         }
     }
 
     pub fn capture_snapshot(&self) -> WorkspaceSnapshot {
         WorkspaceSnapshot {
+            dependencies: self.dependencies.clone(),
+            scene: self.scene.clone(),
             revision: self.revision,
             kind: self.kind,
             schematic: self.schematic.clone(),
@@ -579,6 +617,9 @@ impl Workspace {
     }
 
     pub fn restore_snapshot(&mut self, snap: WorkspaceSnapshot) {
+        self.index.take();
+        self.dependencies = snap.dependencies;
+        self.scene = snap.scene;
         self.revision = snap.revision;
         self.kind = snap.kind;
         self.schematic = snap.schematic;
@@ -600,6 +641,9 @@ impl Workspace {
     /// List all occupied 16×16×16 chunks with block counts and SHA-256 content hashes
     /// for progressive streaming / dirty-chunk synchronization in external viewers.
     pub fn chunks_index_json(&self, use_live_sim: bool) -> Value {
+        if !use_live_sim || self.sim.is_none() {
+            return self.with_index(|i| i.json(self));
+        }
         let cells = if use_live_sim {
             self.sim
                 .as_ref()
@@ -645,29 +689,67 @@ impl Workspace {
         })
     }
 
+    /// Match materialized_build's last non-air region wins rule, without building
+    /// or stringifying a complete world for a single probe or terrain section.
+    pub fn cell_state(&self, x: i32, y: i32, z: i32, live: bool) -> Option<String> {
+        if let Some(sim) = self.sim.as_ref().filter(|_| live) {
+            let (ox, oy, oz) = sim.offset;
+            let pos = Pos::new(x.checked_sub(ox)?, y.checked_sub(oy)?, z.checked_sub(oz)?);
+            let state = sim.sim.registry().descriptor(sim.sim.world().get(pos))?;
+            return (state != "minecraft:air").then(|| state.to_owned());
+        }
+        if let Some(h) = self
+            .hdl
+            .as_ref()
+            .filter(|_| self.kind == WorkspaceKind::Hdl)
+        {
+            return h.router.tile.build.cells.get(&(x, y, z)).cloned();
+        }
+        std::iter::once(&self.schematic.default_region)
+            .chain(self.schematic.other_regions.values())
+            .filter_map(|region| region.get_block(x, y, z))
+            .filter(|bs| bs.name.as_str() != "minecraft:air")
+            .last()
+            .map(ToString::to_string)
+    }
+
+    pub(crate) fn chunk_cells(
+        &self,
+        cx: i32,
+        cy: i32,
+        cz: i32,
+        live: bool,
+    ) -> impl Iterator<Item = (Point, String)> + '_ {
+        // Out-of-range chunk indices have no representable world coordinates.
+        fn coords(chunk: i32) -> impl Iterator<Item = i32> {
+            chunk
+                .checked_mul(16)
+                .into_iter()
+                .flat_map(|lo| lo..=lo + 15)
+        }
+        coords(cx).flat_map(move |x| {
+            coords(cy).flat_map(move |y| {
+                coords(cz).filter_map(move |z| {
+                    self.cell_state(x, y, z, live)
+                        .map(|state| ((x, y, z), state))
+                })
+            })
+        })
+    }
+
     /// Return all non-air blocks within one 16×16×16 chunk formatted for `WorldModel` / `SchematicViewer`.
     pub fn chunk_blocks_json(&self, cx: i32, cy: i32, cz: i32, use_live_sim: bool) -> Value {
-        let cells = if use_live_sim {
-            self.sim
-                .as_ref()
-                .map(LiveSimState::snapshot_cells)
-                .unwrap_or_else(|| self.snapshot_cells())
-        } else {
-            self.snapshot_cells()
-        };
         let mut blocks = Vec::new();
-        for (&(x, y, z), st) in &cells {
-            if chunk_of(x, y, z) == [cx, cy, cz] {
-                let (name, properties) = parse_block_state_parts(st);
-                if let Some(name) = name {
-                    blocks.push(BlockPatchEntry {
-                        x,
-                        y,
-                        z,
-                        name: Some(name),
-                        properties,
-                    });
-                }
+        for ((x, y, z), state) in self.chunk_cells(cx, cy, cz, use_live_sim) {
+            let (name, properties) = parse_block_state_parts(&state);
+            if name.is_some() {
+                blocks.push(BlockPatchEntry {
+                    x,
+                    y,
+                    z,
+                    name,
+                    properties,
+                });
             }
         }
         json!({
@@ -687,22 +769,12 @@ impl Workspace {
         cz: i32,
         use_live_sim: bool,
     ) -> Result<UniversalSchematic, String> {
-        let cells = if use_live_sim {
-            self.sim
-                .as_ref()
-                .map(LiveSimState::snapshot_cells)
-                .unwrap_or_else(|| self.snapshot_cells())
-        } else {
-            self.snapshot_cells()
-        };
         let mut schem = UniversalSchematic::new(format!("{}_chunk_{cx}_{cy}_{cz}", self.id));
         schem.metadata.mc_version = Some(nucleation::dataconverter::CANONICAL_DATA_VERSION);
-        for (&(x, y, z), st) in &cells {
-            if chunk_of(x, y, z) == [cx, cy, cz] {
-                schem
-                    .set_block_from_string(x, y, z, st)
-                    .map_err(|e| format!("chunk block ({x},{y},{z})={st}: {e}"))?;
-            }
+        for ((x, y, z), state) in self.chunk_cells(cx, cy, cz, use_live_sim) {
+            schem
+                .set_block_from_string(x, y, z, &state)
+                .map_err(|e| format!("chunk block ({x},{y},{z})={state}: {e}"))?;
         }
         Ok(schem)
     }
@@ -735,53 +807,16 @@ impl Workspace {
     }
 
     pub fn block_count(&self) -> usize {
-        if let Some(h) = &self.hdl {
-            if self.kind == WorkspaceKind::Hdl {
-                return h.router.tile.build.cells.len();
-            }
-        }
-        self.schematic
-            .iter_blocks()
-            .filter(|(_, s)| s.name.as_str() != "minecraft:air")
-            .count()
+        self.with_index(|i| i.count)
     }
 
     pub fn bounds(&self) -> Option<([i32; 3], [i32; 3])> {
-        if let Some(h) = &self.hdl {
-            if self.kind == WorkspaceKind::Hdl {
-                if h.router.tile.build.cells.is_empty() {
-                    return None;
-                }
-                let (lo, hi) = h.router.tile.build.bounds();
-                return Some(([lo.0, lo.1, lo.2], [hi.0, hi.1, hi.2]));
-            }
-        }
-        let mut has = false;
-        let mut lo = [i32::MAX; 3];
-        let mut hi = [i32::MIN; 3];
-        for (bp, bs) in self.schematic.iter_blocks() {
-            if bs.name.as_str() == "minecraft:air" {
-                continue;
-            }
-            has = true;
-            lo[0] = lo[0].min(bp.x);
-            lo[1] = lo[1].min(bp.y);
-            lo[2] = lo[2].min(bp.z);
-            hi[0] = hi[0].max(bp.x);
-            hi[1] = hi[1].max(bp.y);
-            hi[2] = hi[2].max(bp.z);
-        }
-        has.then_some((lo, hi))
+        self.with_index(|i| i.bounds())
     }
 
     pub fn summary_json(&self) -> Value {
-        let bounds = self.bounds().map(|(lo, hi)| {
-            json!({
-                "min": lo,
-                "max": hi,
-                "size": [hi[0] - lo[0] + 1, hi[1] - lo[1] + 1, hi[2] - lo[2] + 1]
-            })
-        });
+        let (count, chunks, bounds) = self.with_index(|i| (i.count, i.chunks.len(), i.bounds()));
+        let bounds=bounds.map(|(lo,hi)| json!({"min":lo,"max":hi,"size":([0,1,2].map(|i:usize|hi[i] as i64-lo[i] as i64+1))}));
         let instances: Vec<&str> = self
             .hdl
             .as_ref()
@@ -795,14 +830,6 @@ impl Workspace {
                 "watches": s.watches.keys().collect::<Vec<_>>()
             })
         });
-        let chunk_count = {
-            let cells = self.snapshot_cells();
-            let mut cs = BTreeSet::new();
-            for &(x, y, z) in cells.keys() {
-                cs.insert(chunk_of(x, y, z));
-            }
-            cs.len()
-        };
         json!({
             "id": self.id,
             "kind": self.kind,
@@ -811,8 +838,8 @@ impl Workspace {
             "description": self.description,
             "createdAtMs": self.created_at_ms,
             "updatedAtMs": self.updated_at_ms,
-            "blocks": self.block_count(),
-            "chunks": chunk_count,
+            "blocks": count,
+            "chunks": chunks,
             "bounds": bounds,
             "instances": instances,
             "dependencies": self.dependencies,
@@ -872,6 +899,7 @@ impl Workspace {
             "schematicFile": "schematic.litematic",
             "hdl": hdl_dump,
             "dependencies": self.dependencies,
+            "scene": self.scene,
             "checkpoints": checkpoints
         });
         let manifest_path = dir.join("session.json");
@@ -940,6 +968,7 @@ impl Workspace {
         if let Some(ts) = manifest.get("updatedAtMs").and_then(Value::as_u64) {
             ws.updated_at_ms = ts;
         }
+        ws.scene = crate::domains::scene::decode(&manifest)?;
         if let Some(deps) = manifest.get("dependencies") {
             if let Ok(parsed) = serde_json::from_value(deps.clone()) {
                 ws.dependencies = parsed;
@@ -983,6 +1012,7 @@ impl Workspace {
             "schematicLitematicB64": schematic_b64,
             "hdl": hdl_dump,
             "dependencies": self.dependencies,
+            "scene": self.scene,
             "checkpoints": checkpoints
         }))
     }
@@ -1021,6 +1051,7 @@ impl Workspace {
         if let Some(ts) = val.get("updatedAtMs").and_then(Value::as_u64) {
             ws.updated_at_ms = ts;
         }
+        ws.scene = crate::domains::scene::decode(&val)?;
         if let Some(deps) = val.get("dependencies") {
             if let Ok(parsed) = serde_json::from_value(deps.clone()) {
                 ws.dependencies = parsed;
@@ -1237,6 +1268,7 @@ fn encode_checkpoints(
         out.insert(
             label.clone(),
             json!({
+                "dependencies":snap.dependencies,"scene":snap.scene,
                 "revision": snap.revision,
                 "kind": snap.kind,
                 "schematicLitematicB64": schematic_b64,
@@ -1276,6 +1308,9 @@ fn decode_checkpoints(
         out.insert(
             label.clone(),
             WorkspaceSnapshot {
+                scene: crate::domains::scene::decode(entry)?,
+                dependencies: serde_json::from_value(entry["dependencies"].clone())
+                    .unwrap_or_default(),
                 revision,
                 kind,
                 schematic,
@@ -1290,6 +1325,9 @@ fn decode_checkpoints(
 /// multi-agent toolcall history, metrics, cross-project note board, and dynamic generator store.
 #[derive(Clone)]
 pub struct SessionManager {
+    pub(crate) edit_lock: Arc<parking_lot::ReentrantMutex<()>>,
+    pub(crate) deferred: bool,
+    pub(crate) resource_pack: Option<PathBuf>,
     workspaces: Arc<Mutex<BTreeMap<String, Workspace>>>,
     events: broadcast::Sender<WorkspaceEvent>,
     history: Arc<Mutex<VecDeque<ToolCallRecord>>>,
@@ -1320,6 +1358,9 @@ impl SessionManager {
     pub fn new_with_state_dir(state_dir: Option<PathBuf>) -> Self {
         let (tx, _) = broadcast::channel(1024);
         let mgr = Self {
+            edit_lock: Default::default(),
+            deferred: false,
+            resource_pack: None,
             workspaces: Arc::new(Mutex::new(BTreeMap::new())),
             events: tx,
             history: Arc::new(Mutex::new(VecDeque::with_capacity(256))),
@@ -1356,6 +1397,7 @@ impl SessionManager {
         let Some(dir) = self.state_dir.as_deref() else {
             return Ok(());
         };
+        let _edit = self.edit_lock.lock();
         let _guard = self.save_lock.lock().unwrap();
 
         let serialized_workspaces: Vec<Value> = {
@@ -1450,8 +1492,12 @@ impl SessionManager {
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default();
 
+        for w in restored_ws.values_mut() {
+            w.managed = true;
+        }
         let count = restored_ws.len();
         {
+            let _guard = self.edit_lock.lock();
             let mut g = self.workspaces.lock().unwrap();
             *g = restored_ws;
         }
@@ -1733,6 +1779,7 @@ impl SessionManager {
     /// Inspect upstream (`dependsOn`, with staleness check!) and downstream (`usedBy`) lineage
     /// for a workspace.
     pub fn lineage_json(&self, id: &str) -> Result<Value, String> {
+        let _guard = self.edit_lock.lock();
         let g = self.workspaces.lock().unwrap();
         let ws = g
             .get(id)
@@ -1788,6 +1835,7 @@ impl SessionManager {
         snapshot_label: Option<&str>,
         include_instance_ports: Option<bool>,
     ) -> Result<(Tile, u64, String), String> {
+        let _guard = self.edit_lock.lock();
         let g = self.workspaces.lock().unwrap();
         let ws = g
             .get(source_id)
@@ -1896,6 +1944,7 @@ impl SessionManager {
         owner_agent: Option<String>,
         description: Option<String>,
     ) -> Result<Value, String> {
+        let _guard = self.edit_lock.lock();
         let mut g = self.workspaces.lock().unwrap();
         if !overwrite && g.contains_key(id) {
             return Err(format!(
@@ -1905,6 +1954,7 @@ impl SessionManager {
         let mut ws = Workspace::new(id, kind);
         ws.owner_agent = owner_agent;
         ws.description = description;
+        ws.managed = true;
         let summary = ws.summary_json();
         g.insert(id.to_string(), ws);
         drop(g);
@@ -1916,14 +1966,16 @@ impl SessionManager {
         Ok(summary)
     }
 
-    pub fn insert(&self, ws: Workspace, overwrite: bool) -> Result<Value, String> {
+    pub fn insert(&self, mut ws: Workspace, overwrite: bool) -> Result<Value, String> {
         let id = ws.id.clone();
         let kind = ws.kind;
         let summary = ws.summary_json();
+        let _guard = self.edit_lock.lock();
         let mut g = self.workspaces.lock().unwrap();
         if !overwrite && g.contains_key(&id) {
             return Err(format!("workspace {id:?} already exists"));
         }
+        ws.managed = true;
         g.insert(id.clone(), ws);
         drop(g);
         self.emit(WorkspaceEvent::WorkspaceCreated { id, kind });
@@ -1934,6 +1986,7 @@ impl SessionManager {
     /// Insert a workspace using `ws.id` or a uniquely suffixed ID (`{base}_2`, `{base}_3`, ...)
     /// if the requested ID is already taken. Returns `(final_id, summary_json)`.
     pub fn insert_unique(&self, mut ws: Workspace) -> (String, Value) {
+        let _guard = self.edit_lock.lock();
         let mut g = self.workspaces.lock().unwrap();
         let base = if ws.id.is_empty() {
             "imported".to_string()
@@ -1949,6 +2002,7 @@ impl SessionManager {
         ws.id = candidate.clone();
         ws.schematic.metadata.name = Some(candidate.clone());
         let kind = ws.kind;
+        ws.managed = true;
         let summary = ws.summary_json();
         g.insert(candidate.clone(), ws);
         drop(g);
@@ -1961,6 +2015,7 @@ impl SessionManager {
     }
 
     pub fn close(&self, id: &str) -> Result<Value, String> {
+        let _guard = self.edit_lock.lock();
         let mut g = self.workspaces.lock().unwrap();
         g.remove(id)
             .ok_or_else(|| format!("unknown workspace {id:?}"))?;
@@ -1971,6 +2026,7 @@ impl SessionManager {
     }
 
     pub fn list(&self) -> Vec<Value> {
+        let _guard = self.edit_lock.lock();
         let g = self.workspaces.lock().unwrap();
         g.values().map(Workspace::summary_json).collect()
     }
@@ -1979,7 +2035,12 @@ impl SessionManager {
         self.workspaces.lock().unwrap().len()
     }
 
-    pub fn with_ws<R>(&self, id: &str, f: impl FnOnce(&Workspace) -> Result<R, String>) -> Result<R, String> {
+    pub fn with_ws<R>(
+        &self,
+        id: &str,
+        f: impl FnOnce(&Workspace) -> Result<R, String>,
+    ) -> Result<R, String> {
+        let _guard = self.edit_lock.lock();
         let g = self.workspaces.lock().unwrap();
         let ws = g
             .get(id)
@@ -1992,11 +2053,21 @@ impl SessionManager {
         id: &str,
         f: impl FnOnce(&mut Workspace) -> Result<R, String>,
     ) -> Result<R, String> {
+        let _guard = self.edit_lock.lock();
         let mut g = self.workspaces.lock().unwrap();
         let ws = g
             .get_mut(id)
             .ok_or_else(|| format!("unknown workspace {id:?} (create one with `workspace`)"))?;
-        f(ws)
+        // External Rust callers can edit the public schematic directly.
+        // Only the registry transaction path guarantees tracked writes.
+        if self.deferred {
+            return f(ws);
+        }
+        ws.managed = false;
+        ws.index.take();
+        let result = f(ws);
+        ws.managed = true;
+        result
     }
 
     pub fn with_two_ws<R>(
@@ -2005,6 +2076,7 @@ impl SessionManager {
         b: &str,
         f: impl FnOnce(&Workspace, &Workspace) -> Result<R, String>,
     ) -> Result<R, String> {
+        let _guard = self.edit_lock.lock();
         let g = self.workspaces.lock().unwrap();
         let wa = g
             .get(a)

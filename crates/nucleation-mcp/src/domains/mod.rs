@@ -24,6 +24,8 @@ pub fn build_registry() -> OpRegistry {
     export::register(&mut reg);
     blockpedia::register(&mut reg);
     collab::register(&mut reg);
+    terrain::register(&mut reg);
+    scene::register(&mut reg);
     reg
 }
 
@@ -72,4 +74,59 @@ pub(crate) fn parse_dir(s: &str) -> Result<nucleation_hdl::routing::Dir, String>
             "invalid direction {other:?}; expected north|south|east|west"
         )),
     }
+}
+mod curves;
+#[cfg(feature = "mesh")]
+mod mesh;
+pub(crate) mod scene;
+mod terrain;
+
+use crate::session::SessionManager;
+use serde_json::{json, Value};
+type Operation = fn(&SessionManager, &str, &Value, &str) -> Result<Value, String>;
+fn op(
+    reg: &mut OpRegistry,
+    name: &'static str,
+    summary: &'static str,
+    mutates: bool,
+    fields: &'static str,
+    run: Operation,
+) {
+    let domain = name.split_once('.').unwrap().0;
+    let mut properties = json!({});
+    let mut required = Vec::new();
+    for field in fields.split_whitespace() {
+        let (key, ty) = field.split_once(':').unwrap();
+        if !key.ends_with('?') {
+            required.push(key);
+        }
+        properties[key.trim_end_matches('?')] = match ty {
+            "p" => json!({"type":"array","minItems":3,"maxItems":3,"items":{"type":"integer"}}),
+            "v" => json!({"type":"array","minItems":3,"maxItems":3,"items":{"type":"number"}}),
+            "palette" => json!({"type":["array","string"]}),
+            _ => json!({"type":ty}),
+        };
+    }
+    reg.register(crate::registry::OpSpec {
+        name,
+        domain,
+        summary,
+        tags: &[],
+        mutates,
+        long_running: false,
+        args_schema: json!({"type":"object","properties":properties,"required":required}),
+        ts_sig: "(args: Record<string, any>): any",
+        handler: std::sync::Arc::new(move |s, id, a| run(s, id, a, name)),
+    });
+}
+
+fn box3(a: &Value) -> Result<([i32; 3], [i32; 3]), String> {
+    let lo: [i32; 3] =
+        serde_json::from_value(a["min"].clone()).map_err(|_| "expected min [x,y,z]")?;
+    let hi: [i32; 3] =
+        serde_json::from_value(a["max"].clone()).map_err(|_| "expected max [x,y,z]")?;
+    if (0..3).any(|i| lo[i] > hi[i] || lo[i] < -30_000_000 || hi[i] > 30_000_000) {
+        return Err("invalid inclusive box".into());
+    }
+    Ok((lo, hi))
 }

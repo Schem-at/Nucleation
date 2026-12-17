@@ -179,7 +179,7 @@ fn parse_shape(args: &Value) -> Result<ShapeEnum, String> {
     Ok(shape)
 }
 
-fn parse_brush(args: &Value) -> Result<BrushEnum, String> {
+pub(super) fn parse_brush(args: &Value) -> Result<BrushEnum, String> {
     let palette_name = args
         .get("palette")
         .and_then(Value::as_str)
@@ -264,7 +264,7 @@ pub fn register(reg: &mut OpRegistry) {
     reg.register(OpSpec {
         name: "building.shape",
         domain: "building",
-        summary: "Fill or hollow a parametric 3D shape (`sphere`, `cuboid`, `ellipsoid`, `cylinder`, `cone`, `torus`, `pyramid`, `disk`, `line`, `bezier`) using a solid, RGB color, shaded, or linear-gradient brush.",
+        summary: "Fill or hollow a parametric 3D shape (`sphere`, `cuboid`, `ellipsoid`, `cylinder`, `cone`, `torus`, `pyramid`, `disk`, `line`, `bezier`) or fit a smooth sphere, diagonal or spline using palette slabs and stairs with a solid, RGB color, shaded, or linear-gradient brush.",
         tags: &["building", "shape", "brush", "sphere", "torus", "cylinder", "hollow", "gradient"],
         mutates: true,
         long_running: false,
@@ -272,7 +272,7 @@ pub fn register(reg: &mut OpRegistry) {
             "type": "object",
             "required": ["shape"],
             "properties": {
-                "shape": { "type": "string", "enum": ["sphere", "cuboid", "ellipsoid", "cylinder", "cone", "torus", "pyramid", "disk", "line", "bezier"] },
+                "shape": { "type": "string", "enum": ["sphere", "cuboid", "ellipsoid", "cylinder", "cone", "torus", "pyramid", "disk", "line", "bezier","spline","diagonal"] },
                 "center": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                 "min": { "type": "array", "items": { "type": "integer" }, "minItems": 3, "maxItems": 3 },
                 "max": { "type": "array", "items": { "type": "integer" }, "minItems": 3, "maxItems": 3 },
@@ -291,12 +291,13 @@ pub fn register(reg: &mut OpRegistry) {
                 "hollow": { "type": "integer", "minimum": 0 },
                 "block": { "type": "string" },
                 "brush": { "type": "object" },
-                "palette": { "type": "string", "default": "solid" },
+                "palette": { "type": ["string","array"],"items":{"type":"string"} }, "smooth":{"type":"boolean","description":"Fit palette slabs and stairs to sphere, ellipsoid, line, diagonal, bezier or spline."},
                 "mode": { "type": "string", "enum": ["replace", "keep_existing"], "default": "replace" }
             }
         }),
-        ts_sig: "(args: { shape: string; center?: P3; radius?: number; block?: string; brush?: any; hollow?: number; mode?: 'replace'|'keep_existing'; [k: string]: any }): { blocks: number; bounds: any }",
+        ts_sig: "(args: { shape: string; smooth?: boolean; palette?: string|string[]; start?: P3; end?: P3; points?: P3[]; center?: P3; radius?: number; block?: string; brush?: any; hollow?: number; mode?: 'replace'|'keep_existing'; [k: string]: any }): { blocks: number; bounds: any }",
         handler: Arc::new(|sessions, ws_id, args| {
+            if smooth(args){return super::curves::draw(sessions,ws_id,args,false)}
             let shape = parse_shape(args)?;
             let brush = parse_brush(args)?;
             let fill_mode = match args.get("mode").and_then(Value::as_str).unwrap_or("replace") {
@@ -365,4 +366,17 @@ pub fn register(reg: &mut OpRegistry) {
             })
         }),
     });
+}
+
+pub(crate) fn smooth(a: &Value) -> bool {
+    let kind = a["shape"].as_str();
+    let uses_detail = [&a["palette"], &a["brush"]["palette"]]
+        .into_iter()
+        .any(|p| p.is_array() || matches!(p.as_str(), Some("decorative" | "all")));
+    matches!(kind, Some("spline" | "diagonal"))
+        || a["smooth"] == true
+        || a["palette"].is_array()
+        || (matches!(kind, Some("sphere" | "ellipsoid" | "line" | "bezier"))
+            && a["smooth"] != false
+            && uses_detail)
 }

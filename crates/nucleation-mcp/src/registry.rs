@@ -10,9 +10,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 use crate::protocol::ToolDef;
-use crate::session::{
-    compute_cell_delta, SessionManager, WorkspaceEvent, INLINE_PATCH_LIMIT,
-};
+use crate::session::{compute_cell_delta, SessionManager, WorkspaceEvent, INLINE_PATCH_LIMIT};
 
 /// Handler signature for a registered Nucleation operation.
 pub type OpHandler =
@@ -142,7 +140,11 @@ impl OpRegistry {
                 if hay_name.contains(t) {
                     score += 5;
                 }
-                if op.tags.iter().any(|tag| tag.to_ascii_lowercase().contains(t)) {
+                if op
+                    .tags
+                    .iter()
+                    .any(|tag| tag.to_ascii_lowercase().contains(t))
+                {
                     score += 3;
                 }
                 if hay_sum.contains(t) {
@@ -283,51 +285,167 @@ impl OpRegistry {
                 "unknown op {op_name:?}; call `catalog({{ action: \"search\", query: ... }})` to discover ops"
             )
         })?;
-        let before_cells = if op.mutates {
-            sessions.with_ws(workspace, |ws| Ok(ws.snapshot_cells())).ok()
-        } else {
-            None
-        };
-        if op.mutates && record_undo {
-            let _ = sessions.with_ws_mut(workspace, |ws| {
-                ws.push_undo();
-                Ok(())
+        if !op.mutates {
+            return (op.handler)(sessions, workspace, args);
+        }
+        if !sessions.deferred {
+            return self.transaction(sessions, workspace, op_name, record_undo, |tx| {
+                self.invoke(tx, workspace, op_name, args, false)
             });
         }
-        let result = (op.handler)(sessions, workspace, args)?;
-        if op.mutates {
-            if let Ok((rev, blocks, after_cells)) = sessions.with_ws_mut(workspace, |ws| {
-                ws.mark_mutated();
-                Ok((ws.revision, ws.block_count(), ws.snapshot_cells()))
-            }) {
-                let delta = before_cells
-                    .as_ref()
-                    .map(|b| compute_cell_delta(b, &after_cells, INLINE_PATCH_LIMIT))
-                    .unwrap_or_default();
-                sessions.emit(WorkspaceEvent::Mutated {
-                    id: workspace.to_string(),
-                    rev,
-                    op: op_name.to_string(),
-                    blocks,
-                    dirty_chunks: delta.dirty_chunks.clone(),
-                    changed_blocks: delta.changed_blocks,
-                });
-                if delta.changed_blocks > 0 {
-                    sessions.emit(WorkspaceEvent::BlocksDelta {
-                        id: workspace.to_string(),
-                        rev,
-                        op: op_name.to_string(),
-                        source: "edit".to_string(),
-                        blocks,
-                        changed_blocks: delta.changed_blocks,
-                        dirty_chunks: delta.dirty_chunks,
-                        truncated: delta.truncated,
-                        set_blocks: delta.set_blocks,
-                    });
+        let before = sessions.with_ws(workspace, |w| {
+            Ok(crate::domains::scene::protected(w, op_name, args))
+        })?;
+        let began = sessions.with_ws_mut(workspace, |ws| {
+            let began = ws.edit_start.is_none();
+            if began {
+                ws.edit_start = Some(ws.capture_snapshot());
+            }
+            let local = matches!(
+                op_name,
+                "schematic.fill" | "schematic.set_blocks" | "schematic.paste_workspace"
+            ) || op_name.starts_with("scene.")
+                || op_name.starts_with("terrain.")
+                || op_name.starts_with("collab.")
+                || op_name == "building.scatter"
+                || op_name == "building.facade"
+                || op_name == "building.extrude_path"
+                || (op_name == "building.shape" && crate::domains::building::smooth(args));
+            if !local {
+                ws.full_delta = true;
+                ws.index.take();
+            }
+            Ok(began)
+        })?;
+        let value = (op.handler)(sessions, workspace, args)?;
+        if op_name != "collab.reserve"
+            && sessions.with_ws(workspace, |w| {
+                Ok(before != crate::domains::scene::protected(w, op_name, args))
+            })?
+        {
+            return Err("operation intersects a reserved volume or visible scene object".into());
+        }
+        if began && op_name == "collab.merge" && value["applied"] == 0 {
+            sessions.with_ws_mut(workspace, |w| {
+                w.edit_start = None;
+                Ok(())
+            })?;
+        }
+        Ok(value)
+    }
+
+    /// Deferred calls share one undo boundary. Errors in reference resolution
+    /// and JS evaluation follow the same rollback path as handler errors.
+    pub(crate) fn transaction(
+        &self,
+        sessions: &SessionManager,
+        id: &str,
+        label: &str,
+        undo: bool,
+        run: impl FnOnce(&SessionManager) -> Result<Value, String>,
+    ) -> Result<Value, String> {
+        let _guard = sessions.edit_lock.lock();
+        let mut tx = sessions.clone();
+        tx.deferred = true;
+        let mut result = run(&tx);
+        let change = tx.with_ws_mut(id, |ws| {
+            let Some(snap) = ws.edit_start.take() else {
+                return Ok(None);
+            };
+            let points = std::mem::take(&mut ws.writes);
+            let full = std::mem::take(&mut ws.full_delta);
+
+            if result.is_err() {
+                let dirty = ws.sim_dirty;
+                ws.restore_snapshot(snap);
+                ws.sim_dirty = dirty;
+                return Ok(None);
+            }
+            let mut old =
+                crate::session::Workspace::new("", crate::session::WorkspaceKind::Schematic);
+            old.restore_snapshot(snap);
+            let delta = if full {
+                compute_cell_delta(
+                    &old.snapshot_cells(),
+                    &ws.snapshot_cells(),
+                    INLINE_PATCH_LIMIT,
+                )
+            } else {
+                let mut d = crate::session::CellDelta::default();
+                let mut dirty = BTreeSet::new();
+                let mut patches = Vec::new();
+                for (x, y, z) in points {
+                    let after = ws.cell_state(x, y, z, false);
+                    if old.cell_state(x, y, z, false) == after {
+                        continue;
+                    }
+                    dirty.insert(crate::session::chunk_of(x, y, z));
+                    d.changed_blocks += 1;
+                    if d.changed_blocks <= INLINE_PATCH_LIMIT {
+                        let (name, properties) = crate::session::parse_block_state_parts(
+                            after.as_deref().unwrap_or("air"),
+                        );
+                        patches.push(crate::session::BlockPatchEntry {
+                            x,
+                            y,
+                            z,
+                            name,
+                            properties,
+                        });
+                    }
+                }
+                d.dirty_chunks = dirty.into_iter().collect();
+                d.truncated = d.changed_blocks > INLINE_PATCH_LIMIT;
+                if !d.truncated {
+                    d.set_blocks = Some(patches)
+                }
+                d
+            };
+            if undo {
+                ws.undo.push(old.into_snapshot());
+                if ws.undo.len() > crate::session::MAX_UNDO {
+                    ws.undo.remove(0);
+                }
+                ws.redo.clear();
+            }
+            ws.mark_mutated();
+            ws.last_dirty = delta.dirty_chunks.len();
+            if let Ok(output) = &mut result {
+                if output.get("workspace").is_some_and(Value::is_object) {
+                    output["workspace"] = ws.summary_json();
+                } else if output.get("undoDepth").is_some() {
+                    output
+                        .as_object_mut()
+                        .unwrap()
+                        .extend(ws.summary_json().as_object().unwrap().clone());
                 }
             }
+            Ok(Some((ws.revision, ws.block_count(), delta)))
+        })?;
+        if let Some((rev, blocks, d)) = change {
+            sessions.emit(WorkspaceEvent::Mutated {
+                id: id.into(),
+                rev,
+                op: label.into(),
+                blocks,
+                dirty_chunks: d.dirty_chunks.clone(),
+                changed_blocks: d.changed_blocks,
+            });
+            if d.changed_blocks > 0 {
+                sessions.emit(WorkspaceEvent::BlocksDelta {
+                    id: id.into(),
+                    rev,
+                    op: label.into(),
+                    source: "edit".into(),
+                    blocks,
+                    changed_blocks: d.changed_blocks,
+                    dirty_chunks: d.dirty_chunks,
+                    truncated: d.truncated,
+                    set_blocks: d.set_blocks,
+                });
+            }
         }
-        Ok(result)
+        result
     }
 
     /// Execute an atomic JSON `batch` pipeline with `$steps.<id>.<json_pointer>` substitution.
@@ -339,12 +457,13 @@ impl OpRegistry {
         steps: &[Value],
         atomic: bool,
     ) -> Result<Value, String> {
-        let pre_snap = if atomic {
-            Some(sessions.with_ws(workspace, |ws| Ok(ws.capture_snapshot()))?)
-        } else {
-            None
-        };
-
+        if atomic && !sessions.deferred {
+            return self
+                .transaction(sessions, workspace, "batch", true, |tx| {
+                    self.execute_batch(tx, workspace, steps, true)
+                })
+                .map_err(|e| format!("batch rolled back: {e}"));
+        }
         let mut step_outputs: BTreeMap<String, Value> = BTreeMap::new();
         let mut results_summary: Vec<Value> = Vec::with_capacity(steps.len());
         let mut prev_out = Value::Null;
@@ -363,7 +482,7 @@ impl OpRegistry {
             let resolved_args = resolve_refs(&raw_args, &step_outputs, &prev_out)
                 .map_err(|e| format!("batch step {idx} ({step_id}, {op_name}): {e}"))?;
 
-            match self.invoke(sessions, workspace, op_name, &resolved_args, false) {
+            match self.invoke(sessions, workspace, op_name, &resolved_args, !atomic) {
                 Ok(out) => {
                     prev_out = out.clone();
                     step_outputs.insert(step_id.clone(), out.clone());
@@ -375,26 +494,9 @@ impl OpRegistry {
                     }));
                 }
                 Err(e) => {
-                    if let Some(snap) = pre_snap {
-                        let _ = sessions.with_ws_mut(workspace, |ws| {
-                            ws.restore_snapshot(snap);
-                            Ok(())
-                        });
-                    }
-                    return Err(format!(
-                        "batch rolled back at step {idx} ({step_id}, {op_name}): {e}"
-                    ));
+                    return Err(format!("batch step {idx} ({step_id}, {op_name}): {e}"));
                 }
             }
-        }
-
-        // Push a single undo entry representing the pre-batch state.
-        if let Some(snap) = pre_snap {
-            let _ = sessions.with_ws_mut(workspace, |ws| {
-                ws.undo.push(snap);
-                ws.redo.clear();
-                Ok(())
-            });
         }
 
         let summary = sessions.with_ws(workspace, |ws| Ok(ws.summary_json()))?;

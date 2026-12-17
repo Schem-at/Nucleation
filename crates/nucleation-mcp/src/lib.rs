@@ -9,6 +9,7 @@
 
 pub mod code_exec;
 pub mod domains;
+mod index;
 pub mod kitty;
 pub mod protocol;
 pub mod registry;
@@ -31,7 +32,7 @@ OPTIONS:
   --http [ADDR]           Serve Streamable HTTP + SSE + Live UI on ADDR (default: 127.0.0.1:2565) instead of stdio
   --state-dir DIR         Persist & auto-restore workspaces, checkpoints, and notes in DIR/session.json (fallback: NUCLEATION_MCP_STATE_DIR)
   --ui-dir DIR            Directory containing built progressive web UI assets (auto-detected if omitted)
-  --pack PATH             Path to Minecraft resource pack .zip served at /api/pack.zip for live 3D textures
+  --pack PATH             Minecraft resource pack ZIP for Studio and exports (fallback NUCLEATION_RESOURCE_PACK)
   --exposure MODE         Tool exposure mode: 'compact' (default, 8 core tools + discovery) or 'flat' (ideal for openai/mcpfs)
   --toolsets D1,D2,...    Pre-enable specific domains as first-class tools in compact mode (e.g. hdl,sim)
   --help, -h              Show this help message";
@@ -93,12 +94,18 @@ pub fn cli_main(args: impl Iterator<Item = String>) -> Result<(), String> {
         }
     }
 
-    let server = McpServer::new(ServerConfig {
+    let mut server = McpServer::new(ServerConfig {
         exposure,
         initial_toolsets,
         state_dir,
     });
 
+    if pack_path.is_none() {
+        pack_path = std::env::var_os("NUCLEATION_RESOURCE_PACK")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_file());
+    }
+    server.sessions.resource_pack = pack_path.clone();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -115,14 +122,6 @@ pub fn cli_main(args: impl Iterator<Item = String>) -> Result<(), String> {
                 let candidate = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui/dist");
                 if candidate.join("index.html").is_file() {
                     ui_dir = Some(candidate);
-                }
-            }
-            if pack_path.is_none() {
-                if let Ok(env_pack) = std::env::var("NUCLEATION_RESOURCE_PACK") {
-                    let p = std::path::PathBuf::from(env_pack);
-                    if p.is_file() {
-                        pack_path = Some(p);
-                    }
                 }
             }
             let opts = transport::http::HttpOptions { ui_dir, pack_path };

@@ -3531,6 +3531,7 @@ dependencies = [
  "mc-tick",
  "nucleation",
  "nucleation-hdl",
+ "parking_lot",
  "rquickjs",
  "serde",
  "serde_json",

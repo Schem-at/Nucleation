@@ -169,7 +169,7 @@ pub fn register(reg: &mut OpRegistry) {
     reg.register(OpSpec {
         name: "export.mesh",
         domain: "export",
-        summary: "Mesh the workspace to a 3D binary glTF (.glb) or Apple Quick Look (.usdz) file.",
+        summary: "Export a textured GLB or USDZ. GLB supports static cameras, full geometry and splits by object (hierarchy and pivots), region or chunk.",
         tags: &["export", "mesh", "glb", "usdz", "3d"],
         mutates: false,
         long_running: true,
@@ -179,11 +179,16 @@ pub fn register(reg: &mut OpRegistry) {
             "properties": {
                 "path": { "type": "string" },
                 "format": { "type": "string", "enum": ["glb", "usdz"] },
+                "split_by":{"enum":["none","object","region","chunk"]},"chunk_size":{"type":"integer"},
+                "greedy":{"type":"boolean"},"ao":{"type":"boolean"},"ao_intensity":{"type":"number"},
+                "full_geometry":{"type":"boolean"},"cull_hidden_faces":{"type":"boolean"},"cull_occluded_blocks":{"type":"boolean"},
+                "biome":{"type":"string"},"atlas_max_size":{"type":"integer"},"emission":{"type":"number"},
+                "preserve_hierarchy":{"type":"boolean"},
                 "pack": { "type": "string" },
                 "live_sim": { "type": "boolean", "default": false }
             }
         }),
-        ts_sig: "(args: { path: string; format?: 'glb'|'usdz'; pack?: string; live_sim?: boolean }): { path: string; format: string; bytes: number }",
+        ts_sig: "(args: { path: string; format?: 'glb'|'usdz'; split_by?: 'object'|'region'|'chunk'|'none'; pack?: string; [k:string]:any; live_sim?: boolean }): { path: string; format: string; bytes: number }",
         handler: Arc::new(|sessions, ws_id, args| {
             #[cfg(not(feature = "mesh"))]
             {
@@ -194,7 +199,7 @@ pub fn register(reg: &mut OpRegistry) {
             {
                 let path = args.get("path").and_then(Value::as_str).ok_or("missing `path`")?;
                 let live_sim = args.get("live_sim").and_then(Value::as_bool).unwrap_or(false);
-                let pack_path = args.get("pack").and_then(Value::as_str);
+                let pack_path = args.get("pack").and_then(Value::as_str).or_else(||sessions.resource_pack.as_deref().and_then(Path::to_str));
                 let fmt = args
                     .get("format")
                     .and_then(Value::as_str)
@@ -206,18 +211,22 @@ pub fn register(reg: &mut OpRegistry) {
                             .unwrap_or("glb")
                             .to_ascii_lowercase()
                     });
-                let schem = materialize_for_export(sessions, ws_id, live_sim, true)?;
+                let (schem,scene)={
+                    let _guard=sessions.edit_lock.lock();
+                    (materialize_for_export(sessions,ws_id,live_sim,true)?,sessions.with_ws(ws_id,|w|Ok(w.scene.clone()))?)
+                };
+                if live_sim&&args["split_by"]=="object"{return Err("object layers require the static workspace".into())}
                 let source = match pack_path {
                     Some(p) => nucleation::meshing::ResourcePackSource::from_file(p)
                         .map_err(|e| format!("load pack {p}: {e:?}"))?,
                     None => nucleation::meshing::ResourcePackSource::builtin_procedural(),
                 };
-                let mesh = schem
-                    .to_mesh(&source, &nucleation::meshing::MeshConfig::default())
-                    .map_err(|e| format!("meshing: {e:?}"))?;
-                let encoded = match fmt.as_str() {
-                    "usdz" => mesh.to_usdz().map_err(|e| format!("encode usdz: {e:?}"))?,
-                    _ => mesh.to_glb().map_err(|e| format!("encode glb: {e:?}"))?,
+                let cfg=super::mesh::config(args)?;
+                let encoded=match fmt.as_str(){
+                    "glb" if args.get("split_by").is_some()||!scene.cameras.is_empty()||args.get("emission").is_some()=>super::mesh::compose(schem,&scene,&source,&cfg,args)?,
+                    "glb"=>schem.to_mesh(&source,&cfg).map_err(|e|format!("mesh: {e:?}"))?.to_glb().map_err(|e|format!("glb: {e:?}"))?,
+                    "usdz" if args.get("split_by").is_none() && args.get("emission").is_none()=>schem.to_mesh(&source,&cfg).map_err(|e|format!("mesh: {e:?}"))?.to_usdz().map_err(|e|format!("usdz: {e:?}"))?,
+                    _=>return Err("expected glb or usdz (split_by and emission require glb)".into())
                 };
                 if let Some(parent) = Path::new(path).parent() {
                     if !parent.as_os_str().is_empty() {
@@ -230,6 +239,7 @@ pub fn register(reg: &mut OpRegistry) {
                     "path": path,
                     "format": fmt,
                     "bytes": encoded.len(),
+                    "pack": pack_path.unwrap_or("procedural preview"),
                     "live_sim": live_sim
                 }))
             }
@@ -272,7 +282,7 @@ pub fn register(reg: &mut OpRegistry) {
             {
                 let path = args.get("path").and_then(Value::as_str);
                 let live_sim = args.get("live_sim").and_then(Value::as_bool).unwrap_or(false);
-                let pack_path = args.get("pack").and_then(Value::as_str).map(Path::new);
+                let pack_path = args.get("pack").and_then(Value::as_str).map(Path::new).or(sessions.resource_pack.as_deref());
                 let inline_png = args.get("inline_png").and_then(Value::as_bool).unwrap_or(false);
                 let kitty_flag = args.get("kitty").and_then(Value::as_bool).unwrap_or(false);
                 let kitty_tty = args.get("kitty_tty").and_then(Value::as_str);
@@ -374,7 +384,7 @@ pub fn register(reg: &mut OpRegistry) {
                     .unwrap_or(false);
                 let path = args.get("path").and_then(Value::as_str);
                 let inline_png = args.get("inline_png").and_then(Value::as_bool).unwrap_or(true);
-                let pack_path = args.get("pack").and_then(Value::as_str).map(Path::new);
+                let pack_path = args.get("pack").and_then(Value::as_str).map(Path::new).or(sessions.resource_pack.as_deref());
                 let params = ScreenshotParams {
                     width,
                     height,

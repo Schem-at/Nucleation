@@ -816,9 +816,7 @@ async fn handle_http(
                             }
                         }
                         let state = w
-                            .snapshot_cells()
-                            .get(&(x, y, z))
-                            .cloned()
+                            .cell_state(x, y, z, false)
                             .unwrap_or_else(|| "minecraft:air".to_string());
                         Ok(json!({
                             "pos": [x, y, z],
@@ -857,21 +855,53 @@ async fn handle_http(
                         ));
                     };
                     let fmt = query.get("format").map(String::as_str).unwrap_or("json");
+                    if fmt.eq_ignore_ascii_case("binary"){
+                        return Ok(match server.sessions.with_ws(id,|w|Ok(w.chunk_binary([cx,cy,cz],live))){
+                            Ok(data)=>binary_response(StatusCode::OK,"application/octet-stream",data),
+                            Err(e)=>json_response(StatusCode::NOT_FOUND,json!({"error":e}).to_string(),None)
+                        })
+                    }
                     if fmt.eq_ignore_ascii_case("glb") {
                         #[cfg(feature = "mesh")]
                         {
+                            let pack_path=opts.pack_path.as_deref();
+                            let pack_key=pack_path.map(|p| {
+                                let meta=std::fs::metadata(p).ok();
+                                format!("{p:?}/{:?}/{:?}",meta.as_ref().and_then(|m|m.modified().ok()),meta.map(|m|m.len()))
+                            }).unwrap_or_default();
                             let res = server
                                 .sessions
-                                .with_ws(id, |w| w.chunk_schematic(cx, cy, cz, live))
-                                .and_then(|schem| {
-                                    let source =
-                                        nucleation::meshing::ResourcePackSource::builtin_procedural(
-                                        );
+                                .with_ws(id, |w| {
+                                    // The chunk mesher uses no neighbouring sections.
+                                    // Include signed coordinates in the key (vertices are world-space).
+                                    let cache=server.sessions.state_dir().filter(|_|!live).map(|dir|{
+                                        use sha2::{Digest,Sha256};
+                                        let data=w.chunk_binary([cx,cy,cz],false);
+                                        let hash=Sha256::new().chain_update(&pack_key).chain_update(&data[12..]).finalize();
+                                        dir.join("mesh-cache-v1").join(format!("{cx}_{cy}_{cz}_{hash:x}.glb"))
+                                    });
+                                    Ok((cache,w.chunk_schematic(cx, cy, cz, live)?))
+                                })
+                                .and_then(|(cache,schem)| {
+                                    if let Some(data)=cache.as_ref().and_then(|path|std::fs::read(path).ok()){
+                                        return Ok(data)
+                                    }
+                                    let source=match pack_path {
+                                        Some(p)=>nucleation::meshing::ResourcePackSource::from_file(p).map_err(|e|format!("load pack: {e:?}"))?,
+                                        None=>nucleation::meshing::ResourcePackSource::builtin_procedural()
+                                    };
                                     let mesh = schem
                                         .to_mesh(&source, &nucleation::meshing::MeshConfig::default())
                                         .map_err(|e| format!("chunk mesh error: {e:?}"))?;
-                                    mesh.to_glb()
-                                        .map_err(|e| format!("chunk glb error: {e:?}"))
+                                    let data=mesh.to_glb().map_err(|e| format!("chunk glb error: {e:?}"))?;
+                                    if let Some(path)=cache{
+                                        let dir=path.parent().unwrap();
+                                        let tmp=dir.join(uuid::Uuid::new_v4().to_string());
+                                        if std::fs::create_dir_all(dir).and_then(|_|std::fs::write(&tmp,&data)).and_then(|_|std::fs::rename(&tmp,path)).is_err(){
+                                            let _=std::fs::remove_file(tmp);
+                                        }
+                                    }
+                                    Ok(data)
                                 });
                             match res {
                                 Ok(bytes) => {
@@ -965,10 +995,11 @@ pub async fn run_http_with_options(
 
 /// Serve `server` over an already-bound `TcpListener` (useful for tests with ephemeral port `127.0.0.1:0`).
 pub async fn serve_listener(
-    server: McpServer,
+    mut server: McpServer,
     listener: TcpListener,
     opts: HttpOptions,
 ) -> Result<(), String> {
+    server.sessions.resource_pack = opts.pack_path.clone();
     let opts = Arc::new(opts);
     loop {
         let (stream, _) = listener

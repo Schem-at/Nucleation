@@ -17,11 +17,12 @@ path = "src/main.rs"
 nucleation = { path = "../..", features = ["mc-tick", "routing", "hdl", "voxelize"] }
 nucleation-hdl = { path = "../nucleation-hdl", features = ["mc-tick"] }
 mc-tick = { path = "../mc-tick" }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive","rc"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "io-std", "net"] }
 base64 = "0.22"
 sha2 = "0.10"
+parking_lot = "0.12"
 uuid = { version = "1", features = ["v4"] }
 
 # Sandboxed Code Execution with MCP (QuickJS, already locked in workspace)

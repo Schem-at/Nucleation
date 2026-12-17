@@ -1,24 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import {
-  SchematicViewer,
-  WorldModel,
-  type PickResult,
-  type RendererBlockChange,
-} from "@openschematic/renderer";
-import {
-  fetchResourcePack,
-  getChunkBlocks,
-  getChunksIndex,
-  getWorkspaceDrc,
-  inspectBlock,
-} from "../api";
-import type {
-  BlockPatchEntry,
-  BlockProbeResult,
-  DrcResponse,
-  WorkspaceEvent,
-  WorkspaceSummary,
-} from "../types";
+import { SchematicViewer, type PickResult } from "@openschematic/renderer";
+import { fetchResourcePack, getWorkspaceDrc, inspectBlock } from "../api";
+import type { BlockProbeResult, DrcResponse, WorkspaceSummary } from "../types";
+import { streamTerrain, type TerrainListener, type TerrainProgress } from "../terrain";
 import { HdlInspectorPanel } from "./HdlInspectorPanel";
 
 interface ProgressiveViewportProps {
@@ -37,26 +21,15 @@ interface ProgressiveViewportProps {
   onSetSimBus: (busName: string, pins: [number, number, number][], value: number) => Promise<void>;
   onImportFile: (file: File) => Promise<void>;
   onExportWorkspace: (workspaceId: string, format: "schem" | "litematic") => Promise<void>;
-  latestEvent: WorkspaceEvent | null;
+  terrainListener: React.MutableRefObject<TerrainListener | null>;
   watches: Record<string, { value: number; hex: string; width: number }>;
 }
 
-const CHUNK_BATCH_CONCURRENCY = 4;
 
 // Linear-light clear colours matching OpenSchematic's sRGB stage conversion:
 // Light: #f4f4f0 warm drafting paper | Dark: #101111 obsidian stage
 const STAGE_BG_LIGHT: readonly [number, number, number, number] = [0.904, 0.904, 0.871, 1];
 const STAGE_BG_DARK: readonly [number, number, number, number] = [0.005, 0.0055, 0.0055, 1];
-
-function toRendererChanges(entries: BlockPatchEntry[]): RendererBlockChange[] {
-  return entries.map((e) => ({
-    x: e.x,
-    y: e.y,
-    z: e.z,
-    name: e.name ?? "minecraft:air",
-    properties: e.properties ?? {},
-  }));
-}
 
 function splitStateName(state: string): { base: string; props: string | null } {
   const idx = state.indexOf("[");
@@ -83,13 +56,11 @@ export function ProgressiveViewport({
   onSetSimBus,
   onImportFile,
   onExportWorkspace,
-  latestEvent,
+  terrainListener,
   watches,
 }: ProgressiveViewportProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const viewerRef = useRef<SchematicViewer | null>(null);
-  const chunkKeysRef = useRef<Map<string, Set<string>>>(new Map());
-  const loadTokenRef = useRef(0);
   const pulseTimerRef = useRef<number | null>(null);
   const pointerDownRef = useRef<{ x: number; y: number; button: number } | null>(null);
   const dragDepthRef = useRef(0);
@@ -98,7 +69,9 @@ export function ProgressiveViewport({
   const [backend, setBackend] = useState<string>("init");
   const [packStatus, setPackStatus] = useState<"loading" | "ready" | "missing" | "error">("loading");
   const [packError, setPackError] = useState<string | null>(null);
-  const [streamProgress, setStreamProgress] = useState<{ loaded: number; total: number } | null>(null);
+  const [streamProgress, setStreamProgress] = useState<TerrainProgress | null>(null);
+  const [terrainError, setTerrainError] = useState<string | null>(null);
+  const stream = useRef<ReturnType<typeof streamTerrain> | null>(null);
   const [deltaStats, setDeltaStats] = useState({
     count: 0,
     lastBlocks: 0,
@@ -146,6 +119,8 @@ export function ProgressiveViewport({
     viewerRef.current = viewer;
     viewer.setBackground(theme === "dark" ? STAGE_BG_DARK : STAGE_BG_LIGHT);
     viewer.setGridVisible(true);
+    viewer.dynamicFps = true;
+    viewer.pauseWhenHidden = true;
 
     void (async () => {
       try {
@@ -198,8 +173,12 @@ export function ProgressiveViewport({
     }
     const [minX, minY, minZ] = workspace.bounds.min;
     const [maxX, , maxZ] = workspace.bounds.max;
-    viewer.setClipBounds([minX - 1, minY - 1, minZ - 1], [maxX + 2, ySlice + 1, maxZ + 2]);
-  }, [ySlice, workspace?.bounds]);
+    // Dragging the slider should not start a complete remesh on every pixel.
+    const timer = window.setTimeout(() => {
+      viewer.setClipBounds([minX - 1, minY - 1, minZ - 1], [maxX + 2, ySlice, maxZ + 2]);
+    }, 100);
+    return () => window.clearTimeout(timer);
+  }, [ySlice, workspace?.id, workspace?.bounds?.min.join(","), workspace?.bounds?.max.join(",")]);
 
   // Clear stale block probe, 3D cursor outline, and export menu when switching workspace
   useEffect(() => {
@@ -290,186 +269,35 @@ export function ProgressiveViewport({
     };
   }, [liveMode, workspace?.sim.tick, workspace?.revision]);
 
-  // Progressive initial chunk-by-chunk load
   useEffect(() => {
     const viewer = viewerRef.current;
-    if (!viewer || packStatus !== "ready" || !workspace) return;
-
-    const token = ++loadTokenRef.current;
-    chunkKeysRef.current.clear();
+    setStreamProgress(null);
+    setTerrainError(null);
     setYSlice(null);
+    if (!viewer || packStatus !== "ready" || !workspace) return;
+    const active = streamTerrain(viewer, workspace, liveMode, {
+      progress: setStreamProgress,
+      resetClip: () => setYSlice(null),
+      error: setTerrainError,
+      applied: (lastBlocks, lastChunks, ms) => {
+        setDeltaStats((prev) => ({
+          count: prev.count + 1, lastBlocks, lastChunks, lastMs: Math.max(1, Math.round(ms)),
+        }));
+        triggerPulse();
+      },
+    });
+    stream.current = active;
+    terrainListener.current = active.receive;
+    return () => {
+      terrainListener.current = null;
+      stream.current = null;
+      active.dispose();
+    };
+  }, [workspace?.id, liveMode, packStatus, terrainListener]);
 
-    void (async () => {
-      const idx = await getChunksIndex(workspace.id, liveMode);
-      if (loadTokenRef.current !== token) return;
-      if (idx.chunks.length === 0) {
-        viewer.clearWorld();
-        setStreamProgress(null);
-        return;
-      }
-
-      setStreamProgress({ loaded: 0, total: idx.chunks.length });
-      let loadedCount = 0;
-      let initializedWorld = false;
-
-      for (let i = 0; i < idx.chunks.length; i += CHUNK_BATCH_CONCURRENCY) {
-        const batch = idx.chunks.slice(i, i + CHUNK_BATCH_CONCURRENCY);
-        const fetched = await Promise.all(
-          batch.map((c) => getChunkBlocks(workspace.id, c.chunk[0], c.chunk[1], c.chunk[2], liveMode)),
-        );
-        if (loadTokenRef.current !== token) return;
-
-        if (!initializedWorld) {
-          const model = new WorldModel();
-          for (const ch of fetched) {
-            const key = ch.chunk.join(",");
-            const occupied = new Set<string>();
-            for (const b of ch.blocks) {
-              if (b.name) {
-                model.setBlock(b.x, b.y, b.z, b.name, b.properties ?? {});
-                occupied.add(`${b.x},${b.y},${b.z}`);
-              }
-            }
-            chunkKeysRef.current.set(key, occupied);
-          }
-          viewer.loadWorldModel({ model, blockEntities: [], entities: [] }, true);
-          initializedWorld = true;
-        } else {
-          const edits: RendererBlockChange[] = [];
-          for (const ch of fetched) {
-            const key = ch.chunk.join(",");
-            const occupied = new Set<string>();
-            for (const b of ch.blocks) {
-              if (b.name) {
-                edits.push({ x: b.x, y: b.y, z: b.z, name: b.name, properties: b.properties ?? {} });
-                occupied.add(`${b.x},${b.y},${b.z}`);
-              }
-            }
-            chunkKeysRef.current.set(key, occupied);
-          }
-          if (edits.length > 0) {
-            await viewer.applySimulationDiff({ setBlocks: edits });
-          }
-        }
-
-        loadedCount += batch.length;
-        setStreamProgress({ loaded: loadedCount, total: idx.chunks.length });
-      }
-      if (loadTokenRef.current === token) {
-        viewer.reframe();
-        setStreamProgress(null);
-      }
-    })();
-  }, [workspace?.id, liveMode, packStatus]);
-
-  // Apply real-time incremental BlocksDelta patches directly into SchematicViewer
   useEffect(() => {
-    const viewer = viewerRef.current;
-    if (!viewer || packStatus !== "ready" || !workspace || !latestEvent) return;
-
-    if (latestEvent.event === "snapshot_restored" && latestEvent.id === workspace.id) {
-      const token = ++loadTokenRef.current;
-      void (async () => {
-        const idx = await getChunksIndex(workspace.id, liveMode);
-        if (loadTokenRef.current !== token) return;
-        const model = new WorldModel();
-        chunkKeysRef.current.clear();
-        for (let i = 0; i < idx.chunks.length; i += CHUNK_BATCH_CONCURRENCY) {
-          const batch = idx.chunks.slice(i, i + CHUNK_BATCH_CONCURRENCY);
-          const fetched = await Promise.all(
-            batch.map((c) => getChunkBlocks(workspace.id, c.chunk[0], c.chunk[1], c.chunk[2], liveMode)),
-          );
-          if (loadTokenRef.current !== token) return;
-          for (const ch of fetched) {
-            const occupied = new Set<string>();
-            for (const b of ch.blocks) {
-              if (b.name) {
-                model.setBlock(b.x, b.y, b.z, b.name, b.properties ?? {});
-                occupied.add(`${b.x},${b.y},${b.z}`);
-              }
-            }
-            chunkKeysRef.current.set(ch.chunk.join(","), occupied);
-          }
-        }
-        viewer.loadWorldModel({ model, blockEntities: [], entities: [] }, false);
-      })();
-      return;
-    }
-
-    if (latestEvent.event !== "blocks_delta" || latestEvent.id !== workspace.id) return;
-    if (liveMode && latestEvent.source === "edit" && workspace.sim.loaded) return;
-    if (!liveMode && latestEvent.source === "sim") return;
-
-    const started = performance.now();
-
-    if (!latestEvent.truncated && latestEvent.set_blocks && latestEvent.set_blocks.length > 0) {
-      const changes = toRendererChanges(latestEvent.set_blocks);
-      for (const b of changes) {
-        const ck = `${Math.floor(b.x / 16)},${Math.floor(b.y / 16)},${Math.floor(b.z / 16)}`;
-        let set = chunkKeysRef.current.get(ck);
-        if (!set) {
-          set = new Set();
-          chunkKeysRef.current.set(ck, set);
-        }
-        const pk = `${b.x},${b.y},${b.z}`;
-        if (b.name === "minecraft:air") set.delete(pk);
-        else set.add(pk);
-      }
-      void viewer.applySimulationDiff({ setBlocks: changes }).then(() => {
-        setDeltaStats((prev) => ({
-          count: prev.count + 1,
-          lastBlocks: changes.length,
-          lastChunks: latestEvent.dirty_chunks.length,
-          lastMs: Math.max(1, Math.round(performance.now() - started)),
-        }));
-        triggerPulse();
-      });
-    } else if (latestEvent.dirty_chunks.length > 0) {
-      const dirty = latestEvent.dirty_chunks;
-      const wsId = workspace.id;
-      const useLive = liveMode;
-      void (async () => {
-        let applied = 0;
-        for (let i = 0; i < dirty.length; i += CHUNK_BATCH_CONCURRENCY) {
-          const slice = dirty.slice(i, i + CHUNK_BATCH_CONCURRENCY);
-          const fetched = await Promise.all(
-            slice.map(([cx, cy, cz]) => getChunkBlocks(wsId, cx, cy, cz, useLive)),
-          );
-          const edits: RendererBlockChange[] = [];
-          for (const ch of fetched) {
-            const key = ch.chunk.join(",");
-            const prevKeys = chunkKeysRef.current.get(key) ?? new Set<string>();
-            const nextKeys = new Set<string>();
-            for (const b of ch.blocks) {
-              if (b.name) {
-                const pk = `${b.x},${b.y},${b.z}`;
-                nextKeys.add(pk);
-                edits.push({ x: b.x, y: b.y, z: b.z, name: b.name, properties: b.properties ?? {} });
-              }
-            }
-            for (const oldPk of prevKeys) {
-              if (!nextKeys.has(oldPk)) {
-                const [ox, oy, oz] = oldPk.split(",").map(Number);
-                edits.push({ x: ox, y: oy, z: oz, name: "minecraft:air" });
-              }
-            }
-            chunkKeysRef.current.set(key, nextKeys);
-          }
-          if (edits.length > 0) {
-            applied += edits.length;
-            await viewer.applySimulationDiff({ setBlocks: edits });
-          }
-        }
-        setDeltaStats((prev) => ({
-          count: prev.count + 1,
-          lastBlocks: applied,
-          lastChunks: dirty.length,
-          lastMs: Math.max(1, Math.round(performance.now() - started)),
-        }));
-        triggerPulse();
-      })();
-    }
-  }, [latestEvent, workspace, liveMode, packStatus]);
+    if (workspace) stream.current?.reconcile(workspace.revision);
+  }, [workspace?.revision]);
 
   async function handleLocalPackUpload(file: File) {
     const viewer = viewerRef.current;
@@ -873,16 +701,21 @@ export function ProgressiveViewport({
             </>
           )}
 
+          {terrainError && (
+            <button className="nuc-btn" title={terrainError} onClick={() => stream.current?.reload()}>
+              Terrain failed · Retry
+            </button>
+          )}
           {streamProgress && (
             <>
               <div className="nuc-progress">
                 <div
                   className="nuc-progress-fill"
-                  style={{ width: `${Math.round((streamProgress.loaded / streamProgress.total) * 100)}%` }}
+                  style={{ width: `${streamProgress.percent ?? 0}%` }}
                 />
               </div>
               <span style={{ fontSize: 10.5, color: "var(--muted)" }}>
-                {streamProgress.loaded}/{streamProgress.total}
+                {streamProgress.stage} {streamProgress.percent != null && streamProgress.percent + "%"}
               </span>
               <div className="nuc-divider" />
             </>
