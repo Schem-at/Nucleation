@@ -23,7 +23,7 @@ fpu_ieee754 [OPTIONS]
   --verify               Run cycle-by-cycle physical mc-tick verification of all 8 IEEE-754 ops
                          (requires --features mc-tick; use --release for fast simulation)
   --export FILE.schem    Export the synthesized FPU board as a Sponge Schematic v2 (.schem) file
-  --period GT            Clock period in game ticks for --verify (default: 1000)
+  --period GT            Clock period in game ticks for --verify (default: 700)
   --help                 Show this help message
 (With no flags, runs the software 100k-vector/op IEEE-754 compliance benchmark.)";
 

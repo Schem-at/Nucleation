@@ -621,144 +621,194 @@ pub fn build_inp_mux32() -> Result<Tile, HdlError> {
 pub fn build_pc_ctrl10() -> Result<Tile, HdlError> {
     let mut b = TileBuilder::new("minecraft:light_blue_concrete");
 
-    // -------------------------------------------------------------------------
-    // Part A: Control SOP + OR plane (`y_sop = -8`, `y_row = -4`, `y_or = -6`)
-    // Placed strictly north (`z = -80..-5`) so it NEVER overlaps datapath (`z >= 0`)!
-    // -------------------------------------------------------------------------
-    let ctl_names = [
-        "br_taken", "is_jal", "is_jr", "en_jal", "is_halt", "done", "reset",
-    ];
-    let sop_x0 = 6;
-    let sop_z0 = -60;
-    let y_sop = -8;
-    for (i, &name) in ctl_names.iter().enumerate() {
-        let z_in = sop_z0 - 3 - 3 * i as i32;
-        let x_rail = sop_x0 + 4 * i as i32;
-        b.pin(name, (0, y_sop, z_in), "west")?;
-        b.on_solid((1, y_sop, z_in), &repeater("west"))?;
-        b.flat_x(2, x_rail, y_sop, z_in, &format!("pcctl_in_{i}"))?;
-        if z_in < sop_z0 - 3 {
-            b.on_solid((x_rail, y_sop, z_in + 1), &repeater("north"))?;
-            if z_in + 2 <= sop_z0 - 3 {
-                b.flat_z(x_rail, y_sop, z_in + 2, sop_z0 - 3, &format!("pcctl_in_{i}_z"))?;
-            }
-        }
-        b.on_solid((x_rail, y_sop, sop_z0 - 2), &repeater("north"))?;
-    }
-
-    let n = Option::<bool>::None;
-    let t = Some(true);
-    let f = Some(false);
-    let rows = vec![
-        vec![n, n, n, f, n, n, n], // r0: !en_jal
-        vec![n, n, f, n, n, n, n], // r1: !is_jr
-        vec![n, n, t, n, n, n, n], // r2: is_jr
-        vec![f, f, n, n, n, n, n], // r3: !br_taken & !is_jal
-        vec![t, n, n, n, n, n, n], // r4: br_taken
-        vec![n, t, n, n, n, n, n], // r5: is_jal
-        vec![n, n, n, n, t, n, f], // r6: is_halt & !reset
-        vec![n, n, n, n, n, t, f], // r7: done & !reset
-        vec![n, n, n, n, f, n, n], // r8: !is_halt
-        vec![n, n, n, n, n, t, n], // r9: done
-        vec![n, n, n, n, t, n, n], // r10: is_halt
-    ];
-
-    let (row_out_x, y_row) = b.emit_sop_rows("pcsop", 7, &rows, sop_x0, y_sop, sop_z0, 5, true)?;
-    let cols: [&[usize]; 7] = [
-        &[0],
-        &[2, 4, 5],
-        &[2, 3],
-        &[1],
-        &[6, 7],
-        &[8, 9],
-        &[9, 10],
-    ];
-    let (y_or, col_xs, z_exit) =
-        b.emit_or_columns("pcsop", rows.len(), &cols, row_out_x, y_row, sop_z0, 5)?;
-    // `y_or = -6`, `z_exit = -5`, `col_xs = [38, 41, 44, 47, 50, 53, 56]`.
-
     let x_gate = 28; // Mux/gate comparator column (4 risers sit at `x = 28..32`)
     let x_out = 40;
+    let y_ctl = -8;
 
-    // Route `pc_stall`, `y_stall`, `done_next` (`col_xs[4..7] = [50, 53, 56]`) straight East to `x = 62` at `y = -6`:
-    for (idx, (col_i, name)) in [(4, "pc_stall"), (5, "y_stall"), (6, "done_next")]
-        .into_iter()
-        .enumerate()
-    {
-        let xc = col_xs[col_i];
-        let zt = z_exit + 3 * (2 - idx as i32); // done_next: -5, y_stall: -2, pc_stall: +1
-        if zt > z_exit {
-            b.on_solid((xc, y_or, z_exit + 1), &repeater("north"))?;
-            if z_exit + 2 <= zt {
-                b.flat_z(xc, y_or, z_exit + 2, zt, &format!("pcout_z_{name}"))?;
-            }
-        }
-        b.on_solid((xc + 1, y_or, zt), &repeater("west"))?;
-        b.flat_x(xc + 2, 60, y_or, zt, &format!("pcout_x_{name}"))?;
-        b.on_solid((61, y_or, zt), &repeater("west"))?;
-        b.dust_solid((62, y_or, zt), &format!("pcout_pin_{name}"))?;
-        b.output(name, (62, y_or, zt));
-    }
+    // -------------------------------------------------------------------------
+    // Part A: Ultra-compact discrete control logic tucked directly under datapath
+    //         at `y = -8` (zero SOP/OR plane bloat; `Z = -3..32` vs old `-81..21`!)
+    //
+    // Group A (`en_jal, br_taken, is_jal, is_jr` at `z = -2, 1, 4, 14`) -> 4 risers at `(28, -2, z_riser)`:
+    //   - `nen_jal`  (`z = -2`): `!en_jal`
+    //   - `nsel_seq` (`z =  6`): `br_taken | is_jal | is_jr`
+    //   - `nsel_imm` (`z = 14`): `!(br_taken | is_jal) | is_jr`
+    //   - `nsel_jr`  (`z = 20`): `!is_jr`
+    // -------------------------------------------------------------------------
 
-    // Route the 4 active-low gate enables from `col_xs[0..4] = [38, 41, 44, 47]` at `(xc, -6, -5)`
-    // into 4 vertical 10-bit risers at `x = x_gate = 28`:
-    //   - col 0 (`!en_jal`,  `x=38`) -> riser at `(28, -2, -2..-3)` (gates `jal_wb` at `z = 0`)
-    //   - col 1 (`!sel_seq`, `x=41`) -> riser at `(28, -2,  6.. 7)` (gates `pc_p1` at `z = 4`)
-    //   - col 2 (`!sel_imm`, `x=44`) -> riser at `(28, -2, 12..13)` (gates `imm10` at `z = 10`)
-    //   - col 3 (`!sel_jr`,  `x=47`) -> riser at `(28, -2, 18..19)` (gates `rs1_lo` at `z = 16`)
-    // Each climbs +4 Y (`-6 -> -2`) on 4 glass steps heading WEST from `xc - 2` to `xc - 6` at distinct Z!
-    let riser_targets: [(usize, &str, i32, i32); 4] = [
-        (0, "nen_jal", -2, -1),
-        (1, "nsel_seq", 6, 1),
-        (2, "nsel_imm", 14, 1),
-        (3, "nsel_jr", 20, 1),
-    ];
-    for &(col_i, name, z_riser, v_sign) in &riser_targets {
-        let xc = col_xs[col_i]; // 38, 41, 44, 47
-        // Run south at `y = -6` from `z_exit = -5` to `z_riser`, then climb +4 Y heading west!
-        if z_riser > z_exit {
-            b.on_solid((xc, y_or, z_exit + 1), &repeater("north"))?;
-            if z_exit + 2 <= z_riser {
-                b.flat_z(xc, y_or, z_exit + 2, z_riser, &format!("{name}_z"))?;
-            }
-        }
-        // Step west 1 with repeater at `(xc - 1, -6, z_riser)` -> climb 4 glass steps `(xc - 2..=xc - 5)` -> flat west to `x_gate + 1`?
-        // Wait: `x_gate = 28`, so `xc - 5` is `33, 36, 39, 42` -> STILL east of `28 + 4 = 32`!
-        // Feed riser at `(28, -2, z_riser)` from WEST or EAST? `emit_fast_riser` has `at(0, -2, 0)` at `u = 0` (`x = 28`),
-        // and `at(1, -1, 0)` at `u = 1` (`x = 29`) — wait: if we run `u` going WEST (`28 - u`) or start riser at `x = 28` fed from EAST at `x = 34`?
-        // If `emit_fast_riser` uses `at(u, y, v) = (x_gate - u, y, z_riser + v_sign * v)` (`dirs = ["east", "west"]`),
-        // then `u = 0` is at `x_gate = 28`, `u = 4` is at `24`, and the east side `x = 29..32` is COMPLETELY OPEN to receive the signal from `xc`!!
-        // CHECK THAT!
-        //   `(xc - 1, -6, z_riser)`: `repeater("east")` (inputs from EAST `xc`, outputs WEST!)
-        //   `(xc - 2, -6, z_riser)`: dust on concrete
-        //   `(xc - 3, -5, z_riser)`: dust on glass
-        //   `(xc - 4, -4, z_riser)`: dust on glass
-        //   `(xc - 5, -3, z_riser)`: dust on glass
-        //   `(xc - 6, -2, z_riser)`: dust on glass
-        //   flat west from `xc - 7` to `30` at `y = -2`, then `repeater("east")` at `(29, -2, z_riser)` -> drives `(28, -2, z_riser)` at `SS = 15`!
-        //   Check `xc = 38`: `xc - 6 = 32` -> flat `31..=30` -> rep at `29` -> riser at `28`!
-        //   Check `z_riser = -2`: `z_exit = -5`, so `col 0` (`x=38`) runs from `z=-5` to `z=-2` (`y=-6`) -> no conflict with `pc_stall` (`x=50, z=+1`) or `y_stall` (`x=53, z=-2`) or `done_next` (`x=56, z=-5`) because `xc = 38..47` is strictly WEST of `50`!
-        b.on_solid((xc - 1, y_or, z_riser), &repeater("east"))?;
-        let climb_net = format!("{name}_up");
-        b.dust_solid((xc - 2, y_or, z_riser), &climb_net)?;
-        b.dust_glass((xc - 3, y_or + 1, z_riser), &climb_net)?;
-        b.dust_glass((xc - 4, y_or + 2, z_riser), &climb_net)?;
-        b.dust_glass((xc - 5, y_or + 3, z_riser), &climb_net)?;
-        b.dust_glass((xc - 6, y_or + 4, z_riser), &climb_net)?;
-        if xc - 7 >= x_gate + 2 {
-            b.on_solid((xc - 7, -2, z_riser), &repeater("east"))?;
-            if xc - 8 >= x_gate + 2 {
-                b.flat_x(xc - 8, x_gate + 2, -2, z_riser, &format!("{name}_up2"))?;
-            }
-        }
-        b.on_solid((x_gate + 1, -2, z_riser), &repeater("east"))?;
-        b.emit_fast_riser(
-            name,
-            10,
-            |u, y, v| (x_gate - u, y, z_riser + v_sign * v),
-            ["east", "west"],
-        )?;
+    // 1. `en_jal` (`z = -2`) -> `!en_jal` -> climb `-8 -> -2` along `x = 20..25` -> riser `(28, -2, -2)`
+    b.pin("en_jal", (0, y_ctl, -2), "west")?;
+    b.on_solid((1, y_ctl, -2), &repeater("west"))?;
+    b.dust_solid((2, y_ctl, -2), "enjal_in")?;
+    b.put((3, y_ctl, -2), ACCENT)?;
+    b.put((4, y_ctl, -2), WALL_TORCH_EAST)?;
+    b.on_solid((5, y_ctl, -2), &repeater("west"))?;
+    b.flat_x(6, 18, y_ctl, -2, "nen_jal_x")?;
+    b.on_solid((19, y_ctl, -2), &repeater("west"))?;
+    b.dust_solid((20, y_ctl, -2), "nen_jal_up")?;
+    for step in 1..=6 {
+        b.dust_glass((20 + step, y_ctl + step, -2), "nen_jal_up")?;
     }
+    b.on_solid((27, -2, -2), &repeater("west"))?;
+    b.emit_fast_riser(
+        "nen_jal",
+        10,
+        |u, y, v| (x_gate + u, y, -2 - v),
+        ["west", "east"],
+    )?;
+
+    // 2. `br_taken` (`z = 1`) + `is_jal` (`z = 4`) -> `bj = br_taken | is_jal` at `(2, -8, 4)`
+    b.pin("br_taken", (0, y_ctl, 1), "west")?;
+    b.on_solid((1, y_ctl, 1), &repeater("west"))?;
+    b.flat_z(2, y_ctl, 1, 2, "brt_in")?;
+    b.on_solid((2, y_ctl, 3), &repeater("north"))?;
+
+    b.pin("is_jal", (0, y_ctl, 4), "west")?;
+    b.on_solid((1, y_ctl, 4), &repeater("west"))?;
+    b.dust_solid((2, y_ctl, 4), "bj_or")?;
+    b.on_solid((3, y_ctl, 4), &repeater("west"))?;
+    b.flat_x(4, 18, y_ctl, 4, "bj_bus")?;
+
+    // 3. `is_jr` (`z = 14`) -> 3 planar forks:
+    //    - North at `x = 2` -> `z = 6` -> east to `nsel_seq` OR at `(13, -8, 6)`
+    //    - East on `z = 14` -> `nsel_imm` OR at `(18, -8, 14)`
+    //    - South at `x = 4` -> `z = 20` -> invert `!is_jr` -> climb `x = 20..26` -> riser `(28, -2, 20)`
+    b.pin("is_jr", (0, y_ctl, 14), "west")?;
+    b.on_solid((1, y_ctl, 14), &repeater("west"))?;
+    b.flat_x(2, 12, y_ctl, 14, "jr_in")?;
+    b.on_solid((13, y_ctl, 14), &repeater("west"))?;
+    b.flat_x(14, 16, y_ctl, 14, "jr_imm")?;
+    b.on_solid((17, y_ctl, 14), &repeater("west"))?;
+
+    // Fork 3a: `is_jr` north at `x = 2` -> `z = 6` -> `(13, -8, 6)` (`nsel_seq`)
+    b.flat_z(2, y_ctl, 13, 6, "jr_in")?;
+    b.on_solid((3, y_ctl, 6), &repeater("west"))?;
+    b.flat_x(4, 11, y_ctl, 6, "jr_seq")?;
+    b.on_solid((12, y_ctl, 6), &repeater("west"))?;
+
+    // `bj` south tap at `x = 13` -> `(13, -8, 6)` (`nsel_seq_or = bj | is_jr`)
+    // Climbs early (`x = 15..21`), reaching `y = -5` at `x = 18` so `bj` passes cleanly UNDERNEATH at `x = 18, y = -8`!
+    b.on_solid((13, y_ctl, 5), &repeater("north"))?;
+    b.dust_solid((13, y_ctl, 6), "nsel_seq_or")?;
+    b.on_solid((14, y_ctl, 6), &repeater("west"))?;
+    b.dust_solid((15, y_ctl, 6), "nsel_seq_up")?;
+    for step in 1..=6 {
+        b.dust_glass((15 + step, y_ctl + step, 6), "nsel_seq_up")?;
+    }
+    b.flat_x(22, 26, -2, 6, "nsel_seq_up")?;
+    b.on_solid((27, -2, 6), &repeater("west"))?;
+    b.emit_fast_riser(
+        "nsel_seq",
+        10,
+        |u, y, v| (x_gate + u, y, 6 + v),
+        ["west", "east"],
+    )?;
+
+    // `bj` passes underneath `nsel_seq_up` (`y = -5` at `x = 18, z = 6`, glass at `-6`, AIR at `-7`) at `x = 18, y = -8`!
+    b.on_solid((18, y_ctl, 5), &repeater("north"))?;
+    b.flat_z(18, y_ctl, 6, 8, "bj_under")?;
+    b.put((18, y_ctl, 9), ACCENT)?;
+    b.put((18, y_ctl, 10), WALL_TORCH_SOUTH)?;
+    b.on_solid((18, y_ctl, 11), &repeater("north"))?;
+    b.dust_solid((18, y_ctl, 12), "nbj_s")?;
+    b.on_solid((18, y_ctl, 13), &repeater("north"))?;
+    // Merge `!bj` (`(18, -8, 13)`) and `is_jr` (`(17, -8, 14)`) at `(18, -8, 14)` (`nsel_imm_or`)!
+    b.dust_solid((18, y_ctl, 14), "nsel_imm_or")?;
+    b.on_solid((19, y_ctl, 14), &repeater("west"))?;
+    b.dust_solid((20, y_ctl, 14), "nsel_imm_up")?;
+    for step in 1..=6 {
+        b.dust_glass((20 + step, y_ctl + step, 14), "nsel_imm_up")?;
+    }
+    b.on_solid((27, -2, 14), &repeater("west"))?;
+    b.emit_fast_riser(
+        "nsel_imm",
+        10,
+        |u, y, v| (x_gate + u, y, 14 + v),
+        ["west", "east"],
+    )?;
+
+    // Fork 3b: `is_jr` south at `x = 4` -> `z = 20` -> `!is_jr` -> climb `x = 20..26` -> riser `(28, -2, 20)`
+    b.flat_z(4, y_ctl, 15, 20, "jr_in")?;
+    b.on_solid((5, y_ctl, 20), &repeater("west"))?;
+    b.put((6, y_ctl, 20), ACCENT)?;
+    b.put((7, y_ctl, 20), WALL_TORCH_EAST)?;
+    b.on_solid((8, y_ctl, 20), &repeater("west"))?;
+    b.flat_x(9, 18, y_ctl, 20, "nsel_jr_x")?;
+    b.on_solid((19, y_ctl, 20), &repeater("west"))?;
+    b.dust_solid((20, y_ctl, 20), "nsel_jr_up")?;
+    for step in 1..=6 {
+        b.dust_glass((20 + step, y_ctl + step, 20), "nsel_jr_up")?;
+    }
+    b.on_solid((27, -2, 20), &repeater("west"))?;
+    b.emit_fast_riser(
+        "nsel_jr",
+        10,
+        |u, y, v| (x_gate + u, y, 20 + v),
+        ["west", "east"],
+    )?;
+
+    // -------------------------------------------------------------------------
+    // Group B (`is_halt, done, reset` at `z = 23, 27, 30`, `y = -8`):
+    //   - `y_stall`   = `!is_halt | done`          -> east output at `(x_out, -8, 23)`
+    //   - `done_next` = `is_halt | done`           -> east output at `(x_out, -8, 27)`
+    //   - `pc_stall`  = `(is_halt | done) & !reset`-> east output at `(x_out, -8, 30)`
+    // -------------------------------------------------------------------------
+    b.pin("is_halt", (0, y_ctl, 23), "west")?;
+    b.on_solid((1, y_ctl, 23), &repeater("west"))?;
+    b.flat_x(2, 4, y_ctl, 23, "ih_in")?;
+    // `!is_halt` -> `y_stall` OR at `(8, -8, 23)`
+    b.put((5, y_ctl, 23), ACCENT)?;
+    b.put((6, y_ctl, 23), WALL_TORCH_EAST)?;
+    b.on_solid((7, y_ctl, 23), &repeater("west"))?;
+    b.dust_solid((8, y_ctl, 23), "yst_or")?;
+    b.on_solid((9, y_ctl, 23), &repeater("west"))?;
+    b.flat_x(10, x_out - 2, y_ctl, 23, "pcout_x_y_stall")?;
+    b.on_solid((x_out - 1, y_ctl, 23), &repeater("west"))?;
+    b.dust_solid((x_out, y_ctl, 23), "pcout_pin_y_stall")?;
+    b.output("y_stall", (x_out, y_ctl, 23));
+
+    // `done` (`z = 27`) -> north at `x = 8` to `yst_or (8, -8, 23)` AND east to `dn_or (10, -8, 27)`
+    b.pin("done", (0, y_ctl, 27), "west")?;
+    b.on_solid((1, y_ctl, 27), &repeater("west"))?;
+    b.flat_x(2, 8, y_ctl, 27, "dn_in")?;
+    b.flat_z(8, y_ctl, 26, 25, "dn_in")?;
+    b.on_solid((8, y_ctl, 24), &repeater("south"))?;
+    b.on_solid((9, y_ctl, 27), &repeater("west"))?;
+
+    // `is_halt` south tap at `x = 3` bridges over `dn_in` at `(8, -8, 25)` -> `dn_or (10, -8, 27)`
+    b.flat_z(3, y_ctl, 24, 25, "ih_in")?;
+    b.on_solid((4, y_ctl, 25), &repeater("west"))?;
+    b.dust_solid((5, y_ctl, 25), "ih_br")?;
+    b.dust_glass((6, y_ctl + 1, 25), "ih_br")?;
+    b.dust_glass((7, y_ctl + 2, 25), "ih_br")?;
+    b.dust_solid((8, y_ctl + 2, 25), "ih_br")?; // SOLID ceiling cut over `(8, -8, 25)`!
+    b.dust_solid((9, y_ctl + 1, 25), "ih_br")?;
+    b.dust_solid((10, y_ctl, 25), "ih_br")?;
+    b.on_solid((10, y_ctl, 26), &repeater("north"))?;
+
+    // `done_next` (`dn_or` at `(10, -8, 27)`) -> east to `(x_out, -8, 27)`
+    b.dust_solid((10, y_ctl, 27), "dn_or")?;
+    b.on_solid((11, y_ctl, 27), &repeater("west"))?;
+    b.flat_x(12, x_out - 2, y_ctl, 27, "pcout_x_done_next")?;
+    b.on_solid((x_out - 1, y_ctl, 27), &repeater("west"))?;
+    b.dust_solid((x_out, y_ctl, 27), "pcout_pin_done_next")?;
+    b.output("done_next", (x_out, y_ctl, 27));
+
+    // `pc_stall = SUBTRACT(done_next, reset)` at `(14, -8, 30)` -> east to `(x_out, -8, 30)`
+    b.flat_z(12, y_ctl, 28, 30, "pcout_x_done_next")?;
+    b.on_solid((13, y_ctl, 30), &repeater("west"))?;
+    b.pin("reset", (0, y_ctl, 30), "west")?;
+    b.on_solid((1, y_ctl, 30), &repeater("west"))?;
+    b.flat_x(2, 10, y_ctl, 30, "rst_in")?;
+    b.flat_z(10, y_ctl, 31, 32, "rst_in")?;
+    b.flat_x(11, 14, y_ctl, 32, "rst_in")?;
+    b.on_solid((14, y_ctl, 31), &repeater("south"))?;
+    b.on_solid((14, y_ctl, 30), SUBTRACT_WEST)?;
+    b.on_solid((15, y_ctl, 30), &repeater("west"))?;
+    b.flat_x(16, x_out - 2, y_ctl, 30, "pcout_x_pc_stall")?;
+    b.on_solid((x_out - 1, y_ctl, 30), &repeater("west"))?;
+    b.dust_solid((x_out, y_ctl, 30), "pcout_pin_pc_stall")?;
+    b.output("pc_stall", (x_out, y_ctl, 30));
 
     // -------------------------------------------------------------------------
     // Part B: 10-Bit Ripple Incrementer `pc_p1 = (pc + 1) & 0x3FF` (`x = 0..22`, `z = 0..8`)
@@ -1250,14 +1300,19 @@ pub fn build_cca_post32() -> Result<Tile, HdlError> {
             b.dust_solid((12, y0 - 8, -6), &next_net)?;
         }
     }
-    // Now `any_nonzero` is at `(12, 0, -5)` (`zsp_0`)! Drop it 6 blocks down to `y = -6` for the branch SOP:
-    // `(12, 0, -5)` -> `(13, -1, -5)` -> `(14, -2, -5)` -> `(15, -3, -5)` -> `(16, -4, -5)` -> `(17, -5, -5)` -> `(18, -6, -5)`!
+    // Now `any_nonzero` is at `(12, 0, -5)` (`zsp_0`)! Drop 2 blocks to `y = -2` at `(14, -2, -5)`,
+    // run NORTH at `y = -2` along `x = 14` (passing 2 blocks UNDER `ltu_y0` at `z = -12` and
+    // `en_sltu` at `z = -16`, and 2 blocks ABOVE the `y = -8..-4` branch SOP!) to `z = -22`,
+    // then drop 6 blocks EAST `(14, -2, -22) -> (20, -8, -22)` straight onto SOP input 4 (`x = 20`)!
     b.dust_solid((13, -1, -5), "zsp_0")?;
     b.dust_solid((14, -2, -5), "zsp_0")?;
-    b.dust_solid((15, -3, -5), "zsp_0")?;
-    b.dust_solid((16, -4, -5), "zsp_0")?;
-    b.dust_solid((17, -5, -5), "zsp_0")?;
-    b.dust_solid((18, -6, -5), "zsp_0")?;
+    b.on_solid((14, -2, -6), &repeater("south"))?;
+    b.flat_z(14, -2, -7, -20, "any_y2")?;
+    b.on_solid((14, -2, -21), &repeater("south"))?;
+    b.dust_solid((14, -2, -22), "any_drop")?;
+    for step in 1..=6 {
+        b.dust_solid((14 + step, -2 - step, -22), "any_drop")?;
+    }
 
     // 4. `y_in[32]` (`ltu` borrow bit) at `(-1, 64, 0)` on `(0, 64, 0)` -> drop 64 blocks down to `y = 0`
     //    via `BoardRouter::spiral_drop_down` (placed strictly north at `(6, -12)` so it's 100% clear of
@@ -1313,86 +1368,80 @@ pub fn build_cca_post32() -> Result<Tile, HdlError> {
     b.flat_x(21, 20, 0, -2, "nensltu_w")?;
     b.on_solid((19, 0, -2), &repeater("east"))?;
 
-    //   B) Drop `ltu` from `(ex.0 + 2, 0, ex.2)` down 6 blocks to `y = -6` for the branch SOP!
+    //   B) Drop `ltu` from `(ex.0 + 2, 0, ex.2) = (11, 0, -12)` down 2 blocks to `(11, -2, -14)`,
+    //      step west to `x = 10`, run NORTH at `y = -2` to `z = -20` (passing UNDER `en_sltu` at
+    //      `y = 0, z = -16` and ABOVE the `y = -8..-4` branch SOP!), then drop 6 blocks EAST
+    //      `(10, -2, -20) -> (16, -8, -20)` straight onto SOP input 3 (`x = 16`)!
     let lx = ex.0 + 2;
     let lz = ex.2;
+    b.dust_solid((lx, -1, lz - 1), "ltu_y0")?;
+    b.dust_solid((lx, -2, lz - 2), "ltu_y0")?;
+    b.flat_x(lx - 1, 10, -2, lz - 2, "ltu_y0")?;
+    b.on_solid((10, -2, lz - 3), &repeater("south"))?;
+    b.flat_z(10, -2, lz - 4, -18, "ltu_y2")?;
+    b.on_solid((10, -2, -19), &repeater("south"))?;
+    b.dust_solid((10, -2, -20), "ltu_drop2")?;
     for step in 1..=6 {
-        b.dust_solid((lx, -step, lz - step), "ltu_y0")?;
+        b.dust_solid((10 + step, -2 - step, -20), "ltu_drop2")?;
     }
-    let ltu_bot_z = lz - 6;
 
-    // 5. Branch condition SOP at `y_sop = -6`, `z0 = -44`, `x0 = 4`:
+    // 5. Branch condition SOP tucked directly underneath at `y_sop = -8`, `z0 = -14`, `x0 = 4`
+    //    (rows at `z = -14, -9, -4, +1`, `z_exit = +6`, `y = -9..-4`, completely isolated below
+    //     `en_cca_wb` at `y = -2, z = 2` and datapath at `y = 0..64`!):
     //    5 SOP inputs:
-    //      0: `is_br`        (west pin at `y = -6, z = -47`)
-    //      1: `br_cond[0]`   (west pin at `y = -6, z = -50`)
-    //      2: `br_cond[1]`   (west pin at `y = -6, z = -53`)
-    //      3: `any_nonzero`  (from `(18, -6, -5)` routed north to `(16, -6, -46)`!)
-    //      4: `ltu`          (from `(11, -6, -18)` routed north to `(20, -6, -46)`!)
-    //    4 active-HIGH rows (`row_pitch = 5`, `z = -44, -39, -34, -29`):
-    //      r0 (`EQ=0`):  `is_br=1, cond0=0, cond1=0, any_nonzero=0`
-    //      r1 (`NE=1`):  `is_br=1, cond0=1, cond1=0, any_nonzero=1`
-    //      r2 (`LTU=2`): `is_br=1, cond0=0, cond1=1, ltu=1`
-    //      r3 (`GEU=3`): `is_br=1, cond0=1, cond1=1, ltu=0`
-    //    1 OR column (`&[0, 1, 2, 3]`) -> `br_taken`!
+    //      0: `is_br`        (west pin at `y = -8, z = -17`)
+    //      1: `br_cond[0]`   (west pin at `y = -8, z = -20`)
+    //      2: `br_cond[1]`   (west pin at `y = -8, z = -23`)
+    //      3: `ltu`          (lands at `(16, -8, -20)` -> south to `(16, -8, -16)`)
+    //      4: `any_nonzero`  (lands at `(20, -8, -22)` -> south to `(20, -8, -16)`)
     let sop_x0 = 4;
-    let sop_z0 = -44;
-    let y_sop = -6;
+    let sop_z0 = -14;
+    let y_sop = -8;
 
     // Feed `is_br`, `br_cond[0]`, `br_cond[1]` from west face `x = -1`:
-    b.pin("is_br", (0, y_sop, -47), "west")?;
-    b.on_solid((1, y_sop, -47), &repeater("west"))?;
-    b.flat_x(2, sop_x0, y_sop, -47, "br_in_0")?;
+    b.pin("is_br", (0, y_sop, -17), "west")?;
+    b.on_solid((1, y_sop, -17), &repeater("west"))?;
+    b.flat_x(2, sop_x0, y_sop, -17, "br_in_0")?;
     b.on_solid((sop_x0, y_sop, sop_z0 - 2), &repeater("north"))?;
 
-    b.pin("br_cond", (0, y_sop, -50), "west")?;
-    b.on_solid((1, y_sop, -50), &repeater("west"))?;
-    b.flat_x(2, sop_x0 + 4, y_sop, -50, "br_in_1")?;
-    b.on_solid((sop_x0 + 4, y_sop, -49), &repeater("north"))?;
-    b.flat_z(sop_x0 + 4, y_sop, -48, sop_z0 - 3, "br_in_1z")?;
+    b.pin("br_cond", (0, y_sop, -20), "west")?;
+    b.on_solid((1, y_sop, -20), &repeater("west"))?;
+    b.flat_x(2, sop_x0 + 4, y_sop, -20, "br_in_1")?;
+    b.on_solid((sop_x0 + 4, y_sop, -19), &repeater("north"))?;
+    b.flat_z(sop_x0 + 4, y_sop, -18, sop_z0 - 3, "br_in_1z")?;
     b.on_solid((sop_x0 + 4, y_sop, sop_z0 - 2), &repeater("north"))?;
 
-    b.pin("br_cond", (0, y_sop, -53), "west")?;
-    b.on_solid((1, y_sop, -53), &repeater("west"))?;
-    b.flat_x(2, sop_x0 + 8, y_sop, -53, "br_in_2")?;
-    b.on_solid((sop_x0 + 8, y_sop, -52), &repeater("north"))?;
-    b.flat_z(sop_x0 + 8, y_sop, -51, sop_z0 - 3, "br_in_2z")?;
+    b.pin("br_cond", (0, y_sop, -23), "west")?;
+    b.on_solid((1, y_sop, -23), &repeater("west"))?;
+    b.flat_x(2, sop_x0 + 8, y_sop, -23, "br_in_2")?;
+    b.on_solid((sop_x0 + 8, y_sop, -22), &repeater("north"))?;
+    b.flat_z(sop_x0 + 8, y_sop, -21, sop_z0 - 3, "br_in_2z")?;
     b.on_solid((sop_x0 + 8, y_sop, sop_z0 - 2), &repeater("north"))?;
 
-    // Route `any_nonzero` from `(18, -6, -5)` on the OUTER path (`x = 27`, `z = -51`) to `sop_x0 + 12 = 16`:
-    b.on_solid((19, y_sop, -5), &repeater("west"))?;
-    b.flat_x(20, 27, y_sop, -5, "any_rt1")?;
-    b.on_solid((27, y_sop, -6), &repeater("south"))?;
-    b.flat_z(27, y_sop, -7, -51, "any_rt2")?;
-    b.on_solid((26, y_sop, -51), &repeater("east"))?;
-    b.flat_x(25, sop_x0 + 12, y_sop, -51, "any_rt3")?;
-    b.on_solid((sop_x0 + 12, y_sop, -50), &repeater("north"))?;
-    b.flat_z(sop_x0 + 12, y_sop, -49, sop_z0 - 3, "any_rt4")?;
+    // Feed `ltu` from `(16, -8, -20)` straight south into input 3 (`sop_x0 + 12 = 16`):
+    b.on_solid((sop_x0 + 12, y_sop, -19), &repeater("north"))?;
+    b.flat_z(sop_x0 + 12, y_sop, -18, sop_z0 - 3, "ltu_in_z")?;
     b.on_solid((sop_x0 + 12, y_sop, sop_z0 - 2), &repeater("north"))?;
 
-    // Route `ltu` from `(lx, -6, ltu_bot_z)` on the INNER path (`x = 24`, `z = -48`) to `sop_x0 + 16 = 20`:
-    b.on_solid((lx + 1, y_sop, ltu_bot_z), &repeater("west"))?;
-    b.flat_x(lx + 2, 24, y_sop, ltu_bot_z, "ltu_rt1")?;
-    b.on_solid((24, y_sop, ltu_bot_z - 1), &repeater("south"))?;
-    b.flat_z(24, y_sop, ltu_bot_z - 2, -48, "ltu_rt2")?;
-    b.on_solid((23, y_sop, -48), &repeater("east"))?;
-    b.flat_x(22, sop_x0 + 16, y_sop, -48, "ltu_rt3")?;
-    b.on_solid((sop_x0 + 16, y_sop, -47), &repeater("north"))?;
+    // Feed `any_nonzero` from `(20, -8, -22)` straight south into input 4 (`sop_x0 + 16 = 20`):
+    b.on_solid((sop_x0 + 16, y_sop, -21), &repeater("north"))?;
+    b.flat_z(sop_x0 + 16, y_sop, -20, sop_z0 - 3, "any_in_z")?;
     b.on_solid((sop_x0 + 16, y_sop, sop_z0 - 2), &repeater("north"))?;
 
     let n = Option::<bool>::None;
     let t = Some(true);
     let f = Some(false);
     let br_rows = vec![
-        vec![t, f, f, f, n], // EQ
-        vec![t, t, f, t, n], // NE
-        vec![t, f, t, n, t], // LTU
-        vec![t, t, t, n, f], // GEU
+        vec![t, f, f, n, f], // EQ:  cond=00 & any_nonzero=0
+        vec![t, t, f, n, t], // NE:  cond=01 & any_nonzero=1
+        vec![t, f, t, t, n], // LTU: cond=10 & ltu=1
+        vec![t, t, t, f, n], // GEU: cond=11 & ltu=0
     ];
     let (row_out_x, y_row) =
         b.emit_sop_rows("brsop", 5, &br_rows, sop_x0, y_sop, sop_z0, 5, true)?;
     let (y_or, col_xs, z_exit) =
         b.emit_or_columns("brsop", 4, &[&[0, 1, 2, 3]], row_out_x, y_row, sop_z0, 5)?;
-    // Output `br_taken` exiting East at `(col_xs[0] + 4, y_or, z_exit)`:
+    // Output `br_taken` exiting East at `(col_xs[0] + 2, y_or, z_exit)`:
     let xc = col_xs[0];
     b.on_solid((xc + 1, y_or, z_exit), &repeater("west"))?;
     b.dust_solid((xc + 2, y_or, z_exit), "br_taken_out")?;
@@ -1408,17 +1457,42 @@ pub fn build_cca_post32() -> Result<Tile, HdlError> {
 /// 32-bit micro-instruction decoder (`insn[32], done[1], reset[1]` -> all FPU datapath controls,
 /// `imm10[10]`, `rs1/rs2/rd[4]`, `use_imm`, `br_cond[2]`, `inp_sel[2]`, and gated `rf_we`).
 pub fn build_micro_decoder() -> Result<Tile, HdlError> {
-    // Rebuild `MicroDecoder` cleanly with that zero-crossing Z ordering!
+    build_micro_decoder_width(32)
+}
+
+/// Width-parameterized micro-instruction decoder (`insn_width` in `29..=32`).
+///
+/// Uses compact staggered `spiral_drop_down` towers for high-Y instruction fields, direct SOP-row
+/// East exits for all 13 single-term opcodes, and a minimal 6-column OR plane for multi-term
+/// controls, cutting footprint from `182×72×238` down to `95×(2*w+8)×154` (~3.1× smaller volume!).
+pub fn build_micro_decoder_width(insn_width: usize) -> Result<Tile, HdlError> {
+    if !(29..=32).contains(&insn_width) {
+        return Err(err(format!(
+            "MicroDecoder supports insn_width in 29..=32, got {insn_width}"
+        )));
+    }
+
     let mut b = TileBuilder::new("minecraft:magenta_concrete");
-    for bit in 0..32 {
+    for bit in 0..insn_width {
         let y = 2 * bit as i32;
         b.pin("insn", (0, y, 0), "west")?;
         b.on_solid((1, y, 0), &repeater("west"))?;
         b.dust_solid((2, y, 0), &format!("ins_{bit}"))?;
     }
 
-    // 1. `imm10[0..10]` (`insn[16..26]`) descends on `z = 0` (even) / `z = -2` (odd) to `y = 0..18`:
-    let x_imm_out = 44;
+    // Geometry constants:
+    //   - `x_flat = 32`: all 9 SOP-needed bits (`rd[4], use_imm, op[4]`) reach `y_dec = -8` by `x <= 30`.
+    //   - `x_sop0 = 36`: 8 SOP rails at `x = 36, 40, ..., 64`, `row_out_x = 70`.
+    //   - 6 OR columns (`col_xs = 72, 75, 78, 81, 84, 87`, `x_last = 89`).
+    //   - `x_out_east = 93`: ALL East-facing outputs (`imm10` + 36 control pins) exit flush on `x = 93`!
+    let x_flat = 32;
+    let y_dec = -8;
+    let x_sop0 = x_flat + 4; // 36
+    let z_sop0 = 36;
+    let x_out_east = 93;
+
+    // 1. `imm10[0..10]` (`insn[16..26]`) descends on `z = 0` (even) / `z = -2` (odd) to `y = 0..18`,
+    //    then runs straight East to `x_out_east = 93` (flush on East face, zero overhang!).
     for k in 0..10usize {
         let bit = 16 + k;
         let y_hi = 2 * bit as i32;
@@ -1457,45 +1531,35 @@ pub fn build_micro_decoder() -> Result<Tile, HdlError> {
         if z_lane == -2 {
             b.dust_solid((cx + 2, y_lo, -2), &out_lbl)?;
             b.dust_solid((cx + 2, y_lo, -1), &out_lbl)?;
-            b.flat_x(cx + 2, x_imm_out - 2, y_lo, 0, &out_lbl)?;
+            b.flat_x(cx + 2, x_out_east - 2, y_lo, 0, &out_lbl)?;
         } else {
-            b.flat_x(cx + 2, x_imm_out - 2, y_lo, 0, &out_lbl)?;
+            b.flat_x(cx + 2, x_out_east - 2, y_lo, 0, &out_lbl)?;
         }
-        b.on_solid((x_imm_out - 1, y_lo, 0), &repeater("west"))?;
-        b.dust_solid((x_imm_out, y_lo, 0), &format!("imm_pin_{k}"))?;
-        b.output("imm10", (x_imm_out, y_lo, 0));
+        b.on_solid((x_out_east - 1, y_lo, 0), &repeater("west"))?;
+        b.dust_solid((x_out_east, y_lo, 0), &format!("imm_pin_{k}"))?;
+        b.output("imm10", (x_out_east, y_lo, 0));
     }
 
-    // 2. Drop all 21 control/field bits to `y_dec = -8` in exact zero-crossing Z order:
-    //    - Pure pass-throughs (north, `idx = 0..12`, `z = 3..36`): `rs1[4], rs2[4], br_cond[2], inp_sel[2]`
-    //    - Hybrid pass-through + SOP (`idx = 12..17`, `z = 39..51`): `rd[4], use_imm`
-    //    - SOP-only (`idx = 17..21`, `z = 54..63`): `op[0..4]`
-    //    Look at the beauty of this order:
-    //    `op[0..4]` is southernmost (`z = 54..63`) -> turns south into `x_sop0 + 0..12`!
-    //    `use_imm` (`z = 51`) -> turns south into `x_sop0 + 16` AND continues east (past `x_sop0 + 16`)?
-    //    Wait: `rd[0..4]` (`z = 39..48`) wire-ORs at `x = x_sop0 + 20` (`rd_nz`) AND continues east!
-    //    NONE of them cross each other because `op[0..4]` turns at `x_sop0 + 0..12` (`z >= 54`, strictly south of `use_imm` at `z = 51`),
-    //    `use_imm` turns at `x_sop0 + 16` (`z >= 51`, strictly south of `rd` at `z <= 48`),
-    //    and `rd[0..4]` merges into `rd_nz` at `x_sop0 + 20` (`z >= 39`, strictly south of `rs1/rs2/br_cond/inp_sel` at `z <= 36`)!
-    //    **100% PLANAR! ZERO CROSSINGS! ZERO GLASS!**
-    let drop_bits: [usize; 21] = [
-        8, 9, 10, 11, // 0..4: rs1
-        12, 13, 14, 15, // 4..8: rs2
-        27, 28, // 8..10: br_cond
-        16, 17, // 10..12: inp_sel
-        4, 5, 6, 7, // 12..16: rd
-        26, // 16: use_imm
-        0, 1, 2, 3, // 17..21: op[0..4]
-    ];
+    // 2. Drop the 9 SOP-needed bits (`rd[0..4]` at `z = 3, 6, 9, 12`, `use_imm` at `z = 15`,
+    //    `op[0..4]` at `z = 18, 21, 24, 27`) down to `y_dec = -8`, all landing by `x_flat = 32`!
+    //    - `rd[0..4]` & `op[0..4]` (`y_hi = 0..14`) use fast 0-glass diagonal ramps (done by `x <= 29`).
+    //    - `use_imm` (`bit = 26`, `y_hi = 52`) uses a compact `3×3` `spiral_drop_down` at `x = 12..14, z = 14..16`.
+    let rd_zs = [3i32, 6, 9, 12];
+    let z_uimm = 15i32;
+    let op_zs = [18i32, 21, 24, 27];
 
-    let x_flat = 82;
-    let y_dec = -8;
-    let mut z_of = [0i32; 21];
-
-    for (idx, &bit) in drop_bits.iter().enumerate() {
+    // Drop `rd[0..4]` (bits 4..8) and `op[0..4]` (bits 0..4) via fast diagonal ramps:
+    for (tag, bit, z_d) in [
+        ("rd0", 4usize, rd_zs[0]),
+        ("rd1", 5, rd_zs[1]),
+        ("rd2", 6, rd_zs[2]),
+        ("rd3", 7, rd_zs[3]),
+        ("op0", 0, op_zs[0]),
+        ("op1", 1, op_zs[1]),
+        ("op2", 2, op_zs[2]),
+        ("op3", 3, op_zs[3]),
+    ] {
         let y_hi = 2 * bit as i32;
-        let z_d = 3 + 3 * idx as i32;
-        z_of[idx] = z_d;
         let net = format!("ins_{bit}");
         b.flat_z(2, y_hi, 1, z_d, &net)?;
         b.on_solid((3, y_hi, z_d), &repeater("west"))?;
@@ -1506,207 +1570,201 @@ pub fn build_micro_decoder() -> Result<Tile, HdlError> {
         let mut seg = 0usize;
         while cy > y_dec {
             if run == 12 {
-                b.dust_solid((cx, cy, z_d), &format!("drp{idx}_s{seg}"))?;
+                b.dust_solid((cx, cy, z_d), &format!("drp_{tag}_s{seg}"))?;
                 cx += 1;
                 b.on_solid((cx, cy, z_d), &repeater("west"))?;
                 cx += 1;
                 seg += 1;
                 run = 0;
             } else {
-                b.dust_solid((cx, cy, z_d), &format!("drp{idx}_s{seg}"))?;
+                b.dust_solid((cx, cy, z_d), &format!("drp_{tag}_s{seg}"))?;
                 cx += 1;
                 cy -= 1;
                 run += 1;
             }
         }
-        b.dust_solid((cx, y_dec, z_d), &format!("drp{idx}_s{seg}"))?;
+        b.dust_solid((cx, y_dec, z_d), &format!("drp_{tag}_s{seg}"))?;
         b.on_solid((cx + 1, y_dec, z_d), &repeater("west"))?;
-        b.flat_x(cx + 2, x_flat, y_dec, z_d, &format!("flt_{idx}"))?;
+        b.flat_x(cx + 2, x_flat, y_dec, z_d, &format!("flt_{tag}"))?;
     }
 
-    // SOP plane geometry (`y_dec = -8`, `x_sop0 = x_flat + 4 = 86`, `z_sop0 = 76`):
-    //   Inputs (8 rails at `x = 86, 90, 94, 98, 102, 106, 110, 114`):
-    //     0: `op[3]`   (idx 20, z = 63) -> turns south at `x = 86`
-    //     1: `op[2]`   (idx 19, z = 60) -> turns south at `x = 90`
-    //     2: `op[1]`   (idx 18, z = 57) -> turns south at `x = 94`
-    //     3: `op[0]`   (idx 17, z = 54) -> turns south at `x = 98`
-    //     4: `use_imm` (idx 16, z = 51) -> taps south at `x = 102` (AND continues east!)
-    //     5: `rd_nz`   (idx 12..16, z = 39..48) -> wire-ORs south at `x = 106` (each `rd[k]` ALSO continues east via repeater!)
-    //     6: `done`    (external west pin at `y = -8, z = 68` -> runs east to `x = 110` -> south!)
-    //     7: `reset`   (external west pin at `y = -8, z = 71` -> runs east to `x = 114` -> south!)
-    //   WAIT: check `op[3]` (`z=63`) turning at `x=86` vs `op[2]` (`z=60`) continuing east to `x=90`!
-    //   `z = 60` is NORTH of `z = 63`, so `op[2]` NEVER hits `op[3]`'s southward line (`z >= 63`)!!
-    //   And `done` (`z = 68`) and `reset` (`z = 71`) are SOUTH of `z = 63`, so `done`/`reset` entering from WEST
-    //   at `z = 68, 71` WOULD cross `x = 86..106`!
-    //   SO PUT `done` and `reset` on rails **0 and 1** (`x = 86` and `x = 90`), and `op[3..0], use_imm, rd_nz` on rails **2..7** (`x = 94..114`)!!
-    //   CHECK THAT:
-    //     - Rail 0 (`x = 86`): `reset`   (`z = 71` -> stops at `x = 86`, turns south `z = 71..74`!)
-    //     - Rail 1 (`x = 90`): `done`    (`z = 68` -> stops at `x = 90`, turns south `z = 68..74`!)
-    //     - Rail 2 (`x = 94`): `op[3]`   (`z = 63` -> stops at `x = 94`, turns south `z = 63..74`!)
-    //     - Rail 3 (`x = 98`): `op[2]`   (`z = 60` -> stops at `x = 98`, turns south `z = 60..74`!)
-    //     - Rail 4 (`x = 102`): `op[1]`  (`z = 57` -> stops at `x = 102`, turns south `z = 57..74`!)
-    //     - Rail 5 (`x = 106`): `op[0]`  (`z = 54` -> stops at `x = 106`, turns south `z = 54..74`!)
-    //     - Rail 6 (`x = 110`): `use_imm`(`z = 51` -> taps south `z = 51..74`, AND continues east!)
-    //     - Rail 7 (`x = 114`): `rd_nz`  (`z = 39..48` -> wire-ORs at `x = 114`, south `z = 39..74`!)
-    //   **ZERO CROSSINGS!! Every single line turns strictly south of everything east of it!**
-    let x_sop0 = x_flat + 4; // 86
-    let z_sop0 = 76;
+    // Drop `use_imm` (bit 26, `y_hi = 52`) via `spiral_drop_down` at `x = 12..14, z = 14..16`!
+    // Also drop all 12 pure pass-throughs (`rs1[4], rs2[4], br_cond[2], inp_sel[2]`) from `y_hi >= 16`
+    // down to `y_pass = 0` (3 blocks ABOVE the `y = -8..-4` SOP!) using staggered `spiral_drop_down`
+    // towers at `x = 22..24` (even) and `x = 28..30` (odd) on unused East-edge Z slots!
+    let pass_specs: [(&str, usize, i32); 12] = [
+        ("rs1", 8, 18),
+        ("rs1", 9, 21),
+        ("rs1", 10, 24),
+        ("rs1", 11, 27),
+        ("rs2", 12, 30),
+        ("rs2", 13, 33),
+        ("rs2", 14, 36),
+        ("rs2", 15, 39),
+        ("br_cond", 27, 42),
+        ("br_cond", 28, 66),
+        ("inp_sel", 16, 69),
+        ("inp_sel", 17, 72),
+    ];
 
-    // External `done` and `reset` pins on West face (`x = -1, y = -8`):
-    b.pin("reset", (0, y_dec, 71), "west")?;
-    b.on_solid((1, y_dec, 71), &repeater("west"))?;
-    b.flat_x(2, x_sop0, y_dec, 71, "dec_rst")?;
-    b.on_solid((x_sop0, y_dec, 72), &repeater("north"))?;
-    b.dust_solid((x_sop0, y_dec, 73), "dec_rst_z")?;
+    // Feed `use_imm` (bit 26) and all 12 pure pass-throughs south along `x = 2` and east into
+    // repeaters at `sx - 3` driving each spiral's `entry` dust at `sx - 2`!
+    b.flat_z(2, 52, 1, z_uimm, "ins_26")?;
+    b.on_solid((3, 52, z_uimm), &repeater("west"))?;
+    b.flat_x(4, 8, 52, z_uimm, "uimm_top")?;
+    b.on_solid((9, 52, z_uimm), &repeater("west"))?;
+
+    for (k, &(_, bit, z_d)) in pass_specs.iter().enumerate() {
+        let y_hi = 2 * bit as i32;
+        let sx = if k % 2 == 0 { 22 } else { 28 };
+        b.flat_z(2, y_hi, 1, z_d, &format!("ins_{bit}"))?;
+        b.on_solid((3, y_hi, z_d), &repeater("west"))?;
+        b.flat_x(4, sx - 4, y_hi, z_d, &format!("pass_top_{k}"))?;
+        b.on_solid((sx - 3, y_hi, z_d), &repeater("west"))?;
+    }
+
+    // Place all 13 `spiral_drop_down` towers cleanly via `BoardRouter`:
+    let mut router = BoardRouter::from_tile(b.tile);
+    let uimm_ep = router.spiral_drop_down(
+        "dec_uimm_drop",
+        12,
+        z_uimm - 1,
+        52,
+        y_dec,
+        Dir::West,
+        Dir::East,
+    )?;
+    let mut pass_exits: Vec<(i32, i32, i32)> = Vec::with_capacity(pass_specs.len());
+    for (k, &(_, bit, z_d)) in pass_specs.iter().enumerate() {
+        let y_hi = 2 * bit as i32;
+        let sx = if k % 2 == 0 { 22 } else { 28 };
+        let ep = router.spiral_drop_down(
+            &format!("dec_pass_{k}"),
+            sx,
+            z_d - 1,
+            y_hi,
+            0,
+            Dir::West,
+            Dir::East,
+        )?;
+        pass_exits.push(ep.exit);
+    }
+    b.tile = router.into_tile();
+
+    // 3. Connect `use_imm` exit `(16, -8, 15)` -> `x_flat = 32`:
+    b.on_solid((uimm_ep.exit.0 + 1, y_dec, z_uimm), &repeater("west"))?;
+    b.flat_x(uimm_ep.exit.0 + 2, x_flat, y_dec, z_uimm, "flt_uimm")?;
+
+    // Connect all 12 pure pass-through exits at `y = 0` straight East to `x_out_east = 93`!
+    for (k, &(port_name, _, z_d)) in pass_specs.iter().enumerate() {
+        let ex = pass_exits[k];
+        b.on_solid((ex.0 + 1, 0, z_d), &repeater("west"))?;
+        b.flat_x(ex.0 + 2, x_out_east - 2, 0, z_d, &format!("pass_e_{k}"))?;
+        b.on_solid((x_out_east - 1, 0, z_d), &repeater("west"))?;
+        b.dust_solid((x_out_east, 0, z_d), &format!("pass_pin_{k}"))?;
+        b.output(port_name, (x_out_east, 0, z_d));
+    }
+
+    // 4. External `done` (`z = 30`) and `reset` (`z = 33`) West pins at `y_dec = -8`:
+    //    - Rail 0 (`x = 36`): `reset` (`z = 33`)
+    //    - Rail 1 (`x = 40`): `done`  (`z = 30`)
+    b.pin("reset", (0, y_dec, 33), "west")?;
+    b.on_solid((1, y_dec, 33), &repeater("west"))?;
+    b.flat_x(2, x_sop0, y_dec, 33, "dec_rst")?;
     b.on_solid((x_sop0, y_dec, z_sop0 - 2), &repeater("north"))?;
 
-    b.pin("done", (0, y_dec, 68), "west")?;
-    b.on_solid((1, y_dec, 68), &repeater("west"))?;
-    b.flat_x(2, x_sop0 + 4, y_dec, 68, "dec_done")?;
-    b.on_solid((x_sop0 + 4, y_dec, 69), &repeater("north"))?;
-    b.flat_z(x_sop0 + 4, y_dec, 70, z_sop0 - 3, "dec_done_z")?;
+    b.pin("done", (0, y_dec, 30), "west")?;
+    b.on_solid((1, y_dec, 30), &repeater("west"))?;
+    b.flat_x(2, x_sop0 + 4, y_dec, 30, "dec_done")?;
+    b.on_solid((x_sop0 + 4, y_dec, 31), &repeater("north"))?;
+    b.flat_z(x_sop0 + 4, y_dec, 32, z_sop0 - 3, "dec_done_z")?;
     b.on_solid((x_sop0 + 4, y_dec, z_sop0 - 2), &repeater("north"))?;
 
-    // `op[3], op[2], op[1], op[0]` -> rails 2, 3, 4, 5 (`x = 94, 98, 102, 106`):
-    for (rail_i, idx) in [(2, 20usize), (3, 19), (4, 18), (5, 17)] {
+    // `op[3], op[2], op[1], op[0]` -> SOP rails 2, 3, 4, 5 (`x = 44, 48, 52, 56`):
+    for (rail_i, (op_i, zd)) in [
+        (2, (3usize, op_zs[3])),
+        (3, (2, op_zs[2])),
+        (4, (1, op_zs[1])),
+        (5, (0, op_zs[0])),
+    ] {
         let xr = x_sop0 + 4 * rail_i;
-        let zd = z_of[idx];
         b.on_solid((x_flat + 1, y_dec, zd), &repeater("west"))?;
-        b.flat_x(x_flat + 2, xr, y_dec, zd, &format!("op_x_{idx}"))?;
+        b.flat_x(x_flat + 2, xr, y_dec, zd, &format!("op_x_{op_i}"))?;
         b.on_solid((xr, y_dec, zd + 1), &repeater("north"))?;
-        b.flat_z(xr, y_dec, zd + 2, z_sop0 - 3, &format!("op_s_{idx}"))?;
+        b.flat_z(xr, y_dec, zd + 2, z_sop0 - 3, &format!("op_s_{op_i}"))?;
         b.on_solid((xr, y_dec, z_sop0 - 2), &repeater("north"))?;
     }
 
-    // `use_imm` (idx 16, `z = 51`) -> taps south into rail 6 (`x = 110`) AND bridges over `rd_nz` (`x = 114`) to `x_out_east`:
-    let x_out_east = 178; // East edge aligned past OR matrix!
+    // `use_imm` (`z = 15`) -> taps south into rail 6 (`x = 60`) AND bridges over `rd_nz` (`x = 64`) to `x_out_east`:
     {
-        let xr = x_sop0 + 24; // 110
-        let zd = z_of[16]; // 51
-        b.on_solid((x_flat + 1, y_dec, zd), &repeater("west"))?;
-        b.flat_x(x_flat + 2, xr - 2, y_dec, zd, "uimm_x")?;
-        b.on_solid((xr - 1, y_dec, zd), &repeater("west"))?;
-        b.dust_solid((xr, y_dec, zd), "uimm_hub")?;
-        b.on_solid((xr, y_dec, zd + 1), &repeater("north"))?;
-        b.flat_z(xr, y_dec, zd + 2, z_sop0 - 3, "uimm_s")?;
+        let xr = x_sop0 + 24; // 60
+        let xr_rd = x_sop0 + 28; // 64
+        b.on_solid((x_flat + 1, y_dec, z_uimm), &repeater("west"))?;
+        b.flat_x(x_flat + 2, xr - 2, y_dec, z_uimm, "uimm_x")?;
+        b.on_solid((xr - 1, y_dec, z_uimm), &repeater("west"))?;
+        b.dust_solid((xr, y_dec, z_uimm), "uimm_hub")?;
+        b.on_solid((xr, y_dec, z_uimm + 1), &repeater("north"))?;
+        b.flat_z(xr, y_dec, z_uimm + 2, z_sop0 - 3, "uimm_s")?;
         b.on_solid((xr, y_dec, z_sop0 - 2), &repeater("north"))?;
-        // Overpass bridge across `rd_nz` (`x = 114`) and continue east to output pin:
-        b.dust_solid((111, y_dec, zd), "uimm_hub")?;
-        b.dust_glass((112, y_dec + 1, zd), "uimm_hub")?;
-        b.dust_glass((113, y_dec + 2, zd), "uimm_hub")?;
-        b.dust_solid((114, y_dec + 2, zd), "uimm_hub")?; // SOLID ceiling cut over rd_nz at (114, y_dec, zd)
-        b.dust_solid((115, y_dec + 1, zd), "uimm_hub")?;
-        b.dust_solid((116, y_dec, zd), "uimm_hub")?;
-        b.on_solid((117, y_dec, zd), &repeater("west"))?;
-        b.flat_x(118, x_out_east - 2, y_dec, zd, "pass_uimm")?;
-        b.on_solid((x_out_east - 1, y_dec, zd), &repeater("west"))?;
-        b.dust_solid((x_out_east, y_dec, zd), "pass_uimm_pin")?;
-        b.output("use_imm", (x_out_east, y_dec, zd));
+        // Overpass bridge across `rd_nz` (`x = xr_rd = 64`) to `x_out_east`:
+        b.dust_solid((xr + 1, y_dec, z_uimm), "uimm_hub")?;
+        b.dust_glass((xr + 2, y_dec + 1, z_uimm), "uimm_hub")?;
+        b.dust_glass((xr + 3, y_dec + 2, z_uimm), "uimm_hub")?;
+        b.dust_solid((xr_rd, y_dec + 2, z_uimm), "uimm_hub")?; // SOLID ceiling cut over `rd_nz`!
+        b.dust_solid((xr_rd + 1, y_dec + 1, z_uimm), "uimm_hub")?;
+        b.dust_solid((xr_rd + 2, y_dec, z_uimm), "uimm_hub")?;
+        b.on_solid((xr_rd + 3, y_dec, z_uimm), &repeater("west"))?;
+        b.flat_x(xr_rd + 4, x_out_east - 2, y_dec, z_uimm, "pass_uimm")?;
+        b.on_solid((x_out_east - 1, y_dec, z_uimm), &repeater("west"))?;
+        b.dust_solid((x_out_east, y_dec, z_uimm), "pass_uimm_pin")?;
+        b.output("use_imm", (x_out_east, y_dec, z_uimm));
     }
 
-    // `rd[0..4]` (idx 12..16, `z = 39, 42, 45, 48`):
-    //   Each continues east to `x_out_east` AND taps via `repeater("west")` at `x = 113` into the
-    //   vertical `rd_nz` wire-OR rail at `x = 114` (rail 7)!
-    //   Wait: if `rd[k]` continues east across `x = 114`, it would intersect the `rd_nz` rail at `(114, y_dec, z_d)`!
-    //   FIX: Wire-OR `rd[0..4]` at `x = 114`? No, expose `rd[0..4]` by putting a tiny 1-block bridge?
-    //   EVEN SIMPLER!! `rd[0..4]` turns south at `x = 114` ONLY after branching east at `x = 112`? Still crosses `114`!
-    //   Put `rd_nz` rail at **`x = 114`** and route `rd[0..4]` outputs **NORTH**? No, just hop `rd[0..3]` over `x = 114`?
-    //   Even simpler: put `rd[0..4]` BEFORE `x_sop0` (`x = 84`? No, `x_flat = 82`):
-    //   Tap `rd[0..4]` (`z = 39..48`) UP +2 Y (`y = -6`) at `x = 111..117`? NO! Look at `x = 114` (`z = 39..48`):
-    //   `rd[0]` (`z = 39`) is NORTH of `rd[1..3]` (`z = 42, 45, 48`), so if `rd_nz` runs at `x = 114` (`y = -8`)
-    //   and `rd[0..4]` jumps **OVER** `x = 114` at `y = -6` (2-block concrete bridge at `x = 112..116`, `y = -6`?
-    //   Wait: `x = 114, y = -7` is concrete floor of the bridge — solid block directly over `rd_nz` dust at `(114, -8, z_d)` is a LEGAL ceiling tunnel!).
-    //   VERIFY THAT IN MINECRAFT PHYSICS & `check_crosstalk`!!
-    //     - Lower wire (`rd_nz`): runs flat South along `(114, -8, 39..=74)` on concrete `(114, -9, ...)`.
-    //     - At `z = 39, 42, 45, 48`, `rd[k]` arrives at `(111, -8, z)`:
-    //       1. Taps into `rd_nz`: `(112, -8, z)` = `repeater("west")` -> outputs EAST directly into `(113, -8, z)` -> `(114, -8, z)`? Wait: put `repeater("west")` at `(113, -8, z)` (reads `(112, -8, z)` -> outputs into `(114, -8, z)`!)
-    //       2. Wait: to jump over `(114, -8, z)` to `(116, -8, z)`:
-    //          - `(111, -8, z)`: dust (`flt_k`)
-    //          - `(112, -7, z)`: dust on GLASS (`flt_k` — climbs +1!)
-    //          - `(113, -6, z)`: dust on GLASS (`flt_k` — climbs +1! Note `(113, -8, z)` is repeater, `(113, -7, z)` is GLASS on top of repeater! Legal!)
-    //          - `(114, -6, z)`: dust on SOLID `(114, -7, z)` (`flt_k` — SOLID ceiling directly over `(114, -8, z)` `rd_nz` dust! Completely cuts diagonal coupling!)
-    //          - `(115, -7, z)`: dust on SOLID `(115, -8, z)` (`flt_k` — wait: `(115, -7, z)` is diagonally down-east from `(114, -6, z)` AND diagonally up-east from `(114, -8, z)`!! Because `(114, -7, z)` IS SOLID, `ceiling_cut == true` for `(114, -8, z)`, so `(114, -8, z)` CANNOT couple diagonally to `(115, -7, z)`!! Check `drc.rs` line 209: `ceiling_cut` checks `(x, y+1, z) = (114, -7, z)` = SOLID -> `true`! ZERO crosstalk!)
-    //          - `(116, -8, z)`: dust on SOLID (`flt_k`) -> continues straight east to `x_out_east`!!
-    //   WAIT A SECOND! Check `(113, -7, z)` (under `(113, -6, z)`): `(113, -8, z)` is `repeater("west")` (not dust!). What about `(112, -7, z)` vs `(114, -8, z)`? 2 blocks apart in X!
-    //   What about `(112, -8, z)` (feeding repeater at `(113, -8, z)`) vs `(112, -7, z)`? They are at the SAME `(x, z)` (`dy = 1`), wait: `(112, -7, z)` needs a floor at `(112, -8, z)` — so `(112, -8, z)` can't be BOTH dust AND glass!
-    //   Simply step the bridge 1 block west (`x = 110..116`):
-    //     - `(110, -8, z)`: dust (`flt_k`), ALSO branches south `(110, -8, z + 1)` -> `(111, -8, z + 1)` -> `(112, -8, z + 1)` -> `repeater("west")` at `(113, -8, z + 1)` -> `(114, -8, z + 1)` (`rd_nz`!)!
-    //     - Bridge stays strictly on `z`:
-    //       `(111, -8, z)` dust -> `(112, -7, z)` glass -> `(113, -6, z)` glass -> `(114, -6, z)` SOLID `(114, -7, z)` -> `(115, -7, z)` SOLID -> `(116, -8, z)` SOLID -> east to `x_out_east`!
-    //     - Check `(111, -8, z + 1)` vs `(112, -7, z)`: same net `flt_k`!
-    //     - Check `(114, -8, z)` vs `(113, -7, z)` / `(115, -7, z)`: `(114, -7, z)` is SOLID (`ceiling_cut = true`), so ZERO diagonal coupling!
-    //     - Check `(113, -8, z + 1)` repeater vs `z + 2` (next `rd` is at `z + 3`, 2 blocks away!): ZERO collision!
+    // `rd[0..4]` (`z = 3, 6, 9, 12`) -> wire-OR into `rd_nz` (rail 7 at `x = 64`) AND bridge over `x = 64` to `x_out_east`:
     {
-        let xr = x_sop0 + 28; // 114
-        // Run `rd_nz` rail along `x = xr = 114` from `z = 40` to `z_sop0 - 3 = 73`:
-        b.flat_z(xr, y_dec, z_of[12] + 1, z_sop0 - 3, "rd_nz")?;
+        let xr = x_sop0 + 28; // 64
+        b.flat_z(xr, y_dec, rd_zs[0] + 1, z_sop0 - 3, "rd_nz")?;
         b.on_solid((xr, y_dec, z_sop0 - 2), &repeater("north"))?;
 
-        for idx in 12..16usize {
-            let zd = z_of[idx]; // 39, 42, 45, 48
+        for (i, &zd) in rd_zs.iter().enumerate() {
             b.on_solid((x_flat + 1, y_dec, zd), &repeater("west"))?;
-            b.flat_x(x_flat + 2, 108, y_dec, zd, &format!("rd_x_{idx}"))?;
-            b.on_solid((109, y_dec, zd), &repeater("west"))?;
-            let net = format!("rd_hub_{idx}");
-            b.dust_solid((110, y_dec, zd), &net)?;
-            b.dust_solid((111, y_dec, zd), &net)?;
+            b.flat_x(x_flat + 2, xr - 6, y_dec, zd, &format!("rd_x_{i}"))?;
+            b.on_solid((xr - 5, y_dec, zd), &repeater("west"))?;
+            let net = format!("rd_hub_{i}");
+            b.dust_solid((xr - 4, y_dec, zd), &net)?;
+            b.dust_solid((xr - 3, y_dec, zd), &net)?;
             // Branch to `rd_nz` at `zd + 1`:
-            b.dust_solid((110, y_dec, zd + 1), &net)?;
-            b.dust_solid((111, y_dec, zd + 1), &net)?;
-            b.dust_solid((112, y_dec, zd + 1), &net)?;
-            b.on_solid((113, y_dec, zd + 1), &repeater("west"))?;
-            // Overpass bridge on `zd` across `x = 114`:
-            b.dust_glass((112, y_dec + 1, zd), &net)?;
-            b.dust_glass((113, y_dec + 2, zd), &net)?;
-            b.dust_solid((114, y_dec + 2, zd), &net)?; // SOLID at (114, y_dec+1, zd) = ceiling cut!
-            b.dust_solid((115, y_dec + 1, zd), &net)?;
-            b.dust_solid((116, y_dec, zd), &net)?;
-            b.on_solid((117, y_dec, zd), &repeater("west"))?;
-            b.flat_x(118, x_out_east - 2, y_dec, zd, &format!("pass_rd_{idx}"))?;
+            b.dust_solid((xr - 4, y_dec, zd + 1), &net)?;
+            b.dust_solid((xr - 3, y_dec, zd + 1), &net)?;
+            b.dust_solid((xr - 2, y_dec, zd + 1), &net)?;
+            b.on_solid((xr - 1, y_dec, zd + 1), &repeater("west"))?;
+            // Overpass bridge on `zd` across `x = xr = 64`:
+            b.dust_glass((xr - 2, y_dec + 1, zd), &net)?;
+            b.dust_glass((xr - 1, y_dec + 2, zd), &net)?;
+            b.dust_solid((xr, y_dec + 2, zd), &net)?; // SOLID ceiling cut!
+            b.dust_solid((xr + 1, y_dec + 1, zd), &net)?;
+            b.dust_solid((xr + 2, y_dec, zd), &net)?;
+            b.on_solid((xr + 3, y_dec, zd), &repeater("west"))?;
+            b.flat_x(xr + 4, x_out_east - 2, y_dec, zd, &format!("pass_rd_{i}"))?;
             b.on_solid((x_out_east - 1, y_dec, zd), &repeater("west"))?;
-            b.dust_solid((x_out_east, y_dec, zd), &format!("pass_rd_pin_{idx}"))?;
+            b.dust_solid((x_out_east, y_dec, zd), &format!("pass_rd_pin_{i}"))?;
             b.output("rd", (x_out_east, y_dec, zd));
         }
     }
 
-    // Pure pass-throughs (`idx = 0..12`: `rs1[4], rs2[4], br_cond[2], inp_sel[2]`) run straight East to `x_out_east`:
-    for (idx, port_name) in [
-        (0, "rs1"),
-        (1, "rs1"),
-        (2, "rs1"),
-        (3, "rs1"),
-        (4, "rs2"),
-        (5, "rs2"),
-        (6, "rs2"),
-        (7, "rs2"),
-        (8, "br_cond"),
-        (9, "br_cond"),
-        (10, "inp_sel"),
-        (11, "inp_sel"),
-    ] {
-        let zd = z_of[idx];
-        b.on_solid((x_flat + 1, y_dec, zd), &repeater("west"))?;
-        b.flat_x(x_flat + 2, x_out_east - 2, y_dec, zd, &format!("pass_{idx}"))?;
-        b.on_solid((x_out_east - 1, y_dec, zd), &repeater("west"))?;
-        b.dust_solid((x_out_east, y_dec, zd), &format!("pass_pin_{idx}"))?;
-        b.output(port_name, (x_out_east, y_dec, zd));
-    }
-
-    // Now build the 18-row SOP opcode/control decoder (`z_sop0 = 76`, `row_pitch = 5`):
-    // SOP inputs:
-    //   0: `reset`, 1: `done`, 2: `op[3]`, 3: `op[2]`, 4: `op[1]`, 5: `op[0]`, 6: `use_imm`, 7: `rd_nz`
-    // Rows 0..16: exact 16 opcodes `op == 0..=15`!
-    // Row 16: `is_jr` = `(op == 14) & use_imm`!
-    // Row 17: `rf_we_a` = `op[3]==0 & rd_nz==1 & done==0 & reset==0` (opcodes 0..=7: Add, Sub, Sltu, Xor, And, Or, Sll, Srl -> ALL write!)
-    // Row 18: `rf_we_b` = `op[3]==1 & op[2]==0 & rd_nz==1 & done==0 & reset==0` (opcodes 8..=11: Sra, Mul, Clz, Ldc -> ALL write!)
-    // Row 19: `rf_we_c` = `op == 12 & rd_nz==1 & done==0 & reset==0` (Inp -> writes!)
-    // Row 20: `rf_we_d` = `op == 14 & rd_nz==1 & done==0 & reset==0` (Jal -> writes!)
-    // CHECK `rf_we`: opcodes `0..12` and `14` write iff `rd_nz && !done && !reset`; ONLY `13 (Br)` and `15 (Halt)` do NOT write!
-    // That's 21 rows (`z = 76..176`), 100% exact, 0 extra gates!
+    // 5. 20-row SOP opcode/control decoder (`z_sop0 = 36`, `row_pitch = 5`):
+    //    SOP inputs (8 rails `x = 36..64`):
+    //      0: `reset`, 1: `done`, 2: `op[3]`, 3: `op[2]`, 4: `op[1]`, 5: `op[0]`, 6: `use_imm`, 7: `rd_nz`
+    //    - Rows 0..16: exact 16 opcodes `op == 0..=15`
+    //    - Row 16: `is_jr = (op == 14) & use_imm`
+    //    - Rows 17..20 (`rf_we` = `!reset & !done & rd_nz & !(op3 & op2 & op0)` -> 3 De Morgan terms!):
+    //        r17: `op3 == 0` (opcodes 0..7)
+    //        r18: `op2 == 0` (opcodes 0..3, 8..11)
+    //        r19: `op0 == 0` (even opcodes, covering 12=Inp and 14=Jal while excluding 13=Br and 15=Halt!)
     let n = Option::<bool>::None;
     let t = Some(true);
     let f = Some(false);
-    let mut dec_rows: Vec<Vec<Option<bool>>> = Vec::with_capacity(21);
+    let mut dec_rows: Vec<Vec<Option<bool>>> = Vec::with_capacity(20);
     for op in 0..16u8 {
         dec_rows.push(vec![
             n,
@@ -1719,56 +1777,61 @@ pub fn build_micro_decoder() -> Result<Tile, HdlError> {
             n,
         ]);
     }
-    // r16: `is_jr` = (op == 14 = 1110) & use_imm == 1
-    dec_rows.push(vec![n, n, t, t, t, f, t, n]);
-    // r17..r20: `rf_we` terms (`reset=0, done=0, rd_nz=1`, opcode != 13 and != 15)
-    dec_rows.push(vec![f, f, f, n, n, n, n, t]); // 0..7
-    dec_rows.push(vec![f, f, t, f, n, n, n, t]); // 8..11
-    dec_rows.push(vec![f, f, t, t, f, f, n, t]); // 12 (Inp)
-    dec_rows.push(vec![f, f, t, t, t, f, n, t]); // 14 (Jal)
+    dec_rows.push(vec![n, n, t, t, t, f, t, n]); // r16: is_jr
+    dec_rows.push(vec![f, f, f, n, n, n, n, t]); // r17: rf_we (!op3)
+    dec_rows.push(vec![f, f, n, f, n, n, n, t]); // r18: rf_we (!op2)
+    dec_rows.push(vec![f, f, n, n, n, f, n, t]); // r19: rf_we (!op0)
 
     let (row_out_x, y_row) =
         b.emit_sop_rows("decsop", 8, &dec_rows, x_sop0, y_dec, z_sop0, 5, true)?;
-    // `row_out_x = 86 + 28 + 3 + 3 = 120`, `y_row = -4`.
+    // `row_out_x = 36 + 28 + 3 + 3 = 70`, `y_row = -4`.
 
-    // 18 OR columns (one per decoded control output!):
-    let out_specs: [(&str, &[usize]); 18] = [
+    // 6. Minimal 6-column OR matrix (only multi-term outputs + `is_jal` duplicate of row 14!):
+    //    All 13 single-term outputs exit DIRECTLY East from their SOP row at `y_row = -4`,
+    //    eliminating 13 OR columns (-39 X) and 13 south fanout tracks (-39 Z)!
+    let or_specs: [(&str, &[usize]); 6] = [
         ("cca_sub", &[1, 2, 13]),     // Sub, Sltu, Br
-        ("cca_logic", &[3]),          // Xor
         ("en_cca_wb", &[0, 1, 3]),    // Add, Sub, Xor
-        ("en_sltu", &[2]),            // Sltu
-        ("bit_and_en", &[4]),         // And
-        ("bit_or_en", &[5]),          // Or
         ("shf_en", &[6, 7, 8]),       // Sll, Srl, Sra
         ("shf_right", &[7, 8]),       // Srl, Sra
-        ("shf_arith", &[8]),          // Sra
-        ("en_mul", &[9]),             // Mul
-        ("en_clz", &[10]),            // Clz
-        ("en_ldc", &[11]),            // Ldc
-        ("en_inp", &[12]),            // Inp
-        ("en_jal", &[14]),            // Jal
-        ("is_br", &[13]),             // Br
-        ("is_jal", &[14]),            // Jal
-        ("is_jr", &[16]),             // Jal & use_imm
-        ("is_halt", &[15]),           // Halt
+        ("is_jal", &[14]),            // Jal (second pin; `en_jal` exits directly on row 14)
+        ("rf_we", &[17, 18, 19]),     // Write enable (!Br & !Halt & rd!=0 & !done & !reset)
     ];
-    let mut col_slices: Vec<&[usize]> = out_specs.iter().map(|&(_, s)| s).collect();
-    col_slices.push(&[17, 18, 19, 20]); // 18: `rf_we`
+    let col_slices: Vec<&[usize]> = or_specs.iter().map(|&(_, s)| s).collect();
 
     let (y_or, col_xs, z_exit) =
         b.emit_or_columns("decsop", dec_rows.len(), &col_slices, row_out_x, y_row, z_sop0, 5)?;
-    // `y_or = -6`, `col_xs` length 19 (`122, 125, ..., 176`), `z_exit = 76 + 100 + 5 = 181`!
-    // Fan out all 19 decoded control outputs cleanly to the East edge at `x_out_east = 184`!
-    // Col `c` (from `18` down to `0`) turns East at `z = z_exit + 3 * (18 - c)`!
-    let x_ctl_east = *col_xs.last().unwrap() + 4; // 180
-    let all_names: Vec<&str> = out_specs
-        .iter()
-        .map(|&(nm, _)| nm)
-        .chain(std::iter::once("rf_we"))
-        .collect();
-    for (c, &name) in all_names.iter().enumerate() {
+    let x_or_last = *col_xs.last().unwrap() + 2; // 89
+
+    // Direct East exits for all 13 single-term SOP rows (`y_row = -4`, `x_or_last + 1 ..= x_out_east = 93`):
+    let direct_rows: [(usize, &str); 13] = [
+        (2, "en_sltu"),
+        (3, "cca_logic"),
+        (4, "bit_and_en"),
+        (5, "bit_or_en"),
+        (8, "shf_arith"),
+        (9, "en_mul"),
+        (10, "en_clz"),
+        (11, "en_ldc"),
+        (12, "en_inp"),
+        (13, "is_br"),
+        (14, "en_jal"),
+        (15, "is_halt"),
+        (16, "is_jr"),
+    ];
+    for (r, name) in direct_rows {
+        let z_r = z_sop0 + 5 * r as i32;
+        b.on_solid((x_or_last + 1, y_row, z_r), &repeater("west"))?;
+        b.flat_x(x_or_last + 2, x_out_east - 2, y_row, z_r, &format!("dec_dir_{r}"))?;
+        b.on_solid((x_out_east - 1, y_row, z_r), &repeater("west"))?;
+        b.dust_solid((x_out_east, y_row, z_r), &format!("dec_dpin_{r}"))?;
+        b.output(name, (x_out_east, y_row, z_r));
+    }
+
+    // Fan out the 6 OR-column outputs East to `x_out_east = 93` (`y_or = -6`, `z = 136..151`):
+    for (c, &(name, _)) in or_specs.iter().enumerate() {
         let xc = col_xs[c];
-        let zt = z_exit + 3 * ((all_names.len() - 1 - c) as i32);
+        let zt = z_exit + 3 * ((or_specs.len() - 1 - c) as i32);
         if zt > z_exit {
             b.on_solid((xc, y_or, z_exit + 1), &repeater("north"))?;
             if z_exit + 2 <= zt {
@@ -1776,12 +1839,12 @@ pub fn build_micro_decoder() -> Result<Tile, HdlError> {
             }
         }
         b.on_solid((xc + 1, y_or, zt), &repeater("west"))?;
-        if xc + 2 <= x_ctl_east - 2 {
-            b.flat_x(xc + 2, x_ctl_east - 2, y_or, zt, &format!("dec_ex_{c}"))?;
+        if xc + 2 <= x_out_east - 2 {
+            b.flat_x(xc + 2, x_out_east - 2, y_or, zt, &format!("dec_ex_{c}"))?;
         }
-        b.on_solid((x_ctl_east - 1, y_or, zt), &repeater("west"))?;
-        b.dust_solid((x_ctl_east, y_or, zt), &format!("dec_pin_{c}"))?;
-        b.output(name, (x_ctl_east, y_or, zt));
+        b.on_solid((x_out_east - 1, y_or, zt), &repeater("west"))?;
+        b.dust_solid((x_out_east, y_or, zt), &format!("dec_pin_{c}"))?;
+        b.output(name, (x_out_east, y_or, zt));
     }
 
     Ok(b.tile)
@@ -1793,133 +1856,230 @@ pub fn build_micro_decoder() -> Result<Tile, HdlError> {
 
 /// Build a compact, zero-crosstalk 2Y-pitched folded 32-bit ROM bank (`1..=256` words).
 ///
-/// - `words`: 32-bit ROM contents (`1..=256` words).
-/// - `addr_bits`: `8` (for `crom`) or `10` (for `urom0/1/2`).
-/// - `bank_match`: when `Some(bank_id)` (for `addr_bits == 10`), the bank is enabled iff
-///   `addr[9:8] == bank_id` (`0..4`).
-/// - `has_enable`: when `true`, adds an active-high `en[1]` input on the West face (`y = -8`);
-///   when `en == 0`, `q[32] == 0` (Wire-OR safe!).
-/// - Outputs: `q[32]` at `y = 2 * bit` (`0..=62`) exiting East.
+/// Delegates to [`build_rom_bank_compact`] with `data_width = 32`.
 pub fn build_rom_bank32(
     words: &[u32],
     addr_bits: usize,
     bank_match: Option<u8>,
     has_enable: bool,
 ) -> Result<Tile, HdlError> {
-    if words.is_empty() || words.len() > 256 {
+    build_rom_bank_compact(words, addr_bits, 32, bank_match, has_enable)
+}
+
+/// Build an ultra-compact, center-fed, zero-crosstalk 2Y-pitched folded ROM bank:
+///
+/// - `words`: ROM contents (`1..=768` words when `addr_bits == 10 && bank_match.is_none()`,
+///   `1..=512` words when `addr_bits == 10 && bank_match.is_some()` [2-bank mode for `> 256` words,
+///   4-bank mode for `<= 256` words], or `1..=256` words when `addr_bits == 8`).
+/// - `addr_bits`: `8` (for `crom`) or `10` (for `urom` banks or unified 634-word `urom`).
+/// - `data_width`: live output width in `1..=32` (asserts no word has bits set `>= data_width`;
+///   e.g. `29` for the binary32 FPU microcode drops unused bits `29..31`!).
+/// - `bank_match`: when `Some(bank_id)` (for `addr_bits == 10`), enables the bank iff the upper
+///   address bits match `bank_id` (`addr[9:8]` for `<= 256` words, `addr[9]` for `257..=512` words).
+///   When `None` with `addr_bits == 10`, directly decodes `addr[9:5]` across up to 24 halves (`768` words).
+/// - `has_enable`: when `true`, adds an active-high `en[1]` West input; when `en == 0`, `q == 0`.
+/// - Uses center-fed `spiral_drop_down` front-end (`x_pin = -56` / `-52`, ZERO North whisker Z!)
+///   and sparse directed output rails (omitting empty sub-bank/bit rails and unused West prefixes!).
+pub fn build_rom_bank_compact(
+    words: &[u32],
+    addr_bits: usize,
+    data_width: usize,
+    bank_match: Option<u8>,
+    has_enable: bool,
+) -> Result<Tile, HdlError> {
+    if !(1..=32).contains(&data_width) {
         return Err(err(format!(
-            "RomBank32 supports 1..=256 words, got {}",
-            words.len()
+            "RomBank supports data_width in 1..=32, got {data_width}"
         )));
     }
     if !(addr_bits == 8 || addr_bits == 10) {
-        return Err(err("RomBank32 supports addr_bits = 8 or 10"));
+        return Err(err("RomBank supports addr_bits = 8 or 10"));
+    }
+    let max_words = match (addr_bits, bank_match) {
+        (8, None) => 256,
+        (8, Some(_)) => {
+            return Err(err("RomBank with addr_bits == 8 does not support bank_match"))
+        }
+        (10, Some(bid)) => {
+            if words.len() <= 256 {
+                if bid >= 4 {
+                    return Err(err(format!("bank_match {bid} out of range 0..4")));
+                }
+                256
+            } else {
+                if bid >= 2 {
+                    return Err(err(format!(
+                        "2-bank RomBank (>256 words) requires bank_match in 0..2, got {bid}"
+                    )));
+                }
+                512
+            }
+        }
+        (10, None) => 768,
+        _ => unreachable!(),
+    };
+    if words.is_empty() || words.len() > max_words {
+        return Err(err(format!(
+            "RomBank supports 1..={max_words} words for this mode, got {}",
+            words.len()
+        )));
+    }
+    if data_width < 32 {
+        let hi_mask = !((1u32 << data_width) - 1);
+        if let Some((idx, &w)) = words.iter().enumerate().find(|(_, &w)| (w & hi_mask) != 0) {
+            return Err(err(format!(
+                "RomBank word[{idx}] = {w:#010x} has bits set >= data_width ({data_width})"
+            )));
+        }
     }
 
-
-    let num_halves = words.len().div_ceil(32); // 1..=8
-    let num_subbanks = num_halves.div_ceil(2); // 1..=4
+    let num_halves = words.len().div_ceil(32); // 1..=24
+    let num_subbanks = num_halves.div_ceil(2); // 1..=12
     const SUB_PITCH_Z: i32 = 34;
-    // Center sub-banks around `z = 0` so East collector is balanced!
+    // Center sub-banks around `z = 0` so both center-fed trunks and East collector are balanced!
     let sub_z_mid = |s: usize| -> i32 {
         (s as i32) * SUB_PITCH_Z - ((num_subbanks as i32 - 1) * SUB_PITCH_Z) / 2
     };
 
-    // Build `RomBank32` cleanly with those exact, verified X/Y/Z zones!
     let mut b = TileBuilder::new("minecraft:gray_concrete");
     let z_min_all = sub_z_mid(0) - 16;
     let z_max_all = sub_z_mid(num_subbanks - 1) + 16;
 
-    // 1. Place `addr[0..addr_bits]` pins on West face (`x_pin = -112`, `y = 2*k`, `z = 0`)
-    //    and drop each bit directly to its target Y trunk plane:
-    //      - `a0, a1, a2`: target `y = -18`, Z-trunks at `x = -22, -16, -10`
-    //      - `a3, a4`:     target `y = -10`, Z-trunks at `x = -22, -16`
-    //      - `a5..addr_bits` (plus optional `en`): target `y = -12`, Z-trunks at `x = -62 + 4 * slot`
-    //    To guarantee zero crossing between the entry horizontal wires and the Z-trunks:
-    //      - `a5..addr_bits` (and `en`) enter their `y = -12` Z-trunks from `z = z_min_all - 4 - 3*slot` (STRICTLY NORTH of `z_min_all`!)
-    //      - `a3, a4` enter their `y = -10` Z-trunks from `z = z_min_all - 4 - 3*k` (at `y = -10`, 2 blocks ABOVE `y = -12`!)
-    //      - `a0, a1, a2` enter their `y = -18` Z-trunks from `z = z_min_all - 4 - 3*k` (at `y = -18`, 6 blocks BELOW `y = -12`!)
-    //    **EVERY SINGLE LAYER IS AT A DISTINCT Y (`-18`, `-12`, `-10`) — ZERO CROSSINGS POSSIBLE!!**
-    let x_pin = -112;
-    let z_north_base = z_min_all - 6;
+    // 1. Tight center-fed front-end (`x_hsop0` packed right against `x = -26`, `x_pin = x_hsop0 - 14`):
+    //    - `num_hsop_rails = (addr_bits - 5) + usize::from(has_enable)` (`4` for cROM, `5` for uROM).
+    //    - `hsop` Z-trunks sit at `x_hsop0 + 4 * slot` (`y = -12`), with last torch at `x = -24`
+    //      (clean 1-block gap from `a3/a0` trunks at `x = -22`!).
+    //    - All `addr[0..addr_bits]` pins sit on West face at `(x_pin, 2*k, 0)`, fan out in Z along
+    //      `x = x_pin + 2` to tap-free Z slots strictly inside the ROM's Z envelope (for `num_subbanks >= 2`),
+    //      drop via `3×3` `spiral_drop_down` towers at `sx = x_hsop0 - 8` (`>= 4` Z pitch!), fly EAST
+    //      at `y_fly = y_tgt + 2` (`-16`, `-8`, `-10`) cleanly over earlier trunks (solid floor ceiling-cut!),
+    //      and step down 2 blocks into their bi-directional center-fed Z-trunks!
+    let num_hsop_rails = (addr_bits - 5) + usize::from(has_enable);
+    let x_hsop0 = -26 - 4 * (num_hsop_rails as i32 - 1); // -42 for 5-rail uROM, -38 for 4-rail cROM
+    let sx = x_hsop0 - 10; // spiral left edge (-52 for uROM, -48 for cROM); exit at `x_hsop0 - 6`
+    let x_pin = sx - 6; // West pin solid block (-58 for uROM, -54 for cROM)
 
-    // Build list of `half_en` SOP inputs: `a5, a6, a7`, plus optional `a8, a9`, plus optional `en`.
-    // Each gets an index `hsop_i` and trunk X = `-62 + 4 * hsop_i`.
-    let x_hsop0 = -62;
-    let mut hsop_xs: Vec<i32> = Vec::new();
+    let hsop_xs: Vec<i32> = (0..num_hsop_rails)
+        .map(|slot| x_hsop0 + 4 * slot as i32)
+        .collect();
 
+    // Tap-free Z assignments (>= 4 spacing between every spiral, zero overlap with any sub-bank tap!):
+    let even_sb = num_subbanks % 2 == 0;
+    let z_low: [i32; 3] = if even_sb { [-4, 0, 4] } else { [-5, 0, 5] };
+    let z_hi: [i32; 2] = if even_sb { [-17, 17] } else { [-9, 9] };
+    let z_hsop_slots: [i32; 6] = if even_sb {
+        [-13, -9, 9, 13, 21, -21]
+    } else {
+        [-15, -19, 15, 19, 27, -27]
+    };
+
+    struct TrunkFeed {
+        k: usize,
+        xt: i32,
+        y_tgt: i32,
+        y_fly: i32,
+        z_feed: i32,
+    }
+    let mut feeds: Vec<TrunkFeed> = Vec::with_capacity(addr_bits);
     for k in 0..addr_bits {
-        let y_hi = 2 * k as i32;
-        let z_entry = z_north_base - 3 * k as i32;
-        let (y_tgt, x_trunk) = if k < 3 {
-            (-18, -22 + 6 * k as i32)
+        let (xt, y_tgt, y_fly, z_feed) = if k < 3 {
+            (-22 + 6 * k as i32, -18, -16, z_low[k])
         } else if k < 5 {
-            (-10, -22 + 6 * (k - 3) as i32)
+            (-22 + 6 * (k - 3) as i32, -10, -8, z_hi[k - 3])
         } else {
             let slot = k - 5;
-            let xt = x_hsop0 + 4 * slot as i32;
-            hsop_xs.push(xt);
-            (-12, xt)
+            (hsop_xs[slot], -12, -10, z_hsop_slots[slot])
         };
+        feeds.push(TrunkFeed {
+            k,
+            xt,
+            y_tgt,
+            y_fly,
+            z_feed,
+        });
+    }
 
+    // Place `addr[0..addr_bits]` West pins + Z-runners into repeaters at `sx - 3` driving spiral entries at `sx - 2`:
+    for f in &feeds {
+        let k = f.k;
+        let y_hi = 2 * k as i32;
+        let zf = f.z_feed;
+        let net0 = format!("ra_{k}");
         b.pin("addr", (x_pin, y_hi, 0), "west")?;
         b.on_solid((x_pin + 1, y_hi, 0), &repeater("west"))?;
-        let net0 = format!("ra_{k}");
         b.dust_solid((x_pin + 2, y_hi, 0), &net0)?;
-        // Run north along `x = x_pin + 2` at `y = y_hi` to `z_entry` (distinct Y for every `k` -> zero collision!):
-        b.flat_z(x_pin + 2, y_hi, -1, z_entry, &net0)?;
-        b.on_solid((x_pin + 3, y_hi, z_entry), &repeater("west"))?;
-
-        // Drop EAST along `z = z_entry` from `y_hi` down to `y_tgt` (max drop = `18 - (-18) = 36` -> ~42 X blocks):
-        let mut cx = x_pin + 4;
-        let mut cy = y_hi;
-        let mut run = 0usize;
-        let mut seg = 0usize;
-        while cy > y_tgt {
-            if run == 12 {
-                b.dust_solid((cx, cy, z_entry), &format!("rad{k}_s{seg}"))?;
-                cx += 1;
-                b.on_solid((cx, cy, z_entry), &repeater("west"))?;
-                cx += 1;
-                seg += 1;
-                run = 0;
-            } else {
-                b.dust_solid((cx, cy, z_entry), &format!("rad{k}_s{seg}"))?;
-                cx += 1;
-                cy -= 1;
-                run += 1;
-            }
+        if zf != 0 {
+            let z_step = if zf > 0 { 1 } else { -1 };
+            b.flat_z(x_pin + 2, y_hi, z_step, zf, &net0)?;
         }
-        b.dust_solid((cx, y_tgt, z_entry), &format!("rad{k}_s{seg}"))?;
-        b.on_solid((cx + 1, y_tgt, z_entry), &repeater("west"))?;
-        b.flat_x(cx + 2, x_trunk, y_tgt, z_entry, &format!("rat_{k}"))?;
-        // Turn south down to `z_min_all - 3`:
-        b.on_solid((x_trunk, y_tgt, z_entry + 1), &repeater("north"))?;
-        if z_entry + 2 <= z_min_all - 3 {
-            b.flat_z(x_trunk, y_tgt, z_entry + 2, z_min_all - 3, &format!("rat_{k}_z"))?;
-        }
-        b.on_solid((x_trunk, y_tgt, z_min_all - 2), &repeater("north"))?;
+        b.on_solid((x_pin + 3, y_hi, zf), &repeater("west"))?;
     }
 
-    if has_enable {
-        let slot = hsop_xs.len();
-        let xt = x_hsop0 + 4 * slot as i32;
-        hsop_xs.push(xt);
-        let z_entry = z_north_base - 3 * addr_bits as i32;
-        b.pin("en", (x_pin, -12, z_entry), "west")?;
-        b.on_solid((x_pin + 1, -12, z_entry), &repeater("west"))?;
-        b.flat_x(x_pin + 2, xt, -12, z_entry, "rom_en_x")?;
-        b.on_solid((xt, -12, z_entry + 1), &repeater("north"))?;
-        if z_entry + 2 <= z_min_all - 3 {
-            b.flat_z(xt, -12, z_entry + 2, z_min_all - 3, "rom_en_z")?;
-        }
-        b.on_solid((xt, -12, z_min_all - 2), &repeater("north"))?;
+    // Drop every `addr[k]` from `y_hi = 2*k` down to `y_fly` via `3×3` `spiral_drop_down` at `sx`:
+    let mut router = BoardRouter::from_tile(b.tile);
+    let mut drop_exits: Vec<(i32, i32, i32)> = Vec::with_capacity(feeds.len());
+    for f in &feeds {
+        let k = f.k;
+        let y_hi = 2 * k as i32;
+        let ep = router.spiral_drop_down(
+            &format!("rom_drop_{k}"),
+            sx,
+            f.z_feed - 1,
+            y_hi,
+            f.y_fly,
+            Dir::West,
+            Dir::East,
+        )?;
+        drop_exits.push(ep.exit);
+    }
+    b.tile = router.into_tile();
+
+    // Fly each dropped `addr[k]` East at `y_fly` (first buffered off the glass spiral exit onto solid
+    // concrete!) cleanly over earlier trunks and step down 2 blocks into `(xt, y_tgt, z_feed)`:
+    for (idx, f) in feeds.iter().enumerate() {
+        let k = f.k;
+        let ex = drop_exits[idx]; // (sx + 4 = x_hsop0 - 6, y_fly, z_feed)
+        let zf = f.z_feed;
+        b.on_solid((ex.0 + 1, f.y_fly, zf), &repeater("west"))?;
+        let fly_net = format!("raf_{k}");
+        b.flat_x(ex.0 + 2, f.xt - 4, f.y_fly, zf, &fly_net)?;
+        let tail_lbl = b
+            .tile
+            .build
+            .labels
+            .get(&(f.xt - 4, f.y_fly, zf))
+            .cloned()
+            .unwrap_or(fly_net);
+        b.dust_solid((f.xt - 3, f.y_fly - 1, zf), &tail_lbl)?;
+        b.dust_solid((f.xt - 2, f.y_tgt, zf), &tail_lbl)?;
+        b.on_solid((f.xt - 1, f.y_tgt, zf), &repeater("west"))?;
     }
 
-    // 2. Build the Z-trunks spanning `z_min_all - 1 ..= z_max_all + 1`:
-    //    - `a0, a1, a2` at `y = -18`, `x = -22, -16, -10` (avoid repeaters at `z_mid + sign*(3, 7, 11)`!)
-    //    - `a3, a4`     at `y = -10`, `x = -22, -16`      (avoid repeaters at `z_mid + sign*(3, 7)`!)
-    //    - `hsop` rails at `y = -12`, `x = hsop_xs[..]`   (avoid repeaters at `z_mid + sign*11` and `z_mid + sign*11 + 1`!)
+    // Optional `en` pin enters directly at `y = -10` on its own tap-free `z_en` (zero spiral, zero North whisker!):
+    let en_feed: Option<(i32, i32)> = if has_enable {
+        let slot = addr_bits - 5;
+        let xt = hsop_xs[slot];
+        let z_en = z_hsop_slots[slot];
+        b.pin("en", (x_pin, -10, z_en), "west")?;
+        b.on_solid((x_pin + 1, -10, z_en), &repeater("west"))?;
+        b.flat_x(x_pin + 2, xt - 4, -10, z_en, "rom_en_x")?;
+        let tail_lbl = b
+            .tile
+            .build
+            .labels
+            .get(&(xt - 4, -10, z_en))
+            .cloned()
+            .unwrap_or_else(|| "rom_en_x".to_owned());
+        b.dust_solid((xt - 3, -11, z_en), &tail_lbl)?;
+        b.dust_solid((xt - 2, -12, z_en), &tail_lbl)?;
+        b.on_solid((xt - 1, -12, z_en), &repeater("west"))?;
+        Some((xt, z_en))
+    } else {
+        None
+    };
+
+    // 2. Build center-fed bi-directional Z-trunks spanning `z_min_all - 1 ..= z_max_all + 1`
+    //    (each driven at `z_feed` and propagating BOTH North and South for 2× lower trunk delay!):
     let mut forbidden_z_low: Vec<i32> = Vec::new();
     let mut forbidden_z_hi: Vec<i32> = Vec::new();
     let mut forbidden_z_hsop: Vec<i32> = Vec::new();
@@ -1932,21 +2092,52 @@ pub fn build_rom_bank32(
         }
     }
 
-    let emit_z_trunk = |b: &mut TileBuilder,
-                        x: i32,
-                        y: i32,
-                        forbidden: &[i32],
-                        prefix: &str|
+    let emit_z_trunk_center = |b: &mut TileBuilder,
+                               x: i32,
+                               y: i32,
+                               z_feed: i32,
+                               forbidden: &[i32],
+                               prefix: &str|
      -> Result<(), HdlError> {
-        let mut seg = 0usize;
-        let mut dist = 0usize;
-        for z in (z_min_all - 1)..=(z_max_all + 1) {
-            if !forbidden.contains(&z) && dist >= 10 && z < z_max_all {
+        let z_lo = (z_min_all - 1).min(z_feed);
+        let z_hi = (z_max_all + 1).max(z_feed);
+        let hub_lbl = format!("{prefix}_hub");
+        b.dust_solid((x, y, z_feed), &hub_lbl)?;
+
+        // Propagate SOUTH (`z_feed + 1 ..= z_hi`):
+        let mut seg_s = 0usize;
+        let mut dist = 1usize;
+        for z in (z_feed + 1)..=z_hi {
+            if !forbidden.contains(&z) && dist >= 10 && z < z_hi {
                 b.on_solid((x, y, z), &repeater("north"))?;
                 dist = 0;
-                seg += 1;
+                seg_s += 1;
             } else {
-                b.dust_solid((x, y, z), &format!("{prefix}_s{seg}"))?;
+                let lbl = if seg_s == 0 {
+                    hub_lbl.clone()
+                } else {
+                    format!("{prefix}_s{seg_s}")
+                };
+                b.dust_solid((x, y, z), &lbl)?;
+                dist += 1;
+            }
+        }
+
+        // Propagate NORTH (`z_feed - 1` down to `z_lo`):
+        let mut seg_n = 0usize;
+        let mut dist = 1usize;
+        for z in (z_lo..z_feed).rev() {
+            if !forbidden.contains(&z) && dist >= 10 && z > z_lo {
+                b.on_solid((x, y, z), &repeater("south"))?;
+                dist = 0;
+                seg_n += 1;
+            } else {
+                let lbl = if seg_n == 0 {
+                    hub_lbl.clone()
+                } else {
+                    format!("{prefix}_n{seg_n}")
+                };
+                b.dust_solid((x, y, z), &lbl)?;
                 dist += 1;
             }
         }
@@ -1954,13 +2145,45 @@ pub fn build_rom_bank32(
     };
 
     for i in 0..3 {
-        emit_z_trunk(&mut b, -22 + 6 * i, -18, &forbidden_z_low, &format!("ta{i}"))?;
+        emit_z_trunk_center(
+            &mut b,
+            -22 + 6 * i as i32,
+            -18,
+            z_low[i],
+            &forbidden_z_low,
+            &format!("ta{i}"),
+        )?;
     }
     for i in 0..2 {
-        emit_z_trunk(&mut b, -22 + 6 * i, -10, &forbidden_z_hi, &format!("ta{}", 3 + i))?;
+        emit_z_trunk_center(
+            &mut b,
+            -22 + 6 * i as i32,
+            -10,
+            z_hi[i],
+            &forbidden_z_hi,
+            &format!("ta{}", 3 + i),
+        )?;
     }
-    for (slot, &xt) in hsop_xs.iter().enumerate() {
-        emit_z_trunk(&mut b, xt, -12, &forbidden_z_hsop, &format!("thsop{slot}"))?;
+    for slot in 0..(addr_bits - 5) {
+        emit_z_trunk_center(
+            &mut b,
+            hsop_xs[slot],
+            -12,
+            z_hsop_slots[slot],
+            &forbidden_z_hsop,
+            &format!("thsop{slot}"),
+        )?;
+    }
+    if let Some((xt, z_en)) = en_feed {
+        let slot = addr_bits - 5;
+        emit_z_trunk_center(
+            &mut b,
+            xt,
+            -12,
+            z_en,
+            &forbidden_z_hsop,
+            &format!("thsop{slot}"),
+        )?;
     }
 
     // 3. Build each active 32-word half `h = 0..num_halves` (`s = h / 2`, `sign = +1` if even else `-1`)!
@@ -2002,21 +2225,46 @@ pub fn build_rom_bank32(
 
         // 3c. Compute `!half_en[h]` directly on `z = z_r2` (`y_hsop = -12`, collector at `y = -8`)!
         //     Expectations for half `h`:
-        //       slot 0..3: `a5, a6, a7 == (h >> 0..3) & 1`
-        //       if `bank_match`: slot 3..5: `a8, a9 == (bank_id >> 0..2) & 1`
-        //       if `has_enable`: last slot: `en == 1`
-        let mut expects: Vec<bool> = vec![
-            (h & 1) != 0,
-            ((h >> 1) & 1) != 0,
-            ((h >> 2) & 1) != 0,
-        ];
-        if let Some(bid) = bank_match {
-            expects.push((bid & 1) != 0);
-            expects.push(((bid >> 1) & 1) != 0);
+        //       - `addr_bits == 8`: `a5..a7 == h[0..3]`
+        //       - `addr_bits == 10, bank_match = Some(bid)`:
+        //           - `words.len() <= 256`: `a5..a7 == h[0..3]`, `a8..a9 == bid[0..2]`
+        //           - `257..=512`:          `a5..a8 == h[0..4]`, `a9 == bid[0]`
+        //       - `addr_bits == 10, bank_match = None`: `a5..a9 == h[0..5]` (unified up to 768 words!)
+        //       - optional `has_enable`: last slot `en == 1`
+        let mut expects: Vec<bool> = Vec::with_capacity(num_hsop_rails);
+        if addr_bits == 8 {
+            expects.extend([(h & 1) != 0, ((h >> 1) & 1) != 0, ((h >> 2) & 1) != 0]);
+        } else if let Some(bid) = bank_match {
+            if words.len() <= 256 {
+                expects.extend([
+                    (h & 1) != 0,
+                    ((h >> 1) & 1) != 0,
+                    ((h >> 2) & 1) != 0,
+                    (bid & 1) != 0,
+                    ((bid >> 1) & 1) != 0,
+                ]);
+            } else {
+                expects.extend([
+                    (h & 1) != 0,
+                    ((h >> 1) & 1) != 0,
+                    ((h >> 2) & 1) != 0,
+                    ((h >> 3) & 1) != 0,
+                    (bid & 1) != 0,
+                ]);
+            }
+        } else {
+            expects.extend([
+                (h & 1) != 0,
+                ((h >> 1) & 1) != 0,
+                ((h >> 2) & 1) != 0,
+                ((h >> 3) & 1) != 0,
+                ((h >> 4) & 1) != 0,
+            ]);
         }
         if has_enable {
             expects.push(true);
         }
+
         for (slot, &exp) in expects.iter().enumerate() {
             let xt = hsop_xs[slot];
             if exp {
@@ -2026,7 +2274,7 @@ pub fn build_rom_bank32(
                     .labels
                     .get(&(xt, -12, z_r2))
                     .cloned()
-                    .unwrap_or_else(|| format!("thsop{slot}_s0"));
+                    .unwrap_or_else(|| format!("thsop{slot}_hub"));
                 b.dust_glass((xt + 1, -11, z_r2), &lbl)?;
                 b.put((xt + 2, -11, z_r2), ACCENT)?;
                 b.put((xt + 2, -10, z_r2), TORCH)?;
@@ -2037,7 +2285,7 @@ pub fn build_rom_bank32(
                     .labels
                     .get(&(xt, -12, z_r2 + 1))
                     .cloned()
-                    .unwrap_or_else(|| format!("thsop{slot}_s0"));
+                    .unwrap_or_else(|| format!("thsop{slot}_hub"));
                 b.dust_solid((xt + 1, -12, z_r2 + 1), &lbl)?;
                 b.put((xt + 2, -12, z_r2 + 1), ACCENT)?;
                 b.put((xt + 2, -12, z_r2), WALL_TORCH_NORTH)?;
@@ -2063,8 +2311,7 @@ pub fn build_rom_bank32(
         }
         b.on_solid((x_rail_start, -8, z_r2), &repeater("west"))?;
 
-        // 3d. Emit the 6 horizontal decoder rails across `x = -1..=126` (`3` at `y = -16`, `3` at `y = -8`)!
-        //     Repeaters strictly at `x = 12, 24, 36, 48, 60, 72, 84, 96, 108, 120` (`x % 4 == 0`, NEVER on taps `4*w+1`/`4*w+2`!)
+        // 3d. Emit the 6 horizontal decoder rails across `x = -1..=x_rail_end` (`3` at `y = -16`, `3` at `y = -8`)!
         let word_count = (words.len() - h * 32).min(32);
         let x_rail_end = 4 * (word_count as i32 - 1) + 2;
         for (layer_y, rail_idx, zr) in [
@@ -2086,19 +2333,16 @@ pub fn build_rom_bank32(
             }
         }
 
-        // 3e. Per-word decoder taps (`w = 0..word_count`, word index `wi = h * 32 + w`) +
-        //     32-bit vertical `not_sel` riser + ROM bit comparators!
+        // 3e. Per-word decoder taps + vertical `not_sel` riser + ROM bit comparators!
         for w in 0..word_count {
             let wi = h * 32 + w;
             let word = words[wi];
             if word == 0 {
-                // Zero word needs NO vertical riser or comparators!
                 continue;
             }
             let x_w = 4 * w as i32; // comparator X
             let x_r = x_w + 2; // vertical riser & decoder column X
 
-            // Decode 6 rails (`a0, a1, a2` at `y=-16`, `a3, a4, !half_en` at `y=-8`):
             let rail_specs = [
                 (-16, z_r0, (w & 1) != 0),
                 (-16, z_r1, ((w >> 1) & 1) != 0),
@@ -2135,21 +2379,15 @@ pub fn build_rom_bank32(
                 }
             }
 
-            // Layer 0 collector (`y = -12`, `z = zm + sign * 1..=11`), climbs up at `z = zm + sign * (12, 13)`
-            // to Layer 1 collector (`y = -4`, `z = zm + sign * 1..=11`)!
             let lo_net = format!("w{wi}_lo");
             for d in 1..=11 {
                 b.dust_solid((x_r, -12, zm + sign * d), &lo_net)?;
             }
-            // Refresh before climbing 8 steps (`-12 -> -4`):
-            // `(x_r, -12, zm + sign*12)` = repeater (`facing = north` if `sign=+1`, `south` if `sign=-1`)
             let rep_out = if sign > 0 { "north" } else { "south" };
             let rep_in = if sign > 0 { "south" } else { "north" };
             b.on_solid((x_r, -12, zm + sign * 12), &repeater(rep_out))?;
             let up_net = format!("w{wi}_up");
             b.dust_solid((x_r, -12, zm + sign * 13), &up_net)?;
-            // 2×1 glass stair climbing `-12 -> -4` on `z = zm + sign * 14` (odd y) and `zm + sign * 13` (even y)
-            // so `z = zm + sign * 12` stays completely clear of the repeater at `(x_r, -12, zm + sign * 12)`!
             for step in 1..=8 {
                 let sy = -12 + step;
                 let sz = if step % 2 == 1 {
@@ -2159,33 +2397,15 @@ pub fn build_rom_bank32(
                 };
                 b.dust_glass((x_r, sy, sz), &up_net)?;
             }
-            // Wait: `(x_r, -4, zm + sign * 13)` is at `SS = 15 - 8 = 7` -> `repeater(rep_in)` at `(x_r, -4, zm + sign * 12)`
-            // drives Layer 1 collector at `(x_r, -4, zm + sign * 11..=2)` cleanly at `SS = 15`!
             b.on_solid((x_r, -4, zm + sign * 12), &repeater(rep_in))?;
             let hi_net = format!("w{wi}_hi");
             for d in 1..=11 {
                 b.dust_solid((x_r, -4, zm + sign * d), &hi_net)?;
             }
-            // Feed bottom of 32-bit vertical `not_sel` riser (`(x_r, 0, zm + sign * 2)`) from `(x_r, -4, zm + sign * 1)`!
-            // Climb 4 steps (`-4 -> 0`) on `z = zm + sign * 2` (even y) and `zm + sign * 3` (odd y):
-            // Wait: put a `repeater(rep_out)` at `(x_r, -4, zm + sign * 1)`? No, `zm + sign * 1` has a torch under it!
-            // At `(x_r, -4, zm + sign * 2)` we ALREADY have `hi_net` (`SS >= 7` from any torch in `1..=11`!).
-            // Climb `-3, -2, -1, 0` cleanly:
-            //   `(-3, zm+sign*3)`, `(-2, zm+sign*2)`, `(-1, zm+sign*3)`, `(0, zm+sign*2)` -> Wait: `(x_r, -3, zm+sign*2)` is glass!
-            //   Instead of draining `hi_net` before `y=0`, let's refresh at `y = -2`:
-            //   Actually, `hi_net` at `(x_r, -4, zm + sign*2)` can have `SS = 15 - 9 = 6` (if mismatch came from `d=11` torch).
-            //   After 4 steps (`-3, -2, -1, 0`), `SS = 2` at `y = 0`!
-            //   So refresh right at `y = -2`? Better: put the refresh at `b = 0` (`y = -4 -> -3 -> -2`? No, put `hi_net` on `d = 1..=11`,
-            //   step `-3` at `d = 3`, `-2` at `d = 2`, then at `y = -2` do `rep(rep_out)` at `d = 3` -> `d = 4` -> `-1` at `d = 5` -> `0` at `d = 4..2`!):
-            //   Even simpler: refresh `hi_net` at `(x_r, -4, zm + sign * 2)` -> wait, `d = 2` is right between torches `d = 1` and `d = 5`!
-            //   If we climb `(-3, d=3) -> (-2, d=2)` (2 steps: `SS >= 4`), then at `y = -2` place our standard 6-block refresh detour
-            //   (`(-2, d=3) rep -> (-2, d=4) dust [SS=15] -> (-1, d=5) glass [14] -> (0, d=4) glass [13] -> (0, d=3) solid [12] -> (0, d=2) solid [11]`),
-            //   then `(x_r, 0, zm + sign * 2)` ALWAYS starts at **`SS = 11`**, AND `(x_r, -1, d=2)` is SOLID ceiling cut isolating `y=-2` from `y=0`!
-            let max_bit = 31 - word.leading_zeros() as usize; // highest set bit in this word (`0..=31`)!
-            // Climb `(-4, x_r, d=2) -> (-3, x_r-1, d=2) -> (-2, x_r, d=2)` cleanly without touching `y=-4` dust at `d=3`:
+
+            let max_bit = 31 - word.leading_zeros() as usize;
             b.dust_glass((x_r - 1, -3, zm + sign * 2), &hi_net)?;
             b.dust_glass((x_r, -2, zm + sign * 2), &hi_net)?;
-            // Refresh `-2 -> 0` into `seg0` (`SS = 11` at `y = 0`):
             b.on_solid((x_r, -2, zm + sign * 3), &repeater(rep_out))?;
             let mut seg_id = 0usize;
             let mut cur_net = format!("w{wi}_s{seg_id}");
@@ -2193,14 +2413,12 @@ pub fn build_rom_bank32(
             b.dust_glass((x_r, -1, zm + sign * 5), &cur_net)?;
             b.dust_glass((x_r, 0, zm + sign * 4), &cur_net)?;
             b.dust_solid((x_r, 0, zm + sign * 3), &cur_net)?;
-            b.dust_solid((x_r, 0, zm + sign * 2), &cur_net)?; // SOLID at (x_r, -1, d=2) = ceiling cut!
+            b.dust_solid((x_r, 0, zm + sign * 2), &cur_net)?;
 
-            // Climb vertical `not_sel` riser ONLY up to `max_bit` (huge block savings!) with refresh every 5 bits!
             for bit in 0..=max_bit {
                 let y = 2 * bit as i32;
                 if bit > 0 {
                     if bit % 5 == 0 {
-                        // Refresh detour from `y - 2` (`SS = 3`) -> `y` (`SS = 11`):
                         b.on_solid((x_r, y - 2, zm + sign * 3), &repeater(rep_out))?;
                         seg_id += 1;
                         cur_net = format!("w{wi}_s{seg_id}");
@@ -2208,10 +2426,8 @@ pub fn build_rom_bank32(
                         b.dust_glass((x_r, y - 1, zm + sign * 5), &cur_net)?;
                         b.dust_glass((x_r, y, zm + sign * 4), &cur_net)?;
                         b.dust_solid((x_r, y, zm + sign * 3), &cur_net)?;
-                        b.dust_solid((x_r, y, zm + sign * 2), &cur_net)?; // ceiling-cuts `(x_r, y-2, d=2)`!
+                        b.dust_solid((x_r, y, zm + sign * 2), &cur_net)?;
                     } else if bit % 5 == 1 || bit % 5 == 4 {
-                        // Avoid `(x_r, y - 1, d=3)` right after (`bit % 5 == 1`) or right before (`bit % 5 == 4`)
-                        // a refresh detour by stepping up via `(x_r + 1, y - 1, d=2)`!
                         b.dust_glass((x_r + 1, y - 1, zm + sign * 2), &cur_net)?;
                         b.dust_glass((x_r, y, zm + sign * 2), &cur_net)?;
                     } else {
@@ -2220,7 +2436,6 @@ pub fn build_rom_bank32(
                     }
                 }
 
-                // Emit ROM bit cell if `(word >> bit) & 1 != 0`:
                 if (word >> bit) & 1 != 0 {
                     let cmp = if sign > 0 {
                         SUBTRACT_SOUTH
@@ -2236,20 +2451,43 @@ pub fn build_rom_bank32(
         }
     }
 
-    // 4. Emit the horizontal Eastbound output rails at `z = sub_z_mid(s)` (`x = 0..=x_half_end`)
-    //    and merge all `num_subbanks` along Z at `x = x_half_end + 2 = 130` -> `q[32]` at `(132, 2*bit, 0)`!
+    // 4. Sparse directed Eastbound output rails at `z = sub_z_mid(s)` and trimmed Z-merge at `x_merge = 130`
+    //    -> `q[0..data_width]` at `(132, 2*bit, 0)`!
     let x_merge = x_half_end + 2; // 130
     let x_q_out = x_merge + 2; // 132
-    let z_sb_lo = sub_z_mid(0);
-    let z_sb_hi = sub_z_mid(num_subbanks - 1);
 
-    for bit in 0..32 {
+    for bit in 0..data_width {
         let y = 2 * bit as i32;
+        let mut active_sb_zs: Vec<i32> = Vec::new();
+
         for s in 0..num_subbanks {
+            // Find minimum word slot `w in 0..32` across both halves of sub-bank `s` where `bit` is 1:
+            let mut w_min: Option<usize> = None;
+            for h in [2 * s, 2 * s + 1] {
+                if h >= num_halves {
+                    continue;
+                }
+                let word_count = (words.len() - h * 32).min(32);
+                for w in 0..word_count {
+                    if (words[h * 32 + w] >> bit) & 1 != 0 {
+                        w_min = Some(match w_min {
+                            Some(cur) => cur.min(w),
+                            None => w,
+                        });
+                        break;
+                    }
+                }
+            }
+            let Some(wm) = w_min else {
+                // Sub-bank `s` never drives `bit`: omit horizontal rail AND final repeater!
+                continue;
+            };
             let zm = sub_z_mid(s);
+            active_sb_zs.push(zm);
+            let x_start = 4 * wm as i32;
             let mut seg = 0usize;
-            for x in 0..=x_half_end {
-                // Repeaters at `x = 13, 27, 41, 55, 69, 83, 97, 111, 125` (NEVER on `4*w`!)
+            for x in x_start..=x_half_end {
+                // Keep exact repeater phase (`x = 13, 27, 41, 55, 69, 83, 97, 111, 125`, NEVER on `4*w`!)
                 if x >= 13 && (x - 13) % 14 == 0 && x < x_half_end {
                     b.on_solid((x, y, zm), &repeater("west"))?;
                     seg += 1;
@@ -2260,18 +2498,15 @@ pub fn build_rom_bank32(
             b.on_solid((x_half_end + 1, y, zm), &repeater("west"))?;
         }
 
-        // Merge all sub-banks into `z = 0` at `x = x_merge` (feeding from both north `< 0` and south `> 0` toward `0`!):
-        if num_subbanks == 1 {
-            // Single sub-bank is already at `z = 0`!
-            b.dust_solid((x_merge, y, 0), &format!("q_m_{bit}"))?;
-        } else {
-            // North half (`z_sb_lo ..= -1`) runs SOUTH (`+Z`) toward `z = 0`:
-            // Place repeaters every 12 blocks strictly NOT on any `sub_z_mid(s)`!
-            let sb_zs: Vec<i32> = (0..num_subbanks).map(sub_z_mid).collect();
+        // Merge only active sub-banks into `z = 0` at `x = x_merge`:
+        let z_lo_act = active_sb_zs.iter().copied().min().unwrap_or(0);
+        let z_hi_act = active_sb_zs.iter().copied().max().unwrap_or(0);
+
+        if z_lo_act < 0 {
             let mut seg_n = 0usize;
             let mut dist = 0usize;
-            for z in z_sb_lo..0 {
-                if !sb_zs.contains(&z) && dist >= 10 && z < -1 {
+            for z in z_lo_act..-1 {
+                if !active_sb_zs.contains(&z) && dist >= 10 {
                     b.on_solid((x_merge, y, z), &repeater("north"))?;
                     dist = 0;
                     seg_n += 1;
@@ -2280,11 +2515,13 @@ pub fn build_rom_bank32(
                     dist += 1;
                 }
             }
-            // South half (`z_sb_hi` down to `+1`) runs NORTH (`-Z`) toward `z = 0`:
+            b.on_solid((x_merge, y, -1), &repeater("north"))?;
+        }
+        if z_hi_act > 0 {
             let mut seg_s = 0usize;
             let mut dist = 0usize;
-            for z in (1..=z_sb_hi).rev() {
-                if !sb_zs.contains(&z) && dist >= 10 && z > 1 {
+            for z in (2..=z_hi_act).rev() {
+                if !active_sb_zs.contains(&z) && dist >= 10 {
                     b.on_solid((x_merge, y, z), &repeater("south"))?;
                     dist = 0;
                     seg_s += 1;
@@ -2293,23 +2530,14 @@ pub fn build_rom_bank32(
                     dist += 1;
                 }
             }
-            // Join at `z = 0` cleanly using the north/south tail labels? No: put repeaters at `(x_merge, y, -1)` and `(x_merge, y, +1)`
-            // pointing INTO `(x_merge, y, 0)` so north and south halves NEVER share a label with each other!
-            // Wait: `(x_merge, y, -1)` was just placed as dust above! Let's make `(x_merge, y, -1)` and `(x_merge, y, +1)` repeaters!
-            b.tile.build.cells.remove(&(x_merge, y, -1));
-            b.tile.build.labels.remove(&(x_merge, y, -1));
-            b.put((x_merge, y, -1), &repeater("north"))?;
-            b.tile.build.cells.remove(&(x_merge, y, 1));
-            b.tile.build.labels.remove(&(x_merge, y, 1));
-            b.put((x_merge, y, 1), &repeater("south"))?;
-            b.dust_solid((x_merge, y, 0), &format!("q_m_{bit}"))?;
+            b.on_solid((x_merge, y, 1), &repeater("south"))?;
         }
+        b.dust_solid((x_merge, y, 0), &format!("q_m_{bit}"))?;
         b.on_solid((x_merge + 1, y, 0), &repeater("west"))?;
         b.dust_solid((x_q_out, y, 0), &format!("q_out_{bit}"))?;
         b.output("q", (x_q_out, y, 0));
     }
 
-    // Ensure no unused helper warning
     b.put_if_empty((x_q_out, -1, 0), "minecraft:gray_concrete");
 
     Ok(b.tile)
@@ -2336,6 +2564,17 @@ mod tests {
         );
     }
 
+    fn fmt_tile_stats(name: &str, tile: &Tile) -> String {
+        let (lo, hi) = tile.build.bounds();
+        let dx = (hi.0 - lo.0 + 1) as i64;
+        let dy = (hi.1 - lo.1 + 1) as i64;
+        let dz = (hi.2 - lo.2 + 1) as i64;
+        let vol = dx * dy * dz;
+        let blocks = tile.build.cells.len();
+        let fill = (blocks as f64) * 100.0 / (vol as f64);
+        format!("{name}: {dx}x{dy}x{dz} (vol={vol}, blocks={blocks}, fill={fill:.2}%)")
+    }
+
     #[test]
     fn all_fpu_glue_tiles_zero_drc() {
         let hub = build_clock_reset_hub().unwrap();
@@ -2351,7 +2590,9 @@ mod tests {
         assert_zero_drc("CcaPost32", &post);
 
         let dec = build_micro_decoder().unwrap();
-        assert_zero_drc("MicroDecoder", &dec);
+        assert_zero_drc("MicroDecoder(32)", &dec);
+        let dec29 = build_micro_decoder_width(29).unwrap();
+        assert_zero_drc("MicroDecoder(29)", &dec29);
 
         let rom = crate::microcode::build_fpu_rom();
         let u0 = build_rom_bank32(&rom.urom[0..256], 10, Some(0), false).unwrap();
@@ -2363,18 +2604,41 @@ mod tests {
         let cr = build_rom_bank32(&rom.crom, 8, None, true).unwrap();
         assert_zero_drc("RomBank32(crom)", &cr);
 
-        println!(
-            "FPU glue tiles DRC=0 | hub={} inp={} pc_ctrl={} cca_post={} dec={} u0={} u1={} u2={} crom={}",
-            hub.build.cells.len(),
-            inp.build.cells.len(),
-            pc.build.cells.len(),
-            post.build.cells.len(),
-            dec.build.cells.len(),
-            u0.build.cells.len(),
-            u1.build.cells.len(),
-            u2.build.cells.len(),
-            cr.build.cells.len(),
-        );
+        let u0_29 = build_rom_bank_compact(&rom.urom[0..256], 10, 29, Some(0), false).unwrap();
+        assert_zero_drc("RomBank29(urom0)", &u0_29);
+        let u1_29 = build_rom_bank_compact(&rom.urom[256..512], 10, 29, Some(1), false).unwrap();
+        assert_zero_drc("RomBank29(urom1)", &u1_29);
+        let u2_29 = build_rom_bank_compact(&rom.urom[512..], 10, 29, Some(2), false).unwrap();
+        assert_zero_drc("RomBank29(urom2)", &u2_29);
+        let u_all_29 = build_rom_bank_compact(&rom.urom, 10, 29, None, false).unwrap();
+        assert_zero_drc("RomBank29(urom_all_634)", &u_all_29);
+        let u_2b0 = build_rom_bank_compact(&rom.urom[0..512], 10, 29, Some(0), false).unwrap();
+        assert_zero_drc("RomBank29(urom_2b0_512)", &u_2b0);
+        let u_2b1 = build_rom_bank_compact(&rom.urom[512..], 10, 29, Some(2), false).unwrap();
+        assert_zero_drc("RomBank29(urom_2b1_122)", &u_2b1);
+        // Also verify odd sub-bank count (`num_subbanks = 1` and `3`):
+        let u_odd1 = build_rom_bank_compact(&rom.urom[0..50], 10, 29, Some(0), false).unwrap();
+        assert_zero_drc("RomBank29(odd1)", &u_odd1);
+        let u_odd3 = build_rom_bank_compact(&rom.urom[0..170], 10, 29, Some(0), false).unwrap();
+        assert_zero_drc("RomBank29(odd3)", &u_odd3);
+
+        for line in [
+            fmt_tile_stats("pc_ctrl", &pc),
+            fmt_tile_stats("cca_post", &post),
+            fmt_tile_stats("dec(32)", &dec),
+            fmt_tile_stats("dec(29)", &dec29),
+            fmt_tile_stats("urom0(32)", &u0),
+            fmt_tile_stats("urom1(32)", &u1),
+            fmt_tile_stats("urom2(32)", &u2),
+            fmt_tile_stats("urom0(29)", &u0_29),
+            fmt_tile_stats("urom1(29)", &u1_29),
+            fmt_tile_stats("urom2(29)", &u2_29),
+            fmt_tile_stats("urom_all(29)", &u_all_29),
+            fmt_tile_stats("urom_2b0(29)", &u_2b0),
+            fmt_tile_stats("crom(32)", &cr),
+        ] {
+            println!("  {line}");
+        }
     }
 
     #[cfg(feature = "mc-tick")]
@@ -2652,6 +2916,138 @@ mod tests {
                     u64::from(want),
                     "uROM1[{pc}] mismatch"
                 );
+            }
+        }
+
+        #[test]
+        fn micro_decoder_width29_physical() {
+            let tile = build_micro_decoder_width(29).unwrap();
+            assert_eq!(tile.inputs["insn"].len(), 29);
+            let mut sim = simulate(&tile.build, 400).unwrap();
+            sim.sim.discard_recording();
+
+            for op_n in 0..16u8 {
+                let op = Opcode::from_u8(op_n);
+                let ins = Instr {
+                    opcode: op,
+                    rd: (op_n.wrapping_mul(7) + 1) & 15,
+                    rs1: (op_n.wrapping_mul(3) + 2) & 15,
+                    rs2: (op_n.wrapping_mul(5) + 3) & 15,
+                    imm10: ((op_n as u16) * 61 + 19) & 0x3FF,
+                    use_imm: (op_n & 1) != 0,
+                    br_cond: BrCond::from_u8(op_n & 3),
+                };
+                let enc = ins.encode();
+                assert_eq!(enc >> 29, 0, "FPU ISA fits in 29 bits");
+                drive(&mut sim, &tile, "insn", u64::from(enc));
+                drive(&mut sim, &tile, "done", 0);
+                drive(&mut sim, &tile, "reset", 0);
+                assert!(sim.settle(300));
+                assert_eq!(read(&sim, &tile, "imm10"), u64::from(ins.imm10));
+                assert_eq!(read(&sim, &tile, "rs1"), u64::from(ins.rs1));
+                assert_eq!(read(&sim, &tile, "rs2"), u64::from(ins.rs2));
+                assert_eq!(read(&sim, &tile, "rd"), u64::from(ins.rd));
+                assert_eq!(read(&sim, &tile, "use_imm"), u64::from(ins.use_imm));
+                assert_eq!(read(&sim, &tile, "br_cond"), u64::from(ins.br_cond as u8));
+                assert_eq!(read(&sim, &tile, "inp_sel"), u64::from(ins.imm10 & 3));
+                assert_eq!(
+                    read(&sim, &tile, "rf_we"),
+                    u64::from(!matches!(op, Opcode::Br | Opcode::Halt) && ins.rd != 0)
+                );
+            }
+        }
+
+        #[test]
+        fn rom_compact_exhaustive_physical() {
+            let rom = crate::microcode::build_fpu_rom();
+
+            // 1. Exhaustive unified 634-word 29-bit uROM across ALL 1,024 PCs (0..1024):
+            let u_all = build_rom_bank_compact(&rom.urom, 10, 29, None, false).unwrap();
+            assert_eq!(u_all.outputs["q"].len(), 29);
+            let mut sim_all = simulate(&u_all.build, 600).unwrap();
+            sim_all.sim.discard_recording();
+            for pc in 0..1024usize {
+                drive(&mut sim_all, &u_all, "addr", pc as u64);
+                assert!(sim_all.settle(500), "unified uROM failed to settle at pc={pc}");
+                let want = rom.urom.get(pc).copied().unwrap_or(0);
+                assert_eq!(
+                    read(&sim_all, &u_all, "q"),
+                    u64::from(want),
+                    "unified uROM[{pc}] mismatch"
+                );
+            }
+
+            // 2. Exhaustive 3-bank 29-bit sparse uROM banks across ALL 1,024 PCs each (3,072 checks):
+            let slices: [(&[u32], u8, std::ops::Range<usize>); 3] = [
+                (&rom.urom[0..256], 0, 0..256),
+                (&rom.urom[256..512], 1, 256..512),
+                (&rom.urom[512..], 2, 512..rom.urom.len()),
+            ];
+            for (words, bid, range) in slices {
+                let bank = build_rom_bank_compact(words, 10, 29, Some(bid), false).unwrap();
+                let mut sim = simulate(&bank.build, 500).unwrap();
+                sim.sim.discard_recording();
+                for pc in 0..1024usize {
+                    drive(&mut sim, &bank, "addr", pc as u64);
+                    assert!(sim.settle(400), "urom{bid} failed to settle at pc={pc}");
+                    let want = if range.contains(&pc) { rom.urom[pc] } else { 0 };
+                    assert_eq!(
+                        read(&sim, &bank, "q"),
+                        u64::from(want),
+                        "urom{bid}(29b)[{pc}] mismatch"
+                    );
+                }
+            }
+
+            // 3. Exhaustive 2-bank 512-word bank0 across ALL 1,024 PCs:
+            let u_2b0 = build_rom_bank_compact(&rom.urom[0..512], 10, 29, Some(0), false).unwrap();
+            let mut sim_2b0 = simulate(&u_2b0.build, 600).unwrap();
+            sim_2b0.sim.discard_recording();
+            for pc in 0..1024usize {
+                drive(&mut sim_2b0, &u_2b0, "addr", pc as u64);
+                assert!(sim_2b0.settle(500), "urom_2b0 failed to settle at pc={pc}");
+                let want = if pc < 512 { rom.urom[pc] } else { 0 };
+                assert_eq!(
+                    read(&sim_2b0, &u_2b0, "q"),
+                    u64::from(want),
+                    "urom_2b0[{pc}] mismatch"
+                );
+            }
+
+            // 4. Exhaustive cROM across ALL 256 addresses × en ∈ {0, 1} (512 checks):
+            let crom = build_rom_bank32(&rom.crom, 8, None, true).unwrap();
+            let mut sim_cr = simulate(&crom.build, 500).unwrap();
+            sim_cr.sim.discard_recording();
+            for en in [0u64, 1] {
+                drive(&mut sim_cr, &crom, "en", en);
+                for addr in 0..256usize {
+                    drive(&mut sim_cr, &crom, "addr", addr as u64);
+                    assert!(
+                        sim_cr.settle(400),
+                        "cROM failed to settle at en={en} addr={addr}"
+                    );
+                    let want = if en == 1 {
+                        rom.crom.get(addr).copied().unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    assert_eq!(
+                        read(&sim_cr, &crom, "q"),
+                        u64::from(want),
+                        "cROM en={en} addr={addr} mismatch"
+                    );
+                }
+            }
+
+            // 5. Odd sub-bank count physical sanity (`num_subbanks = 1`, 50 words):
+            let odd1 = build_rom_bank_compact(&rom.urom[0..50], 10, 29, Some(0), false).unwrap();
+            let mut sim_o1 = simulate(&odd1.build, 500).unwrap();
+            sim_o1.sim.discard_recording();
+            for pc in [0usize, 1, 31, 32, 49, 50, 64, 256, 512, 1023] {
+                drive(&mut sim_o1, &odd1, "addr", pc as u64);
+                assert!(sim_o1.settle(400));
+                let want = if pc < 50 { rom.urom[pc] } else { 0 };
+                assert_eq!(read(&sim_o1, &odd1, "q"), u64::from(want), "odd1[{pc}]");
             }
         }
     }

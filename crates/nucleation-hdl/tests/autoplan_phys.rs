@@ -128,8 +128,8 @@ mod physical {
     use super::build_stress_planner;
     use nucleation_hdl::{
         verify::{simulate, Sim},
-        AutoBoardPlanner, BusNetSpec, BusRouteMode, CarryCancelAdder, MacroSpec, PipelineReg,
-        PlanObjective, Tile,
+        AutoBoardPlanner, BarrelShifter, Bitwise, BusNetSpec, BusRouteMode, CarryCancelAdder,
+        MacroSpec, PipelineReg, PlanObjective, Tile,
     };
 
     fn drive_bus(sim: &mut Sim, tile: &Tile, name: &str, value: u64) {
@@ -351,5 +351,224 @@ mod physical {
         let want_final = (v1.wrapping_mul(2).wrapping_add(2)) & 0xFFFF_FFFF;
         assert_eq!(read_bus_strict(&sim, tile, "a3.y"), want_final);
         println!("[AutoCross mc-tick] PASSED bit-for-bit (0x{want_final:08x}) with 0 DRC violations!");
+    }
+
+    #[test]
+    fn autoplan_directional_exit_and_slide_back_regression() {
+        // General heterogeneous-width board (zero FPU macros) exercising:
+        //   1) Short-consumer slide-back: `consumer` (PipelineReg 16, width 5, height 6) in
+        //      group 1 reads from narrow `narrow_src` (Bitwise 16, width 14, height 18) sharing
+        //      group 0 with wide `wide_sib` (BarrelShifter 16, width ~100). `consumer` slides West
+        //      into the open East pocket behind `narrow_src`, strictly inside `wide_sib`'s X shadow!
+        //   2) Per-macro directional exit clearance: `sink` (CarryCancelAdder 16, width 29) shares
+        //      group 2 with wide `wide_east` (BarrelShifter 16); its South feedback bus `fb_sink`
+        //      exits directly behind `sink` without detouring past `wide_east`!
+        //   3) Aggregate bus timing recording: every channel bus records non-zero delay under its
+        //      exact declared name (no `0 gt` fallback!).
+        let narrow_src = Bitwise::new(16).build().unwrap().tile().unwrap();
+        let wide_sib = BarrelShifter::new(16).build().unwrap().tile().unwrap();
+        let consumer = PipelineReg::new(16).build().unwrap().tile().unwrap();
+        let wide_east = BarrelShifter::new(16).build().unwrap().tile().unwrap();
+        let sink = CarryCancelAdder::new(16).build().unwrap().tile().unwrap();
+
+        let wide_w = {
+            let (lo, hi) = wide_sib.build.bounds();
+            hi.0 - lo.0 + 1
+        };
+
+        let mut planner = AutoBoardPlanner::new(PlanObjective::Compact);
+        planner
+            .add_macro(MacroSpec::new("narrow_src", narrow_src).group(0))
+            .add_macro(MacroSpec::new("wide_sib", wide_sib).group(0))
+            .add_macro(MacroSpec::new("consumer", consumer).group(1))
+            .add_macro(MacroSpec::new("wide_east", wide_east).group(2))
+            .add_macro(MacroSpec::new("sink", sink).group(2))
+            .add_bus(
+                BusNetSpec::new("narrow_to_cons", "narrow_src", "y", "consumer", "d")
+                    .weight(4)
+                    .mode(BusRouteMode::DirectChannel),
+            )
+            .add_bus(
+                BusNetSpec::new("wide_to_east", "wide_sib", "y", "wide_east", "a")
+                    .weight(2)
+                    .mode(BusRouteMode::DirectChannel),
+            )
+            .add_bus(
+                BusNetSpec::new("cons_to_sink", "consumer", "q", "sink", "a")
+                    .weight(4)
+                    .mode(BusRouteMode::DirectChannel),
+            )
+            .add_bus(
+                BusNetSpec::new("fb_sink", "sink", "y", "narrow_src", "b")
+                    .weight(5)
+                    .mode(BusRouteMode::AutoCross),
+            );
+
+        let board = planner
+            .solve()
+            .expect("solve directional-exit + slide-back regression board");
+        println!(
+            "\n=== Directional Exit & Slide-Back Regression ===\n{}",
+            board.report.summary()
+        );
+        assert!(
+            board.drc_issues.is_empty(),
+            "board had {} DRC violations",
+            board.drc_issues.len()
+        );
+        assert!(
+            board
+                .report
+                .candidates
+                .iter()
+                .any(|c| c.topology == "CompactMultiBankGrid" && c.valid_drc),
+            "expected CompactMultiBankGrid to pass with 0 DRC"
+        );
+        // Verify short-consumer slide-back tucked `consumer` strictly inside `wide_sib`'s X shadow!
+        let x_wide = board.placements["wide_sib"].0;
+        let x_cons = board.placements["consumer"].0;
+        assert!(
+            x_cons < x_wide + wide_w,
+            "expected consumer (x={x_cons}) to slide West inside wide_sib X shadow (< {})",
+            x_wide + wide_w
+        );
+        // Verify aggregate timing is recorded directly under `fb_sink` (not 0!).
+        let fb_gt = board
+            .timing
+            .get("fb_sink")
+            .map(|t| t.delay_gt)
+            .unwrap_or(0);
+        assert!(
+            fb_gt > 0,
+            "expected non-zero aggregate timing recorded under exact bus name 'fb_sink', got {fb_gt}"
+        );
+
+        // Physical mc-tick verification across the feedback loop!
+        let tile = &board.tile;
+        let mut sim = simulate(&tile.build, 1500).unwrap();
+        sim.sim.discard_recording();
+        drive_bus(&mut sim, tile, "narrow_src.a", 0x1234);
+        drive_bus(&mut sim, tile, "narrow_src.or_en", 1);
+        drive_bus(&mut sim, tile, "narrow_src.and_en", 0);
+        drive_bus(&mut sim, tile, "sink.b", 0x0001);
+        drive_bus(&mut sim, tile, "sink.cin", 0);
+        settle(&mut sim, "sb_phase1");
+        // Initially consumer.q = 0 -> sink.y = 0 + 1 = 1 -> fb_sink -> narrow_src.b = 1
+        // -> narrow_src.y = 0x1234 | 1 = 0x1235!
+        assert_eq!(read_bus_strict(&sim, tile, "sink.y"), 0x0001);
+        assert_eq!(read_bus_strict(&sim, tile, "narrow_src.y"), 0x1235);
+
+        // Clock consumer -> consumer.q = 0x1235 -> sink.y = 0x1235 + 1 = 0x1236!
+        pulse_clock(&mut sim, tile, "consumer.clk");
+        assert_eq!(read_bus_strict(&sim, tile, "consumer.q"), 0x1235);
+        assert_eq!(read_bus_strict(&sim, tile, "sink.y"), 0x1236);
+        assert_eq!(read_bus_strict(&sim, tile, "narrow_src.y"), 0x1234 | 0x1236);
+    }
+
+    #[test]
+    fn autoplan_compact_2d_cavity_grid_feedback_and_sink_regression() {
+        // General 4-stage pipeline with a trailing feedback loop macro (`fb_ctrl`) and a trailing
+        // compact pure-sink latch (`out_latch`) exercising `TopologyKind::Compact2DCavityGrid`!
+        let stage0 = PipelineReg::new(16).build().unwrap().tile().unwrap();
+        let stage1 = BarrelShifter::new(16).build().unwrap().tile().unwrap();
+        let stage2 = CarryCancelAdder::new(16).build().unwrap().tile().unwrap();
+        let fb_ctrl = CarryCancelAdder::new(16).build().unwrap().tile().unwrap();
+        let out_latch = PipelineReg::new(16).build().unwrap().tile().unwrap();
+
+        let mut planner = AutoBoardPlanner::new(PlanObjective::Compact);
+        planner
+            .add_macro(MacroSpec::new("stage0", stage0).group(0))
+            .add_macro(MacroSpec::new("stage1", stage1).group(1))
+            .add_macro(MacroSpec::new("stage2", stage2).group(2))
+            .add_macro(MacroSpec::new("fb_ctrl", fb_ctrl).group(3))
+            .add_macro(MacroSpec::new("out_latch", out_latch).group(3))
+            .add_bus(
+                BusNetSpec::new("s0_to_s1", "stage0", "q", "stage1", "a")
+                    .weight(4)
+                    .mode(BusRouteMode::DirectChannel),
+            )
+            .add_bus(
+                BusNetSpec::new("s0_to_fb", "stage0", "q", "fb_ctrl", "a")
+                    .weight(4)
+                    .mode(BusRouteMode::DirectChannel),
+            )
+            .add_bus(
+                BusNetSpec::new("s1_to_s2", "stage1", "y", "stage2", "a")
+                    .weight(4)
+                    .mode(BusRouteMode::DirectChannel),
+            )
+            .add_bus(
+                BusNetSpec::new("s1_to_latch", "stage1", "y", "out_latch", "d")
+                    .weight(3)
+                    .mode(BusRouteMode::DirectChannel),
+            )
+            .add_bus(
+                BusNetSpec::new("fb_to_s0", "fb_ctrl", "y", "stage0", "d")
+                    .weight(5)
+                    .mode(BusRouteMode::AutoCross),
+            );
+
+        let board = planner
+            .solve()
+            .expect("solve Compact2DCavityGrid regression board");
+        println!(
+            "\n=== Compact2DCavityGrid Regression ===\n{}",
+            board.report.summary()
+        );
+        assert!(
+            board.drc_issues.is_empty(),
+            "Compact2DCavityGrid board had {} DRC violations",
+            board.drc_issues.len()
+        );
+        let cavity = board
+            .report
+            .candidates
+            .iter()
+            .find(|c| c.topology == "Compact2DCavityGrid")
+            .expect("expected Compact2DCavityGrid candidate in report");
+        assert!(
+            cavity.valid_drc,
+            "Compact2DCavityGrid had {} DRC violations",
+            cavity.drc_violations
+        );
+        let grid = board
+            .report
+            .candidates
+            .iter()
+            .find(|c| c.topology == "CompactMultiBankGrid")
+            .expect("expected CompactMultiBankGrid candidate in report");
+        assert!(
+            cavity.dims.0 <= grid.dims.0 && cavity.weighted_hpwl < grid.weighted_hpwl,
+            "expected Compact2DCavityGrid (dims={:?}, hpwl={}) to tighten X and HPWL vs CompactMultiBankGrid (dims={:?}, hpwl={})",
+            cavity.dims,
+            cavity.weighted_hpwl,
+            grid.dims,
+            grid.weighted_hpwl
+        );
+
+        // Physical mc-tick verification of the winning board!
+        let tile = &board.tile;
+        let mut sim = simulate(&tile.build, 1500).unwrap();
+        sim.sim.discard_recording();
+        drive_bus(&mut sim, tile, "fb_ctrl.b", 0x0010);
+        drive_bus(&mut sim, tile, "fb_ctrl.cin", 1);
+        drive_bus(&mut sim, tile, "stage1.enable", 1);
+        drive_bus(&mut sim, tile, "stage1.right", 0);
+        drive_bus(&mut sim, tile, "stage1.shamt", 1);
+        drive_bus(&mut sim, tile, "stage2.b", 0x0003);
+        drive_bus(&mut sim, tile, "stage2.cin", 0);
+        settle(&mut sim, "cav_init");
+        // Initially stage0.q = 0 -> fb_ctrl.y = 0 + 0x10 + 1 = 0x11
+        assert_eq!(read_bus_strict(&sim, tile, "fb_ctrl.y"), 0x0011);
+
+        // Clock stage0 -> stage0.q = 0x11 -> stage1.y = 0x22 -> out_latch.d = 0x22, stage2.y = 0x25
+        pulse_clock(&mut sim, tile, "stage0.clk");
+        assert_eq!(read_bus_strict(&sim, tile, "stage0.q"), 0x0011);
+        assert_eq!(read_bus_strict(&sim, tile, "stage1.y"), 0x0022);
+        assert_eq!(read_bus_strict(&sim, tile, "stage2.y"), 0x0025);
+        assert_eq!(read_bus_strict(&sim, tile, "fb_ctrl.y"), 0x0022);
+
+        pulse_clock(&mut sim, tile, "out_latch.clk");
+        assert_eq!(read_bus_strict(&sim, tile, "out_latch.q"), 0x0022);
     }
 }

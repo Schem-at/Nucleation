@@ -25,7 +25,7 @@
 #![warn(missing_docs)]
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::time::Instant;
 
@@ -595,11 +595,12 @@ impl AutoBoardPlanner {
             bus.resolve_ranges(src.len(), dst.len())?;
         }
 
-        // 2. Generate the 3 distinct 3D floorplan topology candidates.
+        // 2. Generate the 4 distinct 3D floorplan topology candidates.
         let topologies = [
             TopologyKind::LinearEastWest,
             TopologyKind::TwoRowUFold,
             TopologyKind::CompactMultiBankGrid,
+            TopologyKind::Compact2DCavityGrid,
         ];
 
         if std::env::var_os("AUTOPLAN_DEBUG").is_some() {
@@ -755,6 +756,7 @@ enum TopologyKind {
     LinearEastWest,
     TwoRowUFold,
     CompactMultiBankGrid,
+    Compact2DCavityGrid,
 }
 
 impl TopologyKind {
@@ -763,7 +765,15 @@ impl TopologyKind {
             TopologyKind::LinearEastWest => "LinearEastWest",
             TopologyKind::TwoRowUFold => "TwoRowUFold",
             TopologyKind::CompactMultiBankGrid => "CompactMultiBankGrid",
+            TopologyKind::Compact2DCavityGrid => "Compact2DCavityGrid",
         }
+    }
+
+    fn is_compact_grid(self) -> bool {
+        matches!(
+            self,
+            TopologyKind::CompactMultiBankGrid | TopologyKind::Compact2DCavityGrid
+        )
     }
 }
 
@@ -815,8 +825,10 @@ struct CandidatePlacement {
     col_x_span: Vec<(i32, i32)>,
     /// Optional central Z channel `(z_lo, z_hi)` between North and South rows (`TwoRowUFold`).
     mid_z_band: Option<(i32, i32)>,
-    /// Directed physical network analysis (populated for `CompactMultiBankGrid`).
+    /// Directed physical network analysis (populated for `CompactMultiBankGrid` / `Compact2DCavityGrid`).
     directed: DirectedNetAnalysis,
+    /// Verified clear channel escape side (`North` / `South`) for cavity-placed macros.
+    cavity_forced_side: BTreeMap<usize, ChannelSide>,
 }
 
 struct EvaluatedCandidate {
@@ -962,11 +974,12 @@ fn build_candidate_placement(
 ) -> CandidatePlacement {
     let n = prepared.len();
 
-    // Count outgoing/incoming multi-bit buses (and `y >= 0` VerticalControl inputs) per macro
-    // to size X corridors cleanly without crowding West-facing control pins behind multi-bit stubs.
+    // Count outgoing/incoming multi-bit buses (and `y >= 0` VerticalControl inputs/outputs) per macro
+    // to size X corridors cleanly without crowding West/East control pins behind multi-bit stubs.
     let mut out_cnt = vec![0usize; n];
     let mut in_cnt = vec![0usize; n];
     let mut vctl_in_cnt = vec![0usize; n];
+    let mut vctl_out_y0_cnt = vec![0usize; n];
     let mut has_autocross = false;
     for bus in buses {
         if bus.mode == BusRouteMode::AutoCross {
@@ -980,6 +993,13 @@ fn build_candidate_placement(
                     }
                 }
             }
+            if let Some(i) = prepared.iter().position(|m| m.spec.name == bus.from_inst) {
+                if let Some(pts) = prepared[i].tile.outputs.get(&bus.from_port) {
+                    if pts.iter().any(|p| p.1 + prepared[i].spec.y_offset >= 0) {
+                        vctl_out_y0_cnt[i] += pts.len();
+                    }
+                }
+            }
             continue;
         }
         if let Some(i) = prepared.iter().position(|m| m.spec.name == bus.from_inst) {
@@ -990,7 +1010,16 @@ fn build_candidate_placement(
         }
     }
 
-    let east_pad = |i: usize| -> i32 { (8 + 5 * (out_cnt[i] as i32)).max(12) };
+    let east_pad = |i: usize| -> i32 {
+        let vp = if vctl_out_y0_cnt[i] >= 4 {
+            28
+        } else if vctl_out_y0_cnt[i] > 0 {
+            12
+        } else {
+            0
+        };
+        (8 + 5 * (out_cnt[i] as i32) + vp).max(12)
+    };
     let west_pad = |i: usize| -> i32 {
         let vp = if vctl_in_cnt[i] > 0 {
             2 * (vctl_in_cnt[i] as i32) + 6
@@ -1104,7 +1133,7 @@ fn build_candidate_placement(
                 cursor_right = aabb.0 .0 - west_pad(i);
             }
         }
-        TopologyKind::CompactMultiBankGrid => {
+        TopologyKind::CompactMultiBankGrid | TopologyKind::Compact2DCavityGrid => {
             // Group unfixed macros into X-columns by `group` rank; if every group has size 1
             // and `unfixed.len() >= 4`, fold into a balanced 2D grid of columns.
             let mut by_group: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
@@ -1123,6 +1152,31 @@ fn build_candidate_placement(
                 by_group.into_values().collect()
             };
 
+            let name_map: BTreeMap<&str, usize> = prepared
+                .iter()
+                .enumerate()
+                .map(|(i, m)| (m.spec.name.as_str(), i))
+                .collect();
+
+            // For `Compact2DCavityGrid`, run general connectivity-driven 2D folding transforms:
+            //   A) Pull compact single-input sink macros into producer's next column `c_src + 1`
+            //   B) Extract feedback/loop macros for voxel-exact 3D cavity packing near their centroid
+            //   C) Fold trailing return-heavy wide banks into the North pocket of `c_dst - 1`
+            let mut cavity_macros: Vec<(usize, usize)> = Vec::new();
+            let mut folded_north_banks: BTreeSet<usize> = BTreeSet::new();
+            let mut pulled_south_sinks: BTreeSet<usize> = BTreeSet::new();
+            if kind == TopologyKind::Compact2DCavityGrid && columns.len() >= 3 {
+                fold_columns_for_cavity_grid(
+                    prepared,
+                    buses,
+                    &name_map,
+                    &mut columns,
+                    &mut cavity_macros,
+                    &mut folded_north_banks,
+                    &mut pulled_south_sinks,
+                );
+            }
+
             // Assign tentative column indices so we can normalize directed physical networks
             // BEFORE computing sibling ordering, Z-gaps, and X corridor padding!
             let mut tmp_cols = vec![usize::MAX; n];
@@ -1131,11 +1185,6 @@ fn build_candidate_placement(
                     tmp_cols[i] = c_idx;
                 }
             }
-            let name_map: BTreeMap<&str, usize> = prepared
-                .iter()
-                .enumerate()
-                .map(|(i, m)| (m.spec.name.as_str(), i))
-                .collect();
             let directed = analyze_directed_networks(prepared, &name_map, buses, &tmp_cols);
 
             // Detect per-macro membership in West fanout trunks and East Wire-OR collectors,
@@ -1311,6 +1360,8 @@ fn build_candidate_placement(
 
             // Compute directed-network-aware per-column padding (counting physical trunks/collectors
             // instead of N duplicate logical edges!).
+            let mut col_west_pads: Vec<i32> = Vec::with_capacity(columns.len());
+            let mut col_east_pads: Vec<i32> = Vec::with_capacity(columns.len());
             let mut cursor_x = 0i32;
             for (c_idx, col_macros) in columns.iter().enumerate() {
                 let f_list = col_fanouts_by_col.get(&c_idx).cloned().unwrap_or_default();
@@ -1321,6 +1372,7 @@ fn build_candidate_placement(
                 let mut east_ports: BTreeSet<(usize, String)> = BTreeSet::new();
                 let mut west_vctl_y0 = 0i32;
                 let mut west_vctl_neg = 0i32;
+                let mut east_vctl_y0 = 0i32;
                 let mut fan_bus_set: BTreeSet<usize> = BTreeSet::new();
                 for &fi in &f_list {
                     fan_bus_set.extend(directed.fanouts[fi].bus_idxs.iter().copied());
@@ -1346,6 +1398,22 @@ fn build_candidate_placement(
                                         } else {
                                             west_vctl_neg += pts.len() as i32;
                                         }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(&fi) = name_map.get(bus.from_inst.as_str()) {
+                            if col_set.contains(&fi) {
+                                if let Some(pts) = prepared[fi].tile.outputs.get(&bus.from_port) {
+                                    if !pts.is_empty()
+                                        && pts[0].1 + prepared[fi].spec.y_offset >= 0
+                                        && infer_output_dir(
+                                            &prepared[fi].tile,
+                                            pts,
+                                            (prepared[fi].local_min, prepared[fi].local_max),
+                                        ) == Dir::East
+                                    {
+                                        east_vctl_y0 += pts.len() as i32;
                                     }
                                 }
                             }
@@ -1394,9 +1462,21 @@ fn build_candidate_placement(
                 let mut east_fanout_ports: BTreeSet<(usize, String)> = BTreeSet::new();
                 let mut east_port_uses: BTreeMap<(usize, String), usize> = BTreeMap::new();
                 let mut adj_fan_bus_set: BTreeSet<usize> = BTreeSet::new();
+                let mut non_adj_fan_bus_set: BTreeSet<usize> = BTreeSet::new();
                 for f in &directed.fanouts {
                     if f.adjacent_src {
                         adj_fan_bus_set.extend(f.bus_idxs.iter().copied());
+                    } else {
+                        non_adj_fan_bus_set.extend(f.bus_idxs.iter().copied());
+                        if col_set.contains(&f.fi) {
+                            let cnt = east_port_uses
+                                .entry((f.fi, f.from_port.clone()))
+                                .or_insert(0);
+                            *cnt += 1;
+                            if *cnt >= 2 {
+                                east_fanout_ports.insert((f.fi, f.from_port.clone()));
+                            }
+                        }
                     }
                 }
                 for (bi, bus) in buses.iter().enumerate() {
@@ -1408,6 +1488,7 @@ fn build_candidate_placement(
                             && !coll_bus_set.contains(&bi)
                             && !local_dir_set.contains(&bi)
                             && !adj_fan_bus_set.contains(&bi)
+                            && !non_adj_fan_bus_set.contains(&bi)
                         {
                             let cnt = east_port_uses
                                 .entry((fi, bus.from_port.clone()))
@@ -1419,16 +1500,31 @@ fn build_candidate_placement(
                         }
                     }
                 }
-                let col_east_pad = if !c_list.is_empty() {
-                    (7 + 3 * (east_ports.len() as i32)).max(9)
-                } else if !east_fanout_ports.is_empty() || east_ports.len() >= 2 {
-                    (16 + 4 * (east_ports.len() as i32)).max(20)
+                let east_vctl_pad = if east_vctl_y0 >= 4 {
+                    22
+                } else if east_vctl_y0 > 0 && !east_ports.is_empty() {
+                    10
                 } else {
-                    (5 + 3 * (east_ports.len() as i32)).max(7)
+                    0
                 };
+                // Account for extra fanout taps beyond 2 on the same East port (4 blocks per extra tap).
+                let east_fanout_extra: i32 = east_port_uses
+                    .values()
+                    .filter(|&&c| c > 2)
+                    .map(|&c| ((c - 2) as i32) * 4)
+                    .sum();
+                let col_east_pad = if !c_list.is_empty() {
+                    (7 + 3 * (east_ports.len() as i32) + east_vctl_pad).max(9)
+                } else if !east_fanout_ports.is_empty() || east_ports.len() >= 2 {
+                    (16 + 4 * (east_ports.len() as i32) + east_fanout_extra + east_vctl_pad).max(20)
+                } else {
+                    (5 + 3 * (east_ports.len() as i32) + east_vctl_pad).max(7)
+                };
+                col_west_pads.push(col_west_pad);
+                col_east_pads.push(col_east_pad);
                 let col_start_x = cursor_x + col_west_pad;
 
-                // Determine per-pair sibling Z-gaps: tight `6` normally, `18` between two siblings
+                // Determine per-pair sibling Z-gaps: tight `5` normally, `12` between two siblings
                 // that BOTH participate in dual West fanout trunks so `even_odd_bus_cross` fits cleanly!
                 let mut f_sorted = f_list.clone();
                 f_sorted.sort_by_key(|&idx| {
@@ -1452,14 +1548,128 @@ fn build_candidate_placement(
                 let mut gaps: Vec<i32> = Vec::with_capacity(col_macros.len().saturating_sub(1));
                 for pair in col_macros.windows(2) {
                     if is_dual_member(pair[0]) && is_dual_member(pair[1]) {
-                        gaps.push(18);
+                        gaps.push(12);
                     } else {
                         gaps.push(5);
                     }
                 }
 
-                // Stack macros in this column along Z. For single-macro columns with a direct
-                // adjacent-column input from column `c_idx - 1`, align Z directly to the source pin!
+                // Stack macros in this column along Z.
+                // - If this column has folded North banks and/or pulled South sinks alongside a
+                //   primary macro `p`, anchor `p` first (preserving direct-input Z alignment!) and
+                //   stack folded banks strictly North of `p` and pulled sinks strictly South of `p`.
+                // - Otherwise stack top-to-bottom centered at Z=0 (or aligned to local_direct input).
+                let has_folded = col_macros
+                    .iter()
+                    .any(|m| folded_north_banks.contains(m) || pulled_south_sinks.contains(m));
+                if has_folded && col_macros.len() >= 2 {
+                    let norths: Vec<usize> = col_macros
+                        .iter()
+                        .copied()
+                        .filter(|m| folded_north_banks.contains(m))
+                        .collect();
+                    let souths: Vec<usize> = col_macros
+                        .iter()
+                        .copied()
+                        .filter(|m| pulled_south_sinks.contains(m))
+                        .collect();
+                    let primaries: Vec<usize> = col_macros
+                        .iter()
+                        .copied()
+                        .filter(|m| {
+                            !folded_north_banks.contains(m) && !pulled_south_sinks.contains(m)
+                        })
+                        .collect();
+
+                    let prim_total_z: i32 = primaries
+                        .iter()
+                        .map(|&i| prepared[i].dims().2)
+                        .sum::<i32>()
+                        + 5 * (primaries.len().saturating_sub(1) as i32);
+                    let mut p_cursor_z = -prim_total_z / 2;
+                    if primaries.len() == 1 && c_idx > 0 {
+                        let m_idx = primaries[0];
+                        if let Some(&b_idx) = directed.local_direct.iter().find(|&&bi| {
+                            name_map.get(buses[bi].to_inst.as_str()) == Some(&m_idx)
+                        }) {
+                            let fi = name_map[buses[b_idx].from_inst.as_str()];
+                            let src_local_z =
+                                prepared[fi].tile.outputs[&buses[b_idx].from_port][0].2;
+                            let dst_local_z =
+                                prepared[m_idx].tile.inputs[&buses[b_idx].to_port][0].2;
+                            let src_world_z = origins[fi].2 + src_local_z;
+                            let desired_oz = src_world_z - dst_local_z;
+                            p_cursor_z = desired_oz + prepared[m_idx].local_min.2;
+                        }
+                    }
+
+                    let mut col_max_x = col_start_x;
+                    let mut prim_min_z = i32::MAX;
+                    let mut prim_max_z = i32::MIN;
+                    let mut row_cursor = 0usize;
+                    for &i in &primaries {
+                        let m = &prepared[i];
+                        let ox = col_start_x - m.local_min.0;
+                        let oz = p_cursor_z - m.local_min.2;
+                        let oy = m.spec.y_offset;
+                        let orig = shift_clear_of_boxes(m, (ox, oy, oz), &placed_boxes, 3);
+                        origins[i] = orig;
+                        rows[i] = row_cursor;
+                        row_cursor += 1;
+                        cols[i] = c_idx;
+                        let aabb = world_aabb(m, orig);
+                        placed_boxes.push(aabb);
+                        col_max_x = col_max_x.max(aabb.1 .0);
+                        prim_min_z = prim_min_z.min(aabb.0 .2);
+                        prim_max_z = prim_max_z.max(aabb.1 .2);
+                        p_cursor_z = aabb.1 .2 + 5;
+                    }
+                    // Stack folded North banks strictly North of `prim_min_z`.
+                    let mut n_ceil_z = if prim_min_z == i32::MAX {
+                        -6
+                    } else {
+                        prim_min_z - 6
+                    };
+                    for &i in &norths {
+                        let m = &prepared[i];
+                        let ox = col_start_x - m.local_min.0;
+                        let oz = n_ceil_z - m.local_max.2;
+                        let oy = m.spec.y_offset;
+                        let orig = shift_clear_of_boxes(m, (ox, oy, oz), &placed_boxes, 3);
+                        origins[i] = orig;
+                        rows[i] = row_cursor;
+                        row_cursor += 1;
+                        cols[i] = c_idx;
+                        let aabb = world_aabb(m, orig);
+                        placed_boxes.push(aabb);
+                        col_max_x = col_max_x.max(aabb.1 .0);
+                        n_ceil_z = aabb.0 .2 - 6;
+                    }
+                    // Stack pulled South sinks strictly South of `prim_max_z`.
+                    let mut s_floor_z = if prim_max_z == i32::MIN {
+                        6
+                    } else {
+                        prim_max_z + 6
+                    };
+                    for &i in &souths {
+                        let m = &prepared[i];
+                        let ox = col_start_x - m.local_min.0;
+                        let oz = s_floor_z - m.local_min.2;
+                        let oy = m.spec.y_offset;
+                        let orig = shift_clear_of_boxes(m, (ox, oy, oz), &placed_boxes, 3);
+                        origins[i] = orig;
+                        rows[i] = row_cursor;
+                        row_cursor += 1;
+                        cols[i] = c_idx;
+                        let aabb = world_aabb(m, orig);
+                        placed_boxes.push(aabb);
+                        col_max_x = col_max_x.max(aabb.1 .0);
+                        s_floor_z = aabb.1 .2 + 6;
+                    }
+                    cursor_x = col_max_x + col_east_pad;
+                    continue;
+                }
+
                 let total_z: i32 = col_macros
                     .iter()
                     .map(|&i| prepared[i].dims().2)
@@ -1517,10 +1727,58 @@ fn build_candidate_placement(
                 cursor_x = col_max_x + col_east_pad;
             }
 
-            // Re-run `analyze_directed_networks` with final `cols` and stash on `CandidatePlacement`.
-            let final_directed = directed;
-            let aabbs: Vec<(Point, Point)> =
+            // General Short-Consumer Slide-Back & Downstream Column Pull-West:
+            // Slide any macro in column `c` whose primary multi-bit input comes from a narrow
+            // macro in column `c - 1` into the open East pocket behind that producer, then pull
+            // columns `c + 1..` West whenever column `c`'s rightmost X shrinks!
+            let mut aabbs: Vec<(Point, Point)> =
                 (0..n).map(|i| world_aabb(&prepared[i], origins[i])).collect();
+            slide_back_short_consumers(
+                prepared,
+                buses,
+                &name_map,
+                &columns,
+                &directed,
+                &col_west_pads,
+                &col_east_pads,
+                &mut origins,
+                &mut aabbs,
+                &cols,
+            );
+
+            // Place extracted cavity/feedback macros using voxel-exact 3D free-cavity scanning!
+            let mut cavity_forced_side: BTreeMap<usize, ChannelSide> = BTreeMap::new();
+            if !cavity_macros.is_empty() {
+                let mut placed_mask = vec![true; n];
+                for &(m_idx, _) in &cavity_macros {
+                    placed_mask[m_idx] = false;
+                }
+                let mut next_col_id = columns.len();
+                for &(m_idx, c_target) in &cavity_macros {
+                    let (orig, side) = place_in_voxel_cavity(
+                        m_idx,
+                        c_target,
+                        prepared,
+                        buses,
+                        &name_map,
+                        &columns,
+                        &directed,
+                        &placed_mask,
+                        &origins,
+                        &aabbs,
+                    );
+                    origins[m_idx] = orig;
+                    aabbs[m_idx] = world_aabb(&prepared[m_idx], orig);
+                    rows[m_idx] = 0;
+                    cols[m_idx] = next_col_id;
+                    next_col_id += 1;
+                    placed_mask[m_idx] = true;
+                    cavity_forced_side.insert(m_idx, side);
+                }
+            }
+
+            // Stash final directed networks and compute per-column X spans.
+            let final_directed = directed;
             let mut col_x_span = vec![(0, 0); n];
             let mut by_col: BTreeMap<usize, (i32, i32)> = BTreeMap::new();
             for i in 0..n {
@@ -1552,15 +1810,16 @@ fn build_candidate_placement(
                 col_x_span,
                 mid_z_band,
                 directed: final_directed,
+                cavity_forced_side,
             };
         }
     }
 
     let aabbs: Vec<(Point, Point)> = (0..n).map(|i| world_aabb(&prepared[i], origins[i])).collect();
 
-    // Compute unified X span per column (for CompactMultiBankGrid) or per macro (for others).
+    // Compute unified X span per column (for compact grid topologies) or per macro (for others).
     let mut col_x_span = vec![(0, 0); n];
-    if kind == TopologyKind::CompactMultiBankGrid {
+    if kind.is_compact_grid() {
         let mut by_col: BTreeMap<usize, (i32, i32)> = BTreeMap::new();
         for i in 0..n {
             if prepared[i].spec.fixed_origin.is_some() {
@@ -1597,6 +1856,989 @@ fn build_candidate_placement(
         col_x_span,
         mid_z_band,
         directed: DirectedNetAnalysis::default(),
+        cavity_forced_side: BTreeMap::new(),
+    }
+}
+
+/// Connectivity-driven 2D column folding for `TopologyKind::Compact2DCavityGrid`:
+///   A) Pull compact single-input pure-sink macros into `c_src + 1` (e.g. output latches).
+///   B) Extract strongly backward-looping control/feedback macros for voxel-exact 3D cavity packing.
+///   C) Fold trailing return-heavy wide memory banks into `c_dst - 1` when Z budget allows.
+fn fold_columns_for_cavity_grid(
+    prepared: &[PreparedMacro],
+    buses: &[BusNetSpec],
+    name_map: &BTreeMap<&str, usize>,
+    columns: &mut Vec<Vec<usize>>,
+    cavity_macros: &mut Vec<(usize, usize)>,
+    folded_north_banks: &mut BTreeSet<usize>,
+    pulled_south_sinks: &mut BTreeSet<usize>,
+) {
+    let n = prepared.len();
+    let mut col_of = vec![usize::MAX; n];
+    for (c, col) in columns.iter().enumerate() {
+        for &m in col {
+            col_of[m] = c;
+        }
+    }
+    let init_directed = analyze_directed_networks(prepared, name_map, buses, &col_of);
+    let mut dual_fan_cols: BTreeSet<usize> = BTreeSet::new();
+    let mut fan_cnt: BTreeMap<usize, usize> = BTreeMap::new();
+    for f in &init_directed.fanouts {
+        let e = fan_cnt.entry(f.c_dst).or_insert(0);
+        *e += 1;
+        if *e >= 2 {
+            dual_fan_cols.insert(f.c_dst);
+        }
+    }
+
+    let bus_width = |bus: &BusNetSpec| -> usize {
+        let fi = name_map[bus.from_inst.as_str()];
+        let ti = name_map[bus.to_inst.as_str()];
+        let sl = prepared[fi].tile.outputs[&bus.from_port].len();
+        let dl = prepared[ti].tile.inputs[&bus.to_port].len();
+        bus.resolve_ranges(sl, dl)
+            .map(|(sw, dw)| sw.max(dw))
+            .unwrap_or(1)
+    };
+
+    // Transform A: Extract compact single-input pure-sink macros for cavity placement directly
+    // beside their producer's South/North face (e.g. output latches tucked next to RF without
+    // crowding the next column's West corridor!).
+    let mut sink_extracts: Vec<(usize, usize, usize)> = Vec::new(); // (m, from_c, c_src)
+    for c in 2..columns.len() {
+        for &m in &columns[c] {
+            if prepared[m].spec.fixed_origin.is_some() {
+                continue;
+            }
+            let (dx, _, dz) = prepared[m].dims();
+            if dx > 24 || dz > 24 || dx * dz > 400 {
+                continue;
+            }
+            let mut in_srcs: Vec<usize> = Vec::new();
+            let mut has_out = false;
+            let mut has_wor_in = false;
+            for bus in buses {
+                if bus.mode == BusRouteMode::VerticalControl {
+                    continue;
+                }
+                let fi = name_map[bus.from_inst.as_str()];
+                let ti = name_map[bus.to_inst.as_str()];
+                if fi == m {
+                    has_out = true;
+                }
+                if ti == m {
+                    if bus.mode == BusRouteMode::WireOr {
+                        has_wor_in = true;
+                    }
+                    in_srcs.push(fi);
+                }
+            }
+            if has_out || has_wor_in || in_srcs.len() != 1 {
+                continue;
+            }
+            let src = in_srcs[0];
+            let c_src = col_of[src];
+            if c_src == usize::MAX || c_src + 1 >= c {
+                continue;
+            }
+            let (sdx, _, _) = prepared[src].dims();
+            if sdx >= dx + 24 {
+                sink_extracts.push((m, c, c_src));
+            } else if !dual_fan_cols.contains(&(c_src + 1)) {
+                sink_extracts.push((m, c, c_src + 1));
+            }
+        }
+    }
+    for (m, from_c, c_target) in sink_extracts {
+        columns[from_c].retain(|&x| x != m);
+        col_of[m] = usize::MAX;
+        cavity_macros.push((m, c_target));
+        let _ = &pulled_south_sinks;
+    }
+
+    // Transform B: Extract strongly backward-looping feedback/control macros for voxel-exact cavity packing.
+    // Exclude macros that belong to a >=3-member shared column collector or dual West fanout column,
+    // and require at least one non-WireOr backward feedback bus (`DirectChannel` / `AutoCross` -> `ct <= c - 2`)
+    // so shared execution banks stay intact while loop controllers relocate cleanly!
+    let mut big_coll_macros: BTreeSet<usize> = BTreeSet::new();
+    for coll in &init_directed.collectors {
+        if coll.bus_idxs.len() >= 3 {
+            for &bi in &coll.bus_idxs {
+                big_coll_macros.insert(name_map[buses[bi].from_inst.as_str()]);
+            }
+        }
+    }
+    let mut extracted: Vec<(usize, usize, usize)> = Vec::new(); // (m, from_c, c_target)
+    for c in 2..columns.len() {
+        if dual_fan_cols.contains(&c) {
+            continue;
+        }
+        for &m in &columns[c] {
+            if prepared[m].spec.fixed_origin.is_some()
+                || pulled_south_sinks.contains(&m)
+                || big_coll_macros.contains(&m)
+            {
+                continue;
+            }
+            let (dx, _, dz) = prepared[m].dims();
+            if dx > 100 || dz > 140 {
+                continue;
+            }
+            let mut back_out_bits = 0u64;
+            let mut has_non_wor_back_out = false;
+            let mut long_in_bits = 0u64;
+            let mut local_bits = 0u64;
+            let mut wor_in_cnt = 0usize;
+            let mut col_w_sum = 0u64;
+            let mut w_sum = 0u64;
+            for bus in buses {
+                if bus.mode == BusRouteMode::VerticalControl {
+                    continue;
+                }
+                let fi = name_map[bus.from_inst.as_str()];
+                let ti = name_map[bus.to_inst.as_str()];
+                if fi != m && ti != m {
+                    continue;
+                }
+                let w = (bus_width(bus) as u64) * u64::from(bus.weight.max(1));
+                if fi == m {
+                    let ct = col_of[ti];
+                    if ct != usize::MAX {
+                        if ct + 2 <= c {
+                            back_out_bits += w;
+                            if bus.mode != BusRouteMode::WireOr {
+                                has_non_wor_back_out = true;
+                            }
+                        } else {
+                            local_bits += w;
+                        }
+                        col_w_sum += (ct as u64) * w;
+                        w_sum += w;
+                    }
+                } else {
+                    if bus.mode == BusRouteMode::WireOr {
+                        wor_in_cnt += 1;
+                    }
+                    let cf = col_of[fi];
+                    if cf != usize::MAX {
+                        if cf + 2 <= c {
+                            long_in_bits += w;
+                        } else {
+                            local_bits += w;
+                        }
+                        col_w_sum += (cf as u64) * w;
+                        w_sum += w;
+                    }
+                }
+            }
+            if wor_in_cnt >= 2 || !has_non_wor_back_out || back_out_bits == 0 || w_sum == 0 {
+                continue;
+            }
+            if back_out_bits + long_in_bits >= 2 * local_bits.max(1) {
+                let avg = ((col_w_sum + w_sum / 2) / w_sum) as usize;
+                let c_target = avg.clamp(1, c - 1);
+                extracted.push((m, c, c_target));
+            }
+        }
+    }
+    for (m, from_c, c_target) in extracted {
+        columns[from_c].retain(|&x| x != m);
+        col_of[m] = usize::MAX;
+        cavity_macros.push((m, c_target));
+    }
+
+    // Remove empty columns and remap column indices before Transform C.
+    let mut old_to_new: Vec<usize> = vec![usize::MAX; columns.len()];
+    let mut compacted: Vec<Vec<usize>> = Vec::with_capacity(columns.len());
+    for (old_c, col) in columns.iter().enumerate() {
+        if !col.is_empty() {
+            old_to_new[old_c] = compacted.len();
+            compacted.push(col.clone());
+        }
+    }
+    *columns = compacted;
+    for &mut (_, ref mut ct) in cavity_macros.iter_mut() {
+        if *ct < old_to_new.len() && old_to_new[*ct] != usize::MAX {
+            *ct = old_to_new[*ct];
+        } else {
+            *ct = (*ct).min(columns.len().saturating_sub(1));
+        }
+    }
+    col_of.fill(usize::MAX);
+    for (c, col) in columns.iter().enumerate() {
+        for &m in col {
+            col_of[m] = c;
+        }
+    }
+
+    // Transform C: Fold trailing return-heavy wide bank(s) from the last column into `c_dst - 1`
+    // when Z budget allows without significantly growing board Z height!
+    if columns.len() >= 4 {
+        let c_last = columns.len() - 1;
+        let max_col_z: i32 = columns
+            .iter()
+            .map(|col| {
+                col.iter().map(|&m| prepared[m].dims().2).sum::<i32>()
+                    + 5 * (col.len().saturating_sub(1) as i32)
+            })
+            .max()
+            .unwrap_or(0);
+        let mut bank_moves: Vec<(usize, usize)> = Vec::new();
+        for &m in &columns[c_last] {
+            if prepared[m].spec.fixed_origin.is_some() {
+                continue;
+            }
+            let (dx, _, dz) = prepared[m].dims();
+            if dx < 80 {
+                continue;
+            }
+            let mut out_bits = 0usize;
+            let mut in_bits = 0usize;
+            let mut widest_out_col: Option<(usize, usize)> = None; // (width, dst_col)
+            for bus in buses {
+                if bus.mode == BusRouteMode::VerticalControl {
+                    continue;
+                }
+                let fi = name_map[bus.from_inst.as_str()];
+                let ti = name_map[bus.to_inst.as_str()];
+                let w = bus_width(bus);
+                if fi == m {
+                    out_bits += w;
+                    let ct = col_of[ti];
+                    if ct != usize::MAX && widest_out_col.is_none_or(|(bw, _)| w > bw) {
+                        widest_out_col = Some((w, ct));
+                    }
+                } else if ti == m {
+                    in_bits += w;
+                }
+            }
+            let Some((_, c_dst)) = widest_out_col else {
+                continue;
+            };
+            if c_dst < 2 || c_dst + 2 > c_last || out_bits < in_bits {
+                continue;
+            }
+            let c_fold = c_dst - 1;
+            let fold_col_z: i32 = columns[c_fold]
+                .iter()
+                .map(|&k| prepared[k].dims().2)
+                .sum::<i32>()
+                + 5 * (columns[c_fold].len().saturating_sub(1) as i32);
+            if fold_col_z + dz + 8 <= max_col_z + 40 {
+                bank_moves.push((m, c_fold));
+            }
+        }
+        for (m, c_fold) in bank_moves {
+            columns[c_last].retain(|&x| x != m);
+            columns[c_fold].push(m);
+            folded_north_banks.insert(m);
+        }
+        columns.retain(|col| !col.is_empty());
+    }
+}
+
+/// Voxel-exact 3D free-cavity placement for an extracted feedback/side macro `m_idx` near
+/// target column `c_target`: scans candidate `(ox, oz)` origins using actual `tile.build.cells`
+/// (NOT just coarse AABBs!) with electrical clearance halo and pin escape verification!
+#[allow(clippy::too_many_arguments)]
+fn place_in_voxel_cavity(
+    m_idx: usize,
+    c_target: usize,
+    prepared: &[PreparedMacro],
+    buses: &[BusNetSpec],
+    name_map: &BTreeMap<&str, usize>,
+    columns: &[Vec<usize>],
+    directed: &DirectedNetAnalysis,
+    placed_mask: &[bool],
+    origins: &[Point],
+    aabbs: &[(Point, Point)],
+) -> (Point, ChannelSide) {
+    let m = &prepared[m_idx];
+    let (dx, _, dz) = m.dims();
+    let oy = m.spec.y_offset;
+    let m_y_lo = m.local_min.1 + oy;
+    let m_y_hi = m.local_max.1 + oy;
+
+    // Collect `m`'s own occupied local `(x, z)` footprint cells.
+    let m_xz: Vec<(i32, i32)> = {
+        let mut set: BTreeSet<(i32, i32)> = BTreeSet::new();
+        for &(lx, _, lz) in m.tile.build.cells.keys() {
+            set.insert((lx, lz));
+        }
+        set.into_iter().collect()
+    };
+
+    // Build exact inflated `(x, z)` occupancy set from ALL placed macros' actual cells overlapping
+    // `[m_y_lo - 2 ..= m_y_hi + 2]` (halo = 4 blocks in X/Z for clean electrical + VCTL clearance!).
+    let mut occ_xz: HashSet<(i32, i32)> = HashSet::new();
+    let mut board_min_x = i32::MAX;
+    let mut board_max_x = i32::MIN;
+    let mut board_min_z = i32::MAX;
+    let mut board_max_z = i32::MIN;
+    for (k, &is_placed) in placed_mask.iter().enumerate() {
+        if !is_placed {
+            continue;
+        }
+        let (mn, mx) = aabbs[k];
+        board_min_x = board_min_x.min(mn.0);
+        board_max_x = board_max_x.max(mx.0);
+        board_min_z = board_min_z.min(mn.2);
+        board_max_z = board_max_z.max(mx.2);
+        if mx.1 < m_y_lo - 2 || mn.1 > m_y_hi + 2 {
+            continue;
+        }
+        let ok = origins[k];
+        let mut k_xz: HashSet<(i32, i32)> = HashSet::new();
+        for &(lx, ly, lz) in prepared[k].tile.build.cells.keys() {
+            let wy = ly + ok.1;
+            if wy >= m_y_lo - 2 && wy <= m_y_hi + 2 {
+                k_xz.insert((lx + ok.0, lz + ok.2));
+            }
+        }
+        for (wx, wz) in k_xz {
+            for ddx in -4..=4 {
+                for ddz in -4..=4 {
+                    occ_xz.insert((wx + ddx, wz + ddz));
+                }
+            }
+        }
+    }
+
+    // Reserve active column spine X corridors (West trunks / East collectors) so the cavity macro
+    // never drops on top of a column collector or fanout trunk!
+    let mut forbidden_x_bands: Vec<(i32, i32)> = Vec::new();
+    for coll in &directed.collectors {
+        if let Some(&first_m) = columns.get(coll.c_src).and_then(|c| c.first()) {
+            if placed_mask[first_m] {
+                let cx_max = columns[coll.c_src]
+                    .iter()
+                    .filter(|&&k| placed_mask[k])
+                    .map(|&k| aabbs[k].1 .0)
+                    .max()
+                    .unwrap_or(0);
+                forbidden_x_bands.push((cx_max - 1, cx_max + 12));
+            }
+        }
+    }
+    for f in &directed.fanouts {
+        if let Some(&first_m) = columns.get(f.c_dst).and_then(|c| c.first()) {
+            if placed_mask[first_m] {
+                let cx_min = columns[f.c_dst]
+                    .iter()
+                    .filter(|&&k| placed_mask[k])
+                    .map(|&k| aabbs[k].0 .0)
+                    .min()
+                    .unwrap_or(0);
+                forbidden_x_bands.push((cx_min - 36, cx_min + 2));
+            }
+        }
+    }
+    // Also reserve West Wire-OR hub landing corridors so a cavity macro's East outputs leave
+    // >= 26 blocks of bridge-to-bridge crossing spacing before any downstream Wire-OR hub!
+    for (c_idx, col) in columns.iter().enumerate() {
+        if c_idx == 0 {
+            continue;
+        }
+        let has_wor_west = col.iter().any(|&k| {
+            placed_mask[k]
+                && buses.iter().any(|b| {
+                    b.mode == BusRouteMode::WireOr && name_map[b.to_inst.as_str()] == k
+                })
+        });
+        if has_wor_west {
+            let cx_min = col
+                .iter()
+                .filter(|&&k| placed_mask[k])
+                .map(|&k| aabbs[k].0 .0)
+                .min()
+                .unwrap_or(0);
+            forbidden_x_bands.push((cx_min - 10, cx_min + 2));
+        }
+    }
+
+    // Gather `m`'s channel input/output local pin offsets and neighbor world pin coordinates.
+    let mut in_local_zs: Vec<i32> = Vec::new();
+    let mut out_local_zs: Vec<i32> = Vec::new();
+    let mut neighbor_anchors: Vec<(i32, i32, i32, i32, u64)> = Vec::new(); // (local_x, local_z, nb_x, nb_z, weight)
+    for bus in buses {
+        let fi = name_map[bus.from_inst.as_str()];
+        let ti = name_map[bus.to_inst.as_str()];
+        if fi != m_idx && ti != m_idx {
+            continue;
+        }
+        let spts = &prepared[fi].tile.outputs[&bus.from_port];
+        let dpts = &prepared[ti].tile.inputs[&bus.to_port];
+        let w = bus
+            .resolve_ranges(spts.len(), dpts.len())
+            .map(|(sw, dw)| sw.max(dw) as u64)
+            .unwrap_or(1)
+            * u64::from(bus.weight.max(1));
+        if fi == m_idx {
+            let lp = spts[bus.src_offset];
+            if bus.mode != BusRouteMode::VerticalControl {
+                out_local_zs.push(lp.2);
+            }
+            if placed_mask[ti] {
+                let dp = dpts[bus.dst_offset];
+                neighbor_anchors.push((lp.0, lp.2, origins[ti].0 + dp.0, origins[ti].2 + dp.2, w));
+            }
+        } else {
+            let lp = dpts[bus.dst_offset];
+            if bus.mode != BusRouteMode::VerticalControl {
+                in_local_zs.push(lp.2);
+            }
+            if placed_mask[fi] {
+                let sp = spts[bus.src_offset];
+                neighbor_anchors.push((lp.0, lp.2, origins[fi].0 + sp.0, origins[fi].2 + sp.2, w));
+            }
+        }
+    }
+
+    // Determine search window centered on target column `c_target`.
+    // Stay strictly INSIDE the narrowest active East-outputting macro's X span in `c_target`
+    // (when wide enough for `m`) so we never sit inside a macro's East channel/vctl escape alley!
+    let target_col = columns
+        .get(c_target)
+        .filter(|c| !c.is_empty())
+        .or_else(|| columns.first());
+    let (tgt_x_lo, tgt_x_hi) = if let Some(col) = target_col {
+        let lo = col
+            .iter()
+            .filter(|&&k| placed_mask[k])
+            .map(|&k| aabbs[k].0 .0)
+            .min()
+            .unwrap_or(board_min_x);
+        let max_hi = col
+            .iter()
+            .filter(|&&k| placed_mask[k])
+            .map(|&k| aabbs[k].1 .0)
+            .max()
+            .unwrap_or(board_max_x);
+        let narrow_hi = col
+            .iter()
+            .filter(|&&k| placed_mask[k] && aabbs[k].1 .0 - lo + 1 >= dx + 20)
+            .map(|&k| aabbs[k].1 .0)
+            .min()
+            .unwrap_or(max_hi);
+        let x_lo = lo + 14;
+        let x_hi = (narrow_hi - dx - 2).max(x_lo);
+        (x_lo, x_hi)
+    } else {
+        (board_min_x, board_max_x)
+    };
+
+    // Also mark East channel / `y >= 0` East vctl escape corridors of any placed macro whose
+    // East edge lies strictly inside `[tgt_x_lo .. tgt_x_hi + dx]` so cavity macros never block them!
+    let mut east_corridor_rects: Vec<(i32, i32, i32, i32)> = Vec::new(); // (x0, x1, z0, z1)
+    let mut col_max_x_by_col: HashMap<usize, i32> = HashMap::new();
+    for (c_idx, col) in columns.iter().enumerate() {
+        let cmx = col
+            .iter()
+            .filter(|&&k| placed_mask[k])
+            .map(|&k| aabbs[k].1 .0)
+            .max()
+            .unwrap_or(board_min_x);
+        col_max_x_by_col.insert(c_idx, cmx);
+    }
+    let mut macro_col_idx: HashMap<usize, usize> = HashMap::new();
+    for (c_idx, col) in columns.iter().enumerate() {
+        for &k in col {
+            macro_col_idx.insert(k, c_idx);
+        }
+    }
+    for (k, &is_placed) in placed_mask.iter().enumerate() {
+        if !is_placed {
+            continue;
+        }
+        let mut east_out_ports: BTreeSet<&str> = BTreeSet::new();
+        let mut east_out_cnt = 0usize;
+        for b in buses {
+            if b.mode != BusRouteMode::VerticalControl && name_map[b.from_inst.as_str()] == k {
+                east_out_cnt += 1;
+                east_out_ports.insert(b.from_port.as_str());
+            }
+        }
+        if east_out_cnt > 0 {
+            let mx = aabbs[k].1 .0;
+            let z_hi_rect = if east_out_cnt >= 2 {
+                board_max_z
+            } else {
+                aabbs[k].1 .2 + 4
+            };
+            east_corridor_rects.push((mx + 1, mx + 38, aabbs[k].0 .2 - 4, z_hi_rect));
+            // Reserve horizontal fanout-trunk runway across the full column X span at each output pin Z!
+            let col_mx = macro_col_idx
+                .get(&k)
+                .and_then(|c| col_max_x_by_col.get(c))
+                .copied()
+                .unwrap_or(mx)
+                .max(mx);
+            if col_mx > mx {
+                for port in east_out_ports {
+                    if let Some(pts) = prepared[k].tile.outputs.get(port) {
+                        if !pts.is_empty() {
+                            let py_lo = pts.iter().map(|p| p.1 + origins[k].1).min().unwrap_or(0);
+                            let py_hi = pts.iter().map(|p| p.1 + origins[k].1).max().unwrap_or(0);
+                            if py_hi >= m_y_lo - 2 && py_lo <= m_y_hi + 2 {
+                                let pz = pts[0].2 + origins[k].2;
+                                east_corridor_rects.push((mx + 1, col_mx + 32, pz - 4, pz + 4));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut best: Option<(i64, Point, ChannelSide)> = None;
+    let search_ranges = [
+        (tgt_x_lo, tgt_x_hi, board_min_z, board_max_z - dz + 1),
+        (
+            board_min_x + 18,
+            (board_max_x - dx + 1).max(board_min_x + 18),
+            board_min_z - dz - 8,
+            board_max_z + 8,
+        ),
+    ];
+
+    let west_stub_need = if in_local_zs.len() >= 3 {
+        36
+    } else if in_local_zs.len() == 2 {
+        22
+    } else {
+        (in_local_zs.len() as i32) * 3 + 6
+    };
+    let east_stub_need = if out_local_zs.len() >= 2 {
+        24
+    } else {
+        (out_local_zs.len() as i32) * 3 + 6
+    };
+
+    for (pass_idx, &(x_lo, x_hi, z_lo, z_hi)) in search_ranges.iter().enumerate() {
+        if pass_idx > 0 && best.is_some() {
+            break;
+        }
+        let step = 4;
+        let mut min_x = x_lo;
+        while min_x <= x_hi {
+            let max_x = min_x + dx - 1;
+            // Ensure neither the macro nor its West/East stub corridors overlap a reserved column spine.
+            let hits_spine = forbidden_x_bands.iter().any(|&(blo, bhi)| {
+                max_x + east_stub_need >= blo && min_x - west_stub_need <= bhi
+            });
+            if !hits_spine {
+                let mut min_z = z_lo;
+                while min_z <= z_hi {
+                    let max_z = min_z + dz - 1;
+                    let ox = min_x - m.local_min.0;
+                    let oz = min_z - m.local_min.2;
+
+                    // 1. Voxel-exact clearance check against all placed macros' inflated cells
+                    //    and East escape corridors of placed macros.
+                    let hits_east_corr = east_corridor_rects.iter().any(|&(x0, x1, z0, z1)| {
+                        max_x + east_stub_need >= x0
+                            && min_x - west_stub_need <= x1
+                            && max_z >= z0
+                            && min_z <= z1
+                    });
+                    let voxel_ok = !hits_east_corr
+                        && m_xz
+                            .iter()
+                            .all(|&(lx, lz)| !occ_xz.contains(&(ox + lx, oz + lz)));
+                    if voxel_ok {
+                        // 2. Check West/East channel pin escape corridors to the South or North edge
+                        //    against BOTH voxel occupancy AND placed macro AABBs (so stub X columns
+                        //    never detour across another macro's body or channel corridor!).
+                        let go_south = (min_z + max_z) / 2 >= (board_min_z + board_max_z) / 2;
+                        let z_ray_end = if go_south { board_max_z } else { board_min_z };
+                        let mut escape_ok = true;
+                        let ray_hits_placed_aabb = |sx_lo: i32, sx_hi: i32, r0: i32, r1: i32| -> bool {
+                            (0..prepared.len()).any(|k| {
+                                if !placed_mask[k] {
+                                    return false;
+                                }
+                                let (mn, mx) = aabbs[k];
+                                if mx.1 < m_y_lo - 2 || mn.1 > m_y_hi + 2 {
+                                    return false;
+                                }
+                                sx_hi >= mn.0 - 2
+                                    && sx_lo <= mx.0 + 2
+                                    && r1 >= mn.2 - 2
+                                    && r0 <= mx.2 + 2
+                            })
+                        };
+                        for &lz in &in_local_zs {
+                            let wz = oz + lz;
+                            let sx = min_x - 3;
+                            let (r0, r1) = (wz.min(z_ray_end), wz.max(z_ray_end));
+                            if ray_hits_placed_aabb(min_x - west_stub_need, sx, r0, r1) {
+                                escape_ok = false;
+                                break;
+                            }
+                            let mut rz = r0;
+                            while rz <= r1 {
+                                if occ_xz.contains(&(sx, rz)) {
+                                    escape_ok = false;
+                                    break;
+                                }
+                                rz += 2;
+                            }
+                            if !escape_ok {
+                                break;
+                            }
+                        }
+                        if escape_ok {
+                            for &lz in &out_local_zs {
+                                let wz = oz + lz;
+                                let sx = max_x + 3;
+                                let (r0, r1) = (wz.min(z_ray_end), wz.max(z_ray_end));
+                                if ray_hits_placed_aabb(sx, max_x + east_stub_need, r0, r1) {
+                                    escape_ok = false;
+                                    break;
+                                }
+                                let mut rz = r0;
+                                while rz <= r1 {
+                                    if occ_xz.contains(&(sx, rz)) {
+                                        escape_ok = false;
+                                        break;
+                                    }
+                                    rz += 2;
+                                }
+                                if !escape_ok {
+                                    break;
+                                }
+                            }
+                        }
+                        if escape_ok {
+                            // 3. Score candidate by bit-weighted HPWL + board expansion + mild AABB overlap tie-breaker.
+                            let mut hpwl = 0i64;
+                            for &(lx, lz, nx, nz, w) in &neighbor_anchors {
+                                let d = (ox + lx - nx).abs() + (oz + lz - nz).abs();
+                                hpwl += (d as i64) * (w as i64);
+                            }
+                            let x_exp = (board_min_x - min_x).max(0) + (max_x - board_max_x).max(0);
+                            let z_exp = (board_min_z - min_z).max(0) + (max_z - board_max_z).max(0);
+                            let cand_aabb = ((min_x, m_y_lo, min_z), (max_x, m_y_hi, max_z));
+                            let aabb_ov = (0..prepared.len())
+                                .filter(|&k| placed_mask[k])
+                                .any(|k| boxes_overlap_padded(cand_aabb, aabbs[k], 2));
+                            let cost = hpwl
+                                + (x_exp as i64) * 800
+                                + (z_exp as i64) * 400
+                                + if aabb_ov { 50_000 } else { 0 };
+                            let side = if go_south {
+                                ChannelSide::South
+                            } else {
+                                ChannelSide::North
+                            };
+                            if best.is_none_or(|(bc, _, _)| cost < bc) {
+                                best = Some((cost, (ox, oy, oz), side));
+                            }
+                        }
+                    }
+                    min_z += step;
+                }
+            }
+            min_x += step;
+        }
+    }
+
+    if let Some((_, orig, side)) = best {
+        (orig, side)
+    } else {
+        // Guaranteed fallback: place strictly South of board near `tgt_x_lo`.
+        let ox = tgt_x_lo - m.local_min.0;
+        let oz = board_max_z + 12 - m.local_min.2;
+        ((ox, oy, oz), ChannelSide::South)
+    }
+}
+
+/// General short-consumer slide-back & downstream column pull-West:
+/// For each column `c >= 1`, if a macro `m` receives all its multi-bit channel inputs from column
+/// `c - 1` and its widest producer `src` ends strictly West of `col_max_x[c - 1]`, slide `m` West
+/// into the open East pocket behind `src` whenever zero AABB/pin/collector conflicts arise.
+/// Whenever column `c`'s rightmost X shrinks (or tucks completely inside column `c - 1`), pull
+/// columns `c + 1..` West while preserving required inter-column corridor clearances.
+#[allow(clippy::too_many_arguments)]
+fn slide_back_short_consumers(
+    prepared: &[PreparedMacro],
+    buses: &[BusNetSpec],
+    name_map: &BTreeMap<&str, usize>,
+    columns: &[Vec<usize>],
+    directed: &DirectedNetAnalysis,
+    col_west_pads: &[i32],
+    col_east_pads: &[i32],
+    origins: &mut [Point],
+    aabbs: &mut [(Point, Point)],
+    cols: &[usize],
+) {
+    let n = prepared.len();
+    let mut fan_dst_macros: BTreeSet<usize> = BTreeSet::new();
+    for f in &directed.fanouts {
+        for &bi in &f.bus_idxs {
+            if let Some(&ti) = name_map.get(buses[bi].to_inst.as_str()) {
+                fan_dst_macros.insert(ti);
+            }
+        }
+    }
+    let local_dir_set: BTreeSet<usize> = directed.local_direct.iter().copied().collect();
+
+    for c_idx in 1..columns.len() {
+        let prev_col = c_idx - 1;
+        let prev_col_max_x = columns[prev_col]
+            .iter()
+            .map(|&k| aabbs[k].1 .0)
+            .max()
+            .unwrap_or(i32::MIN);
+        if prev_col_max_x == i32::MIN {
+            continue;
+        }
+        let old_col_max_x = columns[c_idx]
+            .iter()
+            .map(|&k| aabbs[k].1 .0)
+            .max()
+            .unwrap_or(i32::MIN);
+
+        // Precompute Z intervals of any East collectors on `prev_col`.
+        let mut prev_coll_z_spans: Vec<(i32, i32)> = Vec::new();
+        for coll in &directed.collectors {
+            if coll.c_src != prev_col {
+                continue;
+            }
+            let mut zlo = i32::MAX;
+            let mut zhi = i32::MIN;
+            for &bi in &coll.bus_idxs {
+                let fi = name_map[buses[bi].from_inst.as_str()];
+                let z = origins[fi].2 + prepared[fi].tile.outputs[&buses[bi].from_port][0].2;
+                zlo = zlo.min(z);
+                zhi = zhi.max(z);
+            }
+            if zlo <= zhi {
+                prev_coll_z_spans.push((zlo, zhi));
+            }
+        }
+
+        let mut any_slid = false;
+        let mut slid_has_local_east = false;
+
+        for &m in &columns[c_idx] {
+            if prepared[m].spec.fixed_origin.is_some() || fan_dst_macros.contains(&m) {
+                continue;
+            }
+            // Inspect all multi-bit channel inputs to `m`.
+            let mut best_src: Option<(usize, usize, usize)> = None; // (width, bus_idx, fi)
+            let mut all_from_prev = true;
+            for (bi, bus) in buses.iter().enumerate() {
+                if bus.mode == BusRouteMode::VerticalControl {
+                    continue;
+                }
+                if name_map.get(bus.to_inst.as_str()) != Some(&m) {
+                    continue;
+                }
+                let fi = name_map[bus.from_inst.as_str()];
+                if cols[fi] != prev_col {
+                    all_from_prev = false;
+                    break;
+                }
+                let spts = &prepared[fi].tile.outputs[&bus.from_port];
+                let dpts = &prepared[m].tile.inputs[&bus.to_port];
+                let w = bus
+                    .resolve_ranges(spts.len(), dpts.len())
+                    .map(|(sw, dw)| sw.max(dw))
+                    .unwrap_or(1);
+                if best_src.is_none_or(|(bw, _, _)| w > bw) {
+                    best_src = Some((w, bi, fi));
+                }
+            }
+            let Some((_, primary_bi, src)) = best_src else {
+                continue;
+            };
+            if !all_from_prev {
+                continue;
+            }
+            let src_max_x = aabbs[src].1 .0;
+            if src_max_x + 24 >= prev_col_max_x {
+                continue;
+            }
+            // Count West-facing `y >= 0` VerticalControl inputs on `m` to size clear X corridor.
+            let mut m_west_y0_vctl = 0i32;
+            for bus in buses {
+                if bus.mode != BusRouteMode::VerticalControl {
+                    continue;
+                }
+                if name_map.get(bus.to_inst.as_str()) == Some(&m) {
+                    if let Some(pts) = prepared[m].tile.inputs.get(&bus.to_port) {
+                        if !pts.is_empty()
+                            && pts[0].1 + prepared[m].spec.y_offset >= 0
+                            && infer_input_info(&prepared[m].tile, pts).entry_dir == Dir::East
+                        {
+                            m_west_y0_vctl += 1;
+                        }
+                    }
+                }
+            }
+            let pbus = &buses[primary_bi];
+            let src_z = origins[src].2 + prepared[src].tile.outputs[&pbus.from_port][0].2;
+            let dst_z = origins[m].2 + prepared[m].tile.inputs[&pbus.to_port][0].2;
+            let needed_gap = if src_z == dst_z {
+                (14 + 2 * m_west_y0_vctl).max(15)
+            } else {
+                (16 + 2 * m_west_y0_vctl).max(18)
+            };
+            let new_min_x = src_max_x + 1 + needed_gap;
+            if new_min_x + 8 >= aabbs[m].0 .0 {
+                continue;
+            }
+            let new_orig = (new_min_x - prepared[m].local_min.0, origins[m].1, origins[m].2);
+            let new_aabb = world_aabb(&prepared[m], new_orig);
+
+            // 1. Check padded AABB clearance against all other macros.
+            let hits_other = (0..n).any(|k| k != m && boxes_overlap_padded(new_aabb, aabbs[k], 4));
+            if hits_other {
+                continue;
+            }
+            // 2. Ensure `new_aabb` does not block any unrelated East output from `prev_col`.
+            let blocks_prev_east = buses.iter().any(|ob| {
+                if ob.mode == BusRouteMode::VerticalControl {
+                    return false;
+                }
+                let ofi = name_map[ob.from_inst.as_str()];
+                let oti = name_map[ob.to_inst.as_str()];
+                if cols[ofi] != prev_col || oti == m {
+                    return false;
+                }
+                let oz = origins[ofi].2 + prepared[ofi].tile.outputs[&ob.from_port][0].2;
+                oz >= new_aabb.0 .2 - 3 && oz <= new_aabb.1 .2 + 3
+            });
+            if blocks_prev_east {
+                continue;
+            }
+            // 3. Ensure `new_aabb` stays clear of `prev_col`'s East collector spine(s).
+            let hits_prev_coll = prev_coll_z_spans.iter().any(|&(cz0, cz1)| {
+                new_aabb.1 .0 >= prev_col_max_x - 3
+                    && new_aabb.1 .2 >= cz0 - 4
+                    && new_aabb.0 .2 <= cz1 + 4
+            });
+            if hits_prev_coll {
+                continue;
+            }
+            // 4. Ensure any `local_direct` East output from `m` isn't blocked by a wider `prev_col` macro.
+            let mut has_local_out = false;
+            let mut local_out_blocked = false;
+            for (bi, ob) in buses.iter().enumerate() {
+                if !local_dir_set.contains(&bi) || name_map[ob.from_inst.as_str()] != m {
+                    continue;
+                }
+                has_local_out = true;
+                let oz = new_orig.2 + prepared[m].tile.outputs[&ob.from_port][0].2;
+                if columns[prev_col].iter().any(|&k| {
+                    aabbs[k].1 .0 > new_aabb.1 .0 - 2
+                        && oz >= aabbs[k].0 .2 - 3
+                        && oz <= aabbs[k].1 .2 + 3
+                }) {
+                    local_out_blocked = true;
+                    break;
+                }
+            }
+            if local_out_blocked {
+                continue;
+            }
+
+            origins[m] = new_orig;
+            aabbs[m] = new_aabb;
+            any_slid = true;
+            slid_has_local_east |= has_local_out;
+        }
+
+        if !any_slid || c_idx + 1 >= columns.len() {
+            continue;
+        }
+
+        // Compute new rightmost X of column `c_idx` and pull columns `c_idx + 1..` West if clear!
+        let new_col_max_x = columns[c_idx]
+            .iter()
+            .map(|&k| aabbs[k].1 .0)
+            .max()
+            .unwrap_or(prev_col_max_x);
+        if new_col_max_x >= old_col_max_x {
+            continue;
+        }
+
+        let next_col = c_idx + 1;
+        let next_set: BTreeSet<usize> = columns[next_col].iter().copied().collect();
+        // Count distinct West-entering channel feeds on `next_col` (fanout trunks + non-fanout West buses)
+        // so we preserve enough X space for `even_odd_bus_cross` stepping if `next_col` has >= 2 feeds.
+        let mut next_west_feeds = 0i32;
+        let mut next_fan_buses: BTreeSet<usize> = BTreeSet::new();
+        for f in &directed.fanouts {
+            if f.c_dst == next_col {
+                next_west_feeds += 1;
+                next_fan_buses.extend(f.bus_idxs.iter().copied());
+            }
+        }
+        let mut next_west_ports: BTreeSet<(usize, String)> = BTreeSet::new();
+        for (bi, bus) in buses.iter().enumerate() {
+            if bus.mode == BusRouteMode::VerticalControl
+                || next_fan_buses.contains(&bi)
+                || local_dir_set.contains(&bi)
+            {
+                continue;
+            }
+            let ti = name_map[bus.to_inst.as_str()];
+            if next_set.contains(&ti) {
+                let pts = &prepared[ti].tile.inputs[&bus.to_port];
+                if infer_input_info(&prepared[ti].tile, pts).entry_dir == Dir::East {
+                    next_west_ports.insert((ti, bus.to_port.clone()));
+                }
+            }
+        }
+        next_west_feeds += next_west_ports.len() as i32;
+        let tall_crossing_pad = if next_west_feeds >= 3 {
+            48
+        } else if next_west_feeds == 2 {
+            20
+        } else {
+            0
+        };
+
+        let effective_right = new_col_max_x.max(prev_col_max_x);
+        let right_pad = if new_col_max_x <= prev_col_max_x {
+            col_east_pads[prev_col] + if slid_has_local_east { 4 } else { 0 }
+        } else {
+            col_east_pads[c_idx]
+        };
+        let target_next_min_x =
+            effective_right + right_pad + col_west_pads[next_col].max(tall_crossing_pad);
+        let cur_next_min_x = columns[next_col]
+            .iter()
+            .map(|&k| aabbs[k].0 .0)
+            .min()
+            .unwrap_or(target_next_min_x);
+        let shift = cur_next_min_x - target_next_min_x;
+        if shift <= 0 {
+            continue;
+        }
+        // Verify shifting columns `next_col..` West by `shift` has zero AABB overlap with earlier/fixed macros.
+        let downstream: Vec<usize> = columns[next_col..]
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|&k| prepared[k].spec.fixed_origin.is_none())
+            .collect();
+        let downstream_set: BTreeSet<usize> = downstream.iter().copied().collect();
+        let shift_ok = downstream.iter().all(|&k| {
+            let cand_orig = (origins[k].0 - shift, origins[k].1, origins[k].2);
+            let cand_aabb = world_aabb(&prepared[k], cand_orig);
+            (0..n)
+                .filter(|o| !downstream_set.contains(o))
+                .all(|o| !boxes_overlap_padded(cand_aabb, aabbs[o], 4))
+        });
+        if shift_ok {
+            for k in downstream {
+                origins[k].0 -= shift;
+                aabbs[k] = world_aabb(&prepared[k], origins[k]);
+            }
+        }
     }
 }
 
@@ -1780,6 +3022,165 @@ fn analyze_directed_networks(
     }
 
     out
+}
+
+fn directional_face_bound(
+    plan: &CandidatePlacement,
+    m_idx: usize,
+    x_pin: i32,
+    z_pin: i32,
+    dir_key: i32,
+    goes_south: bool,
+) -> i32 {
+    let mut bound = if dir_key > 0 {
+        plan.aabbs[m_idx].1 .0.max(x_pin)
+    } else {
+        plan.aabbs[m_idx].0 .0.min(x_pin)
+    };
+    let my_col = plan.cols[m_idx];
+    for _ in 0..plan.aabbs.len().max(1) {
+        let prev = bound;
+        for (k, &(mn, mx)) in plan.aabbs.iter().enumerate() {
+            if k == m_idx {
+                continue;
+            }
+            let z_hits = if goes_south {
+                mx.2 >= z_pin - 2
+            } else {
+                mn.2 <= z_pin + 2
+            };
+            if !z_hits {
+                continue;
+            }
+            let same_col = my_col != usize::MAX && plan.cols[k] == my_col;
+            if dir_key > 0 {
+                if same_col || (mn.0 <= bound + 3 && mx.0 >= x_pin - 2) {
+                    bound = bound.max(mx.0);
+                }
+            } else if same_col || (mx.0 >= bound - 3 && mn.0 <= x_pin + 2) {
+                bound = bound.min(mn.0);
+            }
+        }
+        if bound == prev {
+            break;
+        }
+    }
+    bound
+}
+
+/// Check that a vertical stub at `x_stub` heading South (`goes_south`) or North from `(x_pin, z_pin)`
+/// plus its horizontal lead outside macro `m_idx` clears all other macro AABBs and pre-routed cells.
+#[allow(clippy::too_many_arguments)]
+fn directional_stub_clear(
+    plan: &CandidatePlacement,
+    tile: &Tile,
+    m_idx: usize,
+    x_stub: i32,
+    x_pin: i32,
+    z_pin: i32,
+    y_lo: i32,
+    y_hi: i32,
+    goes_south: bool,
+    board_min_z: i32,
+    board_max_z: i32,
+) -> bool {
+    let (z_ray_lo, z_ray_hi) = if goes_south {
+        (z_pin, board_max_z.max(z_pin))
+    } else {
+        (board_min_z.min(z_pin), z_pin)
+    };
+    let my_aabb = plan.aabbs[m_idx];
+    // 1. Check against all other macro AABBs (with 2-block electrical halo).
+    let (hx_lo, hx_hi) = (x_pin.min(x_stub), x_pin.max(x_stub));
+    for (k, &(mn, mx)) in plan.aabbs.iter().enumerate() {
+        if k == m_idx {
+            continue;
+        }
+        if mx.1 < y_lo - 2 || mn.1 > y_hi + 2 {
+            continue;
+        }
+        // Vertical stub ray at `x_stub`:
+        if x_stub >= mn.0 - 2 && x_stub <= mx.0 + 2 && mx.2 >= z_ray_lo - 2 && mn.2 <= z_ray_hi + 2
+        {
+            return false;
+        }
+        // Horizontal lead outside `m_idx` at `z_pin`:
+        if z_pin >= mn.2 - 2 && z_pin <= mx.2 + 2 && hx_hi >= mn.0 - 1 && hx_lo <= mx.0 + 1 {
+            return false;
+        }
+    }
+    // 2. Check against already-placed cells in `tile.build.cells` along `x_stub ± 1`
+    //    (skipping cells belonging to `m_idx` near `z_pin`).
+    for (&(cx, cy, cz), _) in tile
+        .build
+        .cells
+        .range((x_stub - 1, i32::MIN, i32::MIN)..=(x_stub + 1, i32::MAX, i32::MAX))
+    {
+        if cy < y_lo - 1 || cy > y_hi + 1 {
+            continue;
+        }
+        if cz < z_ray_lo - 1 || cz > z_ray_hi + 1 {
+            continue;
+        }
+        let in_self = cx >= my_aabb.0 .0 - 1
+            && cx <= my_aabb.1 .0 + 1
+            && cz >= z_pin - 1
+            && cz <= z_pin + 1;
+        if !in_self {
+            return false;
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn alloc_x_directional(
+    base_x: i32,
+    dir_key: i32,
+    min_gap: i32,
+    plan: &CandidatePlacement,
+    tile: &Tile,
+    m_idx: usize,
+    x_pin: i32,
+    z_pin: i32,
+    y_lo: i32,
+    y_hi: i32,
+    goes_south: bool,
+    board_min_z: i32,
+    board_max_z: i32,
+    used: &mut Vec<i32>,
+) -> i32 {
+    let step = if dir_key < 0 { -1 } else { 1 };
+    let mut x = base_x;
+    for _ in 0..600 {
+        let gap_ok = used.iter().all(|&u| (u - x).abs() >= min_gap);
+        if gap_ok
+            && directional_stub_clear(
+                plan,
+                tile,
+                m_idx,
+                x,
+                x_pin,
+                z_pin,
+                y_lo,
+                y_hi,
+                goes_south,
+                board_min_z,
+                board_max_z,
+            )
+        {
+            used.push(x);
+            return x;
+        }
+        x += step;
+    }
+    // Fallback: gap-only allocation if 600-step scan saturated.
+    x = base_x;
+    while used.iter().any(|&u| (u - x).abs() < min_gap) {
+        x += step;
+    }
+    used.push(x);
+    x
 }
 
 fn world_aabb(m: &PreparedMacro, origin: Point) -> (Point, Point) {
@@ -2299,7 +3700,22 @@ fn synthesize_directed_networks(
             contribs.push((bi, fi, spts, bus.dst_offset, dw, zs));
         }
 
-        let col_src_max_x = plan.col_x_span[contribs[0].1].1;
+        let coll_z_min_pre = contribs.iter().map(|c| c.5).min().unwrap();
+        let coll_z_max_pre = contribs.iter().map(|c| c.5).max().unwrap();
+        let col_src_id = plan.cols[contribs[0].1];
+        let mut col_src_max_x = contribs
+            .iter()
+            .map(|c| plan.aabbs[c.1].1 .0)
+            .max()
+            .unwrap_or(plan.col_x_span[contribs[0].1].1);
+        for (k, aabb) in plan.aabbs.iter().enumerate() {
+            if plan.cols[k] == col_src_id
+                && aabb.1 .2 >= coll_z_min_pre - 2
+                && aabb.0 .2 <= coll_z_max_pre + 2
+            {
+                col_src_max_x = col_src_max_x.max(aabb.1 .0);
+            }
+        }
         let mut x_coll = col_src_max_x + 4;
         while used_stub_xs.iter().any(|&u| (u - x_coll).abs() < 3) {
             x_coll += 1;
@@ -2474,6 +3890,7 @@ fn synthesize_directed_networks(
         }
 
         if direct_ok {
+            local_west_wires.push((plan.col_x_span[coll.ti], z_exit));
             if debug {
                 eprintln!(
                     "  [directed] LOCAL collector #{ci} ({} buses -> {}.{}, x_coll={x_coll}, z={coll_z_min}..{coll_z_max}, delay={max_coll_gt} gt)",
@@ -3367,11 +4784,45 @@ fn synthesize_candidate(
         router.place(&m.spec.name, &m.tile, plan.origins[i])?;
         placements.insert(m.spec.name.clone(), plan.origins[i]);
     }
-    if !router.planner.overlaps().is_empty() {
+    if plan.kind != TopologyKind::Compact2DCavityGrid && !router.planner.overlaps().is_empty() {
         return Err(err(format!(
             "candidate {} had macro AABB overlaps",
             plan.kind.name()
         )));
+    }
+    if plan.kind == TopologyKind::Compact2DCavityGrid {
+        // For voxel-exact 3D cavity placements, allow coarse AABB overlap ONLY when actual cells
+        // of every pair of overlapping macros maintain >= 3-block XZ electrical clearance!
+        for i in 0..prepared.len() {
+            for j in (i + 1)..prepared.len() {
+                if !boxes_overlap_padded(plan.aabbs[i], plan.aabbs[j], 2) {
+                    continue;
+                }
+                let oi = plan.origins[i];
+                let oj = plan.origins[j];
+                let mut cells_j: HashSet<Point> = HashSet::new();
+                for &(lx, ly, lz) in prepared[j].tile.build.cells.keys() {
+                    cells_j.insert((lx + oj.0, ly + oj.1, lz + oj.2));
+                }
+                for &(lx, ly, lz) in prepared[i].tile.build.cells.keys() {
+                    let (wx, wy, wz) = (lx + oi.0, ly + oi.1, lz + oi.2);
+                    for ddx in -2..=2 {
+                        for ddy in -1..=1 {
+                            for ddz in -2..=2 {
+                                if cells_j.contains(&(wx + ddx, wy + ddy, wz + ddz)) {
+                                    return Err(err(format!(
+                                        "candidate {} had voxel clearance violation between {} and {} near ({wx},{wy},{wz})",
+                                        plan.kind.name(),
+                                        prepared[i].spec.name,
+                                        prepared[j].spec.name,
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     let macro_blocks = router.tile.build.cells.len();
 
@@ -3413,7 +4864,7 @@ fn synthesize_candidate(
     let mut local_west_wires: Vec<((i32, i32), i32)> = Vec::new();
     let mut local_east_wires: Vec<((i32, i32), i32)> = Vec::new();
 
-    let chan_indices: Vec<usize> = if plan.kind == TopologyKind::CompactMultiBankGrid
+    let chan_indices: Vec<usize> = if plan.kind.is_compact_grid()
         && (!plan.directed.collectors.is_empty()
             || !plan.directed.fanouts.is_empty()
             || !plan.directed.local_direct.is_empty())
@@ -3475,23 +4926,6 @@ fn synthesize_candidate(
         }
     }
 
-    let alloc_x_east = |base_x: i32, min_gap: i32, used: &mut Vec<i32>| -> i32 {
-        let mut x = base_x;
-        while used.iter().any(|&u| (u - x).abs() < min_gap) {
-            x += 1;
-        }
-        used.push(x);
-        x
-    };
-    let alloc_x_west = |base_x: i32, min_gap: i32, used: &mut Vec<i32>| -> i32 {
-        let mut x = base_x;
-        while used.iter().any(|&u| (u - x).abs() < min_gap) {
-            x -= 1;
-        }
-        used.push(x);
-        x
-    };
-
     // Map `bus_idx -> (tap_pts, fixed_x_out_opt, out_dir, from_fanout_trunk)`
     let mut src_taps: BTreeMap<usize, (Vec<Point>, Option<i32>, Dir, bool)> =
         pre_src_overrides.clone();
@@ -3515,8 +4949,54 @@ fn synthesize_candidate(
         let qport = format!("{}.{}", prepared[*fi].spec.name, port);
         let full_src_pts = router.tile.outputs[&qport].clone();
         let out_dir = infer_output_dir(&router.tile, &full_src_pts, plan.aabbs[*fi]);
-        let col_max_x = plan.col_x_span[*fi].1;
-        let col_min_x = plan.col_x_span[*fi].0;
+        let src_x0 = full_src_pts[0].0;
+        let src_z0 = full_src_pts[0].2;
+        // Directional clearance for fanout trunks: only clear same-column siblings whose Z
+        // interval actually lies in the channel direction(s) this fanout's consumers go!
+        // A consumer whose pin is within `[-16..]` of `src_z0` (not far North of this macro's
+        // North face) routes South by default unless forced North, so don't detour past a
+        // wide sibling sitting far North (e.g. a folded North memory bank).
+        let mut fan_goes_south = false;
+        let mut fan_goes_north = false;
+        let fi_z_min = plan.aabbs[*fi].0 .2;
+        let fi_z_max = plan.aabbs[*fi].1 .2;
+        for &bi in group_buses {
+            let ti = name_to_idx[&buses[bi].to_inst];
+            let dq = format!("{}.{}", prepared[ti].spec.name, buses[bi].to_port);
+            let dz = router.tile.inputs[&dq][buses[bi].dst_offset].2;
+            if dz >= fi_z_min - 8 {
+                fan_goes_south = true;
+            }
+            if dz < fi_z_min - 8 && dz < src_z0 - 16 {
+                fan_goes_north = true;
+            }
+            if dz > fi_z_max + 8 {
+                fan_goes_south = true;
+            }
+        }
+        if !fan_goes_south && !fan_goes_north {
+            fan_goes_south = true;
+        }
+        let col_max_x = {
+            let mut mx = plan.aabbs[*fi].1 .0.max(src_x0);
+            if fan_goes_south {
+                mx = mx.max(directional_face_bound(plan, *fi, src_x0, src_z0, 1, true));
+            }
+            if fan_goes_north {
+                mx = mx.max(directional_face_bound(plan, *fi, src_x0, src_z0, 1, false));
+            }
+            mx
+        };
+        let col_min_x = {
+            let mut mn = plan.aabbs[*fi].0 .0.min(src_x0);
+            if fan_goes_south {
+                mn = mn.min(directional_face_bound(plan, *fi, src_x0, src_z0, -1, true));
+            }
+            if fan_goes_north {
+                mn = mn.min(directional_face_bound(plan, *fi, src_x0, src_z0, -1, false));
+            }
+            mn
+        };
 
         let slice_src = |tile: &Tile, b_idx: usize, pts: &[Point]| -> Vec<Point> {
             let bus = &buses[b_idx];
@@ -3542,13 +5022,43 @@ fn synthesize_candidate(
                 .unwrap_or(0)
                 * 4;
             let mut tap_xs = Vec::with_capacity(group_buses.len());
-            let grid_aisle = if plan.kind == TopologyKind::CompactMultiBankGrid {
+            let grid_aisle = if plan.kind.is_compact_grid() {
                 2
             } else {
                 0
             };
+            // Reserve a clear East tower alley if macro `*fi` has `y >= 0` East-exiting
+            // VerticalControl outputs lying along this fanout's South/North stub ray!
+            let mut east_vctl_alley = 0i32;
+            if step_x > 0 {
+                let mut v_bits = 0i32;
+                for &vbi in &vctl_indices {
+                    let vb = &buses[vbi];
+                    if name_to_idx[&vb.from_inst] != *fi {
+                        continue;
+                    }
+                    let vq = format!("{}.{}", prepared[*fi].spec.name, vb.from_port);
+                    if let Some(vpts) = router.tile.outputs.get(&vq) {
+                        if !vpts.is_empty()
+                            && vpts[0].1 >= 0
+                            && infer_output_dir(&router.tile, vpts, plan.aabbs[*fi]) == Dir::East
+                        {
+                            let hits_ray = (fan_goes_south && vpts[0].2 >= src_z0 - 2)
+                                || (fan_goes_north && vpts[0].2 <= src_z0 + 2);
+                            if hits_ray {
+                                v_bits += vpts.len() as i32;
+                            }
+                        }
+                    }
+                }
+                if v_bits >= 4 {
+                    east_vctl_alley = 22;
+                } else if v_bits > 0 {
+                    east_vctl_alley = 10;
+                }
+            }
             let mut cur_x = if step_x > 0 {
-                col_max_x + 3 + grid_aisle + sibling_reserve
+                col_max_x + 3 + grid_aisle + sibling_reserve + east_vctl_alley
             } else {
                 col_min_x - 3 - grid_aisle - sibling_reserve
             };
@@ -4048,7 +5558,8 @@ fn synthesize_candidate(
             }
         }
 
-        // 1) Pin-ordered `x_out` allocation grouped by `(col_x_span, out_dir)`.
+        // 1) Pin-ordered `x_out` allocation grouped by `(col_x_span, out_dir)` using per-macro
+        //    directional obstacle clearance (never detouring past non-overlapping wide column siblings!).
         let mut out_corridors: BTreeMap<((i32, i32), i32), Vec<usize>> = BTreeMap::new();
         for (idx, bp) in bus_plans.iter().enumerate() {
             if fixed_out_xs[idx].is_some() {
@@ -4060,7 +5571,7 @@ fn synthesize_candidate(
                 .or_default()
                 .push(idx);
         }
-        for ((span, dir_key), mut idxs) in out_corridors {
+        for ((_span, dir_key), mut idxs) in out_corridors {
             let mut south_b: Vec<usize> = idxs
                 .iter()
                 .copied()
@@ -4078,11 +5589,36 @@ fn synthesize_candidate(
             idxs.extend(north_b);
             for i in idxs {
                 let sg = if bus_plans[i].metal_tier > 0 { 4 } else { 3 };
-                bus_plans[i].x_out = if dir_key < 0 {
-                    alloc_x_west(span.0 - 3, sg, &mut used_stub_xs)
-                } else {
-                    alloc_x_east(span.1 + 3, sg, &mut used_stub_xs)
-                };
+                let goes_south = stub_goes_south(bus_plans[i].channel, bus_plans[i].from_idx);
+                let x_pin = bus_plans[i].start_pts[0].0;
+                let z_pin = bus_plans[i].z_out;
+                let y_lo = bus_plans[i].start_pts[0].1;
+                let y_hi = y_lo + 2 * (bus_plans[i].width.saturating_sub(1) as i32);
+                let bound = directional_face_bound(
+                    plan,
+                    bus_plans[i].from_idx,
+                    x_pin,
+                    z_pin,
+                    dir_key,
+                    goes_south,
+                );
+                let base_x = if dir_key < 0 { bound - 3 } else { bound + 3 };
+                bus_plans[i].x_out = alloc_x_directional(
+                    base_x,
+                    dir_key,
+                    sg,
+                    plan,
+                    &router.tile,
+                    bus_plans[i].from_idx,
+                    x_pin,
+                    z_pin,
+                    y_lo,
+                    y_hi,
+                    goes_south,
+                    board_min_z,
+                    board_max_z,
+                    &mut used_stub_xs,
+                );
             }
         }
 
@@ -4144,7 +5680,7 @@ fn synthesize_candidate(
                 0
             };
             let mut col_has_tall_bus = false;
-            if plan.kind == TopologyKind::CompactMultiBankGrid && dir_key < 0 {
+            if plan.kind.is_compact_grid() && dir_key < 0 {
                 let my_z_max = plan.aabbs[bus_plans[idxs[0]].to_idx].1 .2;
                 let my_z_min = plan.aabbs[bus_plans[idxs[0]].to_idx].0 .2;
                 for &i in &idxs {
@@ -4173,8 +5709,9 @@ fn synthesize_candidate(
                     }
                 }
             }
-            // Seed `prev_in_x` from any pre-fixed West stub on the same column (e.g. a column fanout trunk).
-            let mut prev_in_x: Option<i32> = if dir_key < 0 {
+            // Seed `prev_in_x` separately for South vs North groups so a South stub never pushes
+            // an unrelated North stub far outward!
+            let init_prev_south: Option<i32> = if dir_key < 0 {
                 bus_plans
                     .iter()
                     .enumerate()
@@ -4182,33 +5719,85 @@ fn synthesize_candidate(
                         fixed_in_xs[j].is_some()
                             && plan.col_x_span[bp.to_idx] == span
                             && bp.dst_entry_dir != Dir::West
+                            && stub_goes_south(bp.channel, bp.to_idx)
                     })
                     .map(|(_, bp)| bp.x_in)
                     .min()
             } else {
                 None
             };
+            let init_prev_north: Option<i32> = if dir_key < 0 {
+                bus_plans
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, bp)| {
+                        fixed_in_xs[j].is_some()
+                            && plan.col_x_span[bp.to_idx] == span
+                            && bp.dst_entry_dir != Dir::West
+                            && !stub_goes_south(bp.channel, bp.to_idx)
+                    })
+                    .map(|(_, bp)| bp.x_in)
+                    .min()
+            } else {
+                None
+            };
+            let mut prev_in_x: Option<i32> = init_prev_south;
+            let mut prev_dir_south: Option<bool> = None;
             for i in idxs {
+                let goes_south = stub_goes_south(bus_plans[i].channel, bus_plans[i].to_idx);
+                if prev_dir_south != Some(goes_south) {
+                    prev_in_x = if goes_south {
+                        init_prev_south
+                    } else {
+                        init_prev_north
+                    };
+                    prev_dir_south = Some(goes_south);
+                }
+                let x_pin = if !bus_plans[i].hub_pts.is_empty() {
+                    bus_plans[i].hub_pts[0].0
+                } else {
+                    bus_plans[i].dst_pts[0].0
+                };
+                let z_pin = bus_plans[i].z_in;
+                let y_lo = bus_plans[i].dst_pts[0].1;
+                let y_hi = y_lo + 2 * (bus_plans[i].width.saturating_sub(1) as i32);
+                let bound = directional_face_bound(
+                    plan,
+                    bus_plans[i].to_idx,
+                    x_pin,
+                    z_pin,
+                    dir_key,
+                    goes_south,
+                );
                 let mut base = if dir_key > 0 {
                     if !bus_plans[i].hub_pts.is_empty() {
                         bus_plans[i].hub_pts[0].0 + 3
                     } else {
-                        span.1 + 3
+                        bound + 3
                     }
                 } else if !bus_plans[i].hub_pts.is_empty() {
                     bus_plans[i].hub_pts[0].0 - 3 - vctl_pad
                 } else {
-                    span.0 - 3 - vctl_pad
+                    bound - 3 - vctl_pad
                 };
                 // On `CompactMultiBankGrid`, if a West-entering bus spans a much taller upstream
                 // column (e.g., `pc_ctl` spanning tall ROMs into a shorter datapath column), leave
                 // exact `even_odd_bus_cross` clearance from sibling shorter-Z stubs on the same
                 // column face so shorter-Z tracks tuck strictly INSIDE the tall column's Z shadow!
                 let sg = if bus_plans[i].metal_tier > 0 { 4 } else { 3 };
+                // Enforce monotonic pin-ordered nesting: a later (more inner-Z) stub in the same
+                // directional group must never be placed inside an earlier stub's horizontal lead!
+                if dir_key < 0 {
+                    if let Some(px) = prev_in_x {
+                        base = base.min(px - sg);
+                    }
+                } else if let Some(px) = prev_in_x {
+                    base = base.max(px + sg);
+                }
                 if col_has_tall_bus && dir_key < 0 {
                     let lo = bus_plans[i].x_out.min(span.0) - 4;
                     let hi = bus_plans[i].x_out.max(span.0) + 4;
-                    let tall_z = if stub_goes_south(bus_plans[i].channel, bus_plans[i].to_idx) {
+                    let tall_z = if goes_south {
                         plan.aabbs
                             .iter()
                             .filter(|a| a.1 .0 >= lo && a.0 .0 <= hi)
@@ -4226,21 +5815,67 @@ fn synthesize_candidate(
                                 .min()
                                 .unwrap_or(0)
                     };
+                    let cand_ok = |cand: i32| -> bool {
+                        let crosses_base = base_used_stub_xs
+                            .iter()
+                            .any(|&u| u >= cand - 2 && u <= x_pin + 2);
+                        let crowds_out = bus_plans.iter().enumerate().any(|(j, obp)| {
+                            j != i
+                                && stub_goes_south(obp.channel, obp.from_idx) == goes_south
+                                && ((obp.x_out >= cand - 2 && obp.x_out <= x_pin + 2)
+                                    || (obp.x_out - cand).abs() < 15)
+                        });
+                        !crosses_base
+                            && !crowds_out
+                            && directional_stub_clear(
+                                plan,
+                                &router.tile,
+                                bus_plans[i].to_idx,
+                                cand,
+                                x_pin,
+                                z_pin,
+                                y_lo,
+                                y_hi,
+                                goes_south,
+                                board_min_z,
+                                board_max_z,
+                            )
+                    };
                     if tall_z > 100 {
                         if let Some(px) = prev_in_x {
-                            base = base.min(px - 27);
+                            let cand27 = base.min(px - 27);
+                            let cand15 = base.min(px - 15);
+                            if cand_ok(cand27) {
+                                base = cand27;
+                            } else if cand_ok(cand15) {
+                                base = cand15;
+                            }
                         }
                     } else if tall_z > 40 {
                         if let Some(px) = prev_in_x {
-                            base = base.min(px - 15);
+                            let cand15 = base.min(px - 15);
+                            if cand_ok(cand15) {
+                                base = cand15;
+                            }
                         }
                     }
                 }
-                bus_plans[i].x_in = if dir_key > 0 {
-                    alloc_x_east(base, sg, &mut used_stub_xs)
-                } else {
-                    alloc_x_west(base, sg, &mut used_stub_xs)
-                };
+                bus_plans[i].x_in = alloc_x_directional(
+                    base,
+                    dir_key,
+                    sg,
+                    plan,
+                    &router.tile,
+                    bus_plans[i].to_idx,
+                    x_pin,
+                    z_pin,
+                    y_lo,
+                    y_hi,
+                    goes_south,
+                    board_min_z,
+                    board_max_z,
+                    &mut used_stub_xs,
+                );
                 prev_in_x = Some(bus_plans[i].x_in);
             }
         }
@@ -4429,6 +6064,11 @@ fn synthesize_candidate(
 
         let can_flip = |i: usize| -> Option<ChannelSide> {
             let bp = &bus_plans[i];
+            if plan.cavity_forced_side.contains_key(&bp.from_idx)
+                || plan.cavity_forced_side.contains_key(&bp.to_idx)
+            {
+                return None;
+            }
             let has_mid = plan.mid_z_band.is_some();
             if has_mid {
                 let r_from = plan.rows[bp.from_idx];
@@ -4505,6 +6145,16 @@ fn synthesize_candidate(
     // -------------------------------------------------------------------------
     // Phase 4c: Physically instantiate all `even_odd_bus_cross` bridges!
     // -------------------------------------------------------------------------
+    if std::env::var_os("AUTOPLAN_DEBUG").is_some()
+        && plan.kind == TopologyKind::Compact2DCavityGrid
+    {
+        for (&m_idx, &cside) in &plan.cavity_forced_side {
+            eprintln!(
+                "  [cavity] {} origin={:?} aabb={:?} side={:?}",
+                prepared[m_idx].spec.name, plan.origins[m_idx], plan.aabbs[m_idx], cside
+            );
+        }
+    }
     // Maps crossing index -> `(cross_in, cross_out, ortho_in, ortho_out)` in world coordinates.
     let pre_crossing_blocks_chan = router.tile.build.cells.len();
     let mut cross_eps: Vec<(Vec<Point>, Vec<Point>, Vec<Point>, Vec<Point>)> =
@@ -4858,31 +6508,80 @@ fn synthesize_candidate(
                 }
             }
 
-            // Shallow FIRST-FIT crossing-graph coloring for non-vfan nets:
-            // On `CompactMultiBankGrid`, also include upper-basement planes `[-11, -14, -17, -20]`
-            // inside the tall ROMs' Y-envelope (`[-19..+64]`) for nets whose endpoints both lie
-            // `>= y_p + 3` — slashing total board Y height by ~12 blocks (~10% volume!) and
-            // shortening drop/rise towers by 12–20 blocks!
+            // Bounded VCTL basement plane search:
+            // Try `5` shallow planes first (eliminating 6-9 empty low-Y air layers = ~5M voxels!),
+            // falling back transactionally to `6` shallow, `6` below `-11`, then `8` only if needed!
             let top_full_y = (board_min_macro_y - 3).min(-23);
-            let plane_pool: Vec<i32> = if plan.kind == TopologyKind::CompactMultiBankGrid {
-                // Strict `ΔY = 3` separation between EVERY pair of planes (full 1-block air
-                // isolation between floor of upper plane and wire of lower plane!).
+            let plane_configs: Vec<Vec<i32>> = if plan.kind.is_compact_grid() {
                 vec![
-                    -11,
-                    -14,
-                    -17,
-                    -20,
-                    top_full_y,
-                    top_full_y - 3,
-                    top_full_y - 6,
-                    top_full_y - 9,
+                    vec![-11, -14, -17, -20, top_full_y],
+                    vec![-14, -17, -20, top_full_y, top_full_y - 3],
+                    vec![-11, -14, -17, -20, top_full_y, top_full_y - 3],
+                    vec![
+                        -14,
+                        -17,
+                        -20,
+                        top_full_y,
+                        top_full_y - 3,
+                        top_full_y - 6,
+                    ],
+                    vec![
+                        -11,
+                        -14,
+                        -17,
+                        -20,
+                        top_full_y,
+                        top_full_y - 3,
+                        top_full_y - 6,
+                    ],
+                    vec![
+                        -11,
+                        -14,
+                        -17,
+                        -20,
+                        top_full_y,
+                        top_full_y - 3,
+                        top_full_y - 6,
+                        top_full_y - 9,
+                    ],
                 ]
             } else {
-                (0..8)
+                let full: Vec<i32> = (0..8)
                     .map(|k| top_full_y - (k as i32) * 3)
                     .filter(|&y| y >= -50)
-                    .collect()
+                    .collect();
+                if full.len() > 5 {
+                    vec![
+                        full[..5].to_vec(),
+                        full[..6.min(full.len())].to_vec(),
+                        full,
+                    ]
+                } else {
+                    vec![full]
+                }
             };
+
+            let snap_tile = router.tile.clone();
+            let snap_timing = router.timing.clone();
+            let snap_planner = router.planner.clone();
+            let snap_src_override = job_src_override.clone();
+            let snap_active_rays = active_rays.clone();
+            let snap_vfan_feed_gt = vfan_feed_gt.clone();
+            let mut last_vctl_err: Option<HdlError> = None;
+
+            for (cap_idx, plane_pool_cfg) in plane_configs.iter().enumerate() {
+                if cap_idx > 0 {
+                    router.tile = snap_tile.clone();
+                    router.timing = snap_timing.clone();
+                    router.planner = snap_planner.clone();
+                    job_src_override = snap_src_override.clone();
+                    active_rays = snap_active_rays.clone();
+                    vfan_feed_gt = snap_vfan_feed_gt.clone();
+                    vfan_groups.clear();
+                }
+                let plane_pool: Vec<i32> = plane_pool_cfg.clone();
+                let plane_cap = plane_pool.len();
+                let attempt_res: Result<(), HdlError> = (|| {
             let seg_cross = |a0: (i64, i64), a1: (i64, i64), b0: (i64, i64), b1: (i64, i64)| -> bool {
                 let orient = |p: (i64, i64), q: (i64, i64), r: (i64, i64)| -> i128 {
                     ((q.0 - p.0) as i128) * ((r.1 - p.1) as i128)
@@ -4903,9 +6602,17 @@ fn synthesize_candidate(
                 let da = single_jobs[a].dst;
                 let sb = job_src_override[b].0;
                 let db = single_jobs[b].dst;
+                let ea = plane_pool
+                    .iter()
+                    .filter(|&&yp| yp <= sa.1.min(da.1) - 3)
+                    .count();
+                let eb = plane_pool
+                    .iter()
+                    .filter(|&&yp| yp <= sb.1.min(db.1) - 3)
+                    .count();
                 let la = (sa.0 - da.0).abs() + (sa.2 - da.2).abs();
                 let lb = (sb.0 - db.0).abs() + (sb.2 - db.2).abs();
-                lb.cmp(&la).then_with(|| a.cmp(&b))
+                ea.cmp(&eb).then_with(|| lb.cmp(&la)).then_with(|| a.cmp(&b))
             });
             for ji in color_order {
                 let s1 = (job_src_override[ji].0 .0 as i64, job_src_override[ji].0 .2 as i64);
@@ -5274,8 +6981,9 @@ fn synthesize_candidate(
                     .min()
                     .unwrap_or(0);
                 if min_dz >= 3 {
+                    let n_cols = if group.len() >= 10 { 3 } else { 3.min(group.len()) };
                     for (rank, &ji) in group.iter().enumerate() {
-                        dense_bank_col.insert(ji, rank % 5);
+                        dense_bank_col.insert(ji, rank % n_cols);
                     }
                 }
             }
@@ -5334,11 +7042,19 @@ fn synthesize_candidate(
                     .collect();
 
                 // Fast straight-East staggered tower placement for dense output banks!
+                // Try compact 6-block staggered pitch (`eff_src.0 + 5 + col_slot * 6`) first so
+                // `y >= 0` dense banks drop cleanly inside a compact 22-block East alley!
                 if let Some(&col_slot) = dense_bank_col.get(&ji) {
                     let tz = eff_src.2 - 1;
                     let mut chosen_tx = None;
+                    let mut cand_txs: Vec<i32> = Vec::with_capacity(12);
+                    for shift in 0..4 {
+                        cand_txs.push(eff_src.0 + 5 + (col_slot as i32) * 6 + shift * 20);
+                    }
                     for shift in 0..8 {
-                        let tx = eff_src.0 + 10 + (col_slot as i32) * 10 + shift * 50;
+                        cand_txs.push(eff_src.0 + 10 + (col_slot as i32) * 10 + shift * 50);
+                    }
+                    for tx in cand_txs {
                         let cells = &router.tile.build.cells;
                         // 1) Check 3x3 tower shaft + 1-block isolation `[tx-1..=tx+3] x [y_b-2..=eff_src.1+2] x [tz-1..=tz+3]`
                         //    Note `[tz-1..=tz+3] = [pin.2-2..=pin.2+2]`, strictly clear of adjacent `pin.2 ± 3` wires!
@@ -5919,10 +7635,12 @@ fn synthesize_candidate(
                 base_rays.retain(|&(owner, _)| owner != ji);
             }
 
-            // Equalize skew across multi-leaf `vfan` groups (e.g. clock/reset distribution trees!)
-            // by upgrading repeaters/straight basement dust on shorter leaves to match the slowest
-            // leaf's arrival time — ZERO extra blocks, tight `<= 4 gt` clock skew!
+            // Equalize skew ONLY on high-fanout synchronous distribution groups (`>= 3` leaves,
+            // e.g. clock/reset trees), skipping unnecessary equalization on 2-leaf status/control nets!
             for group in &vfan_groups {
+                if group.len() < 3 {
+                    continue;
+                }
                 let max_gt = group.iter().map(|&ji| job_total_gt[ji]).max().unwrap_or(0);
                 for &ji in group {
                     let mut need = max_gt.saturating_sub(job_total_gt[ji]);
@@ -5967,6 +7685,27 @@ fn synthesize_candidate(
                     }
                 }
             }
+            Ok(())
+                })();
+                match attempt_res {
+                    Ok(()) => {
+                        let is_last = cap_idx + 1 == plane_configs.len();
+                        if is_last || check_crosstalk(&router.tile).is_empty() {
+                            last_vctl_err = None;
+                            break;
+                        }
+                        last_vctl_err = Some(err(format!(
+                            "vctl plane_cap={plane_cap} produced DRC violations"
+                        )));
+                    }
+                    Err(e) => {
+                        last_vctl_err = Some(e);
+                    }
+                }
+            }
+            if let Some(e) = last_vctl_err {
+                return Err(e);
+            }
         }
     }
 
@@ -5987,19 +7726,33 @@ fn synthesize_candidate(
     } else {
         router.tile.build.bounds()
     };
-    if std::env::var_os("AUTOPLAN_DEBUG").is_some()
-        && plan.kind == TopologyKind::CompactMultiBankGrid
-    {
+    if std::env::var_os("AUTOPLAN_DEBUG").is_some() && plan.kind.is_compact_grid() {
         eprintln!(
-            "  [grid_debug] bounds=({}..={}, {}..={}, {}..={}) macro_z=({}..={})",
+            "  [grid_debug:{}] bounds=({}..={}, {}..={}, {}..={}) macro_z=({}..={})",
+            plan.kind.name(),
             b_lo.0, b_hi.0, b_lo.1, b_hi.1, b_lo.2, b_hi.2, board_min_z, board_max_z
         );
         for bp in &bus_plans {
             let b = &buses[bp.bus_idx];
-            let gt = router.timing.get(&b.name).map(|t| t.delay_gt).unwrap_or(0);
+            let gt = router
+                .timing
+                .get(&b.name)
+                .map(|t| t.delay_gt)
+                .or_else(|| {
+                    (0..bp.width)
+                        .filter_map(|bit| router.timing.get(&format!("{}_{bit}", b.name)))
+                        .map(|t| t.delay_gt)
+                        .max()
+                })
+                .unwrap_or(0);
+            let z_disp = if let Some(host_idx) = bp.or_trunk_tap {
+                bus_plans[host_idx].z_lane
+            } else {
+                bp.z_lane
+            };
             eprintln!(
                 "    chan {:20} w={:2} {:?} x=[{}..{}] z_lane={} z=[{}..{}] gt={}",
-                b.name, bp.width, bp.channel, bp.x_out, bp.x_in, bp.z_lane, bp.z_out, bp.z_in, gt
+                b.name, bp.width, bp.channel, bp.x_out, bp.x_in, z_disp, bp.z_out, bp.z_in, gt
             );
         }
         for name in ["clk_pc", "clk_done", "clk_rf", "clk_y", "rst_pc", "rst_done", "rst_dec", "rst_pc_ctrl"] {
@@ -6012,18 +7765,22 @@ fn synthesize_candidate(
     let fill_density_pct = router.planner.fill_density_pct(&router.tile);
     let max_bus_delay_gt = router.timing.max_delay_gt();
 
-    // Compute weighted HPWL across all declared buses (original netlist only).
+    // Compute bit-width-weighted HPWL across all declared buses using actual sliced bit-0 offsets.
     let mut weighted_hpwl = 0u64;
     for bus in &buses[..orig_bus_count] {
         let fi = name_to_idx[&bus.from_inst];
         let ti = name_to_idx[&bus.to_inst];
-        let src = router.tile.outputs[&format!("{}.{}", prepared[fi].spec.name, bus.from_port)][0];
-        let dst = router.tile.inputs[&format!("{}.{}", prepared[ti].spec.name, bus.to_port)][0];
+        let src_pts = &router.tile.outputs[&format!("{}.{}", prepared[fi].spec.name, bus.from_port)];
+        let dst_pts = &router.tile.inputs[&format!("{}.{}", prepared[ti].spec.name, bus.to_port)];
+        let (sw, dw) = bus.resolve_ranges(src_pts.len(), dst_pts.len())?;
+        let src = src_pts[bus.src_offset];
+        let dst = dst_pts[bus.dst_offset];
         let dist =
             (src.0 - dst.0).unsigned_abs() as u64
                 + (src.1 - dst.1).unsigned_abs() as u64
                 + (src.2 - dst.2).unsigned_abs() as u64;
-        weighted_hpwl += dist * u64::from(bus.weight.max(1));
+        let width = sw.max(dw).max(1) as u64;
+        weighted_hpwl += width * dist * u64::from(bus.weight.max(1));
     }
 
     let summary = CandidateSummary {
@@ -6106,7 +7863,16 @@ fn assign_channels(
                     bp.channel = ChannelSide::North;
                     forced[idx] = true;
                 }
-                _ => {}
+                _ => {
+                    if let Some(&cside) = plan
+                        .cavity_forced_side
+                        .get(&bp.to_idx)
+                        .or_else(|| plan.cavity_forced_side.get(&bp.from_idx))
+                    {
+                        bp.channel = cside;
+                        forced[idx] = true;
+                    }
+                }
             }
         }
     }
@@ -6354,7 +8120,7 @@ fn allocate_tracks_and_crossings(
         // `(to_inst, to_port, dst_offset)` and bus `b`'s `x_out` lies strictly inside host `a`'s
         // X-span (with no other bus spanning `b.x_out` on this side), merge `b` directly into `a`'s
         // horizontal trunk via `or_into` — eliminating an entire duplicate 32-bit trunk & crossing!
-        if plan.kind == TopologyKind::CompactMultiBankGrid && side != ChannelSide::Mid && members.len() >= 2 {
+        if plan.kind.is_compact_grid() && side != ChannelSide::Mid && members.len() >= 2 {
             let mut merged_b: BTreeSet<usize> = BTreeSet::new();
             let snap = members.clone();
             for &b in &snap {
@@ -6446,9 +8212,9 @@ fn allocate_tracks_and_crossings(
             let a_lz = local_z_bound(a);
             let b_lz = local_z_bound(b);
             let a_auto = buses[bus_plans[a].bus_idx].mode == BusRouteMode::AutoCross
-                && (plan.kind != TopologyKind::CompactMultiBankGrid || a_lz <= min_local_z + 32);
+                && (!plan.kind.is_compact_grid() || a_lz <= min_local_z + 32);
             let b_auto = buses[bus_plans[b].bus_idx].mode == BusRouteMode::AutoCross
-                && (plan.kind != TopologyKind::CompactMultiBankGrid || b_lz <= min_local_z + 32);
+                && (!plan.kind.is_compact_grid() || b_lz <= min_local_z + 32);
             let a_lo = bus_plans[a].x_out.min(bus_plans[a].x_in);
             let a_hi = bus_plans[a].x_out.max(bus_plans[a].x_in);
             let b_lo = bus_plans[b].x_out.min(bus_plans[b].x_in);
@@ -6456,7 +8222,7 @@ fn allocate_tracks_and_crossings(
             b_auto
                 .cmp(&a_auto)
                 .then_with(|| {
-                    if plan.kind == TopologyKind::CompactMultiBankGrid && side != ChannelSide::Mid {
+                    if plan.kind.is_compact_grid() && side != ChannelSide::Mid {
                         (a_lz / 32).cmp(&(b_lz / 32))
                     } else {
                         std::cmp::Ordering::Equal
@@ -6882,7 +8648,7 @@ fn allocate_tracks_and_crossings(
             };
             n_tracks
         ];
-        if plan.kind == TopologyKind::CompactMultiBankGrid && side != ChannelSide::Mid {
+        if plan.kind.is_compact_grid() && side != ChannelSide::Mid {
             for t in 0..n_tracks {
                 let mut bound = if side == ChannelSide::South {
                     i32::MIN
@@ -7683,7 +9449,18 @@ fn route_channel_bus(
                 (tap_x, y, z_target),
             )?;
         }
-        if let Some(nt) = router.timing.get(&format!("{}_0", bus.name)).cloned() {
+        let mut best_nt: Option<NetTiming> = None;
+        for bit in 0..bp.width {
+            if let Some(nt) = router.timing.get(&format!("{}_{bit}", bus.name)) {
+                if best_nt
+                    .as_ref()
+                    .is_none_or(|cur| nt.delay_gt > cur.delay_gt)
+                {
+                    best_nt = Some(nt.clone());
+                }
+            }
+        }
+        if let Some(nt) = best_nt {
             router.timing.record(NetTiming::new(
                 &bus.name,
                 nt.repeaters,
@@ -7776,6 +9553,34 @@ fn route_channel_bus(
         } else {
             router.route_bus(&format!("{}_l3", bus.name), &leg3_paths, true, true)?;
         }
+        // Record aggregate M2 bus timing under `bus.name` (max across bits of l1+l2+l3).
+        let mut max_rep = 0usize;
+        let mut max_len = 0usize;
+        let mut max_gt = 0u32;
+        for bit in 0..bp.width {
+            let mut rep = 0usize;
+            let mut len = 0usize;
+            let mut gt = 0u32;
+            for leg in ["l1", "l2", "l3"] {
+                if let Some(nt) = router.timing.get(&format!("{}_{leg}_{bit}", bus.name)) {
+                    rep += nt.repeaters;
+                    len += nt.length;
+                    gt += nt.delay_gt;
+                }
+            }
+            if gt >= max_gt {
+                max_gt = gt;
+                max_rep = rep;
+                max_len = len;
+            }
+        }
+        router.timing.record(NetTiming::new(
+            &bus.name,
+            max_rep,
+            0,
+            max_len,
+            max_gt,
+        ));
         return Ok(());
     }
 
@@ -7817,6 +9622,26 @@ fn route_channel_bus(
             }
         } else {
             router.route_bus(&bus.name, &bit_paths, true, true)?;
+        }
+        let mut best_nt: Option<NetTiming> = None;
+        for bit in 0..bp.width {
+            if let Some(nt) = router.timing.get(&format!("{}_{bit}", bus.name)) {
+                if best_nt
+                    .as_ref()
+                    .is_none_or(|cur| nt.delay_gt > cur.delay_gt)
+                {
+                    best_nt = Some(nt.clone());
+                }
+            }
+        }
+        if let Some(nt) = best_nt {
+            router.timing.record(NetTiming::new(
+                &bus.name,
+                nt.repeaters,
+                0,
+                nt.length,
+                nt.delay_gt,
+            ));
         }
         return Ok(());
     }
@@ -7900,6 +9725,26 @@ fn route_channel_bus(
             }
         } else {
             router.route_bus(&bus.name, &bit_paths, true, true)?;
+        }
+        let mut best_nt: Option<NetTiming> = None;
+        for bit in 0..bp.width {
+            if let Some(nt) = router.timing.get(&format!("{}_{bit}", bus.name)) {
+                if best_nt
+                    .as_ref()
+                    .is_none_or(|cur| nt.delay_gt > cur.delay_gt)
+                {
+                    best_nt = Some(nt.clone());
+                }
+            }
+        }
+        if let Some(nt) = best_nt {
+            router.timing.record(NetTiming::new(
+                &bus.name,
+                nt.repeaters,
+                0,
+                nt.length,
+                nt.delay_gt,
+            ));
         }
         return Ok(());
     }
@@ -7992,18 +9837,28 @@ fn route_channel_bus(
         )?;
     }
 
-    // Record aggregate bus timing under `bus.name` (sum across segments + 4 gt per crossing!).
+    // Record aggregate bus timing under `bus.name` (max across bits of segment sums + 4 gt per crossing!).
     let mut total_rep = 0usize;
     let mut total_len = 0usize;
     let mut total_gt = 0u32;
-    for s in 0..=seg_count {
-        if let Some(nt) = router.timing.get(&format!("{}_s{s}_0", bus.name)) {
-            total_rep += nt.repeaters;
-            total_len += nt.length;
-            total_gt += nt.delay_gt;
+    for bit in 0..bp.width {
+        let mut b_rep = 0usize;
+        let mut b_len = 0usize;
+        let mut b_gt = 0u32;
+        for s in 0..=seg_count {
+            if let Some(nt) = router.timing.get(&format!("{}_s{s}_{bit}", bus.name)) {
+                b_rep += nt.repeaters;
+                b_len += nt.length;
+                b_gt += nt.delay_gt;
+            }
+        }
+        b_gt += (total_crossings as u32) * 4;
+        if b_gt >= total_gt {
+            total_gt = b_gt;
+            total_rep = b_rep;
+            total_len = b_len;
         }
     }
-    total_gt += (total_crossings as u32) * 4;
     router.timing.record(NetTiming::new(
         &bus.name,
         total_rep,

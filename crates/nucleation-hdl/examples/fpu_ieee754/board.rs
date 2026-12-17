@@ -8,8 +8,8 @@
 
 use crate::{
     decode::{
-        build_cca_post32, build_clock_reset_hub, build_inp_mux32, build_micro_decoder,
-        build_pc_ctrl10, build_rom_bank32,
+        build_cca_post32, build_clock_reset_hub, build_inp_mux32, build_micro_decoder_width,
+        build_pc_ctrl10, build_rom_bank_compact,
     },
     microcode::{build_fpu_rom, FpuRom},
 };
@@ -23,12 +23,12 @@ use nucleation_hdl::{
 
 /// Default verified physical clock period in game ticks (1 redstone tick = 2 gt).
 ///
-/// Covers worst-case combinational path across the 1.06M-block `AutoBoardPlanner` v2 layout
-/// (physical failure boundary lies in `(750, 850] gt`, giving ~150-250 gt guard margin; all 36/36
-/// IEEE-754 vectors verified cycle-by-cycle at 0 ULP across 4,966 cycles):
+/// Covers worst-case combinational path across the 938k-block `AutoBoardPlanner` v3
+/// `Compact2DCavityGrid` layout (all 36/36 IEEE-754 vectors verified cycle-by-cycle at 0 ULP
+/// across 4,966 cycles, checking `pc`, `done`, `y`, and both RF read copies on every edge):
 /// `clk_pc -> pc_reg -> urom -> dec -> rf -> cca -> cca_post.br_taken -> pc_ctrl -> next_pc_fb -> pc_reg.d`
 /// and `pc_reg -> urom -> dec -> rf -> mul/shifter/crom -> Wire-OR -> rf.data`.
-pub const DEFAULT_PERIOD_GT: usize = 1000;
+pub const DEFAULT_PERIOD_GT: usize = 700;
 
 /// Build the complete physical IEEE-754 `binary32` FPU board through [`AutoBoardPlanner`].
 pub fn build_fpu_board(objective: PlanObjective) -> Result<(PlannedBoard, FpuRom), HdlError> {
@@ -42,7 +42,14 @@ pub fn build_fpu_board_with_rom(
     rom: &FpuRom,
     objective: PlanObjective,
 ) -> Result<PlannedBoard, HdlError> {
-    // Split the 634-word microcode ROM across three 2Y-pitched 256-word banks (`pc[9:8] == 0, 1, 2`).
+    // Live instruction bit-width: all 634 FPU microinstructions use bits 0..29 (bits 29..31 = 0).
+    let urom_bits = if rom.urom.iter().all(|&w| (w >> 29) == 0) {
+        29
+    } else {
+        32
+    };
+
+    // Split the 634-word microcode ROM across three compact center-fed 29-bit banks (`pc[9:8] == 0, 1, 2`).
     let u0_end = rom.urom.len().min(256);
     let u1_end = rom.urom.len().min(512);
     let urom0_words = &rom.urom[..u0_end];
@@ -61,11 +68,11 @@ pub fn build_fpu_board_with_rom(
     let pc_reg = PipelineReg::new(10).with_stall().with_flush().build()?.tile()?;
     let done_reg = PipelineReg::new(1).with_flush().build()?.tile()?;
 
-    let urom0 = build_rom_bank32(urom0_words, 10, Some(0), false)?;
-    let urom1 = build_rom_bank32(urom1_words, 10, Some(1), false)?;
-    let urom2 = build_rom_bank32(urom2_words, 10, Some(2), false)?;
+    let urom0 = build_rom_bank_compact(urom0_words, 10, urom_bits, Some(0), false)?;
+    let urom1 = build_rom_bank_compact(urom1_words, 10, urom_bits, Some(1), false)?;
+    let urom2 = build_rom_bank_compact(urom2_words, 10, urom_bits, Some(2), false)?;
 
-    let dec = build_micro_decoder()?;
+    let dec = build_micro_decoder_width(urom_bits)?;
 
     let rf = Memory::register_file()
         .word_width(32)
@@ -85,7 +92,7 @@ pub fn build_fpu_board_with_rom(
 
     let cca_post = build_cca_post32()?;
 
-    let crom = build_rom_bank32(&rom.crom, 8, None, true)?;
+    let crom = build_rom_bank_compact(&rom.crom, 8, 32, None, true)?;
     let pc_ctrl = build_pc_ctrl10()?;
     let y_reg = PipelineReg::new(32).with_stall().build()?.tile()?;
 
@@ -97,7 +104,7 @@ pub fn build_fpu_board_with_rom(
         .add_macro(MacroSpec::new("ctl_hub", ctl_hub).group(0))
         .add_macro(MacroSpec::new("pc_reg", pc_reg).group(0))
         .add_macro(MacroSpec::new("done_reg", done_reg).group(0))
-        // Stage 1: 3-bank 32-bit Microcode ROM (634 words)
+        // Stage 1: 3-bank compact center-fed 29-bit Microcode ROM (634 words)
         .add_macro(MacroSpec::new("urom0", urom0).group(1))
         .add_macro(MacroSpec::new("urom1", urom1).group(1))
         .add_macro(MacroSpec::new("urom2", urom2).group(1))
