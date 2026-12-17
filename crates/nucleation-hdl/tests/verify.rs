@@ -148,3 +148,187 @@ fn uart_tx_serializes_a_frame_bit_by_bit_in_sim() {
         report.steps, report.measured_setup_gt, report.measured_edge_gt
     );
 }
+
+#[test]
+fn compact_full_adder_settles_after_every_single_input_change() {
+    let text = ".model adder
+.inputs a b cin
+.outputs sum cout
+.names cin b a sum
+001 1
+010 1
+100 1
+111 1
+.names cin b a cout
+011 1
+101 1
+110 1
+111 1
+.end";
+    let c = compile_blif(text, "adder").unwrap();
+    // Parity fits in four columns and majority in three. Neither
+    // requires a splitting node, an input stage or an inter-stage wire.
+    assert_eq!((c.stats.levels, c.stats.prims), (1, 2));
+    assert!(c.stats.blocks <= 600, "{:?}", c.stats);
+    let mut sim = nucleation_hdl::verify::simulate(&c.build, 400).unwrap();
+    let mut current = 0u8;
+    let mut drive = |next: u8| {
+        let changed = current ^ next;
+        assert_eq!(changed.count_ones(), 1);
+        let (x, y, z) = c.levers[changed.trailing_zeros() as usize].1;
+        sim.use_block(x, y, z);
+        assert!(sim.settle(12), "transition {current} -> {next}");
+        for (i, output) in ["sum", "cout"].iter().enumerate() {
+            let (x, y, z) = c.probes[*output];
+            assert_eq!(
+                sim.on(x, y, z),
+                next.count_ones() & (1 << i) != 0,
+                "transition {current} -> {next}, {output}"
+            );
+        }
+        current = next;
+    };
+    // Walk the cube in Gray-code order. At each vertex exercise all
+    // outgoing edges and their inverses before advancing.
+    let mut previous = 0;
+    for bits in [0, 1, 3, 2, 6, 7, 5, 4] {
+        if bits != previous {
+            drive(bits);
+        }
+        for mask in [1, 2, 4] {
+            drive(bits ^ mask);
+            drive(bits);
+        }
+        previous = bits;
+    }
+}
+
+#[test]
+fn shortened_bank_rail_drives_both_latches_from_one_signal() {
+    let text = ".model shared
+.inputs a clk
+.outputs q r
+.latch a q re clk 0
+.latch a r re clk 1
+.end";
+    let c = compile_blif(text, "shared").unwrap();
+    let report = verify_clocked(&c, &[0, 1, 1, 0, 1, 0], 40, 800).unwrap();
+    assert!(report.pass(), "{report:?}");
+}
+
+#[test]
+fn late_inputs_keep_both_polarities_and_original_port_order() {
+    // The first named lever is used only in the second band. An unused
+    // input and a direct input-to-output alias must still be exposed.
+    let text = ".model late
+.inputs late a b spare
+.outputs y z direct
+.names a b t
+11 1
+.names t late y
+11 1
+.names t late z
+10 1
+.names late direct
+1 1
+.end";
+    let c = compile_blif(text, "late").unwrap();
+    assert_eq!(c.stats.prims, 3);
+    assert_eq!(c.comp.stages().len(), 2);
+    assert!(c.levers[0].1 .2 > c.levers[1].1 .2);
+    for (name, (signal, _)) in c.inputs.iter().zip(&c.levers) {
+        assert_eq!(signal, &c.comp.rail_of(name));
+        assert_eq!(c.probes[name], c.probes[signal]);
+        assert_eq!(
+            c.probes[&format!("{name}.n")],
+            c.probes[&format!("{signal}n")]
+        );
+    }
+    assert_eq!(c.levers.len(), 4);
+    let report = verify(&c, &(0..16).collect::<Vec<_>>(), 400).unwrap();
+    assert!(report.pass(), "{report:?}");
+}
+
+#[test]
+fn a_signal_used_in_multiple_bands_still_reaches_its_last_consumer() {
+    let text = ".model shared
+.inputs a b late
+.outputs y
+.names a b t
+11 1
+.names t late u
+01 1
+10 1
+.names u late y
+11 1
+.end";
+    let c = compile_blif(text, "shared").unwrap();
+    // Both polarities of t, u, y and exactly one buffer carrying
+    // late from the second band to the third.
+    assert_eq!(c.stats.prims, 5);
+    assert_eq!(c.comp.val_terms["late.b2"], [vec!["late"]]);
+    let report = verify(&c, &(0..8).collect::<Vec<_>>(), 400).unwrap();
+    assert!(report.pass(), "{report:?}");
+}
+
+#[test]
+fn ripple_carries_stay_together_as_the_chain_grows() {
+    use std::fmt::Write;
+    let mut inputs = String::from("cin");
+    let mut outputs = String::new();
+    let mut body = String::new();
+    let mut carry = String::from("cin");
+    for i in 0..8 {
+        write!(inputs, " a{i} b{i}").unwrap();
+        write!(outputs, " s{i}").unwrap();
+        writeln!(
+            body,
+            ".names a{i} b{i} {carry} s{i}\n001 1\n010 1\n100 1\n111 1"
+        )
+        .unwrap();
+        writeln!(
+            body,
+            ".names a{i} b{i} {carry} c{i}\n011 1\n101 1\n110 1\n111 1"
+        )
+        .unwrap();
+        carry = format!("c{i}");
+    }
+    let text = format!(".model ripple\n.inputs {inputs}\n.outputs{outputs} {carry}\n{body}.end");
+    let c = compile_blif(&text, "ripple").unwrap();
+    // A sum plus both carry polarities per bit, except the final carry.
+    // A well-packed chain keeps reusing the same three slices.
+    assert_eq!(c.stats.prims, 3 * 8 - 1);
+    assert!(
+        c.stats.bounds.1 .0 < 3 * nucleation_hdl::pla::SLICE_W,
+        "{:?}",
+        c.stats
+    );
+    assert!(c.stats.blocks <= 8400, "{:?}", c.stats);
+
+    let mut cases = Vec::new();
+    for (a, b, cin) in [
+        (0, 0, 0),
+        (255, 0, 0),
+        (255, 0, 1),
+        (255, 255, 1),
+        (85, 170, 0),
+        (3, 37, 1),
+    ] {
+        let mut code = cin;
+        for i in 0..8 {
+            code |= ((a >> i) & 1) << (2 * i + 1);
+            code |= ((b >> i) & 1) << (2 * i + 2);
+        }
+        let bits: Vec<_> = (0..17).map(|i| ((code >> i) & 1) as u8).collect();
+        let sum: u64 = c
+            .eval_outputs(&bits)
+            .iter()
+            .enumerate()
+            .map(|(i, (_, v))| u64::from(*v) << i)
+            .sum();
+        assert_eq!(sum, a + b + cin);
+        cases.push(code);
+    }
+    let report = verify(&c, &cases, 1000).unwrap();
+    assert!(report.pass(), "{report:?}");
+}

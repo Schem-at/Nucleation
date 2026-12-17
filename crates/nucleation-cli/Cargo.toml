@@ -1,6 +1,6 @@
 [package]
 name = "nucleation-cli"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2021"
 description = "The nucleation CLI: inspect, test, convert, render — with a TUI shell"
 license = "MIT"
@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 nucleation = { path = "../..", features = ["mc-tick"] }
 mc-test = { path = "../mc-test" }
+nucleation-mcp = { path = "../nucleation-mcp", default-features = false, features = ["code-js"], optional = true }
 serde_json = "1"
 ratatui = "0.29"
 ratatui-image = "8"
@@ -28,3 +29,7 @@ render = ["mesh", "nucleation/rendering"]
 # `any(mesh, render)`) uses `nucleation::tick_timeline`, so `render` must also
 # carry `mc-tick` the way `mesh` does, not just `nucleation/rendering`.
 mesh = ["nucleation/meshing", "nucleation/mc-tick"]
+# Opt-in interactive MCP server (`nucleation mcp`, stdio transport + JS Code Mode).
+mcp = ["dep:nucleation-mcp", "nucleation-mcp?/mesh", "nucleation-mcp?/render"]
+# Opt-in Streamable HTTP transport (`nucleation mcp --http 127.0.0.1:8787`).
+mcp-http = ["mcp", "nucleation-mcp?/http"]

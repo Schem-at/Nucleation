@@ -9,7 +9,7 @@
 
 use crate::blocks::{self, DUST, TORCH};
 use crate::budget::SignalBudget;
-use crate::fabric::{NetSpec, RMove, RedstoneFabric};
+use crate::fabric::{NetSpec, RMove, RedstoneFabric, H_MOVES};
 use crate::region::RoutingRegion;
 use crate::via::ViaRegistry;
 use crate::workspace::{Collision, Workspace};
@@ -17,7 +17,7 @@ use pnr_core::astar::{route as astar_route, PathStep, RouteRequest};
 use pnr_core::congestion::{self, CongestionOpts, NetReq};
 use pnr_core::fabric::RouteCtx;
 use pnr_core::{Aabb, Pos};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// A completed route.
 #[derive(Clone, Debug)]
@@ -301,23 +301,57 @@ impl RedstoneRouter {
 /// were emitted. Conservative: does not model lid cuts, because lids are
 /// not laid until emission.
 fn electrical_conflicts(footprints: &BTreeMap<usize, Vec<Pos>>) -> Vec<Pos> {
-    let nets: Vec<(&usize, &Vec<Pos>)> = footprints.iter().collect();
+    // Only query cells of earlier nets. Inserting one whole net at a
+    // time keeps even a path that doubles back from conflicting with itself.
+    // Negotiation collects the returned positions into a set, so we need
+    // only membership, regardless of how many earlier nets use a cell.
+    let mut previous = HashSet::new();
     let mut out = Vec::new();
-    for i in 0..nets.len() {
-        let a_set: BTreeSet<Pos> = nets[i].1.iter().copied().collect();
-        for j in i + 1..nets.len() {
-            for b in nets[j].1 {
-                for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-                    for dy in [-1i32, 0, 1] {
-                        let q = b.offset(dx, dy, dz);
-                        if a_set.contains(&q) {
-                            out.push(*b);
-                            out.push(q);
-                        }
+    for (earlier, cells) in footprints.values().zip(footprints.values().skip(1)) {
+        previous.extend(earlier.iter().copied());
+        for &p in cells {
+            for (dx, dz) in H_MOVES {
+                for dy in -1..=1 {
+                    let q = p.offset(dx, dy, dz);
+                    if previous.contains(&q) {
+                        out.extend([p, q]);
                     }
                 }
             }
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indexed_conflicts_match_pairwise_contacts() {
+        let p = Pos::new(0, 1, 0);
+        let mut nets = BTreeMap::from([(2, vec![p, p.offset(1, 0, 0), p])]);
+        assert!(electrical_conflicts(&nets).is_empty());
+        // Include shared positions, both stair directions, and near misses.
+        nets.insert(5, vec![p, p.offset(0, 1, -1), p.offset(0, -1, 1)]);
+        nets.insert(8, vec![p.offset(-1, 0, 0), p.offset(0, 0, 1)]);
+        nets.insert(9, vec![p.offset(-1, 2, 0), p.offset(1, 0, 2)]);
+        let mut expected = BTreeSet::new();
+        for (i, a) in &nets {
+            for (j, b) in &nets {
+                if i < j {
+                    for x in a {
+                        for y in b {
+                            if x.x.abs_diff(y.x) + x.z.abs_diff(y.z) == 1 && x.y.abs_diff(y.y) <= 1
+                            {
+                                expected.extend([*x, *y]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let actual: BTreeSet<_> = electrical_conflicts(&nets).into_iter().collect();
+        assert_eq!(actual, expected);
+    }
 }

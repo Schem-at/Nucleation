@@ -57,6 +57,9 @@ pub mod design_decay;
 pub mod design_io;
 #[cfg(feature = "routing")]
 pub mod design_promote;
+/// Compile BLIF or user-defined components and place their redstone in three dimensions.
+#[cfg(feature = "hdl")]
+pub use nucleation_hdl as hdl;
 #[cfg(feature = "meshing")]
 pub mod meshing;
 #[cfg(all(feature = "bridge", not(target_arch = "wasm32")))]

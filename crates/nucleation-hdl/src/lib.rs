@@ -1,17 +1,22 @@
-//! HDL -> redstone: compile a combinational BLIF into a sim-verified
-//! dual-rail PLA build.
+//! Compile BLIF into redstone. Use [`plan_blif`] for 3D placement and
+//! routing, or [`plan_lanes`] to align repeated logic with a pin column
+//! and route named buses between two regions. Both support rising-edge
+//! registers. The original combinational compiler emits a dual-rail PLA.
+//! For reusable modules with a procedural physical layout, see [`hardware`].
+//! The [`Hardware`] interface also exposes a structural [`components::Component`]
+//! for nesting and BLIF export.
 //!
 //! Rust port of `redstone-eda/hdl/hdl2redstone.py` + `redstone-eda/build_ppa.py`
 //! (the verified Python pipeline is the spec; its test vectors — seg7 16/16,
 //! cmp4 256/256, popcnt4 16/16 — are this crate's integration tests):
 //!
-//! - [`blif`]: BLIF subset parse (`.model`/`.inputs`/`.outputs`/`.names`;
-//!   `.latch`/`.subckt` rejected) + constant folding.
+//! - [`blif`]: parse models, ports, truth tables and rising-edge latches,
+//!   then fold constants.
 //! - [`logic`]: dual-rail values with Quine-McCluskey off-set covers,
 //!   peephole double-inversion collapse, levelization with buffer insertion,
 //!   2-per-slice stage packing.
 //! - [`pla`]: the PLA geometry compiler — rails with station-pitch
-//!   repeaters, input-stage inverter torches, AND columns, inter-stage
+//!   repeaters, input inverter torches, AND columns, inter-stage
 //!   corridors — emitting cells + probe/lever metadata.
 //! - [`contract`]: compile-time typed-cell derivation — vector ports grouped
 //!   into word buses, levers/probes mapped to named ports, emitted as a
@@ -26,22 +31,42 @@
 pub use blockpedia_core as blockpedia;
 
 pub mod blif;
+#[cfg(feature = "mc-tick")]
+pub mod characterize;
+pub mod components;
 pub mod contract;
+pub mod hardware;
+mod layout;
 pub mod logic;
 pub mod pla;
+pub mod routing;
 pub mod seq;
 #[cfg(feature = "mc-tick")]
 pub mod verify;
 
 use std::collections::HashMap;
 
+pub use hardware::{
+    Alu, Banked, BarrelDisplay, BarrelShifter, Bitwise, Cache, CachePhys, CarryCancelAdder, Clz32,
+    ControlRom, FwdMux, FwdMux32, Hardware, InlineImmGen32, Lookup, Memory, MmioBarrelDisplay64,
+    MmioDisplay64, Mul32, Multiplier, Oscillator, Parallel, PipelineReg, RegEq5, RegisterStrip,
+    ShiftDisplay, Tile, VerticalBus, WordMux,
+};
+pub use layout::{
+    compile_blif_with_layout, plan_blif, plan_lanes, plan_lanes_rear, BusRun, Candidate, CellSite,
+    LaneLayout, Objective, PlanOptions, PlanReport, PortLayout, TimingArc,
+};
 pub use logic::Value;
 pub use pla::Build;
+pub use routing::{
+    AutoBoardPlanner, AutoPlanReport, BusNetSpec, BusRouteMode, CandidateSummary, MacroSpec,
+    PlanObjective, PlannedBoard,
+};
 
 /// Everything that can go wrong between BLIF text and placed geometry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HdlError {
-    /// The BLIF uses a feature outside the supported combinational subset.
+    /// The BLIF uses a feature outside the supported subset.
     Unsupported(String),
     /// The BLIF text is malformed or inconsistent.
     Parse(String),
@@ -347,6 +372,10 @@ fn seq_checks(parsed: &blif::Blif) -> Result<Option<String>, HdlError> {
 /// off-set covers -> peephole -> levelise + buffers -> pack slices -> place
 /// rails/inverters/columns/routes/lids.
 ///
+/// Combinational inputs are placed at their first consumer, so lever
+/// coordinates can be distributed across the build. Use [`Compiled::levers`]
+/// for physical positions in the original BLIF input order.
+///
 /// Sequential designs (`.latch`, rising-edge, single clock) additionally get
 /// a DFF bank stage (the verified master-slave repeater-lock cell), a clock
 /// spine with its own lever, D routes raised to the top level, and Q wrap
@@ -444,6 +473,19 @@ pub fn compile_blif(text: &str, name: &str) -> Result<Compiled, HdlError> {
 
     let mut pla = pla::Pla::new(stages)?;
     pla.build()?;
+    if comp.has_local_inputs() {
+        // Inputs can appear in any band. Keep lever order and the original
+        // rail aliases stable for named ports, probes and simulation.
+        let positions: HashMap<_, _> = pla.levers.drain(..).collect();
+        for pi in &real_pis {
+            let p = comp.vid(pi, 1);
+            let rail = comp.rail_of(pi);
+            pla.probe.insert(rail.clone(), pla.probe[&p]);
+            pla.probe
+                .insert(format!("{rail}n"), pla.probe[&comp.vid(pi, 0)]);
+            pla.levers.push((rail, positions[&p]));
+        }
+    }
     let bounds = pla.b.bounds();
     let blocks = pla.b.cells.len();
     let latches: Vec<LatchSpec> = parsed

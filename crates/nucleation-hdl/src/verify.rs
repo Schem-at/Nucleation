@@ -163,6 +163,11 @@ pub fn simulate(build: &Build, settle_budget: u64) -> Result<Sim, String> {
         let (registry, world) = sim.registry_and_world_mut();
         structure.place(world, registry, Pos::new(0, 0, 0));
     }
+    for (&(x, y, z), &strength) in &build.comparator_outputs {
+        let pos = Pos::new(x - lo.0, y - lo.1, z - lo.2);
+        sim.set_comparator_output(pos, strength);
+        sim.mark_block_entity(pos);
+    }
     let mut wanted: Vec<String> = vec!["minecraft:redstone_block".to_string()];
     wanted.extend(extra_states());
     for descriptor in &wanted {
@@ -321,10 +326,10 @@ pub struct ClockedReport {
     /// The at-rest state matched the baked initial state.
     pub init_ok: bool,
     /// Max game ticks any step needed from the last input flip until every
-    /// D port matched the model — the measured input-to-edge margin.
+    /// D port matched the model with the network quiet.
     pub measured_setup_gt: u64,
     /// Max game ticks any step needed from the falling edge until every Q
-    /// rail and output matched — the measured state-propagation margin.
+    /// rail and output matched with the network quiet.
     pub measured_edge_gt: u64,
     /// The clock high phase used (covers min pulse + spine skew).
     pub high_gt: u64,
@@ -338,7 +343,7 @@ impl ClockedReport {
         self.init_ok && self.steps_ok == self.steps && self.mismatches.is_empty()
     }
 
-    /// The measured safe period: setup + high phase + post-edge margin.
+    /// Sum of measured phase durations, excluding lever flips and guard ticks.
     pub fn measured_min_period_gt(&self) -> u64 {
         self.measured_setup_gt + self.high_gt + self.measured_edge_gt
     }
@@ -347,7 +352,7 @@ impl ClockedReport {
 /// Drive a SEQUENTIAL design: reset-by-bake (the placement settle converges
 /// to the authored initial state — legal because a locked slave cuts every
 /// feedback loop at rest), then for each case fixed-tick stepping only:
-/// set the input levers, wait for the D ports to match the model (measuring
+/// set the input levers, wait for the D ports to settle and match (measuring
 /// the real input-to-edge margin instead of assuming one), pulse the clock
 /// lever high for `high_gt`, and after the falling edge wait for the Q rails
 /// and primary outputs to match the stepped model (measuring clk->Q through
@@ -363,6 +368,9 @@ pub fn verify_clocked(
         .clock
         .as_ref()
         .ok_or_else(|| "verify_clocked needs a sequential design".to_string())?;
+    if c.inputs.len() > u64::BITS as usize {
+        return Err("clocked input words support at most 64 data inputs".into());
+    }
     let mut sim = simulate(&c.build, 4000)?;
     let lever_names: Vec<String> = c.levers.iter().map(|(s, _)| s.clone()).collect();
     let mut lv = Levers::new(&sim, c.levers.iter().map(|(_, p)| *p).collect());
@@ -451,7 +459,10 @@ pub fn verify_clocked(
                 None => true,
                 Some(w) => u8::from(sim.on(l.d_port.0, l.d_port.1, l.d_port.2)) == *w,
             });
-            if ok {
+            // An unchanged logical result can match immediately even while a
+            // pulse is travelling through a reconvergent path. With the clock
+            // held low, all legal feedback is cut at the register boundary.
+            if ok && sim.sim.is_quiescent() {
                 break;
             }
             if t >= cap_gt {
@@ -493,6 +504,7 @@ pub fn verify_clocked(
                     _ => true,
                 }
             });
+            ok &= sim.sim.is_quiescent();
             if ok || t >= cap_gt {
                 break;
             }
@@ -522,7 +534,8 @@ pub fn verify_clocked(
 }
 
 /// Write every settled non-air state back into the build (the Python `bake`).
-/// Returns how many cells changed.
+/// Also retain analog comparator outputs for schematic round trips.
+/// Returns how many block state descriptors changed.
 pub fn bake(build: &mut Build, sim: &Sim) -> usize {
     let mut changed = 0;
     let cells: Vec<((i32, i32, i32), String)> =
@@ -534,6 +547,17 @@ pub fn bake(build: &mut Build, sim: &Sim) -> usize {
         {
             build.force(x, y, z, &state);
             changed += 1;
+        }
+    }
+    // OutputSignal is stored in a block entity, separately from powered.
+    // Rebuild the map on every bake so a falling output clears stale data.
+    build.comparator_outputs.clear();
+    let (dx, dy, dz) = sim.off;
+    for (pos, &value) in sim.sim.comparator_outputs() {
+        if value != 0 {
+            build
+                .comparator_outputs
+                .insert((pos.x + dx, pos.y + dy, pos.z + dz), value);
         }
     }
     changed

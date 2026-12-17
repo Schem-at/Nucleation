@@ -50,15 +50,64 @@ pub fn from_schematic(
     origin: Pos,
     extra_states: &[&str],
 ) -> Result<Simulation, LoadError> {
-    // Check the volume before allocating the intermediate structure text.
+    check_volume(dimensions(schematic)).map_err(LoadError::Volume)?;
+    load_checked(schematic, settle, origin, extra_states)
+}
+
+/// Load a generated circuit with an explicit native memory budget.
+///
+/// The limit counts cells in the bounding box, including air. The engine
+/// also needs a four-block margin on all sides. This entry point refuses
+/// padded worlds larger than the engine's default growth ceiling even
+/// when the caller supplies a larger budget. Size the budget for available
+/// memory, including the intermediate structure and simulation state.
+///
+/// All other semantics match [`from_schematic`]. The default loader and
+/// language bindings retain their existing limit.
+///
+/// # Errors
+///
+/// Returns [`LoadError::Volume`] before conversion if either limit is
+/// exceeded. Conversion and behavior errors match [`from_schematic`].
+#[cfg(not(target_arch = "wasm32"))]
+pub fn from_schematic_with_volume_limit(
+    schematic: &UniversalSchematic,
+    settle: TickSettleMode,
+    origin: Pos,
+    extra_states: &[&str],
+    max_cells: usize,
+) -> Result<Simulation, LoadError> {
+    let size = dimensions(schematic);
+    check_limit(size, max_cells).map_err(LoadError::Volume)?;
+    let padded = [size.0, size.1, size.2]
+        .map(|n| i128::from(n) + 2 * i128::from(MARGIN))
+        .into_iter()
+        .product::<i128>();
+    let ceiling = mc_tick::world::DEFAULT_GROWTH_LIMIT;
+    if padded > i128::from(ceiling) {
+        return Err(LoadError::Volume(format!(
+            "padded world requires {padded} cells, over the {ceiling}-cell native limit"
+        )));
+    }
+    load_checked(schematic, settle, origin, extra_states)
+}
+
+fn dimensions(schematic: &UniversalSchematic) -> (i32, i32, i32) {
     let bb = schematic.get_bounding_box();
     let span = |min: i32, max: i32| max.saturating_sub(min).saturating_add(1);
-    check_volume((
+    (
         span(bb.min.0, bb.max.0),
         span(bb.min.1, bb.max.1),
         span(bb.min.2, bb.max.2),
-    ))
-    .map_err(LoadError::Volume)?;
+    )
+}
+
+fn load_checked(
+    schematic: &UniversalSchematic,
+    settle: TickSettleMode,
+    origin: Pos,
+    extra_states: &[&str],
+) -> Result<Simulation, LoadError> {
     let structure = mc_tick::Structure::parse(&to_gametest_snbt(schematic))
         .map_err(|e| LoadError::Simulation(structure_parse_detail(&e, true)))?;
     wire_simulation(
@@ -71,7 +120,9 @@ pub fn from_schematic(
     .map_err(LoadError::Simulation)
 }
 
-/// Largest build the simulator will accept, in cells.
+const MARGIN: i32 = 4;
+
+/// Default limit on the number of cells in a build.
 ///
 /// `IRIS_B.schem` is 499x379x442 — 83.5 million cells, a saved world rather
 /// than a door. Loading one exhausts the wasm heap, and a Rust OOM in wasm is
@@ -83,10 +134,14 @@ pub(crate) const MAX_VOLUME: usize = 8_000_000;
 
 /// Refuse a build too large to load before allocating for it.
 pub(crate) fn check_volume(size: (i32, i32, i32)) -> Result<(), String> {
+    check_limit(size, MAX_VOLUME)
+}
+
+fn check_limit(size: (i32, i32, i32), limit: usize) -> Result<(), String> {
     let volume = (size.0 as i128) * (size.1 as i128) * (size.2 as i128);
-    if volume > MAX_VOLUME as i128 {
+    if volume > limit as i128 {
         return Err(format!(
-            "build is {} x {} x {} = {volume} cells, over the {MAX_VOLUME}-cell limit — \
+            "build is {} x {} x {} = {volume} cells, over the {limit}-cell limit — \
              this looks like a saved world rather than a contraption",
             size.0, size.1, size.2
         ));
@@ -138,8 +193,6 @@ pub(crate) fn wire_simulation(
     source_data_version: Option<i32>,
 ) -> Result<mc_tick::Simulation, String> {
     let settle = settle.into();
-    const MARGIN: i32 = 4;
-
     let mut sim = Simulation::new(structure.bounds(MARGIN));
     {
         let (registry, world) = sim.registry_and_world_mut();

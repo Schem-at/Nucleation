@@ -2139,6 +2139,7 @@ pub(super) fn collect_exposed_blocks_by_chunk(
     pack: &ResourcePack,
     chunks: &mut HashMap<(i32, i32, i32), HashMap<MesherBlockPosition, InputBlock>>,
     chunk_size: i32,
+    cull_occluded: bool,
 ) {
     if region.is_empty() && region.entities.is_empty() {
         return;
@@ -2244,7 +2245,7 @@ pub(super) fn collect_exposed_blocks_by_chunk(
                     // Only skip uniform opaque chunks deep inside solid opaque volumes;
                     // uniform transparent chunks may border exposed transparent blocks
                     // that need their neighbor present to cull inner faces.
-                    if mc == CULL_OPAQUE {
+                    if cull_occluded && mc == CULL_OPAQUE {
                         let (ix, iy, iz) = (cx as isize, cy as isize, cz as isize);
                         if chunk_cull(ix + 1, iy, iz) == Some(CULL_OPAQUE)
                             && chunk_cull(ix - 1, iy, iz) == Some(CULL_OPAQUE)
@@ -2274,7 +2275,7 @@ pub(super) fn collect_exposed_blocks_by_chunk(
                             let c = cull_table[id as usize];
                             // Only drop fully opaque interior blocks surrounded by 6 opaque
                             // blocks; keep transparent blocks so neighbors cull inner faces.
-                            if c == CULL_OPAQUE {
+                            if cull_occluded && c == CULL_OPAQUE {
                                 let nc = |v: u32| {
                                     if v == u32::MAX {
                                         CULL_EMPTY

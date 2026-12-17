@@ -1,3 +1,11 @@
+# Nucleation v0.18.0
+
+- **Studio and MCP.** Build in shared workspaces over stdio or HTTP. Atomic edits produce a single undo entry and a combined block delta. Studio loads section updates in camera order and supports live mc-tick inspection.
+- **Smooth voxel geometry.** Fit spheres, diagonals and splines to matching full blocks, slabs and stairs. Combine gradient or shaded brushes with terrain sampling, tunnel carving and stepped foundations. See the [Studio examples](crates/nucleation-mcp/README.md#smooth-building-tools).
+- **Static scenes.** Extract reusable objects, group them and set pivots. Export textured GLBs with independent geometry and static cameras, or split meshes by region or chunk.
+- **HDL and routing.** The board planner adds compact 3D placement, routed feedback and balanced clocks. The workspace includes new arithmetic designs and physical verification examples.
+- **Storage and packaging.** Chunk snapshots share payloads until edited. CLI v0.4.0 adds optional MCP features. Build the Studio server from the Git tag with `cargo build --release -p nucleation-mcp`. The crates.io package omits workspace-only simulation, HDL and routing engines.
+
 # Nucleation v0.17.0
 
 - **Block properties come from vanilla data.** Wire connections, conduction, support, gravity, piston behavior, air and palette families are read from block states measured in Java, replacing name-based guesses. The old wire blocker treated 416 default states as conductors that Java does not. The lookup matches Java on all 35,723 states, and `full_cube` and transparency now come from vanilla geometry, so pistons and sticky pistons report full opaque cubes. Stairs whose names contain `air` are no longer treated as air. See [the block database](docs/features/block-database.md#state-properties).

@@ -1,0 +1,623 @@
+//! `sim.*` domain — vanilla-accurate live headless `mc-tick` simulation, lever/bus driving,
+//! waveform recording, net tracing (`sim.trace_net`), and static `machine_graph` analysis.
+
+use std::sync::Arc;
+
+use serde_json::{json, Value};
+
+use crate::domains::{parse_p3, parse_p3_list};
+use crate::registry::{OpRegistry, OpSpec};
+use crate::session::{
+    compute_cell_delta, LiveSimState, SessionManager, WorkspaceEvent, INLINE_PATCH_LIMIT,
+};
+
+fn load_sim_into_workspace(
+    sessions: &SessionManager,
+    ws_id: &str,
+    settle_ticks: u64,
+) -> Result<Value, String> {
+    let build = sessions.with_ws(ws_id, |ws| Ok(ws.materialized_build()))?;
+    if build.cells.is_empty() {
+        return Err("cannot load simulation: workspace has 0 blocks".into());
+    }
+    let (lo, _) = build.bounds();
+    let wrapped = nucleation_hdl::verify::simulate(&build, settle_ticks)?;
+    let mut sim = wrapped.sim;
+    sim.discard_recording();
+    let quiescent = sim.is_quiescent();
+
+    sessions.with_ws_mut(ws_id, |ws| {
+        let prev_watches = ws
+            .sim
+            .as_ref()
+            .map(|s| s.watches.clone())
+            .unwrap_or_default();
+        let mut state = LiveSimState {
+            sim,
+            offset: lo,
+            tick: 0,
+            watches: prev_watches,
+            wave: Vec::new(),
+            last_cells: std::collections::BTreeMap::new(),
+        };
+        state.last_cells = state.snapshot_cells();
+        let watches = state.sample_watches();
+        ws.sim = Some(state);
+        ws.sim_dirty = false;
+        Ok(json!({
+            "loaded": true,
+            "blocks": build.cells.len(),
+            "offset": [lo.0, lo.1, lo.2],
+            "settle_ticks": settle_ticks,
+            "quiescent": quiescent,
+            "tick": 0,
+            "watches": watches
+        }))
+    })
+}
+
+pub fn register(reg: &mut OpRegistry) {
+    reg.register_domain(
+        "sim",
+        "Vanilla-accurate headless mc-tick simulation: load, step, poke levers/blocks, drive/read multi-bit buses, trace nets, record waveforms, and machine_graph analysis.",
+    );
+
+    reg.register(OpSpec {
+        name: "sim.load",
+        domain: "sim",
+        summary: "Load the workspace's current geometry into a live mc-tick simulation and run initial settling.",
+        tags: &["sim", "mc-tick", "load", "reset"],
+        mutates: false,
+        long_running: false,
+        args_schema: json!({
+            "type": "object",
+            "properties": {
+                "settle_ticks": { "type": "integer", "default": 200, "minimum": 0 }
+            }
+        }),
+        ts_sig: "(args?: { settle_ticks?: number }): { loaded: boolean; blocks: number; quiescent: boolean; tick: number }",
+        handler: Arc::new(|sessions, ws_id, args| {
+            let settle = args.get("settle_ticks").and_then(Value::as_u64).unwrap_or(200);
+            load_sim_into_workspace(sessions, ws_id, settle)
+        }),
+    });
+
+    reg.register(OpSpec {
+        name: "sim.step",
+        domain: "sim",
+        summary: "Advance the live mc-tick simulation by `ticks` game ticks and sample all watched buses.",
+        tags: &["sim", "step", "tick", "clock"],
+        mutates: false,
+        long_running: true,
+        args_schema: json!({
+            "type": "object",
+            "required": ["ticks"],
+            "properties": {
+                "ticks": { "type": "integer", "minimum": 1, "maximum": 1000000 }
+            }
+        }),
+        ts_sig: "(args: { ticks: number }): { tick: number; quiescent: boolean; watches: Record<string, any> }",
+        handler: Arc::new(|sessions, ws_id, args| {
+            let ticks = args
+                .get("ticks")
+                .and_then(Value::as_u64)
+                .ok_or("missing integer `ticks`")?;
+            let (rev, tick, quiescent, watches, delta, blocks) = sessions.with_ws_mut(ws_id, |ws| {
+                let rev = ws.revision;
+                let s = ws
+                    .sim
+                    .as_mut()
+                    .ok_or("simulation not loaded; call `sim.load` first")?;
+                s.sim.run(ticks);
+                s.tick += ticks;
+                let now_cells = s.snapshot_cells();
+                let delta = compute_cell_delta(&s.last_cells, &now_cells, INLINE_PATCH_LIMIT);
+                let blocks = now_cells.len();
+                s.last_cells = now_cells;
+                let w = s.sample_watches();
+                if !w.is_empty() {
+                    if s.wave.len() >= 1024 {
+                        s.wave.remove(0);
+                    }
+                    s.wave.push(json!({ "tick": s.tick, "watches": w }));
+                }
+                Ok((rev, s.tick, s.sim.is_quiescent(), w, delta, blocks))
+            })?;
+            sessions.emit(WorkspaceEvent::SimStepped {
+                id: ws_id.to_string(),
+                tick,
+                watches: watches.clone(),
+                changed_blocks: delta.changed_blocks,
+                dirty_chunks: delta.dirty_chunks.clone(),
+            });
+            if delta.changed_blocks > 0 {
+                sessions.emit(WorkspaceEvent::BlocksDelta {
+                    id: ws_id.to_string(),
+                    rev,
+                    op: "sim.step".to_string(),
+                    source: "sim".to_string(),
+                    blocks,
+                    changed_blocks: delta.changed_blocks,
+                    dirty_chunks: delta.dirty_chunks.clone(),
+                    truncated: delta.truncated,
+                    set_blocks: delta.set_blocks,
+                });
+            }
+            Ok(json!({
+                "tick": tick,
+                "advanced": ticks,
+                "quiescent": quiescent,
+                "changed_blocks": delta.changed_blocks,
+                "dirty_chunks": delta.dirty_chunks.len(),
+                "watches": watches
+            }))
+        }),
+    });
+
+    reg.register(OpSpec {
+        name: "sim.step_until",
+        domain: "sim",
+        summary: "Step until quiescent or until a watched bus equals a target value (up to `max_ticks`).",
+        tags: &["sim", "settle", "wait", "quiescent"],
+        mutates: false,
+        long_running: true,
+        args_schema: json!({
+            "type": "object",
+            "properties": {
+                "quiescent": { "type": "boolean", "default": true },
+                "watch": { "type": "string" },
+                "equals": { "type": "integer" },
+                "max_ticks": { "type": "integer", "default": 1000 }
+            }
+        }),
+        ts_sig: "(args?: { quiescent?: boolean; watch?: string; equals?: number; max_ticks?: number }): { met: boolean; ticks_run: number; tick: number; watches: Record<string, any> }",
+        handler: Arc::new(|sessions, ws_id, args| {
+            let max_ticks = args.get("max_ticks").and_then(Value::as_u64).unwrap_or(1000);
+            let watch_name = args.get("watch").and_then(Value::as_str);
+            let target_eq = args.get("equals").and_then(Value::as_u64);
+            sessions.with_ws_mut(ws_id, |ws| {
+                let s = ws
+                    .sim
+                    .as_mut()
+                    .ok_or("simulation not loaded; call `sim.load` first")?;
+                let start_tick = s.tick;
+                let mut met = false;
+                if let (Some(wname), Some(want)) = (watch_name, target_eq) {
+                    let pins = s
+                        .watches
+                        .get(wname)
+                        .cloned()
+                        .ok_or_else(|| format!("unknown watch {wname:?}"))?;
+                    for _ in 0..max_ticks {
+                        if s.read_bus(&pins).0 == want {
+                            met = true;
+                            break;
+                        }
+                        s.sim.run(1);
+                        s.tick += 1;
+                    }
+                    if !met && s.read_bus(&pins).0 == want {
+                        met = true;
+                    }
+                } else {
+                    for _ in 0..max_ticks {
+                        if s.sim.is_quiescent() {
+                            met = true;
+                            break;
+                        }
+                        s.sim.run(1);
+                        s.tick += 1;
+                    }
+                    if s.sim.is_quiescent() {
+                        met = true;
+                    }
+                }
+                let watches = s.sample_watches();
+                let now_cells = s.snapshot_cells();
+                let delta = compute_cell_delta(&s.last_cells, &now_cells, INLINE_PATCH_LIMIT);
+                let blocks = now_cells.len();
+                s.last_cells = now_cells;
+                let tick = s.tick;
+                let ticks_run = s.tick - start_tick;
+                let quiescent = s.sim.is_quiescent();
+                Ok((
+                    ws.revision,
+                    tick,
+                    ticks_run,
+                    met,
+                    quiescent,
+                    watches,
+                    delta,
+                    blocks,
+                ))
+            })
+            .map(|(rev, tick, ticks_run, met, quiescent, watches, delta, blocks)| {
+                if delta.changed_blocks > 0 {
+                    sessions.emit(WorkspaceEvent::BlocksDelta {
+                        id: ws_id.to_string(),
+                        rev,
+                        op: "sim.step_until".to_string(),
+                        source: "sim".to_string(),
+                        blocks,
+                        changed_blocks: delta.changed_blocks,
+                        dirty_chunks: delta.dirty_chunks.clone(),
+                        truncated: delta.truncated,
+                        set_blocks: delta.set_blocks,
+                    });
+                }
+                json!({
+                    "met": met,
+                    "ticks_run": ticks_run,
+                    "tick": tick,
+                    "quiescent": quiescent,
+                    "changed_blocks": delta.changed_blocks,
+                    "dirty_chunks": delta.dirty_chunks.len(),
+                    "watches": watches
+                })
+            })
+        }),
+    });
+
+    reg.register(OpSpec {
+        name: "sim.poke",
+        domain: "sim",
+        summary: "Interact with a block in the live simulation (`action='use'` right-clicks levers/buttons/note-blocks; `action='set_block'` sets a state).",
+        tags: &["sim", "poke", "lever", "use", "input"],
+        mutates: false,
+        long_running: false,
+        args_schema: json!({
+            "type": "object",
+            "required": ["pos"],
+            "properties": {
+                "pos": { "type": "array", "items": { "type": "integer" }, "minItems": 3, "maxItems": 3 },
+                "action": { "type": "string", "enum": ["use", "set_block"], "default": "use" },
+                "state": { "type": "string" }
+            }
+        }),
+        ts_sig: "(args: { pos: P3; action?: 'use'|'set_block'; state?: string }): { pos: P3; state: string }",
+        handler: Arc::new(|sessions, ws_id, args| {
+            let (x, y, z) = parse_p3(args.get("pos").ok_or("missing `pos`")?, "pos")?;
+            let action = args.get("action").and_then(Value::as_str).unwrap_or("use");
+            sessions.with_ws_mut(ws_id, |ws| {
+                let s = ws
+                    .sim
+                    .as_mut()
+                    .ok_or("simulation not loaded; call `sim.load` first")?;
+                let p = s.to_sim_pos(x, y, z);
+                match action {
+                    "use" => {
+                        s.sim.use_block(p);
+                    }
+                    "set_block" => {
+                        let st = args
+                            .get("state")
+                            .and_then(Value::as_str)
+                            .ok_or("action='set_block' requires `state`")?;
+                        let sid = s
+                            .sim
+                            .registry_mut()
+                            .intern(st)
+                            .map_err(|e| format!("invalid block state {st:?}: {e}"))?;
+                        s.sim.place_block(p, sid);
+                    }
+                    other => return Err(format!("unknown poke action {other:?}")),
+                }
+                let after = s.block(x, y, z).to_string();
+                let bit = s.read_bit(x, y, z);
+                let now_cells = s.snapshot_cells();
+                let delta = compute_cell_delta(&s.last_cells, &now_cells, INLINE_PATCH_LIMIT);
+                let blocks = now_cells.len();
+                s.last_cells = now_cells;
+                Ok((ws.revision, after, bit, delta, blocks))
+            })
+            .map(|(rev, after, bit, delta, blocks)| {
+                if delta.changed_blocks > 0 {
+                    sessions.emit(WorkspaceEvent::BlocksDelta {
+                        id: ws_id.to_string(),
+                        rev,
+                        op: "sim.poke".to_string(),
+                        source: "sim".to_string(),
+                        blocks,
+                        changed_blocks: delta.changed_blocks,
+                        dirty_chunks: delta.dirty_chunks,
+                        truncated: delta.truncated,
+                        set_blocks: delta.set_blocks,
+                    });
+                }
+                json!({ "pos": [x, y, z], "state": after, "bit": bit })
+            })
+        }),
+    });
+
+    reg.register(OpSpec {
+        name: "sim.set_bus",
+        domain: "sim",
+        summary: "Drive a multi-bit lever bus to `value` using proper lever-toggle (`use_block`) discipline and optional settle.",
+        tags: &["sim", "bus", "drive", "lever", "input"],
+        mutates: false,
+        long_running: false,
+        args_schema: json!({
+            "type": "object",
+            "required": ["pins", "value"],
+            "properties": {
+                "pins": { "type": "array", "items": { "type": "array", "items": { "type": "integer" }, "minItems": 3, "maxItems": 3 } },
+                "value": { "type": "integer", "minimum": 0 },
+                "settle_ticks": { "type": "integer", "default": 40 }
+            }
+        }),
+        ts_sig: "(args: { pins: P3[]; value: number; settle_ticks?: number }): { toggled: number; value: number; tick: number }",
+        handler: Arc::new(|sessions, ws_id, args| {
+            let pins = parse_p3_list(args.get("pins").ok_or("missing `pins`")?, "pins")?;
+            let value = args.get("value").and_then(Value::as_u64).ok_or("missing `value`")?;
+            let settle = args.get("settle_ticks").and_then(Value::as_u64).unwrap_or(40);
+            sessions.with_ws_mut(ws_id, |ws| {
+                let s = ws
+                    .sim
+                    .as_mut()
+                    .ok_or("simulation not loaded; call `sim.load` first")?;
+                let mut toggled = 0usize;
+                for (i, &(x, y, z)) in pins.iter().enumerate() {
+                    let want = i < 64 && ((value >> i) & 1) != 0;
+                    let cur = s.powered(x, y, z).unwrap_or_else(|| s.read_bit(x, y, z));
+                    if cur != want {
+                        let p = s.to_sim_pos(x, y, z);
+                        s.sim.use_block(p);
+                        toggled += 1;
+                    }
+                }
+                if settle > 0 {
+                    s.sim.run(settle);
+                    s.tick += settle;
+                }
+                let p_arr: Vec<[i32; 3]> = pins.iter().map(|&(x, y, z)| [x, y, z]).collect();
+                let (actual, _) = s.read_bus(&p_arr);
+                let now_cells = s.snapshot_cells();
+                let delta = compute_cell_delta(&s.last_cells, &now_cells, INLINE_PATCH_LIMIT);
+                let blocks = now_cells.len();
+                s.last_cells = now_cells;
+                let tick = s.tick;
+                Ok((ws.revision, toggled, actual, tick, delta, blocks))
+            })
+            .map(|(rev, toggled, actual, tick, delta, blocks)| {
+                if delta.changed_blocks > 0 {
+                    sessions.emit(WorkspaceEvent::BlocksDelta {
+                        id: ws_id.to_string(),
+                        rev,
+                        op: "sim.set_bus".to_string(),
+                        source: "sim".to_string(),
+                        blocks,
+                        changed_blocks: delta.changed_blocks,
+                        dirty_chunks: delta.dirty_chunks,
+                        truncated: delta.truncated,
+                        set_blocks: delta.set_blocks,
+                    });
+                }
+                json!({
+                    "toggled": toggled,
+                    "value": actual,
+                    "hex": format!("{actual:#x}"),
+                    "tick": tick
+                })
+            })
+        }),
+    });
+
+    reg.register(OpSpec {
+        name: "sim.read",
+        domain: "sim",
+        summary: "Read the live block state, redstone power level, and logical bit at a single coordinate.",
+        tags: &["sim", "read", "probe", "power"],
+        mutates: false,
+        long_running: false,
+        args_schema: json!({
+            "type": "object",
+            "required": ["pos"],
+            "properties": {
+                "pos": { "type": "array", "items": { "type": "integer" }, "minItems": 3, "maxItems": 3 }
+            }
+        }),
+        ts_sig: "(args: { pos: P3 }): { pos: P3; state: string; power: number; bit: boolean }",
+        handler: Arc::new(|sessions, ws_id, args| {
+            let (x, y, z) = parse_p3(args.get("pos").ok_or("missing `pos`")?, "pos")?;
+            sessions.with_ws(ws_id, |ws| {
+                let s = ws
+                    .sim
+                    .as_ref()
+                    .ok_or("simulation not loaded; call `sim.load` first")?;
+                Ok(json!({
+                    "pos": [x, y, z],
+                    "state": s.block(x, y, z),
+                    "power": s.power(x, y, z),
+                    "powered": s.powered(x, y, z),
+                    "lit": s.lit(x, y, z),
+                    "bit": s.read_bit(x, y, z)
+                }))
+            })
+        }),
+    });
+
+    reg.register(OpSpec {
+        name: "sim.read_bus",
+        domain: "sim",
+        summary: "Sample a multi-bit bus (LSB first) as an integer, hex string, and bit array.",
+        tags: &["sim", "read", "bus", "probe"],
+        mutates: false,
+        long_running: false,
+        args_schema: json!({
+            "type": "object",
+            "required": ["pins"],
+            "properties": {
+                "pins": { "type": "array", "items": { "type": "array", "items": { "type": "integer" }, "minItems": 3, "maxItems": 3 } }
+            }
+        }),
+        ts_sig: "(args: { pins: P3[] }): { value: number; hex: string; bits: boolean[]; width: number }",
+        handler: Arc::new(|sessions, ws_id, args| {
+            let pins = parse_p3_list(args.get("pins").ok_or("missing `pins`")?, "pins")?;
+            let p_arr: Vec<[i32; 3]> = pins.into_iter().map(|(x, y, z)| [x, y, z]).collect();
+            sessions.with_ws(ws_id, |ws| {
+                let s = ws
+                    .sim
+                    .as_ref()
+                    .ok_or("simulation not loaded; call `sim.load` first")?;
+                let (v, bits) = s.read_bus(&p_arr);
+                Ok(json!({
+                    "value": v,
+                    "hex": format!("{v:#x}"),
+                    "width": p_arr.len(),
+                    "bits": bits
+                }))
+            })
+        }),
+    });
+
+    reg.register(OpSpec {
+        name: "sim.watch",
+        domain: "sim",
+        summary: "Register a named multi-bit bus probe sampled automatically on every `sim.step`.",
+        tags: &["sim", "watch", "probe", "wave"],
+        mutates: false,
+        long_running: false,
+        args_schema: json!({
+            "type": "object",
+            "required": ["name", "pins"],
+            "properties": {
+                "name": { "type": "string" },
+                "pins": { "type": "array", "items": { "type": "array", "items": { "type": "integer" }, "minItems": 3, "maxItems": 3 } }
+            }
+        }),
+        ts_sig: "(args: { name: string; pins: P3[] }): { name: string; value: number; hex: string }",
+        handler: Arc::new(|sessions, ws_id, args| {
+            let name = args.get("name").and_then(Value::as_str).ok_or("missing `name`")?;
+            let pins: Vec<[i32; 3]> = parse_p3_list(args.get("pins").ok_or("missing `pins`")?, "pins")?
+                .into_iter()
+                .map(|(x, y, z)| [x, y, z])
+                .collect();
+            sessions.with_ws_mut(ws_id, |ws| {
+                let s = ws
+                    .sim
+                    .as_mut()
+                    .ok_or("simulation not loaded; call `sim.load` first")?;
+                let (v, _) = s.read_bus(&pins);
+                s.watches.insert(name.to_string(), pins);
+                Ok(json!({ "name": name, "value": v, "hex": format!("{v:#x}") }))
+            })
+        }),
+    });
+
+    reg.register(OpSpec {
+        name: "sim.wave",
+        domain: "sim",
+        summary: "Return recorded waveform samples for watched buses (optionally clearing the buffer).",
+        tags: &["sim", "wave", "trace", "history"],
+        mutates: false,
+        long_running: false,
+        args_schema: json!({
+            "type": "object",
+            "properties": {
+                "limit": { "type": "integer", "default": 64 },
+                "clear": { "type": "boolean", "default": false }
+            }
+        }),
+        ts_sig: "(args?: { limit?: number; clear?: boolean }): { samples: any[] }",
+        handler: Arc::new(|sessions, ws_id, args| {
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(64) as usize;
+            let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(false);
+            sessions.with_ws_mut(ws_id, |ws| {
+                let s = ws
+                    .sim
+                    .as_mut()
+                    .ok_or("simulation not loaded; call `sim.load` first")?;
+                let start = s.wave.len().saturating_sub(limit);
+                let out = s.wave[start..].to_vec();
+                if clear {
+                    s.wave.clear();
+                }
+                Ok(json!({ "count": out.len(), "samples": out }))
+            })
+        }),
+    });
+
+    reg.register(OpSpec {
+        name: "sim.trace_net",
+        domain: "sim",
+        summary: "Pinpoint signal dropouts along a labeled HDL net (reports on/off counts, first/last powered cells, and first unpowered cell).",
+        tags: &["sim", "debug", "trace", "net", "fault"],
+        mutates: false,
+        long_running: false,
+        args_schema: json!({
+            "type": "object",
+            "required": ["label"],
+            "properties": {
+                "label": { "type": "string" }
+            }
+        }),
+        ts_sig: "(args: { label: string }): { label: string; total: number; on: number; off: number; first_on: P3|null; last_on: P3|null; first_off: any }",
+        handler: Arc::new(|sessions, ws_id, args| {
+            let label = args.get("label").and_then(Value::as_str).ok_or("missing `label`")?;
+            sessions.with_ws(ws_id, |ws| {
+                let hdl = ws.hdl.as_ref().ok_or("trace_net requires an HDL workspace")?;
+                let s = ws
+                    .sim
+                    .as_ref()
+                    .ok_or("simulation not loaded; call `sim.load` first")?;
+                let mut pts: Vec<(i32, i32, i32)> = hdl
+                    .router
+                    .tile
+                    .build
+                    .labels
+                    .iter()
+                    .filter(|(_, l)| l.as_str() == label)
+                    .map(|(&p, _)| p)
+                    .collect();
+                pts.sort();
+                let mut on_pts = Vec::new();
+                let mut off_pts = Vec::new();
+                for p in &pts {
+                    if s.read_bit(p.0, p.1, p.2) {
+                        on_pts.push(*p);
+                    } else {
+                        off_pts.push(*p);
+                    }
+                }
+                let first_off = off_pts.first().map(|&(x, y, z)| {
+                    json!({ "pos": [x, y, z], "state": s.block(x, y, z) })
+                });
+                Ok(json!({
+                    "label": label,
+                    "total": pts.len(),
+                    "on": on_pts.len(),
+                    "off": off_pts.len(),
+                    "first_on": on_pts.first().map(|&(x, y, z)| [x, y, z]),
+                    "last_on": on_pts.last().map(|&(x, y, z)| [x, y, z]),
+                    "first_off": first_off
+                }))
+            })
+        }),
+    });
+
+    reg.register(OpSpec {
+        name: "sim.machine_graph",
+        domain: "sim",
+        summary: "Run static mc-tick MachineGraph analysis of pistons, observers, and power sources.",
+        tags: &["sim", "piston", "observer", "graph", "analysis"],
+        mutates: false,
+        long_running: false,
+        args_schema: json!({ "type": "object", "properties": {} }),
+        ts_sig: "(args?: {}): { devices: number; edges: number }",
+        handler: Arc::new(|sessions, ws_id, _args| {
+            sessions.with_ws(ws_id, |ws| {
+                let s = ws
+                    .sim
+                    .as_ref()
+                    .ok_or("simulation not loaded; call `sim.load` first")?;
+                let mut scratch = s.sim.registry().clone();
+                let mut table = mc_tick::BehaviourTable::default();
+                let rules = mc_tick::register_all_at(&mut scratch, &mut table, mc_tick::Pos::new(0, 0, 0));
+                let graph = mc_tick::machine_graph::analyse(s.sim.world(), s.sim.registry(), &rules);
+                let parsed: Value = serde_json::from_str(&graph.to_json())
+                    .unwrap_or_else(|_| json!({ "devices": graph.devices.len() }));
+                Ok(parsed)
+            })
+        }),
+    });
+}

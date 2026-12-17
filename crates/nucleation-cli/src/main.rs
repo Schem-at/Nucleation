@@ -49,6 +49,7 @@ pub(crate) fn usage_and_exit() -> ! {
          \x20 sdf      voxelize SDF formula or graph: `sdf --expr \"sphere(p, 8)\" -o out.schem`\n\
          \x20 worldgen stream infinite SDF world to Anvil: `worldgen --preset archipelago --chunks -1,-1,1,1 -o world/`\n\
          \x20 flow     run/inspect Flow graphs (.flow/.json): `flow tower.flow -i height=10 -o tower.schem`\n\
+         \x20 mcp      interactive MCP 2026 server: `mcp [--http 127.0.0.1:8787] [--exposure compact|flat]`\n\
          \x20 man      the manual (mdoc); `man --install` puts it on the man path\n\
          \n\
          `-` is stdin/stdout wherever a file is named, ffmpeg-style: payload\n\
@@ -139,6 +140,22 @@ fn main() {
         Some("query") => commands::query::query_main(args),
         Some("scene") => commands::scene::scene_main(args),
         Some("diff") => commands::diff::diff_main(args),
+        #[cfg(feature = "mcp")]
+        Some("mcp") => {
+            if let Err(e) = nucleation_mcp::cli_main(args) {
+                eprintln!("{e}");
+                std::process::exit(2);
+            }
+        }
+        #[cfg(not(feature = "mcp"))]
+        Some("mcp") => {
+            eprintln!(
+                "the mcp subcommand is opt-in and compiled out — rebuild with:\n\
+                 \x20 cargo build -p nucleation-cli --features mcp        # stdio + Code Mode\n\
+                 \x20 cargo build -p nucleation-cli --features mcp-http   # + Streamable HTTP"
+            );
+            std::process::exit(2);
+        }
         #[cfg(feature = "render")]
         Some("render") => commands::render::render_main(args),
         #[cfg(not(feature = "render"))]

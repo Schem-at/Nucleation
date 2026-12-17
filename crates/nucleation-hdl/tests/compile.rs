@@ -252,3 +252,47 @@ fn seq_geometry_has_a_clock_lever_dff_ports_and_q_rail_probes() {
         }
     }
 }
+
+#[test]
+fn pack_partners_in_order_without_reusing_or_reaching_past_a_slice() {
+    use nucleation_hdl::logic::Compiler;
+
+    let mut c = Compiler::new(
+        &["i".into(), "j".into(), "k".into()],
+        &[],
+        Vec::new(),
+        HashMap::new(),
+    );
+    for (name, input, width) in [
+        ("wide", "i", 3),
+        ("pair", "i", 2),
+        ("early", "i", 1),
+        ("left", "j", 1),
+        ("right", "j", 1),
+        ("late", "k", 1),
+    ] {
+        c.val_terms
+            .insert(name.into(), vec![vec![input.into()]; width]);
+        c.level.insert(name.into(), 1);
+    }
+    let stages = c.stages();
+    let nodes: Vec<_> = stages[1]
+        .nodes
+        .iter()
+        .map(|(sl, group)| {
+            (
+                *sl,
+                group.iter().map(|(v, _)| v.as_str()).collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        nodes,
+        [
+            (0, vec!["wide"]),
+            (1, vec!["pair", "right"]),
+            (2, vec!["early", "late"]),
+            (3, vec!["left"]),
+        ]
+    );
+}

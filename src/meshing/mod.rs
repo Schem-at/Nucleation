@@ -1280,6 +1280,7 @@ impl UniversalSchematic {
             &pack.pack,
             &mut chunks,
             chunk_size,
+            config.cull_occluded_blocks,
         );
 
         // Process other regions
@@ -1289,6 +1290,7 @@ impl UniversalSchematic {
                 &pack.pack,
                 &mut chunks,
                 chunk_size,
+                config.cull_occluded_blocks,
             );
         }
 
@@ -1496,6 +1498,7 @@ impl UniversalSchematic {
             &pack.pack,
             &mut chunks,
             chunk_size,
+            config.cull_occluded_blocks,
         );
         for region in self.other_regions.values() {
             surface_chunks::collect_exposed_blocks_by_chunk(
@@ -1503,6 +1506,7 @@ impl UniversalSchematic {
                 &pack.pack,
                 &mut chunks,
                 chunk_size,
+                config.cull_occluded_blocks,
             );
         }
 
@@ -1576,6 +1580,7 @@ impl UniversalSchematic {
             &pack.pack,
             &mut chunks,
             chunk_size,
+            config.cull_occluded_blocks,
         );
         for region in self.other_regions.values() {
             surface_chunks::collect_exposed_blocks_by_chunk(
@@ -1583,6 +1588,7 @@ impl UniversalSchematic {
                 &pack.pack,
                 &mut chunks,
                 chunk_size,
+                config.cull_occluded_blocks,
             );
         }
 
@@ -1620,6 +1626,7 @@ impl UniversalSchematic {
             &pack.pack,
             &mut chunks,
             chunk_size,
+            config.cull_occluded_blocks,
         );
         for region in self.other_regions.values() {
             surface_chunks::collect_exposed_blocks_by_chunk(
@@ -1627,6 +1634,7 @@ impl UniversalSchematic {
                 &pack.pack,
                 &mut chunks,
                 chunk_size,
+                config.cull_occluded_blocks,
             );
         }
 

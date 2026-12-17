@@ -3432,7 +3432,7 @@ dependencies = [
 
 [[package]]
 name = "nucleation"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "aws-sdk-s3",
@@ -3498,12 +3498,13 @@ dependencies = [
 
 [[package]]
 name = "nucleation-cli"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "font8x8",
  "image",
  "mc-test",
  "nucleation",
+ "nucleation-mcp",
  "ratatui",
  "ratatui-image",
  "serde_json",
@@ -3515,6 +3516,28 @@ version = "0.1.0"
 dependencies = [
  "blockpedia-core",
  "mc-tick",
+]
+
+[[package]]
+name = "nucleation-mcp"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "http 1.4.0",
+ "http-body-util",
+ "hyper 1.10.1",
+ "hyper-util",
+ "mc-tick",
+ "nucleation",
+ "nucleation-hdl",
+ "parking_lot",
+ "rquickjs",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -6308,6 +6331,7 @@ version = "1.23.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d258b83ceec21034727ecee8c382cfa6c3e133699b0742c64571814fb420c9f7"
 dependencies = [
+ "getrandom 0.4.2",
  "js-sys",
  "wasm-bindgen",
 ]

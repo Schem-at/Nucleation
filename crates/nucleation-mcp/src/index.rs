@@ -1,0 +1,293 @@
+//! An occupied-section index. Rows are bit sets, not copies of block strings.
+//! Hashes survive unrelated edits. Removing a boundary voxel costs at most a
+//! section scan, independent of world volume.
+use crate::session::{chunk_of, Workspace, WorkspaceKind};
+use nucleation_hdl::hardware::Point;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+#[derive(Default)]
+pub(crate) struct Index {
+    pub chunks: BTreeMap<[i32; 3], Section>,
+    pub count: usize,
+    extent: OnceLock<Option<([i32; 3], [i32; 3])>>,
+}
+pub(crate) struct Section {
+    rows: [u16; 256],
+    count: usize,
+    lo: [i32; 3],
+    hi: [i32; 3],
+    hash: OnceLock<String>,
+}
+impl Default for Section {
+    fn default() -> Self {
+        Self {
+            rows: [0; 256],
+            count: 0,
+            lo: [i32::MAX; 3],
+            hi: [i32::MIN; 3],
+            hash: OnceLock::new(),
+        }
+    }
+}
+impl Section {
+    fn extend(&mut self, p: [i32; 3]) {
+        for (i, n) in p.into_iter().enumerate() {
+            self.lo[i] = self.lo[i].min(n);
+            self.hi[i] = self.hi[i].max(n);
+        }
+    }
+    pub fn points(&self, c: [i32; 3]) -> impl Iterator<Item = Point> + '_ {
+        self.rows
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| **v != 0)
+            .flat_map(move |(i, &bits)| {
+                let mut bits = bits;
+                std::iter::from_fn(move || {
+                    if bits == 0 {
+                        return None;
+                    }
+                    let x = bits.trailing_zeros() as i32;
+                    bits &= bits - 1;
+                    Some((
+                        c[0] * 16 + x,
+                        c[1] * 16 + (i / 16) as i32,
+                        c[2] * 16 + (i % 16) as i32,
+                    ))
+                })
+            })
+    }
+    pub fn contains(&self, p: Point) -> bool {
+        self.rows[((p.1 & 15) * 16 + (p.2 & 15)) as usize] & (1 << (p.0 & 15)) != 0
+    }
+}
+impl Index {
+    fn build(w: &Workspace) -> Self {
+        let mut idx = Self::default();
+        if let Some(h) = w.hdl.as_ref().filter(|_| w.kind == WorkspaceKind::Hdl) {
+            for &p in h.router.tile.build.cells.keys() {
+                idx.update(p, true)
+            }
+        } else {
+            for (p, b) in w.schematic.iter_blocks() {
+                if b.name.as_str() != "minecraft:air" {
+                    idx.update((p.x, p.y, p.z), true)
+                }
+            }
+        }
+        idx
+    }
+    pub fn update(&mut self, p: Point, on: bool) {
+        let (x, y, z) = p;
+        let c = chunk_of(x, y, z);
+        if !on && !self.chunks.contains_key(&c) {
+            return;
+        }
+        let s = self.chunks.entry(c).or_default();
+        s.hash.take();
+        if s.contains(p) == on {
+            return;
+        }
+        self.extent.take();
+        s.rows[((y & 15) * 16 + (z & 15)) as usize] ^= 1 << (x & 15);
+        if on {
+            s.count += 1;
+            self.count += 1;
+            s.extend([x, y, z]);
+            return;
+        }
+        self.count -= 1;
+        s.count -= 1;
+        if s.count == 0 {
+            self.chunks.remove(&c);
+        } else if [x, y, z]
+            .iter()
+            .enumerate()
+            .any(|(i, &v)| s.lo[i] == v || s.hi[i] == v)
+        {
+            let mut ext = Section::default();
+            for (a, b, d) in s.points(c) {
+                ext.extend([a, b, d])
+            }
+            s.lo = ext.lo;
+            s.hi = ext.hi;
+        }
+    }
+    pub fn bounds(&self) -> Option<([i32; 3], [i32; 3])> {
+        *self.extent.get_or_init(|| {
+            let mut ext = Section::default();
+            for s in self.chunks.values() {
+                ext.extend(s.lo);
+                ext.extend(s.hi)
+            }
+            (self.count != 0).then_some((ext.lo, ext.hi))
+        })
+    }
+    pub fn json(&self, w: &Workspace) -> Value {
+        let chunks: Vec<_> = self
+            .chunks
+            .iter()
+            .map(|(&c, s)| {
+                let hash = s.hash.get_or_init(|| {
+                    let mut h = Sha256::new();
+                    let mut coords: Vec<_> = s.points(c).collect();
+                    coords.sort_unstable();
+                    for (x, y, z) in coords {
+                        if let Some(st) = w.cell_state(x, y, z, false) {
+                            for n in [x, y, z] {
+                                h.update(n.to_le_bytes())
+                            }
+                            h.update(st.as_bytes());
+                            h.update([0]);
+                        }
+                    }
+                    format!("{:x}", h.finalize())[..16].to_owned()
+                });
+                json!({"chunk":c,"hash":hash,"blocks":s.count})
+            })
+            .collect();
+        json!({"workspace":w.id,"revision":w.revision,"chunks":chunks,"chunkCount":chunks.len(),"totalBlocks":self.count,"liveSim":false})
+    }
+}
+impl Workspace {
+    // Standalone workspaces allow public, untracked schematic edits.
+    pub(crate) fn with_index<R>(&self, f: impl FnOnce(&Index) -> R) -> R {
+        if self.managed {
+            f(self.index.get_or_init(|| Index::build(self)))
+        } else {
+            f(&Index::build(self))
+        }
+    }
+    pub(crate) fn put(&mut self, p: Point, state: &str) -> Result<(), String> {
+        let (x, y, z) = p;
+        if self.kind == WorkspaceKind::Hdl {
+            let cells = &mut self
+                .hdl
+                .as_mut()
+                .ok_or("missing HDL state")?
+                .router
+                .tile
+                .build
+                .cells;
+            if state == "air" || state == "minecraft:air" {
+                cells.remove(&p);
+            } else {
+                cells.insert(p, state.into());
+            }
+        } else {
+            let qualified;
+            let state = if state
+                .split(['[', '{'])
+                .next()
+                .unwrap_or_default()
+                .contains(':')
+                || state.is_empty()
+            {
+                state
+            } else {
+                qualified = format!("minecraft:{state}");
+                &qualified
+            };
+            self.schematic
+                .set_block_from_string(x, y, z, state)
+                .map_err(|e| format!("set {p:?}: {e}"))?;
+        }
+        if self.index.get().is_some() {
+            let on = self.cell_state(x, y, z, false).is_some();
+            self.index.get_mut().unwrap().update(p, on);
+        }
+        self.writes.insert(p);
+        Ok(())
+    }
+    pub(crate) fn visit_box(&self, a: Point, b: Point, mut f: impl FnMut(Point, String)) {
+        let lo = chunk_of(a.0, a.1, a.2);
+        let hi = chunk_of(b.0, b.1, b.2);
+        let mut visit = |p: Point| {
+            if let Some(state) = self.cell_state(p.0, p.1, p.2, false) {
+                f(p, state)
+            }
+        };
+        if lo == hi {
+            for x in a.0..=b.0 {
+                for y in a.1..=b.1 {
+                    for z in a.2..=b.2 {
+                        visit((x, y, z))
+                    }
+                }
+            }
+            return;
+        }
+        self.with_index(|index| {
+            for (&c, s) in index.chunks.range(lo..=hi) {
+                if c[1] < lo[1] || c[1] > hi[1] || c[2] < lo[2] || c[2] > hi[2] {
+                    continue;
+                }
+                for p in s.points(c) {
+                    if p.0 >= a.0
+                        && p.1 >= a.1
+                        && p.2 >= a.2
+                        && p.0 <= b.0
+                        && p.1 <= b.1
+                        && p.2 <= b.2
+                    {
+                        visit(p)
+                    }
+                }
+            }
+        });
+    }
+}
+
+impl Workspace {
+    /// NCS1, LE u64 revision, u32 palette byte length, JSON palette of
+    /// (name,properties) pairs, then LE u16 (start,run length,palette index).
+    /// Empty spans are implicit air. Rows run X fastest, then Z, then Y.
+    pub fn chunk_binary(&self, c: [i32; 3], live: bool) -> Vec<u8> {
+        let mut ids = BTreeMap::new();
+        let mut palette = Vec::new();
+        let mut cells = [0u16; 4096];
+        let mut put = |(x, y, z): Point, state: String| {
+            let i = ((y & 15) * 256 + (z & 15) * 16 + (x & 15)) as usize;
+            cells[i] = *ids.entry(state.clone()).or_insert_with(|| {
+                palette.push(crate::session::parse_block_state_parts(&state));
+                palette.len() as u16
+            });
+        };
+        if live {
+            for (p, b) in self.chunk_cells(c[0], c[1], c[2], true) {
+                put(p, b)
+            }
+        } else {
+            self.with_index(|i| {
+                if let Some(section) = i.chunks.get(&c) {
+                    for p in section.points(c) {
+                        if let Some(b) = self.cell_state(p.0, p.1, p.2, false) {
+                            put(p, b)
+                        }
+                    }
+                }
+            })
+        }
+        let mut out = b"NCS1".to_vec();
+        out.extend(self.revision.to_le_bytes());
+        let bytes = serde_json::to_vec(&palette).unwrap();
+        out.extend((bytes.len() as u32).to_le_bytes());
+        out.extend(bytes);
+        let mut i = 0;
+        while i < 4096 {
+            let start = i;
+            let v = cells[i];
+            while i < 4096 && cells[i] == v {
+                i += 1
+            }
+            if v > 0 {
+                for n in [start as u16, (i - start) as u16, v - 1] {
+                    out.extend(n.to_le_bytes());
+                }
+            }
+        }
+        out
+    }
+}

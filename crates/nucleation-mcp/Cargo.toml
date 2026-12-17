@@ -1,0 +1,43 @@
+[package]
+name = "nucleation-mcp"
+version = "0.1.0"
+edition = "2021"
+description = "Interactive MCP 2026 server for Nucleation (Code Mode, Skills over MCP, Tasks, stdio + Streamable HTTP)"
+license = "MIT"
+
+[lib]
+name = "nucleation_mcp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nucleation-mcp"
+path = "src/main.rs"
+
+[dependencies]
+nucleation = { path = "../..", features = ["mc-tick", "routing", "hdl", "voxelize"] }
+nucleation-hdl = { path = "../nucleation-hdl", features = ["mc-tick"] }
+mc-tick = { path = "../mc-tick" }
+serde = { version = "1", features = ["derive","rc"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "io-std", "net"] }
+base64 = "0.22"
+sha2 = "0.10"
+parking_lot = "0.12"
+uuid = { version = "1", features = ["v4"] }
+
+# Sandboxed Code Execution with MCP (QuickJS, already locked in workspace)
+rquickjs = { version = "0.9", optional = true }
+
+# Streamable HTTP transport (`nucleation mcp --http`)
+hyper = { version = "1", features = ["server", "http1"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio"], optional = true }
+http-body-util = { version = "0.1", optional = true }
+http = { version = "1", optional = true }
+bytes = { version = "1", optional = true }
+
+[features]
+default = ["code-js", "http", "render", "mesh"]
+code-js = ["dep:rquickjs"]
+http = ["dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:http", "dep:bytes"]
+mesh = ["nucleation/meshing"]
+render = ["mesh", "nucleation/rendering"]

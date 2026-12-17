@@ -5,6 +5,7 @@
 
 use crate::bounding_box::BoundingBox;
 use std::borrow::Cow;
+use std::sync::Arc;
 
 const SHIFT: i64 = 4;
 const SIDE: usize = 16;
@@ -13,14 +14,15 @@ const CELLS: usize = SIDE * SIDE * SIDE;
 
 #[derive(Debug, Clone)]
 enum Chunk {
+    // Snapshots share immutable payloads until the first edit of this chunk.
     /// Every cell holds the value.
     Uniform(u32),
     /// 4-bit packed palette indices (2 KiB: low nibble = even cell, high nibble = odd cell).
-    Nibbles(Box<[u8; CELLS / 2]>),
+    Nibbles(Arc<[u8; CELLS / 2]>),
     /// 8-bit palette indices (4 KiB).
-    Bytes(Box<[u8; CELLS]>),
+    Bytes(Arc<[u8; CELLS]>),
     /// Full 32-bit palette indices (16 KiB).
-    Cells(Box<[u32; CELLS]>),
+    Cells(Arc<[u32; CELLS]>),
 }
 
 #[allow(dead_code)]
@@ -113,17 +115,17 @@ impl Chunk {
                 for (i, pair) in cells.chunks_exact(2).enumerate() {
                     nibs[i] = (pair[0] as u8) | ((pair[1] as u8) << 4);
                 }
-                return Chunk::Nibbles(nibs);
+                return Chunk::Nibbles(nibs.into());
             }
         } else if max_val <= 255 {
             if let Ok(mut bytes) = try_alloc_bytes(0) {
                 for (dst, &src) in bytes.iter_mut().zip(cells.iter()) {
                     *dst = src as u8;
                 }
-                return Chunk::Bytes(bytes);
+                return Chunk::Bytes(bytes.into());
             }
         }
-        Chunk::Cells(cells)
+        Chunk::Cells(cells.into())
     }
 
     #[allow(dead_code)]
@@ -203,7 +205,7 @@ impl Chunk {
                     format!("Cannot upgrade Uniform({fill}) to 8-bit chunk without truncation")
                 })?;
                 let boxed = try_alloc_bytes(byte)?;
-                *self = Chunk::Bytes(boxed);
+                *self = Chunk::Bytes(boxed.into());
             }
             Chunk::Nibbles(nibs) => {
                 let mut boxed = try_alloc_bytes(0)?;
@@ -211,13 +213,13 @@ impl Chunk {
                     boxed[i * 2] = b & 0x0f;
                     boxed[i * 2 + 1] = b >> 4;
                 }
-                *self = Chunk::Bytes(boxed);
+                *self = Chunk::Bytes(boxed.into());
             }
             Chunk::Bytes(_) => {}
             Chunk::Cells(_) => unreachable!("cannot downgrade Cells to Bytes"),
         }
         match self {
-            Chunk::Bytes(bytes) => Ok(bytes),
+            Chunk::Bytes(bytes) => Ok(Arc::make_mut(bytes)),
             _ => unreachable!(),
         }
     }
@@ -226,7 +228,7 @@ impl Chunk {
         match self {
             Chunk::Uniform(fill) => {
                 let boxed = try_alloc_cells(*fill)?;
-                *self = Chunk::Cells(boxed);
+                *self = Chunk::Cells(boxed.into());
             }
             Chunk::Nibbles(nibs) => {
                 let mut boxed = try_alloc_cells(0)?;
@@ -234,19 +236,19 @@ impl Chunk {
                     boxed[i * 2] = (b & 0x0f) as u32;
                     boxed[i * 2 + 1] = (b >> 4) as u32;
                 }
-                *self = Chunk::Cells(boxed);
+                *self = Chunk::Cells(boxed.into());
             }
             Chunk::Bytes(bytes) => {
                 let mut boxed = try_alloc_cells(0)?;
                 for (dst, &src) in boxed.iter_mut().zip(bytes.iter()) {
                     *dst = src as u32;
                 }
-                *self = Chunk::Cells(boxed);
+                *self = Chunk::Cells(boxed.into());
             }
             Chunk::Cells(_) => {}
         }
         match self {
-            Chunk::Cells(cells) => Ok(cells),
+            Chunk::Cells(cells) => Ok(Arc::make_mut(cells)),
             _ => unreachable!(),
         }
     }
@@ -265,11 +267,11 @@ impl Chunk {
         if let Chunk::Uniform(fill) = *self {
             let max_v = fill.max(seg_max);
             if max_v <= 15 {
-                *self = Chunk::Nibbles(try_alloc_nibbles(fill as u8)?);
+                *self = Chunk::Nibbles(try_alloc_nibbles(fill as u8)?.into());
             } else if max_v <= 255 {
-                *self = Chunk::Bytes(try_alloc_bytes(fill as u8)?);
+                *self = Chunk::Bytes(try_alloc_bytes(fill as u8)?.into());
             } else {
-                *self = Chunk::Cells(try_alloc_cells(fill)?);
+                *self = Chunk::Cells(try_alloc_cells(fill)?.into());
             }
         } else if matches!(self, Chunk::Nibbles(_)) && seg_max > 15 {
             if seg_max <= 255 {
@@ -284,6 +286,7 @@ impl Chunk {
         match self {
             Chunk::Uniform(_) => unreachable!(),
             Chunk::Nibbles(nibs) => {
+                let nibs = Arc::make_mut(nibs);
                 if (start & 1) == 0 && (seg.len() & 1) == 0 {
                     let base = start >> 1;
                     for (i, pair) in seg.chunks_exact(2).enumerate() {
@@ -302,12 +305,12 @@ impl Chunk {
                 }
             }
             Chunk::Bytes(bytes) => {
-                for (dst, &v) in bytes[start..start + seg.len()].iter_mut().zip(seg) {
+                for (dst, &v) in Arc::make_mut(bytes)[start..start + seg.len()].iter_mut().zip(seg) {
                     *dst = v as u8;
                 }
             }
             Chunk::Cells(cells) => {
-                cells[start..start + seg.len()].copy_from_slice(seg);
+                Arc::make_mut(cells)[start..start + seg.len()].copy_from_slice(seg);
             }
         }
         Ok(())
@@ -331,21 +334,21 @@ impl Chunk {
                     } else {
                         *b = (*b & 0x0f) | ((value as u8) << 4);
                     }
-                    *self = Chunk::Nibbles(nibs);
+                    *self = Chunk::Nibbles(nibs.into());
                 } else if max_v <= 255 {
                     let mut bytes = try_alloc_bytes(prev as u8)
                         .expect("out of memory allocating 8-bit chunk");
                     bytes[local] = value as u8;
-                    *self = Chunk::Bytes(bytes);
+                    *self = Chunk::Bytes(bytes.into());
                 } else {
                     let mut cells = try_alloc_cells(prev).expect("out of memory allocating 32-bit chunk");
                     cells[local] = value;
-                    *self = Chunk::Cells(cells);
+                    *self = Chunk::Cells(cells.into());
                 }
                 prev
             }
             Chunk::Nibbles(nibs) => {
-                let b = &mut nibs[local >> 1];
+                let b = &mut Arc::make_mut(nibs)[local >> 1];
                 let prev = if (local & 1) == 0 {
                     (*b & 0x0f) as u32
                 } else {
@@ -368,13 +371,13 @@ impl Chunk {
             Chunk::Bytes(bytes) => {
                 let prev = bytes[local] as u32;
                 if value <= 255 {
-                    bytes[local] = value as u8;
+                    Arc::make_mut(bytes)[local] = value as u8;
                 } else {
                     self.cells_mut()[local] = value;
                 }
                 prev
             }
-            Chunk::Cells(cells) => std::mem::replace(&mut cells[local], value),
+            Chunk::Cells(cells) => std::mem::replace(&mut Arc::make_mut(cells)[local], value),
         }
     }
 
@@ -1411,7 +1414,7 @@ impl Chunked {
                     }
                     *chunk = Chunk::from_cells_array(tmp);
                 }
-                Chunk::Cells(cells) => cells.iter_mut().for_each(|cell| *cell = f(*cell)),
+                Chunk::Cells(cells) => Arc::make_mut(cells).iter_mut().for_each(|cell| *cell = f(*cell)),
             }
         }
     }
@@ -1640,6 +1643,22 @@ mod tests {
         let (chunk, cell) = locate((82447, 383, 18943), dims);
         assert_eq!(chunk, ((383 / 16) * dims.2 + 18943 / 16) * dims.0 + 82447 / 16);
         assert_eq!(cell, (15 << 8) | (15 << 4) | 15);
+    }
+
+    #[test]
+    fn only_edited_chunks_detach_from_snapshots() {
+        let mut a = Chunked::new(BoundingBox::new((0, 0, 0), (31, 15, 15)), 0).unwrap();
+        a.set(0, 0, 0, 1);
+        a.set(16, 0, 0, 2);
+        let b = a.clone();
+        let shared = |a: &Chunked, b: &Chunked, i: usize| {
+            matches!((&a.chunks[i], &b.chunks[i]), (Chunk::Nibbles(x), Chunk::Nibbles(y)) if std::sync::Arc::ptr_eq(x,y))
+        };
+        assert!(shared(&a, &b, 0));
+        a.set(1, 0, 0, 3);
+        assert!(!shared(&a, &b, 0));
+        assert!(shared(&a, &b, 1));
+        assert_eq!(b.get(1, 0, 0), 0);
     }
 
     #[test]
