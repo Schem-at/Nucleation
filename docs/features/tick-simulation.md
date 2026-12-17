@@ -29,7 +29,7 @@ the workspace tick engine. No bridge or rendering features are required.
 
 ```toml
 [dependencies]
-nucleation = { git = "https://github.com/Schem-at/Nucleation", tag = "v0.17.0", features = ["mc-tick"] }
+nucleation = { git = "https://github.com/Schem-at/Nucleation", tag = "v0.18.0", features = ["mc-tick"] }
 ```
 
 ```rust
