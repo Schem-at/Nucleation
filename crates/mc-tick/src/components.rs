@@ -19,8 +19,8 @@
 //! `DiodeBlock.checkTickOnNeighbor` picks one of three:
 //!
 //! - [`TickPriority::ExtremelyHigh`] when `shouldPrioritize` holds — the block
-//!   *behind* the diode is itself a diode facing it. This is "repeater priority",
-//!   and it is what makes chains of repeaters resolve in a stable order.
+//!   on the output side is a diode whose input or side faces this output.
+//!   This includes a locking repeater feeding the side of another repeater.
 //! - [`TickPriority::VeryHigh`] when the diode is currently powered, i.e. about to
 //!   turn **off**.
 //! - [`TickPriority::High`] otherwise, i.e. turning **on**.
@@ -379,14 +379,13 @@ fn perpendicular(facing: Dir) -> [Dir; 2] {
     }
 }
 
-/// `DiodeBlock.shouldPrioritize`: is the block behind us a diode facing us?
+/// A diode feeding another diode's input or side gets priority. FACING
+/// points toward the input. Two outputs pointing at each other do not qualify.
 fn should_prioritize(world: &World, power: &dyn PowerSource, pos: Pos, facing: Dir) -> bool {
-    let behind = pos.offset(facing);
-    if !power.is_diode(world, behind) {
-        return false;
-    }
-    // A diode behind us only prioritises if it is aimed our way.
-    power.diode_facing(world, behind) == Some(facing)
+    let output = facing.opposite();
+    power
+        .diode_facing(world, pos.offset(output))
+        .is_some_and(|other| other != output)
 }
 
 /// A redstone repeater.
@@ -789,9 +788,9 @@ impl<P: PowerSource> BlockBehaviour for Comparator<P> {
     ///    strength 9". A comparator can therefore sit with a pending tick caused
     ///    purely by a strength change — *primed* — and resolve later alongside
     ///    components that never saw a change at all.
-    /// 2. Its priority is `HIGH` when fed by a diode and `NORMAL` otherwise. It
-    ///    never uses the `VERY_HIGH`/`EXTREMELY_HIGH` that a repeater reaches for,
-    ///    so a primed comparator resolves *after* every repeater in the same tick.
+    /// 2. Driving the side or input of a diode gives it `HIGH` priority.
+    ///    Otherwise it uses `NORMAL`. A prioritized comparator can tie a
+    ///    repeater switching on, and loses to one switching off.
     fn on_neighbor_changed(&self, ctx: &mut TickCtx<'_>, pos: Pos, _from: Dir) {
         if ctx.ticks.will_tick_this_tick(pos) {
             return;
@@ -3163,13 +3162,12 @@ mod tests {
     }
 
     #[test]
-    fn a_repeater_fed_by_another_diode_jumps_the_queue() {
-        // DiodeBlock.shouldPrioritize -> EXTREMELY_HIGH. This is what makes repeater
-        // chains resolve in a stable order.
+    fn a_side_locking_repeater_jumps_the_queue() {
         let (mut world, mut ticks, mut events, states) = ctx_parts();
         let source = StateId(9);
-        let upstream = StateId(5);
-        world.set(Pos::new(1, 1, 0), upstream);
+        let downstream = StateId(5);
+        world.set(Pos::new(1, 1, 0), source);
+        world.set(Pos::new(-1, 1, 0), downstream);
 
         let repeater = Repeater {
             facing: Dir::East,
@@ -3182,9 +3180,8 @@ mod tests {
             locked: false,
             locked_twin: None,
             power: Sources {
-                powered: vec![source, upstream],
-                // The upstream diode faces east: the same way we look at it.
-                diodes: vec![(upstream, Dir::East)],
+                powered: vec![source],
+                diodes: vec![(downstream, Dir::North)],
             },
         };
         let mut ctx = TickCtx {
@@ -4020,67 +4017,11 @@ mod tests {
     }
 
     #[test]
-    fn a_primed_comparator_resolves_after_every_repeater() {
-        // A comparator only ever schedules at HIGH or NORMAL, never the VERY_HIGH or
-        // EXTREMELY_HIGH a repeater reaches for. So when both fire in one tick the
-        // repeater always goes first — which is what makes priming observable.
-        let (mut world, mut ticks, mut events, states) = ctx_parts();
-        let pos = Pos::new(0, 1, 0);
-        let comparator = primed_comparator(
-            Levels {
-                levels: vec![(pos.offset(Dir::East), 9)],
-                diodes: vec![],
-            },
-            false,
-        );
-        let mut stored = std::collections::HashMap::new();
-
-        let mut ctx = TickCtx {
-            #[cfg(feature = "experiment-update-arena")]
-            update_arena: &mut crate::behaviour::UpdateArena::default(),
-            #[cfg(feature = "experiment-update-pool")]
-            update_pool: &mut crate::behaviour::UpdatePool::default(),
-            drain: None,
-            behaviours: None,
-            world: &mut world,
-            ticks: &mut ticks,
-            fluids: &mut TickQueue::new(),
-            events: &mut events,
-            states: &states,
-            tick: 0,
-            boundary: false,
-            updates: &mut Vec::new(),
-            moves: &mut Vec::new(),
-            toggles: &mut Vec::new(),
-            comparator_out: &mut stored,
-            inventories: &mut Default::default(),
-            hopper_state: &mut Default::default(),
-            commands: &Default::default(),
-            command_powered: &mut Default::default(),
-            tickers: &mut Default::default(),
-            item_entities: &mut Default::default(),
-            minecarts: Box::leak(Box::new(Vec::new())),
-            conductors: &[],
-            inv_log: None,
-            log: None,
-        };
-        comparator.on_neighbor_changed(&mut ctx, pos, Dir::East);
-
-        let due = ticks.drain_due(COMPARATOR_DELAY);
-        assert_eq!(due[0].priority, TickPriority::Normal, "not fed by a diode");
-        assert!(
-            TickPriority::VeryHigh < TickPriority::Normal,
-            "a repeater turning off outranks it"
-        );
-    }
-
-    #[test]
-    fn a_comparator_fed_by_a_diode_schedules_at_high() {
+    fn an_upstream_diode_alone_does_not_prioritize_a_comparator() {
         let (mut world, mut ticks, mut events, states) = ctx_parts();
         let pos = Pos::new(0, 1, 0);
         let upstream = StateId(5);
         world.set(pos.offset(Dir::East), upstream);
-
         let comparator = primed_comparator(
             Levels {
                 levels: vec![(pos.offset(Dir::East), 9)],
@@ -4122,10 +4063,65 @@ mod tests {
         comparator.on_neighbor_changed(&mut ctx, pos, Dir::East);
 
         let due = ticks.drain_due(COMPARATOR_DELAY);
+        assert_eq!(due[0].priority, TickPriority::Normal);
+        assert!(
+            TickPriority::VeryHigh < TickPriority::Normal,
+            "a repeater turning off outranks it"
+        );
+    }
+
+    #[test]
+    fn a_comparator_feeding_a_diode_schedules_at_high() {
+        let (mut world, mut ticks, mut events, states) = ctx_parts();
+        let pos = Pos::new(0, 1, 0);
+        let downstream = StateId(5);
+        world.set(pos.offset(Dir::West), downstream);
+
+        let comparator = primed_comparator(
+            Levels {
+                levels: vec![(pos.offset(Dir::East), 9)],
+                diodes: vec![(downstream, Dir::East)],
+            },
+            false,
+        );
+        let mut stored = std::collections::HashMap::new();
+
+        let mut ctx = TickCtx {
+            #[cfg(feature = "experiment-update-arena")]
+            update_arena: &mut crate::behaviour::UpdateArena::default(),
+            #[cfg(feature = "experiment-update-pool")]
+            update_pool: &mut crate::behaviour::UpdatePool::default(),
+            drain: None,
+            behaviours: None,
+            world: &mut world,
+            ticks: &mut ticks,
+            fluids: &mut TickQueue::new(),
+            events: &mut events,
+            states: &states,
+            tick: 0,
+            boundary: false,
+            updates: &mut Vec::new(),
+            moves: &mut Vec::new(),
+            toggles: &mut Vec::new(),
+            comparator_out: &mut stored,
+            inventories: &mut Default::default(),
+            hopper_state: &mut Default::default(),
+            commands: &Default::default(),
+            command_powered: &mut Default::default(),
+            tickers: &mut Default::default(),
+            item_entities: &mut Default::default(),
+            minecarts: Box::leak(Box::new(Vec::new())),
+            conductors: &[],
+            inv_log: None,
+            log: None,
+        };
+        comparator.on_neighbor_changed(&mut ctx, pos, Dir::East);
+
+        let due = ticks.drain_due(COMPARATOR_DELAY);
         assert_eq!(
             due[0].priority,
             TickPriority::High,
-            "diode-fed comparators prioritise"
+            "a comparator driving another diode gets priority"
         );
     }
 

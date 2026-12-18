@@ -15,14 +15,62 @@ fn load_sim_into_workspace(
     sessions: &SessionManager,
     ws_id: &str,
     settle_ticks: u64,
+    generated_board: bool,
 ) -> Result<Value, String> {
-    let build = sessions.with_ws(ws_id, |ws| Ok(ws.materialized_build()))?;
-    if build.cells.is_empty() {
-        return Err("cannot load simulation: workspace has 0 blocks".into());
+    // Flattening an imported schematic to block states discards inventories
+    // and saved comparator strengths. Keep the original structure for mc-tick.
+    // HDL workspaces already have a compiled Build and its own probe offsets.
+    enum Source {
+        Board(nucleation_hdl::Build),
+        Schematic(nucleation::UniversalSchematic),
     }
-    let (lo, _) = build.bounds();
-    let wrapped = nucleation_hdl::verify::simulate(&build, settle_ticks)?;
-    let mut sim = wrapped.sim;
+    let source = sessions.with_ws(ws_id, |ws| {
+        if ws.block_count() == 0 {
+            return Err("cannot load simulation: workspace has 0 blocks".into());
+        }
+        Ok(match ws.kind {
+            crate::session::WorkspaceKind::Hdl => Source::Board(ws.materialized_build()),
+            crate::session::WorkspaceKind::Schematic if generated_board => {
+                // Opt in only for entity-free generated circuits. Preserve the
+                // inventory-aware schematic path for ordinary imports.
+                let bb = ws.schematic.get_bounding_box();
+                let span = |lo: i32, hi: i32| i128::from(hi) - i128::from(lo) + 9;
+                let cells = span(bb.min.0, bb.max.0) * span(bb.min.1, bb.max.1)
+                    * span(bb.min.2, bb.max.2);
+                if cells > 64_000_000 || ws.block_count() > 1_500_000 {
+                    return Err("generated board exceeds 64M padded cells or 1.5M blocks".into());
+                }
+                if !ws.schematic.get_block_entities_as_list().is_empty()
+                    || !ws.schematic.get_entities_as_list().is_empty()
+                {
+                    return Err("generated boards cannot contain entities or block entities".into());
+                }
+                Source::Board(ws.materialized_build())
+            }
+            crate::session::WorkspaceKind::Schematic => Source::Schematic(ws.schematic.clone()),
+        })
+    })?;
+    let (lo, mut sim) = match source {
+        Source::Board(build) => {
+            let lo = build.bounds().0;
+            (lo, nucleation_hdl::verify::simulate(&build, settle_ticks)?.sim)
+        }
+        Source::Schematic(schematic) => {
+            use nucleation::tick::{from_schematic, Pos, TickSettleMode};
+            let lo = schematic.get_bounding_box().min;
+            let extra = nucleation_hdl::verify::extra_states();
+            let states: Vec<_> = extra.iter().map(String::as_str).collect();
+            let mut sim = from_schematic(
+                &schematic,
+                TickSettleMode::Placement,
+                Pos::new(lo.0, lo.1, lo.2),
+                &states,
+            )
+            .map_err(|e| e.to_string())?;
+            sim.run_until_quiescent(settle_ticks);
+            (lo, sim)
+        }
+    };
     sim.discard_recording();
     let quiescent = sim.is_quiescent();
 
@@ -46,7 +94,7 @@ fn load_sim_into_workspace(
         ws.sim_dirty = false;
         Ok(json!({
             "loaded": true,
-            "blocks": build.cells.len(),
+            "blocks": ws.block_count(),
             "offset": [lo.0, lo.1, lo.2],
             "settle_ticks": settle_ticks,
             "quiescent": quiescent,
@@ -72,13 +120,14 @@ pub fn register(reg: &mut OpRegistry) {
         args_schema: json!({
             "type": "object",
             "properties": {
+                "generated_board": { "type":"boolean", "default":false, "description":"Use the HDL verifier for entity-free generated schematics up to 64M padded cells and 1.5M blocks." },
                 "settle_ticks": { "type": "integer", "default": 200, "minimum": 0 }
             }
         }),
-        ts_sig: "(args?: { settle_ticks?: number }): { loaded: boolean; blocks: number; quiescent: boolean; tick: number }",
+        ts_sig: "(args?: { settle_ticks?: number; generated_board?: boolean }): { loaded: boolean; blocks: number; quiescent: boolean; tick: number }",
         handler: Arc::new(|sessions, ws_id, args| {
             let settle = args.get("settle_ticks").and_then(Value::as_u64).unwrap_or(200);
-            load_sim_into_workspace(sessions, ws_id, settle)
+            load_sim_into_workspace(sessions, ws_id, settle, args["generated_board"].as_bool().unwrap_or(false))
         }),
     });
 

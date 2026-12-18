@@ -32,11 +32,12 @@ priority is chosen from three cases:
 | currently powered (i.e. about to turn **off**) | `VERY_HIGH` (-2) |
 | otherwise (turning **on**) | `HIGH` (-1) |
 
-`shouldPrioritize` reads `FACING`, steps to the block **behind** the diode
-(`FACING.getOpposite()` → `BlockPos.relative`), and asks `isDiode` whether that
-neighbour is itself a diode facing this one. In other words: **a diode fed
-directly by another diode jumps the queue.** That is the mechanism behind
-"repeater priority", and it is why chains of repeaters resolve in a stable order.
+The block property `FACING` points to the input. Priority depends on the
+neighbour at the **output**, one block in the opposite direction. A diode
+gets priority when driving another diode's input or side. Two outputs
+pointing into each other do not qualify. In particular, a locking repeater
+can acquire a side lock before an ordinary data repeater switches on the
+same game tick. See `tests/diode_priority.rs` for the Java 1.21.8 traces.
 
 There is also a guard before scheduling — the game checks whether a tick is
 already pending for this position this tick and does not double-schedule.
@@ -96,9 +97,9 @@ reading produces something subtly wrong.
   lives in a `ComparatorBlockEntity`. The block *state* only carries `powered` and
   `mode`, so it cannot express "on at strength 9" — hence the block entity, and
   hence priming: a comparator can hold a pending tick caused purely by a strength
-  change. Its priority is `HIGH` when diode-fed and `NORMAL` otherwise, never the
-  `VERY_HIGH`/`EXTREMELY_HIGH` a repeater uses, so a primed comparator always
-  resolves after every repeater in the same tick.
+  change. Its priority is `HIGH` when driving a diode as above and `NORMAL`
+  otherwise. At `HIGH`, a comparator can tie an ordinary repeater switching
+  on. The order of scheduling then matters.
 - **Slime and honey** — trace-verified. Adhesion drags on every face, dragged
   blocks start push lines of their own, and slime does not stick to honey.
 - **Immovable blocks** — one immovable block anywhere in a resolved structure
