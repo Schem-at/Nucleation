@@ -30,6 +30,6 @@ render = ["mesh", "nucleation/rendering"]
 # carry `mc-tick` the way `mesh` does, not just `nucleation/rendering`.
 mesh = ["nucleation/meshing", "nucleation/mc-tick"]
 # Opt-in interactive MCP server (`nucleation mcp`, stdio transport + JS Code Mode).
-mcp = ["dep:nucleation-mcp", "nucleation-mcp?/mesh", "nucleation-mcp?/render"]
+mcp = ["dep:nucleation-mcp", "nucleation-mcp?/mesh", "nucleation-mcp?/render", "nucleation-mcp?/redstone-jit"]
 # Opt-in Streamable HTTP transport (`nucleation mcp --http 127.0.0.1:8787`).
 mcp-http = ["mcp", "nucleation-mcp?/http"]

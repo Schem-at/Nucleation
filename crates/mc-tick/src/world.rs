@@ -29,6 +29,8 @@ const GROWTH_STEP: i32 = 16;
 /// The simulated region's blocks.
 #[derive(Clone, PartialEq, Eq)]
 pub struct World {
+    #[cfg(feature = "live-wire-plans")]
+    live: crate::live_wire::Plans,
     bounds: Bounds,
     states: Vec<StateId>,
     size: [u32; 3],
@@ -101,6 +103,8 @@ impl World {
         let (x, y, z) = bounds.size();
         let size = [x, y, z];
         Self {
+            #[cfg(feature = "live-wire-plans")]
+            live: Default::default(),
             size,
             layer_stride: size[0] as usize * size[2] as usize,
             bounds,
@@ -186,6 +190,8 @@ impl World {
         self.layer_stride = self.size[0] as usize * self.size[2] as usize;
         self.bounds = grown;
         self.states = states;
+        #[cfg(feature = "live-wire-plans")]
+        self.live.clear();
         #[cfg(any(feature = "experiment-wire-plan", feature = "experiment-piston-plan"))]
         self.plan_journal.reset();
         #[cfg(feature = "experiment-execution-view")]
@@ -371,6 +377,10 @@ impl World {
         let index = self.index(pos)?;
         let previous = self.states[index];
         self.states[index] = state;
+        #[cfg(feature = "live-wire-plans")]
+        if previous != state {
+            self.live.changed(index, previous, state);
+        }
         #[cfg(any(feature = "experiment-wire-plan", feature = "experiment-piston-plan"))]
         if previous != state { self.plan_journal.record(pos, previous, state); }
         Some(previous)
@@ -384,6 +394,41 @@ impl World {
     /// Whether `pos` is inside the simulated region.
     pub fn contains(&self, pos: Pos) -> bool {
         self.bounds.contains(pos)
+    }
+
+    /// Toggle the per-world cache for ordinary vanilla dust input queries.
+    /// Turning it off releases the plans without changing simulation state.
+    #[cfg(feature = "live-wire-plans")]
+    pub fn set_live_wire_plans(&mut self, enabled: bool) {
+        self.live.set_enabled(enabled);
+    }
+
+    /// Inspect local dust plans without querying power or advancing time.
+    #[cfg(feature = "live-wire-plans")]
+    pub fn live_wire_plan_stats(&self) -> crate::LiveWireStats {
+        self.live.stats()
+    }
+
+    // StateId is a newtype, so Vec's specialized equality for primitive
+    // integers isn't available. A reduction lets LLVM compare many IDs at
+    // once. This checks every bit, without any probabilistic fingerprint.
+    #[cfg(feature = "live-wire-plans")]
+    pub(crate) fn matches_frame(&self, other: &Self) -> bool {
+        self.bounds == other.bounds
+            && self.growth_limit == other.growth_limit
+            && self.jukebox_ticks == other.jukebox_ticks
+            && self.creaking_hearts == other.creaking_hearts
+            && self.states.len() == other.states.len()
+            && self.states.iter().zip(&other.states)
+                .fold(0u16, |diff,(a,b)| diff | (a.raw() ^ b.raw())) == 0
+    }
+
+    #[cfg(feature = "live-wire-plans")]
+    pub(crate) fn live_inputs(
+        &mut self, pos: Pos, info: &std::sync::Arc<[u32]>,
+    ) -> Option<(u8, u8)> {
+        let base = self.local_reader(pos)?.base;
+        self.live.query(&self.states, base, self.size[0] as isize, self.layer_stride as isize, info)
     }
 
     /// Every position holding a state other than air, in storage order.

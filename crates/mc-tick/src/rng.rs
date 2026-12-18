@@ -17,6 +17,10 @@
 /// `java.util.Random` / `LegacyRandomSource`: the 48-bit LCG.
 #[derive(Debug, Clone, PartialEq)]
 pub struct JavaRandom {
+    // Set only during transition training. nextInt(1) advances the RNG
+    // but always returns zero. Any other draw cancels the certificate.
+    #[cfg(feature = "live-wire-plans")]
+    pub(crate) forced_draws: Option<u32>,
     seed: u64,
     /// Marsaglia polar generates pairs; the spare is cached, as vanilla does.
     cached_gaussian: Option<f64>,
@@ -30,6 +34,8 @@ impl JavaRandom {
     /// Seed exactly as `Random.setSeed`: scramble with the multiplier.
     pub fn new(seed: i64) -> Self {
         Self {
+            #[cfg(feature = "live-wire-plans")]
+            forced_draws: None,
             seed: (seed as u64 ^ MULTIPLIER) & MASK,
             cached_gaussian: None,
         }
@@ -37,6 +43,8 @@ impl JavaRandom {
 
     /// The LCG step: `next(bits)`.
     fn next(&mut self, bits: u32) -> i32 {
+        #[cfg(feature = "live-wire-plans")]
+        { self.forced_draws = None; }
         self.seed = self.seed.wrapping_mul(MULTIPLIER).wrapping_add(INCREMENT) & MASK;
         (self.seed >> (48 - bits)) as i64 as i32
     }
@@ -45,7 +53,11 @@ impl JavaRandom {
     pub fn next_int(&mut self, bound: i32) -> i32 {
         assert!(bound > 0, "bound must be positive");
         let m = bound - 1;
+        #[cfg(feature = "live-wire-plans")]
+        let forced = self.forced_draws;
         let mut r = self.next(31);
+        #[cfg(feature = "live-wire-plans")]
+        if bound == 1 { self.forced_draws = forced.and_then(|n| n.checked_add(1)); }
         if bound & m == 0 {
             r = ((i64::from(bound) * i64::from(r)) >> 31) as i32;
         } else {
@@ -80,6 +92,8 @@ impl JavaRandom {
 
     /// `MarsagliaPolarGaussian.nextGaussian` — polar method, cached spare.
     pub fn next_gaussian(&mut self) -> f64 {
+        #[cfg(feature = "live-wire-plans")]
+        { self.forced_draws = None; }
         if let Some(spare) = self.cached_gaussian.take() {
             return spare;
         }

@@ -1,0 +1,4 @@
+run,prep_game_ticks,prep_ms,run_game_ticks,run_ms,clock_edges,redstone_ticks_per_second,r1_hex,r2_hex,lamp1_hex,lamp2_hex
+1,440,172.537917,1427,478.579375,20,1490.87,B7,65,48,9A
+2,440,169.832375,1427,478.962208,20,1489.68,B7,65,48,9A
+3,440,179.022750,1427,484.698500,20,1472.05,B7,65,48,9A

@@ -1,0 +1,214 @@
+//! Private compiled queries. Never drive or step the live world.
+use super::*;
+use mc_tick::Pos;
+use mc_tick_jit::{Clocked, Native, Snapshot};
+use parking_lot::Mutex;
+use std::time::Instant;
+
+pub(crate) type Cache = Arc<Mutex<Option<Readout>>>;
+pub(crate) struct Readout {
+    handle: String,
+    inputs: usize,
+    outputs: usize,
+    ops: usize,
+    machine: Machine,
+}
+enum Machine {
+    Combinational(Box<Native>),
+    Sequential(Box<Clocked>),
+}
+
+fn clean(ws: &crate::session::Workspace) -> Result<&LiveSimState, String> {
+    if ws.sim_dirty {
+        return Err("load current geometry with sim.load first".into());
+    }
+    ws.sim.as_ref().ok_or_else(|| "call sim.load first".into())
+}
+
+fn pin(v: &Value, key: &str, offset: (i32, i32, i32)) -> Result<Pos, String> {
+    let [x, y, z]: [i32; 3] =
+        serde_json::from_value(v.clone()).map_err(|_| format!("bad {key} coordinate"))?;
+    let rel = |a: i32, b| a.checked_sub(b).ok_or("coordinate overflow");
+    Ok(Pos::new(
+        rel(x, offset.0)?,
+        rel(y, offset.1)?,
+        rel(z, offset.2)?,
+    ))
+}
+
+fn pins(args: &Value, key: &str, offset: (i32, i32, i32)) -> Result<Vec<Pos>, String> {
+    let array = args[key]
+        .as_array()
+        .ok_or_else(|| format!("expected {key} array"))?;
+    if array.len() > 8192 {
+        return Err("too many pins".into());
+    }
+    array.iter().map(|v| pin(v, key, offset)).collect()
+}
+fn compile(
+    sessions: &SessionManager,
+    id: &str,
+    args: &Value,
+    clocked: bool,
+) -> Result<Value, String> {
+    let start = Instant::now();
+    let (snap, offset, cache) = sessions.with_ws(id, |w| {
+        let live = clean(w)?;
+        let world = live.sim.world();
+        if world.bounds().volume() > 16_000_000 || world.non_air_count() > 500_000 {
+            return Err("world exceeds settled compilation budget".into());
+        }
+        Ok((
+            Snapshot::capture(&live.sim)?,
+            live.offset,
+            live.compiled.clone(),
+        ))
+    })?;
+    let inputs = pins(args, "inputs", offset)?;
+    let outputs = pins(args, "probes", offset)?;
+    let (machine, ops, mut result) = if clocked {
+        let clock = pin(&args["clock"], "clock", offset)?;
+        let code = snap.compile_clocked(&inputs, clock, &outputs)?;
+        let result = json!({"storage_elements":code.storage_elements(),"code_bytes":code.code_bytes(),"compile_us":start.elapsed().as_micros()});
+        let ops = code.operations();
+        (Machine::Sequential(Box::new(code)), ops, result)
+    } else {
+        let plan = snap.compile(&inputs, &outputs)?;
+        let ops = plan.operations();
+        let trace_us = start.elapsed().as_micros();
+        let start = Instant::now();
+        let simd = args
+            .get("simd")
+            .map_or(Ok(true), |v| v.as_bool().ok_or("expected boolean simd"))?;
+        let code = if simd {
+            Native::compile_simd(plan)?
+        } else {
+            Native::compile(plan)?
+        };
+        let result = json!({"simd":simd,"code_bytes":code.code_bytes(),"trace_us":trace_us,"jit_us":start.elapsed().as_micros()});
+        (Machine::Combinational(Box::new(code)), ops, result)
+    };
+    let handle = uuid::Uuid::new_v4().to_string();
+    let readout = Readout {
+        handle: handle.clone(),
+        inputs: inputs.len(),
+        outputs: outputs.len(),
+        ops,
+        machine,
+    };
+    let mut slot = cache.try_lock().ok_or("compiled readout busy")?;
+    sessions.with_ws(id, |w| {
+        if !Arc::ptr_eq(&cache, &clean(w)?.compiled) {
+            return Err("simulation changed during compilation".into());
+        }
+        Ok(())
+    })?;
+    *slot = Some(readout);
+    result["handle"] = json!(handle);
+    result["ops"] = json!(ops);
+    result["inputs"] = json!(inputs.len());
+    result["probes"] = json!(outputs.len());
+    Ok(result)
+}
+fn evaluate(
+    sessions: &SessionManager,
+    id: &str,
+    args: &Value,
+    clocked: bool,
+) -> Result<Value, String> {
+    let handle = args["handle"].as_str().ok_or("expected handle")?;
+    let rows = args["rows"].as_array().ok_or("expected rows")?;
+    let cache = sessions.with_ws(id, |w| Ok(clean(w)?.compiled.clone()))?;
+    let mut slot = cache.lock();
+    let r = slot
+        .as_mut()
+        .filter(|s| s.handle == handle)
+        .ok_or("stale handle, call sim.compile_settled")?;
+    if rows.is_empty()
+        || rows.len() > 4096
+        || rows.len() * (r.inputs + r.outputs) > 2_000_000
+        || rows.len() * r.ops > if clocked { 75_000_000 } else { 150_000_000 }
+    {
+        return Err("expected a nonempty batch within the settled evaluation budget".into());
+    }
+    let mut bits = Vec::with_capacity(rows.len() * r.inputs);
+    let mut out = vec![0; rows.len() * r.outputs];
+    let mut results = Vec::with_capacity(rows.len());
+    let start = Instant::now();
+    for row in rows {
+        let v = row.as_str().ok_or("expected bit string")?;
+        if v.len() != r.inputs {
+            return Err(format!("expected {} input bits per row", r.inputs));
+        }
+        for c in v.bytes() {
+            bits.push(match c {
+                b'0' => false,
+                b'1' => true,
+                _ => return Err("only 0 and 1 are valid inputs".into()),
+            });
+        }
+    }
+    // Validate every row before changing any register, including on reset.
+    match (&mut r.machine, clocked) {
+        (Machine::Combinational(code), false) => code.evaluate_many(rows.len(), &bits, &mut out)?,
+        (Machine::Sequential(code), true) => {
+            if args
+                .get("reset")
+                .map_or(Ok(false), |v| v.as_bool().ok_or("expected boolean reset"))?
+            {
+                code.reset()
+            }
+            for (i, row) in out.chunks_exact_mut(r.outputs).enumerate() {
+                let data = &bits[i * r.inputs..(i + 1) * r.inputs];
+                code.cycle(data, row)?;
+                code.phase(false, data, row)?;
+            }
+        }
+        _ => return Err("wrong operation for this compiled handle".into()),
+    }
+    for strengths in out.chunks_exact(r.outputs) {
+        results.push(
+            strengths
+                .iter()
+                .map(|b| b"0123456789abcdef"[*b as usize] as char)
+                .collect::<String>(),
+        );
+    }
+    let elapsed = start.elapsed().as_micros();
+    Ok(json!({"strengths":results,"compute_us":elapsed}))
+}
+pub(super) fn register(reg: &mut OpRegistry) {
+    let coords = json!({"type":"array","maxItems":8192,"items":{"type":"array","minItems":3,"maxItems":3,"items":{"type":"integer"}}});
+    reg.register(OpSpec{
+        name:"sim.compile_settled",domain:"sim",
+        summary:"JIT a settled feed-forward circuit from all lever positions and ordered probes. Replaces the previous handle. No tick simulation.",
+        tags:&["sim","jit","settled"],mutates:false,long_running:true,
+        args_schema:json!({"type":"object","required":["inputs","probes"],"properties":{"inputs":coords,"probes":coords,"simd":{"type":"boolean","default":true}}}),
+        ts_sig:"(args: { inputs: P3[]; probes: P3[]; simd?: boolean }): { handle: string; simd: boolean; ops: number; inputs: number; probes: number; code_bytes: number; trace_us: number; jit_us: number }",
+        handler:Arc::new(|s,id,args|compile(s,id,args,false)),
+    });
+    reg.register(OpSpec{
+        name:"sim.eval_settled",domain:"sim",
+        summary:"Read settled outputs without advancing time. Each row is one bit per lever in input order. Returns one hex digit per probe in probe order.",
+        tags:&["sim","jit","settled"],mutates:false,long_running:false,
+        args_schema:json!({"type":"object","required":["handle","rows"],"properties":{"handle":{"type":"string"},"rows":{"type":"array","minItems":1,"maxItems":4096,"items":{"type":"string","pattern":"^[01]*$"}}}}),
+        ts_sig:"(args: { handle: string; rows: string[] }): { strengths: string[]; compute_us: number }",
+        handler:Arc::new(|s,id,args|evaluate(s,id,args,false)),
+    });
+    reg.register(OpSpec{
+        name:"sim.compile_clocked",domain:"sim",
+        summary:"Compile a single-clock repeater-lock circuit. Declare the low clock lever separately from data inputs. Replaces the compiled handle.",
+        tags:&["sim","jit","clock"],mutates:false,long_running:true,
+        args_schema:json!({"type":"object","required":["inputs","clock","probes"],"properties":{"inputs":coords,"clock":coords["items"],"probes":coords}}),
+        ts_sig:"(args: { inputs: P3[]; clock: P3; probes: P3[] }): { handle: string; inputs: number; probes: number; storage_elements: number; ops: number; code_bytes: number; compile_us: number }",
+        handler:Arc::new(|s,id,args|compile(s,id,args,true)),
+    });
+    reg.register(OpSpec{
+        name:"sim.run_clocked",domain:"sim",
+        summary:"Advance private register state by one settled low-high-low cycle per data row. Returns hex strengths after each falling edge. Optional reset restores captured state before the first row.",
+        tags:&["sim","jit","clock"],mutates:false,long_running:false,
+        args_schema:json!({"type":"object","required":["handle","rows"],"properties":{"handle":{"type":"string"},"reset":{"type":"boolean","default":false},"rows":{"type":"array","minItems":1,"maxItems":4096,"items":{"type":"string","pattern":"^[01]*$"}}}}),
+        ts_sig:"(args: { handle: string; rows: string[]; reset?: boolean }): { strengths: string[]; compute_us: number }",
+        handler:Arc::new(|s,id,args|evaluate(s,id,args,true)),
+    });
+}

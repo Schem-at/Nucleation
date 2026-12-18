@@ -108,6 +108,8 @@ impl HdlBoardState {
 
 /// Attached live headless `mc-tick` simulation in workspace coordinates.
 pub struct LiveSimState {
+    #[cfg(feature = "redstone-jit")]
+    pub(crate) compiled: crate::domains::sim::jit::Cache,
     pub sim: Simulation,
     pub offset: (i32, i32, i32),
     pub tick: u64,

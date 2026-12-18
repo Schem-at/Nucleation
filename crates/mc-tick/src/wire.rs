@@ -26,6 +26,12 @@ use crate::world::World;
 
 /// What the wire needs to know about everything that is not wire.
 pub trait WireWorld: Send + Sync {
+    /// Optional local plan for ordinary vanilla dust. Custom rules default
+    /// to the original direct calculation.
+    #[cfg(feature = "live-wire-plans")]
+    fn live_target(&self, _world: &mut World, _outputs: &crate::behaviour::ComparatorOutputs, _pos: Pos) -> Option<u8> {
+        None
+    }
     /// Optional concrete-rule experiment. Implementations with observable or
     /// custom query behavior keep the default exact evaluator.
     #[cfg(feature = "experiment-wire-plan")]
@@ -487,6 +493,8 @@ fn update_power_strength_with<R: WireWorld + ?Sized>(
     let planned = rules.planned_target(ctx.world, ctx.comparator_out, pos);
     #[cfg(not(feature = "experiment-wire-plan"))]
     let planned: Option<u8> = None;
+    #[cfg(feature = "live-wire-plans")]
+    let planned = planned.or_else(|| rules.live_target(ctx.world, ctx.comparator_out, pos));
     let target = planned.unwrap_or_else(|| {
         let block = rules.block_signal(ctx, pos);
         if block == 15 {

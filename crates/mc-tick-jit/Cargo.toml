@@ -1,0 +1,30 @@
+[package]
+name = "mc-tick-jit"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+description = "Opt-in native compilation for settled and single-clock redstone logic"
+
+[features]
+default = ["native"]
+native = ["dep:cranelift-codegen", "dep:cranelift-frontend", "dep:cranelift-jit", "dep:cranelift-module"]
+
+[dependencies]
+mc-tick = { path = "../mc-tick" }
+cranelift-codegen = { version = "0.128", optional = true }
+cranelift-frontend = { version = "0.128", optional = true }
+cranelift-jit = { version = "0.128", optional = true }
+cranelift-module = { version = "0.128", optional = true }
+
+[dev-dependencies]
+serde_json = "1"
+quartz_nbt = "0.2.9"
+
+[[example]]
+name = "mnist"
+required-features = ["native"]
+
+[[example]]
+name = "systems"
+required-features = ["native"]

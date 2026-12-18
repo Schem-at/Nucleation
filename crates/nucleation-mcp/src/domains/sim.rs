@@ -3,6 +3,11 @@
 
 use std::sync::Arc;
 
+#[cfg(feature = "redstone-jit")]
+pub(crate) mod jit;
+#[cfg(feature = "live-wire-plans")]
+mod cycles;
+
 use serde_json::{json, Value};
 
 use crate::domains::{parse_p3, parse_p3_list};
@@ -81,6 +86,8 @@ fn load_sim_into_workspace(
             .map(|s| s.watches.clone())
             .unwrap_or_default();
         let mut state = LiveSimState {
+            #[cfg(feature = "redstone-jit")]
+            compiled: Default::default(),
             sim,
             offset: lo,
             tick: 0,
@@ -109,6 +116,45 @@ pub fn register(reg: &mut OpRegistry) {
         "sim",
         "Vanilla-accurate headless mc-tick simulation: load, step, poke levers/blocks, drive/read multi-bit buses, trace nets, record waveforms, and machine_graph analysis.",
     );
+
+    #[cfg(feature = "redstone-jit")]
+    jit::register(reg);
+
+    #[cfg(feature = "live-wire-plans")]
+    cycles::register(reg);
+
+    #[cfg(feature = "live-wire-plans")]
+    reg.register(OpSpec {
+        name: "sim.wire_plans",
+        domain: "sim",
+        summary: "Inspect or toggle local dust wiring plans without advancing time. Disabling clears the cache and its counters.",
+        tags: &["sim", "mc-tick", "performance"],
+        mutates: false,
+        long_running: false,
+        args_schema: json!({
+            "type": "object",
+            "properties": { "enabled": { "type": "boolean" } }
+        }),
+        ts_sig: "(args?: { enabled?: boolean }): { enabled: boolean; active: number; builds: number; invalidations: number; table_bytes: number; tick: number }",
+        handler: Arc::new(|sessions, ws_id, args| {
+            sessions.with_ws_mut(ws_id, |ws| {
+                let s = ws.sim.as_mut().ok_or("simulation not loaded; call `sim.load` first")?;
+                if let Some(flag) = args.get("enabled") {
+                    let enabled = flag.as_bool().ok_or("expected a boolean for `enabled`")?;
+                    s.sim.world_mut().set_live_wire_plans(enabled);
+                }
+                let stats = s.sim.world().live_wire_plan_stats();
+                Ok(json!({
+                    "enabled": stats.enabled,
+                    "active": stats.builds - stats.invalidations,
+                    "builds": stats.builds,
+                    "invalidations": stats.invalidations,
+                    "table_bytes": stats.table_bytes,
+                    "tick": s.tick
+                }))
+            })
+        }),
+    });
 
     reg.register(OpSpec {
         name: "sim.load",
@@ -351,6 +397,11 @@ pub fn register(reg: &mut OpRegistry) {
                     }
                     other => return Err(format!("unknown poke action {other:?}")),
                 }
+                // Poking can replace a component or change a comparator's mode.
+                #[cfg(feature = "redstone-jit")]
+                {
+                    s.compiled = Default::default();
+                }
                 let after = s.block(x, y, z).to_string();
                 let bit = s.read_bit(x, y, z);
                 let now_cells = s.snapshot_cells();
@@ -410,6 +461,10 @@ pub fn register(reg: &mut OpRegistry) {
                     let cur = s.powered(x, y, z).unwrap_or_else(|| s.read_bit(x, y, z));
                     if cur != want {
                         let p = s.to_sim_pos(x, y, z);
+                        #[cfg(feature = "redstone-jit")]
+                        if !s.block(x, y, z).starts_with("minecraft:lever[") {
+                            s.compiled = Default::default();
+                        }
                         s.sim.use_block(p);
                         toggled += 1;
                     }

@@ -8,6 +8,8 @@ license = "MIT"
 # Independently selectable research candidates. No candidate changes the
 # reference build unless explicitly enabled; see docs/performance/execution-plans.
 [features]
+# Cache the geometry of local input queries, while keeping the tick scheduler.
+live-wire-plans = []
 experiment-directional = []
 experiment-cursor = []
 experiment-update-pool = []

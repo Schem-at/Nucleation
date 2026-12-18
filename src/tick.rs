@@ -3,6 +3,7 @@
 
 use crate::{formats::gametest::to_gametest_snbt, UniversalSchematic};
 pub use mc_tick::{Bounds, Pos, Simulation, StopReason};
+pub use mc_tick::{sim::{TransitionRunner, TransitionStats}, LiveWireStats};
 
 mod measurement;
 pub use measurement::{measure_aperture, ApertureMeasurement, ApertureWatch};

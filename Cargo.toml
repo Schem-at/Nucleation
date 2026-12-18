@@ -69,7 +69,9 @@ bridge-full = [
 # TickSimulation. Optional so plain library builds stay unchanged; the crate
 # also stays a dev-dependency for examples/tests, which is fine — the two
 # declarations are independent.
-mc-tick = ["dep:mc-tick", "nucleation-hdl?/mc-tick"]
+mc-tick = ["dep:mc-tick", "mc-tick/live-wire-plans", "nucleation-hdl?/mc-tick"]
+# Kept as a convenient entry point for the door benchmark.
+live-wire-plans = ["mc-tick"]
 
 # Redstone EDA: place-and-route, DRC and STA (crates/nucleation-routing on
 # crates/pnr-core), bridged as a minimal Workspace surface. Dependency
@@ -299,6 +301,11 @@ harness = false
 [[bench]]
 name = "tick_doors"
 harness = false
+
+[[bench]]
+name = "door_plans"
+harness = false
+required-features = ["live-wire-plans"]
 
 [[bench]]
 name = "region_bench"

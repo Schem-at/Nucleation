@@ -17,6 +17,7 @@ path = "src/main.rs"
 nucleation = { path = "../..", features = ["mc-tick", "routing", "hdl", "voxelize"] }
 nucleation-hdl = { path = "../nucleation-hdl", features = ["mc-tick"] }
 mc-tick = { path = "../mc-tick" }
+mc-tick-jit = { path = "../mc-tick-jit", optional = true }
 serde = { version = "1", features = ["derive","rc"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "io-std", "net"] }
@@ -36,7 +37,9 @@ http = { version = "1", optional = true }
 bytes = { version = "1", optional = true }
 
 [features]
-default = ["code-js", "http", "render", "mesh"]
+live-wire-plans = ["mc-tick/live-wire-plans"]
+redstone-jit = ["dep:mc-tick-jit", "live-wire-plans"]
+default = ["code-js", "http", "render", "mesh", "redstone-jit"]
 code-js = ["dep:rquickjs"]
 http = ["dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:http", "dep:bytes"]
 mesh = ["nucleation/meshing"]

@@ -9,6 +9,27 @@ This is separate from the MCHPRS
 logic evaluation. The tick engine retains update order and timing. A piston door
 can depend on which opposed piston receives its notification first.
 
+### Acceleration options in the source build
+
+Nucleation's `mc-tick` feature and the HDL verifier enable local dust wiring
+plans automatically. Signal values are read live. Moving blocks invalidate
+nearby plans. To compare with ordinary power queries, call
+`sim.world_mut().set_live_wire_plans(false)` in Rust or
+`sim.wire_plans` with `{"enabled":false}` in MCP.
+
+For repeated tests, `sim.transitions()` creates an exclusive Rust runner.
+Each `advance(Some(lever), ticks)` clicks once and advances to the next
+observation. Use `advance(None, 1)` for the next frame. Reuse needs a matching
+state and input. Recording or active entities keep the normal tick path.
+In Studio, `sim.test_cycles` samples probes on a private copy of a saved
+schematic and reports hits, misses and bypasses.
+
+The standard native MCP build also includes `sim.compile_settled` and
+`sim.compile_clocked` for supported fixed circuits. The resulting private
+programs evaluate settled signals. Use live ticks to measure delays, races
+or intermediate movement. See the [compiler guide](../../crates/mc-tick-jit/README.md)
+and [door benchmarks](../../crates/mc-tick-jit/benchmarks/live.md).
+
 The boundary between simulation and rendering stays explicit:
 
 - `TickSimulation` consumes a schematic and produces queryable state. It opens

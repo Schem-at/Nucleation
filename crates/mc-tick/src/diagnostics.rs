@@ -26,6 +26,13 @@ diag_flag!(trace_updates, "MC_TICK_TRACE_UPDATES");
 diag_flag!(trace_write, "MC_TICK_TRACE_WRITE");
 diag_flag!(debug_comparator, "MC_TICK_DEBUG_COMPARATOR");
 
+#[cfg(feature = "live-wire-plans")]
+pub(crate) fn tracing() -> bool {
+    [trace_events(), trace_line(), trace_notify(), trace_power(), trace_reach(),
+     trace_retract(), trace_sched(), trace_schedule(), trace_shove(), trace_side(),
+     trace_updates(), trace_write(), debug_comparator()].iter().any(Option::is_some)
+}
+
 #[inline]
 pub(crate) fn trace_notify_enabled() -> bool {
     trace_notify().is_some()

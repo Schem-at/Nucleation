@@ -95,6 +95,38 @@ impl PartialEq for TickQueue {
 impl Eq for TickQueue {}
 
 impl TickQueue {
+    #[cfg(feature = "live-wire-plans")]
+    pub(crate) fn sequence(&self) -> u64 { self.next_sequence }
+
+    #[cfg(feature = "live-wire-plans")]
+    pub(crate) fn matches_offset(&self, now: &Self, time: u64, sequence: u64) -> bool {
+        self.buckets.len() == now.buckets.len() && self.running == now.running
+            && self.buckets.iter().zip(&now.buckets).all(|((a, xs), (b, ys))| {
+                a.checked_add(time) == Some(*b) && xs.len() == ys.len()
+                    && xs.iter().zip(ys).all(|(x, y)| {
+                        x.sequence.checked_add(sequence) == Some(y.sequence)
+                            && x.pos == y.pos && x.priority == y.priority
+                    })
+            })
+    }
+
+    /// Translate a private copy of a schedule. Order and pending membership
+    /// stay unchanged. On overflow the caller discards the copy.
+    #[cfg(feature = "live-wire-plans")]
+    pub(crate) fn translate(&mut self, time: u64, sequence: u64) -> Option<()> {
+        self.next_sequence = self.next_sequence.checked_add(sequence)?;
+        if !self.buckets.is_empty() {
+            for (tick, mut bucket) in std::mem::take(&mut self.buckets) {
+                let target = tick.checked_add(time)?;
+                for event in &mut bucket {
+                    event.target = target;
+                    event.sequence = event.sequence.checked_add(sequence)?;
+                }
+                self.buckets.insert(target, bucket);
+            }
+        }
+        Some(())
+    }
     /// An empty queue.
     pub fn new() -> Self {
         Self::default()

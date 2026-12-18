@@ -374,7 +374,10 @@ pub struct VanillaRules {
     /// Compact 4-byte packed power/connection metadata per `StateId` so hot
     /// redstone queries read a single L1-resident `u32` instead of chasing
     /// eight separate rule tables.
+    #[cfg(not(feature = "live-wire-plans"))]
     power_info: Vec<u32>,
+    #[cfg(feature = "live-wire-plans")]
+    power_info: Arc<[u32]>,
     /// Where this world's `(0, 0, 0)` sits in the game's coordinates — see
     /// [`crate::wire::WireWorld::hash_origin`]. Zero unless a capture says
     /// otherwise.
@@ -1570,7 +1573,10 @@ impl VanillaRules {
             }
             table[raw] = bits;
         }
-        self.power_info = table;
+        #[cfg(not(feature = "live-wire-plans"))]
+        { self.power_info = table; }
+        #[cfg(feature = "live-wire-plans")]
+        { self.power_info = table.into(); }
     }
 
     #[inline]
@@ -2288,6 +2294,19 @@ impl crate::wire::WireWorld for VanillaRules {
 }
 
 impl crate::wire::WireWorld for Arc<VanillaRules> {
+    #[cfg(feature = "live-wire-plans")]
+    #[inline]
+    fn live_target(&self, world: &mut World, outputs: &crate::behaviour::ComparatorOutputs, pos: Pos) -> Option<u8> {
+        let (mut best, mut mask) = world.live_inputs(pos, &self.power_info)?;
+        while mask != 0 {
+            let dir = crate::pos::ALL_DIRS[mask.trailing_zeros() as usize];
+            best = best.max(self.signal_no_wire(world, outputs, pos.offset(dir), dir.opposite()));
+            if best == 15 { break; }
+            mask &= mask - 1;
+        }
+        Some(best)
+    }
+
     #[cfg(feature = "experiment-wire-plan")]
     fn planned_target(&self, world: &World, outputs: &crate::behaviour::ComparatorOutputs, pos: Pos) -> Option<u8> {
         <VanillaRules as crate::wire::WireWorld>::planned_target(self.as_ref(), world, outputs, pos)

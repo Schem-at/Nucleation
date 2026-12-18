@@ -2145,6 +2145,8 @@ impl RegisteredBehaviour {
 /// Lookup is a flat `Vec` index rather than a map: it happens on every event of
 /// every tick, and this is the hot path.
 pub struct BehaviourTable {
+    #[cfg(feature = "live-wire-plans")]
+    pub(crate) has_custom: bool,
     /// Indexed by `StateId`; `None` means unregistered.
     entries: Vec<Option<RegisteredBehaviour>>,
     /// Compact 1-byte capability mask per `StateId` for L1-cache-resident
@@ -2166,6 +2168,8 @@ impl BehaviourTable {
     /// A table with air registered inert and nothing else.
     pub fn new() -> Self {
         let mut table = Self {
+            #[cfg(feature = "live-wire-plans")]
+            has_custom: false,
             entries: Vec::new(),
             flags: Vec::new(),
             any_tickers: false,
@@ -2179,6 +2183,8 @@ impl BehaviourTable {
 
     /// Register `behaviour` for `state`, replacing any previous entry.
     pub fn register(&mut self, state: StateId, behaviour: Box<dyn BlockBehaviour>) {
+        #[cfg(feature = "live-wire-plans")]
+        { self.has_custom = true; }
         let mut flags = FLAG_REGISTERED
             | FLAG_INDIRECT_SHAPES
             | FLAG_HAS_ON_REMOVED

@@ -62,6 +62,10 @@ pub mod timeline;
 pub mod vanilla;
 pub mod wire;
 pub mod world;
+#[cfg(feature = "live-wire-plans")]
+mod live_wire;
+#[cfg(feature = "live-wire-plans")]
+pub use live_wire::LiveWireStats;
 #[cfg(any(feature = "experiment-wire-plan", feature = "experiment-piston-plan"))]
 mod world_journal;
 #[cfg(feature = "experiment-wire-plan")]

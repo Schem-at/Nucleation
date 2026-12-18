@@ -14,6 +14,11 @@ mod eggs;
 pub(crate) mod falling;
 #[path = "loaded_tickers.rs"]
 mod loaded_tickers;
+#[cfg(feature = "live-wire-plans")]
+#[path = "transitions.rs"]
+mod transitions;
+#[cfg(feature = "live-wire-plans")]
+pub use transitions::{TransitionRunner, TransitionStats};
 use crate::behaviour::{BehaviourTable, BlockChange, PendingMove, TickCtx};
 use crate::phase::{Phase, PHASE_ORDER};
 
