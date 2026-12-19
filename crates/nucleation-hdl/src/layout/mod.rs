@@ -10,6 +10,7 @@ pub(crate) use place::selector_ports;
 mod placement;
 mod register;
 mod route;
+pub(crate) use route::{Net, Space};
 
 use crate::{blif, logic::Compiler, Build, Compiled, HdlError, Stats};
 use std::collections::{BTreeMap, BTreeSet};

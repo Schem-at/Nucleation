@@ -100,13 +100,13 @@ fn read_bit(s: &Sim, (x, y, z): Point) -> bool {
     s.powered(x, y, z).unwrap_or_else(|| s.on(x, y, z))
 }
 
-fn sample_bus(s: &Sim, bits: &[Point]) -> u64 {
+pub(crate) fn sample_bus(s: &Sim, bits: &[Point]) -> u64 {
     bits.iter()
         .rev()
         .fold(0u64, |acc, &p| (acc << 1) | u64::from(read_bit(s, p)))
 }
 
-fn drive_bus(s: &mut Sim, tile: &Tile, name: &str, value: u64) {
+pub(crate) fn drive_bus(s: &mut Sim, tile: &Tile, name: &str, value: u64) {
     for (bit, &(x, y, z)) in tile.inputs[name].iter().enumerate() {
         let want = ((value >> bit) & 1) != 0;
         if s.powered(x, y, z).unwrap() != want {
@@ -229,30 +229,64 @@ impl PhysicalFpu {
         self.sim.run_gt(self.period_gt.saturating_sub(half).max(16));
     }
 
-    /// Drive `(op, a, b)`, perform a synchronous physical reset via `ctl_hub.reset` + `ctl_hub.clk`,
-    /// then clock cycle-by-cycle until physical `done == 1`, verifying full micro-PC + all 16
-    /// register values on EVERY clock edge!
-    pub fn run_case(&mut self, case: PhysTestCase) -> Result<PhysVecResult, String> {
-        let t0 = Instant::now();
-        drive_bus(&mut self.sim, &self.board.tile, "inp.a", u64::from(case.a));
-        drive_bus(&mut self.sim, &self.board.tile, "inp.b", u64::from(case.b));
-        drive_bus(&mut self.sim, &self.board.tile, "inp.op", case.op as u64);
+    /// CPU-side address decode. The only data path into the board is
+    /// the shared 32-bit bus. A command write also strobes synchronous start.
+    pub fn write32(&mut self, addr: u32, data: u32) -> Result<(), String> {
+        use crate::mmio::*;
+        let slot = write_slot(addr, data)?;
+        let tile = &self.board.tile;
+        drive_bus(&mut self.sim, tile, "inp.args.write_addr", slot.into());
+        drive_bus(&mut self.sim, tile, "inp.args.data", data.into());
+        drive_bus(&mut self.sim, tile, "inp.args.enable", 1);
+        self.sim.run_gt(12);
+        drive_bus(&mut self.sim, tile, "inp.args.clk", 1);
+        self.sim.run_gt(40);
+        drive_bus(&mut self.sim, tile, "inp.args.clk", 0);
+        drive_bus(&mut self.sim, tile, "inp.args.enable", 0);
+        self.sim.run_gt(16);
+        if addr != COMMAND {
+            return Ok(());
+        }
 
         // Synchronous reset: assert `ctl_hub.reset = 1`, settle, clock 1 edge, deassert & settle.
         drive_bus(&mut self.sim, &self.board.tile, "ctl_hub.reset", 1);
         if !self.sim.settle(2000) {
-            return Err(format!("{}: failed to settle with reset=1", case.label));
+            return Err("failed to settle with reset=1".into());
         }
         self.pulse_clock();
         if !self.sim.settle(2000) {
-            return Err(format!("{}: failed to settle after reset clock edge", case.label));
+            return Err("failed to settle after reset clock edge".into());
         }
         drive_bus(&mut self.sim, &self.board.tile, "ctl_hub.reset", 0);
         if !self.sim.settle(2000) {
-            return Err(format!("{}: failed to settle after reset=0", case.label));
+            return Err("failed to settle after reset=0".into());
         }
 
         self.stepper.reset();
+        Ok(())
+    }
+
+    /// Read the same 32 physical contacts for both result and status.
+    pub fn read32(&mut self, addr: u32) -> Result<u32, String> {
+        let sel = crate::mmio::read_select(addr)?;
+        drive_bus(&mut self.sim, &self.board.tile, "y_reg.read.sel", sel.into());
+        if !self.sim.settle(2000) {
+            return Err("read bus did not settle".into());
+        }
+        Ok(sample_bus(&self.sim, &self.board.tile.outputs["y_reg.read.y"]) as u32)
+    }
+
+    /// Run one CPU transaction, checking the micro-PC and both register
+    /// copies every clock edge against an independent stepping model.
+    pub fn run_case(&mut self, case: PhysTestCase) -> Result<PhysVecResult, String> {
+        use crate::mmio::*;
+        let t0 = Instant::now();
+        self.write32(A, case.a)?;
+        self.write32(B, case.b)?;
+        self.write32(COMMAND, case.op as u32)?;
+        if self.read32(STATUS)? != 0 {
+            return Err("MMIO done did not clear on command".into());
+        }
 
         // Check post-reset architectural state (`pc == 0`, `done == 0`, all 16 regs intact).
         self.check_state(&case, 0, "")?;
@@ -264,13 +298,19 @@ impl PhysicalFpu {
             self.pulse_clock();
             self.stepper.step(&self.rom, case.op, case.a, case.b);
             self.check_state(&case, edge, &prev_diag)?;
-            if self.stepper.done {
-                let got = sample_bus(&self.sim, &self.board.tile.outputs["y_reg.q"]) as u32;
+            // Keep the read address on STATUS while clocking. No extra
+            // settle time between edges can hide a late core signal.
+            let done = sample_bus(&self.sim, &self.board.tile.outputs["y_reg.read.y"]);
+            if done != u64::from(self.stepper.done) {
+                return Err(format!("{} edge {edge}: MMIO status={done}", case.label));
+            }
+            if done == 1 {
+                let got = self.read32(RESULT)?;
                 if got != self.stepper.y {
                     eprintln!("--- PREVIOUS EDGE ---\n{prev_diag}");
                     eprintln!("--- CURRENT EDGE ---\n{}", format_diag(&self.sim, &self.board, edge));
                     return Err(format!(
-                        "{} ({}): y_reg.q mismatch on HALT edge {edge}: physical={got:#010x}, sim={:#010x}",
+                        "{} ({}): MMIO result mismatch on HALT edge {edge}: physical={got:#010x}, sim={:#010x}",
                         case.op.name(),
                         case.label,
                         self.stepper.y
@@ -351,9 +391,17 @@ pub fn verify_physical_suite(
     board: PlannedBoard,
     rom: FpuRom,
     period_gt: u64,
+    smoke: bool,
 ) -> Result<Vec<PhysVecResult>, String> {
     let mut fpu = PhysicalFpu::load(board, rom, period_gt)?;
-    let suite = full_physical_suite();
+    let mut suite = full_physical_suite();
+    if smoke {
+        // Exercise each opcode and both transitions of the shared read mux.
+        suite = vec![
+            suite[0], suite[8], suite[10], suite[14],
+            suite[18], suite[26], suite[28], suite[32],
+        ];
+    }
     let mut results = Vec::with_capacity(suite.len());
     println!(
         "\n{:<5} {:<26} {:>10} {:>10} {:>10} {:>10} {:>4} {:>5} {:>8}",
@@ -390,6 +438,44 @@ mod tests {
     use super::*;
     use crate::board::{build_fpu_board, DEFAULT_PERIOD_GT};
     use nucleation_hdl::PlanObjective;
+
+    #[test]
+    fn dual_read_planes_share_every_write() {
+        use nucleation_hdl::hardware::straight_ram::straight_register_file;
+        for (bits, width) in [(2, 8), (4, 32), (5, 64)] {
+            let t = straight_register_file(bits, width).unwrap();
+            let mut s = simulate(&t.build, 500).unwrap();
+            s.sim.discard_recording();
+            let count = 1u64 << bits;
+            let mask = u64::MAX >> (64 - width);
+            for pass in [0, mask] {
+                let data = |i: u64| (i.wrapping_mul(0x9e3779b97f4a7c15) ^ pass) & mask;
+                for i in 0..count {
+                    drive_bus(&mut s, &t, "write_addr", i);
+                    drive_bus(&mut s, &t, "data", data(i));
+                    drive_bus(&mut s, &t, "enable", 1);
+                    s.run_gt(70);
+                    drive_bus(&mut s, &t, "clk", 1);
+                    s.run_gt(80);
+                    drive_bus(&mut s, &t, "clk", 0);
+                    s.run_gt(30);
+                }
+                drive_bus(&mut s, &t, "enable", 0);
+                drive_bus(&mut s, &t, "data", !data(count - 1) & mask);
+                drive_bus(&mut s, &t, "clk", 1);
+                s.run_gt(80);
+                drive_bus(&mut s, &t, "clk", 0);
+                for i in 0..count {
+                    let j = count - i - 1;
+                    drive_bus(&mut s, &t, "read_addr0", i);
+                    drive_bus(&mut s, &t, "read_addr1", j);
+                    s.run_gt(100);
+                    assert_eq!(sample_bus(&s, &t.outputs["q0"]), data(i), "port 0 word {i}");
+                    assert_eq!(sample_bus(&s, &t.outputs["q1"]), data(j), "port 1 word {j}");
+                }
+            }
+        }
+    }
 
     /// Fast physical smoke test: synthesize FPU via AutoBoardPlanner and physically verify
     /// `1.5 + 2.25 = 3.75` cycle-by-cycle in `mc-tick`.

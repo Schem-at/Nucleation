@@ -6,20 +6,14 @@
 
 #![warn(missing_docs)]
 
-/// Re-exported crate root items so `patterns.rs` compiles identically via `#[path]` and inside `src/routing/mod.rs`.
-pub use nucleation_hdl::{hardware, pla, routing, HdlError, Tile};
-
-#[path = "../src/routing/patterns.rs"]
-mod patterns;
-
+use nucleation_hdl::routing::patterns::{
+    even_odd_bus_cross, target_tap_array, top_bottom_control_fanout, BusPitch, DualEndDrive,
+    TargetTapKind,
+};
 use nucleation_hdl::{
     hardware::Point,
     pla::DUST,
-    routing::{BoardRouter, Dir, GLASS},
-};
-use patterns::{
-    even_odd_bus_cross, target_tap_array, top_bottom_control_fanout, BusPitch, DualEndDrive,
-    TargetTapKind,
+    routing::{self, BoardRouter, Dir, GLASS},
 };
 
 fn assert_zero_crosstalk(router: &BoardRouter, tag: &str) {
@@ -92,6 +86,7 @@ fn even_odd_bus_cross_32bit_drc() {
         let mut r = BoardRouter::new();
         let ep = even_odd_bus_cross(&mut r, "ortho", "cross", 20, 0, 20, 32, pitch)
             .expect("build 32-bit even_odd_bus_cross");
+        assert!(!r.tile.build.cells.values().any(|b| b.contains("glass")));
         assert_eq!(ep.ortho_in.len(), 32);
         assert_eq!(ep.ortho_out.len(), 32);
         assert_eq!(ep.cross_in.len(), 32);
@@ -320,14 +315,23 @@ mod mc_tick_tests {
                 drive_bus(&mut sim, ortho_levers, u64::from(o_val));
                 drive_bus(&mut sim, cross_levers, u64::from(c_val));
                 let before = sim.sim.tick_count();
-                assert!(sim.settle(120), "crossing failed to settle on ({o_val:#x}, {c_val:#x})");
+                assert!(
+                    sim.settle(120),
+                    "crossing failed to settle on ({o_val:#x}, {c_val:#x})"
+                );
                 let elapsed = sim.sim.tick_count() - before;
                 worst_gt = worst_gt.max(elapsed);
 
                 let got_o = read_bus_digital(&sim, &ep.ortho_out, "ortho_out") as u32;
                 let got_c = read_bus_digital(&sim, &ep.cross_out, "cross_out") as u32;
-                assert_eq!(got_o, o_val, "{label}: ortho mismatch (want {o_val:#010x}, got {got_o:#010x})");
-                assert_eq!(got_c, c_val, "{label}: cross mismatch (want {c_val:#010x}, got {got_c:#010x})");
+                assert_eq!(
+                    got_o, o_val,
+                    "{label}: ortho mismatch (want {o_val:#010x}, got {got_o:#010x})"
+                );
+                assert_eq!(
+                    got_c, c_val,
+                    "{label}: cross mismatch (want {c_val:#010x}, got {got_c:#010x})"
+                );
             }
             println!(
                 "PASS mc-tick even_odd_bus_cross[{label}]: 9/9 32-bit vectors, blocks={}, worst_settle={} gt",
@@ -359,6 +363,19 @@ mod mc_tick_tests {
             let mut r = BoardRouter::new();
             let ep = top_bottom_control_fanout(&mut r, "ctrl", 30, 0, 20, 32, pitch, drive)
                 .expect("build dual-end fanout");
+            let support = (28, pitch.y_of_bit(8) - 1, 20);
+            assert_eq!(
+                r.tile.build.cells[&support],
+                if pitch == BusPitch::Packed2 {
+                    GLASS
+                } else {
+                    routing::FLOOR
+                },
+                "only a packed bridge needs transparent headroom"
+            );
+            let ceiling = pitch.y_of_bit(31) - 1;
+            assert_eq!(r.tile.build.cells[&(31, ceiling, 20)], GLASS);
+            assert_eq!(r.tile.build.cells[&(31, ceiling, 19)], routing::FLOOR);
             match drive {
                 DualEndDrive::SingleBottomWithExpressRiser => {
                     attach_lever(&mut r, "ctrl", ep.unified_entry.unwrap(), Dir::East);
@@ -515,8 +532,14 @@ mod mc_tick_tests {
                 drive_bus(&mut sim, levers, u64::from(v));
                 assert!(sim.settle(80));
                 assert_eq!(read_bus_digital(&sim, &trunk_end, "trunk_end") as u16, v);
-                assert_eq!(read_bus_digital(&sim, &tap_rep.outputs, "tap_rep") as u16, v);
-                assert_eq!(read_bus_digital(&sim, &tap_inv.outputs, "tap_inv") as u16, !v);
+                assert_eq!(
+                    read_bus_digital(&sim, &tap_rep.outputs, "tap_rep") as u16,
+                    v
+                );
+                assert_eq!(
+                    read_bus_digital(&sim, &tap_inv.outputs, "tap_inv") as u16,
+                    !v
+                );
             }
             println!(
                 "PASS mc-tick target_tap_array[StackedSideBranch]: 16-bit ByteSliced(5) trunk + rep + inv taps verified (blocks={})",
@@ -601,7 +624,10 @@ mod mc_tick_tests {
                 drive_bus(&mut sim, levers, u64::from(v));
                 assert!(sim.settle(80));
                 assert_eq!(read_bus_digital(&sim, &upper_end, "upper_end") as u16, v);
-                assert_eq!(read_bus_digital(&sim, &under.outputs, "under_out") as u16, v);
+                assert_eq!(
+                    read_bus_digital(&sim, &under.outputs, "under_out") as u16,
+                    v
+                );
             }
             println!(
                 "PASS mc-tick target_tap_array[HorizontalUnderTap]: 16-bit 2-pitch continuing upper + under-target branch verified (blocks={})",

@@ -15,6 +15,8 @@
 
 pub mod autoplan;
 pub mod board;
+mod bus;
+pub use bus::{stacked_pins, BusOptions, BusPlan};
 pub mod drc;
 pub mod patterns;
 pub mod timing;
@@ -22,7 +24,7 @@ pub mod vertical;
 
 pub use autoplan::{
     AutoBoardPlanner, AutoPlanReport, BusNetSpec, BusRouteMode, CandidateSummary, MacroSpec,
-    PlanObjective, PlannedBoard,
+    PlanLimits, PlanObjective, PlannedBoard,
 };
 
 pub use board::{

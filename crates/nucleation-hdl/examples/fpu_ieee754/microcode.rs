@@ -141,20 +141,14 @@ pub fn build_fpu_rom() -> FpuRom {
     a.inp(R1, 0); // R1 = a
     a.inp(R2, 1); // R2 = b
     a.inp(R3, 2); // R3 = op
-    a.li(R4, 4);
-    a.bgeu(R3, R4, "disp_4_7");
-    a.beq(R3, R0, "op_fadd");
-    a.li(R4, 1);
-    a.beq(R3, R4, "op_fsub");
-    a.li(R4, 2);
-    a.beq(R3, R4, "op_fmul");
-    a.jmp("op_fdiv");
-
-    a.label("disp_4_7");
-    a.beq(R3, R4, "op_fexp");
-    a.li(R4, 5);
-    a.beq(R3, R4, "op_flog");
-    a.jmp("op_trig"); // R3 == 6 (FSIN) or 7 (FCOS)
+    // Three-bit opcode indexes the eight jump slots immediately after JR.
+    a.addi(R4, R3, a.pc() + 2);
+    a.jr(R4);
+    for target in [
+        "op_fadd", "op_fsub", "op_fmul", "op_fdiv", "op_fexp", "op_flog", "op_trig", "op_trig",
+    ] {
+        a.jmp(target);
+    }
 
     // Common fast exits
     a.label("ret_qnan");
@@ -168,54 +162,48 @@ pub fn build_fpu_rom() -> FpuRom {
 
     // -------------------------------------------------------------------------
     // mul64(R1 = a, R2 = b) -> (R1 = lo, R2 = hi)
-    // Link: R15. Clobbers: R1..R7. Preserves: R8..R14. (24 cycles)
+    // Link: R15. Clobbers: R1..R7. Preserves: R8..R14.
+    // mul_q30 uses signed upper limbs and returns (a*b + 2^29) >> 30 via R13.
+    // Specialize at assembly time so polynomial evaluation needs no sign fixups.
     // -------------------------------------------------------------------------
-    a.label("mul64");
-    a.ldc_val(R7, 0x0000_FFFF);
-    a.srli(R3, R1, 16); // a_hi
-    a.and(R1, R1, R7); // a_lo
-    a.srli(R4, R2, 16); // b_hi
-    a.and(R2, R2, R7); // b_lo
-    a.mul(R5, R1, R2); // p0 = a_lo * b_lo
-    a.mul(R6, R1, R4); // p1 = a_lo * b_hi
-    a.mul(R1, R3, R2); // p2 = a_hi * b_lo
-    a.mul(R2, R3, R4); // p3 = a_hi * b_hi
-    a.srli(R3, R5, 16); // p0 >> 16
-    a.and(R4, R6, R7); // p1_lo
-    a.add(R3, R3, R4);
-    a.and(R4, R1, R7); // p2_lo
-    a.add(R3, R3, R4); // mid
-    a.srli(R1, R1, 16); // p2 >> 16
-    a.add(R2, R2, R1);
-    a.srli(R6, R6, 16); // p1 >> 16
-    a.add(R2, R2, R6);
-    a.and(R5, R5, R7); // p0_lo
-    a.slli(R4, R3, 16); // mid << 16
-    a.or(R1, R5, R4); // lo in R1
-    a.srli(R3, R3, 16); // mid >> 16
-    a.add(R2, R2, R3); // hi in R2
-    a.jr(R15);
+    for signed in [false, true] {
+        a.label(if signed { "mul_q30" } else { "mul64" });
+        let upper = if signed { Asm::srai } else { Asm::srli };
+        a.ldc_val(R7, 0xFFFF);
+        upper(&mut a, R3, R1, 16);
+        upper(&mut a, R4, R2, 16);
+        a.and(R1, R1, R7);
+        a.and(R2, R2, R7);
+        a.mul(R5, R1, R2); // low * low
+        a.mul(R6, R3, R2); // high * low
+        a.mul(R1, R1, R4); // low * high
+        a.mul(R2, R3, R4); // high * high
 
-    // -------------------------------------------------------------------------
-    // mul_q30(R1 = a: i32, R2 = b: i32) -> R1 = round((a*b)/2^30)
-    // Link: R13. Clobbers: R1..R8, R15. Preserves: R9..R12, R14.
-    // -------------------------------------------------------------------------
-    a.label("mul_q30");
-    a.srai(R3, R1, 31);
-    a.and(R8, R2, R3);
-    a.srai(R3, R2, 31);
-    a.and(R3, R1, R3);
-    a.add(R8, R8, R3); // R8 = (b & signmask(a)) + (a & signmask(b))
-    a.jal(R15, "mul64"); // R1 = lo_u, R2 = hi_u (preserves R8..R14!)
-    a.sub(R2, R2, R8); // R2 = hi_s
-    a.ldc_val(R3, 0x2000_0000);
-    a.add(R3, R1, R3); // lo_r = lo_u + 2^29
-    a.sltu(R4, R3, R1); // carry
-    a.add(R2, R2, R4); // hi_r
-    a.slli(R2, R2, 2);
-    a.srli(R3, R3, 30);
-    a.or(R1, R2, R3);
-    a.jr(R13);
+        // Propagate one limb at a time. Each cross product plus a 16-bit
+        // carry fits its signed or unsigned word, even at the endpoints.
+        a.srli(R3, R5, 16);
+        a.add(R6, R6, R3);
+        a.and(R3, R6, R7);
+        a.add(R1, R1, R3);
+        upper(&mut a, R6, R6, 16);
+        upper(&mut a, R3, R1, 16);
+        a.add(R2, R2, R6);
+        a.add(R2, R2, R3);
+        if signed {
+            a.slli(R2, R2, 2);
+            a.and(R1, R1, R7);
+            a.srli(R1, R1, 13); // product bits 31..29, including guard
+            a.addi(R1, R1, 1);
+            a.srli(R1, R1, 1);
+            a.add(R1, R2, R1); // include carry into bit 32
+            a.jr(R13);
+        } else {
+            a.slli(R1, R1, 16);
+            a.and(R5, R5, R7);
+            a.or(R1, R1, R5);
+            a.jr(R15);
+        }
+    }
 
     // -------------------------------------------------------------------------
     // horner(R9 = (degree << 8) | crom_ptr, R11 = x_q30) -> R1 = P(x)_q30
@@ -238,18 +226,16 @@ pub fn build_fpu_rom() -> FpuRom {
     // Link: R15. Clobbers: R1..R4. Preserves: R5..R14.
     // -------------------------------------------------------------------------
     a.label("unpack_norm");
-    a.srli(R3, R1, 23); // exp_raw
-    a.ldc_val(R4, 0x007F_FFFF);
-    a.and(R2, R1, R4); // frac
+    a.srli(R3, R1, 23);
     a.beq(R3, R0, "unpack_sub");
-    a.ldc_val(R4, 0x0080_0000);
+    a.slli(R2, R1, 8); // only exponent bit 0 remains, overwritten below
+    a.ldc_val(R4, 0x8000_0000);
     a.or(R2, R2, R4);
-    a.slli(R2, R2, 8);
     a.mov(R1, R3);
     a.jr(R15);
     a.label("unpack_sub");
-    a.clz(R4, R2); // 9..=31
-    a.sll(R2, R2, R4);
+    a.clz(R4, R1); // 9..=31
+    a.sll(R2, R1, R4);
     a.li(R1, 9);
     a.sub(R1, R1, R4); // exp_biased = 9 - lz (-22..=0)
     a.jr(R15);
@@ -322,12 +308,14 @@ pub fn build_fpu_rom() -> FpuRom {
     a.label("pack_round");
     a.srli(R5, R3, 8); // m24
     a.andi(R6, R3, 0xFF); // low 8 bits (bit 7 = G, bits 6..0 = R|S)
-    a.sltu(R7, R0, R4); // 1 if sticky != 0
-    a.or(R6, R6, R7); // tail
-    a.andi(R7, R5, 1); // LSB of m24
-    a.add(R6, R6, R7); // tail + LSB
-    a.li(R7, 0x81);
+    // Only a half-way high byte needs the low word and parity.
+    a.li(R7, 128);
     a.bltu(R6, R7, "pack_no_inc");
+    a.bltu(R7, R6, "pack_inc");
+    a.bne(R4, R0, "pack_inc");
+    a.andi(R6, R5, 1);
+    a.beq(R6, R0, "pack_no_inc");
+    a.label("pack_inc");
     a.addi(R5, R5, 1);
     a.label("pack_no_inc");
     a.subi(R2, R2, 1);
@@ -382,10 +370,18 @@ pub fn build_fpu_rom() -> FpuRom {
     a.label("fadd_a_nz");
     a.beq(R4, R0, "ret_r1"); // a + 0 = a
 
+    // A raw exponent gap >= 26 means an effective gap >= 25 even
+    // for subnormal b. Then |b| < 2^(e_a-25), strictly less than half
+    // the spacing even toward the predecessor of a power of two.
+    a.srli(R7, R3, 23);
+    a.srli(R11, R4, 23);
+    a.sub(R13, R7, R11);
+    a.li(R14, 26);
+    a.bgeu(R13, R14, "ret_r1");
+
     // Unpack a -> (exp_a in R7, sig_a_b30 in R8)
     a.ldc_val(R9, 0x007F_FFFF);
     a.ldc_val(R10, 0x0080_0000);
-    a.srli(R7, R3, 23); // exp_a
     a.and(R8, R3, R9); // frac_a
     a.bne(R7, R0, "fadd_a_norm");
     a.li(R7, 1);
@@ -396,7 +392,6 @@ pub fn build_fpu_rom() -> FpuRom {
     a.slli(R8, R8, 7); // bit 30 = implicit 1
 
     // Unpack b -> (exp_b in R11, sig_b_b30 in R12)
-    a.srli(R11, R4, 23);
     a.and(R12, R4, R9);
     a.bne(R11, R0, "fadd_b_norm");
     a.li(R11, 1);
@@ -414,11 +409,6 @@ pub fn build_fpu_rom() -> FpuRom {
     a.jmp("fadd_aligned");
     a.label("fadd_diff_nz");
     a.li(R13, 32);
-    a.bltu(R11, R13, "fadd_diff_lt32");
-    a.mov(R5, R0);
-    a.li(R6, 1); // sticky = 1 since abs_b != 0
-    a.jmp("fadd_aligned");
-    a.label("fadd_diff_lt32");
     a.srl(R5, R12, R11);
     a.sub(R13, R13, R11); // 32 - diff
     a.sll(R6, R12, R13);
@@ -535,14 +525,21 @@ pub fn build_fpu_rom() -> FpuRom {
     a.subi(R10, R10, 1);
     a.label("fdiv_ge");
     a.sub(R1, R1, R2); // rem = num - div (< div), first quotient bit = 1
+    a.beq(R1, R0, "fdiv_exact");
     a.li(R3, 24); // 24 more bits -> 25 total bits (bit 24..1 = m24, bit 0 = Guard)
     a.li(R4, 1);
     a.jal(R15, "div_bits"); // R1 = final rem (exact sticky), R4 = q (25 bits)
     a.slli(R3, R4, 7); // hi: bit 31 = implicit 1, bit 7 = Guard
     a.mov(R4, R1); // lo = rem
+    a.label("fdiv_pack");
     a.mov(R2, R10); // exp_q
     a.mov(R1, R9); // sign
-    a.jmp("pack_rne");
+    a.jmp("pack_normed"); // quotient already has its leading one in bit 31
+
+    a.label("fdiv_exact");
+    a.ldc_val(R3, 0x8000_0000);
+    a.mov(R4, R0);
+    a.jmp("fdiv_pack");
 
     // =========================================================================
     // 5. FEXP (op=4): ln(2)/2 Reduction + Degree-5 Minimax

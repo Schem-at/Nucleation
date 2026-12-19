@@ -323,11 +323,11 @@ pub fn glow_riser_up(
     let (edx, edz) = entry_from.delta();
     let entry_rep = (sx + edx, y_lo, sz + edz);
     let entry = (sx + 2 * edx, y_lo, sz + 2 * edz);
-    put_dust(tile, entry, GLASS, label)?;
+    put_dust(tile, entry, FLOOR, label)?;
     put_on(
         tile,
         entry_rep,
-        GLASS,
+        FLOOR,
         &repeater(entry_from.opposite().repeater_toward()),
     )?;
 
@@ -371,8 +371,8 @@ pub fn glow_riser_up(
     let (odx, odz) = exit_to.delta();
     let exit_rep = (tx + odx, y_hi, tz + odz);
     let exit = (tx + 2 * odx, y_hi, tz + 2 * odz);
-    put_on(tile, exit_rep, GLASS, &repeater(exit_to.repeater_toward()))?;
-    put_dust(tile, exit, GLASS, label)?;
+    put_on(tile, exit_rep, FLOOR, &repeater(exit_to.repeater_toward()))?;
+    put_dust(tile, exit, FLOOR, label)?;
 
     let repeaters = 2 + internal_reps;
     Ok(TowerEndpoints {
@@ -535,11 +535,11 @@ pub fn glass_tower_up(
     let (edx, edz) = entry_from.delta();
     let entry_rep = (x + sx + edx, y_lo, z + sz + edz);
     let entry = (x + sx + 2 * edx, y_lo, z + sz + 2 * edz);
-    put_dust(tile, entry, GLASS, label)?;
+    put_dust(tile, entry, FLOOR, label)?;
     put_on(
         tile,
         entry_rep,
-        GLASS,
+        FLOOR,
         &repeater(entry_from.opposite().repeater_toward()),
     )?;
 
@@ -556,8 +556,8 @@ pub fn glass_tower_up(
     let (odx, odz) = exit_to.delta();
     let exit_rep = (x + tx + odx, y_hi, z + tz + odz);
     let exit = (x + tx + 2 * odx, y_hi, z + tz + 2 * odz);
-    put_on(tile, exit_rep, GLASS, &repeater(exit_to.repeater_toward()))?;
-    put_dust(tile, exit, GLASS, label)?;
+    put_on(tile, exit_rep, FLOOR, &repeater(exit_to.repeater_toward()))?;
+    put_dust(tile, exit, FLOOR, label)?;
 
     let repeaters = 2 + internal_reps;
     Ok(TowerEndpoints {
@@ -723,11 +723,11 @@ pub fn spiral_drop_down(
     let (edx, edz) = entry_from.delta();
     let entry_rep = (x + sx + edx, y_hi, z + sz + edz);
     let entry = (x + sx + 2 * edx, y_hi, z + sz + 2 * edz);
-    put_dust(tile, entry, GLASS, label)?;
+    put_dust(tile, entry, FLOOR, label)?;
     put_on(
         tile,
         entry_rep,
-        GLASS,
+        FLOOR,
         &repeater(entry_from.opposite().repeater_toward()),
     )?;
 
@@ -736,7 +736,7 @@ pub fn spiral_drop_down(
         let p = (x + rx, y, z + rz);
         match kind {
             StepKind::Dust => put_dust(tile, p, FLOOR, label)?,
-            StepKind::Repeater(facing) => put_on(tile, p, GLASS, &repeater(facing))?,
+            StepKind::Repeater(facing) => put_on(tile, p, FLOOR, &repeater(facing))?,
         }
     }
 
@@ -744,8 +744,8 @@ pub fn spiral_drop_down(
     let (odx, odz) = exit_to.delta();
     let exit_rep = (x + tx + odx, y_lo, z + tz + odz);
     let exit = (x + tx + 2 * odx, y_lo, z + tz + 2 * odz);
-    put_on(tile, exit_rep, GLASS, &repeater(exit_to.repeater_toward()))?;
-    put_dust(tile, exit, GLASS, label)?;
+    put_on(tile, exit_rep, FLOOR, &repeater(exit_to.repeater_toward()))?;
+    put_dust(tile, exit, FLOOR, label)?;
 
     let repeaters = 2 + internal_reps;
     Ok(TowerEndpoints {

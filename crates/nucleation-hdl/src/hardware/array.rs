@@ -126,7 +126,7 @@ impl Array {
     // a wall torch tests a requested zero. Either lights the upper torch
     // on mismatch, keeping the word locked or suppressing the read tap.
     // The write decoder also requires a high enable and clock pulse.
-    fn decode(&mut self, port: Option<usize>, sign: i32) -> Result<(), HdlError> {
+    fn decode(&mut self, port: Option<usize>, sign: i32, reads: usize) -> Result<(), HdlError> {
         let write = port.is_none();
         let y = if write { -15 } else { -9 };
         let base = if write { 0 } else { 4 };
@@ -214,11 +214,11 @@ impl Array {
                 self.interleaved_select(x, word, write)?;
             } else if write {
                 self.riser(x, 0, -11)?;
-                for dz in [1, -1] {
+                // Only the second read port has a second storage copy.
+                // A parallel-output bank also has just one lock receiver.
+                for &dz in &[1, -1][..reads.max(1)] {
                     self.on((x, -5, dz), DUST)?;
-                }
-                for dz in [2, -2] {
-                    self.riser(x, dz, -5)?;
+                    self.riser(x, 2 * dz, -5)?;
                 }
             } else if outer_read {
                 self.on((x, -5, 4 * sign), DUST)?;
@@ -424,10 +424,10 @@ pub(super) fn generate(
         depth,
     };
     if rom.is_none() {
-        array.decode(None, 1)?;
+        array.decode(None, 1, reads)?;
     }
     for port in 0..reads {
-        array.decode(Some(port), if port == 0 { 1 } else { -1 })?;
+        array.decode(Some(port), if port == 0 { 1 } else { -1 }, reads)?;
     }
     for bit in 0..width {
         let y = 2 * bit as i32;

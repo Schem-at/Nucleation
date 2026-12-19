@@ -1,10 +1,5 @@
 //! Physical `mc-tick` verification and crosstalk DRC for the procedural 32-bit RV32M multiplier.
-pub use nucleation_hdl::{components, hardware, pla, HdlError};
-
-#[path = "../src/hardware/mul32.rs"]
-mod mul32;
-
-use mul32::Mul32;
+use nucleation_hdl::Mul32;
 use std::collections::BTreeMap;
 
 fn is_dust(state: &str) -> bool {

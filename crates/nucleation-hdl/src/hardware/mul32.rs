@@ -93,13 +93,17 @@ fn build_component() -> Result<Component, HdlError> {
                     let z = col.pop().unwrap();
                     (
                         c.lut(&format!("s{id}"), [p, z], |[u, v]| u ^ v)?,
-                        c.lut(&format!("c{id}"), [p, x, z], |[pp, xx, zz]| {
-                            if pp {
-                                zz
-                            } else {
-                                xx
-                            }
-                        })?,
+                        c.lut(
+                            &format!("c{id}"),
+                            [p, x, z],
+                            |[pp, xx, zz]| {
+                                if pp {
+                                    zz
+                                } else {
+                                    xx
+                                }
+                            },
+                        )?,
                     )
                 } else {
                     (p, c.lut(&format!("c{id}"), [x, y], |[u, v]| u && v)?)
@@ -123,13 +127,17 @@ fn build_component() -> Result<Component, HdlError> {
                 let p = c.lut(&format!("fp_{k}"), [*x, *w], |[u, v]| u ^ v)?;
                 let s = c.lut(&format!("fs_{k}"), [p, carry], |[u, v]| u ^ v)?;
                 if k + 1 < WIDTH {
-                    carry = c.lut(&format!("fc_{k}"), [p, *x, carry], |[pp, xx, cc]| {
-                        if pp {
-                            cc
-                        } else {
-                            xx
-                        }
-                    })?;
+                    carry = c.lut(
+                        &format!("fc_{k}"),
+                        [p, *x, carry],
+                        |[pp, xx, cc]| {
+                            if pp {
+                                cc
+                            } else {
+                                xx
+                            }
+                        },
+                    )?;
                 }
                 s
             }
@@ -142,12 +150,14 @@ fn build_component() -> Result<Component, HdlError> {
 }
 
 struct Builder {
+    width: usize,
     tile: Tile,
 }
 
 impl Builder {
     fn new() -> Self {
         Self {
+            width: WIDTH,
             tile: Tile::default(),
         }
     }
@@ -237,7 +247,7 @@ impl Builder {
         Ok(())
     }
 
-    /// Compact 5-wide 1-Z-plane vertical glass stair climbing from `bit_start` up to `WIDTH - 1`.
+    /// Compact glass stair ending at the last consumer of this select line.
     /// - Column A (`((bit - bit_start) / 4) % 2 == 0`): odd `y` at `x_a - 1`, even `y` (tap) at `x_a`
     /// - Column B (`((bit - bit_start) / 4) % 2 == 1`): odd `y` at `x_a + 3`, even `y` (tap) at `x_a + 2`
     /// - Transfer repeater at `(x_a + 1, y, z)` every 4 levels (`bit + 1 < WIDTH && idx % 4 == 3`).
@@ -246,9 +256,11 @@ impl Builder {
         x_a: i32,
         z: i32,
         bit_start: usize,
+        levels: usize,
         net: &str,
     ) -> Result<(), HdlError> {
-        for idx in 0..(WIDTH - bit_start) {
+        let end = self.width.min(bit_start + levels);
+        for idx in 0..(end - bit_start) {
             let bit = bit_start + idx;
             let y = 2 * bit as i32;
             let on_b = (idx / 4) % 2 == 1;
@@ -258,7 +270,7 @@ impl Builder {
                 self.dust((col_odd, y - 1, z), net)?;
             }
 
-            let transfer = bit + 1 < WIDTH && idx % 4 == 3;
+            let transfer = bit + 1 < end && idx % 4 == 3;
             if transfer {
                 self.dust((x_a, y, z), net)?;
                 self.on(
@@ -275,7 +287,7 @@ impl Builder {
         Ok(())
     }
 
-    /// 1-Z-plane vertical glass stair climbing from `bit_start` up to `WIDTH - 1` (all in `z`).
+    /// 1-Z-plane vertical glass stair climbing from `bit_start` up to `self.width - 1` (all in `z`).
     /// Fixed tap column at `x_a + 2` (used for the single `!en` output gate stair).
     fn vertical_stair_1z(
         &mut self,
@@ -284,7 +296,7 @@ impl Builder {
         bit_start: usize,
         net: &str,
     ) -> Result<(), HdlError> {
-        for idx in 0..(WIDTH - bit_start) {
+        for idx in 0..(self.width - bit_start) {
             let bit = bit_start + idx;
             let y = 2 * bit as i32;
             let on_b = (idx / 4) % 2 == 1;
@@ -294,7 +306,7 @@ impl Builder {
                 self.dust((col_odd, y - 1, z), net)?;
             }
 
-            let transfer = bit + 1 < WIDTH && idx % 4 == 3;
+            let transfer = bit + 1 < self.width && idx % 4 == 3;
             if transfer {
                 if !on_b {
                     self.dust((x_a, y, z), net)?;
@@ -468,8 +480,34 @@ impl Builder {
         has_cin: bool,
         tag: &str,
     ) -> Result<(), HdlError> {
+        self.first_half(x0, z0, bit, tag)?;
         let y = 2 * bit as i32;
-        let emit_up = bit + 1 < WIDTH;
+        if has_cin {
+            let z_in = if bit % 2 == 1 { z0 } else { z0 + 2 };
+            let prev_tag = format!("{}_b{}", tag.rsplit_once("_b").unwrap().0, bit - 1);
+            let cin_net = format!("{prev_tag}_cout_up");
+            for z in z_in..=(z0 + 3) {
+                self.dust((x0 + 13, y, z), &cin_net)?;
+            }
+        }
+
+        let x3_net = format!("{tag}_x3");
+        self.on((x0, y, z0 + 8), &repeater("west"))?;
+        self.flat_east(x0 + 1, x0 + 9, y, z0 + 8, &x3_net)?;
+        let s1_net = format!("{tag}_s1");
+        self.dust((x0 + 9, y, z0 + 5), &s1_net)?;
+
+        self.second_half(x0, z0, bit, tag)?;
+        let sum_net = format!("{tag}_sum");
+        for x in (x0 + 19)..=(x0 + 23) {
+            self.dust((x, y, z0 + 4), &sum_net)?;
+        }
+        Ok(())
+    }
+
+    fn first_half(&mut self, x0: i32, z0: i32, bit: usize, tag: &str) -> Result<(), HdlError> {
+        let y = 2 * bit as i32;
+        let emit_up = bit + 1 < self.width;
 
         let t1a = format!("{tag}_1a");
         self.ha_north(x0, y, z0, true, true, emit_up, &t1a)?;
@@ -506,21 +544,12 @@ impl Builder {
             self.dust((x0 + 12, y + 2, z_up), &up_net)?;
         }
 
-        if has_cin {
-            let z_in = if bit % 2 == 1 { z0 } else { z0 + 2 };
-            let prev_tag = format!("{}_b{}", tag.rsplit_once("_b").unwrap().0, bit - 1);
-            let cin_net = format!("{prev_tag}_cout_up");
-            for z in z_in..=(z0 + 3) {
-                self.dust((x0 + 13, y, z), &cin_net)?;
-            }
-        }
+        Ok(())
+    }
 
-        let x3_net = format!("{tag}_x3");
-        self.on((x0, y, z0 + 8), &repeater("west"))?;
-        self.flat_east(x0 + 1, x0 + 9, y, z0 + 8, &x3_net)?;
-        let s1_net = format!("{tag}_s1");
-        self.dust((x0 + 9, y, z0 + 5), &s1_net)?;
-
+    fn second_half(&mut self, x0: i32, z0: i32, bit: usize, tag: &str) -> Result<(), HdlError> {
+        let y = 2 * bit as i32;
+        let emit_up = bit + 1 < self.width;
         let t2a = format!("{tag}_2a");
         self.ha_south(x0 + 10, y, z0 + 5, true, true, emit_up, &t2a)?;
 
@@ -552,10 +581,6 @@ impl Builder {
             self.dust((x0 + 23, y + 2, z0 + 8), &up_net)?;
         }
 
-        let sum_net = format!("{tag}_sum");
-        for x in (x0 + 19)..=(x0 + 23) {
-            self.dust((x, y, z0 + 4), &sum_net)?;
-        }
         Ok(())
     }
 
@@ -633,8 +658,8 @@ impl Builder {
         self.dust((x_cpa + 5, y, z_cpa + 7), net)
     }
 
-    fn final_cpa(&mut self, x_cpa: i32, z_cpa: i32) -> Result<(), HdlError> {
-        for bit in 0..WIDTH {
+    fn final_cpa(&mut self, x_cpa: i32, z_cpa: i32, sync: bool) -> Result<(), HdlError> {
+        for bit in 0..self.width {
             let y = 2 * bit as i32;
             let p_net = format!("cpa_b{bit}_p1_p");
             self.cpa_parity((x_cpa, y, z_cpa), &format!("cpa_b{bit}_p1"))?;
@@ -642,7 +667,7 @@ impl Builder {
                 self.dust((x_cpa + x, y, z_cpa + 1), &p_net)?;
             }
 
-            if bit + 1 < WIDTH {
+            if bit + 1 < self.width {
                 let b_tap = format!("cpa_b{bit}_btap");
                 for z in 4..=6 {
                     self.dust((x_cpa - 2, y, z_cpa + z), &b_tap)?;
@@ -676,7 +701,7 @@ impl Builder {
                 self.on((x_cpa + 8, y + 1, z_cpa + 6), &repeater("west"))?;
                 self.dust((x_cpa + 9, y + 1, z_cpa + 6), &c_out)?;
 
-                if bit % 5 == 4 && bit + 2 < WIDTH {
+                if (if sync { bit % 7 == 2 } else { bit % 5 == 4 }) && bit + 2 < self.width {
                     self.dust((x_cpa + 9, y + 1, z_cpa + 7), &c_out)?;
                     self.dust((x_cpa + 9, y + 2, z_cpa + 8), &c_out)?;
                     for x in 6..=9 {
@@ -709,17 +734,54 @@ impl Builder {
     }
 }
 
-fn generate() -> Result<Tile, HdlError> {
+// Both floorplans share the radix-4 recoder, diagonal operand sheet and
+// four local 4:2 groups. Their reduction networks diverge at this boundary.
+type Rows = Vec<Vec<(bool, Option<String>)>>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Floorplan {
+    Linear,
+    Folded,
+    Sync,
+    Wide,
+}
+
+fn booth_quads(layout: Floorplan) -> Result<(Builder, Rows), HdlError> {
+    let linear = layout == Floorplan::Linear;
     let mut b = Builder::new();
 
     // -------------------------------------------------------------------------
-    // 1. Primary inputs: en[1] at (0, 0, -6), a[32] at (0, 2*bit, -4), b[32] at (0, 2*bit, 0)
+    // 1. West operand ports. The folded layout receives en below its result gate.
     // -------------------------------------------------------------------------
-    b.pin("en", (0, 0, -6))?;
-    for bit in 0..WIDTH {
+    if linear {
+        b.pin("en", (0, 0, -6))?;
+    }
+    let wide = layout == Floorplan::Wide;
+    let sync = layout == Floorplan::Sync || wide;
+    let inputs = if wide { 24 } else { WIDTH };
+    let groups = if wide { 13 } else { GROUPS };
+    if wide {
+        b.width = 48;
+    }
+    let az = if linear {
+        -4
+    } else if sync {
+        0
+    } else {
+        -1
+    };
+    let bz = if linear { 0 } else { 1 };
+    for bit in 0..inputs {
         let y = 2 * bit as i32;
-        b.pin("a", (0, y, -4))?;
-        b.pin("b", (0, y, 0))?;
+        for (name, z) in [("a", az), ("b", bz)] {
+            if sync {
+                let p = (0, y, z);
+                b.on(p, "minecraft:lever[face=floor,facing=west,powered=false]")?;
+                b.tile.inputs.entry(name.into()).or_default().push(p);
+            } else {
+                b.pin(name, (0, y, z))?;
+            }
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -731,33 +793,36 @@ fn generate() -> Result<Tile, HdlError> {
     // -------------------------------------------------------------------------
     const X_AE: i32 = 13;
     const X_AO: i32 = 16;
-    for i in 0..WIDTH {
+    for i in 0..inputs {
         let y0 = 2 * i as i32;
         let xa = if i % 2 == 0 { X_AE } else { X_AO };
         let net = format!("a_{i}");
-        b.on((1, y0, -4), &repeater("west"))?;
-        b.flat_east(2, xa, y0, -4, &net)?;
-        b.dust((xa, y0, -3), &net)?;
-        b.on((xa, y0, -2), &repeater("north"))?;
-        for z in -1..=2 {
+        b.on((1, y0, az), &repeater("west"))?;
+        b.flat_east(2, xa, y0, az, &net)?;
+        if linear {
+            b.dust((xa, y0, -3), &net)?;
+        }
+        let launch = az + if linear { 2 } else { 1 };
+        b.on((xa, y0, launch), &repeater("north"))?;
+        for z in launch + 1..=2 {
             b.dust((xa, y0, z), &net)?;
         }
 
         // Advance through Booth lanes g = 0..15 while `i + 2g < 32`
-        for g in 0..GROUPS {
+        for g in 0..groups {
             let base_k = i + 2 * g;
-            if base_k >= WIDTH {
+            if base_k >= b.width {
                 break;
             }
             let y1 = 2 * base_k as i32;
             let z_lane = 8 * g as i32;
-            // Need a2 at z_lane+4 if `base_k + 1 < WIDTH`
-            if base_k + 1 < WIDTH {
+            // Need a2 at z_lane+4 if `base_k + 1 < b.width`
+            if base_k + 1 < b.width && !(wide && g == 12) {
                 b.dust((xa, y1 + 1, z_lane + 3), &net)?;
                 b.dust((xa, y1 + 2, z_lane + 4), &net)?;
             }
-            // Need next lane g+1 at z_lane+10 if `base_k + 2 < WIDTH`
-            if base_k + 2 < WIDTH {
+            // Need next lane g+1 at z_lane+10 if `base_k + 2 < b.width`
+            if base_k + 2 < b.width && g + 1 < groups {
                 b.dust((xa, y1 + 2, z_lane + 5), &net)?;
                 if g % 2 == 0 {
                     b.on((xa, y1 + 2, z_lane + 6), &repeater("north"))?;
@@ -773,11 +838,11 @@ fn generate() -> Result<Tile, HdlError> {
     }
 
     // -------------------------------------------------------------------------
-    // 3. `b[0..32]` Z-fanout at x = 2 (period 8 so power >= 7 at EVERY tap & drop!),
+    // 3. `b[0..32]` Z-fanout at x = 2 with a short terminal segment,
     //    tapping `b[2g]` at `z = 8*g + 3` (`b1`), `b[2g+1]` at `z = 8*g + 6` (`b2`) AND
     //    (for `g < 15`) `z = 8*(g+1) + 0` (`b0` of group `g + 1`).
     // -------------------------------------------------------------------------
-    for j in 0..WIDTH {
+    for j in 0..inputs {
         let yj = 2 * j as i32;
         let b_net = format!("b_{j}");
         let g = j / 2;
@@ -787,7 +852,7 @@ fn generate() -> Result<Tile, HdlError> {
         // - odd j = 2g+1: reaches z = 8*g + 6 (`b2` of group g) and if g+1 < 16, z = 8*(g+1) (`b0` of group g+1)
         let z_end = if !is_odd {
             8 * g as i32 + 3
-        } else if g + 1 < GROUPS {
+        } else if g + 1 < groups {
             8 * (g + 1) as i32
         } else {
             8 * g as i32 + 6
@@ -797,15 +862,21 @@ fn generate() -> Result<Tile, HdlError> {
         } else {
             8 * g as i32 + 6
         };
-        let z_tap2 = (is_odd && g + 1 < GROUPS).then_some(8 * (g + 1) as i32);
+        let z_tap2 = (is_odd && g + 1 < groups).then_some(8 * (g + 1) as i32);
 
-        b.on((1, yj, 0), &repeater("west"))?;
-        // Walk from z = 0..=z_end at x = 2, placing TREAD under tap points (so dust can step down to x=3)
-        // and repeaters every 8 blocks (avoiding tap points!).
+        b.on((1, yj, bz), &repeater("west"))?;
+        // Use conductive treads where the dust drops down to x=3.
         let mut since_rep = 0i32;
-        for z in 0..=z_end {
+        for z in bz..=z_end {
             let is_tap = z == z_tap1 || z_tap2 == Some(z);
-            if !is_tap && since_rep >= 7 && z < z_end {
+            // Keep the final decoder tap within seven dust. The long
+            // untapped prefix can take the full fifteen-cell span.
+            let refresh = if linear {
+                since_rep >= 7
+            } else {
+                since_rep >= 15 || (z == z_end - 7 && since_rep > 0)
+            };
+            if !is_tap && refresh && z < z_end {
                 b.on((2, yj, z), &repeater("north"))?;
                 since_rep = 0;
             } else if is_tap {
@@ -829,7 +900,7 @@ fn generate() -> Result<Tile, HdlError> {
     const X_ST_NEG: i32 = 25; // Column A: 24/25, Column B: 27/28
     const X_XOR: i32 = 26; // ha_south(26, 2k, z0 + 2) -> PP_g[k] rep at (30, 2k, z0 + 3)
 
-    for g in 0..GROUPS {
+    for g in 0..groups {
         let z0 = 8 * g as i32;
         let y_base = 4 * g as i32;
         let y_lo = y_base - 4;
@@ -844,6 +915,23 @@ fn generate() -> Result<Tile, HdlError> {
             b.dust((6, y_lo, z0), &b0_net)?;
         }
 
+        // The unsigned top digit is 00:b23, so its magnitude is A or zero.
+        if wide && g == 12 {
+            b.on((7, y_lo, z0), &repeater("west"))?;
+            b.dust((8, y_lo, z0), "top_select")?;
+            b.dust((8, y_lo, z0 + 1), "top_select")?;
+            b.on((9, y_lo, z0 + 1), &repeater("west"))?;
+            b.dust((10, y_lo, z0 + 1), "top_select")?;
+            b.on((11, y_lo, z0 + 1), &repeater("west"))?;
+            b.put((12, y_lo, z0 + 1), SOLID)?;
+            b.put((13, y_lo, z0 + 1), WALL_TORCH_EAST)?;
+            b.dust((14, y_lo, z0 + 1), "ns1_12")?;
+            for x in 14..=18 {
+                b.dust((x, y_lo + (x - 15).max(0), z0), "ns1_12")?;
+            }
+            b.vertical_stair_1z_compact(X_ST1, z0, 24, inputs, "ns1_12")?;
+            continue;
+        }
         // Drop b1 (`b[2g]` at z0+3, y = 4g) 2 treads to y_hi = 4g-2 (x = 3..4):
         // - North detour at y_hi along z0+2 (`x = 4..6`) -> (6, y_hi, z0+3) for d21 = b1 ^ b2
         // - Drop 2 more treads along z0+3 (`x = 5..6`) to y_lo = 4g-4 for s1 = b0 ^ b1
@@ -882,7 +970,7 @@ fn generate() -> Result<Tile, HdlError> {
         b.dust((16, y_lo + 1, z0), &ns1_net)?;
         b.dust((17, y_lo + 2, z0), &ns1_net)?;
         b.dust((18, y_lo + 3, z0), &ns1_net)?;
-        b.vertical_stair_1z_compact(X_ST1, z0, 2 * g, &ns1_net)?;
+        b.vertical_stair_1z_compact(X_ST1, z0, 2 * g, inputs, &ns1_net)?;
 
         // 2) d21 = b1 ^ b2 at y_hi (z0 + 3..6, x = 8..12 -> rep at (12, y_hi, z0 + 4))
         // Starting at x = 8 keeps d21's dust strip (x = 9) |dx| = 2 clear of b2's drop at (7, y_lo+1, z0+5)!
@@ -906,7 +994,7 @@ fn generate() -> Result<Tile, HdlError> {
         b.dust((16, y_hi, z0 + 6), &ns2_net)?;
         b.dust((17, y_hi, z0 + 6), &ns2_net)?;
         b.dust((18, y_hi + 1, z0 + 6), &ns2_net)?;
-        b.vertical_stair_1z_compact(X_ST1, z0 + 6, 2 * g, &ns2_net)?;
+        b.vertical_stair_1z_compact(X_ST1, z0 + 6, 2 * g, inputs + 1, &ns2_net)?;
 
         // 3) `neg = b2` runs east at y_lo along z0+6 (x = 9..19), turns north to z0+0 at x = 19,
         //    then climbs to `X_ST_NEG = 25` (g < 15) or directly to `y = 62` (g == 15).
@@ -926,7 +1014,7 @@ fn generate() -> Result<Tile, HdlError> {
             b.dust((22, y_lo + 1, z0), &neg_net)?;
             b.dust((23, y_lo + 2, z0), &neg_net)?;
             b.dust((24, y_lo + 3, z0), &neg_net)?;
-            b.vertical_stair_1z_compact(X_ST_NEG, z0, 2 * g, &neg_net)?;
+            b.vertical_stair_1z_compact(X_ST_NEG, z0, 2 * g, b.width, &neg_net)?;
         } else {
             // Group 15 (k = 30, 31): neg_15 arrives at (19, 56, 120) with power 9;
             // climb 6 steps (20, 57)..(25, 62) -> arrives at (25, 62, 120) with power 3 -> SUBTRACT(26, 62, 120).
@@ -944,9 +1032,9 @@ fn generate() -> Result<Tile, HdlError> {
     //    - `PP_g[k] = mag ^ neg` via `ha_south(X_XOR = 26, 2k, z0 + 2)` -> rep at `(30, 2k, z0 + 3)`
     //    - Special group 15 (`k = 30, 31`): absorbs `neg_15` mod `2^32` directly!
     // -------------------------------------------------------------------------
-    for g in 0..GROUPS {
+    for g in 0..groups {
         let z0 = 8 * g as i32;
-        for k in (2 * g)..WIDTH {
+        for k in (2 * g)..b.width {
             let y = 2 * k as i32;
             let idx = k - 2 * g;
             let on_b = (idx / 4) % 2 == 1;
@@ -954,22 +1042,43 @@ fn generate() -> Result<Tile, HdlError> {
             let i1 = idx;
             let a1_net = format!("a1_{g}_{k}");
             let z_a1 = z0 + 2;
-            if i1 % 2 == 0 {
-                b.on((X_AE + 1, y, z_a1), &repeater("west"))?;
-                b.dust((X_AE + 2, y, z_a1), &a1_net)?;
-                b.on((X_AO, y, z_a1), &repeater("west"))?;
-                for x in (X_AO + 1)..x_and {
-                    b.dust((x, y, z_a1), &a1_net)?;
+            if wide && idx > 24 {
+                // Above the shifted operand only the Booth sign extends.
+                let x = if on_b { 27 } else { 25 };
+                b.on((x, y, z0 + 1), &repeater("north"))?;
+                b.dust((x, y, z0 + 2), &format!("neg_tap_{g}_{k}"))?;
+                for dx in x..=29 {
+                    b.dust((dx, y, z0 + 3), &format!("neg_tap_{g}_{k}"))?;
                 }
-            } else {
-                b.on((X_AO + 1, y, z_a1), &repeater("west"))?;
-                for x in (X_AO + 2)..x_and {
-                    b.dust((x, y, z_a1), &a1_net)?;
-                }
+                b.on((30, y, z0 + 3), &repeater("west"))?;
+                continue;
             }
-            b.on((x_and, y, z0 + 1), &repeater("north"))?;
-            b.on((x_and, y, z_a1), SUBTRACT)?;
-
+            if idx < inputs {
+                if i1 % 2 == 0 {
+                    b.on((X_AE + 1, y, z_a1), &repeater("west"))?;
+                    b.dust((X_AE + 2, y, z_a1), &a1_net)?;
+                    b.on((X_AO, y, z_a1), &repeater("west"))?;
+                    for x in (X_AO + 1)..x_and {
+                        b.dust((x, y, z_a1), &a1_net)?;
+                    }
+                } else {
+                    b.on((X_AO + 1, y, z_a1), &repeater("west"))?;
+                    for x in (X_AO + 2)..x_and {
+                        b.dust((x, y, z_a1), &a1_net)?;
+                    }
+                }
+                b.on((x_and, y, z0 + 1), &repeater("north"))?;
+                b.on((x_and, y, z_a1), SUBTRACT)?;
+            }
+            if wide && g == 12 {
+                let name = format!("top_{k}");
+                b.dust((x_and + 1, y, z0 + 2), &name)?;
+                for x in x_and + 1..=29 {
+                    b.dust((x, y, z0 + 3), &name)?;
+                }
+                b.on((30, y, z0 + 3), &repeater("west"))?;
+                continue;
+            }
             let has_a2 = k > 2 * g;
             if has_a2 {
                 let i2 = k - 2 * g - 1;
@@ -1041,12 +1150,20 @@ fn generate() -> Result<Tile, HdlError> {
             };
 
             // `PP_g[k] = mag ^ neg` leaves via repeater at `(30, y, z0 + 3)`.
-            b.ha_south(X_XOR, y, z0 + 2, emit_a_rep, true, false, &format!("pp_{g}_{k}"))?;
+            b.ha_south(
+                X_XOR,
+                y,
+                z0 + 2,
+                emit_a_rep,
+                true,
+                false,
+                &format!("pp_{g}_{k}"),
+            )?;
         }
 
         // For `g < 15` with `g % 4 != 3`, tap hot-1 `neg_g` east from `(X_ST_NEG = 25, y = 4g, z0)`
         // to `x = 30`. For `g = 3, 7, 11`, tap south along `z0 + 6` (`z = 30, 62, 94`).
-        if g < 15 {
+        if g < 15 && !(wide && g == 12) {
             let y_lsb = 4 * g as i32;
             let hot_net = format!("hot_{g}");
             if g % 4 != 3 {
@@ -1076,14 +1193,15 @@ fn generate() -> Result<Tile, HdlError> {
     //    Funnel PPG->S1 starts turns at x = 31..35 (|dx| >= 3 clear of x = 28) into X_S1 = 36!
     // -------------------------------------------------------------------------
     const X_S1: i32 = 36;
-    const Z0_S1: [i32; 4] = [8, 36, 72, 100];
-    let mut s1_out: Vec<Vec<(bool, Option<String>)>> = vec![vec![(false, None); WIDTH]; 4];
-    for c in 0..4 {
+
+    let mut s1_out: Vec<Vec<(bool, Option<String>)>> = vec![vec![(false, None); b.width]; 4];
+    for c in 0..if wide { 3 } else { 4 } {
         let z_base = 32 * c as i32;
-        let z0_dst = Z0_S1[c];
+        let upper = c % 2 == 0 && (linear || c == 0);
+        let z0_dst = z_base + if upper { 8 } else { 4 };
         let min_bit = 8 * c;
         let z_dst = [z0_dst + 1, z0_dst + 4, z0_dst + 6, z0_dst + 8];
-        for bit in min_bit..WIDTH {
+        for bit in min_bit..b.width {
             let y = 2 * bit as i32;
             let g0 = 4 * c;
             let g1 = 4 * c + 1;
@@ -1094,12 +1212,22 @@ fn generate() -> Result<Tile, HdlError> {
             let (z_src, nets, x_turn): ([Option<i32>; 4], [String; 4], [i32; 4]) = match rel {
                 0 => (
                     [Some(z_base), Some(z_base + 3), None, None],
-                    [format!("hot_{g0}"), format!("pp_{g0}_{bit}_out"), String::new(), String::new()],
+                    [
+                        format!("hot_{g0}"),
+                        format!("pp_{g0}_{bit}_out"),
+                        String::new(),
+                        String::new(),
+                    ],
                     [33, 31, 31, 33],
                 ),
                 1 => (
                     [Some(z_base + 3), None, None, None],
-                    [format!("pp_{g0}_{bit}_out"), String::new(), String::new(), String::new()],
+                    [
+                        format!("pp_{g0}_{bit}_out"),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                    ],
                     [31, 31, 31, 31],
                 ),
                 2 => (
@@ -1110,7 +1238,7 @@ fn generate() -> Result<Tile, HdlError> {
                         format!("pp_{g1}_{bit}_out"),
                         String::new(),
                     ],
-                    if c % 2 == 0 {
+                    if upper {
                         [35, 33, 31, 35]
                     } else {
                         [31, 31, 31, 31]
@@ -1139,7 +1267,7 @@ fn generate() -> Result<Tile, HdlError> {
                         format!("hot_{g2}"),
                         format!("pp_{g2}_{bit}_out"),
                     ],
-                    if c % 2 == 0 {
+                    if upper {
                         [33, 31, 31, 33]
                     } else {
                         [31, 31, 33, 35]
@@ -1153,7 +1281,7 @@ fn generate() -> Result<Tile, HdlError> {
                         format!("pp_{g2}_{bit}_out"),
                         String::new(),
                     ],
-                    if c % 2 == 0 {
+                    if upper {
                         [33, 31, 31, 33]
                     } else {
                         [31, 31, 33, 33]
@@ -1172,7 +1300,7 @@ fn generate() -> Result<Tile, HdlError> {
                         format!("pp_{g2}_{bit}_out"),
                         format!("pp_{g3}_{bit}_out"),
                     ],
-                    if c % 2 == 0 {
+                    if upper {
                         [33, 31, 31, 33]
                     } else {
                         [31, 31, 33, 35]
@@ -1191,7 +1319,9 @@ fn generate() -> Result<Tile, HdlError> {
             )?;
 
             let tag = format!("s1_g{c}_b{bit}");
-            if rel == 0 {
+            if !linear {
+                s1_out[c][bit] = folded::elbow(&mut b, X_S1, z0_dst, c, bit)?;
+            } else if rel == 0 {
                 b.passthrough_slice(X_S1, z0_dst, bit, true, &tag)?;
                 s1_out[c][bit] = (true, Some(format!("{tag}_pass_c")));
             } else if rel == 1 {
@@ -1204,7 +1334,7 @@ fn generate() -> Result<Tile, HdlError> {
             }
         }
 
-        if c < 3 {
+        if c < 3 && linear {
             let g3 = 4 * c + 3;
             let y_h = 2 * (8 * c + 6) as i32;
             let z_h = z_base + 30;
@@ -1216,6 +1346,13 @@ fn generate() -> Result<Tile, HdlError> {
         }
     }
 
+    Ok((b, s1_out))
+}
+
+fn generate() -> Result<Tile, HdlError> {
+    let (mut b, s1_out) = booth_quads(Floorplan::Linear)?;
+    const X_S1: i32 = 36;
+    const Z0_S1: [i32; 4] = [8, 36, 72, 100];
     // Stage 2 (`X_S2 = X_S1 + 29 = 65`, 2 compressors `g = 0..1`, `z0 = [11, 75]`)
     const X_S2: i32 = X_S1 + 29; // 65
     let mut s2_out: Vec<Vec<(bool, Option<String>)>> = vec![vec![(false, None); WIDTH]; 2];
@@ -1269,8 +1406,7 @@ fn generate() -> Result<Tile, HdlError> {
                 s2_out[g][bit] = (true, cl.as_ref().map(|_| format!("{tag}_pass_c")));
             } else {
                 b.compressor_4to2(X_S2, z0_dst, bit, bit > hot_bit, &tag)?;
-                let carry_in =
-                    (bit > hot_bit).then(|| format!("s2_g{g}_b{}_carry_up", bit - 1));
+                let carry_in = (bit > hot_bit).then(|| format!("s2_g{g}_b{}_carry_up", bit - 1));
                 s2_out[g][bit] = (true, carry_in);
             }
         }
@@ -1330,37 +1466,58 @@ fn generate() -> Result<Tile, HdlError> {
     }
 
     // -------------------------------------------------------------------------
-    // 7. Final 32-bit Fast Carry-Lookahead Adder (X_CPA = X_S3 + 27 = 121, Z_CPA = 18)
-    // -------------------------------------------------------------------------
-    const X_CPA: i32 = X_S3 + 27; // 121
-    const Z_CPA: i32 = Z0_S3 + 4; // 18
-    for bit in 0..WIDTH {
-        let y = 2 * bit as i32;
-        let s_net = format!("s3_g0_b{bit}_sum");
-        b.dust((X_S3 + 24, y, Z_CPA), &s_net)?;
-        b.dust((X_S3 + 25, y, Z_CPA), &s_net)?;
+    finish_product(&mut b, &s3_out, Floorplan::Linear)?;
+    Ok(b.tile)
+}
 
-        if let Some(ref c_net) = s3_out[bit].1 {
-            b.dust((X_S3 + 24, y, Z_CPA + 4), c_net)?;
-            b.dust((X_S3 + 24, y, Z_CPA + 3), c_net)?;
-            b.dust((X_S3 + 25, y, Z_CPA + 3), c_net)?;
+// Common 32-bit prefix carry and gated result slice. Local coordinates
+// match the east-running version. The folded variant turns this whole
+// slice with its compressor and brings enable directly from below.
+fn finish_product(
+    b: &mut Builder,
+    s3_out: &[(bool, Option<String>)],
+    layout: Floorplan,
+) -> Result<(), HdlError> {
+    let front = layout == Floorplan::Linear;
+    const X_S3: i32 = 94;
+
+    let x_cpa = if front { 121 } else { 126 };
+    let z_cpa = if front { 18 } else { 14 };
+    if front {
+        for bit in 0..b.width {
+            let y = 2 * bit as i32;
+            let s_net = format!("s3_g0_b{bit}_sum");
+            b.dust((X_S3 + 24, y, z_cpa), &s_net)?;
+            b.dust((X_S3 + 25, y, z_cpa), &s_net)?;
+
+            if let Some(ref c_net) = s3_out[bit].1 {
+                b.dust((X_S3 + 24, y, z_cpa + 4), c_net)?;
+                b.dust((X_S3 + 24, y, z_cpa + 3), c_net)?;
+                b.dust((X_S3 + 25, y, z_cpa + 3), c_net)?;
+            }
         }
+    } else {
+        folded::adder_entry(b, s3_out)?;
     }
-    b.final_cpa(X_CPA, Z_CPA)?;
-    for bit in 0..WIDTH - 1 {
+    b.final_cpa(
+        x_cpa,
+        z_cpa,
+        layout == Floorplan::Sync || layout == Floorplan::Wide,
+    )?;
+    for bit in 0..b.width - 1 {
         if let Some(ref c_net) = s3_out[bit].1 {
             let y = 2 * bit as i32;
             for z in 4..=6 {
                 b.tile
                     .build
                     .labels
-                    .insert((X_CPA - 2, y, Z_CPA + z), c_net.clone());
+                    .insert((x_cpa - 2, y, z_cpa + z), c_net.clone());
             }
             for x in -1..=1 {
                 b.tile
                     .build
                     .labels
-                    .insert((X_CPA + x, y, Z_CPA + 6), c_net.clone());
+                    .insert((x_cpa + x, y, z_cpa + 6), c_net.clone());
             }
         }
     }
@@ -1368,37 +1525,53 @@ fn generate() -> Result<Tile, HdlError> {
     // -------------------------------------------------------------------------
     // 8. Writeback Enable (`en`) Distribution & Output Gate (`y = y_raw & en`)
     // -------------------------------------------------------------------------
-    const Z_OUT: i32 = Z_CPA + 3; // 21
-    const X_EN_Z: i32 = X_CPA + 12; // 133
-    const X_GATE: i32 = X_EN_Z + 9; // 142
-    const Z_EN_STAIR: i32 = Z_OUT - 2; // 19
+    if layout == Floorplan::Wide {
+        for k in 0..48 {
+            for x in x_cpa + 16..=x_cpa + 22 {
+                b.dust((x, k * 2, z_cpa + 3), &format!("cpa_b{k}_p2_p"))?;
+            }
+        }
+        return Ok(());
+    }
+    let z_out: i32 = z_cpa + 3;
+    let x_en_z: i32 = x_cpa + 12;
+    let x_gate: i32 = x_en_z + 9;
+    let z_en_stair: i32 = z_out - 2;
 
-    b.on((1, 0, -6), &repeater("west"))?;
-    b.flat_east(2, X_EN_Z - 3, 0, -6, "en_bus")?;
-    b.tread_dust((X_EN_Z - 2, 0, -6), "en_bus")?;
-    b.tread_dust((X_EN_Z - 1, -1, -6), "en_bus")?;
-    b.tread_dust((X_EN_Z, -2, -6), "en_bus")?;
-    b.on((X_EN_Z, -2, -5), &repeater("north"))?;
-    b.flat_z_period(X_EN_Z, -2, -4, Z_EN_STAIR, false, 12, "en_bus")?;
-    b.on((X_EN_Z + 1, -2, Z_EN_STAIR), &repeater("west"))?;
-    b.put((X_EN_Z + 2, -2, Z_EN_STAIR), SOLID)?;
-    b.put((X_EN_Z + 3, -2, Z_EN_STAIR), WALL_TORCH_EAST)?;
-    b.on((X_EN_Z + 4, -2, Z_EN_STAIR), &repeater("west"))?;
-    b.dust((X_EN_Z + 5, -2, Z_EN_STAIR), "nen_stair")?;
-    b.dust((X_EN_Z + 6, -1, Z_EN_STAIR), "nen_stair")?;
-    b.vertical_stair_1z(X_EN_Z + 7, Z_EN_STAIR, 0, "nen_stair")?;
+    if front {
+        b.on((1, 0, -6), &repeater("west"))?;
+        b.flat_east(2, x_en_z - 3, 0, -6, "en_bus")?;
+        b.tread_dust((x_en_z - 2, 0, -6), "en_bus")?;
+        b.tread_dust((x_en_z - 1, -1, -6), "en_bus")?;
+        b.tread_dust((x_en_z, -2, -6), "en_bus")?;
+        b.on((x_en_z, -2, -5), &repeater("north"))?;
+        b.flat_z_period(x_en_z, -2, -4, z_en_stair, false, 12, "en_bus")?;
+    } else {
+        b.pin("en", (x_en_z, -2, z_en_stair))?;
+    }
+    b.on((x_en_z + 1, -2, z_en_stair), &repeater("west"))?;
+    b.put((x_en_z + 2, -2, z_en_stair), SOLID)?;
+    b.put((x_en_z + 3, -2, z_en_stair), WALL_TORCH_EAST)?;
+    b.on((x_en_z + 4, -2, z_en_stair), &repeater("west"))?;
+    b.dust((x_en_z + 5, -2, z_en_stair), "nen_stair")?;
+    b.dust((x_en_z + 6, -1, z_en_stair), "nen_stair")?;
+    b.vertical_stair_1z(x_en_z + 7, z_en_stair, 0, "nen_stair")?;
 
-    for bit in 0..WIDTH {
+    for bit in 0..b.width {
         let y = 2 * bit as i32;
         let raw_net = format!("cpa_b{bit}_p2_p");
-        for x in (X_CPA + 16)..(X_GATE - 1) {
-            b.dust((x, y, Z_OUT), &raw_net)?;
+        for x in (x_cpa + 16)..(x_gate - 1) {
+            b.dust((x, y, z_out), &raw_net)?;
         }
-        b.on((X_GATE - 1, y, Z_OUT), &repeater("west"))?;
-        b.on((X_GATE, y, Z_OUT - 1), &repeater("north"))?;
-        b.on((X_GATE, y, Z_OUT), SUBTRACT)?;
-        b.on((X_GATE + 1, y, Z_OUT), &repeater("west"))?;
-        let out_p = (X_GATE + 2, y, Z_OUT);
+        b.on((x_gate - 1, y, z_out), &repeater("west"))?;
+        b.on((x_gate, y, z_out - 1), &repeater("north"))?;
+        b.on((x_gate, y, z_out), SUBTRACT)?;
+        if !front {
+            b.dust((x_gate + 1, y, z_out), &format!("y_{bit}"))?;
+            continue;
+        }
+        b.on((x_gate + 1, y, z_out), &repeater("west"))?;
+        let out_p = (x_gate + 2, y, z_out);
         b.dust(out_p, &format!("y_{bit}"))?;
         b.tile
             .outputs
@@ -1407,5 +1580,31 @@ fn generate() -> Result<Tile, HdlError> {
             .push(out_p);
     }
 
-    Ok(b.tile)
+    Ok(())
+}
+
+#[path = "mul32_folded.rs"]
+mod folded;
+pub use folded::FoldedMul32;
+
+/// Full unsigned 24 by 24 significand multiplier with a 48-bit product.
+#[derive(Default, Debug, Clone, Copy)]
+pub struct Mul24;
+impl Mul24 {
+    /// Game ticks between an input change and the aligned product.
+    pub const LATENCY_GT: usize = 166;
+    /// Minimum supported spacing between consecutive input words, in game ticks.
+    pub const INTERVAL_GT: usize = 6;
+
+    /// Construct a combinational multiplier.
+    pub fn new() -> Self {
+        Self
+    }
+    /// Build the full precision product and matched physical Booth tree.
+    pub fn build(self) -> Result<Hardware, HdlError> {
+        Hardware::new(
+            crate::hardware::Multiplier::new().word_width(24).build()?,
+            folded::wide,
+        )
+    }
 }

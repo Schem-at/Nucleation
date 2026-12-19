@@ -3,10 +3,12 @@
 
 #[allow(dead_code)]
 mod board;
+mod compute;
 #[allow(dead_code)]
 mod decode;
 mod isa;
 mod microcode;
+mod mmio;
 #[cfg(feature = "mc-tick")]
 #[allow(dead_code)]
 mod run;
@@ -19,9 +21,14 @@ use sim_model::{verify_all_ops, FpuSim};
 
 const HELP: &str = "\
 fpu_ieee754 [OPTIONS]
+  --control              Plan the independent control and ROM layer
+  --compute-baseline     Plan the same compute graph with the generic placer
+  --compute              Plan the compute layer alone, with external control contacts
   --drc                  Synthesize full FPU via AutoBoardPlanner, print report, assert 0 DRC
+  --smoke                Run one physical MMIO transaction per opcode
   --verify               Run cycle-by-cycle physical mc-tick verification of all 8 IEEE-754 ops
                          (requires --features mc-tick; use --release for fast simulation)
+  --panel FILE.js        Export a Studio control panel for this exact schematic
   --export FILE.schem    Export the synthesized FPU board as a Sponge Schematic v2 (.schem) file
   --period GT            Clock period in game ticks for --verify (default: 700)
   --help                 Show this help message
@@ -84,8 +91,11 @@ fn run_software_compliance() {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut layer = None;
     let mut do_drc = false;
     let mut do_verify = false;
+    let mut smoke = false;
+    let mut panel_path = None;
     let mut export_path: Option<String> = None;
     let mut period_gt: u64 = DEFAULT_PERIOD_GT as u64;
 
@@ -96,8 +106,19 @@ fn main() {
                 println!("{HELP}");
                 return;
             }
+            "--compute" | "--control" | "--compute-baseline" => {
+                assert!(
+                    layer.replace(args[i].as_str()).is_none(),
+                    "select only one layer"
+                );
+            }
             "--drc" => do_drc = true,
+            "--smoke" => smoke = true,
             "--verify" => do_verify = true,
+            "--panel" => {
+                i += 1;
+                panel_path = Some(args.get(i).expect("--panel needs an output path"));
+            }
             "--export" => {
                 i += 1;
                 export_path = Some(
@@ -122,14 +143,25 @@ fn main() {
         i += 1;
     }
 
-    if !do_drc && !do_verify && export_path.is_none() {
+    if let Some(layer) = layer {
+        assert!(!do_verify, "use --smoke for compute-only verification");
+        compute::plan(
+            layer,
+            export_path.as_deref(),
+            panel_path.map(|v| v.as_str()),
+            smoke,
+        )
+        .unwrap();
+        return;
+    }
+    if !do_drc && !do_verify && !smoke && export_path.is_none() && panel_path.is_none() {
         run_software_compliance();
         return;
     }
 
     // Synthesize the complete physical IEEE-754 FPU board through `AutoBoardPlanner`.
     let (board, rom) =
-        build_fpu_board(PlanObjective::Speed).expect("AutoBoardPlanner synthesis failed");
+        build_fpu_board(PlanObjective::Balanced).expect("AutoBoardPlanner synthesis failed");
     println!("=== IEEE-754 binary32 FPU AutoBoardPlanner Synthesis ===");
     println!(
         "uROM: {} words | cROM: {} words | Macros: {}",
@@ -149,6 +181,39 @@ fn main() {
         board.drc_issues.len()
     );
 
+    if let Some(path) = panel_path {
+        let lo = board.tile.build.bounds().0;
+        let mut pins = std::collections::BTreeMap::new();
+        for (key, name) in [
+            ("data", "inp.args.data"),
+            ("addr", "inp.args.write_addr"),
+            ("we", "inp.args.enable"),
+            ("wclk", "inp.args.clk"),
+            ("clk", "ctl_hub.clk"),
+            ("reset", "ctl_hub.reset"),
+            ("status", "y_reg.read.sel"),
+            ("bus", "y_reg.read.y"),
+            ("done", "done_reg.q"),
+            ("pc", "pc_reg.q"),
+        ] {
+            let points = board
+                .tile
+                .inputs
+                .get(name)
+                .or_else(|| board.tile.outputs.get(name))
+                .unwrap();
+            pins.insert(
+                key,
+                points
+                    .iter()
+                    .map(|&(x, y, z)| [x - lo.0, y - lo.1, z - lo.2])
+                    .collect::<Vec<_>>(),
+            );
+        }
+        let script = include_str!("studio.js").replace("__PINS__", &format!("{pins:?}"));
+        std::fs::write(path, script).expect("panel export failed");
+    }
+
     if let Some(ref path) = export_path {
         let bytes = export_schem(&board, path).expect("schematic export failed");
         println!(
@@ -157,10 +222,10 @@ fn main() {
         );
     }
 
-    if do_verify {
+    if do_verify || smoke {
         #[cfg(feature = "mc-tick")]
         {
-            run::verify_physical_suite(board, rom, period_gt)
+            run::verify_physical_suite(board, rom, period_gt, !do_verify)
                 .expect("Physical mc-tick FPU verification failed");
         }
         #[cfg(not(feature = "mc-tick"))]

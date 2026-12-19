@@ -39,3 +39,7 @@ harness = false
 [[example]]
 name = "word_loop"
 required-features = ["mc-tick"]
+
+[[example]]
+name = "mul32_pulse"
+required-features = ["mc-tick"]

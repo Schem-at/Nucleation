@@ -463,6 +463,70 @@ impl TileBuilder {
 // 1. ClockResetHub: External Top-Level Clock & Reset Lever Hub
 // ============================================================================
 
+/// Turn the parallel RAM taps east, keeping one clear lane between
+/// words. Only the three low bits of the opcode need to leave the bank.
+pub fn build_mmio_args() -> Result<Tile, HdlError> {
+    let mut b = TileBuilder::new("minecraft:cyan_concrete");
+    b.tile = nucleation_hdl::hardware::Memory::ram()
+        .depth(3)
+        .word_width(32)
+        .parallel_outputs()
+        .build()?
+        .tile()?;
+    for (name, lane, width) in [("q0", 18, 32), ("q1", 14, 32), ("q2", 8, 3)] {
+        let taps = b.tile.outputs.remove(name).unwrap();
+        for (x, y, z) in taps.into_iter().take(width) {
+            let net = format!("{name}_{y}");
+            b.on_solid((x, y, z + 1), &repeater("north"))?;
+            b.flat_z(x, y, z + 2, lane, &net)?;
+            b.on_solid((x + 1, y, lane), &repeater("west"))?;
+            b.flat_x(x + 2, 18, y, lane, &net)?;
+            b.output(name, (18, y, lane));
+        }
+    }
+    Ok(b.tile)
+}
+
+/// Abut the staging registers to the input mux instead of routing
+/// another 67 wires through the shared execution channels.
+pub fn build_mmio_input() -> Result<Tile, HdlError> {
+    let mut b = TileBuilder::new("minecraft:cyan_concrete");
+    b.tile = build_inp_mux32()?;
+    let bank = BoardRouter::mirror(build_mmio_args()?, 1, -1);
+    b.tile.place("args", &bank, (-20, 0, 18))?;
+    for (port, word) in [("a", "args.q0"), ("b", "args.q1"), ("op", "args.q2")] {
+        let levers = b.tile.inputs.remove(port).unwrap();
+        let taps = b.tile.outputs.remove(word).unwrap();
+        assert_eq!(levers.len(), taps.len());
+        for (pin, (x, y, z)) in levers.into_iter().zip(taps) {
+            assert_eq!(pin, (x + 1, y, z));
+            b.tile.build.cells.remove(&pin);
+            b.on_solid(pin, &repeater("west"))?;
+        }
+    }
+    Ok(b.tile)
+}
+
+/// Keep the 32 result bits local. Only DONE crosses the board to this
+/// read port. Remove the unused upper status inputs so they stay zero.
+pub fn build_mmio_result() -> Result<Tile, HdlError> {
+    use nucleation_hdl::hardware::{PipelineReg, WordMux};
+    let mut b = TileBuilder::new("minecraft:light_blue_concrete");
+    b.tile = PipelineReg::new(32).with_stall().build()?.tile()?;
+    let mux = WordMux::new(32).build()?.tile()?;
+    b.tile.place("read", &BoardRouter::mirror(mux, 1, -1), (10, 0, 0))?;
+    for (x, y, z) in b.tile.inputs.remove("read.a").unwrap() {
+        b.tile.build.cells.remove(&(x, y, z));
+        b.flat_x(4, x - 1, y, z, &format!("q_{}", y / 2))?;
+        b.on_solid((x, y, z), &repeater("west"))?;
+    }
+    let status = b.tile.inputs.get_mut("read.b").unwrap();
+    for p in status.drain(1..) {
+        b.tile.build.cells.remove(&p);
+    }
+    Ok(b.tile)
+}
+
 /// Tiny external control hub exposing top-level `clk` and `reset` input levers and buffered
 /// `clk_out` / `reset_out` outputs so [`nucleation_hdl::AutoBoardPlanner`] can route the entire
 /// clock and reset fanout trees declaratively.

@@ -639,6 +639,28 @@ mod tests {
     use crate::microcode::build_fpu_rom;
 
     #[test]
+    fn alignment_cutoff_and_half_ulp() {
+        let sim = FpuSim::new(build_fpu_rom());
+        for exp in 25u32..=254 {
+            for gap in 23..=26.min(exp) {
+                for fa in [0, 1, 0x7fffff] {
+                    for fb in [0, 1, 0x7fffff] {
+                        let a = exp << 23 | fa;
+                        let b = (exp - gap) << 23 | fb;
+                        for (x,y) in [(a,b),(b,a)] {
+                            for op in [Op::FAdd, Op::FSub] {
+                                assert_eq!(sim.run(op,x,y).y,reference_bits(op,x,y));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(sim.run(Op::FAdd, 1f32.to_bits(), 1).cycles < 30);
+        assert!(sim.run(Op::FDiv, 1f32.to_bits(), 2f32.to_bits()).cycles < 80);
+    }
+
+    #[test]
     fn rom_fits_hardware_budget() {
         let rom = build_fpu_rom();
         println!(

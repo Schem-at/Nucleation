@@ -258,6 +258,11 @@ impl Asm {
         }
     }
 
+    /// Address of the next instruction.
+    pub fn pc(&self) -> u16 {
+        self.insns.len() as u16
+    }
+
     /// Define a label at the current instruction PC.
     pub fn label(&mut self, name: &str) {
         let pc = self.insns.len();

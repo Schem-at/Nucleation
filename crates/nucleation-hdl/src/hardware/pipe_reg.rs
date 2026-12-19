@@ -72,6 +72,7 @@ pub struct PipelineReg {
     width: usize,
     stall: bool,
     flush: bool,
+    matched: bool,
 }
 
 impl Default for PipelineReg {
@@ -87,6 +88,7 @@ impl PipelineReg {
             width,
             stall: false,
             flush: false,
+            matched: false,
         }
     }
 
@@ -99,6 +101,13 @@ impl PipelineReg {
     /// Enable the `flush[1]` input port (clears `q` to `0` on next rising `clk` when `flush == 1`).
     pub fn with_flush(mut self) -> Self {
         self.flush = true;
+        self
+    }
+
+    /// Match the clock path to each storage bit using the existing lock repeaters
+    /// and a wider clock fanout where necessary. The data ports do not move.
+    pub fn with_matched_clock(mut self) -> Self {
+        self.matched = true;
         self
     }
 
@@ -148,13 +157,17 @@ impl PipelineReg {
                 None => d[i],
             };
             let nx = match stall_bit {
-                Some(st) => c.lut(&format!("next_{i}"), [after_flush, q[i], st], |[df, qi, s]| {
-                    if s {
-                        qi
-                    } else {
-                        df
-                    }
-                })?,
+                Some(st) => c.lut(
+                    &format!("next_{i}"),
+                    [after_flush, q[i], st],
+                    |[df, qi, s]| {
+                        if s {
+                            qi
+                        } else {
+                            df
+                        }
+                    },
+                )?,
                 None => after_flush,
             };
             next_bits.push(nx);
@@ -164,7 +177,13 @@ impl PipelineReg {
 
         let has_stall = self.stall;
         let has_flush = self.flush;
-        Hardware::new(c, move || generate(width, has_stall, has_flush))
+        Hardware::new(c, move || {
+            let mut tile = generate(width, has_stall, has_flush)?;
+            if self.matched {
+                match_clock(&mut tile, width)?;
+            }
+            Ok(tile)
+        })
     }
 }
 
@@ -306,14 +325,15 @@ fn generate(width: usize, has_stall: bool, has_flush: bool) -> Result<Tile, HdlE
         }
 
         if is_landing_bit(bit, width) {
-            // Zero-crosstalk -X landing at y -> y + 2 (keeps x in 0..=2).
+            // Only the two one-way rises need glass on each landing.
+            // Keep the repeater and the three flat contacts on concrete.
             let next_lbl = format!("clk_s{}", clk_seg + 1);
-            b.on_glass((1, y, 2), &rep_west)?;
-            b.dust_on_glass((0, y, 2), &next_lbl)?;
+            b.on_floor((1, y, 2), &rep_west)?;
+            b.dust_on_floor((0, y, 2), &next_lbl)?;
             b.dust_on_glass((0, y + 1, 3), &next_lbl)?;
-            b.dust_on_glass((1, y + 1, 3), &next_lbl)?;
+            b.dust_on_floor((1, y + 1, 3), &next_lbl)?;
             b.dust_on_glass((1, y + 2, 2), &next_lbl)?;
-            b.dust_on_glass((2, y + 2, 2), &next_lbl)?;
+            b.dust_on_floor((2, y + 2, 2), &next_lbl)?;
             clk_seg += 1;
         } else if bit + 1 < width {
             // Odd vertical step at (2, y + 1, 3).
@@ -330,28 +350,31 @@ fn generate(width: usize, has_stall: bool, has_flush: bool) -> Result<Tile, HdlE
         b.0.inputs.insert("flush".into(), vec![flush_pt]);
 
         // Climb from control deck y = -3 up to y = 0 along x = 2..=3, then enter (1, 0, -2) via repeater.
-        for p in [(2, -3, -2), (3, -2, -2), (3, -1, -3), (3, 0, -2)] {
+        b.dust_on_floor((2, -3, -2), "flush_in")?;
+        for p in [(3, -2, -2), (3, -1, -3), (3, 0, -2)] {
             b.dust_on_glass(p, "flush_in")?;
         }
-        b.on_glass((2, 0, -2), &rep_west)?;
+        b.on_floor((2, 0, -2), &rep_west)?;
 
         let mut fl_seg = 0usize;
         for bit in 0..width {
             let y = 2 * bit as i32;
             let lbl = format!("flush_s{fl_seg}");
-            if bit == 0 || !is_landing_bit(bit - 1, width) {
+            if bit == 0 {
+                b.dust_on_floor((1, y, -2), &lbl)?;
+            } else if !is_landing_bit(bit - 1, width) {
                 b.dust_on_glass((1, y, -2), &lbl)?;
             }
 
             if is_landing_bit(bit, width) {
                 // Zero-crosstalk +X landing at y -> y + 2 (keeps x in 1..=3).
                 let next_lbl = format!("flush_s{}", fl_seg + 1);
-                b.on_glass((2, y, -2), &rep_east)?;
-                b.dust_on_glass((3, y, -2), &next_lbl)?;
+                b.on_floor((2, y, -2), &rep_east)?;
+                b.dust_on_floor((3, y, -2), &next_lbl)?;
                 b.dust_on_glass((3, y + 1, -3), &next_lbl)?;
-                b.dust_on_glass((2, y + 1, -3), &next_lbl)?;
+                b.dust_on_floor((2, y + 1, -3), &next_lbl)?;
                 b.dust_on_glass((2, y + 2, -2), &next_lbl)?;
-                b.dust_on_glass((1, y + 2, -2), &next_lbl)?;
+                b.dust_on_floor((1, y + 2, -2), &next_lbl)?;
                 fl_seg += 1;
             } else if bit + 1 < width {
                 // Odd vertical step at (1, y + 1, -3).
@@ -361,4 +384,68 @@ fn generate(width: usize, has_stall: bool, has_flush: bool) -> Result<Tile, HdlE
     }
 
     Ok(b.0)
+}
+
+/// The clock ladder adds one redstone tick at each landing. Equalize BEFORE
+/// the lock, so the capture windows themselves coincide. The side-lock driver
+/// must remain a repeater. Never stretch its delay beyond the 4 gt low pulse.
+fn match_clock(tile: &mut Tile, width: usize) -> Result<(), HdlError> {
+    let levels = width.saturating_sub(SEG0_BITS).div_ceil(SEG_BITS);
+    if levels == 0 {
+        return Ok(());
+    }
+    // Each landing starts with five dust steps including the first tap.
+    // A partial last group can have enough power to skip a whole stage.
+    let last_bits = width - SEG0_BITS - (levels - 1) * SEG_BITS;
+    let refresh = usize::from(5 + 2 * (last_bits - 1) + levels > 15);
+    let extra = levels + refresh;
+    let depth = extra as i32;
+    let shift = |(x, y, z): Point| (x, y, if z >= 2 { z + depth } else { z });
+    tile.build.cells = std::mem::take(&mut tile.build.cells)
+        .into_iter()
+        .map(|(p, v)| (shift(p), v))
+        .collect();
+    tile.build.labels = std::mem::take(&mut tile.build.labels)
+        .into_iter()
+        .map(|(p, v)| (shift(p), v))
+        .collect();
+    for p in tile.inputs.values_mut().flatten() {
+        *p = shift(*p);
+    }
+    let mut segment = 0;
+    for bit in 0..width {
+        let y = 2 * bit as i32;
+        let mut ticks = extra - segment;
+        // A 4 gt low pulse can be swallowed by a delay-2 repeater if its
+        // input recovers in the same tick. Keep each stage at delay 1.
+        for z in (2..=1 + depth).rev() {
+            let p = (2, y, z);
+            let state = if ticks > 0 {
+                ticks -= 1;
+                repeater("south")
+            } else {
+                let label = if extra == segment {
+                    format!("clk_s{segment}")
+                } else {
+                    format!("lock_{bit}")
+                };
+                tile.build.labels.insert(p, label);
+                DUST.to_owned()
+            };
+            if tile.build.cells.insert(p, state).is_some()
+                || tile
+                    .build
+                    .cells
+                    .insert((2, y - 1, z), FLOOR.into())
+                    .is_some()
+            {
+                return Err(err(format!("clock tap collision at {p:?}")));
+            }
+        }
+        debug_assert_eq!(ticks, 0);
+        if is_landing_bit(bit, width) {
+            segment += 1;
+        }
+    }
+    Ok(())
 }

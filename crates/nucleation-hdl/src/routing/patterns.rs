@@ -205,34 +205,34 @@ pub fn even_odd_bus_cross(
         let o_start = (cx, y, z_split - 1);
         let o_end = (cx, y, z_rejoin + 1);
 
-        put_labeled_dust(router, o_start, GLASS, &o_net)?;
+        put_labeled_dust(router, o_start, FLOOR, &o_net)?;
         // Jog along z_split from cx to xa (inclusive).
         let x_step = (xa - cx).signum();
         let mut x_cur = cx;
         loop {
-            put_labeled_dust(router, (x_cur, y, z_split), GLASS, &o_net)?;
+            put_labeled_dust(router, (x_cur, y, z_split), FLOOR, &o_net)?;
             if x_cur == xa {
                 break;
             }
             x_cur += x_step;
         }
-        put_labeled_dust(router, (xa, y, cz - 3), GLASS, &o_net)?;
+        put_labeled_dust(router, (xa, y, cz - 3), FLOOR, &o_net)?;
         router.rep((xa, y, cz - 2), Dir::South.repeater_toward())?;
         for z in (cz - 1)..=(cz + 3) {
-            put_labeled_dust(router, (xa, y, z), GLASS, &o_net)?;
+            put_labeled_dust(router, (xa, y, z), FLOOR, &o_net)?;
         }
         router.rep((xa, y, cz + 4), Dir::South.repeater_toward())?;
-        put_labeled_dust(router, (xa, y, cz + 5), GLASS, &o_net)?;
+        put_labeled_dust(router, (xa, y, cz + 5), FLOOR, &o_net)?;
         // Rejoin along z_rejoin from xa back to cx.
         x_cur = xa;
         loop {
-            put_labeled_dust(router, (x_cur, y, z_rejoin), GLASS, &o_net)?;
+            put_labeled_dust(router, (x_cur, y, z_rejoin), FLOOR, &o_net)?;
             if x_cur == cx {
                 break;
             }
             x_cur -= x_step;
         }
-        put_labeled_dust(router, o_end, GLASS, &o_net)?;
+        put_labeled_dust(router, o_end, FLOOR, &o_net)?;
 
         router
             .timing
@@ -250,16 +250,16 @@ pub fn even_odd_bus_cross(
         let c_start = (x_split - 1, y, cz);
         let c_end = (x_rejoin + 1, y, cz);
 
-        put_labeled_dust(router, c_start, GLASS, &c_net)?;
+        put_labeled_dust(router, c_start, FLOOR, &c_net)?;
         if is_even {
-            put_labeled_dust(router, (x_split, y, cz), GLASS, &c_net)?;
-            put_labeled_dust(router, (cx - 8, y, cz), GLASS, &c_net)?;
+            put_labeled_dust(router, (x_split, y, cz), FLOOR, &c_net)?;
+            put_labeled_dust(router, (cx - 8, y, cz), FLOOR, &c_net)?;
         } else {
             // Jog south from cz to cz + 2 at x_split = cx - 9 (both planes flat -> |dy| >= 2).
             for z in cz..=zb {
-                put_labeled_dust(router, (x_split, y, z), GLASS, &c_net)?;
+                put_labeled_dust(router, (x_split, y, z), FLOOR, &c_net)?;
             }
-            put_labeled_dust(router, (cx - 8, y, zb), GLASS, &c_net)?;
+            put_labeled_dust(router, (cx - 8, y, zb), FLOOR, &c_net)?;
         }
 
         // Input repeater at cx - 7 -> power 15 entering the crossing zone.
@@ -267,42 +267,42 @@ pub fn even_odd_bus_cross(
 
         if is_even {
             // Even bit: hop +2 over xa_even = cx - 3, descend back to y at cx, pass flat through xa_odd = cx + 3.
-            put_labeled_dust(router, (cx - 6, y, zb), GLASS, &c_net)?;
-            put_labeled_dust(router, (cx - 5, y + 1, zb), GLASS, &c_net)?;
-            put_labeled_dust(router, (cx - 4, y + 2, zb), GLASS, &c_net)?;
-            put_labeled_dust(router, (cx - 3, y + 2, zb), GLASS, &c_net)?;
+            put_labeled_dust(router, (cx - 6, y, zb), FLOOR, &c_net)?;
+            put_labeled_dust(router, (cx - 5, y + 1, zb), FLOOR, &c_net)?;
+            put_labeled_dust(router, (cx - 4, y + 2, zb), FLOOR, &c_net)?;
+            put_labeled_dust(router, (cx - 3, y + 2, zb), FLOOR, &c_net)?;
             // Top & tread of downward ramp sit on conductive FLOOR so dust propagates down cleanly.
             put_labeled_dust(router, (cx - 2, y + 2, zb), FLOOR, &c_net)?;
             put_labeled_dust(router, (cx - 1, y + 1, zb), FLOOR, &c_net)?;
             for x in cx..=(cx + 6) {
-                put_labeled_dust(router, (x, y, zb), GLASS, &c_net)?;
+                put_labeled_dust(router, (x, y, zb), FLOOR, &c_net)?;
             }
         } else {
             // Odd bit: pass flat through xa_even = cx - 3, hop +2 over xa_odd = cx + 3, descend back to y at cx + 6.
             for x in (cx - 6)..=cx {
-                put_labeled_dust(router, (x, y, zb), GLASS, &c_net)?;
+                put_labeled_dust(router, (x, y, zb), FLOOR, &c_net)?;
             }
-            put_labeled_dust(router, (cx + 1, y + 1, zb), GLASS, &c_net)?;
-            put_labeled_dust(router, (cx + 2, y + 2, zb), GLASS, &c_net)?;
-            put_labeled_dust(router, (cx + 3, y + 2, zb), GLASS, &c_net)?;
+            put_labeled_dust(router, (cx + 1, y + 1, zb), FLOOR, &c_net)?;
+            put_labeled_dust(router, (cx + 2, y + 2, zb), FLOOR, &c_net)?;
+            put_labeled_dust(router, (cx + 3, y + 2, zb), FLOOR, &c_net)?;
             put_labeled_dust(router, (cx + 4, y + 2, zb), FLOOR, &c_net)?;
             put_labeled_dust(router, (cx + 5, y + 1, zb), FLOOR, &c_net)?;
-            put_labeled_dust(router, (cx + 6, y, zb), GLASS, &c_net)?;
+            put_labeled_dust(router, (cx + 6, y, zb), FLOOR, &c_net)?;
         }
 
         // Matched output repeater at cx + 7 -> power 15 exiting both parity lanes.
         router.rep((cx + 7, y, zb), Dir::East.repeater_toward())?;
-        put_labeled_dust(router, (cx + 8, y, zb), GLASS, &c_net)?;
-        put_labeled_dust(router, (cx + 9, y, zb), GLASS, &c_net)?;
+        put_labeled_dust(router, (cx + 8, y, zb), FLOOR, &c_net)?;
+        put_labeled_dust(router, (cx + 9, y, zb), FLOOR, &c_net)?;
 
         if is_even {
-            put_labeled_dust(router, (x_rejoin, y, cz), GLASS, &c_net)?;
+            put_labeled_dust(router, (x_rejoin, y, cz), FLOOR, &c_net)?;
         } else {
             for z in (cz..=zb).rev() {
-                put_labeled_dust(router, (x_rejoin, y, z), GLASS, &c_net)?;
+                put_labeled_dust(router, (x_rejoin, y, z), FLOOR, &c_net)?;
             }
         }
-        put_labeled_dust(router, c_end, GLASS, &c_net)?;
+        put_labeled_dust(router, c_end, FLOOR, &c_net)?;
 
         router
             .timing
@@ -428,6 +428,11 @@ pub fn top_bottom_control_fanout(
             // climb `dy` steps north along `x - 2`, then return flat south along `x - 3` (`2*dy + 1`
             // dust steps = 5 for Packed2, 11 for ByteSliced(5) -> 0 extra repeaters and power >= 4!).
             let dy = y_lo - pe.1;
+            // At pitch two the new entry support is the ceiling of the
+            // previous exit. Its dust needs to climb north into the bridge.
+            if dy == 2 {
+                router.tile.build.cells.insert((pe.0, pe.1 + 1, pe.2), GLASS.into());
+            }
             let bridge_label = format!("{name}_bot_link_{byte_idx}");
             router.tile.build.labels.insert(pe, bridge_label.clone());
             router
@@ -459,7 +464,7 @@ pub fn top_bottom_control_fanout(
             router.rep((x, y, z + 2), Dir::South.repeater_toward())?;
             router.rep((x, y, z + 3), Dir::South.repeater_toward())?;
             let out_p = (x, y, z + 4);
-            put_labeled_dust(router, out_p, GLASS, &tap_net)?;
+            put_labeled_dust(router, out_p, FLOOR, &tap_net)?;
             outputs[bit] = out_p;
             bit_delays[bit] = seg_arr_gt + 4; // 2 tap repeaters = 4 gt
         }
@@ -484,7 +489,7 @@ pub fn top_bottom_control_fanout(
 
         // Entry into `(x, y_hi, z - 1)` via repeater at `(x - 1, y_hi, z - 1)`.
         if step_idx == 0 {
-            put_labeled_dust(router, top_entry, GLASS, &seg_label)?;
+            put_labeled_dust(router, top_entry, FLOOR, &seg_label)?;
         }
         router.rep((x - 1, y_hi, z - 1), Dir::East.repeater_toward())?;
 
@@ -504,22 +509,8 @@ pub fn top_bottom_control_fanout(
             put_labeled_dust(router, (hx, y, hz), FLOOR, &seg_label)?;
         }
 
-        // Tap all 8 bits (k = 0, 2, 4, 6, 8, 10, 12, 14) into `(x, y, z + 4)` with 2 repeaters (4 gt):
-        // - k % 4 == 0 (`(x, y, z-1)` ss=15..3): west detour `(x-1, y, z-1)`? No, `(x-1, y_hi, z-1)` is entry rep!
-        //   Wait: at `k == 0` (`y == y_hi`), `(x - 1, y_hi, z - 1)` is the entry repeater, so use `(x, y, z - 2)` ->
-        //   `(x - 1, y, z - 2)`? No, `k = 12` has power 3, so `z-2` -> `x-1,z-2` -> `x-1,z-1` -> `x-1,z` is 4 dust (dies!).
-        //   Instead: tap `k % 4 == 0` via NORTH `(x, y, z - 2)` -> `rep("south")`? No, even cleaner:
-        //   tap `k == 0` directly from `top_entry`? No: rotate the 2x2 helix by 1 step so `k == 0` is at `(x, y_hi, z-1)`
-        //   with entry rep on NORTH `(x, y_hi, z - 2)`! Wait: then `(x - 1, y, z - 1)` is 100% FREE on ALL levels `k = 0, 4, 8, 12`!
-        //   Let's check! If we instead route `k % 4 == 0` (`(x, y, z-1)`):
-        //   Wait: we ALREADY placed `rep((x - 1, y_hi, z - 1), East)` above — so for `k == 0`, `(x - 1, y_hi, z - 1)` is occupied!
-        //   Fix: move `k = 0` entry rep to `(x, y_hi, z - 2)` (facing north, outputting south into `(x, y_hi, z - 1)`)?
-        //   Wait: then `(x - 1, y, z - 1)` is 100% FREE at `k = 0, 4, 8, 12`!
-        //   Let's trace `k % 4 == 0` with `(x - 1, y, z - 1)` free:
-        //     `(x, y, z - 1)` [15,11,7,3] -> `(x - 1, y, z - 1)` [14,10,6,2] -> `(x - 1, y, z)` [13,9,5,1]
-        //     -> `rep("north")` at `(x - 1, y, z + 1)` -> `(x - 1, y, z + 2)` [15] -> `(x, y, z + 2)` [14]
-        //     -> `rep("north")` at `(x, y, z + 3)` -> `out` at `(x, y, z + 4)` [15]!
-        //   Every single bit (`k = 0, 4, 8, 12` AND `k = 2, 6, 10, 14`) reaches `rep("north")` at `z + 1` with ss >= 1!
+        // Each even step feeds a matched pair of repeaters. The top tap
+        // detours east because the input repeater occupies its west side.
         let seg_arr_gt = 2 + (step_idx as u32) * 4;
         for within in 0..8usize {
             let k = (within * 2) as i32;
@@ -527,36 +518,29 @@ pub fn top_bottom_control_fanout(
             let y = y_hi - k;
             let tap_net = format!("{name}_out_{bit}");
             if k == 0 {
-                // At k == 0 (`y == y_hi`), `(x - 1, y_hi, z - 1)` is the entry repeater (already
-                // outputs 15 to `(x, y_hi, z - 1)`), so tap `k == 0` via `z`? Wait: `(x, y_hi, z)`
-                // is AIR at `y_hi` (k=1 is at `y_hi - 1`)!
-                // Power at `(x, y_hi, z - 1)` = 15 -> `(x, y_hi, z)` [14] -> `rep("north")` at `(x, y_hi, z + 1)`
-                // -> `(x, y_hi, z + 2)` [15] -> `rep("north")` at `(x, y_hi, z + 3)` -> `out(x, y_hi, z + 4)` [15]!
-                // Check DRC: `(x, y_hi, z)` sits over `GLASS(x, y_hi - 1, z)`? NO — `k = 1` dust is at `(x, y_hi - 1, z)`!
-                // So `(x, y_hi, z)` cannot have glass at `y_hi - 1`.
-                // Tap `k == 0` via `(x + 1, y_hi, z - 1)` (k=3 is at `y_hi - 3`, 3 blocks below!) -> `(x + 1, y_hi, z)` [13] -> `rep(x + 1, y_hi, z + 1)`!
-                // Check `(x + 1, y_hi, z)`: `k = 2` is at `(x + 1, y_hi - 2, z)` (2 blocks below -> `GLASS` at `y_hi - 1` is AIR! Clear!).
-                put_labeled_dust(router, (x + 1, y, z - 1), GLASS, &seg_label)?;
+                put_labeled_dust(router, (x + 1, y, z - 1), FLOOR, &seg_label)?;
+                // The second tap support is directly above helix step 2.
+                // Leave its diagonal connection to step 1 unobstructed.
                 put_labeled_dust(router, (x + 1, y, z), GLASS, &seg_label)?;
                 router.rep((x + 1, y, z + 1), Dir::South.repeater_toward())?;
-                put_labeled_dust(router, (x + 1, y, z + 2), GLASS, &tap_net)?;
-                put_labeled_dust(router, (x, y, z + 2), GLASS, &tap_net)?;
+                put_labeled_dust(router, (x + 1, y, z + 2), FLOOR, &tap_net)?;
+                put_labeled_dust(router, (x, y, z + 2), FLOOR, &tap_net)?;
             } else if k % 4 == 0 {
                 // k = 4, 8, 12: `(x, y, z - 1)` [11, 7, 3] -> `(x - 1, y, z - 1)` [10, 6, 2] -> `(x - 1, y, z)` [9, 5, 1]
-                put_labeled_dust(router, (x - 1, y, z - 1), GLASS, &seg_label)?;
-                put_labeled_dust(router, (x - 1, y, z), GLASS, &seg_label)?;
+                put_labeled_dust(router, (x - 1, y, z - 1), FLOOR, &seg_label)?;
+                put_labeled_dust(router, (x - 1, y, z), FLOOR, &seg_label)?;
                 router.rep((x - 1, y, z + 1), Dir::South.repeater_toward())?;
-                put_labeled_dust(router, (x - 1, y, z + 2), GLASS, &tap_net)?;
-                put_labeled_dust(router, (x, y, z + 2), GLASS, &tap_net)?;
+                put_labeled_dust(router, (x - 1, y, z + 2), FLOOR, &tap_net)?;
+                put_labeled_dust(router, (x, y, z + 2), FLOOR, &tap_net)?;
             } else {
                 // k = 2, 6, 10, 14: `(x + 1, y, z)` [13, 9, 5, 1] -> `rep("north")` at `(x + 1, y, z + 1)`
                 router.rep((x + 1, y, z + 1), Dir::South.repeater_toward())?;
-                put_labeled_dust(router, (x + 1, y, z + 2), GLASS, &tap_net)?;
-                put_labeled_dust(router, (x, y, z + 2), GLASS, &tap_net)?;
+                put_labeled_dust(router, (x + 1, y, z + 2), FLOOR, &tap_net)?;
+                put_labeled_dust(router, (x, y, z + 2), FLOOR, &tap_net)?;
             }
             router.rep((x, y, z + 3), Dir::South.repeater_toward())?;
             let out_p = (x, y, z + 4);
-            put_labeled_dust(router, out_p, GLASS, &tap_net)?;
+            put_labeled_dust(router, out_p, FLOOR, &tap_net)?;
             outputs[bit] = out_p;
             bit_delays[bit] = seg_arr_gt + 4;
         }
@@ -580,15 +564,15 @@ pub fn top_bottom_control_fanout(
             }
             // If `z_ret < z - dy`, step north flat to `z_ret`:
             for zn in (z_ret..(z - dy)).rev() {
-                put_labeled_dust(router, (x + 3, y_next_hi, zn), GLASS, &link_net)?;
+                put_labeled_dust(router, (x + 3, y_next_hi, zn), FLOOR, &link_net)?;
             }
             // Walk west along `z_ret` from `x + 2` to `x - 2`:
             for xw in ((x - 2)..=(x + 2)).rev() {
-                put_labeled_dust(router, (xw, y_next_hi, z_ret), GLASS, &link_net)?;
+                put_labeled_dust(router, (xw, y_next_hi, z_ret), FLOOR, &link_net)?;
             }
             // Walk south along `x - 2` from `z_ret + 1` to `z - 1` (feeds entry rep at `x - 1, y_next_hi, z - 1`):
             for zs in (z_ret + 1)..=(z - 1) {
-                put_labeled_dust(router, (x - 2, y_next_hi, zs), GLASS, &link_net)?;
+                put_labeled_dust(router, (x - 2, y_next_hi, zs), FLOOR, &link_net)?;
             }
         }
     }
@@ -629,12 +613,12 @@ pub fn top_bottom_control_fanout(
             // Unified bottom hub sits west of `ep.entry` at `(rx - 6, y0, rz)`.
             let hub = (rx - 6, y0, rz);
             let hub_net = format!("{name}_hub");
-            put_labeled_dust(router, hub, GLASS, &hub_net)?;
+            put_labeled_dust(router, hub, FLOOR, &hub_net)?;
 
             // Feed express riser entry `(rx - 2, y0, rz)` directly from `hub` (unified onto `hub_net`).
             router.tile.build.labels.insert(ep.entry, hub_net.clone());
             for hx in (hub.0 + 1)..ep.entry.0 {
-                put_labeled_dust(router, (hx, y0, rz), GLASS, &hub_net)?;
+                put_labeled_dust(router, (hx, y0, rz), FLOOR, &hub_net)?;
             }
 
             // Feed `bottom_entry = (x - 2, y0, z)` from `hub` via a south turn with an isolating
@@ -737,7 +721,7 @@ pub struct TargetTapEndpoints {
 ///
 /// - For [`TargetTapKind::StackedSideBranch`], bit `i` taps `(x, y_base + pitch.y_of_bit(i), z)`.
 ///   If trunk dust already exists at that coordinate it is reused without collision; otherwise
-///   it is placed on [`GLASS`].
+///   it is placed on [`FLOOR`].
 /// - For [`TargetTapKind::HorizontalToVertical`] and [`TargetTapKind::HorizontalUnderTap`],
 ///   the `width` lanes are spaced at **2-block pitch** perpendicular to `approach_dir` /
 ///   `extract_dir` (`+Z` when running along X, `+X` when running along Z).
@@ -806,7 +790,7 @@ pub fn target_tap_array(
                 let tap_net = format!("{prefix}_tap_{bit}");
                 let riser_net = format!("{prefix}_riser_{bit}");
 
-                // Reuse existing lane dust at `contact` if present; otherwise place on GLASS.
+                // Reuse existing lane dust at `contact` if present; otherwise place on concrete.
                 if !router
                     .tile
                     .build
@@ -814,7 +798,7 @@ pub fn target_tap_array(
                     .get(&contact)
                     .is_some_and(|s| s.starts_with("minecraft:redstone_wire"))
                 {
-                    put_labeled_dust(router, contact, GLASS, &tap_net)?;
+                    put_labeled_dust(router, contact, FLOOR, &tap_net)?;
                 }
                 router.put(tgt, TARGET)?;
                 // Repeater out of `tgt` drives `glow_riser_up`'s entry stub cleanly.
@@ -864,13 +848,14 @@ pub fn target_tap_array(
                     .build
                     .cells
                     .entry((rep_in.0, y_base - 1, rep_in.2))
-                    .or_insert_with(|| GLASS.to_owned());
+                    .or_insert_with(|| FLOOR.to_owned());
                 router.tile.build.cells.insert(rep_in, rep_state.clone());
 
                 router.tile.build.labels.remove(&tgt);
                 router.tile.build.cells.remove(&(lx, y_base - 1, lz));
                 router.tile.build.cells.insert(tgt, TARGET.to_owned());
 
+                // The lower dust climbs diagonally under the output repeater.
                 router.tile.build.labels.remove(&rep_out);
                 router
                     .tile
@@ -889,9 +874,9 @@ pub fn target_tap_array(
                 let out_p = (lx + 3 * edx, y_base - 2, lz + 3 * edz);
 
                 put_labeled_dust(router, drop_top, FLOOR, &lower_net)?;
-                put_labeled_dust(router, drop_bot, GLASS, &lower_net)?;
+                put_labeled_dust(router, drop_bot, FLOOR, &lower_net)?;
                 router.rep(sub_rep, extract_dir.repeater_toward())?;
-                put_labeled_dust(router, out_p, GLASS, &lower_net)?;
+                put_labeled_dust(router, out_p, FLOOR, &lower_net)?;
 
                 delay_gt = 4; // rep_in (2 gt) + sub_rep (2 gt)
                 router
@@ -1006,7 +991,6 @@ fn route_between_existing_dust_inner(
             if age > 15 {
                 return Err(err(format!("bridge {name} exceeded strength 15 at {p:?}")));
             }
-            let floor = if next.1 < p.1 { FLOOR } else { GLASS };
             // Use the matching endpoint label before the first repeater / after the last repeater
             // so `check_crosstalk` sees one clean contiguous net per wire segment!
             let lbl = if reps == 0 {
@@ -1014,6 +998,7 @@ fn route_between_existing_dust_inner(
             } else {
                 end_lbl.as_deref().unwrap_or(name)
             };
+            let floor = router.safe_floor(p, prev, next);
             put_labeled_dust(router, p, floor, lbl)?;
         }
     }

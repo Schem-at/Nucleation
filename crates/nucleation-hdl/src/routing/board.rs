@@ -11,9 +11,55 @@ use super::drc::{check_crosstalk, BoardPlanner, CrosstalkIssue};
 use super::timing::{NetTiming, TimingBudget};
 use super::vertical::{glass_tower_up, glow_riser_up, spiral_drop_down, Dir, TowerEndpoints};
 
+/// Direction of the two arms of a center-fed or center-collected bus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArmFlow {
+    /// Feed the taps from a common central source.
+    Distribute,
+    /// Drain isolated tap signals toward a common central output.
+    Collect,
+}
+
+impl BoardRouter {
+    /// Attach mirrored X arms to a central dust contact. Returns the usable
+    /// tap positions in increasing X order. With Distribute, sense the solid
+    /// support of each tap. With Collect, inject through isolated repeaters.
+    /// The caller provides the central contact and its feed or drain.
+    pub fn mirrored_arms(
+        &mut self,
+        (x, y, z): Point,
+        taps_per_side: usize,
+        flow: ArmFlow,
+        supports: [&str; 2],
+    ) -> Result<Vec<Point>, HdlError> {
+        let length = i32::try_from(taps_per_side).ok()
+            .and_then(|n| n.checked_mul(2)).filter(|n| *n > 0)
+            .ok_or_else(|| err("invalid mirrored arm length"))?;
+        if x.checked_add(length).is_none() || x.checked_sub(length).is_none() || y == i32::MIN {
+            return Err(err("mirrored arm exceeds coordinate range"));
+        }
+        let mut taps = Vec::new();
+        for (dx, support) in [(-1, supports[0]), (1, supports[1])] {
+            let direction = if flow == ArmFlow::Distribute { dx } else { -dx };
+            let buffer = repeater(if direction < 0 { "east" } else { "west" });
+            // Each segment has a driver and 15 dust. Drivers never occupy taps.
+            for step in 1..=length {
+                let p = (x + dx * step, y, z);
+                self.put((p.0, y - 1, z), support)?;
+                self.put(p, if step % 16 == 1 { &buffer } else { DUST })?;
+                if step % 2 == 0 {
+                    taps.push(p);
+                }
+            }
+        }
+        taps[..taps_per_side].reverse();
+        Ok(taps)
+    }
+}
+
 /// Conductive concrete floor block used under downward steps and solid support cells.
 pub const FLOOR: &str = "minecraft:light_gray_concrete";
-/// Non-conductive transparent glass block used under flat/upward dust and repeaters.
+/// Transparent support for electrical isolation and clearance above climbing dust.
 pub const GLASS: &str = "minecraft:glass";
 /// Non-conductive glowstone block used in alternating 2×1 vertical risers.
 pub const GLOWSTONE: &str = "minecraft:glowstone";
@@ -134,7 +180,7 @@ fn parse_repeater(state: &str) -> Option<(&str, u8)> {
 
 /// High-level 3D board-level redstone router wrapping a [`Tile`], [`TimingBudget`], and
 /// [`BoardPlanner`].
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct BoardRouter {
     /// Underlying physical tile being authored.
     pub tile: Tile,
@@ -179,13 +225,14 @@ impl BoardRouter {
 
     /// Insert a single block at `p`, failing on collision.
     pub fn put(&mut self, p: Point, block: &str) -> Result<(), HdlError> {
-        if let Some(prev) = self.tile.build.cells.insert(p, block.to_owned()) {
+        if let Some(prev) = self.tile.build.cells.get(&p) {
             return Err(err(format!("collision at {p:?}: {prev} vs {block}")));
         }
+        self.tile.build.cells.insert(p, block.to_owned());
         Ok(())
     }
 
-    /// Place `block` at `(x, y, z)` on a [`GLASS`] floor at `(x, y - 1, z)`.
+    /// Place `block` at `(x, y, z)` on an explicitly requested [`GLASS`] floor at `(x, y - 1, z)`.
     pub fn on(&mut self, (x, y, z): Point, block: &str) -> Result<(), HdlError> {
         self.put((x, y - 1, z), GLASS)?;
         self.put((x, y, z), block)
@@ -197,9 +244,16 @@ impl BoardRouter {
         self.put((x, y, z), block)
     }
 
-    /// Place an off floor lever on [`GLASS`] at `p` and append it to `tile.inputs[name]`.
+    /// Place a flat component on concrete unless the wiring below needs isolation or headroom.
+    pub fn on_auto(&mut self, p: Point, block: &str) -> Result<(), HdlError> {
+        let floor = self.safe_floor(p, p, p);
+        self.put((p.0, p.1 - 1, p.2), floor)?;
+        self.put(p, block)
+    }
+
+    /// Place an input lever with automatic support and register its pin.
     pub fn input(&mut self, name: &str, p: Point) -> Result<(), HdlError> {
-        self.on(p, LEVER_OFF)?;
+        self.on_auto(p, LEVER_OFF)?;
         self.tile.inputs.entry(name.to_owned()).or_default().push(p);
         Ok(())
     }
@@ -213,14 +267,14 @@ impl BoardRouter {
             .push(p);
     }
 
-    /// Place a delay-1 repeater on [`GLASS`] at `p` with `facing={dir}`.
+    /// Place a delay-1 repeater with automatic support at `p` with `facing={dir}`.
     pub fn rep(&mut self, p: Point, dir: &str) -> Result<(), HdlError> {
-        self.on(p, &repeater(dir))
+        self.on_auto(p, &repeater(dir))
     }
 
-    /// Place a repeater with custom `delay` (`1..=4`) on [`GLASS`] at `p` with `facing={dir}`.
+    /// Place a repeater with custom `delay` (`1..=4`) with automatic support at `p` with `facing={dir}`.
     pub fn rep_delay(&mut self, p: Point, dir: &str, delay: u8) -> Result<(), HdlError> {
-        self.on(p, &repeater_delay(dir, delay))
+        self.on_auto(p, &repeater_delay(dir, delay))
     }
 
     /// Replace an existing `minecraft:lever` at `p` with `block`, ensuring a floor block exists.
@@ -235,25 +289,20 @@ impl BoardRouter {
             return Err(err(format!("unexpected {old} at {p:?}")));
         }
         let (x, y, z) = p;
+        let floor = self.safe_floor(p, p, p);
         self.tile
             .build
             .cells
             .entry((x, y - 1, z))
-            .or_insert_with(|| GLASS.to_owned());
+            .or_insert_with(|| floor.to_owned());
         self.put(p, block)
     }
 
-    /// Choose the minimum-glass support block under `p` along a `prev -> p -> next` path step:
-    /// - Downward step (`next.1 < p.1`): must be conductive [`FLOOR`] (glass blocks downward dust).
-    /// - Upward step (`p.1 > prev.1 || next.1 > p.1`): [`GLASS`] prevents downward bleed and avoids cutting stairs.
-    /// - Flat step (`prev.1 == p.1 && next.1 == p.1`): use solid [`FLOOR`] unless a torch directly
-    ///   below, an upward diagonal stair below, or an adjacent odd-Y redstone component requires [`GLASS`].
-    fn safe_floor(&self, p: Point, prev: Point, next: Point) -> &'static str {
+    /// Use concrete on ordinary runs and stairs. Preserve nonconductive
+    /// supports over ascending dust and at potential electrical couplings.
+    pub(super) fn safe_floor(&self, p: Point, prev: Point, next: Point) -> &'static str {
         if next.1 < p.1 {
             return FLOOR;
-        }
-        if p.1 > prev.1 || next.1 > p.1 {
-            return GLASS;
         }
         let f = (p.0, p.1 - 1, p.2);
         let cells = &self.tile.build.cells;
@@ -277,7 +326,12 @@ impl BoardRouter {
         // 3. Any redstone component horizontally adjacent to the floor cell `f` on the same Y level
         //    could couple with a weakly-powered solid block.
         for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-            if let Some(adj) = cells.get(&(f.0 + dx, f.1, f.2 + dz)) {
+            let neighbor = (f.0 + dx, f.1, f.2 + dz);
+            // On a normal ascending staircase the lower step is the same net.
+            if neighbor == prev {
+                continue;
+            }
+            if let Some(adj) = cells.get(&neighbor) {
                 if adj.starts_with("minecraft:redstone_wire")
                     || adj.starts_with("minecraft:repeater")
                     || adj.starts_with("minecraft:comparator")
@@ -318,6 +372,24 @@ impl BoardRouter {
         last: bool,
         span: usize,
     ) -> Result<NetTiming, HdlError> {
+        self.path_with_taps(name, points, first, last, span, &[], None)
+    }
+
+    /// Reserve interior junctions as dust. A known source dust strength (1..=15)
+    /// includes the source cell itself. Plan refreshes before corners and taps.
+    pub fn path_with_taps(
+        &mut self,
+        name: &str,
+        points: &[Point],
+        first: bool,
+        last: bool,
+        span: usize,
+        taps: &[Point],
+        source_strength: Option<u8>,
+    ) -> Result<NetTiming, HdlError> {
+        if matches!(source_strength, Some(0 | 16..)) {
+            return Err(err("source_strength must be 1..=15"));
+        }
         if points.is_empty() {
             return Err(err(format!("empty path {name}")));
         }
@@ -341,6 +413,17 @@ impl BoardRouter {
             }
         }
 
+        let reserved: std::collections::BTreeSet<_> = taps.iter().copied().collect();
+        if !reserved.is_empty() {
+            let interior: std::collections::BTreeSet<_> =
+                steps.iter().skip(1).take(steps.len().saturating_sub(2)).copied().collect();
+            if let Some(tap) = reserved.difference(&interior).next() {
+                return Err(err(format!("tap {tap:?} is not inside path {name}")));
+            }
+            if first && reserved.contains(&steps[1]) {
+                return Err(err(format!("tap conflicts with first repeater of {name}")));
+            }
+        }
         if steps.len() == 1 {
             let timing = NetTiming::new(name, 0, 0, 0, 0);
             self.timing.record(timing.clone());
@@ -352,6 +435,9 @@ impl BoardRouter {
         if let Some(cell) = self.tile.build.cells.get(&p0) {
             if cell.starts_with("minecraft:repeater[") || cell.starts_with("minecraft:comparator[")
             {
+                if steps[1].1 != p0.1 {
+                    return Err(err(format!("add a flat lead after {cell} at {p0:?} before the stair in {name}")));
+                }
                 let want = format!("facing={}", face(p0, steps[1]));
                 if !cell.contains(&want) {
                     return Err(err(format!(
@@ -371,12 +457,14 @@ impl BoardRouter {
             let next = if end { p } else { steps[j + 1] };
             let straight = end || face(prev, p) == face(p, next);
             let flat = prev.1 == p.1 && next.1 == p.1;
-            is_rep_slot[j] = flat && straight && (!end || last);
+            is_rep_slot[j] = flat && straight && (!end || last) && !reserved.contains(&p);
         }
 
         // If `steps[0]` is already a dust cell (e.g. a tower exit at ss=15), `steps[1]` will
         // start at ss=14 (`age = 2`). Otherwise (`lever`, `repeater`, etc.), `steps[1]` starts at ss=15 (`age = 1`).
-        let mut age: usize = if self
+        let mut age: usize = if let Some(strength) = source_strength {
+            16 - usize::from(strength)
+        } else if self
             .tile
             .build
             .cells
@@ -540,13 +628,13 @@ impl BoardRouter {
             .get(&approach)
             .is_some_and(|s| s.starts_with("minecraft:redstone_wire"))
         {
-            self.on(approach, DUST)?;
+            self.on_auto(approach, DUST)?;
             self.tile.build.labels.insert(approach, name.to_owned());
         }
         self.put(target_pos, TARGET)?;
-        self.on(rep_pos, &repeater(out_dir.repeater_toward()))?;
+        self.on_auto(rep_pos, &repeater(out_dir.repeater_toward()))?;
         let out_pos = (target_pos.0 + 2 * odx, target_pos.1, target_pos.2 + 2 * odz);
-        self.on(out_pos, DUST)?;
+        self.on_auto(out_pos, DUST)?;
         self.tile.build.labels.insert(out_pos, name.to_owned());
 
         self.timing.record(NetTiming::new(name, 1, 0, 3, 2));
@@ -590,7 +678,7 @@ impl BoardRouter {
             .get(&dust_pos)
             .is_some_and(|s| s.starts_with("minecraft:redstone_wire"))
         {
-            self.on(dust_pos, DUST)?;
+            self.on_auto(dust_pos, DUST)?;
             self.tile.build.labels.insert(dust_pos, name.to_owned());
         }
         self.put(target_pos, TARGET)?;
@@ -600,7 +688,7 @@ impl BoardRouter {
         );
         self.put(torch_pos, &torch_state)?;
         let out_pos = (torch_pos.0 + tdx, torch_pos.1, torch_pos.2 + tdz);
-        self.on(out_pos, DUST)?;
+        self.on_auto(out_pos, DUST)?;
         self.tile.build.labels.insert(out_pos, name.to_owned());
 
         self.timing.record(NetTiming::new(name, 0, 1, 3, 2));

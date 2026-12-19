@@ -49,10 +49,10 @@ const STAIR_BRANCH_BIAS: i32 = 2;
 const MAX_NET_RIPS: u8 = 2;
 
 #[derive(Default)]
-pub(super) struct Space {
+pub(crate) struct Space {
     /// Last accessible X coordinate, immediately inside the rear lever wall.
     pub(super) rear: Option<i32>,
-    pub grid: Grid,
+    pub(super) grid: Grid,
     /// Clock net ID for the packed, timing-driven placement.
     pub(super) timed_clock: Option<u32>,
     pub(super) early_clock: bool,
@@ -111,7 +111,7 @@ impl Trunk {
 }
 
 #[derive(Default)]
-pub(super) struct Net {
+pub(crate) struct Net {
     pub source: Option<(Point, u8)>,
     pub sinks: Vec<Point>,
 }
@@ -171,7 +171,15 @@ fn is_torch(state: &str) -> bool {
 }
 
 impl Space {
-    pub fn new(grid: Grid) -> Self {
+    /// Confine the wiring between fixed cells to a two-block-pitch
+    /// channel of the given depth in routing lattice units.
+    pub(crate) fn channel(depth: i32) -> Self {
+        let mut space = Self::new(Grid::Stacked);
+        space.rear = Some(depth);
+        space
+    }
+
+    pub(super) fn new(grid: Grid) -> Self {
         Self {
             grid,
             ..Self::default()

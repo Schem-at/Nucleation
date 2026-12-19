@@ -43,6 +43,8 @@ use super::patterns::{
 use super::timing::{NetTiming, TimingBudget};
 use super::vertical::Dir;
 
+mod density;
+
 fn err(msg: impl Into<String>) -> HdlError {
     HdlError::Layout(msg.into())
 }
@@ -71,6 +73,17 @@ pub struct MacroSpec {
 }
 
 impl MacroSpec {
+    /// Resolve reflections and label local dust before attaching any external nets.
+    pub fn physical_tile(&self) -> Tile {
+        let mut tile = self.tile.clone();
+        if self.mirror_x || self.mirror_z {
+            tile = mirror(tile, if self.mirror_x { -1 } else { 1 }, if self.mirror_z { -1 } else { 1 });
+        }
+        ensure_internal_labels(&mut tile, &self.name);
+        tile
+    }
+
+
     /// Create a new unfixed [`MacroSpec`] at `group = 0`, `y_offset = 0`.
     pub fn new(name: impl Into<String>, tile: Tile) -> Self {
         Self {
@@ -312,6 +325,15 @@ pub enum PlanObjective {
     Balanced,
 }
 
+/// Hard per-axis and route timing limits, applied before scoring legal boards.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PlanLimits {
+    /// Inclusive maximum width, height and depth.
+    pub max_dims: Option<Point>,
+    /// Maximum allowed interconnect delay in game ticks.
+    pub max_bus_delay_gt: Option<u32>,
+}
+
 /// Per-candidate evaluation metrics recorded during multi-topology search.
 #[derive(Debug, Clone)]
 pub struct CandidateSummary {
@@ -341,6 +363,14 @@ pub struct CandidateSummary {
     pub max_bus_delay_gt: u32,
     /// Weighted Manhattan half-perimeter wirelength across all declared buses.
     pub weighted_hpwl: u64,
+    /// RMS distance of logic cells from their XZ centroid (blocks).
+    pub logic_radius: f64,
+    /// Comparator and torch count per XZ block, excluding routing.
+    pub logic_density: f64,
+    /// Sum of weighted transverse pin offsets for multi-bit datapaths.
+    pub lane_jog: u64,
+    /// Number of datapath bit pairs directly aligned and facing downstream.
+    pub aligned_bits: usize,
     /// Total distinct Z-channel tracks allocated.
     pub channels_used: usize,
     /// Number of 3D [`even_odd_bus_cross`] crossings automatically inserted.
@@ -388,6 +418,10 @@ pub struct AutoPlanReport {
     pub solve_ms: u128,
     /// Detailed metrics for every candidate topology evaluated during the search.
     pub candidates: Vec<CandidateSummary>,
+    /// Topologies rejected for routing, DRC, or hard constraints.
+    pub rejected: Vec<String>,
+    /// DRC-clean candidates that also passed the requested limits.
+    pub candidates_feasible: usize,
 }
 
 impl AutoPlanReport {
@@ -420,7 +454,7 @@ impl AutoPlanReport {
         for c in &self.candidates {
             let _ = writeln!(
                 out,
-                "  candidate {:22}: drc={} blocks={:7} (m={:6} ch={:6} x={:5} vc={:6}) dims={:4}x{:3}x{:4} vol={:9} fill={:5.2}% max_delay={:3} gt hpwl={:6} ch={:2} cross={}",
+                "  candidate {:22}: drc={} blocks={:7} (m={:6} ch={:6} x={:5} vc={:6}) dims={:4}x{:3}x{:4} vol={:9} fill={:5.2}% max_delay={:3} gt hpwl={:6} ch={:2} cross={} radius={:.1} logic/area={:.3} jog={} aligned={}",
                 c.topology,
                 c.drc_violations,
                 c.blocks,
@@ -436,7 +470,7 @@ impl AutoPlanReport {
                 c.max_bus_delay_gt,
                 c.weighted_hpwl,
                 c.channels_used,
-                c.crossings_inserted
+                c.crossings_inserted, c.logic_radius, c.logic_density, c.lane_jog, c.aligned_bits
             );
         }
         out
@@ -483,19 +517,61 @@ pub struct PlannedBoard {
 /// Reusable 3D macro auto-floorplanner and multi-bus channel router.
 #[derive(Debug, Clone, Default)]
 pub struct AutoBoardPlanner {
+    datapath_search: bool,
     objective: PlanObjective,
     macros: Vec<MacroSpec>,
     buses: Vec<BusNetSpec>,
 }
 
 impl AutoBoardPlanner {
+    /// Partition before placement, retaining all cut nets (including slices and fanout).
+    /// Neither subplan reserves routing aisles for the other. The caller must
+    /// connect the returned interfaces before treating the result as one board.
+    pub fn split_layers(self, is_compute: impl Fn(&MacroSpec) -> bool)
+        -> Result<(Self, Self, Vec<BusNetSpec>), HdlError>
+    {
+        let mut compute = Self::new(self.objective);
+        let mut control = Self::new(self.objective);
+        compute.datapath_search = self.datapath_search;
+        control.datapath_search = self.datapath_search;
+        let mut owner = BTreeMap::new();
+        for m in self.macros {
+            let primary = is_compute(&m);
+            if owner.insert(m.name.clone(), primary).is_some() {
+                return Err(err(format!("duplicate macro {:?}", m.name)));
+            }
+            if primary { compute.add_macro(m); } else { control.add_macro(m); }
+        }
+        let mut interface = Vec::new();
+        for bus in self.buses {
+            let (Some(&src),Some(&dst)) = (owner.get(&bus.from_inst),owner.get(&bus.to_inst)) else {
+                return Err(err(format!("unknown endpoint of {}",bus.name)));
+            };
+            match (src,dst) {
+                (true,true) => compute.buses.push(bus),
+                (false,false) => control.buses.push(bus),
+                _ => interface.push(bus),
+            }
+        }
+        Ok((compute,control,interface))
+    }
+
+
     /// Create a new [`AutoBoardPlanner`] with the given [`PlanObjective`].
     pub fn new(objective: PlanObjective) -> Self {
         Self {
             objective,
+            datapath_search: false,
             macros: Vec::new(),
             buses: Vec::new(),
         }
+    }
+
+    /// Explore tighter routing corridors and pin-aligned column placements.
+    /// Original candidates remain available when a move blocks a route.
+    pub fn with_datapath_search(mut self) -> Self {
+        self.datapath_search = true;
+        self
     }
 
     /// Override the optimization objective.
@@ -529,6 +605,11 @@ impl AutoBoardPlanner {
     /// Search candidate 3D floorplan topologies, run Left-Edge channel routing + automatic
     /// 3D crossing insertion + DRC + timing analysis on each, and return the best valid board.
     pub fn solve(&self) -> Result<PlannedBoard, HdlError> {
+        self.solve_with_limits(PlanLimits::default())
+    }
+
+    /// Enforce physical envelope and timing requirements independently of scoring.
+    pub fn solve_with_limits(&self, limits: PlanLimits) -> Result<PlannedBoard, HdlError> {
         let t0 = Instant::now();
         if self.macros.is_empty() {
             return Err(err("AutoBoardPlanner::solve: no macros registered"));
@@ -544,21 +625,14 @@ impl AutoBoardPlanner {
             if name_to_idx.insert(spec.name.clone(), idx).is_some() {
                 return Err(err(format!("duplicate macro name {:?}", spec.name)));
             }
-            let mut tile = spec.tile.clone();
-            if spec.mirror_x || spec.mirror_z {
-                tile = mirror(
-                    tile,
-                    if spec.mirror_x { -1 } else { 1 },
-                    if spec.mirror_z { -1 } else { 1 },
-                );
-            }
-            ensure_internal_labels(&mut tile, &spec.name);
+            let tile = spec.physical_tile();
             let (lmin, lmax) = if tile.build.cells.is_empty() {
                 ((0, 0, 0), (0, 0, 0))
             } else {
                 tile.build.bounds()
             };
             prepared.push(PreparedMacro {
+                logic: density::Moments::of(&tile),
                 spec: spec.clone(),
                 tile,
                 local_min: lmin,
@@ -566,8 +640,12 @@ impl AutoBoardPlanner {
             });
         }
 
-        // Validate all bus net references & bit widths upfront.
+        // Timing and dust labels must identify a single logical bus.
+        let mut names = std::collections::BTreeSet::new();
         for bus in &self.buses {
+            if bus.name.is_empty() || !names.insert(&bus.name) {
+                return Err(err(format!("empty or duplicate bus name {:?}", bus.name)));
+            }
             let &fi = name_to_idx.get(&bus.from_inst).ok_or_else(|| {
                 err(format!(
                     "bus {:?}: unknown source instance {:?}",
@@ -595,13 +673,25 @@ impl AutoBoardPlanner {
             bus.resolve_ranges(src.len(), dst.len())?;
         }
 
-        // 2. Generate the 4 distinct 3D floorplan topology candidates.
-        let topologies = [
-            TopologyKind::LinearEastWest,
-            TopologyKind::TwoRowUFold,
-            TopologyKind::CompactMultiBankGrid,
-            TopologyKind::Compact2DCavityGrid,
+        // 2. Keep the four baseline topologies as fallbacks for the optional datapath search.
+        use TopologyKind::*;
+        let mut topologies = vec![
+            (LinearEastWest, 100, false, false),
+            (TwoRowUFold, 100, false, false),
+            (CompactMultiBankGrid, 100, false, false),
+            (Compact2DCavityGrid, 100, false, false),
         ];
+        if self.datapath_search {
+            topologies.extend([
+                (Compact2DCavityGrid, 100, false, true),
+                (Compact2DCavityGrid, 100, true, true),
+                (Compact2DCavityGrid, 85, false, true),
+                (Compact2DCavityGrid, 70, true, true),
+                (Compact2DCavityGrid, 70, false, true),
+                (Compact2DCavityGrid, 90, false, true),
+                (CompactMultiBankGrid, 85, false, true),
+            ]);
+        }
 
         if std::env::var_os("AUTOPLAN_DEBUG").is_some() {
             eprintln!("=== AutoBoardPlanner Macro Geometry ({} macros) ===", prepared.len());
@@ -640,14 +730,19 @@ impl AutoBoardPlanner {
         let mut summaries: Vec<CandidateSummary> = Vec::new();
         let mut failure_reasons: Vec<String> = Vec::new();
 
-        for kind in topologies {
-            let placement_plan = build_candidate_placement(kind, &prepared, &self.buses);
+        for (kind, padding, align, reserve) in topologies {
+            let mut label = kind.name().to_owned();
+            if reserve { label.push_str("-return"); }
+            if padding != 100 { label.push_str(&format!("-{padding}")); }
+            if align { label.push_str("-aligned"); }
+            let placement_plan = build_candidate_placement(kind, &prepared, &self.buses, padding, align, reserve);
             match synthesize_candidate(&placement_plan, &prepared, &name_to_idx, &self.buses) {
-                Ok(cand) => {
+                Ok(mut cand) => {
+                    cand.summary.topology = label.clone();
                     if std::env::var_os("AUTOPLAN_DEBUG").is_some() && !cand.drc_issues.is_empty() {
                         eprintln!(
                             "AutoBoardPlanner: candidate {} had {} DRC violations:",
-                            kind.name(),
+                            label,
                             cand.drc_issues.len()
                         );
                         for iss in cand.drc_issues.iter().take(5) {
@@ -657,7 +752,7 @@ impl AutoBoardPlanner {
                     if !cand.drc_issues.is_empty() {
                         failure_reasons.push(format!(
                             "{}: {} DRC violations (first: {})",
-                            kind.name(),
+                            label,
                             cand.drc_issues.len(),
                             cand.drc_issues[0].message
                         ));
@@ -682,8 +777,32 @@ impl AutoBoardPlanner {
             )));
         }
 
+        evaluated.retain(|candidate| {
+            let s = &candidate.summary;
+            if !s.valid_drc {
+                return false;
+            }
+            if let Some((x, y, z)) = limits.max_dims {
+                if s.dims.0 > x || s.dims.1 > y || s.dims.2 > z {
+                    failure_reasons.push(format!("{}: {:?} exceeds max_dims {:?}", s.topology, s.dims, (x, y, z)));
+                    return false;
+                }
+            }
+            if let Some(max) = limits.max_bus_delay_gt {
+                if s.max_bus_delay_gt > max {
+                    failure_reasons.push(format!("{}: {} gt exceeds max_bus_delay_gt {max}", s.topology, s.max_bus_delay_gt));
+                    return false;
+                }
+            }
+            true
+        });
+        let candidates_feasible = evaluated.len();
+        if candidates_feasible == 0 {
+            return Err(err(format!("no legal layout meets limits:\n  {}", failure_reasons.join("\n  "))));
+        }
+
         // 3. Select the best legal (0-DRC) candidate according to `self.objective`.
-        let best_idx = select_best_candidate(&evaluated, self.objective)?;
+        let best_idx = select_best_candidate(&evaluated, self.objective, self.datapath_search)?;
         let winner = evaluated.swap_remove(best_idx);
         let solve_ms = t0.elapsed().as_millis();
 
@@ -707,6 +826,8 @@ impl AutoBoardPlanner {
             max_bus_delay_gt: winner.summary.max_bus_delay_gt,
             solve_ms,
             candidates: summaries,
+            candidates_feasible,
+            rejected: failure_reasons,
         };
 
         Ok(PlannedBoard {
@@ -735,6 +856,7 @@ impl AutoBoardPlanner {
 // ============================================================================
 
 struct PreparedMacro {
+    logic: density::Moments,
     spec: MacroSpec,
     tile: Tile,
     local_min: Point,
@@ -971,6 +1093,9 @@ fn build_candidate_placement(
     kind: TopologyKind,
     prepared: &[PreparedMacro],
     buses: &[BusNetSpec],
+    padding: i32,
+    align: bool,
+    reserve: bool,
 ) -> CandidatePlacement {
     let n = prepared.len();
 
@@ -1520,6 +1645,15 @@ fn build_candidate_placement(
                 } else {
                     (5 + 3 * (east_ports.len() as i32) + east_vctl_pad).max(7)
                 };
+                // A high fan-in writeback collector needs room for the
+                // incoming data lane even if its control pins face east.
+                let many_returns = buses.iter().filter(|b| b.mode == BusRouteMode::WireOr
+                    && col_set.contains(&name_map[b.to_inst.as_str()])).count() >= 4;
+                let extra = if reserve && many_returns {
+                    (12 - vctl_pad).max(0)
+                } else { 0 };
+                let col_west_pad = (col_west_pad * padding + 99) / 100 + extra;
+                let col_east_pad = (col_east_pad * padding + 99) / 100;
                 col_west_pads.push(col_west_pad);
                 col_east_pads.push(col_east_pad);
                 let col_start_x = cursor_x + col_west_pad;
@@ -1746,6 +1880,9 @@ fn build_candidate_placement(
                 &cols,
             );
 
+            if align {
+                density::align(&columns, prepared, buses, &name_map, &mut origins, &mut aabbs);
+            }
             // Place extracted cavity/feedback macros using voxel-exact 3D free-cavity scanning!
             let mut cavity_forced_side: BTreeMap<usize, ChannelSide> = BTreeMap::new();
             if !cavity_macros.is_empty() {
@@ -1755,6 +1892,11 @@ fn build_candidate_placement(
                 }
                 let mut next_col_id = columns.len();
                 for &(m_idx, c_target) in &cavity_macros {
+                    // Short corridors leave less headroom for the return bus.
+                    // Also explore the upstream pocket for feedback sources.
+                    let c_target = if padding < 100 && c_target > 1 {
+                        c_target - 1
+                    } else { c_target };
                     let (orig, side) = place_in_voxel_cavity(
                         m_idx,
                         c_target,
@@ -3500,7 +3642,7 @@ fn emit_z_ray(
                     "emit_z_ray {label}: signal strength exhausted at ({x},{y},{zk})"
                 )));
             }
-            router.on((x, y, zk), DUST)?;
+            router.on_auto((x, y, zk), DUST)?;
             router.tile.build.labels.insert((x, y, zk), label.to_owned());
         }
     }
@@ -3815,12 +3957,12 @@ fn synthesize_directed_networks(
             }
 
             // Hub cell at `(x_coll, y, z_exit)`.
-            router.on((x_coll, y, z_exit), DUST)?;
+            router.on_auto((x_coll, y, z_exit), DUST)?;
             router.tile.build.labels.insert((x_coll, y, z_exit), lbl.clone());
 
             let mut ray_reps = 0usize;
             if let Some(&zn_min) = north_zs.iter().next() {
-                router.on((x_coll, y, zn_min), DUST)?;
+                router.on_auto((x_coll, y, zn_min), DUST)?;
                 router.tile.build.labels.insert((x_coll, y, zn_min), lbl.clone());
                 let (r, _) = emit_z_ray(
                     router,
@@ -3837,7 +3979,7 @@ fn synthesize_directed_networks(
                 ray_reps = ray_reps.max(r);
             }
             if let Some(&zs_max) = south_zs.iter().next_back() {
-                router.on((x_coll, y, zs_max), DUST)?;
+                router.on_auto((x_coll, y, zs_max), DUST)?;
                 router.tile.build.labels.insert((x_coll, y, zs_max), lbl.clone());
                 let (r, _) = emit_z_ray(
                     router,
@@ -3868,9 +4010,9 @@ fn synthesize_directed_networks(
                 // Emit a clean 3-block East-isolated tap at `(x_coll + 3, y, z_exit)` for the channel router.
                 let out_lbl = format!("{coll_prefix}_tap_{bit}");
                 router.rep((x_coll + 1, y, z_exit), Dir::East.repeater_toward())?;
-                router.on((x_coll + 2, y, z_exit), DUST)?;
+                router.on_auto((x_coll + 2, y, z_exit), DUST)?;
                 router.tile.build.labels.insert((x_coll + 2, y, z_exit), out_lbl.clone());
-                router.on((x_coll + 3, y, z_exit), DUST)?;
+                router.on_auto((x_coll + 3, y, z_exit), DUST)?;
                 router.tile.build.labels.insert((x_coll + 3, y, z_exit), out_lbl);
                 out_pts.push((x_coll + 3, y, z_exit));
                 let gt = ((bit_reps + ray_reps + 1) * 2) as u32;
@@ -4151,7 +4293,7 @@ fn synthesize_directed_networks(
                 for bit in 0..inner_max_w {
                     let y = y_base + 2 * bit as i32;
                     let lbl = format!("{inner_lbl_base}_{bit}");
-                    router.on((x_inner, y, inner_feed_z), DUST)?;
+                    router.on_auto((x_inner, y, inner_feed_z), DUST)?;
                     router
                         .tile
                         .build
@@ -4320,7 +4462,7 @@ fn synthesize_directed_networks(
                 for bit in 0..outer_max_w {
                     let y = y_base + 2 * bit as i32;
                     let lbl = format!("{outer_lbl_base}_{bit}");
-                    router.on((x_outer, y, outer_feed_z), DUST)?;
+                    router.on_auto((x_outer, y, outer_feed_z), DUST)?;
                     router
                         .tile
                         .build
@@ -4593,7 +4735,7 @@ fn synthesize_directed_networks(
         for bit in 0..max_w {
             let y = y_base + 2 * bit as i32;
             let lbl = format!("{trunk_lbl}_{bit}");
-            router.on((x_trunk, y, z_feed), DUST)?;
+            router.on_auto((x_trunk, y, z_feed), DUST)?;
             router.tile.build.labels.insert((x_trunk, y, z_feed), lbl.clone());
             feed_pts.push((x_trunk, y, z_feed));
 
@@ -7765,7 +7907,10 @@ fn synthesize_candidate(
     let fill_density_pct = router.planner.fill_density_pct(&router.tile);
     let max_bus_delay_gt = router.timing.max_delay_gt();
 
-    // Compute bit-width-weighted HPWL across all declared buses using actual sliced bit-0 offsets.
+    // Measure each lane of the declared slices, including fanout to control inputs.
+    let (logic_radius, logic_density) = density::measures(prepared, &plan.origins, dims);
+    let mut lane_jog = 0u64;
+    let mut aligned_bits = 0;
     let mut weighted_hpwl = 0u64;
     for bus in &buses[..orig_bus_count] {
         let fi = name_to_idx[&bus.from_inst];
@@ -7773,14 +7918,29 @@ fn synthesize_candidate(
         let src_pts = &router.tile.outputs[&format!("{}.{}", prepared[fi].spec.name, bus.from_port)];
         let dst_pts = &router.tile.inputs[&format!("{}.{}", prepared[ti].spec.name, bus.to_port)];
         let (sw, dw) = bus.resolve_ranges(src_pts.len(), dst_pts.len())?;
-        let src = src_pts[bus.src_offset];
-        let dst = dst_pts[bus.dst_offset];
-        let dist =
-            (src.0 - dst.0).unsigned_abs() as u64
-                + (src.1 - dst.1).unsigned_abs() as u64
-                + (src.2 - dst.2).unsigned_abs() as u64;
-        let width = sw.max(dw).max(1) as u64;
-        weighted_hpwl += width * dist * u64::from(bus.weight.max(1));
+        let weight = u64::from(bus.weight.max(1));
+        let from = &prepared[fi];
+        let src_port = &from.tile.outputs[&bus.from_port];
+        let to = &prepared[ti];
+        let dst_port = &to.tile.inputs[&bus.to_port];
+        let dir = infer_output_dir(&from.tile, src_port, (from.local_min, from.local_max));
+        let entry = infer_input_info(&to.tile, dst_port).entry_dir;
+        let (ux, uz) = dir.delta();
+        for bit in 0..sw.max(dw) {
+            let src = src_pts[bus.src_offset + bit % sw];
+            let dst = dst_pts[bus.dst_offset + bit % dw];
+            let dx = i64::from(dst.0) - i64::from(src.0);
+            let dz = i64::from(dst.2) - i64::from(src.2);
+            let dy = u64::from(src.1.abs_diff(dst.1));
+            weighted_hpwl += weight * (dx.unsigned_abs() + dy + dz.unsigned_abs());
+            if sw > 1 && bus.mode != BusRouteMode::VerticalControl {
+                let along = dx * i64::from(ux) + dz * i64::from(uz);
+                let across = dx * i64::from(uz) - dz * i64::from(ux);
+                let jog = across.unsigned_abs() + dy;
+                lane_jog += weight * jog;
+                aligned_bits += usize::from(dir == entry && along > 0 && jog == 0);
+            }
+        }
     }
 
     let summary = CandidateSummary {
@@ -7797,6 +7957,10 @@ fn synthesize_candidate(
         fill_density_pct,
         max_bus_delay_gt,
         weighted_hpwl,
+        logic_radius,
+        logic_density,
+        lane_jog,
+        aligned_bits,
         channels_used,
         crossings_inserted: pre_crossings_inserted + crossings.len(),
     };
@@ -9148,10 +9312,8 @@ fn place_oriented_bus_cross(
     //   `overlap - 1` is odd, `+3` if even); bits `>= overlap + 1` run straight at `x = 0`.
     // - If X-bus is taller: if `overlap - 1` is even (hop at `z = 0`), run bit `overlap` flat at
     //   `z = 2`; otherwise run straight flat at `z = 0`. Bits `>= overlap + 1` run straight at `z = 0`.
-    const GLASS: &str = "minecraft:glass";
     let put_d = |r: &mut BoardRouter, p: Point, lbl: &str| -> Result<(), HdlError> {
-        r.put((p.0, p.1 - 1, p.2), GLASS)?;
-        r.put(p, DUST)?;
+        r.on_auto(p, DUST)?;
         r.tile.build.labels.insert(p, lbl.to_owned());
         Ok(())
     };
@@ -9307,18 +9469,14 @@ fn emit_m2_ramp(
     y_end: i32,
     width: usize,
 ) -> Result<i32, HdlError> {
-    const GLASS: &str = "minecraft:glass";
-    const FLOOR: &str = "minecraft:light_gray_concrete";
     let dy_step = (y_end - y_start).signum();
     let total_dy = (y_end - y_start).abs();
-    let going_up = dy_step > 0;
-    let step_floor = if going_up { GLASS } else { FLOOR };
     let travel_dir = if z_dir > 0 { Dir::South } else { Dir::North };
     let mid_x = (x_even + x_odd) / 2;
 
-    let put_dust = |r: &mut BoardRouter, p: Point, fl: &str, lbl: &str| -> Result<(), HdlError> {
-        r.put((p.0, p.1 - 1, p.2), fl)?;
-        r.put(p, DUST)?;
+    let put_dust = |r: &mut BoardRouter, p: Point, lbl: &str| -> Result<(), HdlError> {
+        // Alternating lanes provide four blocks of vertical clearance on the stairs.
+        r.on_solid(p, DUST)?;
         r.tile.build.labels.insert(p, lbl.to_owned());
         Ok(())
     };
@@ -9332,20 +9490,20 @@ fn emit_m2_ramp(
 
         // 1. Entry split at `z_start` + 1-block flat isolation before entry repeater.
         if is_even {
-            put_dust(router, (x_even, y0, z_start), GLASS, &lbl)?;
+            put_dust(router, (x_even, y0, z_start), &lbl)?;
         } else {
-            put_dust(router, (x_even, y0, z_start), GLASS, &lbl)?;
-            put_dust(router, (mid_x, y0, z_start), GLASS, &lbl)?;
-            put_dust(router, (x_odd, y0, z_start), GLASS, &lbl)?;
+            put_dust(router, (x_even, y0, z_start), &lbl)?;
+            put_dust(router, (mid_x, y0, z_start), &lbl)?;
+            put_dust(router, (x_odd, y0, z_start), &lbl)?;
         }
-        put_dust(router, (xp, y0, z_start + z_dir), GLASS, &lbl)?;
+        put_dust(router, (xp, y0, z_start + z_dir), &lbl)?;
 
         // 2. Entry repeater + flat launch dust.
         let mut zc = z_start + 2 * z_dir;
         let mut yc = y0;
         router.rep((xp, yc, zc), travel_dir.repeater_toward())?;
         zc += z_dir;
-        put_dust(router, (xp, yc, zc), step_floor, &lbl)?;
+        put_dust(router, (xp, yc, zc), &lbl)?;
         zc += z_dir;
 
         // 3. Main 1:1 diagonal stair with periodic repeater refresh every 10 steps (`ss >= 5`).
@@ -9354,36 +9512,36 @@ fn emit_m2_ramp(
         let mut reps = 2usize;
         while rem > 0 {
             if chunk == 10 {
-                put_dust(router, (xp, yc, zc), GLASS, &lbl)?;
+                put_dust(router, (xp, yc, zc), &lbl)?;
                 zc += z_dir;
                 router.rep((xp, yc, zc), travel_dir.repeater_toward())?;
                 reps += 1;
                 zc += z_dir;
-                put_dust(router, (xp, yc, zc), step_floor, &lbl)?;
+                put_dust(router, (xp, yc, zc), &lbl)?;
                 zc += z_dir;
                 chunk = 0;
             }
             yc += dy_step;
-            put_dust(router, (xp, yc, zc), step_floor, &lbl)?;
+            put_dust(router, (xp, yc, zc), &lbl)?;
             zc += z_dir;
             rem -= 1;
             chunk += 1;
         }
 
         // 4. Exit refresh repeater + 1-block flat isolation + rejoin at `z_rejoin`.
-        put_dust(router, (xp, yc, zc), GLASS, &lbl)?;
+        put_dust(router, (xp, yc, zc), &lbl)?;
         zc += z_dir;
         router.rep((xp, yc, zc), travel_dir.repeater_toward())?;
         zc += z_dir;
-        put_dust(router, (xp, yc, zc), GLASS, &lbl)?;
+        put_dust(router, (xp, yc, zc), &lbl)?;
         zc += z_dir;
         let z_rejoin = zc;
         if is_even {
-            put_dust(router, (x_even, yc, z_rejoin), GLASS, &lbl)?;
+            put_dust(router, (x_even, yc, z_rejoin), &lbl)?;
         } else {
-            put_dust(router, (x_odd, yc, z_rejoin), GLASS, &lbl)?;
-            put_dust(router, (mid_x, yc, z_rejoin), GLASS, &lbl)?;
-            put_dust(router, (x_even, yc, z_rejoin), GLASS, &lbl)?;
+            put_dust(router, (x_odd, yc, z_rejoin), &lbl)?;
+            put_dust(router, (mid_x, yc, z_rejoin), &lbl)?;
+            put_dust(router, (x_even, yc, z_rejoin), &lbl)?;
         }
         z_final = z_rejoin;
 
@@ -11373,6 +11531,7 @@ fn push_dedup(pts: &mut Vec<Point>, p: Point) {
 fn select_best_candidate(
     candidates: &[EvaluatedCandidate],
     objective: PlanObjective,
+    datapath_search: bool,
 ) -> Result<usize, HdlError> {
     // Strictly require 0-DRC candidates — never silently return a dirty board!
     let eligible: Vec<usize> = (0..candidates.len())
@@ -11402,8 +11561,14 @@ fn select_best_candidate(
             })
             .unwrap(),
         PlanObjective::Balanced => {
-            // Normalize each metric to `[1.0, ...]` relative to the best among eligible candidates
-            // and minimize `0.45 * delay_ratio + 0.25 * hpwl_ratio + 0.30 * vol_ratio`.
+            // Relative costs keep units comparable. Use a bounded fraction for
+            // detours so a single zero-jog layout cannot dominate the score.
+            let min_radius = eligible.iter()
+                .map(|&i| candidates[i].summary.logic_radius.max(1.))
+                .fold(f64::INFINITY, f64::min);
+            let max_density = eligible.iter()
+                .map(|&i| candidates[i].summary.logic_density)
+                .fold(0.0, f64::max);
             let min_delay = eligible
                 .iter()
                 .map(|&i| candidates[i].summary.max_bus_delay_gt.max(1))
@@ -11428,7 +11593,14 @@ fn select_best_candidate(
                         let dr = (s.max_bus_delay_gt.max(1) as f64) / min_delay;
                         let hr = (s.weighted_hpwl.max(1) as f64) / min_hpwl;
                         let vr = (s.volume.max(1) as f64) / min_vol;
-                        0.45 * dr + 0.25 * hr + 0.30 * vr
+                        if !datapath_search {
+                            return 0.45 * dr + 0.25 * hr + 0.30 * vr;
+                        }
+                        let rr = s.logic_radius.max(1.) / min_radius;
+                        let jog = s.lane_jog as f64 / min_hpwl;
+                        let misaligned = 1. - s.aligned_bits as f64 / candidates[i].routed_bits.max(1) as f64;
+                        let area = if max_density > 0. { max_density / s.logic_density } else { 1. };
+                        0.30 * dr + 0.15 * hr + 0.10 * vr + 0.15 * rr + 0.15 * area + 0.10 * jog + 0.05 * misaligned
                     };
                     score(a).total_cmp(&score(b))
                 })

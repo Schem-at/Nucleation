@@ -12,6 +12,10 @@ use std::collections::{BTreeMap, HashMap};
 
 use mc_tick::{Pos, Simulation};
 
+pub mod pulse;
+pub mod repeaters;
+pub mod wires;
+
 use crate::pla::Build;
 use crate::Compiled;
 
