@@ -1,11 +1,11 @@
 name: Dev tiers
 
 # The everyday gates, mirroring tools/dev.sh so CI and local runs cannot drift.
-# ci.yml stays the release/publish pipeline (tags + manual only).
+# ci.yml stays the release/publish pipeline (tags + manual only, full LTO).
 #
-#   push            -> fast + pre-land
-#   PR into master  -> full (the merge gate)
-#   nightly         -> full, to catch dependency/toolchain drift
+#   push            -> fast + workspace-core + workspace-apps + studio-wasm + pre-land-tests + hygiene + python-feature-subsets (all in parallel)
+#   PR into master  -> fast + workspace-core + workspace-apps + studio-wasm + full + hygiene + python-feature-subsets (all in parallel)
+#   nightly         -> same as PR, to catch dependency/toolchain drift
 on:
   push:
     branches: [ master ]
@@ -27,6 +27,12 @@ env:
   CARGO_INCREMENTAL: 0
   SCCACHE_GHA_ENABLED: "true"
   RUSTC_WRAPPER: sccache
+  # Non-release LTO overrides: dev/PR wheel, WASM, and smoke builds run 3x-5x
+  # faster while release artifacts in ci.yml retain full LTO.
+  CARGO_PROFILE_RELEASE_LTO: "false"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  CARGO_PROFILE_WASM_RELEASE_LTO: "false"
+  CARGO_PROFILE_WASM_RELEASE_CODEGEN_UNITS: "16"
 
 jobs:
   # ---------------------------------------------------------------- fast tier
@@ -39,16 +45,22 @@ jobs:
       - uses: mozilla-actions/sccache-action@v0.0.9
       - uses: Swatinem/rust-cache@v2
         with:
-          # Feature set is part of the fingerprint; key on it so the fast and
-          # pre-land tiers share one warm cache instead of fighting.
-          key: canonical
+          key: fast
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Cache pip downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-fast-${{ hashFiles('bindings/python/pyproject.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-fast-
+            ${{ runner.os }}-pip-
       - name: Install Yosys for HDL simulation checks
         run: |
           sudo apt-get update
-          sudo apt-get install --yes yosys
+          sudo apt-get install --yes --no-install-recommends yosys
       - name: Build and install the Python bridge used by simulation checks
         run: |
           python -m pip install ./bindings/python pytest
@@ -58,11 +70,46 @@ jobs:
         if: always()
         run: sccache -s
 
-  # ------------------------------------------------------------ pre-land tier
-  pre-land:
-    name: pre-land (tests + wasm32 + studio + smoke)
+  # ------------------------------------------------------ workspace-core tier
+  workspace-core:
+    name: workspace (core crates + mc-tick JIT/plans)
     runs-on: ubuntu-latest
-    needs: fast
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: workspace-core
+      - run: tools/dev.sh workspace core
+      - name: sccache stats
+        if: always()
+        run: sccache -s
+
+  # ------------------------------------------------------ workspace-apps tier
+  workspace-apps:
+    name: workspace (cli + mcp)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: workspace-apps
+      - run: tools/dev.sh workspace apps
+      - name: sccache stats
+        if: always()
+        run: sccache -s
+
+  # --------------------------------------------------------- studio-wasm tier
+  studio-wasm:
+    name: studio + wasm32
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -71,19 +118,55 @@ jobs:
       - uses: mozilla-actions/sccache-action@v0.0.9
       - uses: Swatinem/rust-cache@v2
         with:
-          key: canonical
+          key: studio-wasm
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - uses: actions/setup-python@v5
+          cache: 'npm'
+          cache-dependency-path: apps/eda-studio/package-lock.json
+      - name: Cache Playwright headless shell
+        id: playwright-cache
+        uses: actions/cache@v4
         with:
-          python-version: '3.12'
-      - name: Install Studio dependencies and Chromium
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('apps/eda-studio/package-lock.json') }}
+      - name: Install Studio dependencies and Chromium headless shell
         working-directory: apps/eda-studio
         run: |
           npm ci
-          npx playwright install --with-deps chromium
-      - run: tools/dev.sh pre-land
+          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then
+            npx playwright install --only-shell chromium
+          fi
+          npx playwright install-deps chromium-headless-shell
+      - run: tools/dev.sh studio-wasm
+      - name: sccache stats
+        if: always()
+        run: sccache -s
+
+  # ------------------------------------------------------ pre-land-tests tier
+  pre-land-tests:
+    name: pre-land (canonical tests + python smoke)
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: pre-land-tests
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Cache pip downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-preland-${{ hashFiles('bindings/python/pyproject.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-preland-
+            ${{ runner.os }}-pip-
+      - run: tools/dev.sh pre-land-tests
       - name: sccache stats
         if: always()
         run: sccache -s
@@ -112,19 +195,49 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Cache pip downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-full-${{ hashFiles('bindings/python/pyproject.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-full-
+            ${{ runner.os }}-pip-
       - name: Install Yosys for HDL simulation checks
         run: |
           sudo apt-get update
-          sudo apt-get install --yes yosys
+          sudo apt-get install --yes --no-install-recommends yosys
+      - name: Resolve diplomat-tool commit SHA
+        id: diplomat-sha
+        run: |
+          sha=$(git ls-remote https://github.com/Nano112/diplomat refs/heads/nanobind-public-api | cut -f1)
+          if [ -z "$sha" ]; then
+            echo "::error::Failed to resolve Nano112/diplomat nanobind-public-api SHA"
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - name: Cache diplomat-tool
+        id: diplomat-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/diplomat-tool
+          key: ${{ runner.os }}-diplomat-tool-${{ steps.diplomat-sha.outputs.sha }}
       - name: Install diplomat-tool (fork with PHP backend)
-        run: cargo install --git https://github.com/Nano112/diplomat --branch nanobind-public-api diplomat-tool
+        if: steps.diplomat-cache.outputs.cache-hit != 'true'
+        run: cargo install --git https://github.com/Nano112/diplomat --rev "${{ steps.diplomat-sha.outputs.sha }}" diplomat-tool
       - name: Install the Python wheel frontend
         run: python -m pip install build
-      - name: Build and install the Python bridge used by simulation checks
+      - name: Build and install the Python bridge wheel once
         run: |
-          python -m pip install ./bindings/python pytest
+          rm -rf target/python-wheels
+          python -m build --wheel bindings/python --outdir target/python-wheels
+          python -m pip install target/python-wheels/*.whl pytest
           python -m pytest -q bindings/python/tests
-      - run: tools/dev.sh full
+      - name: Run full tier
+        env:
+          SKIP_WHEEL_BUILD: "1"
+          PREPUSH_SKIP_RUST_CHECKS: "1"
+        run: tools/dev.sh full
       - name: sccache stats
         if: always()
         run: sccache -s
@@ -167,6 +280,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Cache pip downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-subset-${{ hashFiles('bindings/python/pyproject.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-subset-
+            ${{ runner.os }}-pip-
       - name: Build and test the installed subset wheel
         run: |
           python -m pip install ./bindings/python pytest cmake ninja 'nanobind>=2.12,<3'

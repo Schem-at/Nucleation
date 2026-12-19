@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # Nucleation dev loop — tiered checks.
 #
-#   tools/dev.sh fast [crate]     seconds   — the edit/compile loop
-#   tools/dev.sh pre-land         minutes   — run before you hand work over
-#   tools/dev.sh full             the merge gate — everything, exhaustive
-#   tools/dev.sh doctor           build-environment health (tools/doctor.sh)
+#   tools/dev.sh fast [crate]          seconds   — the edit/compile loop
+#   tools/dev.sh workspace [core|apps|all]       — workspace crate suites + clippy
+#   tools/dev.sh studio-wasm                     — wasm32 checks + Studio build/verify
+#   tools/dev.sh pre-land-tests                  — canonical root tests + python smoke
+#   tools/dev.sh pre-land              minutes   — run before you hand work over
+#   tools/dev.sh full                  the merge gate — everything, exhaustive
+#   tools/dev.sh doctor                build-environment health (tools/doctor.sh)
 #
 # WHY THIS EXISTS
 # The repo can be built with many feature combinations (default / simulation /
@@ -23,6 +26,11 @@ ROOT="$PWD"
 # simulation, rendering, scripting-*, voxelize, world-segment and mc-tick;
 # meshing is named explicitly so the intent survives a bridge-full edit.
 CANON="bridge-full,routing,hdl,meshing"
+
+# Independent workspace crates that do NOT depend on the root `nucleation`
+# crate. Testing these in `fast` avoids recompiling root `nucleation` under
+# `nucleation-cli`/`nucleation-mcp`'s non-canonical feature sets.
+INDEP_CRATES=(-p pnr-core -p nucleation-routing -p nucleation-hdl -p mc-tick -p mc-tick-jit -p mc-test -p mc-tick-trace)
 
 # Exhaustive sim suites cover complete four-bit truth tables. Production-width
 # generators also receive structural audits, because an exhaustive eight-bit
@@ -78,10 +86,10 @@ tier_fast() {
     # The root crate's own `--lib` set is ~1276 tests and ~3 MINUTES of runtime
     # (measured; it is runtime, not build — a filtered single-test run costs the
     # same). That belongs in pre-land, not in a per-keystroke tier. Here we run
-    # every *other* workspace crate's unit tests, which are sub-second, and get
-    # real signal for the crates most work actually happens in.
-    step "test --workspace --exclude nucleation --lib" \
-      cargo test --workspace --exclude nucleation --lib || true
+    # the independent workspace crates' unit tests, which are sub-second and
+    # never trigger a non-canonical rebuild of the root `nucleation` crate.
+    step "test independent workspace crates (--lib)" \
+      cargo test "${INDEP_CRATES[@]}" --lib || true
     printf '    \033[2mroot-crate lib tests (~3 min) run in pre-land; pass a crate name to target one\033[0m\n'
   fi
 
@@ -98,16 +106,47 @@ tier_fast() {
       --verilog redstone-eda/hdl/popcnt4.v --top popcnt4 --cases "$SAMPLE_CASES" || true
 }
 
-# ------------------------------------------------------------ tier: pre-land
-# Goal: minutes. Must pass before work leaves your machine.
-tier_pre_land() {
-  step "wasm32 unsigned buffer offsets" node --test tests/node_wasm_large_offsets_test.mjs || true
-  step "test (canonical, full)" cargo test --features "$CANON" || true
+# ------------------------------------------------------------ tier: workspace
+# Independent core crates and app crates (CLI + MCP), split so CI runs them in
+# parallel without blocking on `fast` or rebuilding unrelated feature sets.
+tier_workspace() {
+  local group="${1:-all}"
+  case "$group" in
+    core)
+      step "test: core workspace crates" \
+        cargo test -p pnr-core -p nucleation-routing -p nucleation-hdl \
+          -p mc-tick-jit -p blockpedia-core -p mc-test -p mc-tick-trace || true
+      step "test: mc-tick (live-wire-plans)" \
+        cargo test -p mc-tick --features live-wire-plans || true
+      # `mc-tick-jit` is clippy-clean, so enforce `-D warnings` there.
+      # `mc-tick` has pre-existing clippy lints outside our scope, so run
+      # clippy non-fatally (still fails on compile / deny-by-default errors).
+      step "clippy: mc-tick-jit (-D warnings)" \
+        cargo clippy --no-deps -p mc-tick-jit --all-targets -- -D warnings || true
+      step "clippy: mc-tick (live-wire-plans)" \
+        cargo clippy --no-deps -p mc-tick --features live-wire-plans --lib || true
+      ;;
+    apps)
+      step "test: nucleation-cli" cargo test -p nucleation-cli || true
+      step "test: nucleation-mcp" cargo test -p nucleation-mcp || true
+      step "clippy: nucleation-cli" cargo clippy --no-deps -p nucleation-cli --bins || true
+      step "clippy: nucleation-mcp" cargo clippy --no-deps -p nucleation-mcp --all-targets || true
+      ;;
+    all)
+      tier_workspace core
+      tier_workspace apps
+      ;;
+    *)
+      echo "usage: tools/dev.sh workspace [core|apps|all]" >&2
+      exit 2
+      ;;
+  esac
+}
 
-  # Every workspace crate's full suite, integration tests included — this is
-  # where mc-tick's slow simulations (machine_graph ~89s, timeline ~14s) get
-  # run, having been kept out of `fast`.
-  step "test --workspace (all crates, integration suites)" cargo test --workspace || true
+# ---------------------------------------------------------- tier: studio-wasm
+# WASM compatibility checks, npm EDA engine bundle, and headless Studio verify.
+tier_studio_wasm() {
+  step "wasm32 unsigned buffer offsets" node --test tests/node_wasm_large_offsets_test.mjs || true
 
   # wasm32 x3. WASM compatibility is a REQUIREMENT for the routing crates and
   # the browser engine; these break on fs/thread/rng use that native never sees.
@@ -141,8 +180,32 @@ tier_pre_land() {
 
   step "studio: build + headless verify" bash -c \
     'cd apps/eda-studio && { [ -d node_modules ] || npm ci; }; npm run build && npm run verify' || true
+}
 
+# ------------------------------------------------------- tier: pre-land-tests
+# Canonical root crate tests + Python bridge smoke (runs in CI on push; PRs run
+# the superset in `full`).
+tier_pre_land_tests() {
+  step "test (canonical, full)" cargo test --features "$CANON" || true
   step "python demo smoke" ./examples/bridge_smoke/python/run.sh || true
+}
+
+# ------------------------------------------------------------ tier: pre-land
+# Goal: minutes. Must pass before work leaves your machine.
+tier_pre_land() {
+  tier_pre_land_tests
+
+  # Every non-root workspace crate's full suite, integration tests included —
+  # this is where mc-tick's slow simulations (machine_graph ~89s, timeline ~14s)
+  # get run, having been kept out of `fast`. Excluding `nucleation` avoids a
+  # duplicate 3-minute default-feature rebuild + test run of the root crate
+  # right after `test (canonical, full)`.
+  step "test --workspace --exclude nucleation (all non-root crates, integration suites)" \
+    cargo test --workspace --exclude nucleation || true
+  step "test: mc-tick (live-wire-plans, --lib)" \
+    cargo test -p mc-tick --features live-wire-plans --lib || true
+
+  tier_studio_wasm
 }
 
 # ---------------------------------------------------------------- tier: full
@@ -185,22 +248,32 @@ tier_full() {
   done
 
   # Wheel + npm rebuild. Only the bridge surface affects these; the guards in
-  # package-npm.sh make a no-op rebuild cheap.
+  # package-npm.sh make a no-op rebuild cheap. CI can pre-build and install the
+  # wheel once before running `tier_full` and set SKIP_WHEEL_BUILD=1.
   step "npm package (wasm)"       ./tools/package-npm.sh dist/npm || true
-  step "python wheel"             python3 -m build --wheel bindings/python \
-    --outdir target/python-wheels || true
+  if [[ "${SKIP_WHEEL_BUILD:-0}" == "1" ]]; then
+    printf '\n\033[1;34m==> python wheel (skipped: SKIP_WHEEL_BUILD=1)\033[0m\n'
+  else
+    step "python wheel"             python3 -m build --wheel bindings/python \
+      --outdir target/python-wheels || true
+  fi
 
   # Everything CI gates on: bindings freshness/determinism, coverage, smokes.
-  step "prepush gates"            python3 tools/prepush.py || true
+  # The 4 overlapping Rust checks already ran above in `tier_full`.
+  step "prepush gates"            env PREPUSH_SKIP_RUST_CHECKS="${PREPUSH_SKIP_RUST_CHECKS:-1}" \
+    python3 tools/prepush.py || true
 }
 
 TIER="${1:-fast}"
 shift || true
 case "$TIER" in
-  fast)     tier_fast "${1:-}" ;;
-  pre-land) tier_pre_land ;;
-  full)     tier_full ;;
-  doctor)   exec ./tools/doctor.sh ;;
-  *) echo "usage: tools/dev.sh {fast [crate]|pre-land|full|doctor}" >&2; exit 2 ;;
+  fast)           tier_fast "${1:-}" ;;
+  workspace)      tier_workspace "${1:-all}" ;;
+  studio-wasm)    tier_studio_wasm ;;
+  pre-land-tests) tier_pre_land_tests ;;
+  pre-land)       tier_pre_land ;;
+  full)           tier_full ;;
+  doctor)         exec ./tools/doctor.sh ;;
+  *) echo "usage: tools/dev.sh {fast [crate]|workspace [core|apps|all]|studio-wasm|pre-land-tests|pre-land|full|doctor}" >&2; exit 2 ;;
 esac
 summary

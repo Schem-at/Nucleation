@@ -5,6 +5,7 @@ Runs the same gates CI does: core tests, bindings freshness/determinism,
 bridge coverage, and the local smoke tests. Fast-fails on the first error.
 """
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -55,8 +56,24 @@ CHECKS: list[tuple[str, list[str]]] = [
 ]
 
 
+# Rust build/test checks already run earlier in `tools/dev.sh full`.
+# When invoked from `tier_full` with `PREPUSH_SKIP_RUST_CHECKS=1`, skip these
+# four to avoid running them twice while keeping standalone `prepush.py`
+# behavior 100% unchanged.
+RUST_CHECKS_IN_FULL = {
+    "cargo test",
+    "bridge builds",
+    "bridge+mc-tick builds",
+    "cli render builds",
+}
+
+
 def main() -> int:
+    skip_rust = os.environ.get("PREPUSH_SKIP_RUST_CHECKS") == "1"
     for name, cmd in CHECKS:
+        if skip_rust and name in RUST_CHECKS_IN_FULL:
+            print(f"==> {name} (skipped: PREPUSH_SKIP_RUST_CHECKS=1)")
+            continue
         print(f"==> {name}")
         proc = subprocess.run(cmd, cwd=ROOT)
         if proc.returncode != 0:
