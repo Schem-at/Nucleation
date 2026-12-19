@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Read-only, loopback Circuit Atlas server over the retained local archive.
+"""Loopback Circuit Atlas server over retained originals and evidence.
 
 python3 tools/serve_tick_archive.py --archive /path/to/archive --port 8767
 Rust/WASM builds are separate; this server never compiles or executes downloads.
+Saved Mojang skin PNGs are cached separately without changing any original.
 """
 import argparse
 import collections
@@ -19,6 +20,7 @@ import urllib.parse
 from xml.sax.saxutils import escape
 
 from prepare_tick_logic_archive import NBTReader, MAX_NBT, varints
+from player_head_skins import cached_skin
 
 REPO = Path(__file__).resolve().parents[1]
 APP = REPO / 'apps/schematic-atlas'
@@ -86,6 +88,22 @@ class Archive:
         self.by_hash = collections.defaultdict(list)
         for row in self.library['entries']:
             self.by_hash[row['sha256']].append(row)
+        self.door_exports = {}
+        pointer = root / 'collections/plot-doors/current.json'
+        if pointer.is_file():
+            current = json.loads(pointer.read_bytes())
+            directory = (root / current['directory']).resolve()
+            if not directory.is_relative_to(root.resolve()):
+                raise ValueError('Door export path escapes archive')
+            data = (directory / 'manifest.json').read_bytes()
+            manifest = json.loads(data)
+            if (hashlib.sha256(data).hexdigest() != current['manifest_sha256']
+                    or current['entries'] != manifest['entries'] or current['counts'] != manifest['counts']):
+                raise ValueError('Door collection manifest changed; regenerate its export')
+            self.door_exports = current
+            for entry in current['entries']:
+                for row in self.by_hash.get(entry['source_sha256'], []):
+                    row['door_export'] = entry
         self.inspections = {}
         render_manifest = root / 'rendered-thumbnails/manifest.json'
         self.thumbnails = json.loads(render_manifest.read_text()).get('entries', {}) if render_manifest.exists() else {}
@@ -138,6 +156,23 @@ class Archive:
     def engine(self):
         p = LAB / 'public/engine/build-info.json'
         return json.loads(p.read_text()) if p.exists() else {'status': 'not built'}
+
+    def door_file(self, kind, key):
+        if kind == 'bundle':
+            entry = self.door_exports.get('bundles', {}).get(key)
+            if not entry: raise KeyError('Unknown door bundle')
+            path = (self.root / entry['path']).resolve()
+            if not path.is_relative_to(self.root.resolve()): raise ValueError('Invalid bundle path')
+            if hashlib.sha256(path.read_bytes()).hexdigest() != entry['sha256']:
+                raise ValueError('Door bundle changed; regenerate its export')
+            return path
+        if kind == 'protocol':
+            entry = next((e for e in self.door_exports.get('entries', []) if e['source_sha256'] == key), None)
+            if not entry: raise KeyError('Unknown door protocol')
+            path = (self.root / self.door_exports['directory'] / entry['protocol']).resolve()
+            if not path.is_relative_to(self.root.resolve()): raise ValueError('Invalid protocol path')
+            return path
+        raise KeyError('Unknown door file')
 
     def thumbnail(self, sha):
         result = self.thumbnails.get(sha, {'status': 'missing'})
@@ -206,7 +241,7 @@ class Archive:
             return result
 
     def slim(self):
-        keys = ['source', 'source_url', 'path', 'title', 'kind', 'bytes', 'sha256', 'data_version', 'dimensions', 'declared_blocks', 'non_air_blocks', 'entities', 'block_entities', 'palette_blocks', 'tags', 'priority', 'readiness', 'validation_status', 'validation_detail', 'validation_evidence', 'simulation_status', 'functional_status', 'vanilla_status', 'benchmark_status', 'local_path', 'evidence_basis', 'inspection', 'category', 'classification', 'bounds', 'cutoff_face_contacts', 'review_tags', 'isolation']
+        keys = ['source', 'source_url', 'path', 'title', 'kind', 'bytes', 'sha256', 'data_version', 'dimensions', 'declared_blocks', 'non_air_blocks', 'entities', 'block_entities', 'palette_blocks', 'tags', 'priority', 'readiness', 'validation_status', 'validation_detail', 'validation_evidence', 'simulation_status', 'functional_status', 'vanilla_status', 'benchmark_status', 'local_path', 'evidence_basis', 'inspection', 'category', 'classification', 'bounds', 'cutoff_face_contacts', 'review_tags', 'isolation', 'door_export']
         rows = []
         for row in self.library['entries']:
             record = {k: row[k] for k in keys if k in row}
@@ -221,7 +256,7 @@ class Archive:
                 record['dimensions'] = [284, 208, 295]
             rows.append(record)
         summary = {k: v for k, v in self.library.items() if k not in ['entries', 'unmatched_curation']}
-        summary.update(sources=len({r['source'] for r in rows}), validated=len({r['sha256'] for r in rows if r.get('validation_status') in ['functional_pass', 'vanilla_tick_end_parity_pass']}))
+        summary.update(sources=len({r['source'] for r in rows}), validated=len({r['sha256'] for r in rows if r.get('validation_status') in ['functional_pass', 'vanilla_tick_end_parity_pass', 'vanilla_sampled_block_parity_pass']}))
         return {'summary': summary, 'entries': rows}
 
 
@@ -252,6 +287,17 @@ def main():
             try:
                 if path == '/api/library': return self.json(archive.slim())
                 if path == '/api/engine': return self.json(archive.engine())
+                if path.startswith('/api/player-skin/'):
+                    digest = path.removeprefix('/api/player-skin/')
+                    if not re.fullmatch(r'[a-f0-9]{1,64}', digest): return self.json({'error':'Invalid skin hash'}, 400)
+                    try:
+                        return self.file(cached_skin(archive.root/'player-skins', digest))
+                    except Exception:
+                        return self.json({'error':'Saved skin is unavailable; the renderer can use its default skin'}, 502)
+                if path.startswith('/api/door-bundle/'):
+                    p = archive.door_file('bundle', path.rsplit('/', 1)[1]); return self.file(p, p.name)
+                if path.startswith('/api/door-protocol/'):
+                    p = archive.door_file('protocol', path.rsplit('/', 1)[1]); return self.file(p, p.name)
                 if path.startswith('/api/file/'):
                     p = archive.path(path.rsplit('/', 1)[1]); return self.file(p, p.name)
                 if path.startswith('/api/entry/'):
