@@ -31,6 +31,8 @@ const GROWTH_STEP: i32 = 16;
 pub struct World {
     #[cfg(feature = "live-wire-plans")]
     live: crate::live_wire::Plans,
+    #[cfg(feature = "live-wire-plans")]
+    wire_nets: crate::wire_net::WireNetCache,
     bounds: Bounds,
     states: Vec<StateId>,
     size: [u32; 3],
@@ -105,6 +107,8 @@ impl World {
         Self {
             #[cfg(feature = "live-wire-plans")]
             live: Default::default(),
+            #[cfg(feature = "live-wire-plans")]
+            wire_nets: Default::default(),
             size,
             layer_stride: size[0] as usize * size[2] as usize,
             bounds,
@@ -191,7 +195,10 @@ impl World {
         self.bounds = grown;
         self.states = states;
         #[cfg(feature = "live-wire-plans")]
-        self.live.clear();
+        {
+            self.live.clear();
+            self.wire_nets.clear();
+        }
         #[cfg(any(feature = "experiment-wire-plan", feature = "experiment-piston-plan"))]
         self.plan_journal.reset();
         #[cfg(feature = "experiment-execution-view")]
@@ -380,6 +387,7 @@ impl World {
         #[cfg(feature = "live-wire-plans")]
         if previous != state {
             self.live.changed(index, previous, state);
+            self.wire_nets.changed(index, previous, state);
         }
         #[cfg(any(feature = "experiment-wire-plan", feature = "experiment-piston-plan"))]
         if previous != state { self.plan_journal.record(pos, previous, state); }
@@ -396,11 +404,84 @@ impl World {
         self.bounds.contains(pos)
     }
 
-    /// Toggle the per-world cache for ordinary vanilla dust input queries.
-    /// Turning it off releases the plans without changing simulation state.
+    /// Toggle the per-world cache for ordinary vanilla dust input queries and
+    /// compiled wire networks. Turning it off releases the caches without
+    /// changing simulation state.
     #[cfg(feature = "live-wire-plans")]
     pub fn set_live_wire_plans(&mut self, enabled: bool) {
         self.live.set_enabled(enabled);
+        self.wire_nets.set_enabled(enabled);
+    }
+
+    /// Toggle opt-in fast (Alternate-Current-style) wire-network collapsing.
+    ///
+    /// When disabled (the default), only wire networks proven free of watching
+    /// observers and non-diode/torch/lamp boundary listeners are collapsed so
+    /// vanilla update order stays bit-exact. When enabled, all eligible dust
+    /// networks collapse in O(N) even with pistons or observers attached.
+    #[cfg(feature = "live-wire-plans")]
+    pub fn set_fast_wire(&mut self, enabled: bool) {
+        if enabled {
+            self.live.set_enabled(true);
+            self.wire_nets.set_enabled(true);
+        }
+        self.wire_nets.set_fast_wire(enabled);
+    }
+
+    /// Whether opt-in fast wire-network collapsing is enabled.
+    #[cfg(feature = "live-wire-plans")]
+    #[inline]
+    pub fn fast_wire(&self) -> bool {
+        self.wire_nets.fast_wire()
+    }
+
+    /// Inspect wire-network collapsing statistics.
+    #[cfg(feature = "live-wire-plans")]
+    pub fn wire_net_stats(&self) -> crate::WireNetStats {
+        self.wire_nets.stats()
+    }
+
+    #[cfg(feature = "live-wire-plans")]
+    #[inline]
+    pub(crate) fn wire_nets_enabled(&self) -> bool {
+        self.wire_nets.stats().enabled
+    }
+
+    #[cfg(feature = "live-wire-plans")]
+    #[inline]
+    pub(crate) fn wire_nets_bypassed(&self) -> bool {
+        self.wire_nets.bypassed()
+    }
+
+    #[cfg(feature = "live-wire-plans")]
+    #[inline]
+    pub(crate) fn set_wire_nets_bypass(&mut self) {
+        self.wire_nets.set_bypass();
+    }
+
+    #[cfg(feature = "live-wire-plans")]
+    #[inline]
+    pub(crate) fn interior_wire_net_base(&self, pos: Pos) -> Option<(usize, isize, isize)> {
+        let reader = self.local_reader(pos)?;
+        Some((reader.base, reader.row, reader.layer))
+    }
+
+    #[cfg(feature = "live-wire-plans")]
+    #[inline]
+    pub(crate) fn raw_states_mut(&mut self) -> &mut [StateId] {
+        &mut self.states
+    }
+
+    #[cfg(feature = "live-wire-plans")]
+    #[inline]
+    pub(crate) fn take_wire_net_table(&mut self) -> Option<Box<crate::wire_net::NetTable>> {
+        self.wire_nets.take_table()
+    }
+
+    #[cfg(feature = "live-wire-plans")]
+    #[inline]
+    pub(crate) fn restore_wire_net_table(&mut self, table: Box<crate::wire_net::NetTable>) {
+        self.wire_nets.restore_table(table);
     }
 
     /// Inspect local dust plans without querying power or advancing time.

@@ -44,6 +44,7 @@ const MAX_EVENT_CHAIN: usize = 1024;
 #[derive(Default)]
 struct MovingPhaseScratch {
     due: Vec<PendingMove>,
+    due_ticks: Vec<crate::schedule::ScheduledTick>,
 }
 
 impl std::fmt::Debug for MovingPhaseScratch {
@@ -480,6 +481,12 @@ pub struct Simulation {
     /// Held from construction so `reset` is exactly "as loaded" rather than
     /// "as I last remembered to snapshot".
     initial: Checkpoint,
+    /// Optional compiled tick-accurate redstone engine for static logic regions.
+    #[cfg(feature = "live-wire-plans")]
+    compiled_tick: Option<Box<crate::compiled_tick::CompiledTickEngine>>,
+    /// Set once compilation declines a build (e.g. doors/flyers) to avoid retries.
+    #[cfg(feature = "live-wire-plans")]
+    compiled_tick_rejected: bool,
 }
 
 /// Whether a saved body is the one nonzero-motion frozen pose we can identify
@@ -611,6 +618,10 @@ impl Simulation {
             ticking: None,
             tick: 0,
             initial,
+            #[cfg(feature = "live-wire-plans")]
+            compiled_tick: None,
+            #[cfg(feature = "live-wire-plans")]
+            compiled_tick_rejected: false,
         }
     }
 
@@ -623,6 +634,8 @@ impl Simulation {
     /// Note that frozen pending moves also keep [`Simulation::is_quiescent`]
     /// false, so bounded runs should use [`Simulation::run`].
     pub fn set_ticking_bounds(&mut self, bounds: Bounds) {
+        #[cfg(feature = "live-wire-plans")]
+        self.flush_and_drop_compiled();
         self.ticking = Some(bounds);
     }
 
@@ -631,6 +644,8 @@ impl Simulation {
     /// Off by default: the tick loop should not pay for observability nobody asked
     /// for, and a simulation used for timing runs millions of ticks.
     pub fn record(&mut self) {
+        #[cfg(feature = "live-wire-plans")]
+        self.flush_and_drop_compiled();
         self.timeline = None;
         self.log = Some(Vec::new());
         self.inv_log = Some(Vec::new());
@@ -880,6 +895,8 @@ impl Simulation {
     /// draw order do not, so a seeded run is reproducible against itself but
     /// not against a vanilla capture.
     pub fn set_random_ticks(&mut self, speed: u8) {
+        #[cfg(feature = "live-wire-plans")]
+        self.flush_and_drop_compiled();
         self.random_tick_speed = speed;
     }
 
@@ -3160,6 +3177,8 @@ impl Simulation {
     /// recording state.
     pub fn record_updates(&mut self, on: bool) {
         if on {
+            #[cfg(feature = "live-wire-plans")]
+            self.flush_and_drop_compiled();
             self.upd_saved = None;
             self.upd_log = Some(Vec::new());
         } else {
@@ -3197,6 +3216,8 @@ impl Simulation {
 
     /// The behaviour table, for registering block behaviour.
     pub fn behaviours_mut(&mut self) -> &mut BehaviourTable {
+        #[cfg(feature = "live-wire-plans")]
+        self.flush_and_drop_compiled();
         &mut self.behaviours
     }
 
@@ -3233,6 +3254,10 @@ impl Simulation {
     /// happened — not the tick the last event occurred on.
     /// The block ticks this simulation has pending, as `(fires on, position)`.
     pub fn pending_ticks(&self) -> Vec<(u64, Pos)> {
+        #[cfg(feature = "live-wire-plans")]
+        if let Some(eng) = &self.compiled_tick {
+            return eng.pending_ticks();
+        }
         self.ticks.pending()
     }
 
@@ -3340,6 +3365,8 @@ impl Simulation {
     /// and for tests. Once behaviour exists, in-tick changes must go through the
     /// tick context so neighbour updates happen.
     pub fn world_mut(&mut self) -> &mut World {
+        #[cfg(feature = "live-wire-plans")]
+        self.flush_and_drop_compiled();
         &mut self.world
     }
 
@@ -3365,6 +3392,8 @@ impl Simulation {
 
     /// Registry and world together, for loaders that must intern while writing.
     pub fn registry_and_world_mut(&mut self) -> (&mut StateRegistry, &mut World) {
+        #[cfg(feature = "live-wire-plans")]
+        self.flush_and_drop_compiled();
         (&mut self.registry, &mut self.world)
     }
 
@@ -3389,7 +3418,15 @@ impl Simulation {
     /// Quiescence is the natural stopping condition for timing a contraption:
     /// run until the build stops doing anything.
     pub fn is_quiescent(&self) -> bool {
-        self.ticks.is_empty()
+        #[cfg(feature = "live-wire-plans")]
+        let compiled_quiet = self
+            .compiled_tick
+            .as_ref()
+            .map_or(true, |eng| eng.is_quiescent());
+        #[cfg(not(feature = "live-wire-plans"))]
+        let compiled_quiet = true;
+        compiled_quiet
+            && self.ticks.is_empty()
             && self.fluids.is_empty()
             && self.events.is_empty()
             && self.moves.is_empty()
@@ -3405,10 +3442,167 @@ impl Simulation {
             ))
     }
 
+    #[cfg(feature = "live-wire-plans")]
+    pub(crate) fn flush_and_drop_compiled(&mut self) {
+        if let Some(mut eng) = self.compiled_tick.take() {
+            eng.flush_all_into(
+                &mut self.world,
+                &mut self.comparator_out,
+                &mut self.toggles,
+                &mut self.ticks,
+                self.tick,
+            );
+        }
+        self.compiled_tick_rejected = false;
+    }
+
+    #[cfg(feature = "live-wire-plans")]
+    fn compiled_eligible(&self) -> bool {
+        if !self.world.wire_nets_enabled()
+            || self.behaviours.has_custom
+            || self.log.is_some()
+            || self.upd_log.is_some()
+            || self.timeline.is_some()
+            || crate::diagnostics::tracing()
+            || self.random_tick_speed != 0
+            || self.ticking.is_some()
+            || !self.fluids.is_empty()
+            || !self.events.is_empty()
+            || !self.moves.is_empty()
+            || !self.commands.is_empty()
+            || !self.world.jukebox_ticks.is_empty()
+            || !self.world.creaking_hearts.is_empty()
+            || !self.item_entities.items.is_empty()
+            || !self.item_entities.eggs.is_empty()
+            || !self.item_entities.powder.is_empty()
+            || !self.item_entities.pending_spawns.is_empty()
+            || self.item_entities.wire_orientation.is_some()
+            || !self.minecarts.is_empty()
+            || !self.bodies.is_empty()
+            || !self.tnts.is_empty()
+            || self.refusal().is_some()
+        {
+            return false;
+        }
+        // Allow idle disabled hoppers (e.g. CPU-21's single disabled hopper),
+        // rejecting any actively ticking or enabled hopper.
+        for &tpos in &self.tickers {
+            let desc = self.registry.descriptor(self.world.get(tpos)).unwrap_or("");
+            if !desc.starts_with("minecraft:hopper[enabled=false") {
+                return false;
+            }
+            if self
+                .hopper_state
+                .get(&tpos)
+                .is_some_and(|h| h.cooldown > 0)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[cfg(feature = "live-wire-plans")]
+    fn ensure_compiled_tick(&mut self) -> bool {
+        if self.compiled_tick.is_some() {
+            if self.compiled_eligible() {
+                return true;
+            }
+            self.flush_and_drop_compiled();
+            return false;
+        }
+        if self.compiled_tick_rejected || !self.compiled_eligible() {
+            return false;
+        }
+        if let Some(eng) = crate::compiled_tick::CompiledTickEngine::try_compile(
+            &self.world,
+            &self.behaviours,
+            &self.comparator_out,
+            &self.inventories,
+            &self.minecarts,
+            &self.ticks,
+            &self.toggles,
+        ) {
+            self.ticks.clear_pending();
+            self.compiled_tick = Some(eng);
+            true
+        } else {
+            self.compiled_tick_rejected = true;
+            false
+        }
+    }
+
+    #[cfg(feature = "live-wire-plans")]
+    fn handle_compiled_boundary(
+        &mut self,
+        eng: &mut Box<crate::compiled_tick::CompiledTickEngine>,
+    ) -> Option<StopReason> {
+        eng.sync_dirty_to_world(&mut self.world, &mut self.comparator_out, &mut self.toggles);
+        let hits = eng.take_boundary_hits();
+        for bpos in hits {
+            self.updates.push(crate::behaviour::UpdateEntry::single(
+                bpos,
+                Dir::Down,
+                crate::behaviour::UpdateKind::Neighbor,
+            ));
+            self.propagate();
+        }
+        if !self.events.is_empty() {
+            if let Some(stop) = self.run_phase(Phase::BlockEvents) {
+                return Some(stop);
+            }
+        }
+        if !self.moves.is_empty() || !self.tickers.is_empty() {
+            if let Some(stop) = self.run_phase(Phase::BlockEntities) {
+                return Some(stop);
+            }
+        }
+        None
+    }
+
     /// Run exactly one tick, walking all ten phases in order.
     pub fn step(&mut self) -> StopReason {
         if self.refusal().is_some() {
             return StopReason::Unsupported;
+        }
+        #[cfg(feature = "live-wire-plans")]
+        if self.ensure_compiled_tick() {
+            let mut eng = self.compiled_tick.take().unwrap();
+            let outcome = eng.step_one(self.tick);
+            if matches!(outcome, crate::compiled_tick::StepOutcome::BoundaryHit) {
+                self.in_tick = true;
+                let stop = self.handle_compiled_boundary(&mut eng);
+                self.in_tick = false;
+                self.phase = None;
+                if let Some(stop) = stop {
+                    eng.flush_all_into(
+                        &mut self.world,
+                        &mut self.comparator_out,
+                        &mut self.toggles,
+                        &mut self.ticks,
+                        self.tick,
+                    );
+                    self.compiled_tick_rejected = true;
+                    return stop;
+                }
+                if !self.moves.is_empty() || !self.fluids.is_empty() || !self.ticks.is_empty() || !self.compiled_eligible() {
+                    eng.flush_all_into(
+                        &mut self.world,
+                        &mut self.comparator_out,
+                        &mut self.toggles,
+                        &mut self.ticks,
+                        self.tick,
+                    );
+                    self.compiled_tick_rejected = true;
+                } else {
+                    self.compiled_tick = Some(eng);
+                }
+            } else {
+                eng.sync_dirty_to_world(&mut self.world, &mut self.comparator_out, &mut self.toggles);
+                self.compiled_tick = Some(eng);
+            }
+            self.tick += 1;
+            return StopReason::Completed;
         }
         self.in_tick = true;
         for phase in PHASE_ORDER {
@@ -3435,10 +3629,76 @@ impl Simulation {
         StopReason::Completed
     }
 
+    /// Opt-in fast (Alternate-Current-style) wire-network collapsing.
+    ///
+    /// Default `false` keeps 100% vanilla-exact update order and collapses only
+    /// provably equivalent dust networks. Enabling `true` collapses all eligible
+    /// wire networks in O(N), including those with pistons or observers attached.
+    #[cfg(feature = "live-wire-plans")]
+    pub fn set_fast_wire(&mut self, enabled: bool) {
+        self.world.set_fast_wire(enabled);
+    }
+
+    /// Whether opt-in fast wire-network collapsing is enabled.
+    #[cfg(feature = "live-wire-plans")]
+    pub fn fast_wire(&self) -> bool {
+        self.world.fast_wire()
+    }
+
+    /// Inspect wire-network collapsing statistics.
+    #[cfg(feature = "live-wire-plans")]
+    pub fn wire_net_stats(&self) -> crate::WireNetStats {
+        self.world.wire_net_stats()
+    }
+
     /// Run `ticks` ticks, stopping early only on failure.
     pub fn run(&mut self, ticks: u64) -> StopReason {
         if self.refusal().is_some() {
             return StopReason::Unsupported;
+        }
+        #[cfg(feature = "live-wire-plans")]
+        if ticks > 0 && self.ensure_compiled_tick() {
+            let mut eng = self.compiled_tick.take().unwrap();
+            let mut remaining = ticks;
+            while remaining > 0 {
+                let outcome = eng.step_one(self.tick);
+                if matches!(outcome, crate::compiled_tick::StepOutcome::BoundaryHit) {
+                    self.in_tick = true;
+                    let stop = self.handle_compiled_boundary(&mut eng);
+                    self.in_tick = false;
+                    self.phase = None;
+                    if let Some(stop) = stop {
+                        eng.flush_all_into(
+                            &mut self.world,
+                            &mut self.comparator_out,
+                            &mut self.toggles,
+                            &mut self.ticks,
+                            self.tick,
+                        );
+                        self.compiled_tick_rejected = true;
+                        return stop;
+                    }
+                    self.tick += 1;
+                    remaining -= 1;
+                    if !self.moves.is_empty() || !self.fluids.is_empty() || !self.ticks.is_empty() || !self.compiled_eligible() {
+                        eng.flush_all_into(
+                            &mut self.world,
+                            &mut self.comparator_out,
+                            &mut self.toggles,
+                            &mut self.ticks,
+                            self.tick,
+                        );
+                        self.compiled_tick_rejected = true;
+                        return self.run(remaining);
+                    }
+                } else {
+                    self.tick += 1;
+                    remaining -= 1;
+                }
+            }
+            eng.sync_dirty_to_world(&mut self.world, &mut self.comparator_out, &mut self.toggles);
+            self.compiled_tick = Some(eng);
+            return StopReason::Completed;
         }
         for _ in 0..ticks {
             match self.step() {
@@ -3453,6 +3713,64 @@ impl Simulation {
     pub fn run_until_quiescent(&mut self, budget: u64) -> StopReason {
         if self.refusal().is_some() {
             return StopReason::Unsupported;
+        }
+        #[cfg(feature = "live-wire-plans")]
+        if budget > 0 && !self.is_quiescent() && self.ensure_compiled_tick() {
+            let mut eng = self.compiled_tick.take().unwrap();
+            let mut remaining = budget;
+            while remaining > 0 {
+                if eng.is_quiescent() {
+                    eng.sync_dirty_to_world(
+                        &mut self.world,
+                        &mut self.comparator_out,
+                        &mut self.toggles,
+                    );
+                    self.compiled_tick = Some(eng);
+                    return StopReason::Quiescent;
+                }
+                let outcome = eng.step_one(self.tick);
+                if matches!(outcome, crate::compiled_tick::StepOutcome::BoundaryHit) {
+                    self.in_tick = true;
+                    let stop = self.handle_compiled_boundary(&mut eng);
+                    self.in_tick = false;
+                    self.phase = None;
+                    if let Some(stop) = stop {
+                        eng.flush_all_into(
+                            &mut self.world,
+                            &mut self.comparator_out,
+                            &mut self.toggles,
+                            &mut self.ticks,
+                            self.tick,
+                        );
+                        self.compiled_tick_rejected = true;
+                        return stop;
+                    }
+                    self.tick += 1;
+                    remaining -= 1;
+                    if !self.moves.is_empty() || !self.fluids.is_empty() || !self.ticks.is_empty() || !self.compiled_eligible() {
+                        eng.flush_all_into(
+                            &mut self.world,
+                            &mut self.comparator_out,
+                            &mut self.toggles,
+                            &mut self.ticks,
+                            self.tick,
+                        );
+                        self.compiled_tick_rejected = true;
+                        return self.run_until_quiescent(remaining);
+                    }
+                } else {
+                    self.tick += 1;
+                    remaining -= 1;
+                }
+            }
+            let quiet = eng.is_quiescent();
+            eng.sync_dirty_to_world(&mut self.world, &mut self.comparator_out, &mut self.toggles);
+            self.compiled_tick = Some(eng);
+            return if quiet {
+                StopReason::Quiescent
+            } else {
+                StopReason::BudgetExhausted
+            };
         }
         for _ in 0..budget {
             if self.is_quiescent() {
@@ -3541,11 +3859,19 @@ impl Simulation {
 
     /// Capture the current state.
     pub fn checkpoint(&self) -> Checkpoint {
+        #[cfg(feature = "live-wire-plans")]
+        let mut ticks = self.ticks.clone();
+        #[cfg(not(feature = "live-wire-plans"))]
+        let ticks = self.ticks.clone();
+        #[cfg(feature = "live-wire-plans")]
+        if let Some(eng) = &self.compiled_tick {
+            eng.export_ticks_into(&mut ticks, self.tick);
+        }
         Checkpoint {
             tick: self.tick,
             tickers: self.tickers.clone(),
             world: self.world.clone(),
-            ticks: self.ticks.clone(),
+            ticks,
             fluids: self.fluids.clone(),
             events: self.events.clone(),
             moves: self.moves.clone(),
@@ -3573,6 +3899,11 @@ impl Simulation {
     /// that no longer exists, and replay has no way to notice. See
     /// [`Simulation::record_timeline`].
     pub fn restore(&mut self, checkpoint: &Checkpoint) {
+        #[cfg(feature = "live-wire-plans")]
+        {
+            self.compiled_tick = None;
+            self.compiled_tick_rejected = false;
+        }
         self.timeline = None;
         self.tick = checkpoint.tick;
         self.tickers.clone_from(&checkpoint.tickers);
@@ -3617,12 +3948,16 @@ impl Simulation {
     /// block with no program still powers on and off; it just runs nothing,
     /// like an unparseable command in game.
     pub fn set_command(&mut self, pos: Pos, program: crate::behaviour::CommandProgram) {
+        #[cfg(feature = "live-wire-plans")]
+        self.flush_and_drop_compiled();
         self.commands.insert(pos, program);
     }
 
     /// Set the stored output signal of the comparator at `pos` (its
     /// `OutputSignal` block-entity value).
     pub fn set_comparator_output(&mut self, pos: Pos, strength: u8) {
+        #[cfg(feature = "live-wire-plans")]
+        self.flush_and_drop_compiled();
         self.comparator_out.insert(pos, strength);
     }
 
@@ -3636,6 +3971,8 @@ impl Simulation {
     /// Give the container at `pos` its contents, and record it as a block
     /// entity.
     pub fn set_inventory(&mut self, pos: Pos, inventory: crate::inventory::Inventory) {
+        #[cfg(feature = "live-wire-plans")]
+        self.flush_and_drop_compiled();
         if crate::vanilla::measured_egg_version(self.data_version)
             && inventory.stacks.iter().any(|s| crate::vanilla::is_projectile_egg(&s.id))
             && self.registry.descriptor(self.world.get(pos)).is_some_and(|d| d.starts_with("minecraft:dispenser["))
@@ -3746,6 +4083,8 @@ impl Simulation {
     ///
     /// This is how a lever flip or a block break enters the simulation.
     pub fn notify_neighbors(&mut self, pos: Pos) {
+        #[cfg(feature = "live-wire-plans")]
+        self.flush_and_drop_compiled();
         self.queue_neighbors_at(pos);
         self.propagate();
     }
@@ -3989,6 +4328,8 @@ impl Simulation {
     /// `on_state_changed` and never the placement derivation, which is why a
     /// wire written through it stays shaped as authored.
     pub fn place_block_by_hand(&mut self, pos: Pos, state: StateId) {
+        #[cfg(feature = "live-wire-plans")]
+        self.flush_and_drop_compiled();
         let previous = self.world.get(pos);
         if previous == state {
             return;
@@ -4269,6 +4610,8 @@ impl Simulation {
     /// exactly as a block placed between server ticks behaves. Breaking a block
     /// is placing air.
     pub fn place_block(&mut self, pos: Pos, state: StateId) {
+        #[cfg(feature = "live-wire-plans")]
+        self.flush_and_drop_compiled();
         if let Some(timeline) = self.timeline.as_mut() {
             timeline
                 .inputs
@@ -4363,6 +4706,47 @@ impl Simulation {
                     pos,
                 });
         }
+        #[cfg(feature = "live-wire-plans")]
+        if self.ensure_compiled_tick() {
+            let mut eng = self.compiled_tick.take().unwrap();
+            if eng.try_use_block(pos, self.tick) {
+                eng.sync_dirty_to_world(
+                    &mut self.world,
+                    &mut self.comparator_out,
+                    &mut self.toggles,
+                );
+                self.compiled_tick = Some(eng);
+                return;
+            }
+            // Clicked a non-lever/button block or triggered a boundary hit:
+            // flush cleanly and let normal `use_block` handle it if not mutated.
+            let hits = eng.take_boundary_hits();
+            if !hits.is_empty() {
+                eng.sync_dirty_to_world(
+                    &mut self.world,
+                    &mut self.comparator_out,
+                    &mut self.toggles,
+                );
+                for bpos in hits {
+                    self.updates.push(crate::behaviour::UpdateEntry::single(
+                        bpos,
+                        Dir::Down,
+                        crate::behaviour::UpdateKind::Neighbor,
+                    ));
+                    self.propagate();
+                }
+                self.compiled_tick = Some(eng);
+                return;
+            }
+            eng.flush_all_into(
+                &mut self.world,
+                &mut self.comparator_out,
+                &mut self.toggles,
+                &mut self.ticks,
+                self.tick,
+            );
+            self.compiled_tick_rejected = true;
+        }
         let state = self.world.get(pos);
         let Some(behaviour) = self.behaviours.get(state) else {
             if state != StateId::AIR {
@@ -4431,9 +4815,9 @@ impl Simulation {
             Phase::BlockTicks => {
                 // Drain first, then dispatch: a behaviour may schedule further
                 // ticks, and those belong to a later tick rather than extending
-                // this drain. Draining into a Vec is what keeps that boundary
-                // sharp.
-                let due = self.ticks.collect_due(self.tick);
+                // this drain. Reusing `due_ticks` avoids per-tick allocation.
+                let mut due = std::mem::take(&mut self.moving_phase_scratch.due_ticks);
+                self.ticks.collect_due_into(self.tick, &mut due);
                 if crate::diagnostics::var("MC_TICK_TRACE_SCHEDULE").is_ok() {
                     let names: Vec<String> = due
                         .iter()
@@ -4451,14 +4835,8 @@ impl Simulation {
                         .collect();
                     eprintln!("[t{}] block ticks: {}", self.tick, names.join(" | "));
                 }
-                for entry in due {
+                for entry in due.iter().copied() {
                     let state = self.world.get(entry.pos);
-                    let Some(behaviour) = self.behaviours.get(state) else {
-                        // Unregistered: record it rather than treating the block
-                        // as inert. See BehaviourTable's module docs.
-                        self.unknown_seen.push(state);
-                        continue;
-                    };
                     let mut ctx = TickCtx {
                         #[cfg(feature = "experiment-update-arena")]
                         update_arena: &mut self.update_arena,
@@ -4493,8 +4871,15 @@ impl Simulation {
                         inv_log: self.inv_log.as_mut(),
                         log: self.log.as_mut(),
                     };
-                    behaviour.on_scheduled_tick(&mut ctx, entry.pos);
+                    if !self.behaviours.dispatch_scheduled_tick(state, &mut ctx, entry.pos) {
+                        // Unregistered: record it rather than treating the block
+                        // as inert. See BehaviourTable's module docs.
+                        self.unknown_seen.push(state);
+                        continue;
+                    }
                     if self.refusal().is_some() {
+                        due.clear();
+                        self.moving_phase_scratch.due_ticks = due;
                         return Some(StopReason::Unsupported);
                     }
                     self.propagate();
@@ -4502,6 +4887,8 @@ impl Simulation {
                     // so the ticks still queued behind it stay visible.
                     self.ticks.finished(entry.pos);
                 }
+                due.clear();
+                self.moving_phase_scratch.due_ticks = due;
                 None
             }
 
@@ -5090,10 +5477,6 @@ impl Simulation {
                     refused.push(event);
                     continue;
                 }
-                let Some(behaviour) = self.behaviours.get(state) else {
-                    self.unknown_seen.push(state);
-                    continue;
-                };
                 let piston = self.timeline.as_ref().and_then(|_| {
                     crate::timeline::piston_event(
                         self.tick,
@@ -5102,6 +5485,15 @@ impl Simulation {
                         self.log.as_ref().map_or(0, Vec::len),
                     )
                 });
+                if trace_events {
+                    eprintln!(
+                        "[t{}] run    {:?} id={} on {}",
+                        self.tick,
+                        (event.pos.x, event.pos.y, event.pos.z),
+                        event.id,
+                        self.registry.descriptor(state).unwrap_or("?")
+                    );
+                }
                 let mut ctx = TickCtx {
                     #[cfg(feature = "experiment-update-arena")]
                     update_arena: &mut self.update_arena,
@@ -5136,22 +5528,16 @@ impl Simulation {
                     inv_log: self.inv_log.as_mut(),
                     log: self.log.as_mut(),
                 };
-                // Logged *before* dispatch, because the game logs its own at
-                // `removeFirst` — before `doBlockEvent` runs. Logging after
-                // instead puts every notification the event causes ahead of the
-                // line announcing it, and the two traces stop being comparable
-                // exactly where a divergence hunt needs them to be. That cost an
-                // hour of chasing a divergence that was only in the logging.
-                if trace_events {
-                    eprintln!(
-                        "[t{}] run    {:?} id={} on {}",
-                        self.tick,
-                        (event.pos.x, event.pos.y, event.pos.z),
-                        event.id,
-                        self.registry.descriptor(state).unwrap_or("?")
-                    );
-                }
-                let handled = behaviour.on_block_event(&mut ctx, event.pos, event.id, event.param);
+                let Some(handled) = self.behaviours.dispatch_block_event(
+                    state,
+                    &mut ctx,
+                    event.pos,
+                    event.id,
+                    event.param,
+                ) else {
+                    self.unknown_seen.push(state);
+                    continue;
+                };
                 if trace_events && !handled {
                     eprintln!(
                         "[t{}] refuse {:?} id={}",

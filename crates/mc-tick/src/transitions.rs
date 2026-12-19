@@ -133,6 +133,7 @@ impl Simulation {
     /// Opt into reuse between explicit observation boundaries. Start a fresh
     /// runner when changing a circuit. Recording or entities select normal ticks.
     pub fn transitions(&mut self) -> TransitionRunner<'_> {
+        self.flush_and_drop_compiled();
         let cells = self.world.raw_states().len();
         // At most 16 MiB of block states plus scheduler/other checkpoint data.
         let capacity = (4_194_304 / cells.max(1)).min(512);

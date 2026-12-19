@@ -4,7 +4,7 @@ use mc_tick::behaviour::ComparatorOutputs;
 use mc_tick::{
     Descriptor, Dir, PowerSource, StateId, StateRegistry, VanillaRules, World, ALL_DIRS,
 };
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use Dir::*;
 
 #[derive(Clone, Copy, Debug)]
@@ -91,7 +91,7 @@ struct Terms {
     edges: Vec<(Pos, u8)>,
 }
 impl Terms {
-    fn value(&self, indices: &HashMap<Pos, Id>, ir: &mut Builder) -> Id {
+    fn value(&self, indices: &FxHashMap<Pos, Id>, ir: &mut Builder) -> Id {
         let mut result = self.floor as Id;
         for &(p, loss) in &self.edges {
             let term = ir.emit(Sub(indices[&p], loss.into()));
@@ -119,7 +119,7 @@ impl Node {
             )
             .map(|e| e.0)
     }
-    fn lower(&self, idx: &HashMap<Pos, Id>, ir: &mut Builder) -> Id {
+    fn lower(&self, idx: &FxHashMap<Pos, Id>, ir: &mut Builder) -> Id {
         let mut a = self.main.value(idx, ir);
         for (rear, side) in &self.digital_sub {
             let x = rear.value(idx, ir);
@@ -143,8 +143,10 @@ struct Trace {
     parts: Vec<Option<Part>>,
     rules: VanillaRules,
     outputs: ComparatorOutputs,
-    feeds: HashMap<Pos, Terms>,
-    paths: HashMap<Pos, Terms>,
+    feeds: FxHashMap<Pos, Terms>,
+    paths: FxHashMap<Pos, Terms>,
+    dust_visited: FxHashSet<Pos>,
+    dust_q: VecDeque<(Pos, u8)>,
     dust_budget: usize,
 }
 fn sides(d: Dir) -> [Dir; 2] {
@@ -184,30 +186,46 @@ impl Trace {
             return;
         }
         let through = !side && self.solid(p);
-        for s in std::iter::once(p).chain(
-            ALL_DIRS
-                .into_iter()
-                .filter(|_| through)
-                .map(|d| p.offset(d)),
-        ) {
-            let part = self.part(s);
+        let probe_one = |tr: &mut Self, s: Pos, part: Part, terms: &mut Terms| {
             let cmp = matches!(part.kind, Comparator(..));
-            match part.kind {
-                Lever | Torch(_) | Repeater(_) | Comparator(..) => {}
-                Wire if wires => {}
-                _ => continue,
-            }
-            self.world.set(s, part.on);
+            tr.world.set(s, part.on);
             if cmp {
-                self.outputs.insert(s, 15);
+                tr.outputs.insert(s, 15);
             }
-            let val = self.power(p, toward, side);
-            self.world.set(s, part.off);
+            let val = tr.power(p, toward, side);
+            tr.world.set(s, part.off);
             if cmp {
-                self.outputs.remove(&s);
+                tr.outputs.remove(&s);
             }
             if val == 15 {
                 terms.edges.push((s, 0))
+            }
+        };
+        let p_part = self.part(p);
+        let direct_possible = match p_part.kind {
+            Lever => true,
+            Torch(att) => att != toward,
+            Repeater(f) | Comparator(f, _) => f.opposite() == toward,
+            Wire if wires => true,
+            _ => false,
+        };
+        if direct_possible {
+            probe_one(self, p, p_part, terms);
+        }
+        if through {
+            for d in ALL_DIRS {
+                let s = p.offset(d);
+                let part = self.part(s);
+                let strong_possible = match part.kind {
+                    Lever => true,
+                    Torch(_) => d == Down,
+                    Repeater(f) | Comparator(f, _) => f == d,
+                    Wire if wires => true,
+                    _ => false,
+                };
+                if strong_possible {
+                    probe_one(self, s, part, terms);
+                }
             }
         }
     }
@@ -229,9 +247,11 @@ impl Trace {
             return Ok(t.clone());
         }
         let mut result = Terms::default();
-        let mut visited = HashSet::from([p]);
-        let mut q = VecDeque::from([(p, 0u8)]);
-        while let Some((v, d)) = q.pop_front() {
+        self.dust_visited.clear();
+        self.dust_visited.insert(p);
+        self.dust_q.clear();
+        self.dust_q.push_back((p, 0u8));
+        while let Some((v, d)) = self.dust_q.pop_front() {
             // A large connected sheet can make many overlapping searches.
             self.dust_budget = self
                 .dust_budget
@@ -256,8 +276,8 @@ impl Trace {
                     None
                 };
                 for a in std::iter::once(n).chain(stair) {
-                    if matches!(self.kind(a), Wire) && visited.insert(a) {
-                        q.push_back((a, d + 1))
+                    if matches!(self.kind(a), Wire) && self.dust_visited.insert(a) {
+                        self.dust_q.push_back((a, d + 1))
                     }
                 }
             }
@@ -386,7 +406,7 @@ fn prepare(snapshot: Snapshot, inputs: &[Pos], probes: &[Pos]) -> Result<Trace, 
     if probes.is_empty() || inputs.iter().chain(probes).any(|p| !world.contains(*p)) {
         return Err("expected in-bounds pins and at least one probe".into());
     }
-    let mut idx = HashMap::new();
+    let mut idx = FxHashMap::with_capacity_and_hasher(inputs.len(), FxBuildHasher);
     for (j, &p) in inputs.iter().enumerate() {
         if idx.insert(p, j + 16).is_some() {
             return Err("duplicate lever input".into());
@@ -395,20 +415,29 @@ fn prepare(snapshot: Snapshot, inputs: &[Pos], probes: &[Pos]) -> Result<Trace, 
     let mut count = 0;
     let air = classify(StateId::AIR, &mut reg)?;
     parts[0] = Some(air);
-    let cells: Vec<_> = world.iter_non_air().collect();
-    for (p, id) in cells {
+    let bounds = world.bounds();
+    let states_len = world.raw_states().len();
+    for cell_idx in 0..states_len {
+        let id = world.raw_states()[cell_idx];
+        if id == StateId::AIR {
+            continue;
+        }
         let i = id.raw() as usize;
         if parts[i].is_none() {
             parts[i] = Some(classify(id, &mut reg)?)
         }
         let part = parts[i].unwrap();
         if matches!(part.kind, Lever) {
+            let p = bounds.position_of(cell_idx).unwrap();
             if !idx.contains_key(&p) {
                 return Err(format!("undeclared lever at {p:?}"));
             }
             count += 1;
         }
-        world.set(p, part.off);
+        if id != part.off {
+            let p = bounds.position_of(cell_idx).unwrap();
+            world.set(p, part.off);
+        }
     }
     if count != inputs.len() {
         return Err("input pin is not a lever".into());
@@ -423,8 +452,10 @@ fn prepare(snapshot: Snapshot, inputs: &[Pos], probes: &[Pos]) -> Result<Trace, 
         parts: lookup,
         rules,
         outputs: Default::default(),
-        feeds: HashMap::new(),
-        paths: HashMap::new(),
+        feeds: FxHashMap::with_hasher(FxBuildHasher),
+        paths: FxHashMap::with_hasher(FxBuildHasher),
+        dust_visited: FxHashSet::with_hasher(FxBuildHasher),
+        dust_q: VecDeque::new(),
         dust_budget: 5_000_000,
     })
 }
@@ -435,11 +466,10 @@ fn lower(
     probes: &[Pos],
     clock: Option<(Pos, bool)>,
 ) -> Result<Circuit, String> {
-    let mut idx: HashMap<_, _> = inputs
-        .iter()
-        .enumerate()
-        .map(|(i, &p)| (p, i + 16))
-        .collect();
+    let mut idx: FxHashMap<Pos, Id> = FxHashMap::with_capacity_and_hasher(inputs.len() + 64, FxBuildHasher);
+    for (i, &p) in inputs.iter().enumerate() {
+        idx.insert(p, i + 16);
+    }
     if let Some((p, high)) = clock {
         idx.insert(p, usize::from(high) * 15);
     }
@@ -447,7 +477,7 @@ fn lower(
         inputs: inputs.len(),
         ..Default::default()
     };
-    let mut pending = HashMap::new();
+    let mut pending: FxHashMap<Pos, Node> = FxHashMap::with_hasher(FxBuildHasher);
     let mut work = Vec::new();
     // Explicit stack, so a long comparator path cannot overflow the host stack.
     for &root in probes {
@@ -475,12 +505,14 @@ fn lower(
     }
     let mut data: Vec<u8> = (0..16).collect();
     data.resize(16 + inputs.len() + ir.ops.len(), 0);
-    Ok(Circuit {
+    let mut circuit = Circuit {
         inputs: inputs.len(),
         ops: ir.ops,
         outputs: probes.iter().map(|p| idx[p]).collect(),
         data,
-    })
+    };
+    circuit.compact_dce();
+    Ok(circuit)
 }
 
 #[cfg(feature = "native")]
@@ -492,7 +524,7 @@ pub(super) fn clocked(
 ) -> Result<Clocked, String> {
     let mut pins = inputs.to_vec();
     pins.push(clock);
-    let mut powered = HashSet::new();
+    let mut powered = FxHashSet::with_hasher(FxBuildHasher);
     for (p, id) in snapshot.world.iter_non_air() {
         if snapshot
             .registry

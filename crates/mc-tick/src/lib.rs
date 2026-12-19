@@ -66,6 +66,12 @@ pub mod world;
 mod live_wire;
 #[cfg(feature = "live-wire-plans")]
 pub use live_wire::LiveWireStats;
+#[cfg(feature = "live-wire-plans")]
+mod wire_net;
+#[cfg(feature = "live-wire-plans")]
+pub use wire_net::WireNetStats;
+#[cfg(feature = "live-wire-plans")]
+mod compiled_tick;
 #[cfg(any(feature = "experiment-wire-plan", feature = "experiment-piston-plan"))]
 mod world_journal;
 #[cfg(feature = "experiment-wire-plan")]

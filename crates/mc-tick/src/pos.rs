@@ -20,6 +20,49 @@ pub struct Pos {
     pub z: i32,
 }
 
+/// Fast, non-cryptographic hasher for internal `Pos`-keyed sets and maps.
+/// Replaces SipHash on hot scheduler/component lookups with a 3-cycle mix.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct PosHasher(u64);
+
+impl std::hash::Hasher for PosHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = (h ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u32 as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+/// `BuildHasher` producing [`PosHasher`].
+#[derive(Default, Clone, Copy)]
+pub(crate) struct PosBuildHasher;
+
+impl std::hash::BuildHasher for PosBuildHasher {
+    type Hasher = PosHasher;
+    #[inline]
+    fn build_hasher(&self) -> PosHasher {
+        PosHasher(0)
+    }
+}
+
 impl Pos {
     /// A position.
     #[inline]

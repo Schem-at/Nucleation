@@ -15,7 +15,53 @@
 //! properties separately when registering behaviours.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
+
+/// Fast zero-dependency Fx-style 64-bit word hasher for block state descriptors.
+#[derive(Default)]
+struct StrHasher(u64);
+
+impl Hasher for StrHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.0;
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let w = u64::from_ne_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for (i, &b) in rem.iter().enumerate() {
+                tail |= u64::from(b) << (i * 8);
+            }
+            h = (h.rotate_left(5) ^ tail).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+struct StrBuildHasher;
+
+impl BuildHasher for StrBuildHasher {
+    type Hasher = StrHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> StrHasher {
+        StrHasher(0)
+    }
+}
 
 /// The identifier before a descriptor's optional state properties.
 pub(crate) fn block_name(descriptor: &str) -> &str {
@@ -70,7 +116,7 @@ pub enum StateError {
 #[derive(Debug, Clone)]
 pub struct StateRegistry {
     descriptors: Vec<Arc<str>>,
-    lookup: HashMap<Arc<str>, StateId>,
+    lookup: HashMap<Arc<str>, StateId, StrBuildHasher>,
     /// Which *block* each state belongs to — the descriptor with its
     /// properties stripped, interned separately.
     ///
@@ -79,16 +125,16 @@ pub struct StateRegistry {
     /// position no longer holds the **Block** it was queued for (the state may
     /// differ freely: a piston that became `extended=true` still passes).
     block_of: Vec<u16>,
-    block_lookup: HashMap<Arc<str>, u16>,
+    block_lookup: HashMap<Arc<str>, u16, StrBuildHasher>,
 }
 
 impl StateRegistry {
     /// A registry containing only air.
     pub fn new() -> Self {
         let air: Arc<str> = Arc::from("minecraft:air");
-        let mut lookup = HashMap::new();
+        let mut lookup = HashMap::with_hasher(StrBuildHasher);
         lookup.insert(Arc::clone(&air), StateId::AIR);
-        let mut block_lookup = HashMap::new();
+        let mut block_lookup = HashMap::with_hasher(StrBuildHasher);
         block_lookup.insert(Arc::clone(&air), 0u16);
         Self {
             descriptors: vec![air],
@@ -96,6 +142,48 @@ impl StateRegistry {
             block_of: vec![0],
             block_lookup,
         }
+    }
+
+    /// Reserve space for `additional` states to avoid repeated map rehashes.
+    pub(crate) fn reserve_states(&mut self, additional: usize) {
+        self.descriptors.reserve(additional);
+        self.lookup.reserve(additional);
+        self.block_of.reserve(additional);
+    }
+
+    /// Intern (or look up) a block name without properties, returning its block ID.
+    pub(crate) fn intern_block_name(&mut self, name: &str) -> Result<u16, StateError> {
+        if let Some(&block) = self.block_lookup.get(name) {
+            return Ok(block);
+        }
+        let block =
+            u16::try_from(self.block_lookup.len()).map_err(|_| StateError::TooManyStates)?;
+        self.block_lookup.insert(Arc::from(name), block);
+        Ok(block)
+    }
+
+    /// Intern a pre-allocated descriptor whose block ID is already known.
+    #[inline]
+    pub(crate) fn intern_arc_with_block(
+        &mut self,
+        descriptor: Arc<str>,
+        block: u16,
+    ) -> Result<StateId, StateError> {
+        if let Some(&id) = self.lookup.get(descriptor.as_ref()) {
+            return Ok(id);
+        }
+        let next = u16::try_from(self.descriptors.len()).map_err(|_| StateError::TooManyStates)?;
+        let id = StateId(next);
+        self.descriptors.push(Arc::clone(&descriptor));
+        self.lookup.insert(descriptor, id);
+        self.block_of.push(block);
+        Ok(id)
+    }
+
+    /// Borrow all interned descriptors in StateId order without cloning `Arc`s.
+    #[inline]
+    pub(crate) fn descriptors_slice(&self) -> &[Arc<str>] {
+        &self.descriptors
     }
 
     /// The id for `descriptor`, interning it if new.

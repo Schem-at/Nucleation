@@ -434,7 +434,7 @@ fn java_bucket(p: Pos, origin: Pos) -> u8 {
 }
 
 #[inline]
-fn java_hash_order_array(pos: Pos, origin: Pos) -> [Pos; 7] {
+pub(crate) fn java_hash_order_array(pos: Pos, origin: Pos) -> [Pos; 7] {
     let mut keyed = [(0u8, pos); 7];
     keyed[0] = (java_bucket(pos, origin), pos);
     for (i, dir) in crate::pos::JAVA_DIRECTIONS.into_iter().enumerate() {
@@ -509,7 +509,7 @@ fn update_power_strength_with<R: WireWorld + ?Sized>(
     if let Some(state) = rules.wire_with_power(ctx.world, pos, target) {
         // setBlock flag 2: no neighbour updates, but the shape pass still
         // runs — which is how an observer watching dust sees the change.
-        ctx.set_shape_only(pos, state);
+        ctx.set_wire_power_only(pos, state);
     }
     // Seven updateNeighborsAt entries, in the HashSet's iteration order.
     for p in java_hash_order_array(pos, rules.hash_origin()) {
@@ -636,6 +636,27 @@ pub struct Wire<R: WireWorld + Clone> {
 }
 
 impl Wire<std::sync::Arc<crate::vanilla::VanillaRules>> {
+    /// Vanilla-specialized neighbour callback that collapses eligible wire
+    /// networks in O(N) before falling back to cell-by-cell vanilla relaxation.
+    #[inline]
+    pub(crate) fn on_neighbor_changed_vanilla(
+        &self,
+        ctx: &mut TickCtx<'_>,
+        pos: Pos,
+        from: Dir,
+    ) {
+        #[cfg(feature = "live-wire-plans")]
+        if ctx.item_entities.wire_orientation.is_none()
+            && ctx.log.is_none()
+            && !ctx.is_recording_updates()
+            && !crate::diagnostics::tracing()
+            && crate::wire_net::try_collapse(self.rules.as_ref(), ctx, pos)
+        {
+            return;
+        }
+        update_power_strength_concrete(&self.rules, ctx, pos, self.power_level, from);
+    }
+
     /// Zero-allocation fast path for `TickCtx::indirect_shapes` on vanilla wire.
     #[inline]
     pub(crate) fn enqueue_indirect_shapes(&self, ctx: &mut TickCtx<'_>, pos: Pos) {

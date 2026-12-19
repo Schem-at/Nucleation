@@ -23,7 +23,7 @@
 
 use crate::behaviour::{
     BehaviourTable, Inert, FLAG_HAS_ON_REMOVED, FLAG_HAS_ON_STATE_CHANGED, FLAG_NO_NEIGHBOR,
-    FLAG_NO_SHAPE_UPDATE,
+    FLAG_NO_SHAPE_UPDATE, FLAG_SHAPE_WATCHES_WIRE_POWER,
 };
 use crate::blockpedia::physics::{self, Physics};
 use crate::components::{
@@ -434,6 +434,9 @@ pub struct VanillaRules {
     /// `(power, connections)` -> the wire state with that shape, for the
     /// connection recompute in `RedStoneWireBlock.updateShape`.
     wire_shapes: Vec<Option<StateId>>,
+    /// Compact 1-byte wire shape code (0..81) indexed by `StateId::raw()` for
+    /// O(1) `wire_with_power` without HashMap lookups (255 = non-wire).
+    wire_shape_code: Vec<u8>,
     /// `isSignalSource` for comparator side inputs, regardless of current power.
     signal_sources: StateSet,
     /// Redstone blocks bypass the direct-signal gate for comparator side inputs.
@@ -1501,6 +1504,43 @@ impl VanillaRules {
         self.power_info.get(state.raw() as usize).copied().unwrap_or(0)
     }
 
+    #[cfg(feature = "live-wire-plans")]
+    #[inline]
+    pub(crate) fn power_info_arc(&self) -> Arc<[u32]> {
+        self.power_info.clone()
+    }
+
+    #[cfg(feature = "live-wire-plans")]
+    #[inline]
+    pub(crate) fn wire_shape_code_of(&self, state: StateId) -> u8 {
+        self.wire_shape_code
+            .get(state.raw() as usize)
+            .copied()
+            .unwrap_or(u8::MAX)
+    }
+
+    #[cfg(feature = "live-wire-plans")]
+    #[inline]
+    pub(crate) fn has_all_wire_powers(&self, shape_code: u8) -> bool {
+        if shape_code >= 81 {
+            return false;
+        }
+        (0usize..16).all(|p| {
+            self.wire_shapes
+                .get(p * 81 + usize::from(shape_code))
+                .copied()
+                .flatten()
+                .is_some()
+        })
+    }
+
+    #[cfg(feature = "live-wire-plans")]
+    #[inline]
+    pub(crate) fn wire_state_by_code(&self, power: u8, shape_code: u8) -> StateId {
+        self.wire_shapes[usize::from(power) * 81 + usize::from(shape_code)]
+            .expect("verified all 16 wire powers")
+    }
+
     #[inline]
     pub(crate) fn wire_connects(&self, state: StateId, dir: Dir) -> bool {
         if let Some(faces) = self.wire_faces.get(state.raw() as usize) {
@@ -1520,6 +1560,7 @@ impl VanillaRules {
 
     fn build_power_info(&mut self, state_count: usize) {
         let mut table = vec![0u32; state_count];
+        let mut shape_code = vec![u8::MAX; state_count];
         for raw in 0..state_count {
             let id = StateId(raw as u16);
             let mut bits = 0u32;
@@ -1528,6 +1569,7 @@ impl VanillaRules {
             }
             if let Some(&(power, sides)) = self.wires.get(&id) {
                 bits |= INFO_WIRE | (u32::from(power & 15) << SHIFT_LEVEL);
+                shape_code[raw] = wire_shape_index(0, sides) as u8;
                 let mut side_mask = 0u32;
                 for (idx, side) in sides.into_iter().enumerate() {
                     if side.connected() {
@@ -1573,6 +1615,7 @@ impl VanillaRules {
             }
             table[raw] = bits;
         }
+        self.wire_shape_code = shape_code;
         #[cfg(not(feature = "live-wire-plans"))]
         { self.power_info = table; }
         #[cfg(feature = "live-wire-plans")]
@@ -2168,9 +2211,18 @@ impl crate::wire::WireWorld for VanillaRules {
         self.wires.get(&world.get(pos)).map(|(power, _)| *power)
     }
 
+    #[inline]
     fn wire_with_power(&self, world: &World, pos: Pos, power: u8) -> Option<StateId> {
         if power > 15 { return None; }
-        let (_, sides) = self.wires.get(&world.get(pos))?;
+        let state = world.get(pos);
+        if !self.wire_shape_code.is_empty() {
+            let code = *self.wire_shape_code.get(state.raw() as usize)?;
+            if code < 81 {
+                return self.wire_shapes.get(usize::from(power) * 81 + usize::from(code)).copied().flatten();
+            }
+            return None;
+        }
+        let (_, sides) = self.wires.get(&state)?;
         self.wire_with_shape(power, *sides)
     }
 
@@ -3767,6 +3819,81 @@ pub fn register_all(registry: &mut StateRegistry, table: &mut BehaviourTable) ->
     register_all_at(registry, table, Pos::new(0, 0, 0))
 }
 
+/// Process-wide cache of all 1,296 canonical `minecraft:redstone_wire` descriptors
+/// in sorted key order (`east,north,power,south,west`). Avoids re-formatting and
+/// allocating 1,296 strings every time a circuit containing dust is constructed.
+fn canonical_wire_descriptors() -> &'static [Arc<str>] {
+    static CACHE: std::sync::OnceLock<Box<[Arc<str>]>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        const POWER_STRS: [&str; 16] = [
+            "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15",
+        ];
+        use std::fmt::Write as _;
+        let mut out = Vec::with_capacity(16 * 81);
+        let mut buf = String::with_capacity(72);
+        for power in POWER_STRS {
+            for north in WIRE_SIDE_VALUES {
+                for south in WIRE_SIDE_VALUES {
+                    for east in WIRE_SIDE_VALUES {
+                        for west in WIRE_SIDE_VALUES {
+                            buf.clear();
+                            let _ = write!(
+                                buf,
+                                "minecraft:redstone_wire[east={east},north={north},power={power},south={south},west={west}]"
+                            );
+                            out.push(Arc::from(buf.as_str()));
+                        }
+                    }
+                }
+            }
+        }
+        out.into_boxed_slice()
+    })
+}
+
+/// Fast parser for canonical `minecraft:redstone_wire[east=...,north=...,power=...,south=...,west=...]`.
+#[inline]
+fn parse_canonical_wire(text: &str) -> Option<(u8, [crate::wire::WireSide; 4])> {
+    let rest = text.strip_prefix("minecraft:redstone_wire[east=")?;
+    fn parse_side(s: &str) -> Option<(crate::wire::WireSide, &str)> {
+        if let Some(r) = s.strip_prefix("none") {
+            Some((crate::wire::WireSide::None, r))
+        } else if let Some(r) = s.strip_prefix("side") {
+            Some((crate::wire::WireSide::Side, r))
+        } else if let Some(r) = s.strip_prefix("up") {
+            Some((crate::wire::WireSide::Up, r))
+        } else {
+            None
+        }
+    }
+    let (east, rest) = parse_side(rest)?;
+    let rest = rest.strip_prefix(",north=")?;
+    let (north, rest) = parse_side(rest)?;
+    let rest = rest.strip_prefix(",power=")?;
+    let (power, rest) = {
+        let b = rest.as_bytes();
+        if b.is_empty() || !b[0].is_ascii_digit() {
+            return None;
+        }
+        if b.len() >= 2 && b[1].is_ascii_digit() {
+            ((b[0] - b'0') * 10 + (b[1] - b'0'), &rest[2..])
+        } else {
+            (b[0] - b'0', &rest[1..])
+        }
+    };
+    if power > 15 {
+        return None;
+    }
+    let rest = rest.strip_prefix(",south=")?;
+    let (south, rest) = parse_side(rest)?;
+    let rest = rest.strip_prefix(",west=")?;
+    let (west, rest) = parse_side(rest)?;
+    if rest != "]" {
+        return None;
+    }
+    Some((power, [north, south, west, east]))
+}
+
 /// As [`register_all`], for a build that sits at `origin` in the game's own
 /// coordinates.
 ///
@@ -3782,20 +3909,63 @@ pub fn register_all_at(
     // Two passes. The first classifies every state, because a piston's behaviour
     // needs to know which blocks are sticky and which emit power — facts about
     // *other* states that may not have been seen yet when it is reached.
-    let raw_descriptors: Vec<(StateId, Arc<str>)> = (0..registry.len())
-        .map(|i| StateId(i as u16))
-        .filter_map(|id| registry.descriptor_arc(id).map(|d| (id, d)))
-        .collect();
-    let descriptors: Vec<(StateId, DescriptorRef<'_>)> = raw_descriptors
+    //
+    // Canonical `minecraft:redstone_wire` accounts for 1,296 identical-physics
+    // states whenever a build contains dust: handle them on a direct byte-level
+    // fast path to avoid 1,296 `DescriptorRef::parse` + `blockpedia::lookup` calls.
+    static WIRE_PHYSICS: std::sync::OnceLock<Option<Physics>> = std::sync::OnceLock::new();
+    let wire_physics = *WIRE_PHYSICS.get_or_init(|| physics::lookup("minecraft:redstone_wire", |_| None));
+    let wire_immovable = wire_physics.is_none_or(|p| {
+        p.push_reaction() == "immoveable" || p.has_block_entity() || p.destroy_speed() < 0.0
+    });
+    let wire_push_reaction = wire_physics.map(|p| p.push_reaction());
+    let wire_signal_source = wire_physics.is_some_and(|p| p.signal_source());
+    let wire_faces_const = wire_physics.map(WireFaces::from_physics).unwrap_or_default();
+    let wire_sturdy_up = wire_physics.is_some_and(|p| p.wire_climb());
+
+    let state_count = registry.len();
+    let mut rules = VanillaRules {
+        hash_origin: origin,
+        wire_faces: vec![WireFaces::default(); state_count],
+        ..VanillaRules::default()
+    };
+
+    let mut raw_non_wire: Vec<(StateId, Arc<str>)> = Vec::with_capacity(state_count.min(256));
+    let mut fast_wires: Vec<(StateId, u8)> = Vec::new();
+    let mut has_any_wire = false;
+    for (raw, d) in registry.descriptors_slice().iter().enumerate() {
+        let id = StateId(raw as u16);
+        if let Some((power, sides)) = parse_canonical_wire(d) {
+            if !has_any_wire {
+                has_any_wire = true;
+                rules.wire_shapes.resize(16 * 81, None);
+            }
+            if wire_immovable {
+                rules.immovable.push(id);
+            }
+            match wire_push_reaction {
+                Some("push") => rules.push_only.push(id),
+                Some("popped") => rules.destroyed_by_push.push(id),
+                _ => {}
+            }
+            if wire_signal_source {
+                rules.signal_sources.push(id);
+            }
+            rules.wire_faces[raw] = wire_faces_const;
+            if wire_sturdy_up {
+                rules.sturdy_up.push(id);
+            }
+            rules.wires.insert(id, (power, sides));
+            rules.wire_shapes[wire_shape_index(power, sides)] = Some(id);
+            fast_wires.push((id, power));
+        } else {
+            raw_non_wire.push((id, Arc::clone(d)));
+        }
+    }
+    let descriptors: Vec<(StateId, DescriptorRef<'_>)> = raw_non_wire
         .iter()
         .map(|(id, d)| (*id, DescriptorRef::parse(d)))
         .collect();
-
-    let mut rules = VanillaRules {
-        hash_origin: origin,
-        wire_faces: vec![WireFaces::default(); registry.len()],
-        ..VanillaRules::default()
-    };
     for (id, descriptor) in &descriptors {
         let slots = slots_for(descriptor.name, descriptor.kind() == "minecraft:shulker_box");
         match descriptor.name {
@@ -4119,6 +4289,16 @@ pub fn register_all_at(
         .iter()
         .any(|(_, d)| d.cross_kind().is_some());
     if walls || crosses {
+        for &(id, _) in &fast_wires {
+            if crosses {
+                rules.cross_connections.insert(id, [0; 3]);
+            }
+            if walls {
+                rules.wall_coverage.insert(id, [false; 5]);
+                rules.wall_boxes.insert(id, Vec::new());
+                rules.wall_connections.insert(id, 0);
+            }
+        }
         for (id, d) in &descriptors {
             let owned = d.to_owned();
             let n = d.name;
@@ -4172,11 +4352,22 @@ pub fn register_all_at(
     }
 
     // Build the compact packed power/connection table once all rules are ready.
-    rules.build_power_info(registry.len());
+    rules.build_power_info(state_count);
 
     // Behaviours only read the completed rules. Share that immutable table
     // instead of deep-cloning every map into every registered state.
     let rules = Arc::new(rules);
+
+    // Register all canonical wire states first on the direct fast path.
+    for &(id, power) in &fast_wires {
+        table.register_vanilla_wire(
+            id,
+            crate::wire::Wire {
+                power_level: power,
+                rules: rules.clone(),
+            },
+        );
+    }
 
     // Second pass: register behaviour, resolving paired states through the
     // registry so a block can find its own opposite.
@@ -4217,9 +4408,9 @@ pub fn register_all_at(
                 let Some(states) = powered_pair(registry, descriptor) else {
                     continue;
                 };
-                table.register_vanilla(
+                table.register_vanilla_repeater(
                     *id,
-                    Box::new(Repeater {
+                    Repeater {
                         facing,
                         delay,
                         powered: descriptor.flag("powered"),
@@ -4234,8 +4425,7 @@ pub fn register_all_at(
                             },
                         )),
                         power: rules.clone(),
-                    }),
-                    0,
+                    },
                 );
             }
             "minecraft:comparator" => {
@@ -4245,9 +4435,9 @@ pub fn register_all_at(
                 let Some(states) = powered_pair(registry, descriptor) else {
                     continue;
                 };
-                table.register_vanilla(
+                table.register_vanilla_comparator(
                     *id,
-                    Box::new(Comparator {
+                    Comparator {
                         facing,
                         powered: descriptor.flag("powered"),
                         mode: match descriptor.get("mode") {
@@ -4256,8 +4446,7 @@ pub fn register_all_at(
                         },
                         states,
                         power: rules.clone(),
-                    }),
-                    FLAG_NO_SHAPE_UPDATE,
+                    },
                 );
             }
             "minecraft:observer" => {
@@ -4267,14 +4456,13 @@ pub fn register_all_at(
                 let Some(states) = powered_pair(registry, descriptor) else {
                     continue;
                 };
-                table.register_vanilla(
+                table.register_vanilla_observer(
                     *id,
-                    Box::new(Observer {
+                    Observer {
                         facing,
                         powered: descriptor.flag("powered"),
                         states,
-                    }),
-                    FLAG_NO_NEIGHBOR | FLAG_HAS_ON_REMOVED,
+                    },
                 );
             }
             _ if descriptor.kind() == "minecraft:button" => {
@@ -4284,9 +4472,9 @@ pub fn register_all_at(
                 let Some(attached) = lever_attachment(descriptor) else {
                     continue;
                 };
-                table.register_vanilla(
+                table.register_vanilla_button(
                     *id,
-                    Box::new(Button {
+                    Button {
                         powered: descriptor.flag("powered"),
                         states,
                         // BlockSetType: the stone family presses for 20 game
@@ -4294,22 +4482,20 @@ pub fn register_all_at(
                         duration: if descriptor.tagged("minecraft:stone_buttons") { 20 } else { 30 },
                         attached,
                         power: rules.clone(),
-                    }),
-                    FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE,
+                    },
                 );
             }
             "minecraft:redstone_lamp" => {
                 let Some(states) = lit_pair(registry, descriptor) else {
                     continue;
                 };
-                table.register_vanilla(
+                table.register_vanilla_lamp(
                     *id,
-                    Box::new(Lamp {
+                    Lamp {
                         lit: descriptor.flag("lit"),
                         states,
                         power: rules.clone(),
-                    }),
-                    FLAG_NO_SHAPE_UPDATE,
+                    },
                 );
             }
             "minecraft:command_block" => {
@@ -4510,15 +4696,14 @@ pub fn register_all_at(
                 let Some(states) = lit_pair(registry, descriptor) else {
                     continue;
                 };
-                table.register_vanilla(
+                table.register_vanilla_torch(
                     *id,
-                    Box::new(Torch {
+                    Torch {
                         attached: Dir::Down,
                         lit: descriptor.flag("lit"),
                         states,
                         power: rules.clone(),
-                    }),
-                    FLAG_NO_SHAPE_UPDATE | FLAG_HAS_ON_STATE_CHANGED,
+                    },
                 );
             }
             "minecraft:redstone_wall_torch" => {
@@ -4530,15 +4715,14 @@ pub fn register_all_at(
                 let Some(states) = lit_pair(registry, descriptor) else {
                     continue;
                 };
-                table.register_vanilla(
+                table.register_vanilla_torch(
                     *id,
-                    Box::new(Torch {
+                    Torch {
                         attached: facing.opposite(),
                         lit: descriptor.flag("lit"),
                         states,
                         power: rules.clone(),
-                    }),
-                    FLAG_NO_SHAPE_UPDATE | FLAG_HAS_ON_STATE_CHANGED,
+                    },
                 );
             }
             _ if descriptor.cross_kind().is_some() => {
@@ -4559,7 +4743,7 @@ pub fn register_all_at(
                         waterlogged,
                         rules: rules.clone(),
                     }),
-                    FLAG_NO_NEIGHBOR,
+                    FLAG_NO_NEIGHBOR | FLAG_SHAPE_WATCHES_WIRE_POWER,
                 );
             }
             _ if descriptor.kind() == "minecraft:wall" => {
@@ -4584,7 +4768,7 @@ pub fn register_all_at(
                             .position(|v| Some(*v) == descriptor.get(p)).unwrap_or(0) as u8),
                         waterlogged: descriptor.flag("waterlogged"), family, rules: rules.clone(),
                     }),
-                    FLAG_NO_NEIGHBOR,
+                    FLAG_NO_NEIGHBOR | FLAG_SHAPE_WATCHES_WIRE_POWER,
                 );
             }
             "minecraft:scaffolding" => {
@@ -4626,7 +4810,7 @@ pub fn register_all_at(
                         family,
                         rules: rules.clone(),
                     }),
-                    FLAG_NO_NEIGHBOR,
+                    FLAG_NO_NEIGHBOR | FLAG_SHAPE_WATCHES_WIRE_POWER,
                 );
             }
             "minecraft:piston_head" => {
@@ -4701,9 +4885,9 @@ pub fn register_all_at(
                         face_name(facing)
                     ))
                     .unwrap_or(StateId::AIR);
-                table.register_vanilla(
+                table.register_vanilla_piston(
                     *id,
-                    Box::new(Piston {
+                    Piston {
                         facing,
                         extended,
                         sticky: name == "minecraft:sticky_piston",
@@ -4714,8 +4898,7 @@ pub fn register_all_at(
                         moving_block,
                         power: rules.clone(),
                         movability: rules.clone(),
-                    }),
-                    FLAG_NO_SHAPE_UPDATE,
+                    },
                 );
             }
             "minecraft:creaking_heart" => {
@@ -4785,14 +4968,13 @@ pub fn register_all_at(
                 let Some(states) = powered_pair(registry, descriptor) else {
                     continue;
                 };
-                table.register_vanilla(
+                table.register_vanilla_lever(
                     *id,
-                    Box::new(crate::components::Lever {
+                    crate::components::Lever {
                         powered: descriptor.flag("powered"),
                         states,
                         attached,
-                    }),
-                    FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE,
+                    },
                 );
             }
             "minecraft:rail" => {
@@ -4967,7 +5149,7 @@ pub fn register_all_at(
                 table.register_vanilla(
                     *id,
                     Box::new(crate::sim::falling::ConcretePowder),
-                    FLAG_NO_NEIGHBOR | FLAG_HAS_ON_STATE_CHANGED,
+                    FLAG_NO_NEIGHBOR | FLAG_HAS_ON_STATE_CHANGED | FLAG_SHAPE_WATCHES_WIRE_POWER,
                 );
             }
             _ if is_material(descriptor) => {
@@ -5030,11 +5212,18 @@ pub fn physics_tables(registry: &StateRegistry) -> (Vec<bool>, Vec<f32>, Vec<f32
 }
 
 fn parsed_descriptors(registry: &StateRegistry) -> Vec<Option<DescriptorRef<'_>>> {
-    (0..registry.len())
-        .map(|index| {
-            registry
-                .descriptor(StateId(index as u16))
-                .map(DescriptorRef::parse)
+    registry
+        .descriptors_slice()
+        .iter()
+        .map(|d| {
+            let s: &str = d;
+            // Air and redstone_wire have all-default environment properties
+            // (non-solid, friction 0.6, height 1.0, not web/water/lava/rail/conductor).
+            if s == "minecraft:air" || s.starts_with("minecraft:redstone_wire") {
+                None
+            } else {
+                Some(DescriptorRef::parse(s))
+            }
         })
         .collect()
 }
@@ -5865,24 +6054,13 @@ pub fn intern_companions(registry: &mut StateRegistry) {
                     continue;
                 }
                 if family.is_empty() {
-                    // Fast path: format directly into a single reusable buffer
-                    // in canonical sorted key order (east, north, power, south, west).
-                    use std::fmt::Write as _;
-                    let mut buf = String::with_capacity(72);
-                    for power in POWER_STRS {
-                        for north in WIRE_SIDE_VALUES {
-                            for south in WIRE_SIDE_VALUES {
-                                for east in WIRE_SIDE_VALUES {
-                                    for west in WIRE_SIDE_VALUES {
-                                        buf.clear();
-                                        let _ = write!(
-                                            buf,
-                                            "minecraft:redstone_wire[east={east},north={north},power={power},south={south},west={west}]"
-                                        );
-                                        let _ = registry.intern(&buf);
-                                    }
-                                }
-                            }
+                    // Fast path: reuse process-wide pre-allocated canonical wire Arc<str>s
+                    // with a single block-name lookup and upfront HashMap reservation.
+                    if let Ok(block) = registry.intern_block_name("minecraft:redstone_wire") {
+                        let wires = canonical_wire_descriptors();
+                        registry.reserve_states(wires.len());
+                        for desc in wires {
+                            let _ = registry.intern_arc_with_block(Arc::clone(desc), block);
                         }
                     }
                     continue;

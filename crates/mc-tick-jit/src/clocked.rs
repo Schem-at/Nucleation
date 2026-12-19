@@ -5,17 +5,14 @@ use super::*;
 pub(crate) struct Phase {
     machine: Native,
     held: Vec<usize>,
-    inputs: Vec<bool>,
     ops: usize,
 }
 impl Phase {
     pub(crate) fn new(plan: Circuit, held: Vec<usize>) -> Result<Self, String> {
-        let inputs = vec![false; plan.inputs];
         let ops = plan.operations();
         Ok(Self {
             machine: Native::compile(plan)?,
             held,
-            inputs,
             ops,
         })
     }
@@ -28,7 +25,6 @@ pub struct Clocked {
     phases: [Phase; 2],
     initial: Vec<bool>,
     state: Vec<bool>,
-    buffer: Vec<u8>,
     inputs: usize,
     probes: usize,
 }
@@ -51,14 +47,12 @@ impl Clocked {
         inputs: usize,
         probes: usize,
     ) -> Self {
-        let buffer = vec![0; probes + initial.len()];
         Self {
             phases: [low, high],
             state: initial.clone(),
             initial,
             inputs,
             probes,
-            buffer,
         }
     }
     /// Capture a private copy of a settled, clock-low world and compile it.
@@ -93,16 +87,9 @@ impl Clocked {
             return Err("wrong clocked pin width".into());
         }
         let phase = &mut self.phases[usize::from(high)];
-        phase.inputs[..self.inputs].copy_from_slice(data);
-        for (v, &index) in phase.inputs[self.inputs..].iter_mut().zip(&phase.held) {
-            *v = self.state[index];
-        }
-        phase.machine.evaluate(&phase.inputs, &mut self.buffer)?;
-        out.copy_from_slice(&self.buffer[..self.probes]);
-        for (v, &strength) in self.state.iter_mut().zip(&self.buffer[self.probes..]) {
-            *v = strength != 0;
-        }
-        Ok(())
+        phase
+            .machine
+            .eval_clocked_phase(data, &phase.held, &mut self.state, out)
     }
     /// Present data while low, then clock high. Returns the high-phase probes.
     pub fn cycle(&mut self, data: &[bool], out: &mut [u8]) -> Result<(), String> {

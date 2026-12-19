@@ -148,34 +148,38 @@ pub struct PushPlan {
     pub possible: bool,
 }
 
-/// Work out what extending a piston at `piston` facing `dir` would move.
-///
-/// Mirrors `PistonStructureResolver.resolve` for the straight-line case: walk
-/// forward while blocks are movable, stop at the first empty space, and refuse if
-/// the column exceeds [`MAX_PUSH_DEPTH`] or ends in something immovable.
-pub fn resolve_push(world: &World, movability: &dyn Movability, piston: Pos, dir: Dir) -> PushPlan {
-    let start = piston.offset(dir);
-    let mut to_push: Vec<Pos> = Vec::new();
-    let mut to_destroy: Vec<Pos> = Vec::new();
-    let failed = PushPlan {
-        to_push: Vec::new(),
-        to_destroy: Vec::new(),
-        possible: false,
-    };
+type SmallPosVec = smallvec::SmallVec<[Pos; 16]>;
 
-    // `resolve()`: the start block must be pushable at all, then one line from
-    // it, then a branching pass over every sticky block collected.
+struct SmallPushPlan {
+    to_push: SmallPosVec,
+    to_destroy: SmallPosVec,
+    possible: bool,
+}
+
+fn resolve_push_small(
+    world: &World,
+    movability: &dyn Movability,
+    piston: Pos,
+    dir: Dir,
+) -> SmallPushPlan {
+    let start = piston.offset(dir);
+    let mut to_push = SmallPosVec::new();
+    let mut to_destroy = SmallPosVec::new();
+
     if !movability.is_empty(world, start) && !movability.is_movable(world, start) {
-        // `resolve()`: a start block that breaks is collected and the push
-        // still goes ahead — with nothing to carry.
         if movability.destroys(world, start) {
-            return PushPlan {
+            to_destroy.push(start);
+            return SmallPushPlan {
                 to_push,
-                to_destroy: vec![start],
+                to_destroy,
                 possible: true,
             };
         }
-        return failed;
+        return SmallPushPlan {
+            to_push,
+            to_destroy,
+            possible: false,
+        };
     }
     if !add_block_line(
         world,
@@ -187,10 +191,7 @@ pub fn resolve_push(world: &World, movability: &dyn Movability, piston: Pos, dir
         &mut to_push,
         &mut to_destroy,
     ) {
-        // The partial list, not an empty one: a refusal that reports nothing
-        // collected cannot be told apart from a refusal at the first block, and
-        // those have completely different causes.
-        return PushPlan {
+        return SmallPushPlan {
             to_push,
             to_destroy,
             possible: false,
@@ -210,7 +211,7 @@ pub fn resolve_push(world: &World, movability: &dyn Movability, piston: Pos, dir
                 &mut to_destroy,
             )
         {
-            return PushPlan {
+            return SmallPushPlan {
                 to_push,
                 to_destroy,
                 possible: false,
@@ -219,19 +220,24 @@ pub fn resolve_push(world: &World, movability: &dyn Movability, piston: Pos, dir
         index += 1;
     }
 
-    // No sort. `PistonStructureResolver` hands `moveBlocks` its list as built —
-    // nearest the piston first, with slime branches interleaved by
-    // `reorderListAtCollision` — and `moveBlocks` walks it *backwards*, so every
-    // block is written into space an earlier write has already vacated.
-    //
-    // Sorting it by distance along the push axis looks equivalent and is not:
-    // a branch pulled sideways by slime has no meaningful position on that axis,
-    // and the order is observable anyway, because the moving block entities land
-    // in creation order and each landing notifies its neighbours.
-    PushPlan {
+    SmallPushPlan {
         to_push,
         to_destroy,
         possible: true,
+    }
+}
+
+/// Work out what extending a piston at `piston` facing `dir` would move.
+///
+/// Mirrors `PistonStructureResolver.resolve` for the straight-line case: walk
+/// forward while blocks are movable, stop at the first empty space, and refuse if
+/// the column exceeds [`MAX_PUSH_DEPTH`] or ends in something immovable.
+pub fn resolve_push(world: &World, movability: &dyn Movability, piston: Pos, dir: Dir) -> PushPlan {
+    let small = resolve_push_small(world, movability, piston, dir);
+    PushPlan {
+        to_push: small.to_push.into_vec(),
+        to_destroy: small.to_destroy.into_vec(),
+        possible: small.possible,
     }
 }
 
@@ -250,8 +256,8 @@ fn add_block_line(
     push_dir: Dir,
     origin: Pos,
     face: Dir,
-    to_push: &mut Vec<Pos>,
-    to_destroy: &mut Vec<Pos>,
+    to_push: &mut SmallPosVec,
+    to_destroy: &mut SmallPosVec,
 ) -> bool {
     if movability.is_empty(world, origin) {
         return true;
@@ -403,8 +409,8 @@ fn add_branching_blocks(
     piston: Pos,
     push_dir: Dir,
     pos: Pos,
-    to_push: &mut Vec<Pos>,
-    to_destroy: &mut Vec<Pos>,
+    to_push: &mut SmallPosVec,
+    to_destroy: &mut SmallPosVec,
 ) -> bool {
     let sticky = movability.sticky(world, pos);
     for dir in crate::pos::ALL_DIRS {
@@ -427,45 +433,24 @@ fn add_branching_blocks(
     true
 }
 
-/// Work out what a sticky piston retracting would pull back.
-///
-/// `start` is the block directly in front of the head and `dir` points back toward
-/// the piston. Unlike a push there is no column ahead to shove — only the pulled
-/// block and whatever adheres to it — so a blocked destination simply means that
-/// piece stays put rather than cancelling the retraction.
-pub fn resolve_pull(
+fn resolve_pull_small(
     world: &World,
     movability: &dyn Movability,
     piston: Pos,
     facing: Dir,
-) -> PushPlan {
-    // `PistonStructureResolver` has no separate retract path. Constructed with
-    // `extending = false` it sets `pushDirection = dir.getOpposite()` and
-    // `startPos = pos.relative(dir, 2)`, and `resolve()` is then the same
-    // method: one block line from the start, then a branching pass over every
-    // sticky block it collected.
-    //
-    // A breadth-first walk over sticky neighbours stood in for this and is not
-    // the same shape. It grows one block at a time where the game grows a whole
-    // *line* — so a slime block dragged sideways brought only its immediate
-    // neighbour along, not the row that neighbour is stuck to — and it filters
-    // on the destination being free, which rejects a block whose destination is
-    // occupied by another block moving out of the way in the same stroke. The
-    // vault door opens on exactly that: a pulled slime block sticks to a second
-    // slime block a row below, and *that* one carries a piston and a panel.
+) -> SmallPushPlan {
     let push_dir = facing.opposite();
     let start = piston.offset(facing).offset(facing);
-    let failed = PushPlan {
-        to_push: Vec::new(),
-        to_destroy: Vec::new(),
-        possible: false,
-    };
 
     if movability.is_empty(world, start) || !movability.is_movable(world, start) {
-        return failed;
+        return SmallPushPlan {
+            to_push: SmallPosVec::new(),
+            to_destroy: SmallPosVec::new(),
+            possible: false,
+        };
     }
-    let mut to_push: Vec<Pos> = Vec::new();
-    let mut to_destroy: Vec<Pos> = Vec::new();
+    let mut to_push = SmallPosVec::new();
+    let mut to_destroy = SmallPosVec::new();
     if !add_block_line(
         world,
         movability,
@@ -484,7 +469,11 @@ pub fn resolve_pull(
                 to_push.iter().map(|p| (p.x, p.y, p.z)).collect::<Vec<_>>()
             );
         }
-        return failed;
+        return SmallPushPlan {
+            to_push: SmallPosVec::new(),
+            to_destroy: SmallPosVec::new(),
+            possible: false,
+        };
     }
     let mut index = 0;
     while index < to_push.len() {
@@ -509,15 +498,39 @@ pub fn resolve_pull(
                     to_push.iter().map(|p| (p.x, p.y, p.z)).collect::<Vec<_>>()
                 );
             }
-            return failed;
+            return SmallPushPlan {
+                to_push: SmallPosVec::new(),
+                to_destroy: SmallPosVec::new(),
+                possible: false,
+            };
         }
         index += 1;
     }
 
-    PushPlan {
+    SmallPushPlan {
         possible: true,
         to_push,
         to_destroy,
+    }
+}
+
+/// Work out what a sticky piston retracting would pull back.
+///
+/// `start` is the block directly in front of the head and `dir` points back toward
+/// the piston. Unlike a push there is no column ahead to shove — only the pulled
+/// block and whatever adheres to it — so a blocked destination simply means that
+/// piece stays put rather than cancelling the retraction.
+pub fn resolve_pull(
+    world: &World,
+    movability: &dyn Movability,
+    piston: Pos,
+    facing: Dir,
+) -> PushPlan {
+    let small = resolve_pull_small(world, movability, piston, facing);
+    PushPlan {
+        possible: small.possible,
+        to_push: small.to_push.into_vec(),
+        to_destroy: small.to_destroy.into_vec(),
     }
 }
 
@@ -725,7 +738,7 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
             // while refused events are dropped — once they are rescheduled the
             // way the game reschedules them, a phantom event queued here
             // survives and fires a tick later.
-            let plan = resolve_push(ctx.world, &self.movability, pos, self.facing);
+            let plan = resolve_push_small(ctx.world, &self.movability, pos, self.facing);
             if !plan.possible {
                 // A piston that is powered, unextended, and still silent is
                 // always a refused resolve — and which block refused it is the
@@ -794,7 +807,7 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
                 if !self.is_powered(ctx.world, ctx.comparator_out, pos) {
                     return false;
                 }
-                let plan = resolve_push(ctx.world, &self.movability, pos, self.facing);
+                let plan = resolve_push_small(ctx.world, &self.movability, pos, self.facing);
                 if crate::diagnostics::var("MC_TICK_TRACE_EVENTS").is_ok() {
                     let names: Vec<String> = plan
                         .to_push
@@ -1209,7 +1222,7 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
                         // A pulled slime block drags its own neighbours exactly as
                         // a pushed one does. The return stroke matters as much as
                         // the push for doors.
-                        let plan = resolve_pull(ctx.world, &self.movability, pos, self.facing);
+                        let plan = resolve_pull_small(ctx.world, &self.movability, pos, self.facing);
                         // The retract stroke gets the same trace the push does.
                         // Without it a pull that silently resolves to nothing is
                         // invisible, which is exactly how a failed one hid.

@@ -455,7 +455,7 @@ impl UpdateArena {
 /// own, so the two sequences line up call for call. Granularity is the call,
 /// not the notification: one `neighbors_at` covers six neighbours.
 pub(crate) fn trace_update(kind: &str, pos: Pos) {
-    if crate::diagnostics::var_os("MC_TICK_TRACE_UPDATES").is_some() {
+    if crate::diagnostics::trace_updates_enabled() {
         eprintln!("[upd] {kind} {} {} {}", pos.x, pos.y, pos.z);
     }
 }
@@ -466,7 +466,10 @@ pub(crate) fn trace_update(kind: &str, pos: Pos) {
 /// event log and the notification log, and that is where these have been
 /// hiding. This says who touched a block and with which flags.
 pub(crate) fn trace_write(kind: &str, pos: Pos, states: &StateRegistry, to: StateId) {
-    let Some(filter) = crate::diagnostics::var_os("MC_TICK_TRACE_WRITE") else {
+    if !crate::diagnostics::trace_write_enabled() {
+        return;
+    }
+    let Some(filter) = crate::diagnostics::trace_write() else {
         return;
     };
     let wanted = filter.to_string_lossy().split(';').any(|t| {
@@ -589,7 +592,7 @@ impl UpdateEntry {
     /// `UPDATE_SHAPE_ORDER`, each hearing a shape update from this side.
     #[inline]
     pub fn neighbor_shapes(pos: Pos) -> Self {
-        if crate::diagnostics::var_os("MC_TICK_TRACE_UPDATES").is_some() {
+        if crate::diagnostics::trace_updates_enabled() {
             for dir in crate::pos::UPDATE_SHAPE_ORDER {
                 trace_update("shape", pos.offset(dir));
             }
@@ -603,7 +606,7 @@ impl UpdateEntry {
     /// update from every side, in `UPDATE_SHAPE_ORDER`.
     #[inline]
     pub fn own_shapes(pos: Pos) -> Self {
-        if crate::diagnostics::var_os("MC_TICK_TRACE_UPDATES").is_some() {
+        if crate::diagnostics::trace_updates_enabled() {
             for _ in crate::pos::UPDATE_SHAPE_ORDER {
                 trace_update("shape", pos);
             }
@@ -1226,18 +1229,20 @@ impl<'a> TickCtx<'a> {
         // `MC_TICK_TRACE_SCHED=x,y,z[;...]` — who books a tick, and in what
         // order. Two blocks scheduled for the same tick fire in insertion
         // order, so this is what decides races between them.
-        if let Some(filter) = crate::diagnostics::var_os("MC_TICK_TRACE_SCHED") {
-            let wanted = filter.to_string_lossy().split(';').any(|t| {
-                let c: Vec<i32> = t.split(',').filter_map(|n| n.trim().parse().ok()).collect();
-                matches!(c[..], [x, y, z] if Pos::new(x, y, z) == pos)
-            });
-            if wanted {
-                eprintln!(
-                    "[sched] t{} {:?} delay={delay} prio={priority:?} boundary={}",
-                    self.tick,
-                    (pos.x, pos.y, pos.z),
-                    self.boundary
-                );
+        if crate::diagnostics::trace_sched_enabled() {
+            if let Some(filter) = crate::diagnostics::trace_sched() {
+                let wanted = filter.to_string_lossy().split(';').any(|t| {
+                    let c: Vec<i32> = t.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+                    matches!(c[..], [x, y, z] if Pos::new(x, y, z) == pos)
+                });
+                if wanted {
+                    eprintln!(
+                        "[sched] t{} {:?} delay={delay} prio={priority:?} boundary={}",
+                        self.tick,
+                        (pos.x, pos.y, pos.z),
+                        self.boundary
+                    );
+                }
             }
         }
         // Folded into the delay rather than the tick so that a boundary schedule
@@ -1267,7 +1272,7 @@ impl<'a> TickCtx<'a> {
     /// Queue a block event for this tick's block-events phase.
     pub fn queue_event(&mut self, pos: Pos, id: u8, param: u8) {
         let block = self.world.get(pos);
-        if crate::diagnostics::var("MC_TICK_TRACE_EVENTS").is_ok() {
+        if crate::diagnostics::trace_events_enabled() {
             eprintln!(
                 "[t{}] queue  {:?} id={} on {}",
                 self.tick,
@@ -1310,6 +1315,12 @@ impl<'a> TickCtx<'a> {
             }
             None => {}
         }
+    }
+
+    #[cfg(feature = "live-wire-plans")]
+    #[inline]
+    pub(crate) fn is_recording_updates(&self) -> bool {
+        self.drain.as_ref().is_some_and(|d| d.upd_log.is_some())
     }
 
     #[inline]
@@ -1546,6 +1557,66 @@ impl<'a> TickCtx<'a> {
         self.indirect_shapes(pos, previous);
         self.update_neighbour_shapes(pos);
         self.indirect_shapes(pos, state);
+    }
+
+    /// Fast flag-2 write specifically for a wire power-only change (same wire
+    /// connection shape). When update recording/tracing is off and none of the
+    /// six orthogonal neighbours have a shape handler that can observe a wire's
+    /// power property (e.g. observer, leaves, waterlogged wall/fence, falling
+    /// block, or custom behaviour), all shape notifications and diagonal
+    /// `indirect_shapes` passes are provably no-ops and can be skipped.
+    #[inline]
+    pub(crate) fn set_wire_power_only(&mut self, pos: Pos, state: StateId) {
+        let recording_updates = self
+            .drain
+            .as_ref()
+            .is_some_and(|d| d.upd_log.is_some())
+            || crate::diagnostics::trace_updates_enabled()
+            || crate::diagnostics::trace_notify_enabled();
+        if recording_updates {
+            self.set_shape_only(pos, state);
+            return;
+        }
+        trace_write("set_shape_only", pos, self.states, state);
+        let previous = self.world.get(pos);
+        if previous == state {
+            return;
+        }
+        self.world.set(pos, state);
+        if let Some(log) = self.log.as_deref_mut() {
+            log.push(BlockChange {
+                tick: self.tick,
+                pos,
+                from: previous,
+                to: state,
+            });
+        }
+        self.reconcile_ticker(pos, previous, state);
+        if let Some(table) = self.behaviours {
+            // Check whether any of the 6 orthogonal neighbours can react to a
+            // wire power-only shape change. Diagonal indirect_shapes only ever
+            // targets other wires, whose shape never depends on wire power.
+            let needs_shape = if let Some((base, row, layer)) = self.world.interior_neighbors_base(pos) {
+                let states = self.world.raw_states();
+                let steps = [-1, 1, -row, row, -layer, layer];
+                steps.into_iter().any(|step| {
+                    let s = states[base.wrapping_add_signed(step)];
+                    s != StateId::AIR && (table.flags_of(s) & FLAG_SHAPE_WATCHES_WIRE_POWER != 0)
+                })
+            } else {
+                crate::pos::UPDATE_SHAPE_ORDER.into_iter().any(|dir| {
+                    let s = self.world.get(pos.offset(dir));
+                    s != StateId::AIR && (table.flags_of(s) & FLAG_SHAPE_WATCHES_WIRE_POWER != 0)
+                })
+            };
+            if needs_shape {
+                self.update_neighbour_shapes(pos);
+            }
+        } else {
+            self.indirect_shapes(pos, previous);
+            self.update_neighbour_shapes(pos);
+            self.indirect_shapes(pos, state);
+        }
     }
 
     /// Piston movement writes (flags 82/324). `UPDATE_MOVE_BY_PISTON` still
@@ -2114,18 +2185,87 @@ impl BlockBehaviour for Inert {
 /// Any publicly registered custom [`BlockBehaviour`] receives the conservative
 /// full mask so every override executes identically; audited vanilla behaviours
 /// opt into tighter masks that skip known no-op callbacks on hot update paths.
-pub(crate) const FLAG_REGISTERED: u8 = 1 << 0;
-pub(crate) const FLAG_INERT: u8 = 1 << 1;
-pub(crate) const FLAG_TICKER: u8 = 1 << 2;
-pub(crate) const FLAG_INDIRECT_SHAPES: u8 = 1 << 3;
-pub(crate) const FLAG_NO_SHAPE_UPDATE: u8 = 1 << 4;
-pub(crate) const FLAG_NO_NEIGHBOR: u8 = 1 << 5;
-pub(crate) const FLAG_HAS_ON_REMOVED: u8 = 1 << 6;
-pub(crate) const FLAG_HAS_ON_STATE_CHANGED: u8 = 1 << 7;
+pub(crate) const FLAG_REGISTERED: u16 = 1 << 0;
+pub(crate) const FLAG_INERT: u16 = 1 << 1;
+pub(crate) const FLAG_TICKER: u16 = 1 << 2;
+pub(crate) const FLAG_INDIRECT_SHAPES: u16 = 1 << 3;
+pub(crate) const FLAG_NO_SHAPE_UPDATE: u16 = 1 << 4;
+pub(crate) const FLAG_NO_NEIGHBOR: u16 = 1 << 5;
+pub(crate) const FLAG_HAS_ON_REMOVED: u16 = 1 << 6;
+pub(crate) const FLAG_HAS_ON_STATE_CHANGED: u16 = 1 << 7;
+/// Set on any state whose `on_shape_update` could observe an adjacent wire's
+/// `power` change (e.g. Observer, Leaves, CrossCollision, Wall, Falling, or
+/// any custom `Dynamic` behaviour).
+pub(crate) const FLAG_SHAPE_WATCHES_WIRE_POWER: u16 = 1 << 8;
+/// Set on vanilla scheduled-tick logic components whose `on_neighbor_changed`
+/// only schedules ticks based on settled signal levels (Repeater, Comparator,
+/// Torch, Lamp). Used by wire-net collapsing to prove exact vanilla equivalence.
+pub(crate) const FLAG_SIMPLE_WIRE_LISTENER: u16 = 1 << 9;
+
+/// Classification of a registered state for the live compiled tick engine.
+#[cfg(feature = "live-wire-plans")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum CompiledCellKind {
+    Inert,
+    Wire,
+    Repeater {
+        facing: Dir,
+        delay: u8,
+        powered: bool,
+        locked: bool,
+        unlocked: crate::components::StatePair,
+        locked_states: crate::components::StatePair,
+    },
+    Comparator {
+        facing: Dir,
+        powered: bool,
+        subtract: bool,
+        states: crate::components::StatePair,
+    },
+    Torch {
+        attached: Dir,
+        lit: bool,
+        states: crate::components::StatePair,
+    },
+    Lamp {
+        lit: bool,
+        states: crate::components::StatePair,
+    },
+    Lever {
+        attached: Dir,
+        powered: bool,
+        states: crate::components::StatePair,
+    },
+    Button {
+        attached: Dir,
+        powered: bool,
+        duration: u8,
+        states: crate::components::StatePair,
+    },
+    Boundary {
+        is_piston: bool,
+    },
+    Unregistered,
+}
 
 enum RegisteredBehaviour {
     Dynamic(Box<dyn BlockBehaviour>),
     VanillaWire(crate::wire::Wire<std::sync::Arc<crate::vanilla::VanillaRules>>),
+    VanillaRepeater(crate::components::Repeater<std::sync::Arc<crate::vanilla::VanillaRules>>),
+    VanillaComparator(crate::components::Comparator<std::sync::Arc<crate::vanilla::VanillaRules>>),
+    VanillaTorch(crate::components::Torch<std::sync::Arc<crate::vanilla::VanillaRules>>),
+    VanillaObserver(crate::observer::Observer),
+    VanillaLamp(crate::components::Lamp<std::sync::Arc<crate::vanilla::VanillaRules>>),
+    VanillaLever(crate::components::Lever),
+    VanillaButton(crate::components::Button<std::sync::Arc<crate::vanilla::VanillaRules>>),
+    VanillaPiston(
+        Box<
+            crate::piston::Piston<
+                std::sync::Arc<crate::vanilla::VanillaRules>,
+                std::sync::Arc<crate::vanilla::VanillaRules>,
+            >,
+        >,
+    ),
     Inert(Inert),
 }
 
@@ -2135,6 +2275,14 @@ impl RegisteredBehaviour {
         match self {
             Self::Dynamic(behaviour) => behaviour.as_ref(),
             Self::VanillaWire(wire) => wire,
+            Self::VanillaRepeater(repeater) => repeater,
+            Self::VanillaComparator(comparator) => comparator,
+            Self::VanillaTorch(torch) => torch,
+            Self::VanillaObserver(observer) => observer,
+            Self::VanillaLamp(lamp) => lamp,
+            Self::VanillaLever(lever) => lever,
+            Self::VanillaButton(button) => button,
+            Self::VanillaPiston(piston) => piston.as_ref(),
             Self::Inert(inert) => inert,
         }
     }
@@ -2149,9 +2297,9 @@ pub struct BehaviourTable {
     pub(crate) has_custom: bool,
     /// Indexed by `StateId`; `None` means unregistered.
     entries: Vec<Option<RegisteredBehaviour>>,
-    /// Compact 1-byte capability mask per `StateId` for L1-cache-resident
+    /// Compact 2-byte capability mask per `StateId` for L1-cache-resident
     /// pruning of inert/no-op dispatches.
-    flags: Vec<u8>,
+    flags: Vec<u16>,
     /// Whether any registered state implements `ticks_as_block_entity`.
     any_tickers: bool,
     #[cfg(feature = "experiment-update-arena")]
@@ -2188,7 +2336,8 @@ impl BehaviourTable {
         let mut flags = FLAG_REGISTERED
             | FLAG_INDIRECT_SHAPES
             | FLAG_HAS_ON_REMOVED
-            | FLAG_HAS_ON_STATE_CHANGED;
+            | FLAG_HAS_ON_STATE_CHANGED
+            | FLAG_SHAPE_WATCHES_WIRE_POWER;
         if behaviour.ticks_as_block_entity() {
             flags |= FLAG_TICKER;
         }
@@ -2209,7 +2358,7 @@ impl BehaviourTable {
         &mut self,
         state: StateId,
         behaviour: Box<dyn BlockBehaviour>,
-        extra_flags: u8,
+        extra_flags: u16,
     ) {
         let mut flags = FLAG_REGISTERED | extra_flags;
         if behaviour.ticks_as_block_entity() {
@@ -2218,7 +2367,7 @@ impl BehaviourTable {
         self.register_entry(state, RegisteredBehaviour::Dynamic(behaviour), flags);
     }
 
-    fn register_entry(&mut self, state: StateId, behaviour: RegisteredBehaviour, flags: u8) {
+    fn register_entry(&mut self, state: StateId, behaviour: RegisteredBehaviour, flags: u16) {
         let index = state.raw() as usize;
         if self.entries.len() <= index {
             self.entries.resize_with(index + 1, || None);
@@ -2254,9 +2403,247 @@ impl BehaviourTable {
         { self.arena_wires[state.raw() as usize] = true; }
     }
 
+    pub(crate) fn register_vanilla_repeater(
+        &mut self,
+        state: StateId,
+        repeater: crate::components::Repeater<std::sync::Arc<crate::vanilla::VanillaRules>>,
+    ) {
+        self.register_entry(
+            state,
+            RegisteredBehaviour::VanillaRepeater(repeater),
+            FLAG_REGISTERED | FLAG_SIMPLE_WIRE_LISTENER,
+        );
+    }
+
+    pub(crate) fn register_vanilla_comparator(
+        &mut self,
+        state: StateId,
+        comparator: crate::components::Comparator<std::sync::Arc<crate::vanilla::VanillaRules>>,
+    ) {
+        self.register_entry(
+            state,
+            RegisteredBehaviour::VanillaComparator(comparator),
+            FLAG_REGISTERED | FLAG_NO_SHAPE_UPDATE | FLAG_SIMPLE_WIRE_LISTENER,
+        );
+    }
+
+    pub(crate) fn register_vanilla_torch(
+        &mut self,
+        state: StateId,
+        torch: crate::components::Torch<std::sync::Arc<crate::vanilla::VanillaRules>>,
+    ) {
+        self.register_entry(
+            state,
+            RegisteredBehaviour::VanillaTorch(torch),
+            FLAG_REGISTERED
+                | FLAG_NO_SHAPE_UPDATE
+                | FLAG_HAS_ON_STATE_CHANGED
+                | FLAG_SIMPLE_WIRE_LISTENER,
+        );
+    }
+
+    pub(crate) fn register_vanilla_observer(
+        &mut self,
+        state: StateId,
+        observer: crate::observer::Observer,
+    ) {
+        self.register_entry(
+            state,
+            RegisteredBehaviour::VanillaObserver(observer),
+            FLAG_REGISTERED
+                | FLAG_NO_NEIGHBOR
+                | FLAG_HAS_ON_REMOVED
+                | FLAG_SHAPE_WATCHES_WIRE_POWER,
+        );
+    }
+
+    pub(crate) fn register_vanilla_lamp(
+        &mut self,
+        state: StateId,
+        lamp: crate::components::Lamp<std::sync::Arc<crate::vanilla::VanillaRules>>,
+    ) {
+        self.register_entry(
+            state,
+            RegisteredBehaviour::VanillaLamp(lamp),
+            FLAG_REGISTERED | FLAG_NO_SHAPE_UPDATE | FLAG_SIMPLE_WIRE_LISTENER,
+        );
+    }
+
+    pub(crate) fn register_vanilla_lever(
+        &mut self,
+        state: StateId,
+        lever: crate::components::Lever,
+    ) {
+        self.register_entry(
+            state,
+            RegisteredBehaviour::VanillaLever(lever),
+            FLAG_REGISTERED | FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE,
+        );
+    }
+
+    pub(crate) fn register_vanilla_button(
+        &mut self,
+        state: StateId,
+        button: crate::components::Button<std::sync::Arc<crate::vanilla::VanillaRules>>,
+    ) {
+        self.register_entry(
+            state,
+            RegisteredBehaviour::VanillaButton(button),
+            FLAG_REGISTERED | FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE,
+        );
+    }
+
+    pub(crate) fn register_vanilla_piston(
+        &mut self,
+        state: StateId,
+        piston: crate::piston::Piston<
+            std::sync::Arc<crate::vanilla::VanillaRules>,
+            std::sync::Arc<crate::vanilla::VanillaRules>,
+        >,
+    ) {
+        self.register_entry(
+            state,
+            RegisteredBehaviour::VanillaPiston(Box::new(piston)),
+            FLAG_REGISTERED | FLAG_NO_SHAPE_UPDATE,
+        );
+    }
+
     #[inline]
-    pub(crate) fn flags_of(&self, state: StateId) -> u8 {
+    pub(crate) fn flags_of(&self, state: StateId) -> u16 {
         self.flags.get(state.raw() as usize).copied().unwrap_or(0)
+    }
+
+    #[cfg(feature = "live-wire-plans")]
+    #[inline]
+    pub(crate) fn flags_slice(&self) -> &[u16] {
+        &self.flags
+    }
+
+    #[cfg(feature = "live-wire-plans")]
+    #[inline]
+    pub(crate) fn is_vanilla_lamp(&self, state: StateId) -> bool {
+        matches!(
+            self.entries.get(state.raw() as usize).and_then(Option::as_ref),
+            Some(RegisteredBehaviour::VanillaLamp(_))
+        )
+    }
+
+    #[cfg(feature = "live-wire-plans")]
+    pub(crate) fn vanilla_rules(&self) -> Option<std::sync::Arc<crate::vanilla::VanillaRules>> {
+        for entry in self.entries.iter().flatten() {
+            match entry {
+                RegisteredBehaviour::VanillaWire(w) => return Some(w.rules.clone()),
+                RegisteredBehaviour::VanillaRepeater(r) => return Some(r.power.clone()),
+                RegisteredBehaviour::VanillaComparator(c) => return Some(c.power.clone()),
+                RegisteredBehaviour::VanillaTorch(t) => return Some(t.power.clone()),
+                RegisteredBehaviour::VanillaLamp(l) => return Some(l.power.clone()),
+                RegisteredBehaviour::VanillaButton(b) => return Some(b.power.clone()),
+                RegisteredBehaviour::VanillaPiston(p) => return Some(p.power.clone()),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    #[cfg(feature = "live-wire-plans")]
+    #[inline]
+    pub(crate) fn classify_for_compiled(&self, state: StateId) -> CompiledCellKind {
+        let Some(entry) = self.entries.get(state.raw() as usize).and_then(Option::as_ref) else {
+            return if state == StateId::AIR {
+                CompiledCellKind::Inert
+            } else {
+                CompiledCellKind::Boundary { is_piston: false }
+            };
+        };
+        match entry {
+            RegisteredBehaviour::Inert(_) => CompiledCellKind::Inert,
+            RegisteredBehaviour::VanillaWire(_) => CompiledCellKind::Wire,
+            RegisteredBehaviour::VanillaRepeater(r) => {
+                // Find the 4-state table [off_unlocked, on_unlocked, off_locked, on_locked].
+                let off_twin = self
+                    .entries
+                    .get(r.states.off.raw() as usize)
+                    .and_then(Option::as_ref)
+                    .and_then(|e| match e {
+                        RegisteredBehaviour::VanillaRepeater(x) => x.locked_twin,
+                        _ => None,
+                    });
+                let on_twin = self
+                    .entries
+                    .get(r.states.on.raw() as usize)
+                    .and_then(Option::as_ref)
+                    .and_then(|e| match e {
+                        RegisteredBehaviour::VanillaRepeater(x) => x.locked_twin,
+                        _ => None,
+                    });
+                let (unlocked, locked) = if r.locked {
+                    (
+                        crate::components::StatePair {
+                            off: off_twin.unwrap_or(r.states.off),
+                            on: on_twin.unwrap_or(r.states.on),
+                        },
+                        r.states,
+                    )
+                } else {
+                    (
+                        r.states,
+                        crate::components::StatePair {
+                            off: off_twin.unwrap_or(r.states.off),
+                            on: on_twin.unwrap_or(r.states.on),
+                        },
+                    )
+                };
+                CompiledCellKind::Repeater {
+                    facing: r.facing,
+                    delay: r.delay * 2,
+                    powered: r.powered,
+                    locked: r.locked,
+                    unlocked,
+                    locked_states: locked,
+                }
+            }
+            RegisteredBehaviour::VanillaComparator(c) => CompiledCellKind::Comparator {
+                facing: c.facing,
+                powered: c.powered,
+                subtract: c.mode == crate::components::ComparatorMode::Subtract,
+                states: c.states,
+            },
+            RegisteredBehaviour::VanillaTorch(t) => CompiledCellKind::Torch {
+                attached: t.attached,
+                lit: t.lit,
+                states: t.states,
+            },
+            RegisteredBehaviour::VanillaLamp(l) => CompiledCellKind::Lamp {
+                lit: l.lit,
+                states: l.states,
+            },
+            RegisteredBehaviour::VanillaLever(l) => CompiledCellKind::Lever {
+                attached: l.attached,
+                powered: l.powered,
+                states: l.states,
+            },
+            RegisteredBehaviour::VanillaButton(b) => CompiledCellKind::Button {
+                attached: b.attached,
+                powered: b.powered,
+                duration: b.duration as u8,
+                states: b.states,
+            },
+            RegisteredBehaviour::VanillaPiston(_) => CompiledCellKind::Boundary { is_piston: true },
+            RegisteredBehaviour::VanillaObserver(_) => CompiledCellKind::Boundary { is_piston: false },
+            RegisteredBehaviour::Dynamic(b) => {
+                if b.name() == "target"
+                    && self.vanilla_rules().is_some_and(|r| {
+                        let info = r.power_info_arc();
+                        info.get(state.raw() as usize)
+                            .is_some_and(|&v| ((v >> crate::vanilla::SHIFT_LEVEL) & 15) == 0)
+                    })
+                {
+                    CompiledCellKind::Inert
+                } else {
+                    CompiledCellKind::Boundary { is_piston: false }
+                }
+            }
+        }
     }
 
     #[inline]
@@ -2298,10 +2685,31 @@ impl BehaviourTable {
         };
         match (kind, entry) {
             (UpdateKind::Neighbor, RegisteredBehaviour::VanillaWire(wire)) => {
-                wire.on_neighbor_changed(ctx, pos, from);
+                wire.on_neighbor_changed_vanilla(ctx, pos, from);
             }
             (UpdateKind::Shape, RegisteredBehaviour::VanillaWire(wire)) => {
                 wire.on_shape_update_vanilla(ctx, pos, from);
+            }
+            (UpdateKind::Neighbor, RegisteredBehaviour::VanillaRepeater(repeater)) => {
+                repeater.on_neighbor_changed(ctx, pos, from);
+            }
+            (UpdateKind::Shape, RegisteredBehaviour::VanillaRepeater(repeater)) => {
+                repeater.on_shape_update(ctx, pos, from);
+            }
+            (UpdateKind::Neighbor, RegisteredBehaviour::VanillaComparator(comparator)) => {
+                comparator.on_neighbor_changed(ctx, pos, from);
+            }
+            (UpdateKind::Neighbor, RegisteredBehaviour::VanillaTorch(torch)) => {
+                torch.on_neighbor_changed(ctx, pos, from);
+            }
+            (UpdateKind::Shape, RegisteredBehaviour::VanillaObserver(observer)) => {
+                observer.on_shape_update(ctx, pos, from);
+            }
+            (UpdateKind::Neighbor, RegisteredBehaviour::VanillaLamp(lamp)) => {
+                lamp.on_neighbor_changed(ctx, pos, from);
+            }
+            (UpdateKind::Neighbor, RegisteredBehaviour::VanillaPiston(piston)) => {
+                piston.on_neighbor_changed(ctx, pos, from);
             }
             (UpdateKind::Neighbor, RegisteredBehaviour::Dynamic(behaviour)) => {
                 behaviour.on_neighbor_changed(ctx, pos, from);
@@ -2309,8 +2717,50 @@ impl BehaviourTable {
             (UpdateKind::Shape, RegisteredBehaviour::Dynamic(behaviour)) => {
                 behaviour.on_shape_update(ctx, pos, from);
             }
-            (_, RegisteredBehaviour::Inert(_)) => {}
+            _ => {}
         }
+    }
+
+    #[inline]
+    pub(crate) fn dispatch_scheduled_tick(
+        &self,
+        state: StateId,
+        ctx: &mut TickCtx<'_>,
+        pos: Pos,
+    ) -> bool {
+        let Some(entry) = self.entries.get(state.raw() as usize).and_then(Option::as_ref) else {
+            return false;
+        };
+        match entry {
+            RegisteredBehaviour::VanillaRepeater(r) => r.on_scheduled_tick(ctx, pos),
+            RegisteredBehaviour::VanillaComparator(c) => c.on_scheduled_tick(ctx, pos),
+            RegisteredBehaviour::VanillaTorch(t) => t.on_scheduled_tick(ctx, pos),
+            RegisteredBehaviour::VanillaObserver(o) => o.on_scheduled_tick(ctx, pos),
+            RegisteredBehaviour::VanillaLamp(l) => l.on_scheduled_tick(ctx, pos),
+            RegisteredBehaviour::VanillaButton(b) => b.on_scheduled_tick(ctx, pos),
+            RegisteredBehaviour::VanillaPiston(p) => p.on_scheduled_tick(ctx, pos),
+            RegisteredBehaviour::VanillaWire(w) => w.on_scheduled_tick(ctx, pos),
+            RegisteredBehaviour::Dynamic(b) => b.on_scheduled_tick(ctx, pos),
+            RegisteredBehaviour::Inert(_) | RegisteredBehaviour::VanillaLever(_) => {}
+        }
+        true
+    }
+
+    #[inline]
+    pub(crate) fn dispatch_block_event(
+        &self,
+        state: StateId,
+        ctx: &mut TickCtx<'_>,
+        pos: Pos,
+        id: u8,
+        param: u8,
+    ) -> Option<bool> {
+        let entry = self.entries.get(state.raw() as usize).and_then(Option::as_ref)?;
+        Some(match entry {
+            RegisteredBehaviour::VanillaPiston(p) => p.on_block_event(ctx, pos, id, param),
+            RegisteredBehaviour::Dynamic(b) => b.on_block_event(ctx, pos, id, param),
+            _ => false,
+        })
     }
 
     #[inline]
@@ -2334,24 +2784,7 @@ impl BehaviourTable {
         if skip {
             return true;
         }
-        let Some(entry) = self.entries[index].as_ref() else {
-            return false;
-        };
-        match (kind, entry) {
-            (UpdateKind::Neighbor, RegisteredBehaviour::VanillaWire(wire)) => {
-                wire.on_neighbor_changed(ctx, pos, from);
-            }
-            (UpdateKind::Shape, RegisteredBehaviour::VanillaWire(wire)) => {
-                wire.on_shape_update_vanilla(ctx, pos, from);
-            }
-            (UpdateKind::Neighbor, RegisteredBehaviour::Dynamic(behaviour)) => {
-                behaviour.on_neighbor_changed(ctx, pos, from);
-            }
-            (UpdateKind::Shape, RegisteredBehaviour::Dynamic(behaviour)) => {
-                behaviour.on_shape_update(ctx, pos, from);
-            }
-            (_, RegisteredBehaviour::Inert(_)) => {}
-        }
+        self.dispatch_active(state, ctx, pos, from, kind);
         true
     }
 

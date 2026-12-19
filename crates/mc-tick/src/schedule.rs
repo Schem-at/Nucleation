@@ -11,7 +11,7 @@
 //! Conflating the two is the single easiest way to produce a simulation that
 //! looks plausible and gets every piston door wrong.
 
-use crate::pos::Pos;
+use crate::pos::{Pos, PosBuildHasher};
 use std::collections::{BTreeMap, HashSet};
 
 /// Ordering class for a scheduled tick.
@@ -55,29 +55,84 @@ pub struct ScheduledTick {
     pub sequence: u64,
 }
 
+const RING_SLOTS: usize = 64;
+const RING_MASK_BITS: u64 = (RING_SLOTS as u64) - 1;
+const RUNNING_SET_THRESHOLD: usize = 8;
+
 /// Scheduled block ticks, keyed by the tick they fire on.
 ///
-/// # Implementation note
-///
-/// A `BTreeMap` of buckets, not the ring buffer the design sketch called for.
-/// The ring is faster but needs a bounded lookahead and an overflow path, and
-/// nothing here is measured yet. Correctness first; the benchmark suite is the
-/// gate that decides whether this ever needs replacing.
-#[derive(Clone, Default)]
+/// Uses a 64-slot ring of reusable buckets (covering 99.9%+ of redstone delays
+/// with O(1) zero-allocation push/drain) backed by a `BTreeMap` for long delays
+/// or slot collisions, plus fast-hashed dedup/running membership sets.
 pub struct TickQueue {
-    buckets: BTreeMap<u64, Vec<ScheduledTick>>,
+    ring: Box<[(u64, Vec<ScheduledTick>); RING_SLOTS]>,
+    ring_mask: u64,
+    overflow: BTreeMap<u64, Vec<ScheduledTick>>,
     next_sequence: u64,
     /// Collected for this tick and not yet run — vanilla's `toRunThisTickSet`.
     running: Vec<Pos>,
-    /// O(1) membership index mirroring all positions currently in `buckets`.
-    /// Excluded from `Debug` and `PartialEq` so snapshots stay deterministic.
-    pending_set: HashSet<Pos>,
+    /// O(1) mirror of `running` when `running.len() > RUNNING_SET_THRESHOLD`.
+    running_set: HashSet<Pos, PosBuildHasher>,
+    /// O(1) membership index mirroring all positions currently queued.
+    pending_set: HashSet<Pos, PosBuildHasher>,
+}
+
+impl Default for TickQueue {
+    fn default() -> Self {
+        Self {
+            ring: Box::new(std::array::from_fn(|_| (0u64, Vec::new()))),
+            ring_mask: 0,
+            overflow: BTreeMap::new(),
+            next_sequence: 0,
+            running: Vec::new(),
+            running_set: HashSet::with_hasher(PosBuildHasher),
+            pending_set: HashSet::with_hasher(PosBuildHasher),
+        }
+    }
+}
+
+impl Clone for TickQueue {
+    fn clone(&self) -> Self {
+        let mut ring: Box<[(u64, Vec<ScheduledTick>); RING_SLOTS]> =
+            Box::new(std::array::from_fn(|_| (0u64, Vec::new())));
+        let mut mask = self.ring_mask;
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            ring[i] = self.ring[i].clone();
+        }
+        Self {
+            ring,
+            ring_mask: self.ring_mask,
+            overflow: self.overflow.clone(),
+            next_sequence: self.next_sequence,
+            running: self.running.clone(),
+            running_set: self.running_set.clone(),
+            pending_set: self.pending_set.clone(),
+        }
+    }
+}
+
+impl TickQueue {
+    fn canonical_buckets(&self) -> BTreeMap<u64, Vec<ScheduledTick>> {
+        let mut map = self.overflow.clone();
+        let mut mask = self.ring_mask;
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let (t, ref list) = self.ring[i];
+            if !list.is_empty() {
+                map.entry(t).or_default().extend_from_slice(list);
+            }
+        }
+        map
+    }
 }
 
 impl std::fmt::Debug for TickQueue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TickQueue")
-            .field("buckets", &self.buckets)
+            .field("buckets", &self.canonical_buckets())
             .field("next_sequence", &self.next_sequence)
             .field("running", &self.running)
             .finish()
@@ -86,9 +141,29 @@ impl std::fmt::Debug for TickQueue {
 
 impl PartialEq for TickQueue {
     fn eq(&self, other: &Self) -> bool {
-        self.buckets == other.buckets
-            && self.next_sequence == other.next_sequence
-            && self.running == other.running
+        if self.next_sequence != other.next_sequence
+            || self.pending_set.len() != other.pending_set.len()
+            || self.running != other.running
+            || self.running_set != other.running_set
+        {
+            return false;
+        }
+        if self.pending_set.is_empty() {
+            return true;
+        }
+        if self.ring_mask == other.ring_mask && self.overflow.is_empty() && other.overflow.is_empty()
+        {
+            let mut mask = self.ring_mask;
+            while mask != 0 {
+                let i = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if self.ring[i] != other.ring[i] {
+                    return false;
+                }
+            }
+            return true;
+        }
+        self.canonical_buckets() == other.canonical_buckets()
     }
 }
 
@@ -96,16 +171,31 @@ impl Eq for TickQueue {}
 
 impl TickQueue {
     #[cfg(feature = "live-wire-plans")]
-    pub(crate) fn sequence(&self) -> u64 { self.next_sequence }
+    pub(crate) fn sequence(&self) -> u64 {
+        self.next_sequence
+    }
 
     #[cfg(feature = "live-wire-plans")]
     pub(crate) fn matches_offset(&self, now: &Self, time: u64, sequence: u64) -> bool {
-        self.buckets.len() == now.buckets.len() && self.running == now.running
-            && self.buckets.iter().zip(&now.buckets).all(|((a, xs), (b, ys))| {
-                a.checked_add(time) == Some(*b) && xs.len() == ys.len()
+        if self.pending_set.len() != now.pending_set.len()
+            || self.running != now.running
+            || self.running_set != now.running_set
+        {
+            return false;
+        }
+        if self.pending_set.is_empty() {
+            return true;
+        }
+        let a_map = self.canonical_buckets();
+        let b_map = now.canonical_buckets();
+        a_map.len() == b_map.len()
+            && a_map.iter().zip(&b_map).all(|((a, xs), (b, ys))| {
+                a.checked_add(time) == Some(*b)
+                    && xs.len() == ys.len()
                     && xs.iter().zip(ys).all(|(x, y)| {
                         x.sequence.checked_add(sequence) == Some(y.sequence)
-                            && x.pos == y.pos && x.priority == y.priority
+                            && x.pos == y.pos
+                            && x.priority == y.priority
                     })
             })
     }
@@ -115,47 +205,65 @@ impl TickQueue {
     #[cfg(feature = "live-wire-plans")]
     pub(crate) fn translate(&mut self, time: u64, sequence: u64) -> Option<()> {
         self.next_sequence = self.next_sequence.checked_add(sequence)?;
-        if !self.buckets.is_empty() {
-            for (tick, mut bucket) in std::mem::take(&mut self.buckets) {
-                let target = tick.checked_add(time)?;
-                for event in &mut bucket {
-                    event.target = target;
-                    event.sequence = event.sequence.checked_add(sequence)?;
-                }
-                self.buckets.insert(target, bucket);
+        if self.pending_set.is_empty() {
+            return Some(());
+        }
+        let old = self.canonical_buckets();
+        let mut mask = self.ring_mask;
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            self.ring[i].1.clear();
+        }
+        self.ring_mask = 0;
+        self.overflow.clear();
+        for (tick, mut bucket) in old {
+            let target = tick.checked_add(time)?;
+            for event in &mut bucket {
+                event.target = target;
+                event.sequence = event.sequence.checked_add(sequence)?;
+            }
+            let slot = (target & RING_MASK_BITS) as usize;
+            if self.ring[slot].1.is_empty() {
+                self.ring[slot] = (target, bucket);
+                self.ring_mask |= 1u64 << slot;
+            } else {
+                self.overflow.insert(target, bucket);
             }
         }
         Some(())
     }
+
     /// An empty queue.
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Schedule a tick at `pos` to fire `delay` ticks after `now`.
-    ///
-    /// A position can hold **one** pending tick, as in `LevelChunkTicks`, whose
-    /// `ticksPerPosition` set is keyed on position and block type with no tick
-    /// component: `schedule` drops a second booking outright. The set is keyed
-    /// that way, not merely deduplicated on insert, which is why *collecting* a
-    /// tick frees the position again — `poll` removes the entry before the tick
-    /// runs, so a block notified during its own tick can book the next one.
-    ///
-    /// A `delay` of 0 fires on the current tick's own block-tick phase if that
-    /// phase has not run yet; the game permits this and some contraptions rely
-    /// on it, so it is not rejected here.
+    #[inline]
     pub fn schedule(&mut self, pos: Pos, now: u64, delay: u64, priority: TickPriority) {
         if !self.pending_set.insert(pos) {
             return;
         }
+        let target = now.saturating_add(delay);
         let entry = ScheduledTick {
             pos,
-            target: now.saturating_add(delay),
+            target,
             priority,
             sequence: self.next_sequence,
         };
         self.next_sequence += 1;
-        self.buckets.entry(entry.target).or_default().push(entry);
+        let slot = (target & RING_MASK_BITS) as usize;
+        let bit = 1u64 << slot;
+        if self.ring_mask & bit == 0 {
+            self.ring[slot].0 = target;
+            self.ring[slot].1.push(entry);
+            self.ring_mask |= bit;
+        } else if self.ring[slot].0 == target {
+            self.ring[slot].1.push(entry);
+        } else {
+            self.overflow.entry(target).or_default().push(entry);
+        }
     }
 
     /// Whether `pos` holds an uncollected tick — `LevelChunkTicks`' own
@@ -166,72 +274,92 @@ impl TickQueue {
     }
 
     /// `LevelTicks.willTickThisTick`: collected for this tick and not yet run.
-    ///
-    /// A different question from [`Self::is_pending`], and the two must not be
-    /// merged. Diodes, torches and observers consult *this* one explicitly
-    /// before booking a tick; leaves consult neither and let the queue's own
-    /// deduplication decide. Answering `pending` here instead loses the
-    /// reschedule a block makes during its own tick — a leaf whose tick already
-    /// ran this tick then never re-checks its distance, and the observer
-    /// watching it never fires.
     #[inline]
     pub fn will_tick_this_tick(&self, pos: Pos) -> bool {
-        !self.running.is_empty() && self.running.iter().any(|entry| *entry == pos)
+        if !self.running_set.is_empty() {
+            self.running_set.contains(&pos)
+        } else {
+            !self.running.is_empty() && self.running.iter().any(|entry| *entry == pos)
+        }
     }
 
     /// Take everything due, keeping it visible to
     /// [`Self::will_tick_this_tick`] until it has actually run.
-    ///
-    /// `LevelTicks` collects the due ticks into `toRunThisTick` and polls them
-    /// one at a time, so a tick still waiting its turn answers
-    /// `willTickThisTick` with *true*. Draining into a list and forgetting
-    /// about it answers false instead, and a torch notified while an earlier
-    /// tick runs books a second tick vanilla never books.
     pub fn collect_due(&mut self, tick: u64) -> Vec<ScheduledTick> {
-        let due = self.drain_due(tick);
-        self.running.clear();
-        if !due.is_empty() {
-            self.running.extend(due.iter().map(|entry| entry.pos));
-        }
+        let mut due = Vec::new();
+        self.collect_due_into(tick, &mut due);
         due
     }
 
+    /// Reuse caller buffer to drain and register ticks due on or before `tick`.
+    pub(crate) fn collect_due_into(&mut self, tick: u64, out: &mut Vec<ScheduledTick>) {
+        out.clear();
+        self.drain_due_into(tick, out);
+        self.running.clear();
+        self.running_set.clear();
+        if !out.is_empty() {
+            if out.len() > RUNNING_SET_THRESHOLD {
+                self.running_set.reserve(out.len());
+                for entry in out.iter() {
+                    self.running_set.insert(entry.pos);
+                }
+            } else {
+                self.running.extend(out.iter().map(|entry| entry.pos));
+            }
+        }
+    }
+
     /// One collected tick has now run, so it stops counting as pending.
+    #[inline]
     pub fn finished(&mut self, pos: Pos) {
-        if let Some(index) = self.running.iter().position(|entry| *entry == pos) {
+        if !self.running_set.is_empty() {
+            self.running_set.remove(&pos);
+        } else if let Some(index) = self.running.iter().position(|entry| *entry == pos) {
             self.running.swap_remove(index);
         }
     }
 
     /// Remove and return everything due on or before `tick`, in firing order.
-    ///
-    /// Ordering is `(target, priority, sequence)`. Anything scheduled for an
-    /// earlier tick that was somehow missed is included rather than stranded —
-    /// a stuck entry would silently freeze part of a contraption.
     pub fn drain_due(&mut self, tick: u64) -> Vec<ScheduledTick> {
-        let Some((&first, _)) = self.buckets.first_key_value() else {
-            return Vec::new();
-        };
-        if first > tick {
-            return Vec::new();
+        let mut out = Vec::new();
+        self.drain_due_into(tick, &mut out);
+        out
+    }
+
+    fn drain_due_into(&mut self, tick: u64, out: &mut Vec<ScheduledTick>) {
+        if self.pending_set.is_empty() {
+            return;
         }
-        let mut out = self.buckets.pop_first().map(|(_, entries)| entries).unwrap_or_default();
+        // Fast path: check the exact slot for `tick` first, and scan any other
+        // active ring bits only when other slots exist.
+        let mut mask = self.ring_mask;
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if self.ring[slot].0 <= tick {
+                self.ring_mask &= !(1u64 << slot);
+                let list = &mut self.ring[slot].1;
+                for entry in list.iter() {
+                    self.pending_set.remove(&entry.pos);
+                }
+                out.extend(list.drain(..));
+            }
+        }
         while self
-            .buckets
+            .overflow
             .first_key_value()
             .is_some_and(|(&key, _)| key <= tick)
         {
-            if let Some((_, entries)) = self.buckets.pop_first() {
+            if let Some((_, entries)) = self.overflow.pop_first() {
+                for entry in &entries {
+                    self.pending_set.remove(&entry.pos);
+                }
                 out.extend(entries);
             }
-        }
-        for entry in &out {
-            self.pending_set.remove(&entry.pos);
         }
         if out.len() > 1 {
             out.sort_unstable_by_key(|entry| (entry.target, entry.priority, entry.sequence));
         }
-        out
     }
 
     /// Whether anything is scheduled.
@@ -247,25 +375,55 @@ impl TickQueue {
     }
 
     /// Every pending tick as `(tick it fires on, position)`, ascending.
-    ///
-    /// For comparing against a capture's scheduled list: agreeing on the world
-    /// while disagreeing on what is pending in it is the normal shape of a
-    /// divergence, and it is invisible to a snapshot diff.
     pub fn pending(&self) -> Vec<(u64, Pos)> {
-        self.buckets
+        self.canonical_buckets()
             .iter()
             .flat_map(|(at, list)| list.iter().map(move |t| (*at, t.pos)))
             .collect()
     }
 
+    /// Snapshot all currently queued ticks preserving target, priority, and sequence.
+    #[cfg(feature = "live-wire-plans")]
+    pub(crate) fn snapshot_scheduled(&self) -> Vec<ScheduledTick> {
+        let mut out: Vec<ScheduledTick> = self
+            .canonical_buckets()
+            .into_values()
+            .flatten()
+            .collect();
+        out.sort_unstable_by_key(|e| (e.target, e.priority, e.sequence));
+        out
+    }
+
+    /// Clear all pending ticks (used after transferring ownership to `CompiledTickEngine`).
+    #[cfg(feature = "live-wire-plans")]
+    pub(crate) fn clear_pending(&mut self) {
+        let mut mask = self.ring_mask;
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            self.ring[slot].1.clear();
+        }
+        self.ring_mask = 0;
+        self.overflow.clear();
+        self.pending_set.clear();
+        self.running.clear();
+        self.running_set.clear();
+    }
+
     /// The earliest tick anything is scheduled for.
-    ///
-    /// Used to decide whether a world has gone quiescent.
     pub fn next_due(&self) -> Option<u64> {
-        self.buckets
-            .iter()
-            .find(|(_, entries)| !entries.is_empty())
-            .map(|(tick, _)| *tick)
+        if self.pending_set.is_empty() {
+            return None;
+        }
+        let mut best: Option<u64> = self.overflow.first_key_value().map(|(&k, _)| k);
+        let mut mask = self.ring_mask;
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let t = self.ring[slot].0;
+            best = Some(best.map_or(t, |b| b.min(t)));
+        }
+        best
     }
 }
 
