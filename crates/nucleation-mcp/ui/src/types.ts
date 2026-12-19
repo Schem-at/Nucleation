@@ -27,6 +27,7 @@ export interface WorkspaceSimSummary {
 
 export interface WorkspaceSummary {
   id: string;
+  panelVersions?: string[];
   kind: "hdl" | "schematic";
   revision: number;
   ownerAgent?: string | null;

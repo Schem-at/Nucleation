@@ -7,12 +7,22 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
-#[derive(Default)]
+
+fn qualified_state(state: &str) -> std::borrow::Cow<'_, str> {
+    if state.is_empty() || state.split(['[', '{']).next().unwrap_or_default().contains(':') {
+        state.into()
+    } else {
+        format!("minecraft:{state}").into()
+    }
+}
+
+#[derive(Default, Clone)]
 pub(crate) struct Index {
     pub chunks: BTreeMap<[i32; 3], Section>,
     pub count: usize,
     extent: OnceLock<Option<([i32; 3], [i32; 3])>>,
 }
+#[derive(Clone)]
 pub(crate) struct Section {
     rows: [u16; 256],
     count: usize,
@@ -80,15 +90,23 @@ impl Index {
         idx
     }
     pub fn update(&mut self, p: Point, on: bool) {
+        if let Some(c) = self.update_bits(p, on) {
+            self.repair_section(c);
+        }
+    }
+
+    // A boundary removal may shrink a section. Defer rescanning its rows
+    // until all writes in the batch have been applied.
+    fn update_bits(&mut self, p: Point, on: bool) -> Option<[i32; 3]> {
         let (x, y, z) = p;
         let c = chunk_of(x, y, z);
         if !on && !self.chunks.contains_key(&c) {
-            return;
+            return None;
         }
         let s = self.chunks.entry(c).or_default();
         s.hash.take();
         if s.contains(p) == on {
-            return;
+            return None;
         }
         self.extent.take();
         s.rows[((y & 15) * 16 + (z & 15)) as usize] ^= 1 << (x & 15);
@@ -96,7 +114,7 @@ impl Index {
             s.count += 1;
             self.count += 1;
             s.extend([x, y, z]);
-            return;
+            return None;
         }
         self.count -= 1;
         s.count -= 1;
@@ -107,13 +125,19 @@ impl Index {
             .enumerate()
             .any(|(i, &v)| s.lo[i] == v || s.hi[i] == v)
         {
-            let mut ext = Section::default();
-            for (a, b, d) in s.points(c) {
-                ext.extend([a, b, d])
-            }
-            s.lo = ext.lo;
-            s.hi = ext.hi;
+            return Some(c);
         }
+        None
+    }
+
+    fn repair_section(&mut self, c: [i32; 3]) {
+        let Some(s) = self.chunks.get_mut(&c) else { return };
+        let mut ext = Section::default();
+        for (a, b, d) in s.points(c) {
+            ext.extend([a, b, d])
+        }
+        s.lo = ext.lo;
+        s.hi = ext.hi;
     }
     pub fn bounds(&self) -> Option<([i32; 3], [i32; 3])> {
         *self.extent.get_or_init(|| {
@@ -152,6 +176,69 @@ impl Index {
     }
 }
 impl Workspace {
+    /// Keep the edit log and an already-materialized chunk index in sync with
+    /// the final state, including repeated writes to the same point.
+    fn track_write(&mut self, p: Point) {
+        if self.index.get().is_some() {
+            let on = self.cell_state(p.0, p.1, p.2, false).is_some();
+            self.index.get_mut().unwrap().update(p, on);
+        }
+        self.writes.insert(p);
+    }
+
+    /// Batch the actual region writes too. In particular, repairing tight bounds
+    /// once per boundary voxel makes clearing a floor quadratic.
+    pub(crate) fn put_many<'a>(
+        &mut self,
+        edits: impl IntoIterator<Item = (Point, &'a str)>,
+    ) -> Result<(), String> {
+        let mut points = Vec::new();
+        let mut indices = Vec::new();
+        let mut palette = Vec::new();
+        let mut by_state = std::collections::HashMap::new();
+        for (p, state) in edits {
+            if self.kind == WorkspaceKind::Hdl {
+                self.put(p, state)?;
+                continue;
+            }
+            let i = *by_state.entry(state).or_insert_with(|| {
+                palette.push(qualified_state(state));
+                (palette.len() - 1) as u32
+            });
+            points.push(p);
+            indices.push(i);
+        }
+        if points.is_empty() {
+            return Ok(());
+        }
+        if points.len() == 1 {
+            return self.put(points[0], &palette[0]);
+        }
+        // Simulation must observe every preceding placement in order.
+        if palette.iter().any(|s| s.contains("simulate")) {
+            for (p, i) in points.into_iter().zip(indices) {
+                self.put(p, &palette[i as usize])?;
+            }
+            return Ok(());
+        }
+        let states: Vec<&str> = palette.iter().map(|s| s.as_ref()).collect();
+        self.schematic.set_blocks_indexed(&points, &indices, &states)?;
+        if self.index.get().is_some() {
+            let mut dirty = std::collections::BTreeSet::new();
+            for &p in &points {
+                let on = self.cell_state(p.0, p.1, p.2, false).is_some();
+                if let Some(c) = self.index.get_mut().unwrap().update_bits(p, on) {
+                    dirty.insert(c);
+                }
+            }
+            for c in dirty {
+                self.index.get_mut().unwrap().repair_section(c);
+            }
+        }
+        self.writes.extend(points);
+        Ok(())
+    }
+
     // Standalone workspaces allow public, untracked schematic edits.
     pub(crate) fn with_index<R>(&self, f: impl FnOnce(&Index) -> R) -> R {
         if self.managed {
@@ -177,28 +264,11 @@ impl Workspace {
                 cells.insert(p, state.into());
             }
         } else {
-            let qualified;
-            let state = if state
-                .split(['[', '{'])
-                .next()
-                .unwrap_or_default()
-                .contains(':')
-                || state.is_empty()
-            {
-                state
-            } else {
-                qualified = format!("minecraft:{state}");
-                &qualified
-            };
             self.schematic
-                .set_block_from_string(x, y, z, state)
+                .set_block_from_string(x, y, z, &qualified_state(state))
                 .map_err(|e| format!("set {p:?}: {e}"))?;
         }
-        if self.index.get().is_some() {
-            let on = self.cell_state(x, y, z, false).is_some();
-            self.index.get_mut().unwrap().update(p, on);
-        }
-        self.writes.insert(p);
+        self.track_write(p);
         Ok(())
     }
     pub(crate) fn visit_box(&self, a: Point, b: Point, mut f: impl FnMut(Point, String)) {

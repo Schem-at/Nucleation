@@ -26,6 +26,7 @@ pub fn build_registry() -> OpRegistry {
     collab::register(&mut reg);
     terrain::register(&mut reg);
     scene::register(&mut reg);
+    ui::register(&mut reg);
     reg
 }
 
@@ -80,6 +81,7 @@ mod curves;
 mod mesh;
 pub(crate) mod scene;
 mod terrain;
+mod ui;
 
 use crate::session::SessionManager;
 use serde_json::{json, Value};

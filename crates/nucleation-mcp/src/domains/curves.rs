@@ -3,7 +3,7 @@
 use crate::session::SessionManager;
 use nucleation::building::{
     contour::{self, Fit},
-    palette_by_name, Brush,
+    palette_by_name, Brush, Revolve, Shape,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -117,9 +117,44 @@ pub(super) fn draw(
 ) -> Result<Value, String> {
     let kind = args["shape"].as_str().unwrap_or("spline");
     let sphere = matches!(kind, "sphere" | "ellipsoid");
-    if !sphere && !matches!(kind, "diagonal" | "line" | "spline" | "bezier" | "polyline") {
+    let revolution = if kind == "revolve" {
+        let stations = args["profile"]
+            .as_array()
+            .ok_or("revolve requires profile [[height,radius], ...]")?;
+        if !(2..=256).contains(&stations.len()) {
+            return Err("revolve requires 2..256 profile stations".into());
+        }
+        let profile: Vec<[f64; 2]> = serde_json::from_value(args["profile"].clone())
+            .map_err(|_| "profile must contain [height,radius] number pairs")?;
+        if profile
+            .iter()
+            .any(|[h, r]| h.abs() > 1_000_000. || *r > 1024.)
+        {
+            return Err("profile height or radius out of range".into());
+        }
+        let origin = args.get("center").map(vec3).transpose()?.unwrap_or([0.; 3]);
+        let axis = args
+            .get("axis")
+            .map(vec3)
+            .transpose()?
+            .unwrap_or([0., 1., 0.]);
+        let shape = Revolve::new(origin, axis, profile)?;
+        let (x, y, z, u, v, w) = shape.bounds();
+        nucleation::sdf::checked_sample_volume([x, y, z], [u, v, w])?;
+        if args
+            .get("hollow")
+            .is_some_and(|h| !h.as_f64().is_some_and(|n| n >= 0.))
+        {
+            return Err("revolve hollow thickness must be a nonnegative number".into());
+        }
+        Some(shape)
+    } else {
+        None
+    };
+    let is_path = !sphere && revolution.is_none();
+    if is_path && !matches!(kind, "diagonal" | "line" | "spline" | "bezier" | "polyline") {
         return Err(
-            "smooth supports sphere, ellipsoid, line, diagonal, spline, polyline and bezier".into(),
+            "smooth supports revolve, sphere, ellipsoid, line, diagonal, spline, polyline and bezier".into(),
         );
     }
     let radius = args["radius"]
@@ -140,15 +175,23 @@ pub(super) fn draw(
     } else {
         [0.; 3]
     };
-    let pts = if sphere {
-        vec![center, center]
+    // Use the existing tile walker with the exact revolved AABB. Only
+    // actual paths need a swept radius or a guaranteed centreline.
+    let (pts, radii) = if let Some(shape) = &revolution {
+        let (x, y, z, u, v, w) = shape.bounds();
+        (
+            vec![[x, y, z].map(f64::from), [u, v, w].map(f64::from)],
+            [0.; 3],
+        )
+    } else if sphere {
+        (vec![center, center], radii)
     } else {
-        path(args, kind)?
+        (path(args, kind)?, radii)
     };
     let shell = args["hollow"].as_f64().unwrap_or(0.);
     // Keep thin paths connected even at sub-block radii and 3-axis diagonals.
     let mut spine = HashSet::new();
-    if !sphere && radius < 0.87 && shell == 0. {
+    if is_path && radius < 0.87 && shell == 0. {
         for pair in pts.windows(2) {
             let count = (norm(sub(pair[1], pair[0])) * 4.).ceil().max(1.) as usize;
             for i in 0..=count {
@@ -231,7 +274,9 @@ pub(super) fn draw(
         let mut counts = [0usize; 3];
         for ([bx, by, bz], segments) in bins {
             let field = |p: V| {
-                let d = if sphere {
+                let d = if let Some(shape)=&revolution {
+                    shape.signed_distance(p)
+                } else if sphere {
                     let q = sub(p, center);
                     let k = norm(std::array::from_fn(|i| q[i] / radii[i]));
                     let g = norm(std::array::from_fn(|i| q[i] / radii[i].powi(2)));
@@ -294,7 +339,7 @@ pub(super) fn draw(
                             contour::fit(|offset| field(add(p, offset)) <= 0., sl, st)
                         };
                         let (state, k) = match fit {
-                            Fit::Empty if on_spine || (!sphere && d <= 0. && shell == 0.) => (bs.to_string(), 0),
+                            Fit::Empty if on_spine || (is_path && d <= 0. && shell == 0.) => (bs.to_string(), 0),
                             Fit::Empty => continue,
                             Fit::Cube => (bs.to_string(), 0),
                             Fit::Slab(half) => (format!("minecraft:{slab}[type={half},waterlogged=false]"), 1),

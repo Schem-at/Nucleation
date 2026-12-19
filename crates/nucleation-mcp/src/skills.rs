@@ -35,6 +35,16 @@ const REDSTONE_HDL_FILES: &[SkillFile] = &[
         mime_type: "text/markdown",
         content: include_str!("../skills/redstone-hdl/REFERENCE.md"),
     },
+    SkillFile {
+        rel_path: "examples/branch-and-timing.js",
+        mime_type: "text/javascript",
+        content: include_str!("../skills/redstone-hdl/examples/branch-and-timing.js"),
+    },
+    SkillFile {
+        rel_path: "examples/memory.js",
+        mime_type: "text/javascript",
+        content: include_str!("../examples/hdl/memory.js"),
+    },
 ];
 
 const MC_TICK_DEBUG_FILES: &[SkillFile] = &[SkillFile {
@@ -66,7 +76,7 @@ const CODE_MODE_FILES: &[SkillFile] = &[
 pub const SKILLS: &[SkillEntry] = &[
     SkillEntry {
         name: "redstone-hdl",
-        description: "Build, place, bus-route, DRC-check, and time-budget 3D physical redstone circuits in Nucleation using BoardRouter, procedural HDL tiles, and 2x1 glowstone risers.",
+        description: "Plan physical layouts, route grouped buses, protect branch taps and match glass riser and spiral drop timing in Nucleation.",
         files: REDSTONE_HDL_FILES,
     },
     SkillEntry {

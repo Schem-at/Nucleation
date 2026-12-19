@@ -1,3 +1,6 @@
+/// <reference types="vite/client" />
+import busPanel from "../../../examples/panels/bus.js?raw";
+import orbitPanel from "../../../examples/panels/orbit.js?raw";
 import { useState } from "react";
 import { createWorkspace, execScript, postNote, runSdf } from "../api";
 import type { ProjectNote, ServerStats, ToolCallRecord, WorkspaceSummary } from "../types";
@@ -250,6 +253,7 @@ export function InspectorDock({
   const [noteSending, setNoteSending] = useState(false);
 
   // Playground state
+  const [newPanelWorkspace, setNewPanelWorkspace] = useState(false);
   const [pgMode, setPgMode] = useState<"sdf" | "exec">("sdf");
   const [pgCode, setPgCode] = useState(SDF_PRESET_ISLAND);
   const [pgHalfExtent, setPgHalfExtent] = useState(24);
@@ -292,7 +296,11 @@ export function InspectorDock({
     const t0 = performance.now();
     try {
       let targetWs = selectedWorkspaceId;
-      if (!targetWs) {
+      if (pgMode === "exec" && newPanelWorkspace) {
+        targetWs = "panel-" + Date.now().toString(36);
+        await createWorkspace(targetWs, "schematic", "Created from Studio Playground");
+        setNewPanelWorkspace(false);
+      } else if (!targetWs) {
         const autoId = pgMode === "sdf" ? "playground_sdf" : "playground_hdl";
         const kind = pgMode === "sdf" ? "schematic" : "hdl";
         if (!workspaces.some((w) => w.id === autoId)) {
@@ -778,6 +786,7 @@ export function InspectorDock({
                     style={{ height: 24, fontSize: 10.5 }}
                     onClick={() => {
                       setPgMode("exec");
+                      setNewPanelWorkspace(false);
                       setPgCode(JS_PRESET_TORUS);
                     }}
                   >
@@ -789,6 +798,7 @@ export function InspectorDock({
                     style={{ height: 24, fontSize: 10.5 }}
                     onClick={() => {
                       setPgMode("exec");
+                      setNewPanelWorkspace(false);
                       setPgCode(JS_PRESET_XOR);
                     }}
                   >
@@ -800,11 +810,25 @@ export function InspectorDock({
                     style={{ height: 24, fontSize: 10.5 }}
                     onClick={() => {
                       setPgMode("exec");
+                      setNewPanelWorkspace(false);
                       setPgCode(JS_PRESET_DATALOOP);
                     }}
                   >
                     Dataloop
                   </button>
+
+                  {[["Bus UI", busPanel], ["Orbit UI", orbitPanel]].map(([label, source]) => (
+                    <button key={label} type="button" className="nuc-btn"
+                      title="Load a controls example in the editor"
+                      style={{ height: 24, fontSize: 10.5 }}
+                      onClick={() => {
+                        setPgMode("exec");
+                        setPgCode(source);
+                        setNewPanelWorkspace(true);
+                      }}>
+                      {label}
+                    </button>
+                  ))}
 
                   {pgMode === "sdf" && (
                     <>
@@ -834,9 +858,18 @@ export function InspectorDock({
                     </>
                   )}
 
-                  <span className="nuc-tag" style={{ marginLeft: "auto" }}>
-                    ws: {selectedWorkspaceId ?? (pgMode === "sdf" ? "playground_sdf" : "playground_hdl")}
-                  </span>
+                  {pgMode === "exec" && (
+                    <label className="nuc-pg-mini-field">
+                      <input type="checkbox" checked={newPanelWorkspace}
+                        onChange={(e) => setNewPanelWorkspace(e.target.checked)} />
+                      New schematic
+                    </label>
+                  )}
+                  {!(pgMode === "exec" && newPanelWorkspace) && (
+                    <span className="nuc-tag" style={{ marginLeft: "auto" }}>
+                      ws: {selectedWorkspaceId ?? (pgMode === "sdf" ? "playground_sdf" : "playground_hdl")}
+                    </span>
+                  )}
                   <button
                     type="button"
                     className="nuc-btn solid"

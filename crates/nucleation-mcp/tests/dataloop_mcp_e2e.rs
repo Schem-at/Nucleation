@@ -178,7 +178,10 @@ async fn mcp_protocol_skills_discovery_and_flat_exposure() {
     let skills = rpc(&server, 3, "skills/list", None).await;
     assert_eq!(skills["skills"].as_array().unwrap().len(), 4);
     let hdl_skill = rpc(&server, 4, "skills/get", Some(json!({ "name": "redstone-hdl" }))).await;
-    assert_eq!(hdl_skill["files"].as_array().unwrap().len(), 2);
+    let files = hdl_skill["files"].as_array().unwrap();
+    for path in ["SKILL.md", "REFERENCE.md", "examples/branch-and-timing.js"] {
+        assert!(files.iter().any(|f| f["path"] == path), "missing {path}");
+    }
     let skill_md = rpc(
         &server,
         5,
@@ -211,6 +214,9 @@ async fn mcp_protocol_skills_discovery_and_flat_exposure() {
     assert!(dts.contains("place_tile"));
     assert!(dts.contains("register_generator"));
     assert!(dts.contains("generate"));
+    for op in ["plan_layout", "apply_layout", "plan_bus", "vertical_bus"] {
+        assert!(dts.contains(op), "missing {op}");
+    }
     assert!(!dts.contains("place_alu"), "hardcoded place_alu must be removed");
     assert!(!dts.contains("place_pipe_reg"), "hardcoded place_pipe_reg must be removed");
 

@@ -563,6 +563,18 @@ impl McpServer {
             other => {
                 if let Some(spec) = self.registry.resolve_flat_name(other) {
                     let op_name = spec.name;
+                    // Flat tools carry the workspace selector alongside the op's
+                    // own arguments. Keep it out of strict panel definitions.
+                    let mut panel_args;
+                    let args = if spec.domain == "ui" {
+                        panel_args = args.clone();
+                        if let Some(fields) = panel_args.as_object_mut() {
+                            fields.remove("workspace");
+                        }
+                        &panel_args
+                    } else {
+                        args
+                    };
                     self.registry
                         .invoke(&self.sessions, ws, op_name, args, true)
                         .map(|v| (format!("{op_name} ok on {ws:?}"), v))

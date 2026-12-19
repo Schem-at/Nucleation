@@ -89,13 +89,12 @@ pub fn register(reg: &mut OpRegistry) {
                 let st = item
                     .get("state")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| format!("blocks[{i}] missing state"))?
-                    .to_string();
+                    .ok_or_else(|| format!("blocks[{i}] missing state"))?;
                 parsed.push((p, st));
             }
             sessions.with_ws_mut(ws_id, |ws| {
                 let count = parsed.len();
-                for (pos,st) in parsed { ws.put(pos,&st)?; }
+                ws.put_many(parsed)?;
                 Ok(json!({ "updated": count }))
             })
         }),
@@ -129,16 +128,12 @@ pub fn register(reg: &mut OpRegistry) {
                 return Err(format!("cuboid volume {vol} exceeds 500,000-block safety cap"));
             }
             sessions.with_ws_mut(ws_id, |ws| {
-                let mut n = 0usize;
-                for x in lo.0..=hi.0 {
-                    for y in lo.1..=hi.1 {
-                        for z in lo.2..=hi.2 {
-                            ws.put((x,y,z),st)?;
-                            n += 1;
-                        }
-                    }
-                }
-                Ok(json!({ "filled": n }))
+                ws.put_many((lo.0..=hi.0).flat_map(|x| {
+                    (lo.1..=hi.1).flat_map(move |y| {
+                        (lo.2..=hi.2).map(move |z| ((x, y, z), st))
+                    })
+                }))?;
+                Ok(json!({ "filled": vol as usize }))
             })
         }),
     });

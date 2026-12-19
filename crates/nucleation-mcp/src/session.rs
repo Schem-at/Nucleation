@@ -503,6 +503,7 @@ pub struct Workspace {
     pub(crate) writes: BTreeSet<Point>,
     pub(crate) last_dirty: usize,
     pub(crate) edit_start: Option<WorkspaceSnapshot>,
+    pub(crate) panel_metadata_only: bool,
     pub(crate) full_delta: bool,
     pub id: String,
     pub kind: WorkspaceKind,
@@ -554,6 +555,7 @@ impl Workspace {
             writes: Default::default(),
             last_dirty: 0,
             edit_start: None,
+            panel_metadata_only: false,
             full_delta: false,
         }
     }
@@ -583,6 +585,7 @@ impl Workspace {
             writes: Default::default(),
             last_dirty: 0,
             edit_start: None,
+            panel_metadata_only: false,
             full_delta: false,
         }
     }
@@ -836,6 +839,7 @@ impl Workspace {
             "id": self.id,
             "kind": self.kind,
             "revision": self.revision,
+            "panelVersions": self.scene.panels.values().map(|p| p.version()).collect::<Vec<_>>(),
             "ownerAgent": self.owner_agent,
             "description": self.description,
             "createdAtMs": self.created_at_ms,
@@ -1328,6 +1332,10 @@ fn decode_checkpoints(
 #[derive(Clone)]
 pub struct SessionManager {
     pub(crate) edit_lock: Arc<parking_lot::ReentrantMutex<()>>,
+    // Reserve just one target per transaction. The shared map retains the
+    // committed version for readers and autosaves until publication.
+    active_edits: Arc<parking_lot::Mutex<BTreeMap<String, Value>>>,
+    local_edit: Option<Arc<LocalEdit>>,
     pub(crate) deferred: bool,
     pub(crate) resource_pack: Option<PathBuf>,
     workspaces: Arc<Mutex<BTreeMap<String, Workspace>>>,
@@ -1343,6 +1351,43 @@ pub struct SessionManager {
     save_seq: Arc<AtomicU64>,
 }
 
+struct LocalEdit {
+    id: String,
+    working: parking_lot::Mutex<Option<Workspace>>,
+}
+
+pub(crate) struct EditGuard<'a> {
+    parent: &'a SessionManager,
+    pub tx: SessionManager,
+    edit: Arc<LocalEdit>,
+}
+
+impl EditGuard<'_> {
+    pub fn has_writes(&self) -> bool {
+        self.edit.working.lock().is_some()
+    }
+}
+
+impl Drop for EditGuard<'_> {
+    fn drop(&mut self) {
+        let _guard = self.parent.edit_lock.lock();
+        let mut map = self.parent.workspaces.lock().unwrap();
+        if let Some(mut working) = self.edit.working.lock().take() {
+            let committed = map.get_mut(&self.edit.id).expect("reserved workspace");
+            if std::thread::panicking() {
+                // Leave the last committed geometry intact on unwinding.
+                committed.undo = working.undo;
+                committed.redo = working.redo;
+                committed.sim = working.sim;
+                committed.sim_dirty = true;
+            } else {
+                std::mem::swap(committed, &mut working);
+            }
+        }
+        self.parent.active_edits.lock().remove(&self.edit.id);
+    }
+}
+
 impl Default for SessionManager {
     fn default() -> Self {
         Self::new()
@@ -1350,6 +1395,25 @@ impl Default for SessionManager {
 }
 
 impl SessionManager {
+    fn check_idle(&self, id: &str) -> Result<(), String> {
+        if self.active_edits.lock().contains_key(id) {
+            return Err(format!("workspace {id:?} is busy with another edit; retry after it finishes"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn begin_edit(&self, id: &str) -> Result<EditGuard<'_>, String> {
+        let _guard = self.edit_lock.lock();
+        self.check_idle(id)?;
+        let summary = self.with_ws(id, |w| Ok(w.summary_json()))?;
+        let edit = Arc::new(LocalEdit { id: id.into(), working: Default::default() });
+        let mut tx = self.clone();
+        tx.deferred = true;
+        tx.local_edit = Some(edit.clone());
+        self.active_edits.lock().insert(id.into(), summary);
+        Ok(EditGuard { parent: self, tx, edit })
+    }
+
     pub fn new() -> Self {
         Self::new_with_state_dir(None)
     }
@@ -1361,6 +1425,8 @@ impl SessionManager {
         let (tx, _) = broadcast::channel(1024);
         let mgr = Self {
             edit_lock: Default::default(),
+            active_edits: Default::default(),
+            local_edit: None,
             deferred: false,
             resource_pack: None,
             workspaces: Arc::new(Mutex::new(BTreeMap::new())),
@@ -1501,6 +1567,9 @@ impl SessionManager {
         {
             let _guard = self.edit_lock.lock();
             let mut g = self.workspaces.lock().unwrap();
+            if !self.active_edits.lock().is_empty() {
+                return Err("cannot replace the session during an active edit".into());
+            }
             *g = restored_ws;
         }
         {
@@ -1947,6 +2016,7 @@ impl SessionManager {
         description: Option<String>,
     ) -> Result<Value, String> {
         let _guard = self.edit_lock.lock();
+        self.check_idle(id)?;
         let mut g = self.workspaces.lock().unwrap();
         if !overwrite && g.contains_key(id) {
             return Err(format!(
@@ -1973,6 +2043,7 @@ impl SessionManager {
         let kind = ws.kind;
         let summary = ws.summary_json();
         let _guard = self.edit_lock.lock();
+        self.check_idle(&id)?;
         let mut g = self.workspaces.lock().unwrap();
         if !overwrite && g.contains_key(&id) {
             return Err(format!("workspace {id:?} already exists"));
@@ -2018,6 +2089,7 @@ impl SessionManager {
 
     pub fn close(&self, id: &str) -> Result<Value, String> {
         let _guard = self.edit_lock.lock();
+        self.check_idle(id)?;
         let mut g = self.workspaces.lock().unwrap();
         g.remove(id)
             .ok_or_else(|| format!("unknown workspace {id:?}"))?;
@@ -2030,7 +2102,10 @@ impl SessionManager {
     pub fn list(&self) -> Vec<Value> {
         let _guard = self.edit_lock.lock();
         let g = self.workspaces.lock().unwrap();
-        g.values().map(Workspace::summary_json).collect()
+        let active = self.active_edits.lock();
+        g.iter().map(|(id, w)| {
+            active.get(id).cloned().unwrap_or_else(|| w.summary_json())
+        }).collect()
     }
 
     pub fn count(&self) -> usize {
@@ -2042,6 +2117,11 @@ impl SessionManager {
         id: &str,
         f: impl FnOnce(&Workspace) -> Result<R, String>,
     ) -> Result<R, String> {
+        if let Some(edit) = self.local_edit.as_ref().filter(|e| e.id == id) {
+            if let Some(ws) = edit.working.lock().as_ref() {
+                return f(ws);
+            }
+        }
         let _guard = self.edit_lock.lock();
         let g = self.workspaces.lock().unwrap();
         let ws = g
@@ -2055,16 +2135,38 @@ impl SessionManager {
         id: &str,
         f: impl FnOnce(&mut Workspace) -> Result<R, String>,
     ) -> Result<R, String> {
+        if let Some(edit) = &self.local_edit {
+            if id != edit.id {
+                return Err("cannot mutate a second workspace inside a transaction".into());
+            }
+            let mut working = edit.working.lock();
+            if working.is_none() {
+                // Check out the live workspace lazily. A read-only script never
+                // copies its model. Keep history and the simulator on the writer.
+                let mut map = self.workspaces.lock().unwrap();
+                let ws = map.get_mut(id).expect("reserved workspace");
+                let mut view = Workspace::new(id, ws.kind);
+                view.restore_snapshot(ws.capture_snapshot());
+                view.owner_agent = ws.owner_agent.clone();
+                view.description = ws.description.clone();
+                view.created_at_ms = ws.created_at_ms;
+                view.updated_at_ms = ws.updated_at_ms;
+                view.managed = true;
+                view.index = ws.index.clone();
+                view.checkpoints = ws.checkpoints.iter()
+                    .map(|(k, v)| (k.clone(), v.clone_snap())).collect();
+                *working = Some(std::mem::replace(ws, view));
+            }
+            return f(working.as_mut().unwrap());
+        }
         let _guard = self.edit_lock.lock();
+        self.check_idle(id)?;
         let mut g = self.workspaces.lock().unwrap();
         let ws = g
             .get_mut(id)
             .ok_or_else(|| format!("unknown workspace {id:?} (create one with `workspace`)"))?;
         // External Rust callers can edit the public schematic directly.
         // Only the registry transaction path guarantees tracked writes.
-        if self.deferred {
-            return f(ws);
-        }
         ws.managed = false;
         ws.index.take();
         let result = f(ws);
@@ -2078,6 +2180,16 @@ impl SessionManager {
         b: &str,
         f: impl FnOnce(&Workspace, &Workspace) -> Result<R, String>,
     ) -> Result<R, String> {
+        if let Some(edit) = &self.local_edit {
+            if let Some(local) = edit.working.lock().as_ref() {
+                match (a == edit.id, b == edit.id) {
+                    (true, true) => return f(local, local),
+                    (true, false) => return self.with_ws(b, |other| f(local, other)),
+                    (false, true) => return self.with_ws(a, |other| f(other, local)),
+                    _ => {}
+                }
+            }
+        }
         let _guard = self.edit_lock.lock();
         let g = self.workspaces.lock().unwrap();
         let wa = g

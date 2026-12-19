@@ -47,7 +47,7 @@ fn parse_shape(args: &Value) -> Result<ShapeEnum, String> {
     let kind = args
         .get("shape")
         .and_then(Value::as_str)
-        .ok_or("missing string `shape` (sphere|cuboid|ellipsoid|cylinder|cone|torus|pyramid|disk|line|bezier)")?;
+        .ok_or("missing string `shape` (revolve|sphere|cuboid|ellipsoid|cylinder|cone|torus|pyramid|disk|line|bezier)")?;
 
     let mut shape = match kind.to_ascii_lowercase().as_str() {
         "sphere" => {
@@ -258,25 +258,26 @@ pub(super) fn parse_brush(args: &Value) -> Result<BrushEnum, String> {
 pub fn register(reg: &mut OpRegistry) {
     reg.register_domain(
         "building",
-        "Native Nucleation BuildingTool parametric shapes (sphere, cuboid, ellipsoid, cylinder, cone, torus, pyramid, disk, line, bezier, hollow), RGB/shaded/gradient brushes, and schematic transforms.",
+        "Native Nucleation BuildingTool parametric shapes (revolve, sphere, cuboid, ellipsoid, cylinder, cone, torus, pyramid, disk, line, bezier, hollow), RGB/shaded/gradient brushes, and schematic transforms.",
     );
 
     reg.register(OpSpec {
         name: "building.shape",
         domain: "building",
-        summary: "Fill or hollow a parametric 3D shape (`sphere`, `cuboid`, `ellipsoid`, `cylinder`, `cone`, `torus`, `pyramid`, `disk`, `line`, `bezier`) or fit a smooth sphere, diagonal or spline using palette slabs and stairs with a solid, RGB color, shaded, or linear-gradient brush.",
-        tags: &["building", "shape", "brush", "sphere", "torus", "cylinder", "hollow", "gradient"],
+        summary: "Fill or hollow a parametric 3D shape (`revolve` using [height,radius] profile stations, `sphere`, `cuboid`, `ellipsoid`, `cylinder`, `cone`, `torus`, `pyramid`, `disk`, `line`, `bezier`) or fit a smooth sphere, diagonal or spline using palette slabs and stairs with a solid, RGB color, shaded, or linear-gradient brush.",
+        tags: &["building", "shape", "brush", "revolve", "sphere", "torus", "cylinder", "hollow", "gradient"],
         mutates: true,
         long_running: false,
         args_schema: json!({
             "type": "object",
             "required": ["shape"],
             "properties": {
-                "shape": { "type": "string", "enum": ["sphere", "cuboid", "ellipsoid", "cylinder", "cone", "torus", "pyramid", "disk", "line", "bezier","spline","diagonal"] },
+                "shape": { "type": "string", "enum": ["revolve", "sphere", "cuboid", "ellipsoid", "cylinder", "cone", "torus", "pyramid", "disk", "line", "bezier","spline","diagonal"] },
                 "center": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                 "min": { "type": "array", "items": { "type": "integer" }, "minItems": 3, "maxItems": 3 },
                 "max": { "type": "array", "items": { "type": "integer" }, "minItems": 3, "maxItems": 3 },
                 "radius": { "type": "number" },
+                "profile": {"type":"array", "minItems":2,"maxItems":256,"items":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},"description":"Revolve [height, radius] pairs with strictly increasing heights around axis through center (defaults +Y, origin). Linear tapers and closed ends."},
                 "radii": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                 "major_radius": { "type": "number" },
                 "minor_radius": { "type": "number" },
@@ -291,11 +292,11 @@ pub fn register(reg: &mut OpRegistry) {
                 "hollow": { "type": "integer", "minimum": 0 },
                 "block": { "type": "string" },
                 "brush": { "type": "object" },
-                "palette": { "type": ["string","array"],"items":{"type":"string"} }, "smooth":{"type":"boolean","description":"Fit palette slabs and stairs to sphere, ellipsoid, line, diagonal, bezier or spline."},
+                "palette": { "type": ["string","array"],"items":{"type":"string"} }, "smooth":{"type":"boolean","description":"Fit palette slabs and stairs to revolve, sphere, ellipsoid, line, diagonal, bezier or spline."},
                 "mode": { "type": "string", "enum": ["replace", "keep_existing"], "default": "replace" }
             }
         }),
-        ts_sig: "(args: { shape: string; smooth?: boolean; palette?: string|string[]; start?: P3; end?: P3; points?: P3[]; center?: P3; radius?: number; block?: string; brush?: any; hollow?: number; mode?: 'replace'|'keep_existing'; [k: string]: any }): { blocks: number; bounds: any }",
+        ts_sig: "(args: { shape: string; profile?: [number, number][]; axis?: P3; smooth?: boolean; palette?: string|string[]; start?: P3; end?: P3; points?: P3[]; center?: P3; radius?: number; block?: string; brush?: any; hollow?: number; mode?: 'replace'|'keep_existing'; [k: string]: any }): { blocks: number; bounds: any }",
         handler: Arc::new(|sessions, ws_id, args| {
             if smooth(args){return super::curves::draw(sessions,ws_id,args,false)}
             let shape = parse_shape(args)?;
@@ -373,7 +374,7 @@ pub(crate) fn smooth(a: &Value) -> bool {
     let uses_detail = [&a["palette"], &a["brush"]["palette"]]
         .into_iter()
         .any(|p| p.is_array() || matches!(p.as_str(), Some("decorative" | "all")));
-    matches!(kind, Some("spline" | "diagonal"))
+    matches!(kind, Some("spline" | "diagonal" | "revolve"))
         || a["smooth"] == true
         || a["palette"].is_array()
         || (matches!(kind, Some("sphere" | "ellipsoid" | "line" | "bezier"))

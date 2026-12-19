@@ -111,6 +111,9 @@ fn load_sim_into_workspace(
     })
 }
 
+mod sequence;
+mod pulse;
+
 pub fn register(reg: &mut OpRegistry) {
     reg.register_domain(
         "sim",
@@ -156,6 +159,8 @@ pub fn register(reg: &mut OpRegistry) {
         }),
     });
 
+    sequence::register(reg);
+    pulse::register(reg);
     reg.register(OpSpec {
         name: "sim.load",
         domain: "sim",

@@ -9,7 +9,8 @@ description: Load, inspect, edit, diff, transform, and export Minecraft schemati
    - `workspace({ action: "open", id: "build", path: "input.schem" })` or `workspace({ action: "create", id: "build", kind: "schematic" })`.
 2. **Generate or sculpt geometry natively:**
    - `sdf.generate` — evaluate a Nucleation SDF expression (`expr`) or `FieldGraph` JSON with slope/depth/height/field material layers, `fluids` (`water`/`lava`), and `scatter` rules (`short_grass`, wildflowers, `cave_vines`, crystals).
-   - `building.shape` — parametric shapes (`sphere`, `cuboid`, `ellipsoid`, `cylinder`, `cone`, `torus`, `pyramid`, `disk`, `line`, `bezier`, optional `hollow`) with solid, RGB `color`, `shaded`, or `gradient` brushes; `building.transform` for `flip_*`, `rotate_*`, `translate`.
+   - For rotational parts use `nuc.building.shape({shape:"revolve",center:[0,0,0],axis:[0,1,0],profile:[[0,7],[10,7],[16,3],[19,0]],hollow:2,palette:["smooth_quartz","smooth_quartz_slab","smooth_quartz_stairs"]})`. Stations are [height, radius] in increasing height order. Ends are capped.
+   - `building.shape` — parametric shapes (`revolve`, `sphere`, `cuboid`, `ellipsoid`, `cylinder`, `cone`, `torus`, `pyramid`, `disk`, `line`, `bezier`, optional `hollow`) with solid, RGB `color`, `shaded`, or `gradient` brushes; `building.transform` for `flip_*`, `rotate_*`, `translate`.
    - `voxelize.mesh` — convert `.glb`/`.obj` 3D meshes into textured Minecraft schematics.
 3. **Checkpoint before risky edits:**
    - `workspace({ action: "snapshot", id: "build", label: "before_roof" })`

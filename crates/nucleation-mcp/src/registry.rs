@@ -253,7 +253,7 @@ impl OpRegistry {
                 description: format!("[{}] {}", op.name, op.summary),
                 input_schema: schema,
                 annotations: Some(json!({
-                    "readOnlyHint": !op.mutates,
+                    "readOnlyHint": !op.mutates && op.name != "ui.simulate",
                     "openWorldHint": false
                 })),
             });
@@ -301,10 +301,13 @@ impl OpRegistry {
             if began {
                 ws.edit_start = Some(ws.capture_snapshot());
             }
+            ws.panel_metadata_only = (began || ws.panel_metadata_only)
+                && matches!(op_name, "ui.define" | "ui.remove");
             let local = matches!(
                 op_name,
                 "schematic.fill" | "schematic.set_blocks" | "schematic.paste_workspace"
             ) || op_name.starts_with("scene.")
+                || op_name.starts_with("ui.")
                 || op_name.starts_with("terrain.")
                 || op_name.starts_with("collab.")
                 || op_name == "building.scatter"
@@ -344,10 +347,12 @@ impl OpRegistry {
         undo: bool,
         run: impl FnOnce(&SessionManager) -> Result<Value, String>,
     ) -> Result<Value, String> {
-        let _guard = sessions.edit_lock.lock();
-        let mut tx = sessions.clone();
-        tx.deferred = true;
-        let mut result = run(&tx);
+        let edit = sessions.begin_edit(id)?;
+        let tx = &edit.tx;
+        let mut result = run(tx);
+        if !edit.has_writes() {
+            return result;
+        }
         let change = tx.with_ws_mut(id, |ws| {
             let Some(snap) = ws.edit_start.take() else {
                 return Ok(None);
@@ -355,6 +360,15 @@ impl OpRegistry {
             let points = std::mem::take(&mut ws.writes);
             let full = std::mem::take(&mut ws.full_delta);
 
+            // Finalize connections after the whole batch, including branches
+            // added after a trunk. No simulation or powered state is baked.
+            if result.is_ok() && full {
+                if let Some(board) = ws.hdl.as_mut() {
+                    if let Err(error) = nucleation_hdl::verify::wires::resolve_wire_shapes(&mut board.router.tile.build) {
+                        result = Err(error);
+                    }
+                }
+            }
             if result.is_err() {
                 let dirty = ws.sim_dirty;
                 ws.restore_snapshot(snap);
@@ -408,7 +422,11 @@ impl OpRegistry {
                 }
                 ws.redo.clear();
             }
+            let dirty = ws.sim_dirty;
             ws.mark_mutated();
+            if ws.panel_metadata_only {
+                ws.sim_dirty = dirty;
+            }
             ws.last_dirty = delta.dirty_chunks.len();
             if let Ok(output) = &mut result {
                 if output.get("workspace").is_some_and(Value::is_object) {
@@ -422,6 +440,9 @@ impl OpRegistry {
             }
             Ok(Some((ws.revision, ws.block_count(), delta)))
         })?;
+        // Publish before subscribers receive the revision or request its chunks.
+        let _publish = sessions.edit_lock.lock();
+        drop(edit);
         if let Some((rev, blocks, d)) = change {
             sessions.emit(WorkspaceEvent::Mutated {
                 id: id.into(),

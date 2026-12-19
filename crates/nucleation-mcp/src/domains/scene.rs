@@ -14,6 +14,8 @@ type V = [f64; 3];
 type Cells = Arc<Vec<(P, String)>>;
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub(crate) struct Scene {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub panels: BTreeMap<String, Arc<super::ui::Panel>>,
     pub nodes: Vec<Node>,
     pub underlay: Cells,
     pub cameras: BTreeMap<String, Camera>,
@@ -28,6 +30,8 @@ pub(crate) struct Node {
     pub visible: bool,
     pub cells: Cells,
     pub group: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel: Option<String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Camera {
@@ -91,7 +95,7 @@ impl Scene {
         let nodes: Vec<_> = self
             .nodes
             .iter()
-            .map(|n| json!({"name":n.name,"parent":n.parent,"offset":n.offset,"pivot":n.pivot,"visible":n.visible,"group":n.group,"blocks":n.cells.len(),"worldOffset":self.world(n).ok().map(|v|v.0)}))
+            .map(|n| json!({"name":n.name,"parent":n.parent,"offset":n.offset,"pivot":n.pivot,"visible":n.visible,"group":n.group,"panel":n.panel,"blocks":n.cells.len(),"worldOffset":self.world(n).ok().map(|v|v.0)}))
             .collect();
         json!({"objects":nodes,"cameras":self.cameras,"reservations":self.reservations})
     }
@@ -113,7 +117,7 @@ pub(crate) fn protected(w: &Workspace, op: &str, a: &Value) -> BTreeMap<P, Strin
             out.insert(p.into(), b);
         });
     }
-    if !op.starts_with("scene.") {
+    if !op.starts_with("scene.") && op != "ui.build" {
         for &([x, y, z], _) in w.scene.underlay.iter() {
             out.insert([x, y, z], w.cell_state(x, y, z, false).unwrap_or_default());
         }
@@ -137,7 +141,7 @@ fn check_base(w: &Workspace, [x, y, z]: P) -> Result<(), String> {
     }
     Ok(())
 }
-fn rebuild(w: &mut Workspace) -> Result<(), String> {
+pub(super) fn rebuild(w: &mut Workspace) -> Result<(), String> {
     let mut layer = BTreeMap::new();
     for n in &w.scene.nodes {
         let (off, on) = w.scene.world(n)?;
@@ -282,7 +286,7 @@ fn run(s: &SessionManager, id: &str, a: &Value, op: &str) -> Result<Value, Strin
                 check_base(w,q)?;
                 w.put(q.into(),"minecraft:air")?;
             }
-            w.scene.nodes.push(Node{name,parent:None,offset:min,pivot:if a.get("pivot").is_some(){read(a,"pivot")?}else{[0.;3]},visible:true,cells:Arc::new(cells),group:false});
+            w.scene.nodes.push(Node{name,parent:None,offset:min,pivot:if a.get("pivot").is_some(){read(a,"pivot")?}else{[0.;3]},visible:true,cells:Arc::new(cells),group:false,panel:None});
             rebuild(w)?;
             return Ok(w.scene.list())
         }
@@ -375,6 +379,7 @@ fn run(s: &SessionManager, id: &str, a: &Value, op: &str) -> Result<Value, Strin
                         visible: true,
                         cells,
                         group,
+                        panel: None,
                     });
                 }
                 let n = scene.nodes.iter_mut().find(|v| v.name == name).ok_or("unknown object")?;

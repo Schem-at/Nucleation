@@ -3,6 +3,9 @@
 Interactive **MCP 2026-07-28** server & progressive live 3D studio for Nucleation (Redstone HDL, `mc-tick` simulation, SDF worldgen, parametric shapes/brushes, mesh voxelization, multi-agent composition, and `@openschematic/renderer` live streaming).
 
 ## Features
+- **[Workspace controls](examples/panels/README.md)** let agents define custom Studio panels with `nuc.ui.define`. Use bit editors, sliders, selectors and presets to drive mc-tick or rebuild a scene object. Try the [lamp bench](examples/panels/bus.js) and [orbital workshop](examples/panels/orbit.js) in the Playground.
+- **Synchronized registers.** Generate the two-stage Studio demo with `cargo run -p nucleation-mcp --example register_lab > register-lab.js`. Run that file in JS Exec on a new HDL workspace. Both 16-bit stages use the native matched clock option and a common physical clock. Compare successive words, stall or flush, then delay the input to see a missed capture. Use `hdl.measure_register` on cleared registers to check two consecutive edges, per-bit skew and timing margins in a separate simulation.
+- **Physical layout and timing.** Preview a macro netlist with `hdl.plan_layout` and install the winning candidate on an empty board with `hdl.apply_layout`. Use `hdl.plan_bus` to inspect delay, skew and detours before `hdl.route_bus`. Use `hdl.vertical_bus` for matched glass rises and spiral drops. The [32-bit example](examples/hdl/byte-stack.js) runs in JS Exec on a fresh HDL workspace. Its panel compares actual receiver values one game tick before the expected edge and at the edge. See the [planning reference](skills/redstone-hdl/REFERENCE.md#planning-before-placement) for constraints and pin groups.
 - **100% Data-Driven Redstone HDL:** Register dynamic procedural JS tile generators (`hdl.register_generator` / `hdl.generate`), place arbitrary inline block tiles or schematic files on disk (`hdl.place_tile`), route 3D buses (`hdl.route_bus`, `hdl.route_path`, `hdl.glow_riser_up`, `hdl.spiral_drop_down`), compose workspaces (`hdl.export_port`, `hdl.place_workspace`, `hdl.sync_workspace`), and verify with 3D crosstalk DRC (`hdl.drc`) and `TimingBudget` (`hdl.timing`).
 - **Code Execution with MCP (`exec`):** Sandboxed QuickJS runtime (`rquickjs`) bound directly to `nuc.scene.*`, `nuc.terrain.*`, `nuc.spatial.*`, `nuc.hdl.*`, `nuc.sim.*`, `nuc.sdf.*`, `nuc.building.*`, `nuc.voxelize.*`, `nuc.schematic.*`, `nuc.collab.*`, `nuc.export.*`, `nuc.render.*`, `nuc.blockpedia.*` with atomic rollback on error.
 - **Skills over MCP (`io.modelcontextprotocol/skills`, SEP-2640)** & **Async MCP Tasks (`io.modelcontextprotocol/tasks`, 2026 GA)**.
@@ -123,6 +126,28 @@ named `decorative` or `all` palette enables detail automatically. Set
 A preset without matching partial blocks keeps full blocks. Path thickness
 is a diameter when `radius` is omitted. A spline passes through its controls.
 The Rust helpers are `nucleation::building::contour::{fit, catmull_rom}`.
+
+### Turning a profile into a solid
+
+`building.shape` accepts `revolve` with 2–256 pairs of [height, radius]. Heights
+increase strictly along the axis through `center` and can be negative. The
+default centre is the origin and the default axis is +Y. End disks close
+the profile. Keep two radii equal for a cylinder, change them for a taper
+or use a zero end radius for a point. Radii range from 0 to 1024 blocks.
+
+```js
+return nuc.building.shape({
+  shape: "revolve", center: [0, 0, 0], axis: [0, 1, 0],
+  profile: [[-0.5, 13.2], [18, 13.2], [29, 8.5], [45, 8.5], [52, 0]],
+  hollow: 2, smooth: true,
+  palette: ["smooth_quartz", "smooth_quartz_slab", "smooth_quartz_stairs"]
+});
+```
+
+The Rust shape `nucleation::building::Revolve` exposes `signed_distance` in
+blocks. The shell thickness is measured perpendicular to the nearest surface,
+including the caps. Use intermediate stations to approximate a curved profile.
+The fitting pass uses the same palette and brush rules as the sphere example.
 
 ## Terrain and clearance
 

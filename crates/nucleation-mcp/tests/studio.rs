@@ -82,6 +82,10 @@ fn partial_blocks_are_palette_aware() {
     for (kind, params) in [
         ("sphere", json!({"radius":5})),
         (
+            "revolve",
+            json!({"center":[0,0,12],"profile":[[0,5],[4,2],[8,4],[10,0]]}),
+        ),
+        (
             "diagonal",
             json!({"start":[0,0,0],"end":[18,9,4],"radius":1.5}),
         ),
@@ -321,4 +325,32 @@ fn helper_ops_and_untracked_rust_edits() {
         Ok(())
     })
     .unwrap();
+}
+
+#[test]
+fn revolve_shell_axis_and_validation() {
+    let (s, r) = setup();
+    let run = |a: Value| r.invoke(&s, "w", "building.shape", &a, true);
+    let mut args = json!({"shape":"revolve","profile":[[0,3],[10,3]],"center":[-5,0,0],"axis":[2,0,0],"smooth":false,"block":"minecraft:stone","hollow":1});
+    for bad in [
+        json!([]),
+        json!([[2, 4], [2, 2]]),
+        json!([[1, -1], [3, 2]]),
+        json!([[0, 500], [500, 500]]),
+    ] {
+        let mut a = args.clone();
+        a["profile"] = bad;
+        assert!(run(a).is_err());
+    }
+    args["axis"] = json!([0, 0, 0]);
+    assert!(run(args.clone()).is_err());
+    args["axis"] = json!([2, 0, 0]);
+    assert_eq!(cell(&s, 0), None);
+    run(args).unwrap();
+    assert_eq!(cell(&s, 0), None);
+    assert!(cell(&s, -5).is_some() && cell(&s, 5).is_some());
+    assert_eq!(cell(&s, 6), None);
+    assert!(s
+        .with_ws("w", |w| Ok(w.cell_state(0, 3, 0, false).is_some()))
+        .unwrap());
 }

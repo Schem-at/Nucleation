@@ -188,9 +188,9 @@ pub fn validate_generator_js(code: &str) -> Result<(), String> {
     rt.set_max_stack_size(1024 * 1024);
 
     let ctx = Context::full(&rt).map_err(|e| format!("QuickJS context: {e}"))?;
-    let wrapped = format!(
-        "(function(params) {{\n{code}\n;\nif (typeof generate === \"function\") return generate(params);\n}});"
-    );
+    // Parse the body as data. Interpolation could close the wrapper and run
+    // arbitrary code during validation, before the execution timer starts.
+    let wrapped = format!("new Function('params', {});", json!(code));
     ctx.with(|ctx| {
         ctx.eval::<(), _>(wrapped)
             .catch(&ctx)

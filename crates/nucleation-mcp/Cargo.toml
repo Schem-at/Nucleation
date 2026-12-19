@@ -20,6 +20,7 @@ mc-tick = { path = "../mc-tick" }
 mc-tick-jit = { path = "../mc-tick-jit", optional = true }
 serde = { version = "1", features = ["derive","rc"] }
 serde_json = "1"
+schemars = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "io-std", "net"] }
 base64 = "0.22"
 sha2 = "0.10"

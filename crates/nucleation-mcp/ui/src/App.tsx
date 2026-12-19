@@ -23,6 +23,7 @@ import { InspectorDock, type DockTab } from "./components/InspectorDock";
 import { NucleationMark } from "./components/NucleationMark";
 import { ProgressiveViewport } from "./components/ProgressiveViewport";
 import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
+import { WorkspacePanels } from "./components/WorkspacePanels";
 import type {
   LineageResponse,
   ProjectNote,
@@ -51,7 +52,8 @@ export function App() {
   const [mobileSheet, setMobileSheet] = useState<MobileSheet>("none");
   const [connected, setConnected] = useState(false);
   const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(() => new URLSearchParams(location.search).get("workspace"));
+  const [panelsOpen, setPanelsOpen] = useState(() => window.innerWidth > 1080);
   const [liveMode, setLiveMode] = useState(false);
   const [lineage, setLineage] = useState<LineageResponse | null>(null);
   const [history, setHistory] = useState<ToolCallRecord[]>([]);
@@ -184,6 +186,7 @@ export function App() {
           );
           if (followActiveRef.current) setSelectedId(ev.id);
         } else if (ev.event === "mutated") {
+          if (/^(ui\.|exec|batch|undo|redo)/.test(ev.op)) void refreshMetadata();
           setWorkspaces((prev) =>
             prev.map((w) =>
               w.id === ev.id
@@ -416,6 +419,10 @@ export function App() {
         </div>
 
         <div className="nuc-topbar-right">
+          {!!selectedWs?.panelVersions?.length && (
+            <button className={`nuc-btn ${panelsOpen ? "active" : ""}`} aria-expanded={panelsOpen}
+              onClick={() => setPanelsOpen(!panelsOpen)}>Controls</button>
+          )}
           {toast && (
             <span className={`nuc-tag ${toast.kind === "ok" ? "positive" : "negative"}`}>
               {toast.text}
@@ -538,6 +545,19 @@ export function App() {
         watches={selectedId ? (watchesByWs[selectedId] ?? {}) : {}}
       />
 
+      {!!selectedWs?.panelVersions?.length && (
+        <WorkspacePanels
+          key={selectedWs.id}
+          workspace={selectedWs.id}
+          versions={selectedWs.panelVersions.join(",")}
+          open={panelsOpen}
+          onClose={() => setPanelsOpen(false)}
+          onComplete={async (mode) => {
+            await refreshMetadata();
+            setLiveMode(mode === "simulation");
+          }}
+        />
+      )}
       <InspectorDock
         activeTab={dockTab}
         onTabChange={setDockTab}

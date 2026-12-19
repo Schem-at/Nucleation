@@ -2,6 +2,10 @@
 //! deterministic 3D `BoardRouter`, 2×1 `glow_riser_up` / `glass_tower_up` / `spiral_drop_down`,
 //! crosstalk DRC, `TimingBudget`, and cross-workspace composition.
 
+mod memory;
+mod planning;
+mod registers;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -550,7 +554,7 @@ fn common_tile_schema(extra_props: Value) -> Value {
 pub fn register(reg: &mut OpRegistry) {
     reg.register_domain(
         "hdl",
-        "100% data-driven 3D redstone hardware tiles, dynamic JS generators, BoardRouter deterministic wiring, vertical risers/drops, crosstalk DRC, and TimingBudget.",
+        "3D redstone tiles, macro floorplanning, deterministic bus previews, matched risers and drops, crosstalk checks and timing.",
     );
 
     // ---- 1. Data-Driven Tiles & Dynamic Generators ----
@@ -793,10 +797,12 @@ pub fn register(reg: &mut OpRegistry) {
                 "first": { "type": "boolean", "default": true },
                 "last": { "type": "boolean", "default": true },
                 "span": { "type": "integer", "minimum": 1, "maximum": 14, "default": 14 },
+                "taps": { "type":"array","items":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},"description":"Interior branch points to keep as dust" },
+                "source_strength": {"type":"integer","minimum":1,"maximum":15,"description":"Known active strength of the source dust"},
                 "last_dust": { "type": "boolean", "default": false, "description": "Set true when the final pin cell must remain DUST driven by a repeater 1 block prior" }
             }
         }),
-        ts_sig: "(args: { label: string; points: P3[]; first?: boolean; last?: boolean; span?: number; last_dust?: boolean }): NetTiming",
+        ts_sig: "(args: { label: string; points: P3[]; first?: boolean; last?: boolean; span?: number; taps?: P3[]; source_strength?: number; last_dust?: boolean }): NetTiming",
         handler: Arc::new(|sessions, ws_id, args| {
             let label = args
                 .get("label")
@@ -812,6 +818,9 @@ pub fn register(reg: &mut OpRegistry) {
                 .get("span")
                 .and_then(Value::as_u64)
                 .unwrap_or(DEFAULT_SPAN as u64) as usize;
+            let taps = args.get("taps").map(|v| parse_p3_list(v, "taps")).transpose()?.unwrap_or_default();
+            let source_strength = args.get("source_strength").map(|v| serde_json::from_value::<u8>(v.clone()))
+                .transpose().map_err(|_| "invalid source_strength")?;
             let last_dust = args.get("last_dust").and_then(Value::as_bool).unwrap_or(false);
 
             sessions.with_ws_mut(ws_id, |ws| {
@@ -831,7 +840,7 @@ pub fn register(reg: &mut OpRegistry) {
                     pts.dedup();
                     let nt = hdl
                         .router
-                        .path_with_span(label, &pts, first, true, span)
+                        .path_with_taps(label, &pts, first, true, span, &taps, source_strength)
                         .map_err(|e| format!("route_path {label}: {e}"))?;
                     hdl.router
                         .replace(final_pin, DUST)
@@ -845,7 +854,7 @@ pub fn register(reg: &mut OpRegistry) {
                 }
                 let nt = hdl
                     .router
-                    .path_with_span(label, &pts, first, last, span)
+                    .path_with_taps(label, &pts, first, last, span, &taps, source_strength)
                     .map_err(|e| format!("route_path {label}: {e}"))?;
                 Ok(json!({
                     "label": label,
@@ -857,90 +866,9 @@ pub fn register(reg: &mut OpRegistry) {
         }),
     });
 
-    reg.register(OpSpec {
-        name: "hdl.route_bus",
-        domain: "hdl",
-        summary: "Route a stacked multi-bit 2Y-pitch bus (`from[i] -> to[i]`) cleanly with optional intermediate `z_lane` or `x_out`/`x_in` offsets.",
-        tags: &["bus", "route", "multi-bit", "stacked", "board_router"],
-        mutates: true,
-        long_running: false,
-        args_schema: json!({
-            "type": "object",
-            "required": ["prefix", "from", "to"],
-            "properties": {
-                "prefix": { "type": "string" },
-                "from": { "type": "array", "items": { "type": "array", "items": { "type": "integer" }, "minItems": 3, "maxItems": 3 } },
-                "to": { "type": "array", "items": { "type": "array", "items": { "type": "integer" }, "minItems": 3, "maxItems": 3 } },
-                "z_lane": { "type": "integer", "description": "Optional Z corridor to detour along (ideal for wraparound feedback buses)" },
-                "x_stub_out": { "type": "integer", "default": 2, "description": "Signed X step out of each source pin before turning" },
-                "x_stub_in": { "type": "integer", "default": -2, "description": "Signed X offset from each destination pin before final entry" },
-                "span": { "type": "integer", "default": 14 }
-            }
-        }),
-        ts_sig: "(args: { prefix: string; from: P3[]; to: P3[]; z_lane?: number; x_stub_out?: number; x_stub_in?: number; span?: number }): { bits: number; max_delay_gt: number; total_repeaters: number }",
-        handler: Arc::new(|sessions, ws_id, args| {
-            let prefix = args
-                .get("prefix")
-                .and_then(Value::as_str)
-                .ok_or("missing string `prefix`")?;
-            let from = parse_p3_list(args.get("from").ok_or("missing `from`")?, "from")?;
-            let to = parse_p3_list(args.get("to").ok_or("missing `to`")?, "to")?;
-            if from.len() != to.len() || from.is_empty() {
-                return Err(format!(
-                    "from ({}) and to ({}) must have equal non-zero bit width",
-                    from.len(),
-                    to.len()
-                ));
-            }
-            let z_lane = args.get("z_lane").and_then(Value::as_i64).map(|v| v as i32);
-            let x_stub_out = args.get("x_stub_out").and_then(Value::as_i64).unwrap_or(2) as i32;
-            let x_stub_in = args.get("x_stub_in").and_then(Value::as_i64).unwrap_or(-2) as i32;
-            let span = args
-                .get("span")
-                .and_then(Value::as_u64)
-                .unwrap_or(DEFAULT_SPAN as u64) as usize;
-
-            sessions.with_ws_mut(ws_id, |ws| {
-                let hdl = ensure_hdl(ws)?;
-                let mut max_delay = 0u32;
-                let mut total_reps = 0usize;
-                for (i, (&src, &dst)) in from.iter().zip(&to).enumerate() {
-                    if src.1 != dst.1 {
-                        return Err(format!(
-                            "hdl.route_bus bit {i}: src Y ({}) != dst Y ({}); use hdl.route_path or vertical risers for level changes",
-                            src.1, dst.1
-                        ));
-                    }
-                    let y = src.1;
-                    let mut pts = vec![src];
-                    if let Some(zl) = z_lane {
-                        pts.push((src.0 + x_stub_out, y, src.2));
-                        pts.push((src.0 + x_stub_out, y, zl));
-                        pts.push((dst.0 + x_stub_in, y, zl));
-                        pts.push((dst.0 + x_stub_in, y, dst.2));
-                    } else if src.2 != dst.2 {
-                        let mid_x = src.0 + x_stub_out;
-                        pts.push((mid_x, y, src.2));
-                        pts.push((mid_x, y, dst.2));
-                    }
-                    pts.push(dst);
-                    pts.dedup();
-                    let nt = hdl
-                        .router
-                        .path_with_span(&format!("{prefix}_{i}"), &pts, true, true, span)
-                        .map_err(|e| format!("route_bus {prefix}_{i}: {e}"))?;
-                    max_delay = max_delay.max(nt.delay_gt);
-                    total_reps += nt.repeaters;
-                }
-                Ok(json!({
-                    "prefix": prefix,
-                    "bits": from.len(),
-                    "max_delay_gt": max_delay,
-                    "total_repeaters": total_reps
-                }))
-            })
-        }),
-    });
+    memory::register(reg);
+    planning::register(reg);
+    registers::register(reg);
 
     reg.register(OpSpec {
         name: "hdl.or_into",
@@ -1213,6 +1141,59 @@ pub fn register(reg: &mut OpRegistry) {
                     "issues": detailed
                 }))
             })
+        }),
+    });
+
+    reg.register(OpSpec {
+        name: "hdl.audit_repeaters",
+        domain: "hdl",
+        summary: "Find straight repeater feeds to torch blocks that dust can replace. Replays all lever values on a private mc-tick copy. Combinational circuits only, no pulse or timing guarantee.",
+        tags: &["timing", "delay", "repeater", "optimize", "dust", "verify"],
+        mutates: false,
+        long_running: true,
+        args_schema: json!({
+            "type": "object",
+            "properties": {
+                "test_levers": {"type":"array","maxItems":10,"description":"Temporary floor levers in empty cells beside inputs. Drives these and all existing levers (1 to 10 total).","items":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3}},
+                "keep": {"type":"array","description":"Timing-sensitive positions to protect in addition to board ports.","items":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3}}
+            }
+        }),
+        ts_sig: "(args?: { test_levers?: P3[]; keep?: P3[] }): { revision: number; tested_vectors: number; feeds: any[]; replacements: {pos:P3; state:string}[] }",
+        handler: Arc::new(|sessions, ws_id, args| {
+            let points = |key| args.get(key).map(|v| parse_p3_list(v, key)).transpose().map(Option::unwrap_or_default);
+            let mut keep: BTreeSet<Point> = points("keep")?.into_iter().collect();
+            let (revision, mut build) = sessions.with_ws(ws_id, |ws| {
+                if let Some(board) = &ws.hdl {
+                    let tile = &board.router.tile;
+                    keep.extend(tile.inputs.values().chain(tile.outputs.values()).flatten().copied());
+                }
+                Ok((ws.revision, ws.materialized_build()))
+            })?;
+            for (x,y,z) in points("test_levers")? {
+                let below = (x,y.checked_sub(1).ok_or("invalid lever height")?,z);
+                if build.cells.insert((x,y,z), nucleation_hdl::pla::LEVER_OFF.into()).is_some() {
+                    return Err(format!("occupied test lever position {:?}", (x,y,z)));
+                }
+                let floor = build.cells.entry(below).or_insert_with(|| "minecraft:glass".into());
+                if !nucleation_hdl::routing::is_solid_opaque(floor) && floor != "minecraft:glass" {
+                    return Err(format!("invalid test lever support at {below:?}"));
+                }
+            }
+            let feeds = nucleation_hdl::verify::repeaters::audit_torch_feeds(&build, &keep)?;
+            let n = build.cells.values().filter(|s| s.starts_with("minecraft:lever[")).count();
+            let replacements: Vec<_> = feeds.iter().filter_map(|f| {
+                f.replacement.map(|state| json!({"pos":f.pos,"state":state}))
+            }).collect();
+            let report: Vec<_> = feeds.iter().map(|f| json!({
+                "pos": f.pos, "min_active_power": f.minimum,
+                "decision": match (f.replacement, f.minimum) {
+                    (Some(_), _) => "dust",
+                    (_, Some(1)) => "keep_strength",
+                    _ => "keep_no_toggle",
+                }
+            })).collect();
+            Ok(json!({"revision":revision, "tested_vectors":if feeds.is_empty() {0} else {1usize<<n},
+                "feeds":report, "replacements":replacements}))
         }),
     });
 
