@@ -101,6 +101,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: workspace-apps
+      - name: Install software Vulkan driver for headless MCP PNG render tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends libvulkan1 mesa-vulkan-drivers
       - run: tools/dev.sh workspace apps
       - name: sccache stats
         if: always()

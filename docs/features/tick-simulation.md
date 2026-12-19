@@ -27,8 +27,8 @@ schematic and reports hits, misses and bypasses.
 The standard native MCP build also includes `sim.compile_settled` and
 `sim.compile_clocked` for supported fixed circuits. The resulting private
 programs evaluate settled signals. Use live ticks to measure delays, races
-or intermediate movement. See the [compiler guide](../../crates/mc-tick-jit/README.md)
-and [door benchmarks](../../crates/mc-tick-jit/benchmarks/live.md).
+or intermediate movement. See the [compiler guide](https://github.com/Schem-at/Nucleation/blob/master/crates/mc-tick-jit/README.md)
+and [door benchmarks](https://github.com/Schem-at/Nucleation/blob/master/crates/mc-tick-jit/benchmarks/live.md).
 
 The boundary between simulation and rendering stays explicit:
 
