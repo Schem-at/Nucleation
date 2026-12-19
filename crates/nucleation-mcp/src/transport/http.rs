@@ -32,6 +32,16 @@ use std::task::{Context, Poll};
 pub struct HttpOptions {
     pub ui_dir: Option<PathBuf>,
     pub pack_path: Option<PathBuf>,
+    /// Resolved Nucleation workfolder root (e.g. `~/.nucleation`), when persistent.
+    pub work_dir: Option<PathBuf>,
+    /// Path to the daemon log file, when running as a daemon.
+    pub log_path: Option<PathBuf>,
+    /// Resolved bind address string (e.g. `"127.0.0.1:2565"`).
+    pub bind_addr: Option<String>,
+    /// Epoch milliseconds when the daemon started.
+    pub started_at_ms: u64,
+    /// Optional shutdown channel signaled by `POST /api/daemon/shutdown`.
+    pub shutdown_tx: Option<tokio::sync::watch::Sender<bool>>,
 }
 
 fn content_type_for_path(path: &Path) -> &'static str {
@@ -274,13 +284,68 @@ async fn handle_http(
 
     match (method, path.as_str()) {
         (Method::GET, "/health") => {
+            let now = crate::session::now_unix_ms();
+            let uptime_ms = if opts.started_at_ms > 0 {
+                now.saturating_sub(opts.started_at_ms)
+            } else {
+                0
+            };
             let body = json!({
                 "status": "ok",
                 "server": "nucleation-mcp",
                 "version": env!("CARGO_PKG_VERSION"),
+                "pid": std::process::id(),
+                "uptimeMs": uptime_ms,
                 "workspaces": server.sessions.count(),
                 "activeTasks": server.tasks.active_count(),
+                "workDir": opts.work_dir.as_ref().map(|p| p.display().to_string()),
                 "stateDir": server.sessions.state_dir().map(|p| p.display().to_string())
+            })
+            .to_string();
+            Ok(json_response(StatusCode::OK, body, None))
+        }
+        (Method::GET, "/api/daemon") => {
+            let now = crate::session::now_unix_ms();
+            let uptime_ms = if opts.started_at_ms > 0 {
+                now.saturating_sub(opts.started_at_ms)
+            } else {
+                0
+            };
+            let addr = opts.bind_addr.clone();
+            let url = addr.as_ref().map(|a| format!("http://{a}/"));
+            let mcp_url = addr.as_ref().map(|a| format!("http://{a}/mcp"));
+            let wf = opts.work_dir.as_ref().map(crate::workfolder::WorkFolder::new);
+            let body = json!({
+                "status": "running",
+                "pid": std::process::id(),
+                "version": env!("CARGO_PKG_VERSION"),
+                "addr": addr,
+                "url": url,
+                "mcpUrl": mcp_url,
+                "startedAtMs": opts.started_at_ms,
+                "uptimeMs": uptime_ms,
+                "workDir": wf.as_ref().map(|w| w.root().display().to_string()),
+                "stateDir": server.sessions.state_dir().map(|p| p.display().to_string()),
+                "exportsDir": wf.as_ref().map(|w| w.exports_dir().display().to_string()),
+                "libraryDir": wf.as_ref().map(|w| w.library_dir().display().to_string()),
+                "logPath": opts.log_path.as_ref().map(|p| p.display().to_string()),
+                "workspaces": server.sessions.count(),
+                "activeTasks": server.tasks.active_count(),
+                "canShutdown": opts.shutdown_tx.is_some()
+            })
+            .to_string();
+            Ok(json_response(StatusCode::OK, body, None))
+        }
+        (Method::POST, "/api/daemon/shutdown") => {
+            if let Err(e) = server.sessions.persist_state() {
+                eprintln!("nucleation-mcp persist before shutdown error: {e}");
+            }
+            if let Some(tx) = &opts.shutdown_tx {
+                let _ = tx.send(true);
+            }
+            let body = json!({
+                "status": "shutting_down",
+                "pid": std::process::id()
             })
             .to_string();
             Ok(json_response(StatusCode::OK, body, None))
@@ -388,6 +453,77 @@ async fn handle_http(
         (Method::GET, "/api/workspaces") => {
             let body = json!({ "workspaces": server.sessions.list() }).to_string();
             Ok(json_response(StatusCode::OK, body, None))
+        }
+        (Method::POST, "/api/workspaces") => {
+            let bytes = match read_body_limited(req.into_body(), 1024 * 1024).await {
+                Ok(b) => b,
+                Err((status, msg)) => {
+                    return Ok(json_response(status, json!({ "error": msg }).to_string(), None));
+                }
+            };
+            let payload: serde_json::Value = match serde_json::from_slice(&bytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    return Ok(json_response(
+                        StatusCode::BAD_REQUEST,
+                        json!({ "error": format!("invalid JSON: {e}") }).to_string(),
+                        None,
+                    ));
+                }
+            };
+            let id = payload
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("ws_{}", &Uuid::new_v4().simple().to_string()[..6]));
+            let kind_str = payload
+                .get("kind")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("hdl");
+            let kind = match kind_str.to_ascii_lowercase().as_str() {
+                "hdl" | "redstone" | "board" => crate::session::WorkspaceKind::Hdl,
+                "schematic" | "voxel" | "schem" => crate::session::WorkspaceKind::Schematic,
+                other => {
+                    return Ok(json_response(
+                        StatusCode::BAD_REQUEST,
+                        json!({ "error": format!("invalid workspace kind {other:?}") }).to_string(),
+                        None,
+                    ));
+                }
+            };
+            let desc = payload
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned);
+            match server.sessions.create(&id, kind, false, Some("studio".into()), desc) {
+                Ok(summary) => Ok(json_response(StatusCode::CREATED, summary.to_string(), None)),
+                Err(e) => Ok(json_response(
+                    StatusCode::CONFLICT,
+                    json!({ "error": e }).to_string(),
+                    None,
+                )),
+            }
+        }
+        (Method::DELETE, p) if p.starts_with("/api/workspaces/") => {
+            let raw_id = p.trim_start_matches("/api/workspaces/");
+            if raw_id.is_empty() || raw_id.contains('/') {
+                return Ok(json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": "expected /api/workspaces/{id}" }).to_string(),
+                    None,
+                ));
+            }
+            let id = percent_decode(raw_id, false);
+            match server.sessions.close(&id) {
+                Ok(v) => Ok(json_response(StatusCode::OK, v.to_string(), None)),
+                Err(e) => Ok(json_response(
+                    StatusCode::NOT_FOUND,
+                    json!({ "error": e }).to_string(),
+                    None,
+                )),
+            }
         }
         (Method::GET, "/api/stats") => {
             let body = server.sessions.stats_json().to_string();
@@ -972,12 +1108,46 @@ pub async fn run_http(server: McpServer, addr: SocketAddr) -> Result<(), String>
 pub async fn run_http_with_options(
     server: McpServer,
     addr: SocketAddr,
-    opts: HttpOptions,
+    mut opts: HttpOptions,
 ) -> Result<(), String> {
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|e| format!("bind {addr}: {e}"))?;
     let local = listener.local_addr().unwrap_or(addr);
+    let started_at_ms = crate::session::now_unix_ms();
+    opts.bind_addr = Some(local.to_string());
+    opts.started_at_ms = started_at_ms;
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    if opts.shutdown_tx.is_none() {
+        opts.shutdown_tx = Some(shutdown_tx);
+    } else {
+        shutdown_rx = opts.shutdown_tx.as_ref().unwrap().subscribe();
+    }
+
+    // Record live daemon metadata in `<work_dir>/daemon.json` when persistent.
+    let work_folder = opts.work_dir.as_ref().map(crate::workfolder::WorkFolder::new);
+    if let Some(wf) = &work_folder {
+        let info = crate::workfolder::DaemonInfo {
+            pid: std::process::id(),
+            addr: local.to_string(),
+            url: format!("http://{local}/"),
+            mcp_url: format!("http://{local}/mcp"),
+            work_dir: wf.root().to_path_buf(),
+            state_dir: server
+                .sessions
+                .state_dir()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| wf.state_dir()),
+            log_path: opts
+                .log_path
+                .clone()
+                .unwrap_or_else(|| wf.daemon_log_path()),
+            started_at_ms,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+        };
+        let _ = wf.write_daemon_info(&info);
+    }
+
     eprintln!(
         "nucleation-mcp Streamable HTTP listening on http://{local}/mcp (UI: http://{local}/, events: http://{local}/events, health: http://{local}/health)"
     );
@@ -987,25 +1157,69 @@ pub async fn run_http_with_options(
     if let Some(pack) = &opts.pack_path {
         eprintln!("  Pack zip  : {}", pack.display());
     }
+    if let Some(wf) = &work_folder {
+        eprintln!("  Work dir  : {}", wf.root().display());
+    }
     if let Some(state_dir) = server.sessions.state_dir() {
         eprintln!("  State dir : {}", state_dir.display());
     }
-    serve_listener(server, listener, opts).await
+
+    let res = serve_listener_with_shutdown(server.clone(), listener, opts, Some(shutdown_rx)).await;
+    let _ = server.sessions.persist_state();
+    if let Some(wf) = &work_folder {
+        if wf.read_daemon_info().is_some_and(|i| i.pid == std::process::id()) {
+            wf.remove_daemon_info();
+        }
+    }
+    res
 }
 
 /// Serve `server` over an already-bound `TcpListener` (useful for tests with ephemeral port `127.0.0.1:0`).
 pub async fn serve_listener(
+    server: McpServer,
+    listener: TcpListener,
+    mut opts: HttpOptions,
+) -> Result<(), String> {
+    if opts.started_at_ms == 0 {
+        opts.started_at_ms = crate::session::now_unix_ms();
+    }
+    if opts.bind_addr.is_none() {
+        opts.bind_addr = listener.local_addr().ok().map(|a| a.to_string());
+    }
+    let rx = opts.shutdown_tx.as_ref().map(|tx| tx.subscribe());
+    serve_listener_with_shutdown(server, listener, opts, rx).await
+}
+
+async fn serve_listener_with_shutdown(
     mut server: McpServer,
     listener: TcpListener,
     opts: HttpOptions,
+    mut shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<(), String> {
     server.sessions.resource_pack = opts.pack_path.clone();
     let opts = Arc::new(opts);
     loop {
-        let (stream, _) = listener
-            .accept()
-            .await
-            .map_err(|e| format!("accept error: {e}"))?;
+        let accepted = if let Some(rx) = shutdown_rx.as_mut() {
+            tokio::select! {
+                res = listener.accept() => Some(res),
+                _ = rx.changed() => {
+                    if *rx.borrow() {
+                        None
+                    } else {
+                        continue;
+                    }
+                }
+            }
+        } else {
+            Some(listener.accept().await)
+        };
+
+        let Some(res) = accepted else {
+            // Brief grace period so the shutdown HTTP response flushes to the caller.
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            return Ok(());
+        };
+        let (stream, _) = res.map_err(|e| format!("accept error: {e}"))?;
         let io = TokioIo::new(stream);
         let srv = server.clone();
         let o = opts.clone();

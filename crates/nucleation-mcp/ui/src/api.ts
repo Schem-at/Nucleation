@@ -3,6 +3,7 @@ import type {
   BlockProbeResult,
   ChunkBlocksResponse,
   ChunksIndexResponse,
+  DaemonStatus,
   DrcResponse,
   LineageResponse,
   ProjectNote,
@@ -64,6 +65,17 @@ export async function mcpCall<T = Record<string, unknown>>(
 export async function listWorkspaces(): Promise<WorkspaceSummary[]> {
   const data = await fetchJson<{ workspaces: WorkspaceSummary[] }>("/api/workspaces");
   return data.workspaces;
+}
+
+export async function getDaemonStatus(): Promise<DaemonStatus> {
+  return fetchJson<DaemonStatus>("/api/daemon");
+}
+
+export async function deleteWorkspace(workspaceId: string): Promise<{ closed: string }> {
+  return fetchJson<{ closed: string }>(
+    `/api/workspaces/${encodeURIComponent(workspaceId)}`,
+    { method: "DELETE" },
+  );
 }
 
 export async function getLineage(workspaceId: string): Promise<LineageResponse> {
@@ -219,8 +231,8 @@ export async function postNote(payload: {
   );
 }
 
-export async function createWorkspace(id: string, kind: "hdl" | "schematic", description?: string) {
-  return mcpCall("workspace", { action: "create", id, kind, description });
+export async function createWorkspace(id: string, kind: "hdl" | "schematic", description?: string): Promise<WorkspaceSummary> {
+  return mcpCall<WorkspaceSummary>("workspace", { action: "create", id, kind, description });
 }
 
 export async function restoreSnapshot(workspaceId: string, label: string) {

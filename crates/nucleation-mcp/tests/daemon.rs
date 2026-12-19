@@ -1,0 +1,190 @@
+//! Integration tests for fixed WorkFolder persistence, `/api/daemon`,
+//! `POST`/`DELETE /api/workspaces`, graceful `POST /api/daemon/shutdown`,
+//! and the `nucleation-mcp daemon` CLI (`start`, `status`, `windows`, `config`, `stop`).
+
+use std::net::TcpListener as StdTcpListener;
+use std::process::Command;
+
+use nucleation_mcp::{
+    daemon::http_request_local,
+    transport::http::{serve_listener, HttpOptions},
+    McpServer, ServerConfig, WorkFolder,
+};
+use serde_json::Value;
+use tokio::net::TcpListener;
+
+#[tokio::test]
+async fn daemon_http_endpoints_and_graceful_shutdown_persist_workfolder() {
+    let tmp = std::env::temp_dir().join(format!(
+        "nucleation-daemon-http-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let wf = WorkFolder::new(&tmp);
+    wf.ensure_dirs().unwrap();
+
+    let server = McpServer::new(ServerConfig {
+        state_dir: Some(wf.state_dir()),
+        ..Default::default()
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, _rx) = tokio::sync::watch::channel(false);
+    let opts = HttpOptions {
+        work_dir: Some(wf.root().to_path_buf()),
+        log_path: Some(wf.daemon_log_path()),
+        shutdown_tx: Some(shutdown_tx),
+        ..Default::default()
+    };
+
+    let srv_handle = tokio::spawn(serve_listener(server, listener, opts));
+    let addr_str = addr.to_string();
+
+    // 1. /health reports pid + workDir
+    let (status, body) = tokio::task::spawn_blocking({
+        let a = addr_str.clone();
+        move || http_request_local(&a, "GET", "/health")
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(status, 200);
+    let health: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["workDir"], wf.root().display().to_string());
+
+    // 2. /api/daemon reports canonical workfolder subdirectories
+    let (status, body) = tokio::task::spawn_blocking({
+        let a = addr_str.clone();
+        move || http_request_local(&a, "GET", "/api/daemon")
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(status, 200);
+    let daemon: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(daemon["exportsDir"], wf.exports_dir().display().to_string());
+    assert_eq!(daemon["libraryDir"], wf.library_dir().display().to_string());
+    assert_eq!(daemon["canShutdown"], true);
+
+    // 3. POST /api/workspaces creates a window, DELETE closes it
+    let created_resp = tokio::task::spawn_blocking({
+        let a = addr_str.clone();
+        move || {
+            use std::io::{Read, Write};
+            let mut s = std::net::TcpStream::connect(&a).unwrap();
+            let payload = r#"{"id":"win_alpha","kind":"hdl","description":"test window"}"#;
+            let req = format!(
+                "POST /api/workspaces HTTP/1.1\r\nHost: {a}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{payload}",
+                payload.len()
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let mut buf = String::new();
+            s.read_to_string(&mut buf).unwrap();
+            buf
+        }
+    })
+    .await
+    .unwrap();
+    assert!(created_resp.starts_with("HTTP/1.1 201"), "{created_resp}");
+    assert!(wf.state_dir().join("session.json").is_file());
+
+    let (status, body) = tokio::task::spawn_blocking({
+        let a = addr_str.clone();
+        move || http_request_local(&a, "DELETE", "/api/workspaces/win_alpha")
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(status, 200, "{body}");
+
+    // 4. POST /api/daemon/shutdown cleanly stops serve_listener
+    let (status, _) = tokio::task::spawn_blocking({
+        let a = addr_str.clone();
+        move || http_request_local(&a, "POST", "/api/daemon/shutdown")
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(status, 200);
+
+    tokio::time::timeout(std::time::Duration::from_secs(3), srv_handle)
+        .await
+        .expect("server did not shut down cleanly")
+        .unwrap()
+        .unwrap();
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn daemon_cli_start_status_windows_config_and_stop() {
+    let bin = env!("CARGO_BIN_EXE_nucleation-mcp");
+    let tmp = std::env::temp_dir().join(format!(
+        "nucleation-daemon-cli-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    // Grab a free ephemeral port on localhost.
+    let port = {
+        let probe = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap().port()
+    };
+    let addr = format!("127.0.0.1:{port}");
+    let wd = tmp.display().to_string();
+
+    // 1. config --set-addr
+    let out = Command::new(bin)
+        .args(["daemon", "config", "--work-dir", &wd, "--set-addr", &addr, "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let cfg: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(cfg["config"]["addr"], addr);
+
+    // 2. daemon start (uses saved addr from config.json!)
+    let out = Command::new(bin)
+        .args(["daemon", "start", "--work-dir", &wd])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(tmp.join("daemon.json").is_file());
+    assert!(tmp.join("logs/daemon.log").is_file());
+
+    // 3. daemon status --json
+    let out = Command::new(bin)
+        .args(["daemon", "status", "--work-dir", &wd, "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let st: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(st["running"], true, "{st}");
+    assert_eq!(st["workDir"], wd);
+
+    // 4. daemon windows --json
+    let out = Command::new(bin)
+        .args(["daemon", "windows", "--work-dir", &wd, "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let wins: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(wins["count"], 0);
+    assert!(wins["overviewUrl"]
+        .as_str()
+        .unwrap()
+        .contains("?view=overview"));
+
+    // 5. daemon stop
+    let out = Command::new(bin)
+        .args(["daemon", "stop", "--work-dir", &wd])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!tmp.join("daemon.json").exists());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

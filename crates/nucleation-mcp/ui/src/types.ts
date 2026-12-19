@@ -1,3 +1,22 @@
+export interface DaemonStatus {
+  status: string;
+  pid: number;
+  version: string;
+  addr: string | null;
+  url: string | null;
+  mcpUrl: string | null;
+  startedAtMs: number;
+  uptimeMs: number;
+  workDir: string | null;
+  stateDir: string | null;
+  exportsDir: string | null;
+  libraryDir: string | null;
+  logPath: string | null;
+  workspaces: number;
+  activeTasks: number;
+  canShutdown: boolean;
+}
+
 export interface WorkspaceBounds {
   min: [number, number, number];
   max: [number, number, number];

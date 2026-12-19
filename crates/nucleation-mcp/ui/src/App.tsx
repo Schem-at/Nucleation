@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   createSnapshot,
+  createWorkspace,
+  deleteWorkspace,
   exportWorkspace,
+  getDaemonStatus,
   getHistory,
   getLineage,
   getNotes,
@@ -22,9 +25,11 @@ import {
 import { InspectorDock, type DockTab } from "./components/InspectorDock";
 import { NucleationMark } from "./components/NucleationMark";
 import { ProgressiveViewport } from "./components/ProgressiveViewport";
+import { WindowsOverview } from "./components/WindowsOverview";
 import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
 import { WorkspacePanels } from "./components/WorkspacePanels";
 import type {
+  DaemonStatus,
   LineageResponse,
   ProjectNote,
   ServerStats,
@@ -53,6 +58,12 @@ export function App() {
   const [connected, setConnected] = useState(false);
   const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(() => new URLSearchParams(location.search).get("workspace"));
+  const [viewMode, setViewMode] = useState<"workspace" | "overview">(() => {
+    const params = new URLSearchParams(location.search);
+    if (params.get("view") === "overview") return "overview";
+    return "workspace";
+  });
+  const [daemon, setDaemon] = useState<DaemonStatus | null>(null);
   const [panelsOpen, setPanelsOpen] = useState(() => window.innerWidth > 1080);
   const [liveMode, setLiveMode] = useState(false);
   const [lineage, setLineage] = useState<LineageResponse | null>(null);
@@ -105,14 +116,16 @@ export function App() {
 
   const refreshMetadata = useCallback(async () => {
     try {
-      const [wsList, hist, noteList] = await Promise.all([
+      const [wsList, hist, noteList, daemonInfo] = await Promise.all([
         listWorkspaces(),
         getHistory(150),
         getNotes(100),
+        getDaemonStatus().catch(() => null),
       ]);
       setWorkspaces(wsList);
       setHistory(hist);
       setNotes(noteList);
+      if (daemonInfo) setDaemon(daemonInfo);
       setSelectedId((prev) => {
         if (prev && wsList.some((w) => w.id === prev)) return prev;
         const sorted = [...wsList].sort((a, b) => b.updatedAtMs - a.updatedAtMs);
@@ -373,6 +386,63 @@ export function App() {
     await refreshMetadata();
   };
 
+  const handleOpenWindow = (id: string) => {
+    setSelectedId(id);
+    setViewMode("workspace");
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.delete("view");
+      url.searchParams.set("workspace", id);
+      window.history.replaceState(null, "", url.toString());
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleSwitchView = (next: "workspace" | "overview") => {
+    setViewMode(next);
+    try {
+      const url = new URL(window.location.href);
+      if (next === "overview") {
+        url.searchParams.set("view", "overview");
+      } else {
+        url.searchParams.delete("view");
+        if (selectedId) url.searchParams.set("workspace", selectedId);
+      }
+      window.history.replaceState(null, "", url.toString());
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleCreateWindow = async (id: string, kind: "hdl" | "schematic") => {
+    try {
+      const created = await createWorkspace(id, kind);
+      await refreshMetadata();
+      showToast("ok", `Created ${created.id} (${kind})`);
+      handleOpenWindow(created.id);
+    } catch (err) {
+      showToast("err", err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleDeleteWindow = async (id: string) => {
+    try {
+      await deleteWorkspace(id);
+      await refreshMetadata();
+      showToast("ok", `Closed window ${id}`);
+    } catch (err) {
+      showToast("err", err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleCopyPath = (label: string, text: string) => {
+    void navigator.clipboard?.writeText(text).then(
+      () => showToast("ok", `Copied ${label}`),
+      () => showToast("ok", `${label}: ${text}`),
+    );
+  };
+
   const latestActivity = history.find((r) => Boolean(r.workspace)) ?? history[0] ?? null;
   const activityByWs: Record<string, ToolCallRecord> = {};
   for (const r of history) {
@@ -402,7 +472,24 @@ export function App() {
             <span className="nuc-wordmark-title">Nucleation</span>
             <span className="nuc-wordmark-sub">MCP Studio</span>
           </div>
-          <span className="nuc-tag nuc-desktop-only">@openschematic/renderer</span>
+          <div className="nuc-seg" style={{ marginLeft: 8 }}>
+            <button
+              type="button"
+              className={`nuc-seg-btn ${viewMode === "overview" ? "active" : ""}`}
+              onClick={() => handleSwitchView("overview")}
+              title="Windows Overview — all open workspaces, live previews, and daemon workfolder"
+            >
+              Windows ({workspaces.length})
+            </button>
+            <button
+              type="button"
+              className={`nuc-seg-btn ${viewMode === "workspace" ? "active" : ""}`}
+              onClick={() => handleSwitchView("workspace")}
+              title="3D Workspace Viewport"
+            >
+              Viewport
+            </button>
+          </div>
           {selectedWs && (
             <button
               className="nuc-mobile-ws-pill"
@@ -506,71 +593,91 @@ export function App() {
         </div>
       )}
 
-      <WorkspaceSidebar
-        workspaces={workspaces}
-        selectedId={selectedId}
-        lineage={lineage}
-        activityByWs={activityByWs}
-        nowMs={nowMs}
-        sortMode={wsSort}
-        onSortModeChange={setWsSort}
-        importResolution={importResolution}
-        importing={importing}
-        onImportResolutionChange={setImportResolution}
-        onImportFile={handleImportFile}
-        onExportWorkspace={handleExportWorkspace}
-        onSelect={handleSelectWorkspace}
-        onRestoreSnapshot={handleRestoreSnapshot}
-        onCreateSnapshot={handleCreateSnapshot}
-        onSyncDependency={handleSyncDependency}
-      />
-
-      <ProgressiveViewport
-        workspace={selectedWs}
-        liveMode={liveMode}
-        theme={theme}
-        importResolution={importResolution}
-        importing={importing}
-        onToggleLiveMode={setLiveMode}
-        onUndo={handleUndo}
-        onRedo={handleRedo}
-        onSimLoad={handleSimLoad}
-        onSimStep={handleSimStep}
-        onSimSettle={handleSimSettle}
-        onSimPoke={handleSimPoke}
-        onSetSimBus={handleSetSimBus}
-        onImportFile={handleImportFile}
-        onExportWorkspace={handleExportWorkspace}
-        terrainListener={terrainListener}
-        watches={selectedId ? (watchesByWs[selectedId] ?? {}) : {}}
-      />
-
-      {!!selectedWs?.panelVersions?.length && (
-        <WorkspacePanels
-          key={selectedWs.id}
-          workspace={selectedWs.id}
-          versions={selectedWs.panelVersions.join(",")}
-          open={panelsOpen}
-          onClose={() => setPanelsOpen(false)}
-          onComplete={async (mode) => {
-            await refreshMetadata();
-            setLiveMode(mode === "simulation");
-          }}
+      {viewMode === "overview" ? (
+        <WindowsOverview
+          daemon={daemon}
+          workspaces={workspaces}
+          selectedId={selectedId}
+          activityByWs={activityByWs}
+          nowMs={nowMs}
+          importing={importing}
+          onOpenWindow={handleOpenWindow}
+          onCreateWindow={handleCreateWindow}
+          onDeleteWindow={handleDeleteWindow}
+          onExportWorkspace={handleExportWorkspace}
+          onImportFile={handleImportFile}
+          onRefresh={() => void refreshMetadata()}
+          onCopyPath={handleCopyPath}
         />
+      ) : (
+        <>
+          <WorkspaceSidebar
+            workspaces={workspaces}
+            selectedId={selectedId}
+            lineage={lineage}
+            activityByWs={activityByWs}
+            nowMs={nowMs}
+            sortMode={wsSort}
+            onSortModeChange={setWsSort}
+            importResolution={importResolution}
+            importing={importing}
+            onImportResolutionChange={setImportResolution}
+            onImportFile={handleImportFile}
+            onExportWorkspace={handleExportWorkspace}
+            onSelect={handleSelectWorkspace}
+            onRestoreSnapshot={handleRestoreSnapshot}
+            onCreateSnapshot={handleCreateSnapshot}
+            onSyncDependency={handleSyncDependency}
+          />
+
+          <ProgressiveViewport
+            workspace={selectedWs}
+            liveMode={liveMode}
+            theme={theme}
+            importResolution={importResolution}
+            importing={importing}
+            onToggleLiveMode={setLiveMode}
+            onUndo={handleUndo}
+            onRedo={handleRedo}
+            onSimLoad={handleSimLoad}
+            onSimStep={handleSimStep}
+            onSimSettle={handleSimSettle}
+            onSimPoke={handleSimPoke}
+            onSetSimBus={handleSetSimBus}
+            onImportFile={handleImportFile}
+            onExportWorkspace={handleExportWorkspace}
+            terrainListener={terrainListener}
+            watches={selectedId ? (watchesByWs[selectedId] ?? {}) : {}}
+          />
+
+          {!!selectedWs?.panelVersions?.length && (
+            <WorkspacePanels
+              key={selectedWs.id}
+              workspace={selectedWs.id}
+              versions={selectedWs.panelVersions.join(",")}
+              open={panelsOpen}
+              onClose={() => setPanelsOpen(false)}
+              onComplete={async (mode) => {
+                await refreshMetadata();
+                setLiveMode(mode === "simulation");
+              }}
+            />
+          )}
+          <InspectorDock
+            activeTab={dockTab}
+            onTabChange={setDockTab}
+            collapsed={dockCollapsed}
+            onToggleCollapsed={() => setDockCollapsed((c) => !c)}
+            history={history}
+            stats={stats}
+            notes={notes}
+            workspaces={workspaces}
+            selectedWorkspaceId={selectedId}
+            onSelectWorkspace={handleSelectWorkspace}
+            onWorkspaceMutated={handleWorkspaceMutated}
+          />
+        </>
       )}
-      <InspectorDock
-        activeTab={dockTab}
-        onTabChange={setDockTab}
-        collapsed={dockCollapsed}
-        onToggleCollapsed={() => setDockCollapsed((c) => !c)}
-        history={history}
-        stats={stats}
-        notes={notes}
-        workspaces={workspaces}
-        selectedWorkspaceId={selectedId}
-        onSelectWorkspace={handleSelectWorkspace}
-        onWorkspaceMutated={handleWorkspaceMutated}
-      />
 
       {/* Mobile Slide-Up Sheet */}
       {mobileSheet !== "none" && (
