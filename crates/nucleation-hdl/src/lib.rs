@@ -41,6 +41,7 @@ pub mod logic;
 pub mod pla;
 pub mod routing;
 pub mod seq;
+pub mod synth;
 #[cfg(feature = "mc-tick")]
 pub mod verify;
 
@@ -56,6 +57,10 @@ pub use pla::Build;
 pub use routing::{
     AutoBoardPlanner, AutoPlanReport, BusNetSpec, BusRouteMode, CandidateSummary, MacroSpec,
     BusOptions, BusPlan, PlanLimits, PlanObjective, PlannedBoard,
+};
+pub use synth::{
+    BoardSynthesizer, CellResolution, HardwareLibrary, HardwareProvider, HardwareRequest,
+    ResolvedCustom, SynthAudit, SynthPolicy, SynthesizedBoard,
 };
 
 /// Everything that can go wrong between BLIF text and placed geometry.

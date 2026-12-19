@@ -4,6 +4,7 @@
 
 mod planning;
 mod registers;
+mod synth;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -867,6 +868,7 @@ pub fn register(reg: &mut OpRegistry) {
 
     planning::register(reg);
     registers::register(reg);
+    synth::register(reg);
 
     reg.register(OpSpec {
         name: "hdl.or_into",

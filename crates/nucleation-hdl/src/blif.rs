@@ -46,7 +46,21 @@ impl Latch {
     }
 }
 
-/// A parsed BLIF model: primary inputs/outputs plus `.names` nodes in file order.
+/// One `.subckt` instantiation: `.subckt <model> <formal>=<actual> ...`.
+///
+/// Used by custom-hardware-first lowering ([`crate::synth::BoardSynthesizer`]) so
+/// reusable physical hardware tools are instantiated directly instead of being
+/// flattened into gate-level BLIF.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Subckt {
+    /// Model / hardware tool kind name (e.g. `"register"`, `"mux"`, `"adder"`).
+    pub model: String,
+    /// Ordered `(formal_port, actual_net)` port bindings.
+    pub connections: Vec<(String, String)>,
+}
+
+/// A parsed BLIF model: primary inputs/outputs plus `.names`, `.latch`, and
+/// optional `.subckt` records in file order.
 #[derive(Debug, Clone)]
 pub struct Blif {
     /// `.inputs`, in file order.
@@ -57,6 +71,8 @@ pub struct Blif {
     pub nodes: Vec<(String, RawNode)>,
     /// `.latch` records, in file order.
     pub latches: Vec<Latch>,
+    /// `.subckt` records, in file order (populated by [`parse_blif_hierarchical`]).
+    pub subckts: Vec<Subckt>,
 }
 
 impl Blif {
@@ -69,11 +85,23 @@ impl Blif {
     }
 }
 
-/// Parse a BLIF text into inputs, outputs and raw `.names` nodes.
+/// Parse a flat BLIF text into inputs, outputs, `.names` nodes and `.latch`es.
+/// Rejects `.subckt`, `.gate`, and `.mlatch`; use [`parse_blif_hierarchical`]
+/// when `.subckt` custom hardware instances are present.
 ///
 /// Comment stripping (`#`), line continuations (`\`), and the "any other dot
 /// directive ends the current cover" rule match the Python parser exactly.
 pub fn parse_blif(text: &str) -> Result<Blif, HdlError> {
+    parse_blif_inner(text, false)
+}
+
+/// Parse a BLIF text allowing `.subckt <model> <formal>=<actual> ...` records
+/// alongside `.names` and `.latch` for custom-hardware-first lowering.
+pub fn parse_blif_hierarchical(text: &str) -> Result<Blif, HdlError> {
+    parse_blif_inner(text, true)
+}
+
+fn parse_blif_inner(text: &str, allow_subckt: bool) -> Result<Blif, HdlError> {
     let mut lines: Vec<String> = Vec::new();
     let mut pend = String::new();
     for raw in text.lines() {
@@ -94,6 +122,7 @@ pub fn parse_blif(text: &str) -> Result<Blif, HdlError> {
     let mut outputs: Vec<String> = Vec::new();
     let mut nodes: Vec<(String, RawNode)> = Vec::new();
     let mut latches: Vec<Latch> = Vec::new();
+    let mut subckts: Vec<Subckt> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     let mut cur: Option<usize> = None;
     for line in &lines {
@@ -133,6 +162,10 @@ pub fn parse_blif(text: &str) -> Result<Blif, HdlError> {
                 latches.push(parse_latch(&tok)?);
                 cur = None;
             }
+            ".subckt" if allow_subckt => {
+                subckts.push(parse_subckt(&tok)?);
+                cur = None;
+            }
             ".subckt" | ".gate" | ".mlatch" => {
                 return Err(HdlError::Unsupported(format!(
                     "flat .names/.latch only: found {}",
@@ -160,7 +193,32 @@ pub fn parse_blif(text: &str) -> Result<Blif, HdlError> {
         outputs,
         nodes,
         latches,
+        subckts,
     })
+}
+
+fn parse_subckt(tok: &[&str]) -> Result<Subckt, HdlError> {
+    if tok.len() < 3 {
+        return Err(HdlError::Parse(
+            ".subckt requires a model name and at least one formal=actual binding".into(),
+        ));
+    }
+    let model = tok[1].to_string();
+    let mut connections = Vec::with_capacity(tok.len() - 2);
+    for &binding in &tok[2..] {
+        let Some((formal, actual)) = binding.split_once('=') else {
+            return Err(HdlError::Parse(format!(
+                "bad .subckt binding {binding:?}: expected formal=actual"
+            )));
+        };
+        if formal.is_empty() || actual.is_empty() {
+            return Err(HdlError::Parse(format!(
+                "bad .subckt binding {binding:?}: empty port or net name"
+            )));
+        }
+        connections.push((formal.to_string(), actual.to_string()));
+    }
+    Ok(Subckt { model, connections })
 }
 
 /// Parse one `.latch` token line (rising-edge only).

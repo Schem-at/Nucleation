@@ -60,6 +60,26 @@ struct Register {
     next: Vec<Bit>,
 }
 
+/// A non-flattened custom hardware macro instance inside a [`Component`].
+///
+/// Unlike [`Component::instance`], which flattens a child into BLIF gates,
+/// a custom instance stays opaque so [`crate::synth::BoardSynthesizer`] lowers
+/// it directly through [`crate::synth::HardwareLibrary`] without running default
+/// HDL synthesis.
+#[derive(Debug, Clone)]
+pub struct CustomInstance {
+    /// Instance name within the parent component (e.g. `"u_reg0"`).
+    pub name: String,
+    /// Custom hardware tool kind in [`crate::synth::HardwareLibrary`] (e.g. `"register"`, `"mux"`).
+    pub kind: String,
+    /// Connected input buses `(port_name, bits)`.
+    pub inputs: Vec<(String, Vec<Bit>)>,
+    /// Driven output buses `(port_name, bits)`.
+    pub outputs: Vec<(String, Vec<Bit>)>,
+    /// Optional key-value parameters forwarded to the provider.
+    pub params: BTreeMap<String, String>,
+}
+
 /// The named outputs of one child, wired into its parent's signal space.
 #[derive(Debug)]
 pub struct Instance {
@@ -91,6 +111,7 @@ pub struct Component {
     gates: Vec<Gate>,
     clock: Option<Bit>,
     registers: Vec<Register>,
+    customs: Vec<CustomInstance>,
 }
 
 fn identifier(name: &str) -> Result<(), HdlError> {
@@ -133,6 +154,7 @@ impl Component {
             gates: Vec::new(),
             clock: None,
             registers: Vec::new(),
+            customs: Vec::new(),
         })
     }
 
@@ -387,6 +409,23 @@ impl Component {
                 next: reg.next.iter().map(|b| map[b]).collect(),
             });
         }
+        for custom in &child.customs {
+            self.customs.push(CustomInstance {
+                name: format!("{name}.{}", custom.name),
+                kind: custom.kind.clone(),
+                inputs: custom
+                    .inputs
+                    .iter()
+                    .map(|(p, bs)| (p.clone(), bs.iter().map(|b| map[b]).collect()))
+                    .collect(),
+                outputs: custom
+                    .outputs
+                    .iter()
+                    .map(|(p, bs)| (p.clone(), bs.iter().map(|b| map[b]).collect()))
+                    .collect(),
+                params: custom.params.clone(),
+            });
+        }
         for (path, bit) in &child.paths {
             self.paths.insert(format!("{name}.{path}"), map[bit]);
         }
@@ -396,6 +435,87 @@ impl Component {
             .map(|(n, bits)| (n.clone(), bits.iter().map(|b| map[b]).collect()))
             .collect();
         Ok(Instance { outputs })
+    }
+
+    /// Instantiate a reusable custom hardware block without flattening it into
+    /// gate-level BLIF. Use [`crate::synth::BoardSynthesizer`] to resolve `kind`
+    /// via [`crate::synth::HardwareLibrary`] and autobuss it with [`crate::AutoBoardPlanner`].
+    pub fn custom_instance<'a, B: AsRef<[Bit]>>(
+        &mut self,
+        name: &str,
+        kind: &str,
+        inputs: impl IntoIterator<Item = (&'a str, B)>,
+        outputs: impl IntoIterator<Item = (&'a str, usize)>,
+        params: BTreeMap<String, String>,
+    ) -> Result<Instance, HdlError> {
+        identifier(name)?;
+        if kind.is_empty() {
+            return Err(HdlError::Parse("custom instance kind must be non-empty".into()));
+        }
+        let mut bound_in = Vec::new();
+        let mut seen_in = BTreeSet::new();
+        for (port, bus) in inputs {
+            identifier(port)?;
+            if !seen_in.insert(port.to_owned()) {
+                return Err(HdlError::Parse(format!("duplicate input {name}.{port}")));
+            }
+            let bits = bus.as_ref();
+            if bits.is_empty() {
+                return Err(HdlError::Parse(format!("empty input {name}.{port}")));
+            }
+            self.check(bits)?;
+            bound_in.push((port.to_owned(), bits.to_vec()));
+        }
+        let mut out_specs = Vec::new();
+        let mut seen_out = BTreeSet::new();
+        for (port, width) in outputs {
+            identifier(port)?;
+            if width == 0 {
+                return Err(HdlError::Parse(format!("zero-width output {name}.{port}")));
+            }
+            if !seen_out.insert(port.to_owned()) {
+                return Err(HdlError::Parse(format!("duplicate output {name}.{port}")));
+            }
+            out_specs.push((port.to_owned(), width));
+        }
+        if out_specs.is_empty() {
+            return Err(HdlError::Parse(format!(
+                "custom instance {name} requires at least one output port"
+            )));
+        }
+        self.reserve(name)?;
+        let mut out_map = BTreeMap::new();
+        let mut out_vec = Vec::new();
+        for (port, width) in out_specs {
+            let bits: Vec<Bit> = (0..width)
+                .map(|i| {
+                    let net = format!("{name}.{}", pin(&port, width, i));
+                    let bit = self.wire(net.clone());
+                    self.paths.insert(net, bit);
+                    bit
+                })
+                .collect();
+            out_map.insert(port.clone(), bits.clone());
+            out_vec.push((port, bits));
+        }
+        self.customs.push(CustomInstance {
+            name: name.to_owned(),
+            kind: kind.to_owned(),
+            inputs: bound_in,
+            outputs: out_vec,
+            params,
+        });
+        Ok(Instance { outputs: out_map })
+    }
+
+    /// Custom (non-flattened) hardware instances declared in this component.
+    pub fn custom_instances(&self) -> &[CustomInstance] {
+        &self.customs
+    }
+
+    /// Component name.
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     /// Resolve a hierarchical pin or gate path such as `left.y[0]`.
@@ -420,9 +540,29 @@ impl Component {
         Ok(&self.wires[bit.index])
     }
 
-    /// Emit flat BLIF. Instance paths give gates deterministic, distinct
-    /// names. Only top-level inputs and outputs become panel ports.
+    /// Emit flat BLIF. Fails if the component contains non-flattened
+    /// [`Self::custom_instance`] blocks — use [`Self::blif_hierarchical`] or
+    /// [`crate::synth::BoardSynthesizer`] for designs with custom hardware.
     pub fn blif(&self) -> Result<String, HdlError> {
+        if !self.customs.is_empty() {
+            let names: Vec<&str> = self.customs.iter().map(|c| c.name.as_str()).collect();
+            return Err(HdlError::Unsupported(format!(
+                "component {} contains custom hardware instances ({}); use blif_hierarchical() or BoardSynthesizer instead of flat BLIF",
+                self.name,
+                names.join(", ")
+            )));
+        }
+        self.emit_blif(false)
+    }
+
+    /// Emit hierarchical BLIF preserving [`Self::custom_instance`] blocks as
+    /// `.subckt <kind> <formal>=<actual> ...` records so default HDL synthesis
+    /// never flattens them.
+    pub fn blif_hierarchical(&self) -> Result<String, HdlError> {
+        self.emit_blif(true)
+    }
+
+    fn emit_blif(&self, allow_subckt: bool) -> Result<String, HdlError> {
         self.complete()?;
         let mut text = format!(".model {}\n.inputs", self.name);
         for (_, bus) in &self.inputs {
@@ -459,6 +599,29 @@ impl Component {
                     }
                     text.push_str("1\n");
                 }
+            }
+        }
+        if allow_subckt {
+            for custom in &self.customs {
+                text.push_str(".subckt ");
+                text.push_str(&custom.kind);
+                for (port, bits) in &custom.inputs {
+                    for (i, bit) in bits.iter().enumerate() {
+                        text.push(' ');
+                        text.push_str(&pin(port, bits.len(), i));
+                        text.push('=');
+                        text.push_str(&self.wires[bit.index]);
+                    }
+                }
+                for (port, bits) in &custom.outputs {
+                    for (i, bit) in bits.iter().enumerate() {
+                        text.push(' ');
+                        text.push_str(&pin(port, bits.len(), i));
+                        text.push('=');
+                        text.push_str(&self.wires[bit.index]);
+                    }
+                }
+                text.push('\n');
             }
         }
         if let Some(clk) = self.clock {
