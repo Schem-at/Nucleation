@@ -12,18 +12,58 @@ Interactive **MCP 2026-07-28** server & progressive live 3D studio for Nucleatio
 - **Workspace Persistence (`--state-dir`):** Atomically saves workspaces, dynamic JS generators, HDL boards, schematics, named checkpoints, cross-workspace dependencies, and coordination notes to `<state-dir>/session.json` and automatically restores them on restart.
 - **Progressive Live 3D Web UI (`@openschematic/renderer`):** Streams 16×16×16 chunk deltas over SSE `/events` directly into `SchematicViewer.applySimulationDiff`, with interactive `mc-tick` stepping, 3D block picking/poking, checkpoint time-scrubbing, cross-project lineage sync, DRC inspection, schematic/mesh import & export, and a live JS/SDF playground.
 
+## Install & Uninstall (macOS, Linux, Windows)
+
+Everything is stored in one fixed Nucleation workfolder (`~/.nucleation` by default, or `$NUCLEATION_HOME` / `--work-dir DIR`): `bin/`, `ui/`, `state/session.json`, `logs/daemon.log`, `exports/`, `library/`, `config.json`, and `daemon.json`.
+
+**macOS & Linux:**
+```sh
+# From this repo (builds release binaries + Studio UI, updates PATH, saves config.json):
+./scripts/install.sh --start
+# Or install as a native OS background service (launchd / systemd --user):
+./scripts/install.sh --service
+# Uninstall (preserves workspaces/exports/library by default; pass --purge to wipe everything):
+~/.nucleation/uninstall.sh
+```
+
+**Windows (PowerShell):**
+```powershell
+# From this repo (updates User PATH & NUCLEATION_HOME without Administrator):
+.\scripts\install.ps1 -Start
+# Or register a user-logon Scheduled Task:
+.\scripts\install.ps1 -Service
+# Uninstall (preserves user data by default; pass -Purge to wipe everything):
+& "$env:USERPROFILE\.nucleation\uninstall.ps1"
+```
+
+## Daemon CLI & Windows Overview
+```sh
+nucleation-mcp daemon start --open   # start background daemon + open Studio Windows Overview
+nucleation-mcp daemon status         # health, PID, workfolder paths, and open windows table
+nucleation-mcp daemon windows        # list all workspaces with direct Studio URLs
+nucleation-mcp daemon logs -f        # stream ~/.nucleation/logs/daemon.log
+nucleation-mcp daemon config --set-pack /path/to/pack.zip
+nucleation-mcp update --check        # check GitHub Releases for a newer version
+nucleation-mcp update                # download latest GitHub Release bundle & restart daemon
+nucleation-mcp daemon restart        # flush state & restart
+nucleation-mcp daemon stop           # graceful flush & shutdown
+```
+
 ## Quickstart
 
 ### 1. Streamable HTTP + Progressive Live Studio UI (Port `2565`)
 ```sh
-cargo run -p nucleation-mcp --release -- --http 0.0.0.0:2565 \
-  --state-dir ~/.nucleation-mcp-state \
+cargo run -p nucleation-mcp --release -- --http 127.0.0.1:2565 \
+  --work-dir ~/.nucleation \
   --pack /path/to/minecraft/pack.zip
 ```
-You can also set `NUCLEATION_MCP_STATE_DIR` (fallback when `--state-dir` is omitted) and `NUCLEATION_RESOURCE_PACK` (fallback when `--pack` is omitted).
+Pass `--ephemeral` for an in-memory throwaway server without touching `~/.nucleation`. You can also set `NUCLEATION_HOME` (or legacy `NUCLEATION_MCP_STATE_DIR`) and `NUCLEATION_RESOURCE_PACK`.
 
 ### HTTP Workbench & Streaming Endpoints
-- **Studio UI (desktop & mobile):** `GET http://127.0.0.1:2565/`
+- **Studio Windows Overview:** `GET http://127.0.0.1:2565/?view=overview`
+- **Studio 3D Viewport:** `GET http://127.0.0.1:2565/?workspace={id}`
+- **Daemon metadata & graceful shutdown:** `GET /api/daemon`, `POST /api/daemon/shutdown`
+- **Create / close workspace window:** `POST /api/workspaces`, `DELETE /api/workspaces/{id}`
 - **MCP Streamable HTTP endpoint:** `POST/GET/DELETE http://127.0.0.1:2565/mcp` (pass `X-Agent-Id: <name>` to tag multi-agent calls)
 - **Live SSE event stream:** `GET http://127.0.0.1:2565/events`
 - **Health & state summary:** `GET http://127.0.0.1:2565/health`

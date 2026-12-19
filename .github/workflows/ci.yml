@@ -589,8 +589,73 @@ jobs:
           name: nucleation-jvm-jar-v${{ needs.check-version.outputs.version }}
           path: bindings/kotlin/build/libs/*.jar
 
+  build-mcp-bundles:
+    needs: [check-version]
+    if: >-
+      needs.check-version.outputs.should_release == 'true' &&
+      needs.check-version.outputs.resuming != 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            os_tag: macos
+            arch_tag: aarch64
+            ext: tar.gz
+          - os: ubuntu-latest
+            os_tag: linux
+            arch_tag: x86_64
+            ext: tar.gz
+          - os: windows-latest
+            os_tag: windows
+            arch_tag: x86_64
+            ext: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check-version.outputs.release_sha }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: mcp-bundle-${{ matrix.os_tag }}-${{ matrix.arch_tag }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build Studio Web UI
+        working-directory: crates/nucleation-mcp/ui
+        run: |
+          npm ci
+          npm run build
+      - name: Build nucleation-mcp and nucleation CLI (release)
+        run: |
+          cargo build --release --locked -p nucleation-mcp
+          cargo build --release --locked -p nucleation-cli --features mcp-http
+      - name: Package release bundle (Unix)
+        if: matrix.ext == 'tar.gz'
+        shell: bash
+        run: |
+          mkdir -p bundle/ui
+          cp target/release/nucleation-mcp bundle/nucleation-mcp
+          cp target/release/nucleation bundle/nucleation
+          cp -R crates/nucleation-mcp/ui/dist/. bundle/ui/
+          tar -czf "nucleation-mcp-${{ matrix.os_tag }}-${{ matrix.arch_tag }}.tar.gz" -C bundle .
+      - name: Package release bundle (Windows)
+        if: matrix.ext == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path bundle\ui | Out-Null
+          Copy-Item target\release\nucleation-mcp.exe bundle\nucleation-mcp.exe
+          Copy-Item target\release\nucleation.exe bundle\nucleation.exe
+          Copy-Item -Recurse crates\nucleation-mcp\ui\dist\* bundle\ui\
+          Compress-Archive -Path bundle\* -DestinationPath "nucleation-mcp-${{ matrix.os_tag }}-${{ matrix.arch_tag }}.zip" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nucleation-mcp-bundle-${{ matrix.os_tag }}-${{ matrix.arch_tag }}
+          path: nucleation-mcp-${{ matrix.os_tag }}-${{ matrix.arch_tag }}.${{ matrix.ext }}
+
   publish:
-    needs: [check-version, build-wasm, build-nucleation, build-python-wheels, build-python-linux-wheel, build-python-sdist, assemble-jvm-jar, smoke]
+    needs: [check-version, build-wasm, build-nucleation, build-python-wheels, build-python-linux-wheel, build-python-sdist, assemble-jvm-jar, build-mcp-bundles, smoke]
     if: >-
       !cancelled() && needs.check-version.result == 'success' &&
       needs.check-version.outputs.should_release == 'true' &&
@@ -626,6 +691,14 @@ jobs:
         with:
           name: nucleation-jvm-jar-v${{ needs.check-version.outputs.version }}
           path: release-artifacts
+          run-id: ${{ needs.check-version.outputs.artifact_run_id }}
+          github-token: ${{ github.token }}
+      - name: Download MCP + CLI release bundles
+        uses: actions/download-artifact@v4
+        with:
+          pattern: nucleation-mcp-bundle-*
+          path: release-artifacts
+          merge-multiple: true
           run-id: ${{ needs.check-version.outputs.artifact_run_id }}
           github-token: ${{ github.token }}
 
