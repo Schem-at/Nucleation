@@ -22,7 +22,7 @@
 //! worth running: a wrong hitbox, a wrong overshoot and a wrong sweep are three
 //! distinguishable failures.
 
-use mc_tick::{Bounds, Pos, Simulation};
+use mc_tick::{Pos, Simulation};
 
 /// The x each entity holds once its piston has finished extending, from the
 /// capture. Exact, not approximate: the cart's eighth decimal is the float

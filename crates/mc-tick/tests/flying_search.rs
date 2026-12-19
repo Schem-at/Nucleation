@@ -48,85 +48,8 @@ impl Cell {
     }
 }
 
-fn snbt_for(rows: &[&[Cell]]) -> String {
-    // rows[y] is the row at height y; each row starts at x=0.
-    let mut palette: Vec<String> = Vec::new();
-    let mut blocks = String::new();
-    for (y, row) in rows.iter().enumerate() {
-        for (x, cell) in row.iter().enumerate() {
-            let descriptor = cell.descriptor();
-            let (name, props) = match descriptor.split_once('[') {
-                Some((n, p)) => (n, Some(p.trim_end_matches(']'))),
-                None => (descriptor, None),
-            };
-            let palette_entry = match props {
-                Some(p) => {
-                    let props_snbt = p
-                        .split(',')
-                        .map(|kv| {
-                            let (k, v) = kv.split_once('=').unwrap();
-                            format!("{k}: \"{v}\"")
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    format!("{{Name: \"{name}\", Properties: {{{props_snbt}}}}}")
-                }
-                None => format!("{{Name: \"{name}\"}}"),
-            };
-            let entry = match palette.iter().position(|e| *e == palette_entry) {
-                Some(i) => i,
-                None => {
-                    palette.push(palette_entry.clone());
-                    palette.len() - 1
-                }
-            };
-            blocks.push_str(&format!("{{pos: [{x}, {y}, 0], state: {entry}}}, "));
-        }
-    }
-    let height = rows.len();
-    format!(
-        "{{DataVersion: 4903, size: [{CORRIDOR}, {height}, 1], palette: [{}], blocks: [{}], entities: []}}",
-        palette.join(", "),
-        blocks.trim_end_matches(", ")
-    )
-}
-
-/// Settle, run, and score: (min_x displacement, span at end, block count at end).
-fn evaluate(snbt: &str, ticks: u64) -> (i32, i32, usize) {
-    let structure = Structure::parse(snbt).expect("candidate parses");
-    let mut sim = Simulation::new(structure.bounds(4));
-    {
-        let (registry, world) = sim.registry_and_world_mut();
-        structure.place(world, registry, Pos::new(0, 0, 0));
-    }
-    mc_tick::intern_companions(sim.registry_mut());
-    {
-        let mut table = std::mem::take(sim.behaviours_mut());
-        mc_tick::register_all_at(sim.registry_mut(), &mut table, Pos::new(0, 0, 0));
-        *sim.behaviours_mut() = table;
-    }
-    if sim.unknown_report().is_some() {
-        return (0, 0, 0);
-    }
-    let order = structure.placement_order(
-        mc_tick::vanilla::is_collision_full_cube,
-        mc_tick::vanilla::has_dynamic_shape,
-    );
-    sim.place_on_place(&order);
-    sim.settle_with_order(&order);
-    for _ in 0..ticks {
-        sim.step();
-    }
-    let cells: Vec<Pos> = sim.world().iter_non_air().map(|(p, _)| p).collect();
-    if cells.is_empty() {
-        return (0, 0, 0);
-    }
-    let min_x = cells.iter().map(|p| p.x).min().unwrap();
-    let max_x = cells.iter().map(|p| p.x).max().unwrap();
-    (min_x, max_x - min_x + 1, cells.len())
-}
-
-/// Like `evaluate`, but with a redstone-block kick placed then removed.
+/// Settle, kick with a redstone block placed then removed, run, and score:
+/// (min_x displacement, span at end, block count at end).
 fn evaluate_with_kick(
     snbt: &str,
     kick: Pos,

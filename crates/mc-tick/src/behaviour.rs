@@ -102,21 +102,6 @@ pub enum UpdateKind {
     Shape,
 }
 
-/// One collected neighbour-update entry — vanilla's `NeighborUpdates` unit.
-///
-/// An `updateNeighborsAt` call is one entry of up to six notifications run in
-/// `UPDATE_ORDER`; `CollectingNeighborUpdater` runs entries depth-first:
-/// entries queued while a notification dispatches run to completion (in call
-/// order) before the current entry's remaining notifications. The driver's
-/// `propagate` reproduces exactly that.
-#[cfg(feature = "experiment-update-pool")]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UpdateEntry {
-    items: Vec<(Pos, Dir, UpdateKind)>,
-    cursor: usize,
-}
-
-#[cfg(not(feature = "experiment-update-pool"))]
 #[derive(Debug, Clone)]
 enum UpdateEntryRepr {
     Single {
@@ -153,13 +138,11 @@ enum UpdateEntryRepr {
 /// entries queued while a notification dispatches run to completion (in call
 /// order) before the current entry's remaining notifications. The driver's
 /// `propagate` reproduces exactly that.
-#[cfg(not(feature = "experiment-update-pool"))]
 #[derive(Debug, Clone)]
 pub struct UpdateEntry {
     repr: UpdateEntryRepr,
 }
 
-#[cfg(not(feature = "experiment-update-pool"))]
 impl PartialEq for UpdateEntry {
     fn eq(&self, other: &Self) -> bool {
         match (&self.repr, &other.repr) {
@@ -210,244 +193,7 @@ impl PartialEq for UpdateEntry {
     }
 }
 
-#[cfg(not(feature = "experiment-update-pool"))]
 impl Eq for UpdateEntry {}
-
-/// Bounded scratch storage for eagerly materialized notification batches.
-///
-/// This belongs to the simulation, not a checkpoint or a drain invocation.
-/// Entries keep owning their vectors while suspended below nested batches.
-#[cfg(feature = "experiment-update-pool")]
-#[derive(Default)]
-pub struct UpdatePool {
-    singles: Vec<Vec<(Pos, Dir, UpdateKind)>>,
-    sixes: Vec<Vec<(Pos, Dir, UpdateKind)>>,
-}
-
-#[cfg(feature = "experiment-update-pool")]
-impl std::fmt::Debug for UpdatePool {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Scratch occupancy and allocation capacity are not simulation state.
-        f.write_str("UpdatePool")
-    }
-}
-
-#[cfg(feature = "experiment-update-pool")]
-impl UpdatePool {
-    #[cfg_attr(all(feature = "experiment-update-arena", not(test)), allow(dead_code))]
-    const MAX_PER_CLASS: usize = 1024;
-
-    #[cfg(test)]
-    pub(crate) fn retained_buffers(&self) -> usize {
-        self.singles.len() + self.sixes.len()
-    }
-
-    fn entry(
-        &mut self,
-        capacity: usize,
-        items: impl IntoIterator<Item = (Pos, Dir, UpdateKind)>,
-    ) -> UpdateEntry {
-        let mut buffer = match capacity {
-            1 => self.singles.pop(),
-            6 => self.sixes.pop(),
-            _ => None,
-        }.unwrap_or_else(|| Vec::with_capacity(capacity));
-        buffer.extend(items);
-        UpdateEntry::new(buffer)
-    }
-
-    #[cfg_attr(all(feature = "experiment-update-arena", not(test)), allow(dead_code))]
-    pub(crate) fn recycle(&mut self, entry: UpdateEntry) {
-        let mut items = entry.items;
-        // Large/custom buffers are released; only these exact capacities are
-        // retained, so both vector counts and retained payload bytes are bounded.
-        let class = match items.capacity() {
-            1 => &mut self.singles,
-            6 => &mut self.sixes,
-            _ => return,
-        };
-        if class.len() < Self::MAX_PER_CLASS {
-            items.clear();
-            class.push(items);
-        }
-    }
-
-    pub(crate) fn neighbors_at(&mut self, pos: Pos) -> UpdateEntry {
-        trace_update("neighbors_at", pos);
-        self.entry(6, crate::pos::UPDATE_ORDER.into_iter()
-            .map(|dir| (pos.offset(dir), dir.opposite(), UpdateKind::Neighbor)))
-    }
-
-    pub(crate) fn neighbor_shapes(&mut self, pos: Pos) -> UpdateEntry {
-        for dir in crate::pos::UPDATE_SHAPE_ORDER {
-            trace_update("shape", pos.offset(dir));
-        }
-        self.entry(6, crate::pos::UPDATE_SHAPE_ORDER.into_iter()
-            .map(|dir| (pos.offset(dir), dir.opposite(), UpdateKind::Shape)))
-    }
-
-    pub(crate) fn own_shapes(&mut self, pos: Pos) -> UpdateEntry {
-        for _ in crate::pos::UPDATE_SHAPE_ORDER {
-            trace_update("shape", pos);
-        }
-        self.entry(6, crate::pos::UPDATE_SHAPE_ORDER.into_iter()
-            .map(|dir| (pos, dir, UpdateKind::Shape)))
-    }
-}
-
-/// Reusable eager notification payloads for the arena experiment.
-///
-/// Ranges never escape this owner: public `UpdateEntry` values remain owned
-/// vectors and may be inspected, cloned, or moved between contexts normally.
-#[cfg(feature = "experiment-update-arena")]
-#[derive(Default)]
-pub struct UpdateArena {
-    payload: Vec<(Pos, Dir, UpdateKind)>,
-    added: Vec<ArenaFrame>,
-    pending: Vec<ArenaFrame>,
-    singles: Vec<usize>,
-    sixes: Vec<usize>,
-    // Only audited vanilla-wire neighbour callbacks hide native batches here.
-    // Custom callbacks retain the observable public TickCtx::updates vector.
-    native: bool,
-    #[cfg(test)]
-    native_batches: usize,
-}
-
-#[cfg(feature = "experiment-update-arena")]
-#[derive(Clone, Copy, Debug)]
-struct ArenaFrame {
-    start: usize,
-    len: usize,
-    cursor: usize,
-}
-
-#[cfg(feature = "experiment-update-arena")]
-impl std::fmt::Debug for UpdateArena {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("UpdateArena")
-    }
-}
-
-#[cfg(feature = "experiment-update-arena")]
-impl UpdateArena {
-    const RETAIN_PAYLOAD: usize = 65_536;
-    const RETAIN_FRAMES: usize = 8_192;
-
-    #[cfg(test)]
-    pub(crate) fn native_batches(&self) -> usize { self.native_batches }
-
-    fn store(&mut self, len: usize, items: impl IntoIterator<Item = (Pos, Dir, UpdateKind)>) -> ArenaFrame {
-        let class = if len == 1 { 1 } else if len <= 6 { 6 } else { len };
-        let recycled = match class {
-            1 => self.singles.pop(),
-            6 => self.sixes.pop(),
-            _ => None,
-        };
-        let start = if let Some(start) = recycled {
-            for (slot, item) in self.payload[start..start + len].iter_mut().zip(items) {
-                *slot = item;
-            }
-            start
-        } else {
-            let start = self.payload.len();
-            self.payload.extend(items);
-            debug_assert_eq!(self.payload.len(), start + len);
-            // A five-item batch shares the six-slot class. Padding is never read.
-            self.payload.resize(start + class, (Pos::new(0, 0, 0), Dir::Down, UpdateKind::Neighbor));
-            start
-        };
-        ArenaFrame { start, len, cursor: 0 }
-    }
-
-    fn import_added(&mut self, entries: &mut Vec<UpdateEntry>) {
-        for mut entry in entries.drain(..) {
-            let mut buf = smallvec::SmallVec::<[(Pos, Dir, UpdateKind); 6]>::new();
-            while let Some(item) = entry.next() {
-                buf.push(item);
-            }
-            if buf.is_empty() { continue; }
-            let frame = self.store(buf.len(), buf);
-            self.added.push(frame);
-        }
-    }
-
-    fn import_pending(&mut self, entries: &mut Vec<UpdateEntry>) {
-        for mut entry in entries.drain(..) {
-            let mut buf = smallvec::SmallVec::<[(Pos, Dir, UpdateKind); 6]>::new();
-            while let Some(item) = entry.next() {
-                buf.push(item);
-            }
-            if buf.is_empty() { continue; }
-            let frame = self.store(buf.len(), buf);
-            self.pending.push(frame);
-        }
-    }
-
-    fn enqueue(&mut self, public: &mut Vec<UpdateEntry>, len: usize,
-        items: impl IntoIterator<Item = (Pos, Dir, UpdateKind)>) {
-        // Public/custom pushes interleaved between native helpers keep their
-        // original position in addedThisLayer.
-        self.import_added(public);
-        #[cfg(test)]
-        { self.native_batches += 1; }
-        if len != 0 {
-            let frame = self.store(len, items);
-            self.added.push(frame);
-        }
-    }
-
-    fn next(&mut self, public: &mut Vec<UpdateEntry>) -> Option<(Pos, Dir, UpdateKind)> {
-        self.import_added(public);
-        while let Some(frame) = self.added.pop() { self.pending.push(frame); }
-        loop {
-            let top = self.pending.last_mut()?;
-            if top.cursor < top.len {
-                let item = self.payload[top.start + top.cursor];
-                top.cursor += 1;
-                return Some(item);
-            }
-            let done = self.pending.pop().unwrap();
-            match done.len {
-                1 => self.singles.push(done.start),
-                2..=6 => self.sixes.push(done.start),
-                _ => {}
-            }
-        }
-    }
-
-    fn reset(&mut self) {
-        self.native = false;
-        self.payload.clear();
-        self.added.clear();
-        self.pending.clear();
-        self.singles.clear();
-        self.sixes.clear();
-        if self.payload.capacity() > Self::RETAIN_PAYLOAD { self.payload = Vec::new(); }
-        if self.added.capacity() > Self::RETAIN_FRAMES { self.added = Vec::new(); }
-        if self.pending.capacity() > Self::RETAIN_FRAMES { self.pending = Vec::new(); }
-        if self.singles.capacity() > Self::RETAIN_FRAMES { self.singles = Vec::new(); }
-        if self.sixes.capacity() > Self::RETAIN_FRAMES { self.sixes = Vec::new(); }
-    }
-
-    fn neighbors_at(&mut self, public: &mut Vec<UpdateEntry>, pos: Pos) {
-        trace_update("neighbors_at", pos);
-        self.enqueue(public, 6, crate::pos::UPDATE_ORDER.into_iter()
-            .map(|dir| (pos.offset(dir), dir.opposite(), UpdateKind::Neighbor)));
-    }
-
-    fn neighbor_shapes(&mut self, public: &mut Vec<UpdateEntry>, pos: Pos) {
-        for dir in crate::pos::UPDATE_SHAPE_ORDER { trace_update("shape", pos.offset(dir)); }
-        self.enqueue(public, 6, crate::pos::UPDATE_SHAPE_ORDER.into_iter()
-            .map(|dir| (pos.offset(dir), dir.opposite(), UpdateKind::Shape)));
-    }
-
-    fn own_shapes(&mut self, public: &mut Vec<UpdateEntry>, pos: Pos) {
-        for _ in crate::pos::UPDATE_SHAPE_ORDER { trace_update("shape", pos); }
-        self.enqueue(public, 6, crate::pos::UPDATE_SHAPE_ORDER.into_iter()
-            .map(|dir| (pos, dir, UpdateKind::Shape)));
-    }
-}
 
 /// `MC_TICK_TRACE_UPDATES=1` — every neighbour update the engine asks for.
 ///
@@ -487,67 +233,6 @@ pub(crate) fn trace_write(kind: &str, pos: Pos, states: &StateRegistry, to: Stat
     }
 }
 
-#[cfg(feature = "experiment-update-pool")]
-impl UpdateEntry {
-    /// An entry dispatching `items` in order.
-    pub fn new(items: Vec<(Pos, Dir, UpdateKind)>) -> Self {
-        Self { items, cursor: 0 }
-    }
-
-    /// A single-item notification entry.
-    pub(crate) fn single(pos: Pos, from: Dir, kind: UpdateKind) -> Self {
-        Self::new(vec![(pos, from, kind)])
-    }
-
-    /// One `updateNeighborsAt(pos)`: the six neighbours in `UPDATE_ORDER`.
-    pub fn neighbors_at(pos: Pos) -> Self {
-        trace_update("neighbors_at", pos);
-        Self::new(
-            crate::pos::UPDATE_ORDER
-                .iter()
-                .map(|dir| (pos.offset(*dir), dir.opposite(), UpdateKind::Neighbor))
-                .collect(),
-        )
-    }
-
-    /// One `updateNeighbourShapes(pos)`: the six neighbours in
-    /// `UPDATE_SHAPE_ORDER`, each hearing a shape update from this side.
-    pub fn neighbor_shapes(pos: Pos) -> Self {
-        for dir in crate::pos::UPDATE_SHAPE_ORDER {
-            trace_update("shape", pos.offset(dir));
-        }
-        Self::new(
-            crate::pos::UPDATE_SHAPE_ORDER
-                .iter()
-                .map(|dir| (pos.offset(*dir), dir.opposite(), UpdateKind::Shape))
-                .collect(),
-        )
-    }
-
-    /// `updateFromNeighbourShapes(pos)`: the block at `pos` hears a shape
-    /// update from every side, in `UPDATE_SHAPE_ORDER`.
-    pub fn own_shapes(pos: Pos) -> Self {
-        for _ in crate::pos::UPDATE_SHAPE_ORDER {
-            trace_update("shape", pos);
-        }
-        Self::new(
-            crate::pos::UPDATE_SHAPE_ORDER
-                .iter()
-                .map(|dir| (pos, *dir, UpdateKind::Shape))
-                .collect(),
-        )
-    }
-
-    /// The next notification, if any.
-    #[inline]
-    pub fn next(&mut self) -> Option<(Pos, Dir, UpdateKind)> {
-        let item = self.items.get(self.cursor).copied();
-        self.cursor += 1;
-        item
-    }
-}
-
-#[cfg(not(feature = "experiment-update-pool"))]
 impl UpdateEntry {
     /// An entry dispatching `items` in order.
     pub fn new(items: Vec<(Pos, Dir, UpdateKind)>) -> Self {
@@ -894,23 +579,12 @@ pub struct TickCtx<'a> {
     /// each single notification, which is what makes cascades depth-first in
     /// call order without any re-entrant dispatch.
     pub updates: &'a mut Vec<UpdateEntry>,
-    /// Reusable batch storage remains available while `drain` is taken, so
-    /// callbacks can enqueue nested work without sharing an in-flight vector.
-    #[cfg(feature = "experiment-update-pool")]
-    pub update_pool: &'a mut UpdatePool,
-    /// Private-range storage for the default-off eager arena experiment.
-    #[cfg(feature = "experiment-update-arena")]
-    pub update_arena: &'a mut UpdateArena,
 }
 
 impl<'a> TickCtx<'a> {
     // Run one batch in-place until a handler pushes a nested batch. The
     // remaining directions must then resume *after* the nested work. A
     // callback may also grow the world, invalidating the cell strides.
-    #[cfg(not(any(
-        feature = "experiment-update-pool",
-        feature = "experiment-update-arena"
-    )))]
     #[inline(always)]
     fn notify_batch<const SHAPE: bool>(
         &mut self,
@@ -976,7 +650,6 @@ impl<'a> TickCtx<'a> {
     ///
     /// Re-entrant calls are no-ops that leave the entries queued, which is what
     /// vanilla's `count` guard does inside `CollectingNeighborUpdater`.
-    #[cfg(not(feature = "experiment-update-arena"))]
     pub fn drain(&mut self) {
         // Vanilla's `maxChainedNeighborUpdates`: a circuit that keeps
         // re-notifying itself reports rather than hangs.
@@ -990,7 +663,6 @@ impl<'a> TickCtx<'a> {
         };
         let trace_notify = crate::diagnostics::trace_notify_enabled();
         let fast_path = pump.upd_log.is_none() && !trace_notify;
-        #[cfg(not(feature = "experiment-update-pool"))]
         let air_inert = table.flags_of(StateId::AIR) & FLAG_INERT != 0;
         let mut delivered = 0usize;
         loop {
@@ -999,7 +671,6 @@ impl<'a> TickCtx<'a> {
             while let Some(entry) = self.updates.pop() {
                 pump.pending.push(entry);
             }
-            #[cfg(not(feature = "experiment-update-pool"))]
             // Near the cascade limit and at world borders, fall through to
             // the one-at-a-time path with exact accounting and air semantics.
             if fast_path && delivered <= MAX_UPDATE_CASCADE - 6 {
@@ -1101,9 +772,6 @@ impl<'a> TickCtx<'a> {
                 break;
             };
             let Some((pos, from, kind)) = top.next() else {
-                #[cfg(feature = "experiment-update-pool")]
-                self.update_pool.recycle(pump.pending.pop().unwrap());
-                #[cfg(not(feature = "experiment-update-pool"))]
                 pump.pending.pop();
                 continue;
             };
@@ -1151,72 +819,6 @@ impl<'a> TickCtx<'a> {
                 pump.unknown_seen.push(state);
             }
         }
-        self.drain = Some(pump);
-    }
-
-    /// Deliver queued updates depth-first using reusable arena storage.
-    /// Re-entrant calls leave new updates queued for the active drain.
-    #[cfg(feature = "experiment-update-arena")]
-    pub fn drain(&mut self) {
-        // Vanilla's `maxChainedNeighborUpdates`: a circuit that keeps
-        // re-notifying itself reports rather than hangs.
-        const MAX_UPDATE_CASCADE: usize = 1_000_000;
-        let Some(mut pump) = self.drain.take() else {
-            return;
-        };
-        let Some(table) = self.behaviours else {
-            self.drain = Some(pump);
-            return;
-        };
-        self.update_arena.native = false;
-        self.update_arena.import_pending(pump.pending);
-        let mut delivered = 0usize;
-        while let Some((pos, from, kind)) = self.update_arena.next(self.updates) {
-            delivered += 1;
-            if delivered > MAX_UPDATE_CASCADE {
-                self.updates.clear();
-                pump.pending.clear();
-                break;
-            }
-            let state = self.world.get(pos);
-            // Recorded before the behaviour lookup, so a notification landing on
-            // air or on an unregistered block still shows up: the question a
-            // propagation view answers is "what did the update reach", not
-            // "what reacted to it".
-            if let Some(log) = pump.upd_log.as_deref_mut() {
-                let tick = self.tick;
-                let seq = match log.last() {
-                    Some(last) if last.tick == tick => last.seq + 1,
-                    _ => 0,
-                };
-                log.push(UpdateRecord {
-                    tick,
-                    seq,
-                    pos,
-                    from,
-                    kind,
-                    phase: pump.phase,
-                    state,
-                });
-            }
-            if let Some(filter) = crate::diagnostics::var_os("MC_TICK_TRACE_NOTIFY") {
-                let filter = filter.to_string_lossy().to_string();
-                let key = format!("{},{},{}", pos.x, pos.y, pos.z);
-                if filter.split(';').any(|want| want.trim() == key) {
-                    eprintln!(
-                        "[t{}] notify ({key}) {kind:?} from {from:?}  {}",
-                        self.tick,
-                        self.states.descriptor(state).unwrap_or("minecraft:air")
-                    );
-                }
-            }
-            self.update_arena.native = kind == UpdateKind::Neighbor
-                && table.arena_wires.get(state.raw() as usize).copied().unwrap_or(false);
-            if !table.dispatch_update(state, self, pos, from, kind) && state != StateId::AIR {
-                pump.unknown_seen.push(state);
-            }
-        }
-        self.update_arena.reset();
         self.drain = Some(pump);
     }
 
@@ -1330,16 +932,7 @@ impl<'a> TickCtx<'a> {
 
     /// Queue one `updateNeighborsAt(pos)` entry.
     pub fn update_neighbors_at(&mut self, pos: Pos) {
-        #[cfg(feature = "experiment-update-arena")]
-        if self.update_arena.native {
-            self.update_arena.neighbors_at(self.updates, pos);
-            return;
-        }
-        #[cfg(feature = "experiment-update-pool")]
-        let entry = self.update_pool.neighbors_at(pos);
-        #[cfg(not(feature = "experiment-update-pool"))]
-        let entry = UpdateEntry::neighbors_at(pos);
-        self.updates.push(entry);
+        self.updates.push(UpdateEntry::neighbors_at(pos));
     }
 
     /// Queue one `updateNeighbourShapes(pos)` entry.
@@ -1349,52 +942,17 @@ impl<'a> TickCtx<'a> {
     /// carries `UPDATE_KNOWN_SHAPE` and so says nothing, and the shape pass is
     /// then run over them by hand.
     pub fn update_neighbour_shapes(&mut self, pos: Pos) {
-        #[cfg(feature = "experiment-update-arena")]
-        if self.update_arena.native {
-            self.update_arena.neighbor_shapes(self.updates, pos);
-            return;
-        }
-        #[cfg(feature = "experiment-update-pool")]
-        let entry = self.update_pool.neighbor_shapes(pos);
-        #[cfg(not(feature = "experiment-update-pool"))]
-        let entry = UpdateEntry::neighbor_shapes(pos);
-        self.updates.push(entry);
+        self.updates.push(UpdateEntry::neighbor_shapes(pos));
     }
 
     /// `updateNeighborsAtExceptFromFacing`: the same entry minus one side.
     pub fn update_neighbors_except(&mut self, pos: Pos, skip: Dir) {
-        #[cfg(feature = "experiment-update-arena")]
-        if self.update_arena.native {
-            self.update_arena.enqueue(self.updates, 5, crate::pos::UPDATE_ORDER.into_iter()
-                .filter(|dir| *dir != skip)
-                .map(|dir| (pos.offset(dir), dir.opposite(), UpdateKind::Neighbor)));
-            return;
-        }
-        #[cfg(feature = "experiment-update-pool")]
-        let entry = self.update_pool.entry(
-            6,
-            crate::pos::UPDATE_ORDER
-                .into_iter()
-                .filter(|dir| *dir != skip)
-                .map(|dir| (pos.offset(dir), dir.opposite(), UpdateKind::Neighbor)),
-        );
-        #[cfg(not(feature = "experiment-update-pool"))]
-        let entry = UpdateEntry::neighbors_except(pos, skip);
-        self.updates.push(entry);
+        self.updates.push(UpdateEntry::neighbors_except(pos, skip));
     }
 
     /// `updateFromNeighbourShapes(pos)`.
     pub fn update_self_shapes(&mut self, pos: Pos) {
-        #[cfg(feature = "experiment-update-arena")]
-        if self.update_arena.native {
-            self.update_arena.own_shapes(self.updates, pos);
-            return;
-        }
-        #[cfg(feature = "experiment-update-pool")]
-        let entry = self.update_pool.own_shapes(pos);
-        #[cfg(not(feature = "experiment-update-pool"))]
-        let entry = UpdateEntry::own_shapes(pos);
-        self.updates.push(entry);
+        self.updates.push(UpdateEntry::own_shapes(pos));
     }
 
     /// Queue a single notification (`level.neighborChanged` directly).
@@ -1404,16 +962,7 @@ impl<'a> TickCtx<'a> {
     }
 
     fn enqueue_one(&mut self, pos: Pos, from: Dir, kind: UpdateKind) {
-        #[cfg(feature = "experiment-update-arena")]
-        if self.update_arena.native {
-            self.update_arena.enqueue(self.updates, 1, [(pos, from, kind)]);
-            return;
-        }
-        #[cfg(feature = "experiment-update-pool")]
-        let entry = self.update_pool.entry(1, [(pos, from, kind)]);
-        #[cfg(not(feature = "experiment-update-pool"))]
-        let entry = UpdateEntry::single(pos, from, kind);
-        self.updates.push(entry);
+        self.updates.push(UpdateEntry::single(pos, from, kind));
     }
 
     /// Set the state at `pos` and notify its six neighbours.
@@ -2302,8 +1851,6 @@ pub struct BehaviourTable {
     flags: Vec<u16>,
     /// Whether any registered state implements `ticks_as_block_entity`.
     any_tickers: bool,
-    #[cfg(feature = "experiment-update-arena")]
-    arena_wires: Vec<bool>,
     /// States seen with no behaviour, in a deterministic order.
     ///
     /// Interior mutability is avoided on purpose — recording goes through
@@ -2321,8 +1868,6 @@ impl BehaviourTable {
             entries: Vec::new(),
             flags: Vec::new(),
             any_tickers: false,
-            #[cfg(feature = "experiment-update-arena")]
-            arena_wires: Vec::new(),
             unknown: BTreeSet::new(),
         };
         table.register_inert(StateId::AIR, Inert::new("air"));
@@ -2373,11 +1918,6 @@ impl BehaviourTable {
             self.entries.resize_with(index + 1, || None);
             self.flags.resize(index + 1, 0);
         }
-        #[cfg(feature = "experiment-update-arena")]
-        {
-            self.arena_wires.resize(self.entries.len(), false);
-            self.arena_wires[index] = false;
-        }
         if flags & FLAG_TICKER != 0 {
             self.any_tickers = true;
         }
@@ -2399,8 +1939,6 @@ impl BehaviourTable {
             RegisteredBehaviour::VanillaWire(wire),
             FLAG_REGISTERED | FLAG_INDIRECT_SHAPES | FLAG_HAS_ON_REMOVED,
         );
-        #[cfg(feature = "experiment-update-arena")]
-        { self.arena_wires[state.raw() as usize] = true; }
     }
 
     pub(crate) fn register_vanilla_repeater(
@@ -2797,11 +2335,6 @@ impl BehaviourTable {
             .map(RegisteredBehaviour::as_behaviour)
     }
 
-    #[cfg(all(test, feature = "experiment-update-arena"))]
-    pub(crate) fn disable_arena_for_test(&mut self) {
-        self.arena_wires.fill(false);
-    }
-
     /// Whether `state` has a behaviour.
     pub fn is_registered(&self, state: StateId) -> bool {
         self.get(state).is_some()
@@ -2909,7 +2442,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "experiment-wire-dispatch")]
     #[test]
     fn typed_registration_is_explicit_replaceable_and_send_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
@@ -3032,10 +2564,6 @@ mod tests {
         let mut events = EventQueue::new();
         let states = StateRegistry::new();
         let mut ctx = TickCtx {
-            #[cfg(feature = "experiment-update-arena")]
-            update_arena: &mut crate::behaviour::UpdateArena::default(),
-            #[cfg(feature = "experiment-update-pool")]
-            update_pool: &mut crate::behaviour::UpdatePool::default(),
             drain: None,
             behaviours: None,
             world: &mut world,
@@ -3073,10 +2601,6 @@ mod tests {
         let mut events = EventQueue::new();
         let states = StateRegistry::new();
         let mut ctx = TickCtx {
-            #[cfg(feature = "experiment-update-arena")]
-            update_arena: &mut crate::behaviour::UpdateArena::default(),
-            #[cfg(feature = "experiment-update-pool")]
-            update_pool: &mut crate::behaviour::UpdatePool::default(),
             drain: None,
             behaviours: None,
             world: &mut world,
@@ -3106,160 +2630,5 @@ mod tests {
 
         assert_eq!(ticks.next_due(), Some(12), "delay is relative to ctx.tick");
         assert_eq!(events.len(), 1);
-    }
-}
-
-#[cfg(all(test, feature = "experiment-update-pool"))]
-mod update_pool_tests {
-    use super::*;
-
-    #[test]
-    fn eager_batches_match_and_reuse_only_completed_storage() {
-        let mut pool = UpdatePool::default();
-        let pos = Pos::new(-3, 7, -9);
-        let first = pool.neighbors_at(pos);
-        assert_eq!(first, UpdateEntry::neighbors_at(pos));
-        let first_address = first.items.as_ptr();
-        let suspended = pool.neighbor_shapes(pos);
-        assert_eq!(suspended, UpdateEntry::neighbor_shapes(pos));
-        assert_ne!(first_address, suspended.items.as_ptr());
-        pool.recycle(first);
-        let reused = pool.own_shapes(pos);
-        assert_eq!(reused, UpdateEntry::own_shapes(pos));
-        assert_eq!(first_address, reused.items.as_ptr());
-        assert_eq!(suspended, UpdateEntry::neighbor_shapes(pos));
-    }
-
-    #[test]
-    fn custom_entries_and_excess_capacity_cannot_grow_the_pool_unboundedly() {
-        let mut pool = UpdatePool::default();
-        let item = (Pos::new(0, 0, 0), Dir::Up, UpdateKind::Neighbor);
-        for _ in 0..UpdatePool::MAX_PER_CLASS + 20 {
-            pool.recycle(UpdateEntry::new(vec![item]));
-            pool.recycle(UpdateEntry::new(vec![item; 6]));
-        }
-        assert_eq!(pool.retained_buffers(), 2 * UpdatePool::MAX_PER_CLASS);
-        pool.recycle(UpdateEntry::new(vec![item; 100]));
-        let mut empty_large = Vec::with_capacity(10_000);
-        empty_large.push(item);
-        pool.recycle(UpdateEntry::new(empty_large));
-        assert_eq!(pool.retained_buffers(), 2 * UpdatePool::MAX_PER_CLASS);
-        let mut one = pool.entry(1, [item]);
-        assert_eq!(one.next(), Some(item));
-        assert_eq!(one.next(), None, "recycled vectors must not retain old items");
-    }
-}
-
-#[cfg(all(test, feature = "experiment-update-arena"))]
-mod update_arena_tests {
-    use super::*;
-
-    fn item(id: i32) -> (Pos, Dir, UpdateKind) {
-        (Pos::new(id, -2, 3), Dir::Down, UpdateKind::Neighbor)
-    }
-
-    fn reference_next(added: &mut Vec<UpdateEntry>, pending: &mut Vec<UpdateEntry>)
-        -> Option<(Pos, Dir, UpdateKind)> {
-        while let Some(entry) = added.pop() { pending.push(entry); }
-        loop {
-            if let Some(item) = pending.last_mut()?.next() { return Some(item); }
-            pending.pop();
-        }
-    }
-
-    #[test]
-    fn nested_native_custom_native_batches_keep_depth_first_order() {
-        let mut arena = UpdateArena::default();
-        let mut public = Vec::new();
-        arena.enqueue(&mut public, 2, [item(0), item(1)]);
-        assert_eq!(arena.next(&mut public), Some(item(0)));
-        // A nested callback emits native, public/custom, then native batches.
-        arena.enqueue(&mut public, 1, [item(2)]);
-        public.push(UpdateEntry::new(vec![item(3), item(4)]));
-        arena.enqueue(&mut public, 1, [item(5)]);
-        assert_eq!(arena.next(&mut public), Some(item(2)));
-        arena.enqueue(&mut public, 1, [item(6)]);
-        let mut delivered = vec![0, 2];
-        while let Some((pos, _, _)) = arena.next(&mut public) { delivered.push(pos.x); }
-        assert_eq!(delivered, [0, 2, 6, 3, 4, 5, 1]);
-        assert!(public.is_empty());
-        assert_eq!(arena.payload.len(), 15, "nested live ranges must not overwrite parents");
-    }
-
-    #[test]
-    fn public_clones_partial_cursors_large_entries_and_reset_keep_owned_semantics() {
-        let mut original = UpdateEntry::new((0..100).map(item).collect());
-        assert_eq!(original.next(), Some(item(0)));
-        let mut cloned = original.clone();
-        let mut arena = UpdateArena::default();
-        let mut public = vec![original];
-        assert_eq!(arena.next(&mut public), Some(item(1)));
-        // Aborting with suspended ranges cannot invalidate an external clone.
-        arena.reset();
-        assert_eq!(cloned.next(), Some(item(1)));
-        public.push(cloned);
-        for id in 2..100 { assert_eq!(arena.next(&mut public), Some(item(id))); }
-        assert_eq!(arena.next(&mut public), None);
-        arena.reset();
-        public.push(UpdateEntry::new((0..UpdateArena::RETAIN_PAYLOAD + 1).map(|n| item(n as i32)).collect()));
-        assert_eq!(arena.next(&mut public), Some(item(0)));
-        arena.reset();
-        assert_eq!(arena.payload.capacity(), 0, "large custom batches are not retained");
-        arena.enqueue(&mut public, 1, [item(123)]);
-        assert_eq!(arena.next(&mut public), Some(item(123)));
-        assert_eq!(arena.next(&mut public), None);
-    }
-
-    #[test]
-    fn randomized_interleaved_batches_match_the_original_stack_machine() {
-        let mut arena = UpdateArena::default();
-        let mut public = Vec::new();
-        let mut added = Vec::new();
-        let mut pending = Vec::new();
-        let mut seed = 0x468ace13u32;
-        let mut next = || { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; seed };
-        let mut sequence = 0;
-        // Include an already partially-consumed external pending stack.
-        let mut old = UpdateEntry::new(vec![item(-3), item(-2), item(-1)]);
-        old.next();
-        pending.push(old.clone());
-        arena.import_pending(&mut vec![old]);
-        for _ in 0..1500 {
-            for _ in 0..next() % 3 {
-                let len = (next() % 24) as usize;
-                let items: Vec<_> = (0..len).map(|_| { sequence += 1; item(sequence) }).collect();
-                if next() & 1 == 0 {
-                    arena.enqueue(&mut public, len, items.iter().copied());
-                    added.push(UpdateEntry::new(items));
-                } else {
-                    let mut entry = UpdateEntry::new(items);
-                    if next() & 1 == 0 { entry.next(); }
-                    public.push(entry.clone());
-                    added.push(entry);
-                }
-            }
-            assert_eq!(arena.next(&mut public), reference_next(&mut added, &mut pending));
-        }
-        loop {
-            let expected = reference_next(&mut added, &mut pending);
-            assert_eq!(arena.next(&mut public), expected);
-            if expected.is_none() { break; }
-        }
-        arena.reset();
-        assert!(arena.pending.is_empty() && arena.added.is_empty() && arena.payload.is_empty());
-        eprintln!("arena frame bytes={} public UpdateEntry bytes={}",
-            std::mem::size_of::<ArenaFrame>(), std::mem::size_of::<UpdateEntry>());
-    }
-
-    #[test]
-    fn public_registration_removes_the_trusted_wire_marker() {
-        let mut table = BehaviourTable::new();
-        let state = StateId(7);
-        table.register_vanilla_wire(state, crate::wire::Wire {
-            power_level: 0, rules: std::sync::Arc::new(crate::vanilla::VanillaRules::default()),
-        });
-        assert!(table.arena_wires[7]);
-        table.register(state, Box::new(Inert::new("replacement")));
-        assert!(!table.arena_wires[7]);
     }
 }

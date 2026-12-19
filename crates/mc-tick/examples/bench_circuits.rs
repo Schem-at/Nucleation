@@ -130,12 +130,6 @@ fn prepare(case: &str) -> Simulation {
 
 fn recording(sim: &mut Simulation, case: &str, verify: bool) {
     if case == "hipster_unrecorded" {
-        // The same harness builds against released master without backporting
-        // engine APIs. Master cannot disable ordinary recording; never silently
-        // report a recorded run as the unrecorded workload.
-        #[cfg(bench_master)]
-        panic!("hipster_unrecorded is unavailable in the master-compatible harness");
-        #[cfg(not(bench_master))]
         sim.discard_recording();
     } else if case == "hipster_timeline" {
         sim.record_timeline();
@@ -253,8 +247,7 @@ fn hash_tick(hash: &mut blake3::Hasher, sim: &Simulation) {
 }
 
 fn verify(cases: &[&str]) {
-    for &case in cases.iter().filter(|&&c| c != "hipster_load"
-        && !(cfg!(bench_master) && c == "hipster_unrecorded")) {
+    for &case in cases.iter().filter(|&&c| c != "hipster_load") {
         let mut sim = prepare(case);
         recording(&mut sim, case, true);
         let ticks = if case.starts_with("hipster") {

@@ -11,6 +11,8 @@
 //! they interned without behaviours and the redstone block did nothing. The
 //! timings were stable, plausible and meaningless.
 
+#![allow(missing_docs)]
+
 use std::time::{Duration, Instant};
 
 use criterion::{criterion_group, criterion_main, BatchSize, Criterion};

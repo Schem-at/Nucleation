@@ -1,0 +1,1057 @@
+//! The simulation driver: the phase walk and the control surface.
+//!
+//! This is the crate's public face. It owns the world and the queues, walks the
+//! ten phases in order, and offers the controls the product needs: step, run,
+//! reset, checkpoint, restore.
+//!
+//! No block behaviour lives here. Behaviour arrives in a later phase of the
+//! project via a registry; this module's job is to be the thing whose ordering
+//! is already right when that happens.
+
+#[path = "../eggs.rs"]
+mod eggs;
+#[path = "../falling.rs"]
+pub(crate) mod falling;
+#[path = "../loaded_tickers.rs"]
+mod loaded_tickers;
+#[cfg(feature = "live-wire-plans")]
+#[path = "../transitions.rs"]
+mod transitions;
+#[cfg(feature = "live-wire-plans")]
+pub use transitions::{TransitionRunner, TransitionStats};
+
+mod checkpoint;
+mod entities;
+mod phases;
+#[cfg(test)]
+mod tests;
+use crate::behaviour::{BehaviourTable, BlockChange, PendingMove};
+use crate::phase::Phase;
+
+/// Whether a state descriptor names a comparator.
+fn is_comparator(descriptor: &str) -> bool {
+    crate::state::block_name(descriptor) == "minecraft:comparator"
+}
+
+use crate::pos::{Bounds, Dir, Pos};
+use crate::schedule::{BlockEvent, EventQueue, TickPriority, TickQueue};
+use crate::state::{StateId, StateRegistry};
+use crate::world::World;
+
+/// How many times the block-events phase may chain within one tick before the
+/// simulation gives up.
+///
+/// Events legitimately enqueue further events, so the phase loops until a drain
+/// comes back empty. A contraption bug — or a bug of ours — could make that
+/// never happen, and hanging is a worse failure than reporting. The number is
+/// generous enough that no real build should reach it.
+const MAX_EVENT_CHAIN: usize = 1024;
+
+#[derive(Default)]
+struct MovingPhaseScratch {
+    due: Vec<PendingMove>,
+    due_ticks: Vec<crate::schedule::ScheduledTick>,
+}
+
+impl std::fmt::Debug for MovingPhaseScratch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Reusable allocation capacity is not simulation state.
+        f.write_str("MovingPhaseScratch")
+    }
+}
+
+/// One recorded entity observation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EntityEvent {
+    /// The entity moved (or first appeared).
+    Moved {
+        /// Trace-stable id.
+        id: u32,
+        /// e.g. `minecraft:item`.
+        entity_type: String,
+        /// Position after the tick.
+        pos: [f64; 3],
+        /// Velocity after the tick.
+        velocity: [f64; 3],
+    },
+    /// The entity left the world.
+    Removed {
+        /// Trace-stable id.
+        id: u32,
+    },
+}
+
+/// Per-phase copy of a moving body's obstacle, in body iteration order.
+/// A passenger only needs its box recomputed when its own cart moves.
+struct CartObstacle {
+    body: usize,
+    vehicle: Option<u32>,
+    bounds: Option<crate::piston::ShapeBox>,
+}
+
+/// The simulation's world as item physics sees it.
+struct SimCollision<'a> {
+    world: &'a World,
+    solidity: &'a [bool],
+    frictions: &'a [f32],
+    heights: &'a [f32],
+    shapes: &'a [crate::collision::Shape],
+    physics_origin: [f64; 3],
+    webs: &'a [bool],
+    water_kinds: &'a [Option<crate::fluid::WaterKind>],
+    bubble_kinds: &'a [Option<bool>],
+    rails: &'a [Option<crate::minecart::Rail>],
+    conductors: &'a [bool],
+}
+
+impl crate::entity::CollisionWorld for SimCollision<'_> {
+    fn is_solid(&self, pos: Pos) -> bool {
+        let state = self.world.get(pos);
+        self.solidity
+            .get(state.raw() as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+    fn friction(&self, pos: Pos) -> f32 {
+        let state = self.world.get(pos);
+        self.frictions
+            .get(state.raw() as usize)
+            .copied()
+            .unwrap_or(0.6)
+    }
+    fn water(&self, pos: Pos) -> Option<crate::fluid::WaterKind> {
+        let state = self.world.get(pos);
+        self.water_kinds
+            .get(state.raw() as usize)
+            .copied()
+            .flatten()
+    }
+    fn bubble(&self, pos: Pos) -> Option<bool> {
+        let state = self.world.get(pos);
+        self.bubble_kinds
+            .get(state.raw() as usize)
+            .copied()
+            .flatten()
+    }
+    fn is_air(&self, pos: Pos) -> bool {
+        self.world.get(pos) == StateId::AIR
+    }
+    fn solid_height(&self, pos: Pos) -> f64 {
+        let state = self.world.get(pos);
+        f64::from(
+            self.heights
+                .get(state.raw() as usize)
+                .copied()
+                .unwrap_or(1.0),
+        )
+    }
+    fn legacy_cart_physics(&self) -> bool {
+        !self.shapes.is_empty()
+    }
+    fn physics_origin(&self) -> [f64; 3] {
+        self.physics_origin
+    }
+    fn movement_factor(&self, pos: [f64; 3]) -> f64 {
+        if !self.shapes.is_empty() {
+            for y in [pos[1], pos[1] - 0.5000001] {
+                let cell = Pos::new(
+                    pos[0].floor() as i32,
+                    y.floor() as i32,
+                    pos[2].floor() as i32,
+                );
+                if self
+                    .shapes
+                    .get(self.world.get(cell).raw() as usize)
+                    .is_some_and(|s| s.slow)
+                {
+                    return f64::from(0.4_f32);
+                }
+            }
+        }
+        1.0
+    }
+    fn has_partial_shapes(&self) -> bool {
+        !self.shapes.is_empty()
+    }
+    fn collision_slices(&self, pos: Pos, axis: usize) -> &[crate::piston::ShapeBox] {
+        let id = self.world.get(pos).raw() as usize;
+        self.shapes.get(id).map_or(&[], |shape| &shape.slices[axis])
+    }
+    fn is_web(&self, pos: Pos) -> bool {
+        let state = self.world.get(pos);
+        self.webs
+            .get(state.raw() as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+    fn rail(&self, pos: Pos) -> Option<crate::minecart::Rail> {
+        let state = self.world.get(pos);
+        self.rails.get(state.raw() as usize).copied().flatten()
+    }
+    fn is_conductor(&self, pos: Pos) -> bool {
+        let state = self.world.get(pos);
+        self.conductors
+            .get(state.raw() as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+}
+
+/// Why a run stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    /// The requested number of ticks completed.
+    Completed,
+    /// Nothing remained scheduled.
+    Quiescent,
+    /// The tick budget ran out before quiescence.
+    BudgetExhausted,
+    /// The block-events phase chained past [`MAX_EVENT_CHAIN`].
+    ///
+    /// Surfaced rather than swallowed: it means either a pathological build or a
+    /// defect in our event handling, and both need to be seen.
+    EventChainLimit,
+    /// An interaction encountered at runtime needs unimplemented behaviour.
+    /// See [`Simulation::refusal`] for the cause.
+    Unsupported,
+}
+
+/// One block a piston is currently carrying between two cells.
+///
+/// The presentable view of a [`PendingMove`] that has a
+/// [`Sweep`](crate::piston::Sweep): where it came from, what it looks like, and
+/// the tick window it occupies. See [`Simulation::moving_blocks`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MovingBlock {
+    /// The cell the block is travelling toward, and where it will be written.
+    pub to: Pos,
+    /// The cell it left, one step back along [`travel`](Self::travel).
+    ///
+    /// Given rather than left to the caller: a piston move is exactly one
+    /// block, but "exactly one block, backwards along the sweep" is the sort of
+    /// rule five bindings would each restate and one of them would get wrong.
+    pub from: Pos,
+    /// The state that lands at [`to`](Self::to) — the block being carried, not
+    /// the `moving_piston` placeholder standing in for it.
+    pub state: StateId,
+    /// The state to *draw* travelling, which is [`state`](Self::state) for
+    /// everything except a retracting piston's own square: there the body
+    /// stays where it is and a `piston_head` comes home, so what lands and
+    /// what moves are different blocks. See
+    /// [`PendingMove::carried`](crate::behaviour::PendingMove::carried).
+    ///
+    pub carried: StateId,
+    /// [`carried`](Self::carried) with a piston arm's `short=true`, or `None`
+    /// if it is not an arm.
+    ///
+    /// The game draws a moving head **shortened while it is within half a
+    /// block of its body** and full length beyond that — otherwise the shaft
+    /// visibly passes through the back of the piston as it comes home.
+    /// `PistonHeadRenderer` writes that as `SHORT = progress <= 0.5` when
+    /// extending and `SHORT = progress >= 0.5` when retracting: one rule read
+    /// from each end, since an extension travels away from the base and a
+    /// retraction back to it. Which form to use is the mover's call — it holds
+    /// the sub-tick progress — but the state is the engine's to name.
+    pub carried_short: Option<StateId>,
+    /// A state occupying [`to`](Self::to) for the duration of the move — the
+    /// retracting piston's body, and `None` for every other move, whose
+    /// destination is genuinely empty until it arrives.
+    pub remains: Option<StateId>,
+    /// The direction of travel.
+    pub travel: Dir,
+    /// Whether the piston is pushing (`true`) or pulling back (`false`).
+    pub extending: bool,
+    /// The tick the stroke was dispatched on.
+    pub started_on: u64,
+    /// The tick the block is written at [`to`](Self::to).
+    ///
+    /// A consumer animating the move should retire it here and not on a
+    /// wall-clock timer: the landing is the simulation's decision, and any
+    /// other clock will eventually disagree with it.
+    pub lands_on: u64,
+    /// Whether this is the piston's own square — the head sliding out of a base
+    /// that stays put, rather than a block being carried.
+    pub source_piston: bool,
+}
+
+/// A saved simulation state.
+///
+/// Opaque by design — a checkpoint is a value to hand back to
+/// [`Simulation::restore`], not something to inspect or mutate.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Checkpoint {
+    tick: u64,
+    tickers: Vec<Pos>,
+    world: World,
+    ticks: TickQueue,
+    fluids: TickQueue,
+    events: EventQueue,
+    moves: Vec<PendingMove>,
+    toggles: Vec<(Pos, u64)>,
+    comparator_out: std::collections::HashMap<Pos, u8>,
+    inventories: std::collections::HashMap<Pos, crate::inventory::Inventory>,
+    hopper_state: std::collections::HashMap<Pos, crate::behaviour::HopperState>,
+    command_powered: std::collections::HashMap<Pos, bool>,
+    item_entities: crate::entity::ItemEntities,
+    minecarts: Vec<crate::minecart::MinecartState>,
+    tnts: Vec<crate::explosion::PrimedTnt>,
+    bodies: Vec<crate::entity::EntityInstance>,
+}
+
+/// A controllable, deterministic simulation of a bounded region.
+///
+/// Not `Clone`: it owns trait-object behaviours, which cannot be duplicated
+/// meaningfully. Duplicating a *run* is what [`Checkpoint`] is for, and that
+/// carries the mutable state rather than the behaviour table — which is
+/// immutable once built anyway.
+#[derive(Debug)]
+pub struct Simulation {
+    registry: StateRegistry,
+    world: World,
+    ticks: TickQueue,
+    /// Scheduled fluid ticks — vanilla's separate queue, drained in
+    /// `Phase::FluidTicks`.
+    fluids: TickQueue,
+    events: EventQueue,
+    behaviours: BehaviourTable,
+    /// States encountered during a tick with no registered behaviour.
+    ///
+    /// Accumulated during dispatch, where the table cannot be mutated, and folded
+    /// back in by [`Simulation::unknown_report`].
+    unknown_seen: Vec<StateId>,
+    /// Entries queued during the current dispatch (`addedThisLayer`).
+    updates: Vec<crate::behaviour::UpdateEntry>,
+    /// The collector's stack of in-flight entries (`CollectingNeighborUpdater`).
+    pending: Vec<crate::behaviour::UpdateEntry>,
+    /// Deferred writes awaiting their block-entities phase.
+    moves: Vec<PendingMove>,
+    moving_phase_scratch: MovingPhaseScratch,
+    /// Torch toggle history for burnout, pruned as it ages out.
+    toggles: Vec<(Pos, u64)>,
+    /// Stored comparator output strengths; vanilla's ComparatorBlockEntity.
+    comparator_out: std::collections::HashMap<Pos, u8>,
+    /// Container contents by position; vanilla's inventory block entities.
+    inventories: std::collections::HashMap<Pos, crate::inventory::Inventory>,
+    /// Every position holding a block entity, contents modelled or not.
+    block_entities: std::collections::HashSet<Pos>,
+    /// Per-hopper cooldown and tick bookkeeping.
+    hopper_state: std::collections::HashMap<Pos, crate::behaviour::HopperState>,
+    /// Command-block programs by position — see [`Simulation::set_command`].
+    commands: std::collections::HashMap<Pos, crate::behaviour::CommandProgram>,
+    /// Command blocks' last-seen powered flags, for rising-edge detection.
+    command_powered: std::collections::HashMap<Pos, bool>,
+    /// `randomTickSpeed`: attempts per 4096-block volume per tick; 0 = off.
+    random_tick_speed: u8,
+    /// The random source feeding random-tick position picks. Reset by
+    /// [`Simulation::set_rng_seed`] so a seeded run replays exactly.
+    random_rng: crate::rng::JavaRandom,
+    /// The world's item entities.
+    item_entities: crate::entity::ItemEntities,
+    /// Full-cube collision, indexed by `StateId`; see [`Simulation::set_physics_tables`].
+    solidity: Vec<bool>,
+    /// Block friction, indexed by `StateId`.
+    frictions: Vec<f32>,
+    /// Solid collision-box heights, indexed by `StateId`.
+    heights: Vec<f32>,
+    /// Measured partial shapes when the source uses the 1.20 collision grid.
+    shapes: Vec<crate::collision::Shape>,
+    physics_origin: [f64; 3],
+    /// Cobwebs, indexed by `StateId`.
+    webs: Vec<bool>,
+    /// Water per state, indexed by `StateId`; see [`Simulation::set_fluid_tables`].
+    water_kinds: Vec<Option<crate::fluid::WaterKind>>,
+    lava_kinds: Vec<Option<crate::fluid::WaterKind>>,
+    /// Bubble columns per state (`Some(drag_down)`), indexed by `StateId`.
+    bubble_kinds: Vec<Option<bool>>,
+    /// Rails per state, indexed by `StateId`; see [`Simulation::set_rail_tables`].
+    rails: Vec<Option<crate::minecart::Rail>>,
+    /// Redstone conductivity per state, for the powered-rail launch check.
+    conductors: Vec<bool>,
+    /// The world's minecarts, in spawn order.
+    minecarts: Vec<crate::minecart::MinecartState>,
+    tnts: Vec<crate::explosion::PrimedTnt>,
+    /// Every entity that is a hitbox and nothing else, in spawn order — the
+    /// record doors' frozen fireballs, their villagers and boats, and the
+    /// passengers riding their nan carts.
+    ///
+    /// One collection, not two: a standing body and a passenger differ in how
+    /// they come by a position ([`crate::entity::BodyPhysics`]) and in nothing
+    /// else, and splitting them into two `Vec`s of differently-shaped tuples
+    /// meant every question — what is its box, does it stop a cart, does a
+    /// piston shove it — had to be asked twice.
+    ///
+    /// Wherever order is observable the two are still walked in two passes,
+    /// standing bodies before passengers, because that is the order the
+    /// entity-box view was built in and a trace reads the same way.
+    bodies: Vec<crate::entity::EntityInstance>,
+    /// Which version's `Entity.load` Motion handling the authored spawns run
+    /// under. See [`crate::motion`] — it decides whether a nan cart exists.
+    motion_semantics: crate::motion::MotionSemantics,
+    /// Authored passenger seats changed independently of motion loading.
+    data_version: Option<i32>,
+    experimental_minecarts: bool,
+    /// Entities whose box entered a *retracting* piston's sweep.
+    ///
+    /// `(tick, entity id)`, appended and never cleared within a run. A tripwire
+    /// from when retraction was unmodelled: extension displacement was measured
+    /// and implemented ([`piston_entity.json`]) while `piston_pull.json`'s
+    /// sub-0.03 displacements, not uniformly backwards, had no model here.
+    /// All three retraction geometries are measured and implemented now — see
+    /// `Simulation::piston_push` — so nothing appends to this and it stays
+    /// empty, including on the record 3x3 door, which used to name six. Kept
+    /// rather than deleted because the next geometry that turns out not to be
+    /// covered should be reported the same way, not guessed at: a non-zero
+    /// value means a run leaned on behaviour we do not reproduce.
+    ///
+    /// [`piston_entity.json`]: crate::sim::Simulation::piston_retract_contacts
+    retract_contacts: Vec<(u64, u32)>,
+    /// Boxes a moving piston carried an entity *through* this tick, before the
+    /// step's own correction and before collision clipped it: `(id, min, max)`.
+    ///
+    /// A piston shove is not a jump from one settled box to another. Vanilla
+    /// calls `entity.move(MoverType.PISTON, …)` with the whole step, then pushes
+    /// the entity back out of the piston's block — and `entityInside` fires at
+    /// the far position, before the correction. That intermediate box is
+    /// invisible in an entity log, which only prints settled positions, but it
+    /// is perfectly visible in a **pressure plate's block state**, and the
+    /// record 3x3 door is built on exactly that: `piston_head_transient` and
+    /// `piston_plate_clip` power a light weighted plate on the retraction tick
+    /// while the fireball's settled box never comes within 0.08 of the plate's
+    /// touch box, and `plate_reach_flush` proves the same fireball parked there
+    /// never presses it.
+    ///
+    /// Filled by [`Simulation::displace_entities_by_pistons`] and consumed in
+    /// the same call, so it never outlives the tick that made it.
+    piston_probes: Vec<(u32, [f64; 3], [f64; 3])>,
+    /// `Entity.pistonDeltas`: how far each entity has already been carried by
+    /// pistons this tick, per axis.
+    ///
+    /// `Entity.limitPistonMovement` clamps the *running total* of a tick's
+    /// piston displacements to ±[`crate::piston::PISTON_MAX_STEP`] per axis and
+    /// zeroes a residual under 1e-5, so two strokes shoving one entity in the
+    /// same tick compose through this and not by addition — the "combination of
+    /// two laws" the record door's captures kept being 0.02 away from. Cleared
+    /// at the top of [`Simulation::displace_entities_by_pistons`], which is the
+    /// once-a-tick that `pistonDeltasGameTime` implements in vanilla.
+    piston_deltas: std::collections::HashMap<u32, [f64; 3]>,
+    /// Last emitted position and a live mark for the current pass.
+    entity_snapshot: std::collections::HashMap<u32, ([f64; 3], bool)>,
+    /// Recorded entity events, when recording is enabled.
+    ent_log: Option<Vec<(u64, EntityEvent)>>,
+    /// Ticking block entities, in registration order.
+    ///
+    /// Vanilla's `tickBlockEntities` walks its list in insertion order — for a
+    /// placed structure, block order. Only hoppers register so far. Blocks with
+    /// block entities cannot be pushed, so the list is stable during a run.
+    tickers: Vec<Pos>,
+    /// Recorded block changes, when recording is enabled.
+    log: Option<Vec<BlockChange>>,
+    /// Recorded container-slot changes, when recording is enabled.
+    inv_log: Option<Vec<crate::behaviour::InventoryChange>>,
+    /// Recorded update deliveries, when update recording is enabled.
+    ///
+    /// Separate from [`Simulation::record`] because it is far larger — several
+    /// updates per block change — and only a propagation view wants it.
+    upd_log: Option<Vec<crate::behaviour::UpdateRecord>>,
+    /// The log kept after recording was switched off, so that stopping the
+    /// recorder does not destroy what it recorded. `None` while recording.
+    upd_saved: Option<Vec<crate::behaviour::UpdateRecord>>,
+    /// Rich run recording, independently opt-in from the conformance log.
+    timeline: Option<crate::timeline::TimelineRecorder>,
+    /// The phase currently executing, `None` between ticks.
+    phase: Option<Phase>,
+    /// Whether a tick's phase walk is currently executing.
+    ///
+    /// Dispatches outside of one — settling a freshly placed structure, a block
+    /// broken or clicked from the control surface — are *boundary* actions: they
+    /// happen in the server loop where the game time still reads the last
+    /// completed tick, and anything they schedule fires one tick sooner than an
+    /// in-phase schedule would. See [`TickCtx::boundary`].
+    in_tick: bool,
+    /// Where block entities actually tick, when narrower than the world.
+    ///
+    /// Vanilla freezes block entities outside the block-ticking chunk area: a
+    /// moving piston pushed across that edge stays a `moving_piston` placeholder
+    /// indefinitely — and, being immovable, it then *blocks* further pushes.
+    /// Captured with the manual engine, whose flying machine crosses a chunk
+    /// border after two steps and stops dead against its own frozen blocks.
+    /// `None` means the whole world ticks.
+    ticking: Option<Bounds>,
+    tick: u64,
+    /// The state to return to on [`Simulation::reset`].
+    ///
+    /// Held from construction so `reset` is exactly "as loaded" rather than
+    /// "as I last remembered to snapshot".
+    initial: Checkpoint,
+    /// Optional compiled tick-accurate redstone engine for static logic regions.
+    #[cfg(feature = "live-wire-plans")]
+    compiled_tick: Option<Box<crate::compiled_tick::CompiledTickEngine>>,
+    /// Set once compilation declines a build (e.g. doors/flyers) to avoid retries.
+    #[cfg(feature = "live-wire-plans")]
+    compiled_tick_rejected: bool,
+}
+
+
+impl Simulation {
+    /// A new simulation over `bounds`, all air.
+    pub fn new(bounds: Bounds) -> Self {
+        let world = World::new(bounds);
+        let initial = Checkpoint {
+            tickers: Vec::new(),
+            tick: 0,
+            world: world.clone(),
+            ticks: TickQueue::new(),
+            fluids: TickQueue::new(),
+            events: EventQueue::new(),
+            moves: Vec::new(),
+            toggles: Vec::new(),
+            comparator_out: std::collections::HashMap::new(),
+            inventories: std::collections::HashMap::new(),
+            hopper_state: std::collections::HashMap::new(),
+            command_powered: std::collections::HashMap::new(),
+            item_entities: crate::entity::ItemEntities::default(),
+            minecarts: Vec::new(),
+            tnts: Vec::new(),
+            bodies: Vec::new(),
+        };
+        Self {
+            block_entities: std::collections::HashSet::new(),
+            registry: StateRegistry::new(),
+            world,
+            ticks: TickQueue::new(),
+            fluids: TickQueue::new(),
+            events: EventQueue::new(),
+            behaviours: BehaviourTable::new(),
+            unknown_seen: Vec::new(),
+            updates: Vec::new(),
+            pending: Vec::new(),
+            moves: Vec::new(),
+            moving_phase_scratch: MovingPhaseScratch::default(),
+            toggles: Vec::new(),
+            comparator_out: std::collections::HashMap::new(),
+            inventories: std::collections::HashMap::new(),
+            hopper_state: std::collections::HashMap::new(),
+            commands: std::collections::HashMap::new(),
+            command_powered: std::collections::HashMap::new(),
+            random_tick_speed: 0,
+            random_rng: crate::rng::JavaRandom::new(0),
+            item_entities: crate::entity::ItemEntities::default(),
+            solidity: Vec::new(),
+            frictions: Vec::new(),
+            heights: Vec::new(),
+            shapes: Vec::new(),
+            physics_origin: [0.0; 3],
+            webs: Vec::new(),
+            water_kinds: Vec::new(),
+            lava_kinds: Vec::new(),
+            bubble_kinds: Vec::new(),
+            rails: Vec::new(),
+            conductors: Vec::new(),
+            minecarts: Vec::new(),
+            tnts: Vec::new(),
+            bodies: Vec::new(),
+            motion_semantics: crate::motion::MotionSemantics::default(),
+            data_version: None,
+            experimental_minecarts: false,
+            retract_contacts: Vec::new(),
+            piston_probes: Vec::new(),
+            piston_deltas: std::collections::HashMap::new(),
+            entity_snapshot: std::collections::HashMap::new(),
+            ent_log: None,
+            tickers: Vec::new(),
+            log: None,
+            inv_log: None,
+            upd_log: None,
+            upd_saved: None,
+            timeline: None,
+            phase: None,
+            in_tick: false,
+            ticking: None,
+            tick: 0,
+            initial,
+            #[cfg(feature = "live-wire-plans")]
+            compiled_tick: None,
+            #[cfg(feature = "live-wire-plans")]
+            compiled_tick_rejected: false,
+        }
+    }
+
+    /// Restrict block-entity ticking to `bounds`.
+    ///
+    /// A pending move whose position lies outside never resolves — the
+    /// placeholder freezes in place exactly as a block entity in a
+    /// loaded-but-not-ticking chunk does. Needed to conform against captures,
+    /// whose ticking area ends at a chunk border the capture harness chose.
+    /// Note that frozen pending moves also keep [`Simulation::is_quiescent`]
+    /// false, so bounded runs should use [`Simulation::run`].
+    pub fn set_ticking_bounds(&mut self, bounds: Bounds) {
+        #[cfg(feature = "live-wire-plans")]
+        self.flush_and_drop_compiled();
+        self.ticking = Some(bounds);
+    }
+
+    /// Set the collision and friction tables, indexed by `StateId`.
+    ///
+    /// Built by `vanilla::physics_tables` after every state is interned. Item
+    /// physics reads these; without them everything but air is vacuum.
+    pub fn set_physics_tables(
+        &mut self,
+        solidity: Vec<bool>,
+        frictions: Vec<f32>,
+        heights: Vec<f32>,
+        webs: Vec<bool>,
+    ) {
+        self.refresh_collision_shapes();
+        self.solidity = solidity;
+        self.frictions = frictions;
+        self.heights = heights;
+        self.webs = webs;
+    }
+
+    /// Set the fluid tables, indexed by `StateId`.
+    ///
+    /// Built by `vanilla::fluid_tables` after every state is interned. Item
+    /// buoyancy, currents and bubble columns read these; without them water is
+    /// scenery.
+    pub fn set_fluid_tables(
+        &mut self,
+        water_kinds: Vec<Option<crate::fluid::WaterKind>>,
+        bubble_kinds: Vec<Option<bool>>,
+    ) {
+        self.water_kinds = water_kinds;
+        self.bubble_kinds = bubble_kinds;
+    }
+
+    /// Set the rail and conductor tables, indexed by `StateId`.
+    ///
+    /// Built by `vanilla::rail_tables`. Cart physics reads these.
+    /// The lava-per-state table — [`crate::vanilla::lava_table`]. Optional:
+    /// a wiring recipe that never simulates an entity in lava can skip it.
+    pub fn set_lava_table(&mut self, lava_kinds: Vec<Option<crate::fluid::WaterKind>>) {
+        self.lava_kinds = lava_kinds;
+    }
+
+    /// Set the per-state rail and rail-conductor tables, indexed by `StateId`.
+    pub fn set_rail_tables(
+        &mut self,
+        rails: Vec<Option<crate::minecart::Rail>>,
+        conductors: Vec<bool>,
+    ) {
+        self.rails = rails;
+        self.conductors = conductors;
+    }
+
+    /// Seed the vanilla random source (`LegacyRandomSource`'s LCG).
+    ///
+    /// Behaviours that jitter — dispense trajectories, dispenser slot choice,
+    /// destroy drops — draw from it in a fixed order, so a seeded run is
+    /// exactly reproducible. An egg dispenser or laying chicken selects seed
+    /// zero by default. Without a seed the engine otherwise uses each
+    /// distribution's mean, which is what the conformance goldens compare
+    /// against. Matching a live server draw-for-draw is out of scope: a real
+    /// `ServerLevel.random` is shared with the whole world.
+    pub fn set_rng_seed(&mut self, seed: i64) {
+        self.item_entities.rng = Some(crate::rng::JavaRandom::new(seed));
+        self.item_entities.escape_rng = Some(crate::rng::JavaRandom::new(seed));
+        if let Some(rng) = &mut self.item_entities.wire_orientation {
+            *rng = crate::rng::JavaRandom::new(seed);
+        }
+        self.random_rng = crate::rng::JavaRandom::new(seed);
+    }
+
+    /// `randomTickSpeed`: how many random-tick attempts each 4096-block
+    /// volume gets per tick (vanilla's default is 3; gametest environments
+    /// set their own). Zero — the default — disables the pass entirely, so
+    /// existing corpora never pay for it.
+    ///
+    /// Position selection is an approximation: vanilla draws per 16³ chunk
+    /// section with one packed `nextInt`, this draws three bounded ints
+    /// uniformly over the world box. The *rate* matches; the exact cells and
+    /// draw order do not, so a seeded run is reproducible against itself but
+    /// not against a vanilla capture.
+    pub fn set_random_ticks(&mut self, speed: u8) {
+        #[cfg(feature = "live-wire-plans")]
+        self.flush_and_drop_compiled();
+        self.random_tick_speed = speed;
+    }
+
+    /// The world coordinate of the structure origin. Vanilla updates an
+    /// absolute double before computing the gap to the next cart. Rebasing
+    /// the sum can change whether a fall of exactly 0.04 counts as clipped.
+    pub fn set_physics_origin(&mut self, origin: Pos) {
+        self.physics_origin = [origin.x, origin.y, origin.z].map(f64::from);
+    }
+
+    /// Select the save's motion loader and seat offsets before spawning entities.
+    pub fn set_data_version(&mut self, version: i32) {
+        self.data_version = Some(version);
+        self.item_entities.data_version = Some(version);
+        if version != 4058 {
+            self.experimental_minecarts = false;
+            self.item_entities.wire_orientation = None;
+        }
+        if !self.solidity.is_empty() {
+            self.refresh_collision_shapes();
+        }
+        self.set_motion_semantics(crate::motion::MotionSemantics::for_data_version(version));
+    }
+
+    /// Select 24w33a's opt-in off-rail contact model. The structure reader
+    /// rejects experiments on other versions and experimental rail layouts.
+    pub fn set_experimental_minecarts(&mut self, enabled: bool) {
+        self.experimental_minecarts = enabled && self.data_version == Some(4058);
+    }
+
+    /// Select 24w33a's isolated-wire notifications. Connected networks
+    /// require the full experimental propagation algorithm and refuse.
+    pub fn set_experimental_redstone(&mut self, enabled: bool) {
+        self.item_entities.wire_orientation = (enabled && self.data_version == Some(4058))
+            .then(|| crate::rng::JavaRandom::new(0));
+    }
+
+    fn refresh_collision_shapes(&mut self) {
+        // These versions have measured collision grids. The voxel partitions
+        // are versioned independently of visible shape bounds.
+        self.shapes = if matches!(self.data_version, Some(3465..=3700 | 3953 | 4058 | 4433..=4440)) {
+            crate::collision::shapes(&self.registry)
+        } else {
+            Vec::new()
+        };
+    }
+
+    /// Which version's `Entity.load` Motion handling authored spawns use.
+    ///
+    /// Set from the save's own DataVersion. Whoever loads a world knows it;
+    /// the engine cannot, and guessing would decide whether a nan cart exists.
+    pub fn set_motion_semantics(&mut self, semantics: crate::motion::MotionSemantics) {
+        self.motion_semantics = semantics;
+    }
+
+    /// The Motion-load path this simulation is running under.
+    ///
+    /// Readable so that a door which only works under one of them cannot look
+    /// identical to a door that works under both.
+    pub fn motion_semantics(&self) -> crate::motion::MotionSemantics {
+        self.motion_semantics
+    }
+
+    /// Entities that touched a **retracting** piston's sweep, as
+    /// `(tick, entity id)`.
+    ///
+    /// Non-empty means the run depended on behaviour this engine does not
+    /// model — see the field docs on `retract_contacts` and
+    /// `tools/gametest/captures/piston_pull.entities.log`. Empty means no
+    /// entity was ever in a retracting arm's way, which is a real answer
+    /// rather than an absence of instrumentation.
+    pub fn piston_retract_contacts(&self) -> &[(u64, u32)] {
+        &self.retract_contacts
+    }
+
+    /// Register a ticking block entity at `pos`.
+    ///
+    /// Order matters and is preserved: it is vanilla's `tickBlockEntities`
+    /// insertion order, which decides which of two hoppers moves first.
+    pub fn add_block_entity_ticker(&mut self, pos: Pos) {
+        if !self.tickers.contains(&pos) {
+            self.tickers.push(pos);
+        }
+    }
+
+    /// The behaviour table.
+    pub fn behaviours(&self) -> &BehaviourTable {
+        &self.behaviours
+    }
+
+    /// The behaviour table, for registering block behaviour.
+    pub fn behaviours_mut(&mut self) -> &mut BehaviourTable {
+        #[cfg(feature = "live-wire-plans")]
+        self.flush_and_drop_compiled();
+        &mut self.behaviours
+    }
+
+    /// A report of every block state encountered without a behaviour, or `None`.
+    ///
+    /// **Check this before trusting a result.** A contraption containing one
+    /// unimplemented component simulates that component as nothing and produces a
+    /// plausible, wrong answer — which is the one failure mode that would quietly
+    /// undermine this whole project.
+    pub fn unknown_report(&mut self) -> Option<String> {
+        let seen = std::mem::take(&mut self.unknown_seen);
+        for state in seen {
+            self.behaviours.note_unsupported(state);
+        }
+        self.behaviours.note_unknown_in(&self.world);
+        self.behaviours.unknown_report(&self.registry)
+    }
+
+    /// Treat the current state as the baseline that [`Simulation::reset`] returns to.
+    ///
+    /// Call this after loading a structure, so `reset` means "back to the loaded
+    /// build" rather than "back to an empty region".
+    pub fn mark_initial(&mut self) {
+        self.initial = self.checkpoint();
+    }
+
+    /// The number of **completed** ticks, i.e. the index of the tick that will
+    /// run next.
+    ///
+    /// The distinction matters and is a classic source of off-by-one errors in
+    /// timing work: a tick scheduled for tick 4 fires *during* tick 4, and once
+    /// tick 4 has finished this reads **5**. So after running a contraption to
+    /// quiescence, this is one greater than the last tick on which anything
+    /// happened — not the tick the last event occurred on.
+    /// The block ticks this simulation has pending, as `(fires on, position)`.
+    pub fn pending_ticks(&self) -> Vec<(u64, Pos)> {
+        #[cfg(feature = "live-wire-plans")]
+        if let Some(eng) = &self.compiled_tick {
+            return eng.pending_ticks();
+        }
+        self.ticks.pending()
+    }
+
+    /// The block events queued for the next block-events phase, in order.
+    pub fn pending_events(&self) -> Vec<(Pos, u8)> {
+        self.events.peek().iter().map(|e| (e.pos, e.id)).collect()
+    }
+
+    /// The number of ticks run so far.
+    pub fn tick_count(&self) -> u64 {
+        self.tick
+    }
+
+    /// Every block a piston currently has in flight.
+    ///
+    /// The engine's own answer to the question a renderer otherwise guesses at.
+    /// A block change says only that a cell became a `moving_piston`
+    /// placeholder; it does not say which block set off, which cell it left,
+    /// or which tick it arrives — so a consumer that reconstructs strokes from
+    /// the change stream is reimplementing [`crate::piston`] downstream of it,
+    /// and its animation lands on a different clock from the simulation's.
+    /// Every artefact that follows (a block drawn twice, a gap where one
+    /// should be, a piston head shearing off the block it pushes) is that
+    /// disagreement made visible.
+    ///
+    /// Deferred writes with no [`Sweep`](crate::piston::Sweep) are not here:
+    /// those are delayed *writes*, not blocks in motion, and nothing travels.
+    pub fn moving_blocks(&self) -> Vec<MovingBlock> {
+        self.moves
+            .iter()
+            .filter_map(|m| {
+                let sweep = m.sweep?;
+                Some(MovingBlock {
+                    to: m.pos,
+                    from: m.pos.offset(sweep.travel.opposite()),
+                    state: m.state,
+                    carried: m.carried,
+                    carried_short: m.carried_short,
+                    remains: m.remains,
+                    travel: sweep.travel,
+                    extending: sweep.extending,
+                    started_on: m.started_on,
+                    lands_on: m.resolve_on,
+                    source_piston: m.source_piston,
+                })
+            })
+            .collect()
+    }
+
+    /// Whether any block collision box intrudes into the given inclusive
+    /// cells at the current tick boundary. Uses the simulation's physics
+    /// tables, including piston motion and (on 1.20) partial shapes. A box
+    /// touching the outside of the aperture is clear. Excludes entities.
+    pub fn has_block_collision(&self, cells: Bounds) -> bool {
+        let min = [cells.min.x, cells.min.y, cells.min.z].map(f64::from);
+        let max = [cells.max.x, cells.max.y, cells.max.z].map(|v| f64::from(v) + 1.0);
+        let intersects = |(lo, hi): crate::piston::ShapeBox| {
+            (0..3).all(|axis| lo[axis] < max[axis] && hi[axis] > min[axis])
+        };
+        if self
+            .blocks_in_flight_to_ordinary_motion()
+            .into_iter()
+            .any(intersects)
+        {
+            return true;
+        }
+        // Include neighbours with a shape outside the unit cell (fence,
+        // piston arm). Intersect the search with the simulated world.
+        let world = self.world.bounds();
+        let range = |a: i32, b: i32, lo: i32, hi: i32| {
+            a.saturating_sub(1).max(lo)..=b.saturating_add(1).min(hi)
+        };
+        for x in range(cells.min.x, cells.max.x, world.min.x, world.max.x) {
+            for y in range(cells.min.y, cells.max.y, world.min.y, world.max.y) {
+                for z in range(cells.min.z, cells.max.z, world.min.z, world.max.z) {
+                    let cell = Pos::new(x, y, z);
+                    let state = self.world.get(cell);
+                    if state == StateId::AIR {
+                        continue;
+                    }
+                    let origin = [x, y, z].map(f64::from);
+                    for &(mut lo, mut hi) in self.carried_shape(state) {
+                        for axis in 0..3 {
+                            lo[axis] += origin[axis];
+                            hi[axis] += origin[axis];
+                        }
+                        if intersects((lo, hi)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// The block storage.
+    pub fn world(&self) -> &World {
+        &self.world
+    }
+
+    /// The block storage, mutably.
+    ///
+    /// Writing here does not schedule updates — it is for loading a structure
+    /// and for tests. Once behaviour exists, in-tick changes must go through the
+    /// tick context so neighbour updates happen.
+    pub fn world_mut(&mut self) -> &mut World {
+        #[cfg(feature = "live-wire-plans")]
+        self.flush_and_drop_compiled();
+        &mut self.world
+    }
+
+    /// The state registry.
+    pub fn registry(&self) -> &StateRegistry {
+        &self.registry
+    }
+
+    /// Stored block-entity output strengths. Includes 15 at the position of
+    /// each playing jukebox for the duration of its song.
+    ///
+    /// A comparator emits its block-entity strength, not its block state —
+    /// so any power query made outside a tick (a conduction trace, a
+    /// diagnostic) needs this map to read comparators truthfully.
+    pub fn comparator_outputs(&self) -> &crate::behaviour::ComparatorOutputs {
+        &self.comparator_out
+    }
+
+    /// The state registry, mutably, for interning while loading.
+    pub fn registry_mut(&mut self) -> &mut StateRegistry {
+        &mut self.registry
+    }
+
+    /// Registry and world together, for loaders that must intern while writing.
+    pub fn registry_and_world_mut(&mut self) -> (&mut StateRegistry, &mut World) {
+        #[cfg(feature = "live-wire-plans")]
+        self.flush_and_drop_compiled();
+        (&mut self.registry, &mut self.world)
+    }
+
+    /// Schedule a block tick, as a block would.
+    pub fn schedule_tick(&mut self, pos: Pos, delay: u64, priority: TickPriority) {
+        self.ticks.schedule(pos, self.tick, delay, priority);
+    }
+
+    /// Queue a block event for this tick's block-events phase.
+    pub fn queue_event(&mut self, event: BlockEvent) {
+        self.events.push(event);
+    }
+
+    /// The first unsupported runtime interaction. Steps stay stopped until
+    /// a reset or restore to a checkpoint predating the refusal.
+    pub fn refusal(&self) -> Option<&str> {
+        self.item_entities.refusal.as_deref()
+    }
+
+    /// Whether anything is scheduled.
+    ///
+    /// Quiescence is the natural stopping condition for timing a contraption:
+    /// run until the build stops doing anything.
+    pub fn is_quiescent(&self) -> bool {
+        #[cfg(feature = "live-wire-plans")]
+        let compiled_quiet = self
+            .compiled_tick
+            .as_ref()
+            .map_or(true, |eng| eng.is_quiescent());
+        #[cfg(not(feature = "live-wire-plans"))]
+        let compiled_quiet = true;
+        compiled_quiet
+            && self.ticks.is_empty()
+            && self.fluids.is_empty()
+            && self.events.is_empty()
+            && self.moves.is_empty()
+            && self.world.jukebox_ticks.is_empty()
+            && self.item_entities.eggs.is_empty()
+            && self.item_entities.powder.is_empty()
+            && self.refusal().is_none()
+            && !self.bodies.iter().any(|body| matches!(
+                body.physics,
+                crate::entity::BodyPhysics::Chick { .. }
+                    | crate::entity::BodyPhysics::Hen { .. }
+                    | crate::entity::BodyPhysics::Rider { egg_lay_time: Some(_), .. }
+            ))
+    }
+
+    /// Set the container contents at `pos`, as loading a structure does.
+    /// Seed a comparator's stored output strength, as a saved build carries it.
+    ///
+    /// `ComparatorBlockEntity.outputSignal` is what the comparator emits until
+    /// it re-evaluates, and a schematic saved mid-cycle carries it. Without
+    /// this every loaded comparator starts at zero — true of a freshly placed
+    /// one, false of a saved one.
+    /// Give the command block at `pos` its program.
+    ///
+    /// Parsed from the block's `Command` NBT at load — see
+    /// [`crate::vanilla::parse_command`] for the supported subset. A command
+    /// block with no program still powers on and off; it just runs nothing,
+    /// like an unparseable command in game.
+    pub fn set_command(&mut self, pos: Pos, program: crate::behaviour::CommandProgram) {
+        #[cfg(feature = "live-wire-plans")]
+        self.flush_and_drop_compiled();
+        self.commands.insert(pos, program);
+    }
+
+    /// Set the stored output signal of the comparator at `pos` (its
+    /// `OutputSignal` block-entity value).
+    pub fn set_comparator_output(&mut self, pos: Pos, strength: u8) {
+        #[cfg(feature = "live-wire-plans")]
+        self.flush_and_drop_compiled();
+        self.comparator_out.insert(pos, strength);
+    }
+
+    /// Record that `pos` holds a block entity. `placeInWorld` calls
+    /// `BlockEntity.setChanged` on each of these, so the placement pass has to
+    /// know about them even when we model nothing of their contents.
+    pub fn mark_block_entity(&mut self, pos: Pos) {
+        self.block_entities.insert(pos);
+    }
+
+    /// Give the container at `pos` its contents, and record it as a block
+    /// entity.
+    pub fn set_inventory(&mut self, pos: Pos, inventory: crate::inventory::Inventory) {
+        #[cfg(feature = "live-wire-plans")]
+        self.flush_and_drop_compiled();
+        if crate::vanilla::measured_egg_version(self.data_version)
+            && inventory.stacks.iter().any(|s| crate::vanilla::is_projectile_egg(&s.id))
+            && self.registry.descriptor(self.world.get(pos)).is_some_and(|d| d.starts_with("minecraft:dispenser["))
+        {
+            self.item_entities.egg_rng();
+        }
+        self.block_entities.insert(pos);
+        self.inventories.insert(pos, inventory);
+    }
+
+    /// The container contents at `pos`, if any.
+    pub fn inventory(&self, pos: Pos) -> Option<&crate::inventory::Inventory> {
+        self.inventories.get(&pos)
+    }
+
+    /// Return to the state at construction, or at the last [`Simulation::mark_initial`].
+    ///
+    /// Delegates to [`Simulation::restore`], which drops any recording
+    /// timeline for the same reason: rewinding past it would leave the
+    /// change log describing a branch that no longer exists.
+    pub fn reset(&mut self) {
+        let initial = self.initial.clone();
+        self.restore(&initial);
+    }
+
+}

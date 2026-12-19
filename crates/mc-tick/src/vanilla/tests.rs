@@ -1,0 +1,916 @@
+use super::descriptor::DescriptorRef;
+use super::environment::{is_conductor, is_full_cube, is_material};
+use super::*;
+use crate::behaviour::BehaviourTable;
+use crate::components::{CrossKind, PowerSource};
+use crate::piston::Movability;
+use crate::state::StateRegistry;
+use crate::world::World;
+use std::sync::Arc;
+
+fn connection_circuit(blocks: &[(Pos, &str)]) -> (crate::Simulation, StateId) {
+    let mut sim =
+        crate::Simulation::new(crate::Bounds::new(Pos::new(-3, -2, -2), Pos::new(3, 2, 2)));
+    for &(pos, name) in blocks {
+        let state = sim.registry_mut().intern(name).unwrap();
+        sim.world_mut().set(pos, state);
+    }
+    let source = sim
+        .registry_mut()
+        .intern("minecraft:redstone_block")
+        .unwrap();
+    intern_companions(sim.registry_mut());
+    let mut table = BehaviourTable::new();
+    register_all(sim.registry_mut(), &mut table);
+    *sim.behaviours_mut() = table;
+    (sim, source)
+}
+
+#[test]
+fn fence_sends_a_shape_update_to_its_observer_on_both_trapdoor_edges() {
+    let fence = Pos::default();
+    let observer = fence.offset(Dir::Up);
+    let source = Pos::new(2, 0, 0);
+    let (mut sim, power) = connection_circuit(&[
+        (observer, "minecraft:observer[facing=down,powered=false]"),
+        (fence, "minecraft:cherry_fence[east=false,north=false,south=false,waterlogged=false,west=true]"),
+        (fence.offset(Dir::East), "minecraft:iron_trapdoor[facing=east,half=top,open=false,powered=false,waterlogged=false]"),
+    ]);
+    let off = sim.world().get(observer);
+    for (state, attached) in [(power, true), (StateId::AIR, false)] {
+        sim.place_block(source, state);
+        let d = Descriptor::parse(sim.registry().descriptor(sim.world().get(fence)).unwrap());
+        assert_eq!(d.flag("east"), attached);
+        assert!(d.flag("west"), "the west side has received no shape update");
+        assert_eq!(sim.world().get(observer), off);
+        sim.run(2);
+        assert_ne!(sim.world().get(observer), off);
+        sim.run(2);
+        assert_eq!(sim.world().get(observer), off);
+        assert!(sim.is_quiescent());
+    }
+}
+
+#[test]
+fn glass_pane_over_a_wall_changes_its_arm_height_and_post() {
+    let pane = Pos::default();
+    let wall = pane.offset(Dir::Down);
+    let source = Pos::new(-2, 0, 0);
+    let (mut sim, power) = connection_circuit(&[
+        (pane, "minecraft:cyan_stained_glass_pane[east=true,north=false,south=false,waterlogged=false,west=false]"),
+        (wall, "minecraft:cobblestone_wall[east=tall,north=none,south=none,up=true,waterlogged=false,west=low]"),
+        (pane.offset(Dir::West), "minecraft:iron_trapdoor[facing=west,half=top,open=false,powered=false,waterlogged=false]"),
+    ]);
+    let before = [sim.world().get(pane), sim.world().get(wall)];
+    sim.place_block(source, power);
+    let read =
+        |pos| Descriptor::parse(sim.registry().descriptor(sim.world().get(pos)).unwrap());
+    assert!(read(pane).flag("west"));
+    assert_eq!(read(wall).get("east"), Some("tall"));
+    assert_eq!(read(wall).get("west"), Some("tall"));
+    assert!(!read(wall).flag("up"));
+    sim.place_block(source, StateId::AIR);
+    assert_eq!([sim.world().get(pane), sim.world().get(wall)], before);
+}
+
+#[test]
+fn horizontal_connections_respect_fence_tags_gate_axis_and_sturdy_faces() {
+    let mut registry = StateRegistry::new();
+    let cases = [
+        ("minecraft:oak_fence", [true, false, false]),
+        ("minecraft:nether_brick_fence", [false, true, false]),
+        ("minecraft:iron_bars", [false, false, true]),
+        ("minecraft:cobblestone_wall", [false, false, true]),
+        (
+            "minecraft:oak_fence_gate[facing=north]",
+            [true, true, false],
+        ),
+        ("minecraft:oak_fence_gate[facing=east]", [false; 3]),
+        ("minecraft:oak_leaves", [false; 3]),
+        ("minecraft:iron_trapdoor[facing=west,open=true]", [false; 3]),
+        ("minecraft:iron_trapdoor[facing=east,open=true]", [true; 3]),
+        ("minecraft:piston[extended=false,facing=up]", [true; 3]),
+        ("minecraft:piston[extended=true,facing=up]", [false; 3]),
+    ];
+    let states = cases.map(|(name, _)| registry.intern(name).unwrap());
+    let rules = Arc::new(register_all(&mut registry, &mut BehaviourTable::new()));
+    use crate::components::CrossWorld;
+    use CrossKind::*;
+    for (state, (name, expected)) in states.into_iter().zip(cases) {
+        let actual =
+            [WoodenFence, NetherFence, Pane].map(|kind| rules.connects(kind, state, Dir::West));
+        assert_eq!(actual, expected, "{name}");
+    }
+}
+
+#[test]
+fn cursor_power_matches_reference_with_live_arbitrary_comparator_outputs() {
+    let mut registry = StateRegistry::new();
+    let states: Vec<_> = ["minecraft:air", "minecraft:stone", "minecraft:glass",
+        "minecraft:redstone_block", "minecraft:observer[facing=east,powered=true]",
+        "minecraft:observer[facing=west,powered=true]",
+        "minecraft:comparator[facing=west,mode=compare,powered=true]",
+        "minecraft:comparator[facing=north,mode=compare,powered=false]",
+        "minecraft:comparator[facing=north,mode=compare,powered=true]",
+        "minecraft:lever[face=floor,facing=east,powered=true]",
+        "minecraft:redstone_wire[east=side,north=none,power=15,south=none,west=side]"]
+        .into_iter().map(|d| registry.intern(d).unwrap()).collect();
+    let rules = register_all(&mut registry, &mut BehaviourTable::new());
+    let mut world = World::new(crate::Bounds::new(Pos::new(-5, -5, -5), Pos::new(5, 5, 5)));
+    let mut outputs = crate::behaviour::ComparatorOutputs::new();
+    let mut rng = 7u32;
+    for iteration in 0..256 {
+        outputs.clear();
+        for x in -2..=2 { for y in -2..=2 { for z in -2..=2 {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            let p = Pos::new(x, y, z);
+            world.set(p, states[(rng as usize >> 8) % states.len()]);
+            if rng & 1 == 0 { outputs.insert(p, (rng >> 24) as u8); }
+        } } }
+        let mut expected = 0;
+        for dir in crate::pos::ALL_DIRS {
+            expected = expected.max(rules.signal_no_wire(&world, &outputs, Pos::default().offset(dir), dir.opposite()));
+            if expected == 15 { break; }
+        }
+        assert_eq!(rules.block_signal_cursor(&world, &outputs, Pos::default()), Some(expected), "iteration {iteration}");
+    }
+    assert!(rules.block_signal_cursor(&world, &outputs, Pos::new(-5, 0, 0)).is_none());
+}
+
+/// A redstone block driving two dust cells: the second cell's trace names
+/// the first as a one-level wire step, the first names the block as its
+/// block signal — and the back-reference from the first cell to the
+/// second stops as a cycle instead of recursing forever.
+#[test]
+fn a_conduction_trace_walks_back_to_the_source() {
+    let mut registry = StateRegistry::new();
+    let block = registry.intern("minecraft:redstone_block").unwrap();
+    let wire15 = registry
+        .intern("minecraft:redstone_wire[east=side,north=none,power=15,south=none,west=side]")
+        .unwrap();
+    let wire14 = registry
+        .intern("minecraft:redstone_wire[east=none,north=none,power=14,south=none,west=side]")
+        .unwrap();
+    let mut table = BehaviourTable::new();
+    let rules = register_all(&mut registry, &mut table);
+
+    let mut world = World::new(crate::pos::Bounds::new(
+        Pos::new(0, 0, 0),
+        Pos::new(3, 2, 1),
+    ));
+    world.set(Pos::new(0, 1, 0), block);
+    world.set(Pos::new(1, 1, 0), wire15);
+    world.set(Pos::new(2, 1, 0), wire14);
+
+    let outs = crate::behaviour::ComparatorOutputs::new();
+    let trace = rules.conduction_trace(&registry, &world, &outs, Pos::new(2, 1, 0));
+
+    assert!(
+        trace.starts_with("{\"pos\":[2,1,0]"),
+        "the root is the queried cell: {trace}"
+    );
+    assert!(
+        trace.contains("\"kind\":\"wire\",\"power\":14"),
+        "the dust reports the power it carries: {trace}"
+    );
+    assert!(
+        trace.contains("\"mechanism\":\"wire\",\"dir\":\"west\",\"power\":14"),
+        "the neighbour dust is a one-level step down: {trace}"
+    );
+    assert!(
+        trace.contains("\"state\":\"minecraft:redstone_block\""),
+        "the chain ends at the block that drives it: {trace}"
+    );
+    assert!(
+        trace.contains("\"cycle\":true"),
+        "the wire pair's mutual feed stops as a cycle: {trace}"
+    );
+}
+
+#[test]
+fn descriptors_split_into_name_and_properties() {
+    let d = Descriptor::parse("minecraft:repeater[delay=2,facing=north,powered=false]");
+    assert_eq!(d.name, "minecraft:repeater");
+    assert_eq!(d.get("delay"), Some("2"));
+    assert_eq!(d.facing(), Some(Dir::North));
+    assert!(!d.flag("powered"));
+}
+
+#[test]
+fn a_descriptor_without_properties_still_parses() {
+    let d = Descriptor::parse("minecraft:stone");
+    assert_eq!(d.name, "minecraft:stone");
+    assert!(d.properties.is_empty());
+    assert_eq!(d.facing(), None);
+}
+
+#[test]
+fn with_rebuilds_a_sorted_descriptor() {
+    // Sorted, because the registry interns by string: an unsorted rebuild would
+    // mint a second id for a state that already exists.
+    let d = Descriptor::parse("minecraft:repeater[facing=north,delay=2,powered=false]");
+    assert_eq!(
+        d.with("powered", "true"),
+        "minecraft:repeater[delay=2,facing=north,powered=true]"
+    );
+}
+
+#[test]
+fn companions_are_interned_so_blocks_can_change_state() {
+    // A structure holds only the states it was saved with. Without their
+    // counterparts a block cannot transition and the simulation freezes.
+    let mut registry = StateRegistry::new();
+    registry
+        .intern("minecraft:piston[extended=false,facing=east]")
+        .unwrap();
+    intern_companions(&mut registry);
+
+    assert!(registry
+        .get("minecraft:piston[extended=true,facing=east]")
+        .is_some());
+    assert!(registry
+        .get("minecraft:piston_head[facing=east,short=false,type=normal]")
+        .is_some());
+    assert!(registry
+        .get("minecraft:moving_piston[facing=east,type=normal]")
+        .is_some());
+}
+
+#[test]
+fn a_whole_contraption_registers_without_gaps() {
+    let mut registry = StateRegistry::new();
+    for descriptor in [
+        "minecraft:stone",
+        "minecraft:redstone_block",
+        "minecraft:sticky_piston[extended=false,facing=east]",
+        "minecraft:observer[facing=west,powered=false]",
+        "minecraft:repeater[delay=1,facing=east,locked=false,powered=false]",
+        "minecraft:comparator[facing=west,mode=subtract,powered=false]",
+        "minecraft:redstone_torch[lit=true]",
+        "minecraft:slime_block",
+        "minecraft:honey_block",
+    ] {
+        registry.intern(descriptor).unwrap();
+    }
+    intern_companions(&mut registry);
+
+    let mut table = BehaviourTable::new();
+    let rules = register_all(&mut registry, &mut table);
+
+    table.note_unknown_in(&World::new(crate::pos::Bounds::new(
+        Pos::new(0, 0, 0),
+        Pos::new(1, 1, 1),
+    )));
+    assert_eq!(
+        table.unknown_report(&registry),
+        None,
+        "every block above must be recognised"
+    );
+    assert!(!rules.slime.is_empty(), "slime must be classified sticky");
+    assert!(!rules.honey.is_empty(), "honey must be classified sticky");
+}
+
+#[test]
+fn dust_re_faces_itself_when_a_neighbour_leaves() {
+    // `RedStoneWireBlock.updateShape`. Dust beside a solid block faces it
+    // (a block that takes a signal is worth connecting to); take the block
+    // away and the connection has to go with it — otherwise the wire keeps
+    // powering a hole, which is what kept this engine's dust frozen in the
+    // shape its schematic was saved in.
+    use crate::wire::{WireSide, WireWorld};
+    let mut registry = StateRegistry::new();
+    for descriptor in [
+        "minecraft:air",
+        "minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=none]",
+        "minecraft:redstone_wire[east=none,north=none,power=0,south=none,west=none]",
+        "minecraft:redstone_wire[east=side,north=side,power=0,south=side,west=side]",
+        "minecraft:lever[face=floor,facing=west,powered=false]",
+        "minecraft:cyan_concrete",
+    ] {
+        registry.intern(descriptor).unwrap();
+    }
+    intern_companions(&mut registry);
+    let mut table = BehaviourTable::new();
+    let rules = register_all(&mut registry, &mut table);
+
+    let mut world = World::new(crate::pos::Bounds::new(
+        Pos::new(-1, -1, -1),
+        Pos::new(2, 2, 2),
+    ));
+    let dust = Pos::new(0, 0, 0);
+    let east = Pos::new(1, 0, 0);
+    world.set(
+        dust,
+        registry
+            .get("minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=none]")
+            .unwrap(),
+    );
+    world.set(
+        east,
+        registry
+            .get("minecraft:lever[face=floor,facing=west,powered=false]")
+            .unwrap(),
+    );
+
+    // A lever is a signal source, so the wire faces it.
+    let sides = crate::wire::connection_state(&rules, &world, dust, [WireSide::None; 4]);
+    assert_eq!(sides[3], WireSide::Side, "east faces the lever");
+    // With only one connection, the opposite face is forced to `side` too —
+    // the symmetry rule that renders a lone neighbour as a line.
+    assert_eq!(sides[2], WireSide::Side, "west is filled in by symmetry");
+    assert_eq!(sides[0], WireSide::None);
+
+    // Take the lever away and the wire has nothing to face — so the
+    // symmetry rule fills in all four and it renders as a cross, which is
+    // what isolated dust looks like in vanilla. A dot only survives if the
+    // wire was already a dot.
+    world.set(east, StateId::AIR);
+    let sides = crate::wire::connection_state(&rules, &world, dust, sides);
+    assert_eq!(sides, [WireSide::Side; 4], "isolated dust is a cross");
+    let dot = crate::wire::connection_state(&rules, &world, dust, [WireSide::None; 4]);
+    assert_eq!(
+        dot,
+        [WireSide::None; 4],
+        "a dot with no neighbours stays a dot"
+    );
+    assert!(
+        rules.wire_with_shape(0, sides).is_some(),
+        "the recomputed shape must resolve back to a real state"
+    );
+}
+
+#[test]
+fn dust_climbs_a_full_block_and_only_leans_on_a_slab() {
+    // `getConnectingSide`: the wire connects *up* a block it can walk onto
+    // when dust sits above it, but renders that connection as `up` only
+    // when the face touching the wire is sturdy. A top slab carries the
+    // signal and stays `side`, which is why a slab staircase looks flat.
+    use crate::wire::WireSide;
+    let mut registry = StateRegistry::new();
+    for descriptor in [
+        "minecraft:air",
+        "minecraft:redstone_wire[east=none,north=none,power=0,south=none,west=none]",
+        "minecraft:cyan_concrete",
+        "minecraft:smooth_stone_slab[type=top,waterlogged=false]",
+    ] {
+        registry.intern(descriptor).unwrap();
+    }
+    intern_companions(&mut registry);
+    let mut table = BehaviourTable::new();
+    let rules = register_all(&mut registry, &mut table);
+
+    let mut world = World::new(crate::pos::Bounds::new(
+        Pos::new(-1, -1, -1),
+        Pos::new(3, 3, 3),
+    ));
+    let wire = registry
+        .get("minecraft:redstone_wire[east=none,north=none,power=0,south=none,west=none]")
+        .unwrap();
+    let dust = Pos::new(0, 0, 0);
+    world.set(dust, wire);
+    // A full cube to the east with dust on top of it.
+    world.set(
+        Pos::new(1, 0, 0),
+        registry.get("minecraft:cyan_concrete").unwrap(),
+    );
+    world.set(Pos::new(1, 1, 0), wire);
+    assert_eq!(
+        crate::wire::connecting_side(&rules, &world, dust, Dir::East, true),
+        WireSide::Up
+    );
+    // The same climb over a top slab is a `side` connection.
+    world.set(
+        Pos::new(1, 0, 0),
+        registry
+            .get("minecraft:smooth_stone_slab[type=top,waterlogged=false]")
+            .unwrap(),
+    );
+    assert_eq!(
+        crate::wire::connecting_side(&rules, &world, dust, Dir::East, true),
+        WireSide::Side
+    );
+    // Cover the wire and it cannot climb at all.
+    assert_eq!(
+        crate::wire::connecting_side(&rules, &world, dust, Dir::East, false),
+        WireSide::None,
+        "a covered wire ignores what is above its neighbour"
+    );
+}
+
+#[test]
+fn an_unrecognised_block_is_left_unregistered_rather_than_guessed() {
+    // The whole point: a block we do not implement must be *named*, not
+    // silently simulated as something plausible.
+    let mut registry = StateRegistry::new();
+    let hopper = registry
+        .intern("minecraft:hopper[facing=down,enabled=true]")
+        .unwrap();
+    let mut table = BehaviourTable::new();
+    register_all(&mut registry, &mut table);
+
+    assert!(!table.is_registered(hopper), "hopper is not implemented");
+    table.note_unknown(hopper);
+    let report = table.unknown_report(&registry).expect("must be reported");
+    assert!(report.contains("minecraft:hopper"), "{report}");
+}
+
+#[test]
+fn a_strongly_powered_conductor_re_emits_on_every_face() {
+    // Captured with the flying machine: an observer's back strongly powers
+    // a slime block, and the piston on the slime's far side reads that
+    // signal. Glass-like blocks are not conductors and stay dark.
+    let mut registry = StateRegistry::new();
+    let observer_on = registry
+        .intern("minecraft:observer[facing=west,powered=true]")
+        .unwrap();
+    let slime = registry.intern("minecraft:slime_block").unwrap();
+    let glass = registry.intern("minecraft:white_stained_glass").unwrap();
+    registry
+        .intern("minecraft:observer[facing=west,powered=false]")
+        .unwrap();
+    let mut table = BehaviourTable::new();
+    let rules = register_all(&mut registry, &mut table);
+
+    let mut world = World::new(crate::pos::Bounds::new(
+        Pos::new(0, 0, 0),
+        Pos::new(7, 1, 1),
+    ));
+    // observer(facing west, so its back is east) | slime | reader at x=2
+    world.set(Pos::new(0, 0, 0), observer_on);
+    world.set(Pos::new(1, 0, 0), slime);
+    assert!(
+        rules.is_powered(&world, &Default::default(), Pos::new(1, 0, 0), Dir::East),
+        "the slime re-emits the strong power behind the observer"
+    );
+
+    world.set(Pos::new(1, 0, 0), glass);
+    assert!(
+        !rules.is_powered(&world, &Default::default(), Pos::new(1, 0, 0), Dir::East),
+        "glass does not conduct"
+    );
+}
+
+#[test]
+fn comparator_side_inputs_use_direct_sources_and_ignore_wire_connections() {
+    let mut registry = StateRegistry::new();
+    let descriptors = [
+        ("minecraft:redstone_block", [15, 15, 15, 15, 15, 15]),
+        (
+            "minecraft:redstone_wire[east=none,north=none,power=7,south=none,west=none]",
+            [7, 7, 7, 7, 7, 7],
+        ),
+        (
+            "minecraft:lever[face=wall,facing=east,powered=true]",
+            [0, 0, 0, 0, 15, 0],
+        ),
+        ("minecraft:redstone_torch[lit=true]", [0, 15, 0, 0, 0, 0]),
+        (
+            "minecraft:observer[facing=west,powered=true]",
+            [0, 0, 0, 0, 0, 15],
+        ),
+        (
+            "minecraft:comparator[facing=west,mode=compare,powered=true]",
+            [0, 0, 0, 0, 0, 9],
+        ),
+        ("minecraft:observer[facing=west,powered=false]", [0; 6]),
+        ("minecraft:stone", [0; 6]),
+    ];
+    let states: Vec<_> = descriptors
+        .iter()
+        .map(|(name, _)| registry.intern(name).unwrap())
+        .collect();
+    let mut table = BehaviourTable::new();
+    let rules = register_all(&mut registry, &mut table);
+    let pos = Pos::new(0, 0, 0);
+    let mut world = World::new(crate::Bounds::new(Pos::new(-2, -2, -2), Pos::new(2, 2, 2)));
+    let mut outputs = crate::behaviour::ComparatorOutputs::new();
+    outputs.insert(pos, 9);
+    let directions = [
+        Dir::Down,
+        Dir::Up,
+        Dir::North,
+        Dir::South,
+        Dir::West,
+        Dir::East,
+    ];
+    for (state, (name, expected)) in states.iter().zip(descriptors) {
+        world.set(pos, *state);
+        for (direction, strength) in directions.into_iter().zip(expected) {
+            assert_eq!(
+                rules.control_input_signal(&world, &outputs, pos, direction),
+                strength,
+                "{name} toward {direction:?}"
+            );
+        }
+    }
+    // Strongly powered stone emits ordinary power on every face, but is
+    // still not a comparator side source. This is the Hipster door's wool.
+    world.set(pos, *states.last().unwrap());
+    world.set(pos.offset(Dir::West), states[4]);
+    assert_eq!(rules.signal_strength(&world, &outputs, pos, Dir::East), 15);
+    assert_eq!(
+        rules.control_input_signal(&world, &outputs, pos, Dir::East),
+        0
+    );
+}
+
+#[test]
+fn powered_components_are_classified_as_sources() {
+    let mut registry = StateRegistry::new();
+    let off = registry
+        .intern("minecraft:repeater[delay=1,facing=east,locked=false,powered=false]")
+        .unwrap();
+    let on = registry
+        .intern("minecraft:repeater[delay=1,facing=east,locked=false,powered=true]")
+        .unwrap();
+    let mut table = BehaviourTable::new();
+    let rules = register_all(&mut registry, &mut table);
+
+    assert!(rules.powered.contains(&on), "a powered repeater emits");
+    assert!(!rules.powered.contains(&off), "an unpowered one does not");
+    assert!(rules.diodes.contains_key(&off), "both states are diodes");
+}
+
+#[test]
+fn the_elevators_idle_crafter_is_a_disabled_slot_analog_container() {
+    let mut registry = StateRegistry::new();
+    let idle = registry
+        .intern("minecraft:crafter[crafting=false,orientation=west_up,triggered=false]")
+        .unwrap();
+    let active = registry
+        .intern("minecraft:crafter[crafting=true,orientation=west_up,triggered=true]")
+        .unwrap();
+    let mut table = BehaviourTable::new();
+    let rules = register_all(&mut registry, &mut table);
+    assert_eq!(
+        table.get(idle).map(|behaviour| behaviour.name()),
+        Some("idle-crafter-container")
+    );
+    assert!(
+        !table.is_registered(active),
+        "active recipe execution must remain a loud unsupported state"
+    );
+
+    let pos = Pos::new(0, 0, 0);
+    let mut world = World::new(crate::Bounds::new(pos, pos));
+    world.set(pos, idle);
+    let mut inventory = crate::inventory::Inventory::empty(9);
+    inventory.blocked_slots = 1;
+    let mut inventories = crate::inventory::InventoryMap::new();
+    inventories.insert(pos, inventory);
+    assert_eq!(rules.analog_signal(&world, &inventories, &[], pos), Some(1));
+    inventories
+        .get_mut(&pos)
+        .unwrap()
+        .stacks
+        .push(crate::inventory::ItemStack {
+            slot: 1,
+            id: "minecraft:stone".to_string(),
+            count: 1,
+            contents: None,
+        });
+    assert_eq!(rules.analog_signal(&world, &inventories, &[], pos), Some(2));
+    assert_eq!(rules.container_slots_at(&world, pos), Some(9));
+}
+
+#[test]
+fn a_hopper_inserts_after_the_crafters_disabled_slot() {
+    let hopper_pos = Pos::new(0, 0, 0);
+    let crafter_pos = Pos::new(1, 0, 0);
+    let mut sim =
+        crate::Simulation::new(crate::Bounds::new(Pos::new(-1, -1, -1), Pos::new(2, 1, 1)));
+    let hopper = sim
+        .registry_mut()
+        .intern("minecraft:hopper[enabled=true,facing=east]")
+        .unwrap();
+    let crafter = sim
+        .registry_mut()
+        .intern("minecraft:crafter[crafting=false,orientation=west_up,triggered=false]")
+        .unwrap();
+    intern_companions(sim.registry_mut());
+    sim.world_mut().set(hopper_pos, hopper);
+    sim.world_mut().set(crafter_pos, crafter);
+    let mut source = crate::inventory::Inventory::empty(5);
+    source.stacks.push(crate::inventory::ItemStack {
+        slot: 0,
+        id: "minecraft:stone".to_string(),
+        count: 1,
+        contents: None,
+    });
+    sim.set_inventory(hopper_pos, source);
+    let mut target = crate::inventory::Inventory::empty(9);
+    target.blocked_slots = 1;
+    sim.set_inventory(crafter_pos, target);
+    {
+        let mut table = std::mem::take(sim.behaviours_mut());
+        register_all(sim.registry_mut(), &mut table);
+        *sim.behaviours_mut() = table;
+    }
+    sim.add_block_entity_ticker(hopper_pos);
+    sim.run(1);
+
+    let target = sim.inventory(crafter_pos).unwrap();
+    assert!(
+        target.stacks.iter().all(|stack| stack.slot != 0),
+        "the disabled slot must reject insertion"
+    );
+    assert!(target
+        .stacks
+        .iter()
+        .any(|stack| { stack.slot == 1 && stack.id == "minecraft:stone" && stack.count == 1 }));
+}
+
+/// The blocks that rejected twenty of twenty-eight community doors, each
+/// one an ordinary piece of decoration. Taken from the minimal breaking
+/// sets the batch run bisected out of the real files.
+#[test]
+fn ordinary_decoration_is_building_material() {
+    for name in [
+        "minecraft:yellow_wool",
+        "minecraft:light_blue_wool",
+        "minecraft:green_wool",
+        "minecraft:white_wool",
+        "minecraft:red_concrete",
+        "minecraft:yellow_concrete",
+        "minecraft:orange_concrete",
+        "minecraft:purple_concrete",
+        "minecraft:purple_concrete_powder",
+        "minecraft:magenta_stained_glass",
+        "minecraft:quartz_bricks",
+        "minecraft:stone_brick_wall",
+        "minecraft:polished_deepslate_wall",
+        "minecraft:oak_log",
+        "minecraft:sand",
+        "minecraft:gray_glazed_terracotta",
+        "minecraft:polished_deepslate_stairs",
+        "minecraft:cyan_carpet",
+        "minecraft:white_stained_glass_pane",
+        "minecraft:glow_lichen",
+        "minecraft:mushroom_stem",
+        "minecraft:ochre_froglight",
+        "minecraft:pumpkin",
+    ] {
+        assert!(
+            is_material(&DescriptorRef::parse(name)),
+            "{name} should be building material"
+        );
+    }
+}
+
+/// Shape drives conduction and hopper suction, so a wall must never be
+/// mistaken for the stone it is cut from.
+#[test]
+fn decoration_keeps_its_shape() {
+    for name in [
+        "minecraft:stone_brick_wall",
+        "minecraft:oak_fence",
+        "minecraft:quartz_stairs",
+        "minecraft:cyan_carpet",
+        "minecraft:glass_pane",
+        "minecraft:glow_lichen",
+    ] {
+        assert!(
+            is_material(&DescriptorRef::parse(name)),
+            "{name} is not a full cell"
+        );
+        assert!(
+            !is_full_cube(&DescriptorRef::parse(name)),
+            "{name} must not fill its cell"
+        );
+        assert!(
+            !is_conductor(&DescriptorRef::parse(name)),
+            "{name} must not conduct"
+        );
+    }
+    for name in [
+        "minecraft:blue_stained_glass",
+        "minecraft:birch_leaves",
+        "minecraft:ice",
+    ] {
+        assert!(
+            is_material(&DescriptorRef::parse(name)),
+            "{name} is glass-like"
+        );
+        assert!(
+            is_full_cube(&DescriptorRef::parse(name)),
+            "{name} still fills its cell"
+        );
+        assert!(
+            !is_conductor(&DescriptorRef::parse(name)),
+            "{name} must not conduct"
+        );
+    }
+    for name in [
+        "minecraft:yellow_wool",
+        "minecraft:red_concrete",
+        "minecraft:oak_planks",
+        "minecraft:mushroom_stem",
+        "minecraft:ochre_froglight",
+        "minecraft:pumpkin",
+    ] {
+        assert!(
+            is_conductor(&DescriptorRef::parse(name)),
+            "{name} is an ordinary solid"
+        );
+    }
+}
+
+#[test]
+fn a_mushroom_stem_is_not_a_log_and_soft_decor_breaks_when_pushed() {
+    let mut registry = StateRegistry::new();
+    let mushroom = registry.intern("minecraft:mushroom_stem").unwrap();
+    let crimson = registry.intern("minecraft:crimson_stem").unwrap();
+    let pumpkin = registry.intern("minecraft:pumpkin").unwrap();
+    let lichen = registry
+        .intern("minecraft:glow_lichen[down=false,east=false,north=true,south=false,up=false,waterlogged=false,west=false]")
+        .unwrap();
+    let mut table = BehaviourTable::new();
+    let rules = register_all(&mut registry, &mut table);
+    assert!(!rules.logs.contains(&mushroom));
+    assert!(rules.logs.contains(&crimson));
+
+    let mut world = World::new(crate::Bounds::new(Pos::new(0, 0, 0), Pos::new(1, 0, 0)));
+    world.set(Pos::new(0, 0, 0), pumpkin);
+    world.set(Pos::new(1, 0, 0), lichen);
+    assert!(rules.destroys(&world, Pos::new(0, 0, 0)));
+    assert!(rules.destroys(&world, Pos::new(1, 0, 0)));
+}
+
+/// `minecraft:piston_head` ends in `_head`. A decoration family that ran
+/// before the implemented blocks claimed it and replaced a piston's arm
+/// with a brick, which broke every door in the corpus — the reason the
+/// material check is the *last* arm of the registration match.
+#[test]
+fn implemented_blocks_outrank_the_decoration_families() {
+    let mut registry = StateRegistry::new();
+    let head = registry
+        .intern("minecraft:piston_head[facing=up,short=false,type=normal]")
+        .unwrap();
+    let mut table = BehaviourTable::default();
+    register_all(&mut registry, &mut table);
+    assert_eq!(
+        table.get(head).map(|b| b.name()),
+        Some("piston_head"),
+        "a piston head is an arm, not decoration"
+    );
+}
+
+/// Blocks that carry redstone state are not decoration, however solid they
+/// look. Asserting one away would silently change what a door does.
+#[test]
+fn redstone_components_are_never_called_decoration() {
+    for name in [
+        "minecraft:waxed_copper_bulb",
+        "minecraft:waxed_oxidized_copper_bulb",
+        "minecraft:piston_head",
+        "minecraft:observer",
+        "minecraft:redstone_lamp",
+        "minecraft:iron_door",
+    ] {
+        assert!(
+            !is_material(&DescriptorRef::parse(name)),
+            "{name} has behaviour worth modelling"
+        );
+    }
+}
+
+#[test]
+fn unknown_material_lookalikes_remain_unregistered() {
+    let mut registry = StateRegistry::new();
+    let mut table = BehaviourTable::new();
+    let names = [
+        "example:oak_button[powered=true]",
+        "minecraft:future_block",
+        "minecraft:polished_future",
+        "example:glass_pane",
+        "minecraft:future_stairs",
+        "minecraft:red_shrub",
+        "minecraft:future_shulker_box",
+    ];
+    for name in names {
+        assert!(is_simulation_component(name), "{name}");
+        assert!(!is_collision_full_cube(name), "{name}");
+        assert_eq!(container_slots(name), None, "{name}");
+        registry.intern(name).unwrap();
+    }
+    register_all(&mut registry, &mut table);
+    for name in names {
+        assert!(!table.is_registered(registry.get(name).unwrap()), "{name}");
+    }
+}
+
+/// The whole point, end to end: a build dressed in the decoration that used
+/// to be fatal still loads *and* still works. Twenty of twenty-eight
+/// community doors were rejected outright because a wool block somewhere in
+/// the casing had no behaviour, so this asserts both halves — nothing is
+/// reported unknown, and the piston the decoration surrounds still extends.
+#[test]
+fn a_decorated_build_loads_and_its_piston_still_fires() {
+    use crate::Bounds;
+    let mut sim = crate::Simulation::new(Bounds::new(Pos::new(0, 0, 0), Pos::new(15, 15, 15)));
+
+    // A note block sitting on wool plays `guitar`, not `harp` — the
+    // instrument is read off the block underneath. Interning only harp and
+    // basedrum left every other note block without its powered partner and
+    // dropped it as unimplemented, which is three more doors in the corpus.
+    let decoration = [
+        "minecraft:yellow_wool",
+        "minecraft:purple_concrete",
+        "minecraft:magenta_stained_glass",
+        "minecraft:stone_brick_wall",
+        "minecraft:polished_deepslate_stairs",
+        "minecraft:cyan_carpet",
+        "minecraft:oak_log",
+        "minecraft:quartz_bricks",
+        "minecraft:shroomlight",
+        "minecraft:note_block[instrument=guitar,note=0,powered=false]",
+    ];
+    let mut placed = Vec::new();
+    for (i, name) in decoration.iter().enumerate() {
+        let id = sim.registry_mut().intern(name).unwrap();
+        let at = Pos::new(7, 1 + i as i32, 7);
+        sim.world_mut().set(at, id);
+        placed.push((at, id, *name));
+    }
+
+    let piston = sim
+        .registry_mut()
+        .intern("minecraft:piston[extended=false,facing=east]")
+        .unwrap();
+    let lever = sim
+        .registry_mut()
+        .intern("minecraft:lever[face=floor,facing=north,powered=false]")
+        .unwrap();
+    let base = sim.registry_mut().intern("minecraft:stone").unwrap();
+    sim.world_mut().set(Pos::new(2, 1, 2), piston);
+    sim.world_mut().set(Pos::new(2, 0, 3), base);
+    sim.world_mut().set(Pos::new(2, 1, 3), lever);
+
+    intern_companions(sim.registry_mut());
+    let mut table = std::mem::take(sim.behaviours_mut());
+    register_all(sim.registry_mut(), &mut table);
+    *sim.behaviours_mut() = table;
+
+    assert_eq!(
+        sim.unknown_report(),
+        None,
+        "ordinary decoration must not reject the build"
+    );
+    for (at, id, name) in placed {
+        assert_eq!(sim.world().get(at), id, "{name} must survive registration");
+    }
+
+    sim.use_block(Pos::new(2, 1, 3));
+    sim.run_until_quiescent(50);
+    assert!(
+        Descriptor::parse(
+            sim.registry()
+                .descriptor(sim.world().get(Pos::new(2, 1, 2)))
+                .unwrap()
+        )
+        .flag("extended"),
+        "the piston inside the decoration must still extend"
+    );
+}
+
+mod indexed_wire_tests {
+    use super::*;
+    use crate::wire::{WireSide, WireWorld};
+
+    #[test]
+    fn every_shape_index_and_api_domain() {
+        let mut rules = VanillaRules::default();
+        let mut seen = vec![false; 256 * 81];
+        let mut world = World::new(crate::Bounds::new(Pos::new(-2, -2, -2), Pos::new(2, 2, 2)));
+        let pos = Pos::new(0, 0, 0);
+        assert_eq!(rules.wire_with_power(&world, pos, 0), None);
+        for power in 0..=u8::MAX {
+            for n in [WireSide::None, WireSide::Side, WireSide::Up] {
+                for s in [WireSide::None, WireSide::Side, WireSide::Up] {
+                    for w in [WireSide::None, WireSide::Side, WireSide::Up] {
+                        for e in [WireSide::None, WireSide::Side, WireSide::Up] {
+                            let sides = [n, s, w, e];
+                            let index = wire_shape_index(power, sides);
+                            assert!(!seen[index]);
+                            seen[index] = true;
+                            assert_eq!(rules.wire_with_shape(power, sides), None);
+                            rules.wire_shapes.resize(index + 1, None);
+                            let id = StateId((index + 1) as u16);
+                            rules.wire_shapes[index] = Some(id);
+                            rules.wires.insert(id, (power, sides));
+                            world.set(pos, id);
+                            assert_eq!(rules.wire_with_shape(power, sides), Some(id));
+                            assert_eq!(
+                                rules.wire_with_power(&world, pos, power),
+                                if power <= 15 { Some(id) } else { None }
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(seen.into_iter().all(|v| v));
+        world.set(pos, StateId(u16::MAX));
+        assert_eq!(rules.wire_with_power(&world, pos, 0), None);
+    }
+}

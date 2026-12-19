@@ -32,15 +32,6 @@ pub trait WireWorld: Send + Sync {
     fn live_target(&self, _world: &mut World, _outputs: &crate::behaviour::ComparatorOutputs, _pos: Pos) -> Option<u8> {
         None
     }
-    /// Optional concrete-rule experiment. Implementations with observable or
-    /// custom query behavior keep the default exact evaluator.
-    #[cfg(feature = "experiment-wire-plan")]
-    fn planned_target(
-        &self,
-        _world: &World,
-        _outputs: &crate::behaviour::ComparatorOutputs,
-        _pos: Pos,
-    ) -> Option<u8> { None }
 
     /// Where this world's `(0, 0, 0)` sits in the game's coordinates.
     ///
@@ -362,7 +353,7 @@ pub(crate) fn connects_toward_fast(
     }
 }
 
-#[cfg(all(test, feature = "experiment-directional"))]
+#[cfg(test)]
 fn connected_toward_by(
     current: [WireSide; 4],
     toward: Dir,
@@ -489,12 +480,10 @@ fn update_power_strength_with<R: WireWorld + ?Sized>(
         update_isolated(rules, ctx, pos, current, from);
         return;
     }
-    #[cfg(feature = "experiment-wire-plan")]
-    let planned = rules.planned_target(ctx.world, ctx.comparator_out, pos);
-    #[cfg(not(feature = "experiment-wire-plan"))]
-    let planned: Option<u8> = None;
     #[cfg(feature = "live-wire-plans")]
-    let planned = planned.or_else(|| rules.live_target(ctx.world, ctx.comparator_out, pos));
+    let planned = rules.live_target(ctx.world, ctx.comparator_out, pos);
+    #[cfg(not(feature = "live-wire-plans"))]
+    let planned: Option<u8> = None;
     let target = planned.unwrap_or_else(|| {
         let block = rules.block_signal(ctx, pos);
         if block == 15 {
@@ -970,7 +959,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "experiment-directional"))]
+#[cfg(test)]
 mod directional_tests {
     use super::*;
     use crate::pos::Bounds;

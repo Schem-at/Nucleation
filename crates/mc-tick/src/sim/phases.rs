@@ -1,0 +1,1929 @@
+use super::{is_comparator, SimCollision, Simulation, StopReason, MAX_EVENT_CHAIN};
+use crate::behaviour::{BlockChange, TickCtx};
+use crate::phase::{Phase, PHASE_ORDER};
+#[cfg(feature = "live-wire-plans")]
+use crate::pos::Dir;
+use crate::pos::Pos;
+use crate::schedule::BlockEvent;
+use crate::state::StateId;
+
+impl Simulation {
+    /// One random-tick pass — `randomTickSpeed` attempts per 4096 blocks.
+    fn run_random_ticks(&mut self) {
+        let bounds = self.world.bounds();
+        let (min, max) = (bounds.min, bounds.max);
+        let size = (
+            (max.x - min.x + 1).max(1),
+            (max.y - min.y + 1).max(1),
+            (max.z - min.z + 1).max(1),
+        );
+        let volume = i64::from(size.0) * i64::from(size.1) * i64::from(size.2);
+        let attempts = ((volume + 4095) / 4096) * i64::from(self.random_tick_speed);
+        let mut picks = Vec::with_capacity(attempts as usize);
+        for _ in 0..attempts {
+            picks.push(Pos::new(
+                min.x + self.random_rng.next_int(size.0),
+                min.y + self.random_rng.next_int(size.1),
+                min.z + self.random_rng.next_int(size.2),
+            ));
+        }
+        for pos in picks {
+            let state = self.world.get(pos);
+            let Some(behaviour) = self.behaviours.get(state) else {
+                continue;
+            };
+            let mut ctx = TickCtx {
+                drain: Some(crate::behaviour::Drain {
+                    pending: &mut self.pending,
+                    unknown_seen: &mut self.unknown_seen,
+                    upd_log: self.upd_log.as_mut(),
+                    phase: self.phase,
+                }),
+                behaviours: Some(&self.behaviours),
+                world: &mut self.world,
+                ticks: &mut self.ticks,
+                fluids: &mut self.fluids,
+                events: &mut self.events,
+                states: &self.registry,
+                tick: self.tick,
+                boundary: false,
+                updates: &mut self.updates,
+                moves: &mut self.moves,
+                toggles: &mut self.toggles,
+                comparator_out: &mut self.comparator_out,
+                inventories: &mut self.inventories,
+                hopper_state: &mut self.hopper_state,
+                commands: &self.commands,
+                command_powered: &mut self.command_powered,
+                tickers: &mut self.tickers,
+                item_entities: &mut self.item_entities,
+                minecarts: &mut self.minecarts,
+                conductors: &self.conductors,
+                inv_log: self.inv_log.as_mut(),
+                log: self.log.as_mut(),
+            };
+            behaviour.on_random_tick(&mut ctx, pos);
+            self.propagate();
+        }
+    }
+
+    #[cfg(feature = "live-wire-plans")]
+    pub(crate) fn flush_and_drop_compiled(&mut self) {
+        if let Some(mut eng) = self.compiled_tick.take() {
+            eng.flush_all_into(
+                &mut self.world,
+                &mut self.comparator_out,
+                &mut self.toggles,
+                &mut self.ticks,
+                self.tick,
+            );
+        }
+        self.compiled_tick_rejected = false;
+    }
+
+    #[cfg(feature = "live-wire-plans")]
+    fn compiled_eligible(&self) -> bool {
+        if !self.world.wire_nets_enabled()
+            || self.behaviours.has_custom
+            || self.log.is_some()
+            || self.upd_log.is_some()
+            || self.timeline.is_some()
+            || crate::diagnostics::tracing()
+            || self.random_tick_speed != 0
+            || self.ticking.is_some()
+            || !self.fluids.is_empty()
+            || !self.events.is_empty()
+            || !self.moves.is_empty()
+            || !self.commands.is_empty()
+            || !self.world.jukebox_ticks.is_empty()
+            || !self.world.creaking_hearts.is_empty()
+            || !self.item_entities.items.is_empty()
+            || !self.item_entities.eggs.is_empty()
+            || !self.item_entities.powder.is_empty()
+            || !self.item_entities.pending_spawns.is_empty()
+            || self.item_entities.wire_orientation.is_some()
+            || !self.minecarts.is_empty()
+            || !self.bodies.is_empty()
+            || !self.tnts.is_empty()
+            || self.refusal().is_some()
+        {
+            return false;
+        }
+        // Allow idle disabled hoppers (e.g. CPU-21's single disabled hopper),
+        // rejecting any actively ticking or enabled hopper.
+        for &tpos in &self.tickers {
+            let desc = self.registry.descriptor(self.world.get(tpos)).unwrap_or("");
+            if !desc.starts_with("minecraft:hopper[enabled=false") {
+                return false;
+            }
+            if self
+                .hopper_state
+                .get(&tpos)
+                .is_some_and(|h| h.cooldown > 0)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[cfg(feature = "live-wire-plans")]
+    fn ensure_compiled_tick(&mut self) -> bool {
+        if self.compiled_tick.is_some() {
+            if self.compiled_eligible() {
+                return true;
+            }
+            self.flush_and_drop_compiled();
+            return false;
+        }
+        if self.compiled_tick_rejected || !self.compiled_eligible() {
+            return false;
+        }
+        if let Some(eng) = crate::compiled_tick::CompiledTickEngine::try_compile(
+            &self.world,
+            &self.behaviours,
+            &self.comparator_out,
+            &self.inventories,
+            &self.minecarts,
+            &self.ticks,
+            &self.toggles,
+        ) {
+            self.ticks.clear_pending();
+            self.compiled_tick = Some(eng);
+            true
+        } else {
+            self.compiled_tick_rejected = true;
+            false
+        }
+    }
+
+    #[cfg(feature = "live-wire-plans")]
+    fn handle_compiled_boundary(
+        &mut self,
+        eng: &mut Box<crate::compiled_tick::CompiledTickEngine>,
+    ) -> Option<StopReason> {
+        eng.sync_dirty_to_world(&mut self.world, &mut self.comparator_out, &mut self.toggles);
+        let hits = eng.take_boundary_hits();
+        for bpos in hits {
+            self.updates.push(crate::behaviour::UpdateEntry::single(
+                bpos,
+                Dir::Down,
+                crate::behaviour::UpdateKind::Neighbor,
+            ));
+            self.propagate();
+        }
+        if !self.events.is_empty() {
+            if let Some(stop) = self.run_phase(Phase::BlockEvents) {
+                return Some(stop);
+            }
+        }
+        if !self.moves.is_empty() || !self.tickers.is_empty() {
+            if let Some(stop) = self.run_phase(Phase::BlockEntities) {
+                return Some(stop);
+            }
+        }
+        None
+    }
+
+    /// Run exactly one tick, walking all ten phases in order.
+    pub fn step(&mut self) -> StopReason {
+        if self.refusal().is_some() {
+            return StopReason::Unsupported;
+        }
+        #[cfg(feature = "live-wire-plans")]
+        if self.ensure_compiled_tick() {
+            let mut eng = self.compiled_tick.take().unwrap();
+            let outcome = eng.step_one(self.tick);
+            if matches!(outcome, crate::compiled_tick::StepOutcome::BoundaryHit) {
+                self.in_tick = true;
+                let stop = self.handle_compiled_boundary(&mut eng);
+                self.in_tick = false;
+                self.phase = None;
+                if let Some(stop) = stop {
+                    eng.flush_all_into(
+                        &mut self.world,
+                        &mut self.comparator_out,
+                        &mut self.toggles,
+                        &mut self.ticks,
+                        self.tick,
+                    );
+                    self.compiled_tick_rejected = true;
+                    return stop;
+                }
+                if !self.moves.is_empty() || !self.fluids.is_empty() || !self.ticks.is_empty() || !self.compiled_eligible() {
+                    eng.flush_all_into(
+                        &mut self.world,
+                        &mut self.comparator_out,
+                        &mut self.toggles,
+                        &mut self.ticks,
+                        self.tick,
+                    );
+                    self.compiled_tick_rejected = true;
+                } else {
+                    self.compiled_tick = Some(eng);
+                }
+            } else {
+                eng.sync_dirty_to_world(&mut self.world, &mut self.comparator_out, &mut self.toggles);
+                self.compiled_tick = Some(eng);
+            }
+            self.tick += 1;
+            return StopReason::Completed;
+        }
+        self.in_tick = true;
+        for phase in PHASE_ORDER {
+            let stop = self.run_phase(phase).or_else(|| self.refusal().map(|_| StopReason::Unsupported));
+            if let Some(stop) = stop {
+                // A phase-level failure ends the tick immediately; continuing
+                // would build further state on top of a known-bad tick.
+                self.in_tick = false;
+                self.phase = None;
+                return stop;
+            }
+        }
+        self.emit_entity_events();
+        self.in_tick = false;
+        self.phase = None;
+        self.tick += 1;
+        // Burnout only looks back a fixed window, so anything older is dead weight.
+        if !self.toggles.is_empty() {
+            let horizon = self
+                .tick
+                .saturating_sub(crate::components::TORCH_BURNOUT_WINDOW);
+            self.toggles.retain(|(_, t)| *t >= horizon);
+        }
+        StopReason::Completed
+    }
+
+    /// Opt-in fast (Alternate-Current-style) wire-network collapsing.
+    ///
+    /// Default `false` keeps 100% vanilla-exact update order and collapses only
+    /// provably equivalent dust networks. Enabling `true` collapses all eligible
+    /// wire networks in O(N), including those with pistons or observers attached.
+    #[cfg(feature = "live-wire-plans")]
+    pub fn set_fast_wire(&mut self, enabled: bool) {
+        self.world.set_fast_wire(enabled);
+    }
+
+    /// Whether opt-in fast wire-network collapsing is enabled.
+    #[cfg(feature = "live-wire-plans")]
+    pub fn fast_wire(&self) -> bool {
+        self.world.fast_wire()
+    }
+
+    /// Inspect wire-network collapsing statistics.
+    #[cfg(feature = "live-wire-plans")]
+    pub fn wire_net_stats(&self) -> crate::WireNetStats {
+        self.world.wire_net_stats()
+    }
+
+    /// Run `ticks` ticks, stopping early only on failure.
+    pub fn run(&mut self, ticks: u64) -> StopReason {
+        if self.refusal().is_some() {
+            return StopReason::Unsupported;
+        }
+        #[cfg(feature = "live-wire-plans")]
+        if ticks > 0 && self.ensure_compiled_tick() {
+            let mut eng = self.compiled_tick.take().unwrap();
+            let mut remaining = ticks;
+            while remaining > 0 {
+                let outcome = eng.step_one(self.tick);
+                if matches!(outcome, crate::compiled_tick::StepOutcome::BoundaryHit) {
+                    self.in_tick = true;
+                    let stop = self.handle_compiled_boundary(&mut eng);
+                    self.in_tick = false;
+                    self.phase = None;
+                    if let Some(stop) = stop {
+                        eng.flush_all_into(
+                            &mut self.world,
+                            &mut self.comparator_out,
+                            &mut self.toggles,
+                            &mut self.ticks,
+                            self.tick,
+                        );
+                        self.compiled_tick_rejected = true;
+                        return stop;
+                    }
+                    self.tick += 1;
+                    remaining -= 1;
+                    if !self.moves.is_empty() || !self.fluids.is_empty() || !self.ticks.is_empty() || !self.compiled_eligible() {
+                        eng.flush_all_into(
+                            &mut self.world,
+                            &mut self.comparator_out,
+                            &mut self.toggles,
+                            &mut self.ticks,
+                            self.tick,
+                        );
+                        self.compiled_tick_rejected = true;
+                        return self.run(remaining);
+                    }
+                } else {
+                    self.tick += 1;
+                    remaining -= 1;
+                }
+            }
+            eng.sync_dirty_to_world(&mut self.world, &mut self.comparator_out, &mut self.toggles);
+            self.compiled_tick = Some(eng);
+            return StopReason::Completed;
+        }
+        for _ in 0..ticks {
+            match self.step() {
+                StopReason::Completed => {}
+                other => return other,
+            }
+        }
+        StopReason::Completed
+    }
+
+    /// Run until nothing is scheduled, or `budget` ticks elapse.
+    pub fn run_until_quiescent(&mut self, budget: u64) -> StopReason {
+        if self.refusal().is_some() {
+            return StopReason::Unsupported;
+        }
+        #[cfg(feature = "live-wire-plans")]
+        if budget > 0 && !self.is_quiescent() && self.ensure_compiled_tick() {
+            let mut eng = self.compiled_tick.take().unwrap();
+            let mut remaining = budget;
+            while remaining > 0 {
+                if eng.is_quiescent() {
+                    eng.sync_dirty_to_world(
+                        &mut self.world,
+                        &mut self.comparator_out,
+                        &mut self.toggles,
+                    );
+                    self.compiled_tick = Some(eng);
+                    return StopReason::Quiescent;
+                }
+                let outcome = eng.step_one(self.tick);
+                if matches!(outcome, crate::compiled_tick::StepOutcome::BoundaryHit) {
+                    self.in_tick = true;
+                    let stop = self.handle_compiled_boundary(&mut eng);
+                    self.in_tick = false;
+                    self.phase = None;
+                    if let Some(stop) = stop {
+                        eng.flush_all_into(
+                            &mut self.world,
+                            &mut self.comparator_out,
+                            &mut self.toggles,
+                            &mut self.ticks,
+                            self.tick,
+                        );
+                        self.compiled_tick_rejected = true;
+                        return stop;
+                    }
+                    self.tick += 1;
+                    remaining -= 1;
+                    if !self.moves.is_empty() || !self.fluids.is_empty() || !self.ticks.is_empty() || !self.compiled_eligible() {
+                        eng.flush_all_into(
+                            &mut self.world,
+                            &mut self.comparator_out,
+                            &mut self.toggles,
+                            &mut self.ticks,
+                            self.tick,
+                        );
+                        self.compiled_tick_rejected = true;
+                        return self.run_until_quiescent(remaining);
+                    }
+                } else {
+                    self.tick += 1;
+                    remaining -= 1;
+                }
+            }
+            let quiet = eng.is_quiescent();
+            eng.sync_dirty_to_world(&mut self.world, &mut self.comparator_out, &mut self.toggles);
+            self.compiled_tick = Some(eng);
+            return if quiet {
+                StopReason::Quiescent
+            } else {
+                StopReason::BudgetExhausted
+            };
+        }
+        for _ in 0..budget {
+            if self.is_quiescent() {
+                return StopReason::Quiescent;
+            }
+            match self.step() {
+                StopReason::Completed => {}
+                other => return other,
+            }
+        }
+        if self.is_quiescent() {
+            StopReason::Quiescent
+        } else {
+            StopReason::BudgetExhausted
+        }
+    }
+
+    /// Deliver queued neighbour updates exactly as `CollectingNeighborUpdater`
+    /// does: after every single notification, entries queued during it join
+    /// the stack in call order and run depth-first before the current entry's
+    /// remaining notifications.
+    ///
+    /// Bounded (vanilla's `maxChainedNeighborUpdates` is a million): a circuit
+    /// that keeps re-notifying itself reports rather than hangs.
+    #[inline]
+    pub(super) fn propagate(&mut self) {
+        if self.updates.is_empty() && self.pending.is_empty() {
+            return;
+        }
+        let mut ctx = self.ctx();
+        ctx.drain();
+    }
+
+    /// A dispatch context over this simulation, with the update pump wired in
+    /// so a behaviour can drain mid-handler.
+    pub(super) fn ctx(&mut self) -> TickCtx<'_> {
+        TickCtx {
+            drain: Some(crate::behaviour::Drain {
+                pending: &mut self.pending,
+                unknown_seen: &mut self.unknown_seen,
+                upd_log: self.upd_log.as_mut(),
+                phase: self.phase,
+            }),
+            behaviours: Some(&self.behaviours),
+            world: &mut self.world,
+            ticks: &mut self.ticks,
+            fluids: &mut self.fluids,
+            events: &mut self.events,
+            states: &self.registry,
+            tick: self.tick,
+            // A cascade running outside a phase walk is a boundary action; its
+            // schedules use last-completed-tick time. See TickCtx::boundary.
+            boundary: !self.in_tick,
+            updates: &mut self.updates,
+            moves: &mut self.moves,
+            toggles: &mut self.toggles,
+            comparator_out: &mut self.comparator_out,
+            inventories: &mut self.inventories,
+            hopper_state: &mut self.hopper_state,
+            commands: &self.commands,
+            command_powered: &mut self.command_powered,
+            tickers: &mut self.tickers,
+            item_entities: &mut self.item_entities,
+            minecarts: &mut self.minecarts,
+            conductors: &self.conductors,
+            inv_log: self.inv_log.as_mut(),
+            log: self.log.as_mut(),
+        }
+    }
+
+    fn queue_neighbors_at(&mut self, pos: Pos) {
+        self.updates
+            .push(crate::behaviour::UpdateEntry::neighbors_at(pos));
+    }
+
+    fn queue_neighbor_shapes(&mut self, pos: Pos) {
+        self.updates
+            .push(crate::behaviour::UpdateEntry::neighbor_shapes(pos));
+    }
+
+    fn queue_own_shapes(&mut self, pos: Pos) {
+        self.updates
+            .push(crate::behaviour::UpdateEntry::own_shapes(pos));
+    }
+
+    /// Notify the neighbours of `pos`, as an external change would.
+    ///
+    /// This is how a lever flip or a block break enters the simulation.
+    pub fn notify_neighbors(&mut self, pos: Pos) {
+        #[cfg(feature = "live-wire-plans")]
+        self.flush_and_drop_compiled();
+        self.queue_neighbors_at(pos);
+        self.propagate();
+    }
+
+    /// Give every non-air block a chance to react, as placing a build does.
+    ///
+    /// Vanilla blocks receive `onPlace` when they are put down, and several use it
+    /// to evaluate their surroundings immediately — `PistonBaseBlock.onPlace` calls
+    /// `checkIfExtend`, which is why a piston with a quasi-connectivity source
+    /// diagonally above it extends the moment a structure is placed, without any
+    /// neighbour of the piston having changed.
+    ///
+    /// Call this after loading a structure and before running. Without it a build
+    /// sits inert until something happens to touch it, which is not what the game
+    /// does and made an early conformance run produce no events at all.
+    ///
+    /// Each block is notified **from all six directions**, not once nominally.
+    /// `StructureTemplate.placeInWorld` ends with an update pass that hands every
+    /// placed block shape updates from every side, and observers depend on the
+    /// difference: an observer pulses when the side it *faces* reports a change,
+    /// so structure placement pulses every observer once. Captured with the
+    /// manual-engine build — all its observers fire on placement, whatever they
+    /// face. The duplicate piston events this produces are collapsed by the
+    /// event queue's set semantics, as vanilla's are.
+    ///
+    /// # Quiet loading
+    ///
+    /// Vanilla also supports placement **without** the update pass
+    /// (`StructurePlaceSettings.knownShape`), and a capture shows it dispatches
+    /// *nothing* — no observer pulses, and even a quasi-connected piston stays
+    /// put until something else touches it. The engine equivalent is simply not
+    /// calling this method: load, and go. That is the mode a timing product
+    /// wants — instantiate a contraption at rest, then actuate and measure —
+    /// and `manual_engine_quiet_click.json` pins it: a quietly placed engine
+    /// sits completely still until its note block is clicked.
+    pub fn settle(&mut self) {
+        let occupied: Vec<Pos> = self.world.iter_non_air().map(|(pos, _)| pos).collect();
+        self.settle_with_order(&occupied);
+    }
+
+    /// Give every placed block its `onPlace`, in placement order.
+    ///
+    /// `LevelChunk.setBlockState` calls `onPlace` on the new state, and that
+    /// happens for **every** flag combination a structure placement uses —
+    /// including `knownShape`, which suppresses the neighbour and shape passes
+    /// but not this. So even a "silent" placement wakes a piston that is
+    /// already powered (`PistonBaseBlock.onPlace` → `checkIfExtend`) and lets
+    /// an observer saved mid-pulse clear itself.
+    ///
+    /// Without it a quietly loaded community build never starts: the engine
+    /// sat at zero events while the game did twelve on tick 0.
+    /// The walk is *incremental*: the structure's blocks are lifted back out of
+    /// the world and written one at a time, so a block's `onPlace` sees only
+    /// what vanilla had written by that point. It matters more than it sounds —
+    /// a comparator's `updateNeighborsInFront` fires into the repeater beside
+    /// it, and whether that repeater exists yet decides whether it books a tick
+    /// during placement or waits to be woken later.
+    ///
+    /// Writes straight to the world via `world.set` rather than through the
+    /// change log, so it must not be used while a timeline is recording — see
+    /// the invariant on [`Simulation::record_timeline`].
+    pub fn place_on_place(&mut self, order: &[Pos]) {
+        if order.is_empty() {
+            return;
+        }
+        let mut min = order[0];
+        let mut max = order[0];
+        for &p in &order[1..] {
+            min = Pos::new(min.x.min(p.x), min.y.min(p.y), min.z.min(p.z));
+            max = Pos::new(max.x.max(p.x), max.y.max(p.y), max.z.max(p.z));
+        }
+        let sx = (i64::from(max.x) - i64::from(min.x) + 1) as u64;
+        let sy = (i64::from(max.y) - i64::from(min.y) + 1) as u64;
+        let sz = (i64::from(max.z) - i64::from(min.z) + 1) as u64;
+        let dense_vol = sx.saturating_mul(sy).saturating_mul(sz);
+        let (dense_index, sparse_index): (Option<Vec<u32>>, Option<std::collections::HashMap<Pos, usize>>) =
+            if dense_vol <= 2_000_000 {
+                let mut grid = vec![u32::MAX; dense_vol as usize];
+                let stride_y = (sx * sz) as usize;
+                let stride_z = sx as usize;
+                for (i, &pos) in order.iter().enumerate() {
+                    let idx = (pos.y - min.y) as usize * stride_y
+                        + (pos.z - min.z) as usize * stride_z
+                        + (pos.x - min.x) as usize;
+                    grid[idx] = i as u32;
+                }
+                (Some(grid), None)
+            } else {
+                let mut map = std::collections::HashMap::with_capacity(order.len());
+                for (i, &pos) in order.iter().enumerate() {
+                    map.insert(pos, i);
+                }
+                (None, Some(map))
+            };
+        let stride_y = (sx * sz) as usize;
+        let stride_z = sx as usize;
+        let placed_before = |target: Pos, current: usize| -> bool {
+            if let Some(ref grid) = dense_index {
+                let dx = target.x.wrapping_sub(min.x) as u32;
+                let dy = target.y.wrapping_sub(min.y) as u32;
+                let dz = target.z.wrapping_sub(min.z) as u32;
+                if (dx as u64) >= sx || (dy as u64) >= sy || (dz as u64) >= sz {
+                    return false;
+                }
+                let idx = dy as usize * stride_y + dz as usize * stride_z + dx as usize;
+                (grid[idx] as usize) < current
+            } else {
+                sparse_index
+                    .as_ref()
+                    .and_then(|m| m.get(&target))
+                    .is_some_and(|&placed| placed < current)
+            }
+        };
+
+        let placed: Vec<StateId> = order.iter().map(|pos| self.world.get(*pos)).collect();
+        for pos in order {
+            self.world.set(*pos, StateId::AIR);
+        }
+        for (i, pos) in order.iter().enumerate() {
+            self.world.set(*pos, placed[i]);
+            // The write's own shape propagation: `markAndNotifyBlock` skips it
+            // only for `UPDATE_KNOWN_SHAPE`, which a structure placement does
+            // not set on its block writes — so this happens even under
+            // `knownShape`, and it is how an observer gets its pulse scheduled
+            // in a build the game places "silently". Only blocks already down
+            // can hear it.
+            let mut items: smallvec::SmallVec<[(Pos, crate::pos::Dir, crate::behaviour::UpdateKind); 6]> =
+                smallvec::SmallVec::new();
+            for dir in crate::pos::UPDATE_SHAPE_ORDER {
+                let target = pos.offset(dir);
+                if placed_before(target, i) {
+                    items.push((target, dir.opposite(), crate::behaviour::UpdateKind::Shape));
+                }
+            }
+            if !items.is_empty() {
+                let entry = if items.len() == 1 {
+                    let (p, d, k) = items[0];
+                    crate::behaviour::UpdateEntry::single(p, d, k)
+                } else {
+                    crate::behaviour::UpdateEntry::new(items.into_vec())
+                };
+                self.updates.push(entry);
+                self.propagate();
+            }
+
+            let state = self.world.get(*pos);
+            if state == StateId::AIR {
+                continue;
+            }
+            if self.behaviours.flags_of(state) & crate::behaviour::FLAG_INERT == 0 {
+                let Some(behaviour) = self.behaviours.get(state) else {
+                    self.unknown_seen.push(state);
+                    continue;
+                };
+                let mut ctx = TickCtx {
+                    drain: Some(crate::behaviour::Drain {
+                        pending: &mut self.pending,
+                        unknown_seen: &mut self.unknown_seen,
+                        upd_log: self.upd_log.as_mut(),
+                        phase: self.phase,
+                    }),
+                    behaviours: Some(&self.behaviours),
+                    world: &mut self.world,
+                    ticks: &mut self.ticks,
+                    fluids: &mut self.fluids,
+                    events: &mut self.events,
+                    states: &self.registry,
+                    tick: self.tick,
+                    boundary: true,
+                    updates: &mut self.updates,
+                    moves: &mut self.moves,
+                    toggles: &mut self.toggles,
+                    comparator_out: &mut self.comparator_out,
+                    inventories: &mut self.inventories,
+                    hopper_state: &mut self.hopper_state,
+                    commands: &self.commands,
+                    command_powered: &mut self.command_powered,
+                    tickers: &mut self.tickers,
+                    item_entities: &mut self.item_entities,
+                    minecarts: &mut self.minecarts,
+                    conductors: &self.conductors,
+                    inv_log: self.inv_log.as_mut(),
+                    log: self.log.as_mut(),
+                };
+                behaviour.on_placed(&mut ctx, *pos);
+                self.propagate();
+            }
+
+            // `markAndNotifyBlock` after the write: flag 1 is set (the harness
+            // places with flags 3), so every block notifies its neighbours as
+            // it lands. `knownShape` gates the *update pass* that follows the
+            // placement loop, not this — which is why a "silent" placement
+            // still schedules torches and wakes pistons.
+            //
+            // The order within a write is `onPlace`, then this: a block reacts
+            // to its own arrival before the neighbourhood hears about it.
+            self.queue_neighbors_at(*pos);
+            self.propagate();
+        }
+
+        // `placeInWorld` ends each block's turn with `BlockEntity.setChanged()`
+        // for anything carrying NBT — and that runs even under `knownShape`,
+        // where nothing else does. `setChanged` calls
+        // `Level.updateNeighbourForOutputSignal`, so every placed container
+        // pokes the comparators around it. Without it a comparator saved
+        // `powered=true` over a barrel is never told to re-read, sits lit, and
+        // locks the repeater beside it — which was the whole of the tick-1 gap.
+        if !self.block_entities.is_empty() {
+            let containers: Vec<Pos> = order
+                .iter()
+                .copied()
+                .filter(|pos| self.block_entities.contains(pos))
+                .collect();
+            for pos in containers {
+                self.update_neighbour_for_output_signal(pos);
+                self.propagate();
+            }
+        }
+    }
+
+    /// Place one block the way a player's hand does.
+    ///
+    /// Vanilla's placement derives the block's state from its surroundings
+    /// *before* anything reacts — `getStateForPlacement` plus the
+    /// `updateShape` chain — so a wire arrives already connected, and only
+    /// then does `onPlace` run and the neighbourhood hear about it. The
+    /// engine's equivalent, in order:
+    ///
+    /// 1. write the state, and deliver a shape update *to* the placed block
+    ///    from all six sides — the placed state re-derives itself in place;
+    /// 2. `on_placed` — the genuine-placement hook (a wire recomputes its
+    ///    power, a repeater its lock);
+    /// 3. the flag-3 notification: neighbour updates plus the shape pass.
+    ///
+    /// This differs from [`Self::place_block`], which is an *actuator write*
+    /// (a dropped-in redstone block, a test harness poke): that path runs
+    /// `on_state_changed` and never the placement derivation, which is why a
+    /// wire written through it stays shaped as authored.
+    pub fn place_block_by_hand(&mut self, pos: Pos, state: StateId) {
+        #[cfg(feature = "live-wire-plans")]
+        self.flush_and_drop_compiled();
+        let previous = self.world.get(pos);
+        if previous == state {
+            return;
+        }
+        self.world.set(pos, state);
+        self.inventories.remove(&pos);
+        if let Some(log) = self.log.as_mut() {
+            log.push(BlockChange {
+                tick: self.tick,
+                pos,
+                from: previous,
+                to: state,
+            });
+        }
+
+        // 1. The placement derivation: the placed block hears a shape update
+        //    from every side, in vanilla's own shape order.
+        let items: Vec<(Pos, crate::pos::Dir, crate::behaviour::UpdateKind)> =
+            crate::pos::UPDATE_SHAPE_ORDER
+                .iter()
+                .map(|dir| (pos, *dir, crate::behaviour::UpdateKind::Shape))
+                .collect();
+        self.updates.push(crate::behaviour::UpdateEntry::new(items));
+        self.propagate();
+
+        // 2. `onPlace`, on whatever the derivation left in the cell.
+        let state = self.world.get(pos);
+        if state != StateId::AIR {
+            if let Some(behaviour) = self.behaviours.get(state) {
+                let mut ctx = TickCtx {
+                    drain: Some(crate::behaviour::Drain {
+                        pending: &mut self.pending,
+                        unknown_seen: &mut self.unknown_seen,
+                        upd_log: self.upd_log.as_mut(),
+                        phase: self.phase,
+                    }),
+                    behaviours: Some(&self.behaviours),
+                    world: &mut self.world,
+                    ticks: &mut self.ticks,
+                    fluids: &mut self.fluids,
+                    events: &mut self.events,
+                    states: &self.registry,
+                    tick: self.tick,
+                    boundary: true,
+                    updates: &mut self.updates,
+                    moves: &mut self.moves,
+                    toggles: &mut self.toggles,
+                    comparator_out: &mut self.comparator_out,
+                    inventories: &mut self.inventories,
+                    hopper_state: &mut self.hopper_state,
+                    commands: &self.commands,
+                    command_powered: &mut self.command_powered,
+                    tickers: &mut self.tickers,
+                    item_entities: &mut self.item_entities,
+                    minecarts: &mut self.minecarts,
+                    conductors: &self.conductors,
+                    inv_log: self.inv_log.as_mut(),
+                    log: self.log.as_mut(),
+                };
+                behaviour.on_placed(&mut ctx, pos);
+            } else {
+                self.unknown_seen.push(state);
+            }
+            self.propagate();
+        }
+
+        // 2b. Vanilla's `getStateForPlacement` also reads the *inputs* — a
+        //     repeater arrives already knowing whether it should turn on. The
+        //     engine derives that lazily instead: one neighbour-changed poke
+        //     to the placed block, so anything input-driven schedules its own
+        //     check. Idempotent for everything else (a wire just recomputes
+        //     the power it already has).
+        self.updates.push(crate::behaviour::UpdateEntry::single(
+            pos,
+            crate::pos::Dir::Down,
+            crate::behaviour::UpdateKind::Neighbor,
+        ));
+        self.propagate();
+
+        // 3. markAndNotifyBlock, flag 3: neighbours and the observer pass.
+        self.queue_neighbors_at(pos);
+        self.queue_neighbor_shapes(pos);
+        self.propagate();
+    }
+
+    /// `Level.updateNeighbourForOutputSignal`: the *comparator* notification a
+    /// changed container sends.
+    ///
+    /// Narrower than its name suggests, and the narrowness is the point: only
+    /// the four **horizontal** neighbours, and only if the block there is a
+    /// comparator — or, past a block that conducts, the comparator one step
+    /// beyond it. Everything else adjacent hears nothing at all.
+    ///
+    /// Reading it as "notify all six neighbours" put four comparators on the
+    /// schedule that vanilla leaves alone, the moment the door fixtures
+    /// regained their block entities.
+    fn update_neighbour_for_output_signal(&mut self, pos: Pos) {
+        const HORIZONTAL: [crate::pos::Dir; 4] = [
+            crate::pos::Dir::North,
+            crate::pos::Dir::South,
+            crate::pos::Dir::West,
+            crate::pos::Dir::East,
+        ];
+        for dir in HORIZONTAL {
+            let side = pos.offset(dir);
+            let state = self.world.get(side);
+            if self.registry.descriptor(state).is_some_and(is_comparator) {
+                self.updates.push(crate::behaviour::UpdateEntry::single(
+                    side,
+                    dir.opposite(),
+                    crate::behaviour::UpdateKind::Neighbor,
+                ));
+            } else if self
+                .conductors
+                .get(state.raw() as usize)
+                .copied()
+                .unwrap_or(false)
+            {
+                let beyond = side.offset(dir);
+                let state = self.world.get(beyond);
+                if self.registry.descriptor(state).is_some_and(is_comparator) {
+                    self.updates.push(crate::behaviour::UpdateEntry::single(
+                        beyond,
+                        dir.opposite(),
+                        crate::behaviour::UpdateKind::Neighbor,
+                    ));
+                }
+            }
+        }
+    }
+
+    /// [`Simulation::settle`] with an explicit placement order — the structure
+    /// file's block list, which is the order `StructureTemplate.placeInWorld`
+    /// walks.
+    ///
+    /// Per block vanilla runs `updateFromNeighbourShapes` and then
+    /// `updateNeighborsAt(pos)`, each cascade fully drained before the next
+    /// block. The shape pass is **not** a neighbour dispatch — it calls
+    /// `updateShape`, which only rewrites the block's own state (fence
+    /// connections, dust shapes) — so this engine, whose shapes come from the
+    /// structure file, has nothing to do for it. Dispatching it as a
+    /// neighbour-change was wrong and fired every piston in a door a tick
+    /// early; a block hears about placement only through its *neighbours'*
+    /// `updateNeighborsAt` passes, which is also how an observer facing a
+    /// placed block pulses.
+    pub fn settle_with_order(&mut self, order: &[Pos]) {
+        // Pass 1 (the `setBlock` loop's shape propagation and `onPlace`) is
+        // [`Simulation::place_on_place`], which runs for quiet placement too.
+        self.update_shape_at_edge(order);
+        // Pass 3 — the update pass: `updateFromNeighbourShapes` then a fully
+        // drained `updateNeighborsAt`, per block.
+        for pos in order {
+            if self.world.get(*pos) == StateId::AIR {
+                continue;
+            }
+            self.queue_own_shapes(*pos);
+            self.propagate();
+            self.queue_neighbors_at(*pos);
+            self.propagate();
+        }
+    }
+
+    /// Pass 2 of `placeInWorld`: `StructureTemplate.updateShapeAtEdge`.
+    ///
+    /// Before the per-block update pass, the game walks the *surface* of what it
+    /// just placed and shape-updates each boundary pair — the placed block and
+    /// the world block outside it, both ways. `DiscreteVoxelShape.forAllFaces`
+    /// drives it, and its order has nothing to do with placement order: three
+    /// sweeps, one per axis (`AxisCycle` NONE, FORWARD, BACKWARD), each scanning
+    /// along that axis and emitting a face wherever filled meets empty —
+    /// negative-facing on entering a run, positive-facing on leaving it.
+    ///
+    /// That is the order two observers on opposite faces of a build pulse in,
+    /// so it decides races that placement order has no say in.
+    fn update_shape_at_edge(&mut self, order: &[Pos]) {
+        if order.is_empty() {
+            return;
+        }
+        let mut min = order[0];
+        let mut max = order[0];
+        for &p in &order[1..] {
+            min = Pos::new(min.x.min(p.x), min.y.min(p.y), min.z.min(p.z));
+            max = Pos::new(max.x.max(p.x), max.y.max(p.y), max.z.max(p.z));
+        }
+        let sx = (i64::from(max.x) - i64::from(min.x) + 1) as u64;
+        let sy = (i64::from(max.y) - i64::from(min.y) + 1) as u64;
+        let sz = (i64::from(max.z) - i64::from(min.z) + 1) as u64;
+        let dense_vol = sx.saturating_mul(sy).saturating_mul(sz);
+        let (dense_filled, sparse_filled): (Option<Vec<bool>>, Option<std::collections::HashSet<Pos>>) =
+            if dense_vol <= 2_000_000 {
+                let mut grid = vec![false; dense_vol as usize];
+                let stride_y = (sx * sz) as usize;
+                let stride_z = sx as usize;
+                for &pos in order {
+                    let idx = (pos.y - min.y) as usize * stride_y
+                        + (pos.z - min.z) as usize * stride_z
+                        + (pos.x - min.x) as usize;
+                    grid[idx] = true;
+                }
+                (Some(grid), None)
+            } else {
+                (None, Some(order.iter().copied().collect()))
+            };
+        let stride_y = (sx * sz) as usize;
+        let stride_z = sx as usize;
+        let is_filled = |p: Pos| -> bool {
+            if let Some(ref grid) = dense_filled {
+                let idx = (p.y - min.y) as usize * stride_y
+                    + (p.z - min.z) as usize * stride_z
+                    + (p.x - min.x) as usize;
+                grid[idx]
+            } else {
+                sparse_filled.as_ref().is_some_and(|set| set.contains(&p))
+            }
+        };
+
+        // (outer axis, middle axis, scan axis) per sweep, with the face pair the
+        // scan axis emits.
+        let sweeps: [(usize, usize, usize, crate::pos::Dir, crate::pos::Dir); 3] = [
+            (0, 1, 2, crate::pos::Dir::North, crate::pos::Dir::South),
+            (2, 0, 1, crate::pos::Dir::Down, crate::pos::Dir::Up),
+            (1, 2, 0, crate::pos::Dir::West, crate::pos::Dir::East),
+        ];
+        let lo = [min.x, min.y, min.z];
+        let hi = [max.x, max.y, max.z];
+        for (outer, middle, scan, negative, positive) in sweeps {
+            for l in lo[outer]..=hi[outer] {
+                for m in lo[middle]..=hi[middle] {
+                    let mut inside = false;
+                    for s in lo[scan]..=hi[scan] + 1 {
+                        let at = |v: i32| {
+                            let mut c = [0i32; 3];
+                            c[outer] = l;
+                            c[middle] = m;
+                            c[scan] = v;
+                            Pos::new(c[0], c[1], c[2])
+                        };
+                        let full = s <= hi[scan] && is_filled(at(s));
+                        if !inside && full {
+                            self.shape_update_pair(at(s), negative);
+                        }
+                        if inside && !full {
+                            self.shape_update_pair(at(s - 1), positive);
+                        }
+                        inside = full;
+                    }
+                }
+            }
+        }
+    }
+
+    /// One face of the edge walk: the placed block hears from the world block
+    /// across the face, then that block hears back.
+    fn shape_update_pair(&mut self, pos: Pos, dir: crate::pos::Dir) {
+        self.updates.push(crate::behaviour::UpdateEntry::single(
+            pos,
+            dir,
+            crate::behaviour::UpdateKind::Shape,
+        ));
+        self.propagate();
+        self.updates.push(crate::behaviour::UpdateEntry::single(
+            pos.offset(dir),
+            dir.opposite(),
+            crate::behaviour::UpdateKind::Shape,
+        ));
+        self.propagate();
+    }
+
+    /// Write `state` at `pos` from outside the simulation — a placed or broken
+    /// block, the way an actuation reaches a real world.
+    ///
+    /// A boundary action: the write is observed by the upcoming tick (and logged
+    /// against it), while anything it schedules uses last-completed-tick time,
+    /// exactly as a block placed between server ticks behaves. Breaking a block
+    /// is placing air.
+    pub fn place_block(&mut self, pos: Pos, state: StateId) {
+        #[cfg(feature = "live-wire-plans")]
+        self.flush_and_drop_compiled();
+        if let Some(timeline) = self.timeline.as_mut() {
+            timeline
+                .inputs
+                .push(crate::timeline::InputAction::PlaceBlock {
+                    tick: self.tick,
+                    pos,
+                    state,
+                });
+        }
+        let previous = self.world.get(pos);
+        if previous == state {
+            return;
+        }
+        self.world.set(pos, state);
+        // Breaking a container takes its contents with it.
+        self.inventories.remove(&pos);
+        if let Some(log) = self.log.as_mut() {
+            log.push(BlockChange {
+                tick: self.tick,
+                pos,
+                from: previous,
+                to: state,
+            });
+        }
+        // `LevelChunk.setBlockState` runs `onPlace` before `markAndNotifyBlock`
+        // reaches the neighbours — same as `TickCtx::set`, at the boundary.
+        if let Some(behaviour) = self.behaviours.get(state) {
+            // Field-disjoint borrows, exactly as `use_block` builds its ctx —
+            // `self.ctx()` would reborrow `behaviours` mutably.
+            let mut ctx = TickCtx {
+                drain: Some(crate::behaviour::Drain {
+                    pending: &mut self.pending,
+                    unknown_seen: &mut self.unknown_seen,
+                    upd_log: self.upd_log.as_mut(),
+                    phase: self.phase,
+                }),
+                behaviours: Some(&self.behaviours),
+                world: &mut self.world,
+                ticks: &mut self.ticks,
+                fluids: &mut self.fluids,
+                events: &mut self.events,
+                states: &self.registry,
+                tick: self.tick,
+                boundary: true,
+                updates: &mut self.updates,
+                moves: &mut self.moves,
+                toggles: &mut self.toggles,
+                comparator_out: &mut self.comparator_out,
+                inventories: &mut self.inventories,
+                hopper_state: &mut self.hopper_state,
+                commands: &self.commands,
+                command_powered: &mut self.command_powered,
+                tickers: &mut self.tickers,
+                item_entities: &mut self.item_entities,
+                minecarts: &mut self.minecarts,
+                conductors: &self.conductors,
+                inv_log: self.inv_log.as_mut(),
+                log: self.log.as_mut(),
+            };
+            behaviour.on_state_changed(&mut ctx, pos);
+        }
+        // markAndNotifyBlock, flag 3: the neighbour updates AND the shape pass
+        // observers listen to. Sending only the neighbour half left every
+        // observer blind to placed and removed blocks — the repro is
+        // `a_placed_block_pulses_the_watching_observer`, and vanilla's own
+        // record of the same write (`--at` uses setBlock flag 3) shows the
+        // pulse. Queue both, drain once: the documented flag-3 order.
+        self.queue_neighbors_at(pos);
+        self.queue_neighbor_shapes(pos);
+        self.propagate();
+    }
+
+    /// Right-click the block at `pos` with an empty hand, as a player would.
+    ///
+    /// This is the `Phase::PlayerInputs` input path. Vanilla processes use-block
+    /// packets in the server loop *between* level ticks — which is why the phase
+    /// list places player inputs last — so the click executes immediately as a
+    /// boundary action rather than being queued into the next phase walk: its
+    /// changes are observed by the upcoming tick, and anything it schedules uses
+    /// last-completed-tick time. Captured with a note block and an observer: the
+    /// note cycles on the click's tick, the observer pulses one tick later.
+    pub fn use_block(&mut self, pos: Pos) {
+        if let Some(timeline) = self.timeline.as_mut() {
+            timeline
+                .inputs
+                .push(crate::timeline::InputAction::UseBlock {
+                    tick: self.tick,
+                    pos,
+                });
+        }
+        #[cfg(feature = "live-wire-plans")]
+        if self.ensure_compiled_tick() {
+            let mut eng = self.compiled_tick.take().unwrap();
+            if eng.try_use_block(pos, self.tick) {
+                eng.sync_dirty_to_world(
+                    &mut self.world,
+                    &mut self.comparator_out,
+                    &mut self.toggles,
+                );
+                self.compiled_tick = Some(eng);
+                return;
+            }
+            // Clicked a non-lever/button block or triggered a boundary hit:
+            // flush cleanly and let normal `use_block` handle it if not mutated.
+            let hits = eng.take_boundary_hits();
+            if !hits.is_empty() {
+                eng.sync_dirty_to_world(
+                    &mut self.world,
+                    &mut self.comparator_out,
+                    &mut self.toggles,
+                );
+                for bpos in hits {
+                    self.updates.push(crate::behaviour::UpdateEntry::single(
+                        bpos,
+                        Dir::Down,
+                        crate::behaviour::UpdateKind::Neighbor,
+                    ));
+                    self.propagate();
+                }
+                self.compiled_tick = Some(eng);
+                return;
+            }
+            eng.flush_all_into(
+                &mut self.world,
+                &mut self.comparator_out,
+                &mut self.toggles,
+                &mut self.ticks,
+                self.tick,
+            );
+            self.compiled_tick_rejected = true;
+        }
+        let state = self.world.get(pos);
+        let Some(behaviour) = self.behaviours.get(state) else {
+            if state != StateId::AIR {
+                self.unknown_seen.push(state);
+            }
+            return;
+        };
+        let mut ctx = TickCtx {
+            drain: Some(crate::behaviour::Drain {
+                pending: &mut self.pending,
+                unknown_seen: &mut self.unknown_seen,
+                upd_log: self.upd_log.as_mut(),
+                phase: self.phase,
+            }),
+            behaviours: Some(&self.behaviours),
+            world: &mut self.world,
+            ticks: &mut self.ticks,
+            fluids: &mut self.fluids,
+            events: &mut self.events,
+            states: &self.registry,
+            tick: self.tick,
+            boundary: true,
+            updates: &mut self.updates,
+            moves: &mut self.moves,
+            toggles: &mut self.toggles,
+            comparator_out: &mut self.comparator_out,
+            inventories: &mut self.inventories,
+            hopper_state: &mut self.hopper_state,
+            commands: &self.commands,
+            command_powered: &mut self.command_powered,
+            tickers: &mut self.tickers,
+            item_entities: &mut self.item_entities,
+            minecarts: &mut self.minecarts,
+            conductors: &self.conductors,
+            inv_log: self.inv_log.as_mut(),
+            log: self.log.as_mut(),
+        };
+        behaviour.on_used(&mut ctx, pos);
+        self.propagate();
+    }
+
+    /// Run one phase. `Some(stop)` aborts the tick.
+    pub(super) fn run_phase(&mut self, phase: Phase) -> Option<StopReason> {
+        self.phase = Some(phase);
+        if crate::diagnostics::var_os("MC_TICK_TRACE_EVENTS").is_some() {
+            eprintln!("[t{}] --- phase {}", self.tick, phase.name());
+        }
+        match phase {
+            // Not simulated. Named and walked so the order stays structurally
+            // right and filling one in never re-plumbs its neighbours.
+            Phase::WorldBorder | Phase::Weather | Phase::Raids => None,
+
+            // Random ticks live in chunk ticking. See `set_random_ticks` for
+            // what is exact (the rate) and what is approximate (the cells).
+            Phase::ChunkManager => {
+                if self.random_tick_speed > 0 {
+                    self.run_random_ticks();
+                }
+                None
+            }
+
+            Phase::BlockTicks => {
+                // Drain first, then dispatch: a behaviour may schedule further
+                // ticks, and those belong to a later tick rather than extending
+                // this drain. Reusing `due_ticks` avoids per-tick allocation.
+                let mut due = std::mem::take(&mut self.moving_phase_scratch.due_ticks);
+                self.ticks.collect_due_into(self.tick, &mut due);
+                if crate::diagnostics::var("MC_TICK_TRACE_SCHEDULE").is_ok() {
+                    let names: Vec<String> = due
+                        .iter()
+                        .map(|e| {
+                            let d = self
+                                .registry
+                                .descriptor(self.world.get(e.pos))
+                                .unwrap_or("?");
+                            format!(
+                                "{:?}{}",
+                                (e.pos.x, e.pos.y, e.pos.z),
+                                &d[10..d.len().min(28)]
+                            )
+                        })
+                        .collect();
+                    eprintln!("[t{}] block ticks: {}", self.tick, names.join(" | "));
+                }
+                for entry in due.iter().copied() {
+                    let state = self.world.get(entry.pos);
+                    let mut ctx = TickCtx {
+                        drain: Some(crate::behaviour::Drain {
+                            pending: &mut self.pending,
+                            unknown_seen: &mut self.unknown_seen,
+                            upd_log: self.upd_log.as_mut(),
+                            phase: self.phase,
+                        }),
+                        behaviours: Some(&self.behaviours),
+                        world: &mut self.world,
+                        ticks: &mut self.ticks,
+                        fluids: &mut self.fluids,
+                        events: &mut self.events,
+                        states: &self.registry,
+                        tick: self.tick,
+                        boundary: false,
+                        updates: &mut self.updates,
+                        moves: &mut self.moves,
+                        toggles: &mut self.toggles,
+                        comparator_out: &mut self.comparator_out,
+                        inventories: &mut self.inventories,
+                        hopper_state: &mut self.hopper_state,
+                        commands: &self.commands,
+                        command_powered: &mut self.command_powered,
+                        tickers: &mut self.tickers,
+                        item_entities: &mut self.item_entities,
+                        minecarts: &mut self.minecarts,
+                        conductors: &self.conductors,
+                        inv_log: self.inv_log.as_mut(),
+                        log: self.log.as_mut(),
+                    };
+                    if !self.behaviours.dispatch_scheduled_tick(state, &mut ctx, entry.pos) {
+                        // Unregistered: record it rather than treating the block
+                        // as inert. See BehaviourTable's module docs.
+                        self.unknown_seen.push(state);
+                        continue;
+                    }
+                    if self.refusal().is_some() {
+                        due.clear();
+                        self.moving_phase_scratch.due_ticks = due;
+                        return Some(StopReason::Unsupported);
+                    }
+                    self.propagate();
+                    // Off the "will tick this tick" set only once it has run,
+                    // so the ticks still queued behind it stay visible.
+                    self.ticks.finished(entry.pos);
+                }
+                due.clear();
+                self.moving_phase_scratch.due_ticks = due;
+                None
+            }
+
+            Phase::FluidTicks => {
+                // Identical mechanics to the block-ticks phase, from vanilla's
+                // separate fluid queue — `LevelTicks<Fluid>` drains right after
+                // `LevelTicks<Block>` and water spread happens here.
+                let due = self.fluids.drain_due(self.tick);
+                for entry in due {
+                    let state = self.world.get(entry.pos);
+                    let Some(behaviour) = self.behaviours.get(state) else {
+                        self.unknown_seen.push(state);
+                        continue;
+                    };
+                    let mut ctx = TickCtx {
+                        drain: Some(crate::behaviour::Drain {
+                            pending: &mut self.pending,
+                            unknown_seen: &mut self.unknown_seen,
+                            upd_log: self.upd_log.as_mut(),
+                            phase: self.phase,
+                        }),
+                        behaviours: Some(&self.behaviours),
+                        world: &mut self.world,
+                        ticks: &mut self.ticks,
+                        fluids: &mut self.fluids,
+                        events: &mut self.events,
+                        states: &self.registry,
+                        tick: self.tick,
+                        boundary: false,
+                        updates: &mut self.updates,
+                        moves: &mut self.moves,
+                        toggles: &mut self.toggles,
+                        comparator_out: &mut self.comparator_out,
+                        inventories: &mut self.inventories,
+                        hopper_state: &mut self.hopper_state,
+                        commands: &self.commands,
+                        command_powered: &mut self.command_powered,
+                        tickers: &mut self.tickers,
+                        item_entities: &mut self.item_entities,
+                        minecarts: &mut self.minecarts,
+                        conductors: &self.conductors,
+                        inv_log: self.inv_log.as_mut(),
+                        log: self.log.as_mut(),
+                    };
+                    behaviour.on_fluid_tick(&mut ctx, entry.pos);
+                    self.propagate();
+                }
+                None
+            }
+
+            Phase::BlockEvents => self.run_block_events(),
+
+            Phase::BlockEntities => {
+                // Ticking block entities first: they were registered at load
+                // time, so they precede any moving-piston block entity in
+                // vanilla's insertion-ordered list.
+                // A hopper inserting a record creates the jukebox ticker
+                // during this pass. Like Level.pendingBlockEntityTickers,
+                // snapshot the active order so it first runs next tick.
+                let active = if matches!(self.data_version, Some(3953 | 4433..=4440)) {
+                    self.registry.get("minecraft:jukebox[has_record=false]").map(|empty| {
+                        self.tickers.iter().copied()
+                            .filter(|&p| self.world.get(p) != empty)
+                            .collect::<smallvec::SmallVec<[Pos; 32]>>()
+                    })
+                } else {
+                    None
+                };
+                for index in 0..active.as_deref().unwrap_or(&self.tickers).len() {
+                    let pos = active.as_deref().unwrap_or(&self.tickers)[index];
+                    let state = self.world.get(pos);
+                    let Some(behaviour) = self.behaviours.get(state) else {
+                        if state != StateId::AIR {
+                            self.unknown_seen.push(state);
+                        }
+                        continue;
+                    };
+                    let mut ctx = TickCtx {
+                        drain: Some(crate::behaviour::Drain {
+                            pending: &mut self.pending,
+                            unknown_seen: &mut self.unknown_seen,
+                            upd_log: self.upd_log.as_mut(),
+                            phase: self.phase,
+                        }),
+                        behaviours: Some(&self.behaviours),
+                        world: &mut self.world,
+                        ticks: &mut self.ticks,
+                        fluids: &mut self.fluids,
+                        events: &mut self.events,
+                        states: &self.registry,
+                        tick: self.tick,
+                        boundary: false,
+                        updates: &mut self.updates,
+                        moves: &mut self.moves,
+                        toggles: &mut self.toggles,
+                        comparator_out: &mut self.comparator_out,
+                        inventories: &mut self.inventories,
+                        hopper_state: &mut self.hopper_state,
+                        commands: &self.commands,
+                        command_powered: &mut self.command_powered,
+                        tickers: &mut self.tickers,
+                        item_entities: &mut self.item_entities,
+                        minecarts: &mut self.minecarts,
+                        conductors: &self.conductors,
+                        inv_log: self.inv_log.as_mut(),
+                        log: self.log.as_mut(),
+                    };
+                    behaviour.on_block_entity_tick(&mut ctx, pos);
+                    self.propagate();
+                }
+                // Entities in the way of anything still in flight. A moving
+                // piston's block-entity tick moves entities *before* the tick
+                // on which it lands, so this runs alongside the landings and
+                // not after them.
+                // 1.20 walks ticking block entities in insertion order.
+                // Every ordinary landing is older than every outstanding
+                // half-step. A detector pressed by a later shove must not
+                // power an earlier landing's neighbour update retroactively.
+                let land_first = !self.shapes.is_empty() && !self.moves.is_empty();
+                if !land_first {
+                    self.displace_entities_by_pistons();
+                }
+                // Where a moving piston's blocks land, two ticks after the block
+                // event that started them. Captured from vanilla:
+                //   tick 0  stone -> moving_piston
+                //   tick 2  moving_piston -> stone (at its destination)
+                if self.moves.is_empty() {
+                    return None;
+                }
+                let mut due = self.take_due_moves();
+                if due.len() > 1 {
+                    due.sort_by_key(|m| m.resolve_on);
+                }
+                for entry in due.drain(..) {
+                    let previous = self.world.get(entry.pos);
+                    if previous == entry.state {
+                        continue;
+                    }
+                    if crate::diagnostics::var_os("MC_TICK_TRACE_EVENTS").is_some() {
+                        eprintln!(
+                            "[t{}] land   ({}, {}, {}) -> {}",
+                            self.tick,
+                            entry.pos.x,
+                            entry.pos.y,
+                            entry.pos.z,
+                            self.registry.descriptor(entry.state).unwrap_or_default()
+                        );
+                    }
+                    self.world.set(entry.pos, entry.state);
+                    // Record here too. These writes bypass TickCtx, and leaving
+                    // them out of the log made a trace end two ticks early —
+                    // the movement landed but the diff never saw it.
+                    if let Some(log) = self.log.as_mut() {
+                        log.push(BlockChange {
+                            tick: self.tick,
+                            pos: entry.pos,
+                            from: previous,
+                            to: entry.state,
+                        });
+                    }
+                    // `PistonMovingBlockEntity.finalTick` runs the landed state
+                    // through `updateFromNeighbourShapes` — a shape update from
+                    // every side — and then `neighborChanged`s the position
+                    // itself. The landed block re-examines its world, which is
+                    // how an observer that was *moved* pulses two ticks after it
+                    // lands, and how a landed piston notices power waiting for it.
+                    self.queue_own_shapes(entry.pos);
+                    // Drained per landing, not once at the end. Each moving
+                    // block entity's tick completes — shapes, onPlace, neighbour
+                    // updates — before the next one starts, so a neighbour woken
+                    // by the first landing sees the rest of the column still in
+                    // flight. Draining once at the end showed it an already-solid
+                    // column instead, and a piston above it extended into a door
+                    // vanilla leaves shut.
+                    self.propagate();
+                    for pos in [entry.pos] {
+                        let state = self.world.get(pos);
+                        if self.behaviours.flags_of(state) & crate::behaviour::FLAG_INERT != 0 {
+                            continue;
+                        }
+                        let Some(behaviour) = self.behaviours.get(state) else {
+                            if state != StateId::AIR {
+                                self.unknown_seen.push(state);
+                            }
+                            continue;
+                        };
+                        let mut ctx = TickCtx {
+                            drain: Some(crate::behaviour::Drain {
+                                pending: &mut self.pending,
+                                unknown_seen: &mut self.unknown_seen,
+                                upd_log: self.upd_log.as_mut(),
+                                phase: self.phase,
+                            }),
+                            behaviours: Some(&self.behaviours),
+                            world: &mut self.world,
+                            ticks: &mut self.ticks,
+                            fluids: &mut self.fluids,
+                            events: &mut self.events,
+                            states: &self.registry,
+                            tick: self.tick,
+                            boundary: false,
+                            updates: &mut self.updates,
+                            moves: &mut self.moves,
+                            toggles: &mut self.toggles,
+                            comparator_out: &mut self.comparator_out,
+                            inventories: &mut self.inventories,
+                            hopper_state: &mut self.hopper_state,
+                            commands: &self.commands,
+                            command_powered: &mut self.command_powered,
+                            tickers: &mut self.tickers,
+                            item_entities: &mut self.item_entities,
+                            minecarts: &mut self.minecarts,
+                            conductors: &self.conductors,
+                            inv_log: self.inv_log.as_mut(),
+                            log: self.log.as_mut(),
+                        };
+                        behaviour.on_placed(&mut ctx, pos);
+                        self.propagate();
+                    }
+                    // Only now `markAndNotifyBlock`. The write is
+                    // `setBlock(pos, state, 3)`, and flag 3 leaves
+                    // `UPDATE_KNOWN_SHAPE` clear, so the neighbour updates run
+                    // and then the shape pass over the same six neighbours.
+                    // Both come *after* onPlace, because onPlace happens inside
+                    // `LevelChunk.setBlockState` and `markAndNotifyBlock` after
+                    // it returns — which is how a landed piston queues its own
+                    // extend before it wakes the piston underneath it.
+                    // Level.setBlock compares the actual state after onPlace
+                    // with the requested state before notifying. A powered
+                    // observer can clear itself on landing (flag 18). Only
+                    // its front update reaches other blocks in that case.
+                    if !matches!(self.data_version, Some(4433..=4440))
+                        || self.world.get(entry.pos) == entry.state
+                    {
+                        self.queue_neighbors_at(entry.pos);
+                        self.propagate();
+                        self.queue_neighbor_shapes(entry.pos);
+                        self.propagate();
+                    }
+                    // `finalTick` ends with `level.neighborChanged(pos, block,
+                    // null)` — the landed block hearing a neighbour update at
+                    // its *own* position, after everything else. Vanilla passes
+                    // no orientation; nothing that reacts to this reads the
+                    // direction, so Down stands in for the absent one.
+                    self.updates.push(crate::behaviour::UpdateEntry::single(
+                        entry.pos,
+                        crate::pos::Dir::Down,
+                        crate::behaviour::UpdateKind::Neighbor,
+                    ));
+                    crate::behaviour::trace_update("neighbor", entry.pos);
+                    self.propagate();
+                }
+                self.moving_phase_scratch.due = due;
+                if land_first {
+                    self.displace_entities_by_pistons();
+                }
+                None
+            }
+
+            Phase::Entities => {
+                if self.minecarts.is_empty()
+                    && self.item_entities.items.is_empty()
+                    && self.item_entities.others.is_empty()
+                    && self.bodies.is_empty()
+                    && self.tnts.is_empty()
+                    && self.item_entities.eggs.is_empty()
+                    && self.item_entities.powder.is_empty()
+                    && self.item_entities.pending_spawns.is_empty()
+                {
+                    return None;
+                }
+                if self.tick == 0 && matches!(self.data_version, Some(4433..=4440)) {
+                    if let Some(cart) = crate::minecart::moving_overlap(&self.minecarts) {
+                        self.item_entities.refusal = Some(format!(
+                            "moving minecart {} at {:?} already overlaps another cart on load",
+                            cart.id, cart.pos
+                        ));
+                        return Some(StopReason::Unsupported);
+                    }
+                }
+                // Entity.rideTick runs the living passenger's tick before
+                // positionRider. In 1.21.6–8 its block effects see the
+                // previous feet position, even after a piston moved only
+                // the vehicle. The new seat still applies to later physics.
+                let mut rider_contacts = Vec::new();
+                if matches!(self.data_version, Some(4433..=4440)) {
+                    for body in &self.bodies {
+                        if matches!(body.physics, crate::entity::BodyPhysics::Rider { .. }) {
+                            if let Some(bounds) = self.body_position(body)
+                                .and_then(|p| crate::entity::body_aabb(&body.kind, p))
+                            {
+                                rider_contacts.push((body.id, bounds));
+                            }
+                        }
+                    }
+                }
+                // Item entities tick in spawn order — vanilla's entity list
+                // order. Merging runs at the captured intervals: every 2 ticks
+                // while crossing block boundaries, every 40 at rest.
+                let collision = SimCollision {
+                    world: &self.world,
+                    solidity: &self.solidity,
+                    frictions: &self.frictions,
+                    heights: &self.heights,
+                    shapes: &self.shapes,
+                    physics_origin: self.physics_origin,
+                    webs: &self.webs,
+                    water_kinds: &self.water_kinds,
+                    bubble_kinds: &self.bubble_kinds,
+                    rails: &self.rails,
+                    conductors: &self.conductors,
+                };
+                // Carts tick before items here. Vanilla interleaves by entity
+                // list order; nothing implemented couples the two yet, so the
+                // simplification is invisible — documented in case it stops
+                // being.
+                let (mut obstacles, other_carts) = self.cart_obstacle_prefix();
+                let mut moving = if self.minecarts.is_empty() {
+                    smallvec::SmallVec::new()
+                } else {
+                    self.moving_cart_obstacles()
+                };
+                let prefix = obstacles.len();
+                let mut slot = 0;
+                for index in 0..self.minecarts.len() {
+                    if self.minecarts[index].removed {
+                        continue;
+                    }
+                    // Riders follow vehicles that already moved this phase.
+                    obstacles.truncate(prefix);
+                    let cart_id = self.minecarts[index].id;
+                    let passenger =
+                        Self::cart_obstacle_bodies(&mut moving, cart_id, &mut obstacles);
+                    if self.experimental_minecarts {
+                        crate::minecart::tick_experimental_off_rail(
+                            &mut self.minecarts,
+                            index,
+                            &collision,
+                            &obstacles,
+                        );
+                    } else {
+                        crate::minecart::tick_minecart_blocked(
+                            &mut self.minecarts[index],
+                            &collision,
+                            &obstacles,
+                        );
+                        // The push half of the same cart's tick, in the same pass:
+                        // a cart shoves its neighbours the moment it has finished
+                        // moving, before the next cart ticks. That interleaving is
+                        // observable — in `cart_collide` the pushed cart travels on
+                        // its own tick, later the same tick it did the pushing.
+                        crate::minecart::push_neighbours_versioned(
+                            &mut self.minecarts,
+                            index,
+                            !self.shapes.is_empty(),
+                        );
+                    }
+                    // Neighbour pushes only change velocity. Replacing the next
+                    // live cart's box with ours moves the exclusion forward:
+                    // [B,C,D] -> [A',C,D] -> [A',B',D] -> [A',B',C'].
+                    if slot < other_carts {
+                        obstacles[slot] = crate::minecart::cart_aabb(self.minecarts[index].pos);
+                        slot += 1;
+                    }
+                    // ServerLevel.tickPassenger runs after this vehicle,
+                    // before a later cart can query its rider's box.
+                    if let Some(rider) = passenger {
+                        if self.data_version == Some(3953) && self.bodies[rider.body].kind == "minecraft:allay" {
+                            if let Some(bounds) = rider.bounds {
+                                Self::push_from_rider(&mut self.minecarts, cart_id, bounds);
+                            }
+                        }
+                        if let crate::entity::BodyPhysics::Rider { piston_pos, .. } =
+                            &mut self.bodies[rider.body].physics
+                        {
+                            *piston_pos = None;
+                            rider.bounds = self.cart_body_obstacle(&self.bodies[rider.body]);
+                        }
+                    }
+                }
+                // Reseat passengers of stationary vehicles such as boats.
+                for body in &mut self.bodies {
+                    if let crate::entity::BodyPhysics::Rider { piston_pos, .. } = &mut body.physics
+                    {
+                        *piston_pos = None;
+                    }
+                }
+                // A hopper cart's own pull, part of the same entity pass —
+                // vanilla runs it inside `MinecartHopper.tick`, right after
+                // the movement above. The item loop below rebuilds its
+                // collision view because a transfer can change inventory
+                // and the HAS_RECORD state of a jukebox.
+                drop(collision);
+                self.tick_hopper_carts();
+                self.tick_tnt_and_bodies();
+                self.tick_powder();
+                if self.refusal().is_some() {
+                    return Some(StopReason::Unsupported);
+                }
+                let collision = SimCollision {
+                    world: &self.world,
+                    solidity: &self.solidity,
+                    frictions: &self.frictions,
+                    heights: &self.heights,
+                    shapes: &self.shapes,
+                    physics_origin: self.physics_origin,
+                    webs: &self.webs,
+                    water_kinds: &self.water_kinds,
+                    bubble_kinds: &self.bubble_kinds,
+                    rails: &self.rails,
+                    conductors: &self.conductors,
+                };
+                for index in 0..self.item_entities.items.len() {
+                    if self.item_entities.items[index].removed {
+                        continue;
+                    }
+                    let before = self.item_entities.items[index].pos;
+                    let id = self.item_entities.items[index].id;
+                    let escape_rng = matches!(self.data_version, Some(3465..=3700 | 3953 | 4058)).then(|| {
+                        self.item_entities.escape_rng.get_or_insert_with(|| crate::rng::JavaRandom::new(0))
+                    });
+                    let alive = crate::entity::tick_item_versioned(
+                        &mut self.item_entities.items[index],
+                        &collision,
+                        self.data_version,
+                        self.item_entities.rest_phase.get(&id).copied(),
+                        escape_rng,
+                    );
+                    if !alive {
+                        continue;
+                    }
+                    let after = self.item_entities.items[index].pos;
+                    let crossed = before[0].floor() != after[0].floor()
+                        || before[1].floor() != after[1].floor()
+                        || before[2].floor() != after[2].floor();
+                    let interval = if crossed { 2 } else { 40 };
+                    if self.item_entities.items[index].tick_count % interval == 0 {
+                        crate::entity::merge_neighbours(&mut self.item_entities, index);
+                    }
+                }
+                // Entities summoned this tick materialise now — they first
+                // *act* next tick, which is when vanilla's entity list picks
+                // up a mid-tick addition.
+                self.drain_pending_spawns();
+                self.tick_eggs();
+                if self.refusal().is_some() {
+                    return Some(StopReason::Unsupported);
+                }
+                // The carts have finished moving, so the box view behaviours
+                // read has to catch up before entityInside runs.
+                self.refresh_bodies();
+                for (id, (min, max)) in &rider_contacts {
+                    if let Some(body) = self.item_entities.others.iter_mut().find(|b| b.id == *id) {
+                        body.min = *min;
+                        body.max = *max;
+                    }
+                }
+                // entityInside: every cell an entity overlaps hears about it —
+                // how a wooden pressure plate notices the item on it, and how a
+                // detector rail notices the cart.
+                let mut cells: Vec<Pos> = Vec::new();
+                let mut boxes: Vec<([f64; 3], [f64; 3])> = Vec::new();
+                for item in &self.item_entities.items {
+                    if item.removed {
+                        continue;
+                    }
+                    boxes.push(crate::entity::item_aabb(item.pos));
+                }
+                for body in &self.item_entities.others {
+                    boxes.push((body.min, body.max));
+                }
+                for (emin, emax) in boxes {
+                    for x in (emin[0].floor() as i32)..=(emax[0].floor() as i32) {
+                        for y in (emin[1].floor() as i32)..=(emax[1].floor() as i32) {
+                            for z in (emin[2].floor() as i32)..=(emax[2].floor() as i32) {
+                                let cell = Pos::new(x, y, z);
+                                if !cells.contains(&cell) {
+                                    cells.push(cell);
+                                }
+                            }
+                        }
+                    }
+                }
+                for cell in cells {
+                    let state = self.world.get(cell);
+                    if state == StateId::AIR {
+                        continue;
+                    }
+                    let Some(behaviour) = self.behaviours.get(state) else {
+                        continue;
+                    };
+                    let mut ctx = TickCtx {
+                        drain: Some(crate::behaviour::Drain {
+                            pending: &mut self.pending,
+                            unknown_seen: &mut self.unknown_seen,
+                            upd_log: self.upd_log.as_mut(),
+                            phase: self.phase,
+                        }),
+                        behaviours: Some(&self.behaviours),
+                        world: &mut self.world,
+                        ticks: &mut self.ticks,
+                        fluids: &mut self.fluids,
+                        events: &mut self.events,
+                        states: &self.registry,
+                        tick: self.tick,
+                        boundary: false,
+                        updates: &mut self.updates,
+                        moves: &mut self.moves,
+                        toggles: &mut self.toggles,
+                        comparator_out: &mut self.comparator_out,
+                        inventories: &mut self.inventories,
+                        hopper_state: &mut self.hopper_state,
+                        commands: &self.commands,
+                        command_powered: &mut self.command_powered,
+                        tickers: &mut self.tickers,
+                        item_entities: &mut self.item_entities,
+                        minecarts: &mut self.minecarts,
+                        conductors: &self.conductors,
+                        inv_log: self.inv_log.as_mut(),
+                        log: self.log.as_mut(),
+                    };
+                    behaviour.on_entity_inside(&mut ctx, cell);
+                    self.propagate();
+                }
+                if !rider_contacts.is_empty() {
+                    self.refresh_bodies();
+                }
+                None
+            }
+
+            Phase::PlayerInputs => None,
+        }
+    }
+
+    /// The block-events phase: drain, handle, repeat until empty.
+    fn run_block_events(&mut self) -> Option<StopReason> {
+        if self.events.is_empty() {
+            return None;
+        }
+        let mut refused: Vec<BlockEvent> = Vec::new();
+        self.drain_block_events(&mut refused)
+    }
+
+    fn drain_block_events(&mut self, refused: &mut Vec<BlockEvent>) -> Option<StopReason> {
+        let trace_events = crate::diagnostics::var("MC_TICK_TRACE_EVENTS").is_ok();
+        for _ in 0..MAX_EVENT_CHAIN {
+            let batch = self.events.take();
+            if batch.is_empty() {
+                return None;
+            }
+            // Each batch may enqueue the next, which is why this loops rather
+            // than draining once — the game chains block events within a tick and
+            // piston contraptions depend on it.
+            for event in batch {
+                let state = self.world.get(event.pos);
+                // `doBlockEvent`: an event whose position no longer holds the
+                // block it was queued for is refused and dropped. Properties may
+                // differ; only the block has to match.
+                if !self.registry.same_block(state, event.block) {
+                    if trace_events {
+                        eprintln!(
+                            "[t{}] refuse(identity) {:?} id={} want={} have={}",
+                            self.tick,
+                            (event.pos.x, event.pos.y, event.pos.z),
+                            event.id,
+                            self.registry.descriptor(event.block).unwrap_or("?"),
+                            self.registry.descriptor(state).unwrap_or("?")
+                        );
+                    }
+                    refused.push(event);
+                    continue;
+                }
+                let piston = self.timeline.as_ref().and_then(|_| {
+                    crate::timeline::piston_event(
+                        self.tick,
+                        event,
+                        self.registry.descriptor(state).unwrap_or_default(),
+                        self.log.as_ref().map_or(0, Vec::len),
+                    )
+                });
+                if trace_events {
+                    eprintln!(
+                        "[t{}] run    {:?} id={} on {}",
+                        self.tick,
+                        (event.pos.x, event.pos.y, event.pos.z),
+                        event.id,
+                        self.registry.descriptor(state).unwrap_or("?")
+                    );
+                }
+                let mut ctx = TickCtx {
+                    drain: Some(crate::behaviour::Drain {
+                        pending: &mut self.pending,
+                        unknown_seen: &mut self.unknown_seen,
+                        upd_log: self.upd_log.as_mut(),
+                        phase: self.phase,
+                    }),
+                    behaviours: Some(&self.behaviours),
+                    world: &mut self.world,
+                    ticks: &mut self.ticks,
+                    fluids: &mut self.fluids,
+                    events: &mut self.events,
+                    states: &self.registry,
+                    tick: self.tick,
+                    boundary: false,
+                    updates: &mut self.updates,
+                    moves: &mut self.moves,
+                    toggles: &mut self.toggles,
+                    comparator_out: &mut self.comparator_out,
+                    inventories: &mut self.inventories,
+                    hopper_state: &mut self.hopper_state,
+                    commands: &self.commands,
+                    command_powered: &mut self.command_powered,
+                    tickers: &mut self.tickers,
+                    item_entities: &mut self.item_entities,
+                    minecarts: &mut self.minecarts,
+                    conductors: &self.conductors,
+                    inv_log: self.inv_log.as_mut(),
+                    log: self.log.as_mut(),
+                };
+                let Some(handled) = self.behaviours.dispatch_block_event(
+                    state,
+                    &mut ctx,
+                    event.pos,
+                    event.id,
+                    event.param,
+                ) else {
+                    self.unknown_seen.push(state);
+                    continue;
+                };
+                if trace_events && !handled {
+                    eprintln!(
+                        "[t{}] refuse {:?} id={}",
+                        self.tick,
+                        (event.pos.x, event.pos.y, event.pos.z),
+                        event.id
+                    );
+                }
+                if !handled {
+                    refused.push(event);
+                }
+                if handled {
+                    if let (Some(timeline), Some(piston)) = (self.timeline.as_mut(), piston) {
+                        timeline.pistons.push(piston);
+                    }
+                }
+                self.propagate();
+            }
+        }
+        // Still not empty after the cap: report instead of spinning.
+        if self.events.is_empty() {
+            None
+        } else {
+            Some(StopReason::EventChainLimit)
+        }
+    }
+}

@@ -1,0 +1,1672 @@
+use super::environment::max_stack;
+use super::{
+    code_to_dir, dir_code, wire_shape_index, VanillaRules, INFO_COMPARATOR, INFO_CONDUCTOR,
+    INFO_DIODE, INFO_FULL_CUBE, INFO_POWERED, INFO_REDSTONE_BLOCK, INFO_SIGNAL_SOURCE,
+    INFO_STURDY_UP, INFO_WIRE, INFO_WIRE_CONNECTED, SHIFT_EMIT_EXCEPT, SHIFT_EMIT_ONLY,
+    SHIFT_FACING, SHIFT_LEVEL, SHIFT_STRONG_INTO, SHIFT_WIRE_SIDES,
+};
+use crate::components::{CrossKind, PowerSource};
+use crate::piston::{Movability, Sticky};
+use crate::pos::{Dir, Pos};
+use crate::state::{StateId, StateRegistry};
+use crate::world::World;
+use std::sync::Arc;
+
+impl VanillaRules {
+    #[inline]
+    pub(crate) fn has_power_info(&self) -> bool {
+        !self.power_info.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn info(&self, state: StateId) -> u32 {
+        self.power_info.get(state.raw() as usize).copied().unwrap_or(0)
+    }
+
+    #[cfg(feature = "live-wire-plans")]
+    #[inline]
+    pub(crate) fn power_info_arc(&self) -> Arc<[u32]> {
+        self.power_info.clone()
+    }
+
+    #[cfg(feature = "live-wire-plans")]
+    #[inline]
+    pub(crate) fn wire_shape_code_of(&self, state: StateId) -> u8 {
+        self.wire_shape_code
+            .get(state.raw() as usize)
+            .copied()
+            .unwrap_or(u8::MAX)
+    }
+
+    #[cfg(feature = "live-wire-plans")]
+    #[inline]
+    pub(crate) fn has_all_wire_powers(&self, shape_code: u8) -> bool {
+        if shape_code >= 81 {
+            return false;
+        }
+        (0usize..16).all(|p| {
+            self.wire_shapes
+                .get(p * 81 + usize::from(shape_code))
+                .copied()
+                .flatten()
+                .is_some()
+        })
+    }
+
+    #[cfg(feature = "live-wire-plans")]
+    #[inline]
+    pub(crate) fn wire_state_by_code(&self, power: u8, shape_code: u8) -> StateId {
+        self.wire_shapes[usize::from(power) * 81 + usize::from(shape_code)]
+            .expect("verified all 16 wire powers")
+    }
+
+    #[inline]
+    pub(crate) fn wire_connects(&self, state: StateId, dir: Dir) -> bool {
+        if let Some(faces) = self.wire_faces.get(state.raw() as usize) {
+            return faces.connects & (1 << dir as u8) != 0;
+        }
+        // Synthetic rules can be constructed without a vanilla registry.
+        self.wires.contains_key(&state) || self.signal_sources.contains(&state)
+    }
+
+    #[inline]
+    pub(crate) fn sturdy_face(&self, state: StateId, face: Dir) -> bool {
+        if let Some(faces) = self.wire_faces.get(state.raw() as usize) {
+            return faces.sturdy & (1 << face as u8) != 0;
+        }
+        self.full_cubes.contains(&state)
+    }
+
+    pub(super) fn build_power_info(&mut self, state_count: usize) {
+        let mut table = vec![0u32; state_count];
+        let mut shape_code = vec![u8::MAX; state_count];
+        for raw in 0..state_count {
+            let id = StateId(raw as u16);
+            let mut bits = 0u32;
+            if self.conductors.contains(&id) {
+                bits |= INFO_CONDUCTOR;
+            }
+            if let Some(&(power, sides)) = self.wires.get(&id) {
+                bits |= INFO_WIRE | (u32::from(power & 15) << SHIFT_LEVEL);
+                shape_code[raw] = wire_shape_index(0, sides) as u8;
+                let mut side_mask = 0u32;
+                for (idx, side) in sides.into_iter().enumerate() {
+                    if side.connected() {
+                        side_mask |= 1u32 << idx;
+                    }
+                }
+                if side_mask != 0 {
+                    bits |= INFO_WIRE_CONNECTED | (side_mask << SHIFT_WIRE_SIDES);
+                }
+            }
+            if self.powered.contains(&id) {
+                bits |= INFO_POWERED;
+                if self.comparators.contains(&id) {
+                    bits |= INFO_COMPARATOR;
+                } else {
+                    let level = self.analog_emission.get(&id).copied().unwrap_or(15);
+                    bits |= u32::from(level & 15) << SHIFT_LEVEL;
+                }
+            }
+            if self.redstone_blocks.contains(&id) {
+                bits |= INFO_REDSTONE_BLOCK;
+            }
+            if self.signal_sources.contains(&id) {
+                bits |= INFO_SIGNAL_SOURCE;
+            }
+            if self.sturdy_up.contains(&id) {
+                bits |= INFO_STURDY_UP;
+            }
+            if self.full_cubes.contains(&id) {
+                bits |= INFO_FULL_CUBE;
+            }
+            if let Some(&dir) = self.strong_into.get(&id) {
+                bits |= dir_code(dir) << SHIFT_STRONG_INTO;
+            }
+            if let Some(&dir) = self.emit_only.get(&id) {
+                bits |= dir_code(dir) << SHIFT_EMIT_ONLY;
+            }
+            if let Some(&dir) = self.emit_except.get(&id) {
+                bits |= dir_code(dir) << SHIFT_EMIT_EXCEPT;
+            }
+            if let Some(&dir) = self.diodes.get(&id) {
+                bits |= INFO_DIODE | (dir_code(dir) << SHIFT_FACING);
+            }
+            table[raw] = bits;
+        }
+        self.wire_shape_code = shape_code;
+        #[cfg(not(feature = "live-wire-plans"))]
+        { self.power_info = table; }
+        #[cfg(feature = "live-wire-plans")]
+        { self.power_info = table.into(); }
+    }
+
+    #[inline]
+    fn emitted_info(
+        &self,
+        world: &World,
+        outs: &crate::behaviour::ComparatorOutputs,
+        pos: Pos,
+        info: u32,
+        toward: Dir,
+        with_wires: bool,
+    ) -> u8 {
+        if info & INFO_POWERED != 0 {
+            let tc = dir_code(toward);
+            let only = (info >> SHIFT_EMIT_ONLY) & 7;
+            let except = (info >> SHIFT_EMIT_EXCEPT) & 7;
+            if (only == 0 || only == tc) && (except == 0 || except != tc) {
+                return if info & INFO_COMPARATOR != 0 {
+                    outs.get(&pos).copied().unwrap_or(0)
+                } else {
+                    ((info >> SHIFT_LEVEL) & 15) as u8
+                };
+            }
+        }
+        if !with_wires || (info & INFO_WIRE == 0) {
+            return 0;
+        }
+        let power = ((info >> SHIFT_LEVEL) & 15) as u8;
+        if power > 0 {
+            match toward {
+                Dir::Down => return power,
+                Dir::Up => return 0,
+                side => {
+                    if crate::wire::connects_toward_fast(
+                        self,
+                        world,
+                        pos,
+                        info & INFO_WIRE_CONNECTED != 0,
+                        side,
+                    ) {
+                        return power;
+                    }
+                }
+            }
+        }
+        0
+    }
+
+    /// What the block at `pos` emits toward `toward` on its own — vanilla's
+    /// `BlockState.getSignal`, plus dust's own emission rules.
+    ///
+    /// `with_wires` is `shouldSignal`: the dust evaluator turns wire
+    /// contributions off while computing a wire's own target, which is what
+    /// stops a wire feeding on the floor block it powers.
+    fn emitted(
+        &self,
+        world: &World,
+        outs: &crate::behaviour::ComparatorOutputs,
+        pos: Pos,
+        toward: Dir,
+        with_wires: bool,
+    ) -> u8 {
+        self.emitted_state(world, outs, pos, world.get(pos), toward, with_wires)
+    }
+
+    #[inline]
+    fn emitted_state(
+        &self,
+        world: &World,
+        outs: &crate::behaviour::ComparatorOutputs,
+        pos: Pos,
+        state: StateId,
+        toward: Dir,
+        with_wires: bool,
+    ) -> u8 {
+        if state == StateId::AIR {
+            return 0;
+        }
+        if !self.power_info.is_empty() {
+            return self.emitted_info(world, outs, pos, self.info(state), toward, with_wires);
+        }
+        if self.powered.contains(&state)
+            && self
+                .emit_only
+                .get(&state)
+                .is_none_or(|only| *only == toward)
+            && self
+                .emit_except
+                .get(&state)
+                .is_none_or(|except| *except != toward)
+        {
+            // A comparator emits its **stored block-entity strength**, not a
+            // flat 15 — and a freshly placed one holds 0 even while its block
+            // state says `powered=true`.
+            return if self.comparators.contains(&state) {
+                outs.get(&pos).copied().unwrap_or(0)
+            } else if let Some(&level) = self.analog_emission.get(&state) {
+                level
+            } else {
+                15
+            };
+        }
+        if !with_wires {
+            return 0;
+        }
+        // Dust powers the block beneath it and the sides it connects to,
+        // never the block above.
+        if let Some((power, stored)) = self.wires.get(&state) {
+            if *power > 0 {
+                match toward {
+                    Dir::Down => return *power,
+                    Dir::Up => return 0,
+                    side => {
+                        if crate::wire::connects_toward(self, world, pos, *stored, side) {
+                            return *power;
+                        }
+                    }
+                }
+            }
+        }
+        0
+    }
+
+    /// `Level.getDirectSignalTo`: the strongest *strong* signal into `pos`.
+    ///
+    /// Dust is the subtle one. `RedStoneWireBlock.getDirectSignal` delegates
+    /// straight to `getSignal`, so dust strongly powers **everything it powers
+    /// weakly** — the block below it *and* every side it connects into. A
+    /// community door hangs on exactly that: dust running beside a solid block
+    /// makes that block a source for anything touching it.
+    fn direct_signal_to(
+        &self,
+        world: &World,
+        outs: &crate::behaviour::ComparatorOutputs,
+        pos: Pos,
+        with_wires: bool,
+    ) -> u8 {
+        let mut best = 0u8;
+        if !self.power_info.is_empty() {
+            for (dir, state) in crate::pos::ALL_DIRS.into_iter().zip(world.neighbours(pos)) {
+                if state == StateId::AIR {
+                    continue;
+                }
+                let info = self.info(state);
+                let toward = dir.opposite();
+                if (with_wires && (info & INFO_WIRE != 0))
+                    || (((info >> SHIFT_STRONG_INTO) & 7) == dir_code(toward))
+                {
+                    let strong =
+                        self.emitted_info(world, outs, pos.offset(dir), info, toward, with_wires);
+                    best = best.max(strong);
+                    if best == 15 {
+                        break;
+                    }
+                }
+            }
+            return best;
+        }
+        for (dir, state) in crate::pos::ALL_DIRS.into_iter().zip(world.neighbours(pos)) {
+            if state == StateId::AIR {
+                continue;
+            }
+            let toward = dir.opposite();
+            if (with_wires && self.wires.contains_key(&state))
+                || self.strong_into.get(&state) == Some(&toward)
+            {
+                let neighbour = pos.offset(dir);
+                let strong = self.emitted_state(world, outs, neighbour, state, toward, with_wires);
+                best = best.max(strong);
+                if best == 15 {
+                    break;
+                }
+            }
+        }
+        best
+    }
+
+    /// `signal_strength` with `shouldSignal` off — every wire contribution
+    /// muted, including dust strongly powering the conductor it sits on. This
+    /// is what the dust evaluator's `getBlockSignal` reads.
+    #[inline]
+    pub(super) fn signal_no_wire(
+        &self,
+        world: &World,
+        outs: &crate::behaviour::ComparatorOutputs,
+        pos: Pos,
+        toward: Dir,
+    ) -> u8 {
+        let state = world.get(pos);
+        if state == StateId::AIR {
+            return 0;
+        }
+        if !self.power_info.is_empty() {
+            let info = self.info(state);
+            let mut strength = self.emitted_info(world, outs, pos, info, toward, false);
+            if strength < 15 && (info & INFO_CONDUCTOR != 0) {
+                strength = strength.max(self.direct_signal_to(world, outs, pos, false));
+            }
+            return strength;
+        }
+        let mut strength = self.emitted_state(world, outs, pos, state, toward, false);
+        if strength < 15 && self.conductors.contains(&state) {
+            strength = strength.max(self.direct_signal_to(world, outs, pos, false));
+        }
+        strength
+    }
+
+    pub(super) fn block_signal_cursor(&self, world: &World, outs: &crate::behaviour::ComparatorOutputs, pos: Pos) -> Option<u8> {
+        let reader = world.local_reader(pos)?;
+        let mut best = 0u8;
+        if !self.power_info.is_empty() {
+            let states = reader.states;
+            let base = reader.base;
+            let row = reader.row;
+            let layer = reader.layer;
+            let steps: [(Dir, isize, u32); 6] = [
+                (Dir::Down, -layer, 2),
+                (Dir::Up, layer, 1),
+                (Dir::North, -row, 4),
+                (Dir::South, row, 3),
+                (Dir::West, -1, 6),
+                (Dir::East, 1, 5),
+            ];
+            for (dir, step, toward_code) in steps {
+                let n_idx = base.wrapping_add_signed(step);
+                let state = states[n_idx];
+                if state == StateId::AIR {
+                    continue;
+                }
+                let info = self.info(state);
+                if info & (INFO_POWERED | INFO_CONDUCTOR) == 0 {
+                    continue;
+                }
+                let mut signal = if info & INFO_POWERED != 0 {
+                    let only = (info >> SHIFT_EMIT_ONLY) & 7;
+                    let except = (info >> SHIFT_EMIT_EXCEPT) & 7;
+                    if (only == 0 || only == toward_code) && (except == 0 || except != toward_code)
+                    {
+                        if info & INFO_COMPARATOR != 0 {
+                            outs.get(&pos.offset(dir)).copied().unwrap_or(0)
+                        } else {
+                            ((info >> SHIFT_LEVEL) & 15) as u8
+                        }
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                if signal < 15 && (info & INFO_CONDUCTOR != 0) {
+                    for (sdir, sstep, st_code) in steps {
+                        let source = states[n_idx.wrapping_add_signed(sstep)];
+                        if source == StateId::AIR {
+                            continue;
+                        }
+                        let sinfo = self.info(source);
+                        if ((sinfo >> SHIFT_STRONG_INTO) & 7) == st_code
+                            && (sinfo & INFO_POWERED != 0)
+                        {
+                            let only = (sinfo >> SHIFT_EMIT_ONLY) & 7;
+                            let except = (sinfo >> SHIFT_EMIT_EXCEPT) & 7;
+                            if (only == 0 || only == st_code) && (except == 0 || except != st_code)
+                            {
+                                let emitted = if sinfo & INFO_COMPARATOR != 0 {
+                                    outs.get(&pos.offset(dir).offset(sdir))
+                                        .copied()
+                                        .unwrap_or(0)
+                                } else {
+                                    ((sinfo >> SHIFT_LEVEL) & 15) as u8
+                                };
+                                if emitted > signal {
+                                    signal = emitted;
+                                    if signal == 15 {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if signal > best {
+                    best = signal;
+                    if best == 15 {
+                        break;
+                    }
+                }
+            }
+            return Some(best);
+        }
+        for dir in crate::pos::ALL_DIRS {
+            let (x, y, z) = dir.delta();
+            let state = reader.get([x, y, z]);
+            if state == StateId::AIR {
+                continue;
+            }
+            let neighbour = pos.offset(dir);
+            let mut signal = self.emitted_state(world, outs, neighbour, state, dir.opposite(), false);
+            if signal < 15 && self.conductors.contains(&state) {
+                for strong_dir in crate::pos::ALL_DIRS {
+                    let (dx, dy, dz) = strong_dir.delta();
+                    let source = reader.get([x + dx, y + dy, z + dz]);
+                    if source == StateId::AIR {
+                        continue;
+                    }
+                    let toward = strong_dir.opposite();
+                    if self.strong_into.get(&source) == Some(&toward) {
+                        signal = signal.max(self.emitted_state(world, outs,
+                            neighbour.offset(strong_dir), source, toward, false));
+                        if signal == 15 {
+                            break;
+                        }
+                    }
+                }
+            }
+            best = best.max(signal);
+            if best == 15 { break; }
+        }
+        Some(best)
+    }
+
+    /// Why `pos` does or does not power `toward` — a diagnostic for tracing a
+    /// dust level back to its source.
+    pub fn explain_power(&self, world: &World, pos: Pos, toward: Dir) -> String {
+        let outs = crate::behaviour::ComparatorOutputs::new();
+        let state = world.get(pos);
+        format!(
+            "emitted={} direct_to={} conductor={} => {}",
+            self.emitted(world, &outs, pos, toward, true),
+            self.direct_signal_to(world, &outs, pos, true),
+            self.conductors.contains(&state),
+            self.signal_strength(world, &outs, pos, toward)
+        )
+    }
+
+    /// A power-source tree for `pos` — who powers this cell and why — as JSON.
+    ///
+    /// Every debugging session over a broken redstone build reconstructs this
+    /// by hand, one probe at a time; the engine already knows, so it says.
+    /// Each node reports the cell's state, what it carries or emits, and the
+    /// inputs that feed it, decomposed the way vanilla computes them:
+    ///
+    /// - a **wire** splits into per-neighbour `block_signal` (the non-wire
+    ///   signal each side pushes in) and `wire`/`wire_up`/`wire_down` steps
+    ///   (adjacent and diagonal dust, one level down each);
+    /// - a **conductor** lists the `strong` signals into it — what it
+    ///   re-emits on every face;
+    /// - anything else lists `signal` per side — `Level.getSignal` from each
+    ///   neighbour, the read a torch base, repeater rear or comparator side
+    ///   actually makes.
+    ///
+    /// Inputs recurse toward their sources. A cycle (a repeater ring holding
+    /// a phantom carry) stops with `"cycle": true`; depth caps with
+    /// `"truncated": true` so a long dust run stays readable. `outs` carries
+    /// the comparator block-entity strengths ([`crate::Simulation::comparator_outputs`]);
+    /// pass an empty map only if the build has no comparators.
+    pub fn conduction_trace(
+        &self,
+        registry: &StateRegistry,
+        world: &World,
+        outs: &crate::behaviour::ComparatorOutputs,
+        pos: Pos,
+    ) -> String {
+        let mut out = String::new();
+        let mut path = Vec::new();
+        self.trace_node(registry, world, outs, pos, &mut path, &mut out);
+        out
+    }
+
+    fn trace_node(
+        &self,
+        registry: &StateRegistry,
+        world: &World,
+        outs: &crate::behaviour::ComparatorOutputs,
+        pos: Pos,
+        path: &mut Vec<Pos>,
+        out: &mut String,
+    ) {
+        use std::fmt::Write as _;
+        /// Deep enough for a full 15-cell dust run with sources behind it,
+        /// shallow enough that the tree stays a diagnostic and not a dump.
+        const MAX_DEPTH: usize = 24;
+        let state = world.get(pos);
+        let descriptor = registry.descriptor(state).unwrap_or("minecraft:air");
+        let _ = write!(
+            out,
+            "{{\"pos\":[{},{},{}],\"state\":\"{descriptor}\"",
+            pos.x, pos.y, pos.z
+        );
+        if path.contains(&pos) {
+            out.push_str(",\"cycle\":true}");
+            return;
+        }
+        if path.len() >= MAX_DEPTH {
+            out.push_str(",\"truncated\":true}");
+            return;
+        }
+
+        struct Input {
+            mechanism: &'static str,
+            dir: &'static str,
+            from: Pos,
+            power: u8,
+        }
+        let wire_power_at = |p: Pos| self.wires.get(&world.get(p)).map(|(power, _)| *power);
+        let conductor_at = |p: Pos| self.conductors.contains(&world.get(p));
+        let mut inputs: Vec<Input> = Vec::new();
+        let kind;
+        let power;
+        if let Some((wire_power, _)) = self.wires.get(&state).copied() {
+            kind = "wire";
+            power = wire_power;
+            // `getBlockSignal`, decomposed per neighbour: the strongest
+            // non-wire signal each side pushes into the dust.
+            for dir in crate::pos::ALL_DIRS {
+                let n = pos.offset(dir);
+                let signal = self.signal_no_wire(world, outs, n, dir.opposite());
+                if signal > 0 {
+                    inputs.push(Input {
+                        mechanism: "block_signal",
+                        dir: dir_name(dir),
+                        from: n,
+                        power: signal,
+                    });
+                }
+            }
+            // `getIncomingWireSignal`, decomposed: adjacent dust and the
+            // up/down diagonals, each one level down. The up-diagonal is cut
+            // by a conductor over this dust, exactly as in vanilla.
+            let covered = conductor_at(pos.offset(Dir::Up));
+            for dir in [Dir::North, Dir::South, Dir::West, Dir::East] {
+                let side = pos.offset(dir);
+                if let Some(p) = wire_power_at(side) {
+                    if p > 1 {
+                        inputs.push(Input {
+                            mechanism: "wire",
+                            dir: dir_name(dir),
+                            from: side,
+                            power: p - 1,
+                        });
+                    }
+                }
+                if conductor_at(side) {
+                    if !covered {
+                        if let Some(p) = wire_power_at(side.offset(Dir::Up)) {
+                            if p > 1 {
+                                inputs.push(Input {
+                                    mechanism: "wire_up",
+                                    dir: dir_name(dir),
+                                    from: side.offset(Dir::Up),
+                                    power: p - 1,
+                                });
+                            }
+                        }
+                    }
+                } else if let Some(p) = wire_power_at(side.offset(Dir::Down)) {
+                    if p > 1 {
+                        inputs.push(Input {
+                            mechanism: "wire_down",
+                            dir: dir_name(dir),
+                            from: side.offset(Dir::Down),
+                            power: p - 1,
+                        });
+                    }
+                }
+            }
+        } else if self.conductors.contains(&state) {
+            kind = "conductor";
+            // What the conductor re-emits: the strongest strong signal into it.
+            power = self.direct_signal_to(world, outs, pos, true);
+            for dir in crate::pos::ALL_DIRS {
+                let n = pos.offset(dir);
+                let toward = dir.opposite();
+                let n_state = world.get(n);
+                // Mirrors `direct_signal_to`: dust strongly powers everything
+                // it powers weakly, components only out of `strong_into`.
+                let strong = if self.wires.contains_key(&n_state)
+                    || self.strong_into.get(&n_state) == Some(&toward)
+                {
+                    self.emitted(world, outs, n, toward, true)
+                } else {
+                    0
+                };
+                if strong > 0 {
+                    inputs.push(Input {
+                        mechanism: "strong",
+                        dir: dir_name(dir),
+                        from: n,
+                        power: strong,
+                    });
+                }
+            }
+        } else {
+            kind = if self.signal_sources.contains(&state) {
+                "source"
+            } else {
+                "block"
+            };
+            let mut best = 0u8;
+            for dir in crate::pos::ALL_DIRS {
+                best = best.max(self.emitted(world, outs, pos, dir, true));
+            }
+            power = best;
+            for dir in crate::pos::ALL_DIRS {
+                let n = pos.offset(dir);
+                let signal = self.signal_strength(world, outs, n, dir.opposite());
+                if signal > 0 {
+                    inputs.push(Input {
+                        mechanism: "signal",
+                        dir: dir_name(dir),
+                        from: n,
+                        power: signal,
+                    });
+                }
+            }
+        }
+        let _ = write!(out, ",\"kind\":\"{kind}\",\"power\":{power},\"inputs\":[");
+        path.push(pos);
+        for (i, input) in inputs.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "{{\"mechanism\":\"{}\",\"dir\":\"{}\",\"power\":{},\"source\":",
+                input.mechanism, input.dir, input.power
+            );
+            self.trace_node(registry, world, outs, input.from, path, out);
+            out.push('}');
+        }
+        path.pop();
+        out.push_str("]}");
+    }
+}
+
+/// The lowercase name vanilla uses for a direction, for JSON.
+fn dir_name(dir: Dir) -> &'static str {
+    match dir {
+        Dir::Down => "down",
+        Dir::Up => "up",
+        Dir::North => "north",
+        Dir::South => "south",
+        Dir::West => "west",
+        Dir::East => "east",
+    }
+}
+
+impl crate::wire::WireWorld for VanillaRules {
+    fn hash_origin(&self) -> Pos {
+        self.hash_origin
+    }
+
+    /// `getBlockSignal`: the strongest non-wire signal into the wire.
+    ///
+    /// Comparator strengths, strongly powered conductors and one-directional
+    /// diodes all fall out of the shared power model — the wire path used to
+    /// special-case comparators and answer a flat 15 for everything else,
+    /// which lit a whole door's dust from a comparator that was emitting 0.
+    fn block_signal(&self, ctx: &crate::behaviour::TickCtx<'_>, pos: Pos) -> u8 {
+        if let Some(signal) = self.block_signal_cursor(ctx.world, ctx.comparator_out, pos) {
+            return signal;
+        }
+        let mut best = 0u8;
+        for dir in crate::pos::ALL_DIRS {
+            best = best.max(self.signal_no_wire(
+                ctx.world,
+                ctx.comparator_out,
+                pos.offset(dir),
+                dir.opposite(),
+            ));
+            if best == 15 {
+                break;
+            }
+        }
+        best
+    }
+
+    fn conductor(&self, world: &World, pos: Pos) -> bool {
+        // isRedstoneConductor: the diagonal rules run on conductivity, which
+        // is what makes glass a diode — full-cube-ness is not enough.
+        self.conductors.contains(&world.get(pos))
+    }
+
+    fn wire_power(&self, world: &World, pos: Pos) -> Option<u8> {
+        self.wires.get(&world.get(pos)).map(|(power, _)| *power)
+    }
+
+    #[inline]
+    fn wire_with_power(&self, world: &World, pos: Pos, power: u8) -> Option<StateId> {
+        if power > 15 { return None; }
+        let state = world.get(pos);
+        if !self.wire_shape_code.is_empty() {
+            let code = *self.wire_shape_code.get(state.raw() as usize)?;
+            if code < 81 {
+                return self.wire_shapes.get(usize::from(power) * 81 + usize::from(code)).copied().flatten();
+            }
+            return None;
+        }
+        let (_, sides) = self.wires.get(&state)?;
+        self.wire_with_shape(power, *sides)
+    }
+
+    fn wire_shape(&self, world: &World, pos: Pos) -> Option<(u8, [crate::wire::WireSide; 4])> {
+        self.wires.get(&world.get(pos)).copied()
+    }
+
+    fn wire_with_shape(&self, power: u8, sides: [crate::wire::WireSide; 4]) -> Option<StateId> {
+        self.wire_shapes.get(wire_shape_index(power, sides)).copied().flatten()
+    }
+
+    fn should_connect_to(&self, world: &World, pos: Pos, from: Option<Dir>) -> bool {
+        let state = world.get(pos);
+        match from {
+            Some(dir) => self.wire_connects(state, dir),
+            None => self.wires.contains_key(&state),
+        }
+    }
+
+    fn wire_side_sturdy(&self, world: &World, pos: Pos, face: Dir) -> bool {
+        self.sturdy_face(world.get(pos), face)
+    }
+
+    fn sturdy_up(&self, world: &World, pos: Pos) -> bool {
+        let state = world.get(pos);
+        if !self.power_info.is_empty() {
+            return self.info(state) & INFO_STURDY_UP != 0;
+        }
+        self.sturdy_up.contains(&state)
+    }
+
+    fn full_block(&self, world: &World, pos: Pos) -> bool {
+        let state = world.get(pos);
+        if !self.power_info.is_empty() {
+            return self.info(state) & INFO_FULL_CUBE != 0;
+        }
+        self.full_cubes.contains(&state)
+    }
+
+    fn incoming_signal(&self, world: &World, pos: Pos) -> u8 {
+        let mut best = 0u8;
+        if !self.power_info.is_empty() {
+            if let Some(reader) = world.local_reader(pos) {
+                let states = reader.states;
+                let base = reader.base;
+                let row = reader.row;
+                let layer = reader.layer;
+                let covered =
+                    self.info(states[base.wrapping_add_signed(layer)]) & INFO_CONDUCTOR != 0;
+                for step in [-row, row, -1, 1] {
+                    let side_idx = base.wrapping_add_signed(step);
+                    let sstate = states[side_idx];
+                    let sinfo = self.info(sstate);
+                    if sinfo & INFO_WIRE != 0 {
+                        best = best.max(((sinfo >> SHIFT_LEVEL) & 15) as u8);
+                    }
+                    if sinfo & INFO_CONDUCTOR != 0 {
+                        if !covered {
+                            let ustate = states[side_idx.wrapping_add_signed(layer)];
+                            if ustate != StateId::AIR {
+                                let uinfo = self.info(ustate);
+                                if uinfo & INFO_WIRE != 0 {
+                                    best = best.max(((uinfo >> SHIFT_LEVEL) & 15) as u8);
+                                }
+                            }
+                        }
+                    } else {
+                        let dstate = states[side_idx.wrapping_add_signed(-layer)];
+                        if dstate != StateId::AIR {
+                            let dinfo = self.info(dstate);
+                            if dinfo & INFO_WIRE != 0 {
+                                best = best.max(((dinfo >> SHIFT_LEVEL) & 15) as u8);
+                            }
+                        }
+                    }
+                }
+                return best.saturating_sub(1);
+            }
+            let covered = self.info(world.get(pos.offset(Dir::Up))) & INFO_CONDUCTOR != 0;
+            for dir in [Dir::North, Dir::South, Dir::West, Dir::East] {
+                let side = pos.offset(dir);
+                let sinfo = self.info(world.get(side));
+                if sinfo & INFO_WIRE != 0 {
+                    best = best.max(((sinfo >> SHIFT_LEVEL) & 15) as u8);
+                }
+                if sinfo & INFO_CONDUCTOR != 0 {
+                    if !covered {
+                        let uinfo = self.info(world.get(side.offset(Dir::Up)));
+                        if uinfo & INFO_WIRE != 0 {
+                            best = best.max(((uinfo >> SHIFT_LEVEL) & 15) as u8);
+                        }
+                    }
+                } else {
+                    let dinfo = self.info(world.get(side.offset(Dir::Down)));
+                    if dinfo & INFO_WIRE != 0 {
+                        best = best.max(((dinfo >> SHIFT_LEVEL) & 15) as u8);
+                    }
+                }
+            }
+            return best.saturating_sub(1);
+        }
+        let covered = self.conductors.contains(&world.get(pos.offset(Dir::Up)));
+        for dir in [Dir::North, Dir::South, Dir::West, Dir::East] {
+            let side = pos.offset(dir);
+            let side_state = world.get(side);
+            if let Some((power, _)) = self.wires.get(&side_state) {
+                best = best.max(*power);
+            }
+            if self.conductors.contains(&side_state) {
+                if !covered {
+                    if let Some((power, _)) = self.wires.get(&world.get(side.offset(Dir::Up))) {
+                        best = best.max(*power);
+                    }
+                }
+            } else if let Some((power, _)) = self.wires.get(&world.get(side.offset(Dir::Down))) {
+                best = best.max(*power);
+            }
+        }
+        best.saturating_sub(1)
+    }
+}
+
+impl crate::wire::WireWorld for Arc<VanillaRules> {
+    #[cfg(feature = "live-wire-plans")]
+    #[inline]
+    fn live_target(&self, world: &mut World, outputs: &crate::behaviour::ComparatorOutputs, pos: Pos) -> Option<u8> {
+        let (mut best, mut mask) = world.live_inputs(pos, &self.power_info)?;
+        while mask != 0 {
+            let dir = crate::pos::ALL_DIRS[mask.trailing_zeros() as usize];
+            best = best.max(self.signal_no_wire(world, outputs, pos.offset(dir), dir.opposite()));
+            if best == 15 { break; }
+            mask &= mask - 1;
+        }
+        Some(best)
+    }
+
+    fn hash_origin(&self) -> Pos {
+        <VanillaRules as crate::wire::WireWorld>::hash_origin(self.as_ref())
+    }
+
+    fn block_signal(&self, ctx: &crate::behaviour::TickCtx<'_>, pos: Pos) -> u8 {
+        <VanillaRules as crate::wire::WireWorld>::block_signal(self.as_ref(), ctx, pos)
+    }
+
+    fn conductor(&self, world: &World, pos: Pos) -> bool {
+        <VanillaRules as crate::wire::WireWorld>::conductor(self.as_ref(), world, pos)
+    }
+
+    fn wire_power(&self, world: &World, pos: Pos) -> Option<u8> {
+        <VanillaRules as crate::wire::WireWorld>::wire_power(self.as_ref(), world, pos)
+    }
+
+    fn wire_with_power(&self, world: &World, pos: Pos, power: u8) -> Option<StateId> {
+        <VanillaRules as crate::wire::WireWorld>::wire_with_power(self.as_ref(), world, pos, power)
+    }
+
+    fn wire_shape(&self, world: &World, pos: Pos) -> Option<(u8, [crate::wire::WireSide; 4])> {
+        <VanillaRules as crate::wire::WireWorld>::wire_shape(self.as_ref(), world, pos)
+    }
+
+    fn wire_with_shape(&self, power: u8, sides: [crate::wire::WireSide; 4]) -> Option<StateId> {
+        <VanillaRules as crate::wire::WireWorld>::wire_with_shape(self.as_ref(), power, sides)
+    }
+
+    fn should_connect_to(&self, world: &World, pos: Pos, from: Option<Dir>) -> bool {
+        <VanillaRules as crate::wire::WireWorld>::should_connect_to(self.as_ref(), world, pos, from)
+    }
+
+    fn wire_side_sturdy(&self, world: &World, pos: Pos, face: Dir) -> bool {
+        self.sturdy_face(world.get(pos), face)
+    }
+
+    fn sturdy_up(&self, world: &World, pos: Pos) -> bool {
+        <VanillaRules as crate::wire::WireWorld>::sturdy_up(self.as_ref(), world, pos)
+    }
+
+    fn full_block(&self, world: &World, pos: Pos) -> bool {
+        <VanillaRules as crate::wire::WireWorld>::full_block(self.as_ref(), world, pos)
+    }
+
+    fn incoming_signal(&self, world: &World, pos: Pos) -> u8 {
+        <VanillaRules as crate::wire::WireWorld>::incoming_signal(self.as_ref(), world, pos)
+    }
+}
+
+impl crate::fluid::FluidWorld for VanillaRules {
+    fn water(&self, world: &World, pos: Pos) -> Option<crate::fluid::WaterKind> {
+        self.waters.get(&world.get(pos)).copied()
+    }
+
+    fn can_flow_into(&self, world: &World, pos: Pos) -> bool {
+        // Air only; vanilla also floods replaceable plants, which this engine
+        // does not model yet.
+        world.get(pos) == StateId::AIR
+    }
+
+    fn is_solid(&self, world: &World, pos: Pos) -> bool {
+        self.full_cubes.contains(&world.get(pos))
+    }
+
+    fn water_state(&self, level: u8) -> Option<StateId> {
+        self.water_levels.get(&level).copied()
+    }
+}
+
+impl crate::fluid::FluidWorld for Arc<VanillaRules> {
+    fn water(&self, world: &World, pos: Pos) -> Option<crate::fluid::WaterKind> {
+        <VanillaRules as crate::fluid::FluidWorld>::water(self.as_ref(), world, pos)
+    }
+
+    fn can_flow_into(&self, world: &World, pos: Pos) -> bool {
+        <VanillaRules as crate::fluid::FluidWorld>::can_flow_into(self.as_ref(), world, pos)
+    }
+
+    fn is_solid(&self, world: &World, pos: Pos) -> bool {
+        <VanillaRules as crate::fluid::FluidWorld>::is_solid(self.as_ref(), world, pos)
+    }
+
+    fn water_state(&self, level: u8) -> Option<StateId> {
+        <VanillaRules as crate::fluid::FluidWorld>::water_state(self.as_ref(), level)
+    }
+}
+
+impl crate::scaffolding::ScaffoldingWorld for Arc<VanillaRules> {
+    fn scaffold_distance(&self, world: &World, pos: Pos) -> Option<u8> {
+        self.scaffold_distances.get(&world.get(pos)).copied()
+    }
+    fn scaffold_support(&self, ctx: &crate::TickCtx<'_>, pos: Pos) -> bool {
+        let state = ctx.world.get(pos);
+        if !self.moving_pistons.contains(&state) {
+            return self.scaffold_supports.contains(&state);
+        }
+        let Some(movement) = ctx.moves.iter().find(|m| m.pos == pos) else { return false; };
+        let Some(sweep) = movement.sweep else { return false; };
+        let progress = (1.0 - movement.resolve_on.saturating_sub(ctx.tick) as f64 * 0.5).max(0.0);
+        if movement.source_piston {
+            let mut boxes: Vec<_> = crate::piston::shove_shape_boxes(Pos::new(0, 0, 0), sweep, progress, true)
+                .into_iter().map(|b| (b.min, b.max)).collect();
+            if !sweep.extending {
+                boxes.push(crate::piston::retracting_base_box(Pos::new(0, 0, 0), sweep.travel));
+            }
+            crate::scaffolding::full_top_face(&boxes)
+        } else if self.full_cubes.contains(&movement.state) {
+            let (x, y, z) = sweep.travel.delta();
+            let lo = [x, y, z].map(|v| -f64::from(v) * (1.0 - progress));
+            crate::scaffolding::full_top_face(&[(lo, lo.map(|v| v + 1.0))])
+        } else {
+            progress == 1.0 && self.scaffold_supports.contains(&movement.state)
+        }
+    }
+}
+
+impl crate::components::CrossWorld for Arc<VanillaRules> {
+    fn connects(&self, kind: CrossKind, state: StateId, face: Dir) -> bool {
+        self.cross_connections
+            .get(&state)
+            .is_some_and(|mask| mask[kind as usize] & (1 << face as u8) != 0)
+    }
+}
+
+impl crate::wall::WallWorld for Arc<VanillaRules> {
+    fn wall_connects(&self, ctx: &crate::TickCtx<'_>, pos: Pos, face: Dir) -> bool {
+        self.wall_connections.get(&ctx.world.get(pos)).is_some_and(|mask| mask & (1 << face as u8) != 0)
+    }
+    fn wall_cover(&self, ctx: &crate::TickCtx<'_>, pos: Pos) -> ([bool; 5], bool) {
+        let state = ctx.world.get(pos);
+        let mut coverage = if self.moving_pistons.contains(&state) {
+            let Some(movement) = ctx.moves.iter().find(|m| m.pos == pos) else { return ([false; 5], false); };
+            let Some(sweep) = movement.sweep else { return ([false; 5], false); };
+            let progress = (1.0 - movement.resolve_on.saturating_sub(ctx.tick) as f64 * 0.5).max(0.0);
+            let mut boxes = if movement.source_piston {
+                crate::piston::shove_shape_boxes(Pos::new(0,0,0), sweep, progress, true)
+                    .into_iter().map(|b| (b.min,b.max)).collect::<Vec<_>>()
+            } else {
+                let (x,y,z) = sweep.travel.delta();
+                let offset = [x,y,z].map(|v| -f64::from(v) * (1.0-progress));
+                self.wall_boxes.get(&movement.state).into_iter().flatten().map(|(lo,hi)|
+                    (std::array::from_fn(|i| lo[i]+offset[i]), std::array::from_fn(|i| hi[i]+offset[i]))).collect()
+            };
+            if movement.source_piston && !sweep.extending {
+                boxes.push(crate::piston::retracting_base_box(Pos::new(0,0,0), sweep.travel));
+            }
+            crate::wall::bottom_cover(&boxes)
+        } else {
+            self.wall_coverage.get(&state).copied().unwrap_or([false; 5])
+        };
+        coverage[4] |= self.wall_post_override.contains(&state);
+        (coverage, self.wall_posts.contains(&state))
+    }
+}
+
+impl VanillaRules {
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn piston_cell_powers(
+        &self,
+        world: &World,
+        outs: &crate::behaviour::ComparatorOutputs,
+        states: &[StateId],
+        steps: &[(Dir, isize, Dir, u32); 6],
+        cell_idx: usize,
+        cell_pos: Pos,
+        toward: Dir,
+        toward_code: u32,
+    ) -> bool {
+        let state = states[cell_idx];
+        if state == StateId::AIR {
+            return false;
+        }
+        let info = self.info(state);
+        if info & (INFO_POWERED | INFO_WIRE | INFO_CONDUCTOR) == 0 {
+            return false;
+        }
+        let powered_matches = (info & INFO_POWERED != 0) && {
+            let only = (info >> SHIFT_EMIT_ONLY) & 7;
+            let except = (info >> SHIFT_EMIT_EXCEPT) & 7;
+            (only == 0 || only == toward_code) && (except == 0 || except != toward_code)
+        };
+        if powered_matches {
+            let emitted = if info & INFO_COMPARATOR != 0 {
+                outs.get(&cell_pos).copied().unwrap_or(0)
+            } else {
+                ((info >> SHIFT_LEVEL) & 15) as u8
+            };
+            if emitted > 0 {
+                return true;
+            }
+        } else if (info & INFO_WIRE != 0) && ((info >> SHIFT_LEVEL) & 15) != 0 {
+            match toward {
+                Dir::Down => return true,
+                Dir::Up => {}
+                side => {
+                    if crate::wire::connects_toward_fast(
+                        self,
+                        world,
+                        cell_pos,
+                        info & INFO_WIRE_CONNECTED != 0,
+                        side,
+                    ) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if info & INFO_CONDUCTOR != 0 {
+            for &(sdir, sstep, st, st_code) in steps {
+                let sstate = states[cell_idx.wrapping_add_signed(sstep)];
+                if sstate == StateId::AIR {
+                    continue;
+                }
+                let sinfo = self.info(sstate);
+                let is_wire = sinfo & INFO_WIRE != 0;
+                if is_wire || (((sinfo >> SHIFT_STRONG_INTO) & 7) == st_code) {
+                    let s_powered = (sinfo & INFO_POWERED != 0) && {
+                        let only = (sinfo >> SHIFT_EMIT_ONLY) & 7;
+                        let except = (sinfo >> SHIFT_EMIT_EXCEPT) & 7;
+                        (only == 0 || only == st_code) && (except == 0 || except != st_code)
+                    };
+                    if s_powered {
+                        let emitted = if sinfo & INFO_COMPARATOR != 0 {
+                            outs.get(&cell_pos.offset(sdir)).copied().unwrap_or(0)
+                        } else {
+                            ((sinfo >> SHIFT_LEVEL) & 15) as u8
+                        };
+                        if emitted > 0 {
+                            return true;
+                        }
+                    } else if is_wire && ((sinfo >> SHIFT_LEVEL) & 15) != 0 {
+                        match st {
+                            Dir::Down => return true,
+                            Dir::Up => {}
+                            side => {
+                                if crate::wire::connects_toward_fast(
+                                    self,
+                                    world,
+                                    cell_pos.offset(sdir),
+                                    sinfo & INFO_WIRE_CONNECTED != 0,
+                                    side,
+                                ) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+impl PowerSource for VanillaRules {
+    fn analog_signal(
+        &self,
+        world: &World,
+        inventories: &crate::inventory::InventoryMap,
+        carts: &[crate::minecart::MinecartState],
+        pos: Pos,
+    ) -> Option<u8> {
+        if let Some((_, signal)) = world.creaking_hearts.get(&pos) {
+            return Some(*signal);
+        }
+        // State-derived reads first: a composter's level is its signal.
+        if let Some(level) = self.state_analog.get(&world.get(pos)) {
+            return Some(*level);
+        }
+        // JukeboxBlock.getAnalogOutputSignal depends on the disc, even
+        // after playback ends. Ordinary container fullness does not apply.
+        if self.jukeboxes.contains(&world.get(pos)) {
+            return Some(
+                inventories
+                    .get(&pos)
+                    .and_then(|inv| inv.stacks.first())
+                    .and_then(|disc| crate::components::jukebox_song(&disc.id))
+                    .map_or(0, |(strength, _)| strength),
+            );
+        }
+        if self.crafters.contains(&world.get(pos)) {
+            return Some(
+                inventories
+                    .get(&pos)
+                    .map_or(0, crate::inventory::Inventory::crafter_signal),
+            );
+        }
+        // `DetectorRailBlock.getAnalogOutputSignal`: a comparator behind a
+        // detector rail reads the fullness of the first container cart in
+        // the rail's search box — the cell, inset 0.2 on the horizontals and
+        // 0.8 tall (`getSearchShape`). A rail with no cart reads 0.
+        if self.detector_rails.contains(&world.get(pos)) {
+            let (bmin, bmax) = (
+                [
+                    f64::from(pos.x) + 0.2,
+                    f64::from(pos.y),
+                    f64::from(pos.z) + 0.2,
+                ],
+                [
+                    f64::from(pos.x) + 0.8,
+                    f64::from(pos.y) + 0.8,
+                    f64::from(pos.z) + 0.8,
+                ],
+            );
+            let cart = carts.iter().find(|cart| {
+                if cart.removed {
+                    return false;
+                }
+                let Some(_) = cart.inventory.as_ref() else {
+                    return false;
+                };
+                let (emin, emax) = crate::minecart::cart_aabb(cart.pos);
+                (0..3).all(|axis| emin[axis] < bmax[axis] && emax[axis] > bmin[axis])
+            });
+            return Some(cart.map_or(0, |cart| {
+                let inv = cart.inventory.as_ref().expect("filtered above");
+                crate::inventory::analog_from(
+                    inv.stacks
+                        .iter()
+                        .map(|stack| f32::from(stack.count) / f32::from(max_stack(&stack.id)))
+                        .sum(),
+                    inv.slots,
+                )
+            }));
+        }
+        // `ChestBlock.getAnalogOutputSignal` goes through `getContainer`,
+        // and a *blocked* chest — a solid block sitting on it (or vanilla's
+        // cat, unmodelled) — answers null there: the comparator reads 0 from
+        // a chest whose lid cannot open, whatever the slots hold.
+        // lithium's comparator_update_collection turns exactly this on and
+        // off by pistoning the concrete above its chests.
+        if self.lidded_chests.contains(&world.get(pos))
+            && self.is_solid_at(world, Pos::new(pos.x, pos.y + 1, pos.z))
+        {
+            return Some(0);
+        }
+        // Segments, so a double chest reads as its combined 54 slots. The
+        // *block's* slot count is authoritative: an inventory materialised by
+        // a runtime insertion (a hopper pushing into a container the save
+        // left empty) is stored with `slots: 0`, and reading fullness against
+        // that would call every such container empty forever — which parked
+        // lithium's hopper_transfer_speed item at its relay dropper. An
+        // absent inventory is an empty container: a real 0, not an absence.
+        let segments = self.container_segments(world, pos)?;
+        let slots: u32 = segments.iter().map(|(_, slots)| *slots).sum();
+        let fullness: f32 = segments
+            .iter()
+            .map(|(pos, _)| {
+                inventories.get(pos).map_or(0.0, |inv| {
+                    inv.stacks
+                        .iter()
+                        .map(|stack| f32::from(stack.count) / f32::from(max_stack(&stack.id)))
+                        .sum::<f32>()
+                })
+            })
+            .sum();
+        Some(crate::inventory::analog_from(fullness, slots))
+    }
+
+    fn is_conductor(&self, world: &World, pos: Pos) -> bool {
+        self.conductors.contains(&world.get(pos))
+    }
+
+    fn leaf_distance(&self, world: &World, pos: Pos) -> u8 {
+        let state = world.get(pos);
+        if self.logs.contains(&state) {
+            return 0;
+        }
+        self.leaf_distance.get(&state).copied().unwrap_or(7)
+    }
+
+    fn container_slots_at(&self, world: &World, pos: Pos) -> Option<u32> {
+        self.containers.get(&world.get(pos)).copied()
+    }
+
+    fn container_segments(&self, world: &World, pos: Pos) -> Option<Vec<(Pos, u32)>> {
+        let slots = self.container_slots_at(world, pos)?;
+        if let Some((first, dir)) = self.chest_halves.get(&world.get(pos)) {
+            let partner = pos.offset(*dir);
+            if let Some((partner_first, partner_dir)) = self.chest_halves.get(&world.get(partner)) {
+                // A real pair is one of each half, each pointing at the other.
+                if *partner_first != *first && partner.offset(*partner_dir) == pos {
+                    let partner_slots = self.container_slots_at(world, partner).unwrap_or(slots);
+                    return Some(if *first {
+                        vec![(pos, slots), (partner, partner_slots)]
+                    } else {
+                        vec![(partner, partner_slots), (pos, slots)]
+                    });
+                }
+            }
+        }
+        Some(vec![(pos, slots)])
+    }
+
+    fn hopper_at(&self, world: &World, pos: Pos) -> bool {
+        self.hoppers.contains(&world.get(pos))
+    }
+
+    fn max_stack_of(&self, id: &str) -> u8 {
+        max_stack(id)
+    }
+
+    fn rail_support_at(&self, world: &World, pos: Pos) -> bool {
+        // The activator rail in the 6x6 door remains supported while its
+        // lower neighbour is itself in motion (tick 12).
+        let state = world.get(pos);
+        self.scaffold_supports.contains(&state) || self.moving_pistons.contains(&state)
+    }
+
+    #[inline]
+    fn powered_rail_at(
+        &self,
+        world: &World,
+        pos: Pos,
+        block: &str,
+    ) -> Option<Option<(crate::minecart::RailShape, bool)>> {
+        if self.power_info.is_empty() {
+            return None;
+        }
+        let want_activator = match block {
+            "minecraft:powered_rail" => false,
+            "minecraft:activator_rail" => true,
+            _ => return None,
+        };
+        let found = self
+            .powered_rails
+            .get(&world.get(pos))
+            .filter(|&&(is_activator, _, _)| is_activator == want_activator)
+            .map(|&(_, shape, powered)| (shape, powered));
+        Some(found)
+    }
+
+    fn is_solid_at(&self, world: &World, pos: Pos) -> bool {
+        self.full_cubes.contains(&world.get(pos))
+    }
+
+    fn piston_is_powered(
+        &self,
+        world: &World,
+        outs: &crate::behaviour::ComparatorOutputs,
+        pos: Pos,
+        facing: Dir,
+    ) -> bool {
+        if !self.power_info.is_empty() {
+            if let Some(reader) = world.piston_reader(pos) {
+                let states = reader.states;
+                let base = reader.base;
+                let row = reader.row;
+                let layer = reader.layer;
+                let steps: [(Dir, isize, Dir, u32); 6] = [
+                    (Dir::Down, -layer, Dir::Up, 2),
+                    (Dir::Up, layer, Dir::Down, 1),
+                    (Dir::North, -row, Dir::South, 4),
+                    (Dir::South, row, Dir::North, 3),
+                    (Dir::West, -1, Dir::East, 6),
+                    (Dir::East, 1, Dir::West, 5),
+                ];
+                for &(dir, step, toward, toward_code) in &steps {
+                    if dir != facing
+                        && self.piston_cell_powers(
+                            world,
+                            outs,
+                            states,
+                            &steps,
+                            base.wrapping_add_signed(step),
+                            pos.offset(dir),
+                            toward,
+                            toward_code,
+                        )
+                    {
+                        return true;
+                    }
+                }
+                let up_base = base.wrapping_add_signed(layer);
+                let up_pos = Pos::new(pos.x, pos.y + 1, pos.z);
+                for &(dir, step, toward, toward_code) in &steps[1..] {
+                    if self.piston_cell_powers(
+                        world,
+                        outs,
+                        states,
+                        &steps,
+                        up_base.wrapping_add_signed(step),
+                        up_pos.offset(dir),
+                        toward,
+                        toward_code,
+                    ) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+        let has_signal = |base: Pos, skip: Dir| {
+            crate::pos::ALL_DIRS
+                .into_iter()
+                .filter(|&dir| dir != skip)
+                .any(|dir| self.is_powered(world, outs, base.offset(dir), dir.opposite()))
+        };
+        has_signal(pos, facing) || has_signal(pos.offset(Dir::Up), Dir::Down)
+    }
+
+    fn is_powered(
+        &self,
+        world: &World,
+        outs: &crate::behaviour::ComparatorOutputs,
+        pos: Pos,
+        toward: Dir,
+    ) -> bool {
+        let state = world.get(pos);
+        if state == StateId::AIR {
+            return false;
+        }
+        if !self.power_info.is_empty() {
+            let info = self.info(state);
+            if info & (INFO_POWERED | INFO_WIRE | INFO_CONDUCTOR) == 0 {
+                return false;
+            }
+            if (info & (INFO_POWERED | INFO_WIRE) != 0)
+                && self.emitted_info(world, outs, pos, info, toward, true) > 0
+            {
+                return true;
+            }
+            return (info & INFO_CONDUCTOR != 0)
+                && crate::pos::ALL_DIRS
+                    .into_iter()
+                    .zip(world.neighbours(pos))
+                    .any(|(dir, nstate)| {
+                        if nstate == StateId::AIR {
+                            return false;
+                        }
+                        let ninfo = self.info(nstate);
+                        let toward = dir.opposite();
+                        ((ninfo & INFO_WIRE != 0)
+                            || (((ninfo >> SHIFT_STRONG_INTO) & 7) == dir_code(toward)))
+                            && self.emitted_info(world, outs, pos.offset(dir), ninfo, toward, true)
+                                > 0
+                    });
+        }
+        if self.emitted_state(world, outs, pos, state, toward, true) > 0 {
+            return true;
+        }
+        self.conductors.contains(&state)
+            && crate::pos::ALL_DIRS
+                .into_iter()
+                .zip(world.neighbours(pos))
+                .any(|(dir, nstate)| {
+                    if nstate == StateId::AIR {
+                        return false;
+                    }
+                    let toward = dir.opposite();
+                    (self.wires.contains_key(&nstate)
+                        || self.strong_into.get(&nstate) == Some(&toward))
+                        && self.emitted_state(
+                            world,
+                            outs,
+                            pos.offset(dir),
+                            nstate,
+                            toward,
+                            true,
+                        ) > 0
+                })
+    }
+
+    /// `Level.getSignal`: the block's own emission, and — when it conducts —
+    /// the strongest strong signal into it.
+    fn signal_strength(
+        &self,
+        world: &World,
+        outs: &crate::behaviour::ComparatorOutputs,
+        pos: Pos,
+        toward: Dir,
+    ) -> u8 {
+        let state = world.get(pos);
+        if state == StateId::AIR {
+            return 0;
+        }
+        if !self.power_info.is_empty() {
+            let info = self.info(state);
+            let mut strength = self.emitted_info(world, outs, pos, info, toward, true);
+            if strength < 15 && (info & INFO_CONDUCTOR != 0) {
+                strength = strength.max(self.direct_signal_to(world, outs, pos, true));
+            }
+            return strength;
+        }
+        let mut strength = self.emitted_state(world, outs, pos, state, toward, true);
+        if strength < 15 && self.conductors.contains(&state) {
+            strength = strength.max(self.direct_signal_to(world, outs, pos, true));
+        }
+        strength
+    }
+
+    fn control_input_signal(
+        &self,
+        world: &World,
+        outs: &crate::behaviour::ComparatorOutputs,
+        pos: Pos,
+        toward: Dir,
+    ) -> u8 {
+        let state = world.get(pos);
+        if state == StateId::AIR {
+            return 0;
+        }
+        if !self.power_info.is_empty() {
+            let info = self.info(state);
+            if info & INFO_REDSTONE_BLOCK != 0 {
+                return 15;
+            }
+            if info & INFO_WIRE != 0 {
+                return ((info >> SHIFT_LEVEL) & 15) as u8;
+            }
+            if (info & INFO_SIGNAL_SOURCE != 0)
+                && (((info >> SHIFT_STRONG_INTO) & 7) == dir_code(toward))
+            {
+                return self.emitted_info(world, outs, pos, info, toward, false);
+            }
+            return 0;
+        }
+        if self.redstone_blocks.contains(&state) {
+            15
+        } else if let Some((power, _)) = self.wires.get(&state) {
+            *power
+        } else if self.signal_sources.contains(&state)
+            && self.strong_into.get(&state) == Some(&toward)
+        {
+            self.emitted_state(world, outs, pos, state, toward, false)
+        } else {
+            0
+        }
+    }
+    fn is_diode(&self, world: &World, pos: Pos) -> bool {
+        let state = world.get(pos);
+        if !self.power_info.is_empty() {
+            return self.info(state) & INFO_DIODE != 0;
+        }
+        self.diodes.contains_key(&state)
+    }
+    fn diode_facing(&self, world: &World, pos: Pos) -> Option<Dir> {
+        let state = world.get(pos);
+        if !self.power_info.is_empty() {
+            let info = self.info(state);
+            return if info & INFO_DIODE != 0 {
+                code_to_dir((info >> SHIFT_FACING) & 7)
+            } else {
+                None
+            };
+        }
+        self.diodes.get(&state).copied()
+    }
+}
+
+impl PowerSource for Arc<VanillaRules> {
+    fn control_input_signal(
+        &self,
+        world: &World,
+        outs: &crate::behaviour::ComparatorOutputs,
+        pos: Pos,
+        toward: Dir,
+    ) -> u8 {
+        self.as_ref().control_input_signal(world, outs, pos, toward)
+    }
+    fn leaf_distance(&self, world: &World, pos: Pos) -> u8 {
+        <VanillaRules as PowerSource>::leaf_distance(self.as_ref(), world, pos)
+    }
+
+    fn piston_is_powered(
+        &self,
+        world: &World,
+        outs: &crate::behaviour::ComparatorOutputs,
+        pos: Pos,
+        facing: Dir,
+    ) -> bool {
+        <VanillaRules as PowerSource>::piston_is_powered(self.as_ref(), world, outs, pos, facing)
+    }
+
+    fn is_powered(
+        &self,
+        world: &World,
+        outs: &crate::behaviour::ComparatorOutputs,
+        pos: Pos,
+        toward: Dir,
+    ) -> bool {
+        <VanillaRules as PowerSource>::is_powered(self.as_ref(), world, outs, pos, toward)
+    }
+
+    fn analog_signal(
+        &self,
+        world: &World,
+        inventories: &crate::inventory::InventoryMap,
+        carts: &[crate::minecart::MinecartState],
+        pos: Pos,
+    ) -> Option<u8> {
+        <VanillaRules as PowerSource>::analog_signal(self.as_ref(), world, inventories, carts, pos)
+    }
+
+    fn is_conductor(&self, world: &World, pos: Pos) -> bool {
+        <VanillaRules as PowerSource>::is_conductor(self.as_ref(), world, pos)
+    }
+
+    fn container_slots_at(&self, world: &World, pos: Pos) -> Option<u32> {
+        <VanillaRules as PowerSource>::container_slots_at(self.as_ref(), world, pos)
+    }
+
+    fn container_segments(&self, world: &World, pos: Pos) -> Option<Vec<(Pos, u32)>> {
+        <VanillaRules as PowerSource>::container_segments(self.as_ref(), world, pos)
+    }
+
+    fn hopper_at(&self, world: &World, pos: Pos) -> bool {
+        <VanillaRules as PowerSource>::hopper_at(self.as_ref(), world, pos)
+    }
+
+    fn rail_support_at(&self, world: &World, pos: Pos) -> bool {
+        <VanillaRules as PowerSource>::rail_support_at(self.as_ref(), world, pos)
+    }
+
+    fn powered_rail_at(
+        &self,
+        world: &World,
+        pos: Pos,
+        block: &str,
+    ) -> Option<Option<(crate::minecart::RailShape, bool)>> {
+        <VanillaRules as PowerSource>::powered_rail_at(self.as_ref(), world, pos, block)
+    }
+
+    fn max_stack_of(&self, id: &str) -> u8 {
+        <VanillaRules as PowerSource>::max_stack_of(self.as_ref(), id)
+    }
+
+    fn is_solid_at(&self, world: &World, pos: Pos) -> bool {
+        <VanillaRules as PowerSource>::is_solid_at(self.as_ref(), world, pos)
+    }
+
+    fn is_diode(&self, world: &World, pos: Pos) -> bool {
+        <VanillaRules as PowerSource>::is_diode(self.as_ref(), world, pos)
+    }
+
+    fn diode_facing(&self, world: &World, pos: Pos) -> Option<Dir> {
+        <VanillaRules as PowerSource>::diode_facing(self.as_ref(), world, pos)
+    }
+
+    fn signal_strength(
+        &self,
+        world: &World,
+        outs: &crate::behaviour::ComparatorOutputs,
+        pos: Pos,
+        toward: Dir,
+    ) -> u8 {
+        <VanillaRules as PowerSource>::signal_strength(self.as_ref(), world, outs, pos, toward)
+    }
+}
+
+impl Movability for VanillaRules {
+    fn destroys(&self, world: &World, pos: Pos) -> bool {
+        self.destroyed_by_push.contains(&world.get(pos))
+    }
+
+    fn is_movable(&self, world: &World, pos: Pos) -> bool {
+        let state = world.get(pos);
+        state != StateId::AIR && !self.immovable.contains(&state)
+    }
+    fn push_only(&self, world: &World, pos: Pos) -> bool {
+        self.push_only.contains(&world.get(pos))
+    }
+    fn sticky(&self, world: &World, pos: Pos) -> Option<Sticky> {
+        let state = world.get(pos);
+        if self.slime.contains(&state) {
+            Some(Sticky::Slime)
+        } else if self.honey.contains(&state) {
+            Some(Sticky::Honey)
+        } else {
+            None
+        }
+    }
+}
+
+impl Movability for Arc<VanillaRules> {
+    fn is_movable(&self, world: &World, pos: Pos) -> bool {
+        <VanillaRules as Movability>::is_movable(self.as_ref(), world, pos)
+    }
+
+    fn destroys(&self, world: &World, pos: Pos) -> bool {
+        <VanillaRules as Movability>::destroys(self.as_ref(), world, pos)
+    }
+
+    fn is_empty(&self, world: &World, pos: Pos) -> bool {
+        <VanillaRules as Movability>::is_empty(self.as_ref(), world, pos)
+    }
+
+    fn push_only(&self, world: &World, pos: Pos) -> bool {
+        <VanillaRules as Movability>::push_only(self.as_ref(), world, pos)
+    }
+
+    fn sticky(&self, world: &World, pos: Pos) -> Option<Sticky> {
+        <VanillaRules as Movability>::sticky(self.as_ref(), world, pos)
+    }
+}
+
