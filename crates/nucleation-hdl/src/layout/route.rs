@@ -173,6 +173,7 @@ fn is_torch(state: &str) -> bool {
 impl Space {
     /// Confine the wiring between fixed cells to a two-block-pitch
     /// channel of the given depth in routing lattice units.
+    #[allow(dead_code)]
     pub(crate) fn channel(depth: i32) -> Self {
         let mut space = Self::new(Grid::Stacked);
         space.rear = Some(depth);

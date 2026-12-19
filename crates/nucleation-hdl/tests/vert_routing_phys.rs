@@ -1,21 +1,18 @@
 //! Physical DRC and `mc-tick` verification for compact vertical redstone routing primitives
 //! (`glass_tower_up`, `spiral_drop_down`, and tightly packed parallel arrays / bus converters).
 
-#[path = "../examples/riscv/vert.rs"]
-mod vert;
-
 use nucleation_hdl::{
     hardware::Point,
     pla::{DUST, LEVER_OFF},
+    routing::{
+        glass_tower_array_up, glass_tower_up, horizontal_to_vertical_bus, spiral_drop_array_down,
+        spiral_drop_down, Dir, RiserStyle, TowerEndpoints, GLASS_TOWER_FOOTPRINT,
+        GLASS_TOWER_MIN_PITCH_X, GLASS_TOWER_MIN_PITCH_Z, SPIRAL_DROP_FOOTPRINT,
+        SPIRAL_DROP_MIN_PITCH_X, SPIRAL_DROP_MIN_PITCH_Z,
+    },
     Tile,
 };
 use std::collections::BTreeSet;
-use vert::{
-    glass_tower_array_up, glass_tower_up, horizontal_to_vertical_bus, spiral_drop_array_down,
-    spiral_drop_down, Dir, GLASS_TOWER_FOOTPRINT, GLASS_TOWER_MIN_PITCH_X,
-    GLASS_TOWER_MIN_PITCH_Z, SPIRAL_DROP_FOOTPRINT, SPIRAL_DROP_MIN_PITCH_X,
-    SPIRAL_DROP_MIN_PITCH_Z,
-};
 
 fn attach_lever(tile: &mut Tile, name: &str, entry_pt: Point) {
     let old = tile
@@ -107,16 +104,18 @@ fn all_directions_and_bus_converter_build_cleanly_with_zero_drc() {
         for &ex in &dirs {
             for dy in [7, 13, 25, 108] {
                 let mut t_up = Tile::default();
-                let (e, q) = glass_tower_up(&mut t_up, "up", 0, 0, -40, -40 + dy, en, ex)
-                    .unwrap_or_else(|e| panic!("glass_tower_up {en:?}->{ex:?} dy={dy}: {e}"));
+                let TowerEndpoints { entry: e, exit: q, .. } =
+                    glass_tower_up(&mut t_up, "up", 0, 0, -40, -40 + dy, en, ex)
+                        .unwrap_or_else(|e| panic!("glass_tower_up {en:?}->{ex:?} dy={dy}: {e}"));
                 assert_eq!(e.1, -40);
                 assert_eq!(q.1, -40 + dy);
                 let issues = check_dust_crosstalk(&t_up);
                 assert!(issues.is_empty(), "up {en:?}->{ex:?} dy={dy} DRC: {issues:?}");
 
                 let mut t_dn = Tile::default();
-                let (e, q) = spiral_drop_down(&mut t_dn, "dn", 0, 0, -40 + dy, -40, en, ex)
-                    .unwrap_or_else(|e| panic!("spiral_drop_down {en:?}->{ex:?} dy={dy}: {e}"));
+                let TowerEndpoints { entry: e, exit: q, .. } =
+                    spiral_drop_down(&mut t_dn, "dn", 0, 0, -40 + dy, -40, en, ex)
+                        .unwrap_or_else(|e| panic!("spiral_drop_down {en:?}->{ex:?} dy={dy}: {e}"));
                 assert_eq!(e.1, -40 + dy);
                 assert_eq!(q.1, -40);
                 let issues = check_dust_crosstalk(&t_dn);
@@ -137,11 +136,12 @@ fn all_directions_and_bus_converter_build_cleanly_with_zero_drc() {
         0,
         Dir::West,
         Dir::East,
+        RiserStyle::GlassTower,
     )
     .expect("horizontal_to_vertical_bus failed");
-    for (bit, &(e, q)) in pairs.iter().enumerate() {
-        assert_eq!(e.1, -40);
-        assert_eq!(q.1, 2 * bit as i32);
+    for (bit, ep) in pairs.iter().enumerate() {
+        assert_eq!(ep.entry.1, -40);
+        assert_eq!(ep.exit.1, 2 * bit as i32);
     }
     let issues = check_dust_crosstalk(&bus_tile);
     assert!(issues.is_empty(), "bus converter DRC: {issues:?}");
@@ -206,9 +206,12 @@ mod sim_tests {
     fn single_108_block_up_and_down_latency_and_transitions() {
         // 1) 108-block glass_tower_up: Y = -40 .. +68
         let mut up = Tile::default();
-        let (up_in, up_out) =
-            glass_tower_up(&mut up, "up108", 0, 0, -40, 68, Dir::West, Dir::East)
-                .expect("glass_tower_up 108 failed");
+        let TowerEndpoints {
+            entry: up_in,
+            exit: up_out,
+            ..
+        } = glass_tower_up(&mut up, "up108", 0, 0, -40, 68, Dir::West, Dir::East)
+            .expect("glass_tower_up 108 failed");
         attach_lever(&mut up, "in", up_in);
         up.outputs.insert("out".to_owned(), vec![up_out]);
         let up_drc = check_dust_crosstalk(&up);
@@ -239,9 +242,12 @@ mod sim_tests {
 
         // 2) 108-block spiral_drop_down: Y = +68 .. -40
         let mut dn = Tile::default();
-        let (dn_in, dn_out) =
-            spiral_drop_down(&mut dn, "dn108", 0, 0, 68, -40, Dir::West, Dir::East)
-                .expect("spiral_drop_down 108 failed");
+        let TowerEndpoints {
+            entry: dn_in,
+            exit: dn_out,
+            ..
+        } = spiral_drop_down(&mut dn, "dn108", 0, 0, 68, -40, Dir::West, Dir::East)
+            .expect("spiral_drop_down 108 failed");
         attach_lever(&mut dn, "in", dn_in);
         dn.outputs.insert("out".to_owned(), vec![dn_out]);
         let dn_drc = check_dust_crosstalk(&dn);
@@ -287,9 +293,9 @@ mod sim_tests {
             Dir::East,
         )
         .expect("8x glass_tower_up array failed");
-        for &(e, q) in &up_pairs {
-            attach_lever(&mut up8, "in", e);
-            up8.outputs.entry("out".to_owned()).or_default().push(q);
+        for ep in &up_pairs {
+            attach_lever(&mut up8, "in", ep.entry);
+            up8.outputs.entry("out".to_owned()).or_default().push(ep.exit);
         }
         let up8_drc = check_dust_crosstalk(&up8);
         assert!(up8_drc.is_empty(), "8x glass_tower_up DRC issues: {up8_drc:?}");
@@ -328,9 +334,9 @@ mod sim_tests {
             Dir::East,
         )
         .expect("4x spiral_drop_down array failed");
-        for &(e, q) in &dn_pairs {
-            attach_lever(&mut dn4, "in", e);
-            dn4.outputs.entry("out".to_owned()).or_default().push(q);
+        for ep in &dn_pairs {
+            attach_lever(&mut dn4, "in", ep.entry);
+            dn4.outputs.entry("out".to_owned()).or_default().push(ep.exit);
         }
         let dn4_drc = check_dust_crosstalk(&dn4);
         assert!(dn4_drc.is_empty(), "4x spiral_drop_down DRC issues: {dn4_drc:?}");
@@ -370,9 +376,9 @@ mod sim_tests {
             Dir::South,
         )
         .expect("8x X-pitch glass_tower_up failed");
-        for &(e, q) in &upx_pairs {
-            attach_lever(&mut up8x, "in", e);
-            up8x.outputs.entry("out".to_owned()).or_default().push(q);
+        for ep in &upx_pairs {
+            attach_lever(&mut up8x, "in", ep.entry);
+            up8x.outputs.entry("out".to_owned()).or_default().push(ep.exit);
         }
         assert!(check_dust_crosstalk(&up8x).is_empty());
         let mut sim8x = simulate(&up8x.build, 200).unwrap();
@@ -392,11 +398,12 @@ mod sim_tests {
             0,
             Dir::West,
             Dir::East,
+            RiserStyle::GlassTower,
         )
         .expect("8-bit horizontal_to_vertical_bus failed");
-        for &(e, q) in &bus_pairs {
-            attach_lever(&mut bus, "in", e);
-            bus.outputs.entry("out".to_owned()).or_default().push(q);
+        for ep in &bus_pairs {
+            attach_lever(&mut bus, "in", ep.entry);
+            bus.outputs.entry("out".to_owned()).or_default().push(ep.exit);
         }
         assert!(check_dust_crosstalk(&bus).is_empty());
         let mut sim_bus = simulate(&bus.build, 200).unwrap();

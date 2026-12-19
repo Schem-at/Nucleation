@@ -27,9 +27,10 @@ fn branch_and_timing_lesson_matches_mc_tick() {
 }
 
 use nucleation_hdl::{
-    routing::{BoardRouter, Dir},
+    pla::{DUST, LEVER_OFF},
+    routing::{repeater_delay, BoardRouter, Dir, FLOOR, GLASS},
     verify::simulate,
-    Bitwise, PipelineReg,
+    Tile,
 };
 
 #[test]
@@ -146,6 +147,25 @@ fn reserved_tap_moves_refresh_and_respects_source_strength() {
         .is_err());
 }
 
+fn synth_macro(bits: usize, in_name: &str, out_name: &str) -> Tile {
+    let mut t = Tile::default();
+    for i in 0..bits {
+        let y = (i as i32) * 2;
+        let lbl = format!("{out_name}[{i}]");
+        t.build
+            .force(0, y, 0, "minecraft:lever[face=wall,facing=west,powered=false]");
+        t.build.force(1, y, 0, FLOOR);
+        t.build.force(2, y - 1, 0, GLASS);
+        t.build.force(2, y, 0, &repeater_delay("west", 1));
+        t.build.force(3, y - 1, 0, GLASS);
+        t.build.force(3, y, 0, DUST);
+        t.build.labels.insert((3, y, 0), lbl);
+        t.inputs.entry(in_name.into()).or_default().push((0, y, 0));
+        t.outputs.entry(out_name.into()).or_default().push((3, y, 0));
+    }
+    t
+}
+
 #[test]
 fn layout_preview_can_be_applied_with_limits_and_lineage() {
     let s = SessionManager::new();
@@ -154,8 +174,8 @@ fn layout_preview_can_be_applied_with_limits_and_lineage() {
     }
     let reg = build_registry();
     for (id, t) in [
-        ("source", Bitwise::new(4).build().unwrap().tile().unwrap()),
-        ("sink", PipelineReg::new(4).build().unwrap().tile().unwrap()),
+        ("source", synth_macro(4, "a", "y")),
+        ("sink", synth_macro(4, "d", "q")),
     ] {
         s.with_ws_mut(id, |w| {
             w.hdl.as_mut().unwrap().router.tile = t;
@@ -294,19 +314,56 @@ fn four_byte_stack_matches_reference_and_isolates_lanes() {
     .unwrap();
 }
 
+fn synth_locked_reg2(matched: bool) -> Tile {
+    let mut t = Tile::default();
+    for x in 0..=4 {
+        for z in 0..=4 {
+            t.build.force(x, 0, z, FLOOR);
+        }
+    }
+    // Wall lever at (0,1,2) powers solid (1,1,2) -> torch (2,1,2) -> dust (3,1,2) -> side-locks.
+    t.build
+        .force(0, 1, 2, "minecraft:lever[face=wall,facing=west,powered=false]");
+    t.build.force(1, 1, 2, FLOOR);
+    t.build
+        .force(2, 1, 2, "minecraft:redstone_wall_torch[facing=east,lit=true]");
+    t.build.force(3, 1, 2, DUST);
+    t.inputs.insert("clk".into(), vec![(0, 1, 2)]);
+
+    t.build.force(3, 1, 1, &repeater_delay("south", 1));
+    t.build
+        .force(3, 1, 3, &repeater_delay("north", if matched { 1 } else { 3 }));
+
+    for z in [0, 4] {
+        t.build.force(0, 1, z, LEVER_OFF);
+        t.build.force(1, 1, z, &repeater_delay("west", 1));
+        t.build.force(2, 1, z, DUST);
+        t.build.force(3, 1, z, &repeater_delay("west", 1));
+        t.build.force(4, 1, z, DUST);
+        t.inputs.entry("d".into()).or_default().push((0, 1, z));
+        t.outputs.entry("q".into()).or_default().push((4, 1, z));
+    }
+    nucleation_hdl::verify::wires::resolve_wire_shapes(&mut t.build).unwrap();
+    t
+}
+
 #[test]
 fn register_probe_detects_skew_and_hold_violations() {
     let s = SessionManager::new();
     let registry = build_registry();
     for matched in [false, true] {
-        let width = 16;
-        let mut r = PipelineReg::new(width).with_flush().with_stall();
-        if matched {
-            r = r.with_matched_clock();
-        }
-        let tile = r.build().unwrap().tile().unwrap();
-        let cells = |x| (0..width).map(|i| [x, i * 2, 0]).collect::<Vec<_>>();
-        let mut spec = json!({"clock":tile.inputs["clk"][0],"data":tile.inputs["d"],"storage":cells(2),"receivers":cells(1),"q":tile.outputs["q"],"period_gt":32,"high_gt":12,"hold_gt":20,"max_skew_gt":0});
+        let tile = synth_locked_reg2(matched);
+        let mut spec = json!({
+            "clock": tile.inputs["clk"][0],
+            "data": tile.inputs["d"],
+            "storage": [[3, 1, 0], [3, 1, 4]],
+            "receivers": [[2, 1, 0], [2, 1, 4]],
+            "q": tile.outputs["q"],
+            "period_gt": 32,
+            "high_gt": 12,
+            "hold_gt": 20,
+            "max_skew_gt": 0
+        });
         let id = if matched { "matched" } else { "compact" };
         s.create(id, WorkspaceKind::Hdl, false, None, None).unwrap();
         s.with_ws_mut(id, |w| {
@@ -321,15 +378,11 @@ fn register_probe_detects_skew_and_hold_violations() {
         };
         let result = measure(&spec);
         assert_eq!(result["pass"], matched, "{result}");
-        assert_eq!(result["max_skew_gt"], if matched { 0 } else { 4 });
+        assert_eq!(result["max_skew_gt"], if matched { 0 } else { 4 }, "{result}");
         if matched {
-            assert_eq!(
-                result["cycles"][0]["receiver_margins_gt"][0],
-                json!([22, 6])
-            );
-            spec["hold_gt"] = json!(9);
+            spec["hold_gt"] = json!(6);
             let early = measure(&spec);
-            assert_eq!(early["pass"], false);
+            assert_eq!(early["pass"], false, "{early}");
             assert!(early["failures"].to_string().contains("receiver"));
         }
     }

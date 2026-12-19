@@ -40,11 +40,6 @@ const REDSTONE_HDL_FILES: &[SkillFile] = &[
         mime_type: "text/javascript",
         content: include_str!("../skills/redstone-hdl/examples/branch-and-timing.js"),
     },
-    SkillFile {
-        rel_path: "examples/memory.js",
-        mime_type: "text/javascript",
-        content: include_str!("../examples/hdl/memory.js"),
-    },
 ];
 
 const MC_TICK_DEBUG_FILES: &[SkillFile] = &[SkillFile {

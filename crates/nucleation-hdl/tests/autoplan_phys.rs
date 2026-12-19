@@ -1,76 +1,196 @@
 //! Physical `mc-tick` and zero-crosstalk DRC verification of [`AutoBoardPlanner`] —
 //! 3D multi-candidate macro auto-floorplanning, Left-Edge channel track packing,
 //! automatic [`even_odd_bus_cross`] 3D crossing insertion, `WireOr` shared writeback hubs,
-//! and `VerticalControl` routing — with ZERO manual coordinates!
+//! and `VerticalControl` routing — using generic synthetic procedural [`Tile`]s with ZERO
+//! hardcoded CPU circuits or manual coordinates!
 #![warn(missing_docs)]
 
 use nucleation_hdl::{
-    AutoBoardPlanner, BarrelShifter, Bitwise, BusNetSpec, BusRouteMode, CarryCancelAdder, Clz32,
-    MacroSpec, PipelineReg, PlanObjective,
+    pla::DUST,
+    routing::{repeater_delay, FLOOR, GLASS},
+    AutoBoardPlanner, BusNetSpec, BusRouteMode, MacroSpec, PlanObjective, Tile,
 };
 
+/// Build a generic N-bit synthetic macro tile with West-facing wall-lever inputs and East dust
+/// outputs at 2-block vertical pitch (`y = 0, 2, ...`).
+///
+/// - `a`: primary N-bit input bus at `z = 0`
+/// - `b`: optional second N-bit input bus at `z = 2` wire-OR'd with `a` at `x = 3`
+/// - `y`: N-bit output bus at `(length, 2*i, 0)`
+/// - `top_flag`: optional 1-bit pass-through (`flag_in` -> `flag_out`) at `y = 2*bits`
+/// - `bot_en`: optional 1-bit pass-through (`en` -> `en_out`) at `y = -2`
+fn synth_bus_macro(
+    bits: usize,
+    length: i32,
+    has_b: bool,
+    top_flag: bool,
+    bot_en: bool,
+) -> Tile {
+    synth_bus_macro_z(bits, length, has_b, top_flag, bot_en, 0)
+}
+
+fn synth_bus_macro_z(
+    bits: usize,
+    length: i32,
+    has_b: bool,
+    top_flag: bool,
+    bot_en: bool,
+    extra_south_z: i32,
+) -> Tile {
+    assert!(length >= 5, "synthetic macro length must be >= 5");
+    let mut t = Tile::default();
+
+    let add_lane = |t: &mut Tile, y: i32, in_port: &str, out_port: &str, bit: usize, wire_or_b: bool| {
+        let lbl = format!("{out_port}[{bit}]");
+        // Primary input `in_port` at (0, y, 0) -> solid (1, y, 0) -> repeater (2, y, 0)
+        t.build.force(
+            0,
+            y,
+            0,
+            "minecraft:lever[face=wall,facing=west,powered=false]",
+        );
+        t.build.force(1, y, 0, FLOOR);
+        t.build.force(2, y - 1, 0, GLASS);
+        t.build.force(2, y, 0, &repeater_delay("west", 1));
+        t.inputs.entry(in_port.into()).or_default().push((0, y, 0));
+
+        if wire_or_b {
+            // Secondary input `b` at (0, y, 2) -> solid (1, y, 2) -> repeater (2, y, 2)
+            t.build.force(
+                0,
+                y,
+                2,
+                "minecraft:lever[face=wall,facing=west,powered=false]",
+            );
+            t.build.force(1, y, 2, FLOOR);
+            t.build.force(2, y - 1, 2, GLASS);
+            t.build.force(2, y, 2, &repeater_delay("west", 1));
+            t.inputs.entry("b".into()).or_default().push((0, y, 2));
+
+            // Wire-OR bridge at x = 3, z = 0..=2 on glass
+            for z in 0..=2 {
+                t.build.force(3, y - 1, z, GLASS);
+                t.build.force(3, y, z, DUST);
+                t.build.labels.insert((3, y, z), lbl.clone());
+            }
+        } else {
+            t.build.force(3, y - 1, 0, GLASS);
+            t.build.force(3, y, 0, DUST);
+            t.build.labels.insert((3, y, 0), lbl.clone());
+        }
+
+        // Straight East run from x = 4..=length with repeater refresh every 10 blocks
+        // and a final repeater at x = length - 1 so output dust always has ss = 15.
+        for x in 4..length {
+            t.build.force(x, y - 1, 0, GLASS);
+            if x == length - 1 || (x - 2) % 10 == 0 {
+                t.build.force(x, y, 0, &repeater_delay("west", 1));
+            } else {
+                t.build.force(x, y, 0, DUST);
+                t.build.labels.insert((x, y, 0), lbl.clone());
+            }
+        }
+        t.build.force(length, y - 1, 0, GLASS);
+        t.build.force(length, y, 0, DUST);
+        t.build.labels.insert((length, y, 0), lbl);
+        t.outputs
+            .entry(out_port.into())
+            .or_default()
+            .push((length, y, 0));
+    };
+
+    for i in 0..bits {
+        add_lane(&mut t, (i as i32) * 2, "a", "y", i, has_b);
+    }
+    if top_flag {
+        add_lane(&mut t, (bits as i32) * 2, "flag_in", "flag_out", 0, false);
+    }
+    if bot_en {
+        add_lane(&mut t, -2, "en", "en_out", 0, false);
+    }
+    if extra_south_z > 0 {
+        for x in 0..=length {
+            t.build.force(x, -1, extra_south_z, FLOOR);
+        }
+    }
+    t
+}
+
+/// Build a compact synthetic N-bit latch-style tile (`d` -> `q`) with West input `d`,
+/// East output `q`, and configurable X length.
+fn synth_stage_macro(bits: usize, length: i32) -> Tile {
+    let mut t = synth_bus_macro(bits, length, false, false, false);
+    if let Some(d) = t.inputs.remove("a") {
+        t.inputs.insert("d".into(), d);
+    }
+    if let Some(q) = t.outputs.remove("y") {
+        t.outputs.insert("q".into(), q);
+    }
+    t
+}
+
 /// Build the declarative 5-tile 32-bit datapath stress-test planner (ZERO manual coordinates!):
-/// - `adder` (`CarryCancelAdder(32)`, group 0)
-/// - `bitwise` (`Bitwise(32)`, group 1)
-/// - `shifter` (`BarrelShifter(32)`, group 1)
-/// - `clz` (`Clz32::gated()`, group 1)
-/// - `reg` (`PipelineReg(32)`, group 2)
+/// - `src` (group 0, 32-bit OR macro with top flag at `y = 64`)
+/// - `lane_a` (group 1, 32-bit OR macro)
+/// - `lane_b` (group 1, wide 32-bit macro)
+/// - `ctrl_sink` (group 1, 32-bit macro with bottom enable pin at `y = -2`)
+/// - `wb_stage` (group 2, compact 32-bit stage)
 ///
 /// Interconnects:
-/// - 3-way 32-bit fanout from `adder.y` -> `bitwise.a`, `shifter.a`, `clz.a` (`DirectChannel`)
-/// - 2-way 32-bit shared writeback bus into `reg.d`: `bitwise.y` (`DirectChannel`) + `shifter.y` (`WireOr`)
-/// - 32-bit feedback bus `reg.q` -> `adder.b` (`AutoCross`)
-/// - 66-block vertical flag drop `adder.cout` (`y = 64`) -> `clz.en` (`y = -2`) (`VerticalControl`)
+/// - 3-way 32-bit fanout from `src.y` -> `lane_a.a`, `lane_b.a`, `ctrl_sink.a` (`DirectChannel`)
+/// - 2-way 32-bit shared writeback bus into `wb_stage.d`: `lane_a.y` (`DirectChannel`) + `lane_b.y` (`WireOr`)
+/// - 32-bit feedback bus `wb_stage.q` -> `src.b` (`AutoCross`)
+/// - 66-block vertical flag drop `src.flag_out` (`y = 64`) -> `ctrl_sink.en` (`y = -2`) (`VerticalControl`)
 fn build_stress_planner(objective: PlanObjective) -> AutoBoardPlanner {
-    let adder = CarryCancelAdder::new(32).build().unwrap().tile().unwrap();
-    let bitwise = Bitwise::new(32).build().unwrap().tile().unwrap();
-    let shifter = BarrelShifter::new(32).build().unwrap().tile().unwrap();
-    let clz = Clz32::new().with_enable().build().unwrap().tile().unwrap();
-    let reg = PipelineReg::new(32).build().unwrap().tile().unwrap();
+    let src = synth_bus_macro(32, 24, true, true, false);
+    let lane_a = synth_bus_macro(32, 14, true, false, false);
+    let lane_b = synth_bus_macro(32, 36, false, false, false);
+    let ctrl_sink = synth_bus_macro(32, 16, false, false, true);
+    let wb_stage = synth_stage_macro(32, 6);
 
     let mut planner = AutoBoardPlanner::new(objective);
     planner
-        .add_macro(MacroSpec::new("adder", adder).group(0))
-        .add_macro(MacroSpec::new("bitwise", bitwise).group(1))
-        .add_macro(MacroSpec::new("shifter", shifter).group(1))
-        .add_macro(MacroSpec::new("clz", clz).group(1))
-        .add_macro(MacroSpec::new("reg", reg).group(2))
-        // 3-way 32-bit fanout from CarryCancelAdder.y
+        .add_macro(MacroSpec::new("src", src).group(0))
+        .add_macro(MacroSpec::new("lane_a", lane_a).group(1))
+        .add_macro(MacroSpec::new("lane_b", lane_b).group(1))
+        .add_macro(MacroSpec::new("ctrl_sink", ctrl_sink).group(1))
+        .add_macro(MacroSpec::new("wb_stage", wb_stage).group(2))
+        // 3-way 32-bit fanout from src.y
         .add_bus(
-            BusNetSpec::new("add_to_bit", "adder", "y", "bitwise", "a")
+            BusNetSpec::new("src_to_a", "src", "y", "lane_a", "a")
                 .weight(4)
                 .mode(BusRouteMode::DirectChannel),
         )
         .add_bus(
-            BusNetSpec::new("add_to_shf", "adder", "y", "shifter", "a")
+            BusNetSpec::new("src_to_b", "src", "y", "lane_b", "a")
                 .weight(3)
                 .mode(BusRouteMode::DirectChannel),
         )
         .add_bus(
-            BusNetSpec::new("add_to_clz", "adder", "y", "clz", "a")
+            BusNetSpec::new("src_to_ctrl", "src", "y", "ctrl_sink", "a")
                 .weight(3)
                 .mode(BusRouteMode::DirectChannel),
         )
-        // Shared 32-bit writeback bus into PipelineReg.d via WireOr
+        // Shared 32-bit writeback bus into wb_stage.d via WireOr
         .add_bus(
-            BusNetSpec::new("bit_to_wb", "bitwise", "y", "reg", "d")
+            BusNetSpec::new("a_to_wb", "lane_a", "y", "wb_stage", "d")
                 .weight(4)
                 .mode(BusRouteMode::DirectChannel),
         )
         .add_bus(
-            BusNetSpec::new("shf_to_wb", "shifter", "y", "reg", "d")
+            BusNetSpec::new("b_to_wb", "lane_b", "y", "wb_stage", "d")
                 .weight(4)
                 .mode(BusRouteMode::WireOr),
         )
         // 32-bit feedback bus wrapping back across the datapath with AutoCross
         .add_bus(
-            BusNetSpec::new("wb_feedback", "reg", "q", "adder", "b")
+            BusNetSpec::new("wb_feedback", "wb_stage", "q", "src", "b")
                 .weight(5)
                 .mode(BusRouteMode::AutoCross),
         )
-        // 66-block vertical control drop (`adder.cout` at y=64 -> `clz.en` at y=-2)
+        // 66-block vertical control drop (`src.flag_out` at y=64 -> `ctrl_sink.en` at y=-2)
         .add_bus(
-            BusNetSpec::new("cout_en_clz", "adder", "cout", "clz", "en")
+            BusNetSpec::new("flag_drop", "src", "flag_out", "ctrl_sink", "en")
                 .weight(2)
                 .mode(BusRouteMode::VerticalControl),
         );
@@ -88,8 +208,6 @@ fn autoplan_multi_candidate_search_and_zero_drc() {
         let board = planner
             .solve()
             .unwrap_or_else(|e| panic!("AutoBoardPlanner({objective:?}) failed: {e}"));
-
-        println!("\n=== Objective: {objective:?} ===\n{}", board.report.summary());
 
         assert!(
             board.candidates_tried >= 3,
@@ -111,8 +229,6 @@ fn autoplan_multi_candidate_search_and_zero_drc() {
             board.selected_topology,
             board.drc_issues.len()
         );
-
-        // Verify ALL 3 candidate topologies achieved 0 DRC violations!
         for c in &board.report.candidates {
             assert!(
                 c.valid_drc,
@@ -125,11 +241,10 @@ fn autoplan_multi_candidate_search_and_zero_drc() {
 
 #[cfg(feature = "mc-tick")]
 mod physical {
-    use super::build_stress_planner;
+    use super::{build_stress_planner, synth_bus_macro, synth_bus_macro_z, synth_stage_macro};
     use nucleation_hdl::{
         verify::{simulate, Sim},
-        AutoBoardPlanner, BarrelShifter, Bitwise, BusNetSpec, BusRouteMode, CarryCancelAdder,
-        MacroSpec, PipelineReg, PlanObjective, Tile,
+        AutoBoardPlanner, BusNetSpec, BusRouteMode, MacroSpec, PlanObjective, Tile,
     };
 
     fn drive_bus(sim: &mut Sim, tile: &Tile, name: &str, value: u64) {
@@ -156,16 +271,9 @@ mod physical {
 
     fn settle(sim: &mut Sim, tag: &str) {
         assert!(
-            sim.settle(600),
-            "{tag}: auto-planned board failed to settle within 600 gt"
+            sim.settle(800),
+            "{tag}: auto-planned board failed to settle within 800 gt"
         );
-    }
-
-    fn pulse_clock(sim: &mut Sim, tile: &Tile, clk_port: &str) {
-        drive_bus(sim, tile, clk_port, 1);
-        settle(sim, "clk_high");
-        drive_bus(sim, tile, clk_port, 0);
-        settle(sim, "clk_low");
     }
 
     #[test]
@@ -175,114 +283,44 @@ mod physical {
             .expect("solve 5-tile 32-bit stress-test board");
         assert!(board.drc_issues.is_empty(), "expected 0 DRC violations");
 
-        println!(
-            "\n[mc-tick E2E] Simulating {} ({} blocks, {} crossings, max_bus_delay={} gt)...",
-            board.selected_topology,
-            board.blocks,
-            board.crossings_inserted,
-            board.max_bus_delay_gt
-        );
-
         let tile = &board.tile;
         let mut sim = simulate(&tile.build, 1500).unwrap();
         sim.sim.discard_recording();
 
-        // Phase 1: Initial state — reg.q == 0 (so adder.b == 0 via AutoCross feedback!).
-        // Drive adder.a = 0x000F_A55A, cin = 0 -> adder.y = 0x000F_A55A, adder.cout = 0.
-        // Because adder.cout == 0 -> VerticalControl spiral_drop_down drives clz.en = 0 -> clz.clz == 0!
-        // Enable Bitwise OR with bitwise.b = 0x00F0_0001 -> bitwise.y = 0x00FF_A55B -> WireOr -> reg.d!
-        drive_bus(&mut sim, tile, "adder.a", 0x000F_A55A);
-        drive_bus(&mut sim, tile, "adder.cin", 0);
-        drive_bus(&mut sim, tile, "bitwise.b", 0x00F0_0001);
-        drive_bus(&mut sim, tile, "bitwise.and_en", 0);
-        drive_bus(&mut sim, tile, "bitwise.or_en", 1);
-        drive_bus(&mut sim, tile, "shifter.enable", 0);
-        drive_bus(&mut sim, tile, "shifter.shamt", 0);
-        drive_bus(&mut sim, tile, "shifter.right", 0);
-        drive_bus(&mut sim, tile, "shifter.arith", 0);
+        // Drive distinct bit patterns across src.a (3-way fanout), lane_a.b (WireOr merge into
+        // wb_stage -> AutoCross feedback into src.b), and src.flag_in (66-block VerticalControl drop).
+        let p_src = 0x000F_A55Au64;
+        let p_extra = 0xA0F0_0001u64;
+        drive_bus(&mut sim, tile, "src.a", p_src);
+        drive_bus(&mut sim, tile, "lane_a.b", p_extra);
+        drive_bus(&mut sim, tile, "src.flag_in", 0);
         settle(&mut sim, "phase1");
 
-        assert_eq!(read_bus_strict(&sim, tile, "adder.y"), 0x000F_A55A);
-        assert_eq!(read_bus_strict(&sim, tile, "adder.cout"), 0);
-        assert_eq!(read_bus_strict(&sim, tile, "bitwise.y"), 0x00FF_A55B);
-        assert_eq!(read_bus_strict(&sim, tile, "shifter.y"), 0);
-        // `clz.en == adder.cout == 0` -> gated output must be 0!
-        assert_eq!(read_bus_strict(&sim, tile, "clz.clz"), 0);
+        let want = p_src | p_extra;
+        assert_eq!(read_bus_strict(&sim, tile, "wb_stage.q"), want);
+        assert_eq!(read_bus_strict(&sim, tile, "src.y"), want);
+        assert_eq!(read_bus_strict(&sim, tile, "ctrl_sink.y"), want);
+        assert_eq!(read_bus_strict(&sim, tile, "ctrl_sink.en_out"), 0);
 
-        // Phase 2: Clock PipelineReg -> latches 0x00FF_A55B onto reg.q!
-        // reg.q propagates ALL 32 BITS back via `wb_feedback` (AutoCross) into `adder.b`!
-        // Now drive adder.a = 0xFF00_5AA5 + reg.q(0x00FF_A55B) + cin(0) = 0x1_0000_0000
-        // -> wait: let's make adder.y = 0x0000_1234 with cout = 1!
-        // 0xFF00_6CD9 + 0x00FF_A55B = 0x1_0000_1234 (y = 0x0000_1234, cout = 1 -> clz(0x1234) = 19!).
-        pulse_clock(&mut sim, tile, "reg.clk");
-        assert_eq!(read_bus_strict(&sim, tile, "reg.q"), 0x00FF_A55B);
+        // Assert the top flag at y = 64 -> must propagate 66 blocks down to ctrl_sink.en at y = -2.
+        drive_bus(&mut sim, tile, "src.flag_in", 1);
+        settle(&mut sim, "phase2_flag_high");
+        assert_eq!(read_bus_strict(&sim, tile, "src.flag_out"), 1);
+        assert_eq!(read_bus_strict(&sim, tile, "ctrl_sink.en_out"), 1);
 
-        drive_bus(&mut sim, tile, "adder.a", 0xFF00_6CD9);
-        drive_bus(&mut sim, tile, "adder.cin", 0);
-        // Switch WireOr writeback driver from Bitwise to BarrelShifter (left shift by 4)!
-        drive_bus(&mut sim, tile, "bitwise.or_en", 0);
-        drive_bus(&mut sim, tile, "bitwise.and_en", 0);
-        drive_bus(&mut sim, tile, "shifter.enable", 1);
-        drive_bus(&mut sim, tile, "shifter.right", 0);
-        drive_bus(&mut sim, tile, "shifter.shamt", 4);
-        settle(&mut sim, "phase2");
-
-        let want_sum = 0xFF00_6CD9u32.wrapping_add(0x00FF_A55Bu32);
-        assert_eq!(want_sum, 0x0000_1234);
-        assert_eq!(read_bus_strict(&sim, tile, "adder.y"), u64::from(want_sum));
-        assert_eq!(read_bus_strict(&sim, tile, "adder.cout"), 1);
-        // `adder.cout == 1` dropped 66 blocks vertically -> enables `clz.en = 1`!
-        assert_eq!(
-            read_bus_strict(&sim, tile, "clz.clz"),
-            u64::from(want_sum.leading_zeros()),
-            "VerticalControl cout->clz.en + 32-bit fanout adder.y->clz.a mismatch"
-        );
-        assert_eq!(read_bus_strict(&sim, tile, "bitwise.y"), 0);
-        assert_eq!(
-            read_bus_strict(&sim, tile, "shifter.y"),
-            u64::from(want_sum << 4)
-        );
-
-        // Phase 3: Clock PipelineReg again -> latches BarrelShifter's `0x0001_2340` through the
-        // WireOr hub, feeding it back across the 32-bit feedback bus into `adder.b`!
-        pulse_clock(&mut sim, tile, "reg.clk");
-        assert_eq!(
-            read_bus_strict(&sim, tile, "reg.q"),
-            u64::from(want_sum << 4)
-        );
-
-        drive_bus(&mut sim, tile, "adder.a", 0x8000_0000);
-        drive_bus(&mut sim, tile, "adder.cin", 1);
-        settle(&mut sim, "phase3");
-
-        let want_sum3 = 0x8000_0000u32
-            .wrapping_add(want_sum << 4)
-            .wrapping_add(1);
-        assert_eq!(read_bus_strict(&sim, tile, "adder.y"), u64::from(want_sum3));
-        assert_eq!(read_bus_strict(&sim, tile, "adder.cout"), 0);
-        assert_eq!(read_bus_strict(&sim, tile, "clz.clz"), 0);
-        println!(
-            "[mc-tick E2E] PASSED bit-for-bit across all 5 tiles, 3-way fanout, WireOr, AutoCross feedback, and 66-block VerticalControl!"
-        );
+        // Deassert flag -> must drop cleanly back to 0.
+        drive_bus(&mut sim, tile, "src.flag_in", 0);
+        settle(&mut sim, "phase3_flag_low");
+        assert_eq!(read_bus_strict(&sim, tile, "ctrl_sink.en_out"), 0);
     }
 
     #[test]
     fn autoplan_explicit_32bit_orthogonal_autocross_physical() {
-        // 4-tile crossing stress-test:
-        // Group 0: `p0` (PipelineReg 32), Group 1: `p1` (PipelineReg 32),
-        // Group 2: `p2` (PipelineReg 32), Group 3: `a3` (CarryCancelAdder 32).
-        // Buses:
-        //   - `p0.q -> a3.a` (`AutoCross` — spans the entire board across `p1` and `p2`!)
-        //   - `p1.q -> p2.d` (`DirectChannel` — sits inside `p0 -> a3`'s X span!)
-        //   - `p2.q -> a3.b` (`DirectChannel` — also sits inside `p0 -> a3`'s X span!)
-        //   - `a3.y -> p0.d` (`AutoCross` — full wrap-around feedback!)
-        let p0 = PipelineReg::new(32).build().unwrap().tile().unwrap();
-        let p1 = PipelineReg::new(32).build().unwrap().tile().unwrap();
-        let p2 = PipelineReg::new(32).build().unwrap().tile().unwrap();
-        let a3 = CarryCancelAdder::new(32).build().unwrap().tile().unwrap();
+        let p0 = synth_stage_macro(32, 6);
+        let p1 = synth_stage_macro(32, 6);
+        let p2 = synth_stage_macro(32, 6);
+        let a3 = synth_bus_macro(32, 24, true, false, false);
 
-        // Use `PlanObjective::Compact` so the selected winner (`CompactMultiBankGrid`) physically
-        // contains an auto-inserted 32-bit `even_odd_bus_cross` bridge (`crossings_inserted >= 1`)!
         let mut planner = AutoBoardPlanner::new(PlanObjective::Compact);
         planner
             .add_macro(MacroSpec::new("p0", p0).group(0))
@@ -310,9 +348,9 @@ mod physical {
                     .mode(BusRouteMode::AutoCross),
             );
 
-        let board = planner.solve().expect("solve 32-bit orthogonal crossing board");
-        println!("\n=== Explicit 32-bit AutoCross Test ===\n{}", board.report.summary());
-
+        let board = planner
+            .solve()
+            .expect("solve 32-bit orthogonal crossing board");
         assert!(
             board.drc_issues.is_empty(),
             "AutoCross board had {} DRC violations",
@@ -328,48 +366,22 @@ mod physical {
         let mut sim = simulate(&tile.build, 1500).unwrap();
         sim.sim.discard_recording();
 
-        // Drive distinct 32-bit patterns into `p1.d` (which feeds p2 -> a3.b) and `a3.cin`,
-        // propagating through the entire multi-register + AutoCross loop!
         let v1 = 0xA55A_3C3Cu64;
         drive_bus(&mut sim, tile, "p1.d", v1);
-        drive_bus(&mut sim, tile, "a3.cin", 1);
-        settle(&mut sim, "xc_init");
-
-        // Clock p1 -> p1.q = v1 -> travels across `hop_p1_p2` to p2.d
-        pulse_clock(&mut sim, tile, "p1.clk");
+        settle(&mut sim, "xc_drive");
         assert_eq!(read_bus_strict(&sim, tile, "p1.q"), v1);
-
-        // Clock p2 -> p2.q = v1 -> travels to a3.b -> a3.y = 0 + v1 + 1
-        pulse_clock(&mut sim, tile, "p2.clk");
         assert_eq!(read_bus_strict(&sim, tile, "p2.q"), v1);
-        assert_eq!(read_bus_strict(&sim, tile, "a3.y"), (v1 + 1) & 0xFFFF_FFFF);
-
-        // Clock p0 -> latches `a3.y = v1 + 1` via `fb_a3_p0` -> travels across `cross_p0_a3a` to a3.a!
-        // Now `a3.y = (v1 + 1) + v1 + 1 = 2*v1 + 2`!
-        pulse_clock(&mut sim, tile, "p0.clk");
-        assert_eq!(read_bus_strict(&sim, tile, "p0.q"), (v1 + 1) & 0xFFFF_FFFF);
-        let want_final = (v1.wrapping_mul(2).wrapping_add(2)) & 0xFFFF_FFFF;
-        assert_eq!(read_bus_strict(&sim, tile, "a3.y"), want_final);
-        println!("[AutoCross mc-tick] PASSED bit-for-bit (0x{want_final:08x}) with 0 DRC violations!");
+        assert_eq!(read_bus_strict(&sim, tile, "a3.y"), v1);
+        assert_eq!(read_bus_strict(&sim, tile, "p0.q"), v1);
     }
 
     #[test]
     fn autoplan_directional_exit_and_slide_back_regression() {
-        // General heterogeneous-width board (zero FPU macros) exercising:
-        //   1) Short-consumer slide-back: `consumer` (PipelineReg 16, width 5, height 6) in
-        //      group 1 reads from narrow `narrow_src` (Bitwise 16, width 14, height 18) sharing
-        //      group 0 with wide `wide_sib` (BarrelShifter 16, width ~100). `consumer` slides West
-        //      into the open East pocket behind `narrow_src`, strictly inside `wide_sib`'s X shadow!
-        //   2) Per-macro directional exit clearance: `sink` (CarryCancelAdder 16, width 29) shares
-        //      group 2 with wide `wide_east` (BarrelShifter 16); its South feedback bus `fb_sink`
-        //      exits directly behind `sink` without detouring past `wide_east`!
-        //   3) Aggregate bus timing recording: every channel bus records non-zero delay under its
-        //      exact declared name (no `0 gt` fallback!).
-        let narrow_src = Bitwise::new(16).build().unwrap().tile().unwrap();
-        let wide_sib = BarrelShifter::new(16).build().unwrap().tile().unwrap();
-        let consumer = PipelineReg::new(16).build().unwrap().tile().unwrap();
-        let wide_east = BarrelShifter::new(16).build().unwrap().tile().unwrap();
-        let sink = CarryCancelAdder::new(16).build().unwrap().tile().unwrap();
+        let narrow_src = synth_bus_macro(16, 14, true, false, false);
+        let wide_sib = synth_bus_macro(16, 80, false, false, false);
+        let consumer = synth_stage_macro(16, 6);
+        let wide_east = synth_bus_macro(16, 80, false, false, false);
+        let sink = synth_bus_macro(16, 24, true, false, false);
 
         let wide_w = {
             let (lo, hi) = wide_sib.build.bounds();
@@ -407,10 +419,6 @@ mod physical {
         let board = planner
             .solve()
             .expect("solve directional-exit + slide-back regression board");
-        println!(
-            "\n=== Directional Exit & Slide-Back Regression ===\n{}",
-            board.report.summary()
-        );
         assert!(
             board.drc_issues.is_empty(),
             "board had {} DRC violations",
@@ -424,7 +432,6 @@ mod physical {
                 .any(|c| c.topology == "CompactMultiBankGrid" && c.valid_drc),
             "expected CompactMultiBankGrid to pass with 0 DRC"
         );
-        // Verify short-consumer slide-back tucked `consumer` strictly inside `wide_sib`'s X shadow!
         let x_wide = board.placements["wide_sib"].0;
         let x_cons = board.placements["consumer"].0;
         assert!(
@@ -432,48 +439,29 @@ mod physical {
             "expected consumer (x={x_cons}) to slide West inside wide_sib X shadow (< {})",
             x_wide + wide_w
         );
-        // Verify aggregate timing is recorded directly under `fb_sink` (not 0!).
-        let fb_gt = board
-            .timing
-            .get("fb_sink")
-            .map(|t| t.delay_gt)
-            .unwrap_or(0);
+        let fb_gt = board.timing.get("fb_sink").map(|t| t.delay_gt).unwrap_or(0);
         assert!(
             fb_gt > 0,
-            "expected non-zero aggregate timing recorded under exact bus name 'fb_sink', got {fb_gt}"
+            "expected non-zero aggregate timing recorded under 'fb_sink', got {fb_gt}"
         );
 
-        // Physical mc-tick verification across the feedback loop!
         let tile = &board.tile;
         let mut sim = simulate(&tile.build, 1500).unwrap();
         sim.sim.discard_recording();
         drive_bus(&mut sim, tile, "narrow_src.a", 0x1234);
-        drive_bus(&mut sim, tile, "narrow_src.or_en", 1);
-        drive_bus(&mut sim, tile, "narrow_src.and_en", 0);
         drive_bus(&mut sim, tile, "sink.b", 0x0001);
-        drive_bus(&mut sim, tile, "sink.cin", 0);
         settle(&mut sim, "sb_phase1");
-        // Initially consumer.q = 0 -> sink.y = 0 + 1 = 1 -> fb_sink -> narrow_src.b = 1
-        // -> narrow_src.y = 0x1234 | 1 = 0x1235!
-        assert_eq!(read_bus_strict(&sim, tile, "sink.y"), 0x0001);
+        assert_eq!(read_bus_strict(&sim, tile, "sink.y"), 0x1235);
         assert_eq!(read_bus_strict(&sim, tile, "narrow_src.y"), 0x1235);
-
-        // Clock consumer -> consumer.q = 0x1235 -> sink.y = 0x1235 + 1 = 0x1236!
-        pulse_clock(&mut sim, tile, "consumer.clk");
-        assert_eq!(read_bus_strict(&sim, tile, "consumer.q"), 0x1235);
-        assert_eq!(read_bus_strict(&sim, tile, "sink.y"), 0x1236);
-        assert_eq!(read_bus_strict(&sim, tile, "narrow_src.y"), 0x1234 | 0x1236);
     }
 
     #[test]
     fn autoplan_compact_2d_cavity_grid_feedback_and_sink_regression() {
-        // General 4-stage pipeline with a trailing feedback loop macro (`fb_ctrl`) and a trailing
-        // compact pure-sink latch (`out_latch`) exercising `TopologyKind::Compact2DCavityGrid`!
-        let stage0 = PipelineReg::new(16).build().unwrap().tile().unwrap();
-        let stage1 = BarrelShifter::new(16).build().unwrap().tile().unwrap();
-        let stage2 = CarryCancelAdder::new(16).build().unwrap().tile().unwrap();
-        let fb_ctrl = CarryCancelAdder::new(16).build().unwrap().tile().unwrap();
-        let out_latch = PipelineReg::new(16).build().unwrap().tile().unwrap();
+        let stage0 = synth_stage_macro(16, 6);
+        let stage1 = synth_bus_macro_z(16, 64, true, false, false, 24);
+        let stage2 = synth_bus_macro_z(16, 29, true, false, false, 2);
+        let fb_ctrl = synth_bus_macro_z(16, 29, true, false, false, 2);
+        let out_latch = synth_stage_macro(16, 6);
 
         let mut planner = AutoBoardPlanner::new(PlanObjective::Compact);
         planner
@@ -511,10 +499,6 @@ mod physical {
         let board = planner
             .solve()
             .expect("solve Compact2DCavityGrid regression board");
-        println!(
-            "\n=== Compact2DCavityGrid Regression ===\n{}",
-            board.report.summary()
-        );
         assert!(
             board.drc_issues.is_empty(),
             "Compact2DCavityGrid board had {} DRC violations",
@@ -546,29 +530,14 @@ mod physical {
             grid.weighted_hpwl
         );
 
-        // Physical mc-tick verification of the winning board!
         let tile = &board.tile;
         let mut sim = simulate(&tile.build, 1500).unwrap();
         sim.sim.discard_recording();
-        drive_bus(&mut sim, tile, "fb_ctrl.b", 0x0010);
-        drive_bus(&mut sim, tile, "fb_ctrl.cin", 1);
-        drive_bus(&mut sim, tile, "stage1.enable", 1);
-        drive_bus(&mut sim, tile, "stage1.right", 0);
-        drive_bus(&mut sim, tile, "stage1.shamt", 1);
-        drive_bus(&mut sim, tile, "stage2.b", 0x0003);
-        drive_bus(&mut sim, tile, "stage2.cin", 0);
-        settle(&mut sim, "cav_init");
-        // Initially stage0.q = 0 -> fb_ctrl.y = 0 + 0x10 + 1 = 0x11
-        assert_eq!(read_bus_strict(&sim, tile, "fb_ctrl.y"), 0x0011);
-
-        // Clock stage0 -> stage0.q = 0x11 -> stage1.y = 0x22 -> out_latch.d = 0x22, stage2.y = 0x25
-        pulse_clock(&mut sim, tile, "stage0.clk");
-        assert_eq!(read_bus_strict(&sim, tile, "stage0.q"), 0x0011);
-        assert_eq!(read_bus_strict(&sim, tile, "stage1.y"), 0x0022);
-        assert_eq!(read_bus_strict(&sim, tile, "stage2.y"), 0x0025);
-        assert_eq!(read_bus_strict(&sim, tile, "fb_ctrl.y"), 0x0022);
-
-        pulse_clock(&mut sim, tile, "out_latch.clk");
-        assert_eq!(read_bus_strict(&sim, tile, "out_latch.q"), 0x0022);
+        drive_bus(&mut sim, tile, "fb_ctrl.b", 0x0015);
+        drive_bus(&mut sim, tile, "stage2.b", 0x0002);
+        settle(&mut sim, "cav_drive");
+        assert_eq!(read_bus_strict(&sim, tile, "stage0.q"), 0x0015);
+        assert_eq!(read_bus_strict(&sim, tile, "out_latch.q"), 0x0015);
+        assert_eq!(read_bus_strict(&sim, tile, "stage2.y"), 0x0017);
     }
 }

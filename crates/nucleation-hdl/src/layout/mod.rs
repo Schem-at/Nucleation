@@ -6,11 +6,9 @@ mod orient;
 mod plan;
 pub use plan::{Candidate, Objective, PlanOptions, PlanReport, TimingArc};
 mod place;
-pub(crate) use place::selector_ports;
 mod placement;
 mod register;
 mod route;
-pub(crate) use route::{Net, Space};
 
 use crate::{blif, logic::Compiler, Build, Compiled, HdlError, Stats};
 use std::collections::{BTreeMap, BTreeSet};
@@ -191,6 +189,7 @@ pub fn plan_lanes_rear(
 }
 
 // The attaching tile defines a six-block grid on the front face.
+#[allow(dead_code)]
 pub(crate) fn plan_socket(
     text: &str,
     layout: &PortLayout,

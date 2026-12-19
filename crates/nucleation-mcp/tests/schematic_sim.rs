@@ -146,12 +146,34 @@ fn physical_pulse_reports_per_lane_intervals_and_rejects_bad_probes() {
 }
 
 #[test]
-fn pulse_tracks_mul32_input_and_output_on_the_same_launch() {
-    use nucleation_hdl::FoldedMul32;
-    let tile = FoldedMul32::new().synchronized().unwrap().tile().unwrap();
+fn pulse_tracks_input_and_delayed_output_on_the_same_launch() {
     let mut board = UniversalSchematic::new("wave".into());
-    for (&(x, y, z), state) in &tile.build.cells {
-        board.set_block_from_string(x, y, z, state).unwrap();
+    let mut inputs = Vec::new();
+    let mut outputs = Vec::new();
+    // 4 parallel lanes, each with 3 repeaters (6 gt total delay) on glass-isolated paths.
+    for bit in 0..4i32 {
+        let z = bit * 2;
+        for x in 0..=4 {
+            board.set_block_from_string(x, 0, z, "minecraft:stone").unwrap();
+        }
+        board
+            .set_block_from_string(0, 1, z, "minecraft:lever[face=floor,facing=east,powered=false]")
+            .unwrap();
+        for x in 1..=3 {
+            board
+                .set_block_from_string(
+                    x,
+                    1,
+                    z,
+                    "minecraft:repeater[facing=west,delay=1,locked=false,powered=false]",
+                )
+                .unwrap();
+        }
+        board
+            .set_block_from_string(4, 1, z, "minecraft:redstone_wire")
+            .unwrap();
+        inputs.push([0, 1, z]);
+        outputs.push([4, 1, z]);
     }
     let sessions = SessionManager::new();
     sessions
@@ -161,20 +183,23 @@ fn pulse_tracks_mul32_input_and_output_on_the_same_launch() {
     let call = |name, args| reg.invoke(&sessions, "wave", name, &args, false).unwrap();
     call(
         "sim.load",
-        json!({"generated_board":true,"settle_ticks":500}),
+        json!({"generated_board":true,"settle_ticks":200}),
     );
     let result = call(
         "sim.pulse",
         json!({
-            "drives":[{"pins":tile.inputs["a"],"value":3},{"pins":tile.inputs["b"],"value":7},{"pins":tile.inputs["en"],"value":1}],
-            "probes":[{"name":"launch","pins":tile.inputs["a"],"rise":0,"value":3},{"name":"product","pins":tile.outputs["y"],"rise":150,"value":21}],
-            "width":6,"horizon":180,"warmup":180
+            "drives":[{"pins":inputs,"value":0b1010}],
+            "probes":[
+                {"name":"launch","pins":inputs,"rise":0,"value":0b1010},
+                {"name":"delayed","pins":outputs,"rise":6,"value":0b1010}
+            ],
+            "width":6,"horizon":30,"warmup":20
         }),
     );
     assert_eq!(result["passed"], true, "{result}");
-    assert_eq!(result["probes"][1]["window"], json!([150, 150]));
+    assert_eq!(result["probes"][1]["window"], json!([6, 6]));
     assert_eq!(
-        result["probes"][1]["lanes"][4]["pulses"],
-        json!([[150, 156]])
+        result["probes"][1]["lanes"][3]["pulses"],
+        json!([[6, 12]])
     );
 }

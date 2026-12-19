@@ -1,69 +1,7 @@
-//! Parametric hardware with a structural description and local physical implementations.
+//! Parametric hardware interface pairing a structural [`Component`] description
+//! with a local procedural physical [`Tile`] implementation.
 use crate::{components::Component, Build, HdlError};
 use std::collections::BTreeMap;
-
-mod alu;
-mod arithmetic;
-mod array;
-mod banked;
-mod barrel_display;
-mod bitwise;
-mod cache;
-mod cache_phys;
-mod cca;
-mod clz;
-mod control;
-mod control_rom;
-mod display;
-mod feedback;
-mod fwd_mux32;
-mod infer;
-mod inline_imm;
-mod lookup;
-mod memory;
-mod mmio_barrel_display64;
-mod mmio_display64;
-mod mul32;
-mod fp_mul;
-mod multiplier;
-mod mux;
-mod oscillator;
-mod parallel;
-mod pipe_reg;
-mod shifter;
-pub mod staggered;
-pub mod straight;
-pub mod straight_ram;
-mod strip;
-mod vertical_bus;
-
-pub use alu::Alu;
-pub use banked::Banked;
-pub use barrel_display::BarrelDisplay;
-pub use bitwise::Bitwise;
-pub use cache::Cache;
-pub use cache_phys::CachePhys;
-pub use cca::CarryCancelAdder;
-pub use clz::Clz32;
-pub use control_rom::ControlRom;
-pub use display::ShiftDisplay;
-pub use fwd_mux32::{FwdMux, FwdMux32, RegEq5};
-pub use infer::InferredMemory;
-pub use inline_imm::InlineImmGen32;
-pub use lookup::Lookup;
-pub use memory::Memory;
-pub use mmio_barrel_display64::MmioBarrelDisplay64;
-pub use mmio_display64::MmioDisplay64;
-pub use mul32::{FoldedMul32, Mul24, Mul32};
-pub use fp_mul::Fp32Mul;
-pub use multiplier::Multiplier;
-pub use mux::WordMux;
-pub use oscillator::Oscillator;
-pub use parallel::Parallel;
-pub use pipe_reg::PipelineReg;
-pub use shifter::BarrelShifter;
-pub use strip::RegisterStrip;
-pub use vertical_bus::VerticalBus;
 
 /// Block coordinate in the component's local frame.
 pub type Point = (i32, i32, i32);

@@ -2,7 +2,6 @@
 //! deterministic 3D `BoardRouter`, 2×1 `glow_riser_up` / `glass_tower_up` / `spiral_drop_down`,
 //! crosstalk DRC, `TimingBudget`, and cross-workspace composition.
 
-mod memory;
 mod planning;
 mod registers;
 
@@ -866,7 +865,6 @@ pub fn register(reg: &mut OpRegistry) {
         }),
     });
 
-    memory::register(reg);
     planning::register(reg);
     registers::register(reg);
 
