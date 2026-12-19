@@ -539,8 +539,9 @@ impl Region {
     /// Repair tight bounds after clearing an occupied cell.
     ///
     /// Additions can update the cached box in O(1), but a removal only changes
-    /// the box when it touches one of its six faces. Scan in that case; interior
-    /// removals retain the existing box without any extra work. Clearing the
+    /// the box when it removes the last block on one of its six faces. Nearby
+    /// occupied cells often prove a face is still present, even on a single
+    /// layer. Fall back to a scan only for faces without such a witness. Clearing the
     /// final block is handled directly so an empty region never reports stale
     /// content bounds.
     fn shrink_tight_bounds_after_removal(&mut self, x: i32, y: i32, z: i32) {
@@ -549,17 +550,32 @@ impl Region {
             return;
         }
 
-        let touches_boundary = self.tight_bounds.as_ref().is_some_and(|bounds| {
-            x == bounds.min.0
-                || x == bounds.max.0
-                || y == bounds.min.1
-                || y == bounds.max.1
-                || z == bounds.min.2
-                || z == bounds.max.2
-        });
-        if touches_boundary {
-            self.rebuild_tight_bounds();
+        let Some(b) = &self.tight_bounds else { return };
+        let (lo, hi) = (b.min, b.max);
+        let mut faces = [
+            x == lo.0 || x == hi.0,
+            y == lo.1 || y == hi.1,
+            z == lo.2 || z == hi.2,
+        ];
+        if !faces.contains(&true) {
+            return;
         }
+        // A neighbour along X witnesses both the Y and Z faces, etc.
+        for (axis, p, min, max) in [(0, x, lo.0, hi.0), (1, y, lo.1, hi.1), (2, z, lo.2, hi.2)] {
+            let occupied = |q| {
+                let mut pos = [x, y, z];
+                pos[axis] = q;
+                self.storage.get(pos[0], pos[1], pos[2]) != self.cached_air_index
+            };
+            if (p < max && occupied(p + 1)) || (p > min && occupied(p - 1)) {
+                if !faces[axis] {
+                    return;
+                }
+                faces = [false; 3];
+                faces[axis] = true;
+            }
+        }
+        self.rebuild_tight_bounds();
     }
 
     /// Get the tight bounding box (actual min/max coordinates of placed non-air blocks)
