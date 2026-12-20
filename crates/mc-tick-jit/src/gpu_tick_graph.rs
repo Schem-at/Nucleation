@@ -829,6 +829,7 @@ pub struct GpuTickGraph {
     init_state_buf: wgpu::Buffer,
     sparse_pool: Mutex<Option<SparsePool>>,
 
+    cpu_num_nodes: usize,
     num_nodes: usize,
     all_even_delays: bool,
     initial_state16: Vec<u16>,
@@ -848,12 +849,65 @@ impl GpuTickGraph {
     ) -> Result<Self, CompileError> {
         let dev = &ctx.device;
         let nodes = graph.nodes();
-        let num_nodes = nodes.len();
-        let side_offset = graph.rear_edges().len() as u32;
-        let fanout_offset = side_offset + graph.side_edges().len() as u32;
+        let cpu_num_nodes = nodes.len();
 
-        let mut dense_nodes = Vec::with_capacity(num_nodes.max(1));
-        let mut sparse_nodes = Vec::with_capacity(num_nodes + 1);
+        // Expand any CPU-collapsed `DelayChain` nodes into internal GPU repeaters
+        // appended at `cpu_num_nodes..num_nodes` so every CPU node `0..cpu_num_nodes`
+        // keeps its exact 1-to-1 ID on GPU with zero remapping.
+        struct ExtraStage {
+            delay: u8,
+            rear_src: u32,
+            fanout_dst: u32,
+            init_st16: u16,
+        }
+        let mut chain_head_map: Vec<u32> = (0..cpu_num_nodes as u32).collect();
+        let mut chain_tail_rear: Vec<Option<(u32, u8)>> = vec![None; cpu_num_nodes];
+        let mut extra_stages: Vec<ExtraStage> = Vec::new();
+        let mut next_gpu_id = cpu_num_nodes as u32;
+
+        for (i, n) in nodes.iter().enumerate() {
+            if let TickNodeKind::DelayChain { .. } = n.kind {
+                let delays = graph
+                    .chain_stage_delays(i as u32)
+                    .expect("DelayChain must record stage_delays");
+                debug_assert!(delays.len() >= 2);
+                let orig_src = graph.rear_edges()[n.rear_start as usize].src;
+                let init_st16 = u16::from(graph.output_of(i as u32) & 15);
+                let k = delays.len();
+                let first_id = next_gpu_id;
+                chain_head_map[i] = first_id;
+                for m in 0..(k - 1) {
+                    let cur_id = next_gpu_id;
+                    next_gpu_id += 1;
+                    let rear_src = if m == 0 { orig_src } else { cur_id - 1 };
+                    let fanout_dst = if m + 1 == k - 1 {
+                        i as u32
+                    } else {
+                        cur_id + 1
+                    };
+                    extra_stages.push(ExtraStage {
+                        delay: delays[m],
+                        rear_src,
+                        fanout_dst,
+                        init_st16,
+                    });
+                }
+                chain_tail_rear[i] = Some((next_gpu_id - 1, delays[k - 1]));
+            }
+        }
+
+        let num_nodes = next_gpu_id as usize;
+        let mut gpu_rear: Vec<u32> = Vec::with_capacity(graph.rear_edges().len() + extra_stages.len());
+        let mut gpu_side: Vec<u32> = Vec::with_capacity(graph.side_edges().len());
+        let mut gpu_fanout: Vec<u32> = Vec::with_capacity(graph.fanout().len() + extra_stages.len());
+
+        // Temporary metadata per GPU node before finalizing offsets.
+        let mut packed_vec: Vec<u32> = Vec::with_capacity(num_nodes);
+        let mut rear_starts: Vec<u32> = Vec::with_capacity(num_nodes);
+        let mut rear_lens: Vec<u32> = Vec::with_capacity(num_nodes);
+        let mut side_starts: Vec<u32> = Vec::with_capacity(num_nodes);
+        let mut side_lens: Vec<u32> = Vec::with_capacity(num_nodes);
+        let mut fanout_starts: Vec<u32> = Vec::with_capacity(num_nodes + 1);
         let mut initial_state16 = Vec::with_capacity(num_nodes);
         let mut initial_state32 = Vec::with_capacity(num_nodes);
 
@@ -861,6 +915,10 @@ impl GpuTickGraph {
             let (kind, param, c_dir, c_thr) = match n.kind {
                 TickNodeKind::Repeater { delay, .. } => {
                     (KIND_REPEATER, u32::from(delay), 31u32, 31u32)
+                }
+                TickNodeKind::DelayChain { .. } => {
+                    let (_, tail_delay) = chain_tail_rear[i].unwrap();
+                    (KIND_REPEATER, u32::from(tail_delay), 31u32, 31u32)
                 }
                 TickNodeKind::Comparator {
                     subtract,
@@ -884,25 +942,81 @@ impl GpuTickGraph {
                 | (u32::from(n.side_const) << 12)
                 | (c_dir << 16)
                 | (c_thr << 21);
-            let lens = u32::from(n.rear_len) | (u32::from(n.side_len) << 16);
-            dense_nodes.push(DenseNode {
-                packed,
-                rear_start: n.rear_start,
-                lens,
-                side_start: side_offset + n.side_start,
-            });
-            sparse_nodes.push(SparseNode {
-                packed,
-                rear_start: n.rear_start,
-                lens,
-                side_start: side_offset + n.side_start,
-                fanout_start: fanout_offset + n.fanout_start,
-            });
+            packed_vec.push(packed);
+
+            let r_start = gpu_rear.len() as u32;
+            if let Some((prev_stage, _)) = chain_tail_rear[i] {
+                gpu_rear.push(prev_stage << 4);
+                rear_starts.push(r_start);
+                rear_lens.push(1);
+            } else {
+                let rs = n.rear_start as usize;
+                let re = rs + n.rear_len as usize;
+                for e in &graph.rear_edges()[rs..re] {
+                    gpu_rear.push((e.src << 4) | u32::from(e.loss & 15));
+                }
+                rear_starts.push(r_start);
+                rear_lens.push(u32::from(n.rear_len));
+            }
+
+            let s_start = gpu_side.len() as u32;
+            let ss = n.side_start as usize;
+            let se = ss + n.side_len as usize;
+            for e in &graph.side_edges()[ss..se] {
+                gpu_side.push((e.src << 4) | u32::from(e.loss & 15));
+            }
+            side_starts.push(s_start);
+            side_lens.push(u32::from(n.side_len));
+
+            fanout_starts.push(gpu_fanout.len() as u32);
+            let fs = n.fanout_start as usize;
+            let fe = fs + n.fanout_len as usize;
+            for &dst in &graph.fanout()[fs..fe] {
+                gpu_fanout.push(chain_head_map[dst as usize]);
+            }
+
             let out = u16::from(graph.output_of(i as u32) & 15);
             let locked = u16::from(graph.locked_of(i as u32) & 1);
             let st16 = out | (locked << 4);
             initial_state16.push(st16);
             initial_state32.push(u32::from(st16));
+        }
+
+        for st in &extra_stages {
+            let packed = KIND_REPEATER | (u32::from(st.delay) << 4) | (31u32 << 16) | (31u32 << 21);
+            packed_vec.push(packed);
+            rear_starts.push(gpu_rear.len() as u32);
+            gpu_rear.push(st.rear_src << 4);
+            rear_lens.push(1);
+            side_starts.push(gpu_side.len() as u32);
+            side_lens.push(0);
+            fanout_starts.push(gpu_fanout.len() as u32);
+            gpu_fanout.push(st.fanout_dst);
+            initial_state16.push(st.init_st16);
+            initial_state32.push(u32::from(st.init_st16));
+        }
+        fanout_starts.push(gpu_fanout.len() as u32);
+
+        let side_offset = gpu_rear.len() as u32;
+        let fanout_offset = side_offset + gpu_side.len() as u32;
+
+        let mut dense_nodes = Vec::with_capacity(num_nodes.max(1));
+        let mut sparse_nodes = Vec::with_capacity(num_nodes + 1);
+        for i in 0..num_nodes {
+            let lens = rear_lens[i] | (side_lens[i] << 16);
+            dense_nodes.push(DenseNode {
+                packed: packed_vec[i],
+                rear_start: rear_starts[i],
+                lens,
+                side_start: side_offset + side_starts[i],
+            });
+            sparse_nodes.push(SparseNode {
+                packed: packed_vec[i],
+                rear_start: rear_starts[i],
+                lens,
+                side_start: side_offset + side_starts[i],
+                fanout_start: fanout_offset + fanout_starts[i],
+            });
         }
         if dense_nodes.is_empty() {
             dense_nodes.push(DenseNode {
@@ -918,22 +1032,18 @@ impl GpuTickGraph {
             rear_start: 0,
             lens: 0,
             side_start: 0,
-            fanout_start: fanout_offset + graph.fanout().len() as u32,
+            fanout_start: fanout_offset + gpu_fanout.len() as u32,
         });
 
         let mut edges_packed: Vec<u32> =
-            Vec::with_capacity((graph.rear_edges().len() + graph.side_edges().len()).max(1));
-        for e in graph.rear_edges() {
-            edges_packed.push((e.src << 4) | u32::from(e.loss & 15));
-        }
-        for e in graph.side_edges() {
-            edges_packed.push((e.src << 4) | u32::from(e.loss & 15));
-        }
+            Vec::with_capacity((gpu_rear.len() + gpu_side.len()).max(1));
+        edges_packed.extend_from_slice(&gpu_rear);
+        edges_packed.extend_from_slice(&gpu_side);
 
         let mut sparse_csr: Vec<u32> =
-            Vec::with_capacity((edges_packed.len() + graph.fanout().len()).max(1));
+            Vec::with_capacity((edges_packed.len() + gpu_fanout.len()).max(1));
         sparse_csr.extend_from_slice(&edges_packed);
-        sparse_csr.extend_from_slice(graph.fanout());
+        sparse_csr.extend_from_slice(&gpu_fanout);
         if edges_packed.is_empty() {
             edges_packed.push(0);
         }
@@ -1083,6 +1193,7 @@ impl GpuTickGraph {
 
         let all_even_delays = nodes.iter().all(|n| match n.kind {
             TickNodeKind::Repeater { delay, .. } => (delay & 1) == 0,
+            TickNodeKind::DelayChain { total_delay, .. } => (total_delay & 1) == 0,
             TickNodeKind::Button { duration } => (duration & 1) == 0,
             TickNodeKind::Comparator { .. }
             | TickNodeKind::Torch
@@ -1112,6 +1223,7 @@ impl GpuTickGraph {
             sparse_csr_buf,
             init_state_buf,
             sparse_pool: Mutex::new(None),
+            cpu_num_nodes,
             num_nodes,
             all_even_delays,
             initial_state16,
@@ -1120,7 +1232,7 @@ impl GpuTickGraph {
     }
 
     pub fn node_count(&self) -> usize {
-        self.num_nodes
+        self.cpu_num_nodes
     }
 
     pub fn adapter_name(&self) -> &str {
@@ -1630,10 +1742,14 @@ impl GpuTickGraph {
         let out: Vec<u8> = if probes.is_some() {
             raw.iter().map(|&w| (w & 15) as u8).collect()
         } else {
-            let mut v = Vec::with_capacity(total);
-            for idx in 0..total {
-                let w = raw[idx >> 2];
-                v.push(((w >> ((idx & 3) * 8)) & 15) as u8);
+            let mut v = Vec::with_capacity(instances * self.cpu_num_nodes);
+            for inst in 0..instances {
+                let base = inst * self.num_nodes;
+                for id in 0..self.cpu_num_nodes {
+                    let idx = base + id;
+                    let w = raw[idx >> 2];
+                    v.push(((w >> ((idx & 3) * 8)) & 15) as u8);
+                }
             }
             v
         };
@@ -1824,13 +1940,13 @@ impl GpuTickGraph {
             .get_mapped_range()
             .map_err(|e| CompileError::Gpu(format!("GPU dense mapped range: {e}")))?;
         let raw: &[[u16; 8]] = bytemuck::cast_slice(&mapped);
-        let mut out = vec![0u8; instances * self.num_nodes];
-        for id in 0..self.num_nodes {
+        let mut out = vec![0u8; instances * self.cpu_num_nodes];
+        for id in 0..self.cpu_num_nodes {
             let row = id * num_groups;
             for inst in 0..instances {
                 let grp = inst / LANES_PER_GROUP;
                 let lane = inst % LANES_PER_GROUP;
-                out[inst * self.num_nodes + id] = (raw[row + grp][lane] & 15) as u8;
+                out[inst * self.cpu_num_nodes + id] = (raw[row + grp][lane] & 15) as u8;
             }
         }
         drop(mapped);

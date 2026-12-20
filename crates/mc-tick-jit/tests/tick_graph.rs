@@ -404,3 +404,153 @@ fn gpu_tick_graph_matches_cpu_and_mc_tick() {
         }
     }
 }
+
+/// Linear repeater-chain collapsing (`DelayChain`) with:
+/// - 1-gt short pulse stretching on stage 0,
+/// - rapid back-to-back 2-gt clock pulses (multiple edges in flight simultaneously!),
+/// - exact `read_pos` for EVERY intermediate collapsed repeater at EVERY single tick,
+/// - `optimize_hot_layout()` + `sync_to_sim()` fidelity, and
+/// - `GpuTickGraph` (DensePacked8 + SparseWorklist) expansion fidelity.
+#[test]
+fn delay_chain_pipelined_pulses_and_taps_exact() {
+    let lever = Pos::new(2, 2, 2);
+    // 7 repeaters in series: R0..R6 (all delay=1 -> 2gt). Lever feeds R0,
+    // so R0 stays as pulse-conditioner and R1..R6 collapse into a 6-stage DelayChain!
+    let reps = [
+        Pos::new(3, 2, 2),
+        Pos::new(4, 2, 2),
+        Pos::new(5, 2, 2),
+        Pos::new(6, 2, 2),
+        Pos::new(7, 2, 2),
+        Pos::new(8, 2, 2),
+        Pos::new(9, 2, 2),
+    ];
+    let blk = Pos::new(10, 2, 2);
+    let torch = Pos::new(11, 2, 2);
+    // Torch feeds a second 4-repeater chain T0..T3: because Torch guarantees
+    // min pulse >= 2gt, ALL 4 repeaters collapse into a single DelayChain!
+    let treps = [
+        Pos::new(12, 2, 2),
+        Pos::new(13, 2, 2),
+        Pos::new(14, 2, 2),
+        Pos::new(15, 2, 2),
+    ];
+
+    let mut blocks: Vec<(Pos, &str)> = vec![(
+        lever,
+        "minecraft:lever[face=floor,facing=east,powered=false]",
+    )];
+    for &p in &reps {
+        blocks.push((
+            p,
+            "minecraft:repeater[facing=west,delay=1,locked=false,powered=false]",
+        ));
+    }
+    blocks.push((blk, "minecraft:stone"));
+    blocks.push((torch, "minecraft:redstone_wall_torch[facing=east,lit=true]"));
+    for &p in &treps {
+        blocks.push((
+            p,
+            "minecraft:repeater[facing=west,delay=1,locked=false,powered=true]",
+        ));
+    }
+
+    let mut sim = build_sim(&blocks);
+    let tg_base = TickGraph::compile(&sim).unwrap();
+    assert!(
+        tg_base.folded_chain_count() >= 6,
+        "expected >= 6 intermediate repeaters collapsed, got {}",
+        tg_base.folded_chain_count()
+    );
+    let mut tg = tg_base.clone();
+
+    let mut all_probes = Vec::new();
+    all_probes.extend_from_slice(&reps);
+    all_probes.push(torch);
+    all_probes.extend_from_slice(&treps);
+
+    // Feed a nasty sequence: 1-gt pulse (stretched at R0!), then rapid 2-gt clock pulses
+    // creating 5+ transitions simultaneously in flight inside both DelayChains!
+    let toggle_ticks = [0u64, 1, 4, 6, 8, 10, 12, 16, 17, 20, 22, 26];
+    let mut next_toggle = 0usize;
+
+    for t in 0..=60u64 {
+        while next_toggle < toggle_ticks.len() && toggle_ticks[next_toggle] == t {
+            sim.use_block(lever);
+            tg.use_block(lever).unwrap();
+            next_toggle += 1;
+        }
+        for &p in &all_probes {
+            assert_eq!(
+                tg.read_pos(p).unwrap(),
+                sim_gate_output(&sim, p),
+                "DelayChain mismatch at tick {t} pos {p:?}"
+            );
+        }
+        if t == 25 {
+            // Verify `sync_to_sim()` accurately updates every intermediate collapsed repeater!
+            let mut synced = build_sim(&blocks);
+            tg.sync_to_sim(&mut synced);
+            for &p in &all_probes {
+                assert_eq!(
+                    sim_gate_output(&synced, p),
+                    sim_gate_output(&sim, p),
+                    "sync_to_sim DelayTap mismatch at tick {t} pos {p:?}"
+                );
+            }
+        }
+        sim.step();
+        tg.step();
+    }
+
+    // Verify `optimize_hot_layout()` preserves DelayChain + DelayTap exactness!
+    let mut tg_hot = tg_base.optimize_hot_layout(&[lever], 30).unwrap();
+    let mut sim_hot = build_sim(&blocks);
+    sim_hot.use_block(lever);
+    tg_hot.use_block(lever).unwrap();
+    for t in 1..=30 {
+        sim_hot.step();
+        tg_hot.step();
+        for &p in &all_probes {
+            assert_eq!(
+                tg_hot.read_pos(p).unwrap(),
+                sim_gate_output(&sim_hot, p),
+                "L1Hot DelayChain mismatch at tick {t} pos {p:?}"
+            );
+        }
+    }
+
+    // Verify GPU expansion of DelayChain matches CPU & mc-tick 100%!
+    #[cfg(feature = "gpu")]
+    {
+        use mc_tick_jit::{GpuTickGraph, GpuTickMode};
+        let gpu = GpuTickGraph::compile(tg_base.clone()).unwrap();
+        let tail1 = *reps.last().unwrap();
+        let tail2 = *treps.last().unwrap();
+        let gpu_probes = [reps[0], tail1, torch, tail2];
+        let actions: [&[Pos]; 2] = [&[], &[lever]];
+        for mode in [GpuTickMode::DensePacked8, GpuTickMode::SparseWorklist] {
+            for ticks in [2u32, 6, 12, 16, 22, 28] {
+                let gpu_out = gpu
+                    .run_parallel_with_mode(2, &actions, ticks, mode)
+                    .unwrap();
+                let n = gpu.node_count();
+                for (inst, &acts) in actions.iter().enumerate() {
+                    let mut cpu = tg_base.clone();
+                    for &p in acts {
+                        cpu.use_block(p).unwrap();
+                    }
+                    cpu.run(u64::from(ticks));
+                    for &p in &gpu_probes {
+                        let id = gpu.node_at(p).unwrap() as usize;
+                        assert_eq!(
+                            gpu_out[inst * n + id],
+                            cpu.output_of(id as u32),
+                            "GPU DelayChain ({mode:?}) mismatch inst={inst} t={ticks} pos={p:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

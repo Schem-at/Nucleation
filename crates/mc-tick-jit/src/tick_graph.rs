@@ -48,11 +48,33 @@ const KIND_TORCH: u32 = 2;
 const KIND_LAMP: u32 = 3;
 const KIND_LEVER: u32 = 4;
 const KIND_BUTTON: u32 = 5;
+const KIND_DELAY_CHAIN: u32 = 6;
 
 const META_PRIO_BIT: u32 = 1 << 3;
 const META_SUBTRACT_BIT: u32 = 1 << 4;
 const META_CONTAINER_BIT: u32 = 1 << 5;
 const LEN_OVERFLOW: u32 = 255;
+
+/// 4-bit fast-path tags packed into bits 28..32 of `fanout_tagged` and wheel entries
+/// so the dominant 1-input, 2-input, and lockable pure-digital gates skip `HotNode`
+/// meta decode, `eval_side`, `eval_rear`, and container checks completely while
+/// keeping the inlined hot loop compact enough to stay 100% L1 I-cache resident.
+const NODE_ID_MASK: u32 = 0x0FFF_FFFF;
+const TAG_SHIFT: u32 = 28;
+const TAG_GENERAL: u32 = 0;
+const TAG_FAST_REP_D2: u32 = 1;
+const TAG_FAST_REP_D4: u32 = 2;
+const TAG_FAST_REP_D6: u32 = 3;
+const TAG_FAST_REP_D8: u32 = 4;
+const TAG_FAST_REP_PRIO_D2: u32 = 5;
+const TAG_FAST_TORCH: u32 = 6;
+const TAG_FAST_LAMP: u32 = 7;
+/// Lockable 1-input pure-digital Repeater (`delay=2, prio=false, rear_len=1, side_len=1`).
+const TAG_FAST_REP_LOCK1: u32 = 8;
+/// 2-input unlocked pure-digital Repeater (`delay=2, prio=false, rear_len=2, side_len=0`).
+const TAG_FAST_OR2_REP: u32 = 9;
+/// 2-input pure-digital Torch (`rear_len=2`).
+const TAG_FAST_NOR2_TORCH: u32 = 10;
 
 /// Compact node kind inside a compiled [`TickGraph`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +100,13 @@ pub enum TickNodeKind {
     Button {
         /// 20 game ticks for stone, 30 for wood.
         duration: u8,
+    },
+    /// Automatically collapsed linear chain of unlocked 1-input pure-digital
+    /// repeaters (`total_delay <= 26` ticks, `stages >= 2`).
+    DelayChain {
+        total_delay: u8,
+        stages: u8,
+        prioritize: bool,
     },
 }
 
@@ -127,11 +156,36 @@ struct HotNode {
 }
 
 /// Reference from any original schematic gate position to either an active
-/// dynamic node or a compile-time folded constant value.
+/// dynamic node, a compile-time folded constant, or a tap inside a collapsed
+/// [`TickNodeKind::DelayChain`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateRef {
     Active(u32),
     Constant(u8),
+    DelayTap { chain_node: u32, rem_ticks: u8 },
+}
+
+/// Compact 36-byte fixed-size FIFO ring buffer for one collapsed linear repeater chain.
+#[derive(Clone, Copy)]
+struct DelayChainState {
+    /// Circular FIFO of pending transitions `(((due_tick as u16) & 0x7FFF) << 1) | new_bit`.
+    /// Because `0 <= due_tick - self.tick <= 26 < 32768`, 15-bit wrapping subtraction
+    /// recovers the exact remaining ticks with zero ambiguity.
+    ring: [u16; 16],
+    head: u8,
+    tail: u8,
+    last_in: u8,
+}
+
+impl DelayChainState {
+    fn new(init_on: bool) -> Self {
+        Self {
+            ring: [0u16; 16],
+            head: 0,
+            tail: 0,
+            last_in: u8::from(init_on),
+        }
+    }
 }
 
 /// Immutable compiled graph shared via `Arc` across cloned / parallel instances.
@@ -142,8 +196,12 @@ struct TickTopology {
     rear_edges_packed: Vec<u32>,
     /// Packed `(src << 4) | loss` side edges (4 bytes each).
     side_edges_packed: Vec<u32>,
-    /// Deduplicated fanout CSR target node IDs.
+    /// Deduplicated fanout CSR target node IDs (raw `dst` for inspection / GPU).
     fanout: Vec<u32>,
+    /// Tagged fanout entries `(fast_tag << 28) | dst` for zero-`HotNode`-load CPU notification.
+    fanout_tagged: Vec<u32>,
+    /// Per-node fast tag (`TAG_*`) for fast-path scheduling & firing.
+    node_tag: Vec<u8>,
     /// Comparator container overrides `(direct, through)` where `255` = `None`.
     containers: FxHashMap<u32, (u8, u8)>,
     /// Overflow edge lengths for rare nodes with >= 255 rear or side edges.
@@ -158,7 +216,18 @@ struct TickTopology {
     side_edges: Vec<TickEdge>,
     pos_to_gate: FxHashMap<Pos, GateRef>,
     all_gates: Vec<(Pos, GateRef)>,
+    /// Merged CSE alias gates `(pos, kind, active_node_id)` so `sync_to_sim()` updates
+    /// every physical block in the world even after duplicate gates are collapsed.
+    cse_aliases: Vec<(Pos, TickNodeKind, u32)>,
+    /// Intermediate repeaters collapsed inside `DelayChain`s: `(pos, chain_node_id, rem_ticks)`.
+    chain_taps: Vec<(Pos, u32, u8)>,
+    /// Per-`DelayChain` stage delays (for GPU expansion and inspection).
+    chain_stages: FxHashMap<u32, Vec<u8>>,
+    /// Initial runtime state for each `DelayChain` (indexed by `hot_nodes[id].side_ref`).
+    initial_chains: Vec<DelayChainState>,
     folded_constants: usize,
+    folded_cse: usize,
+    folded_chains: usize,
 }
 
 /// Static structural summary of any compiled [`TickGraph`].
@@ -167,6 +236,9 @@ pub struct TickGraphStats {
     pub total_gates: usize,
     pub active_gates: usize,
     pub folded_constants: usize,
+    pub folded_cse: usize,
+    pub folded_chains: usize,
+    pub delay_chains: usize,
     pub edges: usize,
     pub repeaters: usize,
     pub lockable_repeaters: usize,
@@ -176,9 +248,9 @@ pub struct TickGraphStats {
     pub lamps: usize,
     pub levers: usize,
     pub buttons: usize,
-    /// Number of collapsible pure-delay linear repeater chains (`len >= 2`).
+    /// Number of remaining uncollapsed pure-delay linear repeater chains (`len >= 2`).
     pub linear_repeater_chains: usize,
-    /// Total repeaters eliminated if linear chains are collapsed.
+    /// Total repeaters remaining in uncollapsed linear chains.
     pub linear_chain_repeaters_collapsible: usize,
     /// Histogram of static container analog signals (`0..=15`) read by comparators.
     pub container_signal_hist: [usize; 16],
@@ -217,9 +289,10 @@ pub struct TickGraph {
     wheel_mask: u32,
     /// Bit `p` of `prio_mask[s]` is 1 iff `wheel[s][p]` is non-empty.
     prio_mask: [u8; WHEEL_SIZE],
-    pending_count: usize,
     /// Reusable scratch buffer swapped with wheel buckets (zero heap allocs in `step`).
     scratch: Vec<u32>,
+    /// Live FIFO transition buffers for collapsed `DelayChain` nodes.
+    chains: Vec<DelayChainState>,
     total_updates: u64,
 }
 
@@ -233,8 +306,8 @@ impl Clone for TickGraph {
             wheel: self.wheel.clone(),
             wheel_mask: self.wheel_mask,
             prio_mask: self.prio_mask,
-            pending_count: self.pending_count,
             scratch: Vec::with_capacity(self.scratch.capacity().min(256)),
+            chains: self.chains.clone(),
             total_updates: self.total_updates,
         }
     }
@@ -267,6 +340,21 @@ impl TickGraph {
         self.topo.folded_constants
     }
 
+    /// Number of structurally identical gates collapsed via fixed-point CSE.
+    pub fn folded_cse_count(&self) -> usize {
+        self.topo.folded_cse
+    }
+
+    /// Number of intermediate repeaters collapsed into [`TickNodeKind::DelayChain`]s.
+    pub fn folded_chain_count(&self) -> usize {
+        self.topo.folded_chains
+    }
+
+    /// Stage delays (`[d_0, d_1, ..., d_{k-1}]`) for a [`TickNodeKind::DelayChain`] node.
+    pub fn chain_stage_delays(&self, id: u32) -> Option<&[u8]> {
+        self.topo.chain_stages.get(&id).map(Vec::as_slice)
+    }
+
     /// Total number of gates in the original schematic (active + folded constants).
     pub fn total_gate_count(&self) -> usize {
         self.topo.all_gates.len()
@@ -278,6 +366,8 @@ impl TickGraph {
             total_gates: self.total_gate_count(),
             active_gates: self.node_count(),
             folded_constants: self.folded_constant_count(),
+            folded_cse: self.folded_cse_count(),
+            folded_chains: self.folded_chain_count(),
             edges: self.edge_count(),
             ..Default::default()
         };
@@ -301,6 +391,10 @@ impl TickGraph {
                     {
                         is_chain_link[i] = true;
                     }
+                }
+                TickNodeKind::DelayChain { .. } => {
+                    s.delay_chains += 1;
+                    s.repeaters += 1;
                 }
                 TickNodeKind::Comparator {
                     container_direct,
@@ -382,7 +476,9 @@ impl TickGraph {
                 if cur != prev[i] {
                     toggled[i] = true;
                     match g.topo.nodes[i].kind {
-                        TickNodeKind::Repeater { .. } => rep_up += 1,
+                        TickNodeKind::Repeater { .. } | TickNodeKind::DelayChain { .. } => {
+                            rep_up += 1
+                        }
                         TickNodeKind::Comparator { .. } => cmp_up += 1,
                         TickNodeKind::Torch => torch_up += 1,
                         TickNodeKind::Lamp => lamp_up += 1,
@@ -517,6 +613,8 @@ impl TickGraph {
         let mut overflow_rear_len: FxHashMap<u32, u32> = FxHashMap::with_hasher(FxBuildHasher);
         let mut overflow_side_len: FxHashMap<u32, u32> = FxHashMap::with_hasher(FxBuildHasher);
         let mut initial_state: Vec<u8> = Vec::with_capacity(n);
+        let mut initial_chains: Vec<DelayChainState> =
+            Vec::with_capacity(self.topo.initial_chains.len());
 
         for (new_idx, &old_id) in new_to_old.iter().enumerate() {
             let new_id = new_idx as u32;
@@ -573,11 +671,17 @@ impl TickGraph {
             } else {
                 rear_start
             };
-            hn.side_ref = if side_len == 1 {
-                side_edges_packed[side_start as usize]
+            if matches!(on.kind, TickNodeKind::DelayChain { .. }) {
+                let new_c_idx = initial_chains.len() as u32;
+                initial_chains.push(self.topo.initial_chains[hn.side_ref as usize]);
+                hn.side_ref = new_c_idx;
             } else {
-                side_start
-            };
+                hn.side_ref = if side_len == 1 {
+                    side_edges_packed[side_start as usize]
+                } else {
+                    side_start
+                };
+            }
             hn.fanout_start = fanout_start;
             hot_nodes.push(hn);
 
@@ -608,18 +712,50 @@ impl TickGraph {
             let mapped = match gref {
                 GateRef::Active(old_id) => GateRef::Active(old_to_new[old_id as usize]),
                 GateRef::Constant(v) => GateRef::Constant(v),
+                GateRef::DelayTap {
+                    chain_node,
+                    rem_ticks,
+                } => GateRef::DelayTap {
+                    chain_node: old_to_new[chain_node as usize],
+                    rem_ticks,
+                },
             };
             pos_to_gate.insert(pos, mapped);
             all_gates.push((pos, mapped));
         }
 
+        let cse_aliases: Vec<(Pos, TickNodeKind, u32)> = self
+            .topo
+            .cse_aliases
+            .iter()
+            .map(|&(pos, kind, old_id)| (pos, kind, old_to_new[old_id as usize]))
+            .collect();
+
+        let chain_taps: Vec<(Pos, u32, u8)> = self
+            .topo
+            .chain_taps
+            .iter()
+            .map(|&(pos, old_id, rem)| (pos, old_to_new[old_id as usize], rem))
+            .collect();
+
+        let mut chain_stages: FxHashMap<u32, Vec<u8>> = FxHashMap::with_hasher(FxBuildHasher);
+        for (&old_id, delays) in &self.topo.chain_stages {
+            chain_stages.insert(old_to_new[old_id as usize], delays.clone());
+        }
+
+        let (node_tag, fanout_tagged) =
+            build_fast_tags(&nodes, &rear_edges, &side_edges, &fanout);
+
         let state = initial_state.clone();
+        let chains = initial_chains.clone();
         let scheduled = vec![0u64; n.div_ceil(64).max(1)];
         let topo = Arc::new(TickTopology {
             hot_nodes,
             rear_edges_packed,
             side_edges_packed,
             fanout,
+            fanout_tagged,
+            node_tag,
             containers,
             overflow_rear_len,
             overflow_side_len,
@@ -629,7 +765,13 @@ impl TickGraph {
             side_edges,
             pos_to_gate,
             all_gates,
+            cse_aliases,
+            chain_taps,
+            chain_stages,
+            initial_chains,
             folded_constants: self.topo.folded_constants,
+            folded_cse: self.topo.folded_cse,
+            folded_chains: self.topo.folded_chains,
         });
 
         Self {
@@ -640,8 +782,8 @@ impl TickGraph {
             wheel: std::array::from_fn(|_| [Vec::new(), Vec::new(), Vec::new(), Vec::new()]),
             wheel_mask: 0,
             prio_mask: [0u8; WHEEL_SIZE],
-            pending_count: 0,
             scratch: Vec::with_capacity(256),
+            chains,
             total_updates: 0,
         }
     }
@@ -654,18 +796,19 @@ impl TickGraph {
     /// `TickGraph` fast-forwarded states in O(changed_gates).
     pub fn sync_to_sim(&self, sim: &mut Simulation) -> usize {
         let mut updated = 0usize;
-        for (idx, n) in self.topo.nodes.iter().enumerate() {
-            let out = self.state[idx] & 15;
-            let locked = (self.state[idx] >> 4) & 1 != 0;
-            let sid = sim.world().get(n.pos);
+        let sync_one = |sim: &mut Simulation, pos: Pos, kind: TickNodeKind, st: u8| -> usize {
+            let out = st & 15;
+            let locked = (st >> 4) & 1 != 0;
+            let sid = sim.world().get(pos);
             let Some(cur_desc_str) = sim.registry().descriptor(sid).map(str::to_owned) else {
-                continue;
+                return 0;
             };
             let mut target_str = cur_desc_str;
             let mut block_changed = false;
+            let mut count = 0usize;
 
-            match n.kind {
-                TickNodeKind::Repeater { .. } => {
+            match kind {
+                TickNodeKind::Repeater { .. } | TickNodeKind::DelayChain { .. } => {
                     let want_p = if out > 0 { "true" } else { "false" };
                     let want_l = if locked { "true" } else { "false" };
                     let d = Descriptor::parse(&target_str);
@@ -686,11 +829,11 @@ impl TickGraph {
                         target_str = d.with("powered", want_p);
                         block_changed = true;
                     }
-                    let prev_out = sim.comparator_outputs().get(&n.pos).copied().unwrap_or(0);
+                    let prev_out = sim.comparator_outputs().get(&pos).copied().unwrap_or(0);
                     if prev_out != out {
-                        sim.set_comparator_output(n.pos, out);
+                        sim.set_comparator_output(pos, out);
                         if !block_changed {
-                            updated += 1;
+                            count += 1;
                         }
                     }
                 }
@@ -718,10 +861,33 @@ impl TickGraph {
                     .get(&target_str)
                     .or_else(|| sim.registry_mut().intern(&target_str).ok());
                 if let Some(ns) = new_sid {
-                    sim.world_mut().set(n.pos, ns);
-                    updated += 1;
+                    sim.world_mut().set(pos, ns);
+                    count += 1;
                 }
             }
+            count
+        };
+
+        for (idx, n) in self.topo.nodes.iter().enumerate() {
+            updated += sync_one(sim, n.pos, n.kind, self.state[idx]);
+        }
+        for &(pos, kind, id) in &self.topo.cse_aliases {
+            updated += sync_one(sim, pos, kind, self.state[id as usize]);
+        }
+        for &(pos, chain_node, rem_ticks) in &self.topo.chain_taps {
+            let v = self.read_gate(GateRef::DelayTap {
+                chain_node,
+                rem_ticks,
+            });
+            updated += sync_one(
+                sim,
+                pos,
+                TickNodeKind::Repeater {
+                    delay: 2,
+                    prioritize: false,
+                },
+                v,
+            );
         }
         updated
     }
@@ -772,15 +938,16 @@ impl TickGraph {
     }
 
     /// True when no scheduled ticks are pending in the timing wheel.
+    #[inline]
     pub fn is_quiescent(&self) -> bool {
-        self.pending_count == 0
+        self.wheel_mask == 0
     }
 
-    /// Look up the compiled active node ID at world-local `pos` (`None` if folded constant or absent).
+    /// Look up the compiled active node ID at world-local `pos` (`None` if folded constant/tap or absent).
     pub fn node_at(&self, pos: Pos) -> Option<u32> {
         match self.topo.pos_to_gate.get(&pos).copied()? {
             GateRef::Active(id) => Some(id),
-            GateRef::Constant(_) => None,
+            GateRef::Constant(_) | GateRef::DelayTap { .. } => None,
         }
     }
 
@@ -796,13 +963,10 @@ impl TickGraph {
         (self.state[id as usize] >> 4) & 1
     }
 
-    /// Read the current output signal (`0..=15`) at any gate position (active or folded constant).
+    /// Read the current output signal (`0..=15`) at any gate position (active, folded constant, or chain tap).
     #[inline]
     pub fn read_pos(&self, pos: Pos) -> Option<u8> {
-        match self.topo.pos_to_gate.get(&pos).copied()? {
-            GateRef::Active(id) => Some(self.state[id as usize] & 15),
-            GateRef::Constant(v) => Some(v),
-        }
+        Some(self.read_gate(self.topo.pos_to_gate.get(&pos).copied()?))
     }
 
     /// Read the current output signal (`0..=15`) from a [`GateRef`].
@@ -811,6 +975,28 @@ impl TickGraph {
         match g {
             GateRef::Active(id) => self.state[id as usize] & 15,
             GateRef::Constant(v) => v,
+            GateRef::DelayTap {
+                chain_node,
+                rem_ticks,
+            } => {
+                let mut v = self.state[chain_node as usize] & 15;
+                let c_idx = self.topo.hot_nodes[chain_node as usize].side_ref as usize;
+                let ch = &self.chains[c_idx];
+                let now15 = self.tick as u16;
+                let rem_u16 = u16::from(rem_ticks);
+                let mut h = ch.head;
+                while h != ch.tail {
+                    let item = ch.ring[(h & 15) as usize];
+                    let rem = (item >> 1).wrapping_sub(now15) & 0x7FFF;
+                    if rem <= rem_u16 {
+                        v = if (item & 1) != 0 { 15 } else { 0 };
+                    } else {
+                        break;
+                    }
+                    h = h.wrapping_add(1);
+                }
+                v
+            }
         }
     }
 
@@ -818,6 +1004,7 @@ impl TickGraph {
     pub fn reset(&mut self) {
         self.tick = 0;
         self.state.copy_from_slice(&self.topo.initial_state);
+        self.chains.copy_from_slice(&self.topo.initial_chains);
         self.scheduled.fill(0);
         let mut wm = self.wheel_mask;
         while wm != 0 {
@@ -832,7 +1019,6 @@ impl TickGraph {
             self.prio_mask[s] = 0;
         }
         self.wheel_mask = 0;
-        self.pending_count = 0;
         self.total_updates = 0;
     }
 
@@ -848,10 +1034,14 @@ impl TickGraph {
         let meta = self.topo.hot_nodes[idx].meta;
         match meta & 7 {
             KIND_LEVER => {
-                let cur = self.state[idx] & 15;
-                self.state[idx] = if cur == 0 { 15 } else { 0 };
+                let next_on = (self.state[idx] & 15) == 0;
+                self.state[idx] = if next_on { 15 } else { 0 };
                 self.total_updates += 1;
-                self.notify_fanout(id);
+                if next_on {
+                    self.notify_fanout_const::<true>(id);
+                } else {
+                    self.notify_fanout_const::<false>(id);
+                }
                 Ok(())
             }
             KIND_BUTTON => {
@@ -859,8 +1049,8 @@ impl TickGraph {
                     let duration = if ((meta >> 6) & 3) == 0 { 20u64 } else { 30u64 };
                     self.state[idx] = 15;
                     self.total_updates += 1;
-                    self.schedule(id, duration, PRIO_NORMAL);
-                    self.notify_fanout(id);
+                    self.schedule_tagged(id, duration, PRIO_NORMAL);
+                    self.notify_fanout_const::<true>(id);
                 }
                 Ok(())
             }
@@ -915,13 +1105,6 @@ impl TickGraph {
     #[inline(always)]
     fn is_scheduled(&self, idx: usize) -> bool {
         (unsafe { *self.scheduled.get_unchecked(idx >> 6) } >> (idx & 63)) & 1 != 0
-    }
-
-    #[inline(always)]
-    fn set_scheduled(&mut self, idx: usize) {
-        unsafe {
-            *self.scheduled.get_unchecked_mut(idx >> 6) |= 1u64 << (idx & 63);
-        }
     }
 
     #[inline(always)]
@@ -1036,31 +1219,264 @@ impl TickGraph {
     }
 
     #[inline(always)]
-    fn schedule(&mut self, id: u32, delay: u64, prio: usize) {
-        let idx = id as usize;
-        if self.is_scheduled(idx) {
+    fn schedule_slot_const<const PRIO: usize>(&mut self, tagged: u32, slot: usize) {
+        let idx = (tagged & NODE_ID_MASK) as usize;
+        let word = unsafe { self.scheduled.get_unchecked_mut(idx >> 6) };
+        let bit = 1u64 << (idx & 63);
+        if (*word & bit) != 0 {
             return;
         }
-        self.set_scheduled(idx);
-        let slot = ((self.tick + delay) as usize) & WHEEL_MASK;
-        self.wheel[slot][prio].push(id);
-        self.prio_mask[slot] |= 1u8 << prio;
+        *word |= bit;
+        unsafe {
+            self.wheel
+                .get_unchecked_mut(slot)
+                .get_unchecked_mut(PRIO)
+                .push(tagged);
+            *self.prio_mask.get_unchecked_mut(slot) |= 1u8 << PRIO;
+        }
         self.wheel_mask |= 1u32 << slot;
-        self.pending_count += 1;
     }
 
     #[inline(always)]
-    fn notify_fanout(&mut self, src: u32) {
+    fn schedule_slot(&mut self, tagged: u32, slot: usize, prio: usize) {
+        let idx = (tagged & NODE_ID_MASK) as usize;
+        let word = unsafe { self.scheduled.get_unchecked_mut(idx >> 6) };
+        let bit = 1u64 << (idx & 63);
+        if (*word & bit) != 0 {
+            return;
+        }
+        *word |= bit;
+        unsafe {
+            self.wheel
+                .get_unchecked_mut(slot)
+                .get_unchecked_mut(prio)
+                .push(tagged);
+            *self.prio_mask.get_unchecked_mut(slot) |= 1u8 << prio;
+        }
+        self.wheel_mask |= 1u32 << slot;
+    }
+
+    #[inline(always)]
+    fn schedule_tagged(&mut self, tagged: u32, delay: u64, prio: usize) {
+        let slot = ((self.tick + delay) as usize) & WHEEL_MASK;
+        self.schedule_slot(tagged, slot, prio);
+    }
+
+    /// Specialized fanout notifier with compile-time constant `SRC_ON` (`true` or `false`).
+    /// Lean 10-tag switch stays L1 I-cache resident while keeping base pointers pinned in
+    /// registers across `fire_current_slot` and constant-propagating `SRC_ON` + `PRIO`!
+    #[inline(always)]
+    fn notify_fanout_const<const SRC_ON: bool>(&mut self, src: u32) {
         let s_idx = src as usize;
         let f_start = unsafe { self.topo.hot_nodes.get_unchecked(s_idx).fanout_start } as usize;
         let f_end = unsafe { self.topo.hot_nodes.get_unchecked(s_idx + 1).fanout_start } as usize;
         if f_start == f_end {
             return;
         }
-        // `topo.fanout[f_start..f_end]` is already sorted & deduplicated at compile time.
+        let slot_d2 = ((self.tick + 2) as usize) & WHEEL_MASK;
         for pos in f_start..f_end {
-            let dst = unsafe { *self.topo.fanout.get_unchecked(pos) };
-            self.on_neighbor_changed(dst);
+            let entry = unsafe { *self.topo.fanout_tagged.get_unchecked(pos) };
+            let tag = entry >> TAG_SHIFT;
+            let dst = entry & NODE_ID_MASK;
+            let d_idx = dst as usize;
+            match tag {
+                TAG_FAST_REP_D2 => {
+                    let cur_on = unsafe { *self.state.get_unchecked(d_idx) } != 0;
+                    if cur_on != SRC_ON {
+                        if SRC_ON {
+                            self.schedule_slot_const::<PRIO_HIGH>(entry, slot_d2);
+                        } else {
+                            self.schedule_slot_const::<PRIO_VERY_HIGH>(entry, slot_d2);
+                        }
+                    }
+                }
+                TAG_FAST_TORCH => {
+                    let cur_on = unsafe { *self.state.get_unchecked(d_idx) } != 0;
+                    if cur_on == SRC_ON {
+                        self.schedule_slot_const::<PRIO_NORMAL>(entry, slot_d2);
+                    }
+                }
+                TAG_FAST_REP_PRIO_D2 => {
+                    let cur_on = unsafe { *self.state.get_unchecked(d_idx) } != 0;
+                    if cur_on != SRC_ON {
+                        self.schedule_slot_const::<PRIO_EXTREMELY_HIGH>(entry, slot_d2);
+                    }
+                }
+                TAG_FAST_REP_D4 => {
+                    let cur_on = unsafe { *self.state.get_unchecked(d_idx) } != 0;
+                    if cur_on != SRC_ON {
+                        let slot = ((self.tick + 4) as usize) & WHEEL_MASK;
+                        if SRC_ON {
+                            self.schedule_slot_const::<PRIO_HIGH>(entry, slot);
+                        } else {
+                            self.schedule_slot_const::<PRIO_VERY_HIGH>(entry, slot);
+                        }
+                    }
+                }
+                TAG_FAST_REP_D6 => {
+                    let cur_on = unsafe { *self.state.get_unchecked(d_idx) } != 0;
+                    if cur_on != SRC_ON {
+                        let slot = ((self.tick + 6) as usize) & WHEEL_MASK;
+                        if SRC_ON {
+                            self.schedule_slot_const::<PRIO_HIGH>(entry, slot);
+                        } else {
+                            self.schedule_slot_const::<PRIO_VERY_HIGH>(entry, slot);
+                        }
+                    }
+                }
+                TAG_FAST_REP_D8 => {
+                    let cur_on = unsafe { *self.state.get_unchecked(d_idx) } != 0;
+                    if cur_on != SRC_ON {
+                        let slot = ((self.tick + 8) as usize) & WHEEL_MASK;
+                        if SRC_ON {
+                            self.schedule_slot_const::<PRIO_HIGH>(entry, slot);
+                        } else {
+                            self.schedule_slot_const::<PRIO_VERY_HIGH>(entry, slot);
+                        }
+                    }
+                }
+                TAG_FAST_LAMP => {
+                    if SRC_ON {
+                        let st = unsafe { self.state.get_unchecked_mut(d_idx) };
+                        if *st == 0 {
+                            *st = 15;
+                            self.total_updates += 1;
+                        }
+                    } else if unsafe { *self.state.get_unchecked(d_idx) } != 0 {
+                        let slot = ((self.tick + 4) as usize) & WHEEL_MASK;
+                        self.schedule_slot_const::<PRIO_NORMAL>(entry, slot);
+                    }
+                }
+                TAG_FAST_REP_LOCK1 => {
+                    let hn = unsafe { *self.topo.hot_nodes.get_unchecked(d_idx) };
+                    let side_src = (hn.side_ref >> 4) as usize;
+                    let locked = (unsafe { *self.state.get_unchecked(side_src) } & 15) != 0;
+                    let st = unsafe { *self.state.get_unchecked(d_idx) };
+                    let cur_out = st & 15;
+                    unsafe {
+                        *self.state.get_unchecked_mut(d_idx) = cur_out | (u8::from(locked) << 4);
+                    }
+                    if !locked && !self.is_scheduled(d_idx) {
+                        let rear_src = (hn.rear_ref >> 4) as usize;
+                        let rear_on = (unsafe { *self.state.get_unchecked(rear_src) } & 15) != 0;
+                        let cur_on = cur_out != 0;
+                        if rear_on != cur_on {
+                            if cur_on {
+                                self.schedule_slot_const::<PRIO_VERY_HIGH>(entry, slot_d2);
+                            } else {
+                                self.schedule_slot_const::<PRIO_HIGH>(entry, slot_d2);
+                            }
+                        }
+                    }
+                }
+                TAG_FAST_OR2_REP => {
+                    if !self.is_scheduled(d_idx) {
+                        let start =
+                            unsafe { self.topo.hot_nodes.get_unchecked(d_idx).rear_ref } as usize;
+                        let e0 =
+                            (unsafe { *self.topo.rear_edges_packed.get_unchecked(start) } >> 4)
+                                as usize;
+                        let e1 =
+                            (unsafe { *self.topo.rear_edges_packed.get_unchecked(start + 1) } >> 4)
+                                as usize;
+                        let on = ((unsafe { *self.state.get_unchecked(e0) }
+                            | unsafe { *self.state.get_unchecked(e1) })
+                            & 15)
+                            != 0;
+                        let cur_on = unsafe { *self.state.get_unchecked(d_idx) } != 0;
+                        if on != cur_on {
+                            if cur_on {
+                                self.schedule_slot_const::<PRIO_VERY_HIGH>(entry, slot_d2);
+                            } else {
+                                self.schedule_slot_const::<PRIO_HIGH>(entry, slot_d2);
+                            }
+                        }
+                    }
+                }
+                TAG_FAST_NOR2_TORCH => {
+                    if !self.is_scheduled(d_idx) {
+                        let start =
+                            unsafe { self.topo.hot_nodes.get_unchecked(d_idx).rear_ref } as usize;
+                        let e0 =
+                            (unsafe { *self.topo.rear_edges_packed.get_unchecked(start) } >> 4)
+                                as usize;
+                        let e1 =
+                            (unsafe { *self.topo.rear_edges_packed.get_unchecked(start + 1) } >> 4)
+                                as usize;
+                        let on = ((unsafe { *self.state.get_unchecked(e0) }
+                            | unsafe { *self.state.get_unchecked(e1) })
+                            & 15)
+                            != 0;
+                        let lit = unsafe { *self.state.get_unchecked(d_idx) } != 0;
+                        if lit == on {
+                            self.schedule_slot_const::<PRIO_NORMAL>(entry, slot_d2);
+                        }
+                    }
+                }
+                _ => self.on_neighbor_changed(dst),
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn notify_delay_chain(&mut self, id: u32, hn: HotNode) {
+        let src = (hn.rear_ref >> 4) as usize;
+        let src_on = (unsafe { *self.state.get_unchecked(src) } & 15) != 0;
+        let c_idx = hn.side_ref as usize;
+        let total_delay = ((hn.meta >> 8) & 63) as u64;
+        let ch = unsafe { self.chains.get_unchecked_mut(c_idx) };
+        let bit = u8::from(src_on);
+        if bit != ch.last_in {
+            ch.last_in = bit;
+            let was_empty = ch.head == ch.tail;
+            let due = self.tick + total_delay;
+            ch.ring[(ch.tail & 15) as usize] = (((due as u16) & 0x7FFF) << 1) | u16::from(bit);
+            ch.tail = ch.tail.wrapping_add(1);
+            if was_empty {
+                let prio = if (hn.meta & META_PRIO_BIT) != 0 {
+                    PRIO_EXTREMELY_HIGH
+                } else if src_on {
+                    PRIO_HIGH
+                } else {
+                    PRIO_VERY_HIGH
+                };
+                self.schedule_tagged(id, total_delay, prio);
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fire_delay_chain(&mut self, id: u32, hn: HotNode) -> Option<bool> {
+        let idx = id as usize;
+        let c_idx = hn.side_ref as usize;
+        let ch = unsafe { self.chains.get_unchecked_mut(c_idx) };
+        if ch.head != ch.tail {
+            let item = ch.ring[(ch.head & 15) as usize];
+            ch.head = ch.head.wrapping_add(1);
+            let next_on = (item & 1) != 0;
+            unsafe {
+                *self.state.get_unchecked_mut(idx) = if next_on { 15 } else { 0 };
+            }
+            self.total_updates += 1;
+            if ch.head != ch.tail {
+                let next_item = ch.ring[(ch.head & 15) as usize];
+                let next_due15 = next_item >> 1;
+                let next_bit = (next_item & 1) != 0;
+                let prio = if (hn.meta & META_PRIO_BIT) != 0 {
+                    PRIO_EXTREMELY_HIGH
+                } else if next_bit {
+                    PRIO_HIGH
+                } else {
+                    PRIO_VERY_HIGH
+                };
+                let rem = ((next_due15.wrapping_sub(self.tick as u16)) & 0x7FFF).max(1) as u64;
+                self.schedule_tagged(id, rem, prio);
+            }
+            Some(next_on)
+        } else {
+            None
         }
     }
 
@@ -1071,13 +1487,18 @@ impl TickGraph {
         let m = hn.meta;
         match m & 7 {
             KIND_REPEATER => {
-                let locked = self.eval_side(idx, &hn) > 0;
                 let st = unsafe { *self.state.get_unchecked(idx) };
                 let powered = (st & 15) != 0;
-                unsafe {
-                    *self.state.get_unchecked_mut(idx) = (st & 15) | (u8::from(locked) << 4);
+                if (m >> 24) != 0 || ((m >> 12) & 15) != 0 {
+                    let locked = self.eval_side(idx, &hn) > 0;
+                    unsafe {
+                        *self.state.get_unchecked_mut(idx) = (st & 15) | (u8::from(locked) << 4);
+                    }
+                    if locked {
+                        return;
+                    }
                 }
-                if locked || self.is_scheduled(idx) {
+                if self.is_scheduled(idx) {
                     return;
                 }
                 let should_power = self.eval_rear(idx, &hn) > 0;
@@ -1090,7 +1511,8 @@ impl TickGraph {
                         PRIO_HIGH
                     };
                     let delay = (((m >> 6) & 3) + 1) * 2;
-                    self.schedule(id, u64::from(delay), prio);
+                    let tag = u32::from(unsafe { *self.topo.node_tag.get_unchecked(idx) });
+                    self.schedule_tagged((tag << TAG_SHIFT) | id, u64::from(delay), prio);
                 }
             }
             KIND_TORCH => {
@@ -1100,7 +1522,8 @@ impl TickGraph {
                 let lit = (unsafe { *self.state.get_unchecked(idx) } & 15) != 0;
                 let powered = self.eval_rear(idx, &hn) > 0;
                 if lit == powered {
-                    self.schedule(id, 2, PRIO_NORMAL);
+                    let tag = u32::from(unsafe { *self.topo.node_tag.get_unchecked(idx) });
+                    self.schedule_tagged((tag << TAG_SHIFT) | id, 2, PRIO_NORMAL);
                 }
             }
             KIND_COMPARATOR => {
@@ -1115,7 +1538,7 @@ impl TickGraph {
                     } else {
                         PRIO_NORMAL
                     };
-                    self.schedule(id, 2, prio);
+                    self.schedule_tagged(id, 2, prio);
                 }
             }
             KIND_LAMP => {
@@ -1127,9 +1550,10 @@ impl TickGraph {
                     }
                     self.total_updates += 1;
                 } else if !sig && lit && !self.is_scheduled(idx) {
-                    self.schedule(id, 4, PRIO_NORMAL);
+                    self.schedule_tagged(id, 4, PRIO_NORMAL);
                 }
             }
+            KIND_DELAY_CHAIN => self.notify_delay_chain(id, hn),
             _ => {}
         }
     }
@@ -1137,24 +1561,176 @@ impl TickGraph {
     /// Execute all events due at the current `self.tick` (caller guarantees slot is occupied).
     #[inline(always)]
     fn fire_current_slot(&mut self, slot_idx: usize) {
-        let mut pmask = self.prio_mask[slot_idx];
-        self.prio_mask[slot_idx] = 0;
+        let mut pmask = unsafe { *self.prio_mask.get_unchecked(slot_idx) };
+        unsafe {
+            *self.prio_mask.get_unchecked_mut(slot_idx) = 0;
+        }
         self.wheel_mask &= !(1u32 << slot_idx);
 
         while pmask != 0 {
             let prio = pmask.trailing_zeros() as usize;
             pmask &= pmask - 1;
 
-            // Swap into reusable scratch buffer (zero heap allocations!).
             let mut due = std::mem::take(&mut self.scratch);
-            due.clear();
-            std::mem::swap(&mut due, &mut self.wheel[slot_idx][prio]);
+            std::mem::swap(&mut due, unsafe {
+                self.wheel
+                    .get_unchecked_mut(slot_idx)
+                    .get_unchecked_mut(prio)
+            });
 
-            for &id in &due {
+            for &entry in &due {
+                let tag = entry >> TAG_SHIFT;
+                let id = entry & NODE_ID_MASK;
                 let idx = id as usize;
                 self.clear_scheduled(idx);
-                self.pending_count -= 1;
 
+                // Ultra-fast specialized paths with compile-time constant `SRC_ON` fanout!
+                match tag {
+                    TAG_FAST_REP_D2 | TAG_FAST_REP_PRIO_D2 | TAG_FAST_REP_D4 | TAG_FAST_REP_D6
+                    | TAG_FAST_REP_D8 => {
+                        let src = (unsafe { self.topo.hot_nodes.get_unchecked(idx).rear_ref } >> 4)
+                            as usize;
+                        let should_on = (unsafe { *self.state.get_unchecked(src) } & 15) != 0;
+                        let st = unsafe { self.state.get_unchecked_mut(idx) };
+                        let powered = *st != 0;
+                        if powered && !should_on {
+                            *st = 0;
+                            self.total_updates += 1;
+                            self.notify_fanout_const::<false>(id);
+                        } else if !powered {
+                            *st = 15;
+                            self.total_updates += 1;
+                            if !should_on {
+                                let delay = match tag {
+                                    TAG_FAST_REP_D4 => 4,
+                                    TAG_FAST_REP_D6 => 6,
+                                    TAG_FAST_REP_D8 => 8,
+                                    _ => 2,
+                                };
+                                self.schedule_tagged(entry, delay, PRIO_VERY_HIGH);
+                            }
+                            self.notify_fanout_const::<true>(id);
+                        }
+                        continue;
+                    }
+                    TAG_FAST_TORCH => {
+                        let src = (unsafe { self.topo.hot_nodes.get_unchecked(idx).rear_ref } >> 4)
+                            as usize;
+                        let powered = (unsafe { *self.state.get_unchecked(src) } & 15) != 0;
+                        let st = unsafe { self.state.get_unchecked_mut(idx) };
+                        let lit = *st != 0;
+                        if lit == powered {
+                            if powered {
+                                *st = 0;
+                                self.total_updates += 1;
+                                self.notify_fanout_const::<false>(id);
+                            } else {
+                                *st = 15;
+                                self.total_updates += 1;
+                                self.notify_fanout_const::<true>(id);
+                            }
+                        }
+                        continue;
+                    }
+                    TAG_FAST_LAMP => {
+                        let src = (unsafe { self.topo.hot_nodes.get_unchecked(idx).rear_ref } >> 4)
+                            as usize;
+                        let src_zero = (unsafe { *self.state.get_unchecked(src) } & 15) == 0;
+                        let st = unsafe { self.state.get_unchecked_mut(idx) };
+                        if *st != 0 && src_zero {
+                            *st = 0;
+                            self.total_updates += 1;
+                        }
+                        continue;
+                    }
+                    TAG_FAST_REP_LOCK1 => {
+                        let st_val = unsafe { *self.state.get_unchecked(idx) };
+                        if (st_val & 16) != 0 {
+                            continue;
+                        }
+                        let src = (unsafe { self.topo.hot_nodes.get_unchecked(idx).rear_ref } >> 4)
+                            as usize;
+                        let should_on = (unsafe { *self.state.get_unchecked(src) } & 15) != 0;
+                        let powered = (st_val & 15) != 0;
+                        if powered && !should_on {
+                            unsafe {
+                                *self.state.get_unchecked_mut(idx) = st_val & !15;
+                            }
+                            self.total_updates += 1;
+                            self.notify_fanout_const::<false>(id);
+                        } else if !powered {
+                            unsafe {
+                                *self.state.get_unchecked_mut(idx) = (st_val & !15) | 15;
+                            }
+                            self.total_updates += 1;
+                            if !should_on {
+                                self.schedule_tagged(entry, 2, PRIO_VERY_HIGH);
+                            }
+                            self.notify_fanout_const::<true>(id);
+                        }
+                        continue;
+                    }
+                    TAG_FAST_OR2_REP => {
+                        let start =
+                            unsafe { self.topo.hot_nodes.get_unchecked(idx).rear_ref } as usize;
+                        let e0 =
+                            (unsafe { *self.topo.rear_edges_packed.get_unchecked(start) } >> 4)
+                                as usize;
+                        let e1 =
+                            (unsafe { *self.topo.rear_edges_packed.get_unchecked(start + 1) } >> 4)
+                                as usize;
+                        let should_on = ((unsafe { *self.state.get_unchecked(e0) }
+                            | unsafe { *self.state.get_unchecked(e1) })
+                            & 15)
+                            != 0;
+                        let st = unsafe { self.state.get_unchecked_mut(idx) };
+                        let powered = *st != 0;
+                        if powered && !should_on {
+                            *st = 0;
+                            self.total_updates += 1;
+                            self.notify_fanout_const::<false>(id);
+                        } else if !powered {
+                            *st = 15;
+                            self.total_updates += 1;
+                            if !should_on {
+                                self.schedule_tagged(entry, 2, PRIO_VERY_HIGH);
+                            }
+                            self.notify_fanout_const::<true>(id);
+                        }
+                        continue;
+                    }
+                    TAG_FAST_NOR2_TORCH => {
+                        let start =
+                            unsafe { self.topo.hot_nodes.get_unchecked(idx).rear_ref } as usize;
+                        let e0 =
+                            (unsafe { *self.topo.rear_edges_packed.get_unchecked(start) } >> 4)
+                                as usize;
+                        let e1 =
+                            (unsafe { *self.topo.rear_edges_packed.get_unchecked(start + 1) } >> 4)
+                                as usize;
+                        let powered = ((unsafe { *self.state.get_unchecked(e0) }
+                            | unsafe { *self.state.get_unchecked(e1) })
+                            & 15)
+                            != 0;
+                        let st = unsafe { self.state.get_unchecked_mut(idx) };
+                        let lit = *st != 0;
+                        if lit == powered {
+                            if powered {
+                                *st = 0;
+                                self.total_updates += 1;
+                                self.notify_fanout_const::<false>(id);
+                            } else {
+                                *st = 15;
+                                self.total_updates += 1;
+                                self.notify_fanout_const::<true>(id);
+                            }
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+
+                // General path (locked repeaters, multi-input gates, comparators, buttons, chains).
                 let hn = unsafe { *self.topo.hot_nodes.get_unchecked(idx) };
                 let m = hn.meta;
                 match m & 7 {
@@ -1170,7 +1746,7 @@ impl TickGraph {
                                 *self.state.get_unchecked_mut(idx) = st & !15;
                             }
                             self.total_updates += 1;
-                            self.notify_fanout(id);
+                            self.notify_fanout_const::<false>(id);
                         } else if !powered {
                             unsafe {
                                 *self.state.get_unchecked_mut(idx) = (st & !15) | 15;
@@ -1178,20 +1754,28 @@ impl TickGraph {
                             self.total_updates += 1;
                             if !should_on {
                                 let delay = (((m >> 6) & 3) + 1) * 2;
-                                self.schedule(id, u64::from(delay), PRIO_VERY_HIGH);
+                                self.schedule_tagged(id, u64::from(delay), PRIO_VERY_HIGH);
                             }
-                            self.notify_fanout(id);
+                            self.notify_fanout_const::<true>(id);
                         }
                     }
                     KIND_TORCH => {
                         let lit = (unsafe { *self.state.get_unchecked(idx) } & 15) != 0;
                         let powered = self.eval_rear(idx, &hn) > 0;
                         if lit == powered {
-                            unsafe {
-                                *self.state.get_unchecked_mut(idx) = if powered { 0 } else { 15 };
+                            if powered {
+                                unsafe {
+                                    *self.state.get_unchecked_mut(idx) = 0;
+                                }
+                                self.total_updates += 1;
+                                self.notify_fanout_const::<false>(id);
+                            } else {
+                                unsafe {
+                                    *self.state.get_unchecked_mut(idx) = 15;
+                                }
+                                self.total_updates += 1;
+                                self.notify_fanout_const::<true>(id);
                             }
-                            self.total_updates += 1;
-                            self.notify_fanout(id);
                         }
                     }
                     KIND_COMPARATOR => {
@@ -1202,7 +1786,11 @@ impl TickGraph {
                                 *self.state.get_unchecked_mut(idx) = want;
                             }
                             self.total_updates += 1;
-                            self.notify_fanout(id);
+                            if want > 0 {
+                                self.notify_fanout_const::<true>(id);
+                            } else {
+                                self.notify_fanout_const::<false>(id);
+                            }
                         }
                     }
                     KIND_LAMP => {
@@ -1221,7 +1809,16 @@ impl TickGraph {
                                 *self.state.get_unchecked_mut(idx) = 0;
                             }
                             self.total_updates += 1;
-                            self.notify_fanout(id);
+                            self.notify_fanout_const::<false>(id);
+                        }
+                    }
+                    KIND_DELAY_CHAIN => {
+                        if let Some(next_on) = self.fire_delay_chain(id, hn) {
+                            if next_on {
+                                self.notify_fanout_const::<true>(id);
+                            } else {
+                                self.notify_fanout_const::<false>(id);
+                            }
                         }
                     }
                     _ => {}
@@ -1673,7 +2270,9 @@ impl RawNode {
     /// hold `val` under every possible future input transition.
     fn constant_value(&self) -> Option<u8> {
         match self.kind {
-            TickNodeKind::Lever | TickNodeKind::Button { .. } => None,
+            TickNodeKind::Lever | TickNodeKind::Button { .. } | TickNodeKind::DelayChain { .. } => {
+                None
+            }
             TickNodeKind::Repeater { .. } => {
                 // Permanently locked with matching initial lock state -> output never changes.
                 if self.side_const > 0 && self.init_locked != 0 {
@@ -2034,14 +2633,381 @@ fn extract_tick_graph(sim: &Simulation) -> Result<TickGraph, CompileError> {
         }
     }
 
-    // 4. BFS cache-locality reordering over remaining active nodes!
+    // 3b. Fixed-point structural gate CSE (equivalence-class merging)!
+    // 100% circuit-agnostic: automatically collapses duplicate clock-distribution
+    // trees, replicated control buffers, and identical parallel inverters into a
+    // single canonical gate (cascading to fixed point across entire fanout trees)
+    // while keeping every original gate position readable via `pos_to_gate`/`cse_aliases`.
+    let mut rep_of: Vec<u32> = (0..raw_count as u32).collect();
+    let is_digital_emitter = |kind: TickNodeKind| -> bool {
+        !matches!(kind, TickNodeKind::Comparator { .. })
+    };
+    let normalize_edges = |edges: &mut Vec<(u32, u8)>,
+                           rep_of: &[u32],
+                           raw_nodes: &[RawNode],
+                           bool_input: bool| {
+        for (src, loss) in edges.iter_mut() {
+            let mut r = *src;
+            while rep_of[r as usize] != r {
+                r = rep_of[r as usize];
+            }
+            *src = r;
+            if bool_input && is_digital_emitter(raw_nodes[r as usize].kind) {
+                *loss = 0;
+            }
+        }
+        edges.sort_unstable();
+        let mut write = 0usize;
+        for read in 0..edges.len() {
+            let (s, l) = edges[read];
+            if write > 0 && edges[write - 1].0 == s {
+                // Keep minimum loss (strongest signal) for same source.
+                if l < edges[write - 1].1 {
+                    edges[write - 1].1 = l;
+                }
+            } else {
+                edges[write] = (s, l);
+                write += 1;
+            }
+        }
+        edges.truncate(write);
+    };
+
+    #[derive(Hash, PartialEq, Eq)]
+    struct CseKey {
+        kind_tag: u32,
+        rear_const: u8,
+        side_const: u8,
+        init_out: u8,
+        init_locked: u8,
+        rear: Vec<(u32, u8)>,
+        side: Vec<(u32, u8)>,
+    }
+
+    let kind_sig = |k: TickNodeKind| -> Option<u32> {
+        match k {
+            TickNodeKind::Repeater { delay, prioritize } => {
+                Some(1 | (u32::from(delay) << 4) | (u32::from(prioritize) << 12))
+            }
+            TickNodeKind::Comparator {
+                subtract,
+                prioritize,
+                container_direct,
+                container_through,
+            } => Some(
+                2 | (u32::from(subtract) << 4)
+                    | (u32::from(prioritize) << 5)
+                    | (u32::from(container_direct.unwrap_or(255)) << 8)
+                    | (u32::from(container_through.unwrap_or(255)) << 16),
+            ),
+            TickNodeKind::Torch => Some(3),
+            TickNodeKind::Lamp => Some(4),
+            // Never merge interactive levers, buttons, or delay chains!
+            TickNodeKind::Lever | TickNodeKind::Button { .. } | TickNodeKind::DelayChain { .. } => {
+                None
+            }
+        }
+    };
+
+    let mut cse_table: FxHashMap<CseKey, u32> = FxHashMap::with_hasher(FxBuildHasher);
+    for _pass in 0..16 {
+        cse_table.clear();
+        let mut merged = 0usize;
+        for i in 0..raw_count {
+            if const_val[i].is_some() || rep_of[i] != i as u32 {
+                continue;
+            }
+            let Some(kind_tag) = kind_sig(raw_nodes[i].kind) else {
+                continue;
+            };
+            let bool_rear = !matches!(raw_nodes[i].kind, TickNodeKind::Comparator { .. });
+            let bool_side = matches!(raw_nodes[i].kind, TickNodeKind::Repeater { .. });
+            let mut rear = std::mem::take(&mut raw_nodes[i].rear_edges);
+            let mut side = std::mem::take(&mut raw_nodes[i].side_edges);
+            normalize_edges(&mut rear, &rep_of, &raw_nodes, bool_rear);
+            normalize_edges(&mut side, &rep_of, &raw_nodes, bool_side);
+            let key = CseKey {
+                kind_tag,
+                rear_const: raw_nodes[i].rear_const,
+                side_const: raw_nodes[i].side_const,
+                init_out: raw_nodes[i].init_out,
+                init_locked: raw_nodes[i].init_locked,
+                rear: rear.clone(),
+                side: side.clone(),
+            };
+            raw_nodes[i].rear_edges = rear;
+            raw_nodes[i].side_edges = side;
+
+            if let Some(&canon) = cse_table.get(&key) {
+                rep_of[i] = canon;
+                merged += 1;
+            } else {
+                cse_table.insert(key, i as u32);
+            }
+        }
+        if merged == 0 {
+            break;
+        }
+        // Path-compress `rep_of` so all aliases point directly to their canonical gate.
+        for i in 0..raw_count {
+            let mut r = rep_of[i];
+            while rep_of[r as usize] != r {
+                r = rep_of[r as usize];
+            }
+            rep_of[i] = r;
+        }
+    }
+
+    // Final canonical edge rewrite & rebuild `raw_fanout` over canonical active nodes!
+    for list in &mut raw_fanout {
+        list.clear();
+    }
+    let mut folded_constants = 0usize;
+    let mut folded_cse = 0usize;
+    for i in 0..raw_count {
+        if const_val[i].is_some() {
+            folded_constants += 1;
+            continue;
+        }
+        if rep_of[i] != i as u32 {
+            folded_cse += 1;
+            continue;
+        }
+        let bool_rear = !matches!(raw_nodes[i].kind, TickNodeKind::Comparator { .. });
+        let bool_side = matches!(raw_nodes[i].kind, TickNodeKind::Repeater { .. });
+        let mut rear = std::mem::take(&mut raw_nodes[i].rear_edges);
+        let mut side = std::mem::take(&mut raw_nodes[i].side_edges);
+        normalize_edges(&mut rear, &rep_of, &raw_nodes, bool_rear);
+        normalize_edges(&mut side, &rep_of, &raw_nodes, bool_side);
+        for &(s, _) in &rear {
+            raw_fanout[s as usize].push(i as u32);
+        }
+        for &(s, _) in &side {
+            raw_fanout[s as usize].push(i as u32);
+        }
+        raw_nodes[i].rear_edges = rear;
+        raw_nodes[i].side_edges = side;
+    }
+    for list in &mut raw_fanout {
+        list.sort_unstable();
+        list.dedup();
+    }
+
+    // 3c. Automatic Linear Repeater-Chain Collapsing (`DelayChain`)!
+    // 100% circuit-agnostic: collapses maximal pure-delay unlocked repeater
+    // chains `u_0 -> u_1 -> ... -> u_{k-1}` (with monotonic delays d_0 >= d_1 >= ...
+    // and total_delay <= 26 ticks per chunk) into a single FIFO `DelayChain` node,
+    // cutting intermediate gate wakeups by up to 13x while keeping every collapsed
+    // repeater readable via `GateRef::DelayTap` and synced in `sync_to_sim()`.
+    let mut collapsed_tap: Vec<Option<(u32, u8)>> = vec![None; raw_count];
+    let mut raw_chain_stages: FxHashMap<u32, Vec<u8>> = FxHashMap::with_hasher(FxBuildHasher);
+    let mut folded_chains = 0usize;
+    {
+        let is_pure_rep_link = |i: usize, raw_nodes: &[RawNode]| -> Option<(u8, bool, u32)> {
+            if const_val[i].is_some() || rep_of[i] != i as u32 {
+                return None;
+            }
+            let rn = &raw_nodes[i];
+            let TickNodeKind::Repeater { delay, prioritize } = rn.kind else {
+                return None;
+            };
+            if rn.rear_const != 0
+                || rn.side_const != 0
+                || !rn.side_edges.is_empty()
+                || rn.rear_edges.len() != 1
+                || rn.init_locked != 0
+            {
+                return None;
+            }
+            let (src, loss) = rn.rear_edges[0];
+            if src == i as u32 {
+                return None;
+            }
+            if loss > 0 && !is_digital_emitter(raw_nodes[src as usize].kind) {
+                return None;
+            }
+            Some((delay, prioritize, src))
+        };
+
+        let can_continue = |prev: usize, next: usize, raw_nodes: &[RawNode]| -> bool {
+            let Some((d_prev, prio_prev, _)) = is_pure_rep_link(prev, raw_nodes) else {
+                return false;
+            };
+            if raw_fanout[prev].len() != 1 || raw_fanout[prev][0] as usize != next {
+                return false;
+            }
+            let Some((d_next, prio_next, src_next)) = is_pure_rep_link(next, raw_nodes) else {
+                return false;
+            };
+            // Soundness theorem:
+            // - d_next <= d_prev guarantees prev's min pulse/gap >= d_next.
+            // - (!prio_prev || prio_next || d_prev > d_next) guarantees `next`
+            //   always fires strictly before `prev`'s next edge at the same tick
+            //   (either higher priority or earlier FIFO position in prio 0).
+            src_next as usize == prev
+                && d_next <= d_prev
+                && (!prio_prev || prio_next || d_prev > d_next)
+                && raw_nodes[prev].init_out == raw_nodes[next].init_out
+        };
+
+        let can_feed_head =
+            |src: usize, d0: u8, prio0: bool, init_out: u8, raw_nodes: &[RawNode]| -> bool {
+                let sn = &raw_nodes[src];
+                if (sn.init_out > 0) != (init_out > 0) {
+                    return false;
+                }
+                match sn.kind {
+                    TickNodeKind::Repeater { delay, prioritize } => {
+                        delay >= d0 && (!prioritize || prio0 || delay > d0)
+                    }
+                    TickNodeKind::Torch => d0 == 2,
+                    _ => false,
+                }
+            };
+
+        let mut visited_chain = vec![false; raw_count];
+        let mut chains_to_collapse: Vec<(Vec<(u32, u8)>, bool, u32)> = Vec::new();
+
+        for i in 0..raw_count {
+            if visited_chain[i] {
+                continue;
+            }
+            let Some((_, _, pred_u32)) = is_pure_rep_link(i, &raw_nodes) else {
+                continue;
+            };
+            // Start only at the head of a maximal chain.
+            if can_continue(pred_u32 as usize, i, &raw_nodes) {
+                continue;
+            }
+            let mut chain: Vec<(u32, u8, bool)> = Vec::new();
+            let mut cur = i;
+            loop {
+                let Some((d, prio, _)) = is_pure_rep_link(cur, &raw_nodes) else {
+                    break;
+                };
+                if visited_chain[cur] {
+                    break;
+                }
+                visited_chain[cur] = true;
+                chain.push((cur as u32, d, prio));
+                if raw_fanout[cur].len() == 1 {
+                    let nxt = raw_fanout[cur][0] as usize;
+                    if !visited_chain[nxt] && can_continue(cur, nxt, &raw_nodes) {
+                        cur = nxt;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if chain.len() < 2 {
+                continue;
+            }
+            // Never collapse a closed repeater ring onto itself.
+            if chain.iter().any(|&(id, _, _)| id == pred_u32) {
+                continue;
+            }
+            // If `pred_u32` guarantees min pulse >= d_0 and exact priority order, fold u_0 too;
+            // otherwise keep u_0 as pulse-conditioner and fold u_1..u_{k-1} (if >= 2 remain).
+            let (_, d0, prio0) = chain[0];
+            let init_out = raw_nodes[chain[0].0 as usize].init_out;
+            let (slice_start, head_src) =
+                if can_feed_head(pred_u32 as usize, d0, prio0, init_out, &raw_nodes) {
+                    (0usize, pred_u32)
+                } else {
+                    (1usize, chain[0].0)
+                };
+            // Only collapse chains of >= 3 stages so each DelayChain eliminates >= 2
+            // intermediate fires (worth the ring-buffer indirection), while 2-repeater
+            // pairs stay on the zero-indirection `TAG_FAST_REP_D2` path!
+            if chain.len() - slice_start < 3 {
+                continue;
+            }
+
+            // Slice into chunks of >= 3 stages with total_delay <= 26 (fits 16-entry ring & 32-slot wheel).
+            let mut pos = slice_start;
+            let mut cur_src = head_src;
+            while chain.len() - pos >= 3 {
+                let mut end = pos;
+                let mut sum = 0u8;
+                while end < chain.len() && sum.saturating_add(chain[end].1) <= 26 {
+                    sum += chain[end].1;
+                    end += 1;
+                }
+                if end - pos < 3 {
+                    cur_src = chain[pos].0;
+                    pos += 1;
+                    continue;
+                }
+                let chunk: Vec<(u32, u8)> = chain[pos..end].iter().map(|&(id, d, _)| (id, d)).collect();
+                let chunk_prio = chain[end - 1].2;
+                let chunk_tail = chunk.last().unwrap().0;
+                chains_to_collapse.push((chunk, chunk_prio, cur_src));
+                cur_src = chunk_tail;
+                pos = end;
+            }
+        }
+
+        for (chunk, prio, head_src) in chains_to_collapse {
+            let tail_id = chunk.last().unwrap().0;
+            let total_delay: u8 = chunk.iter().map(|&(_, d)| d).sum();
+            let stages: Vec<u8> = chunk.iter().map(|&(_, d)| d).collect();
+            let k = chunk.len();
+
+            raw_nodes[tail_id as usize].kind = TickNodeKind::DelayChain {
+                total_delay,
+                stages: k as u8,
+                prioritize: prio,
+            };
+            raw_nodes[tail_id as usize].rear_edges = vec![(head_src, 0)];
+            raw_chain_stages.insert(tail_id, stages);
+
+            let mut rem = 0u8;
+            for idx in (0..k - 1).rev() {
+                rem += chunk[idx + 1].1;
+                let mid_id = chunk[idx].0;
+                collapsed_tap[mid_id as usize] = Some((tail_id, rem));
+                folded_chains += 1;
+            }
+        }
+
+        if folded_chains > 0 {
+            for list in &mut raw_fanout {
+                list.clear();
+            }
+            for i in 0..raw_count {
+                if const_val[i].is_some()
+                    || rep_of[i] != i as u32
+                    || collapsed_tap[i].is_some()
+                {
+                    continue;
+                }
+                for &(s, _) in &raw_nodes[i].rear_edges {
+                    raw_fanout[s as usize].push(i as u32);
+                }
+                for &(s, _) in &raw_nodes[i].side_edges {
+                    raw_fanout[s as usize].push(i as u32);
+                }
+            }
+            for list in &mut raw_fanout {
+                list.sort_unstable();
+                list.dedup();
+            }
+        }
+    }
+
+    let is_active_canon =
+        |i: usize, const_val: &[Option<u8>], rep_of: &[u32], collapsed_tap: &[Option<(u32, u8)>]| -> bool {
+            const_val[i].is_none() && rep_of[i] == i as u32 && collapsed_tap[i].is_none()
+        };
+
+    // 4. BFS cache-locality reordering over remaining canonical active nodes!
     let mut old_to_new: Vec<u32> = vec![u32::MAX; raw_count];
     let mut new_to_old: Vec<u32> = Vec::with_capacity(raw_count);
     let mut bfs_q: VecDeque<u32> = VecDeque::new();
 
     // Seed with interactive levers & buttons first so primary active paths sit hot together.
     for (i, rn) in raw_nodes.iter().enumerate() {
-        if const_val[i].is_none()
+        if is_active_canon(i, &const_val, &rep_of, &collapsed_tap)
             && matches!(rn.kind, TickNodeKind::Lever | TickNodeKind::Button { .. })
         {
             let nid = new_to_old.len() as u32;
@@ -2050,34 +3016,39 @@ fn extract_tick_graph(sim: &Simulation) -> Result<TickGraph, CompileError> {
             bfs_q.push_back(i as u32);
         }
     }
-    let drain_bfs =
-        |bfs_q: &mut VecDeque<u32>,
-         old_to_new: &mut [u32],
-         new_to_old: &mut Vec<u32>,
-         const_val: &[Option<u8>],
-         raw_fanout: &[Vec<u32>]| {
-            while let Some(u) = bfs_q.pop_front() {
-                for &v in &raw_fanout[u as usize] {
-                    let vi = v as usize;
-                    if const_val[vi].is_none() && old_to_new[vi] == u32::MAX {
-                        let nid = new_to_old.len() as u32;
-                        old_to_new[vi] = nid;
-                        new_to_old.push(v);
-                        bfs_q.push_back(v);
-                    }
+    let drain_bfs = |bfs_q: &mut VecDeque<u32>,
+                     old_to_new: &mut [u32],
+                     new_to_old: &mut Vec<u32>,
+                     const_val: &[Option<u8>],
+                     rep_of: &[u32],
+                     collapsed_tap: &[Option<(u32, u8)>],
+                     raw_fanout: &[Vec<u32>]| {
+        while let Some(u) = bfs_q.pop_front() {
+            for &v in &raw_fanout[u as usize] {
+                let vi = v as usize;
+                if is_active_canon(vi, const_val, rep_of, collapsed_tap)
+                    && old_to_new[vi] == u32::MAX
+                {
+                    let nid = new_to_old.len() as u32;
+                    old_to_new[vi] = nid;
+                    new_to_old.push(v);
+                    bfs_q.push_back(v);
                 }
             }
-        };
+        }
+    };
     drain_bfs(
         &mut bfs_q,
         &mut old_to_new,
         &mut new_to_old,
         &const_val,
+        &rep_of,
+        &collapsed_tap,
         &raw_fanout,
     );
     // Cover any remaining active components (e.g. free-running oscillators).
     for i in 0..raw_count {
-        if const_val[i].is_none() && old_to_new[i] == u32::MAX {
+        if is_active_canon(i, &const_val, &rep_of, &collapsed_tap) && old_to_new[i] == u32::MAX {
             let nid = new_to_old.len() as u32;
             old_to_new[i] = nid;
             new_to_old.push(i as u32);
@@ -2087,6 +3058,8 @@ fn extract_tick_graph(sim: &Simulation) -> Result<TickGraph, CompileError> {
                 &mut old_to_new,
                 &mut new_to_old,
                 &const_val,
+                &rep_of,
+                &collapsed_tap,
                 &raw_fanout,
             );
         }
@@ -2094,7 +3067,6 @@ fn extract_tick_graph(sim: &Simulation) -> Result<TickGraph, CompileError> {
 
     // 5. Build compact CSR + 16-byte HotNode table + full GateRef map.
     let n_active = new_to_old.len();
-    let folded_constants = raw_count - n_active;
 
     let mut nodes: Vec<TickNode> = Vec::with_capacity(n_active);
     let mut hot_nodes: Vec<HotNode> = Vec::with_capacity(n_active + 1);
@@ -2106,6 +3078,8 @@ fn extract_tick_graph(sim: &Simulation) -> Result<TickGraph, CompileError> {
     let mut containers: FxHashMap<u32, (u8, u8)> = FxHashMap::with_hasher(FxBuildHasher);
     let mut overflow_rear_len: FxHashMap<u32, u32> = FxHashMap::with_hasher(FxBuildHasher);
     let mut overflow_side_len: FxHashMap<u32, u32> = FxHashMap::with_hasher(FxBuildHasher);
+    let mut chain_stages: FxHashMap<u32, Vec<u8>> = FxHashMap::with_hasher(FxBuildHasher);
+    let mut initial_chains: Vec<DelayChainState> = Vec::with_capacity(raw_chain_stages.len());
     let mut initial_state: Vec<u8> = Vec::with_capacity(n_active);
 
     for (new_idx, &old_u32) in new_to_old.iter().enumerate() {
@@ -2132,10 +3106,11 @@ fn extract_tick_graph(sim: &Simulation) -> Result<TickGraph, CompileError> {
         }
         let side_len = side_edges.len() as u32 - side_start;
 
-        let (kind_code, prio, sub, has_c, param_bits) = match rn.kind {
+        let mut chain_idx_opt: Option<u32> = None;
+        let (kind_code, prio, sub, has_c, param_bits, chain_delay_bits) = match rn.kind {
             TickNodeKind::Repeater { delay, prioritize } => {
                 let d_idx = ((delay / 2).clamp(1, 4) - 1) as u32;
-                (KIND_REPEATER, prioritize, false, false, d_idx)
+                (KIND_REPEATER, prioritize, false, false, d_idx, 0u32)
             }
             TickNodeKind::Comparator {
                 subtract,
@@ -2153,14 +3128,34 @@ fn extract_tick_graph(sim: &Simulation) -> Result<TickGraph, CompileError> {
                         ),
                     );
                 }
-                (KIND_COMPARATOR, prioritize, subtract, has_c, 0)
+                (KIND_COMPARATOR, prioritize, subtract, has_c, 0, 0u32)
             }
-            TickNodeKind::Torch => (KIND_TORCH, false, false, false, 0),
-            TickNodeKind::Lamp => (KIND_LAMP, false, false, false, 0),
-            TickNodeKind::Lever => (KIND_LEVER, false, false, false, 0),
+            TickNodeKind::Torch => (KIND_TORCH, false, false, false, 0, 0u32),
+            TickNodeKind::Lamp => (KIND_LAMP, false, false, false, 0, 0u32),
+            TickNodeKind::Lever => (KIND_LEVER, false, false, false, 0, 0u32),
             TickNodeKind::Button { duration } => {
                 let b_idx = if duration >= 30 { 1u32 } else { 0u32 };
-                (KIND_BUTTON, false, false, false, b_idx)
+                (KIND_BUTTON, false, false, false, b_idx, 0u32)
+            }
+            TickNodeKind::DelayChain {
+                total_delay,
+                prioritize,
+                ..
+            } => {
+                let c_idx = initial_chains.len() as u32;
+                initial_chains.push(DelayChainState::new(rn.init_out != 0));
+                if let Some(stages) = raw_chain_stages.get(&old_u32) {
+                    chain_stages.insert(new_id, stages.clone());
+                }
+                chain_idx_opt = Some(c_idx);
+                (
+                    KIND_DELAY_CHAIN,
+                    prioritize,
+                    false,
+                    false,
+                    0,
+                    u32::from(total_delay & 63),
+                )
             }
         };
 
@@ -2177,15 +3172,19 @@ fn extract_tick_graph(sim: &Simulation) -> Result<TickGraph, CompileError> {
             side_len
         };
 
-        let meta = kind_code
-            | if prio { META_PRIO_BIT } else { 0 }
-            | if sub { META_SUBTRACT_BIT } else { 0 }
-            | if has_c { META_CONTAINER_BIT } else { 0 }
-            | (param_bits << 6)
-            | (u32::from(rn.rear_const & 15) << 8)
-            | (u32::from(rn.side_const & 15) << 12)
-            | (rlen_field << 16)
-            | (slen_field << 24);
+        let meta = if chain_idx_opt.is_some() {
+            kind_code | if prio { META_PRIO_BIT } else { 0 } | (chain_delay_bits << 8)
+        } else {
+            kind_code
+                | if prio { META_PRIO_BIT } else { 0 }
+                | if sub { META_SUBTRACT_BIT } else { 0 }
+                | if has_c { META_CONTAINER_BIT } else { 0 }
+                | (param_bits << 6)
+                | (u32::from(rn.rear_const & 15) << 8)
+                | (u32::from(rn.side_const & 15) << 12)
+                | (rlen_field << 16)
+                | (slen_field << 24)
+        };
 
         // Inline 1-edge fast path: store packed edge directly in `rear_ref` / `side_ref`!
         let rear_ref = if rear_len == 1 {
@@ -2193,7 +3192,9 @@ fn extract_tick_graph(sim: &Simulation) -> Result<TickGraph, CompileError> {
         } else {
             rear_start
         };
-        let side_ref = if side_len == 1 {
+        let side_ref = if let Some(c_idx) = chain_idx_opt {
+            c_idx
+        } else if side_len == 1 {
             side_edges_packed[side_start as usize]
         } else {
             side_start
@@ -2238,25 +3239,48 @@ fn extract_tick_graph(sim: &Simulation) -> Result<TickGraph, CompileError> {
         fanout_start: fanout.len() as u32,
     });
 
-    // Build full Pos -> GateRef map (preserving every original gate, active or folded constant).
+    // Build full Pos -> GateRef map + CSE alias & DelayTap tables (preserving every original gate!).
     let mut pos_to_gate: FxHashMap<Pos, GateRef> = FxHashMap::with_hasher(FxBuildHasher);
     let mut all_gates: Vec<(Pos, GateRef)> = Vec::with_capacity(raw_count);
+    let mut cse_aliases: Vec<(Pos, TickNodeKind, u32)> = Vec::with_capacity(folded_cse);
+    let mut chain_taps: Vec<(Pos, u32, u8)> = Vec::with_capacity(folded_chains);
     for (i, rn) in raw_nodes.iter().enumerate() {
         let gref = match const_val[i] {
             Some(v) => GateRef::Constant(v),
-            None => GateRef::Active(old_to_new[i]),
+            None => {
+                let canon_old = rep_of[i] as usize;
+                if let Some((tail_old, rem_ticks)) = collapsed_tap[canon_old] {
+                    let tail_nid = old_to_new[tail_old as usize];
+                    chain_taps.push((rn.pos, tail_nid, rem_ticks));
+                    GateRef::DelayTap {
+                        chain_node: tail_nid,
+                        rem_ticks,
+                    }
+                } else {
+                    let nid = old_to_new[canon_old];
+                    if canon_old != i {
+                        cse_aliases.push((rn.pos, rn.kind, nid));
+                    }
+                    GateRef::Active(nid)
+                }
+            }
         };
         pos_to_gate.insert(rn.pos, gref);
         all_gates.push((rn.pos, gref));
     }
 
+    let (node_tag, fanout_tagged) = build_fast_tags(&nodes, &rear_edges, &side_edges, &fanout);
+
     let state = initial_state.clone();
+    let chains = initial_chains.clone();
     let scheduled = vec![0u64; n_active.div_ceil(64).max(1)];
     let topo = Arc::new(TickTopology {
         hot_nodes,
         rear_edges_packed,
         side_edges_packed,
         fanout,
+        fanout_tagged,
+        node_tag,
         containers,
         overflow_rear_len,
         overflow_side_len,
@@ -2266,7 +3290,13 @@ fn extract_tick_graph(sim: &Simulation) -> Result<TickGraph, CompileError> {
         side_edges,
         pos_to_gate,
         all_gates,
+        cse_aliases,
+        chain_taps,
+        chain_stages,
+        initial_chains,
         folded_constants,
+        folded_cse,
+        folded_chains,
     });
 
     Ok(TickGraph {
@@ -2277,8 +3307,79 @@ fn extract_tick_graph(sim: &Simulation) -> Result<TickGraph, CompileError> {
         wheel: std::array::from_fn(|_| [Vec::new(), Vec::new(), Vec::new(), Vec::new()]),
         wheel_mask: 0,
         prio_mask: [0u8; WHEEL_SIZE],
-        pending_count: 0,
         scratch: Vec::with_capacity(256),
+        chains,
         total_updates: 0,
     })
+}
+
+/// Automatically classify every active node for zero-`HotNode`-load fanout
+/// notification and fast-path firing (100% circuit-agnostic and analog-safe).
+fn build_fast_tags(
+    nodes: &[TickNode],
+    rear_edges: &[TickEdge],
+    side_edges: &[TickEdge],
+    fanout: &[u32],
+) -> (Vec<u8>, Vec<u32>) {
+    let is_digital_edge = |e: TickEdge| -> bool {
+        e.loss == 0 || !matches!(nodes[e.src as usize].kind, TickNodeKind::Comparator { .. })
+    };
+    let mut node_tag = vec![TAG_GENERAL as u8; nodes.len()];
+    for (i, n) in nodes.iter().enumerate() {
+        if n.rear_const != 0 || n.side_const != 0 {
+            continue;
+        }
+        if n.rear_len == 1 && n.side_len == 0 {
+            let e = rear_edges[n.rear_start as usize];
+            if !is_digital_edge(e) {
+                continue;
+            }
+            let tag = match n.kind {
+                TickNodeKind::Repeater { delay, prioritize } => match (delay, prioritize) {
+                    (2, false) => TAG_FAST_REP_D2,
+                    (2, true) => TAG_FAST_REP_PRIO_D2,
+                    (4, false) => TAG_FAST_REP_D4,
+                    (6, false) => TAG_FAST_REP_D6,
+                    (8, false) => TAG_FAST_REP_D8,
+                    _ => TAG_GENERAL,
+                },
+                TickNodeKind::Torch => TAG_FAST_TORCH,
+                TickNodeKind::Lamp => TAG_FAST_LAMP,
+                _ => TAG_GENERAL,
+            };
+            node_tag[i] = tag as u8;
+        } else if n.rear_len == 1 && n.side_len == 1 {
+            if matches!(
+                n.kind,
+                TickNodeKind::Repeater {
+                    delay: 2,
+                    prioritize: false
+                }
+            ) {
+                let re = rear_edges[n.rear_start as usize];
+                let se = side_edges[n.side_start as usize];
+                if is_digital_edge(re) && is_digital_edge(se) {
+                    node_tag[i] = TAG_FAST_REP_LOCK1 as u8;
+                }
+            }
+        } else if n.rear_len == 2 && n.side_len == 0 {
+            let e0 = rear_edges[n.rear_start as usize];
+            let e1 = rear_edges[n.rear_start as usize + 1];
+            if is_digital_edge(e0) && is_digital_edge(e1) {
+                match n.kind {
+                    TickNodeKind::Repeater {
+                        delay: 2,
+                        prioritize: false,
+                    } => node_tag[i] = TAG_FAST_OR2_REP as u8,
+                    TickNodeKind::Torch => node_tag[i] = TAG_FAST_NOR2_TORCH as u8,
+                    _ => {}
+                }
+            }
+        }
+    }
+    let fanout_tagged: Vec<u32> = fanout
+        .iter()
+        .map(|&dst| ((node_tag[dst as usize] as u32) << TAG_SHIFT) | (dst & NODE_ID_MASK))
+        .collect();
+    (node_tag, fanout_tagged)
 }

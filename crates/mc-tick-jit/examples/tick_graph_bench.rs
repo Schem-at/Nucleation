@@ -267,8 +267,10 @@ fn main() -> Result<(), BoxErr> {
     }
     let path = Path::new(&args[1]);
     let mut lever_world: Option<Pos> = None;
+    let mut auto_lever = false;
     let mut bench_ticks: u64 = 10_000;
     let mut settle_first = false;
+    let mut run_gpu = true;
     let mut i = 2;
     while i < args.len() {
         match args[i].as_str() {
@@ -276,12 +278,18 @@ fn main() -> Result<(), BoxErr> {
                 i += 1;
                 lever_world = Some(parse_pos(&args[i])?);
             }
+            "--auto-lever" => {
+                auto_lever = true;
+            }
             "--ticks" => {
                 i += 1;
                 bench_ticks = args[i].parse()?;
             }
             "--settle" => {
                 settle_first = true;
+            }
+            "--no-gpu" => {
+                run_gpu = false;
             }
             _ => {}
         }
@@ -311,26 +319,42 @@ fn main() -> Result<(), BoxErr> {
     let tg_base = TickGraph::compile(&sim)?;
     let compile_ms = tc.elapsed().as_secs_f64() * 1e3;
     println!(
-        "  TickGraph compiled: {} active gates ({} constants folded, {} total), {} CSR edges in {compile_ms:.1} ms",
+        "  TickGraph compiled: {} active gates ({} const + {} CSE + {} chain folded, {} total), {} CSR edges in {compile_ms:.1} ms",
         tg_base.node_count(),
         tg_base.folded_constant_count(),
+        tg_base.folded_cse_count(),
+        tg_base.folded_chain_count(),
         tg_base.total_gate_count(),
         tg_base.edge_count()
     );
     let st = tg_base.stats();
     println!(
-        "  Gates breakdown: repeaters={} (lockable={}), comparators={} (containers={}), torches={}, lamps={}, levers={}, buttons={}",
-        st.repeaters, st.lockable_repeaters, st.comparators, st.container_comparators,
+        "  Gates breakdown: repeaters={} (lockable={}, delay_chains={}), comparators={} (containers={}), torches={}, lamps={}, levers={}, buttons={}",
+        st.repeaters, st.lockable_repeaters, st.delay_chains, st.comparators, st.container_comparators,
         st.torches, st.lamps, st.levers, st.buttons
     );
     println!(
-        "  Collapsible linear repeater chains: {} chains ({} repeaters collapsible)",
-        st.linear_repeater_chains, st.linear_chain_repeaters_collapsible
+        "  Collapsed linear chains: {} chains ({} repeaters eliminated; {} uncollapsed remaining)",
+        st.delay_chains, st.folded_chains, st.linear_repeater_chains
     );
-    let lever_slice_act: &[Pos] = match &lever_local {
-        Some(p) => std::slice::from_ref(p),
-        None => &[],
-    };
+    let mut lever_locals: Vec<Pos> = Vec::new();
+    if let Some(lp) = lever_local {
+        lever_locals.push(lp);
+    } else if auto_lever {
+        // Automatically pick up to 4 levers with highest fanout so combinational
+        // circuits (adders, multipliers) exercise real signal propagation!
+        let mut levers: Vec<(u32, Pos)> = tg_base
+            .nodes()
+            .iter()
+            .filter(|n| matches!(n.kind, mc_tick_jit::TickNodeKind::Lever))
+            .map(|n| (n.fanout_len, n.pos))
+            .collect();
+        levers.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, p) in levers.into_iter().take(4) {
+            lever_locals.push(p);
+        }
+    }
+    let lever_slice_act: &[Pos] = &lever_locals;
     let act = tg_base.analyze_activity(lever_slice_act, 600)?;
     println!(
         "  Activity (600t): unique_active_gates={}/{} ({:.2}%), updates: rep={} cmp={} torch={} lamp={}, dominant_clock_period={:?}t ({} osc edges)",
@@ -346,11 +370,11 @@ fn main() -> Result<(), BoxErr> {
     );
 
     let mut tg = tg_base.clone();
-    if let Some(lp) = lever_local {
+    for &lp in &lever_locals {
         println!(
-            "  Toggling lever world {:?} -> local {:?} (node_id={:?})",
-            lever_world.unwrap(),
+            "  Toggling lever local {:?} (world {:?}, node_id={:?})",
             lp,
+            Pos::new(lp.x + origin.x, lp.y + origin.y, lp.z + origin.z),
             tg.node_at(lp)
         );
         sim.use_block(lp);
@@ -435,7 +459,7 @@ fn main() -> Result<(), BoxErr> {
 
     // 3. CPU TickGraph throughput (baseline BFS layout + profile-guided L1 hot-set layout!)
     let mut tg_bench = tg_base.clone();
-    if let Some(lp) = lever_local {
+    for &lp in &lever_locals {
         tg_bench.use_block(lp)?;
     }
     let t_cpu = Instant::now();
@@ -454,7 +478,7 @@ fn main() -> Result<(), BoxErr> {
     let tg_hot_base = tg_base.optimize_hot_layout(lever_slice_act, 400)?;
     let opt_ms = t_opt.elapsed().as_secs_f64() * 1e3;
     let mut tg_hot = tg_hot_base.clone();
-    if let Some(lp) = lever_local {
+    for &lp in &lever_locals {
         tg_hot.use_block(lp)?;
     }
     let t_cpu_hot = Instant::now();
@@ -504,7 +528,7 @@ fn main() -> Result<(), BoxErr> {
 
     // 4. Metal GPU GpuTickGraph throughput & fidelity check!
     #[cfg(feature = "gpu")]
-    {
+    if run_gpu {
         use mc_tick_jit::GpuTickGraph;
         let t_up = Instant::now();
         let gpu = GpuTickGraph::compile(tg_base.clone())?;
@@ -514,10 +538,7 @@ fn main() -> Result<(), BoxErr> {
             gpu.adapter_name()
         );
 
-        let lever_slice: &[Pos] = match &lever_local {
-            Some(p) => std::slice::from_ref(p),
-            None => &[],
-        };
+        let lever_slice: &[Pos] = &lever_locals;
         // 4a. Event-Driven Indirect-Worklist GPU fidelity & throughput!
         let gpu_sparse_200 = gpu.run_parallel_sparse(1, &[lever_slice], 200)?;
         let mut sparse_diffs = 0usize;
@@ -551,7 +572,7 @@ fn main() -> Result<(), BoxErr> {
 
         // Probed GPU Sparse: probe 64 genuinely active gates and verify exact match vs CPU at tick 2000!
         let mut cpu_2000 = tg_base.clone();
-        if let Some(lp) = lever_local {
+        for &lp in &lever_locals {
             cpu_2000.use_block(lp)?;
         }
         cpu_2000.run(2000);
