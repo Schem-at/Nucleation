@@ -317,24 +317,28 @@ fn cmd_start(wf: &WorkFolder, opts: &DaemonCliOpts) -> Result<(), String> {
                 log_path.display()
             ));
         }
-        if http_get_json(&addr, "/health").is_ok() {
-            let info = wf.read_daemon_info().unwrap_or(DaemonInfo {
-                pid: child_pid,
-                addr: addr.clone(),
-                url: format!("http://{addr}/"),
-                mcp_url: format!("http://{addr}/mcp"),
-                work_dir: wf.root().to_path_buf(),
-                state_dir: wf.state_dir(),
-                log_path: log_path.clone(),
-                started_at_ms: crate::session::now_unix_ms(),
-                version: env!("CARGO_PKG_VERSION").to_string(),
-            });
-            println!("nucleation daemon started");
-            print_daemon_summary(&info);
-            if opts.open_browser {
-                open_url(&format!("{}?view=overview", info.url))?;
+        if let Ok(health) = http_get_json(&addr, "/health") {
+            // Only accept the readiness probe if it came from the process we just
+            // spawned; otherwise another server may already be occupying `addr`.
+            if health.get("pid").and_then(Value::as_u64) == Some(u64::from(child_pid)) {
+                let info = wf.read_daemon_info().unwrap_or(DaemonInfo {
+                    pid: child_pid,
+                    addr: addr.clone(),
+                    url: format!("http://{addr}/"),
+                    mcp_url: format!("http://{addr}/mcp"),
+                    work_dir: wf.root().to_path_buf(),
+                    state_dir: wf.state_dir(),
+                    log_path: log_path.clone(),
+                    started_at_ms: crate::session::now_unix_ms(),
+                    version: env!("CARGO_PKG_VERSION").to_string(),
+                });
+                println!("nucleation daemon started");
+                print_daemon_summary(&info);
+                if opts.open_browser {
+                    open_url(&format!("{}?view=overview", info.url))?;
+                }
+                return Ok(());
             }
-            return Ok(());
         }
         std::thread::sleep(Duration::from_millis(100));
     }

@@ -110,7 +110,29 @@ fn build_library(
 ) -> Result<HardwareLibrary, String> {
     let mut library = HardwareLibrary::new();
 
-    // 1. Auto-discover all registered JS generators by their registered name.
+    // 0. Auto-discover reusable JS hardware tools stored in `<workfolder>/library/*.js`.
+    if let Some(lib_dir) = sessions.library_dir() {
+        if let Ok(entries) = std::fs::read_dir(&lib_dir) {
+            let mut files: Vec<std::path::PathBuf> = entries
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("js"))
+                .collect();
+            files.sort();
+            for path in files {
+                if let (Some(stem), Ok(code)) = (
+                    path.file_stem().and_then(|s| s.to_str()),
+                    std::fs::read_to_string(&path),
+                ) {
+                    if !stem.is_empty() && !stem.starts_with('.') {
+                        register_js_provider(&mut library, stem.to_string(), code, None);
+                    }
+                }
+            }
+        }
+    }
+
+    // 1. Auto-discover all registered JS generators by their registered name
+    //    (overrides any disk library tool of the same name for this session).
     for gen in sessions.list_generators() {
         register_js_provider(&mut library, gen.name, gen.code, None);
     }

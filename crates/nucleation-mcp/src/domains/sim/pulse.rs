@@ -120,15 +120,13 @@ pub(super) fn register(reg: &mut OpRegistry) {
                     for (v,p) in captures.iter_mut().zip(&a.probes){v.push(s.read_bus(&p.bus.pins).0)}
                 }
                 s.tick+=(a.warmup+a.horizon) as u64;
-                let cells=s.snapshot_cells();
-                let delta=compute_cell_delta(&s.last_cells,&cells,INLINE_PATCH_LIMIT);
-                s.last_cells=cells;
+                let (delta,blocks)=s.take_delta(INLINE_PATCH_LIMIT);
                 let watches=s.sample_watches();
                 if !watches.is_empty(){
                     if s.wave.len()>=1024{s.wave.remove(0);}
                     s.wave.push(json!({"tick":s.tick,"watches":watches}));
                 }
-                Ok((ws.revision,s.tick,watches,s.last_cells.len(),delta,captures))
+                Ok((ws.revision,s.tick,watches,blocks,delta,captures))
             })?;
             sessions.emit(WorkspaceEvent::SimStepped{id:ws_id.into(),tick,watches,changed_blocks:delta.changed_blocks,dirty_chunks:delta.dirty_chunks.clone()});
             if delta.changed_blocks>0{

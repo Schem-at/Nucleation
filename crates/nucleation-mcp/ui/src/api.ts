@@ -97,6 +97,12 @@ export async function shutdownDaemon(): Promise<{ status: string; pid: number }>
   });
 }
 
+export async function restartDaemon(): Promise<{ status: string; pid: number }> {
+  return fetchJson<{ status: string; pid: number }>("/api/daemon/restart", {
+    method: "POST",
+  });
+}
+
 export async function deleteWorkspace(workspaceId: string): Promise<{ closed: string }> {
   return fetchJson<{ closed: string }>(
     `/api/workspaces/${encodeURIComponent(workspaceId)}`,

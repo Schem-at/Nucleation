@@ -464,6 +464,64 @@ async fn handle_http(
                 )),
             }
         }
+        (Method::POST, "/api/daemon/restart") => {
+            if opts.shutdown_tx.is_none() {
+                return Ok(json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": "server does not support remote restart" }).to_string(),
+                    None,
+                ));
+            }
+            let Some(work_dir) = opts.work_dir.clone() else {
+                return Ok(json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": "server is running in ephemeral mode without a workfolder" })
+                        .to_string(),
+                    None,
+                ));
+            };
+            let exe = match std::env::current_exe() {
+                Ok(e) => e,
+                Err(e) => {
+                    return Ok(json_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({ "error": format!("resolve current executable: {e}") }).to_string(),
+                        None,
+                    ));
+                }
+            };
+            let mut cmd = std::process::Command::new(&exe);
+            if exe
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == "nucleation" || n == "nucleation.exe")
+            {
+                cmd.arg("mcp");
+            }
+            cmd.args(["daemon", "restart", "--work-dir"])
+                .arg(&work_dir)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            crate::daemon::configure_detached(&mut cmd);
+            match cmd.spawn() {
+                Ok(_) => Ok(json_response(
+                    StatusCode::OK,
+                    json!({
+                        "status": "restarting",
+                        "pid": std::process::id(),
+                        "workDir": work_dir.display().to_string()
+                    })
+                    .to_string(),
+                    None,
+                )),
+                Err(e) => Ok(json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": format!("spawn restart helper: {e}") }).to_string(),
+                    None,
+                )),
+            }
+        }
         (Method::POST, "/api/daemon/shutdown") => {
             if let Err(e) = server.sessions.persist_state() {
                 eprintln!("nucleation-mcp persist before shutdown error: {e}");

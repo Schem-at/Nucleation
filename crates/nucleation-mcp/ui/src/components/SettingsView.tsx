@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import {
   checkDaemonUpdate,
   getDaemonConfig,
+  restartDaemon,
   saveDaemonConfig,
   shutdownDaemon,
 } from "../api";
@@ -49,6 +50,7 @@ export function SettingsView({ daemon, onCopy, onToast, onRefresh }: SettingsVie
 
   const [confirmStop, setConfirmStop] = useState(false);
   const [stopping, setStopping] = useState(false);
+  const [restarting, setRestarting] = useState(false);
 
   const applyConfigToForm = useCallback((cfg: DaemonConfig) => {
     setAddr(cfg.addr ?? "127.0.0.1:2565");
@@ -126,6 +128,24 @@ export function SettingsView({ daemon, onCopy, onToast, onRefresh }: SettingsVie
     }
   };
 
+  const handleRestart = async () => {
+    if (restarting) return;
+    setRestarting(true);
+    try {
+      await restartDaemon();
+      setRestartNotice(false);
+      onToast("ok", "Restarting daemon… reconnecting shortly");
+      window.setTimeout(() => {
+        onRefresh();
+        void loadConfig();
+        setRestarting(false);
+      }, 2200);
+    } catch (err) {
+      onToast("err", err instanceof Error ? err.message : String(err));
+      setRestarting(false);
+    }
+  };
+
   const handleShutdown = async () => {
     if (!confirmStop) {
       setConfirmStop(true);
@@ -175,11 +195,22 @@ export function SettingsView({ daemon, onCopy, onToast, onRefresh }: SettingsVie
               <button type="button" className="nuc-btn" onClick={onRefresh}>
                 Refresh
               </button>
+              {daemon?.canShutdown && cfgResp?.persistent && (
+                <button
+                  type="button"
+                  className="nuc-btn"
+                  disabled={restarting || stopping}
+                  onClick={() => void handleRestart()}
+                  title="Flush workspaces and restart the daemon with the current config.json"
+                >
+                  {restarting ? "Restarting…" : "Restart Daemon"}
+                </button>
+              )}
               {daemon?.canShutdown && (
                 <button
                   type="button"
                   className={`nuc-btn ${confirmStop ? "active" : ""}`}
-                  disabled={stopping}
+                  disabled={stopping || restarting}
                   onClick={() => void handleShutdown()}
                   title="Flush workspaces to state/session.json and shut down the daemon"
                 >
@@ -266,17 +297,28 @@ export function SettingsView({ daemon, onCopy, onToast, onRefresh }: SettingsVie
           {restartNotice && (
             <div className="nuc-settings-banner ok">
               <span>
-                Settings saved. Restart the daemon from the menu bar / tray icon or run{" "}
-                <span className="nuc-settings-code">nucleation-mcp daemon restart</span> to apply
-                new bind address, exposure, or resource pack settings.
+                Settings saved. Restart the daemon to apply new bind address, exposure, or
+                resource pack settings.
               </span>
-              <button
-                type="button"
-                className="nuc-btn"
-                onClick={() => onCopy("restart command", "nucleation-mcp daemon restart")}
-              >
-                Copy Command
-              </button>
+              <div className="nuc-settings-actions-group">
+                {daemon?.canShutdown && cfgResp?.persistent && (
+                  <button
+                    type="button"
+                    className="nuc-btn active"
+                    disabled={restarting}
+                    onClick={() => void handleRestart()}
+                  >
+                    {restarting ? "Restarting…" : "Restart Daemon Now"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="nuc-btn"
+                  onClick={() => onCopy("restart command", "nucleation-mcp daemon restart")}
+                >
+                  Copy Command
+                </button>
+              </div>
             </div>
           )}
 

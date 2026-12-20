@@ -103,15 +103,13 @@ pub(super) fn register(reg: &mut OpRegistry) {
                         if step.stop_if == Some(value) {break;}
                     }
                 }
-                let cells=s.snapshot_cells();
-                let delta=compute_cell_delta(&s.last_cells,&cells,INLINE_PATCH_LIMIT);
-                s.last_cells=cells;
+                let (delta,blocks)=s.take_delta(INLINE_PATCH_LIMIT);
                 let watches=s.sample_watches();
                 if !watches.is_empty() {
                     if s.wave.len()>=1024 {s.wave.remove(0);}
                     s.wave.push(json!({"tick":s.tick,"watches":watches}));
                 }
-                Ok((ws.revision,s.tick,samples,completed,failure,watches,s.last_cells.len(),delta))
+                Ok((ws.revision,s.tick,samples,completed,failure,watches,blocks,delta))
             })?;
             sessions.emit(WorkspaceEvent::SimStepped {
                 id:ws_id.into(),tick,watches,

@@ -115,9 +115,12 @@ pub struct LiveSimState {
     pub tick: u64,
     pub watches: BTreeMap<String, Vec<[i32; 3]>>,
     pub wave: Vec<Value>,
-    /// Last broadcast world snapshot (workspace coords -> blockstate) used to compute
-    /// progressive `BlocksDelta` patches after `sim.step` / `sim.poke` / `sim.set_bus`.
-    pub last_cells: BTreeMap<Point, String>,
+    /// Last broadcast dense `StateId` buffer + bounds used to compute progressive
+    /// `BlocksDelta` patches in O(changed_blocks) with zero heap String allocations
+    /// for unchanged cells.
+    pub last_bounds: mc_tick::Bounds,
+    pub last_states: Vec<mc_tick::StateId>,
+    pub last_non_air: usize,
 }
 
 /// Inline block patch formatted to feed directly into OpenSchematic's
@@ -394,6 +397,155 @@ impl LiveSimState {
             }
         }
         cells
+    }
+
+    /// Construct a new [`LiveSimState`] capturing the initial dense `StateId` slice
+    /// without allocating per-block descriptor strings.
+    pub fn new(
+        sim: Simulation,
+        offset: (i32, i32, i32),
+        watches: BTreeMap<String, Vec<[i32; 3]>>,
+    ) -> Self {
+        let last_bounds = sim.world().bounds();
+        let last_states = sim.world().raw_states().to_vec();
+        let last_non_air = sim.world().non_air_count();
+        Self {
+            #[cfg(feature = "redstone-jit")]
+            compiled: Default::default(),
+            sim,
+            offset,
+            tick: 0,
+            watches,
+            wave: Vec::new(),
+            last_bounds,
+            last_states,
+            last_non_air,
+        }
+    }
+
+    /// Compute the progressive [`CellDelta`] since the previous broadcast directly
+    /// against `mc-tick`'s dense `StateId` slice and advance the cached snapshot
+    /// in place. Returns `(delta, non_air_block_count)`.
+    pub fn take_delta(&mut self, inline_limit: usize) -> (CellDelta, usize) {
+        use mc_tick::StateId;
+
+        let world = self.sim.world();
+        let reg = self.sim.registry();
+        let cur_bounds = world.bounds();
+        let cur_states = world.raw_states();
+        let (ox, oy, oz) = self.offset;
+
+        let mut dirty = BTreeSet::new();
+        let mut patches = Vec::new();
+        let mut changed = 0usize;
+        let mut truncated = false;
+
+        let push_patch = |x: i32,
+                          y: i32,
+                          z: i32,
+                          sid: StateId,
+                          patches: &mut Vec<BlockPatchEntry>,
+                          truncated: &mut bool| {
+            if *truncated {
+                return;
+            }
+            if patches.len() < inline_limit {
+                if sid == StateId::AIR {
+                    patches.push(BlockPatchEntry {
+                        x,
+                        y,
+                        z,
+                        name: None,
+                        properties: BTreeMap::new(),
+                    });
+                } else if let Some(desc) = reg.descriptor(sid) {
+                    if desc == "minecraft:air" {
+                        patches.push(BlockPatchEntry {
+                            x,
+                            y,
+                            z,
+                            name: None,
+                            properties: BTreeMap::new(),
+                        });
+                    } else {
+                        let (name, properties) = parse_block_state_parts(desc);
+                        patches.push(BlockPatchEntry {
+                            x,
+                            y,
+                            z,
+                            name,
+                            properties,
+                        });
+                    }
+                }
+            } else {
+                *truncated = true;
+                patches.clear();
+            }
+        };
+
+        if cur_bounds == self.last_bounds && cur_states.len() == self.last_states.len() {
+            for (idx, (old, &new)) in self.last_states.iter_mut().zip(cur_states.iter()).enumerate()
+            {
+                if *old == new {
+                    continue;
+                }
+                if *old != StateId::AIR {
+                    self.last_non_air = self.last_non_air.saturating_sub(1);
+                }
+                if new != StateId::AIR {
+                    self.last_non_air += 1;
+                }
+                *old = new;
+                if let Some(pos) = cur_bounds.position_of(idx) {
+                    let (x, y, z) = (pos.x + ox, pos.y + oy, pos.z + oz);
+                    changed += 1;
+                    dirty.insert(chunk_of(x, y, z));
+                    push_patch(x, y, z, new, &mut patches, &mut truncated);
+                }
+            }
+        } else {
+            // World bounds expanded (e.g. a flying machine moved outside initial bounds).
+            for (idx, &new) in cur_states.iter().enumerate() {
+                if let Some(pos) = cur_bounds.position_of(idx) {
+                    let old = self
+                        .last_bounds
+                        .index(pos)
+                        .and_then(|i| self.last_states.get(i).copied())
+                        .unwrap_or(StateId::AIR);
+                    if old != new {
+                        let (x, y, z) = (pos.x + ox, pos.y + oy, pos.z + oz);
+                        changed += 1;
+                        dirty.insert(chunk_of(x, y, z));
+                        push_patch(x, y, z, new, &mut patches, &mut truncated);
+                    }
+                }
+            }
+            for (idx, &old) in self.last_states.iter().enumerate() {
+                if old == StateId::AIR {
+                    continue;
+                }
+                if let Some(pos) = self.last_bounds.position_of(idx) {
+                    if cur_bounds.index(pos).is_none() {
+                        let (x, y, z) = (pos.x + ox, pos.y + oy, pos.z + oz);
+                        changed += 1;
+                        dirty.insert(chunk_of(x, y, z));
+                        push_patch(x, y, z, StateId::AIR, &mut patches, &mut truncated);
+                    }
+                }
+            }
+            self.last_bounds = cur_bounds;
+            self.last_states = cur_states.to_vec();
+            self.last_non_air = world.non_air_count();
+        }
+
+        let delta = CellDelta {
+            changed_blocks: changed,
+            dirty_chunks: dirty.into_iter().collect(),
+            truncated,
+            set_blocks: if truncated { None } else { Some(patches) },
+        };
+        (delta, self.last_non_air)
     }
 
     /// Snapshot the live post-tick simulation cells back into a `UniversalSchematic`
@@ -1457,6 +1609,17 @@ impl SessionManager {
 
     pub fn state_dir(&self) -> Option<&Path> {
         self.state_dir.as_deref()
+    }
+
+    /// Return `<workfolder>/library` when this server is backed by a fixed
+    /// Nucleation workfolder (`<workfolder>/state`).
+    pub fn library_dir(&self) -> Option<PathBuf> {
+        let state = self.state_dir.as_deref()?;
+        if state.file_name().and_then(|n| n.to_str()) == Some("state") {
+            Some(state.parent()?.join("library"))
+        } else {
+            None
+        }
     }
 
     /// Atomically persist all workspaces, checkpoints, dependencies, and notes to

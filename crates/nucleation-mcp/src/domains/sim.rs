@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use crate::domains::{parse_p3, parse_p3_list};
 use crate::registry::{OpRegistry, OpSpec};
 use crate::session::{
-    compute_cell_delta, LiveSimState, SessionManager, WorkspaceEvent, INLINE_PATCH_LIMIT,
+    LiveSimState, SessionManager, WorkspaceEvent, INLINE_PATCH_LIMIT,
 };
 
 fn load_sim_into_workspace(
@@ -85,17 +85,7 @@ fn load_sim_into_workspace(
             .as_ref()
             .map(|s| s.watches.clone())
             .unwrap_or_default();
-        let mut state = LiveSimState {
-            #[cfg(feature = "redstone-jit")]
-            compiled: Default::default(),
-            sim,
-            offset: lo,
-            tick: 0,
-            watches: prev_watches,
-            wave: Vec::new(),
-            last_cells: std::collections::BTreeMap::new(),
-        };
-        state.last_cells = state.snapshot_cells();
+        let state = LiveSimState::new(sim, lo, prev_watches);
         let watches = state.sample_watches();
         ws.sim = Some(state);
         ws.sim_dirty = false;
@@ -210,10 +200,7 @@ pub fn register(reg: &mut OpRegistry) {
                     .ok_or("simulation not loaded; call `sim.load` first")?;
                 s.sim.run(ticks);
                 s.tick += ticks;
-                let now_cells = s.snapshot_cells();
-                let delta = compute_cell_delta(&s.last_cells, &now_cells, INLINE_PATCH_LIMIT);
-                let blocks = now_cells.len();
-                s.last_cells = now_cells;
+                let (delta, blocks) = s.take_delta(INLINE_PATCH_LIMIT);
                 let w = s.sample_watches();
                 if !w.is_empty() {
                     if s.wave.len() >= 1024 {
@@ -313,10 +300,7 @@ pub fn register(reg: &mut OpRegistry) {
                     }
                 }
                 let watches = s.sample_watches();
-                let now_cells = s.snapshot_cells();
-                let delta = compute_cell_delta(&s.last_cells, &now_cells, INLINE_PATCH_LIMIT);
-                let blocks = now_cells.len();
-                s.last_cells = now_cells;
+                let (delta, blocks) = s.take_delta(INLINE_PATCH_LIMIT);
                 let tick = s.tick;
                 let ticks_run = s.tick - start_tick;
                 let quiescent = s.sim.is_quiescent();
@@ -409,10 +393,7 @@ pub fn register(reg: &mut OpRegistry) {
                 }
                 let after = s.block(x, y, z).to_string();
                 let bit = s.read_bit(x, y, z);
-                let now_cells = s.snapshot_cells();
-                let delta = compute_cell_delta(&s.last_cells, &now_cells, INLINE_PATCH_LIMIT);
-                let blocks = now_cells.len();
-                s.last_cells = now_cells;
+                let (delta, blocks) = s.take_delta(INLINE_PATCH_LIMIT);
                 Ok((ws.revision, after, bit, delta, blocks))
             })
             .map(|(rev, after, bit, delta, blocks)| {
@@ -480,10 +461,7 @@ pub fn register(reg: &mut OpRegistry) {
                 }
                 let p_arr: Vec<[i32; 3]> = pins.iter().map(|&(x, y, z)| [x, y, z]).collect();
                 let (actual, _) = s.read_bus(&p_arr);
-                let now_cells = s.snapshot_cells();
-                let delta = compute_cell_delta(&s.last_cells, &now_cells, INLINE_PATCH_LIMIT);
-                let blocks = now_cells.len();
-                s.last_cells = now_cells;
+                let (delta, blocks) = s.take_delta(INLINE_PATCH_LIMIT);
                 let tick = s.tick;
                 Ok((ws.revision, toggled, actual, tick, delta, blocks))
             })

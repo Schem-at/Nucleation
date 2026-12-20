@@ -242,5 +242,114 @@ fn daemon_cli_start_status_windows_config_and_stop() {
     let help = String::from_utf8_lossy(&out.stdout);
     assert!(help.contains("nucleation-mcp tray"), "{help}");
 
+    // 7. daemon start fails fast when another listener already holds the target port
+    let occupied = StdTcpListener::bind("127.0.0.1:0").unwrap();
+    let busy_addr = occupied.local_addr().unwrap().to_string();
+    let out = Command::new(bin)
+        .args(["daemon", "start", "--work-dir", &wd, "--addr", &busy_addr])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "expected daemon start to fail when port is occupied; stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    drop(occupied);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn workfolder_library_js_auto_discovers_custom_register_in_hdl_synth() {
+    use nucleation_mcp::protocol::JsonRpcRequest;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "nucleation-library-synth-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let wf = WorkFolder::new(&tmp);
+    wf.ensure_dirs().unwrap();
+
+    // Drop a minimal custom register generator into `<workfolder>/library/register.js`.
+    std::fs::write(
+        wf.library_dir().join("register.js"),
+        r#"
+const width = Math.max(1, Number((params.inputs && params.inputs.d) || params.width || 1));
+const cells = [];
+const put = (x, y, z, state) => cells.push({ pos: [x, y, z], state });
+const d = [];
+const q = [];
+for (let b = 0; b < width; b++) {
+  const x = b * 2;
+  put(x, 0, 0, "minecraft:smooth_stone");
+  put(x, 0, 1, "minecraft:smooth_stone");
+  put(x, 0, 2, "minecraft:smooth_stone");
+  put(x, 1, 0, "minecraft:lever[face=floor,facing=south,powered=false]");
+  put(x, 1, 1, "minecraft:repeater[facing=north,delay=1,locked=false,powered=false]");
+  put(x, 1, 2, "minecraft:redstone_wire");
+  d.push([x, 1, 0]);
+  q.push([x, 1, 2]);
+}
+return { cells, inputs: { d }, outputs: { q } };
+"#,
+    )
+    .unwrap();
+
+    let server = McpServer::new(ServerConfig {
+        state_dir: Some(wf.state_dir()),
+        ..Default::default()
+    });
+    assert_eq!(server.sessions.library_dir(), Some(wf.library_dir()));
+
+    let call = |id: u64, name: &str, arguments: Value| {
+        let srv = &server;
+        let name = name.to_string();
+        async move {
+            let resp = srv
+                .handle_request(JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(serde_json::json!(id)),
+                    method: "tools/call".into(),
+                    params: Some(serde_json::json!({ "name": name, "arguments": arguments })),
+                })
+                .await
+                .unwrap();
+            let res = resp.result.expect("missing result");
+            assert_ne!(res.get("isError").and_then(Value::as_bool), Some(true), "{res}");
+            res.get("structuredContent").cloned().expect("structuredContent")
+        }
+    };
+
+    call(
+        1,
+        "workspace",
+        serde_json::json!({ "action": "create", "id": "lib_synth_ws", "kind": "hdl" }),
+    )
+    .await;
+
+    let blif = "\
+.model reg2
+.inputs d[0] d[1]
+.outputs q[0] q[1]
+.latch d[0] q[0] 0
+.latch d[1] q[1] 0
+.end
+";
+    let body = call(
+        2,
+        "run",
+        serde_json::json!({
+            "workspace": "lib_synth_ws",
+            "op": "hdl.plan_synth",
+            "args": { "blif": blif, "policy": "custom_only" }
+        }),
+    )
+    .await;
+    assert_eq!(body["allowed"], true, "{body}");
+    assert_eq!(body["uses_default_synthesis"], false, "{body}");
+    assert_eq!(body["custom_instances"].as_array().map(Vec::len), Some(1), "{body}");
+    assert_eq!(body["default_synthesized"].as_array().map(Vec::len), Some(0), "{body}");
+    assert_eq!(body["drc_clean"], true, "{body}");
+
     let _ = std::fs::remove_dir_all(&tmp);
 }
