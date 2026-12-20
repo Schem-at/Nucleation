@@ -6,13 +6,24 @@
 //! all `redstone_wire` networks at compile time into flat CSR fan-in/fan-out
 //! edges over only the stateful gates.
 //!
-//! Unlike [`crate::Circuit`] (settled combinational) or [`crate::Clocked`]
-//! (single external clock), [`TickGraph`] preserves full tick-by-tick timing,
-//! internal clock oscillators, pipelined stages, and data-dependent register
-//! write-enable locks — making it suitable for full Minecraft CPUs (e.g.
-//! 930k-block pipelined RISC-V processors).
+//! Compile-time optimization passes:
+//! 1. **Wire elimination** via 14-step backward dust BFS matching `mc-tick`'s
+//!    `VanillaRules` (including one-way glass/top-slab staircases).
+//! 2. **Fixed-point constant folding** folding static barrel ROM comparators,
+//!    permanently locked repeaters, and constant-driven gates into downstream
+//!    `rear_const`/`side_const` while preserving `read_pos()` for every gate.
+//! 3. **BFS cache-locality reordering** grouping interacting gates into adjacent
+//!    IDs inside 16-byte aligned [`HotNode`]s with inline 1-edge fast paths and
+//!    a shared immutable `Arc<TickTopology>`.
+//!
+//! Runtime engine:
+//! - L1-resident 1-bit `scheduled` bitset + 32-slot × 4-priority zero-allocation
+//!   timing wheel with `u32` occupied-slot bitmask fast-forwarding over empty
+//!   ticks (e.g. odd ticks when all gates have even delays).
+//! - Direct deduplicated fanout notification (zero `dirty_stamp` / buffer pass).
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use mc_tick::behaviour::ComparatorOutputs;
 use mc_tick::{
@@ -30,6 +41,18 @@ const PRIO_EXTREMELY_HIGH: usize = 0;
 const PRIO_VERY_HIGH: usize = 1;
 const PRIO_HIGH: usize = 2;
 const PRIO_NORMAL: usize = 3;
+
+const KIND_REPEATER: u32 = 0;
+const KIND_COMPARATOR: u32 = 1;
+const KIND_TORCH: u32 = 2;
+const KIND_LAMP: u32 = 3;
+const KIND_LEVER: u32 = 4;
+const KIND_BUTTON: u32 = 5;
+
+const META_PRIO_BIT: u32 = 1 << 3;
+const META_SUBTRACT_BIT: u32 = 1 << 4;
+const META_CONTAINER_BIT: u32 = 1 << 5;
+const LEN_OVERFLOW: u32 = 255;
 
 /// Compact node kind inside a compiled [`TickGraph`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,7 +88,7 @@ pub struct TickEdge {
     pub loss: u8,
 }
 
-/// Static compiled metadata for one stateful redstone gate.
+/// Static compiled metadata for one active stateful redstone gate.
 #[derive(Debug, Clone, Copy)]
 pub struct TickNode {
     pub pos: Pos,
@@ -80,38 +103,111 @@ pub struct TickNode {
     pub fanout_len: u32,
 }
 
-/// Compiled static redstone tick-graph with an event-driven O(active_gates)
-/// timing-wheel CPU runtime.
-#[derive(Clone)]
-pub struct TickGraph {
+/// 16-byte cache-aligned hot node representation (4 nodes per 64B cache line).
+///
+/// When `rear_len == 1` (or `side_len == 1`), `rear_ref` (or `side_ref`) stores
+/// the packed edge `(src << 4) | loss` inline so the common 1-input gate path
+/// avoids touching `rear_edges_packed` / `side_edges_packed` altogether.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Default)]
+struct HotNode {
+    /// bits 0..3: kind
+    /// bit 3: prioritize
+    /// bit 4: subtract (Comparator)
+    /// bit 5: has_container (Comparator)
+    /// bits 6..8: delay_idx (Repeater: delay = (idx+1)*2; Button: 0=20, 1=30)
+    /// bits 8..12: rear_const (0..=15)
+    /// bits 12..16: side_const (0..=15)
+    /// bits 16..24: rear_len (0..=254, 255 = overflow lookup)
+    /// bits 24..32: side_len (0..=254, 255 = overflow lookup)
+    meta: u32,
+    rear_ref: u32,
+    side_ref: u32,
+    fanout_start: u32,
+}
+
+/// Reference from any original schematic gate position to either an active
+/// dynamic node or a compile-time folded constant value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateRef {
+    Active(u32),
+    Constant(u8),
+}
+
+/// Immutable compiled graph shared via `Arc` across cloned / parallel instances.
+struct TickTopology {
+    /// Length `N + 1` (last entry is a sentinel holding `fanout_start = fanout.len()`).
+    hot_nodes: Vec<HotNode>,
+    /// Packed `(src << 4) | loss` rear edges (4 bytes each).
+    rear_edges_packed: Vec<u32>,
+    /// Packed `(src << 4) | loss` side edges (4 bytes each).
+    side_edges_packed: Vec<u32>,
+    /// Deduplicated fanout CSR target node IDs.
+    fanout: Vec<u32>,
+    /// Comparator container overrides `(direct, through)` where `255` = `None`.
+    containers: FxHashMap<u32, (u8, u8)>,
+    /// Overflow edge lengths for rare nodes with >= 255 rear or side edges.
+    overflow_rear_len: FxHashMap<u32, u32>,
+    overflow_side_len: FxHashMap<u32, u32>,
+    /// Packed initial node state: `output(4b) | (locked << 4)`.
+    initial_state: Vec<u8>,
+
+    // Inspection / GPU-upload metadata
     nodes: Vec<TickNode>,
-    pos_to_id: FxHashMap<Pos, u32>,
     rear_edges: Vec<TickEdge>,
     side_edges: Vec<TickEdge>,
-    fanout: Vec<u32>,
-    initial_output: Vec<u8>,
-    initial_locked: Vec<u8>,
+    pos_to_gate: FxHashMap<Pos, GateRef>,
+    all_gates: Vec<(Pos, GateRef)>,
+    folded_constants: usize,
+}
 
-    // Live runtime state
+/// Compiled static redstone tick-graph with an L1-hot event-driven timing-wheel
+/// CPU runtime and `Arc`-shared topology for zero-copy multi-core cloning.
+pub struct TickGraph {
+    topo: Arc<TickTopology>,
+
+    // Live mutable per-instance runtime state (compact, cache-resident)
     tick: u64,
-    output: Vec<u8>,
-    locked: Vec<u8>,
-    scheduled_tick: Vec<u64>,
-    wheel: Vec<[Vec<u32>; 4]>,
+    /// `state[id] = (output & 15) | (locked << 4)`
+    state: Vec<u8>,
+    /// 1-bit-per-node scheduled bitset (`ceil(N / 64)` words; fits in L1 cache).
+    scheduled: Vec<u64>,
+    /// 32-slot × 4-priority ring-buffer timing wheel.
+    wheel: [[Vec<u32>; 4]; WHEEL_SIZE],
+    /// Bit `s` is 1 iff slot `s` has at least one scheduled node.
+    wheel_mask: u32,
+    /// Bit `p` of `prio_mask[s]` is 1 iff `wheel[s][p]` is non-empty.
+    prio_mask: [u8; WHEEL_SIZE],
     pending_count: usize,
-    dirty_buf: Vec<u32>,
-    dirty_stamp: Vec<u32>,
-    stamp: u32,
+    /// Reusable scratch buffer swapped with wheel buckets (zero heap allocs in `step`).
+    scratch: Vec<u32>,
     total_updates: u64,
+}
+
+impl Clone for TickGraph {
+    fn clone(&self) -> Self {
+        Self {
+            topo: Arc::clone(&self.topo),
+            tick: self.tick,
+            state: self.state.clone(),
+            scheduled: self.scheduled.clone(),
+            wheel: self.wheel.clone(),
+            wheel_mask: self.wheel_mask,
+            prio_mask: self.prio_mask,
+            pending_count: self.pending_count,
+            scratch: Vec::with_capacity(self.scratch.capacity().min(256)),
+            total_updates: self.total_updates,
+        }
+    }
 }
 
 impl TickGraph {
     /// Extract and compile a [`TickGraph`] from any static-topology [`Simulation`].
     ///
     /// All dynamic gates (`repeater`, `comparator`, `redstone_torch`,
-    /// `redstone_wall_torch`, `redstone_lamp`, `lever`, `*_button`) become nodes;
-    /// all `redstone_wire` networks and constant sources (`redstone_block`,
-    /// `barrel`, `composter`, etc.) are folded away at compile time.
+    /// `redstone_wall_torch`, `redstone_lamp`, `lever`, `*_button`) are extracted,
+    /// all `redstone_wire` networks are eliminated, constant gates are folded,
+    /// and remaining active nodes are BFS-reordered for cache locality.
     pub fn compile(sim: &Simulation) -> Result<Self, CompileError> {
         if !sim.minecarts().is_empty()
             || !sim.entity_bodies().is_empty()
@@ -122,29 +218,54 @@ impl TickGraph {
         extract_tick_graph(sim)
     }
 
-    /// Number of dynamic stateful gates in the compiled graph (all wires folded away).
+    /// Number of active dynamic gates after compile-time constant folding.
     pub fn node_count(&self) -> usize {
-        self.nodes.len()
+        self.topo.nodes.len()
+    }
+
+    /// Number of gates folded away as compile-time constants.
+    pub fn folded_constant_count(&self) -> usize {
+        self.topo.folded_constants
+    }
+
+    /// Total number of gates in the original schematic (active + folded constants).
+    pub fn total_gate_count(&self) -> usize {
+        self.topo.all_gates.len()
+    }
+
+    /// Every original gate `(pos, GateRef)` for full-schematic inspection/verification.
+    pub fn all_gates(&self) -> &[(Pos, GateRef)] {
+        &self.topo.all_gates
     }
 
     /// Total number of rear + side fan-in edges in the compiled CSR graph.
     pub fn edge_count(&self) -> usize {
-        self.rear_edges.len() + self.side_edges.len()
+        self.topo.rear_edges.len() + self.topo.side_edges.len()
     }
 
-    /// Read-only access to the compiled node table (also consumed by `GpuTickGraph`).
+    /// Read-only access to the active node metadata table (also consumed by `GpuTickGraph`).
     pub fn nodes(&self) -> &[TickNode] {
-        &self.nodes
+        &self.topo.nodes
     }
 
     /// Read-only rear fan-in CSR edges.
     pub fn rear_edges(&self) -> &[TickEdge] {
-        &self.rear_edges
+        &self.topo.rear_edges
     }
 
     /// Read-only side fan-in CSR edges.
     pub fn side_edges(&self) -> &[TickEdge] {
-        &self.side_edges
+        &self.topo.side_edges
+    }
+
+    /// Read-only deduplicated fanout CSR target node IDs.
+    pub fn fanout(&self) -> &[u32] {
+        &self.topo.fanout
+    }
+
+    /// Packed live state slice (`state[id] = output(4b) | (locked << 4)`).
+    pub fn packed_states(&self) -> &[u8] {
+        &self.state
     }
 
     /// Current simulated game tick.
@@ -162,43 +283,62 @@ impl TickGraph {
         self.pending_count == 0
     }
 
-    /// Look up the compiled node ID at world-local `pos`.
+    /// Look up the compiled active node ID at world-local `pos` (`None` if folded constant or absent).
     pub fn node_at(&self, pos: Pos) -> Option<u32> {
-        self.pos_to_id.get(&pos).copied()
+        match self.topo.pos_to_gate.get(&pos).copied()? {
+            GateRef::Active(id) => Some(id),
+            GateRef::Constant(_) => None,
+        }
     }
 
-    /// Read the current output signal strength (`0..=15`) of node `id` (or `0/1` for lamps).
+    /// Read the current output signal strength (`0..=15`) of active node `id`.
     #[inline]
     pub fn output_of(&self, id: u32) -> u8 {
-        self.output[id as usize]
+        self.state[id as usize] & 15
     }
 
-    /// Current output slice across all nodes.
-    pub fn outputs(&self) -> &[u8] {
-        &self.output
+    /// Read the current locked flag (`0` or `1`) of active node `id`.
+    #[inline]
+    pub fn locked_of(&self, id: u32) -> u8 {
+        (self.state[id as usize] >> 4) & 1
     }
 
-    /// Current locked flags (`0` or `1`) across all nodes.
-    pub fn locked_flags(&self) -> &[u8] {
-        &self.locked
-    }
-
-    /// Read the current output signal (`0..=15`) at a gate position.
+    /// Read the current output signal (`0..=15`) at any gate position (active or folded constant).
+    #[inline]
     pub fn read_pos(&self, pos: Pos) -> Option<u8> {
-        self.pos_to_id.get(&pos).map(|&id| self.output[id as usize])
+        match self.topo.pos_to_gate.get(&pos).copied()? {
+            GateRef::Active(id) => Some(self.state[id as usize] & 15),
+            GateRef::Constant(v) => Some(v),
+        }
     }
 
-    /// Restore all nodes to their compiled initial state at tick 0.
+    /// Read the current output signal (`0..=15`) from a [`GateRef`].
+    #[inline]
+    pub fn read_gate(&self, g: GateRef) -> u8 {
+        match g {
+            GateRef::Active(id) => self.state[id as usize] & 15,
+            GateRef::Constant(v) => v,
+        }
+    }
+
+    /// Restore all active nodes to their compiled initial state at tick 0.
     pub fn reset(&mut self) {
         self.tick = 0;
-        self.output.copy_from_slice(&self.initial_output);
-        self.locked.copy_from_slice(&self.initial_locked);
-        self.scheduled_tick.fill(u64::MAX);
-        for slot in &mut self.wheel {
-            for bucket in slot.iter_mut() {
-                bucket.clear();
+        self.state.copy_from_slice(&self.topo.initial_state);
+        self.scheduled.fill(0);
+        let mut wm = self.wheel_mask;
+        while wm != 0 {
+            let s = wm.trailing_zeros() as usize;
+            wm &= wm - 1;
+            let mut pm = self.prio_mask[s];
+            while pm != 0 {
+                let p = pm.trailing_zeros() as usize;
+                pm &= pm - 1;
+                self.wheel[s][p].clear();
             }
+            self.prio_mask[s] = 0;
         }
+        self.wheel_mask = 0;
         self.pending_count = 0;
         self.total_updates = 0;
     }
@@ -206,95 +346,195 @@ impl TickGraph {
     /// Toggle a lever or press a button at `pos`, immediately notifying downstream gates
     /// just like `Simulation::use_block(pos)`.
     pub fn use_block(&mut self, pos: Pos) -> Result<(), CompileError> {
-        let Some(&id) = self.pos_to_id.get(&pos) else {
+        let Some(id) = self.node_at(pos) else {
             return Err(CompileError::InvalidPin(format!(
                 "no interactive lever or button at {pos:?}"
             )));
         };
         let idx = id as usize;
-        match self.nodes[idx].kind {
-            TickNodeKind::Lever => {
-                self.output[idx] = if self.output[idx] == 0 { 15 } else { 0 };
+        let meta = self.topo.hot_nodes[idx].meta;
+        match meta & 7 {
+            KIND_LEVER => {
+                let cur = self.state[idx] & 15;
+                self.state[idx] = if cur == 0 { 15 } else { 0 };
                 self.total_updates += 1;
                 self.notify_fanout(id);
                 Ok(())
             }
-            TickNodeKind::Button { duration } => {
-                if self.output[idx] == 0 {
-                    self.output[idx] = 15;
+            KIND_BUTTON => {
+                if (self.state[idx] & 15) == 0 {
+                    let duration = if ((meta >> 6) & 3) == 0 { 20u64 } else { 30u64 };
+                    self.state[idx] = 15;
                     self.total_updates += 1;
-                    self.schedule(id, u64::from(duration), PRIO_NORMAL);
+                    self.schedule(id, duration, PRIO_NORMAL);
                     self.notify_fanout(id);
                 }
                 Ok(())
             }
-            other => Err(CompileError::InvalidPin(format!(
-                "block at {pos:?} is {other:?}, not a lever or button"
+            _ => Err(CompileError::InvalidPin(format!(
+                "block at {pos:?} is {:?}, not a lever or button",
+                self.topo.nodes[idx].kind
             ))),
         }
     }
 
-    #[inline]
-    fn eval_rear(&self, n: &TickNode) -> u8 {
-        let mut v = n.rear_const;
-        if v == 15 || n.rear_len == 0 {
-            return v;
+    /// Run `actions_per_instance.len()` independent copies of this compiled graph
+    /// in parallel across available CPU cores, sharing the immutable `Arc<TickTopology>`.
+    pub fn run_batch_parallel(
+        &self,
+        actions_per_instance: &[&[Pos]],
+        ticks: u64,
+    ) -> Result<Vec<TickGraph>, CompileError> {
+        if actions_per_instance.is_empty() {
+            return Ok(Vec::new());
         }
-        let start = n.rear_start as usize;
-        let end = start + n.rear_len as usize;
-        for e in &self.rear_edges[start..end] {
-            let s = self.output[e.src as usize].saturating_sub(e.loss);
-            if s > v {
-                v = s;
-                if v == 15 {
-                    break;
-                }
+        let mut instances: Vec<TickGraph> = Vec::with_capacity(actions_per_instance.len());
+        for &acts in actions_per_instance {
+            let mut g = self.clone();
+            for &pos in acts {
+                g.use_block(pos)?;
             }
+            instances.push(g);
         }
-        v
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(instances.len());
+        if workers <= 1 {
+            for g in &mut instances {
+                g.run(ticks);
+            }
+            return Ok(instances);
+        }
+        let chunk = instances.len().div_ceil(workers);
+        std::thread::scope(|s| {
+            for slice in instances.chunks_mut(chunk) {
+                s.spawn(move || {
+                    for g in slice {
+                        g.run(ticks);
+                    }
+                });
+            }
+        });
+        Ok(instances)
     }
 
-    #[inline]
-    fn eval_side(&self, n: &TickNode) -> u8 {
-        let mut v = n.side_const;
-        if v == 15 || n.side_len == 0 {
-            return v;
-        }
-        let start = n.side_start as usize;
-        let end = start + n.side_len as usize;
-        for e in &self.side_edges[start..end] {
-            let s = self.output[e.src as usize].saturating_sub(e.loss);
-            if s > v {
-                v = s;
-                if v == 15 {
-                    break;
-                }
-            }
-        }
-        v
+    #[inline(always)]
+    fn is_scheduled(&self, idx: usize) -> bool {
+        (unsafe { *self.scheduled.get_unchecked(idx >> 6) } >> (idx & 63)) & 1 != 0
     }
 
-    #[inline]
-    fn comparator_target(&self, n: &TickNode, subtract: bool, c_dir: Option<u8>, c_thr: Option<u8>) -> u8 {
-        let mut rear = if let Some(a) = c_dir {
-            a
+    #[inline(always)]
+    fn set_scheduled(&mut self, idx: usize) {
+        unsafe {
+            *self.scheduled.get_unchecked_mut(idx >> 6) |= 1u64 << (idx & 63);
+        }
+    }
+
+    #[inline(always)]
+    fn clear_scheduled(&mut self, idx: usize) {
+        unsafe {
+            *self.scheduled.get_unchecked_mut(idx >> 6) &= !(1u64 << (idx & 63));
+        }
+    }
+
+    #[inline(always)]
+    fn eval_rear(&self, idx: usize, hn: &HotNode) -> u8 {
+        let m = hn.meta;
+        let mut v = ((m >> 8) & 15) as u8;
+        let rlen = (m >> 16) & 255;
+        if v == 15 || rlen == 0 {
+            return v;
+        }
+        if rlen == 1 {
+            let e = hn.rear_ref;
+            let src = (e >> 4) as usize;
+            let loss = (e & 15) as u8;
+            let s = (unsafe { *self.state.get_unchecked(src) } & 15).saturating_sub(loss);
+            return if s > v { s } else { v };
+        }
+        let len = if rlen < LEN_OVERFLOW {
+            rlen as usize
         } else {
-            let r = self.eval_rear(n);
-            if r < 15 {
-                if let Some(a) = c_thr {
-                    a
+            self.topo.overflow_rear_len[&(idx as u32)] as usize
+        };
+        let start = hn.rear_ref as usize;
+        let edges = unsafe { self.topo.rear_edges_packed.get_unchecked(start..start + len) };
+        let state = &self.state;
+        for &e in edges {
+            let src = (e >> 4) as usize;
+            let loss = (e & 15) as u8;
+            let s = (unsafe { *state.get_unchecked(src) } & 15).saturating_sub(loss);
+            if s > v {
+                v = s;
+                if v == 15 {
+                    break;
+                }
+            }
+        }
+        v
+    }
+
+    #[inline(always)]
+    fn eval_side(&self, idx: usize, hn: &HotNode) -> u8 {
+        let m = hn.meta;
+        let mut v = ((m >> 12) & 15) as u8;
+        let slen = m >> 24;
+        if v == 15 || slen == 0 {
+            return v;
+        }
+        if slen == 1 {
+            let e = hn.side_ref;
+            let src = (e >> 4) as usize;
+            let loss = (e & 15) as u8;
+            let s = (unsafe { *self.state.get_unchecked(src) } & 15).saturating_sub(loss);
+            return if s > v { s } else { v };
+        }
+        let len = if slen < LEN_OVERFLOW {
+            slen as usize
+        } else {
+            self.topo.overflow_side_len[&(idx as u32)] as usize
+        };
+        let start = hn.side_ref as usize;
+        let edges = unsafe { self.topo.side_edges_packed.get_unchecked(start..start + len) };
+        let state = &self.state;
+        for &e in edges {
+            let src = (e >> 4) as usize;
+            let loss = (e & 15) as u8;
+            let s = (unsafe { *state.get_unchecked(src) } & 15).saturating_sub(loss);
+            if s > v {
+                v = s;
+                if v == 15 {
+                    break;
+                }
+            }
+        }
+        v
+    }
+
+    #[inline(always)]
+    fn comparator_target(&self, idx: usize, hn: &HotNode) -> u8 {
+        let m = hn.meta;
+        let mut rear = if (m & META_CONTAINER_BIT) != 0 {
+            let (c_dir, c_thr) = self.topo.containers[&(idx as u32)];
+            if c_dir < 16 {
+                c_dir
+            } else {
+                let r = self.eval_rear(idx, hn);
+                if r < 15 && c_thr < 16 {
+                    c_thr
                 } else {
                     r
                 }
-            } else {
-                r
             }
+        } else {
+            self.eval_rear(idx, hn)
         };
         if rear == 0 {
             return 0;
         }
-        let side = self.eval_side(n);
-        if subtract {
+        let side = self.eval_side(idx, hn);
+        if (m & META_SUBTRACT_BIT) != 0 {
             rear = rear.saturating_sub(side);
         } else if side > rear {
             rear = 0;
@@ -302,81 +542,82 @@ impl TickGraph {
         rear
     }
 
-    #[inline]
+    #[inline(always)]
     fn schedule(&mut self, id: u32, delay: u64, prio: usize) {
         let idx = id as usize;
-        if self.scheduled_tick[idx] != u64::MAX {
+        if self.is_scheduled(idx) {
             return;
         }
-        let due = self.tick + delay;
-        self.scheduled_tick[idx] = due;
-        self.wheel[(due as usize) & WHEEL_MASK][prio].push(id);
+        self.set_scheduled(idx);
+        let slot = ((self.tick + delay) as usize) & WHEEL_MASK;
+        self.wheel[slot][prio].push(id);
+        self.prio_mask[slot] |= 1u8 << prio;
+        self.wheel_mask |= 1u32 << slot;
         self.pending_count += 1;
     }
 
+    #[inline(always)]
     fn notify_fanout(&mut self, src: u32) {
-        let n = self.nodes[src as usize];
-        let start = n.fanout_start as usize;
-        let end = start + n.fanout_len as usize;
-        if start == end {
+        let s_idx = src as usize;
+        let f_start = unsafe { self.topo.hot_nodes.get_unchecked(s_idx).fanout_start } as usize;
+        let f_end = unsafe { self.topo.hot_nodes.get_unchecked(s_idx + 1).fanout_start } as usize;
+        if f_start == f_end {
             return;
         }
-        self.stamp = self.stamp.wrapping_add(1);
-        if self.stamp == 0 {
-            self.dirty_stamp.fill(0);
-            self.stamp = 1;
-        }
-        let st = self.stamp;
-        self.dirty_buf.clear();
-        for &dst in &self.fanout[start..end] {
-            let d_idx = dst as usize;
-            if self.dirty_stamp[d_idx] != st {
-                self.dirty_stamp[d_idx] = st;
-                self.dirty_buf.push(dst);
-            }
-        }
-        // Check each notified downstream node immediately (vanilla neighborChanged).
-        for i in 0..self.dirty_buf.len() {
-            let dst = self.dirty_buf[i];
+        // `topo.fanout[f_start..f_end]` is already sorted & deduplicated at compile time.
+        for pos in f_start..f_end {
+            let dst = unsafe { *self.topo.fanout.get_unchecked(pos) };
             self.on_neighbor_changed(dst);
         }
     }
 
+    #[inline(always)]
     fn on_neighbor_changed(&mut self, id: u32) {
         let idx = id as usize;
-        let node = self.nodes[idx];
-        match node.kind {
-            TickNodeKind::Repeater { delay, prioritize } => {
-                let locked = self.eval_side(&node) > 0;
-                self.locked[idx] = u8::from(locked);
-                if locked {
+        let hn = unsafe { *self.topo.hot_nodes.get_unchecked(idx) };
+        let m = hn.meta;
+        match m & 7 {
+            KIND_REPEATER => {
+                let locked = self.eval_side(idx, &hn) > 0;
+                let st = unsafe { *self.state.get_unchecked(idx) };
+                let powered = (st & 15) != 0;
+                unsafe {
+                    *self.state.get_unchecked_mut(idx) = (st & 15) | (u8::from(locked) << 4);
+                }
+                if locked || self.is_scheduled(idx) {
                     return;
                 }
-                let powered = self.output[idx] != 0;
-                let should_power = self.eval_rear(&node) > 0;
-                if should_power != powered && self.scheduled_tick[idx] == u64::MAX {
-                    let prio = if prioritize {
+                let should_power = self.eval_rear(idx, &hn) > 0;
+                if should_power != powered {
+                    let prio = if (m & META_PRIO_BIT) != 0 {
                         PRIO_EXTREMELY_HIGH
                     } else if powered {
                         PRIO_VERY_HIGH
                     } else {
                         PRIO_HIGH
                     };
+                    let delay = (((m >> 6) & 3) + 1) * 2;
                     self.schedule(id, u64::from(delay), prio);
                 }
             }
-            TickNodeKind::Comparator {
-                subtract,
-                prioritize,
-                container_direct,
-                container_through,
-            } => {
-                if self.scheduled_tick[idx] != u64::MAX {
+            KIND_TORCH => {
+                if self.is_scheduled(idx) {
                     return;
                 }
-                let want = self.comparator_target(&node, subtract, container_direct, container_through);
-                if want != self.output[idx] {
-                    let prio = if prioritize {
+                let lit = (unsafe { *self.state.get_unchecked(idx) } & 15) != 0;
+                let powered = self.eval_rear(idx, &hn) > 0;
+                if lit == powered {
+                    self.schedule(id, 2, PRIO_NORMAL);
+                }
+            }
+            KIND_COMPARATOR => {
+                if self.is_scheduled(idx) {
+                    return;
+                }
+                let want = self.comparator_target(idx, &hn);
+                let cur = unsafe { *self.state.get_unchecked(idx) } & 15;
+                if want != cur {
+                    let prio = if (m & META_PRIO_BIT) != 0 {
                         PRIO_HIGH
                     } else {
                         PRIO_NORMAL
@@ -384,145 +625,173 @@ impl TickGraph {
                     self.schedule(id, 2, prio);
                 }
             }
-            TickNodeKind::Torch => {
-                let lit = self.output[idx] != 0;
-                let powered = self.eval_rear(&node) > 0;
-                if lit == powered && self.scheduled_tick[idx] == u64::MAX {
-                    self.schedule(id, 2, PRIO_NORMAL);
-                }
-            }
-            TickNodeKind::Lamp => {
-                let lit = self.output[idx] != 0;
-                let sig = self.eval_rear(&node) > 0;
+            KIND_LAMP => {
+                let lit = (unsafe { *self.state.get_unchecked(idx) } & 15) != 0;
+                let sig = self.eval_rear(idx, &hn) > 0;
                 if sig && !lit {
-                    // Vanilla lamp turns on immediately (0 ticks)!
-                    self.output[idx] = 15;
+                    unsafe {
+                        *self.state.get_unchecked_mut(idx) = 15;
+                    }
                     self.total_updates += 1;
-                } else if !sig && lit && self.scheduled_tick[idx] == u64::MAX {
+                } else if !sig && lit && !self.is_scheduled(idx) {
                     self.schedule(id, 4, PRIO_NORMAL);
                 }
             }
-            TickNodeKind::Lever | TickNodeKind::Button { .. } => {}
+            _ => {}
         }
     }
 
-    /// Advance the compiled circuit by exactly one Minecraft game tick.
-    pub fn step(&mut self) {
-        self.tick += 1;
-        if self.pending_count == 0 {
-            return;
-        }
-        let slot_idx = (self.tick as usize) & WHEEL_MASK;
-        for prio in 0..4 {
-            if self.wheel[slot_idx][prio].is_empty() {
-                continue;
-            }
-            let due_list = std::mem::take(&mut self.wheel[slot_idx][prio]);
-            for id in due_list {
+    /// Execute all events due at the current `self.tick` (caller guarantees slot is occupied).
+    #[inline(always)]
+    fn fire_current_slot(&mut self, slot_idx: usize) {
+        let mut pmask = self.prio_mask[slot_idx];
+        self.prio_mask[slot_idx] = 0;
+        self.wheel_mask &= !(1u32 << slot_idx);
+
+        while pmask != 0 {
+            let prio = pmask.trailing_zeros() as usize;
+            pmask &= pmask - 1;
+
+            // Swap into reusable scratch buffer (zero heap allocations!).
+            let mut due = std::mem::take(&mut self.scratch);
+            due.clear();
+            std::mem::swap(&mut due, &mut self.wheel[slot_idx][prio]);
+
+            for &id in &due {
                 let idx = id as usize;
-                // Only fire entries actually scheduled for this tick (handles wraparound > 32 if any).
-                if self.scheduled_tick[idx] != self.tick {
-                    continue;
-                }
-                self.scheduled_tick[idx] = u64::MAX;
+                self.clear_scheduled(idx);
                 self.pending_count -= 1;
 
-                let node = self.nodes[idx];
-                match node.kind {
-                    TickNodeKind::Repeater { delay, .. } => {
-                        if self.locked[idx] != 0 {
+                let hn = unsafe { *self.topo.hot_nodes.get_unchecked(idx) };
+                let m = hn.meta;
+                match m & 7 {
+                    KIND_REPEATER => {
+                        let st = unsafe { *self.state.get_unchecked(idx) };
+                        if (st & 16) != 0 {
                             continue;
                         }
-                        let powered = self.output[idx] != 0;
-                        let should_on = self.eval_rear(&node) > 0;
+                        let powered = (st & 15) != 0;
+                        let should_on = self.eval_rear(idx, &hn) > 0;
                         if powered && !should_on {
-                            self.output[idx] = 0;
+                            unsafe {
+                                *self.state.get_unchecked_mut(idx) = st & !15;
+                            }
                             self.total_updates += 1;
                             self.notify_fanout(id);
                         } else if !powered {
-                            // Vanilla pulse stretching: turning on always happens; if input
-                            // already went away, schedule turn-off after `delay`.
-                            self.output[idx] = 15;
+                            unsafe {
+                                *self.state.get_unchecked_mut(idx) = (st & !15) | 15;
+                            }
                             self.total_updates += 1;
                             if !should_on {
+                                let delay = (((m >> 6) & 3) + 1) * 2;
                                 self.schedule(id, u64::from(delay), PRIO_VERY_HIGH);
                             }
                             self.notify_fanout(id);
                         }
                     }
-                    TickNodeKind::Comparator {
-                        subtract,
-                        container_direct,
-                        container_through,
-                        ..
-                    } => {
-                        let want = self.comparator_target(
-                            &node,
-                            subtract,
-                            container_direct,
-                            container_through,
-                        );
-                        if want != self.output[idx] {
-                            self.output[idx] = want;
-                            self.total_updates += 1;
-                            self.notify_fanout(id);
-                        }
-                    }
-                    TickNodeKind::Torch => {
-                        let lit = self.output[idx] != 0;
-                        let powered = self.eval_rear(&node) > 0;
+                    KIND_TORCH => {
+                        let lit = (unsafe { *self.state.get_unchecked(idx) } & 15) != 0;
+                        let powered = self.eval_rear(idx, &hn) > 0;
                         if lit == powered {
-                            self.output[idx] = if powered { 0 } else { 15 };
+                            unsafe {
+                                *self.state.get_unchecked_mut(idx) = if powered { 0 } else { 15 };
+                            }
                             self.total_updates += 1;
                             self.notify_fanout(id);
                         }
                     }
-                    TickNodeKind::Lamp => {
-                        if self.output[idx] != 0 && self.eval_rear(&node) == 0 {
-                            self.output[idx] = 0;
-                            self.total_updates += 1;
-                        }
-                    }
-                    TickNodeKind::Button { .. } => {
-                        if self.output[idx] != 0 {
-                            self.output[idx] = 0;
+                    KIND_COMPARATOR => {
+                        let want = self.comparator_target(idx, &hn);
+                        let cur = unsafe { *self.state.get_unchecked(idx) } & 15;
+                        if want != cur {
+                            unsafe {
+                                *self.state.get_unchecked_mut(idx) = want;
+                            }
                             self.total_updates += 1;
                             self.notify_fanout(id);
                         }
                     }
-                    TickNodeKind::Lever => {}
+                    KIND_LAMP => {
+                        if (unsafe { *self.state.get_unchecked(idx) } & 15) != 0
+                            && self.eval_rear(idx, &hn) == 0
+                        {
+                            unsafe {
+                                *self.state.get_unchecked_mut(idx) = 0;
+                            }
+                            self.total_updates += 1;
+                        }
+                    }
+                    KIND_BUTTON => {
+                        if (unsafe { *self.state.get_unchecked(idx) } & 15) != 0 {
+                            unsafe {
+                                *self.state.get_unchecked_mut(idx) = 0;
+                            }
+                            self.total_updates += 1;
+                            self.notify_fanout(id);
+                        }
+                    }
+                    _ => {}
                 }
             }
+
+            due.clear();
+            self.scratch = due;
         }
     }
 
-    /// Advance `ticks` Minecraft game ticks.
+    /// Advance the compiled circuit by exactly one Minecraft game tick.
+    #[inline]
+    pub fn step(&mut self) {
+        self.tick += 1;
+        let slot_idx = (self.tick as usize) & WHEEL_MASK;
+        if (self.wheel_mask & (1u32 << slot_idx)) != 0 {
+            self.fire_current_slot(slot_idx);
+        }
+    }
+
+    /// Advance `ticks` Minecraft game ticks, jumping directly over empty wheel
+    /// slots (e.g. odd ticks when all gates have even delays) in O(1) via `trailing_zeros`.
     pub fn run(&mut self, ticks: u64) {
         let target = self.tick + ticks;
-        for _ in 0..ticks {
-            if self.pending_count == 0 {
+        while self.tick < target {
+            if self.wheel_mask == 0 {
                 self.tick = target;
                 break;
             }
-            self.step();
+            let next_slot = ((self.tick + 1) as u32) & (WHEEL_MASK as u32);
+            let skip = self.wheel_mask.rotate_right(next_slot).trailing_zeros() as u64;
+            let due_tick = self.tick + 1 + skip;
+            if due_tick > target {
+                self.tick = target;
+                break;
+            }
+            self.tick = due_tick;
+            self.fire_current_slot((due_tick as usize) & WHEEL_MASK);
         }
     }
 
     /// Run until quiescent or `max_ticks` elapsed. Returns ticks actually executed.
     pub fn run_until_quiescent(&mut self, max_ticks: u64) -> u64 {
         let start = self.tick;
-        for _ in 0..max_ticks {
-            if self.pending_count == 0 {
+        let target = start + max_ticks;
+        while self.tick < target && self.wheel_mask != 0 {
+            let next_slot = ((self.tick + 1) as u32) & (WHEEL_MASK as u32);
+            let skip = self.wheel_mask.rotate_right(next_slot).trailing_zeros() as u64;
+            let due_tick = self.tick + 1 + skip;
+            if due_tick > target {
+                self.tick = target;
                 break;
             }
-            self.step();
+            self.tick = due_tick;
+            self.fire_current_slot((due_tick as usize) & WHEEL_MASK);
         }
         self.tick - start
     }
 }
 
 // ---------------------------------------------------------------------------
-// Extraction using mc-tick's own VanillaRules directional power queries
+// Extraction, constant folding, and BFS cache-locality reordering
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug)]
@@ -555,7 +824,9 @@ fn classify_block(id: StateId, reg: &mut StateRegistry) -> Result<Part, CompileE
     let face = || -> Result<Dir, CompileError> {
         desc.facing()
             .filter(|d| matches!(d, North | South | East | West))
-            .ok_or_else(|| CompileError::InvalidPin(format!("expected horizontal facing in {desc_str}")))
+            .ok_or_else(|| {
+                CompileError::InvalidPin(format!("expected horizontal facing in {desc_str}"))
+            })
     };
     let name = desc.name.strip_prefix("minecraft:").unwrap_or(&desc.name);
 
@@ -581,12 +852,12 @@ fn classify_block(id: StateId, reg: &mut StateRegistry) -> Result<Part, CompileE
         ),
         "redstone_lamp" => (BlockKind::Lamp, ""),
         "redstone_block" => (BlockKind::RedstoneBlock, ""),
-        "barrel" | "chest" | "trapped_chest" | "hopper" | "dropper" | "dispenser"
-        | "furnace" | "blast_furnace" | "smoker" | "brewing_stand" | "shulker_box"
-        | "composter" | "lectern" | "cauldron" | "jukebox" | "chiseled_bookshelf"
-        | "crafter" => (BlockKind::Container, ""),
+        "barrel" | "chest" | "trapped_chest" | "hopper" | "dropper" | "dispenser" | "furnace"
+        | "blast_furnace" | "smoker" | "brewing_stand" | "shulker_box" | "composter"
+        | "lectern" | "cauldron" | "jukebox" | "chiseled_bookshelf" | "crafter" => {
+            (BlockKind::Container, "")
+        }
         n if n.ends_with("_shulker_box") => (BlockKind::Container, ""),
-        // Reject moving / dynamic-topology blocks that cannot run on a static tick graph.
         "piston" | "sticky_piston" | "piston_head" | "moving_piston" | "observer"
         | "scaffolding" | "slime_block" | "honey_block" | "tnt" | "sand" | "red_sand"
         | "gravel" => {
@@ -594,8 +865,6 @@ fn classify_block(id: StateId, reg: &mut StateRegistry) -> Result<Part, CompileE
                 "dynamic block {name} requires full mc-tick simulation"
             )));
         }
-        // All remaining static structural, transparent, slab, target, terracotta,
-        // concrete, wool, glass, sign, banner, skull, and decorative blocks are passive.
         _ => (BlockKind::Passive, ""),
     };
 
@@ -653,29 +922,33 @@ impl Terms {
 struct Extractor {
     world: World,
     parts: Vec<Option<Part>>,
+    is_solid: Vec<bool>,
     rules: VanillaRules,
     outputs: ComparatorOutputs,
     pos_to_id: FxHashMap<Pos, u32>,
-    feeds: FxHashMap<Pos, Terms>,
-    paths: FxHashMap<Pos, Terms>,
+    /// `u32::MAX` = cached empty Terms (80%+ of wire cells!), otherwise index into `feeds_pool`.
+    feeds_idx: FxHashMap<Pos, u32>,
+    feeds_pool: Vec<Terms>,
+    paths_idx: FxHashMap<Pos, u32>,
+    paths_pool: Vec<Terms>,
     dust_visited: FxHashSet<Pos>,
     dust_q: VecDeque<(Pos, u8)>,
 }
 
 impl Extractor {
-    #[inline]
+    #[inline(always)]
     fn part(&self, p: Pos) -> Part {
         self.parts[self.world.get(p).raw() as usize].unwrap()
     }
-    #[inline]
+    #[inline(always)]
     fn kind(&self, p: Pos) -> BlockKind {
         self.part(p).kind
     }
-    #[inline]
+    #[inline(always)]
     fn solid(&self, p: Pos) -> bool {
-        self.rules.is_conductor(&self.world, p)
+        self.is_solid[self.world.get(p).raw() as usize]
     }
-    #[inline]
+    #[inline(always)]
     fn power(&self, p: Pos, dir: Dir, side: bool) -> u8 {
         if side {
             self.rules
@@ -687,12 +960,19 @@ impl Extractor {
     }
 
     fn sense(&mut self, p: Pos, toward: Dir, side: bool, wires: bool, terms: &mut Terms) {
+        let p_part = self.part(p);
+        let p_solid = !side && self.solid(p);
+        // Fast skip for inert non-conductor passive blocks (air, slabs, glass, signs, etc.)
+        if matches!(p_part.kind, BlockKind::Passive | BlockKind::Lamp | BlockKind::Container)
+            && !p_solid
+        {
+            return;
+        }
         terms.floor = terms.floor.max(self.power(p, toward, side));
         if terms.floor == 15 {
             terms.edges.clear();
             return;
         }
-        let through = !side && self.solid(p);
         let probe_one = |ex: &mut Self, s: Pos, part: Part, terms: &mut Terms| {
             let Some(&src_id) = ex.pos_to_id.get(&s) else {
                 return;
@@ -712,7 +992,6 @@ impl Extractor {
             }
         };
 
-        let p_part = self.part(p);
         let direct_possible = match p_part.kind {
             BlockKind::Lever | BlockKind::Button(_) => true,
             BlockKind::Torch(att) => att != toward,
@@ -720,14 +999,10 @@ impl Extractor {
             BlockKind::Wire if wires => true,
             _ => false,
         };
-        if direct_possible {
-            if matches!(p_part.kind, BlockKind::Wire) {
-                // Wire handled via dust() caller
-            } else {
-                probe_one(self, p, p_part, terms);
-            }
+        if direct_possible && !matches!(p_part.kind, BlockKind::Wire) {
+            probe_one(self, p, p_part, terms);
         }
-        if through {
+        if p_solid {
             for d in ALL_DIRS {
                 let s = p.offset(d);
                 let part = self.part(s);
@@ -744,23 +1019,32 @@ impl Extractor {
         }
     }
 
-    /// Direct non-wire sources powering a wire cell `p`.
-    fn wire_sources(&mut self, p: Pos) -> Terms {
-        if let Some(t) = self.feeds.get(&p) {
-            return t.clone();
+    /// Returns `u32::MAX` when wire cell `p` has no direct non-wire sources,
+    /// otherwise an index into `self.feeds_pool` (zero `Vec` clones!).
+    fn wire_sources_idx(&mut self, p: Pos) -> u32 {
+        if let Some(&idx) = self.feeds_idx.get(&p) {
+            return idx;
         }
         let mut t = Terms::default();
         for d in ALL_DIRS {
             self.sense(p.offset(d), d.opposite(), false, false, &mut t);
         }
-        self.feeds.insert(p, t.clone());
-        t
+        let idx = if t.floor == 0 && t.edges.is_empty() {
+            u32::MAX
+        } else {
+            let id = self.feeds_pool.len() as u32;
+            self.feeds_pool.push(t);
+            id
+        };
+        self.feeds_idx.insert(p, idx);
+        idx
     }
 
-    /// Backward 14-step BFS over `redstone_wire` (handles one-way glass/top-slab rises).
-    fn dust(&mut self, p: Pos) -> Terms {
-        if let Some(t) = self.paths.get(&p) {
-            return t.clone();
+    /// Returns `u32::MAX` when wire path from `p` reaches no sources,
+    /// otherwise an index into `self.paths_pool` (zero `Vec` clones!).
+    fn dust_idx(&mut self, p: Pos) -> u32 {
+        if let Some(&idx) = self.paths_idx.get(&p) {
+            return idx;
         }
         let mut result = Terms::default();
         self.dust_visited.clear();
@@ -768,12 +1052,15 @@ impl Extractor {
         self.dust_q.clear();
         self.dust_q.push_back((p, 0u8));
         while let Some((v, d)) = self.dust_q.pop_front() {
-            let t = self.wire_sources(v);
-            result.floor = result.floor.max(t.floor.saturating_sub(d));
-            for &(src, loss) in &t.edges {
-                let total = loss.saturating_add(d);
-                if total < 15 {
-                    result.add_edge(src, total);
+            let fidx = self.wire_sources_idx(v);
+            if fidx != u32::MAX {
+                let t = &self.feeds_pool[fidx as usize];
+                result.floor = result.floor.max(t.floor.saturating_sub(d));
+                for &(src, loss) in &t.edges {
+                    let total = loss.saturating_add(d);
+                    if total < 15 {
+                        result.add_edge(src, total);
+                    }
                 }
             }
             if d == 14 {
@@ -782,14 +1069,18 @@ impl Extractor {
             let covered = self.solid(v.offset(Up));
             for dir in FLAT {
                 let adj = v.offset(dir);
-                let stair = if !self.solid(adj) {
+                let adj_solid = self.solid(adj);
+                if matches!(self.kind(adj), BlockKind::Wire) && self.dust_visited.insert(adj) {
+                    self.dust_q.push_back((adj, d + 1));
+                }
+                let stair = if !adj_solid {
                     Some(adj.offset(Down))
                 } else if !covered {
                     Some(adj.offset(Up))
                 } else {
                     None
                 };
-                for q in std::iter::once(adj).chain(stair) {
+                if let Some(q) = stair {
                     if matches!(self.kind(q), BlockKind::Wire) && self.dust_visited.insert(q) {
                         self.dust_q.push_back((q, d + 1));
                     }
@@ -799,10 +1090,19 @@ impl Extractor {
         if result.floor == 15 {
             result.edges.clear();
         } else if result.floor > 0 {
-            result.edges.retain(|&(_, loss)| 15u8.saturating_sub(loss) > result.floor);
+            result
+                .edges
+                .retain(|&(_, loss)| 15u8.saturating_sub(loss) > result.floor);
         }
-        self.paths.insert(p, result.clone());
-        result
+        let idx = if result.floor == 0 && result.edges.is_empty() {
+            u32::MAX
+        } else {
+            let id = self.paths_pool.len() as u32;
+            self.paths_pool.push(result);
+            id
+        };
+        self.paths_idx.insert(p, idx);
+        idx
     }
 
     fn sense_with_wires(&mut self, p: Pos, toward: Dir, side: bool, terms: &mut Terms) {
@@ -810,22 +1110,22 @@ impl Extractor {
         if terms.floor == 15 {
             return;
         }
-        // Direct wire at `p` feeding into `p.offset(toward)` (checked via VanillaRules with wire at power=15!)
         if matches!(self.kind(p), BlockKind::Wire) {
             let w_part = self.part(p);
             self.world.set(p, w_part.on);
             let val = self.power(p, toward, side);
             self.world.set(p, w_part.off);
             if val == 15 {
-                let dt = self.dust(p);
-                terms.floor = terms.floor.max(dt.floor);
-                for (src, loss) in dt.edges {
-                    terms.add_edge(src, loss);
+                let pidx = self.dust_idx(p);
+                if pidx != u32::MAX {
+                    let dt = &self.paths_pool[pidx as usize];
+                    terms.floor = terms.floor.max(dt.floor);
+                    for &(src, loss) in &dt.edges {
+                        terms.add_edge(src, loss);
+                    }
                 }
             }
         } else if !side && self.solid(p) {
-            // Wire weakly powering solid block `p`! (e.g. wire on top or pointing into solid block `p`,
-            // which feeds diodes/torches/lamps on the other side of `p`!)
             for d in ALL_DIRS {
                 let w = p.offset(d);
                 if matches!(self.kind(w), BlockKind::Wire) {
@@ -834,10 +1134,13 @@ impl Extractor {
                     let val = self.power(p, toward, false);
                     self.world.set(w, w_part.off);
                     if val == 15 {
-                        let dt = self.dust(w);
-                        terms.floor = terms.floor.max(dt.floor);
-                        for (src, loss) in dt.edges {
-                            terms.add_edge(src, loss);
+                        let pidx = self.dust_idx(w);
+                        if pidx != u32::MAX {
+                            let dt = &self.paths_pool[pidx as usize];
+                            terms.floor = terms.floor.max(dt.floor);
+                            for &(src, loss) in &dt.edges {
+                                terms.add_edge(src, loss);
+                            }
                         }
                     }
                 }
@@ -858,6 +1161,107 @@ fn container_signal_at(sim: &Simulation, pos: Pos) -> Option<u8> {
         return desc.get("level").and_then(|s| s.parse::<u8>().ok());
     }
     None
+}
+
+/// Intermediate mutable node used during constant folding and BFS reordering.
+struct RawNode {
+    pos: Pos,
+    kind: TickNodeKind,
+    rear_const: u8,
+    side_const: u8,
+    rear_edges: Vec<(u32, u8)>,
+    side_edges: Vec<(u32, u8)>,
+    init_out: u8,
+    init_locked: u8,
+}
+
+impl RawNode {
+    /// Sound check: returns `Some(val)` if this gate is guaranteed to permanently
+    /// hold `val` under every possible future input transition.
+    fn constant_value(&self) -> Option<u8> {
+        match self.kind {
+            TickNodeKind::Lever | TickNodeKind::Button { .. } => None,
+            TickNodeKind::Repeater { .. } => {
+                // Permanently locked with matching initial lock state -> output never changes.
+                if self.side_const > 0 && self.init_locked != 0 {
+                    return Some(self.init_out);
+                }
+                // Permanently powered ON rear with initial output already ON -> never turns off.
+                if self.rear_const > 0 && self.init_out != 0 {
+                    return Some(15);
+                }
+                // Fully constant inputs and already at steady state.
+                if self.rear_edges.is_empty() && self.side_edges.is_empty() {
+                    let locked = self.side_const > 0;
+                    if locked {
+                        return Some(self.init_out);
+                    }
+                    let want = if self.rear_const > 0 { 15 } else { 0 };
+                    if want == self.init_out {
+                        return Some(want);
+                    }
+                }
+                None
+            }
+            TickNodeKind::Comparator {
+                subtract,
+                container_direct,
+                container_through,
+                ..
+            } => {
+                if subtract && self.side_const == 15 && self.init_out == 0 {
+                    return Some(0);
+                }
+                let rear_fixed = container_direct.is_some() || self.rear_edges.is_empty();
+                if rear_fixed && self.side_edges.is_empty() {
+                    let rear = if let Some(a) = container_direct {
+                        a
+                    } else if self.rear_const < 15 {
+                        container_through.unwrap_or(self.rear_const)
+                    } else {
+                        self.rear_const
+                    };
+                    let want = if rear == 0 {
+                        0
+                    } else if subtract {
+                        rear.saturating_sub(self.side_const)
+                    } else if self.side_const > rear {
+                        0
+                    } else {
+                        rear
+                    };
+                    if want == self.init_out {
+                        return Some(want);
+                    }
+                }
+                None
+            }
+            TickNodeKind::Torch => {
+                if self.rear_const > 0 && self.init_out == 0 {
+                    return Some(0);
+                }
+                if self.rear_edges.is_empty() {
+                    let want = if self.rear_const > 0 { 0 } else { 15 };
+                    if want == self.init_out {
+                        return Some(want);
+                    }
+                }
+                None
+            }
+            TickNodeKind::Lamp => {
+                if self.rear_const > 0 && self.init_out != 0 {
+                    return Some(15);
+                }
+                if self.rear_edges.is_empty() {
+                    let want = if self.rear_const > 0 { 15 } else { 0 };
+                    if want == self.init_out {
+                        return Some(want);
+                    }
+                }
+                None
+            }
+        }
+    }
 }
 
 fn extract_tick_graph(sim: &Simulation) -> Result<TickGraph, CompileError> {
@@ -947,24 +1351,34 @@ fn extract_tick_graph(sim: &Simulation) -> Result<TickGraph, CompileError> {
         parts[p.on.raw() as usize] = Some(p);
     }
 
+    // Precompute O(1) StateId -> is_conductor table (avoids ~5M rules lookups during BFS).
+    let mut is_solid = vec![false; reg.len()];
+    let mut probe_w = World::new(mc_tick::Bounds::new(Pos::new(0, 0, 0), Pos::new(0, 0, 0)));
+    for raw in 1..reg.len() {
+        let sid = StateId(raw as u16);
+        probe_w.set(Pos::new(0, 0, 0), sid);
+        is_solid[raw] = rules.is_conductor(&probe_w, Pos::new(0, 0, 0));
+    }
+
     let mut ex = Extractor {
         world,
         parts,
+        is_solid,
         rules,
         outputs: ComparatorOutputs::default(),
         pos_to_id,
-        feeds: FxHashMap::with_hasher(FxBuildHasher),
-        paths: FxHashMap::with_hasher(FxBuildHasher),
+        feeds_idx: FxHashMap::with_hasher(FxBuildHasher),
+        feeds_pool: Vec::with_capacity(node_positions.len() / 2),
+        paths_idx: FxHashMap::with_hasher(FxBuildHasher),
+        paths_pool: Vec::with_capacity(node_positions.len()),
         dust_visited: FxHashSet::with_hasher(FxBuildHasher),
         dust_q: VecDeque::new(),
     };
 
-    // 3. Extract rear & side fan-in edges for every dynamic node!
-    let n_nodes = node_positions.len();
-    let mut nodes: Vec<TickNode> = Vec::with_capacity(n_nodes);
-    let mut rear_edges: Vec<TickEdge> = Vec::new();
-    let mut side_edges: Vec<TickEdge> = Vec::new();
-    let mut fanout_lists: Vec<Vec<u32>> = vec![Vec::new(); n_nodes];
+    // 2. Extract raw rear & side fan-in edges for every gate.
+    let raw_count = node_positions.len();
+    let mut raw_nodes: Vec<RawNode> = Vec::with_capacity(raw_count);
+    let mut raw_fanout: Vec<Vec<u32>> = vec![Vec::new(); raw_count];
 
     for (id_usize, &(pos, kind)) in node_positions.iter().enumerate() {
         let id = id_usize as u32;
@@ -975,14 +1389,10 @@ fn extract_tick_graph(sim: &Simulation) -> Result<TickGraph, CompileError> {
             BlockKind::Repeater(facing, delay) => {
                 let rear_pos = pos.offset(facing);
                 ex.sense_with_wires(rear_pos, facing.opposite(), false, &mut rear);
-
-                // Repeater locking: ONLY side diodes (Repeaters/Comparators pointing into the side!).
                 for sd in sides(facing) {
                     let sp = pos.offset(sd);
                     match ex.kind(sp) {
-                        BlockKind::Repeater(f, _) | BlockKind::Comparator(f, _)
-                            if f == sd =>
-                        {
+                        BlockKind::Repeater(f, _) | BlockKind::Comparator(f, _) if f == sd => {
                             if let Some(&src_id) = ex.pos_to_id.get(&sp) {
                                 side.add_edge(src_id, 0);
                             }
@@ -990,8 +1400,6 @@ fn extract_tick_graph(sim: &Simulation) -> Result<TickGraph, CompileError> {
                         _ => {}
                     }
                 }
-
-                // Vanilla `should_prioritize`: output neighbor is a diode facing away or sideways.
                 let front = pos.offset(facing.opposite());
                 let prioritize = match ex.kind(front) {
                     BlockKind::Repeater(f, _) | BlockKind::Comparator(f, _) => {
@@ -1045,66 +1453,339 @@ fn extract_tick_graph(sim: &Simulation) -> Result<TickGraph, CompileError> {
             _ => unreachable!(),
         };
 
-        let rear_start = rear_edges.len() as u32;
-        for (src, loss) in rear.edges {
-            rear_edges.push(TickEdge { src, loss });
-            fanout_lists[src as usize].push(id);
+        for &(src, _) in &rear.edges {
+            raw_fanout[src as usize].push(id);
         }
-        let rear_len = (rear_edges.len() as u32 - rear_start) as u16;
-
-        let side_start = side_edges.len() as u32;
-        for (src, loss) in side.edges {
-            side_edges.push(TickEdge { src, loss });
-            fanout_lists[src as usize].push(id);
+        for &(src, _) in &side.edges {
+            raw_fanout[src as usize].push(id);
         }
-        let side_len = (side_edges.len() as u32 - side_start) as u16;
 
-        nodes.push(TickNode {
+        raw_nodes.push(RawNode {
             pos,
             kind: node_kind,
             rear_const: rear.floor,
-            rear_start,
-            rear_len,
             side_const: side.floor,
-            side_start,
-            side_len,
-            fanout_start: 0,
-            fanout_len: 0,
+            rear_edges: rear.edges,
+            side_edges: side.edges,
+            init_out: initial_output[id_usize],
+            init_locked: initial_locked[id_usize],
         });
     }
 
-    // 4. Flatten deduplicated fanout CSR.
+    for list in &mut raw_fanout {
+        list.sort_unstable();
+        list.dedup();
+    }
+
+    // 3. Fixed-point constant folding!
+    // Fold constant barrel-ROM comparators, permanently locked repeaters, and
+    // constant-fed gates into downstream `rear_const` / `side_const`.
+    let mut const_val: Vec<Option<u8>> = vec![None; raw_count];
+    let mut fold_q: VecDeque<u32> = VecDeque::new();
+    for (i, rn) in raw_nodes.iter().enumerate() {
+        if let Some(v) = rn.constant_value() {
+            const_val[i] = Some(v);
+            fold_q.push_back(i as u32);
+        }
+    }
+
+    while let Some(u) = fold_q.pop_front() {
+        let val = const_val[u as usize].unwrap();
+        let targets = std::mem::take(&mut raw_fanout[u as usize]);
+        for dst in targets {
+            let d_idx = dst as usize;
+            if const_val[d_idx].is_some() {
+                continue;
+            }
+            let dn = &mut raw_nodes[d_idx];
+            // Substitute `u -> val` in rear_edges
+            let mut i = 0;
+            while i < dn.rear_edges.len() {
+                if dn.rear_edges[i].0 == u {
+                    let loss = dn.rear_edges[i].1;
+                    dn.rear_const = dn.rear_const.max(val.saturating_sub(loss));
+                    dn.rear_edges.swap_remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+            if dn.rear_const == 15 {
+                dn.rear_edges.clear();
+            } else if dn.rear_const > 0 {
+                let rc = dn.rear_const;
+                dn.rear_edges
+                    .retain(|&(_, loss)| 15u8.saturating_sub(loss) > rc);
+            }
+            // Substitute `u -> val` in side_edges
+            let mut j = 0;
+            while j < dn.side_edges.len() {
+                if dn.side_edges[j].0 == u {
+                    let loss = dn.side_edges[j].1;
+                    dn.side_const = dn.side_const.max(val.saturating_sub(loss));
+                    dn.side_edges.swap_remove(j);
+                } else {
+                    j += 1;
+                }
+            }
+            if dn.side_const == 15 {
+                dn.side_edges.clear();
+            } else if dn.side_const > 0 {
+                let sc = dn.side_const;
+                dn.side_edges
+                    .retain(|&(_, loss)| 15u8.saturating_sub(loss) > sc);
+            }
+            if let Some(dv) = dn.constant_value() {
+                const_val[d_idx] = Some(dv);
+                fold_q.push_back(dst);
+            }
+        }
+    }
+
+    // 4. BFS cache-locality reordering over remaining active nodes!
+    let mut old_to_new: Vec<u32> = vec![u32::MAX; raw_count];
+    let mut new_to_old: Vec<u32> = Vec::with_capacity(raw_count);
+    let mut bfs_q: VecDeque<u32> = VecDeque::new();
+
+    // Seed with interactive levers & buttons first so primary active paths sit hot together.
+    for (i, rn) in raw_nodes.iter().enumerate() {
+        if const_val[i].is_none()
+            && matches!(rn.kind, TickNodeKind::Lever | TickNodeKind::Button { .. })
+        {
+            let nid = new_to_old.len() as u32;
+            old_to_new[i] = nid;
+            new_to_old.push(i as u32);
+            bfs_q.push_back(i as u32);
+        }
+    }
+    let drain_bfs =
+        |bfs_q: &mut VecDeque<u32>,
+         old_to_new: &mut [u32],
+         new_to_old: &mut Vec<u32>,
+         const_val: &[Option<u8>],
+         raw_fanout: &[Vec<u32>]| {
+            while let Some(u) = bfs_q.pop_front() {
+                for &v in &raw_fanout[u as usize] {
+                    let vi = v as usize;
+                    if const_val[vi].is_none() && old_to_new[vi] == u32::MAX {
+                        let nid = new_to_old.len() as u32;
+                        old_to_new[vi] = nid;
+                        new_to_old.push(v);
+                        bfs_q.push_back(v);
+                    }
+                }
+            }
+        };
+    drain_bfs(
+        &mut bfs_q,
+        &mut old_to_new,
+        &mut new_to_old,
+        &const_val,
+        &raw_fanout,
+    );
+    // Cover any remaining active components (e.g. free-running oscillators).
+    for i in 0..raw_count {
+        if const_val[i].is_none() && old_to_new[i] == u32::MAX {
+            let nid = new_to_old.len() as u32;
+            old_to_new[i] = nid;
+            new_to_old.push(i as u32);
+            bfs_q.push_back(i as u32);
+            drain_bfs(
+                &mut bfs_q,
+                &mut old_to_new,
+                &mut new_to_old,
+                &const_val,
+                &raw_fanout,
+            );
+        }
+    }
+
+    // 5. Build compact CSR + 16-byte HotNode table + full GateRef map.
+    let n_active = new_to_old.len();
+    let folded_constants = raw_count - n_active;
+
+    let mut nodes: Vec<TickNode> = Vec::with_capacity(n_active);
+    let mut hot_nodes: Vec<HotNode> = Vec::with_capacity(n_active + 1);
+    let mut rear_edges: Vec<TickEdge> = Vec::new();
+    let mut side_edges: Vec<TickEdge> = Vec::new();
+    let mut rear_edges_packed: Vec<u32> = Vec::new();
+    let mut side_edges_packed: Vec<u32> = Vec::new();
+    let mut fanout_lists: Vec<Vec<u32>> = vec![Vec::new(); n_active];
+    let mut containers: FxHashMap<u32, (u8, u8)> = FxHashMap::with_hasher(FxBuildHasher);
+    let mut overflow_rear_len: FxHashMap<u32, u32> = FxHashMap::with_hasher(FxBuildHasher);
+    let mut overflow_side_len: FxHashMap<u32, u32> = FxHashMap::with_hasher(FxBuildHasher);
+    let mut initial_state: Vec<u8> = Vec::with_capacity(n_active);
+
+    for (new_idx, &old_u32) in new_to_old.iter().enumerate() {
+        let new_id = new_idx as u32;
+        let rn = &raw_nodes[old_u32 as usize];
+
+        let rear_start = rear_edges.len() as u32;
+        for &(old_src, loss) in &rn.rear_edges {
+            let ns = old_to_new[old_src as usize];
+            debug_assert_ne!(ns, u32::MAX);
+            rear_edges.push(TickEdge { src: ns, loss });
+            rear_edges_packed.push((ns << 4) | u32::from(loss & 15));
+            fanout_lists[ns as usize].push(new_id);
+        }
+        let rear_len = rear_edges.len() as u32 - rear_start;
+
+        let side_start = side_edges.len() as u32;
+        for &(old_src, loss) in &rn.side_edges {
+            let ns = old_to_new[old_src as usize];
+            debug_assert_ne!(ns, u32::MAX);
+            side_edges.push(TickEdge { src: ns, loss });
+            side_edges_packed.push((ns << 4) | u32::from(loss & 15));
+            fanout_lists[ns as usize].push(new_id);
+        }
+        let side_len = side_edges.len() as u32 - side_start;
+
+        let (kind_code, prio, sub, has_c, param_bits) = match rn.kind {
+            TickNodeKind::Repeater { delay, prioritize } => {
+                let d_idx = ((delay / 2).clamp(1, 4) - 1) as u32;
+                (KIND_REPEATER, prioritize, false, false, d_idx)
+            }
+            TickNodeKind::Comparator {
+                subtract,
+                prioritize,
+                container_direct,
+                container_through,
+            } => {
+                let has_c = container_direct.is_some() || container_through.is_some();
+                if has_c {
+                    containers.insert(
+                        new_id,
+                        (
+                            container_direct.unwrap_or(255),
+                            container_through.unwrap_or(255),
+                        ),
+                    );
+                }
+                (KIND_COMPARATOR, prioritize, subtract, has_c, 0)
+            }
+            TickNodeKind::Torch => (KIND_TORCH, false, false, false, 0),
+            TickNodeKind::Lamp => (KIND_LAMP, false, false, false, 0),
+            TickNodeKind::Lever => (KIND_LEVER, false, false, false, 0),
+            TickNodeKind::Button { duration } => {
+                let b_idx = if duration >= 30 { 1u32 } else { 0u32 };
+                (KIND_BUTTON, false, false, false, b_idx)
+            }
+        };
+
+        let rlen_field = if rear_len >= LEN_OVERFLOW {
+            overflow_rear_len.insert(new_id, rear_len);
+            LEN_OVERFLOW
+        } else {
+            rear_len
+        };
+        let slen_field = if side_len >= LEN_OVERFLOW {
+            overflow_side_len.insert(new_id, side_len);
+            LEN_OVERFLOW
+        } else {
+            side_len
+        };
+
+        let meta = kind_code
+            | if prio { META_PRIO_BIT } else { 0 }
+            | if sub { META_SUBTRACT_BIT } else { 0 }
+            | if has_c { META_CONTAINER_BIT } else { 0 }
+            | (param_bits << 6)
+            | (u32::from(rn.rear_const & 15) << 8)
+            | (u32::from(rn.side_const & 15) << 12)
+            | (rlen_field << 16)
+            | (slen_field << 24);
+
+        // Inline 1-edge fast path: store packed edge directly in `rear_ref` / `side_ref`!
+        let rear_ref = if rear_len == 1 {
+            rear_edges_packed[rear_start as usize]
+        } else {
+            rear_start
+        };
+        let side_ref = if side_len == 1 {
+            side_edges_packed[side_start as usize]
+        } else {
+            side_start
+        };
+
+        hot_nodes.push(HotNode {
+            meta,
+            rear_ref,
+            side_ref,
+            fanout_start: 0,
+        });
+        nodes.push(TickNode {
+            pos: rn.pos,
+            kind: rn.kind,
+            rear_const: rn.rear_const,
+            rear_start,
+            rear_len: rear_len as u16,
+            side_const: rn.side_const,
+            side_start,
+            side_len: side_len as u16,
+            fanout_start: 0,
+            fanout_len: 0,
+        });
+        initial_state.push((rn.init_out & 15) | ((rn.init_locked & 1) << 4));
+    }
+
+    // Flatten deduplicated fanout CSR + write sentinel HotNode.
     let mut fanout: Vec<u32> = Vec::new();
     for (idx, mut list) in fanout_lists.into_iter().enumerate() {
         list.sort_unstable();
         list.dedup();
-        nodes[idx].fanout_start = fanout.len() as u32;
+        let f_start = fanout.len() as u32;
+        hot_nodes[idx].fanout_start = f_start;
+        nodes[idx].fanout_start = f_start;
         nodes[idx].fanout_len = list.len() as u32;
         fanout.extend_from_slice(&list);
     }
+    hot_nodes.push(HotNode {
+        meta: 0,
+        rear_ref: 0,
+        side_ref: 0,
+        fanout_start: fanout.len() as u32,
+    });
 
-    let output = initial_output.clone();
-    let locked = initial_locked.clone();
+    // Build full Pos -> GateRef map (preserving every original gate, active or folded constant).
+    let mut pos_to_gate: FxHashMap<Pos, GateRef> = FxHashMap::with_hasher(FxBuildHasher);
+    let mut all_gates: Vec<(Pos, GateRef)> = Vec::with_capacity(raw_count);
+    for (i, rn) in raw_nodes.iter().enumerate() {
+        let gref = match const_val[i] {
+            Some(v) => GateRef::Constant(v),
+            None => GateRef::Active(old_to_new[i]),
+        };
+        pos_to_gate.insert(rn.pos, gref);
+        all_gates.push((rn.pos, gref));
+    }
 
-    Ok(TickGraph {
+    let state = initial_state.clone();
+    let scheduled = vec![0u64; n_active.div_ceil(64).max(1)];
+    let topo = Arc::new(TickTopology {
+        hot_nodes,
+        rear_edges_packed,
+        side_edges_packed,
+        fanout,
+        containers,
+        overflow_rear_len,
+        overflow_side_len,
+        initial_state,
         nodes,
-        pos_to_id: ex.pos_to_id,
         rear_edges,
         side_edges,
-        fanout,
-        initial_output,
-        initial_locked,
+        pos_to_gate,
+        all_gates,
+        folded_constants,
+    });
+
+    Ok(TickGraph {
+        topo,
         tick: 0,
-        output,
-        locked,
-        scheduled_tick: vec![u64::MAX; n_nodes],
-        wheel: (0..WHEEL_SIZE)
-            .map(|_| [Vec::new(), Vec::new(), Vec::new(), Vec::new()])
-            .collect(),
+        state,
+        scheduled,
+        wheel: std::array::from_fn(|_| [Vec::new(), Vec::new(), Vec::new(), Vec::new()]),
+        wheel_mask: 0,
+        prio_mask: [0u8; WHEEL_SIZE],
         pending_count: 0,
-        dirty_buf: Vec::new(),
-        dirty_stamp: vec![0u32; n_nodes],
-        stamp: 0,
+        scratch: Vec::with_capacity(256),
         total_updates: 0,
     })
 }

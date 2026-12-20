@@ -318,26 +318,50 @@ fn gpu_tick_graph_matches_cpu_and_mc_tick() {
     let gpu = GpuTickGraph::compile(tg_base.clone()).unwrap();
     let probes = [r1, r2, torch, r3, btn, br1];
 
-    // Run 4 parallel instances with different tick-0 actions at multiple tick horizons!
+    // Run 4 parallel instances with different tick-0 actions at multiple tick horizons
+    // in BOTH DensePacked8 and SparseWorklist GPU modes!
     let actions: [&[Pos]; 4] = [&[], &[lever], &[btn], &[lever, btn]];
-    for ticks in [1u32, 2, 4, 6, 8, 12, 16, 20, 24, 30] {
-        let gpu_out = gpu.run_parallel(4, &actions, ticks).unwrap();
-        let n = gpu.node_count();
-        for (inst, &acts) in actions.iter().enumerate() {
-            let mut cpu = tg_base.clone();
-            for &p in acts {
-                cpu.use_block(p).unwrap();
+    for mode in [
+        mc_tick_jit::GpuTickMode::DensePacked8,
+        mc_tick_jit::GpuTickMode::SparseWorklist,
+    ] {
+        for ticks in [1u32, 2, 4, 6, 8, 12, 16, 20, 24, 30] {
+            let gpu_out = gpu
+                .run_parallel_with_mode(4, &actions, ticks, mode)
+                .unwrap();
+            let n = gpu.node_count();
+            for (inst, &acts) in actions.iter().enumerate() {
+                let mut cpu = tg_base.clone();
+                for &p in acts {
+                    cpu.use_block(p).unwrap();
+                }
+                cpu.run(u64::from(ticks));
+                for &p in &probes {
+                    let id = gpu.node_at(p).unwrap() as usize;
+                    let g = gpu_out[inst * n + id];
+                    let c = cpu.output_of(id as u32);
+                    assert_eq!(
+                        g, c,
+                        "GPU ({mode:?}) vs CPU mismatch inst={inst} ticks={ticks} pos={p:?} (gpu={g}, cpu={c})"
+                    );
+                }
             }
-            cpu.run(u64::from(ticks));
-            for &p in &probes {
-                let id = gpu.node_at(p).unwrap() as usize;
-                let g = gpu_out[inst * n + id];
-                let c = cpu.output_of(id as u32);
-                assert_eq!(
-                    g, c,
-                    "GPU vs CPU mismatch inst={inst} ticks={ticks} pos={p:?} (gpu={g}, cpu={c})"
-                );
-            }
+        }
+    }
+
+    // Also verify GPU probed sparse readback + multi-core CPU `run_batch_parallel`!
+    let probe_ids: Vec<u32> = probes.iter().map(|&p| gpu.node_at(p).unwrap()).collect();
+    let gpu_probed = gpu
+        .run_parallel_sparse_probed(4, &actions, &probe_ids, 24)
+        .unwrap();
+    let cpu_batch = tg_base.run_batch_parallel(&actions, 24).unwrap();
+    for inst in 0..4 {
+        for (pi, &nid) in probe_ids.iter().enumerate() {
+            assert_eq!(
+                gpu_probed[inst * probe_ids.len() + pi],
+                cpu_batch[inst].output_of(nid),
+                "probed GPU vs parallel CPU mismatch inst={inst} probe={pi}"
+            );
         }
     }
 }

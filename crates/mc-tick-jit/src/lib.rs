@@ -14,7 +14,7 @@ mod gpu_tick_graph;
 #[cfg(feature = "gpu")]
 pub use gpu::{Gpu, GpuClocked, GpuContext};
 #[cfg(feature = "gpu")]
-pub use gpu_tick_graph::GpuTickGraph;
+pub use gpu_tick_graph::{GpuTickGraph, GpuTickMode};
 #[cfg(all(test, feature = "native"))]
 mod kernel_tests;
 #[cfg(feature = "native")]
@@ -24,7 +24,7 @@ pub mod tick_graph;
 pub mod wgsl;
 #[cfg(feature = "native")]
 pub use native::Native;
-pub use tick_graph::{TickEdge, TickGraph, TickNode, TickNodeKind};
+pub use tick_graph::{GateRef, TickEdge, TickGraph, TickNode, TickNodeKind};
 pub use wgsl::{WgslKernel, WgslMode, WgslProgram};
 
 use mc_tick::{Pos, Simulation};

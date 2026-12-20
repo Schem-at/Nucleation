@@ -311,8 +311,10 @@ fn main() -> Result<(), BoxErr> {
     let tg_base = TickGraph::compile(&sim)?;
     let compile_ms = tc.elapsed().as_secs_f64() * 1e3;
     println!(
-        "  TickGraph compiled: {} dynamic gates, {} CSR edges in {compile_ms:.1} ms",
+        "  TickGraph compiled: {} active gates ({} constants folded, {} total), {} CSR edges in {compile_ms:.1} ms",
         tg_base.node_count(),
+        tg_base.folded_constant_count(),
+        tg_base.total_gate_count(),
         tg_base.edge_count()
     );
 
@@ -351,29 +353,30 @@ fn main() -> Result<(), BoxErr> {
         let mut mismatches = 0usize;
         let mut changed_from_init = 0usize;
         let mut sample_diffs = Vec::new();
-        for (idx, n) in tg.nodes().iter().enumerate() {
-            let s_val = sim_node_output(&sim, n.pos);
-            let t_val = tg.outputs()[idx];
-            if s_val != tg_base.outputs()[idx] {
+        for &(pos, gref) in tg.all_gates() {
+            let s_val = sim_node_output(&sim, pos);
+            let t_val = tg.read_gate(gref);
+            if s_val != tg_base.read_gate(gref) {
                 changed_from_init += 1;
             }
             if s_val != t_val {
                 mismatches += 1;
                 if sample_diffs.len() < 8 {
-                    sample_diffs.push((n.pos, n.kind, s_val, t_val));
+                    sample_diffs.push((pos, gref, s_val, t_val));
                 }
             }
         }
-        let pct = 100.0 * (tg.node_count() - mismatches) as f64 / tg.node_count().max(1) as f64;
+        let total_gates = tg.total_gate_count();
+        let pct = 100.0 * (total_gates - mismatches) as f64 / total_gates.max(1) as f64;
         println!(
             "  tick {cp:>3}: match {}/{} ({pct:.4}%)  active_gates_changed={changed_from_init}  tg_updates={}",
-            tg.node_count() - mismatches,
-            tg.node_count(),
+            total_gates - mismatches,
+            total_gates,
             tg.total_updates()
         );
-        for (pos, kind, sv, tv) in &sample_diffs {
+        for (pos, gref, sv, tv) in &sample_diffs {
             println!(
-                "    DIFF local=({},{},{}) world=({},{},{}) kind={kind:?} mc-tick={sv} TickGraph={tv}",
+                "    DIFF local=({},{},{}) world=({},{},{}) ref={gref:?} mc-tick={sv} TickGraph={tv}",
                 pos.x,
                 pos.y,
                 pos.z,
@@ -420,24 +423,16 @@ fn main() -> Result<(), BoxErr> {
         tg_bench.total_updates()
     );
 
-    // 3b. Multi-core CPU TickGraph throughput (1 independent RISC-V CPU per hardware core!)
+    // 3b. Multi-core CPU TickGraph throughput via `run_batch_parallel` (shared Arc topology!)
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     if cores > 1 {
-        let mut workers: Vec<TickGraph> = (0..cores)
-            .map(|_| {
-                let mut g = tg_base.clone();
-                if let Some(lp) = lever_local {
-                    let _ = g.use_block(lp);
-                }
-                g
-            })
-            .collect();
+        let lever_slice_cpu: &[Pos] = match &lever_local {
+            Some(p) => std::slice::from_ref(p),
+            None => &[],
+        };
+        let batch_actions: Vec<&[Pos]> = vec![lever_slice_cpu; cores];
         let t_mc = Instant::now();
-        std::thread::scope(|s| {
-            for w in &mut workers {
-                s.spawn(move || w.run(bench_ticks));
-            }
-        });
+        let workers = tg_base.run_batch_parallel(&batch_actions, bench_ticks)?;
         let mc_s = t_mc.elapsed().as_secs_f64();
         let agg_cpu_tps = (cores as f64) * (bench_ticks as f64) / mc_s;
         let mc_speedup = agg_cpu_tps / (warm_ticks as f64 / warm_s);
@@ -465,88 +460,96 @@ fn main() -> Result<(), BoxErr> {
             Some(p) => std::slice::from_ref(p),
             None => &[],
         };
-        // Fidelity check at tick 10 (no lever!) and first diverging tick with lever vs CPU TickGraph!
-        let gpu_idle = gpu.run_parallel(1, &[&[]], 10)?;
-        let mut idle_diffs = 0usize;
-        let mut idle_samples = Vec::new();
-        for (idx, n) in tg_base.nodes().iter().enumerate() {
-            if gpu_idle[idx] != tg_base.outputs()[idx] {
-                idle_diffs += 1;
-                if idle_samples.len() < 8 {
-                    idle_samples.push((idx, n.pos, n.kind, n.rear_const, n.rear_len, n.side_const, n.side_len, tg_base.outputs()[idx], gpu_idle[idx], tg_base.locked_flags()[idx]));
-                }
-            }
-        }
-        println!("  GPU idle tick-10 diffs (no lever): {idle_diffs}/{}", tg_base.node_count());
-        for s in &idle_samples {
-            println!("    IDLE DIFF id={} pos={:?} kind={:?} rc={} rl={} sc={} sl={} init={} gpu={} locked={}", s.0, s.1, s.2, s.3, s.4, s.5, s.6, s.7, s.8, s.9);
-        }
-
-        // Find exact first tick where GPU differs from CPU (ticks 2, 4, 6, 8, 10, 20, 40, 60)
-        for &probe_t in &[2u32, 4, 6, 10, 20, 40, 60] {
-            let mut cpu_t = tg_base.clone();
-            if let Some(lp) = lever_local {
-                cpu_t.use_block(lp)?;
-            }
-            cpu_t.run(u64::from(probe_t));
-            let gpu_t = gpu.run_parallel(1, &[lever_slice], probe_t)?;
-            let mut nd = 0usize;
-            let mut first = None;
-            for (idx, n) in cpu_t.nodes().iter().enumerate() {
-                if !matches!(n.kind, mc_tick_jit::TickNodeKind::Lamp) && gpu_t[idx] != cpu_t.outputs()[idx] {
-                    nd += 1;
-                    if first.is_none() {
-                        first = Some((idx, n.pos, n.kind, cpu_t.outputs()[idx], gpu_t[idx]));
-                    }
-                }
-            }
-            if nd > 0 {
-                println!("  GPU first diff at tick {probe_t}: {nd} non-lamp diffs, sample={first:?}");
-                break;
-            } else {
-                println!("  GPU tick {probe_t:>2}: 0 non-lamp diffs (100.0000% exact!)");
-            }
-        }
-
-        let gpu_200 = gpu.run_parallel(1, &[lever_slice], 200)?;
-        let mut gpu_diffs = 0usize;
-        let mut gpu_lamp_diffs = 0usize;
-        let mut gpu_samples = Vec::new();
-        for (idx, n) in tg.nodes().iter().enumerate() {
-            if gpu_200[idx] != tg.outputs()[idx] {
-                if matches!(n.kind, mc_tick_jit::TickNodeKind::Lamp) {
-                    gpu_lamp_diffs += 1;
-                } else {
-                    gpu_diffs += 1;
-                    if gpu_samples.len() < 8 {
-                        gpu_samples.push((idx, n.pos, n.kind, tg.outputs()[idx], gpu_200[idx]));
-                    }
-                }
+        // 4a. Event-Driven Indirect-Worklist GPU fidelity & throughput!
+        let gpu_sparse_200 = gpu.run_parallel_sparse(1, &[lever_slice], 200)?;
+        let mut sparse_diffs = 0usize;
+        for idx in 0..tg.node_count() {
+            if gpu_sparse_200[idx] != tg.output_of(idx as u32) {
+                sparse_diffs += 1;
             }
         }
         println!(
-            "  GPU vs CPU TickGraph at tick 200: {}/{} non-lamp gates exact ({gpu_diffs} diffs, {gpu_lamp_diffs} 1-tick lamp diffs)",
-            tg.node_count() - gpu_diffs - gpu_lamp_diffs,
+            "  GPU SparseWorklist vs CPU at tick 200: {}/{} active gates exact ({sparse_diffs} diffs)",
+            tg.node_count() - sparse_diffs,
             tg.node_count()
         );
-        for s in &gpu_samples {
-            println!("    GPU200 DIFF id={} pos={:?} kind={:?} cpu={} gpu={}", s.0, s.1, s.2, s.3, s.4);
-        }
 
-        // Parallel GPU sweep: M instances x 500 ticks in one single GPU submission!
         let gpu_ticks = 500u32;
-        for &m in &[8usize, 64, 128, 256] {
+        for &m in &[64usize, 256, 1024] {
             let actions: Vec<&[Pos]> = vec![lever_slice; m];
-            // Warmup 10 ticks
-            let _ = gpu.run_parallel(m, &actions, 10)?;
+            let _ = gpu.run_parallel_sparse(m, &actions, 10)?;
             let tg0 = Instant::now();
-            let out = gpu.run_parallel(m, &actions, gpu_ticks)?;
+            let out = gpu.run_parallel_sparse(m, &actions, gpu_ticks)?;
             let elapsed = tg0.elapsed().as_secs_f64();
             let agg_tps = (m as f64) * (gpu_ticks as f64) / elapsed;
             let wall_ms = elapsed * 1e3;
             let vs_mc = agg_tps / (warm_ticks as f64 / warm_s);
             println!(
-                "  GPU M={m:>3} parallel CPUs x {gpu_ticks} ticks: {wall_ms:>7.1} ms  -> {:>10.0} aggregate CPU ticks/s ({vs_mc:>6.1}x vs mc-tick, checksum={})",
+                "  GPU Sparse full   M={m:>4} CPUs x {gpu_ticks}t: {wall_ms:>7.1} ms  -> {:>11.0} agg CPU ticks/s ({vs_mc:>7.0}x vs mc-tick, checksum={})",
+                agg_tps,
+                out.iter().map(|&v| v as u64).sum::<u64>()
+            );
+        }
+
+        // Probed GPU Sparse: probe 64 genuinely active gates and verify exact match vs CPU at tick 2000!
+        let mut cpu_2000 = tg_base.clone();
+        if let Some(lp) = lever_local {
+            cpu_2000.use_block(lp)?;
+        }
+        cpu_2000.run(2000);
+        let mut probe_ids: Vec<u32> = (0..tg.node_count() as u32)
+            .filter(|&id| cpu_2000.output_of(id) != tg_base.output_of(id))
+            .take(64)
+            .collect();
+        if probe_ids.is_empty() {
+            probe_ids = (0..64.min(tg.node_count() as u32)).collect();
+        }
+        let expected_probe_sum: u64 = probe_ids.iter().map(|&id| cpu_2000.output_of(id) as u64).sum();
+        let long_ticks = 2000u32;
+        for &m in &[256usize, 1024, 1536, 2048] {
+            let actions: Vec<&[Pos]> = vec![lever_slice; m];
+            if let Err(e) = gpu.run_parallel_sparse_probed(m, &actions, &probe_ids, 10) {
+                println!("  GPU Sparse probed M={m:>4}: skipped ({e})");
+                continue;
+            }
+            let tg0 = Instant::now();
+            match gpu.run_parallel_sparse_probed(m, &actions, &probe_ids, long_ticks) {
+                Ok(out) => {
+                    let elapsed = tg0.elapsed().as_secs_f64();
+                    let agg_tps = (m as f64) * (long_ticks as f64) / elapsed;
+                    let wall_ms = elapsed * 1e3;
+                    let vs_mc = agg_tps / (warm_ticks as f64 / warm_s);
+                    let mut probe_diffs = 0usize;
+                    for inst in 0..m {
+                        for (pi, &nid) in probe_ids.iter().enumerate() {
+                            if out[inst * probe_ids.len() + pi] != cpu_2000.output_of(nid) {
+                                probe_diffs += 1;
+                            }
+                        }
+                    }
+                    println!(
+                        "  GPU Sparse probed M={m:>4} CPUs x {long_ticks}t: {wall_ms:>7.1} ms  -> {:>11.0} agg CPU ticks/s ({vs_mc:>7.0}x vs mc-tick, diffs={probe_diffs}, sum={}/{})",
+                        agg_tps,
+                        out.iter().map(|&v| v as u64).sum::<u64>(),
+                        expected_probe_sum * m as u64
+                    );
+                }
+                Err(e) => println!("  GPU Sparse probed M={m:>4} CPUs x {long_ticks}t: {e}"),
+            }
+        }
+
+        // 4b. Dense 8-wide packed GPU comparison (single compute pass + buffer reuse)
+        for &m in &[64usize, 256] {
+            let actions: Vec<&[Pos]> = vec![lever_slice; m];
+            let _ = gpu.run_parallel_dense(m, &actions, 10)?;
+            let tg0 = Instant::now();
+            let out = gpu.run_parallel_dense(m, &actions, gpu_ticks)?;
+            let elapsed = tg0.elapsed().as_secs_f64();
+            let agg_tps = (m as f64) * (gpu_ticks as f64) / elapsed;
+            let wall_ms = elapsed * 1e3;
+            let vs_mc = agg_tps / (warm_ticks as f64 / warm_s);
+            println!(
+                "  GPU Dense8 M={m:>4} CPUs x {gpu_ticks}t: {wall_ms:>7.1} ms  -> {:>11.0} agg CPU ticks/s ({vs_mc:>7.0}x vs mc-tick, checksum={})",
                 agg_tps,
                 out.iter().map(|&v| v as u64).sum::<u64>()
             );
