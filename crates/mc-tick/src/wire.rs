@@ -331,6 +331,39 @@ pub(crate) fn connects_toward(
     )
 }
 
+#[inline(always)]
+fn side_connected_cursor(
+    rules: &crate::vanilla::VanillaRules,
+    pinfo: &[u32],
+    states: &[StateId],
+    base: usize,
+    layer: isize,
+    step: isize,
+    dir: Dir,
+    can_connect_up: bool,
+) -> bool {
+    use crate::vanilla::{INFO_CONDUCTOR, INFO_STURDY_UP, INFO_WIRE};
+    let side_idx = base.wrapping_add_signed(step);
+    let side_state = states[side_idx];
+    if rules.wire_connects(side_state, dir) {
+        return true;
+    }
+    let side_info = pinfo.get(side_state.raw() as usize).copied().unwrap_or(0);
+    if can_connect_up && (side_info & INFO_STURDY_UP != 0) {
+        let up_state = states[side_idx.wrapping_add_signed(layer)];
+        if pinfo.get(up_state.raw() as usize).copied().unwrap_or(0) & INFO_WIRE != 0 {
+            return true;
+        }
+    }
+    if side_info & INFO_CONDUCTOR == 0 {
+        let down_state = states[side_idx.wrapping_add_signed(-layer)];
+        if pinfo.get(down_state.raw() as usize).copied().unwrap_or(0) & INFO_WIRE != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 #[inline]
 pub(crate) fn connects_toward_fast(
     rules: &crate::vanilla::VanillaRules,
@@ -340,6 +373,80 @@ pub(crate) fn connects_toward_fast(
     toward: Dir,
 ) -> bool {
     if rules.has_power_info() {
+        if !crate::diagnostics::trace_side_enabled() {
+            if let Some(reader) = world.local_reader(pos) {
+                let pinfo = rules.power_info_slice();
+                let states = reader.states;
+                let base = reader.base;
+                let row = reader.row;
+                let layer = reader.layer;
+                let up_state = states[base.wrapping_add_signed(layer)];
+                let can_connect_up =
+                    pinfo.get(up_state.raw() as usize).copied().unwrap_or(0)
+                        & crate::vanilla::INFO_CONDUCTOR
+                        == 0;
+                let step_of = |d: Dir| -> isize {
+                    match d {
+                        Dir::North => -row,
+                        Dir::South => row,
+                        Dir::West => -1,
+                        Dir::East => 1,
+                        _ => 0,
+                    }
+                };
+                let (p0, p1, opp) = match toward {
+                    Dir::North => (Dir::West, Dir::East, Dir::South),
+                    Dir::South => (Dir::West, Dir::East, Dir::North),
+                    Dir::West => (Dir::North, Dir::South, Dir::East),
+                    Dir::East => (Dir::North, Dir::South, Dir::West),
+                    _ => return false,
+                };
+                if side_connected_cursor(
+                    rules,
+                    pinfo,
+                    states,
+                    base,
+                    layer,
+                    step_of(toward),
+                    toward,
+                    can_connect_up,
+                ) {
+                    return true;
+                }
+                if side_connected_cursor(
+                    rules,
+                    pinfo,
+                    states,
+                    base,
+                    layer,
+                    step_of(p0),
+                    p0,
+                    can_connect_up,
+                ) || side_connected_cursor(
+                    rules,
+                    pinfo,
+                    states,
+                    base,
+                    layer,
+                    step_of(p1),
+                    p1,
+                    can_connect_up,
+                ) {
+                    return false;
+                }
+                return has_stored_conn
+                    || side_connected_cursor(
+                        rules,
+                        pinfo,
+                        states,
+                        base,
+                        layer,
+                        step_of(opp),
+                        opp,
+                        can_connect_up,
+                    );
+            }
+        }
         let can_connect_up =
             rules.info(world.get(pos.offset(Dir::Up))) & crate::vanilla::INFO_CONDUCTOR == 0;
         connected_toward_flag(has_stored_conn, toward, |dir| {

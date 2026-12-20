@@ -51,6 +51,8 @@ const MAX_EVENT_CHAIN: usize = 1024;
 struct MovingPhaseScratch {
     due: Vec<PendingMove>,
     due_ticks: Vec<crate::schedule::ScheduledTick>,
+    events_batch: Vec<BlockEvent>,
+    events_refused: Vec<BlockEvent>,
 }
 
 impl std::fmt::Debug for MovingPhaseScratch {
@@ -486,9 +488,22 @@ pub struct Simulation {
     /// Optional compiled tick-accurate redstone engine for static logic regions.
     #[cfg(feature = "live-wire-plans")]
     compiled_tick: Option<Box<crate::compiled_tick::CompiledTickEngine>>,
-    /// Set once compilation declines a build (e.g. doors/flyers) to avoid retries.
+    /// Set once compilation structurally declines a build to avoid retries.
     #[cfg(feature = "live-wire-plans")]
     compiled_tick_rejected: bool,
+    /// Remaining dynamically-quiet ticks before retrying compiled execution
+    /// after a dynamic piston/boundary bailout (adaptive hybrid re-entry).
+    #[cfg(feature = "live-wire-plans")]
+    compiled_tick_cooldown: u32,
+    /// Exponential backoff counter for repeated short-lived boundary bailouts.
+    #[cfg(feature = "live-wire-plans")]
+    compiled_tick_bails: u8,
+    /// Consecutive clean ticks completed by the active compiled engine.
+    #[cfg(feature = "live-wire-plans")]
+    compiled_tick_clean_ticks: u32,
+    /// Total times the simulation compiled or re-entered compiled execution.
+    #[cfg(feature = "live-wire-plans")]
+    compiled_tick_compiles: u64,
 }
 
 
@@ -573,6 +588,14 @@ impl Simulation {
             compiled_tick: None,
             #[cfg(feature = "live-wire-plans")]
             compiled_tick_rejected: false,
+            #[cfg(feature = "live-wire-plans")]
+            compiled_tick_cooldown: 0,
+            #[cfg(feature = "live-wire-plans")]
+            compiled_tick_bails: 0,
+            #[cfg(feature = "live-wire-plans")]
+            compiled_tick_clean_ticks: 0,
+            #[cfg(feature = "live-wire-plans")]
+            compiled_tick_compiles: 0,
         }
     }
 
@@ -1015,6 +1038,7 @@ impl Simulation {
         #[cfg(feature = "live-wire-plans")]
         self.flush_and_drop_compiled();
         self.comparator_out.insert(pos, strength);
+        self.world.bump_gen();
     }
 
     /// Record that `pos` holds a block entity. `placeInWorld` calls

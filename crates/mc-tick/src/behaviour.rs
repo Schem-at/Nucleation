@@ -125,10 +125,7 @@ enum UpdateEntryRepr {
         pos: Pos,
         cursor: u8,
     },
-    Custom {
-        items: Vec<(Pos, Dir, UpdateKind)>,
-        cursor: usize,
-    },
+    Custom(Box<(Vec<(Pos, Dir, UpdateKind)>, usize)>),
 }
 
 /// One collected neighbour-update entry — vanilla's `NeighborUpdates` unit.
@@ -175,9 +172,9 @@ impl PartialEq for UpdateEntry {
                 UpdateEntryRepr::OwnShapes { pos: b, cursor: cb },
             ) => a == b && ca == cb,
             (
-                UpdateEntryRepr::Custom { items: a, cursor: ca },
-                UpdateEntryRepr::Custom { items: b, cursor: cb },
-            ) => a.get(*ca..).unwrap_or(&[]) == b.get(*cb..).unwrap_or(&[]),
+                UpdateEntryRepr::Custom(a),
+                UpdateEntryRepr::Custom(b),
+            ) => a.0.get(a.1..).unwrap_or(&[]) == b.0.get(b.1..).unwrap_or(&[]),
             _ => {
                 let mut a = self.clone();
                 let mut b = other.clone();
@@ -200,10 +197,17 @@ impl Eq for UpdateEntry {}
 /// Logged where the update is *requested*, which is where the game logs its
 /// own, so the two sequences line up call for call. Granularity is the call,
 /// not the notification: one `neighbors_at` covers six neighbours.
+#[inline(always)]
 pub(crate) fn trace_update(kind: &str, pos: Pos) {
     if crate::diagnostics::trace_updates_enabled() {
-        eprintln!("[upd] {kind} {} {} {}", pos.x, pos.y, pos.z);
+        trace_update_slow(kind, pos);
     }
+}
+
+#[cold]
+#[inline(never)]
+fn trace_update_slow(kind: &str, pos: Pos) {
+    eprintln!("[upd] {kind} {} {} {}", pos.x, pos.y, pos.z);
 }
 
 /// `MC_TICK_TRACE_WRITE=x,y,z[;...]` — every write landing on a position.
@@ -211,10 +215,16 @@ pub(crate) fn trace_update(kind: &str, pos: Pos) {
 /// A divergence that is a *write* rather than an event is invisible in both the
 /// event log and the notification log, and that is where these have been
 /// hiding. This says who touched a block and with which flags.
+#[inline(always)]
 pub(crate) fn trace_write(kind: &str, pos: Pos, states: &StateRegistry, to: StateId) {
-    if !crate::diagnostics::trace_write_enabled() {
-        return;
+    if crate::diagnostics::trace_write_enabled() {
+        trace_write_slow(kind, pos, states, to);
     }
+}
+
+#[cold]
+#[inline(never)]
+fn trace_write_slow(kind: &str, pos: Pos, states: &StateRegistry, to: StateId) {
     let Some(filter) = crate::diagnostics::trace_write() else {
         return;
     };
@@ -233,11 +243,53 @@ pub(crate) fn trace_write(kind: &str, pos: Pos, states: &StateRegistry, to: Stat
     }
 }
 
+#[cold]
+#[inline(never)]
+fn trace_notify_slow(tick: u64, pos: Pos, kind: UpdateKind, from: Dir, state: StateId, states: &StateRegistry) {
+    if let Some(filter) = crate::diagnostics::trace_notify() {
+        let filter = filter.to_string_lossy().to_string();
+        let key = format!("{},{},{}", pos.x, pos.y, pos.z);
+        if filter.split(';').any(|want| want.trim() == key) {
+            eprintln!(
+                "[t{tick}] notify ({key}) {kind:?} from {from:?}  {}",
+                states.descriptor(state).unwrap_or("minecraft:air")
+            );
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn trace_sched_slow(tick: u64, pos: Pos, delay: u64, priority: TickPriority, boundary: bool) {
+    if let Some(filter) = crate::diagnostics::trace_sched() {
+        let wanted = filter.to_string_lossy().split(';').any(|t| {
+            let c: Vec<i32> = t.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+            matches!(c[..], [x, y, z] if Pos::new(x, y, z) == pos)
+        });
+        if wanted {
+            eprintln!(
+                "[sched] t{tick} {:?} delay={delay} prio={priority:?} boundary={boundary}",
+                (pos.x, pos.y, pos.z),
+            );
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn trace_event_queue_slow(tick: u64, pos: Pos, id: u8, block: StateId, states: &StateRegistry) {
+    eprintln!(
+        "[t{tick}] queue  {:?} id={id} on {}",
+        (pos.x, pos.y, pos.z),
+        states.descriptor(block).unwrap_or("?")
+    );
+}
+
 impl UpdateEntry {
     /// An entry dispatching `items` in order.
     pub fn new(items: Vec<(Pos, Dir, UpdateKind)>) -> Self {
         Self {
-            repr: UpdateEntryRepr::Custom { items, cursor: 0 },
+            repr: UpdateEntryRepr::Custom(Box::new((items, 0))),
         }
     }
 
@@ -350,9 +402,9 @@ impl UpdateEntry {
                 let dir = crate::pos::UPDATE_SHAPE_ORDER[idx];
                 Some((*pos, dir, UpdateKind::Shape))
             }
-            UpdateEntryRepr::Custom { items, cursor } => {
-                let item = items.get(*cursor).copied();
-                *cursor += 1;
+            UpdateEntryRepr::Custom(custom) => {
+                let item = custom.0.get(custom.1).copied();
+                custom.1 += 1;
                 item
             }
         }
@@ -598,18 +650,16 @@ impl<'a> TickCtx<'a> {
         let start = *cursor;
         let mut omitted = 0;
         let bounds = self.world.bounds();
-        let (steps, order, kind, skip) = if SHAPE {
+        let (steps, order, skip) = if SHAPE {
             (
                 [-1, 1, -row, row, -layer, layer],
                 crate::pos::UPDATE_SHAPE_ORDER,
-                UpdateKind::Shape,
                 FLAG_INERT | FLAG_NO_SHAPE_UPDATE,
             )
         } else {
             (
                 [-1, 1, -layer, layer, -row, row],
                 crate::pos::UPDATE_ORDER,
-                UpdateKind::Neighbor,
                 FLAG_INERT | FLAG_NO_NEIGHBOR,
             )
         };
@@ -630,7 +680,11 @@ impl<'a> TickCtx<'a> {
                 continue;
             }
             let dir = order[i];
-            table.dispatch_active(state, self, origin.offset(dir), dir.opposite(), kind);
+            if SHAPE {
+                table.dispatch_shape(state, self, origin.offset(dir), dir.opposite());
+            } else {
+                table.dispatch_neighbor(state, self, origin.offset(dir), dir.opposite());
+            }
             if !self.updates.is_empty() || self.world.bounds() != bounds {
                 *cursor = (i + 1) as u8;
                 return Some(usize::from(*cursor - start) - omitted);
@@ -638,6 +692,73 @@ impl<'a> TickCtx<'a> {
         }
         *cursor = 6;
         Some(usize::from(*cursor - start) - omitted)
+    }
+
+    /// Direct stack-based `update_neighbors_at(pos) + drain()` fast path: avoids
+    /// pushing/popping `self.updates` and `pump.pending` when no nested updates
+    /// are raised during the 6-neighbour pass.
+    #[inline]
+    pub(crate) fn update_neighbors_and_drain(&mut self, pos: Pos) {
+        if self.try_direct_batch::<false>(pos) {
+            return;
+        }
+        self.update_neighbors_at(pos);
+        self.drain();
+    }
+
+    /// Direct stack-based `update_neighbour_shapes(pos) + drain()` fast path.
+    #[inline]
+    pub(crate) fn update_neighbour_shapes_and_drain(&mut self, pos: Pos) {
+        if self.try_direct_batch::<true>(pos) {
+            return;
+        }
+        self.update_neighbour_shapes(pos);
+        self.drain();
+    }
+
+    #[inline]
+    fn try_direct_batch<const SHAPE: bool>(&mut self, pos: Pos) -> bool {
+        if !self.updates.is_empty()
+            || crate::diagnostics::trace_updates_enabled()
+            || crate::diagnostics::trace_notify_enabled()
+        {
+            return false;
+        }
+        let Some(table) = self.behaviours else {
+            return false;
+        };
+        let Some(pump) = self.drain.take() else {
+            return false;
+        };
+        if !pump.pending.is_empty() || pump.upd_log.is_some() {
+            self.drain = Some(pump);
+            return false;
+        }
+        let mut cursor = 0u8;
+        let ran = self.notify_batch::<SHAPE>(table, pos, &mut cursor, pump.unknown_seen, None);
+        let Some(_) = ran else {
+            self.drain = Some(pump);
+            return false;
+        };
+        if cursor == 6 && self.updates.is_empty() {
+            self.drain = Some(pump);
+            return true;
+        }
+        if cursor < 6 {
+            let entry = if SHAPE {
+                UpdateEntry {
+                    repr: UpdateEntryRepr::NeighborShapes { pos, cursor },
+                }
+            } else {
+                UpdateEntry {
+                    repr: UpdateEntryRepr::NeighborsAt { pos, cursor },
+                }
+            };
+            pump.pending.push(entry);
+        }
+        self.drain = Some(pump);
+        self.drain();
+        true
     }
 
     /// Deliver every queued update now, exactly as [`Simulation::propagate`]
@@ -803,17 +924,7 @@ impl<'a> TickCtx<'a> {
                 });
             }
             if trace_notify {
-                if let Some(filter) = crate::diagnostics::trace_notify() {
-                    let filter = filter.to_string_lossy().to_string();
-                    let key = format!("{},{},{}", pos.x, pos.y, pos.z);
-                    if filter.split(';').any(|want| want.trim() == key) {
-                        eprintln!(
-                            "[t{}] notify ({key}) {kind:?} from {from:?}  {}",
-                            self.tick,
-                            self.states.descriptor(state).unwrap_or("minecraft:air")
-                        );
-                    }
-                }
+                trace_notify_slow(self.tick, pos, kind, from, state, self.states);
             }
             if !table.dispatch_update(state, self, pos, from, kind) && state != StateId::AIR {
                 pump.unknown_seen.push(state);
@@ -832,20 +943,7 @@ impl<'a> TickCtx<'a> {
         // order. Two blocks scheduled for the same tick fire in insertion
         // order, so this is what decides races between them.
         if crate::diagnostics::trace_sched_enabled() {
-            if let Some(filter) = crate::diagnostics::trace_sched() {
-                let wanted = filter.to_string_lossy().split(';').any(|t| {
-                    let c: Vec<i32> = t.split(',').filter_map(|n| n.trim().parse().ok()).collect();
-                    matches!(c[..], [x, y, z] if Pos::new(x, y, z) == pos)
-                });
-                if wanted {
-                    eprintln!(
-                        "[sched] t{} {:?} delay={delay} prio={priority:?} boundary={}",
-                        self.tick,
-                        (pos.x, pos.y, pos.z),
-                        self.boundary
-                    );
-                }
-            }
+            trace_sched_slow(self.tick, pos, delay, priority, self.boundary);
         }
         // Folded into the delay rather than the tick so that a boundary schedule
         // before tick 0 still lands on tick `delay - 1` instead of underflowing.
@@ -875,13 +973,7 @@ impl<'a> TickCtx<'a> {
     pub fn queue_event(&mut self, pos: Pos, id: u8, param: u8) {
         let block = self.world.get(pos);
         if crate::diagnostics::trace_events_enabled() {
-            eprintln!(
-                "[t{}] queue  {:?} id={} on {}",
-                self.tick,
-                (pos.x, pos.y, pos.z),
-                id,
-                self.states.descriptor(block).unwrap_or("?")
-            );
+            trace_event_queue_slow(self.tick, pos, id, block, self.states);
         }
         self.events.push(BlockEvent {
             pos,
@@ -973,11 +1065,9 @@ impl<'a> TickCtx<'a> {
     /// from looping forever.
     pub fn set(&mut self, pos: Pos, state: StateId) {
         trace_write("set(flag3)", pos, self.states, state);
-        let previous = self.world.get(pos);
-        if previous == state {
+        let Some(previous) = self.world.swap(pos, state) else {
             return;
-        }
-        self.world.set(pos, state);
+        };
         if let Some(log) = self.log.as_deref_mut() {
             log.push(BlockChange {
                 tick: self.tick,
@@ -990,18 +1080,16 @@ impl<'a> TickCtx<'a> {
         // `LevelChunk.setBlockState`: `onRemove` runs first, and only when
         // the block *identity* changed — a wire flipping power stays a wire
         // and hears nothing.
-        if self.states.block_of_opt(previous) != self.states.block_of_opt(state) {
-            if let Some(table) = self.behaviours {
-                if table.has_on_removed(previous) {
-                    if let Some(behaviour) = table.get(previous) {
-                        behaviour.on_removed(self, pos);
-                    }
+        if let Some(table) = self.behaviours {
+            if table.has_on_removed(previous)
+                && self.states.block_of_opt(previous) != self.states.block_of_opt(state)
+            {
+                if let Some(behaviour) = table.get(previous) {
+                    behaviour.on_removed(self, pos);
                 }
             }
-        }
-        // `LevelChunk.setBlockState` runs `onPlace` before `markAndNotifyBlock`
-        // reaches the neighbours at all.
-        if let Some(table) = self.behaviours {
+            // `LevelChunk.setBlockState` runs `onPlace` before `markAndNotifyBlock`
+            // reaches the neighbours at all.
             if table.has_on_state_changed(state) {
                 if let Some(behaviour) = table.get(state) {
                     behaviour.on_state_changed(self, pos);
@@ -1021,8 +1109,7 @@ impl<'a> TickCtx<'a> {
         //
         // Nested calls are unaffected: `drain` is a no-op while a drain is
         // already running, which is exactly what `addAndRun` does.
-        self.update_neighbors_at(pos);
-        self.drain();
+        self.update_neighbors_and_drain(pos);
         self.indirect_shapes(pos, previous);
         self.update_neighbour_shapes(pos);
         self.indirect_shapes(pos, state);
@@ -1043,19 +1130,32 @@ impl<'a> TickCtx<'a> {
     /// a landed piston queues its power check before waking the piston below it.
     pub(crate) fn land_moved_block(&mut self, pos: Pos, state: StateId) {
         self.set_quiet(pos, state);
-        self.update_self_shapes(pos);
-        self.drain();
-        let state = self.world.get(pos);
-        if let Some(behaviour) = self.behaviours.and_then(|table| table.get(state)) {
-            behaviour.on_placed(self, pos);
+        let observing = self.drain.as_ref().is_some_and(|d| d.upd_log.is_some())
+            || crate::diagnostics::trace_updates_enabled()
+            || crate::diagnostics::trace_notify_enabled();
+        let initial_flags = self.behaviours.map_or(0, |t| t.flags_of(state));
+        let skip_own_shapes = !observing
+            && (initial_flags & (FLAG_INERT | FLAG_NO_SHAPE_UPDATE) != 0);
+        if !skip_own_shapes {
+            self.update_self_shapes(pos);
+            self.drain();
         }
-        self.drain();
-        self.update_neighbors_at(pos);
-        self.drain();
-        self.update_neighbour_shapes(pos);
-        self.drain();
-        self.notify(pos, Dir::Down);
-        self.drain();
+        let state = if skip_own_shapes { state } else { self.world.get(pos) };
+        let post_flags = self.behaviours.map_or(0, |t| t.flags_of(state));
+        if post_flags & FLAG_INERT == 0 {
+            if let Some(behaviour) = self.behaviours.and_then(|table| table.get(state)) {
+                behaviour.on_placed(self, pos);
+                self.drain();
+            }
+        }
+        self.update_neighbors_and_drain(pos);
+        self.update_neighbour_shapes_and_drain(pos);
+        let final_state = self.world.get(pos);
+        let final_flags = self.behaviours.map_or(0, |t| t.flags_of(final_state));
+        if observing || (final_flags & (FLAG_INERT | FLAG_NO_NEIGHBOR) == 0) {
+            self.notify(pos, Dir::Down);
+            self.drain();
+        }
     }
 
     /// Set the state at `pos`, recording it, without notifying its neighbours.
@@ -1067,11 +1167,9 @@ impl<'a> TickCtx<'a> {
     /// logged; only the notifications are withheld.
     pub fn set_quiet(&mut self, pos: Pos, state: StateId) {
         trace_write("set_quiet", pos, self.states, state);
-        let previous = self.world.get(pos);
-        if previous == state {
+        let Some(previous) = self.world.swap(pos, state) else {
             return;
-        }
-        self.world.set(pos, state);
+        };
         if let Some(log) = self.log.as_deref_mut() {
             log.push(BlockChange {
                 tick: self.tick,
@@ -1089,11 +1187,9 @@ impl<'a> TickCtx<'a> {
     /// watching redstone dust sees a power change at all.
     pub fn set_shape_only(&mut self, pos: Pos, state: StateId) {
         trace_write("set_shape_only", pos, self.states, state);
-        let previous = self.world.get(pos);
-        if previous == state {
+        let Some(previous) = self.world.swap(pos, state) else {
             return;
-        }
-        self.world.set(pos, state);
+        };
         if let Some(log) = self.log.as_deref_mut() {
             log.push(BlockChange {
                 tick: self.tick,
@@ -1127,11 +1223,9 @@ impl<'a> TickCtx<'a> {
             return;
         }
         trace_write("set_shape_only", pos, self.states, state);
-        let previous = self.world.get(pos);
-        if previous == state {
+        let Some(previous) = self.world.swap_wire_power(pos, state) else {
             return;
-        }
-        self.world.set(pos, state);
+        };
         if let Some(log) = self.log.as_deref_mut() {
             log.push(BlockChange {
                 tick: self.tick,
@@ -1172,18 +1266,24 @@ impl<'a> TickCtx<'a> {
     /// invokes the removed block's callback even without ordinary neighbor
     /// updates. A moved, pulsing observer must withdraw its output here.
     pub(crate) fn set_piston_moved(&mut self, pos: Pos, state: StateId, shapes: bool) {
-        let previous = self.world.get(pos);
-        if previous == state {
+        trace_write("set_quiet", pos, self.states, state);
+        let Some(previous) = self.world.swap(pos, state) else {
             return;
+        };
+        if let Some(log) = self.log.as_deref_mut() {
+            log.push(BlockChange {
+                tick: self.tick,
+                pos,
+                from: previous,
+                to: state,
+            });
         }
-        self.set_quiet(pos, state);
-        if !self.states.same_block(previous, state) {
-            if let Some(table) = self.behaviours {
-                if table.has_on_removed(previous) {
-                    if let Some(behaviour) = table.get(previous) {
-                        behaviour.on_removed(self, pos);
-                        self.drain();
-                    }
+        self.reconcile_ticker(pos, previous, state);
+        if let Some(table) = self.behaviours {
+            if table.has_on_removed(previous) && !self.states.same_block(previous, state) {
+                if let Some(behaviour) = table.get(previous) {
+                    behaviour.on_removed(self, pos);
+                    self.drain();
                 }
             }
         }
@@ -1222,6 +1322,7 @@ impl<'a> TickCtx<'a> {
     /// Remember the output strength a comparator at `pos` is now emitting.
     pub fn store_comparator_output(&mut self, pos: Pos, strength: u8) {
         self.comparator_out.insert(pos, strength);
+        self.world.bump_gen();
     }
 
     /// Record that a torch at `pos` toggled on this tick.
@@ -2210,6 +2311,59 @@ impl BehaviourTable {
     }
 
     #[inline]
+    fn dispatch_neighbor(&self, state: StateId, ctx: &mut TickCtx<'_>, pos: Pos, from: Dir) {
+        let Some(entry) = self.entries[state.raw() as usize].as_ref() else {
+            return;
+        };
+        match entry {
+            RegisteredBehaviour::VanillaWire(wire) => {
+                wire.on_neighbor_changed_vanilla(ctx, pos, from);
+            }
+            RegisteredBehaviour::VanillaPiston(piston) => {
+                piston.on_neighbor_changed(ctx, pos, from);
+            }
+            RegisteredBehaviour::VanillaRepeater(repeater) => {
+                repeater.on_neighbor_changed(ctx, pos, from);
+            }
+            RegisteredBehaviour::VanillaComparator(comparator) => {
+                comparator.on_neighbor_changed(ctx, pos, from);
+            }
+            RegisteredBehaviour::VanillaTorch(torch) => {
+                torch.on_neighbor_changed(ctx, pos, from);
+            }
+            RegisteredBehaviour::VanillaLamp(lamp) => {
+                lamp.on_neighbor_changed(ctx, pos, from);
+            }
+            RegisteredBehaviour::Dynamic(behaviour) => {
+                behaviour.on_neighbor_changed(ctx, pos, from);
+            }
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn dispatch_shape(&self, state: StateId, ctx: &mut TickCtx<'_>, pos: Pos, from: Dir) {
+        let Some(entry) = self.entries[state.raw() as usize].as_ref() else {
+            return;
+        };
+        match entry {
+            RegisteredBehaviour::VanillaObserver(observer) => {
+                observer.on_shape_update(ctx, pos, from);
+            }
+            RegisteredBehaviour::VanillaWire(wire) => {
+                wire.on_shape_update_vanilla(ctx, pos, from);
+            }
+            RegisteredBehaviour::VanillaRepeater(repeater) => {
+                repeater.on_shape_update(ctx, pos, from);
+            }
+            RegisteredBehaviour::Dynamic(behaviour) => {
+                behaviour.on_shape_update(ctx, pos, from);
+            }
+            _ => {}
+        }
+    }
+
+    #[inline]
     fn dispatch_active(
         &self,
         state: StateId,
@@ -2218,44 +2372,9 @@ impl BehaviourTable {
         from: Dir,
         kind: UpdateKind,
     ) {
-        let Some(entry) = self.entries[state.raw() as usize].as_ref() else {
-            return;
-        };
-        match (kind, entry) {
-            (UpdateKind::Neighbor, RegisteredBehaviour::VanillaWire(wire)) => {
-                wire.on_neighbor_changed_vanilla(ctx, pos, from);
-            }
-            (UpdateKind::Shape, RegisteredBehaviour::VanillaWire(wire)) => {
-                wire.on_shape_update_vanilla(ctx, pos, from);
-            }
-            (UpdateKind::Neighbor, RegisteredBehaviour::VanillaRepeater(repeater)) => {
-                repeater.on_neighbor_changed(ctx, pos, from);
-            }
-            (UpdateKind::Shape, RegisteredBehaviour::VanillaRepeater(repeater)) => {
-                repeater.on_shape_update(ctx, pos, from);
-            }
-            (UpdateKind::Neighbor, RegisteredBehaviour::VanillaComparator(comparator)) => {
-                comparator.on_neighbor_changed(ctx, pos, from);
-            }
-            (UpdateKind::Neighbor, RegisteredBehaviour::VanillaTorch(torch)) => {
-                torch.on_neighbor_changed(ctx, pos, from);
-            }
-            (UpdateKind::Shape, RegisteredBehaviour::VanillaObserver(observer)) => {
-                observer.on_shape_update(ctx, pos, from);
-            }
-            (UpdateKind::Neighbor, RegisteredBehaviour::VanillaLamp(lamp)) => {
-                lamp.on_neighbor_changed(ctx, pos, from);
-            }
-            (UpdateKind::Neighbor, RegisteredBehaviour::VanillaPiston(piston)) => {
-                piston.on_neighbor_changed(ctx, pos, from);
-            }
-            (UpdateKind::Neighbor, RegisteredBehaviour::Dynamic(behaviour)) => {
-                behaviour.on_neighbor_changed(ctx, pos, from);
-            }
-            (UpdateKind::Shape, RegisteredBehaviour::Dynamic(behaviour)) => {
-                behaviour.on_shape_update(ctx, pos, from);
-            }
-            _ => {}
+        match kind {
+            UpdateKind::Neighbor => self.dispatch_neighbor(state, ctx, pos, from),
+            UpdateKind::Shape => self.dispatch_shape(state, ctx, pos, from),
         }
     }
 

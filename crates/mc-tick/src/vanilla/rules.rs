@@ -1,9 +1,10 @@
 use super::environment::max_stack;
 use super::{
     code_to_dir, dir_code, wire_shape_index, VanillaRules, INFO_COMPARATOR, INFO_CONDUCTOR,
-    INFO_DIODE, INFO_FULL_CUBE, INFO_POWERED, INFO_REDSTONE_BLOCK, INFO_SIGNAL_SOURCE,
-    INFO_STURDY_UP, INFO_WIRE, INFO_WIRE_CONNECTED, SHIFT_EMIT_EXCEPT, SHIFT_EMIT_ONLY,
-    SHIFT_FACING, SHIFT_LEVEL, SHIFT_STRONG_INTO, SHIFT_WIRE_SIDES,
+    INFO_DIODE, INFO_FULL_CUBE, INFO_LIT_WIRE, INFO_POWERED, INFO_REDSTONE_BLOCK,
+    INFO_SIGNAL_SOURCE, INFO_STRONG_POWERED, INFO_STURDY_UP, INFO_WIRE, INFO_WIRE_CONNECTED,
+    SHIFT_EMIT_EXCEPT, SHIFT_EMIT_ONLY, SHIFT_FACING, SHIFT_LEVEL, SHIFT_STRONG_INTO,
+    SHIFT_WIRE_SIDES,
 };
 use crate::components::{CrossKind, PowerSource};
 use crate::piston::{Movability, Sticky};
@@ -18,9 +19,14 @@ impl VanillaRules {
         !self.power_info.is_empty()
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn info(&self, state: StateId) -> u32 {
         self.power_info.get(state.raw() as usize).copied().unwrap_or(0)
+    }
+
+    #[inline(always)]
+    pub(crate) fn power_info_slice(&self) -> &[u32] {
+        &self.power_info
     }
 
     #[cfg(feature = "live-wire-plans")]
@@ -88,6 +94,9 @@ impl VanillaRules {
             }
             if let Some(&(power, sides)) = self.wires.get(&id) {
                 bits |= INFO_WIRE | (u32::from(power & 15) << SHIFT_LEVEL);
+                if power > 0 {
+                    bits |= INFO_LIT_WIRE;
+                }
                 shape_code[raw] = wire_shape_index(0, sides) as u8;
                 let mut side_mask = 0u32;
                 for (idx, side) in sides.into_iter().enumerate() {
@@ -122,6 +131,9 @@ impl VanillaRules {
             }
             if let Some(&dir) = self.strong_into.get(&id) {
                 bits |= dir_code(dir) << SHIFT_STRONG_INTO;
+                if bits & INFO_POWERED != 0 {
+                    bits |= INFO_STRONG_POWERED;
+                }
             }
             if let Some(&dir) = self.emit_only.get(&id) {
                 bits |= dir_code(dir) << SHIFT_EMIT_ONLY;
@@ -135,6 +147,32 @@ impl VanillaRules {
             table[raw] = bits;
         }
         self.wire_shape_code = shape_code;
+        let mut mov = vec![0u8; state_count];
+        for (raw, slot) in mov.iter_mut().enumerate() {
+            let id = StateId(raw as u16);
+            let mut f = 0u8;
+            if id == StateId::AIR {
+                f |= crate::piston::MOV_EMPTY;
+            } else if !self.immovable.contains(&id) {
+                f |= crate::piston::MOV_MOVABLE;
+            }
+            if self.destroyed_by_push.contains(&id) {
+                f |= crate::piston::MOV_DESTROYS;
+            }
+            if self.push_only.contains(&id) {
+                f |= crate::piston::MOV_PUSH_ONLY;
+            }
+            if self.slime.contains(&id) {
+                f |= crate::piston::MOV_SLIME;
+            } else if self.honey.contains(&id) {
+                f |= crate::piston::MOV_HONEY;
+            }
+            if self.moving_pistons.contains(&id) {
+                f |= crate::piston::MOV_MOVING_PISTON;
+            }
+            *slot = f;
+        }
+        self.movability_flags = mov;
         #[cfg(not(feature = "live-wire-plans"))]
         { self.power_info = table; }
         #[cfg(feature = "live-wire-plans")]
@@ -348,10 +386,16 @@ impl VanillaRules {
 
     pub(super) fn block_signal_cursor(&self, world: &World, outs: &crate::behaviour::ComparatorOutputs, pos: Pos) -> Option<u8> {
         let reader = world.local_reader(pos)?;
-        let mut best = 0u8;
         if !self.power_info.is_empty() {
-            let states = reader.states;
+            let pinfo = self.power_info_slice();
+            let rules_ptr = pinfo.as_ptr() as usize;
             let base = reader.base;
+            if let Some(cached) = world.memo_block_signal_get(rules_ptr, base) {
+                return Some(cached);
+            }
+            let mut best = 0u8;
+            let mut saw_comparator = false;
+            let states = reader.states;
             let row = reader.row;
             let layer = reader.layer;
             let steps: [(Dir, isize, u32); 6] = [
@@ -362,13 +406,10 @@ impl VanillaRules {
                 (Dir::West, -1, 6),
                 (Dir::East, 1, 5),
             ];
-            for (dir, step, toward_code) in steps {
+            for &(dir, step, toward_code) in &steps {
                 let n_idx = base.wrapping_add_signed(step);
                 let state = states[n_idx];
-                if state == StateId::AIR {
-                    continue;
-                }
-                let info = self.info(state);
+                let info = pinfo.get(state.raw() as usize).copied().unwrap_or(0);
                 if info & (INFO_POWERED | INFO_CONDUCTOR) == 0 {
                     continue;
                 }
@@ -378,6 +419,7 @@ impl VanillaRules {
                     if (only == 0 || only == toward_code) && (except == 0 || except != toward_code)
                     {
                         if info & INFO_COMPARATOR != 0 {
+                            saw_comparator = true;
                             outs.get(&pos.offset(dir)).copied().unwrap_or(0)
                         } else {
                             ((info >> SHIFT_LEVEL) & 15) as u8
@@ -389,20 +431,19 @@ impl VanillaRules {
                     0
                 };
                 if signal < 15 && (info & INFO_CONDUCTOR != 0) {
-                    for (sdir, sstep, st_code) in steps {
+                    for &(sdir, sstep, st_code) in &steps {
                         let source = states[n_idx.wrapping_add_signed(sstep)];
-                        if source == StateId::AIR {
+                        let sinfo = pinfo.get(source.raw() as usize).copied().unwrap_or(0);
+                        if sinfo & INFO_STRONG_POWERED == 0 {
                             continue;
                         }
-                        let sinfo = self.info(source);
-                        if ((sinfo >> SHIFT_STRONG_INTO) & 7) == st_code
-                            && (sinfo & INFO_POWERED != 0)
-                        {
+                        if ((sinfo >> SHIFT_STRONG_INTO) & 7) == st_code {
                             let only = (sinfo >> SHIFT_EMIT_ONLY) & 7;
                             let except = (sinfo >> SHIFT_EMIT_EXCEPT) & 7;
                             if (only == 0 || only == st_code) && (except == 0 || except != st_code)
                             {
                                 let emitted = if sinfo & INFO_COMPARATOR != 0 {
+                                    saw_comparator = true;
                                     outs.get(&pos.offset(dir).offset(sdir))
                                         .copied()
                                         .unwrap_or(0)
@@ -426,8 +467,12 @@ impl VanillaRules {
                     }
                 }
             }
+            if !saw_comparator && best <= 15 {
+                world.memo_block_signal_put(rules_ptr, base, best);
+            }
             return Some(best);
         }
+        let mut best = 0u8;
         for dir in crate::pos::ALL_DIRS {
             let (x, y, z) = dir.delta();
             let state = reader.get([x, y, z]);
@@ -779,36 +824,52 @@ impl crate::wire::WireWorld for VanillaRules {
     fn incoming_signal(&self, world: &World, pos: Pos) -> u8 {
         let mut best = 0u8;
         if !self.power_info.is_empty() {
+            let pinfo = self.power_info_slice();
             if let Some(reader) = world.local_reader(pos) {
                 let states = reader.states;
                 let base = reader.base;
                 let row = reader.row;
                 let layer = reader.layer;
-                let covered =
-                    self.info(states[base.wrapping_add_signed(layer)]) & INFO_CONDUCTOR != 0;
+                let covered = pinfo
+                    .get(states[base.wrapping_add_signed(layer)].raw() as usize)
+                    .copied()
+                    .unwrap_or(0)
+                    & INFO_CONDUCTOR
+                    != 0;
                 for step in [-row, row, -1, 1] {
                     let side_idx = base.wrapping_add_signed(step);
-                    let sstate = states[side_idx];
-                    let sinfo = self.info(sstate);
-                    if sinfo & INFO_WIRE != 0 {
-                        best = best.max(((sinfo >> SHIFT_LEVEL) & 15) as u8);
+                    let sinfo = pinfo
+                        .get(states[side_idx].raw() as usize)
+                        .copied()
+                        .unwrap_or(0);
+                    if sinfo & INFO_LIT_WIRE != 0 {
+                        let lvl = ((sinfo >> SHIFT_LEVEL) & 15) as u8;
+                        if lvl > best {
+                            best = lvl;
+                        }
                     }
                     if sinfo & INFO_CONDUCTOR != 0 {
                         if !covered {
-                            let ustate = states[side_idx.wrapping_add_signed(layer)];
-                            if ustate != StateId::AIR {
-                                let uinfo = self.info(ustate);
-                                if uinfo & INFO_WIRE != 0 {
-                                    best = best.max(((uinfo >> SHIFT_LEVEL) & 15) as u8);
+                            let uinfo = pinfo
+                                .get(states[side_idx.wrapping_add_signed(layer)].raw() as usize)
+                                .copied()
+                                .unwrap_or(0);
+                            if uinfo & INFO_LIT_WIRE != 0 {
+                                let lvl = ((uinfo >> SHIFT_LEVEL) & 15) as u8;
+                                if lvl > best {
+                                    best = lvl;
                                 }
                             }
                         }
                     } else {
-                        let dstate = states[side_idx.wrapping_add_signed(-layer)];
-                        if dstate != StateId::AIR {
-                            let dinfo = self.info(dstate);
-                            if dinfo & INFO_WIRE != 0 {
-                                best = best.max(((dinfo >> SHIFT_LEVEL) & 15) as u8);
+                        let dinfo = pinfo
+                            .get(states[side_idx.wrapping_add_signed(-layer)].raw() as usize)
+                            .copied()
+                            .unwrap_or(0);
+                        if dinfo & INFO_LIT_WIRE != 0 {
+                            let lvl = ((dinfo >> SHIFT_LEVEL) & 15) as u8;
+                            if lvl > best {
+                                best = lvl;
                             }
                         }
                     }
@@ -863,14 +924,16 @@ impl crate::wire::WireWorld for Arc<VanillaRules> {
     #[cfg(feature = "live-wire-plans")]
     #[inline]
     fn live_target(&self, world: &mut World, outputs: &crate::behaviour::ComparatorOutputs, pos: Pos) -> Option<u8> {
-        let (mut best, mut mask) = world.live_inputs(pos, &self.power_info)?;
-        while mask != 0 {
-            let dir = crate::pos::ALL_DIRS[mask.trailing_zeros() as usize];
-            best = best.max(self.signal_no_wire(world, outputs, pos.offset(dir), dir.opposite()));
-            if best == 15 { break; }
-            mask &= mask - 1;
+        let (wire_best, mask, base) = world.live_inputs_with_base(pos, &self.power_info)?;
+        if mask == 0 {
+            return Some(wire_best);
         }
-        Some(best)
+        let rules_ptr = self.power_info.as_ptr() as usize;
+        if let Some(cached) = world.memo_block_signal_get(rules_ptr, base) {
+            return Some(wire_best.max(cached));
+        }
+        let blk = self.block_signal_cursor(world, outputs, pos)?;
+        Some(wire_best.max(blk))
     }
 
     fn hash_origin(&self) -> Pos {
@@ -1029,44 +1092,65 @@ impl crate::wall::WallWorld for Arc<VanillaRules> {
 }
 
 impl VanillaRules {
+    #[inline]
+    fn container_segments_inline(&self, world: &World, pos: Pos) -> Option<([(Pos, u32); 2], usize)> {
+        let state = world.get(pos);
+        let slots = self.containers.get(&state).copied()?;
+        if let Some((first, dir)) = self.chest_halves.get(&state) {
+            let partner = pos.offset(*dir);
+            let partner_state = world.get(partner);
+            if let Some((partner_first, partner_dir)) = self.chest_halves.get(&partner_state) {
+                if *partner_first != *first && partner.offset(*partner_dir) == pos {
+                    let partner_slots = self.containers.get(&partner_state).copied().unwrap_or(slots);
+                    return Some(if *first {
+                        ([(pos, slots), (partner, partner_slots)], 2)
+                    } else {
+                        ([(partner, partner_slots), (pos, slots)], 2)
+                    });
+                }
+            }
+        }
+        Some(([(pos, slots), (pos, 0)], 1))
+    }
+
+    /// Check direct emission (without scanning through a conductor) of a single
+    /// neighbour cell toward a piston. Returns `(powers_directly, is_conductor)`.
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn piston_cell_powers(
+    fn piston_cell_direct(
         &self,
+        pinfo: &[u32],
         world: &World,
         outs: &crate::behaviour::ComparatorOutputs,
         states: &[StateId],
-        steps: &[(Dir, isize, Dir, u32); 6],
         cell_idx: usize,
         cell_pos: Pos,
         toward: Dir,
         toward_code: u32,
-    ) -> bool {
+        saw_comparator: &mut bool,
+    ) -> (bool, bool) {
         let state = states[cell_idx];
-        if state == StateId::AIR {
-            return false;
+        let info = pinfo.get(state.raw() as usize).copied().unwrap_or(0);
+        if info & (INFO_POWERED | INFO_LIT_WIRE | INFO_CONDUCTOR) == 0 {
+            return (false, false);
         }
-        let info = self.info(state);
-        if info & (INFO_POWERED | INFO_WIRE | INFO_CONDUCTOR) == 0 {
-            return false;
-        }
-        let powered_matches = (info & INFO_POWERED != 0) && {
+        if info & INFO_POWERED != 0 {
             let only = (info >> SHIFT_EMIT_ONLY) & 7;
             let except = (info >> SHIFT_EMIT_EXCEPT) & 7;
-            (only == 0 || only == toward_code) && (except == 0 || except != toward_code)
-        };
-        if powered_matches {
-            let emitted = if info & INFO_COMPARATOR != 0 {
-                outs.get(&cell_pos).copied().unwrap_or(0)
-            } else {
-                ((info >> SHIFT_LEVEL) & 15) as u8
-            };
-            if emitted > 0 {
-                return true;
+            if (only == 0 || only == toward_code) && (except == 0 || except != toward_code) {
+                let emitted = if info & INFO_COMPARATOR != 0 {
+                    *saw_comparator = true;
+                    outs.get(&cell_pos).copied().unwrap_or(0)
+                } else {
+                    ((info >> SHIFT_LEVEL) & 15) as u8
+                };
+                if emitted > 0 {
+                    return (true, false);
+                }
             }
-        } else if (info & INFO_WIRE != 0) && ((info >> SHIFT_LEVEL) & 15) != 0 {
+        } else if info & INFO_LIT_WIRE != 0 {
             match toward {
-                Dir::Down => return true,
+                Dir::Down => return (true, false),
                 Dir::Up => {}
                 side => {
                     if crate::wire::connects_toward_fast(
@@ -1076,49 +1160,66 @@ impl VanillaRules {
                         info & INFO_WIRE_CONNECTED != 0,
                         side,
                     ) {
-                        return true;
+                        return (true, false);
                     }
                 }
             }
         }
-        if info & INFO_CONDUCTOR != 0 {
-            for &(sdir, sstep, st, st_code) in steps {
-                let sstate = states[cell_idx.wrapping_add_signed(sstep)];
-                if sstate == StateId::AIR {
-                    continue;
-                }
-                let sinfo = self.info(sstate);
-                let is_wire = sinfo & INFO_WIRE != 0;
-                if is_wire || (((sinfo >> SHIFT_STRONG_INTO) & 7) == st_code) {
-                    let s_powered = (sinfo & INFO_POWERED != 0) && {
-                        let only = (sinfo >> SHIFT_EMIT_ONLY) & 7;
-                        let except = (sinfo >> SHIFT_EMIT_EXCEPT) & 7;
-                        (only == 0 || only == st_code) && (except == 0 || except != st_code)
+        (false, info & INFO_CONDUCTOR != 0)
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn piston_conductor_powers(
+        &self,
+        pinfo: &[u32],
+        world: &World,
+        outs: &crate::behaviour::ComparatorOutputs,
+        states: &[StateId],
+        steps: &[(Dir, isize, Dir, u32); 6],
+        cell_idx: usize,
+        cell_pos: Pos,
+        skip_sidx: usize,
+        saw_comparator: &mut bool,
+    ) -> bool {
+        for (si, &(sdir, sstep, st, st_code)) in steps.iter().enumerate() {
+            if si == skip_sidx {
+                continue;
+            }
+            let sstate = states[cell_idx.wrapping_add_signed(sstep)];
+            let sinfo = pinfo.get(sstate.raw() as usize).copied().unwrap_or(0);
+            if sinfo & (INFO_STRONG_POWERED | INFO_LIT_WIRE) == 0 {
+                continue;
+            }
+            if (sinfo & INFO_STRONG_POWERED != 0)
+                && (((sinfo >> SHIFT_STRONG_INTO) & 7) == st_code)
+            {
+                let only = (sinfo >> SHIFT_EMIT_ONLY) & 7;
+                let except = (sinfo >> SHIFT_EMIT_EXCEPT) & 7;
+                if (only == 0 || only == st_code) && (except == 0 || except != st_code) {
+                    let emitted = if sinfo & INFO_COMPARATOR != 0 {
+                        *saw_comparator = true;
+                        outs.get(&cell_pos.offset(sdir)).copied().unwrap_or(0)
+                    } else {
+                        ((sinfo >> SHIFT_LEVEL) & 15) as u8
                     };
-                    if s_powered {
-                        let emitted = if sinfo & INFO_COMPARATOR != 0 {
-                            outs.get(&cell_pos.offset(sdir)).copied().unwrap_or(0)
-                        } else {
-                            ((sinfo >> SHIFT_LEVEL) & 15) as u8
-                        };
-                        if emitted > 0 {
+                    if emitted > 0 {
+                        return true;
+                    }
+                }
+            } else if sinfo & INFO_LIT_WIRE != 0 {
+                match st {
+                    Dir::Down => return true,
+                    Dir::Up => {}
+                    side => {
+                        if crate::wire::connects_toward_fast(
+                            self,
+                            world,
+                            cell_pos.offset(sdir),
+                            sinfo & INFO_WIRE_CONNECTED != 0,
+                            side,
+                        ) {
                             return true;
-                        }
-                    } else if is_wire && ((sinfo >> SHIFT_LEVEL) & 15) != 0 {
-                        match st {
-                            Dir::Down => return true,
-                            Dir::Up => {}
-                            side => {
-                                if crate::wire::connects_toward_fast(
-                                    self,
-                                    world,
-                                    cell_pos.offset(sdir),
-                                    sinfo & INFO_WIRE_CONNECTED != 0,
-                                    side,
-                                ) {
-                                    return true;
-                                }
-                            }
                         }
                     }
                 }
@@ -1217,19 +1318,17 @@ impl PowerSource for VanillaRules {
         // that would call every such container empty forever — which parked
         // lithium's hopper_transfer_speed item at its relay dropper. An
         // absent inventory is an empty container: a real 0, not an absence.
-        let segments = self.container_segments(world, pos)?;
-        let slots: u32 = segments.iter().map(|(_, slots)| *slots).sum();
-        let fullness: f32 = segments
-            .iter()
-            .map(|(pos, _)| {
-                inventories.get(pos).map_or(0.0, |inv| {
-                    inv.stacks
-                        .iter()
-                        .map(|stack| f32::from(stack.count) / f32::from(max_stack(&stack.id)))
-                        .sum::<f32>()
-                })
-            })
-            .sum();
+        let (segments, seg_len) = self.container_segments_inline(world, pos)?;
+        let mut slots = 0u32;
+        let mut fullness = 0.0f32;
+        for &(seg_pos, seg_slots) in &segments[..seg_len] {
+            slots += seg_slots;
+            if let Some(inv) = inventories.get(&seg_pos) {
+                for stack in &inv.stacks {
+                    fullness += f32::from(stack.count) / f32::from(max_stack(&stack.id));
+                }
+            }
+        }
         Some(crate::inventory::analog_from(fullness, slots))
     }
 
@@ -1250,22 +1349,8 @@ impl PowerSource for VanillaRules {
     }
 
     fn container_segments(&self, world: &World, pos: Pos) -> Option<Vec<(Pos, u32)>> {
-        let slots = self.container_slots_at(world, pos)?;
-        if let Some((first, dir)) = self.chest_halves.get(&world.get(pos)) {
-            let partner = pos.offset(*dir);
-            if let Some((partner_first, partner_dir)) = self.chest_halves.get(&world.get(partner)) {
-                // A real pair is one of each half, each pointing at the other.
-                if *partner_first != *first && partner.offset(*partner_dir) == pos {
-                    let partner_slots = self.container_slots_at(world, partner).unwrap_or(slots);
-                    return Some(if *first {
-                        vec![(pos, slots), (partner, partner_slots)]
-                    } else {
-                        vec![(partner, partner_slots), (pos, slots)]
-                    });
-                }
-            }
-        }
-        Some(vec![(pos, slots)])
+        let (segs, len) = self.container_segments_inline(world, pos)?;
+        Some(segs[..len].to_vec())
     }
 
     fn hopper_at(&self, world: &World, pos: Pos) -> bool {
@@ -1319,8 +1404,14 @@ impl PowerSource for VanillaRules {
     ) -> bool {
         if !self.power_info.is_empty() {
             if let Some(reader) = world.piston_reader(pos) {
-                let states = reader.states;
+                let pinfo = self.power_info_slice();
+                let rules_ptr = pinfo.as_ptr() as usize;
                 let base = reader.base;
+                if let Some(cached) = world.memo_piston_get(rules_ptr, base, facing) {
+                    return cached;
+                }
+                let mut saw_comparator = false;
+                let states = reader.states;
                 let row = reader.row;
                 let layer = reader.layer;
                 let steps: [(Dir, isize, Dir, u32); 6] = [
@@ -1331,37 +1422,103 @@ impl PowerSource for VanillaRules {
                     (Dir::West, -1, Dir::East, 6),
                     (Dir::East, 1, Dir::West, 5),
                 ];
-                for &(dir, step, toward, toward_code) in &steps {
-                    if dir != facing
-                        && self.piston_cell_powers(
-                            world,
-                            outs,
-                            states,
-                            &steps,
-                            base.wrapping_add_signed(step),
-                            pos.offset(dir),
-                            toward,
-                            toward_code,
-                        )
-                    {
+                let mut cond_mask = 0u16;
+                for (i, &(dir, step, toward, toward_code)) in steps.iter().enumerate() {
+                    if dir == facing {
+                        continue;
+                    }
+                    let (direct, is_cond) = self.piston_cell_direct(
+                        pinfo,
+                        world,
+                        outs,
+                        states,
+                        base.wrapping_add_signed(step),
+                        pos.offset(dir),
+                        toward,
+                        toward_code,
+                        &mut saw_comparator,
+                    );
+                    if direct {
+                        if !saw_comparator {
+                            world.memo_piston_put(rules_ptr, base, facing, true);
+                        }
                         return true;
+                    }
+                    if is_cond {
+                        cond_mask |= 1u16 << i;
                     }
                 }
                 let up_base = base.wrapping_add_signed(layer);
                 let up_pos = Pos::new(pos.x, pos.y + 1, pos.z);
-                for &(dir, step, toward, toward_code) in &steps[1..] {
-                    if self.piston_cell_powers(
+                for (i, &(dir, step, toward, toward_code)) in steps[1..].iter().enumerate() {
+                    let (direct, is_cond) = self.piston_cell_direct(
+                        pinfo,
+                        world,
+                        outs,
+                        states,
+                        up_base.wrapping_add_signed(step),
+                        up_pos.offset(dir),
+                        toward,
+                        toward_code,
+                        &mut saw_comparator,
+                    );
+                    if direct {
+                        if !saw_comparator {
+                            world.memo_piston_put(rules_ptr, base, facing, true);
+                        }
+                        return true;
+                    }
+                    if is_cond {
+                        cond_mask |= 1u16 << (i + 6);
+                    }
+                }
+                const OPP_IDX: [usize; 6] = [1, 0, 3, 2, 5, 4];
+                let mut direct_conds = cond_mask & 0x3F;
+                while direct_conds != 0 {
+                    let i = direct_conds.trailing_zeros() as usize;
+                    direct_conds &= direct_conds - 1;
+                    let (dir, step, _, _) = steps[i];
+                    if self.piston_conductor_powers(
+                        pinfo,
+                        world,
+                        outs,
+                        states,
+                        &steps,
+                        base.wrapping_add_signed(step),
+                        pos.offset(dir),
+                        OPP_IDX[i],
+                        &mut saw_comparator,
+                    ) {
+                        if !saw_comparator {
+                            world.memo_piston_put(rules_ptr, base, facing, true);
+                        }
+                        return true;
+                    }
+                }
+                let mut qc_conds = cond_mask >> 6;
+                while qc_conds != 0 {
+                    let i = qc_conds.trailing_zeros() as usize;
+                    qc_conds &= qc_conds - 1;
+                    let (dir, step, _, _) = steps[i + 1];
+                    if self.piston_conductor_powers(
+                        pinfo,
                         world,
                         outs,
                         states,
                         &steps,
                         up_base.wrapping_add_signed(step),
                         up_pos.offset(dir),
-                        toward,
-                        toward_code,
+                        usize::MAX,
+                        &mut saw_comparator,
                     ) {
+                        if !saw_comparator {
+                            world.memo_piston_put(rules_ptr, base, facing, true);
+                        }
                         return true;
                     }
+                }
+                if !saw_comparator {
+                    world.memo_piston_put(rules_ptr, base, facing, false);
                 }
                 return false;
             }
@@ -1382,16 +1539,56 @@ impl PowerSource for VanillaRules {
         pos: Pos,
         toward: Dir,
     ) -> bool {
-        let state = world.get(pos);
-        if state == StateId::AIR {
-            return false;
-        }
         if !self.power_info.is_empty() {
-            let info = self.info(state);
-            if info & (INFO_POWERED | INFO_WIRE | INFO_CONDUCTOR) == 0 {
+            let pinfo = self.power_info_slice();
+            if let Some(reader) = world.local_reader(pos) {
+                let states = reader.states;
+                let base = reader.base;
+                let info = pinfo.get(states[base].raw() as usize).copied().unwrap_or(0);
+                if info & (INFO_POWERED | INFO_LIT_WIRE | INFO_CONDUCTOR) == 0 {
+                    return false;
+                }
+                if (info & (INFO_POWERED | INFO_LIT_WIRE) != 0)
+                    && self.emitted_info(world, outs, pos, info, toward, true) > 0
+                {
+                    return true;
+                }
+                if info & INFO_CONDUCTOR == 0 {
+                    return false;
+                }
+                let row = reader.row;
+                let layer = reader.layer;
+                let steps: [(Dir, isize, Dir, u32); 6] = [
+                    (Dir::Down, -layer, Dir::Up, 2),
+                    (Dir::Up, layer, Dir::Down, 1),
+                    (Dir::North, -row, Dir::South, 4),
+                    (Dir::South, row, Dir::North, 3),
+                    (Dir::West, -1, Dir::East, 6),
+                    (Dir::East, 1, Dir::West, 5),
+                ];
+                for &(dir, step, st, st_code) in &steps {
+                    let sinfo = pinfo
+                        .get(states[base.wrapping_add_signed(step)].raw() as usize)
+                        .copied()
+                        .unwrap_or(0);
+                    if sinfo & (INFO_STRONG_POWERED | INFO_LIT_WIRE) == 0 {
+                        continue;
+                    }
+                    if ((sinfo & INFO_LIT_WIRE != 0)
+                        || (((sinfo >> SHIFT_STRONG_INTO) & 7) == st_code))
+                        && self.emitted_info(world, outs, pos.offset(dir), sinfo, st, true) > 0
+                    {
+                        return true;
+                    }
+                }
                 return false;
             }
-            if (info & (INFO_POWERED | INFO_WIRE) != 0)
+            let state = world.get(pos);
+            let info = pinfo.get(state.raw() as usize).copied().unwrap_or(0);
+            if info & (INFO_POWERED | INFO_LIT_WIRE | INFO_CONDUCTOR) == 0 {
+                return false;
+            }
+            if (info & (INFO_POWERED | INFO_LIT_WIRE) != 0)
                 && self.emitted_info(world, outs, pos, info, toward, true) > 0
             {
                 return true;
@@ -1401,16 +1598,20 @@ impl PowerSource for VanillaRules {
                     .into_iter()
                     .zip(world.neighbours(pos))
                     .any(|(dir, nstate)| {
-                        if nstate == StateId::AIR {
+                        let ninfo = pinfo.get(nstate.raw() as usize).copied().unwrap_or(0);
+                        if ninfo & (INFO_STRONG_POWERED | INFO_LIT_WIRE) == 0 {
                             return false;
                         }
-                        let ninfo = self.info(nstate);
                         let toward = dir.opposite();
-                        ((ninfo & INFO_WIRE != 0)
+                        ((ninfo & INFO_LIT_WIRE != 0)
                             || (((ninfo >> SHIFT_STRONG_INTO) & 7) == dir_code(toward)))
                             && self.emitted_info(world, outs, pos.offset(dir), ninfo, toward, true)
                                 > 0
                     });
+        }
+        let state = world.get(pos);
+        if state == StateId::AIR {
+            return false;
         }
         if self.emitted_state(world, outs, pos, state, toward, true) > 0 {
             return true;
@@ -1625,6 +1826,11 @@ impl PowerSource for Arc<VanillaRules> {
 }
 
 impl Movability for VanillaRules {
+    #[inline]
+    fn flags_table(&self) -> Option<&[u8]> {
+        (!self.movability_flags.is_empty()).then_some(self.movability_flags.as_slice())
+    }
+
     fn destroys(&self, world: &World, pos: Pos) -> bool {
         self.destroyed_by_push.contains(&world.get(pos))
     }
@@ -1649,6 +1855,10 @@ impl Movability for VanillaRules {
 }
 
 impl Movability for Arc<VanillaRules> {
+    #[inline]
+    fn flags_table(&self) -> Option<&[u8]> {
+        <VanillaRules as Movability>::flags_table(self.as_ref())
+    }
     fn is_movable(&self, world: &World, pos: Pos) -> bool {
         <VanillaRules as Movability>::is_movable(self.as_ref(), world, pos)
     }

@@ -63,6 +63,8 @@ pub(crate) const SHIFT_STRONG_INTO: u32 = 8;
 pub(crate) const SHIFT_EMIT_ONLY: u32 = 11;
 pub(crate) const SHIFT_EMIT_EXCEPT: u32 = 14;
 pub(crate) const SHIFT_LEVEL: u32 = 17;
+pub(crate) const INFO_LIT_WIRE: u32 = 1 << 21;
+pub(crate) const INFO_STRONG_POWERED: u32 = 1 << 22;
 pub(crate) const SHIFT_FACING: u32 = 23;
 pub(crate) const INFO_WIRE_CONNECTED: u32 = 1 << 26;
 pub(crate) const SHIFT_WIRE_SIDES: u32 = 27;
@@ -188,6 +190,10 @@ pub struct VanillaRules {
     /// Compact 1-byte wire shape code (0..81) indexed by `StateId::raw()` for
     /// O(1) `wire_with_power` without HashMap lookups (255 = non-wire).
     wire_shape_code: Vec<u8>,
+    /// Compact 1-byte packed piston movability flags indexed by `StateId::raw()`
+    /// so `PistonStructureResolver` checks empty/movable/destroys/push_only/sticky
+    /// in a single byte load instead of 5 vtable + HashSet lookups per block.
+    movability_flags: Vec<u8>,
     /// `isSignalSource` for comparator side inputs, regardless of current power.
     signal_sources: StateSet,
     /// Redstone blocks bypass the direct-signal gate for comparator side inputs.

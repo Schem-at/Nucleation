@@ -72,11 +72,29 @@ pub enum Sticky {
     Honey,
 }
 
+/// Packed per-state piston movability bitflags for zero-vtable resolution.
+pub(crate) const MOV_EMPTY: u8 = 1 << 0;
+pub(crate) const MOV_MOVABLE: u8 = 1 << 1;
+pub(crate) const MOV_DESTROYS: u8 = 1 << 2;
+pub(crate) const MOV_PUSH_ONLY: u8 = 1 << 3;
+pub(crate) const MOV_SLIME: u8 = 1 << 4;
+pub(crate) const MOV_HONEY: u8 = 1 << 5;
+pub(crate) const MOV_MOVING_PISTON: u8 = 1 << 6;
+const MOV_STICKY_MASK: u8 = MOV_SLIME | MOV_HONEY;
+
 /// Which blocks a piston may move, and which of them are sticky.
 ///
 /// Supplied by the caller: obsidian and bedrock are immovable, most blocks are
 /// pushable, and this crate holds no Minecraft block list of its own.
 pub trait Movability: Send + Sync {
+    /// Optional packed per-`StateId` flag table (`MOV_*` bits) enabling a
+    /// single-lookup, zero-vtable fast path in piston structure resolution.
+    #[doc(hidden)]
+    #[inline]
+    fn flags_table(&self) -> Option<&[u8]> {
+        None
+    }
+
     /// Whether the block at `pos` can be pushed.
     ///
     /// Must return false for genuinely immovable blocks — obsidian, bedrock, a
@@ -156,12 +174,359 @@ struct SmallPushPlan {
     possible: bool,
 }
 
+#[inline(always)]
+fn mov_flags(world: &World, table: &[u8], pos: Pos) -> u8 {
+    let raw = world.get(pos).raw() as usize;
+    table.get(raw).copied().unwrap_or(MOV_MOVABLE)
+}
+
+#[inline(always)]
+fn adheres_flags(a: u8, b: u8) -> bool {
+    let sa = a & MOV_STICKY_MASK;
+    let sb = b & MOV_STICKY_MASK;
+    if sa == 0 && sb == 0 {
+        false
+    } else if sa != 0 && sb != 0 {
+        sa == sb
+    } else {
+        true
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn trace_line_stopped(origin: Pos, push_dir: Dir, next: Pos, len: usize) {
+    eprintln!(
+        "       line from {:?} dir={push_dir:?} stopped: {:?} is empty ({len} collected)",
+        (origin.x, origin.y, origin.z),
+        (next.x, next.y, next.z),
+    );
+}
+
+#[cold]
+#[inline(never)]
+fn trace_line_failed(origin: Pos, push_dir: Dir, next: Pos, len: usize) {
+    eprintln!(
+        "       line from {:?} dir={push_dir:?} FAILED at {:?}: immovable ({len} collected)",
+        (origin.x, origin.y, origin.z),
+        (next.x, next.y, next.z),
+    );
+}
+
+#[cold]
+#[inline(never)]
+fn trace_reach(piston: Pos, push_dir: Dir, origin: Pos, next: Pos, to_push: &[Pos]) {
+    eprintln!(
+        "[reach] piston={:?} dir={:?} line_origin={:?} reached={:?} collected={:?}",
+        (piston.x, piston.y, piston.z),
+        push_dir,
+        (origin.x, origin.y, origin.z),
+        (next.x, next.y, next.z),
+        to_push.iter().map(|p| (p.x, p.y, p.z)).collect::<Vec<_>>()
+    );
+}
+
+#[cold]
+#[inline(never)]
+fn trace_pull_fail_line(piston: Pos, to_push: &[Pos]) {
+    eprintln!(
+        "       pull-fail line {:?} had {} collected: {:?}",
+        (piston.x, piston.y, piston.z),
+        to_push.len(),
+        to_push.iter().map(|p| (p.x, p.y, p.z)).collect::<Vec<_>>()
+    );
+}
+
+#[cold]
+#[inline(never)]
+fn trace_pull_fail_branch(piston: Pos, pos: Pos, to_push: &[Pos]) {
+    eprintln!(
+        "       pull-fail branch {:?} at {:?}, {} collected: {:?}",
+        (piston.x, piston.y, piston.z),
+        (pos.x, pos.y, pos.z),
+        to_push.len(),
+        to_push.iter().map(|p| (p.x, p.y, p.z)).collect::<Vec<_>>()
+    );
+}
+
+fn add_block_line_flags(
+    world: &World,
+    table: &[u8],
+    piston: Pos,
+    push_dir: Dir,
+    origin: Pos,
+    face: Dir,
+    to_push: &mut SmallPosVec,
+    to_destroy: &mut SmallPosVec,
+) -> bool {
+    let origin_f = mov_flags(world, table, origin);
+    if origin_f & MOV_EMPTY != 0 {
+        return true;
+    }
+    if face != push_dir && (origin_f & MOV_PUSH_ONLY != 0) {
+        return true;
+    }
+    if (origin_f & MOV_MOVABLE == 0) || (origin_f & MOV_DESTROYS != 0) {
+        return true;
+    }
+    if origin == piston || to_push.contains(&origin) {
+        return true;
+    }
+
+    let mut chain = 1usize;
+    if chain + to_push.len() > MAX_PUSH_DEPTH {
+        return false;
+    }
+    let mut previous_f = origin_f;
+    let opp = push_dir.opposite();
+    while previous_f & MOV_STICKY_MASK != 0 {
+        let back = origin.offset_by(opp, chain as i32);
+        let back_f = mov_flags(world, table, back);
+        if (back_f & MOV_EMPTY != 0)
+            || !adheres_flags(previous_f, back_f)
+            || (back_f & MOV_MOVABLE == 0)
+            || (back_f & MOV_DESTROYS != 0)
+            || back == piston
+        {
+            break;
+        }
+        chain += 1;
+        if chain + to_push.len() > MAX_PUSH_DEPTH {
+            return false;
+        }
+        previous_f = back_f;
+    }
+
+    let mut added = 0usize;
+    for step in (0..chain).rev() {
+        to_push.push(origin.offset_by(opp, step as i32));
+        added += 1;
+    }
+
+    let mut step = 1i32;
+    loop {
+        let next = origin.offset_by(push_dir, step);
+        if let Some(collision) = to_push.iter().position(|pos| *pos == next) {
+            reorder_at_collision(to_push, added, collision);
+            let limit = (collision + added).min(to_push.len().saturating_sub(1));
+            for index in 0..=limit {
+                let pos = to_push[index];
+                let pf = mov_flags(world, table, pos);
+                if (pf & MOV_STICKY_MASK != 0)
+                    && !add_branching_blocks_flags(
+                        world, table, piston, push_dir, pos, pf, to_push, to_destroy,
+                    )
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+        let next_f = mov_flags(world, table, next);
+        if next_f & MOV_EMPTY != 0 {
+            if crate::diagnostics::var_os("MC_TICK_TRACE_LINE").is_some() {
+                trace_line_stopped(origin, push_dir, next, to_push.len());
+            }
+            return true;
+        }
+        if (next_f & MOV_MOVABLE == 0) || next == piston {
+            if crate::diagnostics::var_os("MC_TICK_TRACE_LINE").is_some() {
+                trace_line_failed(origin, push_dir, next, to_push.len());
+            }
+            return false;
+        }
+        if next_f & MOV_DESTROYS != 0 {
+            if crate::diagnostics::var_os("MC_TICK_TRACE_REACH").is_some() {
+                trace_reach(piston, push_dir, origin, next, to_push);
+            }
+            if !to_destroy.contains(&next) {
+                to_destroy.push(next);
+            }
+            return true;
+        }
+        if to_push.len() >= MAX_PUSH_DEPTH {
+            return false;
+        }
+        to_push.push(next);
+        added += 1;
+        step += 1;
+    }
+}
+
+fn add_branching_blocks_flags(
+    world: &World,
+    table: &[u8],
+    piston: Pos,
+    push_dir: Dir,
+    pos: Pos,
+    pos_f: u8,
+    to_push: &mut SmallPosVec,
+    to_destroy: &mut SmallPosVec,
+) -> bool {
+    for dir in crate::pos::ALL_DIRS {
+        if dir.axis() == push_dir.axis() {
+            continue;
+        }
+        let neighbour = pos.offset(dir);
+        let nf = mov_flags(world, table, neighbour);
+        if (nf & MOV_EMPTY != 0) || !adheres_flags(pos_f, nf) {
+            continue;
+        }
+        if !add_block_line_flags(
+            world, table, piston, push_dir, neighbour, dir, to_push, to_destroy,
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+fn resolve_push_flags(world: &World, table: &[u8], piston: Pos, dir: Dir) -> SmallPushPlan {
+    let start = piston.offset(dir);
+    let mut to_push = SmallPosVec::new();
+    let mut to_destroy = SmallPosVec::new();
+
+    let start_f = mov_flags(world, table, start);
+    if (start_f & MOV_EMPTY == 0) && (start_f & MOV_MOVABLE == 0) {
+        if start_f & MOV_DESTROYS != 0 {
+            to_destroy.push(start);
+            return SmallPushPlan {
+                to_push,
+                to_destroy,
+                possible: true,
+            };
+        }
+        return SmallPushPlan {
+            to_push,
+            to_destroy,
+            possible: false,
+        };
+    }
+    if !add_block_line_flags(
+        world,
+        table,
+        piston,
+        dir,
+        start,
+        dir,
+        &mut to_push,
+        &mut to_destroy,
+    ) {
+        return SmallPushPlan {
+            to_push,
+            to_destroy,
+            possible: false,
+        };
+    }
+    let mut index = 0;
+    while index < to_push.len() {
+        let pos = to_push[index];
+        let pf = mov_flags(world, table, pos);
+        if (pf & MOV_STICKY_MASK != 0)
+            && !add_branching_blocks_flags(
+                world,
+                table,
+                piston,
+                dir,
+                pos,
+                pf,
+                &mut to_push,
+                &mut to_destroy,
+            )
+        {
+            return SmallPushPlan {
+                to_push,
+                to_destroy,
+                possible: false,
+            };
+        }
+        index += 1;
+    }
+
+    SmallPushPlan {
+        to_push,
+        to_destroy,
+        possible: true,
+    }
+}
+
+fn resolve_pull_flags(world: &World, table: &[u8], piston: Pos, facing: Dir) -> SmallPushPlan {
+    let push_dir = facing.opposite();
+    let start = piston.offset(facing).offset(facing);
+
+    let start_f = mov_flags(world, table, start);
+    if (start_f & MOV_EMPTY != 0) || (start_f & MOV_MOVABLE == 0) {
+        return SmallPushPlan {
+            to_push: SmallPosVec::new(),
+            to_destroy: SmallPosVec::new(),
+            possible: false,
+        };
+    }
+    let mut to_push = SmallPosVec::new();
+    let mut to_destroy = SmallPosVec::new();
+    if !add_block_line_flags(
+        world,
+        table,
+        piston,
+        push_dir,
+        start,
+        push_dir,
+        &mut to_push,
+        &mut to_destroy,
+    ) {
+        if crate::diagnostics::trace_events_enabled() {
+            trace_pull_fail_line(piston, &to_push);
+        }
+        return SmallPushPlan {
+            to_push: SmallPosVec::new(),
+            to_destroy: SmallPosVec::new(),
+            possible: false,
+        };
+    }
+    let mut index = 0;
+    while index < to_push.len() {
+        let pos = to_push[index];
+        let pf = mov_flags(world, table, pos);
+        if (pf & MOV_STICKY_MASK != 0)
+            && !add_branching_blocks_flags(
+                world,
+                table,
+                piston,
+                push_dir,
+                pos,
+                pf,
+                &mut to_push,
+                &mut to_destroy,
+            )
+        {
+            if crate::diagnostics::trace_events_enabled() {
+                trace_pull_fail_branch(piston, pos, &to_push);
+            }
+            return SmallPushPlan {
+                to_push: SmallPosVec::new(),
+                to_destroy: SmallPosVec::new(),
+                possible: false,
+            };
+        }
+        index += 1;
+    }
+
+    SmallPushPlan {
+        possible: true,
+        to_push,
+        to_destroy,
+    }
+}
+
 fn resolve_push_small(
     world: &World,
     movability: &dyn Movability,
     piston: Pos,
     dir: Dir,
 ) -> SmallPushPlan {
+    if let Some(table) = movability.flags_table() {
+        return resolve_push_flags(world, table, piston, dir);
+    }
     let start = piston.offset(dir);
     let mut to_push = SmallPosVec::new();
     let mut to_destroy = SmallPosVec::new();
@@ -439,6 +804,9 @@ fn resolve_pull_small(
     piston: Pos,
     facing: Dir,
 ) -> SmallPushPlan {
+    if let Some(table) = movability.flags_table() {
+        return resolve_pull_flags(world, table, piston, facing);
+    }
     let push_dir = facing.opposite();
     let start = piston.offset(facing).offset(facing);
 
@@ -637,6 +1005,202 @@ impl<P: PowerSource, M: Movability> Piston<P, M> {
         // above. Read from the bytecode.
         self.power.piston_is_powered(world, outs, pos, self.facing)
     }
+
+    #[cold]
+    #[inline(never)]
+    fn trace_neighbor_power(&self, ctx: &TickCtx<'_>, pos: Pos) {
+        let Some(f) = crate::diagnostics::var_os("MC_TICK_TRACE_POWER") else {
+            return;
+        };
+        if !f.to_string_lossy().split(';').any(|t| {
+            let c: Vec<i32> = t.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+            c.len() == 3 && c[0] == pos.x && c[1] == pos.y && c[2] == pos.z
+        }) {
+            return;
+        }
+        let above = pos.offset(Dir::Up);
+        let mut qc: Vec<String> = crate::pos::ALL_DIRS
+            .iter()
+            .filter(|d| **d != Dir::Down)
+            .filter(|d| {
+                self.power.is_powered(
+                    ctx.world,
+                    ctx.comparator_out,
+                    above.offset(**d),
+                    d.opposite(),
+                )
+            })
+            .map(|d| format!("qc:{d:?}"))
+            .collect();
+        qc.extend(
+            crate::pos::ALL_DIRS
+                .iter()
+                .filter(|d| **d != self.facing)
+                .filter(|d| {
+                    self.power.is_powered(
+                        ctx.world,
+                        ctx.comparator_out,
+                        pos.offset(**d),
+                        d.opposite(),
+                    )
+                })
+                .map(|d| {
+                    let neighbor = pos.offset(*d);
+                    format!(
+                        "direct:{d:?}={}",
+                        ctx.states
+                            .descriptor(ctx.world.get(neighbor))
+                            .unwrap_or("?")
+                    )
+                }),
+        );
+        eprintln!(
+            "[pwr] {:?} extended={} powered={} {}",
+            (pos.x, pos.y, pos.z),
+            self.extended,
+            self.is_powered(ctx.world, ctx.comparator_out, pos),
+            qc.join(" ")
+        );
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn trace_refused_push(&self, ctx: &TickCtx<'_>, pos: Pos, plan: &SmallPushPlan) {
+        let Some(f) = crate::diagnostics::var_os("MC_TICK_TRACE_POWER") else {
+            return;
+        };
+        if !f.to_string_lossy().split(';').any(|t| {
+            let c: Vec<i32> = t.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+            c.len() == 3 && c[0] == pos.x && c[1] == pos.y && c[2] == pos.z
+        }) {
+            return;
+        }
+        let line: Vec<String> = plan
+            .to_push
+            .iter()
+            .map(|p| {
+                format!(
+                    "({}, {}, {}){} destroys={} movable={}",
+                    p.x,
+                    p.y,
+                    p.z,
+                    ctx.states.descriptor(ctx.world.get(*p)).unwrap_or("?"),
+                    self.movability.destroys(ctx.world, *p),
+                    self.movability.is_movable(ctx.world, *p)
+                )
+            })
+            .collect();
+        let blocker = plan.to_push.last().map(|p| p.offset(self.facing));
+        eprintln!(
+            "[pwr] {:?} resolve REFUSED n={} blocker={:?} line=[{}]",
+            (pos.x, pos.y, pos.z),
+            plan.to_push.len(),
+            blocker.map(|b| (
+                (b.x, b.y, b.z),
+                ctx.states.descriptor(ctx.world.get(b)).unwrap_or("?")
+            )),
+            line.join(", ")
+        );
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn trace_retract_power(&self, ctx: &TickCtx<'_>, pos: Pos, id: u8) {
+        let Some(f) = crate::diagnostics::var_os("MC_TICK_TRACE_POWER") else {
+            return;
+        };
+        if !f.to_string_lossy().split(';').any(|t| {
+            let c: Vec<i32> = t.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+            c.len() == 3 && c[0] == pos.x && c[1] == pos.y && c[2] == pos.z
+        }) {
+            return;
+        }
+        eprintln!(
+            "[t{}] power at {:?} facing={:?} id={id}",
+            ctx.tick,
+            (pos.x, pos.y, pos.z),
+            self.facing
+        );
+        for z in (pos.z - 1)..=(pos.z + 1) {
+            eprintln!("    --- z={z}");
+            for y in ((pos.y - 2)..=(pos.y + 2)).rev() {
+                let row: Vec<String> = ((pos.x - 2)..=(pos.x + 2))
+                    .map(|x| {
+                        let d = ctx
+                            .states
+                            .descriptor(ctx.world.get(Pos::new(x, y, z)))
+                            .unwrap_or("?")
+                            .trim_start_matches("minecraft:");
+                        let mark = if (x, y, z) == (pos.x, pos.y, pos.z) {
+                            "*"
+                        } else {
+                            " "
+                        };
+                        format!("{mark}{:<38}", &d[..d.len().min(38)])
+                    })
+                    .collect();
+                eprintln!("    y{y:<3}{}", row.join(""));
+            }
+        }
+        for (label, base, skip) in [
+            ("direct", pos, Some(self.facing)),
+            ("qc", pos.offset(Dir::Up), Some(Dir::Down)),
+        ] {
+            for dir in crate::pos::ALL_DIRS {
+                if Some(dir) == skip {
+                    continue;
+                }
+                let at = base.offset(dir);
+                let emits =
+                    self.power
+                        .is_powered(ctx.world, ctx.comparator_out, at, dir.opposite());
+                eprintln!(
+                    "    {label:<7}{dir:?} {:?} {} => {}",
+                    (at.x, at.y, at.z),
+                    ctx.states.descriptor(ctx.world.get(at)).unwrap_or("?"),
+                    if emits { "POWERS" } else { "-" }
+                );
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn trace_plan_event(label: &str, ctx: &TickCtx<'_>, pos: Pos, plan: &SmallPushPlan) {
+    let names: Vec<String> = plan
+        .to_push
+        .iter()
+        .map(|p| {
+            let d = ctx.states.descriptor(ctx.world.get(*p)).unwrap_or("?");
+            format!(
+                "{:?}{}",
+                (p.x, p.y, p.z),
+                d.trim_start_matches("minecraft:")
+            )
+        })
+        .collect();
+    eprintln!(
+        "[t{}] {label} {:?} possible={} n={} [{}]",
+        ctx.tick,
+        (pos.x, pos.y, pos.z),
+        plan.possible,
+        plan.to_push.len(),
+        names.join(", ")
+    );
+}
+
+#[cold]
+#[inline(never)]
+fn trace_retract_slow(ctx: &TickCtx<'_>, pos: Pos, id: u8, head: Pos) {
+    eprintln!(
+        "[t{}] [retract] {:?} id={id} head={:?} head_state={} pending_at_head={}",
+        ctx.tick,
+        (pos.x, pos.y, pos.z),
+        (head.x, head.y, head.z),
+        ctx.states.descriptor(ctx.world.get(head)).unwrap_or("?"),
+        ctx.moves.iter().any(|m| m.pos == head)
+    );
 }
 
 impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
@@ -652,55 +1216,8 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
     }
 
     fn on_neighbor_changed(&self, ctx: &mut TickCtx<'_>, pos: Pos, _from: Dir) {
-        if crate::diagnostics::var_os("MC_TICK_TRACE_POWER").is_some_and(|f| {
-            f.to_string_lossy().split(';').any(|t| {
-                let c: Vec<i32> = t.split(',').filter_map(|v| v.trim().parse().ok()).collect();
-                c.len() == 3 && c[0] == pos.x && c[1] == pos.y && c[2] == pos.z
-            })
-        }) {
-            let above = pos.offset(Dir::Up);
-            let mut qc: Vec<String> = crate::pos::ALL_DIRS
-                .iter()
-                .filter(|d| **d != Dir::Down)
-                .filter(|d| {
-                    self.power.is_powered(
-                        ctx.world,
-                        ctx.comparator_out,
-                        above.offset(**d),
-                        d.opposite(),
-                    )
-                })
-                .map(|d| format!("qc:{d:?}"))
-                .collect();
-            qc.extend(
-                crate::pos::ALL_DIRS
-                    .iter()
-                    .filter(|d| **d != self.facing)
-                    .filter(|d| {
-                        self.power.is_powered(
-                            ctx.world,
-                            ctx.comparator_out,
-                            pos.offset(**d),
-                            d.opposite(),
-                        )
-                    })
-                    .map(|d| {
-                        let neighbor = pos.offset(*d);
-                        format!(
-                            "direct:{d:?}={}",
-                            ctx.states
-                                .descriptor(ctx.world.get(neighbor))
-                                .unwrap_or("?")
-                        )
-                    }),
-            );
-            eprintln!(
-                "[pwr] {:?} extended={} powered={} {}",
-                (pos.x, pos.y, pos.z),
-                self.extended,
-                self.is_powered(ctx.world, ctx.comparator_out, pos),
-                qc.join(" ")
-            );
+        if crate::diagnostics::var_os("MC_TICK_TRACE_POWER").is_some() {
+            self.trace_neighbor_power(ctx, pos);
         }
         // An unextended base can only request extension. If that precise
         // event is already pending, neither a fresh power lookup nor another
@@ -715,8 +1232,8 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
                     && event.param == self.facing as u8
                     && event.block == ctx.world.get(pos)
             })
-            && crate::diagnostics::trace_events().is_none()
-            && crate::diagnostics::trace_power().is_none()
+            && !crate::diagnostics::trace_events_enabled()
+            && crate::diagnostics::var_os("MC_TICK_TRACE_POWER").is_none()
         {
             return;
         }
@@ -736,42 +1253,8 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
             // survives and fires a tick later.
             let plan = resolve_push_small(ctx.world, &self.movability, pos, self.facing);
             if !plan.possible {
-                // A piston that is powered, unextended, and still silent is
-                // always a refused resolve — and which block refused it is the
-                // only thing worth knowing.
-                if crate::diagnostics::var_os("MC_TICK_TRACE_POWER").is_some_and(|f| {
-                    f.to_string_lossy().split(';').any(|t| {
-                        let c: Vec<i32> =
-                            t.split(',').filter_map(|v| v.trim().parse().ok()).collect();
-                        c.len() == 3 && c[0] == pos.x && c[1] == pos.y && c[2] == pos.z
-                    })
-                }) {
-                    let line: Vec<String> = plan
-                        .to_push
-                        .iter()
-                        .map(|p| {
-                            format!(
-                                "({}, {}, {}){} destroys={} movable={}",
-                                p.x,
-                                p.y,
-                                p.z,
-                                ctx.states.descriptor(ctx.world.get(*p)).unwrap_or("?"),
-                                self.movability.destroys(ctx.world, *p),
-                                self.movability.is_movable(ctx.world, *p)
-                            )
-                        })
-                        .collect();
-                    let blocker = plan.to_push.last().map(|p| p.offset(self.facing));
-                    eprintln!(
-                        "[pwr] {:?} resolve REFUSED n={} blocker={:?} line=[{}]",
-                        (pos.x, pos.y, pos.z),
-                        plan.to_push.len(),
-                        blocker.map(|b| (
-                            (b.x, b.y, b.z),
-                            ctx.states.descriptor(ctx.world.get(b)).unwrap_or("?")
-                        )),
-                        line.join(", ")
-                    );
+                if crate::diagnostics::var_os("MC_TICK_TRACE_POWER").is_some() {
+                    self.trace_refused_push(ctx, pos, &plan);
                 }
                 return;
             }
@@ -782,7 +1265,14 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
             // toward it — that is the short-pulse drop: the retraction refuses to
             // pull a block whose extension it interrupted.
             let target = pos.offset(self.facing).offset(self.facing);
-            let target_in_flight = ctx.moves.iter().any(|m| m.pos == target);
+            let target_in_flight = if ctx.moves.is_empty() {
+                false
+            } else if let Some(table) = self.movability.flags_table() {
+                (mov_flags(ctx.world, table, target) & MOV_MOVING_PISTON != 0)
+                    && ctx.moves.iter().any(|m| m.pos == target)
+            } else {
+                ctx.moves.iter().any(|m| m.pos == target)
+            };
             if target_in_flight {
                 TRIGGER_DROP
             } else {
@@ -804,27 +1294,8 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
                     return false;
                 }
                 let plan = resolve_push_small(ctx.world, &self.movability, pos, self.facing);
-                if crate::diagnostics::var("MC_TICK_TRACE_EVENTS").is_ok() {
-                    let names: Vec<String> = plan
-                        .to_push
-                        .iter()
-                        .map(|p| {
-                            let d = ctx.states.descriptor(ctx.world.get(*p)).unwrap_or("?");
-                            format!(
-                                "{:?}{}",
-                                (p.x, p.y, p.z),
-                                d.trim_start_matches("minecraft:")
-                            )
-                        })
-                        .collect();
-                    eprintln!(
-                        "[t{}] plan {:?} possible={} n={} [{}]",
-                        ctx.tick,
-                        (pos.x, pos.y, pos.z),
-                        plan.possible,
-                        plan.to_push.len(),
-                        names.join(", ")
-                    );
+                if crate::diagnostics::trace_events_enabled() {
+                    trace_plan_event("plan", ctx, pos, &plan);
                 }
                 if !plan.possible {
                     return false;
@@ -848,6 +1319,12 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
                     .iter()
                     .map(|(from, _)| from.offset(self.facing))
                     .collect();
+                let mut vacated_mask = 0u16;
+                for (i, (from, _)) in carried.iter().enumerate() {
+                    if *from != head_slot && !destinations.contains(from) {
+                        vacated_mask |= 1u16 << i;
+                    }
+                }
 
                 // No move *write* notifies neighbours. `moveBlocks` ends with
                 // an explicit notification pass instead — `updateNeighborsAt`
@@ -924,27 +1401,17 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
                     }
                     ctx.set_quiet(pos, StateId::AIR);
                 }
-                for (from, state) in carried.iter().rev() {
+                for (i, (from, state)) in carried.iter().enumerate().rev() {
                     let to = from.offset(self.facing);
                     // A vacated source becomes **air**, not a placeholder — captured
                     // from vanilla, where a slime block's dragged neighbours left
                     // `stone -> air` behind them. Only the slot directly in front of
                     // the piston holds a placeholder, because that one resolves into
                     // the head rather than emptying.
-                    if *from != head_slot && !destinations.contains(from) {
+                    if vacated_mask & (1u16 << i) != 0 {
                         ctx.set_piston_moved(*from, StateId::AIR, false);
                     }
                     ctx.set_piston_moved(to, self.moving_block, true);
-                    // Each placeholder's shape updates run before the next one
-                    // is written. `moveBlocks` is not itself dispatching a
-                    // neighbour update, so `CollectingNeighborUpdater.addAndRun`
-                    // finds an empty stack and runs each write's shape pass on
-                    // the spot. Batching them to the end of the loop instead
-                    // shows a block its own slot already overwritten: an
-                    // observer being pushed hears the placeholder land in front
-                    // of it and books a tick *before* the head placeholder
-                    // takes its square, and that booking then strands at a
-                    // position the observer no longer occupies.
                     ctx.drain();
                     ctx.defer(
                         to,
@@ -974,51 +1441,18 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
                     }),
                 );
 
-                // `moveBlocks`' tail: `updateNeighborsAt` for every position a
-                // block *left*, walked backwards like the write loop, then the
-                // head slot. This is how a piston hears about its own push —
-                // the block it shoved away may have been powering something,
-                // and no move write carries a neighbour update.
-                //
-                // Drained here rather than left to the driver: vanilla
-                // dispatches these from inside `moveBlocks`, while the base
-                // still reads `extended=false`. Deferring them until after the
-                // base write shows every notified block a piston that has
-                // already finished moving, which is a different world.
-                // Before any of that, the shape pass over the vacated slots.
-                // They were cleared with flag 82 — `UPDATE_KNOWN_SHAPE` set, so
-                // the write itself is silent — and `moveBlocks` then calls
-                // `updateNeighbourShapes` on each of them explicitly, flag 2.
-                // Without it a wire beside a slot a piston empties keeps a
-                // connection to a block that is no longer there: it still hears
-                // the neighbour update and drops its power, so the fault reads
-                // as a stale connection property rather than a missing update.
-                for (from, _) in carried.iter().rev() {
-                    if *from != head_slot && !destinations.contains(from) {
-                        ctx.update_neighbour_shapes(*from);
-                        ctx.drain();
+                for (i, (from, _)) in carried.iter().enumerate().rev() {
+                    if vacated_mask & (1u16 << i) != 0 {
+                        ctx.update_neighbour_shapes_and_drain(*from);
                     }
                 }
-                // Destroyed blocks go first, exactly as `moveBlocks` walks
-                // them: the toDestroy loop runs before the vacated-source loop.
-                //
-                // Each call is dispatched before the next is made. `moveBlocks`
-                // calls `Level.updateNeighborsAt` one position at a time, and
-                // every one of those finds the updater's stack empty and runs
-                // on the spot — so a piston head that forwards to its base does
-                // so *between* two of these calls, not after all of them.
-                // Batching them and draining once reorders the whole cascade
-                // from that point on.
                 for pos in plan.to_destroy.iter().rev() {
-                    ctx.update_neighbors_at(*pos);
-                    ctx.drain();
+                    ctx.update_neighbors_and_drain(*pos);
                 }
                 for (from, _) in carried.iter().rev() {
-                    ctx.update_neighbors_at(*from);
-                    ctx.drain();
+                    ctx.update_neighbors_and_drain(*from);
                 }
-                ctx.update_neighbors_at(head_slot);
-                ctx.drain();
+                ctx.update_neighbors_and_drain(head_slot);
 
                 // The base state is written *after* the moves, with notifications
                 // (vanilla flag 67) — the one loud write of the whole event.
@@ -1026,69 +1460,8 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
                 true
             }
             TRIGGER_CONTRACT | TRIGGER_DROP => {
-                // `MC_TICK_TRACE_POWER=x,y,z` — the whole of `getNeighborSignal`
-                // at the instant a retract is dispatched, which is the instant
-                // vanilla decides whether to refuse it. Both halves separately,
-                // because "powered" and "quasi-powered" fail in different ways.
-                if crate::diagnostics::var_os("MC_TICK_TRACE_POWER").is_some_and(|f| {
-                    f.to_string_lossy().split(';').any(|t| {
-                        let c: Vec<i32> =
-                            t.split(',').filter_map(|v| v.trim().parse().ok()).collect();
-                        c.len() == 3 && c[0] == pos.x && c[1] == pos.y && c[2] == pos.z
-                    })
-                }) {
-                    eprintln!(
-                        "[t{}] power at {:?} facing={:?} id={id}",
-                        ctx.tick,
-                        (pos.x, pos.y, pos.z),
-                        self.facing
-                    );
-                    // The local layout at this instant, so the shape of the
-                    // dust can be read rather than inferred.
-                    for z in (pos.z - 1)..=(pos.z + 1) {
-                        eprintln!("    --- z={z}");
-                        for y in ((pos.y - 2)..=(pos.y + 2)).rev() {
-                            let row: Vec<String> = ((pos.x - 2)..=(pos.x + 2))
-                                .map(|x| {
-                                    let d = ctx
-                                        .states
-                                        .descriptor(ctx.world.get(Pos::new(x, y, z)))
-                                        .unwrap_or("?")
-                                        .trim_start_matches("minecraft:");
-                                    let mark = if (x, y, z) == (pos.x, pos.y, pos.z) {
-                                        "*"
-                                    } else {
-                                        " "
-                                    };
-                                    format!("{mark}{:<38}", &d[..d.len().min(38)])
-                                })
-                                .collect();
-                            eprintln!("    y{y:<3}{}", row.join(""));
-                        }
-                    }
-                    for (label, base, skip) in [
-                        ("direct", pos, Some(self.facing)),
-                        ("qc", pos.offset(Dir::Up), Some(Dir::Down)),
-                    ] {
-                        for dir in crate::pos::ALL_DIRS {
-                            if Some(dir) == skip {
-                                continue;
-                            }
-                            let at = base.offset(dir);
-                            let emits = self.power.is_powered(
-                                ctx.world,
-                                ctx.comparator_out,
-                                at,
-                                dir.opposite(),
-                            );
-                            eprintln!(
-                                "    {label:<7}{dir:?} {:?} {} => {}",
-                                (at.x, at.y, at.z),
-                                ctx.states.descriptor(ctx.world.get(at)).unwrap_or("?"),
-                                if emits { "POWERS" } else { "-" }
-                            );
-                        }
-                    }
+                if crate::diagnostics::var_os("MC_TICK_TRACE_POWER").is_some() {
+                    self.trace_retract_power(ctx, pos, id);
                 }
                 // Dispatch re-check, mirroring extend: if power returned before
                 // the retract ran, vanilla re-marks the base extended and treats
@@ -1104,46 +1477,21 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
                     return false;
                 }
                 let head = pos.offset(self.facing);
-                // An in-flight head is `finalTick`ed first, and `finalTick`
-                // lands the block it is *carrying* — the piston head — not air.
-                // The slot is emptied later, by the `removeBlock` at the end of
-                // the retract branch, which is a second write.
-                //
-                // Writing air here instead collapsed the two into one and lost
-                // both the head state and the `neighborChanged` that finalTick
-                // ends with. A snapshot capture cannot tell the difference,
-                // because both orders leave air at the end of the tick; the
-                // notification log can, and does.
-
-                // The *base* becomes a moving placeholder for the two ticks the
-                // head takes to travel home — captured: `extended=true ->
-                // moving_piston -> extended=false`. Vanilla writes it silently and
-                // then fires updateNeighborsAt explicitly; ctx.set is exactly
-                // that pair.
-                // `triggerEvent` begins a retraction by finalising an
-                // in-flight *head*: a piston that extended less than two ticks
-                // ago still has a moving block entity in the head slot, and the
-                // very first thing the retract branch does is `finalTick` it —
-                // before the base is written and long before the block two
-                // ahead is looked at.
-                //
-                // The order is observable. Landing the head writes it loudly,
-                // and that notification reaches the block under the head while
-                // the block two ahead is *still in flight*. Finalising that one
-                // first instead — as this did — puts a solid block in the
-                // quasi-connectivity ring a tick early, and a piston below
-                // reads power vanilla never gives it.
                 if crate::diagnostics::var_os("MC_TICK_TRACE_RETRACT").is_some() {
-                    eprintln!(
-                        "[t{}] [retract] {:?} id={id} head={:?} head_state={} pending_at_head={}",
-                        ctx.tick,
-                        (pos.x, pos.y, pos.z),
-                        (head.x, head.y, head.z),
-                        ctx.states.descriptor(ctx.world.get(head)).unwrap_or("?"),
-                        ctx.moves.iter().any(|m| m.pos == head)
-                    );
+                    trace_retract_slow(ctx, pos, id, head);
                 }
-                if let Some(index) = ctx.moves.iter().position(|m| m.pos == head) {
+                let head_in_flight = if ctx.moves.is_empty() {
+                    None
+                } else if let Some(table) = self.movability.flags_table() {
+                    if mov_flags(ctx.world, table, head) & MOV_MOVING_PISTON != 0 {
+                        ctx.moves.iter().position(|m| m.pos == head)
+                    } else {
+                        None
+                    }
+                } else {
+                    ctx.moves.iter().position(|m| m.pos == head)
+                };
+                if let Some(index) = head_in_flight {
                     let landed = ctx.moves.remove(index);
                     // `finalTick` lands `isSourcePiston ? AIR : movedState`, and
                     // the head slot of an extension still in progress is a
@@ -1187,15 +1535,19 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
                     // landed the record door's (2,1) piston a tick early on
                     // the reopen, the one seam in an otherwise tick-exact
                     // cycle.
-                    let target_pending = ctx.moves.iter().position(|m| {
-                        m.pos == target
-                            && m.sweep
-                                .is_some_and(|s| s.extending && s.travel == self.facing)
-                    });
                     let target_state = ctx.world.get(target);
                     let target_moving =
                         target_state == self.moving || target_state == self.moving_block;
-                    if let (Some(index), true) = (target_pending, target_moving) {
+                    let target_pending = if target_moving {
+                        ctx.moves.iter().position(|m| {
+                            m.pos == target
+                                && m.sweep
+                                    .is_some_and(|s| s.extending && s.travel == self.facing)
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(index) = target_pending {
                         // The block we would pull is still travelling toward the
                         // head: it is finalised where it is and *not* pulled — the
                         // short-pulse drop.
@@ -1219,34 +1571,8 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
                         // a pushed one does. The return stroke matters as much as
                         // the push for doors.
                         let plan = resolve_pull_small(ctx.world, &self.movability, pos, self.facing);
-                        // The retract stroke gets the same trace the push does.
-                        // Without it a pull that silently resolves to nothing is
-                        // invisible, which is exactly how a failed one hid.
-                        if crate::diagnostics::var_os("MC_TICK_TRACE_EVENTS").is_some() {
-                            let names: Vec<String> = plan
-                                .to_push
-                                .iter()
-                                .map(|p| {
-                                    let d = ctx
-                                        .states
-                                        .descriptor(ctx.world.get(*p))
-                                        .unwrap_or_default()
-                                        .to_string();
-                                    format!(
-                                        "{:?}{}",
-                                        (p.x, p.y, p.z),
-                                        d.trim_start_matches("minecraft:")
-                                    )
-                                })
-                                .collect();
-                            eprintln!(
-                                "[t{}] pull {:?} possible={} n={} [{}]",
-                                ctx.tick,
-                                (pos.x, pos.y, pos.z),
-                                plan.possible,
-                                plan.to_push.len(),
-                                names.join(", ")
-                            );
+                        if crate::diagnostics::trace_events_enabled() {
+                            trace_plan_event("pull", ctx, pos, &plan);
                         }
                         if plan.possible {
                             let carried: smallvec::SmallVec<[(Pos, StateId); MAX_PUSH_DEPTH]> = plan
@@ -1283,32 +1609,20 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
                                     }),
                                 );
                             }
-                            for (from, _) in &carried {
+                            let mut vacated_mask = 0u16;
+                            for (i, (from, _)) in carried.iter().enumerate() {
                                 if !destinations.contains(from) {
+                                    vacated_mask |= 1u16 << i;
                                     ctx.set_piston_moved(*from, StateId::AIR, false);
                                 }
                             }
-                            // Flag 82 is silent, so `moveBlocks` runs the shape
-                            // pass over the vacated slots by hand, before any of
-                            // the neighbour updates below.
-                            for (from, _) in carried.iter().rev() {
-                                if !destinations.contains(from) {
+                            for (i, (from, _)) in carried.iter().enumerate().rev() {
+                                if vacated_mask & (1u16 << i) != 0 {
                                     ctx.update_neighbour_shapes(*from);
                                 }
                             }
-                            // `moveBlocks`' tail again — a pull vacates
-                            // positions exactly as a push does, and the game
-                            // notifies them the same way. Only the head-slot
-                            // notification is skipped, which vanilla guards
-                            // with `if (extending)`.
-                            //
-                            // This is the step that makes a 0-tick generator
-                            // tick: the block pulled out from under a piston
-                            // was powering it, and until those neighbours are
-                            // told, the piston above it never learns its pulse ended.
                             for (from, _) in carried.iter().rev() {
-                                ctx.update_neighbors_at(*from);
-                                ctx.drain();
+                                ctx.update_neighbors_and_drain(*from);
                             }
                         } else {
                             ctx.set(head, StateId::AIR);

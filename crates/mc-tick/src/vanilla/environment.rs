@@ -13,8 +13,40 @@ pub fn blast_resistance(name: &str) -> Option<f32> {
 
 /// Registered default stack size for comparator fullness and hopper merges.
 /// Preserve the historical 64-item fallback for unregistered items.
+#[inline]
 pub fn max_stack(id: &str) -> u8 {
-    physics::item_max_stack_size(id).unwrap_or(64) as u8
+    // Fast direct-mapped thread-local cache avoiding SipHash + memcmp inside
+    // blockpedia's global item table on every comparator analog signal query.
+    // Falls back to the exact blockpedia lookup on miss.
+    std::thread_local! {
+        static CACHE: std::cell::RefCell<[Option<(Box<str>, u8)>; 32]> =
+            const { std::cell::RefCell::new([const { None }; 32]) };
+    }
+    let bytes = id.as_bytes();
+    let len = bytes.len();
+    let slot = if len == 0 {
+        0
+    } else {
+        (len.wrapping_mul(31)
+            ^ (bytes[len - 1] as usize)
+            ^ ((bytes[len >> 1] as usize) << 2)
+            ^ ((bytes[len.saturating_sub(3)] as usize) << 1))
+            & 31
+    };
+    CACHE.with(|cell| {
+        if let Ok(cache) = cell.try_borrow() {
+            if let Some((ref key, val)) = cache[slot] {
+                if key.as_ref() == id {
+                    return val;
+                }
+            }
+        }
+        let val = physics::item_max_stack_size(id).unwrap_or(64) as u8;
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            cache[slot] = Some((Box::from(id), val));
+        }
+        val
+    })
 }
 
 /// Every minecart variant shares one hitbox — furnace, chest, hopper and TNT

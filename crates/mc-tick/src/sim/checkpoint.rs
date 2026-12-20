@@ -329,6 +329,10 @@ impl Simulation {
         {
             self.compiled_tick = None;
             self.compiled_tick_rejected = false;
+            self.compiled_tick_cooldown = 0;
+            self.compiled_tick_bails = 0;
+            self.compiled_tick_clean_ticks = 0;
+            self.compiled_tick_compiles = 0;
         }
         self.timeline = None;
         self.tick = checkpoint.tick;

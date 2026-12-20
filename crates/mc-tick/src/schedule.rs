@@ -452,15 +452,33 @@ pub struct BlockEvent {
 /// depend on that chaining.
 ///
 /// [`Phase::BlockEvents`]: crate::phase::Phase::BlockEvents
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct EventQueue {
     events: Vec<BlockEvent>,
+    bloom: u64,
 }
+
+impl PartialEq for EventQueue {
+    fn eq(&self, other: &Self) -> bool {
+        self.events == other.events
+    }
+}
+
+impl Eq for EventQueue {}
 
 impl EventQueue {
     /// An empty queue.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[inline(always)]
+    fn bloom_bit(pos: Pos) -> u64 {
+        let h = (pos.x as u32)
+            .wrapping_mul(0x9E37_79B1)
+            ^ (pos.y as u32).wrapping_mul(0x85EB_CA77)
+            ^ (pos.z as u32).wrapping_mul(0xC2B2_AE3D);
+        1u64 << ((h ^ (h >> 16)) & 63)
     }
 
     /// Append an event, unless an identical one is already queued.
@@ -472,10 +490,13 @@ impl EventQueue {
     /// extend event; without the set semantics the piston would extend and then
     /// receive the stale duplicates in its extended state, which vanilla reads as
     /// a retract request.
+    #[inline]
     pub fn push(&mut self, event: BlockEvent) {
-        if self.events.contains(&event) {
+        let bit = Self::bloom_bit(event.pos);
+        if self.bloom & bit != 0 && self.events.contains(&event) {
             return;
         }
+        self.bloom |= bit;
         self.events.push(event);
     }
 
@@ -489,7 +510,16 @@ impl EventQueue {
     /// Callers loop on this: handling a batch may enqueue the next batch, and
     /// the phase is over only when a drain comes back empty.
     pub fn take(&mut self) -> Vec<BlockEvent> {
+        self.bloom = 0;
         std::mem::take(&mut self.events)
+    }
+
+    /// Swap the queued events into `out`, reusing both buffers' allocations.
+    #[inline]
+    pub(crate) fn drain_into(&mut self, out: &mut Vec<BlockEvent>) {
+        self.bloom = 0;
+        out.clear();
+        std::mem::swap(&mut self.events, out);
     }
 
     /// Whether anything is queued.

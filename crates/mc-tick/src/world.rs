@@ -9,6 +9,64 @@
 
 use crate::pos::{Bounds, Dir, Pos};
 use crate::state::StateId;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+const MEMO_SLOTS: usize = 256;
+const MEMO_MASK: usize = MEMO_SLOTS - 1;
+const GEN_MASK: u64 = 0x0FFF_FFFF;
+
+/// Generation-stamped L1-resident direct-mapped memo tables for pure read-only
+/// queries (`block_signal` and `piston_is_powered`).
+///
+/// Uses relaxed `AtomicU64` loads/stores (single plain `ldr`/`str` on ARM64 and
+/// x86-64) so `World` stays `Send + Sync` with zero locking and zero clearing on
+/// writes: bumping `state_gen` / `non_wire_gen` invalidates stale entries in O(1).
+struct SignalMemo {
+    /// Identity of the `VanillaRules::power_info` table these entries belong to.
+    rules_ptr: AtomicUsize,
+    /// Entry layout: `(val: u4) << 60 | (gen28: u28) << 32 | (world_idx: u32)`.
+    block_signal: Box<[AtomicU64; MEMO_SLOTS]>,
+    /// Entry layout: `(powered: u1) << 60 | (gen28: u28) << 32 | ((world_idx << 3) | facing)`.
+    piston_powered: Box<[AtomicU64; MEMO_SLOTS]>,
+}
+
+impl Default for SignalMemo {
+    fn default() -> Self {
+        Self {
+            rules_ptr: AtomicUsize::new(0),
+            block_signal: Box::new(std::array::from_fn(|_| AtomicU64::new(0))),
+            piston_powered: Box::new(std::array::from_fn(|_| AtomicU64::new(0))),
+        }
+    }
+}
+
+impl Clone for SignalMemo {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for SignalMemo {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for SignalMemo {}
+
+impl SignalMemo {
+    fn clear_block_signal(&self) {
+        for slot in self.block_signal.iter() {
+            slot.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn clear_piston(&self) {
+        for slot in self.piston_powered.iter() {
+            slot.store(0, Ordering::Relaxed);
+        }
+    }
+}
 
 /// How far the region will enlarge itself before refusing, in cells.
 ///
@@ -27,7 +85,7 @@ pub const DEFAULT_GROWTH_LIMIT: u64 = 32_000_000;
 const GROWTH_STEP: i32 = 16;
 
 /// The simulated region's blocks.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct World {
     #[cfg(feature = "live-wire-plans")]
     live: crate::live_wire::Plans,
@@ -37,6 +95,11 @@ pub struct World {
     states: Vec<StateId>,
     size: [u32; 3],
     layer_stride: usize,
+    /// Monotonic generation bumped on every block or comparator-output mutation.
+    state_gen: u64,
+    /// Monotonic generation bumped on every mutation *except* wire-power-only writes.
+    non_wire_gen: u64,
+    memo: SignalMemo,
     /// Remaining playback ticks, counted in block-entity order. Part of the
     /// checkpoint even when two jukeboxes have identical block states.
     pub(crate) jukebox_ticks: std::collections::HashMap<Pos, u32>,
@@ -45,6 +108,20 @@ pub struct World {
     /// Ceiling on [`World::grow_to_include`]; see [`DEFAULT_GROWTH_LIMIT`].
     growth_limit: u64,
 }
+
+impl PartialEq for World {
+    fn eq(&self, other: &Self) -> bool {
+        self.bounds == other.bounds
+            && self.states == other.states
+            && self.size == other.size
+            && self.layer_stride == other.layer_stride
+            && self.jukebox_ticks == other.jukebox_ticks
+            && self.creaking_hearts == other.creaking_hearts
+            && self.growth_limit == other.growth_limit
+    }
+}
+
+impl Eq for World {}
 
 // Optimization bookkeeping is deliberately absent from semantic/debug snapshots.
 impl std::fmt::Debug for World {
@@ -97,10 +174,106 @@ impl World {
             layer_stride: size[0] as usize * size[2] as usize,
             bounds,
             states: vec![StateId::AIR; bounds.volume() as usize],
+            state_gen: 1,
+            non_wire_gen: 1,
+            memo: SignalMemo::default(),
             growth_limit: DEFAULT_GROWTH_LIMIT,
             jukebox_ticks: Default::default(),
             creaking_hearts: Default::default(),
         }
+    }
+
+    #[inline(always)]
+    fn bump_state_gen(&mut self) {
+        self.state_gen = self.state_gen.wrapping_add(1);
+        if (self.state_gen & GEN_MASK) == 0 {
+            self.state_gen = 1;
+            self.memo.clear_piston();
+        }
+    }
+
+    #[inline(always)]
+    fn bump_non_wire_gen(&mut self) {
+        self.non_wire_gen = self.non_wire_gen.wrapping_add(1);
+        if (self.non_wire_gen & GEN_MASK) == 0 {
+            self.non_wire_gen = 1;
+            self.memo.clear_block_signal();
+        }
+    }
+
+    /// Invalidate both signal memos (e.g. after comparator output mutation or
+    /// bulk raw state edits).
+    #[inline(always)]
+    pub(crate) fn bump_gen(&mut self) {
+        self.bump_state_gen();
+        self.bump_non_wire_gen();
+    }
+
+    #[inline(always)]
+    fn ensure_memo_rules(&self, rules_ptr: usize) {
+        if self.memo.rules_ptr.load(Ordering::Relaxed) != rules_ptr {
+            self.memo.clear_block_signal();
+            self.memo.clear_piston();
+            self.memo.rules_ptr.store(rules_ptr, Ordering::Relaxed);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn memo_block_signal_get(&self, rules_ptr: usize, world_idx: usize) -> Option<u8> {
+        if world_idx > u32::MAX as usize {
+            return None;
+        }
+        self.ensure_memo_rules(rules_ptr);
+        let key = world_idx as u64;
+        let slot = ((world_idx ^ (world_idx >> 8) ^ (world_idx >> 16)) & MEMO_MASK) as usize;
+        let expected = ((self.non_wire_gen & GEN_MASK) << 32) | key;
+        let raw = self.memo.block_signal[slot].load(Ordering::Relaxed);
+        if (raw & 0x0FFF_FFFF_FFFF_FFFF) == expected {
+            Some((raw >> 60) as u8)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn memo_block_signal_put(&self, rules_ptr: usize, world_idx: usize, val: u8) {
+        if world_idx > u32::MAX as usize {
+            return;
+        }
+        self.ensure_memo_rules(rules_ptr);
+        let key = world_idx as u64;
+        let slot = ((world_idx ^ (world_idx >> 8) ^ (world_idx >> 16)) & MEMO_MASK) as usize;
+        let packed = (u64::from(val & 15) << 60) | ((self.non_wire_gen & GEN_MASK) << 32) | key;
+        self.memo.block_signal[slot].store(packed, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    pub(crate) fn memo_piston_get(&self, rules_ptr: usize, world_idx: usize, facing: Dir) -> Option<bool> {
+        if world_idx >= (1usize << 29) {
+            return None;
+        }
+        self.ensure_memo_rules(rules_ptr);
+        let key = ((world_idx as u64) << 3) | (facing as u64);
+        let slot = ((world_idx ^ (world_idx >> 8) ^ ((facing as usize) * 37)) & MEMO_MASK) as usize;
+        let expected = ((self.state_gen & GEN_MASK) << 32) | key;
+        let raw = self.memo.piston_powered[slot].load(Ordering::Relaxed);
+        if (raw & 0x0FFF_FFFF_FFFF_FFFF) == expected {
+            Some((raw >> 60) != 0)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn memo_piston_put(&self, rules_ptr: usize, world_idx: usize, facing: Dir, powered: bool) {
+        if world_idx >= (1usize << 29) {
+            return;
+        }
+        self.ensure_memo_rules(rules_ptr);
+        let key = ((world_idx as u64) << 3) | (facing as u64);
+        let slot = ((world_idx ^ (world_idx >> 8) ^ ((facing as usize) * 37)) & MEMO_MASK) as usize;
+        let packed = (u64::from(powered) << 60) | ((self.state_gen & GEN_MASK) << 32) | key;
+        self.memo.piston_powered[slot].store(packed, Ordering::Relaxed);
     }
 
     /// Cap how far this world will enlarge itself, in cells.
@@ -170,6 +343,7 @@ impl World {
         self.layer_stride = self.size[0] as usize * self.size[2] as usize;
         self.bounds = grown;
         self.states = states;
+        self.bump_gen();
         #[cfg(feature = "live-wire-plans")]
         {
             self.live.clear();
@@ -326,8 +500,69 @@ impl World {
         let index = self.index(pos)?;
         let previous = self.states[index];
         self.states[index] = state;
-        #[cfg(feature = "live-wire-plans")]
         if previous != state {
+            self.bump_gen();
+            #[cfg(feature = "live-wire-plans")]
+            {
+                self.live.changed(index, previous, state);
+                self.wire_nets.changed(index, previous, state);
+            }
+        }
+        Some(previous)
+    }
+
+    /// Write `state` at `pos` only if it differs from the current state,
+    /// returning `Some(previous)` when a change occurred and `None` otherwise.
+    ///
+    /// Computes the flat index once on the common interior path.
+    #[inline]
+    pub(crate) fn swap(&mut self, pos: Pos, state: StateId) -> Option<StateId> {
+        if let Some(index) = self.index(pos) {
+            let previous = self.states[index];
+            if previous == state {
+                return None;
+            }
+            self.states[index] = state;
+            self.bump_gen();
+            #[cfg(feature = "live-wire-plans")]
+            {
+                self.live.changed(index, previous, state);
+                self.wire_nets.changed(index, previous, state);
+            }
+            return Some(previous);
+        }
+        if state == StateId::AIR || !self.grow_to_include(pos) {
+            return None;
+        }
+        let index = self.index(pos)?;
+        let previous = self.states[index];
+        if previous == state {
+            return None;
+        }
+        self.states[index] = state;
+        self.bump_gen();
+        #[cfg(feature = "live-wire-plans")]
+        {
+            self.live.changed(index, previous, state);
+            self.wire_nets.changed(index, previous, state);
+        }
+        Some(previous)
+    }
+
+    /// Write a wire power-only change (same wire block and connection shape).
+    /// Bumps `state_gen` (so pistons/blocks see the new wire power) while
+    /// preserving `non_wire_gen` (because `block_signal` ignores all wire power).
+    #[inline]
+    pub(crate) fn swap_wire_power(&mut self, pos: Pos, state: StateId) -> Option<StateId> {
+        let index = self.index(pos)?;
+        let previous = self.states[index];
+        if previous == state {
+            return None;
+        }
+        self.states[index] = state;
+        self.bump_state_gen();
+        #[cfg(feature = "live-wire-plans")]
+        {
             self.live.changed(index, previous, state);
             self.wire_nets.changed(index, previous, state);
         }
@@ -409,6 +644,7 @@ impl World {
     #[cfg(feature = "live-wire-plans")]
     #[inline]
     pub(crate) fn raw_states_mut(&mut self) -> &mut [StateId] {
+        self.bump_gen();
         &mut self.states
     }
 
@@ -445,11 +681,15 @@ impl World {
     }
 
     #[cfg(feature = "live-wire-plans")]
-    pub(crate) fn live_inputs(
+    #[inline]
+    pub(crate) fn live_inputs_with_base(
         &mut self, pos: Pos, info: &std::sync::Arc<[u32]>,
-    ) -> Option<(u8, u8)> {
+    ) -> Option<(u8, u8, usize)> {
         let base = self.local_reader(pos)?.base;
-        self.live.query(&self.states, base, self.size[0] as isize, self.layer_stride as isize, info)
+        let (wire, mask) =
+            self.live
+                .query(&self.states, base, self.size[0] as isize, self.layer_stride as isize, info)?;
+        Some((wire, mask, base))
     }
 
     /// Every position holding a state other than air, in storage order.

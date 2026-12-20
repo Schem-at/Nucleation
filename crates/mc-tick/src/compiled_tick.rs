@@ -2200,4 +2200,57 @@ mod tests {
             assert!(plain.world() == comp.world(), "burnout world diff at tick {}", plain.tick_count());
         }
     }
+
+    #[test]
+    fn hybrid_logic_with_periodic_piston_reenters_compiled_and_matches_vanilla() {
+        // A 12-repeater delay ring (48-tick period) feeding a sticky piston that
+        // extends and retracts a stone block. Between piston strokes the circuit
+        // runs in CompiledTickEngine, hands off cleanly on piston BoundaryHit,
+        // and automatically re-enters CompiledTickEngine after the piston lands.
+        let mut blocks: Vec<(Pos, &str)> = Vec::new();
+        for x in 1..=14 {
+            for z in 1..=5 {
+                blocks.push((Pos::new(x, 0, z), "minecraft:stone"));
+            }
+        }
+        // Lever -> 8-repeater chain (delay=4 each = 64 ticks) -> sticky piston + stone.
+        blocks.push((Pos::new(2, 1, 3), "minecraft:lever[face=floor,facing=north,powered=false]"));
+        for x in 3..=10 {
+            blocks.push((
+                Pos::new(x, 1, 3),
+                "minecraft:repeater[delay=4,facing=west,locked=false,powered=false]",
+            ));
+        }
+        blocks.push((Pos::new(11, 1, 3), "minecraft:sticky_piston[extended=false,facing=east]"));
+        blocks.push((Pos::new(12, 1, 3), "minecraft:stone"));
+
+        let mut plain = make_sim(&blocks);
+        let mut comp = make_sim(&blocks);
+        plain.world_mut().set_live_wire_plans(false);
+        comp.world_mut().set_live_wire_plans(true);
+
+        // Pulse lever ON at tick 0, OFF at tick 80, ON at tick 170 -> two full
+        // extend/retract cycles separated by long static logic propagation.
+        for t in 0..260u64 {
+            if matches!(t, 0 | 80 | 170) {
+                plain.use_block(Pos::new(2, 1, 3));
+                comp.use_block(Pos::new(2, 1, 3));
+            }
+            plain.step();
+            comp.step();
+            assert!(
+                plain.world() == comp.world(),
+                "hybrid world diff at tick {}",
+                plain.tick_count()
+            );
+            assert_eq!(plain.comparator_outputs(), comp.comparator_outputs());
+        }
+        // Must have compiled initially AND re-entered after piston strokes settled.
+        assert!(
+            comp.compiled_tick_compiles() >= 2,
+            "expected adaptive hybrid re-entry, got {} compiles",
+            comp.compiled_tick_compiles()
+        );
+        assert!(comp.compiled_tick_active(), "expected compiled engine active after settle");
+    }
 }
