@@ -67,6 +67,7 @@ pub fn run_tray_cli(args: Vec<String>) -> Result<(), String> {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        crate::daemon::configure_detached(&mut cmd);
         let child = cmd
             .spawn()
             .map_err(|e| format!("spawn background tray: {e}"))?;

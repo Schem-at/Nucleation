@@ -301,6 +301,7 @@ fn cmd_start(wf: &WorkFolder, opts: &DaemonCliOpts) -> Result<(), String> {
     if let Some(u) = &ui_dir {
         cmd.arg("--ui-dir").arg(u);
     }
+    configure_detached(&mut cmd);
 
     let mut child = cmd
         .spawn()
@@ -1189,5 +1190,32 @@ fn run_platform_installer(wf: &WorkFolder, tag: &str, from_source: bool) -> Resu
             return Err("install.ps1 exited with non-zero status".into());
         }
         Ok(())
+    }
+}
+
+/// Detach a child process into its own session / process group so closing the
+/// launching terminal or subshell never sends SIGHUP/SIGTERM to the background
+/// daemon or tray companion (and hides the console window on Windows).
+pub(crate) fn configure_detached(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `setsid` is async-signal-safe per POSIX.1-2008.
+        unsafe {
+            cmd.pre_exec(|| {
+                extern "C" {
+                    fn setsid() -> i32;
+                }
+                let _ = setsid();
+                Ok(())
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
     }
 }
