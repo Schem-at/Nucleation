@@ -261,6 +261,8 @@ pub(super) fn register(reg: &mut OpRegistry) {
                         "folded_cse": st.folded_cse,
                         "folded_chains": st.folded_chains,
                         "delay_chains": st.delay_chains,
+                        "simd_lock_banks": st.simd_lock_banks,
+                        "simd_lock_lanes": st.simd_lock_lanes,
                         "edges": st.edges,
                         "repeaters": st.repeaters,
                         "lockable_repeaters": st.lockable_repeaters,

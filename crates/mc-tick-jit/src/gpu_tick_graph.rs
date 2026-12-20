@@ -856,26 +856,34 @@ impl GpuTickGraph {
         // keeps its exact 1-to-1 ID on GPU with zero remapping.
         struct ExtraStage {
             delay: u8,
+            is_torch: bool,
             rear_src: u32,
             fanout_dst: u32,
             init_st16: u16,
         }
         let mut chain_head_map: Vec<u32> = (0..cpu_num_nodes as u32).collect();
-        let mut chain_tail_rear: Vec<Option<(u32, u8)>> = vec![None; cpu_num_nodes];
+        let mut chain_tail_rear: Vec<Option<(u32, u8, bool)>> = vec![None; cpu_num_nodes];
         let mut extra_stages: Vec<ExtraStage> = Vec::new();
         let mut next_gpu_id = cpu_num_nodes as u32;
 
         for (i, n) in nodes.iter().enumerate() {
             if let TickNodeKind::DelayChain { .. } = n.kind {
-                let delays = graph
+                let stages = graph
                     .chain_stage_delays(i as u32)
                     .expect("DelayChain must record stage_delays");
-                debug_assert!(delays.len() >= 2);
+                debug_assert!(stages.len() >= 2);
                 let orig_src = graph.rear_edges()[n.rear_start as usize].src;
-                let init_st16 = u16::from(graph.output_of(i as u32) & 15);
-                let k = delays.len();
+                let tail_on = (graph.output_of(i as u32) & 15) != 0;
+                let k = stages.len();
                 let first_id = next_gpu_id;
                 chain_head_map[i] = first_id;
+                // Compute polarity of each stage `m` relative to tail `k - 1`.
+                let mut inv_after = vec![false; k];
+                let mut inv = false;
+                for m in (0..k - 1).rev() {
+                    inv ^= stages[m + 1].1;
+                    inv_after[m] = inv;
+                }
                 for m in 0..(k - 1) {
                     let cur_id = next_gpu_id;
                     next_gpu_id += 1;
@@ -885,14 +893,16 @@ impl GpuTickGraph {
                     } else {
                         cur_id + 1
                     };
+                    let st_on = tail_on ^ inv_after[m];
                     extra_stages.push(ExtraStage {
-                        delay: delays[m],
+                        delay: stages[m].0,
+                        is_torch: stages[m].1,
                         rear_src,
                         fanout_dst,
-                        init_st16,
+                        init_st16: if st_on { 15 } else { 0 },
                     });
                 }
-                chain_tail_rear[i] = Some((next_gpu_id - 1, delays[k - 1]));
+                chain_tail_rear[i] = Some((next_gpu_id - 1, stages[k - 1].0, stages[k - 1].1));
             }
         }
 
@@ -917,8 +927,12 @@ impl GpuTickGraph {
                     (KIND_REPEATER, u32::from(delay), 31u32, 31u32)
                 }
                 TickNodeKind::DelayChain { .. } => {
-                    let (_, tail_delay) = chain_tail_rear[i].unwrap();
-                    (KIND_REPEATER, u32::from(tail_delay), 31u32, 31u32)
+                    let (_, tail_delay, tail_is_torch) = chain_tail_rear[i].unwrap();
+                    if tail_is_torch {
+                        (KIND_TORCH, 0, 31u32, 31u32)
+                    } else {
+                        (KIND_REPEATER, u32::from(tail_delay), 31u32, 31u32)
+                    }
                 }
                 TickNodeKind::Comparator {
                     subtract,
@@ -945,7 +959,7 @@ impl GpuTickGraph {
             packed_vec.push(packed);
 
             let r_start = gpu_rear.len() as u32;
-            if let Some((prev_stage, _)) = chain_tail_rear[i] {
+            if let Some((prev_stage, _, _)) = chain_tail_rear[i] {
                 gpu_rear.push(prev_stage << 4);
                 rear_starts.push(r_start);
                 rear_lens.push(1);
@@ -983,7 +997,11 @@ impl GpuTickGraph {
         }
 
         for st in &extra_stages {
-            let packed = KIND_REPEATER | (u32::from(st.delay) << 4) | (31u32 << 16) | (31u32 << 21);
+            let packed = if st.is_torch {
+                KIND_TORCH | (31u32 << 16) | (31u32 << 21)
+            } else {
+                KIND_REPEATER | (u32::from(st.delay) << 4) | (31u32 << 16) | (31u32 << 21)
+            };
             packed_vec.push(packed);
             rear_starts.push(gpu_rear.len() as u32);
             gpu_rear.push(st.rear_src << 4);

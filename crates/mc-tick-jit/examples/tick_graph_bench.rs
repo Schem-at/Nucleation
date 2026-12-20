@@ -271,6 +271,7 @@ fn main() -> Result<(), BoxErr> {
     let mut bench_ticks: u64 = 10_000;
     let mut settle_first = false;
     let mut run_gpu = true;
+    let mut show_profile = false;
     let mut i = 2;
     while i < args.len() {
         match args[i].as_str() {
@@ -290,6 +291,9 @@ fn main() -> Result<(), BoxErr> {
             }
             "--no-gpu" => {
                 run_gpu = false;
+            }
+            "--profile" => {
+                show_profile = true;
             }
             _ => {}
         }
@@ -334,8 +338,8 @@ fn main() -> Result<(), BoxErr> {
         st.torches, st.lamps, st.levers, st.buttons
     );
     println!(
-        "  Collapsed linear chains: {} chains ({} repeaters eliminated; {} uncollapsed remaining)",
-        st.delay_chains, st.folded_chains, st.linear_repeater_chains
+        "  Collapsed linear chains: {} chains ({} gates eliminated; {} uncollapsed remaining) | Auto-SLP SIMD lock banks: {} ({} lanes)",
+        st.delay_chains, st.folded_chains, st.linear_repeater_chains, st.simd_lock_banks, st.simd_lock_lanes
     );
     let mut lever_locals: Vec<Pos> = Vec::new();
     if let Some(lp) = lever_local {
@@ -368,6 +372,117 @@ fn main() -> Result<(), BoxErr> {
         act.dominant_clock_period_ticks,
         act.oscillating_gate_count,
     );
+
+    if show_profile {
+        // Static SIMD candidate analysis: shared-lock repeater banks & shared-input banks
+        let nodes = tg_base.nodes();
+        let side_edges = tg_base.side_edges();
+        let rear_edges = tg_base.rear_edges();
+        let mut lock_banks: HashMap<(u32, u8, bool), usize> = HashMap::new();
+        for n in nodes {
+            if let mc_tick_jit::TickNodeKind::Repeater { delay, prioritize } = n.kind {
+                if n.side_len == 1 && n.side_const == 0 && n.rear_len == 1 && n.rear_const == 0 {
+                    let s_src = side_edges[n.side_start as usize].src;
+                    *lock_banks.entry((s_src, delay, prioritize)).or_insert(0) += 1;
+                }
+            }
+        }
+        let wide_lock_banks: Vec<usize> = lock_banks.values().copied().filter(|&c| c >= 4).collect();
+        let wide_lock_lanes: usize = wide_lock_banks.iter().sum();
+
+        // Live per-tick firing profile over 600 ticks
+        let mut gp = tg_base.clone();
+        for &lp in &lever_locals {
+            gp.use_block(lp)?;
+        }
+        let mut prev: Vec<u8> = (0..nodes.len()).map(|i| gp.output_of(i as u32)).collect();
+        let mut fires_by_node = vec![0u32; nodes.len()];
+        let mut per_tick_total = 0u64;
+        let mut active_ticks = 0u64;
+        let mut rep_lock_fires = 0u64;
+        let mut rep_fast_fires = 0u64;
+        let mut rep_gen_fires = 0u64;
+        let mut torch_fast_fires = 0u64;
+        let mut torch_gen_fires = 0u64;
+        let mut cmp_fires = 0u64;
+        let mut chain_fires = 0u64;
+        let mut same_lock_tick_lanes = 0u64;
+        for _ in 0..600 {
+            gp.step();
+            let mut tick_cnt = 0u64;
+            let mut lock_this_tick: HashMap<u32, usize> = HashMap::new();
+            for i in 0..nodes.len() {
+                let cur = gp.output_of(i as u32);
+                if cur != prev[i] {
+                    prev[i] = cur;
+                    fires_by_node[i] += 1;
+                    tick_cnt += 1;
+                    let n = &nodes[i];
+                    match n.kind {
+                        mc_tick_jit::TickNodeKind::Repeater { delay, prioritize } => {
+                            if n.side_len == 1 && n.side_const == 0 && n.rear_len == 1 {
+                                rep_lock_fires += 1;
+                                let s_src = side_edges[n.side_start as usize].src;
+                                *lock_this_tick.entry(s_src).or_insert(0) += 1;
+                            } else if n.rear_len <= 2 && n.side_len == 0 && n.rear_const == 0 && delay <= 8 && !prioritize {
+                                rep_fast_fires += 1;
+                            } else {
+                                rep_gen_fires += 1;
+                            }
+                        }
+                        mc_tick_jit::TickNodeKind::Torch => {
+                            if n.rear_len <= 2 && n.rear_const == 0 {
+                                torch_fast_fires += 1;
+                            } else {
+                                torch_gen_fires += 1;
+                            }
+                        }
+                        mc_tick_jit::TickNodeKind::Comparator { .. } => cmp_fires += 1,
+                        mc_tick_jit::TickNodeKind::DelayChain { .. } => chain_fires += 1,
+                        _ => {}
+                    }
+                }
+            }
+            if tick_cnt > 0 {
+                active_ticks += 1;
+                per_tick_total += tick_cnt;
+                for &c in lock_this_tick.values() {
+                    if c >= 4 {
+                        same_lock_tick_lanes += c as u64;
+                    }
+                }
+            }
+        }
+        let mut hot_fanouts: Vec<(u32, u32)> = fires_by_node
+            .iter()
+            .enumerate()
+            .filter(|&(_, &c)| c > 0)
+            .map(|(i, &c)| (c, nodes[i].fanout_len))
+            .collect();
+        hot_fanouts.sort_by(|a, b| b.0.cmp(&a.0));
+        let avg_hot_fanout: f64 = if !hot_fanouts.is_empty() {
+            hot_fanouts.iter().map(|&(_, f)| f as f64).sum::<f64>() / hot_fanouts.len() as f64
+        } else {
+            0.0
+        };
+        let top500_fires: u64 = hot_fanouts.iter().take(500).map(|&(c, _)| c as u64).sum();
+        let top1000_fires: u64 = hot_fanouts.iter().take(1000).map(|&(c, _)| c as u64).sum();
+        let _ = rear_edges;
+        println!(
+            "  [Profile 600t] active_ticks={active_ticks}, avg_updates/active_tick={:.1}, hot_gates={} (top500={:.1}%, top1000={:.1}%), avg_hot_fanout={avg_hot_fanout:.2}",
+            per_tick_total as f64 / active_ticks.max(1) as f64,
+            hot_fanouts.len(),
+            100.0 * top500_fires as f64 / per_tick_total.max(1) as f64,
+            100.0 * top1000_fires as f64 / per_tick_total.max(1) as f64,
+        );
+        println!(
+            "  [Profile kinds] rep_fast={rep_fast_fires} rep_lock={rep_lock_fires} rep_gen={rep_gen_fires} torch_fast={torch_fast_fires} torch_gen={torch_gen_fires} cmp={cmp_fires} chain={chain_fires}"
+        );
+        println!(
+            "  [Profile SIMD] static_lock_banks(>=4)={} ({wide_lock_lanes} lanes), live_same_lock_lanes(>=4/tick)={same_lock_tick_lanes}/{rep_lock_fires}",
+            wide_lock_banks.len()
+        );
+    }
 
     let mut tg = tg_base.clone();
     for &lp in &lever_locals {
@@ -498,6 +613,44 @@ fn main() -> Result<(), BoxErr> {
         cpu_hot_tps,
         cpu_hot_s * 1e3 / bench_ticks as f64,
     );
+
+    // 3a. Profile-guided Native Cranelift JIT (`NativeTickGraph`) single-world TPS + exactness!
+    #[cfg(feature = "native")]
+    {
+        let mut nj = tg_hot_base.compile_native(2560)?;
+        for &lp in &lever_locals {
+            nj.use_block(lp)?;
+        }
+        let t_jit = Instant::now();
+        nj.run(bench_ticks);
+        let jit_s = t_jit.elapsed().as_secs_f64();
+        let jit_tps = bench_ticks as f64 / jit_s;
+        let jit_speedup = jit_tps / (warm_ticks as f64 / warm_s);
+        let mut jit_diffs = 0usize;
+        for &(pos, gref) in tg_bench.all_gates() {
+            if nj.read_pos(pos) != Some(tg_bench.read_gate(gref)) {
+                jit_diffs += 1;
+            }
+        }
+        println!(
+            "  CPU NativeJIT L1Hot 1 core ({bench_ticks}t): {:>10.0} ticks/s ({:.4} ms/tick, {jit_speedup:.1}x vs mc-tick, jit={} gates / {:.1} KB in {:.1} ms, diffs={jit_diffs})",
+            jit_tps,
+            jit_s * 1e3 / bench_ticks as f64,
+            nj.jit_node_count(),
+            nj.code_bytes() as f64 / 1024.0,
+            nj.compile_ms(),
+        );
+        if let Some(period) = act.dominant_clock_period_ticks {
+            let hz = jit_tps / period as f64;
+            println!(
+                "  Effective circuit clock speed (NativeJIT): {:.1} Hz ({:.2} kHz) at 1 core vs {:.3} Hz in Minecraft ({:.0}x real-time)",
+                hz,
+                hz / 1e3,
+                20.0 / period as f64,
+                jit_tps / 20.0
+            );
+        }
+    }
     if let Some(period) = act.dominant_clock_period_ticks {
         let hz = cpu_hot_tps / period as f64;
         println!(

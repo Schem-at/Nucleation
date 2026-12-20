@@ -554,3 +554,410 @@ fn delay_chain_pipelined_pulses_and_taps_exact() {
         }
     }
 }
+
+/// Polarity-aware `DelayChain` collapsing mixed `Torch -> Torch -> Torch -> Repeater -> Repeater`
+/// chains with alternating inversions, rapid pulses, intermediate tap reads, and GPU expansion.
+#[test]
+fn polarity_delay_chain_torch_and_repeater_exact() {
+    let lever = Pos::new(2, 2, 2);
+    // Lever -> R0(d=4) -> blk1 -> T0 -> blk2 -> T1 -> blk3 -> T2 -> R1(d=2) -> R2(d=2)
+    // Because R0 has delay=4 >= 4, R0 safely feeds T0 -> T1 -> T2 -> R1 -> R2!
+    let r0 = Pos::new(3, 2, 2);
+    let b1 = Pos::new(4, 2, 2);
+    let t0 = Pos::new(5, 2, 2);
+    let w1 = Pos::new(6, 2, 2);
+    let b2 = Pos::new(7, 2, 2);
+    let t1 = Pos::new(8, 2, 2);
+    let w2 = Pos::new(9, 2, 2);
+    let b3 = Pos::new(10, 2, 2);
+    let t2 = Pos::new(11, 2, 2);
+    let r1 = Pos::new(12, 2, 2);
+    let r2 = Pos::new(13, 2, 2);
+
+    let blocks: Vec<(Pos, &str)> = vec![
+        (lever, "minecraft:lever[face=floor,facing=east,powered=false]"),
+        (r0, "minecraft:repeater[facing=west,delay=2,locked=false,powered=false]"),
+        (b1, "minecraft:stone"),
+        (t0, "minecraft:redstone_wall_torch[facing=east,lit=true]"),
+        (w1, "minecraft:redstone_wire[east=side,north=none,power=15,south=none,west=side]"),
+        (b2, "minecraft:stone"),
+        (t1, "minecraft:redstone_wall_torch[facing=east,lit=false]"),
+        (w2, "minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]"),
+        (b3, "minecraft:stone"),
+        (t2, "minecraft:redstone_wall_torch[facing=east,lit=true]"),
+        (r1, "minecraft:repeater[facing=west,delay=1,locked=false,powered=true]"),
+        (r2, "minecraft:repeater[facing=west,delay=1,locked=false,powered=true]"),
+    ];
+
+    let mut sim = build_sim(&blocks);
+    let tg_base = TickGraph::compile(&sim).unwrap();
+    assert!(
+        tg_base.folded_chain_count() >= 3,
+        "expected >= 3 collapsed stages in Torch+Repeater chain, got {}",
+        tg_base.folded_chain_count()
+    );
+    let mut tg = tg_base.clone();
+    let probes = [r0, t0, t1, t2, r1, r2];
+    let toggle_ticks = [0u64, 4, 8, 10, 16, 20, 26];
+    let mut next_toggle = 0usize;
+
+    for t in 0..=60u64 {
+        while next_toggle < toggle_ticks.len() && toggle_ticks[next_toggle] == t {
+            sim.use_block(lever);
+            tg.use_block(lever).unwrap();
+            next_toggle += 1;
+        }
+        for &p in &probes {
+            assert_eq!(
+                tg.read_pos(p).unwrap(),
+                sim_gate_output(&sim, p),
+                "polarity DelayChain mismatch at tick {t} pos {p:?}"
+            );
+        }
+        if t == 22 {
+            let mut synced = build_sim(&blocks);
+            tg.sync_to_sim(&mut synced);
+            for &p in &probes {
+                assert_eq!(
+                    sim_gate_output(&synced, p),
+                    sim_gate_output(&sim, p),
+                    "sync_to_sim polarity tap mismatch at tick {t} pos {p:?}"
+                );
+            }
+        }
+        sim.step();
+        tg.step();
+    }
+
+    #[cfg(feature = "gpu")]
+    {
+        use mc_tick_jit::{GpuTickGraph, GpuTickMode};
+        let gpu = GpuTickGraph::compile(tg_base.clone()).unwrap();
+        let actions: [&[Pos]; 2] = [&[], &[lever]];
+        for mode in [GpuTickMode::DensePacked8, GpuTickMode::SparseWorklist] {
+            for ticks in [4u32, 8, 12, 16, 20] {
+                let gpu_out = gpu
+                    .run_parallel_with_mode(2, &actions, ticks, mode)
+                    .unwrap();
+                let n = gpu.node_count();
+                for (inst, &acts) in actions.iter().enumerate() {
+                    let mut cpu = tg_base.clone();
+                    for &p in acts {
+                        cpu.use_block(p).unwrap();
+                    }
+                    cpu.run(u64::from(ticks));
+                    let id = gpu.node_at(r2).unwrap() as usize;
+                    assert_eq!(
+                        gpu_out[inst * n + id],
+                        cpu.output_of(id as u32),
+                        "GPU polarity DelayChain ({mode:?}) mismatch inst={inst} t={ticks}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// 16-bit parallel repeater-lock register testing Auto-SLP 128-bit NEON/SSE2 LockBank
+/// vectorization across lock, hold-while-locked, unlock-with-partial-diff, and L1Hot!
+#[test]
+fn simd_lock_bank_16bit_register_exact() {
+    // 16 data levers at z=2, x=1..=16 feeding 16 lockable repeaters at z=3, x=1..=16,
+    // all side-locked via a shared clock/enable repeater chain or wire!
+    // Use a 16-bit wide layout spaced every 2 blocks on x (x = 2, 4, ..., 32) so
+    // adjacent lanes don't cross-couple, with a shared lock wire along z=5 feeding
+    // 16 side-lock repeaters (which CSE collapses into ONE canonical lock driver
+    // feeding all 16 lockable repeaters -> 1 contiguous 16-lane SIMD LockBank!).
+    let bounds = Bounds::new(Pos::new(0, 0, 0), Pos::new(40, 8, 12));
+    let mut sim = Simulation::new(bounds);
+    let stone = sim.registry_mut().intern("minecraft:smooth_stone").unwrap();
+    let mut placed: Vec<(Pos, StateId)> = Vec::new();
+    for x in 1..=38 {
+        for z in 1..=10 {
+            placed.push((Pos::new(x, 1, z), stone));
+        }
+    }
+    let mut data_levers = Vec::new();
+    let mut latches = Vec::new();
+    let lock_lever = Pos::new(1, 2, 6);
+    placed.push((
+        lock_lever,
+        sim.registry_mut()
+            .intern("minecraft:lever[face=floor,facing=east,powered=false]")
+            .unwrap(),
+    ));
+    let wire_ew = sim
+        .registry_mut()
+        .intern("minecraft:redstone_wire[east=side,north=side,power=0,south=none,west=side]")
+        .unwrap();
+    let rep_south = sim
+        .registry_mut()
+        .intern("minecraft:repeater[facing=north,delay=1,locked=false,powered=false]")
+        .unwrap();
+    let rep_west_lock = sim
+        .registry_mut()
+        .intern("minecraft:repeater[facing=west,delay=1,locked=false,powered=false]")
+        .unwrap();
+    let rep_north = sim
+        .registry_mut()
+        .intern("minecraft:repeater[facing=south,delay=1,locked=false,powered=false]")
+        .unwrap();
+    let lever_south = sim
+        .registry_mut()
+        .intern("minecraft:lever[face=floor,facing=south,powered=false]")
+        .unwrap();
+
+    // Put 8 lanes in the first 12 blocks (within dust range 15 from lock_lever)
+    // and 8 more lanes stacked at y=4 (fed by the same lock_lever? Keep all 16 on
+    // 2 layers y=2 and y=5 with a common lock repeater at x=2,z=6!).
+    // Even simpler: 16 lanes on y=2 using 1 lock_repeater at (2,2,6) -> wire (3..=17, 2, 6)
+    // Wait: dust reaches 14 blocks! So x=2..=14 (13 blocks) can hold 6 lanes on y=2,
+    // and we can put 4 lanes each on z=4 (north) and z=8 (south) -> 16 lanes total within range!
+    // Simplest clean 16-lane geometry: lock_lever at (10,2,6) -> wire (2..=18, 2, 6) (max dist 8 <= 14!)
+    // feeding side-lock repeaters pointing north at z=5 (x=2,4,6,8,10,12,14,16 -> 8 lanes)
+    // and pointing south at z=7 (x=2,4,6,8,10,12,14,16 -> 8 lanes) — ALL 16 side-lock repeaters
+    // are CSE-identical (same input = lock_lever, same delay=1, same init=0) so CSE merges all 16
+    // into ONE single canonical lock driver feeding all 16 latch repeaters!
+    placed.retain(|&(p, _)| p != lock_lever);
+    let lock_lever = Pos::new(10, 2, 6);
+    placed.push((lock_lever, lever_south));
+    for x in 2..=18 {
+        if x != 10 {
+            placed.push((Pos::new(x, 2, 6), wire_ew));
+        }
+    }
+    let rep_east_lock = sim
+        .registry_mut()
+        .intern("minecraft:repeater[facing=east,delay=1,locked=false,powered=false]")
+        .unwrap();
+    for lane in 0..8 {
+        let x = 2 + lane * 2;
+        // North side: lock driver at (x,2,5) facing south (outputs north into (x,2,4))
+        placed.push((Pos::new(x, 2, 5), rep_north));
+        // Latch at (x,2,4) facing west (input west at x-1, side-locked from south at z=5!)
+        let latch_n = Pos::new(x, 2, 4);
+        placed.push((latch_n, rep_west_lock));
+        let data_n = Pos::new(x - 1, 2, 4);
+        placed.push((data_n, lever_south));
+        data_levers.push(data_n);
+        latches.push(latch_n);
+
+        // South side: lock driver at (x,2,7) facing north (outputs south into (x,2,8))
+        placed.push((Pos::new(x, 2, 7), rep_south));
+        // Latch at (x,2,8) facing east (input east at x+1, side-locked from north at z=7!)
+        let latch_s = Pos::new(x, 2, 8);
+        placed.push((latch_s, rep_east_lock));
+        let data_s = Pos::new(x + 1, 2, 8);
+        placed.push((data_s, lever_south));
+        data_levers.push(data_s);
+        latches.push(latch_s);
+    }
+
+    intern_companions(sim.registry_mut());
+    {
+        let mut table = std::mem::take(sim.behaviours_mut());
+        register_all(sim.registry_mut(), &mut table);
+        *sim.behaviours_mut() = table;
+    }
+    for (pos, id) in placed {
+        sim.place_block(pos, id);
+    }
+    sim.run_until_quiescent(100);
+    assert!(sim.is_quiescent());
+
+    let tg_base = TickGraph::compile(&sim).unwrap();
+    let st = tg_base.stats();
+    assert!(
+        st.simd_lock_banks >= 1 && st.simd_lock_lanes == 16,
+        "expected 16-lane Auto-SLP SIMD LockBank, got banks={} lanes={}",
+        st.simd_lock_banks,
+        st.simd_lock_lanes
+    );
+
+    let mut tg = tg_base.clone();
+    // Phase 1: write alternating pattern 0xAAAA into all 16 latches
+    for (i, &lv) in data_levers.iter().enumerate() {
+        if i % 2 == 0 {
+            sim.use_block(lv);
+            tg.use_block(lv).unwrap();
+        }
+    }
+    for t in 1..=6 {
+        sim.step();
+        tg.step();
+        for &p in &latches {
+            assert_eq!(tg.read_pos(p).unwrap(), sim_gate_output(&sim, p), "p1 t={t} {p:?}");
+        }
+    }
+    // Phase 2: lock all 16 latches via SIMD LockBank broadcast!
+    sim.use_block(lock_lever);
+    tg.use_block(lock_lever).unwrap();
+    for t in 7..=12 {
+        sim.step();
+        tg.step();
+        for &p in &latches {
+            assert_eq!(tg.read_pos(p).unwrap(), sim_gate_output(&sim, p), "p2 t={t} {p:?}");
+        }
+    }
+    // Phase 3: invert all 16 data levers while locked — all 16 MUST hold!
+    for &lv in &data_levers {
+        sim.use_block(lv);
+        tg.use_block(lv).unwrap();
+    }
+    for t in 13..=18 {
+        sim.step();
+        tg.step();
+        for &p in &latches {
+            assert_eq!(tg.read_pos(p).unwrap(), sim_gate_output(&sim, p), "p3 t={t} {p:?}");
+        }
+    }
+    // Phase 4: unlock via SIMD LockBank — all 16 MUST flip to 0x5555!
+    sim.use_block(lock_lever);
+    tg.use_block(lock_lever).unwrap();
+    for t in 19..=28 {
+        sim.step();
+        tg.step();
+        for &p in &latches {
+            assert_eq!(tg.read_pos(p).unwrap(), sim_gate_output(&sim, p), "p4 t={t} {p:?}");
+        }
+    }
+    for (i, &p) in latches.iter().enumerate() {
+        let want = if i % 2 == 0 { 0 } else { 15 };
+        assert_eq!(tg.read_pos(p).unwrap(), want, "final lane {i}");
+    }
+
+    // Also verify NativeTickGraph (Cranelift JIT) on this 16-bit SIMD LockBank register!
+    #[cfg(feature = "native")]
+    {
+        let mut nj = tg_base.compile_native(64).unwrap();
+        let mut ref_tg = tg_base.clone();
+        for (i, &lv) in data_levers.iter().enumerate() {
+            if i % 2 == 0 {
+                ref_tg.use_block(lv).unwrap();
+                nj.use_block(lv).unwrap();
+            }
+        }
+        for t in 1..=6 {
+            ref_tg.step();
+            nj.step();
+            for &p in &latches {
+                assert_eq!(nj.read_pos(p), ref_tg.read_pos(p), "native lock p1 t={t}");
+            }
+        }
+        ref_tg.use_block(lock_lever).unwrap();
+        nj.use_block(lock_lever).unwrap();
+        for t in 7..=12 {
+            ref_tg.step();
+            nj.step();
+            for &p in &latches {
+                assert_eq!(nj.read_pos(p), ref_tg.read_pos(p), "native lock p2 t={t}");
+            }
+        }
+        for &lv in &data_levers {
+            ref_tg.use_block(lv).unwrap();
+            nj.use_block(lv).unwrap();
+        }
+        for t in 13..=18 {
+            ref_tg.step();
+            nj.step();
+            for &p in &latches {
+                assert_eq!(nj.read_pos(p), ref_tg.read_pos(p), "native lock p3 t={t}");
+            }
+        }
+        ref_tg.use_block(lock_lever).unwrap();
+        nj.use_block(lock_lever).unwrap();
+        for t in 19..=28 {
+            ref_tg.step();
+            nj.step();
+            for &p in &latches {
+                assert_eq!(nj.read_pos(p), ref_tg.read_pos(p), "native lock p4 t={t}");
+            }
+        }
+    }
+}
+
+/// Cranelift `NativeTickGraph` tick-for-tick exactness across oscillator, button,
+/// lamp, comparator subtract, and cold-fallback boundary (`max_jit_nodes = 3` vs full).
+#[cfg(feature = "native")]
+#[test]
+fn native_tick_graph_cranelift_jit_exact() {
+    let btn = Pos::new(2, 2, 2);
+    let r1 = Pos::new(3, 2, 2);
+    let r2 = Pos::new(4, 2, 2);
+    let lamp = Pos::new(5, 2, 2);
+    let blk = Pos::new(2, 2, 6);
+    let torch = Pos::new(3, 2, 6);
+    let cr1 = Pos::new(4, 2, 6);
+    let cw1 = Pos::new(5, 2, 6);
+    let cw2 = Pos::new(5, 2, 7);
+    let cw3 = Pos::new(5, 2, 8);
+    let cw4 = Pos::new(4, 2, 8);
+    let cw5 = Pos::new(3, 2, 8);
+    let cw6 = Pos::new(2, 2, 8);
+    let cr2 = Pos::new(2, 2, 7);
+    let enable = Pos::new(2, 2, 5);
+    let comp = Pos::new(10, 2, 4);
+    let cmp_sub = Pos::new(11, 2, 4);
+    let side_lv = Pos::new(11, 2, 6);
+    let sw1 = Pos::new(11, 2, 5);
+
+    let blocks = [
+        (btn, "minecraft:stone_button[face=floor,facing=east,powered=false]"),
+        (r1, "minecraft:repeater[facing=west,delay=2,locked=false,powered=false]"),
+        (r2, "minecraft:repeater[facing=west,delay=2,locked=false,powered=false]"),
+        (lamp, "minecraft:redstone_lamp[lit=false]"),
+        (enable, "minecraft:lever[face=wall,facing=north,powered=true]"),
+        (blk, "minecraft:stone"),
+        (torch, "minecraft:redstone_wall_torch[facing=east,lit=false]"),
+        (cr1, "minecraft:repeater[facing=west,delay=2,locked=false,powered=false]"),
+        (cw1, "minecraft:redstone_wire[east=none,north=none,power=0,south=side,west=side]"),
+        (cw2, "minecraft:redstone_wire[east=none,north=side,power=0,south=side,west=none]"),
+        (cw3, "minecraft:redstone_wire[east=none,north=side,power=0,south=none,west=side]"),
+        (cw4, "minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]"),
+        (cw5, "minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]"),
+        (cw6, "minecraft:redstone_wire[east=side,north=side,power=0,south=none,west=none]"),
+        (cr2, "minecraft:repeater[facing=south,delay=2,locked=false,powered=false]"),
+        (comp, "minecraft:composter[level=6]"),
+        (cmp_sub, "minecraft:comparator[facing=west,mode=subtract,powered=true]"),
+        (side_lv, "minecraft:lever[face=floor,facing=north,powered=false]"),
+        (sw1, "minecraft:redstone_wire[east=none,north=side,power=0,south=side,west=none]"),
+    ];
+
+    let sim0 = build_sim(&blocks);
+    let tg0 = TickGraph::compile(&sim0).unwrap();
+    let probes = [btn, r1, r2, lamp, torch, cr1, cr2, cmp_sub];
+
+    // Test both partial JIT (hot+cold boundary!) and full JIT!
+    for max_jit in [3usize, 1024usize] {
+        let mut sim = build_sim(&blocks);
+        let mut nj = tg0.compile_native(max_jit).unwrap();
+        assert!(nj.code_bytes() > 0);
+
+        sim.use_block(btn);
+        sim.use_block(enable);
+        nj.use_block(btn).unwrap();
+        nj.use_block(enable).unwrap();
+
+        for t in 1..=80 {
+            if t == 25 {
+                sim.use_block(side_lv);
+                nj.use_block(side_lv).unwrap();
+            }
+            sim.step();
+            nj.step();
+            for &p in &probes {
+                assert_eq!(
+                    nj.read_pos(p).unwrap(),
+                    sim_gate_output(&sim, p),
+                    "NativeTickGraph(max_jit={max_jit}) mismatch at t={t} pos={p:?}"
+                );
+            }
+        }
+        // Verify `sync_to_sim()` from NativeTickGraph!
+        let mut synced = build_sim(&blocks);
+        nj.sync_to_sim(&mut synced);
+        for &p in &probes {
+            assert_eq!(sim_gate_output(&synced, p), sim_gate_output(&sim, p));
+        }
+    }
+}

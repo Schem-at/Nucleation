@@ -19,11 +19,15 @@ pub use gpu_tick_graph::{GpuTickGraph, GpuTickMode};
 mod kernel_tests;
 #[cfg(feature = "native")]
 mod native;
+#[cfg(feature = "native")]
+mod native_tick_graph;
 mod trace;
 pub mod tick_graph;
 pub mod wgsl;
 #[cfg(feature = "native")]
 pub use native::Native;
+#[cfg(feature = "native")]
+pub use native_tick_graph::NativeTickGraph;
 pub use tick_graph::{
     ActivityReport, GateRef, TickEdge, TickGraph, TickGraphStats, TickNode, TickNodeKind,
 };
