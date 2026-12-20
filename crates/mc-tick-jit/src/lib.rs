@@ -341,6 +341,48 @@ impl Circuit {
         WgslProgram::lower(self)
     }
 
+    /// Return a new [`Circuit`] with every output probe projected to Boolean
+    /// `{0, 15}` (`Bool(output)`), folding away trailing dust attenuation and
+    /// dead analog ops. Unlocking `is_pure_digital() == true` enables 128-wide
+    /// bit-sliced execution on both CPU SIMD ([`Native`]) and GPU ([`Gpu`]).
+    pub fn into_boolean_outputs(&self) -> Self {
+        let base = 16 + self.inputs;
+        let mut ir = Builder {
+            inputs: self.inputs,
+            ..Default::default()
+        };
+        let mut map = Vec::with_capacity(base + self.ops.len());
+        for i in 0..base {
+            map.push(i);
+        }
+        for &op in &self.ops {
+            let mapped = match op {
+                Max(a, b) => Max(map[a], map[b]),
+                Sub(a, b) => Sub(map[a], map[b]),
+                Compare(a, b) => Compare(map[a], map[b]),
+                Bool(a) => Bool(map[a]),
+                Not(a) => Not(map[a]),
+            };
+            let id = ir.emit(mapped);
+            map.push(id);
+        }
+        let outputs = self
+            .outputs
+            .iter()
+            .map(|&o| ir.emit(Bool(map[o])))
+            .collect();
+        let mut data: Vec<u8> = (0..16).collect();
+        data.resize(base + ir.ops.len(), 0);
+        let mut out = Circuit {
+            inputs: self.inputs,
+            ops: ir.ops,
+            outputs,
+            data,
+        };
+        out.compact_dce();
+        out
+    }
+
     /// Eliminate dead operations unreachable from `outputs` (e.g. wire attenuation
     /// `Sub` ops orphaned by digital Boolean folding) and compact `ops`/`data`.
     pub(crate) fn compact_dce(&mut self) {

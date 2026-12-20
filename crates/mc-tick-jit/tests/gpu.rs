@@ -86,11 +86,11 @@ fn gpu_digital_bitsliced_matches_cpu_bit_for_bit() {
     let sim = build_sim(&cells);
     let mut cpu = Circuit::compile(&sim, &inputs, &probes).expect("compile");
     let gpu = Gpu::compile(cpu.clone()).expect("gpu compile");
-    assert_eq!(gpu.mode(), WgslMode::DigitalBitSliced32);
+    assert_eq!(gpu.mode(), WgslMode::DigitalBitSliced128);
 
-    // Exhaustive 16 assignments repeated across > 32 lanes (70 rows to test partial words!)
+    // Exhaustive 16 assignments repeated across > 128 lanes (200 rows to test multi-lane + partial vec4!)
     let mut rows: Vec<Vec<bool>> = Vec::new();
-    for i in 0..70usize {
+    for i in 0..200usize {
         let m = i % 16;
         rows.push(vec![
             (m & 1) != 0,
@@ -147,14 +147,13 @@ fn gpu_analog_signal_strengths_match_cpu_bit_for_bit() {
     let mut cpu = Circuit::compile(&sim, &inputs, &probes).expect("compile");
     assert!(!cpu.is_pure_digital(), "expected analog circuit");
     let gpu = Gpu::compile(cpu.clone()).expect("gpu compile");
-    assert_eq!(gpu.mode(), WgslMode::AnalogScalar32);
+    assert_eq!(gpu.mode(), WgslMode::AnalogSwar16x8);
 
-    let rows = vec![
-        vec![false, false],
-        vec![true, false],
-        vec![false, true],
-        vec![true, true],
-    ];
+    // Repeat across 40 rows (> 16 to test multi-lane + partial vec4 SWAR packing!)
+    let mut rows = Vec::new();
+    for i in 0..40usize {
+        rows.push(vec![(i & 1) != 0, (i & 2) != 0]);
+    }
     let refs: Vec<&[bool]> = rows.iter().map(Vec::as_slice).collect();
     let gpu_out = gpu.eval_batch(&refs).expect("gpu eval");
 
@@ -217,9 +216,9 @@ fn gpu_clocked_parallel_rollouts_match_cpu_clocked_bit_for_bit() {
     let mut cpu = Clocked::compile(&sim, &data_pins, clock, &probes).expect("cpu clocked");
     let gpu = GpuClocked::compile(&sim, &data_pins, clock, &probes).expect("gpu clocked");
 
-    // Run 40 distinct 8-cycle sequences in parallel on GPU (> 32 to test multi-word bit-slicing!)
+    // Run 150 distinct 8-cycle sequences in parallel on GPU (> 128 to test multi-lane vec4 bit-slicing!)
     let mut sequences: Vec<Vec<Vec<bool>>> = Vec::new();
-    for s in 0..40usize {
+    for s in 0..150usize {
         let mut seq = Vec::new();
         for t in 0..8usize {
             let bit = ((s >> (t % 6)) ^ t) & 1 != 0;

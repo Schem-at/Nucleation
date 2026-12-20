@@ -1,19 +1,19 @@
 //! `wgpu` GPU compute backend for [`Circuit`] and [`ClockedPlan`].
 //!
-//! Compiles the 5-op branchless signal IR to WGSL compute shaders that execute
-//! natively on Apple Metal, Vulkan, DX12, or WebGPU:
-//! - Pure-digital circuits run **32 evaluations per GPU thread** (bit-sliced `u32`).
-//! - Analog `0..=15` circuits run **1 evaluation per GPU thread** with zero branch divergence.
-//! - Clocked circuits run `N` independent multi-cycle rollouts **simultaneously on GPU**
-//!   with latch state kept resident in GPU storage buffers across all cycles.
+//! Compiles the 5-op branchless signal IR to 128-bit `vec4<u32>` WGSL compute
+//! shaders executing natively on Apple Metal, Vulkan, DX12, or WebGPU:
+//! - **Pure-digital circuits (`DigitalBitSliced128`):** **128 evaluations per GPU thread**.
+//! - **Analog circuits (`AnalogSwar16x8`):** **16 `0..=15` evaluations per GPU thread**
+//!   via 4×8-bit SWAR inside `vec4<u32>` (zero branches, 4× less VRAM bandwidth).
+//! - **Clocked circuits (`GpuClocked`):** runs thousands of independent multi-cycle
+//!   rollouts simultaneously with latch state kept resident in GPU storage buffers
+//!   across every cycle (one single queue submission).
 
 use std::sync::{Arc, Mutex, OnceLock};
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::{
-    Circuit, ClockedPlan, CompileError, Pos, Simulation, WgslMode, WgslProgram,
-};
+use crate::{Circuit, ClockedPlan, CompileError, Pos, Simulation, WgslMode, WgslProgram};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -160,12 +160,10 @@ impl GpuContext {
         })
     }
 
-    /// Human-readable GPU adapter name (e.g. `"Apple M4 Max"`).
     pub fn adapter_name(&self) -> &str {
         &self.adapter_name
     }
 
-    /// Graphics backend name (e.g. `"Metal"`, `"Vulkan"`, `"Dx12"`).
     pub fn backend_name(&self) -> &str {
         &self.backend_name
     }
@@ -204,6 +202,7 @@ impl GpuContext {
 }
 
 struct CachedBuffers {
+    /// Capacity in `vec4<u32>` lanes (16 bytes per lane).
     capacity_lanes: usize,
     params_buf: wgpu::Buffer,
     inputs_buf: wgpu::Buffer,
@@ -213,7 +212,7 @@ struct CachedBuffers {
     bind_group: wgpu::BindGroup,
 }
 
-/// GPU-compiled combinational redstone circuit (`wgpu` WGSL compute shaders).
+/// GPU-compiled combinational redstone circuit (`wgpu` 128-bit `vec4<u32>` WGSL compute shaders).
 pub struct Gpu {
     ctx: Arc<GpuContext>,
     program: WgslProgram,
@@ -271,16 +270,14 @@ impl Gpu {
     }
 
     fn ensure_buffers(&self, guard: &mut Option<CachedBuffers>, lanes: usize) {
-        let need_alloc = guard
-            .as_ref()
-            .is_none_or(|b| b.capacity_lanes < lanes);
+        let need_alloc = guard.as_ref().is_none_or(|b| b.capacity_lanes < lanes);
         if !need_alloc {
             return;
         }
         let cap = lanes.max(64).next_power_of_two();
-        let in_bytes = ((self.program.inputs.max(1) * cap) * 4) as u64;
-        let scratch_bytes = ((self.program.scratch_slots.max(1) * cap) * 4) as u64;
-        let out_bytes = ((self.program.outputs.max(1) * cap) * 4) as u64;
+        let in_bytes = ((self.program.inputs.max(1) * cap) * 16) as u64;
+        let scratch_bytes = ((self.program.scratch_slots.max(1) * cap) * 16) as u64;
+        let out_bytes = ((self.program.outputs.max(1) * cap) * 16) as u64;
 
         let params_buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("jit_params"),
@@ -345,7 +342,12 @@ impl Gpu {
         });
     }
 
-    fn dispatch_soa(&self, inputs_soa: &[u32], lanes: usize) -> Result<Vec<u32>, CompileError> {
+    fn dispatch_vec4_soa(
+        &self,
+        inputs_soa: &[[u32; 4]],
+        lanes: usize,
+        repeats: usize,
+    ) -> Result<Vec<[u32; 4]>, CompileError> {
         if lanes == 0 {
             return Ok(Vec::new());
         }
@@ -381,8 +383,8 @@ impl Gpu {
         }
 
         let workgroups = (lanes as u32).div_ceil(self.program.workgroup_size);
-        let out_words = self.program.outputs * lanes;
-        let out_bytes = (out_words * 4) as u64;
+        let out_vecs = self.program.outputs * lanes;
+        let out_bytes = (out_vecs * 16) as u64;
 
         let mut encoder = self
             .ctx
@@ -390,14 +392,16 @@ impl Gpu {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("jit_eval_enc"),
             });
-        for pipe in &self.pipelines {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("jit_pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(pipe);
-            pass.set_bind_group(0, &bufs.bind_group, &[]);
-            pass.dispatch_workgroups(workgroups, 1, 1);
+        for _ in 0..repeats.max(1) {
+            for pipe in &self.pipelines {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("jit_pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(pipe);
+                pass.set_bind_group(0, &bufs.bind_group, &[]);
+                pass.dispatch_workgroups(workgroups, 1, 1);
+            }
         }
         if out_bytes > 0 {
             encoder.copy_buffer_to_buffer(&bufs.outputs_buf, 0, &bufs.readback_buf, 0, out_bytes);
@@ -422,50 +426,60 @@ impl Gpu {
         let mapped = slice
             .get_mapped_range()
             .map_err(|e| CompileError::Gpu(format!("GPU mapped range failed: {e}")))?;
-        let out: Vec<u32> = bytemuck::cast_slice(&mapped).to_vec();
+        let out: Vec<[u32; 4]> = bytemuck::cast_slice(&mapped).to_vec();
         drop(mapped);
         bufs.readback_buf.unmap();
         Ok(out)
     }
 
-    /// Zero-packing-overhead pure-digital bit-sliced GPU evaluation.
+    /// Zero-packing-overhead 128-wide pure-digital bit-sliced GPU evaluation.
     ///
-    /// `inputs_soa` has length `self.inputs() * batch_words` in SoA layout:
-    /// bit `k` (`0..32`) of `inputs_soa[in_idx * batch_words + w]` is lever `in_idx`
-    /// for evaluation `w * 32 + k`.
-    /// Returns `outputs_soa` of length `self.outputs() * batch_words` in the same layout.
-    pub fn eval_packed_digital(
+    /// `inputs_soa` has length `self.inputs() * lanes` where each `[u32; 4]` holds
+    /// **128 independent circuit evaluations** in SoA layout.
+    pub fn eval_packed_digital_128(
         &self,
-        inputs_soa: &[u32],
-        batch_words: usize,
-    ) -> Result<Vec<u32>, CompileError> {
-        if self.program.mode != WgslMode::DigitalBitSliced32 {
+        inputs_soa: &[[u32; 4]],
+        lanes: usize,
+    ) -> Result<Vec<[u32; 4]>, CompileError> {
+        if self.program.mode != WgslMode::DigitalBitSliced128 {
             return Err(CompileError::Gpu(
-                "eval_packed_digital requires a pure-digital circuit (use eval_analog_soa or eval_batch)".into(),
+                "eval_packed_digital_128 requires a pure-digital circuit".into(),
             ));
         }
-        self.dispatch_soa(inputs_soa, batch_words)
+        self.dispatch_vec4_soa(inputs_soa, lanes, 1)
     }
 
-    /// Zero-packing-overhead analog (`0..=15`) SoA GPU evaluation.
+    /// Zero-packing-overhead 16-wide SWAR analog GPU evaluation (`0..=15` packed 4 bytes per `u32`).
     ///
-    /// `inputs_soa` has length `self.inputs() * count` where each `u32` is `0` or `15`.
-    /// Returns `outputs_soa` of length `self.outputs() * count` with strengths `0..=15`.
-    pub fn eval_analog_soa(
+    /// `inputs_soa` has length `self.inputs() * lanes` where each `[u32; 4]` holds
+    /// **16 independent analog evaluations** in SoA layout (each byte is `0` or `15`).
+    pub fn eval_packed_analog_16(
         &self,
-        inputs_soa: &[u32],
-        count: usize,
-    ) -> Result<Vec<u32>, CompileError> {
-        if self.program.mode != WgslMode::AnalogScalar32 {
+        inputs_soa: &[[u32; 4]],
+        lanes: usize,
+    ) -> Result<Vec<[u32; 4]>, CompileError> {
+        if self.program.mode != WgslMode::AnalogSwar16x8 {
             return Err(CompileError::Gpu(
-                "eval_analog_soa requires an analog circuit (use eval_packed_digital or eval_batch)".into(),
+                "eval_packed_analog_16 requires an analog circuit".into(),
             ));
         }
-        self.dispatch_soa(inputs_soa, count)
+        self.dispatch_vec4_soa(inputs_soa, lanes, 1)
+    }
+
+    /// Benchmark helper: run `repeats` back-to-back GPU dispatches on pre-packed
+    /// SoA lanes in one single command buffer submission (measures sustained
+    /// compute throughput amortized over upload/readback).
+    pub fn eval_packed_repeated(
+        &self,
+        inputs_soa: &[[u32; 4]],
+        lanes: usize,
+        repeats: usize,
+    ) -> Result<Vec<[u32; 4]>, CompileError> {
+        self.dispatch_vec4_soa(inputs_soa, lanes, repeats)
     }
 
     /// High-level batch evaluation matching [`Circuit::evaluate`] semantics.
-    /// Automatically bit-slices 32 evaluations per GPU thread for pure-digital circuits.
+    /// Automatically packs 128 evaluations per thread (digital) or 16 per thread (analog SWAR).
     pub fn eval_batch(&self, rows: &[&[bool]]) -> Result<Vec<Vec<u8>>, CompileError> {
         if rows.is_empty() {
             return Ok(Vec::new());
@@ -484,25 +498,27 @@ impl Gpu {
         }
         let n_rows = rows.len();
         match self.program.mode {
-            WgslMode::DigitalBitSliced32 => {
-                let words = n_rows.div_ceil(32);
-                let mut packed_in = vec![0u32; n_in * words];
+            WgslMode::DigitalBitSliced128 => {
+                let lanes = n_rows.div_ceil(128);
+                let mut packed_in = vec![[0u32; 4]; n_in * lanes];
                 for (r, row) in rows.iter().enumerate() {
-                    let w = r / 32;
+                    let lane = r / 128;
+                    let word = (r % 128) / 32;
                     let bit = 1u32 << (r % 32);
                     for (i, &val) in row.iter().enumerate() {
                         if val {
-                            packed_in[i * words + w] |= bit;
+                            packed_in[i * lanes + lane][word] |= bit;
                         }
                     }
                 }
-                let packed_out = self.dispatch_soa(&packed_in, words)?;
+                let packed_out = self.dispatch_vec4_soa(&packed_in, lanes, 1)?;
                 let mut out = vec![vec![0u8; n_out]; n_rows];
                 for (r, dst) in out.iter_mut().enumerate() {
-                    let w = r / 32;
+                    let lane = r / 128;
+                    let word = (r % 128) / 32;
                     let bit = 1u32 << (r % 32);
                     for (o, slot) in dst.iter_mut().enumerate() {
-                        *slot = if (packed_out[o * words + w] & bit) != 0 {
+                        *slot = if (packed_out[o * lanes + lane][word] & bit) != 0 {
                             15
                         } else {
                             0
@@ -511,18 +527,27 @@ impl Gpu {
                 }
                 Ok(out)
             }
-            WgslMode::AnalogScalar32 => {
-                let mut soa_in = vec![0u32; n_in * n_rows];
+            WgslMode::AnalogSwar16x8 => {
+                let lanes = n_rows.div_ceil(16);
+                let mut packed_in = vec![[0u32; 4]; n_in * lanes];
                 for (r, row) in rows.iter().enumerate() {
+                    let lane = r / 16;
+                    let word = (r % 16) / 4;
+                    let shift = (r % 4) * 8;
                     for (i, &val) in row.iter().enumerate() {
-                        soa_in[i * n_rows + r] = if val { 15 } else { 0 };
+                        if val {
+                            packed_in[i * lanes + lane][word] |= 15u32 << shift;
+                        }
                     }
                 }
-                let soa_out = self.dispatch_soa(&soa_in, n_rows)?;
+                let packed_out = self.dispatch_vec4_soa(&packed_in, lanes, 1)?;
                 let mut out = vec![vec![0u8; n_out]; n_rows];
                 for (r, dst) in out.iter_mut().enumerate() {
+                    let lane = r / 16;
+                    let word = (r % 16) / 4;
+                    let shift = (r % 4) * 8;
                     for (o, slot) in dst.iter_mut().enumerate() {
-                        *slot = soa_out[o * n_rows + r] as u8;
+                        *slot = ((packed_out[o * lanes + lane][word] >> shift) & 0xff) as u8;
                     }
                 }
                 Ok(out)
@@ -551,7 +576,6 @@ pub struct GpuClocked {
 }
 
 impl GpuClocked {
-    /// Capture a settled, clock-low simulation and compile both phases for GPU execution.
     pub fn compile(
         sim: &Simulation,
         inputs: &[Pos],
@@ -562,20 +586,18 @@ impl GpuClocked {
         Self::from_plan(plan)
     }
 
-    /// Compile an already-traced [`ClockedPlan`] onto the shared GPU device.
     pub fn from_plan(plan: ClockedPlan) -> Result<Self, CompileError> {
         Self::from_plan_with_context(GpuContext::shared()?, plan)
     }
 
-    /// Compile an already-traced [`ClockedPlan`] onto a specific [`GpuContext`].
     pub fn from_plan_with_context(
         ctx: Arc<GpuContext>,
         plan: ClockedPlan,
     ) -> Result<Self, CompileError> {
         let mode = if plan.low.circuit.is_pure_digital() && plan.high.circuit.is_pure_digital() {
-            WgslMode::DigitalBitSliced32
+            WgslMode::DigitalBitSliced128
         } else {
-            WgslMode::AnalogScalar32
+            WgslMode::AnalogSwar16x8
         };
         let low_prog = WgslProgram::lower_with_mode(&plan.low.circuit, mode);
         let high_prog = WgslProgram::lower_with_mode(&plan.high.circuit, mode);
@@ -646,48 +668,56 @@ impl GpuClocked {
             }
         }
 
-        let digital = self.mode == WgslMode::DigitalBitSliced32;
-        let lanes = if digital { n_seq.div_ceil(32) } else { n_seq };
-        let lane_bytes = (lanes * 4) as u64;
+        let digital = self.mode == WgslMode::DigitalBitSliced128;
+        let evals_per_lane = self.mode.evals_per_lane();
+        let lanes = n_seq.div_ceil(evals_per_lane);
+        let lane_bytes = (lanes * 16) as u64;
         let n_latches = self.initial.len();
 
-        // Pre-pack all `n_cycles` of external data inputs into one upload buffer:
-        // layout: `[cycle][input_idx][lane]`
-        let data_words_per_cycle = self.inputs * lanes;
-        let mut all_data = vec![0u32; n_cycles * data_words_per_cycle];
+        let data_vecs_per_cycle = self.inputs * lanes;
+        let mut all_data = vec![[0u32; 4]; n_cycles * data_vecs_per_cycle];
         if self.inputs > 0 {
             if digital {
                 for (s, seq) in sequences.iter().enumerate() {
-                    let w = s / 32;
+                    let lane = s / 128;
+                    let word = (s % 128) / 32;
                     let bit = 1u32 << (s % 32);
                     for (t, row) in seq.iter().enumerate() {
-                        let base = t * data_words_per_cycle;
+                        let base = t * data_vecs_per_cycle;
                         for (i, &val) in row.iter().enumerate() {
                             if val {
-                                all_data[base + i * lanes + w] |= bit;
+                                all_data[base + i * lanes + lane][word] |= bit;
                             }
                         }
                     }
                 }
             } else {
                 for (s, seq) in sequences.iter().enumerate() {
+                    let lane = s / 16;
+                    let word = (s % 16) / 4;
+                    let shift = (s % 4) * 8;
                     for (t, row) in seq.iter().enumerate() {
-                        let base = t * data_words_per_cycle;
+                        let base = t * data_vecs_per_cycle;
                         for (i, &val) in row.iter().enumerate() {
-                            all_data[base + i * lanes + s] = if val { 15 } else { 0 };
+                            if val {
+                                all_data[base + i * lanes + lane][word] |= 15u32 << shift;
+                            }
                         }
                     }
                 }
             }
         }
 
-        // Initial latch state planes: `[latch_idx][lane]`
-        let mut init_state = vec![0u32; n_latches.max(1) * lanes];
-        let on_word = if digital { 0xffff_ffffu32 } else { 15u32 };
+        let mut init_state = vec![[0u32; 4]; n_latches.max(1) * lanes];
+        let on_vec = if digital {
+            [0xffff_ffffu32; 4]
+        } else {
+            [0x0f0f_0f0fu32; 4]
+        };
         for (l, &powered) in self.initial.iter().enumerate() {
             if powered {
                 let start = l * lanes;
-                init_state[start..start + lanes].fill(on_word);
+                init_state[start..start + lanes].fill(on_vec);
             }
         }
 
@@ -710,7 +740,7 @@ impl GpuClocked {
 
         let all_data_buf = dev.create_buffer(&wgpu::BufferDescriptor {
             label: Some("clk_all_data"),
-            size: ((all_data.len().max(1)) * 4) as u64,
+            size: ((all_data.len().max(1)) * 16) as u64,
             usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -722,7 +752,7 @@ impl GpuClocked {
 
         let state_buf = dev.create_buffer(&wgpu::BufferDescriptor {
             label: Some("clk_state"),
-            size: (init_state.len() * 4) as u64,
+            size: (init_state.len() * 16) as u64,
             usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -733,19 +763,19 @@ impl GpuClocked {
         let make_phase_bufs = |phase: &GpuPhase, tag: &str| {
             let in_buf = dev.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(&format!("clk_{tag}_in")),
-                size: ((phase.program.inputs.max(1) * lanes) * 4) as u64,
+                size: ((phase.program.inputs.max(1) * lanes) * 16) as u64,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
             let scratch_buf = dev.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(&format!("clk_{tag}_scratch")),
-                size: ((phase.program.scratch_slots.max(1) * lanes) * 4) as u64,
+                size: ((phase.program.scratch_slots.max(1) * lanes) * 16) as u64,
                 usage: wgpu::BufferUsages::STORAGE,
                 mapped_at_creation: false,
             });
             let out_buf = dev.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(&format!("clk_{tag}_out")),
-                size: ((phase.program.outputs.max(1) * lanes) * 4) as u64,
+                size: ((phase.program.outputs.max(1) * lanes) * 16) as u64,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             });
@@ -777,8 +807,8 @@ impl GpuClocked {
         let (low_in, low_out, low_bg) = make_phase_bufs(&self.low, "low");
         let (high_in, high_out, high_bg) = make_phase_bufs(&self.high, "high");
 
-        let probes_bytes_per_cycle = (self.probes * lanes * 4) as u64;
-        let total_probe_bytes = (n_cycles as u64 * probes_bytes_per_cycle).max(4);
+        let probes_bytes_per_cycle = (self.probes * lanes * 16) as u64;
+        let total_probe_bytes = (n_cycles as u64 * probes_bytes_per_cycle).max(16);
         let readback_buf = dev.create_buffer(&wgpu::BufferDescriptor {
             label: Some("clk_readback"),
             size: total_probe_bytes,
@@ -788,8 +818,8 @@ impl GpuClocked {
 
         let wg_low = (lanes as u32).div_ceil(self.low.program.workgroup_size);
         let wg_high = (lanes as u32).div_ceil(self.high.program.workgroup_size);
-        let data_bytes_per_cycle = (data_words_per_cycle * 4) as u64;
-        let latches_bytes = (n_latches * lanes * 4) as u64;
+        let data_bytes_per_cycle = (data_vecs_per_cycle * 16) as u64;
+        let latches_bytes = (n_latches * lanes * 16) as u64;
 
         let mut encoder = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("clk_rollout_enc"),
@@ -800,7 +830,13 @@ impl GpuClocked {
 
             // --- Phase 0: clock LOW ---
             if data_bytes_per_cycle > 0 {
-                encoder.copy_buffer_to_buffer(&all_data_buf, data_off, &low_in, 0, data_bytes_per_cycle);
+                encoder.copy_buffer_to_buffer(
+                    &all_data_buf,
+                    data_off,
+                    &low_in,
+                    0,
+                    data_bytes_per_cycle,
+                );
             }
             for (h, &latch_idx) in self.low.held.iter().enumerate() {
                 encoder.copy_buffer_to_buffer(
@@ -832,7 +868,13 @@ impl GpuClocked {
 
             // --- Phase 1: clock HIGH ---
             if data_bytes_per_cycle > 0 {
-                encoder.copy_buffer_to_buffer(&all_data_buf, data_off, &high_in, 0, data_bytes_per_cycle);
+                encoder.copy_buffer_to_buffer(
+                    &all_data_buf,
+                    data_off,
+                    &high_in,
+                    0,
+                    data_bytes_per_cycle,
+                );
             }
             for (h, &latch_idx) in self.high.held.iter().enumerate() {
                 encoder.copy_buffer_to_buffer(
@@ -892,18 +934,19 @@ impl GpuClocked {
         let mapped = slice
             .get_mapped_range()
             .map_err(|e| CompileError::Gpu(format!("GPU clocked mapped range failed: {e}")))?;
-        let raw: &[u32] = bytemuck::cast_slice(&mapped);
+        let raw: &[[u32; 4]] = bytemuck::cast_slice(&mapped);
 
         let mut results = vec![vec![vec![0u8; self.probes]; n_cycles]; n_seq];
-        let words_per_cycle = self.probes * lanes;
+        let vecs_per_cycle = self.probes * lanes;
         if digital {
             for (s, seq_out) in results.iter_mut().enumerate() {
-                let w = s / 32;
+                let lane = s / 128;
+                let word = (s % 128) / 32;
                 let bit = 1u32 << (s % 32);
                 for (t, cycle_out) in seq_out.iter_mut().enumerate() {
-                    let base = t * words_per_cycle;
+                    let base = t * vecs_per_cycle;
                     for (p, dst) in cycle_out.iter_mut().enumerate() {
-                        *dst = if (raw[base + p * lanes + w] & bit) != 0 {
+                        *dst = if (raw[base + p * lanes + lane][word] & bit) != 0 {
                             15
                         } else {
                             0
@@ -913,10 +956,13 @@ impl GpuClocked {
             }
         } else {
             for (s, seq_out) in results.iter_mut().enumerate() {
+                let lane = s / 16;
+                let word = (s % 16) / 4;
+                let shift = (s % 4) * 8;
                 for (t, cycle_out) in seq_out.iter_mut().enumerate() {
-                    let base = t * words_per_cycle;
+                    let base = t * vecs_per_cycle;
                     for (p, dst) in cycle_out.iter_mut().enumerate() {
-                        *dst = raw[base + p * lanes + s] as u8;
+                        *dst = ((raw[base + p * lanes + lane][word] >> shift) & 0xff) as u8;
                     }
                 }
             }

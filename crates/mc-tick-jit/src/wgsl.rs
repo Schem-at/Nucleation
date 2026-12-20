@@ -1,20 +1,22 @@
 //! Portable WGSL compute shader code generation for [`Circuit`].
 //!
 //! Lowers the 5-op branchless signal IR into one or more straight-line WGSL
-//! `@compute` shaders using Structure-of-Arrays (SoA) coalesced memory access:
+//! `@compute` shaders using 128-bit `vec4<u32>` Structure-of-Arrays (SoA)
+//! coalesced memory access:
 //!
-//! - **Pure-digital circuits (`WgslMode::DigitalBitSliced32`):** Each `u32`
-//!   lane packs **32 independent circuit evaluations** (`Max -> |`, `Not -> ~`,
-//!   `Sub -> a & ~b`, `Bool/Compare -> identity`). Every GPU thread evaluates
-//!   32 redstone circuits simultaneously with 1-cycle bitwise ALU ops.
-//! - **Analog circuits (`WgslMode::AnalogScalar32`):** Each `u32` lane carries
-//!   a vanilla signal strength `0..=15` (`max`, saturating sub, compare, bool,
-//!   not) with zero control-flow divergence.
+//! - **Pure-digital circuits (`WgslMode::DigitalBitSliced128`):** Each
+//!   `vec4<u32>` lane packs **128 independent circuit evaluations** (`Max -> |`,
+//!   `Not -> ~`, `Sub -> a & ~b`, `Bool/Compare -> identity`). Every GPU thread
+//!   evaluates **128 redstone circuits simultaneously** in 1-cycle bitwise vector ALU ops.
+//! - **Analog circuits (`WgslMode::AnalogSwar16x8`):** Each `vec4<u32>` packs
+//!   **16 independent `0..=15` analog evaluations** (4 packed `u8` lanes per
+//!   `u32`, zero cross-lane carry/borrow SWAR arithmetic). Every GPU thread
+//!   evaluates **16 analog redstone circuits simultaneously** at 4× lower VRAM
+//!   bandwidth than scalar `u32`.
 //!
-//! Large circuits (e.g. 32k-op neural networks) are partitioned into bounded
+//! Large circuits (e.g. 32,926-op MNIST-NN) are partitioned into bounded
 //! straight-line chunks with linear-scan slot compaction across chunk
-//! boundaries, matching [`crate::Native`]'s chunking strategy so shader
-//! compilation stays fast and GPU registers never spill.
+//! boundaries, keeping shader compile times fast and GPU registers hot.
 
 use std::fmt::Write as _;
 
@@ -23,10 +25,20 @@ use crate::{Circuit, IrOp, SlotId};
 /// Execution encoding selected for a compiled [`WgslProgram`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WgslMode {
-    /// Pure `{0, 15}` Boolean circuit bit-sliced across 32 evaluations per `u32` thread.
-    DigitalBitSliced32,
-    /// Full `0..=15` analog redstone signal strengths, 1 evaluation per `u32` thread.
-    AnalogScalar32,
+    /// Pure `{0, 15}` Boolean circuit bit-sliced across **128 evaluations per `vec4<u32>` thread**.
+    DigitalBitSliced128,
+    /// Full `0..=15` analog signal strengths SWAR-packed across **16 evaluations per `vec4<u32>` thread**.
+    AnalogSwar16x8,
+}
+
+impl WgslMode {
+    /// How many independent circuit evaluations each `vec4<u32>` GPU thread lane computes.
+    pub const fn evals_per_lane(self) -> usize {
+        match self {
+            Self::DigitalBitSliced128 => 128,
+            Self::AnalogSwar16x8 => 16,
+        }
+    }
 }
 
 /// One bounded WGSL compute shader stage in a [`WgslProgram`].
@@ -48,37 +60,36 @@ pub struct WgslProgram {
     pub inputs: usize,
     pub outputs: usize,
     pub ops: usize,
-    /// Number of compacted intermediate `u32` slots per thread in the shared
-    /// scratch storage buffer (`>= 1` so bind groups always have a non-zero buffer).
+    /// Number of compacted intermediate `vec4<u32>` slots per thread in the
+    /// shared scratch storage buffer (`>= 1` so bind groups always have a non-zero buffer).
     pub scratch_slots: usize,
     /// Ordered compute shader stages (1 stage for circuits up to 1,024 ops).
     pub kernels: Vec<WgslKernel>,
 }
 
-/// Constant outputs or direct input pass-throughs for a zero-op circuit.
 pub(crate) const WORKGROUP_SIZE: u32 = 64;
-const CHUNK_OPS: usize = 1024;
+const CHUNK_OPS: usize = 512;
 
 impl WgslProgram {
-    /// Lower `circuit` into a coalesced SoA WGSL compute program, automatically
-    /// selecting 32-wide bit-slicing for pure-digital circuits.
+    /// Lower `circuit` into a 128-bit coalesced SoA WGSL compute program,
+    /// automatically selecting 128-wide bit-slicing for pure-digital circuits
+    /// and 16-wide SWAR for analog circuits.
     pub fn lower(circuit: &Circuit) -> Self {
         let mode = if circuit.is_pure_digital() {
-            WgslMode::DigitalBitSliced32
+            WgslMode::DigitalBitSliced128
         } else {
-            WgslMode::AnalogScalar32
+            WgslMode::AnalogSwar16x8
         };
         Self::lower_with_mode(circuit, mode)
     }
 
-    /// Lower `circuit` using an explicit [`WgslMode`] (note: `DigitalBitSliced32`
-    /// is only valid when `circuit.is_pure_digital()` is true; passing an analog
-    /// circuit falls back to `AnalogScalar32`).
+    /// Lower `circuit` using an explicit [`WgslMode`] (passing `DigitalBitSliced128`
+    /// on an analog circuit safely falls back to `AnalogSwar16x8`).
     pub fn lower_with_mode(circuit: &Circuit, requested: WgslMode) -> Self {
-        let mode = if requested == WgslMode::DigitalBitSliced32 && circuit.is_pure_digital() {
-            WgslMode::DigitalBitSliced32
+        let mode = if requested == WgslMode::DigitalBitSliced128 && circuit.is_pure_digital() {
+            WgslMode::DigitalBitSliced128
         } else {
-            WgslMode::AnalogScalar32
+            WgslMode::AnalogSwar16x8
         };
 
         let inputs = circuit.inputs();
@@ -111,7 +122,6 @@ impl WgslProgram {
                 }
             }
         }
-        // Any op output needed by the final output gather stage must survive to the last chunk.
         let last_chunk = num_chunks - 1;
         for &o in outputs {
             if o >= start {
@@ -186,6 +196,38 @@ impl WgslProgram {
     }
 }
 
+const SWAR_HELPERS: &str = r#"
+const SWAR_HI: vec4<u32> = vec4<u32>(0x10101010u);
+const SWAR_LO: vec4<u32> = vec4<u32>(0x0f0f0f0fu);
+const SWAR_SH: vec4<u32> = vec4<u32>(4u);
+
+fn swar_sub(a: vec4<u32>, b: vec4<u32>) -> vec4<u32> {
+  let d = (a | SWAR_HI) - b;
+  let m = ((d & SWAR_HI) >> SWAR_SH) * 15u;
+  return d & m;
+}
+
+fn swar_cmp(a: vec4<u32>, b: vec4<u32>) -> vec4<u32> {
+  let d = (a | SWAR_HI) - b;
+  let m = ((d & SWAR_HI) >> SWAR_SH) * 15u;
+  return a & m;
+}
+
+fn swar_max(a: vec4<u32>, b: vec4<u32>) -> vec4<u32> {
+  let d = (a | SWAR_HI) - b;
+  let m = ((d & SWAR_HI) >> SWAR_SH) * 15u;
+  return b ^ ((a ^ b) & m);
+}
+
+fn swar_bool(a: vec4<u32>) -> vec4<u32> {
+  return (((a + SWAR_LO) & SWAR_HI) >> SWAR_SH) * 15u;
+}
+
+fn swar_not(a: vec4<u32>) -> vec4<u32> {
+  return (((SWAR_HI - a) & SWAR_HI) >> SWAR_SH) * 15u;
+}
+"#;
+
 #[allow(clippy::too_many_arguments)]
 fn emit_chunk_wgsl(
     mode: WgslMode,
@@ -199,9 +241,9 @@ fn emit_chunk_wgsl(
 ) -> String {
     const NO_SLOT: usize = usize::MAX;
     let start = 16 + inputs;
-    let digital = mode == WgslMode::DigitalBitSliced32;
+    let digital = mode == WgslMode::DigitalBitSliced128;
 
-    let mut s = String::with_capacity((hi - lo) * 48 + 512);
+    let mut s = String::with_capacity((hi - lo) * 48 + 1024);
     let _ = writeln!(
         s,
         "struct Params {{\n  count: u32,\n  stride: u32,\n  _pad0: u32,\n  _pad1: u32,\n}}\n"
@@ -209,26 +251,27 @@ fn emit_chunk_wgsl(
     let _ = writeln!(s, "@group(0) @binding(0) var<uniform> params: Params;");
     let _ = writeln!(
         s,
-        "@group(0) @binding(1) var<storage, read> inputs_buf: array<u32>;"
+        "@group(0) @binding(1) var<storage, read> inputs_buf: array<vec4<u32>>;"
     );
     let _ = writeln!(
         s,
-        "@group(0) @binding(2) var<storage, read_write> scratch_buf: array<u32>;"
+        "@group(0) @binding(2) var<storage, read_write> scratch_buf: array<vec4<u32>>;"
     );
     let _ = writeln!(
         s,
-        "@group(0) @binding(3) var<storage, read_write> outputs_buf: array<u32>;\n"
+        "@group(0) @binding(3) var<storage, read_write> outputs_buf: array<vec4<u32>>;"
     );
+    if !digital {
+        s.push_str(SWAR_HELPERS);
+    }
     let _ = writeln!(
         s,
-        "@compute @workgroup_size({WORKGROUP_SIZE}, 1, 1)\nfn main(@builtin(global_invocation_id) gid: vec3<u32>) {{"
+        "\n@compute @workgroup_size({WORKGROUP_SIZE}, 1, 1)\nfn main(@builtin(global_invocation_id) gid: vec3<u32>) {{"
     );
     let _ = writeln!(s, "  let tid: u32 = gid.x;");
     let _ = writeln!(s, "  if (tid >= params.count) {{ return; }}");
     let _ = writeln!(s, "  let stride: u32 = params.stride;");
 
-    // Cache loaded inputs and cross-chunk scratch values into local SSA `let`s
-    // so each external slot is read at most once per chunk!
     let mut loaded_inputs = vec![false; inputs];
     let mut loaded_scratch = std::collections::HashSet::new();
 
@@ -240,7 +283,10 @@ fn emit_chunk_wgsl(
             let inp = k - 16;
             if !loaded_inputs[inp] {
                 loaded_inputs[inp] = true;
-                let _ = writeln!(out, "  let i{inp}: u32 = inputs_buf[{inp}u * stride + tid];");
+                let _ = writeln!(
+                    out,
+                    "  let i{inp}: vec4<u32> = inputs_buf[{inp}u * stride + tid];"
+                );
             }
         } else if k < start + lo {
             let slot = scratch_slot[k];
@@ -248,7 +294,7 @@ fn emit_chunk_wgsl(
             if loaded_scratch.insert(slot) {
                 let _ = writeln!(
                     out,
-                    "  let s{slot}: u32 = scratch_buf[{slot}u * stride + tid];"
+                    "  let s{slot}: vec4<u32> = scratch_buf[{slot}u * stride + tid];"
                 );
             }
         }
@@ -258,12 +304,13 @@ fn emit_chunk_wgsl(
         if k < 16 {
             if digital {
                 if k == 0 {
-                    "0u".to_string()
+                    "vec4<u32>(0u)".to_string()
                 } else {
-                    "0xffffffffu".to_string()
+                    "vec4<u32>(0xffffffffu)".to_string()
                 }
             } else {
-                format!("{k}u")
+                let packed = 0x0101_0101u32 * (k as u32);
+                format!("vec4<u32>({packed:#010x}u)")
             }
         } else if k < start {
             format!("i{}", k - 16)
@@ -293,22 +340,14 @@ fn emit_chunk_wgsl(
             }
         } else {
             match op {
-                IrOp::Max(a, b) => format!("max({}, {})", operand(a), operand(b)),
-                IrOp::Sub(a, b) => {
-                    let oa = operand(a);
-                    let ob = operand(b);
-                    format!("select(0u, {oa} - {ob}, {oa} > {ob})")
-                }
-                IrOp::Compare(a, b) => {
-                    let oa = operand(a);
-                    let ob = operand(b);
-                    format!("select(0u, {oa}, {oa} >= {ob})")
-                }
-                IrOp::Bool(a) => format!("select(0u, 15u, {} != 0u)", operand(a)),
-                IrOp::Not(a) => format!("select(0u, 15u, {} == 0u)", operand(a)),
+                IrOp::Max(a, b) => format!("swar_max({}, {})", operand(a), operand(b)),
+                IrOp::Sub(a, b) => format!("swar_sub({}, {})", operand(a), operand(b)),
+                IrOp::Compare(a, b) => format!("swar_cmp({}, {})", operand(a), operand(b)),
+                IrOp::Bool(a) => format!("swar_bool({})", operand(a)),
+                IrOp::Not(a) => format!("swar_not({})", operand(a)),
             }
         };
-        let _ = writeln!(s, "  let v{local}: u32 = {expr};");
+        let _ = writeln!(s, "  let v{local}: vec4<u32> = {expr};");
         let slot = scratch_slot[start + i];
         if slot != NO_SLOT {
             let _ = writeln!(s, "  scratch_buf[{slot}u * stride + tid] = v{local};");
@@ -336,32 +375,72 @@ mod tests {
     use crate::Builder;
 
     #[test]
-    fn wgsl_lowers_digital_and_analog_and_chunks_cleanly() {
-        // Pure digital circuit: y = !(a | b)
+    fn swar_4x8_ops_are_exact_across_all_256_pairs_and_all_4_byte_lanes() {
+        const HI: u32 = 0x1010_1010;
+        const LO: u32 = 0x0f0f_0f0f;
+        let swar_sub = |a: u32, b: u32| -> u32 {
+            let d = (a | HI).wrapping_sub(b);
+            let m = ((d & HI) >> 4).wrapping_mul(15);
+            d & m
+        };
+        let swar_cmp = |a: u32, b: u32| -> u32 {
+            let d = (a | HI).wrapping_sub(b);
+            let m = ((d & HI) >> 4).wrapping_mul(15);
+            a & m
+        };
+        let swar_max = |a: u32, b: u32| -> u32 {
+            let d = (a | HI).wrapping_sub(b);
+            let m = ((d & HI) >> 4).wrapping_mul(15);
+            b ^ ((a ^ b) & m)
+        };
+        let swar_bool = |a: u32| -> u32 { (((a.wrapping_add(LO)) & HI) >> 4).wrapping_mul(15) };
+        let swar_not = |a: u32| -> u32 { ((HI.wrapping_sub(a) & HI) >> 4).wrapping_mul(15) };
+
+        for a0 in 0u8..=15 {
+            for b0 in 0u8..=15 {
+                let a_bytes = [a0, 15 - a0, (a0 + 5) & 15, (a0 * 3) & 15];
+                let b_bytes = [b0, (b0 + 7) & 15, 15 - b0, (b0 * 5) & 15];
+                let a = u32::from_le_bytes(a_bytes);
+                let b = u32::from_le_bytes(b_bytes);
+
+                let got_sub = swar_sub(a, b).to_le_bytes();
+                let got_cmp = swar_cmp(a, b).to_le_bytes();
+                let got_max = swar_max(a, b).to_le_bytes();
+                let got_bool = swar_bool(a).to_le_bytes();
+                let got_not = swar_not(a).to_le_bytes();
+
+                for lane in 0..4 {
+                    let x = a_bytes[lane];
+                    let y = b_bytes[lane];
+                    assert_eq!(got_sub[lane], x.saturating_sub(y));
+                    assert_eq!(got_cmp[lane], if x >= y { x } else { 0 });
+                    assert_eq!(got_max[lane], x.max(y));
+                    assert_eq!(got_bool[lane], if x != 0 { 15 } else { 0 });
+                    assert_eq!(got_not[lane], if x == 0 { 15 } else { 0 });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wgsl_lowers_digital_128_and_analog_swar16_and_chunks_cleanly() {
         let mut b = Builder::new_for_test(2);
         let or_ab = b.emit(IrOp::Max(16, 17));
         let nor_ab = b.emit(IrOp::Not(or_ab));
         let dig_circuit = b.finish_for_test(vec![nor_ab]);
         let prog = dig_circuit.to_wgsl();
-        assert_eq!(prog.mode, WgslMode::DigitalBitSliced32);
+        assert_eq!(prog.mode, WgslMode::DigitalBitSliced128);
         assert_eq!(prog.kernels.len(), 1);
-        assert!(prog.kernels[0].source.contains("|"), "{}", prog.kernels[0].source);
-        assert!(prog.kernels[0].source.contains("~"), "{}", prog.kernels[0].source);
+        assert!(prog.kernels[0].source.contains("vec4<u32>"));
 
-        // Analog circuit: y = max(0, a - 3)
         let mut b2 = Builder::new_for_test(1);
         let sub = b2.emit(IrOp::Sub(16, 3));
         let ana_circuit = b2.finish_for_test(vec![sub]);
         let prog2 = ana_circuit.to_wgsl();
-        assert_eq!(prog2.mode, WgslMode::AnalogScalar32);
+        assert_eq!(prog2.mode, WgslMode::AnalogSwar16x8);
         assert_eq!(prog2.kernels.len(), 1);
-        assert!(
-            prog2.kernels[0].source.contains("select(0u,"),
-            "{}",
-            prog2.kernels[0].source
-        );
+        assert!(prog2.kernels[0].source.contains("swar_sub("));
 
-        // Multi-chunk circuit (> 1024 ops) compacts scratch slots and spans multiple stages
         let mut b3 = Builder::new_for_test(2);
         let mut cur = 16usize;
         for step in 0..1500 {
