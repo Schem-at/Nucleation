@@ -207,8 +207,143 @@ pub(super) fn register(reg: &mut OpRegistry) {
         name:"sim.run_clocked",domain:"sim",
         summary:"Advance private register state by one settled low-high-low cycle per data row. Returns hex strengths after each falling edge. Optional reset restores captured state before the first row.",
         tags:&["sim","jit","clock"],mutates:false,long_running:false,
-        args_schema:json!({"type":"object","required":["handle","rows"],"properties":{"handle":{"type":"string"},"reset":{"type":"boolean","default":false},"rows":{"type":"array","minItems":1,"maxItems":4096,"items":{"type":"string","pattern":"^[01]*$"}}}}),
+        args_schema:json!({"type":"object","required":["handle","rows"],"properties":{"handle":{"type":"string"},"rows":{"type":"array","minItems":1,"maxItems":4096,"items":{"type":"string","pattern":"^[01]*$"}},"reset":{"type":"boolean","default":false}}}),
         ts_sig:"(args: { handle: string; rows: string[]; reset?: boolean }): { strengths: string[]; compute_us: number }",
         handler:Arc::new(|s,id,args|evaluate(s,id,args,true)),
+    });
+
+    reg.register(OpSpec {
+        name: "sim.fast_analyze",
+        domain: "sim",
+        summary: "Compile (and cache) a static TickGraph for the loaded simulation, returning gate/ROM/chain statistics and optional live clock & active-working-set profiling.",
+        tags: &["sim", "jit", "tick_graph", "analyze"],
+        mutates: false,
+        long_running: true,
+        args_schema: json!({
+            "type": "object",
+            "properties": {
+                "actions": coords,
+                "sample_ticks": { "type": "integer", "minimum": 0, "maximum": 2000, "default": 0 }
+            }
+        }),
+        ts_sig: "(args?: { actions?: P3[]; sample_ticks?: number }): { compile_ms: number; stats: Record<string, any>; activity?: Record<string, any> }",
+        handler: Arc::new(|sessions, ws_id, args| {
+            let sample_ticks = args
+                .get("sample_ticks")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            sessions.with_ws_mut(ws_id, |ws| {
+                if ws.sim_dirty {
+                    return Err("load current geometry with sim.load first".into());
+                }
+                let s = ws.sim.as_mut().ok_or("call sim.load first")?;
+                let offset = s.offset;
+                let actions = if args.get("actions").is_some() {
+                    pins(&args, "actions", offset)?
+                } else {
+                    Vec::new()
+                };
+                let t0 = Instant::now();
+                if s.tick_graph.is_none() {
+                    let tg = mc_tick_jit::TickGraph::compile(&s.sim)
+                        .map_err(|e| format!("TickGraph compile failed: {e}"))?;
+                    s.tick_graph = Some(tg);
+                }
+                let compile_ms = t0.elapsed().as_secs_f64() * 1e3;
+                let tg = s.tick_graph.as_ref().unwrap();
+                let st = tg.stats();
+                let mut out = json!({
+                    "compile_ms": compile_ms,
+                    "stats": {
+                        "total_gates": st.total_gates,
+                        "active_gates": st.active_gates,
+                        "folded_constants": st.folded_constants,
+                        "edges": st.edges,
+                        "repeaters": st.repeaters,
+                        "lockable_repeaters": st.lockable_repeaters,
+                        "comparators": st.comparators,
+                        "container_comparators": st.container_comparators,
+                        "torches": st.torches,
+                        "lamps": st.lamps,
+                        "levers": st.levers,
+                        "buttons": st.buttons,
+                        "linear_repeater_chains": st.linear_repeater_chains,
+                        "linear_chain_repeaters_collapsible": st.linear_chain_repeaters_collapsible,
+                        "container_signal_hist": st.container_signal_hist,
+                    }
+                });
+                if sample_ticks > 0 {
+                    let act = tg
+                        .analyze_activity(&actions, sample_ticks)
+                        .map_err(|e| e.to_string())?;
+                    out["activity"] = json!({
+                        "ticks_analyzed": act.ticks_analyzed,
+                        "total_gate_updates": act.total_gate_updates,
+                        "unique_gates_toggled": act.unique_gates_toggled,
+                        "repeater_updates": act.repeater_updates,
+                        "comparator_updates": act.comparator_updates,
+                        "torch_updates": act.torch_updates,
+                        "lamp_updates": act.lamp_updates,
+                        "dominant_clock_period_ticks": act.dominant_clock_period_ticks,
+                        "oscillating_gate_count": act.oscillating_gate_count,
+                    });
+                }
+                Ok(out)
+            })
+        }),
+    });
+
+    reg.register(OpSpec {
+        name: "sim.fast_optimize",
+        domain: "sim",
+        summary: "Profile-guided L1 hot-set compaction on the cached TickGraph so active gates sit contiguously in cache for subsequent `sim.step({ fast: true })` runs.",
+        tags: &["sim", "jit", "tick_graph", "optimize"],
+        mutates: false,
+        long_running: true,
+        args_schema: json!({
+            "type": "object",
+            "properties": {
+                "actions": coords,
+                "warmup_ticks": { "type": "integer", "minimum": 1, "maximum": 2000, "default": 400 }
+            }
+        }),
+        ts_sig: "(args?: { actions?: P3[]; warmup_ticks?: number }): { optimized: boolean; active_gates: number; optimize_ms: number }",
+        handler: Arc::new(|sessions, ws_id, args| {
+            let warmup = args
+                .get("warmup_ticks")
+                .and_then(Value::as_u64)
+                .unwrap_or(400);
+            sessions.with_ws_mut(ws_id, |ws| {
+                if ws.sim_dirty {
+                    return Err("load current geometry with sim.load first".into());
+                }
+                let s = ws.sim.as_mut().ok_or("call sim.load first")?;
+                let offset = s.offset;
+                let actions = if args.get("actions").is_some() {
+                    pins(&args, "actions", offset)?
+                } else {
+                    Vec::new()
+                };
+                let t0 = Instant::now();
+                if s.tick_graph.is_none() {
+                    let tg = mc_tick_jit::TickGraph::compile(&s.sim)
+                        .map_err(|e| format!("TickGraph compile failed: {e}"))?;
+                    s.tick_graph = Some(tg);
+                }
+                let optimized = s
+                    .tick_graph
+                    .as_ref()
+                    .unwrap()
+                    .optimize_hot_layout(&actions, warmup)
+                    .map_err(|e| e.to_string())?;
+                let active_gates = optimized.node_count();
+                s.tick_graph = Some(optimized);
+                Ok(json!({
+                    "optimized": true,
+                    "active_gates": active_gates,
+                    "optimize_ms": t0.elapsed().as_secs_f64() * 1e3
+                }))
+            })
+        }),
     });
 }

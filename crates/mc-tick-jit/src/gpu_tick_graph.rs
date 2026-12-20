@@ -273,7 +273,7 @@ struct SparseUniforms {
     slot_cap: u32,
     dirty_cap: u32,
     bitset_words: u32,
-    _pad0: u32,
+    tick_step: u32,
     _pad1: u32,
     _pad2: u32,
 }
@@ -288,19 +288,19 @@ struct SparseNode {
     fanout_start: u32,
 }
 
-/// Helper kernels (`init_state`, `apply_actions`, `gather_probes`) run on the
-/// GPU so `run_parallel_sparse*` avoids uploading hundreds of MB of initial
-/// state / bitsets from CPU and (when probing) reads back only requested pins.
+/// Helper kernels (`init_state`, `gather_probes`) run on the GPU with 4×8-bit
+/// packed `state` words (`4` gates per `u32`) so 1,024 parallel 930k-block CPUs
+/// use only ~121 MB of state VRAM instead of ~485 MB.
 const SPARSE_IO_WGSL: &str = r#"
 struct IoUniforms {
   num_nodes: u32,
   total_items: u32,
+  state_words: u32,
   bitset_words2: u32,
   row_stride: u32,
-  num_actions: u32,
   num_probes: u32,
   num_instances: u32,
-  _pad: u32,
+  probe_row_stride: u32,
 }
 
 @group(0) @binding(0) var<uniform> u: IoUniforms;
@@ -313,9 +313,14 @@ struct IoUniforms {
 @compute @workgroup_size(64, 1, 1)
 fn init_sparse_state(@builtin(global_invocation_id) gid: vec3<u32>) {
   let tid = gid.x + gid.y * u.row_stride;
-  if (tid < u.total_items) {
-    let id = tid % u.num_nodes;
-    atomicStore(&state[tid], init_state[id]);
+  if (tid < u.state_words) {
+    let b = tid * 4u;
+    var packed: u32 = 0u;
+    if (b < u.total_items)      { packed = packed | (init_state[b % u.num_nodes] & 255u); }
+    if (b + 1u < u.total_items) { packed = packed | ((init_state[(b + 1u) % u.num_nodes] & 255u) << 8u); }
+    if (b + 2u < u.total_items) { packed = packed | ((init_state[(b + 2u) % u.num_nodes] & 255u) << 16u); }
+    if (b + 3u < u.total_items) { packed = packed | ((init_state[(b + 3u) % u.num_nodes] & 255u) << 24u); }
+    atomicStore(&state[tid], packed);
   }
   if (tid < u.bitset_words2) {
     atomicStore(&bitsets[tid], 0u);
@@ -324,15 +329,16 @@ fn init_sparse_state(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(64, 1, 1)
 fn gather_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let tid = gid.x + gid.y * u._pad;
+  let tid = gid.x + gid.y * u.probe_row_stride;
   let total_p = u.num_instances * u.num_probes;
   if (tid >= total_p) {
     return;
   }
   let inst = tid / u.num_probes;
   let p = tid - inst * u.num_probes;
-  let node_id = probe_ids[p];
-  probe_out[tid] = atomicLoad(&state[inst * u.num_nodes + node_id]) & 15u;
+  let item = inst * u.num_nodes + probe_ids[p];
+  let word = atomicLoad(&state[item >> 2u]);
+  probe_out[tid] = (word >> ((item & 3u) * 8u)) & 15u;
 }
 "#;
 
@@ -341,12 +347,12 @@ fn gather_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
 struct IoUniforms {
     num_nodes: u32,
     total_items: u32,
+    state_words: u32,
     bitset_words2: u32,
     row_stride: u32,
-    num_actions: u32,
     num_probes: u32,
     num_instances: u32,
-    _pad: u32,
+    probe_row_stride: u32,
 }
 
 /// Prepare kernels (`prepare_fire` and `prepare_notify`) write 3-u32 indirect
@@ -360,7 +366,7 @@ struct SparseUniforms {
   slot_cap: u32,
   dirty_cap: u32,
   bitset_words: u32,
-  _pad0: u32,
+  tick_step: u32,
   _pad1: u32,
   _pad2: u32,
 }
@@ -369,17 +375,9 @@ struct SparseUniforms {
 @group(0) @binding(1) var<storage, read_write> ctrl: array<atomic<u32>>;
 @group(0) @binding(2) var<storage, read_write> indirect_args: array<u32>;
 
-// ctrl layout:
-//   [0..32): wheel_counts[0..32]
-//   [32]:    dirty_count
-//   [33]:    cur_tick
-//   [34]:    cur_fire_count
-//   [35]:    cur_notify_count
-//   [36]:    overflow_flag
-
 @compute @workgroup_size(1, 1, 1)
 fn prepare_fire() {
-  let t = atomicAdd(&ctrl[33], 1u) + 1u;
+  let t = atomicAdd(&ctrl[33], u.tick_step) + u.tick_step;
   let slot = t & 31u;
   let raw_cnt = atomicExchange(&ctrl[slot], 0u);
   if (raw_cnt > u.slot_cap) {
@@ -419,7 +417,7 @@ struct SparseUniforms {
   slot_cap: u32,
   dirty_cap: u32,
   bitset_words: u32,
-  _pad0: u32,
+  tick_step: u32,
   _pad1: u32,
   _pad2: u32,
 }
@@ -441,13 +439,27 @@ struct SparseNode {
 @group(0) @binding(6) var<storage, read_write> workbuf: array<u32>;
 @group(0) @binding(7) var<storage, read_write> ctrl: array<atomic<u32>>;
 
-// workbuf layout:
-//   [0 .. dirty_cap):                          dirty_list
-//   [dirty_cap .. dirty_cap + slot_cap):       delta_item
-//   [dirty_cap + slot_cap .. +2*slot_cap):     delta_val
-// bitsets layout:
-//   [0 .. bitset_words):                       scheduled_bits
-//   [bitset_words .. 2 * bitset_words):        dirty_bits
+fn load_state(item: u32) -> u32 {
+  return (atomicLoad(&state[item >> 2u]) >> ((item & 3u) * 8u)) & 255u;
+}
+
+fn store_state(item: u32, val: u32) {
+  let w = item >> 2u;
+  let sh = (item & 3u) * 8u;
+  let clr = ~(255u << sh);
+  let ins = (val & 255u) << sh;
+  loop {
+    let old = atomicLoad(&state[w]);
+    let next = (old & clr) | ins;
+    if (old == next) {
+      break;
+    }
+    let res = atomicCompareExchangeWeak(&state[w], old, next);
+    if (res.exchanged) {
+      break;
+    }
+  }
+}
 
 fn eval_edges(base: u32, start: u32, len: u32, floor_val: u32) -> u32 {
   var v: u32 = floor_val;
@@ -458,7 +470,7 @@ fn eval_edges(base: u32, start: u32, len: u32, floor_val: u32) -> u32 {
     let e = graph_csr[start + i];
     let src = e >> 4u;
     let loss = e & 15u;
-    let src_out = atomicLoad(&state[base + src]) & 15u;
+    let src_out = load_state(base + src) & 15u;
     let sig = select(0u, src_out - loss, src_out > loss);
     v = max(v, sig);
     if (v >= 15u) {
@@ -506,14 +518,14 @@ fn apply_actions(@builtin(global_invocation_id) gid: vec3<u32>) {
   // Packed in workbuf starting at `dirty_cap`: (item, duration_or_0_for_lever)
   let item = workbuf[u.dirty_cap + i];
   let dur = workbuf[u.dirty_cap + u.slot_cap + i];
-  let cur = atomicLoad(&state[item]) & 15u;
+  let cur = load_state(item) & 15u;
   var toggled = false;
   if (dur == 0u) {
     let next_out = select(0u, 15u, cur == 0u);
-    atomicStore(&state[item], next_out);
+    store_state(item, next_out);
     toggled = true;
   } else if (cur == 0u) {
-    atomicStore(&state[item], 15u);
+    store_state(item, 15u);
     schedule_item(item, dur & 31u);
     toggled = true;
   }
@@ -550,7 +562,7 @@ fn fire_eval(@builtin(global_invocation_id) gid: vec3<u32>) {
   let id = item - inst * n;
   let base = inst * n;
 
-  let cur = atomicLoad(&state[item]);
+  let cur = load_state(item);
   let out_val = cur & 15u;
   let locked = (cur >> 4u) & 1u;
 
@@ -642,7 +654,7 @@ fn fire_commit(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
   let item = workbuf[u.dirty_cap + i];
-  atomicStore(&state[item], dv & 0xFFFFu);
+  store_state(item, dv & 255u);
 
   let resched = (dv >> 16u) & 31u;
   if (resched > 0u) {
@@ -679,7 +691,7 @@ fn notify_dirty(@builtin(global_invocation_id) gid: vec3<u32>) {
   let id = item - inst * n;
   let base = inst * n;
 
-  let cur = atomicLoad(&state[item]);
+  let cur = load_state(item);
   let out_val = cur & 15u;
 
   let nd = nodes[id];
@@ -697,7 +709,7 @@ fn notify_dirty(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (kind == 0u) {
     let side = eval_edges(base, nd.side_start, side_len, side_const);
     let locked = select(0u, 1u, side > 0u);
-    atomicStore(&state[item], out_val | (locked << 4u));
+    store_state(item, out_val | (locked << 4u));
     if (locked == 0u) {
       let rear = eval_edges(base, nd.rear_start, rear_len, rear_const);
       if ((rear > 0u) != (out_val != 0u)) {
@@ -735,7 +747,7 @@ fn notify_dirty(@builtin(global_invocation_id) gid: vec3<u32>) {
   } else if (kind == 3u) {
     let rear = eval_edges(base, nd.rear_start, rear_len, rear_const);
     if (rear > 0u && out_val == 0u) {
-      atomicStore(&state[item], 15u);
+      store_state(item, 15u);
     } else if (rear == 0u && out_val != 0u) {
       schedule_item(item, (t + 4u) & 31u);
     }
@@ -818,6 +830,7 @@ pub struct GpuTickGraph {
     sparse_pool: Mutex<Option<SparsePool>>,
 
     num_nodes: usize,
+    all_even_delays: bool,
     initial_state16: Vec<u16>,
     graph: TickGraph,
 }
@@ -1068,6 +1081,15 @@ impl GpuTickGraph {
         let fire_commit_pipe = make_pipe("tg_fc", &exec_pl, &exec_shader, "fire_commit");
         let notify_dirty_pipe = make_pipe("tg_nd", &exec_pl, &exec_shader, "notify_dirty");
 
+        let all_even_delays = nodes.iter().all(|n| match n.kind {
+            TickNodeKind::Repeater { delay, .. } => (delay & 1) == 0,
+            TickNodeKind::Button { duration } => (duration & 1) == 0,
+            TickNodeKind::Comparator { .. }
+            | TickNodeKind::Torch
+            | TickNodeKind::Lamp
+            | TickNodeKind::Lever => true,
+        });
+
         Ok(Self {
             ctx,
             dense_pipeline,
@@ -1091,6 +1113,7 @@ impl GpuTickGraph {
             init_state_buf,
             sparse_pool: Mutex::new(None),
             num_nodes,
+            all_even_delays,
             initial_state16,
             graph,
         })
@@ -1187,9 +1210,9 @@ impl GpuTickGraph {
             return Ok(Vec::new());
         }
         let total = instances * self.num_nodes;
+        let state_words = total.div_ceil(4) as u32;
         let bitset_words = total.div_ceil(32) as u32;
-        // Compact per-instance queue capacity (2048 active gates/tick/instance fits
-        // comfortably under Metal's 2 GB buffer limit even at M = 2048 parallel CPUs).
+        // Compact per-instance queue capacity (2048 active gates/tick/instance).
         let per_inst_cap = (self.num_nodes / 32).clamp(64, 2_048);
         let slot_cap = (instances * per_inst_cap).min(total.max(64)) as u32;
         let dirty_cap = (instances * per_inst_cap * 2).min(total.max(64)) as u32;
@@ -1243,7 +1266,7 @@ impl GpuTickGraph {
         };
         if need_alloc {
             let eff_probes = num_probes.max(64);
-            let state_bytes = (total * 4) as u64;
+            let state_bytes = (state_words as u64) * 4;
             let bitset_bytes = ((bitset_words as usize) * 2 * 4) as u64;
             let wheel_bytes = (32u64) * (slot_cap as u64) * 4;
             let work_bytes = ((dirty_cap as u64) + 2 * (slot_cap as u64)) * 4;
@@ -1423,7 +1446,7 @@ impl GpuTickGraph {
         let eff_slot_cap = pool.slot_cap;
         let eff_dirty_cap = pool.dirty_cap;
 
-        let init_threads = total.max((bitset_words as usize) * 2) as u32;
+        let init_threads = (state_words as usize).max((bitset_words as usize) * 2) as u32;
         let init_wg_total = init_threads.div_ceil(WORKGROUP_SIZE);
         let init_wg_x = init_wg_total.min(65535).max(1);
         let init_wg_y = init_wg_total.div_ceil(init_wg_x).max(1);
@@ -1439,25 +1462,28 @@ impl GpuTickGraph {
             (1, 1)
         };
 
+        let tick_step = if self.all_even_delays { 2u32 } else { 1u32 };
+        let num_steps = ticks / tick_step;
+
         let uniforms = SparseUniforms {
             num_nodes: self.num_nodes as u32,
             num_instances: instances as u32,
             slot_cap: eff_slot_cap,
             dirty_cap: eff_dirty_cap,
             bitset_words,
-            _pad0: 0,
+            tick_step,
             _pad1: 0,
             _pad2: 0,
         };
         let io_uniforms = IoUniforms {
             num_nodes: self.num_nodes as u32,
             total_items: total as u32,
+            state_words,
             bitset_words2: bitset_words * 2,
             row_stride: init_wg_x * WORKGROUP_SIZE,
-            num_actions: act_items.len() as u32,
             num_probes: probes.map(|p| p.len() as u32).unwrap_or(0),
             num_instances: instances as u32,
-            _pad: p_wg_x * WORKGROUP_SIZE,
+            probe_row_stride: p_wg_x * WORKGROUP_SIZE,
         };
         self.ctx
             .queue
@@ -1513,8 +1539,8 @@ impl GpuTickGraph {
             pass.set_bind_group(0, &pool.bg_exec, &[]);
             pass.dispatch_workgroups_indirect(&pool.indirect_buf, 16);
 
-            // 4. Ticks 1..=ticks entirely inside ONE compute pass!
-            for _ in 0..ticks {
+            // 4. Ticks 1..=ticks (auto even-tick stepping when all gates have even delays!)
+            for _ in 0..num_steps {
                 pass.set_pipeline(&self.prep_fire_pipe);
                 pass.set_bind_group(0, &pool.bg_prep, &[]);
                 pass.dispatch_workgroups(1, 1, 1);
@@ -1550,7 +1576,7 @@ impl GpuTickGraph {
             (&pool.readback_probes, b)
         } else {
             let rb_st = pool.readback_state.as_ref().unwrap();
-            let b = (total * 4) as u64;
+            let b = (state_words as u64) * 4;
             encoder.copy_buffer_to_buffer(&pool.state_buf, 0, rb_st, 0, b);
             (rb_st, b)
         };
@@ -1589,10 +1615,11 @@ impl GpuTickGraph {
                 "GPU sparse worklist overflow (code {overflow}); use GpuTickMode::DensePacked8"
             )));
         }
-        if executed_ticks != ticks {
+        let expected_ticks = num_steps * tick_step;
+        if executed_ticks != expected_ticks {
             rb_buf.unmap();
             return Err(CompileError::Gpu(format!(
-                "GPU sparse pass aborted early ({executed_ticks}/{ticks} ticks executed; reduce instance count or ticks per batch)"
+                "GPU sparse pass aborted early ({executed_ticks}/{expected_ticks} ticks executed; reduce instance count or ticks per batch)"
             )));
         }
 
@@ -1600,7 +1627,16 @@ impl GpuTickGraph {
             .get_mapped_range()
             .map_err(|e| CompileError::Gpu(format!("GPU sparse mapped range: {e}")))?;
         let raw: &[u32] = bytemuck::cast_slice(&out_mapped);
-        let out: Vec<u8> = raw.iter().map(|&w| (w & 15) as u8).collect();
+        let out: Vec<u8> = if probes.is_some() {
+            raw.iter().map(|&w| (w & 15) as u8).collect()
+        } else {
+            let mut v = Vec::with_capacity(total);
+            for idx in 0..total {
+                let w = raw[idx >> 2];
+                v.push(((w >> ((idx & 3) * 8)) & 15) as u8);
+            }
+            v
+        };
         drop(out_mapped);
         rb_buf.unmap();
         Ok(out)

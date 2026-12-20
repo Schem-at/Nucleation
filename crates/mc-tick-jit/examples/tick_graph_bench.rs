@@ -317,6 +317,33 @@ fn main() -> Result<(), BoxErr> {
         tg_base.total_gate_count(),
         tg_base.edge_count()
     );
+    let st = tg_base.stats();
+    println!(
+        "  Gates breakdown: repeaters={} (lockable={}), comparators={} (containers={}), torches={}, lamps={}, levers={}, buttons={}",
+        st.repeaters, st.lockable_repeaters, st.comparators, st.container_comparators,
+        st.torches, st.lamps, st.levers, st.buttons
+    );
+    println!(
+        "  Collapsible linear repeater chains: {} chains ({} repeaters collapsible)",
+        st.linear_repeater_chains, st.linear_chain_repeaters_collapsible
+    );
+    let lever_slice_act: &[Pos] = match &lever_local {
+        Some(p) => std::slice::from_ref(p),
+        None => &[],
+    };
+    let act = tg_base.analyze_activity(lever_slice_act, 600)?;
+    println!(
+        "  Activity (600t): unique_active_gates={}/{} ({:.2}%), updates: rep={} cmp={} torch={} lamp={}, dominant_clock_period={:?}t ({} osc edges)",
+        act.unique_gates_toggled,
+        tg_base.node_count(),
+        100.0 * act.unique_gates_toggled as f64 / tg_base.node_count().max(1) as f64,
+        act.repeater_updates,
+        act.comparator_updates,
+        act.torch_updates,
+        act.lamp_updates,
+        act.dominant_clock_period_ticks,
+        act.oscillating_gate_count,
+    );
 
     let mut tg = tg_base.clone();
     if let Some(lp) = lever_local {
@@ -406,7 +433,7 @@ fn main() -> Result<(), BoxErr> {
         warm_s * 1e3 / warm_ticks as f64
     );
 
-    // 3. CPU TickGraph throughput
+    // 3. CPU TickGraph throughput (baseline BFS layout + profile-guided L1 hot-set layout!)
     let mut tg_bench = tg_base.clone();
     if let Some(lp) = lever_local {
         tg_bench.use_block(lp)?;
@@ -417,28 +444,59 @@ fn main() -> Result<(), BoxErr> {
     let cpu_tps = bench_ticks as f64 / cpu_s;
     let speedup = cpu_tps / (warm_ticks as f64 / warm_s);
     println!(
-        "  CPU TickGraph 1 core ({bench_ticks} ticks): {:>10.0} ticks/s ({:.4} ms/tick, {speedup:.1}x vs mc-tick, {} gate updates)",
+        "  CPU TickGraph BFS   1 core ({bench_ticks}t): {:>10.0} ticks/s ({:.4} ms/tick, {speedup:.1}x vs mc-tick, {} updates)",
         cpu_tps,
         cpu_s * 1e3 / bench_ticks as f64,
         tg_bench.total_updates()
     );
 
+    let t_opt = Instant::now();
+    let tg_hot_base = tg_base.optimize_hot_layout(lever_slice_act, 400)?;
+    let opt_ms = t_opt.elapsed().as_secs_f64() * 1e3;
+    let mut tg_hot = tg_hot_base.clone();
+    if let Some(lp) = lever_local {
+        tg_hot.use_block(lp)?;
+    }
+    let t_cpu_hot = Instant::now();
+    tg_hot.run(bench_ticks);
+    let cpu_hot_s = t_cpu_hot.elapsed().as_secs_f64();
+    let cpu_hot_tps = bench_ticks as f64 / cpu_hot_s;
+    let hot_speedup = cpu_hot_tps / (warm_ticks as f64 / warm_s);
+    // Verify hot-compacted layout produced the exact same final state as baseline!
+    let mut hot_diffs = 0usize;
+    for &(pos, gref) in tg_bench.all_gates() {
+        if tg_hot.read_pos(pos) != Some(tg_bench.read_gate(gref)) {
+            hot_diffs += 1;
+        }
+    }
+    println!(
+        "  CPU TickGraph L1Hot 1 core ({bench_ticks}t): {:>10.0} ticks/s ({:.4} ms/tick, {hot_speedup:.1}x vs mc-tick, opt={opt_ms:.1} ms, diffs={hot_diffs})",
+        cpu_hot_tps,
+        cpu_hot_s * 1e3 / bench_ticks as f64,
+    );
+    if let Some(period) = act.dominant_clock_period_ticks {
+        let hz = cpu_hot_tps / period as f64;
+        println!(
+            "  Effective circuit clock speed: {:.1} Hz ({:.2} kHz) at 1 core vs {:.3} Hz in Minecraft ({:.0}x real-time)",
+            hz,
+            hz / 1e3,
+            20.0 / period as f64,
+            cpu_hot_tps / 20.0
+        );
+    }
+
     // 3b. Multi-core CPU TickGraph throughput via `run_batch_parallel` (shared Arc topology!)
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     if cores > 1 {
-        let lever_slice_cpu: &[Pos] = match &lever_local {
-            Some(p) => std::slice::from_ref(p),
-            None => &[],
-        };
-        let batch_actions: Vec<&[Pos]> = vec![lever_slice_cpu; cores];
+        let batch_actions: Vec<&[Pos]> = vec![lever_slice_act; cores];
         let t_mc = Instant::now();
-        let workers = tg_base.run_batch_parallel(&batch_actions, bench_ticks)?;
+        let workers = tg_hot_base.run_batch_parallel(&batch_actions, bench_ticks)?;
         let mc_s = t_mc.elapsed().as_secs_f64();
         let agg_cpu_tps = (cores as f64) * (bench_ticks as f64) / mc_s;
         let mc_speedup = agg_cpu_tps / (warm_ticks as f64 / warm_s);
         let total_up: u64 = workers.iter().map(|w| w.total_updates()).sum();
         println!(
-            "  CPU TickGraph {cores:>2} cores ({cores}x{bench_ticks}): {:>10.0} agg ticks/s ({mc_speedup:.0}x vs mc-tick, {total_up} gate updates)",
+            "  CPU TickGraph L1Hot {cores:>2} cores ({cores}x{bench_ticks}): {:>10.0} agg ticks/s ({mc_speedup:.0}x vs mc-tick, {total_up} updates)",
             agg_cpu_tps
         );
     }
@@ -506,7 +564,7 @@ fn main() -> Result<(), BoxErr> {
         }
         let expected_probe_sum: u64 = probe_ids.iter().map(|&id| cpu_2000.output_of(id) as u64).sum();
         let long_ticks = 2000u32;
-        for &m in &[256usize, 1024, 1536, 2048] {
+        for &m in &[256usize, 1024, 2048, 4096] {
             let actions: Vec<&[Pos]> = vec![lever_slice; m];
             if let Err(e) = gpu.run_parallel_sparse_probed(m, &actions, &probe_ids, 10) {
                 println!("  GPU Sparse probed M={m:>4}: skipped ({e})");

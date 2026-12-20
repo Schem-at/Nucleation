@@ -161,6 +161,45 @@ struct TickTopology {
     folded_constants: usize,
 }
 
+/// Static structural summary of any compiled [`TickGraph`].
+#[derive(Debug, Clone, Default)]
+pub struct TickGraphStats {
+    pub total_gates: usize,
+    pub active_gates: usize,
+    pub folded_constants: usize,
+    pub edges: usize,
+    pub repeaters: usize,
+    pub lockable_repeaters: usize,
+    pub comparators: usize,
+    pub container_comparators: usize,
+    pub torches: usize,
+    pub lamps: usize,
+    pub levers: usize,
+    pub buttons: usize,
+    /// Number of collapsible pure-delay linear repeater chains (`len >= 2`).
+    pub linear_repeater_chains: usize,
+    /// Total repeaters eliminated if linear chains are collapsed.
+    pub linear_chain_repeaters_collapsible: usize,
+    /// Histogram of static container analog signals (`0..=15`) read by comparators.
+    pub container_signal_hist: [usize; 16],
+}
+
+/// Live activity & oscillator analysis returned by [`TickGraph::analyze_activity`].
+#[derive(Debug, Clone, Default)]
+pub struct ActivityReport {
+    pub ticks_analyzed: u64,
+    pub total_gate_updates: u64,
+    pub unique_gates_toggled: usize,
+    pub repeater_updates: u64,
+    pub comparator_updates: u64,
+    pub torch_updates: u64,
+    pub lamp_updates: u64,
+    /// Dominant period in game ticks detected across oscillating gates (if any).
+    pub dominant_clock_period_ticks: Option<u64>,
+    /// Number of gates oscillating at the dominant period.
+    pub oscillating_gate_count: usize,
+}
+
 /// Compiled static redstone tick-graph with an L1-hot event-driven timing-wheel
 /// CPU runtime and `Arc`-shared topology for zero-copy multi-core cloning.
 pub struct TickGraph {
@@ -231,6 +270,460 @@ impl TickGraph {
     /// Total number of gates in the original schematic (active + folded constants).
     pub fn total_gate_count(&self) -> usize {
         self.topo.all_gates.len()
+    }
+
+    /// Compute a structural summary of this compiled graph (works on any circuit).
+    pub fn stats(&self) -> TickGraphStats {
+        let mut s = TickGraphStats {
+            total_gates: self.total_gate_count(),
+            active_gates: self.node_count(),
+            folded_constants: self.folded_constant_count(),
+            edges: self.edge_count(),
+            ..Default::default()
+        };
+        let nodes = &self.topo.nodes;
+        let rear = &self.topo.rear_edges;
+        let mut is_chain_link = vec![false; nodes.len()];
+
+        for (i, n) in nodes.iter().enumerate() {
+            match n.kind {
+                TickNodeKind::Repeater {
+                    delay, prioritize, ..
+                } => {
+                    s.repeaters += 1;
+                    if n.side_len > 0 || n.side_const > 0 {
+                        s.lockable_repeaters += 1;
+                    } else if delay == 2
+                        && !prioritize
+                        && n.rear_len == 1
+                        && n.rear_const == 0
+                        && n.fanout_len == 1
+                    {
+                        is_chain_link[i] = true;
+                    }
+                }
+                TickNodeKind::Comparator {
+                    container_direct,
+                    container_through,
+                    ..
+                } => {
+                    s.comparators += 1;
+                    if let Some(v) = container_direct.or(container_through) {
+                        s.container_comparators += 1;
+                        if (v as usize) < 16 {
+                            s.container_signal_hist[v as usize] += 1;
+                        }
+                    }
+                }
+                TickNodeKind::Torch => s.torches += 1,
+                TickNodeKind::Lamp => s.lamps += 1,
+                TickNodeKind::Lever => s.levers += 1,
+                TickNodeKind::Button { .. } => s.buttons += 1,
+            }
+        }
+
+        // Count maximal collapsible linear repeater chains.
+        let mut visited = vec![false; nodes.len()];
+        for i in 0..nodes.len() {
+            if !is_chain_link[i] || visited[i] {
+                continue;
+            }
+            // Only start from head of chain (predecessor is not a chain link feeding only i).
+            let pred = rear[nodes[i].rear_start as usize].src as usize;
+            if is_chain_link[pred] && self.topo.fanout[nodes[pred].fanout_start as usize] as usize == i {
+                continue;
+            }
+            let mut cur = i;
+            let mut len = 0usize;
+            while is_chain_link[cur] && !visited[cur] {
+                visited[cur] = true;
+                len += 1;
+                let nxt = self.topo.fanout[nodes[cur].fanout_start as usize] as usize;
+                if is_chain_link[nxt]
+                    && rear[nodes[nxt].rear_start as usize].src as usize == cur
+                    && nodes[nxt].rear_len == 1
+                {
+                    cur = nxt;
+                } else {
+                    break;
+                }
+            }
+            if len >= 2 {
+                s.linear_repeater_chains += 1;
+                s.linear_chain_repeaters_collapsible += len - 1;
+            }
+        }
+        s
+    }
+
+    /// Run a cloned copy of the circuit for `ticks` ticks (after optional
+    /// tick-0 `actions`) and measure active working-set size, per-kind gate
+    /// updates, and dominant internal clock period in game ticks.
+    pub fn analyze_activity(&self, actions: &[Pos], ticks: u64) -> Result<ActivityReport, CompileError> {
+        let mut g = self.clone();
+        for &p in actions {
+            g.use_block(p)?;
+        }
+        let n = g.node_count();
+        let mut prev: Vec<u8> = (0..n).map(|i| g.output_of(i as u32)).collect();
+        let mut toggled = vec![false; n];
+        let mut last_rise = vec![u64::MAX; n];
+        let mut period_counts: FxHashMap<u64, usize> = FxHashMap::with_hasher(FxBuildHasher);
+        let mut rep_up = 0u64;
+        let mut cmp_up = 0u64;
+        let mut torch_up = 0u64;
+        let mut lamp_up = 0u64;
+
+        let sample_ticks = ticks.min(2_000);
+        for t in 1..=sample_ticks {
+            g.step();
+            for i in 0..n {
+                let cur = g.output_of(i as u32);
+                if cur != prev[i] {
+                    toggled[i] = true;
+                    match g.topo.nodes[i].kind {
+                        TickNodeKind::Repeater { .. } => rep_up += 1,
+                        TickNodeKind::Comparator { .. } => cmp_up += 1,
+                        TickNodeKind::Torch => torch_up += 1,
+                        TickNodeKind::Lamp => lamp_up += 1,
+                        _ => {}
+                    }
+                    if cur > 0 && prev[i] == 0 {
+                        if last_rise[i] != u64::MAX {
+                            let p = t - last_rise[i];
+                            if p >= 4 && p <= 500 {
+                                *period_counts.entry(p).or_insert(0) += 1;
+                            }
+                        }
+                        last_rise[i] = t;
+                    }
+                    prev[i] = cur;
+                }
+            }
+        }
+
+        let (dom_p, dom_c) = period_counts
+            .into_iter()
+            .max_by_key(|&(_, c)| c)
+            .map(|(p, c)| (Some(p), c))
+            .unwrap_or((None, 0));
+
+        Ok(ActivityReport {
+            ticks_analyzed: sample_ticks,
+            total_gate_updates: g.total_updates(),
+            unique_gates_toggled: toggled.into_iter().filter(|&b| b).count(),
+            repeater_updates: rep_up,
+            comparator_updates: cmp_up,
+            torch_updates: torch_up,
+            lamp_updates: lamp_up,
+            dominant_clock_period_ticks: dom_p,
+            oscillating_gate_count: dom_c,
+        })
+    }
+
+    /// Profile-guided L1 cache compaction (100% general for any circuit!).
+    ///
+    /// Runs a short warmup trace (`warmup_ticks` after optional `actions`) on a
+    /// clone, records the exact set of gates that actually fire/toggle in temporal
+    /// firing order, and returns a new [`TickGraph`] with all hot gates packed
+    /// contiguously into IDs `0..K` (fitting large circuits' active cores in L1
+    /// cache) while keeping every cold gate intact at `K..N`.
+    pub fn optimize_hot_layout(
+        &self,
+        actions: &[Pos],
+        warmup_ticks: u64,
+    ) -> Result<Self, CompileError> {
+        let n = self.node_count();
+        if n == 0 || warmup_ticks == 0 {
+            return Ok(self.clone());
+        }
+        let mut g = self.clone();
+        for &p in actions {
+            g.use_block(p)?;
+        }
+        let mut prev: Vec<u8> = (0..n).map(|i| g.output_of(i as u32)).collect();
+        let mut seen = vec![false; n];
+        let mut order: Vec<u32> = Vec::with_capacity(n);
+
+        // First put toggled interactive sources at the very front.
+        for &p in actions {
+            if let Some(id) = g.node_at(p) {
+                if !seen[id as usize] {
+                    seen[id as usize] = true;
+                    order.push(id);
+                }
+            }
+        }
+
+        // Record every gate that changes output in exact temporal firing order,
+        // plus its immediate fanout targets right next to it for cache locality!
+        let sample = warmup_ticks.min(2_000);
+        for _ in 0..sample {
+            if g.is_quiescent() {
+                break;
+            }
+            g.step();
+            for i in 0..n {
+                let cur = g.output_of(i as u32);
+                if cur != prev[i] {
+                    prev[i] = cur;
+                    if !seen[i] {
+                        seen[i] = true;
+                        order.push(i as u32);
+                    }
+                    let nd = &g.topo.nodes[i];
+                    let fs = nd.fanout_start as usize;
+                    let fe = fs + nd.fanout_len as usize;
+                    for &dst in &g.topo.fanout[fs..fe] {
+                        if !seen[dst as usize] {
+                            seen[dst as usize] = true;
+                            order.push(dst);
+                        }
+                    }
+                }
+            }
+        }
+
+        if order.is_empty() || order.len() == n {
+            return Ok(self.clone());
+        }
+        // Append all remaining cold gates preserving their existing BFS order.
+        for i in 0..n {
+            if !seen[i] {
+                order.push(i as u32);
+            }
+        }
+
+        Ok(self.rebuild_with_order(&order))
+    }
+
+    /// Rebuild this `TickGraph` with active node IDs permuted by `new_to_old`.
+    fn rebuild_with_order(&self, new_to_old: &[u32]) -> Self {
+        let n = self.topo.nodes.len();
+        debug_assert_eq!(new_to_old.len(), n);
+        let mut old_to_new = vec![0u32; n];
+        for (new_id, &old_id) in new_to_old.iter().enumerate() {
+            old_to_new[old_id as usize] = new_id as u32;
+        }
+
+        let mut nodes: Vec<TickNode> = Vec::with_capacity(n);
+        let mut hot_nodes: Vec<HotNode> = Vec::with_capacity(n + 1);
+        let mut rear_edges: Vec<TickEdge> = Vec::with_capacity(self.topo.rear_edges.len());
+        let mut side_edges: Vec<TickEdge> = Vec::with_capacity(self.topo.side_edges.len());
+        let mut rear_edges_packed: Vec<u32> = Vec::with_capacity(self.topo.rear_edges.len());
+        let mut side_edges_packed: Vec<u32> = Vec::with_capacity(self.topo.side_edges.len());
+        let mut fanout: Vec<u32> = Vec::with_capacity(self.topo.fanout.len());
+        let mut containers: FxHashMap<u32, (u8, u8)> = FxHashMap::with_hasher(FxBuildHasher);
+        let mut overflow_rear_len: FxHashMap<u32, u32> = FxHashMap::with_hasher(FxBuildHasher);
+        let mut overflow_side_len: FxHashMap<u32, u32> = FxHashMap::with_hasher(FxBuildHasher);
+        let mut initial_state: Vec<u8> = Vec::with_capacity(n);
+
+        for (new_idx, &old_id) in new_to_old.iter().enumerate() {
+            let new_id = new_idx as u32;
+            let old_idx = old_id as usize;
+            let on = self.topo.nodes[old_idx];
+
+            let rear_start = rear_edges.len() as u32;
+            let rs = on.rear_start as usize;
+            let re = rs + on.rear_len as usize;
+            for e in &self.topo.rear_edges[rs..re] {
+                let ns = old_to_new[e.src as usize];
+                rear_edges.push(TickEdge {
+                    src: ns,
+                    loss: e.loss,
+                });
+                rear_edges_packed.push((ns << 4) | u32::from(e.loss & 15));
+            }
+            let rear_len = on.rear_len as u32;
+
+            let side_start = side_edges.len() as u32;
+            let ss = on.side_start as usize;
+            let se = ss + on.side_len as usize;
+            for e in &self.topo.side_edges[ss..se] {
+                let ns = old_to_new[e.src as usize];
+                side_edges.push(TickEdge {
+                    src: ns,
+                    loss: e.loss,
+                });
+                side_edges_packed.push((ns << 4) | u32::from(e.loss & 15));
+            }
+            let side_len = on.side_len as u32;
+
+            let fanout_start = fanout.len() as u32;
+            let fs = on.fanout_start as usize;
+            let fe = fs + on.fanout_len as usize;
+            for &dst in &self.topo.fanout[fs..fe] {
+                fanout.push(old_to_new[dst as usize]);
+            }
+            fanout[fanout_start as usize..].sort_unstable();
+
+            if let Some(&c) = self.topo.containers.get(&old_id) {
+                containers.insert(new_id, c);
+            }
+            if rear_len >= LEN_OVERFLOW {
+                overflow_rear_len.insert(new_id, rear_len);
+            }
+            if side_len >= LEN_OVERFLOW {
+                overflow_side_len.insert(new_id, side_len);
+            }
+
+            let mut hn = self.topo.hot_nodes[old_idx];
+            hn.rear_ref = if rear_len == 1 {
+                rear_edges_packed[rear_start as usize]
+            } else {
+                rear_start
+            };
+            hn.side_ref = if side_len == 1 {
+                side_edges_packed[side_start as usize]
+            } else {
+                side_start
+            };
+            hn.fanout_start = fanout_start;
+            hot_nodes.push(hn);
+
+            nodes.push(TickNode {
+                pos: on.pos,
+                kind: on.kind,
+                rear_const: on.rear_const,
+                rear_start,
+                rear_len: on.rear_len,
+                side_const: on.side_const,
+                side_start,
+                side_len: on.side_len,
+                fanout_start,
+                fanout_len: on.fanout_len,
+            });
+            initial_state.push(self.topo.initial_state[old_idx]);
+        }
+        hot_nodes.push(HotNode {
+            meta: 0,
+            rear_ref: 0,
+            side_ref: 0,
+            fanout_start: fanout.len() as u32,
+        });
+
+        let mut pos_to_gate: FxHashMap<Pos, GateRef> = FxHashMap::with_hasher(FxBuildHasher);
+        let mut all_gates: Vec<(Pos, GateRef)> = Vec::with_capacity(self.topo.all_gates.len());
+        for &(pos, gref) in &self.topo.all_gates {
+            let mapped = match gref {
+                GateRef::Active(old_id) => GateRef::Active(old_to_new[old_id as usize]),
+                GateRef::Constant(v) => GateRef::Constant(v),
+            };
+            pos_to_gate.insert(pos, mapped);
+            all_gates.push((pos, mapped));
+        }
+
+        let state = initial_state.clone();
+        let scheduled = vec![0u64; n.div_ceil(64).max(1)];
+        let topo = Arc::new(TickTopology {
+            hot_nodes,
+            rear_edges_packed,
+            side_edges_packed,
+            fanout,
+            containers,
+            overflow_rear_len,
+            overflow_side_len,
+            initial_state,
+            nodes,
+            rear_edges,
+            side_edges,
+            pos_to_gate,
+            all_gates,
+            folded_constants: self.topo.folded_constants,
+        });
+
+        Self {
+            topo,
+            tick: 0,
+            state,
+            scheduled,
+            wheel: std::array::from_fn(|_| [Vec::new(), Vec::new(), Vec::new(), Vec::new()]),
+            wheel_mask: 0,
+            prio_mask: [0u8; WHEEL_SIZE],
+            pending_count: 0,
+            scratch: Vec::with_capacity(256),
+            total_updates: 0,
+        }
+    }
+
+    /// Synchronize changed active gate states (`powered`, `locked`, `lit`, and
+    /// comparator `OutputSignal`) back into a [`Simulation`].
+    ///
+    /// Returns the number of gate blocks updated in `sim`. Works for any static
+    /// circuit so viewers (e.g. Nucleation Studio / MCP `take_delta`) reflect
+    /// `TickGraph` fast-forwarded states in O(changed_gates).
+    pub fn sync_to_sim(&self, sim: &mut Simulation) -> usize {
+        let mut updated = 0usize;
+        for (idx, n) in self.topo.nodes.iter().enumerate() {
+            let out = self.state[idx] & 15;
+            let locked = (self.state[idx] >> 4) & 1 != 0;
+            let sid = sim.world().get(n.pos);
+            let Some(cur_desc_str) = sim.registry().descriptor(sid).map(str::to_owned) else {
+                continue;
+            };
+            let mut target_str = cur_desc_str;
+            let mut block_changed = false;
+
+            match n.kind {
+                TickNodeKind::Repeater { .. } => {
+                    let want_p = if out > 0 { "true" } else { "false" };
+                    let want_l = if locked { "true" } else { "false" };
+                    let d = Descriptor::parse(&target_str);
+                    if d.get("powered") != Some(want_p) {
+                        target_str = d.with("powered", want_p);
+                        block_changed = true;
+                    }
+                    let d2 = Descriptor::parse(&target_str);
+                    if d2.get("locked") != Some(want_l) {
+                        target_str = d2.with("locked", want_l);
+                        block_changed = true;
+                    }
+                }
+                TickNodeKind::Comparator { .. } => {
+                    let want_p = if out > 0 { "true" } else { "false" };
+                    let d = Descriptor::parse(&target_str);
+                    if d.get("powered") != Some(want_p) {
+                        target_str = d.with("powered", want_p);
+                        block_changed = true;
+                    }
+                    let prev_out = sim.comparator_outputs().get(&n.pos).copied().unwrap_or(0);
+                    if prev_out != out {
+                        sim.set_comparator_output(n.pos, out);
+                        if !block_changed {
+                            updated += 1;
+                        }
+                    }
+                }
+                TickNodeKind::Torch | TickNodeKind::Lamp => {
+                    let want_l = if out > 0 { "true" } else { "false" };
+                    let d = Descriptor::parse(&target_str);
+                    if d.get("lit") != Some(want_l) {
+                        target_str = d.with("lit", want_l);
+                        block_changed = true;
+                    }
+                }
+                TickNodeKind::Lever | TickNodeKind::Button { .. } => {
+                    let want_p = if out > 0 { "true" } else { "false" };
+                    let d = Descriptor::parse(&target_str);
+                    if d.get("powered") != Some(want_p) {
+                        target_str = d.with("powered", want_p);
+                        block_changed = true;
+                    }
+                }
+            }
+
+            if block_changed {
+                let new_sid = sim
+                    .registry()
+                    .get(&target_str)
+                    .or_else(|| sim.registry_mut().intern(&target_str).ok());
+                if let Some(ns) = new_sid {
+                    sim.world_mut().set(n.pos, ns);
+                    updated += 1;
+                }
+            }
+        }
+        updated
     }
 
     /// Every original gate `(pos, GateRef)` for full-schematic inspection/verification.

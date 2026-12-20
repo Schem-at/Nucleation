@@ -170,7 +170,7 @@ pub fn register(reg: &mut OpRegistry) {
     reg.register(OpSpec {
         name: "sim.step",
         domain: "sim",
-        summary: "Advance the live mc-tick simulation by `ticks` game ticks and sample all watched buses.",
+        summary: "Advance the live simulation by `ticks` game ticks and sample all watched buses. Set `fast: true` on static circuits (no pistons/observers/entities) to compile and step via TickGraph at ~1M ticks/s.",
         tags: &["sim", "step", "tick", "clock"],
         mutates: false,
         long_running: true,
@@ -178,33 +178,66 @@ pub fn register(reg: &mut OpRegistry) {
             "type": "object",
             "required": ["ticks"],
             "properties": {
-                "ticks": { "type": "integer", "minimum": 1, "maximum": 1000000 }
+                "ticks": { "type": "integer", "minimum": 1, "maximum": 10000000 },
+                "fast": { "type": "boolean", "default": false, "description": "Accelerate static redstone builds via compiled TickGraph (~1M ticks/s) and sync changed gates back to the viewport." }
             }
         }),
-        ts_sig: "(args: { ticks: number }): { tick: number; quiescent: boolean; watches: Record<string, any> }",
+        ts_sig: "(args: { ticks: number; fast?: boolean }): { tick: number; advanced: number; quiescent: boolean; engine: string; ticks_per_sec?: number; watches: Record<string, any> }",
         handler: Arc::new(|sessions, ws_id, args| {
             let ticks = args
                 .get("ticks")
                 .and_then(Value::as_u64)
                 .ok_or("missing integer `ticks`")?;
-            let (rev, tick, quiescent, watches, delta, blocks) = sessions.with_ws_mut(ws_id, |ws| {
-                let rev = ws.revision;
-                let s = ws
-                    .sim
-                    .as_mut()
-                    .ok_or("simulation not loaded; call `sim.load` first")?;
-                s.sim.run(ticks);
-                s.tick += ticks;
-                let (delta, blocks) = s.take_delta(INLINE_PATCH_LIMIT);
-                let w = s.sample_watches();
-                if !w.is_empty() {
-                    if s.wave.len() >= 1024 {
-                        s.wave.remove(0);
+            let fast = args.get("fast").and_then(Value::as_bool).unwrap_or(false);
+            let t0 = std::time::Instant::now();
+            let (rev, tick, quiescent, engine, watches, delta, blocks) =
+                sessions.with_ws_mut(ws_id, |ws| {
+                    let rev = ws.revision;
+                    let s = ws
+                        .sim
+                        .as_mut()
+                        .ok_or("simulation not loaded; call `sim.load` first")?;
+                    #[allow(unused_mut)]
+                    let mut engine = "mc-tick";
+                    #[allow(unused_mut)]
+                    let mut is_quiescent;
+                    #[cfg(feature = "redstone-jit")]
+                    if fast {
+                        if s.tick_graph.is_none() {
+                            let tg = mc_tick_jit::TickGraph::compile(&s.sim)
+                                .map_err(|e| format!("TickGraph fast mode unavailable: {e}"))?;
+                            s.tick_graph = Some(tg);
+                        }
+                        let tg = s.tick_graph.as_mut().unwrap();
+                        tg.run(ticks);
+                        is_quiescent = tg.is_quiescent();
+                        tg.sync_to_sim(&mut s.sim);
+                        engine = "tick_graph";
+                    } else {
+                        s.tick_graph = None;
+                        s.sim.run(ticks);
+                        is_quiescent = s.sim.is_quiescent();
                     }
-                    s.wave.push(json!({ "tick": s.tick, "watches": w }));
-                }
-                Ok((rev, s.tick, s.sim.is_quiescent(), w, delta, blocks))
-            })?;
+                    #[cfg(not(feature = "redstone-jit"))]
+                    {
+                        if fast {
+                            return Err("fast TickGraph mode requires `redstone-jit` feature".into());
+                        }
+                        s.sim.run(ticks);
+                        is_quiescent = s.sim.is_quiescent();
+                    }
+                    s.tick += ticks;
+                    let (delta, blocks) = s.take_delta(INLINE_PATCH_LIMIT);
+                    let w = s.sample_watches();
+                    if !w.is_empty() {
+                        if s.wave.len() >= 1024 {
+                            s.wave.remove(0);
+                        }
+                        s.wave.push(json!({ "tick": s.tick, "watches": w }));
+                    }
+                    Ok((rev, s.tick, is_quiescent, engine, w, delta, blocks))
+                })?;
+            let elapsed_s = t0.elapsed().as_secs_f64().max(1e-9);
             sessions.emit(WorkspaceEvent::SimStepped {
                 id: ws_id.to_string(),
                 tick,
@@ -229,6 +262,8 @@ pub fn register(reg: &mut OpRegistry) {
                 "tick": tick,
                 "advanced": ticks,
                 "quiescent": quiescent,
+                "engine": engine,
+                "ticks_per_sec": (ticks as f64 / elapsed_s).round() as u64,
                 "changed_blocks": delta.changed_blocks,
                 "dirty_chunks": delta.dirty_chunks.len(),
                 "watches": watches
@@ -278,6 +313,10 @@ pub fn register(reg: &mut OpRegistry) {
                         s.sim.run(1);
                         s.tick += 1;
                     }
+                    #[cfg(feature = "redstone-jit")]
+                    {
+                        s.tick_graph = None;
+                    }
                     if !met && s.read_bus(&pins).0 == want {
                         met = true;
                     }
@@ -289,6 +328,10 @@ pub fn register(reg: &mut OpRegistry) {
                         }
                         s.sim.run(1);
                         s.tick += 1;
+                    }
+                    #[cfg(feature = "redstone-jit")]
+                    {
+                        s.tick_graph = None;
                     }
                     if s.sim.is_quiescent() {
                         met = true;
@@ -366,6 +409,12 @@ pub fn register(reg: &mut OpRegistry) {
                 match action {
                     "use" => {
                         s.sim.use_block(p);
+                        #[cfg(feature = "redstone-jit")]
+                        if let Some(tg) = s.tick_graph.as_mut() {
+                            if tg.use_block(p).is_err() {
+                                s.tick_graph = None;
+                            }
+                        }
                     }
                     "set_block" => {
                         let st = args
@@ -378,6 +427,10 @@ pub fn register(reg: &mut OpRegistry) {
                             .intern(st)
                             .map_err(|e| format!("invalid block state {st:?}: {e}"))?;
                         s.sim.place_block(p, sid);
+                        #[cfg(feature = "redstone-jit")]
+                        {
+                            s.tick_graph = None;
+                        }
                     }
                     other => return Err(format!("unknown poke action {other:?}")),
                 }
@@ -453,6 +506,15 @@ pub fn register(reg: &mut OpRegistry) {
                 if settle > 0 {
                     s.sim.run(settle);
                     s.tick += settle;
+                    #[cfg(feature = "redstone-jit")]
+                    {
+                        s.tick_graph = None;
+                    }
+                } else {
+                    #[cfg(feature = "redstone-jit")]
+                    if toggled > 0 {
+                        s.tick_graph = None;
+                    }
                 }
                 let p_arr: Vec<[i32; 3]> = pins.iter().map(|&(x, y, z)| [x, y, z]).collect();
                 let (actual, _) = s.read_bus(&p_arr);

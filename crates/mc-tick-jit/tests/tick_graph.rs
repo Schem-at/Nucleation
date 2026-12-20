@@ -285,6 +285,45 @@ fn button_and_oscillator_clock_tick_exact() {
         }
     }
     assert!(transitions >= 6, "clock should oscillate cleanly, got {transitions} edges");
+
+    // Verify general stats(), analyze_activity(), optimize_hot_layout(), and sync_to_sim()!
+    let base_sim = build_sim(&[
+        (btn, "minecraft:stone_button[face=floor,facing=east,powered=false]"),
+        (r1, "minecraft:repeater[facing=west,delay=2,locked=false,powered=false]"),
+        (r2, "minecraft:repeater[facing=west,delay=2,locked=false,powered=false]"),
+        (lamp, "minecraft:redstone_lamp[lit=false]"),
+        (enable, "minecraft:lever[face=wall,facing=north,powered=true]"),
+        (blk, "minecraft:stone"),
+        (torch, "minecraft:redstone_wall_torch[facing=east,lit=false]"),
+        (cr1, "minecraft:repeater[facing=west,delay=2,locked=false,powered=false]"),
+        (cw1, "minecraft:redstone_wire[east=none,north=none,power=0,south=side,west=side]"),
+        (cw2, "minecraft:redstone_wire[east=none,north=side,power=0,south=side,west=none]"),
+        (cw3, "minecraft:redstone_wire[east=none,north=side,power=0,south=none,west=side]"),
+        (cw4, "minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]"),
+        (cw5, "minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]"),
+        (cw6, "minecraft:redstone_wire[east=side,north=side,power=0,south=none,west=none]"),
+        (cr2, "minecraft:repeater[facing=south,delay=2,locked=false,powered=false]"),
+    ]);
+    let tg0 = TickGraph::compile(&base_sim).unwrap();
+    let st = tg0.stats();
+    assert!(st.active_gates >= 6);
+    let act = tg0.analyze_activity(&[btn, enable], 120).unwrap();
+    assert!(act.dominant_clock_period_ticks.is_some());
+    assert!(act.unique_gates_toggled >= 5);
+
+    let mut tg_hot = tg0.optimize_hot_layout(&[btn, enable], 60).unwrap();
+    tg_hot.use_block(btn).unwrap();
+    tg_hot.use_block(enable).unwrap();
+    tg_hot.run(80);
+    for &p in &probes {
+        assert_eq!(tg_hot.read_pos(p).unwrap(), sim_gate_output(&sim, p));
+    }
+    let mut synced_sim = base_sim;
+    let changed = tg_hot.sync_to_sim(&mut synced_sim);
+    assert!(changed > 0);
+    for &p in &probes {
+        assert_eq!(sim_gate_output(&synced_sim, p), sim_gate_output(&sim, p));
+    }
 }
 
 #[cfg(feature = "gpu")]

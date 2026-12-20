@@ -24,7 +24,9 @@ pub mod tick_graph;
 pub mod wgsl;
 #[cfg(feature = "native")]
 pub use native::Native;
-pub use tick_graph::{GateRef, TickEdge, TickGraph, TickNode, TickNodeKind};
+pub use tick_graph::{
+    ActivityReport, GateRef, TickEdge, TickGraph, TickGraphStats, TickNode, TickNodeKind,
+};
 pub use wgsl::{WgslKernel, WgslMode, WgslProgram};
 
 use mc_tick::{Pos, Simulation};

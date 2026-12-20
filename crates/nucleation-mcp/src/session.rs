@@ -110,6 +110,11 @@ impl HdlBoardState {
 pub struct LiveSimState {
     #[cfg(feature = "redstone-jit")]
     pub(crate) compiled: crate::domains::sim::jit::Cache,
+    /// Lazily compiled static `TickGraph` for ~1M ticks/s fast-stepping & analysis
+    /// on piston/observer/entity-free circuits. Kept in sync with `use_block` pokes
+    /// and invalidated on `set_block` or vanilla `mc-tick` steps.
+    #[cfg(feature = "redstone-jit")]
+    pub tick_graph: Option<mc_tick_jit::TickGraph>,
     pub sim: Simulation,
     pub offset: (i32, i32, i32),
     pub tick: u64,
@@ -412,6 +417,8 @@ impl LiveSimState {
         Self {
             #[cfg(feature = "redstone-jit")]
             compiled: Default::default(),
+            #[cfg(feature = "redstone-jit")]
+            tick_graph: None,
             sim,
             offset,
             tick: 0,
