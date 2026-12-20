@@ -3,12 +3,16 @@ import type {
   BlockProbeResult,
   ChunkBlocksResponse,
   ChunksIndexResponse,
+  DaemonConfig,
+  DaemonConfigResponse,
+  DaemonConfigSaveResponse,
   DaemonStatus,
   DrcResponse,
   LineageResponse,
   ProjectNote,
   ServerStats,
   ToolCallRecord,
+  UpdateCheckResponse,
   WorkspaceEvent,
   WorkspaceImportResponse,
   WorkspaceSummary,
@@ -69,6 +73,28 @@ export async function listWorkspaces(): Promise<WorkspaceSummary[]> {
 
 export async function getDaemonStatus(): Promise<DaemonStatus> {
   return fetchJson<DaemonStatus>("/api/daemon");
+}
+
+export async function getDaemonConfig(): Promise<DaemonConfigResponse> {
+  return fetchJson<DaemonConfigResponse>("/api/daemon/config");
+}
+
+export async function saveDaemonConfig(config: DaemonConfig): Promise<DaemonConfigSaveResponse> {
+  return fetchJson<DaemonConfigSaveResponse>("/api/daemon/config", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(config),
+  });
+}
+
+export async function checkDaemonUpdate(): Promise<UpdateCheckResponse> {
+  return fetchJson<UpdateCheckResponse>("/api/daemon/update-check");
+}
+
+export async function shutdownDaemon(): Promise<{ status: string; pid: number }> {
+  return fetchJson<{ status: string; pid: number }>("/api/daemon/shutdown", {
+    method: "POST",
+  });
 }
 
 export async function deleteWorkspace(workspaceId: string): Promise<{ closed: string }> {

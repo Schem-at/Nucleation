@@ -25,13 +25,15 @@ param(
     [switch]$NoUi,
     [switch]$NoPath,
     [switch]$Service,
-    [switch]$Start
+    [switch]$Start,
+    [switch]$Tray
 )
 
 $ErrorActionPreference = "Stop"
 $RepoSlug = "Schem-at/Nucleation"
 $RepoUrl = "https://github.com/$RepoSlug.git"
 $TaskName = "NucleationDaemon"
+$TrayTaskName = "NucleationTray"
 
 function Write-Info([string]$Msg) { Write-Host "==> $Msg" -ForegroundColor Cyan }
 function Write-Ok([string]$Msg)   { Write-Host " [ok] $Msg" -ForegroundColor Green }
@@ -71,13 +73,18 @@ foreach ($d in @($WorkDir, $BinDir, $StateDir, $LogsDir, $ExportsDir, $LibraryDi
     New-Item -ItemType Directory -Force -Path $d | Out-Null
 }
 
-# Stop running daemon before upgrading binaries
+# Stop running daemon and tray icon before upgrading binaries
 $McpExe = Join-Path $BinDir "nucleation-mcp.exe"
 $DaemonJson = Join-Path $WorkDir "daemon.json"
 if ((Test-Path $McpExe) -and (Test-Path $DaemonJson)) {
     Write-Info "Stopping running daemon before upgrading binaries"
     try { & $McpExe daemon stop --work-dir $WorkDir | Out-Null } catch {}
 }
+try {
+    Get-Process -Name "nucleation-mcp" -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -ieq $McpExe } |
+        Stop-Process -Force -ErrorAction SilentlyContinue
+} catch {}
 
 $TempDir = $null
 function Cleanup-Temp {
@@ -256,7 +263,7 @@ try {
     }
 
     if ($Service) {
-        Write-Info "Registering Windows Scheduled Task ($TaskName) at user logon"
+        Write-Info "Registering Windows Scheduled Tasks ($TaskName + $TrayTaskName) at user logon"
         $action = New-ScheduledTaskAction -Execute $McpExe `
             -Argument "daemon start --work-dir `"$WorkDir`" --addr $Addr"
         $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
@@ -264,9 +271,20 @@ try {
         Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null
         Start-ScheduledTask -TaskName $TaskName
         Write-Ok "Registered & started Scheduled Task '$TaskName'"
+
+        $trayAction = New-ScheduledTaskAction -Execute "powershell.exe" `
+            -Argument "-NoProfile -WindowStyle Hidden -Command `"& '$McpExe' tray --work-dir '$WorkDir'`""
+        Register-ScheduledTask -TaskName $TrayTaskName -Action $trayAction -Trigger $trigger -Settings $settings -Force | Out-Null
+        Start-ScheduledTask -TaskName $TrayTaskName
+        Write-Ok "Registered & started system tray Scheduled Task '$TrayTaskName'"
     } elseif ($Start) {
         Write-Info "Starting Nucleation background daemon"
         & $McpExe daemon start --work-dir $WorkDir --addr $Addr
+    }
+
+    if ($Tray -and (-not $Service)) {
+        Write-Info "Launching Windows system tray icon"
+        & $McpExe tray --work-dir $WorkDir --background
     }
 
     Write-Host ""
@@ -277,10 +295,12 @@ try {
     Write-Host "  Uninstaller: $(Join-Path $WorkDir 'uninstall.ps1')"
     Write-Host ""
     Write-Host "Quick start (open a new terminal if PATH wasn't reloaded):"
-    Write-Host "  nucleation-mcp daemon start --open   # launch daemon + Studio Windows Overview"
-    Write-Host "  nucleation-mcp daemon status         # view health, workfolder & open windows"
-    Write-Host "  nucleation-mcp daemon windows        # list all workspaces & direct URLs"
-    Write-Host "  nucleation-mcp daemon stop           # gracefully flush state & stop"
+    Write-Host "  nucleation-mcp daemon start --open     # launch daemon + Studio Windows Overview"
+    Write-Host "  nucleation-mcp tray --start -d         # launch Windows system tray icon + daemon"
+    Write-Host "  nucleation-mcp daemon status           # view health, workfolder & open windows"
+    Write-Host "  nucleation-mcp daemon windows          # list all workspaces & direct URLs"
+    Write-Host "  nucleation-mcp update                  # update to the latest GitHub Release"
+    Write-Host "  nucleation-mcp daemon stop             # gracefully flush state & stop"
 } finally {
     Cleanup-Temp
 }

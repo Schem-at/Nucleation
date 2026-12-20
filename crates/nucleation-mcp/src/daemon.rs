@@ -101,6 +101,14 @@ pub fn run_daemon_cli(cmd: &str, args: Vec<String>) -> Result<(), String> {
         "open" => cmd_open(&wf, opts.positional.first().map(String::as_str)),
         "config" => cmd_config(&wf, &opts),
         "update" | "upgrade" => cmd_update(&wf, &opts),
+        "tray" => {
+            let mut tray_args = Vec::new();
+            if let Some(wd) = opts.work_dir {
+                tray_args.push("--work-dir".into());
+                tray_args.push(wd.display().to_string());
+            }
+            crate::tray::run_tray_cli(tray_args)
+        }
         other => Err(format!(
             "unknown daemon command {other:?}; run `nucleation-mcp daemon --help`"
         )),
@@ -859,7 +867,7 @@ fn fetch_release_json(version: Option<&str>) -> Result<Value, String> {
     serde_json::from_slice(&out.stdout).map_err(|e| format!("parse GitHub Release JSON: {e}"))
 }
 
-fn read_installed_version(wf: &WorkFolder) -> String {
+pub(crate) fn read_installed_version(wf: &WorkFolder) -> String {
     std::fs::read_to_string(wf.root().join("version.txt"))
         .ok()
         .map(|s| s.trim().to_string())
@@ -867,11 +875,12 @@ fn read_installed_version(wf: &WorkFolder) -> String {
         .unwrap_or_else(|| format!("v{}", env!("CARGO_PKG_VERSION")))
 }
 
-fn cmd_update(wf: &WorkFolder, opts: &DaemonCliOpts) -> Result<(), String> {
-    wf.ensure_dirs()?;
+/// Query GitHub Releases for the latest (or specified) release metadata and compare
+/// against the locally installed version in `<workfolder>/version.txt`.
+pub fn check_github_release(wf: &WorkFolder, version: Option<&str>) -> Result<Value, String> {
     let installed = read_installed_version(wf);
     let asset_name = platform_asset_name()?;
-    let release = fetch_release_json(opts.version.as_deref())?;
+    let release = fetch_release_json(version)?;
     let tag = release
         .get("tag_name")
         .and_then(Value::as_str)
@@ -893,23 +902,33 @@ fn cmd_update(wf: &WorkFolder, opts: &DaemonCliOpts) -> Result<(), String> {
         })
         .and_then(|a| a.get("browser_download_url").and_then(Value::as_str))
         .map(ToOwned::to_owned);
-
     let up_to_date = installed == tag;
+    Ok(json!({
+        "installed": installed,
+        "latest": tag,
+        "upToDate": up_to_date,
+        "asset": asset_name,
+        "prebuiltAvailable": download_url.is_some(),
+        "downloadUrl": download_url,
+        "releaseUrl": html_url
+    }))
+}
+
+fn cmd_update(wf: &WorkFolder, opts: &DaemonCliOpts) -> Result<(), String> {
+    wf.ensure_dirs()?;
+    let info = check_github_release(wf, opts.version.as_deref())?;
+    let installed = info["installed"].as_str().unwrap_or("");
+    let tag = info["latest"].as_str().unwrap_or("").to_string();
+    let html_url = info["releaseUrl"].as_str().unwrap_or("");
+    let asset_name = info["asset"].as_str().unwrap_or("").to_string();
+    let download_url = info["downloadUrl"].as_str().map(ToOwned::to_owned);
+    let up_to_date = info["upToDate"].as_bool().unwrap_or(false);
 
     if opts.check_only {
         if opts.json_output {
             println!(
                 "{}",
-                serde_json::to_string_pretty(&json!({
-                    "installed": installed,
-                    "latest": tag,
-                    "upToDate": up_to_date,
-                    "asset": asset_name,
-                    "prebuiltAvailable": download_url.is_some(),
-                    "downloadUrl": download_url,
-                    "releaseUrl": html_url
-                }))
-                .map_err(|e| e.to_string())?
+                serde_json::to_string_pretty(&info).map_err(|e| e.to_string())?
             );
         } else {
             println!("Installed : {installed}");

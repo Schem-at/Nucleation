@@ -66,6 +66,56 @@ async fn daemon_http_endpoints_and_graceful_shutdown_persist_workfolder() {
     assert_eq!(daemon["exportsDir"], wf.exports_dir().display().to_string());
     assert_eq!(daemon["libraryDir"], wf.library_dir().display().to_string());
     assert_eq!(daemon["canShutdown"], true);
+    assert!(daemon["installedVersion"].as_str().is_some_and(|s| !s.is_empty()));
+
+    // 2b. GET /api/daemon/config and POST /api/daemon/config persist settings + validate input
+    let (status, body) = tokio::task::spawn_blocking({
+        let a = addr_str.clone();
+        move || http_request_local(&a, "GET", "/api/daemon/config")
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(status, 200, "{body}");
+    let cfg_get: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(cfg_get["persistent"], true);
+
+    let post_cfg = |a: String, payload: &'static str| {
+        tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Write};
+            let mut s = std::net::TcpStream::connect(&a).unwrap();
+            let req = format!(
+                "POST /api/daemon/config HTTP/1.1\r\nHost: {a}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{payload}",
+                payload.len()
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let mut buf = String::new();
+            s.read_to_string(&mut buf).unwrap();
+            buf
+        })
+    };
+
+    let ok_save = post_cfg(
+        addr_str.clone(),
+        r#"{"addr":"127.0.0.1:2599","exposure":"flat","toolsets":["core","hdl"]}"#,
+    )
+    .await
+    .unwrap();
+    assert!(ok_save.starts_with("HTTP/1.1 200"), "{ok_save}");
+    let saved_cfg = wf.load_config().unwrap();
+    assert_eq!(saved_cfg.addr.as_deref(), Some("127.0.0.1:2599"));
+    assert_eq!(saved_cfg.exposure.as_deref(), Some("flat"));
+    assert_eq!(saved_cfg.toolsets, vec!["core".to_string(), "hdl".to_string()]);
+
+    let bad_save = post_cfg(addr_str.clone(), r#"{"addr":"not-an-addr"}"#)
+        .await
+        .unwrap();
+    assert!(bad_save.starts_with("HTTP/1.1 400"), "{bad_save}");
+
+    let bad_exp = post_cfg(addr_str.clone(), r#"{"exposure":"bogus"}"#)
+        .await
+        .unwrap();
+    assert!(bad_exp.starts_with("HTTP/1.1 400"), "{bad_exp}");
 
     // 3. POST /api/workspaces creates a window, DELETE closes it
     let created_resp = tokio::task::spawn_blocking({
@@ -185,6 +235,12 @@ fn daemon_cli_start_status_windows_config_and_stop() {
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(!tmp.join("daemon.json").exists());
+
+    // 6. tray --help works without launching a GUI loop
+    let out = Command::new(bin).args(["tray", "--help"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let help = String::from_utf8_lossy(&out.stdout);
+    assert!(help.contains("nucleation-mcp tray"), "{help}");
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

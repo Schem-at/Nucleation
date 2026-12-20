@@ -315,10 +315,15 @@ async fn handle_http(
             let url = addr.as_ref().map(|a| format!("http://{a}/"));
             let mcp_url = addr.as_ref().map(|a| format!("http://{a}/mcp"));
             let wf = opts.work_dir.as_ref().map(crate::workfolder::WorkFolder::new);
+            let installed_version = wf
+                .as_ref()
+                .map(crate::daemon::read_installed_version)
+                .unwrap_or_else(|| format!("v{}", env!("CARGO_PKG_VERSION")));
             let body = json!({
                 "status": "running",
                 "pid": std::process::id(),
                 "version": env!("CARGO_PKG_VERSION"),
+                "installedVersion": installed_version,
                 "addr": addr,
                 "url": url,
                 "mcpUrl": mcp_url,
@@ -335,6 +340,129 @@ async fn handle_http(
             })
             .to_string();
             Ok(json_response(StatusCode::OK, body, None))
+        }
+        (Method::GET, "/api/daemon/config") => {
+            let Some(wf) = opts.work_dir.as_ref().map(crate::workfolder::WorkFolder::new) else {
+                return Ok(json_response(
+                    StatusCode::OK,
+                    json!({
+                        "persistent": false,
+                        "workDir": null,
+                        "config": crate::workfolder::WorkFolderConfig::default()
+                    })
+                    .to_string(),
+                    None,
+                ));
+            };
+            match wf.load_config() {
+                Ok(cfg) => Ok(json_response(
+                    StatusCode::OK,
+                    json!({
+                        "persistent": true,
+                        "workDir": wf.root().display().to_string(),
+                        "configPath": wf.config_path().display().to_string(),
+                        "config": cfg
+                    })
+                    .to_string(),
+                    None,
+                )),
+                Err(e) => Ok(json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": e }).to_string(),
+                    None,
+                )),
+            }
+        }
+        (Method::POST, "/api/daemon/config") => {
+            let Some(wf) = opts.work_dir.as_ref().map(crate::workfolder::WorkFolder::new) else {
+                return Ok(json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": "server is running in ephemeral mode without a workfolder" })
+                        .to_string(),
+                    None,
+                ));
+            };
+            let bytes = match read_body_limited(req.into_body(), 256 * 1024).await {
+                Ok(b) => b,
+                Err((status, msg)) => {
+                    return Ok(json_response(status, json!({ "error": msg }).to_string(), None));
+                }
+            };
+            let cfg: crate::workfolder::WorkFolderConfig = match serde_json::from_slice(&bytes) {
+                Ok(c) => c,
+                Err(e) => {
+                    return Ok(json_response(
+                        StatusCode::BAD_REQUEST,
+                        json!({ "error": format!("invalid config JSON: {e}") }).to_string(),
+                        None,
+                    ));
+                }
+            };
+            if let Some(addr) = &cfg.addr {
+                if addr.parse::<SocketAddr>().is_err() {
+                    return Ok(json_response(
+                        StatusCode::BAD_REQUEST,
+                        json!({ "error": format!("invalid bind address {addr:?}") }).to_string(),
+                        None,
+                    ));
+                }
+            }
+            if let Some(exp) = &cfg.exposure {
+                if let Err(e) = crate::ExposureMode::parse(exp) {
+                    return Ok(json_response(
+                        StatusCode::BAD_REQUEST,
+                        json!({ "error": e }).to_string(),
+                        None,
+                    ));
+                }
+            }
+            match wf.save_config(&cfg) {
+                Ok(()) => Ok(json_response(
+                    StatusCode::OK,
+                    json!({
+                        "saved": true,
+                        "restartRequired": true,
+                        "configPath": wf.config_path().display().to_string(),
+                        "config": cfg
+                    })
+                    .to_string(),
+                    None,
+                )),
+                Err(e) => Ok(json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": e }).to_string(),
+                    None,
+                )),
+            }
+        }
+        (Method::GET, "/api/daemon/update-check") => {
+            let wf = opts
+                .work_dir
+                .as_ref()
+                .map(crate::workfolder::WorkFolder::new)
+                .or_else(|| crate::workfolder::WorkFolder::resolve(None).ok());
+            let Some(wf) = wf else {
+                return Ok(json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": "no workfolder configured" }).to_string(),
+                    None,
+                ));
+            };
+            let res = tokio::task::spawn_blocking(move || crate::daemon::check_github_release(&wf, None))
+                .await;
+            match res {
+                Ok(Ok(info)) => Ok(json_response(StatusCode::OK, info.to_string(), None)),
+                Ok(Err(e)) => Ok(json_response(
+                    StatusCode::BAD_GATEWAY,
+                    json!({ "error": e }).to_string(),
+                    None,
+                )),
+                Err(e) => Ok(json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": format!("update check task failed: {e}") }).to_string(),
+                    None,
+                )),
+            }
         }
         (Method::POST, "/api/daemon/shutdown") => {
             if let Err(e) = server.sessions.persist_state() {

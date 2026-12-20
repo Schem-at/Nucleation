@@ -22,6 +22,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $TaskName = "NucleationDaemon"
+$TrayTaskName = "NucleationTray"
 
 function Write-Info([string]$Msg) { Write-Host "==> $Msg" -ForegroundColor Cyan }
 function Write-Ok([string]$Msg)   { Write-Host " [ok] $Msg" -ForegroundColor Green }
@@ -38,22 +39,29 @@ $BinDir = Join-Path $WorkDir "bin"
 $UiDir = Join-Path $WorkDir "ui"
 $McpExe = Join-Path $BinDir "nucleation-mcp.exe"
 
-# 1. Remove Windows Scheduled Task if registered
-try {
-    $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-    if ($task) {
-        Write-Info "Removing Scheduled Task '$TaskName'"
-        Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
-        Write-Ok "Removed Scheduled Task '$TaskName'"
-    }
-} catch {}
+# 1. Remove Windows Scheduled Tasks (daemon + tray) if registered
+foreach ($tName in @($TrayTaskName, $TaskName)) {
+    try {
+        $task = Get-ScheduledTask -TaskName $tName -ErrorAction SilentlyContinue
+        if ($task) {
+            Write-Info "Removing Scheduled Task '$tName'"
+            Stop-ScheduledTask -TaskName $tName -ErrorAction SilentlyContinue
+            Unregister-ScheduledTask -TaskName $tName -Confirm:$false
+            Write-Ok "Removed Scheduled Task '$tName'"
+        }
+    } catch {}
+}
 
-# 2. Gracefully stop running daemon
+# 2. Gracefully stop running daemon & tray icon
 if ((Test-Path $McpExe) -and (Test-Path (Join-Path $WorkDir "daemon.json"))) {
     Write-Info "Stopping running Nucleation daemon"
     try { & $McpExe daemon stop --work-dir $WorkDir | Out-Null } catch {}
 }
+try {
+    Get-Process -Name "nucleation-mcp" -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -ieq $McpExe } |
+        Stop-Process -Force -ErrorAction SilentlyContinue
+} catch {}
 Remove-Item -Force -Path (Join-Path $WorkDir "daemon.json") -ErrorAction SilentlyContinue
 
 # 3. Remove binaries and Studio UI

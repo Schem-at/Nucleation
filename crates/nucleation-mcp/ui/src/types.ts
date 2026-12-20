@@ -2,6 +2,7 @@ export interface DaemonStatus {
   status: string;
   pid: number;
   version: string;
+  installedVersion?: string;
   addr: string | null;
   url: string | null;
   mcpUrl: string | null;
@@ -15,6 +16,37 @@ export interface DaemonStatus {
   workspaces: number;
   activeTasks: number;
   canShutdown: boolean;
+}
+
+export interface DaemonConfig {
+  addr?: string | null;
+  pack_path?: string | null;
+  ui_dir?: string | null;
+  exposure?: string | null;
+  toolsets?: string[];
+}
+
+export interface DaemonConfigResponse {
+  persistent: boolean;
+  workDir: string | null;
+  configPath: string | null;
+  config: DaemonConfig;
+}
+
+export interface DaemonConfigSaveResponse {
+  saved: boolean;
+  restartRequired: boolean;
+  configPath: string;
+  config: DaemonConfig;
+}
+
+export interface UpdateCheckResponse {
+  installed: string;
+  latest: string;
+  update_available: boolean;
+  release_url?: string;
+  asset?: string;
+  asset_url?: string | null;
 }
 
 export interface WorkspaceBounds {

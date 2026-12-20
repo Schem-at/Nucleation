@@ -19,8 +19,8 @@ Everything is stored in one fixed Nucleation workfolder (`~/.nucleation` by defa
 **macOS & Linux:**
 ```sh
 # From this repo (builds release binaries + Studio UI, updates PATH, saves config.json):
-./scripts/install.sh --start
-# Or install as a native OS background service (launchd / systemd --user):
+./scripts/install.sh --start --tray
+# Or install as a native OS background service (launchd + menu bar icon on macOS, systemd --user on Linux):
 ./scripts/install.sh --service
 # Uninstall (preserves workspaces/exports/library by default; pass --purge to wipe everything):
 ~/.nucleation/uninstall.sh
@@ -29,15 +29,16 @@ Everything is stored in one fixed Nucleation workfolder (`~/.nucleation` by defa
 **Windows (PowerShell):**
 ```powershell
 # From this repo (updates User PATH & NUCLEATION_HOME without Administrator):
-.\scripts\install.ps1 -Start
-# Or register a user-logon Scheduled Task:
+.\scripts\install.ps1 -Start -Tray
+# Or register user-logon Scheduled Tasks (daemon + system tray icon):
 .\scripts\install.ps1 -Service
 # Uninstall (preserves user data by default; pass -Purge to wipe everything):
 & "$env:USERPROFILE\.nucleation\uninstall.ps1"
 ```
 
-## Daemon CLI & Windows Overview
+## Daemon CLI, Menu Bar / Tray Icon & Windows Overview
 ```sh
+nucleation-mcp tray --start -d       # macOS menu bar icon / Windows system tray icon (+ start daemon)
 nucleation-mcp daemon start --open   # start background daemon + open Studio Windows Overview
 nucleation-mcp daemon status         # health, PID, workfolder paths, and open windows table
 nucleation-mcp daemon windows        # list all workspaces with direct Studio URLs
@@ -48,6 +49,8 @@ nucleation-mcp update                # download latest GitHub Release bundle & r
 nucleation-mcp daemon restart        # flush state & restart
 nucleation-mcp daemon stop           # graceful flush & shutdown
 ```
+
+The native macOS menu bar (`NSStatusItem`, monochrome Retina template icon, no Dock icon) and Windows system tray companion shows live daemon state, installed version, uptime, open windows submenu, one-click Studio/Settings/Workfolder/Logs access, copy MCP endpoint, GitHub Release update check & install, and start/stop/restart controls.
 
 ## Quickstart
 
@@ -61,8 +64,9 @@ Pass `--ephemeral` for an in-memory throwaway server without touching `~/.nuclea
 
 ### HTTP Workbench & Streaming Endpoints
 - **Studio Windows Overview:** `GET http://127.0.0.1:2565/?view=overview`
+- **Studio Settings:** `GET http://127.0.0.1:2565/?view=settings`
 - **Studio 3D Viewport:** `GET http://127.0.0.1:2565/?workspace={id}`
-- **Daemon metadata & graceful shutdown:** `GET /api/daemon`, `POST /api/daemon/shutdown`
+- **Daemon metadata, settings & updates:** `GET /api/daemon`, `GET/POST /api/daemon/config`, `GET /api/daemon/update-check`, `POST /api/daemon/shutdown`
 - **Create / close workspace window:** `POST /api/workspaces`, `DELETE /api/workspaces/{id}`
 - **MCP Streamable HTTP endpoint:** `POST/GET/DELETE http://127.0.0.1:2565/mcp` (pass `X-Agent-Id: <name>` to tag multi-agent calls)
 - **Live SSE event stream:** `GET http://127.0.0.1:2565/events`

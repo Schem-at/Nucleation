@@ -25,6 +25,7 @@ import {
 import { InspectorDock, type DockTab } from "./components/InspectorDock";
 import { NucleationMark } from "./components/NucleationMark";
 import { ProgressiveViewport } from "./components/ProgressiveViewport";
+import { SettingsView } from "./components/SettingsView";
 import { WindowsOverview } from "./components/WindowsOverview";
 import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
 import { WorkspacePanels } from "./components/WorkspacePanels";
@@ -58,9 +59,11 @@ export function App() {
   const [connected, setConnected] = useState(false);
   const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(() => new URLSearchParams(location.search).get("workspace"));
-  const [viewMode, setViewMode] = useState<"workspace" | "overview">(() => {
+  const [viewMode, setViewMode] = useState<"workspace" | "overview" | "settings">(() => {
     const params = new URLSearchParams(location.search);
-    if (params.get("view") === "overview") return "overview";
+    const v = params.get("view");
+    if (v === "overview") return "overview";
+    if (v === "settings") return "settings";
     return "workspace";
   });
   const [daemon, setDaemon] = useState<DaemonStatus | null>(null);
@@ -399,12 +402,12 @@ export function App() {
     }
   };
 
-  const handleSwitchView = (next: "workspace" | "overview") => {
+  const handleSwitchView = (next: "workspace" | "overview" | "settings") => {
     setViewMode(next);
     try {
       const url = new URL(window.location.href);
-      if (next === "overview") {
-        url.searchParams.set("view", "overview");
+      if (next === "overview" || next === "settings") {
+        url.searchParams.set("view", next);
       } else {
         url.searchParams.delete("view");
         if (selectedId) url.searchParams.set("workspace", selectedId);
@@ -488,6 +491,14 @@ export function App() {
               title="3D Workspace Viewport"
             >
               Viewport
+            </button>
+            <button
+              type="button"
+              className={`nuc-seg-btn ${viewMode === "settings" ? "active" : ""}`}
+              onClick={() => handleSwitchView("settings")}
+              title="Daemon Settings, Workfolder & Updates"
+            >
+              Settings
             </button>
           </div>
           {selectedWs && (
@@ -608,6 +619,13 @@ export function App() {
           onImportFile={handleImportFile}
           onRefresh={() => void refreshMetadata()}
           onCopyPath={handleCopyPath}
+        />
+      ) : viewMode === "settings" ? (
+        <SettingsView
+          daemon={daemon}
+          onCopy={handleCopyPath}
+          onToast={showToast}
+          onRefresh={() => void refreshMetadata()}
         />
       ) : (
         <>

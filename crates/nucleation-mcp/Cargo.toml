@@ -37,11 +37,17 @@ http-body-util = { version = "0.1", optional = true }
 http = { version = "1", optional = true }
 bytes = { version = "1", optional = true }
 
+# Native macOS menu bar & Windows system tray companion (omitted on Linux to keep headless CI GTK-free)
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+tray-icon = { version = "0.28.0", default-features = false, optional = true }
+winit = { version = "0.30", optional = true }
+
 [features]
 live-wire-plans = ["mc-tick/live-wire-plans"]
 redstone-jit = ["dep:mc-tick-jit", "live-wire-plans"]
-default = ["code-js", "http", "render", "mesh", "redstone-jit"]
+default = ["code-js", "http", "render", "mesh", "redstone-jit", "tray"]
 code-js = ["dep:rquickjs"]
 http = ["dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:http", "dep:bytes"]
 mesh = ["nucleation/meshing"]
 render = ["mesh", "nucleation/rendering"]
+tray = ["dep:tray-icon", "dep:winit"]

@@ -21,6 +21,7 @@ pub mod session;
 pub mod skills;
 pub mod tasks;
 pub mod transport;
+pub mod tray;
 pub mod workfolder;
 
 pub use protocol::ExposureMode;
@@ -42,6 +43,7 @@ DAEMON COMMANDS (also available via `nucleation-mcp daemon <CMD>`):
   daemon open [WORKSPACE] Open Studio Windows Overview (or a workspace) in browser
   daemon config [OPTS]    View or update <workfolder>/config.json defaults
   daemon update [OPTS]    Update binaries & Studio UI from GitHub Releases (--check / --version / --from-source)
+  tray [OPTS]             Launch native macOS menu bar / Windows system tray companion (--start / --background)
 
 DIRECT SERVER OPTIONS (stdio by default, or --http for foreground server):
   --http [ADDR]           Serve Streamable HTTP + SSE + Live UI on ADDR (default: 127.0.0.1:2565)
@@ -71,6 +73,9 @@ pub fn cli_main(args: impl Iterator<Item = String>) -> Result<(), String> {
             "start" | "stop" | "restart" | "status" | "windows" | "logs" | "open" | "config"
             | "update" | "upgrade" => {
                 return daemon::run_daemon_cli(first, args_vec[1..].to_vec());
+            }
+            "tray" => {
+                return tray::run_tray_cli(args_vec[1..].to_vec());
             }
             _ => {}
         }

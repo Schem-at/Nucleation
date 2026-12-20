@@ -10,6 +10,7 @@
 set -euo pipefail
 
 LAUNCHD_LABEL="dev.nucleation.daemon"
+LAUNCHD_TRAY_LABEL="dev.nucleation.tray"
 SYSTEMD_UNIT="nucleation-daemon.service"
 
 WORK_DIR="${NUCLEATION_HOME:-$HOME/.nucleation}"
@@ -66,15 +67,18 @@ fi
 
 OS="$(uname -s)"
 
-# 1. Unload and remove native OS background service if installed
+# 1. Unload and remove native OS background service (and macOS menu bar icon) if installed
 if [ "$OS" = "Darwin" ]; then
-  PLIST="$HOME/Library/LaunchAgents/${LAUNCHD_LABEL}.plist"
-  if [ -f "$PLIST" ]; then
-    info "Unloading macOS LaunchAgent ($PLIST)"
-    launchctl unload "$PLIST" 2>/dev/null || true
-    rm -f "$PLIST"
-    ok "Removed LaunchAgent"
-  fi
+  for lbl in "$LAUNCHD_TRAY_LABEL" "$LAUNCHD_LABEL"; do
+    PLIST="$HOME/Library/LaunchAgents/${lbl}.plist"
+    if [ -f "$PLIST" ]; then
+      info "Unloading macOS LaunchAgent ($PLIST)"
+      launchctl unload "$PLIST" 2>/dev/null || true
+      rm -f "$PLIST"
+      ok "Removed LaunchAgent ($lbl)"
+    fi
+  done
+  pkill -f "$WORK_DIR/bin/nucleation-mcp tray" 2>/dev/null || true
 elif [ "$OS" = "Linux" ]; then
   UNIT="$HOME/.config/systemd/user/${SYSTEMD_UNIT}"
   if [ -f "$UNIT" ]; then

@@ -21,6 +21,7 @@ set -euo pipefail
 REPO_SLUG="Schem-at/Nucleation"
 REPO_URL="https://github.com/${REPO_SLUG}.git"
 LAUNCHD_LABEL="dev.nucleation.daemon"
+LAUNCHD_TRAY_LABEL="dev.nucleation.tray"
 SYSTEMD_UNIT="nucleation-daemon.service"
 
 WORK_DIR="${NUCLEATION_HOME:-$HOME/.nucleation}"
@@ -32,6 +33,7 @@ INSTALL_UI=1
 MODIFY_PATH=1
 INSTALL_SERVICE=0
 START_DAEMON=0
+START_TRAY=0
 SKIP_BUILD=0
 SOURCE_DIR=""
 
@@ -65,8 +67,9 @@ OPTIONS:
   --no-cli           Install nucleation-mcp only (skip building/installing `nucleation` CLI)
   --no-ui            Skip building/installing Studio Web UI assets
   --no-path          Do not modify shell rc files (~/.zshrc, ~/.bashrc, etc.)
-  --service          Install & start native OS background service (launchd on macOS, systemd --user on Linux)
+  --service          Install & start native OS background service (launchd + menu bar icon on macOS, systemd --user on Linux)
   --start            Start the background daemon right after installing
+  --tray             Launch the macOS menu bar icon right after installing
   -h, --help         Show this help message
 EOF
 }
@@ -84,6 +87,7 @@ while [ $# -gt 0 ]; do
     --no-path)      MODIFY_PATH=0; shift ;;
     --service)      INSTALL_SERVICE=1; shift ;;
     --start)        START_DAEMON=1; shift ;;
+    --tray)         START_TRAY=1; shift ;;
     -h|--help)      usage; exit 0 ;;
     *)              die "Unknown option: $1 (pass --help)" ;;
   esac
@@ -133,10 +137,13 @@ LIBRARY_DIR="$WORK_DIR/library"
 info "Preparing Nucleation workfolder at $WORK_DIR"
 mkdir -p "$BIN_DIR" "$STATE_DIR" "$LOGS_DIR" "$EXPORTS_DIR" "$LIBRARY_DIR"
 
-# Stop running daemon gracefully before replacing binaries
+# Stop running daemon and menu bar icon gracefully before replacing binaries
 if [ -x "$BIN_DIR/nucleation-mcp" ] && [ -f "$WORK_DIR/daemon.json" ]; then
   info "Stopping running daemon before upgrading binaries"
   "$BIN_DIR/nucleation-mcp" daemon stop --work-dir "$WORK_DIR" || true
+fi
+if [ "$OS_TAG" = "macos" ]; then
+  pkill -f "$BIN_DIR/nucleation-mcp tray" 2>/dev/null || true
 fi
 
 TEMP_DIR=""
@@ -343,6 +350,36 @@ EOF
     launchctl unload "$plist" 2>/dev/null || true
     launchctl load -w "$plist"
     ok "Installed & loaded macOS LaunchAgent ($plist)"
+
+    local tray_plist="$HOME/Library/LaunchAgents/${LAUNCHD_TRAY_LABEL}.plist"
+    cat > "$tray_plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${LAUNCHD_TRAY_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${BIN_DIR}/nucleation-mcp</string>
+    <string>tray</string>
+    <string>--work-dir</string>
+    <string>${WORK_DIR}</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>${LOGS_DIR}/tray.log</string>
+  <key>StandardErrorPath</key>
+  <string>${LOGS_DIR}/tray.log</string>
+</dict>
+</plist>
+EOF
+    launchctl unload "$tray_plist" 2>/dev/null || true
+    launchctl load -w "$tray_plist"
+    ok "Installed & loaded macOS menu bar LaunchAgent ($tray_plist)"
   elif [ "$OS_TAG" = "linux" ]; then
     command -v systemctl >/dev/null 2>&1 || die "systemctl not found for --service on Linux"
     local unit_dir="$HOME/.config/systemd/user"
@@ -378,13 +415,24 @@ elif [ "$START_DAEMON" -eq 1 ]; then
   "$BIN_DIR/nucleation-mcp" daemon start --work-dir "$WORK_DIR" --addr "$ADDR"
 fi
 
+if [ "$START_TRAY" -eq 1 ] && [ "$INSTALL_SERVICE" -eq 0 ]; then
+  if [ "$OS_TAG" = "macos" ]; then
+    info "Launching macOS menu bar icon"
+    "$BIN_DIR/nucleation-mcp" tray --work-dir "$WORK_DIR" --background
+  else
+    warn "--tray is only supported on macOS and Windows; use Studio Overview on Linux"
+  fi
+fi
+
 printf "\n%sNucleation installed successfully!%s\n" "${C_GREEN}${C_BOLD}" "${C_RESET}"
 printf "  Workfolder : %s\n" "$WORK_DIR"
 printf "  Binaries   : %s\n" "$BIN_DIR"
 [ -f "$UI_DIR/index.html" ] && printf "  Studio UI  : %s\n" "$UI_DIR"
 printf "  Uninstaller: %s/uninstall.sh\n\n" "$WORK_DIR"
 printf "Quick start (open a new shell or run \`export PATH=\"%s:\$PATH\"\`):\n" "$BIN_DIR"
-printf "  nucleation-mcp daemon start --open   # launch daemon + Studio Windows Overview\n"
-printf "  nucleation-mcp daemon status         # view health, workfolder & open windows\n"
-printf "  nucleation-mcp daemon windows        # list all workspaces & direct URLs\n"
-printf "  nucleation-mcp daemon stop           # gracefully flush state & stop\n"
+printf "  nucleation-mcp daemon start --open     # launch daemon + Studio Windows Overview\n"
+[ "$OS_TAG" = "macos" ] && printf "  nucleation-mcp tray --start -d         # launch macOS menu bar icon + daemon\n"
+printf "  nucleation-mcp daemon status           # view health, workfolder & open windows\n"
+printf "  nucleation-mcp daemon windows          # list all workspaces & direct URLs\n"
+printf "  nucleation-mcp update                  # update to the latest GitHub Release\n"
+printf "  nucleation-mcp daemon stop             # gracefully flush state & stop\n"
