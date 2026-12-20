@@ -190,6 +190,7 @@ impl Simulation {
             // Retained, not dropped: `recorded_updates` reads through to it.
             self.upd_saved = self.upd_log.take();
         }
+        self.world.recording_updates = on;
     }
 
     /// Discard the recorded updates, leaving recording as it was.
@@ -333,11 +334,13 @@ impl Simulation {
             self.compiled_tick_bails = 0;
             self.compiled_tick_clean_ticks = 0;
             self.compiled_tick_compiles = 0;
+            self.compiled_dynamic_sources.clear();
         }
         self.timeline = None;
         self.tick = checkpoint.tick;
         self.tickers.clone_from(&checkpoint.tickers);
         self.world = checkpoint.world.clone();
+        self.world.recording_updates = self.upd_log.is_some();
         self.ticks = checkpoint.ticks.clone();
         self.fluids = checkpoint.fluids.clone();
         self.events = checkpoint.events.clone();

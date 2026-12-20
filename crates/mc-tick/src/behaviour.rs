@@ -663,13 +663,14 @@ impl<'a> TickCtx<'a> {
                 FLAG_INERT | FLAG_NO_NEIGHBOR,
             )
         };
+        let flags_slice = table.flags_slice();
         for i in *cursor as usize..6 {
             if except == Some(order[i]) {
                 omitted = 1;
                 continue;
             }
             let state = self.world.raw_states()[base.wrapping_add_signed(steps[i])];
-            let flags = table.flags_of(state);
+            let flags = flags_slice.get(state.raw() as usize).copied().unwrap_or(0);
             if flags & skip != 0 {
                 continue;
             }
@@ -879,10 +880,24 @@ impl<'a> TickCtx<'a> {
                         if air_inert && state == StateId::AIR {
                             continue;
                         }
-                        if !table.dispatch_update(state, self, pos, from, kind)
-                            && state != StateId::AIR
-                        {
-                            pump.unknown_seen.push(state);
+                        let flags = table.flags_of(state);
+                        if flags == 0 {
+                            if state != StateId::AIR {
+                                pump.unknown_seen.push(state);
+                            }
+                            continue;
+                        }
+                        match kind {
+                            UpdateKind::Neighbor => {
+                                if flags & (FLAG_INERT | FLAG_NO_NEIGHBOR) == 0 {
+                                    table.dispatch_neighbor(state, self, pos, from);
+                                }
+                            }
+                            UpdateKind::Shape => {
+                                if flags & (FLAG_INERT | FLAG_NO_SHAPE_UPDATE) == 0 {
+                                    table.dispatch_shape(state, self, pos, from);
+                                }
+                            }
                         }
                         continue;
                     }
@@ -1014,7 +1029,7 @@ impl<'a> TickCtx<'a> {
     #[cfg(feature = "live-wire-plans")]
     #[inline]
     pub(crate) fn is_recording_updates(&self) -> bool {
-        self.drain.as_ref().is_some_and(|d| d.upd_log.is_some())
+        self.world.recording_updates || self.drain.as_ref().is_some_and(|d| d.upd_log.is_some())
     }
 
     #[inline]
@@ -1851,6 +1866,9 @@ pub(crate) const FLAG_SHAPE_WATCHES_WIRE_POWER: u16 = 1 << 8;
 /// only schedules ticks based on settled signal levels (Repeater, Comparator,
 /// Torch, Lamp). Used by wire-net collapsing to prove exact vanilla equivalence.
 pub(crate) const FLAG_SIMPLE_WIRE_LISTENER: u16 = 1 << 9;
+/// Set on vanilla pistons (normal and sticky) for fast zero-allocation
+/// piston-density pre-checks in `wire_net`.
+pub(crate) const FLAG_PISTON: u16 = 1 << 10;
 
 /// Classification of a registered state for the live compiled tick engine.
 #[cfg(feature = "live-wire-plans")]
@@ -1891,6 +1909,10 @@ pub(crate) enum CompiledCellKind {
         powered: bool,
         duration: u8,
         states: crate::components::StatePair,
+    },
+    ExternalSource {
+        powered: bool,
+        current: StateId,
     },
     Boundary {
         is_piston: bool,
@@ -1943,7 +1965,7 @@ impl RegisteredBehaviour {
 /// Lookup is a flat `Vec` index rather than a map: it happens on every event of
 /// every tick, and this is the hot path.
 pub struct BehaviourTable {
-    #[cfg(feature = "live-wire-plans")]
+    /// Whether any custom (non-vanilla) behaviour was registered via `register()`.
     pub(crate) has_custom: bool,
     /// Indexed by `StateId`; `None` means unregistered.
     entries: Vec<Option<RegisteredBehaviour>>,
@@ -1964,7 +1986,6 @@ impl BehaviourTable {
     /// A table with air registered inert and nothing else.
     pub fn new() -> Self {
         let mut table = Self {
-            #[cfg(feature = "live-wire-plans")]
             has_custom: false,
             entries: Vec::new(),
             flags: Vec::new(),
@@ -1977,8 +1998,7 @@ impl BehaviourTable {
 
     /// Register `behaviour` for `state`, replacing any previous entry.
     pub fn register(&mut self, state: StateId, behaviour: Box<dyn BlockBehaviour>) {
-        #[cfg(feature = "live-wire-plans")]
-        { self.has_custom = true; }
+        self.has_custom = true;
         let mut flags = FLAG_REGISTERED
             | FLAG_INDIRECT_SHAPES
             | FLAG_HAS_ON_REMOVED
@@ -2143,7 +2163,7 @@ impl BehaviourTable {
         self.register_entry(
             state,
             RegisteredBehaviour::VanillaPiston(Box::new(piston)),
-            FLAG_REGISTERED | FLAG_NO_SHAPE_UPDATE,
+            FLAG_REGISTERED | FLAG_NO_SHAPE_UPDATE | FLAG_PISTON,
         );
     }
 
@@ -2152,8 +2172,7 @@ impl BehaviourTable {
         self.flags.get(state.raw() as usize).copied().unwrap_or(0)
     }
 
-    #[cfg(feature = "live-wire-plans")]
-    #[inline]
+    #[inline(always)]
     pub(crate) fn flags_slice(&self) -> &[u16] {
         &self.flags
     }

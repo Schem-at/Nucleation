@@ -1428,19 +1428,13 @@ pub struct PoweredRail<P: PowerSource> {
 }
 
 impl<P: PowerSource> PoweredRail<P> {
+    #[inline]
     fn has_neighbor_signal(&self, ctx: &TickCtx<'_>, pos: Pos) -> bool {
-        crate::pos::ALL_DIRS.iter().any(|dir| {
-            self.power.is_powered(
-                ctx.world,
-                ctx.comparator_out,
-                pos.offset(*dir),
-                dir.opposite(),
-            )
-        })
+        self.power.has_neighbor_signal(ctx.world, ctx.comparator_out, pos)
     }
 
     /// The powered rail at `pos`, using the fast rule table when available.
-    #[inline]
+    #[inline(always)]
     fn rail_at(&self, ctx: &TickCtx<'_>, pos: Pos) -> Option<(RailShape, bool)> {
         if let Some(fast) = self.power.powered_rail_at(ctx.world, pos, self.block) {
             return fast;

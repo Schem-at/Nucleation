@@ -146,6 +146,22 @@ pub trait PowerSource: Send + Sync {
         has_signal(pos, facing) || has_signal(pos.offset(Dir::Up), Dir::Down)
     }
 
+    /// Whether any of the six neighbours of `pos` emits a signal into `pos`
+    /// (`Level.hasNeighborSignal`).
+    ///
+    /// Concrete rule tables may override this with a fused memoized two-stage
+    /// scan over a single interior reader.
+    fn has_neighbor_signal(
+        &self,
+        world: &World,
+        outs: &crate::behaviour::ComparatorOutputs,
+        pos: Pos,
+    ) -> bool {
+        crate::pos::ALL_DIRS
+            .into_iter()
+            .any(|dir| self.is_powered(world, outs, pos.offset(dir), dir.opposite()))
+    }
+
     /// Whether `pos` currently emits a signal toward `toward`.
     ///
     /// `outs` carries the comparator block-entity outputs, because a
@@ -1307,14 +1323,7 @@ impl<P: PowerSource> BlockBehaviour for Hopper<P> {
     /// `HopperBlock.checkPoweredState`: enabled tracks `!hasNeighborSignal`,
     /// written silently.
     fn on_neighbor_changed(&self, ctx: &mut TickCtx<'_>, pos: Pos, _from: Dir) {
-        let powered = crate::pos::ALL_DIRS.iter().any(|dir| {
-            self.power.is_powered(
-                ctx.world,
-                ctx.comparator_out,
-                pos.offset(*dir),
-                dir.opposite(),
-            )
-        });
+        let powered = self.power.has_neighbor_signal(ctx.world, ctx.comparator_out, pos);
         let enabled = !powered;
         if enabled != self.enabled {
             // Flag 2 still notifies observers through updateShape.
@@ -1647,15 +1656,9 @@ impl BlockBehaviour for Target {
 }
 
 impl<P: PowerSource> Dropper<P> {
+    #[inline]
     fn has_signal(&self, ctx: &TickCtx<'_>, pos: Pos) -> bool {
-        crate::pos::ALL_DIRS.iter().any(|dir| {
-            self.power.is_powered(
-                ctx.world,
-                ctx.comparator_out,
-                pos.offset(*dir),
-                dir.opposite(),
-            )
-        })
+        self.power.has_neighbor_signal(ctx.world, ctx.comparator_out, pos)
     }
 }
 
@@ -2073,15 +2076,9 @@ pub struct Lamp<P: PowerSource> {
 }
 
 impl<P: PowerSource> Lamp<P> {
+    #[inline]
     fn has_signal(&self, ctx: &TickCtx<'_>, pos: Pos) -> bool {
-        crate::pos::ALL_DIRS.iter().any(|dir| {
-            self.power.is_powered(
-                ctx.world,
-                ctx.comparator_out,
-                pos.offset(*dir),
-                dir.opposite(),
-            )
-        })
+        self.power.has_neighbor_signal(ctx.world, ctx.comparator_out, pos)
     }
 }
 
@@ -2146,15 +2143,9 @@ pub struct CommandBlock<P: PowerSource> {
 }
 
 impl<P: PowerSource> CommandBlock<P> {
+    #[inline]
     fn has_signal(&self, ctx: &TickCtx<'_>, pos: Pos) -> bool {
-        crate::pos::ALL_DIRS.iter().any(|dir| {
-            self.power.is_powered(
-                ctx.world,
-                ctx.comparator_out,
-                pos.offset(*dir),
-                dir.opposite(),
-            )
-        })
+        self.power.has_neighbor_signal(ctx.world, ctx.comparator_out, pos)
     }
 }
 
@@ -2254,15 +2245,9 @@ pub struct TestAccept<P: PowerSource> {
 }
 
 impl<P: PowerSource> TestAccept<P> {
+    #[inline]
     fn has_signal(&self, ctx: &TickCtx<'_>, pos: Pos) -> bool {
-        crate::pos::ALL_DIRS.iter().any(|dir| {
-            self.power.is_powered(
-                ctx.world,
-                ctx.comparator_out,
-                pos.offset(*dir),
-                dir.opposite(),
-            )
-        })
+        self.power.has_neighbor_signal(ctx.world, ctx.comparator_out, pos)
     }
 }
 
@@ -2348,15 +2333,9 @@ pub struct Trapdoor<P: PowerSource> {
 }
 
 impl<P: PowerSource> Trapdoor<P> {
+    #[inline]
     fn has_signal(&self, ctx: &TickCtx<'_>, pos: Pos) -> bool {
-        crate::pos::ALL_DIRS.iter().any(|dir| {
-            self.power.is_powered(
-                ctx.world,
-                ctx.comparator_out,
-                pos.offset(*dir),
-                dir.opposite(),
-            )
-        })
+        self.power.has_neighbor_signal(ctx.world, ctx.comparator_out, pos)
     }
 }
 
@@ -2397,14 +2376,7 @@ pub struct CopperBulb<P: PowerSource> {
 
 impl<P: PowerSource> CopperBulb<P> {
     fn check_and_flip(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
-        let powered = crate::pos::ALL_DIRS.iter().any(|dir| {
-            self.power.is_powered(
-                ctx.world,
-                ctx.comparator_out,
-                pos.offset(*dir),
-                dir.opposite(),
-            )
-        });
+        let powered = self.power.has_neighbor_signal(ctx.world, ctx.comparator_out, pos);
         if powered == self.powered {
             return;
         }
@@ -2470,15 +2442,9 @@ pub struct Door<P: PowerSource> {
 }
 
 impl<P: PowerSource> Door<P> {
+    #[inline]
     fn signal_at(&self, ctx: &TickCtx<'_>, pos: Pos) -> bool {
-        crate::pos::ALL_DIRS.iter().any(|dir| {
-            self.power.is_powered(
-                ctx.world,
-                ctx.comparator_out,
-                pos.offset(*dir),
-                dir.opposite(),
-            )
-        })
+        self.power.has_neighbor_signal(ctx.world, ctx.comparator_out, pos)
     }
 }
 
@@ -2883,16 +2849,14 @@ pub struct NoteBlock<P: PowerSource> {
 
 impl<P: PowerSource> NoteBlock<P> {
     /// Vanilla's `Level.hasNeighborSignal`: any of the six neighbours powering us.
+    #[inline]
     fn has_neighbor_signal(
         &self,
         world: &World,
         outs: &crate::behaviour::ComparatorOutputs,
         pos: Pos,
     ) -> bool {
-        crate::pos::ALL_DIRS.iter().any(|dir| {
-            self.power
-                .is_powered(world, outs, pos.offset(*dir), dir.opposite())
-        })
+        self.power.has_neighbor_signal(world, outs, pos)
     }
 
     /// Queue the "play a note" block event, if the instrument can sound.

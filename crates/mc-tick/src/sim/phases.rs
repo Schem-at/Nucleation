@@ -190,6 +190,7 @@ impl Simulation {
             &self.minecarts,
             &self.ticks,
             &self.toggles,
+            &self.compiled_dynamic_sources,
         ) {
             self.ticks.clear_pending();
             self.compiled_tick = Some(eng);
@@ -1035,8 +1036,6 @@ impl Simulation {
     /// exactly as a block placed between server ticks behaves. Breaking a block
     /// is placing air.
     pub fn place_block(&mut self, pos: Pos, state: StateId) {
-        #[cfg(feature = "live-wire-plans")]
-        self.flush_and_drop_compiled();
         if let Some(timeline) = self.timeline.as_mut() {
             timeline
                 .inputs
@@ -1045,6 +1044,77 @@ impl Simulation {
                     pos,
                     state,
                 });
+        }
+        #[cfg(feature = "live-wire-plans")]
+        {
+            if let Some(mut eng) = self.compiled_tick.take() {
+                let previous = self.world.get(pos);
+                if previous == state {
+                    self.compiled_tick = Some(eng);
+                    return;
+                }
+                if self.timeline.is_none()
+                    && self.log.is_none()
+                    && self.upd_log.is_none()
+                    && !self.inventories.contains_key(&pos)
+                    && eng.try_set_external_source(
+                        &self.world,
+                        &self.behaviours,
+                        &self.inventories,
+                        &self.minecarts,
+                        pos,
+                        previous,
+                        state,
+                        self.tick,
+                    )
+                {
+                    eng.sync_dirty_to_world(
+                        &mut self.world,
+                        &mut self.comparator_out,
+                        &mut self.toggles,
+                    );
+                    let hits = eng.take_boundary_hits();
+                    if !hits.is_empty() {
+                        for bpos in hits {
+                            self.updates.push(crate::behaviour::UpdateEntry::single(
+                                bpos,
+                                Dir::Down,
+                                crate::behaviour::UpdateKind::Neighbor,
+                            ));
+                            self.propagate();
+                        }
+                    }
+                    let pair = if eng.is_redstone_block(state) {
+                        (previous, state)
+                    } else {
+                        (state, previous)
+                    };
+                    self.compiled_dynamic_sources.insert(pos, pair);
+                    self.compiled_tick = Some(eng);
+                    return;
+                }
+                if eng.is_redstone_block_toggle(previous, state) {
+                    let pair = if eng.is_redstone_block(state) {
+                        (previous, state)
+                    } else {
+                        (state, previous)
+                    };
+                    self.compiled_dynamic_sources.insert(pos, pair);
+                }
+                self.compiled_tick = Some(eng);
+                self.flush_and_drop_compiled();
+            } else {
+                let previous = self.world.get(pos);
+                if previous != state {
+                    if self.registry.descriptor(state) == Some("minecraft:redstone_block") {
+                        self.compiled_dynamic_sources.insert(pos, (previous, state));
+                    } else if self.registry.descriptor(previous) == Some("minecraft:redstone_block")
+                    {
+                        self.compiled_dynamic_sources.insert(pos, (state, previous));
+                    }
+                }
+                self.flush_and_drop_compiled();
+            }
         }
         let previous = self.world.get(pos);
         if previous == state {
@@ -1629,7 +1699,8 @@ impl Simulation {
                 // list order; nothing implemented couples the two yet, so the
                 // simplification is invisible — documented in case it stops
                 // being.
-                let (mut obstacles, other_carts) = self.cart_obstacle_prefix();
+                let mut obstacles = std::mem::take(&mut self.moving_phase_scratch.cart_obstacles);
+                let other_carts = self.fill_cart_obstacle_prefix(&mut obstacles);
                 let mut moving = if self.minecarts.is_empty() {
                     smallvec::SmallVec::new()
                 } else {
@@ -1693,6 +1764,8 @@ impl Simulation {
                         }
                     }
                 }
+                obstacles.clear();
+                self.moving_phase_scratch.cart_obstacles = obstacles;
                 // Reseat passengers of stationary vehicles such as boats.
                 for body in &mut self.bodies {
                     if let crate::entity::BodyPhysics::Rider { piston_pos, .. } = &mut body.physics

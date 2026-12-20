@@ -242,6 +242,10 @@ pub struct VanillaRules {
     /// Powered and activator rail metadata `(is_activator, shape, powered)` for
     /// O(1) chain traversal without parsing block descriptors.
     powered_rails: StateTable<(bool, crate::minecart::RailShape, bool)>,
+    /// Dense flat lookup indexed by `StateId::raw()` for zero-hash `powered_rail_at`.
+    powered_rail_table: Vec<Option<(bool, crate::minecart::RailShape, bool)>>,
+    /// Compact per-state auxiliary flags (`bit 0 = rail_support`, `bit 1 = hopper`).
+    extra_flags: Vec<u8>,
 }
 
 fn wire_shape_index(power: u8, sides: [crate::wire::WireSide; 4]) -> usize {

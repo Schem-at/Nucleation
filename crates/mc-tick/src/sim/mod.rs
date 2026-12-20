@@ -53,6 +53,7 @@ struct MovingPhaseScratch {
     due_ticks: Vec<crate::schedule::ScheduledTick>,
     events_batch: Vec<BlockEvent>,
     events_refused: Vec<BlockEvent>,
+    cart_obstacles: Vec<crate::piston::ShapeBox>,
 }
 
 impl std::fmt::Debug for MovingPhaseScratch {
@@ -504,6 +505,12 @@ pub struct Simulation {
     /// Total times the simulation compiled or re-entered compiled execution.
     #[cfg(feature = "live-wire-plans")]
     compiled_tick_compiles: u64,
+    /// Positions previously toggled via `place_block` (redstone_block <-> inert)
+    /// storing `(off_state, on_state)` so `CompiledTickEngine` compiles them as
+    /// dynamic `ExternalSource` nodes.
+    #[cfg(feature = "live-wire-plans")]
+    compiled_dynamic_sources:
+        std::collections::HashMap<Pos, (StateId, StateId), crate::pos::PosBuildHasher>,
 }
 
 
@@ -596,6 +603,10 @@ impl Simulation {
             compiled_tick_clean_ticks: 0,
             #[cfg(feature = "live-wire-plans")]
             compiled_tick_compiles: 0,
+            #[cfg(feature = "live-wire-plans")]
+            compiled_dynamic_sources: std::collections::HashMap::with_hasher(
+                crate::pos::PosBuildHasher,
+            ),
         }
     }
 

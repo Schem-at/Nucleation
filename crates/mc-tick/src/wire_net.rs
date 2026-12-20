@@ -721,6 +721,11 @@ impl WireNetCache {
         self.fast_wire
     }
 
+    #[inline(always)]
+    pub(crate) fn should_try(&self) -> bool {
+        (!self.disabled && !self.bypass) || self.fast_wire
+    }
+
     #[inline]
     pub(crate) fn bypassed(&self) -> bool {
         self.bypass
@@ -828,7 +833,29 @@ pub(crate) fn try_collapse(
         {
             t
         }
-        _ => NetTable::new(world_len, row, layer, rules, table),
+        _ => {
+            // Fast zero-allocation pre-check in vanilla-exact mode: piston-heavy
+            // contraptions (doors, bombers) invalidate or fall back on wire nets
+            // anyway, so bypass before allocating the world-sized NetTable.
+            if !fast_wire {
+                let flags = table.flags_slice();
+                let mut pistons = 0usize;
+                for &sid in ctx.world.raw_states() {
+                    if sid != StateId::AIR
+                        && (flags.get(sid.raw() as usize).copied().unwrap_or(0)
+                            & crate::behaviour::FLAG_PISTON
+                            != 0)
+                    {
+                        pistons += 1;
+                        if pistons > 8 {
+                            ctx.world.set_wire_nets_bypass();
+                            return false;
+                        }
+                    }
+                }
+            }
+            NetTable::new(world_len, row, layer, rules, table)
+        }
     };
 
     let mut tag = net_table.cell_to_net[base];

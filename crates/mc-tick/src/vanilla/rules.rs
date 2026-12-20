@@ -173,6 +173,22 @@ impl VanillaRules {
             *slot = f;
         }
         self.movability_flags = mov;
+        let mut pr_table = vec![None; state_count];
+        let mut extra = vec![0u8; state_count];
+        for raw in 0..state_count {
+            let id = StateId(raw as u16);
+            pr_table[raw] = self.powered_rails.get(&id).copied();
+            let mut ef = 0u8;
+            if self.scaffold_supports.contains(&id) || self.moving_pistons.contains(&id) {
+                ef |= 1 << 0;
+            }
+            if self.hoppers.contains(&id) {
+                ef |= 1 << 1;
+            }
+            extra[raw] = ef;
+        }
+        self.powered_rail_table = pr_table;
+        self.extra_flags = extra;
         #[cfg(not(feature = "live-wire-plans"))]
         { self.power_info = table; }
         #[cfg(feature = "live-wire-plans")]
@@ -1332,8 +1348,13 @@ impl PowerSource for VanillaRules {
         Some(crate::inventory::analog_from(fullness, slots))
     }
 
+    #[inline]
     fn is_conductor(&self, world: &World, pos: Pos) -> bool {
-        self.conductors.contains(&world.get(pos))
+        let state = world.get(pos);
+        if !self.power_info.is_empty() {
+            return self.info(state) & INFO_CONDUCTOR != 0;
+        }
+        self.conductors.contains(&state)
     }
 
     fn leaf_distance(&self, world: &World, pos: Pos) -> u8 {
@@ -1353,18 +1374,29 @@ impl PowerSource for VanillaRules {
         Some(segs[..len].to_vec())
     }
 
+    #[inline]
     fn hopper_at(&self, world: &World, pos: Pos) -> bool {
-        self.hoppers.contains(&world.get(pos))
+        let state = world.get(pos);
+        if !self.extra_flags.is_empty() {
+            return (self.extra_flags.get(state.raw() as usize).copied().unwrap_or(0) & (1 << 1))
+                != 0;
+        }
+        self.hoppers.contains(&state)
     }
 
     fn max_stack_of(&self, id: &str) -> u8 {
         max_stack(id)
     }
 
+    #[inline]
     fn rail_support_at(&self, world: &World, pos: Pos) -> bool {
         // The activator rail in the 6x6 door remains supported while its
         // lower neighbour is itself in motion (tick 12).
         let state = world.get(pos);
+        if !self.extra_flags.is_empty() {
+            return (self.extra_flags.get(state.raw() as usize).copied().unwrap_or(0) & (1 << 0))
+                != 0;
+        }
         self.scaffold_supports.contains(&state) || self.moving_pistons.contains(&state)
     }
 
@@ -1378,21 +1410,32 @@ impl PowerSource for VanillaRules {
         if self.power_info.is_empty() {
             return None;
         }
+        let state = world.get(pos);
+        if state == StateId::AIR {
+            return Some(None);
+        }
         let want_activator = match block {
             "minecraft:powered_rail" => false,
             "minecraft:activator_rail" => true,
             _ => return None,
         };
         let found = self
-            .powered_rails
-            .get(&world.get(pos))
-            .filter(|&&(is_activator, _, _)| is_activator == want_activator)
-            .map(|&(_, shape, powered)| (shape, powered));
+            .powered_rail_table
+            .get(state.raw() as usize)
+            .copied()
+            .flatten()
+            .filter(|&(is_activator, _, _)| is_activator == want_activator)
+            .map(|(_, shape, powered)| (shape, powered));
         Some(found)
     }
 
+    #[inline]
     fn is_solid_at(&self, world: &World, pos: Pos) -> bool {
-        self.full_cubes.contains(&world.get(pos))
+        let state = world.get(pos);
+        if !self.power_info.is_empty() {
+            return self.info(state) & INFO_FULL_CUBE != 0;
+        }
+        self.full_cubes.contains(&state)
     }
 
     fn piston_is_powered(
@@ -1530,6 +1573,99 @@ impl PowerSource for VanillaRules {
                 .any(|dir| self.is_powered(world, outs, base.offset(dir), dir.opposite()))
         };
         has_signal(pos, facing) || has_signal(pos.offset(Dir::Up), Dir::Down)
+    }
+
+    fn has_neighbor_signal(
+        &self,
+        world: &World,
+        outs: &crate::behaviour::ComparatorOutputs,
+        pos: Pos,
+    ) -> bool {
+        if !self.power_info.is_empty() {
+            if let Some(reader) = world.local_reader(pos) {
+                let pinfo = self.power_info_slice();
+                let rules_ptr = pinfo.as_ptr() as usize;
+                let base = reader.base;
+                if let Some(cached) = world.memo_neighbor_signal_get(rules_ptr, base) {
+                    return cached;
+                }
+                let mut saw_comparator = false;
+                let states = reader.states;
+                let row = reader.row;
+                let layer = reader.layer;
+                let steps: [(Dir, isize, Dir, u32); 6] = [
+                    (Dir::Down, -layer, Dir::Up, 2),
+                    (Dir::Up, layer, Dir::Down, 1),
+                    (Dir::North, -row, Dir::South, 4),
+                    (Dir::South, row, Dir::North, 3),
+                    (Dir::West, -1, Dir::East, 6),
+                    (Dir::East, 1, Dir::West, 5),
+                ];
+                let mut cond_mask = 0u8;
+                for (i, &(dir, step, toward, toward_code)) in steps.iter().enumerate() {
+                    let (direct, is_cond) = self.piston_cell_direct(
+                        pinfo,
+                        world,
+                        outs,
+                        states,
+                        base.wrapping_add_signed(step),
+                        pos.offset(dir),
+                        toward,
+                        toward_code,
+                        &mut saw_comparator,
+                    );
+                    if direct {
+                        if !saw_comparator {
+                            world.memo_neighbor_signal_put(rules_ptr, base, true);
+                        }
+                        return true;
+                    }
+                    if is_cond {
+                        cond_mask |= 1u8 << i;
+                    }
+                }
+                if cond_mask != 0 {
+                    const OPP_IDX: [usize; 6] = [1, 0, 3, 2, 5, 4];
+                    let self_info = pinfo.get(states[base].raw() as usize).copied().unwrap_or(0);
+                    let self_is_strong_source =
+                        self_info & (INFO_STRONG_POWERED | INFO_LIT_WIRE) != 0;
+                    let mut conds = cond_mask;
+                    while conds != 0 {
+                        let i = conds.trailing_zeros() as usize;
+                        conds &= conds - 1;
+                        let (dir, step, _, _) = steps[i];
+                        let skip = if self_is_strong_source {
+                            usize::MAX
+                        } else {
+                            OPP_IDX[i]
+                        };
+                        if self.piston_conductor_powers(
+                            pinfo,
+                            world,
+                            outs,
+                            states,
+                            &steps,
+                            base.wrapping_add_signed(step),
+                            pos.offset(dir),
+                            skip,
+                            &mut saw_comparator,
+                        ) {
+                            if !saw_comparator {
+                                world.memo_neighbor_signal_put(rules_ptr, base, true);
+                            }
+                            return true;
+                        }
+                    }
+                }
+                if !saw_comparator {
+                    world.memo_neighbor_signal_put(rules_ptr, base, false);
+                }
+                return false;
+            }
+        }
+        crate::pos::ALL_DIRS
+            .into_iter()
+            .any(|dir| self.is_powered(world, outs, pos.offset(dir), dir.opposite()))
     }
 
     fn is_powered(
@@ -1749,6 +1885,15 @@ impl PowerSource for Arc<VanillaRules> {
         <VanillaRules as PowerSource>::piston_is_powered(self.as_ref(), world, outs, pos, facing)
     }
 
+    fn has_neighbor_signal(
+        &self,
+        world: &World,
+        outs: &crate::behaviour::ComparatorOutputs,
+        pos: Pos,
+    ) -> bool {
+        <VanillaRules as PowerSource>::has_neighbor_signal(self.as_ref(), world, outs, pos)
+    }
+
     fn is_powered(
         &self,
         world: &World,
@@ -1769,6 +1914,7 @@ impl PowerSource for Arc<VanillaRules> {
         <VanillaRules as PowerSource>::analog_signal(self.as_ref(), world, inventories, carts, pos)
     }
 
+    #[inline]
     fn is_conductor(&self, world: &World, pos: Pos) -> bool {
         <VanillaRules as PowerSource>::is_conductor(self.as_ref(), world, pos)
     }
@@ -1781,14 +1927,17 @@ impl PowerSource for Arc<VanillaRules> {
         <VanillaRules as PowerSource>::container_segments(self.as_ref(), world, pos)
     }
 
+    #[inline]
     fn hopper_at(&self, world: &World, pos: Pos) -> bool {
         <VanillaRules as PowerSource>::hopper_at(self.as_ref(), world, pos)
     }
 
+    #[inline]
     fn rail_support_at(&self, world: &World, pos: Pos) -> bool {
         <VanillaRules as PowerSource>::rail_support_at(self.as_ref(), world, pos)
     }
 
+    #[inline]
     fn powered_rail_at(
         &self,
         world: &World,
@@ -1802,6 +1951,7 @@ impl PowerSource for Arc<VanillaRules> {
         <VanillaRules as PowerSource>::max_stack_of(self.as_ref(), id)
     }
 
+    #[inline]
     fn is_solid_at(&self, world: &World, pos: Pos) -> bool {
         <VanillaRules as PowerSource>::is_solid_at(self.as_ref(), world, pos)
     }

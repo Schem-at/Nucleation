@@ -1926,16 +1926,15 @@ impl Simulation {
     /// Start with the cart order used by `tick_minecart_among`, excluding the
     /// first live cart. Piston shapes and frozen bodies stay fixed throughout
     /// the cart loop, so append those just once, in their original order.
-    pub(super) fn cart_obstacle_prefix(&self) -> (Vec<crate::piston::ShapeBox>, usize) {
+    pub(super) fn fill_cart_obstacle_prefix(&self, out: &mut Vec<crate::piston::ShapeBox>) -> usize {
+        out.clear();
         let mut carts = self.minecarts.iter().filter(|cart| !cart.removed);
         if carts.next().is_none() {
-            return (Vec::new(), 0);
+            return 0;
         }
-        let mut out =
-            Vec::with_capacity(self.minecarts.len() - 1 + self.bodies.len() + self.moves.len());
         out.extend(carts.map(|cart| crate::minecart::cart_aabb(cart.pos)));
         let other_carts = out.len();
-        self.append_blocks_in_flight(&mut out);
+        self.append_blocks_in_flight(out);
         for body in &self.bodies {
             if matches!(body.physics, crate::entity::BodyPhysics::Frozen { .. }) {
                 if let Some(bounds) = self.cart_body_obstacle(body) {
@@ -1943,7 +1942,7 @@ impl Simulation {
                 }
             }
         }
-        (out, other_carts)
+        other_carts
     }
 
     pub(super) fn cart_body_obstacle(

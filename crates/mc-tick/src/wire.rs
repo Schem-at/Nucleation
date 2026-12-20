@@ -312,6 +312,132 @@ fn connection_state_vanilla(
     sides
 }
 
+/// Preview toggling one horizontal neighbor (`from` relative to `wire_pos`)
+/// between `off_state` and `on_state` using vanilla's exact `on_shape_update`
+/// rules without mutating `world`.
+///
+/// Returns `Some((shape_off, shape_on, off_connected))` only when:
+/// - toggling is strictly reversible,
+/// - neither state turns the wire into an unconnected dot,
+/// - all 3 other horizontal sides of `wire_pos` are identical in both states,
+/// - the side toward `from` is never `WireSide::Up`, and
+/// - all 16 power states exist for both `shape_off` and `shape_on`.
+#[cfg(feature = "live-wire-plans")]
+pub(crate) fn preview_wire_shape_toggle(
+    rules: &crate::vanilla::VanillaRules,
+    world: &World,
+    wire_pos: Pos,
+    from: Dir,
+    off_state: StateId,
+    on_state: StateId,
+    currently_on: bool,
+) -> Option<(u8, u8, bool)> {
+    use crate::vanilla::{INFO_CONDUCTOR, INFO_STURDY_UP, INFO_WIRE};
+    let index = side_index(from)?;
+    let (_, current) = rules.wire_shape(world, wire_pos)?;
+    let can_connect_up =
+        rules.info(world.get(wire_pos.offset(Dir::Up))) & INFO_CONDUCTOR == 0;
+
+    let side_with = |dir: Dir, override_state: StateId| -> WireSide {
+        let side = wire_pos.offset(dir);
+        let side_state = if dir == from {
+            override_state
+        } else {
+            world.get(side)
+        };
+        let side_info = rules.info(side_state);
+        let climbs = can_connect_up
+            && (side_info & INFO_STURDY_UP != 0)
+            && (rules.info(world.get(side.offset(Dir::Up))) & INFO_WIRE != 0);
+        if climbs {
+            if rules.sturdy_face(side_state, dir.opposite()) {
+                WireSide::Up
+            } else {
+                WireSide::Side
+            }
+        } else if !rules.wire_connects(side_state, dir)
+            && ((side_info & INFO_CONDUCTOR != 0)
+                || (rules.info(world.get(side.offset(Dir::Down))) & INFO_WIRE == 0))
+        {
+            WireSide::None
+        } else {
+            WireSide::Side
+        }
+    };
+
+    let apply_update = |cur: [WireSide; 4], override_state: StateId| -> [WireSide; 4] {
+        let is_cross = cur.iter().all(|s| s.connected());
+        let side = side_with(from, override_state);
+        if side.connected() == cur[index].connected() && !is_cross {
+            let mut sides = cur;
+            sides[index] = side;
+            sides
+        } else {
+            let was_dot = cur.iter().all(|s| !s.connected());
+            let mut sides = [WireSide::None; 4];
+            for (i, &dir) in WIRE_SIDES.iter().enumerate() {
+                sides[i] = side_with(dir, override_state);
+            }
+            if was_dot && sides.iter().all(|s| !s.connected()) {
+                return sides;
+            }
+            let [north, south, west, east] = sides;
+            let no_ns = !north.connected() && !south.connected();
+            let no_we = !west.connected() && !east.connected();
+            if !west.connected() && no_ns {
+                sides[2] = WireSide::Side;
+            }
+            if !east.connected() && no_ns {
+                sides[3] = WireSide::Side;
+            }
+            if !north.connected() && no_we {
+                sides[0] = WireSide::Side;
+            }
+            if !south.connected() && no_we {
+                sides[1] = WireSide::Side;
+            }
+            sides
+        }
+    };
+
+    let (sides_off, sides_on, back) = if currently_on {
+        let s_off = apply_update(current, off_state);
+        let s_back = apply_update(s_off, on_state);
+        (s_off, current, s_back)
+    } else {
+        let s_on = apply_update(current, on_state);
+        let s_back = apply_update(s_on, off_state);
+        (current, s_on, s_back)
+    };
+    if back != current {
+        return None;
+    }
+    if !sides_off.iter().any(|s| s.connected()) || !sides_on.iter().any(|s| s.connected()) {
+        return None;
+    }
+    if sides_off[index] == WireSide::Up || sides_on[index] == WireSide::Up {
+        return None;
+    }
+    for i in 0..4 {
+        if i != index && sides_off[i] != sides_on[i] {
+            // An adjacent auto-extended side changing when it faces pure air
+            // affects no signal conduction or neighbor — only this wire's
+            // visual shape_code, which CompiledTickEngine syncs bit-for-bit.
+            if world.get(wire_pos.offset(WIRE_SIDES[i])) != StateId::AIR {
+                return None;
+            }
+        }
+    }
+    let st_off = rules.wire_with_shape(0, sides_off)?;
+    let st_on = rules.wire_with_shape(0, sides_on)?;
+    let code_off = rules.wire_shape_code_of(st_off);
+    let code_on = rules.wire_shape_code_of(st_on);
+    if !rules.has_all_wire_powers(code_off) || !rules.has_all_wire_powers(code_on) {
+        return None;
+    }
+    Some((code_off, code_on, sides_off[index].connected()))
+}
+
 /// Demand-driven connectedness for the concrete vanilla rules. The public
 /// `WireWorld` trait does not promise pure queries, so its generic full-shape
 /// operation deliberately retains its original calls and order.
@@ -345,6 +471,11 @@ fn side_connected_cursor(
     use crate::vanilla::{INFO_CONDUCTOR, INFO_STURDY_UP, INFO_WIRE};
     let side_idx = base.wrapping_add_signed(step);
     let side_state = states[side_idx];
+    if side_state == StateId::AIR {
+        let down_state = states[side_idx.wrapping_add_signed(-layer)];
+        return down_state != StateId::AIR
+            && (pinfo.get(down_state.raw() as usize).copied().unwrap_or(0) & INFO_WIRE != 0);
+    }
     if rules.wire_connects(side_state, dir) {
         return true;
     }
@@ -742,7 +873,8 @@ impl Wire<std::sync::Arc<crate::vanilla::VanillaRules>> {
         from: Dir,
     ) {
         #[cfg(feature = "live-wire-plans")]
-        if ctx.item_entities.wire_orientation.is_none()
+        if ctx.world.wire_nets_should_try()
+            && ctx.item_entities.wire_orientation.is_none()
             && ctx.log.is_none()
             && !ctx.is_recording_updates()
             && !crate::diagnostics::tracing()

@@ -15,19 +15,21 @@
 //! as a `Boundary` sentinel: if a signal change ever reaches one, dirty state
 //! flushes cleanly back to `Simulation` so full `mc-tick` handles it natively.
 
-use crate::behaviour::{BehaviourTable, CompiledCellKind};
+use crate::behaviour::{BehaviourTable, CompiledCellKind, FLAG_INERT};
 use crate::components::{
     StatePair, COMPARATOR_DELAY, LAMP_OFF_DELAY, MAX_RECENT_TOGGLES, TORCH_BURNOUT_WINDOW,
     TORCH_DELAY,
 };
-use crate::pos::{Dir, Pos, PosBuildHasher, ALL_DIRS};
+use crate::pos::{Dir, Pos, PosBuildHasher, ALL_DIRS, UPDATE_ORDER};
 use crate::schedule::{TickPriority, TickQueue};
 use crate::state::StateId;
 use crate::vanilla::{
-    VanillaRules, INFO_CONDUCTOR, INFO_REDSTONE_BLOCK, INFO_WIRE, INFO_WIRE_CONNECTED, SHIFT_LEVEL,
+    VanillaRules, INFO_COMPARATOR, INFO_CONDUCTOR, INFO_FULL_CUBE, INFO_POWERED,
+    INFO_REDSTONE_BLOCK, INFO_SIGNAL_SOURCE, INFO_STURDY_UP, INFO_WIRE, INFO_WIRE_CONNECTED,
+    SHIFT_LEVEL,
 };
 use crate::world::World;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 const MAX_WORLD_CELLS: usize = 16 * 1024 * 1024;
@@ -62,12 +64,14 @@ struct OutEdge {
 #[derive(Clone, Copy, Debug)]
 enum NodeKind {
     Repeater {
+        facing: Dir,
         delay: u8,
         prioritize: bool,
         unlocked: StatePair,
         locked_states: StatePair,
     },
     Comparator {
+        facing: Dir,
         subtract: bool,
         prioritize: bool,
         analog_rear: Option<u8>,
@@ -75,17 +79,24 @@ enum NodeKind {
         states: StatePair,
     },
     Torch {
+        attached: Dir,
         states: StatePair,
     },
     Lamp {
         states: StatePair,
     },
     Lever {
+        attached: Dir,
         states: StatePair,
     },
     Button {
+        attached: Dir,
         duration: u8,
         states: StatePair,
+    },
+    ExternalSource {
+        current: StateId,
+        ext_id: u32,
     },
     WireProxy {
         frozen_id: u32,
@@ -204,6 +215,41 @@ pub(crate) struct CompiledTickEngine {
     // its saved world power until one of its own drivers or a distance-2 neighbor wakes it.
     frozen_cells: Vec<FrozenCellInfo>,
     dust_watches: Vec<DustWatch>,
+
+    // Live-attach metadata for wire-adjacent ExternalSource toggling.
+    dust_idx_by_world: HashMap<usize, u32, PosBuildHasher>,
+    dust_cell_net: Vec<u32>,
+    ext_wire_shapes: Vec<Vec<(u32, u8, u8)>>,
+    ext_shape_owners: HashSet<u32, PosBuildHasher>,
+    is_metastable: Vec<bool>,
+    any_metastable: bool,
+}
+
+#[inline]
+fn dust_in_mask(
+    states: &[StateId],
+    info: &[u32],
+    faces: &[isize; 6],
+    dust_offsets: &[isize; 12],
+    base: usize,
+) -> u16 {
+    let bits = |d: isize| info[states[base.wrapping_add_signed(d)].raw() as usize];
+    let covered = bits(faces[1]) & INFO_CONDUCTOR != 0;
+    let mut m = 0u16;
+    for i in 2..6 {
+        let side = bits(faces[i]);
+        let solid = side & INFO_CONDUCTOR != 0;
+        if side & INFO_WIRE != 0 {
+            m |= 1 << (i - 2);
+        }
+        if !solid || !covered {
+            let j = i - 2 + if solid { 4 } else { 8 };
+            if bits(dust_offsets[j]) & INFO_WIRE != 0 {
+                m |= 1 << j;
+            }
+        }
+    }
+    m
 }
 
 impl std::fmt::Debug for CompiledTickEngine {
@@ -230,7 +276,9 @@ fn node_emits_weak(kind: CompiledCellKind, toward: Dir) -> bool {
         CompiledCellKind::Repeater { facing, .. }
         | CompiledCellKind::Comparator { facing, .. } => facing.opposite() == toward,
         CompiledCellKind::Torch { attached, .. } => toward != attached,
-        CompiledCellKind::Lever { .. } | CompiledCellKind::Button { .. } => true,
+        CompiledCellKind::Lever { .. }
+        | CompiledCellKind::Button { .. }
+        | CompiledCellKind::ExternalSource { .. } => true,
         _ => false,
     }
 }
@@ -262,6 +310,7 @@ impl CompiledTickEngine {
         minecarts: &[crate::minecart::MinecartState],
         ticks: &TickQueue,
         toggles: &[(Pos, u64)],
+        dynamic_sources: &HashMap<Pos, (StateId, StateId), PosBuildHasher>,
     ) -> Option<Box<Self>> {
         if behaviours.has_custom {
             return None;
@@ -284,11 +333,59 @@ impl CompiledTickEngine {
             std::array::from_fn(|i| faces[2 + i % 4] + [0, layer, -layer][i / 4]);
         let info = rules.power_info_arc();
 
+        // Zero-allocation fast piston pre-check BEFORE classifying all states
+        // or allocating world-sized scratch arrays: rejects piston doors in ~200ns.
+        {
+            let flags = behaviours.flags_slice();
+            let mut pre_pistons = 0usize;
+            for &sid in states {
+                if sid != StateId::AIR
+                    && (flags.get(sid.raw() as usize).copied().unwrap_or(0)
+                        & crate::behaviour::FLAG_PISTON
+                        != 0)
+                {
+                    pre_pistons += 1;
+                    if pre_pistons > 4 {
+                        return None;
+                    }
+                }
+            }
+        }
+
         // Pre-classify every registered StateId once.
         let max_state = info.len();
         let state_kinds: Vec<CompiledCellKind> = (0..max_state)
             .map(|raw| behaviours.classify_for_compiled(StateId(raw as u16)))
             .collect();
+
+        // Zero-allocation logic/boundary pre-check before allocating world-sized scratch arrays.
+        {
+            let mut pre_logic = 0usize;
+            let mut pre_boundaries = 0usize;
+            for &sid in states {
+                if sid == StateId::AIR {
+                    continue;
+                }
+                let kind = state_kinds
+                    .get(sid.raw() as usize)
+                    .copied()
+                    .unwrap_or(CompiledCellKind::Unregistered);
+                match kind {
+                    CompiledCellKind::Inert | CompiledCellKind::Wire => {}
+                    CompiledCellKind::Unregistered => return None,
+                    CompiledCellKind::Boundary { .. } => {
+                        pre_boundaries += 1;
+                        if pre_boundaries > 512 {
+                            return None;
+                        }
+                    }
+                    _ => pre_logic += 1,
+                }
+            }
+            if pre_logic < 4 {
+                return None;
+            }
+        }
 
         // Pass 1: discover all active nodes, boundary sentinels, and dust cells.
         let mut cell_to_node = vec![NO_NODE; vol];
@@ -350,6 +447,163 @@ impl CompiledTickEngine {
             return None;
         }
 
+        // Promote previously toggled redstone_block/inert positions into dynamic
+        // ExternalSource nodes when locally safe (including horizontal adjacent
+        // wires with reversible single-side shape toggles).
+        let mut pending_ext_wire_shapes: Vec<(u32, Vec<(usize, u8, u8)>)> = Vec::new();
+        let mut claimed_wire_widx: HashSet<usize, PosBuildHasher> =
+            HashSet::with_hasher(PosBuildHasher);
+        if !dynamic_sources.is_empty() {
+            let mut sorted_dyn: Vec<(Pos, StateId, StateId)> = dynamic_sources
+                .iter()
+                .map(|(&p, &(off, on))| (p, off, on))
+                .collect();
+            sorted_dyn.sort_unstable_by_key(|&(p, _, _)| p);
+            for (pos, off_state, on_state) in sorted_dyn {
+                let Some(widx) = bounds.index(pos) else {
+                    continue;
+                };
+                if world.local_reader(pos).is_none() || cell_to_node[widx] != NO_NODE {
+                    continue;
+                }
+                let sid = states[widx];
+                if sid != off_state && sid != on_state {
+                    continue;
+                }
+                if behaviours.flags_of(off_state) & FLAG_INERT == 0
+                    || behaviours.flags_of(on_state) & FLAG_INERT == 0
+                {
+                    continue;
+                }
+                let Some(&off_info) = info.get(off_state.raw() as usize) else {
+                    continue;
+                };
+                let Some(&on_info) = info.get(on_state.raw() as usize) else {
+                    continue;
+                };
+                if (on_info & INFO_REDSTONE_BLOCK) == 0 || (off_info & INFO_REDSTONE_BLOCK) != 0 {
+                    continue;
+                }
+                if (off_info | on_info) & INFO_WIRE != 0 {
+                    continue;
+                }
+                if off_info & (INFO_POWERED | INFO_SIGNAL_SOURCE | INFO_COMPARATOR) != 0 {
+                    continue;
+                }
+                if (off_info & (INFO_FULL_CUBE | INFO_STURDY_UP))
+                    != (on_info & (INFO_FULL_CUBE | INFO_STURDY_UP))
+                {
+                    continue;
+                }
+                let is_rb = sid == on_state;
+                let mut safe = true;
+                let mut wire_shapes: Vec<(usize, u8, u8)> = Vec::new();
+                let mut any_wire_off_connected = false;
+                let mut non_inert_neighbors = 0usize;
+                for (fi, &step) in faces.iter().enumerate() {
+                    let dir = ALL_DIRS[fi];
+                    let npos = pos.offset(dir);
+                    let nidx = widx.wrapping_add_signed(step);
+                    let ns = states[nidx];
+                    let ninfo = info[ns.raw() as usize];
+                    if ninfo & INFO_WIRE != 0 {
+                        if matches!(dir, Dir::Up | Dir::Down) || claimed_wire_widx.contains(&nidx) {
+                            safe = false;
+                            break;
+                        }
+                        // Ensure no boundary (e.g. observer) watches this wire.
+                        let mut wire_ok = true;
+                        for &wstep in &faces {
+                            let wnid = cell_to_node[nidx.wrapping_add_signed(wstep)];
+                            if wnid != NO_NODE
+                                && matches!(raw_nodes[wnid as usize].2, CompiledCellKind::Boundary { .. })
+                            {
+                                wire_ok = false;
+                                break;
+                            }
+                        }
+                        if !wire_ok {
+                            safe = false;
+                            break;
+                        }
+                        let Some((code_off, code_on, off_conn)) =
+                            crate::wire::preview_wire_shape_toggle(
+                                rules.as_ref(),
+                                world,
+                                npos,
+                                dir.opposite(),
+                                off_state,
+                                on_state,
+                                is_rb,
+                            )
+                        else {
+                            safe = false;
+                            break;
+                        };
+                        if off_conn {
+                            any_wire_off_connected = true;
+                        }
+                        non_inert_neighbors += 1;
+                        wire_shapes.push((nidx, code_off, code_on));
+                        continue;
+                    }
+                    let nnid = cell_to_node[nidx];
+                    if nnid != NO_NODE {
+                        non_inert_neighbors += 1;
+                        let nk = raw_nodes[nnid as usize].2;
+                        if matches!(nk, CompiledCellKind::Boundary { .. })
+                            || node_emits_strong(nk, dir.opposite())
+                        {
+                            safe = false;
+                            break;
+                        }
+                        if let CompiledCellKind::Comparator { facing, .. } = nk {
+                            if facing == dir.opposite()
+                                && crate::components::PowerSource::analog_signal(
+                                    rules.as_ref(),
+                                    world,
+                                    inventories,
+                                    minecarts,
+                                    pos.offset(facing),
+                                )
+                                .is_some()
+                            {
+                                safe = false;
+                                break;
+                            }
+                        }
+                    } else if behaviours.flags_of(ns) & FLAG_INERT == 0
+                        || (ninfo & INFO_REDSTONE_BLOCK == 0
+                            && ninfo & (INFO_POWERED | INFO_SIGNAL_SOURCE | INFO_COMPARATOR) != 0)
+                    {
+                        safe = false;
+                        break;
+                    }
+                }
+                if any_wire_off_connected && non_inert_neighbors > 1 {
+                    safe = false;
+                }
+                if safe {
+                    let nid = raw_nodes.len() as u32;
+                    cell_to_node[widx] = nid;
+                    raw_nodes.push((
+                        pos,
+                        widx,
+                        CompiledCellKind::ExternalSource {
+                            powered: is_rb,
+                            current: sid,
+                        },
+                    ));
+                    if !wire_shapes.is_empty() {
+                        for &(wi, _, _) in &wire_shapes {
+                            claimed_wire_widx.insert(wi);
+                        }
+                        pending_ext_wire_shapes.push((nid, wire_shapes));
+                    }
+                }
+            }
+        }
+
         let num_nodes = raw_nodes.len();
         let mut pos_to_node: HashMap<Pos, u32, PosBuildHasher> =
             HashMap::with_capacity_and_hasher(num_nodes, PosBuildHasher);
@@ -377,25 +631,8 @@ impl CompiledTickEngine {
         let mut dust_cell_drivers: Vec<InEdge> = Vec::new();
         let mut node_to_nets: Vec<Vec<u32>> = vec![Vec::new(); num_nodes];
 
-        // Helper: incoming 12-bit dust mask for wire at `base`.
-        let dust_in_mask = |base: usize| -> u16 {
-            let bits = |d: isize| info[states[base.wrapping_add_signed(d)].raw() as usize];
-            let covered = bits(faces[1]) & INFO_CONDUCTOR != 0;
-            let mut m = 0u16;
-            for i in 2..6 {
-                let side = bits(faces[i]);
-                let solid = side & INFO_CONDUCTOR != 0;
-                if side & INFO_WIRE != 0 {
-                    m |= 1 << (i - 2);
-                }
-                if !solid || !covered {
-                    let j = i - 2 + if solid { 4 } else { 8 };
-                    if bits(dust_offsets[j]) & INFO_WIRE != 0 {
-                        m |= 1 << j;
-                    }
-                }
-            }
-            m
+        let dust_in = |base: usize| -> u16 {
+            dust_in_mask(states, &info, &faces, &dust_offsets, base)
         };
 
         let mut wire_visited = vec![0u8; vol];
@@ -412,7 +649,7 @@ impl CompiledTickEngine {
             comp_map.clear();
             wire_visited[start_widx] = 1;
             comp_map.insert(start_widx, 0);
-            comp_cells.push((start_widx, dust_in_mask(start_widx)));
+            comp_cells.push((start_widx, dust_in(start_widx)));
             bfs_q.push_back(start_widx);
 
             while let Some(u_widx) = bfs_q.pop_front() {
@@ -425,7 +662,7 @@ impl CompiledTickEngine {
                     if info[states[v_widx].raw() as usize] & INFO_WIRE == 0 {
                         continue;
                     }
-                    let in_v = dust_in_mask(v_widx);
+                    let in_v = dust_in(v_widx);
                     let u_reads_v = (in_u & (1 << k)) != 0;
                     let rev_k = match k {
                         0 => 1, 1 => 0, 2 => 3, 3 => 2,
@@ -471,13 +708,13 @@ impl CompiledTickEngine {
                     let side_s = states[side_idx];
                     let side_info = info[side_s.raw() as usize];
                     let toward = dir.opposite();
-                    if side_info & INFO_REDSTONE_BLOCK != 0 {
-                        const_seeds.push(ci as u32);
-                    } else {
-                        let snid = cell_to_node[side_idx];
-                        if snid != NO_NODE && node_emits_weak(raw_nodes[snid as usize].2, toward) {
+                    let snid = cell_to_node[side_idx];
+                    if snid != NO_NODE {
+                        if node_emits_weak(raw_nodes[snid as usize].2, toward) {
                             driver_seeds.entry(snid).or_default().push(ci as u32);
                         }
+                    } else if side_info & INFO_REDSTONE_BLOCK != 0 {
+                        const_seeds.push(ci as u32);
                     }
                     if side_info & INFO_CONDUCTOR != 0 {
                         for (sfi, &sstep) in faces.iter().enumerate() {
@@ -617,7 +854,8 @@ impl CompiledTickEngine {
                     powered[i] = u8::from(lit);
                 }
                 CompiledCellKind::Lever { powered: on, .. }
-                | CompiledCellKind::Button { powered: on, .. } => {
+                | CompiledCellKind::Button { powered: on, .. }
+                | CompiledCellKind::ExternalSource { powered: on, .. } => {
                     powered[i] = u8::from(on);
                     power[i] = if on { 15 } else { 0 };
                 }
@@ -714,10 +952,6 @@ impl CompiledTickEngine {
                 return;
             }
             let pinfo = info[ps.raw() as usize];
-            if pinfo & INFO_REDSTONE_BLOCK != 0 {
-                *floor = 15;
-                return;
-            }
             if pinfo & INFO_WIRE != 0 {
                 let connects = match toward {
                     Dir::Down => true,
@@ -736,8 +970,13 @@ impl CompiledTickEngine {
                 return;
             }
             let pnid = cell_to_node[p_idx];
-            if pnid != NO_NODE && node_emits_weak(raw_nodes[pnid as usize].2, toward) {
-                add_direct_node(pnid, acc);
+            if pnid != NO_NODE {
+                if node_emits_weak(raw_nodes[pnid as usize].2, toward) {
+                    add_direct_node(pnid, acc);
+                }
+            } else if pinfo & INFO_REDSTONE_BLOCK != 0 {
+                *floor = 15;
+                return;
             }
             if pinfo & INFO_CONDUCTOR != 0 {
                 for (fi, &step) in faces.iter().enumerate() {
@@ -831,6 +1070,7 @@ impl CompiledTickEngine {
                             _ => false,
                         };
                     NodeKind::Repeater {
+                        facing,
                         delay,
                         prioritize,
                         unlocked,
@@ -857,18 +1097,19 @@ impl CompiledTickEngine {
                         let ps = states[sidx];
                         if ps != StateId::AIR {
                             let pinfo = info[ps.raw() as usize];
-                            if pinfo & INFO_REDSTONE_BLOCK != 0 {
+                            let pnid = cell_to_node[sidx];
+                            if pnid != NO_NODE {
+                                let rk = raw_nodes[pnid as usize].2;
+                                if matches!(rk, CompiledCellKind::ExternalSource { .. })
+                                    || node_emits_strong(rk, sdir.opposite())
+                                {
+                                    add_direct_node(pnid, &mut side_acc);
+                                }
+                            } else if pinfo & INFO_REDSTONE_BLOCK != 0 {
                                 side_floor = 15;
                             } else if pinfo & INFO_WIRE != 0 {
                                 // Comparator side reads dust power regardless of connection shape.
                                 add_wire_cell(sidx, &mut side_floor, &mut side_acc);
-                            } else {
-                                let pnid = cell_to_node[sidx];
-                                if pnid != NO_NODE
-                                    && node_emits_strong(raw_nodes[pnid as usize].2, sdir.opposite())
-                                {
-                                    add_direct_node(pnid, &mut side_acc);
-                                }
                             }
                         }
                     }
@@ -896,6 +1137,7 @@ impl CompiledTickEngine {
                             _ => false,
                         };
                     NodeKind::Comparator {
+                        facing,
                         subtract,
                         prioritize,
                         analog_rear,
@@ -918,7 +1160,10 @@ impl CompiledTickEngine {
                         &mut main_floor,
                         &mut main_acc,
                     );
-                    NodeKind::Torch { states: pair }
+                    NodeKind::Torch {
+                        attached,
+                        states: pair,
+                    }
                 }
                 CompiledCellKind::Lamp { lit, states: pair } => {
                     powered[nid_usize] = u8::from(lit);
@@ -935,25 +1180,50 @@ impl CompiledTickEngine {
                     NodeKind::Lamp { states: pair }
                 }
                 CompiledCellKind::Lever {
+                    attached,
                     powered: is_on,
                     states: pair,
-                    ..
                 } => {
                     powered[nid_usize] = u8::from(is_on);
                     power[nid_usize] = if is_on { 15 } else { 0 };
-                    NodeKind::Lever { states: pair }
+                    NodeKind::Lever {
+                        attached,
+                        states: pair,
+                    }
                 }
                 CompiledCellKind::Button {
+                    attached,
                     powered: is_on,
                     duration,
                     states: pair,
-                    ..
                 } => {
                     powered[nid_usize] = u8::from(is_on);
                     power[nid_usize] = if is_on { 15 } else { 0 };
                     NodeKind::Button {
+                        attached,
                         duration,
                         states: pair,
+                    }
+                }
+                CompiledCellKind::ExternalSource {
+                    powered: is_on,
+                    current,
+                } => {
+                    powered[nid_usize] = u8::from(is_on);
+                    power[nid_usize] = if is_on { 15 } else { 0 };
+                    for dir in UPDATE_ORDER {
+                        let nidx = widx.wrapping_add_signed(dir_step(dir));
+                        let nnid = cell_to_node[nidx];
+                        if nnid != NO_NODE && nnid != nid {
+                            out_lists[nid_usize].push(OutEdge {
+                                dst: nnid,
+                                kind: OutKind::Notify,
+                            });
+                        }
+                    }
+                    NodeKind::ExternalSource {
+                        current,
+                        ext_id: NO_NODE,
                     }
                 }
                 CompiledCellKind::Boundary { is_piston } => {
@@ -1108,7 +1378,10 @@ impl CompiledTickEngine {
             let node = &nodes[nid_usize];
             if matches!(
                 node.kind,
-                NodeKind::Lever { .. } | NodeKind::Button { .. } | NodeKind::Boundary
+                NodeKind::Lever { .. }
+                    | NodeKind::Button { .. }
+                    | NodeKind::ExternalSource { .. }
+                    | NodeKind::Boundary
             ) {
                 continue;
             }
@@ -1214,7 +1487,8 @@ impl CompiledTickEngine {
                                     | CompiledCellKind::Button { attached, .. } => {
                                         dist == 1 || manhattan(q.offset(attached), pos) <= 1
                                     }
-                                    CompiledCellKind::Lamp { .. } => dist == 1,
+                                    CompiledCellKind::Lamp { .. }
+                                    | CompiledCellKind::ExternalSource { .. } => dist == 1,
                                     _ => false,
                                 };
                                 if reaches {
@@ -1312,7 +1586,8 @@ impl CompiledTickEngine {
                                     | CompiledCellKind::Button { attached, .. } => {
                                         dist == 1 || manhattan(q.offset(attached), cpos) <= 1
                                     }
-                                    CompiledCellKind::Lamp { .. } => dist == 1,
+                                    CompiledCellKind::Lamp { .. }
+                                    | CompiledCellKind::ExternalSource { .. } => dist == 1,
                                     _ => false,
                                 };
                                 if reaches {
@@ -1338,6 +1613,31 @@ impl CompiledTickEngine {
             finfo.stray_nodes.dedup();
         }
 
+        // Attach wire-shape toggle tables to promoted ExternalSource nodes.
+        let mut ext_wire_shapes: Vec<Vec<(u32, u8, u8)>> = Vec::new();
+        let mut ext_shape_owners: HashSet<u32, PosBuildHasher> =
+            HashSet::with_hasher(PosBuildHasher);
+        for (ext_nid, wshapes) in pending_ext_wire_shapes {
+            let mut resolved = Vec::with_capacity(wshapes.len());
+            for (wi, code_off, code_on) in wshapes {
+                let didx = cell_to_dust_idx[wi];
+                if didx != NO_NODE {
+                    resolved.push((didx, code_off, code_on));
+                    ext_shape_owners.insert(didx);
+                    node_to_nets[ext_nid as usize].push(dust_cell_net[didx as usize]);
+                }
+            }
+            if !resolved.is_empty() {
+                let eid = ext_wire_shapes.len() as u32;
+                ext_wire_shapes.push(resolved);
+                if let NodeKind::ExternalSource { ext_id, .. } =
+                    &mut nodes[ext_nid as usize].kind
+                {
+                    *ext_id = eid;
+                }
+            }
+        }
+
         // Flatten out_edges and node_nets into contiguous CSR arrays.
         let mut out_edges = Vec::new();
         let mut node_nets = Vec::new();
@@ -1356,6 +1656,13 @@ impl CompiledTickEngine {
             node.net_len = nets.len() as u16;
             node_nets.extend_from_slice(nets);
         }
+
+        let mut dust_idx_by_world: HashMap<usize, u32, PosBuildHasher> =
+            HashMap::with_capacity_and_hasher(dust_cells.len(), PosBuildHasher);
+        for (di, dc) in dust_cells.iter().enumerate() {
+            dust_idx_by_world.insert(dc.world_idx, di as u32);
+        }
+        let any_metastable = is_metastable.iter().any(|&m| m);
 
         let total_nodes = nodes.len();
         let mut engine = Box::new(Self {
@@ -1388,6 +1695,12 @@ impl CompiledTickEngine {
             boundary_hit_mark: vec![0; total_nodes],
             frozen_cells,
             dust_watches,
+            dust_idx_by_world,
+            dust_cell_net,
+            ext_wire_shapes,
+            ext_shape_owners,
+            is_metastable,
+            any_metastable,
         });
 
         // Import any existing torch toggles.
@@ -1759,7 +2072,10 @@ impl CompiledTickEngine {
                     self.notify_fanout(nid, now, boundary);
                 }
             }
-            NodeKind::Lever { .. } | NodeKind::Button { .. } | NodeKind::Boundary => {}
+            NodeKind::Lever { .. }
+            | NodeKind::Button { .. }
+            | NodeKind::ExternalSource { .. }
+            | NodeKind::Boundary => {}
         }
     }
 
@@ -1793,6 +2109,557 @@ impl CompiledTickEngine {
             }
             _ => false,
         }
+    }
+
+    /// Whether `state` is a `minecraft:redstone_block`.
+    #[inline]
+    pub(crate) fn is_redstone_block(&self, state: StateId) -> bool {
+        self.rules
+            .power_info_arc()
+            .get(state.raw() as usize)
+            .is_some_and(|&b| b & INFO_REDSTONE_BLOCK != 0)
+    }
+
+    /// Whether a `place_block` transition swaps a `minecraft:redstone_block`
+    /// with a non-redstone-block state.
+    #[inline]
+    pub(crate) fn is_redstone_block_toggle(&self, previous: StateId, next: StateId) -> bool {
+        previous != next && self.is_redstone_block(previous) != self.is_redstone_block(next)
+    }
+
+    /// Handle an external `place_block(pos, new_state)` toggling between
+    /// `minecraft:redstone_block` and an inert full sturdy block directly inside
+    /// the compiled graph (either updating an existing `ExternalSource` node or
+    /// live-attaching a new one, including wire-adjacent pins, without
+    /// recompiling the world).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_set_external_source(
+        &mut self,
+        world: &World,
+        behaviours: &BehaviourTable,
+        inventories: &crate::inventory::InventoryMap,
+        minecarts: &[crate::minecart::MinecartState],
+        pos: Pos,
+        previous: StateId,
+        new_state: StateId,
+        now: u64,
+    ) -> bool {
+        if previous == new_state {
+            return true;
+        }
+        let info = self.rules.power_info_arc();
+        let Some(&old_info) = info.get(previous.raw() as usize) else {
+            return false;
+        };
+        let Some(&new_info) = info.get(new_state.raw() as usize) else {
+            return false;
+        };
+        let old_rb = (old_info & INFO_REDSTONE_BLOCK) != 0;
+        let new_rb = (new_info & INFO_REDSTONE_BLOCK) != 0;
+        if old_rb == new_rb {
+            return false;
+        }
+        if behaviours.flags_of(previous) & FLAG_INERT == 0
+            || behaviours.flags_of(new_state) & FLAG_INERT == 0
+        {
+            return false;
+        }
+        if (old_info | new_info) & INFO_WIRE != 0 {
+            return false;
+        }
+        let inert_info = if old_rb { new_info } else { old_info };
+        if inert_info & (INFO_POWERED | INFO_SIGNAL_SOURCE | INFO_COMPARATOR) != 0 {
+            return false;
+        }
+        if (old_info & (INFO_FULL_CUBE | INFO_STURDY_UP))
+            != (new_info & (INFO_FULL_CUBE | INFO_STURDY_UP))
+        {
+            return false;
+        }
+
+        // Fast path: already an ExternalSource node in the compiled graph.
+        if let Some(&nid) = self.pos_to_node.get(&pos) {
+            let i = nid as usize;
+            let ext_id = match &mut self.nodes[i].kind {
+                NodeKind::ExternalSource { current, ext_id } => {
+                    *current = new_state;
+                    *ext_id
+                }
+                _ => return false,
+            };
+            if ext_id != NO_NODE {
+                for &(didx, code_off, code_on) in &self.ext_wire_shapes[ext_id as usize] {
+                    self.dust_cells[didx as usize].shape_code =
+                        if new_rb { code_on } else { code_off };
+                }
+            }
+            self.powered[i] = u8::from(new_rb);
+            self.power[i] = if new_rb { 15 } else { 0 };
+            self.mark_node_dirty(nid);
+            self.notify_fanout(nid, now, true);
+            return true;
+        }
+
+        // If `pos` was already a redstone_block at compile time, its constant
+        // signal 15 may have been baked into `const_floor`/`main_floor`; bail
+        // once so the caller promotes `pos` into `compiled_dynamic_sources`.
+        if old_rb {
+            return false;
+        }
+
+        // Live-attach path: `pos` was an inert full block (zero contribution to
+        // floors) becoming a redstone_block. Validate all 6 face neighbors in
+        // exact vanilla `UPDATE_ORDER`.
+        let bounds = world.bounds();
+        let Some(widx) = bounds.index(pos) else {
+            return false;
+        };
+        if world.local_reader(pos).is_none() {
+            return false;
+        }
+        let (sx, _sy, sz) = bounds.size();
+        let row = sx as isize;
+        let layer = (sx as usize * sz as usize) as isize;
+        let faces = [-layer, layer, -row, row, -1, 1];
+        let dust_offsets: [isize; 12] =
+            std::array::from_fn(|i| faces[2 + i % 4] + [0, layer, -layer][i / 4]);
+        let states = world.raw_states();
+
+        // Direct node edges: `(dst_nid, slot)` where slot: 0=NotifyOnly, 1=Main, 2=Side.
+        let mut attached_edges: [(u32, u8); 6] = [(0, 0); 6];
+        let mut attached_len = 0usize;
+        // Adjacent horizontal wires: `(wire_widx, didx, code_off, code_on)`.
+        let mut wire_seeds: [(usize, u32, u8, u8); 4] = [(0, 0, 0, 0); 4];
+        let mut wire_seed_len = 0usize;
+        let mut any_wire_off_connected = false;
+        let mut non_inert_neighbors = 0usize;
+
+        for dir in UPDATE_ORDER {
+            let npos = pos.offset(dir);
+            let Some(nidx) = bounds.index(npos) else {
+                return false;
+            };
+            let nstate = states[nidx];
+            let Some(&ninfo) = info.get(nstate.raw() as usize) else {
+                return false;
+            };
+            if ninfo & INFO_WIRE != 0 {
+                if matches!(dir, Dir::Up | Dir::Down) {
+                    return false;
+                }
+                let Some(&w_didx) = self.dust_idx_by_world.get(&nidx) else {
+                    return false;
+                };
+                if self.dust_cells[w_didx as usize].frozen_id != NO_NODE
+                    || self.ext_shape_owners.contains(&w_didx)
+                {
+                    return false;
+                }
+                // Reject if any Boundary/WireProxy sits adjacent to this wire.
+                for wdir in ALL_DIRS {
+                    if let Some(&wnid) = self.pos_to_node.get(&npos.offset(wdir)) {
+                        if matches!(
+                            self.nodes[wnid as usize].kind,
+                            NodeKind::Boundary | NodeKind::WireProxy { .. }
+                        ) {
+                            return false;
+                        }
+                    }
+                }
+                let Some((code_off, code_on, off_conn)) = crate::wire::preview_wire_shape_toggle(
+                    self.rules.as_ref(),
+                    world,
+                    npos,
+                    dir.opposite(),
+                    previous,
+                    new_state,
+                    false,
+                ) else {
+                    return false;
+                };
+                if off_conn {
+                    any_wire_off_connected = true;
+                }
+                non_inert_neighbors += 1;
+                wire_seeds[wire_seed_len] = (nidx, w_didx, code_off, code_on);
+                wire_seed_len += 1;
+                continue;
+            }
+            if let Some(&dst) = self.pos_to_node.get(&npos) {
+                non_inert_neighbors += 1;
+                let slot = match self.nodes[dst as usize].kind {
+                    NodeKind::Repeater { facing, .. } => {
+                        if facing.opposite() == dir.opposite() {
+                            return false;
+                        }
+                        if facing == dir.opposite() { 1 } else { 0 }
+                    }
+                    NodeKind::Comparator {
+                        facing,
+                        analog_through,
+                        ..
+                    } => {
+                        if facing.opposite() == dir.opposite() {
+                            return false;
+                        }
+                        if facing == dir.opposite() {
+                            if analog_through.is_some()
+                                || crate::components::PowerSource::analog_signal(
+                                    self.rules.as_ref(),
+                                    world,
+                                    inventories,
+                                    minecarts,
+                                    pos.offset(facing),
+                                )
+                                .is_some()
+                            {
+                                return false;
+                            }
+                            1
+                        } else if perp_dirs(facing).contains(&dir.opposite()) {
+                            2
+                        } else {
+                            0
+                        }
+                    }
+                    NodeKind::Torch { attached, .. } => {
+                        if dir == Dir::Down {
+                            return false;
+                        }
+                        if attached == dir.opposite() { 1 } else { 0 }
+                    }
+                    NodeKind::Lamp { .. } => 1,
+                    NodeKind::Lever { attached, .. } | NodeKind::Button { attached, .. } => {
+                        if attached == dir.opposite() {
+                            return false;
+                        }
+                        continue;
+                    }
+                    NodeKind::ExternalSource { .. } => continue,
+                    NodeKind::WireProxy { .. } | NodeKind::Boundary => return false,
+                };
+                attached_edges[attached_len] = (dst, slot);
+                attached_len += 1;
+            } else if behaviours.flags_of(nstate) & FLAG_INERT == 0
+                || (ninfo & INFO_REDSTONE_BLOCK == 0
+                    && ninfo & (INFO_POWERED | INFO_SIGNAL_SOURCE | INFO_COMPARATOR) != 0)
+            {
+                return false;
+            }
+        }
+
+        if any_wire_off_connected && non_inert_neighbors > 1 {
+            return false;
+        }
+
+        // If adjacent wires are present, run bounded BFS (depth <= 14) over the
+        // dust network(s) and discover all downstream node inputs & nets BEFORE
+        // mutating `self`.
+        let mut reached_dust: Vec<(u32, u8)> = Vec::new();
+        let mut touched_nets: Vec<u32> = Vec::new();
+        // Downstream node inputs from wires: `(dst_nid, slot, min_loss)`
+        // slot: 0=NotifyOnly, 1=Main, 2=Side
+        let mut wire_node_edges: Vec<(u32, u8, u8)> = Vec::new();
+
+        if wire_seed_len > 0 {
+            let mut dist_map: HashMap<usize, u8, PosBuildHasher> =
+                HashMap::with_hasher(PosBuildHasher);
+            let mut q: VecDeque<(usize, u8)> = VecDeque::new();
+            for &(w_widx, _, _, _) in &wire_seeds[..wire_seed_len] {
+                if dist_map.insert(w_widx, 0).is_none() {
+                    q.push_back((w_widx, 0));
+                }
+            }
+            while let Some((u_widx, d)) = q.pop_front() {
+                let Some(&u_didx) = self.dust_idx_by_world.get(&u_widx) else {
+                    return false;
+                };
+                if self.dust_cells[u_didx as usize].frozen_id != NO_NODE {
+                    return false;
+                }
+                reached_dust.push((u_didx, d));
+                let nid_net = self.dust_cell_net[u_didx as usize];
+                if !touched_nets.contains(&nid_net) {
+                    touched_nets.push(nid_net);
+                }
+                if d >= 14 {
+                    continue;
+                }
+                for k in 0..12 {
+                    let v_widx = u_widx.wrapping_add_signed(dust_offsets[k]);
+                    if info[states[v_widx].raw() as usize] & INFO_WIRE == 0 {
+                        continue;
+                    }
+                    if dist_map.contains_key(&v_widx) {
+                        continue;
+                    }
+                    let rev_k = match k {
+                        0 => 1, 1 => 0, 2 => 3, 3 => 2,
+                        4 => 9, 5 => 8, 6 => 11, 7 => 10,
+                        8 => 5, 9 => 4, 10 => 7, 11 => 6,
+                        _ => unreachable!(),
+                    };
+                    let in_v = dust_in_mask(states, &info, &faces, &dust_offsets, v_widx);
+                    if (in_v & (1 << rev_k)) != 0 {
+                        dist_map.insert(v_widx, d + 1);
+                        q.push_back((v_widx, d + 1));
+                    }
+                }
+            }
+
+            let mut record_wire_edge = |dst: u32, slot: u8, loss: u8| {
+                if let Some(e) = wire_node_edges
+                    .iter_mut()
+                    .find(|e| e.0 == dst && e.1 == slot)
+                {
+                    e.2 = e.2.min(loss);
+                } else {
+                    wire_node_edges.push((dst, slot, loss));
+                }
+            };
+
+            let wire_connects = |wpos: Pos, wstate: StateId, toward: Dir| -> bool {
+                match toward {
+                    Dir::Down => true,
+                    Dir::Up => false,
+                    side => crate::wire::connects_toward_fast(
+                        self.rules.as_ref(),
+                        world,
+                        wpos,
+                        info[wstate.raw() as usize] & INFO_WIRE_CONNECTED != 0,
+                        side,
+                    ),
+                }
+            };
+
+            for &(didx, loss) in &reached_dust {
+                let d_widx = self.dust_cells[didx as usize].world_idx;
+                let Some(dpos) = bounds.position_of(d_widx) else {
+                    return false;
+                };
+                let dstate = states[d_widx];
+                for (fi, &step) in faces.iter().enumerate() {
+                    let dir = ALL_DIRS[fi];
+                    let npos = dpos.offset(dir);
+                    if npos == pos {
+                        continue;
+                    }
+                    let nidx = d_widx.wrapping_add_signed(step);
+                    let connects = wire_connects(dpos, dstate, dir);
+                    if let Some(&dst) = self.pos_to_node.get(&npos) {
+                        match self.nodes[dst as usize].kind {
+                            NodeKind::Repeater { facing, .. } => {
+                                if facing == dir.opposite() && connects {
+                                    record_wire_edge(dst, 1, loss);
+                                }
+                            }
+                            NodeKind::Comparator { facing, .. } => {
+                                if facing == dir.opposite() && connects {
+                                    record_wire_edge(dst, 1, loss);
+                                } else if perp_dirs(facing).contains(&dir.opposite()) {
+                                    record_wire_edge(dst, 2, loss);
+                                }
+                            }
+                            NodeKind::Torch { attached, .. } => {
+                                if attached == dir.opposite() && connects {
+                                    record_wire_edge(dst, 1, loss);
+                                }
+                            }
+                            NodeKind::Lamp { .. } => {
+                                if connects {
+                                    record_wire_edge(dst, 1, loss);
+                                }
+                            }
+                            NodeKind::Boundary | NodeKind::WireProxy { .. } => return false,
+                            NodeKind::Lever { .. }
+                            | NodeKind::Button { .. }
+                            | NodeKind::ExternalSource { .. } => {}
+                        }
+                    }
+                    // Strong-powering through a conductor neighbor `npos`.
+                    if connects && (info[states[nidx].raw() as usize] & INFO_CONDUCTOR != 0) {
+                        for dir2 in ALL_DIRS {
+                            let cpos = npos.offset(dir2);
+                            if cpos == dpos || cpos == pos {
+                                continue;
+                            }
+                            if let Some(&dst) = self.pos_to_node.get(&cpos) {
+                                match self.nodes[dst as usize].kind {
+                                    NodeKind::Repeater { facing, .. }
+                                    | NodeKind::Comparator { facing, .. } => {
+                                        if facing == dir2.opposite() {
+                                            record_wire_edge(dst, 1, loss);
+                                        }
+                                    }
+                                    NodeKind::Torch { attached, .. } => {
+                                        if attached == dir2.opposite() {
+                                            record_wire_edge(dst, 1, loss);
+                                        }
+                                    }
+                                    NodeKind::Lamp { .. } => {
+                                        record_wire_edge(dst, 1, loss);
+                                    }
+                                    NodeKind::Boundary | NodeKind::WireProxy { .. } => {
+                                        return false;
+                                    }
+                                    NodeKind::Lever { .. }
+                                    | NodeKind::Button { .. }
+                                    | NodeKind::ExternalSource { .. } => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                if self.any_metastable {
+                    for dy in -2i32..=2 {
+                        let rem_y = 2 - dy.abs();
+                        for dz in -rem_y..=rem_y {
+                            let rem_z = rem_y - dz.abs();
+                            for dx in -rem_z..=rem_z {
+                                if dx == 0 && dy == 0 && dz == 0 {
+                                    continue;
+                                }
+                                let qpos = Pos::new(dpos.x + dx, dpos.y + dy, dpos.z + dz);
+                                if let Some(&dst) = self.pos_to_node.get(&qpos) {
+                                    if self.is_metastable.get(dst as usize).copied().unwrap_or(false) {
+                                        record_wire_edge(dst, 0, loss);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // All validation passed! Commit the new ExternalSource node atomically.
+        let new_nid = self.nodes.len() as u32;
+
+        // 1. Update reached dust cells' driver slices and adjacent wire shapes.
+        for &(didx, loss) in &reached_dust {
+            let dc = &mut self.dust_cells[didx as usize];
+            if 15 - loss > dc.const_floor {
+                let old_s = dc.drv_start as usize;
+                let old_e = old_s + dc.drv_len as usize;
+                let new_s = self.dust_cell_drivers.len() as u32;
+                self.dust_cell_drivers.extend_from_within(old_s..old_e);
+                self.dust_cell_drivers.push(InEdge {
+                    src: new_nid,
+                    loss,
+                });
+                dc.drv_start = new_s;
+                dc.drv_len += 1;
+            }
+        }
+        let ext_id = if wire_seed_len > 0 {
+            let mut shapes = Vec::with_capacity(wire_seed_len);
+            for &(_, w_didx, code_off, code_on) in &wire_seeds[..wire_seed_len] {
+                self.dust_cells[w_didx as usize].shape_code = code_on;
+                self.ext_shape_owners.insert(w_didx);
+                shapes.push((w_didx, code_off, code_on));
+            }
+            let eid = self.ext_wire_shapes.len() as u32;
+            self.ext_wire_shapes.push(shapes);
+            eid
+        } else {
+            NO_NODE
+        };
+
+        // 2. Append node_nets for this ExternalSource.
+        let net_start = self.node_nets.len() as u32;
+        self.node_nets.extend_from_slice(&touched_nets);
+        let net_len = touched_nets.len() as u16;
+
+        // 3. Merge direct + wire-driven node inputs and build out_edges.
+        let mut all_edges: Vec<(u32, u8, u8)> =
+            Vec::with_capacity(attached_len + wire_node_edges.len());
+        for &(dst, slot) in &attached_edges[..attached_len] {
+            all_edges.push((dst, slot, 0));
+        }
+        for (dst, slot, loss) in wire_node_edges {
+            if let Some(e) = all_edges.iter_mut().find(|e| e.0 == dst && e.1 == slot) {
+                e.2 = e.2.min(loss);
+            } else {
+                all_edges.push((dst, slot, loss));
+            }
+        }
+
+        let mut out_dsts: Vec<u32> = Vec::with_capacity(all_edges.len());
+        for &(dst, slot, loss) in &all_edges {
+            if slot == 1 {
+                let dnode = &mut self.nodes[dst as usize];
+                if 15 - loss > dnode.main_floor {
+                    let old_s = dnode.main_start as usize;
+                    let old_e = old_s + dnode.main_len as usize;
+                    let new_s = self.in_edges.len() as u32;
+                    self.in_edges.extend_from_within(old_s..old_e);
+                    self.in_edges.push(InEdge {
+                        src: new_nid,
+                        loss,
+                    });
+                    dnode.main_start = new_s;
+                    dnode.main_len += 1;
+                }
+            } else if slot == 2 {
+                let dnode = &mut self.nodes[dst as usize];
+                if 15 - loss > dnode.side_floor {
+                    let old_s = dnode.side_start as usize;
+                    let old_e = old_s + dnode.side_len as usize;
+                    let new_s = self.in_edges.len() as u32;
+                    self.in_edges.extend_from_within(old_s..old_e);
+                    self.in_edges.push(InEdge {
+                        src: new_nid,
+                        loss,
+                    });
+                    dnode.side_start = new_s;
+                    dnode.side_len += 1;
+                }
+            }
+            if !out_dsts.contains(&dst) {
+                out_dsts.push(dst);
+            }
+        }
+
+        let out_start = self.out_edges.len() as u32;
+        for dst in out_dsts {
+            self.out_edges.push(OutEdge {
+                dst,
+                kind: OutKind::Notify,
+            });
+        }
+        let out_len = (self.out_edges.len() as u32) - out_start;
+
+        self.nodes.push(Node {
+            pos,
+            world_idx: widx,
+            kind: NodeKind::ExternalSource {
+                current: new_state,
+                ext_id,
+            },
+            main_floor: 0,
+            side_floor: 0,
+            main_start: 0,
+            main_len: 0,
+            side_start: 0,
+            side_len: 0,
+            out_start,
+            out_len,
+            net_start,
+            net_len,
+        });
+        self.pos_to_node.insert(pos, new_nid);
+        self.power.push(15);
+        self.powered.push(1);
+        self.locked.push(0);
+        self.pending.push(0);
+        self.running.push(0);
+        self.dirty_node_mark.push(0);
+        self.boundary_hit_mark.push(0);
+        self.is_metastable.push(false);
+
+        self.mark_node_dirty(new_nid);
+        self.notify_fanout(new_nid, now, true);
+        true
     }
 
     /// Execute one complete game tick at `now`.
@@ -1923,7 +2790,10 @@ impl CompiledTickEngine {
                         self.notify_fanout(nid, now, false);
                     }
                 }
-                NodeKind::Lever { .. } | NodeKind::WireProxy { .. } | NodeKind::Boundary => {}
+                NodeKind::Lever { .. }
+                | NodeKind::ExternalSource { .. }
+                | NodeKind::WireProxy { .. }
+                | NodeKind::Boundary => {}
             }
             self.running[i] = 0;
         }
@@ -1962,6 +2832,7 @@ impl CompiledTickEngine {
             return;
         }
         let states = world.raw_states_mut();
+        let mut mutated_topology = false;
         for &nid in &self.dirty_nodes {
             let i = nid as usize;
             self.dirty_node_mark[i] = 0;
@@ -1983,10 +2854,14 @@ impl CompiledTickEngine {
                     comparator_out.insert(node.pos, self.power[i]);
                     pair.get(on)
                 }
-                NodeKind::Torch { states: pair }
+                NodeKind::Torch { states: pair, .. }
                 | NodeKind::Lamp { states: pair }
-                | NodeKind::Lever { states: pair }
+                | NodeKind::Lever { states: pair, .. }
                 | NodeKind::Button { states: pair, .. } => pair.get(on),
+                NodeKind::ExternalSource { current, .. } => {
+                    mutated_topology = true;
+                    current
+                }
                 NodeKind::WireProxy { .. } | NodeKind::Boundary => continue,
             };
             states[node.world_idx] = new_state;
@@ -2021,12 +2896,20 @@ impl CompiledTickEngine {
                 }
                 let old = states[dc.world_idx];
                 let old_p = ((info[old.raw() as usize] >> SHIFT_LEVEL) & 15) as u8;
-                if best != old_p {
+                let shape_changed = self.rules.wire_shape_code_of(old) != dc.shape_code;
+                if best != old_p || shape_changed {
+                    if shape_changed {
+                        mutated_topology = true;
+                    }
                     states[dc.world_idx] = self.rules.wire_state_by_code(best, dc.shape_code);
                 }
             }
         }
         self.dirty_nets.clear();
+
+        if mutated_topology {
+            world.clear_wire_nets();
+        }
 
         if !self.toggles.is_empty() || !toggles.is_empty() {
             toggles.clear();
@@ -2252,5 +3135,87 @@ mod tests {
             comp.compiled_tick_compiles()
         );
         assert!(comp.compiled_tick_active(), "expected compiled engine active after settle");
+    }
+
+    #[test]
+    fn external_source_place_block_toggles_in_place_and_matches_vanilla() {
+        // Two external input pins swapped via `place_block(wool <-> redstone_block)`:
+        // - Pin A at (1, 1, 3) directly behind a repeater
+        // - Pin B at (5, 1, 1) adjacent to a redstone wire feeding a comparator side
+        // Both live-attach and toggle repeatedly inside CompiledTickEngine with
+        // exactly 1 compile and 100% vanilla bit-for-bit parity (including wire shapes).
+        let mut blocks: Vec<(Pos, &str)> = Vec::new();
+        for x in 0..=12 {
+            for z in 0..=6 {
+                blocks.push((Pos::new(x, 0, z), "minecraft:stone"));
+            }
+        }
+        blocks.push((Pos::new(1, 1, 3), "minecraft:light_gray_wool"));
+        blocks.push((Pos::new(2, 1, 3), "minecraft:repeater[delay=2,facing=west,locked=false,powered=false]"));
+        blocks.push((Pos::new(3, 1, 3), "minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]"));
+        blocks.push((Pos::new(4, 1, 3), "minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]"));
+        blocks.push((Pos::new(5, 1, 3), "minecraft:comparator[facing=west,mode=subtract,powered=false]"));
+        blocks.push((Pos::new(6, 1, 3), "minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]"));
+        blocks.push((Pos::new(7, 1, 3), "minecraft:repeater[delay=1,facing=west,locked=false,powered=false]"));
+        blocks.push((Pos::new(8, 1, 3), "minecraft:redstone_lamp[lit=false]"));
+        // Side wire feed from Pin B at (5, 1, 0) -> wire at (5, 1, 1), (5, 1, 2) -> comparator side.
+        blocks.push((Pos::new(5, 1, 0), "minecraft:light_gray_wool"));
+        blocks.push((Pos::new(5, 1, 1), "minecraft:redstone_wire[east=none,north=side,power=0,south=side,west=none]"));
+        blocks.push((Pos::new(5, 1, 2), "minecraft:redstone_wire[east=none,north=side,power=0,south=side,west=none]"));
+        // Corner wire feed from Pin C at (1, 1, 5) next to wire at (2, 1, 5) with air to the south.
+        blocks.push((Pos::new(1, 1, 5), "minecraft:light_gray_wool"));
+        blocks.push((Pos::new(2, 1, 5), "minecraft:redstone_wire[east=none,north=side,power=0,south=side,west=none]"));
+        blocks.push((Pos::new(2, 1, 4), "minecraft:redstone_wire[east=none,north=side,power=0,south=side,west=none]"));
+
+        let mut plain = make_sim(&blocks);
+        let mut comp = make_sim(&blocks);
+        let rs_p = plain.registry_mut().intern("minecraft:redstone_block").unwrap();
+        let wool_p = plain.registry_mut().intern("minecraft:light_gray_wool").unwrap();
+        let rs_c = comp.registry_mut().intern("minecraft:redstone_block").unwrap();
+        let wool_c = comp.registry_mut().intern("minecraft:light_gray_wool").unwrap();
+        let mut tp = std::mem::take(plain.behaviours_mut());
+        register_all(plain.registry_mut(), &mut tp);
+        *plain.behaviours_mut() = tp;
+        let mut tc = std::mem::take(comp.behaviours_mut());
+        register_all(comp.registry_mut(), &mut tc);
+        *comp.behaviours_mut() = tc;
+        plain.world_mut().set_live_wire_plans(false);
+        comp.world_mut().set_live_wire_plans(true);
+
+        // Warm up 1 tick so CompiledTickEngine compiles while all pins are wool.
+        plain.step();
+        comp.step();
+        assert_eq!(comp.compiled_tick_compiles(), 1);
+
+        let schedule = [
+            (1u64, true, false, false),
+            (15, true, true, true),
+            (30, false, true, false),
+            (45, true, false, true),
+            (60, false, false, false),
+        ];
+        for t in 1..80u64 {
+            if let Some(&(_, a, b, c)) = schedule.iter().find(|&&(st, _, _, _)| st == t) {
+                plain.place_block(Pos::new(1, 1, 3), if a { rs_p } else { wool_p });
+                comp.place_block(Pos::new(1, 1, 3), if a { rs_c } else { wool_c });
+                plain.place_block(Pos::new(5, 1, 0), if b { rs_p } else { wool_p });
+                comp.place_block(Pos::new(5, 1, 0), if b { rs_c } else { wool_c });
+                plain.place_block(Pos::new(1, 1, 5), if c { rs_p } else { wool_p });
+                comp.place_block(Pos::new(1, 1, 5), if c { rs_c } else { wool_c });
+            }
+            plain.step();
+            comp.step();
+            assert!(
+                plain.world() == comp.world(),
+                "external_source world diff at tick {}",
+                plain.tick_count()
+            );
+            assert_eq!(plain.comparator_outputs(), comp.comparator_outputs());
+        }
+        assert_eq!(
+            comp.compiled_tick_compiles(),
+            1,
+            "expected zero recompiles across ExternalSource toggles"
+        );
     }
 }

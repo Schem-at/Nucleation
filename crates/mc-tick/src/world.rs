@@ -100,6 +100,9 @@ pub struct World {
     /// Monotonic generation bumped on every mutation *except* wire-power-only writes.
     non_wire_gen: u64,
     memo: SignalMemo,
+    /// Mirrors `Simulation::upd_log.is_some()` so handlers running inside a
+    /// `TickCtx::drain()` still know when delivered updates are being recorded.
+    pub(crate) recording_updates: bool,
     /// Remaining playback ticks, counted in block-entity order. Part of the
     /// checkpoint even when two jukeboxes have identical block states.
     pub(crate) jukebox_ticks: std::collections::HashMap<Pos, u32>,
@@ -177,6 +180,7 @@ impl World {
             state_gen: 1,
             non_wire_gen: 1,
             memo: SignalMemo::default(),
+            recording_updates: false,
             growth_limit: DEFAULT_GROWTH_LIMIT,
             jukebox_ticks: Default::default(),
             creaking_hearts: Default::default(),
@@ -272,6 +276,35 @@ impl World {
         self.ensure_memo_rules(rules_ptr);
         let key = ((world_idx as u64) << 3) | (facing as u64);
         let slot = ((world_idx ^ (world_idx >> 8) ^ ((facing as usize) * 37)) & MEMO_MASK) as usize;
+        let packed = (u64::from(powered) << 60) | ((self.state_gen & GEN_MASK) << 32) | key;
+        self.memo.piston_powered[slot].store(packed, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    pub(crate) fn memo_neighbor_signal_get(&self, rules_ptr: usize, world_idx: usize) -> Option<bool> {
+        if world_idx >= (1usize << 29) {
+            return None;
+        }
+        self.ensure_memo_rules(rules_ptr);
+        let key = ((world_idx as u64) << 3) | 6u64;
+        let slot = ((world_idx ^ (world_idx >> 8) ^ (6 * 37)) & MEMO_MASK) as usize;
+        let expected = ((self.state_gen & GEN_MASK) << 32) | key;
+        let raw = self.memo.piston_powered[slot].load(Ordering::Relaxed);
+        if (raw & 0x0FFF_FFFF_FFFF_FFFF) == expected {
+            Some((raw >> 60) != 0)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn memo_neighbor_signal_put(&self, rules_ptr: usize, world_idx: usize, powered: bool) {
+        if world_idx >= (1usize << 29) {
+            return;
+        }
+        self.ensure_memo_rules(rules_ptr);
+        let key = ((world_idx as u64) << 3) | 6u64;
+        let slot = ((world_idx ^ (world_idx >> 8) ^ (6 * 37)) & MEMO_MASK) as usize;
         let packed = (u64::from(powered) << 60) | ((self.state_gen & GEN_MASK) << 32) | key;
         self.memo.piston_powered[slot].store(packed, Ordering::Relaxed);
     }
@@ -623,9 +656,21 @@ impl World {
     }
 
     #[cfg(feature = "live-wire-plans")]
+    #[inline(always)]
+    pub(crate) fn wire_nets_should_try(&self) -> bool {
+        self.wire_nets.should_try()
+    }
+
+    #[cfg(feature = "live-wire-plans")]
     #[inline]
     pub(crate) fn wire_nets_bypassed(&self) -> bool {
         self.wire_nets.bypassed()
+    }
+
+    #[cfg(feature = "live-wire-plans")]
+    #[inline]
+    pub(crate) fn clear_wire_nets(&mut self) {
+        self.wire_nets.clear();
     }
 
     #[cfg(feature = "live-wire-plans")]

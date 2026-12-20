@@ -583,6 +583,7 @@ fn main() {
                 let mut elapsed_ns = 0u128;
                 for _ in 0..iters {
                     sim.restore(&ckpt);
+                    sim.discard_recording();
                     sim.set_rng_seed(0);
                     let start = Instant::now();
                     for t in 0..spec.ticks {
