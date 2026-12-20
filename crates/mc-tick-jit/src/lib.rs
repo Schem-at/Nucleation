@@ -10,15 +10,21 @@ pub use error::CompileError;
 #[cfg(feature = "gpu")]
 mod gpu;
 #[cfg(feature = "gpu")]
+mod gpu_tick_graph;
+#[cfg(feature = "gpu")]
 pub use gpu::{Gpu, GpuClocked, GpuContext};
+#[cfg(feature = "gpu")]
+pub use gpu_tick_graph::GpuTickGraph;
 #[cfg(all(test, feature = "native"))]
 mod kernel_tests;
 #[cfg(feature = "native")]
 mod native;
 mod trace;
+pub mod tick_graph;
 pub mod wgsl;
 #[cfg(feature = "native")]
 pub use native::Native;
+pub use tick_graph::{TickEdge, TickGraph, TickNode, TickNodeKind};
 pub use wgsl::{WgslKernel, WgslMode, WgslProgram};
 
 use mc_tick::{Pos, Simulation};

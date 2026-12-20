@@ -36,3 +36,7 @@ required-features = ["native"]
 [[example]]
 name = "gpu_bench"
 required-features = ["native", "gpu"]
+
+[[example]]
+name = "tick_graph_bench"
+required-features = ["native", "gpu"]

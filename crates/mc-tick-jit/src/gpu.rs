@@ -26,8 +26,8 @@ struct UniformParams {
 
 /// Shared `wgpu` compute device + queue + bind-group layout.
 pub struct GpuContext {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    pub(crate) device: wgpu::Device,
+    pub(crate) queue: wgpu::Queue,
     bgl: wgpu::BindGroupLayout,
     adapter_name: String,
     backend_name: String,

@@ -61,19 +61,14 @@ fn load_sim_into_workspace(
             (lo, nucleation_hdl::verify::simulate(&build, settle_ticks)?.sim)
         }
         Source::Schematic(schematic) => {
-            use nucleation::tick::{from_schematic, Pos, TickSettleMode};
-            let lo = schematic.get_bounding_box().min;
+            use nucleation::tick::{from_schematic_cropped, TickSettleMode};
             let extra = nucleation_hdl::verify::extra_states();
             let states: Vec<_> = extra.iter().map(String::as_str).collect();
-            let mut sim = from_schematic(
-                &schematic,
-                TickSettleMode::Placement,
-                Pos::new(lo.0, lo.1, lo.2),
-                &states,
-            )
-            .map_err(|e| e.to_string())?;
+            let (mut sim, origin) =
+                from_schematic_cropped(&schematic, TickSettleMode::Placement, &states)
+                    .map_err(|e| e.to_string())?;
             sim.run_until_quiescent(settle_ticks);
-            (lo, sim)
+            ((origin.x, origin.y, origin.z), sim)
         }
     };
     sim.discard_recording();

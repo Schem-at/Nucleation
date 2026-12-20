@@ -61,7 +61,7 @@ for dependency in local_only:
         "",
         text,
     )
-for feature in ("mc-tick", "routing", "hdl"):
+for feature in ("mc-tick", "live-wire-plans", "routing", "hdl"):
     text = re.sub(rf"(?m)^{re.escape(feature)} = \[[^\n]*\]\n", "", text)
     text = re.sub(rf'(?m)^\s*"{re.escape(feature)}",\n', "", text)
 # Dev-only helpers are local workspace crates too.

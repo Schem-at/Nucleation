@@ -55,8 +55,61 @@ pub struct Inventory {
     pub blocked_slots: u16,
 }
 
-/// The stack size everything is assumed to reach; see the module docs.
-const ASSUMED_MAX_STACK: f32 = 64.0;
+/// Vanilla default `maxStackSize` for items that do not stack to 64.
+///
+/// Redstone ROMs, signal-strength barrels, and furnace/hopper timers rely on
+/// 16-stack items (`snowball`, `egg`, `ender_pearl`, signs, banners, buckets)
+/// and 1-stack items (`wooden_shovel`, tools, armor, shulker boxes, minecarts,
+/// potions, books, cake) producing higher comparator fullness per item.
+pub fn max_stack_size(id: &str) -> u8 {
+    let bare = id.strip_prefix("minecraft:").unwrap_or(id);
+    match bare {
+        // 16-stackable items
+        "snowball" | "egg" | "blue_egg" | "brown_egg" | "ender_pearl" | "bucket"
+        | "honey_bottle" | "armor_stand" | "written_book" => 16,
+        s if s.ends_with("_sign")
+            || s.ends_with("_hanging_sign")
+            || s.ends_with("_banner") =>
+        {
+            16
+        }
+        // 1-stackable items
+        "wooden_shovel" | "stone_shovel" | "iron_shovel" | "golden_shovel" | "diamond_shovel"
+        | "netherite_shovel" | "wooden_pickaxe" | "stone_pickaxe" | "iron_pickaxe"
+        | "golden_pickaxe" | "diamond_pickaxe" | "netherite_pickaxe" | "wooden_axe"
+        | "stone_axe" | "iron_axe" | "golden_axe" | "diamond_axe" | "netherite_axe"
+        | "wooden_sword" | "stone_sword" | "iron_sword" | "golden_sword" | "diamond_sword"
+        | "netherite_sword" | "wooden_hoe" | "stone_hoe" | "iron_hoe" | "golden_hoe"
+        | "diamond_hoe" | "netherite_hoe" | "bow" | "crossbow" | "fishing_rod" | "shears"
+        | "flint_and_steel" | "shield" | "trident" | "elytra" | "totem_of_undying" | "mace"
+        | "brush" | "spyglass" | "goat_horn" | "carrot_on_a_stick"
+        | "warped_fungus_on_a_stick" | "water_bucket" | "lava_bucket" | "milk_bucket"
+        | "powder_snow_bucket" | "axolotl_bucket" | "cod_bucket" | "pufferfish_bucket"
+        | "salmon_bucket" | "tadpole_bucket" | "tropical_fish_bucket" | "minecart"
+        | "chest_minecart" | "furnace_minecart" | "hopper_minecart" | "tnt_minecart"
+        | "command_block_minecart" | "saddle" | "writable_book" | "enchanted_book"
+        | "knowledge_book" | "potion" | "splash_potion" | "lingering_potion"
+        | "mushroom_stew" | "rabbit_stew" | "beetroot_soup" | "suspicious_stew" | "cake"
+        | "shulker_box" | "bundle" | "wolf_armor" => 1,
+        s if s.ends_with("_shulker_box")
+            || s.ends_with("_bundle")
+            || s.ends_with("_bed")
+            || s.ends_with("_boat")
+            || s.ends_with("_raft")
+            || s.ends_with("_chest_boat")
+            || s.ends_with("_chest_raft")
+            || s.ends_with("_helmet")
+            || s.ends_with("_chestplate")
+            || s.ends_with("_leggings")
+            || s.ends_with("_boots")
+            || s.ends_with("_horse_armor")
+            || s.starts_with("music_disc_") =>
+        {
+            1
+        }
+        _ => 64,
+    }
+}
 
 impl Inventory {
     /// An empty container with `slots` slots.
@@ -94,7 +147,7 @@ impl Inventory {
     pub fn fullness_sum(&self) -> f32 {
         self.stacks
             .iter()
-            .map(|stack| f32::from(stack.count) / ASSUMED_MAX_STACK)
+            .map(|stack| f32::from(stack.count) / f32::from(max_stack_size(&stack.id)))
             .sum()
     }
 

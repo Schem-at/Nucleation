@@ -55,6 +55,93 @@ pub fn from_schematic(
     load_checked(schematic, settle, origin, extra_states)
 }
 
+/// Load a schematic after trimming any empty air border around its occupied
+/// blocks, block entities, and entities. Returns `(sim, offset)` where `offset`
+/// is the world coordinate corresponding to local `(0, 0, 0)` in `sim`.
+///
+/// Useful for WorldEdit exports with padded chunk headers (e.g. `256×256×256`
+/// boxes whose actual redstone machinery occupies far fewer cells).
+pub fn from_schematic_cropped(
+    schematic: &UniversalSchematic,
+    settle: TickSettleMode,
+    extra_states: &[&str],
+) -> Result<(Simulation, Pos), LoadError> {
+    let bb = schematic.get_bounding_box();
+    let cur_vol = dimensions(schematic);
+    if check_volume(cur_vol).is_ok() {
+        let origin = Pos::new(bb.min.0, bb.min.1, bb.min.2);
+        let sim = load_checked(schematic, settle, origin, extra_states)?;
+        return Ok((sim, origin));
+    }
+
+    // Compute tight bounding box across non-air blocks, block entities, and entities.
+    let mut min = (i32::MAX, i32::MAX, i32::MAX);
+    let mut max = (i32::MIN, i32::MIN, i32::MIN);
+    for (p, st) in schematic.iter_blocks() {
+        if st.name != "minecraft:air" {
+            min.0 = min.0.min(p.x);
+            min.1 = min.1.min(p.y);
+            min.2 = min.2.min(p.z);
+            max.0 = max.0.max(p.x);
+            max.1 = max.1.max(p.y);
+            max.2 = max.2.max(p.z);
+        }
+    }
+    for be in schematic.get_block_entities_as_list() {
+        min.0 = min.0.min(be.position.0);
+        min.1 = min.1.min(be.position.1);
+        min.2 = min.2.min(be.position.2);
+        max.0 = max.0.max(be.position.0);
+        max.1 = max.1.max(be.position.1);
+        max.2 = max.2.max(be.position.2);
+    }
+    if min.0 > max.0 {
+        return Err(LoadError::Volume("schematic contains no non-air blocks".into()));
+    }
+    let tight_size = (
+        max.0.saturating_sub(min.0).saturating_add(1),
+        max.1.saturating_sub(min.1).saturating_add(1),
+        max.2.saturating_sub(min.2).saturating_add(1),
+    );
+    check_volume(tight_size).map_err(LoadError::Volume)?;
+
+    let mut cropped = UniversalSchematic::new(
+        schematic
+            .metadata
+            .name
+            .clone()
+            .unwrap_or_else(|| "cropped".to_string()),
+    );
+    cropped.metadata = schematic.metadata.clone();
+    for (p, st) in schematic.iter_blocks() {
+        if st.name != "minecraft:air" {
+            cropped.set_block(p.x - min.0, p.y - min.1, p.z - min.2, &st);
+        }
+    }
+    for be in schematic.get_block_entities_as_list() {
+        let np = (
+            be.position.0 - min.0,
+            be.position.1 - min.1,
+            be.position.2 - min.2,
+        );
+        let mut be2 = be.clone();
+        be2.position = np;
+        cropped.set_block_entity(crate::block_position::BlockPosition::new(np.0, np.1, np.2), be2);
+    }
+    for ent in schematic.get_entities_as_list() {
+        let mut e2 = ent.clone();
+        e2.position = (
+            ent.position.0 - min.0 as f64,
+            ent.position.1 - min.1 as f64,
+            ent.position.2 - min.2 as f64,
+        );
+        cropped.add_entity(e2);
+    }
+    let origin = Pos::new(min.0, min.1, min.2);
+    let sim = load_checked(&cropped, settle, origin, extra_states)?;
+    Ok((sim, origin))
+}
+
 /// Load a generated circuit with an explicit native memory budget.
 ///
 /// The limit counts cells in the bounding box, including air. The engine
