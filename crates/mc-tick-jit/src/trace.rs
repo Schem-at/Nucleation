@@ -515,13 +515,12 @@ fn lower(
     Ok(circuit)
 }
 
-#[cfg(feature = "native")]
-pub(super) fn clocked(
+pub(super) fn clocked_plan(
     snapshot: Snapshot,
     inputs: &[Pos],
     clock: Pos,
     probes: &[Pos],
-) -> Result<Clocked, String> {
+) -> Result<ClockedPlan, String> {
     let mut pins = inputs.to_vec();
     pins.push(clock);
     let mut powered = FxHashSet::with_hasher(FxBuildHasher);
@@ -559,9 +558,9 @@ pub(super) fn clocked(
         .map_err(|e| format!("lock control must be independent of state and data: {e}"))?;
     let mut outputs = probes.to_vec();
     outputs.extend_from_slice(&state);
-    let mut phase = |high| {
+    let mut phase = |high| -> Result<ClockedPhasePlan, String> {
         let mut levels = vec![0; controls.len()];
-        locks.evaluate(&[high], &mut levels)?;
+        locks.evaluate(&[high], &mut levels).map_err(String::from)?;
         let mut sources = inputs.to_vec();
         let mut held = vec![];
         for (i, r) in ranges.iter().enumerate() {
@@ -572,11 +571,17 @@ pub(super) fn clocked(
         }
         // Only locked repeaters are cut. Open repeaters are real gates,
         // and any remaining combinational cycle is rejected by lower().
-        let plan = lower(&mut tr, &sources, &outputs, Some((clock, high)))?;
-        crate::clocked::Phase::new(plan, held)
+        let circuit = lower(&mut tr, &sources, &outputs, Some((clock, high)))?;
+        Ok(ClockedPhasePlan { circuit, held })
     };
     let low = phase(false)?;
     let high = phase(true)?;
     let initial = state.iter().map(|p| powered.contains(p)).collect();
-    Ok(Clocked::new(low, high, initial, inputs.len(), probes.len()))
+    Ok(ClockedPlan {
+        low,
+        high,
+        initial,
+        inputs: inputs.len(),
+        probes: probes.len(),
+    })
 }

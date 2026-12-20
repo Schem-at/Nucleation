@@ -3368,13 +3368,16 @@ dependencies = [
 name = "mc-tick-jit"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "cranelift-codegen",
  "cranelift-frontend",
  "cranelift-jit",
  "cranelift-module",
  "mc-tick",
+ "pollster",
  "quartz_nbt",
  "serde_json",
+ "wgpu",
 ]
 
 [[package]]

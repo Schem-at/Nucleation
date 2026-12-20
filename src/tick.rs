@@ -109,8 +109,12 @@ fn load_checked(
     origin: Pos,
     extra_states: &[&str],
 ) -> Result<Simulation, LoadError> {
-    let structure = mc_tick::Structure::parse(&to_gametest_snbt(schematic))
-        .map_err(|e| LoadError::Simulation(structure_parse_detail(&e, true)))?;
+    let structure = if let Some(direct) = build_structure_direct(schematic) {
+        direct
+    } else {
+        mc_tick::Structure::parse(&to_gametest_snbt(schematic))
+            .map_err(|e| LoadError::Simulation(structure_parse_detail(&e, true)))?
+    };
     wire_simulation(
         &structure,
         origin,
@@ -119,6 +123,94 @@ fn load_checked(
         schematic.metadata.source_data_version,
     )
     .map_err(LoadError::Simulation)
+}
+
+/// Fast in-memory `UniversalSchematic -> mc_tick::Structure` path for modern
+/// block-only schematics (no entities, block entities, or experimental feature
+/// flags). Skips SNBT text serialization and re-parsing while producing the
+/// exact same normalized coordinates, palette descriptors, and bounds.
+fn build_structure_direct(schematic: &UniversalSchematic) -> Option<mc_tick::Structure> {
+    const FLATTENING_DATA_VERSION: i32 = 1519;
+    let source_dv = schematic
+        .metadata
+        .source_data_version
+        .or(schematic.metadata.mc_version);
+    if source_dv.is_some_and(|dv| dv < FLATTENING_DATA_VERSION) {
+        return None;
+    }
+    if !schematic.get_entities_as_list().is_empty()
+        || !schematic.get_block_entities_as_list().is_empty()
+        || !schematic.metadata.source_enabled_features.is_empty()
+    {
+        return None;
+    }
+
+    let bb = schematic.get_bounding_box();
+    let (mx, my, mz) = bb.min;
+    let size = (bb.max.0 - mx + 1, bb.max.1 - my + 1, bb.max.2 - mz + 1);
+    let data_version = Some(source_dv.unwrap_or(crate::dataconverter::CANONICAL_DATA_VERSION));
+
+    let mut palette: Vec<String> = Vec::new();
+    let mut palette_index: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut blocks: Vec<(Pos, usize)> = Vec::new();
+    let mut props: Vec<(&str, &str)> = Vec::new();
+    let mut desc_buf = String::new();
+
+    for (pos, state) in schematic.iter_blocks() {
+        if state.name == "minecraft:air" {
+            continue;
+        }
+        desc_buf.clear();
+        desc_buf.push_str(&state.name);
+        if !state.properties.is_empty() {
+            props.clear();
+            props.extend(
+                state
+                    .properties
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str())),
+            );
+            props.sort_unstable();
+            desc_buf.push('[');
+            for (i, (k, v)) in props.iter().enumerate() {
+                if i > 0 {
+                    desc_buf.push(',');
+                }
+                desc_buf.push_str(k);
+                desc_buf.push('=');
+                desc_buf.push_str(v);
+            }
+            desc_buf.push(']');
+        }
+        let idx = if let Some(&existing) = palette_index.get(&desc_buf) {
+            existing
+        } else {
+            let owned = desc_buf.clone();
+            let id = palette.len();
+            palette.push(owned.clone());
+            palette_index.insert(owned, id);
+            id
+        };
+        blocks.push((Pos::new(pos.x - mx, pos.y - my, pos.z - mz), idx));
+    }
+
+    Some(mc_tick::Structure {
+        size,
+        data_version,
+        experimental_minecarts: false,
+        experimental_redstone: false,
+        palette,
+        blocks,
+        inventories: Vec::new(),
+        inventory_blocked_slots: Vec::new(),
+        comparator_outputs: Vec::new(),
+        creaking_hearts: Vec::new(),
+        block_entities: Vec::new(),
+        commands: Vec::new(),
+        entities: Vec::new(),
+        item_entities: Vec::new(),
+    })
 }
 
 const MARGIN: i32 = 4;

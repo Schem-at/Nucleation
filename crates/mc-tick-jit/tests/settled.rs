@@ -113,10 +113,10 @@ fn invalid_pins_state_and_feedback_are_rejected() {
             "minecraft:repeater[delay=1,facing=east,locked=false,powered=false]",
         ),
     ]);
-    assert!(Circuit::compile(&cycle, &[], &[a])
-        .err()
-        .unwrap()
-        .contains("feedback"));
+    assert!(matches!(
+        Circuit::compile(&cycle, &[], &[a]),
+        Err(mc_tick_jit::CompileError::FeedbackCycle(_))
+    ));
     let lock = sim(&[
         (a, WEST),
         (
@@ -127,15 +127,16 @@ fn invalid_pins_state_and_feedback_are_rejected() {
     assert!(Circuit::compile(&lock, &[], &[a])
         .err()
         .unwrap()
+        .to_string()
         .contains("lock"));
     let unsupported = sim(&[(
         a,
         "minecraft:stone_button[face=floor,facing=north,powered=false]",
     )]);
-    assert!(Circuit::compile(&unsupported, &[], &[a])
-        .err()
-        .unwrap()
-        .contains("unsupported"));
+    assert!(matches!(
+        Circuit::compile(&unsupported, &[], &[a]),
+        Err(mc_tick_jit::CompileError::UnsupportedComponent(_))
+    ));
 }
 
 #[cfg(feature = "native")]

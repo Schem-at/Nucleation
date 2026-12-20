@@ -598,7 +598,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-latest
             os_tag: macos
             arch_tag: aarch64
             ext: tar.gz
