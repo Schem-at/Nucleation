@@ -49,7 +49,7 @@ public final class NucleationRegionManager {
         String dimension;
         int minX, minY, minZ;
         int maxX, maxY, maxZ;
-        long rate = 1;
+        double rate = 1.0;
         boolean paused = false;
         boolean jitEnabled = true;
         boolean fastWire = false;
@@ -209,7 +209,7 @@ public final class NucleationRegionManager {
             throw new IllegalStateException("Dimension for '" + name + "' is not loaded.");
         }
         BoundingBox box = old.getBox();
-        long rate = old.getRate();
+        double rate = old.getRate();
         boolean paused = old.isPaused();
         boolean jit = old.isJitEnabled();
         boolean fastWire = old.isFastWire();

@@ -177,7 +177,8 @@ public final class SpigotRegionManager {
                     default -> ChatColor.GOLD;
                 };
                 String speed = r.isPaused() ? ChatColor.RED + "Paused"
-                        : ChatColor.GREEN + (r.getRate() + "×");
+                        : (r.getRate() < 1.0 ? ChatColor.AQUA : ChatColor.GREEN)
+                                + SpigotRegionEngine.formatRate(r.getRate());
                 String probes = r.getProbeCount() > 0
                         ? ChatColor.GRAY + " • " + ChatColor.LIGHT_PURPLE + r.getProbeCount() + " probes"
                         : "";
@@ -296,7 +297,7 @@ public final class SpigotRegionManager {
         String name;
         String world;
         int minX, minY, minZ, maxX, maxY, maxZ;
-        long rate = 1;
+        double rate = 1.0;
         boolean paused = false;
         boolean jitEnabled = true;
         boolean fastWire = false;

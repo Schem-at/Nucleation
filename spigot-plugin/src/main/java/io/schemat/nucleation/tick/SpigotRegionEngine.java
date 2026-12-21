@@ -118,7 +118,8 @@ public final class SpigotRegionEngine {
     private final List<BlockData> paletteCache = new ArrayList<>();
     private final List<ItemStack> itemPaletteCache = new ArrayList<>();
 
-    private volatile long rate = 1;
+    private volatile double rate = 1.0;
+    private double rateAccumulator = 0.0;
     private volatile boolean paused = false;
     private volatile boolean jitEnabled = true;
     private volatile boolean fastWire = false;
@@ -468,7 +469,7 @@ public final class SpigotRegionEngine {
     public IntBox getBox() { return box; }
     public boolean contains(int x, int y, int z) { return box.contains(x, y, z); }
     public boolean containsWithHalo(int x, int y, int z) { return haloBox.contains(x, y, z); }
-    public long getRate() { return rate; }
+    public double getRate() { return rate; }
     public boolean isPaused() { return paused; }
     public boolean isJitEnabled() { return jitEnabled; }
     public boolean isFastWire() { return fastWire; }
@@ -493,11 +494,28 @@ public final class SpigotRegionEngine {
     public boolean isScopeVisible() { return probeOverlay.isScopeVisible(); }
     public String getProbeLabel(int chId) { return probeOverlay.getLabel(chId); }
 
-    public void setRate(long rate) {
-        this.rate = Math.max(0L, rate);
+    public void setRate(double rate) {
+        double clamped = Double.isFinite(rate) ? Math.max(0.0, Math.min(100_000.0, rate)) : 1.0;
+        this.rate = clamped;
+        this.rateAccumulator = 0.0;
         if (this.rate > INLINE_RATE_THRESHOLD) {
             ensureWorkerStarted();
         }
+    }
+
+    public static String formatRate(double rate) {
+        if (rate <= 0.0) {
+            return "0×";
+        }
+        double rounded = Math.rint(rate);
+        if (Math.abs(rate - rounded) < 1e-6) {
+            return String.format(Locale.ROOT, "%d×", (long) rounded);
+        }
+        String s = String.format(Locale.ROOT, "%.3f", rate);
+        int end = s.length();
+        while (end > 0 && s.charAt(end - 1) == '0') end--;
+        if (end > 0 && s.charAt(end - 1) == '.') end--;
+        return s.substring(0, end) + "×";
     }
 
     public void setPaused(boolean paused) { this.paused = paused; }
@@ -719,11 +737,18 @@ public final class SpigotRegionEngine {
                 || pendingWarpCompletionMessage != null
                 || (!paused && rate > INLINE_RATE_THRESHOLD);
         if (!useAsync) {
-            if (paused || rate <= 0) {
+            if (paused || rate <= 0.0) {
                 refreshProbeOverlay(world);
                 return;
             }
-            stepAndFlushInline(world, rate, false);
+            rateAccumulator += rate;
+            long ticksDue = (long) Math.floor(rateAccumulator + 1e-9);
+            if (ticksDue <= 0L) {
+                refreshProbeOverlay(world);
+                return;
+            }
+            rateAccumulator = Math.max(0.0, rateAccumulator - ticksDue);
+            stepAndFlushInline(world, ticksDue, false);
             refreshProbeOverlay(world);
             return;
         }
@@ -740,8 +765,9 @@ public final class SpigotRegionEngine {
             if (handle == 0) return;
             syncPlayersLocked(world);
 
-            if (!activeWarp && !paused && rate > 0) {
-                queuedBgTicks = Math.min(rate * 2L, queuedBgTicks + rate);
+            if (!activeWarp && !paused && rate > 0.0) {
+                long rateTicks = Math.max(1L, Math.round(rate));
+                queuedBgTicks = Math.min(rateTicks * 2L, queuedBgTicks + rateTicks);
             }
             if (shouldFlush) {
                 drainIntoDirectBufferLocked(0L, false, true, false);
@@ -788,6 +814,13 @@ public final class SpigotRegionEngine {
 
     public boolean onPlayerUseBlock(World world, Block clicked) {
         if (!box.contains(clicked)) return false;
+        if (!pendingContainerSyncs.isEmpty()) {
+            List<Long> toSync = new ArrayList<>(pendingContainerSyncs);
+            pendingContainerSyncs.clear();
+            for (long k : toSync) {
+                syncContainerFromWorld(world, unpackX(k), unpackY(k), unpackZ(k), false);
+            }
+        }
         yieldRequested.set(true);
         nativeLock.lock();
         try {

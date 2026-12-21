@@ -291,8 +291,8 @@ final class LiveBridgeApi {
                 NucleationRegionManager.saveRegions(server);
             }
             case "rate" -> {
-                long rate = req.has("rate") ? req.get("rate").getAsLong() : 1L;
-                r.setRate(Math.max(1L, rate));
+                double rate = req.has("rate") ? req.get("rate").getAsDouble() : 1.0;
+                r.setRate(Math.max(0.0, rate));
                 NucleationRegionManager.saveRegions(server);
                 out.addProperty("rate", r.getRate());
             }

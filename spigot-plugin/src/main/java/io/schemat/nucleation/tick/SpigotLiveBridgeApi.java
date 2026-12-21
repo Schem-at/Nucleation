@@ -286,8 +286,8 @@ final class SpigotLiveBridgeApi {
                 SpigotRegionManager.saveRegions(plugin);
             }
             case "rate" -> {
-                long rate = req.has("rate") ? req.get("rate").getAsLong() : 1L;
-                r.setRate(Math.max(1L, rate));
+                double rate = req.has("rate") ? req.get("rate").getAsDouble() : 1.0;
+                r.setRate(Math.max(0.0, rate));
                 SpigotRegionManager.saveRegions(plugin);
                 out.addProperty("rate", r.getRate());
             }

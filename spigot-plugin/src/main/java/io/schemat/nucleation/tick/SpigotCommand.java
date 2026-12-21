@@ -34,7 +34,7 @@ import org.bukkit.persistence.PersistentDataType;
  */
 final class SpigotCommand implements CommandExecutor, TabCompleter {
     private static final List<String> ROOT_SUBS = List.of(
-            "bind", "rebind", "unbind", "status", "rate", "warp", "stop", "step",
+            "bind", "rebind", "unbind", "status", "list", "regions", "rate", "warp", "stop", "step",
             "pause", "resume", "save", "checkpoint", "rewind", "reset", "use",
             "visual", "sync", "flush", "budget", "shader", "probe", "scope", "fuzz",
             "hud", "jit", "fastwire", "autocompile", "keeploaded", "help"
@@ -53,13 +53,14 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
             return true;
         }
         if (args.length == 0) {
-            return cmdStatus(sender, null);
+            return cmdOpenMenu(sender);
         }
         String sub = args[0].toLowerCase(Locale.ROOT);
         try {
             return switch (sub) {
                 case "help" -> cmdHelp(sender);
                 case "status" -> cmdStatus(sender, arg(args, 1));
+                case "list", "regions" -> cmdList(sender);
                 case "bind" -> cmdBind(sender, args);
                 case "rebind" -> cmdRebind(sender, arg(args, 1));
                 case "unbind" -> cmdUnbind(sender, arg(args, 1));
@@ -111,7 +112,8 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
     private boolean cmdHelp(CommandSender s) {
         s.sendMessage(ChatColor.AQUA + "" + ChatColor.BOLD + "⚡ Nucleation Quick Guide (Spigot/Paper)");
         s.sendMessage(ChatColor.GRAY + "  /nuc bind <name> [x1 y1 z1 x2 y2 z2]  - Accelerate WorldEdit selection or box");
-        s.sendMessage(ChatColor.GRAY + "  /nuc rate <1..100000> [region]         - Set speed multiplier (e.g. 10 = 10×)");
+        s.sendMessage(ChatColor.GRAY + "  /nuc rate <0.05..100000> [region]      - Set speed (e.g. 0.25 = slow-mo, 10 = 10×)");
+        s.sendMessage(ChatColor.GRAY + "  /nuc list                              - Compact 1-line index of all bound regions");
         s.sendMessage(ChatColor.GRAY + "  /nuc warp <ticks|idle> [region]        - Fast-forward in background");
         s.sendMessage(ChatColor.GRAY + "  /nuc step [ticks] [region]             - Single-step while paused");
         s.sendMessage(ChatColor.GRAY + "  /nuc save / rewind [region]            - Instant state snapshot & restore");
@@ -174,7 +176,7 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
         World w = r.getWorld();
         IntBox box = r.getBox();
         String rName = r.getName();
-        long oldRate = r.getRate();
+        double oldRate = r.getRate();
         int oldVis = r.getVisualSkipMask();
         int oldShader = r.getShaderStyle();
         SpigotRegionEngine fresh = SpigotRegionManager.bind(plugin, rName, w, box);
@@ -202,6 +204,88 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
         return true;
     }
 
+    private boolean cmdOpenMenu(CommandSender sender) {
+        var all = SpigotRegionManager.all();
+        if (all.isEmpty()) {
+            sender.sendMessage(ChatColor.YELLOW + "[Nucleation] No bound regions. Use /nuc bind <name> (or /nuc help).");
+            return true;
+        }
+        SpigotRegionEngine focused = findFocusedRegion(asPlayer(sender));
+        if (focused != null) {
+            sendStatusLine(sender, focused);
+            return true;
+        }
+        return cmdList(sender);
+    }
+
+    private SpigotRegionEngine findFocusedRegion(Player player) {
+        var all = SpigotRegionManager.all();
+        if (all.size() == 1) {
+            return all.iterator().next();
+        }
+        if (player == null) {
+            return null;
+        }
+        Location loc = player.getLocation();
+        SpigotRegionEngine inside = SpigotRegionManager.findContaining(
+                loc.getWorld(), loc.getBlockX(), loc.getBlockY(), loc.getBlockZ());
+        if (inside != null) {
+            return inside;
+        }
+        Block target = player.getTargetBlockExact(32);
+        if (target != null) {
+            SpigotRegionEngine looked = SpigotRegionManager.findContaining(
+                    target.getWorld(), target.getX(), target.getY(), target.getZ());
+            if (looked != null) {
+                return looked;
+            }
+        }
+        return null;
+    }
+
+    private boolean cmdList(CommandSender sender) {
+        var all = SpigotRegionManager.all();
+        if (all.isEmpty()) {
+            sender.sendMessage(ChatColor.YELLOW + "[Nucleation] No bound regions. Use /nuc bind <name> (or /nuc help).");
+            return true;
+        }
+        sender.sendMessage(ChatColor.AQUA + "" + ChatColor.BOLD + "⚡ Nucleation Regions "
+                + ChatColor.GRAY + "(" + all.size() + " bound — click [Open] for controls)");
+        for (SpigotRegionEngine r : all) {
+            SpigotRegionEngine.StepStats st = r.getLastStats();
+            ChatColor tc = switch (st.tier()) {
+                case 2 -> ChatColor.AQUA;
+                case 1 -> ChatColor.LIGHT_PURPLE;
+                default -> ChatColor.GOLD;
+            };
+            String speed = r.isPaused() ? ChatColor.RED + "Paused"
+                    : (r.getRate() < 1.0 ? ChatColor.AQUA : ChatColor.GREEN) + SpigotRegionEngine.formatRate(r.getRate());
+            String n = r.getName();
+            if (sender instanceof Player p) {
+                ComponentBuilder row = new ComponentBuilder("  • ").color(ChatColor.DARK_GRAY)
+                        .append(n).color(ChatColor.WHITE).bold(true)
+                        .append(" ").bold(false)
+                        .append(st.modeName()).color(tc)
+                        .append(" · ").color(ChatColor.DARK_GRAY)
+                        .append(speed)
+                        .append("  ")
+                        .append(btn("Open", "/nuc status " + n, "Open controls for '" + n + "'", ChatColor.AQUA))
+                        .append(" ")
+                        .append(btn(r.isPaused() ? "Play" : "Pause",
+                                (r.isPaused() ? "/nuc resume " : "/nuc pause ") + n,
+                                r.isPaused() ? "Resume '" + n + "'" : "Pause '" + n + "'",
+                                r.isPaused() ? ChatColor.GREEN : ChatColor.YELLOW))
+                        .append(" ")
+                        .append(btn("Unbind", "/nuc unbind " + n, "Return '" + n + "' to vanilla", ChatColor.RED));
+                p.spigot().sendMessage(row.create());
+            } else {
+                sender.sendMessage("  • " + n + " (" + st.modeName() + " · "
+                        + (r.isPaused() ? "Paused" : SpigotRegionEngine.formatRate(r.getRate())) + ")");
+            }
+        }
+        return true;
+    }
+
     private boolean cmdStatus(CommandSender sender, String name) {
         if (name != null) {
             SpigotRegionEngine r = SpigotRegionManager.get(name);
@@ -212,15 +296,7 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
             sendStatusLine(sender, r);
             return true;
         }
-        var all = SpigotRegionManager.all();
-        if (all.isEmpty()) {
-            sender.sendMessage(ChatColor.YELLOW + "[Nucleation] No bound regions. Use /nuc bind <name> (or /nuc help).");
-            return true;
-        }
-        for (SpigotRegionEngine r : all) {
-            sendStatusLine(sender, r);
-        }
-        return true;
+        return cmdOpenMenu(sender);
     }
 
     private void sendStatusLine(CommandSender sender, SpigotRegionEngine r) {
@@ -232,9 +308,19 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
         };
         double simMs = st.elapsedNs() / 1e6;
         double tps = (st.elapsedNs() > 0 && st.ticksRun() > 0) ? (st.ticksRun() * 1e9 / st.elapsedNs()) : 0.0;
-        String speed = r.isPaused() ? ChatColor.RED + "Paused"
-                : ChatColor.GREEN + (r.getRate() == 1 ? "1× (20 TPS)"
-                        : String.format(Locale.ROOT, "%d× (%,.0f TPS)", r.getRate(), tps > 0 ? tps : r.getRate() * 20.0));
+        double rate = r.getRate();
+        String speed;
+        if (r.isPaused()) {
+            speed = ChatColor.RED + "Paused";
+        } else if (Math.abs(rate - 1.0) < 1e-6) {
+            speed = ChatColor.GREEN + "1× (20 TPS)";
+        } else if (rate < 1.0) {
+            speed = ChatColor.AQUA + String.format(Locale.ROOT, "%s (%.1f TPS)",
+                    SpigotRegionEngine.formatRate(rate), rate * 20.0);
+        } else {
+            speed = ChatColor.GREEN + String.format(Locale.ROOT, "%s (%,.0f TPS)",
+                    SpigotRegionEngine.formatRate(rate), tps > 0 ? tps : rate * 20.0);
+        }
         String cp = r.hasCheckpoint() ? " • Saved @" + r.getCheckpointTick() : "";
         sender.sendMessage(tc + "⚡ " + ChatColor.WHITE + ChatColor.BOLD + r.getName()
                 + ChatColor.GRAY + String.format(Locale.ROOT, "  %dx%dx%d • ",
@@ -252,8 +338,10 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
                     r.isPaused() ? "Resume ticking" : "Pause ticking",
                     r.isPaused() ? ChatColor.GREEN : ChatColor.YELLOW));
             r1.append(" ").append(btn("+1t", "/nuc step 1 " + n, "Step 1 tick", ChatColor.AQUA));
-            r1.append(" ").append(btn("+10t", "/nuc step 10 " + n, "Step 10 ticks", ChatColor.AQUA));
-            r1.append(" ").append(btn("1×", "/nuc rate 1 " + n, "Vanilla speed", ChatColor.WHITE));
+            r1.append(" ").append(btn("0.1×", "/nuc rate 0.1 " + n, "Slow-mo (2 TPS)", ChatColor.AQUA));
+            r1.append(" ").append(btn("0.25×", "/nuc rate 0.25 " + n, "Slow-mo (5 TPS)", ChatColor.AQUA));
+            r1.append(" ").append(btn("0.5×", "/nuc rate 0.5 " + n, "Half speed (10 TPS)", ChatColor.AQUA));
+            r1.append(" ").append(btn("1×", "/nuc rate 1 " + n, "Vanilla speed (20 TPS)", ChatColor.WHITE));
             r1.append(" ").append(btn("10×", "/nuc rate 10 " + n, "10× speed", ChatColor.WHITE));
             r1.append(" ").append(btn("100×", "/nuc rate 100 " + n, "100× speed", ChatColor.WHITE));
             r1.append(" ").append(btn("Warp 1k", "/nuc warp 1000 " + n, "Fast-forward 1,000 ticks", ChatColor.LIGHT_PURPLE));
@@ -275,7 +363,7 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
             ComponentBuilder r2 = new ComponentBuilder("  Tools: ").color(ChatColor.DARK_GRAY);
             r2.append(btn("Save", "/nuc save " + n, "Save state checkpoint", ChatColor.GREEN));
             r2.append(" ").append(btn("Rewind", "/nuc rewind " + n, "Restore last checkpoint", ChatColor.GOLD));
-            r2.append(" ").append(btn("Visuals:" + r.describeVisualModeFriendly(), "/nuc visual " + nextVis + " " + n, "Cycle visual filter", ChatColor.AQUA));
+            r2.append(" ").append(btn("Vis:" + r.describeVisualModeFriendly(), "/nuc visual " + nextVis + " " + n, "Cycle visual filter", ChatColor.AQUA));
             r2.append(" ").append(btn("Shader:" + r.getShaderStyleName(), "/nuc shader " + nextShader + " " + n, "Cycle region shader", ChatColor.AQUA));
             r2.append(" ").append(btn(r.getProbeCount() > 0 ? "Probes:" + r.getProbeCount() : "Probe",
                     r.getProbeCount() > 0 ? "/nuc probe list " + n : "/nuc probe", "Multimeter probes", ChatColor.LIGHT_PURPLE));
@@ -283,6 +371,9 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
                     r.isScopeVisible() ? "/nuc scope off " + n : "/nuc scope " + n, "Toggle 64t oscilloscope",
                     r.isScopeVisible() ? ChatColor.GREEN : ChatColor.AQUA));
             r2.append(" ").append(btn("HUD", "/nuc hud", "Toggle ActionBar HUD", ChatColor.YELLOW));
+            if (SpigotRegionManager.all().size() > 1) {
+                r2.append(" ").append(btn("All (" + SpigotRegionManager.all().size() + ")", "/nuc list", "Show all bound regions", ChatColor.GRAY));
+            }
             r2.append(" ").append(btn("Unbind", "/nuc unbind " + n, "Return region to vanilla", ChatColor.RED));
             p.spigot().sendMessage(r2.create());
         }
@@ -299,15 +390,25 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
 
     private boolean cmdRate(CommandSender s, String[] args) {
         if (args.length < 2) {
-            s.sendMessage(ChatColor.RED + "Usage: /nuc rate <ticksPerServerTick> [region]");
+            s.sendMessage(ChatColor.RED + "Usage: /nuc rate <ticksPerServerTick> [region] (e.g. 0.1, 0.25, 0.5, 1, 10)");
             return true;
         }
-        long rate = Long.parseLong(args[1]);
+        double rate = Double.parseDouble(args[1]);
+        if (!Double.isFinite(rate) || rate < 0.0 || rate > 100_000.0) {
+            s.sendMessage(ChatColor.RED + "[Nucleation] Rate must be between 0 and 100000 (e.g. 0.1, 0.25, 0.5, 1, 10).");
+            return true;
+        }
         SpigotRegionEngine r = resolve(s, arg(args, 2));
         if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
         r.setRate(rate);
         SpigotRegionManager.saveRegions(plugin);
-        s.sendMessage(ChatColor.GREEN + String.format(Locale.ROOT, "[Nucleation] '%s' speed set to %d× (target %,d TPS).", r.getName(), rate, rate * 20L));
+        double targetTps = rate * 20.0;
+        String tpsStr = targetTps < 20.0
+                ? String.format(Locale.ROOT, "%.1f TPS", targetTps)
+                : String.format(Locale.ROOT, "%,.0f TPS", targetTps);
+        s.sendMessage(ChatColor.GREEN + String.format(
+                Locale.ROOT, "[Nucleation] '%s' speed set to %s (target %s).",
+                r.getName(), SpigotRegionEngine.formatRate(rate), tpsStr));
         return true;
     }
 
@@ -891,6 +992,7 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
                 case "probe" -> prefixFilter(List.of("wand", "add", "list", "remove", "clear"), args[1]);
                 case "scope" -> prefixFilter(List.of("off", "trigger", "arm", "export"), args[1]);
                 case "fuzz" -> prefixFilter(List.of("seeds", "locationality", "spam", "replay"), args[1]);
+                case "rate" -> prefixFilter(List.of("0.1", "0.25", "0.5", "1", "10", "100"), args[1]);
                 case "warp" -> prefixFilter(List.of("idle", "100", "1000", "10000"), args[1]);
                 case "jit", "fastwire", "autocompile", "keeploaded", "hud" -> prefixFilter(List.of("true", "false"), args[1]);
                 default -> prefixFilter(SpigotRegionManager.names(), args[1]);

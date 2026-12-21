@@ -189,7 +189,8 @@ public final class RegionEngine {
     private final Map<String, BlockState> knownBlockStates = new HashMap<>(256);
     private final List<ItemStack> itemPaletteCache = new ArrayList<>();
 
-    private volatile long rate = 1;
+    private volatile double rate = 1.0;
+    private double rateAccumulator = 0.0;
     private volatile boolean paused = false;
     private volatile boolean jitEnabled = true;
     private volatile boolean fastWire = false;
@@ -608,15 +609,32 @@ public final class RegionEngine {
         return haloBox.isInside(pos);
     }
 
-    public long getRate() {
+    public double getRate() {
         return rate;
     }
 
-    public void setRate(long rate) {
-        this.rate = Math.max(0L, rate);
+    public void setRate(double rate) {
+        double clamped = Double.isFinite(rate) ? Math.max(0.0, Math.min(100_000.0, rate)) : 1.0;
+        this.rate = clamped;
+        this.rateAccumulator = 0.0;
         if (this.rate > INLINE_RATE_THRESHOLD) {
             ensureWorkerStarted();
         }
+    }
+
+    public static String formatRate(double rate) {
+        if (rate <= 0.0) {
+            return "0×";
+        }
+        double rounded = Math.rint(rate);
+        if (Math.abs(rate - rounded) < 1e-6) {
+            return String.format(Locale.ROOT, "%d×", (long) rounded);
+        }
+        String s = String.format(Locale.ROOT, "%.3f", rate);
+        int end = s.length();
+        while (end > 0 && s.charAt(end - 1) == '0') end--;
+        if (end > 0 && s.charAt(end - 1) == '.') end--;
+        return s.substring(0, end) + "×";
     }
 
     public int getFlushInterval() {
@@ -1070,11 +1088,16 @@ public final class RegionEngine {
                     .withStyle(ChatFormatting.GREEN));
         } else if (paused) {
             line.append(Component.literal("Paused").withStyle(ChatFormatting.RED));
-        } else if (rate == 1) {
+        } else if (Math.abs(rate - 1.0) < 1e-6) {
             line.append(Component.literal("1× (20 TPS)").withStyle(ChatFormatting.GREEN));
+        } else if (rate < 1.0) {
+            line.append(Component.literal(String.format(
+                    Locale.ROOT, "%s (%.1f TPS)", formatRate(rate), rate * 20.0
+            )).withStyle(ChatFormatting.AQUA));
         } else {
-            line.append(Component.literal(String.format(Locale.ROOT, "%d× (%,.0f TPS)", rate, tps))
-                    .withStyle(ChatFormatting.GREEN));
+            line.append(Component.literal(String.format(
+                    Locale.ROOT, "%s (%,.0f TPS)", formatRate(rate), tps > 0 ? tps : rate * 20.0
+            )).withStyle(ChatFormatting.GREEN));
         }
         line.append(Component.literal("  •  Visuals: " + describeVisualModeFriendly()).withStyle(ChatFormatting.GRAY));
         if (flushMs >= 2.0) {
@@ -1215,11 +1238,18 @@ public final class RegionEngine {
                 || pendingWarpCompletionMessage != null
                 || (!paused && rate > INLINE_RATE_THRESHOLD);
         if (!useAsync) {
-            if (paused || rate <= 0) {
+            if (paused || rate <= 0.0) {
                 refreshProbeOverlay(level);
                 return;
             }
-            stepAndFlushInline(level, rate, false);
+            rateAccumulator += rate;
+            long ticksDue = (long) Math.floor(rateAccumulator + 1e-9);
+            if (ticksDue <= 0L) {
+                refreshProbeOverlay(level);
+                return;
+            }
+            rateAccumulator = Math.max(0.0, rateAccumulator - ticksDue);
+            stepAndFlushInline(level, ticksDue, false);
             checkFlushBudgetHint(level);
             refreshProbeOverlay(level);
             return;
@@ -1239,9 +1269,10 @@ public final class RegionEngine {
             }
             syncPlayersLocked(level);
 
-            if (!activeWarp && !paused && rate > 0) {
-                long maxBacklog = rate * 2L;
-                queuedBgTicks = Math.min(maxBacklog, queuedBgTicks + rate);
+            if (!activeWarp && !paused && rate > 0.0) {
+                long rateTicks = Math.max(1L, Math.round(rate));
+                long maxBacklog = rateTicks * 2L;
+                queuedBgTicks = Math.min(maxBacklog, queuedBgTicks + rateTicks);
             }
 
             if (shouldFlush) {
@@ -1606,6 +1637,13 @@ public final class RegionEngine {
     public boolean onPlayerUseBlock(ServerLevel level, BlockPos worldPos, BlockState clickedState) {
         if (!box.isInside(worldPos)) {
             return false;
+        }
+        if (!pendingContainerSyncs.isEmpty()) {
+            List<BlockPos> toSync = new ArrayList<>(pendingContainerSyncs);
+            pendingContainerSyncs.clear();
+            for (BlockPos cp : toSync) {
+                syncContainerFromLevel(level, cp, false);
+            }
         }
         yieldRequested.set(true);
         nativeLock.lock();
