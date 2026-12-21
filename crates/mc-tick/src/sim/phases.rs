@@ -1674,6 +1674,15 @@ impl Simulation {
         self.propagate();
     }
 
+    /// Notify horizontal comparators (directly and through one conductive block)
+    /// that the container inventory at `pos` changed from outside the simulation.
+    pub fn notify_comparator_output_changed(&mut self, pos: Pos) {
+        #[cfg(feature = "live-wire-plans")]
+        self.flush_and_drop_compiled();
+        self.update_neighbour_for_output_signal(pos);
+        self.propagate();
+    }
+
     /// `Level.updateNeighbourForOutputSignal`: the *comparator* notification a
     /// changed container sends.
     ///
@@ -2396,6 +2405,9 @@ impl Simulation {
                     || crate::diagnostics::trace_notify_enabled();
                 let trace_events = crate::diagnostics::trace_events_enabled();
                 for entry in due.drain(..) {
+                    if !self.world.in_sim_bounds(entry.pos) {
+                        continue;
+                    }
                     let Some(previous) = self.world.swap(entry.pos, entry.state) else {
                         continue;
                     };

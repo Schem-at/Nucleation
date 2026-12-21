@@ -381,8 +381,45 @@ fn add_branching_blocks_flags(
     true
 }
 
+/// When `world.sim_bounds()` is restricted (region with a pinned external
+/// halo), refuse any piston push/pull that would extend, push, destroy, or
+/// pull blocks across the region boundary into/out of the host-owned halo.
+#[inline]
+fn plan_in_sim_bounds(
+    world: &World,
+    head_or_start: Pos,
+    move_dir: Dir,
+    to_push: &[Pos],
+    to_destroy: &[Pos],
+) -> bool {
+    if world.sim_bounds().is_none() {
+        return true;
+    }
+    if !world.in_sim_bounds(head_or_start) {
+        return false;
+    }
+    for &p in to_push {
+        if !world.in_sim_bounds(p) || !world.in_sim_bounds(p.offset(move_dir)) {
+            return false;
+        }
+    }
+    for &p in to_destroy {
+        if !world.in_sim_bounds(p) {
+            return false;
+        }
+    }
+    true
+}
+
 fn resolve_push_flags(world: &World, table: &[u8], piston: Pos, dir: Dir) -> SmallPushPlan {
     let start = piston.offset(dir);
+    if !world.in_sim_bounds(start) {
+        return SmallPushPlan {
+            to_push: SmallPosVec::new(),
+            to_destroy: SmallPosVec::new(),
+            possible: false,
+        };
+    }
     let mut to_push = SmallPosVec::new();
     let mut to_destroy = SmallPosVec::new();
 
@@ -443,6 +480,14 @@ fn resolve_push_flags(world: &World, table: &[u8], piston: Pos, dir: Dir) -> Sma
         index += 1;
     }
 
+    if !plan_in_sim_bounds(world, start, dir, &to_push, &to_destroy) {
+        return SmallPushPlan {
+            to_push: SmallPosVec::new(),
+            to_destroy: SmallPosVec::new(),
+            possible: false,
+        };
+    }
+
     SmallPushPlan {
         to_push,
         to_destroy,
@@ -453,6 +498,13 @@ fn resolve_push_flags(world: &World, table: &[u8], piston: Pos, dir: Dir) -> Sma
 fn resolve_pull_flags(world: &World, table: &[u8], piston: Pos, facing: Dir) -> SmallPushPlan {
     let push_dir = facing.opposite();
     let start = piston.offset(facing).offset(facing);
+    if !world.in_sim_bounds(start) {
+        return SmallPushPlan {
+            to_push: SmallPosVec::new(),
+            to_destroy: SmallPosVec::new(),
+            possible: false,
+        };
+    }
 
     let start_f = mov_flags(world, table, start);
     if (start_f & MOV_EMPTY != 0) || (start_f & MOV_MOVABLE == 0) {
@@ -511,6 +563,14 @@ fn resolve_pull_flags(world: &World, table: &[u8], piston: Pos, facing: Dir) -> 
         index += 1;
     }
 
+    if !plan_in_sim_bounds(world, start, push_dir, &to_push, &to_destroy) {
+        return SmallPushPlan {
+            to_push: SmallPosVec::new(),
+            to_destroy: SmallPosVec::new(),
+            possible: false,
+        };
+    }
+
     SmallPushPlan {
         possible: true,
         to_push,
@@ -528,6 +588,13 @@ fn resolve_push_small(
         return resolve_push_flags(world, table, piston, dir);
     }
     let start = piston.offset(dir);
+    if !world.in_sim_bounds(start) {
+        return SmallPushPlan {
+            to_push: SmallPosVec::new(),
+            to_destroy: SmallPosVec::new(),
+            possible: false,
+        };
+    }
     let mut to_push = SmallPosVec::new();
     let mut to_destroy = SmallPosVec::new();
 
@@ -583,6 +650,14 @@ fn resolve_push_small(
             };
         }
         index += 1;
+    }
+
+    if !plan_in_sim_bounds(world, start, dir, &to_push, &to_destroy) {
+        return SmallPushPlan {
+            to_push: SmallPosVec::new(),
+            to_destroy: SmallPosVec::new(),
+            possible: false,
+        };
     }
 
     SmallPushPlan {
@@ -809,6 +884,13 @@ fn resolve_pull_small(
     }
     let push_dir = facing.opposite();
     let start = piston.offset(facing).offset(facing);
+    if !world.in_sim_bounds(start) {
+        return SmallPushPlan {
+            to_push: SmallPosVec::new(),
+            to_destroy: SmallPosVec::new(),
+            possible: false,
+        };
+    }
 
     if movability.is_empty(world, start) || !movability.is_movable(world, start) {
         return SmallPushPlan {
@@ -873,6 +955,14 @@ fn resolve_pull_small(
             };
         }
         index += 1;
+    }
+
+    if !plan_in_sim_bounds(world, start, push_dir, &to_push, &to_destroy) {
+        return SmallPushPlan {
+            to_push: SmallPosVec::new(),
+            to_destroy: SmallPosVec::new(),
+            possible: false,
+        };
     }
 
     SmallPushPlan {

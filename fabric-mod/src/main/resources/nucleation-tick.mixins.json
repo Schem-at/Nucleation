@@ -8,6 +8,7 @@
     "LevelBlockEntityTickMixin",
     "BlockEntityChangedMixin",
     "LevelSetBlockMixin",
+    "NeighborUpdaterMixin",
     "ServerPlayerGameModeMixin",
     "ResourcePackResponseMixin",
     "ProjectileAccessor",

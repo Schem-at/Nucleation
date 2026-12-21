@@ -76,6 +76,7 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.ButtonBlock;
+import net.minecraft.world.level.block.ComparatorBlock;
 import net.minecraft.world.level.block.DetectorRailBlock;
 import net.minecraft.world.level.block.LeverBlock;
 import net.minecraft.world.level.block.NoteBlock;
@@ -219,10 +220,11 @@ public final class RegionEngine {
     private volatile int flushBudgetMs = 12;
     private long serverTickCounter = 0;
 
-    // Batched external block edits (coalesced per server tick for WorldEdit / live building).
-    private final Map<BlockPos, BlockState> pendingBlockEdits = new LinkedHashMap<>();
-    // Slow-region (<20 TPS) clock-domain-crossing latch: holds a falling edge until the next sim tick
-    // so short 20 TPS vanilla pulses on the boundary halo are never overwritten before being sampled.
+    // Batched external interior edits (always flushed immediately on every server tick).
+    private final Map<BlockPos, BlockState> pendingInteriorEdits = new LinkedHashMap<>();
+    // Batched external halo signal updates (silent; for slow rate < 1.0 regions, held until the
+    // next sim tick with rising-edge latching so brief 20 TPS vanilla pulses are never dropped).
+    private final Map<BlockPos, BlockState> pendingHaloEdits = new LinkedHashMap<>();
     private final Map<BlockPos, BlockState> deferredHaloFollowup = new LinkedHashMap<>();
     // Scratch lists for outgoing boundary notifications fired AFTER endFlush() (when isFlushing() == false).
     private final List<BlockPos> deferredBoundaryPositions = new ArrayList<>(32);
@@ -415,7 +417,9 @@ public final class RegionEngine {
         // Clear any vanilla ticks or piston block events triggered while populating initial containers/blocks.
         level.getBlockTicks().clearArea(box);
         level.clearBlockEvents(box);
-        engine.pendingBlockEdits.clear();
+        engine.pendingInteriorEdits.clear();
+        engine.pendingHaloEdits.clear();
+        engine.deferredHaloFollowup.clear();
         engine.pendingContainerSyncs.clear();
 
         // Spawn 1:1 visual mirror entities in topological order (vehicles before riders).
@@ -584,16 +588,21 @@ public final class RegionEngine {
                 }
 
                 // Scan ONLY existing block entities in this chunk (zero empty-cell lookups!).
+                // Include containers/comparators in the 2-block outer halo so interior
+                // comparators can read vanilla chests/barrels/comparators outside the seam.
                 for (Map.Entry<BlockPos, BlockEntity> entry : chunk.getBlockEntities().entrySet()) {
                     BlockPos pos = entry.getKey();
-                    if (!box.isInside(pos)) {
+                    boolean inside = box.isInside(pos);
+                    if (!inside && !haloBoxForBind(ox, oy, oz, sx, sy, sz, pos)) {
                         continue;
                     }
                     BlockEntity be = entry.getValue();
                     int lx = pos.getX() - ox;
                     int ly = pos.getY() - oy;
                     int lz = pos.getZ() - oz;
-                    blockEntities.add3(lx, ly, lz);
+                    if (inside) {
+                        blockEntities.add3(lx, ly, lz);
+                    }
 
                     if (be instanceof ComparatorBlockEntity comp) {
                         int sig = comp.getOutputSignal();
@@ -1286,7 +1295,9 @@ public final class RegionEngine {
             if (handle == 0) {
                 throw new IllegalStateException("Region is closed.");
             }
-            pendingBlockEdits.clear();
+            pendingInteriorEdits.clear();
+            pendingHaloEdits.clear();
+            deferredHaloFollowup.clear();
             activeWarp = false;
             queuedBgTicks = 0;
             clearWarpBossBar();
@@ -1299,8 +1310,45 @@ public final class RegionEngine {
             nativeLock.unlock();
         }
         applyDirectBufferToLevel(level, true);
+        resyncHaloFromLevel(level);
         shaderOverlay.triggerEditRipple();
         return restored;
+    }
+
+    private static boolean haloBoxForBind(int ox, int oy, int oz, int sx, int sy, int sz, BlockPos pos) {
+        int x = pos.getX(), y = pos.getY(), z = pos.getZ();
+        return x >= ox - 2 && x <= ox + sx + 1
+                && y >= oy - 2 && y <= oy + sy + 1
+                && z >= oz - 2 && z <= oz + sz + 1;
+    }
+
+    /** Re-sync the 2-block outer vanilla halo into native state after a checkpoint rewind. */
+    private void resyncHaloFromLevel(ServerLevel level) {
+        if (handle == 0 || level == null) {
+            return;
+        }
+        BlockPos.MutableBlockPos mp = new BlockPos.MutableBlockPos();
+        int minX = originX - 2, maxX = originX + sizeX + 1;
+        int minY = Math.max(level.getMinY(), originY - 2);
+        int maxY = Math.min(level.getMaxY(), originY + sizeY + 1);
+        int minZ = originZ - 2, maxZ = originZ + sizeZ + 1;
+        for (int wy = minY; wy <= maxY; wy++) {
+            for (int wz = minZ; wz <= maxZ; wz++) {
+                for (int wx = minX; wx <= maxX; wx++) {
+                    if (wx >= originX && wx < originX + sizeX
+                            && wy >= originY && wy < originY + sizeY
+                            && wz >= originZ && wz < originZ + sizeZ) {
+                        continue;
+                    }
+                    mp.set(wx, wy, wz);
+                    BlockState st = level.getBlockState(mp);
+                    pendingHaloEdits.put(mp.immutable(), st);
+                    if (st.hasBlockEntity()) {
+                        pendingContainerSyncs.putIfAbsent(mp.immutable(), Boolean.FALSE);
+                    }
+                }
+            }
+        }
     }
 
     public StepStats stepWhilePaused(ServerLevel level, long ticks) {
@@ -1631,15 +1679,18 @@ public final class RegionEngine {
         shaderOverlay.tick(level, lastStats.tier(), activeWarp, paused, lastBlockDeltas);
         updateWarpBossBar(level);
 
-        // Flush any queued external player / WorldEdit edits in one single batch!
-        int syncedEdits = 0;
-        if (!pendingBlockEdits.isEmpty()) {
+        // Flush interior player/WorldEdit edits immediately on every server tick.
+        // For slow (<20 TPS) running regions, keep halo bus updates latched until
+        // the region actually steps a sim tick so brief 20 TPS vanilla pulses are never dropped!
+        boolean flushHaloNow = paused || rate >= 1.0;
+        int syncedInteriorEdits = 0;
+        if (!pendingInteriorEdits.isEmpty() || (flushHaloNow && !pendingHaloEdits.isEmpty())) {
             yieldRequested.set(true);
             nativeLock.lock();
             try {
                 yieldRequested.set(false);
                 if (handle != 0) {
-                    syncedEdits = flushPendingEditsLocked();
+                    syncedInteriorEdits = flushPendingEditsLocked(flushHaloNow);
                 }
             } finally {
                 nativeLock.unlock();
@@ -1652,7 +1703,7 @@ public final class RegionEngine {
                 syncContainerFromLevel(level, entry.getKey(), entry.getValue());
             }
         }
-        if (syncedEdits > 0) {
+        if (syncedInteriorEdits > 0) {
             shaderOverlay.triggerEditRipple();
             awaitingAutocompileNotice = autocompile;
             String suffix = autocompile ? " (optimizing...)" : "";
@@ -1662,7 +1713,7 @@ public final class RegionEngine {
                             .append(Component.literal(name).withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
                             .append(Component.literal(String.format(
                                     Locale.ROOT, "  •  Synced %d edit%s%s",
-                                    syncedEdits, syncedEdits == 1 ? "" : "s", suffix
+                                    syncedInteriorEdits, syncedInteriorEdits == 1 ? "" : "s", suffix
                             )).withStyle(ChatFormatting.YELLOW))
             );
         }
@@ -2164,44 +2215,61 @@ public final class RegionEngine {
             return;
         }
         BlockPos imm = worldPos.immutable();
-        // Slow-region CDC latch: when rate < 1.0 (fewer than 1 sim tick per server tick),
-        // preserve a rising redstone edge in the halo for the next sim tick and defer the
-        // falling edge to the following sim tick instead of coalescing ON->OFF to a no-op.
-        if (!box.isInside(imm) && rate < 1.0) {
-            BlockState queued = pendingBlockEdits.get(imm);
+        if (box.isInside(imm)) {
+            pendingInteriorEdits.put(imm, newState);
+            if (newState.hasBlockEntity()) {
+                pendingContainerSyncs.putIfAbsent(imm, Boolean.FALSE);
+            }
+            if (!hasPlayerSensitiveBlocks && isPlayerSensitiveBlockDesc(BuiltInRegistries.BLOCK.getKey(newState.getBlock()).getPath())) {
+                hasPlayerSensitiveBlocks = true;
+            }
+            return;
+        }
+        // Halo block update (vanilla-owned outside the region):
+        // For slow (<20 TPS) regions, latch a rising redstone edge in pendingHaloEdits
+        // until the next sim tick and defer the falling edge to the following sim tick.
+        if (rate < 1.0 && !paused) {
+            BlockState queued = pendingHaloEdits.get(imm);
             if (queued != null && isRedstoneActiveState(queued) && !isRedstoneActiveState(newState)) {
                 deferredHaloFollowup.put(imm, newState);
                 return;
             }
             deferredHaloFollowup.remove(imm);
         }
-        // Coalesce rapid player/WorldEdit edits and flush them in one batch on the next tick.
-        pendingBlockEdits.put(imm, newState);
-        if (box.isInside(imm) && newState.hasBlockEntity()) {
+        pendingHaloEdits.put(imm, newState);
+        if (newState.hasBlockEntity()) {
             pendingContainerSyncs.putIfAbsent(imm, Boolean.FALSE);
-        }
-        if (!hasPlayerSensitiveBlocks && isPlayerSensitiveBlockDesc(BuiltInRegistries.BLOCK.getKey(newState.getBlock()).getPath())) {
-            hasPlayerSensitiveBlocks = true;
         }
     }
 
     public void onExternalContainerChanged(BlockPos worldPos) {
-        if (!box.isInside(worldPos)) {
+        if (!haloBox.isInside(worldPos)) {
             return;
         }
-        pendingContainerSyncs.put(worldPos.immutable(), Boolean.TRUE);
+        boolean inside = box.isInside(worldPos);
+        pendingContainerSyncs.put(worldPos.immutable(), inside ? Boolean.TRUE : Boolean.FALSE);
     }
 
     private int flushPendingEditsLocked() {
-        if (pendingBlockEdits.isEmpty() || handle == 0) {
+        return flushPendingEditsLocked(true);
+    }
+
+    private int flushPendingEditsLocked(boolean includeHalo) {
+        if (handle == 0) {
             return 0;
         }
-        int n = pendingBlockEdits.size();
-        if (n == 1) {
-            Map.Entry<BlockPos, BlockState> only = pendingBlockEdits.entrySet().iterator().next();
+        int interiorCount = pendingInteriorEdits.size();
+        int haloCount = includeHalo ? pendingHaloEdits.size() : 0;
+        int total = interiorCount + haloCount;
+        if (total == 0) {
+            return 0;
+        }
+        if (total == 1) {
+            Map<BlockPos, BlockState> src = interiorCount == 1 ? pendingInteriorEdits : pendingHaloEdits;
+            Map.Entry<BlockPos, BlockState> only = src.entrySet().iterator().next();
             BlockPos wp = only.getKey();
             String desc = BlockStateParser.serialize(only.getValue());
-            pendingBlockEdits.clear();
+            src.clear();
             NativeTickBridge.nativeSetBlock(
                     handle,
                     wp.getX() - originX,
@@ -2209,13 +2277,15 @@ public final class RegionEngine {
                     wp.getZ() - originZ,
                     desc
             );
-            promoteDeferredHaloFollowup();
-            return 1;
+            if (includeHalo) {
+                promoteDeferredHaloFollowup();
+            }
+            return interiorCount;
         }
-        int[] coords = new int[n * 3];
-        String[] descs = new String[n];
+        int[] coords = new int[total * 3];
+        String[] descs = new String[total];
         int i = 0;
-        for (Map.Entry<BlockPos, BlockState> entry : pendingBlockEdits.entrySet()) {
+        for (Map.Entry<BlockPos, BlockState> entry : pendingInteriorEdits.entrySet()) {
             BlockPos wp = entry.getKey();
             coords[i * 3] = wp.getX() - originX;
             coords[i * 3 + 1] = wp.getY() - originY;
@@ -2223,15 +2293,28 @@ public final class RegionEngine {
             descs[i] = BlockStateParser.serialize(entry.getValue());
             i++;
         }
-        pendingBlockEdits.clear();
+        pendingInteriorEdits.clear();
+        if (includeHalo) {
+            for (Map.Entry<BlockPos, BlockState> entry : pendingHaloEdits.entrySet()) {
+                BlockPos wp = entry.getKey();
+                coords[i * 3] = wp.getX() - originX;
+                coords[i * 3 + 1] = wp.getY() - originY;
+                coords[i * 3 + 2] = wp.getZ() - originZ;
+                descs[i] = BlockStateParser.serialize(entry.getValue());
+                i++;
+            }
+            pendingHaloEdits.clear();
+        }
         NativeTickBridge.nativeSetBlocksBatch(handle, coords, descs);
-        promoteDeferredHaloFollowup();
-        return n;
+        if (includeHalo) {
+            promoteDeferredHaloFollowup();
+        }
+        return interiorCount;
     }
 
     private void promoteDeferredHaloFollowup() {
         if (!deferredHaloFollowup.isEmpty()) {
-            pendingBlockEdits.putAll(deferredHaloFollowup);
+            pendingHaloEdits.putAll(deferredHaloFollowup);
             deferredHaloFollowup.clear();
         }
     }
@@ -2241,9 +2324,10 @@ public final class RegionEngine {
     }
 
     public void syncContainerFromLevel(ServerLevel level, BlockPos worldPos, boolean notifyPlayer) {
-        if (!box.isInside(worldPos)) {
+        if (!haloBox.isInside(worldPos)) {
             return;
         }
+        boolean inside = box.isInside(worldPos);
         BlockEntity be = level.getBlockEntity(worldPos);
         if (!(be instanceof Container container)) {
             return;
@@ -2297,19 +2381,21 @@ public final class RegionEngine {
                 );
             }
         });
-        shaderOverlay.triggerEditRipple();
-        if (notifyPlayer) {
-            String shortName = (blockName.startsWith("minecraft:") ? blockName.substring(10) : blockName)
-                    .replace('_', ' ');
-            sendNearbyActionBar(
-                    level,
-                    Component.literal("⚡ ").withStyle(ChatFormatting.GREEN)
-                            .append(Component.literal(name).withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
-                            .append(Component.literal(String.format(
-                                    Locale.ROOT, "  •  Synced %s (%d stack%s)",
-                                    shortName, idArr.length, idArr.length == 1 ? "" : "s"
-                            )).withStyle(ChatFormatting.GREEN))
-            );
+        if (inside) {
+            shaderOverlay.triggerEditRipple();
+            if (notifyPlayer) {
+                String shortName = (blockName.startsWith("minecraft:") ? blockName.substring(10) : blockName)
+                        .replace('_', ' ');
+                sendNearbyActionBar(
+                        level,
+                        Component.literal("⚡ ").withStyle(ChatFormatting.GREEN)
+                                .append(Component.literal(name).withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
+                                .append(Component.literal(String.format(
+                                        Locale.ROOT, "  •  Synced %s (%d stack%s)",
+                                        shortName, idArr.length, idArr.length == 1 ? "" : "s"
+                                )).withStyle(ChatFormatting.GREEN))
+                );
+            }
         }
     }
 
@@ -3121,7 +3207,21 @@ public final class RegionEngine {
         if (cPos != null) {
             for (int i = 0; i < cPos.length; i++) {
                 BlockPos cp = cPos[i];
-                level.updateNeighbourForOutputSignal(cp, level.getBlockState(cp).getBlock());
+                BlockState cState = level.getBlockState(cp);
+                level.updateNeighbourForOutputSignal(cp, cState.getBlock());
+                // A boundary comparator changing analog strength (e.g. 15 -> 7) keeps
+                // powered=true, so also notify its front neighbor to update vanilla dust/repeaters!
+                if (cState.getBlock() instanceof ComparatorBlock) {
+                    Direction outDir = cState.getValue(ComparatorBlock.FACING).getOpposite();
+                    BlockPos frontPos = cp.relative(outDir);
+                    if (!box.isInside(frontPos)) {
+                        level.neighborChanged(frontPos, cState.getBlock(), null);
+                        BlockState frontState = level.getBlockState(frontPos);
+                        if (frontState.isRedstoneConductor(level, frontPos)) {
+                            level.updateNeighborsAt(frontPos, frontState.getBlock());
+                        }
+                    }
+                }
             }
         }
     }

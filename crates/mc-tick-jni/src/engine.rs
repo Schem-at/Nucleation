@@ -724,11 +724,19 @@ impl FabricRegionEngine {
                     blocked_slots: c.blocked_slots,
                 },
             );
-            all_container_positions.push(c.pos);
-            if is_active_item_mover(&c.block_name) {
-                mover_positions.insert(c.pos);
+            let interior = c.pos.x >= 0
+                && c.pos.x < sx
+                && c.pos.y >= 0
+                && c.pos.y < sy
+                && c.pos.z >= 0
+                && c.pos.z < sz;
+            if interior {
+                all_container_positions.push(c.pos);
+                if is_active_item_mover(&c.block_name) {
+                    mover_positions.insert(c.pos);
+                }
+                flushed_inventories.insert(c.pos, c.stacks.clone());
             }
-            flushed_inventories.insert(c.pos, c.stacks.clone());
         }
         let mut active_container_positions = Vec::new();
         let mut active_container_set: HashSet<Pos, PosBuildHasher> =
@@ -1887,8 +1895,8 @@ impl FabricRegionEngine {
         }
     }
 
-    /// Sync a player-modified container (barrel, chest, hopper, crafter, dropper)
-    /// from `ServerLevel` into native state.
+    /// Sync a player-modified or external-halo container (barrel, chest, hopper,
+    /// crafter, dropper) from `ServerLevel` into native state.
     pub fn sync_container(
         &mut self,
         local_pos: Pos,
@@ -1896,15 +1904,18 @@ impl FabricRegionEngine {
         stacks: Vec<ItemStack>,
         blocked_slots: u16,
     ) -> Result<(), String> {
-        if !self.in_bounds(local_pos) {
-            return Err(format!("pos {local_pos:?} out of region bounds"));
+        if !self.in_halo_bounds(local_pos) {
+            return Err(format!("pos {local_pos:?} out of region+halo bounds"));
         }
         let Some(slots) = mc_tick::vanilla::container_slots(block_name) else {
             return Ok(());
         };
         self.drop_jit();
-        for stack in &stacks {
-            self.intern_item_id(&stack.id);
+        let interior = self.in_bounds(local_pos);
+        if interior {
+            for stack in &stacks {
+                self.intern_item_id(&stack.id);
+            }
         }
         let was_clean = self.sim.world().inv_gen() == self.flushed_inv_gen;
         self.sim.set_inventory(
@@ -1915,16 +1926,21 @@ impl FabricRegionEngine {
                 blocked_slots,
             },
         );
-        self.flushed_inventories.insert(local_pos, stacks);
-        if was_clean {
+        if interior {
+            self.flushed_inventories.insert(local_pos, stacks);
+            if was_clean {
+                self.flushed_inv_gen = self.sim.world().inv_gen();
+            }
+            if self.all_container_set.insert(local_pos) {
+                self.all_container_positions.push(local_pos);
+            }
+            if self.active_container_set.insert(local_pos) {
+                self.active_container_positions.push(local_pos);
+            }
+        } else if was_clean {
             self.flushed_inv_gen = self.sim.world().inv_gen();
         }
-        if self.all_container_set.insert(local_pos) {
-            self.all_container_positions.push(local_pos);
-        }
-        if self.active_container_set.insert(local_pos) {
-            self.active_container_positions.push(local_pos);
-        }
+        self.sim.notify_comparator_output_changed(local_pos);
         Ok(())
     }
 
@@ -2311,8 +2327,30 @@ impl FabricRegionEngine {
         self.sim.drain_dirty_comparators(&mut dirty);
 
         if skip_comps {
-            if !dirty.is_empty() {
-                self.has_deferred_comp_deltas = true;
+            let (sx, sy, sz) = self.size;
+            for &pos in &dirty {
+                if !self.in_bounds(pos) {
+                    continue;
+                }
+                let on_boundary = pos.x == 0
+                    || pos.x == sx - 1
+                    || pos.y == 0
+                    || pos.y == sy - 1
+                    || pos.z == 0
+                    || pos.z == sz - 1;
+                if on_boundary {
+                    let strength = self.sim.comparator_outputs().get(&pos).copied().unwrap_or(0);
+                    let prev = self.flushed_comparators.get(&pos).copied().unwrap_or(0);
+                    if prev != strength {
+                        self.flushed_comparators.insert(pos, strength);
+                        out.push(pos.x);
+                        out.push(pos.y);
+                        out.push(pos.z);
+                        out.push(i32::from(strength));
+                    }
+                } else {
+                    self.has_deferred_comp_deltas = true;
+                }
             }
             self.dirty_comps_scratch = dirty;
             return;
@@ -3203,6 +3241,262 @@ mod tests {
         let _ = engine.drain_block_deltas();
         assert_eq!(
             engine.sim.registry().descriptor(engine.sim.world().get(Pos::new(7, 1, 0))),
+            Some("minecraft:redstone_lamp[lit=true]")
+        );
+    }
+
+    #[test]
+    fn boundary_piston_refuses_push_or_pull_across_sim_bounds() {
+        // Piston at x=2 (outer boundary of sizeX=3) facing east tries to push into halo x=3.
+        let snap = RegionSnapshot {
+            origin: Pos::new(0, 64, 0),
+            size: (3, 2, 1),
+            data_version: 5023,
+            palette: vec![
+                "minecraft:stone".into(),
+                "minecraft:lever[face=floor,facing=east,powered=false]".into(),
+                "minecraft:piston[extended=false,facing=east]".into(),
+            ],
+            blocks: vec![
+                (Pos::new(1, 0, 0), 0),
+                (Pos::new(2, 0, 0), 0),
+                (Pos::new(1, 1, 0), 1), // lever powering piston
+                (Pos::new(2, 1, 0), 2), // piston on east face facing into halo x=3
+            ],
+            block_entities: vec![],
+            comparator_outputs: vec![],
+            containers: vec![],
+            pending_ticks: vec![],
+            entities: vec![],
+        };
+        let mut engine = FabricRegionEngine::from_snapshot(snap).expect("build engine");
+        engine.use_block(Pos::new(1, 1, 0)).expect("flip lever");
+        engine.step(10, false);
+
+        // Piston MUST NOT extend into halo x=3, and halo x=3 MUST remain air!
+        assert_eq!(
+            engine.sim.registry().descriptor(engine.sim.world().get(Pos::new(2, 1, 0))),
+            Some("minecraft:piston[extended=false,facing=east]")
+        );
+        assert_eq!(engine.sim.world().get(Pos::new(3, 1, 0)), StateId::AIR);
+    }
+
+    #[test]
+    fn halo_container_read_by_interior_comparator_live_sync() {
+        // Vanilla barrel in halo at x=-1 read by interior comparator at x=0!
+        let snap = RegionSnapshot {
+            origin: Pos::new(0, 64, 0),
+            size: (3, 2, 1),
+            data_version: 5023,
+            palette: vec![
+                "minecraft:stone".into(),
+                "minecraft:barrel[facing=up,open=false]".into(),
+                "minecraft:comparator[facing=west,mode=compare,powered=false]".into(),
+                "minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]".into(),
+            ],
+            blocks: vec![
+                (Pos::new(-1, 0, 0), 0),
+                (Pos::new(0, 0, 0), 0),
+                (Pos::new(1, 0, 0), 0),
+                (Pos::new(-1, 1, 0), 1), // halo barrel
+                (Pos::new(0, 1, 0), 2),  // interior comparator reading halo barrel
+                (Pos::new(1, 1, 0), 3),  // interior wire
+            ],
+            block_entities: vec![Pos::new(0, 1, 0)],
+            comparator_outputs: vec![],
+            containers: vec![ContainerSnapshot {
+                pos: Pos::new(-1, 1, 0),
+                block_name: "minecraft:barrel".into(),
+                stacks: vec![],
+                blocked_slots: 0,
+            }],
+            pending_ticks: vec![],
+            entities: vec![],
+        };
+        let mut engine = FabricRegionEngine::from_snapshot(snap).expect("build engine");
+        engine.step(4, false);
+        assert_eq!(engine.sim.comparator_outputs().get(&Pos::new(0, 1, 0)).copied().unwrap_or(0), 0);
+
+        // Fill vanilla halo barrel with 27 full stacks -> interior comparator must jump to 15!
+        let full_stacks: Vec<ItemStack> = (0..27u8)
+            .map(|slot| ItemStack {
+                slot,
+                id: "minecraft:stone".into(),
+                count: 64,
+                contents: None,
+            })
+            .collect();
+        engine
+            .sync_container(Pos::new(-1, 1, 0), "minecraft:barrel", full_stacks, 0)
+            .expect("sync halo barrel full");
+        engine.step(4, false);
+        let _ = engine.drain_block_deltas();
+        assert_eq!(
+            engine.sim.comparator_outputs().get(&Pos::new(0, 1, 0)).copied().unwrap_or(0),
+            15
+        );
+        // Halo container must NEVER emit outgoing inventory deltas back to vanilla.
+        assert!(engine.drain_inventory_deltas().is_empty());
+
+        // Drop halo barrel to 1 stone -> comparator drops to 1!
+        engine
+            .sync_container(
+                Pos::new(-1, 1, 0),
+                "minecraft:barrel",
+                vec![ItemStack {
+                    slot: 0,
+                    id: "minecraft:stone".into(),
+                    count: 1,
+                    contents: None,
+                }],
+                0,
+            )
+            .expect("sync halo barrel 1");
+        engine.step(4, false);
+        assert_eq!(
+            engine.sim.comparator_outputs().get(&Pos::new(0, 1, 0)).copied().unwrap_or(0),
+            1
+        );
+    }
+
+    #[test]
+    fn visual_skip_diodes_still_flushes_boundary_comparator_analog_deltas() {
+        // Boundary comparator at x=1 (east face of sizeX=2) reading barrel at x=0 under VISUAL_SKIP_DIODES!
+        let snap = RegionSnapshot {
+            origin: Pos::new(0, 64, 0),
+            size: (2, 2, 1),
+            data_version: 5023,
+            palette: vec![
+                "minecraft:stone".into(),
+                "minecraft:barrel[facing=up,open=false]".into(),
+                "minecraft:comparator[facing=west,mode=compare,powered=false]".into(),
+            ],
+            blocks: vec![
+                (Pos::new(0, 0, 0), 0),
+                (Pos::new(1, 0, 0), 0),
+                (Pos::new(0, 1, 0), 1), // interior barrel
+                (Pos::new(1, 1, 0), 2), // boundary-face comparator
+            ],
+            block_entities: vec![Pos::new(0, 1, 0), Pos::new(1, 1, 0)],
+            comparator_outputs: vec![],
+            containers: vec![ContainerSnapshot {
+                pos: Pos::new(0, 1, 0),
+                block_name: "minecraft:barrel".into(),
+                stacks: vec![],
+                blocked_slots: 0,
+            }],
+            pending_ticks: vec![],
+            entities: vec![],
+        };
+        let mut engine = FabricRegionEngine::from_snapshot(snap).expect("build engine");
+        engine.set_visual_skip_mask(VISUAL_SKIP_DIODES);
+        let full: Vec<ItemStack> = (0..27u8)
+            .map(|slot| ItemStack {
+                slot,
+                id: "minecraft:stone".into(),
+                count: 64,
+                contents: None,
+            })
+            .collect();
+        engine
+            .sync_container(Pos::new(0, 1, 0), "minecraft:barrel", full, 0)
+            .expect("fill barrel");
+        engine.step(4, false);
+        let c1 = engine.drain_comparator_deltas();
+        assert_eq!(c1, vec![1, 1, 0, 15], "boundary comparator MUST flush under VISUAL_SKIP_DIODES");
+
+        // Change analog strength 15 -> 1 (powered stays true!) -> MUST still flush!
+        engine
+            .sync_container(
+                Pos::new(0, 1, 0),
+                "minecraft:barrel",
+                vec![ItemStack {
+                    slot: 0,
+                    id: "minecraft:stone".into(),
+                    count: 1,
+                    contents: None,
+                }],
+                0,
+            )
+            .expect("set 1 stone");
+        engine.step(4, false);
+        let c2 = engine.drain_comparator_deltas();
+        assert_eq!(c2, vec![1, 1, 0, 1], "boundary comparator 15->1 MUST flush under VISUAL_SKIP_DIODES");
+    }
+
+    #[test]
+    fn zero_gap_touching_regions_exchange_signals_at_different_tps() {
+        // Region A (x=0..3, 100 TPS) directly touching Region B (x=3..6, 5 TPS) — ZERO gap!
+        let snap_a = RegionSnapshot {
+            origin: Pos::new(0, 64, 0),
+            size: (3, 2, 1),
+            data_version: 5023,
+            palette: vec![
+                "minecraft:stone".into(),
+                "minecraft:lever[face=floor,facing=east,powered=false]".into(),
+                "minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]".into(),
+                "minecraft:repeater[delay=1,facing=west,locked=false,powered=false]".into(),
+            ],
+            blocks: vec![
+                (Pos::new(0, 0, 0), 0),
+                (Pos::new(1, 0, 0), 0),
+                (Pos::new(2, 0, 0), 0),
+                (Pos::new(0, 1, 0), 1),
+                (Pos::new(1, 1, 0), 2),
+                (Pos::new(2, 1, 0), 3), // east boundary repeater directly touching B's x=0!
+            ],
+            block_entities: vec![],
+            comparator_outputs: vec![],
+            containers: vec![],
+            pending_ticks: vec![],
+            entities: vec![],
+        };
+        let snap_b = RegionSnapshot {
+            origin: Pos::new(3, 64, 0),
+            size: (2, 2, 1),
+            data_version: 5023,
+            palette: vec![
+                "minecraft:stone".into(),
+                "minecraft:repeater[delay=1,facing=west,locked=false,powered=false]".into(),
+                "minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]".into(),
+                "minecraft:redstone_lamp[lit=false]".into(),
+            ],
+            blocks: vec![
+                (Pos::new(-1, 0, 0), 0),
+                (Pos::new(0, 0, 0), 0),
+                (Pos::new(1, 0, 0), 0),
+                (Pos::new(-1, 1, 0), 1), // Region A's east boundary repeater in B's halo!
+                (Pos::new(0, 1, 0), 2),
+                (Pos::new(1, 1, 0), 3),
+            ],
+            block_entities: vec![],
+            comparator_outputs: vec![],
+            containers: vec![],
+            pending_ticks: vec![],
+            entities: vec![],
+        };
+        let mut reg_a = FabricRegionEngine::from_snapshot(snap_a).expect("A");
+        let mut reg_b = FabricRegionEngine::from_snapshot(snap_b).expect("B");
+        reg_a.use_block(Pos::new(0, 1, 0)).expect("flip A");
+
+        for tick in 0..8u32 {
+            reg_a.step(5, false); // 100 TPS
+            let _ = reg_a.drain_block_deltas();
+            let a_edge = reg_a
+                .sim
+                .registry()
+                .descriptor(reg_a.sim.world().get(Pos::new(2, 1, 0)))
+                .unwrap()
+                .to_string();
+            // Direct adjacent-region boundary forwarding (0 gap!)
+            reg_b.set_block(Pos::new(-1, 1, 0), &a_edge).expect("forward A->B");
+            if tick % 4 == 3 {
+                reg_b.step(1, false); // 5 TPS
+                let _ = reg_b.drain_block_deltas();
+            }
+        }
+        assert_eq!(
+            reg_b.sim.registry().descriptor(reg_b.sim.world().get(Pos::new(1, 1, 0))),
             Some("minecraft:redstone_lamp[lit=true]")
         );
     }

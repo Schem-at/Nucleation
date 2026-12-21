@@ -138,7 +138,8 @@ public final class SpigotRegionEngine {
     private volatile int flushBudgetMs = 12;
     private long serverTickCounter = 0;
 
-    private final Map<Long, String> pendingBlockEdits = new LinkedHashMap<>();
+    private final Map<Long, String> pendingInteriorEdits = new LinkedHashMap<>();
+    private final Map<Long, String> pendingHaloEdits = new LinkedHashMap<>();
     private final Map<Long, String> deferredHaloFollowup = new LinkedHashMap<>();
     private final List<Block> deferredBoundaryBlocks = new ArrayList<>(32);
     private final List<BlockData> deferredBoundaryData = new ArrayList<>(32);
@@ -766,7 +767,9 @@ public final class SpigotRegionEngine {
         final long[] tick = new long[1];
         withNativeLock(() -> {
             if (handle == 0) return;
-            pendingBlockEdits.clear();
+            pendingInteriorEdits.clear();
+            pendingHaloEdits.clear();
+            deferredHaloFollowup.clear();
             tick[0] = NativeTickBridge.nativeRestoreCheckpoint(handle);
             drainIntoDirectBufferLocked(0L, false, true, true);
         });
@@ -847,14 +850,15 @@ public final class SpigotRegionEngine {
         shaderOverlay.tick(world, lastStats.tier(), activeWarp, paused);
         updateWarpBossBar(world);
 
+        boolean flushHaloNow = paused || rate >= 1.0;
         int syncedEdits = 0;
-        if (!pendingBlockEdits.isEmpty()) {
+        if (!pendingInteriorEdits.isEmpty() || (flushHaloNow && !pendingHaloEdits.isEmpty())) {
             yieldRequested.set(true);
             nativeLock.lock();
             try {
                 yieldRequested.set(false);
                 if (handle != 0) {
-                    syncedEdits = flushPendingEditsLocked();
+                    syncedEdits = flushPendingEditsLocked(flushHaloNow);
                 }
             } finally {
                 nativeLock.unlock();
@@ -1037,25 +1041,33 @@ public final class SpigotRegionEngine {
         if (!haloBox.contains(wx, wy, wz)) return;
         long key = packPos(wx, wy, wz);
         String desc = newData.getAsString();
-        if (!box.contains(wx, wy, wz) && rate < 1.0) {
-            String queued = pendingBlockEdits.get(key);
+        if (box.contains(wx, wy, wz)) {
+            pendingInteriorEdits.put(key, desc);
+            if (isContainerMaterial(newData.getMaterial())) {
+                pendingContainerSyncs.add(key);
+            }
+            if (!hasPlayerSensitiveBlocks && isPlayerSensitiveDesc(newData.getMaterial().getKey().getKey())) {
+                hasPlayerSensitiveBlocks = true;
+            }
+            return;
+        }
+        if (rate < 1.0 && !paused) {
+            String queued = pendingHaloEdits.get(key);
             if (queued != null && isRedstoneActiveDesc(queued) && !isRedstoneActiveDesc(desc)) {
                 deferredHaloFollowup.put(key, desc);
                 return;
             }
             deferredHaloFollowup.remove(key);
         }
-        pendingBlockEdits.put(key, desc);
-        if (box.contains(wx, wy, wz) && isContainerMaterial(newData.getMaterial())) {
+        pendingHaloEdits.put(key, desc);
+        if (isContainerMaterial(newData.getMaterial())) {
             pendingContainerSyncs.add(key);
-        }
-        if (!hasPlayerSensitiveBlocks && isPlayerSensitiveDesc(newData.getMaterial().getKey().getKey())) {
-            hasPlayerSensitiveBlocks = true;
         }
     }
 
     public void syncContainerFromWorld(World world, int wx, int wy, int wz, boolean notifyPlayer) {
-        if (!box.contains(wx, wy, wz)) return;
+        if (!haloBox.contains(wx, wy, wz)) return;
+        boolean inside = box.contains(wx, wy, wz);
         BlockState tile = world.getBlockAt(wx, wy, wz).getState();
         if (!(tile instanceof Container container)) return;
         String blockName = tile.getType().getKey().toString();
@@ -1097,13 +1109,15 @@ public final class SpigotRegionEngine {
                 );
             }
         });
-        shaderOverlay.triggerEditRipple();
-        if (notifyPlayer) {
-            String shortName = tile.getType().getKey().getKey().replace('_', ' ');
-            sendNearbyActionBar(world,
-                    ChatColor.GREEN + "⚡ " + ChatColor.WHITE + ChatColor.BOLD + name
-                            + ChatColor.GREEN + String.format(Locale.ROOT, "  •  Synced %s (%d stack%s)",
-                            shortName, idArr.length, idArr.length == 1 ? "" : "s"));
+        if (inside) {
+            shaderOverlay.triggerEditRipple();
+            if (notifyPlayer) {
+                String shortName = tile.getType().getKey().getKey().replace('_', ' ');
+                sendNearbyActionBar(world,
+                        ChatColor.GREEN + "⚡ " + ChatColor.WHITE + ChatColor.BOLD + name
+                                + ChatColor.GREEN + String.format(Locale.ROOT, "  •  Synced %s (%d stack%s)",
+                                shortName, idArr.length, idArr.length == 1 ? "" : "s"));
+            }
         }
     }
 
@@ -1456,37 +1470,55 @@ public final class SpigotRegionEngine {
     }
 
     private int flushPendingEditsLocked() {
-        if (pendingBlockEdits.isEmpty() || handle == 0) return 0;
-        int n = pendingBlockEdits.size();
-        if (n == 1) {
-            Map.Entry<Long, String> only = pendingBlockEdits.entrySet().iterator().next();
+        return flushPendingEditsLocked(true);
+    }
+
+    private int flushPendingEditsLocked(boolean includeHalo) {
+        if (handle == 0) return 0;
+        int interiorCount = pendingInteriorEdits.size();
+        int haloCount = includeHalo ? pendingHaloEdits.size() : 0;
+        int total = interiorCount + haloCount;
+        if (total == 0) return 0;
+        if (total == 1) {
+            Map<Long, String> src = interiorCount == 1 ? pendingInteriorEdits : pendingHaloEdits;
+            Map.Entry<Long, String> only = src.entrySet().iterator().next();
             long k = only.getKey();
             String desc = only.getValue();
-            pendingBlockEdits.clear();
+            src.clear();
             NativeTickBridge.nativeSetBlock(handle, unpackX(k) - originX, unpackY(k) - originY, unpackZ(k) - originZ, desc);
-            if (!deferredHaloFollowup.isEmpty()) {
-                pendingBlockEdits.putAll(deferredHaloFollowup);
+            if (includeHalo && !deferredHaloFollowup.isEmpty()) {
+                pendingHaloEdits.putAll(deferredHaloFollowup);
                 deferredHaloFollowup.clear();
             }
-            return 1;
+            return interiorCount;
         }
-        int[] coords = new int[n * 3];
-        String[] descs = new String[n];
+        int[] coords = new int[total * 3];
+        String[] descs = new String[total];
         int i = 0;
-        for (Map.Entry<Long, String> e : pendingBlockEdits.entrySet()) {
+        for (Map.Entry<Long, String> e : pendingInteriorEdits.entrySet()) {
             long k = e.getKey();
             coords[i * 3] = unpackX(k) - originX;
             coords[i * 3 + 1] = unpackY(k) - originY;
             coords[i * 3 + 2] = unpackZ(k) - originZ;
             descs[i++] = e.getValue();
         }
-        pendingBlockEdits.clear();
+        pendingInteriorEdits.clear();
+        if (includeHalo) {
+            for (Map.Entry<Long, String> e : pendingHaloEdits.entrySet()) {
+                long k = e.getKey();
+                coords[i * 3] = unpackX(k) - originX;
+                coords[i * 3 + 1] = unpackY(k) - originY;
+                coords[i * 3 + 2] = unpackZ(k) - originZ;
+                descs[i++] = e.getValue();
+            }
+            pendingHaloEdits.clear();
+        }
         NativeTickBridge.nativeSetBlocksBatch(handle, coords, descs);
-        if (!deferredHaloFollowup.isEmpty()) {
-            pendingBlockEdits.putAll(deferredHaloFollowup);
+        if (includeHalo && !deferredHaloFollowup.isEmpty()) {
+            pendingHaloEdits.putAll(deferredHaloFollowup);
             deferredHaloFollowup.clear();
         }
-        return n;
+        return interiorCount;
     }
 
     private void syncPlayersLocked(World world) {
