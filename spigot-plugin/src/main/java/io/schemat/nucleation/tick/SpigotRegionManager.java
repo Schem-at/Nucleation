@@ -83,6 +83,34 @@ public final class SpigotRegionManager {
         return null;
     }
 
+    /** Forward an external block update to EVERY region whose 2-block halo covers it. */
+    public static void onExternalSetBlock(
+            World world, int wx, int wy, int wz, org.bukkit.block.data.BlockData data
+    ) {
+        SpigotRegionEngine[] arr = REGION_ARRAY;
+        if (arr.length == 0 || world == null) return;
+        String wn = world.getName();
+        for (SpigotRegionEngine r : arr) {
+            if (r.getWorldName().equals(wn) && r.containsWithHalo(wx, wy, wz)) {
+                r.onExternalSetBlock(wx, wy, wz, data);
+            }
+        }
+    }
+
+    /** Forward a boundary-face change flushed by {@code source} to any other region whose halo covers it. */
+    public static void onRegionBoundaryChanged(
+            World world, int wx, int wy, int wz, org.bukkit.block.data.BlockData data, SpigotRegionEngine source
+    ) {
+        SpigotRegionEngine[] arr = REGION_ARRAY;
+        if (arr.length <= 1 || world == null) return;
+        String wn = world.getName();
+        for (SpigotRegionEngine r : arr) {
+            if (r != source && r.getWorldName().equals(wn) && r.containsWithHalo(wx, wy, wz)) {
+                r.onExternalSetBlock(wx, wy, wz, data);
+            }
+        }
+    }
+
     public static SpigotRegionEngine bind(NucleationSpigotPlugin plugin, String name, World world, IntBox box) {
         SpigotRegionEngine existing = REGIONS.remove(name);
         if (existing != null) existing.unbind();

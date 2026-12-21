@@ -151,6 +151,11 @@ pub struct World {
     entity_watch: Vec<u64>,
     entity_watch_active: bool,
     entity_block_gen: u64,
+    /// Optional owned interior bounds for host-world boundary regions.
+    /// When `Some(b)`, cells outside `b` form a read-only pinned halo owned
+    /// by the external host world: internal ticks/updates cannot mutate or
+    /// schedule them, while interior blocks still read their pinned state.
+    sim_bounds: Option<Bounds>,
 }
 
 impl PartialEq for World {
@@ -239,6 +244,7 @@ impl World {
             entity_watch: Vec::new(),
             entity_watch_active: false,
             entity_block_gen: 1,
+            sim_bounds: None,
         }
     }
 
@@ -322,6 +328,29 @@ impl World {
     #[inline]
     pub(crate) fn entity_block_gen(&self) -> u64 {
         self.entity_block_gen
+    }
+
+    /// Set the owned interior bounds (`None` = whole world is simulated).
+    /// Cells outside these bounds behave as a pinned read-only external halo.
+    #[inline]
+    pub fn set_sim_bounds(&mut self, bounds: Option<Bounds>) {
+        self.sim_bounds = bounds;
+    }
+
+    /// Owned interior bounds, if restricted.
+    #[inline]
+    pub fn sim_bounds(&self) -> Option<Bounds> {
+        self.sim_bounds
+    }
+
+    /// Whether `pos` lies inside the simulation-owned interior (always `true`
+    /// when `sim_bounds` is `None`).
+    #[inline(always)]
+    pub fn in_sim_bounds(&self, pos: Pos) -> bool {
+        match self.sim_bounds {
+            Some(b) => b.contains(pos),
+            None => true,
+        }
     }
 
     #[inline]

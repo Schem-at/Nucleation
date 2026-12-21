@@ -340,6 +340,9 @@ impl NetTable {
         cells_raw.clear();
 
         let check_wire = |pos: Pos, idx: usize| -> Option<u8> {
+            if !world.in_sim_bounds(pos) {
+                return None;
+            }
             world.local_reader(pos)?;
             let s = states[idx];
             let code = rules.wire_shape_code_of(s);

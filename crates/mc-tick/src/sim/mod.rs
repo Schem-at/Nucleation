@@ -1218,6 +1218,15 @@ impl Simulation {
         &mut self.world
     }
 
+    /// Restrict internal simulation writes, neighbor/shape dispatches,
+    /// scheduled ticks, and block events to `bounds`. Cells outside `bounds`
+    /// form a read-only pinned external halo owned by the host world.
+    pub fn set_sim_bounds(&mut self, bounds: Option<Bounds>) {
+        #[cfg(feature = "live-wire-plans")]
+        self.flush_and_drop_compiled();
+        self.world.set_sim_bounds(bounds);
+    }
+
     #[inline(always)]
     pub(crate) fn invalidate_entity_sleep(&mut self) {
         self.entity_edit_gen = self.entity_edit_gen.wrapping_add(1);

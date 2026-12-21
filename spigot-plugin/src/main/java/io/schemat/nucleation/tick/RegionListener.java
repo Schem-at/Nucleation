@@ -69,6 +69,12 @@ final class RegionListener implements Listener {
         Block b = e.getBlock();
         if (SpigotRegionManager.findContaining(b.getWorld(), b.getX(), b.getY(), b.getZ()) != null) {
             e.setNewCurrent(e.getOldCurrent());
+            return;
+        }
+        if (e.getNewCurrent() != e.getOldCurrent()
+                && SpigotRegionManager.findContainingWithHalo(b.getWorld(), b.getX(), b.getY(), b.getZ()) != null) {
+            org.bukkit.Bukkit.getScheduler().runTask(plugin, () ->
+                    SpigotRegionManager.onExternalSetBlock(b.getWorld(), b.getX(), b.getY(), b.getZ(), b.getBlockData()));
         }
     }
 
@@ -203,20 +209,14 @@ final class RegionListener implements Listener {
     public void onBlockPlace(BlockPlaceEvent e) {
         if (SpigotRegionManager.isFlushing()) return;
         Block b = e.getBlockPlaced();
-        SpigotRegionEngine r = SpigotRegionManager.findContainingWithHalo(b.getWorld(), b.getX(), b.getY(), b.getZ());
-        if (r != null) {
-            r.onExternalSetBlock(b.getX(), b.getY(), b.getZ(), b.getBlockData());
-        }
+        SpigotRegionManager.onExternalSetBlock(b.getWorld(), b.getX(), b.getY(), b.getZ(), b.getBlockData());
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onBlockBreak(BlockBreakEvent e) {
         if (SpigotRegionManager.isFlushing()) return;
         Block b = e.getBlock();
-        SpigotRegionEngine r = SpigotRegionManager.findContainingWithHalo(b.getWorld(), b.getX(), b.getY(), b.getZ());
-        if (r != null) {
-            r.onExternalSetBlock(b.getX(), b.getY(), b.getZ(), Material.AIR.createBlockData());
-        }
+        SpigotRegionManager.onExternalSetBlock(b.getWorld(), b.getX(), b.getY(), b.getZ(), Material.AIR.createBlockData());
     }
 
     @EventHandler(priority = EventPriority.MONITOR)

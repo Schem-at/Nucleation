@@ -227,7 +227,7 @@ public final class NucleationRegionManager {
     }
 
     /**
-     * Forward external block edits inside the region OR on its 1-block outer
+     * Forward external block edits inside the region OR on its 2-block outer
      * boundary halo so signals from vanilla blocks outside cross cleanly in.
      */
     public static void onExternalSetBlock(Level level, BlockPos pos, BlockState state) {
@@ -239,6 +239,29 @@ public final class NucleationRegionManager {
         for (int i = 0; i < regions.length; i++) {
             RegionEngine region = regions[i];
             if (region.getDimension().equals(dim) && region.containsWithHalo(pos)) {
+                region.onExternalSetBlock(pos, state);
+            }
+        }
+    }
+
+    /**
+     * Forward a boundary-face block update flushed by {@code source} directly
+     * into any other region whose 2-block halo covers {@code pos}.
+     */
+    public static void onRegionBoundaryChanged(
+            ServerLevel level,
+            BlockPos pos,
+            BlockState state,
+            RegionEngine source
+    ) {
+        RegionEngine[] regions = REGION_ARRAY;
+        if (regions.length <= 1) {
+            return;
+        }
+        ResourceKey<Level> dim = level.dimension();
+        for (int i = 0; i < regions.length; i++) {
+            RegionEngine region = regions[i];
+            if (region != source && region.getDimension().equals(dim) && region.containsWithHalo(pos)) {
                 region.onExternalSetBlock(pos, state);
             }
         }

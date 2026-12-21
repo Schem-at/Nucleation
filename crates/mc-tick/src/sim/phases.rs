@@ -1957,40 +1957,45 @@ impl Simulation {
         }
         // `LevelChunk.setBlockState` runs `onPlace` before `markAndNotifyBlock`
         // reaches the neighbours — same as `TickCtx::set`, at the boundary.
-        if let Some(behaviour) = self.behaviours.get(state) {
-            // Field-disjoint borrows, exactly as `use_block` builds its ctx —
-            // `self.ctx()` would reborrow `behaviours` mutably.
-            let mut ctx = TickCtx {
-                drain: Some(crate::behaviour::Drain {
-                    pending: &mut self.pending,
-                    unknown_seen: &mut self.unknown_seen,
-                    upd_log: self.upd_log.as_mut(),
-                    phase: self.phase,
-                }),
-                behaviours: Some(&self.behaviours),
-                world: &mut self.world,
-                ticks: &mut self.ticks,
-                fluids: &mut self.fluids,
-                events: &mut self.events,
-                states: &self.registry,
-                tick: self.tick,
-                boundary: true,
-                updates: &mut self.updates,
-                moves: &mut self.moves,
-                toggles: &mut self.toggles,
-                comparator_out: &mut self.comparator_out,
-                inventories: &mut self.inventories,
-                hopper_state: &mut self.hopper_state,
-                commands: &self.commands,
-                command_powered: &mut self.command_powered,
-                tickers: &mut self.tickers,
-                item_entities: &mut self.item_entities,
-                minecarts: &mut self.minecarts,
-                conductors: &self.conductors,
-                inv_log: self.inv_log.as_mut(),
-                log: self.log.as_mut(),
-            };
-            behaviour.on_state_changed(&mut ctx, pos);
+        // Skip `on_state_changed` for pinned external halo cells (outside
+        // `sim_bounds`) so host-owned wires/repeaters keep their exact vanilla
+        // state while still notifying interior blocks via the passes below.
+        if self.world.in_sim_bounds(pos) {
+            if let Some(behaviour) = self.behaviours.get(state) {
+                // Field-disjoint borrows, exactly as `use_block` builds its ctx —
+                // `self.ctx()` would reborrow `behaviours` mutably.
+                let mut ctx = TickCtx {
+                    drain: Some(crate::behaviour::Drain {
+                        pending: &mut self.pending,
+                        unknown_seen: &mut self.unknown_seen,
+                        upd_log: self.upd_log.as_mut(),
+                        phase: self.phase,
+                    }),
+                    behaviours: Some(&self.behaviours),
+                    world: &mut self.world,
+                    ticks: &mut self.ticks,
+                    fluids: &mut self.fluids,
+                    events: &mut self.events,
+                    states: &self.registry,
+                    tick: self.tick,
+                    boundary: true,
+                    updates: &mut self.updates,
+                    moves: &mut self.moves,
+                    toggles: &mut self.toggles,
+                    comparator_out: &mut self.comparator_out,
+                    inventories: &mut self.inventories,
+                    hopper_state: &mut self.hopper_state,
+                    commands: &self.commands,
+                    command_powered: &mut self.command_powered,
+                    tickers: &mut self.tickers,
+                    item_entities: &mut self.item_entities,
+                    minecarts: &mut self.minecarts,
+                    conductors: &self.conductors,
+                    inv_log: self.inv_log.as_mut(),
+                    log: self.log.as_mut(),
+                };
+                behaviour.on_state_changed(&mut ctx, pos);
+            }
         }
         // markAndNotifyBlock, flag 3: the neighbour updates AND the shape pass
         // observers listen to. Sending only the neighbour half left every
@@ -2000,6 +2005,23 @@ impl Simulation {
         // pulse. Queue both, drain once: the documented flag-3 order.
         self.queue_neighbors_at(pos);
         self.queue_neighbor_shapes(pos);
+        // When a host-world block 2 cells outside `sim_bounds` changes (e.g. a
+        // vanilla repeater strongly powering an opaque block at distance 1, or
+        // a QC source 2 blocks above a boundary piston), forward neighbor
+        // updates through its distance-1 halo neighbors so interior blocks
+        // touching those halo blocks re-evaluate their power immediately.
+        if !self.world.in_sim_bounds(pos) {
+            for dir in crate::pos::ALL_DIRS {
+                let nb = pos.offset(dir);
+                if !self.world.in_sim_bounds(nb)
+                    && crate::pos::ALL_DIRS
+                        .into_iter()
+                        .any(|d2| self.world.in_sim_bounds(nb.offset(d2)))
+                {
+                    self.queue_neighbors_at(nb);
+                }
+            }
+        }
         self.propagate();
     }
 

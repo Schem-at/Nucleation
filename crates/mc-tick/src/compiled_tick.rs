@@ -462,6 +462,7 @@ impl CompiledTickEngine {
         let mut cell_to_node = vec![NO_NODE; vol];
         let mut raw_nodes: Vec<(Pos, usize, CompiledCellKind)> = Vec::with_capacity(pre_nodes);
         let mut wire_indices: Vec<(Pos, usize)> = Vec::with_capacity(pre_wires);
+        let mut halo_active_indices: Vec<usize> = Vec::new();
         let mut logic_count = 0usize;
 
         let min_x = bounds.min.x;
@@ -485,10 +486,17 @@ impl CompiledTickEngine {
                     if sid == StateId::AIR {
                         continue;
                     }
+                    let pos = Pos::new(min_x + dx as i32, wy, wz);
                     let kind = state_kinds
                         .get(sid.raw() as usize)
                         .copied()
                         .unwrap_or(CompiledCellKind::Unregistered);
+                    if !world.in_sim_bounds(pos) {
+                        if !matches!(kind, CompiledCellKind::Inert) {
+                            halo_active_indices.push(idx + dx);
+                        }
+                        continue;
+                    }
                     match kind {
                         CompiledCellKind::Inert => continue,
                         CompiledCellKind::Target { power: 0 } if !has_projectiles => continue,
@@ -501,13 +509,12 @@ impl CompiledTickEngine {
                             if code >= 81 || !rules.has_all_wire_powers(code) {
                                 return TryCompileOutcome::Ineligible;
                             }
-                            wire_indices.push((Pos::new(min_x + dx as i32, wy, wz), idx + dx));
+                            wire_indices.push((pos, idx + dx));
                         }
                         CompiledCellKind::Boundary { .. } | CompiledCellKind::Target { .. } => {
                             if !yz_ok || dx < 2 || dx >= interior_x_hi {
                                 return TryCompileOutcome::Ineligible;
                             }
-                            let pos = Pos::new(min_x + dx as i32, wy, wz);
                             let nid = raw_nodes.len() as u32;
                             cell_to_node[idx + dx] = nid;
                             raw_nodes.push((pos, idx + dx, kind));
@@ -516,7 +523,6 @@ impl CompiledTickEngine {
                             if !yz_ok || dx < 2 || dx >= interior_x_hi {
                                 return TryCompileOutcome::Ineligible;
                             }
-                            let pos = Pos::new(min_x + dx as i32, wy, wz);
                             logic_count += 1;
                             let nid = raw_nodes.len() as u32;
                             cell_to_node[idx + dx] = nid;
@@ -708,6 +714,7 @@ impl CompiledTickEngine {
         // surrounding static compiled logic graph.
         let has_dynamic_zones = has_projectiles
             || !dynamic_zone_cells.is_empty()
+            || !halo_active_indices.is_empty()
             || raw_nodes.iter().any(|&(_, _, k)| {
                 matches!(
                     k,
@@ -759,6 +766,9 @@ impl CompiledTickEngine {
             }
             for &dpos in dynamic_zone_cells {
                 mark_core(dpos);
+            }
+            for &hidx in &halo_active_indices {
+                is_d_core[hidx] = 1;
             }
         }
 
@@ -812,6 +822,9 @@ impl CompiledTickEngine {
                         continue;
                     }
                     if info[states[v_widx].raw() as usize] & INFO_WIRE == 0 {
+                        continue;
+                    }
+                    if !world.in_sim_bounds(world.pos_of_flat_index(v_widx)) {
                         continue;
                     }
                     let in_v = dust_in(v_widx);
@@ -3521,6 +3534,9 @@ impl CompiledTickEngine {
                 for k in 0..12 {
                     let v_widx = u_widx.wrapping_add_signed(dust_offsets[k]);
                     if info[states[v_widx].raw() as usize] & INFO_WIRE == 0 {
+                        continue;
+                    }
+                    if !world.in_sim_bounds(world.pos_of_flat_index(v_widx)) {
                         continue;
                     }
                     if dist_map.contains_key(&v_widx) {

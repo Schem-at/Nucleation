@@ -819,6 +819,14 @@ impl FabricRegionEngine {
             }
         }
 
+        // Pin the simulation-owned interior to `[0..size)` so the 2-block outer
+        // boundary halo (`-2..=size+1`) stays strictly host-world-owned and
+        // never decays or self-ticks inside `mc-tick`.
+        sim.set_sim_bounds(Some(Bounds::new(
+            Pos::new(0, 0, 0),
+            Pos::new(sx - 1, sy - 1, sz - 1),
+        )));
+
         // Keep recording disabled so `CompiledTickEngine` can activate automatically,
         // and enable opt-in 256-cell dirty-page + dirty-comparator tracking!
         sim.discard_recording();
@@ -1298,12 +1306,58 @@ impl FabricRegionEngine {
 
     #[inline]
     fn in_halo_bounds(&self, pos: Pos) -> bool {
-        pos.x >= -1
-            && pos.x <= self.size.0
-            && pos.y >= -1
-            && pos.y <= self.size.1
-            && pos.z >= -1
-            && pos.z <= self.size.2
+        pos.x >= -2
+            && pos.x <= self.size.0 + 1
+            && pos.y >= -2
+            && pos.y <= self.size.1 + 1
+            && pos.z >= -2
+            && pos.z <= self.size.2 + 1
+    }
+
+    fn has_non_air_halo(&self) -> bool {
+        let (sx, sy, sz) = self.size;
+        let world = self.sim.world();
+        let reg = self.sim.registry();
+        let is_active = |sid: StateId| -> bool {
+            if sid == StateId::AIR {
+                return false;
+            }
+            let Some(desc) = reg.descriptor(sid) else {
+                return false;
+            };
+            let name = desc.split('[').next().unwrap_or(desc);
+            matches!(
+                name,
+                "minecraft:redstone_wire"
+                    | "minecraft:repeater"
+                    | "minecraft:comparator"
+                    | "minecraft:redstone_torch"
+                    | "minecraft:redstone_wall_torch"
+                    | "minecraft:redstone_block"
+                    | "minecraft:lever"
+                    | "minecraft:observer"
+                    | "minecraft:redstone_lamp"
+                    | "minecraft:target"
+                    | "minecraft:copper_bulb"
+                    | "minecraft:daylight_detector"
+                    | "minecraft:tripwire_hook"
+                    | "minecraft:lectern"
+            ) || name.ends_with("_button")
+                || name.ends_with("_pressure_plate")
+        };
+        for y in -2..=(sy + 1) {
+            for z in -2..=(sz + 1) {
+                for x in -2..=(sx + 1) {
+                    if x >= 0 && x < sx && y >= 0 && y < sy && z >= 0 && z < sz {
+                        continue;
+                    }
+                    if is_active(world.get(Pos::new(x, y, z))) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     fn intern_item_id(&mut self, item_id: &str) -> i32 {
@@ -1332,7 +1386,11 @@ impl FabricRegionEngine {
             || !self.sim.item_entities().is_empty()
             || !self.sim.arrows().is_empty()
             || !self.sim.wind_charges().is_empty();
-        if !has_entities {
+        // When external redstone components exist in the pinned 2-block halo,
+        // skip Pure/Hybrid Cranelift JIT so `mc-tick`'s halo-aware Dynamic /
+        // LiveCompiled boundary seam owns the halo interactions cleanly.
+        let has_halo_blocks = self.has_non_air_halo();
+        if !has_entities && !has_halo_blocks {
             if let Ok(graph) = TickGraph::compile(&self.sim) {
                 if let Ok(native) = NativeTickGraph::compile(graph, DEFAULT_MAX_JIT_NODES) {
                     self.jit_graph = Some(ActiveJit::Pure(Box::new(native)));
@@ -1340,6 +1398,9 @@ impl FabricRegionEngine {
                     return;
                 }
             }
+        }
+        if has_halo_blocks {
+            return;
         }
         // Mixed regions with pistons/hoppers/crafters/observers/entities: partition
         // automatically so large static logic islands compile to Cranelift native JIT!
@@ -1678,21 +1739,33 @@ impl FabricRegionEngine {
         }
     }
 
-    /// Forward an external block edit inside the bound region OR on its 1-block
-    /// outer boundary halo (`-1..=size`).
+    /// Forward an external block edit inside the bound region OR on its 2-block
+    /// outer boundary halo (`-2..=size+1`).
     pub fn set_block(&mut self, local_pos: Pos, descriptor: &str) -> Result<(), String> {
         if !self.in_halo_bounds(local_pos) {
             return Err(format!("pos {local_pos:?} out of region+halo bounds"));
         }
-        self.mark_live_edit_debounce();
+        let interior = self.in_bounds(local_pos);
+        if interior {
+            self.mark_live_edit_debounce();
+        }
         let state = self.intern_or_get_state(descriptor)?;
+        if !interior && self.sim.world().get(local_pos) == state {
+            return Ok(());
+        }
+        if !interior {
+            // Boundary halo signal toggle: drop Cranelift JIT if active so
+            // `sim.place_block` propagates cleanly, but do NOT disable live
+            // wire plans or debounce auto-compile on every bus signal!
+            self.drop_jit();
+        }
         self.apply_external_block_state(local_pos, descriptor, state);
         Ok(())
     }
 
-    /// Apply a batch of external block edits (e.g. player building or WorldEdit
-    /// `//paste` / `//set` / `//undo`), rebuilding behaviours & physics tables
-    /// at most ONCE for the entire batch.
+    /// Apply a batch of external block edits (e.g. player building, WorldEdit
+    /// `//paste`, or vanilla bus signals in the 2-block halo), rebuilding
+    /// behaviours & physics tables at most ONCE for the entire batch.
     pub fn set_blocks_batch(
         &mut self,
         coords: &[i32],
@@ -1702,13 +1775,16 @@ impl FabricRegionEngine {
         if n == 0 {
             return Ok(());
         }
-        self.mark_live_edit_debounce();
+        let mut any_interior = false;
         let mut any_new = false;
         let mut resolved: Vec<(Pos, StateId, usize)> = Vec::with_capacity(n);
         for i in 0..n {
             let pos = Pos::new(coords[i * 3], coords[i * 3 + 1], coords[i * 3 + 2]);
             if !self.in_halo_bounds(pos) {
                 continue;
+            }
+            if self.in_bounds(pos) {
+                any_interior = true;
             }
             let desc = &descriptors[i];
             let sid = if let Some(existing) = self.sim.registry().get(desc) {
@@ -1722,10 +1798,27 @@ impl FabricRegionEngine {
             };
             resolved.push((pos, sid, i));
         }
+        if resolved.is_empty() {
+            return Ok(());
+        }
+        if any_interior {
+            self.mark_live_edit_debounce();
+        } else {
+            let any_halo_change = resolved
+                .iter()
+                .any(|&(pos, sid, _)| self.sim.world().get(pos) != sid);
+            if !any_halo_change {
+                return Ok(());
+            }
+            self.drop_jit();
+        }
         if any_new {
             self.rebuild_behaviours_and_physics();
         }
         for (pos, sid, i) in resolved {
+            if !self.in_bounds(pos) && self.sim.world().get(pos) == sid {
+                continue;
+            }
             self.apply_external_block_state(pos, &descriptors[i], sid);
         }
         Ok(())
@@ -2830,6 +2923,288 @@ mod tests {
                 && c[2] == 0
                 && palette[c[3] as usize] == "minecraft:redstone_lamp[lit=true]"
         }));
+    }
+
+    #[test]
+    fn pinned_halo_wire_never_decays_and_powers_interior() {
+        let snap = RegionSnapshot {
+            origin: Pos::new(0, 64, 0),
+            size: (3, 2, 1),
+            data_version: 5023,
+            palette: vec![
+                "minecraft:stone".into(),
+                "minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]".into(),
+                "minecraft:redstone_lamp[lit=false]".into(),
+            ],
+            blocks: vec![
+                (Pos::new(-1, 0, 0), 0),
+                (Pos::new(0, 0, 0), 0),
+                (Pos::new(1, 0, 0), 0),
+                (Pos::new(2, 0, 0), 0),
+                (Pos::new(-1, 1, 0), 1), // halo wire (vanilla-owned)
+                (Pos::new(0, 1, 0), 1),  // interior wire
+                (Pos::new(1, 1, 0), 1),  // interior wire
+                (Pos::new(2, 1, 0), 2),  // interior lamp
+            ],
+            block_entities: vec![],
+            comparator_outputs: vec![],
+            containers: vec![],
+            pending_ticks: vec![],
+            entities: vec![],
+        };
+
+        let mut engine = FabricRegionEngine::from_snapshot(snap).expect("build engine");
+        // Vanilla bus drives the halo wire at x=-1 to power=15 (with AIR at x=-2!).
+        engine
+            .set_block(
+                Pos::new(-1, 1, 0),
+                "minecraft:redstone_wire[east=side,north=none,power=15,south=none,west=side]",
+            )
+            .expect("set halo wire on");
+        engine.step(20, false);
+
+        // Pinned halo wire MUST remain power=15 (never decay) and interior lamp MUST light.
+        let halo_sid = engine.sim.world().get(Pos::new(-1, 1, 0));
+        assert_eq!(
+            engine.sim.registry().descriptor(halo_sid),
+            Some("minecraft:redstone_wire[east=side,north=none,power=15,south=none,west=side]")
+        );
+        let wire0_sid = engine.sim.world().get(Pos::new(0, 1, 0));
+        assert_eq!(
+            engine.sim.registry().descriptor(wire0_sid),
+            Some("minecraft:redstone_wire[east=side,north=none,power=14,south=none,west=side]")
+        );
+        let lamp_sid = engine.sim.world().get(Pos::new(2, 1, 0));
+        assert_eq!(
+            engine.sim.registry().descriptor(lamp_sid),
+            Some("minecraft:redstone_lamp[lit=true]")
+        );
+
+        // Vanilla bus drops halo wire back to power=0 -> interior turns off cleanly!
+        engine
+            .set_block(
+                Pos::new(-1, 1, 0),
+                "minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]",
+            )
+            .expect("set halo wire off");
+        engine.step(10, false);
+        let lamp_off = engine.sim.world().get(Pos::new(2, 1, 0));
+        assert_eq!(
+            engine.sim.registry().descriptor(lamp_off),
+            Some("minecraft:redstone_lamp[lit=false]")
+        );
+    }
+
+    #[test]
+    fn two_block_halo_strong_powers_through_opaque_block() {
+        let snap = RegionSnapshot {
+            origin: Pos::new(0, 64, 0),
+            size: (2, 2, 1),
+            data_version: 5023,
+            palette: vec![
+                "minecraft:stone".into(),
+                "minecraft:repeater[delay=1,facing=west,locked=false,powered=false]".into(),
+                "minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]".into(),
+                "minecraft:redstone_lamp[lit=false]".into(),
+            ],
+            blocks: vec![
+                (Pos::new(-2, 0, 0), 0),
+                (Pos::new(-1, 0, 0), 0),
+                (Pos::new(0, 0, 0), 0),
+                (Pos::new(1, 0, 0), 0),
+                (Pos::new(-2, 1, 0), 1), // vanilla repeater 2 blocks out (outputs east)
+                (Pos::new(-1, 1, 0), 0), // vanilla stone block 1 block out
+                (Pos::new(0, 1, 0), 2),  // interior wire
+                (Pos::new(1, 1, 0), 3),  // interior lamp
+            ],
+            block_entities: vec![],
+            comparator_outputs: vec![],
+            containers: vec![],
+            pending_ticks: vec![],
+            entities: vec![],
+        };
+
+        let mut engine = FabricRegionEngine::from_snapshot(snap).expect("build engine");
+        // Repeater 2 blocks outside powers the opaque stone block at x=-1.
+        engine
+            .set_block(
+                Pos::new(-2, 1, 0),
+                "minecraft:repeater[delay=1,facing=west,locked=false,powered=true]",
+            )
+            .expect("set repeater at x=-2");
+        engine.step(6, false);
+
+        let wire0 = engine.sim.world().get(Pos::new(0, 1, 0));
+        assert!(
+            engine
+                .sim
+                .registry()
+                .descriptor(wire0)
+                .is_some_and(|d| d.starts_with("minecraft:redstone_wire[") && d.contains("power=15")),
+            "expected power=15 on interior wire, got {:?}",
+            engine.sim.registry().descriptor(wire0)
+        );
+        let lamp = engine.sim.world().get(Pos::new(1, 1, 0));
+        assert_eq!(
+            engine.sim.registry().descriptor(lamp),
+            Some("minecraft:redstone_lamp[lit=true]")
+        );
+    }
+
+    #[test]
+    fn two_regions_different_tps_communicate_over_vanilla_bus() {
+        // Region A (fast: 5x = 100 TPS): lever -> wire -> repeater(delay=1) at x=2 (boundary out)
+        let snap_a = RegionSnapshot {
+            origin: Pos::new(0, 64, 0),
+            size: (3, 2, 1),
+            data_version: 5023,
+            palette: vec![
+                "minecraft:stone".into(),
+                "minecraft:lever[face=floor,facing=east,powered=false]".into(),
+                "minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]".into(),
+                "minecraft:repeater[delay=1,facing=west,locked=false,powered=false]".into(),
+            ],
+            blocks: vec![
+                (Pos::new(0, 0, 0), 0),
+                (Pos::new(1, 0, 0), 0),
+                (Pos::new(2, 0, 0), 0),
+                (Pos::new(0, 1, 0), 1),
+                (Pos::new(1, 1, 0), 2),
+                (Pos::new(2, 1, 0), 3),
+            ],
+            block_entities: vec![],
+            comparator_outputs: vec![],
+            containers: vec![],
+            pending_ticks: vec![],
+            entities: vec![],
+        };
+        // Region B (slow: 0.25x = 5 TPS): halo wire at x=-1 -> wire at x=0 -> lamp at x=1
+        let snap_b = RegionSnapshot {
+            origin: Pos::new(6, 64, 0),
+            size: (2, 2, 1),
+            data_version: 5023,
+            palette: vec![
+                "minecraft:stone".into(),
+                "minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]".into(),
+                "minecraft:redstone_lamp[lit=false]".into(),
+            ],
+            blocks: vec![
+                (Pos::new(-1, 0, 0), 0),
+                (Pos::new(0, 0, 0), 0),
+                (Pos::new(1, 0, 0), 0),
+                (Pos::new(-1, 1, 0), 1), // connected to central vanilla bus
+                (Pos::new(0, 1, 0), 1),
+                (Pos::new(1, 1, 0), 2),
+            ],
+            block_entities: vec![],
+            comparator_outputs: vec![],
+            containers: vec![],
+            pending_ticks: vec![],
+            entities: vec![],
+        };
+
+        let mut reg_a = FabricRegionEngine::from_snapshot(snap_a).expect("region A");
+        let mut reg_b = FabricRegionEngine::from_snapshot(snap_b).expect("region B");
+
+        // Central vanilla bus (20 TPS): 2-tick repeater delay between A's x=2 and B's halo x=-1.
+        let mut bus_pipe = [false; 2];
+
+        // Flip lever in fast Region A!
+        reg_a.use_block(Pos::new(0, 1, 0)).expect("flip A lever");
+
+        for server_tick in 0..16u32 {
+            // Region A runs at 5x (100 TPS) and flushes net deltas (like Fabric server tick).
+            reg_a.step(5, false);
+            let _ = reg_a.drain_block_deltas();
+            let a_out_sid = reg_a.sim.world().get(Pos::new(2, 1, 0));
+            let a_out = reg_a
+                .sim
+                .registry()
+                .descriptor(a_out_sid)
+                .is_some_and(|d| d.contains("powered=true"));
+
+            // Central vanilla bus runs at 1x (20 TPS)
+            let bus_out = bus_pipe[1];
+            bus_pipe[1] = bus_pipe[0];
+            bus_pipe[0] = a_out;
+
+            // Mirror vanilla bus into Region B's halo
+            let halo_desc = if bus_out {
+                "minecraft:redstone_wire[east=side,north=none,power=15,south=none,west=side]"
+            } else {
+                "minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]"
+            };
+            reg_b.set_block(Pos::new(-1, 1, 0), halo_desc).expect("sync B halo");
+
+            // Region B runs at 0.25x (5 TPS: 1 tick every 4 server ticks)
+            if server_tick % 4 == 3 {
+                reg_b.step(1, false);
+                let _ = reg_b.drain_block_deltas();
+            }
+        }
+
+        let b_lamp = reg_b.sim.world().get(Pos::new(1, 1, 0));
+        assert_eq!(
+            reg_b.sim.registry().descriptor(b_lamp),
+            Some("minecraft:redstone_lamp[lit=true]"),
+            "signal from 100 TPS Region A must cross 20 TPS vanilla bus and light 5 TPS Region B"
+        );
+    }
+
+    #[test]
+    fn compiled_tick_with_halo_wire_never_panics() {
+        // Reproduces >= 4 interior logic gates + interior wire directly touching a pinned halo wire.
+        let snap = RegionSnapshot {
+            origin: Pos::new(0, 64, 0),
+            size: (9, 2, 1),
+            data_version: 5023,
+            palette: vec![
+                "minecraft:stone".into(),
+                "minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]".into(),
+                "minecraft:repeater[delay=1,facing=west,locked=false,powered=false]".into(),
+                "minecraft:redstone_lamp[lit=false]".into(),
+            ],
+            blocks: vec![
+                (Pos::new(-1, 0, 0), 0),
+                (Pos::new(0, 0, 0), 0),
+                (Pos::new(1, 0, 0), 0),
+                (Pos::new(2, 0, 0), 0),
+                (Pos::new(3, 0, 0), 0),
+                (Pos::new(4, 0, 0), 0),
+                (Pos::new(5, 0, 0), 0),
+                (Pos::new(6, 0, 0), 0),
+                (Pos::new(7, 0, 0), 0),
+                (Pos::new(8, 0, 0), 0),
+                (Pos::new(-1, 1, 0), 1), // halo wire touching interior wire at x=0!
+                (Pos::new(0, 1, 0), 1),
+                (Pos::new(1, 1, 0), 2),
+                (Pos::new(2, 1, 0), 2),
+                (Pos::new(3, 1, 0), 2),
+                (Pos::new(4, 1, 0), 2),
+                (Pos::new(5, 1, 0), 2),
+                (Pos::new(6, 1, 0), 1),
+                (Pos::new(7, 1, 0), 3),
+            ],
+            block_entities: vec![],
+            comparator_outputs: vec![],
+            containers: vec![],
+            pending_ticks: vec![],
+            entities: vec![],
+        };
+
+        let mut engine = FabricRegionEngine::from_snapshot(snap).expect("build engine");
+        engine
+            .set_block(
+                Pos::new(-1, 1, 0),
+                "minecraft:redstone_wire[east=side,north=none,power=15,south=none,west=side]",
+            )
+            .expect("drive halo wire");
+        engine.step(30, false);
+        let _ = engine.drain_block_deltas();
+        assert_eq!(
+            engine.sim.registry().descriptor(engine.sim.world().get(Pos::new(7, 1, 0))),
+            Some("minecraft:redstone_lamp[lit=true]")
+        );
     }
 
     #[test]

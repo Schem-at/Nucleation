@@ -89,6 +89,7 @@ import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.ComparatorBlockEntity;
 import net.minecraft.world.level.block.entity.CrafterBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
@@ -220,6 +221,13 @@ public final class RegionEngine {
 
     // Batched external block edits (coalesced per server tick for WorldEdit / live building).
     private final Map<BlockPos, BlockState> pendingBlockEdits = new LinkedHashMap<>();
+    // Slow-region (<20 TPS) clock-domain-crossing latch: holds a falling edge until the next sim tick
+    // so short 20 TPS vanilla pulses on the boundary halo are never overwritten before being sampled.
+    private final Map<BlockPos, BlockState> deferredHaloFollowup = new LinkedHashMap<>();
+    // Scratch lists for outgoing boundary notifications fired AFTER endFlush() (when isFlushing() == false).
+    private final List<BlockPos> deferredBoundaryPositions = new ArrayList<>(32);
+    private final List<BlockState> deferredBoundaryStates = new ArrayList<>(32);
+    private final List<BlockPos> deferredComparatorPositions = new ArrayList<>(16);
     // Containers newly placed or externally edited inside the region whose items should sync on next tick.
     private final Map<BlockPos, Boolean> pendingContainerSyncs = new LinkedHashMap<>();
     private final Map<BlockPos, String> lastSyncedContainerDigest = new HashMap<>();
@@ -286,7 +294,7 @@ public final class RegionEngine {
         this.name = name;
         this.dimension = level.dimension();
         this.box = box;
-        this.haloBox = box.inflatedBy(1);
+        this.haloBox = box.inflatedBy(2);
         this.originX = box.minX();
         this.originY = box.minY();
         this.originZ = box.minZ();
@@ -515,12 +523,12 @@ public final class RegionEngine {
         List<String> itemNames = new ArrayList<>();
         IntBuffer pendingTicks = new IntBuffer(256);
 
-        int haloMinX = ox - 1;
-        int haloMaxX = ox + sx;
-        int haloMinY = oy - 1;
-        int haloMaxY = oy + sy;
-        int haloMinZ = oz - 1;
-        int haloMaxZ = oz + sz;
+        int haloMinX = ox - 2;
+        int haloMaxX = ox + sx + 1;
+        int haloMinY = oy - 2;
+        int haloMaxY = oy + sy + 1;
+        int haloMinZ = oz - 2;
+        int haloMaxZ = oz + sz + 1;
 
         int minCx = haloMinX >> 4;
         int maxCx = haloMaxX >> 4;
@@ -2138,11 +2146,35 @@ public final class RegionEngine {
         return true;
     }
 
+    private static boolean isRedstoneActiveState(BlockState s) {
+        if (s.is(Blocks.REDSTONE_BLOCK)) {
+            return true;
+        }
+        if (s.hasProperty(BlockStateProperties.POWER) && s.getValue(BlockStateProperties.POWER) > 0) {
+            return true;
+        }
+        if (s.hasProperty(BlockStateProperties.POWERED) && s.getValue(BlockStateProperties.POWERED)) {
+            return true;
+        }
+        return s.hasProperty(BlockStateProperties.LIT) && s.getValue(BlockStateProperties.LIT);
+    }
+
     public void onExternalSetBlock(BlockPos worldPos, BlockState newState) {
         if (!haloBox.isInside(worldPos)) {
             return;
         }
         BlockPos imm = worldPos.immutable();
+        // Slow-region CDC latch: when rate < 1.0 (fewer than 1 sim tick per server tick),
+        // preserve a rising redstone edge in the halo for the next sim tick and defer the
+        // falling edge to the following sim tick instead of coalescing ON->OFF to a no-op.
+        if (!box.isInside(imm) && rate < 1.0) {
+            BlockState queued = pendingBlockEdits.get(imm);
+            if (queued != null && isRedstoneActiveState(queued) && !isRedstoneActiveState(newState)) {
+                deferredHaloFollowup.put(imm, newState);
+                return;
+            }
+            deferredHaloFollowup.remove(imm);
+        }
         // Coalesce rapid player/WorldEdit edits and flush them in one batch on the next tick.
         pendingBlockEdits.put(imm, newState);
         if (box.isInside(imm) && newState.hasBlockEntity()) {
@@ -2177,6 +2209,7 @@ public final class RegionEngine {
                     wp.getZ() - originZ,
                     desc
             );
+            promoteDeferredHaloFollowup();
             return 1;
         }
         int[] coords = new int[n * 3];
@@ -2192,7 +2225,15 @@ public final class RegionEngine {
         }
         pendingBlockEdits.clear();
         NativeTickBridge.nativeSetBlocksBatch(handle, coords, descs);
+        promoteDeferredHaloFollowup();
         return n;
+    }
+
+    private void promoteDeferredHaloFollowup() {
+        if (!deferredHaloFollowup.isEmpty()) {
+            pendingBlockEdits.putAll(deferredHaloFollowup);
+            deferredHaloFollowup.clear();
+        }
     }
 
     public void syncContainerFromLevel(ServerLevel level, BlockPos worldPos) {
@@ -2821,12 +2862,8 @@ public final class RegionEngine {
                     if (lx == 0 || lx == sizeX - 1
                             || ly == 0 || ly == sizeY - 1
                             || lz == 0 || lz == sizeZ - 1) {
-                        for (Direction dir : ALL_DIRECTIONS) {
-                            outsidePos.setWithOffset(wp, dir);
-                            if (!box.isInside(outsidePos)) {
-                                level.neighborChanged(outsidePos, newState.getBlock(), null);
-                            }
-                        }
+                        deferredBoundaryPositions.add(wp.immutable());
+                        deferredBoundaryStates.add(newState);
                     }
                 }
             }
@@ -2837,9 +2874,12 @@ public final class RegionEngine {
 
             // 2. Apply net comparator outputSignal deltas (chunk-cached BE lookup!).
             for (int i = 0; i < compDeltaCount; i++) {
-                int wx = originX + buf.getInt(off);
-                int wy = originY + buf.getInt(off + 4);
-                int wz = originZ + buf.getInt(off + 8);
+                int lx = buf.getInt(off);
+                int ly = buf.getInt(off + 4);
+                int lz = buf.getInt(off + 8);
+                int wx = originX + lx;
+                int wy = originY + ly;
+                int wz = originZ + lz;
                 int sig = buf.getInt(off + 12);
                 off += 16;
 
@@ -2856,13 +2896,19 @@ public final class RegionEngine {
                     comp.setOutputSignal(sig);
                     comp.setChanged();
                 }
+                if (lx == 0 || lx == sizeX - 1 || ly == 0 || ly == sizeY - 1 || lz == 0 || lz == sizeZ - 1) {
+                    deferredComparatorPositions.add(wp.immutable());
+                }
             }
 
             // 3. Apply net inventory slot deltas (chunk-cached BE lookup, zero String parsing!).
             for (int i = 0; i < invDeltaCount; i++) {
-                int wx = originX + buf.getInt(off);
-                int wy = originY + buf.getInt(off + 4);
-                int wz = originZ + buf.getInt(off + 8);
+                int lx = buf.getInt(off);
+                int ly = buf.getInt(off + 4);
+                int lz = buf.getInt(off + 8);
+                int wx = originX + lx;
+                int wy = originY + ly;
+                int wz = originZ + lz;
                 int slot = buf.getInt(off + 12);
                 int count = buf.getInt(off + 16);
                 int itemIdx = buf.getInt(off + 20);
@@ -2885,11 +2931,17 @@ public final class RegionEngine {
                     }
                     be.setChanged();
                     lastSyncedContainerDigest.remove(wp.immutable());
+                    if (lx == 0 || lx == sizeX - 1 || ly == 0 || ly == sizeY - 1 || lz == 0 || lz == sizeZ - 1) {
+                        deferredComparatorPositions.add(wp.immutable());
+                    }
                 }
             }
         } finally {
             NucleationRegionManager.endFlush();
         }
+        // Fire outgoing boundary notifications AFTER endFlush() so isFlushing() == false
+        // and any cascading vanilla redstone bus updates propagate cleanly into other regions!
+        dispatchDeferredBoundaryUpdates(level);
         if (mapSyncer.hasOverlappingMaps()) {
             mapSyncer.flushDirtyPixels(level);
         }
@@ -3002,12 +3054,8 @@ public final class RegionEngine {
                     if (lx == 0 || lx == sizeX - 1
                             || ly == 0 || ly == sizeY - 1
                             || lz == 0 || lz == sizeZ - 1) {
-                        for (Direction dir : ALL_DIRECTIONS) {
-                            outsidePos.setWithOffset(wp, dir);
-                            if (!box.isInside(outsidePos)) {
-                                level.neighborChanged(outsidePos, newState.getBlock(), null);
-                            }
-                        }
+                        deferredBoundaryPositions.add(wp.immutable());
+                        deferredBoundaryStates.add(newState);
                     }
                 }
             }
@@ -3019,11 +3067,63 @@ public final class RegionEngine {
         } finally {
             NucleationRegionManager.endFlush();
         }
+        dispatchDeferredBoundaryUpdates(level);
         if (mapSyncer.hasOverlappingMaps()) {
             mapSyncer.flushDirtyPixels(level);
         }
         lastBlockDeltas = applied;
         lastFlushNs = System.nanoTime() - t0;
+    }
+
+    /**
+     * Deliver deferred outgoing boundary updates (PP shape + NC neighbor +
+     * strong-powered conductor + comparator output + adjacent-region halo
+     * forwarding) AFTER {@link NucleationRegionManager#endFlush()} so vanilla
+     * redstone bus cascades are visible to {@code LevelSetBlockMixin}.
+     */
+    private void dispatchDeferredBoundaryUpdates(ServerLevel level) {
+        int bCount = deferredBoundaryPositions.size();
+        int cCount = deferredComparatorPositions.size();
+        if (bCount == 0 && cCount == 0) {
+            return;
+        }
+        BlockPos[] bPos = bCount > 0 ? deferredBoundaryPositions.toArray(new BlockPos[0]) : null;
+        BlockState[] bStates = bCount > 0 ? deferredBoundaryStates.toArray(new BlockState[0]) : null;
+        BlockPos[] cPos = cCount > 0 ? deferredComparatorPositions.toArray(new BlockPos[0]) : null;
+        deferredBoundaryPositions.clear();
+        deferredBoundaryStates.clear();
+        deferredComparatorPositions.clear();
+
+        BlockPos.MutableBlockPos outsidePos = new BlockPos.MutableBlockPos();
+        if (bPos != null) {
+            for (int i = 0; i < bPos.length; i++) {
+                BlockPos wp = bPos[i];
+                BlockState newState = bStates[i];
+                NucleationRegionManager.onRegionBoundaryChanged(level, wp, newState, this);
+                for (Direction dir : ALL_DIRECTIONS) {
+                    outsidePos.setWithOffset(wp, dir);
+                    if (!box.isInside(outsidePos)) {
+                        BlockPos outImm = outsidePos.immutable();
+                        // 1. PP shape update: wakes vanilla observers & reconnects dust/fences.
+                        level.neighborShapeChanged(
+                                dir.getOpposite(), outImm, wp, newState, Block.UPDATE_ALL, 512);
+                        // 2. NC neighbor update: wakes vanilla dust, repeaters, comparators, pistons, lamps.
+                        level.neighborChanged(outImm, newState.getBlock(), null);
+                        // 3. Strong-powered opaque block just outside: wake blocks on its far side too.
+                        BlockState outState = level.getBlockState(outImm);
+                        if (outState.isRedstoneConductor(level, outImm)) {
+                            level.updateNeighborsAt(outImm, outState.getBlock());
+                        }
+                    }
+                }
+            }
+        }
+        if (cPos != null) {
+            for (int i = 0; i < cPos.length; i++) {
+                BlockPos cp = cPos[i];
+                level.updateNeighbourForOutputSignal(cp, level.getBlockState(cp).getBlock());
+            }
+        }
     }
 
     private static UUID extractProjectileOwnerUuid(Projectile proj) {

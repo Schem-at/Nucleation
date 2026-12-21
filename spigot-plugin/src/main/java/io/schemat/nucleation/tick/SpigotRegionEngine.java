@@ -139,6 +139,9 @@ public final class SpigotRegionEngine {
     private long serverTickCounter = 0;
 
     private final Map<Long, String> pendingBlockEdits = new LinkedHashMap<>();
+    private final Map<Long, String> deferredHaloFollowup = new LinkedHashMap<>();
+    private final List<Block> deferredBoundaryBlocks = new ArrayList<>(32);
+    private final List<BlockData> deferredBoundaryData = new ArrayList<>(32);
     private final List<Long> pendingContainerSyncs = new ArrayList<>();
     private final Map<Long, String> lastSyncedContainerDigest = new HashMap<>();
     private final Map<UUID, double[]> lastSyncedPlayerPose = new HashMap<>();
@@ -194,7 +197,7 @@ public final class SpigotRegionEngine {
         this.name = name;
         this.worldName = world.getName();
         this.box = box;
-        this.haloBox = box.inflatedBy(1);
+        this.haloBox = box.inflatedBy(2);
         this.originX = box.minX();
         this.originY = box.minY();
         this.originZ = box.minZ();
@@ -249,9 +252,9 @@ public final class SpigotRegionEngine {
         Map<String, Integer> itemNameIds = new HashMap<>();
         List<String> itemNames = new ArrayList<>();
 
-        int haloMinX = ox - 1, haloMaxX = ox + sx;
-        int haloMinY = oy - 1, haloMaxY = oy + sy;
-        int haloMinZ = oz - 1, haloMaxZ = oz + sz;
+        int haloMinX = ox - 2, haloMaxX = ox + sx + 1;
+        int haloMinY = oy - 2, haloMaxY = oy + sy + 1;
+        int haloMinZ = oz - 2, haloMaxZ = oz + sz + 1;
 
         int minCx = haloMinX >> 4, maxCx = haloMaxX >> 4;
         int minCz = haloMinZ >> 4, maxCz = haloMaxZ >> 4;
@@ -1018,10 +1021,31 @@ public final class SpigotRegionEngine {
         return true;
     }
 
+    private static boolean isRedstoneActiveDesc(String desc) {
+        if (desc == null) return false;
+        if (desc.startsWith("minecraft:redstone_block")) return true;
+        if (desc.contains("powered=true") || desc.contains("lit=true")) return true;
+        int pIdx = desc.indexOf("power=");
+        if (pIdx >= 0 && pIdx + 6 < desc.length()) {
+            char c = desc.charAt(pIdx + 6);
+            return c != '0' || (pIdx + 7 < desc.length() && Character.isDigit(desc.charAt(pIdx + 7)));
+        }
+        return false;
+    }
+
     public void onExternalSetBlock(int wx, int wy, int wz, BlockData newData) {
         if (!haloBox.contains(wx, wy, wz)) return;
         long key = packPos(wx, wy, wz);
-        pendingBlockEdits.put(key, newData.getAsString());
+        String desc = newData.getAsString();
+        if (!box.contains(wx, wy, wz) && rate < 1.0) {
+            String queued = pendingBlockEdits.get(key);
+            if (queued != null && isRedstoneActiveDesc(queued) && !isRedstoneActiveDesc(desc)) {
+                deferredHaloFollowup.put(key, desc);
+                return;
+            }
+            deferredHaloFollowup.remove(key);
+        }
+        pendingBlockEdits.put(key, desc);
         if (box.contains(wx, wy, wz) && isContainerMaterial(newData.getMaterial())) {
             pendingContainerSyncs.add(key);
         }
@@ -1440,6 +1464,10 @@ public final class SpigotRegionEngine {
             String desc = only.getValue();
             pendingBlockEdits.clear();
             NativeTickBridge.nativeSetBlock(handle, unpackX(k) - originX, unpackY(k) - originY, unpackZ(k) - originZ, desc);
+            if (!deferredHaloFollowup.isEmpty()) {
+                pendingBlockEdits.putAll(deferredHaloFollowup);
+                deferredHaloFollowup.clear();
+            }
             return 1;
         }
         int[] coords = new int[n * 3];
@@ -1454,6 +1482,10 @@ public final class SpigotRegionEngine {
         }
         pendingBlockEdits.clear();
         NativeTickBridge.nativeSetBlocksBatch(handle, coords, descs);
+        if (!deferredHaloFollowup.isEmpty()) {
+            pendingBlockEdits.putAll(deferredHaloFollowup);
+            deferredHaloFollowup.clear();
+        }
         return n;
     }
 
@@ -1634,14 +1666,11 @@ public final class SpigotRegionEngine {
                     if (wy > actMaxY) actMaxY = wy;
                     if (wz > actMaxZ) actMaxZ = wz;
                 }
-                // Boundary crossing: notify vanilla neighbors just outside the region box.
+                // Defer outgoing boundary notifications until AFTER endFlush() so
+                // Spigot's RegionListener forwards cascading vanilla bus updates to other regions!
                 if (lx == 0 || lx == sizeX - 1 || ly == 0 || ly == sizeY - 1 || lz == 0 || lz == sizeZ - 1) {
-                    for (BlockFace f : CARDINALS) {
-                        Block nb = b.getRelative(f);
-                        if (!box.contains(nb)) {
-                            nb.getState().update(true, true);
-                        }
-                    }
+                    deferredBoundaryBlocks.add(b);
+                    deferredBoundaryData.add(newData);
                 }
             }
             if (trackActivity && actMinX <= actMaxX) {
@@ -1677,6 +1706,7 @@ public final class SpigotRegionEngine {
         } finally {
             SpigotRegionManager.endFlush();
         }
+        dispatchDeferredBoundaryUpdates(world);
         if (mapSyncer.hasOverlappingMaps()) {
             mapSyncer.flushDirtyPixels(world);
         }
@@ -1755,17 +1785,41 @@ public final class SpigotRegionEngine {
                     if (mapSyncer.hasOverlappingMaps() && oldMat != nd.getMaterial()) {
                         mapSyncer.markColumnDirty(wx, wz);
                     }
+                    if (lx == 0 || lx == sizeX - 1 || ly == 0 || ly == sizeY - 1 || lz == 0 || lz == sizeZ - 1) {
+                        deferredBoundaryBlocks.add(b);
+                        deferredBoundaryData.add(nd);
+                    }
                 }
             }
         } finally {
             SpigotRegionManager.endFlush();
         }
+        dispatchDeferredBoundaryUpdates(world);
         if (mapSyncer.hasOverlappingMaps()) {
             mapSyncer.flushDirtyPixels(world);
         }
         overflowBlockDeltas = null;
         overflowCursor = 0;
         overflowCount = 0;
+    }
+
+    private void dispatchDeferredBoundaryUpdates(World world) {
+        int count = deferredBoundaryBlocks.size();
+        if (count == 0) return;
+        Block[] blocks = deferredBoundaryBlocks.toArray(new Block[0]);
+        BlockData[] datas = deferredBoundaryData.toArray(new BlockData[0]);
+        deferredBoundaryBlocks.clear();
+        deferredBoundaryData.clear();
+        for (int i = 0; i < blocks.length; i++) {
+            Block b = blocks[i];
+            SpigotRegionManager.onRegionBoundaryChanged(world, b.getX(), b.getY(), b.getZ(), datas[i], this);
+            for (BlockFace f : CARDINALS) {
+                Block nb = b.getRelative(f);
+                if (!box.contains(nb)) {
+                    nb.getState().update(true, true);
+                }
+            }
+        }
     }
 
     private void updateWarpBossBar(World world) {

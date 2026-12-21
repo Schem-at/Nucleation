@@ -685,10 +685,14 @@ impl<'a> TickCtx<'a> {
                 continue;
             }
             let dir = order[i];
+            let target_pos = origin.offset(dir);
+            if !self.world.in_sim_bounds(target_pos) {
+                continue;
+            }
             if self.world.hybrid_blocking_compiled() && self.world.is_compiled_owned_idx(target_idx)
             {
                 self.world.record_hybrid_blocked(
-                    origin.offset(dir),
+                    target_pos,
                     dir.opposite(),
                     if SHAPE {
                         UpdateKind::Shape
@@ -699,9 +703,9 @@ impl<'a> TickCtx<'a> {
                 continue;
             }
             if SHAPE {
-                table.dispatch_shape(state, self, origin.offset(dir), dir.opposite());
+                table.dispatch_shape(state, self, target_pos, dir.opposite());
             } else {
-                table.dispatch_neighbor(state, self, origin.offset(dir), dir.opposite());
+                table.dispatch_neighbor(state, self, target_pos, dir.opposite());
             }
             if !self.updates.is_empty() || self.world.bounds() != bounds {
                 *cursor = (i + 1) as u8;
@@ -856,6 +860,10 @@ impl<'a> TickCtx<'a> {
                     }
                     UpdateEntryRepr::OwnShapes { pos, cursor } => {
                         let target = *pos;
+                        if !self.world.in_sim_bounds(target) {
+                            pump.pending.pop();
+                            continue;
+                        }
                         let mut dispatched: Option<(StateId, Dir)> = None;
                         while (*cursor as usize) < 6 {
                             let dir = crate::pos::UPDATE_SHAPE_ORDER[*cursor as usize];
@@ -899,6 +907,9 @@ impl<'a> TickCtx<'a> {
                         let (pos, from, kind) = *item;
                         pump.pending.pop();
                         delivered += 1;
+                        if !self.world.in_sim_bounds(pos) {
+                            continue;
+                        }
                         let state = self.world.get(pos);
                         if air_inert && state == StateId::AIR {
                             continue;
@@ -945,6 +956,9 @@ impl<'a> TickCtx<'a> {
                 pump.pending.clear();
                 break;
             }
+            if !self.world.in_sim_bounds(pos) {
+                continue;
+            }
             let state = self.world.get(pos);
             // Recorded before the behaviour lookup, so a notification landing on
             // air or on an unregistered block still shows up: the question a
@@ -986,6 +1000,9 @@ impl<'a> TickCtx<'a> {
     /// `self.tick` here is the tick the change will be *observed* in, which is one
     /// later. See [`TickCtx::boundary`].
     pub fn schedule(&mut self, pos: Pos, delay: u64, priority: TickPriority) {
+        if !self.world.in_sim_bounds(pos) {
+            return;
+        }
         // `MC_TICK_TRACE_SCHED=x,y,z[;...]` — who books a tick, and in what
         // order. Two blocks scheduled for the same tick fire in insertion
         // order, so this is what decides races between them.
@@ -1007,6 +1024,9 @@ impl<'a> TickCtx<'a> {
     /// Schedule a fluid tick at `pos`, with the same boundary folding as
     /// [`TickCtx::schedule`].
     pub fn schedule_fluid(&mut self, pos: Pos, delay: u64) {
+        if !self.world.in_sim_bounds(pos) {
+            return;
+        }
         let delay = if self.boundary {
             delay.saturating_sub(1)
         } else {
@@ -1018,6 +1038,9 @@ impl<'a> TickCtx<'a> {
 
     /// Queue a block event for this tick's block-events phase.
     pub fn queue_event(&mut self, pos: Pos, id: u8, param: u8) {
+        if !self.world.in_sim_bounds(pos) {
+            return;
+        }
         let block = self.world.get(pos);
         if crate::diagnostics::trace_events_enabled() {
             trace_event_queue_slow(self.tick, pos, id, block, self.states);
@@ -1111,6 +1134,9 @@ impl<'a> TickCtx<'a> {
     /// which is what stops two blocks that keep re-asserting the same state
     /// from looping forever.
     pub fn set(&mut self, pos: Pos, state: StateId) {
+        if !self.world.in_sim_bounds(pos) {
+            return;
+        }
         trace_write("set(flag3)", pos, self.states, state);
         let Some(previous) = self.world.swap(pos, state) else {
             return;
@@ -1213,6 +1239,9 @@ impl<'a> TickCtx<'a> {
     /// land. The write is still real and a snapshot capture sees it, so it is
     /// logged; only the notifications are withheld.
     pub fn set_quiet(&mut self, pos: Pos, state: StateId) {
+        if !self.world.in_sim_bounds(pos) {
+            return;
+        }
         trace_write("set_quiet", pos, self.states, state);
         let Some(previous) = self.world.swap(pos, state) else {
             return;
@@ -1233,6 +1262,9 @@ impl<'a> TickCtx<'a> {
     /// This is the dust evaluator's write — and it is how an observer
     /// watching redstone dust sees a power change at all.
     pub fn set_shape_only(&mut self, pos: Pos, state: StateId) {
+        if !self.world.in_sim_bounds(pos) {
+            return;
+        }
         trace_write("set_shape_only", pos, self.states, state);
         let Some(previous) = self.world.swap(pos, state) else {
             return;
@@ -1259,6 +1291,9 @@ impl<'a> TickCtx<'a> {
     /// `indirect_shapes` passes are provably no-ops and can be skipped.
     #[inline]
     pub(crate) fn set_wire_power_only(&mut self, pos: Pos, state: StateId) {
+        if !self.world.in_sim_bounds(pos) {
+            return;
+        }
         let recording_updates = self
             .drain
             .as_ref()
@@ -1313,6 +1348,9 @@ impl<'a> TickCtx<'a> {
     /// invokes the removed block's callback even without ordinary neighbor
     /// updates. A moved, pulsing observer must withdraw its output here.
     pub(crate) fn set_piston_moved(&mut self, pos: Pos, state: StateId, shapes: bool) {
+        if !self.world.in_sim_bounds(pos) {
+            return;
+        }
         trace_write("set_quiet", pos, self.states, state);
         let Some(previous) = self.world.swap(pos, state) else {
             return;
