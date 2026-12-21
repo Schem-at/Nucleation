@@ -193,7 +193,8 @@ pub fn try_build_sim(
         let (registry, world) = sim.registry_and_world_mut();
         structure.place(world, registry, Pos::new(0, 0, 0));
     }
-    if let Some(version) = motion_data_version {
+    let effective_dv = motion_data_version.or(structure.data_version);
+    if let Some(version) = effective_dv {
         sim.set_data_version(version);
         sim.set_experimental_minecarts(structure.experimental_minecarts);
         sim.set_experimental_redstone(structure.experimental_redstone);
@@ -224,7 +225,7 @@ pub fn try_build_sim(
             sim.registry(),
             *pos,
             stacks,
-            motion_data_version,
+            effective_dv,
         )?;
         sim.set_inventory(
             *pos,
