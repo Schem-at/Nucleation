@@ -3339,6 +3339,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mc-lab"
+version = "0.1.0"
+dependencies = [
+ "mc-tick",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "mc-test"
 version = "0.1.0"
 dependencies = [
@@ -3756,6 +3765,7 @@ version = "0.5.0"
 dependencies = [
  "font8x8",
  "image",
+ "mc-lab",
  "mc-test",
  "nucleation",
  "nucleation-mcp",

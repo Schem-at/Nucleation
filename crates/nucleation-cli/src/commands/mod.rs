@@ -27,3 +27,4 @@ pub(crate) mod geometry;
 pub(crate) mod query;
 
 pub(crate) mod door;
+pub(crate) mod fuzz;

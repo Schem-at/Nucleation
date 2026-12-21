@@ -40,6 +40,8 @@ pub(crate) fn usage_and_exit() -> ! {
          \x20 info     one file's overview on stdout: `info <file> [--json]`\n\
          \x20 convert  re-encode: `convert <in> -o <out> [--to FORMAT] [--format-version V]`\n\
          \x20 door-stats measure a two-use door cycle (door-stats --help)\n\
+         \x20 fuzz     fuzz seeds, world origins (locationality), and timing on a schematic (fuzz --help)\n\
+         \x20 replay   deterministically replay a saved failing scenario JSON (replay --help)\n\
          \x20 query    stream entities or block-entities as JSON Lines (query --help)\n\
          \x20 scene    build/edit: `scene [file] --set X,Y,Z=STATE... -o scene.litematic`\n\
          \x20 diff     compare two builds: `diff <a> <b> [--preset exact] [--json]`\n\
@@ -137,6 +139,8 @@ fn main() {
         Some("worldgen") => commands::worldgen::worldgen_main(args),
         Some("flow") => commands::flow::flow_main(args),
         Some("door-stats") => commands::door::door_main(args),
+        Some("fuzz") => commands::fuzz::fuzz_main(args),
+        Some("replay") => commands::fuzz::replay_main(args),
         Some("query") => commands::query::query_main(args),
         Some("scene") => commands::scene::scene_main(args),
         Some("diff") => commands::diff::diff_main(args),
