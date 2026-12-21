@@ -365,6 +365,10 @@ pub struct Simulation {
     physics_origin: [f64; 3],
     /// Cobwebs, indexed by `StateId`.
     webs: Vec<bool>,
+    /// Precomputed projectile collider shapes & flags, indexed by `StateId`.
+    colliders: Vec<crate::projectiles::ProjectileStateMeta>,
+    /// True whenever `bodies`, `minecarts`, or `powder` changed since the last `refresh_bodies`.
+    bodies_dirty: bool,
     /// Water per state, indexed by `StateId`; see [`Simulation::set_fluid_tables`].
     water_kinds: Vec<Option<crate::fluid::WaterKind>>,
     lava_kinds: Vec<Option<crate::fluid::WaterKind>>,
@@ -576,6 +580,8 @@ impl Simulation {
             shapes: Vec::new(),
             physics_origin: [0.0; 3],
             webs: Vec::new(),
+            colliders: Vec::new(),
+            bodies_dirty: false,
             water_kinds: Vec::new(),
             lava_kinds: Vec::new(),
             bubble_kinds: Vec::new(),
@@ -652,6 +658,7 @@ impl Simulation {
         webs: Vec<bool>,
     ) {
         self.refresh_collision_shapes();
+        self.colliders = crate::projectiles::build_collider_table(&self.registry, &solidity);
         self.solidity = solidity;
         self.frictions = frictions;
         self.heights = heights;

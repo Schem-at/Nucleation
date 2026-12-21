@@ -104,6 +104,8 @@ pub struct ArrowState {
     pub in_ground: bool,
     /// Canonical descriptor of the block state the arrow is embedded in (`inBlockState`).
     pub last_state: Option<String>,
+    /// Cached interned `StateId` matching `last_state` for O(1) per-tick checks.
+    pub last_state_id: Option<StateId>,
     /// Ticks spent embedded in ground (`life`; despawns at 1200).
     pub life: u32,
     /// Total ticks existed (`Entity.tickCount`, feeds `ProjectileUtil.computeMargin`).
@@ -399,6 +401,298 @@ pub fn dist_sqr(a: [f64; 3], b: [f64; 3]) -> f64 {
     let dy = a[1] - b[1];
     let dz = a[2] - b[2];
     dx * dx + dy * dy + dz * dz
+}
+
+/// Precomputed collider shape for a `StateId` under `ClipContext.Block.COLLIDER`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BlockCollider {
+    /// Non-collidable for projectiles (air, wire, torches, rails, scaffolding, etc.).
+    Empty,
+    /// Full unit cube `([0,0,0], [1,1,1])`.
+    FullCube,
+    /// Single local box `(min, max)` in `[0..1]` (or `y` up to `1.5` for walls).
+    One(([f64; 3], [f64; 3])),
+    /// Two local boxes (e.g. stairs).
+    Two(([f64; 3], [f64; 3]), ([f64; 3], [f64; 3])),
+}
+
+/// Bitmask bit: state is `minecraft:target`.
+pub const PROJ_FLAG_TARGET: u8 = 1 << 0;
+/// Bitmask bit: state is toggled by `AbstractWindCharge.explode()` (`ExplosionInteraction.TRIGGER`).
+pub const PROJ_FLAG_WIND_TRIGGER: u8 = 1 << 1;
+
+/// Precomputed per-`StateId` projectile collision and interaction metadata.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProjectileStateMeta {
+    /// Exact local collider shape(s).
+    pub collider: BlockCollider,
+    /// Interaction flags (`PROJ_FLAG_TARGET`, `PROJ_FLAG_WIND_TRIGGER`).
+    pub flags: u8,
+}
+
+impl Default for ProjectileStateMeta {
+    fn default() -> Self {
+        Self {
+            collider: BlockCollider::Empty,
+            flags: 0,
+        }
+    }
+}
+
+/// Precompute flat `ProjectileStateMeta` table indexed by `StateId::raw()`.
+///
+/// Built once when physics tables are installed so projectile raycasts and
+/// arrow embed checks never parse descriptor strings on the tick hot path.
+pub fn build_collider_table(
+    registry: &StateRegistry,
+    solidity: &[bool],
+) -> Vec<ProjectileStateMeta> {
+    let len = registry.len();
+    let mut table = vec![ProjectileStateMeta::default(); len];
+    for raw in 1..len {
+        let id = StateId(raw as u16);
+        let Some(desc) = registry.descriptor(id) else {
+            continue;
+        };
+        let boxes = block_collider_boxes(id, registry, solidity);
+        let collider = match boxes.as_slice() {
+            [] => BlockCollider::Empty,
+            [(min, max)]
+                if *min == [0.0, 0.0, 0.0] && *max == [1.0, 1.0, 1.0] =>
+            {
+                BlockCollider::FullCube
+            }
+            [a] => BlockCollider::One(*a),
+            [a, b, ..] => BlockCollider::Two(*a, *b),
+        };
+        let name = crate::state::block_name(desc);
+        let mut flags = 0u8;
+        if name == "minecraft:target" {
+            flags |= PROJ_FLAG_TARGET;
+        }
+        if name == "minecraft:lever"
+            || name.ends_with("_button")
+            || name.ends_with("_fence_gate")
+            || (name.ends_with("_trapdoor") && name != "minecraft:iron_trapdoor")
+            || (name.ends_with("_door") && name != "minecraft:iron_door")
+        {
+            flags |= PROJ_FLAG_WIND_TRIGGER;
+        }
+        table[raw] = ProjectileStateMeta { collider, flags };
+    }
+    table
+}
+
+/// Check whether `point` is inside a block's precomputed collider at `cell`.
+#[inline]
+pub fn point_inside_collider(
+    colliders: &[ProjectileStateMeta],
+    state: StateId,
+    cell: Pos,
+    point: [f64; 3],
+) -> bool {
+    if state == StateId::AIR {
+        return false;
+    }
+    let Some(meta) = colliders.get(state.raw() as usize) else {
+        return false;
+    };
+    let lx = point[0] - f64::from(cell.x);
+    let ly = point[1] - f64::from(cell.y);
+    let lz = point[2] - f64::from(cell.z);
+    let local = [lx, ly, lz];
+    match meta.collider {
+        BlockCollider::Empty => false,
+        BlockCollider::FullCube => {
+            lx >= 0.0 && lx < 1.0 && ly >= 0.0 && ly < 1.0 && lz >= 0.0 && lz < 1.0
+        }
+        BlockCollider::One((bmin, bmax)) => aabb_contains(bmin, bmax, local),
+        BlockCollider::Two((a_min, a_max), (b_min, b_max)) => {
+            aabb_contains(a_min, a_max, local) || aabb_contains(b_min, b_max, local)
+        }
+    }
+}
+
+/// Check whether `aabb` has no block collision in `world` (`Level.noCollision(AABB)`)
+/// using the precomputed `StateId` collider table.
+pub fn no_block_collision_fast(
+    world: &World,
+    colliders: &[ProjectileStateMeta],
+    min: [f64; 3],
+    max: [f64; 3],
+) -> bool {
+    let x0 = (min[0] - 1.0e-7).floor() as i32;
+    let x1 = (max[0] + 1.0e-7).floor() as i32;
+    let y0 = (min[1] - 1.0e-7).floor() as i32 - 1;
+    let y1 = (max[1] + 1.0e-7).floor() as i32;
+    let z0 = (min[2] - 1.0e-7).floor() as i32;
+    let z1 = (max[2] + 1.0e-7).floor() as i32;
+    for y in y0..=y1 {
+        let fy = f64::from(y);
+        for z in z0..=z1 {
+            let fz = f64::from(z);
+            for x in x0..=x1 {
+                let state = world.get(Pos::new(x, y, z));
+                if state == StateId::AIR {
+                    continue;
+                }
+                let Some(meta) = colliders.get(state.raw() as usize) else {
+                    continue;
+                };
+                let fx = f64::from(x);
+                match meta.collider {
+                    BlockCollider::Empty => {}
+                    BlockCollider::FullCube => {
+                        if aabb_intersects(min, max, [fx, fy, fz], [fx + 1.0, fy + 1.0, fz + 1.0]) {
+                            return false;
+                        }
+                    }
+                    BlockCollider::One((bmin, bmax)) => {
+                        let wmin = [bmin[0] + fx, bmin[1] + fy, bmin[2] + fz];
+                        let wmax = [bmax[0] + fx, bmax[1] + fy, bmax[2] + fz];
+                        if aabb_intersects(min, max, wmin, wmax) {
+                            return false;
+                        }
+                    }
+                    BlockCollider::Two((a_min, a_max), (b_min, b_max)) => {
+                        let wmin_a = [a_min[0] + fx, a_min[1] + fy, a_min[2] + fz];
+                        let wmax_a = [a_max[0] + fx, a_max[1] + fy, a_max[2] + fz];
+                        if aabb_intersects(min, max, wmin_a, wmax_a) {
+                            return false;
+                        }
+                        let wmin_b = [b_min[0] + fx, b_min[1] + fy, b_min[2] + fz];
+                        let wmax_b = [b_max[0] + fx, b_max[1] + fy, b_max[2] + fz];
+                        if aabb_intersects(min, max, wmin_b, wmax_b) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Fast zero-allocation block raycast using precomputed `StateId` colliders.
+pub fn clip_blocks_fast(
+    world: &World,
+    colliders: &[ProjectileStateMeta],
+    from: [f64; 3],
+    to: [f64; 3],
+) -> Option<BlockRayHit> {
+    let min_x = from[0].min(to[0]).floor() as i32;
+    let max_x = from[0].max(to[0]).floor() as i32;
+    let min_y = from[1].min(to[1]).floor() as i32 - 1;
+    let max_y = from[1].max(to[1]).floor() as i32;
+    let min_z = from[2].min(to[2]).floor() as i32;
+    let max_z = from[2].max(to[2]).floor() as i32;
+
+    let mut best: Option<BlockRayHit> = None;
+
+    for y in min_y..=max_y {
+        let fy = f64::from(y);
+        for z in min_z..=max_z {
+            let fz = f64::from(z);
+            for x in min_x..=max_x {
+                let cell = Pos::new(x, y, z);
+                let state = world.get(cell);
+                if state == StateId::AIR {
+                    continue;
+                }
+                let Some(meta) = colliders.get(state.raw() as usize) else {
+                    continue;
+                };
+                let fx = f64::from(x);
+                match meta.collider {
+                    BlockCollider::Empty => {}
+                    BlockCollider::FullCube => {
+                        if let Some((t, hit_loc, face)) =
+                            aabb_clip([fx, fy, fz], [fx + 1.0, fy + 1.0, fz + 1.0], from, to)
+                        {
+                            if best.is_none_or(|b| t < b.t) {
+                                best = Some(BlockRayHit {
+                                    block_pos: cell,
+                                    hit_loc,
+                                    face,
+                                    t,
+                                });
+                            }
+                        }
+                    }
+                    BlockCollider::One((bmin, bmax)) => {
+                        let wmin = [bmin[0] + fx, bmin[1] + fy, bmin[2] + fz];
+                        let wmax = [bmax[0] + fx, bmax[1] + fy, bmax[2] + fz];
+                        if let Some((t, hit_loc, face)) = aabb_clip(wmin, wmax, from, to) {
+                            if best.is_none_or(|b| t < b.t) {
+                                best = Some(BlockRayHit {
+                                    block_pos: cell,
+                                    hit_loc,
+                                    face,
+                                    t,
+                                });
+                            }
+                        }
+                    }
+                    BlockCollider::Two((a_min, a_max), (b_min, b_max)) => {
+                        for (bmin, bmax) in [(a_min, a_max), (b_min, b_max)] {
+                            let wmin = [bmin[0] + fx, bmin[1] + fy, bmin[2] + fz];
+                            let wmax = [bmax[0] + fx, bmax[1] + fy, bmax[2] + fz];
+                            if let Some((t, hit_loc, face)) = aabb_clip(wmin, wmax, from, to) {
+                                if best.is_none_or(|b| t < b.t) {
+                                    best = Some(BlockRayHit {
+                                        block_pos: cell,
+                                        hit_loc,
+                                        face,
+                                        t,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Fast zero-allocation `ProjectileUtil.getManyEntityHitResult` using precomputed colliders.
+#[allow(clippy::too_many_arguments)]
+pub fn clip_entity_with_margin_fast(
+    world: &World,
+    colliders: &[ProjectileStateMeta],
+    target_min: [f64; 3],
+    target_max: [f64; 3],
+    start: [f64; 3],
+    end: [f64; 3],
+    margin: f64,
+    include_inside: bool,
+    snap_to_hitbox: bool,
+) -> Option<[f64; 3]> {
+    if include_inside && aabb_contains(target_min, target_max, start) {
+        return Some(start);
+    }
+    if let Some((_, hit, _)) = aabb_clip(target_min, target_max, start, end) {
+        return Some(hit);
+    }
+    if margin <= 0.0 {
+        return None;
+    }
+    let (imin, imax) = aabb_inflate(target_min, target_max, margin);
+    let clip_pos = if aabb_contains(imin, imax, start) {
+        start
+    } else {
+        aabb_clip(imin, imax, start, end)?.1
+    };
+    let mut center = aabb_center(target_min, target_max);
+    if let Some(block_hit) = clip_blocks_fast(world, colliders, clip_pos, center) {
+        center = block_hit.hit_loc;
+    }
+    if aabb_contains(target_min, target_max, clip_pos) {
+        return Some(clip_pos);
+    }
+    let (_, snapped, _) = aabb_clip(target_min, target_max, clip_pos, center)?;
+    Some(if snap_to_hitbox { snapped } else { clip_pos })
 }
 
 /// Local collision boxes (`0..1`) for a block state under `ClipContext.Block.COLLIDER`.

@@ -380,6 +380,7 @@ impl Simulation {
         self.item_entities = checkpoint.item_entities.clone();
         self.minecarts = checkpoint.minecarts.clone();
         self.bodies = checkpoint.bodies.clone();
+        self.bodies_dirty = true;
         self.tnts = checkpoint.tnts.clone();
         self.arrows = checkpoint.arrows.clone();
         self.wind_charges = checkpoint.wind_charges.clone();

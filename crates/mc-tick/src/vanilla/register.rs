@@ -2,8 +2,9 @@ use super::descriptor::{cross_state, DescriptorRef};
 use super::environment::{is_conductor, is_full_cube, is_material, slots_for};
 use super::{wire_shape_index, VanillaRules, WireFaces, WIRE_SIDE_VALUES};
 use crate::behaviour::{
-    BehaviourTable, Inert, FLAG_HAS_ON_REMOVED, FLAG_HAS_ON_STATE_CHANGED, FLAG_NO_NEIGHBOR,
-    FLAG_NO_SHAPE_UPDATE, FLAG_SHAPE_WATCHES_WIRE_POWER,
+    BehaviourTable, Inert, FLAG_HAS_ENTITY_INSIDE, FLAG_HAS_ON_REMOVED,
+    FLAG_HAS_ON_STATE_CHANGED, FLAG_NO_NEIGHBOR, FLAG_NO_SHAPE_UPDATE,
+    FLAG_SHAPE_WATCHES_WIRE_POWER,
 };
 use crate::blockpedia::physics::{self, Physics};
 use crate::components::{
@@ -937,7 +938,7 @@ pub fn register_all_at(
                         senses_items: !descriptor.tagged("minecraft:stone_pressure_plates"),
                         power: rules.clone(),
                     }),
-                    FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE,
+                    FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE | FLAG_HAS_ENTITY_INSIDE,
                 );
             }
             "minecraft:note_block" => {
@@ -1337,7 +1338,7 @@ pub fn register_all_at(
                         states,
                         power: rules.clone(),
                     }),
-                    FLAG_NO_SHAPE_UPDATE,
+                    FLAG_NO_SHAPE_UPDATE | FLAG_HAS_ENTITY_INSIDE,
                 );
             }
             "minecraft:powered_rail" | "minecraft:activator_rail" => {
@@ -1433,7 +1434,7 @@ pub fn register_all_at(
                         powered: descriptor.flag("powered"),
                         states,
                     }),
-                    FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE,
+                    FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE | FLAG_HAS_ENTITY_INSIDE,
                 );
             }
             "minecraft:target" => {
@@ -1479,7 +1480,7 @@ pub fn register_all_at(
                         },
                         states,
                     }),
-                    FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE,
+                    FLAG_NO_NEIGHBOR | FLAG_NO_SHAPE_UPDATE | FLAG_HAS_ENTITY_INSIDE,
                 );
             }
             _ if descriptor.kind() == "minecraft:concrete_powder" => {

@@ -1869,6 +1869,9 @@ pub(crate) const FLAG_SIMPLE_WIRE_LISTENER: u16 = 1 << 9;
 /// Set on vanilla pistons (normal and sticky) for fast zero-allocation
 /// piston-density pre-checks in `wire_net`.
 pub(crate) const FLAG_PISTON: u16 = 1 << 10;
+/// Set on blocks that implement `on_entity_inside` (pressure plates, weighted
+/// plates, detector rails, tripwire, or any custom `Dynamic` behaviour).
+pub(crate) const FLAG_HAS_ENTITY_INSIDE: u16 = 1 << 11;
 
 /// Classification of a registered state for the live compiled tick engine.
 #[cfg(feature = "live-wire-plans")]
@@ -1974,6 +1977,8 @@ pub struct BehaviourTable {
     flags: Vec<u16>,
     /// Whether any registered state implements `ticks_as_block_entity`.
     any_tickers: bool,
+    /// Whether any registered state implements `on_entity_inside`.
+    pub(crate) any_entity_inside: bool,
     /// States seen with no behaviour, in a deterministic order.
     ///
     /// Interior mutability is avoided on purpose — recording goes through
@@ -1990,6 +1995,7 @@ impl BehaviourTable {
             entries: Vec::new(),
             flags: Vec::new(),
             any_tickers: false,
+            any_entity_inside: false,
             unknown: BTreeSet::new(),
         };
         table.register_inert(StateId::AIR, Inert::new("air"));
@@ -2003,7 +2009,8 @@ impl BehaviourTable {
             | FLAG_INDIRECT_SHAPES
             | FLAG_HAS_ON_REMOVED
             | FLAG_HAS_ON_STATE_CHANGED
-            | FLAG_SHAPE_WATCHES_WIRE_POWER;
+            | FLAG_SHAPE_WATCHES_WIRE_POWER
+            | FLAG_HAS_ENTITY_INSIDE;
         if behaviour.ticks_as_block_entity() {
             flags |= FLAG_TICKER;
         }
@@ -2041,6 +2048,9 @@ impl BehaviourTable {
         }
         if flags & FLAG_TICKER != 0 {
             self.any_tickers = true;
+        }
+        if flags & FLAG_HAS_ENTITY_INSIDE != 0 {
+            self.any_entity_inside = true;
         }
         self.entries[index] = Some(behaviour);
         self.flags[index] = flags;

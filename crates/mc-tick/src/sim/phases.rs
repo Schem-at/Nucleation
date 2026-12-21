@@ -1773,10 +1773,25 @@ impl Simulation {
                 obstacles.clear();
                 self.moving_phase_scratch.cart_obstacles = obstacles;
                 // Reseat passengers of stationary vehicles such as boats.
+                let mut any_body_moved = !self.minecarts.is_empty()
+                    || !self.tnts.is_empty()
+                    || !self.item_entities.powder.is_empty()
+                    || !self.item_entities.pending_spawns.is_empty()
+                    || !self.item_entities.eggs.is_empty()
+                    || !rider_contacts.is_empty();
                 for body in &mut self.bodies {
-                    if let crate::entity::BodyPhysics::Rider { piston_pos, .. } = &mut body.physics
-                    {
-                        *piston_pos = None;
+                    match &mut body.physics {
+                        crate::entity::BodyPhysics::Rider { piston_pos, .. } => {
+                            if piston_pos.take().is_some() {
+                                any_body_moved = true;
+                            }
+                        }
+                        crate::entity::BodyPhysics::Ballistic { .. }
+                        | crate::entity::BodyPhysics::Chick { .. }
+                        | crate::entity::BodyPhysics::Hen { .. } => {
+                            any_body_moved = true;
+                        }
+                        crate::entity::BodyPhysics::Frozen { .. } => {}
                     }
                 }
                 // A hopper cart's own pull, part of the same entity pass —
@@ -1785,51 +1800,64 @@ impl Simulation {
                 // collision view because a transfer can change inventory
                 // and the HAS_RECORD state of a jukebox.
                 drop(collision);
-                self.tick_hopper_carts();
-                self.tick_tnt_and_bodies();
-                self.tick_powder();
+                if !self.minecarts.is_empty() {
+                    self.tick_hopper_carts();
+                }
+                if !self.tnts.is_empty() || any_body_moved {
+                    self.tick_tnt_and_bodies();
+                }
+                if !self.item_entities.powder.is_empty() {
+                    self.tick_powder();
+                }
                 if self.refusal().is_some() {
                     return Some(StopReason::Unsupported);
                 }
-                let collision = SimCollision {
-                    world: &self.world,
-                    solidity: &self.solidity,
-                    frictions: &self.frictions,
-                    heights: &self.heights,
-                    shapes: &self.shapes,
-                    physics_origin: self.physics_origin,
-                    webs: &self.webs,
-                    water_kinds: &self.water_kinds,
-                    bubble_kinds: &self.bubble_kinds,
-                    rails: &self.rails,
-                    conductors: &self.conductors,
-                };
-                for index in 0..self.item_entities.items.len() {
-                    if self.item_entities.items[index].removed {
-                        continue;
-                    }
-                    let before = self.item_entities.items[index].pos;
-                    let id = self.item_entities.items[index].id;
-                    let escape_rng = matches!(self.data_version, Some(3465..=3700 | 3953 | 4058)).then(|| {
-                        self.item_entities.escape_rng.get_or_insert_with(|| crate::rng::JavaRandom::new(0))
-                    });
-                    let alive = crate::entity::tick_item_versioned(
-                        &mut self.item_entities.items[index],
-                        &collision,
-                        self.data_version,
-                        self.item_entities.rest_phase.get(&id).copied(),
-                        escape_rng,
-                    );
-                    if !alive {
-                        continue;
-                    }
-                    let after = self.item_entities.items[index].pos;
-                    let crossed = before[0].floor() != after[0].floor()
-                        || before[1].floor() != after[1].floor()
-                        || before[2].floor() != after[2].floor();
-                    let interval = if crossed { 2 } else { 40 };
-                    if self.item_entities.items[index].tick_count % interval == 0 {
-                        crate::entity::merge_neighbours(&mut self.item_entities, index);
+                if !self.item_entities.items.is_empty() {
+                    let collision = SimCollision {
+                        world: &self.world,
+                        solidity: &self.solidity,
+                        frictions: &self.frictions,
+                        heights: &self.heights,
+                        shapes: &self.shapes,
+                        physics_origin: self.physics_origin,
+                        webs: &self.webs,
+                        water_kinds: &self.water_kinds,
+                        bubble_kinds: &self.bubble_kinds,
+                        rails: &self.rails,
+                        conductors: &self.conductors,
+                    };
+                    for index in 0..self.item_entities.items.len() {
+                        if self.item_entities.items[index].removed {
+                            continue;
+                        }
+                        let before = self.item_entities.items[index].pos;
+                        let id = self.item_entities.items[index].id;
+                        let escape_rng =
+                            matches!(self.data_version, Some(3465..=3700 | 3953 | 4058)).then(
+                                || {
+                                    self.item_entities
+                                        .escape_rng
+                                        .get_or_insert_with(|| crate::rng::JavaRandom::new(0))
+                                },
+                            );
+                        let alive = crate::entity::tick_item_versioned(
+                            &mut self.item_entities.items[index],
+                            &collision,
+                            self.data_version,
+                            self.item_entities.rest_phase.get(&id).copied(),
+                            escape_rng,
+                        );
+                        if !alive {
+                            continue;
+                        }
+                        let after = self.item_entities.items[index].pos;
+                        let crossed = before[0].floor() != after[0].floor()
+                            || before[1].floor() != after[1].floor()
+                            || before[2].floor() != after[2].floor();
+                        let interval = if crossed { 2 } else { 40 };
+                        if self.item_entities.items[index].tick_count % interval == 0 {
+                            crate::entity::merge_neighbours(&mut self.item_entities, index);
+                        }
                     }
                 }
                 // Entities summoned this tick materialise now — they first
@@ -1842,8 +1870,11 @@ impl Simulation {
                     return Some(StopReason::Unsupported);
                 }
                 // The carts have finished moving, so the box view behaviours
-                // read has to catch up before entityInside runs.
-                self.refresh_bodies();
+                // read has to catch up before entityInside runs. Skip when no
+                // body/cart/powder moved or spawned since the last refresh.
+                if any_body_moved || self.bodies_dirty {
+                    self.refresh_bodies();
+                }
                 for (id, (min, max)) in &rider_contacts {
                     if let Some(body) = self.item_entities.others.iter_mut().find(|b| b.id == *id) {
                         body.min = *min;
@@ -1852,24 +1883,47 @@ impl Simulation {
                 }
                 // entityInside: every cell an entity overlaps hears about it —
                 // how a wooden pressure plate notices the item on it, and how a
-                // detector rail notices the cart.
-                let mut cells: Vec<Pos> = Vec::new();
-                let mut boxes: Vec<([f64; 3], [f64; 3])> = Vec::new();
+                // detector rail notices the cart. Fast-skip completely when no
+                // block in this world implements `on_entity_inside`.
+                if !self.behaviours.any_entity_inside {
+                    return None;
+                }
+                let mut cells: smallvec::SmallVec<[Pos; 16]> = smallvec::SmallVec::new();
                 for item in &self.item_entities.items {
                     if item.removed {
                         continue;
                     }
-                    boxes.push(crate::entity::item_aabb(item.pos));
-                }
-                for body in &self.item_entities.others {
-                    boxes.push((body.min, body.max));
-                }
-                for (emin, emax) in boxes {
+                    let (emin, emax) = crate::entity::item_aabb(item.pos);
                     for x in (emin[0].floor() as i32)..=(emax[0].floor() as i32) {
                         for y in (emin[1].floor() as i32)..=(emax[1].floor() as i32) {
                             for z in (emin[2].floor() as i32)..=(emax[2].floor() as i32) {
                                 let cell = Pos::new(x, y, z);
-                                if !cells.contains(&cell) {
+                                let state = self.world.get(cell);
+                                if state != StateId::AIR
+                                    && (self.behaviours.flags_of(state)
+                                        & crate::behaviour::FLAG_HAS_ENTITY_INSIDE
+                                        != 0)
+                                    && !cells.contains(&cell)
+                                {
+                                    cells.push(cell);
+                                }
+                            }
+                        }
+                    }
+                }
+                for body in &self.item_entities.others {
+                    let (emin, emax) = (body.min, body.max);
+                    for x in (emin[0].floor() as i32)..=(emax[0].floor() as i32) {
+                        for y in (emin[1].floor() as i32)..=(emax[1].floor() as i32) {
+                            for z in (emin[2].floor() as i32)..=(emax[2].floor() as i32) {
+                                let cell = Pos::new(x, y, z);
+                                let state = self.world.get(cell);
+                                if state != StateId::AIR
+                                    && (self.behaviours.flags_of(state)
+                                        & crate::behaviour::FLAG_HAS_ENTITY_INSIDE
+                                        != 0)
+                                    && !cells.contains(&cell)
+                                {
                                     cells.push(cell);
                                 }
                             }
