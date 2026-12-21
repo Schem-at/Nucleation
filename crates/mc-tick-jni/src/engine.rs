@@ -524,10 +524,35 @@ fn classify_probe_signal(descriptor: &str) -> u8 {
 }
 
 impl FabricRegionEngine {
+    /// Build a live simulation engine directly from a lossless Vanilla Structure `.snbt`
+    /// string, preserving its original `DataVersion`, `NaN` minecart motion, `EggLayTime`,
+    /// `creaking_hearts`, `fixed_day_time`, and world-hash block-entity ticker ordering.
+    ///
+    /// Leaves the flushed shadow empty so the first full-sync drain writes all initial
+    /// blocks, comparators, and container inventories cleanly into `ServerLevel`.
+    pub fn from_snbt(snbt: &str, _world_origin: Pos) -> Result<(Self, i32), String> {
+        let structure = mc_tick::structure::Structure::parse(snbt)
+            .map_err(|e| format!("failed to parse structure SNBT: {e}"))?;
+        let dv = structure.data_version.unwrap_or(5023);
+        // Use canonical structure-local (0,0,0) physics origin (unless creaking
+        // hearts override it with home_pos - local_heart) so locational dust and
+        // loaded block-entity ticker order work identically at any world coord.
+        let engine = Self::from_structure_internal(&structure, Pos::new(0, 0, 0), false)?;
+        Ok((engine, dv))
+    }
+
     /// Build a live simulation engine from a parsed `mc-tick` [`mc_tick::structure::Structure`].
     pub fn from_structure(
         structure: &mc_tick::structure::Structure,
         origin: Pos,
+    ) -> Result<Self, String> {
+        Self::from_structure_internal(structure, origin, true)
+    }
+
+    fn from_structure_internal(
+        structure: &mc_tick::structure::Structure,
+        origin: Pos,
+        seed_flushed: bool,
     ) -> Result<Self, String> {
         let mut block_names: HashMap<Pos, String> = HashMap::new();
         for &(pos, pidx) in &structure.blocks {
@@ -553,22 +578,61 @@ impl FabricRegionEngine {
                 blocked_slots,
             });
         }
-        Self::from_snapshot(RegionSnapshot {
-            origin,
-            size: structure.size,
-            data_version: structure.data_version.unwrap_or(5023),
-            palette: structure.palette.clone(),
-            blocks: structure.blocks.clone(),
-            block_entities: structure.block_entities.clone(),
-            comparator_outputs: structure.comparator_outputs.clone(),
-            containers,
-            pending_ticks: Vec::new(),
-            entities: structure.entities.clone(),
-        })
+        // If creaking hearts carry an absolute world `home_pos`, derive the exact
+        // physics_origin that satisfies `local_heart + physics_origin == home_pos`
+        // so the structure can be placed cleanly anywhere in the server world.
+        let physics_origin = structure
+            .creaking_hearts
+            .first()
+            .map(|&(local_heart, _, home)| {
+                Pos::new(
+                    home.x - local_heart.x,
+                    home.y - local_heart.y,
+                    home.z - local_heart.z,
+                )
+            })
+            .unwrap_or(origin);
+        let mut engine = Self::from_snapshot_internal(
+            RegionSnapshot {
+                origin: physics_origin,
+                size: structure.size,
+                data_version: structure.data_version.unwrap_or(5023),
+                palette: structure.palette.clone(),
+                blocks: structure.blocks.clone(),
+                block_entities: structure.block_entities.clone(),
+                comparator_outputs: structure.comparator_outputs.clone(),
+                containers,
+                pending_ticks: Vec::new(),
+                entities: structure.entities.clone(),
+            },
+            seed_flushed,
+        )?;
+        if structure.experimental_redstone {
+            engine.sim.set_experimental_redstone(true);
+        }
+        engine.sim.order_loaded_tickers(structure, physics_origin);
+        engine.sim.bind_creaking_hearts(structure)?;
+        if !seed_flushed {
+            // Ensure the initial flush pushes every non-air block, comparator, and container
+            // slot into ServerLevel cleanly.
+            engine.flushed_states = SparseFlushedStates::new(
+                structure.size.0,
+                structure.size.1,
+                structure.size.2,
+            );
+            engine.flushed_comparators.clear();
+            engine.flushed_inventories.clear();
+            engine.flushed_inv_gen = u64::MAX;
+        }
+        Ok(engine)
     }
 
     /// Build a live simulation engine from a `ServerLevel` region snapshot.
     pub fn from_snapshot(snap: RegionSnapshot) -> Result<Self, String> {
+        Self::from_snapshot_internal(snap, true)
+    }
+
+    fn from_snapshot_internal(snap: RegionSnapshot, seed_flushed: bool) -> Result<Self, String> {
         let (sx, sy, sz) = snap.size;
         if sx <= 0 || sy <= 0 || sz <= 0 {
             return Err(format!("invalid region size {sx}x{sy}x{sz}"));
@@ -589,7 +653,11 @@ impl FabricRegionEngine {
         );
         let mut sim = Simulation::new(bounds);
         sim.set_data_version(snap.data_version);
+        sim.set_motion_semantics(mc_tick::motion::MotionSemantics::for_data_version(
+            snap.data_version,
+        ));
         sim.set_physics_origin(snap.origin);
+        sim.set_allow_ambient_chicks(true);
 
         // Intern palette in order so StateIds are deterministic.
         let mut palette_ids: Vec<StateId> = Vec::with_capacity(snap.palette.len());
@@ -734,7 +802,9 @@ impl FabricRegionEngine {
             }
             let state = palette_ids[pidx];
             if state != StateId::AIR {
-                flushed_states.set(pos.x, pos.y, pos.z, state);
+                if seed_flushed {
+                    flushed_states.set(pos.x, pos.y, pos.z, state);
+                }
                 let col_idx = (pos.z as usize) * row_len + (pos.x as usize);
                 if pos.y > column_top_y[col_idx] {
                     column_top_y[col_idx] = pos.y;
@@ -1343,6 +1413,66 @@ impl FabricRegionEngine {
             out.push(0.0);
         }
         out
+    }
+
+    /// Export entity spawn specs in topological order (vehicles before riders) as
+    /// `"id|kind|lx|ly|lz|yaw|vehicleId"` strings so `ServerLevel` can spawn 1:1 visual
+    /// mirror entities for `/nuc load`.
+    pub fn export_entity_specs(&mut self) -> Vec<String> {
+        self.flush_jit_to_sim();
+        let mut out = Vec::new();
+        for cart in self.sim.minecarts() {
+            if cart.removed {
+                continue;
+            }
+            out.push(format!(
+                "{}|{}|{:.6}|{:.6}|{:.6}|{:.3}|-1",
+                cart.id, cart.kind, cart.pos[0], cart.pos[1], cart.pos[2], cart.yaw
+            ));
+        }
+        // Standing / non-rider bodies first
+        for body in self.sim.bodies() {
+            if matches!(body.physics, mc_tick::entity::BodyPhysics::Rider { .. }) {
+                continue;
+            }
+            if let Some(p) = self.sim.live_body_position(body) {
+                out.push(format!(
+                    "{}|{}|{:.6}|{:.6}|{:.6}|0.0|-1",
+                    body.id, body.kind, p[0], p[1], p[2]
+                ));
+            }
+        }
+        // Riders in spawn order (depth 1 then depth 2)
+        for body in self.sim.bodies() {
+            if let mc_tick::entity::BodyPhysics::Rider { vehicle, .. } = body.physics {
+                if let Some(p) = self.sim.live_body_position(body) {
+                    out.push(format!(
+                        "{}|{}|{:.6}|{:.6}|{:.6}|0.0|{}",
+                        body.id, body.kind, p[0], p[1], p[2], vehicle
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn size(&self) -> (i32, i32, i32) {
+        self.size
+    }
+
+    pub fn build_spawned_confined_mob(
+        kind: String,
+        pos: [f64; 3],
+        egg_lay_time: Option<i32>,
+    ) -> SpawnedEntity {
+        SpawnedEntity::Body(SpawnedBody {
+            egg_lay_time,
+            kind,
+            pos,
+            motion: [0.0, -0.08 * f64::from(0.98_f32), 0.0],
+            leashed: false,
+            passengers: Vec::new(),
+        })
     }
 
     /// Schedule a pending block tick (e.g. imported from `ServerLevel`).
@@ -2156,10 +2286,18 @@ impl FabricRegionEngine {
     fn drain_inventory_deltas_packed_into(&mut self, out: &mut Vec<i32>) {
         let cur_inv_gen = self.sim.world().inv_gen();
         let has_carts = !self.sim.minecarts().is_empty();
-        if cur_inv_gen == self.flushed_inv_gen && !has_carts {
+        let force_all = self.flushed_inv_gen == u64::MAX;
+        if !force_all && cur_inv_gen == self.flushed_inv_gen && !has_carts {
             return;
         }
         self.flushed_inv_gen = cur_inv_gen;
+        if force_all {
+            for i in 0..self.all_container_positions.len() {
+                let pos = self.all_container_positions[i];
+                self.collect_inventory_delta_packed(pos, out);
+            }
+            return;
+        }
         // Include any newly-placed container (e.g. a dispenser placing a shulker box) in O(1).
         if self.sim.inventories().len() > self.all_container_set.len() {
             let mut newly_added = Vec::new();
@@ -3200,5 +3338,52 @@ mod tests {
             }
         }
         assert!(saw_cart && saw_stand, "both entities must be exported");
+    }
+
+    #[test]
+    fn from_snbt_flushes_initial_blocks_and_exports_entity_specs() {
+        let snbt = r#"{
+            DataVersion: 3700,
+            size: [3, 3, 2],
+            palette: [
+                {Name: "minecraft:stone"},
+                {Name: "minecraft:rail", Properties: {shape: "east_west", waterlogged: "false"}}
+            ],
+            blocks: [
+                {pos: [1, 0, 1], state: 0},
+                {pos: [1, 1, 1], state: 1}
+            ],
+            entities: [
+                {
+                    pos: [1.5d, 1.0625d, 1.5d],
+                    blockPos: [1, 1, 1],
+                    nbt: {
+                        id: "minecraft:minecart",
+                        Pos: [1.5d, 1.0625d, 1.5d],
+                        Motion: [NaNd, 0.0d, 0.0d],
+                        Rotation: [90.0f, 0.0f],
+                        OnGround: 1b,
+                        Passengers: [
+                            {id: "minecraft:shulker", Pos: [1.5d, 1.25d, 1.5d], Peek: 0b, AttachFace: 0b}
+                        ]
+                    }
+                }
+            ]
+        }"#;
+        let (mut engine, dv) =
+            FabricRegionEngine::from_snbt(snbt, Pos::new(10, 20, 30)).expect("parse snbt");
+        assert_eq!(dv, 3700);
+        assert_eq!(engine.size(), (3, 3, 2));
+
+        let mut buf = vec![0u8; 4096];
+        let needed = engine.step_and_write_buffer(0, false, true, true, &mut buf);
+        assert_eq!(needed, 0);
+        let blk_count = i64::from_ne_bytes(buf[72..80].try_into().unwrap());
+        assert_eq!(blk_count, 2, "initial full sync must flush both non-air blocks");
+
+        let specs = engine.export_entity_specs();
+        assert_eq!(specs.len(), 2, "minecart + shulker rider");
+        assert!(specs[0].contains("|minecraft:minecart|") && specs[0].ends_with("|-1"));
+        assert!(specs[1].contains("|minecraft:shulker|") && !specs[1].ends_with("|-1"));
     }
 }

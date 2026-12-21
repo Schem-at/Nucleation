@@ -763,6 +763,12 @@ impl Simulation {
         self.random_rng = crate::rng::JavaRandom::new(seed);
     }
 
+    /// Discard baby chicks hatched from thrown eggs if they escape their target
+    /// block instead of refusing the simulation (used for live server regions).
+    pub fn set_allow_ambient_chicks(&mut self, allow: bool) {
+        self.item_entities.allow_ambient_chicks = allow;
+    }
+
     /// `randomTickSpeed`: how many random-tick attempts each 4096-block
     /// volume gets per tick (vanilla's default is 3; gametest environments
     /// set their own). Zero — the default — disables the pass entirely, so

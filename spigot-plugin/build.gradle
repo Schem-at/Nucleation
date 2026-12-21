@@ -32,6 +32,11 @@ dependencies {
 processResources {
     def pluginVersion = project.version
     inputs.property 'version', pluginVersion
+    if (file('natives').isDirectory()) {
+        inputs.dir(file('natives'))
+    } else if (file('../fabric-mod/natives').isDirectory()) {
+        inputs.dir(file('../fabric-mod/natives'))
+    }
     filesMatching('plugin.yml') {
         expand 'version': pluginVersion
     }

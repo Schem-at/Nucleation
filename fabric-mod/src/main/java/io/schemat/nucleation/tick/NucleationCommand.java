@@ -13,7 +13,9 @@ import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.suggestion.SuggestionProvider;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import net.fabricmc.loader.api.FabricLoader;
 import java.time.Instant;
 import java.util.List;
 import java.util.Locale;
@@ -97,6 +99,16 @@ public final class NucleationCommand {
                                                 .executes(ctx -> placeTemplateAndBind(
                                                         ctx,
                                                         IdentifierArgument.getId(ctx, "template"),
+                                                        StringArgumentType.getString(ctx, "name"),
+                                                        BlockPosArgument.getBlockPos(ctx, "pos")
+                                                ))))))
+                .then(Commands.literal("load")
+                        .then(Commands.argument("file", StringArgumentType.string())
+                                .then(Commands.argument("name", StringArgumentType.word())
+                                        .then(Commands.argument("pos", BlockPosArgument.blockPos())
+                                                .executes(ctx -> loadSnbtAndBind(
+                                                        ctx,
+                                                        StringArgumentType.getString(ctx, "file"),
                                                         StringArgumentType.getString(ctx, "name"),
                                                         BlockPosArgument.getBlockPos(ctx, "pos")
                                                 ))))))
@@ -558,6 +570,46 @@ public final class NucleationCommand {
      * comparator/observer/memory-cell states) and immediately binds it as a
      * Nucleation region with a clean tick-0 checkpoint.
      */
+    private static int loadSnbtAndBind(
+            CommandContext<CommandSourceStack> ctx,
+            String fileName,
+            String name,
+            BlockPos origin
+    ) {
+        Path baseDir = FabricLoader.getInstance()
+                .getConfigDir()
+                .resolve("nucleation")
+                .resolve("structures");
+        Path candidate = baseDir.resolve(fileName);
+        if (!Files.isRegularFile(candidate) && !fileName.endsWith(".snbt")) {
+            candidate = baseDir.resolve(fileName + ".snbt");
+        }
+        if (!Files.isRegularFile(candidate)) {
+            ctx.getSource().sendFailure(Component.literal(
+                    "[Nucleation] SNBT structure not found: " + candidate.toAbsolutePath()));
+            return 0;
+        }
+        ServerLevel level = ctx.getSource().getLevel();
+        try {
+            long t0 = System.nanoTime();
+            RegionEngine engine = NucleationRegionManager.loadFromSnbt(name, level, origin, candidate);
+            double ms = (System.nanoTime() - t0) / 1e6;
+            BoundingBox b = engine.getBox();
+            ctx.getSource().sendSuccess(() -> Component.literal(String.format(
+                    Locale.ROOT,
+                    "[Nucleation] Loaded lossless '%s' (%dx%dx%d = %,d blocks) in %.1f ms • Mode: %s",
+                    name, b.getXSpan(), b.getYSpan(), b.getZSpan(),
+                    (long) b.getXSpan() * b.getYSpan() * b.getZSpan(),
+                    ms, engine.getLastStats().modeName()
+            )).withStyle(ChatFormatting.GREEN), false);
+            return 1;
+        } catch (Exception ex) {
+            ctx.getSource().sendFailure(Component.literal(
+                    "[Nucleation] Failed to load '" + fileName + "': " + ex.getMessage()));
+            return 0;
+        }
+    }
+
     private static int placeTemplateAndBind(
             CommandContext<CommandSourceStack> ctx,
             Identifier templateId,

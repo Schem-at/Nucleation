@@ -767,6 +767,9 @@ pub struct ItemEntities {
     /// holds this handle. `None` keeps every behaviour on its deterministic
     /// mean, which is what the conformance goldens were recorded against.
     pub rng: Option<crate::rng::JavaRandom>,
+    /// When true, baby chicks hatched from thrown eggs that fall out of
+    /// their target block are quietly discarded instead of refusing the tick.
+    pub(crate) allow_ambient_chicks: bool,
 }
 
 impl ItemEntities {

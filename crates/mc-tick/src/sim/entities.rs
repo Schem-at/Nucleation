@@ -598,12 +598,20 @@ impl Simulation {
             // lava the branch is different: the fluid current pushes first
             // (`updateFluidHeightAndDoFluidPushing`, scale 0.0023333333333333335),
             // then move, then a uniform 0.5 drag and a quarter of gravity.
+            let allow_ambient_chicks = self.item_entities.allow_ambient_chicks;
             for body in &mut self.bodies {
                 if matches!(body.physics, crate::entity::BodyPhysics::Chick { .. }) {
-                    if let Err(why) = eggs::tick_chick(body, &collision, &supports, |eye| {
-                        self.registry.descriptor(self.world.get(eye))
-                            .is_some_and(|d| d.starts_with("minecraft:target["))
-                    }) {
+                    if let Err(why) = eggs::tick_chick(
+                        body,
+                        &collision,
+                        &supports,
+                        allow_ambient_chicks,
+                        |eye| {
+                            self.registry
+                                .descriptor(self.world.get(eye))
+                                .is_some_and(|d| d.starts_with("minecraft:target["))
+                        },
+                    ) {
                         self.item_entities.refusal = Some(why);
                         return;
                     }
@@ -2204,6 +2212,16 @@ impl Simulation {
     /// The live minecarts.
     pub fn minecarts(&self) -> &[crate::minecart::MinecartState] {
         &self.minecarts
+    }
+
+    /// The live non-minecart body/rider instances.
+    pub fn bodies(&self) -> &[crate::entity::EntityInstance] {
+        &self.bodies
+    }
+
+    /// Resolve the current region-local position of any body or rider instance.
+    pub fn live_body_position(&self, body: &crate::entity::EntityInstance) -> Option<[f64; 3]> {
+        self.body_position(body)
     }
 
     /// Live `minecraft:arrow` projectiles.

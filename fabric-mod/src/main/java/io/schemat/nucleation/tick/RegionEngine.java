@@ -49,10 +49,15 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.sounds.SoundEvents;
 import net.minecraft.sounds.SoundSource;
 import net.minecraft.world.BossEvent;
+import net.minecraft.world.Clearable;
 import net.minecraft.world.Container;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityReference;
+import net.minecraft.world.entity.EntitySpawnReason;
+import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.animal.chicken.Chicken;
 import net.minecraft.world.entity.decoration.ArmorStand;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.monster.breeze.Breeze;
@@ -222,6 +227,7 @@ public final class RegionEngine {
     private final Map<Integer, UUID> nativeEntityToUuid = new LinkedHashMap<>();
     private final Set<UUID> ownedEntityUuids = new HashSet<>();
     private volatile boolean hasOwnedEntities = false;
+    private String sourceSnbtPath = null;
     private volatile boolean hasPlayerSensitiveBlocks = false;
     private int lastAnnouncedTier = -1;
     private boolean awaitingAutocompileNotice = false;
@@ -304,6 +310,172 @@ public final class RegionEngine {
             NativeTickBridge.nativeSetVisualSkipMask(handle, defaultVis);
         }
         syncPalettes(level, Integer.MAX_VALUE, Integer.MAX_VALUE);
+    }
+
+    public String getSourceSnbtPath() {
+        return sourceSnbtPath;
+    }
+
+    public boolean isSnbtManaged() {
+        return sourceSnbtPath != null;
+    }
+
+    /**
+     * Load a lossless Vanilla Structure {@code .snbt} directly into native {@code mc-tick}
+     * (preserving its exact original DataVersion, NaN minecarts, EggLayTime, creaking hearts,
+     * and ticker order), flush all initial blocks/containers into {@code level}, and spawn
+     * synced visual mirror entities.
+     */
+    public static RegionEngine loadFromSnbt(
+            String name,
+            ServerLevel level,
+            BlockPos origin,
+            String snbt,
+            String snbtPath
+    ) {
+        NativeTickBridge.ensureLoaded();
+        int ox = origin.getX();
+        int oy = origin.getY();
+        int oz = origin.getZ();
+        long[] meta = NativeTickBridge.nativeCreateFromSnbt(snbt, ox, oy, oz);
+        if (meta == null || meta.length < 5 || meta[0] == 0) {
+            throw new IllegalStateException("Failed to create native engine from SNBT.");
+        }
+        long handle = meta[0];
+        int sx = (int) meta[1];
+        int sy = (int) meta[2];
+        int sz = (int) meta[3];
+        BoundingBox box = new BoundingBox(ox, oy, oz, ox + sx - 1, oy + sy - 1, oz + sz - 1);
+
+        // Ensure chunks covering the region are loaded.
+        for (int cx = box.minX() >> 4; cx <= box.maxX() >> 4; cx++) {
+            for (int cz = box.minZ() >> 4; cz <= box.maxZ() >> 4; cz++) {
+                level.getChunk(cx, cz);
+            }
+        }
+
+        // Silently clear existing blocks (clearing container contents first so vanilla
+        // preRemoveSideEffects never drops phantom ItemEntities!) and non-player entities.
+        AABB clearBox = new AABB(ox - 1, oy - 1, oz - 1, ox + sx + 1, oy + sy + 1, oz + sz + 1);
+        for (Entity existing : level.getEntities((Entity) null, clearBox, e -> !(e instanceof ServerPlayer))) {
+            existing.discard();
+        }
+        int silentFlags = Block.UPDATE_CLIENTS
+                | Block.UPDATE_KNOWN_SHAPE
+                | Block.UPDATE_SUPPRESS_DROPS
+                | Block.UPDATE_SKIP_ON_PLACE;
+        NucleationRegionManager.beginFlush();
+        try {
+            BlockPos.MutableBlockPos mp = new BlockPos.MutableBlockPos();
+            for (int y = box.minY(); y <= box.maxY(); y++) {
+                for (int z = box.minZ(); z <= box.maxZ(); z++) {
+                    for (int x = box.minX(); x <= box.maxX(); x++) {
+                        mp.set(x, y, z);
+                        BlockState existingState = level.getBlockState(mp);
+                        if (!existingState.isAir()) {
+                            if (existingState.hasBlockEntity()) {
+                                BlockEntity be = level.getBlockEntity(mp);
+                                if (be instanceof Clearable clearable) {
+                                    clearable.clearContent();
+                                }
+                            }
+                            level.setBlock(mp, Blocks.AIR.defaultBlockState(), silentFlags);
+                        }
+                    }
+                }
+            }
+        } finally {
+            NucleationRegionManager.endFlush();
+        }
+        for (Entity stray : level.getEntities((Entity) null, clearBox, e -> !(e instanceof ServerPlayer))) {
+            stray.discard();
+        }
+        level.getBlockTicks().clearArea(box);
+        level.clearBlockEvents(box);
+
+        RegionEngine engine = new RegionEngine(name, level, box, handle, null);
+        engine.sourceSnbtPath = snbtPath;
+
+        // Flush all initial blocks, comparators, and container inventories to ServerLevel.
+        engine.nativeLock.lock();
+        try {
+            engine.drainIntoDirectBufferLocked(0L, false, true, true);
+        } finally {
+            engine.nativeLock.unlock();
+        }
+        engine.applyDirectBufferToLevel(level, true);
+        // Clear any vanilla ticks or piston block events triggered while populating initial containers/blocks.
+        level.getBlockTicks().clearArea(box);
+        level.clearBlockEvents(box);
+        engine.pendingBlockEdits.clear();
+        engine.pendingContainerSyncs.clear();
+
+        // Spawn 1:1 visual mirror entities in topological order (vehicles before riders).
+        String[] specs = NativeTickBridge.nativeFetchEntitySpecs(handle);
+        if (specs != null && specs.length > 0) {
+            Map<Integer, Entity> spawnedByNativeId = new HashMap<>(specs.length * 2);
+            for (String spec : specs) {
+                if (spec == null || spec.isEmpty()) {
+                    continue;
+                }
+                String[] parts = spec.split("\\|");
+                if (parts.length < 7) {
+                    continue;
+                }
+                try {
+                    int nid = Integer.parseInt(parts[0]);
+                    String kind = parts[1];
+                    double lx = Double.parseDouble(parts[2]);
+                    double ly = Double.parseDouble(parts[3]);
+                    double lz = Double.parseDouble(parts[4]);
+                    float yaw = Float.parseFloat(parts[5]);
+                    int vehicleId = Integer.parseInt(parts[6]);
+
+                    boolean isBaby = false;
+                    String spawnKind = kind;
+                    if ("minecraft:baby_zombified_piglin".equals(kind)) {
+                        spawnKind = "minecraft:zombified_piglin";
+                        isBaby = true;
+                    }
+                    EntityType<?> type = BuiltInRegistries.ENTITY_TYPE
+                            .getOptional(Identifier.parse(spawnKind))
+                            .orElse(null);
+                    if (type == null) {
+                        continue;
+                    }
+                    Entity ent = type.create(level, EntitySpawnReason.LOAD);
+                    if (ent == null) {
+                        continue;
+                    }
+                    ent.setPos(ox + lx, oy + ly, oz + lz);
+                    ent.setYRot(yaw);
+                    ent.setNoGravity(true);
+                    ent.setSilent(true);
+                    if (ent instanceof Mob mob) {
+                        mob.setNoAi(true);
+                        if (isBaby) {
+                            mob.setBaby(true);
+                        }
+                    }
+                    level.addFreshEntity(ent);
+                    spawnedByNativeId.put(nid, ent);
+                    engine.nativeEntityToUuid.put(nid, ent.getUUID());
+                    engine.ownedEntityUuids.add(ent.getUUID());
+                    engine.hasOwnedEntities = true;
+                    if (vehicleId >= 0) {
+                        Entity veh = spawnedByNativeId.get(vehicleId);
+                        if (veh != null) {
+                            ent.startRiding(veh, true, false);
+                        }
+                    }
+                } catch (Exception ex) {
+                    NucleationTickMod.LOGGER.warn(
+                            "[nucleation-tick] Failed to spawn mirror entity '{}' in '{}': {}",
+                            spec, name, ex.getMessage());
+                }
+            }
+        }
+        return engine;
     }
 
     public static RegionEngine bind(String name, ServerLevel level, BoundingBox box) {
@@ -661,6 +833,23 @@ public final class RegionEngine {
                             vx, vy, vz,
                             false
                     );
+                } else if (ent instanceof Chicken chicken) {
+                    int nid = NativeTickBridge.nativeAddConfinedMob(
+                            handle, "minecraft:chicken", lx, ly, lz, chicken.eggTime);
+                    if (nid >= 0) {
+                        trackedEntities.put(nid, chicken.getUUID());
+                        ownedUuids.add(chicken.getUUID());
+                        foundOwnedEntities = true;
+                    }
+                } else if ("minecraft:armadillo".equals(
+                        BuiltInRegistries.ENTITY_TYPE.getKey(ent.getType()).toString())) {
+                    int nid = NativeTickBridge.nativeAddConfinedMob(
+                            handle, "minecraft:armadillo", lx, ly, lz, -1);
+                    if (nid >= 0) {
+                        trackedEntities.put(nid, ent.getUUID());
+                        ownedUuids.add(ent.getUUID());
+                        foundOwnedEntities = true;
+                    }
                 } else if (ent instanceof ItemEntity itemEnt) {
                     ItemStack stack = itemEnt.getItem();
                     if (!stack.isEmpty()) {
@@ -2414,6 +2603,12 @@ public final class RegionEngine {
                     chunk.markUnsaved();
                     return cur;
                 }
+                if (cur.getBlock() != newState.getBlock() && cur.hasBlockEntity()) {
+                    BlockEntity oldBe = chunk.getBlockEntity(wp);
+                    if (oldBe instanceof Clearable clearable) {
+                        clearable.clearContent();
+                    }
+                }
             }
         }
         return chunk.setBlockState(wp, newState, FLUSH_FLAGS);
@@ -2740,6 +2935,9 @@ public final class RegionEngine {
             Vec3 cur = ent.position();
             if (Math.abs(cur.x - wx) > 1e-5 || Math.abs(cur.y - wy) > 1e-5 || Math.abs(cur.z - wz) > 1e-5) {
                 ent.setPos(wx, wy, wz);
+                for (Entity rider : ent.getPassengers()) {
+                    ent.positionRider(rider);
+                }
             }
             if (Double.isFinite(vx) && Double.isFinite(vy) && Double.isFinite(vz)) {
                 ent.setDeltaMovement(vx, vy, vz);

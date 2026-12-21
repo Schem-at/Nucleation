@@ -275,6 +275,7 @@ pub(super) fn tick_chick(
     body: &mut EntityInstance,
     world: &dyn CollisionWorld,
     supports: &[crate::piston::ShapeBox],
+    allow_ambient_chicks: bool,
     inside_target: impl Fn(Pos) -> bool,
 ) -> Result<(), String> {
     let BodyPhysics::Chick {
@@ -294,6 +295,11 @@ pub(super) fn tick_chick(
         pos[2].floor() as i32,
     );
     if *hp > 0 && !inside_target(eye) {
+        if allow_ambient_chicks {
+            *hp = 0;
+            *death_time = 20;
+            return Ok(());
+        }
         return Err(format!(
             "hatched chicken at {pos:?} escaped the target and needs free movement AI"
         ));

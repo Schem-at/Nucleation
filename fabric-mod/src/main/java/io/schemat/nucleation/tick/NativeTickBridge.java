@@ -146,6 +146,20 @@ public final class NativeTickBridge {
             int[] pendingTicks
     );
 
+    /**
+     * Create a lossless engine directly from a Vanilla Structure {@code .snbt} string,
+     * preserving original DataVersion, NaN minecarts, EggLayTime, creaking hearts, and ticker order.
+     * Returns {@code long[5]}: {@code [handle, sizeX, sizeY, sizeZ, dataVersion]}.
+     */
+    public static native long[] nativeCreateFromSnbt(String snbt, int ox, int oy, int oz);
+
+    /** Topological entity spawn specs {@code "id|kind|lx|ly|lz|yaw|vehicleId"} for mirror spawning. */
+    public static native String[] nativeFetchEntitySpecs(long handle);
+
+    /** Spawn a confined cauldron/hopper mob ({@code minecraft:chicken} or {@code minecraft:armadillo}). */
+    public static native int nativeAddConfinedMob(
+            long handle, String kind, double x, double y, double z, int eggLayTime);
+
     public static native void nativeDestroy(long handle);
 
     /**

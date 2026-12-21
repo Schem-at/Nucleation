@@ -24,6 +24,9 @@ dependencies {
 processResources {
     def modVersion = project.version
     inputs.property 'version', modVersion
+    if (file("natives").isDirectory()) {
+        inputs.dir(file("natives"))
+    }
     filesMatching('fabric.mod.json') {
         expand 'version': modVersion
     }

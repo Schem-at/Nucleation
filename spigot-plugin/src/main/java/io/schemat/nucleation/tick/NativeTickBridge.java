@@ -144,6 +144,13 @@ public final class NativeTickBridge {
             int[] pendingTicks
     );
 
+    public static native long[] nativeCreateFromSnbt(String snbt, int ox, int oy, int oz);
+
+    public static native String[] nativeFetchEntitySpecs(long handle);
+
+    public static native int nativeAddConfinedMob(
+            long handle, String kind, double x, double y, double z, int eggLayTime);
+
     public static native void nativeDestroy(long handle);
 
     public static native int nativeStepIntoBuffer(

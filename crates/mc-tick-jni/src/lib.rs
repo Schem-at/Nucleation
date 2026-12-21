@@ -168,6 +168,121 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeCr
     }
 }
 
+/// Create a lossless `FabricRegionEngine` directly from a Vanilla Structure `.snbt` string,
+/// preserving its original `DataVersion`, `NaN` minecart velocities, `EggLayTime`,
+/// `creaking_hearts`, and world-hash block-entity ticker order.
+/// Returns `long[5]`: `[handle, sizeX, sizeY, sizeZ, dataVersion]`.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeCreateFromSnbt<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    snbt: JString<'local>,
+    ox: jint,
+    oy: jint,
+    oz: jint,
+) -> JLongArray<'local> {
+    let snbt_str: String = match env.get_string(&snbt) {
+        Ok(s) => s.into(),
+        Err(e) => {
+            throw_runtime(&mut env, &format!("get_string(snbt): {e}"));
+            return JLongArray::default();
+        }
+    };
+    match FabricRegionEngine::from_snbt(&snbt_str, Pos::new(ox, oy, oz)) {
+        Ok((engine, dv)) => {
+            let (sx, sy, sz) = engine.size();
+            let handle = Box::into_raw(Box::new(engine)) as jlong;
+            let meta = [handle, sx as jlong, sy as jlong, sz as jlong, dv as jlong];
+            match env.new_long_array(5) {
+                Ok(arr) => {
+                    let _ = env.set_long_array_region(&arr, 0, &meta);
+                    arr
+                }
+                Err(e) => {
+                    unsafe {
+                        drop(Box::from_raw(handle as *mut FabricRegionEngine));
+                    }
+                    throw_runtime(&mut env, &format!("new_long_array: {e}"));
+                    JLongArray::default()
+                }
+            }
+        }
+        Err(msg) => {
+            throw_runtime(&mut env, &msg);
+            JLongArray::default()
+        }
+    }
+}
+
+/// Export entity spawn specs in topological order (vehicles before riders) as
+/// `"id|kind|lx|ly|lz|yaw|vehicleId"` strings for spawning visual mirror entities.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeFetchEntitySpecs<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> JObjectArray<'local> {
+    if handle == 0 {
+        return JObjectArray::default();
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    let specs = engine.export_entity_specs();
+    let Ok(str_cls) = env.find_class("java/lang/String") else {
+        return JObjectArray::default();
+    };
+    let Ok(arr) = env.new_object_array(specs.len() as i32, str_cls, JString::default()) else {
+        return JObjectArray::default();
+    };
+    for (i, s) in specs.iter().enumerate() {
+        if let Ok(js) = env.new_string(s) {
+            let _ = env.set_object_array_element(&arr, i as i32, js);
+        }
+    }
+    arr
+}
+
+/// Spawn a confined cauldron/hopper mob (`minecraft:chicken` with `eggLayTime`, or `minecraft:armadillo`).
+/// Returns the native entity ID (`-1` on error).
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeAddConfinedMob<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    kind: JString<'local>,
+    x: jdouble,
+    y: jdouble,
+    z: jdouble,
+    egg_lay_time: jint,
+) -> jint {
+    if handle == 0 {
+        return -1;
+    }
+    let Ok(k) = env.get_string(&kind) else {
+        return -1;
+    };
+    let kind_str: String = k.into();
+    let egg = if kind_str == "minecraft:chicken" && egg_lay_time >= 0 {
+        Some(egg_lay_time)
+    } else {
+        None
+    };
+    let ent = FabricRegionEngine::build_spawned_confined_mob(kind_str, [x, y, z], egg);
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    match engine.spawn_entity(&ent) {
+        Ok(id) => id as jint,
+        Err(e) => {
+            throw_runtime(&mut env, &e);
+            -1
+        }
+    }
+}
+
 /// Free a `FabricRegionEngine` handle.
 #[no_mangle]
 pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeDestroy<'local>(

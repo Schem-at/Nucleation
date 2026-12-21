@@ -61,6 +61,7 @@ public final class NucleationRegionManager {
         int flushBudgetMs = 12;
         int shaderStyle = NucleationPackServer.STYLE_FRAME;
         boolean shaderActivity = false;
+        String snbtPath = null;
         List<SavedProbeEntry> probes;
         boolean scopeVisible = false;
         double scopeX, scopeY, scopeZ;
@@ -131,6 +132,33 @@ public final class NucleationRegionManager {
         for (int i = 0; i < regions.length; i++) {
             RegionEngine region = regions[i];
             if (region.getDimension().equals(dim) && region.ownsEntity(uuid)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Returns true when a non-player entity inside a lossless SNBT-managed region
+     * is NOT one of the region's synced mirror entities (e.g. stale chunk-loaded
+     * ghost entities from a prior session or stray dropped items). Discarding them
+     * before their first vanilla tick prevents ghost hopper-minecarts or items from
+     * mutating pressure plates or jukeboxes inside the region.
+     */
+    public static boolean shouldDiscardForeignEntity(ServerLevel level, Entity entity) {
+        RegionEngine[] regions = REGION_ARRAY;
+        if (regions.length == 0 || entity == null) {
+            return false;
+        }
+        ResourceKey<Level> dim = level.dimension();
+        BlockPos pos = entity.blockPosition();
+        UUID uuid = entity.getUUID();
+        for (int i = 0; i < regions.length; i++) {
+            RegionEngine region = regions[i];
+            if (region.isSnbtManaged()
+                    && region.getDimension().equals(dim)
+                    && region.containsWithHalo(pos)
+                    && !region.ownsEntity(uuid)) {
                 return true;
             }
         }
@@ -235,6 +263,34 @@ public final class NucleationRegionManager {
         return engine;
     }
 
+    /**
+     * Load a lossless Vanilla Structure {@code .snbt} file into {@code level} at {@code origin}
+     * and register it as a managed region (preserving original DataVersion and NaN minecarts).
+     */
+    public static RegionEngine loadFromSnbt(String name, ServerLevel level, BlockPos origin, Path snbtFile)
+            throws IOException {
+        String snbt = Files.readString(snbtFile);
+        RegionEngine existing = REGIONS.remove(name);
+        if (existing != null) {
+            rebuildRegionArray();
+            existing.unbind(level.getServer().getLevel(existing.getDimension()));
+        }
+        RegionEngine engine = RegionEngine.loadFromSnbt(
+                name, level, origin, snbt, snbtFile.toAbsolutePath().toString());
+        ResourceKey<Level> dim = level.dimension();
+        for (RegionEngine other : REGIONS.values()) {
+            if (other.getDimension().equals(dim) && other.getBox().intersects(engine.getBox())) {
+                engine.unbind(level);
+                throw new IllegalArgumentException(
+                        "Region '" + name + "' overlaps existing region '" + other.getName() + "'.");
+            }
+        }
+        REGIONS.put(name, engine);
+        rebuildRegionArray();
+        saveRegions(level.getServer());
+        return engine;
+    }
+
     /** Re-snapshot an existing region from {@code ServerLevel}, preserving all settings. */
     public static RegionEngine rebind(String name, MinecraftServer server) {
         RegionEngine old = REGIONS.get(name);
@@ -257,12 +313,24 @@ public final class NucleationRegionManager {
         int flushBudgetMs = old.getFlushBudgetMs();
         int shaderStyle = old.getShaderStyle();
         boolean shaderActivity = old.isShaderActivityEnabled();
+        String snbtPath = old.getSourceSnbtPath();
 
         REGIONS.remove(name);
         rebuildRegionArray();
         old.unbind(level);
 
-        RegionEngine fresh = RegionEngine.bind(name, level, box);
+        RegionEngine fresh;
+        if (snbtPath != null && Files.isRegularFile(Path.of(snbtPath))) {
+            try {
+                String snbt = Files.readString(Path.of(snbtPath));
+                fresh = RegionEngine.loadFromSnbt(
+                        name, level, new BlockPos(box.minX(), box.minY(), box.minZ()), snbt, snbtPath);
+            } catch (IOException ex) {
+                fresh = RegionEngine.bind(name, level, box);
+            }
+        } else {
+            fresh = RegionEngine.bind(name, level, box);
+        }
         fresh.setRate(rate);
         fresh.setPaused(paused);
         fresh.setJitEnabled(jit);
@@ -390,6 +458,7 @@ public final class NucleationRegionManager {
             e.flushBudgetMs = r.getFlushBudgetMs();
             e.shaderStyle = r.getShaderStyle();
             e.shaderActivity = r.isShaderActivityEnabled();
+            e.snbtPath = r.getSourceSnbtPath();
             List<ProbeScopeOverlay.SavedProbe> savedProbes = r.exportSavedProbes();
             if (!savedProbes.isEmpty()) {
                 e.probes = new ArrayList<>(savedProbes.size());
@@ -459,7 +528,14 @@ public final class NucleationRegionManager {
                         level.getChunk(cx, cz);
                     }
                 }
-                RegionEngine engine = RegionEngine.bind(e.name, level, box);
+                RegionEngine engine;
+                if (e.snbtPath != null && Files.isRegularFile(Path.of(e.snbtPath))) {
+                    String snbt = Files.readString(Path.of(e.snbtPath));
+                    engine = RegionEngine.loadFromSnbt(
+                            e.name, level, new BlockPos(e.minX, e.minY, e.minZ), snbt, e.snbtPath);
+                } else {
+                    engine = RegionEngine.bind(e.name, level, box);
+                }
                 engine.setRate(e.rate);
                 engine.setPaused(e.paused);
                 engine.setJitEnabled(e.jitEnabled);
