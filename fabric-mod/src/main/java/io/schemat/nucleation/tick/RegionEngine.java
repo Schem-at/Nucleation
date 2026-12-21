@@ -1259,7 +1259,6 @@ public final class RegionEngine {
         }
 
         applyDirectBufferToLevel(level, false);
-        shaderOverlay.triggerEditRipple();
         Block block = clickedState.getBlock();
         if (block instanceof LeverBlock) {
             float pitch = clickedState.hasProperty(LeverBlock.POWERED)

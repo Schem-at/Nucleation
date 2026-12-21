@@ -415,61 +415,58 @@ public final class NucleationPackServer {
                         speed = 0.0;
                     }
 
-                    // Edit-ripple / activity boost temporarily accelerates scanline & brightens accents.
-                    float effSpeed = speed + boost * 4.5;
+                    // Edit-ack shimmer (gentle, brief corner/edge accent — never strobes while pistons run)
+                    float effSpeed = speed;
 
-                    // 1. Crisp physical-scale neon border + corner L-brackets
-                    float borderW = 0.13 + boost * 0.05;
-                    float border = 1.0 - smoothstep(0.05, borderW, minEdge);
-                    float bracketLen = min(1.8, min(faceBlocks.x, faceBlocks.y) * 0.45);
-                    float bracket = (1.0 - smoothstep(0.12, 0.24 + boost * 0.06, minEdge)) * step(maxEdge, bracketLen);
+                    // 1. Sleek hairline physical-scale border (0.065 blocks) + delicate corner L-brackets
+                    float borderW = 0.065 + boost * 0.025;
+                    float border = 1.0 - smoothstep(0.028, borderW, minEdge);
+                    float bracketLen = min(1.0, min(faceBlocks.x, faceBlocks.y) * 0.30);
+                    float bracket = (1.0 - smoothstep(0.065, 0.12 + boost * 0.03, minEdge)) * step(maxEdge, bracketLen);
                     float frameMask = max(border, bracket);
 
-                    // 2. Animated diagonal energy scanline sweep
-                    float scanPhase = fract((bPos.x * 0.14 + bPos.y * 0.22) - t * effSpeed * 0.09);
-                    float scanWave = smoothstep(0.91 - boost * 0.05, 0.985, scanPhase)
-                            * (1.0 - smoothstep(0.985, 1.0, scanPhase));
+                    // 2. Subtle slow edge glint (no bright white bars crossing the interior)
+                    float scanPhase = fract((bPos.x * 0.09 + bPos.y * 0.14) - t * effSpeed * 0.05);
+                    float scanWave = smoothstep(0.955, 0.99, scanPhase)
+                            * (1.0 - smoothstep(0.99, 1.0, scanPhase));
 
-                    // 3. Style-specific pattern (discard interior pixels so redstone stays 100% clear)
+                    // 3. Style-specific pattern (discard interior pixels so redstone/pistons stay 100% clear)
                     float pattern = 0.0;
                     if (style == 1) {
-                        // Field: hex lattice softly tapering 2.4 blocks from edges + scanline ripple
-                        float edgeBand = 1.0 - smoothstep(0.4, 2.5 + boost * 1.4, minEdge);
-                        float hexEdge = 1.0 - smoothstep(0.03, 0.08, nucHexGrid(bPos * 1.15));
-                        float cornerGlow = (1.0 - smoothstep(0.0, 2.2, cornerDist)) * hexEdge;
-                        pattern = max(hexEdge * edgeBand * (0.68 + 0.32 * boost), cornerGlow)
-                                + scanWave * (0.30 + 0.70 * max(edgeBand, boost));
+                        // Field: delicate hex accent tucked tightly near the corners only
+                        float cornerBand = 1.0 - smoothstep(0.4, 1.8, cornerDist);
+                        float hexEdge = 1.0 - smoothstep(0.022, 0.055, nucHexGrid(bPos * 1.25));
+                        pattern = hexEdge * cornerBand * 0.55 + scanWave * frameMask * 0.45;
                     } else if (style == 2) {
-                        // Frame: minimal glowing boundary edges only
-                        pattern = scanWave * max(frameMask * 0.6, boost * 0.85);
+                        // Frame (default): sleek hairline glowing wireframe only — zero interior clutter
+                        pattern = scanWave * frameMask * 0.35;
                     } else if (style == 3) {
-                        // Grid: crisp 1-block & 4-block blueprint grid across the entire face
+                        // Grid: crisp 1-block & 4-block blueprint grid across the face
                         vec2 g1 = abs(fract(bPos + 0.5) - 0.5);
-                        float fine = 1.0 - smoothstep(0.025, 0.055, min(g1.x, g1.y));
+                        float fine = 1.0 - smoothstep(0.018, 0.04, min(g1.x, g1.y));
                         vec2 g4 = abs(fract(bPos * 0.25 + 0.5) - 0.5);
-                        float major = 1.0 - smoothstep(0.015, 0.035, min(g4.x, g4.y));
-                        pattern = max(fine * 0.45, major * 0.85) + scanWave * (0.45 + 0.4 * boost);
+                        float major = 1.0 - smoothstep(0.012, 0.028, min(g4.x, g4.y));
+                        pattern = max(fine * 0.38, major * 0.72);
                     } else if (style == 4) {
-                        // Corners: ultra-clean glowing L-brackets at the 8 corners only
+                        // Corners: ultra-clean L-brackets at the 8 corners only
                         frameMask = bracket;
-                        pattern = scanWave * bracket * (0.5 + 0.5 * boost);
+                        pattern = scanWave * bracket * 0.35;
                     } else {
-                        // Activity (style 5): pulsing dashed wireframe around currently ticking sub-region
-                        float dash = step(0.35, fract((bPos.x + bPos.y) * 0.65 - t * 0.45));
-                        float thinEdge = (1.0 - smoothstep(0.04, 0.11, minEdge)) * dash;
-                        float tickCross = (1.0 - smoothstep(0.02, 0.05, min(abs(fract(bPos.x * 0.5 + 0.5) - 0.5), abs(fract(bPos.y * 0.5 + 0.5) - 0.5)))) * 0.35 * boost;
-                        frameMask = max(bracket * 0.9, thinEdge);
-                        pattern = tickCross + scanWave * 0.65;
+                        // Activity (style 5, opt-in): subtle thin dashed outline around actively ticking blocks
+                        float dash = step(0.45, fract((bPos.x + bPos.y) * 0.65 - t * 0.25));
+                        float thinEdge = (1.0 - smoothstep(0.025, 0.065, minEdge)) * dash;
+                        frameMask = max(bracket * 0.75, thinEdge);
+                        pattern = 0.0;
                     }
 
                     float mask = clamp(max(frameMask, pattern), 0.0, 1.0);
-                    if (mask < 0.22) {
+                    if (mask < 0.28) {
                         discard;
                     }
 
-                    float pulse = 0.85 + 0.15 * sin(t * max(0.5, effSpeed) + (bPos.x + bPos.y) * 0.45);
-                    vec3 highlight = mix(accent, vec3(1.0), boost * 0.55);
-                    vec3 rgb = mix(primary, highlight, clamp(frameMask * 0.50 + scanWave * 0.85 + boost * 0.45, 0.0, 1.0)) * pulse;
+                    float pulse = 0.90 + 0.10 * sin(t * max(0.35, effSpeed * 0.5) + (bPos.x + bPos.y) * 0.25);
+                    vec3 highlight = mix(accent, vec3(1.0), boost * 0.35);
+                    vec3 rgb = mix(primary, highlight, clamp(bracket * 0.40 + scanWave * 0.50 + boost * 0.35, 0.0, 1.0)) * pulse;
                     return vec4(rgb, 1.0);
                 }
 

@@ -42,7 +42,7 @@ final class RegionShaderOverlay {
     private final Set<UUID> scratchShouldSee = new HashSet<>();
 
     private Display.ItemDisplay entity;
-    private int style = NucleationPackServer.STYLE_FIELD;
+    private int style = NucleationPackServer.STYLE_FRAME;
     private int lastEncodedColor = -1;
     private int editRippleTicks = 0;
     private int tickCounter = 0;
@@ -100,9 +100,9 @@ final class RegionShaderOverlay {
         }
     }
 
-    /** Trigger a crisp ~0.6s glowing ripple on the containment field (on live edits / levers / containers). */
+    /** Trigger a gentle ~0.3s accent shimmer when the player edits blocks or containers. */
     public void triggerEditRipple() {
-        this.editRippleTicks = 12;
+        this.editRippleTicks = 6;
     }
 
     /** Record the world-space bounding box of blocks that actually changed this tick. */
@@ -138,12 +138,8 @@ final class RegionShaderOverlay {
             return;
         }
 
-        // Compute 0..15 boost intensity from edit ripple (highest priority) or live ticking activity.
-        int activityBoost = lastBlockDeltas > 0
-                ? Math.min(7, 2 + (31 - Integer.numberOfLeadingZeros(lastBlockDeltas)) / 2)
-                : 0;
-        int rippleBoost = ripple > 0 ? Math.min(15, 3 + ripple) : 0;
-        int intensity = Math.max(rippleBoost, activityBoost);
+        // Gentle edit-ack shimmer only — keep the main frame calm while circuits/pistons tick.
+        int intensity = ripple > 0 ? Math.min(10, ripple + 4) : 0;
 
         int stateCode = paused
                 ? NucleationPackServer.STATE_PAUSED

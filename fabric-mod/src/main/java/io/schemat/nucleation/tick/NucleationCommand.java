@@ -15,15 +15,22 @@ import net.minecraft.ChatFormatting;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.commands.SharedSuggestionProvider;
+import net.minecraft.commands.arguments.IdentifierArgument;
 import net.minecraft.commands.arguments.coordinates.BlockPosArgument;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Vec3i;
 import net.minecraft.network.chat.ClickEvent;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.HoverEvent;
 import net.minecraft.network.chat.MutableComponent;
+import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
+import net.minecraft.world.level.levelgen.structure.templatesystem.StructurePlaceSettings;
+import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate;
 
 /**
  * {@code /nucleation} (and {@code /nuc} short alias) command suite for binding,
@@ -60,6 +67,16 @@ public final class NucleationCommand {
                                                         StringArgumentType.getString(ctx, "name"),
                                                         BlockPosArgument.getBlockPos(ctx, "from"),
                                                         BlockPosArgument.getBlockPos(ctx, "to")
+                                                ))))))
+                .then(Commands.literal("place")
+                        .then(Commands.argument("template", IdentifierArgument.id())
+                                .then(Commands.argument("name", StringArgumentType.word())
+                                        .then(Commands.argument("pos", BlockPosArgument.blockPos())
+                                                .executes(ctx -> placeTemplateAndBind(
+                                                        ctx,
+                                                        IdentifierArgument.getId(ctx, "template"),
+                                                        StringArgumentType.getString(ctx, "name"),
+                                                        BlockPosArgument.getBlockPos(ctx, "pos")
                                                 ))))))
                 .then(Commands.literal("rebind")
                         .executes(ctx -> rebind(ctx, null))
@@ -352,6 +369,71 @@ public final class NucleationCommand {
     private static int bindCoords(CommandContext<CommandSourceStack> ctx, String name, BlockPos from, BlockPos to) {
         BoundingBox box = BoundingBox.fromCorners(from, to);
         return bindBox(ctx, name, ctx.getSource().getLevel(), box);
+    }
+
+    /**
+     * Silently places a vanilla structure template (zero neighbor updates, zero
+     * shape re-derivation, zero {@code onPlace} tick triggers — preserving exact
+     * comparator/observer/memory-cell states) and immediately binds it as a
+     * Nucleation region with a clean tick-0 checkpoint.
+     */
+    private static int placeTemplateAndBind(
+            CommandContext<CommandSourceStack> ctx,
+            Identifier templateId,
+            String name,
+            BlockPos origin
+    ) {
+        ServerLevel level = ctx.getSource().getLevel();
+        StructureTemplate template = level.getStructureTemplateManager().get(templateId).orElse(null);
+        if (template == null) {
+            ctx.getSource().sendFailure(Component.literal(
+                    "[Nucleation] Unknown structure template '" + templateId + "'."));
+            return 0;
+        }
+        Vec3i sz = template.getSize();
+        if (sz.getX() <= 0 || sz.getY() <= 0 || sz.getZ() <= 0) {
+            ctx.getSource().sendFailure(Component.literal(
+                    "[Nucleation] Template '" + templateId + "' is empty."));
+            return 0;
+        }
+        // Unbind existing region with same name before clearing/placing.
+        NucleationRegionManager.unbind(name, ctx.getSource().getServer());
+
+        BoundingBox box = new BoundingBox(
+                origin.getX() - 1, origin.getY(), origin.getZ() - 1,
+                origin.getX() + sz.getX(), origin.getY() + sz.getY(), origin.getZ() + sz.getZ()
+        );
+        int silentFlags = Block.UPDATE_CLIENTS
+                | Block.UPDATE_KNOWN_SHAPE
+                | Block.UPDATE_SUPPRESS_DROPS
+                | Block.UPDATE_SKIP_ON_PLACE;
+
+        // Clear target volume silently (air with no neighbor triggers).
+        BlockPos.MutableBlockPos mp = new BlockPos.MutableBlockPos();
+        for (int y = box.minY(); y <= box.maxY(); y++) {
+            for (int z = box.minZ(); z <= box.maxZ(); z++) {
+                for (int x = box.minX(); x <= box.maxX(); x++) {
+                    mp.set(x, y, z);
+                    if (!level.getBlockState(mp).isAir()) {
+                        level.setBlock(mp, Blocks.AIR.defaultBlockState(), silentFlags);
+                    }
+                }
+            }
+        }
+
+        StructurePlaceSettings settings = new StructurePlaceSettings().setKnownShape(true);
+        template.placeInWorld(level, origin, origin, settings, level.getRandom(), silentFlags);
+        level.getBlockTicks().clearArea(box);
+        level.clearBlockEvents(box);
+
+        int res = bindBox(ctx, name, level, box);
+        if (res > 0) {
+            RegionEngine r = NucleationRegionManager.get(name);
+            if (r != null) {
+                r.saveCheckpoint();
+            }
+        }
+        return res;
     }
 
     private static int bindBox(CommandContext<CommandSourceStack> ctx, String name, ServerLevel level, BoundingBox box) {

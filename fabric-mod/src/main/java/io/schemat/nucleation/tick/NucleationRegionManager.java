@@ -52,7 +52,7 @@ public final class NucleationRegionManager {
         int flushInterval = 1;
         int visualSkipMask = NativeTickBridge.VISUAL_PRESET_ALL;
         int flushBudgetMs = 12;
-        int shaderStyle = NucleationPackServer.STYLE_FIELD;
+        int shaderStyle = NucleationPackServer.STYLE_FRAME;
         boolean shaderActivity = false;
     }
 

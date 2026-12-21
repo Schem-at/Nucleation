@@ -26,8 +26,8 @@ public final class NucleationConfig {
     public String packPublicHost = "";
     /** Empty = auto (http://<host>:<port>/nucleation-shader-<hash>.zip). */
     public String packUrl = "";
-    /** Default shader style for newly bound regions: field, frame, grid, corners, off. */
-    public String defaultShaderStyle = "field";
+    /** Default shader style for newly bound regions: frame, corners, field, grid, off. */
+    public String defaultShaderStyle = "frame";
     /** Default visual filter for newly bound regions: all, nodust, display, map. */
     public String defaultVisualMode = "all";
     /** Max ms spent flushing visual block changes per server tick (0 = unlimited). */
@@ -65,7 +65,7 @@ public final class NucleationConfig {
         if (packPort < 0 || packPort > 65535) packPort = 0;
         if (packPublicHost == null) packPublicHost = "";
         if (packUrl == null) packUrl = "";
-        if (defaultShaderStyle == null || defaultShaderStyle.isBlank()) defaultShaderStyle = "field";
+        if (defaultShaderStyle == null || defaultShaderStyle.isBlank()) defaultShaderStyle = "frame";
         if (defaultVisualMode == null || defaultVisualMode.isBlank()) defaultVisualMode = "all";
         if (defaultFlushBudgetMs < 0) defaultFlushBudgetMs = 12;
         if (maxRegionVolume < 1024L || maxRegionVolume > 64_000_000L) maxRegionVolume = 32_000_000L;
@@ -86,11 +86,11 @@ public final class NucleationConfig {
 
     public int defaultShaderStyleCode() {
         return switch (defaultShaderStyle.toLowerCase(Locale.ROOT)) {
-            case "frame" -> NucleationPackServer.STYLE_FRAME;
+            case "field" -> NucleationPackServer.STYLE_FIELD;
             case "grid" -> NucleationPackServer.STYLE_GRID;
             case "corners" -> NucleationPackServer.STYLE_CORNERS;
             case "off" -> NucleationPackServer.STYLE_OFF;
-            default -> NucleationPackServer.STYLE_FIELD;
+            default -> NucleationPackServer.STYLE_FRAME;
         };
     }
 
