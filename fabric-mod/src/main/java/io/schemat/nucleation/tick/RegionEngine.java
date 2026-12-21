@@ -99,22 +99,34 @@ public final class RegionEngine {
             long elapsedNs,
             long totalTicks
     ) {
-        public String tierName() {
+        public String modeName() {
             return switch (tier) {
-                case 2 -> "CraneliftJIT";
-                case 1 -> "LiveCompiled";
-                default -> "Dynamic";
+                case 2 -> "Turbo";
+                case 1 -> "Fast";
+                default -> "Live";
+            };
+        }
+
+        public String tierName() {
+            return modeName();
+        }
+
+        public String technicalTierName() {
+            return switch (tier) {
+                case 2 -> "Tier 2 · Native JIT";
+                case 1 -> "Tier 1 · Compiled Plan";
+                default -> "Tier 0 · Dynamic";
             };
         }
 
         public String stopReasonName() {
             return switch (stopReason) {
-                case 0 -> "Completed";
-                case 1 -> "Quiescent";
-                case 2 -> "BudgetExhausted";
-                case 3 -> "EventChainLimit";
-                case 4 -> "Unsupported";
-                default -> "Unknown(" + stopReason + ")";
+                case 0 -> "Done";
+                case 1 -> "Settled";
+                case 2 -> "Paused (time limit)";
+                case 3 -> "Stopped (loop guard)";
+                case 4 -> "Unsupported block";
+                default -> "Done";
             };
         }
     }
@@ -178,6 +190,7 @@ public final class RegionEngine {
     // Containers newly placed inside the region whose NBT/items should sync on next tick.
     private final List<BlockPos> pendingContainerSyncs = new ArrayList<>();
     private final Map<BlockPos, String> lastSyncedContainerDigest = new HashMap<>();
+    private final Map<UUID, double[]> lastSyncedPlayerPose = new HashMap<>();
     private int lastAnnouncedTier = -1;
     private boolean awaitingAutocompileNotice = false;
 
@@ -528,6 +541,16 @@ public final class RegionEngine {
         return visualSkipMask;
     }
 
+    public String describeVisualModeFriendly() {
+        return switch (describeVisualMode()) {
+            case "all" -> "All";
+            case "nodust" -> "No Dust";
+            case "display" -> "Displays";
+            case "map" -> "Maps Only";
+            default -> describeVisualMode();
+        };
+    }
+
     public String describeVisualMode() {
         int m = visualSkipMask;
         if (m == NativeTickBridge.VISUAL_PRESET_ALL) {
@@ -671,6 +694,7 @@ public final class RegionEngine {
             long saved = NativeTickBridge.nativeSaveCheckpoint(handle);
             this.hasCheckpoint = saved >= 0;
             this.checkpointTick = saved;
+            shaderOverlay.triggerEditRipple();
             return saved;
         } finally {
             nativeLock.unlock();
@@ -699,6 +723,7 @@ public final class RegionEngine {
             nativeLock.unlock();
         }
         applyDirectBufferToLevel(level, true);
+        shaderOverlay.triggerEditRipple();
         return restored;
     }
 
@@ -725,6 +750,14 @@ public final class RegionEngine {
 
     public void setShaderStyle(ServerLevel level, int style) {
         shaderOverlay.setStyle(style, level);
+    }
+
+    public boolean isShaderActivityEnabled() {
+        return shaderOverlay.isActivityHighlightEnabled();
+    }
+
+    public void setShaderActivityEnabled(ServerLevel level, boolean enabled) {
+        shaderOverlay.setActivityHighlightEnabled(enabled, level);
     }
 
     public boolean isWarpActive() {
@@ -838,8 +871,8 @@ public final class RegionEngine {
         };
         Component title = Component.literal(String.format(
                 Locale.ROOT,
-                "Nucleation '%s' | Warping %.0f%% (%,d / %,d t) | %s | %,.0f TPS",
-                name, progress * 100.0f, done, req, st.tierName(), tps
+                "⚡ %s  •  Warping %.0f%% (%,d / %,d ticks)  •  %s  •  %,.0f TPS",
+                name, progress * 100.0f, done, req, st.modeName(), tps
         ));
         if (warpBossBar == null) {
             warpBossBar = new ServerBossEvent(
@@ -930,26 +963,27 @@ public final class RegionEngine {
         MutableComponent line = Component.literal("⚡ ")
                 .withStyle(tierColor)
                 .append(Component.literal(name).withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
-                .append(Component.literal(" | ").withStyle(ChatFormatting.DARK_GRAY))
-                .append(Component.literal(st.tierName()).withStyle(tierColor))
-                .append(Component.literal(" | ").withStyle(ChatFormatting.DARK_GRAY));
+                .append(Component.literal("  •  ").withStyle(ChatFormatting.DARK_GRAY))
+                .append(Component.literal(st.modeName()).withStyle(tierColor, ChatFormatting.BOLD))
+                .append(Component.literal("  •  ").withStyle(ChatFormatting.DARK_GRAY));
         if (activeWarp) {
             long pct = warpRequestedTicks > 0 ? (warpExecutedTicks * 100L / warpRequestedTicks) : 0L;
-            line.append(Component.literal(String.format(Locale.ROOT, "WARP %d%%", pct))
+            line.append(Component.literal(String.format(Locale.ROOT, "Warping %d%%", pct))
                     .withStyle(ChatFormatting.GREEN));
         } else if (paused) {
-            line.append(Component.literal("PAUSED").withStyle(ChatFormatting.RED));
+            line.append(Component.literal("Paused").withStyle(ChatFormatting.RED));
+        } else if (rate == 1) {
+            line.append(Component.literal("1× (20 TPS)").withStyle(ChatFormatting.GREEN));
         } else {
-            line.append(Component.literal(String.format(Locale.ROOT, "%dx (%,.0f TPS)", rate, tps))
+            line.append(Component.literal(String.format(Locale.ROOT, "%d× (%,.0f TPS)", rate, tps))
                     .withStyle(ChatFormatting.GREEN));
         }
-        line.append(Component.literal(String.format(
-                Locale.ROOT,
-                " | flush %.1fms (%d Δ) | %s",
-                flushMs,
-                lastBlockDeltas,
-                describeVisualMode()
-        )).withStyle(ChatFormatting.GRAY));
+        line.append(Component.literal("  •  Visuals: " + describeVisualModeFriendly()).withStyle(ChatFormatting.GRAY));
+        if (flushMs >= 2.0) {
+            line.append(Component.literal(String.format(
+                    Locale.ROOT, "  •  flush %.1fms (%d)", flushMs, lastBlockDeltas
+            )).withStyle(ChatFormatting.YELLOW));
+        }
         return line;
     }
 
@@ -967,21 +1001,22 @@ public final class RegionEngine {
                 flushHintShown = true;
                 Component hint = Component.literal("[Nucleation] ")
                         .withStyle(ChatFormatting.GOLD)
-                        .append(Component.literal("Visual flush on '" + name + "' is hitting the "
-                                + flushBudgetMs + "ms budget. ").withStyle(ChatFormatting.YELLOW))
-                        .append(Component.literal("[Switch to nodust]")
+                        .append(Component.literal("Visual block updates on '" + name
+                                + "' are heavy — hide internal redstone animations for smoother FPS: ")
+                                .withStyle(ChatFormatting.YELLOW))
+                        .append(Component.literal("[Hide Redstone Dust]")
                                 .withStyle(s -> s.withColor(ChatFormatting.AQUA)
                                         .withBold(true)
                                         .withClickEvent(new ClickEvent.RunCommand("/nuc visual nodust " + name))
                                         .withHoverEvent(new HoverEvent.ShowText(
-                                                Component.literal("Skip interior dust visuals while keeping simulation 100% vanilla exact")))))
+                                                Component.literal("Hide dust color updates while keeping simulation 100% vanilla-exact")))))
                         .append(Component.literal(" "))
-                        .append(Component.literal("[display]")
+                        .append(Component.literal("[Displays Only]")
                                 .withStyle(s -> s.withColor(ChatFormatting.LIGHT_PURPLE)
                                         .withBold(true)
                                         .withClickEvent(new ClickEvent.RunCommand("/nuc visual display " + name))
                                         .withHoverEvent(new HoverEvent.ShowText(
-                                                Component.literal("Show only lamps/displays/map changes")))));
+                                                Component.literal("Show only lamps, outputs, and map changes")))));
                 for (ServerPlayer p : level.players()) {
                     if (box.inflatedBy(96).isInside(p.blockPosition())) {
                         p.sendSystemMessage(hint);
@@ -1008,7 +1043,7 @@ public final class RegionEngine {
         }
         serverTickCounter++;
         tickOutlineParticles(level);
-        shaderOverlay.tick(level, lastStats.tier(), activeWarp, paused);
+        shaderOverlay.tick(level, lastStats.tier(), activeWarp, paused, lastBlockDeltas);
         updateWarpBossBar(level);
 
         // Flush any queued external player / WorldEdit edits in one single batch!
@@ -1033,20 +1068,21 @@ public final class RegionEngine {
             }
         }
         if (syncedEdits > 0) {
+            shaderOverlay.triggerEditRipple();
             awaitingAutocompileNotice = autocompile;
-            String suffix = autocompile ? " -> Dynamic (autocompiling...)" : " -> Dynamic";
+            String suffix = autocompile ? " (optimizing...)" : "";
             sendNearbyActionBar(
                     level,
                     Component.literal("⚡ ").withStyle(ChatFormatting.GOLD)
                             .append(Component.literal(name).withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
                             .append(Component.literal(String.format(
-                                    Locale.ROOT, " | Synced +%d block edit%s into sim%s",
+                                    Locale.ROOT, "  •  Synced %d edit%s%s",
                                     syncedEdits, syncedEdits == 1 ? "" : "s", suffix
                             )).withStyle(ChatFormatting.YELLOW))
             );
         }
 
-        // Notify nearby builders once debounced autocompile promotes back to LiveCompiled / CraneliftJIT.
+        // Notify nearby builders once debounced auto-optimize promotes to Fast / Turbo.
         int curTier = lastStats.tier();
         if (awaitingAutocompileNotice && curTier > 0 && curTier != lastAnnouncedTier) {
             awaitingAutocompileNotice = false;
@@ -1055,8 +1091,9 @@ public final class RegionEngine {
                     level,
                     Component.literal("⚡ ").withStyle(tierColor)
                             .append(Component.literal(name).withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
-                            .append(Component.literal(" | Autocompiled -> ").withStyle(ChatFormatting.GRAY))
-                            .append(Component.literal(lastStats.tierName()).withStyle(tierColor, ChatFormatting.BOLD))
+                            .append(Component.literal("  •  Ready (").withStyle(ChatFormatting.GRAY))
+                            .append(Component.literal(lastStats.modeName()).withStyle(tierColor, ChatFormatting.BOLD))
+                            .append(Component.literal(")").withStyle(ChatFormatting.GRAY))
             );
         }
         lastAnnouncedTier = curTier;
@@ -1178,6 +1215,7 @@ public final class RegionEngine {
         }
 
         applyDirectBufferToLevel(level, false);
+        shaderOverlay.triggerEditRipple();
         Block block = clickedState.getBlock();
         if (block instanceof LeverBlock) {
             float pitch = clickedState.hasProperty(LeverBlock.POWERED)
@@ -1297,14 +1335,16 @@ public final class RegionEngine {
                 );
             }
         });
+        shaderOverlay.triggerEditRipple();
         if (notifyPlayer) {
-            String shortName = blockName.startsWith("minecraft:") ? blockName.substring(10) : blockName;
+            String shortName = (blockName.startsWith("minecraft:") ? blockName.substring(10) : blockName)
+                    .replace('_', ' ');
             sendNearbyActionBar(
                     level,
                     Component.literal("⚡ ").withStyle(ChatFormatting.GREEN)
                             .append(Component.literal(name).withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
                             .append(Component.literal(String.format(
-                                    Locale.ROOT, " | Synced %s (%d stack%s) into sim",
+                                    Locale.ROOT, "  •  Synced %s (%d stack%s)",
                                     shortName, idArr.length, idArr.length == 1 ? "" : "s"
                             )).withStyle(ChatFormatting.GREEN))
             );
@@ -1470,17 +1510,17 @@ public final class RegionEngine {
         double tps = elapsedNs > 0 ? (warpExecutedTicks * 1e9 / elapsedNs) : 0.0;
         StepStats st = lastStats;
         String stopName = switch (warpStopReason) {
-            case 0 -> "Completed";
-            case 1 -> "Quiescent";
-            case 2 -> "BudgetExhausted";
-            case 3 -> "EventChainLimit";
-            case 4 -> "Unsupported";
+            case 0 -> "Done";
+            case 1 -> "Settled";
+            case 2 -> "Time limit";
+            case 3 -> "Loop guard";
+            case 4 -> "Unsupported block";
             default -> "Done";
         };
         pendingWarpCompletionMessage = String.format(
                 Locale.ROOT,
-                "[Nucleation] Warp '%s' finished: %,d ticks (%s, tier=%s) in %.1f ms (%,.0f TPS).",
-                name, warpExecutedTicks, stopName, st.tierName(), totalMs, tps
+                "[Nucleation] Warp on '%s' finished: %,d ticks (%s • %s) in %.1f ms (%,.0f TPS).",
+                name, warpExecutedTicks, stopName, st.modeName(), totalMs, tps
         );
         activeWarp = false;
     }
@@ -1497,17 +1537,44 @@ public final class RegionEngine {
     }
 
     private void syncPlayersLocked(ServerLevel level) {
-        for (ServerPlayer player : level.players()) {
-            int[] u = uuidToInts(player.getUUID());
+        List<ServerPlayer> players = level.players();
+        if (players.isEmpty()) {
+            lastSyncedPlayerPose.clear();
+            return;
+        }
+        if (lastSyncedPlayerPose.size() > players.size() + 8) {
+            lastSyncedPlayerPose.clear();
+        }
+        for (int i = 0, n = players.size(); i < n; i++) {
+            ServerPlayer player = players.get(i);
+            UUID uuid = player.getUUID();
             Vec3 p = player.position();
+            double lx = p.x - originX;
+            double ly = p.y - originY;
+            double lz = p.z - originZ;
+            float yaw = player.getYRot();
+            float pitch = player.getXRot();
+            double[] prev = lastSyncedPlayerPose.get(uuid);
+            if (prev != null
+                    && prev[0] == lx && prev[1] == ly && prev[2] == lz
+                    && prev[3] == yaw && prev[4] == pitch) {
+                continue;
+            }
+            if (prev == null) {
+                prev = new double[5];
+                lastSyncedPlayerPose.put(uuid, prev);
+            }
+            prev[0] = lx;
+            prev[1] = ly;
+            prev[2] = lz;
+            prev[3] = yaw;
+            prev[4] = pitch;
+            int[] u = uuidToInts(uuid);
             NativeTickBridge.nativeSetPlayer(
                     handle,
                     u[0], u[1], u[2], u[3],
-                    p.x - originX,
-                    p.y - originY,
-                    p.z - originZ,
-                    player.getYRot(),
-                    player.getXRot()
+                    lx, ly, lz,
+                    yaw, pitch
             );
         }
     }
@@ -1689,6 +1756,9 @@ public final class RegionEngine {
         try {
             // 1. Apply net block deltas (checking budget every 256 blocks when > 256 deltas).
             int appliedBlocks = 0;
+            boolean trackActivity = shaderOverlay.isActivityHighlightEnabled();
+            int actMinX = Integer.MAX_VALUE, actMinY = Integer.MAX_VALUE, actMinZ = Integer.MAX_VALUE;
+            int actMaxX = Integer.MIN_VALUE, actMaxY = Integer.MIN_VALUE, actMaxZ = Integer.MIN_VALUE;
             for (int i = 0; i < blockDeltaCount; i++) {
                 if (budgetDeadline != Long.MAX_VALUE && (i & 255) == 255 && System.nanoTime() >= budgetDeadline) {
                     int remaining = blockDeltaCount - i;
@@ -1732,6 +1802,14 @@ public final class RegionEngine {
                 BlockState oldState = cachedChunk.setBlockState(wp, newState, FLUSH_FLAGS);
                 if (oldState != null && oldState != newState) {
                     chunkSource.blockChanged(wp);
+                    if (trackActivity) {
+                        if (wx < actMinX) actMinX = wx;
+                        if (wy < actMinY) actMinY = wy;
+                        if (wz < actMinZ) actMinZ = wz;
+                        if (wx > actMaxX) actMaxX = wx;
+                        if (wy > actMaxY) actMaxY = wy;
+                        if (wz > actMaxZ) actMaxZ = wz;
+                    }
 
                     if (lx == 0 || lx == sizeX - 1
                             || ly == 0 || ly == sizeY - 1
@@ -1746,6 +1824,9 @@ public final class RegionEngine {
                 }
             }
             lastBlockDeltas = appliedBlocks;
+            if (trackActivity && actMinX <= actMaxX) {
+                shaderOverlay.recordActiveBounds(actMinX, actMinY, actMinZ, actMaxX, actMaxY, actMaxZ);
+            }
 
             // 2. Apply net comparator outputSignal deltas (chunk-cached BE lookup!).
             for (int i = 0; i < compDeltaCount; i++) {

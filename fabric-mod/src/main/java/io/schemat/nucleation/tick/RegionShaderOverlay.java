@@ -26,21 +26,39 @@ import org.joml.Quaternionf;
 import org.joml.Vector3f;
 
 /**
- * Packet-only {@link Display.ItemDisplay} containment-field shader overlay for one
- * bound Nucleation region. Never saved to chunk NBT and zero world pollution.
+ * Packet-only {@link Display.ItemDisplay} containment-field shader overlay (plus
+ * optional live ticking-activity sub-box) for one bound Nucleation region.
+ *
+ * <p>Zero chunk NBT pollution, zero steady-state per-tick allocations, and only
+ * spawns for players whose vanilla client has loaded the Nucleation shader pack.
  */
 final class RegionShaderOverlay {
     private static final Identifier MODEL_ID = Identifier.fromNamespaceAndPath("nucleation", "region_field");
     private static final Brightness SHADER_BRIGHTNESS = new Brightness(15, 13);
 
     private final BoundingBox box;
+    private final BoundingBox viewBox;
     private final Set<UUID> viewers = new HashSet<>();
+    private final Set<UUID> scratchShouldSee = new HashSet<>();
+
     private Display.ItemDisplay entity;
     private int style = NucleationPackServer.STYLE_FIELD;
     private int lastEncodedColor = -1;
+    private int editRippleTicks = 0;
+    private int tickCounter = 0;
+
+    // Optional live ticking-activity sub-box inside the region.
+    private boolean activityHighlightEnabled = false;
+    private Display.ItemDisplay activityEntity;
+    private final Set<UUID> activityViewers = new HashSet<>();
+    private int activityLingerTicks = 0;
+    private int actMinX, actMinY, actMinZ, actMaxX, actMaxY, actMaxZ;
+    private int lastActEncodedColor = -1;
+    private boolean activityBoundsDirty = false;
 
     RegionShaderOverlay(BoundingBox box) {
         this.box = box;
+        this.viewBox = box.inflatedBy(160);
     }
 
     public int getStyle() {
@@ -52,8 +70,23 @@ final class RegionShaderOverlay {
             case NucleationPackServer.STYLE_FIELD -> "field";
             case NucleationPackServer.STYLE_FRAME -> "frame";
             case NucleationPackServer.STYLE_GRID -> "grid";
+            case NucleationPackServer.STYLE_CORNERS -> "corners";
             default -> "off";
         };
+    }
+
+    public boolean isActivityHighlightEnabled() {
+        return activityHighlightEnabled;
+    }
+
+    public void setActivityHighlightEnabled(boolean enabled, ServerLevel level) {
+        if (this.activityHighlightEnabled == enabled) {
+            return;
+        }
+        this.activityHighlightEnabled = enabled;
+        if (!enabled && level != null) {
+            destroyActivityBox(level);
+        }
     }
 
     public void setStyle(int newStyle, ServerLevel level) {
@@ -63,83 +96,198 @@ final class RegionShaderOverlay {
         this.style = newStyle;
         this.lastEncodedColor = -1;
         if (newStyle == NucleationPackServer.STYLE_OFF && level != null) {
-            destroy(level);
+            destroyMainBox(level);
         }
     }
 
-    public void tick(ServerLevel level, int tier, boolean warping, boolean paused) {
-        if (style == NucleationPackServer.STYLE_OFF || !NucleationPackServer.isReady()) {
-            if (!viewers.isEmpty()) {
+    /** Trigger a crisp ~0.6s glowing ripple on the containment field (on live edits / levers / containers). */
+    public void triggerEditRipple() {
+        this.editRippleTicks = 12;
+    }
+
+    /** Record the world-space bounding box of blocks that actually changed this tick. */
+    public void recordActiveBounds(int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
+        if (!activityHighlightEnabled) {
+            return;
+        }
+        if (activityLingerTicks <= 0
+                || minX != actMinX || minY != actMinY || minZ != actMinZ
+                || maxX != actMaxX || maxY != actMaxY || maxZ != actMaxZ) {
+            actMinX = minX;
+            actMinY = minY;
+            actMinZ = minZ;
+            actMaxX = maxX;
+            actMaxY = maxY;
+            actMaxZ = maxZ;
+            activityBoundsDirty = true;
+        }
+        activityLingerTicks = 24;
+    }
+
+    public void tick(ServerLevel level, int tier, boolean warping, boolean paused, int lastBlockDeltas) {
+        tickCounter++;
+        int ripple = editRippleTicks;
+        if (editRippleTicks > 0) {
+            editRippleTicks--;
+        }
+
+        if (!NucleationPackServer.isReady()) {
+            if (!viewers.isEmpty() || !activityViewers.isEmpty()) {
                 destroy(level);
             }
             return;
         }
+
+        // Compute 0..15 boost intensity from edit ripple (highest priority) or live ticking activity.
+        int activityBoost = lastBlockDeltas > 0
+                ? Math.min(7, 2 + (31 - Integer.numberOfLeadingZeros(lastBlockDeltas)) / 2)
+                : 0;
+        int rippleBoost = ripple > 0 ? Math.min(15, 3 + ripple) : 0;
+        int intensity = Math.max(rippleBoost, activityBoost);
+
         int stateCode = paused
                 ? NucleationPackServer.STATE_PAUSED
                 : (warping ? NucleationPackServer.STATE_WARPING : tier);
-        int encoded = NucleationPackServer.encodeColor(style, stateCode, 15);
 
-        ensureEntity(level);
-        boolean metadataChanged = false;
-        if (encoded != lastEncodedColor) {
-            lastEncodedColor = encoded;
-            entity.setItemStack(buildShaderItem(encoded));
-            metadataChanged = true;
-        }
+        boolean scanViewers = (tickCounter & 3) == 1 || viewers.isEmpty();
 
-        BoundingBox viewBox = box.inflatedBy(160);
-        Set<UUID> shouldSee = new HashSet<>();
-        for (ServerPlayer player : level.players()) {
-            if (NucleationPackServer.hasPackLoaded(player.getUUID()) && viewBox.isInside(player.blockPosition())) {
-                shouldSee.add(player.getUUID());
+        // 1. Main containment field box.
+        if (style == NucleationPackServer.STYLE_OFF) {
+            if (!viewers.isEmpty()) {
+                destroyMainBox(level);
+            }
+        } else {
+            int encoded = NucleationPackServer.encodeColor(style, stateCode, intensity);
+            ensureMainEntity(level);
+            boolean metaChanged = false;
+            if (encoded != lastEncodedColor) {
+                lastEncodedColor = encoded;
+                entity.setItemStack(buildShaderItem(encoded));
+                metaChanged = true;
+            }
+            if (scanViewers || metaChanged) {
+                syncEntityToViewers(level, entity, viewers, metaChanged);
             }
         }
 
-        // Remove from players who moved out of range or disconnected.
-        if (!viewers.isEmpty()) {
-            var it = viewers.iterator();
+        // 2. Optional live ticking-activity highlight box inside the region.
+        if (!activityHighlightEnabled || activityLingerTicks <= 0) {
+            if (!activityViewers.isEmpty()) {
+                destroyActivityBox(level);
+            }
+        } else {
+            activityLingerTicks--;
+            int actIntensity = Math.min(15, Math.max(2, (activityLingerTicks * 15) / 24));
+            int actEncoded = NucleationPackServer.encodeColor(
+                    NucleationPackServer.STYLE_ACTIVITY,
+                    NucleationPackServer.STATE_WARPING,
+                    actIntensity
+            );
+            boolean respawn = activityEntity == null || activityBoundsDirty;
+            if (respawn) {
+                if (!activityViewers.isEmpty()) {
+                    destroyActivityBox(level);
+                }
+                activityBoundsDirty = false;
+                activityEntity = createBoxEntity(
+                        level,
+                        actMinX, actMinY, actMinZ,
+                        (actMaxX - actMinX) + 1,
+                        (actMaxY - actMinY) + 1,
+                        (actMaxZ - actMinZ) + 1,
+                        0.08f
+                );
+                activityEntity.setItemStack(buildShaderItem(actEncoded));
+                lastActEncodedColor = actEncoded;
+                syncEntityToViewers(level, activityEntity, activityViewers, false);
+            } else {
+                boolean metaChanged = actEncoded != lastActEncodedColor;
+                if (metaChanged) {
+                    lastActEncodedColor = actEncoded;
+                    activityEntity.setItemStack(buildShaderItem(actEncoded));
+                }
+                if (scanViewers || metaChanged) {
+                    syncEntityToViewers(level, activityEntity, activityViewers, metaChanged);
+                }
+            }
+        }
+    }
+
+    private void syncEntityToViewers(
+            ServerLevel level,
+            Display.ItemDisplay display,
+            Set<UUID> currentViewers,
+            boolean metaChanged
+    ) {
+        scratchShouldSee.clear();
+        List<ServerPlayer> players = level.players();
+        for (int i = 0, n = players.size(); i < n; i++) {
+            ServerPlayer player = players.get(i);
+            if (NucleationPackServer.hasPackLoaded(player.getUUID())
+                    && viewBox.isInside(player.blockPosition())) {
+                scratchShouldSee.add(player.getUUID());
+            }
+        }
+
+        if (!currentViewers.isEmpty()) {
+            var it = currentViewers.iterator();
             while (it.hasNext()) {
                 UUID id = it.next();
-                if (!shouldSee.contains(id)) {
+                if (!scratchShouldSee.contains(id)) {
                     it.remove();
                     ServerPlayer p = level.getServer().getPlayerList().getPlayer(id);
                     if (p != null) {
-                        p.connection.send(new ClientboundRemoveEntitiesPacket(entity.getId()));
+                        p.connection.send(new ClientboundRemoveEntitiesPacket(display.getId()));
                     }
                 }
             }
         }
 
-        List<SynchedEntityData.DataValue<?>> allData = entity.getEntityData().getNonDefaultValues();
-        for (ServerPlayer player : level.players()) {
+        if (scratchShouldSee.isEmpty()) {
+            return;
+        }
+
+        List<SynchedEntityData.DataValue<?>> dirtyData = metaChanged ? display.getEntityData().packDirty() : null;
+        List<SynchedEntityData.DataValue<?>> allData = null;
+
+        for (int i = 0, n = players.size(); i < n; i++) {
+            ServerPlayer player = players.get(i);
             UUID id = player.getUUID();
-            if (!shouldSee.contains(id)) {
+            if (!scratchShouldSee.contains(id)) {
                 continue;
             }
-            if (viewers.add(id)) {
+            if (currentViewers.add(id)) {
+                if (allData == null) {
+                    allData = display.getEntityData().getNonDefaultValues();
+                }
                 player.connection.send(new ClientboundAddEntityPacket(
-                        entity.getId(),
-                        entity.getUUID(),
-                        entity.getX(),
-                        entity.getY(),
-                        entity.getZ(),
+                        display.getId(),
+                        display.getUUID(),
+                        display.getX(),
+                        display.getY(),
+                        display.getZ(),
                         0.0f,
                         0.0f,
-                        entity.getType(),
+                        display.getType(),
                         0,
                         Vec3.ZERO,
                         0.0
                 ));
                 if (allData != null && !allData.isEmpty()) {
-                    player.connection.send(new ClientboundSetEntityDataPacket(entity.getId(), allData));
+                    player.connection.send(new ClientboundSetEntityDataPacket(display.getId(), allData));
                 }
-            } else if (metadataChanged && allData != null && !allData.isEmpty()) {
-                player.connection.send(new ClientboundSetEntityDataPacket(entity.getId(), allData));
+            } else if (dirtyData != null && !dirtyData.isEmpty()) {
+                player.connection.send(new ClientboundSetEntityDataPacket(display.getId(), dirtyData));
             }
         }
     }
 
     public void destroy(ServerLevel level) {
+        destroyMainBox(level);
+        destroyActivityBox(level);
+    }
+
+    private void destroyMainBox(ServerLevel level) {
         if (entity != null && level != null && !viewers.isEmpty()) {
             ClientboundRemoveEntitiesPacket pkt = new ClientboundRemoveEntitiesPacket(entity.getId());
             for (UUID id : viewers) {
@@ -154,21 +302,48 @@ final class RegionShaderOverlay {
         lastEncodedColor = -1;
     }
 
-    private void ensureEntity(ServerLevel level) {
+    private void destroyActivityBox(ServerLevel level) {
+        if (activityEntity != null && level != null && !activityViewers.isEmpty()) {
+            ClientboundRemoveEntitiesPacket pkt = new ClientboundRemoveEntitiesPacket(activityEntity.getId());
+            for (UUID id : activityViewers) {
+                ServerPlayer p = level.getServer().getPlayerList().getPlayer(id);
+                if (p != null) {
+                    p.connection.send(pkt);
+                }
+            }
+        }
+        activityViewers.clear();
+        activityEntity = null;
+        lastActEncodedColor = -1;
+        activityLingerTicks = 0;
+    }
+
+    private void ensureMainEntity(ServerLevel level) {
         if (entity != null) {
             return;
         }
+        this.entity = createBoxEntity(
+                level,
+                box.minX(), box.minY(), box.minZ(),
+                box.getXSpan(), box.getYSpan(), box.getZSpan(),
+                0.04f
+        );
+    }
+
+    private static Display.ItemDisplay createBoxEntity(
+            ServerLevel level,
+            int minX, int minY, int minZ,
+            int spanX, int spanY, int spanZ,
+            float inflate
+    ) {
         Display.ItemDisplay d = new Display.ItemDisplay(EntityTypes.ITEM_DISPLAY, level);
-        double cx = box.minX() + box.getXSpan() * 0.5;
-        double cy = box.minY() + box.getYSpan() * 0.5;
-        double cz = box.minZ() + box.getZSpan() * 0.5;
-        d.setPos(cx, cy, cz);
+        d.setPos(minX + spanX * 0.5, minY + spanY * 0.5, minZ + spanZ * 0.5);
         d.setItemTransform(ItemDisplayContext.NONE);
         d.setBrightnessOverride(SHADER_BRIGHTNESS);
         d.setTransformation(new Transformation(
                 new Vector3f(0.0f, 0.0f, 0.0f),
                 new Quaternionf(),
-                new Vector3f(box.getXSpan() + 0.04f, box.getYSpan() + 0.04f, box.getZSpan() + 0.04f),
+                new Vector3f(spanX + inflate, spanY + inflate, spanZ + inflate),
                 new Quaternionf()
         ));
         d.setViewRange(8.0f);
@@ -176,7 +351,7 @@ final class RegionShaderOverlay {
         d.setHeight(0.0f);
         d.setShadowRadius(0.0f);
         d.setShadowStrength(0.0f);
-        this.entity = d;
+        return d;
     }
 
     private static ItemStack buildShaderItem(int encodedColor) {

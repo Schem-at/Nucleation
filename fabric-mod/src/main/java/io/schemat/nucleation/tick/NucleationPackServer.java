@@ -36,6 +36,9 @@ public final class NucleationPackServer {
     public static final int STYLE_FIELD = 1;
     public static final int STYLE_FRAME = 2;
     public static final int STYLE_GRID = 3;
+    public static final int STYLE_CORNERS = 4;
+    /** Internal style for the live ticking-activity highlight box inside a region. */
+    public static final int STYLE_ACTIVITY = 5;
 
     public static final int STATE_DYNAMIC = 0;
     public static final int STATE_LIVE_COMPILED = 1;
@@ -296,20 +299,22 @@ public final class NucleationPackServer {
         String header = """
                 #include <minecraft:globals.glsl>
                 layout(location = 7) out vec4 nucInfo;
-                layout(location = 8) out vec3 nucPos;
+                layout(location = 8) out vec4 nucPos;
 
                 void nucVertex() {
                     nucInfo = vec4(0.0);
-                    nucPos = Position;
+                    nucPos = vec4(Position, 0.0);
                     if (UV2.x != 240 || UV2.y != 208) return;
                     ivec3 bytes = ivec3(round(Color.rgb * 255.0));
                     int tag = (bytes.r << 16) | (bytes.g << 8) | bytes.b;
                     if ((tag & 0xff8000) != 0xf88000) return;
                     int style = (tag >> 11) & 7;
                     int state = (tag >> 7) & 7;
+                    float boost = float((tag >> 3) & 15) / 15.0;
                     int corner = gl_VertexIndex & 3;
                     vec2 uv = vec2(float(corner >= 2), float(corner == 1 || corner == 2));
                     nucInfo = vec4(float(style), float(state), uv);
+                    nucPos = vec4(Position, boost);
                 }
 
                 void main() {
@@ -336,7 +341,7 @@ public final class NucleationPackServer {
                 #include <minecraft:globals.glsl>
                 #endif
                 layout(location = 7) in vec4 nucInfo;
-                layout(location = 8) in vec3 nucPos;
+                layout(location = 8) in vec4 nucPos;
 
                 float nucHexDist(vec2 p) {
                     p = abs(p);
@@ -356,12 +361,13 @@ public final class NucleationPackServer {
                     int style = int(nucInfo.x + 0.5);
                     int state = int(nucInfo.y + 0.5);
                     vec2 uv = nucInfo.zw;
+                    float boost = clamp(nucPos.w, 0.0, 1.0);
 
                     // Reconstruct physical Minecraft block dimensions of this face via derivatives.
                     vec2 duvX = dFdx(uv);
                     vec2 duvY = dFdy(uv);
-                    vec3 dpX = dFdx(nucPos);
-                    vec3 dpY = dFdy(nucPos);
+                    vec3 dpX = dFdx(nucPos.xyz);
+                    vec3 dpY = dFdy(nucPos.xyz);
                     float det = duvX.x * duvY.y - duvX.y * duvY.x;
                     vec2 faceBlocks = vec2(8.0);
                     if (abs(det) > 1e-10) {
@@ -373,58 +379,77 @@ public final class NucleationPackServer {
                     vec2 bPos = uv * faceBlocks;
                     vec2 bEdge = min(bPos, faceBlocks - bPos);
                     float minEdge = min(bEdge.x, bEdge.y);
+                    float maxEdge = max(bEdge.x, bEdge.y);
                     float cornerDist = length(bEdge);
 
                     float t = GameTime * 1200.0;
-                    // Tier/state palette
-                    vec3 primary = vec3(1.00, 0.67, 0.14);   // Dynamic: warm amber
+                    // Mode palette (Live=amber, Fast=violet, Turbo=cyan, Warping=emerald, Paused=crimson)
+                    vec3 primary = vec3(1.00, 0.67, 0.14);
                     vec3 accent  = vec3(1.00, 0.90, 0.45);
-                    float speed = 1.6;
-                    if (state == 1) {                         // LiveCompiled: quantum violet
+                    float speed = 1.4;
+                    if (state == 1) {
                         primary = vec3(0.73, 0.33, 1.00);
                         accent  = vec3(0.35, 0.85, 1.00);
-                        speed = 2.6;
-                    } else if (state == 2) {                  // CraneliftJIT: electric cyan
+                        speed = 2.4;
+                    } else if (state == 2) {
                         primary = vec3(0.12, 0.92, 1.00);
                         accent  = vec3(0.75, 0.98, 1.00);
-                        speed = 3.8;
-                    } else if (state == 3) {                  // Warping: emerald-cyan overdrive
+                        speed = 3.4;
+                    } else if (state == 3) {
                         primary = vec3(0.18, 1.00, 0.65);
                         accent  = vec3(0.70, 1.00, 0.95);
-                        speed = 7.5;
-                    } else if (state == 4) {                  // Paused: crimson frozen
+                        speed = 7.2;
+                    } else if (state == 4) {
                         primary = vec3(1.00, 0.28, 0.35);
                         accent  = vec3(1.00, 0.62, 0.65);
                         speed = 0.0;
                     }
 
-                    // 1. Crisp physical-scale neon border (0.14 blocks) + corner L-brackets (1.6 blocks)
-                    float border = 1.0 - smoothstep(0.06, 0.14, minEdge);
-                    float bracket = (1.0 - smoothstep(0.14, 0.24, minEdge)) * step(max(bEdge.x, bEdge.y), 1.6);
+                    // Edit-ripple / activity boost temporarily accelerates scanline & brightens accents.
+                    float effSpeed = speed + boost * 4.5;
+
+                    // 1. Crisp physical-scale neon border + corner L-brackets
+                    float borderW = 0.13 + boost * 0.05;
+                    float border = 1.0 - smoothstep(0.05, borderW, minEdge);
+                    float bracketLen = min(1.8, min(faceBlocks.x, faceBlocks.y) * 0.45);
+                    float bracket = (1.0 - smoothstep(0.12, 0.24 + boost * 0.06, minEdge)) * step(maxEdge, bracketLen);
                     float frameMask = max(border, bracket);
 
                     // 2. Animated diagonal energy scanline sweep
-                    float scanPhase = fract((bPos.x * 0.14 + bPos.y * 0.22) - t * speed * 0.09);
-                    float scanWave = smoothstep(0.92, 0.985, scanPhase) * (1.0 - smoothstep(0.985, 1.0, scanPhase));
+                    float scanPhase = fract((bPos.x * 0.14 + bPos.y * 0.22) - t * effSpeed * 0.09);
+                    float scanWave = smoothstep(0.91 - boost * 0.05, 0.985, scanPhase)
+                            * (1.0 - smoothstep(0.985, 1.0, scanPhase));
 
                     // 3. Style-specific pattern (discard interior pixels so redstone stays 100% clear)
                     float pattern = 0.0;
                     if (style == 1) {
-                        // Field: hex lattice softly fading out 2.4 blocks from edges + subtle scanline on frame/corners
-                        float edgeBand = 1.0 - smoothstep(0.4, 2.6, minEdge);
+                        // Field: hex lattice softly tapering 2.4 blocks from edges + scanline ripple
+                        float edgeBand = 1.0 - smoothstep(0.4, 2.5 + boost * 1.4, minEdge);
                         float hexEdge = 1.0 - smoothstep(0.03, 0.08, nucHexGrid(bPos * 1.15));
                         float cornerGlow = (1.0 - smoothstep(0.0, 2.2, cornerDist)) * hexEdge;
-                        pattern = max(hexEdge * edgeBand * 0.72, cornerGlow) + scanWave * (0.35 + 0.65 * edgeBand);
+                        pattern = max(hexEdge * edgeBand * (0.68 + 0.32 * boost), cornerGlow)
+                                + scanWave * (0.30 + 0.70 * max(edgeBand, boost));
                     } else if (style == 2) {
                         // Frame: minimal glowing boundary edges only
-                        pattern = scanWave * frameMask * 0.5;
-                    } else {
+                        pattern = scanWave * max(frameMask * 0.6, boost * 0.85);
+                    } else if (style == 3) {
                         // Grid: crisp 1-block & 4-block blueprint grid across the entire face
                         vec2 g1 = abs(fract(bPos + 0.5) - 0.5);
                         float fine = 1.0 - smoothstep(0.025, 0.055, min(g1.x, g1.y));
                         vec2 g4 = abs(fract(bPos * 0.25 + 0.5) - 0.5);
                         float major = 1.0 - smoothstep(0.015, 0.035, min(g4.x, g4.y));
-                        pattern = max(fine * 0.45, major * 0.85) + scanWave * 0.45;
+                        pattern = max(fine * 0.45, major * 0.85) + scanWave * (0.45 + 0.4 * boost);
+                    } else if (style == 4) {
+                        // Corners: ultra-clean glowing L-brackets at the 8 corners only
+                        frameMask = bracket;
+                        pattern = scanWave * bracket * (0.5 + 0.5 * boost);
+                    } else {
+                        // Activity (style 5): pulsing dashed wireframe around currently ticking sub-region
+                        float dash = step(0.35, fract((bPos.x + bPos.y) * 0.65 - t * 0.45));
+                        float thinEdge = (1.0 - smoothstep(0.04, 0.11, minEdge)) * dash;
+                        float tickCross = (1.0 - smoothstep(0.02, 0.05, min(abs(fract(bPos.x * 0.5 + 0.5) - 0.5), abs(fract(bPos.y * 0.5 + 0.5) - 0.5)))) * 0.35 * boost;
+                        frameMask = max(bracket * 0.9, thinEdge);
+                        pattern = tickCross + scanWave * 0.65;
                     }
 
                     float mask = clamp(max(frameMask, pattern), 0.0, 1.0);
@@ -432,8 +457,9 @@ public final class NucleationPackServer {
                         discard;
                     }
 
-                    float pulse = 0.86 + 0.14 * sin(t * max(0.5, speed) + (bPos.x + bPos.y) * 0.45);
-                    vec3 rgb = mix(primary, accent, clamp(frameMask * 0.55 + scanWave * 0.85, 0.0, 1.0)) * pulse;
+                    float pulse = 0.85 + 0.15 * sin(t * max(0.5, effSpeed) + (bPos.x + bPos.y) * 0.45);
+                    vec3 highlight = mix(accent, vec3(1.0), boost * 0.55);
+                    vec3 rgb = mix(primary, highlight, clamp(frameMask * 0.50 + scanWave * 0.85 + boost * 0.45, 0.0, 1.0)) * pulse;
                     return vec4(rgb, 1.0);
                 }
 

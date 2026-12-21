@@ -53,6 +53,7 @@ public final class NucleationRegionManager {
         int visualSkipMask = NativeTickBridge.VISUAL_PRESET_ALL;
         int flushBudgetMs = 12;
         int shaderStyle = NucleationPackServer.STYLE_FIELD;
+        boolean shaderActivity = false;
     }
 
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
@@ -60,10 +61,16 @@ public final class NucleationRegionManager {
     private static final String REGIONS_FILENAME = "nucleation-regions.json";
 
     private static final Map<String, RegionEngine> REGIONS = new LinkedHashMap<>();
+    /** Zero-allocation snapshot array for hot per-block hooks (setBlock / scheduleTick). */
+    private static volatile RegionEngine[] REGION_ARRAY = new RegionEngine[0];
     private static final Map<UUID, WatchedContainer> WATCHED_CONTAINERS = new LinkedHashMap<>();
     private static final Set<UUID> HUD_SUBSCRIBERS = new HashSet<>();
     private static final ThreadLocal<Boolean> FLUSHING = ThreadLocal.withInitial(() -> Boolean.FALSE);
     private static long hudTickCounter = 0;
+
+    private static void rebuildRegionArray() {
+        REGION_ARRAY = REGIONS.values().toArray(RegionEngine[]::new);
+    }
 
     private NucleationRegionManager() {}
 
@@ -100,11 +107,13 @@ public final class NucleationRegionManager {
     }
 
     public static boolean isTickSuppressed(Level level, BlockPos pos) {
-        if (REGIONS.isEmpty() || level.isClientSide()) {
+        RegionEngine[] regions = REGION_ARRAY;
+        if (regions.length == 0 || level.isClientSide()) {
             return false;
         }
         ResourceKey<Level> dim = level.dimension();
-        for (RegionEngine region : REGIONS.values()) {
+        for (int i = 0; i < regions.length; i++) {
+            RegionEngine region = regions[i];
             if (region.getDimension().equals(dim) && region.contains(pos)) {
                 return true;
             }
@@ -113,11 +122,13 @@ public final class NucleationRegionManager {
     }
 
     public static boolean onPlayerUseBlock(ServerLevel level, BlockPos pos, BlockState clickedState) {
-        if (REGIONS.isEmpty()) {
+        RegionEngine[] regions = REGION_ARRAY;
+        if (regions.length == 0) {
             return false;
         }
         ResourceKey<Level> dim = level.dimension();
-        for (RegionEngine region : REGIONS.values()) {
+        for (int i = 0; i < regions.length; i++) {
+            RegionEngine region = regions[i];
             if (region.getDimension().equals(dim) && region.contains(pos)) {
                 return region.onPlayerUseBlock(level, pos, clickedState);
             }
@@ -130,7 +141,7 @@ public final class NucleationRegionManager {
      * inventory/crafter edits sync back to native while open and when closed.
      */
     public static void trackPlayerContainer(ServerPlayer player, ServerLevel level, BlockPos pos) {
-        if (REGIONS.isEmpty()) {
+        if (REGION_ARRAY.length == 0) {
             return;
         }
         WATCHED_CONTAINERS.put(player.getUUID(), new WatchedContainer(level.dimension(), pos.immutable()));
@@ -141,11 +152,13 @@ public final class NucleationRegionManager {
      * boundary halo so signals from vanilla blocks outside cross cleanly in.
      */
     public static void onExternalSetBlock(Level level, BlockPos pos, BlockState state) {
-        if (REGIONS.isEmpty() || level.isClientSide()) {
+        RegionEngine[] regions = REGION_ARRAY;
+        if (regions.length == 0 || level.isClientSide()) {
             return;
         }
         ResourceKey<Level> dim = level.dimension();
-        for (RegionEngine region : REGIONS.values()) {
+        for (int i = 0; i < regions.length; i++) {
+            RegionEngine region = regions[i];
             if (region.getDimension().equals(dim) && region.containsWithHalo(pos)) {
                 region.onExternalSetBlock(pos, state);
             }
@@ -166,6 +179,7 @@ public final class NucleationRegionManager {
         }
         RegionEngine engine = RegionEngine.bind(name, level, box);
         REGIONS.put(name, engine);
+        rebuildRegionArray();
         saveRegions(level.getServer());
         return engine;
     }
@@ -191,8 +205,10 @@ public final class NucleationRegionManager {
         int visualMask = old.getVisualSkipMask();
         int flushBudgetMs = old.getFlushBudgetMs();
         int shaderStyle = old.getShaderStyle();
+        boolean shaderActivity = old.isShaderActivityEnabled();
 
         REGIONS.remove(name);
+        rebuildRegionArray();
         old.unbind(level);
 
         RegionEngine fresh = RegionEngine.bind(name, level, box);
@@ -206,7 +222,9 @@ public final class NucleationRegionManager {
         fresh.setVisualSkipMask(visualMask);
         fresh.setFlushBudgetMs(flushBudgetMs);
         fresh.setShaderStyle(level, shaderStyle);
+        fresh.setShaderActivityEnabled(level, shaderActivity);
         REGIONS.put(name, fresh);
+        rebuildRegionArray();
         saveRegions(server);
         return fresh;
     }
@@ -214,6 +232,7 @@ public final class NucleationRegionManager {
     public static RegionEngine unbind(String name, MinecraftServer server) {
         RegionEngine removed = REGIONS.remove(name);
         if (removed != null) {
+            rebuildRegionArray();
             removed.unbind(server.getLevel(removed.getDimension()));
             saveRegions(server);
         }
@@ -223,6 +242,7 @@ public final class NucleationRegionManager {
     public static int unbindAll(MinecraftServer server) {
         List<RegionEngine> copy = new ArrayList<>(REGIONS.values());
         REGIONS.clear();
+        rebuildRegionArray();
         WATCHED_CONTAINERS.clear();
         for (RegionEngine r : copy) {
             r.unbind(server != null ? server.getLevel(r.getDimension()) : null);
@@ -318,6 +338,7 @@ public final class NucleationRegionManager {
             e.visualSkipMask = r.getVisualSkipMask();
             e.flushBudgetMs = r.getFlushBudgetMs();
             e.shaderStyle = r.getShaderStyle();
+            e.shaderActivity = r.isShaderActivityEnabled();
             list.add(e);
         }
         try {
@@ -379,6 +400,7 @@ public final class NucleationRegionManager {
                 engine.setVisualSkipMask(e.visualSkipMask);
                 engine.setFlushBudgetMs(e.flushBudgetMs);
                 engine.setShaderStyle(level, e.shaderStyle);
+                engine.setShaderActivityEnabled(level, e.shaderActivity);
                 REGIONS.put(e.name, engine);
                 restored++;
             } catch (Exception ex) {
@@ -387,38 +409,46 @@ public final class NucleationRegionManager {
             }
         }
         if (restored > 0) {
+            rebuildRegionArray();
             NucleationTickMod.LOGGER.info("[nucleation-tick] Restored {} persisted region(s) from {}",
                     restored, path.getFileName());
         }
     }
 
     public static void onServerTick(MinecraftServer server) {
-        if (REGIONS.isEmpty()) {
+        RegionEngine[] regions = REGION_ARRAY;
+        if (regions.length == 0) {
             return;
         }
+        hudTickCounter++;
 
-        // Sync any container currently open (or just closed) by a player inside a bound region.
+        // Sync any container currently open (every 2 ticks) or just closed (immediately).
         if (!WATCHED_CONTAINERS.isEmpty()) {
             Iterator<Map.Entry<UUID, WatchedContainer>> it = WATCHED_CONTAINERS.entrySet().iterator();
             while (it.hasNext()) {
                 Map.Entry<UUID, WatchedContainer> entry = it.next();
                 ServerPlayer player = server.getPlayerList().getPlayer(entry.getKey());
-                WatchedContainer wc = entry.getValue();
-                ServerLevel level = server.getLevel(wc.dimension());
-                if (level != null) {
-                    for (RegionEngine region : REGIONS.values()) {
-                        if (region.getDimension().equals(wc.dimension()) && region.contains(wc.pos())) {
-                            region.syncContainerFromLevel(level, wc.pos());
+                boolean closed = (player == null || player.containerMenu == player.inventoryMenu);
+                if (closed || (hudTickCounter & 1) == 0) {
+                    WatchedContainer wc = entry.getValue();
+                    ServerLevel level = server.getLevel(wc.dimension());
+                    if (level != null) {
+                        for (int i = 0; i < regions.length; i++) {
+                            RegionEngine region = regions[i];
+                            if (region.getDimension().equals(wc.dimension()) && region.contains(wc.pos())) {
+                                region.syncContainerFromLevel(level, wc.pos());
+                            }
                         }
                     }
                 }
-                if (player == null || player.containerMenu == player.inventoryMenu) {
+                if (closed) {
                     it.remove();
                 }
             }
         }
 
-        for (RegionEngine region : REGIONS.values()) {
+        for (int i = 0; i < regions.length; i++) {
+            RegionEngine region = regions[i];
             ServerLevel level = server.getLevel(region.getDimension());
             if (level == null) {
                 continue;
@@ -434,7 +464,6 @@ public final class NucleationRegionManager {
         }
 
         // Stream live ActionBar HUD updates every 4 ticks (5 Hz) to subscribed players.
-        hudTickCounter++;
         if (!HUD_SUBSCRIBERS.isEmpty() && (hudTickCounter & 3) == 0) {
             for (UUID playerId : new ArrayList<>(HUD_SUBSCRIBERS)) {
                 ServerPlayer player = server.getPlayerList().getPlayer(playerId);
@@ -455,6 +484,7 @@ public final class NucleationRegionManager {
         saveRegions(server);
         List<RegionEngine> copy = new ArrayList<>(REGIONS.values());
         REGIONS.clear();
+        rebuildRegionArray();
         WATCHED_CONTAINERS.clear();
         HUD_SUBSCRIBERS.clear();
         for (RegionEngine r : copy) {

@@ -98,13 +98,30 @@ public final class NucleationCommand {
                                 .then(Commands.argument("name", StringArgumentType.word())
                                         .suggests(REGION_SUGGESTIONS)
                                         .executes(ctx -> setShaderStyle(ctx, NucleationPackServer.STYLE_GRID, StringArgumentType.getString(ctx, "name")))))
+                        .then(Commands.literal("corners")
+                                .executes(ctx -> setShaderStyle(ctx, NucleationPackServer.STYLE_CORNERS, null))
+                                .then(Commands.argument("name", StringArgumentType.word())
+                                        .suggests(REGION_SUGGESTIONS)
+                                        .executes(ctx -> setShaderStyle(ctx, NucleationPackServer.STYLE_CORNERS, StringArgumentType.getString(ctx, "name")))))
                         .then(Commands.literal("off")
                                 .executes(ctx -> setShaderStyle(ctx, NucleationPackServer.STYLE_OFF, null))
                                 .then(Commands.argument("name", StringArgumentType.word())
                                         .suggests(REGION_SUGGESTIONS)
                                         .executes(ctx -> setShaderStyle(ctx, NucleationPackServer.STYLE_OFF, StringArgumentType.getString(ctx, "name")))))
+                        .then(Commands.literal("activity")
+                                .executes(ctx -> toggleShaderActivity(ctx, null, null))
+                                .then(Commands.argument("enabled", BoolArgumentType.bool())
+                                        .executes(ctx -> toggleShaderActivity(ctx, BoolArgumentType.getBool(ctx, "enabled"), null))
+                                        .then(Commands.argument("name", StringArgumentType.word())
+                                                .suggests(REGION_SUGGESTIONS)
+                                                .executes(ctx -> toggleShaderActivity(
+                                                        ctx,
+                                                        BoolArgumentType.getBool(ctx, "enabled"),
+                                                        StringArgumentType.getString(ctx, "name"))))))
                         .then(Commands.literal("pack")
                                 .executes(NucleationCommand::pushShaderPack)))
+                .then(Commands.literal("help")
+                        .executes(NucleationCommand::showHelp))
                 .then(Commands.literal("outline")
                         .executes(ctx -> outline(ctx, 10, null))
                         .then(Commands.argument("seconds", IntegerArgumentType.integer(1, 300))
@@ -220,6 +237,17 @@ public final class NucleationCommand {
                                 .suggests(REGION_SUGGESTIONS)
                                 .executes(ctx -> forceSync(ctx, StringArgumentType.getString(ctx, "name")))))
                 .then(Commands.literal("warp")
+                        .then(Commands.literal("idle")
+                                .executes(ctx -> warp(ctx, 100_000L, true, null))
+                                .then(Commands.argument("maxTicks", LongArgumentType.longArg(1, 10_000_000))
+                                        .executes(ctx -> warp(ctx, LongArgumentType.getLong(ctx, "maxTicks"), true, null))
+                                        .then(Commands.argument("name", StringArgumentType.word())
+                                                .suggests(REGION_SUGGESTIONS)
+                                                .executes(ctx -> warp(
+                                                        ctx,
+                                                        LongArgumentType.getLong(ctx, "maxTicks"),
+                                                        true,
+                                                        StringArgumentType.getString(ctx, "name"))))))
                         .then(Commands.literal("quiescent")
                                 .executes(ctx -> warp(ctx, 100_000L, true, null))
                                 .then(Commands.argument("maxTicks", LongArgumentType.longArg(1, 10_000_000))
@@ -334,15 +362,14 @@ public final class NucleationCommand {
             double ms = (System.nanoTime() - t0) / 1e6;
             ctx.getSource().sendSuccess(() -> Component.literal(String.format(
                     Locale.ROOT,
-                    "[Nucleation] Bound '%s' (%dx%dx%d = %,d cells + 1-block halo) in %.1f ms (rate=%d t/gt, JIT=%s, autocompile=%s, visual=%s).",
+                    "[Nucleation] Bound '%s' (%dx%dx%d = %,d blocks) in %.1f ms • Mode: %s • Speed: %d× • Visuals: %s",
                     region.getName(),
                     box.getXSpan(), box.getYSpan(), box.getZSpan(),
                     region.getVolume(),
                     ms,
+                    region.getLastStats().modeName(),
                     region.getRate(),
-                    region.isJitEnabled() ? "on" : "off",
-                    region.isAutocompileEnabled() ? "on" : "off",
-                    region.describeVisualMode()
+                    region.describeVisualModeFriendly()
             )), true);
             if (ctx.getSource().getPlayer() != null) {
                 sendInteractiveControls(ctx.getSource(), region);
@@ -367,9 +394,8 @@ public final class NucleationCommand {
             double ms = (System.nanoTime() - t0) / 1e6;
             ctx.getSource().sendSuccess(() -> Component.literal(String.format(
                     Locale.ROOT,
-                    "[Nucleation] Rebound '%s' from world in %.1f ms (tier=%s, autocompile=%s).",
-                    fresh.getName(), ms, fresh.getLastStats().tierName(),
-                    fresh.isAutocompileEnabled() ? "on" : "off"
+                    "[Nucleation] Reloaded '%s' from world in %.1f ms • Mode: %s",
+                    fresh.getName(), ms, fresh.getLastStats().modeName()
             )), true);
             return 1;
         } catch (RuntimeException e) {
@@ -428,49 +454,63 @@ public final class NucleationCommand {
         RegionEngine.StepStats st = r.getLastStats();
         double simMs = st.elapsedNs() / 1e6;
         double flushMs = r.getLastFlushNs() / 1e6;
-        double tps = st.elapsedNs() > 0 ? (st.ticksRun() * 1e9 / st.elapsedNs()) : 0.0;
+        double tps = st.elapsedNs() > 0 && st.ticksRun() > 0 ? (st.ticksRun() * 1e9 / st.elapsedNs()) : 0.0;
         String refusal = r.getRefusal();
         String warpInfo = r.isWarpActive()
-                ? String.format(Locale.ROOT, " [WARPING %,d/%,d]",
+                ? String.format(Locale.ROOT, " • Warping %,d/%,d",
                         r.getWarpExecutedTicks(), r.getWarpRequestedTicks())
                 : "";
         int overflow = r.getPendingOverflowBlocks();
         String overflowInfo = overflow > 0 ? " (+" + overflow + " queued)" : "";
-        String cpInfo = r.hasCheckpoint() ? " | cp=t" + r.getCheckpointTick() : "";
+        String cpInfo = r.hasCheckpoint() ? " • Saved @ tick " + r.getCheckpointTick() : "";
         ChatFormatting tierColor = switch (st.tier()) {
             case 2 -> ChatFormatting.AQUA;
             case 1 -> ChatFormatting.LIGHT_PURPLE;
             default -> ChatFormatting.GOLD;
         };
-        MutableComponent summary = Component.literal("[Nucleation] ").withStyle(ChatFormatting.GRAY)
-                .append(Component.literal("'" + r.getName() + "' ").withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
+        String speedText = r.isPaused()
+                ? "Paused"
+                : (r.getRate() == 1
+                        ? "1× (20 TPS)"
+                        : String.format(Locale.ROOT, "%d× (%,.0f TPS)", r.getRate(), tps > 0 ? tps : r.getRate() * 20.0));
+
+        String techHover = String.format(
+                Locale.ROOT,
+                "%s\nSim step: %.2f ms (%,.0f TPS)\nVisual flush: %.2f ms (%d updates%s, budget %dms)\nTotal simulated: %,d ticks\nNative code: %,d B • Plans: %d • Auto-optimize: %s",
+                st.technicalTierName(),
+                simMs,
+                tps,
+                flushMs,
+                r.getLastBlockDeltas(),
+                overflowInfo,
+                r.getFlushBudgetMs(),
+                st.totalTicks(),
+                st.jitCodeBytes(),
+                st.compiledCompiles(),
+                r.isAutocompileEnabled() ? "on" : "off"
+        );
+
+        MutableComponent modeBadge = Component.literal(st.modeName()).withStyle(s -> s
+                .withColor(tierColor)
+                .withBold(true)
+                .withHoverEvent(new HoverEvent.ShowText(Component.literal(techHover))));
+
+        MutableComponent summary = Component.literal("⚡ ").withStyle(tierColor)
+                .append(Component.literal(r.getName()).withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
                 .append(Component.literal(String.format(
-                        Locale.ROOT, "%dx%dx%d | tier=",
+                        Locale.ROOT, "  %dx%dx%d  •  ",
                         r.getBox().getXSpan(), r.getBox().getYSpan(), r.getBox().getZSpan()
                 )).withStyle(ChatFormatting.GRAY))
-                .append(Component.literal(st.tierName()).withStyle(tierColor, ChatFormatting.BOLD))
-                .append(Component.literal(String.format(
-                        Locale.ROOT,
-                        " | rate=%d t/gt%s%s | visual=%s | flush=every %d gt (%.2f ms, %d Δblk%s, budget=%dms) | total=%,d t | sim=%.2f ms (%,.0f TPS) | JIT=%s (%d B) | plans=%d | auto=%s%s%s",
-                        r.getRate(),
-                        r.isPaused() ? " [PAUSED]" : "",
-                        warpInfo,
-                        r.describeVisualMode(),
-                        r.getFlushInterval(),
-                        flushMs,
-                        r.getLastBlockDeltas(),
-                        overflowInfo,
-                        r.getFlushBudgetMs(),
-                        st.totalTicks(),
-                        simMs,
-                        tps,
-                        r.isJitEnabled() ? "on" : "off",
-                        st.jitCodeBytes(),
-                        st.compiledCompiles(),
-                        r.isAutocompileEnabled() ? "on" : "off",
-                        cpInfo,
-                        refusal != null ? " | REFUSAL: " + refusal : ""
-                )).withStyle(ChatFormatting.GRAY));
+                .append(modeBadge)
+                .append(Component.literal("  •  ").withStyle(ChatFormatting.DARK_GRAY))
+                .append(Component.literal(speedText).withStyle(r.isPaused() ? ChatFormatting.RED : ChatFormatting.GREEN))
+                .append(Component.literal(warpInfo).withStyle(ChatFormatting.LIGHT_PURPLE))
+                .append(Component.literal("  •  Visuals: " + r.describeVisualModeFriendly()
+                        + "  •  Shader: " + r.getShaderStyleName()
+                        + (r.isShaderActivityEnabled() ? "+activity" : "")
+                        + cpInfo
+                        + (refusal != null ? "  •  Warning: " + refusal : "")
+                ).withStyle(ChatFormatting.GRAY));
         src.sendSuccess(() -> summary, false);
         if (src.getPlayer() != null) {
             sendInteractiveControls(src, r);
@@ -479,60 +519,106 @@ public final class NucleationCommand {
 
     private static void sendInteractiveControls(CommandSourceStack src, RegionEngine r) {
         String n = r.getName();
-        MutableComponent row1 = Component.literal("  Controls: ").withStyle(ChatFormatting.DARK_GRAY);
+        MutableComponent row1 = Component.literal("  Speed: ").withStyle(ChatFormatting.DARK_GRAY);
         if (r.isPaused()) {
             row1.append(button("Resume", "/nuc resume " + n, "Resume ticking '" + n + "'", ChatFormatting.GREEN));
         } else {
             row1.append(button("Pause", "/nuc pause " + n, "Pause ticking '" + n + "'", ChatFormatting.YELLOW));
         }
         row1.append(Component.literal(" "))
-                .append(button("+1t", "/nuc step 1 " + n, "Step 1 game tick (pauses region)", ChatFormatting.AQUA))
+                .append(button("+1t", "/nuc step 1 " + n, "Advance 1 game tick (pauses region)", ChatFormatting.AQUA))
                 .append(Component.literal(" "))
-                .append(button("+10t", "/nuc step 10 " + n, "Step 10 game ticks", ChatFormatting.AQUA))
+                .append(button("+10t", "/nuc step 10 " + n, "Advance 10 game ticks", ChatFormatting.AQUA))
                 .append(Component.literal(" "))
-                .append(button("1x", "/nuc rate 1 " + n, "Set rate to 1x (20 TPS)", ChatFormatting.WHITE))
+                .append(button("1×", "/nuc rate 1 " + n, "Vanilla speed (20 TPS)", ChatFormatting.WHITE))
                 .append(Component.literal(" "))
-                .append(button("10x", "/nuc rate 10 " + n, "Set rate to 10x (200 TPS)", ChatFormatting.WHITE))
+                .append(button("10×", "/nuc rate 10 " + n, "10× speed (200 TPS)", ChatFormatting.WHITE))
                 .append(Component.literal(" "))
-                .append(button("100x", "/nuc rate 100 " + n, "Set rate to 100x (2,000 TPS)", ChatFormatting.WHITE))
+                .append(button("100×", "/nuc rate 100 " + n, "100× speed (2,000 TPS)", ChatFormatting.WHITE))
                 .append(Component.literal(" "))
-                .append(button("Warp 1k", "/nuc warp 1000 " + n, "Async warp 1,000 ticks", ChatFormatting.LIGHT_PURPLE));
+                .append(button("Warp 1k", "/nuc warp 1000 " + n, "Fast-forward 1,000 ticks in background", ChatFormatting.LIGHT_PURPLE));
 
-        MutableComponent row2 = Component.literal("  Tools:    ").withStyle(ChatFormatting.DARK_GRAY)
-                .append(button("Save", "/nuc checkpoint " + n, "Save full-state checkpoint (blocks, shulkers, ticks)", ChatFormatting.GREEN))
+        String nextVis = nextVisualMode(r.describeVisualMode());
+        MutableComponent row2 = Component.literal("  Tools: ").withStyle(ChatFormatting.DARK_GRAY)
+                .append(button("Save", "/nuc checkpoint " + n, "Save snapshot (blocks, containers, pending ticks)", ChatFormatting.GREEN))
                 .append(Component.literal(" "))
-                .append(button("Rewind", "/nuc rewind " + n, "Instantly rewind to last checkpoint", ChatFormatting.GOLD))
+                .append(button("Rewind", "/nuc rewind " + n, "Rewind back to last saved snapshot", ChatFormatting.GOLD))
                 .append(Component.literal(" "))
-                .append(button("nodust", "/nuc visual nodust " + n, "Skip dust visuals (100% exact sim)", ChatFormatting.AQUA))
-                .append(Component.literal(" "))
-                .append(button("all", "/nuc visual all " + n, "Show all block visuals", ChatFormatting.GRAY))
-                .append(Component.literal(" "))
-                .append(button("Sync", "/nuc sync " + n, "Flush deferred visual changes now", ChatFormatting.WHITE))
-                .append(Component.literal(" "))
-                .append(button("Outline", "/nuc outline 15 " + n, "Show 3D tier-colored particle boundary (15s)", ChatFormatting.LIGHT_PURPLE))
+                .append(button(
+                        "Visuals:" + r.describeVisualModeFriendly(),
+                        "/nuc visual " + nextVis + " " + n,
+                        "Cycle visual filter (All -> No Dust -> Displays -> Maps Only). Simulation stays 100% vanilla-exact.",
+                        ChatFormatting.AQUA
+                ))
                 .append(Component.literal(" "))
                 .append(button(
                         "Shader:" + r.getShaderStyleName(),
                         "/nuc shader " + nextShaderStyle(r.getShaderStyle()) + " " + n,
-                        "Cycle GLSL containment shader (field -> frame -> grid -> off)",
+                        "Cycle region shader (field -> frame -> grid -> corners -> off)",
                         ChatFormatting.AQUA
+                ))
+                .append(Component.literal(" "))
+                .append(button(
+                        r.isShaderActivityEnabled() ? "Activity:on" : "Activity:off",
+                        "/nuc shader activity " + (!r.isShaderActivityEnabled()) + " " + n,
+                        "Toggle pulsing shader box around currently active ticking blocks",
+                        r.isShaderActivityEnabled() ? ChatFormatting.GREEN : ChatFormatting.GRAY
                 ))
                 .append(Component.literal(" "))
                 .append(button("HUD", "/nuc hud", "Toggle live ActionBar HUD", ChatFormatting.YELLOW))
                 .append(Component.literal(" "))
-                .append(button("Unbind", "/nuc unbind " + n, "Sync and return region to vanilla", ChatFormatting.RED));
+                .append(button("Unbind", "/nuc unbind " + n, "Sync all blocks and return region to vanilla", ChatFormatting.RED));
 
         src.sendSuccess(() -> row1, false);
         src.sendSuccess(() -> row2, false);
+    }
+
+    private static String nextVisualMode(String current) {
+        return switch (current) {
+            case "all" -> "nodust";
+            case "nodust" -> "display";
+            case "display" -> "map";
+            default -> "all";
+        };
     }
 
     private static String nextShaderStyle(int current) {
         return switch (current) {
             case NucleationPackServer.STYLE_FIELD -> "frame";
             case NucleationPackServer.STYLE_FRAME -> "grid";
-            case NucleationPackServer.STYLE_GRID -> "off";
+            case NucleationPackServer.STYLE_GRID -> "corners";
+            case NucleationPackServer.STYLE_CORNERS -> "off";
             default -> "field";
         };
+    }
+
+    private static int toggleShaderActivity(CommandContext<CommandSourceStack> ctx, Boolean explicit, String name) {
+        RegionEngine r = resolve(ctx, name);
+        if (r == null) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] No matching region found."));
+            return 0;
+        }
+        boolean next = explicit != null ? explicit : !r.isShaderActivityEnabled();
+        ServerLevel level = ctx.getSource().getServer().getLevel(r.getDimension());
+        r.setShaderActivityEnabled(level, next);
+        NucleationRegionManager.saveRegions(ctx.getSource().getServer());
+        ctx.getSource().sendSuccess(() -> Component.literal(
+                "[Nucleation] Live ticking-activity highlight on '" + r.getName() + "' "
+                        + (next ? "enabled." : "disabled.")), false);
+        return 1;
+    }
+
+    private static int showHelp(CommandContext<CommandSourceStack> ctx) {
+        ctx.getSource().sendSuccess(() -> Component.literal("⚡ Nucleation Quick Guide").withStyle(ChatFormatting.AQUA, ChatFormatting.BOLD), false);
+        ctx.getSource().sendSuccess(() -> Component.literal("  /nuc bind <name>        - Accelerate your WorldEdit selection").withStyle(ChatFormatting.GRAY), false);
+        ctx.getSource().sendSuccess(() -> Component.literal("  /nuc rate <1..100000>   - Set speed multiplier (e.g. 10 = 10× vanilla)").withStyle(ChatFormatting.GRAY), false);
+        ctx.getSource().sendSuccess(() -> Component.literal("  /nuc warp <ticks|idle>  - Fast-forward in background (server stays 20 TPS)").withStyle(ChatFormatting.GRAY), false);
+        ctx.getSource().sendSuccess(() -> Component.literal("  /nuc step [ticks]       - Single-step while paused for debugging").withStyle(ChatFormatting.GRAY), false);
+        ctx.getSource().sendSuccess(() -> Component.literal("  /nuc save / rewind      - Instant state snapshot & restore").withStyle(ChatFormatting.GRAY), false);
+        ctx.getSource().sendSuccess(() -> Component.literal("  /nuc visual <all|nodust|display|map> - Skip heavy visual updates (sim stays exact)").withStyle(ChatFormatting.GRAY), false);
+        ctx.getSource().sendSuccess(() -> Component.literal("  /nuc shader <field|frame|grid|corners|activity|off|pack> - Region visual overlay").withStyle(ChatFormatting.GRAY), false);
+        ctx.getSource().sendSuccess(() -> Component.literal("  /nuc hud                - Toggle live ActionBar status").withStyle(ChatFormatting.GRAY), false);
+        return 1;
     }
 
     private static int setShaderStyle(CommandContext<CommandSourceStack> ctx, int style, String name) {
@@ -613,9 +699,8 @@ public final class NucleationCommand {
         NucleationRegionManager.saveRegions(ctx.getSource().getServer());
         ctx.getSource().sendSuccess(() -> Component.literal(String.format(
                 Locale.ROOT,
-                "[Nucleation] Stepped '%s' by %,d tick(s) (total=%,d t, tier=%s, %.2f ms, %d Δblk, paused).",
-                r.getName(), st.ticksRun(), st.totalTicks(), st.tierName(),
-                st.elapsedNs() / 1e6, r.getLastBlockDeltas()
+                "[Nucleation] Stepped '%s' by %,d tick(s) (tick %,d • %s • %d updates, paused).",
+                r.getName(), st.ticksRun(), st.totalTicks(), st.modeName(), r.getLastBlockDeltas()
         )), false);
         return 1;
     }
@@ -654,7 +739,7 @@ public final class NucleationCommand {
             double ms = (System.nanoTime() - t0) / 1e6;
             ctx.getSource().sendSuccess(() -> Component.literal(String.format(
                     Locale.ROOT,
-                    "[Nucleation] Rewound '%s' back to checkpoint tick %,d (%.2f ms, %d Δblk restored).",
+                    "[Nucleation] Rewound '%s' back to tick %,d in %.1f ms (%d blocks restored).",
                     r.getName(), tick, ms, r.getLastBlockDeltas()
             )), true);
             return 1;
@@ -672,11 +757,10 @@ public final class NucleationCommand {
         }
         r.setRate(rate);
         NucleationRegionManager.saveRegions(ctx.getSource().getServer());
-        String mode = rate > 8 ? "async worker" : "inline";
         ctx.getSource().sendSuccess(() -> Component.literal(String.format(
                 Locale.ROOT,
-                "[Nucleation] Region '%s' rate set to %d ticks/server-tick (target %,d TPS, %s).",
-                r.getName(), rate, rate * 20L, mode
+                "[Nucleation] '%s' speed set to %d× (target %,d TPS).",
+                r.getName(), rate, rate * 20L
         )), true);
         return 1;
     }
@@ -795,10 +879,10 @@ public final class NucleationCommand {
         r.startAsyncWarp(ticks, quiescent, initiator, msg -> src.sendSuccess(() -> Component.literal(msg), true));
         src.sendSuccess(() -> Component.literal(String.format(
                 Locale.ROOT,
-                "[Nucleation] Started async warp on '%s' for up to %,d ticks%s (server stays at 20 TPS; /nuc stop to cancel).",
+                "[Nucleation] Warping '%s' for up to %,d ticks%s (server stays at 20 TPS; /nuc stop to cancel).",
                 r.getName(),
                 ticks,
-                quiescent ? " (until quiescent)" : ""
+                quiescent ? " until settled" : ""
         )), true);
         return 1;
     }
@@ -841,7 +925,7 @@ public final class NucleationCommand {
         r.setJitEnabled(enabled);
         NucleationRegionManager.saveRegions(ctx.getSource().getServer());
         ctx.getSource().sendSuccess(() -> Component.literal(
-                "[Nucleation] Region '" + r.getName() + "' Cranelift JIT " + (enabled ? "enabled." : "disabled.")), true);
+                "[Nucleation] Turbo mode on '" + r.getName() + "' " + (enabled ? "enabled." : "disabled.")), true);
         return 1;
     }
 
@@ -867,7 +951,7 @@ public final class NucleationCommand {
         r.setAutocompile(enabled);
         NucleationRegionManager.saveRegions(ctx.getSource().getServer());
         ctx.getSource().sendSuccess(() -> Component.literal(
-                "[Nucleation] Region '" + r.getName() + "' live autocompile " + (enabled ? "enabled." : "disabled.")), true);
+                "[Nucleation] Auto-optimize on '" + r.getName() + "' " + (enabled ? "enabled." : "disabled.")), true);
         return 1;
     }
 
