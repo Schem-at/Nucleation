@@ -110,6 +110,16 @@ pub struct World {
     pub(crate) creaking_hearts: std::collections::HashMap<Pos, (u32, u8)>,
     /// Ceiling on [`World::grow_to_include`]; see [`DEFAULT_GROWTH_LIMIT`].
     growth_limit: u64,
+    /// Optional 256-cell dirty-page bitset (`1` bit per 256 flat `states` cells)
+    /// enabled by incremental delta consumers like the Fabric JNI backend.
+    /// Empty when disabled (zero memory / zero work for normal callers).
+    dirty_pages: Vec<u64>,
+    /// Set when `grow_to_include` reallocates `states` so dirty-page consumers
+    /// fall back to one full scan and re-sync.
+    dirty_full_rescan: bool,
+    /// Positions whose `comparator_out` changed since the last drain (populated
+    /// only when dirty tracking is enabled).
+    dirty_comparators: Vec<Pos>,
 }
 
 impl PartialEq for World {
@@ -184,7 +194,92 @@ impl World {
             growth_limit: DEFAULT_GROWTH_LIMIT,
             jukebox_ticks: Default::default(),
             creaking_hearts: Default::default(),
+            dirty_pages: Vec::new(),
+            dirty_full_rescan: false,
+            dirty_comparators: Vec::new(),
         }
+    }
+
+    /// Enable opt-in 256-cell dirty-page bitset tracking so external delta
+    /// consumers (such as the Fabric server backend) can diff multi-million-cell
+    /// worlds in microseconds instead of scanning every cell.
+    pub fn enable_dirty_tracking(&mut self) {
+        let pages = (self.states.len() + 255) >> 8;
+        let words = (pages + 63) >> 6;
+        self.dirty_pages.clear();
+        self.dirty_pages.resize(words, 0);
+        self.dirty_full_rescan = false;
+        self.dirty_comparators.clear();
+    }
+
+    #[inline(always)]
+    pub(crate) fn mark_dirty_comparator(&mut self, pos: Pos) {
+        if !self.dirty_pages.is_empty() {
+            self.dirty_comparators.push(pos);
+        }
+    }
+
+    /// Drain comparator positions whose `OutputSignal` changed since the last call.
+    pub fn drain_dirty_comparators(&mut self, out: &mut Vec<Pos>) {
+        out.append(&mut self.dirty_comparators);
+    }
+
+    #[inline(always)]
+    fn mark_dirty_index(&mut self, index: usize) {
+        if !self.dirty_pages.is_empty() {
+            let word = index >> 14;
+            if let Some(slot) = self.dirty_pages.get_mut(word) {
+                *slot |= 1u64 << ((index >> 8) & 63);
+            }
+        }
+    }
+
+    /// Drain all dirty 256-cell page indices (`page_idx`, covering flat world
+    /// indices `page_idx * 256 .. (page_idx + 1) * 256`).
+    ///
+    /// Returns `true` if a full rescan is required (e.g. after `grow_to_include`).
+    pub fn drain_dirty_pages(&mut self, mut visit: impl FnMut(usize)) -> bool {
+        if self.dirty_full_rescan {
+            self.dirty_full_rescan = false;
+            self.dirty_pages.fill(0);
+            return true;
+        }
+        for (wi, word) in self.dirty_pages.iter_mut().enumerate() {
+            let mut w = *word;
+            if w == 0 {
+                continue;
+            }
+            *word = 0;
+            let base_page = wi << 6;
+            while w != 0 {
+                let tz = w.trailing_zeros() as usize;
+                visit(base_page + tz);
+                w &= w - 1;
+            }
+        }
+        false
+    }
+
+    /// Direct read-only view of the flat `StateId` buffer (`y * sx * sz + z * sx + x`
+    /// relative to `bounds().min`).
+    #[inline]
+    pub fn states_slice(&self) -> &[StateId] {
+        &self.states
+    }
+
+    /// Convert a flat index in [`World::states_slice`] back to its [`Pos`].
+    #[inline]
+    pub fn pos_of_flat_index(&self, index: usize) -> Pos {
+        let y = index / self.layer_stride;
+        let rem = index - y * self.layer_stride;
+        let row = self.size[0] as usize;
+        let z = rem / row;
+        let x = rem - z * row;
+        Pos::new(
+            self.bounds.min.x + x as i32,
+            self.bounds.min.y + y as i32,
+            self.bounds.min.z + z as i32,
+        )
     }
 
     #[inline(always)]
@@ -376,6 +471,13 @@ impl World {
         self.layer_stride = self.size[0] as usize * self.size[2] as usize;
         self.bounds = grown;
         self.states = states;
+        if !self.dirty_pages.is_empty() {
+            let pages = (self.states.len() + 255) >> 8;
+            let words = (pages + 63) >> 6;
+            self.dirty_pages.clear();
+            self.dirty_pages.resize(words, 0);
+            self.dirty_full_rescan = true;
+        }
         self.bump_gen();
         #[cfg(feature = "live-wire-plans")]
         {
@@ -556,6 +658,7 @@ impl World {
         let previous = self.states[index];
         self.states[index] = state;
         if previous != state {
+            self.mark_dirty_index(index);
             self.bump_gen();
             #[cfg(feature = "live-wire-plans")]
             {
@@ -578,6 +681,7 @@ impl World {
                 return None;
             }
             self.states[index] = state;
+            self.mark_dirty_index(index);
             self.bump_gen();
             #[cfg(feature = "live-wire-plans")]
             {
@@ -595,6 +699,7 @@ impl World {
             return None;
         }
         self.states[index] = state;
+        self.mark_dirty_index(index);
         self.bump_gen();
         #[cfg(feature = "live-wire-plans")]
         {
@@ -615,6 +720,7 @@ impl World {
             return None;
         }
         self.states[index] = state;
+        self.mark_dirty_index(index);
         self.bump_state_gen();
         #[cfg(feature = "live-wire-plans")]
         {
@@ -710,9 +816,9 @@ impl World {
 
     #[cfg(feature = "live-wire-plans")]
     #[inline]
-    pub(crate) fn raw_states_mut(&mut self) -> &mut [StateId] {
+    pub(crate) fn raw_states_and_dirty_mut(&mut self) -> (&mut [StateId], &mut [u64], &mut Vec<Pos>) {
         self.bump_gen();
-        &mut self.states
+        (&mut self.states, &mut self.dirty_pages, &mut self.dirty_comparators)
     }
 
     #[cfg(feature = "live-wire-plans")]

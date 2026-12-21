@@ -1072,6 +1072,7 @@ impl Simulation {
         #[cfg(feature = "live-wire-plans")]
         self.flush_and_drop_compiled();
         self.comparator_out.insert(pos, strength);
+        self.world.mark_dirty_comparator(pos);
         self.world.bump_gen();
     }
 

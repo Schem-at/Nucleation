@@ -21,6 +21,18 @@ public final class NativeTickBridge {
     /** Fixed 96-byte response header (12 little-endian / native-order i64s). */
     public static final int BUFFER_HEADER_BYTES = 12 * 8;
 
+    /** Visual filter bitflags (simulation remains 100% vanilla tick-exact). */
+    public static final int VISUAL_SKIP_WIRE = 1 << 0;
+    public static final int VISUAL_SKIP_DIODES = 1 << 1;
+    public static final int VISUAL_SKIP_TORCHES = 1 << 2;
+    public static final int VISUAL_SKIP_INTERNAL = 1 << 3;
+    public static final int VISUAL_MAP_ONLY = 1 << 4;
+    public static final int VISUAL_PRESET_ALL = 0;
+    public static final int VISUAL_PRESET_NODUST = VISUAL_SKIP_WIRE;
+    public static final int VISUAL_PRESET_DISPLAY =
+            VISUAL_SKIP_WIRE | VISUAL_SKIP_DIODES | VISUAL_SKIP_TORCHES | VISUAL_SKIP_INTERNAL;
+    public static final int VISUAL_PRESET_MAP = VISUAL_MAP_ONLY;
+
     private static volatile boolean loaded = false;
     private static volatile String loadError = null;
     private static volatile String loadedFrom = null;
@@ -147,8 +159,11 @@ public final class NativeTickBridge {
             long ticks,
             boolean stopOnQuiescent,
             boolean drainDeltas,
+            boolean forceFullSync,
             ByteBuffer outDirectBuffer
     );
+
+    public static native void nativeSetVisualSkipMask(long handle, int mask);
 
     /**
      * Step-only call for background worker slices (no delta draining).

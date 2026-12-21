@@ -1006,6 +1006,7 @@ impl Jukebox {
         }
         ctx.world.jukebox_ticks.insert(pos, seconds * 20 + 20);
         ctx.comparator_out.insert(pos, 15);
+        ctx.world.mark_dirty_comparator(pos);
         ctx.world.bump_gen();
         ctx.update_neighbors_at(pos);
     }
@@ -1013,6 +1014,7 @@ impl Jukebox {
     fn stop(ctx: &mut TickCtx<'_>, pos: Pos) {
         ctx.world.jukebox_ticks.remove(&pos);
         ctx.comparator_out.remove(&pos);
+        ctx.world.mark_dirty_comparator(pos);
         ctx.world.bump_gen();
         ctx.update_neighbors_at(pos);
     }

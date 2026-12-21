@@ -195,6 +195,7 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeSt
     ticks: jlong,
     stop_on_quiescent: jboolean,
     drain_deltas: jboolean,
+    force_full_sync: jboolean,
     out_buffer: JByteBuffer<'local>,
 ) -> jint {
     if handle == 0 {
@@ -221,9 +222,27 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeSt
         ticks.max(0) as u64,
         stop_on_quiescent == JNI_TRUE,
         drain_deltas == JNI_TRUE,
+        force_full_sync == JNI_TRUE,
         slice,
     );
     needed.min(i32::MAX as usize) as jint
+}
+
+/// Set the visual block-class skip mask (`VISUAL_SKIP_*` / `VISUAL_MAP_ONLY`).
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeSetVisualSkipMask<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    mask: jint,
+) {
+    if handle == 0 {
+        return;
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    engine.set_visual_skip_mask(mask as u32);
 }
 
 /// Step-only fast path for background worker slices (zero delta draining, zero allocations).

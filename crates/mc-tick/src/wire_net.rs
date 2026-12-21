@@ -895,7 +895,8 @@ pub(crate) fn try_collapse(
     net_table.powers.resize(n, 0);
 
     let info = &net_table.info;
-    let states = ctx.world.raw_states_mut();
+    let (states, dirty_pages, _) = ctx.world.raw_states_and_dirty_mut();
+    let track_dirty = !dirty_pages.is_empty();
 
     // 1. Evaluate pre-resolved external source pins and propagate settled levels in O(N).
     if net.ext_pins.is_empty() {
@@ -984,6 +985,9 @@ pub(crate) fn try_collapse(
         if new_p != old_p {
             let new_state = rules.wire_state_by_code(new_p, cell.shape_code);
             states[cell.world_idx] = new_state;
+            if track_dirty {
+                dirty_pages[cell.world_idx >> 14] |= 1u64 << ((cell.world_idx >> 8) & 63);
+            }
             any_changed = true;
             if small_net {
                 changed_mask |= 1u64 << i;

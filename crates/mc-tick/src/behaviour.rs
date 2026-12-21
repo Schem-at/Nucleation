@@ -1337,6 +1337,7 @@ impl<'a> TickCtx<'a> {
     /// Remember the output strength a comparator at `pos` is now emitting.
     pub fn store_comparator_output(&mut self, pos: Pos, strength: u8) {
         self.comparator_out.insert(pos, strength);
+        self.world.mark_dirty_comparator(pos);
         self.world.bump_gen();
     }
 

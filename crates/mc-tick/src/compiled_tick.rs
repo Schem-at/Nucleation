@@ -2831,7 +2831,8 @@ impl CompiledTickEngine {
         if self.dirty_nodes.is_empty() && self.dirty_nets.is_empty() {
             return;
         }
-        let states = world.raw_states_mut();
+        let (states, dirty_pages, dirty_comps) = world.raw_states_and_dirty_mut();
+        let track_dirty = !dirty_pages.is_empty();
         let mut mutated_topology = false;
         for &nid in &self.dirty_nodes {
             let i = nid as usize;
@@ -2852,6 +2853,9 @@ impl CompiledTickEngine {
                 }
                 NodeKind::Comparator { states: pair, .. } => {
                     comparator_out.insert(node.pos, self.power[i]);
+                    if track_dirty {
+                        dirty_comps.push(node.pos);
+                    }
                     pair.get(on)
                 }
                 NodeKind::Torch { states: pair, .. }
@@ -2865,6 +2869,9 @@ impl CompiledTickEngine {
                 NodeKind::WireProxy { .. } | NodeKind::Boundary => continue,
             };
             states[node.world_idx] = new_state;
+            if track_dirty {
+                dirty_pages[node.world_idx >> 14] |= 1u64 << ((node.world_idx >> 8) & 63);
+            }
         }
         self.dirty_nodes.clear();
 
@@ -2902,6 +2909,9 @@ impl CompiledTickEngine {
                         mutated_topology = true;
                     }
                     states[dc.world_idx] = self.rules.wire_state_by_code(best, dc.shape_code);
+                    if track_dirty {
+                        dirty_pages[dc.world_idx >> 14] |= 1u64 << ((dc.world_idx >> 8) & 63);
+                    }
                 }
             }
         }

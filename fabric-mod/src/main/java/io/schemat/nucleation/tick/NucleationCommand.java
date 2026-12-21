@@ -17,8 +17,8 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
 
 /**
- * {@code /nucleation} command suite for binding, warping, and inspecting
- * regions accelerated by {@code mc-tick} + Cranelift JIT.
+ * {@code /nucleation} command suite for binding, warping, visual-class filtering,
+ * and inspecting regions accelerated by {@code mc-tick} + Cranelift JIT.
  */
 public final class NucleationCommand {
     private NucleationCommand() {}
@@ -66,6 +66,50 @@ public final class NucleationCommand {
                                                         ctx,
                                                         IntegerArgumentType.getInteger(ctx, "serverTickInterval"),
                                                         StringArgumentType.getString(ctx, "name"))))))
+                        .then(Commands.literal("budget")
+                                .then(Commands.argument("maxFlushMs", IntegerArgumentType.integer(0, 1000))
+                                        .executes(ctx -> setFlushBudget(
+                                                ctx, IntegerArgumentType.getInteger(ctx, "maxFlushMs"), null))
+                                        .then(Commands.argument("name", StringArgumentType.word())
+                                                .executes(ctx -> setFlushBudget(
+                                                        ctx,
+                                                        IntegerArgumentType.getInteger(ctx, "maxFlushMs"),
+                                                        StringArgumentType.getString(ctx, "name"))))))
+                        .then(Commands.literal("visual")
+                                .then(Commands.literal("all")
+                                        .executes(ctx -> setVisualPreset(ctx, NativeTickBridge.VISUAL_PRESET_ALL, "all", null))
+                                        .then(Commands.argument("name", StringArgumentType.word())
+                                                .executes(ctx -> setVisualPreset(ctx, NativeTickBridge.VISUAL_PRESET_ALL, "all", StringArgumentType.getString(ctx, "name")))))
+                                .then(Commands.literal("nodust")
+                                        .executes(ctx -> setVisualPreset(ctx, NativeTickBridge.VISUAL_PRESET_NODUST, "nodust", null))
+                                        .then(Commands.argument("name", StringArgumentType.word())
+                                                .executes(ctx -> setVisualPreset(ctx, NativeTickBridge.VISUAL_PRESET_NODUST, "nodust", StringArgumentType.getString(ctx, "name")))))
+                                .then(Commands.literal("display")
+                                        .executes(ctx -> setVisualPreset(ctx, NativeTickBridge.VISUAL_PRESET_DISPLAY, "display", null))
+                                        .then(Commands.argument("name", StringArgumentType.word())
+                                                .executes(ctx -> setVisualPreset(ctx, NativeTickBridge.VISUAL_PRESET_DISPLAY, "display", StringArgumentType.getString(ctx, "name")))))
+                                .then(Commands.literal("map")
+                                        .executes(ctx -> setVisualPreset(ctx, NativeTickBridge.VISUAL_PRESET_MAP, "map", null))
+                                        .then(Commands.argument("name", StringArgumentType.word())
+                                                .executes(ctx -> setVisualPreset(ctx, NativeTickBridge.VISUAL_PRESET_MAP, "map", StringArgumentType.getString(ctx, "name")))))
+                                .then(Commands.literal("skip")
+                                        .then(Commands.argument("blockClass", StringArgumentType.word())
+                                                .then(Commands.argument("enabled", BoolArgumentType.bool())
+                                                        .executes(ctx -> toggleVisualSkip(
+                                                                ctx,
+                                                                StringArgumentType.getString(ctx, "blockClass"),
+                                                                BoolArgumentType.getBool(ctx, "enabled"),
+                                                                null))
+                                                        .then(Commands.argument("name", StringArgumentType.word())
+                                                                .executes(ctx -> toggleVisualSkip(
+                                                                        ctx,
+                                                                        StringArgumentType.getString(ctx, "blockClass"),
+                                                                        BoolArgumentType.getBool(ctx, "enabled"),
+                                                                        StringArgumentType.getString(ctx, "name"))))))))
+                        .then(Commands.literal("sync")
+                                .executes(ctx -> forceSync(ctx, null))
+                                .then(Commands.argument("name", StringArgumentType.word())
+                                        .executes(ctx -> forceSync(ctx, StringArgumentType.getString(ctx, "name")))))
                         .then(Commands.literal("warp")
                                 .then(Commands.literal("quiescent")
                                         .executes(ctx -> warp(ctx, 100_000L, true, null))
@@ -144,13 +188,14 @@ public final class NucleationCommand {
             double ms = (System.nanoTime() - t0) / 1e6;
             ctx.getSource().sendSuccess(() -> Component.literal(String.format(
                     Locale.ROOT,
-                    "[Nucleation] Bound '%s' (%dx%dx%d = %,d cells + 1-block halo) in %.1f ms (rate=%d t/gt, JIT=%s).",
+                    "[Nucleation] Bound '%s' (%dx%dx%d = %,d cells + 1-block halo) in %.1f ms (rate=%d t/gt, JIT=%s, visual=%s).",
                     region.getName(),
                     box.getXSpan(), box.getYSpan(), box.getZSpan(),
                     region.getVolume(),
                     ms,
                     region.getRate(),
-                    region.isJitEnabled() ? "on" : "off"
+                    region.isJitEnabled() ? "on" : "off",
+                    region.describeVisualMode()
             )), true);
             return 1;
         } catch (RuntimeException e) {
@@ -167,7 +212,8 @@ public final class NucleationCommand {
         }
         NucleationRegionManager.unbind(target.getName(), ctx.getSource().getServer());
         ctx.getSource().sendSuccess(() -> Component.literal(
-                "[Nucleation] Unbound '" + target.getName() + "' and handed pending ticks back to vanilla."), true);
+                "[Nucleation] Unbound '" + target.getName()
+                        + "', synced all blocks, and handed pending ticks back to vanilla."), true);
         return 1;
     }
 
@@ -214,18 +260,23 @@ public final class NucleationCommand {
                 ? String.format(Locale.ROOT, " [WARPING %,d/%,d]",
                         r.getWarpExecutedTicks(), r.getWarpRequestedTicks())
                 : "";
+        int overflow = r.getPendingOverflowBlocks();
+        String overflowInfo = overflow > 0 ? " (+" + overflow + " queued)" : "";
         src.sendSuccess(() -> Component.literal(String.format(
                 Locale.ROOT,
-                "[Nucleation] '%s' %dx%dx%d | tier=%s | rate=%d t/gt%s%s | flush=every %d gt (%.2f ms, %d Δblk) | total=%,d t | sim=%.2f ms (%,.0f TPS) | JIT=%s (%d B) | plans=%d%s",
+                "[Nucleation] '%s' %dx%dx%d | tier=%s | rate=%d t/gt%s%s | visual=%s | flush=every %d gt (%.2f ms, %d Δblk%s, budget=%dms) | total=%,d t | sim=%.2f ms (%,.0f TPS) | JIT=%s (%d B) | plans=%d%s",
                 r.getName(),
                 r.getBox().getXSpan(), r.getBox().getYSpan(), r.getBox().getZSpan(),
                 st.tierName(),
                 r.getRate(),
                 r.isPaused() ? " [PAUSED]" : "",
                 warpInfo,
+                r.describeVisualMode(),
                 r.getFlushInterval(),
                 flushMs,
                 r.getLastBlockDeltas(),
+                overflowInfo,
+                r.getFlushBudgetMs(),
                 st.totalTicks(),
                 simMs,
                 tps,
@@ -263,6 +314,90 @@ public final class NucleationCommand {
                 Locale.ROOT,
                 "[Nucleation] Region '%s' visual/map flush interval set to every %d server tick(s) (%.1f Hz).",
                 r.getName(), interval, 20.0 / interval
+        )), true);
+        return 1;
+    }
+
+    private static int setFlushBudget(CommandContext<CommandSourceStack> ctx, int budgetMs, String name) {
+        RegionEngine r = NucleationRegionManager.getSingleOrNamed(name);
+        if (r == null) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] No matching region found."));
+            return 0;
+        }
+        r.setFlushBudgetMs(budgetMs);
+        ctx.getSource().sendSuccess(() -> Component.literal(String.format(
+                Locale.ROOT,
+                "[Nucleation] Region '%s' visual flush time budget set to %s.",
+                r.getName(), budgetMs == 0 ? "unlimited" : budgetMs + " ms/tick"
+        )), true);
+        return 1;
+    }
+
+    private static int setVisualPreset(CommandContext<CommandSourceStack> ctx, int mask, String label, String name) {
+        RegionEngine r = NucleationRegionManager.getSingleOrNamed(name);
+        if (r == null) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] No matching region found."));
+            return 0;
+        }
+        r.setVisualSkipMask(mask);
+        ctx.getSource().sendSuccess(() -> Component.literal(
+                "[Nucleation] Region '" + r.getName() + "' visual filter set to '" + label
+                        + "' (simulation remains 100% vanilla tick-exact; /nucleation sync to catch up)."), true);
+        return 1;
+    }
+
+    private static int toggleVisualSkip(
+            CommandContext<CommandSourceStack> ctx,
+            String blockClass,
+            boolean enabled,
+            String name
+    ) {
+        RegionEngine r = NucleationRegionManager.getSingleOrNamed(name);
+        if (r == null) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] No matching region found."));
+            return 0;
+        }
+        int bit = switch (blockClass.toLowerCase(Locale.ROOT)) {
+            case "wire", "dust", "redstone" -> NativeTickBridge.VISUAL_SKIP_WIRE;
+            case "diodes", "repeaters", "comparators" -> NativeTickBridge.VISUAL_SKIP_DIODES;
+            case "torches", "torch" -> NativeTickBridge.VISUAL_SKIP_TORCHES;
+            case "internal", "guts" -> NativeTickBridge.VISUAL_SKIP_INTERNAL;
+            case "maponly", "map" -> NativeTickBridge.VISUAL_MAP_ONLY;
+            default -> 0;
+        };
+        if (bit == 0) {
+            ctx.getSource().sendFailure(Component.literal(
+                    "[Nucleation] Unknown visual class '" + blockClass
+                            + "'. Valid: wire, diodes, torches, internal, maponly."));
+            return 0;
+        }
+        int cur = r.getVisualSkipMask();
+        int next = enabled ? (cur | bit) : (cur & ~bit);
+        r.setVisualSkipMask(next);
+        ctx.getSource().sendSuccess(() -> Component.literal(
+                "[Nucleation] Region '" + r.getName() + "' visual filter is now '"
+                        + r.describeVisualMode() + "'."), true);
+        return 1;
+    }
+
+    private static int forceSync(CommandContext<CommandSourceStack> ctx, String name) {
+        RegionEngine r = NucleationRegionManager.getSingleOrNamed(name);
+        if (r == null) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] No matching region found."));
+            return 0;
+        }
+        ServerLevel level = ctx.getSource().getServer().getLevel(r.getDimension());
+        if (level == null) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] Target dimension not loaded."));
+            return 0;
+        }
+        long t0 = System.nanoTime();
+        int synced = r.forceSync(level);
+        double ms = (System.nanoTime() - t0) / 1e6;
+        ctx.getSource().sendSuccess(() -> Component.literal(String.format(
+                Locale.ROOT,
+                "[Nucleation] Synced '%s': flushed %,d deferred block(s) in %.2f ms.",
+                r.getName(), synced, ms
         )), true);
         return 1;
     }
