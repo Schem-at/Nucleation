@@ -544,8 +544,9 @@ impl Simulation {
     /// and items. Fuses that run out explode *after* the loop, in trigger
     /// order: a chain where one explosion must be visible to a same-tick
     /// later entity is unmeasured.
-    pub(super) fn tick_tnt_and_bodies(&mut self) {
+    pub(super) fn tick_tnt_and_bodies(&mut self) -> bool {
         let mut explosions: Vec<([f64; 3], f32, bool)> = Vec::new();
+        let mut any_changed = false;
         {
             let collision = SimCollision {
                 world: &self.world,
@@ -564,6 +565,7 @@ impl Simulation {
                 if tnt.removed {
                     continue;
                 }
+                any_changed = true;
                 if crate::explosion::tick_tnt(tnt, &collision) {
                     tnt.removed = true;
                     // `PrimedTnt.explode`: centred at `y + height * 0.0625`.
@@ -601,6 +603,7 @@ impl Simulation {
             let allow_ambient_chicks = self.item_entities.allow_ambient_chicks;
             for body in &mut self.bodies {
                 if matches!(body.physics, crate::entity::BodyPhysics::Chick { .. }) {
+                    any_changed = true;
                     if let Err(why) = eggs::tick_chick(
                         body,
                         &collision,
@@ -613,7 +616,7 @@ impl Simulation {
                         },
                     ) {
                         self.item_entities.refusal = Some(why);
-                        return;
+                        return true;
                     }
                     continue;
                 }
@@ -627,6 +630,9 @@ impl Simulation {
                 else {
                     continue;
                 };
+                let before_pos = [pos[0].to_bits(), pos[1].to_bits(), pos[2].to_bits()];
+                let before_vel = [vel[0].to_bits(), vel[1].to_bits(), vel[2].to_bits()];
+                let before_ground = *on_ground;
                 let Some((min, max)) = crate::entity::body_aabb(&kind, *pos) else {
                     continue;
                 };
@@ -641,6 +647,12 @@ impl Simulation {
                         }
                     }
                     vel[1] = (vel[1] - 0.08) * f64::from(0.98_f32);
+                    if [pos[0].to_bits(), pos[1].to_bits(), pos[2].to_bits()] != before_pos
+                        || [vel[0].to_bits(), vel[1].to_bits(), vel[2].to_bits()] != before_vel
+                        || *on_ground != before_ground
+                    {
+                        any_changed = true;
+                    }
                     continue;
                 }
                 // Which lava cells the body stands in, and their net flow.
@@ -720,6 +732,12 @@ impl Simulation {
                 if grounded && vel[1] < 0.0 {
                     vel[1] = 0.0;
                 }
+                if [pos[0].to_bits(), pos[1].to_bits(), pos[2].to_bits()] != before_pos
+                    || [vel[0].to_bits(), vel[1].to_bits(), vel[2].to_bits()] != before_vel
+                    || *on_ground != before_ground
+                {
+                    any_changed = true;
+                }
             }
             self.bodies.retain(|body| !matches!(
                 body.physics,
@@ -727,47 +745,55 @@ impl Simulation {
             ));
             // A primed TNT cart counts down here; the activator-rail check
             // that primes it lives in the cart loop's wake, below.
-            for cart in &mut self.minecarts {
-                if cart.removed || cart.kind != "minecraft:tnt_minecart" {
-                    continue;
-                }
-                let cell = Pos::new(
-                    cart.pos[0].floor() as i32,
-                    cart.pos[1].floor() as i32,
-                    cart.pos[2].floor() as i32,
-                );
-                let on_rail = [cell, Pos::new(cell.x, cell.y - 1, cell.z)]
-                    .into_iter()
-                    .find(|p| crate::entity::CollisionWorld::rail(&collision, *p).is_some());
-                if cart.fuse.is_none() {
-                    if let Some(rail_cell) = on_rail {
-                        let descriptor = self
-                            .registry
-                            .descriptor(self.world.get(rail_cell))
-                            .unwrap_or("");
-                        // `ActivatorRailBlock` → `activateMinecart(powered)`
-                        // → `MinecartTNT.primeFuse`: 80 ticks.
-                        if crate::state::block_name(descriptor) == "minecraft:activator_rail"
-                            && crate::state::prop(descriptor, "powered") == Some("true")
-                        {
-                            cart.fuse = Some(80);
+            if self.has_tnt_minecarts {
+                for cart in &mut self.minecarts {
+                    if cart.removed || cart.kind != "minecraft:tnt_minecart" {
+                        continue;
+                    }
+                    let cell = Pos::new(
+                        cart.pos[0].floor() as i32,
+                        cart.pos[1].floor() as i32,
+                        cart.pos[2].floor() as i32,
+                    );
+                    let on_rail = [cell, Pos::new(cell.x, cell.y - 1, cell.z)]
+                        .into_iter()
+                        .find(|p| crate::entity::CollisionWorld::rail(&collision, *p).is_some());
+                    if cart.fuse.is_none() {
+                        if let Some(rail_cell) = on_rail {
+                            let descriptor = self
+                                .registry
+                                .descriptor(self.world.get(rail_cell))
+                                .unwrap_or("");
+                            // `ActivatorRailBlock` → `activateMinecart(powered)`
+                            // → `MinecartTNT.primeFuse`: 80 ticks.
+                            if crate::state::block_name(descriptor) == "minecraft:activator_rail"
+                                && crate::state::prop(descriptor, "powered") == Some("true")
+                            {
+                                cart.fuse = Some(80);
+                                any_changed = true;
+                            }
                         }
                     }
-                }
-                if let Some(fuse) = cart.fuse.as_mut() {
-                    *fuse -= 1;
-                    if *fuse <= 0 {
-                        cart.removed = true;
-                        // `MinecartTNT.explode(speedSq)`: parked, the speed
-                        // term is zero and the power is exactly 4.
-                        explosions.push(([cart.pos[0], cart.pos[1], cart.pos[2]], 4.0, true));
+                    if let Some(fuse) = cart.fuse.as_mut() {
+                        any_changed = true;
+                        *fuse -= 1;
+                        if *fuse <= 0 {
+                            cart.removed = true;
+                            // `MinecartTNT.explode(speedSq)`: parked, the speed
+                            // term is zero and the power is exactly 4.
+                            explosions.push(([cart.pos[0], cart.pos[1], cart.pos[2]], 4.0, true));
+                        }
                     }
                 }
             }
         }
+        if !explosions.is_empty() {
+            any_changed = true;
+        }
         for (center, power, rail_shielded) in explosions {
             self.explode(center, power, rail_shielded);
         }
+        any_changed
     }
 
     /// `ServerExplosion.explode`: destruction rays, entity knockback and
@@ -1013,10 +1039,14 @@ impl Simulation {
                     cart.pos[2].floor() as i32,
                 )
             };
-            let source = self
-                .registry
-                .descriptor(self.world.get(above))
-                .map(|descriptor| descriptor.split('[').next().unwrap_or(descriptor));
+            let above_state = self.world.get(above);
+            let source = if above_state == StateId::AIR {
+                None
+            } else {
+                self.registry
+                    .descriptor(above_state)
+                    .map(|descriptor| descriptor.split('[').next().unwrap_or(descriptor))
+            };
             let source_block = source.and_then(crate::vanilla::container_slots).is_some();
             // With no container *block* there, `getSourceContainer` falls to
             // the entity container in that cell — a chest cart resting where
@@ -1264,7 +1294,7 @@ impl Simulation {
         // Insertion order, which is what `tickBlockEntities` walks — and the
         // index rides along, because *when* another move's cell turns solid
         // depends on whether its block entity has already ticked this tick.
-        let sweeps: Vec<_> = self
+        let sweeps: smallvec::SmallVec<[_; 8]> = self
             .moves
             .iter()
             .enumerate()
@@ -1285,37 +1315,31 @@ impl Simulation {
         if sweeps.is_empty() {
             return;
         }
-        // The entity phase has already seated the riders. Moving a vehicle
-        // during a sweep must not drag its passenger along. Snapshot the
-        // absolute positions before the first shove, even for a passenger
-        // outside the sweep. This is visible on the 4x4's wither skeleton:
-        // its cart moves +0.265 while the skeleton itself moves +0.51.
-        for index in 0..self.bodies.len() {
-            if matches!(
-                self.bodies[index].physics,
-                crate::entity::BodyPhysics::Rider { .. }
-            ) {
-                let pos = self.body_position(&self.bodies[index]);
-                if let crate::entity::BodyPhysics::Rider { piston_pos, .. } =
-                    &mut self.bodies[index].physics
-                {
-                    *piston_pos = pos;
-                }
-            }
-        }
+        let mut riders_snapshotted = false;
         let mut cart_contact = smallvec::SmallVec::<[bool; 32]>::new();
         if self.experimental_minecarts {
             cart_contact.resize(self.minecarts.len(), false);
         }
+        let mut slots: smallvec::SmallVec<[Slot; 32]> = smallvec::SmallVec::new();
+        let mut boxes: smallvec::SmallVec<[crate::piston::SweptBox; 8]> = smallvec::SmallVec::new();
+        #[derive(Clone, Copy)]
+        enum Slot {
+            Cart(usize),
+            Body(usize),
+        }
         for (shover, destination, sweep, progress, source_piston, state) in sweeps {
             let parts = (!self.shapes.is_empty()).then(|| self.carried_shape(state));
-            let boxes = crate::piston::shove_shape_with_parts(
+            crate::piston::shove_shape_with_parts_into(
                 destination,
                 sweep,
                 progress,
                 source_piston,
                 parts,
+                &mut boxes,
             );
+            let fx = f64::from(destination.x);
+            let fy = f64::from(destination.y);
+            let fz = f64::from(destination.z);
             for powder in &self.item_entities.powder {
                 let (min, max) = powder.bounds();
                 if crate::piston::moved_shape_displacement(&boxes, sweep.travel, min, max).is_some() {
@@ -1326,14 +1350,19 @@ impl Simulation {
                 }
             }
             // Carts first, followed by the other bodies including riders.
-            enum Slot {
-                Cart(usize),
-                Body(usize),
-            }
-            let mut slots: Vec<Slot> = Vec::new();
+            slots.clear();
             for index in 0..self.minecarts.len() {
                 if !self.minecarts[index].removed {
-                    slots.push(Slot::Cart(index));
+                    let pos = self.minecarts[index].pos;
+                    if pos[0] >= fx - 2.0
+                        && pos[0] <= fx + 3.0
+                        && pos[2] >= fz - 2.0
+                        && pos[2] <= fz + 3.0
+                        && pos[1] >= fy - 2.5
+                        && pos[1] <= fy + 3.0
+                    {
+                        slots.push(Slot::Cart(index));
+                    }
                 }
             }
             for (index, body) in self.bodies.iter().enumerate() {
@@ -1341,14 +1370,33 @@ impl Simulation {
                     crate::entity::BodyPhysics::Frozen { .. }
                     | crate::entity::BodyPhysics::Hen { .. }
                     | crate::entity::BodyPhysics::Chick { .. } => true,
-                    crate::entity::BodyPhysics::Rider { piston_pos, .. } => piston_pos.is_some(),
+                    crate::entity::BodyPhysics::Rider { piston_pos, .. } => {
+                        if riders_snapshotted {
+                            piston_pos.is_some()
+                        } else {
+                            self.body_position(body).is_some()
+                        }
+                    }
                     crate::entity::BodyPhysics::Ballistic { .. } => {
                         body.kind == "minecraft:armor_stand"
                     }
                 };
                 if eligible {
-                    slots.push(Slot::Body(index));
+                    if let Some(pos) = self.body_position(body) {
+                        if pos[0] >= fx - 2.0
+                            && pos[0] <= fx + 3.0
+                            && pos[2] >= fz - 2.0
+                            && pos[2] <= fz + 3.0
+                            && pos[1] >= fy - 4.5
+                            && pos[1] <= fy + 3.0
+                        {
+                            slots.push(Slot::Body(index));
+                        }
+                    }
                 }
+            }
+            if slots.is_empty() {
+                continue;
             }
             if self.data_version == Some(3953) {
                 // A loaded section visits a passenger immediately after its
@@ -1359,7 +1407,9 @@ impl Simulation {
                     Slot::Body(index) => self.bodies[*index].id,
                 });
             }
-            for slot in slots {
+            let mut sweep_shoved = false;
+            for slot_i in 0..slots.len() {
+                let slot = slots[slot_i];
                 let (id, is_cart, min, max) = match &slot {
                     Slot::Cart(index) => {
                         let cart = &self.minecarts[*index];
@@ -1384,6 +1434,25 @@ impl Simulation {
                 else {
                     continue;
                 };
+                if !riders_snapshotted {
+                    // Snapshot absolute rider positions right before the first
+                    // actual shove so moving a vehicle never drags its rider.
+                    for index in 0..self.bodies.len() {
+                        if matches!(
+                            self.bodies[index].physics,
+                            crate::entity::BodyPhysics::Rider { .. }
+                        ) {
+                            let pos = self.body_position(&self.bodies[index]);
+                            if let crate::entity::BodyPhysics::Rider { piston_pos, .. } =
+                                &mut self.bodies[index].physics
+                            {
+                                *piston_pos = pos;
+                            }
+                        }
+                    }
+                    riders_snapshotted = true;
+                }
+                sweep_shoved = true;
                 if crate::diagnostics::var_os("MC_TICK_TRACE_SHOVE").is_some() {
                     eprintln!(
                         "t{tick} SHOVE id={id} cart={is_cart} dest={destination:?} \
@@ -1555,7 +1624,9 @@ impl Simulation {
                     }
                 }
             }
-            self.refresh_bodies();
+            if sweep_shoved {
+                self.refresh_bodies();
+            }
         }
         self.notify_piston_probes();
     }
@@ -1995,7 +2066,13 @@ impl Simulation {
         if !kind.obstructs_a_cart() {
             return None;
         }
-        body.bounds(self.body_position(body)?)
+        let pos = self.body_position(body)?;
+        let dims = if matches!(body.physics, crate::entity::BodyPhysics::Chick { .. }) {
+            (f64::from(0.2_f32), f64::from(0.35_f32))
+        } else {
+            kind.dimensions()
+        };
+        Some(crate::entity::box_at(dims, pos))
     }
 
     /// LivingEntity.pushEntities runs before the old rider position is
@@ -2145,8 +2222,15 @@ impl Simulation {
             }
             count += 1;
         };
+        let mut has_hopper_carts = false;
+        let mut has_tnt_minecarts = false;
         for cart in &self.minecarts {
             if !cart.removed {
+                if cart.kind == "minecraft:hopper_minecart" {
+                    has_hopper_carts = true;
+                } else if cart.kind == "minecraft:tnt_minecart" {
+                    has_tnt_minecarts = true;
+                }
                 write(
                     cart.id,
                     &cart.kind,
@@ -2156,6 +2240,18 @@ impl Simulation {
                 );
             }
         }
+        self.has_hopper_carts = has_hopper_carts;
+        self.has_tnt_minecarts = has_tnt_minecarts;
+        self.has_egg_layers = self.bodies.iter().any(|b| {
+            matches!(
+                b.physics,
+                crate::entity::BodyPhysics::Rider {
+                    egg_lay_time: Some(_),
+                    ..
+                } | crate::entity::BodyPhysics::Hen { .. }
+            )
+        });
+        self.invalidate_entity_sleep();
         // Standing bodies, then riders — two passes over the one collection,
         // because the order this view is built in is observable (it is the order
         // `entityInside` visits cells in) and this is the order it has always

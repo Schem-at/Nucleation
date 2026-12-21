@@ -947,6 +947,149 @@ impl Simulation {
         self.world.wire_net_stats()
     }
 
+    /// Fast-forward across consecutive pure-timer / idle ticks when all entities,
+    /// block-entity hoppers, fluids, moves, and events are at a verified exact
+    /// fixed point. Stops strictly before the next scheduled block tick, jukebox
+    /// expiry, or chicken egg lay so every observable event fires on the exact
+    /// vanilla tick.
+    fn try_fast_forward(&mut self, max_ticks: u64) -> u64 {
+        if max_ticks <= 1
+            || !self.fluids.is_empty()
+            || !self.events.is_empty()
+            || !self.moves.is_empty()
+            || self.random_tick_speed != 0
+            || !self.world.creaking_hearts.is_empty()
+            || !self.item_entities.items.is_empty()
+            || !self.tnts.is_empty()
+            || !self.arrows.is_empty()
+            || !self.wind_charges.is_empty()
+            || !self.breeze_ai.is_empty()
+            || !self.item_entities.eggs.is_empty()
+            || !self.item_entities.powder.is_empty()
+            || !self.item_entities.pending_spawns.is_empty()
+            || self.bodies_dirty
+            || self.ent_log.is_some()
+            || self.timeline.is_some()
+            || crate::diagnostics::tracing()
+            || self.refusal().is_some()
+        {
+            return 0;
+        }
+        let cur_gen = (
+            self.world.state_gen(),
+            self.world.inv_gen(),
+            self.entity_edit_gen,
+        );
+        let ent_blk_gen = self.world.entity_block_gen();
+        let entities_quiet = (self.cart_physics_rest_gen == Some((ent_blk_gen, cur_gen.2))
+            && (!self.has_hopper_carts
+                || self.hopper_cart_rest_gen == Some((ent_blk_gen, cur_gen.1, cur_gen.2))))
+            || (self.minecarts.is_empty() && self.bodies.is_empty());
+        let tickers_quiet = self.tickers_rest_gen == Some(cur_gen)
+            || (self.tickers.is_empty() && self.world.jukebox_ticks.is_empty());
+        if !entities_quiet || !tickers_quiet {
+            return 0;
+        }
+
+        let mut jump = max_ticks;
+        if !self.tickers.is_empty()
+            || !self.world.jukebox_ticks.is_empty()
+            || self.has_egg_layers
+        {
+            jump = jump.min(i32::MAX as u64);
+        }
+        if let Some(next_sched) = self.ticks.next_due() {
+            if next_sched <= self.tick {
+                return 0;
+            }
+            jump = jump.min(next_sched - self.tick);
+        }
+        for &pos in &self.tickers {
+            if let Some(h) = self.hopper_state.get(&pos) {
+                if h.cooldown > 0 {
+                    if h.cooldown <= 1 {
+                        return 0;
+                    }
+                    jump = jump.min((h.cooldown - 1) as u64);
+                }
+            }
+        }
+        for &left in self.world.jukebox_ticks.values() {
+            let safe = u64::from(left.saturating_sub(1));
+            if safe == 0 {
+                return 0;
+            }
+            jump = jump.min(safe);
+        }
+        if self.has_egg_layers {
+            for body in &self.bodies {
+                let timer = match body.physics {
+                    crate::entity::BodyPhysics::Rider {
+                        egg_lay_time: Some(t),
+                        ..
+                    }
+                    | crate::entity::BodyPhysics::Hen {
+                        egg_lay_time: t, ..
+                    } => t,
+                    _ => continue,
+                };
+                if timer <= 1 {
+                    return 0;
+                }
+                let safe = (timer - 1) as u64;
+                jump = jump.min(safe);
+            }
+        }
+        if jump <= 1 {
+            return 0;
+        }
+        self.tick += jump;
+        let jump_u32 = jump.min(u64::from(u32::MAX)) as u32;
+        if !self.tickers.is_empty() {
+            let last_tick = (self.tick - 1) as i64;
+            let jump_i32 = jump as i32;
+            for &pos in &self.tickers {
+                if let Some(h) = self.hopper_state.get_mut(&pos) {
+                    if h.cooldown > 0 {
+                        h.cooldown -= jump_i32;
+                    }
+                    h.ticked_at = last_tick;
+                }
+            }
+        }
+        for left in self.world.jukebox_ticks.values_mut() {
+            *left -= jump_u32;
+        }
+        if self.has_egg_layers {
+            let jump_i32 = jump as i32;
+            for body in &mut self.bodies {
+                match &mut body.physics {
+                    crate::entity::BodyPhysics::Rider {
+                        egg_lay_time: Some(t),
+                        ..
+                    }
+                    | crate::entity::BodyPhysics::Hen {
+                        egg_lay_time: t, ..
+                    } => {
+                        *t -= jump_i32;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        #[cfg(feature = "live-wire-plans")]
+        if self.compiled_tick_cooldown > 0 {
+            self.compiled_tick_cooldown = self.compiled_tick_cooldown.saturating_sub(jump_u32);
+        }
+        if !self.toggles.is_empty() {
+            let horizon = self
+                .tick
+                .saturating_sub(crate::components::TORCH_BURNOUT_WINDOW);
+            self.toggles.retain(|(_, t)| *t >= horizon);
+        }
+        jump
+    }
+
     /// Run `ticks` ticks, stopping early only on failure.
     pub fn run(&mut self, ticks: u64) -> StopReason {
         if self.refusal().is_some() {
@@ -1002,6 +1145,13 @@ impl Simulation {
         }
         let mut remaining = ticks;
         while remaining > 0 {
+            let skipped = self.try_fast_forward(remaining);
+            if skipped > 0 {
+                remaining -= skipped;
+                if remaining == 0 {
+                    break;
+                }
+            }
             match self.step() {
                 StopReason::Completed => {
                     remaining -= 1;
@@ -1066,6 +1216,14 @@ impl Simulation {
         while remaining > 0 {
             if self.is_quiescent() {
                 return StopReason::Quiescent;
+            }
+            let skipped = self.try_fast_forward(remaining);
+            if skipped > 0 {
+                remaining -= skipped;
+                if remaining == 0 {
+                    break;
+                }
+                continue;
             }
             match self.step() {
                 StopReason::Completed => {
@@ -2077,13 +2235,55 @@ impl Simulation {
             Phase::BlockEvents => self.run_block_events(),
 
             Phase::BlockEntities => {
+                // Fast-path: when zero-cooldown hoppers, entities, and moving
+                // pistons are at a verified fixed point, only active hopper
+                // cooldowns (> 1) and live jukebox timers (> 1) can advance.
+                let be_gen = (
+                    self.world.state_gen(),
+                    self.world.inv_gen(),
+                    self.entity_edit_gen,
+                );
+                let ent_blk_gen = self.world.entity_block_gen();
+                let entities_quiet = (self.cart_physics_rest_gen == Some((ent_blk_gen, be_gen.2))
+                    && (!self.has_hopper_carts
+                        || self.hopper_cart_rest_gen == Some((ent_blk_gen, be_gen.1, be_gen.2))))
+                    || (self.minecarts.is_empty() && self.bodies.is_empty());
+                if self.moves.is_empty()
+                    && self.tickers_rest_gen == Some(be_gen)
+                    && entities_quiet
+                    && self.world.creaking_hearts.is_empty()
+                    && self.item_entities.items.is_empty()
+                    && self.tickers.iter().all(|p| {
+                        self.hopper_state
+                            .get(p)
+                            .map_or(true, |h| h.cooldown == 0 || h.cooldown > 1)
+                    })
+                    && self.world.jukebox_ticks.values().all(|&left| left > 1)
+                {
+                    let now = self.tick as i64;
+                    for &pos in &self.tickers {
+                        if let Some(h) = self.hopper_state.get_mut(&pos) {
+                            if h.cooldown > 0 {
+                                h.cooldown -= 1;
+                            }
+                            h.ticked_at = now;
+                        }
+                    }
+                    for left in self.world.jukebox_ticks.values_mut() {
+                        *left -= 1;
+                    }
+                    return None;
+                }
                 // Ticking block entities first: they were registered at load
                 // time, so they precede any moving-piston block entity in
                 // vanilla's insertion-ordered list.
                 // A hopper inserting a record creates the jukebox ticker
                 // during this pass. Like Level.pendingBlockEntityTickers,
                 // snapshot the active order so it first runs next tick.
-                let active = if matches!(self.data_version, Some(3953..)) {
+                let be_ticks_before = self.ticks.len();
+                let active = if !self.tickers.is_empty()
+                    && matches!(self.data_version, Some(3953..))
+                {
                     self.registry.get("minecraft:jukebox[has_record=false]").map(|empty| {
                         self.tickers.iter().copied()
                             .filter(|&p| self.world.get(p) != empty)
@@ -2133,6 +2333,18 @@ impl Simulation {
                     };
                     behaviour.on_block_entity_tick(&mut ctx, pos);
                     self.propagate();
+                }
+                if self.moves.is_empty()
+                    && self.world.creaking_hearts.is_empty()
+                    && self.item_entities.items.is_empty()
+                    && entities_quiet
+                    && (self.world.state_gen(), self.world.inv_gen(), self.entity_edit_gen)
+                        == be_gen
+                    && self.ticks.len() == be_ticks_before
+                {
+                    self.tickers_rest_gen = Some(be_gen);
+                } else {
+                    self.tickers_rest_gen = None;
                 }
                 // Entities in the way of anything still in flight. A moving
                 // piston's block-entity tick moves entities *before* the tick
@@ -2316,6 +2528,66 @@ impl Simulation {
                 {
                     return None;
                 }
+                // Fixed-point sleep fast-path: cart/body physics and
+                // entityInside depend only on blocks in `entity_watch`
+                // (`entity_block_gen`) and entity edits (`entity_edit_gen`),
+                // completely independent of unrelated block changes or
+                // container inventory mutations (`inv_gen`). When cart/body
+                // physics are at a verified fixed point and no moving piston
+                // overlaps `entity_watch`, skip all cart collision, obstacle
+                // scans, body refreshes, and entityInside sweeps in O(1); only
+                // check hopper-cart pulls when `inv_gen` has changed.
+                let cart_gen_before = (self.world.entity_block_gen(), self.entity_edit_gen);
+                let full_gen_before = (
+                    cart_gen_before.0,
+                    self.world.inv_gen(),
+                    cart_gen_before.1,
+                );
+                let moves_clear = self.moves.is_empty()
+                    || (self.world.entity_watch_active()
+                        && self.moves.iter().all(|m| {
+                            !self.world.is_entity_watched_pos(m.pos)
+                                && m.sweep.map_or(true, |s| {
+                                    !self
+                                        .world
+                                        .is_entity_watched_pos(m.pos.offset(s.travel.opposite()))
+                                })
+                        }));
+                let sleep_eligible = moves_clear
+                    && self.item_entities.items.is_empty()
+                    && self.tnts.is_empty()
+                    && self.arrows.is_empty()
+                    && self.wind_charges.is_empty()
+                    && self.breeze_ai.is_empty()
+                    && self.item_entities.eggs.is_empty()
+                    && self.item_entities.powder.is_empty()
+                    && self.item_entities.pending_spawns.is_empty()
+                    && !self.bodies_dirty
+                    && self.ent_log.is_none();
+                if sleep_eligible && self.cart_physics_rest_gen == Some(cart_gen_before) {
+                    if self.has_hopper_carts && self.hopper_cart_rest_gen != Some(full_gen_before) {
+                        let t_before = self.ticks.len();
+                        self.tick_hopper_carts();
+                        if (
+                            self.world.entity_block_gen(),
+                            self.world.inv_gen(),
+                            self.entity_edit_gen,
+                        ) == full_gen_before
+                            && self.ticks.len() == t_before
+                        {
+                            self.hopper_cart_rest_gen = Some(full_gen_before);
+                        } else {
+                            self.hopper_cart_rest_gen = None;
+                        }
+                    }
+                    if self.has_egg_layers && self.tick_eggs_lay_only() {
+                        self.cart_physics_rest_gen = None;
+                        self.hopper_cart_rest_gen = None;
+                        self.tickers_rest_gen = None;
+                    }
+                    return None;
+                }
+                let ent_ticks_before = self.ticks.len();
                 // Entity.rideTick runs the living passenger's tick before
                 // positionRider. In 1.21.5+ its block effects see the
                 // previous feet position, even after a piston moved only
@@ -2361,10 +2633,31 @@ impl Simulation {
                 };
                 let prefix = obstacles.len();
                 let mut slot = 0;
+                // Reuse heap scratch for cart snapshots (zero stack footprint
+                // in `run_phase`), and only snapshot when sleep is eligible so
+                // active piston/item ticks pay nothing.
+                let mut before_carts =
+                    std::mem::take(&mut self.moving_phase_scratch.before_carts);
+                before_carts.clear();
+                if sleep_eligible && !self.minecarts.is_empty() {
+                    before_carts.extend(self.minecarts.iter().map(|c| {
+                        (
+                            [c.pos[0].to_bits(), c.pos[1].to_bits(), c.pos[2].to_bits()],
+                            [c.vel[0].to_bits(), c.vel[1].to_bits(), c.vel[2].to_bits()],
+                            c.on_ground,
+                            c.on_rails,
+                            c.web_stuck,
+                            c.removed,
+                            c.fuse.is_some(),
+                        )
+                    }));
+                }
+                let mut any_cart_pos_changed = false;
                 for index in 0..self.minecarts.len() {
                     if self.minecarts[index].removed {
                         continue;
                     }
+                    let pos_before = self.minecarts[index].pos;
                     // Riders follow vehicles that already moved this phase.
                     obstacles.truncate(prefix);
                     let cart_id = self.minecarts[index].id;
@@ -2394,11 +2687,19 @@ impl Simulation {
                             !self.shapes.is_empty(),
                         );
                     }
+                    let pos_after = self.minecarts[index].pos;
+                    if pos_after[0].to_bits() != pos_before[0].to_bits()
+                        || pos_after[1].to_bits() != pos_before[1].to_bits()
+                        || pos_after[2].to_bits() != pos_before[2].to_bits()
+                        || self.minecarts[index].removed
+                    {
+                        any_cart_pos_changed = true;
+                    }
                     // Neighbour pushes only change velocity. Replacing the next
                     // live cart's box with ours moves the exclusion forward:
                     // [B,C,D] -> [A',C,D] -> [A',B',D] -> [A',B',C'].
                     if slot < other_carts {
-                        obstacles[slot] = crate::minecart::cart_aabb(self.minecarts[index].pos);
+                        obstacles[slot] = crate::minecart::cart_aabb(pos_after);
                         slot += 1;
                     }
                     // ServerLevel.tickPassenger runs after this vehicle,
@@ -2417,15 +2718,37 @@ impl Simulation {
                         }
                     }
                 }
+                let mut any_cart_changed = !sleep_eligible;
+                if sleep_eligible {
+                    for (c, before) in self.minecarts.iter().zip(before_carts.iter()) {
+                        let after = (
+                            [c.pos[0].to_bits(), c.pos[1].to_bits(), c.pos[2].to_bits()],
+                            [c.vel[0].to_bits(), c.vel[1].to_bits(), c.vel[2].to_bits()],
+                            c.on_ground,
+                            c.on_rails,
+                            c.web_stuck,
+                            c.removed,
+                            c.fuse.is_some(),
+                        );
+                        if after != *before || after.6 {
+                            any_cart_changed = true;
+                            break;
+                        }
+                    }
+                }
+                before_carts.clear();
+                self.moving_phase_scratch.before_carts = before_carts;
                 obstacles.clear();
                 self.moving_phase_scratch.cart_obstacles = obstacles;
                 // Reseat passengers of stationary vehicles such as boats.
-                let mut any_body_moved = !self.minecarts.is_empty()
+                let mut any_body_moved = any_cart_pos_changed
                     || !self.tnts.is_empty()
                     || !self.item_entities.powder.is_empty()
                     || !self.item_entities.pending_spawns.is_empty()
                     || !self.item_entities.eggs.is_empty()
                     || !rider_contacts.is_empty();
+                let mut need_body_tick = !self.tnts.is_empty() || self.has_tnt_minecarts;
+                let mut has_chick = false;
                 for body in &mut self.bodies {
                     match &mut body.physics {
                         crate::entity::BodyPhysics::Rider { piston_pos, .. } => {
@@ -2433,12 +2756,16 @@ impl Simulation {
                                 any_body_moved = true;
                             }
                         }
-                        crate::entity::BodyPhysics::Ballistic { .. }
-                        | crate::entity::BodyPhysics::Chick { .. }
-                        | crate::entity::BodyPhysics::Hen { .. } => {
+                        crate::entity::BodyPhysics::Ballistic { .. } => {
+                            need_body_tick = true;
+                        }
+                        crate::entity::BodyPhysics::Chick { .. } => {
+                            need_body_tick = true;
+                            has_chick = true;
                             any_body_moved = true;
                         }
-                        crate::entity::BodyPhysics::Frozen { .. } => {}
+                        crate::entity::BodyPhysics::Hen { .. }
+                        | crate::entity::BodyPhysics::Frozen { .. } => {}
                     }
                 }
                 // A hopper cart's own pull, part of the same entity pass —
@@ -2447,11 +2774,17 @@ impl Simulation {
                 // collision view because a transfer can change inventory
                 // and the HAS_RECORD state of a jukebox.
                 drop(collision);
-                if !self.minecarts.is_empty() {
+                if self.has_hopper_carts {
                     self.tick_hopper_carts();
                 }
-                if !self.tnts.is_empty() || any_body_moved {
-                    self.tick_tnt_and_bodies();
+                let ent_ticks_after_hopper = self.ticks.len();
+                let tnt_or_body_changed = if need_body_tick {
+                    self.tick_tnt_and_bodies()
+                } else {
+                    false
+                };
+                if tnt_or_body_changed {
+                    any_body_moved = true;
                 }
                 if !self.item_entities.powder.is_empty() {
                     self.tick_powder();
@@ -2532,94 +2865,131 @@ impl Simulation {
                 // how a wooden pressure plate notices the item on it, and how a
                 // detector rail notices the cart. Fast-skip completely when no
                 // block in this world implements `on_entity_inside`.
-                if !self.behaviours.any_entity_inside {
-                    return None;
-                }
-                let mut cells: smallvec::SmallVec<[Pos; 16]> = smallvec::SmallVec::new();
-                for item in &self.item_entities.items {
-                    if item.removed {
-                        continue;
-                    }
-                    let (emin, emax) = crate::entity::item_aabb(item.pos);
-                    for x in (emin[0].floor() as i32)..=(emax[0].floor() as i32) {
-                        for y in (emin[1].floor() as i32)..=(emax[1].floor() as i32) {
-                            for z in (emin[2].floor() as i32)..=(emax[2].floor() as i32) {
-                                let cell = Pos::new(x, y, z);
-                                let state = self.world.get(cell);
-                                if state != StateId::AIR
-                                    && (self.behaviours.flags_of(state)
-                                        & crate::behaviour::FLAG_HAS_ENTITY_INSIDE
-                                        != 0)
-                                    && !cells.contains(&cell)
-                                {
-                                    cells.push(cell);
+                if self.behaviours.any_entity_inside {
+                    let mut cells: smallvec::SmallVec<[Pos; 16]> = smallvec::SmallVec::new();
+                    for item in &self.item_entities.items {
+                        if item.removed {
+                            continue;
+                        }
+                        let (emin, emax) = crate::entity::item_aabb(item.pos);
+                        for x in (emin[0].floor() as i32)..=(emax[0].floor() as i32) {
+                            for y in (emin[1].floor() as i32)..=(emax[1].floor() as i32) {
+                                for z in (emin[2].floor() as i32)..=(emax[2].floor() as i32) {
+                                    let cell = Pos::new(x, y, z);
+                                    let state = self.world.get(cell);
+                                    if state != StateId::AIR
+                                        && (self.behaviours.flags_of(state)
+                                            & crate::behaviour::FLAG_HAS_ENTITY_INSIDE
+                                            != 0)
+                                        && !cells.contains(&cell)
+                                    {
+                                        cells.push(cell);
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                for body in &self.item_entities.others {
-                    let (emin, emax) = (body.min, body.max);
-                    for x in (emin[0].floor() as i32)..=(emax[0].floor() as i32) {
-                        for y in (emin[1].floor() as i32)..=(emax[1].floor() as i32) {
-                            for z in (emin[2].floor() as i32)..=(emax[2].floor() as i32) {
-                                let cell = Pos::new(x, y, z);
-                                let state = self.world.get(cell);
-                                if state != StateId::AIR
-                                    && (self.behaviours.flags_of(state)
-                                        & crate::behaviour::FLAG_HAS_ENTITY_INSIDE
-                                        != 0)
-                                    && !cells.contains(&cell)
-                                {
-                                    cells.push(cell);
+                    for body in &self.item_entities.others {
+                        let (emin, emax) = (body.min, body.max);
+                        for x in (emin[0].floor() as i32)..=(emax[0].floor() as i32) {
+                            for y in (emin[1].floor() as i32)..=(emax[1].floor() as i32) {
+                                for z in (emin[2].floor() as i32)..=(emax[2].floor() as i32) {
+                                    let cell = Pos::new(x, y, z);
+                                    let state = self.world.get(cell);
+                                    if state != StateId::AIR
+                                        && (self.behaviours.flags_of(state)
+                                            & crate::behaviour::FLAG_HAS_ENTITY_INSIDE
+                                            != 0)
+                                        && !cells.contains(&cell)
+                                    {
+                                        cells.push(cell);
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                for cell in cells {
-                    let state = self.world.get(cell);
-                    if state == StateId::AIR {
-                        continue;
+                    for cell in cells {
+                        let state = self.world.get(cell);
+                        if state == StateId::AIR {
+                            continue;
+                        }
+                        let Some(behaviour) = self.behaviours.get(state) else {
+                            continue;
+                        };
+                        let mut ctx = TickCtx {
+                            drain: Some(crate::behaviour::Drain {
+                                pending: &mut self.pending,
+                                unknown_seen: &mut self.unknown_seen,
+                                upd_log: self.upd_log.as_mut(),
+                                phase: self.phase,
+                            }),
+                            behaviours: Some(&self.behaviours),
+                            world: &mut self.world,
+                            ticks: &mut self.ticks,
+                            fluids: &mut self.fluids,
+                            events: &mut self.events,
+                            states: &self.registry,
+                            tick: self.tick,
+                            boundary: false,
+                            updates: &mut self.updates,
+                            moves: &mut self.moves,
+                            toggles: &mut self.toggles,
+                            comparator_out: &mut self.comparator_out,
+                            inventories: &mut self.inventories,
+                            hopper_state: &mut self.hopper_state,
+                            commands: &self.commands,
+                            command_powered: &mut self.command_powered,
+                            tickers: &mut self.tickers,
+                            item_entities: &mut self.item_entities,
+                            minecarts: &mut self.minecarts,
+                            conductors: &self.conductors,
+                            inv_log: self.inv_log.as_mut(),
+                            log: self.log.as_mut(),
+                        };
+                        behaviour.on_entity_inside(&mut ctx, cell);
+                        self.propagate();
                     }
-                    let Some(behaviour) = self.behaviours.get(state) else {
-                        continue;
-                    };
-                    let mut ctx = TickCtx {
-                        drain: Some(crate::behaviour::Drain {
-                            pending: &mut self.pending,
-                            unknown_seen: &mut self.unknown_seen,
-                            upd_log: self.upd_log.as_mut(),
-                            phase: self.phase,
-                        }),
-                        behaviours: Some(&self.behaviours),
-                        world: &mut self.world,
-                        ticks: &mut self.ticks,
-                        fluids: &mut self.fluids,
-                        events: &mut self.events,
-                        states: &self.registry,
-                        tick: self.tick,
-                        boundary: false,
-                        updates: &mut self.updates,
-                        moves: &mut self.moves,
-                        toggles: &mut self.toggles,
-                        comparator_out: &mut self.comparator_out,
-                        inventories: &mut self.inventories,
-                        hopper_state: &mut self.hopper_state,
-                        commands: &self.commands,
-                        command_powered: &mut self.command_powered,
-                        tickers: &mut self.tickers,
-                        item_entities: &mut self.item_entities,
-                        minecarts: &mut self.minecarts,
-                        conductors: &self.conductors,
-                        inv_log: self.inv_log.as_mut(),
-                        log: self.log.as_mut(),
-                    };
-                    behaviour.on_entity_inside(&mut ctx, cell);
-                    self.propagate();
                 }
                 if !rider_contacts.is_empty() {
                     self.refresh_bodies();
+                }
+                // Record exact fixed-point rest states independently for
+                // cart/body physics (`(entity_block_gen, entity_edit_gen)`) and
+                // hopper-cart pulls (`(entity_block_gen, inv_gen, entity_edit_gen)`).
+                if !any_cart_changed
+                    && !any_body_moved
+                    && !has_chick
+                    && moves_clear
+                    && self.item_entities.items.is_empty()
+                    && self.tnts.is_empty()
+                    && self.arrows.is_empty()
+                    && self.wind_charges.is_empty()
+                    && self.breeze_ai.is_empty()
+                    && self.item_entities.eggs.is_empty()
+                    && self.item_entities.powder.is_empty()
+                    && self.item_entities.pending_spawns.is_empty()
+                    && !self.bodies_dirty
+                    && self.ent_log.is_none()
+                    && self.refusal().is_none()
+                    && (self.world.entity_block_gen(), self.entity_edit_gen) == cart_gen_before
+                    && self.ticks.len() == ent_ticks_after_hopper
+                {
+                    if !self.world.entity_watch_active() {
+                        self.rebuild_entity_watch();
+                    }
+                    let cart_gen_now = (self.world.entity_block_gen(), self.entity_edit_gen);
+                    self.cart_physics_rest_gen = Some(cart_gen_now);
+                    if self.world.inv_gen() == full_gen_before.1
+                        && self.ticks.len() == ent_ticks_before
+                    {
+                        self.hopper_cart_rest_gen =
+                            Some((cart_gen_now.0, full_gen_before.1, cart_gen_now.1));
+                    } else {
+                        self.hopper_cart_rest_gen = None;
+                    }
+                } else {
+                    self.cart_physics_rest_gen = None;
+                    self.hopper_cart_rest_gen = None;
                 }
                 None
             }

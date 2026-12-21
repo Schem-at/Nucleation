@@ -128,6 +128,43 @@ impl Simulation {
             && above_non_air
     }
 
+    /// Fast path when all entities and blocks are at a verified fixed point:
+    /// no eggs are in flight and all basins are unchanged, so only chicken/hen
+    /// `egg_lay_time` timers need to count down. Returns `true` if any egg spawned.
+    pub(super) fn tick_eggs_lay_only(&mut self) -> bool {
+        let mut laid = false;
+        for index in 0..self.bodies.len() {
+            let timer = match &mut self.bodies[index].physics {
+                BodyPhysics::Rider {
+                    egg_lay_time: Some(timer),
+                    ..
+                }
+                | BodyPhysics::Hen {
+                    egg_lay_time: timer,
+                    ..
+                } => timer,
+                _ => continue,
+            };
+            *timer = timer.wrapping_sub(1);
+            if *timer > 0 {
+                continue;
+            }
+            let rng = self.item_entities.egg_rng();
+            let vel = [
+                rng.next_double() * 0.2 - 0.1,
+                0.2,
+                rng.next_double() * 0.2 - 0.1,
+            ];
+            *timer = 6000 + rng.next_int(6000);
+            if let Some(pos) = self.body_position(&self.bodies[index]) {
+                self.item_entities
+                    .spawn(("minecraft:egg".into(), 1), pos, vel, 10);
+                laid = true;
+            }
+        }
+        laid
+    }
+
     pub(super) fn tick_eggs(&mut self) {
         // Chicken.aiStep runs during the vehicle's passenger tick. A laid
         // item does not get its own movement tick until the next game tick.

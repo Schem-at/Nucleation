@@ -984,12 +984,32 @@ fn push_within(
     if carts[index].removed {
         return 0;
     }
+    // `push` only mutates velocity, never position, so the ticking cart's
+    // inflated search box is loop-invariant across all neighbours.
+    let (amin, amax) = cart_aabb(carts[index].pos);
+    let alo = [
+        amin[0] - inflate[0],
+        amin[1] - inflate[1],
+        amin[2] - inflate[2],
+    ];
+    let ahi = [
+        amax[0] + inflate[0],
+        amax[1] + inflate[1],
+        amax[2] + inflate[2],
+    ];
     let mut pushed = 0;
     for other in 0..carts.len() {
         if other == index || carts[other].removed {
             continue;
         }
-        if !push_boxes_overlap(&carts[index], &carts[other], inflate) {
+        let (bmin, bmax) = cart_aabb(carts[other].pos);
+        if !(alo[0] < bmax[0]
+            && ahi[0] > bmin[0]
+            && alo[1] < bmax[1]
+            && ahi[1] > bmin[1]
+            && alo[2] < bmax[2]
+            && ahi[2] > bmin[2])
+        {
             continue;
         }
         pushed += 1;

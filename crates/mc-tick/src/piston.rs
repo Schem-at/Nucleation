@@ -3042,6 +3042,22 @@ pub(crate) fn shove_shape_with_parts(
     source_piston: bool,
     parts: Option<&[ShapeBox]>,
 ) -> Vec<SweptBox> {
+    let mut out = smallvec::SmallVec::<[SweptBox; 8]>::new();
+    shove_shape_with_parts_into(destination, sweep, progress, source_piston, parts, &mut out);
+    out.into_vec()
+}
+
+/// Zero-allocation variant of [`shove_shape_with_parts`] that writes into a
+/// caller-owned buffer.
+pub(crate) fn shove_shape_with_parts_into(
+    destination: Pos,
+    sweep: Sweep,
+    progress: f64,
+    source_piston: bool,
+    parts: Option<&[ShapeBox]>,
+    out: &mut smallvec::SmallVec<[SweptBox; 8]>,
+) {
+    out.clear();
     let facing = if sweep.extending {
         sweep.travel
     } else {
@@ -3062,40 +3078,39 @@ pub(crate) fn shove_shape_with_parts(
         f64::from(destination.z),
     ];
     origin[axis] += behind * sign;
-    let local: Vec<(ShapeBox, bool)> = if source_piston {
+    let mut push_box = |(bmin, bmax): ShapeBox, is_arm: bool| {
+        out.push(SweptBox {
+            min: [
+                origin[0] + bmin[0],
+                origin[1] + bmin[1],
+                origin[2] + bmin[2],
+            ],
+            max: [
+                origin[0] + bmax[0],
+                origin[1] + bmax[1],
+                origin[2] + bmax[2],
+            ],
+            arm: is_arm,
+        });
+    };
+    if source_piston {
         let short = !sweep.extending && progress > 0.25;
         if parts.is_some() {
-            crate::collision::Shape::head(facing, short)
-                .parts
-                .iter()
-                .copied()
-                .map(|part| (part, false))
-                .collect()
+            for &part in &crate::collision::Shape::head(facing, short).parts {
+                push_box(part, false);
+            }
         } else {
             let [plate, arm] = head_shape_boxes(facing, short);
-            vec![(plate, false), (arm, true)]
+            push_box(plate, false);
+            push_box(arm, true);
         }
     } else if let Some(parts) = parts {
-        parts.iter().map(|&part| (part, false)).collect()
+        for &part in parts {
+            push_box(part, false);
+        }
     } else {
-        vec![(([0.0; 3], [1.0; 3]), false)]
-    };
-    local
-        .into_iter()
-        .map(|((bmin, bmax), is_arm)| {
-            let mut wmin = [0.0; 3];
-            let mut wmax = [0.0; 3];
-            for i in 0..3 {
-                wmin[i] = origin[i] + bmin[i];
-                wmax[i] = origin[i] + bmax[i];
-            }
-            SweptBox {
-                min: wmin,
-                max: wmax,
-                arm: is_arm,
-            }
-        })
-        .collect()
+        push_box(([0.0; 3], [1.0; 3]), false);
+    }
 }
 
 /// One box of a moving piston's swept shape, with the arm marked out.

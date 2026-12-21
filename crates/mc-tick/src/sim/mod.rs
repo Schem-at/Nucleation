@@ -54,6 +54,7 @@ struct MovingPhaseScratch {
     events_batch: Vec<BlockEvent>,
     events_refused: Vec<BlockEvent>,
     cart_obstacles: Vec<crate::piston::ShapeBox>,
+    before_carts: Vec<([u64; 3], [u64; 3], bool, bool, bool, bool, bool)>,
 }
 
 impl std::fmt::Debug for MovingPhaseScratch {
@@ -179,6 +180,168 @@ impl crate::entity::CollisionWorld for SimCollision<'_> {
     fn collision_slices(&self, pos: Pos, axis: usize) -> &[crate::piston::ShapeBox] {
         let id = self.world.get(pos).raw() as usize;
         self.shapes.get(id).map_or(&[], |shape| &shape.slices[axis])
+    }
+    fn clip_block_axis(&self, min: [f64; 3], max: [f64; 3], axis: usize, mut delta: f64) -> f64 {
+        if delta == 0.0 || delta.is_nan() {
+            return delta;
+        }
+        const EPSILON: f64 = 1.0e-7;
+        let [a, b] = match axis {
+            0 => [1, 2],
+            1 => [0, 2],
+            _ => [0, 1],
+        };
+        let mut sweep_min = min;
+        let mut sweep_max = max;
+        if delta > 0.0 {
+            sweep_max[axis] += delta;
+        } else {
+            sweep_min[axis] += delta;
+        }
+        let lo = |v: f64| (v + EPSILON).floor() as i32;
+        let hi = |v: f64| (v - EPSILON).floor() as i32;
+        let partial = !self.shapes.is_empty();
+        let bmin = self.world.bounds().min;
+        let bmax = self.world.bounds().max;
+        let cx0 = lo(sweep_min[0]).max(bmin.x);
+        let cx1 = hi(sweep_max[0]).min(bmax.x);
+        let cy0 = lo(sweep_min[1]).max(bmin.y);
+        let cy1 = hi(sweep_max[1]).min(bmax.y);
+        let cz0 = lo(sweep_min[2]).max(bmin.z);
+        let cz1 = hi(sweep_max[2]).min(bmax.z);
+
+        let states = self.world.states_slice();
+        let sx = self.world.size_x();
+        let layer = self.world.layer_stride();
+        let origin_axis = self.physics_origin[axis];
+
+        // Pass 1: core swept cells in cache-friendly Y -> Z -> X order.
+        // Inlined directly (no closure call overhead per cell). Resting
+        // entities hit the supporting floor/wall here and return `0.0`
+        // immediately without scanning the 1-block partial-shape halo.
+        if cx0 <= cx1 && cy0 <= cy1 && cz0 <= cz1 {
+            for y in cy0..=cy1 {
+                let y_base = (y - bmin.y) as usize * layer;
+                let fy = f64::from(y);
+                for z in cz0..=cz1 {
+                    let z_base = y_base + (z - bmin.z) as usize * sx;
+                    let fz = f64::from(z);
+                    for x in cx0..=cx1 {
+                        let id = states[z_base + (x - bmin.x) as usize].raw() as usize;
+                        if id == 0 {
+                            continue;
+                        }
+                        if partial {
+                            if let Some(shape) = self.shapes.get(id) {
+                                let pieces = &shape.slices[axis];
+                                if !pieces.is_empty() {
+                                    let fx = f64::from(x);
+                                    let lmin = [min[0] - fx, min[1] - fy, min[2] - fz];
+                                    let lmax = [max[0] - fx, max[1] - fy, max[2] - fz];
+                                    delta = crate::entity::clip_boxes(
+                                        lmin, lmax, axis, delta, pieces,
+                                    );
+                                    if delta == 0.0 {
+                                        return 0.0;
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        if !self.solidity.get(id).copied().unwrap_or(false) {
+                            continue;
+                        }
+                        let fx = f64::from(x);
+                        let block_min = [fx, fy, fz];
+                        let h = f64::from(self.heights.get(id).copied().unwrap_or(1.0));
+                        let block_max = [fx + 1.0, fy + h, fz + 1.0];
+                        if partial {
+                            if min[axis] + origin_axis + delta.min(0.0)
+                                >= block_max[axis] + origin_axis
+                                || max[axis] + origin_axis + delta.max(0.0)
+                                    <= block_min[axis] + origin_axis
+                            {
+                                continue;
+                            }
+                        }
+                        if !(min[a] + EPSILON < block_max[a]
+                            && max[a] - EPSILON > block_min[a]
+                            && min[b] + EPSILON < block_max[b]
+                            && max[b] - EPSILON > block_min[b])
+                        {
+                            continue;
+                        }
+                        if delta > 0.0 {
+                            let gap = block_min[axis] - max[axis];
+                            if gap >= -EPSILON && gap < delta {
+                                delta = gap.max(0.0);
+                            }
+                        } else {
+                            let gap = block_max[axis] - min[axis];
+                            if gap <= EPSILON && gap > delta {
+                                delta = gap.min(0.0);
+                            }
+                        }
+                        if delta == 0.0 {
+                            return 0.0;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pass 2: 1-cell partial-shape halo (only when `partial && delta != 0.0`).
+        // Full cubes and unit-bounded shapes outside the core swept box can
+        // never intersect `[sweep_min + EPSILON, sweep_max - EPSILON]`, so
+        // only cells with `shape.protrudes` (fences, non-short piston heads)
+        // need testing here.
+        if partial {
+            let hx0 = lo(sweep_min[0]).saturating_sub(1).max(bmin.x);
+            let hx1 = hi(sweep_max[0]).saturating_add(1).min(bmax.x);
+            let hy0 = lo(sweep_min[1]).saturating_sub(1).max(bmin.y);
+            let hy1 = hi(sweep_max[1]).saturating_add(1).min(bmax.y);
+            let hz0 = lo(sweep_min[2]).saturating_sub(1).max(bmin.z);
+            let hz1 = hi(sweep_max[2]).saturating_add(1).min(bmax.z);
+            if hx0 <= hx1 && hy0 <= hy1 && hz0 <= hz1 {
+                for y in hy0..=hy1 {
+                    let y_in = y >= cy0 && y <= cy1;
+                    let y_base = (y - bmin.y) as usize * layer;
+                    let fy = f64::from(y);
+                    for z in hz0..=hz1 {
+                        let yz_in = y_in && z >= cz0 && z <= cz1;
+                        let z_base = y_base + (z - bmin.z) as usize * sx;
+                        let fz = f64::from(z);
+                        for x in hx0..=hx1 {
+                            if yz_in && x >= cx0 && x <= cx1 {
+                                continue;
+                            }
+                            let id = states[z_base + (x - bmin.x) as usize].raw() as usize;
+                            if id == 0 {
+                                continue;
+                            }
+                            let Some(shape) = self.shapes.get(id) else {
+                                continue;
+                            };
+                            if !shape.protrudes {
+                                continue;
+                            }
+                            let pieces = &shape.slices[axis];
+                            if pieces.is_empty() {
+                                continue;
+                            }
+                            let fx = f64::from(x);
+                            let lmin = [min[0] - fx, min[1] - fy, min[2] - fz];
+                            let lmax = [max[0] - fx, max[1] - fy, max[2] - fz];
+                            delta = crate::entity::clip_boxes(lmin, lmax, axis, delta, pieces);
+                            if delta == 0.0 {
+                                return 0.0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        delta
     }
     fn is_web(&self, pos: Pos) -> bool {
         let state = self.world.get(pos);
@@ -369,6 +532,17 @@ pub struct Simulation {
     colliders: Vec<crate::projectiles::ProjectileStateMeta>,
     /// True whenever `bodies`, `minecarts`, or `powder` changed since the last `refresh_bodies`.
     bodies_dirty: bool,
+    /// Monotonic counter bumped whenever an entity is spawned, displaced, or
+    /// restored, paired with `world.state_gen()` (for cart/body physics) and
+    /// `world.inv_gen()` (for hopper carts and hoppers) to detect exact
+    /// fixed-point rest states.
+    entity_edit_gen: u64,
+    cart_physics_rest_gen: Option<(u64, u64)>,
+    hopper_cart_rest_gen: Option<(u64, u64, u64)>,
+    tickers_rest_gen: Option<(u64, u64, u64)>,
+    has_hopper_carts: bool,
+    has_tnt_minecarts: bool,
+    has_egg_layers: bool,
     /// Water per state, indexed by `StateId`; see [`Simulation::set_fluid_tables`].
     water_kinds: Vec<Option<crate::fluid::WaterKind>>,
     lava_kinds: Vec<Option<crate::fluid::WaterKind>>,
@@ -609,6 +783,13 @@ impl Simulation {
             webs: Vec::new(),
             colliders: Vec::new(),
             bodies_dirty: false,
+            entity_edit_gen: 1,
+            cart_physics_rest_gen: None,
+            hopper_cart_rest_gen: None,
+            tickers_rest_gen: None,
+            has_hopper_carts: false,
+            has_tnt_minecarts: false,
+            has_egg_layers: false,
             water_kinds: Vec::new(),
             lava_kinds: Vec::new(),
             bubble_kinds: Vec::new(),
@@ -1030,7 +1211,63 @@ impl Simulation {
     pub fn world_mut(&mut self) -> &mut World {
         #[cfg(feature = "live-wire-plans")]
         self.flush_and_drop_compiled();
+        self.world.clear_entity_watch();
+        self.cart_physics_rest_gen = None;
+        self.hopper_cart_rest_gen = None;
+        self.tickers_rest_gen = None;
         &mut self.world
+    }
+
+    #[inline(always)]
+    pub(crate) fn invalidate_entity_sleep(&mut self) {
+        self.entity_edit_gen = self.entity_edit_gen.wrapping_add(1);
+        self.world.clear_entity_watch();
+        self.cart_physics_rest_gen = None;
+        self.hopper_cart_rest_gen = None;
+        self.tickers_rest_gen = None;
+    }
+
+    /// Populate `world.entity_watch` with the full collision + rail + hopper-cart
+    /// + entityInside + basin neighborhood of every live cart and body so block
+    /// writes outside this zone do not wake sleeping entity physics.
+    pub(crate) fn rebuild_entity_watch(&mut self) {
+        self.world.begin_entity_watch();
+        for cart in &self.minecarts {
+            if cart.removed {
+                continue;
+            }
+            let (min, max) = crate::minecart::cart_aabb(cart.pos);
+            let lo = Pos::new(
+                min[0].floor() as i32 - 1,
+                min[1].floor() as i32 - 2,
+                min[2].floor() as i32 - 1,
+            );
+            let hi = Pos::new(
+                max[0].floor() as i32 + 1,
+                (cart.pos[1] + 1.5).floor().max(max[1].floor() + 1.0) as i32,
+                max[2].floor() as i32 + 1,
+            );
+            self.world.watch_entity_box(lo, hi);
+        }
+        for i in 0..self.bodies.len() {
+            let Some(pos) = self.body_position(&self.bodies[i]) else {
+                continue;
+            };
+            let Some((min, max)) = self.bodies[i].bounds(pos) else {
+                continue;
+            };
+            let lo = Pos::new(
+                min[0].floor() as i32 - 1,
+                min[1].floor() as i32 - 2,
+                min[2].floor() as i32 - 1,
+            );
+            let hi = Pos::new(
+                max[0].floor() as i32 + 1,
+                max[1].floor() as i32 + 1,
+                max[2].floor() as i32 + 1,
+            );
+            self.world.watch_entity_box(lo, hi);
+        }
     }
 
     /// Drain dirty 256-cell page indices from [`World`] without dropping an

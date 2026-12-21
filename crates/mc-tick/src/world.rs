@@ -144,6 +144,13 @@ pub struct World {
     /// Bitset (1 bit per world cell) marking cells owned by an active
     /// `CompiledTickEngine` (compiled logic nodes and compiled dust cells).
     compiled_owned: Vec<u64>,
+    /// Bitset (1 bit per world cell) marking cells adjacent to sleeping
+    /// entities (`carts` and `bodies`). When active, writes outside these cells
+    /// leave `entity_block_gen` untouched so unrelated redstone/piston activity
+    /// does not wake sleeping minecarts.
+    entity_watch: Vec<u64>,
+    entity_watch_active: bool,
+    entity_block_gen: u64,
 }
 
 impl PartialEq for World {
@@ -229,6 +236,9 @@ impl World {
             hybrid_dirty_comps: Vec::new(),
             hybrid_blocked_updates: Vec::new(),
             compiled_owned: Vec::new(),
+            entity_watch: Vec::new(),
+            entity_watch_active: false,
+            entity_block_gen: 1,
         }
     }
 
@@ -297,6 +307,90 @@ impl World {
     #[inline]
     pub fn states_slice(&self) -> &[StateId] {
         &self.states
+    }
+
+    #[inline]
+    pub(crate) fn size_x(&self) -> usize {
+        self.size[0] as usize
+    }
+
+    #[inline]
+    pub(crate) fn layer_stride(&self) -> usize {
+        self.layer_stride
+    }
+
+    #[inline]
+    pub(crate) fn entity_block_gen(&self) -> u64 {
+        self.entity_block_gen
+    }
+
+    #[inline]
+    pub(crate) fn entity_watch_active(&self) -> bool {
+        self.entity_watch_active
+    }
+
+    #[inline]
+    pub(crate) fn clear_entity_watch(&mut self) {
+        self.entity_watch_active = false;
+        self.entity_block_gen = self.entity_block_gen.wrapping_add(1);
+    }
+
+    pub(crate) fn begin_entity_watch(&mut self) {
+        let words = (self.states.len() + 63) >> 6;
+        if self.entity_watch.len() != words {
+            self.entity_watch.resize(words, 0);
+        }
+        self.entity_watch.fill(0);
+        self.entity_watch_active = true;
+    }
+
+    pub(crate) fn watch_entity_box(&mut self, min: Pos, max: Pos) {
+        let x0 = min.x.max(self.bounds.min.x);
+        let x1 = max.x.min(self.bounds.max.x);
+        let y0 = min.y.max(self.bounds.min.y);
+        let y1 = max.y.min(self.bounds.max.y);
+        let z0 = min.z.max(self.bounds.min.z);
+        let z1 = max.z.min(self.bounds.max.z);
+        if x0 > x1 || y0 > y1 || z0 > z1 {
+            return;
+        }
+        let sx = self.size[0] as usize;
+        let layer = self.layer_stride;
+        let bmin = self.bounds.min;
+        for y in y0..=y1 {
+            let y_base = (y - bmin.y) as usize * layer;
+            for z in z0..=z1 {
+                let z_base = y_base + (z - bmin.z) as usize * sx;
+                for x in x0..=x1 {
+                    let idx = z_base + (x - bmin.x) as usize;
+                    self.entity_watch[idx >> 6] |= 1u64 << (idx & 63);
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_entity_watched_pos(&self, pos: Pos) -> bool {
+        if !self.entity_watch_active {
+            return true;
+        }
+        let Some(idx) = self.index(pos) else {
+            return false;
+        };
+        let word = idx >> 6;
+        word < self.entity_watch.len() && (self.entity_watch[word] & (1u64 << (idx & 63))) != 0
+    }
+
+    #[inline(always)]
+    fn touch_entity_watch(&mut self, idx: usize) {
+        if self.entity_watch_active {
+            let word = idx >> 6;
+            if word < self.entity_watch.len()
+                && (self.entity_watch[word] & (1u64 << (idx & 63))) != 0
+            {
+                self.entity_block_gen = self.entity_block_gen.wrapping_add(1);
+            }
+        }
     }
 
     /// Convert a flat index in [`World::states_slice`] back to its [`Pos`].
@@ -657,6 +751,9 @@ impl World {
         self.bump_gen();
         self.compiled_owned.clear();
         self.hybrid_blocking = false;
+        self.entity_watch.clear();
+        self.entity_watch_active = false;
+        self.entity_block_gen = self.entity_block_gen.wrapping_add(1);
         #[cfg(feature = "live-wire-plans")]
         {
             self.live.clear();
@@ -846,6 +943,7 @@ impl World {
                 self.hybrid_changed_blocks.push((pos, previous, state));
             }
             self.mark_dirty_index(index);
+            self.touch_entity_watch(index);
             self.bump_gen();
             #[cfg(feature = "live-wire-plans")]
             {
@@ -872,6 +970,7 @@ impl World {
                 self.hybrid_changed_blocks.push((pos, previous, state));
             }
             self.mark_dirty_index(index);
+            self.touch_entity_watch(index);
             self.bump_gen();
             #[cfg(feature = "live-wire-plans")]
             {
@@ -893,6 +992,7 @@ impl World {
             self.hybrid_changed_blocks.push((pos, previous, state));
         }
         self.mark_dirty_index(index);
+        self.touch_entity_watch(index);
         self.bump_gen();
         #[cfg(feature = "live-wire-plans")]
         {
@@ -917,6 +1017,7 @@ impl World {
             self.hybrid_changed_blocks.push((pos, previous, state));
         }
         self.mark_dirty_index(index);
+        self.touch_entity_watch(index);
         self.bump_state_gen();
         #[cfg(feature = "live-wire-plans")]
         {
@@ -1020,6 +1121,7 @@ impl World {
     #[inline]
     pub(crate) fn raw_states_and_dirty_mut(&mut self) -> (&mut [StateId], &mut [u64], &mut Vec<Pos>) {
         self.bump_gen();
+        self.entity_block_gen = self.entity_block_gen.wrapping_add(1);
         (&mut self.states, &mut self.dirty_pages, &mut self.dirty_comparators)
     }
 

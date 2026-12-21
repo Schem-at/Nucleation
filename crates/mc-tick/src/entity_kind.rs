@@ -35,6 +35,29 @@
 //! instead of four places to forget.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// Fast non-cryptographic FNV-1a hasher for short `&str` entity registry keys.
+#[derive(Default)]
+struct StrHasher(u64);
+
+impl Hasher for StrHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.0 == 0 { 0xcbf29ce484222325 } else { self.0 };
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        self.0 = h;
+    }
+}
+
+type StrBuildHasher = BuildHasherDefault<StrHasher>;
 
 /// How an entity of some kind moves — and whether it moves at all.
 ///
@@ -254,7 +277,7 @@ impl EntityBehaviour for EntityKind {
 /// the hot path the block table is.
 #[derive(Default)]
 pub struct EntityTable {
-    entries: HashMap<&'static str, Box<dyn EntityBehaviour>>,
+    entries: HashMap<&'static str, Box<dyn EntityBehaviour>, StrBuildHasher>,
 }
 
 impl std::fmt::Debug for EntityTable {
@@ -272,7 +295,7 @@ impl EntityTable {
     /// kind that is not registered is refused by name.
     pub fn new() -> Self {
         Self {
-            entries: HashMap::new(),
+            entries: HashMap::with_hasher(StrBuildHasher::default()),
         }
     }
 

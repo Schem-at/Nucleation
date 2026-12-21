@@ -383,6 +383,24 @@ impl Simulation {
         self.minecarts = checkpoint.minecarts.clone();
         self.bodies = checkpoint.bodies.clone();
         self.bodies_dirty = true;
+        self.invalidate_entity_sleep();
+        self.has_hopper_carts = self
+            .minecarts
+            .iter()
+            .any(|c| !c.removed && c.kind == "minecraft:hopper_minecart");
+        self.has_tnt_minecarts = self
+            .minecarts
+            .iter()
+            .any(|c| !c.removed && c.kind == "minecraft:tnt_minecart");
+        self.has_egg_layers = self.bodies.iter().any(|b| {
+            matches!(
+                b.physics,
+                crate::entity::BodyPhysics::Rider {
+                    egg_lay_time: Some(_),
+                    ..
+                } | crate::entity::BodyPhysics::Hen { .. }
+            )
+        });
         self.tnts = checkpoint.tnts.clone();
         self.arrows = checkpoint.arrows.clone();
         self.wind_charges = checkpoint.wind_charges.clone();

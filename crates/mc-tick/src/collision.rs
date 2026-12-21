@@ -13,6 +13,10 @@ use crate::vanilla::Descriptor;
 pub(crate) struct Shape {
     pub(crate) parts: Vec<ShapeBox>,
     pub(crate) slow: bool,
+    /// True if any part extends outside `[0.0, 1.0]^3` (e.g. fence height 1.5
+    /// or non-short piston head arm `-0.25..1.25`). Only protruding shapes can
+    /// collide from the 1-cell halo outside the core swept box.
+    pub(crate) protrudes: bool,
     // Split in the direction of movement only. This represents the same
     // occupied space on each axis without a Cartesian product of planes.
     pub(crate) slices: [Vec<ShapeBox>; 3],
@@ -146,6 +150,9 @@ impl Shape {
             };
             shape.split(axis, planes);
         }
+        shape.protrudes = shape.parts.iter().any(|&(lo, hi)| {
+            lo[0] < 0.0 || lo[1] < 0.0 || lo[2] < 0.0 || hi[0] > 1.0 || hi[1] > 1.0 || hi[2] > 1.0
+        });
         shape
     }
 
@@ -282,6 +289,9 @@ impl Shape {
         for (axis, planes) in grid.into_iter().enumerate() {
             s.split(axis, planes);
         }
+        s.protrudes = s.parts.iter().any(|&(lo, hi)| {
+            lo[0] < 0.0 || lo[1] < 0.0 || lo[2] < 0.0 || hi[0] > 1.0 || hi[1] > 1.0 || hi[2] > 1.0
+        });
         s
     }
 }

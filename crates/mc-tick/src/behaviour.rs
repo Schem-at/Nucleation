@@ -1488,6 +1488,7 @@ impl<'a> TickCtx<'a> {
                 contents: None,
             });
         }
+        self.world.bump_inv_gen();
         if let Some(log) = self.inv_log.as_deref_mut() {
             log.push(InventoryChange {
                 tick: self.tick,

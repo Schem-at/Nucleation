@@ -1292,26 +1292,31 @@ pub(crate) fn collide_move_among(
 ) -> ([f64; 3], [bool; 3]) {
     let mut movement = movement;
     let mut hit = [false; 3];
-    let clipped = clip_boxes(
-        min,
-        max,
-        1,
-        world.clip_block_axis(min, max, 1, movement[1]),
-        obstacles,
-    );
-    hit[1] = clipped != movement[1];
-    // Older servers gather possible obstacles from the original box,
-    // expanded only by positive/negative travel. A NaN Y component gives
-    // no expansion. Preserve that Y range for the horizontal sweeps so a
-    // distant block cannot become an obstacle via a NaN-to-zero cast.
-    if !clipped.is_nan() || !world.legacy_cart_physics() {
-        min[1] += clipped;
-        max[1] += clipped;
+    if movement[1] != 0.0 {
+        let clipped = clip_boxes(
+            min,
+            max,
+            1,
+            world.clip_block_axis(min, max, 1, movement[1]),
+            obstacles,
+        );
+        hit[1] = clipped != movement[1];
+        // Older servers gather possible obstacles from the original box,
+        // expanded only by positive/negative travel. A NaN Y component gives
+        // no expansion. Preserve that Y range for the horizontal sweeps so a
+        // distant block cannot become an obstacle via a NaN-to-zero cast.
+        if !clipped.is_nan() || !world.legacy_cart_physics() {
+            min[1] += clipped;
+            max[1] += clipped;
+        }
+        movement[1] = clipped;
     }
-    movement[1] = clipped;
     let x_first = movement[0].abs() > movement[2].abs();
     let order: [usize; 2] = if x_first { [0, 2] } else { [2, 0] };
     for &axis in &order {
+        if movement[axis] == 0.0 {
+            continue;
+        }
         let clipped = clip_boxes(
             min,
             max,
@@ -1343,7 +1348,7 @@ fn transverse_axes(axis: usize) -> [usize; 2] {
 /// 1.8e-15 one way or 1.9e-8 the other, purely from the float arithmetic in
 /// `0.98F`, and only a tolerance this size makes them reliably block each other.
 #[inline]
-fn clip_boxes(
+pub(crate) fn clip_boxes(
     min: [f64; 3],
     max: [f64; 3],
     axis: usize,
@@ -1353,6 +1358,9 @@ fn clip_boxes(
     const EPSILON: f64 = 1.0e-7;
     if delta.is_nan() {
         return delta;
+    }
+    if delta.abs() < EPSILON {
+        return 0.0;
     }
     let [a, b] = transverse_axes(axis);
     for (omin, omax) in obstacles {
