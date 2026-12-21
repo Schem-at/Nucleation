@@ -1,0 +1,15 @@
+[package]
+name = "mc-tick-jni"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+description = "JNI / native backend exposing mc-tick and Cranelift JIT to Minecraft Fabric servers"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+mc-tick = { path = "../mc-tick", features = ["live-wire-plans"] }
+mc-tick-jit = { path = "../mc-tick-jit", features = ["native"] }
+jni = "0.21.1"

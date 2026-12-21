@@ -1,0 +1,696 @@
+//! JNI entrypoints for `io.schemat.nucleation.tick.NativeTickBridge`.
+//!
+//! All hot per-tick transfers use packed primitive arrays (`jintArray`,
+//! `jlongArray`) to avoid per-block JNI object allocations.
+
+pub mod engine;
+
+use engine::{ContainerSnapshot, FabricRegionEngine, RegionSnapshot, ScheduledTickSnapshot};
+use jni::objects::{JClass, JIntArray, JLongArray, JObjectArray, JString};
+use jni::sys::{jboolean, jdouble, jfloat, jint, jlong, JNI_TRUE};
+use jni::JNIEnv;
+use mc_tick::inventory::ItemStack;
+use mc_tick::Pos;
+
+fn throw_runtime(env: &mut JNIEnv<'_>, msg: &str) {
+    let _ = env.throw_new("java/lang/RuntimeException", msg);
+}
+
+fn read_string_array(env: &mut JNIEnv<'_>, arr: &JObjectArray<'_>) -> Result<Vec<String>, String> {
+    let len = env
+        .get_array_length(arr)
+        .map_err(|e| format!("get_array_length: {e}"))?;
+    let mut out = Vec::with_capacity(len as usize);
+    for i in 0..len {
+        let obj = env
+            .get_object_array_element(arr, i)
+            .map_err(|e| format!("get_object_array_element({i}): {e}"))?;
+        let jstr = JString::from(obj);
+        let rust_str: String = env
+            .get_string(&jstr)
+            .map_err(|e| format!("get_string({i}): {e}"))?
+            .into();
+        out.push(rust_str);
+    }
+    Ok(out)
+}
+
+fn read_int_array(env: &JNIEnv<'_>, arr: &JIntArray<'_>) -> Result<Vec<i32>, String> {
+    let len = env
+        .get_array_length(arr)
+        .map_err(|e| format!("get_array_length: {e}"))?;
+    let mut buf = vec![0i32; len as usize];
+    if len > 0 {
+        env.get_int_array_region(arr, 0, &mut buf)
+            .map_err(|e| format!("get_int_array_region: {e}"))?;
+    }
+    Ok(buf)
+}
+
+/// Create a new `FabricRegionEngine` from packed arrays.
+///
+/// - `originSizeDv`: `[ox, oy, oz, sx, sy, sz, dataVersion]`
+/// - `palette`: distinct block-state descriptors (`BlockStateParser.serialize`)
+/// - `blocks`: packed `[lx, ly, lz, paletteIdx, ...]`
+/// - `blockEntities`: packed `[lx, ly, lz, ...]`
+/// - `comparators`: packed `[lx, ly, lz, outputSignal, ...]`
+/// - `containerHeaders`: packed `[lx, ly, lz, nameIdx, blockedSlotsMask, stackCount, ...]`
+/// - `containerNames`: string table indexed by `nameIdx`
+/// - `containerSlots`: packed `[slot, count, itemIdIdx, ...]`
+/// - `itemNames`: string table indexed by `itemIdIdx`
+/// - `pendingTicks`: packed `[lx, ly, lz, delay, priority, ...]`
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeCreate<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    origin_size_dv: JIntArray<'local>,
+    palette: JObjectArray<'local>,
+    blocks: JIntArray<'local>,
+    block_entities: JIntArray<'local>,
+    comparators: JIntArray<'local>,
+    container_headers: JIntArray<'local>,
+    container_names: JObjectArray<'local>,
+    container_slots: JIntArray<'local>,
+    item_names: JObjectArray<'local>,
+    pending_ticks: JIntArray<'local>,
+) -> jlong {
+    let res: Result<FabricRegionEngine, String> = (|| {
+        let meta = read_int_array(&env, &origin_size_dv)?;
+        if meta.len() < 7 {
+            return Err("originSizeDv requires 7 ints".into());
+        }
+        let origin = Pos::new(meta[0], meta[1], meta[2]);
+        let size = (meta[3], meta[4], meta[5]);
+        let data_version = meta[6];
+
+        let pal = read_string_array(&mut env, &palette)?;
+        let raw_blocks = read_int_array(&env, &blocks)?;
+        let mut parsed_blocks = Vec::with_capacity(raw_blocks.len() / 4);
+        for c in raw_blocks.chunks_exact(4) {
+            parsed_blocks.push((Pos::new(c[0], c[1], c[2]), c[3] as usize));
+        }
+
+        let raw_bes = read_int_array(&env, &block_entities)?;
+        let mut parsed_bes = Vec::with_capacity(raw_bes.len() / 3);
+        for c in raw_bes.chunks_exact(3) {
+            parsed_bes.push(Pos::new(c[0], c[1], c[2]));
+        }
+
+        let raw_comps = read_int_array(&env, &comparators)?;
+        let mut parsed_comps = Vec::with_capacity(raw_comps.len() / 4);
+        for c in raw_comps.chunks_exact(4) {
+            parsed_comps.push((Pos::new(c[0], c[1], c[2]), c[3].clamp(0, 15) as u8));
+        }
+
+        let c_headers = read_int_array(&env, &container_headers)?;
+        let c_names = read_string_array(&mut env, &container_names)?;
+        let c_slots = read_int_array(&env, &container_slots)?;
+        let i_names = read_string_array(&mut env, &item_names)?;
+
+        let mut containers = Vec::with_capacity(c_headers.len() / 6);
+        let mut slot_cursor = 0usize;
+        for h in c_headers.chunks_exact(6) {
+            let pos = Pos::new(h[0], h[1], h[2]);
+            let block_name = c_names
+                .get(h[3] as usize)
+                .cloned()
+                .ok_or_else(|| format!("invalid container name index {}", h[3]))?;
+            let blocked_slots = h[4] as u16;
+            let stack_count = h[5].max(0) as usize;
+            let mut stacks = Vec::with_capacity(stack_count);
+            for _ in 0..stack_count {
+                if slot_cursor + 3 > c_slots.len() {
+                    return Err("container_slots truncated".into());
+                }
+                let slot = c_slots[slot_cursor] as u8;
+                let count = c_slots[slot_cursor + 1] as u8;
+                let item_id = i_names
+                    .get(c_slots[slot_cursor + 2] as usize)
+                    .cloned()
+                    .ok_or_else(|| "invalid item name index".to_string())?;
+                slot_cursor += 3;
+                stacks.push(ItemStack {
+                    slot,
+                    id: item_id,
+                    count,
+                    contents: None,
+                });
+            }
+            containers.push(ContainerSnapshot {
+                pos,
+                block_name,
+                stacks,
+                blocked_slots,
+            });
+        }
+
+        let raw_ticks = read_int_array(&env, &pending_ticks)?;
+        let mut parsed_ticks = Vec::with_capacity(raw_ticks.len() / 5);
+        for c in raw_ticks.chunks_exact(5) {
+            parsed_ticks.push(ScheduledTickSnapshot {
+                pos: Pos::new(c[0], c[1], c[2]),
+                delay: c[3].max(1) as u64,
+                priority: c[4],
+            });
+        }
+
+        FabricRegionEngine::from_snapshot(RegionSnapshot {
+            origin,
+            size,
+            data_version,
+            palette: pal,
+            blocks: parsed_blocks,
+            block_entities: parsed_bes,
+            comparator_outputs: parsed_comps,
+            containers,
+            pending_ticks: parsed_ticks,
+            entities: Vec::new(),
+        })
+    })();
+
+    match res {
+        Ok(engine) => Box::into_raw(Box::new(engine)) as jlong,
+        Err(msg) => {
+            throw_runtime(&mut env, &msg);
+            0
+        }
+    }
+}
+
+/// Free a `FabricRegionEngine` handle.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeDestroy<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) {
+    if handle != 0 {
+        unsafe {
+            drop(Box::from_raw(handle as *mut FabricRegionEngine));
+        }
+    }
+}
+
+/// Spawn an arrow entity into the bound region (supports Breeze `AIM_DEFLECT` owner UUID).
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeAddArrow<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    x: jdouble,
+    y: jdouble,
+    z: jdouble,
+    vx: jdouble,
+    vy: jdouble,
+    vz: jdouble,
+    has_owner: jboolean,
+    u0: jint,
+    u1: jint,
+    u2: jint,
+    u3: jint,
+    in_ground: jboolean,
+    in_block_state: JString<'local>,
+    life: jint,
+    pickup: jint,
+    damage: jdouble,
+    left_owner: jboolean,
+) {
+    if handle == 0 {
+        return;
+    }
+    let in_block = if in_block_state.is_null() {
+        None
+    } else {
+        env.get_string(&in_block_state)
+            .ok()
+            .map(String::from)
+            .filter(|s| !s.is_empty())
+    };
+    let owner = (has_owner == JNI_TRUE).then_some([u0, u1, u2, u3]);
+    let ent = FabricRegionEngine::build_spawned_arrow(
+        [x, y, z],
+        [vx, vy, vz],
+        owner,
+        in_ground == JNI_TRUE,
+        in_block,
+        life.max(0) as u32,
+        pickup.clamp(0, 2) as u8,
+        damage,
+        left_owner == JNI_TRUE,
+    );
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    if let Err(e) = engine.spawn_entity(&ent) {
+        throw_runtime(&mut env, &e);
+    }
+}
+
+/// Spawn a body entity (e.g. `minecraft:breeze`, `minecraft:boat`, `minecraft:armor_stand`).
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeAddBody<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    kind: JString<'local>,
+    x: jdouble,
+    y: jdouble,
+    z: jdouble,
+    vx: jdouble,
+    vy: jdouble,
+    vz: jdouble,
+    leashed: jboolean,
+) {
+    if handle == 0 {
+        return;
+    }
+    let Ok(k) = env.get_string(&kind) else {
+        return;
+    };
+    let ent = FabricRegionEngine::build_spawned_body(
+        k.into(),
+        [x, y, z],
+        [vx, vy, vz],
+        leashed == JNI_TRUE,
+        Vec::new(),
+    );
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    if let Err(e) = engine.spawn_entity(&ent) {
+        throw_runtime(&mut env, &e);
+    }
+}
+
+/// Spawn a wind charge / breeze wind charge entity.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeAddWindCharge<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    kind: JString<'local>,
+    x: jdouble,
+    y: jdouble,
+    z: jdouble,
+    vx: jdouble,
+    vy: jdouble,
+    vz: jdouble,
+    accel: jdouble,
+    has_owner: jboolean,
+    u0: jint,
+    u1: jint,
+    u2: jint,
+    u3: jint,
+) {
+    if handle == 0 {
+        return;
+    }
+    let Ok(k) = env.get_string(&kind) else {
+        return;
+    };
+    let owner = (has_owner == JNI_TRUE).then_some([u0, u1, u2, u3]);
+    let ent = FabricRegionEngine::build_spawned_wind_charge(
+        k.into(),
+        [x, y, z],
+        [vx, vy, vz],
+        accel,
+        owner,
+    );
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    if let Err(e) = engine.spawn_entity(&ent) {
+        throw_runtime(&mut env, &e);
+    }
+}
+
+/// Spawn an item entity into the bound region.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeAddItem<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    item_id: JString<'local>,
+    count: jint,
+    x: jdouble,
+    y: jdouble,
+    z: jdouble,
+    vx: jdouble,
+    vy: jdouble,
+    vz: jdouble,
+    pickup_delay: jint,
+    age: jint,
+    on_ground: jboolean,
+) {
+    if handle == 0 {
+        return;
+    }
+    let Ok(id) = env.get_string(&item_id) else {
+        return;
+    };
+    let ent = FabricRegionEngine::build_spawned_item(
+        [x, y, z],
+        [vx, vy, vz],
+        id.into(),
+        count.clamp(1, 64) as u8,
+        pickup_delay.max(0) as u32,
+        age.max(0) as u32,
+        on_ground == JNI_TRUE,
+    );
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    if let Err(e) = engine.spawn_entity(&ent) {
+        throw_runtime(&mut env, &e);
+    }
+}
+
+/// Step or warp the engine.
+/// Returns `long[7]`: `[ticksRun, stopReason, tier, compiledCompiles, jitCodeBytes, elapsedNs, totalTicks]`.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeStep<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    ticks: jlong,
+    stop_on_quiescent: jboolean,
+) -> JLongArray<'local> {
+    if handle == 0 {
+        throw_runtime(&mut env, "null engine handle");
+        return JLongArray::default();
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    let stats = engine.step(ticks.max(0) as u64, stop_on_quiescent == JNI_TRUE);
+    let arr_data = [
+        stats.ticks_run as jlong,
+        stats.stop_reason as jlong,
+        stats.tier as jlong,
+        stats.compiled_compiles as jlong,
+        stats.jit_code_bytes as jlong,
+        stats.elapsed_ns as jlong,
+        stats.total_ticks as jlong,
+    ];
+    match env.new_long_array(arr_data.len() as i32) {
+        Ok(out) => {
+            let _ = env.set_long_array_region(&out, 0, &arr_data);
+            out
+        }
+        Err(e) => {
+            throw_runtime(&mut env, &format!("new_long_array: {e}"));
+            JLongArray::default()
+        }
+    }
+}
+
+/// Drain deduplicated block deltas: `[lx, ly, lz, stateIdRaw, ...]`.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeDrainBlockDeltas<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> JIntArray<'local> {
+    if handle == 0 {
+        return JIntArray::default();
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    let deltas = engine.drain_block_deltas();
+    match env.new_int_array(deltas.len() as i32) {
+        Ok(out) => {
+            if !deltas.is_empty() {
+                let _ = env.set_int_array_region(&out, 0, &deltas);
+            }
+            out
+        }
+        Err(e) => {
+            throw_runtime(&mut env, &format!("new_int_array: {e}"));
+            JIntArray::default()
+        }
+    }
+}
+
+/// Drain comparator `OutputSignal` deltas: `[lx, ly, lz, signal, ...]`.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeDrainComparatorDeltas<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> JIntArray<'local> {
+    if handle == 0 {
+        return JIntArray::default();
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    let deltas = engine.drain_comparator_deltas();
+    match env.new_int_array(deltas.len() as i32) {
+        Ok(out) => {
+            if !deltas.is_empty() {
+                let _ = env.set_int_array_region(&out, 0, &deltas);
+            }
+            out
+        }
+        Err(e) => {
+            throw_runtime(&mut env, &format!("new_int_array: {e}"));
+            JIntArray::default()
+        }
+    }
+}
+
+/// Export pending block ticks for seamless handoff back to vanilla `ServerLevel` on unbind:
+/// packed `[lx, ly, lz, remainingDelay, ...]`.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeExportPendingTicks<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> JIntArray<'local> {
+    if handle == 0 {
+        return JIntArray::default();
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    let ticks = engine.export_pending_ticks();
+    let mut packed = Vec::with_capacity(ticks.len() * 4);
+    for (pos, delay) in ticks {
+        packed.push(pos.x);
+        packed.push(pos.y);
+        packed.push(pos.z);
+        packed.push(delay.min(i32::MAX as u64) as i32);
+    }
+    match env.new_int_array(packed.len() as i32) {
+        Ok(out) => {
+            if !packed.is_empty() {
+                let _ = env.set_int_array_region(&out, 0, &packed);
+            }
+            out
+        }
+        Err(e) => {
+            throw_runtime(&mut env, &format!("new_int_array: {e}"));
+            JIntArray::default()
+        }
+    }
+}
+
+/// Drain inventory slot deltas as a `String[]` formatted `x,y,z,slot,count,item_id`.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeDrainInventoryDeltas<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> JObjectArray<'local> {
+    if handle == 0 {
+        return JObjectArray::default();
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    let deltas = engine.drain_inventory_deltas();
+    let Ok(str_cls) = env.find_class("java/lang/String") else {
+        return JObjectArray::default();
+    };
+    let Ok(out) = env.new_object_array(deltas.len() as i32, str_cls, JString::default()) else {
+        return JObjectArray::default();
+    };
+    for (i, d) in deltas.iter().enumerate() {
+        let line = format!(
+            "{},{},{},{},{},{}",
+            d.pos.x, d.pos.y, d.pos.z, d.slot, d.count, d.item_id
+        );
+        if let Ok(jstr) = env.new_string(&line) {
+            let _ = env.set_object_array_element(&out, i as i32, jstr);
+        }
+    }
+    out
+}
+
+/// Fetch any newly interned palette descriptors starting at `fromIndex`.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeFetchPaletteSince<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    from_index: jint,
+) -> JObjectArray<'local> {
+    if handle == 0 {
+        return JObjectArray::default();
+    }
+    let engine = unsafe { &*(handle as *const FabricRegionEngine) };
+    let descs = engine.palette_descriptors_since(from_index.max(0) as usize);
+    let Ok(str_cls) = env.find_class("java/lang/String") else {
+        return JObjectArray::default();
+    };
+    let Ok(out) = env.new_object_array(descs.len() as i32, str_cls, JString::default()) else {
+        return JObjectArray::default();
+    };
+    for (i, d) in descs.iter().enumerate() {
+        if let Ok(jstr) = env.new_string(d) {
+            let _ = env.set_object_array_element(&out, i as i32, jstr);
+        }
+    }
+    out
+}
+
+/// Return the refusal reason string, or null if none.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeGetRefusal<
+    'local,
+>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> JString<'local> {
+    if handle == 0 {
+        return JString::default();
+    }
+    let engine = unsafe { &*(handle as *const FabricRegionEngine) };
+    match engine.refusal() {
+        Some(msg) => env.new_string(msg).unwrap_or_default(),
+        None => JString::default(),
+    }
+}
+
+/// Trigger a player right-click (`use_block`) on a lever, button, or note block.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeUseBlock<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    lx: jint,
+    ly: jint,
+    lz: jint,
+) {
+    if handle == 0 {
+        return;
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    if let Err(e) = engine.use_block(Pos::new(lx, ly, lz)) {
+        throw_runtime(&mut env, &e);
+    }
+}
+
+/// Apply an external block edit inside the bound region.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeSetBlock<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    lx: jint,
+    ly: jint,
+    lz: jint,
+    descriptor: JString<'local>,
+) {
+    if handle == 0 {
+        return;
+    }
+    let Ok(desc) = env.get_string(&descriptor) else {
+        return;
+    };
+    let desc_str: String = desc.into();
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    if let Err(e) = engine.set_block(Pos::new(lx, ly, lz), &desc_str) {
+        throw_runtime(&mut env, &e);
+    }
+}
+
+/// Update a player's position and look direction `(yaw, pitch)` in local coordinates.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeSetPlayer<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    u0: jint,
+    u1: jint,
+    u2: jint,
+    u3: jint,
+    x: jdouble,
+    y: jdouble,
+    z: jdouble,
+    yaw: jfloat,
+    pitch: jfloat,
+) {
+    if handle == 0 {
+        return;
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    engine.set_player([u0, u1, u2, u3], [x, y, z], yaw, pitch);
+}
+
+/// Update a player's look direction `(yaw, pitch)` for owned arrows (`AIM_DEFLECT`).
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeSetPlayerLook<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    u0: jint,
+    u1: jint,
+    u2: jint,
+    u3: jint,
+    yaw: jfloat,
+    pitch: jfloat,
+) {
+    if handle == 0 {
+        return;
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    engine.set_player_look([u0, u1, u2, u3], yaw, pitch);
+}
+
+/// Enable/disable Tier 2 Cranelift native JIT compilation.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeSetJitEnabled<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    enabled: jboolean,
+) {
+    if handle == 0 {
+        return;
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    engine.set_jit_enabled(enabled == JNI_TRUE);
+}
+
+/// Enable/disable fast wire-network collapsing.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeSetFastWire<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    enabled: jboolean,
+) {
+    if handle == 0 {
+        return;
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    engine.set_fast_wire(enabled == JNI_TRUE);
+}

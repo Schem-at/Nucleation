@@ -3381,6 +3381,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mc-tick-jni"
+version = "0.1.0"
+dependencies = [
+ "jni",
+ "mc-tick",
+ "mc-tick-jit",
+]
+
+[[package]]
 name = "mc-tick-trace"
 version = "0.1.0"
 dependencies = [

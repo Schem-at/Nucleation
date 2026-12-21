@@ -458,6 +458,28 @@ impl World {
         self.bounds
     }
 
+    /// Monotonic generation counter bumped on every block or comparator-output mutation.
+    #[inline]
+    pub fn state_gen(&self) -> u64 {
+        self.state_gen
+    }
+
+    /// Contiguous row slice covering `(x0..x0 + len, y, z)` when entirely within bounds.
+    #[inline]
+    pub fn row_slice(&self, x0: i32, y: i32, z: i32, len: usize) -> Option<&[StateId]> {
+        if len == 0 {
+            return Some(&[]);
+        }
+        let x = x0.wrapping_sub(self.bounds.min.x) as u32;
+        let yy = y.wrapping_sub(self.bounds.min.y) as u32;
+        let zz = z.wrapping_sub(self.bounds.min.z) as u32;
+        if yy >= self.size[1] || zz >= self.size[2] || (x as usize) + len > self.size[0] as usize {
+            return None;
+        }
+        let start = yy as usize * self.layer_stride + zz as usize * self.size[0] as usize + x as usize;
+        Some(&self.states[start..start + len])
+    }
+
     /// The state at `pos`.
     ///
     /// # Out of bounds

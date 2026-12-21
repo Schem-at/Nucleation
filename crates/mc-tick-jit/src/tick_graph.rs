@@ -2124,15 +2124,13 @@ fn classify_block(id: StateId, reg: &mut StateRegistry) -> Result<Part, CompileE
         ),
         "redstone_lamp" => (BlockKind::Lamp, ""),
         "redstone_block" => (BlockKind::RedstoneBlock, ""),
-        "barrel" | "chest" | "trapped_chest" | "hopper" | "dropper" | "dispenser" | "furnace"
-        | "blast_furnace" | "smoker" | "brewing_stand" | "shulker_box" | "composter"
-        | "lectern" | "cauldron" | "jukebox" | "chiseled_bookshelf" | "crafter" => {
-            (BlockKind::Container, "")
-        }
+        "barrel" | "chest" | "trapped_chest" | "furnace" | "blast_furnace" | "smoker"
+        | "brewing_stand" | "shulker_box" | "composter" | "lectern" | "cauldron" | "jukebox"
+        | "chiseled_bookshelf" => (BlockKind::Container, ""),
         n if n.ends_with("_shulker_box") => (BlockKind::Container, ""),
         "piston" | "sticky_piston" | "piston_head" | "moving_piston" | "observer"
         | "scaffolding" | "slime_block" | "honey_block" | "tnt" | "sand" | "red_sand"
-        | "gravel" => {
+        | "gravel" | "crafter" | "hopper" | "dropper" | "dispenser" => {
             return Err(CompileError::UnsupportedComponent(format!(
                 "dynamic block {name} requires full mc-tick simulation"
             )));

@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "id": "nucleation-tick",
+  "version": "${version}",
+  "name": "Nucleation Tick Engine",
+  "description": "High-speed vanilla-exact mc-tick + Cranelift JIT physics/redstone tick backend for Minecraft 26.3 Fabric servers.",
+  "authors": ["Schem.at / Nucleation"],
+  "license": "MIT",
+  "environment": "server",
+  "entrypoints": {
+    "main": ["io.schemat.nucleation.tick.NucleationTickMod"]
+  },
+  "mixins": ["nucleation-tick.mixins.json"],
+  "depends": {
+    "fabricloader": ">=0.20.1",
+    "minecraft": "~26.3",
+    "java": ">=25",
+    "fabric-api": "*"
+  },
+  "suggests": {
+    "worldedit": ">=7.4.6"
+  }
+}
