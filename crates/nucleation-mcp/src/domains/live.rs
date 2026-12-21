@@ -274,9 +274,12 @@ fn http_raw(
     }
     req.push_str("\r\n");
 
+    let mut wire = Vec::with_capacity(req.len() + body_bytes.len());
+    wire.extend_from_slice(req.as_bytes());
+    wire.extend_from_slice(body_bytes);
+
     stream
-        .write_all(req.as_bytes())
-        .and_then(|_| stream.write_all(body_bytes))
+        .write_all(&wire)
         .and_then(|_| stream.flush())
         .map_err(|e| format!("write request to {host}:{port}: {e}"))?;
 
@@ -365,9 +368,31 @@ mod tests {
         let handle = std::thread::spawn(move || {
             for _ in 0..2 {
                 let (mut sock, _) = listener.accept().unwrap();
-                let mut buf = [0u8; 4096];
-                let n = sock.read(&mut buf).unwrap();
-                let req = String::from_utf8_lossy(&buf[..n]);
+                let mut req_bytes = Vec::new();
+                let mut tmp = [0u8; 1024];
+                loop {
+                    let n = sock.read(&mut tmp).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    req_bytes.extend_from_slice(&tmp[..n]);
+                    if let Some(h_end) = req_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&req_bytes[..h_end]);
+                        let content_len = head
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if req_bytes.len() >= h_end + 4 + content_len {
+                            break;
+                        }
+                    }
+                }
+                let req = String::from_utf8_lossy(&req_bytes);
                 let authorized = req.contains("Authorization: Bearer secret123");
                 let (status, body) = if !authorized {
                     ("403 Forbidden", r#"{"ok":false,"error":"forbidden"}"#)
