@@ -16,6 +16,7 @@
 #![forbid(unsafe_code)]
 
 pub mod check;
+pub mod evolve;
 pub mod runner;
 pub mod scenario;
 pub mod sweep;
@@ -23,6 +24,10 @@ pub mod sweep;
 pub use check::{
     Baseline, Check, CheckFailure, CheckSet, FnCheck, ItemConservation, MustSettle,
     NoEscapedItems, NoLingeringItems, NoRefusal, ReturnToBaseline,
+};
+pub use evolve::{
+    CandidateScore, EvolutionConfig, EvolutionEngine, EvolutionReport, Gene, GeneChange, GeneKind,
+    GeneSpace, GenerationSummary, Genome,
 };
 pub use runner::{FailureCluster, LabReport, LabRunner, ReplayResult, StopPolicy};
 pub use scenario::{apply_action, count_total_items, execute_scenario, Action, RunSummary, Scenario, TimedAction};

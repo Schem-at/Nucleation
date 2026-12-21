@@ -424,11 +424,7 @@ fn classify_probe_signal(descriptor: &str) -> u8 {
                     return p.min(15);
                 }
             }
-            "powered" | "lit" | "extended" | "triggered" => {
-                if v == "true" {
-                    return 15;
-                }
-            }
+            "powered" | "lit" | "extended" | "triggered" if v == "true" => return 15,
             _ => {}
         }
     }
@@ -1090,11 +1086,10 @@ impl FabricRegionEngine {
         out.push(((tick >> 32) & 0xFFFF_FFFF) as i32);
 
         for p in &self.probes {
-            let duty_x10 = if p.total_sampled > 0 {
-                ((p.high_ticks * 1000) / p.total_sampled).min(1000) as i32
-            } else {
-                0
-            };
+            let duty_x10 = (p.high_ticks * 1000)
+                .checked_div(p.total_sampled)
+                .unwrap_or(0)
+                .min(1000) as i32;
             out.push(p.id as i32);
             out.push(p.pos.x);
             out.push(p.pos.y);
@@ -1771,10 +1766,7 @@ impl FabricRegionEngine {
         }
         // Only skip property-only transitions of the same block (e.g. redstone_wire
         // power=0..15). If a piston moves/breaks dust or a block type changes, flush it!
-        if (cur_cls & (mask as u8)) != 0 && self.sim.registry().same_block(cur, prev) {
-            return true;
-        }
-        false
+        (cur_cls & (mask as u8)) != 0 && self.sim.registry().same_block(cur, prev)
     }
 
     fn drain_block_deltas_into(&mut self, out: &mut Vec<i32>, force_full_sync: bool) {
@@ -1961,7 +1953,7 @@ impl FabricRegionEngine {
         let mut packed = Vec::new();
         self.drain_inventory_deltas_packed_into(&mut packed);
         let mut out = Vec::with_capacity(packed.len() / 6);
-        for c in packed.chunks_exact(6) {
+        for c in packed.as_chunks::<6>().0 {
             let item_id = if c[5] >= 0 {
                 self.item_palette
                     .get(c[5] as usize)
@@ -2431,13 +2423,17 @@ mod tests {
         // Lamp MUST be flushed, interior wire at (2, 1, 1) MUST be skipped!
         assert!(
             deltas
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .any(|c| c[0] == 3 && c[1] == 1 && c[2] == 1 && palette[c[3] as usize] == "minecraft:redstone_lamp[lit=true]"),
             "lamp must still flush visually under VISUAL_SKIP_WIRE"
         );
         assert!(
             !deltas
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .any(|c| c[0] == 2 && c[1] == 1 && c[2] == 1),
             "interior redstone_wire should be skipped visually under VISUAL_SKIP_WIRE"
         );
@@ -2485,8 +2481,8 @@ mod tests {
         engine.step(4, false);
         let deltas = engine.drain_block_deltas();
         let palette = engine.palette_descriptors_since(0);
-        assert!(deltas.chunks_exact(4).all(|c| c[0] >= 0));
-        assert!(deltas.chunks_exact(4).any(|c| {
+        assert!(deltas.as_chunks::<4>().0.iter().all(|c| c[0] >= 0));
+        assert!(deltas.as_chunks::<4>().0.iter().any(|c| {
             c[0] == 0
                 && c[1] == 1
                 && c[2] == 0

@@ -306,6 +306,69 @@ impl PopulationRunner {
 
         finalize_results(results, t0.elapsed(), workers)
     }
+
+    /// Evaluate many mutated variants of a shared base circuit using a custom
+    /// multi-step `eval` closure (e.g. timed actions, multi-scenario suites,
+    /// or baseline checks) while still reusing one per-thread [`crate::Checkpoint`].
+    pub fn eval_mutations_with<C, T, Init, Eval>(
+        &self,
+        candidates: &[C],
+        make_base: Init,
+        eval: Eval,
+    ) -> BatchResult<T>
+    where
+        C: Sync,
+        T: Send,
+        Init: Fn() -> Simulation + Sync,
+        Eval: Fn(&mut Simulation, &C) -> (StopReason, T) + Sync,
+    {
+        let n = candidates.len();
+        let t0 = Instant::now();
+        if n == 0 {
+            return BatchResult {
+                outcomes: Vec::new(),
+                stats: BatchStats {
+                    circuits_evaluated: 0,
+                    total_ticks: 0,
+                    elapsed: Duration::ZERO,
+                    worker_threads: 0,
+                },
+            };
+        }
+
+        let workers = self.threads.min(n).max(1);
+        let results: Vec<Mutex<Option<EvalOutcome<T>>>> =
+            (0..n).map(|_| Mutex::new(None)).collect();
+        let next = AtomicUsize::new(0);
+
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    let mut sim = make_base();
+                    let base_cp = sim.checkpoint();
+                    loop {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        if idx >= n {
+                            break;
+                        }
+                        let candidate = &candidates[idx];
+                        sim.restore(&base_cp);
+                        let start_ticks = sim.tick_count();
+                        let (stop_reason, value) = eval(&mut sim, candidate);
+                        let ticks_run = sim.tick_count().saturating_sub(start_ticks);
+                        *results[idx].lock().expect("result lock poisoned") = Some(EvalOutcome {
+                            index: idx,
+                            ticks_run,
+                            stop_reason,
+                            value,
+                        });
+                    }
+                });
+            }
+        });
+
+        finalize_results(results, t0.elapsed(), workers)
+    }
 }
 
 fn step_candidate(sim: &mut Simulation, max_ticks: u64, stop_on_quiescent: bool) -> StopReason {

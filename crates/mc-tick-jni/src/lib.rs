@@ -77,19 +77,19 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeCr
         let pal = read_string_array(&mut env, &palette)?;
         let raw_blocks = read_int_array(&env, &blocks)?;
         let mut parsed_blocks = Vec::with_capacity(raw_blocks.len() / 4);
-        for c in raw_blocks.chunks_exact(4) {
+        for c in raw_blocks.as_chunks::<4>().0 {
             parsed_blocks.push((Pos::new(c[0], c[1], c[2]), c[3] as usize));
         }
 
         let raw_bes = read_int_array(&env, &block_entities)?;
         let mut parsed_bes = Vec::with_capacity(raw_bes.len() / 3);
-        for c in raw_bes.chunks_exact(3) {
+        for c in raw_bes.as_chunks::<3>().0 {
             parsed_bes.push(Pos::new(c[0], c[1], c[2]));
         }
 
         let raw_comps = read_int_array(&env, &comparators)?;
         let mut parsed_comps = Vec::with_capacity(raw_comps.len() / 4);
-        for c in raw_comps.chunks_exact(4) {
+        for c in raw_comps.as_chunks::<4>().0 {
             parsed_comps.push((Pos::new(c[0], c[1], c[2]), c[3].clamp(0, 15) as u8));
         }
 
@@ -100,7 +100,7 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeCr
 
         let mut containers = Vec::with_capacity(c_headers.len() / 6);
         let mut slot_cursor = 0usize;
-        for h in c_headers.chunks_exact(6) {
+        for h in c_headers.as_chunks::<6>().0 {
             let pos = Pos::new(h[0], h[1], h[2]);
             let block_name = c_names
                 .get(h[3] as usize)
@@ -137,7 +137,7 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeCr
 
         let raw_ticks = read_int_array(&env, &pending_ticks)?;
         let mut parsed_ticks = Vec::with_capacity(raw_ticks.len() / 5);
-        for c in raw_ticks.chunks_exact(5) {
+        for c in raw_ticks.as_chunks::<5>().0 {
             parsed_ticks.push(ScheduledTickSnapshot {
                 pos: Pos::new(c[0], c[1], c[2]),
                 delay: c[3].max(1) as u64,
