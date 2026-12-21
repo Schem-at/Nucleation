@@ -212,8 +212,8 @@ impl ProbeChannel {
         }
     }
 
-    /// Push one tick sample; returns `true` on a rising edge (`prev == 0 && val > 0`).
-    fn push(&mut self, val: u8, tick: u64) -> bool {
+    /// Push one tick sample; returns `(prev, new_val)` for edge/threshold trigger evaluation.
+    fn push(&mut self, val: u8, tick: u64) -> (u8, u8) {
         let prev = self.current;
         self.ring[self.head] = val;
         self.head = (self.head + 1) % PROBE_HISTORY;
@@ -245,7 +245,7 @@ impl ProbeChannel {
             }
             self.last_fall_tick = Some(tick);
         }
-        rising
+        (prev, val)
     }
 
     /// Copy samples in chronological order (oldest -> newest, left-padded with 0).
@@ -311,6 +311,9 @@ pub struct FabricRegionEngine {
     probes: Vec<ProbeChannel>,
     next_probe_id: u32,
     probe_trigger_channel: u32,
+    /// `0=Rising, 1=Falling, 2=Gt (>threshold), 3=Lt (<threshold), 4=Eq (==threshold)`.
+    probe_trigger_mode: u8,
+    probe_trigger_threshold: u8,
     probe_trigger_single: bool,
     probe_trigger_armed: bool,
     probe_trigger_post_left: usize,
@@ -689,6 +692,8 @@ impl FabricRegionEngine {
             probes: Vec::new(),
             next_probe_id: 1,
             probe_trigger_channel: 0,
+            probe_trigger_mode: 0,
+            probe_trigger_threshold: 0,
             probe_trigger_single: false,
             probe_trigger_armed: false,
             probe_trigger_post_left: 0,
@@ -788,15 +793,29 @@ impl FabricRegionEngine {
         let tick = self.sim.tick_count();
         let mut trigger_fired = false;
         let trig_ch = self.probe_trigger_channel;
+        let trig_mode = self.probe_trigger_mode;
+        let trig_thr = self.probe_trigger_threshold;
         let n = self.probes.len();
         for i in 0..n {
             let pos = self.probes[i].pos;
             let val = self.sample_signal_at(pos);
-            let rising = self.probes[i].push(val, tick);
-            if rising && trig_ch != 0 && self.probes[i].id == trig_ch && self.probe_trigger_armed
+            let (prev, cur) = self.probes[i].push(val, tick);
+            if trig_ch != 0
+                && self.probes[i].id == trig_ch
+                && self.probe_trigger_armed
                 && self.probe_trigger_post_left == 0
             {
-                trigger_fired = true;
+                let matched = match trig_mode {
+                    0 => prev == 0 && cur > 0,                    // Rising edge
+                    1 => prev > 0 && cur == 0,                    // Falling edge
+                    2 => prev <= trig_thr && cur > trig_thr,      // Analog > threshold
+                    3 => prev >= trig_thr && cur < trig_thr,      // Analog < threshold
+                    4 => prev != trig_thr && cur == trig_thr,     // Analog == threshold
+                    _ => prev == 0 && cur > 0,
+                };
+                if matched {
+                    trigger_fired = true;
+                }
             }
         }
         if trigger_fired {
@@ -865,12 +884,163 @@ impl FabricRegionEngine {
 
     /// Configure oscilloscope edge trigger (`channel_id == 0` for free-run).
     pub fn set_probe_trigger(&mut self, channel_id: u32, single_shot: bool) {
+        self.set_probe_trigger_ex(channel_id, 0, 0, single_shot);
+    }
+
+    /// Configure oscilloscope trigger with mode (`0=Rising, 1=Falling, 2=Gt, 3=Lt, 4=Eq`) and threshold `0..=15`.
+    pub fn set_probe_trigger_ex(
+        &mut self,
+        channel_id: u32,
+        mode: u8,
+        threshold: u8,
+        single_shot: bool,
+    ) {
         self.probe_trigger_channel = channel_id;
+        self.probe_trigger_mode = mode;
+        self.probe_trigger_threshold = threshold.min(15);
         self.probe_trigger_single = single_shot;
         self.probe_trigger_armed = channel_id != 0;
         self.probe_trigger_post_left = 0;
         self.probe_frozen = None;
         self.probe_trigger_col = -1;
+    }
+
+    /// Export the current (or frozen) 64-tick oscilloscope capture as standard IEEE 1364 `.vcd`
+    /// (50ms timescale = 1 Minecraft game tick; opens directly in GTKWave or Surfer).
+    pub fn export_probes_vcd(&mut self, region_name: &str, labels: &[String]) -> String {
+        use std::fmt::Write as _;
+        self.flush_jit_to_sim();
+        let mut out = String::with_capacity(2048);
+        let _ = writeln!(out, "$version Nucleation mc-tick oscilloscope $end");
+        let _ = writeln!(out, "$timescale 50ms $end");
+        let clean_mod: String = region_name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+            .collect();
+        let _ = writeln!(out, "$scope module {} $end", if clean_mod.is_empty() { "region" } else { &clean_mod });
+
+        let mut traces: Vec<(String, [u8; PROBE_HISTORY])> = Vec::with_capacity(self.probes.len());
+        for (idx, p) in self.probes.iter().enumerate() {
+            let sym = vcd_symbol(idx);
+            let raw_lbl = labels
+                .get(idx)
+                .filter(|s| !s.is_empty())
+                .map(String::as_str)
+                .unwrap_or("");
+            let clean_lbl: String = raw_lbl
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+                .collect();
+            let var_name = if clean_lbl.is_empty() {
+                format!("CH{}", p.id)
+            } else {
+                format!("CH{}_{}", p.id, clean_lbl)
+            };
+            let _ = writeln!(out, "$var reg 4 {} {} $end", sym, var_name);
+            let samples = self
+                .probe_frozen
+                .as_ref()
+                .and_then(|f| f.iter().find(|(id, _)| *id == p.id).map(|(_, s)| *s))
+                .unwrap_or_else(|| p.chronological());
+            traces.push((sym, samples));
+        }
+        let _ = writeln!(out, "$upscope $end");
+        let _ = writeln!(out, "$enddefinitions $end");
+
+        let mut prev: Vec<Option<u8>> = vec![None; traces.len()];
+        for t in 0..PROBE_HISTORY {
+            let mut any = false;
+            for (i, (_, samples)) in traces.iter().enumerate() {
+                if prev[i] != Some(samples[t]) {
+                    any = true;
+                    break;
+                }
+            }
+            if !any && t > 0 {
+                continue;
+            }
+            let _ = writeln!(out, "#{}", t);
+            for (i, (sym, samples)) in traces.iter().enumerate() {
+                let v = samples[t].min(15);
+                if prev[i] != Some(v) {
+                    prev[i] = Some(v);
+                    let _ = writeln!(out, "b{:04b} {}", v, sym);
+                }
+            }
+        }
+        out
+    }
+
+    /// Set the deterministic simulation RNG seed (e.g. when replaying a failing `mc-lab` fuzz seed live).
+    pub fn set_rng_seed(&mut self, seed: i64) {
+        self.drop_jit();
+        self.sim.set_rng_seed(seed);
+    }
+
+    /// Clone a lock-free `FuzzSnapshot` of the current region state for multi-core `mc-lab` fuzzing.
+    pub fn export_fuzz_snapshot(&mut self) -> crate::fuzz::FuzzSnapshot {
+        self.flush_jit_to_sim();
+        let reg = self.sim.registry();
+        let total = reg.len();
+        let mut palette = Vec::with_capacity(total);
+        for i in 0..total {
+            palette.push(
+                reg.descriptor(StateId(i as u16))
+                    .unwrap_or("minecraft:air")
+                    .to_string(),
+            );
+        }
+        let (sx, sy, sz) = self.size;
+        let mut blocks = Vec::new();
+        for y in -1..=sy {
+            for z in -1..=sz {
+                for x in -1..=sx {
+                    let pos = Pos::new(x, y, z);
+                    let sid = self.sim.world().get(pos);
+                    if sid != StateId::AIR {
+                        blocks.push((pos, sid.raw() as usize));
+                    }
+                }
+            }
+        }
+        let comparator_outputs: Vec<(Pos, u8)> = self
+            .sim
+            .comparator_outputs()
+            .iter()
+            .filter(|(&pos, _)| self.in_bounds(pos))
+            .map(|(&pos, &sig)| (pos, sig))
+            .collect();
+        let mut block_entities = Vec::new();
+        let mut containers = Vec::new();
+        for (&pos, inv) in self.sim.inventories() {
+            if !self.in_bounds(pos) {
+                continue;
+            }
+            block_entities.push(pos);
+            let slots = if inv.slots > 0 {
+                inv.slots
+            } else {
+                let sid = self.sim.world().get(pos);
+                let desc = reg.descriptor(sid).unwrap_or("minecraft:air");
+                let bname = desc.split('[').next().unwrap_or(desc);
+                mc_tick::vanilla::container_slots(bname).unwrap_or(27)
+            };
+            containers.push((pos, slots, inv.stacks.clone(), inv.blocked_slots));
+        }
+        for &(pos, _) in &comparator_outputs {
+            if !block_entities.contains(&pos) {
+                block_entities.push(pos);
+            }
+        }
+        crate::fuzz::FuzzSnapshot {
+            origin: self.origin,
+            size: self.size,
+            palette,
+            blocks,
+            block_entities,
+            comparator_outputs,
+            containers,
+        }
     }
 
     /// Re-arm a frozen trigger capture.
@@ -2685,5 +2855,48 @@ mod tests {
         assert_eq!(packed2[0], 5);
         assert_eq!(packed2[3] & 1, 1, "re-armed");
         assert_eq!(packed2[3] & 4, 0, "unfrozen");
+
+        // Verify falling-edge trigger, VCD export, and lock-free mc-lab fuzz snapshot!
+        engine.set_probe_trigger_ex(1, 1, 0, true); // Falling edge on CH1
+        engine.use_block(Pos::new(1, 1, 2)).expect("flip lever off");
+        engine.step(70, false);
+        let packed3 = engine.fetch_probes_packed();
+        assert_eq!(packed3[3] & 4, 4, "falling-edge trigger froze capture");
+        let vcd = engine.export_probes_vcd("demo_line", &["lever".into(), "rep1".into()]);
+        assert!(vcd.contains("$timescale 50ms $end"));
+        assert!(vcd.contains("$var reg 4 ! CH1_lever $end"));
+        assert!(vcd.contains("b1111 !"));
+        assert!(vcd.contains("b0000 !"));
+
+        let fuzz_snap = engine.export_fuzz_snapshot();
+        let fuzz_json = fuzz_snap.run_fuzz_json(&crate::fuzz::FuzzRequest {
+            preset: "door".into(),
+            seeds: 8,
+            seed_start: 0,
+            origin_span: [1, 1, 1],
+            spam_delays: vec![],
+            input_local: None,
+            uses: 2,
+            dwell: 12,
+            ticks: 24,
+            stop_first: false,
+        });
+        assert!(
+            fuzz_json.contains("\"totalRuns\":8") && fuzz_json.contains("\"passed\":8"),
+            "unexpected fuzz JSON: {fuzz_json}"
+        );
     }
+}
+
+/// Encode an arbitrary 0-based channel index into a valid IEEE 1364 VCD identifier (`!`..`~`).
+fn vcd_symbol(mut idx: usize) -> String {
+    let mut out = String::new();
+    loop {
+        out.push((33u8 + (idx % 94) as u8) as char);
+        if idx < 94 {
+            break;
+        }
+        idx = idx / 94 - 1;
+    }
+    out
 }

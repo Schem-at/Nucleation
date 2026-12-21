@@ -1,7 +1,14 @@
 package io.schemat.nucleation.tick;
 
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -879,13 +886,125 @@ public final class SpigotRegionEngine {
     }
 
     public void setProbeTrigger(World world, int chId, boolean singleShot) {
+        setProbeTriggerEx(world, chId, 0, 0, singleShot);
+    }
+
+    public void setProbeTriggerEx(World world, int chId, int mode, int threshold, boolean singleShot) {
         final int[][] packedOut = new int[1][];
         withNativeLock(() -> {
             if (handle == 0) return;
-            NativeTickBridge.nativeSetProbeTrigger(handle, chId, singleShot);
+            NativeTickBridge.nativeSetProbeTriggerEx(handle, chId, mode, threshold, singleShot);
             packedOut[0] = NativeTickBridge.nativeFetchProbes(handle);
         });
         if (world != null && packedOut[0] != null) probeOverlay.tick(world, packedOut[0], name);
+    }
+
+    public int findProbeChannelAt(int wx, int wy, int wz) {
+        return probeOverlay.findChannelAt(wx, wy, wz);
+    }
+
+    public double getScopeX() { return probeOverlay.getScopeX(); }
+    public double getScopeY() { return probeOverlay.getScopeY(); }
+    public double getScopeZ() { return probeOverlay.getScopeZ(); }
+    public float getScopeYaw() { return probeOverlay.getScopeYaw(); }
+
+    public List<SpigotProbeScopeOverlay.SavedProbe> exportSavedProbes() {
+        return probeOverlay.exportSavedProbes();
+    }
+
+    public Path exportProbesVcd(Path outFile) throws IOException {
+        int[] packed = fetchProbesPacked();
+        int count = packed.length >= SpigotProbeScopeOverlay.PACKED_HEADER_LEN ? packed[0] : 0;
+        String[] labels = new String[count];
+        for (int i = 0; i < count; i++) {
+            int chId = packed[SpigotProbeScopeOverlay.PACKED_HEADER_LEN + i * SpigotProbeScopeOverlay.PACKED_CHANNEL_STRIDE];
+            labels[i] = probeOverlay.getLabel(chId);
+        }
+        final String[] vcdOut = new String[1];
+        withNativeLock(() -> {
+            if (handle != 0) vcdOut[0] = NativeTickBridge.nativeExportProbesVcd(handle, name, labels);
+        });
+        Files.createDirectories(outFile.getParent());
+        Files.writeString(outFile, vcdOut[0] != null ? vcdOut[0] : "", StandardCharsets.UTF_8);
+        return outFile;
+    }
+
+    private volatile int[] lastFuzzInputWorldPos = null;
+    private final AtomicBoolean fuzzRunning = new AtomicBoolean(false);
+
+    public void startAsyncFuzz(
+            String preset, int seeds, long seedStart, int oxSpan, int oySpan, int ozSpan,
+            int[] spamDelays, int uses, long dwell, long ticks, boolean stopFirst,
+            Player initiator, Consumer<JsonObject> onComplete
+    ) {
+        if (!fuzzRunning.compareAndSet(false, true)) {
+            throw new IllegalStateException("A fuzz sweep is already running on '" + name + "'.");
+        }
+        saveCheckpoint();
+        final long[] snapHolder = new long[1];
+        withNativeLock(() -> {
+            if (handle != 0) {
+                flushPendingEditsLocked();
+                snapHolder[0] = NativeTickBridge.nativeExportFuzzSnapshot(handle);
+            }
+        });
+        long snapHandle = snapHolder[0];
+        if (snapHandle == 0) {
+            fuzzRunning.set(false);
+            throw new IllegalStateException("Region handle closed.");
+        }
+        BossBar bar = Bukkit.createBossBar("⚡ Fuzzing " + name + " (" + preset + ") across all CPU cores...", BarColor.BLUE, BarStyle.SOLID);
+        bar.setProgress(0.35);
+        if (initiator != null) bar.addPlayer(initiator);
+        int[] delays = spamDelays != null ? spamDelays : new int[0];
+
+        Thread t = new Thread(() -> {
+            String json = "{}";
+            try {
+                json = NativeTickBridge.nativeRunFuzzSnapshot(
+                        snapHandle, preset, seeds, seedStart, oxSpan, oySpan, ozSpan,
+                        delays, false, 0, 0, 0, uses, dwell, ticks, stopFirst);
+            } finally {
+                NativeTickBridge.nativeFreeFuzzSnapshot(snapHandle);
+                fuzzRunning.set(false);
+            }
+            final String finalJson = json;
+            Bukkit.getScheduler().runTask(plugin, () -> {
+                bar.removeAll();
+                try {
+                    JsonObject obj = JsonParser.parseString(finalJson).getAsJsonObject();
+                    if (obj.has("inputPos") && obj.get("inputPos").isJsonArray()) {
+                        JsonArray arr = obj.getAsJsonArray("inputPos");
+                        if (arr.size() == 3) {
+                            lastFuzzInputWorldPos = new int[]{
+                                    originX + arr.get(0).getAsInt(),
+                                    originY + arr.get(1).getAsInt(),
+                                    originZ + arr.get(2).getAsInt()
+                            };
+                        }
+                    }
+                    onComplete.accept(obj);
+                } catch (Exception e) {
+                    plugin.getLogger().severe("Failed to parse fuzz report: " + e.getMessage());
+                }
+            });
+        }, "nucleation-spigot-fuzz-" + name);
+        t.setDaemon(true);
+        t.start();
+    }
+
+    public int[] replayFuzzSeed(long seed, boolean triggerInput) {
+        if (hasCheckpoint) rewindCheckpoint();
+        withNativeLock(() -> { if (handle != 0) NativeTickBridge.nativeSetRngSeed(handle, seed); });
+        World w = getWorld();
+        if (triggerInput && w != null && lastFuzzInputWorldPos != null) {
+            int[] p = lastFuzzInputWorldPos;
+            if (box.contains(p[0], p[1], p[2])) {
+                onPlayerUseBlock(w, w.getBlockAt(p[0], p[1], p[2]));
+                return p;
+            }
+        }
+        return null;
     }
 
     public void rearmProbeTrigger(World world) {

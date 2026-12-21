@@ -1,5 +1,10 @@
 package io.schemat.nucleation.tick;
 
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
+import java.io.IOException;
+import java.nio.file.Path;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -11,6 +16,7 @@ import net.md_5.bungee.api.chat.TextComponent;
 import net.md_5.bungee.api.chat.hover.content.Text;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
+import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.command.Command;
@@ -18,6 +24,9 @@ import org.bukkit.command.CommandExecutor;
 import org.bukkit.command.CommandSender;
 import org.bukkit.command.TabCompleter;
 import org.bukkit.entity.Player;
+import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.meta.ItemMeta;
+import org.bukkit.persistence.PersistentDataType;
 
 /**
  * Full {@code /nucleation} (and {@code /nuc}) command &amp; tab-completion suite
@@ -27,7 +36,7 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
     private static final List<String> ROOT_SUBS = List.of(
             "bind", "rebind", "unbind", "status", "rate", "warp", "stop", "step",
             "pause", "resume", "save", "checkpoint", "rewind", "reset", "use",
-            "visual", "sync", "flush", "budget", "shader", "probe", "scope",
+            "visual", "sync", "flush", "budget", "shader", "probe", "scope", "fuzz",
             "hud", "jit", "fastwire", "autocompile", "keeploaded", "help"
     );
 
@@ -70,6 +79,7 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
                 case "shader" -> cmdShader(sender, args);
                 case "probe" -> cmdProbe(sender, args);
                 case "scope" -> cmdScope(sender, args);
+                case "fuzz" -> cmdFuzz(sender, args);
                 case "hud" -> cmdHud(sender, arg(args, 1));
                 case "jit" -> cmdBoolFlag(sender, "Turbo mode", args, (r, v) -> r.setJitEnabled(v));
                 case "fastwire" -> cmdBoolFlag(sender, "Fast-wire", args, (r, v) -> r.setFastWire(v));
@@ -107,8 +117,9 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
         s.sendMessage(ChatColor.GRAY + "  /nuc save / rewind [region]            - Instant state snapshot & restore");
         s.sendMessage(ChatColor.GRAY + "  /nuc visual <all|nodust|display|map>   - Visual filter (sim stays 100% exact)");
         s.sendMessage(ChatColor.GRAY + "  /nuc shader <field|frame|grid|corners|activity|off|pack>");
-        s.sendMessage(ChatColor.GRAY + "  /nuc probe [add <label>|list|remove <ch>|clear] - Unlimited signal probes");
-        s.sendMessage(ChatColor.GRAY + "  /nuc scope [off|trigger <free|ch> [single]|arm] - Floating 64t oscilloscope");
+        s.sendMessage(ChatColor.GRAY + "  /nuc probe [wand|add <label>|list|remove <ch>|clear] - Unlimited signal probes");
+        s.sendMessage(ChatColor.GRAY + "  /nuc scope [off|export|trigger <ch> <rising|falling|gt|lt|eq>|arm]");
+        s.sendMessage(ChatColor.GRAY + "  /nuc fuzz <seeds N|locationality WxHxL|spam csv|replay seed>");
         s.sendMessage(ChatColor.GRAY + "  /nuc hud                               - Toggle live ActionBar status");
         return true;
     }
@@ -132,7 +143,10 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
                 sender.sendMessage(ChatColor.RED + "Console must pass coordinates: /nuc bind <name> <x1> <y1> <z1> <x2> <y2> <z2>");
                 return true;
             }
-            box = WorldEditHook.getSelection(p);
+            box = (Bukkit.getPluginManager().getPlugin("WorldEdit") != null
+                    || Bukkit.getPluginManager().getPlugin("FastAsyncWorldEdit") != null)
+                    ? WorldEditHook.getSelection(p)
+                    : null;
             if (box == null) {
                 sender.sendMessage(ChatColor.RED + "[Nucleation] Select a region with WorldEdit (//pos1 & //pos2) or pass coordinates.");
                 return true;
@@ -507,6 +521,21 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
             return probeLookingAt(s, null);
         }
         String sub = args[1].toLowerCase(Locale.ROOT);
+        if ("wand".equals(sub)) {
+            Player p = asPlayer(s);
+            if (p == null) { s.sendMessage(ChatColor.RED + "Players only."); return true; }
+            ItemStack wand = new ItemStack(Material.BLAZE_ROD);
+            ItemMeta meta = wand.getItemMeta();
+            if (meta != null) {
+                meta.setDisplayName(ChatColor.AQUA + "" + ChatColor.BOLD + "⚡ Nucleation Probe Wand");
+                meta.setEnchantmentGlintOverride(true);
+                meta.getPersistentDataContainer().set(plugin.getProbeWandKey(), PersistentDataType.BYTE, (byte) 1);
+                wand.setItemMeta(meta);
+            }
+            p.getInventory().addItem(wand);
+            s.sendMessage(ChatColor.AQUA + "[Nucleation] Given Probe Wand! Right-click any block in a region to attach/detach probes.");
+            return true;
+        }
         if ("list".equals(sub)) {
             return probeList(s, arg(args, 2));
         }
@@ -514,6 +543,7 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
             SpigotRegionEngine r = resolve(s, arg(args, 2));
             if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
             r.clearProbes();
+            SpigotRegionManager.saveRegions(plugin);
             s.sendMessage(ChatColor.GREEN + "[Nucleation] Cleared all probes on '" + r.getName() + "'.");
             return true;
         }
@@ -522,8 +552,12 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
             int ch = Integer.parseInt(args[2]);
             SpigotRegionEngine r = resolve(s, arg(args, 3));
             if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
-            if (r.removeProbe(r.getWorld(), ch)) s.sendMessage(ChatColor.GREEN + "[Nucleation] Removed CH" + ch + " from '" + r.getName() + "'.");
-            else s.sendMessage(ChatColor.RED + "[Nucleation] No probe CH" + ch + " on '" + r.getName() + "'.");
+            if (r.removeProbe(r.getWorld(), ch)) {
+                SpigotRegionManager.saveRegions(plugin);
+                s.sendMessage(ChatColor.GREEN + "[Nucleation] Removed CH" + ch + " from '" + r.getName() + "'.");
+            } else {
+                s.sendMessage(ChatColor.RED + "[Nucleation] No probe CH" + ch + " on '" + r.getName() + "'.");
+            }
             return true;
         }
         if ("add".equals(sub)) {
@@ -564,19 +598,10 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
         }
         String label = explicitLabel;
         if (label == null || label.isBlank()) {
-            String key = world.getBlockAt(x, y, z).getType().getKey().getKey();
-            label = switch (key) {
-                case "redstone_wire" -> "wire";
-                case "redstone_torch", "redstone_wall_torch" -> "torch";
-                case "redstone_lamp" -> "lamp";
-                case "sticky_piston" -> "spiston";
-                case "comparator" -> "comp";
-                case "repeater" -> "rep";
-                case "observer" -> "obs";
-                default -> key.length() > 12 ? key.substring(0, 12) : key;
-            };
+            label = abbreviateBlockName(world.getBlockAt(x, y, z).getType().getKey().getKey());
         }
         int chId = r.addProbe(world, x, y, z, label);
+        SpigotRegionManager.saveRegions(plugin);
         ChatColor cc = SpigotProbeScopeOverlay.channelChatColor(chId);
         if (s instanceof Player p) {
             String n = r.getName();
@@ -643,7 +668,21 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
             SpigotRegionEngine r = resolve(s, arg(args, 2));
             if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
             r.hideScope();
+            SpigotRegionManager.saveRegions(plugin);
             s.sendMessage(ChatColor.YELLOW + "[Nucleation] Hidden oscilloscope for '" + r.getName() + "' (probe pins stay active).");
+            return true;
+        }
+        if (args.length >= 2 && "export".equalsIgnoreCase(args[1])) {
+            SpigotRegionEngine r = resolve(s, arg(args, 2));
+            if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+            if (r.getProbeCount() == 0) { s.sendMessage(ChatColor.RED + "[Nucleation] No probes attached to export."); return true; }
+            Path out = plugin.getDataFolder().toPath().resolve("traces").resolve(r.getName() + "-" + Instant.now().getEpochSecond() + ".vcd");
+            try {
+                r.exportProbesVcd(out);
+                s.sendMessage(ChatColor.GREEN + "[Nucleation] Exported 64-tick VCD waveform (" + r.getProbeCount() + " ch) to " + out.toAbsolutePath());
+            } catch (IOException e) {
+                s.sendMessage(ChatColor.RED + "[Nucleation] VCD export failed: " + e.getMessage());
+            }
             return true;
         }
         if (args.length >= 2 && "arm".equalsIgnoreCase(args[1])) {
@@ -654,25 +693,40 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
             return true;
         }
         if (args.length >= 2 && "trigger".equalsIgnoreCase(args[1])) {
-            if (args.length < 3) { s.sendMessage(ChatColor.RED + "Usage: /nuc scope trigger <free|channel> [single] [region]"); return true; }
+            if (args.length < 3) { s.sendMessage(ChatColor.RED + "Usage: /nuc scope trigger <free|ch> [rising|falling|gt N|lt N|eq N] [single] [region]"); return true; }
             if ("free".equalsIgnoreCase(args[2])) {
                 SpigotRegionEngine r = resolve(s, arg(args, 3));
                 if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
-                r.setProbeTrigger(r.getWorld(), 0, false);
+                r.setProbeTriggerEx(r.getWorld(), 0, 0, 0, false);
                 s.sendMessage(ChatColor.AQUA + "[Nucleation] Scope on '" + r.getName() + "' set to Free-Run.");
                 return true;
             }
             int ch = Integer.parseInt(args[2]);
-            boolean single = args.length >= 4 && "single".equalsIgnoreCase(args[3]);
-            String regName = single ? arg(args, 4) : arg(args, 3);
-            SpigotRegionEngine r = resolve(s, regName);
+            int mode = 0, thr = 0, idx = 3;
+            if (idx < args.length) {
+                String tok = args[idx].toLowerCase(Locale.ROOT);
+                if ("rising".equals(tok)) { mode = 0; idx++; }
+                else if ("falling".equals(tok)) { mode = 1; idx++; }
+                else if ("gt".equals(tok) && idx + 1 < args.length) { mode = 2; thr = Integer.parseInt(args[idx + 1]); idx += 2; }
+                else if ("lt".equals(tok) && idx + 1 < args.length) { mode = 3; thr = Integer.parseInt(args[idx + 1]); idx += 2; }
+                else if ("eq".equals(tok) && idx + 1 < args.length) { mode = 4; thr = Integer.parseInt(args[idx + 1]); idx += 2; }
+            }
+            boolean single = idx < args.length && "single".equalsIgnoreCase(args[idx]);
+            if (single) idx++;
+            SpigotRegionEngine r = resolve(s, arg(args, idx));
             if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
-            r.setProbeTrigger(r.getWorld(), ch, single);
+            r.setProbeTriggerEx(r.getWorld(), ch, mode, thr, single);
+            String mDesc = switch (mode) {
+                case 1 -> "falling-edge";
+                case 2 -> "analog > " + thr;
+                case 3 -> "analog < " + thr;
+                case 4 -> "analog == " + thr;
+                default -> "rising-edge";
+            };
             s.sendMessage(ChatColor.GREEN + "[Nucleation] Scope on '" + r.getName() + "' armed for "
-                    + (single ? "single-shot " : "auto ") + "rising-edge trigger on CH" + ch + ".");
+                    + (single ? "single-shot " : "auto ") + mDesc + " trigger on CH" + ch + ".");
             return true;
         }
-        // Console / explicit coordinates: /nuc scope <x> <y> <z> <yaw> [region]
         if (args.length >= 5 && isLong(args[1])) {
             double x = Double.parseDouble(args[1]);
             double y = Double.parseDouble(args[2]);
@@ -681,6 +735,7 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
             SpigotRegionEngine r = resolve(s, arg(args, 5));
             if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
             r.placeScope(r.getWorld(), x, y, z, yaw);
+            SpigotRegionManager.saveRegions(plugin);
             s.sendMessage(ChatColor.AQUA + "[Nucleation] Placed floating 64-tick oscilloscope for '" + r.getName() + "' (" + r.getProbeCount() + " ch).");
             return true;
         }
@@ -694,15 +749,105 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
         Location eye = p.getEyeLocation();
         float yaw = eye.getYaw();
         double rad = Math.toRadians(yaw);
-        double sx = eye.getX() - Math.sin(rad) * 3.6;
-        double sy = eye.getY();
-        double sz = eye.getZ() + Math.cos(rad) * 3.6;
-        r.placeScope(r.getWorld(), sx, sy, sz, yaw);
+        r.placeScope(r.getWorld(), eye.getX() - Math.sin(rad) * 3.6, eye.getY(), eye.getZ() + Math.cos(rad) * 3.6, yaw);
+        SpigotRegionManager.saveRegions(plugin);
         String hint = r.getProbeCount() == 0
                 ? " Look at blocks and run /nuc probe to add unlimited channels!"
                 : " Showing " + r.getProbeCount() + " live channel(s).";
         s.sendMessage(ChatColor.AQUA + "[Nucleation] Placed floating 64-tick oscilloscope for '" + r.getName() + "'." + hint);
         return true;
+    }
+
+    private boolean cmdFuzz(CommandSender s, String[] args) {
+        if (args.length < 3) {
+            s.sendMessage(ChatColor.RED + "Usage: /nuc fuzz <seeds N|locationality WxHxL|spam csv|replay seed> [preset] [region]");
+            return true;
+        }
+        String mode = args[1].toLowerCase(Locale.ROOT);
+        if ("replay".equals(mode)) {
+            long seed = Long.parseLong(args[2]);
+            SpigotRegionEngine r = resolve(s, arg(args, 3));
+            if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+            int[] fired = r.replayFuzzSeed(seed, true);
+            String suf = fired != null ? " and triggered input at " + fired[0] + "," + fired[1] + "," + fired[2] : "";
+            s.sendMessage(ChatColor.GOLD + "[Nucleation] Rewound '" + r.getName() + "', loaded RNG seed " + seed + suf + ".");
+            return true;
+        }
+        int seeds = 1, ox = 1, oy = 1, oz = 1;
+        int[] spam = new int[0];
+        if ("seeds".equals(mode)) {
+            seeds = Math.max(1, Integer.parseInt(args[2]));
+        } else if ("locationality".equals(mode)) {
+            String[] g = args[2].toLowerCase(Locale.ROOT).split("x");
+            if (g.length != 3) { s.sendMessage(ChatColor.RED + "Grid must be WxHxL (e.g. 4x1x4)."); return true; }
+            ox = Math.max(1, Integer.parseInt(g[0]));
+            oy = Math.max(1, Integer.parseInt(g[1]));
+            oz = Math.max(1, Integer.parseInt(g[2]));
+        } else if ("spam".equals(mode)) {
+            String[] d = args[2].split(",");
+            spam = new int[d.length];
+            for (int i = 0; i < d.length; i++) spam[i] = Math.max(1, Integer.parseInt(d[i].trim()));
+        } else {
+            s.sendMessage(ChatColor.RED + "Unknown fuzz mode '" + mode + "'. Valid: seeds, locationality, spam, replay.");
+            return true;
+        }
+        String preset = "door";
+        String regName = arg(args, 3);
+        if ("door".equalsIgnoreCase(regName) || "storage".equalsIgnoreCase(regName)) {
+            preset = regName.toLowerCase(Locale.ROOT);
+            regName = arg(args, 4);
+        }
+        SpigotRegionEngine r = resolve(s, regName);
+        if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+        int uses = "storage".equals(preset) ? 1 : 2;
+        final String finalPreset = preset;
+        r.startAsyncFuzz(preset, seeds, 0L, ox, oy, oz, spam, uses, 40L, 120L, false, asPlayer(s), obj -> {
+            int total = obj.has("totalRuns") ? obj.get("totalRuns").getAsInt() : 0;
+            int passed = obj.has("passed") ? obj.get("passed").getAsInt() : 0;
+            int failed = obj.has("failed") ? obj.get("failed").getAsInt() : 0;
+            double ms = obj.has("elapsedMs") ? obj.get("elapsedMs").getAsDouble() : 0.0;
+            double rps = obj.has("runsPerSec") ? obj.get("runsPerSec").getAsDouble() : 0.0;
+            ChatColor col = failed == 0 ? ChatColor.GREEN : ChatColor.RED;
+            s.sendMessage(ChatColor.AQUA + "" + ChatColor.BOLD + "⚡ Fuzz Report: "
+                    + ChatColor.WHITE + ChatColor.BOLD + r.getName()
+                    + ChatColor.GRAY + " (" + finalPreset + ")  •  "
+                    + col + ChatColor.BOLD + passed + "/" + total + " passed"
+                    + ChatColor.GRAY + String.format(Locale.ROOT, "  •  %.0f ms (%.1f runs/s)", ms, rps));
+            if (failed > 0 && obj.has("clusters") && obj.get("clusters").isJsonArray()) {
+                JsonArray arr = obj.getAsJsonArray("clusters");
+                for (int i = 0; i < arr.size(); i++) {
+                    JsonObject c = arr.get(i).getAsJsonObject();
+                    String sig = c.has("signature") ? c.get("signature").getAsString() : "failure";
+                    int cnt = c.has("count") ? c.get("count").getAsInt() : 1;
+                    long seed = (c.has("seed") && !c.get("seed").isJsonNull()) ? c.get("seed").getAsLong() : 0L;
+                    if (s instanceof Player pl) {
+                        ComponentBuilder cb = new ComponentBuilder("  • [" + cnt + "×] " + sig + "  ").color(ChatColor.RED)
+                                .append(btn("Replay Seed " + seed, "/nuc fuzz replay " + seed + " " + r.getName(),
+                                        "Rewind, load failing RNG seed " + seed + ", and trigger live!", ChatColor.GOLD));
+                        pl.spigot().sendMessage(cb.create());
+                    } else {
+                        s.sendMessage("  • [" + cnt + "×] " + sig + " (replay: /nuc fuzz replay " + seed + " " + r.getName() + ")");
+                    }
+                }
+            }
+        });
+        s.sendMessage(ChatColor.AQUA + String.format(Locale.ROOT,
+                "[Nucleation] Fuzzing '%s' (%s: %d seed(s), %dx%dx%d origins) across all CPU cores...",
+                r.getName(), preset, seeds, ox, oy, oz));
+        return true;
+    }
+
+    static String abbreviateBlockName(String key) {
+        return switch (key) {
+            case "redstone_wire" -> "wire";
+            case "redstone_torch", "redstone_wall_torch" -> "torch";
+            case "redstone_lamp" -> "lamp";
+            case "sticky_piston" -> "spiston";
+            case "comparator" -> "comp";
+            case "repeater" -> "rep";
+            case "observer" -> "obs";
+            default -> key.length() > 12 ? key.substring(0, 12) : key;
+        };
     }
 
     private boolean cmdHud(CommandSender s, String explicit) {
@@ -743,8 +888,9 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
             return switch (sub) {
                 case "visual" -> prefixFilter(List.of("all", "nodust", "display", "map"), args[1]);
                 case "shader" -> prefixFilter(List.of("field", "frame", "grid", "corners", "activity", "off", "pack"), args[1]);
-                case "probe" -> prefixFilter(List.of("add", "list", "remove", "clear"), args[1]);
-                case "scope" -> prefixFilter(List.of("off", "trigger", "arm"), args[1]);
+                case "probe" -> prefixFilter(List.of("wand", "add", "list", "remove", "clear"), args[1]);
+                case "scope" -> prefixFilter(List.of("off", "trigger", "arm", "export"), args[1]);
+                case "fuzz" -> prefixFilter(List.of("seeds", "locationality", "spam", "replay"), args[1]);
                 case "warp" -> prefixFilter(List.of("idle", "100", "1000", "10000"), args[1]);
                 case "jit", "fastwire", "autocompile", "keeploaded", "hud" -> prefixFilter(List.of("true", "false"), args[1]);
                 default -> prefixFilter(SpigotRegionManager.names(), args[1]);

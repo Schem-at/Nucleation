@@ -181,6 +181,38 @@ final class ProbeScopeOverlay {
         return scopeVisible;
     }
 
+    public Vec3 getScopePos() {
+        return scopePos;
+    }
+
+    public float getScopeYaw() {
+        return scopeYaw;
+    }
+
+    public int findChannelAt(BlockPos worldPos) {
+        for (PinVisual pin : pins.values()) {
+            if (pin.worldPos.equals(worldPos)) {
+                return pin.channelId;
+            }
+        }
+        return -1;
+    }
+
+    public record SavedProbe(int x, int y, int z, String label) {}
+
+    public List<SavedProbe> exportSavedProbes() {
+        List<SavedProbe> out = new ArrayList<>(pins.size());
+        for (PinVisual pin : pins.values()) {
+            out.add(new SavedProbe(
+                    pin.worldPos.getX(),
+                    pin.worldPos.getY(),
+                    pin.worldPos.getZ(),
+                    labels.getOrDefault(pin.channelId, "")
+            ));
+        }
+        return out;
+    }
+
     public void placeScope(ServerLevel level, Vec3 pos, float playerYaw) {
         destroyScopeEntities(level);
         this.scopePos = pos;

@@ -259,4 +259,34 @@ public final class NativeTickBridge {
     public static native void nativeRearmProbeTrigger(long handle);
 
     public static native int[] nativeFetchProbes(long handle);
+
+    public static native void nativeSetProbeTriggerEx(
+            long handle, int channelId, int mode, int threshold, boolean singleShot);
+
+    public static native String nativeExportProbesVcd(long handle, String regionName, String[] labels);
+
+    public static native void nativeSetRngSeed(long handle, long seed);
+
+    public static native long nativeExportFuzzSnapshot(long handle);
+
+    public static native void nativeFreeFuzzSnapshot(long snapHandle);
+
+    public static native String nativeRunFuzzSnapshot(
+            long snapHandle,
+            String preset,
+            int seeds,
+            long seedStart,
+            int oxSpan,
+            int oySpan,
+            int ozSpan,
+            int[] spamDelays,
+            boolean hasInput,
+            int inX,
+            int inY,
+            int inZ,
+            int uses,
+            long dwell,
+            long ticks,
+            boolean stopFirst
+    );
 }

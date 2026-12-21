@@ -1,10 +1,17 @@
 package io.schemat.nucleation.tick;
 
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import io.schemat.nucleation.tick.mixin.AbstractArrowAccessor;
 import io.schemat.nucleation.tick.mixin.ProjectileAccessor;
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -1302,17 +1309,182 @@ public final class RegionEngine {
     }
 
     public void setProbeTrigger(ServerLevel level, int channelId, boolean singleShot) {
+        setProbeTriggerEx(level, channelId, 0, 0, singleShot);
+    }
+
+    /** Trigger modes: 0=Rising, 1=Falling, 2=Gt (>thr), 3=Lt (<thr), 4=Eq (==thr). */
+    public void setProbeTriggerEx(
+            ServerLevel level, int channelId, int mode, int threshold, boolean singleShot) {
         final int[][] packedOut = new int[1][];
         withNativeLock(() -> {
             if (handle == 0) {
                 return;
             }
-            NativeTickBridge.nativeSetProbeTrigger(handle, channelId, singleShot);
+            NativeTickBridge.nativeSetProbeTriggerEx(handle, channelId, mode, threshold, singleShot);
             packedOut[0] = NativeTickBridge.nativeFetchProbes(handle);
         });
         if (level != null && packedOut[0] != null) {
             probeOverlay.tick(level, packedOut[0], name);
         }
+    }
+
+    public int findProbeChannelAt(BlockPos worldPos) {
+        return probeOverlay.findChannelAt(worldPos);
+    }
+
+    public Vec3 getScopePos() {
+        return probeOverlay.getScopePos();
+    }
+
+    public float getScopeYaw() {
+        return probeOverlay.getScopeYaw();
+    }
+
+    public List<ProbeScopeOverlay.SavedProbe> exportSavedProbes() {
+        return probeOverlay.exportSavedProbes();
+    }
+
+    public Path exportProbesVcd(Path outFile) throws IOException {
+        int[] packed = fetchProbesPacked();
+        int count = packed.length >= ProbeScopeOverlay.PACKED_HEADER_LEN ? packed[0] : 0;
+        String[] labels = new String[count];
+        for (int i = 0; i < count; i++) {
+            int chId = packed[ProbeScopeOverlay.PACKED_HEADER_LEN + i * ProbeScopeOverlay.PACKED_CHANNEL_STRIDE];
+            labels[i] = probeOverlay.getLabel(chId);
+        }
+        final String[] vcdOut = new String[1];
+        withNativeLock(() -> {
+            if (handle != 0) {
+                vcdOut[0] = NativeTickBridge.nativeExportProbesVcd(handle, name, labels);
+            }
+        });
+        String vcd = vcdOut[0] != null ? vcdOut[0] : "";
+        Files.createDirectories(outFile.getParent());
+        Files.writeString(outFile, vcd, StandardCharsets.UTF_8);
+        return outFile;
+    }
+
+    // ---- In-game multi-core mc-lab fuzzing & deterministic seed replay ----
+
+    private volatile BlockPos lastFuzzInputWorldPos = null;
+    private final AtomicBoolean fuzzRunning = new AtomicBoolean(false);
+
+    public boolean isFuzzRunning() {
+        return fuzzRunning.get();
+    }
+
+    public void startAsyncFuzz(
+            ServerLevel level,
+            String preset,
+            int seeds,
+            long seedStart,
+            int oxSpan,
+            int oySpan,
+            int ozSpan,
+            int[] spamDelays,
+            BlockPos explicitInput,
+            int uses,
+            long dwell,
+            long ticks,
+            boolean stopFirst,
+            UUID initiatorUuid,
+            Consumer<JsonObject> onComplete
+    ) {
+        if (!fuzzRunning.compareAndSet(false, true)) {
+            throw new IllegalStateException("A fuzz sweep is already running on '" + name + "'.");
+        }
+        // Auto-save checkpoint so [Replay Failure] can rewind cleanly to the pre-fuzz state!
+        saveCheckpoint();
+
+        final long[] snapHolder = new long[1];
+        withNativeLock(() -> {
+            if (handle != 0) {
+                flushPendingEditsLocked();
+                snapHolder[0] = NativeTickBridge.nativeExportFuzzSnapshot(handle);
+            }
+        });
+        long snapHandle = snapHolder[0];
+        if (snapHandle == 0) {
+            fuzzRunning.set(false);
+            throw new IllegalStateException("Region handle closed.");
+        }
+
+        ServerBossEvent bar = new ServerBossEvent(
+                UUID.randomUUID(),
+                Component.literal("⚡ Fuzzing " + name + " (" + preset + ") across all CPU cores..."),
+                BossEvent.BossBarColor.BLUE,
+                BossEvent.BossBarOverlay.PROGRESS
+        );
+        bar.setProgress(0.35f);
+        if (initiatorUuid != null) {
+            ServerPlayer p = level.getServer().getPlayerList().getPlayer(initiatorUuid);
+            if (p != null) {
+                bar.addPlayer(p);
+            }
+        }
+
+        boolean hasInput = explicitInput != null && box.isInside(explicitInput);
+        int inX = hasInput ? explicitInput.getX() - originX : 0;
+        int inY = hasInput ? explicitInput.getY() - originY : 0;
+        int inZ = hasInput ? explicitInput.getZ() - originZ : 0;
+        int[] delays = spamDelays != null ? spamDelays : new int[0];
+
+        Thread t = new Thread(() -> {
+            String json = "{}";
+            try {
+                json = NativeTickBridge.nativeRunFuzzSnapshot(
+                        snapHandle, preset, seeds, seedStart, oxSpan, oySpan, ozSpan,
+                        delays, hasInput, inX, inY, inZ, uses, dwell, ticks, stopFirst
+                );
+            } finally {
+                NativeTickBridge.nativeFreeFuzzSnapshot(snapHandle);
+                fuzzRunning.set(false);
+            }
+            final String finalJson = json;
+            level.getServer().execute(() -> {
+                bar.removeAllPlayers();
+                try {
+                    JsonObject obj = JsonParser.parseString(finalJson).getAsJsonObject();
+                    if (obj.has("inputPos") && obj.get("inputPos").isJsonArray()) {
+                        JsonArray arr = obj.getAsJsonArray("inputPos");
+                        if (arr.size() == 3) {
+                            lastFuzzInputWorldPos = new BlockPos(
+                                    originX + arr.get(0).getAsInt(),
+                                    originY + arr.get(1).getAsInt(),
+                                    originZ + arr.get(2).getAsInt()
+                            );
+                        }
+                    }
+                    onComplete.accept(obj);
+                } catch (Exception e) {
+                    NucleationTickMod.LOGGER.error("[nucleation-tick] Failed to parse fuzz report", e);
+                }
+            });
+        }, "nucleation-fuzz-" + name);
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /**
+     * Rewind to the saved checkpoint, load the exact failing RNG seed into the live
+     * simulation, and optionally fire the fuzzed input block so the player can watch
+     * and step through the rare failure live with the oscilloscope!
+     */
+    public BlockPos replayFuzzSeed(ServerLevel level, long seed, boolean triggerInput) {
+        if (hasCheckpoint) {
+            rewindCheckpoint(level);
+        }
+        withNativeLock(() -> {
+            if (handle != 0) {
+                NativeTickBridge.nativeSetRngSeed(handle, seed);
+            }
+        });
+        BlockPos fired = null;
+        if (triggerInput && lastFuzzInputWorldPos != null && box.isInside(lastFuzzInputWorldPos)) {
+            onPlayerUseBlock(level, lastFuzzInputWorldPos, level.getBlockState(lastFuzzInputWorldPos));
+            fired = lastFuzzInputWorldPos;
+        }
+        return fired;
     }
 
     public void rearmProbeTrigger(ServerLevel level) {

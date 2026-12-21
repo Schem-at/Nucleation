@@ -3394,8 +3394,11 @@ name = "mc-tick-jni"
 version = "0.1.0"
 dependencies = [
  "jni",
+ "mc-lab",
  "mc-tick",
  "mc-tick-jit",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

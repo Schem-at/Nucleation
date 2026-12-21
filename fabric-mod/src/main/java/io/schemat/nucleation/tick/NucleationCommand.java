@@ -1,5 +1,7 @@
 package io.schemat.nucleation.tick;
 
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.arguments.BoolArgumentType;
 import com.mojang.brigadier.arguments.FloatArgumentType;
@@ -9,6 +11,9 @@ import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.suggestion.SuggestionProvider;
+import java.io.IOException;
+import java.nio.file.Path;
+import java.time.Instant;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
@@ -20,7 +25,9 @@ import net.minecraft.commands.arguments.IdentifierArgument;
 import net.minecraft.commands.arguments.coordinates.BlockPosArgument;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Vec3i;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.chat.ClickEvent;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.HoverEvent;
@@ -29,11 +36,15 @@ import net.minecraft.network.chat.TextColor;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.item.component.CustomData;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructurePlaceSettings;
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate;
+import net.minecraft.world.level.storage.LevelResource;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
@@ -172,6 +183,8 @@ public final class NucleationCommand {
                                 .then(Commands.argument("name", StringArgumentType.word())
                                         .suggests(REGION_SUGGESTIONS)
                                         .executes(ctx -> probeList(ctx, StringArgumentType.getString(ctx, "name")))))
+                        .then(Commands.literal("wand")
+                                .executes(NucleationCommand::giveProbeWand))
                         .then(Commands.argument("pos", BlockPosArgument.blockPos())
                                 .executes(ctx -> probeAtPos(ctx, BlockPosArgument.getBlockPos(ctx, "pos"), null))))
                 .then(Commands.literal("scope")
@@ -186,29 +199,71 @@ public final class NucleationCommand {
                                 .then(Commands.argument("name", StringArgumentType.word())
                                         .suggests(REGION_SUGGESTIONS)
                                         .executes(ctx -> scopeArm(ctx, StringArgumentType.getString(ctx, "name")))))
+                        .then(Commands.literal("export")
+                                .executes(ctx -> scopeExportVcd(ctx, null))
+                                .then(Commands.argument("name", StringArgumentType.word())
+                                        .suggests(REGION_SUGGESTIONS)
+                                        .executes(ctx -> scopeExportVcd(ctx, StringArgumentType.getString(ctx, "name")))))
                         .then(Commands.literal("trigger")
                                 .then(Commands.literal("free")
-                                        .executes(ctx -> scopeTrigger(ctx, 0, false, null))
+                                        .executes(ctx -> scopeTriggerEx(ctx, 0, 0, 0, false, null))
                                         .then(Commands.argument("name", StringArgumentType.word())
                                                 .suggests(REGION_SUGGESTIONS)
-                                                .executes(ctx -> scopeTrigger(ctx, 0, false, StringArgumentType.getString(ctx, "name")))))
+                                                .executes(ctx -> scopeTriggerEx(ctx, 0, 0, 0, false, StringArgumentType.getString(ctx, "name")))))
                                 .then(Commands.argument("channel", IntegerArgumentType.integer(1))
-                                        .executes(ctx -> scopeTrigger(ctx, IntegerArgumentType.getInteger(ctx, "channel"), false, null))
+                                        .executes(ctx -> scopeTriggerEx(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 0, 0, false, null))
+                                        .then(Commands.literal("rising")
+                                                .executes(ctx -> scopeTriggerEx(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 0, 0, false, null))
+                                                .then(Commands.literal("single")
+                                                        .executes(ctx -> scopeTriggerEx(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 0, 0, true, null))
+                                                        .then(Commands.argument("name", StringArgumentType.word()).suggests(REGION_SUGGESTIONS)
+                                                                .executes(ctx -> scopeTriggerEx(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 0, 0, true, StringArgumentType.getString(ctx, "name")))))
+                                                .then(Commands.argument("name", StringArgumentType.word()).suggests(REGION_SUGGESTIONS)
+                                                        .executes(ctx -> scopeTriggerEx(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 0, 0, false, StringArgumentType.getString(ctx, "name")))))
+                                        .then(Commands.literal("falling")
+                                                .executes(ctx -> scopeTriggerEx(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 1, 0, false, null))
+                                                .then(Commands.literal("single")
+                                                        .executes(ctx -> scopeTriggerEx(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 1, 0, true, null))
+                                                        .then(Commands.argument("name", StringArgumentType.word()).suggests(REGION_SUGGESTIONS)
+                                                                .executes(ctx -> scopeTriggerEx(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 1, 0, true, StringArgumentType.getString(ctx, "name")))))
+                                                .then(Commands.argument("name", StringArgumentType.word()).suggests(REGION_SUGGESTIONS)
+                                                        .executes(ctx -> scopeTriggerEx(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 1, 0, false, StringArgumentType.getString(ctx, "name")))))
+                                        .then(Commands.literal("gt")
+                                                .then(Commands.argument("threshold", IntegerArgumentType.integer(0, 14))
+                                                        .executes(ctx -> scopeTriggerEx(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 2, IntegerArgumentType.getInteger(ctx, "threshold"), false, null))
+                                                        .then(Commands.literal("single")
+                                                                .executes(ctx -> scopeTriggerEx(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 2, IntegerArgumentType.getInteger(ctx, "threshold"), true, null))
+                                                                .then(Commands.argument("name", StringArgumentType.word()).suggests(REGION_SUGGESTIONS)
+                                                                        .executes(ctx -> scopeTriggerEx(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 2, IntegerArgumentType.getInteger(ctx, "threshold"), true, StringArgumentType.getString(ctx, "name")))))))
+                                        .then(Commands.literal("lt")
+                                                .then(Commands.argument("threshold", IntegerArgumentType.integer(1, 15))
+                                                        .executes(ctx -> scopeTriggerEx(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 3, IntegerArgumentType.getInteger(ctx, "threshold"), false, null))
+                                                        .then(Commands.literal("single")
+                                                                .executes(ctx -> scopeTriggerEx(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 3, IntegerArgumentType.getInteger(ctx, "threshold"), true, null))
+                                                                .then(Commands.argument("name", StringArgumentType.word()).suggests(REGION_SUGGESTIONS)
+                                                                        .executes(ctx -> scopeTriggerEx(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 3, IntegerArgumentType.getInteger(ctx, "threshold"), true, StringArgumentType.getString(ctx, "name")))))))
+                                        .then(Commands.literal("eq")
+                                                .then(Commands.argument("threshold", IntegerArgumentType.integer(0, 15))
+                                                        .executes(ctx -> scopeTriggerEx(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 4, IntegerArgumentType.getInteger(ctx, "threshold"), false, null))
+                                                        .then(Commands.literal("single")
+                                                                .executes(ctx -> scopeTriggerEx(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 4, IntegerArgumentType.getInteger(ctx, "threshold"), true, null))
+                                                                .then(Commands.argument("name", StringArgumentType.word()).suggests(REGION_SUGGESTIONS)
+                                                                        .executes(ctx -> scopeTriggerEx(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 4, IntegerArgumentType.getInteger(ctx, "threshold"), true, StringArgumentType.getString(ctx, "name")))))))
                                         .then(Commands.literal("single")
-                                                .executes(ctx -> scopeTrigger(ctx, IntegerArgumentType.getInteger(ctx, "channel"), true, null))
+                                                .executes(ctx -> scopeTriggerEx(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 0, 0, true, null))
                                                 .then(Commands.argument("name", StringArgumentType.word())
                                                         .suggests(REGION_SUGGESTIONS)
-                                                        .executes(ctx -> scopeTrigger(
+                                                        .executes(ctx -> scopeTriggerEx(
                                                                 ctx,
                                                                 IntegerArgumentType.getInteger(ctx, "channel"),
-                                                                true,
+                                                                0, 0, true,
                                                                 StringArgumentType.getString(ctx, "name")))))
                                         .then(Commands.argument("name", StringArgumentType.word())
                                                 .suggests(REGION_SUGGESTIONS)
-                                                .executes(ctx -> scopeTrigger(
+                                                .executes(ctx -> scopeTriggerEx(
                                                         ctx,
                                                         IntegerArgumentType.getInteger(ctx, "channel"),
-                                                        false,
+                                                        0, 0, false,
                                                         StringArgumentType.getString(ctx, "name"))))))
                         .then(Commands.argument("pos", BlockPosArgument.blockPos())
                                 .then(Commands.argument("yaw", FloatArgumentType.floatArg(-360f, 360f))
@@ -227,6 +282,37 @@ public final class NucleationCommand {
                         .then(Commands.argument("name", StringArgumentType.word())
                                 .suggests(REGION_SUGGESTIONS)
                                 .executes(ctx -> scopePlaceForPlayer(ctx, StringArgumentType.getString(ctx, "name")))))
+                .then(Commands.literal("fuzz")
+                        .then(Commands.literal("seeds")
+                                .then(Commands.argument("count", IntegerArgumentType.integer(1, 100_000))
+                                        .executes(ctx -> runFuzzSeeds(ctx, IntegerArgumentType.getInteger(ctx, "count"), "door", null))
+                                        .then(Commands.argument("preset", StringArgumentType.word())
+                                                .executes(ctx -> runFuzzSeeds(ctx, IntegerArgumentType.getInteger(ctx, "count"), StringArgumentType.getString(ctx, "preset"), null))
+                                                .then(Commands.argument("name", StringArgumentType.word())
+                                                        .suggests(REGION_SUGGESTIONS)
+                                                        .executes(ctx -> runFuzzSeeds(ctx, IntegerArgumentType.getInteger(ctx, "count"), StringArgumentType.getString(ctx, "preset"), StringArgumentType.getString(ctx, "name")))))))
+                        .then(Commands.literal("locationality")
+                                .then(Commands.argument("grid", StringArgumentType.word())
+                                        .executes(ctx -> runFuzzLocationality(ctx, StringArgumentType.getString(ctx, "grid"), "door", null))
+                                        .then(Commands.argument("preset", StringArgumentType.word())
+                                                .executes(ctx -> runFuzzLocationality(ctx, StringArgumentType.getString(ctx, "grid"), StringArgumentType.getString(ctx, "preset"), null))
+                                                .then(Commands.argument("name", StringArgumentType.word())
+                                                        .suggests(REGION_SUGGESTIONS)
+                                                        .executes(ctx -> runFuzzLocationality(ctx, StringArgumentType.getString(ctx, "grid"), StringArgumentType.getString(ctx, "preset"), StringArgumentType.getString(ctx, "name")))))))
+                        .then(Commands.literal("spam")
+                                .then(Commands.argument("delays", StringArgumentType.word())
+                                        .executes(ctx -> runFuzzSpam(ctx, StringArgumentType.getString(ctx, "delays"), "door", null))
+                                        .then(Commands.argument("preset", StringArgumentType.word())
+                                                .executes(ctx -> runFuzzSpam(ctx, StringArgumentType.getString(ctx, "delays"), StringArgumentType.getString(ctx, "preset"), null))
+                                                .then(Commands.argument("name", StringArgumentType.word())
+                                                        .suggests(REGION_SUGGESTIONS)
+                                                        .executes(ctx -> runFuzzSpam(ctx, StringArgumentType.getString(ctx, "delays"), StringArgumentType.getString(ctx, "preset"), StringArgumentType.getString(ctx, "name")))))))
+                        .then(Commands.literal("replay")
+                                .then(Commands.argument("seed", LongArgumentType.longArg())
+                                        .executes(ctx -> replayFuzzSeed(ctx, LongArgumentType.getLong(ctx, "seed"), null))
+                                        .then(Commands.argument("name", StringArgumentType.word())
+                                                .suggests(REGION_SUGGESTIONS)
+                                                .executes(ctx -> replayFuzzSeed(ctx, LongArgumentType.getLong(ctx, "seed"), StringArgumentType.getString(ctx, "name")))))))
                 .then(Commands.literal("help")
                         .executes(NucleationCommand::showHelp))
                 .then(Commands.literal("outline")
@@ -803,8 +889,9 @@ public final class NucleationCommand {
         ctx.getSource().sendSuccess(() -> Component.literal("  /nuc save / rewind      - Instant state snapshot & restore").withStyle(ChatFormatting.GRAY), false);
         ctx.getSource().sendSuccess(() -> Component.literal("  /nuc visual <all|nodust|display|map> - Skip heavy visual updates (sim stays exact)").withStyle(ChatFormatting.GRAY), false);
         ctx.getSource().sendSuccess(() -> Component.literal("  /nuc shader <field|frame|grid|corners|activity|off|pack> - Region visual overlay").withStyle(ChatFormatting.GRAY), false);
-        ctx.getSource().sendSuccess(() -> Component.literal("  /nuc probe [add <label>|list|remove <ch>|clear] - Attach unlimited signal probes").withStyle(ChatFormatting.GRAY), false);
-        ctx.getSource().sendSuccess(() -> Component.literal("  /nuc scope [off|trigger <free|ch> [single]|arm]  - Floating 64t oscilloscope").withStyle(ChatFormatting.GRAY), false);
+        ctx.getSource().sendSuccess(() -> Component.literal("  /nuc probe [wand|add <label>|list|remove <ch>|clear] - Unlimited signal probes").withStyle(ChatFormatting.GRAY), false);
+        ctx.getSource().sendSuccess(() -> Component.literal("  /nuc scope [off|export|trigger <ch> <rising|falling|gt|lt|eq>|arm] - 64t Scope").withStyle(ChatFormatting.GRAY), false);
+        ctx.getSource().sendSuccess(() -> Component.literal("  /nuc fuzz <seeds N|locationality WxHxL|spam csv|replay seed> - Multi-core fuzzer").withStyle(ChatFormatting.GRAY), false);
         ctx.getSource().sendSuccess(() -> Component.literal("  /nuc hud                - Toggle live ActionBar status").withStyle(ChatFormatting.GRAY), false);
         return 1;
     }
@@ -841,6 +928,7 @@ public final class NucleationCommand {
             label = abbreviateBlockName(blockId.getPath());
         }
         int chId = r.addProbe(level, pos, label);
+        NucleationRegionManager.saveRegions(ctx.getSource().getServer());
         TextColor tc = ProbeScopeOverlay.channelTextColor(chId);
         String n = r.getName();
         MutableComponent msg = Component.literal("⚡ ").withStyle(ChatFormatting.AQUA)
@@ -856,7 +944,7 @@ public final class NucleationCommand {
         return 1;
     }
 
-    private static String abbreviateBlockName(String path) {
+    static String abbreviateBlockName(String path) {
         return switch (path) {
             case "redstone_wire" -> "wire";
             case "redstone_torch", "redstone_wall_torch" -> "torch";
@@ -884,6 +972,7 @@ public final class NucleationCommand {
                     "[Nucleation] No probe CH" + chId + " on region '" + r.getName() + "'."));
             return 0;
         }
+        NucleationRegionManager.saveRegions(ctx.getSource().getServer());
         ctx.getSource().sendSuccess(() -> Component.literal(
                 "[Nucleation] Removed probe CH" + chId + " from '" + r.getName() + "'."), false);
         return 1;
@@ -897,8 +986,28 @@ public final class NucleationCommand {
         }
         ServerLevel level = ctx.getSource().getServer().getLevel(r.getDimension());
         r.clearProbes(level);
+        NucleationRegionManager.saveRegions(ctx.getSource().getServer());
         ctx.getSource().sendSuccess(() -> Component.literal(
                 "[Nucleation] Cleared all probes on '" + r.getName() + "'."), false);
+        return 1;
+    }
+
+    private static int giveProbeWand(CommandContext<CommandSourceStack> ctx) {
+        ServerPlayer player = ctx.getSource().getPlayer();
+        if (player == null) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] Only players can receive the Probe Wand."));
+            return 0;
+        }
+        ItemStack wand = new ItemStack(Items.BLAZE_ROD);
+        CompoundTag tag = new CompoundTag();
+        tag.putBoolean(NucleationTickMod.PROBE_WAND_TAG, true);
+        wand.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
+        wand.set(DataComponents.CUSTOM_NAME, Component.literal("⚡ Nucleation Probe Wand")
+                .withStyle(ChatFormatting.AQUA, ChatFormatting.BOLD));
+        wand.set(DataComponents.ENCHANTMENT_GLINT_OVERRIDE, true);
+        player.getInventory().add(wand);
+        ctx.getSource().sendSuccess(() -> Component.literal(
+                "[Nucleation] Given Probe Wand! Right-click any block in a region to attach/detach probes."), false);
         return 1;
     }
 
@@ -1011,6 +1120,7 @@ public final class NucleationCommand {
         Vec3 forward = new Vec3(-Math.sin(yawRad), 0.0, Math.cos(yawRad));
         Vec3 pos = player.getEyePosition().add(forward.scale(3.6));
         r.placeScope(level, pos, yaw);
+        NucleationRegionManager.saveRegions(ctx.getSource().getServer());
         String hint = r.getProbeCount() == 0
                 ? " Look at blocks and run /nuc probe to add unlimited channels!"
                 : " Showing " + r.getProbeCount() + " live channel(s).";
@@ -1032,6 +1142,7 @@ public final class NucleationCommand {
             return 0;
         }
         r.placeScope(level, Vec3.atCenterOf(pos), yaw);
+        NucleationRegionManager.saveRegions(ctx.getSource().getServer());
         ctx.getSource().sendSuccess(() -> Component.literal(
                 "[Nucleation] Placed floating 64-tick oscilloscope for '" + r.getName()
                         + "' at " + pos.toShortString() + " (" + r.getProbeCount() + " ch)."), false);
@@ -1046,29 +1157,187 @@ public final class NucleationCommand {
         }
         ServerLevel level = ctx.getSource().getServer().getLevel(r.getDimension());
         r.hideScope(level);
+        NucleationRegionManager.saveRegions(ctx.getSource().getServer());
         ctx.getSource().sendSuccess(() -> Component.literal(
                 "[Nucleation] Hidden oscilloscope for '" + r.getName() + "' (probe pins remain active)."), false);
         return 1;
     }
 
-    private static int scopeTrigger(
-            CommandContext<CommandSourceStack> ctx, int channelId, boolean singleShot, String name) {
+    private static int scopeTriggerEx(
+            CommandContext<CommandSourceStack> ctx,
+            int channelId,
+            int mode,
+            int threshold,
+            boolean singleShot,
+            String name
+    ) {
         RegionEngine r = resolve(ctx, name);
         if (r == null) {
             ctx.getSource().sendFailure(Component.literal("[Nucleation] No matching region found."));
             return 0;
         }
         ServerLevel level = ctx.getSource().getServer().getLevel(r.getDimension());
-        r.setProbeTrigger(level, channelId, singleShot);
+        r.setProbeTriggerEx(level, channelId, mode, threshold, singleShot);
         if (channelId == 0) {
             ctx.getSource().sendSuccess(() -> Component.literal(
                     "[Nucleation] Scope on '" + r.getName() + "' set to Free-Run mode."), false);
         } else {
+            String modeDesc = switch (mode) {
+                case 1 -> "falling-edge";
+                case 2 -> "analog > " + threshold;
+                case 3 -> "analog < " + threshold;
+                case 4 -> "analog == " + threshold;
+                default -> "rising-edge";
+            };
             ctx.getSource().sendSuccess(() -> Component.literal(
                     "[Nucleation] Scope on '" + r.getName() + "' armed for "
                             + (singleShot ? "single-shot " : "auto ")
-                            + "rising-edge trigger on CH" + channelId + "."), false);
+                            + modeDesc + " trigger on CH" + channelId + "."), false);
         }
+        return 1;
+    }
+
+    private static int scopeExportVcd(CommandContext<CommandSourceStack> ctx, String name) {
+        RegionEngine r = resolve(ctx, name);
+        if (r == null) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] No matching region found."));
+            return 0;
+        }
+        if (r.getProbeCount() == 0) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] No probes attached to export."));
+            return 0;
+        }
+        Path dir = ctx.getSource().getServer().getWorldPath(LevelResource.ROOT).resolve("nucleation-traces");
+        String file = r.getName() + "-" + Instant.now().getEpochSecond() + ".vcd";
+        try {
+            Path out = r.exportProbesVcd(dir.resolve(file));
+            ctx.getSource().sendSuccess(() -> Component.literal(
+                    "[Nucleation] Exported 64-tick VCD waveform (" + r.getProbeCount()
+                            + " ch) to " + out.toAbsolutePath()), false);
+            return 1;
+        } catch (IOException e) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] VCD export failed: " + e.getMessage()));
+            return 0;
+        }
+    }
+
+    // ---- In-Game Multi-Core mc-lab Fuzzing & Deterministic Seed Replay ----
+
+    private static int runFuzzSeeds(CommandContext<CommandSourceStack> ctx, int count, String preset, String name) {
+        return launchFuzz(ctx, preset, count, 0L, 1, 1, 1, new int[0], name);
+    }
+
+    private static int runFuzzLocationality(CommandContext<CommandSourceStack> ctx, String gridSpec, String preset, String name) {
+        String[] parts = gridSpec.toLowerCase(Locale.ROOT).split("x");
+        if (parts.length != 3) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] Grid must be WxHxL (e.g. 4x1x4)."));
+            return 0;
+        }
+        int ox = Math.max(1, Integer.parseInt(parts[0]));
+        int oy = Math.max(1, Integer.parseInt(parts[1]));
+        int oz = Math.max(1, Integer.parseInt(parts[2]));
+        return launchFuzz(ctx, preset, 1, 0L, ox, oy, oz, new int[0], name);
+    }
+
+    private static int runFuzzSpam(CommandContext<CommandSourceStack> ctx, String csv, String preset, String name) {
+        String[] parts = csv.split(",");
+        int[] delays = new int[parts.length];
+        for (int i = 0; i < parts.length; i++) {
+            delays[i] = Math.max(1, Integer.parseInt(parts[i].trim()));
+        }
+        return launchFuzz(ctx, preset, 1, 0L, 1, 1, 1, delays, name);
+    }
+
+    private static int launchFuzz(
+            CommandContext<CommandSourceStack> ctx,
+            String preset,
+            int seeds,
+            long seedStart,
+            int ox, int oy, int oz,
+            int[] spamDelays,
+            String name
+    ) {
+        RegionEngine r = resolve(ctx, name);
+        if (r == null) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] No matching region found."));
+            return 0;
+        }
+        ServerLevel level = ctx.getSource().getServer().getLevel(r.getDimension());
+        if (level == null) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] Dimension not loaded."));
+            return 0;
+        }
+        String cleanPreset = "storage".equalsIgnoreCase(preset) ? "storage" : "door";
+        int uses = "storage".equals(cleanPreset) ? 1 : 2;
+        CommandSourceStack src = ctx.getSource();
+        UUID init = src.getPlayer() != null ? src.getPlayer().getUUID() : null;
+        try {
+            r.startAsyncFuzz(level, cleanPreset, seeds, seedStart, ox, oy, oz, spamDelays,
+                    null, uses, 40L, 120L, false, init, obj -> sendFuzzReport(src, r.getName(), cleanPreset, obj));
+            src.sendSuccess(() -> Component.literal(String.format(
+                    Locale.ROOT,
+                    "[Nucleation] Fuzzing '%s' (%s preset: %d seed(s), %dx%dx%d origins) across all CPU cores...",
+                    r.getName(), cleanPreset, seeds, ox, oy, oz
+            )), false);
+            return 1;
+        } catch (RuntimeException e) {
+            src.sendFailure(Component.literal("[Nucleation] Fuzz failed: " + e.getMessage()));
+            return 0;
+        }
+    }
+
+    private static void sendFuzzReport(CommandSourceStack src, String regionName, String preset, JsonObject obj) {
+        int total = obj.has("totalRuns") ? obj.get("totalRuns").getAsInt() : 0;
+        int passed = obj.has("passed") ? obj.get("passed").getAsInt() : 0;
+        int failed = obj.has("failed") ? obj.get("failed").getAsInt() : 0;
+        double ms = obj.has("elapsedMs") ? obj.get("elapsedMs").getAsDouble() : 0.0;
+        double rps = obj.has("runsPerSec") ? obj.get("runsPerSec").getAsDouble() : 0.0;
+
+        ChatFormatting statusCol = failed == 0 ? ChatFormatting.GREEN : ChatFormatting.RED;
+        src.sendSuccess(() -> Component.literal("⚡ Fuzz Report: ").withStyle(ChatFormatting.AQUA, ChatFormatting.BOLD)
+                .append(Component.literal(regionName).withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
+                .append(Component.literal(" (" + preset + ")  •  ").withStyle(ChatFormatting.GRAY))
+                .append(Component.literal(passed + "/" + total + " passed").withStyle(statusCol, ChatFormatting.BOLD))
+                .append(Component.literal(String.format(Locale.ROOT, "  •  %.0f ms (%.1f runs/s)", ms, rps))
+                        .withStyle(ChatFormatting.GRAY)), true);
+
+        if (failed > 0 && obj.has("clusters") && obj.get("clusters").isJsonArray()) {
+            JsonArray clusters = obj.getAsJsonArray("clusters");
+            for (int i = 0; i < clusters.size(); i++) {
+                JsonObject c = clusters.get(i).getAsJsonObject();
+                String sig = c.has("signature") ? c.get("signature").getAsString() : "failure";
+                int cnt = c.has("count") ? c.get("count").getAsInt() : 1;
+                long seed = (c.has("seed") && !c.get("seed").isJsonNull()) ? c.get("seed").getAsLong() : 0L;
+                String msg = c.has("message") ? c.get("message").getAsString() : "";
+                MutableComponent row = Component.literal("  • [" + cnt + "×] " + sig + ": ").withStyle(ChatFormatting.RED)
+                        .append(Component.literal(msg.length() > 80 ? msg.substring(0, 77) + "..." : msg).withStyle(ChatFormatting.GRAY))
+                        .append(Component.literal(" "))
+                        .append(button(
+                                "Replay Seed " + seed,
+                                "/nuc fuzz replay " + seed + " " + regionName,
+                                "Rewind region, load exact failing RNG seed " + seed + ", and trigger live!",
+                                ChatFormatting.GOLD
+                        ));
+                src.sendSuccess(() -> row, false);
+            }
+        }
+    }
+
+    private static int replayFuzzSeed(CommandContext<CommandSourceStack> ctx, long seed, String name) {
+        RegionEngine r = resolve(ctx, name);
+        if (r == null) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] No matching region found."));
+            return 0;
+        }
+        ServerLevel level = ctx.getSource().getServer().getLevel(r.getDimension());
+        if (level == null) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] Dimension not loaded."));
+            return 0;
+        }
+        BlockPos fired = r.replayFuzzSeed(level, seed, true);
+        String suffix = fired != null ? " and triggered input at " + fired.toShortString() : "";
+        ctx.getSource().sendSuccess(() -> Component.literal(
+                "[Nucleation] Rewound '" + r.getName() + "', loaded deterministic RNG seed " + seed + suffix + "."), false);
         return 1;
     }
 

@@ -29,6 +29,7 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
 import net.minecraft.world.level.storage.LevelResource;
+import net.minecraft.world.phys.Vec3;
 
 /**
  * Manages all active Nucleation-accelerated regions across server dimensions,
@@ -37,6 +38,11 @@ import net.minecraft.world.level.storage.LevelResource;
  */
 public final class NucleationRegionManager {
     private record WatchedContainer(ResourceKey<Level> dimension, BlockPos pos) {}
+
+    private static final class SavedProbeEntry {
+        int x, y, z;
+        String label;
+    }
 
     private static final class SavedRegionEntry {
         String name;
@@ -54,6 +60,10 @@ public final class NucleationRegionManager {
         int flushBudgetMs = 12;
         int shaderStyle = NucleationPackServer.STYLE_FRAME;
         boolean shaderActivity = false;
+        List<SavedProbeEntry> probes;
+        boolean scopeVisible = false;
+        double scopeX, scopeY, scopeZ;
+        float scopeYaw = 0.0f;
     }
 
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
@@ -343,6 +353,25 @@ public final class NucleationRegionManager {
             e.flushBudgetMs = r.getFlushBudgetMs();
             e.shaderStyle = r.getShaderStyle();
             e.shaderActivity = r.isShaderActivityEnabled();
+            List<ProbeScopeOverlay.SavedProbe> savedProbes = r.exportSavedProbes();
+            if (!savedProbes.isEmpty()) {
+                e.probes = new ArrayList<>(savedProbes.size());
+                for (ProbeScopeOverlay.SavedProbe sp : savedProbes) {
+                    SavedProbeEntry spe = new SavedProbeEntry();
+                    spe.x = sp.x();
+                    spe.y = sp.y();
+                    spe.z = sp.z();
+                    spe.label = sp.label();
+                    e.probes.add(spe);
+                }
+            }
+            if (r.isScopeVisible() && r.getScopePos() != null) {
+                e.scopeVisible = true;
+                e.scopeX = r.getScopePos().x;
+                e.scopeY = r.getScopePos().y;
+                e.scopeZ = r.getScopePos().z;
+                e.scopeYaw = r.getScopeYaw();
+            }
             list.add(e);
         }
         try {
@@ -405,6 +434,17 @@ public final class NucleationRegionManager {
                 engine.setFlushBudgetMs(e.flushBudgetMs);
                 engine.setShaderStyle(level, e.shaderStyle);
                 engine.setShaderActivityEnabled(level, e.shaderActivity);
+                if (e.probes != null) {
+                    for (SavedProbeEntry spe : e.probes) {
+                        BlockPos pp = new BlockPos(spe.x, spe.y, spe.z);
+                        if (engine.contains(pp)) {
+                            engine.addProbe(level, pp, spe.label);
+                        }
+                    }
+                }
+                if (e.scopeVisible) {
+                    engine.placeScope(level, new Vec3(e.scopeX, e.scopeY, e.scopeZ), e.scopeYaw);
+                }
                 REGIONS.put(e.name, engine);
                 restored++;
             } catch (Exception ex) {

@@ -654,8 +654,87 @@ jobs:
           name: nucleation-mcp-bundle-${{ matrix.os_tag }}-${{ matrix.arch_tag }}
           path: nucleation-mcp-${{ matrix.os_tag }}-${{ matrix.arch_tag }}.${{ matrix.ext }}
 
+  build-mc-tick-jni:
+    needs: [check-version]
+    if: >-
+      needs.check-version.outputs.should_release == 'true' &&
+      needs.check-version.outputs.resuming != 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            triple: linux-x86_64
+            lib: libmc_tick_jni.so
+          - os: ubuntu-24.04-arm
+            triple: linux-arm64
+            lib: libmc_tick_jni.so
+          - os: macos-latest
+            triple: macos-arm64
+            lib: libmc_tick_jni.dylib
+          - os: windows-latest
+            triple: windows-x86_64
+            lib: mc_tick_jni.dll
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check-version.outputs.release_sha }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: mc-tick-jni-${{ matrix.triple }}
+      - name: Build mc-tick-jni (release)
+        run: cargo build --release --locked -p mc-tick-jni
+      - name: Stage native library
+        shell: bash
+        run: |
+          mkdir -p "natives/${{ matrix.triple }}"
+          cp "target/release/${{ matrix.lib }}" "natives/${{ matrix.triple }}/"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mc-tick-jni-${{ matrix.triple }}
+          path: natives
+
+  build-minecraft-mods:
+    needs: [check-version, build-mc-tick-jni]
+    if: >-
+      needs.check-version.outputs.should_release == 'true' &&
+      needs.check-version.outputs.resuming != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check-version.outputs.release_sha }}
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Download all mc-tick-jni platform natives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: mc-tick-jni-*
+          path: fabric-mod/natives
+          merge-multiple: true
+      - name: Build all-in-one Fabric mod JAR
+        working-directory: fabric-mod
+        run: ./gradlew clean build --no-daemon
+      - name: Build all-in-one Spigot/Paper plugin JAR
+        working-directory: spigot-plugin
+        run: ./gradlew clean build --no-daemon
+      - name: Stage Minecraft server JARs
+        run: |
+          mkdir -p mc-jars
+          cp fabric-mod/build/libs/nucleation-tick-*.jar "mc-jars/nucleation-tick-fabric-v${{ needs.check-version.outputs.version }}.jar"
+          cp spigot-plugin/build/libs/nucleation-tick-spigot-*.jar "mc-jars/nucleation-tick-spigot-v${{ needs.check-version.outputs.version }}.jar"
+          ls -lh mc-jars/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nucleation-minecraft-mods-v${{ needs.check-version.outputs.version }}
+          path: mc-jars/*.jar
+
   publish:
-    needs: [check-version, build-wasm, build-nucleation, build-python-wheels, build-python-linux-wheel, build-python-sdist, assemble-jvm-jar, build-mcp-bundles, smoke]
+    needs: [check-version, build-wasm, build-nucleation, build-python-wheels, build-python-linux-wheel, build-python-sdist, assemble-jvm-jar, build-mcp-bundles, build-minecraft-mods, smoke]
     if: >-
       !cancelled() && needs.check-version.result == 'success' &&
       needs.check-version.outputs.should_release == 'true' &&
@@ -699,6 +778,13 @@ jobs:
           pattern: nucleation-mcp-bundle-*
           path: release-artifacts
           merge-multiple: true
+          run-id: ${{ needs.check-version.outputs.artifact_run_id }}
+          github-token: ${{ github.token }}
+      - name: Download Fabric + Spigot all-in-one JARs
+        uses: actions/download-artifact@v4
+        with:
+          name: nucleation-minecraft-mods-v${{ needs.check-version.outputs.version }}
+          path: release-artifacts
           run-id: ${{ needs.check-version.outputs.artifact_run_id }}
           github-token: ${{ github.token }}
 

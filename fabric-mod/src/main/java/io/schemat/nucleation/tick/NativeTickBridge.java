@@ -285,4 +285,40 @@ public final class NativeTickBridge {
 
     /** Fetch packed probe telemetry + 64-tick waveforms for all channels. */
     public static native int[] nativeFetchProbes(long handle);
+
+    /** Trigger modes: 0=Rising, 1=Falling, 2=Gt (>threshold), 3=Lt (<threshold), 4=Eq (==threshold). */
+    public static native void nativeSetProbeTriggerEx(
+            long handle, int channelId, int mode, int threshold, boolean singleShot);
+
+    /** Export current/frozen 64-tick waveforms as standard IEEE 1364 .vcd text. */
+    public static native String nativeExportProbesVcd(long handle, String regionName, String[] labels);
+
+    /** Set deterministic simulation RNG seed on a live region (for replaying failing fuzz seeds). */
+    public static native void nativeSetRngSeed(long handle, long seed);
+
+    /** Clone a lock-free FuzzSnapshot handle for off-thread multi-core mc-lab fuzzing. */
+    public static native long nativeExportFuzzSnapshot(long handle);
+
+    /** Free a previously exported FuzzSnapshot handle. */
+    public static native void nativeFreeFuzzSnapshot(long snapHandle);
+
+    /** Run multi-core mc-lab fuzzing sweep on a FuzzSnapshot (safe off-thread); returns JSON report. */
+    public static native String nativeRunFuzzSnapshot(
+            long snapHandle,
+            String preset,
+            int seeds,
+            long seedStart,
+            int oxSpan,
+            int oySpan,
+            int ozSpan,
+            int[] spamDelays,
+            boolean hasInput,
+            int inX,
+            int inY,
+            int inZ,
+            int uses,
+            long dwell,
+            long ticks,
+            boolean stopFirst
+    );
 }

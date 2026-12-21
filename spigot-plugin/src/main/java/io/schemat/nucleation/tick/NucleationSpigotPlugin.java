@@ -1,5 +1,6 @@
 package io.schemat.nucleation.tick;
 
+import org.bukkit.NamespacedKey;
 import org.bukkit.Bukkit;
 import org.bukkit.command.PluginCommand;
 import org.bukkit.plugin.java.JavaPlugin;
@@ -14,15 +15,21 @@ import org.bukkit.scheduler.BukkitTask;
 public final class NucleationSpigotPlugin extends JavaPlugin {
     private SpigotConfig pluginConfig;
     private BukkitTask tickTask;
+    private NamespacedKey probeWandKey;
 
     public SpigotConfig getPluginConfig() {
         return pluginConfig;
+    }
+
+    public NamespacedKey getProbeWandKey() {
+        return probeWandKey;
     }
 
     @Override
     public void onEnable() {
         saveDefaultConfig();
         this.pluginConfig = new SpigotConfig(getConfig());
+        this.probeWandKey = new NamespacedKey(this, "probe_wand");
         NativeTickBridge.setPluginDataDir(getDataFolder().toPath());
 
         try {
@@ -36,6 +43,10 @@ public final class NucleationSpigotPlugin extends JavaPlugin {
 
         SpigotPackServer.start(this, pluginConfig);
         getServer().getPluginManager().registerEvents(new RegionListener(this), this);
+        if (Bukkit.getPluginManager().getPlugin("WorldEdit") != null
+                || Bukkit.getPluginManager().getPlugin("FastAsyncWorldEdit") != null) {
+            WorldEditHook.registerLiveSync(this);
+        }
 
         SpigotCommand cmdExec = new SpigotCommand(this);
         PluginCommand cmd = getCommand("nucleation");

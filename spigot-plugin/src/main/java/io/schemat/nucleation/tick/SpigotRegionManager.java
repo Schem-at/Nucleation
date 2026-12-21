@@ -216,6 +216,22 @@ public final class SpigotRegionManager {
                 sr.flushBudgetMs = r.getFlushBudgetMs();
                 sr.shaderStyle = r.getShaderStyle();
                 sr.shaderActivity = r.isShaderActivityEnabled();
+                List<SpigotProbeScopeOverlay.SavedProbe> savedProbes = r.exportSavedProbes();
+                if (!savedProbes.isEmpty()) {
+                    sr.probes = new ArrayList<>(savedProbes.size());
+                    for (SpigotProbeScopeOverlay.SavedProbe sp : savedProbes) {
+                        SavedProbeEntry spe = new SavedProbeEntry();
+                        spe.x = sp.x(); spe.y = sp.y(); spe.z = sp.z(); spe.label = sp.label();
+                        sr.probes.add(spe);
+                    }
+                }
+                if (r.isScopeVisible()) {
+                    sr.scopeVisible = true;
+                    sr.scopeX = r.getScopeX();
+                    sr.scopeY = r.getScopeY();
+                    sr.scopeZ = r.getScopeZ();
+                    sr.scopeYaw = r.getScopeYaw();
+                }
                 list.add(sr);
             }
             try (Writer w = Files.newBufferedWriter(file)) {
@@ -249,6 +265,16 @@ public final class SpigotRegionManager {
                 eng.setFlushBudgetMs(sr.flushBudgetMs);
                 eng.setShaderStyle(sr.shaderStyle);
                 eng.setShaderActivityEnabled(sr.shaderActivity);
+                if (sr.probes != null) {
+                    for (SavedProbeEntry spe : sr.probes) {
+                        if (eng.contains(spe.x, spe.y, spe.z)) {
+                            eng.addProbe(w, spe.x, spe.y, spe.z, spe.label);
+                        }
+                    }
+                }
+                if (sr.scopeVisible) {
+                    eng.placeScope(w, sr.scopeX, sr.scopeY, sr.scopeZ, sr.scopeYaw);
+                }
                 REGIONS.put(sr.name, eng);
                 loaded++;
             }
@@ -259,6 +285,11 @@ public final class SpigotRegionManager {
         } catch (Exception e) {
             plugin.getLogger().warning("Failed to load regions.json: " + e.getMessage());
         }
+    }
+
+    private static final class SavedProbeEntry {
+        int x, y, z;
+        String label;
     }
 
     private static final class SavedRegion {
@@ -276,5 +307,9 @@ public final class SpigotRegionManager {
         int flushBudgetMs = 12;
         int shaderStyle = SpigotPackServer.STYLE_FRAME;
         boolean shaderActivity = false;
+        List<SavedProbeEntry> probes;
+        boolean scopeVisible = false;
+        double scopeX, scopeY, scopeZ;
+        float scopeYaw = 0.0f;
     }
 }

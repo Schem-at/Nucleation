@@ -1,22 +1,54 @@
 package io.schemat.nucleation.tick;
 
+import com.sk89q.worldedit.EditSession;
 import com.sk89q.worldedit.IncompleteRegionException;
 import com.sk89q.worldedit.WorldEdit;
+import com.sk89q.worldedit.WorldEditException;
 import com.sk89q.worldedit.bukkit.BukkitAdapter;
+import com.sk89q.worldedit.event.extent.EditSessionEvent;
+import com.sk89q.worldedit.extent.AbstractDelegateExtent;
 import com.sk89q.worldedit.math.BlockVector3;
 import com.sk89q.worldedit.regions.Region;
+import com.sk89q.worldedit.util.eventbus.Subscribe;
+import com.sk89q.worldedit.world.block.BlockStateHolder;
 import org.bukkit.Bukkit;
+import org.bukkit.World;
+import org.bukkit.block.data.BlockData;
 import org.bukkit.entity.Player;
 
-/** Soft-dependency bridge to WorldEdit / FAWE selections ({@code //pos1}, {@code //pos2}). */
+/**
+ * Soft-dependency bridge to WorldEdit / FAWE:
+ * <ul>
+ *   <li>Reads {@code //pos1} / {@code //pos2} selections for {@code /nuc bind}.</li>
+ *   <li>Subscribes to {@link EditSessionEvent} so live {@code //paste}, {@code //set},
+ *       {@code //replace}, and {@code //undo} edits automatically sync into bound regions!</li>
+ * </ul>
+ */
 final class WorldEditHook {
+    private static boolean liveSyncRegistered = false;
+
     private WorldEditHook() {}
 
-    public static IntBox getSelection(Player player) {
-        if (Bukkit.getPluginManager().getPlugin("WorldEdit") == null
-                && Bukkit.getPluginManager().getPlugin("FastAsyncWorldEdit") == null) {
-            return null;
+    public static boolean isPresent() {
+        return Bukkit.getPluginManager().getPlugin("WorldEdit") != null
+                || Bukkit.getPluginManager().getPlugin("FastAsyncWorldEdit") != null;
+    }
+
+    public static void registerLiveSync(NucleationSpigotPlugin plugin) {
+        if (liveSyncRegistered || !isPresent()) {
+            return;
         }
+        try {
+            WorldEdit.getInstance().getEventBus().register(new LiveSyncListener());
+            liveSyncRegistered = true;
+            plugin.getLogger().info("Hooked WorldEdit EditSessionEvent for live //paste & //set syncing.");
+        } catch (Throwable t) {
+            plugin.getLogger().warning("WorldEdit live-sync hook skipped (" + t.getMessage() + ")");
+        }
+    }
+
+    public static IntBox getSelection(Player player) {
+        if (!isPresent()) return null;
         try {
             var wePlayer = BukkitAdapter.adapt(player);
             var session = WorldEdit.getInstance().getSessionManager().getIfPresent(wePlayer);
@@ -28,6 +60,38 @@ final class WorldEditHook {
             return new IntBox(min.x(), min.y(), min.z(), max.x(), max.y(), max.z());
         } catch (IncompleteRegionException | NoClassDefFoundError | RuntimeException e) {
             return null;
+        }
+    }
+
+    public static final class LiveSyncListener {
+        @Subscribe
+        public void onEditSession(EditSessionEvent event) {
+            if (event.getStage() != EditSession.Stage.BEFORE_CHANGE || event.getWorld() == null) {
+                return;
+            }
+            World bukkitWorld = Bukkit.getWorld(event.getWorld().getName());
+            if (bukkitWorld == null) {
+                return;
+            }
+            event.setExtent(new AbstractDelegateExtent(event.getExtent()) {
+                @Override
+                public <T extends BlockStateHolder<T>> boolean setBlock(BlockVector3 pos, T block)
+                        throws WorldEditException {
+                    boolean changed = super.setBlock(pos, block);
+                    if (changed && !SpigotRegionManager.isFlushing()) {
+                        SpigotRegionEngine r = SpigotRegionManager.findContainingWithHalo(
+                                bukkitWorld, pos.x(), pos.y(), pos.z());
+                        if (r != null) {
+                            try {
+                                BlockData bd = BukkitAdapter.adapt(block.toImmutableState());
+                                r.onExternalSetBlock(pos.x(), pos.y(), pos.z(), bd);
+                            } catch (RuntimeException ignored) {
+                            }
+                        }
+                    }
+                    return changed;
+                }
+            });
         }
     }
 }

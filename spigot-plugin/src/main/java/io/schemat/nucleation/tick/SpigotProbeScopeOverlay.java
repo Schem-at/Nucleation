@@ -71,12 +71,18 @@ final class SpigotProbeScopeOverlay {
     }
 
     private static final class PinVisual {
+        final int channelId;
+        final int wx, wy, wz;
         final ItemDisplay pinBox;
         final TextDisplay badge;
         int lastPinColor = -1;
         String lastBadgeKey = null;
 
-        PinVisual(ItemDisplay pinBox, TextDisplay badge) {
+        PinVisual(int channelId, int wx, int wy, int wz, ItemDisplay pinBox, TextDisplay badge) {
+            this.channelId = channelId;
+            this.wx = wx;
+            this.wy = wy;
+            this.wz = wz;
             this.pinBox = pinBox;
             this.badge = badge;
         }
@@ -139,6 +145,30 @@ final class SpigotProbeScopeOverlay {
 
     public boolean isScopeVisible() {
         return scopeVisible;
+    }
+
+    public double getScopeX() { return scopeX; }
+    public double getScopeY() { return scopeY; }
+    public double getScopeZ() { return scopeZ; }
+    public float getScopeYaw() { return scopeYaw; }
+
+    public int findChannelAt(int wx, int wy, int wz) {
+        for (PinVisual pin : pins.values()) {
+            if (pin.wx == wx && pin.wy == wy && pin.wz == wz) {
+                return pin.channelId;
+            }
+        }
+        return -1;
+    }
+
+    public record SavedProbe(int x, int y, int z, String label) {}
+
+    public List<SavedProbe> exportSavedProbes() {
+        List<SavedProbe> out = new ArrayList<>(pins.size());
+        for (PinVisual pin : pins.values()) {
+            out.add(new SavedProbe(pin.wx, pin.wy, pin.wz, labels.getOrDefault(pin.channelId, "")));
+        }
+        return out;
     }
 
     public void placeScope(double x, double y, double z, float yaw) {
@@ -296,7 +326,7 @@ final class SpigotProbeScopeOverlay {
                 }
                 ItemDisplay boxEnt = createPinBoxEntity(world, wx, wy, wz);
                 TextDisplay badgeEnt = createPinBadgeEntity(world, wx, wy, wz);
-                pin = new PinVisual(boxEnt, badgeEnt);
+                pin = new PinVisual(chId, wx, wy, wz, boxEnt, badgeEnt);
                 pins.put(chId, pin);
                 showToSet(boxEnt, shaderViewers);
                 showToSet(badgeEnt, textViewers);

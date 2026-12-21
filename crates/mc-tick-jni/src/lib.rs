@@ -4,6 +4,7 @@
 //! (`nativeStepIntoBuffer`) to eliminate per-tick JNI array/String allocations.
 
 pub mod engine;
+pub mod fuzz;
 
 use engine::{ContainerSnapshot, FabricRegionEngine, RegionSnapshot, ScheduledTickSnapshot};
 use jni::objects::{JByteBuffer, JClass, JIntArray, JLongArray, JObjectArray, JString};
@@ -990,4 +991,157 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeFe
             JIntArray::default()
         }
     }
+}
+
+/// Configure oscilloscope trigger with mode (`0=Rising, 1=Falling, 2=Gt, 3=Lt, 4=Eq`) & threshold (`0..=15`).
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeSetProbeTriggerEx<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    channel_id: jint,
+    mode: jint,
+    threshold: jint,
+    single_shot: jboolean,
+) {
+    if handle == 0 {
+        return;
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    engine.set_probe_trigger_ex(
+        channel_id.max(0) as u32,
+        mode.clamp(0, 4) as u8,
+        threshold.clamp(0, 15) as u8,
+        single_shot == JNI_TRUE,
+    );
+}
+
+/// Export current/frozen 64-tick probe waveforms as standard IEEE 1364 `.vcd` text.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeExportProbesVcd<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    region_name: JString<'local>,
+    labels: JObjectArray<'local>,
+) -> JString<'local> {
+    if handle == 0 {
+        return JString::default();
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    let rname: String = env
+        .get_string(&region_name)
+        .map(Into::into)
+        .unwrap_or_else(|_| "region".into());
+    let lbls = read_string_array(&mut env, &labels).unwrap_or_default();
+    let vcd = engine.export_probes_vcd(&rname, &lbls);
+    env.new_string(vcd).unwrap_or_default()
+}
+
+/// Set deterministic simulation RNG seed on a live region (for replaying failing fuzz seeds).
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeSetRngSeed<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    seed: jlong,
+) {
+    if handle == 0 {
+        return;
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    engine.set_rng_seed(seed);
+}
+
+/// Clone a lock-free `FuzzSnapshot` handle for off-thread multi-core `mc-lab` fuzzing.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeExportFuzzSnapshot<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> jlong {
+    if handle == 0 {
+        return 0;
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    let snap = engine.export_fuzz_snapshot();
+    Box::into_raw(Box::new(snap)) as jlong
+}
+
+/// Free a previously exported `FuzzSnapshot` handle.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeFreeFuzzSnapshot<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    snap_handle: jlong,
+) {
+    if snap_handle != 0 {
+        unsafe {
+            drop(Box::from_raw(snap_handle as *mut fuzz::FuzzSnapshot));
+        }
+    }
+}
+
+/// Run a multi-core `mc-lab` fuzzing sweep on a `FuzzSnapshot` (safe to call off-thread without holding region lock).
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeRunFuzzSnapshot<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    snap_handle: jlong,
+    preset: JString<'local>,
+    seeds: jint,
+    seed_start: jlong,
+    ox_span: jint,
+    oy_span: jint,
+    oz_span: jint,
+    spam_delays: JIntArray<'local>,
+    has_input: jboolean,
+    in_x: jint,
+    in_y: jint,
+    in_z: jint,
+    uses: jint,
+    dwell: jlong,
+    ticks: jlong,
+    stop_first: jboolean,
+) -> JString<'local> {
+    if snap_handle == 0 {
+        return env.new_string("{}").unwrap_or_default();
+    }
+    let snap = unsafe { &*(snap_handle as *const fuzz::FuzzSnapshot) };
+    let preset_str: String = env
+        .get_string(&preset)
+        .map(Into::into)
+        .unwrap_or_else(|_| "door".into());
+    let delays_i32 = read_int_array(&env, &spam_delays).unwrap_or_default();
+    let req = fuzz::FuzzRequest {
+        preset: preset_str,
+        seeds: seeds.max(0) as usize,
+        seed_start,
+        origin_span: [ox_span.max(1), oy_span.max(1), oz_span.max(1)],
+        spam_delays: delays_i32.into_iter().filter(|&d| d > 0).map(|d| d as u64).collect(),
+        input_local: if has_input == JNI_TRUE {
+            Some([in_x, in_y, in_z])
+        } else {
+            None
+        },
+        uses: uses.max(1) as usize,
+        dwell: dwell.max(1) as u64,
+        ticks: ticks.max(1) as u64,
+        stop_first: stop_first == JNI_TRUE,
+    };
+    let json = snap.run_fuzz_json(&req);
+    env.new_string(json).unwrap_or_default()
 }

@@ -215,15 +215,26 @@ public final class SpigotPackServer {
                 {
                   "pack": {
                     "pack_format": 97,
-                    "min_format": 1,
+                    "min_format": 46,
                     "max_format": 97,
-                    "supported_formats": {"min_inclusive": 1, "max_inclusive": 97},
-                    "description": "Nucleation Region & Oscilloscope Shader"
+                    "supported_formats": {"min_inclusive": 46, "max_inclusive": 97},
+                    "description": "Nucleation Region & Oscilloscope Shader (MC 1.21.4 - 26.x)"
+                  },
+                  "overlays": {
+                    "entries": [
+                      {
+                        "directory": "mc121",
+                        "formats": {"min_inclusive": 46, "max_inclusive": 75}
+                      }
+                    ]
                   }
                 }
                 """).getBytes(StandardCharsets.UTF_8));
         files.put("assets/minecraft/shaders/core/item.vsh", patchedVsh.getBytes(StandardCharsets.UTF_8));
         files.put("assets/minecraft/shaders/core/item.fsh", patchedFsh.getBytes(StandardCharsets.UTF_8));
+        // MC 1.21.4-1.21.11 compatibility overlay (ItemDisplays use core/entity shader on 1.21.x)
+        files.put("mc121/assets/minecraft/shaders/core/entity.vsh", buildMc121EntityVsh().getBytes(StandardCharsets.UTF_8));
+        files.put("mc121/assets/minecraft/shaders/core/entity.fsh", buildMc121EntityFsh().getBytes(StandardCharsets.UTF_8));
         files.put("assets/nucleation/models/region_field.json", buildRegionModelJson().getBytes(StandardCharsets.UTF_8));
         files.put("assets/nucleation/items/region_field.json", ("""
                 {
@@ -552,6 +563,194 @@ public final class SpigotPackServer {
             throw new IllegalStateException("Failed to patch item.fsh for Nucleation shader");
         }
         return out;
+    }
+
+    private static String buildMc121EntityVsh() {
+        return """
+                #version 150
+
+                #moj_import <minecraft:light.glsl>
+                #moj_import <minecraft:fog.glsl>
+
+                in vec3 Position;
+                in vec4 Color;
+                in vec2 UV0;
+                in ivec2 UV1;
+                in ivec2 UV2;
+                in vec3 Normal;
+
+                uniform sampler2D Sampler1;
+                uniform sampler2D Sampler2;
+                uniform mat4 ModelViewMat;
+                uniform mat4 ProjMat;
+                uniform int FogShape;
+                uniform vec3 Light0_Direction;
+                uniform vec3 Light1_Direction;
+
+                out float vertexDistance;
+                out vec4 vertexColor;
+                out vec4 lightMapColor;
+                out vec4 overlayColor;
+                out vec2 texCoord0;
+                out vec4 nucInfo;
+                out vec4 nucPos;
+
+                void main() {
+                    nucInfo = vec4(0.0);
+                    nucPos = vec4(Position, 0.0);
+                    if (UV2.x == 240 && UV2.y == 208) {
+                        ivec3 bytes = ivec3(round(Color.rgb * 255.0));
+                        int corner = gl_VertexID & 3;
+                        vec2 uv = vec2(float(corner >= 2), float(corner == 1 || corner == 2));
+                        if (bytes.r == 0xf7) {
+                            nucInfo = vec4(7.0, float((bytes.g << 8) | bytes.b), uv);
+                        } else if (bytes.r == 0xf6) {
+                            nucInfo = vec4(6.0, float((bytes.g << 8) | bytes.b), uv);
+                        } else {
+                            int tag = (bytes.r << 16) | (bytes.g << 8) | bytes.b;
+                            if ((tag & 0xff8000) == 0xf88000) {
+                                int style = (tag >> 11) & 7;
+                                int state = (tag >> 7) & 7;
+                                float boost = float((tag >> 3) & 15) / 15.0;
+                                nucInfo = vec4(float(style), float(state), uv);
+                                nucPos = vec4(Position, boost);
+                            }
+                        }
+                    }
+                    gl_Position = ProjMat * ModelViewMat * vec4(Position, 1.0);
+                    vertexDistance = fog_distance(Position, FogShape);
+                    vertexColor = minecraft_mix_light(Light0_Direction, Light1_Direction, Normal, nucInfo.x > 0.5 ? vec4(1.0) : Color);
+                    lightMapColor = texelFetch(Sampler2, UV2 / 16, 0);
+                    overlayColor = texelFetch(Sampler1, UV1, 0);
+                    texCoord0 = UV0;
+                }
+                """;
+    }
+
+    private static String buildMc121EntityFsh() {
+        return """
+                #version 150
+
+                #moj_import <minecraft:fog.glsl>
+
+                uniform sampler2D Sampler0;
+                uniform vec4 ColorModulator;
+                uniform float FogStart;
+                uniform float FogEnd;
+                uniform vec4 FogColor;
+                uniform float GameTime;
+
+                in float vertexDistance;
+                in vec4 vertexColor;
+                in vec4 lightMapColor;
+                in vec4 overlayColor;
+                in vec2 texCoord0;
+                in vec4 nucInfo;
+                in vec4 nucPos;
+
+                out vec4 fragColor;
+
+                vec3 nucChannelColor(int cid) {
+                    int idx = cid & 15;
+                    if (idx == 0)  return vec3(0.15, 0.92, 1.00);
+                    if (idx == 1)  return vec3(1.00, 0.30, 0.82);
+                    if (idx == 2)  return vec3(0.32, 1.00, 0.45);
+                    if (idx == 3)  return vec3(1.00, 0.72, 0.16);
+                    if (idx == 4)  return vec3(1.00, 0.38, 0.34);
+                    if (idx == 5)  return vec3(0.42, 0.68, 1.00);
+                    if (idx == 6)  return vec3(0.76, 0.42, 1.00);
+                    if (idx == 7)  return vec3(0.24, 1.00, 0.78);
+                    if (idx == 8)  return vec3(1.00, 0.92, 0.32);
+                    if (idx == 9)  return vec3(1.00, 0.48, 0.66);
+                    if (idx == 10) return vec3(0.16, 0.78, 0.76);
+                    if (idx == 11) return vec3(0.54, 0.56, 1.00);
+                    if (idx == 12) return vec3(1.00, 0.62, 0.42);
+                    if (idx == 13) return vec3(0.76, 1.00, 0.28);
+                    if (idx == 14) return vec3(0.86, 0.68, 1.00);
+                    return vec3(0.95, 0.97, 1.00);
+                }
+
+                vec4 nucShadeScope(int packed, vec2 uv) {
+                    int val = (packed >> 12) & 15;
+                    int prev = (packed >> 8) & 15;
+                    int cid = (packed >> 4) & 15;
+                    int flags = packed & 15;
+                    vec3 chCol = nucChannelColor(cid);
+                    float yNorm = 1.0 - uv.y;
+                    float ySig = (yNorm - 0.08) / 0.84 * 15.0;
+                    vec3 bg = vec3(0.05, 0.07, 0.11);
+                    float laneBorder = step(yNorm, 0.035) + step(0.965, yNorm);
+                    vec3 borderCol = ((flags & 4) != 0) ? vec3(0.85, 0.65, 0.22) : vec3(0.18, 0.24, 0.34);
+                    bg = mix(bg, borderCol, clamp(laneBorder, 0.0, 1.0));
+                    float hGrid = step(abs(ySig - 0.0), 0.25) * 0.16
+                                + step(abs(ySig - 8.0), 0.22) * 0.10
+                                + step(abs(ySig - 15.0), 0.25) * 0.16;
+                    float vGrid = ((flags & 2) != 0 && uv.x < 0.14) ? 0.14 : 0.0;
+                    vec3 col = bg + vec3(0.35, 0.48, 0.65) * max(hGrid, vGrid);
+                    if (val > 0 && ySig >= 0.0 && ySig <= float(val)) {
+                        col = mix(col, chCol, mix(0.18, 0.42, clamp(ySig / 15.0, 0.0, 1.0)));
+                    }
+                    float hTrace = 1.0 - smoothstep(0.38, 0.85, abs(ySig - float(val)));
+                    float vTrace = 0.0;
+                    if (prev != val && uv.x < 0.26) {
+                        if (ySig >= float(min(prev, val)) - 0.45 && ySig <= float(max(prev, val)) + 0.45) {
+                            vTrace = 1.0 - smoothstep(0.14, 0.26, uv.x);
+                        }
+                    }
+                    float trace = clamp(max(hTrace, vTrace), 0.0, 1.0);
+                    col = mix(col, mix(chCol, vec3(1.0), 0.35 * trace), trace);
+                    if ((flags & 1) != 0 && uv.x < 0.24) col = mix(col, vec3(1.0, 0.32, 0.38), 0.85);
+                    return vec4(col, 1.0);
+                }
+
+                vec4 nucShadePin(int packed, vec2 uv) {
+                    int cid = (packed >> 8) & 15;
+                    int sig = packed & 15;
+                    vec2 edge = min(uv, 1.0 - uv);
+                    float minE = min(edge.x, edge.y);
+                    float maxE = max(edge.x, edge.y);
+                    float bracket = (1.0 - smoothstep(0.05, 0.11, minE)) * step(maxE, 0.32);
+                    float mask = max(bracket, (1.0 - smoothstep(0.02, 0.05, minE)) * 0.55);
+                    if (mask < 0.25) discard;
+                    vec3 chCol = nucChannelColor(cid);
+                    float level = 0.42 + 0.58 * (float(sig) / 15.0);
+                    return vec4(mix(chCol * level, vec3(1.0), (float(sig) / 15.0) * bracket * 0.35), 1.0);
+                }
+
+                vec4 nucShadeField() {
+                    int style = int(nucInfo.x + 0.5);
+                    int state = int(nucInfo.y + 0.5);
+                    vec2 uv = nucInfo.zw;
+                    if (style == 7) return nucShadeScope(state, uv);
+                    if (style == 6) return nucShadePin(state, uv);
+                    vec2 edge = min(uv, 1.0 - uv);
+                    float minE = min(edge.x, edge.y);
+                    float maxE = max(edge.x, edge.y);
+                    float border = 1.0 - smoothstep(0.008, 0.02, minE);
+                    float bracket = (1.0 - smoothstep(0.015, 0.032, minE)) * step(maxE, 0.14);
+                    float mask = (style == 4) ? bracket : max(border, bracket);
+                    if (mask < 0.28) discard;
+                    vec3 primary = vec3(1.00, 0.67, 0.14);
+                    if (state == 1) primary = vec3(0.73, 0.33, 1.00);
+                    else if (state == 2) primary = vec3(0.12, 0.92, 1.00);
+                    else if (state == 3) primary = vec3(0.18, 1.00, 0.65);
+                    else if (state == 4) primary = vec3(1.00, 0.28, 0.35);
+                    return vec4(primary, 1.0);
+                }
+
+                void main() {
+                    vec4 color = texture(Sampler0, texCoord0);
+                    if (color.a < 0.1) discard;
+                    color *= vertexColor * ColorModulator;
+                    if (nucInfo.x > 0.5) {
+                        color = nucShadeField();
+                    } else {
+                        color.rgb = mix(overlayColor.rgb, color.rgb, overlayColor.a);
+                        color *= lightMapColor;
+                    }
+                    fragColor = linear_fog(color, vertexDistance, FogStart, FogEnd, FogColor);
+                }
+                """;
     }
 
     private static String readResource(String path) throws IOException {

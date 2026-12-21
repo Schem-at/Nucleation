@@ -1,9 +1,17 @@
 package io.schemat.nucleation.tick;
 
+import net.md_5.bungee.api.ChatColor;
+import net.md_5.bungee.api.ChatMessageType;
+import net.md_5.bungee.api.chat.TextComponent;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.Material;
+import org.bukkit.Sound;
 import org.bukkit.block.Block;
+import org.bukkit.entity.Player;
+import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.meta.ItemMeta;
+import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
@@ -149,6 +157,38 @@ final class RegionListener implements Listener {
         if (e.getAction() != Action.RIGHT_CLICK_BLOCK || e.getHand() != EquipmentSlot.HAND) return;
         Block b = e.getClickedBlock();
         if (b == null) return;
+        Player p = e.getPlayer();
+
+        // Check Nucleation Probe Wand first (toggles probes on any block inside a region!).
+        ItemStack hand = p.getInventory().getItemInMainHand();
+        ItemMeta meta = hand.getItemMeta();
+        if (meta != null && meta.getPersistentDataContainer().has(plugin.getProbeWandKey(), PersistentDataType.BYTE)) {
+            e.setCancelled(true);
+            SpigotRegionEngine r = SpigotRegionManager.findContaining(b.getWorld(), b.getX(), b.getY(), b.getZ());
+            if (r == null) {
+                p.spigot().sendMessage(ChatMessageType.ACTION_BAR,
+                        new TextComponent(ChatColor.YELLOW + "⚡ Block is outside any bound Nucleation region"));
+                return;
+            }
+            int existing = r.findProbeChannelAt(b.getX(), b.getY(), b.getZ());
+            if (existing > 0) {
+                r.removeProbe(b.getWorld(), existing);
+                SpigotRegionManager.saveRegions(plugin);
+                p.playSound(b.getLocation(), Sound.UI_BUTTON_CLICK, 0.5f, 0.7f);
+                p.spigot().sendMessage(ChatMessageType.ACTION_BAR,
+                        new TextComponent(ChatColor.RED + "⚡ Detached probe CH" + existing));
+            } else {
+                String label = SpigotCommand.abbreviateBlockName(b.getType().getKey().getKey());
+                int ch = r.addProbe(b.getWorld(), b.getX(), b.getY(), b.getZ(), label);
+                SpigotRegionManager.saveRegions(plugin);
+                p.playSound(b.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.5f, 1.4f);
+                p.spigot().sendMessage(ChatMessageType.ACTION_BAR,
+                        new TextComponent(ChatColor.AQUA + "⚡ Attached "
+                                + SpigotProbeScopeOverlay.channelChatColor(ch) + ChatColor.BOLD + "CH" + ch + " " + label));
+            }
+            return;
+        }
+
         SpigotRegionEngine r = SpigotRegionManager.findContaining(b.getWorld(), b.getX(), b.getY(), b.getZ());
         if (r == null) return;
         Material mat = b.getType();
