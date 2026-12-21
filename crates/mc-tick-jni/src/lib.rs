@@ -7,7 +7,7 @@ pub mod engine;
 pub mod fuzz;
 
 use engine::{ContainerSnapshot, FabricRegionEngine, RegionSnapshot, ScheduledTickSnapshot};
-use jni::objects::{JByteBuffer, JClass, JIntArray, JLongArray, JObjectArray, JString};
+use jni::objects::{JByteBuffer, JClass, JDoubleArray, JIntArray, JLongArray, JObjectArray, JString};
 use jni::sys::{jboolean, jdouble, jfloat, jint, jlong, JNI_TRUE};
 use jni::JNIEnv;
 use mc_tick::inventory::ItemStack;
@@ -425,6 +425,194 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeAd
     let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
     if let Err(e) = engine.spawn_entity(&ent) {
         throw_runtime(&mut env, &e);
+    }
+}
+
+/// Spawn a tracked body entity and return its native entity ID (`-1` on error).
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeAddTrackedBody<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    kind: JString<'local>,
+    x: jdouble,
+    y: jdouble,
+    z: jdouble,
+    vx: jdouble,
+    vy: jdouble,
+    vz: jdouble,
+    leashed: jboolean,
+) -> jint {
+    if handle == 0 {
+        return -1;
+    }
+    let Ok(k) = env.get_string(&kind) else {
+        return -1;
+    };
+    let ent = FabricRegionEngine::build_spawned_body(
+        k.into(),
+        [x, y, z],
+        [vx, vy, vz],
+        leashed == JNI_TRUE,
+        Vec::new(),
+    );
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    match engine.spawn_entity(&ent) {
+        Ok(id) => id as jint,
+        Err(e) => {
+            throw_runtime(&mut env, &e);
+            -1
+        }
+    }
+}
+
+/// Spawn any `AbstractMinecart` (`minecart`, `furnace_minecart`, `chest_minecart`,
+/// `hopper_minecart`, `tnt_minecart`) with optional container stacks and riders.
+/// Returns the native entity ID (`-1` on error).
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeAddMinecart<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    kind: JString<'local>,
+    x: jdouble,
+    y: jdouble,
+    z: jdouble,
+    vx: jdouble,
+    vy: jdouble,
+    vz: jdouble,
+    yaw: jdouble,
+    no_gravity: jboolean,
+    on_ground: jboolean,
+    fuel: jint,
+    push_x: jdouble,
+    push_z: jdouble,
+    slots_counts: JIntArray<'local>,
+    item_ids: JObjectArray<'local>,
+    passenger_kinds: JObjectArray<'local>,
+) -> jint {
+    if handle == 0 {
+        return -1;
+    }
+    let Ok(k) = env.get_string(&kind) else {
+        return -1;
+    };
+    let kind_str: String = k.into();
+
+    let ent = if kind_str == "minecraft:furnace_minecart" {
+        FabricRegionEngine::build_spawned_furnace_minecart(
+            [x, y, z],
+            [vx, vy, vz],
+            yaw,
+            fuel.max(0) as u32,
+            [push_x, push_z],
+            no_gravity == JNI_TRUE,
+            on_ground == JNI_TRUE,
+        )
+    } else {
+        let mut stacks = Vec::new();
+        if !slots_counts.is_null() && !item_ids.is_null() {
+            let sc = match read_int_array(&env, &slots_counts) {
+                Ok(v) => v,
+                Err(e) => {
+                    throw_runtime(&mut env, &e);
+                    return -1;
+                }
+            };
+            let ids = match read_string_array(&mut env, &item_ids) {
+                Ok(v) => v,
+                Err(e) => {
+                    throw_runtime(&mut env, &e);
+                    return -1;
+                }
+            };
+            for (idx, pair) in sc.chunks_exact(2).enumerate() {
+                if let Some(raw_item) = ids.get(idx) {
+                    let (item_id, contents) = engine::decode_item_spec(raw_item);
+                    stacks.push(ItemStack {
+                        slot: pair[0].clamp(0, 255) as u8,
+                        id: item_id,
+                        count: pair[1].clamp(1, 64) as u8,
+                        contents,
+                    });
+                }
+            }
+        }
+        let passengers = if passenger_kinds.is_null() {
+            Vec::new()
+        } else {
+            match read_string_array(&mut env, &passenger_kinds) {
+                Ok(v) => v
+                    .into_iter()
+                    .map(|pk| {
+                        FabricRegionEngine::build_spawned_body(
+                            pk,
+                            [x, y, z],
+                            [0.0, 0.0, 0.0],
+                            false,
+                            Vec::new(),
+                        )
+                    })
+                    .collect(),
+                Err(e) => {
+                    throw_runtime(&mut env, &e);
+                    return -1;
+                }
+            }
+        };
+        FabricRegionEngine::build_spawned_minecart(
+            kind_str,
+            [x, y, z],
+            [vx, vy, vz],
+            yaw,
+            no_gravity == JNI_TRUE,
+            on_ground == JNI_TRUE,
+            stacks,
+            passengers,
+        )
+    };
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    match engine.spawn_entity(&ent) {
+        Ok(id) => id as jint,
+        Err(e) => {
+            throw_runtime(&mut env, &e);
+            -1
+        }
+    }
+}
+
+/// Export live minecart and body positions/velocities as packed 7-tuples:
+/// `[id, lx, ly, lz, vx, vy, vz, ...]`.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeFetchEntities<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> JDoubleArray<'local> {
+    if handle == 0 {
+        return JDoubleArray::default();
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    let data = engine.export_entities();
+    match env.new_double_array(data.len() as i32) {
+        Ok(arr) => {
+            if !data.is_empty() {
+                let _ = env.set_double_array_region(&arr, 0, &data);
+            }
+            arr
+        }
+        Err(e) => {
+            throw_runtime(&mut env, &format!("new_double_array: {e}"));
+            JDoubleArray::default()
+        }
     }
 }
 

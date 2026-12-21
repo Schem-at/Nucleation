@@ -816,7 +816,7 @@ impl Simulation {
     fn refresh_collision_shapes(&mut self) {
         // These versions have measured collision grids. The voxel partitions
         // are versioned independently of visible shape bounds.
-        self.shapes = if matches!(self.data_version, Some(3465..=3700 | 3953 | 4058 | 4433..=4440)) {
+        self.shapes = if matches!(self.data_version, Some(3465..)) {
             crate::collision::shapes(&self.registry)
         } else {
             Vec::new()

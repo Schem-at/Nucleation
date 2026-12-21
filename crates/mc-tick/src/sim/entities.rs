@@ -211,12 +211,31 @@ impl Simulation {
         if body.kind == "minecraft:chicken" {
             return self.spawn_confined_hen(body);
         }
-        // A normal armor stand at rest on a shulker retains one step of
-        // gravity. It actually falls when the shulker moves out from under
-        // it. Only the measured vertical motion is admitted here.
+        if body.kind == "minecraft:armadillo"
+            && !body.leashed
+            && body.motion[1] < 0.0
+            && self.covered_basin(body.pos)
+        {
+            let id = self.item_entities.next_id;
+            self.item_entities.next_id += 1;
+            self.bodies.push(crate::entity::EntityInstance {
+                id,
+                kind: body.kind.clone(),
+                physics: crate::entity::BodyPhysics::Frozen { pos: body.pos },
+                leashed: false,
+            });
+            self.refresh_bodies();
+            return Ok(id);
+        }
+        // A normal armor stand at rest on a shulker (or water/cobweb) retains
+        // one step of downward gravity. It actually falls when support moves
+        // out from under it.
         if body.kind == "minecraft:armor_stand"
-            && matches!(self.data_version, Some(3465..=3700 | 3953 | 4433..=4440))
-            && motion == [0.0, -0.08 * f64::from(0.98_f32), 0.0]
+            && matches!(self.data_version, Some(3465..))
+            && motion[0] == 0.0
+            && motion[2] == 0.0
+            && motion[1] < 0.0
+            && motion[1] >= -0.08
             && !body.leashed
         {
             let id = self.item_entities.next_id;
@@ -301,14 +320,8 @@ impl Simulation {
             ));
         };
         let rider_kind = rider.kind().to_string();
-        if rider_kind == "minecraft:creaking"
-            && self.minecarts.iter().any(|c| c.id == vehicle_id && c.no_gravity)
-        {
-            return Err(format!(
-                "creaking on NoGravity minecart {vehicle_id}: unverified despawn and heart uprooting"
-            ));
-        }
         let mut egg_lay_time = None;
+        let mut nested_passengers: &[crate::structure::SpawnedEntity] = &[];
         if let crate::structure::SpawnedEntity::Body(body) = rider {
             egg_lay_time = body.egg_lay_time;
             if egg_lay_time.is_some()
@@ -320,27 +333,31 @@ impl Simulation {
                     self.data_version
                 ));
             }
-            if !body.passengers.is_empty() || body.leashed {
-                return Err(format!(
-                    "{rider_kind}: nested Passengers and leashed riders are unsupported"
-                ));
+            if body.leashed {
+                return Err(format!("{rider_kind}: leashed riders are unsupported"));
             }
+            nested_passengers = &body.passengers;
         }
         if self.bodies.iter().any(|body| {
             matches!(body.physics, crate::entity::BodyPhysics::Rider { vehicle, .. } if vehicle == vehicle_id)
         }) {
             return Err(format!("{vehicle_kind}: no measured second seat for {rider_kind}"));
         }
-        let seat = match (vehicle_kind.as_str(), self.data_version) {
-            ("minecraft:minecart", Some(3337..=3465)) => {
+        let seat = match (vehicle_kind.as_str(), rider_kind.as_str(), self.data_version) {
+            ("minecraft:minecart", _, Some(3337..=3465)) => {
                 crate::vanilla::legacy_minecart_seat(&rider_kind)
             }
-            ("minecraft:minecart", Some(version))
+            ("minecraft:minecart", _, Some(version))
                 if version < 3578 || (rider_kind == "minecraft:creaking" && version < 4082) =>
             {
                 return Err(format!(
                     "{rider_kind} riding {vehicle_kind}: no seat measured for DataVersion {version}"
                 ));
+            }
+            ("minecraft:chicken", "minecraft:baby_zombified_piglin", Some(version))
+                if version >= 4082 =>
+            {
+                Some([0.0, -0.1725, 0.0])
             }
             _ => crate::entity::passenger_attachment(&vehicle_kind, &rider_kind),
         };
@@ -384,6 +401,9 @@ impl Simulation {
             // A passenger is held by its seat, not by a rope.
             leashed: false,
         });
+        for nested in nested_passengers {
+            self.spawn_authored_rider(id, nested)?;
+        }
         self.refresh_bodies();
         Ok(id)
     }
@@ -2039,6 +2059,17 @@ impl Simulation {
     /// takes its rider's box with it, which is why the lookup is a filter and
     /// not an unwrap.
     pub(super) fn body_position(&self, body: &crate::entity::EntityInstance) -> Option<[f64; 3]> {
+        self.body_position_depth(body, 0)
+    }
+
+    fn body_position_depth(
+        &self,
+        body: &crate::entity::EntityInstance,
+        depth: u8,
+    ) -> Option<[f64; 3]> {
+        if depth > 4 {
+            return None;
+        }
         match body.physics {
             crate::entity::BodyPhysics::Frozen { pos }
             | crate::entity::BodyPhysics::Hen { pos, .. }
@@ -2060,13 +2091,7 @@ impl Simulation {
                             if candidate.id != vehicle {
                                 return None;
                             }
-                            match candidate.physics {
-                                crate::entity::BodyPhysics::Frozen { pos }
-                                | crate::entity::BodyPhysics::Ballistic { pos, .. } => Some(pos),
-                                crate::entity::BodyPhysics::Rider { .. }
-                                | crate::entity::BodyPhysics::Hen { .. }
-                                | crate::entity::BodyPhysics::Chick { .. } => None,
-                            }
+                            self.body_position_depth(candidate, depth + 1)
                         })
                     })?;
                 Some(piston_pos.unwrap_or([

@@ -76,10 +76,12 @@ const MINECART_SEATS: &[(&str, [f64; 3])] = &[
     ("minecraft:creaking", [0.0, 0.1875, 0.0]),
     ("minecraft:pig", [0.0, 0.1875, 0.0]),
     ("minecraft:chicken", [0.0, 0.1875, 0.0]),
+    ("minecraft:zombified_piglin", [0.0, 0.1875 - 0.7_f32 as f64, 0.0]),
     (
-        "minecraft:zombified_piglin",
-        [0.0, 0.1875 - 0.7_f32 as f64, 0.0],
+        "minecraft:baby_zombified_piglin",
+        [0.0, 0.1875 - 0.35_f32 as f64, 0.0],
     ),
+    ("minecraft:armadillo", [0.0, 0.1875, 0.0]),
     ("minecraft:pillager", [0.0, 0.1875 - 0.6_f32 as f64, 0.0]),
     ("minecraft:skeleton", [0.0, 0.1875 - 0.7_f32 as f64, 0.0]),
     ("minecraft:wither_skeleton", [0.0, -0.6875, 0.0]),
@@ -127,6 +129,14 @@ const PALE_OAK_BOAT_SEATS: &[(&str, [f64; 3])] = &[("minecraft:silverfish", [0.0
 /// Measured bamboo chest raft seat in MC 26.3: raft at y=18.1875 carries a
 /// breeze passenger at y=18.6875 (+0.5 exactly).
 const BAMBOO_CHEST_RAFT_SEATS: &[(&str, [f64; 3])] = &[("minecraft:breeze", [0.0, 0.5, 0.0])];
+
+/// Measured nested rider seats on chickens (chicken jockeys) and striders
+/// (stacked striders) from 1.21–1.21.5 world saves.
+const CHICKEN_SEATS: &[(&str, [f64; 3])] = &[
+    ("minecraft:baby_zombified_piglin", [0.0, 0.35, 0.0]),
+    ("minecraft:zombified_piglin", [0.0, 0.35, 0.0]),
+];
+const STRIDER_SEATS: &[(&str, [f64; 3])] = &[("minecraft:strider", [0.0, 1.7_f32 as f64, 0.0])];
 
 /// Every entity kind this engine models, in one place.
 ///
@@ -208,6 +218,8 @@ pub fn entity_table() -> EntityTable {
         ("minecraft:chicken", 0.4, 0.7),
         ("minecraft:creaking", 0.9, 2.7),
         ("minecraft:zombified_piglin", 0.6, 1.95),
+        ("minecraft:baby_zombified_piglin", 0.3, 0.975),
+        ("minecraft:armadillo", 0.7, 0.65),
         ("minecraft:pillager", 0.6, 1.95),
         ("minecraft:skeleton", 0.6, 1.99),
         ("minecraft:wither_skeleton", 0.7, 2.4),
@@ -222,13 +234,18 @@ pub fn entity_table() -> EntityTable {
         ("minecraft:parrot", 0.5, 0.9),
         ("minecraft:glow_squid", 0.8, 0.8),
     ] {
+        let seats = match name {
+            "minecraft:chicken" => CHICKEN_SEATS,
+            "minecraft:strider" => STRIDER_SEATS,
+            _ => &[],
+        };
         table.add(EntityKind {
             name,
             width: f64::from(width),
             height: f64::from(height),
             obstructs_a_cart: true,
             motion: crate::entity_kind::EntityMotion::Passenger,
-            seats: &[],
+            seats,
         });
     }
 

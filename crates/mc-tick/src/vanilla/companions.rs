@@ -300,7 +300,7 @@ pub(crate) fn is_projectile_egg(id: &str) -> bool {
 }
 
 pub(crate) fn measured_egg_version(version: Option<i32>) -> bool {
-    matches!(version, Some(3465 | 3578 | 3700 | 4058))
+    matches!(version, Some(3465..))
 }
 
 /// What a **dispenser** does with a bucket in its slot.

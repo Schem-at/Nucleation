@@ -176,6 +176,29 @@ public final class NativeTickBridge {
             boolean leashed
     );
 
+    public static native int nativeAddTrackedBody(
+            long handle,
+            String kind,
+            double x, double y, double z,
+            double vx, double vy, double vz,
+            boolean leashed
+    );
+
+    public static native int nativeAddMinecart(
+            long handle,
+            String kind,
+            double x, double y, double z,
+            double vx, double vy, double vz,
+            double yaw,
+            boolean noGravity, boolean onGround,
+            int fuel, double pushX, double pushZ,
+            int[] slotsCounts, String[] itemIds,
+            String[] passengerKinds
+    );
+
+    /** Packed 7-tuples {@code [id, lx, ly, lz, vx, vy, vz, ...]}. */
+    public static native double[] nativeFetchEntities(long handle);
+
     public static native void nativeAddBodyWithPassengers(
             long handle,
             String kind,

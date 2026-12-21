@@ -5,6 +5,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import io.schemat.nucleation.tick.mixin.AbstractArrowAccessor;
+import io.schemat.nucleation.tick.mixin.MinecartFurnaceAccessor;
 import io.schemat.nucleation.tick.mixin.ProjectileAccessor;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -14,10 +15,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.Condition;
@@ -49,12 +52,18 @@ import net.minecraft.world.BossEvent;
 import net.minecraft.world.Container;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityReference;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.decoration.ArmorStand;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.monster.breeze.Breeze;
 import net.minecraft.world.entity.projectile.Projectile;
 import net.minecraft.world.entity.projectile.arrow.AbstractArrow;
+import net.minecraft.world.entity.projectile.hurtingprojectile.SmallFireball;
 import net.minecraft.world.entity.projectile.hurtingprojectile.windcharge.AbstractWindCharge;
 import net.minecraft.world.entity.vehicle.boat.AbstractBoat;
+import net.minecraft.world.entity.vehicle.minecart.AbstractMinecart;
+import net.minecraft.world.entity.vehicle.minecart.AbstractMinecartContainer;
+import net.minecraft.world.entity.vehicle.minecart.MinecartFurnace;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.component.ItemContainerContents;
@@ -210,6 +219,8 @@ public final class RegionEngine {
     private final Map<BlockPos, Boolean> pendingContainerSyncs = new LinkedHashMap<>();
     private final Map<BlockPos, String> lastSyncedContainerDigest = new HashMap<>();
     private final Map<UUID, double[]> lastSyncedPlayerPose = new HashMap<>();
+    private final Map<Integer, UUID> nativeEntityToUuid = new LinkedHashMap<>();
+    private final Set<UUID> ownedEntityUuids = new HashSet<>();
     private volatile boolean hasOwnedEntities = false;
     private volatile boolean hasPlayerSensitiveBlocks = false;
     private int lastAnnouncedTier = -1;
@@ -484,6 +495,8 @@ public final class RegionEngine {
         // 2. Snapshot supported entities inside the region (single query!).
         AABB aabb = new AABB(ox, oy, oz, ox + sx, oy + sy, oz + sz);
         boolean foundOwnedEntities = false;
+        Map<Integer, UUID> trackedEntities = new LinkedHashMap<>();
+        Set<UUID> ownedUuids = new HashSet<>();
         for (Entity ent : level.getEntities((Entity) null, aabb, e -> !(e instanceof ServerPlayer))) {
             if (ent instanceof AbstractArrow || ent instanceof AbstractWindCharge || ent instanceof Breeze) {
                 foundOwnedEntities = true;
@@ -497,89 +510,177 @@ public final class RegionEngine {
             double lx = p.x - ox;
             double ly = p.y - oy;
             double lz = p.z - oz;
-            if (ent instanceof AbstractArrow arrow) {
-                AbstractArrowAccessor acc = (AbstractArrowAccessor) arrow;
-                UUID ownerUuid = extractProjectileOwnerUuid(arrow);
-                int[] u = ownerUuid != null ? uuidToInts(ownerUuid) : new int[4];
-                BlockState lastState = acc.nucleation$getLastState();
-                String inBlock = lastState != null ? BlockStateParser.serialize(lastState) : "";
-                NativeTickBridge.nativeAddArrow(
-                        handle,
-                        lx, ly, lz,
-                        v.x, v.y, v.z,
-                        ownerUuid != null, u[0], u[1], u[2], u[3],
-                        acc.nucleation$isInGround(),
-                        inBlock,
-                        acc.nucleation$getLife(),
-                        arrow.pickup != null ? arrow.pickup.ordinal() : 0,
-                        acc.nucleation$getBaseDamage(),
-                        true
-                );
-            } else if (ent instanceof AbstractWindCharge wc) {
-                UUID ownerUuid = extractProjectileOwnerUuid(wc);
-                int[] u = ownerUuid != null ? uuidToInts(ownerUuid) : new int[4];
-                String kind = BuiltInRegistries.ENTITY_TYPE.getKey(ent.getType()).toString();
-                NativeTickBridge.nativeAddWindCharge(
-                        handle,
-                        kind,
-                        lx, ly, lz,
-                        v.x, v.y, v.z,
-                        wc.accelerationPower,
-                        ownerUuid != null, u[0], u[1], u[2], u[3]
-                );
-            } else if (ent instanceof AbstractBoat) {
-                String kind = BuiltInRegistries.ENTITY_TYPE.getKey(ent.getType()).toString();
-                List<String> passengerKinds = new ArrayList<>();
-                for (Entity rider : ent.getPassengers()) {
-                    passengerKinds.add(BuiltInRegistries.ENTITY_TYPE.getKey(rider.getType()).toString());
-                }
-                double vx = Math.abs(v.x) < 1e-4 ? 0.0 : v.x;
-                double vy = (ent.onGround() || Math.abs(v.y) < 0.08) ? 0.0 : v.y;
-                double vz = Math.abs(v.z) < 1e-4 ? 0.0 : v.z;
-                NativeTickBridge.nativeAddBodyWithPassengers(
-                        handle,
-                        kind,
-                        lx, ly, lz,
-                        vx, vy, vz,
-                        false,
-                        passengerKinds.toArray(String[]::new)
-                );
-            } else if (ent instanceof Breeze breeze) {
-                // Vanilla resting mobs keep residual gravity deltaMovement.y == -0.0784
-                // even while standing motionless on the ground. Zero resting motion so
-                // frozen Breeze hitboxes in Look Detectors bind cleanly from live worlds.
-                double vx = v.x;
-                double vy = v.y;
-                double vz = v.z;
-                boolean restingGravity = Math.abs(vx) < 1e-4 && Math.abs(vz) < 1e-4
-                        && (breeze.onGround() || breeze.isNoAi() || Math.abs(vy + 0.0784) < 0.01);
-                if (restingGravity) {
-                    vx = 0.0;
-                    vy = 0.0;
-                    vz = 0.0;
-                }
-                NativeTickBridge.nativeAddBody(
-                        handle,
-                        "minecraft:breeze",
-                        lx, ly, lz,
-                        vx, vy, vz,
-                        false
-                );
-            } else if (ent instanceof ItemEntity itemEnt) {
-                ItemStack stack = itemEnt.getItem();
-                if (!stack.isEmpty()) {
-                    String itemId = BuiltInRegistries.ITEM.getKey(stack.getItem()).toString();
-                    NativeTickBridge.nativeAddItem(
+            try {
+                if (ent instanceof AbstractMinecart cart) {
+                    String kind = BuiltInRegistries.ENTITY_TYPE.getKey(cart.getType()).toString();
+                    int fuel = 0;
+                    double pushX = 0.0;
+                    double pushZ = 0.0;
+                    if (cart instanceof MinecartFurnace fc) {
+                        fuel = ((MinecartFurnaceAccessor) fc).nucleation$getFuel();
+                        pushX = fc.push.x;
+                        pushZ = fc.push.z;
+                    }
+                    IntBuffer scBuf = new IntBuffer(16);
+                    List<String> cartItems = new ArrayList<>();
+                    if (cart instanceof AbstractMinecartContainer cont) {
+                        int csize = cont.getContainerSize();
+                        for (int slot = 0; slot < csize; slot++) {
+                            ItemStack st = cont.getItem(slot);
+                            if (!st.isEmpty()) {
+                                scBuf.add2(slot, st.getCount());
+                                cartItems.add(encodeItemSpec(st));
+                            }
+                        }
+                    }
+                    List<String> passengerKinds = new ArrayList<>();
+                    for (Entity rider : cart.getPassengers()) {
+                        String rk = BuiltInRegistries.ENTITY_TYPE.getKey(rider.getType()).toString();
+                        if ("minecraft:zombified_piglin".equals(rk)
+                                && rider instanceof LivingEntity le && le.isBaby()) {
+                            rk = "minecraft:baby_zombified_piglin";
+                        }
+                        passengerKinds.add(rk);
+                    }
+                    int nid = NativeTickBridge.nativeAddMinecart(
                             handle,
-                            itemId,
-                            stack.getCount(),
+                            kind,
                             lx, ly, lz,
                             v.x, v.y, v.z,
-                            0,
-                            itemEnt.getAge(),
-                            itemEnt.onGround()
+                            cart.getYRot(),
+                            cart.isNoGravity(),
+                            cart.onGround(),
+                            fuel, pushX, pushZ,
+                            scBuf.toArray(),
+                            cartItems.toArray(String[]::new),
+                            passengerKinds.toArray(String[]::new)
                     );
+                    if (nid >= 0) {
+                        trackedEntities.put(nid, cart.getUUID());
+                        ownedUuids.add(cart.getUUID());
+                        for (Entity rider : cart.getPassengers()) {
+                            ownedUuids.add(rider.getUUID());
+                        }
+                        foundOwnedEntities = true;
+                    }
+                } else if (ent instanceof ArmorStand stand) {
+                    double vx = Math.abs(v.x) < 1e-4 ? 0.0 : v.x;
+                    double vz = Math.abs(v.z) < 1e-4 ? 0.0 : v.z;
+                    // Preserve vanilla resting gravity (-0.08 * 0.98f) so mc-tick
+                    // activates real ballistic falling when support moves away!
+                    double vy = (stand.onGround() && vx == 0.0 && vz == 0.0 && !stand.isNoGravity())
+                            ? (-0.08 * (double) 0.98f)
+                            : v.y;
+                    int nid = NativeTickBridge.nativeAddTrackedBody(
+                            handle,
+                            "minecraft:armor_stand",
+                            lx, ly, lz,
+                            vx, vy, vz,
+                            false
+                    );
+                    if (nid >= 0) {
+                        trackedEntities.put(nid, stand.getUUID());
+                        ownedUuids.add(stand.getUUID());
+                        foundOwnedEntities = true;
+                    }
+                } else if (ent instanceof SmallFireball) {
+                    int nid = NativeTickBridge.nativeAddTrackedBody(
+                            handle,
+                            "minecraft:small_fireball",
+                            lx, ly, lz,
+                            0.0, 0.0, 0.0,
+                            false
+                    );
+                    if (nid >= 0) {
+                        trackedEntities.put(nid, ent.getUUID());
+                        ownedUuids.add(ent.getUUID());
+                        foundOwnedEntities = true;
+                    }
+                } else if (ent instanceof AbstractArrow arrow) {
+                    AbstractArrowAccessor acc = (AbstractArrowAccessor) arrow;
+                    UUID ownerUuid = extractProjectileOwnerUuid(arrow);
+                    int[] u = ownerUuid != null ? uuidToInts(ownerUuid) : new int[4];
+                    BlockState lastState = acc.nucleation$getLastState();
+                    String inBlock = lastState != null ? BlockStateParser.serialize(lastState) : "";
+                    NativeTickBridge.nativeAddArrow(
+                            handle,
+                            lx, ly, lz,
+                            v.x, v.y, v.z,
+                            ownerUuid != null, u[0], u[1], u[2], u[3],
+                            acc.nucleation$isInGround(),
+                            inBlock,
+                            acc.nucleation$getLife(),
+                            arrow.pickup != null ? arrow.pickup.ordinal() : 0,
+                            acc.nucleation$getBaseDamage(),
+                            true
+                    );
+                } else if (ent instanceof AbstractWindCharge wc) {
+                    UUID ownerUuid = extractProjectileOwnerUuid(wc);
+                    int[] u = ownerUuid != null ? uuidToInts(ownerUuid) : new int[4];
+                    String kind = BuiltInRegistries.ENTITY_TYPE.getKey(ent.getType()).toString();
+                    NativeTickBridge.nativeAddWindCharge(
+                            handle,
+                            kind,
+                            lx, ly, lz,
+                            v.x, v.y, v.z,
+                            wc.accelerationPower,
+                            ownerUuid != null, u[0], u[1], u[2], u[3]
+                    );
+                } else if (ent instanceof AbstractBoat) {
+                    String kind = BuiltInRegistries.ENTITY_TYPE.getKey(ent.getType()).toString();
+                    List<String> passengerKinds = new ArrayList<>();
+                    for (Entity rider : ent.getPassengers()) {
+                        passengerKinds.add(BuiltInRegistries.ENTITY_TYPE.getKey(rider.getType()).toString());
+                    }
+                    double vx = Math.abs(v.x) < 1e-4 ? 0.0 : v.x;
+                    double vy = (ent.onGround() || Math.abs(v.y) < 0.08) ? 0.0 : v.y;
+                    double vz = Math.abs(v.z) < 1e-4 ? 0.0 : v.z;
+                    NativeTickBridge.nativeAddBodyWithPassengers(
+                            handle,
+                            kind,
+                            lx, ly, lz,
+                            vx, vy, vz,
+                            false,
+                            passengerKinds.toArray(String[]::new)
+                    );
+                } else if (ent instanceof Breeze breeze) {
+                    double vx = v.x;
+                    double vy = v.y;
+                    double vz = v.z;
+                    boolean restingGravity = Math.abs(vx) < 1e-4 && Math.abs(vz) < 1e-4
+                            && (breeze.onGround() || breeze.isNoAi() || Math.abs(vy + 0.0784) < 0.01);
+                    if (restingGravity) {
+                        vx = 0.0;
+                        vy = 0.0;
+                        vz = 0.0;
+                    }
+                    NativeTickBridge.nativeAddBody(
+                            handle,
+                            "minecraft:breeze",
+                            lx, ly, lz,
+                            vx, vy, vz,
+                            false
+                    );
+                } else if (ent instanceof ItemEntity itemEnt) {
+                    ItemStack stack = itemEnt.getItem();
+                    if (!stack.isEmpty()) {
+                        String itemId = BuiltInRegistries.ITEM.getKey(stack.getItem()).toString();
+                        NativeTickBridge.nativeAddItem(
+                                handle,
+                                itemId,
+                                stack.getCount(),
+                                lx, ly, lz,
+                                v.x, v.y, v.z,
+                                0,
+                                itemEnt.getAge(),
+                                itemEnt.onGround()
+                        );
+                    }
                 }
+            } catch (RuntimeException ex) {
+                NucleationTickMod.LOGGER.warn(
+                        "[nucleation-tick] Skipped unsupported entity {} in region '{}': {}",
+                        BuiltInRegistries.ENTITY_TYPE.getKey(ent.getType()), name, ex.getMessage());
             }
         }
 
@@ -587,6 +688,8 @@ public final class RegionEngine {
         level.getBlockTicks().clearArea(box);
         RegionEngine engine = new RegionEngine(name, level, box, handle, descToState);
         engine.hasOwnedEntities = foundOwnedEntities;
+        engine.nativeEntityToUuid.putAll(trackedEntities);
+        engine.ownedEntityUuids.addAll(ownedUuids);
         for (String desc : palette) {
             if (isPlayerSensitiveBlockDesc(desc)) {
                 engine.hasPlayerSensitiveBlocks = true;
@@ -621,6 +724,10 @@ public final class RegionEngine {
 
     public boolean containsWithHalo(BlockPos pos) {
         return haloBox.isInside(pos);
+    }
+
+    public boolean ownsEntity(UUID uuid) {
+        return !ownedEntityUuids.isEmpty() && ownedEntityUuids.contains(uuid);
     }
 
     public double getRate() {
@@ -2020,6 +2127,9 @@ public final class RegionEngine {
             if (hasFinalFrame) {
                 applyDirectBufferToLevel(level, true);
             }
+            syncNativeEntitiesToLevel(level);
+            ownedEntityUuids.clear();
+            nativeEntityToUuid.clear();
             if (pending != null) {
                 for (int i = 0; i + 3 < pending.length; i += 4) {
                     BlockPos wp = new BlockPos(
@@ -2421,6 +2531,9 @@ public final class RegionEngine {
         lastBlockDeltas = blockDeltaCount;
 
         if (blockDeltaCount == 0 && compDeltaCount == 0 && invDeltaCount == 0) {
+            if (!nativeEntityToUuid.isEmpty() && (ticksRun > 0 || ignoreBudget)) {
+                syncNativeEntitiesToLevel(level);
+            }
             lastFlushNs = System.nanoTime() - t0;
             return;
         }
@@ -2585,7 +2698,53 @@ public final class RegionEngine {
         if (mapSyncer.hasOverlappingMaps()) {
             mapSyncer.flushDirtyPixels(level);
         }
+        if (!nativeEntityToUuid.isEmpty() && (ticksRun > 0 || ignoreBudget)) {
+            syncNativeEntitiesToLevel(level);
+        }
         lastFlushNs = System.nanoTime() - t0;
+    }
+
+    private void syncNativeEntitiesToLevel(ServerLevel level) {
+        if (nativeEntityToUuid.isEmpty() || handle == 0) {
+            return;
+        }
+        final double[][] holder = new double[1][];
+        withNativeLock(() -> {
+            if (handle != 0) {
+                holder[0] = NativeTickBridge.nativeFetchEntities(handle);
+            }
+        });
+        double[] packed = holder[0];
+        if (packed == null || packed.length < 7) {
+            return;
+        }
+        for (int i = 0; i + 6 < packed.length; i += 7) {
+            int nid = (int) packed[i];
+            UUID uuid = nativeEntityToUuid.get(nid);
+            if (uuid == null) {
+                continue;
+            }
+            Entity ent = level.getEntity(uuid);
+            if (ent == null || !ent.isAlive()) {
+                continue;
+            }
+            double wx = originX + packed[i + 1];
+            double wy = originY + packed[i + 2];
+            double wz = originZ + packed[i + 3];
+            double vx = packed[i + 4];
+            double vy = packed[i + 5];
+            double vz = packed[i + 6];
+            if (!Double.isFinite(wx) || !Double.isFinite(wy) || !Double.isFinite(wz)) {
+                continue;
+            }
+            Vec3 cur = ent.position();
+            if (Math.abs(cur.x - wx) > 1e-5 || Math.abs(cur.y - wy) > 1e-5 || Math.abs(cur.z - wz) > 1e-5) {
+                ent.setPos(wx, wy, wz);
+            }
+            if (Double.isFinite(vx) && Double.isFinite(vy) && Double.isFinite(vz)) {
+                ent.setDeltaMovement(vx, vy, vz);
+            }
+        }
     }
 
     private void flushOverflowBlockDeltas(ServerLevel level, long budgetDeadline) {

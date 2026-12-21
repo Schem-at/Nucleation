@@ -4,13 +4,15 @@
   "compatibilityLevel": "JAVA_25",
   "mixins": [
     "ServerLevelTickMixin",
+    "ServerLevelEntityTickMixin",
     "LevelBlockEntityTickMixin",
     "BlockEntityChangedMixin",
     "LevelSetBlockMixin",
     "ServerPlayerGameModeMixin",
     "ResourcePackResponseMixin",
     "ProjectileAccessor",
-    "AbstractArrowAccessor"
+    "AbstractArrowAccessor",
+    "MinecartFurnaceAccessor"
   ],
   "injectors": {
     "defaultRequire": 1

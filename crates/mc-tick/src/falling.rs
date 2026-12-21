@@ -26,7 +26,7 @@ impl BlockBehaviour for ConcretePowder {
     }
 
     fn on_state_changed(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
-        if matches!(ctx.item_entities.data_version, Some(3953 | 4433..=4440)) {
+        if matches!(ctx.item_entities.data_version, Some(3953..)) {
             ctx.schedule(pos, 2, TickPriority::Normal);
         }
     }

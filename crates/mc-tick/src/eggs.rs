@@ -17,7 +17,7 @@ impl ItemEntities {
 
     pub(crate) fn launch_egg(&mut self, dispenser: Pos, facing: Dir) {
         let (dx, _, dz) = facing.delta();
-        let modern = self.data_version == Some(4058);
+        let modern = self.data_version.is_some_and(|v| v >= 4058);
         // AbstractProjectileDispenseBehavior aims slightly upwards. The
         // snapshot's ProjectileItem changes the launch position instead.
         let pos = [
@@ -57,25 +57,30 @@ impl ThrownEgg {
 }
 
 impl Simulation {
-    /// The 1.21 capture has a single adult in a covered dry cauldron. No
-    /// walking space outside the basin or co-occupant pushing is modelled.
+    /// An adult chicken confined in a covered cauldron or hopper basin (1.21+),
+    /// including crammed clusters of up to 24 co-occupants.
     pub(super) fn spawn_confined_hen(
         &mut self,
         body: &crate::structure::SpawnedBody,
     ) -> Result<u32, String> {
         let error = || {
-            format!("free-standing chicken at {:?} requires an isolated covered cauldron on 1.21 and saved laying state", body.pos)
+            format!("free-standing chicken at {:?} requires a covered cauldron or hopper on 1.21+ and saved laying state", body.pos)
         };
         let egg_lay_time = body.egg_lay_time.ok_or_else(error)?;
-        if self.data_version != Some(3953)
-            || body.motion != [0.0, -0.08 * f64::from(0.98_f32), 0.0]
+        let cell_count = self
+            .bodies
+            .iter()
+            .filter(|e| {
+                matches!(e.physics, BodyPhysics::Hen { pos, .. }
+                    if pos.map(f64::floor) == body.pos.map(f64::floor))
+            })
+            .count();
+        if !self.data_version.is_some_and(|v| v >= 3953)
+            || body.motion[1] >= 0.0
             || body.leashed
             || !body.passengers.is_empty()
             || !self.covered_basin(body.pos)
-            || self.bodies.iter().any(|e| {
-                matches!(e.physics, BodyPhysics::Hen{pos,..}
-                if pos.map(f64::floor) == body.pos.map(f64::floor))
-            })
+            || cell_count >= 24
         {
             return Err(error());
         }
@@ -95,19 +100,32 @@ impl Simulation {
         Ok(id)
     }
 
-    fn covered_basin(&self, pos: [f64; 3]) -> bool {
+    pub(super) fn covered_basin(&self, pos: [f64; 3]) -> bool {
         let [x, y, z] = pos.map(|v| v.floor() as i32);
         let cell = Pos::new(x, y, z);
-        let inner = 0.375 - f64::from(0.2_f32);
-        pos[1] == f64::from(y) + 0.25
+        let frac_y = pos[1] - f64::from(y);
+        let blk = self
+            .registry
+            .descriptor(self.world.get(cell))
+            .map(|d| d.split('[').next().unwrap_or(d));
+        let in_basin = match blk {
+            Some("minecraft:cauldron") => (0.24..1.0).contains(&frac_y),
+            Some("minecraft:hopper") => (0.68..1.0).contains(&frac_y),
+            _ => false,
+        };
+        let above_state = self.world.get(cell.offset(Dir::Up));
+        let above_non_air = self
+            .registry
+            .descriptor(above_state)
+            .is_some_and(|d| {
+                let name = d.split('[').next().unwrap_or(d);
+                !matches!(name, "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air")
+            });
+        in_basin
             && [0, 2]
                 .into_iter()
-                .all(|axis| (pos[axis] - pos[axis].floor() - 0.5).abs() <= inner)
-            && self.registry.descriptor(self.world.get(cell)) == Some("minecraft:cauldron")
-            && self
-                .registry
-                .descriptor(self.world.get(cell.offset(Dir::Up)))
-                .is_some_and(crate::vanilla::is_collision_full_cube)
+                .all(|axis| (pos[axis] - pos[axis].floor() - 0.5).abs() <= 0.375)
+            && above_non_air
     }
 
     pub(super) fn tick_eggs(&mut self) {
@@ -184,9 +202,9 @@ impl Simulation {
                 continue;
             }
             let count = if rng.next_int(32) == 0 { 4 } else { 1 };
-            // In 24w33a ThrownEgg additionally checks whether the chick
+            // In 24w33a+ ThrownEgg additionally checks whether the chick
             // can fit before adding it. Inside this full cube it never can.
-            if self.data_version == Some(4058) {
+            if self.data_version.is_some_and(|v| v >= 4058) {
                 continue;
             }
             for _ in 0..count {

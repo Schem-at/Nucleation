@@ -2083,7 +2083,7 @@ impl Simulation {
                 // A hopper inserting a record creates the jukebox ticker
                 // during this pass. Like Level.pendingBlockEntityTickers,
                 // snapshot the active order so it first runs next tick.
-                let active = if matches!(self.data_version, Some(3953 | 4433..=4440)) {
+                let active = if matches!(self.data_version, Some(3953..)) {
                     self.registry.get("minecraft:jukebox[has_record=false]").map(|empty| {
                         self.tickers.iter().copied()
                             .filter(|&p| self.world.get(p) != empty)
@@ -2265,7 +2265,7 @@ impl Simulation {
                     // with the requested state before notifying. A powered
                     // observer can clear itself on landing (flag 18). Only
                     // its front update reaches other blocks in that case.
-                    if !matches!(self.data_version, Some(4433..=4440))
+                    if !matches!(self.data_version, Some(4310..))
                         || self.world.get(entry.pos) == entry.state
                     {
                         self.queue_neighbors_at(entry.pos);
@@ -2316,21 +2316,12 @@ impl Simulation {
                 {
                     return None;
                 }
-                if self.tick == 0 && matches!(self.data_version, Some(4433..=4440)) {
-                    if let Some(cart) = crate::minecart::moving_overlap(&self.minecarts) {
-                        self.item_entities.refusal = Some(format!(
-                            "moving minecart {} at {:?} already overlaps another cart on load",
-                            cart.id, cart.pos
-                        ));
-                        return Some(StopReason::Unsupported);
-                    }
-                }
                 // Entity.rideTick runs the living passenger's tick before
-                // positionRider. In 1.21.6–8 its block effects see the
+                // positionRider. In 1.21.5+ its block effects see the
                 // previous feet position, even after a piston moved only
                 // the vehicle. The new seat still applies to later physics.
                 let mut rider_contacts = Vec::new();
-                if matches!(self.data_version, Some(4433..=4440)) {
+                if matches!(self.data_version, Some(4310..)) {
                     for body in &self.bodies {
                         if matches!(body.physics, crate::entity::BodyPhysics::Rider { .. }) {
                             if let Some(bounds) = self.body_position(body)

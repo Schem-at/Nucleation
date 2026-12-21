@@ -25,6 +25,7 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
@@ -118,6 +119,22 @@ public final class NucleationRegionManager {
 
     public static boolean isTickSuppressed(Level level, BlockPos pos) {
         return findContaining(level, pos) != null;
+    }
+
+    public static boolean isEntityOwned(ServerLevel level, Entity entity) {
+        RegionEngine[] regions = REGION_ARRAY;
+        if (regions.length == 0 || entity == null) {
+            return false;
+        }
+        ResourceKey<Level> dim = level.dimension();
+        UUID uuid = entity.getUUID();
+        for (int i = 0; i < regions.length; i++) {
+            RegionEngine region = regions[i];
+            if (region.getDimension().equals(dim) && region.ownsEntity(uuid)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public static RegionEngine findContaining(Level level, BlockPos pos) {

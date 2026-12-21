@@ -257,7 +257,15 @@ fn a_single_resting_hen_requires_a_covered_dry_cauldron() {
         passengers: vec![],
     };
     sim.spawn_authored_body(&hen).unwrap();
-    assert!(sim.spawn_authored_body(&hen).is_err());
+    // Up to 24 co-occupants fit inside a covered basin; the 25th refuses.
+    let mut crammed = world(
+        3953,
+        &[(stand, "minecraft:cauldron"), (lid, "minecraft:stone")],
+    );
+    for _ in 0..24 {
+        crammed.spawn_authored_body(&hen).unwrap();
+    }
+    assert!(crammed.spawn_authored_body(&hen).is_err());
     assert_eq!(sim.run(60), StopReason::Completed);
     let item = &sim.item_entities()[0];
     assert_eq!(item.item, ("minecraft:egg".into(), 1));
@@ -281,7 +289,8 @@ fn eggs_in_unsupported_version_or_mixed_variant_stock_refuse() {
             Some(version),
         )
     };
-    assert!(check(&stacks, 3953).is_err());
+    assert!(check(&stacks, 3120).is_err());
+    assert!(check(&stacks, 3953).is_ok());
     stacks.push(ItemStack {
         slot: 4,
         id: "minecraft:brown_egg".into(),

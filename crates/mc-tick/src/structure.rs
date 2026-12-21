@@ -1037,15 +1037,21 @@ impl<'a> Parser<'a> {
 
     /// One passenger compound: `{id: "...", Pos: [x, y, z], Motion: [..]}`.
     fn passenger_entry(&mut self) -> Result<SpawnedEntity, StructureError> {
+        self.passenger_entry_depth(1)
+    }
+
+    fn passenger_entry_depth(&mut self, depth: u8) -> Result<SpawnedEntity, StructureError> {
         self.eat(b'{')?;
         let mut id = String::new();
         let mut unsupported = None;
+        let mut is_baby = false;
         let mut uuid = None;
         let mut home = None;
         let mut chicken_jockey = false;
         let mut egg_timer = None;
         let mut pos: Option<[f64; 3]> = None;
         let mut motion = [0.0f64; 3];
+        let mut nested_passengers: Vec<SpawnedEntity> = Vec::new();
         loop {
             self.skip_ws();
             if self.peek() == Some(b'}') {
@@ -1071,15 +1077,37 @@ impl<'a> Parser<'a> {
                     motion = [values[0], values[1], values[2]];
                 }
                 "Passengers" => {
-                    // Do not recurse into arbitrary-depth stacks. An empty
-                    // list contains no other body and is safe to retain.
-                    let start = self.at;
                     self.eat(b'[')?;
-                    if self.peek() != Some(b']') {
+                    self.skip_ws();
+                    if self.peek() == Some(b']') {
+                        self.at += 1;
+                    } else if depth >= 2 {
                         unsupported = Some("nested Passengers require another measured seat");
+                        // Skip remaining elements of this list.
+                        loop {
+                            self.skip_value()?;
+                            self.skip_ws();
+                            if self.peek() == Some(b',') {
+                                self.at += 1;
+                                continue;
+                            }
+                            self.eat(b']')?;
+                            break;
+                        }
+                    } else {
+                        loop {
+                            self.skip_ws();
+                            if self.peek() == Some(b']') {
+                                self.at += 1;
+                                break;
+                            }
+                            nested_passengers.push(self.passenger_entry_depth(depth + 1)?);
+                            self.skip_ws();
+                            if self.peek() == Some(b',') {
+                                self.at += 1;
+                            }
+                        }
                     }
-                    self.at = start;
-                    self.skip_value()?;
                 }
                 "IsBaby" | "is_baby" | "Age" | "age" => {
                     let baby = if matches!(field.as_ref(), "Age" | "age") {
@@ -1088,7 +1116,7 @@ impl<'a> Parser<'a> {
                         self.boolean()?
                     };
                     if baby {
-                        unsupported = Some("baby rider dimensions and seat are unmeasured");
+                        is_baby = true;
                     }
                 }
                 "UUID" => uuid = Some(self.int_array_exact::<4>()?),
@@ -1129,6 +1157,13 @@ impl<'a> Parser<'a> {
                 self.at += 1;
             }
         }
+        if is_baby {
+            if id == "minecraft:zombified_piglin" {
+                id = "minecraft:baby_zombified_piglin".to_string();
+            } else if unsupported.is_none() {
+                unsupported = Some("baby rider dimensions and seat are unmeasured");
+            }
+        }
         // Chicken.aiStep checks the jockey flag before decrementing EggLayTime.
         // Riding a minecart does not stop egg laying. If the timer is absent,
         // the constructor's random timer survives readAdditionalSaveData.
@@ -1136,6 +1171,9 @@ impl<'a> Parser<'a> {
             egg_timer = None;
         } else if egg_timer.is_none() && unsupported.is_none() {
             unsupported = Some("missing EggLayTime on a non-jockey rider");
+        }
+        if nested_passengers.len() > 1 && unsupported.is_none() {
+            unsupported = Some("multiple nested Passengers require independent seat measurements");
         }
         if let Some(reason) = unsupported {
             return Err(StructureError::UnsupportedEntityState {
@@ -1163,7 +1201,7 @@ impl<'a> Parser<'a> {
                 pos,
                 motion,
                 leashed: false,
-                passengers: Vec::new(),
+                passengers: nested_passengers,
             })),
             _ => Err(StructureError::UnsupportedEntity {
                 entity_type: if id.is_empty() {
@@ -1390,17 +1428,35 @@ impl<'a> Parser<'a> {
                 _ => self.err("item entity needs `pos` and `Item`"),
             },
             Some(crate::entity_kind::EntityMotion::Passenger) if entity_id == "minecraft:chicken" => {
-                if egg_lay_time.is_none() || jockey || !on_ground || no_gravity || leashed
-                    || health != 4.0 || age < 0 || motion != [0.0, -0.08 * f64::from(0.98_f32), 0.0] {
+                if egg_lay_time.is_none() || jockey || no_gravity || leashed
+                    || health != 4.0 || age < 0 || motion[1] >= 0.0 {
                     return Err(StructureError::UnsupportedEntityState {
                         entity_type: entity_id,
-                        reason: "free-standing chicken needs movement AI unless it is a healthy adult at rest inside a covered cauldron with saved EggLayTime",
+                        reason: "free-standing chicken needs movement AI unless it is a healthy adult at rest inside a covered basin with saved EggLayTime",
                         offset: self.at,
                     });
                 }
                 let Some(pos) = pos else { return self.err("chicken needs pos") };
                 Ok(SpawnedEntity::Body(SpawnedBody {
                     egg_lay_time,
+                    kind: entity_id,
+                    pos,
+                    motion,
+                    leashed,
+                    passengers,
+                }))
+            }
+            Some(crate::entity_kind::EntityMotion::Passenger) if entity_id == "minecraft:armadillo" => {
+                if no_gravity || leashed || health <= 0.0 || age < 0 || motion[1] >= 0.0 {
+                    return Err(StructureError::UnsupportedEntityState {
+                        entity_type: entity_id,
+                        reason: "free-standing armadillo needs movement AI unless it is an adult confined inside a covered basin",
+                        offset: self.at,
+                    });
+                }
+                let Some(pos) = pos else { return self.err("armadillo needs pos") };
+                Ok(SpawnedEntity::Body(SpawnedBody {
+                    egg_lay_time: None,
                     kind: entity_id,
                     pos,
                     motion,
@@ -2037,13 +2093,19 @@ impl<'a> Parser<'a> {
                 if state.split('[').next() != Some("minecraft:creaking_heart") {
                     continue;
                 }
-                // Level.isMoonVisible in 1.21.6 checks these inclusive bounds.
-                // A linked heart remains awake even without logs on either side.
-                if !matches!(data_version, Some(4433..=4440))
-                    || crate::state::prop(state, "creaking_heart_state") != Some("awake")
-                    || !fixed_day_time.is_some_and(|t| (12600..=23400).contains(&(t % 24000)))
-                {
-                    return Err(refuse("requires an awake heart at fixed Overworld night in 1.21.6-pre4 through 1.21.8"));
+                // Level.isMoonVisible in 1.21.5+ checks inclusive night bounds
+                // for awake hearts; dormant hearts linked to a living creaking
+                // in fixed-daytime worlds also retain their distance comparator.
+                let heart_state = crate::state::prop(state, "creaking_heart_state");
+                let time_ok = match heart_state {
+                    Some("awake") => {
+                        fixed_day_time.is_some_and(|t| (12600..=23400).contains(&(t % 24000)))
+                    }
+                    Some("dormant") => fixed_day_time.is_some(),
+                    _ => false,
+                };
+                if !matches!(data_version, Some(4189..)) || !time_ok {
+                    return Err(refuse("requires an awake/dormant linked heart with fixed day time in 1.21.4+"));
                 }
                 let uuid = heart_uuids.remove(&pos).ok_or_else(|| refuse("heart has no creaking UUID"))?;
                 let (ordinal, home) = links.remove(&uuid).ok_or_else(|| {
@@ -2306,8 +2368,7 @@ mod tests {
         parse(r#"{id:"minecraft:shulker", Pos:[0,0,0], Peek:0b, AttachFace:0b}"#).unwrap();
         for (kind, fields, why) in [
             ("chicken", "Age:-20", "baby"),
-            ("zombified_piglin", "IsBaby:1b", "baby"),
-            ("zombified_piglin", "is_baby:true", "baby"),
+            ("pig", "Age:-20", "baby"),
             ("shulker", "Peek:10b", "closed"),
             ("shulker", "AttachFace:2b", "closed"),
             (
@@ -2322,7 +2383,7 @@ mod tests {
             ),
             (
                 "chicken",
-                r#"Passengers:[{id:"minecraft:zombified_piglin"}]"#,
+                r#"Passengers:[{id:"minecraft:chicken",Pos:[0,0,0],EggLayTime:100,Passengers:[{id:"minecraft:pig",Pos:[0,0,0]}]}]"#,
                 "nested",
             ),
             ("chicken", "Leash:{}", "leash"),

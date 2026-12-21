@@ -1051,7 +1051,7 @@ impl Jukebox {
             .get("minecraft:jukebox[has_record=true]")
             .expect("intern_companions registers both jukebox states");
         ctx.set_shape_only(pos, loaded);
-        if matches!(ctx.item_entities.data_version, Some(3953 | 4433..=4440)) {
+        if matches!(ctx.item_entities.data_version, Some(3953..)) {
             // JukeboxBlock.getTicker returns null while empty. HAS_RECORD
             // creates a new ticker, after the already registered hoppers.
             ctx.tickers.retain(|&p| p != pos);
@@ -1525,7 +1525,7 @@ fn insert_one<P: PowerSource>(
         if !target_was_empty {
             return None;
         }
-        if matches!(ctx.item_entities.data_version, Some(3953 | 4433..=4440)) {
+        if matches!(ctx.item_entities.data_version, Some(3953..)) {
             // JukeboxSongPlayer starts by updating all six neighbours,
             // then the block entity's setChanged updates comparators.
             ctx.write_slot(target, 0, Some((id.to_string(), 1)));
@@ -3098,7 +3098,7 @@ impl<P: PowerSource + 'static> BlockBehaviour for DetectorRail<P> {
     fn on_placed(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
         // DetectorRailBlock.onPlace calls checkPressed. A powered rail
         // moved by a piston can land in an empty cell.
-        if !matches!(ctx.item_entities.data_version, Some(4433..=4440)) {
+        if !matches!(ctx.item_entities.data_version, Some(4310..)) {
             return;
         }
         if self.powered {

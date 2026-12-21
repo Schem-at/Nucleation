@@ -16,7 +16,8 @@ use std::time::Instant;
 use mc_tick::inventory::{Inventory, ItemStack};
 use mc_tick::pos::PosBuildHasher;
 use mc_tick::structure::{
-    SpawnedArrow, SpawnedBody, SpawnedEntity, SpawnedItem, SpawnedMinecart, SpawnedWindCharge,
+    SpawnedArrow, SpawnedBody, SpawnedEntity, SpawnedFurnaceMinecart, SpawnedItem, SpawnedMinecart,
+    SpawnedWindCharge,
 };
 use mc_tick::{Bounds, Pos, Simulation, StateId, StopReason, TickPriority};
 use mc_tick_jit::{HybridStepOutcome, HybridTickGraph, NativeTickGraph, TickGraph};
@@ -1192,38 +1193,26 @@ impl FabricRegionEngine {
         out
     }
 
-    fn spawn_entity_into(sim: &mut Simulation, ent: &SpawnedEntity) -> Result<(), String> {
+    fn spawn_entity_into(sim: &mut Simulation, ent: &SpawnedEntity) -> Result<u32, String> {
         match ent {
-            SpawnedEntity::Item(item) => {
-                sim.spawn_authored_item(item);
-                Ok(())
-            }
+            SpawnedEntity::Item(item) => Ok(sim.spawn_authored_item(item)),
             SpawnedEntity::Minecart(cart) => {
                 let vehicle = sim.spawn_authored_minecart(cart, None);
                 for rider in &cart.passengers {
                     sim.spawn_authored_rider(vehicle, rider)?;
                 }
-                Ok(())
+                Ok(vehicle)
             }
-            SpawnedEntity::FurnaceMinecart(cart) => {
-                sim.spawn_authored_furnace_minecart(cart, None)?;
-                Ok(())
-            }
+            SpawnedEntity::FurnaceMinecart(cart) => sim.spawn_authored_furnace_minecart(cart, None),
             SpawnedEntity::Body(body) => {
                 let vehicle = sim.spawn_authored_body(body)?;
                 for rider in &body.passengers {
                     sim.spawn_authored_rider(vehicle, rider)?;
                 }
-                Ok(())
+                Ok(vehicle)
             }
-            SpawnedEntity::Arrow(arrow) => {
-                sim.spawn_authored_arrow(arrow);
-                Ok(())
-            }
-            SpawnedEntity::WindCharge(wc) => {
-                sim.spawn_authored_wind_charge(wc);
-                Ok(())
-            }
+            SpawnedEntity::Arrow(arrow) => Ok(sim.spawn_authored_arrow(arrow)),
+            SpawnedEntity::WindCharge(wc) => Ok(sim.spawn_authored_wind_charge(wc)),
         }
     }
 
@@ -1310,9 +1299,50 @@ impl FabricRegionEngine {
     }
 
     /// Spawn an entity into a live engine (drops Tier 2 JIT if active).
-    pub fn spawn_entity(&mut self, ent: &SpawnedEntity) -> Result<(), String> {
+    /// Returns the native entity ID assigned by `mc-tick`.
+    pub fn spawn_entity(&mut self, ent: &SpawnedEntity) -> Result<u32, String> {
         self.drop_jit();
         Self::spawn_entity_into(&mut self.sim, ent)
+    }
+
+    /// Export all live minecart and body positions/velocities as packed 7-tuples:
+    /// `[id, x, y, z, vx, vy, vz]` in region-local coordinates.
+    pub fn export_entities(&mut self) -> Vec<f64> {
+        if self.sim.minecarts().is_empty() && self.sim.entity_bodies().is_empty() {
+            return Vec::new();
+        }
+        self.flush_jit_to_sim();
+        let carts = self.sim.minecarts();
+        let bodies = self.sim.entity_bodies();
+        let mut out = Vec::with_capacity((carts.len() + bodies.len()) * 7);
+        for cart in carts {
+            if cart.removed {
+                continue;
+            }
+            out.push(f64::from(cart.id));
+            out.push(cart.pos[0]);
+            out.push(cart.pos[1]);
+            out.push(cart.pos[2]);
+            out.push(cart.vel[0]);
+            out.push(cart.vel[1]);
+            out.push(cart.vel[2]);
+        }
+        for body in bodies {
+            if body.is_minecart {
+                continue;
+            }
+            let cx = (body.min[0] + body.max[0]) * 0.5;
+            let cy = body.min[1];
+            let cz = (body.min[2] + body.max[2]) * 0.5;
+            out.push(f64::from(body.id));
+            out.push(cx);
+            out.push(cy);
+            out.push(cz);
+            out.push(0.0);
+            out.push(0.0);
+            out.push(0.0);
+        }
+        out
     }
 
     /// Schedule a pending block tick (e.g. imported from `ServerLevel`).
@@ -2433,23 +2463,46 @@ impl FabricRegionEngine {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn build_spawned_minecart(
         kind: String,
         pos: [f64; 3],
         motion: [f64; 3],
         yaw: f64,
+        no_gravity: bool,
+        on_ground: bool,
         items: Vec<ItemStack>,
         passengers: Vec<SpawnedEntity>,
     ) -> SpawnedEntity {
         SpawnedEntity::Minecart(SpawnedMinecart {
-            no_gravity: false,
-            on_ground: true,
+            no_gravity,
+            on_ground,
             kind,
             items,
             pos,
             motion,
             yaw,
             passengers,
+        })
+    }
+
+    pub fn build_spawned_furnace_minecart(
+        pos: [f64; 3],
+        motion: [f64; 3],
+        yaw: f64,
+        fuel: u32,
+        push: [f64; 2],
+        no_gravity: bool,
+        on_ground: bool,
+    ) -> SpawnedEntity {
+        SpawnedEntity::FurnaceMinecart(SpawnedFurnaceMinecart {
+            no_gravity,
+            on_ground,
+            pos,
+            motion,
+            fuel,
+            push,
+            yaw,
         })
     }
 }
@@ -3086,5 +3139,66 @@ mod tests {
             fuzz_json.contains("\"totalRuns\":8") && fuzz_json.contains("\"passed\":8"),
             "unexpected fuzz JSON: {fuzz_json}"
         );
+    }
+
+    #[test]
+    fn minecart_and_armor_stand_spawn_step_and_export_positions() {
+        let snap = RegionSnapshot {
+            origin: Pos::new(0, 64, 0),
+            size: (4, 6, 4),
+            data_version: 4435,
+            palette: vec![
+                "minecraft:stone".into(),
+                "minecraft:rail[shape=east_west,waterlogged=false]".into(),
+            ],
+            blocks: vec![
+                (Pos::new(1, 0, 1), 0),
+                (Pos::new(2, 0, 1), 0),
+                (Pos::new(1, 1, 1), 1),
+                (Pos::new(2, 1, 1), 1),
+            ],
+            block_entities: vec![],
+            comparator_outputs: vec![],
+            containers: vec![],
+            pending_ticks: vec![],
+            entities: vec![],
+        };
+        let mut engine = FabricRegionEngine::from_snapshot(snap).expect("build engine");
+        let cart_ent = FabricRegionEngine::build_spawned_minecart(
+            "minecraft:chest_minecart".into(),
+            [1.5, 1.0625, 1.5],
+            [0.2, 0.0, 0.0],
+            0.0,
+            false,
+            true,
+            vec![],
+            vec![],
+        );
+        let cart_id = engine.spawn_entity(&cart_ent).expect("spawn cart");
+        let stand_ent = FabricRegionEngine::build_spawned_body(
+            "minecraft:armor_stand".into(),
+            [2.5, 4.0, 2.5],
+            [0.0, -0.08 * f64::from(0.98_f32), 0.0],
+            false,
+            vec![],
+        );
+        let stand_id = engine.spawn_entity(&stand_ent).expect("spawn armor stand");
+
+        engine.step(5, false);
+        let exported = engine.export_entities();
+        assert_eq!(exported.len(), 14, "2 entities * 7 doubles");
+        let mut saw_cart = false;
+        let mut saw_stand = false;
+        for chunk in exported.chunks_exact(7) {
+            let id = chunk[0] as u32;
+            if id == cart_id {
+                assert!(chunk[1] > 1.5, "minecart should have rolled east: x={}", chunk[1]);
+                saw_cart = true;
+            } else if id == stand_id {
+                assert!(chunk[2] < 4.0, "armor stand should have fallen: y={}", chunk[2]);
+                saw_stand = true;
+            }
+        }
+        assert!(saw_cart && saw_stand, "both entities must be exported");
     }
 }

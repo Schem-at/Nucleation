@@ -508,6 +508,8 @@ mod hitbox_tests {
                 row.seat_for("minecraft:blaze").is_some()
                     || row.seat_for("minecraft:silverfish").is_some()
                     || row.seat_for("minecraft:breeze").is_some()
+                    || row.seat_for("minecraft:baby_zombified_piglin").is_some()
+                    || row.seat_for("minecraft:strider").is_some()
             );
             assert_eq!(
                 row.seat_for("minecraft:creeper"),
