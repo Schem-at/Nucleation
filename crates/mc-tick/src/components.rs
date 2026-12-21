@@ -210,6 +210,19 @@ pub trait PowerSource: Send + Sync {
             .map(|slots| vec![(pos, slots)])
     }
 
+    /// Zero-allocation variant of [`Self::container_segments`] returning up to
+    /// two segments on the stack.
+    fn container_segments_fast(&self, world: &World, pos: Pos) -> Option<([(Pos, u32); 2], usize)> {
+        let segs = self.container_segments(world, pos)?;
+        let len = segs.len().min(2);
+        if len == 0 {
+            return None;
+        }
+        let mut out = [(pos, 0); 2];
+        out[..len].copy_from_slice(&segs[..len]);
+        Some((out, len))
+    }
+
     /// Whether the block at `pos` is a hopper — the destination-cooldown rule
     /// applies only to hoppers.
     fn hopper_at(&self, _world: &World, _pos: Pos) -> bool {
@@ -465,8 +478,7 @@ impl<P: PowerSource> Repeater<P> {
         ctx.set_quiet(pos, self.states.get(powered));
         self.update_neighbours_in_front(ctx, pos);
         ctx.drain();
-        ctx.update_neighbour_shapes(pos);
-        ctx.drain();
+        ctx.update_neighbour_shapes_and_drain(pos);
     }
 
     /// Delay in game ticks.
@@ -504,6 +516,9 @@ impl<P: PowerSource> BlockBehaviour for Repeater<P> {
     }
 
     fn on_neighbor_changed(&self, ctx: &mut TickCtx<'_>, pos: Pos, _from: Dir) {
+        if !crate::diagnostics::tracing() && ctx.ticks.is_pending_or_running(pos) {
+            return;
+        }
         // A locked repeater schedules nothing: the game returns early before
         // checkTickOnNeighbor ever considers the input.
         if self.locked_at(ctx.world, ctx.comparator_out, pos) {
@@ -624,6 +639,9 @@ impl<P: PowerSource> BlockBehaviour for Torch<P> {
     }
 
     fn on_neighbor_changed(&self, ctx: &mut TickCtx<'_>, pos: Pos, _from: Dir) {
+        if !crate::diagnostics::tracing() && ctx.ticks.is_pending_or_running(pos) {
+            return;
+        }
         let support = pos.offset(self.attached);
         let powered = self.power.is_powered(
             ctx.world,
@@ -744,40 +762,74 @@ impl<P: PowerSource> Comparator<P> {
     ) -> u8 {
         let back = self.input_side();
         let rear_pos = pos.offset(back);
-        let redstone = self
-            .power
-            .signal_strength(world, outs, rear_pos, back.opposite());
-        let mut rear = redstone;
-        if let Some(analog) = self
-            .power
-            .analog_signal(world, inventories, carts, rear_pos)
+        let rear = if crate::diagnostics::debug_comparator_enabled() {
+            let redstone = self
+                .power
+                .signal_strength(world, outs, rear_pos, back.opposite());
+            let mut r = redstone;
+            let analog_direct = self
+                .power
+                .analog_signal(world, inventories, carts, rear_pos);
+            if let Some(analog) = analog_direct {
+                r = analog;
+            } else if r < 15 && self.power.is_conductor(world, rear_pos) {
+                if let Some(analog) = self.power.analog_signal(
+                    world,
+                    inventories,
+                    carts,
+                    rear_pos.offset(back),
+                ) {
+                    r = analog;
+                }
+            }
+            eprintln!(
+                "[cmp] at {pos:?} rear_pos {rear_pos:?} redstone {redstone} analog {analog_direct:?} rear {r}"
+            );
+            r
+        } else if let Some(analog) =
+            self.power.analog_signal(world, inventories, carts, rear_pos)
         {
-            rear = analog;
-        } else if rear < 15 && self.power.is_conductor(world, rear_pos) {
-            if let Some(analog) =
-                self.power
-                    .analog_signal(world, inventories, carts, rear_pos.offset(back))
-            {
-                rear = analog;
+            // Direct analog container overrides rear redstone — skip signal_strength!
+            analog
+        } else {
+            let mut r = self
+                .power
+                .signal_strength(world, outs, rear_pos, back.opposite());
+            if r < 15 && self.power.is_conductor(world, rear_pos) {
+                if let Some(analog) = self.power.analog_signal(
+                    world,
+                    inventories,
+                    carts,
+                    rear_pos.offset(back),
+                ) {
+                    r = analog;
+                }
+            }
+            r
+        };
+        if rear == 0 {
+            return 0;
+        }
+        let [d0, d1] = perpendicular(back);
+        let s0 = self
+            .power
+            .control_input_signal(world, outs, pos.offset(d0), d0.opposite());
+        match self.mode {
+            ComparatorMode::Compare => {
+                if s0 > rear {
+                    return 0;
+                }
+            }
+            ComparatorMode::Subtract => {
+                if s0 >= rear {
+                    return 0;
+                }
             }
         }
-        // `MC_TICK_DEBUG_COMPARATOR=1` — every strength evaluation, with the
-        // rear redstone and analog readings split out.
-        if crate::diagnostics::var_os("MC_TICK_DEBUG_COMPARATOR").is_some() {
-            eprintln!(
-                "[cmp] at {pos:?} rear_pos {rear_pos:?} redstone {redstone} analog {:?} rear {rear}",
-                self.power.analog_signal(world, inventories, carts, rear_pos)
-            );
-        }
-        let side = perpendicular(back)
-            .into_iter()
-            .map(|dir| {
-                self.power
-                    .control_input_signal(world, outs, pos.offset(dir), dir.opposite())
-            })
-            .max()
-            .unwrap_or(0);
-        self.mode.output(rear, side)
+        let s1 = self
+            .power
+            .control_input_signal(world, outs, pos.offset(d1), d1.opposite());
+        self.mode.output(rear, s0.max(s1))
     }
 }
 
@@ -803,7 +855,9 @@ impl<P: PowerSource> BlockBehaviour for Comparator<P> {
     ///    Otherwise it uses `NORMAL`. A prioritized comparator can tie a
     ///    repeater switching on, and loses to one switching off.
     fn on_neighbor_changed(&self, ctx: &mut TickCtx<'_>, pos: Pos, _from: Dir) {
-        if ctx.ticks.will_tick_this_tick(pos) {
+        if (!crate::diagnostics::tracing() && ctx.ticks.is_pending(pos))
+            || ctx.ticks.will_tick_this_tick(pos)
+        {
             return;
         }
         let output = self.output_strength(
@@ -863,8 +917,7 @@ impl<P: PowerSource> BlockBehaviour for Comparator<P> {
                 ctx.set_quiet(pos, self.states.get(should_be_on));
                 self.on_placed(ctx, pos);
                 ctx.drain();
-                ctx.update_neighbour_shapes(pos);
-                ctx.drain();
+                ctx.update_neighbour_shapes_and_drain(pos);
             } else {
                 ctx.set_shape_only(pos, self.states.get(should_be_on));
             }
@@ -1044,6 +1097,7 @@ impl BlockBehaviour for Jukebox {
 
     fn on_removed(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
         ctx.inventories.remove(&pos);
+        ctx.world.bump_inv_gen();
         Self::stop(ctx, pos);
     }
 
@@ -1119,11 +1173,12 @@ impl<P: PowerSource> Hopper<P> {
     /// we face — walked as segments, so a double chest fills as one container.
     fn eject(&self, ctx: &mut TickCtx<'_>, pos: Pos) -> bool {
         let target = pos.offset(self.facing);
-        let Some(segments) = self.power.container_segments(ctx.world, target) else {
+        let Some((seg_arr, seg_len)) = self.power.container_segments_fast(ctx.world, target) else {
             // `getAttachedContainer`: no container *block* in front — a
             // container cart overlapping that cell is the target instead.
             return self.eject_into_cart(ctx, pos, target);
         };
+        let segments = &seg_arr[..seg_len];
         if segments
             .iter()
             .all(|(seg, slots)| inventory_is_full(ctx, *seg, *slots))
@@ -1132,7 +1187,7 @@ impl<P: PowerSource> Hopper<P> {
         }
         for slot in 0..HOPPER_SLOTS {
             if let Some((id, count)) = ctx.inventory_slot(pos, slot) {
-                for (seg, seg_slots) in &segments {
+                for (seg, seg_slots) in segments {
                     if let Some(target_slot) =
                         insert_one(ctx, &self.power, Some(pos), *seg, *seg_slots, &id)
                     {
@@ -1154,28 +1209,31 @@ impl<P: PowerSource> Hopper<P> {
     /// y+11/16 to y+2).
     fn suck(&self, ctx: &mut TickCtx<'_>, pos: Pos) -> bool {
         let source = pos.offset(Dir::Up);
-        let Some(segments) = self.power.container_segments(ctx.world, source) else {
+        let Some((seg_arr, seg_len)) = self.power.container_segments_fast(ctx.world, source) else {
             // `getSourceContainer`: no container block above — a container
             // cart overlapping the cell above is the source instead, and it
             // comes before item pickup, which the check point (`y + 1.5`)
             // reaches even when the cart's box only pokes into the cell.
-            let center = [
-                f64::from(pos.x) + 0.5,
-                f64::from(pos.y) + 1.5,
-                f64::from(pos.z) + 0.5,
-            ];
-            if let Some(cart) = ctx.cart_container_at(center) {
-                return self.suck_from_cart(ctx, pos, cart);
+            if !ctx.minecarts.is_empty() {
+                let center = [
+                    f64::from(pos.x) + 0.5,
+                    f64::from(pos.y) + 1.5,
+                    f64::from(pos.z) + 0.5,
+                ];
+                if let Some(cart) = ctx.cart_container_at(center) {
+                    return self.suck_from_cart(ctx, pos, cart);
+                }
             }
-            if self.power.is_solid_at(ctx.world, source) {
-                return false; // a full block above blocks suction
+            if ctx.item_entities.items.is_empty() || self.power.is_solid_at(ctx.world, source) {
+                return false; // no items or a full block above blocks suction
             }
             return self.suck_entities(ctx, pos);
         };
+        let segments = &seg_arr[..seg_len];
         // Segments in combined order: under a double chest, "the first
         // occupied slot of the container above" spans both halves.
         let mut attempted: Option<Pos> = None;
-        for (seg, seg_slots) in &segments {
+        for (seg, seg_slots) in segments {
             for slot in 0..(*seg_slots).min(255) as u8 {
                 if let Some((id, count)) = ctx.inventory_slot(*seg, slot) {
                     attempted.get_or_insert(*seg);
@@ -1787,6 +1845,7 @@ impl<P: PowerSource> BlockBehaviour for Dropper<P> {
                             blocked_slots: 0,
                         },
                     );
+                    ctx.world.bump_inv_gen();
                     for stack in carried.unwrap_or_default() {
                         ctx.set_inventory_slot(
                             front,
@@ -2325,6 +2384,9 @@ impl<P: PowerSource> BlockBehaviour for Lamp<P> {
     /// `RedstoneLampBlock.neighborChanged`: light immediately, dim after a
     /// 4-tick recheck.
     fn on_neighbor_changed(&self, ctx: &mut TickCtx<'_>, pos: Pos, _from: Dir) {
+        if self.lit && !crate::diagnostics::tracing() && ctx.ticks.is_pending(pos) {
+            return;
+        }
         let signal = self.has_signal(ctx, pos);
         if signal && !self.lit {
             // Vanilla writes with flag 2: no neighbourChanged callbacks, but
@@ -4077,7 +4139,7 @@ mod tests {
             true,
         );
 
-        let mut stored = std::collections::HashMap::new();
+        let mut stored = crate::behaviour::ComparatorOutputs::default();
         stored.insert(pos, 15u8);
 
         let mut ctx = TickCtx {
@@ -4121,7 +4183,7 @@ mod tests {
             },
             true,
         );
-        let mut stored = std::collections::HashMap::new();
+        let mut stored = crate::behaviour::ComparatorOutputs::default();
         stored.insert(pos, 15u8);
 
         let mut ctx = TickCtx {
@@ -4167,7 +4229,7 @@ mod tests {
             },
             false,
         );
-        let mut stored = std::collections::HashMap::new();
+        let mut stored = crate::behaviour::ComparatorOutputs::default();
 
         let mut ctx = TickCtx {
             drain: None,
@@ -4218,7 +4280,7 @@ mod tests {
             },
             false,
         );
-        let mut stored = std::collections::HashMap::new();
+        let mut stored = crate::behaviour::ComparatorOutputs::default();
 
         let mut ctx = TickCtx {
             drain: None,

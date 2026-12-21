@@ -244,8 +244,15 @@ pub struct VanillaRules {
     powered_rails: StateTable<(bool, crate::minecart::RailShape, bool)>,
     /// Dense flat lookup indexed by `StateId::raw()` for zero-hash `powered_rail_at`.
     powered_rail_table: Vec<Option<(bool, crate::minecart::RailShape, bool)>>,
-    /// Compact per-state auxiliary flags (`bit 0 = rail_support`, `bit 1 = hopper`).
+    /// Compact per-state auxiliary flags (`bit 0 = rail_support`, `bit 1 = hopper`, `bit 2 = crafter`).
     extra_flags: Vec<u8>,
+    /// Dense per-state analog comparator source classification indexed by `StateId::raw()`:
+    /// `0` = none, `1..=16` = static state analog (`kind - 1`), `17` = plain single-block
+    /// container (slot count in `container_slots_table`), `18` = chest (lidded/double),
+    /// `19` = crafter, `20` = jukebox, `21` = detector rail.
+    analog_kind: Vec<u8>,
+    /// Dense per-state container slot count indexed by `StateId::raw()` (0 = non-container).
+    container_slots_table: Vec<u16>,
 }
 
 fn wire_shape_index(power: u8, sides: [crate::wire::WireSide; 4]) -> usize {

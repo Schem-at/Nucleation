@@ -117,7 +117,7 @@ fn cursor_power_matches_reference_with_live_arbitrary_comparator_outputs() {
         .into_iter().map(|d| registry.intern(d).unwrap()).collect();
     let rules = register_all(&mut registry, &mut BehaviourTable::new());
     let mut world = World::new(crate::Bounds::new(Pos::new(-5, -5, -5), Pos::new(5, 5, 5)));
-    let mut outputs = crate::behaviour::ComparatorOutputs::new();
+    let mut outputs = crate::behaviour::ComparatorOutputs::default();
     let mut rng = 7u32;
     for iteration in 0..256 {
         outputs.clear();
@@ -162,7 +162,7 @@ fn a_conduction_trace_walks_back_to_the_source() {
     world.set(Pos::new(1, 1, 0), wire15);
     world.set(Pos::new(2, 1, 0), wire14);
 
-    let outs = crate::behaviour::ComparatorOutputs::new();
+    let outs = crate::behaviour::ComparatorOutputs::default();
     let trace = rules.conduction_trace(&registry, &world, &outs, Pos::new(2, 1, 0));
 
     assert!(
@@ -483,7 +483,7 @@ fn comparator_side_inputs_use_direct_sources_and_ignore_wire_connections() {
     let rules = register_all(&mut registry, &mut table);
     let pos = Pos::new(0, 0, 0);
     let mut world = World::new(crate::Bounds::new(Pos::new(-2, -2, -2), Pos::new(2, 2, 2)));
-    let mut outputs = crate::behaviour::ComparatorOutputs::new();
+    let mut outputs = crate::behaviour::ComparatorOutputs::default();
     outputs.insert(pos, 9);
     let directions = [
         Dir::Down,
@@ -557,7 +557,7 @@ fn crafter_disabled_slots_analog_and_active_compacting_work() {
     world.set(pos, idle);
     let mut inventory = crate::inventory::Inventory::empty(9);
     inventory.blocked_slots = 1;
-    let mut inventories = crate::inventory::InventoryMap::new();
+    let mut inventories = crate::inventory::InventoryMap::default();
     inventories.insert(pos, inventory);
     assert_eq!(rules.analog_signal(&world, &inventories, &[], pos), Some(1));
     inventories

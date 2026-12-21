@@ -62,7 +62,6 @@ fn mask() -> u32 {
     })
 }
 
-#[cfg(feature = "live-wire-plans")]
 #[inline(always)]
 pub(crate) fn tracing() -> bool {
     mask() != 0
@@ -96,6 +95,11 @@ pub(crate) fn trace_sched_enabled() -> bool {
 #[inline(always)]
 pub(crate) fn trace_events_enabled() -> bool {
     mask() & BIT_EVENTS != 0
+}
+
+#[inline(always)]
+pub(crate) fn debug_comparator_enabled() -> bool {
+    mask() & BIT_COMPARATOR != 0
 }
 
 #[inline(always)]

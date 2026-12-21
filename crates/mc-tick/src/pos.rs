@@ -23,7 +23,7 @@ pub struct Pos {
 /// Fast, non-cryptographic hasher for internal `Pos`-keyed sets and maps.
 /// Replaces SipHash on hot scheduler/component lookups with a 3-cycle mix.
 #[derive(Default, Clone, Copy)]
-pub(crate) struct PosHasher(u64);
+pub struct PosHasher(u64);
 
 impl std::hash::Hasher for PosHasher {
     #[inline]
@@ -53,7 +53,7 @@ impl std::hash::Hasher for PosHasher {
 
 /// `BuildHasher` producing [`PosHasher`].
 #[derive(Default, Clone, Copy)]
-pub(crate) struct PosBuildHasher;
+pub struct PosBuildHasher;
 
 impl std::hash::BuildHasher for PosBuildHasher {
     type Hasher = PosHasher;

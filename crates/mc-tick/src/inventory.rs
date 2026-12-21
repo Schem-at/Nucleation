@@ -255,4 +255,5 @@ mod tests {
 }
 
 /// Container contents by position — the map the simulation owns.
-pub type InventoryMap = std::collections::HashMap<crate::pos::Pos, Inventory>;
+pub type InventoryMap =
+    std::collections::HashMap<crate::pos::Pos, Inventory, crate::pos::PosBuildHasher>;

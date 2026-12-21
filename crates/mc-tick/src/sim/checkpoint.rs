@@ -361,6 +361,8 @@ impl Simulation {
             self.compiled_tick_bails = 0;
             self.compiled_tick_clean_ticks = 0;
             self.compiled_tick_compiles = 0;
+            self.compiled_hoppers_idle = false;
+            self.compiled_tick_large = false;
             self.compiled_dynamic_sources.clear();
         }
         self.timeline = None;

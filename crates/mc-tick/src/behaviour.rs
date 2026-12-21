@@ -85,7 +85,10 @@ impl Default for HopperState {
 /// says `powered=true` but whose (freshly placed) block entity still holds 0
 /// emits **nothing**, which is exactly what a community door's placement
 /// looks like before its first comparator tick.
-pub type ComparatorOutputs = std::collections::HashMap<Pos, u8>;
+pub type ComparatorOutputs = std::collections::HashMap<Pos, u8, crate::pos::PosBuildHasher>;
+
+/// Per-hopper transfer state table, keyed by position with fast `Pos` hashing.
+pub type HopperMap = std::collections::HashMap<Pos, HopperState, crate::pos::PosBuildHasher>;
 
 /// Which of vanilla's two update callbacks a queued notification carries.
 ///
@@ -595,9 +598,9 @@ pub struct TickCtx<'a> {
     /// "27 slots holding 40 redstone". Mutate through
     /// [`TickCtx::set_inventory_slot`], which records the change and updates
     /// the comparators around the container.
-    pub inventories: &'a mut std::collections::HashMap<Pos, crate::inventory::Inventory>,
+    pub inventories: &'a mut crate::inventory::InventoryMap,
     /// Per-hopper cooldown and tick bookkeeping.
-    pub hopper_state: &'a mut std::collections::HashMap<Pos, HopperState>,
+    pub hopper_state: &'a mut HopperMap,
     /// Pre-resolved command-block programs by position — set at build from
     /// each command block's `Command` NBT, immutable during a run.
     pub commands: &'a std::collections::HashMap<Pos, CommandProgram>,
@@ -1553,6 +1556,7 @@ impl<'a> TickCtx<'a> {
                 to,
             });
         }
+        self.world.bump_inv_gen_at(pos);
         true
     }
 
@@ -1873,6 +1877,13 @@ pub(crate) const FLAG_PISTON: u16 = 1 << 10;
 /// Set on blocks that implement `on_entity_inside` (pressure plates, weighted
 /// plates, detector rails, tripwire, or any custom `Dynamic` behaviour).
 pub(crate) const FLAG_HAS_ENTITY_INSIDE: u16 = 1 << 11;
+/// Set on dynamic boundary blocks whose same-block state transitions never
+/// alter redstone topology, conduction, or wire shapes (Hopper, Dropper,
+/// Dispenser, Crafter, NoteBlock, PoweredRail, ActivatorRail).
+pub(crate) const FLAG_NON_TOPO_BOUNDARY: u16 = 1 << 12;
+/// Set on `minecraft:hopper[enabled=false,...]` for O(1) idle-hopper checks
+/// without string descriptor lookups.
+pub(crate) const FLAG_HOPPER_DISABLED: u16 = 1 << 13;
 
 /// Classification of a registered state for the live compiled tick engine.
 #[cfg(feature = "live-wire-plans")]
@@ -1914,12 +1925,18 @@ pub(crate) enum CompiledCellKind {
         duration: u8,
         states: crate::components::StatePair,
     },
+    Observer {
+        facing: Dir,
+        powered: bool,
+        states: crate::components::StatePair,
+    },
     ExternalSource {
         powered: bool,
         current: StateId,
     },
     Boundary {
         is_piston: bool,
+        has_qc: bool,
     },
     Unregistered,
 }
@@ -2221,7 +2238,10 @@ impl BehaviourTable {
             return if state == StateId::AIR {
                 CompiledCellKind::Inert
             } else {
-                CompiledCellKind::Boundary { is_piston: false }
+                CompiledCellKind::Boundary {
+                    is_piston: false,
+                    has_qc: false,
+                }
             };
         };
         match entry {
@@ -2297,8 +2317,15 @@ impl BehaviourTable {
                 duration: b.duration as u8,
                 states: b.states,
             },
-            RegisteredBehaviour::VanillaPiston(_) => CompiledCellKind::Boundary { is_piston: true },
-            RegisteredBehaviour::VanillaObserver(_) => CompiledCellKind::Boundary { is_piston: false },
+            RegisteredBehaviour::VanillaPiston(_) => CompiledCellKind::Boundary {
+                is_piston: true,
+                has_qc: true,
+            },
+            RegisteredBehaviour::VanillaObserver(o) => CompiledCellKind::Observer {
+                facing: o.facing,
+                powered: o.powered,
+                states: o.states,
+            },
             RegisteredBehaviour::Dynamic(b) => {
                 if b.name() == "target"
                     && self.vanilla_rules().is_some_and(|r| {
@@ -2309,7 +2336,11 @@ impl BehaviourTable {
                 {
                     CompiledCellKind::Inert
                 } else {
-                    CompiledCellKind::Boundary { is_piston: false }
+                    let has_qc = matches!(b.name(), "dropper" | "dispenser");
+                    CompiledCellKind::Boundary {
+                        is_piston: false,
+                        has_qc,
+                    }
                 }
             }
         }

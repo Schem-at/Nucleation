@@ -35,6 +35,7 @@ use std::sync::Arc;
 const MAX_CELLS: usize = 16 * 1024 * 1024;
 const MAX_NET_CELLS: usize = 1024;
 const NON_COLLAPSIBLE: u32 = u32::MAX;
+const EXACT_FALLBACK_BIT: u32 = 1u32 << 31;
 const SOURCE_BIT: u32 = 1 << 21;
 const WIRE_BIT: u32 = 1 << 22;
 
@@ -158,6 +159,7 @@ pub(crate) struct NetTable {
     collapsed_evals: u64,
     noop_evals: u64,
     fallbacks: u64,
+    large_wire_world: bool,
     // Reusable scratch buffers for multi-source evaluation (zero alloc).
     powers: Vec<u8>,
     changed: Vec<u8>,
@@ -171,6 +173,7 @@ impl NetTable {
         layer: isize,
         rules: &VanillaRules,
         table: &BehaviourTable,
+        large_wire_world: bool,
     ) -> Box<Self> {
         let info = rules.power_info_arc();
         let faces = [-layer, layer, -row, row, -1, 1];
@@ -193,7 +196,9 @@ impl NetTable {
                 if bits & INFO_WIRE != 0 {
                     WIRE_BIT | u32::from(rules.wire_shape_code_of(id))
                 } else {
-                    let mut c = u32::from(table.flags_of(id));
+                    let mut c = u32::from(
+                        table.flags_of(id) & !crate::behaviour::FLAG_HOPPER_DISABLED,
+                    );
                     if id == StateId::AIR {
                         c |= 1 << 16;
                     }
@@ -230,6 +235,7 @@ impl NetTable {
             collapsed_evals: 0,
             noop_evals: 0,
             fallbacks: 0,
+            large_wire_world,
             powers: Vec::new(),
             changed: Vec::new(),
             buckets: std::array::from_fn(|_| Vec::new()),
@@ -243,10 +249,11 @@ impl NetTable {
 
     #[inline]
     fn is_settled_net(&self, world_idx: usize) -> bool {
-        let tag = self.cell_to_net[world_idx];
-        if tag == 0 || tag == NON_COLLAPSIBLE {
+        let raw_tag = self.cell_to_net[world_idx];
+        if raw_tag == 0 || raw_tag == NON_COLLAPSIBLE {
             return false;
         }
+        let tag = raw_tag & !EXACT_FALLBACK_BIT;
         self.nets[(tag - 1) as usize]
             .as_ref()
             .is_some_and(|n| n.settled)
@@ -256,17 +263,17 @@ impl NetTable {
     fn invalidate_at(&mut self, index: usize) {
         for &offset in &self.affected {
             let idx = index.wrapping_add_signed(offset);
-            let Some(&tag) = self.cell_to_net.get(idx) else {
+            let Some(&raw_tag) = self.cell_to_net.get(idx) else {
                 continue;
             };
-            if tag == 0 {
+            if raw_tag == 0 {
                 continue;
             }
-            if tag == NON_COLLAPSIBLE {
+            if raw_tag == NON_COLLAPSIBLE {
                 self.cell_to_net[idx] = 0;
                 continue;
             }
-            let net_id = (tag - 1) as usize;
+            let net_id = ((raw_tag & !EXACT_FALLBACK_BIT) - 1) as usize;
             if let Some(net) = self.nets[net_id].take() {
                 for cell in &net.cells {
                     self.cell_to_net[cell.world_idx] = 0;
@@ -505,7 +512,47 @@ impl NetTable {
         let mut listener_map: HashMap<Pos, usize, crate::pos::PosBuildHasher> =
             HashMap::with_hasher(crate::pos::PosBuildHasher);
         let mut listeners_raw: Vec<(Pos, Dir, u64, Vec<u16>)> = Vec::new();
+        let mut real_readers = 0usize;
         let small_net = n <= 64;
+
+        let reads_this_net = |tidx: usize, s: StateId| -> bool {
+            let cell_or_cond = |idx: usize| -> bool {
+                if visited.contains_key(&idx) {
+                    return true;
+                }
+                let si = self.info.get(states[idx].raw() as usize).copied().unwrap_or(0);
+                if si & INFO_CONDUCTOR != 0 {
+                    for &fstep in &self.faces {
+                        if visited.contains_key(&idx.wrapping_add_signed(fstep)) {
+                            return true;
+                        }
+                    }
+                }
+                false
+            };
+            match table.classify_for_compiled(s) {
+                crate::behaviour::CompiledCellKind::Lamp { .. } => false,
+                crate::behaviour::CompiledCellKind::Torch { attached, .. } => {
+                    cell_or_cond(tidx.wrapping_add_signed(self.faces[attached as usize]))
+                }
+                crate::behaviour::CompiledCellKind::Repeater { facing, .. } => {
+                    cell_or_cond(tidx.wrapping_add_signed(self.faces[facing as usize]))
+                }
+                crate::behaviour::CompiledCellKind::Comparator { facing, .. } => {
+                    if cell_or_cond(tidx.wrapping_add_signed(self.faces[facing as usize])) {
+                        return true;
+                    }
+                    let perps = match facing {
+                        Dir::North | Dir::South => [Dir::East, Dir::West],
+                        _ => [Dir::North, Dir::South],
+                    };
+                    perps
+                        .into_iter()
+                        .any(|d| visited.contains_key(&tidx.wrapping_add_signed(self.faces[d as usize])))
+                }
+                _ => true,
+            }
+        };
 
         for (ci, cell) in cells.iter().enumerate() {
             let base = cell.world_idx;
@@ -578,9 +625,10 @@ impl NetTable {
                     if fl & (FLAG_INERT | FLAG_NO_NEIGHBOR) != 0 {
                         continue;
                     }
+                    let is_lamp = table.is_vanilla_lamp(s);
                     if fl & FLAG_SIMPLE_WIRE_LISTENER == 0 {
                         has_non_simple_listener = true;
-                    } else if table.is_vanilla_lamp(s) {
+                    } else if is_lamp {
                         if let Some((lbase, lrow, llayer)) =
                             world.interior_neighbors_base(cpos.offset(UPDATE_ORDER[ui]))
                         {
@@ -607,6 +655,9 @@ impl NetTable {
                     } else {
                         let li = listeners_raw.len();
                         listener_map.insert(tpos, li);
+                        if !is_lamp && reads_this_net(tidx, s) {
+                            real_readers += 1;
+                        }
                         let watch_vec = if small_net { Vec::new() } else { vec![ci as u16] };
                         listeners_raw.push((tpos, dir.opposite(), bit, watch_vec));
                     }
@@ -631,7 +682,7 @@ impl NetTable {
             })
             .collect();
 
-        if single_src && small_net && listeners.len() > 1 {
+        if single_src && small_net && n > 1 && listeners.len() > 1 {
             listeners.sort_by_key(|l| {
                 let mut best = 255u8;
                 let mut m = l.watch_mask;
@@ -646,13 +697,12 @@ impl NetTable {
 
         // A net is provably order-equivalent to vanilla cell-by-cell relaxation
         // when it has no shape watchers (observers), no non-simple listeners
-        // (pistons/hoppers), no cross-net wire wakeups, and at most one active
-        // listener (so FIFO scheduling order across multiple listeners cannot differ).
-        // Opt-in `fast_wire` (Alternate-Current mode) collapses multi-listener nets too.
+        // (pistons/hoppers), and either is a single-cell wire (preserving exact
+        // `centers × UPDATE_ORDER`) or has at most one active reader.
+        // Opt-in `fast_wire` (Alternate-Current mode) collapses multi-reader nets too.
         let exact_collapsible = !has_shape_watcher
             && !has_non_simple_listener
-            && listeners.len() <= 1
-            && wire_wakeups.is_empty();
+            && (n == 1 || real_readers <= 1);
         let net = WireNet {
             cells,
             out_edges,
@@ -673,7 +723,7 @@ impl NetTable {
             self.nets.push(Some(net));
             id
         };
-        let tag = (net_id as u32) + 1;
+        let tag = ((net_id as u32) + 1) | if exact_collapsible { 0 } else { EXACT_FALLBACK_BIT };
         for c in &self.nets[net_id].as_ref().unwrap().cells {
             self.cell_to_net[c.world_idx] = tag;
         }
@@ -737,6 +787,18 @@ impl WireNetCache {
         self.table = None;
     }
 
+    #[inline(always)]
+    pub(crate) fn is_exact_fallback(&mut self, base: usize) -> bool {
+        if let Some(t) = self.table.as_mut() {
+            let tag = t.cell_to_net.get(base).copied().unwrap_or(0);
+            if tag != NON_COLLAPSIBLE && (tag & EXACT_FALLBACK_BIT) != 0 {
+                t.fallbacks += 1;
+                return true;
+            }
+        }
+        false
+    }
+
     #[inline]
     pub(crate) fn take_table(&mut self) -> Option<Box<NetTable>> {
         self.table.take()
@@ -755,7 +817,11 @@ impl WireNetCache {
         if let Some(t) = self.table.as_mut() {
             if t.kind(old) != t.kind(new) {
                 t.invalidate_at(index);
-                if !self.fast_wire && t.invalidations > 4 && t.collapsed_evals <= t.fallbacks {
+                if !self.fast_wire
+                    && !t.large_wire_world
+                    && t.invalidations > 32
+                    && t.collapsed_evals * 2 <= t.fallbacks
+                {
                     self.bypass = true;
                     self.table = None;
                 }
@@ -800,7 +866,7 @@ pub(crate) fn try_collapse(
     ctx: &mut crate::behaviour::TickCtx<'_>,
     pos: Pos,
 ) -> bool {
-    if ctx.boundary {
+    if ctx.boundary || ctx.world.is_hybrid_tracking() {
         return false;
     }
     let Some(table) = ctx.behaviours else {
@@ -817,8 +883,10 @@ pub(crate) fn try_collapse(
         return false;
     };
     let fast_wire = ctx.world.fast_wire();
-    if !fast_wire && ctx.world.wire_nets_bypassed() {
-        return false;
+    if !fast_wire {
+        if ctx.world.wire_nets_bypassed() || ctx.world.wire_net_is_exact_fallback(base) {
+            return false;
+        }
     }
     if !ctx.world.wire_nets_enabled() && !fast_wire {
         return false;
@@ -834,43 +902,60 @@ pub(crate) fn try_collapse(
             t
         }
         _ => {
-            // Fast zero-allocation pre-check in vanilla-exact mode: piston-heavy
+            // Fast zero-allocation pre-check in vanilla-exact mode: piston-dominated
             // contraptions (doors, bombers) invalidate or fall back on wire nets
             // anyway, so bypass before allocating the world-sized NetTable.
+            // Large redstone circuits with lots of static dust (e.g. CPUs/Sudoku
+            // with thousands of wires and a handful of utility pistons) benefit
+            // hugely from collapsing their static dust nets.
+            let mut large_wire_world = false;
             if !fast_wire {
                 let flags = table.flags_slice();
+                let pinfo = rules.power_info_slice();
                 let mut pistons = 0usize;
+                let mut wires = 0usize;
                 for &sid in ctx.world.raw_states() {
-                    if sid != StateId::AIR
-                        && (flags.get(sid.raw() as usize).copied().unwrap_or(0)
-                            & crate::behaviour::FLAG_PISTON
-                            != 0)
-                    {
+                    if sid == StateId::AIR {
+                        continue;
+                    }
+                    let raw = sid.raw() as usize;
+                    if flags.get(raw).copied().unwrap_or(0) & crate::behaviour::FLAG_PISTON != 0 {
                         pistons += 1;
-                        if pistons > 8 {
-                            ctx.world.set_wire_nets_bypass();
-                            return false;
+                    } else if pinfo.get(raw).copied().unwrap_or(0) & INFO_WIRE != 0 {
+                        wires += 1;
+                        if wires >= 1024 {
+                            large_wire_world = true;
+                            break;
                         }
                     }
                 }
+                if !large_wire_world && pistons > 8 && wires < pistons * 16 {
+                    ctx.world.set_wire_nets_bypass();
+                    return false;
+                }
             }
-            NetTable::new(world_len, row, layer, rules, table)
+            NetTable::new(world_len, row, layer, rules, table, large_wire_world)
         }
     };
 
-    let mut tag = net_table.cell_to_net[base];
-    if tag == 0 {
+    let mut raw_tag = net_table.cell_to_net[base];
+    if raw_tag == 0 {
         if let Some(net_id) = net_table.build_net(ctx.world, rules, table, pos, base) {
-            tag = (net_id as u32) + 1;
+            raw_tag = net_table.cell_to_net[base];
+            let _ = net_id;
         } else {
             net_table.fallbacks += 1;
             ctx.world.restore_wire_net_table(net_table);
             return false;
         }
     }
-    if tag == NON_COLLAPSIBLE {
+    if raw_tag == NON_COLLAPSIBLE {
         net_table.fallbacks += 1;
-        if !fast_wire && net_table.invalidations > 4 && net_table.collapsed_evals <= net_table.fallbacks {
+        if !fast_wire
+            && !net_table.large_wire_world
+            && net_table.invalidations > 32
+            && net_table.collapsed_evals * 2 <= net_table.fallbacks
+        {
             ctx.world.set_wire_nets_bypass();
         } else {
             ctx.world.restore_wire_net_table(net_table);
@@ -878,7 +963,7 @@ pub(crate) fn try_collapse(
         return false;
     }
 
-    let net_id = (tag - 1) as usize;
+    let net_id = ((raw_tag & !EXACT_FALLBACK_BIT) - 1) as usize;
     let Some(net) = net_table.nets[net_id].as_ref() else {
         net_table.fallbacks += 1;
         ctx.world.restore_wire_net_table(net_table);
@@ -895,77 +980,77 @@ pub(crate) fn try_collapse(
     net_table.powers.resize(n, 0);
 
     let info = &net_table.info;
-    let (states, dirty_pages, _) = ctx.world.raw_states_and_dirty_mut();
-    let track_dirty = !dirty_pages.is_empty();
-
-    // 1. Evaluate pre-resolved external source pins and propagate settled levels in O(N).
-    if net.ext_pins.is_empty() {
-        // All zeroes already.
-    } else if net.single_src {
-        let mut p = 0u8;
-        for pin in &net.ext_pins {
-            p = p.max(read_ext_pin(pin, states, info, ctx.comparator_out));
-            if p == 15 {
-                break;
+    // 1. Evaluate pre-resolved external source pins and propagate settled levels
+    //    in O(N) using an immutable world view (no memo invalidation on no-ops).
+    {
+        let states = ctx.world.raw_states();
+        if net.ext_pins.is_empty() {
+            // All zeroes already.
+        } else if net.single_src {
+            let mut p = 0u8;
+            for pin in &net.ext_pins {
+                p = p.max(read_ext_pin(pin, states, info, ctx.comparator_out));
+                if p == 15 {
+                    break;
+                }
             }
-        }
-        if p > 0 {
-            for (i, cell) in net.cells.iter().enumerate() {
-                net_table.powers[i] = p.saturating_sub(cell.single_src_dist);
-            }
-        }
-    } else {
-        for b in &mut net_table.buckets {
-            b.clear();
-        }
-        for pin in &net.ext_pins {
-            let p = read_ext_pin(pin, states, info, ctx.comparator_out);
             if p > 0 {
-                let ci = pin.cell_idx as usize;
-                if p > net_table.powers[ci] {
-                    net_table.powers[ci] = p;
-                    if p > 1 {
-                        net_table.buckets[p as usize].push(pin.cell_idx);
+                for (i, cell) in net.cells.iter().enumerate() {
+                    net_table.powers[i] = p.saturating_sub(cell.single_src_dist);
+                }
+            }
+        } else {
+            for b in &mut net_table.buckets {
+                b.clear();
+            }
+            for pin in &net.ext_pins {
+                let p = read_ext_pin(pin, states, info, ctx.comparator_out);
+                if p > 0 {
+                    let ci = pin.cell_idx as usize;
+                    if p > net_table.powers[ci] {
+                        net_table.powers[ci] = p;
+                        if p > 1 {
+                            net_table.buckets[p as usize].push(pin.cell_idx);
+                        }
                     }
                 }
             }
-        }
-        for lvl in (2..=15usize).rev() {
-            let next_lvl = (lvl - 1) as u8;
-            let mut bi = 0;
-            while bi < net_table.buckets[lvl].len() {
-                let u = net_table.buckets[lvl][bi] as usize;
-                bi += 1;
-                if net_table.powers[u] > lvl as u8 {
-                    continue;
-                }
-                let cell = &net.cells[u];
-                let start = cell.out_start as usize;
-                let end = start + cell.out_len as usize;
-                for &v in &net.out_edges[start..end] {
-                    let vi = v as usize;
-                    if next_lvl > net_table.powers[vi] {
-                        net_table.powers[vi] = next_lvl;
-                        if next_lvl > 1 {
-                            net_table.buckets[next_lvl as usize].push(v);
+            for lvl in (2..=15usize).rev() {
+                let next_lvl = (lvl - 1) as u8;
+                let mut bi = 0;
+                while bi < net_table.buckets[lvl].len() {
+                    let u = net_table.buckets[lvl][bi] as usize;
+                    bi += 1;
+                    if net_table.powers[u] > lvl as u8 {
+                        continue;
+                    }
+                    let cell = &net.cells[u];
+                    let start = cell.out_start as usize;
+                    let end = start + cell.out_len as usize;
+                    for &v in &net.out_edges[start..end] {
+                        let vi = v as usize;
+                        if next_lvl > net_table.powers[vi] {
+                            net_table.powers[vi] = next_lvl;
+                            if next_lvl > 1 {
+                                net_table.buckets[next_lvl as usize].push(v);
+                            }
                         }
                     }
                 }
             }
         }
-    }
 
-    // Before the net has settled, if the trigger cell itself doesn't change power,
-    // vanilla returns immediately without waking distant stale cells on a long bus.
-    if !fast_wire && !net.settled {
-        if let Some((ti, cell)) = net.cells.iter().enumerate().find(|(_, c)| c.world_idx == base) {
-            let old_p = ((info[states[base].raw() as usize] >> SHIFT_LEVEL) & 15) as u8;
-            if old_p == net_table.powers[ti] {
-                let _ = cell;
-                net_table.collapsed_evals += 1;
-                net_table.noop_evals += 1;
-                ctx.world.restore_wire_net_table(net_table);
-                return true;
+        // Before the net has settled, if the trigger cell itself doesn't change power,
+        // vanilla returns immediately without waking distant stale cells on a long bus.
+        if !fast_wire && !net.settled {
+            if let Some((ti, _)) = net.cells.iter().enumerate().find(|(_, c)| c.world_idx == base) {
+                let old_p = ((info[states[base].raw() as usize] >> SHIFT_LEVEL) & 15) as u8;
+                if old_p == net_table.powers[ti] {
+                    net_table.collapsed_evals += 1;
+                    net_table.noop_evals += 1;
+                    ctx.world.restore_wire_net_table(net_table);
+                    return true;
+                }
             }
         }
     }
@@ -978,21 +1063,25 @@ pub(crate) fn try_collapse(
         net_table.changed.clear();
         net_table.changed.resize(n, 0);
     }
-    for (i, cell) in net.cells.iter().enumerate() {
-        let old_state = states[cell.world_idx];
-        let old_p = ((info[old_state.raw() as usize] >> SHIFT_LEVEL) & 15) as u8;
-        let new_p = net_table.powers[i];
-        if new_p != old_p {
-            let new_state = rules.wire_state_by_code(new_p, cell.shape_code);
-            states[cell.world_idx] = new_state;
-            if track_dirty {
-                dirty_pages[cell.world_idx >> 14] |= 1u64 << ((cell.world_idx >> 8) & 63);
-            }
-            any_changed = true;
-            if small_net {
-                changed_mask |= 1u64 << i;
-            } else {
-                net_table.changed[i] = 1;
+    {
+        let (states, dirty_pages) = ctx.world.raw_states_and_dirty_wire_mut();
+        let track_dirty = !dirty_pages.is_empty();
+        for (i, cell) in net.cells.iter().enumerate() {
+            let old_state = states[cell.world_idx];
+            let old_p = ((info[old_state.raw() as usize] >> SHIFT_LEVEL) & 15) as u8;
+            let new_p = net_table.powers[i];
+            if new_p != old_p {
+                let new_state = rules.wire_state_by_code(new_p, cell.shape_code);
+                states[cell.world_idx] = new_state;
+                if track_dirty {
+                    dirty_pages[cell.world_idx >> 14] |= 1u64 << ((cell.world_idx >> 8) & 63);
+                }
+                any_changed = true;
+                if small_net {
+                    changed_mask |= 1u64 << i;
+                } else {
+                    net_table.changed[i] = 1;
+                }
             }
         }
     }
@@ -1006,6 +1095,8 @@ pub(crate) fn try_collapse(
         ctx.world.restore_wire_net_table(net_table);
         return true;
     }
+    // Wire power-only writes only affect state_gen (pistons/wires), never non_wire_gen!
+    ctx.world.bump_state_gen();
 
     // 3. Notify watching observers (in fast_wire mode), affected boundary listeners,
     //    and any unsettled neighbouring disconnected wire nets.

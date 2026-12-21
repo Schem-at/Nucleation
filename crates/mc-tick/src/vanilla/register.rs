@@ -3,8 +3,8 @@ use super::environment::{is_conductor, is_full_cube, is_material, slots_for};
 use super::{wire_shape_index, VanillaRules, WireFaces, WIRE_SIDE_VALUES};
 use crate::behaviour::{
     BehaviourTable, Inert, FLAG_HAS_ENTITY_INSIDE, FLAG_HAS_ON_REMOVED,
-    FLAG_HAS_ON_STATE_CHANGED, FLAG_NO_NEIGHBOR, FLAG_NO_SHAPE_UPDATE,
-    FLAG_SHAPE_WATCHES_WIRE_POWER,
+    FLAG_HAS_ON_STATE_CHANGED, FLAG_HOPPER_DISABLED, FLAG_NON_TOPO_BOUNDARY, FLAG_NO_NEIGHBOR,
+    FLAG_NO_SHAPE_UPDATE, FLAG_SHAPE_WATCHES_WIRE_POWER,
 };
 use crate::blockpedia::physics::{self, Physics};
 use crate::components::{
@@ -976,7 +976,7 @@ pub fn register_all_at(
                         instrument_states,
                         power: rules.clone(),
                     }),
-                    0,
+                    FLAG_NON_TOPO_BOUNDARY,
                 );
             }
             "minecraft:redstone_torch" => {
@@ -1209,15 +1209,18 @@ pub fn register_all_at(
                 let Some(states) = enabled_pair(registry, descriptor) else {
                     continue;
                 };
+                let enabled = descriptor.get("enabled") != Some("false");
                 table.register_vanilla(
                     *id,
                     Box::new(Hopper {
                         facing,
-                        enabled: descriptor.get("enabled") != Some("false"),
+                        enabled,
                         states,
                         power: rules.clone(),
                     }),
-                    FLAG_NO_SHAPE_UPDATE,
+                    FLAG_NO_SHAPE_UPDATE
+                        | FLAG_NON_TOPO_BOUNDARY
+                        | if enabled { 0 } else { FLAG_HOPPER_DISABLED },
                 );
             }
             "minecraft:crafter" => {
@@ -1268,7 +1271,7 @@ pub fn register_all_at(
                         states: [s0, s1, s2, s3],
                         power: rules.clone(),
                     }),
-                    FLAG_NO_SHAPE_UPDATE,
+                    FLAG_NO_SHAPE_UPDATE | FLAG_NON_TOPO_BOUNDARY,
                 );
             }
             "minecraft:tnt" => {
@@ -1296,7 +1299,7 @@ pub fn register_all_at(
                         dispenser: name == "minecraft:dispenser",
                         power: rules.clone(),
                     }),
-                    FLAG_NO_SHAPE_UPDATE,
+                    FLAG_NO_SHAPE_UPDATE | FLAG_NON_TOPO_BOUNDARY,
                 );
             }
             "minecraft:lever" => {
@@ -1364,7 +1367,7 @@ pub fn register_all_at(
                         states,
                         power: rules.clone(),
                     }),
-                    FLAG_NO_SHAPE_UPDATE | FLAG_HAS_ON_STATE_CHANGED,
+                    FLAG_NO_SHAPE_UPDATE | FLAG_HAS_ON_STATE_CHANGED | FLAG_NON_TOPO_BOUNDARY,
                 );
             }
             "minecraft:water" => {

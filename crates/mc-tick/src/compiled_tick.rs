@@ -53,6 +53,8 @@ enum OutKind {
     Boundary = 2,
     ThawCell = 3,
     WatchDust = 4,
+    ShapeWatch = 5,
+    WatchDustObserver = 6,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -94,6 +96,10 @@ enum NodeKind {
         duration: u8,
         states: StatePair,
     },
+    Observer {
+        facing: Dir,
+        states: StatePair,
+    },
     ExternalSource {
         current: StateId,
         ext_id: u32,
@@ -118,6 +124,13 @@ struct DustWatch {
     didx: u32,
     last_power: u8,
     targets: Vec<u32>,
+}
+
+/// Dust cell watched directly by one or more compiled `Observer` nodes.
+struct DustObserverWatch {
+    didx: u32,
+    last_power: u8,
+    observers: Vec<u32>,
 }
 
 struct Node {
@@ -159,6 +172,18 @@ struct CompiledTick {
     target: u64,
     priority: TickPriority,
     seq: u64,
+}
+
+/// Result of attempting to compile a `Simulation` into `CompiledTickEngine`.
+pub(crate) enum TryCompileOutcome {
+    /// Successfully compiled into a live tick-accurate engine.
+    Compiled(Box<CompiledTickEngine>),
+    /// Temporarily ineligible (e.g. a pending tick is currently scheduled on a
+    /// dynamic boundary block like a dropper/piston); retry after cooldown.
+    RetryLater,
+    /// Structurally ineligible (custom behaviours, unregistered blocks, too
+    /// few logic nodes, piston-dominated door); avoid retrying until edits.
+    Ineligible,
 }
 
 /// Result of advancing one compiled game tick.
@@ -215,6 +240,7 @@ pub(crate) struct CompiledTickEngine {
     // its saved world power until one of its own drivers or a distance-2 neighbor wakes it.
     frozen_cells: Vec<FrozenCellInfo>,
     dust_watches: Vec<DustWatch>,
+    dust_obs_watches: Vec<DustObserverWatch>,
 
     // Live-attach metadata for wire-adjacent ExternalSource toggling.
     dust_idx_by_world: HashMap<usize, u32, PosBuildHasher>,
@@ -274,7 +300,8 @@ fn perp_dirs(facing: Dir) -> [Dir; 2] {
 fn node_emits_weak(kind: CompiledCellKind, toward: Dir) -> bool {
     match kind {
         CompiledCellKind::Repeater { facing, .. }
-        | CompiledCellKind::Comparator { facing, .. } => facing.opposite() == toward,
+        | CompiledCellKind::Comparator { facing, .. }
+        | CompiledCellKind::Observer { facing, .. } => facing.opposite() == toward,
         CompiledCellKind::Torch { attached, .. } => toward != attached,
         CompiledCellKind::Lever { .. }
         | CompiledCellKind::Button { .. }
@@ -288,7 +315,8 @@ fn node_emits_weak(kind: CompiledCellKind, toward: Dir) -> bool {
 fn node_emits_strong(kind: CompiledCellKind, toward: Dir) -> bool {
     match kind {
         CompiledCellKind::Repeater { facing, .. }
-        | CompiledCellKind::Comparator { facing, .. } => facing.opposite() == toward,
+        | CompiledCellKind::Comparator { facing, .. }
+        | CompiledCellKind::Observer { facing, .. } => facing.opposite() == toward,
         CompiledCellKind::Torch { .. } => toward == Dir::Up,
         CompiledCellKind::Lever { attached, .. } | CompiledCellKind::Button { attached, .. } => {
             toward == attached
@@ -305,27 +333,29 @@ impl CompiledTickEngine {
     pub(crate) fn try_compile(
         world: &World,
         behaviours: &BehaviourTable,
-        comparator_out: &HashMap<Pos, u8>,
+        comparator_out: &crate::behaviour::ComparatorOutputs,
         inventories: &crate::inventory::InventoryMap,
         minecarts: &[crate::minecart::MinecartState],
         ticks: &TickQueue,
         toggles: &[(Pos, u64)],
         dynamic_sources: &HashMap<Pos, (StateId, StateId), PosBuildHasher>,
-    ) -> Option<Box<Self>> {
+    ) -> TryCompileOutcome {
         if behaviours.has_custom {
-            return None;
+            return TryCompileOutcome::Ineligible;
         }
-        let rules = behaviours.vanilla_rules()?;
+        let Some(rules) = behaviours.vanilla_rules() else {
+            return TryCompileOutcome::Ineligible;
+        };
         if !rules.has_power_info() {
-            return None;
+            return TryCompileOutcome::Ineligible;
         }
         let states = world.raw_states();
         let vol = states.len();
         if vol == 0 || vol > MAX_WORLD_CELLS {
-            return None;
+            return TryCompileOutcome::Ineligible;
         }
         let bounds = world.bounds();
-        let (sx, _sy, sz) = bounds.size();
+        let (sx, sy, sz) = bounds.size();
         let row = sx as isize;
         let layer = (sx as usize * sz as usize) as isize;
         let faces = [-layer, layer, -row, row, -1, 1];
@@ -333,34 +363,41 @@ impl CompiledTickEngine {
             std::array::from_fn(|i| faces[2 + i % 4] + [0, layer, -layer][i / 4]);
         let info = rules.power_info_arc();
 
-        // Zero-allocation fast piston pre-check BEFORE classifying all states
-        // or allocating world-sized scratch arrays: rejects piston doors in ~200ns.
-        {
-            let flags = behaviours.flags_slice();
-            let mut pre_pistons = 0usize;
-            for &sid in states {
-                if sid != StateId::AIR
-                    && (flags.get(sid.raw() as usize).copied().unwrap_or(0)
-                        & crate::behaviour::FLAG_PISTON
-                        != 0)
-                {
-                    pre_pistons += 1;
-                    if pre_pistons > 4 {
-                        return None;
-                    }
-                }
-            }
-        }
-
         // Pre-classify every registered StateId once.
         let max_state = info.len();
         let state_kinds: Vec<CompiledCellKind> = (0..max_state)
             .map(|raw| behaviours.classify_for_compiled(StateId(raw as u16)))
             .collect();
 
-        // Zero-allocation logic/boundary pre-check before allocating world-sized scratch arrays.
+        // Snapshot pending ticks; compiled-node ticks move into the compiled
+        // timing wheel while Boundary ticks stay in `Simulation::ticks` for
+        // hybrid co-execution. Only reject if a pending tick targets an
+        // unrecognized/wire/inert cell.
+        let existing_pending = ticks.snapshot_scheduled();
+        for entry in &existing_pending {
+            let s = world.get(entry.pos);
+            let k = state_kinds
+                .get(s.raw() as usize)
+                .copied()
+                .unwrap_or(CompiledCellKind::Unregistered);
+            if matches!(
+                k,
+                CompiledCellKind::Inert
+                    | CompiledCellKind::Wire
+                    | CompiledCellKind::Unregistered
+            ) {
+                return TryCompileOutcome::RetryLater;
+            }
+        }
+
+        // Zero-allocation ratio-aware logic/piston/boundary pre-check before
+        // allocating world-sized scratch arrays: rejects piston doors in ~200ns
+        // while allowing large redstone machines with utility pistons/droppers.
+        let mut pre_wires = 0usize;
+        let pre_nodes;
         {
             let mut pre_logic = 0usize;
+            let mut pre_pistons = 0usize;
             let mut pre_boundaries = 0usize;
             for &sid in states {
                 if sid == StateId::AIR {
@@ -371,80 +408,102 @@ impl CompiledTickEngine {
                     .copied()
                     .unwrap_or(CompiledCellKind::Unregistered);
                 match kind {
-                    CompiledCellKind::Inert | CompiledCellKind::Wire => {}
-                    CompiledCellKind::Unregistered => return None,
-                    CompiledCellKind::Boundary { .. } => {
-                        pre_boundaries += 1;
-                        if pre_boundaries > 512 {
-                            return None;
+                    CompiledCellKind::Inert => {}
+                    CompiledCellKind::Wire => pre_wires += 1,
+                    CompiledCellKind::Unregistered => return TryCompileOutcome::Ineligible,
+                    CompiledCellKind::Boundary { is_piston, .. } => {
+                        if is_piston {
+                            pre_pistons += 1;
                         }
+                        pre_boundaries += 1;
                     }
                     _ => pre_logic += 1,
                 }
             }
             if pre_logic < 4 {
-                return None;
+                return TryCompileOutcome::Ineligible;
             }
+            if pre_pistons > 4 && pre_logic < pre_pistons * 32 {
+                return TryCompileOutcome::Ineligible;
+            }
+            if pre_boundaries > 512 && pre_logic < pre_boundaries * 8 {
+                return TryCompileOutcome::Ineligible;
+            }
+            pre_nodes = pre_logic + pre_boundaries;
         }
 
-        // Pass 1: discover all active nodes, boundary sentinels, and dust cells.
+        // Pass 1: discover all active nodes, boundary sentinels, and dust cells
+        // using nested (y, z, x) loops (zero integer divisions per block!).
         let mut cell_to_node = vec![NO_NODE; vol];
-        let mut raw_nodes: Vec<(Pos, usize, CompiledCellKind)> = Vec::new();
-        let mut wire_indices: Vec<(Pos, usize)> = Vec::new();
+        let mut raw_nodes: Vec<(Pos, usize, CompiledCellKind)> = Vec::with_capacity(pre_nodes);
+        let mut wire_indices: Vec<(Pos, usize)> = Vec::with_capacity(pre_wires);
         let mut logic_count = 0usize;
-        let mut piston_count = 0usize;
-        let mut boundary_count = 0usize;
 
-        for (idx, &sid) in states.iter().enumerate() {
-            if sid == StateId::AIR {
-                continue;
-            }
-            let kind = state_kinds
-                .get(sid.raw() as usize)
-                .copied()
-                .unwrap_or(CompiledCellKind::Unregistered);
-            match kind {
-                CompiledCellKind::Inert => continue,
-                CompiledCellKind::Unregistered => return None,
-                CompiledCellKind::Wire => {
-                    let pos = bounds.position_of(idx)?;
-                    world.local_reader(pos)?;
-                    let code = rules.wire_shape_code_of(sid);
-                    if code >= 81 || !rules.has_all_wire_powers(code) {
-                        return None;
+        let min_x = bounds.min.x;
+        let min_y = bounds.min.y;
+        let min_z = bounds.min.z;
+        let sx_u = sx as usize;
+        let sy_u = sy as usize;
+        let sz_u = sz as usize;
+        let interior_x_hi = sx_u.saturating_sub(2);
+        let interior_y_hi = sy_u.saturating_sub(2);
+        let interior_z_hi = sz_u.saturating_sub(2);
+        let mut idx = 0usize;
+        for dy in 0..sy_u {
+            let y_ok = dy >= 2 && dy < interior_y_hi;
+            let wy = min_y + dy as i32;
+            for dz in 0..sz_u {
+                let yz_ok = y_ok && dz >= 2 && dz < interior_z_hi;
+                let wz = min_z + dz as i32;
+                let row_slice = &states[idx..idx + sx_u];
+                for (dx, &sid) in row_slice.iter().enumerate() {
+                    if sid == StateId::AIR {
+                        continue;
                     }
-                    wire_indices.push((pos, idx));
-                }
-                CompiledCellKind::Boundary { is_piston } => {
-                    if is_piston {
-                        piston_count += 1;
-                        if piston_count > 4 {
-                            return None;
+                    let kind = state_kinds
+                        .get(sid.raw() as usize)
+                        .copied()
+                        .unwrap_or(CompiledCellKind::Unregistered);
+                    match kind {
+                        CompiledCellKind::Inert => continue,
+                        CompiledCellKind::Unregistered => return TryCompileOutcome::Ineligible,
+                        CompiledCellKind::Wire => {
+                            if !yz_ok || dx < 2 || dx >= interior_x_hi {
+                                return TryCompileOutcome::Ineligible;
+                            }
+                            let code = rules.wire_shape_code_of(sid);
+                            if code >= 81 || !rules.has_all_wire_powers(code) {
+                                return TryCompileOutcome::Ineligible;
+                            }
+                            wire_indices.push((Pos::new(min_x + dx as i32, wy, wz), idx + dx));
+                        }
+                        CompiledCellKind::Boundary { .. } => {
+                            if !yz_ok || dx < 2 || dx >= interior_x_hi {
+                                return TryCompileOutcome::Ineligible;
+                            }
+                            let pos = Pos::new(min_x + dx as i32, wy, wz);
+                            let nid = raw_nodes.len() as u32;
+                            cell_to_node[idx + dx] = nid;
+                            raw_nodes.push((pos, idx + dx, kind));
+                        }
+                        _ => {
+                            if !yz_ok || dx < 2 || dx >= interior_x_hi {
+                                return TryCompileOutcome::Ineligible;
+                            }
+                            let pos = Pos::new(min_x + dx as i32, wy, wz);
+                            logic_count += 1;
+                            let nid = raw_nodes.len() as u32;
+                            cell_to_node[idx + dx] = nid;
+                            raw_nodes.push((pos, idx + dx, kind));
                         }
                     }
-                    boundary_count += 1;
-                    if boundary_count > 512 {
-                        return None;
-                    }
-                    let pos = bounds.position_of(idx)?;
-                    world.local_reader(pos)?;
-                    let nid = raw_nodes.len() as u32;
-                    cell_to_node[idx] = nid;
-                    raw_nodes.push((pos, idx, kind));
                 }
-                _ => {
-                    let pos = bounds.position_of(idx)?;
-                    world.local_reader(pos)?;
-                    logic_count += 1;
-                    let nid = raw_nodes.len() as u32;
-                    cell_to_node[idx] = nid;
-                    raw_nodes.push((pos, idx, kind));
-                }
+                idx += sx_u;
             }
         }
 
         if logic_count < 4 {
-            return None;
+            return TryCompileOutcome::Ineligible;
         }
 
         // Promote previously toggled redstone_block/inert positions into dynamic
@@ -611,14 +670,10 @@ impl CompiledTickEngine {
             pos_to_node.insert(pos, i as u32);
         }
 
-        // Verify all currently pending ticks target compiled logic nodes.
-        let existing_pending = ticks.snapshot_scheduled();
+        // Verify all currently pending ticks target known nodes (logic or boundary).
         for entry in &existing_pending {
-            let Some(&nid) = pos_to_node.get(&entry.pos) else {
-                return None;
-            };
-            if matches!(raw_nodes[nid as usize].2, CompiledCellKind::Boundary { .. }) {
-                return None;
+            if !pos_to_node.contains_key(&entry.pos) {
+                return TryCompileOutcome::RetryLater;
             }
         }
 
@@ -640,6 +695,18 @@ impl CompiledTickEngine {
         let mut comp_cells: Vec<(usize, u16)> = Vec::new();
         let mut comp_map: HashMap<usize, u32, PosBuildHasher> =
             HashMap::with_hasher(PosBuildHasher);
+        // Reusable scratch buffers hoisted outside the per-net loop to eliminate
+        // tens of thousands of temporary Vec/HashMap allocations on large circuits.
+        let mut out_adj: Vec<Vec<u32>> = Vec::new();
+        let mut const_seeds: Vec<u32> = Vec::new();
+        let mut driver_seeds: HashMap<u32, Vec<u32>, PosBuildHasher> =
+            HashMap::with_hasher(PosBuildHasher);
+        let mut const_floor: Vec<u8> = Vec::new();
+        let mut per_cell_drivers: Vec<Vec<InEdge>> = Vec::new();
+        let mut dist: Vec<u8> = Vec::new();
+        let mut touched: Vec<u32> = Vec::new();
+        let mut dq: VecDeque<u32> = VecDeque::new();
+        let mut sorted_drivers: Vec<u32> = Vec::new();
 
         for &(_, start_widx) in &wire_indices {
             if wire_visited[start_widx] != 0 {
@@ -683,7 +750,12 @@ impl CompiledTickEngine {
 
             let cn = comp_cells.len();
             // Build directed outgoing adjacency within this component.
-            let mut out_adj: Vec<Vec<u32>> = vec![Vec::new(); cn];
+            if out_adj.len() < cn {
+                out_adj.resize_with(cn, Vec::new);
+            }
+            for list in &mut out_adj[..cn] {
+                list.clear();
+            }
             for (vi, &(v_widx, in_m)) in comp_cells.iter().enumerate() {
                 let mut m = in_m;
                 while m != 0 {
@@ -697,9 +769,8 @@ impl CompiledTickEngine {
             }
 
             // Collect external drivers (constant redstone blocks + dynamic nodes).
-            let mut const_seeds: Vec<u32> = Vec::new();
-            let mut driver_seeds: HashMap<u32, Vec<u32>, PosBuildHasher> =
-                HashMap::with_hasher(PosBuildHasher);
+            const_seeds.clear();
+            driver_seeds.clear();
 
             for (ci, &(widx, _)) in comp_cells.iter().enumerate() {
                 for (fi, &step) in faces.iter().enumerate() {
@@ -732,16 +803,17 @@ impl CompiledTickEngine {
             }
 
             // Compute const_floor per cell via multi-source BFS from const_seeds.
-            let mut const_floor = vec![0u8; cn];
+            const_floor.clear();
+            const_floor.resize(cn, 0);
             if !const_seeds.is_empty() {
-                let mut q = VecDeque::new();
+                dq.clear();
                 for &s in &const_seeds {
                     if const_floor[s as usize] < 15 {
                         const_floor[s as usize] = 15;
-                        q.push_back(s);
+                        dq.push_back(s);
                     }
                 }
-                while let Some(u) = q.pop_front() {
+                while let Some(u) = dq.pop_front() {
                     let next = const_floor[u as usize].saturating_sub(1);
                     if next == 0 {
                         continue;
@@ -750,7 +822,7 @@ impl CompiledTickEngine {
                         if next > const_floor[v as usize] {
                             const_floor[v as usize] = next;
                             if next > 1 {
-                                q.push_back(v);
+                                dq.push_back(v);
                             }
                         }
                     }
@@ -759,16 +831,22 @@ impl CompiledTickEngine {
 
             // For each dynamic driver node, run bounded BFS (depth <= 14) to find
             // shortest attenuation distance to every reachable cell in this net.
-            let mut per_cell_drivers: Vec<Vec<InEdge>> = vec![Vec::new(); cn];
+            if per_cell_drivers.len() < cn {
+                per_cell_drivers.resize_with(cn, Vec::new);
+            }
+            for list in &mut per_cell_drivers[..cn] {
+                list.clear();
+            }
             let net_id = dust_nets.len() as u32;
-            let mut dist = vec![16u8; cn];
-            let mut touched: Vec<u32> = Vec::new();
-            let mut dq: VecDeque<u32> = VecDeque::new();
+            if dist.len() < cn {
+                dist.resize(cn, 16);
+            }
 
             // Sort driver keys for deterministic edge ordering.
-            let mut sorted_drivers: Vec<u32> = driver_seeds.keys().copied().collect();
+            sorted_drivers.clear();
+            sorted_drivers.extend(driver_seeds.keys().copied());
             sorted_drivers.sort_unstable();
-            for drv in sorted_drivers {
+            for &drv in &sorted_drivers {
                 node_to_nets[drv as usize].push(net_id);
                 touched.clear();
                 dq.clear();
@@ -855,6 +933,7 @@ impl CompiledTickEngine {
                 }
                 CompiledCellKind::Lever { powered: on, .. }
                 | CompiledCellKind::Button { powered: on, .. }
+                | CompiledCellKind::Observer { powered: on, .. }
                 | CompiledCellKind::ExternalSource { powered: on, .. } => {
                     powered[i] = u8::from(on);
                     power[i] = if on { 15 } else { 0 };
@@ -900,7 +979,7 @@ impl CompiledTickEngine {
         }
 
         if !frozen_cells.is_empty() && !world.fast_wire() {
-            return None;
+            return TryCompileOutcome::RetryLater;
         }
 
         // Helper: add a dust cell's drivers into a port accumulator `(floor, map<src, min_loss>)`.
@@ -1021,6 +1100,9 @@ impl CompiledTickEngine {
         let mut nodes: Vec<Node> = Vec::with_capacity(num_nodes);
         let mut main_acc: Vec<InEdge> = Vec::new();
         let mut side_acc: Vec<InEdge> = Vec::new();
+        let mut dust_obs_watches: Vec<DustObserverWatch> = Vec::new();
+        let mut dust_obs_watch_map: HashMap<u32, u32, PosBuildHasher> =
+            HashMap::with_hasher(PosBuildHasher);
 
         let dir_step = |d: Dir| -> isize { faces[d as usize] };
 
@@ -1205,6 +1287,62 @@ impl CompiledTickEngine {
                         states: pair,
                     }
                 }
+                CompiledCellKind::Observer {
+                    facing,
+                    powered: is_on,
+                    states: pair,
+                } => {
+                    powered[nid_usize] = u8::from(is_on);
+                    power[nid_usize] = if is_on { 15 } else { 0 };
+                    let w_idx = widx.wrapping_add_signed(dir_step(facing));
+                    let wnid = cell_to_node[w_idx];
+                    if wnid != NO_NODE {
+                        if !matches!(raw_nodes[wnid as usize].2, CompiledCellKind::Boundary { .. }) {
+                            out_lists[wnid as usize].push(OutEdge {
+                                dst: nid,
+                                kind: OutKind::ShapeWatch,
+                            });
+                        }
+                    } else {
+                        let w_didx = cell_to_dust_idx[w_idx];
+                        if w_didx != NO_NODE {
+                            let dc = &dust_cells[w_didx as usize];
+                            if dc.frozen_id != NO_NODE {
+                                let proxy_nid = frozen_cells[dc.frozen_id as usize].proxy_nid;
+                                out_lists[proxy_nid as usize].push(OutEdge {
+                                    dst: nid,
+                                    kind: OutKind::ShapeWatch,
+                                });
+                            } else {
+                                let wid = *dust_obs_watch_map.entry(w_didx).or_insert_with(|| {
+                                    let id = dust_obs_watches.len() as u32;
+                                    let cur_p = ((info[states[dc.world_idx].raw() as usize]
+                                        >> SHIFT_LEVEL)
+                                        & 15) as u8;
+                                    let ds = dc.drv_start as usize;
+                                    let de = ds + dc.drv_len as usize;
+                                    for edge in &dust_cell_drivers[ds..de] {
+                                        out_lists[edge.src as usize].push(OutEdge {
+                                            dst: id,
+                                            kind: OutKind::WatchDustObserver,
+                                        });
+                                    }
+                                    dust_obs_watches.push(DustObserverWatch {
+                                        didx: w_didx,
+                                        last_power: cur_p,
+                                        observers: Vec::new(),
+                                    });
+                                    id
+                                });
+                                dust_obs_watches[wid as usize].observers.push(nid);
+                            }
+                        }
+                    }
+                    NodeKind::Observer {
+                        facing,
+                        states: pair,
+                    }
+                }
                 CompiledCellKind::ExternalSource {
                     powered: is_on,
                     current,
@@ -1226,12 +1364,12 @@ impl CompiledTickEngine {
                         ext_id: NO_NODE,
                     }
                 }
-                CompiledCellKind::Boundary { is_piston } => {
+                CompiledCellKind::Boundary { has_qc, .. } => {
                     // Connect every upstream driver within direct, conductor, wire,
-                    // or piston-QC reach so any live signal reaching this block
-                    // triggers a clean boundary handoff to Simulation.
+                    // or piston/dropper/dispenser QC reach so any live signal
+                    // reaching this block triggers a clean boundary handoff.
                     let mut scan_centers = vec![(pos, widx)];
-                    if is_piston {
+                    if has_qc {
                         scan_centers.push((pos.offset(Dir::Up), widx.wrapping_add_signed(layer)));
                     }
                     for (cpos, cidx) in scan_centers {
@@ -1380,6 +1518,7 @@ impl CompiledTickEngine {
                 node.kind,
                 NodeKind::Lever { .. }
                     | NodeKind::Button { .. }
+                    | NodeKind::Observer { .. }
                     | NodeKind::ExternalSource { .. }
                     | NodeKind::Boundary
             ) {
@@ -1478,7 +1617,8 @@ impl CompiledTickEngine {
                                         let front = q.offset(facing.opposite());
                                         dist == 1 || manhattan(front, pos) <= 1
                                     }
-                                    CompiledCellKind::Comparator { facing, .. } => {
+                                    CompiledCellKind::Comparator { facing, .. }
+                                    | CompiledCellKind::Observer { facing, .. } => {
                                         let front = q.offset(facing.opposite());
                                         manhattan(front, pos) <= 1
                                     }
@@ -1577,7 +1717,8 @@ impl CompiledTickEngine {
                                         let front = q.offset(facing.opposite());
                                         dist == 1 || manhattan(front, cpos) <= 1
                                     }
-                                    CompiledCellKind::Comparator { facing, .. } => {
+                                    CompiledCellKind::Comparator { facing, .. }
+                                    | CompiledCellKind::Observer { facing, .. } => {
                                         let front = q.offset(facing.opposite());
                                         manhattan(front, cpos) <= 1
                                     }
@@ -1605,6 +1746,10 @@ impl CompiledTickEngine {
         for dw in &mut dust_watches {
             dw.targets.sort_unstable();
             dw.targets.dedup();
+        }
+        for dow in &mut dust_obs_watches {
+            dow.observers.sort_unstable();
+            dow.observers.dedup();
         }
         for finfo in &mut frozen_cells {
             finfo.chain_cells.sort_unstable();
@@ -1657,11 +1802,10 @@ impl CompiledTickEngine {
             node_nets.extend_from_slice(nets);
         }
 
-        let mut dust_idx_by_world: HashMap<usize, u32, PosBuildHasher> =
-            HashMap::with_capacity_and_hasher(dust_cells.len(), PosBuildHasher);
-        for (di, dc) in dust_cells.iter().enumerate() {
-            dust_idx_by_world.insert(dc.world_idx, di as u32);
-        }
+        // Built lazily on first wire-adjacent `try_set_external_source` live-attach
+        // so large worlds avoid 70k+ HashMap inserts during `try_compile`.
+        let dust_idx_by_world: HashMap<usize, u32, PosBuildHasher> =
+            HashMap::with_hasher(PosBuildHasher);
         let any_metastable = is_metastable.iter().any(|&m| m);
 
         let total_nodes = nodes.len();
@@ -1695,6 +1839,7 @@ impl CompiledTickEngine {
             boundary_hit_mark: vec![0; total_nodes],
             frozen_cells,
             dust_watches,
+            dust_obs_watches,
             dust_idx_by_world,
             dust_cell_net,
             ext_wire_shapes,
@@ -1710,13 +1855,151 @@ impl CompiledTickEngine {
             }
         }
 
-        // Import any existing pending ticks from `Simulation::ticks` in exact order.
+        // Import existing pending ticks targeting compiled non-boundary nodes
+        // in exact order; Boundary ticks remain in `Simulation::ticks`.
         for entry in existing_pending {
             let nid = engine.pos_to_node[&entry.pos];
-            engine.schedule_at(nid, entry.target, entry.priority);
+            if !matches!(engine.nodes[nid as usize].kind, NodeKind::Boundary) {
+                engine.schedule_at(nid, entry.target, entry.priority);
+            }
         }
 
-        Some(engine)
+        TryCompileOutcome::Compiled(engine)
+    }
+
+    #[inline]
+    pub(crate) fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    #[inline]
+    pub(crate) fn has_dirty(&self) -> bool {
+        !self.dirty_nodes.is_empty() || !self.dirty_nets.is_empty()
+    }
+
+    /// Whether `pos` is owned by a compiled non-boundary node (Repeater,
+    /// Comparator, Torch, Lamp, Lever, Button, Observer, ExternalSource).
+    #[inline]
+    pub(crate) fn contains_compiled_node(&self, pos: Pos) -> bool {
+        self.pos_to_node.get(&pos).is_some_and(|&nid| {
+            !matches!(
+                self.nodes[nid as usize].kind,
+                NodeKind::Boundary | NodeKind::WireProxy { .. }
+            )
+        })
+    }
+
+    /// Absorb a scheduled tick for a compiled node from `Simulation::ticks`.
+    #[inline]
+    pub(crate) fn absorb_compiled_tick(
+        &mut self,
+        pos: Pos,
+        target: u64,
+        priority: TickPriority,
+    ) -> bool {
+        let Some(&nid) = self.pos_to_node.get(&pos) else {
+            return false;
+        };
+        if matches!(
+            self.nodes[nid as usize].kind,
+            NodeKind::Boundary | NodeKind::WireProxy { .. }
+        ) {
+            return false;
+        }
+        self.schedule_at(nid, target, priority);
+        true
+    }
+
+    /// Notify any compiled `Observer` directly watching `pos` after a
+    /// non-topology boundary block (dropper, hopper, crafter, note_block,
+    /// activator_rail) changed state in `world`.
+    pub(crate) fn notify_external_shape_change(&mut self, pos: Pos, now: u64) {
+        for dir in ALL_DIRS {
+            let npos = pos.offset(dir);
+            if let Some(&nid) = self.pos_to_node.get(&npos) {
+                if let NodeKind::Observer { facing, .. } = self.nodes[nid as usize].kind {
+                    if facing == dir.opposite() {
+                        self.trigger_observer(nid, now, false);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Refresh cached `analog_rear` / `analog_through` on the 0–4 compiled
+    /// `Comparator`s reading container `container_pos` (directly or through one
+    /// conductor) after a hopper/dropper/crafter mutated its inventory.
+    pub(crate) fn refresh_analog_near(
+        &mut self,
+        world: &World,
+        inventories: &crate::inventory::InventoryMap,
+        minecarts: &[crate::minecart::MinecartState],
+        container_pos: Pos,
+        now: u64,
+    ) {
+        const HORIZONTAL: [Dir; 4] = [Dir::North, Dir::East, Dir::South, Dir::West];
+        let info = self.rules.power_info_arc();
+        for dir in HORIZONTAL {
+            let side = container_pos.offset(dir);
+            self.refresh_comparator_at(world, inventories, minecarts, side, now);
+            let side_state = world.get(side);
+            if info
+                .get(side_state.raw() as usize)
+                .is_some_and(|&b| b & INFO_CONDUCTOR != 0)
+            {
+                let beyond = side.offset(dir);
+                self.refresh_comparator_at(world, inventories, minecarts, beyond, now);
+            }
+        }
+    }
+
+    fn refresh_comparator_at(
+        &mut self,
+        world: &World,
+        inventories: &crate::inventory::InventoryMap,
+        minecarts: &[crate::minecart::MinecartState],
+        pos: Pos,
+        now: u64,
+    ) {
+        let Some(&nid) = self.pos_to_node.get(&pos) else {
+            return;
+        };
+        let i = nid as usize;
+        let facing = match self.nodes[i].kind {
+            NodeKind::Comparator { facing, .. } => facing,
+            _ => return,
+        };
+        let rear_pos = pos.offset(facing);
+        let new_rear = crate::components::PowerSource::analog_signal(
+            self.rules.as_ref(),
+            world,
+            inventories,
+            minecarts,
+            rear_pos,
+        );
+        let new_through = if new_rear.is_none()
+            && (self.rules.info(world.get(rear_pos)) & INFO_CONDUCTOR != 0)
+        {
+            crate::components::PowerSource::analog_signal(
+                self.rules.as_ref(),
+                world,
+                inventories,
+                minecarts,
+                rear_pos.offset(facing),
+            )
+        } else {
+            None
+        };
+        if let NodeKind::Comparator {
+            ref mut analog_rear,
+            ref mut analog_through,
+            ..
+        } = self.nodes[i].kind
+        {
+            *analog_rear = new_rear;
+            *analog_through = new_through;
+        }
+        self.on_neighbor_changed(nid, now, false);
     }
 
     #[inline]
@@ -1914,7 +2197,87 @@ impl CompiledTickEngine {
                 OutKind::WatchDust => {
                     self.check_dust_watch(dst, now, boundary);
                 }
+                OutKind::WatchDustObserver => {
+                    self.check_dust_obs_watch(dst, now, boundary);
+                }
+                OutKind::ShapeWatch => {
+                    // Handled explicitly via `notify_shape_watchers` on actual
+                    // block-state flips in exact vanilla notification order.
+                }
             }
+        }
+    }
+
+    #[inline]
+    fn trigger_observer(&mut self, obs_nid: u32, now: u64, boundary: bool) {
+        let oi = obs_nid as usize;
+        if self.powered[oi] == 0 && self.pending[oi] == 0 {
+            self.schedule(
+                obs_nid,
+                now,
+                crate::observer::OBSERVER_PULSE_TICKS,
+                TickPriority::Normal,
+                boundary,
+            );
+        }
+    }
+
+    #[inline]
+    fn notify_shape_watchers(&mut self, src_id: u32, now: u64, boundary: bool) {
+        let node = &self.nodes[src_id as usize];
+        let start = node.out_start as usize;
+        let end = start + node.out_len as usize;
+        for ei in start..end {
+            let edge = self.out_edges[ei];
+            if edge.kind == OutKind::ShapeWatch {
+                self.trigger_observer(edge.dst, now, boundary);
+            }
+        }
+    }
+
+    #[inline]
+    fn notify_boundary_watchers(&mut self, src_id: u32) {
+        let node = &self.nodes[src_id as usize];
+        let start = node.out_start as usize;
+        let end = start + node.out_len as usize;
+        for ei in start..end {
+            let edge = self.out_edges[ei];
+            if edge.kind == OutKind::Boundary {
+                let di = edge.dst as usize;
+                if self.boundary_hit_mark[di] == 0 {
+                    self.boundary_hit_mark[di] = 1;
+                    self.boundary_hits.push(self.nodes[di].pos);
+                }
+            }
+        }
+    }
+
+    fn check_dust_obs_watch(&mut self, wid: u32, now: u64, boundary: bool) {
+        let wi = wid as usize;
+        let didx = self.dust_obs_watches[wi].didx as usize;
+        let dc = &self.dust_cells[didx];
+        let mut best = dc.const_floor;
+        if best < 15 {
+            let ds = dc.drv_start as usize;
+            let de = ds + dc.drv_len as usize;
+            for edge in &self.dust_cell_drivers[ds..de] {
+                let p = self.power[edge.src as usize].saturating_sub(edge.loss);
+                if p > best {
+                    best = p;
+                    if best == 15 {
+                        break;
+                    }
+                }
+            }
+        }
+        if best == self.dust_obs_watches[wi].last_power {
+            return;
+        }
+        self.dust_obs_watches[wi].last_power = best;
+        let obs_len = self.dust_obs_watches[wi].observers.len();
+        for oi in 0..obs_len {
+            let obs_nid = self.dust_obs_watches[wi].observers[oi];
+            self.trigger_observer(obs_nid, now, boundary);
         }
     }
 
@@ -1968,6 +2331,7 @@ impl CompiledTickEngine {
         let new_p = self.eval_main(pi);
         if new_p != self.power[pi] {
             self.power[pi] = new_p;
+            self.notify_shape_watchers(proxy_nid, now, boundary);
             self.notify_fanout(proxy_nid, now, boundary);
         }
         let stray = std::mem::take(&mut self.frozen_cells[fi].stray_nodes);
@@ -2044,20 +2408,8 @@ impl CompiledTickEngine {
                 if sig && !lit {
                     self.powered[i] = 1;
                     self.mark_node_dirty(nid);
-                    // Check if any boundary observer watches this lamp.
-                    let node = &self.nodes[i];
-                    let start = node.out_start as usize;
-                    let end = start + node.out_len as usize;
-                    for ei in start..end {
-                        let edge = self.out_edges[ei];
-                        if edge.kind == OutKind::Boundary {
-                            let di = edge.dst as usize;
-                            if self.boundary_hit_mark[di] == 0 {
-                                self.boundary_hit_mark[di] = 1;
-                                self.boundary_hits.push(self.nodes[di].pos);
-                            }
-                        }
-                    }
+                    self.notify_shape_watchers(nid, now, boundary);
+                    self.notify_boundary_watchers(nid);
                 } else if !sig && lit {
                     self.schedule(nid, now, LAMP_OFF_DELAY, TickPriority::Normal, boundary);
                 }
@@ -2069,11 +2421,13 @@ impl CompiledTickEngine {
                 let new_p = self.eval_main(i);
                 if new_p != self.power[i] {
                     self.power[i] = new_p;
+                    self.notify_shape_watchers(nid, now, boundary);
                     self.notify_fanout(nid, now, boundary);
                 }
             }
             NodeKind::Lever { .. }
             | NodeKind::Button { .. }
+            | NodeKind::Observer { .. }
             | NodeKind::ExternalSource { .. }
             | NodeKind::Boundary => {}
         }
@@ -2094,6 +2448,7 @@ impl CompiledTickEngine {
                 self.power[i] = if next != 0 { 15 } else { 0 };
                 self.mark_node_dirty(nid);
                 self.notify_fanout(nid, now, true);
+                self.notify_shape_watchers(nid, now, true);
                 self.boundary_hits.is_empty()
             }
             NodeKind::Button { duration, .. } => {
@@ -2104,6 +2459,7 @@ impl CompiledTickEngine {
                 self.power[i] = 15;
                 self.mark_node_dirty(nid);
                 self.notify_fanout(nid, now, true);
+                self.notify_shape_watchers(nid, now, true);
                 self.schedule(nid, now, u64::from(duration), TickPriority::Normal, true);
                 self.boundary_hits.is_empty()
             }
@@ -2197,6 +2553,7 @@ impl CompiledTickEngine {
             self.power[i] = if new_rb { 15 } else { 0 };
             self.mark_node_dirty(nid);
             self.notify_fanout(nid, now, true);
+            self.notify_shape_watchers(nid, now, true);
             return true;
         }
 
@@ -2224,6 +2581,14 @@ impl CompiledTickEngine {
         let dust_offsets: [isize; 12] =
             std::array::from_fn(|i| faces[2 + i % 4] + [0, layer, -layer][i / 4]);
         let states = world.raw_states();
+
+        // Populate lazy `dust_idx_by_world` on first wire-adjacent live-attach.
+        if self.dust_idx_by_world.is_empty() && !self.dust_cells.is_empty() {
+            self.dust_idx_by_world.reserve(self.dust_cells.len());
+            for (di, dc) in self.dust_cells.iter().enumerate() {
+                self.dust_idx_by_world.insert(dc.world_idx, di as u32);
+            }
+        }
 
         // Direct node edges: `(dst_nid, slot)` where slot: 0=NotifyOnly, 1=Main, 2=Side.
         let mut attached_edges: [(u32, u8); 6] = [(0, 0); 6];
@@ -2260,7 +2625,9 @@ impl CompiledTickEngine {
                     if let Some(&wnid) = self.pos_to_node.get(&npos.offset(wdir)) {
                         if matches!(
                             self.nodes[wnid as usize].kind,
-                            NodeKind::Boundary | NodeKind::WireProxy { .. }
+                            NodeKind::Boundary
+                                | NodeKind::WireProxy { .. }
+                                | NodeKind::Observer { .. }
                         ) {
                             return false;
                         }
@@ -2336,7 +2703,9 @@ impl CompiledTickEngine {
                         continue;
                     }
                     NodeKind::ExternalSource { .. } => continue,
-                    NodeKind::WireProxy { .. } | NodeKind::Boundary => return false,
+                    NodeKind::WireProxy { .. }
+                    | NodeKind::Boundary
+                    | NodeKind::Observer { .. } => return false,
                 };
                 attached_edges[attached_len] = (dst, slot);
                 attached_len += 1;
@@ -2470,7 +2839,9 @@ impl CompiledTickEngine {
                                     record_wire_edge(dst, 1, loss);
                                 }
                             }
-                            NodeKind::Boundary | NodeKind::WireProxy { .. } => return false,
+                            NodeKind::Boundary
+                            | NodeKind::WireProxy { .. }
+                            | NodeKind::Observer { .. } => return false,
                             NodeKind::Lever { .. }
                             | NodeKind::Button { .. }
                             | NodeKind::ExternalSource { .. } => {}
@@ -2499,7 +2870,9 @@ impl CompiledTickEngine {
                                     NodeKind::Lamp { .. } => {
                                         record_wire_edge(dst, 1, loss);
                                     }
-                                    NodeKind::Boundary | NodeKind::WireProxy { .. } => {
+                                    NodeKind::Boundary
+                                    | NodeKind::WireProxy { .. }
+                                    | NodeKind::Observer { .. } => {
                                         return false;
                                     }
                                     NodeKind::Lever { .. }
@@ -2662,8 +3035,9 @@ impl CompiledTickEngine {
         true
     }
 
-    /// Execute one complete game tick at `now`.
-    pub(crate) fn step_one(&mut self, now: u64) -> StepOutcome {
+    /// Collect all compiled ticks due at `now` into `self.due_buf`, returning
+    /// the index where `TickPriority::Normal` (or lower) starts.
+    pub(crate) fn collect_due(&mut self, now: u64) -> usize {
         self.due_buf.clear();
         if self.pending_count > 0 {
             let mut mask = self.ring_mask;
@@ -2702,9 +3076,13 @@ impl CompiledTickEngine {
                     .sort_unstable_by_key(|e| (e.target, e.priority, e.seq));
             }
         }
+        self.due_buf
+            .partition_point(|e| e.priority < TickPriority::Normal)
+    }
 
-        let due_len = self.due_buf.len();
-        for di in 0..due_len {
+    /// Execute due compiled ticks in `self.due_buf[start..end]`.
+    pub(crate) fn run_due_range(&mut self, now: u64, start: usize, end: usize) {
+        for di in start..end {
             let nid = self.due_buf[di].node;
             let i = nid as usize;
             match self.nodes[i].kind {
@@ -2717,11 +3095,13 @@ impl CompiledTickEngine {
                             self.power[i] = 0;
                             self.mark_node_dirty(nid);
                             self.notify_fanout(nid, now, false);
+                            self.notify_shape_watchers(nid, now, false);
                         } else if !is_on {
                             self.powered[i] = 1;
                             self.power[i] = 15;
                             self.mark_node_dirty(nid);
                             self.notify_fanout(nid, now, false);
+                            self.notify_shape_watchers(nid, now, false);
                             if !should_on {
                                 self.schedule(
                                     nid,
@@ -2745,9 +3125,11 @@ impl CompiledTickEngine {
                     self.power[i] = out;
                     if stored != out || !subtract {
                         let should_on = u8::from(out > 0);
-                        if should_on != self.powered[i] {
+                        let flipped_powered = should_on != self.powered[i];
+                        if flipped_powered {
                             self.powered[i] = should_on;
                             self.mark_node_dirty(nid);
+                            self.notify_shape_watchers(nid, now, false);
                         } else if out != stored {
                             self.mark_node_dirty(nid);
                         }
@@ -2773,6 +3155,7 @@ impl CompiledTickEngine {
                             self.power[i] = if next_lit != 0 { 15 } else { 0 };
                             self.mark_node_dirty(nid);
                             self.notify_fanout(nid, now, false);
+                            self.notify_shape_watchers(nid, now, false);
                         }
                     }
                 }
@@ -2780,6 +3163,8 @@ impl CompiledTickEngine {
                     if self.powered[i] != 0 && self.eval_main(i) == 0 {
                         self.powered[i] = 0;
                         self.mark_node_dirty(nid);
+                        self.notify_shape_watchers(nid, now, false);
+                        self.notify_boundary_watchers(nid);
                     }
                 }
                 NodeKind::Button { .. } => {
@@ -2787,6 +3172,31 @@ impl CompiledTickEngine {
                         self.powered[i] = 0;
                         self.power[i] = 0;
                         self.mark_node_dirty(nid);
+                        self.notify_fanout(nid, now, false);
+                        self.notify_shape_watchers(nid, now, false);
+                    }
+                }
+                NodeKind::Observer { .. } => {
+                    if self.powered[i] != 0 {
+                        self.powered[i] = 0;
+                        self.power[i] = 0;
+                        self.mark_node_dirty(nid);
+                        self.notify_shape_watchers(nid, now, false);
+                        self.notify_fanout(nid, now, false);
+                    } else {
+                        self.powered[i] = 1;
+                        self.power[i] = 15;
+                        self.mark_node_dirty(nid);
+                        // Vanilla writes flag-2 (draining shape updates to any
+                        // watching observer) before scheduling its own turn-off.
+                        self.notify_shape_watchers(nid, now, false);
+                        self.schedule(
+                            nid,
+                            now,
+                            crate::observer::OBSERVER_PULSE_TICKS,
+                            TickPriority::Normal,
+                            false,
+                        );
                         self.notify_fanout(nid, now, false);
                     }
                 }
@@ -2797,17 +3207,43 @@ impl CompiledTickEngine {
             }
             self.running[i] = 0;
         }
+    }
 
+    /// Clear `running` flags for any unexecuted due ticks (e.g. if an early
+    /// hybrid boundary bailout occurs mid-tick) and re-enqueue them so
+    /// `flush_all_into` preserves them.
+    pub(crate) fn requeue_due_range(&mut self, start: usize, end: usize) {
+        for di in start..end {
+            let entry = self.due_buf[di];
+            self.running[entry.node as usize] = 0;
+            self.schedule_at(entry.node, entry.target, entry.priority);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn due_len(&self) -> usize {
+        self.due_buf.len()
+    }
+
+    #[inline]
+    pub(crate) fn finish_step(&mut self, now: u64) -> StepOutcome {
         if !self.toggles.is_empty() {
             let horizon = (now + 1).saturating_sub(TORCH_BURNOUT_WINDOW);
             self.toggles.retain(|&(_, t)| t >= horizon);
         }
-
         if !self.boundary_hits.is_empty() {
             StepOutcome::BoundaryHit
         } else {
             StepOutcome::Completed
         }
+    }
+
+    /// Execute one complete game tick at `now`.
+    pub(crate) fn step_one(&mut self, now: u64) -> StepOutcome {
+        self.collect_due(now);
+        let len = self.due_buf.len();
+        self.run_due_range(now, 0, len);
+        self.finish_step(now)
     }
 
     /// Take boundary positions triggered during the last step/use_block.
@@ -2825,7 +3261,7 @@ impl CompiledTickEngine {
     pub(crate) fn sync_dirty_to_world(
         &mut self,
         world: &mut World,
-        comparator_out: &mut HashMap<Pos, u8>,
+        comparator_out: &mut crate::behaviour::ComparatorOutputs,
         toggles: &mut Vec<(Pos, u64)>,
     ) {
         if self.dirty_nodes.is_empty() && self.dirty_nets.is_empty() {
@@ -2861,7 +3297,8 @@ impl CompiledTickEngine {
                 NodeKind::Torch { states: pair, .. }
                 | NodeKind::Lamp { states: pair }
                 | NodeKind::Lever { states: pair, .. }
-                | NodeKind::Button { states: pair, .. } => pair.get(on),
+                | NodeKind::Button { states: pair, .. }
+                | NodeKind::Observer { states: pair, .. } => pair.get(on),
                 NodeKind::ExternalSource { current, .. } => {
                     mutated_topology = true;
                     current
@@ -2934,7 +3371,7 @@ impl CompiledTickEngine {
     pub(crate) fn flush_all_into(
         &mut self,
         world: &mut World,
-        comparator_out: &mut HashMap<Pos, u8>,
+        comparator_out: &mut crate::behaviour::ComparatorOutputs,
         toggles: &mut Vec<(Pos, u64)>,
         ticks: &mut TickQueue,
         now: u64,
@@ -3227,5 +3664,63 @@ mod tests {
             1,
             "expected zero recompiles across ExternalSource toggles"
         );
+    }
+
+    #[test]
+    fn observer_rig_parity_exact() {
+        let mut blocks = Vec::new();
+        for dx in 0..9 {
+            for dz in 0..3 {
+                blocks.push((Pos::new(dx, 0, dz), "minecraft:stone"));
+            }
+        }
+        blocks.push((Pos::new(0, 1, 0), "minecraft:observer[facing=east,powered=false]"));
+        blocks.push((Pos::new(1, 1, 0), "minecraft:observer[facing=west,powered=false]"));
+        for d in 2..=8 {
+            let desc = if d == 4 {
+                "minecraft:redstone_wire[east=side,north=none,power=0,south=side,west=side]"
+            } else {
+                "minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]"
+            };
+            blocks.push((Pos::new(d, 1, 0), desc));
+        }
+        blocks.push((Pos::new(4, 1, 1), "minecraft:repeater[delay=1,facing=north,locked=false,powered=false]"));
+        blocks.push((Pos::new(4, 1, 2), "minecraft:redstone_lamp[lit=false]"));
+        blocks.push((Pos::new(6, 1, 1), "minecraft:stone"));
+        blocks.push((Pos::new(6, 2, 1), "minecraft:redstone_torch[lit=true]"));
+        blocks.push((Pos::new(3, 1, 1), "minecraft:observer[facing=north,powered=false]"));
+
+        let mut plain = make_sim(&blocks);
+        let mut comp = make_sim(&blocks);
+        plain.world_mut().set_live_wire_plans(false);
+        comp.world_mut().set_live_wire_plans(true);
+
+        let air_p = plain.registry().get("minecraft:air").unwrap();
+        let obs_p = plain.registry().get("minecraft:observer[facing=east,powered=false]").unwrap();
+        let air_c = comp.registry().get("minecraft:air").unwrap();
+        let obs_c = comp.registry().get("minecraft:observer[facing=east,powered=false]").unwrap();
+        plain.place_block(Pos::new(0, 1, 0), air_p);
+        plain.place_block(Pos::new(0, 1, 0), obs_p);
+        comp.place_block(Pos::new(0, 1, 0), air_c);
+        comp.place_block(Pos::new(0, 1, 0), obs_c);
+
+        for t in 0..200 {
+            plain.step();
+            comp.step();
+            if plain.world() != comp.world() {
+                for (p, s) in plain.world().iter_non_air() {
+                    let cs = comp.world().get(p);
+                    if s != cs {
+                        eprintln!(
+                            "tick {t} diff at {p:?}: plain={} comp={}",
+                            plain.registry().descriptor(s).unwrap_or("?"),
+                            comp.registry().descriptor(cs).unwrap_or("?"),
+                        );
+                    }
+                }
+                panic!("observer rig diverged at tick {t}");
+            }
+        }
+        assert_eq!(comp.compiled_tick_compiles(), 1);
     }
 }

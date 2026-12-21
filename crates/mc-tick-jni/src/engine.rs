@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use mc_tick::inventory::{Inventory, ItemStack};
+use mc_tick::pos::PosBuildHasher;
 use mc_tick::structure::{
     SpawnedArrow, SpawnedBody, SpawnedEntity, SpawnedItem, SpawnedMinecart, SpawnedWindCharge,
 };
@@ -126,7 +127,7 @@ pub struct FabricRegionEngine {
     /// for `VISUAL_MAP_ONLY` mode to flush top-surface map blocks cleanly.
     column_top_y: Vec<i32>,
     /// Last flushed comparator `OutputSignal` values (sparse map, O(dirty) per tick).
-    flushed_comparators: HashMap<Pos, u8>,
+    flushed_comparators: HashMap<Pos, u8, PosBuildHasher>,
     /// Precomputed visual-class bitmask indexed by `StateId::raw()`.
     state_visual_class: Vec<u8>,
     /// Active visual-skip bitmask (`0` = flush everything visually).
@@ -144,7 +145,10 @@ pub struct FabricRegionEngine {
     /// like hoppers/droppers/dispensers/crafters/jukeboxes and their 6-neighbors).
     active_container_positions: Vec<Pos>,
     /// Last flushed inventory snapshots per container `Pos`.
-    flushed_inventories: HashMap<Pos, Vec<ItemStack>>,
+    flushed_inventories: HashMap<Pos, Vec<ItemStack>, PosBuildHasher>,
+    /// Last `World::inv_gen()` value flushed to `ServerLevel`, enabling O(1)
+    /// zero-work inventory delta checks on ticks where no container mutated.
+    flushed_inv_gen: u64,
     /// Interned item ID table for zero-string packed inventory deltas over JNI.
     item_palette: Vec<String>,
     item_palette_lookup: HashMap<String, i32>,
@@ -307,7 +311,8 @@ impl FabricRegionEngine {
         for &pos in &snap.block_entities {
             sim.mark_block_entity(pos);
         }
-        let mut flushed_comparators = HashMap::with_capacity(snap.comparator_outputs.len());
+        let mut flushed_comparators =
+            HashMap::with_capacity_and_hasher(snap.comparator_outputs.len(), PosBuildHasher);
         for &(pos, strength) in &snap.comparator_outputs {
             sim.set_comparator_output(pos, strength);
             if pos.x >= 0 && pos.x < sx && pos.y >= 0 && pos.y < sy && pos.z >= 0 && pos.z < sz {
@@ -316,8 +321,10 @@ impl FabricRegionEngine {
         }
 
         let mut all_container_positions = Vec::with_capacity(snap.containers.len());
-        let mut mover_positions: HashSet<Pos> = HashSet::new();
-        let mut flushed_inventories = HashMap::with_capacity(snap.containers.len());
+        let mut mover_positions: HashSet<Pos, PosBuildHasher> =
+            HashSet::with_hasher(PosBuildHasher);
+        let mut flushed_inventories =
+            HashMap::with_capacity_and_hasher(snap.containers.len(), PosBuildHasher);
         for c in &snap.containers {
             let Some(slots) = mc_tick::vanilla::container_slots(&c.block_name) else {
                 continue;
@@ -437,6 +444,7 @@ impl FabricRegionEngine {
         // and enable opt-in 256-cell dirty-page + dirty-comparator tracking!
         sim.discard_recording();
         sim.world_mut().enable_dirty_tracking();
+        let flushed_inv_gen = sim.world().inv_gen();
 
         let mut engine = Self {
             origin: snap.origin,
@@ -458,6 +466,7 @@ impl FabricRegionEngine {
             all_container_positions,
             active_container_positions,
             flushed_inventories,
+            flushed_inv_gen,
             item_palette,
             item_palette_lookup,
             staged_block_deltas: Vec::new(),
@@ -817,6 +826,7 @@ impl FabricRegionEngine {
         for stack in &stacks {
             self.intern_item_id(&stack.id);
         }
+        let was_clean = self.sim.world().inv_gen() == self.flushed_inv_gen;
         self.sim.set_inventory(
             local_pos,
             Inventory {
@@ -826,6 +836,9 @@ impl FabricRegionEngine {
             },
         );
         self.flushed_inventories.insert(local_pos, stacks);
+        if was_clean {
+            self.flushed_inv_gen = self.sim.world().inv_gen();
+        }
         if !self.all_container_positions.contains(&local_pos) {
             self.all_container_positions.push(local_pos);
         }
@@ -996,7 +1009,7 @@ impl FabricRegionEngine {
 
         let mut pages = std::mem::take(&mut self.dirty_pages_scratch);
         pages.clear();
-        let need_full = self.sim.world_mut().drain_dirty_pages(|p| pages.push(p));
+        let need_full = self.sim.drain_dirty_pages(|p| pages.push(p));
 
         let do_full = force_full_sync
             || need_full
@@ -1119,7 +1132,7 @@ impl FabricRegionEngine {
 
         let mut dirty = std::mem::take(&mut self.dirty_comps_scratch);
         dirty.clear();
-        self.sim.world_mut().drain_dirty_comparators(&mut dirty);
+        self.sim.drain_dirty_comparators(&mut dirty);
 
         if skip_comps {
             if !dirty.is_empty() {
@@ -1188,11 +1201,17 @@ impl FabricRegionEngine {
     }
 
     fn drain_inventory_deltas_packed_into(&mut self, out: &mut Vec<i32>) {
+        let cur_inv_gen = self.sim.world().inv_gen();
+        let has_carts = !self.sim.minecarts().is_empty();
+        if cur_inv_gen == self.flushed_inv_gen && !has_carts {
+            return;
+        }
+        self.flushed_inv_gen = cur_inv_gen;
         for i in 0..self.active_container_positions.len() {
             let pos = self.active_container_positions[i];
             self.collect_inventory_delta_packed(pos, out);
         }
-        if !self.sim.minecarts().is_empty() {
+        if has_carts {
             let cart_above: Vec<Pos> = self
                 .sim
                 .minecarts()
@@ -1722,5 +1741,56 @@ mod tests {
         assert_eq!(engine.export_pending_ticks(), vec![(Pos::new(0, 1, 0), 5)]);
         engine.step(2, false);
         assert_eq!(engine.export_pending_ticks(), vec![(Pos::new(0, 1, 0), 3)]);
+    }
+
+    #[test]
+    fn live_compiled_engine_persists_across_repeated_delta_drains() {
+        // 4 repeaters in a ring with an observer watching: stays in LiveCompiled
+        // (not CraneliftJIT due to observer) and must NOT recompile on every drain.
+        let snap = RegionSnapshot {
+            origin: Pos::new(0, 64, 0),
+            size: (6, 2, 4),
+            data_version: 5023,
+            palette: vec![
+                "minecraft:stone".into(),
+                "minecraft:repeater[delay=1,facing=west,locked=false,powered=true]".into(),
+                "minecraft:repeater[delay=1,facing=north,locked=false,powered=false]".into(),
+                "minecraft:repeater[delay=1,facing=east,locked=false,powered=false]".into(),
+                "minecraft:repeater[delay=1,facing=south,locked=false,powered=false]".into(),
+                "minecraft:observer[facing=west,powered=false]".into(),
+            ],
+            blocks: vec![
+                (Pos::new(1, 0, 1), 0),
+                (Pos::new(2, 0, 1), 0),
+                (Pos::new(2, 0, 2), 0),
+                (Pos::new(1, 0, 2), 0),
+                (Pos::new(3, 0, 1), 0),
+                (Pos::new(1, 1, 1), 1),
+                (Pos::new(2, 1, 1), 2),
+                (Pos::new(2, 1, 2), 3),
+                (Pos::new(1, 1, 2), 4),
+                (Pos::new(3, 1, 1), 5),
+            ],
+            block_entities: vec![],
+            comparator_outputs: vec![],
+            containers: vec![],
+            pending_ticks: vec![ScheduledTickSnapshot {
+                pos: Pos::new(1, 1, 1),
+                delay: 2,
+                priority: -2,
+            }],
+            entities: vec![],
+        };
+
+        let mut engine = FabricRegionEngine::from_snapshot(snap).expect("build engine");
+        engine.set_jit_enabled(false);
+        let mut buf = vec![0u8; 4096];
+        for _ in 0..20 {
+            assert_eq!(engine.step_and_write_buffer(1, false, true, false, &mut buf), 0);
+        }
+        let tier = i64::from_ne_bytes(buf[16..24].try_into().unwrap());
+        let compiles = i64::from_ne_bytes(buf[24..32].try_into().unwrap());
+        assert_eq!(tier, ExecutionTier::LiveCompiled as i64);
+        assert_eq!(compiles, 1, "draining deltas must not drop and recompile CompiledTickEngine");
     }
 }

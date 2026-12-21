@@ -175,6 +175,8 @@ impl VanillaRules {
         self.movability_flags = mov;
         let mut pr_table = vec![None; state_count];
         let mut extra = vec![0u8; state_count];
+        let mut analog_kind = vec![0u8; state_count];
+        let mut container_slots_table = vec![0u16; state_count];
         for raw in 0..state_count {
             let id = StateId(raw as u16);
             pr_table[raw] = self.powered_rails.get(&id).copied();
@@ -189,9 +191,29 @@ impl VanillaRules {
                 ef |= 1 << 2;
             }
             extra[raw] = ef;
+            if let Some(&slots) = self.containers.get(&id) {
+                container_slots_table[raw] = slots.min(u32::from(u16::MAX)) as u16;
+            }
+            analog_kind[raw] = if let Some(&lvl) = self.state_analog.get(&id) {
+                lvl.min(15) + 1
+            } else if self.jukeboxes.contains(&id) {
+                20
+            } else if self.crafters.contains(&id) {
+                19
+            } else if self.detector_rails.contains(&id) {
+                21
+            } else if self.lidded_chests.contains(&id) || self.chest_halves.contains_key(&id) {
+                18
+            } else if container_slots_table[raw] > 0 {
+                17
+            } else {
+                0
+            };
         }
         self.powered_rail_table = pr_table;
         self.extra_flags = extra;
+        self.analog_kind = analog_kind;
+        self.container_slots_table = container_slots_table;
         #[cfg(not(feature = "live-wire-plans"))]
         { self.power_info = table; }
         #[cfg(feature = "live-wire-plans")]
@@ -335,6 +357,49 @@ impl VanillaRules {
     ) -> u8 {
         let mut best = 0u8;
         if !self.power_info.is_empty() {
+            let pinfo = self.power_info_slice();
+            if let Some((base, row, layer)) = world.interior_neighbors_base(pos) {
+                let states = world.raw_states();
+                let steps: [(Dir, isize, Dir, u32); 6] = [
+                    (Dir::Down, -layer, Dir::Up, 2),
+                    (Dir::Up, layer, Dir::Down, 1),
+                    (Dir::North, -row, Dir::South, 4),
+                    (Dir::South, row, Dir::North, 3),
+                    (Dir::West, -1, Dir::East, 6),
+                    (Dir::East, 1, Dir::West, 5),
+                ];
+                let mask = if with_wires {
+                    INFO_STRONG_POWERED | INFO_LIT_WIRE
+                } else {
+                    INFO_STRONG_POWERED
+                };
+                for &(dir, step, toward, tc) in &steps {
+                    let state = states[base.wrapping_add_signed(step)];
+                    let info = pinfo.get(state.raw() as usize).copied().unwrap_or(0);
+                    if info & mask == 0 {
+                        continue;
+                    }
+                    if (with_wires && (info & INFO_LIT_WIRE != 0))
+                        || (((info >> SHIFT_STRONG_INTO) & 7) == tc)
+                    {
+                        let strong = self.emitted_info(
+                            world,
+                            outs,
+                            pos.offset(dir),
+                            info,
+                            toward,
+                            with_wires,
+                        );
+                        if strong > best {
+                            best = strong;
+                            if best == 15 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                return best;
+            }
             for (dir, state) in crate::pos::ALL_DIRS.into_iter().zip(world.neighbours(pos)) {
                 if state == StateId::AIR {
                     continue;
@@ -404,6 +469,16 @@ impl VanillaRules {
     }
 
     pub(super) fn block_signal_cursor(&self, world: &World, outs: &crate::behaviour::ComparatorOutputs, pos: Pos) -> Option<u8> {
+        self.block_signal_cursor_masked(world, outs, pos, 0x3F)
+    }
+
+    pub(super) fn block_signal_cursor_masked(
+        &self,
+        world: &World,
+        outs: &crate::behaviour::ComparatorOutputs,
+        pos: Pos,
+        dir_mask: u8,
+    ) -> Option<u8> {
         let reader = world.local_reader(pos)?;
         if !self.power_info.is_empty() {
             let pinfo = self.power_info_slice();
@@ -425,7 +500,11 @@ impl VanillaRules {
                 (Dir::West, -1, 6),
                 (Dir::East, 1, 5),
             ];
-            for &(dir, step, toward_code) in &steps {
+            let mut m = dir_mask & 0x3F;
+            while m != 0 {
+                let fi = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let (dir, step, toward_code) = steps[fi];
                 let n_idx = base.wrapping_add_signed(step);
                 let state = states[n_idx];
                 let info = pinfo.get(state.raw() as usize).copied().unwrap_or(0);
@@ -526,7 +605,7 @@ impl VanillaRules {
     /// Why `pos` does or does not power `toward` — a diagnostic for tracing a
     /// dust level back to its source.
     pub fn explain_power(&self, world: &World, pos: Pos, toward: Dir) -> String {
-        let outs = crate::behaviour::ComparatorOutputs::new();
+        let outs = crate::behaviour::ComparatorOutputs::default();
         let state = world.get(pos);
         format!(
             "emitted={} direct_to={} conductor={} => {}",
@@ -944,14 +1023,14 @@ impl crate::wire::WireWorld for Arc<VanillaRules> {
     #[inline]
     fn live_target(&self, world: &mut World, outputs: &crate::behaviour::ComparatorOutputs, pos: Pos) -> Option<u8> {
         let (wire_best, mask, base) = world.live_inputs_with_base(pos, &self.power_info)?;
-        if mask == 0 {
+        if mask == 0 || wire_best == 15 {
             return Some(wire_best);
         }
         let rules_ptr = self.power_info.as_ptr() as usize;
         if let Some(cached) = world.memo_block_signal_get(rules_ptr, base) {
             return Some(wire_best.max(cached));
         }
-        let blk = self.block_signal_cursor(world, outputs, pos)?;
+        let blk = self.block_signal_cursor_masked(world, outputs, pos, mask)?;
         Some(wire_best.max(blk))
     }
 
@@ -1256,16 +1335,68 @@ impl PowerSource for VanillaRules {
         carts: &[crate::minecart::MinecartState],
         pos: Pos,
     ) -> Option<u8> {
-        if let Some((_, signal)) = world.creaking_hearts.get(&pos) {
-            return Some(*signal);
+        if !world.creaking_hearts.is_empty() {
+            if let Some((_, signal)) = world.creaking_hearts.get(&pos) {
+                return Some(*signal);
+            }
+        }
+        let state = world.get(pos);
+        if !self.analog_kind.is_empty() {
+            let raw = state.raw() as usize;
+            let kind = self.analog_kind.get(raw).copied().unwrap_or(0);
+            match kind {
+                0 => return None,
+                1..=16 => return Some(kind - 1),
+                17 => {
+                    // Plain single-block container (barrel, hopper, dropper, dispenser, furnace, shulker).
+                    let rules_ptr = self.power_info.as_ptr() as usize;
+                    let memo_slot = world.memo_analog_get(rules_ptr, pos, state);
+                    if let Some((_, Some(cached))) = memo_slot {
+                        return Some(cached);
+                    }
+                    let slots = u32::from(self.container_slots_table[raw]);
+                    let sig = match inventories.get(&pos) {
+                        None => 0,
+                        Some(inv) if inv.stacks.is_empty() => 0,
+                        Some(inv) => {
+                            let mut fullness = 0.0f32;
+                            for stack in &inv.stacks {
+                                fullness += f32::from(stack.count) / f32::from(max_stack(&stack.id));
+                            }
+                            crate::inventory::analog_from(fullness, slots)
+                        }
+                    };
+                    if let Some((idx, _)) = memo_slot {
+                        world.memo_analog_put(rules_ptr, idx, state, sig);
+                    }
+                    return Some(sig);
+                }
+                19 => {
+                    return Some(
+                        inventories
+                            .get(&pos)
+                            .map_or(0, crate::inventory::Inventory::crafter_signal),
+                    );
+                }
+                20 => {
+                    return Some(
+                        inventories
+                            .get(&pos)
+                            .and_then(|inv| inv.stacks.first())
+                            .and_then(|disc| crate::components::jukebox_song(&disc.id))
+                            .map_or(0, |(strength, _)| strength),
+                    );
+                }
+                _ => {} // 18 (chest) and 21 (detector rail) fall through below.
+            }
         }
         // State-derived reads first: a composter's level is its signal.
-        if let Some(level) = self.state_analog.get(&world.get(pos)) {
+        if let Some(level) = self.state_analog.get(&state) {
             return Some(*level);
         }
         // JukeboxBlock.getAnalogOutputSignal depends on the disc, even
         // after playback ends. Ordinary container fullness does not apply.
-        if self.jukeboxes.contains(&world.get(pos)) {
+        if self.jukeboxes.contains(&state) {
             return Some(
                 inventories
                     .get(&pos)
@@ -1274,7 +1405,7 @@ impl PowerSource for VanillaRules {
                     .map_or(0, |(strength, _)| strength),
             );
         }
-        if self.crafters.contains(&world.get(pos)) {
+        if self.crafters.contains(&state) {
             return Some(
                 inventories
                     .get(&pos)
@@ -1285,7 +1416,7 @@ impl PowerSource for VanillaRules {
         // detector rail reads the fullness of the first container cart in
         // the rail's search box — the cell, inset 0.2 on the horizontals and
         // 0.8 tall (`getSearchShape`). A rail with no cart reads 0.
-        if self.detector_rails.contains(&world.get(pos)) {
+        if self.detector_rails.contains(&state) {
             let (bmin, bmax) = (
                 [
                     f64::from(pos.x) + 0.2,
@@ -1375,6 +1506,11 @@ impl PowerSource for VanillaRules {
     fn container_segments(&self, world: &World, pos: Pos) -> Option<Vec<(Pos, u32)>> {
         let (segs, len) = self.container_segments_inline(world, pos)?;
         Some(segs[..len].to_vec())
+    }
+
+    #[inline]
+    fn container_segments_fast(&self, world: &World, pos: Pos) -> Option<([(Pos, u32); 2], usize)> {
+        self.container_segments_inline(world, pos)
     }
 
     #[inline]
@@ -1938,6 +2074,11 @@ impl PowerSource for Arc<VanillaRules> {
 
     fn container_segments(&self, world: &World, pos: Pos) -> Option<Vec<(Pos, u32)>> {
         <VanillaRules as PowerSource>::container_segments(self.as_ref(), world, pos)
+    }
+
+    #[inline]
+    fn container_segments_fast(&self, world: &World, pos: Pos) -> Option<([(Pos, u32); 2], usize)> {
+        <VanillaRules as PowerSource>::container_segments_fast(self.as_ref(), world, pos)
     }
 
     #[inline]

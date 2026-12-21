@@ -11,8 +11,10 @@ use crate::pos::{Bounds, Dir, Pos};
 use crate::state::StateId;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-const MEMO_SLOTS: usize = 256;
+const MEMO_SLOTS: usize = 1024;
 const MEMO_MASK: usize = MEMO_SLOTS - 1;
+const ANALOG_MEMO_SLOTS: usize = 4096;
+const ANALOG_MEMO_MASK: usize = ANALOG_MEMO_SLOTS - 1;
 const GEN_MASK: u64 = 0x0FFF_FFFF;
 
 /// Generation-stamped L1-resident direct-mapped memo tables for pure read-only
@@ -28,6 +30,8 @@ struct SignalMemo {
     block_signal: Box<[AtomicU64; MEMO_SLOTS]>,
     /// Entry layout: `(powered: u1) << 60 | (gen28: u28) << 32 | ((world_idx << 3) | facing)`.
     piston_powered: Box<[AtomicU64; MEMO_SLOTS]>,
+    /// Entry layout: `(signal: u4) << 60 | (inv_gen: u19) << 41 | (state: u16) << 25 | (world_idx: u25)`.
+    analog_signal: Box<[AtomicU64; ANALOG_MEMO_SLOTS]>,
 }
 
 impl Default for SignalMemo {
@@ -36,6 +40,7 @@ impl Default for SignalMemo {
             rules_ptr: AtomicUsize::new(0),
             block_signal: Box::new(std::array::from_fn(|_| AtomicU64::new(0))),
             piston_powered: Box::new(std::array::from_fn(|_| AtomicU64::new(0))),
+            analog_signal: Box::new(std::array::from_fn(|_| AtomicU64::new(0))),
         }
     }
 }
@@ -63,6 +68,12 @@ impl SignalMemo {
 
     fn clear_piston(&self) {
         for slot in self.piston_powered.iter() {
+            slot.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn clear_analog(&self) {
+        for slot in self.analog_signal.iter() {
             slot.store(0, Ordering::Relaxed);
         }
     }
@@ -99,15 +110,17 @@ pub struct World {
     state_gen: u64,
     /// Monotonic generation bumped on every mutation *except* wire-power-only writes.
     non_wire_gen: u64,
+    /// Monotonic generation bumped whenever any container inventory mutates.
+    inv_gen: u64,
     memo: SignalMemo,
     /// Mirrors `Simulation::upd_log.is_some()` so handlers running inside a
     /// `TickCtx::drain()` still know when delivered updates are being recorded.
     pub(crate) recording_updates: bool,
     /// Remaining playback ticks, counted in block-entity order. Part of the
     /// checkpoint even when two jukeboxes have identical block states.
-    pub(crate) jukebox_ticks: std::collections::HashMap<Pos, u32>,
+    pub(crate) jukebox_ticks: std::collections::HashMap<Pos, u32, crate::pos::PosBuildHasher>,
     /// Linked entity id and cached comparator strength at each awake heart.
-    pub(crate) creaking_hearts: std::collections::HashMap<Pos, (u32, u8)>,
+    pub(crate) creaking_hearts: std::collections::HashMap<Pos, (u32, u8), crate::pos::PosBuildHasher>,
     /// Ceiling on [`World::grow_to_include`]; see [`DEFAULT_GROWTH_LIMIT`].
     growth_limit: u64,
     /// Optional 256-cell dirty-page bitset (`1` bit per 256 flat `states` cells)
@@ -120,6 +133,11 @@ pub struct World {
     /// Positions whose `comparator_out` changed since the last drain (populated
     /// only when dirty tracking is enabled).
     dirty_comparators: Vec<Pos>,
+    /// Temporary tracking used during hybrid compiled-boundary passes to verify
+    /// whether a dynamic boundary mutated only topology-preserving blocks/inventories.
+    hybrid_tracking: bool,
+    hybrid_changed_blocks: Vec<(Pos, StateId, StateId)>,
+    hybrid_dirty_invs: Vec<Pos>,
 }
 
 impl PartialEq for World {
@@ -189,6 +207,7 @@ impl World {
             states: vec![StateId::AIR; bounds.volume() as usize],
             state_gen: 1,
             non_wire_gen: 1,
+            inv_gen: 1,
             memo: SignalMemo::default(),
             recording_updates: false,
             growth_limit: DEFAULT_GROWTH_LIMIT,
@@ -197,6 +216,9 @@ impl World {
             dirty_pages: Vec::new(),
             dirty_full_rescan: false,
             dirty_comparators: Vec::new(),
+            hybrid_tracking: false,
+            hybrid_changed_blocks: Vec::new(),
+            hybrid_dirty_invs: Vec::new(),
         }
     }
 
@@ -283,7 +305,7 @@ impl World {
     }
 
     #[inline(always)]
-    fn bump_state_gen(&mut self) {
+    pub(crate) fn bump_state_gen(&mut self) {
         self.state_gen = self.state_gen.wrapping_add(1);
         if (self.state_gen & GEN_MASK) == 0 {
             self.state_gen = 1;
@@ -308,13 +330,95 @@ impl World {
         self.bump_non_wire_gen();
     }
 
+    /// Invalidate cached container analog signals after any inventory write.
+    #[inline(always)]
+    pub(crate) fn bump_inv_gen(&mut self) {
+        self.inv_gen = self.inv_gen.wrapping_add(1);
+        if (self.inv_gen & 0x7_FFFF) == 0 {
+            self.inv_gen = 1;
+            self.memo.clear_analog();
+        }
+    }
+
+    /// Invalidate cached analog signals and record the mutated container position
+    /// when hybrid boundary tracking is active.
+    #[inline(always)]
+    pub(crate) fn bump_inv_gen_at(&mut self, pos: Pos) {
+        self.bump_inv_gen();
+        if self.hybrid_tracking {
+            self.hybrid_dirty_invs.push(pos);
+        }
+    }
+
+    #[cfg(feature = "live-wire-plans")]
+    #[inline]
+    pub(crate) fn begin_hybrid_tracking(&mut self) {
+        self.hybrid_tracking = true;
+        self.hybrid_changed_blocks.clear();
+        self.hybrid_dirty_invs.clear();
+    }
+
+    #[cfg(feature = "live-wire-plans")]
+    #[inline]
+    pub(crate) fn end_hybrid_tracking(
+        &mut self,
+        changed_blocks: &mut Vec<(Pos, StateId, StateId)>,
+        dirty_invs: &mut Vec<Pos>,
+    ) {
+        self.hybrid_tracking = false;
+        changed_blocks.clear();
+        changed_blocks.append(&mut self.hybrid_changed_blocks);
+        dirty_invs.clear();
+        dirty_invs.append(&mut self.hybrid_dirty_invs);
+    }
+
     #[inline(always)]
     fn ensure_memo_rules(&self, rules_ptr: usize) {
         if self.memo.rules_ptr.load(Ordering::Relaxed) != rules_ptr {
             self.memo.clear_block_signal();
             self.memo.clear_piston();
+            self.memo.clear_analog();
             self.memo.rules_ptr.store(rules_ptr, Ordering::Relaxed);
         }
+    }
+
+    /// Cache key for plain single-block containers (barrels, hoppers, furnaces,
+    /// droppers, dispensers, shulkers): depends ONLY on `(inv_gen, world_idx, state)`,
+    /// NEVER invalidated by unrelated repeater/comparator/wire ticks.
+    #[inline(always)]
+    pub(crate) fn memo_analog_get(
+        &self,
+        rules_ptr: usize,
+        pos: Pos,
+        state: StateId,
+    ) -> Option<(usize, Option<u8>)> {
+        let idx = self.index(pos)?;
+        if idx >= (1usize << 25) {
+            return None;
+        }
+        self.ensure_memo_rules(rules_ptr);
+        let gen = self.inv_gen & 0x7_FFFF;
+        let tag = (gen << 41) | (u64::from(state.raw()) << 25) | (idx as u64);
+        let slot = (idx.wrapping_mul(0x9E37_79B9) >> 20) & ANALOG_MEMO_MASK;
+        let raw = self.memo.analog_signal[slot].load(Ordering::Relaxed);
+        if (raw & 0x0FFF_FFFF_FFFF_FFFF) == tag {
+            Some((idx, Some((raw >> 60) as u8)))
+        } else {
+            Some((idx, None))
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn memo_analog_put(&self, rules_ptr: usize, world_idx: usize, state: StateId, val: u8) {
+        if world_idx >= (1usize << 25) {
+            return;
+        }
+        self.ensure_memo_rules(rules_ptr);
+        let gen = self.inv_gen & 0x7_FFFF;
+        let tag = (gen << 41) | (u64::from(state.raw()) << 25) | (world_idx as u64);
+        let slot = (world_idx.wrapping_mul(0x9E37_79B9) >> 20) & ANALOG_MEMO_MASK;
+        let packed = (u64::from(val & 15) << 60) | tag;
+        self.memo.analog_signal[slot].store(packed, Ordering::Relaxed);
     }
 
     #[inline(always)]
@@ -324,7 +428,7 @@ impl World {
         }
         self.ensure_memo_rules(rules_ptr);
         let key = world_idx as u64;
-        let slot = ((world_idx ^ (world_idx >> 8) ^ (world_idx >> 16)) & MEMO_MASK) as usize;
+        let slot = (world_idx.wrapping_mul(0x9E37_79B9) >> 22) & MEMO_MASK;
         let expected = ((self.non_wire_gen & GEN_MASK) << 32) | key;
         let raw = self.memo.block_signal[slot].load(Ordering::Relaxed);
         if (raw & 0x0FFF_FFFF_FFFF_FFFF) == expected {
@@ -341,7 +445,7 @@ impl World {
         }
         self.ensure_memo_rules(rules_ptr);
         let key = world_idx as u64;
-        let slot = ((world_idx ^ (world_idx >> 8) ^ (world_idx >> 16)) & MEMO_MASK) as usize;
+        let slot = (world_idx.wrapping_mul(0x9E37_79B9) >> 22) & MEMO_MASK;
         let packed = (u64::from(val & 15) << 60) | ((self.non_wire_gen & GEN_MASK) << 32) | key;
         self.memo.block_signal[slot].store(packed, Ordering::Relaxed);
     }
@@ -566,6 +670,12 @@ impl World {
         self.state_gen
     }
 
+    /// Monotonic generation counter bumped whenever any container inventory mutates.
+    #[inline]
+    pub fn inv_gen(&self) -> u64 {
+        self.inv_gen
+    }
+
     /// Contiguous row slice covering `(x0..x0 + len, y, z)` when entirely within bounds.
     #[inline]
     pub fn row_slice(&self, x0: i32, y: i32, z: i32, len: usize) -> Option<&[StateId]> {
@@ -658,6 +768,9 @@ impl World {
         let previous = self.states[index];
         self.states[index] = state;
         if previous != state {
+            if self.hybrid_tracking {
+                self.hybrid_changed_blocks.push((pos, previous, state));
+            }
             self.mark_dirty_index(index);
             self.bump_gen();
             #[cfg(feature = "live-wire-plans")]
@@ -681,6 +794,9 @@ impl World {
                 return None;
             }
             self.states[index] = state;
+            if self.hybrid_tracking {
+                self.hybrid_changed_blocks.push((pos, previous, state));
+            }
             self.mark_dirty_index(index);
             self.bump_gen();
             #[cfg(feature = "live-wire-plans")]
@@ -699,6 +815,9 @@ impl World {
             return None;
         }
         self.states[index] = state;
+        if self.hybrid_tracking {
+            self.hybrid_changed_blocks.push((pos, previous, state));
+        }
         self.mark_dirty_index(index);
         self.bump_gen();
         #[cfg(feature = "live-wire-plans")]
@@ -720,6 +839,9 @@ impl World {
             return None;
         }
         self.states[index] = state;
+        if self.hybrid_tracking {
+            self.hybrid_changed_blocks.push((pos, previous, state));
+        }
         self.mark_dirty_index(index);
         self.bump_state_gen();
         #[cfg(feature = "live-wire-plans")]
@@ -816,9 +938,29 @@ impl World {
 
     #[cfg(feature = "live-wire-plans")]
     #[inline]
+    pub(crate) fn is_hybrid_tracking(&self) -> bool {
+        self.hybrid_tracking
+    }
+
+    #[cfg(feature = "live-wire-plans")]
+    #[inline]
     pub(crate) fn raw_states_and_dirty_mut(&mut self) -> (&mut [StateId], &mut [u64], &mut Vec<Pos>) {
         self.bump_gen();
         (&mut self.states, &mut self.dirty_pages, &mut self.dirty_comparators)
+    }
+
+    /// Mutable access to raw states and dirty page bitmap for wire power-only
+    /// updates. Caller must call `bump_state_gen()` if any cell actually changes.
+    #[cfg(feature = "live-wire-plans")]
+    #[inline]
+    pub(crate) fn raw_states_and_dirty_wire_mut(&mut self) -> (&mut [StateId], &mut [u64]) {
+        (&mut self.states, &mut self.dirty_pages)
+    }
+
+    #[cfg(feature = "live-wire-plans")]
+    #[inline(always)]
+    pub(crate) fn wire_net_is_exact_fallback(&mut self, base: usize) -> bool {
+        self.wire_nets.is_exact_fallback(base)
     }
 
     #[cfg(feature = "live-wire-plans")]

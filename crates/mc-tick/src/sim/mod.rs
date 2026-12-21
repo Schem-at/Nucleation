@@ -291,9 +291,9 @@ pub struct Checkpoint {
     events: EventQueue,
     moves: Vec<PendingMove>,
     toggles: Vec<(Pos, u64)>,
-    comparator_out: std::collections::HashMap<Pos, u8>,
-    inventories: std::collections::HashMap<Pos, crate::inventory::Inventory>,
-    hopper_state: std::collections::HashMap<Pos, crate::behaviour::HopperState>,
+    comparator_out: crate::behaviour::ComparatorOutputs,
+    inventories: crate::inventory::InventoryMap,
+    hopper_state: crate::behaviour::HopperMap,
     command_powered: std::collections::HashMap<Pos, bool>,
     item_entities: crate::entity::ItemEntities,
     minecarts: Vec<crate::minecart::MinecartState>,
@@ -336,13 +336,13 @@ pub struct Simulation {
     /// Torch toggle history for burnout, pruned as it ages out.
     toggles: Vec<(Pos, u64)>,
     /// Stored comparator output strengths; vanilla's ComparatorBlockEntity.
-    comparator_out: std::collections::HashMap<Pos, u8>,
+    comparator_out: crate::behaviour::ComparatorOutputs,
     /// Container contents by position; vanilla's inventory block entities.
-    inventories: std::collections::HashMap<Pos, crate::inventory::Inventory>,
+    inventories: crate::inventory::InventoryMap,
     /// Every position holding a block entity, contents modelled or not.
-    block_entities: std::collections::HashSet<Pos>,
+    block_entities: std::collections::HashSet<Pos, crate::pos::PosBuildHasher>,
     /// Per-hopper cooldown and tick bookkeeping.
-    hopper_state: std::collections::HashMap<Pos, crate::behaviour::HopperState>,
+    hopper_state: crate::behaviour::HopperMap,
     /// Command-block programs by position — see [`Simulation::set_command`].
     commands: std::collections::HashMap<Pos, crate::behaviour::CommandProgram>,
     /// Command blocks' last-seen powered flags, for rising-edge detection.
@@ -517,6 +517,19 @@ pub struct Simulation {
     /// Total times the simulation compiled or re-entered compiled execution.
     #[cfg(feature = "live-wire-plans")]
     compiled_tick_compiles: u64,
+    /// True when all block-entity tickers (hoppers) are proven idle so compiled
+    /// ticks skip `Phase::BlockEntities` in O(1).
+    #[cfg(feature = "live-wire-plans")]
+    compiled_hoppers_idle: bool,
+    /// True when the most recent compiled graph had >4096 nodes, so piston
+    /// bursts use a longer recompile cooldown instead of thrashing.
+    #[cfg(feature = "live-wire-plans")]
+    compiled_tick_large: bool,
+    /// Scratch buffers for hybrid compiled-boundary tracking (zero alloc).
+    #[cfg(feature = "live-wire-plans")]
+    hybrid_changed_scratch: Vec<(Pos, StateId, StateId)>,
+    #[cfg(feature = "live-wire-plans")]
+    hybrid_invs_scratch: Vec<Pos>,
     /// Positions previously toggled via `place_block` (redstone_block <-> inert)
     /// storing `(off_state, on_state)` so `CompiledTickEngine` compiles them as
     /// dynamic `ExternalSource` nodes.
@@ -539,9 +552,9 @@ impl Simulation {
             events: EventQueue::new(),
             moves: Vec::new(),
             toggles: Vec::new(),
-            comparator_out: std::collections::HashMap::new(),
-            inventories: std::collections::HashMap::new(),
-            hopper_state: std::collections::HashMap::new(),
+            comparator_out: Default::default(),
+            inventories: Default::default(),
+            hopper_state: Default::default(),
             command_powered: std::collections::HashMap::new(),
             item_entities: crate::entity::ItemEntities::default(),
             minecarts: Vec::new(),
@@ -553,7 +566,7 @@ impl Simulation {
             players: std::collections::HashMap::new(),
         };
         Self {
-            block_entities: std::collections::HashSet::new(),
+            block_entities: std::collections::HashSet::with_hasher(crate::pos::PosBuildHasher),
             registry: StateRegistry::new(),
             world,
             ticks: TickQueue::new(),
@@ -566,9 +579,9 @@ impl Simulation {
             moves: Vec::new(),
             moving_phase_scratch: MovingPhaseScratch::default(),
             toggles: Vec::new(),
-            comparator_out: std::collections::HashMap::new(),
-            inventories: std::collections::HashMap::new(),
-            hopper_state: std::collections::HashMap::new(),
+            comparator_out: Default::default(),
+            inventories: Default::default(),
+            hopper_state: Default::default(),
             commands: std::collections::HashMap::new(),
             command_powered: std::collections::HashMap::new(),
             random_tick_speed: 0,
@@ -625,6 +638,14 @@ impl Simulation {
             compiled_tick_clean_ticks: 0,
             #[cfg(feature = "live-wire-plans")]
             compiled_tick_compiles: 0,
+            #[cfg(feature = "live-wire-plans")]
+            compiled_hoppers_idle: false,
+            #[cfg(feature = "live-wire-plans")]
+            compiled_tick_large: false,
+            #[cfg(feature = "live-wire-plans")]
+            hybrid_changed_scratch: Vec::new(),
+            #[cfg(feature = "live-wire-plans")]
+            hybrid_invs_scratch: Vec::new(),
             #[cfg(feature = "live-wire-plans")]
             compiled_dynamic_sources: std::collections::HashMap::with_hasher(
                 crate::pos::PosBuildHasher,
@@ -861,7 +882,12 @@ impl Simulation {
     pub fn pending_ticks(&self) -> Vec<(u64, Pos)> {
         #[cfg(feature = "live-wire-plans")]
         if let Some(eng) = &self.compiled_tick {
-            return eng.pending_ticks();
+            let mut out = eng.pending_ticks();
+            if !self.ticks.is_empty() {
+                out.extend(self.ticks.pending());
+                out.sort_by_key(|&(t, _)| t);
+            }
+            return out;
         }
         self.ticks.pending()
     }
@@ -973,6 +999,18 @@ impl Simulation {
         #[cfg(feature = "live-wire-plans")]
         self.flush_and_drop_compiled();
         &mut self.world
+    }
+
+    /// Drain dirty 256-cell page indices from [`World`] without dropping an
+    /// active live-compiled tick engine.
+    pub fn drain_dirty_pages(&mut self, visit: impl FnMut(usize)) -> bool {
+        self.world.drain_dirty_pages(visit)
+    }
+
+    /// Drain dirty comparator positions from [`World`] without dropping an
+    /// active live-compiled tick engine.
+    pub fn drain_dirty_comparators(&mut self, out: &mut Vec<Pos>) {
+        self.world.drain_dirty_comparators(out);
     }
 
     /// The state registry.
@@ -1096,6 +1134,7 @@ impl Simulation {
         }
         self.block_entities.insert(pos);
         self.inventories.insert(pos, inventory);
+        self.world.bump_inv_gen();
     }
 
     /// The container contents at `pos`, if any.

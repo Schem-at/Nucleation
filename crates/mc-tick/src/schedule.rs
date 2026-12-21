@@ -273,6 +273,13 @@ impl TickQueue {
         !self.pending_set.is_empty() && self.pending_set.contains(&pos)
     }
 
+    /// Whether `pos` is already queued in `pending_set` or currently collected
+    /// to run this tick.
+    #[inline]
+    pub fn is_pending_or_running(&self, pos: Pos) -> bool {
+        self.is_pending(pos) || self.will_tick_this_tick(pos)
+    }
+
     /// `LevelTicks.willTickThisTick`: collected for this tick and not yet run.
     #[inline]
     pub fn will_tick_this_tick(&self, pos: Pos) -> bool {
@@ -368,6 +375,82 @@ impl TickQueue {
         self.pending_set.is_empty()
     }
 
+    /// Whether at least one pending tick is due on or before `tick`.
+    #[cfg(feature = "live-wire-plans")]
+    #[inline]
+    pub(crate) fn has_due(&self, tick: u64) -> bool {
+        if self.pending_set.is_empty() {
+            return false;
+        }
+        let mut mask = self.ring_mask;
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if self.ring[slot].0 <= tick {
+                return true;
+            }
+        }
+        self.overflow
+            .first_key_value()
+            .is_some_and(|(&k, _)| k <= tick)
+    }
+
+    /// Remove and return all pending ticks matching `pred`, preserving order.
+    #[cfg(feature = "live-wire-plans")]
+    pub(crate) fn extract_matching(
+        &mut self,
+        mut pred: impl FnMut(Pos) -> bool,
+    ) -> Vec<ScheduledTick> {
+        let mut extracted = Vec::new();
+        if self.pending_set.is_empty() {
+            return extracted;
+        }
+        let mut mask = self.ring_mask;
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let list = &mut self.ring[slot].1;
+            let mut i = 0;
+            while i < list.len() {
+                if pred(list[i].pos) {
+                    let entry = list.remove(i);
+                    self.pending_set.remove(&entry.pos);
+                    extracted.push(entry);
+                } else {
+                    i += 1;
+                }
+            }
+            if list.is_empty() {
+                self.ring_mask &= !(1u64 << slot);
+            }
+        }
+        if !self.overflow.is_empty() {
+            let mut empty_keys = Vec::new();
+            for (&k, list) in &mut self.overflow {
+                let mut i = 0;
+                while i < list.len() {
+                    if pred(list[i].pos) {
+                        let entry = list.remove(i);
+                        self.pending_set.remove(&entry.pos);
+                        extracted.push(entry);
+                    } else {
+                        i += 1;
+                    }
+                }
+                if list.is_empty() {
+                    empty_keys.push(k);
+                }
+            }
+            for k in empty_keys {
+                self.overflow.remove(&k);
+            }
+        }
+        if extracted.len() > 1 {
+            extracted.sort_unstable_by_key(|e| (e.target, e.priority, e.sequence));
+        }
+        extracted
+    }
+
     /// Total scheduled entries.
     #[inline]
     pub fn len(&self) -> usize {
@@ -396,6 +479,7 @@ impl TickQueue {
 
     /// Clear all pending ticks (used after transferring ownership to `CompiledTickEngine`).
     #[cfg(feature = "live-wire-plans")]
+    #[allow(dead_code)]
     pub(crate) fn clear_pending(&mut self) {
         let mut mask = self.ring_mask;
         while mask != 0 {
