@@ -52,6 +52,7 @@ public final class NucleationRegionManager {
         int flushInterval = 1;
         int visualSkipMask = NativeTickBridge.VISUAL_PRESET_ALL;
         int flushBudgetMs = 12;
+        int shaderStyle = NucleationPackServer.STYLE_FIELD;
     }
 
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
@@ -189,6 +190,7 @@ public final class NucleationRegionManager {
         int flushInterval = old.getFlushInterval();
         int visualMask = old.getVisualSkipMask();
         int flushBudgetMs = old.getFlushBudgetMs();
+        int shaderStyle = old.getShaderStyle();
 
         REGIONS.remove(name);
         old.unbind(level);
@@ -203,6 +205,7 @@ public final class NucleationRegionManager {
         fresh.setFlushInterval(flushInterval);
         fresh.setVisualSkipMask(visualMask);
         fresh.setFlushBudgetMs(flushBudgetMs);
+        fresh.setShaderStyle(level, shaderStyle);
         REGIONS.put(name, fresh);
         saveRegions(server);
         return fresh;
@@ -314,6 +317,7 @@ public final class NucleationRegionManager {
             e.flushInterval = r.getFlushInterval();
             e.visualSkipMask = r.getVisualSkipMask();
             e.flushBudgetMs = r.getFlushBudgetMs();
+            e.shaderStyle = r.getShaderStyle();
             list.add(e);
         }
         try {
@@ -374,6 +378,7 @@ public final class NucleationRegionManager {
                 engine.setFlushInterval(e.flushInterval);
                 engine.setVisualSkipMask(e.visualSkipMask);
                 engine.setFlushBudgetMs(e.flushBudgetMs);
+                engine.setShaderStyle(level, e.shaderStyle);
                 REGIONS.put(e.name, engine);
                 restored++;
             } catch (Exception ex) {

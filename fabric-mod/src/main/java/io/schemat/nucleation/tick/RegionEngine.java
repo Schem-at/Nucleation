@@ -181,7 +181,8 @@ public final class RegionEngine {
     private int lastAnnouncedTier = -1;
     private boolean awaitingAutocompileNotice = false;
 
-    // Visual UX: particle outline timer, warp BossBar, and smart flush hint.
+    // Visual UX: particle outline timer, shader field overlay, warp BossBar, and smart flush hint.
+    private final RegionShaderOverlay shaderOverlay;
     private int outlineTicksRemaining = 0;
     private ServerBossEvent warpBossBar = null;
     private UUID warpInitiatorUuid = null;
@@ -222,6 +223,7 @@ public final class RegionEngine {
         this.sizeY = box.getYSpan();
         this.sizeZ = box.getZSpan();
         this.handle = handle;
+        this.shaderOverlay = new RegionShaderOverlay(box);
         syncPalettes(level, Integer.MAX_VALUE, Integer.MAX_VALUE);
     }
 
@@ -713,6 +715,18 @@ public final class RegionEngine {
         return outlineTicksRemaining > 0;
     }
 
+    public int getShaderStyle() {
+        return shaderOverlay.getStyle();
+    }
+
+    public String getShaderStyleName() {
+        return shaderOverlay.getStyleName();
+    }
+
+    public void setShaderStyle(ServerLevel level, int style) {
+        shaderOverlay.setStyle(style, level);
+    }
+
     public boolean isWarpActive() {
         return activeWarp;
     }
@@ -994,6 +1008,7 @@ public final class RegionEngine {
         }
         serverTickCounter++;
         tickOutlineParticles(level);
+        shaderOverlay.tick(level, lastStats.tier(), activeWarp, paused);
         updateWarpBossBar(level);
 
         // Flush any queued external player / WorldEdit edits in one single batch!
@@ -1299,6 +1314,7 @@ public final class RegionEngine {
     public void unbind(ServerLevel level) {
         closed = true;
         clearWarpBossBar();
+        shaderOverlay.destroy(level);
         if (keepLoaded && level != null) {
             applyChunkForceLoad(level, false);
             keepLoaded = false;

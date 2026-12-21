@@ -82,6 +82,29 @@ public final class NucleationCommand {
                         .executes(ctx -> toggleHud(ctx, null))
                         .then(Commands.argument("enabled", BoolArgumentType.bool())
                                 .executes(ctx -> toggleHud(ctx, BoolArgumentType.getBool(ctx, "enabled")))))
+                .then(Commands.literal("shader")
+                        .then(Commands.literal("field")
+                                .executes(ctx -> setShaderStyle(ctx, NucleationPackServer.STYLE_FIELD, null))
+                                .then(Commands.argument("name", StringArgumentType.word())
+                                        .suggests(REGION_SUGGESTIONS)
+                                        .executes(ctx -> setShaderStyle(ctx, NucleationPackServer.STYLE_FIELD, StringArgumentType.getString(ctx, "name")))))
+                        .then(Commands.literal("frame")
+                                .executes(ctx -> setShaderStyle(ctx, NucleationPackServer.STYLE_FRAME, null))
+                                .then(Commands.argument("name", StringArgumentType.word())
+                                        .suggests(REGION_SUGGESTIONS)
+                                        .executes(ctx -> setShaderStyle(ctx, NucleationPackServer.STYLE_FRAME, StringArgumentType.getString(ctx, "name")))))
+                        .then(Commands.literal("grid")
+                                .executes(ctx -> setShaderStyle(ctx, NucleationPackServer.STYLE_GRID, null))
+                                .then(Commands.argument("name", StringArgumentType.word())
+                                        .suggests(REGION_SUGGESTIONS)
+                                        .executes(ctx -> setShaderStyle(ctx, NucleationPackServer.STYLE_GRID, StringArgumentType.getString(ctx, "name")))))
+                        .then(Commands.literal("off")
+                                .executes(ctx -> setShaderStyle(ctx, NucleationPackServer.STYLE_OFF, null))
+                                .then(Commands.argument("name", StringArgumentType.word())
+                                        .suggests(REGION_SUGGESTIONS)
+                                        .executes(ctx -> setShaderStyle(ctx, NucleationPackServer.STYLE_OFF, StringArgumentType.getString(ctx, "name")))))
+                        .then(Commands.literal("pack")
+                                .executes(NucleationCommand::pushShaderPack)))
                 .then(Commands.literal("outline")
                         .executes(ctx -> outline(ctx, 10, null))
                         .then(Commands.argument("seconds", IntegerArgumentType.integer(1, 300))
@@ -488,12 +511,58 @@ public final class NucleationCommand {
                 .append(Component.literal(" "))
                 .append(button("Outline", "/nuc outline 15 " + n, "Show 3D tier-colored particle boundary (15s)", ChatFormatting.LIGHT_PURPLE))
                 .append(Component.literal(" "))
+                .append(button(
+                        "Shader:" + r.getShaderStyleName(),
+                        "/nuc shader " + nextShaderStyle(r.getShaderStyle()) + " " + n,
+                        "Cycle GLSL containment shader (field -> frame -> grid -> off)",
+                        ChatFormatting.AQUA
+                ))
+                .append(Component.literal(" "))
                 .append(button("HUD", "/nuc hud", "Toggle live ActionBar HUD", ChatFormatting.YELLOW))
                 .append(Component.literal(" "))
                 .append(button("Unbind", "/nuc unbind " + n, "Sync and return region to vanilla", ChatFormatting.RED));
 
         src.sendSuccess(() -> row1, false);
         src.sendSuccess(() -> row2, false);
+    }
+
+    private static String nextShaderStyle(int current) {
+        return switch (current) {
+            case NucleationPackServer.STYLE_FIELD -> "frame";
+            case NucleationPackServer.STYLE_FRAME -> "grid";
+            case NucleationPackServer.STYLE_GRID -> "off";
+            default -> "field";
+        };
+    }
+
+    private static int setShaderStyle(CommandContext<CommandSourceStack> ctx, int style, String name) {
+        RegionEngine r = resolve(ctx, name);
+        if (r == null) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] No matching region found."));
+            return 0;
+        }
+        ServerLevel level = ctx.getSource().getServer().getLevel(r.getDimension());
+        r.setShaderStyle(level, style);
+        NucleationRegionManager.saveRegions(ctx.getSource().getServer());
+        ctx.getSource().sendSuccess(() -> Component.literal(
+                "[Nucleation] Region '" + r.getName() + "' containment shader set to '" + r.getShaderStyleName() + "'."), false);
+        return 1;
+    }
+
+    private static int pushShaderPack(CommandContext<CommandSourceStack> ctx) {
+        ServerPlayer player = ctx.getSource().getPlayer();
+        if (player == null) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] Only players can receive the shader pack."));
+            return 0;
+        }
+        if (!NucleationPackServer.isReady()) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] Shader pack HTTP server is not running."));
+            return 0;
+        }
+        NucleationPackServer.pushToPlayer(player);
+        ctx.getSource().sendSuccess(() -> Component.literal(
+                "[Nucleation] Pushed shader resource pack (" + NucleationPackServer.getPackUrl() + ")."), false);
+        return 1;
     }
 
     private static int toggleHud(CommandContext<CommandSourceStack> ctx, Boolean explicit) {

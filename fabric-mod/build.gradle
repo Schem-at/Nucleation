@@ -27,6 +27,26 @@ processResources {
     filesMatching('fabric.mod.json') {
         expand 'version': modVersion
     }
+    doLast {
+        def mcJar = configurations.compileClasspath.files.find {
+            it.name.contains("minecraft") && it.name.endsWith(".jar")
+        }
+        if (mcJar != null) {
+            def outDir = new File(destinationDir, "nucleation/base_shaders")
+            outDir.mkdirs()
+            def zip = new java.util.zip.ZipFile(mcJar)
+            try {
+                ["item.vsh", "item.fsh"].each { shaderName ->
+                    def entry = zip.getEntry("assets/minecraft/shaders/core/" + shaderName)
+                    if (entry != null) {
+                        new File(outDir, shaderName).bytes = zip.getInputStream(entry).bytes
+                    }
+                }
+            } finally {
+                zip.close()
+            }
+        }
+    }
 }
 
 tasks.withType(JavaCompile).configureEach {
