@@ -45,9 +45,11 @@ Output JAR: `fabric-mod/build/libs/nucleation-tick-0.1.0.jar`
 | --- | --- |
 | `/nucleation bind [name]` | Bind your current WorldEdit selection (`//pos1` & `//pos2`). |
 | `/nucleation bind <name> <x1 y1 z1> <x2 y2 z2>` | Bind an explicit coordinate box. |
-| `/nucleation rate <N> [name]` | Run `N` engine ticks per server tick (e.g. `50` = 1,000 TPS live). |
-| `/nucleation warp <ticks> [name]` | Burst-warp `ticks` instantly and flush only net block/comparator/inventory deltas. |
-| `/nucleation warp quiescent [maxTicks] [name]` | Warp until the contraption settles (quiescent) and flush net deltas. |
+| `/nucleation rate <N> [name]` | Run `N` engine ticks per server tick (rates `> 8` run on a background async worker so server stays at 20 TPS). |
+| `/nucleation flush <ticks> [name]` | Set visual/map flush interval in server ticks (default `1` = 20 Hz updates to clients and maps). |
+| `/nucleation warp <ticks> [name]` | Non-blocking async warp streaming live 20 Hz block/map updates; announces completion in chat. |
+| `/nucleation warp quiescent [maxTicks] [name]` | Async warp until the contraption settles (quiescent) and flush final net deltas. |
+| `/nucleation stop [name]` | Cancel an active async warp cleanly. |
 | `/nucleation status [name]` | Show execution tier, live TPS, JIT code bytes, compiled plans, and net deltas. |
 | `/nucleation pause [name]` / `/nucleation resume [name]` | Pause or resume region ticking. |
 | `/nucleation jit <true\|false> [name]` | Toggle Tier 2 Cranelift native JIT compilation. |

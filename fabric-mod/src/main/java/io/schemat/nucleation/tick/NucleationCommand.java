@@ -2,6 +2,7 @@ package io.schemat.nucleation.tick;
 
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.arguments.BoolArgumentType;
+import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.arguments.LongArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.context.CommandContext;
@@ -56,6 +57,15 @@ public final class NucleationCommand {
                                                         ctx,
                                                         LongArgumentType.getLong(ctx, "ticksPerServerTick"),
                                                         StringArgumentType.getString(ctx, "name"))))))
+                        .then(Commands.literal("flush")
+                                .then(Commands.argument("serverTickInterval", IntegerArgumentType.integer(1, 200))
+                                        .executes(ctx -> setFlushInterval(
+                                                ctx, IntegerArgumentType.getInteger(ctx, "serverTickInterval"), null))
+                                        .then(Commands.argument("name", StringArgumentType.word())
+                                                .executes(ctx -> setFlushInterval(
+                                                        ctx,
+                                                        IntegerArgumentType.getInteger(ctx, "serverTickInterval"),
+                                                        StringArgumentType.getString(ctx, "name"))))))
                         .then(Commands.literal("warp")
                                 .then(Commands.literal("quiescent")
                                         .executes(ctx -> warp(ctx, 100_000L, true, null))
@@ -75,6 +85,10 @@ public final class NucleationCommand {
                                                         LongArgumentType.getLong(ctx, "ticks"),
                                                         false,
                                                         StringArgumentType.getString(ctx, "name"))))))
+                        .then(Commands.literal("stop")
+                                .executes(ctx -> stopWarp(ctx, null))
+                                .then(Commands.argument("name", StringArgumentType.word())
+                                        .executes(ctx -> stopWarp(ctx, StringArgumentType.getString(ctx, "name")))))
                         .then(Commands.literal("pause")
                                 .executes(ctx -> setPaused(ctx, true, null))
                                 .then(Commands.argument("name", StringArgumentType.word())
@@ -130,7 +144,7 @@ public final class NucleationCommand {
             double ms = (System.nanoTime() - t0) / 1e6;
             ctx.getSource().sendSuccess(() -> Component.literal(String.format(
                     Locale.ROOT,
-                    "[Nucleation] Bound '%s' (%dx%dx%d = %,d cells) in %.1f ms (rate=%d t/gt, JIT=%s).",
+                    "[Nucleation] Bound '%s' (%dx%dx%d = %,d cells + 1-block halo) in %.1f ms (rate=%d t/gt, JIT=%s).",
                     region.getName(),
                     box.getXSpan(), box.getYSpan(), box.getZSpan(),
                     region.getVolume(),
@@ -192,22 +206,29 @@ public final class NucleationCommand {
 
     private static void sendStatus(CommandSourceStack src, RegionEngine r) {
         RegionEngine.StepStats st = r.getLastStats();
-        double ms = st.elapsedNs() / 1e6;
+        double simMs = st.elapsedNs() / 1e6;
+        double flushMs = r.getLastFlushNs() / 1e6;
         double tps = st.elapsedNs() > 0 ? (st.ticksRun() * 1e9 / st.elapsedNs()) : 0.0;
         String refusal = r.getRefusal();
+        String warpInfo = r.isWarpActive()
+                ? String.format(Locale.ROOT, " [WARPING %,d/%,d]",
+                        r.getWarpExecutedTicks(), r.getWarpRequestedTicks())
+                : "";
         src.sendSuccess(() -> Component.literal(String.format(
                 Locale.ROOT,
-                "[Nucleation] '%s' %dx%dx%d | tier=%s | rate=%d t/gt%s | total=%,d t | last=%d t in %.2f ms (%,.0f TPS, %d Δblk) | JIT=%s (%d B) | plans=%d%s",
+                "[Nucleation] '%s' %dx%dx%d | tier=%s | rate=%d t/gt%s%s | flush=every %d gt (%.2f ms, %d Δblk) | total=%,d t | sim=%.2f ms (%,.0f TPS) | JIT=%s (%d B) | plans=%d%s",
                 r.getName(),
                 r.getBox().getXSpan(), r.getBox().getYSpan(), r.getBox().getZSpan(),
                 st.tierName(),
                 r.getRate(),
                 r.isPaused() ? " [PAUSED]" : "",
-                st.totalTicks(),
-                st.ticksRun(),
-                ms,
-                tps,
+                warpInfo,
+                r.getFlushInterval(),
+                flushMs,
                 r.getLastBlockDeltas(),
+                st.totalTicks(),
+                simMs,
+                tps,
                 r.isJitEnabled() ? "on" : "off",
                 st.jitCodeBytes(),
                 st.compiledCompiles(),
@@ -222,10 +243,26 @@ public final class NucleationCommand {
             return 0;
         }
         r.setRate(rate);
+        String mode = rate > 8 ? "async worker" : "inline";
         ctx.getSource().sendSuccess(() -> Component.literal(String.format(
                 Locale.ROOT,
-                "[Nucleation] Region '%s' rate set to %d ticks/server-tick (target %,d TPS).",
-                r.getName(), rate, rate * 20L
+                "[Nucleation] Region '%s' rate set to %d ticks/server-tick (target %,d TPS, %s).",
+                r.getName(), rate, rate * 20L, mode
+        )), true);
+        return 1;
+    }
+
+    private static int setFlushInterval(CommandContext<CommandSourceStack> ctx, int interval, String name) {
+        RegionEngine r = NucleationRegionManager.getSingleOrNamed(name);
+        if (r == null) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] No matching region found."));
+            return 0;
+        }
+        r.setFlushInterval(interval);
+        ctx.getSource().sendSuccess(() -> Component.literal(String.format(
+                Locale.ROOT,
+                "[Nucleation] Region '%s' visual/map flush interval set to every %d server tick(s) (%.1f Hz).",
+                r.getName(), interval, 20.0 / interval
         )), true);
         return 1;
     }
@@ -236,29 +273,32 @@ public final class NucleationCommand {
             ctx.getSource().sendFailure(Component.literal("[Nucleation] No matching region found."));
             return 0;
         }
-        ServerLevel level = ctx.getSource().getServer().getLevel(r.getDimension());
-        if (level == null) {
-            ctx.getSource().sendFailure(Component.literal("[Nucleation] Target dimension not loaded."));
-            return 0;
-        }
-        long t0 = System.nanoTime();
-        RegionEngine.StepStats st = r.stepAndFlush(level, ticks, quiescent);
-        double totalMs = (System.nanoTime() - t0) / 1e6;
-        double simMs = st.elapsedNs() / 1e6;
-        double tps = st.elapsedNs() > 0 ? (st.ticksRun() * 1e9 / st.elapsedNs()) : 0.0;
-        ctx.getSource().sendSuccess(() -> Component.literal(String.format(
+        CommandSourceStack src = ctx.getSource();
+        r.startAsyncWarp(ticks, quiescent, msg -> src.sendSuccess(() -> Component.literal(msg), true));
+        src.sendSuccess(() -> Component.literal(String.format(
                 Locale.ROOT,
-                "[Nucleation] Warped '%s' %,d ticks (%s, tier=%s) in %.2f ms sim / %.2f ms total (%,.0f TPS, %,d net block deltas).",
+                "[Nucleation] Started async warp on '%s' for up to %,d ticks%s (server stays at 20 TPS; /nucleation stop to cancel).",
                 r.getName(),
-                st.ticksRun(),
-                st.stopReasonName(),
-                st.tierName(),
-                simMs,
-                totalMs,
-                tps,
-                r.getLastBlockDeltas()
+                ticks,
+                quiescent ? " (until quiescent)" : ""
         )), true);
         return 1;
+    }
+
+    private static int stopWarp(CommandContext<CommandSourceStack> ctx, String name) {
+        RegionEngine r = NucleationRegionManager.getSingleOrNamed(name);
+        if (r == null) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] No matching region found."));
+            return 0;
+        }
+        if (r.cancelWarp()) {
+            ctx.getSource().sendSuccess(() -> Component.literal(
+                    "[Nucleation] Cancelled active warp on '" + r.getName() + "'."), true);
+            return 1;
+        }
+        ctx.getSource().sendFailure(Component.literal(
+                "[Nucleation] No active warp on '" + r.getName() + "'."));
+        return 0;
     }
 
     private static int setPaused(CommandContext<CommandSourceStack> ctx, boolean paused, String name) {

@@ -1,12 +1,12 @@
 //! JNI entrypoints for `io.schemat.nucleation.tick.NativeTickBridge`.
 //!
-//! All hot per-tick transfers use packed primitive arrays (`jintArray`,
-//! `jlongArray`) to avoid per-block JNI object allocations.
+//! Hot per-tick transfers use a single zero-copy `DirectByteBuffer` call
+//! (`nativeStepIntoBuffer`) to eliminate per-tick JNI array/String allocations.
 
 pub mod engine;
 
 use engine::{ContainerSnapshot, FabricRegionEngine, RegionSnapshot, ScheduledTickSnapshot};
-use jni::objects::{JClass, JIntArray, JLongArray, JObjectArray, JString};
+use jni::objects::{JByteBuffer, JClass, JIntArray, JLongArray, JObjectArray, JString};
 use jni::sys::{jboolean, jdouble, jfloat, jint, jlong, JNI_TRUE};
 use jni::JNIEnv;
 use mc_tick::inventory::ItemStack;
@@ -48,17 +48,6 @@ fn read_int_array(env: &JNIEnv<'_>, arr: &JIntArray<'_>) -> Result<Vec<i32>, Str
 }
 
 /// Create a new `FabricRegionEngine` from packed arrays.
-///
-/// - `originSizeDv`: `[ox, oy, oz, sx, sy, sz, dataVersion]`
-/// - `palette`: distinct block-state descriptors (`BlockStateParser.serialize`)
-/// - `blocks`: packed `[lx, ly, lz, paletteIdx, ...]`
-/// - `blockEntities`: packed `[lx, ly, lz, ...]`
-/// - `comparators`: packed `[lx, ly, lz, outputSignal, ...]`
-/// - `containerHeaders`: packed `[lx, ly, lz, nameIdx, blockedSlotsMask, stackCount, ...]`
-/// - `containerNames`: string table indexed by `nameIdx`
-/// - `containerSlots`: packed `[slot, count, itemIdIdx, ...]`
-/// - `itemNames`: string table indexed by `itemIdIdx`
-/// - `pendingTicks`: packed `[lx, ly, lz, delay, priority, ...]`
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
 pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeCreate<'local>(
@@ -188,6 +177,88 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeDe
     if handle != 0 {
         unsafe {
             drop(Box::from_raw(handle as *mut FabricRegionEngine));
+        }
+    }
+}
+
+/// Zero-copy single-call JNI step + delta drain into a caller-owned `DirectByteBuffer`.
+///
+/// Returns `0` on success, or `> 0` indicating the exact byte capacity required
+/// (deltas stay staged so the caller can grow the buffer and retry with `ticks = 0`).
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeStepIntoBuffer<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    ticks: jlong,
+    stop_on_quiescent: jboolean,
+    drain_deltas: jboolean,
+    out_buffer: JByteBuffer<'local>,
+) -> jint {
+    if handle == 0 {
+        throw_runtime(&mut env, "null engine handle");
+        return -1;
+    }
+    let ptr = match env.get_direct_buffer_address(&out_buffer) {
+        Ok(p) => p,
+        Err(e) => {
+            throw_runtime(&mut env, &format!("get_direct_buffer_address: {e}"));
+            return -1;
+        }
+    };
+    let cap = match env.get_direct_buffer_capacity(&out_buffer) {
+        Ok(c) => c,
+        Err(e) => {
+            throw_runtime(&mut env, &format!("get_direct_buffer_capacity: {e}"));
+            return -1;
+        }
+    };
+    let slice = unsafe { std::slice::from_raw_parts_mut(ptr, cap) };
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    let needed = engine.step_and_write_buffer(
+        ticks.max(0) as u64,
+        stop_on_quiescent == JNI_TRUE,
+        drain_deltas == JNI_TRUE,
+        slice,
+    );
+    needed.min(i32::MAX as usize) as jint
+}
+
+/// Step-only fast path for background worker slices (zero delta draining, zero allocations).
+/// Returns `long[7]`: `[ticksRun, stopReason, tier, compiledCompiles, jitCodeBytes, elapsedNs, totalTicks]`.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeStep<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    ticks: jlong,
+    stop_on_quiescent: jboolean,
+) -> JLongArray<'local> {
+    if handle == 0 {
+        throw_runtime(&mut env, "null engine handle");
+        return JLongArray::default();
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    let stats = engine.step(ticks.max(0) as u64, stop_on_quiescent == JNI_TRUE);
+    let arr_data = [
+        stats.ticks_run as jlong,
+        stats.stop_reason as jlong,
+        stats.tier as jlong,
+        stats.compiled_compiles as jlong,
+        stats.jit_code_bytes as jlong,
+        stats.elapsed_ns as jlong,
+        stats.total_ticks as jlong,
+    ];
+    match env.new_long_array(arr_data.len() as i32) {
+        Ok(out) => {
+            let _ = env.set_long_array_region(&out, 0, &arr_data);
+            out
+        }
+        Err(e) => {
+            throw_runtime(&mut env, &format!("new_long_array: {e}"));
+            JLongArray::default()
         }
     }
 }
@@ -364,96 +435,50 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeAd
     }
 }
 
-/// Step or warp the engine.
-/// Returns `long[7]`: `[ticksRun, stopReason, tier, compiledCompiles, jitCodeBytes, elapsedNs, totalTicks]`.
+/// Sync a player-modified container inventory into native.
 #[no_mangle]
-pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeStep<'local>(
-    mut env: JNIEnv<'local>,
-    _class: JClass<'local>,
-    handle: jlong,
-    ticks: jlong,
-    stop_on_quiescent: jboolean,
-) -> JLongArray<'local> {
-    if handle == 0 {
-        throw_runtime(&mut env, "null engine handle");
-        return JLongArray::default();
-    }
-    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
-    let stats = engine.step(ticks.max(0) as u64, stop_on_quiescent == JNI_TRUE);
-    let arr_data = [
-        stats.ticks_run as jlong,
-        stats.stop_reason as jlong,
-        stats.tier as jlong,
-        stats.compiled_compiles as jlong,
-        stats.jit_code_bytes as jlong,
-        stats.elapsed_ns as jlong,
-        stats.total_ticks as jlong,
-    ];
-    match env.new_long_array(arr_data.len() as i32) {
-        Ok(out) => {
-            let _ = env.set_long_array_region(&out, 0, &arr_data);
-            out
-        }
-        Err(e) => {
-            throw_runtime(&mut env, &format!("new_long_array: {e}"));
-            JLongArray::default()
-        }
-    }
-}
-
-/// Drain deduplicated block deltas: `[lx, ly, lz, stateIdRaw, ...]`.
-#[no_mangle]
-pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeDrainBlockDeltas<
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeSyncContainer<
     'local,
 >(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     handle: jlong,
-) -> JIntArray<'local> {
+    lx: jint,
+    ly: jint,
+    lz: jint,
+    block_name: JString<'local>,
+    blocked_slots: jint,
+    slots_counts: JIntArray<'local>,
+    item_ids: JObjectArray<'local>,
+) {
     if handle == 0 {
-        return JIntArray::default();
+        return;
     }
-    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
-    let deltas = engine.drain_block_deltas();
-    match env.new_int_array(deltas.len() as i32) {
-        Ok(out) => {
-            if !deltas.is_empty() {
-                let _ = env.set_int_array_region(&out, 0, &deltas);
+    let res: Result<(), String> = (|| {
+        let bname: String = env
+            .get_string(&block_name)
+            .map_err(|e| format!("get_string: {e}"))?
+            .into();
+        let sc = read_int_array(&env, &slots_counts)?;
+        let ids = read_string_array(&mut env, &item_ids)?;
+        let mut stacks = Vec::with_capacity(ids.len());
+        for (i, id) in ids.into_iter().enumerate() {
+            if i * 2 + 1 >= sc.len() {
+                break;
             }
-            out
+            stacks.push(ItemStack {
+                slot: sc[i * 2] as u8,
+                count: sc[i * 2 + 1] as u8,
+                id,
+                contents: None,
+            });
         }
-        Err(e) => {
-            throw_runtime(&mut env, &format!("new_int_array: {e}"));
-            JIntArray::default()
-        }
-    }
-}
-
-/// Drain comparator `OutputSignal` deltas: `[lx, ly, lz, signal, ...]`.
-#[no_mangle]
-pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeDrainComparatorDeltas<
-    'local,
->(
-    mut env: JNIEnv<'local>,
-    _class: JClass<'local>,
-    handle: jlong,
-) -> JIntArray<'local> {
-    if handle == 0 {
-        return JIntArray::default();
-    }
-    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
-    let deltas = engine.drain_comparator_deltas();
-    match env.new_int_array(deltas.len() as i32) {
-        Ok(out) => {
-            if !deltas.is_empty() {
-                let _ = env.set_int_array_region(&out, 0, &deltas);
-            }
-            out
-        }
-        Err(e) => {
-            throw_runtime(&mut env, &format!("new_int_array: {e}"));
-            JIntArray::default()
-        }
+        let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+        engine.sync_container(Pos::new(lx, ly, lz), &bname, stacks, blocked_slots as u16)
+    })();
+    if let Err(e) = res {
+        throw_runtime(&mut env, &e);
     }
 }
 
@@ -493,39 +518,7 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeEx
     }
 }
 
-/// Drain inventory slot deltas as a `String[]` formatted `x,y,z,slot,count,item_id`.
-#[no_mangle]
-pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeDrainInventoryDeltas<
-    'local,
->(
-    mut env: JNIEnv<'local>,
-    _class: JClass<'local>,
-    handle: jlong,
-) -> JObjectArray<'local> {
-    if handle == 0 {
-        return JObjectArray::default();
-    }
-    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
-    let deltas = engine.drain_inventory_deltas();
-    let Ok(str_cls) = env.find_class("java/lang/String") else {
-        return JObjectArray::default();
-    };
-    let Ok(out) = env.new_object_array(deltas.len() as i32, str_cls, JString::default()) else {
-        return JObjectArray::default();
-    };
-    for (i, d) in deltas.iter().enumerate() {
-        let line = format!(
-            "{},{},{},{},{},{}",
-            d.pos.x, d.pos.y, d.pos.z, d.slot, d.count, d.item_id
-        );
-        if let Ok(jstr) = env.new_string(&line) {
-            let _ = env.set_object_array_element(&out, i as i32, jstr);
-        }
-    }
-    out
-}
-
-/// Fetch any newly interned palette descriptors starting at `fromIndex`.
+/// Fetch any newly interned block-state palette descriptors starting at `fromIndex`.
 #[no_mangle]
 pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeFetchPaletteSince<
     'local,
@@ -548,6 +541,35 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeFe
     };
     for (i, d) in descs.iter().enumerate() {
         if let Ok(jstr) = env.new_string(d) {
+            let _ = env.set_object_array_element(&out, i as i32, jstr);
+        }
+    }
+    out
+}
+
+/// Fetch any newly interned item IDs starting at `fromIndex`.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeFetchItemPaletteSince<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    from_index: jint,
+) -> JObjectArray<'local> {
+    if handle == 0 {
+        return JObjectArray::default();
+    }
+    let engine = unsafe { &*(handle as *const FabricRegionEngine) };
+    let ids = engine.item_palette_since(from_index.max(0) as usize);
+    let Ok(str_cls) = env.find_class("java/lang/String") else {
+        return JObjectArray::default();
+    };
+    let Ok(out) = env.new_object_array(ids.len() as i32, str_cls, JString::default()) else {
+        return JObjectArray::default();
+    };
+    for (i, id) in ids.iter().enumerate() {
+        if let Ok(jstr) = env.new_string(id) {
             let _ = env.set_object_array_element(&out, i as i32, jstr);
         }
     }
@@ -592,7 +614,7 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeUs
     }
 }
 
-/// Apply an external block edit inside the bound region.
+/// Apply an external block edit inside the bound region or its 1-block boundary halo.
 #[no_mangle]
 pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeSetBlock<'local>(
     mut env: JNIEnv<'local>,

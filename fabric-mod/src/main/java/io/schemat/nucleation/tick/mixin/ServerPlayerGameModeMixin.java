@@ -5,6 +5,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.level.ServerPlayerGameMode;
+import net.minecraft.world.Container;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.item.ItemStack;
@@ -13,6 +14,7 @@ import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.ButtonBlock;
 import net.minecraft.world.level.block.LeverBlock;
 import net.minecraft.world.level.block.NoteBlock;
+import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.BlockHitResult;
 import org.spongepowered.asm.mixin.Mixin;
@@ -22,8 +24,8 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
  * Intercepts player right-clicks on levers, buttons, and note blocks inside
- * a bound region and routes them directly into Nucleation's {@code useBlock}
- * handler so vanilla redstone neighbor cascades never double-fire.
+ * a bound region (routing them immediately to native + playing vanilla sound),
+ * and tracks player-opened containers so inventory/crafter edits sync back cleanly.
  */
 @Mixin(ServerPlayerGameMode.class)
 public abstract class ServerPlayerGameModeMixin {
@@ -46,9 +48,14 @@ public abstract class ServerPlayerGameModeMixin {
         BlockState state = serverLevel.getBlockState(pos);
         Block block = state.getBlock();
         if (block instanceof LeverBlock || block instanceof ButtonBlock || block instanceof NoteBlock) {
-            if (NucleationRegionManager.onPlayerUseBlock(serverLevel, pos)) {
+            if (NucleationRegionManager.onPlayerUseBlock(serverLevel, pos, state)) {
                 cir.setReturnValue(InteractionResult.SUCCESS);
             }
+            return;
+        }
+        BlockEntity be = serverLevel.getBlockEntity(pos);
+        if (be instanceof Container) {
+            NucleationRegionManager.trackPlayerContainer(player, serverLevel, pos);
         }
     }
 }

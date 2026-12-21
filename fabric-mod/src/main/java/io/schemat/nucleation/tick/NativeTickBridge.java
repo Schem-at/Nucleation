@@ -2,6 +2,7 @@ package io.schemat.nucleation.tick;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -12,8 +13,14 @@ import net.fabricmc.loader.api.FabricLoader;
  * JNI bridge to Rust {@code libmc_tick_jni.{so,dylib,dll}} exposing
  * {@code mc-tick} ({@code live-wire-plans} hybrid compiled engine) and
  * {@code mc-tick-jit} (Cranelift native machine-code JIT).
+ *
+ * <p>Hot per-tick transfers go through a single zero-copy
+ * {@link #nativeStepIntoBuffer} call backed by a reusable {@code DirectByteBuffer}.
  */
 public final class NativeTickBridge {
+    /** Fixed 96-byte response header (12 little-endian / native-order i64s). */
+    public static final int BUFFER_HEADER_BYTES = 12 * 8;
+
     private static volatile boolean loaded = false;
     private static volatile String loadError = null;
     private static volatile String loadedFrom = null;
@@ -129,6 +136,27 @@ public final class NativeTickBridge {
 
     public static native void nativeDestroy(long handle);
 
+    /**
+     * Single-call zero-copy step + net-delta drain into {@code outDirectBuffer}.
+     *
+     * @return {@code 0} on success, or {@code > 0} required byte capacity (deltas remain
+     *         staged in-engine so the caller can grow the buffer and retry with {@code ticks = 0}).
+     */
+    public static native int nativeStepIntoBuffer(
+            long handle,
+            long ticks,
+            boolean stopOnQuiescent,
+            boolean drainDeltas,
+            ByteBuffer outDirectBuffer
+    );
+
+    /**
+     * Step-only call for background worker slices (no delta draining).
+     * Returns {@code long[7]}:
+     * {@code [ticksRun, stopReason, tier, compiledCompiles, jitCodeBytes, elapsedNs, totalTicks]}.
+     */
+    public static native long[] nativeStep(long handle, long ticks, boolean stopOnQuiescent);
+
     public static native void nativeAddArrow(
             long handle,
             double x, double y, double z,
@@ -163,31 +191,29 @@ public final class NativeTickBridge {
             int pickupDelay, int age, boolean onGround
     );
 
-    /**
-     * Returns {@code long[7]}:
-     * {@code [ticksRun, stopReason, tier, compiledCompiles, jitCodeBytes, elapsedNs, totalTicks]}.
-     */
-    public static native long[] nativeStep(long handle, long ticks, boolean stopOnQuiescent);
-
-    /** Packed {@code [lx, ly, lz, stateIdRaw, ...]}. */
-    public static native int[] nativeDrainBlockDeltas(long handle);
-
-    /** Packed {@code [lx, ly, lz, signal, ...]}. */
-    public static native int[] nativeDrainComparatorDeltas(long handle);
+    public static native void nativeSyncContainer(
+            long handle,
+            int lx, int ly, int lz,
+            String blockName,
+            int blockedSlots,
+            int[] slotsCounts,
+            String[] itemIds
+    );
 
     /** Packed {@code [lx, ly, lz, remainingDelay, ...]}. */
     public static native int[] nativeExportPendingTicks(long handle);
 
-    /** Lines formatted {@code "lx,ly,lz,slot,count,item_id"}. */
-    public static native String[] nativeDrainInventoryDeltas(long handle);
-
-    /** Newly interned palette descriptors starting at {@code fromIndex}. */
+    /** Newly interned block-state palette descriptors starting at {@code fromIndex}. */
     public static native String[] nativeFetchPaletteSince(long handle, int fromIndex);
+
+    /** Newly interned item IDs starting at {@code fromIndex}. */
+    public static native String[] nativeFetchItemPaletteSince(long handle, int fromIndex);
 
     public static native String nativeGetRefusal(long handle);
 
     public static native void nativeUseBlock(long handle, int lx, int ly, int lz);
 
+    /** Accepts interior coordinates {@code 0..size} and 1-block halo {@code -1..=size}. */
     public static native void nativeSetBlock(long handle, int lx, int ly, int lz, String descriptor);
 
     public static native void nativeSetPlayer(

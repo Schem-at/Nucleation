@@ -3,11 +3,12 @@
 //! `NativeTickGraph` native machine-code JIT).
 //!
 //! Designed to be completely JVM-independent so every lifecycle path — region
-//! ingestion, tiered JIT promotion/fallback, live player interaction, external
-//! block edits, pending-tick handoff, and net delta flushing — is verified by
-//! native Rust tests.
+//! ingestion, 1-block spatial boundary halo, tiered JIT promotion/fallback,
+//! live player interaction, external block/container edits, pending-tick
+//! handoff, and zero-copy `DirectByteBuffer` delta serialization — is verified
+//! by native Rust tests.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use mc_tick::inventory::{Inventory, ItemStack};
@@ -17,11 +18,14 @@ use mc_tick::structure::{
 use mc_tick::{Bounds, Pos, Simulation, StateId, StopReason, TickPriority};
 use mc_tick_jit::{NativeTickGraph, TickGraph};
 
-/// Padding margin around the bound region inside `mc-tick` so edge blocks see air
-/// cleanly without out-of-bounds panics.
+/// Padding margin around the bound region inside `mc-tick` so the 1-block outer
+/// halo and edge neighbor reads stay strictly interior without panics.
 const MARGIN: i32 = 4;
 /// Default maximum hot gates compiled into native Cranelift machine code.
 const DEFAULT_MAX_JIT_NODES: usize = 4096;
+
+/// Size in bytes of the fixed `DirectByteBuffer` response header (12 × `i64`).
+pub const BUFFER_HEADER_BYTES: usize = 12 * 8;
 
 /// Which execution tier handled the most recent step/warp.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,11 +40,11 @@ pub enum ExecutionTier {
 }
 
 /// Summary statistics returned from `step` / `warp`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct StepStats {
     pub ticks_run: u64,
     pub stop_reason: u8,
-    pub tier: ExecutionTier,
+    pub tier: u8,
     pub compiled_compiles: u64,
     pub jit_code_bytes: u64,
     pub elapsed_ns: u64,
@@ -71,7 +75,8 @@ pub struct RegionSnapshot {
     pub size: (i32, i32, i32),
     pub data_version: i32,
     pub palette: Vec<String>,
-    /// Non-air blocks in local `(0..size)` coordinates: `(local_pos, palette_index)`.
+    /// Non-air blocks in local coordinates: `(0..size)` for interior blocks and
+    /// optionally `(-1..=size)` for the 1-block boundary halo.
     pub blocks: Vec<(Pos, usize)>,
     pub block_entities: Vec<Pos>,
     pub comparator_outputs: Vec<(Pos, u8)>,
@@ -110,27 +115,23 @@ pub struct FabricRegionEngine {
     flushed_comparators: Vec<u8>,
     /// `sim.world().state_gen()` at the last completed comparator-delta flush.
     last_comp_flushed_gen: u64,
-    /// All container positions in the region (used as fallback if moving
-    /// minecarts/item entities are present).
+    /// All container positions in the region.
     all_container_positions: Vec<Pos>,
     /// Containers that can actively mutate without entities (active item-movers
     /// like hoppers/droppers/dispensers/crafters/jukeboxes and their 6-neighbors).
-    /// Skips tens of thousands of static ROM barrels in large circuits.
     active_container_positions: Vec<Pos>,
     /// Last flushed inventory snapshots per container `Pos`.
     flushed_inventories: HashMap<Pos, Vec<ItemStack>>,
+    /// Interned item ID table for zero-string packed inventory deltas over JNI.
+    item_palette: Vec<String>,
+    item_palette_lookup: HashMap<String, i32>,
+    /// Staged deltas for retry when the caller's `DirectByteBuffer` needs to grow.
+    staged_block_deltas: Vec<i32>,
+    staged_comp_deltas: Vec<i32>,
+    staged_inv_deltas: Vec<i32>,
+    staged_stats: StepStats,
+    has_staged_deltas: bool,
     last_tier: ExecutionTier,
-}
-
-fn is_active_item_mover(block_name: &str) -> bool {
-    matches!(
-        block_name,
-        "minecraft:hopper"
-            | "minecraft:dropper"
-            | "minecraft:dispenser"
-            | "minecraft:crafter"
-            | "minecraft:jukebox"
-    )
 }
 
 fn priority_from_i32(p: i32) -> TickPriority {
@@ -143,6 +144,17 @@ fn priority_from_i32(p: i32) -> TickPriority {
         2 => TickPriority::VeryLow,
         _ => TickPriority::ExtremelyLow,
     }
+}
+
+fn is_active_item_mover(block_name: &str) -> bool {
+    matches!(
+        block_name,
+        "minecraft:hopper"
+            | "minecraft:dropper"
+            | "minecraft:dispenser"
+            | "minecraft:crafter"
+            | "minecraft:jukebox"
+    )
 }
 
 impl FabricRegionEngine {
@@ -233,9 +245,16 @@ impl FabricRegionEngine {
 
         // Intern dispensable states from container items & redstone_block actuator.
         let mut extra_states: Vec<String> = vec!["minecraft:redstone_block".to_string()];
+        let mut item_palette = Vec::new();
+        let mut item_palette_lookup = HashMap::new();
         for c in &snap.containers {
             for stack in &c.stacks {
                 extra_states.extend(mc_tick::vanilla::dispensable_states(&stack.id));
+                if !item_palette_lookup.contains_key(&stack.id) {
+                    let id = item_palette.len() as i32;
+                    item_palette.push(stack.id.clone());
+                    item_palette_lookup.insert(stack.id.clone(), id);
+                }
             }
         }
         for desc in &extra_states {
@@ -254,7 +273,7 @@ impl FabricRegionEngine {
         }
 
         let mut all_container_positions = Vec::with_capacity(snap.containers.len());
-        let mut mover_positions: std::collections::HashSet<Pos> = std::collections::HashSet::new();
+        let mut mover_positions: HashSet<Pos> = HashSet::new();
         let mut flushed_inventories = HashMap::with_capacity(snap.containers.len());
         for c in &snap.containers {
             let Some(slots) = mc_tick::vanilla::container_slots(&c.block_name) else {
@@ -329,8 +348,11 @@ impl FabricRegionEngine {
             ));
         }
 
-        // Register ticking block entities (e.g. hoppers).
+        // Register ticking block entities (e.g. hoppers) inside the region only.
         for &(pos, _) in &snap.blocks {
+            if pos.x < 0 || pos.x >= sx || pos.y < 0 || pos.y >= sy || pos.z < 0 || pos.z >= sz {
+                continue;
+            }
             let state = sim.world().get(pos);
             let is_ticker = sim
                 .behaviours()
@@ -341,7 +363,7 @@ impl FabricRegionEngine {
             }
         }
 
-        // Snapshot initial block states so we can compute exact net diffs after any warp.
+        // Snapshot initial interior block states so we can compute exact net diffs.
         let mut flushed_states = vec![StateId::AIR; vol];
         let row_len = sx as usize;
         for y in 0..sy {
@@ -376,6 +398,13 @@ impl FabricRegionEngine {
             all_container_positions,
             active_container_positions,
             flushed_inventories,
+            item_palette,
+            item_palette_lookup,
+            staged_block_deltas: Vec::new(),
+            staged_comp_deltas: Vec::new(),
+            staged_inv_deltas: Vec::new(),
+            staged_stats: StepStats::default(),
+            has_staged_deltas: false,
             last_tier: ExecutionTier::Dynamic,
         };
         engine.try_compile_jit();
@@ -432,10 +461,29 @@ impl FabricRegionEngine {
             && pos.z < self.size.2
     }
 
-    /// Attempt to compile the current `Simulation` into a Cranelift native
-    /// `NativeTickGraph` (Tier 2). Silently keeps `None` if the region contains
-    /// pistons, observers, crafters, hoppers, or entities — in which case Tier 1
-    /// `CompiledTickEngine` + Tier 0 dynamic `Simulation` handle it automatically.
+    #[inline]
+    fn in_halo_bounds(&self, pos: Pos) -> bool {
+        pos.x >= -1
+            && pos.x <= self.size.0
+            && pos.y >= -1
+            && pos.y <= self.size.1
+            && pos.z >= -1
+            && pos.z <= self.size.2
+    }
+
+    fn intern_item_id(&mut self, item_id: &str) -> i32 {
+        if item_id.is_empty() {
+            return -1;
+        }
+        if let Some(&idx) = self.item_palette_lookup.get(item_id) {
+            return idx;
+        }
+        let idx = self.item_palette.len() as i32;
+        self.item_palette.push(item_id.to_string());
+        self.item_palette_lookup.insert(item_id.to_string(), idx);
+        idx
+    }
+
     fn try_compile_jit(&mut self) {
         if !self.jit_enabled || self.jit_graph.is_some() {
             return;
@@ -457,7 +505,6 @@ impl FabricRegionEngine {
         }
     }
 
-    /// Flush any unsynced Cranelift JIT state back into `self.sim`.
     fn flush_jit_to_sim(&mut self) {
         if self.jit_dirty {
             if let Some(ref mut jit) = self.jit_graph {
@@ -467,7 +514,6 @@ impl FabricRegionEngine {
         }
     }
 
-    /// Drop any active Cranelift JIT plan (e.g. after an external block edit or entity spawn).
     fn drop_jit(&mut self) {
         self.flush_jit_to_sim();
         self.jit_graph = None;
@@ -532,6 +578,14 @@ impl FabricRegionEngine {
         out
     }
 
+    /// Return newly interned item IDs starting at `from_index`.
+    pub fn item_palette_since(&self, from_index: usize) -> Vec<String> {
+        if from_index >= self.item_palette.len() {
+            return Vec::new();
+        }
+        self.item_palette[from_index..].to_vec()
+    }
+
     /// Forward a player right-click on a lever, button, or note block inside the region.
     pub fn use_block(&mut self, local_pos: Pos) -> Result<(), String> {
         if !self.in_bounds(local_pos) {
@@ -542,83 +596,127 @@ impl FabricRegionEngine {
                 self.jit_dirty = true;
                 return Ok(());
             }
-            // Block wasn't a JIT-managed lever/button (e.g. note block) -> drop back to sim.
             self.drop_jit();
         }
         self.sim.use_block(local_pos);
         Ok(())
     }
 
-    /// Forward an external block edit (player placement/break, WorldEdit, Axiom).
+    /// Intern a descriptor if absent, refreshing vanilla physics/behaviour tables.
+    fn intern_or_get_state(&mut self, descriptor: &str) -> Result<StateId, String> {
+        if let Some(existing) = self.sim.registry().get(descriptor) {
+            return Ok(existing);
+        }
+        let sid = self
+            .sim
+            .registry_mut()
+            .intern(descriptor)
+            .map_err(|e| format!("interning `{descriptor}`: {e:?}"))?;
+        mc_tick::intern_companions(self.sim.registry_mut());
+        let mut table = std::mem::take(self.sim.behaviours_mut());
+        mc_tick::register_all_at(self.sim.registry_mut(), &mut table, self.origin);
+        *self.sim.behaviours_mut() = table;
+        let (solidity, frictions, heights, webs) =
+            mc_tick::vanilla::physics_tables(self.sim.registry());
+        self.sim.set_physics_tables(solidity, frictions, heights, webs);
+        let (water_kinds, bubble_kinds) = mc_tick::vanilla::fluid_tables(self.sim.registry());
+        self.sim.set_fluid_tables(water_kinds, bubble_kinds);
+        let lava = mc_tick::vanilla::lava_table(self.sim.registry());
+        self.sim.set_lava_table(lava);
+        let (rails, conductors) = mc_tick::vanilla::rail_tables(self.sim.registry());
+        self.sim.set_rail_tables(rails, conductors);
+        Ok(sid)
+    }
+
+    /// Forward an external block edit inside the bound region OR on its 1-block
+    /// outer boundary halo (`-1..=size`).
+    ///
+    /// Halo edits mirror vanilla world changes (e.g. a player flipping a lever or
+    /// running a redstone line 1 block outside the region) into `mc-tick`'s margin
+    /// so signals cross cleanly into the accelerated region.
     pub fn set_block(&mut self, local_pos: Pos, descriptor: &str) -> Result<(), String> {
+        if !self.in_halo_bounds(local_pos) {
+            return Err(format!("pos {local_pos:?} out of region+halo bounds"));
+        }
+        self.drop_jit();
+        let state = self.intern_or_get_state(descriptor)?;
+        self.sim.place_block(local_pos, state);
+
+        if self.in_bounds(local_pos) {
+            let block_name = descriptor.split('[').next().unwrap_or(descriptor);
+            if mc_tick::vanilla::container_slots(block_name).is_some() {
+                if !self.all_container_positions.contains(&local_pos) {
+                    self.all_container_positions.push(local_pos);
+                }
+                if !self.active_container_positions.contains(&local_pos) {
+                    self.active_container_positions.push(local_pos);
+                }
+            }
+            if is_active_item_mover(block_name) {
+                for d in [
+                    Pos::new(1, 0, 0),
+                    Pos::new(-1, 0, 0),
+                    Pos::new(0, 1, 0),
+                    Pos::new(0, -1, 0),
+                    Pos::new(0, 0, 1),
+                    Pos::new(0, 0, -1),
+                ] {
+                    let nb = Pos::new(local_pos.x + d.x, local_pos.y + d.y, local_pos.z + d.z);
+                    if self.all_container_positions.contains(&nb)
+                        && !self.active_container_positions.contains(&nb)
+                    {
+                        self.active_container_positions.push(nb);
+                    }
+                }
+            }
+            // Mark the edited block as already present in Minecraft so we don't echo it back
+            // unless subsequent redstone updates mutate it.
+            let idx = Self::cell_index(
+                self.size.0,
+                self.size.2,
+                local_pos.x,
+                local_pos.y,
+                local_pos.z,
+            );
+            self.flushed_states[idx] = state;
+        }
+        Ok(())
+    }
+
+    /// Sync a player-modified container (barrel, chest, hopper, crafter, dropper)
+    /// from `ServerLevel` into native state.
+    pub fn sync_container(
+        &mut self,
+        local_pos: Pos,
+        block_name: &str,
+        stacks: Vec<ItemStack>,
+        blocked_slots: u16,
+    ) -> Result<(), String> {
         if !self.in_bounds(local_pos) {
             return Err(format!("pos {local_pos:?} out of region bounds"));
         }
-        self.drop_jit();
-
-        let state = if let Some(existing) = self.sim.registry().get(descriptor) {
-            existing
-        } else {
-            let sid = self
-                .sim
-                .registry_mut()
-                .intern(descriptor)
-                .map_err(|e| format!("interning `{descriptor}`: {e:?}"))?;
-            mc_tick::intern_companions(self.sim.registry_mut());
-            let mut table = std::mem::take(self.sim.behaviours_mut());
-            mc_tick::register_all_at(self.sim.registry_mut(), &mut table, self.origin);
-            *self.sim.behaviours_mut() = table;
-            let (solidity, frictions, heights, webs) =
-                mc_tick::vanilla::physics_tables(self.sim.registry());
-            self.sim.set_physics_tables(solidity, frictions, heights, webs);
-            let (water_kinds, bubble_kinds) = mc_tick::vanilla::fluid_tables(self.sim.registry());
-            self.sim.set_fluid_tables(water_kinds, bubble_kinds);
-            let lava = mc_tick::vanilla::lava_table(self.sim.registry());
-            self.sim.set_lava_table(lava);
-            let (rails, conductors) = mc_tick::vanilla::rail_tables(self.sim.registry());
-            self.sim.set_rail_tables(rails, conductors);
-            sid
+        let Some(slots) = mc_tick::vanilla::container_slots(block_name) else {
+            return Ok(());
         };
-
-        self.sim.place_block(local_pos, state);
-        // If an external edit places an active item-mover or container, track it
-        // (and its 6-neighbors) in `active_container_positions`.
-        let block_name = descriptor.split('[').next().unwrap_or(descriptor);
-        if mc_tick::vanilla::container_slots(block_name).is_some() {
-            if !self.all_container_positions.contains(&local_pos) {
-                self.all_container_positions.push(local_pos);
-            }
-            if !self.active_container_positions.contains(&local_pos) {
-                self.active_container_positions.push(local_pos);
-            }
+        self.drop_jit();
+        for stack in &stacks {
+            self.intern_item_id(&stack.id);
         }
-        if is_active_item_mover(block_name) {
-            for d in [
-                Pos::new(1, 0, 0),
-                Pos::new(-1, 0, 0),
-                Pos::new(0, 1, 0),
-                Pos::new(0, -1, 0),
-                Pos::new(0, 0, 1),
-                Pos::new(0, 0, -1),
-            ] {
-                let nb = Pos::new(local_pos.x + d.x, local_pos.y + d.y, local_pos.z + d.z);
-                if self.all_container_positions.contains(&nb)
-                    && !self.active_container_positions.contains(&nb)
-                {
-                    self.active_container_positions.push(nb);
-                }
-            }
-        }
-        // Mark the edited block as already present in Minecraft so we don't echo it back
-        // unless subsequent redstone updates mutate it.
-        let idx = Self::cell_index(
-            self.size.0,
-            self.size.2,
-            local_pos.x,
-            local_pos.y,
-            local_pos.z,
+        self.sim.set_inventory(
+            local_pos,
+            Inventory {
+                slots,
+                stacks: stacks.clone(),
+                blocked_slots,
+            },
         );
-        self.flushed_states[idx] = state;
+        self.flushed_inventories.insert(local_pos, stacks);
+        if !self.all_container_positions.contains(&local_pos) {
+            self.all_container_positions.push(local_pos);
+        }
+        if !self.active_container_positions.contains(&local_pos) {
+            self.active_container_positions.push(local_pos);
+        }
         Ok(())
     }
 
@@ -635,6 +733,33 @@ impl FabricRegionEngine {
     /// Advance the region by up to `ticks` game ticks (optionally stopping early on quiescence).
     pub fn step(&mut self, ticks: u64, stop_on_quiescent: bool) -> StepStats {
         let t0 = Instant::now();
+
+        if ticks == 0 {
+            let tier = if self.jit_graph.is_some() {
+                ExecutionTier::CraneliftJit
+            } else if self.sim.compiled_tick_active() {
+                ExecutionTier::LiveCompiled
+            } else {
+                ExecutionTier::Dynamic
+            };
+            let total_ticks = self
+                .jit_graph
+                .as_ref()
+                .map_or_else(|| self.sim.tick_count(), NativeTickGraph::tick_count);
+            let jit_code_bytes = self
+                .jit_graph
+                .as_ref()
+                .map_or(0, |j| j.code_bytes() as u64);
+            return StepStats {
+                ticks_run: 0,
+                stop_reason: 0,
+                tier: tier as u8,
+                compiled_compiles: self.sim.compiled_tick_compiles(),
+                jit_code_bytes,
+                elapsed_ns: 0,
+                total_ticks,
+            };
+        }
 
         if self.jit_enabled && self.jit_graph.is_none() {
             self.try_compile_jit();
@@ -657,7 +782,7 @@ impl FabricRegionEngine {
             return StepStats {
                 ticks_run,
                 stop_reason,
-                tier: ExecutionTier::CraneliftJit,
+                tier: ExecutionTier::CraneliftJit as u8,
                 compiled_compiles: self.sim.compiled_tick_compiles(),
                 jit_code_bytes: jit.code_bytes() as u64,
                 elapsed_ns,
@@ -690,7 +815,7 @@ impl FabricRegionEngine {
         StepStats {
             ticks_run,
             stop_reason,
-            tier,
+            tier: tier as u8,
             compiled_compiles: self.sim.compiled_tick_compiles(),
             jit_code_bytes: 0,
             elapsed_ns,
@@ -700,22 +825,22 @@ impl FabricRegionEngine {
 
     /// Compute and drain net changed blocks since the last flush as packed
     /// `[lx, ly, lz, state_id_raw, ...]`.
-    ///
-    /// Fast paths:
-    /// 1. O(1) skip when `world.state_gen() == last_flushed_gen` (idle / unchanged ticks).
-    /// 2. Row-slice SIMD `memcmp` (`cur_row == flushed_row`) skips unchanged rows
-    ///    across multi-million-cell regions in microseconds.
     pub fn drain_block_deltas(&mut self) -> Vec<i32> {
+        let mut out = Vec::new();
+        self.drain_block_deltas_into(&mut out);
+        out
+    }
+
+    fn drain_block_deltas_into(&mut self, out: &mut Vec<i32>) {
         self.flush_jit_to_sim();
         let cur_gen = self.sim.world().state_gen();
         if cur_gen == self.last_flushed_gen {
-            return Vec::new();
+            return;
         }
         self.last_flushed_gen = cur_gen;
 
         let (sx, sy, sz) = self.size;
         let row_len = sx as usize;
-        let mut out = Vec::new();
         let world = self.sim.world();
         let mut row_base = 0usize;
         for y in 0..sy {
@@ -749,21 +874,25 @@ impl FabricRegionEngine {
                 row_base += row_len;
             }
         }
-        out
     }
 
     /// Compute and drain changed comparator `OutputSignal` values as packed
     /// `[lx, ly, lz, signal, ...]`.
     pub fn drain_comparator_deltas(&mut self) -> Vec<i32> {
+        let mut out = Vec::new();
+        self.drain_comparator_deltas_into(&mut out);
+        out
+    }
+
+    fn drain_comparator_deltas_into(&mut self, out: &mut Vec<i32>) {
         self.flush_jit_to_sim();
         let cur_gen = self.sim.world().state_gen();
         if cur_gen == self.last_comp_flushed_gen {
-            return Vec::new();
+            return;
         }
         self.last_comp_flushed_gen = cur_gen;
 
         let (sx, _, sz) = self.size;
-        let mut out = Vec::new();
         for (&pos, &strength) in self.sim.comparator_outputs() {
             if !self.in_bounds(pos) {
                 continue;
@@ -777,23 +906,38 @@ impl FabricRegionEngine {
                 out.push(i32::from(strength));
             }
         }
-        out
     }
 
     /// Compute and drain changed container slots since the last flush.
-    ///
-    /// In vanilla Java Edition, block inventories only mutate via active item-movers
-    /// (`hopper`, `dropper`, `dispenser`, `crafter`, `jukebox`), their 6-neighbors,
-    /// or `hopper_minecart`s pulling from the block directly above them. Static ROM
-    /// barrels/chests/furnaces/composters far from movers cannot change and are
-    /// skipped in O(1).
     pub fn drain_inventory_deltas(&mut self) -> Vec<InventorySlotDelta> {
-        let mut out = Vec::new();
+        let mut packed = Vec::new();
+        self.drain_inventory_deltas_packed_into(&mut packed);
+        let mut out = Vec::with_capacity(packed.len() / 6);
+        for c in packed.chunks_exact(6) {
+            let item_id = if c[5] >= 0 {
+                self.item_palette
+                    .get(c[5] as usize)
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            out.push(InventorySlotDelta {
+                pos: Pos::new(c[0], c[1], c[2]),
+                slot: c[3] as u8,
+                count: c[4] as u8,
+                item_id,
+            });
+        }
+        out
+    }
+
+    /// Drain changed container slots as packed `[lx, ly, lz, slot, count, itemPaletteIdx, ...]`.
+    fn drain_inventory_deltas_packed_into(&mut self, out: &mut Vec<i32>) {
         for i in 0..self.active_container_positions.len() {
             let pos = self.active_container_positions[i];
-            self.collect_inventory_delta(pos, &mut out);
+            self.collect_inventory_delta_packed(pos, out);
         }
-        // If minecarts exist, a hopper_minecart can also pull from the container directly above it.
         if !self.sim.minecarts().is_empty() {
             let cart_above: Vec<Pos> = self
                 .sim
@@ -808,24 +952,30 @@ impl FabricRegionEngine {
                 })
                 .collect();
             for pos in cart_above {
-                self.collect_inventory_delta(pos, &mut out);
+                self.collect_inventory_delta_packed(pos, out);
             }
         }
-        out
     }
 
-    fn collect_inventory_delta(&mut self, pos: Pos, out: &mut Vec<InventorySlotDelta>) {
+    fn collect_inventory_delta_packed(&mut self, pos: Pos, out: &mut Vec<i32>) {
         let Some(inv) = self.sim.inventory(pos) else {
             return;
         };
-        let prev = self.flushed_inventories.get(&pos);
-        if prev.is_some_and(|p| p == &inv.stacks) {
+        if self
+            .flushed_inventories
+            .get(&pos)
+            .is_some_and(|p| p == &inv.stacks)
+        {
             return;
         }
+        let cur_stacks = inv.stacks.clone();
         let max_slots = inv.slots as u8;
+        let prev_stacks = self.flushed_inventories.get(&pos).cloned();
         for slot in 0..max_slots {
-            let cur_stack = inv.stacks.iter().find(|s| s.slot == slot);
-            let prev_stack = prev.and_then(|p| p.iter().find(|s| s.slot == slot));
+            let cur_stack = cur_stacks.iter().find(|s| s.slot == slot);
+            let prev_stack = prev_stacks
+                .as_ref()
+                .and_then(|p| p.iter().find(|s| s.slot == slot));
             let changed = match (cur_stack, prev_stack) {
                 (None, None) => false,
                 (Some(a), Some(b)) => a.id != b.id || a.count != b.count,
@@ -833,22 +983,130 @@ impl FabricRegionEngine {
             };
             if changed {
                 match cur_stack {
-                    Some(s) => out.push(InventorySlotDelta {
-                        pos,
-                        slot,
-                        count: s.count,
-                        item_id: s.id.clone(),
-                    }),
-                    None => out.push(InventorySlotDelta {
-                        pos,
-                        slot,
-                        count: 0,
-                        item_id: String::new(),
-                    }),
+                    Some(s) => {
+                        let item_idx = self.intern_item_id(&s.id);
+                        out.push(pos.x);
+                        out.push(pos.y);
+                        out.push(pos.z);
+                        out.push(i32::from(slot));
+                        out.push(i32::from(s.count));
+                        out.push(item_idx);
+                    }
+                    None => {
+                        out.push(pos.x);
+                        out.push(pos.y);
+                        out.push(pos.z);
+                        out.push(i32::from(slot));
+                        out.push(0);
+                        out.push(-1);
+                    }
                 }
             }
         }
-        self.flushed_inventories.insert(pos, inv.stacks.clone());
+        self.flushed_inventories.insert(pos, cur_stacks);
+    }
+
+    /// Single-call zero-copy JNI path: optionally step `ticks`, collect net
+    /// block/comparator/inventory deltas, and write the binary frame directly
+    /// into `dst` (a JVM `DirectByteBuffer` in native byte order).
+    ///
+    /// Returns:
+    /// - `Ok(0)` when the full frame was written into `dst`.
+    /// - `Ok(required_bytes)` when `dst` is too small; the deltas remain staged
+    ///   in-engine so the caller can grow `dst` and retry with `ticks = 0` without
+    ///   re-stepping or losing a single delta!
+    pub fn step_and_write_buffer(
+        &mut self,
+        ticks: u64,
+        stop_on_quiescent: bool,
+        drain_deltas: bool,
+        dst: &mut [u8],
+    ) -> usize {
+        if ticks > 0 {
+            let st = self.step(ticks, stop_on_quiescent);
+            self.staged_stats = st;
+        } else if !self.has_staged_deltas {
+            self.staged_stats = self.step(0, false);
+        }
+
+        if drain_deltas {
+            // Append any fresh deltas into the staging buffers (preserves any
+            // previously staged overflow from a prior too-small buffer call).
+            let mut blk = std::mem::take(&mut self.staged_block_deltas);
+            let mut cmp = std::mem::take(&mut self.staged_comp_deltas);
+            let mut inv = std::mem::take(&mut self.staged_inv_deltas);
+            self.drain_block_deltas_into(&mut blk);
+            self.drain_comparator_deltas_into(&mut cmp);
+            self.drain_inventory_deltas_packed_into(&mut inv);
+            self.staged_block_deltas = blk;
+            self.staged_comp_deltas = cmp;
+            self.staged_inv_deltas = inv;
+            self.has_staged_deltas = true;
+        }
+
+        let blk_ints = if drain_deltas {
+            self.staged_block_deltas.len()
+        } else {
+            0
+        };
+        let cmp_ints = if drain_deltas {
+            self.staged_comp_deltas.len()
+        } else {
+            0
+        };
+        let inv_ints = if drain_deltas {
+            self.staged_inv_deltas.len()
+        } else {
+            0
+        };
+
+        let required = BUFFER_HEADER_BYTES + (blk_ints + cmp_ints + inv_ints) * 4;
+        if dst.len() < required {
+            return required;
+        }
+
+        let header: [i64; 12] = [
+            self.staged_stats.ticks_run as i64,
+            i64::from(self.staged_stats.stop_reason),
+            i64::from(self.staged_stats.tier),
+            self.staged_stats.compiled_compiles as i64,
+            self.staged_stats.jit_code_bytes as i64,
+            self.staged_stats.elapsed_ns as i64,
+            self.staged_stats.total_ticks as i64,
+            self.sim.registry().len() as i64,
+            self.item_palette.len() as i64,
+            (blk_ints / 4) as i64,
+            (cmp_ints / 4) as i64,
+            (inv_ints / 6) as i64,
+        ];
+
+        let mut off = 0usize;
+        for v in header {
+            let bytes = v.to_ne_bytes();
+            dst[off..off + 8].copy_from_slice(&bytes);
+            off += 8;
+        }
+
+        if drain_deltas {
+            for &v in &self.staged_block_deltas {
+                dst[off..off + 4].copy_from_slice(&v.to_ne_bytes());
+                off += 4;
+            }
+            for &v in &self.staged_comp_deltas {
+                dst[off..off + 4].copy_from_slice(&v.to_ne_bytes());
+                off += 4;
+            }
+            for &v in &self.staged_inv_deltas {
+                dst[off..off + 4].copy_from_slice(&v.to_ne_bytes());
+                off += 4;
+            }
+            self.staged_block_deltas.clear();
+            self.staged_comp_deltas.clear();
+            self.staged_inv_deltas.clear();
+            self.has_staged_deltas = false;
+        }
+
+        0
     }
 
     /// Read refusal error if the simulation stopped with `StopReason::Unsupported`.
@@ -998,24 +1256,90 @@ mod tests {
 
         let mut engine = FabricRegionEngine::from_snapshot(snap).expect("build engine");
         engine.use_block(Pos::new(0, 1, 0)).expect("flip lever");
-        let stats = engine.step(20, true);
-        assert_eq!(stats.tier, ExecutionTier::CraneliftJit);
-        assert!(stats.jit_code_bytes > 0);
-        assert_eq!(stats.stop_reason, 1); // Quiescent
 
-        let deltas = engine.drain_block_deltas();
-        assert!(!deltas.is_empty());
-        let mut lamp_lit = false;
+        // Test zero-copy direct buffer protocol (including small-buffer retry!).
+        let mut tiny = vec![0u8; 32];
+        let req = engine.step_and_write_buffer(20, true, true, &mut tiny);
+        assert!(req > BUFFER_HEADER_BYTES, "expected retry size, got {req}");
+
+        let mut buf = vec![0u8; req];
+        let retry = engine.step_and_write_buffer(0, false, true, &mut buf);
+        assert_eq!(retry, 0);
+
+        let read_i64 = |idx: usize| -> i64 {
+            i64::from_ne_bytes(buf[idx * 8..(idx + 1) * 8].try_into().unwrap())
+        };
+        let stop_reason = read_i64(1);
+        let tier = read_i64(2);
+        let jit_bytes = read_i64(4);
+        let blk_count = read_i64(9) as usize;
+        assert_eq!(tier, ExecutionTier::CraneliftJit as i64);
+        assert!(jit_bytes > 0);
+        assert_eq!(stop_reason, 1); // Quiescent
+        assert!(blk_count > 0);
+
         let palette = engine.palette_descriptors_since(0);
-        for chunk in deltas.chunks_exact(4) {
-            if chunk[0] == 2 && chunk[1] == 1 && chunk[2] == 0 {
-                let desc = &palette[chunk[3] as usize];
-                assert_eq!(desc, "minecraft:redstone_lamp[lit=true]");
+        let mut lamp_lit = false;
+        for i in 0..blk_count {
+            let base = BUFFER_HEADER_BYTES + i * 16;
+            let lx = i32::from_ne_bytes(buf[base..base + 4].try_into().unwrap());
+            let ly = i32::from_ne_bytes(buf[base + 4..base + 8].try_into().unwrap());
+            let lz = i32::from_ne_bytes(buf[base + 8..base + 12].try_into().unwrap());
+            let sid = i32::from_ne_bytes(buf[base + 12..base + 16].try_into().unwrap());
+            if lx == 2 && ly == 1 && lz == 0 {
+                assert_eq!(palette[sid as usize], "minecraft:redstone_lamp[lit=true]");
                 lamp_lit = true;
             }
         }
-        assert!(lamp_lit, "expected lit lamp delta");
+        assert!(lamp_lit, "expected lit lamp in DirectByteBuffer");
         assert!(engine.drain_block_deltas().is_empty());
+    }
+
+    #[test]
+    fn boundary_halo_lever_powers_interior_lamp() {
+        // Interior is (0..2, 0..2, 0..1); lever sits in the -1 outer halo at (-1, 1, 0)!
+        let snap = RegionSnapshot {
+            origin: Pos::new(10, 64, 10),
+            size: (2, 2, 1),
+            data_version: 5023,
+            palette: vec![
+                "minecraft:stone".into(),
+                "minecraft:redstone_lamp[lit=false]".into(),
+            ],
+            blocks: vec![
+                (Pos::new(-1, 0, 0), 0), // halo floor
+                (Pos::new(0, 0, 0), 0),
+                (Pos::new(0, 1, 0), 1),  // interior lamp at border x=0
+            ],
+            block_entities: vec![],
+            comparator_outputs: vec![],
+            containers: vec![],
+            pending_ticks: vec![],
+            entities: vec![],
+        };
+
+        let mut engine = FabricRegionEngine::from_snapshot(snap).expect("build engine");
+        // External vanilla lever placed/flipped in the 1-block halo at x = -1!
+        engine
+            .set_block(
+                Pos::new(-1, 1, 0),
+                "minecraft:lever[face=floor,facing=east,powered=true]",
+            )
+            .expect("set halo lever");
+        engine.step(4, false);
+        let deltas = engine.drain_block_deltas();
+        let palette = engine.palette_descriptors_since(0);
+        // Only interior block (0, 1, 0) should be flushed, NOT the halo block (-1, 1, 0)!
+        assert!(deltas.chunks_exact(4).all(|c| c[0] >= 0));
+        assert!(
+            deltas.chunks_exact(4).any(|c| {
+                c[0] == 0
+                    && c[1] == 1
+                    && c[2] == 0
+                    && palette[c[3] as usize] == "minecraft:redstone_lamp[lit=true]"
+            }),
+            "expected interior border lamp to light from halo lever"
+        );
     }
 
     #[test]
@@ -1068,14 +1392,14 @@ mod tests {
         let mut engine = FabricRegionEngine::from_snapshot(snap).expect("build engine");
         engine.use_block(Pos::new(0, 1, 0)).expect("power crafter");
         let stats = engine.step(20, true);
-        assert_ne!(stats.tier, ExecutionTier::CraneliftJit);
+        assert_ne!(stats.tier, ExecutionTier::CraneliftJit as u8);
         assert_eq!(stats.stop_reason, 1);
 
         let inv_deltas = engine.drain_inventory_deltas();
         assert!(
-            inv_deltas
-                .iter()
-                .any(|d| d.pos == Pos::new(2, 1, 0) && d.item_id == "minecraft:iron_block" && d.count == 1),
+            inv_deltas.iter().any(|d| d.pos == Pos::new(2, 1, 0)
+                && d.item_id == "minecraft:iron_block"
+                && d.count == 1),
             "expected iron_block crafted into barrel, got {inv_deltas:?}"
         );
         assert!(engine.drain_inventory_deltas().is_empty());
@@ -1091,10 +1415,7 @@ mod tests {
                 "minecraft:stone".into(),
                 "minecraft:repeater[delay=4,facing=west,locked=false,powered=true]".into(),
             ],
-            blocks: vec![
-                (Pos::new(0, 0, 0), 0),
-                (Pos::new(0, 1, 0), 1),
-            ],
+            blocks: vec![(Pos::new(0, 0, 0), 0), (Pos::new(0, 1, 0), 1)],
             block_entities: vec![],
             comparator_outputs: vec![],
             containers: vec![],
