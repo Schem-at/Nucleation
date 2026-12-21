@@ -53,9 +53,9 @@ enum OutKind {
     Boundary = 2,
     ThawCell = 3,
     WatchDust = 4,
-    ShapeWatch = 5,
-    WatchDustObserver = 6,
-    BoundaryLock = 7,
+    WatchDustObserver = 5,
+    BoundaryLock = 6,
+    ShapeWatch = 7,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -160,6 +160,8 @@ struct Node {
     side_len: u16,
     out_start: u32,
     out_len: u32,
+    /// Trailing contiguous `OutKind::ShapeWatch` edges starting at `out_start + out_len`.
+    shape_len: u16,
     /// Dust nets driven by this node (for lazy world sync).
     net_start: u32,
     net_len: u16,
@@ -223,6 +225,7 @@ pub(crate) struct CompiledTickEngine {
     // Timing wheel scheduler.
     ring: Box<[(u64, Vec<CompiledTick>); RING_SLOTS]>,
     ring_mask: u64,
+    last_collected_tick: u64,
     overflow: BTreeMap<u64, Vec<CompiledTick>>,
     next_seq: u64,
     pending_count: usize,
@@ -236,6 +239,14 @@ pub(crate) struct CompiledTickEngine {
     dirty_node_mark: Vec<u8>,
     dirty_nets: Vec<u32>,
     dirty_net_mark: Vec<u8>,
+    // Seam-only dirty tracking so dynamic pockets sync only D-readable cells
+    // mid-run without materializing interior C dust nets every tick.
+    node_is_seam: Vec<u8>,
+    net_is_seam: Vec<u8>,
+    dirty_seam_nodes: Vec<u32>,
+    dirty_seam_node_mark: Vec<u8>,
+    dirty_seam_nets: Vec<u32>,
+    dirty_seam_net_mark: Vec<u8>,
 
     // Boundary positions triggered during the current tick.
     boundary_hits: Vec<BoundaryHit>,
@@ -314,6 +325,7 @@ fn node_emits_weak(kind: CompiledCellKind, toward: Dir) -> bool {
         CompiledCellKind::Torch { attached, .. } => toward != attached,
         CompiledCellKind::Lever { .. }
         | CompiledCellKind::Button { .. }
+        | CompiledCellKind::Target { .. }
         | CompiledCellKind::ExternalSource { .. } => true,
         _ => false,
     }
@@ -349,6 +361,7 @@ impl CompiledTickEngine {
         toggles: &[(Pos, u64)],
         dynamic_sources: &HashMap<Pos, (StateId, StateId), PosBuildHasher>,
         dynamic_zone_cells: &HashSet<Pos, PosBuildHasher>,
+        has_projectiles: bool,
     ) -> TryCompileOutcome {
         if behaviours.has_custom {
             return TryCompileOutcome::Ineligible;
@@ -419,6 +432,8 @@ impl CompiledTickEngine {
                     .unwrap_or(CompiledCellKind::Unregistered);
                 match kind {
                     CompiledCellKind::Inert => {}
+                    CompiledCellKind::Target { power: 0 } if !has_projectiles => {}
+                    CompiledCellKind::Target { .. } => pre_boundaries += 1,
                     CompiledCellKind::Wire => pre_wires += 1,
                     CompiledCellKind::Unregistered => return TryCompileOutcome::Ineligible,
                     CompiledCellKind::Boundary { is_piston, .. } => {
@@ -476,6 +491,7 @@ impl CompiledTickEngine {
                         .unwrap_or(CompiledCellKind::Unregistered);
                     match kind {
                         CompiledCellKind::Inert => continue,
+                        CompiledCellKind::Target { power: 0 } if !has_projectiles => continue,
                         CompiledCellKind::Unregistered => return TryCompileOutcome::Ineligible,
                         CompiledCellKind::Wire => {
                             if !yz_ok || dx < 2 || dx >= interior_x_hi {
@@ -487,7 +503,7 @@ impl CompiledTickEngine {
                             }
                             wire_indices.push((Pos::new(min_x + dx as i32, wy, wz), idx + dx));
                         }
-                        CompiledCellKind::Boundary { .. } => {
+                        CompiledCellKind::Boundary { .. } | CompiledCellKind::Target { .. } => {
                             if !yz_ok || dx < 2 || dx >= interior_x_hi {
                                 return TryCompileOutcome::Ineligible;
                             }
@@ -690,7 +706,8 @@ impl CompiledTickEngine {
         // dispensers, and any previously escaped dynamic cells so mechanical
         // pockets co-execute cleanly in vanilla `mc-tick` without bailing the
         // surrounding static compiled logic graph.
-        let has_dynamic_zones = !dynamic_zone_cells.is_empty()
+        let has_dynamic_zones = has_projectiles
+            || !dynamic_zone_cells.is_empty()
             || raw_nodes.iter().any(|&(_, _, k)| {
                 matches!(
                     k,
@@ -1066,6 +1083,16 @@ impl CompiledTickEngine {
                 ) {
                     continue;
                 }
+                if matches!(rk, CompiledCellKind::Target { .. })
+                    || (has_projectiles
+                        && matches!(
+                            rk,
+                            CompiledCellKind::Button { .. } | CompiledCellKind::Lever { .. }
+                        ))
+                {
+                    is_d_seam[nid_usize] = true;
+                    continue;
+                }
                 if is_d_core[widx] != 0
                     || faces.iter().any(|&s| is_d_core[widx.wrapping_add_signed(s)] != 0)
                 {
@@ -1140,6 +1167,10 @@ impl CompiledTickEngine {
                 }
                 CompiledCellKind::Lamp { lit, .. } => {
                     powered[i] = u8::from(lit);
+                }
+                CompiledCellKind::Target { power: tp } => {
+                    powered[i] = u8::from(tp > 0);
+                    power[i] = tp;
                 }
                 CompiledCellKind::Lever { powered: on, .. }
                 | CompiledCellKind::Button { powered: on, .. }
@@ -1855,6 +1886,7 @@ impl CompiledTickEngine {
                 side_len,
                 out_start: 0,
                 out_len: 0,
+                shape_len: 0,
                 net_start: 0,
                 net_len: 0,
             });
@@ -1894,6 +1926,7 @@ impl CompiledTickEngine {
                 side_len: 0,
                 out_start: 0,
                 out_len: 0,
+                shape_len: 0,
                 net_start: 0,
                 net_len: 0,
             });
@@ -2203,7 +2236,9 @@ impl CompiledTickEngine {
             list.sort_unstable_by_key(|e| (e.kind as u8, e.dst));
             list.dedup_by_key(|e| (e.dst, e.kind as u8));
             node.out_start = out_edges.len() as u32;
-            node.out_len = list.len() as u32;
+            let shape_start = list.partition_point(|e| e.kind != OutKind::ShapeWatch);
+            node.out_len = shape_start as u32;
+            node.shape_len = (list.len() - shape_start) as u16;
             out_edges.extend_from_slice(list);
 
             let nets = &mut node_to_nets[i];
@@ -2250,6 +2285,76 @@ impl CompiledTickEngine {
         }
 
         let total_nodes = nodes.len();
+        let mut node_is_seam = vec![0u8; total_nodes];
+        let mut net_is_seam = vec![0u8; num_nets];
+        let mut has_any_d = has_dynamic_zones;
+        if !has_any_d {
+            has_any_d = nodes.iter().any(|n| {
+                matches!(
+                    n.kind,
+                    NodeKind::Boundary | NodeKind::DynamicEmitter { .. }
+                )
+            });
+        }
+        if has_any_d {
+            let mut d_read_bits = vec![0u64; (vol + 63) >> 6];
+            let mut mark_radius3 = |center: Pos| {
+                for dy in -3i32..=3 {
+                    let rem_y = 3 - dy.abs();
+                    for dz in -rem_y..=rem_y {
+                        let rem_z = rem_y - dz.abs();
+                        for dx in -rem_z..=rem_z {
+                            if let Some(idx) = bounds.index(Pos::new(
+                                center.x + dx,
+                                center.y + dy,
+                                center.z + dz,
+                            )) {
+                                d_read_bits[idx >> 6] |= 1u64 << (idx & 63);
+                            }
+                        }
+                    }
+                }
+            };
+            for node in &nodes {
+                if matches!(
+                    node.kind,
+                    NodeKind::Boundary | NodeKind::DynamicEmitter { .. }
+                ) {
+                    mark_radius3(node.pos);
+                }
+            }
+            if has_dynamic_zones {
+                for (idx, &flag) in is_d_core.iter().enumerate() {
+                    if flag != 0 {
+                        if let Some(p) = bounds.position_of(idx) {
+                            mark_radius3(p);
+                        }
+                    }
+                }
+            }
+            let in_d_read = |idx: usize| -> bool {
+                (d_read_bits[idx >> 6] & (1u64 << (idx & 63))) != 0
+            };
+            for (i, node) in nodes.iter().enumerate() {
+                if !matches!(
+                    node.kind,
+                    NodeKind::Boundary
+                        | NodeKind::DynamicEmitter { .. }
+                        | NodeKind::WireProxy { .. }
+                ) && in_d_read(node.world_idx)
+                {
+                    node_is_seam[i] = 1;
+                }
+            }
+            for (ni, net) in dust_nets.iter().enumerate() {
+                let s = net.cell_start as usize;
+                let e = s + net.cell_len as usize;
+                if dust_cells[s..e].iter().any(|dc| in_d_read(dc.world_idx)) {
+                    net_is_seam[ni] = 1;
+                }
+            }
+        }
+
         let mut engine = Box::new(Self {
             rules,
             nodes,
@@ -2267,6 +2372,7 @@ impl CompiledTickEngine {
             running: vec![0; total_nodes],
             ring: Box::new(std::array::from_fn(|_| (0u64, Vec::new()))),
             ring_mask: 0,
+            last_collected_tick: u64::MAX,
             overflow: BTreeMap::new(),
             next_seq: 0,
             pending_count: 0,
@@ -2276,6 +2382,12 @@ impl CompiledTickEngine {
             dirty_node_mark: vec![0; total_nodes],
             dirty_nets: Vec::new(),
             dirty_net_mark: vec![0; num_nets],
+            node_is_seam,
+            net_is_seam,
+            dirty_seam_nodes: Vec::new(),
+            dirty_seam_node_mark: vec![0; total_nodes],
+            dirty_seam_nets: Vec::new(),
+            dirty_seam_net_mark: vec![0; num_nets],
             boundary_hits: Vec::new(),
             boundary_hit_mark: vec![0; total_nodes],
             compiled_owned_init,
@@ -2450,8 +2562,8 @@ impl CompiledTickEngine {
     }
 
     #[inline]
-    pub(crate) fn has_dirty(&self) -> bool {
-        !self.dirty_nodes.is_empty() || !self.dirty_nets.is_empty()
+    pub(crate) fn has_seam_dirty(&self) -> bool {
+        !self.dirty_seam_nodes.is_empty() || !self.dirty_seam_nets.is_empty()
     }
 
     /// Whether `pos` is owned by a compiled non-boundary node (Repeater,
@@ -2621,6 +2733,10 @@ impl CompiledTickEngine {
             self.dirty_node_mark[i] = 1;
             self.dirty_nodes.push(nid);
         }
+        if self.node_is_seam[i] != 0 && self.dirty_seam_node_mark[i] == 0 {
+            self.dirty_seam_node_mark[i] = 1;
+            self.dirty_seam_nodes.push(nid);
+        }
     }
 
     #[inline]
@@ -2633,6 +2749,10 @@ impl CompiledTickEngine {
             if self.dirty_net_mark[ni] == 0 {
                 self.dirty_net_mark[ni] = 1;
                 self.dirty_nets.push(net_id);
+            }
+            if self.net_is_seam[ni] != 0 && self.dirty_seam_net_mark[ni] == 0 {
+                self.dirty_seam_net_mark[ni] = 1;
+                self.dirty_seam_nets.push(net_id);
             }
         }
     }
@@ -2682,8 +2802,17 @@ impl CompiledTickEngine {
         if best == 15 {
             return 15;
         }
+        let len = node.main_len as usize;
+        if len == 0 {
+            return best;
+        }
         let start = node.main_start as usize;
-        let end = start + node.main_len as usize;
+        if len == 1 {
+            let edge = self.in_edges[start];
+            let p = self.power[edge.src as usize].saturating_sub(edge.loss);
+            return best.max(p);
+        }
+        let end = start + len;
         for edge in &self.in_edges[start..end] {
             let p = self.power[edge.src as usize].saturating_sub(edge.loss);
             if p > best {
@@ -2703,8 +2832,17 @@ impl CompiledTickEngine {
         if best == 15 {
             return 15;
         }
+        let len = node.side_len as usize;
+        if len == 0 {
+            return best;
+        }
         let start = node.side_start as usize;
-        let end = start + node.side_len as usize;
+        if len == 1 {
+            let edge = self.in_edges[start];
+            let p = self.power[edge.src as usize].saturating_sub(edge.loss);
+            return best.max(p);
+        }
+        let end = start + len;
         for edge in &self.in_edges[start..end] {
             let p = self.power[edge.src as usize].saturating_sub(edge.loss);
             if p > best {
@@ -2837,13 +2975,15 @@ impl CompiledTickEngine {
     #[inline]
     fn notify_shape_watchers(&mut self, src_id: u32, now: u64, boundary: bool) {
         let node = &self.nodes[src_id as usize];
-        let start = node.out_start as usize;
-        let end = start + node.out_len as usize;
+        let slen = node.shape_len as usize;
+        if slen == 0 {
+            return;
+        }
+        let start = node.out_start as usize + node.out_len as usize;
+        let end = start + slen;
         for ei in start..end {
-            let edge = self.out_edges[ei];
-            if edge.kind == OutKind::ShapeWatch {
-                self.trigger_observer(edge.dst, now, boundary);
-            }
+            let dst = self.out_edges[ei].dst;
+            self.trigger_observer(dst, now, boundary);
         }
     }
 
@@ -2943,6 +3083,10 @@ impl CompiledTickEngine {
             self.dirty_net_mark[ni] = 1;
             self.dirty_nets.push(net_id);
         }
+        if self.net_is_seam[ni] != 0 && self.dirty_seam_net_mark[ni] == 0 {
+            self.dirty_seam_net_mark[ni] = 1;
+            self.dirty_seam_nets.push(net_id);
+        }
         let proxy_nid = self.frozen_cells[fi].proxy_nid;
         let pi = proxy_nid as usize;
         let new_p = self.eval_main(pi);
@@ -2970,7 +3114,7 @@ impl CompiledTickEngine {
             NodeKind::Repeater {
                 delay, prioritize, ..
             } => {
-                if self.locked[i] != 0 || self.running[i] != 0 {
+                if self.pending[i] != 0 || self.locked[i] != 0 || self.running[i] != 0 {
                     return;
                 }
                 let input = self.eval_main(i) > 0;
@@ -2994,7 +3138,7 @@ impl CompiledTickEngine {
                 analog_through,
                 ..
             } => {
-                if self.running[i] != 0 {
+                if self.pending[i] != 0 || self.running[i] != 0 {
                     return;
                 }
                 let out = self.eval_comparator(i, subtract, analog_rear, analog_through);
@@ -3011,7 +3155,7 @@ impl CompiledTickEngine {
                 self.schedule(nid, now, COMPARATOR_DELAY, prio, boundary);
             }
             NodeKind::Torch { .. } => {
-                if self.running[i] != 0 {
+                if self.pending[i] != 0 || self.running[i] != 0 {
                     return;
                 }
                 let sup_powered = self.eval_main(i) > 0;
@@ -3639,6 +3783,7 @@ impl CompiledTickEngine {
             side_len: 0,
             out_start,
             out_len,
+            shape_len: 0,
             net_start,
             net_len,
         });
@@ -3649,6 +3794,8 @@ impl CompiledTickEngine {
         self.pending.push(0);
         self.running.push(0);
         self.dirty_node_mark.push(0);
+        self.node_is_seam.push(1);
+        self.dirty_seam_node_mark.push(0);
         self.boundary_hit_mark.push(0);
         self.is_metastable.push(false);
 
@@ -3662,12 +3809,11 @@ impl CompiledTickEngine {
     pub(crate) fn collect_due(&mut self, now: u64) -> usize {
         self.due_buf.clear();
         if self.pending_count > 0 {
-            let mut mask = self.ring_mask;
-            while mask != 0 {
-                let slot = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                if self.ring[slot].0 <= now {
-                    self.ring_mask &= !(1u64 << slot);
+            if self.last_collected_tick.wrapping_add(1) == now {
+                let slot = (now & RING_MASK_BITS) as usize;
+                let bit = 1u64 << slot;
+                if (self.ring_mask & bit) != 0 && self.ring[slot].0 <= now {
+                    self.ring_mask &= !bit;
                     let list = &mut self.ring[slot].1;
                     for entry in list.iter() {
                         let i = entry.node as usize;
@@ -3677,27 +3823,64 @@ impl CompiledTickEngine {
                     self.pending_count -= list.len();
                     self.due_buf.extend(list.drain(..));
                 }
-            }
-            while self
-                .overflow
-                .first_key_value()
-                .is_some_and(|(&k, _)| k <= now)
-            {
-                if let Some((_, entries)) = self.overflow.pop_first() {
-                    for entry in &entries {
-                        let i = entry.node as usize;
-                        self.pending[i] = 0;
-                        self.running[i] = 1;
+            } else {
+                let mut mask = self.ring_mask;
+                while mask != 0 {
+                    let slot = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    if self.ring[slot].0 <= now {
+                        self.ring_mask &= !(1u64 << slot);
+                        let list = &mut self.ring[slot].1;
+                        for entry in list.iter() {
+                            let i = entry.node as usize;
+                            self.pending[i] = 0;
+                            self.running[i] = 1;
+                        }
+                        self.pending_count -= list.len();
+                        self.due_buf.extend(list.drain(..));
                     }
-                    self.pending_count -= entries.len();
-                    self.due_buf.extend(entries);
                 }
             }
-            if self.due_buf.len() > 1 {
-                self.due_buf
-                    .sort_unstable_by_key(|e| (e.target, e.priority, e.seq));
+            if !self.overflow.is_empty() {
+                while self
+                    .overflow
+                    .first_key_value()
+                    .is_some_and(|(&k, _)| k <= now)
+                {
+                    if let Some((_, entries)) = self.overflow.pop_first() {
+                        for entry in &entries {
+                            let i = entry.node as usize;
+                            self.pending[i] = 0;
+                            self.running[i] = 1;
+                        }
+                        self.pending_count -= entries.len();
+                        self.due_buf.extend(entries);
+                    }
+                }
+            }
+            let len = self.due_buf.len();
+            if len > 1 {
+                let mut sorted = true;
+                let mut prev = (
+                    self.due_buf[0].target,
+                    self.due_buf[0].priority,
+                    self.due_buf[0].seq,
+                );
+                for e in &self.due_buf[1..] {
+                    let cur = (e.target, e.priority, e.seq);
+                    if cur < prev {
+                        sorted = false;
+                        break;
+                    }
+                    prev = cur;
+                }
+                if !sorted {
+                    self.due_buf
+                        .sort_unstable_by_key(|e| (e.target, e.priority, e.seq));
+                }
             }
         }
+        self.last_collected_tick = now;
         self.due_buf
             .partition_point(|e| e.priority < TickPriority::Normal)
     }
@@ -3873,6 +4056,111 @@ impl CompiledTickEngine {
         std::mem::take(&mut self.boundary_hits)
     }
 
+    /// Synchronize ONLY the dirty seam nodes and seam dust nets readable by
+    /// dynamic pockets (`D`), leaving interior compiled nodes/nets lazy until
+    /// `sync_dirty_to_world` / `flush_all_into` runs.
+    pub(crate) fn sync_seam_to_world(
+        &mut self,
+        world: &mut World,
+        comparator_out: &mut crate::behaviour::ComparatorOutputs,
+    ) {
+        if self.dirty_seam_nodes.is_empty() && self.dirty_seam_nets.is_empty() {
+            return;
+        }
+        let (states, dirty_pages, dirty_comps) = world.raw_states_and_dirty_mut();
+        let track_dirty = !dirty_pages.is_empty();
+        let mut mutated_topology = false;
+        for &nid in &self.dirty_seam_nodes {
+            let i = nid as usize;
+            self.dirty_seam_node_mark[i] = 0;
+            let node = &self.nodes[i];
+            let on = self.powered[i] != 0;
+            let new_state = match node.kind {
+                NodeKind::Repeater {
+                    unlocked,
+                    locked_states,
+                    ..
+                } => {
+                    if self.locked[i] != 0 {
+                        locked_states.get(on)
+                    } else {
+                        unlocked.get(on)
+                    }
+                }
+                NodeKind::Comparator { states: pair, .. } => {
+                    comparator_out.insert(node.pos, self.power[i]);
+                    if track_dirty {
+                        dirty_comps.push(node.pos);
+                    }
+                    pair.get(on)
+                }
+                NodeKind::Torch { states: pair, .. }
+                | NodeKind::Lamp { states: pair }
+                | NodeKind::Lever { states: pair, .. }
+                | NodeKind::Button { states: pair, .. }
+                | NodeKind::Observer { states: pair, .. } => pair.get(on),
+                NodeKind::ExternalSource { current, .. } => {
+                    mutated_topology = true;
+                    current
+                }
+                NodeKind::WireProxy { .. }
+                | NodeKind::DynamicEmitter { .. }
+                | NodeKind::Boundary => continue,
+            };
+            states[node.world_idx] = new_state;
+            if track_dirty {
+                dirty_pages[node.world_idx >> 14] |= 1u64 << ((node.world_idx >> 8) & 63);
+            }
+        }
+        self.dirty_seam_nodes.clear();
+
+        if !self.dirty_seam_nets.is_empty() {
+            let info = self.rules.power_info_arc();
+            for &net_id in &self.dirty_seam_nets {
+                let ni = net_id as usize;
+                self.dirty_seam_net_mark[ni] = 0;
+                let net = &self.dust_nets[ni];
+                let cstart = net.cell_start as usize;
+                let cend = cstart + net.cell_len as usize;
+                for dc in &self.dust_cells[cstart..cend] {
+                    if dc.frozen_id != NO_NODE && self.frozen_cells[dc.frozen_id as usize].frozen {
+                        continue;
+                    }
+                    let mut best = dc.const_floor;
+                    if best < 15 {
+                        let dstart = dc.drv_start as usize;
+                        let dend = dstart + dc.drv_len as usize;
+                        for edge in &self.dust_cell_drivers[dstart..dend] {
+                            let p = self.power[edge.src as usize].saturating_sub(edge.loss);
+                            if p > best {
+                                best = p;
+                                if best == 15 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let old = states[dc.world_idx];
+                    let old_p = ((info[old.raw() as usize] >> SHIFT_LEVEL) & 15) as u8;
+                    let shape_changed = self.rules.wire_shape_code_of(old) != dc.shape_code;
+                    if best != old_p || shape_changed {
+                        if shape_changed {
+                            mutated_topology = true;
+                        }
+                        states[dc.world_idx] = self.rules.wire_state_by_code(best, dc.shape_code);
+                        if track_dirty {
+                            dirty_pages[dc.world_idx >> 14] |= 1u64 << ((dc.world_idx >> 8) & 63);
+                        }
+                    }
+                }
+            }
+            self.dirty_seam_nets.clear();
+        }
+        if mutated_topology {
+            world.clear_wire_nets();
+        }
+    }
+
     /// Synchronize ONLY the dirty component states and dirty dust nets back
     /// into `world`, `comparator_out`, and `toggles`.
     pub(crate) fn sync_dirty_to_world(
@@ -3884,6 +4172,14 @@ impl CompiledTickEngine {
         if self.dirty_nodes.is_empty() && self.dirty_nets.is_empty() {
             return;
         }
+        for &nid in &self.dirty_seam_nodes {
+            self.dirty_seam_node_mark[nid as usize] = 0;
+        }
+        self.dirty_seam_nodes.clear();
+        for &net_id in &self.dirty_seam_nets {
+            self.dirty_seam_net_mark[net_id as usize] = 0;
+        }
+        self.dirty_seam_nets.clear();
         let (states, dirty_pages, dirty_comps) = world.raw_states_and_dirty_mut();
         let track_dirty = !dirty_pages.is_empty();
         let mut mutated_topology = false;
@@ -4273,6 +4569,70 @@ mod tests {
             );
             assert_eq!(plain.comparator_outputs(), comp.comparator_outputs());
         }
+        assert_eq!(comp.compiled_tick_compiles(), 1);
+        assert!(comp.compiled_tick_active());
+    }
+
+    #[test]
+    fn hybrid_look_detector_with_logic_sea_parity_exact() {
+        // A Breeze + iron golem + player-owned arrow + deflected wind charge
+        // hitting a target block that feeds a compiled comparator/wire/repeater/
+        // lamp logic sea. Must stay in CompiledTickEngine (`compiles == 1`,
+        // zero bailouts) with 100% vanilla bit-exact parity.
+        let mut blocks: Vec<(Pos, &str)> = Vec::new();
+        for x in 0..=14 {
+            for z in 0..=6 {
+                blocks.push((Pos::new(x, 0, z), "minecraft:stone"));
+            }
+        }
+        // Target block at (4, 1, 3) feeding a compiled repeater/wire/lamp chain.
+        blocks.push((Pos::new(4, 1, 3), "minecraft:target[power=0]"));
+        for x in 5..=11 {
+            blocks.push((
+                Pos::new(x, 1, 3),
+                "minecraft:repeater[delay=1,facing=west,locked=false,powered=false]",
+            ));
+        }
+        blocks.push((Pos::new(12, 1, 3), "minecraft:redstone_lamp[lit=false]"));
+
+        let setup = |live: bool| {
+            let mut sim = make_sim(&blocks);
+            for p in 1..=15 {
+                let _ = sim.registry_mut().intern(&format!("minecraft:target[power={p}]"));
+            }
+            let mut t = std::mem::take(sim.behaviours_mut());
+            register_all(sim.registry_mut(), &mut t);
+            *sim.behaviours_mut() = t;
+            sim.world_mut().set_live_wire_plans(live);
+            // Spawn a wind charge flying straight east toward target block (4, 1, 3).
+            sim.spawn_wind_charge(
+                "minecraft:breeze_wind_charge",
+                [1.5, 1.5, 3.5],
+                [0.7, 0.0, 0.0],
+                None,
+            );
+            sim
+        };
+
+        let mut plain = setup(false);
+        let mut comp = setup(true);
+        let mut lamp_ever_lit = false;
+        for _ in 0..40 {
+            plain.step();
+            comp.step();
+            if comp.registry().descriptor(comp.world().get(Pos::new(12, 1, 3)))
+                == Some("minecraft:redstone_lamp[lit=true]")
+            {
+                lamp_ever_lit = true;
+            }
+            assert!(
+                plain.world() == comp.world(),
+                "hybrid look-detector world diff at tick {}",
+                plain.tick_count()
+            );
+            assert_eq!(plain.comparator_outputs(), comp.comparator_outputs());
+        }
+        assert!(lamp_ever_lit, "expected deflected wind charge -> target -> compiled lamp");
         assert_eq!(comp.compiled_tick_compiles(), 1);
         assert!(comp.compiled_tick_active());
     }

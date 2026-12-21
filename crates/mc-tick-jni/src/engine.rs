@@ -99,6 +99,65 @@ pub struct RegionSnapshot {
     pub entities: Vec<SpawnedEntity>,
 }
 
+/// Decode an item specification string (`"minecraft:redstone"` or
+/// `"minecraft:white_shulker_box|0:64:minecraft:redstone,..."`) into `(id, contents)`.
+pub(crate) fn decode_item_spec(spec: &str) -> (String, Option<Vec<ItemStack>>) {
+    let Some((base, rest)) = spec.split_once('|') else {
+        return (spec.to_string(), None);
+    };
+    if rest.is_empty() {
+        return (base.to_string(), None);
+    }
+    let mut nested = Vec::new();
+    for entry in rest.split(',') {
+        let mut parts = entry.splitn(3, ':');
+        let (Some(s_str), Some(c_str), Some(id_str)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if let (Ok(slot), Ok(count)) = (s_str.parse::<u8>(), c_str.parse::<u8>()) {
+            if count > 0 && !id_str.is_empty() {
+                nested.push(ItemStack {
+                    slot,
+                    id: id_str.to_string(),
+                    count,
+                    contents: None,
+                });
+            }
+        }
+    }
+    (
+        base.to_string(),
+        if nested.is_empty() {
+            None
+        } else {
+            Some(nested)
+        },
+    )
+}
+
+/// Encode an `ItemStack` into a palette string, preserving nested shulker box
+/// `DataComponents.CONTAINER` items after `'|'` when non-empty.
+pub(crate) fn encode_item_spec(stack: &ItemStack) -> String {
+    let Some(nested) = stack.contents.as_deref() else {
+        return stack.id.clone();
+    };
+    if nested.is_empty() {
+        return stack.id.clone();
+    }
+    let mut out = String::with_capacity(stack.id.len() + 1 + nested.len() * 24);
+    out.push_str(&stack.id);
+    out.push('|');
+    for (idx, inner) in nested.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        use std::fmt::Write as _;
+        let _ = write!(out, "{}:{}:{}", inner.slot, inner.count, inner.id);
+    }
+    out
+}
+
 /// A single inventory slot change to flush back into a `ServerLevel` block entity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InventorySlotDelta {
@@ -1207,6 +1266,14 @@ impl FabricRegionEngine {
             return;
         }
         self.flushed_inv_gen = cur_inv_gen;
+        // Include any newly-placed container (e.g. a dispenser placing a shulker box).
+        let mut extra_positions: Vec<Pos> = Vec::new();
+        for &pos in self.sim.inventories().keys() {
+            if self.in_bounds(pos) && !self.active_container_positions.contains(&pos) {
+                extra_positions.push(pos);
+            }
+        }
+        self.active_container_positions.extend(extra_positions);
         for i in 0..self.active_container_positions.len() {
             let pos = self.active_container_positions[i];
             self.collect_inventory_delta_packed(pos, out);
@@ -1251,13 +1318,16 @@ impl FabricRegionEngine {
                 .and_then(|p| p.iter().find(|s| s.slot == slot));
             let changed = match (cur_stack, prev_stack) {
                 (None, None) => false,
-                (Some(a), Some(b)) => a.id != b.id || a.count != b.count,
+                (Some(a), Some(b)) => {
+                    a.id != b.id || a.count != b.count || a.contents != b.contents
+                }
                 _ => true,
             };
             if changed {
                 match cur_stack {
                     Some(s) => {
-                        let item_idx = self.intern_item_id(&s.id);
+                        let spec = encode_item_spec(s);
+                        let item_idx = self.intern_item_id(&spec);
                         out.push(pos.x);
                         out.push(pos.y);
                         out.push(pos.z);
@@ -1792,5 +1862,75 @@ mod tests {
         let compiles = i64::from_ne_bytes(buf[24..32].try_into().unwrap());
         assert_eq!(tier, ExecutionTier::LiveCompiled as i64);
         assert_eq!(compiles, 1, "draining deltas must not drop and recompile CompiledTickEngine");
+    }
+
+    #[test]
+    fn nested_shulker_box_dispense_and_flush_preserves_contents() {
+        let (shulker_id, shulker_contents) = decode_item_spec(
+            "minecraft:white_shulker_box|0:64:minecraft:redstone,1:1:minecraft:wooden_shovel",
+        );
+        assert_eq!(shulker_id, "minecraft:white_shulker_box");
+        let inner = shulker_contents.clone().expect("nested shulker items");
+        assert_eq!(inner.len(), 2);
+
+        let shulker_stack = ItemStack {
+            slot: 0,
+            id: shulker_id,
+            count: 1,
+            contents: shulker_contents,
+        };
+        assert_eq!(
+            encode_item_spec(&shulker_stack),
+            "minecraft:white_shulker_box|0:64:minecraft:redstone,1:1:minecraft:wooden_shovel"
+        );
+
+        // Dispenser at (1,1,1) facing east holds a filled shulker box; lever at
+        // (1,2,1) triggers it so it places the shulker box at (2,1,1) with its
+        // inner items intact and flushes both the shulker block and inner slots!
+        let snap = RegionSnapshot {
+            origin: Pos::new(0, 0, 0),
+            size: (5, 4, 4),
+            data_version: 0,
+            palette: vec![
+                "minecraft:stone".into(),
+                "minecraft:dispenser[facing=east,triggered=false]".into(),
+                "minecraft:lever[face=floor,facing=north,powered=false]".into(),
+            ],
+            blocks: vec![
+                (Pos::new(1, 0, 1), 0),
+                (Pos::new(2, 0, 1), 0),
+                (Pos::new(1, 1, 1), 1),
+                (Pos::new(1, 2, 1), 2),
+            ],
+            block_entities: vec![Pos::new(1, 1, 1)],
+            comparator_outputs: vec![],
+            containers: vec![ContainerSnapshot {
+                pos: Pos::new(1, 1, 1),
+                block_name: "minecraft:dispenser".into(),
+                stacks: vec![shulker_stack],
+                blocked_slots: 0,
+            }],
+            pending_ticks: vec![],
+            entities: vec![],
+        };
+
+        let mut engine = FabricRegionEngine::from_snapshot(snap).expect("build engine");
+        engine.use_block(Pos::new(1, 2, 1)).expect("toggle lever");
+        engine.step(6, false);
+        let deltas = engine.drain_inventory_deltas();
+        assert!(
+            deltas.iter().any(|d| d.pos == Pos::new(2, 1, 1)
+                && d.slot == 0
+                && d.count == 64
+                && d.item_id == "minecraft:redstone"),
+            "expected dispensed shulker inner slot 0 in flushed deltas: {deltas:?}"
+        );
+        assert!(
+            deltas.iter().any(|d| d.pos == Pos::new(2, 1, 1)
+                && d.slot == 1
+                && d.count == 1
+                && d.item_id == "minecraft:wooden_shovel"),
+            "expected dispensed shulker inner slot 1 in flushed deltas: {deltas:?}"
+        );
     }
 }

@@ -1560,6 +1560,47 @@ impl<'a> TickCtx<'a> {
     /// A jukebox starts playing *between* its inventory change and its
     /// comparator notification. Other callers use set_inventory_slot.
     pub(crate) fn write_slot(&mut self, pos: Pos, slot: u8, to: Option<(String, u8)>) -> bool {
+        if self.inv_log.is_none() {
+            match to {
+                None => {
+                    let Some(inv) = self.inventories.get_mut(&pos) else {
+                        return false;
+                    };
+                    let Some(idx) = inv.stacks.iter().position(|s| s.slot == slot && s.count > 0)
+                    else {
+                        return false;
+                    };
+                    inv.stacks.swap_remove(idx);
+                    self.world.bump_inv_gen_at(pos);
+                    return true;
+                }
+                Some((id, count)) => {
+                    let inv = self
+                        .inventories
+                        .entry(pos)
+                        .or_insert_with(|| crate::inventory::Inventory::empty(0));
+                    if let Some(existing) = inv.stacks.iter_mut().find(|s| s.slot == slot) {
+                        if existing.count == count && existing.id == id {
+                            return false;
+                        }
+                        if existing.id != id {
+                            existing.id = id;
+                        }
+                        existing.count = count;
+                        existing.contents = None;
+                    } else {
+                        inv.stacks.push(crate::inventory::ItemStack {
+                            slot,
+                            id,
+                            count,
+                            contents: None,
+                        });
+                    }
+                    self.world.bump_inv_gen_at(pos);
+                    return true;
+                }
+            }
+        }
         let from = self.inventory_slot(pos, slot);
         if from == to {
             return false;
@@ -1970,6 +2011,9 @@ pub(crate) enum CompiledCellKind {
         powered: bool,
         current: StateId,
     },
+    Target {
+        power: u8,
+    },
     Boundary {
         is_piston: bool,
         push_dir: Option<Dir>,
@@ -2363,14 +2407,16 @@ impl BehaviourTable {
                 states: o.states,
             },
             RegisteredBehaviour::Dynamic(b) => {
-                if b.name() == "target"
-                    && self.vanilla_rules().is_some_and(|r| {
-                        let info = r.power_info_arc();
-                        info.get(state.raw() as usize)
-                            .is_some_and(|&v| ((v >> crate::vanilla::SHIFT_LEVEL) & 15) == 0)
-                    })
-                {
-                    CompiledCellKind::Inert
+                if b.name() == "target" {
+                    let power = self
+                        .vanilla_rules()
+                        .and_then(|r| {
+                            r.power_info_arc()
+                                .get(state.raw() as usize)
+                                .map(|&v| ((v >> crate::vanilla::SHIFT_LEVEL) & 15) as u8)
+                        })
+                        .unwrap_or(0);
+                    CompiledCellKind::Target { power }
                 } else {
                     CompiledCellKind::Boundary {
                         is_piston: false,

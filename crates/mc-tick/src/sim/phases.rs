@@ -141,14 +141,26 @@ impl Simulation {
 
     /// Whether every registered block-entity ticker (hopper) is currently
     /// guaranteed to be a no-op (zero cooldown, and either disabled or empty
-    /// with no non-empty container above).
+    /// with no non-empty container above and no nearby/moving item entity).
     #[cfg(feature = "live-wire-plans")]
     fn all_hoppers_idle(&self) -> bool {
         if self.tickers.is_empty() {
             return true;
         }
-        if !self.item_entities.items.is_empty() || !self.minecarts.is_empty() {
+        if !self.minecarts.is_empty() {
             return false;
+        }
+        let mut any_moving_item = false;
+        for item in &self.item_entities.items {
+            if !item.removed
+                && (!item.on_ground
+                    || item.vel[0] != 0.0
+                    || item.vel[2] != 0.0
+                    || item.stuck.is_some())
+            {
+                any_moving_item = true;
+                break;
+            }
         }
         let rules = self.behaviours.vanilla_rules();
         for &tpos in &self.tickers {
@@ -166,6 +178,36 @@ impl Simulation {
             }
             if flags & crate::behaviour::FLAG_NON_TOPO_BOUNDARY == 0 {
                 return false;
+            }
+            if any_moving_item {
+                return false;
+            }
+            if !self.item_entities.items.is_empty() {
+                let smin = [
+                    f64::from(tpos.x),
+                    f64::from(tpos.y) + 0.6875,
+                    f64::from(tpos.z),
+                ];
+                let smax = [
+                    f64::from(tpos.x) + 1.0,
+                    f64::from(tpos.y) + 2.0,
+                    f64::from(tpos.z) + 1.0,
+                ];
+                for item in &self.item_entities.items {
+                    if item.removed {
+                        continue;
+                    }
+                    let (emin, emax) = crate::entity::item_aabb(item.pos);
+                    if emin[0] < smax[0]
+                        && emax[0] > smin[0]
+                        && emin[1] < smax[1]
+                        && emax[1] > smin[1]
+                        && emin[2] < smax[2]
+                        && emax[2] > smin[2]
+                    {
+                        return false;
+                    }
+                }
             }
             if self
                 .inventories
@@ -224,11 +266,11 @@ impl Simulation {
             || !self.item_entities.pending_spawns.is_empty()
             || self.item_entities.wire_orientation.is_some()
             || !self.minecarts.is_empty()
-            || !self.bodies.is_empty()
             || !self.tnts.is_empty()
-            || !self.arrows.is_empty()
-            || !self.wind_charges.is_empty()
-            || !self.breeze_ai.is_empty()
+            || self
+                .bodies
+                .iter()
+                .any(|b| !matches!(b.physics, crate::entity::BodyPhysics::Frozen { .. }))
             || self.refusal().is_some()
         {
             return false;
@@ -262,6 +304,9 @@ impl Simulation {
         {
             return false;
         }
+        let has_projectiles = !self.arrows.is_empty()
+            || !self.wind_charges.is_empty()
+            || !self.breeze_ai.is_empty();
         match crate::compiled_tick::CompiledTickEngine::try_compile(
             &self.world,
             &self.behaviours,
@@ -272,6 +317,7 @@ impl Simulation {
             &self.toggles,
             &self.compiled_dynamic_sources,
             &self.compiled_dynamic_zone,
+            has_projectiles,
         ) {
             crate::compiled_tick::TryCompileOutcome::Compiled(mut eng) => {
                 // Keep any pending Boundary/DynamicEmitter ticks in `self.ticks`;
@@ -471,11 +517,7 @@ impl Simulation {
             if rounds > 16 {
                 return false;
             }
-            eng.sync_dirty_to_world(
-                &mut self.world,
-                &mut self.comparator_out,
-                &mut self.toggles,
-            );
+            eng.sync_seam_to_world(&mut self.world, &mut self.comparator_out);
             let hits = eng.take_boundary_hits();
             self.ticks.set_sequence(eng.next_seq());
             self.in_tick = true;
@@ -502,12 +544,16 @@ impl Simulation {
     ) -> (Option<StopReason>, bool) {
         let dyn_due = self.ticks.has_due(self.tick);
         let has_items = !self.item_entities.items.is_empty();
+        let has_projectiles = !self.arrows.is_empty()
+            || !self.wind_charges.is_empty()
+            || !self.breeze_ai.is_empty();
         let has_moves = !self.moves.is_empty();
 
         if !dyn_due
             && self.compiled_hoppers_idle
             && !has_moves
             && !has_items
+            && !has_projectiles
             && self.events.is_empty()
         {
             // Ultra-fast pure compiled tick path: runs the whole tick in one
@@ -571,11 +617,7 @@ impl Simulation {
                             break;
                         }
                     } else {
-                        eng.sync_dirty_to_world(
-                            &mut self.world,
-                            &mut self.comparator_out,
-                            &mut self.toggles,
-                        );
+                        eng.sync_seam_to_world(&mut self.world, &mut self.comparator_out);
                         self.ticks.set_sequence(eng.next_seq());
                         self.in_tick = true;
                         self.phase = Some(Phase::BlockTicks);
@@ -594,6 +636,7 @@ impl Simulation {
                         }
                         self.in_tick = false;
                         self.phase = None;
+                        self.compiled_hoppers_idle = false;
                         if !self.apply_hybrid_changes(eng)
                             || (eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng))
                         {
@@ -628,12 +671,8 @@ impl Simulation {
 
         // 2. BlockEvents (pistons, note blocks, etc.)
         if !self.events.is_empty() {
-            if eng.has_dirty() {
-                eng.sync_dirty_to_world(
-                    &mut self.world,
-                    &mut self.comparator_out,
-                    &mut self.toggles,
-                );
+            if eng.has_seam_dirty() {
+                eng.sync_seam_to_world(&mut self.world, &mut self.comparator_out);
             }
             self.ticks.set_sequence(eng.next_seq());
             self.in_tick = true;
@@ -641,6 +680,7 @@ impl Simulation {
             let stop = self.run_phase(Phase::BlockEvents);
             self.in_tick = false;
             self.phase = None;
+            self.compiled_hoppers_idle = false;
             if stop.is_some()
                 || !self.apply_hybrid_changes(eng)
                 || (eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng))
@@ -649,51 +689,119 @@ impl Simulation {
             }
         }
 
-        // 3. Entities (dropped item entities from shulker breaks / dispensers)
-        if !self.item_entities.items.is_empty() {
-            if eng.has_dirty() {
-                eng.sync_dirty_to_world(
-                    &mut self.world,
-                    &mut self.comparator_out,
-                    &mut self.toggles,
-                );
-            }
-            self.ticks.set_sequence(eng.next_seq());
-            self.in_tick = true;
-            self.world.begin_hybrid_tracking();
-            let stop = self.run_phase(Phase::Entities);
-            self.in_tick = false;
-            self.phase = None;
-            if stop.is_some()
-                || !self.apply_hybrid_changes(eng)
-                || (eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng))
+        // 3. Entities (dropped item entities + Breeze/arrow/wind-charge look detectors)
+        if !self.item_entities.items.is_empty() || has_projectiles {
+            if !self.behaviours.any_entity_inside
+                && self.minecarts.is_empty()
+                && self.tnts.is_empty()
             {
-                return (stop, true);
+                // Zero-sync fast path for item-entity and projectile motion:
+                // collision queries never read compiled redstone power states.
+                if !self.item_entities.items.is_empty() {
+                    let collision = SimCollision {
+                        world: &self.world,
+                        solidity: &self.solidity,
+                        frictions: &self.frictions,
+                        heights: &self.heights,
+                        shapes: &self.shapes,
+                        physics_origin: self.physics_origin,
+                        webs: &self.webs,
+                        water_kinds: &self.water_kinds,
+                        bubble_kinds: &self.bubble_kinds,
+                        rails: &self.rails,
+                        conductors: &self.conductors,
+                    };
+                    let mut any_moved = false;
+                    for index in 0..self.item_entities.items.len() {
+                        if self.item_entities.items[index].removed {
+                            continue;
+                        }
+                        let before = self.item_entities.items[index].pos;
+                        let id = self.item_entities.items[index].id;
+                        let escape_rng = matches!(
+                            self.data_version,
+                            Some(3465..=3700 | 3953 | 4058)
+                        )
+                        .then(|| {
+                            self.item_entities
+                                .escape_rng
+                                .get_or_insert_with(|| crate::rng::JavaRandom::new(0))
+                        });
+                        let alive = crate::entity::tick_item_versioned(
+                            &mut self.item_entities.items[index],
+                            &collision,
+                            self.data_version,
+                            self.item_entities.rest_phase.get(&id).copied(),
+                            escape_rng,
+                        );
+                        if !alive {
+                            any_moved = true;
+                            continue;
+                        }
+                        let after = self.item_entities.items[index].pos;
+                        if after != before {
+                            any_moved = true;
+                        }
+                        let crossed = before[0].floor() != after[0].floor()
+                            || before[1].floor() != after[1].floor()
+                            || before[2].floor() != after[2].floor();
+                        let interval = if crossed { 2 } else { 40 };
+                        if self.item_entities.items[index].tick_count % interval == 0 {
+                            crate::entity::merge_neighbours(&mut self.item_entities, index);
+                        }
+                    }
+                    if any_moved {
+                        self.compiled_hoppers_idle = false;
+                    }
+                }
+                if has_projectiles {
+                    let (target_hits, wind_bursts) = self.step_breezes_and_projectiles_motion();
+                    if !target_hits.is_empty() || !wind_bursts.is_empty() {
+                        if eng.has_seam_dirty() {
+                            eng.sync_seam_to_world(&mut self.world, &mut self.comparator_out);
+                        }
+                        self.ticks.set_sequence(eng.next_seq());
+                        self.in_tick = true;
+                        self.phase = Some(Phase::Entities);
+                        self.world.begin_hybrid_tracking();
+                        self.apply_projectile_world_hits(target_hits, wind_bursts);
+                        self.in_tick = false;
+                        self.phase = None;
+                        self.compiled_hoppers_idle = false;
+                        if self.refusal().is_some()
+                            || !self.apply_hybrid_changes(eng)
+                            || (eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng))
+                        {
+                            return (self.refusal().map(|_| StopReason::Unsupported), true);
+                        }
+                    }
+                }
+            } else {
+                if eng.has_seam_dirty() {
+                    eng.sync_seam_to_world(&mut self.world, &mut self.comparator_out);
+                }
+                self.ticks.set_sequence(eng.next_seq());
+                self.in_tick = true;
+                self.world.begin_hybrid_tracking();
+                let stop = self.run_phase(Phase::Entities);
+                self.in_tick = false;
+                self.phase = None;
+                self.compiled_hoppers_idle = false;
+                if stop.is_some()
+                    || !self.apply_hybrid_changes(eng)
+                    || (eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng))
+                {
+                    return (stop, true);
+                }
             }
         }
 
         // 4. BlockEntities (piston move landings + hoppers)
         let need_be = !self.moves.is_empty()
-            || (!self.tickers.is_empty()
-                && (!self.compiled_hoppers_idle || !self.item_entities.items.is_empty()));
+            || (!self.tickers.is_empty() && !self.compiled_hoppers_idle);
         if need_be {
-            let need_sync = eng.has_dirty()
-                && (!self.moves.is_empty()
-                    || !self.item_entities.items.is_empty()
-                    || self.tickers.iter().any(|&tpos| {
-                        let flags = self.behaviours.flags_of(self.world.get(tpos));
-                        flags & crate::behaviour::FLAG_HOPPER_DISABLED == 0
-                            && self
-                                .hopper_state
-                                .get(&tpos)
-                                .is_none_or(|h| h.cooldown <= 1)
-                    }));
-            if need_sync {
-                eng.sync_dirty_to_world(
-                    &mut self.world,
-                    &mut self.comparator_out,
-                    &mut self.toggles,
-                );
+            if eng.has_seam_dirty() {
+                eng.sync_seam_to_world(&mut self.world, &mut self.comparator_out);
             }
             self.ticks.set_sequence(eng.next_seq());
             self.in_tick = true;

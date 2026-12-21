@@ -2352,18 +2352,33 @@ impl Simulation {
         if self.breeze_ai.is_empty() && self.arrows.is_empty() && self.wind_charges.is_empty() {
             return;
         }
+        // 1. Existing wind charges tick after Breeze spawns & arrow intercepts.
+        let (target_hits, wind_bursts) = self.step_breezes_and_projectiles_motion();
+        self.apply_projectile_world_hits(target_hits, wind_bursts);
+    }
+
+    /// Advance Breeze AI, arrows, and wind charges without mutating world
+    /// blocks, returning any `(target_hits, wind_bursts)` to apply.
+    pub(super) fn step_breezes_and_projectiles_motion(
+        &mut self,
+    ) -> (
+        smallvec::SmallVec<[(Pos, [f64; 3], Dir, bool); 4]>,
+        smallvec::SmallVec<[([f64; 3], f64); 4]>,
+    ) {
+        let mut target_hits: smallvec::SmallVec<[(Pos, [f64; 3], Dir, bool); 4]> =
+            smallvec::SmallVec::new();
+        let mut wind_bursts: smallvec::SmallVec<[([f64; 3], f64); 4]> =
+            smallvec::SmallVec::new();
+        if self.breeze_ai.is_empty() && self.arrows.is_empty() && self.wind_charges.is_empty() {
+            return (target_hits, wind_bursts);
+        }
         // Lazily populate `colliders` if a unit test never called `set_physics_tables`.
         if self.colliders.len() < self.registry.len() {
             self.colliders =
                 crate::projectiles::build_collider_table(&self.registry, &self.solidity);
         }
 
-        // 1. Existing wind charges tick after Breeze spawns & arrow intercepts.
         let existing_wc_len = self.wind_charges.len();
-        let mut target_hits: smallvec::SmallVec<[(Pos, [f64; 3], Dir, bool); 4]> =
-            smallvec::SmallVec::new();
-        let mut wind_bursts: smallvec::SmallVec<[([f64; 3], f64); 4]> =
-            smallvec::SmallVec::new();
 
         // 2. Tick mounted Breezes (stack-allocated, zero heap allocations,
         //    reading precomputed boxes from `item_entities.others` so there are
@@ -2688,6 +2703,33 @@ impl Simulation {
             }
         }
 
+        (target_hits, wind_bursts)
+    }
+
+    /// Apply projectile target hits and wind-charge trigger bursts to the world.
+    pub(super) fn apply_projectile_world_hits(
+        &mut self,
+        target_hits: smallvec::SmallVec<[(Pos, [f64; 3], Dir, bool); 4]>,
+        wind_bursts: smallvec::SmallVec<[([f64; 3], f64); 4]>,
+    ) {
+        const TARGET_DESCS: [&str; 16] = [
+            "minecraft:target[power=0]",
+            "minecraft:target[power=1]",
+            "minecraft:target[power=2]",
+            "minecraft:target[power=3]",
+            "minecraft:target[power=4]",
+            "minecraft:target[power=5]",
+            "minecraft:target[power=6]",
+            "minecraft:target[power=7]",
+            "minecraft:target[power=8]",
+            "minecraft:target[power=9]",
+            "minecraft:target[power=10]",
+            "minecraft:target[power=11]",
+            "minecraft:target[power=12]",
+            "minecraft:target[power=13]",
+            "minecraft:target[power=14]",
+            "minecraft:target[power=15]",
+        ];
         // 5. Apply `TargetBlock.onProjectileHit` outputs & schedule decay ticks.
         for (tpos, hit_loc, face, is_arrow) in target_hits {
             if self.ticks.is_pending(tpos) {
@@ -2695,8 +2737,8 @@ impl Simulation {
             }
             let strength = crate::projectiles::target_redstone_strength(hit_loc, face);
             let delay = if is_arrow { 20 } else { 8 };
-            let desc = format!("minecraft:target[power={strength}]");
-            if let Some(state) = self.registry.get(&desc) {
+            let desc = TARGET_DESCS[(strength as usize).min(15)];
+            if let Some(state) = self.registry.get(desc) {
                 let mut ctx = self.ctx();
                 ctx.set(tpos, state);
                 ctx.schedule(tpos, delay, crate::schedule::TickPriority::Normal);

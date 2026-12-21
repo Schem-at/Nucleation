@@ -1186,17 +1186,18 @@ impl<P: PowerSource> Hopper<P> {
             return false;
         }
         for slot in 0..HOPPER_SLOTS {
-            if let Some((id, count)) = ctx.inventory_slot(pos, slot) {
-                for (seg, seg_slots) in segments {
-                    if let Some(target_slot) =
-                        insert_one(ctx, &self.power, Some(pos), *seg, *seg_slots, &id)
-                    {
-                        let carried = ctx.take_slot_contents(pos, slot);
-                        let remaining = count - 1;
-                        ctx.set_inventory_slot(pos, slot, (remaining > 0).then(|| (id, remaining)));
-                        ctx.set_slot_contents(*seg, target_slot, carried);
-                        return true;
-                    }
+            let Some((id, count)) = ctx.inventory_slot(pos, slot) else {
+                continue;
+            };
+            for (seg, seg_slots) in segments {
+                if let Some(target_slot) =
+                    insert_one(ctx, &self.power, Some(pos), *seg, *seg_slots, &id)
+                {
+                    let carried = ctx.take_slot_contents(pos, slot);
+                    let remaining = count - 1;
+                    ctx.set_inventory_slot(pos, slot, (remaining > 0).then(|| (id, remaining)));
+                    ctx.set_slot_contents(*seg, target_slot, carried);
+                    return true;
                 }
             }
         }
@@ -1234,7 +1235,21 @@ impl<P: PowerSource> Hopper<P> {
         // occupied slot of the container above" spans both halves.
         let mut attempted: Option<Pos> = None;
         for (seg, seg_slots) in segments {
-            for slot in 0..(*seg_slots).min(255) as u8 {
+            let Some(inv) = ctx.inventories.get(seg) else {
+                continue;
+            };
+            if inv.is_empty() {
+                continue;
+            }
+            let max_slot = (*seg_slots).min(255) as u8;
+            let mut occupied: smallvec::SmallVec<[u8; 8]> = inv
+                .stacks
+                .iter()
+                .filter(|s| s.count > 0 && s.slot < max_slot)
+                .map(|s| s.slot)
+                .collect();
+            occupied.sort_unstable();
+            for slot in occupied {
                 if let Some((id, count)) = ctx.inventory_slot(*seg, slot) {
                     attempted.get_or_insert(*seg);
                     if let Some(target_slot) =
@@ -1332,7 +1347,7 @@ impl<P: PowerSource> Hopper<P> {
             f64::from(pos.z) + 1.0,
         ];
         for index in 0..ctx.item_entities.items.len() {
-            let (item_id, count, intersects) = {
+            let (item_id, count) = {
                 let entity = &ctx.item_entities.items[index];
                 if entity.removed {
                     continue;
@@ -1344,11 +1359,11 @@ impl<P: PowerSource> Hopper<P> {
                     && emax[1] > suck_min[1]
                     && emin[2] < suck_max[2]
                     && emax[2] > suck_min[2];
-                (entity.item.0.clone(), entity.item.1, intersects)
+                if !intersects {
+                    continue;
+                }
+                (entity.item.0.clone(), entity.item.1)
             };
-            if !intersects {
-                continue;
-            }
             let mut absorbed = 0u8;
             let mut landed_slot = None;
             while absorbed < count {

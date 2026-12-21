@@ -20,6 +20,7 @@ import net.minecraft.commands.arguments.blocks.BlockStateParser;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.HolderLookup;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.Identifier;
@@ -39,6 +40,7 @@ import net.minecraft.world.entity.projectile.arrow.AbstractArrow;
 import net.minecraft.world.entity.projectile.hurtingprojectile.windcharge.AbstractWindCharge;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.component.ItemContainerContents;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
@@ -146,7 +148,7 @@ public final class RegionEngine {
     private ByteBuffer directBuf = ByteBuffer.allocateDirect(INITIAL_DIRECT_BUFFER_BYTES)
             .order(ByteOrder.nativeOrder());
     private final List<BlockState> paletteCache = new ArrayList<>();
-    private final List<Item> itemPaletteCache = new ArrayList<>();
+    private final List<ItemStack> itemPaletteCache = new ArrayList<>();
 
     private volatile long rate = 1;
     private volatile boolean paused = false;
@@ -327,7 +329,7 @@ public final class RegionEngine {
                         for (int slot = 0; slot < size; slot++) {
                             ItemStack stack = container.getItem(slot);
                             if (!stack.isEmpty()) {
-                                String itemId = BuiltInRegistries.ITEM.getKey(stack.getItem()).toString();
+                                String itemId = encodeItemSpec(stack);
                                 int itemIdx = itemNameIds.computeIfAbsent(itemId, k -> {
                                     int id = itemNames.size();
                                     itemNames.add(k);
@@ -831,7 +833,7 @@ public final class RegionEngine {
         for (int slot = 0; slot < size; slot++) {
             ItemStack stack = container.getItem(slot);
             if (!stack.isEmpty()) {
-                ids.add(BuiltInRegistries.ITEM.getKey(stack.getItem()).toString());
+                ids.add(encodeItemSpec(stack));
                 sc.add2(slot, stack.getCount());
             }
         }
@@ -1089,12 +1091,87 @@ public final class RegionEngine {
         if (expectedItemPalLen > itemPaletteCache.size()) {
             String[] addedItems = NativeTickBridge.nativeFetchItemPaletteSince(handle, itemPaletteCache.size());
             if (addedItems != null && addedItems.length > 0) {
-                for (String itemId : addedItems) {
-                    Item item = BuiltInRegistries.ITEM.getValue(Identifier.parse(itemId));
-                    itemPaletteCache.add(item);
+                for (String itemSpec : addedItems) {
+                    itemPaletteCache.add(decodeItemTemplate(itemSpec));
                 }
             }
         }
+    }
+
+    private static String encodeItemSpec(ItemStack stack) {
+        String baseId = BuiltInRegistries.ITEM.getKey(stack.getItem()).toString();
+        ItemContainerContents container = stack.get(DataComponents.CONTAINER);
+        if (container == null || container.size() == 0) {
+            return baseId;
+        }
+        List<ItemStack> nested = new ArrayList<>(container.size());
+        container.itemCopies().forEach(nested::add);
+        boolean anyNonEmpty = false;
+        for (ItemStack s : nested) {
+            if (!s.isEmpty()) {
+                anyNonEmpty = true;
+                break;
+            }
+        }
+        if (!anyNonEmpty) {
+            return baseId;
+        }
+        StringBuilder sb = new StringBuilder(baseId.length() + 1 + nested.size() * 24);
+        sb.append(baseId).append('|');
+        boolean first = true;
+        for (int s = 0; s < nested.size(); s++) {
+            ItemStack inner = nested.get(s);
+            if (inner.isEmpty()) {
+                continue;
+            }
+            if (!first) {
+                sb.append(',');
+            }
+            first = false;
+            sb.append(s)
+                    .append(':')
+                    .append(inner.getCount())
+                    .append(':')
+                    .append(BuiltInRegistries.ITEM.getKey(inner.getItem()));
+        }
+        return sb.toString();
+    }
+
+    private static ItemStack decodeItemTemplate(String spec) {
+        int sep = spec.indexOf('|');
+        if (sep < 0) {
+            Item item = BuiltInRegistries.ITEM.getValue(Identifier.parse(spec));
+            return new ItemStack(item, 1);
+        }
+        String baseId = spec.substring(0, sep);
+        Item item = BuiltInRegistries.ITEM.getValue(Identifier.parse(baseId));
+        ItemStack template = new ItemStack(item, 1);
+        String rest = spec.substring(sep + 1);
+        if (!rest.isEmpty()) {
+            List<ItemStack> nested = new ArrayList<>();
+            for (String entry : rest.split(",")) {
+                int c1 = entry.indexOf(':');
+                int c2 = c1 >= 0 ? entry.indexOf(':', c1 + 1) : -1;
+                if (c1 <= 0 || c2 <= c1 + 1) {
+                    continue;
+                }
+                int slot = Integer.parseInt(entry.substring(0, c1));
+                int count = Integer.parseInt(entry.substring(c1 + 1, c2));
+                String innerId = entry.substring(c2 + 1);
+                if (slot < 0 || slot >= 27 || count <= 0 || innerId.isEmpty()) {
+                    continue;
+                }
+                while (nested.size() <= slot) {
+                    nested.add(ItemStack.EMPTY);
+                }
+                Item innerItem = BuiltInRegistries.ITEM.getValue(Identifier.parse(innerId));
+                nested.set(slot, new ItemStack(innerItem, count));
+            }
+            if (!nested.isEmpty()) {
+                template.set(DataComponents.CONTAINER, ItemContainerContents.fromItems(nested));
+            }
+        }
+        return template;
     }
 
     private void applyDirectBufferToLevel(ServerLevel level, boolean ignoreBudget) {
@@ -1254,7 +1331,7 @@ public final class RegionEngine {
                     if (count <= 0 || itemIdx < 0 || itemIdx >= itemPaletteCache.size()) {
                         container.setItem(slot, ItemStack.EMPTY);
                     } else {
-                        container.setItem(slot, new ItemStack(itemPaletteCache.get(itemIdx), count));
+                        container.setItem(slot, itemPaletteCache.get(itemIdx).copyWithCount(count));
                     }
                     be.setChanged();
                 }

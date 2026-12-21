@@ -114,16 +114,16 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeCr
                 }
                 let slot = c_slots[slot_cursor] as u8;
                 let count = c_slots[slot_cursor + 1] as u8;
-                let item_id = i_names
+                let raw_item = i_names
                     .get(c_slots[slot_cursor + 2] as usize)
-                    .cloned()
                     .ok_or_else(|| "invalid item name index".to_string())?;
+                let (item_id, contents) = engine::decode_item_spec(raw_item);
                 slot_cursor += 3;
                 stacks.push(ItemStack {
                     slot,
                     id: item_id,
                     count,
-                    contents: None,
+                    contents,
                 });
             }
             containers.push(ContainerSnapshot {
@@ -482,15 +482,16 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeSy
         let sc = read_int_array(&env, &slots_counts)?;
         let ids = read_string_array(&mut env, &item_ids)?;
         let mut stacks = Vec::with_capacity(ids.len());
-        for (i, id) in ids.into_iter().enumerate() {
+        for (i, raw_id) in ids.into_iter().enumerate() {
             if i * 2 + 1 >= sc.len() {
                 break;
             }
+            let (id, contents) = engine::decode_item_spec(&raw_id);
             stacks.push(ItemStack {
                 slot: sc[i * 2] as u8,
                 count: sc[i * 2 + 1] as u8,
                 id,
-                contents: None,
+                contents,
             });
         }
         let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };

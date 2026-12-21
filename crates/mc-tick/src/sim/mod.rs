@@ -1162,6 +1162,11 @@ impl Simulation {
         self.inventories.get(&pos)
     }
 
+    /// All container inventories in the simulation.
+    pub fn inventories(&self) -> &crate::inventory::InventoryMap {
+        &self.inventories
+    }
+
     /// Return to the state at construction, or at the last [`Simulation::mark_initial`].
     ///
     /// Delegates to [`Simulation::restore`], which drops any recording
