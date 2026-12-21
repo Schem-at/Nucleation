@@ -175,6 +175,11 @@ public final class RegionEngine {
 
     // Batched external block edits (coalesced per server tick for WorldEdit / live building).
     private final Map<BlockPos, BlockState> pendingBlockEdits = new LinkedHashMap<>();
+    // Containers newly placed inside the region whose NBT/items should sync on next tick.
+    private final List<BlockPos> pendingContainerSyncs = new ArrayList<>();
+    private final Map<BlockPos, String> lastSyncedContainerDigest = new HashMap<>();
+    private int lastAnnouncedTier = -1;
+    private boolean awaitingAutocompileNotice = false;
 
     // Visual UX: particle outline timer, warp BossBar, and smart flush hint.
     private int outlineTicksRemaining = 0;
@@ -974,6 +979,15 @@ public final class RegionEngine {
         }
     }
 
+    private void sendNearbyActionBar(ServerLevel level, Component message) {
+        BoundingBox notifyBox = box.inflatedBy(48);
+        for (ServerPlayer p : level.players()) {
+            if (notifyBox.isInside(p.blockPosition())) {
+                p.sendOverlayMessage(message);
+            }
+        }
+    }
+
     public void onServerTick(ServerLevel level) {
         if (closed || handle == 0) {
             return;
@@ -983,18 +997,54 @@ public final class RegionEngine {
         updateWarpBossBar(level);
 
         // Flush any queued external player / WorldEdit edits in one single batch!
+        int syncedEdits = 0;
         if (!pendingBlockEdits.isEmpty()) {
             yieldRequested.set(true);
             nativeLock.lock();
             try {
                 yieldRequested.set(false);
                 if (handle != 0) {
-                    flushPendingEditsLocked();
+                    syncedEdits = flushPendingEditsLocked();
                 }
             } finally {
                 nativeLock.unlock();
             }
         }
+        if (!pendingContainerSyncs.isEmpty()) {
+            List<BlockPos> toSync = new ArrayList<>(pendingContainerSyncs);
+            pendingContainerSyncs.clear();
+            for (BlockPos cp : toSync) {
+                syncContainerFromLevel(level, cp, false);
+            }
+        }
+        if (syncedEdits > 0) {
+            awaitingAutocompileNotice = autocompile;
+            String suffix = autocompile ? " -> Dynamic (autocompiling...)" : " -> Dynamic";
+            sendNearbyActionBar(
+                    level,
+                    Component.literal("⚡ ").withStyle(ChatFormatting.GOLD)
+                            .append(Component.literal(name).withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
+                            .append(Component.literal(String.format(
+                                    Locale.ROOT, " | Synced +%d block edit%s into sim%s",
+                                    syncedEdits, syncedEdits == 1 ? "" : "s", suffix
+                            )).withStyle(ChatFormatting.YELLOW))
+            );
+        }
+
+        // Notify nearby builders once debounced autocompile promotes back to LiveCompiled / CraneliftJIT.
+        int curTier = lastStats.tier();
+        if (awaitingAutocompileNotice && curTier > 0 && curTier != lastAnnouncedTier) {
+            awaitingAutocompileNotice = false;
+            ChatFormatting tierColor = curTier == 2 ? ChatFormatting.AQUA : ChatFormatting.LIGHT_PURPLE;
+            sendNearbyActionBar(
+                    level,
+                    Component.literal("⚡ ").withStyle(tierColor)
+                            .append(Component.literal(name).withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
+                            .append(Component.literal(" | Autocompiled -> ").withStyle(ChatFormatting.GRAY))
+                            .append(Component.literal(lastStats.tierName()).withStyle(tierColor, ChatFormatting.BOLD))
+            );
+        }
+        lastAnnouncedTier = curTier;
 
         // Drain any overflow visual block deltas carried over from a previous huge warp.
         if (overflowCursor < overflowCount) {
@@ -1128,13 +1178,17 @@ public final class RegionEngine {
         if (!haloBox.isInside(worldPos)) {
             return;
         }
+        BlockPos imm = worldPos.immutable();
         // Coalesce rapid player/WorldEdit edits and flush them in one batch on the next tick.
-        pendingBlockEdits.put(worldPos.immutable(), newState);
+        pendingBlockEdits.put(imm, newState);
+        if (box.isInside(imm) && newState.hasBlockEntity()) {
+            pendingContainerSyncs.add(imm);
+        }
     }
 
-    private void flushPendingEditsLocked() {
+    private int flushPendingEditsLocked() {
         if (pendingBlockEdits.isEmpty() || handle == 0) {
-            return;
+            return 0;
         }
         int n = pendingBlockEdits.size();
         if (n == 1) {
@@ -1149,7 +1203,7 @@ public final class RegionEngine {
                     wp.getZ() - originZ,
                     desc
             );
-            return;
+            return 1;
         }
         int[] coords = new int[n * 3];
         String[] descs = new String[n];
@@ -1164,9 +1218,14 @@ public final class RegionEngine {
         }
         pendingBlockEdits.clear();
         NativeTickBridge.nativeSetBlocksBatch(handle, coords, descs);
+        return n;
     }
 
     public void syncContainerFromLevel(ServerLevel level, BlockPos worldPos) {
+        syncContainerFromLevel(level, worldPos, true);
+    }
+
+    public void syncContainerFromLevel(ServerLevel level, BlockPos worldPos, boolean notifyPlayer) {
         if (!box.isInside(worldPos)) {
             return;
         }
@@ -1197,8 +1256,20 @@ public final class RegionEngine {
         final int finalMask = blockedMask;
         final int[] scArr = sc.toArray();
         final String[] idArr = ids.toArray(String[]::new);
+        StringBuilder digestBuilder = new StringBuilder(64);
+        digestBuilder.append(blockName).append('#').append(finalMask);
+        for (int i = 0; i < idArr.length; i++) {
+            digestBuilder.append('|').append(scArr[i * 2]).append(':').append(scArr[i * 2 + 1]).append(':').append(idArr[i]);
+        }
+        String digest = digestBuilder.toString();
+        BlockPos imm = worldPos.immutable();
+        if (digest.equals(lastSyncedContainerDigest.get(imm))) {
+            return;
+        }
+        lastSyncedContainerDigest.put(imm, digest);
         withNativeLock(() -> {
             if (handle != 0) {
+                flushPendingEditsLocked();
                 NativeTickBridge.nativeSyncContainer(
                         handle,
                         worldPos.getX() - originX,
@@ -1211,6 +1282,18 @@ public final class RegionEngine {
                 );
             }
         });
+        if (notifyPlayer) {
+            String shortName = blockName.startsWith("minecraft:") ? blockName.substring(10) : blockName;
+            sendNearbyActionBar(
+                    level,
+                    Component.literal("⚡ ").withStyle(ChatFormatting.GREEN)
+                            .append(Component.literal(name).withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
+                            .append(Component.literal(String.format(
+                                    Locale.ROOT, " | Synced %s (%d stack%s) into sim",
+                                    shortName, idArr.length, idArr.length == 1 ? "" : "s"
+                            )).withStyle(ChatFormatting.GREEN))
+            );
+        }
     }
 
     public void unbind(ServerLevel level) {
@@ -1697,6 +1780,7 @@ public final class RegionEngine {
                         container.setItem(slot, itemPaletteCache.get(itemIdx).copyWithCount(count));
                     }
                     be.setChanged();
+                    lastSyncedContainerDigest.remove(wp.immutable());
                 }
             }
         } finally {

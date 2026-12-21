@@ -933,7 +933,12 @@ impl FabricRegionEngine {
 
         if self.in_bounds(local_pos) {
             let block_name = descriptor.split('[').next().unwrap_or(descriptor);
-            if mc_tick::vanilla::container_slots(block_name).is_some() {
+            if let Some(slots) = mc_tick::vanilla::container_slots(block_name) {
+                if !self.sim.inventories().contains_key(&local_pos) {
+                    self.sim
+                        .set_inventory(local_pos, Inventory::empty(slots));
+                    self.flushed_inventories.insert(local_pos, Vec::new());
+                }
                 if !self.all_container_positions.contains(&local_pos) {
                     self.all_container_positions.push(local_pos);
                 }
@@ -1448,8 +1453,16 @@ impl FabricRegionEngine {
             return;
         }
         let cur_stacks = inv.stacks.clone();
-        let max_slots = inv.slots as u8;
         let prev_stacks = self.flushed_inventories.get(&pos).cloned();
+        let mut max_slots = inv.slots as u8;
+        for s in &cur_stacks {
+            max_slots = max_slots.max(s.slot.saturating_add(1));
+        }
+        if let Some(prev) = &prev_stacks {
+            for s in prev {
+                max_slots = max_slots.max(s.slot.saturating_add(1));
+            }
+        }
         for slot in 0..max_slots {
             let cur_stack = cur_stacks.iter().find(|s| s.slot == slot);
             let prev_stack = prev_stacks
@@ -2137,5 +2150,67 @@ mod tests {
         assert_eq!(engine.step_and_write_buffer(0, false, true, true, &mut buf), 0);
         let block_deltas = i64::from_ne_bytes(buf[72..80].try_into().unwrap());
         assert!(block_deltas > 0, "rewind must emit full-sync revert deltas");
+    }
+
+    #[test]
+    fn live_placed_dropper_into_live_placed_shulker_flushes_item() {
+        let snap = RegionSnapshot {
+            origin: Pos::new(0, 0, 0),
+            size: (6, 4, 6),
+            data_version: 0,
+            palette: vec!["minecraft:stone".into()],
+            blocks: vec![
+                (Pos::new(2, 0, 2), 0),
+                (Pos::new(2, 0, 3), 0),
+                (Pos::new(3, 0, 2), 0),
+            ],
+            block_entities: vec![],
+            comparator_outputs: vec![],
+            containers: vec![],
+            pending_ticks: vec![],
+            entities: vec![],
+        };
+        let mut engine = FabricRegionEngine::from_snapshot(snap).expect("build engine");
+        // Live-place dropper facing south + shulker box at south + stone button on east.
+        engine
+            .set_blocks_batch(
+                &[2, 1, 2, 2, 1, 3, 3, 1, 2],
+                &[
+                    "minecraft:dropper[facing=south,triggered=false]".into(),
+                    "minecraft:shulker_box[facing=up]".into(),
+                    "minecraft:stone_button[face=wall,facing=east,powered=false]".into(),
+                ],
+            )
+            .expect("live place dropper + shulker + button");
+        engine
+            .sync_container(
+                Pos::new(2, 1, 2),
+                "minecraft:dropper",
+                vec![ItemStack {
+                    slot: 0,
+                    id: "minecraft:redstone".into(),
+                    count: 16,
+                    contents: None,
+                }],
+                0,
+            )
+            .expect("sync dropper items");
+        engine.use_block(Pos::new(3, 1, 2)).expect("press button");
+        engine.step(6, false);
+        let deltas = engine.drain_inventory_deltas();
+        assert!(
+            deltas.iter().any(|d| d.pos == Pos::new(2, 1, 2)
+                && d.slot == 0
+                && d.count == 15
+                && d.item_id == "minecraft:redstone"),
+            "expected dropper decremented to 15: {deltas:?}"
+        );
+        assert!(
+            deltas.iter().any(|d| d.pos == Pos::new(2, 1, 3)
+                && d.slot == 0
+                && d.count == 1
+                && d.item_id == "minecraft:redstone"),
+            "expected live-placed shulker box to receive 1 redstone in flushed deltas: {deltas:?}"
+        );
     }
 }
