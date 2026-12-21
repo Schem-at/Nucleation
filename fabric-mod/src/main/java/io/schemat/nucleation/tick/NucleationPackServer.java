@@ -77,7 +77,10 @@ public final class NucleationPackServer {
         if (server != null) {
             return;
         }
-        if ("false".equalsIgnoreCase(System.getProperty("nucleation.pack.enabled", "true"))) {
+        NucleationConfig cfg = NucleationConfig.get();
+        String enabledProp = System.getProperty("nucleation.pack.enabled");
+        boolean enabled = enabledProp != null ? !"false".equalsIgnoreCase(enabledProp) : cfg.packEnabled;
+        if (!enabled) {
             return;
         }
         try {
@@ -85,8 +88,9 @@ public final class NucleationPackServer {
             packSha1 = sha1Hex(packBytes);
 
             int mcPort = mcServer.getPort();
-            int defaultPort = mcPort > 1024 ? (mcPort - 1) : 25596;
-            packPort = Integer.getInteger("nucleation.pack.port", defaultPort);
+            int autoPort = mcPort > 1024 ? (mcPort - 1) : 25596;
+            int cfgPort = cfg.packPort > 0 ? cfg.packPort : autoPort;
+            packPort = Integer.getInteger("nucleation.pack.port", cfgPort);
 
             String bindIp = mcServer.getLocalIp();
             if (bindIp == null || bindIp.isBlank()) {
@@ -98,10 +102,16 @@ public final class NucleationPackServer {
 
             String publicHost = System.getProperty("nucleation.pack.host");
             if (publicHost == null || publicHost.isBlank()) {
+                publicHost = cfg.packPublicHost;
+            }
+            if (publicHost == null || publicHost.isBlank()) {
                 publicHost = "0.0.0.0".equals(bindIp) ? "127.0.0.1" : bindIp;
             }
             String path = "/nucleation-shader-" + packSha1.substring(0, 12) + ".zip";
             String explicitUrl = System.getProperty("nucleation.pack.url");
+            if (explicitUrl == null || explicitUrl.isBlank()) {
+                explicitUrl = cfg.packUrl;
+            }
             packUrl = (explicitUrl != null && !explicitUrl.isBlank())
                     ? explicitUrl
                     : "http://" + publicHost + ":" + packPort + path;

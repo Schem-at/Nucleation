@@ -58,8 +58,8 @@ public final class NucleationCommand {
                                                 .executes(ctx -> bindCoords(
                                                         ctx,
                                                         StringArgumentType.getString(ctx, "name"),
-                                                        BlockPosArgument.getLoadedBlockPos(ctx, "from"),
-                                                        BlockPosArgument.getLoadedBlockPos(ctx, "to")
+                                                        BlockPosArgument.getBlockPos(ctx, "from"),
+                                                        BlockPosArgument.getBlockPos(ctx, "to")
                                                 ))))))
                 .then(Commands.literal("rebind")
                         .executes(ctx -> rebind(ctx, null))
@@ -872,6 +872,12 @@ public final class NucleationCommand {
         RegionEngine r = resolve(ctx, name);
         if (r == null) {
             ctx.getSource().sendFailure(Component.literal("[Nucleation] No matching region found."));
+            return 0;
+        }
+        long maxWarp = NucleationConfig.get().maxWarpTicks;
+        if (ticks > maxWarp) {
+            ctx.getSource().sendFailure(Component.literal(String.format(
+                    Locale.ROOT, "[Nucleation] Requested %,d ticks exceeds maxWarpTicks (%,d).", ticks, maxWarp)));
             return 0;
         }
         CommandSourceStack src = ctx.getSource();

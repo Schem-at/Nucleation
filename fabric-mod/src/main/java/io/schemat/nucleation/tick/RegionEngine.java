@@ -47,6 +47,7 @@ import net.minecraft.world.entity.monster.breeze.Breeze;
 import net.minecraft.world.entity.projectile.Projectile;
 import net.minecraft.world.entity.projectile.arrow.AbstractArrow;
 import net.minecraft.world.entity.projectile.hurtingprojectile.windcharge.AbstractWindCharge;
+import net.minecraft.world.entity.vehicle.boat.AbstractBoat;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.component.ItemContainerContents;
@@ -237,6 +238,14 @@ public final class RegionEngine {
         this.sizeZ = box.getZSpan();
         this.handle = handle;
         this.shaderOverlay = new RegionShaderOverlay(box);
+        NucleationConfig cfg = NucleationConfig.get();
+        this.flushBudgetMs = cfg.defaultFlushBudgetMs;
+        this.shaderOverlay.setStyle(cfg.defaultShaderStyleCode(), level);
+        int defaultVis = cfg.defaultVisualSkipMask();
+        if (defaultVis != NativeTickBridge.VISUAL_PRESET_ALL) {
+            this.visualSkipMask = defaultVis;
+            NativeTickBridge.nativeSetVisualSkipMask(handle, defaultVis);
+        }
         syncPalettes(level, Integer.MAX_VALUE, Integer.MAX_VALUE);
     }
 
@@ -250,9 +259,10 @@ public final class RegionEngine {
         int sy = box.getYSpan();
         int sz = box.getZSpan();
         long vol = (long) sx * sy * sz;
-        if (vol <= 0 || vol > 32_000_000L) {
+        long maxVol = NucleationConfig.get().maxRegionVolume;
+        if (vol <= 0 || vol > maxVol) {
             throw new IllegalArgumentException(
-                    "Region volume " + vol + " must be between 1 and 32,000,000 blocks.");
+                    "Region volume " + vol + " must be between 1 and " + maxVol + " blocks.");
         }
 
         // 1. Ultra-fast chunk-section snapshot of interior blocks + 1-block outer halo.
@@ -421,9 +431,13 @@ public final class RegionEngine {
                 pendingTicks.toArray()
         );
 
-        // 2. Snapshot supported entities inside the region (Breeze, Arrows, WindCharges, Items).
+        // 2. Snapshot supported entities inside the region (Boats/Rafts + passengers, Breeze, Arrows, WindCharges, Items).
         AABB aabb = new AABB(ox, oy, oz, ox + sx, oy + sy, oz + sz);
         for (Entity ent : level.getEntities((Entity) null, aabb, e -> !(e instanceof ServerPlayer))) {
+            // Skip passengers here — they are attached to their parent vehicle below!
+            if (ent.isPassenger()) {
+                continue;
+            }
             Vec3 p = ent.position();
             Vec3 v = ent.getDeltaMovement();
             double lx = p.x - ox;
@@ -459,12 +473,42 @@ public final class RegionEngine {
                         wc.accelerationPower,
                         ownerUuid != null, u[0], u[1], u[2], u[3]
                 );
-            } else if (ent instanceof Breeze) {
+            } else if (ent instanceof AbstractBoat) {
+                String kind = BuiltInRegistries.ENTITY_TYPE.getKey(ent.getType()).toString();
+                List<String> passengerKinds = new ArrayList<>();
+                for (Entity rider : ent.getPassengers()) {
+                    passengerKinds.add(BuiltInRegistries.ENTITY_TYPE.getKey(rider.getType()).toString());
+                }
+                double vx = Math.abs(v.x) < 1e-4 ? 0.0 : v.x;
+                double vy = (ent.onGround() || Math.abs(v.y) < 0.08) ? 0.0 : v.y;
+                double vz = Math.abs(v.z) < 1e-4 ? 0.0 : v.z;
+                NativeTickBridge.nativeAddBodyWithPassengers(
+                        handle,
+                        kind,
+                        lx, ly, lz,
+                        vx, vy, vz,
+                        false,
+                        passengerKinds.toArray(String[]::new)
+                );
+            } else if (ent instanceof Breeze breeze) {
+                // Vanilla resting mobs keep residual gravity deltaMovement.y == -0.0784
+                // even while standing motionless on the ground. Zero resting motion so
+                // frozen Breeze hitboxes in Look Detectors bind cleanly from live worlds.
+                double vx = v.x;
+                double vy = v.y;
+                double vz = v.z;
+                boolean restingGravity = Math.abs(vx) < 1e-4 && Math.abs(vz) < 1e-4
+                        && (breeze.onGround() || breeze.isNoAi() || Math.abs(vy + 0.0784) < 0.01);
+                if (restingGravity) {
+                    vx = 0.0;
+                    vy = 0.0;
+                    vz = 0.0;
+                }
                 NativeTickBridge.nativeAddBody(
                         handle,
                         "minecraft:breeze",
                         lx, ly, lz,
-                        v.x, v.y, v.z,
+                        vx, vy, vz,
                         false
                 );
             } else if (ent instanceof ItemEntity itemEnt) {

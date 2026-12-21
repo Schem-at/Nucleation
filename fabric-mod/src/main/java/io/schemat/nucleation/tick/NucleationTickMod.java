@@ -14,6 +14,7 @@ public final class NucleationTickMod implements ModInitializer {
 
     @Override
     public void onInitialize() {
+        NucleationConfig.load();
         try {
             NativeTickBridge.ensureLoaded();
             LOGGER.info("[nucleation-tick] Loaded native mc-tick + Cranelift JIT backend from {}",

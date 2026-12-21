@@ -33,6 +33,7 @@
 #[doc(hidden)]
 pub use blockpedia_core as blockpedia;
 
+pub mod batch;
 pub mod behaviour;
 mod collision;
 pub mod components;
@@ -74,6 +75,7 @@ pub use wire_net::WireNetStats;
 #[cfg(feature = "live-wire-plans")]
 mod compiled_tick;
 
+pub use batch::{BatchResult, BatchStats, EvalOutcome, PopulationRunner};
 pub use behaviour::{BehaviourTable, BlockBehaviour, Inert, TickCtx, UpdateKind, UpdateRecord};
 pub use components::{
     Comparator, PowerSource, Repeater, StatePair, Torch, COMPARATOR_DELAY,

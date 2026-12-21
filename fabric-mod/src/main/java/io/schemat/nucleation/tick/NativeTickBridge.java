@@ -189,6 +189,15 @@ public final class NativeTickBridge {
             boolean leashed
     );
 
+    public static native void nativeAddBodyWithPassengers(
+            long handle,
+            String kind,
+            double x, double y, double z,
+            double vx, double vy, double vz,
+            boolean leashed,
+            String[] passengerKinds
+    );
+
     public static native void nativeAddWindCharge(
             long handle,
             String kind,

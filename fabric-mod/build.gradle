@@ -46,6 +46,14 @@ processResources {
                 zip.close()
             }
         }
+        // Optional self-contained native library bundling from fabric-mod/natives/<os>-<arch>/
+        def nativesSrc = file("natives")
+        if (nativesSrc.isDirectory()) {
+            copy {
+                from nativesSrc
+                into new File(destinationDir, "natives")
+            }
+        }
     }
 }
 

@@ -371,6 +371,62 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeAd
     }
 }
 
+/// Spawn a body/vehicle entity (e.g. `minecraft:bamboo_chest_raft`, `minecraft:boat`)
+/// along with its riding passengers (e.g. `minecraft:breeze`, `minecraft:silverfish`).
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeAddBodyWithPassengers<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    kind: JString<'local>,
+    x: jdouble,
+    y: jdouble,
+    z: jdouble,
+    vx: jdouble,
+    vy: jdouble,
+    vz: jdouble,
+    leashed: jboolean,
+    passenger_kinds: JObjectArray<'local>,
+) {
+    if handle == 0 {
+        return;
+    }
+    let Ok(k) = env.get_string(&kind) else {
+        return;
+    };
+    let passengers = if passenger_kinds.is_null() {
+        Vec::new()
+    } else {
+        match read_string_array(&mut env, &passenger_kinds) {
+            Ok(v) => v,
+            Err(e) => {
+                throw_runtime(&mut env, &e);
+                return;
+            }
+        }
+    };
+    let passenger_entities: Vec<mc_tick::structure::SpawnedEntity> = passengers
+        .into_iter()
+        .map(|pk| {
+            FabricRegionEngine::build_spawned_body(pk, [x, y, z], [0.0, 0.0, 0.0], false, Vec::new())
+        })
+        .collect();
+    let ent = FabricRegionEngine::build_spawned_body(
+        k.into(),
+        [x, y, z],
+        [vx, vy, vz],
+        leashed == JNI_TRUE,
+        passenger_entities,
+    );
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    if let Err(e) = engine.spawn_entity(&ent) {
+        throw_runtime(&mut env, &e);
+    }
+}
+
 /// Spawn a wind charge / breeze wind charge entity.
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
