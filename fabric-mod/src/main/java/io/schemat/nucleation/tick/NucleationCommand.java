@@ -744,9 +744,22 @@ public final class NucleationCommand {
                 case 1 -> ChatFormatting.LIGHT_PURPLE;
                 default -> ChatFormatting.GOLD;
             };
-            String speed = r.isPaused()
-                    ? "Paused"
-                    : RegionEngine.formatRate(r.getRate());
+            String speed;
+            ChatFormatting speedColor;
+            if (r.isPaused()) {
+                speed = "Paused";
+                speedColor = ChatFormatting.RED;
+            } else {
+                double target = r.getTargetTps();
+                double actual = r.hasTpsMeasurement() ? r.getActualTps() : target;
+                double pct = r.getHoldUpPct();
+                speed = String.format(Locale.ROOT, "%s · %s/%s TPS (%.0f%%)",
+                        RegionEngine.formatRate(r.getRate()),
+                        RegionEngine.formatTps(actual),
+                        RegionEngine.formatTps(target),
+                        pct);
+                speedColor = (r.getRate() < 1.0 && pct >= 90.0) ? ChatFormatting.AQUA : RegionEngine.holdUpColor(pct);
+            }
             String n = r.getName();
             MutableComponent row = Component.literal("  • ").withStyle(ChatFormatting.DARK_GRAY)
                     .append(Component.literal(n).withStyle(s -> s
@@ -755,7 +768,7 @@ public final class NucleationCommand {
                             .withClickEvent(new ClickEvent.RunCommand("/nuc status " + n))
                             .withHoverEvent(new HoverEvent.ShowText(Component.literal("Click to open controls for '" + n + "'")))))
                     .append(Component.literal("  " + st.modeName()).withStyle(tierColor))
-                    .append(Component.literal("  " + speed + "  ").withStyle(r.isPaused() ? ChatFormatting.RED : ChatFormatting.GREEN))
+                    .append(Component.literal("  " + speed + "  ").withStyle(speedColor))
                     .append(button("Open", "/nuc status " + n, "Open controls for '" + n + "'", ChatFormatting.AQUA))
                     .append(Component.literal(" "))
                     .append(r.isPaused()
@@ -780,9 +793,12 @@ public final class NucleationCommand {
 
     private static void sendStatus(CommandSourceStack src, RegionEngine r) {
         RegionEngine.StepStats st = r.getLastStats();
-        double simMs = st.elapsedNs() / 1e6;
-        double flushMs = r.getLastFlushNs() / 1e6;
-        double tps = st.elapsedNs() > 0 && st.ticksRun() > 0 ? (st.ticksRun() * 1e9 / st.elapsedNs()) : 0.0;
+        double avgSimMs = r.getAvgSimMs();
+        double avgFlushMs = r.getAvgFlushMs();
+        double targetTps = r.getTargetTps();
+        double actualTps = r.hasTpsMeasurement() ? r.getActualTps() : targetTps;
+        double holdUpPct = r.getHoldUpPct();
+        String bottleneck = r.getBottleneckLabel();
         String refusal = r.getRefusal();
         String warpInfo = r.isWarpActive()
                 ? String.format(Locale.ROOT, " • Warping %,d/%,d",
@@ -791,31 +807,49 @@ public final class NucleationCommand {
         int overflow = r.getPendingOverflowBlocks();
         String overflowInfo = overflow > 0 ? " (+" + overflow + " queued)" : "";
         String cpInfo = r.hasCheckpoint() ? " • Saved @" + r.getCheckpointTick() : "";
+        int mapCount = r.getOverlappingMapCount();
+        String mapInfo = mapCount > 0
+                ? String.format(Locale.ROOT, " • %d map%s", mapCount, mapCount == 1 ? "" : "s")
+                : "";
         ChatFormatting tierColor = switch (st.tier()) {
             case 2 -> ChatFormatting.AQUA;
             case 1 -> ChatFormatting.LIGHT_PURPLE;
             default -> ChatFormatting.GOLD;
         };
         double rate = r.getRate();
+        ChatFormatting healthColor = r.isPaused()
+                ? ChatFormatting.RED
+                : (rate < 1.0 && holdUpPct >= 90.0 ? ChatFormatting.AQUA : RegionEngine.holdUpColor(holdUpPct));
         String speedText = r.isPaused()
                 ? "Paused"
-                : (Math.abs(rate - 1.0) < 1e-6
-                        ? "1× (20 TPS)"
-                        : (rate < 1.0
-                                ? String.format(Locale.ROOT, "%s (%.1f TPS)", RegionEngine.formatRate(rate), rate * 20.0)
-                                : String.format(Locale.ROOT, "%s (%,.0f TPS)", RegionEngine.formatRate(rate), tps > 0 ? tps : rate * 20.0)));
+                : String.format(Locale.ROOT, "%s  %s %s/%s TPS (%.0f%%)",
+                        RegionEngine.formatRate(rate),
+                        RegionEngine.formatHoldUpBar(holdUpPct),
+                        RegionEngine.formatTps(actualTps),
+                        RegionEngine.formatTps(targetTps),
+                        holdUpPct);
+        String timingTag = String.format(
+                Locale.ROOT, "  sim %.1fms · flush %.1fms%s",
+                avgSimMs, avgFlushMs,
+                !"holding".equals(bottleneck) ? " [" + bottleneck + "]" : "");
 
         String techHover = String.format(
                 Locale.ROOT,
-                "%s (%dx%dx%d)\nSim step: %.2f ms (%,.0f TPS)\nVisual flush: %.2f ms (%d updates%s, budget %dms)\nTotal simulated: %,d ticks\nVisuals: %s • Shader: %s\nNative code: %,d B • Plans: %d",
+                "%s (%dx%dx%d)\nTarget TPS: %s • Actual TPS: %s (%.1f%%)\nAvg sim: %.2f ms • Avg flush: %.2f ms (%d updates%s, budget %dms)\nMaps synced: %d (ids=%s, last %d px / %.2f ms)\nTotal simulated: %,d ticks\nVisuals: %s • Shader: %s\nNative code: %,d B • Plans: %d",
                 st.technicalTierName(),
                 r.getBox().getXSpan(), r.getBox().getYSpan(), r.getBox().getZSpan(),
-                simMs,
-                tps,
-                flushMs,
+                RegionEngine.formatTps(targetTps),
+                RegionEngine.formatTps(actualTps),
+                holdUpPct,
+                avgSimMs,
+                avgFlushMs,
                 r.getLastBlockDeltas(),
                 overflowInfo,
                 r.getFlushBudgetMs(),
+                mapCount,
+                r.getOverlappingMapIds(),
+                r.getLastMapPixelsUpdated(),
+                r.getLastMapSyncNs() / 1e6,
                 st.totalTicks(),
                 r.describeVisualModeFriendly(),
                 r.getShaderStyleName(),
@@ -834,7 +868,9 @@ public final class NucleationCommand {
                 .append(Component.literal("  ").withStyle(ChatFormatting.DARK_GRAY))
                 .append(modeBadge)
                 .append(Component.literal("  ").withStyle(ChatFormatting.DARK_GRAY))
-                .append(Component.literal(speedText).withStyle(r.isPaused() ? ChatFormatting.RED : (rate < 1.0 ? ChatFormatting.AQUA : ChatFormatting.GREEN)))
+                .append(Component.literal(speedText).withStyle(healthColor, ChatFormatting.BOLD))
+                .append(Component.literal(timingTag).withStyle(!"holding".equals(bottleneck) ? ChatFormatting.RED : ChatFormatting.GRAY))
+                .append(Component.literal(mapInfo).withStyle(ChatFormatting.AQUA))
                 .append(Component.literal(warpInfo + cpInfo + (refusal != null ? "  ⚠ " + refusal : "")).withStyle(ChatFormatting.LIGHT_PURPLE));
         if (src.getPlayer() != null) {
             summary.append(Component.literal("  "))
@@ -1117,6 +1153,18 @@ public final class NucleationCommand {
         int ox = r.getBox().minX();
         int oy = r.getBox().minY();
         int oz = r.getBox().minZ();
+        int refChId = trigCh > 0 ? trigCh : packed[ProbeScopeOverlay.PACKED_HEADER_LEN];
+        int refEdgeCol = -1;
+        for (int i = 0; i < count; i++) {
+            int base = ProbeScopeOverlay.PACKED_HEADER_LEN + i * ProbeScopeOverlay.PACKED_CHANNEL_STRIDE;
+            if (base + ProbeScopeOverlay.PACKED_CHANNEL_STRIDE > packed.length) break;
+            if (packed[base] == refChId) {
+                refEdgeCol = (trigCh == refChId && packed[2] >= 0)
+                        ? packed[2]
+                        : ProbeScopeOverlay.findRisingEdgeCol(packed, base + ProbeScopeOverlay.PACKED_CHANNEL_META, -1);
+                break;
+            }
+        }
         final String sparks = "▁▂▃▄▅▆▇█";
         for (int i = 0; i < count; i++) {
             int base = ProbeScopeOverlay.PACKED_HEADER_LEN + i * ProbeScopeOverlay.PACKED_CHANNEL_STRIDE;
@@ -1128,15 +1176,22 @@ public final class NucleationCommand {
             int wy = oy + packed[base + 2];
             int wz = oz + packed[base + 3];
             int cur = packed[base + 4];
-            int minV = packed[base + 5];
-            int maxV = packed[base + 6];
             int edges = packed[base + 7];
             int period = packed[base + 8];
             int pulse = packed[base + 9];
             int dutyX10 = packed[base + 10];
             String label = r.getProbeLabel(chId);
 
-            // Compact 16-tick sparkline of the most recent samples right in chat!
+            // Compact 16-tick sparkline + Δt rising-edge skew right in chat!
+            int sampleBase = base + ProbeScopeOverlay.PACKED_CHANNEL_META;
+            int edgeCol = ProbeScopeOverlay.findRisingEdgeCol(
+                    packed, sampleBase, refEdgeCol >= 0 ? Math.max(0, refEdgeCol - 4) : -1);
+            String deltaStr = chId == refChId
+                    ? (refEdgeCol >= 0 ? "REF" : "DC")
+                    : (refEdgeCol >= 0 && edgeCol >= 0
+                            ? (edgeCol == refEdgeCol ? "0t" : String.format(Locale.ROOT, "%+dt", edgeCol - refEdgeCol))
+                            : "—");
+
             StringBuilder spark = new StringBuilder(16);
             int sampleEnd = base + ProbeScopeOverlay.PACKED_CHANNEL_STRIDE;
             for (int k = sampleEnd - 16; k < sampleEnd; k++) {
@@ -1154,6 +1209,7 @@ public final class NucleationCommand {
                     .append(Component.literal(String.format(Locale.ROOT, "val=%2d ", cur))
                             .withStyle(cur > 0 ? ChatFormatting.GREEN : ChatFormatting.DARK_GRAY, ChatFormatting.BOLD))
                     .append(Component.literal(spark.toString()).withStyle(s -> s.withColor(tc)))
+                    .append(Component.literal(" Δ" + deltaStr).withStyle(ChatFormatting.AQUA, ChatFormatting.BOLD))
                     .append(Component.literal(String.format(
                             Locale.ROOT, " %s pw=%dt %.0f%% (%d,%d,%d) ",
                             freq, pulse, dutyX10 / 10.0, wx, wy, wz
@@ -1189,13 +1245,32 @@ public final class NucleationCommand {
         double yawRad = Math.toRadians(yaw);
         Vec3 forward = new Vec3(-Math.sin(yawRad), 0.0, Math.cos(yawRad));
         Vec3 pos = player.getEyePosition().add(forward.scale(3.6));
+        // Auto-arm single-shot rising-edge capture on CH1 when placing the Logic Analyzer so fast circuits don't blur!
+        int[] packed = r.fetchProbesPacked();
+        boolean autoArmed = false;
+        if (packed.length >= ProbeScopeOverlay.PACKED_HEADER_LEN + ProbeScopeOverlay.PACKED_CHANNEL_STRIDE
+                && packed[0] > 0 && packed[1] == 0) {
+            int firstCh = packed[ProbeScopeOverlay.PACKED_HEADER_LEN];
+            r.setProbeTriggerEx(level, firstCh, 0, 0, true);
+            autoArmed = true;
+        }
         r.placeScope(level, pos, yaw);
         NucleationRegionManager.saveRegions(ctx.getSource().getServer());
+        String n = r.getName();
         String hint = r.getProbeCount() == 0
-                ? " Look at blocks and run /nuc probe to add unlimited channels!"
-                : " Showing " + r.getProbeCount() + " live channel(s).";
-        ctx.getSource().sendSuccess(() -> Component.literal(
-                "[Nucleation] Placed floating 64-tick oscilloscope for '" + r.getName() + "'." + hint), false);
+                ? " Look at blocks and run /nuc probe to attach channels."
+                : (autoArmed ? " Armed single-shot capture on CH1 (" + r.getProbeCount() + " ch)."
+                        : " Tracking " + r.getProbeCount() + " channel(s).");
+        MutableComponent msg = Component.literal("⚡ Logic Analyzer placed for '" + n + "'." + hint + " ")
+                .withStyle(ChatFormatting.AQUA)
+                .append(button("Re-arm", "/nuc scope arm " + n, "Arm next single-shot edge capture", ChatFormatting.GREEN))
+                .append(Component.literal(" "))
+                .append(button("Live", "/nuc scope trigger free " + n, "Switch to live scrolling mode", ChatFormatting.YELLOW))
+                .append(Component.literal(" "))
+                .append(button("VCD", "/nuc scope export " + n, "Export 64-tick waveform to GTKWave .vcd", ChatFormatting.LIGHT_PURPLE))
+                .append(Component.literal(" "))
+                .append(button("Hide", "/nuc scope off " + n, "Hide Logic Analyzer panel", ChatFormatting.GRAY));
+        ctx.getSource().sendSuccess(() -> msg, false);
         return 1;
     }
 

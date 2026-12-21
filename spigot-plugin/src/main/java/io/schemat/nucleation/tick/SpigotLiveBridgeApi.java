@@ -182,6 +182,14 @@ final class SpigotLiveBridgeApi {
         o.add("max", max);
         o.addProperty("volume", b.volume());
         o.addProperty("rate", r.getRate());
+        o.addProperty("targetTps", r.getTargetTps());
+        o.addProperty("actualTps", Math.round(r.getActualTps() * 10.0) / 10.0);
+        o.addProperty("holdUpPct", Math.round(r.getHoldUpPct() * 10.0) / 10.0);
+        o.addProperty("avgSimMs", Math.round(r.getAvgSimMs() * 100.0) / 100.0);
+        o.addProperty("avgFlushMs", Math.round(r.getAvgFlushMs() * 100.0) / 100.0);
+        o.addProperty("bottleneck", r.getBottleneckLabel());
+        o.addProperty("overlappingMaps", r.getOverlappingMapCount());
+        o.addProperty("lastMapPixelsUpdated", r.getLastMapPixelsUpdated());
         o.addProperty("paused", r.isPaused());
         o.addProperty("warping", r.isWarpActive());
         o.addProperty("jitEnabled", r.isJitEnabled());

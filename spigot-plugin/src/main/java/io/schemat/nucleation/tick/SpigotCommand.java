@@ -258,8 +258,20 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
                 case 1 -> ChatColor.LIGHT_PURPLE;
                 default -> ChatColor.GOLD;
             };
-            String speed = r.isPaused() ? ChatColor.RED + "Paused"
-                    : (r.getRate() < 1.0 ? ChatColor.AQUA : ChatColor.GREEN) + SpigotRegionEngine.formatRate(r.getRate());
+            String speed;
+            if (r.isPaused()) {
+                speed = ChatColor.RED + "Paused";
+            } else {
+                double target = r.getTargetTps();
+                double actual = r.hasTpsMeasurement() ? r.getActualTps() : target;
+                double pct = r.getHoldUpPct();
+                ChatColor hc = (r.getRate() < 1.0 && pct >= 90.0) ? ChatColor.AQUA : SpigotRegionEngine.holdUpColor(pct);
+                speed = hc + String.format(Locale.ROOT, "%s · %s/%s TPS (%.0f%%)",
+                        SpigotRegionEngine.formatRate(r.getRate()),
+                        SpigotRegionEngine.formatTps(actual),
+                        SpigotRegionEngine.formatTps(target),
+                        pct);
+            }
             String n = r.getName();
             if (sender instanceof Player p) {
                 ComponentBuilder row = new ComponentBuilder("  • ").color(ChatColor.DARK_GRAY)
@@ -306,29 +318,40 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
             case 1 -> ChatColor.LIGHT_PURPLE;
             default -> ChatColor.GOLD;
         };
-        double simMs = st.elapsedNs() / 1e6;
-        double tps = (st.elapsedNs() > 0 && st.ticksRun() > 0) ? (st.ticksRun() * 1e9 / st.elapsedNs()) : 0.0;
+        double avgSimMs = r.getAvgSimMs();
+        double avgFlushMs = r.getAvgFlushMs();
+        double targetTps = r.getTargetTps();
+        double actualTps = r.hasTpsMeasurement() ? r.getActualTps() : targetTps;
+        double holdUpPct = r.getHoldUpPct();
+        String bottleneck = r.getBottleneckLabel();
         double rate = r.getRate();
         String speed;
         if (r.isPaused()) {
             speed = ChatColor.RED + "Paused";
-        } else if (Math.abs(rate - 1.0) < 1e-6) {
-            speed = ChatColor.GREEN + "1× (20 TPS)";
-        } else if (rate < 1.0) {
-            speed = ChatColor.AQUA + String.format(Locale.ROOT, "%s (%.1f TPS)",
-                    SpigotRegionEngine.formatRate(rate), rate * 20.0);
         } else {
-            speed = ChatColor.GREEN + String.format(Locale.ROOT, "%s (%,.0f TPS)",
-                    SpigotRegionEngine.formatRate(rate), tps > 0 ? tps : rate * 20.0);
+            ChatColor hc = (rate < 1.0 && holdUpPct >= 90.0) ? ChatColor.AQUA : SpigotRegionEngine.holdUpColor(holdUpPct);
+            speed = hc + "" + ChatColor.BOLD + String.format(Locale.ROOT, "%s  %s %s/%s TPS (%.0f%%)",
+                    SpigotRegionEngine.formatRate(rate),
+                    SpigotRegionEngine.formatHoldUpBar(holdUpPct),
+                    SpigotRegionEngine.formatTps(actualTps),
+                    SpigotRegionEngine.formatTps(targetTps),
+                    holdUpPct);
         }
+        String timingTag = (!"holding".equals(bottleneck) ? ChatColor.RED : ChatColor.GRAY)
+                + String.format(Locale.ROOT, " • sim %.1fms · flush %.1fms%s",
+                        avgSimMs, avgFlushMs, !"holding".equals(bottleneck) ? " [" + bottleneck + "]" : "");
+        String mapInfo = r.getOverlappingMapCount() > 0
+                ? ChatColor.AQUA + " • " + r.getOverlappingMapCount() + " map" + (r.getOverlappingMapCount() == 1 ? "" : "s")
+                : "";
         String cp = r.hasCheckpoint() ? " • Saved @" + r.getCheckpointTick() : "";
         sender.sendMessage(tc + "⚡ " + ChatColor.WHITE + ChatColor.BOLD + r.getName()
                 + ChatColor.GRAY + String.format(Locale.ROOT, "  %dx%dx%d • ",
                         r.getBox().spanX(), r.getBox().spanY(), r.getBox().spanZ())
                 + tc + ChatColor.BOLD + st.modeName()
                 + ChatColor.DARK_GRAY + " • " + speed
-                + ChatColor.GRAY + String.format(Locale.ROOT, " • %.2f ms • Visuals:%s • Shader:%s%s",
-                        simMs, r.describeVisualModeFriendly(), r.getShaderStyleName(), cp));
+                + timingTag + mapInfo
+                + ChatColor.GRAY + String.format(Locale.ROOT, " • Visuals:%s • Shader:%s%s",
+                        r.describeVisualModeFriendly(), r.getShaderStyleName(), cp));
 
         if (sender instanceof Player p) {
             String n = r.getName();
@@ -850,12 +873,26 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
         Location eye = p.getEyeLocation();
         float yaw = eye.getYaw();
         double rad = Math.toRadians(yaw);
+        int[] packed = r.fetchProbesPacked();
+        boolean autoArmed = false;
+        if (packed.length >= SpigotProbeScopeOverlay.PACKED_HEADER_LEN + SpigotProbeScopeOverlay.PACKED_CHANNEL_STRIDE
+                && packed[0] > 0 && packed[1] == 0) {
+            r.setProbeTriggerEx(r.getWorld(), packed[SpigotProbeScopeOverlay.PACKED_HEADER_LEN], 0, 0, true);
+            autoArmed = true;
+        }
         r.placeScope(r.getWorld(), eye.getX() - Math.sin(rad) * 3.6, eye.getY(), eye.getZ() + Math.cos(rad) * 3.6, yaw);
         SpigotRegionManager.saveRegions(plugin);
+        String n = r.getName();
         String hint = r.getProbeCount() == 0
-                ? " Look at blocks and run /nuc probe to add unlimited channels!"
-                : " Showing " + r.getProbeCount() + " live channel(s).";
-        s.sendMessage(ChatColor.AQUA + "[Nucleation] Placed floating 64-tick oscilloscope for '" + r.getName() + "'." + hint);
+                ? " Look at blocks and run /nuc probe to attach channels."
+                : (autoArmed ? " Armed single-shot capture on CH1 (" + r.getProbeCount() + " ch)."
+                        : " Tracking " + r.getProbeCount() + " channel(s).");
+        ComponentBuilder cb = new ComponentBuilder("⚡ Logic Analyzer placed for '" + n + "'." + hint + " ").color(ChatColor.AQUA)
+                .append(btn("Re-arm", "/nuc scope arm " + n, "Arm next single-shot edge capture", ChatColor.GREEN))
+                .append(" ").append(btn("Live", "/nuc scope trigger free " + n, "Switch to live scrolling mode", ChatColor.YELLOW))
+                .append(" ").append(btn("VCD", "/nuc scope export " + n, "Export 64-tick waveform to .vcd", ChatColor.LIGHT_PURPLE))
+                .append(" ").append(btn("Hide", "/nuc scope off " + n, "Hide Logic Analyzer panel", ChatColor.GRAY));
+        p.spigot().sendMessage(cb.create());
         return true;
     }
 

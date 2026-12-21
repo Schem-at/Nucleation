@@ -143,6 +143,7 @@ public final class SpigotRegionEngine {
 
     private final SpigotShaderOverlay shaderOverlay;
     private final SpigotProbeScopeOverlay probeOverlay;
+    private final SpigotMapDisplaySyncer mapSyncer;
     private volatile int activeProbeCount = 0;
     private BossBar warpBossBar = null;
 
@@ -161,6 +162,16 @@ public final class SpigotRegionEngine {
     private volatile String pendingWarpCompletionMessage = null;
     private long workerSliceTicks = 32;
 
+    private static final int TPS_WINDOW = 20;
+    private final long[] sampleWallNs = new long[TPS_WINDOW];
+    private final long[] sampleSimTicks = new long[TPS_WINDOW];
+    private final long[] sampleFlushNs = new long[TPS_WINDOW];
+    private final long[] sampleSimNs = new long[TPS_WINDOW];
+    private int sampleIdx = 0;
+    private int sampleCount = 0;
+    private volatile double actualTps = 0.0;
+    private volatile double avgFlushMs = 0.0;
+    private volatile double avgSimMs = 0.0;
     private volatile StepStats lastStats = new StepStats(0, 0, 0, 0, 0, 0, 0);
     private volatile int lastBlockDeltas = 0;
     private volatile long lastFlushNs = 0;
@@ -186,6 +197,8 @@ public final class SpigotRegionEngine {
         this.handle = handle;
         this.shaderOverlay = new SpigotShaderOverlay(plugin, box);
         this.probeOverlay = new SpigotProbeScopeOverlay(plugin, box);
+        this.mapSyncer = new SpigotMapDisplaySyncer(box);
+        this.mapSyncer.maybeRefreshMaps(world, 0L);
 
         SpigotConfig cfg = plugin.getPluginConfig();
         this.flushBudgetMs = cfg.defaultFlushBudgetMs;
@@ -498,9 +511,84 @@ public final class SpigotRegionEngine {
         double clamped = Double.isFinite(rate) ? Math.max(0.0, Math.min(100_000.0, rate)) : 1.0;
         this.rate = clamped;
         this.rateAccumulator = 0.0;
+        resetTpsWindow();
         if (this.rate > INLINE_RATE_THRESHOLD) {
             ensureWorkerStarted();
         }
+    }
+
+    private void resetTpsWindow() {
+        this.sampleIdx = 0;
+        this.sampleCount = 0;
+        this.actualTps = 0.0;
+    }
+
+    private void recordTpsSample() {
+        long nowNs = System.nanoTime();
+        long curTicks = lastStats.totalTicks();
+        int slot = sampleIdx;
+        sampleWallNs[slot] = nowNs;
+        sampleSimTicks[slot] = curTicks;
+        sampleFlushNs[slot] = lastFlushNs;
+        sampleSimNs[slot] = lastStats.elapsedNs();
+        sampleIdx = (slot + 1) % TPS_WINDOW;
+        if (sampleCount < TPS_WINDOW) sampleCount++;
+        if (sampleCount >= 2) {
+            int oldest = (sampleIdx - sampleCount + TPS_WINDOW) % TPS_WINDOW;
+            double dtSec = (nowNs - sampleWallNs[oldest]) / 1e9;
+            long dTicks = Math.max(0L, curTicks - sampleSimTicks[oldest]);
+            this.actualTps = dtSec > 0.02 ? (dTicks / dtSec) : 0.0;
+        }
+        long sumFlush = 0L, sumSim = 0L;
+        for (int i = 0; i < sampleCount; i++) {
+            int idx = (sampleIdx - 1 - i + TPS_WINDOW) % TPS_WINDOW;
+            sumFlush += sampleFlushNs[idx];
+            sumSim += sampleSimNs[idx];
+        }
+        this.avgFlushMs = (sumFlush / (double) sampleCount) / 1e6;
+        this.avgSimMs = (sumSim / (double) sampleCount) / 1e6;
+    }
+
+    public double getTargetTps() { return paused ? 0.0 : rate * 20.0; }
+    public double getActualTps() { return actualTps; }
+    public boolean hasTpsMeasurement() { return sampleCount >= 6; }
+    public double getHoldUpPct() {
+        double target = getTargetTps();
+        if (paused || target <= 0.0 || sampleCount < 6) return 100.0;
+        return Math.max(0.0, Math.min(100.0, (actualTps / target) * 100.0));
+    }
+    public double getAvgFlushMs() { return avgFlushMs; }
+    public double getAvgSimMs() { return avgSimMs; }
+    public int getOverlappingMapCount() { return mapSyncer.getOverlappingMapCount(); }
+    public int getLastMapPixelsUpdated() { return mapSyncer.getLastPixelsUpdated(); }
+
+    public String getBottleneckLabel() {
+        if (getPendingOverflowBlocks() > 0) return "flush queue";
+        if (!paused && hasTpsMeasurement() && getHoldUpPct() < 90.0) {
+            return (avgFlushMs >= 3.0 && avgFlushMs >= avgSimMs) ? "flush-bound" : "sim-bound";
+        }
+        return "holding";
+    }
+
+    public static String formatTps(double tps) {
+        if (tps >= 1_000_000.0) return String.format(Locale.ROOT, "%.2fM", tps / 1_000_000.0);
+        if (tps >= 10_000.0) return String.format(Locale.ROOT, "%.1fk", tps / 1_000.0);
+        if (tps >= 1_000.0) return String.format(Locale.ROOT, "%.2fk", tps / 1_000.0);
+        if (tps >= 20.0 || Math.abs(tps - Math.rint(tps)) < 0.05) return String.format(Locale.ROOT, "%.0f", tps);
+        return String.format(Locale.ROOT, "%.1f", tps);
+    }
+
+    public static ChatColor holdUpColor(double pct) {
+        if (pct >= 95.0) return ChatColor.GREEN;
+        if (pct >= 65.0) return ChatColor.YELLOW;
+        return ChatColor.RED;
+    }
+
+    public static String formatHoldUpBar(double pct) {
+        int filled = (int) Math.round(Math.max(0.0, Math.min(100.0, pct)) / 20.0);
+        StringBuilder sb = new StringBuilder(5);
+        for (int i = 0; i < 5; i++) sb.append(i < filled ? '█' : '░');
+        return sb.toString();
     }
 
     public static String formatRate(double rate) {
@@ -518,7 +606,7 @@ public final class SpigotRegionEngine {
         return s.substring(0, end) + "×";
     }
 
-    public void setPaused(boolean paused) { this.paused = paused; }
+    public void setPaused(boolean paused) { this.paused = paused; resetTpsWindow(); }
     public void setFlushInterval(int interval) { this.flushInterval = Math.max(1, interval); }
     public void setFlushBudgetMs(int budgetMs) { this.flushBudgetMs = Math.max(0, budgetMs); }
 
@@ -676,6 +764,7 @@ public final class SpigotRegionEngine {
         if (world == null) return;
 
         serverTickCounter++;
+        mapSyncer.maybeRefreshMaps(world, serverTickCounter);
         shaderOverlay.tick(world, lastStats.tier(), activeWarp, paused);
         updateWarpBossBar(world);
 
@@ -738,17 +827,20 @@ public final class SpigotRegionEngine {
                 || (!paused && rate > INLINE_RATE_THRESHOLD);
         if (!useAsync) {
             if (paused || rate <= 0.0) {
+                recordTpsSample();
                 refreshProbeOverlay(world);
                 return;
             }
             rateAccumulator += rate;
             long ticksDue = (long) Math.floor(rateAccumulator + 1e-9);
             if (ticksDue <= 0L) {
+                recordTpsSample();
                 refreshProbeOverlay(world);
                 return;
             }
             rateAccumulator = Math.max(0.0, rateAccumulator - ticksDue);
             stepAndFlushInline(world, ticksDue, false);
+            recordTpsSample();
             refreshProbeOverlay(world);
             return;
         }
@@ -790,6 +882,7 @@ public final class SpigotRegionEngine {
         if (hasFrame) {
             applyDirectBufferToWorld(world, false);
         }
+        recordTpsSample();
         refreshProbeOverlay(world);
         if (completionMsg != null && completionCb != null) {
             completionCb.accept(completionMsg);
@@ -1448,7 +1541,11 @@ public final class SpigotRegionEngine {
                 }
                 Block b = cachedChunk.getBlock(wx & 15, wy, wz & 15);
                 BlockData newData = resolveBlockData(sid);
+                Material oldMat = b.getType();
                 b.setBlockData(newData, false);
+                if (mapSyncer.hasOverlappingMaps() && oldMat != newData.getMaterial()) {
+                    mapSyncer.markColumnDirty(wx, wz);
+                }
 
                 if (trackActivity) {
                     if (wx < actMinX) actMinX = wx;
@@ -1501,6 +1598,9 @@ public final class SpigotRegionEngine {
         } finally {
             SpigotRegionManager.endFlush();
         }
+        if (mapSyncer.hasOverlappingMaps()) {
+            mapSyncer.flushDirtyPixels(world);
+        }
         lastFlushNs = System.nanoTime() - t0;
     }
 
@@ -1529,11 +1629,20 @@ public final class SpigotRegionEngine {
                         cachedCx = cx;
                         cachedCz = cz;
                     }
-                    cachedChunk.getBlock(wx & 15, wy, wz & 15).setBlockData(resolveBlockData(sid), false);
+                    Block b = cachedChunk.getBlock(wx & 15, wy, wz & 15);
+                    BlockData nd = resolveBlockData(sid);
+                    Material oldMat = b.getType();
+                    b.setBlockData(nd, false);
+                    if (mapSyncer.hasOverlappingMaps() && oldMat != nd.getMaterial()) {
+                        mapSyncer.markColumnDirty(wx, wz);
+                    }
                 }
             }
         } finally {
             SpigotRegionManager.endFlush();
+        }
+        if (mapSyncer.hasOverlappingMaps()) {
+            mapSyncer.flushDirtyPixels(world);
         }
         overflowBlockDeltas = null;
         overflowCursor = 0;

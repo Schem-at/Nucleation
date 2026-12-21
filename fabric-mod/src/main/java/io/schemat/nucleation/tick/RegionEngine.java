@@ -215,9 +215,10 @@ public final class RegionEngine {
     private int lastAnnouncedTier = -1;
     private boolean awaitingAutocompileNotice = false;
 
-    // Visual UX: particle outline timer, shader field overlay, probe/scope overlay, warp BossBar, and smart flush hint.
+    // Visual UX: particle outline timer, shader field overlay, probe/scope overlay, map syncer, warp BossBar, and smart flush hint.
     private final RegionShaderOverlay shaderOverlay;
     private final ProbeScopeOverlay probeOverlay;
+    private final MapDisplaySyncer mapSyncer;
     private volatile int activeProbeCount = 0;
     private int outlineTicksRemaining = 0;
     private ServerBossEvent warpBossBar = null;
@@ -243,6 +244,17 @@ public final class RegionEngine {
     private long workerSliceTicks = 32;
 
     // Telemetry (volatile / updated on server thread).
+    private static final int TPS_WINDOW = 20;
+    private final long[] sampleWallNs = new long[TPS_WINDOW];
+    private final long[] sampleSimTicks = new long[TPS_WINDOW];
+    private final long[] sampleFlushNs = new long[TPS_WINDOW];
+    private final long[] sampleSimNs = new long[TPS_WINDOW];
+    private int sampleIdx = 0;
+    private int sampleCount = 0;
+    private volatile double actualTps = 0.0;
+    private volatile double avgFlushMs = 0.0;
+    private volatile double avgSimMs = 0.0;
+    private volatile long lastQueuedBgTicks = 0L;
     private volatile StepStats lastStats = new StepStats(0, 0, 0, 0, 0, 0, 0);
     private volatile int lastBlockDeltas = 0;
     private volatile long lastFlushNs = 0;
@@ -270,6 +282,8 @@ public final class RegionEngine {
         }
         this.shaderOverlay = new RegionShaderOverlay(box);
         this.probeOverlay = new ProbeScopeOverlay(box);
+        this.mapSyncer = new MapDisplaySyncer(box);
+        this.mapSyncer.maybeRefreshMaps(level, 0L);
         NucleationConfig cfg = NucleationConfig.get();
         this.flushBudgetMs = cfg.defaultFlushBudgetMs;
         this.shaderOverlay.setStyle(cfg.defaultShaderStyleCode(), level);
@@ -617,9 +631,147 @@ public final class RegionEngine {
         double clamped = Double.isFinite(rate) ? Math.max(0.0, Math.min(100_000.0, rate)) : 1.0;
         this.rate = clamped;
         this.rateAccumulator = 0.0;
+        resetTpsWindow();
         if (this.rate > INLINE_RATE_THRESHOLD) {
             ensureWorkerStarted();
         }
+    }
+
+    private void resetTpsWindow() {
+        this.sampleIdx = 0;
+        this.sampleCount = 0;
+        this.actualTps = 0.0;
+    }
+
+    private void recordTpsSample() {
+        long nowNs = System.nanoTime();
+        long curTicks = lastStats.totalTicks();
+        long flushNs = lastFlushNs;
+        long simNs = lastStats.elapsedNs();
+
+        int slot = sampleIdx;
+        sampleWallNs[slot] = nowNs;
+        sampleSimTicks[slot] = curTicks;
+        sampleFlushNs[slot] = flushNs;
+        sampleSimNs[slot] = simNs;
+        sampleIdx = (slot + 1) % TPS_WINDOW;
+        if (sampleCount < TPS_WINDOW) {
+            sampleCount++;
+        }
+        if (sampleCount >= 2) {
+            int oldest = (sampleIdx - sampleCount + TPS_WINDOW) % TPS_WINDOW;
+            double dtSec = (nowNs - sampleWallNs[oldest]) / 1e9;
+            long dTicks = Math.max(0L, curTicks - sampleSimTicks[oldest]);
+            this.actualTps = dtSec > 0.02 ? (dTicks / dtSec) : 0.0;
+        }
+        long sumFlush = 0L;
+        long sumSim = 0L;
+        for (int i = 0; i < sampleCount; i++) {
+            int idx = (sampleIdx - 1 - i + TPS_WINDOW) % TPS_WINDOW;
+            sumFlush += sampleFlushNs[idx];
+            sumSim += sampleSimNs[idx];
+        }
+        this.avgFlushMs = (sumFlush / (double) sampleCount) / 1e6;
+        this.avgSimMs = (sumSim / (double) sampleCount) / 1e6;
+    }
+
+    public double getTargetTps() {
+        return paused ? 0.0 : rate * 20.0;
+    }
+
+    public double getActualTps() {
+        return actualTps;
+    }
+
+    public boolean hasTpsMeasurement() {
+        return sampleCount >= 6;
+    }
+
+    public double getHoldUpPct() {
+        double target = getTargetTps();
+        if (paused || target <= 0.0) {
+            return 100.0;
+        }
+        if (sampleCount < 6) {
+            return 100.0;
+        }
+        return Math.max(0.0, Math.min(100.0, (actualTps / target) * 100.0));
+    }
+
+    public double getAvgFlushMs() {
+        return avgFlushMs;
+    }
+
+    public double getAvgSimMs() {
+        return avgSimMs;
+    }
+
+    public long getQueuedBgTicks() {
+        return lastQueuedBgTicks;
+    }
+
+    public String getBottleneckLabel() {
+        if (getPendingOverflowBlocks() > 0) {
+            return "flush queue";
+        }
+        if (!paused && hasTpsMeasurement() && getHoldUpPct() < 90.0) {
+            if (avgFlushMs >= 3.0 && avgFlushMs >= avgSimMs) {
+                return "flush-bound";
+            }
+            return "sim-bound";
+        }
+        return "holding";
+    }
+
+    public int getOverlappingMapCount() {
+        return mapSyncer.getOverlappingMapCount();
+    }
+
+    public List<Integer> getOverlappingMapIds() {
+        return mapSyncer.getOverlappingMapIds();
+    }
+
+    public int getLastMapPixelsUpdated() {
+        return mapSyncer.getLastPixelsUpdated();
+    }
+
+    public long getLastMapSyncNs() {
+        return mapSyncer.getLastSyncNs();
+    }
+
+    public int forceSyncMaps(ServerLevel level) {
+        return mapSyncer.forceSyncRegionMaps(level);
+    }
+
+    public static String formatTps(double tps) {
+        if (tps >= 1_000_000.0) {
+            return String.format(Locale.ROOT, "%.2fM", tps / 1_000_000.0);
+        }
+        if (tps >= 10_000.0) {
+            return String.format(Locale.ROOT, "%.1fk", tps / 1_000.0);
+        }
+        if (tps >= 1_000.0) {
+            return String.format(Locale.ROOT, "%.2fk", tps / 1_000.0);
+        }
+        if (tps >= 20.0 || Math.abs(tps - Math.rint(tps)) < 0.05) {
+            return String.format(Locale.ROOT, "%.0f", tps);
+        }
+        return String.format(Locale.ROOT, "%.1f", tps);
+    }
+
+    public static ChatFormatting holdUpColor(double pct) {
+        if (pct >= 95.0) return ChatFormatting.GREEN;
+        if (pct >= 65.0) return ChatFormatting.YELLOW;
+        return ChatFormatting.RED;
+    }
+
+    public static String formatHoldUpBar(double pct) {
+        int filled = (int) Math.round(Math.max(0.0, Math.min(100.0, pct)) / 20.0);
+        StringBuilder sb = new StringBuilder(5);
+        for (int i = 0; i < 5; i++) {
+            sb.append(i < filled ? '█' : '░');
+        }
+        return sb.toString();
     }
 
     public static String formatRate(double rate) {
@@ -714,6 +866,9 @@ public final class RegionEngine {
             nativeLock.unlock();
         }
         applyDirectBufferToLevel(level, true);
+        if (mapSyncer.hasOverlappingMaps()) {
+            mapSyncer.forceSyncRegionMaps(level);
+        }
         return lastBlockDeltas;
     }
 
@@ -723,6 +878,7 @@ public final class RegionEngine {
 
     public void setPaused(boolean paused) {
         this.paused = paused;
+        resetTpsWindow();
     }
 
     public boolean isJitEnabled() {
@@ -1072,38 +1228,41 @@ public final class RegionEngine {
             case 1 -> ChatFormatting.LIGHT_PURPLE;
             default -> ChatFormatting.GOLD;
         };
-        double tps = st.elapsedNs() > 0 && st.ticksRun() > 0
-                ? (st.ticksRun() * 1e9 / st.elapsedNs())
-                : 0.0;
-        double flushMs = lastFlushNs / 1e6;
         MutableComponent line = Component.literal("⚡ ")
                 .withStyle(tierColor)
                 .append(Component.literal(name).withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
-                .append(Component.literal("  •  ").withStyle(ChatFormatting.DARK_GRAY))
+                .append(Component.literal(" • ").withStyle(ChatFormatting.DARK_GRAY))
                 .append(Component.literal(st.modeName()).withStyle(tierColor, ChatFormatting.BOLD))
-                .append(Component.literal("  •  ").withStyle(ChatFormatting.DARK_GRAY));
+                .append(Component.literal(" • ").withStyle(ChatFormatting.DARK_GRAY));
         if (activeWarp) {
             long pct = warpRequestedTicks > 0 ? (warpExecutedTicks * 100L / warpRequestedTicks) : 0L;
-            line.append(Component.literal(String.format(Locale.ROOT, "Warping %d%%", pct))
+            long elapsedNs = Math.max(1L, System.nanoTime() - warpStartNs);
+            double warpTps = warpExecutedTicks * 1e9 / elapsedNs;
+            line.append(Component.literal(String.format(
+                    Locale.ROOT, "Warping %d%% (%s TPS)", pct, formatTps(warpTps)))
                     .withStyle(ChatFormatting.GREEN));
         } else if (paused) {
             line.append(Component.literal("Paused").withStyle(ChatFormatting.RED));
-        } else if (Math.abs(rate - 1.0) < 1e-6) {
-            line.append(Component.literal("1× (20 TPS)").withStyle(ChatFormatting.GREEN));
-        } else if (rate < 1.0) {
-            line.append(Component.literal(String.format(
-                    Locale.ROOT, "%s (%.1f TPS)", formatRate(rate), rate * 20.0
-            )).withStyle(ChatFormatting.AQUA));
         } else {
-            line.append(Component.literal(String.format(
-                    Locale.ROOT, "%s (%,.0f TPS)", formatRate(rate), tps > 0 ? tps : rate * 20.0
-            )).withStyle(ChatFormatting.GREEN));
+            double target = getTargetTps();
+            double actual = hasTpsMeasurement() ? actualTps : target;
+            double pct = getHoldUpPct();
+            ChatFormatting hc = rate < 1.0 && pct >= 90.0 ? ChatFormatting.AQUA : holdUpColor(pct);
+            line.append(Component.literal(formatRate(rate) + " ").withStyle(ChatFormatting.WHITE))
+                    .append(Component.literal(String.format(
+                            Locale.ROOT, "%s/%s TPS (%.0f%%)",
+                            formatTps(actual), formatTps(target), pct
+                    )).withStyle(hc, ChatFormatting.BOLD));
         }
-        line.append(Component.literal("  •  Visuals: " + describeVisualModeFriendly()).withStyle(ChatFormatting.GRAY));
-        if (flushMs >= 2.0) {
-            line.append(Component.literal(String.format(
-                    Locale.ROOT, "  •  flush %.1fms (%d)", flushMs, lastBlockDeltas
-            )).withStyle(ChatFormatting.YELLOW));
+        line.append(Component.literal(String.format(
+                Locale.ROOT, " • sim %.1fms flush %.1fms", avgSimMs, avgFlushMs
+        )).withStyle(avgFlushMs >= 4.0 ? ChatFormatting.YELLOW : ChatFormatting.GRAY));
+        String bottleneck = getBottleneckLabel();
+        if (!"holding".equals(bottleneck)) {
+            line.append(Component.literal(" [" + bottleneck + "]").withStyle(ChatFormatting.RED));
+        } else if (mapSyncer.getOverlappingMapCount() > 0) {
+            line.append(Component.literal(" • " + mapSyncer.getOverlappingMapCount() + " map"
+                    + (mapSyncer.getOverlappingMapCount() == 1 ? "" : "s")).withStyle(ChatFormatting.AQUA));
         }
         return line;
     }
@@ -1163,6 +1322,7 @@ public final class RegionEngine {
             return;
         }
         serverTickCounter++;
+        mapSyncer.maybeRefreshMaps(level, serverTickCounter);
         tickOutlineParticles(level);
         shaderOverlay.tick(level, lastStats.tier(), activeWarp, paused, lastBlockDeltas);
         updateWarpBossBar(level);
@@ -1238,18 +1398,22 @@ public final class RegionEngine {
                 || pendingWarpCompletionMessage != null
                 || (!paused && rate > INLINE_RATE_THRESHOLD);
         if (!useAsync) {
+            lastQueuedBgTicks = 0L;
             if (paused || rate <= 0.0) {
+                recordTpsSample();
                 refreshProbeOverlay(level);
                 return;
             }
             rateAccumulator += rate;
             long ticksDue = (long) Math.floor(rateAccumulator + 1e-9);
             if (ticksDue <= 0L) {
+                recordTpsSample();
                 refreshProbeOverlay(level);
                 return;
             }
             rateAccumulator = Math.max(0.0, rateAccumulator - ticksDue);
             stepAndFlushInline(level, ticksDue, false);
+            recordTpsSample();
             checkFlushBudgetHint(level);
             refreshProbeOverlay(level);
             return;
@@ -1274,6 +1438,7 @@ public final class RegionEngine {
                 long maxBacklog = rateTicks * 2L;
                 queuedBgTicks = Math.min(maxBacklog, queuedBgTicks + rateTicks);
             }
+            lastQueuedBgTicks = queuedBgTicks;
 
             if (shouldFlush) {
                 drainIntoDirectBufferLocked(0L, false, true, false);
@@ -1299,6 +1464,7 @@ public final class RegionEngine {
             applyDirectBufferToLevel(level, false);
             checkFlushBudgetHint(level);
         }
+        recordTpsSample();
         refreshProbeOverlay(level);
         if (completionMsg != null && completionCb != null) {
             completionCb.accept(completionMsg);
@@ -2323,6 +2489,11 @@ public final class RegionEngine {
                 BlockState oldState = applyBlockStateFast(cachedChunk, wp, newState);
                 if (oldState != null && oldState != newState) {
                     chunkSource.blockChanged(wp);
+                    if (mapSyncer.hasOverlappingMaps()
+                            && (oldState.getBlock() != newState.getBlock()
+                                    || !oldState.getFluidState().equals(newState.getFluidState()))) {
+                        mapSyncer.markColumnDirty(wx, wz);
+                    }
                     if (trackActivity) {
                         if (wx < actMinX) actMinX = wx;
                         if (wy < actMinY) actMinY = wy;
@@ -2404,6 +2575,9 @@ public final class RegionEngine {
         } finally {
             NucleationRegionManager.endFlush();
         }
+        if (mapSyncer.hasOverlappingMaps()) {
+            mapSyncer.flushDirtyPixels(level);
+        }
         lastFlushNs = System.nanoTime() - t0;
     }
 
@@ -2456,6 +2630,11 @@ public final class RegionEngine {
                 BlockState oldState = applyBlockStateFast(cachedChunk, wp, newState);
                 if (oldState != null && oldState != newState) {
                     chunkSource.blockChanged(wp);
+                    if (mapSyncer.hasOverlappingMaps()
+                            && (oldState.getBlock() != newState.getBlock()
+                                    || !oldState.getFluidState().equals(newState.getFluidState()))) {
+                        mapSyncer.markColumnDirty(wx, wz);
+                    }
                     if (lx == 0 || lx == sizeX - 1
                             || ly == 0 || ly == sizeY - 1
                             || lz == 0 || lz == sizeZ - 1) {
@@ -2475,6 +2654,9 @@ public final class RegionEngine {
             }
         } finally {
             NucleationRegionManager.endFlush();
+        }
+        if (mapSyncer.hasOverlappingMaps()) {
+            mapSyncer.flushDirtyPixels(level);
         }
         lastBlockDeltas = applied;
         lastFlushNs = System.nanoTime() - t0;

@@ -176,17 +176,25 @@ public final class SpigotRegionManager {
                     case 1 -> ChatColor.LIGHT_PURPLE;
                     default -> ChatColor.GOLD;
                 };
-                String speed = r.isPaused() ? ChatColor.RED + "Paused"
-                        : (r.getRate() < 1.0 ? ChatColor.AQUA : ChatColor.GREEN)
-                                + SpigotRegionEngine.formatRate(r.getRate());
-                String probes = r.getProbeCount() > 0
-                        ? ChatColor.GRAY + " • " + ChatColor.LIGHT_PURPLE + r.getProbeCount() + " probes"
-                        : "";
+                String speed;
+                if (r.isPaused()) {
+                    speed = ChatColor.RED + "Paused";
+                } else {
+                    double target = r.getTargetTps();
+                    double actual = r.hasTpsMeasurement() ? r.getActualTps() : target;
+                    double pct = r.getHoldUpPct();
+                    ChatColor hc = (r.getRate() < 1.0 && pct >= 90.0) ? ChatColor.AQUA : SpigotRegionEngine.holdUpColor(pct);
+                    speed = ChatColor.WHITE + SpigotRegionEngine.formatRate(r.getRate()) + " "
+                            + hc + ChatColor.BOLD + String.format(Locale.ROOT, "%s/%s TPS (%.0f%%)",
+                            SpigotRegionEngine.formatTps(actual), SpigotRegionEngine.formatTps(target), pct);
+                }
+                String bottleneck = r.getBottleneckLabel();
+                String timing = ChatColor.GRAY + String.format(Locale.ROOT, " • sim %.1fms flush %.1fms",
+                        r.getAvgSimMs(), r.getAvgFlushMs())
+                        + (!"holding".equals(bottleneck) ? ChatColor.RED + " [" + bottleneck + "]" : "");
                 String msg = tc + "⚡ " + ChatColor.WHITE + ChatColor.BOLD + r.getName()
                         + ChatColor.DARK_GRAY + " │ " + tc + ChatColor.BOLD + st.modeName()
-                        + ChatColor.DARK_GRAY + " │ " + speed
-                        + ChatColor.DARK_GRAY + " │ " + ChatColor.GRAY
-                        + String.format(Locale.ROOT, "tick %,d", st.totalTicks()) + probes;
+                        + ChatColor.DARK_GRAY + " │ " + speed + timing;
                 p.spigot().sendMessage(ChatMessageType.ACTION_BAR, new TextComponent(msg));
             }
         }
