@@ -185,6 +185,9 @@ impl VanillaRules {
             if self.hoppers.contains(&id) {
                 ef |= 1 << 1;
             }
+            if self.crafters.contains(&id) {
+                ef |= 1 << 2;
+            }
             extra[raw] = ef;
         }
         self.powered_rail_table = pr_table;
@@ -1384,6 +1387,16 @@ impl PowerSource for VanillaRules {
         self.hoppers.contains(&state)
     }
 
+    #[inline]
+    fn crafter_at(&self, world: &World, pos: Pos) -> bool {
+        let state = world.get(pos);
+        if !self.extra_flags.is_empty() {
+            return (self.extra_flags.get(state.raw() as usize).copied().unwrap_or(0) & (1 << 2))
+                != 0;
+        }
+        self.crafters.contains(&state)
+    }
+
     fn max_stack_of(&self, id: &str) -> u8 {
         max_stack(id)
     }
@@ -1930,6 +1943,11 @@ impl PowerSource for Arc<VanillaRules> {
     #[inline]
     fn hopper_at(&self, world: &World, pos: Pos) -> bool {
         <VanillaRules as PowerSource>::hopper_at(self.as_ref(), world, pos)
+    }
+
+    #[inline]
+    fn crafter_at(&self, world: &World, pos: Pos) -> bool {
+        <VanillaRules as PowerSource>::crafter_at(self.as_ref(), world, pos)
     }
 
     #[inline]

@@ -671,6 +671,16 @@ pub fn intern_companions(registry: &mut StateRegistry) {
                     descriptor.with("triggered", "true"),
                 ]
             }
+            "minecraft:crafter" => {
+                let mut variants = Vec::with_capacity(4);
+                for crafting in ["false", "true"] {
+                    let with_crafting = Descriptor::parse(&descriptor.with("crafting", crafting));
+                    for triggered in ["false", "true"] {
+                        variants.push(with_crafting.with("triggered", triggered));
+                    }
+                }
+                variants
+            }
             "minecraft:note_block" => {
                 // Every pitch, powered and not: a click cycles `note` and wraps at
                 // 24, and a product run may click any number of times, so the

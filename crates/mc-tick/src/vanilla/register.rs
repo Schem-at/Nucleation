@@ -1219,14 +1219,65 @@ pub fn register_all_at(
                     FLAG_NO_SHAPE_UPDATE,
                 );
             }
-            // The decorated elevator uses this as a passive nine-slot
-            // container and comparator source. Item routing and disabled slots
-            // are modelled below; active recipe execution is deliberately not
-            // claimed, so authored triggered/crafting states remain loud.
-            "minecraft:crafter"
-                if !descriptor.flag("triggered") && !descriptor.flag("crafting") =>
-            {
-                table.register_inert(*id, Inert::new("idle-crafter-container"));
+            "minecraft:crafter" => {
+                let front = match descriptor
+                    .get("orientation")
+                    .and_then(|o| o.split('_').next())
+                {
+                    Some("down") => Dir::Down,
+                    Some("up") => Dir::Up,
+                    Some("north") => Dir::North,
+                    Some("south") => Dir::South,
+                    Some("west") => Dir::West,
+                    Some("east") => Dir::East,
+                    _ => continue,
+                };
+                let states = [
+                    registry.get(&descriptor.with_values([
+                        ("crafting", "false"),
+                        ("triggered", "false"),
+                    ])),
+                    registry.get(&descriptor.with_values([
+                        ("crafting", "true"),
+                        ("triggered", "false"),
+                    ])),
+                    registry.get(&descriptor.with_values([
+                        ("crafting", "false"),
+                        ("triggered", "true"),
+                    ])),
+                    registry.get(&descriptor.with_values([
+                        ("crafting", "true"),
+                        ("triggered", "true"),
+                    ])),
+                ];
+                let [Some(s0), Some(s1), Some(s2), Some(s3)] = states else {
+                    // Fallback when companions were not interned (e.g. direct unit tests):
+                    // preserve passive container registration for idle crafter states.
+                    if !descriptor.flag("triggered") && !descriptor.flag("crafting") {
+                        table.register_inert(*id, Inert::new("crafter"));
+                    }
+                    continue;
+                };
+                table.register_vanilla(
+                    *id,
+                    Box::new(crate::components::Crafter {
+                        front,
+                        triggered: descriptor.flag("triggered"),
+                        crafting: descriptor.flag("crafting"),
+                        states: [s0, s1, s2, s3],
+                        power: rules.clone(),
+                    }),
+                    FLAG_NO_SHAPE_UPDATE,
+                );
+            }
+            "minecraft:tnt" => {
+                table.register_vanilla(
+                    *id,
+                    Box::new(crate::components::Tnt {
+                        power: rules.clone(),
+                    }),
+                    FLAG_NO_SHAPE_UPDATE,
+                );
             }
             "minecraft:dropper" | "minecraft:dispenser" => {
                 let Some(facing) = descriptor.facing() else {

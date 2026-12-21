@@ -216,6 +216,12 @@ pub trait PowerSource: Send + Sync {
         false
     }
 
+    /// Whether the block at `pos` is a crafter — crafters spread inserted items
+    /// evenly across enabled slots (`CrafterBlockEntity.canPlaceItem`).
+    fn crafter_at(&self, _world: &World, _pos: Pos) -> bool {
+        false
+    }
+
     /// Whether the block at `pos` offers the sturdy top face a rail's
     /// `canSurvive` wants. Defaults to `false`: a rule set that never
     /// registers rails never asks.
@@ -1456,6 +1462,7 @@ fn insert_one<P: PowerSource>(
         }
         return Some(0);
     }
+    let is_crafter = target_slots == 9 && power.crafter_at(ctx.world, target);
     for slot in 0..target_slots.min(255) as u8 {
         if ctx
             .inventories
@@ -1486,6 +1493,29 @@ fn insert_one<P: PowerSource>(
                 return Some(slot);
             }
             Some((existing, count)) if existing == id && count < power.max_stack_of(id) => {
+                // `CrafterBlockEntity.smallerStackExist`: never stack onto a
+                // slot while a later enabled slot is empty or holds a smaller
+                // stack of the same item.
+                if is_crafter {
+                    let smaller_later = ((slot + 1)..9).any(|later| {
+                        if ctx
+                            .inventories
+                            .get(&target)
+                            .is_some_and(|inv| inv.slot_blocked(later))
+                        {
+                            return false;
+                        }
+                        match ctx.inventory_slot(target, later) {
+                            None => true,
+                            Some((other_id, other_count)) => {
+                                other_id == existing && other_count < count
+                            }
+                        }
+                    });
+                    if smaller_later {
+                        continue;
+                    }
+                }
                 ctx.set_inventory_slot(target, slot, Some((existing, count + 1)));
                 return Some(slot);
             }
@@ -1919,6 +1949,213 @@ impl<P: PowerSource> BlockBehaviour for Dropper<P> {
         } else {
             "dropper"
         }
+    }
+}
+
+/// Delay in game ticks between a crafter's rising edge and crafting (`CrafterBlock.CRAFTING_TICK_DELAY`).
+pub const CRAFTER_DELAY: u64 = 4;
+
+/// Ticks the `crafting=true` visual/observer state remains lit after a craft (`CrafterBlockEntity`).
+pub const CRAFTER_CRAFTING_TICKS: u64 = 6;
+
+/// `minecraft:crafter` (`CrafterBlock`): 9-slot auto-crafter with disabled
+/// slots, slot-spreading insertion, 4-tick trigger delay, and container/entity
+/// output dispensing.
+pub struct Crafter<P: PowerSource> {
+    /// Front output face parsed from the `orientation` property.
+    pub front: Dir,
+    /// Current `triggered` property.
+    pub triggered: bool,
+    /// Current `crafting` property.
+    pub crafting: bool,
+    /// Four `(triggered, crafting)` states indexed `triggered * 2 + crafting`.
+    pub states: [StateId; 4],
+    /// Power rules.
+    pub power: P,
+}
+
+fn match_crafter_recipe(grid: &[Option<&str>; 9]) -> Option<(&'static str, u8)> {
+    let mut non_empty = 0usize;
+    let mut first: Option<&str> = None;
+    let mut all_same = true;
+    for item in grid.iter().flatten() {
+        non_empty += 1;
+        match first {
+            None => first = Some(item),
+            Some(prev) if prev != *item => all_same = false,
+            _ => {}
+        }
+    }
+    let item = first?;
+    // 3x3 full-grid compacting recipes (9 identical items -> 1 block/ingot).
+    if non_empty == 9 && all_same {
+        return match item {
+            "minecraft:redstone" => Some(("minecraft:redstone_block", 1)),
+            "minecraft:iron_ingot" => Some(("minecraft:iron_block", 1)),
+            "minecraft:gold_ingot" => Some(("minecraft:gold_block", 1)),
+            "minecraft:diamond" => Some(("minecraft:diamond_block", 1)),
+            "minecraft:emerald" => Some(("minecraft:emerald_block", 1)),
+            "minecraft:coal" => Some(("minecraft:coal_block", 1)),
+            "minecraft:copper_ingot" => Some(("minecraft:copper_block", 1)),
+            "minecraft:lapis_lazuli" => Some(("minecraft:lapis_block", 1)),
+            "minecraft:slime_ball" => Some(("minecraft:slime_block", 1)),
+            "minecraft:wheat" => Some(("minecraft:hay_block", 1)),
+            "minecraft:bone_meal" => Some(("minecraft:bone_block", 1)),
+            "minecraft:dried_kelp" => Some(("minecraft:dried_kelp_block", 1)),
+            "minecraft:iron_nugget" => Some(("minecraft:iron_ingot", 1)),
+            "minecraft:gold_nugget" => Some(("minecraft:gold_ingot", 1)),
+            "minecraft:netherite_ingot" => Some(("minecraft:netherite_block", 1)),
+            "minecraft:raw_iron" => Some(("minecraft:raw_iron_block", 1)),
+            "minecraft:raw_gold" => Some(("minecraft:raw_gold_block", 1)),
+            "minecraft:raw_copper" => Some(("minecraft:raw_copper_block", 1)),
+            "minecraft:resin_clump" => Some(("minecraft:resin_block", 1)),
+            _ => None,
+        };
+    }
+    // 1-item shapeless uncompacting recipes (1 block/ingot -> 9 items).
+    if non_empty == 1 {
+        return match item {
+            "minecraft:redstone_block" => Some(("minecraft:redstone", 9)),
+            "minecraft:iron_block" => Some(("minecraft:iron_ingot", 9)),
+            "minecraft:gold_block" => Some(("minecraft:gold_ingot", 9)),
+            "minecraft:diamond_block" => Some(("minecraft:diamond", 9)),
+            "minecraft:emerald_block" => Some(("minecraft:emerald", 9)),
+            "minecraft:coal_block" => Some(("minecraft:coal", 9)),
+            "minecraft:copper_block" => Some(("minecraft:copper_ingot", 9)),
+            "minecraft:lapis_block" => Some(("minecraft:lapis_lazuli", 9)),
+            "minecraft:slime_block" => Some(("minecraft:slime_ball", 9)),
+            "minecraft:hay_block" => Some(("minecraft:wheat", 9)),
+            "minecraft:bone_block" => Some(("minecraft:bone_meal", 9)),
+            "minecraft:dried_kelp_block" => Some(("minecraft:dried_kelp", 9)),
+            "minecraft:iron_ingot" => Some(("minecraft:iron_nugget", 9)),
+            "minecraft:gold_ingot" => Some(("minecraft:gold_nugget", 9)),
+            "minecraft:netherite_block" => Some(("minecraft:netherite_ingot", 9)),
+            "minecraft:raw_iron_block" => Some(("minecraft:raw_iron", 9)),
+            "minecraft:raw_gold_block" => Some(("minecraft:raw_gold", 9)),
+            "minecraft:raw_copper_block" => Some(("minecraft:raw_copper", 9)),
+            "minecraft:resin_block" => Some(("minecraft:resin_clump", 9)),
+            _ => None,
+        };
+    }
+    None
+}
+
+impl<P: PowerSource> BlockBehaviour for Crafter<P> {
+    fn on_neighbor_changed(&self, ctx: &mut TickCtx<'_>, pos: Pos, _from: Dir) {
+        let powered = self.power.has_neighbor_signal(ctx.world, ctx.comparator_out, pos);
+        if powered && !self.triggered {
+            ctx.schedule(pos, CRAFTER_DELAY, TickPriority::Normal);
+            ctx.set_shape_only(pos, self.states[2 + usize::from(self.crafting)]);
+        } else if !powered && self.triggered {
+            ctx.set_shape_only(pos, self.states[0]);
+        }
+    }
+
+    fn on_scheduled_tick(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        if self.crafting {
+            ctx.set_shape_only(pos, self.states[usize::from(self.triggered) * 2]);
+            return;
+        }
+        let mut owned: [Option<(String, u8)>; 9] = std::array::from_fn(|_| None);
+        for (slot, dst) in owned.iter_mut().enumerate() {
+            *dst = ctx.inventory_slot(pos, slot as u8);
+        }
+        let grid: [Option<&str>; 9] =
+            std::array::from_fn(|i| owned[i].as_ref().map(|(id, _)| id.as_str()));
+        let Some((out_id, out_count)) = match_crafter_recipe(&grid) else {
+            return;
+        };
+
+        // Enter crafting state for 6 ticks (cleared on falling edge or timer).
+        ctx.set_shape_only(pos, self.states[usize::from(self.triggered) * 2 + 1]);
+        ctx.schedule(pos, CRAFTER_CRAFTING_TICKS, TickPriority::Normal);
+
+        // Consume 1 item from each occupied input slot.
+        for (slot, entry) in owned.into_iter().enumerate() {
+            if let Some((id, count)) = entry {
+                ctx.set_inventory_slot(
+                    pos,
+                    slot as u8,
+                    (count > 1).then_some((id, count - 1)),
+                );
+            }
+        }
+
+        // Output into the container (or container cart) in front; eject leftovers.
+        let front = pos.offset(self.front);
+        let mut remaining = out_count;
+        if let Some(segments) = self.power.container_segments(ctx.world, front) {
+            while remaining > 0 {
+                let mut inserted = false;
+                for (seg, seg_slots) in &segments {
+                    if insert_one(ctx, &self.power, None, *seg, *seg_slots, out_id).is_some() {
+                        inserted = true;
+                        remaining -= 1;
+                        break;
+                    }
+                }
+                if !inserted {
+                    break;
+                }
+            }
+        } else {
+            let center = [front.x, front.y, front.z].map(|c| f64::from(c) + 0.5);
+            if let Some(cart) = ctx.cart_container_at(center) {
+                while remaining > 0 {
+                    if cart_insert_one(ctx, &self.power, cart, out_id).is_some() {
+                        remaining -= 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        for _ in 0..remaining {
+            spawn_dispensed_item(ctx, pos, self.front, out_id);
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        "crafter"
+    }
+}
+
+/// `minecraft:tnt` (`TntBlock`): ignites into a primed-TNT entity (`fuse=80`)
+/// when placed next to or notified by a redstone signal.
+pub struct Tnt<P: PowerSource> {
+    /// How power is read.
+    pub power: P,
+}
+
+impl<P: PowerSource> Tnt<P> {
+    fn check_ignite(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        if self.power.has_neighbor_signal(ctx.world, ctx.comparator_out, pos) {
+            ctx.set(pos, StateId::AIR);
+            ctx.item_entities
+                .pending_spawns
+                .push(crate::entity::PendingSpawn::Tnt {
+                    pos: [
+                        f64::from(pos.x) + 0.5,
+                        f64::from(pos.y),
+                        f64::from(pos.z) + 0.5,
+                    ],
+                    fuse: 80,
+                });
+        }
+    }
+}
+
+impl<P: PowerSource> BlockBehaviour for Tnt<P> {
+    fn on_placed(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        self.check_ignite(ctx, pos);
+    }
+
+    fn on_neighbor_changed(&self, ctx: &mut TickCtx<'_>, pos: Pos, _from: Dir) {
+        self.check_ignite(ctx, pos);
+    }
+
+    fn name(&self) -> &'static str {
+        "tnt"
     }
 }
 

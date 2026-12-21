@@ -532,23 +532,24 @@ fn powered_components_are_classified_as_sources() {
 }
 
 #[test]
-fn the_elevators_idle_crafter_is_a_disabled_slot_analog_container() {
+fn crafter_disabled_slots_analog_and_active_compacting_work() {
     let mut registry = StateRegistry::new();
     let idle = registry
         .intern("minecraft:crafter[crafting=false,orientation=west_up,triggered=false]")
         .unwrap();
+    intern_companions(&mut registry);
     let active = registry
-        .intern("minecraft:crafter[crafting=true,orientation=west_up,triggered=true]")
-        .unwrap();
+        .get("minecraft:crafter[crafting=true,orientation=west_up,triggered=true]")
+        .expect("crafter companions interned");
     let mut table = BehaviourTable::new();
     let rules = register_all(&mut registry, &mut table);
     assert_eq!(
         table.get(idle).map(|behaviour| behaviour.name()),
-        Some("idle-crafter-container")
+        Some("crafter")
     );
-    assert!(
-        !table.is_registered(active),
-        "active recipe execution must remain a loud unsupported state"
+    assert_eq!(
+        table.get(active).map(|behaviour| behaviour.name()),
+        Some("crafter")
     );
 
     let pos = Pos::new(0, 0, 0);
@@ -571,6 +572,104 @@ fn the_elevators_idle_crafter_is_a_disabled_slot_analog_container() {
         });
     assert_eq!(rules.analog_signal(&world, &inventories, &[], pos), Some(2));
     assert_eq!(rules.container_slots_at(&world, pos), Some(9));
+}
+
+#[test]
+fn crafter_spreads_inserts_and_crafts_redstone_block_round_trip() {
+    let mut sim = crate::Simulation::new(crate::Bounds::new(Pos::new(-2, -2, -2), Pos::new(6, 4, 4)));
+    let dropper = sim.registry_mut().intern("minecraft:dropper[facing=east,triggered=false]").unwrap();
+    let crafter1 = sim.registry_mut().intern("minecraft:crafter[crafting=false,orientation=east_up,triggered=false]").unwrap();
+    let crafter2 = sim.registry_mut().intern("minecraft:crafter[crafting=false,orientation=east_up,triggered=false]").unwrap();
+    let barrel = sim.registry_mut().intern("minecraft:barrel[facing=up,open=false]").unwrap();
+    let lever = sim.registry_mut().intern("minecraft:lever[face=floor,facing=north,powered=false]").unwrap();
+    intern_companions(sim.registry_mut());
+    let mut table = std::mem::take(sim.behaviours_mut());
+    register_all(sim.registry_mut(), &mut table);
+    *sim.behaviours_mut() = table;
+
+    let p_drop = Pos::new(0, 1, 1);
+    let p_c1 = Pos::new(1, 1, 1);
+    let p_c2 = Pos::new(2, 1, 1);
+    let p_out = Pos::new(3, 1, 1);
+    let p_lev_drop = Pos::new(0, 1, 0);
+    let p_lev_c1 = Pos::new(1, 1, 0);
+    let p_lev_c2 = Pos::new(2, 1, 0);
+    sim.world_mut().set(p_drop, dropper);
+    sim.world_mut().set(p_c1, crafter1);
+    sim.world_mut().set(p_c2, crafter2);
+    sim.world_mut().set(p_out, barrel);
+    sim.world_mut().set(p_lev_drop, lever);
+    sim.world_mut().set(p_lev_c1, lever);
+    sim.world_mut().set(p_lev_c2, lever);
+    sim.set_inventory(
+        p_drop,
+        crate::inventory::Inventory {
+            slots: 9,
+            stacks: vec![crate::inventory::ItemStack {
+                slot: 0,
+                id: "minecraft:redstone".to_string(),
+                count: 9,
+                contents: None,
+            }],
+            blocked_slots: 0,
+        },
+    );
+    // Disable slots 1..8 on crafter2 so redstone_block lands in slot 0.
+    sim.set_inventory(
+        p_c2,
+        crate::inventory::Inventory {
+            slots: 9,
+            stacks: Vec::new(),
+            blocked_slots: 0b1_1111_1110,
+        },
+    );
+
+    // Pulse dropper 9 times: crafter1 must spread 1 redstone into each slot 0..8.
+    for expected in 1..=9u8 {
+        sim.use_block(p_lev_drop);
+        sim.run(6);
+        sim.use_block(p_lev_drop);
+        sim.run(2);
+        assert_eq!(sim.inventory(p_c1).unwrap().crafter_signal(), expected);
+    }
+    // Pulse crafter1: crafts 9 redstone -> 1 redstone_block into crafter2!
+    sim.use_block(p_lev_c1);
+    sim.run(6);
+    assert_eq!(sim.inventory(p_c1).unwrap().crafter_signal(), 0);
+    assert_eq!(sim.inventory(p_c2).unwrap().stacks.len(), 1);
+    assert_eq!(sim.inventory(p_c2).unwrap().stacks[0].id, "minecraft:redstone_block");
+
+    // Pulse crafter2: uncompacts 1 redstone_block -> 9 redstone into barrel!
+    sim.use_block(p_lev_c2);
+    sim.run(6);
+    let out = sim.inventory(p_out).unwrap();
+    assert_eq!(out.stacks.len(), 1);
+    assert_eq!(out.stacks[0].id, "minecraft:redstone");
+    assert_eq!(out.stacks[0].count, 9);
+}
+
+#[test]
+fn tnt_block_is_inert_until_powered_then_ignites() {
+    let mut sim = crate::Simulation::new(crate::Bounds::new(Pos::new(-2, -2, -2), Pos::new(4, 4, 4)));
+    let tnt = sim.registry_mut().intern("minecraft:tnt[unstable=false]").unwrap();
+    let lever = sim.registry_mut().intern("minecraft:lever[face=floor,facing=north,powered=false]").unwrap();
+    intern_companions(sim.registry_mut());
+    let mut table = std::mem::take(sim.behaviours_mut());
+    register_all(sim.registry_mut(), &mut table);
+    *sim.behaviours_mut() = table;
+
+    let p_tnt = Pos::new(1, 1, 1);
+    let p_lev = Pos::new(0, 1, 1);
+    sim.world_mut().set(p_tnt, tnt);
+    sim.world_mut().set(p_lev, lever);
+    assert!(sim.unknown_report().is_none());
+
+    sim.run(10);
+    assert_eq!(sim.world().get(p_tnt), tnt);
+
+    sim.use_block(p_lev);
+    sim.run(1);
+    assert_eq!(sim.world().get(p_tnt), StateId::AIR);
 }
 
 #[test]
