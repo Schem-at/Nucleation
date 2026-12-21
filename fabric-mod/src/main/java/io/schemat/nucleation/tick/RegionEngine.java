@@ -1367,7 +1367,7 @@ public final class RegionEngine {
         return probeOverlay.exportSavedProbes();
     }
 
-    public Path exportProbesVcd(Path outFile) throws IOException {
+    public String exportProbesVcdString() {
         int[] packed = fetchProbesPacked();
         int count = packed.length >= ProbeScopeOverlay.PACKED_HEADER_LEN ? packed[0] : 0;
         String[] labels = new String[count];
@@ -1381,7 +1381,11 @@ public final class RegionEngine {
                 vcdOut[0] = NativeTickBridge.nativeExportProbesVcd(handle, name, labels);
             }
         });
-        String vcd = vcdOut[0] != null ? vcdOut[0] : "";
+        return vcdOut[0] != null ? vcdOut[0] : "";
+    }
+
+    public Path exportProbesVcd(Path outFile) throws IOException {
+        String vcd = exportProbesVcdString();
         Files.createDirectories(outFile.getParent());
         Files.writeString(outFile, vcd, StandardCharsets.UTF_8);
         return outFile;

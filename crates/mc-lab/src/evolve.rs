@@ -546,7 +546,7 @@ impl EvolutionEngine {
             let count = uncached.len();
             *total_evals += count;
             *total_ticks += res.stats.total_ticks;
-            for (genome, outcome) in uncached.into_iter().zip(res.outcomes.into_iter()) {
+            for (genome, outcome) in uncached.into_iter().zip(res.outcomes) {
                 cache.insert(genome, outcome.value);
             }
             count

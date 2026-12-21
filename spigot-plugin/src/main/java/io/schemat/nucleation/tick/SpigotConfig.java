@@ -14,6 +14,9 @@ public final class SpigotConfig {
     public final int packPort;
     public final String packPublicHost;
     public final String packUrl;
+    public final boolean apiEnabled;
+    public final String apiToken;
+    public final boolean apiAllowRemote;
 
     public SpigotConfig(FileConfiguration cfg) {
         this.maxRegionVolume = Math.max(1L, cfg.getLong("max-region-volume", 16_777_216L));
@@ -25,6 +28,9 @@ public final class SpigotConfig {
         this.packPort = cfg.getInt("shader-pack.port", 0);
         this.packPublicHost = cfg.getString("shader-pack.public-host", "");
         this.packUrl = cfg.getString("shader-pack.url", "");
+        this.apiEnabled = cfg.getBoolean("api.enabled", true);
+        this.apiToken = cfg.getString("api.token", "");
+        this.apiAllowRemote = cfg.getBoolean("api.allow-remote", false);
     }
 
     public int defaultVisualSkipMask() {

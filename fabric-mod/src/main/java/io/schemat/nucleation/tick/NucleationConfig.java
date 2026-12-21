@@ -36,6 +36,12 @@ public final class NucleationConfig {
     public long maxRegionVolume = 32_000_000L;
     /** Maximum ticks accepted by /nuc warp. */
     public long maxWarpTicks = 10_000_000L;
+    /** Enable the /api/v1/* JSON bridge for Nucleation Studio & MCP (loopback-only unless apiToken is set). */
+    public boolean apiEnabled = true;
+    /** Optional Bearer token for /api/v1/* remote access. */
+    public String apiToken = "";
+    /** Allow unauthenticated non-loopback requests to /api/v1/* (default false). */
+    public boolean apiAllowRemote = false;
 
     public static NucleationConfig get() {
         return instance;
@@ -70,6 +76,7 @@ public final class NucleationConfig {
         if (defaultFlushBudgetMs < 0) defaultFlushBudgetMs = 12;
         if (maxRegionVolume < 1024L || maxRegionVolume > 64_000_000L) maxRegionVolume = 32_000_000L;
         if (maxWarpTicks < 100L || maxWarpTicks > 100_000_000L) maxWarpTicks = 10_000_000L;
+        if (apiToken == null) apiToken = "";
     }
 
     private static void save(Path path, NucleationConfig cfg) {

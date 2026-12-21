@@ -19,3 +19,11 @@ shader-pack:
   public-host: ""
   # Optional full URL override (e.g. behind a reverse proxy).
   url: ""
+
+# HTTP/JSON Live Server Bridge for Nucleation Studio & nucleation-mcp (/api/v1/*)
+api:
+  enabled: true
+  # Optional Bearer token for remote Studio/MCP access. When blank, only localhost is allowed.
+  token: ""
+  # Set true to allow unauthenticated remote access (not recommended on public servers).
+  allow-remote: false

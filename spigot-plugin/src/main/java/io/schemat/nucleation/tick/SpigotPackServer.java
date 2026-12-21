@@ -153,7 +153,8 @@ public final class SpigotPackServer {
                     exchange.close();
                 }
             });
-            srv.setExecutor(Executors.newSingleThreadExecutor(r -> {
+            SpigotLiveBridgeApi.register(srv, plugin, cfg);
+            srv.setExecutor(Executors.newFixedThreadPool(2, r -> {
                 Thread t = new Thread(r, "nucleation-pack-http");
                 t.setDaemon(true);
                 return t;

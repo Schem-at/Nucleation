@@ -160,7 +160,8 @@ public final class NucleationPackServer {
                     os.write(bytes);
                 }
             });
-            http.setExecutor(Executors.newSingleThreadExecutor(r -> {
+            LiveBridgeApi.register(http, mcServer, cfg);
+            http.setExecutor(Executors.newFixedThreadPool(2, r -> {
                 Thread t = new Thread(r, "nucleation-pack-http");
                 t.setDaemon(true);
                 return t;

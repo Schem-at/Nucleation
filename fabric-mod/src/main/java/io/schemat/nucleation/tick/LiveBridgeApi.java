@@ -1,0 +1,433 @@
+package io.schemat.nucleation.tick;
+
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
+import java.util.Locale;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
+import net.minecraft.core.BlockPos;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.levelgen.structure.BoundingBox;
+
+/**
+ * Lightweight HTTP/JSON live server bridge mounted on {@link NucleationPackServer}
+ * under {@code /api/v1/*}, allowing Nucleation Studio and {@code nucleation-mcp}
+ * to inspect bound regions, stream live 64-tick probe waveforms, export VCDs,
+ * and dispatch region actions safely on the Minecraft server thread.
+ */
+final class LiveBridgeApi {
+    private static final Gson GSON = new GsonBuilder().create();
+    private static final int MAX_BODY_BYTES = 65_536;
+
+    private LiveBridgeApi() {}
+
+    static void register(HttpServer http, MinecraftServer mcServer, NucleationConfig cfg) {
+        String enabledProp = System.getProperty("nucleation.api.enabled");
+        boolean enabled = enabledProp != null ? !"false".equalsIgnoreCase(enabledProp) : cfg.apiEnabled;
+        if (!enabled) {
+            return;
+        }
+        String tokenProp = System.getProperty("nucleation.api.token");
+        final String token = (tokenProp != null && !tokenProp.isBlank())
+                ? tokenProp.trim()
+                : (cfg.apiToken != null ? cfg.apiToken.trim() : "");
+        String allowRemoteProp = System.getProperty("nucleation.api.allowRemote");
+        final boolean allowRemote = allowRemoteProp != null
+                ? "true".equalsIgnoreCase(allowRemoteProp)
+                : cfg.apiAllowRemote;
+
+        http.createContext("/api/v1/", exchange -> {
+            try {
+                addCorsHeaders(exchange);
+                String method = exchange.getRequestMethod().toUpperCase(Locale.ROOT);
+                if ("OPTIONS".equals(method)) {
+                    exchange.sendResponseHeaders(204, -1);
+                    return;
+                }
+                if (!isAuthorized(exchange, token, allowRemote)) {
+                    sendJson(exchange, 403, errorObj("forbidden: configure apiToken (Bearer) or connect from localhost"));
+                    return;
+                }
+
+                String rawPath = exchange.getRequestURI().getRawPath();
+                String sub = rawPath.startsWith("/api/v1/") ? rawPath.substring("/api/v1/".length()) : "";
+                while (sub.endsWith("/")) {
+                    sub = sub.substring(0, sub.length() - 1);
+                }
+
+                if ("GET".equals(method) && "health".equals(sub)) {
+                    JsonObject res = runOnServer(mcServer, () -> {
+                        JsonObject o = new JsonObject();
+                        o.addProperty("ok", true);
+                        o.addProperty("platform", "fabric");
+                        o.addProperty("version", "0.20.0");
+                        o.addProperty("regions", NucleationRegionManager.all().size());
+                        o.addProperty("packUrl", NucleationPackServer.getPackUrl());
+                        o.addProperty("nativeLoaded", NativeTickBridge.isLoaded());
+                        return o;
+                    });
+                    sendJson(exchange, 200, res);
+                    return;
+                }
+
+                if ("GET".equals(method) && "regions".equals(sub)) {
+                    JsonObject res = runOnServer(mcServer, () -> {
+                        JsonObject o = new JsonObject();
+                        JsonArray arr = new JsonArray();
+                        for (RegionEngine r : NucleationRegionManager.all()) {
+                            arr.add(regionSummary(r));
+                        }
+                        o.add("regions", arr);
+                        return o;
+                    });
+                    sendJson(exchange, 200, res);
+                    return;
+                }
+
+                if (sub.startsWith("regions/")) {
+                    String rest = sub.substring("regions/".length());
+                    int slash = rest.indexOf('/');
+                    String regionName = decodePart(slash >= 0 ? rest.substring(0, slash) : rest);
+                    String tail = slash >= 0 ? rest.substring(slash + 1) : "";
+
+                    if ("GET".equals(method) && tail.isEmpty()) {
+                        JsonObject res = runOnServer(mcServer, () -> {
+                            RegionEngine r = NucleationRegionManager.get(regionName);
+                            return r == null ? null : regionSummary(r);
+                        });
+                        if (res == null) {
+                            sendJson(exchange, 404, errorObj("region not found: " + regionName));
+                        } else {
+                            sendJson(exchange, 200, res);
+                        }
+                        return;
+                    }
+
+                    if ("GET".equals(method) && "probes".equals(tail)) {
+                        JsonObject res = runOnServer(mcServer, () -> {
+                            RegionEngine r = NucleationRegionManager.get(regionName);
+                            return r == null ? null : probesJson(r);
+                        });
+                        if (res == null) {
+                            sendJson(exchange, 404, errorObj("region not found: " + regionName));
+                        } else {
+                            sendJson(exchange, 200, res);
+                        }
+                        return;
+                    }
+
+                    if ("GET".equals(method) && "vcd".equals(tail)) {
+                        String vcd = runOnServer(mcServer, () -> {
+                            RegionEngine r = NucleationRegionManager.get(regionName);
+                            return r == null ? null : r.exportProbesVcdString();
+                        });
+                        if (vcd == null) {
+                            sendJson(exchange, 404, errorObj("region not found: " + regionName));
+                        } else {
+                            sendText(exchange, 200, "text/plain; charset=utf-8", vcd);
+                        }
+                        return;
+                    }
+
+                    if ("POST".equals(method) && "action".equals(tail)) {
+                        String body = readBody(exchange);
+                        JsonObject req = body.isBlank()
+                                ? new JsonObject()
+                                : JsonParser.parseString(body).getAsJsonObject();
+                        JsonObject res = runOnServer(mcServer, () -> executeAction(mcServer, regionName, req));
+                        int code = res.has("statusCode") ? res.remove("statusCode").getAsInt() : 200;
+                        sendJson(exchange, code, res);
+                        return;
+                    }
+                }
+
+                sendJson(exchange, 404, errorObj("unknown endpoint: " + method + " " + rawPath));
+            } catch (Exception e) {
+                try {
+                    sendJson(exchange, 500, errorObj(e.getMessage() != null ? e.getMessage() : e.toString()));
+                } catch (IOException ignored) {
+                }
+            } finally {
+                exchange.close();
+            }
+        });
+        NucleationTickMod.LOGGER.info(
+                "[nucleation-tick] Live bridge API mounted at /api/v1/* (auth={})",
+                token.isEmpty() ? (allowRemote ? "open" : "loopback-only") : "bearer-token"
+        );
+    }
+
+    private static JsonObject regionSummary(RegionEngine r) {
+        BoundingBox b = r.getBox();
+        RegionEngine.StepStats st = r.getLastStats();
+        JsonObject o = new JsonObject();
+        o.addProperty("name", r.getName());
+        o.addProperty("dimension", r.getDimension().identifier().toString());
+        JsonArray min = new JsonArray();
+        min.add(b.minX());
+        min.add(b.minY());
+        min.add(b.minZ());
+        JsonArray max = new JsonArray();
+        max.add(b.maxX());
+        max.add(b.maxY());
+        max.add(b.maxZ());
+        o.add("min", min);
+        o.add("max", max);
+        o.addProperty("volume", r.getVolume());
+        o.addProperty("rate", r.getRate());
+        o.addProperty("paused", r.isPaused());
+        o.addProperty("warping", r.isWarpActive());
+        o.addProperty("jitEnabled", r.isJitEnabled());
+        o.addProperty("tier", st != null ? st.technicalTierName() : "unknown");
+        o.addProperty("mode", st != null ? st.modeName() : "unknown");
+        o.addProperty("tickCount", st != null ? st.totalTicks() : 0L);
+        o.addProperty("probeCount", r.getProbeCount());
+        o.addProperty("scopeVisible", r.isScopeVisible());
+        o.addProperty("visualMode", r.describeVisualModeFriendly());
+        o.addProperty("shaderStyle", r.getShaderStyleName());
+        o.addProperty("lastBlockDeltas", r.getLastBlockDeltas());
+        o.addProperty("lastFlushUs", r.getLastFlushNs() / 1000L);
+        o.addProperty("hasCheckpoint", r.hasCheckpoint());
+        o.addProperty("checkpointTick", r.getCheckpointTick());
+        String refusal = r.getRefusal();
+        if (refusal != null && !refusal.isEmpty()) {
+            o.addProperty("refusal", refusal);
+        }
+        return o;
+    }
+
+    private static JsonObject probesJson(RegionEngine r) {
+        int[] packed = r.fetchProbesPacked();
+        JsonObject o = new JsonObject();
+        o.addProperty("region", r.getName());
+        if (packed.length < ProbeScopeOverlay.PACKED_HEADER_LEN) {
+            o.addProperty("count", 0);
+            o.add("channels", new JsonArray());
+            return o;
+        }
+        int count = packed[0];
+        int trigCh = packed[1];
+        int trigCol = packed[2];
+        int flags = packed[3];
+        long simTick = (Integer.toUnsignedLong(packed[5]) << 32) | Integer.toUnsignedLong(packed[4]);
+        o.addProperty("count", count);
+        o.addProperty("triggerChannel", trigCh);
+        o.addProperty("triggerCol", trigCol);
+        o.addProperty("armed", (flags & 1) != 0);
+        o.addProperty("singleShot", (flags & 2) != 0);
+        o.addProperty("frozen", (flags & 4) != 0);
+        o.addProperty("simTick", simTick);
+
+        BoundingBox box = r.getBox();
+        JsonArray channels = new JsonArray();
+        for (int i = 0; i < count; i++) {
+            int base = ProbeScopeOverlay.PACKED_HEADER_LEN + i * ProbeScopeOverlay.PACKED_CHANNEL_STRIDE;
+            if (base + ProbeScopeOverlay.PACKED_CHANNEL_STRIDE > packed.length) {
+                break;
+            }
+            int chId = packed[base];
+            JsonObject ch = new JsonObject();
+            ch.addProperty("channel", chId);
+            ch.addProperty("label", r.getProbeLabel(chId));
+            JsonArray pos = new JsonArray();
+            pos.add(box.minX() + packed[base + 1]);
+            pos.add(box.minY() + packed[base + 2]);
+            pos.add(box.minZ() + packed[base + 3]);
+            ch.add("pos", pos);
+            ch.addProperty("current", packed[base + 4]);
+            ch.addProperty("min", packed[base + 5]);
+            ch.addProperty("max", packed[base + 6]);
+            ch.addProperty("risingEdges", packed[base + 7]);
+            ch.addProperty("dutyPct", packed[base + 8] / 10.0);
+            JsonArray samples = new JsonArray();
+            for (int c = 0; c < NucleationPackServer.SCOPE_COLUMNS; c++) {
+                samples.add(packed[base + 11 + c]);
+            }
+            ch.add("samples", samples);
+            channels.add(ch);
+        }
+        o.add("channels", channels);
+        return o;
+    }
+
+    private static JsonObject executeAction(MinecraftServer server, String regionName, JsonObject req) {
+        RegionEngine r = NucleationRegionManager.get(regionName);
+        if (r == null) {
+            JsonObject e = errorObj("region not found: " + regionName);
+            e.addProperty("statusCode", 404);
+            return e;
+        }
+        ServerLevel level = server.getLevel(r.getDimension());
+        if (level == null) {
+            JsonObject e = errorObj("dimension not loaded: " + r.getDimension().identifier());
+            e.addProperty("statusCode", 500);
+            return e;
+        }
+        String action = req.has("action") ? req.get("action").getAsString().toLowerCase(Locale.ROOT) : "";
+        JsonObject out = new JsonObject();
+        out.addProperty("ok", true);
+        out.addProperty("region", r.getName());
+        out.addProperty("action", action);
+
+        switch (action) {
+            case "pause" -> {
+                r.setPaused(true);
+                NucleationRegionManager.saveRegions(server);
+            }
+            case "resume" -> {
+                r.setPaused(false);
+                NucleationRegionManager.saveRegions(server);
+            }
+            case "rate" -> {
+                long rate = req.has("rate") ? req.get("rate").getAsLong() : 1L;
+                r.setRate(Math.max(1L, rate));
+                NucleationRegionManager.saveRegions(server);
+                out.addProperty("rate", r.getRate());
+            }
+            case "step" -> {
+                long ticks = req.has("ticks") ? Math.max(1L, Math.min(100_000L, req.get("ticks").getAsLong())) : 1L;
+                boolean stopQ = req.has("stopOnQuiescent") && req.get("stopOnQuiescent").getAsBoolean();
+                RegionEngine.StepStats st = r.stepAndFlushInline(level, ticks, stopQ);
+                out.addProperty("ticksExecuted", st.ticksRun());
+                out.addProperty("simTick", st.totalTicks());
+                out.addProperty("tier", st.technicalTierName());
+                out.addProperty("stopReason", st.stopReasonName());
+                out.addProperty("stepUs", st.elapsedNs() / 1000L);
+            }
+            case "warp" -> {
+                long ticks = req.has("ticks") ? Math.max(1L, req.get("ticks").getAsLong()) : 1000L;
+                boolean stopQ = !req.has("stopOnQuiescent") || req.get("stopOnQuiescent").getAsBoolean();
+                r.startAsyncWarp(ticks, stopQ, null, null);
+                out.addProperty("requestedTicks", ticks);
+                out.addProperty("async", true);
+            }
+            case "checkpoint" -> {
+                long tick = r.saveCheckpoint();
+                out.addProperty("checkpointTick", tick);
+            }
+            case "rewind" -> {
+                long tick = r.rewindCheckpoint(level);
+                out.addProperty("rewoundToTick", tick);
+            }
+            case "sync" -> {
+                int flushed = r.forceSync(level);
+                out.addProperty("flushedBlocks", flushed);
+            }
+            case "use_block" -> {
+                if (!req.has("pos") || !req.get("pos").isJsonArray() || req.getAsJsonArray("pos").size() != 3) {
+                    JsonObject e = errorObj("use_block requires pos: [x, y, z]");
+                    e.addProperty("statusCode", 400);
+                    return e;
+                }
+                JsonArray p = req.getAsJsonArray("pos");
+                BlockPos pos = new BlockPos(p.get(0).getAsInt(), p.get(1).getAsInt(), p.get(2).getAsInt());
+                boolean handled = r.onPlayerUseBlock(level, pos, level.getBlockState(pos));
+                out.addProperty("handled", handled);
+            }
+            case "add_probe" -> {
+                if (!req.has("pos") || !req.get("pos").isJsonArray() || req.getAsJsonArray("pos").size() != 3) {
+                    JsonObject e = errorObj("add_probe requires pos: [x, y, z]");
+                    e.addProperty("statusCode", 400);
+                    return e;
+                }
+                JsonArray p = req.getAsJsonArray("pos");
+                BlockPos pos = new BlockPos(p.get(0).getAsInt(), p.get(1).getAsInt(), p.get(2).getAsInt());
+                String label = req.has("label") ? req.get("label").getAsString() : "";
+                int ch = r.addProbe(level, pos, label);
+                NucleationRegionManager.saveRegions(server);
+                out.addProperty("channel", ch);
+            }
+            case "remove_probe" -> {
+                int ch = req.has("channel") ? req.get("channel").getAsInt() : 0;
+                boolean removed = r.removeProbe(level, ch);
+                NucleationRegionManager.saveRegions(server);
+                out.addProperty("removed", removed);
+            }
+            case "rearm_trigger" -> r.rearmProbeTrigger(level);
+            default -> {
+                JsonObject e = errorObj("unknown action `" + action
+                        + "`; valid: step, warp, pause, resume, rate, checkpoint, rewind, sync, use_block, add_probe, remove_probe, rearm_trigger");
+                e.addProperty("statusCode", 400);
+                return e;
+            }
+        }
+        out.add("regionState", regionSummary(r));
+        return out;
+    }
+
+    private static <T> T runOnServer(MinecraftServer server, Supplier<T> task) throws Exception {
+        CompletableFuture<T> fut = new CompletableFuture<>();
+        server.execute(() -> {
+            try {
+                fut.complete(task.get());
+            } catch (Throwable t) {
+                fut.completeExceptionally(t);
+            }
+        });
+        return fut.get(15, TimeUnit.SECONDS);
+    }
+
+    private static boolean isAuthorized(HttpExchange exchange, String token, boolean allowRemote) {
+        if (!token.isEmpty()) {
+            String auth = exchange.getRequestHeaders().getFirst("Authorization");
+            if (auth != null && auth.equals("Bearer " + token)) {
+                return true;
+            }
+            String xTok = exchange.getRequestHeaders().getFirst("X-Nucleation-Token");
+            return token.equals(xTok);
+        }
+        if (allowRemote) {
+            return true;
+        }
+        InetAddress addr = exchange.getRemoteAddress() != null ? exchange.getRemoteAddress().getAddress() : null;
+        return addr != null && addr.isLoopbackAddress();
+    }
+
+    private static void addCorsHeaders(HttpExchange exchange) {
+        exchange.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
+        exchange.getResponseHeaders().set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+        exchange.getResponseHeaders().set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Nucleation-Token");
+    }
+
+    private static String readBody(HttpExchange exchange) throws IOException {
+        byte[] raw = exchange.getRequestBody().readNBytes(MAX_BODY_BYTES);
+        return new String(raw, StandardCharsets.UTF_8);
+    }
+
+    private static String decodePart(String raw) {
+        return URLDecoder.decode(raw, StandardCharsets.UTF_8);
+    }
+
+    private static JsonObject errorObj(String msg) {
+        JsonObject o = new JsonObject();
+        o.addProperty("ok", false);
+        o.addProperty("error", msg);
+        return o;
+    }
+
+    private static void sendJson(HttpExchange exchange, int status, JsonObject obj) throws IOException {
+        sendText(exchange, status, "application/json; charset=utf-8", GSON.toJson(obj));
+    }
+
+    private static void sendText(HttpExchange exchange, int status, String contentType, String text) throws IOException {
+        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().set("Content-Type", contentType);
+        exchange.getResponseHeaders().set("Cache-Control", "no-store");
+        exchange.sendResponseHeaders(status, bytes.length);
+        try (OutputStream os = exchange.getResponseBody()) {
+            os.write(bytes);
+        }
+    }
+}

@@ -955,7 +955,7 @@ public final class SpigotRegionEngine {
         return probeOverlay.exportSavedProbes();
     }
 
-    public Path exportProbesVcd(Path outFile) throws IOException {
+    public String exportProbesVcdString() {
         int[] packed = fetchProbesPacked();
         int count = packed.length >= SpigotProbeScopeOverlay.PACKED_HEADER_LEN ? packed[0] : 0;
         String[] labels = new String[count];
@@ -967,8 +967,13 @@ public final class SpigotRegionEngine {
         withNativeLock(() -> {
             if (handle != 0) vcdOut[0] = NativeTickBridge.nativeExportProbesVcd(handle, name, labels);
         });
+        return vcdOut[0] != null ? vcdOut[0] : "";
+    }
+
+    public Path exportProbesVcd(Path outFile) throws IOException {
+        String vcd = exportProbesVcdString();
         Files.createDirectories(outFile.getParent());
-        Files.writeString(outFile, vcdOut[0] != null ? vcdOut[0] : "", StandardCharsets.UTF_8);
+        Files.writeString(outFile, vcd, StandardCharsets.UTF_8);
         return outFile;
     }
 

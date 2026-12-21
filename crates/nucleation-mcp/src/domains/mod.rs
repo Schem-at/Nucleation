@@ -5,6 +5,7 @@ pub mod building;
 pub mod collab;
 pub mod export;
 pub mod hdl;
+pub mod live;
 pub mod schematic;
 pub mod sdf;
 pub mod sim;
@@ -22,6 +23,7 @@ pub fn build_registry() -> OpRegistry {
     sdf::register(&mut reg);
     voxelize::register(&mut reg);
     export::register(&mut reg);
+    live::register(&mut reg);
     blockpedia::register(&mut reg);
     collab::register(&mut reg);
     terrain::register(&mut reg);
