@@ -206,8 +206,8 @@ public final class RegionEngine {
 
     // Batched external block edits (coalesced per server tick for WorldEdit / live building).
     private final Map<BlockPos, BlockState> pendingBlockEdits = new LinkedHashMap<>();
-    // Containers newly placed inside the region whose NBT/items should sync on next tick.
-    private final List<BlockPos> pendingContainerSyncs = new ArrayList<>();
+    // Containers newly placed or externally edited inside the region whose items should sync on next tick.
+    private final Map<BlockPos, Boolean> pendingContainerSyncs = new LinkedHashMap<>();
     private final Map<BlockPos, String> lastSyncedContainerDigest = new HashMap<>();
     private final Map<UUID, double[]> lastSyncedPlayerPose = new HashMap<>();
     private volatile boolean hasOwnedEntities = false;
@@ -1342,10 +1342,10 @@ public final class RegionEngine {
             }
         }
         if (!pendingContainerSyncs.isEmpty()) {
-            List<BlockPos> toSync = new ArrayList<>(pendingContainerSyncs);
+            Map<BlockPos, Boolean> toSync = new LinkedHashMap<>(pendingContainerSyncs);
             pendingContainerSyncs.clear();
-            for (BlockPos cp : toSync) {
-                syncContainerFromLevel(level, cp, false);
+            for (Map.Entry<BlockPos, Boolean> entry : toSync.entrySet()) {
+                syncContainerFromLevel(level, entry.getKey(), entry.getValue());
             }
         }
         if (syncedEdits > 0) {
@@ -1805,10 +1805,10 @@ public final class RegionEngine {
             return false;
         }
         if (!pendingContainerSyncs.isEmpty()) {
-            List<BlockPos> toSync = new ArrayList<>(pendingContainerSyncs);
+            Map<BlockPos, Boolean> toSync = new LinkedHashMap<>(pendingContainerSyncs);
             pendingContainerSyncs.clear();
-            for (BlockPos cp : toSync) {
-                syncContainerFromLevel(level, cp, false);
+            for (Map.Entry<BlockPos, Boolean> entry : toSync.entrySet()) {
+                syncContainerFromLevel(level, entry.getKey(), entry.getValue());
             }
         }
         yieldRequested.set(true);
@@ -1850,11 +1850,18 @@ public final class RegionEngine {
         // Coalesce rapid player/WorldEdit edits and flush them in one batch on the next tick.
         pendingBlockEdits.put(imm, newState);
         if (box.isInside(imm) && newState.hasBlockEntity()) {
-            pendingContainerSyncs.add(imm);
+            pendingContainerSyncs.putIfAbsent(imm, Boolean.FALSE);
         }
         if (!hasPlayerSensitiveBlocks && isPlayerSensitiveBlockDesc(BuiltInRegistries.BLOCK.getKey(newState.getBlock()).getPath())) {
             hasPlayerSensitiveBlocks = true;
         }
+    }
+
+    public void onExternalContainerChanged(BlockPos worldPos) {
+        if (!box.isInside(worldPos)) {
+            return;
+        }
+        pendingContainerSyncs.put(worldPos.immutable(), Boolean.TRUE);
     }
 
     private int flushPendingEditsLocked() {

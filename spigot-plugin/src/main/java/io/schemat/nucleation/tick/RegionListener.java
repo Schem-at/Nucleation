@@ -29,6 +29,7 @@ import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.event.block.BlockRedstoneEvent;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryCloseEvent;
+import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.event.inventory.InventoryMoveItemEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
@@ -238,7 +239,19 @@ final class RegionListener implements Listener {
         if (r != null) {
             // Sync on next tick after Bukkit applies the click to the inventory.
             Bukkit.getScheduler().runTask(plugin, () ->
-                    r.syncContainerFromWorld(loc.getWorld(), loc.getBlockX(), loc.getBlockY(), loc.getBlockZ(), false));
+                    r.syncContainerFromWorld(loc.getWorld(), loc.getBlockX(), loc.getBlockY(), loc.getBlockZ(), true));
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onInventoryDrag(InventoryDragEvent e) {
+        Location loc = e.getInventory().getLocation();
+        if (loc == null || loc.getWorld() == null) return;
+        SpigotRegionEngine r = SpigotRegionManager.findContaining(
+                loc.getWorld(), loc.getBlockX(), loc.getBlockY(), loc.getBlockZ());
+        if (r != null) {
+            Bukkit.getScheduler().runTask(plugin, () ->
+                    r.syncContainerFromWorld(loc.getWorld(), loc.getBlockX(), loc.getBlockY(), loc.getBlockZ(), true));
         }
     }
 

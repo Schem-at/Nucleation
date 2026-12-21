@@ -38,7 +38,16 @@ public abstract class ServerPlayerGameModeMixin {
             BlockHitResult hitResult,
             CallbackInfoReturnable<InteractionResult> cir
     ) {
-        if (!(level instanceof ServerLevel serverLevel) || player.isSecondaryUseActive()) {
+        if (!(level instanceof ServerLevel serverLevel)) {
+            return;
+        }
+        // Match vanilla ServerPlayerGameMode.useItemOn: sneaking only suppresses block
+        // interaction when the player is holding an item in main or off hand. Holding
+        // Shift with empty hands (e.g. descending while flying in Creative) still opens
+        // containers and toggles levers/buttons!
+        boolean suppressBlockUse = player.isSecondaryUseActive()
+                && (!player.getMainHandItem().isEmpty() || !player.getOffhandItem().isEmpty());
+        if (suppressBlockUse) {
             return;
         }
         BlockPos pos = hitResult.getBlockPos();

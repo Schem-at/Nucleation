@@ -162,6 +162,26 @@ public final class NucleationRegionManager {
     }
 
     /**
+     * Queue a live container inventory sync when any external edit (GUI click,
+     * drag-split, {@code /item}, {@code /data}, NBT placement) mutates a
+     * {@link net.minecraft.world.Container} inside a bound region.
+     */
+    public static void onExternalContainerChanged(ServerLevel level, BlockPos pos) {
+        RegionEngine[] regions = REGION_ARRAY;
+        if (regions.length == 0) {
+            return;
+        }
+        ResourceKey<Level> dim = level.dimension();
+        for (int i = 0; i < regions.length; i++) {
+            RegionEngine region = regions[i];
+            if (region.getDimension().equals(dim) && region.contains(pos)) {
+                region.onExternalContainerChanged(pos);
+                return;
+            }
+        }
+    }
+
+    /**
      * Forward external block edits inside the region OR on its 1-block outer
      * boundary halo so signals from vanilla blocks outside cross cleanly in.
      */

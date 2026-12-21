@@ -5,6 +5,7 @@
   "mixins": [
     "ServerLevelTickMixin",
     "LevelBlockEntityTickMixin",
+    "BlockEntityChangedMixin",
     "LevelSetBlockMixin",
     "ServerPlayerGameModeMixin",
     "ResourcePackResponseMixin",
