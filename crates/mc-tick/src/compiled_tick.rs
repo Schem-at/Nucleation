@@ -55,6 +55,15 @@ enum OutKind {
     WatchDust = 4,
     ShapeWatch = 5,
     WatchDustObserver = 6,
+    BoundaryLock = 7,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BoundaryHit {
+    pub pos: Pos,
+    pub from: Dir,
+    pub kind: crate::behaviour::UpdateKind,
+    pub own_shapes: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -106,6 +115,12 @@ enum NodeKind {
     },
     WireProxy {
         frozen_id: u32,
+    },
+    /// Static gate sitting on the `D → C` dynamic-zone seam (executed natively
+    /// in vanilla `mc-tick`, emitting live `power` and shape updates into `C`
+    /// while receiving `Boundary`/`BoundaryLock`/`ShapeWatch` wakeups from `C`).
+    DynamicEmitter {
+        observer_facing: Option<Dir>,
     },
     Boundary,
 }
@@ -186,16 +201,6 @@ pub(crate) enum TryCompileOutcome {
     Ineligible,
 }
 
-/// Result of advancing one compiled game tick.
-pub(crate) enum StepOutcome {
-    /// Tick completed cleanly inside the compiled graph.
-    Completed,
-    /// A signal change reached one or more non-logic boundary blocks (piston,
-    /// hopper, observer, etc.). Dirty state must be synced and those positions
-    /// notified on the full `Simulation`.
-    BoundaryHit,
-}
-
 /// Event-driven compiled tick machine attached to a `Simulation`.
 pub(crate) struct CompiledTickEngine {
     rules: Arc<VanillaRules>,
@@ -233,8 +238,12 @@ pub(crate) struct CompiledTickEngine {
     dirty_net_mark: Vec<u8>,
 
     // Boundary positions triggered during the current tick.
-    boundary_hits: Vec<Pos>,
+    boundary_hits: Vec<BoundaryHit>,
     boundary_hit_mark: Vec<u8>,
+    /// Initial compiled-owned cell bitset transferred to `World` on activation.
+    compiled_owned_init: Vec<u64>,
+    /// Compact bitset of `D_CORE` cells provably isolated from `C` by Pass 2 + 2.5.
+    d_core_bits: Vec<u64>,
 
     // Stale/BUDded dust cells from `InWorld` schematics: each frozen cell holds
     // its saved world power until one of its own drivers or a distance-2 neighbor wakes it.
@@ -339,6 +348,7 @@ impl CompiledTickEngine {
         ticks: &TickQueue,
         toggles: &[(Pos, u64)],
         dynamic_sources: &HashMap<Pos, (StateId, StateId), PosBuildHasher>,
+        dynamic_zone_cells: &HashSet<Pos, PosBuildHasher>,
     ) -> TryCompileOutcome {
         if behaviours.has_custom {
             return TryCompileOutcome::Ineligible;
@@ -663,9 +673,8 @@ impl CompiledTickEngine {
             }
         }
 
-        let num_nodes = raw_nodes.len();
         let mut pos_to_node: HashMap<Pos, u32, PosBuildHasher> =
-            HashMap::with_capacity_and_hasher(num_nodes, PosBuildHasher);
+            HashMap::with_capacity_and_hasher(raw_nodes.len(), PosBuildHasher);
         for (i, &(pos, _, _)) in raw_nodes.iter().enumerate() {
             pos_to_node.insert(pos, i as u32);
         }
@@ -677,6 +686,65 @@ impl CompiledTickEngine {
             }
         }
 
+        // Pass 1.5: seed Dynamic Zone cores (`D_CORE`) around pistons,
+        // dispensers, and any previously escaped dynamic cells so mechanical
+        // pockets co-execute cleanly in vanilla `mc-tick` without bailing the
+        // surrounding static compiled logic graph.
+        let has_dynamic_zones = !dynamic_zone_cells.is_empty()
+            || raw_nodes.iter().any(|&(_, _, k)| {
+                matches!(
+                    k,
+                    CompiledCellKind::Boundary {
+                        push_dir: Some(_),
+                        ..
+                    }
+                )
+            });
+        let mut is_d_core: Vec<u8> = if has_dynamic_zones {
+            vec![0u8; vol]
+        } else {
+            Vec::new()
+        };
+        let mut is_d_wire: Vec<u8> = if has_dynamic_zones {
+            vec![0u8; vol]
+        } else {
+            Vec::new()
+        };
+        if has_dynamic_zones {
+            let mut mark_core = |p: Pos| {
+                if let Some(idx) = bounds.index(p) {
+                    is_d_core[idx] = 1;
+                }
+            };
+            for &(pos, _, kind) in &raw_nodes {
+                if let CompiledCellKind::Boundary {
+                    is_piston,
+                    push_dir: Some(dir),
+                    ..
+                } = kind
+                {
+                    mark_core(pos);
+                    let p1 = pos.offset(dir);
+                    mark_core(p1);
+                    if is_piston {
+                        let p2 = pos.offset_by(dir, 2);
+                        mark_core(p2);
+                        if let Some(idx1) = bounds.index(p1) {
+                            if rules.is_sticky_state(states[idx1]) {
+                                for sdir in ALL_DIRS {
+                                    mark_core(p1.offset(sdir));
+                                    mark_core(p2.offset(sdir));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for &dpos in dynamic_zone_cells {
+                mark_core(dpos);
+            }
+        }
+
         // Pass 2: partition dust cells into connected DustNets and compute
         // exact shortest attenuation distances from every driver node.
         let mut cell_to_dust_idx = vec![NO_NODE; vol];
@@ -684,7 +752,7 @@ impl CompiledTickEngine {
         let mut dust_nets: Vec<DustNetSync> = Vec::new();
         let mut dust_cells: Vec<DustCellRef> = Vec::with_capacity(wire_indices.len());
         let mut dust_cell_drivers: Vec<InEdge> = Vec::new();
-        let mut node_to_nets: Vec<Vec<u32>> = vec![Vec::new(); num_nodes];
+        let mut node_to_nets: Vec<Vec<u32>> = vec![Vec::new(); raw_nodes.len()];
 
         let dust_in = |base: usize| -> u16 {
             dust_in_mask(states, &info, &faces, &dust_offsets, base)
@@ -749,6 +817,65 @@ impl CompiledTickEngine {
             }
 
             let cn = comp_cells.len();
+            // If any cell in this connected dust network touches a `D_CORE`
+            // cell (orthogonally, diagonally, or through a conductor), keep the
+            // entire dust network in Dynamic Zone `D` so zero wire nets ever
+            // split across the `C <-> D` seam.
+            if has_dynamic_zones {
+                let mut touches_core = false;
+                'core_check: for &(widx, _) in &comp_cells {
+                    if is_d_core[widx] != 0 {
+                        touches_core = true;
+                        break;
+                    }
+                    for &step in &faces {
+                        let sidx = widx.wrapping_add_signed(step);
+                        if is_d_core[sidx] != 0 {
+                            touches_core = true;
+                            break 'core_check;
+                        }
+                        if info[states[sidx].raw() as usize] & INFO_CONDUCTOR != 0 {
+                            for &sstep in &faces {
+                                if is_d_core
+                                    .get(sidx.wrapping_add_signed(sstep))
+                                    .copied()
+                                    .unwrap_or(0)
+                                    != 0
+                                {
+                                    touches_core = true;
+                                    break 'core_check;
+                                }
+                            }
+                        }
+                    }
+                    for &dstep in &dust_offsets[4..12] {
+                        if is_d_core[widx.wrapping_add_signed(dstep)] != 0 {
+                            touches_core = true;
+                            break 'core_check;
+                        }
+                    }
+                }
+                if touches_core {
+                    for &(widx, _) in &comp_cells {
+                        is_d_wire[widx] = 1;
+                        if let Some(wpos) = bounds.position_of(widx) {
+                            let nid = raw_nodes.len() as u32;
+                            cell_to_node[widx] = nid;
+                            pos_to_node.insert(wpos, nid);
+                            raw_nodes.push((
+                                wpos,
+                                widx,
+                                CompiledCellKind::Boundary {
+                                    is_piston: false,
+                                    push_dir: None,
+                                },
+                            ));
+                            node_to_nets.push(Vec::new());
+                        }
+                    }
+                    continue;
+                }
+            }
             // Build directed outgoing adjacency within this component.
             if out_adj.len() < cn {
                 out_adj.resize_with(cn, Vec::new);
@@ -902,6 +1029,89 @@ impl CompiledTickEngine {
                 cell_start,
                 cell_len: cn as u32,
             });
+        }
+
+        let num_nodes = raw_nodes.len();
+        // Pass 2.5: identify `D_SEAM` logic gates (any logic gate on `D_CORE`,
+        // orthogonally adjacent to `D_CORE`, or reading/watching `D_CORE` or
+        // `D_WIRES`). `D_SEAM` gates execute natively in vanilla `mc-tick` and
+        // appear in `C` as `NodeKind::DynamicEmitter` nodes.
+        let mut is_d_seam = vec![false; num_nodes];
+        if has_dynamic_zones {
+            let is_dyn_cell = |idx: usize| -> bool {
+                is_d_core.get(idx).copied().unwrap_or(0) != 0
+                    || is_d_wire.get(idx).copied().unwrap_or(0) != 0
+            };
+            let cell_reads_dyn = |idx: usize| -> bool {
+                if is_dyn_cell(idx) {
+                    return true;
+                }
+                if states
+                    .get(idx)
+                    .is_some_and(|&s| info[s.raw() as usize] & INFO_CONDUCTOR != 0)
+                {
+                    for &step in &faces {
+                        if is_dyn_cell(idx.wrapping_add_signed(step)) {
+                            return true;
+                        }
+                    }
+                }
+                false
+            };
+            let dir_step_p25 = |d: Dir| -> isize { faces[d as usize] };
+            for (nid_usize, &(_, widx, rk)) in raw_nodes.iter().enumerate() {
+                if matches!(
+                    rk,
+                    CompiledCellKind::Boundary { .. } | CompiledCellKind::ExternalSource { .. }
+                ) {
+                    continue;
+                }
+                if is_d_core[widx] != 0
+                    || faces.iter().any(|&s| is_d_core[widx.wrapping_add_signed(s)] != 0)
+                {
+                    is_d_seam[nid_usize] = true;
+                    continue;
+                }
+                let reads = match rk {
+                    CompiledCellKind::Repeater { facing, .. } => {
+                        cell_reads_dyn(widx.wrapping_add_signed(dir_step_p25(facing)))
+                            || perp_dirs(facing).into_iter().any(|d| {
+                                is_dyn_cell(widx.wrapping_add_signed(dir_step_p25(d)))
+                            })
+                    }
+                    CompiledCellKind::Comparator { facing, .. } => {
+                        let r = widx.wrapping_add_signed(dir_step_p25(facing));
+                        cell_reads_dyn(r)
+                            || is_dyn_cell(r.wrapping_add_signed(dir_step_p25(facing)))
+                            || perp_dirs(facing).into_iter().any(|d| {
+                                is_dyn_cell(widx.wrapping_add_signed(dir_step_p25(d)))
+                            })
+                    }
+                    CompiledCellKind::Torch { attached, .. } => {
+                        cell_reads_dyn(widx.wrapping_add_signed(dir_step_p25(attached)))
+                    }
+                    CompiledCellKind::Lamp { .. } => faces
+                        .iter()
+                        .any(|&s| cell_reads_dyn(widx.wrapping_add_signed(s))),
+                    CompiledCellKind::Observer { facing, .. } => {
+                        is_dyn_cell(widx.wrapping_add_signed(dir_step_p25(facing)))
+                    }
+                    _ => false,
+                };
+                if reads {
+                    is_d_seam[nid_usize] = true;
+                }
+            }
+            let compiled_remaining = raw_nodes
+                .iter()
+                .enumerate()
+                .filter(|&(i, &(_, _, rk))| {
+                    !is_d_seam[i] && !matches!(rk, CompiledCellKind::Boundary { .. })
+                })
+                .count();
+            if compiled_remaining < 4 {
+                return TryCompileOutcome::Ineligible;
+            }
         }
 
         // Pre-populate initial power/powered/locked for all raw nodes so we can
@@ -1113,7 +1323,156 @@ impl CompiledTickEngine {
             let mut main_floor = 0u8;
             let mut side_floor = 0u8;
 
-            let node_kind = match raw_kind {
+            let node_kind = if is_d_seam[nid_usize] {
+                // Dynamic seam gate: executes in vanilla `mc-tick`, receives
+                // `Boundary`/`BoundaryLock`/`ShapeWatch` wakeups from `C`, and
+                // emits live `power` and shape changes into `C`.
+                let mut obs_facing = None;
+                match raw_kind {
+                    CompiledCellKind::Repeater { facing, .. } => {
+                        let in_idx = widx.wrapping_add_signed(dir_step(facing));
+                        trace_signal(
+                            pos.offset(facing),
+                            in_idx,
+                            facing.opposite(),
+                            &mut main_floor,
+                            &mut main_acc,
+                        );
+                        for sdir in perp_dirs(facing) {
+                            let sidx = widx.wrapping_add_signed(dir_step(sdir));
+                            let snid = cell_to_node[sidx];
+                            if snid != NO_NODE && !is_d_seam[snid as usize] {
+                                let is_locking_diode = match raw_nodes[snid as usize].2 {
+                                    CompiledCellKind::Repeater { facing: sf, .. }
+                                    | CompiledCellKind::Comparator { facing: sf, .. } => {
+                                        sf == sdir
+                                    }
+                                    _ => false,
+                                };
+                                if is_locking_diode {
+                                    add_direct_node(snid, &mut side_acc);
+                                }
+                            }
+                        }
+                    }
+                    CompiledCellKind::Comparator { facing, .. } => {
+                        let rear_pos = pos.offset(facing);
+                        let rear_idx = widx.wrapping_add_signed(dir_step(facing));
+                        let mut dummy_floor = 0u8;
+                        trace_signal(
+                            rear_pos,
+                            rear_idx,
+                            facing.opposite(),
+                            &mut dummy_floor,
+                            &mut main_acc,
+                        );
+                        for sdir in perp_dirs(facing) {
+                            let sidx = widx.wrapping_add_signed(dir_step(sdir));
+                            let ps = states[sidx];
+                            if ps != StateId::AIR {
+                                let pinfo = info[ps.raw() as usize];
+                                let pnid = cell_to_node[sidx];
+                                if pnid != NO_NODE {
+                                    let rk = raw_nodes[pnid as usize].2;
+                                    if matches!(rk, CompiledCellKind::ExternalSource { .. })
+                                        || node_emits_strong(rk, sdir.opposite())
+                                    {
+                                        add_direct_node(pnid, &mut main_acc);
+                                    }
+                                } else if pinfo & INFO_WIRE != 0 {
+                                    add_wire_cell(sidx, &mut dummy_floor, &mut main_acc);
+                                }
+                            }
+                        }
+                    }
+                    CompiledCellKind::Torch { attached, .. } => {
+                        let sup_idx = widx.wrapping_add_signed(dir_step(attached));
+                        trace_signal(
+                            pos.offset(attached),
+                            sup_idx,
+                            attached.opposite(),
+                            &mut main_floor,
+                            &mut main_acc,
+                        );
+                    }
+                    CompiledCellKind::Lamp { .. } => {
+                        for dir in ALL_DIRS {
+                            let nidx = widx.wrapping_add_signed(dir_step(dir));
+                            trace_signal(
+                                pos.offset(dir),
+                                nidx,
+                                dir.opposite(),
+                                &mut main_floor,
+                                &mut main_acc,
+                            );
+                        }
+                    }
+                    CompiledCellKind::Observer { facing, .. } => {
+                        obs_facing = Some(facing);
+                        let w_idx = widx.wrapping_add_signed(dir_step(facing));
+                        let wnid = cell_to_node[w_idx];
+                        if wnid != NO_NODE {
+                            if !is_d_seam[wnid as usize]
+                                && !matches!(
+                                    raw_nodes[wnid as usize].2,
+                                    CompiledCellKind::Boundary { .. }
+                                )
+                            {
+                                out_lists[wnid as usize].push(OutEdge {
+                                    dst: nid,
+                                    kind: OutKind::ShapeWatch,
+                                });
+                            }
+                        } else {
+                            let w_didx = cell_to_dust_idx[w_idx];
+                            if w_didx != NO_NODE {
+                                let dc = &dust_cells[w_didx as usize];
+                                if dc.frozen_id != NO_NODE {
+                                    let proxy_nid =
+                                        frozen_cells[dc.frozen_id as usize].proxy_nid;
+                                    out_lists[proxy_nid as usize].push(OutEdge {
+                                        dst: nid,
+                                        kind: OutKind::ShapeWatch,
+                                    });
+                                } else {
+                                    let wid = *dust_obs_watch_map.entry(w_didx).or_insert_with(
+                                        || {
+                                            let id = dust_obs_watches.len() as u32;
+                                            let cur_p = ((info[states[dc.world_idx].raw()
+                                                as usize]
+                                                >> SHIFT_LEVEL)
+                                                & 15)
+                                                as u8;
+                                            let ds = dc.drv_start as usize;
+                                            let de = ds + dc.drv_len as usize;
+                                            for edge in &dust_cell_drivers[ds..de] {
+                                                out_lists[edge.src as usize].push(OutEdge {
+                                                    dst: id,
+                                                    kind: OutKind::WatchDustObserver,
+                                                });
+                                            }
+                                            dust_obs_watches.push(DustObserverWatch {
+                                                didx: w_didx,
+                                                last_power: cur_p,
+                                                observers: Vec::new(),
+                                            });
+                                            id
+                                        },
+                                    );
+                                    dust_obs_watches[wid as usize].observers.push(nid);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                main_acc.retain(|e| e.src != nid);
+                side_acc.retain(|e| e.src != nid);
+                NodeKind::DynamicEmitter {
+                    observer_facing: obs_facing,
+                }
+            } else {
+                match raw_kind {
                 CompiledCellKind::Repeater {
                     facing,
                     delay,
@@ -1364,33 +1723,79 @@ impl CompiledTickEngine {
                         ext_id: NO_NODE,
                     }
                 }
-                CompiledCellKind::Boundary { has_qc, .. } => {
-                    // Connect every upstream driver within direct, conductor, wire,
-                    // or piston/dropper/dispenser QC reach so any live signal
-                    // reaching this block triggers a clean boundary handoff.
-                    let mut scan_centers = vec![(pos, widx)];
-                    if has_qc {
-                        scan_centers.push((pos.offset(Dir::Up), widx.wrapping_add_signed(layer)));
-                    }
-                    for (cpos, cidx) in scan_centers {
-                        for dir in ALL_DIRS {
-                            let npos = cpos.offset(dir);
-                            let nidx = cidx.wrapping_add_signed(dir_step(dir));
-                            trace_signal(npos, nidx, dir.opposite(), &mut main_floor, &mut main_acc);
-                            // Also catch observers watching adjacent lamps/components.
-                            let nnid = cell_to_node[nidx];
-                            if nnid != NO_NODE && nnid != nid {
-                                add_direct_node(nnid, &mut main_acc);
+                CompiledCellKind::Boundary { .. } => {
+                    // Connect EVERY compiled node and compiled dust cell in `C`
+                    // whose exact vanilla `Neighbor` notification pass reaches
+                    // `pos` (never sending spurious updates from out-of-reach
+                    // distance-3 sources, which would falsely trigger BUD/QC
+                    // pistons and droppers).
+                    let mut dummy_floor = 0u8;
+                    for d1 in ALL_DIRS {
+                        let n1_idx = widx.wrapping_add_signed(dir_step(d1));
+                        if cell_to_dust_idx[n1_idx] != NO_NODE {
+                            add_wire_cell(n1_idx, &mut dummy_floor, &mut main_acc);
+                        } else {
+                            let n1_nid = cell_to_node[n1_idx];
+                            if n1_nid != NO_NODE
+                                && n1_nid != nid
+                                && !is_d_seam[n1_nid as usize]
+                            {
+                                let notifies_d1 = match raw_nodes[n1_nid as usize].2 {
+                                    CompiledCellKind::Repeater { facing, .. }
+                                    | CompiledCellKind::Comparator { facing, .. }
+                                    | CompiledCellKind::Observer { facing, .. } => facing == d1,
+                                    CompiledCellKind::Torch { .. }
+                                    | CompiledCellKind::Lever { .. }
+                                    | CompiledCellKind::Button { .. }
+                                    | CompiledCellKind::ExternalSource { .. } => true,
+                                    _ => false,
+                                };
+                                if notifies_d1 {
+                                    add_direct_node(n1_nid, &mut main_acc);
+                                }
                             }
-                            if cell_to_dust_idx[nidx] != NO_NODE {
-                                add_wire_cell(nidx, &mut main_floor, &mut main_acc);
+                        }
+                        for d2 in ALL_DIRS {
+                            if d2 == d1.opposite() {
+                                continue;
+                            }
+                            let Some(n2_idx) = bounds.index(pos.offset(d1).offset(d2)) else {
+                                continue;
+                            };
+                            if cell_to_dust_idx[n2_idx] != NO_NODE {
+                                add_wire_cell(n2_idx, &mut dummy_floor, &mut main_acc);
+                            } else {
+                                let n2_nid = cell_to_node[n2_idx];
+                                if n2_nid != NO_NODE
+                                    && n2_nid != nid
+                                    && !is_d_seam[n2_nid as usize]
+                                {
+                                    let notifies_d2 = match raw_nodes[n2_nid as usize].2 {
+                                        CompiledCellKind::Repeater { facing, .. }
+                                        | CompiledCellKind::Comparator { facing, .. }
+                                        | CompiledCellKind::Observer { facing, .. } => facing == d2,
+                                        CompiledCellKind::Torch { .. } => true,
+                                        CompiledCellKind::Lever { attached, .. }
+                                        | CompiledCellKind::Button { attached, .. } => {
+                                            attached == d2.opposite()
+                                        }
+                                        _ => false,
+                                    };
+                                    if notifies_d2 {
+                                        add_direct_node(n2_nid, &mut main_acc);
+                                    }
+                                }
                             }
                         }
                     }
                     main_acc.retain(|e| e.src != nid);
+                    for e in &mut main_acc {
+                        e.loss = 0;
+                    }
                     NodeKind::Boundary
                 }
                 _ => unreachable!(),
+                }
             };
 
             // Prune inputs dominated by floor.
@@ -1413,7 +1818,11 @@ impl CompiledTickEngine {
             let side_len = side_acc.len() as u16;
             in_edges.extend_from_slice(&side_acc);
 
-            let is_boundary = matches!(node_kind, NodeKind::Boundary);
+            let is_boundary = matches!(
+                node_kind,
+                NodeKind::Boundary | NodeKind::DynamicEmitter { .. }
+            );
+            let is_dyn_emitter = matches!(node_kind, NodeKind::DynamicEmitter { .. });
             let is_repeater = matches!(node_kind, NodeKind::Repeater { .. });
             for &e in &main_acc {
                 let kind = if is_boundary {
@@ -1424,7 +1833,9 @@ impl CompiledTickEngine {
                 out_lists[e.src as usize].push(OutEdge { dst: nid, kind });
             }
             for &e in &side_acc {
-                let kind = if is_repeater {
+                let kind = if is_dyn_emitter {
+                    OutKind::BoundaryLock
+                } else if is_repeater {
                     OutKind::Lock
                 } else {
                     OutKind::Notify
@@ -1520,6 +1931,7 @@ impl CompiledTickEngine {
                     | NodeKind::Button { .. }
                     | NodeKind::Observer { .. }
                     | NodeKind::ExternalSource { .. }
+                    | NodeKind::DynamicEmitter { .. }
                     | NodeKind::Boundary
             ) {
                 continue;
@@ -1808,6 +2220,35 @@ impl CompiledTickEngine {
             HashMap::with_hasher(PosBuildHasher);
         let any_metastable = is_metastable.iter().any(|&m| m);
 
+        // Build the compiled-owned cell bitset (all compiled logic nodes and
+        // compiled dust cells; excludes Boundary and DynamicEmitter nodes).
+        let mut compiled_owned_init = vec![0u64; (vol + 63) >> 6];
+        for node in &nodes {
+            if !matches!(
+                node.kind,
+                NodeKind::Boundary
+                    | NodeKind::DynamicEmitter { .. }
+                    | NodeKind::WireProxy { .. }
+            ) {
+                let idx = node.world_idx;
+                compiled_owned_init[idx >> 6] |= 1u64 << (idx & 63);
+            }
+        }
+        for dc in &dust_cells {
+            let idx = dc.world_idx;
+            compiled_owned_init[idx >> 6] |= 1u64 << (idx & 63);
+        }
+
+        let mut d_core_bits = Vec::new();
+        if has_dynamic_zones {
+            d_core_bits.resize((vol + 63) >> 6, 0u64);
+            for (idx, &flag) in is_d_core.iter().enumerate() {
+                if flag != 0 {
+                    d_core_bits[idx >> 6] |= 1u64 << (idx & 63);
+                }
+            }
+        }
+
         let total_nodes = nodes.len();
         let mut engine = Box::new(Self {
             rules,
@@ -1837,6 +2278,8 @@ impl CompiledTickEngine {
             dirty_net_mark: vec![0; num_nets],
             boundary_hits: Vec::new(),
             boundary_hit_mark: vec![0; total_nodes],
+            compiled_owned_init,
+            d_core_bits,
             frozen_cells,
             dust_watches,
             dust_obs_watches,
@@ -1851,20 +2294,154 @@ impl CompiledTickEngine {
         // Import any existing torch toggles.
         for &(p, t) in toggles {
             if let Some(&nid) = engine.pos_to_node.get(&p) {
-                engine.toggles.push((nid, t));
+                if !matches!(
+                    engine.nodes[nid as usize].kind,
+                    NodeKind::Boundary | NodeKind::DynamicEmitter { .. }
+                ) {
+                    engine.toggles.push((nid, t));
+                }
             }
         }
 
         // Import existing pending ticks targeting compiled non-boundary nodes
-        // in exact order; Boundary ticks remain in `Simulation::ticks`.
+        // in exact order; Boundary and DynamicEmitter ticks remain in `Simulation::ticks`.
         for entry in existing_pending {
             let nid = engine.pos_to_node[&entry.pos];
-            if !matches!(engine.nodes[nid as usize].kind, NodeKind::Boundary) {
+            if !matches!(
+                engine.nodes[nid as usize].kind,
+                NodeKind::Boundary | NodeKind::DynamicEmitter { .. }
+            ) {
                 engine.schedule_at(nid, entry.target, entry.priority);
             }
         }
 
         TryCompileOutcome::Compiled(engine)
+    }
+
+    #[inline]
+    pub(crate) fn take_compiled_owned(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.compiled_owned_init)
+    }
+
+    #[inline]
+    pub(crate) fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    #[inline]
+    pub(crate) fn sync_seq(&mut self, seq: u64) {
+        if seq > self.next_seq {
+            self.next_seq = seq;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_boundary_hits(&self) -> bool {
+        !self.boundary_hits.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn due_entry_key(&self, idx: usize) -> (TickPriority, u64) {
+        let e = self.due_buf[idx];
+        (e.priority, e.seq)
+    }
+
+    #[inline]
+    pub(crate) fn is_d_core(&self, world: &World, pos: Pos) -> bool {
+        if self.d_core_bits.is_empty() {
+            return false;
+        }
+        world.bounds().index(pos).is_some_and(|idx| {
+            self.d_core_bits
+                .get(idx >> 6)
+                .is_some_and(|&w| (w & (1u64 << (idx & 63))) != 0)
+        })
+    }
+
+    #[inline]
+    pub(crate) fn is_wire_state(&self, state: StateId) -> bool {
+        (self.rules.info(state) & INFO_WIRE) != 0
+    }
+
+    #[inline]
+    pub(crate) fn is_dynamic_emitter(&self, pos: Pos) -> bool {
+        self.pos_to_node
+            .get(&pos)
+            .is_some_and(|&nid| matches!(self.nodes[nid as usize].kind, NodeKind::DynamicEmitter { .. }))
+    }
+
+    /// Synchronize a `DynamicEmitter` seam gate after it mutated in vanilla `mc-tick`,
+    /// propagating any emitted power or shape change across the `D -> C` seam.
+    pub(crate) fn sync_dynamic_emitter(
+        &mut self,
+        world: &World,
+        comparator_out: &crate::behaviour::ComparatorOutputs,
+        pos: Pos,
+        state_changed: bool,
+        now: u64,
+    ) -> bool {
+        let Some(&nid) = self.pos_to_node.get(&pos) else {
+            return false;
+        };
+        let i = nid as usize;
+        if !matches!(self.nodes[i].kind, NodeKind::DynamicEmitter { .. }) {
+            return false;
+        }
+        let state = world.get(pos);
+        let bits = self.rules.info(state);
+        let new_power = if bits & INFO_POWERED != 0 {
+            if bits & INFO_COMPARATOR != 0 {
+                comparator_out.get(&pos).copied().unwrap_or(0)
+            } else {
+                ((bits >> SHIFT_LEVEL) & 15) as u8
+            }
+        } else {
+            0
+        };
+        if state_changed {
+            self.notify_shape_watchers(nid, now, false);
+        }
+        if new_power != self.power[i] {
+            self.power[i] = new_power;
+            self.powered[i] = u8::from(new_power > 0);
+            self.notify_fanout(nid, now, false);
+        }
+        true
+    }
+
+    /// Verify in O(1) that a topology-changing block write at `pos` is strictly
+    /// isolated from every compiled logic node and compiled dust cell in `C`.
+    pub(crate) fn check_isolated_dynamic_change(&self, world: &World, pos: Pos) -> bool {
+        if world.is_compiled_owned(pos) {
+            return false;
+        }
+        let pinfo = self.rules.power_info_slice();
+        for d1 in ALL_DIRS {
+            let n1 = pos.offset(d1);
+            if world.is_compiled_owned(n1) {
+                return false;
+            }
+            let ninfo = pinfo
+                .get(world.get(n1).raw() as usize)
+                .copied()
+                .unwrap_or(0);
+            if ninfo & INFO_CONDUCTOR != 0 {
+                for d2 in ALL_DIRS {
+                    if world.is_compiled_owned(n1.offset(d2)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        for h in [Dir::North, Dir::East, Dir::South, Dir::West] {
+            let side = pos.offset(h);
+            if world.is_compiled_owned(side.offset(Dir::Up))
+                || world.is_compiled_owned(side.offset(Dir::Down))
+            {
+                return false;
+            }
+        }
+        true
     }
 
     #[inline]
@@ -1884,7 +2461,9 @@ impl CompiledTickEngine {
         self.pos_to_node.get(&pos).is_some_and(|&nid| {
             !matches!(
                 self.nodes[nid as usize].kind,
-                NodeKind::Boundary | NodeKind::WireProxy { .. }
+                NodeKind::Boundary
+                    | NodeKind::DynamicEmitter { .. }
+                    | NodeKind::WireProxy { .. }
             )
         })
     }
@@ -1902,7 +2481,9 @@ impl CompiledTickEngine {
         };
         if matches!(
             self.nodes[nid as usize].kind,
-            NodeKind::Boundary | NodeKind::WireProxy { .. }
+            NodeKind::Boundary
+                | NodeKind::DynamicEmitter { .. }
+                | NodeKind::WireProxy { .. }
         ) {
             return false;
         }
@@ -2170,9 +2751,25 @@ impl CompiledTickEngine {
             let di = dst as usize;
             match edge.kind {
                 OutKind::Boundary => {
-                    if self.boundary_hit_mark[di] == 0 {
-                        self.boundary_hit_mark[di] = 1;
-                        self.boundary_hits.push(self.nodes[di].pos);
+                    if self.boundary_hit_mark[di] & 1 == 0 {
+                        self.boundary_hit_mark[di] |= 1;
+                        self.boundary_hits.push(BoundaryHit {
+                            pos: self.nodes[di].pos,
+                            from: Dir::Down,
+                            kind: crate::behaviour::UpdateKind::Neighbor,
+                            own_shapes: false,
+                        });
+                    }
+                }
+                OutKind::BoundaryLock => {
+                    if self.boundary_hit_mark[di] & 2 == 0 {
+                        self.boundary_hit_mark[di] |= 2;
+                        self.boundary_hits.push(BoundaryHit {
+                            pos: self.nodes[di].pos,
+                            from: Dir::Down,
+                            kind: crate::behaviour::UpdateKind::Neighbor,
+                            own_shapes: true,
+                        });
                     }
                 }
                 OutKind::Lock => {
@@ -2211,6 +2808,21 @@ impl CompiledTickEngine {
     #[inline]
     fn trigger_observer(&mut self, obs_nid: u32, now: u64, boundary: bool) {
         let oi = obs_nid as usize;
+        if let NodeKind::DynamicEmitter {
+            observer_facing: Some(facing),
+        } = self.nodes[oi].kind
+        {
+            if self.boundary_hit_mark[oi] & 4 == 0 {
+                self.boundary_hit_mark[oi] |= 4;
+                self.boundary_hits.push(BoundaryHit {
+                    pos: self.nodes[oi].pos,
+                    from: facing,
+                    kind: crate::behaviour::UpdateKind::Shape,
+                    own_shapes: false,
+                });
+            }
+            return;
+        }
         if self.powered[oi] == 0 && self.pending[oi] == 0 {
             self.schedule(
                 obs_nid,
@@ -2244,9 +2856,14 @@ impl CompiledTickEngine {
             let edge = self.out_edges[ei];
             if edge.kind == OutKind::Boundary {
                 let di = edge.dst as usize;
-                if self.boundary_hit_mark[di] == 0 {
-                    self.boundary_hit_mark[di] = 1;
-                    self.boundary_hits.push(self.nodes[di].pos);
+                if self.boundary_hit_mark[di] & 1 == 0 {
+                    self.boundary_hit_mark[di] |= 1;
+                    self.boundary_hits.push(BoundaryHit {
+                        pos: self.nodes[di].pos,
+                        from: Dir::Down,
+                        kind: crate::behaviour::UpdateKind::Neighbor,
+                        own_shapes: false,
+                    });
                 }
             }
         }
@@ -2429,6 +3046,7 @@ impl CompiledTickEngine {
             | NodeKind::Button { .. }
             | NodeKind::Observer { .. }
             | NodeKind::ExternalSource { .. }
+            | NodeKind::DynamicEmitter { .. }
             | NodeKind::Boundary => {}
         }
     }
@@ -2626,6 +3244,7 @@ impl CompiledTickEngine {
                         if matches!(
                             self.nodes[wnid as usize].kind,
                             NodeKind::Boundary
+                                | NodeKind::DynamicEmitter { .. }
                                 | NodeKind::WireProxy { .. }
                                 | NodeKind::Observer { .. }
                         ) {
@@ -2704,6 +3323,7 @@ impl CompiledTickEngine {
                     }
                     NodeKind::ExternalSource { .. } => continue,
                     NodeKind::WireProxy { .. }
+                    | NodeKind::DynamicEmitter { .. }
                     | NodeKind::Boundary
                     | NodeKind::Observer { .. } => return false,
                 };
@@ -2840,6 +3460,7 @@ impl CompiledTickEngine {
                                 }
                             }
                             NodeKind::Boundary
+                            | NodeKind::DynamicEmitter { .. }
                             | NodeKind::WireProxy { .. }
                             | NodeKind::Observer { .. } => return false,
                             NodeKind::Lever { .. }
@@ -2871,6 +3492,7 @@ impl CompiledTickEngine {
                                         record_wire_edge(dst, 1, loss);
                                     }
                                     NodeKind::Boundary
+                                    | NodeKind::DynamicEmitter { .. }
                                     | NodeKind::WireProxy { .. }
                                     | NodeKind::Observer { .. } => {
                                         return false;
@@ -3080,8 +3702,11 @@ impl CompiledTickEngine {
             .partition_point(|e| e.priority < TickPriority::Normal)
     }
 
-    /// Execute due compiled ticks in `self.due_buf[start..end]`.
-    pub(crate) fn run_due_range(&mut self, now: u64, start: usize, end: usize) {
+    /// Execute due compiled ticks in `self.due_buf[start..end]`, pausing
+    /// immediately after any tick that triggers a `BoundaryHit` so the caller
+    /// can dispatch dynamic boundaries at the exact vanilla sub-tick point.
+    /// Returns the next unexecuted index (`end` if all completed without hits).
+    pub(crate) fn run_due_range(&mut self, now: u64, start: usize, end: usize) -> usize {
         for di in start..end {
             let nid = self.due_buf[di].node;
             let i = nid as usize;
@@ -3203,10 +3828,15 @@ impl CompiledTickEngine {
                 NodeKind::Lever { .. }
                 | NodeKind::ExternalSource { .. }
                 | NodeKind::WireProxy { .. }
+                | NodeKind::DynamicEmitter { .. }
                 | NodeKind::Boundary => {}
             }
             self.running[i] = 0;
+            if !self.boundary_hits.is_empty() {
+                return di + 1;
+            }
         }
+        end
     }
 
     /// Clear `running` flags for any unexecuted due ticks (e.g. if an early
@@ -3226,30 +3856,17 @@ impl CompiledTickEngine {
     }
 
     #[inline]
-    pub(crate) fn finish_step(&mut self, now: u64) -> StepOutcome {
+    pub(crate) fn finish_step(&mut self, now: u64) {
         if !self.toggles.is_empty() {
             let horizon = (now + 1).saturating_sub(TORCH_BURNOUT_WINDOW);
             self.toggles.retain(|&(_, t)| t >= horizon);
         }
-        if !self.boundary_hits.is_empty() {
-            StepOutcome::BoundaryHit
-        } else {
-            StepOutcome::Completed
-        }
-    }
-
-    /// Execute one complete game tick at `now`.
-    pub(crate) fn step_one(&mut self, now: u64) -> StepOutcome {
-        self.collect_due(now);
-        let len = self.due_buf.len();
-        self.run_due_range(now, 0, len);
-        self.finish_step(now)
     }
 
     /// Take boundary positions triggered during the last step/use_block.
-    pub(crate) fn take_boundary_hits(&mut self) -> Vec<Pos> {
-        for &p in &self.boundary_hits {
-            if let Some(&nid) = self.pos_to_node.get(&p) {
+    pub(crate) fn take_boundary_hits(&mut self) -> Vec<BoundaryHit> {
+        for hit in &self.boundary_hits {
+            if let Some(&nid) = self.pos_to_node.get(&hit.pos) {
                 self.boundary_hit_mark[nid as usize] = 0;
             }
         }
@@ -3303,7 +3920,9 @@ impl CompiledTickEngine {
                     mutated_topology = true;
                     current
                 }
-                NodeKind::WireProxy { .. } | NodeKind::Boundary => continue,
+                NodeKind::WireProxy { .. }
+                | NodeKind::DynamicEmitter { .. }
+                | NodeKind::Boundary => continue,
             };
             states[node.world_idx] = new_state;
             if track_dirty {
@@ -3575,13 +4194,87 @@ mod tests {
             );
             assert_eq!(plain.comparator_outputs(), comp.comparator_outputs());
         }
-        // Must have compiled initially AND re-entered after piston strokes settled.
-        assert!(
-            comp.compiled_tick_compiles() >= 2,
-            "expected adaptive hybrid re-entry, got {} compiles",
+        // Must stay compiled throughout all piston extend/retract cycles without
+        // bailing or recompiling the surrounding static logic graph.
+        assert_eq!(
+            comp.compiled_tick_compiles(),
+            1,
+            "expected zero recompiles with dynamic-zone piston co-execution, got {}",
             comp.compiled_tick_compiles()
         );
-        assert!(comp.compiled_tick_active(), "expected compiled engine active after settle");
+        assert!(comp.compiled_tick_active(), "expected compiled engine active throughout");
+    }
+
+    #[test]
+    fn hybrid_piston_observer_qc_bud_pocket_parity_exact() {
+        // Exercises three critical dynamic-zone invariants simultaneously:
+        // 1. Compiled logic chain driving a sticky piston that pushes/retracts
+        //    an observer, whose output feeds back into compiled repeaters + lamp.
+        // 2. A QC/BUD-powered piston & dropper adjacent to a conductor powered
+        //    by a compiled observer at Manhattan distance 3 (must NOT receive a
+        //    spurious Neighbor update from CompiledTickEngine).
+        // 3. Zero bailouts (`compiles == 1`) and 100% bit-exact vanilla parity.
+        let mut blocks: Vec<(Pos, &str)> = Vec::new();
+        for x in 0..=14 {
+            for z in 0..=8 {
+                blocks.push((Pos::new(x, 0, z), "minecraft:stone"));
+            }
+        }
+        // Lever -> 6-repeater chain -> sticky piston at (9,1,3) pushing observer at (10,1,3).
+        blocks.push((Pos::new(2, 1, 3), "minecraft:lever[face=floor,facing=north,powered=false]"));
+        for x in 3..=8 {
+            blocks.push((
+                Pos::new(x, 1, 3),
+                "minecraft:repeater[delay=2,facing=west,locked=false,powered=false]",
+            ));
+        }
+        blocks.push((Pos::new(9, 1, 3), "minecraft:sticky_piston[extended=false,facing=east]"));
+        blocks.push((Pos::new(10, 1, 3), "minecraft:observer[facing=north,powered=false]"));
+        // Output path from landed observer at (11,1,3) facing north -> back is south (11,1,4).
+        blocks.push((Pos::new(11, 1, 4), "minecraft:repeater[delay=1,facing=north,locked=false,powered=false]"));
+        blocks.push((Pos::new(11, 1, 5), "minecraft:repeater[delay=1,facing=north,locked=false,powered=false]"));
+        blocks.push((Pos::new(11, 1, 6), "minecraft:redstone_lamp[lit=false]"));
+
+        // QC/BUD test rig tapped off repeater (5,1,3) via observer at (5,2,5):
+        // (5,1,4) repeater facing north -> (5,1,5) lamp -> (5,2,5) observer facing down
+        // Wait: drive observer at (5,3,5) facing south -> outputs north into wool (5,3,4).
+        // Below wool (5,3,4) is stone (5,2,4) and below that dropper (5,1,4) (QC-powered, dist 3 from observer).
+        // North of wool (5,3,4) is air (5,3,3) and below air is piston (5,2,3) (QC-powered, dist 3 from observer).
+        blocks.push((Pos::new(4, 3, 6), "minecraft:lever[face=floor,facing=north,powered=false]"));
+        blocks.push((Pos::new(4, 2, 6), "minecraft:stone"));
+        blocks.push((Pos::new(5, 3, 6), "minecraft:repeater[delay=1,facing=west,locked=false,powered=false]"));
+        blocks.push((Pos::new(5, 2, 6), "minecraft:stone"));
+        blocks.push((Pos::new(5, 3, 5), "minecraft:observer[facing=south,powered=false]"));
+        blocks.push((Pos::new(5, 3, 4), "minecraft:light_gray_wool"));
+        blocks.push((Pos::new(5, 2, 4), "minecraft:stone"));
+        blocks.push((Pos::new(5, 1, 4), "minecraft:dropper[facing=south,triggered=false]"));
+        blocks.push((Pos::new(5, 2, 3), "minecraft:piston[extended=false,facing=east]"));
+
+        let mut plain = make_sim(&blocks);
+        let mut comp = make_sim(&blocks);
+        plain.world_mut().set_live_wire_plans(false);
+        comp.world_mut().set_live_wire_plans(true);
+
+        for t in 0..140u64 {
+            if matches!(t, 0 | 40 | 80) {
+                plain.use_block(Pos::new(2, 1, 3));
+                comp.use_block(Pos::new(2, 1, 3));
+            }
+            if matches!(t, 10 | 50) {
+                plain.use_block(Pos::new(4, 3, 6));
+                comp.use_block(Pos::new(4, 3, 6));
+            }
+            plain.step();
+            comp.step();
+            assert!(
+                plain.world() == comp.world(),
+                "hybrid QC/observer world diff at tick {}",
+                plain.tick_count()
+            );
+            assert_eq!(plain.comparator_outputs(), comp.comparator_outputs());
+        }
+        assert_eq!(comp.compiled_tick_compiles(), 1);
+        assert!(comp.compiled_tick_active());
     }
 
     #[test]

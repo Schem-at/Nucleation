@@ -69,6 +69,7 @@ impl Simulation {
 
     #[cfg(feature = "live-wire-plans")]
     pub(crate) fn flush_and_drop_compiled(&mut self) {
+        self.world.clear_compiled_owned();
         if let Some(mut eng) = self.compiled_tick.take() {
             eng.flush_all_into(
                 &mut self.world,
@@ -86,14 +87,15 @@ impl Simulation {
     }
 
     /// Flush the compiled engine back to full `Simulation` after a dynamic
-    /// boundary event (e.g. a piston starting to move) and schedule adaptive
-    /// hybrid re-entry once the dynamic activity settles.
+    /// boundary event (e.g. a piston move escaping its dynamic pocket) and
+    /// schedule adaptive hybrid re-entry once the dynamic activity settles.
     #[cfg(feature = "live-wire-plans")]
     fn bail_compiled_to_dynamic(
         &mut self,
         mut eng: Box<crate::compiled_tick::CompiledTickEngine>,
     ) {
         let large_graph = eng.node_count() > 4096;
+        self.world.clear_compiled_owned();
         eng.flush_all_into(
             &mut self.world,
             &mut self.comparator_out,
@@ -101,6 +103,18 @@ impl Simulation {
             &mut self.ticks,
             self.tick,
         );
+        self.ticks.set_sequence(eng.next_seq());
+        if !self.hybrid_blocked_scratch.is_empty() {
+            let blocked = std::mem::take(&mut self.hybrid_blocked_scratch);
+            self.in_tick = true;
+            for (pos, from, kind) in blocked {
+                self.updates
+                    .push(crate::behaviour::UpdateEntry::single(pos, from, kind));
+                self.propagate();
+            }
+            self.in_tick = false;
+            self.phase = None;
+        }
         if self.compiled_tick_clean_ticks >= 32 {
             self.compiled_tick_bails = 0;
         } else {
@@ -202,12 +216,9 @@ impl Simulation {
             || self.random_tick_speed != 0
             || self.ticking.is_some()
             || !self.fluids.is_empty()
-            || !self.events.is_empty()
-            || !self.moves.is_empty()
             || !self.commands.is_empty()
             || !self.world.jukebox_ticks.is_empty()
             || !self.world.creaking_hearts.is_empty()
-            || !self.item_entities.items.is_empty()
             || !self.item_entities.eggs.is_empty()
             || !self.item_entities.powder.is_empty()
             || !self.item_entities.pending_spawns.is_empty()
@@ -245,6 +256,8 @@ impl Simulation {
         }
         if self.compiled_tick_rejected
             || self.compiled_tick_cooldown > 0
+            || !self.moves.is_empty()
+            || !self.events.is_empty()
             || !self.compiled_eligible()
         {
             return false;
@@ -258,13 +271,17 @@ impl Simulation {
             &self.ticks,
             &self.toggles,
             &self.compiled_dynamic_sources,
+            &self.compiled_dynamic_zone,
         ) {
-            crate::compiled_tick::TryCompileOutcome::Compiled(eng) => {
-                // Keep any pending Boundary ticks (droppers/crafters/dispensers)
-                // in `self.ticks`; remove only compiled-node ticks now owned by `eng`.
+            crate::compiled_tick::TryCompileOutcome::Compiled(mut eng) => {
+                // Keep any pending Boundary/DynamicEmitter ticks in `self.ticks`;
+                // remove only compiled-node ticks now owned by `eng`.
                 let _ = self
                     .ticks
                     .extract_matching(|p| eng.contains_compiled_node(p));
+                eng.sync_seq(self.ticks.sequence());
+                let owned = eng.take_compiled_owned();
+                self.world.set_compiled_owned(owned);
                 self.compiled_hoppers_idle = self.all_hoppers_idle();
                 self.compiled_tick = Some(eng);
                 self.compiled_tick_clean_ticks = 0;
@@ -282,10 +299,68 @@ impl Simulation {
         }
     }
 
-    /// Validate changes produced by a dynamic boundary pass (due Boundary ticks,
-    /// `boundary_hits` notifications, or hopper block-entity ticks). Returns
-    /// `true` if all mutations were topology-preserving and safely reflected into
-    /// `eng`, or `false` if a full bailout to Dynamic mode is required.
+    #[cfg(feature = "live-wire-plans")]
+    fn dispatch_boundary_hits(&mut self, hits: Vec<crate::compiled_tick::BoundaryHit>) {
+        for hit in hits {
+            if hit.own_shapes {
+                self.updates
+                    .push(crate::behaviour::UpdateEntry::own_shapes(hit.pos));
+                self.propagate();
+            }
+            self.updates
+                .push(crate::behaviour::UpdateEntry::single(hit.pos, hit.from, hit.kind));
+            self.propagate();
+        }
+    }
+
+    #[cfg(feature = "live-wire-plans")]
+    fn run_one_dynamic_tick(&mut self, entry: crate::schedule::ScheduledTick) {
+        let state = self.world.get(entry.pos);
+        let mut ctx = TickCtx {
+            drain: Some(crate::behaviour::Drain {
+                pending: &mut self.pending,
+                unknown_seen: &mut self.unknown_seen,
+                upd_log: self.upd_log.as_mut(),
+                phase: self.phase,
+            }),
+            behaviours: Some(&self.behaviours),
+            world: &mut self.world,
+            ticks: &mut self.ticks,
+            fluids: &mut self.fluids,
+            events: &mut self.events,
+            states: &self.registry,
+            tick: self.tick,
+            boundary: false,
+            updates: &mut self.updates,
+            moves: &mut self.moves,
+            toggles: &mut self.toggles,
+            comparator_out: &mut self.comparator_out,
+            inventories: &mut self.inventories,
+            hopper_state: &mut self.hopper_state,
+            commands: &self.commands,
+            command_powered: &mut self.command_powered,
+            tickers: &mut self.tickers,
+            item_entities: &mut self.item_entities,
+            minecarts: &mut self.minecarts,
+            conductors: &self.conductors,
+            inv_log: self.inv_log.as_mut(),
+            log: self.log.as_mut(),
+        };
+        if !self
+            .behaviours
+            .dispatch_scheduled_tick(state, &mut ctx, entry.pos)
+        {
+            self.unknown_seen.push(state);
+        }
+        self.ticks.finished(entry.pos);
+        self.propagate();
+    }
+
+    /// Validate changes produced by a dynamic boundary/pocket pass (due
+    /// dynamic ticks, `boundary_hits`, `BlockEvents`, `Entities`, or
+    /// `BlockEntities`). Returns `true` if all mutations stayed inside the
+    /// dynamic zone and were safely reflected into `eng`, or `false` if a full
+    /// bailout to Dynamic mode is required.
     #[cfg(feature = "live-wire-plans")]
     fn apply_hybrid_changes(
         &mut self,
@@ -293,12 +368,13 @@ impl Simulation {
     ) -> bool {
         let mut changed = std::mem::take(&mut self.hybrid_changed_scratch);
         let mut dirty_invs = std::mem::take(&mut self.hybrid_invs_scratch);
-        self.world.end_hybrid_tracking(&mut changed, &mut dirty_invs);
+        let mut dirty_comps = std::mem::take(&mut self.hybrid_comps_scratch);
+        let mut blocked = std::mem::take(&mut self.hybrid_blocked_scratch);
+        self.world
+            .end_hybrid_tracking(&mut changed, &mut dirty_invs, &mut dirty_comps, &mut blocked);
+        eng.sync_seq(self.ticks.sequence());
 
-        let mut ok = self.moves.is_empty()
-            && self.fluids.is_empty()
-            && self.events.is_empty()
-            && self.item_entities.items.is_empty()
+        let mut ok = self.fluids.is_empty()
             && self.item_entities.eggs.is_empty()
             && self.item_entities.powder.is_empty()
             && self.item_entities.pending_spawns.is_empty()
@@ -308,20 +384,50 @@ impl Simulation {
 
         if ok {
             for &(pos, prev, next) in &changed {
-                if eng.contains_compiled_node(pos)
-                    || !self.registry.same_block(prev, next)
-                    || (self.behaviours.flags_of(prev) & crate::behaviour::FLAG_NON_TOPO_BOUNDARY
-                        == 0)
-                {
+                if self.world.is_compiled_owned(pos) {
+                    self.compiled_dynamic_zone.insert(pos);
                     ok = false;
                     break;
                 }
+                let same = self.registry.same_block(prev, next);
+                if same
+                    && (eng.is_dynamic_emitter(pos)
+                        || eng.is_wire_state(prev)
+                        || (self.behaviours.flags_of(prev)
+                            & crate::behaviour::FLAG_NON_TOPO_BOUNDARY
+                            != 0))
+                {
+                    continue;
+                }
+                if eng.is_d_core(&self.world, pos)
+                    || eng.check_isolated_dynamic_change(&self.world, pos)
+                {
+                    continue;
+                }
+                self.compiled_dynamic_zone.insert(pos);
+                ok = false;
+                break;
             }
         }
 
         if ok {
-            for &(pos, _, _) in &changed {
-                eng.notify_external_shape_change(pos, self.tick);
+            for &(pos, prev, next) in &changed {
+                if !eng.sync_dynamic_emitter(&self.world, &self.comparator_out, pos, true, self.tick)
+                {
+                    eng.notify_external_shape_change(pos, self.tick);
+                    if !self.registry.same_block(prev, next) {
+                        eng.refresh_analog_near(
+                            &self.world,
+                            &self.inventories,
+                            &self.minecarts,
+                            pos,
+                            self.tick,
+                        );
+                    }
+                }
+            }
+            for &cpos in &dirty_comps {
+                eng.sync_dynamic_emitter(&self.world, &self.comparator_out, cpos, false, self.tick);
             }
             if !dirty_invs.is_empty() {
                 self.compiled_hoppers_idle = false;
@@ -341,163 +447,271 @@ impl Simulation {
             for entry in extracted {
                 eng.absorb_compiled_tick(entry.pos, entry.target, entry.priority);
             }
+            blocked.clear();
         }
 
         changed.clear();
         dirty_invs.clear();
+        dirty_comps.clear();
         self.hybrid_changed_scratch = changed;
         self.hybrid_invs_scratch = dirty_invs;
+        self.hybrid_comps_scratch = dirty_comps;
+        self.hybrid_blocked_scratch = blocked;
         ok
     }
 
+    #[cfg(feature = "live-wire-plans")]
+    fn drain_hybrid_boundary_hits(
+        &mut self,
+        eng: &mut Box<crate::compiled_tick::CompiledTickEngine>,
+    ) -> bool {
+        let mut rounds = 0u8;
+        while eng.has_boundary_hits() {
+            rounds += 1;
+            if rounds > 16 {
+                return false;
+            }
+            eng.sync_dirty_to_world(
+                &mut self.world,
+                &mut self.comparator_out,
+                &mut self.toggles,
+            );
+            let hits = eng.take_boundary_hits();
+            self.ticks.set_sequence(eng.next_seq());
+            self.in_tick = true;
+            self.world.begin_hybrid_tracking();
+            self.dispatch_boundary_hits(hits);
+            self.in_tick = false;
+            self.phase = None;
+            self.compiled_hoppers_idle = false;
+            if !self.apply_hybrid_changes(eng) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Execute one tick in hybrid compiled mode (co-executing non-topology
-    /// boundaries like droppers, hoppers, crafters, note blocks, and rails
-    /// without bailing or recompiling). Returns `(stop_reason, should_bail)`.
+    /// boundaries and isolated dynamic piston/dispenser/item pockets without
+    /// bailing or recompiling the surrounding compiled redstone graph).
+    /// Returns `(stop_reason, should_bail)`.
     #[cfg(feature = "live-wire-plans")]
     fn step_compiled_hybrid(
         &mut self,
         eng: &mut Box<crate::compiled_tick::CompiledTickEngine>,
     ) -> (Option<StopReason>, bool) {
         let dyn_due = self.ticks.has_due(self.tick);
-        if !dyn_due && self.compiled_hoppers_idle {
-            // Ultra-fast pure compiled tick path (zero dynamic overhead).
-            let outcome = eng.step_one(self.tick);
-            if !matches!(outcome, crate::compiled_tick::StepOutcome::BoundaryHit) {
+        let has_items = !self.item_entities.items.is_empty();
+        let has_moves = !self.moves.is_empty();
+
+        if !dyn_due
+            && self.compiled_hoppers_idle
+            && !has_moves
+            && !has_items
+            && self.events.is_empty()
+        {
+            // Ultra-fast pure compiled tick path: runs the whole tick in one
+            // tight burst unless a boundary hit occurs mid-tick, in which case
+            // we dispatch the boundary at that exact sub-tick point and resume!
+            eng.collect_due(self.tick);
+            let total_c = eng.due_len();
+            let mut ci = eng.run_due_range(self.tick, 0, total_c);
+            if ci == total_c && !eng.has_boundary_hits() {
+                eng.finish_step(self.tick);
                 return (None, false);
             }
-            eng.sync_dirty_to_world(
-                &mut self.world,
-                &mut self.comparator_out,
-                &mut self.toggles,
-            );
-            let hits = eng.take_boundary_hits();
-            self.in_tick = true;
-            self.world.begin_hybrid_tracking();
-            let mut stop = None;
-            for bpos in hits {
-                self.updates.push(crate::behaviour::UpdateEntry::single(
-                    bpos,
-                    Dir::Down,
-                    crate::behaviour::UpdateKind::Neighbor,
-                ));
-                self.propagate();
-            }
-            if !self.events.is_empty() {
-                stop = self.run_phase(Phase::BlockEvents);
-            }
-            self.in_tick = false;
-            self.phase = None;
-            self.compiled_hoppers_idle = false;
-            if stop.is_some() || !self.apply_hybrid_changes(eng) {
-                return (stop, true);
-            }
-            if !self.tickers.is_empty() {
-                if eng.has_dirty() {
-                    eng.sync_dirty_to_world(
-                        &mut self.world,
-                        &mut self.comparator_out,
-                        &mut self.toggles,
-                    );
+            while eng.has_boundary_hits() || ci < total_c {
+                if eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng) {
+                    eng.requeue_due_range(ci, total_c);
+                    return (None, true);
                 }
-                self.in_tick = true;
-                self.world.begin_hybrid_tracking();
-                let be_stop = self.run_phase(Phase::BlockEntities);
-                self.in_tick = false;
-                self.phase = None;
-                if be_stop.is_some() || !self.apply_hybrid_changes(eng) {
-                    return (be_stop, true);
+                if ci < total_c {
+                    ci = eng.run_due_range(self.tick, ci, total_c);
                 }
-                self.compiled_hoppers_idle = self.all_hoppers_idle();
             }
-            return (None, false);
-        }
-
-        // General hybrid tick: may have due Boundary ticks and/or active hoppers.
-        let split = eng.collect_due(self.tick);
-        let total_due = eng.due_len();
-        if dyn_due {
-            eng.run_due_range(self.tick, 0, split);
-            eng.sync_dirty_to_world(
-                &mut self.world,
-                &mut self.comparator_out,
-                &mut self.toggles,
-            );
-            self.in_tick = true;
-            self.world.begin_hybrid_tracking();
-            let mut stop = self.run_phase(Phase::BlockTicks);
-            if stop.is_none() && !self.events.is_empty() {
-                stop = self.run_phase(Phase::BlockEvents);
-            }
-            self.in_tick = false;
-            self.phase = None;
-            if stop.is_some() || !self.apply_hybrid_changes(eng) {
-                eng.requeue_due_range(split, total_due);
-                return (stop, true);
-            }
-            eng.run_due_range(self.tick, split, total_due);
+            eng.finish_step(self.tick);
         } else {
-            eng.run_due_range(self.tick, 0, total_due);
+            // 1. BlockTicks: exact 2-way `(priority, seq)` merge between compiled
+            //    and dynamic queues so priority/sequence ordering matches vanilla.
+            eng.collect_due(self.tick);
+            let total_c = eng.due_len();
+            if !dyn_due {
+                let mut ci = 0usize;
+                while ci < total_c {
+                    ci = eng.run_due_range(self.tick, ci, total_c);
+                    if eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng) {
+                        eng.requeue_due_range(ci, total_c);
+                        return (None, true);
+                    }
+                }
+            } else {
+                let mut dyn_due_vec = std::mem::take(&mut self.hybrid_due_scratch);
+                self.ticks.collect_due_into(self.tick, &mut dyn_due_vec);
+                let total_d = dyn_due_vec.len();
+                let mut ci = 0usize;
+                let mut di = 0usize;
+                let mut bailed = false;
+                while ci < total_c || di < total_d {
+                    if ci < total_c
+                        && (di >= total_d
+                            || eng.due_entry_key(ci)
+                                <= (dyn_due_vec[di].priority, dyn_due_vec[di].sequence))
+                    {
+                        let mut end_c = ci + 1;
+                        while end_c < total_c
+                            && (di >= total_d
+                                || eng.due_entry_key(end_c)
+                                    <= (dyn_due_vec[di].priority, dyn_due_vec[di].sequence))
+                        {
+                            end_c += 1;
+                        }
+                        ci = eng.run_due_range(self.tick, ci, end_c);
+                        if eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng) {
+                            bailed = true;
+                            break;
+                        }
+                    } else {
+                        eng.sync_dirty_to_world(
+                            &mut self.world,
+                            &mut self.comparator_out,
+                            &mut self.toggles,
+                        );
+                        self.ticks.set_sequence(eng.next_seq());
+                        self.in_tick = true;
+                        self.phase = Some(Phase::BlockTicks);
+                        self.world.begin_hybrid_tracking();
+                        let entry = dyn_due_vec[di];
+                        di += 1;
+                        self.run_one_dynamic_tick(entry);
+                        while di < total_d
+                            && (ci >= total_c
+                                || (dyn_due_vec[di].priority, dyn_due_vec[di].sequence)
+                                    < eng.due_entry_key(ci))
+                        {
+                            let next_entry = dyn_due_vec[di];
+                            di += 1;
+                            self.run_one_dynamic_tick(next_entry);
+                        }
+                        self.in_tick = false;
+                        self.phase = None;
+                        if !self.apply_hybrid_changes(eng)
+                            || (eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng))
+                        {
+                            bailed = true;
+                            break;
+                        }
+                    }
+                }
+                if bailed {
+                    eng.requeue_due_range(ci, total_c);
+                    for entry in &dyn_due_vec[di..total_d] {
+                        self.ticks.finished(entry.pos);
+                        self.ticks.schedule(
+                            entry.pos,
+                            self.tick,
+                            entry.target.saturating_sub(self.tick),
+                            entry.priority,
+                        );
+                    }
+                    dyn_due_vec.clear();
+                    self.hybrid_due_scratch = dyn_due_vec;
+                    return (None, true);
+                }
+                dyn_due_vec.clear();
+                self.hybrid_due_scratch = dyn_due_vec;
+            }
+            eng.finish_step(self.tick);
+            if eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng) {
+                return (None, true);
+            }
         }
 
-        let outcome = eng.finish_step(self.tick);
-        if matches!(outcome, crate::compiled_tick::StepOutcome::BoundaryHit) {
-            eng.sync_dirty_to_world(
-                &mut self.world,
-                &mut self.comparator_out,
-                &mut self.toggles,
-            );
-            let hits = eng.take_boundary_hits();
-            self.in_tick = true;
-            self.world.begin_hybrid_tracking();
-            let mut stop = None;
-            for bpos in hits {
-                self.updates.push(crate::behaviour::UpdateEntry::single(
-                    bpos,
-                    Dir::Down,
-                    crate::behaviour::UpdateKind::Neighbor,
-                ));
-                self.propagate();
-            }
-            if !self.events.is_empty() {
-                stop = self.run_phase(Phase::BlockEvents);
-            }
-            self.in_tick = false;
-            self.phase = None;
-            self.compiled_hoppers_idle = false;
-            if stop.is_some() || !self.apply_hybrid_changes(eng) {
-                return (stop, true);
-            }
-        }
-
-        if !self.tickers.is_empty() && !self.compiled_hoppers_idle {
-            // Only flush compiled dirty nets before running hoppers when at
-            // least one enabled hopper is off cooldown (cooldown <= 1) and can
-            // actually attempt a transfer or poke an adjacent comparator.
-            let may_transfer = eng.has_dirty()
-                && self.tickers.iter().any(|&tpos| {
-                    let flags = self.behaviours.flags_of(self.world.get(tpos));
-                    flags & crate::behaviour::FLAG_HOPPER_DISABLED == 0
-                        && self
-                            .hopper_state
-                            .get(&tpos)
-                            .is_none_or(|h| h.cooldown <= 1)
-                });
-            if may_transfer {
+        // 2. BlockEvents (pistons, note blocks, etc.)
+        if !self.events.is_empty() {
+            if eng.has_dirty() {
                 eng.sync_dirty_to_world(
                     &mut self.world,
                     &mut self.comparator_out,
                     &mut self.toggles,
                 );
             }
+            self.ticks.set_sequence(eng.next_seq());
+            self.in_tick = true;
+            self.world.begin_hybrid_tracking();
+            let stop = self.run_phase(Phase::BlockEvents);
+            self.in_tick = false;
+            self.phase = None;
+            if stop.is_some()
+                || !self.apply_hybrid_changes(eng)
+                || (eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng))
+            {
+                return (stop, true);
+            }
+        }
+
+        // 3. Entities (dropped item entities from shulker breaks / dispensers)
+        if !self.item_entities.items.is_empty() {
+            if eng.has_dirty() {
+                eng.sync_dirty_to_world(
+                    &mut self.world,
+                    &mut self.comparator_out,
+                    &mut self.toggles,
+                );
+            }
+            self.ticks.set_sequence(eng.next_seq());
+            self.in_tick = true;
+            self.world.begin_hybrid_tracking();
+            let stop = self.run_phase(Phase::Entities);
+            self.in_tick = false;
+            self.phase = None;
+            if stop.is_some()
+                || !self.apply_hybrid_changes(eng)
+                || (eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng))
+            {
+                return (stop, true);
+            }
+        }
+
+        // 4. BlockEntities (piston move landings + hoppers)
+        let need_be = !self.moves.is_empty()
+            || (!self.tickers.is_empty()
+                && (!self.compiled_hoppers_idle || !self.item_entities.items.is_empty()));
+        if need_be {
+            let need_sync = eng.has_dirty()
+                && (!self.moves.is_empty()
+                    || !self.item_entities.items.is_empty()
+                    || self.tickers.iter().any(|&tpos| {
+                        let flags = self.behaviours.flags_of(self.world.get(tpos));
+                        flags & crate::behaviour::FLAG_HOPPER_DISABLED == 0
+                            && self
+                                .hopper_state
+                                .get(&tpos)
+                                .is_none_or(|h| h.cooldown <= 1)
+                    }));
+            if need_sync {
+                eng.sync_dirty_to_world(
+                    &mut self.world,
+                    &mut self.comparator_out,
+                    &mut self.toggles,
+                );
+            }
+            self.ticks.set_sequence(eng.next_seq());
             self.in_tick = true;
             self.world.begin_hybrid_tracking();
             let be_stop = self.run_phase(Phase::BlockEntities);
             self.in_tick = false;
             self.phase = None;
-            if be_stop.is_some() || !self.apply_hybrid_changes(eng) {
+            if be_stop.is_some()
+                || !self.apply_hybrid_changes(eng)
+                || (eng.has_boundary_hits() && !self.drain_hybrid_boundary_hits(eng))
+            {
                 return (be_stop, true);
             }
             self.compiled_hoppers_idle = self.all_hoppers_idle();
+        }
+
+        if !self.item_entities.items.is_empty() {
+            self.item_entities.items.retain(|item| !item.removed);
         }
         (None, false)
     }
@@ -517,6 +731,30 @@ impl Simulation {
             }
             if bail {
                 self.bail_compiled_to_dynamic(eng);
+                // Finish any ticks/events/moves left due on `self.tick` so a
+                // mid-tick bail never shifts remaining work by 1 tick.
+                if self.ticks.has_due(self.tick) || !self.events.is_empty() || !self.moves.is_empty()
+                {
+                    self.in_tick = true;
+                    for phase in [
+                        Phase::BlockTicks,
+                        Phase::BlockEvents,
+                        Phase::Entities,
+                        Phase::BlockEntities,
+                    ] {
+                        if let Some(s) = self
+                            .run_phase(phase)
+                            .or_else(|| self.refusal().map(|_| StopReason::Unsupported))
+                        {
+                            self.in_tick = false;
+                            self.phase = None;
+                            return s;
+                        }
+                    }
+                    self.emit_entity_events();
+                    self.in_tick = false;
+                    self.phase = None;
+                }
             } else {
                 eng.sync_dirty_to_world(
                     &mut self.world,
@@ -604,6 +842,32 @@ impl Simulation {
                 remaining -= 1;
                 if bail {
                     self.bail_compiled_to_dynamic(eng);
+                    if self.ticks.has_due(self.tick - 1)
+                        || !self.events.is_empty()
+                        || !self.moves.is_empty()
+                    {
+                        self.tick -= 1;
+                        self.in_tick = true;
+                        for phase in [
+                            Phase::BlockTicks,
+                            Phase::BlockEvents,
+                            Phase::Entities,
+                            Phase::BlockEntities,
+                        ] {
+                            if let Some(s) = self
+                                .run_phase(phase)
+                                .or_else(|| self.refusal().map(|_| StopReason::Unsupported))
+                            {
+                                self.in_tick = false;
+                                self.phase = None;
+                                return s;
+                            }
+                        }
+                        self.emit_entity_events();
+                        self.in_tick = false;
+                        self.phase = None;
+                        self.tick += 1;
+                    }
                     return self.run(remaining);
                 }
                 self.compiled_tick_clean_ticks = self.compiled_tick_clean_ticks.saturating_add(1);
@@ -638,7 +902,12 @@ impl Simulation {
             let mut eng = self.compiled_tick.take().unwrap();
             let mut remaining = budget;
             while remaining > 0 {
-                if eng.is_quiescent() && self.ticks.is_empty() && self.compiled_hoppers_idle {
+                if eng.is_quiescent()
+                    && self.ticks.is_empty()
+                    && self.moves.is_empty()
+                    && self.events.is_empty()
+                    && self.compiled_hoppers_idle
+                {
                     eng.sync_dirty_to_world(
                         &mut self.world,
                         &mut self.comparator_out,
@@ -1324,14 +1593,7 @@ impl Simulation {
                     );
                     let hits = eng.take_boundary_hits();
                     if !hits.is_empty() {
-                        for bpos in hits {
-                            self.updates.push(crate::behaviour::UpdateEntry::single(
-                                bpos,
-                                Dir::Down,
-                                crate::behaviour::UpdateKind::Neighbor,
-                            ));
-                            self.propagate();
-                        }
+                        self.dispatch_boundary_hits(hits);
                     }
                     let pair = if eng.is_redstone_block(state) {
                         (previous, state)
@@ -1469,14 +1731,7 @@ impl Simulation {
                     &mut self.comparator_out,
                     &mut self.toggles,
                 );
-                for bpos in hits {
-                    self.updates.push(crate::behaviour::UpdateEntry::single(
-                        bpos,
-                        Dir::Down,
-                        crate::behaviour::UpdateKind::Neighbor,
-                    ));
-                    self.propagate();
-                }
+                self.dispatch_boundary_hits(hits);
                 self.compiled_tick = Some(eng);
                 return;
             }

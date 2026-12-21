@@ -530,6 +530,16 @@ pub struct Simulation {
     hybrid_changed_scratch: Vec<(Pos, StateId, StateId)>,
     #[cfg(feature = "live-wire-plans")]
     hybrid_invs_scratch: Vec<Pos>,
+    #[cfg(feature = "live-wire-plans")]
+    hybrid_comps_scratch: Vec<Pos>,
+    #[cfg(feature = "live-wire-plans")]
+    hybrid_blocked_scratch: Vec<(Pos, crate::pos::Dir, crate::behaviour::UpdateKind)>,
+    #[cfg(feature = "live-wire-plans")]
+    hybrid_due_scratch: Vec<crate::schedule::ScheduledTick>,
+    /// Positions where a dynamic topology mutation previously escaped the
+    /// static piston/dispenser pocket; included in `D_CORE` on re-entry.
+    #[cfg(feature = "live-wire-plans")]
+    compiled_dynamic_zone: std::collections::HashSet<Pos, crate::pos::PosBuildHasher>,
     /// Positions previously toggled via `place_block` (redstone_block <-> inert)
     /// storing `(off_state, on_state)` so `CompiledTickEngine` compiles them as
     /// dynamic `ExternalSource` nodes.
@@ -646,6 +656,16 @@ impl Simulation {
             hybrid_changed_scratch: Vec::new(),
             #[cfg(feature = "live-wire-plans")]
             hybrid_invs_scratch: Vec::new(),
+            #[cfg(feature = "live-wire-plans")]
+            hybrid_comps_scratch: Vec::new(),
+            #[cfg(feature = "live-wire-plans")]
+            hybrid_blocked_scratch: Vec::new(),
+            #[cfg(feature = "live-wire-plans")]
+            hybrid_due_scratch: Vec::new(),
+            #[cfg(feature = "live-wire-plans")]
+            compiled_dynamic_zone: std::collections::HashSet::with_hasher(
+                crate::pos::PosBuildHasher,
+            ),
             #[cfg(feature = "live-wire-plans")]
             compiled_dynamic_sources: std::collections::HashMap::with_hasher(
                 crate::pos::PosBuildHasher,

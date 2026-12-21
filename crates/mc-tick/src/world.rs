@@ -136,8 +136,14 @@ pub struct World {
     /// Temporary tracking used during hybrid compiled-boundary passes to verify
     /// whether a dynamic boundary mutated only topology-preserving blocks/inventories.
     hybrid_tracking: bool,
+    hybrid_blocking: bool,
     hybrid_changed_blocks: Vec<(Pos, StateId, StateId)>,
     hybrid_dirty_invs: Vec<Pos>,
+    hybrid_dirty_comps: Vec<Pos>,
+    hybrid_blocked_updates: Vec<(Pos, Dir, crate::behaviour::UpdateKind)>,
+    /// Bitset (1 bit per world cell) marking cells owned by an active
+    /// `CompiledTickEngine` (compiled logic nodes and compiled dust cells).
+    compiled_owned: Vec<u64>,
 }
 
 impl PartialEq for World {
@@ -217,8 +223,12 @@ impl World {
             dirty_full_rescan: false,
             dirty_comparators: Vec::new(),
             hybrid_tracking: false,
+            hybrid_blocking: false,
             hybrid_changed_blocks: Vec::new(),
             hybrid_dirty_invs: Vec::new(),
+            hybrid_dirty_comps: Vec::new(),
+            hybrid_blocked_updates: Vec::new(),
+            compiled_owned: Vec::new(),
         }
     }
 
@@ -350,12 +360,67 @@ impl World {
         }
     }
 
+    #[inline(always)]
+    pub(crate) fn record_hybrid_comparator(&mut self, pos: Pos) {
+        if self.hybrid_tracking {
+            self.hybrid_dirty_comps.push(pos);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn hybrid_blocking_compiled(&self) -> bool {
+        self.hybrid_blocking
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_compiled_owned_idx(&self, idx: usize) -> bool {
+        let word = idx >> 6;
+        self.compiled_owned
+            .get(word)
+            .is_some_and(|&w| (w & (1u64 << (idx & 63))) != 0)
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_compiled_owned(&self, pos: Pos) -> bool {
+        if self.compiled_owned.is_empty() {
+            return false;
+        }
+        self.index(pos)
+            .is_some_and(|idx| self.is_compiled_owned_idx(idx))
+    }
+
+    #[inline(always)]
+    pub(crate) fn record_hybrid_blocked(
+        &mut self,
+        pos: Pos,
+        from: Dir,
+        kind: crate::behaviour::UpdateKind,
+    ) {
+        self.hybrid_blocked_updates.push((pos, from, kind));
+    }
+
+    #[cfg(feature = "live-wire-plans")]
+    #[inline]
+    pub(crate) fn set_compiled_owned(&mut self, bits: Vec<u64>) {
+        self.compiled_owned = bits;
+    }
+
+    #[cfg(feature = "live-wire-plans")]
+    #[inline]
+    pub(crate) fn clear_compiled_owned(&mut self) {
+        self.compiled_owned.clear();
+        self.hybrid_blocking = false;
+    }
+
     #[cfg(feature = "live-wire-plans")]
     #[inline]
     pub(crate) fn begin_hybrid_tracking(&mut self) {
         self.hybrid_tracking = true;
+        self.hybrid_blocking = !self.compiled_owned.is_empty();
         self.hybrid_changed_blocks.clear();
         self.hybrid_dirty_invs.clear();
+        self.hybrid_dirty_comps.clear();
+        self.hybrid_blocked_updates.clear();
     }
 
     #[cfg(feature = "live-wire-plans")]
@@ -364,12 +429,19 @@ impl World {
         &mut self,
         changed_blocks: &mut Vec<(Pos, StateId, StateId)>,
         dirty_invs: &mut Vec<Pos>,
+        dirty_comps: &mut Vec<Pos>,
+        blocked_updates: &mut Vec<(Pos, Dir, crate::behaviour::UpdateKind)>,
     ) {
         self.hybrid_tracking = false;
+        self.hybrid_blocking = false;
         changed_blocks.clear();
         changed_blocks.append(&mut self.hybrid_changed_blocks);
         dirty_invs.clear();
         dirty_invs.append(&mut self.hybrid_dirty_invs);
+        dirty_comps.clear();
+        dirty_comps.append(&mut self.hybrid_dirty_comps);
+        blocked_updates.clear();
+        blocked_updates.append(&mut self.hybrid_blocked_updates);
     }
 
     #[inline(always)]
@@ -583,6 +655,8 @@ impl World {
             self.dirty_full_rescan = true;
         }
         self.bump_gen();
+        self.compiled_owned.clear();
+        self.hybrid_blocking = false;
         #[cfg(feature = "live-wire-plans")]
         {
             self.live.clear();

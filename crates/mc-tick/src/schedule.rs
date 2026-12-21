@@ -176,6 +176,14 @@ impl TickQueue {
     }
 
     #[cfg(feature = "live-wire-plans")]
+    #[inline]
+    pub(crate) fn set_sequence(&mut self, seq: u64) {
+        if seq > self.next_sequence {
+            self.next_sequence = seq;
+        }
+    }
+
+    #[cfg(feature = "live-wire-plans")]
     pub(crate) fn matches_offset(&self, now: &Self, time: u64, sequence: u64) -> bool {
         if self.pending_set.len() != now.pending_set.len()
             || self.running != now.running

@@ -30,6 +30,17 @@ impl VanillaRules {
     }
 
     #[cfg(feature = "live-wire-plans")]
+    #[inline(always)]
+    pub(crate) fn is_sticky_state(&self, state: StateId) -> bool {
+        let f = self
+            .movability_flags
+            .get(state.raw() as usize)
+            .copied()
+            .unwrap_or(0);
+        (f & (crate::piston::MOV_SLIME | crate::piston::MOV_HONEY)) != 0
+    }
+
+    #[cfg(feature = "live-wire-plans")]
     #[inline]
     pub(crate) fn power_info_arc(&self) -> Arc<[u32]> {
         self.power_info.clone()

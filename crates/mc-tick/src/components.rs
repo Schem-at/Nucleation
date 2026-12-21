@@ -2004,6 +2004,10 @@ impl<P: PowerSource> BlockBehaviour for Dropper<P> {
         ctx.set_inventory_slot(pos, slot, (remaining > 0).then(|| (id, remaining)));
     }
 
+    fn dispenser_facing(&self) -> Option<Dir> {
+        self.dispenser.then_some(self.facing)
+    }
+
     fn name(&self) -> &'static str {
         if self.dispenser {
             "dispenser"

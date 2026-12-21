@@ -672,7 +672,8 @@ impl<'a> TickCtx<'a> {
                 omitted = 1;
                 continue;
             }
-            let state = self.world.raw_states()[base.wrapping_add_signed(steps[i])];
+            let target_idx = base.wrapping_add_signed(steps[i]);
+            let state = self.world.raw_states()[target_idx];
             let flags = flags_slice.get(state.raw() as usize).copied().unwrap_or(0);
             if flags & skip != 0 {
                 continue;
@@ -684,6 +685,19 @@ impl<'a> TickCtx<'a> {
                 continue;
             }
             let dir = order[i];
+            if self.world.hybrid_blocking_compiled() && self.world.is_compiled_owned_idx(target_idx)
+            {
+                self.world.record_hybrid_blocked(
+                    origin.offset(dir),
+                    dir.opposite(),
+                    if SHAPE {
+                        UpdateKind::Shape
+                    } else {
+                        UpdateKind::Neighbor
+                    },
+                );
+                continue;
+            }
             if SHAPE {
                 table.dispatch_shape(state, self, origin.offset(dir), dir.opposite());
             } else {
@@ -865,7 +879,13 @@ impl<'a> TickCtx<'a> {
                             break;
                         }
                         if let Some((state, from)) = dispatched {
-                            table.dispatch_active(state, self, target, from, UpdateKind::Shape);
+                            if self.world.hybrid_blocking_compiled()
+                                && self.world.is_compiled_owned(target)
+                            {
+                                self.world.record_hybrid_blocked(target, from, UpdateKind::Shape);
+                            } else {
+                                table.dispatch_active(state, self, target, from, UpdateKind::Shape);
+                            }
                         } else {
                             pump.pending.pop();
                         }
@@ -888,6 +908,11 @@ impl<'a> TickCtx<'a> {
                             if state != StateId::AIR {
                                 pump.unknown_seen.push(state);
                             }
+                            continue;
+                        }
+                        if self.world.hybrid_blocking_compiled() && self.world.is_compiled_owned(pos)
+                        {
+                            self.world.record_hybrid_blocked(pos, from, kind);
                             continue;
                         }
                         match kind {
@@ -943,6 +968,10 @@ impl<'a> TickCtx<'a> {
             }
             if trace_notify {
                 trace_notify_slow(self.tick, pos, kind, from, state, self.states);
+            }
+            if self.world.hybrid_blocking_compiled() && self.world.is_compiled_owned(pos) {
+                self.world.record_hybrid_blocked(pos, from, kind);
+                continue;
             }
             if !table.dispatch_update(state, self, pos, from, kind) && state != StateId::AIR {
                 pump.unknown_seen.push(state);
@@ -1341,6 +1370,7 @@ impl<'a> TickCtx<'a> {
     pub fn store_comparator_output(&mut self, pos: Pos, strength: u8) {
         self.comparator_out.insert(pos, strength);
         self.world.mark_dirty_comparator(pos);
+        self.world.record_hybrid_comparator(pos);
         self.world.bump_gen();
     }
 
@@ -1779,6 +1809,12 @@ pub trait BlockBehaviour: Send + Sync {
     /// nonzero.
     fn on_random_tick(&self, _ctx: &mut TickCtx<'_>, _pos: Pos) {}
 
+    /// Output facing of a topology-mutating dispenser (places shulkers/buckets),
+    /// if this behaviour is a dispenser.
+    fn dispenser_facing(&self) -> Option<Dir> {
+        None
+    }
+
     /// A short name for traces and diagnostics.
     fn name(&self) -> &'static str;
 }
@@ -1936,7 +1972,7 @@ pub(crate) enum CompiledCellKind {
     },
     Boundary {
         is_piston: bool,
-        has_qc: bool,
+        push_dir: Option<Dir>,
     },
     Unregistered,
 }
@@ -2240,7 +2276,7 @@ impl BehaviourTable {
             } else {
                 CompiledCellKind::Boundary {
                     is_piston: false,
-                    has_qc: false,
+                    push_dir: None,
                 }
             };
         };
@@ -2317,9 +2353,9 @@ impl BehaviourTable {
                 duration: b.duration as u8,
                 states: b.states,
             },
-            RegisteredBehaviour::VanillaPiston(_) => CompiledCellKind::Boundary {
+            RegisteredBehaviour::VanillaPiston(p) => CompiledCellKind::Boundary {
                 is_piston: true,
-                has_qc: true,
+                push_dir: Some(p.facing),
             },
             RegisteredBehaviour::VanillaObserver(o) => CompiledCellKind::Observer {
                 facing: o.facing,
@@ -2336,10 +2372,9 @@ impl BehaviourTable {
                 {
                     CompiledCellKind::Inert
                 } else {
-                    let has_qc = matches!(b.name(), "dropper" | "dispenser");
                     CompiledCellKind::Boundary {
                         is_piston: false,
-                        has_qc,
+                        push_dir: b.dispenser_facing(),
                     }
                 }
             }
