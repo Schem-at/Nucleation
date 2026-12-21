@@ -452,6 +452,10 @@ fn run_conformance_full(
             mc_tick::structure::SpawnedEntity::Body(body) => sim
                 .spawn_authored_body(body)
                 .unwrap_or_else(|why| panic!("{label}: {why}")),
+            mc_tick::structure::SpawnedEntity::Arrow(arrow) => sim.spawn_authored_arrow(arrow),
+            mc_tick::structure::SpawnedEntity::WindCharge(wc) => {
+                sim.spawn_authored_wind_charge(wc)
+            }
         };
         let passengers = match spawned {
             mc_tick::structure::SpawnedEntity::Minecart(cart) => &cart.passengers,

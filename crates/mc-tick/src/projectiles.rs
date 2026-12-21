@@ -1,0 +1,771 @@
+//! Vanilla-accurate MC 26.3 projectiles (`minecraft:arrow`,
+//! `minecraft:breeze_wind_charge`, `minecraft:wind_charge`), Breeze shooting AI,
+//! and virtual player look actors for `ProjectileDeflection.AIM_DEFLECT`.
+//!
+//! All constants, hitboxes, deflection math, and timings are derived from
+//! Minecraft 26.3 (`server-26.3.jar`):
+//! - `Entity.calculateViewVector(float pitch, float yaw)` + 65536-entry `Mth.SIN`
+//! - `AbstractWindCharge`: `0.3125f × 0.3125f`, `y - 0.15f` AABB offset,
+//!   `inertia = 1.0f`, `accelerationPower = 0.0` (becomes `0.1` on attack deflection
+//!   via `AbstractHurtingProjectile.onDeflection(true)`)
+//! - `AbstractArrow`: `0.5f × 0.5f`, `airDrag = 0.99f`, `gravity = 0.05`,
+//!   `shouldFall()` (`inflate(0.06)`), `tickDespawn()` at `life >= 1200`
+//! - `Projectile.onHit` → `onRedirectProjectile`: calls
+//!   `target.deflect(AIM_DEFLECT, this.getOwner(), this.owner, true, 1.0)`
+//! - `ProjectileUtil.computeMargin`: `clamp((tickCount - 2) / 20.0f, 0.0f, 0.3f)`
+//! - `ProjectileUtil.getManyEntityHitResult`: uninflated check, then margin-inflated
+//!   clip + raycast to entity box center + snap to uninflated hitbox
+//! - `Breeze.Shoot` / `ShootWhenStuck`: `getFiringYPosition = y + 1.77f/2 + 0.3f`,
+//!   `SHOOT_INITIAL_DELAY_TICKS = 15`, `SHOOT_RECOVER_DELAY_TICKS = 4`,
+//!   `SHOOT_COOLDOWN_TICKS = 10`, `PROJECTILE_MOVEMENT_SCALE = 0.7f`
+//! - `TargetBlock.onProjectileHit`: `getRedstoneStrength` (`1..=15`),
+//!   `20` ticks for arrows, `8` ticks for wind charges.
+
+use crate::pos::{Dir, Pos};
+use crate::state::{StateId, StateRegistry};
+use crate::world::World;
+use std::sync::OnceLock;
+
+/// Exact 65536-entry `net.minecraft.util.Mth.SIN` table.
+fn sin_table() -> &'static [f32; 65536] {
+    static TABLE: OnceLock<Box<[f32; 65536]>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut arr = vec![0.0_f32; 65536].into_boxed_slice();
+        for (i, slot) in arr.iter_mut().enumerate() {
+            *slot = ((i as f64) * std::f64::consts::PI * 2.0 / 65536.0).sin() as f32;
+        }
+        arr.try_into().expect("65536 elements")
+    })
+}
+
+/// Vanilla `Mth.sin(double)`.
+#[inline]
+pub fn mth_sin(rad: f64) -> f32 {
+    let idx = ((rad * 10430.378350470453_f64) as i64 & 65535) as usize;
+    sin_table()[idx]
+}
+
+/// Vanilla `Mth.cos(double)`.
+#[inline]
+pub fn mth_cos(rad: f64) -> f32 {
+    let idx = ((rad * 10430.378350470453_f64 + 16384.0_f64) as i64 & 65535) as usize;
+    sin_table()[idx]
+}
+
+/// Vanilla `Entity.calculateViewVector(float xRot, float yRot)`.
+///
+/// `pitch` (`xRot`): degrees, `-90` = straight up (`+Y`), `0` = horizon, `+90` = straight down (`-Y`).
+/// `yaw` (`yRot`): degrees, `0` = South (`+Z`), `90` = West (`-X`), `±180` = North (`-Z`), `-90` = East (`+X`).
+pub fn vanilla_view_vector(pitch: f32, yaw: f32) -> [f64; 3] {
+    const DEG_TO_RAD: f32 = 0.017453292_f32;
+    let f = pitch * DEG_TO_RAD;
+    let g = -yaw * DEG_TO_RAD;
+    let h = mth_cos(f64::from(g));
+    let i = mth_sin(f64::from(g));
+    let j = mth_cos(f64::from(f));
+    let k = mth_sin(f64::from(f));
+    [f64::from(i * j), f64::from(-k), f64::from(h * j)]
+}
+
+/// A virtual player actor supplying `getLookAngle()` for owned projectiles
+/// (e.g. an arrow whose `Owner` UUID points to this player, triggering
+/// `ProjectileDeflection.AIM_DEFLECT` on a `breeze_wind_charge`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct VirtualPlayer {
+    /// Player UUID in vanilla 4-int NBT form (`[I; a, b, c, d]`).
+    pub uuid: [i32; 4],
+    /// Player feet position in structure-local coordinates.
+    pub pos: [f64; 3],
+    /// Horizontal look angle (`yRot`), in degrees.
+    pub yaw: f32,
+    /// Vertical look angle (`xRot`), in degrees.
+    pub pitch: f32,
+}
+
+impl VirtualPlayer {
+    /// Vanilla `Entity.getLookAngle()`.
+    pub fn look_angle(&self) -> [f64; 3] {
+        vanilla_view_vector(self.pitch, self.yaw)
+    }
+}
+
+/// Live `minecraft:arrow` projectile state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArrowState {
+    /// Trace-stable entity id.
+    pub id: u32,
+    /// Position in structure-local coordinates.
+    pub pos: [f64; 3],
+    /// Velocity in blocks/tick.
+    pub vel: [f64; 3],
+    /// Optional 4-int UUID of the shooter (`Owner` NBT tag).
+    pub owner: Option<[i32; 4]>,
+    /// Whether the arrow is currently embedded in a block (`inGround`).
+    pub in_ground: bool,
+    /// Canonical descriptor of the block state the arrow is embedded in (`inBlockState`).
+    pub last_state: Option<String>,
+    /// Ticks spent embedded in ground (`life`; despawns at 1200).
+    pub life: u32,
+    /// Total ticks existed (`Entity.tickCount`, feeds `ProjectileUtil.computeMargin`).
+    pub tick_count: u32,
+    /// `pickup` byte (`0` = disallowed, `1` = allowed, `2` = creative only).
+    pub pickup: u8,
+    /// `damage` double (default `2.0`).
+    pub damage: f64,
+    /// `LeftOwner` flag.
+    pub left_owner: bool,
+    /// Marked for removal at end of tick.
+    pub removed: bool,
+}
+
+impl ArrowState {
+    /// `EntityType.ARROW`: `0.5f × 0.5f`.
+    pub fn aabb(&self) -> ([f64; 3], [f64; 3]) {
+        let half = f64::from(0.5_f32) * 0.5;
+        let h = f64::from(0.5_f32);
+        (
+            [self.pos[0] - half, self.pos[1], self.pos[2] - half],
+            [self.pos[0] + half, self.pos[1] + h, self.pos[2] + half],
+        )
+    }
+}
+
+/// Live `minecraft:breeze_wind_charge` or `minecraft:wind_charge` projectile state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindChargeState {
+    /// Trace-stable entity id.
+    pub id: u32,
+    /// Registry id (`minecraft:breeze_wind_charge` or `minecraft:wind_charge`).
+    pub kind: String,
+    /// Position in structure-local coordinates.
+    pub pos: [f64; 3],
+    /// Velocity in blocks/tick.
+    pub vel: [f64; 3],
+    /// `AbstractHurtingProjectile.accelerationPower` (`0.0` initially for wind
+    /// charges; becomes `0.1` upon attack deflection via `onDeflection(true)`).
+    pub acceleration_power: f64,
+    /// Optional 4-int UUID of the current owner (updated on `AIM_DEFLECT`).
+    pub owner: Option<[i32; 4]>,
+    /// Entity id of the shooter (e.g. the Breeze that fired it) so it does not
+    /// collide with its own shooter before leaving.
+    pub shooter_entity_id: Option<u32>,
+    /// Ticks existed (`Entity.tickCount`).
+    pub tick_count: u32,
+    /// Whether this wind charge was already deflected by a projectile.
+    pub deflected: bool,
+    /// Marked for removal at end of tick.
+    pub removed: bool,
+}
+
+impl WindChargeState {
+    /// Exact `AbstractWindCharge.makeBoundingBox(pos)`:
+    /// `width = 0.3125f`, `height = 0.3125f`, `y0 = pos.y - 0.15f`.
+    pub fn aabb(&self) -> ([f64; 3], [f64; 3]) {
+        let half = f64::from(0.3125_f32 / 2.0_f32);
+        let h = f64::from(0.3125_f32);
+        let y0 = self.pos[1] - f64::from(0.15_f32);
+        (
+            [self.pos[0] - half, y0, self.pos[2] - half],
+            [self.pos[0] + half, y0 + h, self.pos[2] + half],
+        )
+    }
+
+    /// Explosion radius (`BreezeWindCharge = 3.0f`, `WindCharge = 1.2f`).
+    pub fn explosion_radius(&self) -> f64 {
+        if self.kind == "minecraft:breeze_wind_charge" {
+            3.0
+        } else {
+            f64::from(1.2_f32)
+        }
+    }
+}
+
+/// Phase of a mounted Breeze's vanilla `Shoot` / `ShootWhenStuck` AI cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BreezeShootPhase {
+    /// Waiting for cooldown (`BREEZE_SHOOT_COOLDOWN`, 10 ticks).
+    Cooldown(u32),
+    /// Inhaling / charging (`BREEZE_SHOOT_CHARGING`, 15 ticks).
+    Charging(u32),
+    /// Recovering after firing (`BREEZE_SHOOT_RECOVERING`, 4 ticks).
+    Recovering(u32),
+}
+
+/// Per-Breeze AI state for mounted `minecraft:breeze` entities.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BreezeAiState {
+    /// Remaining `minecraft:breeze_shoot` memory TTL (refreshed to 60 by `ShootWhenStuck` while riding).
+    pub shoot_memory_ttl: u32,
+    /// Current shoot state machine phase.
+    pub phase: BreezeShootPhase,
+}
+
+impl Default for BreezeAiState {
+    fn default() -> Self {
+        Self {
+            shoot_memory_ttl: 60,
+            // Start charging immediately when `breeze_shoot` memory is present.
+            phase: BreezeShootPhase::Charging(15),
+        }
+    }
+}
+
+/// `Breeze.getFiringYPosition()` = `y + 1.77f / 2.0f + 0.3f`.
+#[inline]
+pub fn breeze_firing_y(breeze_y: f64) -> f64 {
+    breeze_y + f64::from(1.77_f32 / 2.0_f32) + f64::from(0.3_f32)
+}
+
+/// `ProjectileUtil.computeMargin(entity)`:
+/// `max(0.0f, min(0.3f, (tickCount - 2) / 20.0f))`.
+#[inline]
+pub fn compute_projectile_margin(tick_count: u32) -> f64 {
+    let raw = ((tick_count as i32 - 2) as f32) / 20.0_f32;
+    f64::from(raw.clamp(0.0_f32, 0.3_f32))
+}
+
+/// Exact `TargetBlock.getRedstoneStrength(hit, hitLocation)` (`1..=15`).
+pub fn target_redstone_strength(hit_loc: [f64; 3], face: Dir) -> u8 {
+    let fx = (hit_loc[0] - hit_loc[0].floor() - 0.5).abs();
+    let fy = (hit_loc[1] - hit_loc[1].floor() - 0.5).abs();
+    let fz = (hit_loc[2] - hit_loc[2].floor() - 0.5).abs();
+    let max_dev = match face.axis() {
+        1 => fx.max(fz),
+        2 => fx.max(fy),
+        _ => fy.max(fz),
+    };
+    let normalized = ((0.5 - max_dev) / 0.5).clamp(0.0, 1.0);
+    ((15.0 * normalized).ceil() as i32).max(1) as u8
+}
+
+/// A hit against a block along a ray segment.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlockRayHit {
+    /// Grid cell of the hit block.
+    pub block_pos: Pos,
+    /// Exact world-space impact coordinates.
+    pub hit_loc: [f64; 3],
+    /// Face normal direction of the struck surface.
+    pub face: Dir,
+    /// Normalized ray parameter `t ∈ [0.0, 1.0]`.
+    pub t: f64,
+}
+
+/// Exact vanilla `AABB.clip(from, to)` slab intersection.
+///
+/// Returns `Some((t, hit_pos, face))` for the earliest entry in `[0.0, 1.0]`.
+/// Returns `None` if `from` is strictly inside the box or the segment misses.
+pub fn aabb_clip(
+    min: [f64; 3],
+    max: [f64; 3],
+    from: [f64; 3],
+    to: [f64; 3],
+) -> Option<(f64, [f64; 3], Dir)> {
+    let dx = to[0] - from[0];
+    let dy = to[1] - from[1];
+    let dz = to[2] - from[2];
+    let mut best_t = 1.0_f64;
+    let mut best_face: Option<Dir> = None;
+
+    const EPS: f64 = 1.0e-7;
+
+    // X faces
+    if dx > EPS {
+        check_face(
+            min[0], from[0], dx, from[1], dy, from[2], dz, min[1], max[1], min[2], max[2],
+            Dir::West, &mut best_t, &mut best_face,
+        );
+    } else if dx < -EPS {
+        check_face(
+            max[0], from[0], dx, from[1], dy, from[2], dz, min[1], max[1], min[2], max[2],
+            Dir::East, &mut best_t, &mut best_face,
+        );
+    }
+    // Y faces
+    if dy > EPS {
+        check_face(
+            min[1], from[1], dy, from[0], dx, from[2], dz, min[0], max[0], min[2], max[2],
+            Dir::Down, &mut best_t, &mut best_face,
+        );
+    } else if dy < -EPS {
+        check_face(
+            max[1], from[1], dy, from[0], dx, from[2], dz, min[0], max[0], min[2], max[2],
+            Dir::Up, &mut best_t, &mut best_face,
+        );
+    }
+    // Z faces
+    if dz > EPS {
+        check_face(
+            min[2], from[2], dz, from[0], dx, from[1], dy, min[0], max[0], min[1], max[1],
+            Dir::North, &mut best_t, &mut best_face,
+        );
+    } else if dz < -EPS {
+        check_face(
+            max[2], from[2], dz, from[0], dx, from[1], dy, min[0], max[0], min[1], max[1],
+            Dir::South, &mut best_t, &mut best_face,
+        );
+    }
+
+    best_face.map(|face| {
+        let hit = [
+            from[0] + best_t * dx,
+            from[1] + best_t * dy,
+            from[2] + best_t * dz,
+        ];
+        (best_t, hit, face)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn check_face(
+    plane: f64,
+    start_a: f64,
+    delta_a: f64,
+    start_b: f64,
+    delta_b: f64,
+    start_c: f64,
+    delta_c: f64,
+    min_b: f64,
+    max_b: f64,
+    min_c: f64,
+    max_c: f64,
+    face: Dir,
+    best_t: &mut f64,
+    best_face: &mut Option<Dir>,
+) {
+    let t = (plane - start_a) / delta_a;
+    if t >= 0.0 && t < *best_t {
+        let b = start_b + t * delta_b;
+        let c = start_c + t * delta_c;
+        const TOL: f64 = 1.0e-7;
+        if b >= min_b - TOL && b <= max_b + TOL && c >= min_c - TOL && c <= max_c + TOL {
+            *best_t = t;
+            *best_face = Some(face);
+        }
+    }
+}
+
+/// Whether point `p` lies inside half-open `[min, max)`.
+#[inline]
+pub fn aabb_contains(min: [f64; 3], max: [f64; 3], p: [f64; 3]) -> bool {
+    p[0] >= min[0]
+        && p[0] < max[0]
+        && p[1] >= min[1]
+        && p[1] < max[1]
+        && p[2] >= min[2]
+        && p[2] < max[2]
+}
+
+/// Whether two open axis-aligned bounding boxes overlap.
+#[inline]
+pub fn aabb_intersects(
+    a_min: [f64; 3],
+    a_max: [f64; 3],
+    b_min: [f64; 3],
+    b_max: [f64; 3],
+) -> bool {
+    a_min[0] < b_max[0]
+        && a_max[0] > b_min[0]
+        && a_min[1] < b_max[1]
+        && a_max[1] > b_min[1]
+        && a_min[2] < b_max[2]
+        && a_max[2] > b_min[2]
+}
+
+/// Expand an AABB outward by `d` along all three axes.
+#[inline]
+pub fn aabb_inflate(min: [f64; 3], max: [f64; 3], d: f64) -> ([f64; 3], [f64; 3]) {
+    (
+        [min[0] - d, min[1] - d, min[2] - d],
+        [max[0] + d, max[1] + d, max[2] + d],
+    )
+}
+
+/// Geometric center of an AABB.
+#[inline]
+pub fn aabb_center(min: [f64; 3], max: [f64; 3]) -> [f64; 3] {
+    [
+        (min[0] + max[0]) * 0.5,
+        (min[1] + max[1]) * 0.5,
+        (min[2] + max[2]) * 0.5,
+    ]
+}
+
+/// Squared Euclidean distance between two 3D points.
+#[inline]
+pub fn dist_sqr(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    dx * dx + dy * dy + dz * dz
+}
+
+/// Local collision boxes (`0..1`) for a block state under `ClipContext.Block.COLLIDER`.
+pub fn block_collider_boxes(
+    state: StateId,
+    registry: &StateRegistry,
+    solidity: &[bool],
+) -> smallvec::SmallVec<[([f64; 3], [f64; 3]); 2]> {
+    let mut out = smallvec::SmallVec::new();
+    if state == StateId::AIR {
+        return out;
+    }
+    let Some(desc) = registry.descriptor(state) else {
+        return out;
+    };
+    let d = crate::vanilla::Descriptor::parse(desc);
+    let name = d.name.as_str();
+
+    // Non-collidable blocks for projectiles.
+    if matches!(
+        name,
+        "minecraft:air"
+            | "minecraft:cave_air"
+            | "minecraft:void_air"
+            | "minecraft:water"
+            | "minecraft:lava"
+            | "minecraft:bubble_column"
+            | "minecraft:redstone_wire"
+            | "minecraft:redstone_torch"
+            | "minecraft:redstone_wall_torch"
+            | "minecraft:torch"
+            | "minecraft:wall_torch"
+            | "minecraft:soul_torch"
+            | "minecraft:soul_wall_torch"
+            | "minecraft:lever"
+            | "minecraft:tripwire"
+            | "minecraft:tripwire_hook"
+            | "minecraft:rail"
+            | "minecraft:powered_rail"
+            | "minecraft:detector_rail"
+            | "minecraft:activator_rail"
+            | "minecraft:scaffolding"
+            | "minecraft:cobweb"
+            | "minecraft:light"
+    ) || name.ends_with("_button")
+        || name.ends_with("_pressure_plate")
+        || name.ends_with("_sign")
+        || name.ends_with("_banner")
+    {
+        return out;
+    }
+
+    // Trapdoors (exact vanilla 3/16 thickness).
+    if name.ends_with("_trapdoor") {
+        let open = d.get("open") == Some("true");
+        let bx = if open {
+            match d.get("facing") {
+                Some("north") => ([0.0, 0.0, 13.0 / 16.0], [1.0, 1.0, 1.0]),
+                Some("south") => ([0.0, 0.0, 0.0], [1.0, 1.0, 3.0 / 16.0]),
+                Some("west") => ([13.0 / 16.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
+                Some("east") => ([0.0, 0.0, 0.0], [3.0 / 16.0, 1.0, 1.0]),
+                _ => ([0.0, 0.0, 13.0 / 16.0], [1.0, 1.0, 1.0]),
+            }
+        } else if d.get("half") == Some("top") {
+            ([0.0, 13.0 / 16.0, 0.0], [1.0, 1.0, 1.0])
+        } else {
+            ([0.0, 0.0, 0.0], [1.0, 3.0 / 16.0, 1.0])
+        };
+        out.push(bx);
+        return out;
+    }
+
+    // Diodes (2/16 slab).
+    if matches!(name, "minecraft:repeater" | "minecraft:comparator") {
+        out.push(([0.0, 0.0, 0.0], [1.0, 0.125, 1.0]));
+        return out;
+    }
+
+    // Walls (post + side connections, 1.5 blocks tall for collision).
+    if name.ends_with("_wall") {
+        let mut min_x: f64 = 0.25;
+        let mut max_x: f64 = 0.75;
+        let mut min_z: f64 = 0.25;
+        let mut max_z: f64 = 0.75;
+        if d.get("west").is_some_and(|v| v != "none") {
+            min_x = 0.0;
+        }
+        if d.get("east").is_some_and(|v| v != "none") {
+            max_x = 1.0;
+        }
+        if d.get("north").is_some_and(|v| v != "none") {
+            min_z = 0.0;
+        }
+        if d.get("south").is_some_and(|v| v != "none") {
+            max_z = 1.0;
+        }
+        out.push(([min_x, 0.0, min_z], [max_x, 1.5, max_z]));
+        return out;
+    }
+
+    // Slabs.
+    if name.ends_with("_slab") {
+        let bx = match d.get("type") {
+            Some("top") => ([0.0, 0.5, 0.0], [1.0, 1.0, 1.0]),
+            Some("double") => ([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
+            _ => ([0.0, 0.0, 0.0], [1.0, 0.5, 1.0]),
+        };
+        out.push(bx);
+        return out;
+    }
+
+    // Stairs (base slab + top step).
+    if name.ends_with("_stairs") {
+        let top = d.get("half") == Some("top");
+        if top {
+            out.push(([0.0, 0.5, 0.0], [1.0, 1.0, 1.0]));
+        } else {
+            out.push(([0.0, 0.0, 0.0], [1.0, 0.5, 1.0]));
+        }
+        let (y0, y1) = if top { (0.0, 0.5) } else { (0.5, 1.0) };
+        let step = match d.get("facing") {
+            Some("north") => ([0.0, y0, 0.0], [1.0, y1, 0.5]),
+            Some("south") => ([0.0, y0, 0.5], [1.0, y1, 1.0]),
+            Some("west") => ([0.0, y0, 0.0], [0.5, y1, 1.0]),
+            Some("east") => ([0.5, y0, 0.0], [1.0, y1, 1.0]),
+            _ => ([0.0, y0, 0.0], [1.0, y1, 0.5]),
+        };
+        out.push(step);
+        return out;
+    }
+
+    // Player head / skulls (floor 8×8×8 centered).
+    if name.ends_with("_head") || name.ends_with("_skull") {
+        out.push(([0.25, 0.0, 0.25], [0.75, 0.5, 0.75]));
+        return out;
+    }
+
+    // Sea pickles (small floor cluster).
+    if name == "minecraft:sea_pickle" {
+        let pickles = d.get("pickles").and_then(|v| v.parse::<u8>().ok()).unwrap_or(1);
+        let bx = match pickles {
+            1 => ([6.0 / 16.0, 0.0, 6.0 / 16.0], [10.0 / 16.0, 6.0 / 16.0, 10.0 / 16.0]),
+            2 => ([3.0 / 16.0, 0.0, 3.0 / 16.0], [13.0 / 16.0, 6.0 / 16.0, 13.0 / 16.0]),
+            3 => ([2.0 / 16.0, 0.0, 2.0 / 16.0], [14.0 / 16.0, 6.0 / 16.0, 14.0 / 16.0]),
+            _ => ([2.0 / 16.0, 0.0, 2.0 / 16.0], [14.0 / 16.0, 7.0 / 16.0, 14.0 / 16.0]),
+        };
+        out.push(bx);
+        return out;
+    }
+
+    // Grindstone (approximate vanilla wheel bounding box).
+    if name == "minecraft:grindstone" {
+        let bx = match (d.get("face"), d.get("facing")) {
+            (Some("wall"), Some("south")) => ([0.25, 0.125, 0.0], [0.75, 0.875, 0.75]),
+            (Some("wall"), Some("north")) => ([0.25, 0.125, 0.25], [0.75, 0.875, 1.0]),
+            (Some("wall"), Some("east")) => ([0.0, 0.125, 0.25], [0.75, 0.875, 0.75]),
+            (Some("wall"), Some("west")) => ([0.25, 0.125, 0.25], [1.0, 0.875, 0.75]),
+            _ => ([0.25, 0.0, 0.25], [0.75, 1.0, 0.75]),
+        };
+        out.push(bx);
+        return out;
+    }
+
+    // Soul sand (14/16).
+    if name == "minecraft:soul_sand" {
+        out.push(([0.0, 0.0, 0.0], [1.0, 14.0 / 16.0, 1.0]));
+        return out;
+    }
+
+    // Carpets (1/16).
+    if name.ends_with("_carpet") {
+        out.push(([0.0, 0.0, 0.0], [1.0, 1.0 / 16.0, 1.0]));
+        return out;
+    }
+
+    // Default: full cube if solid in physics table or blockpedia.
+    if solidity.get(state.raw() as usize).copied().unwrap_or(false)
+        || crate::vanilla::is_collision_full_cube(desc)
+    {
+        out.push(([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]));
+    }
+    out
+}
+
+/// Check whether `aabb` has no block collision in `world` (`Level.noCollision(AABB)`).
+pub fn no_block_collision(
+    world: &World,
+    registry: &StateRegistry,
+    solidity: &[bool],
+    min: [f64; 3],
+    max: [f64; 3],
+) -> bool {
+    let x0 = (min[0] - 1.0e-7).floor() as i32;
+    let x1 = (max[0] + 1.0e-7).floor() as i32;
+    let y0 = (min[1] - 1.0e-7).floor() as i32 - 1; // walls can protrude 0.5 above their cell
+    let y1 = (max[1] + 1.0e-7).floor() as i32;
+    let z0 = (min[2] - 1.0e-7).floor() as i32;
+    let z1 = (max[2] + 1.0e-7).floor() as i32;
+    for y in y0..=y1 {
+        for z in z0..=z1 {
+            for x in x0..=x1 {
+                let cell = Pos::new(x, y, z);
+                let state = world.get(cell);
+                if state == StateId::AIR {
+                    continue;
+                }
+                for (bmin, bmax) in block_collider_boxes(state, registry, solidity) {
+                    let wmin = [bmin[0] + f64::from(x), bmin[1] + f64::from(y), bmin[2] + f64::from(z)];
+                    let wmax = [bmax[0] + f64::from(x), bmax[1] + f64::from(y), bmax[2] + f64::from(z)];
+                    if aabb_intersects(min, max, wmin, wmax) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Raycast `[from, to]` against block collision shapes (`Level.clip` with `COLLIDER`).
+pub fn clip_blocks(
+    world: &World,
+    registry: &StateRegistry,
+    solidity: &[bool],
+    from: [f64; 3],
+    to: [f64; 3],
+) -> Option<BlockRayHit> {
+    let min_x = from[0].min(to[0]).floor() as i32;
+    let max_x = from[0].max(to[0]).floor() as i32;
+    let min_y = from[1].min(to[1]).floor() as i32 - 1;
+    let max_y = from[1].max(to[1]).floor() as i32;
+    let min_z = from[2].min(to[2]).floor() as i32;
+    let max_z = from[2].max(to[2]).floor() as i32;
+
+    let mut best: Option<BlockRayHit> = None;
+
+    for y in min_y..=max_y {
+        for z in min_z..=max_z {
+            for x in min_x..=max_x {
+                let cell = Pos::new(x, y, z);
+                let state = world.get(cell);
+                if state == StateId::AIR {
+                    continue;
+                }
+                for (bmin, bmax) in block_collider_boxes(state, registry, solidity) {
+                    let wmin = [bmin[0] + f64::from(x), bmin[1] + f64::from(y), bmin[2] + f64::from(z)];
+                    let wmax = [bmax[0] + f64::from(x), bmax[1] + f64::from(y), bmax[2] + f64::from(z)];
+                    if let Some((t, hit_loc, face)) = aabb_clip(wmin, wmax, from, to) {
+                        if best.is_none_or(|b| t < b.t) {
+                            best = Some(BlockRayHit {
+                                block_pos: cell,
+                                hit_loc,
+                                face,
+                                t,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Exact `ProjectileUtil.getManyEntityHitResult` against a single target AABB
+/// with margin snapping and block occlusion check (MC 26.2/26.3).
+///
+/// Returns `Some(hit_location)` if `[start, end]` hits `target_box` directly or
+/// via its `margin`-inflated shell (with unobstructed line of sight from shell
+/// hit to box center).
+pub fn clip_entity_with_margin(
+    world: &World,
+    registry: &StateRegistry,
+    solidity: &[bool],
+    target_min: [f64; 3],
+    target_max: [f64; 3],
+    start: [f64; 3],
+    end: [f64; 3],
+    margin: f64,
+    include_inside: bool,
+    snap_to_hitbox: bool,
+) -> Option<[f64; 3]> {
+    if include_inside && aabb_contains(target_min, target_max, start) {
+        return Some(start);
+    }
+    if let Some((_, hit, _)) = aabb_clip(target_min, target_max, start, end) {
+        return Some(hit);
+    }
+    if margin <= 0.0 {
+        return None;
+    }
+    let (imin, imax) = aabb_inflate(target_min, target_max, margin);
+    let clip_pos = if aabb_contains(imin, imax, start) {
+        start
+    } else {
+        aabb_clip(imin, imax, start, end)?.1
+    };
+    let mut center = aabb_center(target_min, target_max);
+    if let Some(block_hit) = clip_blocks(world, registry, solidity, clip_pos, center) {
+        center = block_hit.hit_loc;
+    }
+    if aabb_contains(target_min, target_max, clip_pos) {
+        return Some(clip_pos);
+    }
+    let (_, snapped, _) = aabb_clip(target_min, target_max, clip_pos, center)?;
+    Some(if snap_to_hitbox { snapped } else { clip_pos })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vanilla_view_vector_cardinal_directions() {
+        let south = vanilla_view_vector(0.0, 0.0);
+        assert!(south[0].abs() < 1e-4 && south[1].abs() < 1e-4 && (south[2] - 1.0).abs() < 1e-4);
+
+        let north = vanilla_view_vector(0.0, 180.0);
+        assert!(north[0].abs() < 1e-4 && north[1].abs() < 1e-4 && (north[2] + 1.0).abs() < 1e-4);
+
+        let west = vanilla_view_vector(0.0, 90.0);
+        assert!((west[0] + 1.0).abs() < 1e-4 && west[1].abs() < 1e-4 && west[2].abs() < 1e-4);
+
+        let east = vanilla_view_vector(0.0, -90.0);
+        assert!((east[0] - 1.0).abs() < 1e-4 && east[1].abs() < 1e-4 && east[2].abs() < 1e-4);
+
+        let up = vanilla_view_vector(-90.0, 0.0);
+        assert!(up[0].abs() < 1e-4 && (up[1] - 1.0).abs() < 1e-4 && up[2].abs() < 1e-4);
+
+        let down = vanilla_view_vector(90.0, 0.0);
+        assert!(down[0].abs() < 1e-4 && (down[1] + 1.0).abs() < 1e-4 && down[2].abs() < 1e-4);
+    }
+
+    #[test]
+    fn target_block_redstone_strength_bullseye_and_edge() {
+        assert_eq!(target_redstone_strength([5.5, 3.5, 2.0], Dir::South), 15);
+        assert_eq!(target_redstone_strength([5.01, 3.5, 2.0], Dir::South), 1);
+        assert_eq!(target_redstone_strength([5.5, 3.99, 2.0], Dir::South), 1);
+        assert_eq!(target_redstone_strength([5.25, 3.5, 2.0], Dir::South), 8);
+    }
+
+    #[test]
+    fn projectile_margin_ramps_from_tick_2_to_0_3() {
+        assert_eq!(compute_projectile_margin(0), 0.0);
+        assert_eq!(compute_projectile_margin(2), 0.0);
+        assert!((compute_projectile_margin(5) - 0.15).abs() < 1e-6);
+        assert!((compute_projectile_margin(8) - f64::from(0.3_f32)).abs() < 1e-7);
+        assert!((compute_projectile_margin(100) - f64::from(0.3_f32)).abs() < 1e-7);
+    }
+
+    #[test]
+    fn wind_charge_hitbox_has_exact_downward_0_15_offset() {
+        let wc = WindChargeState {
+            id: 1,
+            kind: "minecraft:breeze_wind_charge".into(),
+            pos: [1.0, 5.0, 2.0],
+            vel: [0.0; 3],
+            acceleration_power: 0.0,
+            owner: None,
+            shooter_entity_id: None,
+            tick_count: 0,
+            deflected: false,
+            removed: false,
+        };
+        let (min, max) = wc.aabb();
+        assert_eq!(min[1], 5.0 - f64::from(0.15_f32));
+        assert_eq!(max[1], 5.0 - f64::from(0.15_f32) + f64::from(0.3125_f32));
+        assert_eq!(max[0] - min[0], f64::from(0.3125_f32));
+    }
+}

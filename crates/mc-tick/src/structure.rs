@@ -128,6 +128,10 @@ pub enum SpawnedEntity {
     /// An entity the engine models as a frozen hitbox and nothing more:
     /// fireballs, villagers, blazes, boats, armor stands.
     Body(SpawnedBody),
+    /// An authored `minecraft:arrow` projectile (retaining `Owner` UUID and ground embed state).
+    Arrow(SpawnedArrow),
+    /// An authored `minecraft:breeze_wind_charge` or `minecraft:wind_charge` projectile.
+    WindCharge(SpawnedWindCharge),
 }
 
 impl SpawnedEntity {
@@ -138,8 +142,48 @@ impl SpawnedEntity {
             Self::Minecart(cart) => &cart.kind,
             Self::FurnaceMinecart(_) => "minecraft:furnace_minecart",
             Self::Body(body) => &body.kind,
+            Self::Arrow(_) => "minecraft:arrow",
+            Self::WindCharge(wc) => &wc.kind,
         }
     }
+}
+
+/// An authored `minecraft:arrow` projectile.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpawnedArrow {
+    /// Spawn position in structure-local coordinates.
+    pub pos: [f64; 3],
+    /// Initial velocity.
+    pub motion: [f64; 3],
+    /// `Owner` 4-int UUID array (links the arrow to a player for `AIM_DEFLECT`).
+    pub owner: Option<[i32; 4]>,
+    /// `inGround` flag.
+    pub in_ground: bool,
+    /// Canonical descriptor of `inBlockState` when embedded.
+    pub in_block_state: Option<String>,
+    /// `life` despawn counter (`0..1200`).
+    pub life: u32,
+    /// `pickup` byte (`0` = disallowed, `1` = allowed, `2` = creative only).
+    pub pickup: u8,
+    /// `damage` double (default `2.0`).
+    pub damage: f64,
+    /// `LeftOwner` flag.
+    pub left_owner: bool,
+}
+
+/// An authored `minecraft:breeze_wind_charge` or `minecraft:wind_charge`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpawnedWindCharge {
+    /// Registry id (`minecraft:breeze_wind_charge` or `minecraft:wind_charge`).
+    pub kind: String,
+    /// Spawn position in structure-local coordinates.
+    pub pos: [f64; 3],
+    /// Initial velocity.
+    pub motion: [f64; 3],
+    /// `acceleration_power` (default `0.0` for wind charges).
+    pub acceleration_power: f64,
+    /// Optional `Owner` 4-int UUID array.
+    pub owner: Option<[i32; 4]>,
 }
 
 /// An authored minecart.
@@ -1164,6 +1208,14 @@ impl<'a> Parser<'a> {
         let mut entity_id = String::new();
         let mut passengers: Vec<SpawnedEntity> = Vec::new();
         let mut leashed = false;
+        let mut owner: Option<[i32; 4]> = None;
+        let mut in_ground = false;
+        let mut in_block_state: Option<String> = None;
+        let mut life = 0u32;
+        let mut pickup = 0u8;
+        let mut damage = 2.0f64;
+        let mut left_owner = false;
+        let mut acceleration_power = 0.0f64;
         loop {
             if self.peek() == Some(b'}') {
                 self.at += 1;
@@ -1199,6 +1251,20 @@ impl<'a> Parser<'a> {
                                 }
                             }
                             "OnGround" => on_ground = self.boolean()?,
+                            "Owner" => owner = Some(self.int_array_exact::<4>()?),
+                            "inGround" => in_ground = self.boolean()?,
+                            "inBlockState" => {
+                                in_block_state = if self.peek() == Some(b'{') {
+                                    Some(self.palette_entry()?)
+                                } else {
+                                    Some(self.string()?)
+                                };
+                            }
+                            "life" => life = self.int()?.max(0) as u32,
+                            "pickup" => pickup = self.int()?.clamp(0, 255) as u8,
+                            "damage" => damage = self.float()?,
+                            "LeftOwner" => left_owner = self.boolean()?,
+                            "acceleration_power" => acceleration_power = self.float()?,
                             "Health" => health = self.float()?,
                             "NoGravity" => no_gravity = self.boolean()?,
                             "Marker" | "Small" => nonstandard_stand |= self.boolean()?,
@@ -1357,6 +1423,36 @@ impl<'a> Parser<'a> {
                     passengers,
                 })),
                 None => self.err("entity needs `pos`"),
+            },
+            Some(crate::entity_kind::EntityMotion::Projectile) => match entity_id.as_str() {
+                "minecraft:arrow" => match pos {
+                    Some(pos) => Ok(SpawnedEntity::Arrow(SpawnedArrow {
+                        pos,
+                        motion,
+                        owner,
+                        in_ground,
+                        in_block_state,
+                        life,
+                        pickup,
+                        damage,
+                        left_owner,
+                    })),
+                    None => self.err("arrow entity needs `pos`"),
+                },
+                "minecraft:breeze_wind_charge" | "minecraft:wind_charge" => match pos {
+                    Some(pos) => Ok(SpawnedEntity::WindCharge(SpawnedWindCharge {
+                        kind: entity_id,
+                        pos,
+                        motion,
+                        acceleration_power,
+                        owner,
+                    })),
+                    None => self.err("wind charge entity needs `pos`"),
+                },
+                other => Err(StructureError::UnsupportedEntity {
+                    entity_type: other.to_string(),
+                    offset: self.at,
+                }),
             },
             // The cart classes are the one place a name still decides, and that
             // is not a gap in the registry: the reader has a *representation* for

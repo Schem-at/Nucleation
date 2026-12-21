@@ -50,6 +50,7 @@ pub mod observer;
 pub mod phase;
 pub mod piston;
 pub mod pos;
+pub mod projectiles;
 pub mod redstone;
 pub mod rng;
 pub mod schedule;
@@ -88,6 +89,7 @@ pub use piston::{
     resolve_push, Movability, Piston, PushPlan, Sweep, MAX_PUSH_DEPTH, PISTON_MOVE_TICKS,
     TRIGGER_CONTRACT, TRIGGER_DROP, TRIGGER_EXTEND,
 };
+pub use projectiles::{vanilla_view_vector, ArrowState, VirtualPlayer, WindChargeState};
 pub use pos::{Bounds, Dir, Pos, ALL_DIRS};
 pub use redstone::{RedstoneNetwork, MAX_POWER};
 pub use schedule::{BlockEvent, EventQueue, ScheduledTick, TickPriority, TickQueue};

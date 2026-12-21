@@ -23,6 +23,12 @@ impl Simulation {
         for powder in &self.item_entities.powder {
             self.entity_snapshot.insert(powder.id, (powder.pos, false));
         }
+        for arrow in &self.arrows {
+            self.entity_snapshot.insert(arrow.id, (arrow.pos, false));
+        }
+        for wc in &self.wind_charges {
+            self.entity_snapshot.insert(wc.id, (wc.pos, false));
+        }
     }
 
     /// Discard and disable ordinary recording and its timeline without changing
@@ -224,6 +230,8 @@ impl Simulation {
         if self.item_entities.items.is_empty()
             && self.minecarts.is_empty()
             && self.item_entities.powder.is_empty()
+            && self.arrows.is_empty()
+            && self.wind_charges.is_empty()
             && self.entity_snapshot.is_empty()
         {
             return;
@@ -232,6 +240,8 @@ impl Simulation {
         // of newly spawned entities. The snapshot still holds vanished ids.
         self.item_entities.items.retain(|item| !item.removed);
         self.minecarts.retain(|cart| !cart.removed);
+        self.arrows.retain(|arrow| !arrow.removed);
+        self.wind_charges.retain(|wc| !wc.removed);
         let Some(log) = self.ent_log.as_mut() else {
             return;
         };
@@ -249,7 +259,20 @@ impl Simulation {
         let powder = self.item_entities.powder.iter().map(|p| {
             (p.id, "minecraft:falling_block", p.pos, [0.0, p.vy, 0.0])
         });
-        for (id, kind, pos, velocity) in items.chain(carts).chain(powder) {
+        let arrows = self
+            .arrows
+            .iter()
+            .map(|a| (a.id, "minecraft:arrow", a.pos, a.vel));
+        let wind_charges = self
+            .wind_charges
+            .iter()
+            .map(|wc| (wc.id, wc.kind.as_str(), wc.pos, wc.vel));
+        for (id, kind, pos, velocity) in items
+            .chain(carts)
+            .chain(powder)
+            .chain(arrows)
+            .chain(wind_charges)
+        {
             use std::collections::hash_map::Entry;
             match self.entity_snapshot.entry(id) {
                 Entry::Occupied(mut entry) => {
@@ -311,6 +334,10 @@ impl Simulation {
             minecarts: self.minecarts.clone(),
             bodies: self.bodies.clone(),
             tnts: self.tnts.clone(),
+            arrows: self.arrows.clone(),
+            wind_charges: self.wind_charges.clone(),
+            breeze_ai: self.breeze_ai.clone(),
+            players: self.players.clone(),
         }
     }
 
@@ -354,6 +381,10 @@ impl Simulation {
         self.minecarts = checkpoint.minecarts.clone();
         self.bodies = checkpoint.bodies.clone();
         self.tnts = checkpoint.tnts.clone();
+        self.arrows = checkpoint.arrows.clone();
+        self.wind_charges = checkpoint.wind_charges.clone();
+        self.breeze_ai = checkpoint.breeze_ai.clone();
+        self.players = checkpoint.players.clone();
         // Event emission restarts from the restored state.
         self.entity_snapshot.clear();
         for item in &self.item_entities.items {
@@ -364,6 +395,12 @@ impl Simulation {
         }
         for powder in &self.item_entities.powder {
             self.entity_snapshot.insert(powder.id, (powder.pos, false));
+        }
+        for arrow in &self.arrows {
+            self.entity_snapshot.insert(arrow.id, (arrow.pos, false));
+        }
+        for wc in &self.wind_charges {
+            self.entity_snapshot.insert(wc.id, (wc.pos, false));
         }
     }
 }

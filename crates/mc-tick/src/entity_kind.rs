@@ -49,6 +49,9 @@ pub enum EntityMotion {
     /// `AbstractMinecart.tick` — rails, slopes, pushes and cart-on-cart
     /// collision. See [`crate::minecart`].
     Minecart,
+    /// Projectiles (`minecraft:arrow`, `minecraft:breeze_wind_charge`,
+    /// `minecraft:wind_charge`). See [`crate::projectiles`].
+    Projectile,
     /// No physics at all: the entity is a hitbox that holds its position.
     ///
     /// Not a simplification for its own sake. The record doors' fireballs are
@@ -69,7 +72,7 @@ pub enum EntityMotion {
 impl EntityMotion {
     /// Whether this kind has physics of its own that run every tick.
     pub fn ticks_physics(self) -> bool {
-        matches!(self, Self::Item | Self::Minecart)
+        matches!(self, Self::Item | Self::Minecart | Self::Projectile)
     }
 }
 

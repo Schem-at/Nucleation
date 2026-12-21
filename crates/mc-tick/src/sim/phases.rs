@@ -144,6 +144,9 @@ impl Simulation {
             || !self.minecarts.is_empty()
             || !self.bodies.is_empty()
             || !self.tnts.is_empty()
+            || !self.arrows.is_empty()
+            || !self.wind_charges.is_empty()
+            || !self.breeze_ai.is_empty()
             || self.refusal().is_some()
         {
             return false;
@@ -1648,6 +1651,9 @@ impl Simulation {
                     && self.item_entities.others.is_empty()
                     && self.bodies.is_empty()
                     && self.tnts.is_empty()
+                    && self.arrows.is_empty()
+                    && self.wind_charges.is_empty()
+                    && self.breeze_ai.is_empty()
                     && self.item_entities.eggs.is_empty()
                     && self.item_entities.powder.is_empty()
                     && self.item_entities.pending_spawns.is_empty()
@@ -1831,6 +1837,7 @@ impl Simulation {
                 // up a mid-tick addition.
                 self.drain_pending_spawns();
                 self.tick_eggs();
+                self.tick_breezes_and_projectiles();
                 if self.refusal().is_some() {
                     return Some(StopReason::Unsupported);
                 }

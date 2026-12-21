@@ -124,6 +124,10 @@ pub(crate) fn legacy_minecart_seat(rider: &str) -> Option<[f64; 3]> {
 /// from the litematic region origin.
 const PALE_OAK_BOAT_SEATS: &[(&str, [f64; 3])] = &[("minecraft:silverfish", [0.0, 0.1875, 0.0])];
 
+/// Measured bamboo chest raft seat in MC 26.3: raft at y=18.1875 carries a
+/// breeze passenger at y=18.6875 (+0.5 exactly).
+const BAMBOO_CHEST_RAFT_SEATS: &[(&str, [f64; 3])] = &[("minecraft:breeze", [0.0, 0.5, 0.0])];
+
 /// Every entity kind this engine models, in one place.
 ///
 /// The entity-side counterpart of [`register_all`]: one row per type, and a
@@ -134,7 +138,7 @@ const PALE_OAK_BOAT_SEATS: &[(&str, [f64; 3])] = &[("minecraft:silverfish", [0.0
 /// cart column of `obstructs_a_cart` is measured in
 /// `tools/gametest/captures/cart_body*.entities.log`.
 pub fn entity_table() -> EntityTable {
-    use crate::entity_kind::EntityMotion::{Frozen, Item, Minecart};
+    use crate::entity_kind::EntityMotion::{Frozen, Item, Minecart, Projectile};
     let mut table = EntityTable::new();
 
     // --- minecarts ----------------------------------------------------------
@@ -314,6 +318,48 @@ pub fn entity_table() -> EntityTable {
         motion: Frozen,
         seats: PALE_OAK_BOAT_SEATS,
     });
+    table.add(EntityKind {
+        name: "minecraft:bamboo_chest_raft",
+        width: 1.375,
+        height: 0.5625,
+        obstructs_a_cart: true,
+        motion: Frozen,
+        seats: BAMBOO_CHEST_RAFT_SEATS,
+    });
+    table.add(EntityKind {
+        name: "minecraft:breeze",
+        width: 0.6_f32 as f64,
+        height: 1.77_f32 as f64,
+        obstructs_a_cart: true,
+        motion: crate::entity_kind::EntityMotion::Passenger,
+        seats: &[],
+    });
+    table.add(EntityKind {
+        name: "minecraft:iron_golem",
+        width: 1.4_f32 as f64,
+        height: 2.7_f32 as f64,
+        obstructs_a_cart: true,
+        motion: Frozen,
+        seats: &[],
+    });
+    table.add(EntityKind {
+        name: "minecraft:arrow",
+        width: 0.5_f32 as f64,
+        height: 0.5_f32 as f64,
+        obstructs_a_cart: false,
+        motion: Projectile,
+        seats: &[],
+    });
+    for name in ["minecraft:breeze_wind_charge", "minecraft:wind_charge"] {
+        table.add(EntityKind {
+            name,
+            width: 0.3125_f32 as f64,
+            height: 0.3125_f32 as f64,
+            obstructs_a_cart: false,
+            motion: Projectile,
+            seats: &[],
+        });
+    }
     // Vanilla 26.2's registry reports `sized(0.4F, 0.3F)`. A furnace cart
     // driven into a no-AI silverfish stops flush at its 0.4f west face, so it
     // participates in the same measured cart-obstacle rule as the other mobs.

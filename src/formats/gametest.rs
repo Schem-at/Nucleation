@@ -364,13 +364,15 @@ fn entities_snbt(schematic: &crate::UniversalSchematic, min: (i32, i32, i32)) ->
         // `mc_tick::structure::SpawnedFurnaceMinecart::yaw`.
         if let Some(V::List(rotation)) = entity.nbt.get("Rotation") {
             if let Some(yaw) = rotation.first().and_then(nbt_number) {
-                // `Rotation` is a float list, so the suffix is `f` — not the
-                // `d` `snbt_double` appends, which the reader rejects outright.
-                let mut text = format!("{yaw}");
-                if !text.contains('.') {
-                    text.push_str(".0");
-                }
-                let _ = write!(out, ", Rotation: [{text}f, 0.0f]");
+                let pitch = rotation.get(1).and_then(nbt_number).unwrap_or(0.0);
+                let fmt_f = |v: f64| {
+                    let mut text = format!("{v}");
+                    if !text.contains('.') && !text.contains('e') && !text.contains('E') {
+                        text.push_str(".0");
+                    }
+                    text
+                };
+                let _ = write!(out, ", Rotation: [{}f, {}f]", fmt_f(yaw), fmt_f(pitch));
             }
         }
         // A leash is mechanism for the one nonzero-motion body pose the tick
@@ -387,6 +389,14 @@ fn entities_snbt(schematic: &crate::UniversalSchematic, min: (i32, i32, i32)) ->
             let _ = write!(out, ", UUID: {}", entity_value_snbt(value));
         }
         for key in [
+            "Owner",
+            "inGround",
+            "inBlockState",
+            "life",
+            "pickup",
+            "damage",
+            "LeftOwner",
+            "acceleration_power",
             "leash",
             "Leash",
             "OnGround",

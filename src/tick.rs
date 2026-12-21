@@ -521,6 +521,12 @@ pub(crate) fn wire_simulation(
                     refused.push(why);
                 }
             },
+            mc_tick::structure::SpawnedEntity::Arrow(arrow) => {
+                sim.spawn_authored_arrow(arrow);
+            }
+            mc_tick::structure::SpawnedEntity::WindCharge(wc) => {
+                sim.spawn_authored_wind_charge(wc);
+            }
         }
     }
     if !refused.is_empty() {

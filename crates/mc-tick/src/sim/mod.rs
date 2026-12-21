@@ -299,6 +299,10 @@ pub struct Checkpoint {
     minecarts: Vec<crate::minecart::MinecartState>,
     tnts: Vec<crate::explosion::PrimedTnt>,
     bodies: Vec<crate::entity::EntityInstance>,
+    arrows: Vec<crate::projectiles::ArrowState>,
+    wind_charges: Vec<crate::projectiles::WindChargeState>,
+    breeze_ai: std::collections::HashMap<u32, crate::projectiles::BreezeAiState>,
+    players: std::collections::HashMap<[i32; 4], crate::projectiles::VirtualPlayer>,
 }
 
 /// A controllable, deterministic simulation of a bounded region.
@@ -387,6 +391,10 @@ pub struct Simulation {
     /// standing bodies before passengers, because that is the order the
     /// entity-box view was built in and a trace reads the same way.
     bodies: Vec<crate::entity::EntityInstance>,
+    arrows: Vec<crate::projectiles::ArrowState>,
+    wind_charges: Vec<crate::projectiles::WindChargeState>,
+    breeze_ai: std::collections::HashMap<u32, crate::projectiles::BreezeAiState>,
+    players: std::collections::HashMap<[i32; 4], crate::projectiles::VirtualPlayer>,
     /// Which version's `Entity.load` Motion handling the authored spawns run
     /// under. See [`crate::motion`] — it decides whether a nan cart exists.
     motion_semantics: crate::motion::MotionSemantics,
@@ -535,6 +543,10 @@ impl Simulation {
             minecarts: Vec::new(),
             tnts: Vec::new(),
             bodies: Vec::new(),
+            arrows: Vec::new(),
+            wind_charges: Vec::new(),
+            breeze_ai: std::collections::HashMap::new(),
+            players: std::collections::HashMap::new(),
         };
         Self {
             block_entities: std::collections::HashSet::new(),
@@ -572,6 +584,10 @@ impl Simulation {
             minecarts: Vec::new(),
             tnts: Vec::new(),
             bodies: Vec::new(),
+            arrows: Vec::new(),
+            wind_charges: Vec::new(),
+            breeze_ai: std::collections::HashMap::new(),
+            players: std::collections::HashMap::new(),
             motion_semantics: crate::motion::MotionSemantics::default(),
             data_version: None,
             experimental_minecarts: false,

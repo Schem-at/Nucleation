@@ -359,6 +359,12 @@ pub fn try_build_sim(
                         .map_err(|e| format!("{label}: {e}"))?;
                 }
             }
+            mc_tick::structure::SpawnedEntity::Arrow(arrow) => {
+                sim.spawn_authored_arrow(arrow);
+            }
+            mc_tick::structure::SpawnedEntity::WindCharge(wc) => {
+                sim.spawn_authored_wind_charge(wc);
+            }
         }
     }
     sim.bind_creaking_hearts(structure)

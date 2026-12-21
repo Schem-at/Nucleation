@@ -818,7 +818,17 @@ fn simulate(
                     .expect("furnace cart spawn");
             }
             mc_tick::structure::SpawnedEntity::Body(body) => {
-                sim.spawn_authored_body(body).expect("body spawn");
+                let vehicle = sim.spawn_authored_body(body).expect("body spawn");
+                for rider in &body.passengers {
+                    sim.spawn_authored_rider(vehicle, rider)
+                        .expect("rider spawn");
+                }
+            }
+            mc_tick::structure::SpawnedEntity::Arrow(arrow) => {
+                sim.spawn_authored_arrow(arrow);
+            }
+            mc_tick::structure::SpawnedEntity::WindCharge(wc) => {
+                sim.spawn_authored_wind_charge(wc);
             }
         }
     }

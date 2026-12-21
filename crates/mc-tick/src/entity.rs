@@ -184,7 +184,10 @@ pub fn blocks_a_cart(kind: &str) -> Option<bool> {
 pub fn hard_collides(kind: &str) -> bool {
     matches!(
         kind,
-        "minecraft:oak_boat" | "minecraft:pale_oak_boat" | "minecraft:shulker"
+        "minecraft:oak_boat"
+            | "minecraft:pale_oak_boat"
+            | "minecraft:bamboo_chest_raft"
+            | "minecraft:shulker"
     )
 }
 
@@ -492,7 +495,10 @@ mod hitbox_tests {
             );
             assert_eq!(
                 row.motion().ticks_physics(),
-                matches!(row.motion(), EntityMotion::Item | EntityMotion::Minecart),
+                matches!(
+                    row.motion(),
+                    EntityMotion::Item | EntityMotion::Minecart | EntityMotion::Projectile
+                ),
                 "{kind}: a frozen body is the one that is never ticked"
             );
             // A seat is only meaningful on something that can carry a rider, and
@@ -501,6 +507,7 @@ mod hitbox_tests {
                 row.carries_passengers(),
                 row.seat_for("minecraft:blaze").is_some()
                     || row.seat_for("minecraft:silverfish").is_some()
+                    || row.seat_for("minecraft:breeze").is_some()
             );
             assert_eq!(
                 row.seat_for("minecraft:creeper"),

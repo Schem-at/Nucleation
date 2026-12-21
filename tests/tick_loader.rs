@@ -146,3 +146,152 @@ fn native_budget_checks_the_padded_world_before_allocating_it() {
     );
     assert!(matches!(result, Err(LoadError::Volume(detail)) if detail.contains("padded")));
 }
+
+#[test]
+fn arrow_owner_uuid_survives_schem_to_sim_and_redirects_breeze_wind_charge() {
+    use nucleation::formats::schematic::{from_schematic as parse_schem, to_schematic};
+    use nucleation::NbtValue;
+    use std::collections::HashMap;
+
+    // Minimal self-contained Breeze + Arrow + Target Wall eye-tracker:
+    // - Breeze in bamboo_chest_raft at (10.5, 5.1875, 10.5) -> breeze at (10.5, 5.6875, 10.5),
+    //   firing Y = 5.6875 + 1.77f/2 + 0.3f = 6.8725.
+    // - Iron golem 10 blocks west at (0.5, 5.0, 10.5).
+    // - Arrow owned by player UUID [11, 22, 33, 44] resting on an iron trapdoor at (10, 6, 11)
+    //   right beside the firing point at (10.5, 6.9999, 10.72) (within 0.3 margin).
+    // - 5x5 target wall 10 blocks north at z = 0, x = 8..=12, y = 5..=9.
+    let mut schem = UniversalSchematic::new("eye_tracker_unit".into());
+    schem.metadata.source_data_version = Some(5023);
+    let stone = BlockState::new("minecraft:stone");
+    let target = BlockState::from_block_string("minecraft:target[power=0]").unwrap();
+    schem.set_block(0, 4, 10, &stone);
+    schem.set_block(10, 4, 10, &stone);
+    for y in 5..=9 {
+        for x in 8..=12 {
+            schem.set_block(x, y, 0, &target);
+        }
+    }
+    let trapdoor = BlockState::from_block_string(
+        "minecraft:iron_trapdoor[facing=north,half=top,open=false,powered=false,waterlogged=false]",
+    )
+    .unwrap();
+    schem.set_block(10, 6, 11, &trapdoor);
+
+    let mut golem = Entity::new("minecraft:iron_golem".into(), (0.5, 5.0, 10.5));
+    golem.nbt.insert(
+        "Motion".into(),
+        NbtValue::List(vec![
+            NbtValue::Double(0.0),
+            NbtValue::Double(-0.08 * f64::from(0.98_f32)),
+            NbtValue::Double(0.0),
+        ]),
+    );
+    schem.add_entity(golem);
+
+    // Bamboo chest raft carrying Breeze (exact Chamber 3 relative offset:
+    // raft/breeze at z=10.8125, trapdoor at (10, 6, 11), arrow at z=11.075 -> dz = +0.2625)
+    let mut raft = Entity::new("minecraft:bamboo_chest_raft".into(), (10.5, 5.1875, 10.8125));
+    let mut breeze = HashMap::new();
+    breeze.insert("id".into(), NbtValue::String("minecraft:breeze".into()));
+    breeze.insert(
+        "Pos".into(),
+        NbtValue::List(vec![
+            NbtValue::Double(10.5),
+            NbtValue::Double(5.6875),
+            NbtValue::Double(10.8125),
+        ]),
+    );
+    raft.nbt.insert(
+        "Passengers".into(),
+        NbtValue::List(vec![NbtValue::Compound(breeze)]),
+    );
+    schem.add_entity(raft);
+
+    let owner_uuid = [11, 22, 33, 44];
+    let mut arrow = Entity::new("minecraft:arrow".into(), (10.5, 6.9999, 11.075));
+    arrow
+        .nbt
+        .insert("Owner".into(), NbtValue::IntArray(owner_uuid.to_vec()));
+    arrow.nbt.insert("inGround".into(), NbtValue::Byte(1));
+    arrow.nbt.insert("life".into(), NbtValue::Short(20));
+    let mut in_bs = HashMap::new();
+    in_bs.insert(
+        "id".into(),
+        NbtValue::String("minecraft:iron_trapdoor".into()),
+    );
+    let mut in_props = HashMap::new();
+    in_props.insert("facing".into(), NbtValue::String("north".into()));
+    in_props.insert("half".into(), NbtValue::String("top".into()));
+    in_props.insert("open".into(), NbtValue::String("false".into()));
+    in_props.insert("powered".into(), NbtValue::String("false".into()));
+    in_props.insert("waterlogged".into(), NbtValue::String("false".into()));
+    in_bs.insert("properties".into(), NbtValue::Compound(in_props));
+    arrow
+        .nbt
+        .insert("inBlockState".into(), NbtValue::Compound(in_bs));
+    schem.add_entity(arrow);
+
+    // Round-trip through Sponge v3 `.schem` binary!
+    let bytes = to_schematic(&schem).expect("encode .schem");
+    let roundtripped = parse_schem(&bytes).expect("decode .schem");
+
+    let mut hit_cells = Vec::new();
+    for (yaw, pitch) in [
+        (180.0_f32, 0.0_f32),   // straight north -> center (x=10)
+        (170.0_f32, 0.0_f32),   // slightly west  -> x < 10
+        (-170.0_f32, 0.0_f32),  // slightly east  -> x > 10
+        (180.0_f32, -10.0_f32), // tilted up      -> y > center
+    ] {
+        let mut sim = from_schematic(
+            &roundtripped,
+            TickSettleMode::InWorld,
+            Pos::new(0, 0, 0),
+            &["minecraft:iron_trapdoor[facing=north,half=top,open=true,powered=true,waterlogged=false]"],
+        )
+        .expect("load into sim");
+        assert_eq!(sim.arrows().len(), 1);
+        assert_eq!(sim.arrows()[0].owner, Some(owner_uuid));
+        sim.set_player_look(owner_uuid, yaw, pitch);
+
+        // Breeze finishes charging on tick 15; open trapdoor right before so
+        // the falling arrow intercepts the freshly fired breeze_wind_charge.
+        sim.run(13);
+        let open_td = sim
+            .registry()
+            .get("minecraft:iron_trapdoor[facing=north,half=top,open=true,powered=true,waterlogged=false]")
+            .unwrap();
+        // bb.min = (0, 4, 0) -> trapdoor (10, 6, 11) is local (10, 2, 11)
+        sim.place_block(Pos::new(10, 2, 11), open_td);
+        sim.run(30);
+
+        let mut hit = None;
+        for change in sim.recorded() {
+            let desc = sim.registry().descriptor(change.to).unwrap_or("");
+            if desc.starts_with("minecraft:target[power=") && desc != "minecraft:target[power=0]" {
+                hit = Some((change.pos, desc.to_string()));
+                break;
+            }
+        }
+        let (pos, desc) = hit.unwrap_or_else(|| {
+            panic!(
+                "expected target hit for yaw={yaw}, pitch={pitch}; arrows={:?}, wcs={:?}",
+                sim.arrows(),
+                sim.wind_charges()
+            )
+        });
+        hit_cells.push((yaw, pitch, pos, desc));
+    }
+    assert_eq!(hit_cells[0].2.x, 10, "straight north hits center x: {hit_cells:?}");
+    assert!(
+        hit_cells[1].2.x < hit_cells[0].2.x,
+        "west yaw hits west of center: {hit_cells:?}"
+    );
+    assert!(
+        hit_cells[2].2.x > hit_cells[0].2.x,
+        "east yaw hits east of center: {hit_cells:?}"
+    );
+    assert!(
+        hit_cells[3].2.y > hit_cells[0].2.y,
+        "upward pitch hits higher y: {hit_cells:?}"
+    );
+}
