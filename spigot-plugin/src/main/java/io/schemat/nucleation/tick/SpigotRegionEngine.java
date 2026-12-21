@@ -26,6 +26,7 @@ import net.md_5.bungee.api.ChatMessageType;
 import net.md_5.bungee.api.chat.TextComponent;
 import org.bukkit.Bukkit;
 import org.bukkit.Chunk;
+import org.bukkit.ChunkSnapshot;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.NamespacedKey;
@@ -133,6 +134,8 @@ public final class SpigotRegionEngine {
     private final List<Long> pendingContainerSyncs = new ArrayList<>();
     private final Map<Long, String> lastSyncedContainerDigest = new HashMap<>();
     private final Map<UUID, double[]> lastSyncedPlayerPose = new HashMap<>();
+    private volatile boolean hasOwnedEntities = false;
+    private volatile boolean hasPlayerSensitiveBlocks = false;
     private int lastAnnouncedTier = -1;
     private boolean awaitingAutocompileNotice = false;
 
@@ -209,9 +212,9 @@ public final class SpigotRegionEngine {
                     "Region volume " + vol + " must be between 1 and " + maxVol + " blocks.");
         }
 
-        Map<String, Integer> stateToPalette = new HashMap<>(256);
+        Map<BlockData, Integer> stateToPalette = new HashMap<>(256);
         List<String> palette = new ArrayList<>(256);
-        stateToPalette.put("minecraft:air", 0);
+        stateToPalette.put(Material.AIR.createBlockData(), 0);
         palette.add("minecraft:air");
 
         IntBuffer blocks = new IntBuffer(4096);
@@ -230,6 +233,12 @@ public final class SpigotRegionEngine {
 
         int minCx = haloMinX >> 4, maxCx = haloMaxX >> 4;
         int minCz = haloMinZ >> 4, maxCz = haloMaxZ >> 4;
+        int worldMinY = world.getMinHeight();
+        int worldMaxY = world.getMaxHeight() - 1;
+        int yClampedMin = Math.max(haloMinY, worldMinY);
+        int yClampedMax = Math.min(haloMaxY, worldMaxY);
+        int minSec = (yClampedMin - worldMinY) >> 4;
+        int maxSec = (yClampedMax - worldMinY) >> 4;
 
         for (int cx = minCx; cx <= maxCx; cx++) {
             int xStart = Math.max(haloMinX, cx << 4);
@@ -238,24 +247,35 @@ public final class SpigotRegionEngine {
                 int zStart = Math.max(haloMinZ, cz << 4);
                 int zEnd = Math.min(haloMaxZ, (cz << 4) + 15);
                 Chunk chunk = world.getChunkAt(cx, cz);
+                ChunkSnapshot snap = chunk.getChunkSnapshot(false, false, false);
 
-                for (int wy = haloMinY; wy <= haloMaxY; wy++) {
-                    int ly = wy - oy;
-                    for (int wz = zStart; wz <= zEnd; wz++) {
-                        int lz = wz - oz;
-                        for (int wx = xStart; wx <= xEnd; wx++) {
-                            Block b = world.getBlockAt(wx, wy, wz);
-                            Material mat = b.getType();
-                            if (mat.isAir()) {
-                                continue;
+                // Skip empty 16x16x16 air sections in O(1) and cache BlockData -> palette ID
+                // so BlockData.getAsString() only runs ONCE per unique block state!
+                for (int sec = minSec; sec <= maxSec; sec++) {
+                    if (snap.isSectionEmpty(sec)) {
+                        continue;
+                    }
+                    int secY0 = worldMinY + (sec << 4);
+                    int yStart = Math.max(yClampedMin, secY0);
+                    int yEnd = Math.min(yClampedMax, secY0 + 15);
+                    for (int wy = yStart; wy <= yEnd; wy++) {
+                        int ly = wy - oy;
+                        for (int wz = zStart; wz <= zEnd; wz++) {
+                            int lz = wz - oz;
+                            int szLocal = wz & 15;
+                            for (int wx = xStart; wx <= xEnd; wx++) {
+                                BlockData data = snap.getBlockData(wx & 15, wy, szLocal);
+                                if (data.getMaterial().isAir()) {
+                                    continue;
+                                }
+                                Integer pidx = stateToPalette.get(data);
+                                if (pidx == null) {
+                                    pidx = palette.size();
+                                    stateToPalette.put(data, pidx);
+                                    palette.add(data.getAsString());
+                                }
+                                blocks.add4(wx - ox, ly, lz, pidx);
                             }
-                            String desc = b.getBlockData().getAsString();
-                            int pidx = stateToPalette.computeIfAbsent(desc, k -> {
-                                int id = palette.size();
-                                palette.add(k);
-                                return id;
-                            });
-                            blocks.add4(wx - ox, ly, lz, pidx);
                         }
                     }
                 }
@@ -416,7 +436,27 @@ public final class SpigotRegionEngine {
             }
         }
 
-        return new SpigotRegionEngine(plugin, name, world, box, handle);
+        SpigotRegionEngine engine = new SpigotRegionEngine(plugin, name, world, box, handle);
+        for (String desc : palette) {
+            if (isPlayerSensitiveDesc(desc)) {
+                engine.hasPlayerSensitiveBlocks = true;
+                break;
+            }
+        }
+        for (Entity ent : world.getNearbyEntities(aabb)) {
+            if (ent instanceof AbstractArrow || ent instanceof AbstractWindCharge || ent instanceof Breeze) {
+                engine.hasOwnedEntities = true;
+                break;
+            }
+        }
+        return engine;
+    }
+
+    private static boolean isPlayerSensitiveDesc(String desc) {
+        return desc.contains("pressure_plate")
+                || desc.contains("tripwire")
+                || desc.contains("sculk_sensor")
+                || desc.contains("detector_rail");
     }
 
     // ---- Accessors & settings ----
@@ -782,6 +822,9 @@ public final class SpigotRegionEngine {
         if (box.contains(wx, wy, wz) && isContainerMaterial(newData.getMaterial())) {
             pendingContainerSyncs.add(key);
         }
+        if (!hasPlayerSensitiveBlocks && isPlayerSensitiveDesc(newData.getMaterial().getKey().getKey())) {
+            hasPlayerSensitiveBlocks = true;
+        }
     }
 
     public void syncContainerFromWorld(World world, int wx, int wy, int wz, boolean notifyPlayer) {
@@ -1034,6 +1077,8 @@ public final class SpigotRegionEngine {
 
     private void refreshProbeOverlay(World world) {
         if (activeProbeCount <= 0 || world == null || handle == 0) return;
+        if (!probeOverlay.hasPotentialViewers(world)) return;
+        if (rate > 1 && (serverTickCounter & 1) == 1) return;
         int[] packed = fetchProbesPacked();
         activeProbeCount = packed.length > 0 ? packed[0] : 0;
         probeOverlay.tick(world, packed, name);
@@ -1205,14 +1250,18 @@ public final class SpigotRegionEngine {
     }
 
     private void syncPlayersLocked(World world) {
+        if (!hasOwnedEntities && !hasPlayerSensitiveBlocks) return;
         List<Player> players = world.getPlayers();
         if (players.isEmpty()) {
             lastSyncedPlayerPose.clear();
             return;
         }
-        for (Player player : players) {
-            UUID uuid = player.getUniqueId();
+        IntBox nearbyBox = hasOwnedEntities ? null : box.inflatedBy(48);
+        for (int i = 0, n = players.size(); i < n; i++) {
+            Player player = players.get(i);
             Location loc = player.getLocation();
+            if (nearbyBox != null && !nearbyBox.contains(loc)) continue;
+            UUID uuid = player.getUniqueId();
             double lx = loc.getX() - originX;
             double ly = loc.getY() - originY;
             double lz = loc.getZ() - originZ;
@@ -1228,8 +1277,11 @@ public final class SpigotRegionEngine {
                 lastSyncedPlayerPose.put(uuid, prev);
             }
             prev[0] = lx; prev[1] = ly; prev[2] = lz; prev[3] = yaw; prev[4] = pitch;
-            int[] u = uuidToInts(uuid);
-            NativeTickBridge.nativeSetPlayer(handle, u[0], u[1], u[2], u[3], lx, ly, lz, yaw, pitch);
+            long msb = uuid.getMostSignificantBits();
+            long lsb = uuid.getLeastSignificantBits();
+            NativeTickBridge.nativeSetPlayer(
+                    handle, (int) (msb >>> 32), (int) msb, (int) (lsb >>> 32), (int) lsb,
+                    lx, ly, lz, yaw, pitch);
         }
     }
 
@@ -1306,6 +1358,9 @@ public final class SpigotRegionEngine {
 
         SpigotRegionManager.beginFlush();
         try {
+            Chunk cachedChunk = null;
+            int cachedCx = Integer.MIN_VALUE;
+            int cachedCz = Integer.MIN_VALUE;
             boolean trackActivity = shaderOverlay.isActivityHighlightEnabled();
             int actMinX = Integer.MAX_VALUE, actMinY = Integer.MAX_VALUE, actMinZ = Integer.MAX_VALUE;
             int actMaxX = Integer.MIN_VALUE, actMaxY = Integer.MIN_VALUE, actMaxZ = Integer.MIN_VALUE;
@@ -1333,7 +1388,13 @@ public final class SpigotRegionEngine {
 
                 if (sid < 0 || sid >= paletteCache.size()) continue;
                 int wx = originX + lx, wy = originY + ly, wz = originZ + lz;
-                Block b = world.getBlockAt(wx, wy, wz);
+                int cx = wx >> 4, cz = wz >> 4;
+                if (cx != cachedCx || cz != cachedCz) {
+                    cachedChunk = world.getChunkAt(cx, cz);
+                    cachedCx = cx;
+                    cachedCz = cz;
+                }
+                Block b = cachedChunk.getBlock(wx & 15, wy, wz & 15);
                 BlockData newData = paletteCache.get(sid);
                 b.setBlockData(newData, false);
 
@@ -1395,6 +1456,9 @@ public final class SpigotRegionEngine {
         if (overflowBlockDeltas == null || overflowCursor >= overflowCount) return;
         SpigotRegionManager.beginFlush();
         try {
+            Chunk cachedChunk = null;
+            int cachedCx = Integer.MIN_VALUE;
+            int cachedCz = Integer.MIN_VALUE;
             while (overflowCursor < overflowCount) {
                 if (budgetEnd != Long.MAX_VALUE && (overflowCursor & 255) == 255 && System.nanoTime() >= budgetEnd) {
                     return;
@@ -1406,8 +1470,14 @@ public final class SpigotRegionEngine {
                 int sid = overflowBlockDeltas[base + 3];
                 overflowCursor++;
                 if (sid >= 0 && sid < paletteCache.size()) {
-                    world.getBlockAt(originX + lx, originY + ly, originZ + lz)
-                            .setBlockData(paletteCache.get(sid), false);
+                    int wx = originX + lx, wy = originY + ly, wz = originZ + lz;
+                    int cx = wx >> 4, cz = wz >> 4;
+                    if (cx != cachedCx || cz != cachedCz) {
+                        cachedChunk = world.getChunkAt(cx, cz);
+                        cachedCx = cx;
+                        cachedCz = cz;
+                    }
+                    cachedChunk.getBlock(wx & 15, wy, wz & 15).setBlockData(paletteCache.get(sid), false);
                 }
             }
         } finally {

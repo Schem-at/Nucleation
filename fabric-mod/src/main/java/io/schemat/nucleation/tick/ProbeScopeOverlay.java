@@ -101,7 +101,8 @@ final class ProbeScopeOverlay {
         final Display.ItemDisplay pinBox;
         final Display.TextDisplay badge;
         int lastPinColor = -1;
-        String lastBadgeKey = null;
+        int lastBadgeCur = Integer.MIN_VALUE;
+        String lastBadgeLabel = null;
 
         PinVisual(int channelId, BlockPos worldPos, Display.ItemDisplay pinBox, Display.TextDisplay badge) {
             this.channelId = channelId;
@@ -118,7 +119,8 @@ final class ProbeScopeOverlay {
         final Display.TextDisplay readout;
         final int[] lastColors = new int[NucleationPackServer.SCOPE_COLUMNS];
         boolean colorsInitialized = false;
-        String lastReadoutKey = null;
+        int lastCur = Integer.MIN_VALUE, lastMin, lastMax, lastEdges, lastPeriod, lastPulse, lastDuty;
+        String lastReadoutLabel = null;
 
         LaneVisual(int channelId, int slotIndex, Display.ItemDisplay ribbon, Display.TextDisplay readout) {
             this.channelId = channelId;
@@ -150,7 +152,42 @@ final class ProbeScopeOverlay {
     private final Set<UUID> textViewers = new HashSet<>();
     private final Set<UUID> scratchTextShouldSee = new HashSet<>();
     private final Set<UUID> scratchShaderShouldSee = new HashSet<>();
+    private final Set<Integer> scratchActiveIds = new HashSet<>();
+    private final List<Integer> scratchRemovedEntityIds = new ArrayList<>();
     private int tickCounter = 0;
+    private int viewerProbeTick = 0;
+    private boolean cachedHasNearbyPlayers = true;
+
+    /** Lightweight viewer gate: returns false when zero players are within 112 blocks, avoiding JNI polls. */
+    public boolean hasPotentialViewers(ServerLevel level) {
+        if (!textViewers.isEmpty() || !shaderViewers.isEmpty()) {
+            return true;
+        }
+        viewerProbeTick++;
+        if ((viewerProbeTick & 7) != 1) {
+            return cachedHasNearbyPlayers;
+        }
+        List<ServerPlayer> players = level.players();
+        if (players.isEmpty()) {
+            cachedHasNearbyPlayers = false;
+            return false;
+        }
+        double rcx = regionBox.minX() + regionBox.getXSpan() * 0.5;
+        double rcy = regionBox.minY() + regionBox.getYSpan() * 0.5;
+        double rcz = regionBox.minZ() + regionBox.getZSpan() * 0.5;
+        for (int i = 0, n = players.size(); i < n; i++) {
+            ServerPlayer p = players.get(i);
+            if (p.distanceToSqr(rcx, rcy, rcz) <= VIEW_DISTANCE_SQ
+                    || regionBox.inflatedBy(64).isInside(p.blockPosition())
+                    || (scopeVisible && scopePos != null
+                            && p.distanceToSqr(scopePos.x, scopePos.y, scopePos.z) <= VIEW_DISTANCE_SQ)) {
+                cachedHasNearbyPlayers = true;
+                return true;
+            }
+        }
+        cachedHasNearbyPlayers = false;
+        return false;
+    }
 
     ProbeScopeOverlay(BoundingBox regionBox) {
         this.regionBox = regionBox;
@@ -260,37 +297,37 @@ final class ProbeScopeOverlay {
         boolean single = (trigFlags & 2) != 0;
         boolean frozen = (trigFlags & 4) != 0;
 
-        // 1. Reconcile active channel IDs and remove any deleted pins/lanes.
-        Set<Integer> activeIds = new HashSet<>(count * 2);
+        // 1. Reconcile active channel IDs and remove any deleted pins/lanes (zero per-tick collections).
+        scratchActiveIds.clear();
         for (int i = 0; i < count; i++) {
             int base = PACKED_HEADER_LEN + i * PACKED_CHANNEL_STRIDE;
             if (base + PACKED_CHANNEL_STRIDE > packed.length) {
                 break;
             }
-            activeIds.add(packed[base]);
+            scratchActiveIds.add(packed[base]);
         }
 
-        List<Integer> removedEntityIds = new ArrayList<>();
+        scratchRemovedEntityIds.clear();
         Iterator<Map.Entry<Integer, PinVisual>> pinIt = pins.entrySet().iterator();
         while (pinIt.hasNext()) {
             Map.Entry<Integer, PinVisual> e = pinIt.next();
-            if (!activeIds.contains(e.getKey())) {
-                removedEntityIds.add(e.getValue().pinBox.getId());
-                removedEntityIds.add(e.getValue().badge.getId());
+            if (!scratchActiveIds.contains(e.getKey())) {
+                scratchRemovedEntityIds.add(e.getValue().pinBox.getId());
+                scratchRemovedEntityIds.add(e.getValue().badge.getId());
                 pinIt.remove();
             }
         }
         Iterator<Map.Entry<Integer, LaneVisual>> laneIt = lanes.entrySet().iterator();
         while (laneIt.hasNext()) {
             Map.Entry<Integer, LaneVisual> e = laneIt.next();
-            if (!activeIds.contains(e.getKey())) {
-                removedEntityIds.add(e.getValue().ribbon.getId());
-                removedEntityIds.add(e.getValue().readout.getId());
+            if (!scratchActiveIds.contains(e.getKey())) {
+                scratchRemovedEntityIds.add(e.getValue().ribbon.getId());
+                scratchRemovedEntityIds.add(e.getValue().readout.getId());
                 laneIt.remove();
             }
         }
-        if (!removedEntityIds.isEmpty()) {
-            sendRemoveToAll(level, removedEntityIds);
+        if (!scratchRemovedEntityIds.isEmpty()) {
+            sendRemoveToAll(level, scratchRemovedEntityIds);
         }
 
         // If the total lane count changed while the scope is visible, rebuild stacked lane positions cleanly.
@@ -431,9 +468,9 @@ final class ProbeScopeOverlay {
                 }
             }
 
-            String badgeKey = label + ":" + cur;
-            if (!badgeKey.equals(pin.lastBadgeKey)) {
-                pin.lastBadgeKey = badgeKey;
+            if (cur != pin.lastBadgeCur || !label.equals(pin.lastBadgeLabel)) {
+                pin.lastBadgeCur = cur;
+                pin.lastBadgeLabel = label;
                 TextColor tc = channelTextColor(chId);
                 MutableComponent badgeText = Component.literal("● CH" + chId)
                         .withStyle(s -> s.withColor(tc).withBold(true));
@@ -492,10 +529,18 @@ final class ProbeScopeOverlay {
                     }
                 }
 
-                String readoutKey = label + "|" + cur + "|" + minV + "|" + maxV
-                        + "|" + risingEdges + "|" + lastPeriod + "|" + lastPulse + "|" + dutyX10;
-                if (!readoutKey.equals(lane.lastReadoutKey)) {
-                    lane.lastReadoutKey = readoutKey;
+                if (cur != lane.lastCur || minV != lane.lastMin || maxV != lane.lastMax
+                        || risingEdges != lane.lastEdges || lastPeriod != lane.lastPeriod
+                        || lastPulse != lane.lastPulse || dutyX10 != lane.lastDuty
+                        || !label.equals(lane.lastReadoutLabel)) {
+                    lane.lastCur = cur;
+                    lane.lastMin = minV;
+                    lane.lastMax = maxV;
+                    lane.lastEdges = risingEdges;
+                    lane.lastPeriod = lastPeriod;
+                    lane.lastPulse = lastPulse;
+                    lane.lastDuty = dutyX10;
+                    lane.lastReadoutLabel = label;
                     lane.readout.setText(formatLaneReadout(
                             chId, label, cur, minV, maxV, risingEdges, lastPeriod, lastPulse, dutyX10));
                     if (!laneNew) {

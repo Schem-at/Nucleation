@@ -199,6 +199,8 @@ public final class RegionEngine {
     private final List<BlockPos> pendingContainerSyncs = new ArrayList<>();
     private final Map<BlockPos, String> lastSyncedContainerDigest = new HashMap<>();
     private final Map<UUID, double[]> lastSyncedPlayerPose = new HashMap<>();
+    private volatile boolean hasOwnedEntities = false;
+    private volatile boolean hasPlayerSensitiveBlocks = false;
     private int lastAnnouncedTier = -1;
     private boolean awaitingAutocompileNotice = false;
 
@@ -541,7 +543,28 @@ public final class RegionEngine {
 
         // Clear vanilla scheduled ticks inside the bound region now that native owns them.
         level.getBlockTicks().clearArea(box);
-        return new RegionEngine(name, level, box, handle);
+        RegionEngine engine = new RegionEngine(name, level, box, handle);
+        for (String desc : palette) {
+            if (isPlayerSensitiveBlockDesc(desc)) {
+                engine.hasPlayerSensitiveBlocks = true;
+                break;
+            }
+        }
+        // Check if any arrows/wind-charges/breezes were bound (Look Detectors need global player yaw/pitch!).
+        for (Entity ent : level.getEntities((Entity) null, aabb, e -> !(e instanceof ServerPlayer))) {
+            if (ent instanceof AbstractArrow || ent instanceof AbstractWindCharge || ent instanceof Breeze) {
+                engine.hasOwnedEntities = true;
+                break;
+            }
+        }
+        return engine;
+    }
+
+    private static boolean isPlayerSensitiveBlockDesc(String desc) {
+        return desc.contains("pressure_plate")
+                || desc.contains("tripwire")
+                || desc.contains("sculk_sensor")
+                || desc.contains("detector_rail");
     }
 
     public String getName() {
@@ -1524,6 +1547,14 @@ public final class RegionEngine {
         if (activeProbeCount <= 0 || level == null || handle == 0) {
             return;
         }
+        // Skip JNI fetch completely when zero players are within 112 blocks of the region or scope!
+        if (!probeOverlay.hasPotentialViewers(level)) {
+            return;
+        }
+        // At accelerated rates (>1x), update scope visuals at 10 Hz while Rust samples every tick at 100% accuracy.
+        if (rate > 1 && (serverTickCounter & 1) == 1) {
+            return;
+        }
         int[] packed = fetchProbesPacked();
         activeProbeCount = packed.length > 0 ? packed[0] : 0;
         probeOverlay.tick(level, packed, name);
@@ -1591,6 +1622,9 @@ public final class RegionEngine {
         pendingBlockEdits.put(imm, newState);
         if (box.isInside(imm) && newState.hasBlockEntity()) {
             pendingContainerSyncs.add(imm);
+        }
+        if (!hasPlayerSensitiveBlocks && isPlayerSensitiveBlockDesc(BuiltInRegistries.BLOCK.getKey(newState.getBlock()).getPath())) {
+            hasPlayerSensitiveBlocks = true;
         }
     }
 
@@ -1894,6 +1928,9 @@ public final class RegionEngine {
     }
 
     private void syncPlayersLocked(ServerLevel level) {
+        if (!hasOwnedEntities && !hasPlayerSensitiveBlocks) {
+            return;
+        }
         List<ServerPlayer> players = level.players();
         if (players.isEmpty()) {
             lastSyncedPlayerPose.clear();
@@ -1902,8 +1939,12 @@ public final class RegionEngine {
         if (lastSyncedPlayerPose.size() > players.size() + 8) {
             lastSyncedPlayerPose.clear();
         }
+        BoundingBox nearbyBox = hasOwnedEntities ? null : box.inflatedBy(48);
         for (int i = 0, n = players.size(); i < n; i++) {
             ServerPlayer player = players.get(i);
+            if (nearbyBox != null && !nearbyBox.isInside(player.blockPosition())) {
+                continue;
+            }
             UUID uuid = player.getUUID();
             Vec3 p = player.position();
             double lx = p.x - originX;
@@ -1926,10 +1967,14 @@ public final class RegionEngine {
             prev[2] = lz;
             prev[3] = yaw;
             prev[4] = pitch;
-            int[] u = uuidToInts(uuid);
+            long msb = uuid.getMostSignificantBits();
+            long lsb = uuid.getLeastSignificantBits();
             NativeTickBridge.nativeSetPlayer(
                     handle,
-                    u[0], u[1], u[2], u[3],
+                    (int) (msb >>> 32),
+                    (int) msb,
+                    (int) (lsb >>> 32),
+                    (int) lsb,
                     lx, ly, lz,
                     yaw, pitch
             );

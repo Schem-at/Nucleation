@@ -330,9 +330,13 @@ pub struct FabricRegionEngine {
     dirty_comps_scratch: Vec<Pos>,
     /// All container positions in the region.
     all_container_positions: Vec<Pos>,
+    /// O(1) membership set for all container positions.
+    all_container_set: HashSet<Pos, PosBuildHasher>,
     /// Containers that can actively mutate without entities (active item-movers
     /// like hoppers/droppers/dispensers/crafters/jukeboxes and their 6-neighbors).
     active_container_positions: Vec<Pos>,
+    /// O(1) membership set mirroring `active_container_positions`.
+    active_container_set: HashSet<Pos, PosBuildHasher>,
     /// Last flushed inventory snapshots per container `Pos`.
     flushed_inventories: HashMap<Pos, Vec<ItemStack>, PosBuildHasher>,
     /// Last `World::inv_gen()` value flushed to `ServerLevel`, enabling O(1)
@@ -571,7 +575,12 @@ impl FabricRegionEngine {
             flushed_inventories.insert(c.pos, c.stacks.clone());
         }
         let mut active_container_positions = Vec::new();
+        let mut active_container_set: HashSet<Pos, PosBuildHasher> =
+            HashSet::with_hasher(PosBuildHasher);
+        let mut all_container_set: HashSet<Pos, PosBuildHasher> =
+            HashSet::with_hasher(PosBuildHasher);
         for &pos in &all_container_positions {
+            all_container_set.insert(pos);
             let is_active = mover_positions.contains(&pos)
                 || mover_positions.contains(&Pos::new(pos.x + 1, pos.y, pos.z))
                 || mover_positions.contains(&Pos::new(pos.x - 1, pos.y, pos.z))
@@ -581,6 +590,7 @@ impl FabricRegionEngine {
                 || mover_positions.contains(&Pos::new(pos.x, pos.y, pos.z - 1));
             if is_active {
                 active_container_positions.push(pos);
+                active_container_set.insert(pos);
             }
         }
 
@@ -705,7 +715,9 @@ impl FabricRegionEngine {
             dirty_pages_scratch: Vec::with_capacity(64),
             dirty_comps_scratch: Vec::with_capacity(64),
             all_container_positions,
+            all_container_set,
             active_container_positions,
+            active_container_set,
             flushed_inventories,
             flushed_inv_gen,
             item_palette,
@@ -1061,7 +1073,9 @@ impl FabricRegionEngine {
     /// - Per probe (`11 + 64 = 75` ints):
     ///   `[id, lx, ly, lz, current, min, max, risingEdges, lastPeriod, lastPulse, dutyPctX10, s0..s63]`
     pub fn fetch_probes_packed(&mut self) -> Vec<i32> {
-        self.flush_jit_to_sim();
+        if self.jit_dirty {
+            self.flush_jit_to_sim();
+        }
         let count = self.probes.len();
         let mut out = Vec::with_capacity(6 + count * (11 + PROBE_HISTORY));
         let tick = self.sim.tick_count();
@@ -1480,10 +1494,10 @@ impl FabricRegionEngine {
                         .set_inventory(local_pos, Inventory::empty(slots));
                     self.flushed_inventories.insert(local_pos, Vec::new());
                 }
-                if !self.all_container_positions.contains(&local_pos) {
+                if self.all_container_set.insert(local_pos) {
                     self.all_container_positions.push(local_pos);
                 }
-                if !self.active_container_positions.contains(&local_pos) {
+                if self.active_container_set.insert(local_pos) {
                     self.active_container_positions.push(local_pos);
                 }
             }
@@ -1497,8 +1511,8 @@ impl FabricRegionEngine {
                     Pos::new(0, 0, -1),
                 ] {
                     let nb = Pos::new(local_pos.x + d.x, local_pos.y + d.y, local_pos.z + d.z);
-                    if self.all_container_positions.contains(&nb)
-                        && !self.active_container_positions.contains(&nb)
+                    if self.all_container_set.contains(&nb)
+                        && self.active_container_set.insert(nb)
                     {
                         self.active_container_positions.push(nb);
                     }
@@ -1570,10 +1584,10 @@ impl FabricRegionEngine {
         if was_clean {
             self.flushed_inv_gen = self.sim.world().inv_gen();
         }
-        if !self.all_container_positions.contains(&local_pos) {
+        if self.all_container_set.insert(local_pos) {
             self.all_container_positions.push(local_pos);
         }
-        if !self.active_container_positions.contains(&local_pos) {
+        if self.active_container_set.insert(local_pos) {
             self.active_container_positions.push(local_pos);
         }
         Ok(())
@@ -1973,14 +1987,23 @@ impl FabricRegionEngine {
             return;
         }
         self.flushed_inv_gen = cur_inv_gen;
-        // Include any newly-placed container (e.g. a dispenser placing a shulker box).
-        let mut extra_positions: Vec<Pos> = Vec::new();
-        for &pos in self.sim.inventories().keys() {
-            if self.in_bounds(pos) && !self.active_container_positions.contains(&pos) {
-                extra_positions.push(pos);
+        // Include any newly-placed container (e.g. a dispenser placing a shulker box) in O(1).
+        if self.sim.inventories().len() > self.all_container_set.len() {
+            let mut newly_added = Vec::new();
+            for &pos in self.sim.inventories().keys() {
+                if self.in_bounds(pos) && !self.active_container_set.contains(&pos) {
+                    newly_added.push(pos);
+                }
+            }
+            for pos in newly_added {
+                if self.all_container_set.insert(pos) {
+                    self.all_container_positions.push(pos);
+                }
+                if self.active_container_set.insert(pos) {
+                    self.active_container_positions.push(pos);
+                }
             }
         }
-        self.active_container_positions.extend(extra_positions);
         for i in 0..self.active_container_positions.len() {
             let pos = self.active_container_positions[i];
             self.collect_inventory_delta_packed(pos, out);
@@ -2132,29 +2155,47 @@ impl FabricRegionEngine {
         ];
 
         let mut off = 0usize;
-        for v in header {
-            let bytes = v.to_ne_bytes();
-            dst[off..off + 8].copy_from_slice(&bytes);
-            off += 8;
-        }
-
-        if drain_deltas {
-            for &v in &self.staged_block_deltas {
-                dst[off..off + 4].copy_from_slice(&v.to_ne_bytes());
-                off += 4;
+        // Safety: i64/i32 slices have well-defined native-endian byte representations matching
+        // Java's ByteOrder.nativeOrder() DirectByteBuffer; length was verified above (`dst.len() >= required`).
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                header.as_ptr() as *const u8,
+                dst.as_mut_ptr().add(off),
+                BUFFER_HEADER_BYTES,
+            );
+            off += BUFFER_HEADER_BYTES;
+            if drain_deltas {
+                if !self.staged_block_deltas.is_empty() {
+                    let bytes = self.staged_block_deltas.len() * 4;
+                    std::ptr::copy_nonoverlapping(
+                        self.staged_block_deltas.as_ptr() as *const u8,
+                        dst.as_mut_ptr().add(off),
+                        bytes,
+                    );
+                    off += bytes;
+                }
+                if !self.staged_comp_deltas.is_empty() {
+                    let bytes = self.staged_comp_deltas.len() * 4;
+                    std::ptr::copy_nonoverlapping(
+                        self.staged_comp_deltas.as_ptr() as *const u8,
+                        dst.as_mut_ptr().add(off),
+                        bytes,
+                    );
+                    off += bytes;
+                }
+                if !self.staged_inv_deltas.is_empty() {
+                    let bytes = self.staged_inv_deltas.len() * 4;
+                    std::ptr::copy_nonoverlapping(
+                        self.staged_inv_deltas.as_ptr() as *const u8,
+                        dst.as_mut_ptr().add(off),
+                        bytes,
+                    );
+                }
+                self.staged_block_deltas.clear();
+                self.staged_comp_deltas.clear();
+                self.staged_inv_deltas.clear();
+                self.has_staged_deltas = false;
             }
-            for &v in &self.staged_comp_deltas {
-                dst[off..off + 4].copy_from_slice(&v.to_ne_bytes());
-                off += 4;
-            }
-            for &v in &self.staged_inv_deltas {
-                dst[off..off + 4].copy_from_slice(&v.to_ne_bytes());
-                off += 4;
-            }
-            self.staged_block_deltas.clear();
-            self.staged_comp_deltas.clear();
-            self.staged_inv_deltas.clear();
-            self.has_staged_deltas = false;
         }
 
         0

@@ -76,7 +76,8 @@ final class SpigotProbeScopeOverlay {
         final ItemDisplay pinBox;
         final TextDisplay badge;
         int lastPinColor = -1;
-        String lastBadgeKey = null;
+        int lastBadgeCur = Integer.MIN_VALUE;
+        String lastBadgeLabel = null;
 
         PinVisual(int channelId, int wx, int wy, int wz, ItemDisplay pinBox, TextDisplay badge) {
             this.channelId = channelId;
@@ -93,7 +94,8 @@ final class SpigotProbeScopeOverlay {
         final TextDisplay readout;
         final int[] lastColors = new int[SpigotPackServer.SCOPE_COLUMNS];
         boolean colorsInitialized = false;
-        String lastReadoutKey = null;
+        int lastCur = Integer.MIN_VALUE, lastMin, lastMax, lastEdges, lastPeriod, lastPulse, lastDuty;
+        String lastReadoutLabel = null;
 
         LaneVisual(ItemDisplay ribbon, TextDisplay readout) {
             this.ribbon = ribbon;
@@ -118,7 +120,41 @@ final class SpigotProbeScopeOverlay {
     private final Set<UUID> textViewers = new HashSet<>();
     private final Set<UUID> scratchTextShouldSee = new HashSet<>();
     private final Set<UUID> scratchShaderShouldSee = new HashSet<>();
+    private final Set<Integer> scratchActiveIds = new HashSet<>();
     private int tickCounter = 0;
+    private int viewerProbeTick = 0;
+    private boolean cachedHasNearbyPlayers = true;
+
+    public boolean hasPotentialViewers(World world) {
+        if (!textViewers.isEmpty() || !shaderViewers.isEmpty()) return true;
+        viewerProbeTick++;
+        if ((viewerProbeTick & 7) != 1) return cachedHasNearbyPlayers;
+        List<Player> players = world.getPlayers();
+        if (players.isEmpty()) {
+            cachedHasNearbyPlayers = false;
+            return false;
+        }
+        double rcx = regionBox.minX() + regionBox.spanX() * 0.5;
+        double rcy = regionBox.minY() + regionBox.spanY() * 0.5;
+        double rcz = regionBox.minZ() + regionBox.spanZ() * 0.5;
+        for (int i = 0, n = players.size(); i < n; i++) {
+            Location pl = players.get(i).getLocation();
+            double dx = pl.getX() - rcx, dy = pl.getY() - rcy, dz = pl.getZ() - rcz;
+            if ((dx * dx + dy * dy + dz * dz) <= VIEW_DISTANCE_SQ || regionBox.inflatedBy(64).contains(pl)) {
+                cachedHasNearbyPlayers = true;
+                return true;
+            }
+            if (scopeVisible) {
+                double sx = pl.getX() - scopeX, sy = pl.getY() - scopeY, sz = pl.getZ() - scopeZ;
+                if ((sx * sx + sy * sy + sz * sz) <= VIEW_DISTANCE_SQ) {
+                    cachedHasNearbyPlayers = true;
+                    return true;
+                }
+            }
+        }
+        cachedHasNearbyPlayers = false;
+        return false;
+    }
 
     SpigotProbeScopeOverlay(NucleationSpigotPlugin plugin, IntBox regionBox) {
         this.plugin = plugin;
@@ -211,19 +247,19 @@ final class SpigotProbeScopeOverlay {
         boolean single = (trigFlags & 2) != 0;
         boolean frozen = (trigFlags & 4) != 0;
 
-        Set<Integer> activeIds = new HashSet<>(count * 2);
+        scratchActiveIds.clear();
         for (int i = 0; i < count; i++) {
             int base = PACKED_HEADER_LEN + i * PACKED_CHANNEL_STRIDE;
             if (base + PACKED_CHANNEL_STRIDE > packed.length) {
                 break;
             }
-            activeIds.add(packed[base]);
+            scratchActiveIds.add(packed[base]);
         }
 
         Iterator<Map.Entry<Integer, PinVisual>> pinIt = pins.entrySet().iterator();
         while (pinIt.hasNext()) {
             Map.Entry<Integer, PinVisual> e = pinIt.next();
-            if (!activeIds.contains(e.getKey())) {
+            if (!scratchActiveIds.contains(e.getKey())) {
                 safeRemove(e.getValue().pinBox);
                 safeRemove(e.getValue().badge);
                 pinIt.remove();
@@ -232,7 +268,7 @@ final class SpigotProbeScopeOverlay {
         Iterator<Map.Entry<Integer, LaneVisual>> laneIt = lanes.entrySet().iterator();
         while (laneIt.hasNext()) {
             Map.Entry<Integer, LaneVisual> e = laneIt.next();
-            if (!activeIds.contains(e.getKey())) {
+            if (!scratchActiveIds.contains(e.getKey())) {
                 safeRemove(e.getValue().ribbon);
                 safeRemove(e.getValue().readout);
                 laneIt.remove();
@@ -338,9 +374,9 @@ final class SpigotProbeScopeOverlay {
                 pin.pinBox.setItemStack(SpigotShaderOverlay.buildShaderItem(pinColor));
             }
 
-            String badgeKey = label + ":" + cur;
-            if (!badgeKey.equals(pin.lastBadgeKey)) {
-                pin.lastBadgeKey = badgeKey;
+            if (cur != pin.lastBadgeCur || !label.equals(pin.lastBadgeLabel)) {
+                pin.lastBadgeCur = cur;
+                pin.lastBadgeLabel = label;
                 String lblPart = (!label.isEmpty() && !label.equalsIgnoreCase("CH" + chId))
                         ? ChatColor.GRAY + " " + label : "";
                 ChatColor valCol = cur > 0 ? ChatColor.WHITE : ChatColor.DARK_GRAY;
@@ -383,10 +419,18 @@ final class SpigotProbeScopeOverlay {
                     lane.ribbon.setItemStack(buildScopeItem(lane.lastColors));
                 }
 
-                String readoutKey = label + "|" + cur + "|" + minV + "|" + maxV
-                        + "|" + risingEdges + "|" + lastPeriod + "|" + lastPulse + "|" + dutyX10;
-                if (!readoutKey.equals(lane.lastReadoutKey)) {
-                    lane.lastReadoutKey = readoutKey;
+                if (cur != lane.lastCur || minV != lane.lastMin || maxV != lane.lastMax
+                        || risingEdges != lane.lastEdges || lastPeriod != lane.lastPeriod
+                        || lastPulse != lane.lastPulse || dutyX10 != lane.lastDuty
+                        || !label.equals(lane.lastReadoutLabel)) {
+                    lane.lastCur = cur;
+                    lane.lastMin = minV;
+                    lane.lastMax = maxV;
+                    lane.lastEdges = risingEdges;
+                    lane.lastPeriod = lastPeriod;
+                    lane.lastPulse = lastPulse;
+                    lane.lastDuty = dutyX10;
+                    lane.lastReadoutLabel = label;
                     lane.readout.setText(formatLaneReadout(
                             chId, label, cur, minV, maxV, risingEdges, lastPeriod, lastPulse, dutyX10));
                 }
