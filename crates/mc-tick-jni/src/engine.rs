@@ -178,6 +178,13 @@ pub struct FabricRegionEngine {
     /// Whether `jit_graph` has unsynced state that must be flushed back into `sim`
     /// before reading block/comparator deltas or falling back to `sim`.
     jit_dirty: bool,
+    /// When `true` (default), player/WorldEdit edits stay in instant Dynamic mode
+    /// during active editing and auto-promote back to LiveCompiled / CraneliftJIT
+    /// once `edit_quiet_ticks` reaches 0.
+    autocompile_enabled: bool,
+    edit_quiet_ticks: u32,
+    /// Optional user-created checkpoint for instant `/nuc rewind`.
+    saved_checkpoint: Option<mc_tick::Checkpoint>,
     /// Dense snapshot (`y * sx * sz + z * sx + x`) of the last `StateId` actually
     /// flushed to `ServerLevel`. Skipped visual deltas intentionally leave this
     /// untouched so `/nucleation sync` or `unbind` restores 100% exact parity.
@@ -513,6 +520,9 @@ impl FabricRegionEngine {
             jit_compile_attempted: false,
             jit_graph: None,
             jit_dirty: false,
+            autocompile_enabled: true,
+            edit_quiet_ticks: 0,
+            saved_checkpoint: None,
             flushed_states,
             column_top_y,
             flushed_comparators,
@@ -707,6 +717,62 @@ impl FabricRegionEngine {
         self.sim.set_fast_wire(enabled);
     }
 
+    /// Enable or disable live debounced autocompile (`Dynamic -> LiveCompiled -> CraneliftJIT`).
+    pub fn set_autocompile(&mut self, enabled: bool) {
+        self.autocompile_enabled = enabled;
+        self.edit_quiet_ticks = 0;
+        if !enabled {
+            self.drop_jit();
+            self.sim.world_mut().set_live_wire_plans(false);
+        } else {
+            self.sim.world_mut().set_live_wire_plans(true);
+            self.jit_compile_attempted = false;
+            self.try_compile_jit();
+        }
+    }
+
+    /// Whether live autocompile is enabled.
+    pub fn autocompile_enabled(&self) -> bool {
+        self.autocompile_enabled
+    }
+
+    /// Save an in-memory snapshot of all blocks, comparators, inventories,
+    /// entities, and pending ticks for instant `/nuc rewind`.
+    pub fn save_checkpoint(&mut self) -> u64 {
+        self.flush_jit_to_sim();
+        let tick = self.sim.tick_count();
+        self.saved_checkpoint = Some(self.sim.checkpoint());
+        tick
+    }
+
+    /// Whether a checkpoint has been saved on this region.
+    pub fn has_checkpoint(&self) -> bool {
+        self.saved_checkpoint.is_some()
+    }
+
+    /// Restore the last saved checkpoint (caller should follow with a full sync
+    /// drain to push all reverted blocks/comparators/inventories back to `ServerLevel`).
+    pub fn restore_checkpoint(&mut self) -> Result<u64, String> {
+        let Some(cp) = self.saved_checkpoint.clone() else {
+            return Err("no checkpoint saved yet; run /nuc checkpoint first".into());
+        };
+        self.drop_jit();
+        self.sim.restore(&cp);
+        self.sim.discard_recording();
+        self.sim.world_mut().enable_dirty_tracking();
+        if self.autocompile_enabled {
+            self.sim.world_mut().set_live_wire_plans(true);
+            self.edit_quiet_ticks = 0;
+            self.jit_compile_attempted = false;
+            self.try_compile_jit();
+        }
+        self.has_deferred_visual_deltas = true;
+        self.has_deferred_comp_deltas = true;
+        self.flushed_inv_gen = u64::MAX;
+        self.has_staged_deltas = false;
+        Ok(self.sim.tick_count())
+    }
+
     /// Set the visual block-class skip mask (`VISUAL_SKIP_*` / `VISUAL_MAP_ONLY`).
     ///
     /// Simulation stays 100% vanilla tick-exact; skipped deltas are deferred until
@@ -768,6 +834,24 @@ impl FabricRegionEngine {
         Ok(())
     }
 
+    fn rebuild_behaviours_and_physics(&mut self) {
+        mc_tick::intern_companions(self.sim.registry_mut());
+        let mut table = std::mem::take(self.sim.behaviours_mut());
+        mc_tick::register_all_at(self.sim.registry_mut(), &mut table, self.origin);
+        *self.sim.behaviours_mut() = table;
+        let (solidity, frictions, heights, webs) =
+            mc_tick::vanilla::physics_tables(self.sim.registry());
+        self.sim
+            .set_physics_tables(solidity, frictions, heights, webs);
+        let (water_kinds, bubble_kinds) = mc_tick::vanilla::fluid_tables(self.sim.registry());
+        self.sim.set_fluid_tables(water_kinds, bubble_kinds);
+        let lava = mc_tick::vanilla::lava_table(self.sim.registry());
+        self.sim.set_lava_table(lava);
+        let (rails, conductors) = mc_tick::vanilla::rail_tables(self.sim.registry());
+        self.sim.set_rail_tables(rails, conductors);
+        self.refresh_visual_classes();
+    }
+
     fn intern_or_get_state(&mut self, descriptor: &str) -> Result<StateId, String> {
         if let Some(existing) = self.sim.registry().get(descriptor) {
             return Ok(existing);
@@ -777,21 +861,18 @@ impl FabricRegionEngine {
             .registry_mut()
             .intern(descriptor)
             .map_err(|e| format!("interning `{descriptor}`: {e:?}"))?;
-        mc_tick::intern_companions(self.sim.registry_mut());
-        let mut table = std::mem::take(self.sim.behaviours_mut());
-        mc_tick::register_all_at(self.sim.registry_mut(), &mut table, self.origin);
-        *self.sim.behaviours_mut() = table;
-        let (solidity, frictions, heights, webs) =
-            mc_tick::vanilla::physics_tables(self.sim.registry());
-        self.sim.set_physics_tables(solidity, frictions, heights, webs);
-        let (water_kinds, bubble_kinds) = mc_tick::vanilla::fluid_tables(self.sim.registry());
-        self.sim.set_fluid_tables(water_kinds, bubble_kinds);
-        let lava = mc_tick::vanilla::lava_table(self.sim.registry());
-        self.sim.set_lava_table(lava);
-        let (rails, conductors) = mc_tick::vanilla::rail_tables(self.sim.registry());
-        self.sim.set_rail_tables(rails, conductors);
-        self.refresh_visual_classes();
+        self.rebuild_behaviours_and_physics();
         Ok(sid)
+    }
+
+    fn mark_live_edit_debounce(&mut self) {
+        self.drop_jit();
+        if self.autocompile_enabled {
+            // Stay in instant Dynamic mode while actively building/pasting;
+            // auto-promote back to LiveCompiled / CraneliftJIT after ~0.75s quiet.
+            self.edit_quiet_ticks = 15;
+            self.sim.world_mut().set_live_wire_plans(false);
+        }
     }
 
     /// Forward an external block edit inside the bound region OR on its 1-block
@@ -800,8 +881,54 @@ impl FabricRegionEngine {
         if !self.in_halo_bounds(local_pos) {
             return Err(format!("pos {local_pos:?} out of region+halo bounds"));
         }
-        self.drop_jit();
+        self.mark_live_edit_debounce();
         let state = self.intern_or_get_state(descriptor)?;
+        self.apply_external_block_state(local_pos, descriptor, state);
+        Ok(())
+    }
+
+    /// Apply a batch of external block edits (e.g. player building or WorldEdit
+    /// `//paste` / `//set` / `//undo`), rebuilding behaviours & physics tables
+    /// at most ONCE for the entire batch.
+    pub fn set_blocks_batch(
+        &mut self,
+        coords: &[i32],
+        descriptors: &[String],
+    ) -> Result<(), String> {
+        let n = descriptors.len().min(coords.len() / 3);
+        if n == 0 {
+            return Ok(());
+        }
+        self.mark_live_edit_debounce();
+        let mut any_new = false;
+        let mut resolved: Vec<(Pos, StateId, usize)> = Vec::with_capacity(n);
+        for i in 0..n {
+            let pos = Pos::new(coords[i * 3], coords[i * 3 + 1], coords[i * 3 + 2]);
+            if !self.in_halo_bounds(pos) {
+                continue;
+            }
+            let desc = &descriptors[i];
+            let sid = if let Some(existing) = self.sim.registry().get(desc) {
+                existing
+            } else {
+                any_new = true;
+                self.sim
+                    .registry_mut()
+                    .intern(desc)
+                    .map_err(|e| format!("interning `{desc}`: {e:?}"))?
+            };
+            resolved.push((pos, sid, i));
+        }
+        if any_new {
+            self.rebuild_behaviours_and_physics();
+        }
+        for (pos, sid, i) in resolved {
+            self.apply_external_block_state(pos, &descriptors[i], sid);
+        }
+        Ok(())
+    }
+
+    fn apply_external_block_state(&mut self, local_pos: Pos, descriptor: &str, state: StateId) {
         self.sim.place_block(local_pos, state);
 
         if self.in_bounds(local_pos) {
@@ -841,7 +968,6 @@ impl FabricRegionEngine {
             self.flushed_states[idx] = state;
             self.update_column_top(local_pos.x, local_pos.y, local_pos.z, state);
         }
-        Ok(())
     }
 
     #[inline]
@@ -948,7 +1074,20 @@ impl FabricRegionEngine {
             };
         }
 
-        if self.jit_enabled && self.jit_graph.is_none() {
+        if self.edit_quiet_ticks > 0 {
+            let dec = ticks.min(u64::from(u32::MAX)) as u32;
+            self.edit_quiet_ticks = self.edit_quiet_ticks.saturating_sub(dec);
+            if self.edit_quiet_ticks == 0 && self.autocompile_enabled {
+                self.sim.world_mut().set_live_wire_plans(true);
+                self.jit_compile_attempted = false;
+            }
+        }
+
+        if self.autocompile_enabled
+            && self.edit_quiet_ticks == 0
+            && self.jit_enabled
+            && self.jit_graph.is_none()
+        {
             self.try_compile_jit();
         }
 
@@ -1932,5 +2071,71 @@ mod tests {
                 && d.item_id == "minecraft:wooden_shovel"),
             "expected dispensed shulker inner slot 1 in flushed deltas: {deltas:?}"
         );
+    }
+
+    #[test]
+    fn batch_edits_debounce_and_autocompile_plus_checkpoint_rewind() {
+        let snap = RegionSnapshot {
+            origin: Pos::new(0, 0, 0),
+            size: (10, 4, 5),
+            data_version: 0,
+            palette: vec![
+                "minecraft:stone".into(),
+                "minecraft:lever[face=floor,facing=north,powered=false]".into(),
+                "minecraft:repeater[delay=1,facing=west,locked=false,powered=false]".into(),
+                "minecraft:redstone_lamp[lit=false]".into(),
+            ],
+            blocks: vec![
+                (Pos::new(2, 0, 2), 0),
+                (Pos::new(3, 0, 2), 0),
+                (Pos::new(4, 0, 2), 0),
+                (Pos::new(5, 0, 2), 0),
+                (Pos::new(6, 0, 2), 0),
+                (Pos::new(7, 0, 2), 0),
+                (Pos::new(2, 1, 2), 1),
+                (Pos::new(3, 1, 2), 2),
+                (Pos::new(4, 1, 2), 2),
+                (Pos::new(5, 1, 2), 2),
+                (Pos::new(6, 1, 2), 2),
+                (Pos::new(7, 1, 2), 3),
+            ],
+            block_entities: vec![],
+            comparator_outputs: vec![],
+            containers: vec![],
+            pending_ticks: vec![],
+            entities: vec![],
+        };
+
+        let mut engine = FabricRegionEngine::from_snapshot(snap).expect("build engine");
+        // Batch-edit adds a new repeater delay=2 state (rebuilds behaviours once).
+        engine
+            .set_blocks_batch(
+                &[4, 1, 2, 5, 1, 2],
+                &[
+                    "minecraft:repeater[delay=2,facing=west,locked=false,powered=false]".into(),
+                    "minecraft:repeater[delay=2,facing=west,locked=false,powered=false]".into(),
+                ],
+            )
+            .expect("batch edit");
+        // During quiet debounce window, runs instantly in Dynamic mode.
+        let st1 = engine.step(2, false);
+        assert_eq!(st1.tier, ExecutionTier::Dynamic as u8);
+        // After quiet window passes, autocompiles straight back to CraneliftJIT!
+        let st2 = engine.step(20, false);
+        assert_eq!(st2.tier, ExecutionTier::CraneliftJit as u8);
+
+        // Save checkpoint while lamp is off, flip lever, step until lamp turns on, then rewind!
+        let saved_t = engine.save_checkpoint();
+        engine.use_block(Pos::new(2, 1, 2)).expect("flip lever");
+        engine.step(20, false);
+        let deltas_on = engine.drain_block_deltas();
+        assert!(!deltas_on.is_empty(), "lamp/repeaters should have turned on");
+
+        let rewound_t = engine.restore_checkpoint().expect("rewind");
+        assert_eq!(rewound_t, saved_t);
+        let mut buf = vec![0u8; 4096];
+        assert_eq!(engine.step_and_write_buffer(0, false, true, true, &mut buf), 0);
+        let block_deltas = i64::from_ne_bytes(buf[72..80].try_into().unwrap());
+        assert!(block_deltas > 0, "rewind must emit full-sync revert deltas");
     }
 }

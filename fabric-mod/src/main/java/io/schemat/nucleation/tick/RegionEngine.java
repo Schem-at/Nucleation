@@ -7,6 +7,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -15,21 +16,29 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
+import net.minecraft.ChatFormatting;
 import net.minecraft.SharedConstants;
 import net.minecraft.commands.arguments.blocks.BlockStateParser;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.component.DataComponents;
+import net.minecraft.core.particles.DustParticleOptions;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
+import net.minecraft.network.chat.ClickEvent;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.HoverEvent;
+import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.level.ServerBossEvent;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.sounds.SoundEvents;
 import net.minecraft.sounds.SoundSource;
+import net.minecraft.world.BossEvent;
 import net.minecraft.world.Container;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityReference;
@@ -154,11 +163,25 @@ public final class RegionEngine {
     private volatile boolean paused = false;
     private volatile boolean jitEnabled = true;
     private volatile boolean fastWire = false;
+    private volatile boolean autocompile = true;
+    private volatile boolean keepLoaded = false;
+    private volatile boolean hasCheckpoint = false;
+    private volatile long checkpointTick = -1L;
     private volatile int flushInterval = 1;
     private volatile int visualSkipMask = NativeTickBridge.VISUAL_PRESET_ALL;
     /** Max ms spent flushing visual block deltas per server tick (0 = unlimited). */
     private volatile int flushBudgetMs = 12;
     private long serverTickCounter = 0;
+
+    // Batched external block edits (coalesced per server tick for WorldEdit / live building).
+    private final Map<BlockPos, BlockState> pendingBlockEdits = new LinkedHashMap<>();
+
+    // Visual UX: particle outline timer, warp BossBar, and smart flush hint.
+    private int outlineTicksRemaining = 0;
+    private ServerBossEvent warpBossBar = null;
+    private UUID warpInitiatorUuid = null;
+    private int consecutiveOverBudgetFlushes = 0;
+    private boolean flushHintShown = false;
 
     // Deferred block-delta overflow queue when a massive warp exceeds flushBudgetMs.
     private int[] overflowBlockDeltas = null;
@@ -539,6 +562,7 @@ public final class RegionEngine {
             if (handle == 0) {
                 return 0;
             }
+            flushPendingEditsLocked();
             drainIntoDirectBufferLocked(0L, false, true, true);
         } finally {
             nativeLock.unlock();
@@ -579,6 +603,109 @@ public final class RegionEngine {
                 NativeTickBridge.nativeSetFastWire(handle, enabled);
             }
         });
+    }
+
+    public boolean isAutocompileEnabled() {
+        return autocompile;
+    }
+
+    public void setAutocompile(boolean enabled) {
+        this.autocompile = enabled;
+        withNativeLock(() -> {
+            if (handle != 0) {
+                NativeTickBridge.nativeSetAutocompile(handle, enabled);
+            }
+        });
+    }
+
+    public boolean isKeepLoaded() {
+        return keepLoaded;
+    }
+
+    public void setKeepLoaded(ServerLevel level, boolean keep) {
+        if (this.keepLoaded == keep) {
+            return;
+        }
+        this.keepLoaded = keep;
+        if (level != null) {
+            applyChunkForceLoad(level, keep);
+        }
+    }
+
+    private void applyChunkForceLoad(ServerLevel level, boolean forced) {
+        int minCx = box.minX() >> 4;
+        int maxCx = box.maxX() >> 4;
+        int minCz = box.minZ() >> 4;
+        int maxCz = box.maxZ() >> 4;
+        for (int cx = minCx; cx <= maxCx; cx++) {
+            for (int cz = minCz; cz <= maxCz; cz++) {
+                level.setChunkForced(cx, cz, forced);
+            }
+        }
+    }
+
+    public boolean hasCheckpoint() {
+        return hasCheckpoint;
+    }
+
+    public long getCheckpointTick() {
+        return checkpointTick;
+    }
+
+    public long saveCheckpoint() {
+        yieldRequested.set(true);
+        nativeLock.lock();
+        try {
+            yieldRequested.set(false);
+            if (handle == 0) {
+                return -1L;
+            }
+            flushPendingEditsLocked();
+            long saved = NativeTickBridge.nativeSaveCheckpoint(handle);
+            this.hasCheckpoint = saved >= 0;
+            this.checkpointTick = saved;
+            return saved;
+        } finally {
+            nativeLock.unlock();
+        }
+    }
+
+    public long rewindCheckpoint(ServerLevel level) {
+        yieldRequested.set(true);
+        nativeLock.lock();
+        long restored;
+        try {
+            yieldRequested.set(false);
+            if (handle == 0) {
+                throw new IllegalStateException("Region is closed.");
+            }
+            pendingBlockEdits.clear();
+            activeWarp = false;
+            queuedBgTicks = 0;
+            clearWarpBossBar();
+            restored = NativeTickBridge.nativeRestoreCheckpoint(handle);
+            overflowBlockDeltas = null;
+            overflowCursor = 0;
+            overflowCount = 0;
+            drainIntoDirectBufferLocked(0L, false, true, true);
+        } finally {
+            nativeLock.unlock();
+        }
+        applyDirectBufferToLevel(level, true);
+        return restored;
+    }
+
+    public StepStats stepWhilePaused(ServerLevel level, long ticks) {
+        this.paused = true;
+        return stepAndFlushInline(level, ticks, false);
+    }
+
+    public void showOutline(int seconds) {
+        this.outlineTicksRemaining = Math.max(this.outlineTicksRemaining, Math.max(1, seconds) * 20);
+    }
+
+    public boolean isOutlineActive() {
+        return outlineTicksRemaining > 0;
     }
 
     public boolean isWarpActive() {
@@ -624,18 +751,20 @@ public final class RegionEngine {
         }
     }
 
-    public void startAsyncWarp(long ticks, boolean stopOnQuiescent, Consumer<String> onComplete) {
+    public void startAsyncWarp(long ticks, boolean stopOnQuiescent, UUID initiatorUuid, Consumer<String> onComplete) {
         ensureWorkerStarted();
         yieldRequested.set(true);
         nativeLock.lock();
         try {
             yieldRequested.set(false);
+            flushPendingEditsLocked();
             this.activeWarp = true;
             this.warpStopOnQuiescent = stopOnQuiescent;
             this.warpRequestedTicks = ticks;
             this.warpExecutedTicks = 0;
             this.warpStartNs = System.nanoTime();
             this.warpStopReason = 0;
+            this.warpInitiatorUuid = initiatorUuid;
             this.warpCompletionCallback = onComplete;
             this.pendingWarpCompletionMessage = null;
             this.queuedBgTicks = 0;
@@ -656,9 +785,192 @@ public final class RegionEngine {
             activeWarp = false;
             warpCompletionCallback = null;
             pendingWarpCompletionMessage = null;
+            clearWarpBossBar();
             return true;
         } finally {
             nativeLock.unlock();
+        }
+    }
+
+    private void clearWarpBossBar() {
+        if (warpBossBar != null) {
+            warpBossBar.removeAllPlayers();
+            warpBossBar.setVisible(false);
+            warpBossBar = null;
+        }
+        warpInitiatorUuid = null;
+    }
+
+    private void updateWarpBossBar(ServerLevel level) {
+        if (!activeWarp) {
+            clearWarpBossBar();
+            return;
+        }
+        long req = Math.max(1L, warpRequestedTicks);
+        long done = Math.min(req, warpExecutedTicks);
+        float progress = Math.max(0.0f, Math.min(1.0f, (float) done / (float) req));
+        long elapsedNs = Math.max(1L, System.nanoTime() - warpStartNs);
+        double tps = done * 1e9 / elapsedNs;
+        StepStats st = lastStats;
+        BossEvent.BossBarColor color = switch (st.tier()) {
+            case 2 -> BossEvent.BossBarColor.BLUE;
+            case 1 -> BossEvent.BossBarColor.PURPLE;
+            default -> BossEvent.BossBarColor.YELLOW;
+        };
+        Component title = Component.literal(String.format(
+                Locale.ROOT,
+                "Nucleation '%s' | Warping %.0f%% (%,d / %,d t) | %s | %,.0f TPS",
+                name, progress * 100.0f, done, req, st.tierName(), tps
+        ));
+        if (warpBossBar == null) {
+            warpBossBar = new ServerBossEvent(
+                    UUID.randomUUID(),
+                    title,
+                    color,
+                    BossEvent.BossBarOverlay.PROGRESS
+            );
+        } else {
+            warpBossBar.setName(title);
+            warpBossBar.setColor(color);
+        }
+        warpBossBar.setProgress(progress);
+        warpBossBar.setVisible(true);
+
+        for (ServerPlayer player : level.players()) {
+            boolean show = (warpInitiatorUuid != null && warpInitiatorUuid.equals(player.getUUID()))
+                    || box.inflatedBy(48).isInside(player.blockPosition())
+                    || NucleationRegionManager.isHudEnabled(player.getUUID());
+            if (show) {
+                warpBossBar.addPlayer(player);
+            } else {
+                warpBossBar.removePlayer(player);
+            }
+        }
+    }
+
+    private void tickOutlineParticles(ServerLevel level) {
+        if (outlineTicksRemaining <= 0) {
+            return;
+        }
+        outlineTicksRemaining--;
+        if ((outlineTicksRemaining & 3) != 0) {
+            return;
+        }
+        int rgb = switch (lastStats.tier()) {
+            case 2 -> 0x22EEFF; // CraneliftJIT: electric cyan
+            case 1 -> 0xBB55FF; // LiveCompiled: vivid violet
+            default -> 0xFFAA22; // Dynamic: warm amber
+        };
+        DustParticleOptions dust = new DustParticleOptions(rgb, 1.35f);
+        double x0 = box.minX();
+        double y0 = box.minY();
+        double z0 = box.minZ();
+        double x1 = box.maxX() + 1.0;
+        double y1 = box.maxY() + 1.0;
+        double z1 = box.maxZ() + 1.0;
+        double stepX = Math.max(0.75, (x1 - x0) / 40.0);
+        double stepY = Math.max(0.75, (y1 - y0) / 40.0);
+        double stepZ = Math.max(0.75, (z1 - z0) / 40.0);
+
+        for (ServerPlayer p : level.players()) {
+            if (!box.inflatedBy(128).isInside(p.blockPosition())) {
+                continue;
+            }
+            for (double x = x0; x <= x1 + 0.01; x += stepX) {
+                level.sendParticles(p, dust, true, false, x, y0, z0, 1, 0, 0, 0, 0);
+                level.sendParticles(p, dust, true, false, x, y0, z1, 1, 0, 0, 0, 0);
+                level.sendParticles(p, dust, true, false, x, y1, z0, 1, 0, 0, 0, 0);
+                level.sendParticles(p, dust, true, false, x, y1, z1, 1, 0, 0, 0, 0);
+            }
+            for (double y = y0 + stepY; y < y1 - 0.01; y += stepY) {
+                level.sendParticles(p, dust, true, false, x0, y, z0, 1, 0, 0, 0, 0);
+                level.sendParticles(p, dust, true, false, x1, y, z0, 1, 0, 0, 0, 0);
+                level.sendParticles(p, dust, true, false, x0, y, z1, 1, 0, 0, 0, 0);
+                level.sendParticles(p, dust, true, false, x1, y, z1, 1, 0, 0, 0, 0);
+            }
+            for (double z = z0 + stepZ; z < z1 - 0.01; z += stepZ) {
+                level.sendParticles(p, dust, true, false, x0, y0, z, 1, 0, 0, 0, 0);
+                level.sendParticles(p, dust, true, false, x1, y0, z, 1, 0, 0, 0, 0);
+                level.sendParticles(p, dust, true, false, x0, y1, z, 1, 0, 0, 0, 0);
+                level.sendParticles(p, dust, true, false, x1, y1, z, 1, 0, 0, 0, 0);
+            }
+        }
+    }
+
+    public Component formatActionBarHud() {
+        StepStats st = lastStats;
+        ChatFormatting tierColor = switch (st.tier()) {
+            case 2 -> ChatFormatting.AQUA;
+            case 1 -> ChatFormatting.LIGHT_PURPLE;
+            default -> ChatFormatting.GOLD;
+        };
+        double tps = st.elapsedNs() > 0 && st.ticksRun() > 0
+                ? (st.ticksRun() * 1e9 / st.elapsedNs())
+                : 0.0;
+        double flushMs = lastFlushNs / 1e6;
+        MutableComponent line = Component.literal("⚡ ")
+                .withStyle(tierColor)
+                .append(Component.literal(name).withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
+                .append(Component.literal(" | ").withStyle(ChatFormatting.DARK_GRAY))
+                .append(Component.literal(st.tierName()).withStyle(tierColor))
+                .append(Component.literal(" | ").withStyle(ChatFormatting.DARK_GRAY));
+        if (activeWarp) {
+            long pct = warpRequestedTicks > 0 ? (warpExecutedTicks * 100L / warpRequestedTicks) : 0L;
+            line.append(Component.literal(String.format(Locale.ROOT, "WARP %d%%", pct))
+                    .withStyle(ChatFormatting.GREEN));
+        } else if (paused) {
+            line.append(Component.literal("PAUSED").withStyle(ChatFormatting.RED));
+        } else {
+            line.append(Component.literal(String.format(Locale.ROOT, "%dx (%,.0f TPS)", rate, tps))
+                    .withStyle(ChatFormatting.GREEN));
+        }
+        line.append(Component.literal(String.format(
+                Locale.ROOT,
+                " | flush %.1fms (%d Δ) | %s",
+                flushMs,
+                lastBlockDeltas,
+                describeVisualMode()
+        )).withStyle(ChatFormatting.GRAY));
+        return line;
+    }
+
+    private void checkFlushBudgetHint(ServerLevel level) {
+        if (flushHintShown
+                || visualSkipMask != NativeTickBridge.VISUAL_PRESET_ALL
+                || flushBudgetMs <= 0
+                || rate <= 1) {
+            consecutiveOverBudgetFlushes = 0;
+            return;
+        }
+        if (lastFlushNs >= flushBudgetMs * 900_000L || overflowCursor < overflowCount) {
+            consecutiveOverBudgetFlushes++;
+            if (consecutiveOverBudgetFlushes >= 20) {
+                flushHintShown = true;
+                Component hint = Component.literal("[Nucleation] ")
+                        .withStyle(ChatFormatting.GOLD)
+                        .append(Component.literal("Visual flush on '" + name + "' is hitting the "
+                                + flushBudgetMs + "ms budget. ").withStyle(ChatFormatting.YELLOW))
+                        .append(Component.literal("[Switch to nodust]")
+                                .withStyle(s -> s.withColor(ChatFormatting.AQUA)
+                                        .withBold(true)
+                                        .withClickEvent(new ClickEvent.RunCommand("/nuc visual nodust " + name))
+                                        .withHoverEvent(new HoverEvent.ShowText(
+                                                Component.literal("Skip interior dust visuals while keeping simulation 100% vanilla exact")))))
+                        .append(Component.literal(" "))
+                        .append(Component.literal("[display]")
+                                .withStyle(s -> s.withColor(ChatFormatting.LIGHT_PURPLE)
+                                        .withBold(true)
+                                        .withClickEvent(new ClickEvent.RunCommand("/nuc visual display " + name))
+                                        .withHoverEvent(new HoverEvent.ShowText(
+                                                Component.literal("Show only lamps/displays/map changes")))));
+                for (ServerPlayer p : level.players()) {
+                    if (box.inflatedBy(96).isInside(p.blockPosition())) {
+                        p.sendSystemMessage(hint);
+                    }
+                }
+            }
+        } else {
+            consecutiveOverBudgetFlushes = 0;
         }
     }
 
@@ -667,6 +979,22 @@ public final class RegionEngine {
             return;
         }
         serverTickCounter++;
+        tickOutlineParticles(level);
+        updateWarpBossBar(level);
+
+        // Flush any queued external player / WorldEdit edits in one single batch!
+        if (!pendingBlockEdits.isEmpty()) {
+            yieldRequested.set(true);
+            nativeLock.lock();
+            try {
+                yieldRequested.set(false);
+                if (handle != 0) {
+                    flushPendingEditsLocked();
+                }
+            } finally {
+                nativeLock.unlock();
+            }
+        }
 
         // Drain any overflow visual block deltas carried over from a previous huge warp.
         if (overflowCursor < overflowCount) {
@@ -675,7 +1003,7 @@ public final class RegionEngine {
                     : Long.MAX_VALUE;
             flushOverflowBlockDeltas(level, budgetEnd);
             if (overflowCursor < overflowCount) {
-                // Still draining overflow cleanly within MSPT budget; let background worker keep running.
+                checkFlushBudgetHint(level);
                 return;
             }
         }
@@ -691,6 +1019,7 @@ public final class RegionEngine {
                 return;
             }
             stepAndFlushInline(level, rate, false);
+            checkFlushBudgetHint(level);
             return;
         }
 
@@ -723,6 +1052,7 @@ public final class RegionEngine {
                 completionCb = warpCompletionCallback;
                 pendingWarpCompletionMessage = null;
                 warpCompletionCallback = null;
+                clearWarpBossBar();
             }
 
             if (activeWarp || queuedBgTicks > 0) {
@@ -734,6 +1064,7 @@ public final class RegionEngine {
 
         if (hasFrame) {
             applyDirectBufferToLevel(level, false);
+            checkFlushBudgetHint(level);
         }
         if (completionMsg != null && completionCb != null) {
             completionCb.accept(completionMsg);
@@ -748,6 +1079,7 @@ public final class RegionEngine {
             if (handle == 0) {
                 return lastStats;
             }
+            flushPendingEditsLocked();
             syncPlayersLocked(level);
             drainIntoDirectBufferLocked(ticks, stopOnQuiescent, true, false);
         } finally {
@@ -768,6 +1100,7 @@ public final class RegionEngine {
             if (handle == 0) {
                 return false;
             }
+            flushPendingEditsLocked();
             NativeTickBridge.nativeUseBlock(
                     handle,
                     worldPos.getX() - originX,
@@ -795,18 +1128,42 @@ public final class RegionEngine {
         if (!haloBox.isInside(worldPos)) {
             return;
         }
-        String desc = BlockStateParser.serialize(newState);
-        withNativeLock(() -> {
-            if (handle != 0) {
-                NativeTickBridge.nativeSetBlock(
-                        handle,
-                        worldPos.getX() - originX,
-                        worldPos.getY() - originY,
-                        worldPos.getZ() - originZ,
-                        desc
-                );
-            }
-        });
+        // Coalesce rapid player/WorldEdit edits and flush them in one batch on the next tick.
+        pendingBlockEdits.put(worldPos.immutable(), newState);
+    }
+
+    private void flushPendingEditsLocked() {
+        if (pendingBlockEdits.isEmpty() || handle == 0) {
+            return;
+        }
+        int n = pendingBlockEdits.size();
+        if (n == 1) {
+            Map.Entry<BlockPos, BlockState> only = pendingBlockEdits.entrySet().iterator().next();
+            BlockPos wp = only.getKey();
+            String desc = BlockStateParser.serialize(only.getValue());
+            pendingBlockEdits.clear();
+            NativeTickBridge.nativeSetBlock(
+                    handle,
+                    wp.getX() - originX,
+                    wp.getY() - originY,
+                    wp.getZ() - originZ,
+                    desc
+            );
+            return;
+        }
+        int[] coords = new int[n * 3];
+        String[] descs = new String[n];
+        int i = 0;
+        for (Map.Entry<BlockPos, BlockState> entry : pendingBlockEdits.entrySet()) {
+            BlockPos wp = entry.getKey();
+            coords[i * 3] = wp.getX() - originX;
+            coords[i * 3 + 1] = wp.getY() - originY;
+            coords[i * 3 + 2] = wp.getZ() - originZ;
+            descs[i] = BlockStateParser.serialize(entry.getValue());
+            i++;
+        }
+        pendingBlockEdits.clear();
+        NativeTickBridge.nativeSetBlocksBatch(handle, coords, descs);
     }
 
     public void syncContainerFromLevel(ServerLevel level, BlockPos worldPos) {
@@ -858,6 +1215,11 @@ public final class RegionEngine {
 
     public void unbind(ServerLevel level) {
         closed = true;
+        clearWarpBossBar();
+        if (keepLoaded && level != null) {
+            applyChunkForceLoad(level, false);
+            keepLoaded = false;
+        }
         yieldRequested.set(true);
         nativeLock.lock();
         int[] pending = null;
@@ -867,6 +1229,7 @@ public final class RegionEngine {
             queuedBgTicks = 0;
             workerWake.signalAll();
             if (handle != 0 && level != null) {
+                flushPendingEditsLocked();
                 // Force full sync on unbind so any visually-skipped dust/diodes catch up 100%!
                 drainIntoDirectBufferLocked(0L, false, true, true);
                 hasFinalFrame = true;

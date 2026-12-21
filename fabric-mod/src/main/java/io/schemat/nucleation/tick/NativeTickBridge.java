@@ -231,6 +231,9 @@ public final class NativeTickBridge {
     /** Accepts interior coordinates {@code 0..size} and 1-block halo {@code -1..=size}. */
     public static native void nativeSetBlock(long handle, int lx, int ly, int lz, String descriptor);
 
+    /** Batch-apply external block edits (rebuilds behaviours/physics at most once). */
+    public static native void nativeSetBlocksBatch(long handle, int[] coords, String[] descriptors);
+
     public static native void nativeSetPlayer(
             long handle,
             int u0, int u1, int u2, int u3,
@@ -247,4 +250,12 @@ public final class NativeTickBridge {
     public static native void nativeSetJitEnabled(long handle, boolean enabled);
 
     public static native void nativeSetFastWire(long handle, boolean enabled);
+
+    public static native void nativeSetAutocompile(long handle, boolean enabled);
+
+    /** Save an in-memory checkpoint; returns saved simulation tick. */
+    public static native long nativeSaveCheckpoint(long handle);
+
+    /** Restore last saved checkpoint; returns restored simulation tick (throws if none). */
+    public static native long nativeRestoreCheckpoint(long handle);
 }

@@ -736,3 +736,84 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeSe
     let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
     engine.set_fast_wire(enabled == JNI_TRUE);
 }
+
+/// Apply a batch of external block edits in one call (e.g. live building or
+/// WorldEdit pastes), rebuilding behaviours and physics tables at most once.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeSetBlocksBatch<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    coords: JIntArray<'local>,
+    descriptors: JObjectArray<'local>,
+) {
+    if handle == 0 {
+        return;
+    }
+    let res: Result<(), String> = (|| {
+        let raw_coords = read_int_array(&env, &coords)?;
+        let raw_descs = read_string_array(&mut env, &descriptors)?;
+        let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+        engine.set_blocks_batch(&raw_coords, &raw_descs)
+    })();
+    if let Err(e) = res {
+        throw_runtime(&mut env, &e);
+    }
+}
+
+/// Enable/disable live debounced autocompile (`Dynamic -> LiveCompiled -> CraneliftJIT`).
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeSetAutocompile<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    enabled: jboolean,
+) {
+    if handle == 0 {
+        return;
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    engine.set_autocompile(enabled == JNI_TRUE);
+}
+
+/// Save a full in-memory checkpoint of the region and return the checkpoint tick.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeSaveCheckpoint<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> jlong {
+    if handle == 0 {
+        return -1;
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    engine.save_checkpoint() as jlong
+}
+
+/// Restore the last saved checkpoint and return the restored tick (or throw if none).
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeRestoreCheckpoint<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> jlong {
+    if handle == 0 {
+        return -1;
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    match engine.restore_checkpoint() {
+        Ok(t) => t as jlong,
+        Err(e) => {
+            throw_runtime(&mut env, &e);
+            -1
+        }
+    }
+}

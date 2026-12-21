@@ -26,6 +26,7 @@ public final class NucleationTickMod implements ModInitializer {
                 (dispatcher, registryAccess, environment) -> NucleationCommand.register(dispatcher)
         );
         ServerTickEvents.END_SERVER_TICK.register(NucleationRegionManager::onServerTick);
+        ServerLifecycleEvents.SERVER_STARTED.register(NucleationRegionManager::onServerStarted);
         ServerLifecycleEvents.SERVER_STOPPING.register(NucleationRegionManager::onServerStopping);
     }
 }
