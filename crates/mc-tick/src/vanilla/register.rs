@@ -1416,10 +1416,35 @@ pub fn register_all_at(
             "minecraft:campfire" | "minecraft:soul_campfire" => {
                 table.register_inert(*id, Inert::new("campfire"));
             }
-            // A lectern pulses and feeds a comparator when a *player* turns a
-            // page. With no book there is no page and no signal, ever.
-            "minecraft:lectern" if !descriptor.flag("has_book") => {
+            // A lectern pulses only when a player turns a page. When unpowered it
+            // stays fixed (comparator readings of its current page survive via
+            // ComparatorBlockEntity OutputSignal).
+            "minecraft:lectern" if !descriptor.flag("powered") => {
                 table.register_inert(*id, Inert::new("lectern"));
+            }
+            // MC 1.21.9+ / 26.x decorative wood shelves store hotbar items on
+            // player right-click and never schedule redstone ticks on their own.
+            name if name.ends_with("_shelf") => {
+                table.register_inert(*id, Inert::new("shelf"));
+            }
+            // MC 1.21.9+ / 26.x oxidized/waxed lightning rods (same inert fixed point
+            // as plain `minecraft:lightning_rod` when unpowered / without lightning).
+            name if name.ends_with("_lightning_rod") && !descriptor.flag("powered") => {
+                table.register_inert(*id, Inert::new("lightning_rod"));
+            }
+            // Fully oxidized copper cannot weather further and has no redstone behaviour.
+            "minecraft:oxidized_copper" => {
+                table.register_inert(*id, Inert::new("oxidized_copper"));
+            }
+            // Chain/repeating command blocks without scripted programs act as solid blocks.
+            "minecraft:chain_command_block" | "minecraft:repeating_command_block" => {
+                table.register_inert(*id, Inert::new("command_block"));
+            }
+            // Inactive sculk sensors without vibration events stay at their fixed point.
+            "minecraft:sculk_sensor" | "minecraft:calibrated_sculk_sensor"
+                if descriptor.get("sculk_sensor_phase") == Some("inactive") =>
+            {
+                table.register_inert(*id, Inert::new("sculk_sensor"));
             }
             // Tripwire is pressed by entities intersecting it. An unpressed
             // string in an entity-free world stays unpressed.

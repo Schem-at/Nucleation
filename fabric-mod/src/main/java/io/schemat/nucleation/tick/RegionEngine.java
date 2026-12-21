@@ -199,9 +199,9 @@ public final class RegionEngine {
         int sy = box.getYSpan();
         int sz = box.getZSpan();
         long vol = (long) sx * sy * sz;
-        if (vol <= 0 || vol > 8_000_000L) {
+        if (vol <= 0 || vol > 32_000_000L) {
             throw new IllegalArgumentException(
-                    "Region volume " + vol + " must be between 1 and 8,000,000 blocks.");
+                    "Region volume " + vol + " must be between 1 and 32,000,000 blocks.");
         }
 
         // 1. Snapshot interior blocks + 1-block outer boundary halo so border blocks

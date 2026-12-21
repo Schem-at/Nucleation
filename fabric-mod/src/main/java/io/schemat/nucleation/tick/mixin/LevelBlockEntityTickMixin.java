@@ -1,29 +1,36 @@
 package io.schemat.nucleation.tick.mixin;
 
 import io.schemat.nucleation.tick.NucleationRegionManager;
-import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
-import org.spongepowered.asm.mixin.injection.Redirect;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
  * Suppresses vanilla block-entity ticking (hoppers, crafters, etc.) inside
  * regions currently driven by Nucleation so items are never double-transferred.
+ *
+ * <p>Uses {@code @Inject(HEAD)} on {@code LevelChunk$BoundTickingBlockEntity.tick()}
+ * instead of {@code @Redirect} on {@code Level.tickBlockEntities()} so it stays
+ * 100% compatible with Lithium's {@code chunk_tickable} optimization.
  */
-@Mixin(Level.class)
+@Mixin(targets = "net.minecraft.world.level.chunk.LevelChunk$BoundTickingBlockEntity")
 public abstract class LevelBlockEntityTickMixin {
-    @Redirect(
-            method = "tickBlockEntities",
-            at = @At(
-                    value = "INVOKE",
-                    target = "Lnet/minecraft/world/level/Level;shouldTickBlocksAt(Lnet/minecraft/core/BlockPos;)Z"
-            )
-    )
-    private boolean nucleation$suppressBlockEntityTick(Level level, BlockPos pos) {
-        if (NucleationRegionManager.isTickSuppressed(level, pos)) {
-            return false;
+    @Shadow
+    @Final
+    private BlockEntity blockEntity;
+
+    @Inject(method = "tick", at = @At("HEAD"), cancellable = true)
+    private void nucleation$suppressBlockEntityTick(CallbackInfo ci) {
+        if (blockEntity != null) {
+            Level level = blockEntity.getLevel();
+            if (level != null && NucleationRegionManager.isTickSuppressed(level, blockEntity.getBlockPos())) {
+                ci.cancel();
+            }
         }
-        return level.shouldTickBlocksAt(pos);
     }
 }

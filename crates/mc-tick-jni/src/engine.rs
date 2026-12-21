@@ -100,6 +100,7 @@ pub struct FabricRegionEngine {
     pub size: (i32, i32, i32),
     sim: Simulation,
     jit_enabled: bool,
+    jit_compile_attempted: bool,
     jit_graph: Option<NativeTickGraph>,
     /// Whether `jit_graph` has unsynced state that must be flushed back into `sim`
     /// before reading block/comparator deltas or falling back to `sim`.
@@ -211,9 +212,9 @@ impl FabricRegionEngine {
             .checked_mul(sy as usize)
             .and_then(|v| v.checked_mul(sz as usize))
             .ok_or_else(|| "region volume overflow".to_string())?;
-        if vol > 8_000_000 {
+        if vol > 32_000_000 {
             return Err(format!(
-                "region volume {vol} exceeds 8,000,000 cell safety limit"
+                "region volume {vol} exceeds 32,000,000 cell safety limit"
             ));
         }
 
@@ -389,6 +390,7 @@ impl FabricRegionEngine {
             size: snap.size,
             sim,
             jit_enabled: true,
+            jit_compile_attempted: false,
             jit_graph: None,
             jit_dirty: false,
             flushed_states,
@@ -485,11 +487,14 @@ impl FabricRegionEngine {
     }
 
     fn try_compile_jit(&mut self) {
-        if !self.jit_enabled || self.jit_graph.is_some() {
+        if !self.jit_enabled || self.jit_graph.is_some() || self.jit_compile_attempted {
             return;
         }
-        if !self.sim.is_quiescent()
-            || !self.sim.minecarts().is_empty()
+        if !self.sim.is_quiescent() {
+            return;
+        }
+        self.jit_compile_attempted = true;
+        if !self.sim.minecarts().is_empty()
             || !self.sim.entity_bodies().is_empty()
             || !self.sim.item_entities().is_empty()
             || !self.sim.arrows().is_empty()
@@ -517,6 +522,7 @@ impl FabricRegionEngine {
     fn drop_jit(&mut self) {
         self.flush_jit_to_sim();
         self.jit_graph = None;
+        self.jit_compile_attempted = false;
     }
 
     /// Spawn an entity into a live engine (drops Tier 2 JIT if active).
@@ -551,6 +557,7 @@ impl FabricRegionEngine {
         if !enabled {
             self.drop_jit();
         } else {
+            self.jit_compile_attempted = false;
             self.try_compile_jit();
         }
     }
