@@ -312,6 +312,8 @@ pub struct EvolutionConfig {
     pub latency_weight: f64,
     /// Penalty per mutated gene (tie-breaker favoring minimal edits; default `0.5`).
     pub parsimony_weight: f64,
+    /// Enable opt-in fast wire-network collapsing during evolution (default `false`).
+    pub fast_wire: bool,
 }
 
 impl Default for EvolutionConfig {
@@ -328,6 +330,7 @@ impl Default for EvolutionConfig {
             include_comparators: false,
             latency_weight: 100.0,
             parsimony_weight: 0.5,
+            fast_wire: false,
         }
     }
 }
@@ -480,6 +483,10 @@ impl EvolutionEngine {
                 &uncached,
                 || {
                     let (mut sim, _) = make_sim(base_origin);
+                    sim.world_mut().set_live_wire_plans(true);
+                    if self.config.fast_wire {
+                        sim.set_fast_wire(true);
+                    }
                     let _ = space.prepare_simulation(&mut sim, base_origin);
                     sim
                 },

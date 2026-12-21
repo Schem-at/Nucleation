@@ -15,6 +15,8 @@ mod gpu_tick_graph;
 pub use gpu::{Gpu, GpuClocked, GpuContext};
 #[cfg(feature = "gpu")]
 pub use gpu_tick_graph::{GpuTickGraph, GpuTickMode};
+#[cfg(feature = "native")]
+mod hybrid;
 #[cfg(all(test, feature = "native"))]
 mod kernel_tests;
 #[cfg(feature = "native")]
@@ -24,6 +26,8 @@ mod native_tick_graph;
 mod trace;
 pub mod tick_graph;
 pub mod wgsl;
+#[cfg(feature = "native")]
+pub use hybrid::{HybridStats, HybridStepOutcome, HybridTickGraph};
 #[cfg(feature = "native")]
 pub use native::Native;
 #[cfg(feature = "native")]

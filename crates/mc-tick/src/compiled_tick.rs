@@ -32,7 +32,7 @@ use crate::world::World;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-const MAX_WORLD_CELLS: usize = 16 * 1024 * 1024;
+const MAX_WORLD_CELLS: usize = 36 * 1024 * 1024;
 const RING_SLOTS: usize = 64;
 const RING_MASK_BITS: u64 = (RING_SLOTS as u64) - 1;
 const NO_NODE: u32 = u32::MAX;
@@ -448,10 +448,10 @@ impl CompiledTickEngine {
             if pre_logic < 4 {
                 return TryCompileOutcome::Ineligible;
             }
-            if pre_pistons > 4 && pre_logic < pre_pistons * 32 {
+            if pre_pistons > 4 && pre_logic < pre_pistons * 8 {
                 return TryCompileOutcome::Ineligible;
             }
-            if pre_boundaries > 512 && pre_logic < pre_boundaries * 8 {
+            if pre_boundaries > 512 && pre_logic < pre_boundaries * 2 {
                 return TryCompileOutcome::Ineligible;
             }
             pre_nodes = pre_logic + pre_boundaries;

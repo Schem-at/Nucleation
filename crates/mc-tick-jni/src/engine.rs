@@ -19,7 +19,7 @@ use mc_tick::structure::{
     SpawnedArrow, SpawnedBody, SpawnedEntity, SpawnedItem, SpawnedMinecart, SpawnedWindCharge,
 };
 use mc_tick::{Bounds, Pos, Simulation, StateId, StopReason, TickPriority};
-use mc_tick_jit::{NativeTickGraph, TickGraph};
+use mc_tick_jit::{HybridStepOutcome, HybridTickGraph, NativeTickGraph, TickGraph};
 
 /// Padding margin around the bound region inside `mc-tick` so the 1-block outer
 /// halo and edge neighbor reads stay strictly interior without panics.
@@ -276,6 +276,97 @@ pub struct InventorySlotDelta {
     pub item_id: String,
 }
 
+/// Sparse 16×16×16 section-backed snapshot of the last `StateId` flushed to
+/// `ServerLevel`. Eliminates multi-megabyte dense air allocations on sparse
+/// mega-regions (e.g. 26 MB -> ~3 MB on 13M-cell Sudoku) and lets full-sync
+/// drains skip empty 4096-block sections in O(1).
+struct SparseFlushedStates {
+    sec_sx: usize,
+    sec_sz: usize,
+    sections: Vec<Option<Box<[StateId; 4096]>>>,
+}
+
+impl SparseFlushedStates {
+    fn new(sx: i32, sy: i32, sz: i32) -> Self {
+        let sec_sx = ((sx + 15) >> 4).max(1) as usize;
+        let sec_sy = ((sy + 15) >> 4).max(1) as usize;
+        let sec_sz = ((sz + 15) >> 4).max(1) as usize;
+        Self {
+            sec_sx,
+            sec_sz,
+            sections: vec![None; sec_sx * sec_sy * sec_sz],
+        }
+    }
+
+    #[inline(always)]
+    fn sec_index(&self, x: i32, y: i32, z: i32) -> usize {
+        (((y >> 4) as usize) * self.sec_sz + ((z >> 4) as usize)) * self.sec_sx + ((x >> 4) as usize)
+    }
+
+    #[inline(always)]
+    fn local_index(x: i32, y: i32, z: i32) -> usize {
+        (((y & 15) as usize) << 8) | (((z & 15) as usize) << 4) | ((x & 15) as usize)
+    }
+
+    #[inline(always)]
+    fn get(&self, x: i32, y: i32, z: i32) -> StateId {
+        match &self.sections[self.sec_index(x, y, z)] {
+            Some(sec) => sec[Self::local_index(x, y, z)],
+            None => StateId::AIR,
+        }
+    }
+
+    #[inline(always)]
+    fn set(&mut self, x: i32, y: i32, z: i32, sid: StateId) {
+        let si = self.sec_index(x, y, z);
+        if sid == StateId::AIR {
+            if let Some(sec) = &mut self.sections[si] {
+                sec[Self::local_index(x, y, z)] = StateId::AIR;
+            }
+            return;
+        }
+        let sec = self.sections[si].get_or_insert_with(|| Box::new([StateId::AIR; 4096]));
+        sec[Self::local_index(x, y, z)] = sid;
+    }
+
+    #[inline(always)]
+    fn has_section(&self, sx_i: usize, sy_i: usize, sz_i: usize) -> bool {
+        self.sections[(sy_i * self.sec_sz + sz_i) * self.sec_sx + sx_i].is_some()
+    }
+}
+
+enum ActiveJit {
+    Pure(Box<NativeTickGraph>),
+    Hybrid(Box<HybridTickGraph>),
+}
+
+impl ActiveJit {
+    fn tick_count(&self) -> u64 {
+        match self {
+            Self::Pure(j) => j.tick_count(),
+            Self::Hybrid(h) => h.tick_count(),
+        }
+    }
+
+    fn code_bytes(&self) -> usize {
+        match self {
+            Self::Pure(j) => j.code_bytes(),
+            Self::Hybrid(h) => h.code_bytes(),
+        }
+    }
+
+    fn sync_to_sim(&mut self, sim: &mut Simulation) {
+        match self {
+            Self::Pure(j) => {
+                j.sync_to_sim(sim);
+            }
+            Self::Hybrid(h) => {
+                h.sync_to_sim(sim);
+            }
+        }
+    }
+}
+
 /// One accelerated region hosted inside a Minecraft Fabric server.
 pub struct FabricRegionEngine {
     pub origin: Pos,
@@ -283,7 +374,7 @@ pub struct FabricRegionEngine {
     sim: Simulation,
     jit_enabled: bool,
     jit_compile_attempted: bool,
-    jit_graph: Option<NativeTickGraph>,
+    jit_graph: Option<ActiveJit>,
     /// Whether `jit_graph` has unsynced state that must be flushed back into `sim`
     /// before reading block/comparator deltas or falling back to `sim`.
     jit_dirty: bool,
@@ -294,10 +385,10 @@ pub struct FabricRegionEngine {
     edit_quiet_ticks: u32,
     /// Optional user-created checkpoint for instant `/nuc rewind`.
     saved_checkpoint: Option<mc_tick::Checkpoint>,
-    /// Dense snapshot (`y * sx * sz + z * sx + x`) of the last `StateId` actually
-    /// flushed to `ServerLevel`. Skipped visual deltas intentionally leave this
-    /// untouched so `/nucleation sync` or `unbind` restores 100% exact parity.
-    flushed_states: Vec<StateId>,
+    /// Sparse 16³ section snapshot of the last `StateId` actually flushed to
+    /// `ServerLevel`. Skipped visual deltas intentionally leave this untouched
+    /// so `/nucleation sync` or `unbind` restores 100% exact parity.
+    flushed_states: SparseFlushedStates,
     /// Highest non-air local `y` per `(z * sx + x)` column (`-1` if empty), used
     /// for `VISUAL_MAP_ONLY` mode to flush top-surface map blocks cleanly.
     column_top_y: Vec<i32>,
@@ -631,45 +722,29 @@ impl FabricRegionEngine {
             ));
         }
 
-        // Register ticking block entities (e.g. hoppers) inside the region only.
-        for &(pos, _) in &snap.blocks {
+        // Register ticking block entities (e.g. hoppers) + populate sparse flushed
+        // snapshot and column top_y heightmap in a single O(non-air blocks) pass!
+        let mut flushed_states = SparseFlushedStates::new(sx, sy, sz);
+        let mut column_top_y = vec![-1i32; (sx as usize) * (sz as usize)];
+        let row_len = sx as usize;
+        for &(pos, pidx) in &snap.blocks {
             if pos.x < 0 || pos.x >= sx || pos.y < 0 || pos.y >= sy || pos.z < 0 || pos.z >= sz {
                 continue;
             }
-            let state = sim.world().get(pos);
+            let state = palette_ids[pidx];
+            if state != StateId::AIR {
+                flushed_states.set(pos.x, pos.y, pos.z, state);
+                let col_idx = (pos.z as usize) * row_len + (pos.x as usize);
+                if pos.y > column_top_y[col_idx] {
+                    column_top_y[col_idx] = pos.y;
+                }
+            }
             let is_ticker = sim
                 .behaviours()
                 .get(state)
                 .is_some_and(|b| b.ticks_as_block_entity());
             if is_ticker {
                 sim.add_block_entity_ticker(pos);
-            }
-        }
-
-        // Snapshot initial interior block states and compute initial column top_y heightmap.
-        let mut flushed_states = vec![StateId::AIR; vol];
-        let mut column_top_y = vec![-1i32; (sx as usize) * (sz as usize)];
-        let row_len = sx as usize;
-        for y in 0..sy {
-            for z in 0..sz {
-                let dst_start = Self::cell_index(sx, sz, 0, y, z);
-                let col_base = (z as usize) * row_len;
-                if let Some(src) = sim.world().row_slice(0, y, z, row_len) {
-                    flushed_states[dst_start..dst_start + row_len].copy_from_slice(src);
-                    for x in 0..row_len {
-                        if src[x] != StateId::AIR {
-                            column_top_y[col_base + x] = y;
-                        }
-                    }
-                } else {
-                    for x in 0..sx {
-                        let sid = sim.world().get(Pos::new(x, y, z));
-                        flushed_states[dst_start + x as usize] = sid;
-                        if sid != StateId::AIR {
-                            column_top_y[col_base + x as usize] = y;
-                        }
-                    }
-                }
             }
         }
 
@@ -726,7 +801,11 @@ impl FabricRegionEngine {
             last_tier: ExecutionTier::Dynamic,
         };
         engine.refresh_visual_classes();
-        engine.try_compile_jit();
+        // Compile small regions synchronously (<2 ms); defer huge regions (>100k cells)
+        // so server-thread `/nuc bind` never stalls on Cranelift codegen.
+        if vol <= 100_000 {
+            engine.try_compile_jit();
+        }
         Ok(engine)
     }
 
@@ -1149,11 +1228,6 @@ impl FabricRegionEngine {
     }
 
     #[inline]
-    fn cell_index(sx: i32, sz: i32, x: i32, y: i32, z: i32) -> usize {
-        (y as usize) * (sx as usize) * (sz as usize) + (z as usize) * (sx as usize) + (x as usize)
-    }
-
-    #[inline]
     fn in_bounds(&self, pos: Pos) -> bool {
         pos.x >= 0
             && pos.x < self.size.0
@@ -1194,17 +1268,26 @@ impl FabricRegionEngine {
             return;
         }
         self.jit_compile_attempted = true;
-        if !self.sim.minecarts().is_empty()
+        let has_entities = !self.sim.minecarts().is_empty()
             || !self.sim.entity_bodies().is_empty()
             || !self.sim.item_entities().is_empty()
             || !self.sim.arrows().is_empty()
-            || !self.sim.wind_charges().is_empty()
-        {
-            return;
+            || !self.sim.wind_charges().is_empty();
+        if !has_entities {
+            if let Ok(graph) = TickGraph::compile(&self.sim) {
+                if let Ok(native) = NativeTickGraph::compile(graph, DEFAULT_MAX_JIT_NODES) {
+                    self.jit_graph = Some(ActiveJit::Pure(Box::new(native)));
+                    self.jit_dirty = false;
+                    return;
+                }
+            }
         }
-        if let Ok(graph) = TickGraph::compile(&self.sim) {
-            if let Ok(native) = NativeTickGraph::compile(graph, DEFAULT_MAX_JIT_NODES) {
-                self.jit_graph = Some(native);
+        // Mixed regions with pistons/hoppers/crafters/observers/entities: partition
+        // automatically so large static logic islands compile to Cranelift native JIT!
+        if let Ok(hybrid) = HybridTickGraph::compile(&self.sim, DEFAULT_MAX_JIT_NODES) {
+            let st = hybrid.stats();
+            if st.static_nodes >= 256 || (st.static_nodes >= 8 && st.static_nodes >= st.dyn_seeds) {
+                self.jit_graph = Some(ActiveJit::Hybrid(Box::new(hybrid)));
                 self.jit_dirty = false;
             }
         }
@@ -1223,6 +1306,7 @@ impl FabricRegionEngine {
         self.flush_jit_to_sim();
         self.jit_graph = None;
         self.jit_compile_attempted = false;
+        self.sim.set_compiled_tick_suppressed(false);
     }
 
     /// Spawn an entity into a live engine (drops Tier 2 JIT if active).
@@ -1374,11 +1458,20 @@ impl FabricRegionEngine {
             return Err(format!("pos {local_pos:?} out of region bounds"));
         }
         if let Some(ref mut jit) = self.jit_graph {
-            if jit.use_block(local_pos).is_ok() {
-                self.jit_dirty = true;
-                return Ok(());
+            match jit {
+                ActiveJit::Pure(pure) => {
+                    if pure.use_block(local_pos).is_ok() {
+                        self.jit_dirty = true;
+                        return Ok(());
+                    }
+                    self.drop_jit();
+                }
+                ActiveJit::Hybrid(hybrid) => {
+                    hybrid.use_block(&mut self.sim, local_pos);
+                    self.jit_dirty = true;
+                    return Ok(());
+                }
             }
-            self.drop_jit();
         }
         self.sim.use_block(local_pos);
         Ok(())
@@ -1513,14 +1606,8 @@ impl FabricRegionEngine {
                     }
                 }
             }
-            let idx = Self::cell_index(
-                self.size.0,
-                self.size.2,
-                local_pos.x,
-                local_pos.y,
-                local_pos.z,
-            );
-            self.flushed_states[idx] = state;
+            self.flushed_states
+                .set(local_pos.x, local_pos.y, local_pos.z, state);
             self.update_column_top(local_pos.x, local_pos.y, local_pos.z, state);
         }
     }
@@ -1613,7 +1700,7 @@ impl FabricRegionEngine {
             let total_ticks = self
                 .jit_graph
                 .as_ref()
-                .map_or_else(|| self.sim.tick_count(), NativeTickGraph::tick_count);
+                .map_or_else(|| self.sim.tick_count(), ActiveJit::tick_count);
             let jit_code_bytes = self
                 .jit_graph
                 .as_ref()
@@ -1649,32 +1736,81 @@ impl FabricRegionEngine {
 
         if let Some(ref mut jit) = self.jit_graph {
             if self.probes.is_empty() {
-                let (ticks_run, stop_reason) = if stop_on_quiescent {
-                    let ran = jit.run_until_quiescent(ticks);
-                    let reason = if jit.is_quiescent() { 1 } else { 2 };
-                    (ran, reason)
-                } else {
-                    jit.run(ticks);
-                    (ticks, 0)
-                };
-                if ticks_run > 0 {
-                    self.jit_dirty = true;
+                match jit {
+                    ActiveJit::Pure(pure) => {
+                        let (ticks_run, stop_reason) = if stop_on_quiescent {
+                            let ran = pure.run_until_quiescent(ticks);
+                            let reason = if pure.is_quiescent() { 1 } else { 2 };
+                            (ran, reason)
+                        } else {
+                            pure.run(ticks);
+                            (ticks, 0)
+                        };
+                        if ticks_run > 0 {
+                            self.jit_dirty = true;
+                        }
+                        self.last_tier = ExecutionTier::CraneliftJit;
+                        let elapsed_ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                        return StepStats {
+                            ticks_run,
+                            stop_reason,
+                            tier: ExecutionTier::CraneliftJit as u8,
+                            compiled_compiles: self.sim.compiled_tick_compiles(),
+                            jit_code_bytes: pure.code_bytes() as u64,
+                            elapsed_ns,
+                            total_ticks: pure.tick_count(),
+                        };
+                    }
+                    ActiveJit::Hybrid(hybrid) => {
+                        let outcome = hybrid.run_sim(&mut self.sim, ticks, stop_on_quiescent);
+                        match outcome {
+                            HybridStepOutcome::Completed(ran) => {
+                                if ran > 0 {
+                                    self.jit_dirty = true;
+                                }
+                                self.last_tier = ExecutionTier::CraneliftJit;
+                                let elapsed_ns =
+                                    t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                                return StepStats {
+                                    ticks_run: ran,
+                                    stop_reason: 0,
+                                    tier: ExecutionTier::CraneliftJit as u8,
+                                    compiled_compiles: self.sim.compiled_tick_compiles(),
+                                    jit_code_bytes: hybrid.code_bytes() as u64,
+                                    elapsed_ns,
+                                    total_ticks: hybrid.tick_count(),
+                                };
+                            }
+                            HybridStepOutcome::Quiescent(ran) => {
+                                if ran > 0 {
+                                    self.jit_dirty = true;
+                                }
+                                self.last_tier = ExecutionTier::CraneliftJit;
+                                let elapsed_ns =
+                                    t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                                return StepStats {
+                                    ticks_run: ran,
+                                    stop_reason: 1,
+                                    tier: ExecutionTier::CraneliftJit as u8,
+                                    compiled_compiles: self.sim.compiled_tick_compiles(),
+                                    jit_code_bytes: hybrid.code_bytes() as u64,
+                                    elapsed_ns,
+                                    total_ticks: hybrid.tick_count(),
+                                };
+                            }
+                            HybridStepOutcome::Bailed(_ran) => {
+                                // Static state already synced into `self.sim`; drop hybrid JIT cleanly.
+                                self.jit_graph = None;
+                                self.jit_dirty = false;
+                            }
+                        }
+                    }
                 }
-                self.last_tier = ExecutionTier::CraneliftJit;
-                let elapsed_ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                return StepStats {
-                    ticks_run,
-                    stop_reason,
-                    tier: ExecutionTier::CraneliftJit as u8,
-                    compiled_compiles: self.sim.compiled_tick_compiles(),
-                    jit_code_bytes: jit.code_bytes() as u64,
-                    elapsed_ns,
-                    total_ticks: jit.tick_count(),
-                };
+            } else {
+                // When logic-analyzer probes are attached, flush JIT back so every tick
+                // is sampled at exact 1-tick resolution across all unlimited channels.
+                self.flush_jit_to_sim();
             }
-            // When logic-analyzer probes are attached, flush JIT back so every tick
-            // is sampled at exact 1-tick resolution across all unlimited channels.
-            self.flush_jit_to_sim();
         }
 
         let start_tick = self.sim.tick_count();
@@ -1792,40 +1928,56 @@ impl FabricRegionEngine {
             if effective_mask == 0 {
                 self.has_deferred_visual_deltas = false;
             }
-            let row_len = sx as usize;
-            let mut row_base = 0usize;
             for y in 0..sy {
+                let sy_i = (y >> 4) as usize;
                 for z in 0..sz {
-                    // SIMD row-slice fast skip for unchanged rows.
-                    let row_equal = self
-                        .sim
-                        .world()
-                        .row_slice(0, y, z, row_len)
-                        .is_some_and(|cur_row| {
-                            cur_row == &self.flushed_states[row_base..row_base + row_len]
-                        });
-                    if !row_equal {
-                        for x in 0..sx {
-                            let cur = self.sim.world().get(Pos::new(x, y, z));
-                            let idx = row_base + x as usize;
-                            let prev = self.flushed_states[idx];
+                    let sz_i = (z >> 4) as usize;
+                    let mut x = 0i32;
+                    while x < sx {
+                        let sx_i = (x >> 4) as usize;
+                        let x_end = (x + 16).min(sx);
+                        let span = (x_end - x) as usize;
+                        let mut buf = [StateId::AIR; 16];
+                        let all_air = if let Some(slice) =
+                            self.sim.world().row_slice(x, y, z, span)
+                        {
+                            buf[..span].copy_from_slice(slice);
+                            slice.iter().all(|&s| s == StateId::AIR)
+                        } else {
+                            let mut air = true;
+                            for (dx, slot) in buf.iter_mut().enumerate().take(span) {
+                                let s = self.sim.world().get(Pos::new(x + dx as i32, y, z));
+                                *slot = s;
+                                if s != StateId::AIR {
+                                    air = false;
+                                }
+                            }
+                            air
+                        };
+                        if !self.flushed_states.has_section(sx_i, sy_i, sz_i) && all_air {
+                            x = x_end;
+                            continue;
+                        }
+                        for (dx, &cur) in buf[..span].iter().enumerate() {
+                            let cx = x + dx as i32;
+                            let prev = self.flushed_states.get(cx, y, z);
                             if cur != prev {
                                 if (effective_mask & VISUAL_MAP_ONLY) != 0 {
-                                    self.update_column_top(x, y, z, cur);
+                                    self.update_column_top(cx, y, z, cur);
                                 }
-                                if self.should_skip_visual(x, y, z, prev, cur, effective_mask) {
+                                if self.should_skip_visual(cx, y, z, prev, cur, effective_mask) {
                                     self.has_deferred_visual_deltas = true;
                                 } else {
-                                    self.flushed_states[idx] = cur;
-                                    out.push(x);
+                                    self.flushed_states.set(cx, y, z, cur);
+                                    out.push(cx);
                                     out.push(y);
                                     out.push(z);
                                     out.push(i32::from(cur.raw()));
                                 }
                             }
                         }
+                        x = x_end;
                     }
-                    row_base += row_len;
                 }
             }
         } else if !pages.is_empty() {
@@ -1854,8 +2006,7 @@ impl FabricRegionEngine {
                     let z = w_bounds.min.z + wz_idx as i32;
                     if x >= 0 && x < sx && y >= 0 && y < sy && z >= 0 && z < sz {
                         let cur = self.sim.world().states_slice()[wi];
-                        let idx = Self::cell_index(sx, sz, x, y, z);
-                        let prev = self.flushed_states[idx];
+                        let prev = self.flushed_states.get(x, y, z);
                         if cur != prev {
                             if (effective_mask & VISUAL_MAP_ONLY) != 0 {
                                 self.update_column_top(x, y, z, cur);
@@ -1863,7 +2014,7 @@ impl FabricRegionEngine {
                             if self.should_skip_visual(x, y, z, prev, cur, effective_mask) {
                                 self.has_deferred_visual_deltas = true;
                             } else {
-                                self.flushed_states[idx] = cur;
+                                self.flushed_states.set(x, y, z, cur);
                                 out.push(x);
                                 out.push(y);
                                 out.push(z);

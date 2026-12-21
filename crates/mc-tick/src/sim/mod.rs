@@ -504,6 +504,10 @@ pub struct Simulation {
     /// Set once compilation structurally declines a build to avoid retries.
     #[cfg(feature = "live-wire-plans")]
     compiled_tick_rejected: bool,
+    /// Suppresses internal `CompiledTickEngine` while an external Cranelift JIT
+    /// partition (`HybridTickGraph`) owns the static logic islands.
+    #[cfg(feature = "live-wire-plans")]
+    compiled_tick_suppressed: bool,
     /// Remaining dynamically-quiet ticks before retrying compiled execution
     /// after a dynamic piston/boundary bailout (adaptive hybrid re-entry).
     #[cfg(feature = "live-wire-plans")]
@@ -640,6 +644,8 @@ impl Simulation {
             compiled_tick: None,
             #[cfg(feature = "live-wire-plans")]
             compiled_tick_rejected: false,
+            #[cfg(feature = "live-wire-plans")]
+            compiled_tick_suppressed: false,
             #[cfg(feature = "live-wire-plans")]
             compiled_tick_cooldown: 0,
             #[cfg(feature = "live-wire-plans")]

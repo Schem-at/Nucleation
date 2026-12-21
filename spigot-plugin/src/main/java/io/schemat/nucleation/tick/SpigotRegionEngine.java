@@ -114,6 +114,7 @@ public final class SpigotRegionEngine {
     private long handle;
     private ByteBuffer directBuf = ByteBuffer.allocateDirect(INITIAL_DIRECT_BUFFER_BYTES)
             .order(ByteOrder.nativeOrder());
+    private final List<String> paletteDescriptors = new ArrayList<>();
     private final List<BlockData> paletteCache = new ArrayList<>();
     private final List<ItemStack> itemPaletteCache = new ArrayList<>();
 
@@ -1305,15 +1306,12 @@ public final class SpigotRegionEngine {
     }
 
     private void syncPalettes(int expectedBlockPalLen, int expectedItemPalLen) {
-        if (expectedBlockPalLen > paletteCache.size()) {
-            String[] added = NativeTickBridge.nativeFetchPaletteSince(handle, paletteCache.size());
+        if (expectedBlockPalLen > paletteDescriptors.size()) {
+            String[] added = NativeTickBridge.nativeFetchPaletteSince(handle, paletteDescriptors.size());
             if (added != null) {
                 for (String desc : added) {
-                    try {
-                        paletteCache.add(Bukkit.createBlockData(desc));
-                    } catch (IllegalArgumentException e) {
-                        paletteCache.add(Material.AIR.createBlockData());
-                    }
+                    paletteDescriptors.add(desc);
+                    paletteCache.add(null);
                 }
             }
         }
@@ -1325,6 +1323,22 @@ public final class SpigotRegionEngine {
                 }
             }
         }
+    }
+
+    private BlockData resolveBlockData(int sid) {
+        BlockData cached = paletteCache.get(sid);
+        if (cached != null) {
+            return cached;
+        }
+        String desc = paletteDescriptors.get(sid);
+        BlockData parsed;
+        try {
+            parsed = Bukkit.createBlockData(desc);
+        } catch (IllegalArgumentException e) {
+            parsed = Material.AIR.createBlockData();
+        }
+        paletteCache.set(sid, parsed);
+        return parsed;
     }
 
     private void applyDirectBufferToWorld(World world, boolean ignoreBudget) {
@@ -1400,7 +1414,7 @@ public final class SpigotRegionEngine {
                     cachedCz = cz;
                 }
                 Block b = cachedChunk.getBlock(wx & 15, wy, wz & 15);
-                BlockData newData = paletteCache.get(sid);
+                BlockData newData = resolveBlockData(sid);
                 b.setBlockData(newData, false);
 
                 if (trackActivity) {
@@ -1482,7 +1496,7 @@ public final class SpigotRegionEngine {
                         cachedCx = cx;
                         cachedCz = cz;
                     }
-                    cachedChunk.getBlock(wx & 15, wy, wz & 15).setBlockData(paletteCache.get(sid), false);
+                    cachedChunk.getBlock(wx & 15, wy, wz & 15).setBlockData(resolveBlockData(sid), false);
                 }
             }
         } finally {

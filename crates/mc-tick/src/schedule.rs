@@ -404,7 +404,6 @@ impl TickQueue {
     }
 
     /// Remove and return all pending ticks matching `pred`, preserving order.
-    #[cfg(feature = "live-wire-plans")]
     pub(crate) fn extract_matching(
         &mut self,
         mut pred: impl FnMut(Pos) -> bool,

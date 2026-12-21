@@ -62,6 +62,14 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.ButtonBlock;
+import net.minecraft.world.level.block.DetectorRailBlock;
+import net.minecraft.world.level.block.LeverBlock;
+import net.minecraft.world.level.block.NoteBlock;
+import net.minecraft.world.level.block.ObserverBlock;
+import net.minecraft.world.level.block.PoweredRailBlock;
+import net.minecraft.world.level.block.RepeaterBlock;
+import net.minecraft.world.level.block.TargetBlock;
+import net.minecraft.world.level.block.ButtonBlock;
 import net.minecraft.world.level.block.LeverBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.ComparatorBlockEntity;
@@ -176,7 +184,9 @@ public final class RegionEngine {
     private long handle;
     private ByteBuffer directBuf = ByteBuffer.allocateDirect(INITIAL_DIRECT_BUFFER_BYTES)
             .order(ByteOrder.nativeOrder());
+    private final List<String> paletteDescriptors = new ArrayList<>();
     private final List<BlockState> paletteCache = new ArrayList<>();
+    private final Map<String, BlockState> knownBlockStates = new HashMap<>(256);
     private final List<ItemStack> itemPaletteCache = new ArrayList<>();
 
     private volatile long rate = 1;
@@ -236,7 +246,13 @@ public final class RegionEngine {
     private volatile int lastBlockDeltas = 0;
     private volatile long lastFlushNs = 0;
 
-    private RegionEngine(String name, ServerLevel level, BoundingBox box, long handle) {
+    private RegionEngine(
+            String name,
+            ServerLevel level,
+            BoundingBox box,
+            long handle,
+            Map<String, BlockState> preseededStates
+    ) {
         this.name = name;
         this.dimension = level.dimension();
         this.box = box;
@@ -248,6 +264,9 @@ public final class RegionEngine {
         this.sizeY = box.getYSpan();
         this.sizeZ = box.getZSpan();
         this.handle = handle;
+        if (preseededStates != null) {
+            this.knownBlockStates.putAll(preseededStates);
+        }
         this.shaderOverlay = new RegionShaderOverlay(box);
         this.probeOverlay = new ProbeScopeOverlay(box);
         NucleationConfig cfg = NucleationConfig.get();
@@ -281,8 +300,10 @@ public final class RegionEngine {
         //    Skips empty 16x16x16 air sections in 1 ns and scans chunk.getBlockEntities()
         //    once per chunk instead of querying level.getBlockEntity() per voxel!
         Map<BlockState, Integer> stateToPalette = new HashMap<>(256);
+        Map<String, BlockState> descToState = new HashMap<>(256);
         List<String> palette = new ArrayList<>(256);
         stateToPalette.put(Blocks.AIR.defaultBlockState(), 0);
+        descToState.put("minecraft:air", Blocks.AIR.defaultBlockState());
         palette.add("minecraft:air");
 
         IntBuffer blocks = new IntBuffer(4096);
@@ -344,7 +365,9 @@ public final class RegionEngine {
                                 if (!state.isAir()) {
                                     int pidx = stateToPalette.computeIfAbsent(state, s -> {
                                         int id = palette.size();
-                                        palette.add(BlockStateParser.serialize(s));
+                                        String desc = BlockStateParser.serialize(s);
+                                        palette.add(desc);
+                                        descToState.put(desc, s);
                                         return id;
                                     });
                                     blocks.add4(wx - ox, ly, lz, pidx);
@@ -443,9 +466,13 @@ public final class RegionEngine {
                 pendingTicks.toArray()
         );
 
-        // 2. Snapshot supported entities inside the region (Boats/Rafts + passengers, Breeze, Arrows, WindCharges, Items).
+        // 2. Snapshot supported entities inside the region (single query!).
         AABB aabb = new AABB(ox, oy, oz, ox + sx, oy + sy, oz + sz);
+        boolean foundOwnedEntities = false;
         for (Entity ent : level.getEntities((Entity) null, aabb, e -> !(e instanceof ServerPlayer))) {
+            if (ent instanceof AbstractArrow || ent instanceof AbstractWindCharge || ent instanceof Breeze) {
+                foundOwnedEntities = true;
+            }
             // Skip passengers here — they are attached to their parent vehicle below!
             if (ent.isPassenger()) {
                 continue;
@@ -543,17 +570,11 @@ public final class RegionEngine {
 
         // Clear vanilla scheduled ticks inside the bound region now that native owns them.
         level.getBlockTicks().clearArea(box);
-        RegionEngine engine = new RegionEngine(name, level, box, handle);
+        RegionEngine engine = new RegionEngine(name, level, box, handle, descToState);
+        engine.hasOwnedEntities = foundOwnedEntities;
         for (String desc : palette) {
             if (isPlayerSensitiveBlockDesc(desc)) {
                 engine.hasPlayerSensitiveBlocks = true;
-                break;
-            }
-        }
-        // Check if any arrows/wind-charges/breezes were bound (Look Detectors need global player yaw/pitch!).
-        for (Entity ent : level.getEntities((Entity) null, aabb, e -> !(e instanceof ServerPlayer))) {
-            if (ent instanceof AbstractArrow || ent instanceof AbstractWindCharge || ent instanceof Breeze) {
-                engine.hasOwnedEntities = true;
                 break;
             }
         }
@@ -2006,20 +2027,13 @@ public final class RegionEngine {
     }
 
     private void syncPalettes(ServerLevel level, int expectedBlockPalLen, int expectedItemPalLen) {
-        if (expectedBlockPalLen > paletteCache.size()) {
-            String[] added = NativeTickBridge.nativeFetchPaletteSince(handle, paletteCache.size());
+        if (expectedBlockPalLen > paletteDescriptors.size()) {
+            String[] added = NativeTickBridge.nativeFetchPaletteSince(handle, paletteDescriptors.size());
             if (added != null && added.length > 0) {
-                HolderLookup<Block> lookup = level.holderLookup(Registries.BLOCK);
                 for (String desc : added) {
-                    try {
-                        BlockState state = BlockStateParser.parseForBlock(lookup, desc, false).blockState();
-                        paletteCache.add(state);
-                    } catch (CommandSyntaxException e) {
-                        NucleationTickMod.LOGGER.warn(
-                                "[nucleation-tick] Could not parse state descriptor '{}': {}",
-                                desc, e.getMessage());
-                        paletteCache.add(Blocks.AIR.defaultBlockState());
-                    }
+                    paletteDescriptors.add(desc);
+                    // O(1) hit for states already seen during bind; companion states parse lazily on first delta!
+                    paletteCache.add(knownBlockStates.get(desc));
                 }
             }
         }
@@ -2031,6 +2045,69 @@ public final class RegionEngine {
                 }
             }
         }
+    }
+
+    private BlockState resolveBlockState(ServerLevel level, int sid) {
+        BlockState cached = paletteCache.get(sid);
+        if (cached != null) {
+            return cached;
+        }
+        String desc = paletteDescriptors.get(sid);
+        BlockState parsed;
+        try {
+            parsed = BlockStateParser.parseForBlock(level.holderLookup(Registries.BLOCK), desc, false).blockState();
+        } catch (CommandSyntaxException e) {
+            NucleationTickMod.LOGGER.warn(
+                    "[nucleation-tick] Could not parse state descriptor '{}': {}",
+                    desc, e.getMessage());
+            parsed = Blocks.AIR.defaultBlockState();
+        }
+        paletteCache.set(sid, parsed);
+        knownBlockStates.put(desc, parsed);
+        return parsed;
+    }
+
+    /**
+     * Fast direct chunk-section state write for property-only redstone changes
+     * (e.g. wire power, repeater powered/locked, observer powered, lever/button,
+     * rails) where block type, light emission, light opacity, and BE presence
+     * are provably unchanged. Bypasses 4x Heightmap.update, LightEngine, POI,
+     * and onRemove/onPlace cascades (~5-10x faster per block delta!).
+     */
+    private static BlockState applyBlockStateFast(LevelChunk chunk, BlockPos wp, BlockState newState) {
+        int wy = wp.getY();
+        int secIdx = chunk.getSectionIndex(wy);
+        LevelChunkSection[] sections = chunk.getSections();
+        if (secIdx >= 0 && secIdx < sections.length) {
+            LevelChunkSection section = sections[secIdx];
+            if (section != null && !section.hasOnlyAir()) {
+                int lx = wp.getX() & 15;
+                int ly = wy & 15;
+                int lz = wp.getZ() & 15;
+                BlockState cur = section.getBlockState(lx, ly, lz);
+                if (cur == newState) {
+                    return cur;
+                }
+                if (cur.getBlock() == newState.getBlock() && isFastSectionFlushBlock(cur.getBlock())) {
+                    section.setBlockState(lx, ly, lz, newState, false);
+                    chunk.markUnsaved();
+                    return cur;
+                }
+            }
+        }
+        return chunk.setBlockState(wp, newState, FLUSH_FLAGS);
+    }
+
+    private static boolean isFastSectionFlushBlock(Block b) {
+        return b == Blocks.REDSTONE_WIRE
+                || b instanceof RepeaterBlock
+                || b instanceof ObserverBlock
+                || b instanceof TargetBlock
+                || b instanceof LeverBlock
+                || b instanceof ButtonBlock
+                || b instanceof NoteBlock
+                || b instanceof PoweredRailBlock
+                || b instanceof DetectorRailBlock;
     }
 
     private static String encodeItemSpec(ItemStack stack) {
@@ -2204,8 +2281,8 @@ public final class RegionEngine {
                     cachedCz = cz;
                 }
 
-                BlockState newState = paletteCache.get(sid);
-                BlockState oldState = cachedChunk.setBlockState(wp, newState, FLUSH_FLAGS);
+                BlockState newState = resolveBlockState(level, sid);
+                BlockState oldState = applyBlockStateFast(cachedChunk, wp, newState);
                 if (oldState != null && oldState != newState) {
                     chunkSource.blockChanged(wp);
                     if (trackActivity) {
@@ -2337,8 +2414,8 @@ public final class RegionEngine {
                     cachedCx = cx;
                     cachedCz = cz;
                 }
-                BlockState newState = paletteCache.get(sid);
-                BlockState oldState = cachedChunk.setBlockState(wp, newState, FLUSH_FLAGS);
+                BlockState newState = resolveBlockState(level, sid);
+                BlockState oldState = applyBlockStateFast(cachedChunk, wp, newState);
                 if (oldState != null && oldState != newState) {
                     chunkSource.blockChanged(wp);
                     if (lx == 0 || lx == sizeX - 1

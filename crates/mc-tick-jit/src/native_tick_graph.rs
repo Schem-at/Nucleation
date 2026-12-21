@@ -764,6 +764,11 @@ impl NativeTickGraph {
     }
 
     #[inline]
+    pub fn node_at(&self, pos: Pos) -> Option<u32> {
+        self.host.graph.node_at(pos)
+    }
+
+    #[inline]
     pub fn read_pos(&self, pos: Pos) -> Option<u8> {
         Some(self.read_gate(self.host.graph.topo.pos_to_gate.get(&pos).copied()?))
     }
@@ -873,6 +878,29 @@ impl NativeTickGraph {
         self.wheel_mask = ctx.wheel_mask;
         self.total_updates = ctx.total_updates;
         res
+    }
+
+    /// Drive an external boundary port node (`TickNodeKind::Lever`) at `pos` to
+    /// an arbitrary analog signal strength (`0..=15`) and schedule its static
+    /// fanout in the Cranelift JIT timing wheel. Returns `true` if changed.
+    pub fn set_external_signal(&mut self, pos: Pos, strength: u8) -> bool {
+        let Some(id) = self.host.graph.node_at(pos) else {
+            return false;
+        };
+        let idx = id as usize;
+        let next = strength.min(15);
+        let cur = self.host.graph.state[idx] & 15;
+        if cur == next {
+            return false;
+        }
+        let mut ctx = self.make_ctx();
+        let host = unsafe { &mut *ctx.host };
+        host.graph.state[idx] = next;
+        ctx.total_updates += 1;
+        host.notify_fanout_generic(&mut ctx, id, next > 0);
+        self.wheel_mask = ctx.wheel_mask;
+        self.total_updates = ctx.total_updates;
+        true
     }
 
     #[inline(always)]

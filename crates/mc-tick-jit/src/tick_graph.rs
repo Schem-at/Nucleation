@@ -257,6 +257,8 @@ pub(crate) struct TickTopology {
     pub(crate) chain_stages: FxHashMap<u32, Vec<(u8, bool)>>,
     /// Initial runtime state for each `DelayChain` (indexed by `hot_nodes[id].side_ref`).
     pub(crate) initial_chains: Vec<DelayChainState>,
+    /// Virtual external boundary port positions owned by a dynamic host (skipped by `sync_to_sim`).
+    pub(crate) external_ports: FxHashSet<Pos>,
     pub(crate) folded_constants: usize,
     pub(crate) folded_cse: usize,
     pub(crate) folded_chains: usize,
@@ -364,6 +366,17 @@ impl TickGraph {
             return Err(CompileError::DynamicEntities);
         }
         extract_tick_graph(sim)
+    }
+
+    /// Compile the static logic subset of a mixed `Simulation`, treating all
+    /// positions in `excluded` as opaque passive cells except `external_ports`,
+    /// which become runtime-drivable external signal sources (`0..=15`).
+    pub(crate) fn compile_partitioned(
+        sim: &Simulation,
+        excluded: &FxHashSet<Pos>,
+        external_ports: &[(Pos, u8)],
+    ) -> Result<Self, CompileError> {
+        extract_tick_graph_with_exclusions(sim, Some(excluded), external_ports)
     }
 
     /// Number of active dynamic gates after compile-time constant folding.
@@ -846,6 +859,7 @@ impl TickGraph {
             chain_taps,
             chain_stages,
             initial_chains,
+            external_ports: self.topo.external_ports.clone(),
             folded_constants: self.topo.folded_constants,
             folded_cse: self.topo.folded_cse,
             folded_chains: self.topo.folded_chains,
@@ -955,6 +969,9 @@ impl TickGraph {
         };
 
         for (idx, n) in self.topo.nodes.iter().enumerate() {
+            if self.topo.external_ports.contains(&n.pos) {
+                continue;
+            }
             updated += sync_one(sim, n.pos, n.kind, self.state[idx]);
         }
         for &(pos, kind, id) in &self.topo.cse_aliases {
@@ -2537,8 +2554,39 @@ impl RawNode {
 }
 
 fn extract_tick_graph(sim: &Simulation) -> Result<TickGraph, CompileError> {
+    extract_tick_graph_with_exclusions(sim, None, &[])
+}
+
+fn extract_tick_graph_with_exclusions(
+    sim: &Simulation,
+    excluded: Option<&FxHashSet<Pos>>,
+    external_ports: &[(Pos, u8)],
+) -> Result<TickGraph, CompileError> {
     let mut world = sim.world().clone();
     let mut reg = sim.registry().clone();
+
+    let mut ext_map: FxHashMap<Pos, u8> = FxHashMap::with_hasher(FxBuildHasher);
+    let mut external_port_set: FxHashSet<Pos> = FxHashSet::with_hasher(FxBuildHasher);
+    for &(p, sig) in external_ports {
+        ext_map.insert(p, sig.min(15));
+        external_port_set.insert(p);
+    }
+    let ext_lever_off = if !ext_map.is_empty() {
+        Some(
+            reg.intern("minecraft:lever[face=floor,facing=north,powered=false]")
+                .map_err(|e| CompileError::Other(e.to_string()))?,
+        )
+    } else {
+        None
+    };
+    let ext_lever_on = if !ext_map.is_empty() {
+        Some(
+            reg.intern("minecraft:lever[face=floor,facing=north,powered=true]")
+                .map_err(|e| CompileError::Other(e.to_string()))?,
+        )
+    } else {
+        None
+    };
 
     // 1. Classify every StateId present in the world (and intern off/on companion states).
     let mut raw_parts: Vec<Option<Part>> = vec![None; reg.len()];
@@ -2548,6 +2596,22 @@ fn extract_tick_graph(sim: &Simulation) -> Result<TickGraph, CompileError> {
     let mut initial_locked: Vec<u8> = Vec::new();
 
     for (pos, sid) in sim.world().iter_non_air() {
+        if let Some(&init_sig) = ext_map.get(&pos) {
+            let id = node_positions.len() as u32;
+            pos_to_id.insert(pos, id);
+            node_positions.push((pos, BlockKind::Lever));
+            initial_output.push(init_sig);
+            initial_locked.push(0);
+            if let Some(loff) = ext_lever_off {
+                world.set(pos, loff);
+            }
+            continue;
+        }
+        if excluded.is_some_and(|ex| ex.contains(&pos)) {
+            // Excluded dynamic cell: neutralize so it never acts as a constant power source.
+            world.set(pos, StateId::AIR);
+            continue;
+        }
         let sidx = sid.raw() as usize;
         if raw_parts.len() <= sidx {
             raw_parts.resize(sidx + 1, None);
@@ -2607,6 +2671,32 @@ fn extract_tick_graph(sim: &Simulation) -> Result<TickGraph, CompileError> {
             }
             BlockKind::Passive | BlockKind::RedstoneBlock | BlockKind::Container => {}
         }
+    }
+    // Also register any air-positioned external ports (e.g. dynamic piston target space).
+    for (&pos, &init_sig) in &ext_map {
+        if let std::collections::hash_map::Entry::Vacant(e) = pos_to_id.entry(pos) {
+            let id = node_positions.len() as u32;
+            e.insert(id);
+            node_positions.push((pos, BlockKind::Lever));
+            initial_output.push(init_sig);
+            initial_locked.push(0);
+            if let Some(loff) = ext_lever_off {
+                world.set(pos, loff);
+            }
+        }
+    }
+    if let (Some(loff), Some(lon)) = (ext_lever_off, ext_lever_on) {
+        let p = Part {
+            kind: BlockKind::Lever,
+            off: loff,
+            on: lon,
+        };
+        let need = (loff.raw().max(lon.raw()) as usize) + 1;
+        if raw_parts.len() < need {
+            raw_parts.resize(need, None);
+        }
+        raw_parts[loff.raw() as usize] = Some(p);
+        raw_parts[lon.raw() as usize] = Some(p);
     }
 
     let rules = mc_tick::register_all(&mut reg, &mut Default::default());
@@ -3593,6 +3683,7 @@ fn extract_tick_graph(sim: &Simulation) -> Result<TickGraph, CompileError> {
         chain_taps,
         chain_stages,
         initial_chains,
+        external_ports: external_port_set,
         folded_constants,
         folded_cse,
         folded_chains,

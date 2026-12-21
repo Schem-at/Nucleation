@@ -247,9 +247,25 @@ impl Simulation {
         true
     }
 
+    /// Suppress or re-enable internal `CompiledTickEngine` auto-promotion
+    /// (used by external hybrid Cranelift JIT partitions that own the static
+    /// logic domain themselves while keeping `Simulation` for dynamic pockets).
+    pub fn set_compiled_tick_suppressed(&mut self, suppressed: bool) {
+        #[cfg(feature = "live-wire-plans")]
+        {
+            self.compiled_tick_suppressed = suppressed;
+            if suppressed {
+                self.flush_and_drop_compiled();
+            }
+        }
+        #[cfg(not(feature = "live-wire-plans"))]
+        let _ = suppressed;
+    }
+
     #[cfg(feature = "live-wire-plans")]
     fn compiled_eligible(&self) -> bool {
-        if !self.world.wire_nets_enabled()
+        if self.compiled_tick_suppressed
+            || !self.world.wire_nets_enabled()
             || self.behaviours.has_custom
             || self.log.is_some()
             || self.upd_log.is_some()
@@ -1145,6 +1161,35 @@ impl Simulation {
         self.flush_and_drop_compiled();
         self.queue_neighbors_at(pos);
         self.propagate();
+    }
+
+    /// Write `state` at `pos` (flushing any active compiled engine first so
+    /// stale state cannot overwrite `pos`), then notify only the specified
+    /// `(target, from_dir)` neighbours and propagate (used by hybrid JIT seams).
+    pub fn set_block_and_notify_targets(
+        &mut self,
+        pos: Pos,
+        state: StateId,
+        targets: &[(Pos, crate::Dir)],
+    ) {
+        #[cfg(feature = "live-wire-plans")]
+        self.flush_and_drop_compiled();
+        self.world.set(pos, state);
+        for &(target, from_dir) in targets {
+            self.updates.push(crate::behaviour::UpdateEntry::single(
+                target,
+                from_dir,
+                crate::behaviour::UpdateKind::Neighbor,
+            ));
+        }
+        self.propagate();
+    }
+
+    /// Remove any pending scheduled block ticks whose position matches `pred`
+    /// (used by hybrid static/dynamic engines so `Simulation` never double-ticks
+    /// gates owned by a compiled static JIT partition).
+    pub fn cancel_pending_ticks_matching(&mut self, pred: impl FnMut(Pos) -> bool) {
+        let _ = self.ticks.extract_matching(pred);
     }
 
     /// Give every non-air block a chance to react, as placing a build does.

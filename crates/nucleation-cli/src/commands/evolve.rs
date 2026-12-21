@@ -28,6 +28,7 @@ const EVOLVE_HELP: &str = "nucleation evolve FILE [options]
   --elitism N         top elites preserved per generation (default 4)
   --seed S            PRNG seed for reproducible evolution (default 0x4E55434C45415445)
   --comparators       also tune comparator compare/subtract modes
+  --fast-wire         enable opt-in fast wire-network collapsing during search
   --seeds N           RNG seeds each candidate must pass (default 1)
   --preset NAME       door (default: settle + return_to_baseline) or storage
   --checks LIST       explicit comma-separated checks:
@@ -189,6 +190,7 @@ fn run_evolve(mut args: impl Iterator<Item = String>) -> Result<i32, String> {
                     .map_err(|_| "--seed needs an unsigned 64-bit integer")?;
             }
             "--comparators" => cfg.include_comparators = true,
+            "--fast-wire" => cfg.fast_wire = true,
             "--seeds" => {
                 num_seeds = value(&mut args, &arg)?
                     .parse::<usize>()

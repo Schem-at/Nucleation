@@ -164,6 +164,12 @@ pub(crate) struct NetTable {
     powers: Vec<u8>,
     changed: Vec<u8>,
     buckets: [Vec<u16>; 16],
+    // Reusable scratch buffers for `build_net` (zero per-rebuild allocations).
+    build_visited: HashMap<usize, u16, crate::pos::PosBuildHasher>,
+    build_queue: VecDeque<(Pos, usize)>,
+    build_cells_raw: Vec<(Pos, usize, u8, u16)>,
+    build_out_counts: Vec<u8>,
+    build_out_offsets: Vec<u32>,
 }
 
 impl NetTable {
@@ -239,6 +245,11 @@ impl NetTable {
             powers: Vec::new(),
             changed: Vec::new(),
             buckets: std::array::from_fn(|_| Vec::new()),
+            build_visited: HashMap::with_hasher(crate::pos::PosBuildHasher),
+            build_queue: VecDeque::new(),
+            build_cells_raw: Vec::new(),
+            build_out_counts: Vec::new(),
+            build_out_offsets: Vec::new(),
         })
     }
 
@@ -319,10 +330,14 @@ impl NetTable {
         start_idx: usize,
     ) -> Option<usize> {
         let states = world.raw_states();
-        let mut visited: HashMap<usize, u16, crate::pos::PosBuildHasher> =
-            HashMap::with_hasher(crate::pos::PosBuildHasher);
-        let mut queue: VecDeque<(Pos, usize)> = VecDeque::new();
-        let mut cells_raw: Vec<(Pos, usize, u8, u16)> = Vec::new();
+        let mut visited = std::mem::take(&mut self.build_visited);
+        let mut queue = std::mem::take(&mut self.build_queue);
+        let mut cells_raw = std::mem::take(&mut self.build_cells_raw);
+        let mut out_counts = std::mem::take(&mut self.build_out_counts);
+        let mut out_offsets = std::mem::take(&mut self.build_out_offsets);
+        visited.clear();
+        queue.clear();
+        cells_raw.clear();
 
         let check_wire = |pos: Pos, idx: usize| -> Option<u8> {
             world.local_reader(pos)?;
@@ -336,6 +351,11 @@ impl NetTable {
 
         let Some(start_code) = check_wire(start_pos, start_idx) else {
             self.cell_to_net[start_idx] = NON_COLLAPSIBLE;
+            self.build_visited = visited;
+            self.build_queue = queue;
+            self.build_cells_raw = cells_raw;
+            self.build_out_counts = out_counts;
+            self.build_out_offsets = out_offsets;
             return None;
         };
         let start_in = self.cell_dust_mask(states, start_idx);
@@ -366,6 +386,11 @@ impl NetTable {
                     for &(_, cidx, _, _) in &cells_raw {
                         self.cell_to_net[cidx] = NON_COLLAPSIBLE;
                     }
+                    self.build_visited = visited;
+                    self.build_queue = queue;
+                    self.build_cells_raw = cells_raw;
+                    self.build_out_counts = out_counts;
+                    self.build_out_offsets = out_offsets;
                     return None;
                 };
                 let in_v = self.cell_dust_mask(states, nidx);
@@ -384,6 +409,11 @@ impl NetTable {
                     for &(_, cidx, _, _) in &cells_raw {
                         self.cell_to_net[cidx] = NON_COLLAPSIBLE;
                     }
+                    self.build_visited = visited;
+                    self.build_queue = queue;
+                    self.build_cells_raw = cells_raw;
+                    self.build_out_counts = out_counts;
+                    self.build_out_offsets = out_offsets;
                     return None;
                 }
                 let new_id = cells_raw.len() as u16;
@@ -393,8 +423,32 @@ impl NetTable {
             }
         }
 
+        // Zero-allocation flat CSR construction (eliminates `n` heap Vecs per rebuild!).
         let n = cells_raw.len();
-        let mut out_lists: Vec<Vec<u16>> = vec![Vec::new(); n];
+        out_counts.clear();
+        out_counts.resize(n, 0);
+        let mut total_out_edges = 0usize;
+        for &(_, widx, _, in_mask) in &cells_raw {
+            let mut m = in_mask;
+            while m != 0 {
+                let k = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let uidx = widx.wrapping_add_signed(self.dust_offsets[k]);
+                if let Some(&u_id) = visited.get(&uidx) {
+                    out_counts[u_id as usize] += 1;
+                    total_out_edges += 1;
+                }
+            }
+        }
+        out_offsets.clear();
+        out_offsets.reserve(n);
+        let mut cursor = 0u32;
+        for &c in &out_counts {
+            out_offsets.push(cursor);
+            cursor += u32::from(c);
+        }
+        let mut out_edges = vec![0u16; total_out_edges];
+        // Second pass fills `out_edges` using `out_offsets` as write cursors, then resets.
         for (v_idx, &(_, widx, _, in_mask)) in cells_raw.iter().enumerate() {
             let mut m = in_mask;
             while m != 0 {
@@ -402,7 +456,9 @@ impl NetTable {
                 m &= m - 1;
                 let uidx = widx.wrapping_add_signed(self.dust_offsets[k]);
                 if let Some(&u_id) = visited.get(&uidx) {
-                    out_lists[u_id as usize].push(v_idx as u16);
+                    let pos = out_offsets[u_id as usize] as usize;
+                    out_edges[pos] = v_idx as u16;
+                    out_offsets[u_id as usize] = (pos + 1) as u32;
                 }
             }
         }
@@ -410,16 +466,14 @@ impl NetTable {
         let is_source_bits = |b: u32| {
             b & INFO_POWERED != 0 || (b & INFO_WIRE == 0 && b & INFO_SIGNAL_SOURCE != 0)
         };
-        let mut out_edges = Vec::new();
         let mut ext_pins = Vec::new();
         let mut unique_ext_cell: Option<u16> = None;
         let mut multi_ext_cells = false;
         let mut cells = Vec::with_capacity(n);
 
         for (i, &(pos, world_idx, shape_code, _)) in cells_raw.iter().enumerate() {
-            let out_start = out_edges.len() as u32;
-            out_edges.extend_from_slice(&out_lists[i]);
-            let out_len = out_lists[i].len() as u8;
+            let out_len = out_counts[i];
+            let out_start = out_offsets[i] - u32::from(out_len);
 
             // Pre-resolve every direct and through-conductor external source pin.
             let pins_before = ext_pins.len();
@@ -728,6 +782,11 @@ impl NetTable {
             self.cell_to_net[c.world_idx] = tag;
         }
         self.nets_built += 1;
+        self.build_visited = visited;
+        self.build_queue = queue;
+        self.build_cells_raw = cells_raw;
+        self.build_out_counts = out_counts;
+        self.build_out_offsets = out_offsets;
         Some(net_id)
     }
 }
