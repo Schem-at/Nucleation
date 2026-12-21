@@ -158,6 +158,115 @@ pub(crate) fn encode_item_spec(stack: &ItemStack) -> String {
     out
 }
 
+/// Number of consecutive game-tick samples retained per logic-analyzer probe.
+pub const PROBE_HISTORY: usize = 64;
+/// Pre-trigger ticks kept before the rising-edge trigger column (`col = 6`).
+const PROBE_PRE_TRIGGER: usize = 6;
+/// Sentinel values in `state_probe_signal` for dynamic block-entity queries.
+const PROBE_SIG_COMPARATOR: u8 = 254;
+const PROBE_SIG_CONTAINER: u8 = 255;
+
+/// One unlimited-channel redstone multimeter / logic-analyzer probe attached
+/// to a local block coordinate inside a bound region.
+#[derive(Debug, Clone)]
+pub struct ProbeChannel {
+    pub id: u32,
+    pub pos: Pos,
+    pub ring: [u8; PROBE_HISTORY],
+    pub head: usize,
+    pub filled: usize,
+    pub current: u8,
+    pub min_val: u8,
+    pub max_val: u8,
+    pub rising_edges: u64,
+    pub falling_edges: u64,
+    pub last_rise_tick: Option<u64>,
+    pub last_fall_tick: Option<u64>,
+    pub last_period_ticks: u64,
+    pub last_pulse_ticks: u64,
+    pub high_ticks: u64,
+    pub total_sampled: u64,
+}
+
+impl ProbeChannel {
+    fn new(id: u32, pos: Pos, initial: u8) -> Self {
+        let mut ring = [0u8; PROBE_HISTORY];
+        ring[0] = initial;
+        Self {
+            id,
+            pos,
+            ring,
+            head: 1 % PROBE_HISTORY,
+            filled: 1,
+            current: initial,
+            min_val: initial,
+            max_val: initial,
+            rising_edges: 0,
+            falling_edges: 0,
+            last_rise_tick: None,
+            last_fall_tick: None,
+            last_period_ticks: 0,
+            last_pulse_ticks: 0,
+            high_ticks: u64::from(initial > 0),
+            total_sampled: 1,
+        }
+    }
+
+    /// Push one tick sample; returns `true` on a rising edge (`prev == 0 && val > 0`).
+    fn push(&mut self, val: u8, tick: u64) -> bool {
+        let prev = self.current;
+        self.ring[self.head] = val;
+        self.head = (self.head + 1) % PROBE_HISTORY;
+        if self.filled < PROBE_HISTORY {
+            self.filled += 1;
+        }
+        self.current = val;
+        if val < self.min_val {
+            self.min_val = val;
+        }
+        if val > self.max_val {
+            self.max_val = val;
+        }
+        self.total_sampled += 1;
+        if val > 0 {
+            self.high_ticks += 1;
+        }
+        let rising = prev == 0 && val > 0;
+        if rising {
+            self.rising_edges += 1;
+            if let Some(prev_rise) = self.last_rise_tick {
+                self.last_period_ticks = tick.saturating_sub(prev_rise);
+            }
+            self.last_rise_tick = Some(tick);
+        } else if prev > 0 && val == 0 {
+            self.falling_edges += 1;
+            if let Some(rise) = self.last_rise_tick {
+                self.last_pulse_ticks = tick.saturating_sub(rise);
+            }
+            self.last_fall_tick = Some(tick);
+        }
+        rising
+    }
+
+    /// Copy samples in chronological order (oldest -> newest, left-padded with 0).
+    fn chronological(&self) -> [u8; PROBE_HISTORY] {
+        let mut out = [0u8; PROBE_HISTORY];
+        if self.filled == 0 {
+            return out;
+        }
+        let pad = PROBE_HISTORY - self.filled;
+        let start = if self.filled < PROBE_HISTORY {
+            0
+        } else {
+            self.head
+        };
+        for i in 0..self.filled {
+            out[pad + i] = self.ring[(start + i) % PROBE_HISTORY];
+        }
+        out
+    }
+}
+
 /// A single inventory slot change to flush back into a `ServerLevel` block entity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InventorySlotDelta {
@@ -196,6 +305,17 @@ pub struct FabricRegionEngine {
     flushed_comparators: HashMap<Pos, u8, PosBuildHasher>,
     /// Precomputed visual-class bitmask indexed by `StateId::raw()`.
     state_visual_class: Vec<u8>,
+    /// Precomputed multimeter probe signal (`0..=15`, or `PROBE_SIG_COMPARATOR` / `PROBE_SIG_CONTAINER`).
+    state_probe_signal: Vec<u8>,
+    /// Unlimited-channel logic-analyzer probes attached to this region.
+    probes: Vec<ProbeChannel>,
+    next_probe_id: u32,
+    probe_trigger_channel: u32,
+    probe_trigger_single: bool,
+    probe_trigger_armed: bool,
+    probe_trigger_post_left: usize,
+    probe_frozen: Option<Vec<(u32, [u8; PROBE_HISTORY])>>,
+    probe_trigger_col: i32,
     /// Active visual-skip bitmask (`0` = flush everything visually).
     visual_skip_mask: u32,
     /// True if any block deltas were skipped under a non-zero `visual_skip_mask`.
@@ -268,6 +388,44 @@ fn classify_visual_block(descriptor: &str) -> u8 {
         n if n.ends_with("copper_bulb") => VISUAL_SKIP_INTERNAL as u8,
         _ => 0,
     }
+}
+
+fn classify_probe_signal(descriptor: &str) -> u8 {
+    let (name, props) = match descriptor.split_once('[') {
+        Some((n, rest)) => (n, rest.trim_end_matches(']')),
+        None => (descriptor, ""),
+    };
+    if name == "minecraft:comparator" {
+        return PROBE_SIG_COMPARATOR;
+    }
+    if name == "minecraft:redstone_block" {
+        return 15;
+    }
+    if name == "minecraft:moving_piston" {
+        return 8;
+    }
+    if mc_tick::vanilla::container_slots(name).is_some() {
+        return PROBE_SIG_CONTAINER;
+    }
+    for kv in props.split(',') {
+        let Some((k, v)) = kv.split_once('=') else {
+            continue;
+        };
+        match k {
+            "power" => {
+                if let Ok(p) = v.parse::<u8>() {
+                    return p.min(15);
+                }
+            }
+            "powered" | "lit" | "extended" | "triggered" => {
+                if v == "true" {
+                    return 15;
+                }
+            }
+            _ => {}
+        }
+    }
+    0
 }
 
 impl FabricRegionEngine {
@@ -527,6 +685,15 @@ impl FabricRegionEngine {
             column_top_y,
             flushed_comparators,
             state_visual_class: Vec::new(),
+            state_probe_signal: Vec::new(),
+            probes: Vec::new(),
+            next_probe_id: 1,
+            probe_trigger_channel: 0,
+            probe_trigger_single: false,
+            probe_trigger_armed: false,
+            probe_trigger_post_left: 0,
+            probe_frozen: None,
+            probe_trigger_col: -1,
             visual_skip_mask: 0,
             has_deferred_visual_deltas: false,
             has_deferred_comp_deltas: false,
@@ -553,14 +720,218 @@ impl FabricRegionEngine {
     fn refresh_visual_classes(&mut self) {
         let reg = self.sim.registry();
         let total = reg.len();
-        if self.state_visual_class.len() >= total {
+        if self.state_visual_class.len() < total {
+            self.state_visual_class
+                .reserve(total - self.state_visual_class.len());
+            for i in self.state_visual_class.len()..total {
+                let desc = reg.descriptor(StateId(i as u16)).unwrap_or("minecraft:air");
+                self.state_visual_class.push(classify_visual_block(desc));
+            }
+        }
+        if self.state_probe_signal.len() < total {
+            self.state_probe_signal
+                .reserve(total - self.state_probe_signal.len());
+            for i in self.state_probe_signal.len()..total {
+                let desc = reg.descriptor(StateId(i as u16)).unwrap_or("minecraft:air");
+                self.state_probe_signal.push(classify_probe_signal(desc));
+            }
+        }
+    }
+
+    fn sample_signal_at(&self, pos: Pos) -> u8 {
+        let sid = self.sim.world().get(pos);
+        let code = self
+            .state_probe_signal
+            .get(sid.raw() as usize)
+            .copied()
+            .unwrap_or(0);
+        match code {
+            PROBE_SIG_COMPARATOR => self
+                .sim
+                .comparator_outputs()
+                .get(&pos)
+                .copied()
+                .unwrap_or(0)
+                .min(15),
+            PROBE_SIG_CONTAINER => {
+                let Some(inv) = self.sim.inventories().get(&pos) else {
+                    return 0;
+                };
+                let desc = self
+                    .sim
+                    .registry()
+                    .descriptor(sid)
+                    .unwrap_or("minecraft:air");
+                let name = desc.split('[').next().unwrap_or(desc);
+                if name == "minecraft:crafter" {
+                    inv.crafter_signal().min(15)
+                } else {
+                    let slots = if inv.slots > 0 {
+                        inv.slots
+                    } else {
+                        mc_tick::vanilla::container_slots(name).unwrap_or(27)
+                    };
+                    inv.analog_signal_in(slots).min(15)
+                }
+            }
+            v => v.min(15),
+        }
+    }
+
+    fn sample_all_probes(&mut self) {
+        if self.probes.is_empty() {
             return;
         }
-        self.state_visual_class.reserve(total - self.state_visual_class.len());
-        for i in self.state_visual_class.len()..total {
-            let desc = reg.descriptor(StateId(i as u16)).unwrap_or("minecraft:air");
-            self.state_visual_class.push(classify_visual_block(desc));
+        if self.state_probe_signal.len() < self.sim.registry().len() {
+            self.refresh_visual_classes();
         }
+        let tick = self.sim.tick_count();
+        let mut trigger_fired = false;
+        let trig_ch = self.probe_trigger_channel;
+        let n = self.probes.len();
+        for i in 0..n {
+            let pos = self.probes[i].pos;
+            let val = self.sample_signal_at(pos);
+            let rising = self.probes[i].push(val, tick);
+            if rising && trig_ch != 0 && self.probes[i].id == trig_ch && self.probe_trigger_armed
+                && self.probe_trigger_post_left == 0
+            {
+                trigger_fired = true;
+            }
+        }
+        if trigger_fired {
+            // Capture 57 post-trigger ticks so the rising edge lands at column 6!
+            self.probe_trigger_post_left = PROBE_HISTORY - 1 - PROBE_PRE_TRIGGER;
+        } else if self.probe_trigger_post_left > 0 {
+            self.probe_trigger_post_left -= 1;
+            if self.probe_trigger_post_left == 0 {
+                let snap: Vec<(u32, [u8; PROBE_HISTORY])> = self
+                    .probes
+                    .iter()
+                    .map(|p| (p.id, p.chronological()))
+                    .collect();
+                self.probe_frozen = Some(snap);
+                self.probe_trigger_col = PROBE_PRE_TRIGGER as i32;
+                if self.probe_trigger_single {
+                    self.probe_trigger_armed = false;
+                }
+            }
+        }
+    }
+
+    /// Attach a new logic-analyzer probe at `local_pos`; returns its channel ID (`1, 2, ...`).
+    pub fn add_probe(&mut self, local_pos: Pos) -> Result<u32, String> {
+        if !self.in_bounds(local_pos) {
+            return Err(format!("probe pos {local_pos:?} out of region bounds"));
+        }
+        self.drop_jit();
+        self.refresh_visual_classes();
+        let id = self.next_probe_id;
+        self.next_probe_id += 1;
+        let initial = self.sample_signal_at(local_pos);
+        self.probes.push(ProbeChannel::new(id, local_pos, initial));
+        Ok(id)
+    }
+
+    /// Remove a probe by channel ID.
+    pub fn remove_probe(&mut self, channel_id: u32) -> bool {
+        let before = self.probes.len();
+        self.probes.retain(|p| p.id != channel_id);
+        if self.probe_trigger_channel == channel_id {
+            self.probe_trigger_channel = 0;
+            self.probe_trigger_armed = false;
+            self.probe_trigger_post_left = 0;
+            self.probe_frozen = None;
+            self.probe_trigger_col = -1;
+        }
+        if self.probes.is_empty() {
+            self.jit_compile_attempted = false;
+        }
+        self.probes.len() != before
+    }
+
+    /// Remove all probes and reset trigger state.
+    pub fn clear_probes(&mut self) {
+        self.probes.clear();
+        self.next_probe_id = 1;
+        self.probe_trigger_channel = 0;
+        self.probe_trigger_single = false;
+        self.probe_trigger_armed = false;
+        self.probe_trigger_post_left = 0;
+        self.probe_frozen = None;
+        self.probe_trigger_col = -1;
+        self.jit_compile_attempted = false;
+    }
+
+    /// Configure oscilloscope edge trigger (`channel_id == 0` for free-run).
+    pub fn set_probe_trigger(&mut self, channel_id: u32, single_shot: bool) {
+        self.probe_trigger_channel = channel_id;
+        self.probe_trigger_single = single_shot;
+        self.probe_trigger_armed = channel_id != 0;
+        self.probe_trigger_post_left = 0;
+        self.probe_frozen = None;
+        self.probe_trigger_col = -1;
+    }
+
+    /// Re-arm a frozen trigger capture.
+    pub fn rearm_probe_trigger(&mut self) {
+        if self.probe_trigger_channel != 0 {
+            self.probe_trigger_armed = true;
+            self.probe_trigger_post_left = 0;
+            self.probe_frozen = None;
+            self.probe_trigger_col = -1;
+        }
+    }
+
+    /// Pack all probe telemetry + 64-tick waveforms into a flat `Vec<i32>` for zero-string JNI transfer.
+    ///
+    /// Layout:
+    /// - Header (6 ints): `[count, triggerChannel, triggerCol, flags, tickLo, tickHi]`
+    ///   where `flags = (armed?1:0) | (single?2:0) | (frozen?4:0)`
+    /// - Per probe (`11 + 64 = 75` ints):
+    ///   `[id, lx, ly, lz, current, min, max, risingEdges, lastPeriod, lastPulse, dutyPctX10, s0..s63]`
+    pub fn fetch_probes_packed(&mut self) -> Vec<i32> {
+        self.flush_jit_to_sim();
+        let count = self.probes.len();
+        let mut out = Vec::with_capacity(6 + count * (11 + PROBE_HISTORY));
+        let tick = self.sim.tick_count();
+        let flags = (if self.probe_trigger_armed { 1 } else { 0 })
+            | (if self.probe_trigger_single { 2 } else { 0 })
+            | (if self.probe_frozen.is_some() { 4 } else { 0 });
+        out.push(count as i32);
+        out.push(self.probe_trigger_channel as i32);
+        out.push(self.probe_trigger_col);
+        out.push(flags);
+        out.push((tick & 0xFFFF_FFFF) as i32);
+        out.push(((tick >> 32) & 0xFFFF_FFFF) as i32);
+
+        for p in &self.probes {
+            let duty_x10 = if p.total_sampled > 0 {
+                ((p.high_ticks * 1000) / p.total_sampled).min(1000) as i32
+            } else {
+                0
+            };
+            out.push(p.id as i32);
+            out.push(p.pos.x);
+            out.push(p.pos.y);
+            out.push(p.pos.z);
+            out.push(i32::from(p.current));
+            out.push(i32::from(p.min_val));
+            out.push(i32::from(p.max_val));
+            out.push(p.rising_edges.min(i32::MAX as u64) as i32);
+            out.push(p.last_period_ticks.min(i32::MAX as u64) as i32);
+            out.push(p.last_pulse_ticks.min(i32::MAX as u64) as i32);
+            out.push(duty_x10);
+            let samples = self
+                .probe_frozen
+                .as_ref()
+                .and_then(|f| f.iter().find(|(id, _)| *id == p.id).map(|(_, s)| *s))
+                .unwrap_or_else(|| p.chronological());
+            for s in samples {
+                out.push(i32::from(s));
+            }
+        }
+        out
     }
 
     fn spawn_entity_into(sim: &mut Simulation, ent: &SpawnedEntity) -> Result<(), String> {
@@ -1091,41 +1462,63 @@ impl FabricRegionEngine {
         if self.autocompile_enabled
             && self.edit_quiet_ticks == 0
             && self.jit_enabled
+            && self.probes.is_empty()
             && self.jit_graph.is_none()
         {
             self.try_compile_jit();
         }
 
         if let Some(ref mut jit) = self.jit_graph {
-            let (ticks_run, stop_reason) = if stop_on_quiescent {
-                let ran = jit.run_until_quiescent(ticks);
-                let reason = if jit.is_quiescent() { 1 } else { 2 };
-                (ran, reason)
-            } else {
-                jit.run(ticks);
-                (ticks, 0)
-            };
-            if ticks_run > 0 {
-                self.jit_dirty = true;
+            if self.probes.is_empty() {
+                let (ticks_run, stop_reason) = if stop_on_quiescent {
+                    let ran = jit.run_until_quiescent(ticks);
+                    let reason = if jit.is_quiescent() { 1 } else { 2 };
+                    (ran, reason)
+                } else {
+                    jit.run(ticks);
+                    (ticks, 0)
+                };
+                if ticks_run > 0 {
+                    self.jit_dirty = true;
+                }
+                self.last_tier = ExecutionTier::CraneliftJit;
+                let elapsed_ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                return StepStats {
+                    ticks_run,
+                    stop_reason,
+                    tier: ExecutionTier::CraneliftJit as u8,
+                    compiled_compiles: self.sim.compiled_tick_compiles(),
+                    jit_code_bytes: jit.code_bytes() as u64,
+                    elapsed_ns,
+                    total_ticks: jit.tick_count(),
+                };
             }
-            self.last_tier = ExecutionTier::CraneliftJit;
-            let elapsed_ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-            return StepStats {
-                ticks_run,
-                stop_reason,
-                tier: ExecutionTier::CraneliftJit as u8,
-                compiled_compiles: self.sim.compiled_tick_compiles(),
-                jit_code_bytes: jit.code_bytes() as u64,
-                elapsed_ns,
-                total_ticks: jit.tick_count(),
-            };
+            // When logic-analyzer probes are attached, flush JIT back so every tick
+            // is sampled at exact 1-tick resolution across all unlimited channels.
+            self.flush_jit_to_sim();
         }
 
         let start_tick = self.sim.tick_count();
-        let reason = if stop_on_quiescent {
-            self.sim.run_until_quiescent(ticks)
+        let reason = if self.probes.is_empty() {
+            if stop_on_quiescent {
+                self.sim.run_until_quiescent(ticks)
+            } else {
+                self.sim.run(ticks)
+            }
         } else {
-            self.sim.run(ticks)
+            let mut last = StopReason::Completed;
+            for _ in 0..ticks {
+                last = self.sim.step();
+                self.sample_all_probes();
+                if matches!(last, StopReason::Unsupported | StopReason::EventChainLimit) {
+                    break;
+                }
+                if stop_on_quiescent && self.sim.is_quiescent() {
+                    last = StopReason::Quiescent;
+                    break;
+                }
+            }
+            last
         };
         let ticks_run = self.sim.tick_count().saturating_sub(start_tick);
 
@@ -2212,5 +2605,85 @@ mod tests {
                 && d.item_id == "minecraft:redstone"),
             "expected live-placed shulker box to receive 1 redstone in flushed deltas: {deltas:?}"
         );
+    }
+
+    #[test]
+    fn unlimited_probes_six_channels_and_rising_edge_trigger() {
+        let snap = RegionSnapshot {
+            origin: Pos::new(0, 0, 0),
+            size: (10, 4, 5),
+            data_version: 0,
+            palette: vec![
+                "minecraft:stone".into(),
+                "minecraft:lever[face=floor,facing=north,powered=false]".into(),
+                "minecraft:repeater[delay=1,facing=west,locked=false,powered=false]".into(),
+                "minecraft:redstone_lamp[lit=false]".into(),
+            ],
+            blocks: vec![
+                (Pos::new(1, 0, 2), 0),
+                (Pos::new(2, 0, 2), 0),
+                (Pos::new(3, 0, 2), 0),
+                (Pos::new(4, 0, 2), 0),
+                (Pos::new(5, 0, 2), 0),
+                (Pos::new(6, 0, 2), 0),
+                (Pos::new(1, 1, 2), 1),
+                (Pos::new(2, 1, 2), 2),
+                (Pos::new(3, 1, 2), 2),
+                (Pos::new(4, 1, 2), 2),
+                (Pos::new(5, 1, 2), 2),
+                (Pos::new(6, 1, 2), 3),
+            ],
+            block_entities: vec![],
+            comparator_outputs: vec![],
+            containers: vec![],
+            pending_ticks: vec![],
+            entities: vec![],
+        };
+
+        let mut engine = FabricRegionEngine::from_snapshot(snap).expect("build engine");
+        // Attach 6 simultaneous channels (verifies no 4-channel cap!).
+        let mut ids = Vec::new();
+        for x in 1..=6 {
+            ids.push(engine.add_probe(Pos::new(x, 1, 2)).expect("add probe"));
+        }
+        assert_eq!(ids, vec![1, 2, 3, 4, 5, 6]);
+
+        // Arm single-shot rising-edge trigger on CH1 (the lever).
+        engine.set_probe_trigger(1, true);
+        engine.step(6, false);
+        engine.use_block(Pos::new(1, 1, 2)).expect("flip lever on");
+        engine.step(70, false);
+
+        let packed = engine.fetch_probes_packed();
+        assert_eq!(packed[0], 6, "all 6 channels returned");
+        assert_eq!(packed[1], 1, "trigger channel CH1");
+        assert_eq!(packed[2], PROBE_PRE_TRIGGER as i32, "trigger column aligned");
+        // flags bit 2 = frozen, bit 1 = single-shot, bit 0 = armed (cleared after single-shot freeze)
+        assert_eq!(packed[3] & 4, 4, "single-shot trigger froze waveform");
+        assert_eq!(packed[3] & 1, 0, "single-shot disarmed after capture");
+
+        // Verify CH1..CH6 all propagated to 15 and CH1 has rising edge at triggerCol!
+        let stride = 11 + PROBE_HISTORY;
+        for ch_idx in 0..6 {
+            let base = 6 + ch_idx * stride;
+            assert_eq!(packed[base], (ch_idx + 1) as i32);
+            assert_eq!(packed[base + 4], 15, "CH{} should be high (15)", ch_idx + 1);
+            assert!(
+                packed[base + 7] >= 1,
+                "CH{} should have recorded at least 1 rising edge",
+                ch_idx + 1
+            );
+        }
+        let ch1_samples = &packed[6 + 11..6 + stride];
+        assert_eq!(ch1_samples[PROBE_PRE_TRIGGER - 1], 0);
+        assert_eq!(ch1_samples[PROBE_PRE_TRIGGER], 15);
+
+        // Removing CH3 leaves 5 channels intact; rearm unfreezes trigger.
+        assert!(engine.remove_probe(3));
+        engine.rearm_probe_trigger();
+        let packed2 = engine.fetch_probes_packed();
+        assert_eq!(packed2[0], 5);
+        assert_eq!(packed2[3] & 1, 1, "re-armed");
+        assert_eq!(packed2[3] & 4, 0, "unfrozen");
     }
 }

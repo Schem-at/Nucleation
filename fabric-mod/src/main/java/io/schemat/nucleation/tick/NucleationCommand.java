@@ -2,6 +2,7 @@ package io.schemat.nucleation.tick;
 
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.arguments.BoolArgumentType;
+import com.mojang.brigadier.arguments.FloatArgumentType;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.arguments.LongArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
@@ -19,10 +20,12 @@ import net.minecraft.commands.arguments.IdentifierArgument;
 import net.minecraft.commands.arguments.coordinates.BlockPosArgument;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Vec3i;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.ClickEvent;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.HoverEvent;
 import net.minecraft.network.chat.MutableComponent;
+import net.minecraft.network.chat.TextColor;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -31,6 +34,9 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructurePlaceSettings;
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.HitResult;
+import net.minecraft.world.phys.Vec3;
 
 /**
  * {@code /nucleation} (and {@code /nuc} short alias) command suite for binding,
@@ -137,6 +143,90 @@ public final class NucleationCommand {
                                                         StringArgumentType.getString(ctx, "name"))))))
                         .then(Commands.literal("pack")
                                 .executes(NucleationCommand::pushShaderPack)))
+                .then(Commands.literal("probe")
+                        .executes(ctx -> probeLookingAt(ctx, null))
+                        .then(Commands.literal("add")
+                                .then(Commands.argument("label", StringArgumentType.word())
+                                        .executes(ctx -> probeLookingAt(ctx, StringArgumentType.getString(ctx, "label")))
+                                        .then(Commands.argument("pos", BlockPosArgument.blockPos())
+                                                .executes(ctx -> probeAtPos(
+                                                        ctx,
+                                                        BlockPosArgument.getBlockPos(ctx, "pos"),
+                                                        StringArgumentType.getString(ctx, "label"))))))
+                        .then(Commands.literal("remove")
+                                .then(Commands.argument("channel", IntegerArgumentType.integer(1))
+                                        .executes(ctx -> probeRemove(ctx, IntegerArgumentType.getInteger(ctx, "channel"), null))
+                                        .then(Commands.argument("name", StringArgumentType.word())
+                                                .suggests(REGION_SUGGESTIONS)
+                                                .executes(ctx -> probeRemove(
+                                                        ctx,
+                                                        IntegerArgumentType.getInteger(ctx, "channel"),
+                                                        StringArgumentType.getString(ctx, "name"))))))
+                        .then(Commands.literal("clear")
+                                .executes(ctx -> probeClear(ctx, null))
+                                .then(Commands.argument("name", StringArgumentType.word())
+                                        .suggests(REGION_SUGGESTIONS)
+                                        .executes(ctx -> probeClear(ctx, StringArgumentType.getString(ctx, "name")))))
+                        .then(Commands.literal("list")
+                                .executes(ctx -> probeList(ctx, null))
+                                .then(Commands.argument("name", StringArgumentType.word())
+                                        .suggests(REGION_SUGGESTIONS)
+                                        .executes(ctx -> probeList(ctx, StringArgumentType.getString(ctx, "name")))))
+                        .then(Commands.argument("pos", BlockPosArgument.blockPos())
+                                .executes(ctx -> probeAtPos(ctx, BlockPosArgument.getBlockPos(ctx, "pos"), null))))
+                .then(Commands.literal("scope")
+                        .executes(ctx -> scopePlaceForPlayer(ctx, null))
+                        .then(Commands.literal("off")
+                                .executes(ctx -> scopeHide(ctx, null))
+                                .then(Commands.argument("name", StringArgumentType.word())
+                                        .suggests(REGION_SUGGESTIONS)
+                                        .executes(ctx -> scopeHide(ctx, StringArgumentType.getString(ctx, "name")))))
+                        .then(Commands.literal("arm")
+                                .executes(ctx -> scopeArm(ctx, null))
+                                .then(Commands.argument("name", StringArgumentType.word())
+                                        .suggests(REGION_SUGGESTIONS)
+                                        .executes(ctx -> scopeArm(ctx, StringArgumentType.getString(ctx, "name")))))
+                        .then(Commands.literal("trigger")
+                                .then(Commands.literal("free")
+                                        .executes(ctx -> scopeTrigger(ctx, 0, false, null))
+                                        .then(Commands.argument("name", StringArgumentType.word())
+                                                .suggests(REGION_SUGGESTIONS)
+                                                .executes(ctx -> scopeTrigger(ctx, 0, false, StringArgumentType.getString(ctx, "name")))))
+                                .then(Commands.argument("channel", IntegerArgumentType.integer(1))
+                                        .executes(ctx -> scopeTrigger(ctx, IntegerArgumentType.getInteger(ctx, "channel"), false, null))
+                                        .then(Commands.literal("single")
+                                                .executes(ctx -> scopeTrigger(ctx, IntegerArgumentType.getInteger(ctx, "channel"), true, null))
+                                                .then(Commands.argument("name", StringArgumentType.word())
+                                                        .suggests(REGION_SUGGESTIONS)
+                                                        .executes(ctx -> scopeTrigger(
+                                                                ctx,
+                                                                IntegerArgumentType.getInteger(ctx, "channel"),
+                                                                true,
+                                                                StringArgumentType.getString(ctx, "name")))))
+                                        .then(Commands.argument("name", StringArgumentType.word())
+                                                .suggests(REGION_SUGGESTIONS)
+                                                .executes(ctx -> scopeTrigger(
+                                                        ctx,
+                                                        IntegerArgumentType.getInteger(ctx, "channel"),
+                                                        false,
+                                                        StringArgumentType.getString(ctx, "name"))))))
+                        .then(Commands.argument("pos", BlockPosArgument.blockPos())
+                                .then(Commands.argument("yaw", FloatArgumentType.floatArg(-360f, 360f))
+                                        .executes(ctx -> scopePlaceAtCoords(
+                                                ctx,
+                                                BlockPosArgument.getBlockPos(ctx, "pos"),
+                                                FloatArgumentType.getFloat(ctx, "yaw"),
+                                                null))
+                                        .then(Commands.argument("name", StringArgumentType.word())
+                                                .suggests(REGION_SUGGESTIONS)
+                                                .executes(ctx -> scopePlaceAtCoords(
+                                                        ctx,
+                                                        BlockPosArgument.getBlockPos(ctx, "pos"),
+                                                        FloatArgumentType.getFloat(ctx, "yaw"),
+                                                        StringArgumentType.getString(ctx, "name"))))))
+                        .then(Commands.argument("name", StringArgumentType.word())
+                                .suggests(REGION_SUGGESTIONS)
+                                .executes(ctx -> scopePlaceForPlayer(ctx, StringArgumentType.getString(ctx, "name")))))
                 .then(Commands.literal("help")
                         .executes(NucleationCommand::showHelp))
                 .then(Commands.literal("outline")
@@ -647,6 +737,20 @@ public final class NucleationCommand {
                         r.isShaderActivityEnabled() ? ChatFormatting.GREEN : ChatFormatting.GRAY
                 ))
                 .append(Component.literal(" "))
+                .append(button(
+                        r.getProbeCount() > 0 ? "Probes:" + r.getProbeCount() : "Probe",
+                        r.getProbeCount() > 0 ? "/nuc probe list " + n : "/nuc probe",
+                        "Attach probe to looked-at block or inspect live multimeter readings",
+                        ChatFormatting.LIGHT_PURPLE
+                ))
+                .append(Component.literal(" "))
+                .append(button(
+                        r.isScopeVisible() ? "Scope:on" : "Scope",
+                        r.isScopeVisible() ? "/nuc scope off " + n : "/nuc scope " + n,
+                        "Place or hide floating 64-tick oscilloscope screen",
+                        r.isScopeVisible() ? ChatFormatting.GREEN : ChatFormatting.AQUA
+                ))
+                .append(Component.literal(" "))
                 .append(button("HUD", "/nuc hud", "Toggle live ActionBar HUD", ChatFormatting.YELLOW))
                 .append(Component.literal(" "))
                 .append(button("Unbind", "/nuc unbind " + n, "Sync all blocks and return region to vanilla", ChatFormatting.RED));
@@ -699,7 +803,285 @@ public final class NucleationCommand {
         ctx.getSource().sendSuccess(() -> Component.literal("  /nuc save / rewind      - Instant state snapshot & restore").withStyle(ChatFormatting.GRAY), false);
         ctx.getSource().sendSuccess(() -> Component.literal("  /nuc visual <all|nodust|display|map> - Skip heavy visual updates (sim stays exact)").withStyle(ChatFormatting.GRAY), false);
         ctx.getSource().sendSuccess(() -> Component.literal("  /nuc shader <field|frame|grid|corners|activity|off|pack> - Region visual overlay").withStyle(ChatFormatting.GRAY), false);
+        ctx.getSource().sendSuccess(() -> Component.literal("  /nuc probe [add <label>|list|remove <ch>|clear] - Attach unlimited signal probes").withStyle(ChatFormatting.GRAY), false);
+        ctx.getSource().sendSuccess(() -> Component.literal("  /nuc scope [off|trigger <free|ch> [single]|arm]  - Floating 64t oscilloscope").withStyle(ChatFormatting.GRAY), false);
         ctx.getSource().sendSuccess(() -> Component.literal("  /nuc hud                - Toggle live ActionBar status").withStyle(ChatFormatting.GRAY), false);
+        return 1;
+    }
+
+    // ---- Multimeter Probes & Oscilloscope Commands ----
+
+    private static int probeLookingAt(CommandContext<CommandSourceStack> ctx, String explicitLabel) {
+        ServerPlayer player = ctx.getSource().getPlayer();
+        if (player == null) {
+            ctx.getSource().sendFailure(Component.literal(
+                    "[Nucleation] Console must pass coordinates: /nuc probe add <label> <x y z>"));
+            return 0;
+        }
+        HitResult hit = player.pick(24.0, 0.0f, false);
+        if (hit.getType() != HitResult.Type.BLOCK || !(hit instanceof BlockHitResult bhr)) {
+            ctx.getSource().sendFailure(Component.literal(
+                    "[Nucleation] Look at a block inside a Nucleation region (within 24 blocks) and run /nuc probe."));
+            return 0;
+        }
+        return probeAtPos(ctx, bhr.getBlockPos(), explicitLabel);
+    }
+
+    private static int probeAtPos(CommandContext<CommandSourceStack> ctx, BlockPos pos, String explicitLabel) {
+        ServerLevel level = ctx.getSource().getLevel();
+        RegionEngine r = NucleationRegionManager.findContaining(level, pos);
+        if (r == null) {
+            ctx.getSource().sendFailure(Component.literal(
+                    "[Nucleation] Block at " + pos.toShortString() + " is not inside any bound region."));
+            return 0;
+        }
+        String label = explicitLabel;
+        if (label == null || label.isBlank()) {
+            Identifier blockId = BuiltInRegistries.BLOCK.getKey(level.getBlockState(pos).getBlock());
+            label = abbreviateBlockName(blockId.getPath());
+        }
+        int chId = r.addProbe(level, pos, label);
+        TextColor tc = ProbeScopeOverlay.channelTextColor(chId);
+        String n = r.getName();
+        MutableComponent msg = Component.literal("⚡ ").withStyle(ChatFormatting.AQUA)
+                .append(Component.literal("CH" + chId + " " + label).withStyle(s -> s.withColor(tc).withBold(true)))
+                .append(Component.literal(" attached at " + pos.toShortString() + " on '" + n + "'  ").withStyle(ChatFormatting.GRAY))
+                .append(button("Scope", "/nuc scope " + n, "Place floating oscilloscope in front of you", ChatFormatting.AQUA))
+                .append(Component.literal(" "))
+                .append(button("Trig", "/nuc scope trigger " + chId + " single " + n,
+                        "Arm single-shot rising-edge trigger on CH" + chId, ChatFormatting.YELLOW))
+                .append(Component.literal(" "))
+                .append(button("List", "/nuc probe list " + n, "Show multimeter readout for all probes", ChatFormatting.GREEN));
+        ctx.getSource().sendSuccess(() -> msg, false);
+        return 1;
+    }
+
+    private static String abbreviateBlockName(String path) {
+        return switch (path) {
+            case "redstone_wire" -> "wire";
+            case "redstone_torch", "redstone_wall_torch" -> "torch";
+            case "redstone_lamp" -> "lamp";
+            case "redstone_block" -> "rblock";
+            case "sticky_piston" -> "spiston";
+            case "comparator" -> "comp";
+            case "repeater" -> "rep";
+            case "observer" -> "obs";
+            case "target" -> "target";
+            case "calibrated_sculk_sensor" -> "sculk";
+            default -> path.length() > 12 ? path.substring(0, 12) : path;
+        };
+    }
+
+    private static int probeRemove(CommandContext<CommandSourceStack> ctx, int chId, String name) {
+        RegionEngine r = resolve(ctx, name);
+        if (r == null) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] No matching region found."));
+            return 0;
+        }
+        ServerLevel level = ctx.getSource().getServer().getLevel(r.getDimension());
+        if (!r.removeProbe(level, chId)) {
+            ctx.getSource().sendFailure(Component.literal(
+                    "[Nucleation] No probe CH" + chId + " on region '" + r.getName() + "'."));
+            return 0;
+        }
+        ctx.getSource().sendSuccess(() -> Component.literal(
+                "[Nucleation] Removed probe CH" + chId + " from '" + r.getName() + "'."), false);
+        return 1;
+    }
+
+    private static int probeClear(CommandContext<CommandSourceStack> ctx, String name) {
+        RegionEngine r = resolve(ctx, name);
+        if (r == null) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] No matching region found."));
+            return 0;
+        }
+        ServerLevel level = ctx.getSource().getServer().getLevel(r.getDimension());
+        r.clearProbes(level);
+        ctx.getSource().sendSuccess(() -> Component.literal(
+                "[Nucleation] Cleared all probes on '" + r.getName() + "'."), false);
+        return 1;
+    }
+
+    private static int probeList(CommandContext<CommandSourceStack> ctx, String name) {
+        RegionEngine r = resolve(ctx, name);
+        if (r == null) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] No matching region found."));
+            return 0;
+        }
+        int[] packed = r.fetchProbesPacked();
+        int count = packed.length >= ProbeScopeOverlay.PACKED_HEADER_LEN ? packed[0] : 0;
+        if (count == 0) {
+            ctx.getSource().sendSuccess(() -> Component.literal(
+                    "[Nucleation] No probes on '" + r.getName() + "'. Look at a block and run /nuc probe."), false);
+            return 1;
+        }
+        int trigCh = packed[1];
+        int trigFlags = packed[3];
+        boolean armed = (trigFlags & 1) != 0;
+        boolean single = (trigFlags & 2) != 0;
+        boolean frozen = (trigFlags & 4) != 0;
+        String trigLabel = trigCh == 0
+                ? "Free"
+                : "CH" + trigCh + (frozen ? " (FROZEN)" : (armed ? (single ? " (SINGLE)" : " (ARMED)") : " (HOLD)"));
+
+        String n = r.getName();
+        MutableComponent header = Component.literal("⚡ Probes on ").withStyle(ChatFormatting.AQUA, ChatFormatting.BOLD)
+                .append(Component.literal(n).withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
+                .append(Component.literal(" (" + count + " ch • Trigger: " + trigLabel + ")  ").withStyle(ChatFormatting.GRAY))
+                .append(button(r.isScopeVisible() ? "Hide Scope" : "Place Scope",
+                        r.isScopeVisible() ? "/nuc scope off " + n : "/nuc scope " + n,
+                        "Toggle floating 64-tick oscilloscope", ChatFormatting.AQUA))
+                .append(Component.literal(" "))
+                .append(button("Clear", "/nuc probe clear " + n, "Remove all probes", ChatFormatting.RED));
+        ctx.getSource().sendSuccess(() -> header, false);
+
+        int ox = r.getBox().minX();
+        int oy = r.getBox().minY();
+        int oz = r.getBox().minZ();
+        final String sparks = "▁▂▃▄▅▆▇█";
+        for (int i = 0; i < count; i++) {
+            int base = ProbeScopeOverlay.PACKED_HEADER_LEN + i * ProbeScopeOverlay.PACKED_CHANNEL_STRIDE;
+            if (base + ProbeScopeOverlay.PACKED_CHANNEL_STRIDE > packed.length) {
+                break;
+            }
+            int chId = packed[base];
+            int wx = ox + packed[base + 1];
+            int wy = oy + packed[base + 2];
+            int wz = oz + packed[base + 3];
+            int cur = packed[base + 4];
+            int minV = packed[base + 5];
+            int maxV = packed[base + 6];
+            int edges = packed[base + 7];
+            int period = packed[base + 8];
+            int pulse = packed[base + 9];
+            int dutyX10 = packed[base + 10];
+            String label = r.getProbeLabel(chId);
+
+            // Compact 16-tick sparkline of the most recent samples right in chat!
+            StringBuilder spark = new StringBuilder(16);
+            int sampleEnd = base + ProbeScopeOverlay.PACKED_CHANNEL_STRIDE;
+            for (int k = sampleEnd - 16; k < sampleEnd; k++) {
+                int v = Math.max(0, Math.min(15, packed[k]));
+                spark.append(sparks.charAt((v * 7) / 15));
+            }
+
+            String freq = period > 0
+                    ? String.format(Locale.ROOT, "%.1fHz", 20.0 / period)
+                    : (edges > 0 ? edges + "↑" : "DC");
+            TextColor tc = ProbeScopeOverlay.channelTextColor(chId);
+            MutableComponent row = Component.literal(String.format(Locale.ROOT, "  CH%-2d ", chId))
+                    .withStyle(s -> s.withColor(tc).withBold(true))
+                    .append(Component.literal(String.format(Locale.ROOT, "%-10s ", label)).withStyle(ChatFormatting.WHITE))
+                    .append(Component.literal(String.format(Locale.ROOT, "val=%2d ", cur))
+                            .withStyle(cur > 0 ? ChatFormatting.GREEN : ChatFormatting.DARK_GRAY, ChatFormatting.BOLD))
+                    .append(Component.literal(spark.toString()).withStyle(s -> s.withColor(tc)))
+                    .append(Component.literal(String.format(
+                            Locale.ROOT, " %s pw=%dt %.0f%% (%d,%d,%d) ",
+                            freq, pulse, dutyX10 / 10.0, wx, wy, wz
+                    )).withStyle(ChatFormatting.GRAY))
+                    .append(button("Trig", "/nuc scope trigger " + chId + " single " + n,
+                            "Single-shot rising-edge trigger on CH" + chId, ChatFormatting.YELLOW))
+                    .append(Component.literal(" "))
+                    .append(button("×", "/nuc probe remove " + chId + " " + n,
+                            "Remove CH" + chId, ChatFormatting.RED));
+            ctx.getSource().sendSuccess(() -> row, false);
+        }
+        return 1;
+    }
+
+    private static int scopePlaceForPlayer(CommandContext<CommandSourceStack> ctx, String name) {
+        ServerPlayer player = ctx.getSource().getPlayer();
+        if (player == null) {
+            ctx.getSource().sendFailure(Component.literal(
+                    "[Nucleation] Console must pass coordinates & yaw: /nuc scope <x y z> <yaw> [region]"));
+            return 0;
+        }
+        RegionEngine r = resolve(ctx, name);
+        if (r == null) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] No matching region found."));
+            return 0;
+        }
+        ServerLevel level = ctx.getSource().getServer().getLevel(r.getDimension());
+        if (level == null) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] Target dimension not loaded."));
+            return 0;
+        }
+        float yaw = player.getYRot();
+        double yawRad = Math.toRadians(yaw);
+        Vec3 forward = new Vec3(-Math.sin(yawRad), 0.0, Math.cos(yawRad));
+        Vec3 pos = player.getEyePosition().add(forward.scale(3.6));
+        r.placeScope(level, pos, yaw);
+        String hint = r.getProbeCount() == 0
+                ? " Look at blocks and run /nuc probe to add unlimited channels!"
+                : " Showing " + r.getProbeCount() + " live channel(s).";
+        ctx.getSource().sendSuccess(() -> Component.literal(
+                "[Nucleation] Placed floating 64-tick oscilloscope for '" + r.getName() + "'." + hint), false);
+        return 1;
+    }
+
+    private static int scopePlaceAtCoords(
+            CommandContext<CommandSourceStack> ctx, BlockPos pos, float yaw, String name) {
+        RegionEngine r = resolve(ctx, name);
+        if (r == null) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] No matching region found."));
+            return 0;
+        }
+        ServerLevel level = ctx.getSource().getServer().getLevel(r.getDimension());
+        if (level == null) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] Target dimension not loaded."));
+            return 0;
+        }
+        r.placeScope(level, Vec3.atCenterOf(pos), yaw);
+        ctx.getSource().sendSuccess(() -> Component.literal(
+                "[Nucleation] Placed floating 64-tick oscilloscope for '" + r.getName()
+                        + "' at " + pos.toShortString() + " (" + r.getProbeCount() + " ch)."), false);
+        return 1;
+    }
+
+    private static int scopeHide(CommandContext<CommandSourceStack> ctx, String name) {
+        RegionEngine r = resolve(ctx, name);
+        if (r == null) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] No matching region found."));
+            return 0;
+        }
+        ServerLevel level = ctx.getSource().getServer().getLevel(r.getDimension());
+        r.hideScope(level);
+        ctx.getSource().sendSuccess(() -> Component.literal(
+                "[Nucleation] Hidden oscilloscope for '" + r.getName() + "' (probe pins remain active)."), false);
+        return 1;
+    }
+
+    private static int scopeTrigger(
+            CommandContext<CommandSourceStack> ctx, int channelId, boolean singleShot, String name) {
+        RegionEngine r = resolve(ctx, name);
+        if (r == null) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] No matching region found."));
+            return 0;
+        }
+        ServerLevel level = ctx.getSource().getServer().getLevel(r.getDimension());
+        r.setProbeTrigger(level, channelId, singleShot);
+        if (channelId == 0) {
+            ctx.getSource().sendSuccess(() -> Component.literal(
+                    "[Nucleation] Scope on '" + r.getName() + "' set to Free-Run mode."), false);
+        } else {
+            ctx.getSource().sendSuccess(() -> Component.literal(
+                    "[Nucleation] Scope on '" + r.getName() + "' armed for "
+                            + (singleShot ? "single-shot " : "auto ")
+                            + "rising-edge trigger on CH" + channelId + "."), false);
+        }
+        return 1;
+    }
+
+    private static int scopeArm(CommandContext<CommandSourceStack> ctx, String name) {
+        RegionEngine r = resolve(ctx, name);
+        if (r == null) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] No matching region found."));
+            return 0;
+        }
+        ServerLevel level = ctx.getSource().getServer().getLevel(r.getDimension());
+        r.rearmProbeTrigger(level);
+        ctx.getSource().sendSuccess(() -> Component.literal(
+                "[Nucleation] Re-armed scope trigger on '" + r.getName() + "'."), false);
         return 1;
     }
 

@@ -195,8 +195,10 @@ public final class RegionEngine {
     private int lastAnnouncedTier = -1;
     private boolean awaitingAutocompileNotice = false;
 
-    // Visual UX: particle outline timer, shader field overlay, warp BossBar, and smart flush hint.
+    // Visual UX: particle outline timer, shader field overlay, probe/scope overlay, warp BossBar, and smart flush hint.
     private final RegionShaderOverlay shaderOverlay;
+    private final ProbeScopeOverlay probeOverlay;
+    private volatile int activeProbeCount = 0;
     private int outlineTicksRemaining = 0;
     private ServerBossEvent warpBossBar = null;
     private UUID warpInitiatorUuid = null;
@@ -238,6 +240,7 @@ public final class RegionEngine {
         this.sizeZ = box.getZSpan();
         this.handle = handle;
         this.shaderOverlay = new RegionShaderOverlay(box);
+        this.probeOverlay = new ProbeScopeOverlay(box);
         NucleationConfig cfg = NucleationConfig.get();
         this.flushBudgetMs = cfg.defaultFlushBudgetMs;
         this.shaderOverlay.setStyle(cfg.defaultShaderStyleCode(), level);
@@ -1162,10 +1165,12 @@ public final class RegionEngine {
                 || (!paused && rate > INLINE_RATE_THRESHOLD);
         if (!useAsync) {
             if (paused || rate <= 0) {
+                refreshProbeOverlay(level);
                 return;
             }
             stepAndFlushInline(level, rate, false);
             checkFlushBudgetHint(level);
+            refreshProbeOverlay(level);
             return;
         }
 
@@ -1212,9 +1217,144 @@ public final class RegionEngine {
             applyDirectBufferToLevel(level, false);
             checkFlushBudgetHint(level);
         }
+        refreshProbeOverlay(level);
         if (completionMsg != null && completionCb != null) {
             completionCb.accept(completionMsg);
         }
+    }
+
+    // ---- Unlimited-channel multimeter probes & floating oscilloscope ----
+
+    public int getProbeCount() {
+        return activeProbeCount;
+    }
+
+    public boolean isScopeVisible() {
+        return probeOverlay.isScopeVisible();
+    }
+
+    public String getProbeLabel(int channelId) {
+        return probeOverlay.getLabel(channelId);
+    }
+
+    public int addProbe(ServerLevel level, BlockPos worldPos, String label) {
+        if (!box.isInside(worldPos)) {
+            throw new IllegalArgumentException("Position " + worldPos.toShortString()
+                    + " is outside region '" + name + "'.");
+        }
+        int lx = worldPos.getX() - originX;
+        int ly = worldPos.getY() - originY;
+        int lz = worldPos.getZ() - originZ;
+        final int[] chOut = new int[1];
+        final int[][] packedOut = new int[1][];
+        withNativeLock(() -> {
+            if (handle == 0) {
+                return;
+            }
+            flushPendingEditsLocked();
+            chOut[0] = NativeTickBridge.nativeAddProbe(handle, lx, ly, lz);
+            packedOut[0] = NativeTickBridge.nativeFetchProbes(handle);
+        });
+        int chId = chOut[0];
+        if (chId > 0) {
+            probeOverlay.setLabel(chId, label);
+            if (packedOut[0] != null && packedOut[0].length > 0) {
+                activeProbeCount = packedOut[0][0];
+                if (level != null) {
+                    probeOverlay.tick(level, packedOut[0], name);
+                }
+            }
+        }
+        return chId;
+    }
+
+    public boolean removeProbe(ServerLevel level, int channelId) {
+        final boolean[] removed = new boolean[1];
+        final int[][] packedOut = new int[1][];
+        withNativeLock(() -> {
+            if (handle == 0) {
+                return;
+            }
+            removed[0] = NativeTickBridge.nativeRemoveProbe(handle, channelId);
+            packedOut[0] = NativeTickBridge.nativeFetchProbes(handle);
+        });
+        if (removed[0]) {
+            probeOverlay.removeLabel(channelId);
+            activeProbeCount = (packedOut[0] != null && packedOut[0].length > 0) ? packedOut[0][0] : 0;
+            if (level != null) {
+                probeOverlay.tick(level, packedOut[0], name);
+            }
+        }
+        return removed[0];
+    }
+
+    public void clearProbes(ServerLevel level) {
+        withNativeLock(() -> {
+            if (handle != 0) {
+                NativeTickBridge.nativeClearProbes(handle);
+            }
+        });
+        activeProbeCount = 0;
+        probeOverlay.clearLabels();
+        if (level != null) {
+            probeOverlay.destroy(level);
+        }
+    }
+
+    public void setProbeTrigger(ServerLevel level, int channelId, boolean singleShot) {
+        final int[][] packedOut = new int[1][];
+        withNativeLock(() -> {
+            if (handle == 0) {
+                return;
+            }
+            NativeTickBridge.nativeSetProbeTrigger(handle, channelId, singleShot);
+            packedOut[0] = NativeTickBridge.nativeFetchProbes(handle);
+        });
+        if (level != null && packedOut[0] != null) {
+            probeOverlay.tick(level, packedOut[0], name);
+        }
+    }
+
+    public void rearmProbeTrigger(ServerLevel level) {
+        final int[][] packedOut = new int[1][];
+        withNativeLock(() -> {
+            if (handle == 0) {
+                return;
+            }
+            NativeTickBridge.nativeRearmProbeTrigger(handle);
+            packedOut[0] = NativeTickBridge.nativeFetchProbes(handle);
+        });
+        if (level != null && packedOut[0] != null) {
+            probeOverlay.tick(level, packedOut[0], name);
+        }
+    }
+
+    public void placeScope(ServerLevel level, Vec3 pos, float playerYaw) {
+        probeOverlay.placeScope(level, pos, playerYaw);
+        refreshProbeOverlay(level);
+    }
+
+    public void hideScope(ServerLevel level) {
+        probeOverlay.hideScope(level);
+    }
+
+    public int[] fetchProbesPacked() {
+        final int[][] packedOut = new int[1][];
+        withNativeLock(() -> {
+            if (handle != 0) {
+                packedOut[0] = NativeTickBridge.nativeFetchProbes(handle);
+            }
+        });
+        return packedOut[0] != null ? packedOut[0] : new int[]{0, 0, -1, 0, 0, 0};
+    }
+
+    private void refreshProbeOverlay(ServerLevel level) {
+        if (activeProbeCount <= 0 || level == null || handle == 0) {
+            return;
+        }
+        int[] packed = fetchProbesPacked();
+        activeProbeCount = packed.length > 0 ? packed[0] : 0;
+        probeOverlay.tick(level, packed, name);
     }
 
     public StepStats stepAndFlushInline(ServerLevel level, long ticks, boolean stopOnQuiescent) {
@@ -1398,6 +1538,8 @@ public final class RegionEngine {
         closed = true;
         clearWarpBossBar();
         shaderOverlay.destroy(level);
+        probeOverlay.destroy(level);
+        activeProbeCount = 0;
         if (keepLoaded && level != null) {
             applyChunkForceLoad(level, false);
             keepLoaded = false;

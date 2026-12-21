@@ -873,3 +873,121 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeRe
         }
     }
 }
+
+/// Attach a logic-analyzer probe at `(lx, ly, lz)`; returns its 1-based channel ID.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeAddProbe<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    lx: jint,
+    ly: jint,
+    lz: jint,
+) -> jint {
+    if handle == 0 {
+        return -1;
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    match engine.add_probe(Pos::new(lx, ly, lz)) {
+        Ok(id) => id as jint,
+        Err(e) => {
+            throw_runtime(&mut env, &e);
+            -1
+        }
+    }
+}
+
+/// Remove a probe by channel ID.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeRemoveProbe<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    channel_id: jint,
+) -> jboolean {
+    if handle == 0 || channel_id <= 0 {
+        return 0;
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    u8::from(engine.remove_probe(channel_id as u32))
+}
+
+/// Remove all probes on this region.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeClearProbes<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) {
+    if handle == 0 {
+        return;
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    engine.clear_probes();
+}
+
+/// Configure edge trigger (`channel_id == 0` = free-run; `single_shot` = freeze once).
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeSetProbeTrigger<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    channel_id: jint,
+    single_shot: jboolean,
+) {
+    if handle == 0 {
+        return;
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    engine.set_probe_trigger(channel_id.max(0) as u32, single_shot == JNI_TRUE);
+}
+
+/// Re-arm a frozen oscilloscope trigger capture.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeRearmProbeTrigger<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) {
+    if handle == 0 {
+        return;
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    engine.rearm_probe_trigger();
+}
+
+/// Fetch packed probe telemetry + 64-tick waveforms for all channels.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeFetchProbes<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> JIntArray<'local> {
+    if handle == 0 {
+        return JIntArray::default();
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    let packed = engine.fetch_probes_packed();
+    match env.new_int_array(packed.len() as i32) {
+        Ok(out) => {
+            if !packed.is_empty() {
+                let _ = env.set_int_array_region(&out, 0, &packed);
+            }
+            out
+        }
+        Err(e) => {
+            throw_runtime(&mut env, &format!("new_int_array: {e}"));
+            JIntArray::default()
+        }
+    }
+}

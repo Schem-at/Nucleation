@@ -107,18 +107,22 @@ public final class NucleationRegionManager {
     }
 
     public static boolean isTickSuppressed(Level level, BlockPos pos) {
+        return findContaining(level, pos) != null;
+    }
+
+    public static RegionEngine findContaining(Level level, BlockPos pos) {
         RegionEngine[] regions = REGION_ARRAY;
         if (regions.length == 0 || level.isClientSide()) {
-            return false;
+            return null;
         }
         ResourceKey<Level> dim = level.dimension();
         for (int i = 0; i < regions.length; i++) {
             RegionEngine region = regions[i];
             if (region.getDimension().equals(dim) && region.contains(pos)) {
-                return true;
+                return region;
             }
         }
-        return false;
+        return null;
     }
 
     public static boolean onPlayerUseBlock(ServerLevel level, BlockPos pos, BlockState clickedState) {

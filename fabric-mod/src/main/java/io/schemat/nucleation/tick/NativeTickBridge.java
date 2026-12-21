@@ -267,4 +267,22 @@ public final class NativeTickBridge {
 
     /** Restore last saved checkpoint; returns restored simulation tick (throws if none). */
     public static native long nativeRestoreCheckpoint(long handle);
+
+    /** Attach a multimeter / logic-analyzer probe at `(lx, ly, lz)`; returns 1-based channel ID. */
+    public static native int nativeAddProbe(long handle, int lx, int ly, int lz);
+
+    /** Remove a probe by channel ID. */
+    public static native boolean nativeRemoveProbe(long handle, int channelId);
+
+    /** Remove all probes on this region. */
+    public static native void nativeClearProbes(long handle);
+
+    /** Set rising-edge trigger (`channelId == 0` for free-run). */
+    public static native void nativeSetProbeTrigger(long handle, int channelId, boolean singleShot);
+
+    /** Re-arm a frozen trigger capture. */
+    public static native void nativeRearmProbeTrigger(long handle);
+
+    /** Fetch packed probe telemetry + 64-tick waveforms for all channels. */
+    public static native int[] nativeFetchProbes(long handle);
 }

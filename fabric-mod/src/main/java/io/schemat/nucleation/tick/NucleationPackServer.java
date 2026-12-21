@@ -31,6 +31,9 @@ import net.minecraft.server.level.ServerPlayer;
 public final class NucleationPackServer {
     public static final int MAGIC_MASK = 0xFF8000;
     public static final int MAGIC_PREFIX = 0xF88000;
+    public static final int SCOPE_MAGIC_PREFIX = 0xF70000;
+    public static final int PIN_MAGIC_PREFIX = 0xF60000;
+    public static final int SCOPE_COLUMNS = 64;
 
     public static final int STYLE_OFF = 0;
     public static final int STYLE_FIELD = 1;
@@ -63,6 +66,26 @@ public final class NucleationPackServer {
         int st = Math.max(0, Math.min(7, state));
         int lvl = Math.max(0, Math.min(15, intensity));
         return MAGIC_PREFIX | (s << 11) | (st << 7) | (lvl << 3);
+    }
+
+    /**
+     * Encode one 64-column oscilloscope tick slice into a 24-bit RGB tint:
+     * {@code R=0xF7, G=(val<<4)|prevVal, B=(colorId<<4)|flags}.
+     * Flags: bit 0 = trigger hairline, bit 1 = major 4-tick grid, bit 2 = frozen capture.
+     */
+    public static int encodeScopeSlice(int val, int prevVal, int colorId, int flags) {
+        int v = Math.max(0, Math.min(15, val));
+        int pv = Math.max(0, Math.min(15, prevVal));
+        int c = colorId & 15;
+        int f = flags & 15;
+        return SCOPE_MAGIC_PREFIX | (v << 12) | (pv << 8) | (c << 4) | f;
+    }
+
+    /** Encode a 3D glowing block probe pin (`R=0xF6, G=colorId 0..15, B=signal 0..15`). */
+    public static int encodeProbePin(int colorId, int signal) {
+        int c = colorId & 15;
+        int s = Math.max(0, Math.min(15, signal));
+        return PIN_MAGIC_PREFIX | (c << 8) | s;
     }
 
     public static synchronized boolean isReady() {
@@ -237,6 +260,8 @@ public final class NucleationPackServer {
                   }
                 }
                 """).getBytes(StandardCharsets.UTF_8));
+        files.put("assets/nucleation/models/scope_lane.json", buildScopeLaneModelJson().getBytes(StandardCharsets.UTF_8));
+        files.put("assets/nucleation/items/scope_lane.json", buildScopeLaneItemJson().getBytes(StandardCharsets.UTF_8));
         files.put("assets/nucleation/textures/item/region_field.png", buildSolidWhitePng16());
 
         ByteArrayOutputStream baos = new ByteArrayOutputStream(8192);
@@ -305,6 +330,38 @@ public final class NucleationPackServer {
                 """;
     }
 
+    /** 64-column double-sided oscilloscope ribbon (each vertical slice has its own tintindex 0..63). */
+    private static String buildScopeLaneModelJson() {
+        StringBuilder sb = new StringBuilder(8192);
+        sb.append("{\n  \"ambientocclusion\": false,\n");
+        sb.append("  \"textures\": {\"face\": \"nucleation:item/region_field\", \"particle\": \"nucleation:item/region_field\"},\n");
+        sb.append("  \"elements\": [\n");
+        for (int i = 0; i < SCOPE_COLUMNS; i++) {
+            double x0 = i * (16.0 / SCOPE_COLUMNS);
+            double x1 = (i + 1) * (16.0 / SCOPE_COLUMNS);
+            sb.append(String.format(java.util.Locale.ROOT,
+                    "    {\"from\":[%.4f,0,8],\"to\":[%.4f,16,8],\"shade\":false,\"faces\":{"
+                            + "\"south\":{\"uv\":[0,0,16,16],\"texture\":\"#face\",\"tintindex\":%d},"
+                            + "\"north\":{\"uv\":[0,0,16,16],\"texture\":\"#face\",\"tintindex\":%d}}}%s\n",
+                    x0, x1, i, i, (i + 1 < SCOPE_COLUMNS) ? "," : ""));
+        }
+        sb.append("  ]\n}\n");
+        return sb.toString();
+    }
+
+    private static String buildScopeLaneItemJson() {
+        StringBuilder sb = new StringBuilder(4096);
+        sb.append("{\n  \"model\": {\n    \"type\": \"minecraft:model\",\n    \"model\": \"nucleation:scope_lane\",\n    \"tints\": [\n");
+        for (int i = 0; i < SCOPE_COLUMNS; i++) {
+            sb.append("      {\"type\":\"minecraft:custom_model_data\",\"index\":")
+                    .append(i)
+                    .append(",\"default\":-1}")
+                    .append(i + 1 < SCOPE_COLUMNS ? ",\n" : "\n");
+        }
+        sb.append("    ]\n  }\n}\n");
+        return sb.toString();
+    }
+
     private static String patchVertexShader(String base) {
         String header = """
                 #include <minecraft:globals.glsl>
@@ -316,13 +373,27 @@ public final class NucleationPackServer {
                     nucPos = vec4(Position, 0.0);
                     if (UV2.x != 240 || UV2.y != 208) return;
                     ivec3 bytes = ivec3(round(Color.rgb * 255.0));
+                    int corner = gl_VertexIndex & 3;
+                    vec2 uv = vec2(float(corner >= 2), float(corner == 1 || corner == 2));
+                    if (bytes.r == 0xf7) {
+                        // 64-column oscilloscope lane slice: packed 16-bit (val, prev, colorId, flags)
+                        int packed = (bytes.g << 8) | bytes.b;
+                        nucInfo = vec4(7.0, float(packed), uv);
+                        nucPos = vec4(Position, 0.0);
+                        return;
+                    }
+                    if (bytes.r == 0xf6) {
+                        // 16-color glowing 3D probe pin on a probed block
+                        int packed = (bytes.g << 8) | bytes.b;
+                        nucInfo = vec4(6.0, float(packed), uv);
+                        nucPos = vec4(Position, 0.0);
+                        return;
+                    }
                     int tag = (bytes.r << 16) | (bytes.g << 8) | bytes.b;
                     if ((tag & 0xff8000) != 0xf88000) return;
                     int style = (tag >> 11) & 7;
                     int state = (tag >> 7) & 7;
                     float boost = float((tag >> 3) & 15) / 15.0;
-                    int corner = gl_VertexIndex & 3;
-                    vec2 uv = vec2(float(corner >= 2), float(corner == 1 || corner == 2));
                     nucInfo = vec4(float(style), float(state), uv);
                     nucPos = vec4(Position, boost);
                 }
@@ -367,10 +438,112 @@ public final class NucleationPackServer {
                     return 0.5 - nucHexDist(gv);
                 }
 
+                vec3 nucChannelColor(int cid) {
+                    int idx = cid & 15;
+                    if (idx == 0)  return vec3(0.15, 0.92, 1.00); // Cyan
+                    if (idx == 1)  return vec3(1.00, 0.30, 0.82); // Magenta
+                    if (idx == 2)  return vec3(0.32, 1.00, 0.45); // Lime
+                    if (idx == 3)  return vec3(1.00, 0.72, 0.16); // Amber
+                    if (idx == 4)  return vec3(1.00, 0.38, 0.34); // Coral
+                    if (idx == 5)  return vec3(0.42, 0.68, 1.00); // Sky
+                    if (idx == 6)  return vec3(0.76, 0.42, 1.00); // Violet
+                    if (idx == 7)  return vec3(0.24, 1.00, 0.78); // Mint
+                    if (idx == 8)  return vec3(1.00, 0.92, 0.32); // Gold
+                    if (idx == 9)  return vec3(1.00, 0.48, 0.66); // Rose
+                    if (idx == 10) return vec3(0.16, 0.78, 0.76); // Teal
+                    if (idx == 11) return vec3(0.54, 0.56, 1.00); // Indigo
+                    if (idx == 12) return vec3(1.00, 0.62, 0.42); // Peach
+                    if (idx == 13) return vec3(0.76, 1.00, 0.28); // Chartreuse
+                    if (idx == 14) return vec3(0.86, 0.68, 1.00); // Lavender
+                    return vec3(0.95, 0.97, 1.00);                // White
+                }
+
+                vec4 nucShadeScope(int packed, vec2 uv) {
+                    int val = (packed >> 12) & 15;
+                    int prev = (packed >> 8) & 15;
+                    int cid = (packed >> 4) & 15;
+                    int flags = packed & 15;
+
+                    vec3 chCol = nucChannelColor(cid);
+                    // uv.y == 0 at top of baked quad, 1 at bottom -> invert so 15 is at top!
+                    float yNorm = 1.0 - uv.y;
+                    // Pad top/bottom slightly (6%..94%) so 0 and 15 traces never clip the frame.
+                    float ySig = (yNorm - 0.08) / 0.84 * 15.0;
+
+                    // Dark Tektronix-style oscilloscope screen background
+                    vec3 bg = vec3(0.05, 0.07, 0.11);
+                    // Subtle top/bottom lane separator border (warm amber tint when frozen on trigger!)
+                    float laneBorder = step(yNorm, 0.035) + step(0.965, yNorm);
+                    vec3 borderCol = ((flags & 4) != 0) ? vec3(0.85, 0.65, 0.22) : vec3(0.18, 0.24, 0.34);
+                    bg = mix(bg, borderCol, clamp(laneBorder, 0.0, 1.0));
+
+                    // Faint horizontal graticules at 0, 8, and 15
+                    float hGrid = step(abs(ySig - 0.0), 0.25) * 0.16
+                                + step(abs(ySig - 8.0), 0.22) * 0.10
+                                + step(abs(ySig - 15.0), 0.25) * 0.16;
+                    // Vertical 4-tick gridline on major columns
+                    float vGrid = ((flags & 2) != 0 && uv.x < 0.14) ? 0.14 : 0.0;
+                    vec3 col = bg + vec3(0.35, 0.48, 0.65) * max(hGrid, vGrid);
+
+                    // Soft phosphor under-fill beneath the active signal level
+                    if (val > 0 && ySig >= 0.0 && ySig <= float(val)) {
+                        float fillGrad = mix(0.18, 0.42, clamp(ySig / 15.0, 0.0, 1.0));
+                        col = mix(col, chCol, fillGrad);
+                    }
+
+                    // Crisp horizontal waveform trace at y == val
+                    float hTrace = 1.0 - smoothstep(0.38, 0.85, abs(ySig - float(val)));
+
+                    // Connected vertical step edge along left edge of column when prev != val
+                    float vTrace = 0.0;
+                    if (prev != val && uv.x < 0.26) {
+                        float lo = float(min(prev, val)) - 0.45;
+                        float hi = float(max(prev, val)) + 0.45;
+                        if (ySig >= lo && ySig <= hi) {
+                            vTrace = 1.0 - smoothstep(0.14, 0.26, uv.x);
+                        }
+                    }
+
+                    float trace = clamp(max(hTrace, vTrace), 0.0, 1.0);
+                    vec3 traceRgb = mix(chCol, vec3(1.0), 0.35 * trace);
+                    col = mix(col, traceRgb, trace);
+
+                    // Trigger hairline marker (vertical bright coral-white line at exact trigger tick)
+                    if ((flags & 1) != 0 && uv.x < 0.24) {
+                        col = mix(col, vec3(1.0, 0.32, 0.38), 0.85);
+                    }
+
+                    return vec4(col, 1.0);
+                }
+
+                vec4 nucShadePin(int packed, vec2 uv) {
+                    int cid = (packed >> 8) & 15;
+                    int sig = packed & 15;
+                    vec2 edge = min(uv, 1.0 - uv);
+                    float minE = min(edge.x, edge.y);
+                    float maxE = max(edge.x, edge.y);
+                    float bracket = (1.0 - smoothstep(0.05, 0.11, minE)) * step(maxE, 0.32);
+                    float hairline = (1.0 - smoothstep(0.02, 0.05, minE)) * 0.55;
+                    float mask = max(bracket, hairline);
+                    if (mask < 0.25) {
+                        discard;
+                    }
+                    vec3 chCol = nucChannelColor(cid);
+                    float level = 0.42 + 0.58 * (float(sig) / 15.0);
+                    vec3 rgb = mix(chCol * level, vec3(1.0), (float(sig) / 15.0) * bracket * 0.35);
+                    return vec4(rgb, 1.0);
+                }
+
                 vec4 nucShadeField() {
                     int style = int(nucInfo.x + 0.5);
                     int state = int(nucInfo.y + 0.5);
                     vec2 uv = nucInfo.zw;
+                    if (style == 7) {
+                        return nucShadeScope(state, uv);
+                    }
+                    if (style == 6) {
+                        return nucShadePin(state, uv);
+                    }
                     float boost = clamp(nucPos.w, 0.0, 1.0);
 
                     // Reconstruct physical Minecraft block dimensions of this face via derivatives.
