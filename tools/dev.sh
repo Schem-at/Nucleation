@@ -115,14 +115,14 @@ tier_workspace() {
     core)
       step "test: core workspace crates" \
         cargo test -p pnr-core -p nucleation-routing -p nucleation-hdl \
-          -p mc-tick-jit -p blockpedia-core -p mc-test -p mc-tick-trace || true
+          -p mc-tick-jit -p mc-lab -p mc-tick-jni -p blockpedia-core -p mc-test -p mc-tick-trace || true
       step "test: mc-tick (live-wire-plans)" \
         cargo test -p mc-tick --features live-wire-plans || true
-      # `mc-tick-jit` is clippy-clean, so enforce `-D warnings` there.
+      # `mc-tick-jit`, `mc-lab`, and `mc-tick-jni` are clippy-clean, so enforce `-D warnings` there.
       # `mc-tick` has pre-existing clippy lints outside our scope, so run
       # clippy non-fatally (still fails on compile / deny-by-default errors).
-      step "clippy: mc-tick-jit (-D warnings)" \
-        cargo clippy --no-deps -p mc-tick-jit --all-targets -- -D warnings || true
+      step "clippy: mc-tick-jit + mc-lab + mc-tick-jni (-D warnings)" \
+        cargo clippy --no-deps -p mc-tick-jit -p mc-lab -p mc-tick-jni --all-targets -- -D warnings || true
       step "clippy: mc-tick (live-wire-plans)" \
         cargo clippy --no-deps -p mc-tick --features live-wire-plans --lib || true
       ;;

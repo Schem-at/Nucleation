@@ -2311,6 +2311,19 @@ impl FabricRegionEngine {
     }
 }
 
+/// Encode an arbitrary 0-based channel index into a valid IEEE 1364 VCD identifier (`!`..`~`).
+fn vcd_symbol(mut idx: usize) -> String {
+    let mut out = String::new();
+    loop {
+        out.push((33u8 + (idx % 94) as u8) as char);
+        if idx < 94 {
+            break;
+        }
+        idx = idx / 94 - 1;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2927,17 +2940,4 @@ mod tests {
             "unexpected fuzz JSON: {fuzz_json}"
         );
     }
-}
-
-/// Encode an arbitrary 0-based channel index into a valid IEEE 1364 VCD identifier (`!`..`~`).
-fn vcd_symbol(mut idx: usize) -> String {
-    let mut out = String::new();
-    loop {
-        out.push((33u8 + (idx % 94) as u8) as char);
-        if idx < 94 {
-            break;
-        }
-        idx = idx / 94 - 1;
-    }
-    out
 }

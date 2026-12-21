@@ -574,7 +574,7 @@ impl NativeTickGraph {
         // 0. Compile 5 ultra-compact shared native scheduling helpers (~250 bytes total!)
         //    so every gate's fanout edge emits a single 4-byte `bl` instead of 140 bytes!
         let mut sched_d2_ids = [cold_fire_id; 4];
-        for prio in 0..4usize {
+        for (prio, slot) in sched_d2_ids.iter_mut().enumerate() {
             let name = format!("tg_sched_d2_p{prio}");
             let fid = module
                 .declare_function(&name, Linkage::Local, &sig_void_ptr_u32)
@@ -596,7 +596,7 @@ impl NativeTickGraph {
                 code_bytes += comp.code_buffer().len();
             }
             module.clear_context(&mut ctx_cl);
-            sched_d2_ids[prio] = fid;
+            *slot = fid;
         }
         let sched_any_id = module
             .declare_function("tg_sched_any", Linkage::Local, &sig_void_ptr_u32_u32)

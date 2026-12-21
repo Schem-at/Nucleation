@@ -695,8 +695,8 @@ fn main() -> Result<(), BoxErr> {
         // 4a. Event-Driven Indirect-Worklist GPU fidelity & throughput!
         let gpu_sparse_200 = gpu.run_parallel_sparse(1, &[lever_slice], 200)?;
         let mut sparse_diffs = 0usize;
-        for idx in 0..tg.node_count() {
-            if gpu_sparse_200[idx] != tg.output_of(idx as u32) {
+        for (idx, &val) in gpu_sparse_200.iter().enumerate().take(tg.node_count()) {
+            if val != tg.output_of(idx as u32) {
                 sparse_diffs += 1;
             }
         }

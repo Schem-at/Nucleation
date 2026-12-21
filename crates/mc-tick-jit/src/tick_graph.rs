@@ -529,7 +529,7 @@ impl TickGraph {
                     if cur > 0 && prev[i] == 0 {
                         if last_rise[i] != u64::MAX {
                             let p = t - last_rise[i];
-                            if p >= 4 && p <= 500 {
+                            if (4..=500).contains(&p) {
                                 *period_counts.entry(p).or_insert(0) += 1;
                             }
                         }
@@ -636,8 +636,8 @@ impl TickGraph {
         }
 
         // Tier 2: all remaining cold gates preserving their existing BFS order.
-        for i in 0..n {
-            if !seen[i] {
+        for (i, &was_seen) in seen.iter().enumerate().take(n) {
+            if !was_seen {
                 order.push(i as u32);
             }
         }
@@ -2626,10 +2626,10 @@ fn extract_tick_graph(sim: &Simulation) -> Result<TickGraph, CompileError> {
     // Precompute O(1) StateId -> is_conductor table (avoids ~5M rules lookups during BFS).
     let mut is_solid = vec![false; reg.len()];
     let mut probe_w = World::new(mc_tick::Bounds::new(Pos::new(0, 0, 0), Pos::new(0, 0, 0)));
-    for raw in 1..reg.len() {
+    for (raw, slot) in is_solid.iter_mut().enumerate().skip(1) {
         let sid = StateId(raw as u16);
         probe_w.set(Pos::new(0, 0, 0), sid);
-        is_solid[raw] = rules.is_conductor(&probe_w, Pos::new(0, 0, 0));
+        *slot = rules.is_conductor(&probe_w, Pos::new(0, 0, 0));
     }
 
     let mut ex = Extractor {
@@ -3085,9 +3085,10 @@ fn extract_tick_graph(sim: &Simulation) -> Result<TickGraph, CompileError> {
             )
         };
 
+        type ChainCollapse = (Vec<(u32, u8, bool)>, bool, u32);
         let mut visited_chain = vec![false; raw_count];
         // `(stages: [(id, delay, is_torch)], tail_prio, head_src)`
-        let mut chains_to_collapse: Vec<(Vec<(u32, u8, bool)>, bool, u32)> = Vec::new();
+        let mut chains_to_collapse: Vec<ChainCollapse> = Vec::new();
 
         for i in 0..raw_count {
             if visited_chain[i] {
@@ -3102,10 +3103,7 @@ fn extract_tick_graph(sim: &Simulation) -> Result<TickGraph, CompileError> {
             }
             let mut chain: Vec<(u32, u8, bool, bool)> = Vec::new();
             let mut cur = i;
-            loop {
-                let Some((d, prio, is_torch, _)) = is_pure_chain_link(cur, &raw_nodes) else {
-                    break;
-                };
+            while let Some((d, prio, is_torch, _)) = is_pure_chain_link(cur, &raw_nodes) {
                 if visited_chain[cur] {
                     break;
                 }
@@ -3861,7 +3859,6 @@ pub(crate) fn simd_or_16(slice: &mut [u8]) {
         for i in 0..rem {
             *p.add(i) |= 16;
         }
-        return;
     }
     #[cfg(target_arch = "x86_64")]
     unsafe {
@@ -3878,7 +3875,6 @@ pub(crate) fn simd_or_16(slice: &mut [u8]) {
         for i in 0..rem {
             *p.add(i) |= 16;
         }
-        return;
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
@@ -3911,7 +3907,7 @@ pub(crate) fn simd_unlock_and_diff_16_contiguous(state: &mut [u8], st_base: usiz
         let v_cur = vandq_u8(vld1q_u8(st_ptr), m15);
         vst1q_u8(st_ptr, v_cur);
         let diff = veorq_u8(vtstq_u8(v_cur, v_cur), vtstq_u8(v_rear, v_rear));
-        return neon_movemask_u8(diff);
+        neon_movemask_u8(diff)
     }
     #[cfg(target_arch = "x86_64")]
     unsafe {
@@ -3922,7 +3918,7 @@ pub(crate) fn simd_unlock_and_diff_16_contiguous(state: &mut [u8], st_base: usiz
         let v_cur = _mm_and_si128(_mm_loadu_si128(st_ptr as *const __m128i), m15);
         _mm_storeu_si128(st_ptr as *mut __m128i, v_cur);
         let diff = _mm_xor_si128(_mm_cmpeq_epi8(v_cur, z), _mm_cmpeq_epi8(v_rear, z));
-        return _mm_movemask_epi8(diff) as u16;
+        _mm_movemask_epi8(diff) as u16
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
@@ -3950,7 +3946,7 @@ pub(crate) fn simd_unlock_and_diff_16_buf(st_chunk: &mut [u8], rear_buf: &[u8; 1
         let v_cur = vandq_u8(vld1q_u8(st_ptr), m15);
         vst1q_u8(st_ptr, v_cur);
         let diff = veorq_u8(vtstq_u8(v_cur, v_cur), vtstq_u8(v_rear, v_rear));
-        return neon_movemask_u8(diff);
+        neon_movemask_u8(diff)
     }
     #[cfg(target_arch = "x86_64")]
     unsafe {
@@ -3962,7 +3958,7 @@ pub(crate) fn simd_unlock_and_diff_16_buf(st_chunk: &mut [u8], rear_buf: &[u8; 1
         let v_cur = _mm_and_si128(_mm_loadu_si128(st_ptr as *const __m128i), m15);
         _mm_storeu_si128(st_ptr as *mut __m128i, v_cur);
         let diff = _mm_xor_si128(_mm_cmpeq_epi8(v_cur, z), _mm_cmpeq_epi8(v_rear, z));
-        return _mm_movemask_epi8(diff) as u16;
+        _mm_movemask_epi8(diff) as u16
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {

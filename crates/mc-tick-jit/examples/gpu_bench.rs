@@ -168,6 +168,7 @@ fn bench_combinational(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bench_clocked(
     name: &str,
     blocks: usize,

@@ -1578,14 +1578,14 @@ impl GpuTickGraph {
 
         let init_threads = (state_words as usize).max((bitset_words as usize) * 2) as u32;
         let init_wg_total = init_threads.div_ceil(WORKGROUP_SIZE);
-        let init_wg_x = init_wg_total.min(65535).max(1);
+        let init_wg_x = init_wg_total.clamp(1, 65535);
         let init_wg_y = init_wg_total.div_ceil(init_wg_x).max(1);
 
         // Compute probe gather dispatch geometry (if probing).
         let (p_wg_x, p_wg_y) = if let Some(pids) = probes {
             let total_p = (instances * pids.len()) as u32;
             let p_wg_total = total_p.div_ceil(WORKGROUP_SIZE);
-            let x = p_wg_total.min(65535).max(1);
+            let x = p_wg_total.clamp(1, 65535);
             let y = p_wg_total.div_ceil(x).max(1);
             (x, y)
         } else {
@@ -1826,7 +1826,7 @@ impl GpuTickGraph {
             *s = None;
         }
         let wg_total = (total_groups as u32).div_ceil(WORKGROUP_SIZE);
-        let wg_x = wg_total.min(65535).max(1);
+        let wg_x = wg_total.clamp(1, 65535);
         let wg_y = wg_total.div_ceil(wg_x).max(1);
         let dev = &self.ctx.device;
         let bytes = (total_groups * 16) as u64;

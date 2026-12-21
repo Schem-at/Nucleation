@@ -174,16 +174,10 @@ impl Check for ItemConservation {
 
 /// Fails if any live item entity ended up outside the allowed bounding box
 /// (catches 1-in-a-million shulker/dropper trajectory escapes).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct NoEscapedItems {
     /// Optional explicit containment box; defaults to `baseline.bounds`.
     pub allowed: Option<Bounds>,
-}
-
-impl Default for NoEscapedItems {
-    fn default() -> Self {
-        Self { allowed: None }
-    }
 }
 
 impl Check for NoEscapedItems {
