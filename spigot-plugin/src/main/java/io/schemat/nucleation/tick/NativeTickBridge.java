@@ -1,0 +1,262 @@
+package io.schemat.nucleation.tick;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.Locale;
+
+/**
+ * JNI bridge to Rust {@code libmc_tick_jni.{so,dylib,dll}} — exact ABI match
+ * with {@code crates/mc-tick-jni} so Fabric and Spigot/Paper share the identical
+ * native binary.
+ */
+public final class NativeTickBridge {
+    /** Fixed 96-byte response header (12 little-endian / native-order i64s). */
+    public static final int BUFFER_HEADER_BYTES = 12 * 8;
+
+    /** Visual filter bitflags (simulation remains 100% vanilla tick-exact). */
+    public static final int VISUAL_SKIP_WIRE = 1 << 0;
+    public static final int VISUAL_SKIP_DIODES = 1 << 1;
+    public static final int VISUAL_SKIP_TORCHES = 1 << 2;
+    public static final int VISUAL_SKIP_INTERNAL = 1 << 3;
+    public static final int VISUAL_MAP_ONLY = 1 << 4;
+    public static final int VISUAL_PRESET_ALL = 0;
+    public static final int VISUAL_PRESET_NODUST = VISUAL_SKIP_WIRE;
+    public static final int VISUAL_PRESET_DISPLAY =
+            VISUAL_SKIP_WIRE | VISUAL_SKIP_DIODES | VISUAL_SKIP_TORCHES | VISUAL_SKIP_INTERNAL;
+    public static final int VISUAL_PRESET_MAP = VISUAL_MAP_ONLY;
+
+    private static volatile boolean loaded = false;
+    private static volatile String loadError = null;
+    private static volatile String loadedFrom = null;
+    private static volatile Path pluginDataDir = null;
+
+    private NativeTickBridge() {}
+
+    public static void setPluginDataDir(Path dir) {
+        pluginDataDir = dir;
+    }
+
+    public static synchronized void ensureLoaded() {
+        if (loaded) {
+            return;
+        }
+        String libName = platformLibFileName();
+        String explicit = System.getProperty("nucleation.native.path");
+        if (explicit != null && !explicit.isBlank()) {
+            Path p = Path.of(explicit);
+            if (Files.isRegularFile(p)) {
+                System.load(p.toAbsolutePath().toString());
+                loaded = true;
+                loadedFrom = p.toAbsolutePath().toString();
+                loadError = null;
+                return;
+            }
+        }
+
+        // Plugin data-folder override: plugins/NucleationTick/libmc_tick_jni.{so,dylib,dll}
+        if (pluginDataDir != null) {
+            Path candidate = pluginDataDir.resolve(libName);
+            if (Files.isRegularFile(candidate)) {
+                System.load(candidate.toAbsolutePath().toString());
+                loaded = true;
+                loadedFrom = candidate.toAbsolutePath().toString();
+                loadError = null;
+                return;
+            }
+        }
+
+        // Self-contained embedded resource: /natives/<os>-<arch>/libmc_tick_jni.{so,dylib,dll}
+        String resourcePath = "/natives/" + platformTriple() + "/" + libName;
+        try (InputStream in = NativeTickBridge.class.getResourceAsStream(resourcePath)) {
+            if (in != null) {
+                Path tmp = Files.createTempFile("mc_tick_jni-", "-" + libName);
+                tmp.toFile().deleteOnExit();
+                Files.copy(in, tmp, StandardCopyOption.REPLACE_EXISTING);
+                System.load(tmp.toAbsolutePath().toString());
+                loaded = true;
+                loadedFrom = "jar:" + resourcePath;
+                loadError = null;
+                return;
+            }
+        } catch (IOException | UnsatisfiedLinkError e) {
+            loadError = e.getMessage();
+        }
+
+        // Fallback: java.library.path
+        try {
+            System.loadLibrary("mc_tick_jni");
+            loaded = true;
+            loadedFrom = "java.library.path";
+            loadError = null;
+        } catch (UnsatisfiedLinkError e) {
+            loadError = "Native library " + libName + " not found (checked " + resourcePath
+                    + " and java.library.path): " + e.getMessage();
+            throw new IllegalStateException(loadError, e);
+        }
+    }
+
+    public static boolean isLoaded() {
+        return loaded;
+    }
+
+    public static String getLoadedFrom() {
+        return loadedFrom;
+    }
+
+    public static String getLoadError() {
+        return loadError;
+    }
+
+    private static String platformLibFileName() {
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        if (os.contains("mac") || os.contains("darwin")) {
+            return "libmc_tick_jni.dylib";
+        }
+        if (os.contains("win")) {
+            return "mc_tick_jni.dll";
+        }
+        return "libmc_tick_jni.so";
+    }
+
+    private static String platformTriple() {
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        String arch = System.getProperty("os.arch", "").toLowerCase(Locale.ROOT);
+        String osPart = os.contains("mac") || os.contains("darwin") ? "macos"
+                : os.contains("win") ? "windows" : "linux";
+        String archPart = (arch.equals("aarch64") || arch.equals("arm64")) ? "arm64" : "x86_64";
+        return osPart + "-" + archPart;
+    }
+
+    public static native long nativeCreate(
+            int[] originSizeDv,
+            String[] palette,
+            int[] blocks,
+            int[] blockEntities,
+            int[] comparators,
+            int[] containerHeaders,
+            String[] containerNames,
+            int[] containerSlots,
+            String[] itemNames,
+            int[] pendingTicks
+    );
+
+    public static native void nativeDestroy(long handle);
+
+    public static native int nativeStepIntoBuffer(
+            long handle,
+            long ticks,
+            boolean stopOnQuiescent,
+            boolean drainDeltas,
+            boolean forceFullSync,
+            ByteBuffer outDirectBuffer
+    );
+
+    public static native void nativeSetVisualSkipMask(long handle, int mask);
+
+    public static native long[] nativeStep(long handle, long ticks, boolean stopOnQuiescent);
+
+    public static native void nativeAddArrow(
+            long handle,
+            double x, double y, double z,
+            double vx, double vy, double vz,
+            boolean hasOwner, int u0, int u1, int u2, int u3,
+            boolean inGround, String inBlockState,
+            int life, int pickup, double damage, boolean leftOwner
+    );
+
+    public static native void nativeAddBody(
+            long handle,
+            String kind,
+            double x, double y, double z,
+            double vx, double vy, double vz,
+            boolean leashed
+    );
+
+    public static native void nativeAddBodyWithPassengers(
+            long handle,
+            String kind,
+            double x, double y, double z,
+            double vx, double vy, double vz,
+            boolean leashed,
+            String[] passengerKinds
+    );
+
+    public static native void nativeAddWindCharge(
+            long handle,
+            String kind,
+            double x, double y, double z,
+            double vx, double vy, double vz,
+            double accel,
+            boolean hasOwner, int u0, int u1, int u2, int u3
+    );
+
+    public static native void nativeAddItem(
+            long handle,
+            String itemId, int count,
+            double x, double y, double z,
+            double vx, double vy, double vz,
+            int pickupDelay, int age, boolean onGround
+    );
+
+    public static native void nativeSyncContainer(
+            long handle,
+            int lx, int ly, int lz,
+            String blockName,
+            int blockedSlots,
+            int[] slotsCounts,
+            String[] itemIds
+    );
+
+    public static native int[] nativeExportPendingTicks(long handle);
+
+    public static native String[] nativeFetchPaletteSince(long handle, int fromIndex);
+
+    public static native String[] nativeFetchItemPaletteSince(long handle, int fromIndex);
+
+    public static native String nativeGetRefusal(long handle);
+
+    public static native void nativeUseBlock(long handle, int lx, int ly, int lz);
+
+    public static native void nativeSetBlock(long handle, int lx, int ly, int lz, String descriptor);
+
+    public static native void nativeSetBlocksBatch(long handle, int[] coords, String[] descriptors);
+
+    public static native void nativeSetPlayer(
+            long handle,
+            int u0, int u1, int u2, int u3,
+            double x, double y, double z,
+            float yaw, float pitch
+    );
+
+    public static native void nativeSetPlayerLook(
+            long handle,
+            int u0, int u1, int u2, int u3,
+            float yaw, float pitch
+    );
+
+    public static native void nativeSetJitEnabled(long handle, boolean enabled);
+
+    public static native void nativeSetFastWire(long handle, boolean enabled);
+
+    public static native void nativeSetAutocompile(long handle, boolean enabled);
+
+    public static native long nativeSaveCheckpoint(long handle);
+
+    public static native long nativeRestoreCheckpoint(long handle);
+
+    public static native int nativeAddProbe(long handle, int lx, int ly, int lz);
+
+    public static native boolean nativeRemoveProbe(long handle, int channelId);
+
+    public static native void nativeClearProbes(long handle);
+
+    public static native void nativeSetProbeTrigger(long handle, int channelId, boolean singleShot);
+
+    public static native void nativeRearmProbeTrigger(long handle);
+
+    public static native int[] nativeFetchProbes(long handle);
+}

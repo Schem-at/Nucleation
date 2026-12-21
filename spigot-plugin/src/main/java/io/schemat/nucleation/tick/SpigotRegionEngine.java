@@ -1,0 +1,1448 @@
+package io.schemat.nucleation.tick;
+
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
+import net.md_5.bungee.api.ChatColor;
+import net.md_5.bungee.api.ChatMessageType;
+import net.md_5.bungee.api.chat.TextComponent;
+import org.bukkit.Bukkit;
+import org.bukkit.Chunk;
+import org.bukkit.Location;
+import org.bukkit.Material;
+import org.bukkit.NamespacedKey;
+import org.bukkit.Sound;
+import org.bukkit.World;
+import org.bukkit.block.Block;
+import org.bukkit.block.BlockFace;
+import org.bukkit.block.BlockState;
+import org.bukkit.block.Container;
+import org.bukkit.block.Crafter;
+import org.bukkit.block.ShulkerBox;
+import org.bukkit.block.data.BlockData;
+import org.bukkit.block.data.Powerable;
+import org.bukkit.block.data.type.Switch;
+import org.bukkit.boss.BarColor;
+import org.bukkit.boss.BarStyle;
+import org.bukkit.boss.BossBar;
+import org.bukkit.entity.AbstractArrow;
+import org.bukkit.entity.AbstractWindCharge;
+import org.bukkit.entity.Boat;
+import org.bukkit.entity.Breeze;
+import org.bukkit.entity.Entity;
+import org.bukkit.entity.Item;
+import org.bukkit.entity.Player;
+import org.bukkit.inventory.Inventory;
+import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.meta.BlockStateMeta;
+import org.bukkit.inventory.meta.ItemMeta;
+import org.bukkit.projectiles.ProjectileSource;
+import org.bukkit.util.BoundingBox;
+import org.bukkit.util.Vector;
+
+/**
+ * One bound 3D world region simulated natively by Rust {@code mc-tick} + Cranelift JIT
+ * on Spigot / Paper / Purpur using pure Bukkit API (zero NMS).
+ */
+public final class SpigotRegionEngine {
+    public record StepStats(
+            long ticksRun,
+            int stopReason,
+            int tier,
+            long compiledCompiles,
+            long jitCodeBytes,
+            long elapsedNs,
+            long totalTicks
+    ) {
+        public String modeName() {
+            return switch (tier) {
+                case 2 -> "Turbo";
+                case 1 -> "Fast";
+                default -> "Live";
+            };
+        }
+
+        public String technicalTierName() {
+            return switch (tier) {
+                case 2 -> "Tier 2 · Native JIT";
+                case 1 -> "Tier 1 · Compiled Plan";
+                default -> "Tier 0 · Dynamic";
+            };
+        }
+    }
+
+    private static final long INLINE_RATE_THRESHOLD = 8L;
+    private static final long WORKER_SLICE_TARGET_NS = 2_000_000L;
+    private static final int INITIAL_DIRECT_BUFFER_BYTES = 256 * 1024;
+    private static final BlockFace[] CARDINALS = {
+            BlockFace.NORTH, BlockFace.SOUTH, BlockFace.EAST, BlockFace.WEST, BlockFace.UP, BlockFace.DOWN
+    };
+
+    private final NucleationSpigotPlugin plugin;
+    private final String name;
+    private final String worldName;
+    private final IntBox box;
+    private final IntBox haloBox;
+    private final int originX, originY, originZ;
+    private final int sizeX, sizeY, sizeZ;
+
+    private final ReentrantLock nativeLock = new ReentrantLock();
+    private final Condition workerWake = nativeLock.newCondition();
+    private final AtomicBoolean yieldRequested = new AtomicBoolean(false);
+    private volatile boolean closed = false;
+    private Thread workerThread;
+
+    private long handle;
+    private ByteBuffer directBuf = ByteBuffer.allocateDirect(INITIAL_DIRECT_BUFFER_BYTES)
+            .order(ByteOrder.nativeOrder());
+    private final List<BlockData> paletteCache = new ArrayList<>();
+    private final List<ItemStack> itemPaletteCache = new ArrayList<>();
+
+    private volatile long rate = 1;
+    private volatile boolean paused = false;
+    private volatile boolean jitEnabled = true;
+    private volatile boolean fastWire = false;
+    private volatile boolean autocompile = true;
+    private volatile boolean keepLoaded = false;
+    private volatile boolean hasCheckpoint = false;
+    private volatile long checkpointTick = -1L;
+    private volatile int flushInterval = 1;
+    private volatile int visualSkipMask = NativeTickBridge.VISUAL_PRESET_ALL;
+    private volatile int flushBudgetMs = 12;
+    private long serverTickCounter = 0;
+
+    private final Map<Long, String> pendingBlockEdits = new LinkedHashMap<>();
+    private final List<Long> pendingContainerSyncs = new ArrayList<>();
+    private final Map<Long, String> lastSyncedContainerDigest = new HashMap<>();
+    private final Map<UUID, double[]> lastSyncedPlayerPose = new HashMap<>();
+    private int lastAnnouncedTier = -1;
+    private boolean awaitingAutocompileNotice = false;
+
+    private final SpigotShaderOverlay shaderOverlay;
+    private final SpigotProbeScopeOverlay probeOverlay;
+    private volatile int activeProbeCount = 0;
+    private BossBar warpBossBar = null;
+
+    private int[] overflowBlockDeltas = null;
+    private int overflowCursor = 0;
+    private int overflowCount = 0;
+
+    private long queuedBgTicks = 0;
+    private boolean activeWarp = false;
+    private boolean warpStopOnQuiescent = false;
+    private long warpRequestedTicks = 0;
+    private long warpExecutedTicks = 0;
+    private long warpStartNs = 0;
+    private int warpStopReason = 0;
+    private Consumer<String> warpCompletionCallback = null;
+    private volatile String pendingWarpCompletionMessage = null;
+    private long workerSliceTicks = 32;
+
+    private volatile StepStats lastStats = new StepStats(0, 0, 0, 0, 0, 0, 0);
+    private volatile int lastBlockDeltas = 0;
+    private volatile long lastFlushNs = 0;
+
+    private SpigotRegionEngine(
+            NucleationSpigotPlugin plugin,
+            String name,
+            World world,
+            IntBox box,
+            long handle
+    ) {
+        this.plugin = plugin;
+        this.name = name;
+        this.worldName = world.getName();
+        this.box = box;
+        this.haloBox = box.inflatedBy(1);
+        this.originX = box.minX();
+        this.originY = box.minY();
+        this.originZ = box.minZ();
+        this.sizeX = box.spanX();
+        this.sizeY = box.spanY();
+        this.sizeZ = box.spanZ();
+        this.handle = handle;
+        this.shaderOverlay = new SpigotShaderOverlay(plugin, box);
+        this.probeOverlay = new SpigotProbeScopeOverlay(plugin, box);
+
+        SpigotConfig cfg = plugin.getPluginConfig();
+        this.flushBudgetMs = cfg.defaultFlushBudgetMs;
+        this.shaderOverlay.setStyle(cfg.defaultShaderStyleCode());
+        int defaultVis = cfg.defaultVisualSkipMask();
+        if (defaultVis != NativeTickBridge.VISUAL_PRESET_ALL) {
+            this.visualSkipMask = defaultVis;
+            NativeTickBridge.nativeSetVisualSkipMask(handle, defaultVis);
+        }
+        syncPalettes(Integer.MAX_VALUE, Integer.MAX_VALUE);
+    }
+
+    public static SpigotRegionEngine bind(
+            NucleationSpigotPlugin plugin,
+            String name,
+            World world,
+            IntBox box
+    ) {
+        NativeTickBridge.ensureLoaded();
+        int ox = box.minX(), oy = box.minY(), oz = box.minZ();
+        int sx = box.spanX(), sy = box.spanY(), sz = box.spanZ();
+        long vol = box.volume();
+        long maxVol = plugin.getPluginConfig().maxRegionVolume;
+        if (vol <= 0 || vol > maxVol) {
+            throw new IllegalArgumentException(
+                    "Region volume " + vol + " must be between 1 and " + maxVol + " blocks.");
+        }
+
+        Map<String, Integer> stateToPalette = new HashMap<>(256);
+        List<String> palette = new ArrayList<>(256);
+        stateToPalette.put("minecraft:air", 0);
+        palette.add("minecraft:air");
+
+        IntBuffer blocks = new IntBuffer(4096);
+        IntBuffer blockEntities = new IntBuffer(256);
+        IntBuffer comparators = new IntBuffer(256);
+        IntBuffer containerHeaders = new IntBuffer(256);
+        Map<String, Integer> containerNameIds = new HashMap<>();
+        List<String> containerNames = new ArrayList<>();
+        IntBuffer containerSlots = new IntBuffer(512);
+        Map<String, Integer> itemNameIds = new HashMap<>();
+        List<String> itemNames = new ArrayList<>();
+
+        int haloMinX = ox - 1, haloMaxX = ox + sx;
+        int haloMinY = oy - 1, haloMaxY = oy + sy;
+        int haloMinZ = oz - 1, haloMaxZ = oz + sz;
+
+        int minCx = haloMinX >> 4, maxCx = haloMaxX >> 4;
+        int minCz = haloMinZ >> 4, maxCz = haloMaxZ >> 4;
+
+        for (int cx = minCx; cx <= maxCx; cx++) {
+            int xStart = Math.max(haloMinX, cx << 4);
+            int xEnd = Math.min(haloMaxX, (cx << 4) + 15);
+            for (int cz = minCz; cz <= maxCz; cz++) {
+                int zStart = Math.max(haloMinZ, cz << 4);
+                int zEnd = Math.min(haloMaxZ, (cz << 4) + 15);
+                Chunk chunk = world.getChunkAt(cx, cz);
+
+                for (int wy = haloMinY; wy <= haloMaxY; wy++) {
+                    int ly = wy - oy;
+                    for (int wz = zStart; wz <= zEnd; wz++) {
+                        int lz = wz - oz;
+                        for (int wx = xStart; wx <= xEnd; wx++) {
+                            Block b = world.getBlockAt(wx, wy, wz);
+                            Material mat = b.getType();
+                            if (mat.isAir()) {
+                                continue;
+                            }
+                            String desc = b.getBlockData().getAsString();
+                            int pidx = stateToPalette.computeIfAbsent(desc, k -> {
+                                int id = palette.size();
+                                palette.add(k);
+                                return id;
+                            });
+                            blocks.add4(wx - ox, ly, lz, pidx);
+                        }
+                    }
+                }
+
+                // Scan tile entities once per chunk.
+                for (BlockState tile : chunk.getTileEntities()) {
+                    if (!box.contains(tile.getX(), tile.getY(), tile.getZ())) {
+                        continue;
+                    }
+                    int lx = tile.getX() - ox;
+                    int ly = tile.getY() - oy;
+                    int lz = tile.getZ() - oz;
+                    blockEntities.add3(lx, ly, lz);
+
+                    if (tile.getType() == Material.COMPARATOR
+                            && tile.getBlockData() instanceof Powerable p && p.isPowered()) {
+                        comparators.add4(lx, ly, lz, 15);
+                    }
+                    if (tile instanceof Container container) {
+                        String blockName = tile.getType().getKey().toString();
+                        int cnameIdx = containerNameIds.computeIfAbsent(blockName, k -> {
+                            int id = containerNames.size();
+                            containerNames.add(k);
+                            return id;
+                        });
+                        int blockedMask = 0;
+                        if (tile instanceof Crafter crafter) {
+                            for (int s = 0; s < 9; s++) {
+                                if (crafter.isSlotDisabled(s)) {
+                                    blockedMask |= (1 << s);
+                                }
+                            }
+                        }
+                        Inventory inv = container.getInventory();
+                        int stackCount = 0;
+                        int size = inv.getSize();
+                        for (int slot = 0; slot < size; slot++) {
+                            ItemStack stack = inv.getItem(slot);
+                            if (stack != null && !stack.getType().isAir() && stack.getAmount() > 0) {
+                                String itemId = encodeItemSpec(stack);
+                                int itemIdx = itemNameIds.computeIfAbsent(itemId, k -> {
+                                    int id = itemNames.size();
+                                    itemNames.add(k);
+                                    return id;
+                                });
+                                containerSlots.add3(slot, stack.getAmount(), itemIdx);
+                                stackCount++;
+                            }
+                        }
+                        containerHeaders.add6(lx, ly, lz, cnameIdx, blockedMask, stackCount);
+                    }
+                }
+            }
+        }
+
+        int[] originSizeDv = new int[]{ox, oy, oz, sx, sy, sz, 0};
+        long handle = NativeTickBridge.nativeCreate(
+                originSizeDv,
+                palette.toArray(String[]::new),
+                blocks.toArray(),
+                blockEntities.toArray(),
+                comparators.toArray(),
+                containerHeaders.toArray(),
+                containerNames.toArray(String[]::new),
+                containerSlots.toArray(),
+                itemNames.toArray(String[]::new),
+                new int[0]
+        );
+
+        // Snapshot supported entities inside the region (Boats+passengers, Breeze, Arrows, WindCharges, Items).
+        BoundingBox aabb = new BoundingBox(ox, oy, oz, ox + sx, oy + sy, oz + sz);
+        for (Entity ent : world.getNearbyEntities(aabb)) {
+            if (ent instanceof Player || ent.isInsideVehicle()) {
+                continue;
+            }
+            Location loc = ent.getLocation();
+            Vector v = ent.getVelocity();
+            double lx = loc.getX() - ox;
+            double ly = loc.getY() - oy;
+            double lz = loc.getZ() - oz;
+
+            if (ent instanceof AbstractArrow arrow) {
+                UUID owner = null;
+                ProjectileSource shooter = arrow.getShooter();
+                if (shooter instanceof Entity se) {
+                    owner = se.getUniqueId();
+                }
+                int[] u = owner != null ? uuidToInts(owner) : new int[4];
+                Block attached = arrow.getAttachedBlock();
+                String inBlock = attached != null ? attached.getBlockData().getAsString() : "";
+                NativeTickBridge.nativeAddArrow(
+                        handle,
+                        lx, ly, lz,
+                        v.getX(), v.getY(), v.getZ(),
+                        owner != null, u[0], u[1], u[2], u[3],
+                        arrow.isInBlock(),
+                        inBlock,
+                        0,
+                        arrow.getPickupStatus().ordinal(),
+                        arrow.getDamage(),
+                        true
+                );
+            } else if (ent instanceof AbstractWindCharge wc) {
+                UUID owner = null;
+                ProjectileSource shooter = wc.getShooter();
+                if (shooter instanceof Entity se) {
+                    owner = se.getUniqueId();
+                }
+                int[] u = owner != null ? uuidToInts(owner) : new int[4];
+                NativeTickBridge.nativeAddWindCharge(
+                        handle,
+                        ent.getType().getKey().toString(),
+                        lx, ly, lz,
+                        v.getX(), v.getY(), v.getZ(),
+                        0.1,
+                        owner != null, u[0], u[1], u[2], u[3]
+                );
+            } else if (ent instanceof Boat) {
+                List<String> passengerKinds = new ArrayList<>();
+                for (Entity rider : ent.getPassengers()) {
+                    passengerKinds.add(rider.getType().getKey().toString());
+                }
+                double vx = Math.abs(v.getX()) < 1e-4 ? 0.0 : v.getX();
+                double vy = (ent.isOnGround() || Math.abs(v.getY()) < 0.08) ? 0.0 : v.getY();
+                double vz = Math.abs(v.getZ()) < 1e-4 ? 0.0 : v.getZ();
+                NativeTickBridge.nativeAddBodyWithPassengers(
+                        handle,
+                        ent.getType().getKey().toString(),
+                        lx, ly, lz,
+                        vx, vy, vz,
+                        false,
+                        passengerKinds.toArray(String[]::new)
+                );
+            } else if (ent instanceof Breeze breeze) {
+                double vx = v.getX(), vy = v.getY(), vz = v.getZ();
+                if (Math.abs(vx) < 1e-4 && Math.abs(vz) < 1e-4
+                        && (breeze.isOnGround() || !breeze.hasAI() || Math.abs(vy + 0.0784) < 0.01)) {
+                    vx = 0.0;
+                    vy = 0.0;
+                    vz = 0.0;
+                }
+                NativeTickBridge.nativeAddBody(
+                        handle, "minecraft:breeze", lx, ly, lz, vx, vy, vz, false);
+            } else if (ent instanceof Item itemEnt) {
+                ItemStack stack = itemEnt.getItemStack();
+                if (!stack.getType().isAir()) {
+                    NativeTickBridge.nativeAddItem(
+                            handle,
+                            stack.getType().getKey().toString(),
+                            stack.getAmount(),
+                            lx, ly, lz,
+                            v.getX(), v.getY(), v.getZ(),
+                            itemEnt.getPickupDelay(),
+                            itemEnt.getTicksLived(),
+                            itemEnt.isOnGround()
+                    );
+                }
+            }
+        }
+
+        return new SpigotRegionEngine(plugin, name, world, box, handle);
+    }
+
+    // ---- Accessors & settings ----
+
+    public String getName() { return name; }
+    public String getWorldName() { return worldName; }
+    public World getWorld() { return Bukkit.getWorld(worldName); }
+    public IntBox getBox() { return box; }
+    public boolean contains(int x, int y, int z) { return box.contains(x, y, z); }
+    public boolean containsWithHalo(int x, int y, int z) { return haloBox.contains(x, y, z); }
+    public long getRate() { return rate; }
+    public boolean isPaused() { return paused; }
+    public boolean isJitEnabled() { return jitEnabled; }
+    public boolean isFastWire() { return fastWire; }
+    public boolean isAutocompileEnabled() { return autocompile; }
+    public boolean isKeepLoaded() { return keepLoaded; }
+    public boolean hasCheckpoint() { return hasCheckpoint; }
+    public long getCheckpointTick() { return checkpointTick; }
+    public int getFlushInterval() { return flushInterval; }
+    public int getFlushBudgetMs() { return flushBudgetMs; }
+    public int getVisualSkipMask() { return visualSkipMask; }
+    public StepStats getLastStats() { return lastStats; }
+    public int getLastBlockDeltas() { return lastBlockDeltas; }
+    public long getLastFlushNs() { return lastFlushNs; }
+    public boolean isWarpActive() { return activeWarp; }
+    public long getWarpRequestedTicks() { return warpRequestedTicks; }
+    public long getWarpExecutedTicks() { return warpExecutedTicks; }
+    public int getPendingOverflowBlocks() { return Math.max(0, overflowCount - overflowCursor); }
+    public int getShaderStyle() { return shaderOverlay.getStyle(); }
+    public String getShaderStyleName() { return shaderOverlay.getStyleName(); }
+    public boolean isShaderActivityEnabled() { return shaderOverlay.isActivityHighlightEnabled(); }
+    public int getProbeCount() { return activeProbeCount; }
+    public boolean isScopeVisible() { return probeOverlay.isScopeVisible(); }
+    public String getProbeLabel(int chId) { return probeOverlay.getLabel(chId); }
+
+    public void setRate(long rate) {
+        this.rate = Math.max(0L, rate);
+        if (this.rate > INLINE_RATE_THRESHOLD) {
+            ensureWorkerStarted();
+        }
+    }
+
+    public void setPaused(boolean paused) { this.paused = paused; }
+    public void setFlushInterval(int interval) { this.flushInterval = Math.max(1, interval); }
+    public void setFlushBudgetMs(int budgetMs) { this.flushBudgetMs = Math.max(0, budgetMs); }
+
+    public void setShaderStyle(int style) { shaderOverlay.setStyle(style); }
+    public void setShaderActivityEnabled(boolean enabled) { shaderOverlay.setActivityHighlightEnabled(enabled); }
+
+    public void setJitEnabled(boolean enabled) {
+        this.jitEnabled = enabled;
+        withNativeLock(() -> { if (handle != 0) NativeTickBridge.nativeSetJitEnabled(handle, enabled); });
+    }
+
+    public void setFastWire(boolean enabled) {
+        this.fastWire = enabled;
+        withNativeLock(() -> { if (handle != 0) NativeTickBridge.nativeSetFastWire(handle, enabled); });
+    }
+
+    public void setAutocompile(boolean enabled) {
+        this.autocompile = enabled;
+        withNativeLock(() -> { if (handle != 0) NativeTickBridge.nativeSetAutocompile(handle, enabled); });
+    }
+
+    public void setVisualSkipMask(int mask) {
+        this.visualSkipMask = mask;
+        withNativeLock(() -> { if (handle != 0) NativeTickBridge.nativeSetVisualSkipMask(handle, mask); });
+    }
+
+    public void setKeepLoaded(boolean enabled) {
+        this.keepLoaded = enabled;
+        World w = getWorld();
+        if (w == null) return;
+        for (int cx = box.minX() >> 4; cx <= box.maxX() >> 4; cx++) {
+            for (int cz = box.minZ() >> 4; cz <= box.maxZ() >> 4; cz++) {
+                w.setChunkForceLoaded(cx, cz, enabled);
+            }
+        }
+    }
+
+    public String describeVisualMode() {
+        int m = visualSkipMask;
+        if (m == NativeTickBridge.VISUAL_PRESET_ALL) return "all";
+        if (m == NativeTickBridge.VISUAL_PRESET_NODUST) return "nodust";
+        if (m == NativeTickBridge.VISUAL_PRESET_DISPLAY) return "display";
+        if (m == NativeTickBridge.VISUAL_PRESET_MAP) return "map";
+        return "custom(0x" + Integer.toHexString(m) + ")";
+    }
+
+    public String describeVisualModeFriendly() {
+        return switch (describeVisualMode()) {
+            case "all" -> "All";
+            case "nodust" -> "No Dust";
+            case "display" -> "Displays";
+            case "map" -> "Maps Only";
+            default -> describeVisualMode();
+        };
+    }
+
+    public String getRefusal() {
+        final String[] out = new String[1];
+        withNativeLock(() -> { if (handle != 0) out[0] = NativeTickBridge.nativeGetRefusal(handle); });
+        return out[0];
+    }
+
+    public long saveCheckpoint() {
+        final long[] tick = new long[1];
+        withNativeLock(() -> {
+            if (handle != 0) {
+                flushPendingEditsLocked();
+                tick[0] = NativeTickBridge.nativeSaveCheckpoint(handle);
+            }
+        });
+        this.hasCheckpoint = true;
+        this.checkpointTick = tick[0];
+        return tick[0];
+    }
+
+    public long rewindCheckpoint() {
+        World world = getWorld();
+        final long[] tick = new long[1];
+        withNativeLock(() -> {
+            if (handle == 0) return;
+            pendingBlockEdits.clear();
+            tick[0] = NativeTickBridge.nativeRestoreCheckpoint(handle);
+            drainIntoDirectBufferLocked(0L, false, true, true);
+        });
+        if (world != null) {
+            applyDirectBufferToWorld(world, true);
+            refreshProbeOverlay(world);
+        }
+        return tick[0];
+    }
+
+    public int forceSync() {
+        World world = getWorld();
+        if (world == null) return 0;
+        withNativeLock(() -> {
+            if (handle == 0) return;
+            flushPendingEditsLocked();
+            drainIntoDirectBufferLocked(0L, false, true, true);
+        });
+        applyDirectBufferToWorld(world, true);
+        return lastBlockDeltas;
+    }
+
+    public StepStats stepWhilePaused(long ticks) {
+        this.paused = true;
+        World world = getWorld();
+        if (world == null) return lastStats;
+        StepStats st = stepAndFlushInline(world, ticks, false);
+        refreshProbeOverlay(world);
+        return st;
+    }
+
+    public void startAsyncWarp(long ticks, boolean stopOnQuiescent, Consumer<String> onComplete) {
+        ensureWorkerStarted();
+        yieldRequested.set(true);
+        nativeLock.lock();
+        try {
+            yieldRequested.set(false);
+            flushPendingEditsLocked();
+            this.activeWarp = true;
+            this.warpStopOnQuiescent = stopOnQuiescent;
+            this.warpRequestedTicks = ticks;
+            this.warpExecutedTicks = 0;
+            this.warpStartNs = System.nanoTime();
+            this.warpStopReason = 0;
+            this.warpCompletionCallback = onComplete;
+            this.pendingWarpCompletionMessage = null;
+            workerWake.signal();
+        } finally {
+            nativeLock.unlock();
+        }
+    }
+
+    public boolean cancelWarp() {
+        final boolean[] was = new boolean[1];
+        withNativeLock(() -> {
+            if (activeWarp) {
+                was[0] = true;
+                activeWarp = false;
+                warpCompletionCallback = null;
+                pendingWarpCompletionMessage = null;
+            }
+        });
+        if (was[0]) {
+            clearWarpBossBar();
+        }
+        return was[0];
+    }
+
+    // ---- Main server tick ----
+
+    public void onServerTick() {
+        if (closed || handle == 0) return;
+        World world = getWorld();
+        if (world == null) return;
+
+        serverTickCounter++;
+        shaderOverlay.tick(world, lastStats.tier(), activeWarp, paused);
+        updateWarpBossBar(world);
+
+        int syncedEdits = 0;
+        if (!pendingBlockEdits.isEmpty()) {
+            yieldRequested.set(true);
+            nativeLock.lock();
+            try {
+                yieldRequested.set(false);
+                if (handle != 0) {
+                    syncedEdits = flushPendingEditsLocked();
+                }
+            } finally {
+                nativeLock.unlock();
+            }
+        }
+        if (!pendingContainerSyncs.isEmpty()) {
+            List<Long> toSync = new ArrayList<>(pendingContainerSyncs);
+            pendingContainerSyncs.clear();
+            for (long k : toSync) {
+                syncContainerFromWorld(world, unpackX(k), unpackY(k), unpackZ(k), false);
+            }
+        }
+        if (syncedEdits > 0) {
+            shaderOverlay.triggerEditRipple();
+            awaitingAutocompileNotice = autocompile;
+            String suffix = autocompile ? " (optimizing...)" : "";
+            sendNearbyActionBar(world,
+                    ChatColor.GOLD + "⚡ " + ChatColor.WHITE + ChatColor.BOLD + name
+                            + ChatColor.YELLOW + String.format(Locale.ROOT, "  •  Synced %d edit%s%s",
+                            syncedEdits, syncedEdits == 1 ? "" : "s", suffix));
+        }
+
+        int curTier = lastStats.tier();
+        if (awaitingAutocompileNotice && curTier > 0 && curTier != lastAnnouncedTier) {
+            awaitingAutocompileNotice = false;
+            ChatColor tc = curTier == 2 ? ChatColor.AQUA : ChatColor.LIGHT_PURPLE;
+            sendNearbyActionBar(world,
+                    tc + "⚡ " + ChatColor.WHITE + ChatColor.BOLD + name
+                            + ChatColor.GRAY + "  •  Ready (" + tc + ChatColor.BOLD + lastStats.modeName()
+                            + ChatColor.GRAY + ")");
+        }
+        lastAnnouncedTier = curTier;
+
+        if (overflowCursor < overflowCount) {
+            long budgetEnd = flushBudgetMs > 0
+                    ? System.nanoTime() + flushBudgetMs * 1_000_000L
+                    : Long.MAX_VALUE;
+            flushOverflowBlockDeltas(world, budgetEnd);
+            if (overflowCursor < overflowCount) {
+                return;
+            }
+        }
+
+        boolean shouldFlush = (serverTickCounter % flushInterval == 0)
+                || (pendingWarpCompletionMessage != null);
+
+        boolean useAsync = activeWarp
+                || pendingWarpCompletionMessage != null
+                || (!paused && rate > INLINE_RATE_THRESHOLD);
+        if (!useAsync) {
+            if (paused || rate <= 0) {
+                refreshProbeOverlay(world);
+                return;
+            }
+            stepAndFlushInline(world, rate, false);
+            refreshProbeOverlay(world);
+            return;
+        }
+
+        ensureWorkerStarted();
+        String completionMsg = null;
+        Consumer<String> completionCb = null;
+        boolean hasFrame = false;
+
+        yieldRequested.set(true);
+        nativeLock.lock();
+        try {
+            yieldRequested.set(false);
+            if (handle == 0) return;
+            syncPlayersLocked(world);
+
+            if (!activeWarp && !paused && rate > 0) {
+                queuedBgTicks = Math.min(rate * 2L, queuedBgTicks + rate);
+            }
+            if (shouldFlush) {
+                drainIntoDirectBufferLocked(0L, false, true, false);
+                hasFrame = true;
+            }
+            if (pendingWarpCompletionMessage != null) {
+                completionMsg = pendingWarpCompletionMessage;
+                completionCb = warpCompletionCallback;
+                pendingWarpCompletionMessage = null;
+                warpCompletionCallback = null;
+                clearWarpBossBar();
+            }
+            if (activeWarp || queuedBgTicks > 0) {
+                workerWake.signal();
+            }
+        } finally {
+            nativeLock.unlock();
+        }
+
+        if (hasFrame) {
+            applyDirectBufferToWorld(world, false);
+        }
+        refreshProbeOverlay(world);
+        if (completionMsg != null && completionCb != null) {
+            completionCb.accept(completionMsg);
+        }
+    }
+
+    public StepStats stepAndFlushInline(World world, long ticks, boolean stopOnQuiescent) {
+        yieldRequested.set(true);
+        nativeLock.lock();
+        try {
+            yieldRequested.set(false);
+            if (handle == 0) return lastStats;
+            flushPendingEditsLocked();
+            syncPlayersLocked(world);
+            drainIntoDirectBufferLocked(ticks, stopOnQuiescent, true, false);
+        } finally {
+            nativeLock.unlock();
+        }
+        applyDirectBufferToWorld(world, false);
+        return lastStats;
+    }
+
+    public boolean onPlayerUseBlock(World world, Block clicked) {
+        if (!box.contains(clicked)) return false;
+        yieldRequested.set(true);
+        nativeLock.lock();
+        try {
+            yieldRequested.set(false);
+            if (handle == 0) return false;
+            flushPendingEditsLocked();
+            NativeTickBridge.nativeUseBlock(
+                    handle,
+                    clicked.getX() - originX,
+                    clicked.getY() - originY,
+                    clicked.getZ() - originZ
+            );
+            drainIntoDirectBufferLocked(0L, false, true, false);
+        } finally {
+            nativeLock.unlock();
+        }
+        applyDirectBufferToWorld(world, false);
+
+        Material mat = clicked.getType();
+        if (mat == Material.LEVER) {
+            float pitch = (clicked.getBlockData() instanceof Powerable p && p.isPowered()) ? 0.6f : 0.5f;
+            world.playSound(clicked.getLocation().add(0.5, 0.5, 0.5), Sound.BLOCK_LEVER_CLICK, 0.3f, pitch);
+        } else if (mat.name().endsWith("_BUTTON")) {
+            world.playSound(clicked.getLocation().add(0.5, 0.5, 0.5), Sound.BLOCK_STONE_BUTTON_CLICK_ON, 0.3f, 0.6f);
+        }
+        return true;
+    }
+
+    public void onExternalSetBlock(int wx, int wy, int wz, BlockData newData) {
+        if (!haloBox.contains(wx, wy, wz)) return;
+        long key = packPos(wx, wy, wz);
+        pendingBlockEdits.put(key, newData.getAsString());
+        if (box.contains(wx, wy, wz) && isContainerMaterial(newData.getMaterial())) {
+            pendingContainerSyncs.add(key);
+        }
+    }
+
+    public void syncContainerFromWorld(World world, int wx, int wy, int wz, boolean notifyPlayer) {
+        if (!box.contains(wx, wy, wz)) return;
+        BlockState tile = world.getBlockAt(wx, wy, wz).getState();
+        if (!(tile instanceof Container container)) return;
+        String blockName = tile.getType().getKey().toString();
+        int blockedMask = 0;
+        if (tile instanceof Crafter crafter) {
+            for (int s = 0; s < 9; s++) {
+                if (crafter.isSlotDisabled(s)) blockedMask |= (1 << s);
+            }
+        }
+        Inventory inv = container.getInventory();
+        int size = inv.getSize();
+        List<String> ids = new ArrayList<>();
+        IntBuffer sc = new IntBuffer(size * 2);
+        for (int slot = 0; slot < size; slot++) {
+            ItemStack stack = inv.getItem(slot);
+            if (stack != null && !stack.getType().isAir() && stack.getAmount() > 0) {
+                ids.add(encodeItemSpec(stack));
+                sc.add2(slot, stack.getAmount());
+            }
+        }
+        int[] scArr = sc.toArray();
+        String[] idArr = ids.toArray(String[]::new);
+        StringBuilder dig = new StringBuilder(64).append(blockName).append('#').append(blockedMask);
+        for (int i = 0; i < idArr.length; i++) {
+            dig.append('|').append(scArr[i * 2]).append(':').append(scArr[i * 2 + 1]).append(':').append(idArr[i]);
+        }
+        long key = packPos(wx, wy, wz);
+        String digest = dig.toString();
+        if (digest.equals(lastSyncedContainerDigest.get(key))) return;
+        lastSyncedContainerDigest.put(key, digest);
+
+        final int finalMask = blockedMask;
+        withNativeLock(() -> {
+            if (handle != 0) {
+                flushPendingEditsLocked();
+                NativeTickBridge.nativeSyncContainer(
+                        handle, wx - originX, wy - originY, wz - originZ,
+                        blockName, finalMask, scArr, idArr
+                );
+            }
+        });
+        shaderOverlay.triggerEditRipple();
+        if (notifyPlayer) {
+            String shortName = tile.getType().getKey().getKey().replace('_', ' ');
+            sendNearbyActionBar(world,
+                    ChatColor.GREEN + "⚡ " + ChatColor.WHITE + ChatColor.BOLD + name
+                            + ChatColor.GREEN + String.format(Locale.ROOT, "  •  Synced %s (%d stack%s)",
+                            shortName, idArr.length, idArr.length == 1 ? "" : "s"));
+        }
+    }
+
+    // ---- Unlimited-channel probes & floating oscilloscope ----
+
+    public int addProbe(World world, int wx, int wy, int wz, String label) {
+        if (!box.contains(wx, wy, wz)) {
+            throw new IllegalArgumentException("Position outside region '" + name + "'.");
+        }
+        final int[] chOut = new int[1];
+        final int[][] packedOut = new int[1][];
+        withNativeLock(() -> {
+            if (handle == 0) return;
+            flushPendingEditsLocked();
+            chOut[0] = NativeTickBridge.nativeAddProbe(handle, wx - originX, wy - originY, wz - originZ);
+            packedOut[0] = NativeTickBridge.nativeFetchProbes(handle);
+        });
+        int chId = chOut[0];
+        if (chId > 0) {
+            probeOverlay.setLabel(chId, label);
+            if (packedOut[0] != null && packedOut[0].length > 0) {
+                activeProbeCount = packedOut[0][0];
+                if (world != null) probeOverlay.tick(world, packedOut[0], name);
+            }
+        }
+        return chId;
+    }
+
+    public boolean removeProbe(World world, int chId) {
+        final boolean[] removed = new boolean[1];
+        final int[][] packedOut = new int[1][];
+        withNativeLock(() -> {
+            if (handle == 0) return;
+            removed[0] = NativeTickBridge.nativeRemoveProbe(handle, chId);
+            packedOut[0] = NativeTickBridge.nativeFetchProbes(handle);
+        });
+        if (removed[0]) {
+            probeOverlay.removeLabel(chId);
+            activeProbeCount = (packedOut[0] != null && packedOut[0].length > 0) ? packedOut[0][0] : 0;
+            if (world != null) probeOverlay.tick(world, packedOut[0], name);
+        }
+        return removed[0];
+    }
+
+    public void clearProbes() {
+        withNativeLock(() -> { if (handle != 0) NativeTickBridge.nativeClearProbes(handle); });
+        activeProbeCount = 0;
+        probeOverlay.clearLabels();
+        probeOverlay.destroy();
+    }
+
+    public void setProbeTrigger(World world, int chId, boolean singleShot) {
+        final int[][] packedOut = new int[1][];
+        withNativeLock(() -> {
+            if (handle == 0) return;
+            NativeTickBridge.nativeSetProbeTrigger(handle, chId, singleShot);
+            packedOut[0] = NativeTickBridge.nativeFetchProbes(handle);
+        });
+        if (world != null && packedOut[0] != null) probeOverlay.tick(world, packedOut[0], name);
+    }
+
+    public void rearmProbeTrigger(World world) {
+        final int[][] packedOut = new int[1][];
+        withNativeLock(() -> {
+            if (handle == 0) return;
+            NativeTickBridge.nativeRearmProbeTrigger(handle);
+            packedOut[0] = NativeTickBridge.nativeFetchProbes(handle);
+        });
+        if (world != null && packedOut[0] != null) probeOverlay.tick(world, packedOut[0], name);
+    }
+
+    public void placeScope(World world, double x, double y, double z, float yaw) {
+        probeOverlay.placeScope(x, y, z, yaw);
+        refreshProbeOverlay(world);
+    }
+
+    public void hideScope() {
+        probeOverlay.hideScope();
+    }
+
+    public int[] fetchProbesPacked() {
+        final int[][] packedOut = new int[1][];
+        withNativeLock(() -> { if (handle != 0) packedOut[0] = NativeTickBridge.nativeFetchProbes(handle); });
+        return packedOut[0] != null ? packedOut[0] : new int[]{0, 0, -1, 0, 0, 0};
+    }
+
+    private void refreshProbeOverlay(World world) {
+        if (activeProbeCount <= 0 || world == null || handle == 0) return;
+        int[] packed = fetchProbesPacked();
+        activeProbeCount = packed.length > 0 ? packed[0] : 0;
+        probeOverlay.tick(world, packed, name);
+    }
+
+    public void unbind() {
+        closed = true;
+        clearWarpBossBar();
+        shaderOverlay.destroy();
+        probeOverlay.destroy();
+        activeProbeCount = 0;
+        if (keepLoaded) {
+            setKeepLoaded(false);
+        }
+        World world = getWorld();
+        yieldRequested.set(true);
+        nativeLock.lock();
+        boolean hasFinal = false;
+        try {
+            activeWarp = false;
+            queuedBgTicks = 0;
+            workerWake.signalAll();
+            if (handle != 0 && world != null) {
+                flushPendingEditsLocked();
+                drainIntoDirectBufferLocked(0L, false, true, true);
+                hasFinal = true;
+            }
+        } finally {
+            nativeLock.unlock();
+        }
+        if (workerThread != null) {
+            try { workerThread.join(1000L); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
+        }
+        if (world != null) {
+            if (overflowCursor < overflowCount) {
+                flushOverflowBlockDeltas(world, Long.MAX_VALUE);
+            }
+            if (hasFinal) {
+                applyDirectBufferToWorld(world, true);
+            }
+        }
+        nativeLock.lock();
+        try {
+            long h = handle;
+            handle = 0;
+            if (h != 0) NativeTickBridge.nativeDestroy(h);
+        } finally {
+            nativeLock.unlock();
+        }
+    }
+
+    // ---- Background worker & DirectByteBuffer flushing ----
+
+    private void ensureWorkerStarted() {
+        if (workerThread != null || closed) return;
+        workerThread = new Thread(this::workerLoop, "nucleation-spigot-worker-" + name);
+        workerThread.setDaemon(true);
+        workerThread.start();
+    }
+
+    private void workerLoop() {
+        while (!closed) {
+            long sliceTicks;
+            boolean stopOnQuiescent;
+            nativeLock.lock();
+            try {
+                while (!closed && (yieldRequested.get() || (!activeWarp && queuedBgTicks <= 0))) {
+                    try {
+                        if (yieldRequested.get()) workerWake.awaitNanos(50_000L);
+                        else workerWake.await();
+                    } catch (InterruptedException e) {
+                        if (closed) return;
+                    }
+                }
+                if (closed || handle == 0) return;
+                if (activeWarp) {
+                    long rem = warpRequestedTicks - warpExecutedTicks;
+                    if (rem <= 0) {
+                        finishWarpLocked();
+                        continue;
+                    }
+                    sliceTicks = Math.min(rem, workerSliceTicks);
+                    stopOnQuiescent = warpStopOnQuiescent;
+                } else {
+                    sliceTicks = Math.min(queuedBgTicks, workerSliceTicks);
+                    stopOnQuiescent = false;
+                }
+
+                long[] raw = NativeTickBridge.nativeStep(handle, sliceTicks, stopOnQuiescent);
+                long ran = raw[0];
+                int stopReason = (int) raw[1];
+                long elapsedNs = raw[5];
+
+                if (elapsedNs > 0 && ran > 0) {
+                    long nsPerTick = Math.max(1L, elapsedNs / ran);
+                    workerSliceTicks = Math.max(4L, Math.min(4096L, WORKER_SLICE_TARGET_NS / nsPerTick));
+                }
+                lastStats = new StepStats(ran, stopReason, (int) raw[2], raw[3], raw[4], elapsedNs, raw[6]);
+
+                if (activeWarp) {
+                    warpExecutedTicks += ran;
+                    warpStopReason = stopReason;
+                    if (warpExecutedTicks >= warpRequestedTicks
+                            || (warpStopOnQuiescent && stopReason == 1)
+                            || stopReason == 3 || stopReason == 4) {
+                        finishWarpLocked();
+                    }
+                } else {
+                    queuedBgTicks = Math.max(0L, queuedBgTicks - ran);
+                    if (stopReason == 3 || stopReason == 4) {
+                        paused = true;
+                        queuedBgTicks = 0;
+                    }
+                }
+            } catch (RuntimeException e) {
+                plugin.getLogger().severe("Worker error on region '" + name + "'; pausing: " + e.getMessage());
+                paused = true;
+                activeWarp = false;
+                queuedBgTicks = 0;
+            } finally {
+                nativeLock.unlock();
+            }
+        }
+    }
+
+    private void finishWarpLocked() {
+        long elapsedNs = System.nanoTime() - warpStartNs;
+        double totalMs = elapsedNs / 1e6;
+        double tps = elapsedNs > 0 ? (warpExecutedTicks * 1e9 / elapsedNs) : 0.0;
+        String stopName = switch (warpStopReason) {
+            case 1 -> "Settled";
+            case 2 -> "Time limit";
+            case 3 -> "Loop guard";
+            case 4 -> "Unsupported block";
+            default -> "Done";
+        };
+        pendingWarpCompletionMessage = String.format(
+                Locale.ROOT,
+                "[Nucleation] Warp on '%s' finished: %,d ticks (%s • %s) in %.1f ms (%,.0f TPS).",
+                name, warpExecutedTicks, stopName, lastStats.modeName(), totalMs, tps
+        );
+        activeWarp = false;
+    }
+
+    private int flushPendingEditsLocked() {
+        if (pendingBlockEdits.isEmpty() || handle == 0) return 0;
+        int n = pendingBlockEdits.size();
+        if (n == 1) {
+            Map.Entry<Long, String> only = pendingBlockEdits.entrySet().iterator().next();
+            long k = only.getKey();
+            String desc = only.getValue();
+            pendingBlockEdits.clear();
+            NativeTickBridge.nativeSetBlock(handle, unpackX(k) - originX, unpackY(k) - originY, unpackZ(k) - originZ, desc);
+            return 1;
+        }
+        int[] coords = new int[n * 3];
+        String[] descs = new String[n];
+        int i = 0;
+        for (Map.Entry<Long, String> e : pendingBlockEdits.entrySet()) {
+            long k = e.getKey();
+            coords[i * 3] = unpackX(k) - originX;
+            coords[i * 3 + 1] = unpackY(k) - originY;
+            coords[i * 3 + 2] = unpackZ(k) - originZ;
+            descs[i++] = e.getValue();
+        }
+        pendingBlockEdits.clear();
+        NativeTickBridge.nativeSetBlocksBatch(handle, coords, descs);
+        return n;
+    }
+
+    private void syncPlayersLocked(World world) {
+        List<Player> players = world.getPlayers();
+        if (players.isEmpty()) {
+            lastSyncedPlayerPose.clear();
+            return;
+        }
+        for (Player player : players) {
+            UUID uuid = player.getUniqueId();
+            Location loc = player.getLocation();
+            double lx = loc.getX() - originX;
+            double ly = loc.getY() - originY;
+            double lz = loc.getZ() - originZ;
+            float yaw = loc.getYaw();
+            float pitch = loc.getPitch();
+            double[] prev = lastSyncedPlayerPose.get(uuid);
+            if (prev != null && prev[0] == lx && prev[1] == ly && prev[2] == lz
+                    && prev[3] == yaw && prev[4] == pitch) {
+                continue;
+            }
+            if (prev == null) {
+                prev = new double[5];
+                lastSyncedPlayerPose.put(uuid, prev);
+            }
+            prev[0] = lx; prev[1] = ly; prev[2] = lz; prev[3] = yaw; prev[4] = pitch;
+            int[] u = uuidToInts(uuid);
+            NativeTickBridge.nativeSetPlayer(handle, u[0], u[1], u[2], u[3], lx, ly, lz, yaw, pitch);
+        }
+    }
+
+    private void drainIntoDirectBufferLocked(long ticks, boolean stopOnQuiescent, boolean drainDeltas, boolean forceFullSync) {
+        int needed = NativeTickBridge.nativeStepIntoBuffer(
+                handle, ticks, stopOnQuiescent, drainDeltas, forceFullSync, directBuf);
+        if (needed > 0) {
+            directBuf = ByteBuffer.allocateDirect(Math.max(directBuf.capacity() * 2, needed + 4096))
+                    .order(ByteOrder.nativeOrder());
+            int retry = NativeTickBridge.nativeStepIntoBuffer(
+                    handle, 0L, false, drainDeltas, forceFullSync, directBuf);
+            if (retry != 0) {
+                throw new IllegalStateException("DirectByteBuffer retry failed: needed=" + retry);
+            }
+        }
+    }
+
+    private void syncPalettes(int expectedBlockPalLen, int expectedItemPalLen) {
+        if (expectedBlockPalLen > paletteCache.size()) {
+            String[] added = NativeTickBridge.nativeFetchPaletteSince(handle, paletteCache.size());
+            if (added != null) {
+                for (String desc : added) {
+                    try {
+                        paletteCache.add(Bukkit.createBlockData(desc));
+                    } catch (IllegalArgumentException e) {
+                        paletteCache.add(Material.AIR.createBlockData());
+                    }
+                }
+            }
+        }
+        if (expectedItemPalLen > itemPaletteCache.size()) {
+            String[] addedItems = NativeTickBridge.nativeFetchItemPaletteSince(handle, itemPaletteCache.size());
+            if (addedItems != null) {
+                for (String spec : addedItems) {
+                    itemPaletteCache.add(decodeItemTemplate(spec));
+                }
+            }
+        }
+    }
+
+    private void applyDirectBufferToWorld(World world, boolean ignoreBudget) {
+        long t0 = System.nanoTime();
+        ByteBuffer buf = this.directBuf;
+
+        long ticksRun = buf.getLong(0);
+        int stopReason = (int) buf.getLong(8);
+        int tier = (int) buf.getLong(16);
+        long compiledCompiles = buf.getLong(24);
+        long jitCodeBytes = buf.getLong(32);
+        long elapsedNs = buf.getLong(40);
+        long totalTicks = buf.getLong(48);
+        int blockPalLen = (int) buf.getLong(56);
+        int itemPalLen = (int) buf.getLong(64);
+        int blockDeltaCount = (int) buf.getLong(72);
+        int compDeltaCount = (int) buf.getLong(80);
+        int invDeltaCount = (int) buf.getLong(88);
+
+        if (ticksRun > 0 || lastStats.totalTicks() == 0) {
+            lastStats = new StepStats(ticksRun, stopReason, tier, compiledCompiles, jitCodeBytes, elapsedNs, totalTicks);
+        }
+        lastBlockDeltas = blockDeltaCount;
+        if (blockDeltaCount == 0 && compDeltaCount == 0 && invDeltaCount == 0) {
+            lastFlushNs = System.nanoTime() - t0;
+            return;
+        }
+        if (blockPalLen > paletteCache.size() || itemPalLen > itemPaletteCache.size()) {
+            withNativeLock(() -> { if (handle != 0) syncPalettes(blockPalLen, itemPalLen); });
+        }
+
+        long budgetDeadline = (!ignoreBudget && flushBudgetMs > 0 && blockDeltaCount > 256)
+                ? (t0 + flushBudgetMs * 1_000_000L)
+                : Long.MAX_VALUE;
+        int off = NativeTickBridge.BUFFER_HEADER_BYTES;
+
+        SpigotRegionManager.beginFlush();
+        try {
+            boolean trackActivity = shaderOverlay.isActivityHighlightEnabled();
+            int actMinX = Integer.MAX_VALUE, actMinY = Integer.MAX_VALUE, actMinZ = Integer.MAX_VALUE;
+            int actMaxX = Integer.MIN_VALUE, actMaxY = Integer.MIN_VALUE, actMaxZ = Integer.MIN_VALUE;
+
+            for (int i = 0; i < blockDeltaCount; i++) {
+                if (budgetDeadline != Long.MAX_VALUE && (i & 255) == 255 && System.nanoTime() >= budgetDeadline) {
+                    int remaining = blockDeltaCount - i;
+                    int[] stash = new int[remaining * 4];
+                    int sOff = off;
+                    for (int k = 0; k < stash.length; k++) {
+                        stash[k] = buf.getInt(sOff);
+                        sOff += 4;
+                    }
+                    this.overflowBlockDeltas = stash;
+                    this.overflowCursor = 0;
+                    this.overflowCount = remaining;
+                    off += remaining * 16;
+                    break;
+                }
+                int lx = buf.getInt(off);
+                int ly = buf.getInt(off + 4);
+                int lz = buf.getInt(off + 8);
+                int sid = buf.getInt(off + 12);
+                off += 16;
+
+                if (sid < 0 || sid >= paletteCache.size()) continue;
+                int wx = originX + lx, wy = originY + ly, wz = originZ + lz;
+                Block b = world.getBlockAt(wx, wy, wz);
+                BlockData newData = paletteCache.get(sid);
+                b.setBlockData(newData, false);
+
+                if (trackActivity) {
+                    if (wx < actMinX) actMinX = wx;
+                    if (wy < actMinY) actMinY = wy;
+                    if (wz < actMinZ) actMinZ = wz;
+                    if (wx > actMaxX) actMaxX = wx;
+                    if (wy > actMaxY) actMaxY = wy;
+                    if (wz > actMaxZ) actMaxZ = wz;
+                }
+                // Boundary crossing: notify vanilla neighbors just outside the region box.
+                if (lx == 0 || lx == sizeX - 1 || ly == 0 || ly == sizeY - 1 || lz == 0 || lz == sizeZ - 1) {
+                    for (BlockFace f : CARDINALS) {
+                        Block nb = b.getRelative(f);
+                        if (!box.contains(nb)) {
+                            nb.getState().update(true, true);
+                        }
+                    }
+                }
+            }
+            if (trackActivity && actMinX <= actMaxX) {
+                shaderOverlay.recordActiveBounds(actMinX, actMinY, actMinZ, actMaxX, actMaxY, actMaxZ);
+            }
+
+            // Skip comparator raw signals on pure Spigot (BlockData powered flag already flushed above).
+            off += compDeltaCount * 16;
+
+            // Apply container inventory slot deltas.
+            for (int i = 0; i < invDeltaCount; i++) {
+                int lx = buf.getInt(off);
+                int ly = buf.getInt(off + 4);
+                int lz = buf.getInt(off + 8);
+                int slot = buf.getInt(off + 12);
+                int count = buf.getInt(off + 16);
+                int itemIdx = buf.getInt(off + 20);
+                off += 24;
+                BlockState tile = world.getBlockAt(originX + lx, originY + ly, originZ + lz).getState();
+                if (tile instanceof Container c) {
+                    Inventory inv = c.getInventory();
+                    if (slot >= 0 && slot < inv.getSize()) {
+                        if (count <= 0 || itemIdx < 0 || itemIdx >= itemPaletteCache.size()) {
+                            inv.setItem(slot, null);
+                        } else {
+                            ItemStack copy = itemPaletteCache.get(itemIdx).clone();
+                            copy.setAmount(count);
+                            inv.setItem(slot, copy);
+                        }
+                    }
+                }
+            }
+        } finally {
+            SpigotRegionManager.endFlush();
+        }
+        lastFlushNs = System.nanoTime() - t0;
+    }
+
+    private void flushOverflowBlockDeltas(World world, long budgetEnd) {
+        if (overflowBlockDeltas == null || overflowCursor >= overflowCount) return;
+        SpigotRegionManager.beginFlush();
+        try {
+            while (overflowCursor < overflowCount) {
+                if (budgetEnd != Long.MAX_VALUE && (overflowCursor & 255) == 255 && System.nanoTime() >= budgetEnd) {
+                    return;
+                }
+                int base = overflowCursor * 4;
+                int lx = overflowBlockDeltas[base];
+                int ly = overflowBlockDeltas[base + 1];
+                int lz = overflowBlockDeltas[base + 2];
+                int sid = overflowBlockDeltas[base + 3];
+                overflowCursor++;
+                if (sid >= 0 && sid < paletteCache.size()) {
+                    world.getBlockAt(originX + lx, originY + ly, originZ + lz)
+                            .setBlockData(paletteCache.get(sid), false);
+                }
+            }
+        } finally {
+            SpigotRegionManager.endFlush();
+        }
+        overflowBlockDeltas = null;
+        overflowCursor = 0;
+        overflowCount = 0;
+    }
+
+    private void updateWarpBossBar(World world) {
+        if (!activeWarp) {
+            if (warpBossBar != null) clearWarpBossBar();
+            return;
+        }
+        if (warpBossBar == null) {
+            warpBossBar = Bukkit.createBossBar("⚡ Warping " + name + "...", BarColor.PURPLE, BarStyle.SEGMENTED_10);
+        }
+        double prog = warpRequestedTicks > 0 ? Math.min(1.0, (double) warpExecutedTicks / warpRequestedTicks) : 0.0;
+        warpBossBar.setProgress(prog);
+        long elapsed = Math.max(1L, System.nanoTime() - warpStartNs);
+        double tps = warpExecutedTicks * 1e9 / elapsed;
+        warpBossBar.setTitle(String.format(
+                Locale.ROOT, "⚡ Warping %s  •  %,d / %,d ticks (%,.0f TPS · %s)",
+                name, warpExecutedTicks, warpRequestedTicks, tps, lastStats.modeName()));
+        for (Player p : world.getPlayers()) {
+            if (box.inflatedBy(128).contains(p.getLocation())) {
+                warpBossBar.addPlayer(p);
+            }
+        }
+    }
+
+    private void clearWarpBossBar() {
+        if (warpBossBar != null) {
+            warpBossBar.removeAll();
+            warpBossBar = null;
+        }
+    }
+
+    private void sendNearbyActionBar(World world, String message) {
+        IntBox notifyBox = box.inflatedBy(48);
+        TextComponent comp = new TextComponent(message);
+        for (Player p : world.getPlayers()) {
+            if (notifyBox.contains(p.getLocation())) {
+                p.spigot().sendMessage(ChatMessageType.ACTION_BAR, comp);
+            }
+        }
+    }
+
+    private void withNativeLock(Runnable r) {
+        yieldRequested.set(true);
+        nativeLock.lock();
+        try {
+            yieldRequested.set(false);
+            r.run();
+        } finally {
+            nativeLock.unlock();
+        }
+    }
+
+    // ---- Encoding helpers ----
+
+    private static String encodeItemSpec(ItemStack stack) {
+        String baseId = stack.getType().getKey().toString();
+        ItemMeta meta = stack.getItemMeta();
+        if (meta instanceof BlockStateMeta bsm && bsm.getBlockState() instanceof ShulkerBox shulker) {
+            Inventory inner = shulker.getInventory();
+            StringBuilder sb = new StringBuilder();
+            boolean first = true;
+            for (int s = 0; s < inner.getSize(); s++) {
+                ItemStack it = inner.getItem(s);
+                if (it == null || it.getType().isAir() || it.getAmount() <= 0) continue;
+                if (first) {
+                    sb.append(baseId).append('|');
+                    first = false;
+                } else {
+                    sb.append(',');
+                }
+                sb.append(s).append(':').append(it.getAmount()).append(':').append(it.getType().getKey());
+            }
+            if (!first) return sb.toString();
+        }
+        return baseId;
+    }
+
+    private static ItemStack decodeItemTemplate(String spec) {
+        int sep = spec.indexOf('|');
+        String baseId = sep < 0 ? spec : spec.substring(0, sep);
+        Material mat = materialFromKey(baseId);
+        ItemStack stack = new ItemStack(mat, 1);
+        if (sep >= 0 && stack.getItemMeta() instanceof BlockStateMeta bsm
+                && bsm.getBlockState() instanceof ShulkerBox shulker) {
+            Inventory inv = shulker.getInventory();
+            for (String entry : spec.substring(sep + 1).split(",")) {
+                int c1 = entry.indexOf(':');
+                int c2 = c1 >= 0 ? entry.indexOf(':', c1 + 1) : -1;
+                if (c1 <= 0 || c2 <= c1 + 1) continue;
+                int slot = Integer.parseInt(entry.substring(0, c1));
+                int count = Integer.parseInt(entry.substring(c1 + 1, c2));
+                Material innerMat = materialFromKey(entry.substring(c2 + 1));
+                if (slot >= 0 && slot < inv.getSize() && count > 0 && !innerMat.isAir()) {
+                    inv.setItem(slot, new ItemStack(innerMat, count));
+                }
+            }
+            bsm.setBlockState(shulker);
+            stack.setItemMeta(bsm);
+        }
+        return stack;
+    }
+
+    private static Material materialFromKey(String id) {
+        NamespacedKey key = NamespacedKey.fromString(id);
+        Material m = key != null ? Material.matchMaterial(key.getKey()) : null;
+        return m != null ? m : Material.STONE;
+    }
+
+    private static boolean isContainerMaterial(Material m) {
+        String n = m.name();
+        return n.contains("CHEST") || n.contains("BARREL") || n.contains("HOPPER")
+                || n.contains("DROPPER") || n.contains("DISPENSER") || n.contains("SHULKER_BOX")
+                || n.contains("FURNACE") || n.equals("SMOKER") || n.equals("CRAFTER")
+                || n.equals("BREWING_STAND") || n.equals("CHISELED_BOOKSHELF");
+    }
+
+    private static int[] uuidToInts(UUID u) {
+        long msb = u.getMostSignificantBits();
+        long lsb = u.getLeastSignificantBits();
+        return new int[]{(int) (msb >>> 32), (int) msb, (int) (lsb >>> 32), (int) lsb};
+    }
+
+    private static long packPos(int x, int y, int z) {
+        return (((long) x & 0x3FFFFFFL) << 38) | (((long) z & 0x3FFFFFFL) << 12) | ((long) y & 0xFFFL);
+    }
+
+    private static int unpackX(long k) { return (int) (k >> 38); }
+    private static int unpackY(long k) { return (int) ((k << 52) >> 52); }
+    private static int unpackZ(long k) { return (int) ((k << 26) >> 38); }
+
+    private static final class IntBuffer {
+        private int[] data;
+        private int len = 0;
+
+        IntBuffer(int cap) { this.data = new int[Math.max(16, cap)]; }
+        private void grow(int need) {
+            if (len + need > data.length) {
+                data = Arrays.copyOf(data, Math.max(data.length * 2, len + need));
+            }
+        }
+        void add2(int a, int b) { grow(2); data[len++] = a; data[len++] = b; }
+        void add3(int a, int b, int c) { grow(3); data[len++] = a; data[len++] = b; data[len++] = c; }
+        void add4(int a, int b, int c, int d) { grow(4); data[len++] = a; data[len++] = b; data[len++] = c; data[len++] = d; }
+        void add6(int a, int b, int c, int d, int e, int f) {
+            grow(6); data[len++] = a; data[len++] = b; data[len++] = c; data[len++] = d; data[len++] = e; data[len++] = f;
+        }
+        int[] toArray() { return Arrays.copyOf(data, len); }
+    }
+}

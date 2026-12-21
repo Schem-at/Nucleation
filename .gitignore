@@ -185,3 +185,6 @@ tests/corpus/lithium/
 /fabric-mod/.gradle/
 /fabric-mod/run/
 /fabric-mod/natives/
+/spigot-plugin/build/
+/spigot-plugin/.gradle/
+/spigot-plugin/natives/

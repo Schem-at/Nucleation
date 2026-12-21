@@ -1,0 +1,19 @@
+name: NucleationTick
+version: '${version}'
+main: io.schemat.nucleation.tick.NucleationSpigotPlugin
+api-version: '1.21'
+description: High-speed vanilla-exact mc-tick + Cranelift JIT redstone/physics tick backend, GLSL region shader, and unlimited-channel oscilloscope for Spigot/Paper servers.
+authors: [Schem.at / Nucleation]
+softdepend: [WorldEdit, FastAsyncWorldEdit]
+
+commands:
+  nucleation:
+    description: Control Nucleation accelerated tick regions, multimeter probes, and oscilloscope.
+    aliases: [nuc]
+    usage: /nuc <bind|unbind|status|rate|warp|step|pause|resume|save|rewind|visual|shader|probe|scope|hud|help>
+    permission: nucleation.admin
+
+permissions:
+  nucleation.admin:
+    description: Full access to Nucleation tick regions, probes, and oscilloscope.
+    default: op

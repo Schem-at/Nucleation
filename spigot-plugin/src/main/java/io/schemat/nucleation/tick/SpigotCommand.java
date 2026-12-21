@@ -1,0 +1,764 @@
+package io.schemat.nucleation.tick;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import net.md_5.bungee.api.ChatColor;
+import net.md_5.bungee.api.chat.ClickEvent;
+import net.md_5.bungee.api.chat.ComponentBuilder;
+import net.md_5.bungee.api.chat.HoverEvent;
+import net.md_5.bungee.api.chat.TextComponent;
+import net.md_5.bungee.api.chat.hover.content.Text;
+import org.bukkit.Bukkit;
+import org.bukkit.Location;
+import org.bukkit.World;
+import org.bukkit.block.Block;
+import org.bukkit.command.Command;
+import org.bukkit.command.CommandExecutor;
+import org.bukkit.command.CommandSender;
+import org.bukkit.command.TabCompleter;
+import org.bukkit.entity.Player;
+
+/**
+ * Full {@code /nucleation} (and {@code /nuc}) command &amp; tab-completion suite
+ * with 1:1 UX parity with the Fabric edition.
+ */
+final class SpigotCommand implements CommandExecutor, TabCompleter {
+    private static final List<String> ROOT_SUBS = List.of(
+            "bind", "rebind", "unbind", "status", "rate", "warp", "stop", "step",
+            "pause", "resume", "save", "checkpoint", "rewind", "reset", "use",
+            "visual", "sync", "flush", "budget", "shader", "probe", "scope",
+            "hud", "jit", "fastwire", "autocompile", "keeploaded", "help"
+    );
+
+    private final NucleationSpigotPlugin plugin;
+
+    SpigotCommand(NucleationSpigotPlugin plugin) {
+        this.plugin = plugin;
+    }
+
+    @Override
+    public boolean onCommand(CommandSender sender, Command cmd, String label, String[] args) {
+        if (!sender.hasPermission("nucleation.admin")) {
+            sender.sendMessage(ChatColor.RED + "[Nucleation] You lack permission (nucleation.admin).");
+            return true;
+        }
+        if (args.length == 0) {
+            return cmdStatus(sender, null);
+        }
+        String sub = args[0].toLowerCase(Locale.ROOT);
+        try {
+            return switch (sub) {
+                case "help" -> cmdHelp(sender);
+                case "status" -> cmdStatus(sender, arg(args, 1));
+                case "bind" -> cmdBind(sender, args);
+                case "rebind" -> cmdRebind(sender, arg(args, 1));
+                case "unbind" -> cmdUnbind(sender, arg(args, 1));
+                case "rate" -> cmdRate(sender, args);
+                case "step" -> cmdStep(sender, args);
+                case "warp" -> cmdWarp(sender, args);
+                case "stop" -> cmdStopWarp(sender, arg(args, 1));
+                case "pause" -> cmdPaused(sender, true, arg(args, 1));
+                case "resume" -> cmdPaused(sender, false, arg(args, 1));
+                case "save", "checkpoint" -> cmdCheckpoint(sender, arg(args, 1));
+                case "rewind", "reset" -> cmdRewind(sender, arg(args, 1));
+                case "use" -> cmdUse(sender, args);
+                case "visual" -> cmdVisual(sender, args);
+                case "sync" -> cmdSync(sender, arg(args, 1));
+                case "flush" -> cmdFlush(sender, args);
+                case "budget" -> cmdBudget(sender, args);
+                case "shader" -> cmdShader(sender, args);
+                case "probe" -> cmdProbe(sender, args);
+                case "scope" -> cmdScope(sender, args);
+                case "hud" -> cmdHud(sender, arg(args, 1));
+                case "jit" -> cmdBoolFlag(sender, "Turbo mode", args, (r, v) -> r.setJitEnabled(v));
+                case "fastwire" -> cmdBoolFlag(sender, "Fast-wire", args, (r, v) -> r.setFastWire(v));
+                case "autocompile" -> cmdBoolFlag(sender, "Auto-optimize", args, (r, v) -> r.setAutocompile(v));
+                case "keeploaded" -> cmdBoolFlag(sender, "Chunk keep-loaded", args, (r, v) -> r.setKeepLoaded(v));
+                default -> {
+                    sender.sendMessage(ChatColor.RED + "[Nucleation] Unknown subcommand '" + sub + "'. Run /nuc help.");
+                    yield true;
+                }
+            };
+        } catch (Exception e) {
+            sender.sendMessage(ChatColor.RED + "[Nucleation] Error: " + e.getMessage());
+            return true;
+        }
+    }
+
+    private Player asPlayer(CommandSender s) {
+        return s instanceof Player p ? p : null;
+    }
+
+    private SpigotRegionEngine resolve(CommandSender s, String name) {
+        return SpigotRegionManager.resolveTarget(name, asPlayer(s));
+    }
+
+    private static String arg(String[] args, int idx) {
+        return idx < args.length ? args[idx] : null;
+    }
+
+    private boolean cmdHelp(CommandSender s) {
+        s.sendMessage(ChatColor.AQUA + "" + ChatColor.BOLD + "⚡ Nucleation Quick Guide (Spigot/Paper)");
+        s.sendMessage(ChatColor.GRAY + "  /nuc bind <name> [x1 y1 z1 x2 y2 z2]  - Accelerate WorldEdit selection or box");
+        s.sendMessage(ChatColor.GRAY + "  /nuc rate <1..100000> [region]         - Set speed multiplier (e.g. 10 = 10×)");
+        s.sendMessage(ChatColor.GRAY + "  /nuc warp <ticks|idle> [region]        - Fast-forward in background");
+        s.sendMessage(ChatColor.GRAY + "  /nuc step [ticks] [region]             - Single-step while paused");
+        s.sendMessage(ChatColor.GRAY + "  /nuc save / rewind [region]            - Instant state snapshot & restore");
+        s.sendMessage(ChatColor.GRAY + "  /nuc visual <all|nodust|display|map>   - Visual filter (sim stays 100% exact)");
+        s.sendMessage(ChatColor.GRAY + "  /nuc shader <field|frame|grid|corners|activity|off|pack>");
+        s.sendMessage(ChatColor.GRAY + "  /nuc probe [add <label>|list|remove <ch>|clear] - Unlimited signal probes");
+        s.sendMessage(ChatColor.GRAY + "  /nuc scope [off|trigger <free|ch> [single]|arm] - Floating 64t oscilloscope");
+        s.sendMessage(ChatColor.GRAY + "  /nuc hud                               - Toggle live ActionBar status");
+        return true;
+    }
+
+    private boolean cmdBind(CommandSender sender, String[] args) {
+        String name = args.length >= 2 ? args[1] : "default";
+        Player p = asPlayer(sender);
+        World world;
+        IntBox box;
+        if (args.length >= 8) {
+            world = p != null ? p.getWorld() : Bukkit.getWorlds().get(0);
+            int x1 = Integer.parseInt(args[2]);
+            int y1 = Integer.parseInt(args[3]);
+            int z1 = Integer.parseInt(args[4]);
+            int x2 = Integer.parseInt(args[5]);
+            int y2 = Integer.parseInt(args[6]);
+            int z2 = Integer.parseInt(args[7]);
+            box = IntBox.fromCorners(x1, y1, z1, x2, y2, z2);
+        } else {
+            if (p == null) {
+                sender.sendMessage(ChatColor.RED + "Console must pass coordinates: /nuc bind <name> <x1> <y1> <z1> <x2> <y2> <z2>");
+                return true;
+            }
+            box = WorldEditHook.getSelection(p);
+            if (box == null) {
+                sender.sendMessage(ChatColor.RED + "[Nucleation] Select a region with WorldEdit (//pos1 & //pos2) or pass coordinates.");
+                return true;
+            }
+            world = p.getWorld();
+        }
+        long t0 = System.nanoTime();
+        SpigotRegionEngine r = SpigotRegionManager.bind(plugin, name, world, box);
+        double ms = (System.nanoTime() - t0) / 1e6;
+        sender.sendMessage(ChatColor.GREEN + String.format(
+                Locale.ROOT,
+                "[Nucleation] Bound '%s' (%dx%dx%d = %,d blocks) in %.1f ms (Native: %s).",
+                r.getName(), box.spanX(), box.spanY(), box.spanZ(), box.volume(), ms, NativeTickBridge.getLoadedFrom()
+        ));
+        sendStatusLine(sender, r);
+        return true;
+    }
+
+    private boolean cmdRebind(CommandSender sender, String name) {
+        SpigotRegionEngine r = resolve(sender, name);
+        if (r == null) {
+            sender.sendMessage(ChatColor.RED + "[Nucleation] No matching region found.");
+            return true;
+        }
+        World w = r.getWorld();
+        IntBox box = r.getBox();
+        String rName = r.getName();
+        long oldRate = r.getRate();
+        int oldVis = r.getVisualSkipMask();
+        int oldShader = r.getShaderStyle();
+        SpigotRegionEngine fresh = SpigotRegionManager.bind(plugin, rName, w, box);
+        fresh.setRate(oldRate);
+        fresh.setVisualSkipMask(oldVis);
+        fresh.setShaderStyle(oldShader);
+        SpigotRegionManager.saveRegions(plugin);
+        sender.sendMessage(ChatColor.GREEN + "[Nucleation] Rebound '" + rName + "' from live world blocks.");
+        return true;
+    }
+
+    private boolean cmdUnbind(CommandSender sender, String name) {
+        if ("all".equalsIgnoreCase(name)) {
+            int n = SpigotRegionManager.unbindAll(plugin);
+            sender.sendMessage(ChatColor.GREEN + "[Nucleation] Unbound " + n + " region(s) and returned them to vanilla.");
+            return true;
+        }
+        SpigotRegionEngine r = resolve(sender, name);
+        if (r == null) {
+            sender.sendMessage(ChatColor.RED + "[Nucleation] No matching region found.");
+            return true;
+        }
+        SpigotRegionManager.unbind(plugin, r.getName());
+        sender.sendMessage(ChatColor.GREEN + "[Nucleation] Unbound '" + r.getName() + "' and synced back to vanilla.");
+        return true;
+    }
+
+    private boolean cmdStatus(CommandSender sender, String name) {
+        if (name != null) {
+            SpigotRegionEngine r = SpigotRegionManager.get(name);
+            if (r == null) {
+                sender.sendMessage(ChatColor.RED + "[Nucleation] Unknown region '" + name + "'.");
+                return true;
+            }
+            sendStatusLine(sender, r);
+            return true;
+        }
+        var all = SpigotRegionManager.all();
+        if (all.isEmpty()) {
+            sender.sendMessage(ChatColor.YELLOW + "[Nucleation] No bound regions. Use /nuc bind <name> (or /nuc help).");
+            return true;
+        }
+        for (SpigotRegionEngine r : all) {
+            sendStatusLine(sender, r);
+        }
+        return true;
+    }
+
+    private void sendStatusLine(CommandSender sender, SpigotRegionEngine r) {
+        SpigotRegionEngine.StepStats st = r.getLastStats();
+        ChatColor tc = switch (st.tier()) {
+            case 2 -> ChatColor.AQUA;
+            case 1 -> ChatColor.LIGHT_PURPLE;
+            default -> ChatColor.GOLD;
+        };
+        double simMs = st.elapsedNs() / 1e6;
+        double tps = (st.elapsedNs() > 0 && st.ticksRun() > 0) ? (st.ticksRun() * 1e9 / st.elapsedNs()) : 0.0;
+        String speed = r.isPaused() ? ChatColor.RED + "Paused"
+                : ChatColor.GREEN + (r.getRate() == 1 ? "1× (20 TPS)"
+                        : String.format(Locale.ROOT, "%d× (%,.0f TPS)", r.getRate(), tps > 0 ? tps : r.getRate() * 20.0));
+        String cp = r.hasCheckpoint() ? " • Saved @" + r.getCheckpointTick() : "";
+        sender.sendMessage(tc + "⚡ " + ChatColor.WHITE + ChatColor.BOLD + r.getName()
+                + ChatColor.GRAY + String.format(Locale.ROOT, "  %dx%dx%d • ",
+                        r.getBox().spanX(), r.getBox().spanY(), r.getBox().spanZ())
+                + tc + ChatColor.BOLD + st.modeName()
+                + ChatColor.DARK_GRAY + " • " + speed
+                + ChatColor.GRAY + String.format(Locale.ROOT, " • %.2f ms • Visuals:%s • Shader:%s%s",
+                        simMs, r.describeVisualModeFriendly(), r.getShaderStyleName(), cp));
+
+        if (sender instanceof Player p) {
+            String n = r.getName();
+            ComponentBuilder r1 = new ComponentBuilder("  Speed: ").color(ChatColor.DARK_GRAY);
+            r1.append(btn(r.isPaused() ? "Resume" : "Pause",
+                    (r.isPaused() ? "/nuc resume " : "/nuc pause ") + n,
+                    r.isPaused() ? "Resume ticking" : "Pause ticking",
+                    r.isPaused() ? ChatColor.GREEN : ChatColor.YELLOW));
+            r1.append(" ").append(btn("+1t", "/nuc step 1 " + n, "Step 1 tick", ChatColor.AQUA));
+            r1.append(" ").append(btn("+10t", "/nuc step 10 " + n, "Step 10 ticks", ChatColor.AQUA));
+            r1.append(" ").append(btn("1×", "/nuc rate 1 " + n, "Vanilla speed", ChatColor.WHITE));
+            r1.append(" ").append(btn("10×", "/nuc rate 10 " + n, "10× speed", ChatColor.WHITE));
+            r1.append(" ").append(btn("100×", "/nuc rate 100 " + n, "100× speed", ChatColor.WHITE));
+            r1.append(" ").append(btn("Warp 1k", "/nuc warp 1000 " + n, "Fast-forward 1,000 ticks", ChatColor.LIGHT_PURPLE));
+            p.spigot().sendMessage(r1.create());
+
+            String nextVis = switch (r.describeVisualMode()) {
+                case "all" -> "nodust";
+                case "nodust" -> "display";
+                case "display" -> "map";
+                default -> "all";
+            };
+            String nextShader = switch (r.getShaderStyle()) {
+                case SpigotPackServer.STYLE_FIELD -> "frame";
+                case SpigotPackServer.STYLE_FRAME -> "grid";
+                case SpigotPackServer.STYLE_GRID -> "corners";
+                case SpigotPackServer.STYLE_CORNERS -> "off";
+                default -> "field";
+            };
+            ComponentBuilder r2 = new ComponentBuilder("  Tools: ").color(ChatColor.DARK_GRAY);
+            r2.append(btn("Save", "/nuc save " + n, "Save state checkpoint", ChatColor.GREEN));
+            r2.append(" ").append(btn("Rewind", "/nuc rewind " + n, "Restore last checkpoint", ChatColor.GOLD));
+            r2.append(" ").append(btn("Visuals:" + r.describeVisualModeFriendly(), "/nuc visual " + nextVis + " " + n, "Cycle visual filter", ChatColor.AQUA));
+            r2.append(" ").append(btn("Shader:" + r.getShaderStyleName(), "/nuc shader " + nextShader + " " + n, "Cycle region shader", ChatColor.AQUA));
+            r2.append(" ").append(btn(r.getProbeCount() > 0 ? "Probes:" + r.getProbeCount() : "Probe",
+                    r.getProbeCount() > 0 ? "/nuc probe list " + n : "/nuc probe", "Multimeter probes", ChatColor.LIGHT_PURPLE));
+            r2.append(" ").append(btn(r.isScopeVisible() ? "Scope:on" : "Scope",
+                    r.isScopeVisible() ? "/nuc scope off " + n : "/nuc scope " + n, "Toggle 64t oscilloscope",
+                    r.isScopeVisible() ? ChatColor.GREEN : ChatColor.AQUA));
+            r2.append(" ").append(btn("HUD", "/nuc hud", "Toggle ActionBar HUD", ChatColor.YELLOW));
+            r2.append(" ").append(btn("Unbind", "/nuc unbind " + n, "Return region to vanilla", ChatColor.RED));
+            p.spigot().sendMessage(r2.create());
+        }
+    }
+
+    private static TextComponent btn(String label, String command, String hover, ChatColor color) {
+        TextComponent tc = new TextComponent("[" + label + "]");
+        tc.setColor(color);
+        tc.setBold(true);
+        tc.setClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, command));
+        tc.setHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT, new Text(hover)));
+        return tc;
+    }
+
+    private boolean cmdRate(CommandSender s, String[] args) {
+        if (args.length < 2) {
+            s.sendMessage(ChatColor.RED + "Usage: /nuc rate <ticksPerServerTick> [region]");
+            return true;
+        }
+        long rate = Long.parseLong(args[1]);
+        SpigotRegionEngine r = resolve(s, arg(args, 2));
+        if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+        r.setRate(rate);
+        SpigotRegionManager.saveRegions(plugin);
+        s.sendMessage(ChatColor.GREEN + String.format(Locale.ROOT, "[Nucleation] '%s' speed set to %d× (target %,d TPS).", r.getName(), rate, rate * 20L));
+        return true;
+    }
+
+    private boolean cmdStep(CommandSender s, String[] args) {
+        long ticks = args.length >= 2 ? Long.parseLong(args[1]) : 1L;
+        SpigotRegionEngine r = resolve(s, arg(args, 2));
+        if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+        SpigotRegionEngine.StepStats st = r.stepWhilePaused(ticks);
+        s.sendMessage(ChatColor.AQUA + String.format(Locale.ROOT,
+                "[Nucleation] Stepped '%s' by %,d tick(s) (tick %,d • %s • %d updates, paused).",
+                r.getName(), st.ticksRun(), st.totalTicks(), st.modeName(), r.getLastBlockDeltas()));
+        return true;
+    }
+
+    private boolean cmdWarp(CommandSender s, String[] args) {
+        if (args.length < 2) {
+            s.sendMessage(ChatColor.RED + "Usage: /nuc warp <ticks|idle> [maxTicks] [region]");
+            return true;
+        }
+        boolean quiescent = "idle".equalsIgnoreCase(args[1]) || "quiescent".equalsIgnoreCase(args[1]);
+        long ticks;
+        String regionName;
+        if (quiescent) {
+            if (args.length >= 3 && isLong(args[2])) {
+                ticks = Long.parseLong(args[2]);
+                regionName = arg(args, 3);
+            } else {
+                ticks = 100_000L;
+                regionName = arg(args, 2);
+            }
+        } else {
+            ticks = Long.parseLong(args[1]);
+            regionName = arg(args, 2);
+        }
+        SpigotRegionEngine r = resolve(s, regionName);
+        if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+        long maxWarp = plugin.getPluginConfig().maxWarpTicks;
+        if (ticks > maxWarp) {
+            s.sendMessage(ChatColor.RED + "[Nucleation] Exceeds max-warp-ticks (" + maxWarp + ").");
+            return true;
+        }
+        r.startAsyncWarp(ticks, quiescent, msg -> s.sendMessage(ChatColor.LIGHT_PURPLE + msg));
+        s.sendMessage(ChatColor.LIGHT_PURPLE + String.format(Locale.ROOT,
+                "[Nucleation] Warping '%s' for up to %,d ticks%s (/nuc stop to cancel).",
+                r.getName(), ticks, quiescent ? " until settled" : ""));
+        return true;
+    }
+
+    private boolean cmdStopWarp(CommandSender s, String name) {
+        SpigotRegionEngine r = resolve(s, name);
+        if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+        if (r.cancelWarp()) s.sendMessage(ChatColor.YELLOW + "[Nucleation] Cancelled active warp on '" + r.getName() + "'.");
+        else s.sendMessage(ChatColor.GRAY + "[Nucleation] No active warp on '" + r.getName() + "'.");
+        return true;
+    }
+
+    private boolean cmdPaused(CommandSender s, boolean paused, String name) {
+        SpigotRegionEngine r = resolve(s, name);
+        if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+        r.setPaused(paused);
+        SpigotRegionManager.saveRegions(plugin);
+        s.sendMessage(ChatColor.YELLOW + "[Nucleation] Region '" + r.getName() + "' " + (paused ? "paused." : "resumed."));
+        return true;
+    }
+
+    private boolean cmdCheckpoint(CommandSender s, String name) {
+        SpigotRegionEngine r = resolve(s, name);
+        if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+        long t0 = System.nanoTime();
+        long tick = r.saveCheckpoint();
+        s.sendMessage(ChatColor.GREEN + String.format(Locale.ROOT,
+                "[Nucleation] Saved checkpoint on '%s' at tick %,d (%.2f ms).", r.getName(), tick, (System.nanoTime() - t0) / 1e6));
+        return true;
+    }
+
+    private boolean cmdRewind(CommandSender s, String name) {
+        SpigotRegionEngine r = resolve(s, name);
+        if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+        long t0 = System.nanoTime();
+        long tick = r.rewindCheckpoint();
+        s.sendMessage(ChatColor.GOLD + String.format(Locale.ROOT,
+                "[Nucleation] Rewound '%s' back to tick %,d in %.1f ms (%d blocks restored).",
+                r.getName(), tick, (System.nanoTime() - t0) / 1e6, r.getLastBlockDeltas()));
+        return true;
+    }
+
+    private boolean cmdUse(CommandSender s, String[] args) {
+        if (args.length < 4) {
+            s.sendMessage(ChatColor.RED + "Usage: /nuc use <x> <y> <z>");
+            return true;
+        }
+        World w = asPlayer(s) != null ? asPlayer(s).getWorld() : Bukkit.getWorlds().get(0);
+        int x = Integer.parseInt(args[1]);
+        int y = Integer.parseInt(args[2]);
+        int z = Integer.parseInt(args[3]);
+        SpigotRegionEngine r = SpigotRegionManager.findContaining(w, x, y, z);
+        if (r == null) {
+            s.sendMessage(ChatColor.RED + "[Nucleation] Block at " + x + "," + y + "," + z + " is not inside any bound region.");
+            return true;
+        }
+        r.onPlayerUseBlock(w, w.getBlockAt(x, y, z));
+        s.sendMessage(ChatColor.GREEN + "[Nucleation] Triggered block at " + x + "," + y + "," + z + " on '" + r.getName() + "'.");
+        return true;
+    }
+
+    private boolean cmdVisual(CommandSender s, String[] args) {
+        if (args.length < 2) {
+            s.sendMessage(ChatColor.RED + "Usage: /nuc visual <all|nodust|display|map> [region]");
+            return true;
+        }
+        String mode = args[1].toLowerCase(Locale.ROOT);
+        int mask = switch (mode) {
+            case "all" -> NativeTickBridge.VISUAL_PRESET_ALL;
+            case "nodust" -> NativeTickBridge.VISUAL_PRESET_NODUST;
+            case "display" -> NativeTickBridge.VISUAL_PRESET_DISPLAY;
+            case "map" -> NativeTickBridge.VISUAL_PRESET_MAP;
+            default -> -1;
+        };
+        if (mask < 0) {
+            s.sendMessage(ChatColor.RED + "[Nucleation] Valid visual presets: all, nodust, display, map.");
+            return true;
+        }
+        SpigotRegionEngine r = resolve(s, arg(args, 2));
+        if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+        r.setVisualSkipMask(mask);
+        SpigotRegionManager.saveRegions(plugin);
+        s.sendMessage(ChatColor.AQUA + "[Nucleation] Region '" + r.getName() + "' visuals set to '" + mode + "'.");
+        return true;
+    }
+
+    private boolean cmdSync(CommandSender s, String name) {
+        SpigotRegionEngine r = resolve(s, name);
+        if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+        long t0 = System.nanoTime();
+        int n = r.forceSync();
+        s.sendMessage(ChatColor.GREEN + String.format(Locale.ROOT,
+                "[Nucleation] Synced '%s': flushed %,d block(s) in %.2f ms.", r.getName(), n, (System.nanoTime() - t0) / 1e6));
+        return true;
+    }
+
+    private boolean cmdFlush(CommandSender s, String[] args) {
+        if (args.length < 2) { s.sendMessage(ChatColor.RED + "Usage: /nuc flush <interval> [region]"); return true; }
+        SpigotRegionEngine r = resolve(s, arg(args, 2));
+        if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+        int iv = Integer.parseInt(args[1]);
+        r.setFlushInterval(iv);
+        SpigotRegionManager.saveRegions(plugin);
+        s.sendMessage(ChatColor.GREEN + "[Nucleation] Flush interval on '" + r.getName() + "' set to every " + iv + " tick(s).");
+        return true;
+    }
+
+    private boolean cmdBudget(CommandSender s, String[] args) {
+        if (args.length < 2) { s.sendMessage(ChatColor.RED + "Usage: /nuc budget <ms> [region]"); return true; }
+        SpigotRegionEngine r = resolve(s, arg(args, 2));
+        if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+        int ms = Integer.parseInt(args[1]);
+        r.setFlushBudgetMs(ms);
+        SpigotRegionManager.saveRegions(plugin);
+        s.sendMessage(ChatColor.GREEN + "[Nucleation] Flush budget on '" + r.getName() + "' set to " + (ms == 0 ? "unlimited" : ms + " ms/tick") + ".");
+        return true;
+    }
+
+    private boolean cmdShader(CommandSender s, String[] args) {
+        if (args.length < 2) {
+            s.sendMessage(ChatColor.RED + "Usage: /nuc shader <field|frame|grid|corners|activity|off|pack> [region]");
+            return true;
+        }
+        String mode = args[1].toLowerCase(Locale.ROOT);
+        if ("pack".equals(mode)) {
+            Player p = asPlayer(s);
+            if (p == null) { s.sendMessage(ChatColor.RED + "Players only."); return true; }
+            if (!SpigotPackServer.isReady()) { s.sendMessage(ChatColor.RED + "[Nucleation] Shader pack HTTP server is not running."); return true; }
+            SpigotPackServer.pushToPlayer(p);
+            s.sendMessage(ChatColor.AQUA + "[Nucleation] Pushed shader pack (" + SpigotPackServer.getPackUrl() + ").");
+            return true;
+        }
+        if ("activity".equals(mode)) {
+            Boolean explicit = null;
+            String regName = arg(args, 2);
+            if ("true".equalsIgnoreCase(regName) || "false".equalsIgnoreCase(regName)) {
+                explicit = Boolean.parseBoolean(regName);
+                regName = arg(args, 3);
+            }
+            SpigotRegionEngine r = resolve(s, regName);
+            if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+            boolean next = explicit != null ? explicit : !r.isShaderActivityEnabled();
+            r.setShaderActivityEnabled(next);
+            SpigotRegionManager.saveRegions(plugin);
+            s.sendMessage(ChatColor.AQUA + "[Nucleation] Activity highlight on '" + r.getName() + "' " + (next ? "enabled." : "disabled."));
+            return true;
+        }
+        int style = switch (mode) {
+            case "field" -> SpigotPackServer.STYLE_FIELD;
+            case "frame" -> SpigotPackServer.STYLE_FRAME;
+            case "grid" -> SpigotPackServer.STYLE_GRID;
+            case "corners" -> SpigotPackServer.STYLE_CORNERS;
+            case "off" -> SpigotPackServer.STYLE_OFF;
+            default -> -1;
+        };
+        if (style < 0) { s.sendMessage(ChatColor.RED + "[Nucleation] Unknown shader style '" + mode + "'."); return true; }
+        SpigotRegionEngine r = resolve(s, arg(args, 2));
+        if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+        r.setShaderStyle(style);
+        SpigotRegionManager.saveRegions(plugin);
+        s.sendMessage(ChatColor.AQUA + "[Nucleation] Shader on '" + r.getName() + "' set to '" + r.getShaderStyleName() + "'.");
+        return true;
+    }
+
+    private boolean cmdProbe(CommandSender s, String[] args) {
+        if (args.length == 1) {
+            return probeLookingAt(s, null);
+        }
+        String sub = args[1].toLowerCase(Locale.ROOT);
+        if ("list".equals(sub)) {
+            return probeList(s, arg(args, 2));
+        }
+        if ("clear".equals(sub)) {
+            SpigotRegionEngine r = resolve(s, arg(args, 2));
+            if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+            r.clearProbes();
+            s.sendMessage(ChatColor.GREEN + "[Nucleation] Cleared all probes on '" + r.getName() + "'.");
+            return true;
+        }
+        if ("remove".equals(sub)) {
+            if (args.length < 3) { s.sendMessage(ChatColor.RED + "Usage: /nuc probe remove <channel> [region]"); return true; }
+            int ch = Integer.parseInt(args[2]);
+            SpigotRegionEngine r = resolve(s, arg(args, 3));
+            if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+            if (r.removeProbe(r.getWorld(), ch)) s.sendMessage(ChatColor.GREEN + "[Nucleation] Removed CH" + ch + " from '" + r.getName() + "'.");
+            else s.sendMessage(ChatColor.RED + "[Nucleation] No probe CH" + ch + " on '" + r.getName() + "'.");
+            return true;
+        }
+        if ("add".equals(sub)) {
+            if (args.length < 3) { s.sendMessage(ChatColor.RED + "Usage: /nuc probe add <label> [x y z]"); return true; }
+            String label = args[2];
+            if (args.length >= 6) {
+                World w = asPlayer(s) != null ? asPlayer(s).getWorld() : Bukkit.getWorlds().get(0);
+                return probeAtPos(s, w, Integer.parseInt(args[3]), Integer.parseInt(args[4]), Integer.parseInt(args[5]), label);
+            }
+            return probeLookingAt(s, label);
+        }
+        if (args.length >= 4 && isLong(args[1])) {
+            World w = asPlayer(s) != null ? asPlayer(s).getWorld() : Bukkit.getWorlds().get(0);
+            return probeAtPos(s, w, Integer.parseInt(args[1]), Integer.parseInt(args[2]), Integer.parseInt(args[3]), null);
+        }
+        return probeLookingAt(s, args[1]);
+    }
+
+    private boolean probeLookingAt(CommandSender s, String explicitLabel) {
+        Player p = asPlayer(s);
+        if (p == null) {
+            s.sendMessage(ChatColor.RED + "Console must specify coords: /nuc probe add <label> <x> <y> <z>");
+            return true;
+        }
+        Block target = p.getTargetBlockExact(24);
+        if (target == null) {
+            s.sendMessage(ChatColor.RED + "[Nucleation] Look at a block inside a bound region (within 24 blocks) and run /nuc probe.");
+            return true;
+        }
+        return probeAtPos(s, target.getWorld(), target.getX(), target.getY(), target.getZ(), explicitLabel);
+    }
+
+    private boolean probeAtPos(CommandSender s, World world, int x, int y, int z, String explicitLabel) {
+        SpigotRegionEngine r = SpigotRegionManager.findContaining(world, x, y, z);
+        if (r == null) {
+            s.sendMessage(ChatColor.RED + "[Nucleation] Block at " + x + ", " + y + ", " + z + " is not inside any bound region.");
+            return true;
+        }
+        String label = explicitLabel;
+        if (label == null || label.isBlank()) {
+            String key = world.getBlockAt(x, y, z).getType().getKey().getKey();
+            label = switch (key) {
+                case "redstone_wire" -> "wire";
+                case "redstone_torch", "redstone_wall_torch" -> "torch";
+                case "redstone_lamp" -> "lamp";
+                case "sticky_piston" -> "spiston";
+                case "comparator" -> "comp";
+                case "repeater" -> "rep";
+                case "observer" -> "obs";
+                default -> key.length() > 12 ? key.substring(0, 12) : key;
+            };
+        }
+        int chId = r.addProbe(world, x, y, z, label);
+        ChatColor cc = SpigotProbeScopeOverlay.channelChatColor(chId);
+        if (s instanceof Player p) {
+            String n = r.getName();
+            ComponentBuilder cb = new ComponentBuilder("⚡ ").color(ChatColor.AQUA)
+                    .append("CH" + chId + " " + label).color(cc).bold(true)
+                    .append(" attached at " + x + "," + y + "," + z + " on '" + n + "'  ").color(ChatColor.GRAY).bold(false)
+                    .append(btn("Scope", "/nuc scope " + n, "Place floating oscilloscope", ChatColor.AQUA))
+                    .append(" ")
+                    .append(btn("Trig", "/nuc scope trigger " + chId + " single " + n, "Single-shot trigger on CH" + chId, ChatColor.YELLOW))
+                    .append(" ")
+                    .append(btn("List", "/nuc probe list " + n, "Show multimeter table", ChatColor.GREEN));
+            p.spigot().sendMessage(cb.create());
+        } else {
+            s.sendMessage("⚡ CH" + chId + " " + label + " attached at " + x + "," + y + "," + z + " on '" + r.getName() + "'");
+        }
+        return true;
+    }
+
+    private boolean probeList(CommandSender s, String name) {
+        SpigotRegionEngine r = resolve(s, name);
+        if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+        int[] packed = r.fetchProbesPacked();
+        int count = packed.length >= SpigotProbeScopeOverlay.PACKED_HEADER_LEN ? packed[0] : 0;
+        if (count == 0) {
+            s.sendMessage(ChatColor.YELLOW + "[Nucleation] No probes on '" + r.getName() + "'. Look at a block and run /nuc probe.");
+            return true;
+        }
+        int trigCh = packed[1], trigFlags = packed[3];
+        boolean armed = (trigFlags & 1) != 0, single = (trigFlags & 2) != 0, frozen = (trigFlags & 4) != 0;
+        String trigLabel = trigCh == 0 ? "Free"
+                : "CH" + trigCh + (frozen ? " (FROZEN)" : (armed ? (single ? " (SINGLE)" : " (ARMED)") : " (HOLD)"));
+        s.sendMessage(ChatColor.AQUA + "" + ChatColor.BOLD + "⚡ Probes on " + ChatColor.WHITE + ChatColor.BOLD + r.getName()
+                + ChatColor.GRAY + " (" + count + " ch • Trigger: " + trigLabel + ")");
+
+        int ox = r.getBox().minX(), oy = r.getBox().minY(), oz = r.getBox().minZ();
+        final String sparks = "▁▂▃▄▅▆▇█";
+        for (int i = 0; i < count; i++) {
+            int base = SpigotProbeScopeOverlay.PACKED_HEADER_LEN + i * SpigotProbeScopeOverlay.PACKED_CHANNEL_STRIDE;
+            if (base + SpigotProbeScopeOverlay.PACKED_CHANNEL_STRIDE > packed.length) break;
+            int chId = packed[base];
+            int wx = ox + packed[base + 1], wy = oy + packed[base + 2], wz = oz + packed[base + 3];
+            int cur = packed[base + 4], edges = packed[base + 7], period = packed[base + 8], pulse = packed[base + 9], dutyX10 = packed[base + 10];
+            StringBuilder spark = new StringBuilder(16);
+            int end = base + SpigotProbeScopeOverlay.PACKED_CHANNEL_STRIDE;
+            for (int k = end - 16; k < end; k++) {
+                int v = Math.max(0, Math.min(15, packed[k]));
+                spark.append(sparks.charAt((v * 7) / 15));
+            }
+            String freq = period > 0 ? String.format(Locale.ROOT, "%.1fHz", 20.0 / period)
+                    : (edges > 0 ? edges + "↑" : "DC");
+            ChatColor cc = SpigotProbeScopeOverlay.channelChatColor(chId);
+            s.sendMessage(cc + "" + ChatColor.BOLD + String.format(Locale.ROOT, "  CH%-2d ", chId)
+                    + ChatColor.WHITE + String.format(Locale.ROOT, "%-10s ", r.getProbeLabel(chId))
+                    + (cur > 0 ? ChatColor.GREEN : ChatColor.DARK_GRAY) + ChatColor.BOLD + String.format(Locale.ROOT, "val=%2d ", cur)
+                    + cc + spark
+                    + ChatColor.GRAY + String.format(Locale.ROOT, " %s pw=%dt %.0f%% (%d,%d,%d)",
+                    freq, pulse, dutyX10 / 10.0, wx, wy, wz));
+        }
+        return true;
+    }
+
+    private boolean cmdScope(CommandSender s, String[] args) {
+        if (args.length >= 2 && "off".equalsIgnoreCase(args[1])) {
+            SpigotRegionEngine r = resolve(s, arg(args, 2));
+            if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+            r.hideScope();
+            s.sendMessage(ChatColor.YELLOW + "[Nucleation] Hidden oscilloscope for '" + r.getName() + "' (probe pins stay active).");
+            return true;
+        }
+        if (args.length >= 2 && "arm".equalsIgnoreCase(args[1])) {
+            SpigotRegionEngine r = resolve(s, arg(args, 2));
+            if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+            r.rearmProbeTrigger(r.getWorld());
+            s.sendMessage(ChatColor.GREEN + "[Nucleation] Re-armed scope trigger on '" + r.getName() + "'.");
+            return true;
+        }
+        if (args.length >= 2 && "trigger".equalsIgnoreCase(args[1])) {
+            if (args.length < 3) { s.sendMessage(ChatColor.RED + "Usage: /nuc scope trigger <free|channel> [single] [region]"); return true; }
+            if ("free".equalsIgnoreCase(args[2])) {
+                SpigotRegionEngine r = resolve(s, arg(args, 3));
+                if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+                r.setProbeTrigger(r.getWorld(), 0, false);
+                s.sendMessage(ChatColor.AQUA + "[Nucleation] Scope on '" + r.getName() + "' set to Free-Run.");
+                return true;
+            }
+            int ch = Integer.parseInt(args[2]);
+            boolean single = args.length >= 4 && "single".equalsIgnoreCase(args[3]);
+            String regName = single ? arg(args, 4) : arg(args, 3);
+            SpigotRegionEngine r = resolve(s, regName);
+            if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+            r.setProbeTrigger(r.getWorld(), ch, single);
+            s.sendMessage(ChatColor.GREEN + "[Nucleation] Scope on '" + r.getName() + "' armed for "
+                    + (single ? "single-shot " : "auto ") + "rising-edge trigger on CH" + ch + ".");
+            return true;
+        }
+        // Console / explicit coordinates: /nuc scope <x> <y> <z> <yaw> [region]
+        if (args.length >= 5 && isLong(args[1])) {
+            double x = Double.parseDouble(args[1]);
+            double y = Double.parseDouble(args[2]);
+            double z = Double.parseDouble(args[3]);
+            float yaw = Float.parseFloat(args[4]);
+            SpigotRegionEngine r = resolve(s, arg(args, 5));
+            if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+            r.placeScope(r.getWorld(), x, y, z, yaw);
+            s.sendMessage(ChatColor.AQUA + "[Nucleation] Placed floating 64-tick oscilloscope for '" + r.getName() + "' (" + r.getProbeCount() + " ch).");
+            return true;
+        }
+        Player p = asPlayer(s);
+        if (p == null) {
+            s.sendMessage(ChatColor.RED + "Console must specify coords: /nuc scope <x> <y> <z> <yaw> [region]");
+            return true;
+        }
+        SpigotRegionEngine r = resolve(s, arg(args, 1));
+        if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+        Location eye = p.getEyeLocation();
+        float yaw = eye.getYaw();
+        double rad = Math.toRadians(yaw);
+        double sx = eye.getX() - Math.sin(rad) * 3.6;
+        double sy = eye.getY();
+        double sz = eye.getZ() + Math.cos(rad) * 3.6;
+        r.placeScope(r.getWorld(), sx, sy, sz, yaw);
+        String hint = r.getProbeCount() == 0
+                ? " Look at blocks and run /nuc probe to add unlimited channels!"
+                : " Showing " + r.getProbeCount() + " live channel(s).";
+        s.sendMessage(ChatColor.AQUA + "[Nucleation] Placed floating 64-tick oscilloscope for '" + r.getName() + "'." + hint);
+        return true;
+    }
+
+    private boolean cmdHud(CommandSender s, String explicit) {
+        Player p = asPlayer(s);
+        if (p == null) { s.sendMessage(ChatColor.RED + "Players only."); return true; }
+        boolean now;
+        if (explicit == null) now = SpigotRegionManager.toggleHud(p.getUniqueId());
+        else {
+            now = Boolean.parseBoolean(explicit);
+            SpigotRegionManager.setHud(p.getUniqueId(), now);
+        }
+        s.sendMessage(ChatColor.AQUA + "[Nucleation] Live ActionBar HUD " + (now ? "enabled." : "disabled."));
+        return true;
+    }
+
+    private boolean cmdBoolFlag(CommandSender s, String label, String[] args, java.util.function.BiConsumer<SpigotRegionEngine, Boolean> fn) {
+        if (args.length < 2) { s.sendMessage(ChatColor.RED + "Usage: /nuc " + args[0] + " <true|false> [region]"); return true; }
+        boolean val = Boolean.parseBoolean(args[1]);
+        SpigotRegionEngine r = resolve(s, arg(args, 2));
+        if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+        fn.accept(r, val);
+        SpigotRegionManager.saveRegions(plugin);
+        s.sendMessage(ChatColor.GREEN + "[Nucleation] " + label + " on '" + r.getName() + "' " + (val ? "enabled." : "disabled."));
+        return true;
+    }
+
+    private static boolean isLong(String s) {
+        try { Long.parseLong(s); return true; } catch (NumberFormatException e) { return false; }
+    }
+
+    @Override
+    public List<String> onTabComplete(CommandSender sender, Command cmd, String alias, String[] args) {
+        if (args.length == 1) {
+            return prefixFilter(ROOT_SUBS, args[0]);
+        }
+        String sub = args[0].toLowerCase(Locale.ROOT);
+        if (args.length == 2) {
+            return switch (sub) {
+                case "visual" -> prefixFilter(List.of("all", "nodust", "display", "map"), args[1]);
+                case "shader" -> prefixFilter(List.of("field", "frame", "grid", "corners", "activity", "off", "pack"), args[1]);
+                case "probe" -> prefixFilter(List.of("add", "list", "remove", "clear"), args[1]);
+                case "scope" -> prefixFilter(List.of("off", "trigger", "arm"), args[1]);
+                case "warp" -> prefixFilter(List.of("idle", "100", "1000", "10000"), args[1]);
+                case "jit", "fastwire", "autocompile", "keeploaded", "hud" -> prefixFilter(List.of("true", "false"), args[1]);
+                default -> prefixFilter(SpigotRegionManager.names(), args[1]);
+            };
+        }
+        return prefixFilter(SpigotRegionManager.names(), args[args.length - 1]);
+    }
+
+    private static List<String> prefixFilter(List<String> options, String prefix) {
+        String p = prefix.toLowerCase(Locale.ROOT);
+        List<String> out = new ArrayList<>();
+        for (String o : options) {
+            if (o.toLowerCase(Locale.ROOT).startsWith(p)) out.add(o);
+        }
+        return out;
+    }
+}
