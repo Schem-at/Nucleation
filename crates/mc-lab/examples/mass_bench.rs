@@ -8,6 +8,8 @@ use std::hint::black_box;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
+#[cfg(feature = "jit")]
+use mc_lab::{eval_genomes_jit_simd256_parallel, eval_genomes_jit_simd_parallel};
 use mc_lab::{
     eval_genomes_simd_parallel, execute_scenario, Action, Baseline, CheckSet, EvolutionConfig,
     EvolutionEngine, FnCheck, GeneSpace, Genome, ItemConservation, MassFuzzer, MustSettle,
@@ -354,56 +356,148 @@ fn main() {
         })
         .collect();
 
-    // Multi-core 256-lane combinational sweep (512 rounds = 536.87M vectors, black_box guarded)
+    // Multi-core & single-core 256-lane combinational sweep (512 rounds = 536.87M vectors)
     let rounds = 512usize;
-    let t_comb = Instant::now();
-    let checksum = AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        for tid in 0..hw_threads {
-            let batches = &comb_batches;
-            let circ = &circuit;
-            let chk = &checksum;
-            scope.spawn(move || {
-                let mut scratch = Vec::new();
-                let mut out_buf = vec![[0u64; 4]; circ.num_outputs()];
-                let mut acc = 0u64;
-                for r in 0..rounds {
-                    let start = (tid * batches.len()) / hw_threads;
-                    let end = ((tid + 1) * batches.len()) / hw_threads;
-                    for b in &batches[start..end] {
-                        let _ = circ.eval_combinational_256_with_scratch(
-                            black_box(b),
-                            &mut out_buf,
-                            &mut scratch,
-                        );
-                        acc = acc.wrapping_add(
-                            black_box(out_buf[0][0]) ^ (r as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
-                        );
-                    }
-                }
-                chk.fetch_add(acc as usize, Ordering::Relaxed);
-            });
-        }
-    });
-    let comb_secs = t_comb.elapsed().as_secs_f64();
     let total_comb_evals = (comb_batches_per_iter * 256 * rounds) as f64;
     let total_gate_evals = total_comb_evals * (circuit.node_count() as f64);
+
+    let run_comb_interp = |threads: usize| -> (f64, usize) {
+        let t_comb = Instant::now();
+        let checksum = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for tid in 0..threads {
+                let batches = &comb_batches;
+                let circ = &circuit;
+                let chk = &checksum;
+                scope.spawn(move || {
+                    let mut scratch = Vec::new();
+                    let mut out_buf = vec![[0u64; 4]; circ.num_outputs()];
+                    let mut acc = 0u64;
+                    let start = (tid * batches.len()) / threads;
+                    let end = ((tid + 1) * batches.len()) / threads;
+                    for r in 0..rounds {
+                        for b in &batches[start..end] {
+                            let _ = circ.eval_combinational_256_with_scratch(
+                                black_box(b),
+                                &mut out_buf,
+                                &mut scratch,
+                            );
+                            acc = acc.wrapping_add(
+                                black_box(out_buf[0][0])
+                                    ^ (r as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                            );
+                        }
+                    }
+                    chk.fetch_add(acc as usize, Ordering::Relaxed);
+                });
+            }
+        });
+        (t_comb.elapsed().as_secs_f64(), checksum.load(Ordering::Relaxed))
+    };
+
+    let (comb_1c_secs, comb_1c_chk) = run_comb_interp(1);
+    let (comb_secs, comb_chk) = run_comb_interp(hw_threads);
     println!(
-        "  Combinational 256-lane SIMD ({:.2}M vectors in {:.2} ms, chk={:#x}):",
-        total_comb_evals / 1e6,
-        comb_secs * 1000.0,
-        checksum.load(Ordering::Relaxed) & 0xFFFF
+        "  [Interp] Combinational 256-lane SIMD ({:.2}M vectors):",
+        total_comb_evals / 1e6
     );
     println!(
-        "    -> {:.2}M circuit-evals/s ({:.2}B gate-evals/s across {} cores)",
+        "    1-core  : {:.2} ms | {:.2}M circuit-evals/s ({:.2}B gate-evals/s) chk={:#x}",
+        comb_1c_secs * 1000.0,
+        total_comb_evals / comb_1c_secs / 1e6,
+        total_gate_evals / comb_1c_secs / 1e9,
+        comb_1c_chk & 0xFFFF
+    );
+    println!(
+        "    {hw_threads}-core : {:.2} ms | {:.2}M circuit-evals/s ({:.2}B gate-evals/s) chk={:#x}",
+        comb_secs * 1000.0,
         total_comb_evals / comb_secs / 1e6,
         total_gate_evals / comb_secs / 1e9,
-        hw_threads
+        comb_chk & 0xFFFF
     );
 
-    // 2b. Sequential 64-lane mutated-variant evaluation throughput
-    let num_variants = 262_144usize; // 4,096 batches of 64 distinct mutated genomes!
+    #[cfg(feature = "jit")]
+    let jit_circuit = {
+        let t_compile = Instant::now();
+        let jit = circuit.compile_jit().expect("compile JitSimdCircuit");
+        println!(
+            "  [JIT] Compiled native Cranelift SIMD kernels ({} bytes in {:.2} ms)",
+            jit.code_bytes(),
+            t_compile.elapsed().as_secs_f64() * 1000.0
+        );
+
+        let n_in = circuit.num_inputs();
+        let n_out = circuit.num_outputs();
+        let flat_in: Vec<[u64; 4]> = comb_batches.iter().flatten().copied().collect();
+
+        let run_comb_jit = |threads: usize| -> (f64, usize) {
+            let t_jit = Instant::now();
+            let checksum = AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                for tid in 0..threads {
+                    let start = (tid * comb_batches_per_iter) / threads;
+                    let end = ((tid + 1) * comb_batches_per_iter) / threads;
+                    let blocks = end - start;
+                    let in_slice = &flat_in[start * n_in..end * n_in];
+                    let jit_ref = &jit;
+                    let chk = &checksum;
+                    scope.spawn(move || {
+                        let mut out_flat = vec![[0u64; 4]; blocks * n_out];
+                        let mut acc = 0u64;
+                        for r in 0..rounds {
+                            let _ = jit_ref.eval_combinational_256_flat(
+                                black_box(in_slice),
+                                &mut out_flat,
+                                blocks,
+                            );
+                            let r_mix = (r as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                            for b in 0..blocks {
+                                acc = acc.wrapping_add(black_box(out_flat[b * n_out][0]) ^ r_mix);
+                            }
+                        }
+                        chk.fetch_add(acc as usize, Ordering::Relaxed);
+                    });
+                }
+            });
+            (t_jit.elapsed().as_secs_f64(), checksum.load(Ordering::Relaxed))
+        };
+
+        let (jit_comb_1c_secs, jit_comb_1c_chk) = run_comb_jit(1);
+        let (jit_comb_secs, jit_comb_chk) = run_comb_jit(hw_threads);
+        assert_eq!(
+            jit_comb_1c_chk, comb_1c_chk,
+            "JIT 1-core combinational checksum must match interpreter bit-for-bit"
+        );
+        assert_eq!(
+            jit_comb_chk, comb_chk,
+            "JIT multi-core combinational checksum must match interpreter bit-for-bit"
+        );
+        println!(
+            "  [JIT]    Combinational 256-lane Cranelift NEON/SSE2 ({:.2}M vectors, bit-exact chk={:#x}):",
+            total_comb_evals / 1e6,
+            jit_comb_chk & 0xFFFF
+        );
+        println!(
+            "    1-core  : {:.2} ms | {:.2}M circuit-evals/s ({:.2}B gate-evals/s) -> {:.2}x vs Interp",
+            jit_comb_1c_secs * 1000.0,
+            total_comb_evals / jit_comb_1c_secs / 1e6,
+            total_gate_evals / jit_comb_1c_secs / 1e9,
+            comb_1c_secs / jit_comb_1c_secs
+        );
+        println!(
+            "    {hw_threads}-core : {:.2} ms | {:.2}M circuit-evals/s ({:.2}B gate-evals/s) -> {:.2}x vs Interp",
+            jit_comb_secs * 1000.0,
+            total_comb_evals / jit_comb_secs / 1e6,
+            total_gate_evals / jit_comb_secs / 1e9,
+            comb_secs / jit_comb_secs
+        );
+        jit
+    };
+
+    // 2b. Sequential 64-lane & 256-lane mutated-variant evaluation throughput
+    let num_variants = 262_144usize; // 4,096 batches of 64 (or 1,024 batches of 256) mutated genomes!
     let ticks_per_variant = 40u64;
+    let total_circuit_ticks = (num_variants as u64) * ticks_per_variant;
     let variants: Vec<Genome> = (0..num_variants)
         .map(|i| Genome {
             alleles: (0..space.len())
@@ -412,29 +506,132 @@ fn main() {
         })
         .collect();
 
-    let t_seq = Instant::now();
-    let seq_res: Vec<u64> =
-        eval_genomes_simd_parallel(&circuit, &space, &variants, hw_threads, |circ, state, active| {
-            for i in 0..circ.num_inputs() {
-                state.set_input_mask(circ, i, !0u64);
-            }
-            state.run(circ, ticks_per_variant);
-            let out0 = black_box(state.output_mask(circ, 0));
-            (0..active).map(|lane| (out0 >> lane) & 1).collect()
-        });
-    let seq_secs = t_seq.elapsed().as_secs_f64();
-    let total_circuit_ticks = (num_variants as u64) * ticks_per_variant;
-    let lit_count: u64 = seq_res.iter().sum();
+    let run_seq_interp = |threads: usize| -> (f64, u64) {
+        let t_seq = Instant::now();
+        let seq_res: Vec<u64> = eval_genomes_simd_parallel(
+            &circuit,
+            &space,
+            &variants,
+            threads,
+            |circ, state, active| {
+                for i in 0..circ.num_inputs() {
+                    state.set_input_mask(circ, i, !0u64);
+                }
+                state.run(circ, ticks_per_variant);
+                let out0 = black_box(state.output_mask(circ, 0));
+                (0..active).map(|lane| (out0 >> lane) & 1).collect()
+            },
+        );
+        (t_seq.elapsed().as_secs_f64(), seq_res.iter().sum())
+    };
+
+    let (seq_1c_secs, lit_1c) = run_seq_interp(1);
+    let (seq_secs, lit_count) = run_seq_interp(hw_threads);
+    assert_eq!(lit_1c, lit_count);
     println!(
-        "  Sequential 64-lane mutated variants ({num_variants} variants x {ticks_per_variant} ticks in {:.2} ms, lit={lit_count}):",
-        seq_secs * 1000.0
+        "  [Interp] Sequential 64-lane mutated variants ({num_variants} variants x {ticks_per_variant} ticks, lit={lit_count}):"
     );
     println!(
-        "    -> {:.2}M circuit-ticks/s | {:.2}k variants/s across {} cores\n",
+        "    1-core  : {:.2} ms | {:.2}M circuit-ticks/s | {:.2}k variants/s",
+        seq_1c_secs * 1000.0,
+        (total_circuit_ticks as f64) / seq_1c_secs / 1e6,
+        (num_variants as f64) / seq_1c_secs / 1e3
+    );
+    println!(
+        "    {hw_threads}-core : {:.2} ms | {:.2}M circuit-ticks/s | {:.2}k variants/s",
+        seq_secs * 1000.0,
         (total_circuit_ticks as f64) / seq_secs / 1e6,
-        (num_variants as f64) / seq_secs / 1e3,
-        hw_threads
+        (num_variants as f64) / seq_secs / 1e3
     );
+
+    #[cfg(feature = "jit")]
+    {
+        let run_seq_jit64 = |threads: usize| -> (f64, u64) {
+            let t_seq = Instant::now();
+            let seq_res: Vec<u64> = eval_genomes_jit_simd_parallel(
+                &jit_circuit,
+                &space,
+                &variants,
+                threads,
+                |jit, state, active| {
+                    for i in 0..jit.num_inputs() {
+                        state.set_input_mask(jit, i, !0u64);
+                    }
+                    state.run(jit, ticks_per_variant);
+                    let out0 = black_box(state.output_mask(jit, 0));
+                    (0..active).map(|lane| (out0 >> lane) & 1).collect()
+                },
+            );
+            (t_seq.elapsed().as_secs_f64(), seq_res.iter().sum())
+        };
+
+        let (j64_1c_secs, j64_lit_1c) = run_seq_jit64(1);
+        let (j64_secs, j64_lit) = run_seq_jit64(hw_threads);
+        assert_eq!(j64_lit_1c, lit_count, "JIT64 1-core lit mismatch");
+        assert_eq!(j64_lit, lit_count, "JIT64 multi-core lit mismatch");
+        println!(
+            "  [JIT-64] Sequential 64-lane Cranelift JIT ({num_variants} variants x {ticks_per_variant} ticks, bit-exact lit={j64_lit}):"
+        );
+        println!(
+            "    1-core  : {:.2} ms | {:.2}M circuit-ticks/s | {:.2}k variants/s -> {:.2}x vs Interp",
+            j64_1c_secs * 1000.0,
+            (total_circuit_ticks as f64) / j64_1c_secs / 1e6,
+            (num_variants as f64) / j64_1c_secs / 1e3,
+            seq_1c_secs / j64_1c_secs
+        );
+        println!(
+            "    {hw_threads}-core : {:.2} ms | {:.2}M circuit-ticks/s | {:.2}k variants/s -> {:.2}x vs Interp",
+            j64_secs * 1000.0,
+            (total_circuit_ticks as f64) / j64_secs / 1e6,
+            (num_variants as f64) / j64_secs / 1e3,
+            seq_secs / j64_secs
+        );
+
+        let run_seq_jit256 = |threads: usize| -> (f64, u64) {
+            let t_seq = Instant::now();
+            let seq_res: Vec<u64> = eval_genomes_jit_simd256_parallel(
+                &jit_circuit,
+                &space,
+                &variants,
+                threads,
+                |jit, state, active| {
+                    for i in 0..jit.num_inputs() {
+                        state.set_input_256(jit, i, [!0u64; 4]);
+                    }
+                    state.run(jit, ticks_per_variant);
+                    let out0 = black_box(state.output_256(jit, 0));
+                    (0..active)
+                        .map(|lane| (out0[lane >> 6] >> (lane & 63)) & 1)
+                        .collect()
+                },
+            );
+            (t_seq.elapsed().as_secs_f64(), seq_res.iter().sum())
+        };
+
+        let (j256_1c_secs, j256_lit_1c) = run_seq_jit256(1);
+        let (j256_secs, j256_lit) = run_seq_jit256(hw_threads);
+        assert_eq!(j256_lit_1c, lit_count, "JIT256 1-core lit mismatch");
+        assert_eq!(j256_lit, lit_count, "JIT256 multi-core lit mismatch");
+        println!(
+            "  [JIT-256] Sequential 256-lane Cranelift NEON/SSE2 ({num_variants} variants x {ticks_per_variant} ticks, bit-exact lit={j256_lit}):"
+        );
+        println!(
+            "    1-core  : {:.2} ms | {:.2}M circuit-ticks/s | {:.2}k variants/s -> {:.2}x vs Interp",
+            j256_1c_secs * 1000.0,
+            (total_circuit_ticks as f64) / j256_1c_secs / 1e6,
+            (num_variants as f64) / j256_1c_secs / 1e3,
+            seq_1c_secs / j256_1c_secs
+        );
+        println!(
+            "    {hw_threads}-core : {:.2} ms | {:.2}M circuit-ticks/s | {:.2}k variants/s -> {:.2}x vs Interp\n",
+            j256_secs * 1000.0,
+            (total_circuit_ticks as f64) / j256_secs / 1e6,
+            (num_variants as f64) / j256_secs / 1e3,
+            seq_secs / j256_secs
+        );
+    }
+    #[cfg(not(feature = "jit"))]
+    println!();
 
     // ------------------------------------------------------------------------
     // 3. Parallel GA Evolution Benchmark (Pooled mc-tick GA vs 64-Lane SIMD GA)
@@ -536,26 +733,98 @@ fn main() {
             },
         ],
     };
+    let simd_engine_1c = EvolutionEngine::new(EvolutionConfig {
+        population: 256,
+        generations: 20,
+        threads: 1,
+        ..EvolutionConfig::default()
+    });
     let simd_engine = EvolutionEngine::new(EvolutionConfig {
         population: 256,
         generations: 20,
         threads: hw_threads,
         ..EvolutionConfig::default()
     });
-    let simd_report = simd_engine.evolve_simd(&ga_circuit, &ga_space, &[simd_ga_scenario]);
-    println!(
-        "  64-Lane SIMD GA   : {} evals in {:.2} ms ({:.1} evals/s, {:.2}M circuit-ticks/s) | baseline_pass={} -> best_pass={} | delay_sum {} -> {} | settle_ticks {} -> {}",
-        simd_report.total_evaluations,
-        simd_report.elapsed_ms,
-        simd_report.evals_per_sec,
-        simd_report.aggregate_tps / 1e6,
-        simd_report.baseline.all_passed(),
-        simd_report.best.all_passed(),
-        simd_report.baseline.delay_sum,
-        simd_report.best.delay_sum,
-        simd_report.baseline.total_settle_ticks,
-        simd_report.best.total_settle_ticks,
+    let interp_ga_1c = simd_engine_1c.evolve_simd_interpreter(
+        &ga_circuit,
+        &ga_space,
+        std::slice::from_ref(&simd_ga_scenario),
     );
+    let interp_ga = simd_engine.evolve_simd_interpreter(
+        &ga_circuit,
+        &ga_space,
+        std::slice::from_ref(&simd_ga_scenario),
+    );
+    println!(
+        "  [Interp] 64-Lane SIMD GA (1-core)  : {} evals in {:.2} ms ({:.1} evals/s, {:.2}M circuit-ticks/s)",
+        interp_ga_1c.total_evaluations,
+        interp_ga_1c.elapsed_ms,
+        interp_ga_1c.evals_per_sec,
+        interp_ga_1c.aggregate_tps / 1e6,
+    );
+    println!(
+        "  [Interp] 64-Lane SIMD GA ({hw_threads}-core) : {} evals in {:.2} ms ({:.1} evals/s, {:.2}M circuit-ticks/s) | baseline_pass={} -> best_pass={} | delay_sum {} -> {} | settle_ticks {} -> {}",
+        interp_ga.total_evaluations,
+        interp_ga.elapsed_ms,
+        interp_ga.evals_per_sec,
+        interp_ga.aggregate_tps / 1e6,
+        interp_ga.baseline.all_passed(),
+        interp_ga.best.all_passed(),
+        interp_ga.baseline.delay_sum,
+        interp_ga.best.delay_sum,
+        interp_ga.baseline.total_settle_ticks,
+        interp_ga.best.total_settle_ticks,
+    );
+
+    #[cfg(feature = "jit")]
+    let simd_report = {
+        let ga_jit = ga_circuit.compile_jit().expect("compile GA JitSimdCircuit");
+        let jit_ga_1c = simd_engine_1c.evolve_simd_jit(
+            &ga_jit,
+            &ga_space,
+            std::slice::from_ref(&simd_ga_scenario),
+        );
+        let jit_ga = simd_engine.evolve_simd_jit(
+            &ga_jit,
+            &ga_space,
+            std::slice::from_ref(&simd_ga_scenario),
+        );
+        assert_eq!(jit_ga_1c.best_genome, interp_ga.best_genome);
+        assert_eq!(jit_ga.best_genome, interp_ga.best_genome);
+        assert_eq!(jit_ga.total_evaluations, interp_ga.total_evaluations);
+        println!(
+            "  [JIT]    64-Lane SIMD GA (1-core)  : {} evals in {:.2} ms ({:.1} evals/s, {:.2}M circuit-ticks/s) -> {:.2}x vs Interp",
+            jit_ga_1c.total_evaluations,
+            jit_ga_1c.elapsed_ms,
+            jit_ga_1c.evals_per_sec,
+            jit_ga_1c.aggregate_tps / 1e6,
+            interp_ga_1c.elapsed_ms / jit_ga_1c.elapsed_ms.max(1e-9),
+        );
+        println!(
+            "  [JIT]    64-Lane SIMD GA ({hw_threads}-core) : {} evals in {:.2} ms ({:.1} evals/s, {:.2}M circuit-ticks/s) -> {:.2}x vs Interp",
+            jit_ga.total_evaluations,
+            jit_ga.elapsed_ms,
+            jit_ga.evals_per_sec,
+            jit_ga.aggregate_tps / 1e6,
+            interp_ga.elapsed_ms / jit_ga.elapsed_ms.max(1e-9),
+        );
+        let jit_e2e = simd_engine.evolve_simd(
+            &ga_circuit,
+            &ga_space,
+            std::slice::from_ref(&simd_ga_scenario),
+        );
+        println!(
+            "  [JIT e2e incl. compile] ({hw_threads}-core) : {} evals in {:.2} ms ({:.1} evals/s) -> {:.2}x vs Interp",
+            jit_e2e.total_evaluations,
+            jit_e2e.elapsed_ms,
+            jit_e2e.evals_per_sec,
+            interp_ga.elapsed_ms / jit_e2e.elapsed_ms.max(1e-9),
+        );
+        jit_ga
+    };
+    #[cfg(not(feature = "jit"))]
+    let simd_report = interp_ga;
+
     println!(
         "  SIMD GA vs Pooled mc-tick GA throughput speedup: {:.1}x",
         simd_report.evals_per_sec / mc_report.evals_per_sec.max(1e-9)

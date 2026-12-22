@@ -11,7 +11,7 @@
 //! - repair mistimed / broken circuits so every [`crate::Check`] passes, and
 //! - minimize settle latency (ticks) and unnecessary edits once passing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
@@ -758,7 +758,217 @@ impl EvolutionEngine {
     /// Evolve repeater delays and/or comparator modes using the 64-lane
     /// bit-sliced SIMD evaluator ([`SimdCircuit`]), evaluating **64 distinct
     /// candidate genomes simultaneously per CPU core**!
+    ///
+    /// When built with the default `jit` feature, compiles [`SimdCircuit`] once
+    /// to native Cranelift machine code ([`crate::jit_simd::JitSimdCircuit`])
+    /// and reuses persistent per-thread native states across all generations,
+    /// falling back transparently to the pure-Rust SIMD interpreter on failure.
     pub fn evolve_simd(
+        &self,
+        circuit: &SimdCircuit,
+        space: &GeneSpace,
+        scenarios: &[SimdEvalScenario],
+    ) -> EvolutionReport {
+        #[cfg(feature = "jit")]
+        {
+            if let Ok(jit) = circuit.compile_jit() {
+                return self.evolve_simd_jit(&jit, space, scenarios);
+            }
+        }
+        self.evolve_simd_interpreter(circuit, space, scenarios)
+    }
+
+    /// Evolve using a pre-compiled native Cranelift [`crate::jit_simd::JitSimdCircuit`],
+    /// reusing persistent thread-local native states across all generations.
+    ///
+    /// Uses 256-lane `2 × I64X2` NEON/SSE2 native execution directly on the
+    /// calling thread when `uncached.len() <= 256` (zero thread-pool wakeups!)
+    /// and scales across persistent multi-core worker threads for larger
+    /// populations.
+    #[cfg(feature = "jit")]
+    pub fn evolve_simd_jit(
+        &self,
+        jit: &crate::jit_simd::JitSimdCircuit,
+        space: &GeneSpace,
+        scenarios: &[SimdEvalScenario],
+    ) -> EvolutionReport {
+        let t0 = Instant::now();
+        let baseline_genome = space.baseline_genome();
+        let cfg = &self.config;
+        let bound = jit.bind_gene_space(space);
+
+        let prepared: Vec<(Vec<SimdTimedInput>, u64, bool, &[SimdOutputExpectation])> = scenarios
+            .iter()
+            .map(|s| {
+                let mut ins = s.inputs.clone();
+                ins.sort_by_key(|a| a.tick);
+                (
+                    ins,
+                    s.settle_ticks,
+                    s.require_settle,
+                    s.expected_outputs.as_slice(),
+                )
+            })
+            .collect();
+
+        let eval_chunk_256 =
+            |state: &mut crate::jit_simd::JitSeqState256, chunk: &[Genome]| -> Vec<(u64, CandidateScore)> {
+                let active = chunk.len().min(256);
+                state.reset(jit);
+                state.load_genomes_bound(&bound, &chunk[..active]);
+
+                let mut passed_counts = [0usize; 256];
+                let mut settle_ticks_sum = [0u64; 256];
+                let mut sim_ticks_sum = [0u64; 256];
+
+                for (s_idx, (inputs, settle_budget, require_settle, expected)) in
+                    prepared.iter().enumerate()
+                {
+                    if s_idx > 0 {
+                        state.reset_keep_mutations(jit);
+                    }
+
+                    let mut elapsed = 0u64;
+                    let mut last_active_tick = [0u64; 256];
+
+                    for ev in inputs {
+                        if ev.tick > elapsed {
+                            let gap = ev.tick - elapsed;
+                            state.run_exact_into(jit, gap, elapsed, &mut last_active_tick);
+                            elapsed = ev.tick;
+                        }
+                        let mask = if ev.powered { [!0u64; 4] } else { [0u64; 4] };
+                        state.set_input_256(jit, ev.input_index, mask);
+                    }
+
+                    let mut remaining_mask = [!0u64; 4];
+                    let settle_start = elapsed;
+                    let settle_steps_run = state.run_until_quiescent_into(
+                        jit,
+                        *settle_budget,
+                        settle_start,
+                        &mut last_active_tick,
+                    );
+
+                    let still_pending = state.pending_lanes();
+                    if *require_settle {
+                        for (rem, &pend) in remaining_mask.iter_mut().zip(&still_pending) {
+                            *rem &= !pend;
+                        }
+                    }
+
+                    for exp in *expected {
+                        let actual = state.output_256(jit, exp.output_index);
+                        for (rem, &act) in remaining_mask.iter_mut().zip(&actual) {
+                            *rem &= if exp.expected_on { act } else { !act };
+                        }
+                    }
+
+                    for lane in 0..active {
+                        let bank = lane >> 6;
+                        let bit = lane & 63;
+                        if ((remaining_mask[bank] >> bit) & 1) != 0 {
+                            passed_counts[lane] += 1;
+                        }
+                        let lane_ticks = if ((still_pending[bank] >> bit) & 1) != 0 {
+                            settle_start + *settle_budget
+                        } else if last_active_tick[lane] > 0 {
+                            last_active_tick[lane]
+                        } else {
+                            settle_start + settle_steps_run
+                        };
+                        settle_ticks_sum[lane] += lane_ticks;
+                        sim_ticks_sum[lane] += settle_start + settle_steps_run;
+                    }
+                }
+
+                (0..active)
+                    .map(|lane| {
+                        let genome = &chunk[lane];
+                        let mutations = space.mutations_from_base(genome);
+                        let delay_sum = space.delay_sum(genome);
+                        let fitness = compute_fitness(
+                            passed_counts[lane],
+                            prepared.len(),
+                            settle_ticks_sum[lane],
+                            mutations,
+                            delay_sum,
+                            0.0,
+                            cfg,
+                        );
+                        (
+                            sim_ticks_sum[lane],
+                            CandidateScore {
+                                fitness,
+                                passed_scenarios: passed_counts[lane],
+                                total_scenarios: prepared.len(),
+                                total_settle_ticks: settle_ticks_sum[lane],
+                                mutations_from_base: mutations,
+                                delay_sum,
+                            },
+                        )
+                    })
+                    .collect()
+            };
+
+        let pop_chunks = cfg.population.max(4).div_ceil(256);
+        let hw = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let want_threads = if cfg.threads == 0 { hw } else { cfg.threads };
+        let effective_workers = want_threads.min(pop_chunks).max(1);
+
+        if effective_workers == 1 {
+            let mut state = jit.new_seq_state_256();
+            return self.run_ga_loop(space, baseline_genome, t0, |uncached| {
+                let mut total_t = 0u64;
+                let mut scores = Vec::with_capacity(uncached.len());
+                for chunk in uncached.chunks(256) {
+                    for (t, score) in eval_chunk_256(&mut state, chunk) {
+                        total_t += t;
+                        scores.push(score);
+                    }
+                }
+                (total_t, scores)
+            });
+        }
+
+        let pool = PooledPopulationEvaluator::new(effective_workers);
+        let mut local_state = jit.new_seq_state_256();
+        pool.run_session(
+            || jit.new_seq_state_256(),
+            |state, chunk: &Vec<Genome>| eval_chunk_256(state, chunk),
+            |handle| {
+                self.run_ga_loop(space, baseline_genome, t0, |uncached| {
+                    if uncached.len() <= 256 {
+                        let mut total_t = 0u64;
+                        let mut scores = Vec::with_capacity(uncached.len());
+                        for (t, score) in eval_chunk_256(&mut local_state, &uncached) {
+                            total_t += t;
+                            scores.push(score);
+                        }
+                        return (total_t, scores);
+                    }
+                    let chunks: Vec<Vec<Genome>> =
+                        uncached.chunks(256).map(|c| c.to_vec()).collect();
+                    let outcomes = handle.eval_batch(chunks);
+                    let mut total_t = 0u64;
+                    let mut scores = Vec::with_capacity(uncached.len());
+                    for chunk_res in outcomes {
+                        for (t, score) in chunk_res {
+                            total_t += t;
+                            scores.push(score);
+                        }
+                    }
+                    (total_t, scores)
+                })
+            },
+        )
+    }
+
+    /// Pure-Rust 64-lane SIMD interpreter GA loop (used as fallback when the
+    /// `jit` feature is disabled or for direct interpreter-vs-JIT comparisons).
+    pub fn evolve_simd_interpreter(
         &self,
         circuit: &SimdCircuit,
         space: &GeneSpace,
@@ -932,8 +1142,9 @@ impl EvolutionEngine {
                               total_evals: &mut usize,
                               total_ticks: &mut u64| {
             let mut uncached: Vec<Genome> = Vec::new();
+            let mut seen: HashSet<&Genome> = HashSet::with_capacity(batch.len());
             for g in batch {
-                if !cache.contains_key(g) && !uncached.contains(g) {
+                if !cache.contains_key(g) && seen.insert(g) {
                     uncached.push(g.clone());
                 }
             }

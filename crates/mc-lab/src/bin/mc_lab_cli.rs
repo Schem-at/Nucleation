@@ -205,6 +205,7 @@ fn default_fuzz_count() -> usize {
 struct InfoResponse {
     version: &'static str,
     cpu_threads: usize,
+    jit_compiled: bool,
     gpu_compiled: bool,
     gpu_available: bool,
     gpu_adapter: Option<String>,
@@ -463,6 +464,7 @@ fn handle_info() -> InfoResponse {
             Ok(ctx) => InfoResponse {
                 version: env!("CARGO_PKG_VERSION"),
                 cpu_threads,
+                jit_compiled: cfg!(feature = "jit"),
                 gpu_compiled: true,
                 gpu_available: true,
                 gpu_adapter: Some(ctx.adapter_name().to_string()),
@@ -471,6 +473,7 @@ fn handle_info() -> InfoResponse {
             Err(_) => InfoResponse {
                 version: env!("CARGO_PKG_VERSION"),
                 cpu_threads,
+                jit_compiled: cfg!(feature = "jit"),
                 gpu_compiled: true,
                 gpu_available: false,
                 gpu_adapter: None,
@@ -484,6 +487,7 @@ fn handle_info() -> InfoResponse {
         InfoResponse {
             version: env!("CARGO_PKG_VERSION"),
             cpu_threads,
+            jit_compiled: cfg!(feature = "jit"),
             gpu_compiled: false,
             gpu_available: false,
             gpu_adapter: None,
@@ -559,7 +563,17 @@ fn handle_eval_batch(req: EvalBatchRequest) -> Result<EvalBatchResponse, String>
             }
         }
 
-        // 2. Fall back to 256-lane CPU SIMD backend!
+        // 2. Use native Cranelift 256-lane SIMD JIT when compiled with `--features jit`!
+        #[cfg(feature = "jit")]
+        if prefer == "auto" || prefer == "jit" || prefer == "cpu_jit_simd256" {
+            if let Ok(jit) = circuit.compile_jit() {
+                if let Ok(resp) = eval_batch_jit_simd256(&sim, &jit, &req, t0) {
+                    return Ok(resp);
+                }
+            }
+        }
+
+        // 3. Fall back to 256-lane CPU SIMD interpreter backend!
         if prefer != "mc_tick" {
             return eval_batch_simd256(&sim, &circuit, &req, t0);
         }
@@ -767,6 +781,246 @@ fn eval_batch_gpu(
         elapsed_ms,
         evals_per_sec: batch_size as f64 / secs,
     })
+}
+
+#[cfg(feature = "jit")]
+fn eval_batch_jit_simd256(
+    sim: &Simulation,
+    jit: &mc_lab::jit_simd::JitSimdCircuit,
+    req: &EvalBatchRequest,
+    t0: Instant,
+) -> Result<EvalBatchResponse, String> {
+    let num_inputs = jit.num_inputs();
+    let num_outputs = jit.num_outputs();
+
+    if req.population.is_empty() {
+        let batch_size = req.input_vectors.len();
+        if jit.is_combinational() && req.timed_inputs.is_empty() {
+            let num_blocks = batch_size.div_ceil(256);
+            let mut flat_in = vec![[0u64; 4]; num_blocks * num_inputs];
+            for (b_idx, chunk) in req.input_vectors.chunks(256).enumerate() {
+                let base = b_idx * num_inputs;
+                for (lane, vec_in) in chunk.iter().enumerate() {
+                    let bank = lane / 64;
+                    let bit = lane % 64;
+                    for (in_i, val) in vec_in.iter().enumerate().take(num_inputs) {
+                        if val.as_bool() {
+                            flat_in[base + in_i][bank] |= 1u64 << bit;
+                        }
+                    }
+                }
+            }
+            let mut flat_out = vec![[0u64; 4]; num_blocks * num_outputs];
+            jit.eval_combinational_256_flat(&flat_in, &mut flat_out, num_blocks)
+                .map_err(|e| e.to_string())?;
+
+            let mut outputs = Vec::with_capacity(batch_size);
+            let mut passed = Vec::with_capacity(batch_size);
+            let mut passed_count = 0usize;
+            for idx in 0..batch_size {
+                let b_idx = idx / 256;
+                let lane = idx % 256;
+                let bank = lane / 64;
+                let bit = lane % 64;
+                let base = b_idx * num_outputs;
+                let row: Vec<bool> = (0..num_outputs)
+                    .map(|o| ((flat_out[base + o][bank] >> bit) & 1) != 0)
+                    .collect();
+                let ok = check_expected_outputs(&row, true, req.require_settle, &req.expected_outputs);
+                if ok {
+                    passed_count += 1;
+                }
+                outputs.push(row);
+                passed.push(ok);
+            }
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let secs = (elapsed_ms / 1000.0).max(1e-9);
+            return Ok(EvalBatchResponse {
+                backend: "cpu_jit_simd256_combinational".to_string(),
+                gpu_adapter: None,
+                batch_size,
+                num_inputs,
+                num_outputs,
+                outputs,
+                settle_ticks: vec![0; batch_size],
+                passed,
+                passed_count,
+                total_ticks_simulated: 0,
+                elapsed_ms,
+                evals_per_sec: batch_size as f64 / secs,
+            });
+        }
+
+        // Sequential 256-lane native JIT for input vectors.
+        let mut sorted_inputs = req.timed_inputs.clone();
+        sorted_inputs.sort_by_key(|e| e.tick);
+        let mut state = jit.new_seq_state_256();
+        let mut outputs = Vec::with_capacity(batch_size);
+        let mut settle_ticks = Vec::with_capacity(batch_size);
+        let mut passed = Vec::with_capacity(batch_size);
+        let mut passed_count = 0usize;
+        let mut total_ticks = 0u64;
+
+        for chunk in req.input_vectors.chunks(256) {
+            state.reset(jit);
+            for in_i in 0..num_inputs {
+                let mut masks = [0u64; 4];
+                for (lane, vec_in) in chunk.iter().enumerate() {
+                    if vec_in.get(in_i).map(|v| v.as_bool()).unwrap_or(false) {
+                        masks[lane / 64] |= 1u64 << (lane % 64);
+                    }
+                }
+                state.set_input_256(jit, in_i, masks);
+            }
+            let (chunk_t, chunk_out, chunk_settle, chunk_pass) = run_jit_simd256_chunk(
+                jit,
+                &mut state,
+                chunk.len(),
+                &sorted_inputs,
+                req.ticks,
+                req.require_settle,
+                &req.expected_outputs,
+            );
+            total_ticks += chunk_t;
+            passed_count += chunk_pass.iter().filter(|&&p| p).count();
+            outputs.extend(chunk_out);
+            settle_ticks.extend(chunk_settle);
+            passed.extend(chunk_pass);
+        }
+
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let secs = (elapsed_ms / 1000.0).max(1e-9);
+        return Ok(EvalBatchResponse {
+            backend: "cpu_jit_simd256_sequential".to_string(),
+            gpu_adapter: None,
+            batch_size,
+            num_inputs,
+            num_outputs,
+            outputs,
+            settle_ticks,
+            passed,
+            passed_count,
+            total_ticks_simulated: total_ticks,
+            elapsed_ms,
+            evals_per_sec: batch_size as f64 / secs,
+        });
+    }
+
+    // Population mode on 256-lane native JIT.
+    let space = GeneSpace::discover(sim, req.include_comparators);
+    let genomes: Vec<Genome> = req
+        .population
+        .iter()
+        .map(|row| Genome {
+            alleles: row.clone(),
+        })
+        .collect();
+    let batch_size = genomes.len();
+    let mut sorted_inputs = req.timed_inputs.clone();
+    sorted_inputs.sort_by_key(|e| e.tick);
+
+    let mut state = jit.new_seq_state_256();
+    let mut outputs = Vec::with_capacity(batch_size);
+    let mut settle_ticks = Vec::with_capacity(batch_size);
+    let mut passed = Vec::with_capacity(batch_size);
+    let mut passed_count = 0usize;
+    let mut total_ticks = 0u64;
+
+    for chunk in genomes.chunks(256) {
+        state.reset(jit);
+        state.load_genomes(jit, &space, chunk);
+        let (chunk_t, chunk_out, chunk_settle, chunk_pass) = run_jit_simd256_chunk(
+            jit,
+            &mut state,
+            chunk.len(),
+            &sorted_inputs,
+            req.ticks,
+            req.require_settle,
+            &req.expected_outputs,
+        );
+        total_ticks += chunk_t;
+        passed_count += chunk_pass.iter().filter(|&&p| p).count();
+        outputs.extend(chunk_out);
+        settle_ticks.extend(chunk_settle);
+        passed.extend(chunk_pass);
+    }
+
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let secs = (elapsed_ms / 1000.0).max(1e-9);
+    Ok(EvalBatchResponse {
+        backend: "cpu_jit_simd256_sequential".to_string(),
+        gpu_adapter: None,
+        batch_size,
+        num_inputs,
+        num_outputs,
+        outputs,
+        settle_ticks,
+        passed,
+        passed_count,
+        total_ticks_simulated: total_ticks,
+        elapsed_ms,
+        evals_per_sec: batch_size as f64 / secs,
+    })
+}
+
+#[cfg(feature = "jit")]
+#[allow(clippy::type_complexity)]
+fn run_jit_simd256_chunk(
+    jit: &mc_lab::jit_simd::JitSimdCircuit,
+    state: &mut mc_lab::jit_simd::JitSeqState256,
+    active: usize,
+    sorted_inputs: &[SimdTimedInput],
+    settle_budget: u64,
+    require_settle: bool,
+    expected: &[SimdOutputExpectation],
+) -> (u64, Vec<Vec<bool>>, Vec<u64>, Vec<bool>) {
+    let mut elapsed = 0u64;
+    let mut last_active = [0u64; 256];
+
+    for ev in sorted_inputs {
+        if ev.tick > elapsed {
+            let gap = ev.tick - elapsed;
+            state.run_exact_into(jit, gap, elapsed, &mut last_active);
+            elapsed = ev.tick;
+        }
+        let m = if ev.powered { !0u64 } else { 0u64 };
+        state.set_input_256(jit, ev.input_index, [m; 4]);
+    }
+
+    let settle_start = elapsed;
+    let settle_run = state.run_until_quiescent_into(jit, settle_budget, settle_start, &mut last_active);
+
+    let num_outputs = jit.num_outputs();
+    let out_masks: Vec<[u64; 4]> = (0..num_outputs).map(|o| state.output_256(jit, o)).collect();
+    let pending = state.pending_lanes();
+
+    let mut outputs = Vec::with_capacity(active);
+    let mut settle_ticks = Vec::with_capacity(active);
+    let mut passed = Vec::with_capacity(active);
+
+    for (lane, &last_t) in last_active.iter().enumerate().take(active) {
+        let bank = lane / 64;
+        let bit = lane % 64;
+        let is_pending = ((pending[bank] >> bit) & 1) != 0;
+        let row: Vec<bool> = out_masks
+            .iter()
+            .map(|m| ((m[bank] >> bit) & 1) != 0)
+            .collect();
+        let ok = check_expected_outputs(&row, !is_pending, require_settle, expected);
+        let lane_t = if is_pending {
+            settle_start + settle_budget
+        } else if last_t > 0 {
+            last_t
+        } else {
+            settle_start + settle_run
+        };
+        outputs.push(row);
+        settle_ticks.push(lane_t);
+        passed.push(ok);
+    }
+
+    let total_ticks = (active as u64) * (settle_start + settle_run);
+    (total_ticks, outputs, settle_ticks, passed)
 }
 
 fn eval_batch_simd256(

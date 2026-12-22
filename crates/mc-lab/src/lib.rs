@@ -13,12 +13,15 @@
 //! 4. [`LabRunner`] — multi-core work-stealing runner with zero-allocation
 //!    per-thread [`mc_tick::Checkpoint`] reuse and deterministic [`LabRunner::replay`].
 
-#![forbid(unsafe_code)]
+#![cfg_attr(not(feature = "jit"), forbid(unsafe_code))]
+#![cfg_attr(feature = "jit", deny(unsafe_code))]
 
 pub mod check;
 pub mod evolve;
 #[cfg(feature = "gpu")]
 pub mod gpu_batch;
+#[cfg(feature = "jit")]
+pub mod jit_simd;
 pub mod mass_fuzz;
 pub mod runner;
 pub mod scenario;
@@ -39,6 +42,11 @@ pub use evolve::{
 pub use gpu_batch::{
     evolve_gpu, gpu_bit_u4_extract_lane, GpuContext, GpuGaScore, GpuSimdEvaluator, GpuTimedInput,
     GpuVariantWord,
+};
+#[cfg(feature = "jit")]
+pub use jit_simd::{
+    eval_genomes_jit_simd256_parallel, eval_genomes_jit_simd_parallel, JitSeqState256,
+    JitSeqState64, JitSimdCircuit,
 };
 pub use mass_fuzz::{
     MassFailureCluster, MassFuzzConfig, MassFuzzReport, MassFuzzer, MassStopPolicy, WilsonInterval,

@@ -148,7 +148,7 @@ pub struct SimdNode {
 
 /// How one output probe reads its signal from the circuit.
 #[derive(Debug, Clone)]
-enum OutputProbe {
+pub(crate) enum OutputProbe {
     /// Direct gate output readout.
     Node(u32),
     /// Wire probe (combinational max over attenuated gate outputs + constant floor).
@@ -160,7 +160,7 @@ enum OutputProbe {
 /// Flattened single-pass pure-digital combinational IR op (slots `0` = const 0,
 /// `1` = const 1, `2..2+inputs` = levers, `2+inputs..` = ops).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CombOp {
+pub(crate) enum CombOp {
     /// Logical OR (`a | b`).
     Or(usize, usize),
     /// Logical AND-NOT (`a & !b`, digital comparator subtract).
@@ -174,10 +174,10 @@ enum CombOp {
 /// Pre-compiled combinational pure-digital IR for ultra-fast 64-lane & 256-lane
 /// settled evaluation.
 #[derive(Debug, Clone)]
-struct CombProgram {
-    inputs: usize,
-    ops: Vec<CombOp>,
-    outputs: Vec<usize>,
+pub(crate) struct CombProgram {
+    pub(crate) inputs: usize,
+    pub(crate) ops: Vec<CombOp>,
+    pub(crate) outputs: Vec<usize>,
 }
 
 /// Compiled redstone circuit graph ready for 64-lane and 256-lane bit-sliced
@@ -275,6 +275,34 @@ impl SimdCircuit {
     /// and pure digital).
     pub fn combinational_ops(&self) -> usize {
         self.comb_program.as_ref().map_or(0, |p| p.ops.len())
+    }
+
+    /// Compile this [`SimdCircuit`] directly to native host machine code via
+    /// Cranelift JIT (256-lane combinational + 64-lane & 256-lane sequential
+    /// bit-sliced SIMD kernels).
+    #[cfg(feature = "jit")]
+    pub fn compile_jit(&self) -> Result<crate::jit_simd::JitSimdCircuit, String> {
+        crate::jit_simd::JitSimdCircuit::compile(self)
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn input_nodes(&self) -> &[u32] {
+        &self.input_nodes
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn output_probes(&self) -> &[OutputProbe] {
+        &self.output_probes
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn comb_program(&self) -> Option<&CombProgram> {
+        self.comb_program.as_ref()
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn topo_order(&self) -> Option<&[u32]> {
+        self.topo_order.as_deref()
     }
 
     /// Allocate a reusable 64-lane tick-accurate sequential simulation state.
