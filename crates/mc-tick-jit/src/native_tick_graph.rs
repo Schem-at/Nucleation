@@ -25,7 +25,7 @@ use cranelift_codegen::ir::{
     types, AbiParam, Block, InstBuilder, JumpTableData, MemFlags, UserFuncName, Value,
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_jit::{JITBuilder, JITModule};
+use cranelift_jit::{ArenaMemoryProvider, JITBuilder, JITModule};
 use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
 use mc_tick::{Pos, Simulation};
 
@@ -524,6 +524,13 @@ impl NativeTickGraph {
         let mut jit_builder =
             JITBuilder::with_flags(&[("opt_level", "speed")], default_libcall_names())
                 .map_err(|e| CompileError::Other(e.to_string()))?;
+        // Reserve a single contiguous 16 MiB virtual arena (pages are demand-committed
+        // by the OS so RSS stays tiny) so colocated `Linkage::Local` helper calls
+        // (`X86CallPCRel4` ±2 GiB / `Arm64Call` ±128 MiB) can never overflow even inside
+        // a JVM with fragmented virtual address space on Linux x86_64.
+        if let Ok(arena) = ArenaMemoryProvider::new_with_size(16 << 20) {
+            jit_builder.memory_provider(Box::new(arena));
+        }
         jit_builder.symbol("host_cold_fire", host_cold_fire as *const u8);
         jit_builder.symbol("host_cold_notify", host_cold_notify as *const u8);
         jit_builder.symbol("host_cold_fanout", host_cold_fanout as *const u8);

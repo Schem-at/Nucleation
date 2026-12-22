@@ -1559,12 +1559,14 @@ impl FabricRegionEngine {
         // LiveCompiled boundary seam owns the halo interactions cleanly.
         let has_halo_blocks = self.has_non_air_halo();
         if !has_entities && !has_halo_blocks {
-            if let Ok(graph) = TickGraph::compile(&self.sim) {
-                if let Ok(native) = NativeTickGraph::compile(graph, DEFAULT_MAX_JIT_NODES) {
-                    self.jit_graph = Some(ActiveJit::Pure(Box::new(native)));
-                    self.jit_dirty = false;
-                    return;
-                }
+            let pure_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                TickGraph::compile(&self.sim)
+                    .and_then(|graph| NativeTickGraph::compile(graph, DEFAULT_MAX_JIT_NODES))
+            }));
+            if let Ok(Ok(native)) = pure_res {
+                self.jit_graph = Some(ActiveJit::Pure(Box::new(native)));
+                self.jit_dirty = false;
+                return;
             }
         }
         if has_halo_blocks {
@@ -1574,7 +1576,10 @@ impl FabricRegionEngine {
         // automatically so large static logic islands compile to Cranelift native JIT!
         // `HybridTickGraph::compile` enforces vanilla-exact seam parity, O(changed)
         // event-driven seam routing, and <2.5ms rejection of piston-dominated builds.
-        if let Ok(hybrid) = HybridTickGraph::compile(&self.sim, DEFAULT_MAX_JIT_NODES) {
+        let hybrid_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            HybridTickGraph::compile(&self.sim, DEFAULT_MAX_JIT_NODES)
+        }));
+        if let Ok(Ok(hybrid)) = hybrid_res {
             let st = hybrid.stats();
             if st.static_nodes >= 256 || (st.static_nodes >= 8 && st.static_nodes >= st.dyn_seeds) {
                 self.jit_graph = Some(ActiveJit::Hybrid(Box::new(hybrid)));
