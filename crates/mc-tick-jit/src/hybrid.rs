@@ -180,6 +180,7 @@ impl HybridTickGraph {
         enum ScanRole {
             Ignore,
             Wire,
+            Wall,
             StaticGate,
             ImmediateStatic,
             Observer(Dir),
@@ -250,6 +251,13 @@ impl HybridTickGraph {
                     || n.ends_with("_fence_gate") =>
                 {
                     ScanRole::ImmediateStatic
+                }
+                n if n.ends_with("_wall") => {
+                    if desc_str.contains("waterlogged=true") {
+                        ScanRole::DynSeed
+                    } else {
+                        ScanRole::Wall
+                    }
                 }
                 "piston" | "sticky_piston" | "piston_head" | "moving_piston" | "slime_block"
                 | "honey_block" | "scaffolding" | "tnt" | "sand" | "red_sand" | "gravel" => {
@@ -327,6 +335,7 @@ impl HybridTickGraph {
         let mut mover_positions: FxHashSet<Pos> = FxHashSet::with_hasher(FxBuildHasher);
         let mut container_positions: Vec<Pos> = Vec::new();
         let mut wire_positions: FxHashSet<Pos> = FxHashSet::with_hasher(FxBuildHasher);
+        let mut wall_positions: FxHashSet<Pos> = FxHashSet::with_hasher(FxBuildHasher);
         let mut static_gate_candidates: Vec<(Pos, StateId)> = Vec::with_capacity(pre_static_gates);
         let mut comparator_candidates: Vec<(Pos, Dir)> = Vec::new();
         let mut immediate_static_candidates: Vec<Pos> = Vec::new();
@@ -346,6 +355,9 @@ impl HybridTickGraph {
                 ScanRole::Ignore => {}
                 ScanRole::Wire => {
                     wire_positions.insert(pos);
+                }
+                ScanRole::Wall => {
+                    wall_positions.insert(pos);
                 }
                 ScanRole::StaticGate => {
                     static_gate_candidates.push((pos, sid));
@@ -557,6 +569,30 @@ impl HybridTickGraph {
                     dyn_cells.insert(ipos);
                     dyn_active_set.insert(ipos);
                     changed = true;
+                }
+            }
+            // Pull any `*_wall` bordering a dynamic cell on N/E/S/W/Up — plus every
+            // wall directly below it in the vertical column (`Dir::Down` flood-fill!) —
+            // into `dyn_cells` so piston-driven wallstone runs 100% vanilla-exact!
+            if !wall_positions.is_empty() {
+                let mut wall_pull: Vec<Pos> = Vec::new();
+                for &wpos in &wall_positions {
+                    if dyn_cells.contains(&wpos) {
+                        continue;
+                    }
+                    let driven_by_dyn = [Dir::North, Dir::East, Dir::South, Dir::West, Dir::Up]
+                        .iter()
+                        .any(|&d| dyn_cells.contains(&wpos.offset(d)));
+                    if driven_by_dyn {
+                        wall_pull.push(wpos);
+                    }
+                }
+                for mut wpos in wall_pull {
+                    while wall_positions.contains(&wpos) && dyn_cells.insert(wpos) {
+                        dyn_active_set.insert(wpos);
+                        changed = true;
+                        wpos = wpos.offset(Dir::Down);
+                    }
                 }
             }
             if !changed {
@@ -865,6 +901,9 @@ impl HybridTickGraph {
         //    dynamic input ports and preserved solid-block conductivity!
         let (graph, dyn_in_specs, luts) =
             TickGraph::compile_partitioned(sim, &dyn_cells, &wide_halo, &pin_positions)?;
+        for wpos in graph.wall_positions() {
+            static_positions.insert(wpos);
+        }
         let static_gates = graph.total_gate_count();
         if static_gates < MIN_STATIC_NODES {
             return Err(CompileError::Other(format!(
@@ -886,6 +925,7 @@ impl HybridTickGraph {
                         | TickNodeKind::NoteBlock
                         | TickNodeKind::Trapdoor
                         | TickNodeKind::WireProbe
+                        | TickNodeKind::Wall { .. }
                 )
                 || !seen_out_pos.insert(pos)
             {
@@ -1713,7 +1753,8 @@ fn resolve_off_on_states(
         TickNodeKind::CopperBulb
         | TickNodeKind::NoteBlock
         | TickNodeKind::Trapdoor
-        | TickNodeKind::WireProbe => return None,
+        | TickNodeKind::WireProbe
+        | TickNodeKind::Wall { .. } => return None,
     };
     let off_str = desc.with(prop, "false");
     let on_str = desc.with(prop, "true");

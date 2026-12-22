@@ -35,10 +35,11 @@ use mc_tick::{Pos, Simulation};
 use crate::tick_graph::{
     simd_or_16, simd_unlock_and_diff_16_buf, simd_unlock_and_diff_16_contiguous, DelayChainState,
     GateRef, TickEdge, TickGraph, TickNode, TickNodeKind, EXT_COPPER_BULB, EXT_NOTE_BLOCK,
-    EXT_OBSERVER, EXT_TRAPDOOR, EXT_WIRE_PROBE, KIND_BUTTON, KIND_COMPARATOR, KIND_DELAY_CHAIN,
-    KIND_EXT, KIND_LAMP, KIND_LEVER, KIND_REPEATER, KIND_TORCH, META_CHAIN_INVERT_BIT,
-    META_CHAIN_TAIL_TORCH_BIT, META_PRIO_BIT, NODE_ID_MASK, PRIO_EXTREMELY_HIGH, PRIO_HIGH,
-    PRIO_NORMAL, PRIO_VERY_HIGH, TAG_LOCK_BANK, TAG_SHIFT, WHEEL_MASK, WHEEL_SIZE,
+    EXT_OBSERVER, EXT_TRAPDOOR, EXT_WALL, EXT_WIRE_PROBE, KIND_BUTTON, KIND_COMPARATOR,
+    KIND_DELAY_CHAIN, KIND_EXT, KIND_LAMP, KIND_LEVER, KIND_REPEATER, KIND_TORCH,
+    META_CHAIN_INVERT_BIT, META_CHAIN_TAIL_TORCH_BIT, META_PRIO_BIT, NODE_ID_MASK,
+    PRIO_EXTREMELY_HIGH, PRIO_HIGH, PRIO_NORMAL, PRIO_VERY_HIGH, TAG_LOCK_BANK, TAG_SHIFT,
+    WHEEL_MASK, WHEEL_SIZE,
 };
 use crate::CompileError;
 
@@ -84,6 +85,8 @@ struct JitCtx {
     host: *mut NativeHost,
     chunks: *const usize,
     chains: *mut DelayChainState,
+    wall_luts: *const u8,
+    wall_obs_maps: *const u8,
 }
 
 /// Heap-pinned runtime storage owned by [`NativeTickGraph`] and accessed by
@@ -445,9 +448,68 @@ impl NativeHost {
                         self.notify_fanout_generic(ctx, id, new_p > 0);
                     }
                 }
+                EXT_WALL => {
+                    self.notify_wall_generic(ctx, id, hn.side_ref);
+                }
                 _ => {}
             },
             _ => {}
+        }
+    }
+
+    fn notify_wall_generic(&mut self, ctx: &mut JitCtx, id: u32, wall_idx: u32) {
+        let idx = id as usize;
+        let rs = self.graph.topo.nodes[idx].rear_start as usize;
+        let (new_s, old_s) = {
+            let spec = &self.graph.topo.wall_nodes[wall_idx as usize];
+            let mut lut_idx = 0usize;
+            for (k, &mode) in spec.input_radices.iter().enumerate() {
+                let src = self.graph.topo.rear_edges[rs + k].src as usize;
+                let sv = unsafe { *self.graph.state.get_unchecked(src) };
+                let (digit, radix) = match mode {
+                    0 => (usize::from((sv & 15) != 0), 2usize),
+                    1 => (usize::from((sv & 16) != 0), 2usize),
+                    r => (usize::from(sv), usize::from(r)),
+                };
+                lut_idx = lut_idx * radix + digit;
+            }
+            let new_s = self.graph.topo.wall_luts[spec.lut_start as usize + lut_idx];
+            let old_s = unsafe { *self.graph.state.get_unchecked(idx) };
+            (new_s, old_s)
+        };
+        if new_s == old_s {
+            return;
+        }
+        unsafe {
+            *self.graph.state.get_unchecked_mut(idx) = new_s;
+        }
+        ctx.total_updates += 1;
+
+        let f_start =
+            unsafe { self.graph.topo.hot_nodes.get_unchecked(idx).fanout_start } as usize;
+        let f_end =
+            unsafe { self.graph.topo.hot_nodes.get_unchecked(idx + 1).fanout_start } as usize;
+        for pos in f_start..f_end {
+            let entry = unsafe { *self.graph.topo.fanout_tagged.get_unchecked(pos) };
+            let dst = entry & NODE_ID_MASK;
+            let d_idx = dst as usize;
+            let m = unsafe { self.graph.topo.hot_nodes.get_unchecked(d_idx).meta };
+            if (m & 7) == KIND_EXT && ((m >> 3) & 7) == EXT_OBSERVER {
+                let obs_changed = self.graph.topo.wall_nodes[wall_idx as usize]
+                    .obs_filters
+                    .iter()
+                    .find(|&&(oid, _)| oid == dst)
+                    .is_none_or(|&(_, map_start)| {
+                        let base = map_start as usize;
+                        self.graph.topo.wall_obs_maps[base + usize::from(new_s)]
+                            != self.graph.topo.wall_obs_maps[base + usize::from(old_s)]
+                    });
+                if obs_changed && unsafe { *self.graph.state.get_unchecked(d_idx) } == 0 {
+                    self.schedule_flat(ctx, dst, 2, PRIO_NORMAL);
+                }
+            } else {
+                self.notify_one_generic_ext(ctx, dst, true);
+            }
         }
     }
 
@@ -1169,6 +1231,8 @@ impl NativeTickGraph {
             host: host_ptr,
             chunks: self.chunk_fns.as_ptr(),
             chains: self.host.graph.chains.as_mut_ptr(),
+            wall_luts: self.host.graph.topo.wall_luts.as_ptr(),
+            wall_obs_maps: self.host.graph.topo.wall_obs_maps.as_ptr(),
         }
     }
 
@@ -2757,6 +2821,7 @@ fn emit_notify_fanout(
                         | TickNodeKind::NoteBlock
                         | TickNodeKind::Trapdoor
                         | TickNodeKind::WireProbe
+                        | TickNodeKind::Wall { .. }
                 ));
         if too_complex {
             let dst_v = b.ins().iconst(types::I32, i64::from(dst));
@@ -3291,6 +3356,185 @@ fn emit_notify_fanout(
                 b.switch_to_block(next_blk);
                 b.seal_block(next_blk);
             }
+            TickNodeKind::Wall { wall_idx } => {
+                let spec = &graph.topo.wall_nodes[wall_idx as usize];
+                let lut_start = spec.lut_start as usize;
+                let lut_end = lut_start + usize::from(spec.lut_len);
+                let lut = &graph.topo.wall_luts[lut_start..lut_end];
+
+                // Fast path A: 1 binary input, 2 reachable states, no per-observer filtering
+                // (e.g., 32-block vertical wallstone bus driven by 1 trapdoor) -> 4 CPU instructions!
+                if dn.rear_len == 1
+                    && spec.num_states == 2
+                    && lut.len() == 2
+                    && spec.input_radices[0] <= 1
+                    && spec.obs_filters.is_empty()
+                {
+                    let new_s_const = lut[usize::from(src_on)];
+                    let old_s = load_state_byte(b, regs, dst);
+                    let changed = b
+                        .ins()
+                        .icmp_imm(IntCC::NotEqual, old_s, i64::from(new_s_const));
+                    let flip_blk = b.create_block();
+                    let next_blk = b.create_block();
+                    b.ins().brif(changed, flip_blk, &[], next_blk, &[]);
+                    b.switch_to_block(flip_blk);
+                    b.seal_block(flip_blk);
+                    let nv = b.ins().iconst(types::I32, i64::from(new_s_const));
+                    store_state_byte(b, regs, dst, nv);
+                    regs.inc_updates(b);
+                    emit_notify_fanout(
+                        b,
+                        regs,
+                        refs,
+                        graph,
+                        dst,
+                        new_s_const != 0,
+                        FanoutFilter::All,
+                        depth + 1,
+                    );
+                    b.ins().jump(next_blk, &[]);
+                    b.switch_to_block(next_blk);
+                    b.seal_block(next_blk);
+                } else {
+                    // General multi-input / multi-state wallstone LUT (<= 64 entries)
+                    let mut lut_idx = b.ins().iconst(types::I32, 0);
+                    for (k, &mode) in spec.input_radices.iter().enumerate() {
+                        let src = graph.topo.rear_edges[rs + k].src;
+                        let sv = load_state_byte(b, regs, src);
+                        let (digit, radix) = match mode {
+                            0 => {
+                                let m = b.ins().band_imm(sv, 15);
+                                let nz = b.ins().icmp_imm(IntCC::NotEqual, m, 0);
+                                (b.ins().uextend(types::I32, nz), 2i64)
+                            }
+                            1 => {
+                                let m = b.ins().band_imm(sv, 16);
+                                let nz = b.ins().icmp_imm(IntCC::NotEqual, m, 0);
+                                (b.ins().uextend(types::I32, nz), 2i64)
+                            }
+                            r => (sv, i64::from(r)),
+                        };
+                        if k == 0 {
+                            lut_idx = digit;
+                        } else if radix == 2 {
+                            let sh = b.ins().ishl_imm(lut_idx, 1);
+                            lut_idx = b.ins().bor(sh, digit);
+                        } else {
+                            let mul = b.ins().imul_imm(lut_idx, radix);
+                            lut_idx = b.ins().iadd(mul, digit);
+                        }
+                    }
+
+                    let is_identity = lut
+                        .iter()
+                        .enumerate()
+                        .all(|(k, &v)| usize::from(v) == k);
+                    let new_s = if is_identity {
+                        lut_idx
+                    } else {
+                        let luts_ptr = b.ins().load(
+                            regs.ptr_ty,
+                            MemFlags::trusted(),
+                            regs.ctx,
+                            offset_of!(JitCtx, wall_luts) as i32,
+                        );
+                        let base_ptr = b.ins().iadd_imm(luts_ptr, i64::from(spec.lut_start));
+                        let idx_ext = if regs.ptr_ty == types::I64 {
+                            b.ins().uextend(types::I64, lut_idx)
+                        } else {
+                            lut_idx
+                        };
+                        let addr = b.ins().iadd(base_ptr, idx_ext);
+                        b.ins().uload8(types::I32, MemFlags::trusted(), addr, 0)
+                    };
+
+                    let old_s = load_state_byte(b, regs, dst);
+                    let changed = b.ins().icmp(IntCC::NotEqual, old_s, new_s);
+                    let flip_blk = b.create_block();
+                    let next_blk = b.create_block();
+                    b.ins().brif(changed, flip_blk, &[], next_blk, &[]);
+                    b.switch_to_block(flip_blk);
+                    b.seal_block(flip_blk);
+                    store_state_byte(b, regs, dst, new_s);
+                    regs.inc_updates(b);
+
+                    let df_start = graph.topo.hot_nodes[dst as usize].fanout_start as usize;
+                    let df_end = graph.topo.hot_nodes[dst as usize + 1].fanout_start as usize;
+                    let mut obs_maps_ptr: Option<Value> = None;
+                    for &fentry in &graph.topo.fanout_tagged[df_start..df_end] {
+                        let fan_dst = fentry & NODE_ID_MASK;
+                        if matches!(
+                            graph.topo.nodes[fan_dst as usize].kind,
+                            TickNodeKind::Observer
+                        ) {
+                            if let Some(&(_, map_start)) =
+                                spec.obs_filters.iter().find(|&&(oid, _)| oid == fan_dst)
+                            {
+                                let ptr = *obs_maps_ptr.get_or_insert_with(|| {
+                                    b.ins().load(
+                                        regs.ptr_ty,
+                                        MemFlags::trusted(),
+                                        regs.ctx,
+                                        offset_of!(JitCtx, wall_obs_maps) as i32,
+                                    )
+                                });
+                                let mbase = b.ins().iadd_imm(ptr, i64::from(map_start));
+                                let old_ext = if regs.ptr_ty == types::I64 {
+                                    b.ins().uextend(types::I64, old_s)
+                                } else {
+                                    old_s
+                                };
+                                let new_ext = if regs.ptr_ty == types::I64 {
+                                    b.ins().uextend(types::I64, new_s)
+                                } else {
+                                    new_s
+                                };
+                                let oaddr = b.ins().iadd(mbase, old_ext);
+                                let naddr = b.ins().iadd(mbase, new_ext);
+                                let ocls =
+                                    b.ins().uload8(types::I32, MemFlags::trusted(), oaddr, 0);
+                                let ncls =
+                                    b.ins().uload8(types::I32, MemFlags::trusted(), naddr, 0);
+                                let cdiff = b.ins().icmp(IntCC::NotEqual, ocls, ncls);
+                                let check_obs_blk = b.create_block();
+                                let skip_obs_blk = b.create_block();
+                                b.ins().brif(cdiff, check_obs_blk, &[], skip_obs_blk, &[]);
+                                b.switch_to_block(check_obs_blk);
+                                b.seal_block(check_obs_blk);
+                                let cur_o = load_state_byte(b, regs, fan_dst);
+                                let o_off = b.ins().icmp_imm(IntCC::Equal, cur_o, 0);
+                                let sched_blk = b.create_block();
+                                b.ins().brif(o_off, sched_blk, &[], skip_obs_blk, &[]);
+                                b.switch_to_block(sched_blk);
+                                b.seal_block(sched_blk);
+                                emit_schedule_call(b, regs, refs, fan_dst, 2, PRIO_NORMAL);
+                                b.ins().jump(skip_obs_blk, &[]);
+                                b.switch_to_block(skip_obs_blk);
+                                b.seal_block(skip_obs_blk);
+                            } else {
+                                let cur_o = load_state_byte(b, regs, fan_dst);
+                                let o_off = b.ins().icmp_imm(IntCC::Equal, cur_o, 0);
+                                let sched_blk = b.create_block();
+                                let skip_obs_blk = b.create_block();
+                                b.ins().brif(o_off, sched_blk, &[], skip_obs_blk, &[]);
+                                b.switch_to_block(sched_blk);
+                                b.seal_block(sched_blk);
+                                emit_schedule_call(b, regs, refs, fan_dst, 2, PRIO_NORMAL);
+                                b.ins().jump(skip_obs_blk, &[]);
+                                b.switch_to_block(skip_obs_blk);
+                                b.seal_block(skip_obs_blk);
+                            }
+                        } else {
+                            let fd_v = b.ins().iconst(types::I32, i64::from(fan_dst));
+                            b.ins().call(refs.cold_notify, &[regs.ctx, fd_v]);
+                        }
+                    }
+                    b.ins().jump(next_blk, &[]);
+                    b.switch_to_block(next_blk);
+                    b.seal_block(next_blk);
+                }
+            }
             TickNodeKind::Lever | TickNodeKind::Button { .. } => {}
         }
     }
@@ -3756,7 +4000,8 @@ fn emit_gate_fire(
         | TickNodeKind::CopperBulb
         | TickNodeKind::NoteBlock
         | TickNodeKind::Trapdoor
-        | TickNodeKind::WireProbe => {
+        | TickNodeKind::WireProbe
+        | TickNodeKind::Wall { .. } => {
             b.ins().jump(done_blk, &[]);
         }
     }

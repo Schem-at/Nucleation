@@ -57,6 +57,7 @@ pub(crate) const EXT_NOTE_BLOCK: u32 = 1;
 pub(crate) const EXT_TRAPDOOR: u32 = 2;
 pub(crate) const EXT_OBSERVER: u32 = 3;
 pub(crate) const EXT_WIRE_PROBE: u32 = 4;
+pub(crate) const EXT_WALL: u32 = 5;
 
 pub(crate) const META_PRIO_BIT: u32 = 1 << 3;
 pub(crate) const META_SUBTRACT_BIT: u32 = 1 << 4;
@@ -138,6 +139,14 @@ pub enum TickNodeKind {
     /// static `redstone_wire` cell; tracks `0..=15` wire power and fires
     /// watching observers on any power-level change.
     WireProbe,
+    /// Active non-waterlogged `*_wall` (or collapsed vertical wallstone column
+    /// `w_0 -> w_1 -> ... -> w_{k-1}`): 0-tick state-transition LUT over its
+    /// shape-changing inputs (`rear_edges`), firing watching `Observer`s (with
+    /// per-observer state-equivalence filtering) and downstream `Wall`s.
+    Wall {
+        /// Index into `TickTopology::wall_nodes`.
+        wall_idx: u32,
+    },
 }
 
 /// Weighted fan-in edge from another dynamic node (`src`), attenuating by `loss` (0..=14).
@@ -241,6 +250,30 @@ pub(crate) struct LockBank {
     pub(crate) rear_base: u32,
 }
 
+/// Compiled metadata for one active wallstone column node (`TickNodeKind::Wall`).
+#[derive(Clone)]
+pub(crate) struct WallNodeSpec {
+    /// Number of distinct reachable column states `M` (`2 <= M <= 64`).
+    pub(crate) num_states: u8,
+    /// Per-input encoding matching `node.rear_edges`:
+    /// - `0`: binary non-trapdoor gate (`(state[src] & 15) != 0`, radix 2)
+    /// - `1`: binary trapdoor / fence gate (`(state[src] & 16) != 0`, radix 2)
+    /// - `2..=64`: upstream `Wall` node (`state[src]`, radix `r`)
+    pub(crate) input_radices: Vec<u8>,
+    /// Start offset into `TickTopology::wall_luts`.
+    pub(crate) lut_start: u32,
+    /// Length of LUT slice (`product of radices <= 64`).
+    pub(crate) lut_len: u8,
+    /// Physical wall positions `[w_0, w_1, ..., w_{k-1}]` collapsed into this node.
+    pub(crate) positions: Vec<Pos>,
+    /// Row-major `col_state_desc_ids[h * num_states + s]` indexing `TickTopology::wall_state_descs`.
+    pub(crate) col_state_desc_ids: Vec<u16>,
+    /// Per-observer equivalence-class map offsets `(observer_node_id, obs_map_start)` into
+    /// `TickTopology::wall_obs_maps` for watchers whose watched height has fewer than
+    /// `num_states` distinct states (empty for standard 2-state columns).
+    pub(crate) obs_filters: Vec<(u32, u32)>,
+}
+
 /// Immutable compiled graph shared via `Arc` across cloned / parallel instances.
 pub(crate) struct TickTopology {
     /// Length `N + 1` (last entry is a sentinel holding `fanout_start = fanout_tagged.len()`).
@@ -284,6 +317,14 @@ pub(crate) struct TickTopology {
     pub(crate) chain_stages: FxHashMap<u32, Vec<(u8, bool)>>,
     /// Initial runtime state for each `DelayChain` (indexed by `hot_nodes[id].side_ref`).
     pub(crate) initial_chains: Vec<DelayChainState>,
+    /// Compiled wallstone nodes (empty when the circuit has no active walls).
+    pub(crate) wall_nodes: Vec<WallNodeSpec>,
+    /// Flat wallstone state-transition LUT bytes (`WallNodeSpec::lut_start`).
+    pub(crate) wall_luts: Vec<u8>,
+    /// Flat per-observer wallstone equivalence-class maps (`WallNodeSpec::obs_filters`).
+    pub(crate) wall_obs_maps: Vec<u8>,
+    /// Deduplicated canonical vanilla block descriptor strings for active wall states.
+    pub(crate) wall_state_descs: Vec<String>,
     /// Per-active-node flag: `true` for virtual external boundary port nodes owned by a
     /// dynamic host (skipped by `sync_to_sim` and treated as analog `0..=15` emitters).
     pub(crate) external_nodes: Vec<bool>,
@@ -800,7 +841,8 @@ impl TickGraph {
                 | TickNodeKind::NoteBlock
                 | TickNodeKind::Trapdoor
                 | TickNodeKind::Observer
-                | TickNodeKind::WireProbe => {}
+                | TickNodeKind::WireProbe
+                | TickNodeKind::Wall { .. } => {}
             }
         }
 
@@ -925,7 +967,7 @@ impl TickGraph {
         for &p in actions {
             g.use_block(p)?;
         }
-        let mut prev: Vec<u8> = (0..n).map(|i| g.output_of(i as u32)).collect();
+        let mut prev: Vec<u8> = g.state.clone();
         let mut fired_seen = vec![false; n];
         let mut fired_order: Vec<u32> = Vec::with_capacity(n.min(4096));
 
@@ -948,7 +990,7 @@ impl TickGraph {
             }
             g.step();
             for i in 0..n {
-                let cur = g.output_of(i as u32);
+                let cur = g.state[i];
                 if cur != prev[i] {
                     prev[i] = cur;
                     if !fired_seen[i] {
@@ -1086,6 +1128,8 @@ impl TickGraph {
                 let new_c_idx = initial_chains.len() as u32;
                 initial_chains.push(self.topo.initial_chains[hn.side_ref as usize]);
                 hn.side_ref = new_c_idx;
+            } else if let TickNodeKind::Wall { wall_idx } = on.kind {
+                hn.side_ref = wall_idx;
             } else {
                 hn.side_ref = if side_len == 1 {
                     side_edges_packed[side_start as usize]
@@ -1166,6 +1210,19 @@ impl TickGraph {
             }
         }
 
+        let wall_nodes: Vec<WallNodeSpec> = self
+            .topo
+            .wall_nodes
+            .iter()
+            .map(|spec| {
+                let mut cloned = spec.clone();
+                for (oid, _) in &mut cloned.obs_filters {
+                    *oid = old_to_new[*oid as usize];
+                }
+                cloned
+            })
+            .collect();
+
         let (node_tag, fanout_tagged, lock_banks, lock_bank_rears) =
             build_fast_tags_and_lock_banks(
                 &nodes,
@@ -1201,6 +1258,10 @@ impl TickGraph {
             chain_taps,
             chain_stages,
             initial_chains,
+            wall_nodes,
+            wall_luts: self.topo.wall_luts.clone(),
+            wall_obs_maps: self.topo.wall_obs_maps.clone(),
+            wall_state_descs: self.topo.wall_state_descs.clone(),
             external_nodes,
             folded_constants: self.topo.folded_constants,
             folded_cse: self.topo.folded_cse,
@@ -1331,7 +1392,7 @@ impl TickGraph {
                         block_changed = true;
                     }
                 }
-                TickNodeKind::WireProbe => {
+                TickNodeKind::WireProbe | TickNodeKind::Wall { .. } => {
                     return 0;
                 }
             }
@@ -1349,11 +1410,41 @@ impl TickGraph {
             count
         };
 
+        let wall_sids: Vec<StateId> = if self.topo.wall_state_descs.is_empty() {
+            Vec::new()
+        } else {
+            self.topo
+                .wall_state_descs
+                .iter()
+                .map(|desc| {
+                    sim.registry()
+                        .get(desc)
+                        .or_else(|| sim.registry_mut().intern(desc).ok())
+                        .unwrap_or(StateId::AIR)
+                })
+                .collect()
+        };
+
         for (idx, n) in self.topo.nodes.iter().enumerate() {
             if self.topo.external_nodes.get(idx).copied().unwrap_or(false) {
                 continue;
             }
-            updated += sync_one(sim, n.pos, n.kind, self.state[idx]);
+            if let TickNodeKind::Wall { wall_idx } = n.kind {
+                let s = usize::from(self.state[idx]);
+                let spec = &self.topo.wall_nodes[wall_idx as usize];
+                let m = usize::from(spec.num_states);
+                if s < m {
+                    for (h, &wpos) in spec.positions.iter().enumerate() {
+                        let target_sid = wall_sids[usize::from(spec.col_state_desc_ids[h * m + s])];
+                        if target_sid != StateId::AIR && sim.world().get(wpos) != target_sid {
+                            sim.world_mut().set(wpos, target_sid);
+                            updated += 1;
+                        }
+                    }
+                }
+            } else {
+                updated += sync_one(sim, n.pos, n.kind, self.state[idx]);
+            }
         }
         for &(pos, kind, id) in &self.topo.cse_aliases {
             updated += sync_one(sim, pos, kind, self.state[id as usize]);
@@ -1394,6 +1485,13 @@ impl TickGraph {
 
     pub(crate) fn cse_aliases(&self) -> &[(Pos, TickNodeKind, u32)] {
         &self.topo.cse_aliases
+    }
+
+    pub(crate) fn wall_positions(&self) -> impl Iterator<Item = Pos> + '_ {
+        self.topo
+            .wall_nodes
+            .iter()
+            .flat_map(|spec| spec.positions.iter().copied())
     }
 
     #[inline]
@@ -2255,9 +2353,68 @@ impl TickGraph {
                         }
                     }
                 }
+                EXT_WALL => {
+                    self.eval_wall_node(id, hn.side_ref);
+                }
                 _ => {}
             },
             _ => {}
+        }
+    }
+
+    #[inline]
+    fn eval_wall_node(&mut self, id: u32, wall_idx: u32) {
+        let idx = id as usize;
+        let rs = self.topo.nodes[idx].rear_start as usize;
+        let (new_s, old_s) = {
+            let spec = &self.topo.wall_nodes[wall_idx as usize];
+            let mut lut_idx = 0usize;
+            for (k, &mode) in spec.input_radices.iter().enumerate() {
+                let src = self.topo.rear_edges[rs + k].src as usize;
+                let sv = unsafe { *self.state.get_unchecked(src) };
+                let (digit, radix) = match mode {
+                    0 => (usize::from((sv & 15) != 0), 2usize),
+                    1 => (usize::from((sv & 16) != 0), 2usize),
+                    r => (usize::from(sv), usize::from(r)),
+                };
+                lut_idx = lut_idx * radix + digit;
+            }
+            let new_s = self.topo.wall_luts[spec.lut_start as usize + lut_idx];
+            let old_s = unsafe { *self.state.get_unchecked(idx) };
+            (new_s, old_s)
+        };
+        if new_s == old_s {
+            return;
+        }
+        unsafe {
+            *self.state.get_unchecked_mut(idx) = new_s;
+        }
+        self.total_updates += 1;
+
+        let f_start = unsafe { self.topo.hot_nodes.get_unchecked(idx).fanout_start } as usize;
+        let f_end = unsafe { self.topo.hot_nodes.get_unchecked(idx + 1).fanout_start } as usize;
+        let slot_d2 = ((self.tick + 2) as usize) & WHEEL_MASK;
+        for pos in f_start..f_end {
+            let entry = unsafe { *self.topo.fanout_tagged.get_unchecked(pos) };
+            let dst = entry & NODE_ID_MASK;
+            let d_idx = dst as usize;
+            let m = unsafe { self.topo.hot_nodes.get_unchecked(d_idx).meta };
+            if (m & 7) == KIND_EXT && ((m >> 3) & 7) == EXT_OBSERVER {
+                let obs_changed = self.topo.wall_nodes[wall_idx as usize]
+                    .obs_filters
+                    .iter()
+                    .find(|&&(oid, _)| oid == dst)
+                    .is_none_or(|&(_, map_start)| {
+                        let base = map_start as usize;
+                        self.topo.wall_obs_maps[base + usize::from(new_s)]
+                            != self.topo.wall_obs_maps[base + usize::from(old_s)]
+                    });
+                if obs_changed && unsafe { *self.state.get_unchecked(d_idx) } == 0 {
+                    self.schedule_slot_const::<PRIO_NORMAL>(dst, slot_d2);
+                }
+            } else {
+                self.on_neighbor_changed_ext::<true>(dst);
+            }
         }
     }
 
@@ -2632,6 +2789,8 @@ enum BlockKind {
     Trapdoor,
     Observer(Dir),
     WireProbe,
+    Wall,
+    ActiveWall(usize),
     RedstoneBlock,
     Container,
 }
@@ -2687,6 +2846,14 @@ fn classify_block(id: StateId, reg: &mut StateRegistry) -> Result<Part, CompileE
         "note_block" => (BlockKind::NoteBlock, ""),
         n if n.ends_with("_trapdoor") || n.ends_with("_fence_gate") => (BlockKind::Trapdoor, ""),
         "observer" => (BlockKind::Observer(face6()?), "powered"),
+        n if n.ends_with("_wall") => {
+            if desc.flag("waterlogged") {
+                return Err(CompileError::UnsupportedComponent(format!(
+                    "waterlogged wall {name} requires full mc-tick simulation"
+                )));
+            }
+            (BlockKind::Wall, "")
+        }
         "redstone_block" => (BlockKind::RedstoneBlock, ""),
         "barrel" | "chest" | "trapped_chest" | "furnace" | "blast_furnace" | "smoker"
         | "brewing_stand" | "shulker_box" | "composter" | "lectern" | "cauldron" | "jukebox"
@@ -2953,6 +3120,8 @@ impl<'a> Extractor<'a> {
                 | BlockKind::CopperBulb
                 | BlockKind::NoteBlock
                 | BlockKind::Trapdoor
+                | BlockKind::Wall
+                | BlockKind::ActiveWall(_)
         ) && !p_solid
         {
             return;
@@ -3289,8 +3458,89 @@ impl RawNode {
                 }
                 None
             }
+            TickNodeKind::Wall { .. } => None,
         }
     }
+}
+
+const WALL_SIDES: [Dir; 4] = [North, East, South, West];
+const WALL_PROPS: [&str; 4] = ["north", "east", "south", "west"];
+const WALL_VALS: [&str; 3] = ["none", "low", "tall"];
+
+fn parse_wall_state(desc: &Descriptor) -> ([u8; 4], bool) {
+    let sides = WALL_PROPS.map(|p| match desc.get(p) {
+        Some("low") => 1u8,
+        Some("tall") => 2u8,
+        _ => 0u8,
+    });
+    (sides, desc.flag("up"))
+}
+
+fn format_wall_state(base_name: &str, sides: [u8; 4], up: bool) -> String {
+    format!(
+        "{base_name}[east={},north={},south={},up={},waterlogged=false,west={}]",
+        WALL_VALS[usize::from(sides[1])],
+        WALL_VALS[usize::from(sides[0])],
+        WALL_VALS[usize::from(sides[2])],
+        if up { "true" } else { "false" },
+        WALL_VALS[usize::from(sides[3])],
+    )
+}
+
+#[inline]
+fn compute_wall_state(
+    connected: [bool; 4],
+    cover: [bool; 5],
+    override_post: bool,
+) -> ([u8; 4], bool) {
+    let sides = std::array::from_fn(|i| {
+        if !connected[i] {
+            0
+        } else if cover[i] {
+            2
+        } else {
+            1
+        }
+    });
+    let asymmetric = connected.iter().all(|c| !c)
+        || connected[0] != connected[2]
+        || connected[1] != connected[3];
+    let opposite_tall = (sides[0] == 2 && sides[2] == 2) || (sides[1] == 2 && sides[3] == 2);
+    let up = override_post || asymmetric || (!opposite_tall && cover[4]);
+    (sides, up)
+}
+
+/// Restrict a mixed-radix wallstone LUT by fixing digit `remove_pos` to `fixed_digit`.
+fn restrict_wall_lut(lut: &[u8], radices: &[u8], remove_pos: usize, fixed_digit: u8) -> Vec<u8> {
+    let r_of = |mode: u8| -> usize { if mode <= 1 { 2 } else { usize::from(mode) } };
+    let mut after_stride = 1usize;
+    for &m in &radices[remove_pos + 1..] {
+        after_stride *= r_of(m);
+    }
+    let rem_r = r_of(radices[remove_pos]);
+    let block_stride = rem_r * after_stride;
+    let before_count = lut.len() / block_stride;
+    let mut out = Vec::with_capacity(before_count * after_stride);
+    let fd = usize::from(fixed_digit);
+    for b in 0..before_count {
+        let start = b * block_stride + fd * after_stride;
+        out.extend_from_slice(&lut[start..start + after_stride]);
+    }
+    out
+}
+
+struct RawWallSpec {
+    num_states: u8,
+    input_edges: Vec<(u32, u8)>,
+    input_radices: Vec<u8>,
+    lut: Vec<u8>,
+    positions: Vec<Pos>,
+    /// Row-major `col_sids[h * num_states + s]` in `extract`'s `reg`.
+    col_sids: Vec<StateId>,
+    /// Row-major canonical descriptor strings for `sync_to_sim`.
+    col_descs: Vec<String>,
+    /// `(obs_raw_id, class_map_of_len_num_states)` for filtered watching observers.
+    obs_filters: Vec<(u32, Vec<u8>)>,
 }
 
 fn extract_tick_graph(sim: &Simulation) -> Result<TickGraph, CompileError> {
@@ -3326,6 +3576,9 @@ fn extract_tick_graph_with_exclusions(
     let mut pos_to_id: FxHashMap<Pos, u32> = FxHashMap::with_hasher(FxBuildHasher);
     let mut initial_output: Vec<u8> = Vec::new();
     let mut initial_locked: Vec<u8> = Vec::new();
+    let mut wall_positions: FxHashMap<Pos, StateId> = FxHashMap::with_hasher(FxBuildHasher);
+    // `(off_sid, on_sid, is_trapdoor)` for non-wall static mutable nodes (`0..base_gate_count`).
+    let mut node_state_pairs: Vec<(StateId, StateId, bool)> = Vec::new();
 
     for (pos, sid) in sim.world().iter_non_air() {
         if let Some((excluded, _, _, luts)) = partition {
@@ -3365,6 +3618,7 @@ fn extract_tick_graph_with_exclusions(
                 let id = node_positions.len() as u32;
                 pos_to_id.insert(pos, id);
                 node_positions.push((pos, part.kind));
+                node_state_pairs.push((part.off, part.on, false));
                 initial_output.push(if desc.contains("powered=true") { 15 } else { 0 });
                 initial_locked.push(if desc.contains("locked=true") { 1 } else { 0 });
                 world.set(pos, part.off);
@@ -3373,6 +3627,7 @@ fn extract_tick_graph_with_exclusions(
                 let id = node_positions.len() as u32;
                 pos_to_id.insert(pos, id);
                 node_positions.push((pos, part.kind));
+                node_state_pairs.push((part.off, part.on, false));
                 let out = sim
                     .comparator_outputs()
                     .get(&pos)
@@ -3386,6 +3641,7 @@ fn extract_tick_graph_with_exclusions(
                 let id = node_positions.len() as u32;
                 pos_to_id.insert(pos, id);
                 node_positions.push((pos, part.kind));
+                node_state_pairs.push((part.off, part.on, false));
                 initial_output.push(if desc.contains("lit=true") { 15 } else { 0 });
                 initial_locked.push(0);
                 world.set(pos, part.off);
@@ -3394,6 +3650,7 @@ fn extract_tick_graph_with_exclusions(
                 let id = node_positions.len() as u32;
                 pos_to_id.insert(pos, id);
                 node_positions.push((pos, part.kind));
+                node_state_pairs.push((sid, sid, false));
                 initial_output.push(if desc.contains("lit=true") { 15 } else { 0 });
                 initial_locked.push(0);
             }
@@ -3401,6 +3658,7 @@ fn extract_tick_graph_with_exclusions(
                 let id = node_positions.len() as u32;
                 pos_to_id.insert(pos, id);
                 node_positions.push((pos, part.kind));
+                node_state_pairs.push((sid, sid, false));
                 initial_output.push(if desc.contains("lit=true") { 15 } else { 0 });
                 initial_locked.push(if desc.contains("powered=true") { 1 } else { 0 });
             }
@@ -3408,6 +3666,7 @@ fn extract_tick_graph_with_exclusions(
                 let id = node_positions.len() as u32;
                 pos_to_id.insert(pos, id);
                 node_positions.push((pos, part.kind));
+                node_state_pairs.push((sid, sid, false));
                 initial_output.push(if desc.contains("powered=true") { 15 } else { 0 });
                 initial_locked.push(0);
             }
@@ -3415,6 +3674,12 @@ fn extract_tick_graph_with_exclusions(
                 let id = node_positions.len() as u32;
                 pos_to_id.insert(pos, id);
                 node_positions.push((pos, part.kind));
+                let parsed = Descriptor::parse(desc);
+                let off_s = Descriptor::parse(&parsed.with("open", "false")).with("powered", "false");
+                let on_s = Descriptor::parse(&parsed.with("open", "true")).with("powered", "true");
+                let off_id = reg.intern(&off_s).unwrap_or(sid);
+                let on_id = reg.intern(&on_s).unwrap_or(sid);
+                node_state_pairs.push((off_id, on_id, true));
                 initial_output.push(if desc.contains("powered=true") { 15 } else { 0 });
                 initial_locked.push(if desc.contains("open=true") { 1 } else { 0 });
             }
@@ -3422,6 +3687,7 @@ fn extract_tick_graph_with_exclusions(
                 let id = node_positions.len() as u32;
                 pos_to_id.insert(pos, id);
                 node_positions.push((pos, part.kind));
+                node_state_pairs.push((part.off, part.on, false));
                 initial_output.push(if desc.contains("powered=true") { 15 } else { 0 });
                 initial_locked.push(0);
                 world.set(pos, part.off);
@@ -3430,6 +3696,7 @@ fn extract_tick_graph_with_exclusions(
                 let id = node_positions.len() as u32;
                 pos_to_id.insert(pos, id);
                 node_positions.push((pos, part.kind));
+                node_state_pairs.push((part.off, part.on, false));
                 initial_output.push(if desc.contains("powered=true") { 15 } else { 0 });
                 initial_locked.push(0);
                 world.set(pos, part.off);
@@ -3437,17 +3704,340 @@ fn extract_tick_graph_with_exclusions(
             BlockKind::Wire => {
                 world.set(pos, part.off);
             }
+            BlockKind::Wall => {
+                wall_positions.insert(pos, sid);
+            }
             BlockKind::WireProbe
+            | BlockKind::ActiveWall(_)
             | BlockKind::Passive
             | BlockKind::RedstoneBlock
             | BlockKind::Container => {}
         }
     }
 
-    // Real physical gate count (before any virtual `WireProbe` nodes).
+    let rules = mc_tick::register_all(&mut reg, &mut Default::default());
+
+    // Discover active non-waterlogged `*_wall` blocks and collapse straight vertical
+    // wallstone columns `w_0 -> w_1 -> ... -> w_{k-1}` into single `TickNodeKind::Wall`
+    // LUT nodes (0-tick, exact vanilla `Wall::on_shape_update` rules via `VanillaRules`).
+    let mut raw_wall_specs: Vec<RawWallSpec> = Vec::new();
+    // Maps every active physical wall position to `(wall_raw_node_id, raw_wall_idx, col_height)`.
+    let mut wall_pos_to_raw: FxHashMap<Pos, (u32, usize, usize)> =
+        FxHashMap::with_hasher(FxBuildHasher);
+    if !wall_positions.is_empty() {
+        type WallCoverPair = ([bool; 5], bool);
+        struct WallInputs {
+            base_name: String,
+            init_sid: StateId,
+            init_sides: [u8; 4],
+            init_up: bool,
+            // `(side_idx, src_id, is_trapdoor, c_off, c_on)`
+            horiz: Vec<(usize, u32, bool, bool, bool)>,
+            // Optional mutable non-wall `Up` trigger: `(src_id, is_trapdoor, cov_off, cov_on)`
+            up_bin: Option<(u32, bool, WallCoverPair, WallCoverPair)>,
+            // Constant `Up` cover when `above` is neither a mutable non-wall nor a wall.
+            up_const: WallCoverPair,
+        }
+
+        let mut wall_info: FxHashMap<Pos, WallInputs> = FxHashMap::with_hasher(FxBuildHasher);
+        let mut active_walls: FxHashSet<Pos> = FxHashSet::with_hasher(FxBuildHasher);
+        let mut seed_queue: VecDeque<Pos> = VecDeque::new();
+
+        for (&wpos, &wsid) in &wall_positions {
+            let desc_str = reg.descriptor(wsid).unwrap_or("");
+            let desc = Descriptor::parse(desc_str);
+            let (init_sides, init_up) = parse_wall_state(&desc);
+            let init_conn = init_sides.map(|s| s != 0);
+            let mut horiz = Vec::new();
+            for (i, &dir) in WALL_SIDES.iter().enumerate() {
+                let nb = wpos.offset(dir);
+                if let Some(&src_id) = pos_to_id.get(&nb) {
+                    let (off_sid, on_sid, is_td) = node_state_pairs[src_id as usize];
+                    let c_off = rules.wall_connects_state(off_sid, dir.opposite());
+                    let c_on = rules.wall_connects_state(on_sid, dir.opposite());
+                    if c_off != c_on {
+                        horiz.push((i, src_id, is_td, c_off, c_on));
+                    } else if c_off != init_conn[i] {
+                        return Err(CompileError::UnsupportedComponent(format!(
+                            "unsettled wall at {wpos:?} adjacent to mutable block at {nb:?}"
+                        )));
+                    }
+                }
+            }
+            let above = wpos.offset(Up);
+            let mut up_bin = None;
+            let mut up_const = ([false; 5], false);
+            if let Some(&src_id) = pos_to_id.get(&above) {
+                let (off_sid, on_sid, is_td) = node_state_pairs[src_id as usize];
+                let cov_off = rules.wall_cover_state(off_sid);
+                let cov_on = rules.wall_cover_state(on_sid);
+                if cov_off != cov_on {
+                    up_bin = Some((src_id, is_td, cov_off, cov_on));
+                } else {
+                    up_const = cov_off;
+                    let (es, eu) = compute_wall_state(init_conn, cov_off.0, cov_off.1);
+                    if (es, eu) != (init_sides, init_up) {
+                        return Err(CompileError::UnsupportedComponent(format!(
+                            "unsettled wall at {wpos:?} below mutable block at {above:?}"
+                        )));
+                    }
+                }
+            } else if let Some(&above_wsid) = wall_positions.get(&above) {
+                up_const = rules.wall_cover_state(above_wsid);
+            } else {
+                up_const = rules.wall_cover_state(sim.world().get(above));
+            }
+
+            let is_seed = !horiz.is_empty() || up_bin.is_some();
+            wall_info.insert(
+                wpos,
+                WallInputs {
+                    base_name: desc.name,
+                    init_sid: wsid,
+                    init_sides,
+                    init_up,
+                    horiz,
+                    up_bin,
+                    up_const,
+                },
+            );
+            if is_seed && active_walls.insert(wpos) {
+                seed_queue.push_back(wpos);
+            }
+        }
+
+        // Propagate downward through stacked walls (`Dir::Down`).
+        while let Some(wpos) = seed_queue.pop_front() {
+            let below = wpos.offset(Down);
+            if wall_positions.contains_key(&below) && active_walls.insert(below) {
+                seed_queue.push_back(below);
+            }
+        }
+
+        // Partition active walls into maximal vertical columns `[w_0, w_1, ..., w_{k-1}]`
+        // ordered top-down by head `y` so any parent wall above `w_0` is compiled first.
+        let mut heads: Vec<Pos> = active_walls
+            .iter()
+            .copied()
+            .filter(|&wpos| {
+                let wi = &wall_info[&wpos];
+                !wi.horiz.is_empty()
+                    || wi.up_bin.is_some()
+                    || !active_walls.contains(&wpos.offset(Up))
+            })
+            .collect();
+        heads.sort_unstable_by(|a, b| b.y.cmp(&a.y).then(a.x.cmp(&b.x)).then(a.z.cmp(&b.z)));
+
+        for head in heads {
+            let mut col = vec![head];
+            let mut cur = head.offset(Down);
+            while active_walls.contains(&cur) {
+                let wi = &wall_info[&cur];
+                if !wi.horiz.is_empty() || wi.up_bin.is_some() {
+                    break;
+                }
+                col.push(cur);
+                cur = cur.offset(Down);
+            }
+
+            let head_wi = &wall_info[&head];
+            let mut input_edges: Vec<(u32, u8)> = Vec::new();
+            let mut input_radices: Vec<u8> = Vec::new();
+            let mut parent_covers: Option<Vec<WallCoverPair>> = None;
+            let above_head = head.offset(Up);
+            if let Some(&(parent_raw_id, parent_widx, parent_h)) =
+                wall_pos_to_raw.get(&above_head)
+            {
+                let pspec = &raw_wall_specs[parent_widx];
+                let pm = usize::from(pspec.num_states);
+                let covers: Vec<WallCoverPair> = (0..pm)
+                    .map(|s| rules.wall_cover_state(pspec.col_sids[parent_h * pm + s]))
+                    .collect();
+                if covers.iter().any(|&c| c != covers[0]) {
+                    input_edges.push((parent_raw_id, 0));
+                    input_radices.push(pspec.num_states);
+                    parent_covers = Some(covers);
+                }
+            }
+            for &(_, src_id, is_td, _, _) in &head_wi.horiz {
+                input_edges.push((src_id, 0));
+                input_radices.push(u8::from(is_td));
+            }
+            if let Some((src_id, is_td, _, _)) = head_wi.up_bin {
+                input_edges.push((src_id, 0));
+                input_radices.push(u8::from(is_td));
+            }
+            if input_radices.is_empty() {
+                continue;
+            }
+            let lut_len: usize = input_radices
+                .iter()
+                .map(|&m| if m <= 1 { 2usize } else { usize::from(m) })
+                .try_fold(1usize, |acc, r| acc.checked_mul(r))
+                .unwrap_or(usize::MAX);
+            if lut_len > 64 {
+                return Err(CompileError::UnsupportedComponent(format!(
+                    "wallstone node at {head:?} requires LUT size {lut_len} (> 64)"
+                )));
+            }
+
+            // Evaluate exact vanilla state for every input combination down the column.
+            let col_len = col.len();
+            let mut eval_sids: Vec<Vec<StateId>> = vec![Vec::with_capacity(col_len); lut_len];
+            let mut eval_descs: Vec<Vec<String>> = vec![Vec::with_capacity(col_len); lut_len];
+            for (idx, (sids_row, descs_row)) in
+                eval_sids.iter_mut().zip(eval_descs.iter_mut()).enumerate()
+            {
+                let mut digits = vec![0usize; input_radices.len()];
+                let mut rem = idx;
+                for (digit, &rmode) in digits.iter_mut().zip(input_radices.iter()).rev() {
+                    let r = if rmode <= 1 { 2usize } else { usize::from(rmode) };
+                    *digit = rem % r;
+                    rem /= r;
+                }
+                let mut d_pos = 0usize;
+                let mut head_cover = head_wi.up_const;
+                if let Some(ref pcovs) = parent_covers {
+                    head_cover = pcovs[digits[d_pos]];
+                    d_pos += 1;
+                }
+                let mut conn = head_wi.init_sides.map(|s| s != 0);
+                for &(side_i, _, _, c_off, c_on) in &head_wi.horiz {
+                    conn[side_i] = if digits[d_pos] != 0 { c_on } else { c_off };
+                    d_pos += 1;
+                }
+                if let Some((_, _, cov_off, cov_on)) = head_wi.up_bin {
+                    head_cover = if digits[d_pos] != 0 { cov_on } else { cov_off };
+                }
+
+                let (s0, u0) = compute_wall_state(conn, head_cover.0, head_cover.1);
+                let d0 = format_wall_state(&head_wi.base_name, s0, u0);
+                let sid0 = reg.get(&d0).unwrap_or(head_wi.init_sid);
+                sids_row.push(sid0);
+                descs_row.push(d0);
+
+                let mut prev_sid = sid0;
+                for &wpos in &col[1..] {
+                    let wi = &wall_info[&wpos];
+                    let wconn = wi.init_sides.map(|s| s != 0);
+                    let (cov, ov) = rules.wall_cover_state(prev_sid);
+                    let (si, ui) = compute_wall_state(wconn, cov, ov);
+                    let di = format_wall_state(&wi.base_name, si, ui);
+                    let sidi = reg.get(&di).unwrap_or(wi.init_sid);
+                    sids_row.push(sidi);
+                    descs_row.push(di);
+                    prev_sid = sidi;
+                }
+            }
+
+            // Truncate column before the first wall that NEVER changes from its initial state.
+            let mut k_eff = 0usize;
+            while k_eff < col_len {
+                let init_sid = wall_info[&col[k_eff]].init_sid;
+                if eval_sids.iter().any(|row| row[k_eff] != init_sid) {
+                    k_eff += 1;
+                } else {
+                    break;
+                }
+            }
+            if k_eff == 0 {
+                continue;
+            }
+            let eff_col = col[..k_eff].to_vec();
+
+            // Verify passive horizontal flanking walls next to active walls are settled.
+            for &wpos in &eff_col {
+                for &dir in &WALL_SIDES {
+                    let nb = wpos.offset(dir);
+                    if wall_positions.contains_key(&nb) && !active_walls.contains(&nb) {
+                        let nb_wi = &wall_info[&nb];
+                        let mut nb_conn = nb_wi.init_sides.map(|s| s != 0);
+                        let opp_i = WALL_SIDES
+                            .iter()
+                            .position(|&d| d == dir.opposite())
+                            .unwrap();
+                        nb_conn[opp_i] = true;
+                        let (cov, ov) = nb_wi.up_const;
+                        let (ns, nu) = compute_wall_state(nb_conn, cov, ov);
+                        if (ns, nu) != (nb_wi.init_sides, nb_wi.init_up) {
+                            return Err(CompileError::UnsupportedComponent(format!(
+                                "unsettled flanking wall at {nb:?} next to active wall at {wpos:?}"
+                            )));
+                        }
+                    }
+                }
+            }
+
+            // Deduplicate reachable column state vectors; index 0 is ALWAYS the initial state!
+            let init_sids: Vec<StateId> = eff_col.iter().map(|p| wall_info[p].init_sid).collect();
+            let init_descs: Vec<String> = eff_col
+                .iter()
+                .map(|p| {
+                    let wi = &wall_info[p];
+                    format_wall_state(&wi.base_name, wi.init_sides, wi.init_up)
+                })
+                .collect();
+            let mut state_vecs: Vec<Vec<StateId>> = vec![init_sids];
+            let mut state_descs: Vec<Vec<String>> = vec![init_descs];
+            let mut lut = vec![0u8; lut_len];
+            for (idx, lut_slot) in lut.iter_mut().enumerate() {
+                let slice = &eval_sids[idx][..k_eff];
+                let s_idx = if let Some(pos) = state_vecs.iter().position(|v| v.as_slice() == slice)
+                {
+                    pos
+                } else {
+                    let next = state_vecs.len();
+                    if next >= 64 {
+                        return Err(CompileError::UnsupportedComponent(format!(
+                            "wallstone column at {head:?} exceeds 64 reachable states"
+                        )));
+                    }
+                    state_vecs.push(slice.to_vec());
+                    state_descs.push(eval_descs[idx][..k_eff].to_vec());
+                    next
+                };
+                *lut_slot = s_idx as u8;
+            }
+            if state_vecs.len() <= 1 {
+                continue;
+            }
+
+            let num_states = state_vecs.len() as u8;
+            let m = usize::from(num_states);
+            let mut col_sids = Vec::with_capacity(k_eff * m);
+            let mut col_descs = Vec::with_capacity(k_eff * m);
+            for h in 0..k_eff {
+                for (sv, dv) in state_vecs.iter().zip(state_descs.iter()) {
+                    col_sids.push(sv[h]);
+                    col_descs.push(dv[h].clone());
+                }
+            }
+
+            let raw_wall_idx = raw_wall_specs.len();
+            let raw_node_id = node_positions.len() as u32;
+            pos_to_id.insert(head, raw_node_id);
+            node_positions.push((head, BlockKind::ActiveWall(raw_wall_idx)));
+            initial_output.push(0);
+            initial_locked.push(0);
+            for (h, &wpos) in eff_col.iter().enumerate() {
+                wall_pos_to_raw.insert(wpos, (raw_node_id, raw_wall_idx, h));
+            }
+            raw_wall_specs.push(RawWallSpec {
+                num_states,
+                input_edges,
+                input_radices,
+                lut,
+                positions: eff_col,
+                col_sids,
+                col_descs,
+                obs_filters: Vec::new(),
+            });
+        }
+    }
+
+    // Real physical gate count (including active wallstone columns, before virtual `WireProbe`s).
     let real_gate_count = node_positions.len();
 
-    let rules = mc_tick::register_all(&mut reg, &mut Default::default());
     let mut parts: Vec<Option<Part>> = vec![
         Some(Part {
             kind: BlockKind::Passive,
@@ -3666,7 +4256,27 @@ fn extract_tick_graph_with_exclusions(
             }
             BlockKind::Observer(facing) => {
                 let watched = pos.offset(facing);
-                if let Some(&w_id) = ex
+                if let Some(&(wall_raw_id, wall_idx, h)) = wall_pos_to_raw.get(&watched) {
+                    rear.add_edge(wall_raw_id, 0);
+                    let wspec = &mut raw_wall_specs[wall_idx];
+                    let m = usize::from(wspec.num_states);
+                    let slice = &wspec.col_sids[h * m..(h + 1) * m];
+                    let mut uniq: Vec<StateId> = Vec::new();
+                    let mut class_map: Vec<u8> = Vec::with_capacity(m);
+                    for &sid in slice {
+                        let cls = if let Some(p) = uniq.iter().position(|&x| x == sid) {
+                            p as u8
+                        } else {
+                            let c = uniq.len() as u8;
+                            uniq.push(sid);
+                            c
+                        };
+                        class_map.push(cls);
+                    }
+                    if uniq.len() < m {
+                        wspec.obs_filters.push((id, class_map));
+                    }
+                } else if let Some(&w_id) = ex
                     .pos_to_id
                     .get(&watched)
                     .or_else(|| wire_probe_ids.get(&watched))
@@ -3674,6 +4284,12 @@ fn extract_tick_graph_with_exclusions(
                     rear.add_edge(w_id, 0);
                 }
                 TickNodeKind::Observer
+            }
+            BlockKind::ActiveWall(raw_wall_idx) => {
+                rear.edges = raw_wall_specs[raw_wall_idx].input_edges.clone();
+                TickNodeKind::Wall {
+                    wall_idx: raw_wall_idx as u32,
+                }
             }
             BlockKind::WireProbe => {
                 let pidx = ex.dust_idx(pos);
@@ -3760,10 +4376,37 @@ fn extract_tick_graph_with_exclusions(
 
     while let Some(u) = fold_q.pop_front() {
         let val = const_val[u as usize].unwrap();
+        let u_locked = raw_nodes[u as usize].init_locked;
         let targets = std::mem::take(&mut raw_fanout[u as usize]);
         for dst in targets {
             let d_idx = dst as usize;
             if const_val[d_idx].is_some() {
+                continue;
+            }
+            if let TickNodeKind::Wall { wall_idx } = raw_nodes[d_idx].kind {
+                let dn = &mut raw_nodes[d_idx];
+                let wspec = &mut raw_wall_specs[wall_idx as usize];
+                let mut k = 0usize;
+                while k < dn.rear_edges.len() {
+                    if dn.rear_edges[k].0 == u {
+                        let mode = wspec.input_radices[k];
+                        let fixed_digit = match mode {
+                            0 => u8::from(val != 0),
+                            1 => u_locked & 1,
+                            _ => val,
+                        };
+                        wspec.lut =
+                            restrict_wall_lut(&wspec.lut, &wspec.input_radices, k, fixed_digit);
+                        wspec.input_radices.remove(k);
+                        dn.rear_edges.remove(k);
+                    } else {
+                        k += 1;
+                    }
+                }
+                if wspec.input_radices.is_empty() || wspec.lut.iter().all(|&s| s == dn.init_out) {
+                    const_val[d_idx] = Some(dn.init_out);
+                    fold_q.push_back(dst);
+                }
                 continue;
             }
             let dn = &mut raw_nodes[d_idx];
@@ -3892,7 +4535,8 @@ fn extract_tick_graph_with_exclusions(
             | TickNodeKind::NoteBlock
             | TickNodeKind::Trapdoor
             | TickNodeKind::Observer
-            | TickNodeKind::WireProbe => None,
+            | TickNodeKind::WireProbe
+            | TickNodeKind::Wall { .. } => None,
         }
     };
 
@@ -3960,12 +4604,22 @@ fn extract_tick_graph_with_exclusions(
             folded_cse += 1;
             continue;
         }
-        let bool_rear = !matches!(raw_nodes[i].kind, TickNodeKind::Comparator { .. });
-        let bool_side = matches!(raw_nodes[i].kind, TickNodeKind::Repeater { .. });
         let mut rear = std::mem::take(&mut raw_nodes[i].rear_edges);
         let mut side = std::mem::take(&mut raw_nodes[i].side_edges);
-        normalize_edges(&mut rear, &rep_of, &raw_nodes, bool_rear);
-        normalize_edges(&mut side, &rep_of, &raw_nodes, bool_side);
+        if matches!(raw_nodes[i].kind, TickNodeKind::Wall { .. }) {
+            for (src, _) in &mut rear {
+                let mut r = *src;
+                while rep_of[r as usize] != r {
+                    r = rep_of[r as usize];
+                }
+                *src = r;
+            }
+        } else {
+            let bool_rear = !matches!(raw_nodes[i].kind, TickNodeKind::Comparator { .. });
+            let bool_side = matches!(raw_nodes[i].kind, TickNodeKind::Repeater { .. });
+            normalize_edges(&mut rear, &rep_of, &raw_nodes, bool_rear);
+            normalize_edges(&mut side, &rep_of, &raw_nodes, bool_side);
+        }
         for &(s, _) in &rear {
             raw_fanout[s as usize].push(i as u32);
         }
@@ -4388,6 +5042,11 @@ fn extract_tick_graph_with_exclusions(
     let mut chain_stages: FxHashMap<u32, Vec<(u8, bool)>> = FxHashMap::with_hasher(FxBuildHasher);
     let mut initial_chains: Vec<DelayChainState> = Vec::with_capacity(raw_chain_stages.len());
     let mut initial_state: Vec<u8> = Vec::with_capacity(n_active);
+    let mut wall_nodes: Vec<WallNodeSpec> = Vec::new();
+    let mut wall_luts: Vec<u8> = Vec::new();
+    let mut wall_obs_maps: Vec<u8> = Vec::new();
+    let mut wall_state_descs: Vec<String> = Vec::new();
+    let mut wall_desc_intern: FxHashMap<String, u16> = FxHashMap::with_hasher(FxBuildHasher);
 
     for (new_idx, &old_u32) in new_to_old.iter().enumerate() {
         let new_id = new_idx as u32;
@@ -4414,6 +5073,8 @@ fn extract_tick_graph_with_exclusions(
         let side_len = side_edges.len() as u32 - side_start;
 
         let mut chain_idx_opt: Option<u32> = None;
+        let mut wall_idx_opt: Option<u32> = None;
+        let mut final_kind = rn.kind;
         let (kind_code, prio, sub, has_c, param_bits, chain_delay_bits) = match rn.kind {
             TickNodeKind::Repeater { delay, prioritize } => {
                 let d_idx = ((delay / 2).clamp(1, 4) - 1) as u32;
@@ -4471,6 +5132,48 @@ fn extract_tick_graph_with_exclusions(
             TickNodeKind::Trapdoor => (KIND_EXT, false, false, false, EXT_TRAPDOOR, 0),
             TickNodeKind::Observer => (KIND_EXT, false, false, false, EXT_OBSERVER, 0),
             TickNodeKind::WireProbe => (KIND_EXT, false, false, false, EXT_WIRE_PROBE, 0),
+            TickNodeKind::Wall {
+                wall_idx: old_widx,
+            } => {
+                let rspec = &raw_wall_specs[old_widx as usize];
+                let new_widx = wall_nodes.len() as u32;
+                let lut_start = wall_luts.len() as u32;
+                wall_luts.extend_from_slice(&rspec.lut);
+                let mut col_state_desc_ids = Vec::with_capacity(rspec.col_descs.len());
+                for desc_str in &rspec.col_descs {
+                    let did = if let Some(&id) = wall_desc_intern.get(desc_str) {
+                        id
+                    } else {
+                        let id = wall_state_descs.len() as u16;
+                        wall_state_descs.push(desc_str.clone());
+                        wall_desc_intern.insert(desc_str.clone(), id);
+                        id
+                    };
+                    col_state_desc_ids.push(did);
+                }
+                let mut obs_filters = Vec::new();
+                for (old_oid, cmap) in &rspec.obs_filters {
+                    let canon = rep_of[*old_oid as usize] as usize;
+                    let new_oid = old_to_new[canon];
+                    if new_oid != u32::MAX {
+                        let map_start = wall_obs_maps.len() as u32;
+                        wall_obs_maps.extend_from_slice(cmap);
+                        obs_filters.push((new_oid, map_start));
+                    }
+                }
+                wall_nodes.push(WallNodeSpec {
+                    num_states: rspec.num_states,
+                    input_radices: rspec.input_radices.clone(),
+                    lut_start,
+                    lut_len: rspec.lut.len() as u8,
+                    positions: rspec.positions.clone(),
+                    col_state_desc_ids,
+                    obs_filters,
+                });
+                final_kind = TickNodeKind::Wall { wall_idx: new_widx };
+                wall_idx_opt = Some(new_widx);
+                (KIND_EXT, false, false, false, EXT_WALL, 0)
+            }
         };
 
         let rlen_field = if rear_len >= LEN_OVERFLOW {
@@ -4517,6 +5220,8 @@ fn extract_tick_graph_with_exclusions(
         };
         let side_ref = if let Some(c_idx) = chain_idx_opt {
             c_idx
+        } else if let Some(w_idx) = wall_idx_opt {
+            w_idx
         } else if side_len == 1 {
             side_edges_packed[side_start as usize]
         } else {
@@ -4531,7 +5236,7 @@ fn extract_tick_graph_with_exclusions(
         });
         nodes.push(TickNode {
             pos: rn.pos,
-            kind: rn.kind,
+            kind: final_kind,
             rear_const: rn.rear_const,
             rear_start,
             rear_len: rear_len as u16,
@@ -4645,6 +5350,10 @@ fn extract_tick_graph_with_exclusions(
         chain_taps,
         chain_stages,
         initial_chains,
+        wall_nodes,
+        wall_luts,
+        wall_obs_maps,
+        wall_state_descs,
         external_nodes,
         folded_constants,
         folded_cse,

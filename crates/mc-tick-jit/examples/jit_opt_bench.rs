@@ -645,6 +645,325 @@ fn bench_sudoku(path: &Path, all_buttons: bool) -> Result<(), BoxErr> {
     Ok(())
 }
 
+/// 6. Wallstone W1: 32 parallel 32-block-tall vertical cobblestone_wall columns (1,024 active walls!)
+///    triggered at the top by iron_trapdoor and read underneath by observer -> copper_bulb -> comparator -> lamp.
+fn bench_wallstone_tall_bus() {
+    let lanes = 32i32;
+    let height = 32i32;
+    let y_bot = 4i32;
+    let y_top = y_bot + height - 1;
+    let bounds = Bounds::new(Pos::new(-1, 0, -1), Pos::new(8, y_top + 3, lanes * 4 + 3));
+    let mut blocks: Vec<(Pos, &str)> = Vec::new();
+    for lane in 0..lanes {
+        let z = lane * 4 + 1;
+        // Floor under bottom receiver (y=1) and top trigger (y=y_top-1)
+        for x in 2..=4 {
+            blocks.push((Pos::new(x, 1, z), "minecraft:stone"));
+        }
+        blocks.push((Pos::new(4, y_top - 1, z), "minecraft:stone"));
+        blocks.push((Pos::new(5, y_top - 1, z), "minecraft:stone"));
+
+        // 32-block-tall center wall column flanked by steady north/south side walls
+        for y in y_bot..=y_top {
+            let is_top = y == y_top;
+            let center_desc = if is_top {
+                "minecraft:cobblestone_wall[east=none,north=low,south=low,up=false,waterlogged=false,west=none]"
+            } else {
+                "minecraft:cobblestone_wall[east=none,north=tall,south=tall,up=false,waterlogged=false,west=none]"
+            };
+            let north_flank = if is_top {
+                "minecraft:cobblestone_wall[east=none,north=none,south=low,up=true,waterlogged=false,west=none]"
+            } else {
+                "minecraft:cobblestone_wall[east=none,north=none,south=tall,up=true,waterlogged=false,west=none]"
+            };
+            let south_flank = if is_top {
+                "minecraft:cobblestone_wall[east=none,north=low,south=none,up=true,waterlogged=false,west=none]"
+            } else {
+                "minecraft:cobblestone_wall[east=none,north=tall,south=none,up=true,waterlogged=false,west=none]"
+            };
+            blocks.push((Pos::new(2, y, z), center_desc));
+            blocks.push((Pos::new(2, y, z - 1), north_flank));
+            blocks.push((Pos::new(2, y, z + 1), south_flank));
+        }
+
+        // Top trigger: lever(5) -> repeater(4, facing=east -> outputs west) -> iron_trapdoor(3, facing=east)
+        blocks.push((
+            Pos::new(5, y_top, z),
+            "minecraft:lever[face=floor,facing=west,powered=false]",
+        ));
+        blocks.push((
+            Pos::new(4, y_top, z),
+            "minecraft:repeater[delay=1,facing=east,locked=false,powered=false]",
+        ));
+        blocks.push((
+            Pos::new(3, y_top, z),
+            "minecraft:iron_trapdoor[facing=east,half=top,open=false,powered=false,waterlogged=false]",
+        ));
+
+        // Canonical bottom receiver directly below y_bot:
+        // observer(2, 3, z, facing=up -> watches y_bot, outputs down) -> copper_bulb(2, 2, z) -> comparator(3, 2, z) -> lamp(4, 2, z)
+        blocks.push((
+            Pos::new(2, y_bot - 1, z),
+            "minecraft:observer[facing=up,powered=false]",
+        ));
+        blocks.push((
+            Pos::new(2, y_bot - 2, z),
+            "minecraft:copper_bulb[lit=false,powered=false]",
+        ));
+        blocks.push((
+            Pos::new(3, y_bot - 2, z),
+            "minecraft:comparator[facing=west,mode=compare,powered=false]",
+        ));
+        blocks.push((Pos::new(4, y_bot - 2, z), "minecraft:redstone_lamp[lit=false]"));
+    }
+
+    // 401 pulses (odd!) so at end all 1,024 walls are up=true and all 32 bulbs/comparators/lamps are ON!
+    let pulses = 401usize;
+    let ticks_per_pulse = 12u64;
+    let total_ticks = pulses as u64 * ticks_per_pulse;
+
+    // Vanilla mc-tick baseline
+    let mut van = build_sim(bounds, &blocks);
+    let t0 = Instant::now();
+    for _ in 0..pulses {
+        for lane in 0..lanes {
+            van.use_block(Pos::new(5, y_top, lane * 4 + 1));
+        }
+        step_n(&mut van, ticks_per_pulse);
+    }
+    let van_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let van_tps = total_ticks as f64 / (van_ms / 1e3);
+
+    // Pure NativeTickGraph attempt
+    let base = build_sim(bounds, &blocks);
+    let pure_res =
+        TickGraph::compile(&base).and_then(|g| NativeTickGraph::compile(g, DEFAULT_MAX_JIT));
+    match pure_res {
+        Ok(mut nj) => {
+            let t1 = Instant::now();
+            for _ in 0..pulses {
+                for lane in 0..lanes {
+                    nj.use_block(Pos::new(5, y_top, lane * 4 + 1)).expect("use");
+                }
+                nj.run(ticks_per_pulse);
+            }
+            let jit_ms = t1.elapsed().as_secs_f64() * 1e3;
+            let jit_tps = total_ticks as f64 / (jit_ms / 1e3);
+            let mut check = build_sim(bounds, &blocks);
+            nj.sync_to_sim(&mut check);
+            let diffs = diff_worlds(&van, &check, true);
+            println!(
+                "[6/7] wallstone_tall_bus_W1 ({total_ticks}t, 32x32=1024 walls): PURE NativeJIT {:>10.0} TPS ({:.2} ms, {} gates, {} upd) vs mc-tick {:>8.0} TPS ({:.2} ms) => {:.2}x | diffs={diffs}",
+                jit_tps,
+                jit_ms,
+                nj.node_count(),
+                nj.total_updates(),
+                van_tps,
+                van_ms,
+                jit_tps / van_tps
+            );
+        }
+        Err(e) => {
+            println!(
+                "[6/7] wallstone_tall_bus_W1 ({total_ticks}t, 32x32=1024 walls): TIER 0 ONLY {:>8.0} TPS ({:.2} ms) | pure_err={e}",
+                van_tps, van_ms
+            );
+        }
+    }
+}
+
+/// 7. Wallstone W2: 16 parallel 2-input wallstone instant XOR logic gates (East & West trapdoors
+///    on a 16-block vertical wall column with both top & bottom observers, exercising state changes
+///    AND no-change transitions where bottom observers must NOT false-fire!).
+fn bench_wallstone_logic_gates() {
+    let lanes = 16i32;
+    let height = 16i32;
+    let y_bot = 4i32;
+    let y_top = y_bot + height - 1;
+    let bounds = Bounds::new(Pos::new(-1, 0, -1), Pos::new(10, y_top + 4, lanes * 4 + 3));
+    let mut blocks: Vec<(Pos, &str)> = Vec::new();
+    for lane in 0..lanes {
+        let z = lane * 4 + 1;
+        // Floors under bottom receiver (y=1) and top triggers
+        for x in 4..=6 {
+            blocks.push((Pos::new(x, 1, z), "minecraft:stone"));
+        }
+        for x in [1, 2, 6, 7] {
+            blocks.push((Pos::new(x, y_top - 1, z), "minecraft:stone"));
+        }
+
+        // 16-block vertical wall column with top observer directly above w_0 (so w_0 has tall arms!)
+        for y in y_bot..=y_top {
+            let is_top = y == y_top;
+            // Center wall always has north=tall, south=tall (observer above w_0 is a full cube!)
+            blocks.push((
+                Pos::new(4, y, z),
+                "minecraft:cobblestone_wall[east=none,north=tall,south=tall,up=false,waterlogged=false,west=none]",
+            ));
+            let north_flank = if is_top {
+                "minecraft:cobblestone_wall[east=none,north=none,south=low,up=true,waterlogged=false,west=none]"
+            } else {
+                "minecraft:cobblestone_wall[east=none,north=none,south=tall,up=true,waterlogged=false,west=none]"
+            };
+            let south_flank = if is_top {
+                "minecraft:cobblestone_wall[east=none,north=low,south=none,up=true,waterlogged=false,west=none]"
+            } else {
+                "minecraft:cobblestone_wall[east=none,north=tall,south=none,up=true,waterlogged=false,west=none]"
+            };
+            blocks.push((Pos::new(4, y, z - 1), north_flank));
+            blocks.push((Pos::new(4, y, z + 1), south_flank));
+        }
+
+        // Input A (East): lever(7) -> repeater(6, facing=east -> outputs west) -> trapdoor(5, facing=east)
+        blocks.push((
+            Pos::new(7, y_top, z),
+            "minecraft:lever[face=floor,facing=west,powered=false]",
+        ));
+        blocks.push((
+            Pos::new(6, y_top, z),
+            "minecraft:repeater[delay=1,facing=east,locked=false,powered=false]",
+        ));
+        blocks.push((
+            Pos::new(5, y_top, z),
+            "minecraft:iron_trapdoor[facing=east,half=top,open=false,powered=false,waterlogged=false]",
+        ));
+
+        // Input B (West): lever(1) -> repeater(2, facing=west -> outputs east) -> trapdoor(3, facing=west)
+        blocks.push((
+            Pos::new(1, y_top, z),
+            "minecraft:lever[face=floor,facing=east,powered=false]",
+        ));
+        blocks.push((
+            Pos::new(2, y_top, z),
+            "minecraft:repeater[delay=1,facing=west,locked=false,powered=false]",
+        ));
+        blocks.push((
+            Pos::new(3, y_top, z),
+            "minecraft:iron_trapdoor[facing=west,half=top,open=false,powered=false,waterlogged=false]",
+        ));
+
+        // Top observer watching w_0 -> copper_bulb
+        blocks.push((
+            Pos::new(4, y_top + 1, z),
+            "minecraft:observer[facing=down,powered=false]",
+        ));
+        blocks.push((
+            Pos::new(4, y_top + 2, z),
+            "minecraft:copper_bulb[lit=false,powered=false]",
+        ));
+
+        // Canonical bottom receiver directly below w_15: observer(facing=up) -> copper_bulb -> comparator -> lamp
+        blocks.push((
+            Pos::new(4, y_bot - 1, z),
+            "minecraft:observer[facing=up,powered=false]",
+        ));
+        blocks.push((
+            Pos::new(4, y_bot - 2, z),
+            "minecraft:copper_bulb[lit=false,powered=false]",
+        ));
+        blocks.push((
+            Pos::new(5, y_bot - 2, z),
+            "minecraft:comparator[facing=west,mode=compare,powered=false]",
+        ));
+        blocks.push((Pos::new(6, y_bot - 2, z), "minecraft:redstone_lamp[lit=false]"));
+    }
+
+    // 100 full 4-step cycles + 1 final (0,0)->(1,0) step (401 steps = 4,812 ticks)
+    // so at the end all 256 walls are up=true and BOTH top & bottom bulbs are lit=true!
+    let cycles = 100usize;
+    let ticks_per_step = 12u64;
+    let total_ticks = (cycles * 4 + 1) as u64 * ticks_per_step;
+
+    // Vanilla mc-tick baseline
+    let mut van = build_sim(bounds, &blocks);
+    let t0 = Instant::now();
+    for _ in 0..cycles {
+        // (0,0) -> (1,0) [top fires, bottom fires]
+        for lane in 0..lanes {
+            van.use_block(Pos::new(7, y_top, lane * 4 + 1));
+        }
+        step_n(&mut van, ticks_per_step);
+        // (1,0) -> (0,1) [top fires, bottom MUST NOT fire]
+        for lane in 0..lanes {
+            van.use_block(Pos::new(7, y_top, lane * 4 + 1));
+            van.use_block(Pos::new(1, y_top, lane * 4 + 1));
+        }
+        step_n(&mut van, ticks_per_step);
+        // (0,1) -> (1,1) [top fires, bottom fires]
+        for lane in 0..lanes {
+            van.use_block(Pos::new(7, y_top, lane * 4 + 1));
+        }
+        step_n(&mut van, ticks_per_step);
+        // (1,1) -> (0,0) [top fires, bottom MUST NOT fire]
+        for lane in 0..lanes {
+            van.use_block(Pos::new(7, y_top, lane * 4 + 1));
+            van.use_block(Pos::new(1, y_top, lane * 4 + 1));
+        }
+        step_n(&mut van, ticks_per_step);
+    }
+    for lane in 0..lanes {
+        van.use_block(Pos::new(7, y_top, lane * 4 + 1));
+    }
+    step_n(&mut van, ticks_per_step);
+    let van_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let van_tps = total_ticks as f64 / (van_ms / 1e3);
+
+    // Pure NativeTickGraph attempt
+    let base = build_sim(bounds, &blocks);
+    let pure_res =
+        TickGraph::compile(&base).and_then(|g| NativeTickGraph::compile(g, DEFAULT_MAX_JIT));
+    match pure_res {
+        Ok(mut nj) => {
+            let t1 = Instant::now();
+            for _ in 0..cycles {
+                for lane in 0..lanes {
+                    nj.use_block(Pos::new(7, y_top, lane * 4 + 1)).expect("use");
+                }
+                nj.run(ticks_per_step);
+                for lane in 0..lanes {
+                    nj.use_block(Pos::new(7, y_top, lane * 4 + 1)).expect("use");
+                    nj.use_block(Pos::new(1, y_top, lane * 4 + 1)).expect("use");
+                }
+                nj.run(ticks_per_step);
+                for lane in 0..lanes {
+                    nj.use_block(Pos::new(7, y_top, lane * 4 + 1)).expect("use");
+                }
+                nj.run(ticks_per_step);
+                for lane in 0..lanes {
+                    nj.use_block(Pos::new(7, y_top, lane * 4 + 1)).expect("use");
+                    nj.use_block(Pos::new(1, y_top, lane * 4 + 1)).expect("use");
+                }
+                nj.run(ticks_per_step);
+            }
+            for lane in 0..lanes {
+                nj.use_block(Pos::new(7, y_top, lane * 4 + 1)).expect("use");
+            }
+            nj.run(ticks_per_step);
+            let jit_ms = t1.elapsed().as_secs_f64() * 1e3;
+            let jit_tps = total_ticks as f64 / (jit_ms / 1e3);
+            let mut check = build_sim(bounds, &blocks);
+            nj.sync_to_sim(&mut check);
+            let diffs = diff_worlds(&van, &check, true);
+            println!(
+                "[7/7] wallstone_logic_gates_W2 ({total_ticks}t, 16x16=256 walls): PURE NativeJIT {:>10.0} TPS ({:.2} ms, {} gates, {} upd) vs mc-tick {:>8.0} TPS ({:.2} ms) => {:.2}x | diffs={diffs}",
+                jit_tps,
+                jit_ms,
+                nj.node_count(),
+                nj.total_updates(),
+                van_tps,
+                van_ms,
+                jit_tps / van_tps
+            );
+        }
+        Err(e) => {
+            println!(
+                "[7/7] wallstone_logic_gates_W2 ({total_ticks}t, 16x16=256 walls): TIER 0 ONLY {:>8.0} TPS ({:.2} ms) | pure_err={e}",
+                van_tps, van_ms
+            );
+        }
+    }
+}
+
 fn main() -> Result<(), BoxErr> {
     println!("=========================================================================");
     println!("  mc-tick-jit Machine-Code Optimization Benchmark Suite");
@@ -661,5 +980,7 @@ fn main() -> Result<(), BoxErr> {
             bench_sudoku(p, all_buttons)?;
         }
     }
+    bench_wallstone_tall_bus();
+    bench_wallstone_logic_gates();
     Ok(())
 }

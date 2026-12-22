@@ -953,7 +953,8 @@ impl GpuTickGraph {
                 | TickNodeKind::NoteBlock
                 | TickNodeKind::Trapdoor
                 | TickNodeKind::Observer
-                | TickNodeKind::WireProbe => {
+                | TickNodeKind::WireProbe
+                | TickNodeKind::Wall { .. } => {
                     return Err(CompileError::UnsupportedComponent(format!(
                         "{:?} is not yet supported by GpuTickGraph",
                         n.kind
@@ -1231,7 +1232,8 @@ impl GpuTickGraph {
             | TickNodeKind::NoteBlock
             | TickNodeKind::Trapdoor
             | TickNodeKind::Observer
-            | TickNodeKind::WireProbe => true,
+            | TickNodeKind::WireProbe
+            | TickNodeKind::Wall { .. } => true,
         });
 
         Ok(Self {

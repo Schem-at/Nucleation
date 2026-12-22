@@ -1506,3 +1506,766 @@ fn hybrid_static_bulb_noteblock_trapdoor_observer_with_piston_exact() {
         assert_eq!(diff_non_wire_blocks(&van, &hsim), 0, "Hybrid modern static diff at t={t}");
     }
 }
+
+/// Helper: run tick-by-tick parity check comparing vanilla `mc-tick::Simulation`,
+/// CPU `TickGraph`, and (when `native` feature is enabled) Cranelift `NativeTickGraph`
+/// across ALL non-wire blocks (including every physical wall block in every column!).
+fn assert_wallstone_tick_exact(
+    bounds: Bounds,
+    blocks: &[(Pos, &str)],
+    schedule: &[(u64, Pos)],
+    total_ticks: u64,
+    expected_wall_nodes: usize,
+    label: &str,
+) {
+    let mut van = build_sim_bounds(bounds, blocks);
+    let mut tg = TickGraph::compile(&van).expect("TickGraph::compile wallstone");
+    let wall_nodes = tg
+        .nodes()
+        .iter()
+        .filter(|n| matches!(n.kind, mc_tick_jit::TickNodeKind::Wall { .. }))
+        .count();
+    assert_eq!(
+        wall_nodes, expected_wall_nodes,
+        "{label}: expected {expected_wall_nodes} collapsed Wall nodes, got {wall_nodes}"
+    );
+    #[cfg(feature = "native")]
+    let mut nj = tg.clone().compile_native(4096).expect("NativeTickGraph::compile wallstone");
+
+    let mut tg_sync = build_sim_bounds(bounds, blocks);
+    #[cfg(feature = "native")]
+    let mut nj_sync = build_sim_bounds(bounds, blocks);
+
+    for t in 0..total_ticks {
+        for &(at_tick, pos) in schedule {
+            if at_tick == t {
+                van.use_block(pos);
+                tg.use_block(pos).expect("tg use_block");
+                #[cfg(feature = "native")]
+                nj.use_block(pos).expect("nj use_block");
+            }
+        }
+        van.step();
+        tg.step();
+        tg.sync_to_sim(&mut tg_sync);
+        assert_eq!(
+            diff_non_wire_blocks(&van, &tg_sync),
+            0,
+            "{label}: TickGraph diff at t={}",
+            t + 1
+        );
+        #[cfg(feature = "native")]
+        {
+            nj.run(1);
+            nj.sync_to_sim(&mut nj_sync);
+            assert_eq!(
+                diff_non_wire_blocks(&van, &nj_sync),
+                0,
+                "{label}: NativeTickGraph diff at t={}",
+                t + 1
+            );
+        }
+    }
+}
+
+/// 1. Tall 32-block vertical wallstone column triggered by side `iron_trapdoor`
+///    (testing BOTH `half=top` AND `half=bottom`!) -> bottom `observer` ->
+///    `copper_bulb` -> `comparator` -> `redstone_lamp`. Collapses all 32 wall blocks
+///    into 1 `TickNodeKind::Wall` node with `diffs = 0` tick-by-tick.
+#[test]
+fn wallstone_tall_32_vertical_bus_trapdoor_side_exact() {
+    for half in ["top", "bottom"] {
+        let height = 32i32;
+        let y_bot = 4i32;
+        let y_top = y_bot + height - 1;
+        let bounds = Bounds::new(Pos::new(0, 0, 0), Pos::new(8, y_top + 3, 6));
+        let mut blocks: Vec<(Pos, &str)> = Vec::new();
+        for x in 2..=4 {
+            blocks.push((Pos::new(x, 1, 2), "minecraft:stone"));
+        }
+        blocks.push((Pos::new(4, y_top - 1, 2), "minecraft:stone"));
+        blocks.push((Pos::new(5, y_top - 1, 2), "minecraft:stone"));
+        for y in y_bot..=y_top {
+            let is_top = y == y_top;
+            blocks.push((
+                Pos::new(2, y, 2),
+                if is_top {
+                    "minecraft:cobblestone_wall[east=none,north=low,south=low,up=false,waterlogged=false,west=none]"
+                } else {
+                    "minecraft:cobblestone_wall[east=none,north=tall,south=tall,up=false,waterlogged=false,west=none]"
+                },
+            ));
+            blocks.push((
+                Pos::new(2, y, 1),
+                if is_top {
+                    "minecraft:cobblestone_wall[east=none,north=none,south=low,up=true,waterlogged=false,west=none]"
+                } else {
+                    "minecraft:cobblestone_wall[east=none,north=none,south=tall,up=true,waterlogged=false,west=none]"
+                },
+            ));
+            blocks.push((
+                Pos::new(2, y, 3),
+                if is_top {
+                    "minecraft:cobblestone_wall[east=none,north=low,south=none,up=true,waterlogged=false,west=none]"
+                } else {
+                    "minecraft:cobblestone_wall[east=none,north=tall,south=none,up=true,waterlogged=false,west=none]"
+                },
+            ));
+        }
+        let lever = Pos::new(5, y_top, 2);
+        blocks.push((lever, "minecraft:lever[face=floor,facing=west,powered=false]"));
+        blocks.push((
+            Pos::new(4, y_top, 2),
+            "minecraft:repeater[delay=1,facing=east,locked=false,powered=false]",
+        ));
+        let td_desc = if half == "top" {
+            "minecraft:iron_trapdoor[facing=east,half=top,open=false,powered=false,waterlogged=false]"
+        } else {
+            "minecraft:iron_trapdoor[facing=east,half=bottom,open=false,powered=false,waterlogged=false]"
+        };
+        blocks.push((Pos::new(3, y_top, 2), td_desc));
+        blocks.push((
+            Pos::new(2, y_bot - 1, 2),
+            "minecraft:observer[facing=up,powered=false]",
+        ));
+        blocks.push((
+            Pos::new(2, y_bot - 2, 2),
+            "minecraft:copper_bulb[lit=false,powered=false]",
+        ));
+        blocks.push((
+            Pos::new(3, y_bot - 2, 2),
+            "minecraft:comparator[facing=west,mode=compare,powered=false]",
+        ));
+        blocks.push((Pos::new(4, y_bot - 2, 2), "minecraft:redstone_lamp[lit=false]"));
+
+        assert_wallstone_tick_exact(
+            bounds,
+            &blocks,
+            &[(0, lever), (12, lever), (24, lever)],
+            40,
+            1,
+            &format!("tall_32_bus_half={half}"),
+        );
+    }
+}
+
+/// 2. Top-mounted `half=bottom` trapdoor cover change (changes `w_0` `low <-> tall`
+///    while `w_1..w_7` stay unchanged) AND mid-column tapped wallstone bus (observers
+///    watching multiple heights along the same collapsed column).
+#[test]
+fn wallstone_top_trapdoor_cover_and_mid_column_taps_exact() {
+    // Part A: Top `half=bottom` trapdoor above w_0 -> w_0 changes low <-> tall while w_1..w_5
+    // stay tall/up=false! Observer on w_1..w_5 MUST NOT fire, observer on w_0 DOES fire.
+    let bounds_a = Bounds::new(Pos::new(0, 0, 0), Pos::new(8, 12, 6));
+    let mut blocks_a: Vec<(Pos, &str)> = Vec::new();
+    blocks_a.push((Pos::new(4, 7, 2), "minecraft:stone"));
+    blocks_a.push((Pos::new(3, 7, 2), "minecraft:stone"));
+    for y in 2..=7 {
+        blocks_a.push((
+            Pos::new(2, y, 2),
+            "minecraft:cobblestone_wall[east=none,north=tall,south=tall,up=false,waterlogged=false,west=none]",
+        ));
+        blocks_a.push((
+            Pos::new(2, y, 1),
+            if y == 7 {
+                "minecraft:cobblestone_wall[east=none,north=none,south=low,up=true,waterlogged=false,west=none]"
+            } else {
+                "minecraft:cobblestone_wall[east=none,north=none,south=tall,up=true,waterlogged=false,west=none]"
+            },
+        ));
+        blocks_a.push((
+            Pos::new(2, y, 3),
+            if y == 7 {
+                "minecraft:cobblestone_wall[east=none,north=low,south=none,up=true,waterlogged=false,west=none]"
+            } else {
+                "minecraft:cobblestone_wall[east=none,north=tall,south=none,up=true,waterlogged=false,west=none]"
+            },
+        ));
+    }
+    // Top half=bottom trapdoor directly above w_0 (2, 8, 2)
+    blocks_a.push((
+        Pos::new(2, 8, 2),
+        "minecraft:iron_trapdoor[facing=east,half=bottom,open=false,powered=false,waterlogged=false]",
+    ));
+    blocks_a.push((
+        Pos::new(3, 8, 2),
+        "minecraft:repeater[delay=1,facing=east,locked=false,powered=false]",
+    ));
+    let lv_a = Pos::new(4, 8, 2);
+    blocks_a.push((lv_a, "minecraft:lever[face=floor,facing=west,powered=false]"));
+    // Observer below w_5 (2, 1, 2) MUST NOT fire!
+    blocks_a.push((
+        Pos::new(2, 1, 2),
+        "minecraft:observer[facing=up,powered=false]",
+    ));
+    blocks_a.push((Pos::new(2, 0, 2), "minecraft:copper_bulb[lit=false,powered=false]"));
+
+    assert_wallstone_tick_exact(
+        bounds_a,
+        &blocks_a,
+        &[(0, lv_a), (10, lv_a)],
+        24,
+        1,
+        "top_bottom_half_trapdoor_cover",
+    );
+
+    // Part B: Mid-column tapped wallstone bus (observers watching w_0, w_mid, and w_bot
+    // of the SAME collapsed column!).
+    let bounds_b = Bounds::new(Pos::new(0, 0, 0), Pos::new(8, 16, 6));
+    let mut blocks_b: Vec<(Pos, &str)> = Vec::new();
+    blocks_b.push((Pos::new(4, 11, 2), "minecraft:stone"));
+    blocks_b.push((Pos::new(5, 11, 2), "minecraft:stone"));
+    for y in 4..=12 {
+        let is_top = y == 12;
+        blocks_b.push((
+            Pos::new(2, y, 2),
+            "minecraft:cobblestone_wall[east=none,north=tall,south=tall,up=false,waterlogged=false,west=none]",
+        ));
+        blocks_b.push((
+            Pos::new(2, y, 1),
+            if is_top {
+                "minecraft:cobblestone_wall[east=none,north=none,south=low,up=true,waterlogged=false,west=none]"
+            } else {
+                "minecraft:cobblestone_wall[east=none,north=none,south=tall,up=true,waterlogged=false,west=none]"
+            },
+        ));
+        blocks_b.push((
+            Pos::new(2, y, 3),
+            if is_top {
+                "minecraft:cobblestone_wall[east=none,north=low,south=none,up=true,waterlogged=false,west=none]"
+            } else {
+                "minecraft:cobblestone_wall[east=none,north=tall,south=none,up=true,waterlogged=false,west=none]"
+            },
+        ));
+    }
+    let lv_b = Pos::new(5, 12, 2);
+    blocks_b.push((lv_b, "minecraft:lever[face=floor,facing=west,powered=false]"));
+    blocks_b.push((
+        Pos::new(4, 12, 2),
+        "minecraft:repeater[delay=1,facing=east,locked=false,powered=false]",
+    ));
+    blocks_b.push((
+        Pos::new(3, 12, 2),
+        "minecraft:iron_trapdoor[facing=east,half=top,open=false,powered=false,waterlogged=false]",
+    ));
+    // Tap 1: top observer above w_0 (2, 13, 2) -> bulb
+    blocks_b.push((
+        Pos::new(2, 13, 2),
+        "minecraft:observer[facing=down,powered=false]",
+    ));
+    blocks_b.push((
+        Pos::new(2, 14, 2),
+        "minecraft:copper_bulb[lit=false,powered=false]",
+    ));
+    // Tap 2: bottom observer below w_bot (2, 3, 2) -> bulb
+    blocks_b.push((
+        Pos::new(2, 3, 2),
+        "minecraft:observer[facing=up,powered=false]",
+    ));
+    blocks_b.push((
+        Pos::new(2, 2, 2),
+        "minecraft:copper_bulb[lit=false,powered=false]",
+    ));
+
+    assert_wallstone_tick_exact(
+        bounds_b,
+        &blocks_b,
+        &[(0, lv_b), (10, lv_b), (20, lv_b)],
+        34,
+        1,
+        "mid_and_end_tapped_wallstone_bus",
+    );
+}
+
+/// 3. Multi-input 2-way wallstone instant logic gates:
+///    - (A) East & West side trapdoors (XOR gate across all 4 combinations + simultaneous flip)
+///    - (B) Top `half=bottom` trapdoor + East side trapdoor (transitions where `w_0` changes
+///      while `w_1..w_7` DO NOT change, proving bottom observer MUST NOT false-fire!).
+#[test]
+fn wallstone_multi_input_2way_instant_logic_gate_exact() {
+    // (A) East & West side trapdoors XOR gate on 12-block column
+    let y_bot = 4i32;
+    let y_top = 15i32;
+    let bounds_a = Bounds::new(Pos::new(0, 0, 0), Pos::new(9, y_top + 4, 6));
+    let mut blocks_a: Vec<(Pos, &str)> = Vec::new();
+    for x in [1, 2, 6, 7] {
+        blocks_a.push((Pos::new(x, y_top - 1, 2), "minecraft:stone"));
+    }
+    for y in y_bot..=y_top {
+        let is_top = y == y_top;
+        blocks_a.push((
+            Pos::new(4, y, 2),
+            "minecraft:cobblestone_wall[east=none,north=tall,south=tall,up=false,waterlogged=false,west=none]",
+        ));
+        blocks_a.push((
+            Pos::new(4, y, 1),
+            if is_top {
+                "minecraft:cobblestone_wall[east=none,north=none,south=low,up=true,waterlogged=false,west=none]"
+            } else {
+                "minecraft:cobblestone_wall[east=none,north=none,south=tall,up=true,waterlogged=false,west=none]"
+            },
+        ));
+        blocks_a.push((
+            Pos::new(4, y, 3),
+            if is_top {
+                "minecraft:cobblestone_wall[east=none,north=low,south=none,up=true,waterlogged=false,west=none]"
+            } else {
+                "minecraft:cobblestone_wall[east=none,north=tall,south=none,up=true,waterlogged=false,west=none]"
+            },
+        ));
+    }
+    let lv_e = Pos::new(7, y_top, 2);
+    let lv_w = Pos::new(1, y_top, 2);
+    blocks_a.push((lv_e, "minecraft:lever[face=floor,facing=west,powered=false]"));
+    blocks_a.push((
+        Pos::new(6, y_top, 2),
+        "minecraft:repeater[delay=1,facing=east,locked=false,powered=false]",
+    ));
+    blocks_a.push((
+        Pos::new(5, y_top, 2),
+        "minecraft:iron_trapdoor[facing=east,half=top,open=false,powered=false,waterlogged=false]",
+    ));
+    blocks_a.push((lv_w, "minecraft:lever[face=floor,facing=east,powered=false]"));
+    blocks_a.push((
+        Pos::new(2, y_top, 2),
+        "minecraft:repeater[delay=1,facing=west,locked=false,powered=false]",
+    ));
+    blocks_a.push((
+        Pos::new(3, y_top, 2),
+        "minecraft:iron_trapdoor[facing=west,half=top,open=false,powered=false,waterlogged=false]",
+    ));
+    blocks_a.push((
+        Pos::new(4, y_top + 1, 2),
+        "minecraft:observer[facing=down,powered=false]",
+    ));
+    blocks_a.push((
+        Pos::new(4, y_top + 2, 2),
+        "minecraft:copper_bulb[lit=false,powered=false]",
+    ));
+    blocks_a.push((
+        Pos::new(4, y_bot - 1, 2),
+        "minecraft:observer[facing=up,powered=false]",
+    ));
+    blocks_a.push((
+        Pos::new(4, y_bot - 2, 2),
+        "minecraft:copper_bulb[lit=false,powered=false]",
+    ));
+
+    // Exercise ALL 4 states (0,0) -> (1,0) -> (1,1) -> (0,1) -> (1,0) [simultaneous!] -> (0,0)
+    assert_wallstone_tick_exact(
+        bounds_a,
+        &blocks_a,
+        &[
+            (0, lv_e),
+            (12, lv_w),
+            (24, lv_e),
+            (36, lv_e),
+            (36, lv_w),
+            (48, lv_e),
+        ],
+        64,
+        1,
+        "2way_ew_xor_wallstone_gate",
+    );
+
+    // (B) Top `half=bottom` trapdoor + East side trapdoor on 8-block column:
+    // Toggling the top trapdoor while E=0 or E=1 changes `w_0` (low <-> tall) while
+    // `w_1..w_7` DO NOT CHANGE -> bottom observer MUST NOT pulse!
+    let bounds_b = Bounds::new(Pos::new(0, 0, 0), Pos::new(8, 16, 6));
+    let mut blocks_b: Vec<(Pos, &str)> = vec![
+        (Pos::new(4, 10, 2), "minecraft:stone"),
+        (Pos::new(5, 10, 2), "minecraft:stone"),
+        (Pos::new(3, 11, 2), "minecraft:stone"),
+        (Pos::new(4, 11, 2), "minecraft:stone"),
+    ];
+    for y in 4..=11 {
+        let is_top = y == 11;
+        blocks_b.push((
+            Pos::new(2, y, 2),
+            "minecraft:cobblestone_wall[east=none,north=tall,south=tall,up=false,waterlogged=false,west=none]",
+        ));
+        blocks_b.push((
+            Pos::new(2, y, 1),
+            if is_top {
+                "minecraft:cobblestone_wall[east=none,north=none,south=low,up=true,waterlogged=false,west=none]"
+            } else {
+                "minecraft:cobblestone_wall[east=none,north=none,south=tall,up=true,waterlogged=false,west=none]"
+            },
+        ));
+        blocks_b.push((
+            Pos::new(2, y, 3),
+            if is_top {
+                "minecraft:cobblestone_wall[east=none,north=low,south=none,up=true,waterlogged=false,west=none]"
+            } else {
+                "minecraft:cobblestone_wall[east=none,north=tall,south=none,up=true,waterlogged=false,west=none]"
+            },
+        ));
+    }
+    // Top input T: half=bottom trapdoor at (2, 12, 2)
+    blocks_b.push((
+        Pos::new(2, 12, 2),
+        "minecraft:iron_trapdoor[facing=east,half=bottom,open=false,powered=false,waterlogged=false]",
+    ));
+    blocks_b.push((
+        Pos::new(3, 12, 2),
+        "minecraft:repeater[delay=1,facing=east,locked=false,powered=false]",
+    ));
+    let lv_top = Pos::new(4, 12, 2);
+    blocks_b.push((lv_top, "minecraft:lever[face=floor,facing=west,powered=false]"));
+    // Side input E: half=top trapdoor at (3, 11, 2) -> move to West side (1, 11, 2) to avoid colliding with top repeater's stone!
+    blocks_b.retain(|&(p, _)| p != Pos::new(4, 10, 2) && p != Pos::new(5, 10, 2));
+    blocks_b.push((Pos::new(0, 10, 2), "minecraft:stone"));
+    blocks_b.push((
+        Pos::new(1, 11, 2),
+        "minecraft:iron_trapdoor[facing=west,half=top,open=false,powered=false,waterlogged=false]",
+    ));
+    let lv_side = Pos::new(0, 11, 2);
+    blocks_b.push((lv_side, "minecraft:lever[face=floor,facing=east,powered=false]"));
+    // Bottom observer below w_7 (2, 3, 2) -> bulb
+    blocks_b.push((
+        Pos::new(2, 3, 2),
+        "minecraft:observer[facing=up,powered=false]",
+    ));
+    blocks_b.push((
+        Pos::new(2, 2, 2),
+        "minecraft:copper_bulb[lit=false,powered=false]",
+    ));
+
+    // Toggle top trapdoor (w_0 changes, bottom MUST NOT fire!), then toggle side (bottom fires!),
+    // then toggle top again (w_0 changes, bottom MUST NOT fire!), then toggle side off (bottom fires!).
+    assert_wallstone_tick_exact(
+        bounds_b,
+        &blocks_b,
+        &[(0, lv_top), (10, lv_side), (20, lv_top), (30, lv_side)],
+        44,
+        1,
+        "2way_top_plus_side_no_false_fire",
+    );
+}
+
+/// 4. Fence gate next to a wall AND decorative static walls next to active redstone:
+///    verifies zero spurious Wall nodes, zero false observer pulses, and `diffs = 0`.
+#[test]
+fn wallstone_fence_gate_and_decorative_walls_exact() {
+    let bounds = Bounds::new(Pos::new(0, 0, 0), Pos::new(10, 8, 8));
+    let mut blocks: Vec<(Pos, &str)> = Vec::new();
+    for x in 1..=8 {
+        blocks.push((Pos::new(x, 1, 2), "minecraft:stone"));
+    }
+    let lever = Pos::new(1, 2, 2);
+    blocks.push((lever, "minecraft:lever[face=floor,facing=east,powered=false]"));
+    blocks.push((
+        Pos::new(2, 2, 2),
+        "minecraft:repeater[delay=1,facing=west,locked=false,powered=false]",
+    ));
+    // Fence gate toggling next to a settled cobblestone wall (in vanilla, fence gate open/close
+    // preserves wall connection so the wall never changes state -> zero active Wall nodes!).
+    blocks.push((
+        Pos::new(3, 2, 2),
+        "minecraft:oak_fence_gate[facing=north,in_wall=false,open=false,powered=false]",
+    ));
+    blocks.push((
+        Pos::new(4, 2, 2),
+        "minecraft:cobblestone_wall[east=none,north=none,south=none,up=true,waterlogged=false,west=tall]",
+    ));
+    blocks.push((
+        Pos::new(4, 3, 2),
+        "minecraft:observer[facing=down,powered=false]",
+    ));
+    // Decorative static walls flanking an active repeater -> lamp line
+    blocks.push((
+        Pos::new(2, 2, 3),
+        "minecraft:stone_brick_wall[east=none,north=none,south=none,up=true,waterlogged=false,west=none]",
+    ));
+    blocks.push((
+        Pos::new(2, 3, 3),
+        "minecraft:stone_brick_wall[east=none,north=none,south=none,up=true,waterlogged=false,west=none]",
+    ));
+
+    assert_wallstone_tick_exact(
+        bounds,
+        &blocks,
+        &[(0, lever), (10, lever), (20, lever)],
+        32,
+        0,
+        "fence_gate_and_decorative_walls",
+    );
+}
+
+/// 5. Stacked two-stage wallstone column (`Wall -> Wall` chaining):
+///    Top trapdoor drives `w_0..w_5`, mid-column trapdoor at `w_6` drives `w_6..w_11`
+///    (combining upstream `Wall` post with its own horizontal trapdoor!).
+#[test]
+fn wallstone_stacked_two_stage_column_exact() {
+    let bounds = Bounds::new(Pos::new(0, 0, 0), Pos::new(8, 18, 6));
+    let mut blocks: Vec<(Pos, &str)> = vec![
+        (Pos::new(4, 14, 2), "minecraft:stone"),
+        (Pos::new(5, 14, 2), "minecraft:stone"),
+        (Pos::new(4, 8, 2), "minecraft:stone"),
+        (Pos::new(5, 8, 2), "minecraft:stone"),
+    ];
+    for y in 4..=15 {
+        let is_top = y == 15;
+        blocks.push((
+            Pos::new(2, y, 2),
+            if is_top {
+                "minecraft:cobblestone_wall[east=none,north=low,south=low,up=false,waterlogged=false,west=none]"
+            } else {
+                "minecraft:cobblestone_wall[east=none,north=tall,south=tall,up=false,waterlogged=false,west=none]"
+            },
+        ));
+        blocks.push((
+            Pos::new(2, y, 1),
+            if is_top {
+                "minecraft:cobblestone_wall[east=none,north=none,south=low,up=true,waterlogged=false,west=none]"
+            } else {
+                "minecraft:cobblestone_wall[east=none,north=none,south=tall,up=true,waterlogged=false,west=none]"
+            },
+        ));
+        blocks.push((
+            Pos::new(2, y, 3),
+            if is_top {
+                "minecraft:cobblestone_wall[east=none,north=low,south=none,up=true,waterlogged=false,west=none]"
+            } else {
+                "minecraft:cobblestone_wall[east=none,north=tall,south=none,up=true,waterlogged=false,west=none]"
+            },
+        ));
+    }
+    let lv_top = Pos::new(5, 15, 2);
+    blocks.push((lv_top, "minecraft:lever[face=floor,facing=west,powered=false]"));
+    blocks.push((
+        Pos::new(4, 15, 2),
+        "minecraft:repeater[delay=1,facing=east,locked=false,powered=false]",
+    ));
+    blocks.push((
+        Pos::new(3, 15, 2),
+        "minecraft:iron_trapdoor[facing=east,half=top,open=false,powered=false,waterlogged=false]",
+    ));
+    let lv_mid = Pos::new(5, 9, 2);
+    blocks.push((lv_mid, "minecraft:lever[face=floor,facing=west,powered=false]"));
+    blocks.push((
+        Pos::new(4, 9, 2),
+        "minecraft:repeater[delay=1,facing=east,locked=false,powered=false]",
+    ));
+    blocks.push((
+        Pos::new(3, 9, 2),
+        "minecraft:iron_trapdoor[facing=east,half=top,open=false,powered=false,waterlogged=false]",
+    ));
+    blocks.push((
+        Pos::new(2, 3, 2),
+        "minecraft:observer[facing=up,powered=false]",
+    ));
+    blocks.push((
+        Pos::new(2, 2, 2),
+        "minecraft:copper_bulb[lit=false,powered=false]",
+    ));
+
+    // Exercises OR-like cascading of top stage + mid stage (0,0)->(1,0)->(1,1)->(0,1)->(0,0)!
+    assert_wallstone_tick_exact(
+        bounds,
+        &blocks,
+        &[(0, lv_top), (12, lv_mid), (24, lv_top), (36, lv_mid)],
+        52,
+        2,
+        "stacked_two_stage_wall_chain",
+    );
+}
+
+/// 6. `HybridTickGraph` wallstone safety & promotion:
+///    - (A) Piston pushing a block next to a wallstone column -> dynamic column -> observer ->
+///      static Cranelift JIT chain (`diffs = 0`).
+///    - (B) Static trapdoor-driven 12-block wallstone column -> static observer -> static chain ->
+///      dynamic sticky piston (`owns_static == true` for all 12 walls, `diffs = 0`).
+#[cfg(feature = "native")]
+#[test]
+fn wallstone_hybrid_piston_driven_and_static_exact() {
+    use mc_tick_jit::{HybridStepOutcome, HybridTickGraph};
+
+    // (A) Piston pushes stone block next to top of an 8-block wallstone column ->
+    //     bottom observer -> 12 static repeaters -> lamp!
+    let bounds_a = Bounds::new(Pos::new(0, 0, 0), Pos::new(22, 16, 6));
+    let mut blocks_a: Vec<(Pos, &str)> = Vec::new();
+    for x in 4..=18 {
+        blocks_a.push((Pos::new(x, 1, 2), "minecraft:stone"));
+    }
+    blocks_a.push((Pos::new(7, 11, 2), "minecraft:stone"));
+    blocks_a.push((Pos::new(8, 11, 2), "minecraft:stone"));
+    for y in 4..=12 {
+        let is_top = y == 12;
+        blocks_a.push((
+            Pos::new(4, y, 2),
+            if is_top {
+                "minecraft:cobblestone_wall[east=none,north=low,south=low,up=false,waterlogged=false,west=none]"
+            } else {
+                "minecraft:cobblestone_wall[east=none,north=tall,south=tall,up=false,waterlogged=false,west=none]"
+            },
+        ));
+        blocks_a.push((
+            Pos::new(4, y, 1),
+            if is_top {
+                "minecraft:cobblestone_wall[east=none,north=none,south=low,up=true,waterlogged=false,west=none]"
+            } else {
+                "minecraft:cobblestone_wall[east=none,north=none,south=tall,up=true,waterlogged=false,west=none]"
+            },
+        ));
+        blocks_a.push((
+            Pos::new(4, y, 3),
+            if is_top {
+                "minecraft:cobblestone_wall[east=none,north=low,south=none,up=true,waterlogged=false,west=none]"
+            } else {
+                "minecraft:cobblestone_wall[east=none,north=tall,south=none,up=true,waterlogged=false,west=none]"
+            },
+        ));
+    }
+    // Sticky piston at (7, 12, 2) facing west pushes stone from (6, 12, 2) -> (5, 12, 2) (adjacent to wall (4, 12, 2)!)
+    let lv_piston = Pos::new(8, 12, 2);
+    blocks_a.push((lv_piston, "minecraft:lever[face=floor,facing=west,powered=false]"));
+    blocks_a.push((
+        Pos::new(7, 12, 2),
+        "minecraft:sticky_piston[extended=false,facing=west]",
+    ));
+    blocks_a.push((Pos::new(6, 12, 2), "minecraft:stone"));
+    // Bottom observer -> copper bulb -> 12 repeaters -> lamp (static JIT!)
+    blocks_a.push((
+        Pos::new(4, 3, 2),
+        "minecraft:observer[facing=up,powered=false]",
+    ));
+    blocks_a.push((
+        Pos::new(4, 2, 2),
+        "minecraft:copper_bulb[lit=false,powered=false]",
+    ));
+    blocks_a.push((
+        Pos::new(5, 2, 2),
+        "minecraft:comparator[facing=west,mode=compare,powered=false]",
+    ));
+    for x in 6..=17 {
+        blocks_a.push((
+            Pos::new(x, 2, 2),
+            "minecraft:repeater[delay=1,facing=west,locked=false,powered=false]",
+        ));
+    }
+    blocks_a.push((Pos::new(18, 2, 2), "minecraft:redstone_lamp[lit=false]"));
+
+    let mut van_a = build_sim_bounds(bounds_a, &blocks_a);
+    let mut hsim_a = build_sim_bounds(bounds_a, &blocks_a);
+    let mut hyb_a = HybridTickGraph::compile(&hsim_a, 4096).expect("compile hybrid piston wallstone");
+    // Piston-driven wall column MUST be dynamic (all the way down!), downstream repeaters static!
+    assert!(hyb_a.is_dynamic(Pos::new(4, 12, 2)), "top wall must be dynamic");
+    assert!(hyb_a.is_dynamic(Pos::new(4, 4, 2)), "bottom wall must be dynamic");
+    assert!(hyb_a.owns_static(Pos::new(12, 2, 2)), "downstream repeater must be static");
+
+    for t in 0..60u64 {
+        if t == 0 || t == 20 {
+            van_a.use_block(lv_piston);
+            hyb_a.use_block(&mut hsim_a, lv_piston);
+        }
+        van_a.step();
+        let out = hyb_a.run_sim(&mut hsim_a, 1, false);
+        assert!(!matches!(out, HybridStepOutcome::Bailed(_)));
+        hyb_a.sync_to_sim(&mut hsim_a);
+        assert_eq!(
+            diff_non_wire_blocks(&van_a, &hsim_a),
+            0,
+            "Hybrid piston-driven wallstone diff at t={}",
+            t + 1
+        );
+    }
+
+    // (B) Static trapdoor-driven 12-block wallstone column -> static observer -> 10 static
+    //     repeaters -> dynamic sticky piston! All 12 walls stay in static Cranelift JIT!
+    let bounds_b = Bounds::new(Pos::new(0, 0, 0), Pos::new(24, 18, 6));
+    let mut blocks_b: Vec<(Pos, &str)> = Vec::new();
+    for x in 2..=18 {
+        blocks_b.push((Pos::new(x, 1, 2), "minecraft:stone"));
+    }
+    blocks_b.push((Pos::new(4, 14, 2), "minecraft:stone"));
+    blocks_b.push((Pos::new(5, 14, 2), "minecraft:stone"));
+    for y in 4..=15 {
+        let is_top = y == 15;
+        blocks_b.push((
+            Pos::new(2, y, 2),
+            if is_top {
+                "minecraft:cobblestone_wall[east=none,north=low,south=low,up=false,waterlogged=false,west=none]"
+            } else {
+                "minecraft:cobblestone_wall[east=none,north=tall,south=tall,up=false,waterlogged=false,west=none]"
+            },
+        ));
+        blocks_b.push((
+            Pos::new(2, y, 1),
+            if is_top {
+                "minecraft:cobblestone_wall[east=none,north=none,south=low,up=true,waterlogged=false,west=none]"
+            } else {
+                "minecraft:cobblestone_wall[east=none,north=none,south=tall,up=true,waterlogged=false,west=none]"
+            },
+        ));
+        blocks_b.push((
+            Pos::new(2, y, 3),
+            if is_top {
+                "minecraft:cobblestone_wall[east=none,north=low,south=none,up=true,waterlogged=false,west=none]"
+            } else {
+                "minecraft:cobblestone_wall[east=none,north=tall,south=none,up=true,waterlogged=false,west=none]"
+            },
+        ));
+    }
+    let lv_b = Pos::new(5, 15, 2);
+    blocks_b.push((lv_b, "minecraft:lever[face=floor,facing=west,powered=false]"));
+    blocks_b.push((
+        Pos::new(4, 15, 2),
+        "minecraft:repeater[delay=1,facing=east,locked=false,powered=false]",
+    ));
+    blocks_b.push((
+        Pos::new(3, 15, 2),
+        "minecraft:iron_trapdoor[facing=east,half=top,open=false,powered=false,waterlogged=false]",
+    ));
+    blocks_b.push((
+        Pos::new(2, 3, 2),
+        "minecraft:observer[facing=up,powered=false]",
+    ));
+    blocks_b.push((
+        Pos::new(2, 2, 2),
+        "minecraft:copper_bulb[lit=false,powered=false]",
+    ));
+    blocks_b.push((
+        Pos::new(3, 2, 2),
+        "minecraft:comparator[facing=west,mode=compare,powered=false]",
+    ));
+    for x in 4..=14 {
+        blocks_b.push((
+            Pos::new(x, 2, 2),
+            "minecraft:repeater[delay=1,facing=west,locked=false,powered=false]",
+        ));
+    }
+    blocks_b.push((
+        Pos::new(15, 2, 2),
+        "minecraft:sticky_piston[extended=false,facing=east]",
+    ));
+    blocks_b.push((Pos::new(16, 2, 2), "minecraft:stone"));
+
+    let mut van_b = build_sim_bounds(bounds_b, &blocks_b);
+    let mut hsim_b = build_sim_bounds(bounds_b, &blocks_b);
+    let mut hyb_b = HybridTickGraph::compile(&hsim_b, 4096).expect("compile hybrid static wallstone");
+    for y in 4..=15 {
+        assert!(
+            hyb_b.owns_static(Pos::new(2, y, 2)),
+            "static wallstone at y={y} should be compiled into static Cranelift JIT"
+        );
+    }
+    assert!(hyb_b.is_dynamic(Pos::new(15, 2, 2)), "piston must remain dynamic");
+
+    for t in 0..60u64 {
+        if t == 0 || t == 30 {
+            van_b.use_block(lv_b);
+            hyb_b.use_block(&mut hsim_b, lv_b);
+        }
+        van_b.step();
+        let out = hyb_b.run_sim(&mut hsim_b, 1, false);
+        assert!(!matches!(out, HybridStepOutcome::Bailed(_)));
+        hyb_b.sync_to_sim(&mut hsim_b);
+        assert_eq!(
+            diff_non_wire_blocks(&van_b, &hsim_b),
+            0,
+            "Hybrid static wallstone diff at t={}",
+            t + 1
+        );
+    }
+}

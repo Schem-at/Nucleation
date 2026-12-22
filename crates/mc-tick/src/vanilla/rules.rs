@@ -1169,34 +1169,75 @@ impl crate::components::CrossWorld for Arc<VanillaRules> {
     }
 }
 
+impl VanillaRules {
+    /// Whether a static block in `state` connects horizontally to a wall on `face`.
+    #[inline]
+    pub fn wall_connects_state(&self, state: StateId, face: Dir) -> bool {
+        self.wall_connections
+            .get(&state)
+            .is_some_and(|mask| mask & (1 << face as u8) != 0)
+    }
+
+    /// Static overhead wall coverage `([N, E, S, W, center], is_wall_post)` for `state`.
+    #[inline]
+    pub fn wall_cover_state(&self, state: StateId) -> ([bool; 5], bool) {
+        let mut coverage = self
+            .wall_coverage
+            .get(&state)
+            .copied()
+            .unwrap_or([false; 5]);
+        coverage[4] |= self.wall_post_override.contains(&state);
+        (coverage, self.wall_posts.contains(&state))
+    }
+}
+
 impl crate::wall::WallWorld for Arc<VanillaRules> {
     fn wall_connects(&self, ctx: &crate::TickCtx<'_>, pos: Pos, face: Dir) -> bool {
-        self.wall_connections.get(&ctx.world.get(pos)).is_some_and(|mask| mask & (1 << face as u8) != 0)
+        self.wall_connects_state(ctx.world.get(pos), face)
     }
     fn wall_cover(&self, ctx: &crate::TickCtx<'_>, pos: Pos) -> ([bool; 5], bool) {
         let state = ctx.world.get(pos);
-        let mut coverage = if self.moving_pistons.contains(&state) {
-            let Some(movement) = ctx.moves.iter().find(|m| m.pos == pos) else { return ([false; 5], false); };
-            let Some(sweep) = movement.sweep else { return ([false; 5], false); };
-            let progress = (1.0 - movement.resolve_on.saturating_sub(ctx.tick) as f64 * 0.5).max(0.0);
+        if self.moving_pistons.contains(&state) {
+            let Some(movement) = ctx.moves.iter().find(|m| m.pos == pos) else {
+                return ([false; 5], false);
+            };
+            let Some(sweep) = movement.sweep else {
+                return ([false; 5], false);
+            };
+            let progress =
+                (1.0 - movement.resolve_on.saturating_sub(ctx.tick) as f64 * 0.5).max(0.0);
             let mut boxes = if movement.source_piston {
-                crate::piston::shove_shape_boxes(Pos::new(0,0,0), sweep, progress, true)
-                    .into_iter().map(|b| (b.min,b.max)).collect::<Vec<_>>()
+                crate::piston::shove_shape_boxes(Pos::new(0, 0, 0), sweep, progress, true)
+                    .into_iter()
+                    .map(|b| (b.min, b.max))
+                    .collect::<Vec<_>>()
             } else {
-                let (x,y,z) = sweep.travel.delta();
-                let offset = [x,y,z].map(|v| -f64::from(v) * (1.0-progress));
-                self.wall_boxes.get(&movement.state).into_iter().flatten().map(|(lo,hi)|
-                    (std::array::from_fn(|i| lo[i]+offset[i]), std::array::from_fn(|i| hi[i]+offset[i]))).collect()
+                let (x, y, z) = sweep.travel.delta();
+                let offset = [x, y, z].map(|v| -f64::from(v) * (1.0 - progress));
+                self.wall_boxes
+                    .get(&movement.state)
+                    .into_iter()
+                    .flatten()
+                    .map(|(lo, hi)| {
+                        (
+                            std::array::from_fn(|i| lo[i] + offset[i]),
+                            std::array::from_fn(|i| hi[i] + offset[i]),
+                        )
+                    })
+                    .collect()
             };
             if movement.source_piston && !sweep.extending {
-                boxes.push(crate::piston::retracting_base_box(Pos::new(0,0,0), sweep.travel));
+                boxes.push(crate::piston::retracting_base_box(
+                    Pos::new(0, 0, 0),
+                    sweep.travel,
+                ));
             }
-            crate::wall::bottom_cover(&boxes)
+            let mut coverage = crate::wall::bottom_cover(&boxes);
+            coverage[4] |= self.wall_post_override.contains(&state);
+            (coverage, self.wall_posts.contains(&state))
         } else {
-            self.wall_coverage.get(&state).copied().unwrap_or([false; 5])
-        };
-        coverage[4] |= self.wall_post_override.contains(&state);
-        (coverage, self.wall_posts.contains(&state))
+            self.wall_cover_state(state)
+        }
     }
 }
 
