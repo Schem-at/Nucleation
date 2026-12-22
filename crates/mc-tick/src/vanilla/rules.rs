@@ -181,6 +181,9 @@ impl VanillaRules {
             if self.moving_pistons.contains(&id) {
                 f |= crate::piston::MOV_MOVING_PISTON;
             }
+            if self.shulker_boxes.contains(&id) {
+                f |= crate::piston::MOV_SHULKER;
+            }
             *slot = f;
         }
         self.movability_flags = mov;
@@ -225,6 +228,35 @@ impl VanillaRules {
         self.extra_flags = extra;
         self.analog_kind = analog_kind;
         self.container_slots_table = container_slots_table;
+        let mut finfo = vec![0u8; state_count];
+        let mut wet_table = vec![StateId::AIR; state_count];
+        for (raw, slot) in finfo.iter_mut().enumerate() {
+            let id = StateId(raw as u16);
+            let mut b = 0u8;
+            if let Some(&wk) = self.waters.get(&id) {
+                b |= match wk {
+                    crate::fluid::WaterKind::Flowing(a) => a & 7,
+                    crate::fluid::WaterKind::Source => crate::fluid::FLUID_CODE_SOURCE,
+                    crate::fluid::WaterKind::Falling => crate::fluid::FLUID_CODE_FALLING,
+                };
+            }
+            if self.full_cubes.contains(&id) {
+                b |= crate::fluid::FLUID_SOLID;
+            }
+            if self.fluid_floors.contains(&id) {
+                b |= crate::fluid::FLUID_FLOOR;
+            }
+            if let Some(&wet) = self.waterlog_wet.get(&id) {
+                b |= crate::fluid::FLUID_WATERLOGGABLE;
+                wet_table[raw] = wet;
+            }
+            if id == StateId::AIR {
+                b |= crate::fluid::FLUID_AIR;
+            }
+            *slot = b;
+        }
+        self.fluid_info = finfo;
+        self.waterlog_wet_table = wet_table;
         #[cfg(not(feature = "live-wire-plans"))]
         { self.power_info = table; }
         #[cfg(feature = "live-wire-plans")]
@@ -1113,13 +1145,26 @@ impl crate::fluid::FluidWorld for VanillaRules {
         self.fluid_floors.contains(&world.get(pos))
     }
 
+    #[inline]
     fn waterlogged_counterpart(&self, world: &World, pos: Pos) -> Option<StateId> {
-        self.waterlog_wet.get(&world.get(pos)).copied()
+        let state = world.get(pos);
+        if state == StateId::AIR {
+            return None;
+        }
+        if !self.waterlog_wet_table.is_empty() {
+            let wet = self
+                .waterlog_wet_table
+                .get(state.raw() as usize)
+                .copied()
+                .unwrap_or(StateId::AIR);
+            return (wet != StateId::AIR).then_some(wet);
+        }
+        self.waterlog_wet.get(&state).copied()
     }
 
     #[inline]
     fn water_state(&self, level: u8) -> Option<StateId> {
-        self.water_levels.get(&level).copied()
+        self.water_levels.get(usize::from(level)).copied().flatten()
     }
 
     #[inline]
@@ -1135,6 +1180,11 @@ impl crate::fluid::FluidWorld for VanillaRules {
     #[inline]
     fn can_flow_into_state(&self, _world: &World, _pos: Pos, state: StateId) -> bool {
         state == StateId::AIR
+    }
+
+    #[inline]
+    fn fluid_info_table(&self) -> Option<&[u8]> {
+        (!self.fluid_info.is_empty()).then_some(self.fluid_info.as_slice())
     }
 }
 
@@ -1183,6 +1233,11 @@ impl crate::fluid::FluidWorld for Arc<VanillaRules> {
     fn can_flow_into_state(&self, world: &World, pos: Pos, state: StateId) -> bool {
         <VanillaRules as crate::fluid::FluidWorld>::can_flow_into_state(self.as_ref(), world, pos, state)
     }
+
+    #[inline]
+    fn fluid_info_table(&self) -> Option<&[u8]> {
+        <VanillaRules as crate::fluid::FluidWorld>::fluid_info_table(self.as_ref())
+    }
 }
 
 impl crate::scaffolding::ScaffoldingWorld for Arc<VanillaRules> {
@@ -1194,7 +1249,7 @@ impl crate::scaffolding::ScaffoldingWorld for Arc<VanillaRules> {
         if !self.moving_pistons.contains(&state) {
             return self.scaffold_supports.contains(&state);
         }
-        let Some(movement) = ctx.moves.iter().find(|m| m.pos == pos) else { return false; };
+        let Some(movement) = ctx.moves.iter().find(|m| m.resolve_on != u64::MAX && m.pos == pos) else { return false; };
         let Some(sweep) = movement.sweep else { return false; };
         let progress = (1.0 - movement.resolve_on.saturating_sub(ctx.tick) as f64 * 0.5).max(0.0);
         if movement.source_piston {
@@ -1251,7 +1306,7 @@ impl crate::wall::WallWorld for Arc<VanillaRules> {
     fn wall_cover(&self, ctx: &crate::TickCtx<'_>, pos: Pos) -> ([bool; 5], bool) {
         let state = ctx.world.get(pos);
         if self.moving_pistons.contains(&state) {
-            let Some(movement) = ctx.moves.iter().find(|m| m.pos == pos) else {
+            let Some(movement) = ctx.moves.iter().find(|m| m.resolve_on != u64::MAX && m.pos == pos) else {
                 return ([false; 5], false);
             };
             let Some(sweep) = movement.sweep else {
@@ -1316,59 +1371,54 @@ impl VanillaRules {
         Some(([(pos, slots), (pos, 0)], 1))
     }
 
-    /// Check direct emission (without scanning through a conductor) of a single
-    /// neighbour cell toward a piston. Returns `(powers_directly, is_conductor)`.
+    /// Check direct emission of a preloaded `pinfo` cell toward a piston.
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn piston_cell_direct(
+    fn piston_info_emits(
         &self,
-        pinfo: &[u32],
+        info: u32,
         world: &World,
         outs: &crate::behaviour::ComparatorOutputs,
-        states: &[StateId],
-        cell_idx: usize,
-        cell_pos: Pos,
+        origin_pos: Pos,
+        dir_from_origin: Dir,
         toward: Dir,
         toward_code: u32,
         saw_comparator: &mut bool,
-    ) -> (bool, bool) {
-        let state = states[cell_idx];
-        let info = pinfo.get(state.raw() as usize).copied().unwrap_or(0);
-        if info & (INFO_POWERED | INFO_LIT_WIRE | INFO_CONDUCTOR) == 0 {
-            return (false, false);
-        }
+    ) -> bool {
         if info & INFO_POWERED != 0 {
             let only = (info >> SHIFT_EMIT_ONLY) & 7;
             let except = (info >> SHIFT_EMIT_EXCEPT) & 7;
             if (only == 0 || only == toward_code) && (except == 0 || except != toward_code) {
                 let emitted = if info & INFO_COMPARATOR != 0 {
                     *saw_comparator = true;
-                    outs.get(&cell_pos).copied().unwrap_or(0)
+                    outs.get(&origin_pos.offset(dir_from_origin))
+                        .copied()
+                        .unwrap_or(0)
                 } else {
                     ((info >> SHIFT_LEVEL) & 15) as u8
                 };
                 if emitted > 0 {
-                    return (true, false);
+                    return true;
                 }
             }
         } else if info & INFO_LIT_WIRE != 0 {
             match toward {
-                Dir::Down => return (true, false),
+                Dir::Down => return true,
                 Dir::Up => {}
                 side => {
                     if crate::wire::connects_toward_fast(
                         self,
                         world,
-                        cell_pos,
+                        origin_pos.offset(dir_from_origin),
                         info & INFO_WIRE_CONNECTED != 0,
                         side,
                     ) {
-                        return (true, false);
+                        return true;
                     }
                 }
             }
         }
-        (false, info & INFO_CONDUCTOR != 0)
+        false
     }
 
     #[inline(always)]
@@ -1381,16 +1431,49 @@ impl VanillaRules {
         states: &[StateId],
         steps: &[(Dir, isize, Dir, u32); 6],
         cell_idx: usize,
-        cell_pos: Pos,
+        origin_pos: Pos,
+        dir_from_origin: Dir,
         skip_sidx: usize,
         saw_comparator: &mut bool,
     ) -> bool {
-        for (si, &(sdir, sstep, st, st_code)) in steps.iter().enumerate() {
+        // Straight-line 6-neighbor bitwise OR fast exit: ~98% of solid conductors
+        // (slime, stone, terracotta, honey) touch no strong source or lit wire.
+        // A piston never sets INFO_STRONG_POWERED or INFO_LIT_WIRE, so including
+        // `skip_sidx` in this fast rejection is 100% sound.
+        let i0 = pinfo
+            .get(states[cell_idx.wrapping_add_signed(steps[0].1)].raw() as usize)
+            .copied()
+            .unwrap_or(0);
+        let i1 = pinfo
+            .get(states[cell_idx.wrapping_add_signed(steps[1].1)].raw() as usize)
+            .copied()
+            .unwrap_or(0);
+        let i2 = pinfo
+            .get(states[cell_idx.wrapping_add_signed(steps[2].1)].raw() as usize)
+            .copied()
+            .unwrap_or(0);
+        let i3 = pinfo
+            .get(states[cell_idx.wrapping_add_signed(steps[3].1)].raw() as usize)
+            .copied()
+            .unwrap_or(0);
+        let i4 = pinfo
+            .get(states[cell_idx.wrapping_add_signed(steps[4].1)].raw() as usize)
+            .copied()
+            .unwrap_or(0);
+        let i5 = pinfo
+            .get(states[cell_idx.wrapping_add_signed(steps[5].1)].raw() as usize)
+            .copied()
+            .unwrap_or(0);
+        if (i0 | i1 | i2 | i3 | i4 | i5) & (INFO_STRONG_POWERED | INFO_LIT_WIRE) == 0 {
+            return false;
+        }
+        let infos = [i0, i1, i2, i3, i4, i5];
+        let cell_pos = origin_pos.offset(dir_from_origin);
+        for (si, &(sdir, _, st, st_code)) in steps.iter().enumerate() {
             if si == skip_sidx {
                 continue;
             }
-            let sstate = states[cell_idx.wrapping_add_signed(sstep)];
-            let sinfo = pinfo.get(sstate.raw() as usize).copied().unwrap_or(0);
+            let sinfo = infos[si];
             if sinfo & (INFO_STRONG_POWERED | INFO_LIT_WIRE) == 0 {
                 continue;
             }
@@ -1702,15 +1785,49 @@ impl PowerSource for VanillaRules {
         if !self.power_info.is_empty() {
             if let Some(reader) = world.piston_reader(pos) {
                 let pinfo = self.power_info_slice();
-                let rules_ptr = pinfo.as_ptr() as usize;
                 let base = reader.base;
-                if let Some(cached) = world.memo_piston_get(rules_ptr, base, facing) {
-                    return cached;
-                }
-                let mut saw_comparator = false;
                 let states = reader.states;
                 let row = reader.row;
                 let layer = reader.layer;
+                let up_base = base.wrapping_add_signed(layer);
+
+                #[inline(always)]
+                fn load_info(pinfo: &[u32], states: &[StateId], idx: usize) -> u32 {
+                    pinfo.get(states[idx].raw() as usize).copied().unwrap_or(0)
+                }
+
+                // Load all 6 direct neighbors (masking out `facing` with 0) and
+                // all 5 QC neighbors above in straight-line code before touching
+                // any atomic memo slot or branches.
+                let skip_idx = match facing {
+                    Dir::Down => 0usize,
+                    Dir::Up => 1,
+                    Dir::North => 2,
+                    Dir::South => 3,
+                    Dir::West => 4,
+                    Dir::East => 5,
+                };
+                let mut di = [
+                    load_info(pinfo, states, base.wrapping_add_signed(-layer)),
+                    load_info(pinfo, states, up_base),
+                    load_info(pinfo, states, base.wrapping_add_signed(-row)),
+                    load_info(pinfo, states, base.wrapping_add_signed(row)),
+                    load_info(pinfo, states, base.wrapping_add_signed(-1)),
+                    load_info(pinfo, states, base.wrapping_add_signed(1)),
+                ];
+                di[skip_idx] = 0;
+                let qi = [
+                    load_info(pinfo, states, up_base.wrapping_add_signed(layer)),
+                    load_info(pinfo, states, up_base.wrapping_add_signed(-row)),
+                    load_info(pinfo, states, up_base.wrapping_add_signed(row)),
+                    load_info(pinfo, states, up_base.wrapping_add_signed(-1)),
+                    load_info(pinfo, states, up_base.wrapping_add_signed(1)),
+                ];
+                let or_all = di[0] | di[1] | di[2] | di[3] | di[4] | di[5]
+                    | qi[0] | qi[1] | qi[2] | qi[3] | qi[4];
+                if or_all & (INFO_POWERED | INFO_LIT_WIRE | INFO_CONDUCTOR) == 0 {
+                    return false;
+                }
                 let steps: [(Dir, isize, Dir, u32); 6] = [
                     (Dir::Down, -layer, Dir::Up, 2),
                     (Dir::Up, layer, Dir::Down, 1),
@@ -1719,99 +1836,94 @@ impl PowerSource for VanillaRules {
                     (Dir::West, -1, Dir::East, 6),
                     (Dir::East, 1, Dir::West, 5),
                 ];
-                let mut cond_mask = 0u16;
-                for (i, &(dir, step, toward, toward_code)) in steps.iter().enumerate() {
-                    if dir == facing {
-                        continue;
-                    }
-                    let (direct, is_cond) = self.piston_cell_direct(
-                        pinfo,
-                        world,
-                        outs,
-                        states,
-                        base.wrapping_add_signed(step),
-                        pos.offset(dir),
-                        toward,
-                        toward_code,
-                        &mut saw_comparator,
-                    );
-                    if direct {
-                        if !saw_comparator {
-                            world.memo_piston_put(rules_ptr, base, facing, true);
+                let mut saw_comparator = false;
+                let up_pos = Pos::new(pos.x, pos.y + 1, pos.z);
+                if or_all & (INFO_POWERED | INFO_LIT_WIRE) != 0 {
+                    for (i, &info) in di.iter().enumerate() {
+                        if info & (INFO_POWERED | INFO_LIT_WIRE) != 0 {
+                            let (dir, _, toward, toward_code) = steps[i];
+                            if self.piston_info_emits(
+                                info,
+                                world,
+                                outs,
+                                pos,
+                                dir,
+                                toward,
+                                toward_code,
+                                &mut saw_comparator,
+                            ) {
+                                return true;
+                            }
                         }
-                        return true;
                     }
-                    if is_cond {
-                        cond_mask |= 1u16 << i;
+                    for (i, &info) in qi.iter().enumerate() {
+                        if info & (INFO_POWERED | INFO_LIT_WIRE) != 0 {
+                            let (dir, _, toward, toward_code) = steps[i + 1];
+                            if self.piston_info_emits(
+                                info,
+                                world,
+                                outs,
+                                up_pos,
+                                dir,
+                                toward,
+                                toward_code,
+                                &mut saw_comparator,
+                            ) {
+                                return true;
+                            }
+                        }
                     }
                 }
-                let up_base = base.wrapping_add_signed(layer);
-                let up_pos = Pos::new(pos.x, pos.y + 1, pos.z);
-                for (i, &(dir, step, toward, toward_code)) in steps[1..].iter().enumerate() {
-                    let (direct, is_cond) = self.piston_cell_direct(
-                        pinfo,
-                        world,
-                        outs,
-                        states,
-                        up_base.wrapping_add_signed(step),
-                        up_pos.offset(dir),
-                        toward,
-                        toward_code,
-                        &mut saw_comparator,
-                    );
-                    if direct {
-                        if !saw_comparator {
-                            world.memo_piston_put(rules_ptr, base, facing, true);
-                        }
-                        return true;
-                    }
-                    if is_cond {
-                        cond_mask |= 1u16 << (i + 6);
-                    }
+                if or_all & INFO_CONDUCTOR == 0 {
+                    return false;
+                }
+                let rules_ptr = pinfo.as_ptr() as usize;
+                if let Some(cached) = world.memo_piston_get(rules_ptr, base, facing) {
+                    return cached;
                 }
                 const OPP_IDX: [usize; 6] = [1, 0, 3, 2, 5, 4];
-                let mut direct_conds = cond_mask & 0x3F;
-                while direct_conds != 0 {
-                    let i = direct_conds.trailing_zeros() as usize;
-                    direct_conds &= direct_conds - 1;
-                    let (dir, step, _, _) = steps[i];
-                    if self.piston_conductor_powers(
-                        pinfo,
-                        world,
-                        outs,
-                        states,
-                        &steps,
-                        base.wrapping_add_signed(step),
-                        pos.offset(dir),
-                        OPP_IDX[i],
-                        &mut saw_comparator,
-                    ) {
-                        if !saw_comparator {
-                            world.memo_piston_put(rules_ptr, base, facing, true);
+                for (i, &info) in di.iter().enumerate() {
+                    if info & INFO_CONDUCTOR != 0 {
+                        let (dir, step, _, _) = steps[i];
+                        if self.piston_conductor_powers(
+                            pinfo,
+                            world,
+                            outs,
+                            states,
+                            &steps,
+                            base.wrapping_add_signed(step),
+                            pos,
+                            dir,
+                            OPP_IDX[i],
+                            &mut saw_comparator,
+                        ) {
+                            if !saw_comparator {
+                                world.memo_piston_put(rules_ptr, base, facing, true);
+                            }
+                            return true;
                         }
-                        return true;
                     }
                 }
-                let mut qc_conds = cond_mask >> 6;
-                while qc_conds != 0 {
-                    let i = qc_conds.trailing_zeros() as usize;
-                    qc_conds &= qc_conds - 1;
-                    let (dir, step, _, _) = steps[i + 1];
-                    if self.piston_conductor_powers(
-                        pinfo,
-                        world,
-                        outs,
-                        states,
-                        &steps,
-                        up_base.wrapping_add_signed(step),
-                        up_pos.offset(dir),
-                        usize::MAX,
-                        &mut saw_comparator,
-                    ) {
-                        if !saw_comparator {
-                            world.memo_piston_put(rules_ptr, base, facing, true);
+                for (i, &info) in qi.iter().enumerate() {
+                    if info & INFO_CONDUCTOR != 0 {
+                        let (dir, step, _, _) = steps[i + 1];
+                        if self.piston_conductor_powers(
+                            pinfo,
+                            world,
+                            outs,
+                            states,
+                            &steps,
+                            up_base.wrapping_add_signed(step),
+                            up_pos,
+                            dir,
+                            usize::MAX,
+                            &mut saw_comparator,
+                        ) {
+                            if !saw_comparator {
+                                world.memo_piston_put(rules_ptr, base, facing, true);
+                            }
+                            return true;
                         }
-                        return true;
                     }
                 }
                 if !saw_comparator {
@@ -1838,15 +1950,26 @@ impl PowerSource for VanillaRules {
         if !self.power_info.is_empty() {
             if let Some(reader) = world.local_reader(pos) {
                 let pinfo = self.power_info_slice();
-                let rules_ptr = pinfo.as_ptr() as usize;
                 let base = reader.base;
-                if let Some(cached) = world.memo_neighbor_signal_get(rules_ptr, base) {
-                    return cached;
-                }
-                let mut saw_comparator = false;
                 let states = reader.states;
                 let row = reader.row;
                 let layer = reader.layer;
+                #[inline(always)]
+                fn load_info(pinfo: &[u32], states: &[StateId], idx: usize) -> u32 {
+                    pinfo.get(states[idx].raw() as usize).copied().unwrap_or(0)
+                }
+                let di = [
+                    load_info(pinfo, states, base.wrapping_add_signed(-layer)),
+                    load_info(pinfo, states, base.wrapping_add_signed(layer)),
+                    load_info(pinfo, states, base.wrapping_add_signed(-row)),
+                    load_info(pinfo, states, base.wrapping_add_signed(row)),
+                    load_info(pinfo, states, base.wrapping_add_signed(-1)),
+                    load_info(pinfo, states, base.wrapping_add_signed(1)),
+                ];
+                let or_all = di[0] | di[1] | di[2] | di[3] | di[4] | di[5];
+                if or_all & (INFO_POWERED | INFO_LIT_WIRE | INFO_CONDUCTOR) == 0 {
+                    return false;
+                }
                 let steps: [(Dir, isize, Dir, u32); 6] = [
                     (Dir::Down, -layer, Dir::Up, 2),
                     (Dir::Up, layer, Dir::Down, 1),
@@ -1855,38 +1978,38 @@ impl PowerSource for VanillaRules {
                     (Dir::West, -1, Dir::East, 6),
                     (Dir::East, 1, Dir::West, 5),
                 ];
-                let mut cond_mask = 0u8;
-                for (i, &(dir, step, toward, toward_code)) in steps.iter().enumerate() {
-                    let (direct, is_cond) = self.piston_cell_direct(
-                        pinfo,
-                        world,
-                        outs,
-                        states,
-                        base.wrapping_add_signed(step),
-                        pos.offset(dir),
-                        toward,
-                        toward_code,
-                        &mut saw_comparator,
-                    );
-                    if direct {
-                        if !saw_comparator {
-                            world.memo_neighbor_signal_put(rules_ptr, base, true);
+                let mut saw_comparator = false;
+                if or_all & (INFO_POWERED | INFO_LIT_WIRE) != 0 {
+                    for (i, &info) in di.iter().enumerate() {
+                        if info & (INFO_POWERED | INFO_LIT_WIRE) != 0 {
+                            let (dir, _, toward, toward_code) = steps[i];
+                            if self.piston_info_emits(
+                                info,
+                                world,
+                                outs,
+                                pos,
+                                dir,
+                                toward,
+                                toward_code,
+                                &mut saw_comparator,
+                            ) {
+                                return true;
+                            }
                         }
-                        return true;
-                    }
-                    if is_cond {
-                        cond_mask |= 1u8 << i;
                     }
                 }
-                if cond_mask != 0 {
-                    const OPP_IDX: [usize; 6] = [1, 0, 3, 2, 5, 4];
-                    let self_info = pinfo.get(states[base].raw() as usize).copied().unwrap_or(0);
-                    let self_is_strong_source =
-                        self_info & (INFO_STRONG_POWERED | INFO_LIT_WIRE) != 0;
-                    let mut conds = cond_mask;
-                    while conds != 0 {
-                        let i = conds.trailing_zeros() as usize;
-                        conds &= conds - 1;
+                if or_all & INFO_CONDUCTOR == 0 {
+                    return false;
+                }
+                let rules_ptr = pinfo.as_ptr() as usize;
+                if let Some(cached) = world.memo_neighbor_signal_get(rules_ptr, base) {
+                    return cached;
+                }
+                const OPP_IDX: [usize; 6] = [1, 0, 3, 2, 5, 4];
+                let self_info = load_info(pinfo, states, base);
+                let self_is_strong_source = self_info & (INFO_STRONG_POWERED | INFO_LIT_WIRE) != 0;
+                for (i, &info) in di.iter().enumerate() {
+                    if info & INFO_CONDUCTOR != 0 {
                         let (dir, step, _, _) = steps[i];
                         let skip = if self_is_strong_source {
                             usize::MAX
@@ -1900,7 +2023,8 @@ impl PowerSource for VanillaRules {
                             states,
                             &steps,
                             base.wrapping_add_signed(step),
-                            pos.offset(dir),
+                            pos,
+                            dir,
                             skip,
                             &mut saw_comparator,
                         ) {

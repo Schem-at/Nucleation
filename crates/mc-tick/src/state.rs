@@ -81,6 +81,7 @@ pub(crate) fn prop<'a>(descriptor: &'a str, key: &str) -> Option<&'a str> {
 ///
 /// Two bytes, so a bounded region is a dense `Vec<StateId>`. [`StateId::AIR`] is
 /// guaranteed to be zero, which makes a zeroed buffer a valid empty world.
+#[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StateId(pub u16);
 

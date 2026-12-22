@@ -80,6 +80,7 @@ pub(crate) const MOV_PUSH_ONLY: u8 = 1 << 3;
 pub(crate) const MOV_SLIME: u8 = 1 << 4;
 pub(crate) const MOV_HONEY: u8 = 1 << 5;
 pub(crate) const MOV_MOVING_PISTON: u8 = 1 << 6;
+pub(crate) const MOV_SHULKER: u8 = 1 << 7;
 const MOV_STICKY_MASK: u8 = MOV_SLIME | MOV_HONEY;
 
 /// Which blocks a piston may move, and which of them are sticky.
@@ -1299,7 +1300,9 @@ fn trace_retract_slow(ctx: &TickCtx<'_>, pos: Pos, id: u8, head: Pos) {
         (pos.x, pos.y, pos.z),
         (head.x, head.y, head.z),
         ctx.states.descriptor(ctx.world.get(head)).unwrap_or("?"),
-        ctx.moves.iter().any(|m| m.pos == head)
+        ctx.moves
+            .iter()
+            .any(|m| m.resolve_on != u64::MAX && m.pos == head)
     );
 }
 
@@ -1323,14 +1326,15 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
         // event is already pending, neither a fresh power lookup nor another
         // push plan can affect the queue. Dispatch still rechecks the world.
         // Retractions can change kind mid-stroke and must always reevaluate.
-        // Limit this check to recent events. Older duplicates are still
-        // handled by EventQueue::push without scanning a long queue twice.
+        // EventQueue::contains is O(1) via 256-bit bloom + hash-set spill, so
+        // duplicate extend notifications skip power + structure resolution even
+        // during large multi-hundred-piston bursts.
         if !self.extended
-            && ctx.events.peek().iter().rev().take(8).any(|event| {
-                event.pos == pos
-                    && event.id == TRIGGER_EXTEND
-                    && event.param == self.facing as u8
-                    && event.block == ctx.world.get(pos)
+            && ctx.events.contains(&crate::schedule::BlockEvent {
+                pos,
+                id: TRIGGER_EXTEND,
+                param: self.facing as u8,
+                block: self.states.get(false),
             })
             && !crate::diagnostics::trace_events_enabled()
             && crate::diagnostics::var_os("MC_TICK_TRACE_POWER").is_none()
@@ -1369,9 +1373,9 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
                 false
             } else if let Some(table) = self.movability.flags_table() {
                 (mov_flags(ctx.world, table, target) & MOV_MOVING_PISTON != 0)
-                    && ctx.moves.iter().any(|m| m.pos == target)
+                    && ctx.find_move_at(target).is_some()
             } else {
-                ctx.moves.iter().any(|m| m.pos == target)
+                ctx.find_move_at(target).is_some()
             };
             if target_in_flight {
                 TRIGGER_DROP
@@ -1458,10 +1462,14 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
                     // (dust, torches) intentionally drop nothing yet — the
                     // conformance goldens predate loot.
                     let destroyed = ctx.world.get(pos);
-                    let is_shulker = ctx
-                        .states
-                        .descriptor(destroyed)
-                        .is_some_and(crate::vanilla::has_dynamic_shape);
+                    let is_shulker = if let Some(table) = self.movability.flags_table() {
+                        (table.get(destroyed.raw() as usize).copied().unwrap_or(0) & MOV_SHULKER)
+                            != 0
+                    } else {
+                        ctx.states
+                            .descriptor(destroyed)
+                            .is_some_and(crate::vanilla::has_dynamic_shape)
+                    };
                     if is_shulker {
                         let name = ctx
                             .states
@@ -1584,15 +1592,17 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
                     None
                 } else if let Some(table) = self.movability.flags_table() {
                     if mov_flags(ctx.world, table, head) & MOV_MOVING_PISTON != 0 {
-                        ctx.moves.iter().position(|m| m.pos == head)
+                        ctx.find_move_at(head)
                     } else {
                         None
                     }
                 } else {
-                    ctx.moves.iter().position(|m| m.pos == head)
+                    ctx.find_move_at(head)
                 };
                 if let Some(index) = head_in_flight {
-                    let landed = ctx.moves.remove(index);
+                    // Tombstone in O(1) instead of O(N) Vec::remove memmove;
+                    // `run_block_events` compacts tombstones once per phase.
+                    let landed = ctx.tombstone_move(index);
                     // `finalTick` lands `isSourcePiston ? AIR : movedState`, and
                     // the head slot of an extension still in progress is a
                     // source piston. It empties; it does not deliver its head.
@@ -1639,19 +1649,33 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
                     let target_moving =
                         target_state == self.moving || target_state == self.moving_block;
                     let target_pending = if target_moving {
-                        ctx.moves.iter().position(|m| {
-                            m.pos == target
-                                && m.sweep
-                                    .is_some_and(|s| s.extending && s.travel == self.facing)
-                        })
+                        if let Some(idx) = ctx.find_move_at(target) {
+                            let m = ctx.moves[idx];
+                            if m.sweep
+                                .is_some_and(|s| s.extending && s.travel == self.facing)
+                            {
+                                Some(idx)
+                            } else if ctx.world.moves_has_dup_pos() {
+                                ctx.moves.iter().position(|m| {
+                                    m.resolve_on != u64::MAX
+                                        && m.pos == target
+                                        && m.sweep
+                                            .is_some_and(|s| s.extending && s.travel == self.facing)
+                                })
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     };
                     if let Some(index) = target_pending {
                         // The block we would pull is still travelling toward the
                         // head: it is finalised where it is and *not* pulled — the
-                        // short-pulse drop.
-                        let landed = ctx.moves.remove(index);
+                        // short-pulse drop. Tombstone in O(1); compacted at phase end.
+                        let landed = ctx.tombstone_move(index);
                         ctx.land_moved_block(
                             target,
                             if landed.source_piston {

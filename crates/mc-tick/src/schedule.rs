@@ -12,7 +12,146 @@
 //! looks plausible and gets every piston door wrong.
 
 use crate::pos::{Pos, PosBuildHasher};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// Compact L1-resident spatial bitset of `Pos` using 8x8x8 subchunks (`[u64; 8]`
+/// = 64 bytes = 1 cache line each) with a 64-slot direct-mapped packed-key cache.
+/// Eliminates per-position hash-table churn and cross-chunk ping-pong in `TickQueue`.
+#[derive(Debug, Clone)]
+struct PendingPosSet {
+    chunks: Vec<[u64; 8]>,
+    chunk_map: HashMap<u64, u32, PosBuildHasher>,
+    cache_keys: [u64; 64],
+    cache_idx: [u32; 64],
+    len: usize,
+}
+
+const EMPTY_CHUNK_KEY: u64 = u64::MAX;
+
+impl Default for PendingPosSet {
+    fn default() -> Self {
+        Self {
+            chunks: Vec::new(),
+            chunk_map: HashMap::with_hasher(PosBuildHasher),
+            cache_keys: [EMPTY_CHUNK_KEY; 64],
+            cache_idx: [u32::MAX; 64],
+            len: 0,
+        }
+    }
+}
+
+impl PendingPosSet {
+    #[inline(always)]
+    fn split(pos: Pos) -> (u64, usize, usize, u64) {
+        let kx = (pos.x >> 3) as u32;
+        let ky = (pos.y >> 3) as u32;
+        let kz = (pos.z >> 3) as u32;
+        // Pack 21-bit signed subchunk coords (covers +-8M blocks per axis) into
+        // one u64; top bit is always 0 so EMPTY_CHUNK_KEY (u64::MAX) never collides.
+        let key = (u64::from(kx & 0x1F_FFFF) << 42)
+            | (u64::from(ky & 0x1F_FFFF) << 21)
+            | u64::from(kz & 0x1F_FFFF);
+        let slot = ((kx ^ ky.wrapping_mul(11) ^ kz.wrapping_mul(29)) & 63) as usize;
+        let word = (pos.y & 7) as usize;
+        let bit = 1u64 << (((pos.z & 7) << 3) | (pos.x & 7));
+        (key, slot, word, bit)
+    }
+
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn insert(&mut self, pos: Pos) -> bool {
+        let (key, cslot, word, bit) = Self::split(pos);
+        let idx = if self.cache_keys[cslot] == key {
+            self.cache_idx[cslot] as usize
+        } else {
+            let idx = match self.chunk_map.get(&key) {
+                Some(&i) => i,
+                None => {
+                    let i = self.chunks.len() as u32;
+                    self.chunks.push([0u64; 8]);
+                    self.chunk_map.insert(key, i);
+                    i
+                }
+            };
+            self.cache_keys[cslot] = key;
+            self.cache_idx[cslot] = idx;
+            idx as usize
+        };
+        let slot = &mut self.chunks[idx][word];
+        if *slot & bit != 0 {
+            return false;
+        }
+        *slot |= bit;
+        self.len += 1;
+        true
+    }
+
+    #[inline]
+    fn contains(&self, pos: Pos) -> bool {
+        if self.len == 0 {
+            return false;
+        }
+        let (key, cslot, word, bit) = Self::split(pos);
+        let idx = if self.cache_keys[cslot] == key {
+            self.cache_idx[cslot] as usize
+        } else if let Some(&i) = self.chunk_map.get(&key) {
+            i as usize
+        } else {
+            return false;
+        };
+        self.chunks[idx][word] & bit != 0
+    }
+
+    #[inline]
+    fn remove(&mut self, pos: Pos) -> bool {
+        if self.len == 0 {
+            return false;
+        }
+        let (key, cslot, word, bit) = Self::split(pos);
+        let idx = if self.cache_keys[cslot] == key {
+            self.cache_idx[cslot] as usize
+        } else if let Some(&i) = self.chunk_map.get(&key) {
+            self.cache_keys[cslot] = key;
+            self.cache_idx[cslot] = i;
+            i as usize
+        } else {
+            return false;
+        };
+        let slot = &mut self.chunks[idx][word];
+        if *slot & bit == 0 {
+            return false;
+        }
+        *slot &= !bit;
+        self.len -= 1;
+        true
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        if self.len == 0 {
+            return;
+        }
+        for c in &mut self.chunks {
+            *c = [0u64; 8];
+        }
+        self.len = 0;
+        if self.chunks.len() > 256 {
+            self.chunks.clear();
+            self.chunk_map.clear();
+            self.cache_keys = [EMPTY_CHUNK_KEY; 64];
+            self.cache_idx = [u32::MAX; 64];
+        }
+    }
+}
 
 /// Ordering class for a scheduled tick.
 ///
@@ -67,6 +206,9 @@ const RUNNING_SET_THRESHOLD: usize = 8;
 pub struct TickQueue {
     ring: Box<[(u64, Vec<ScheduledTick>); RING_SLOTS]>,
     ring_mask: u64,
+    /// Bit `slot` is set when any entry in `ring[slot]` has `priority != Normal`
+    /// (allowing `drain_due_into` to skip sorting uniform-priority single-slot drains).
+    ring_needs_sort: u64,
     overflow: BTreeMap<u64, Vec<ScheduledTick>>,
     next_sequence: u64,
     /// Collected for this tick and not yet run — vanilla's `toRunThisTickSet`.
@@ -74,7 +216,7 @@ pub struct TickQueue {
     /// O(1) mirror of `running` when `running.len() > RUNNING_SET_THRESHOLD`.
     running_set: HashSet<Pos, PosBuildHasher>,
     /// O(1) membership index mirroring all positions currently queued.
-    pending_set: HashSet<Pos, PosBuildHasher>,
+    pending_set: PendingPosSet,
 }
 
 impl Default for TickQueue {
@@ -82,11 +224,12 @@ impl Default for TickQueue {
         Self {
             ring: Box::new(std::array::from_fn(|_| (0u64, Vec::new()))),
             ring_mask: 0,
+            ring_needs_sort: 0,
             overflow: BTreeMap::new(),
             next_sequence: 0,
             running: Vec::new(),
             running_set: HashSet::with_hasher(PosBuildHasher),
-            pending_set: HashSet::with_hasher(PosBuildHasher),
+            pending_set: PendingPosSet::default(),
         }
     }
 }
@@ -104,6 +247,7 @@ impl Clone for TickQueue {
         Self {
             ring,
             ring_mask: self.ring_mask,
+            ring_needs_sort: self.ring_needs_sort,
             overflow: self.overflow.clone(),
             next_sequence: self.next_sequence,
             running: self.running.clone(),
@@ -224,17 +368,25 @@ impl TickQueue {
             self.ring[i].1.clear();
         }
         self.ring_mask = 0;
+        self.ring_needs_sort = 0;
         self.overflow.clear();
         for (tick, mut bucket) in old {
             let target = tick.checked_add(time)?;
+            let mut non_normal = false;
             for event in &mut bucket {
                 event.target = target;
                 event.sequence = event.sequence.checked_add(sequence)?;
+                if event.priority != TickPriority::Normal {
+                    non_normal = true;
+                }
             }
             let slot = (target & RING_MASK_BITS) as usize;
             if self.ring[slot].1.is_empty() {
                 self.ring[slot] = (target, bucket);
                 self.ring_mask |= 1u64 << slot;
+                if non_normal {
+                    self.ring_needs_sort |= 1u64 << slot;
+                }
             } else {
                 self.overflow.insert(target, bucket);
             }
@@ -267,8 +419,14 @@ impl TickQueue {
             self.ring[slot].0 = target;
             self.ring[slot].1.push(entry);
             self.ring_mask |= bit;
+            if priority != TickPriority::Normal {
+                self.ring_needs_sort |= bit;
+            }
         } else if self.ring[slot].0 == target {
             self.ring[slot].1.push(entry);
+            if priority != TickPriority::Normal {
+                self.ring_needs_sort |= bit;
+            }
         } else {
             self.overflow.entry(target).or_default().push(entry);
         }
@@ -278,7 +436,7 @@ impl TickQueue {
     /// deduplication, which [`Self::schedule`] applies for the caller.
     #[inline]
     pub fn is_pending(&self, pos: Pos) -> bool {
-        !self.pending_set.is_empty() && self.pending_set.contains(&pos)
+        self.pending_set.contains(pos)
     }
 
     /// Whether `pos` is already queued in `pending_set` or currently collected
@@ -341,23 +499,37 @@ impl TickQueue {
         out
     }
 
-    fn drain_due_into(&mut self, tick: u64, out: &mut Vec<ScheduledTick>) {
+    pub(crate) fn drain_due_into(&mut self, tick: u64, out: &mut Vec<ScheduledTick>) {
         if self.pending_set.is_empty() {
             return;
         }
-        // Fast path: check the exact slot for `tick` first, and scan any other
-        // active ring bits only when other slots exist.
+        // Fast path: check active ring bits and skip sorting whenever a single
+        // uniform-priority ring slot drains (100% of fluid ticks & most block ticks).
         let mut mask = self.ring_mask;
+        let mut buckets_drained = 0u32;
+        let mut needs_sort = false;
         while mask != 0 {
             let slot = mask.trailing_zeros() as usize;
+            let bit = 1u64 << slot;
             mask &= mask - 1;
             if self.ring[slot].0 <= tick {
-                self.ring_mask &= !(1u64 << slot);
-                let list = &mut self.ring[slot].1;
-                for entry in list.iter() {
-                    self.pending_set.remove(&entry.pos);
+                self.ring_mask &= !bit;
+                if self.ring_needs_sort & bit != 0 {
+                    needs_sort = true;
+                    self.ring_needs_sort &= !bit;
                 }
-                out.extend(list.drain(..));
+                buckets_drained += 1;
+                let list = &mut self.ring[slot].1;
+                if self.ring_mask != 0 || !self.overflow.is_empty() {
+                    for entry in list.iter() {
+                        self.pending_set.remove(entry.pos);
+                    }
+                }
+                if out.is_empty() {
+                    std::mem::swap(out, list);
+                } else {
+                    out.append(list);
+                }
             }
         }
         while self
@@ -365,14 +537,21 @@ impl TickQueue {
             .first_key_value()
             .is_some_and(|(&key, _)| key <= tick)
         {
-            if let Some((_, entries)) = self.overflow.pop_first() {
-                for entry in &entries {
-                    self.pending_set.remove(&entry.pos);
+            if let Some((_, mut entries)) = self.overflow.pop_first() {
+                buckets_drained += 1;
+                needs_sort = true;
+                if self.ring_mask != 0 || !self.overflow.is_empty() {
+                    for entry in &entries {
+                        self.pending_set.remove(entry.pos);
+                    }
                 }
-                out.extend(entries);
+                out.append(&mut entries);
             }
         }
-        if out.len() > 1 {
+        if self.ring_mask == 0 && self.overflow.is_empty() {
+            self.pending_set.clear();
+        }
+        if out.len() > 1 && (buckets_drained > 1 || needs_sort) {
             out.sort_unstable_by_key(|entry| (entry.target, entry.priority, entry.sequence));
         }
     }
@@ -421,7 +600,7 @@ impl TickQueue {
             while i < list.len() {
                 if pred(list[i].pos) {
                     let entry = list.remove(i);
-                    self.pending_set.remove(&entry.pos);
+                    self.pending_set.remove(entry.pos);
                     extracted.push(entry);
                 } else {
                     i += 1;
@@ -438,7 +617,7 @@ impl TickQueue {
                 while i < list.len() {
                     if pred(list[i].pos) {
                         let entry = list.remove(i);
-                        self.pending_set.remove(&entry.pos);
+                        self.pending_set.remove(entry.pos);
                         extracted.push(entry);
                     } else {
                         i += 1;
@@ -495,6 +674,7 @@ impl TickQueue {
             self.ring[slot].1.clear();
         }
         self.ring_mask = 0;
+        self.ring_needs_sort = 0;
         self.overflow.clear();
         self.pending_set.clear();
         self.running.clear();
@@ -519,7 +699,7 @@ impl TickQueue {
 }
 
 /// A block event — the mechanism pistons move by.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BlockEvent {
     /// Where it fires.
     pub pos: Pos,
@@ -536,6 +716,8 @@ pub struct BlockEvent {
     pub block: crate::state::StateId,
 }
 
+const EVENT_SET_SPILL: usize = 16;
+
 /// Block events for the current tick, in insertion order.
 ///
 /// Drained during [`Phase::BlockEvents`]. A handler may push further events,
@@ -543,10 +725,21 @@ pub struct BlockEvent {
 /// depend on that chaining.
 ///
 /// [`Phase::BlockEvents`]: crate::phase::Phase::BlockEvents
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct EventQueue {
     events: Vec<BlockEvent>,
-    bloom: u64,
+    bloom: [u64; 4],
+    seen: HashSet<BlockEvent, PosBuildHasher>,
+}
+
+impl Default for EventQueue {
+    fn default() -> Self {
+        Self {
+            events: Vec::new(),
+            bloom: [0; 4],
+            seen: HashSet::with_hasher(PosBuildHasher),
+        }
+    }
 }
 
 impl PartialEq for EventQueue {
@@ -564,12 +757,28 @@ impl EventQueue {
     }
 
     #[inline(always)]
-    fn bloom_bit(pos: Pos) -> u64 {
+    fn bloom_slot(pos: Pos) -> (usize, u64) {
         let h = (pos.x as u32)
             .wrapping_mul(0x9E37_79B1)
             ^ (pos.y as u32).wrapping_mul(0x85EB_CA77)
             ^ (pos.z as u32).wrapping_mul(0xC2B2_AE3D);
-        1u64 << ((h ^ (h >> 16)) & 63)
+        let mixed = h ^ (h >> 16);
+        (((mixed >> 6) & 3) as usize, 1u64 << (mixed & 63))
+    }
+
+    /// Whether an identical event is already queued (O(1) via 256-bit bloom
+    /// filter and hash-set spill for large bursts).
+    #[inline]
+    pub fn contains(&self, event: &BlockEvent) -> bool {
+        let (word, bit) = Self::bloom_slot(event.pos);
+        if self.bloom[word] & bit == 0 {
+            return false;
+        }
+        if !self.seen.is_empty() {
+            self.seen.contains(event)
+        } else {
+            self.events.contains(event)
+        }
     }
 
     /// Append an event, unless an identical one is already queued.
@@ -583,12 +792,29 @@ impl EventQueue {
     /// a retract request.
     #[inline]
     pub fn push(&mut self, event: BlockEvent) {
-        let bit = Self::bloom_bit(event.pos);
-        if self.bloom & bit != 0 && self.events.contains(&event) {
-            return;
+        let (word, bit) = Self::bloom_slot(event.pos);
+        if self.bloom[word] & bit != 0 {
+            if !self.seen.is_empty() {
+                if !self.seen.insert(event) {
+                    return;
+                }
+                self.events.push(event);
+                return;
+            }
+            if self.events.contains(&event) {
+                return;
+            }
         }
-        self.bloom |= bit;
+        self.bloom[word] |= bit;
         self.events.push(event);
+        if !self.seen.is_empty() {
+            self.seen.insert(event);
+        } else if self.events.len() >= EVENT_SET_SPILL {
+            self.seen.reserve(EVENT_SET_SPILL * 2);
+            for &e in &self.events {
+                self.seen.insert(e);
+            }
+        }
     }
 
     /// The queued events without draining them.
@@ -601,14 +827,20 @@ impl EventQueue {
     /// Callers loop on this: handling a batch may enqueue the next batch, and
     /// the phase is over only when a drain comes back empty.
     pub fn take(&mut self) -> Vec<BlockEvent> {
-        self.bloom = 0;
+        self.bloom = [0; 4];
+        if !self.seen.is_empty() {
+            self.seen.clear();
+        }
         std::mem::take(&mut self.events)
     }
 
     /// Swap the queued events into `out`, reusing both buffers' allocations.
     #[inline]
     pub(crate) fn drain_into(&mut self, out: &mut Vec<BlockEvent>) {
-        self.bloom = 0;
+        self.bloom = [0; 4];
+        if !self.seen.is_empty() {
+            self.seen.clear();
+        }
         out.clear();
         std::mem::swap(&mut self.events, out);
     }

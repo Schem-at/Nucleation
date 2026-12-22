@@ -374,6 +374,7 @@ impl Simulation {
         self.fluids = checkpoint.fluids.clone();
         self.events = checkpoint.events.clone();
         self.moves = checkpoint.moves.clone();
+        self.world.move_pos_invalidate();
         self.toggles = checkpoint.toggles.clone();
         self.comparator_out = checkpoint.comparator_out.clone();
         self.inventories = checkpoint.inventories.clone();

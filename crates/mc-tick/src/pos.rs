@@ -10,7 +10,7 @@
 //! [`crate::world::World`].
 
 /// A block position in world coordinates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub struct Pos {
     /// East/west.
     pub x: i32,
@@ -18,6 +18,19 @@ pub struct Pos {
     pub y: i32,
     /// North/south.
     pub z: i32,
+}
+
+impl std::hash::Hash for Pos {
+    #[inline(always)]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // Pack (x, y, z) into a single 64-bit word mixed with odd prime multipliers
+        // so `PosHasher` executes one multiply instead of three separate calls.
+        let h = (self.x as u32 as u64)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (self.y as u32 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+            ^ (self.z as u32 as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+        state.write_u64(h);
+    }
 }
 
 /// Fast, non-cryptographic hasher for internal `Pos`-keyed sets and maps.

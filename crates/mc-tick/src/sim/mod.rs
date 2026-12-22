@@ -475,15 +475,42 @@ pub struct Checkpoint {
 /// meaningfully. Duplicating a *run* is what [`Checkpoint`] is for, and that
 /// carries the mutable state rather than the behaviour table — which is
 /// immutable once built anyway.
-/// Reusable scratch buffers for `displace_entities_by_pistons` so ticks with
-/// many moving pistons and entities perform zero per-tick heap allocations.
+/// Cached per-body entity registry metadata `(entity_id, dims, hard_collides, obstructs_cart)`.
+pub(super) type BodyMeta = (u32, Option<(f64, f64)>, bool, bool);
+
+/// Reusable scratch buffers and persistent 3D `(X, Y, Z)` spatial index for
+/// `displace_entities_by_pistons` so ticks with many moving pistons and
+/// stationary bodies avoid rebuilding buckets, heap allocs, and `EntityTable` lookups.
 #[derive(Debug, Default)]
 pub(super) struct PistonDisplaceScratch {
+    pub sweeps: Vec<(usize, Pos, crate::Sweep, f64, bool, StateId)>,
     pub body_pos_cache: Vec<[f64; 3]>,
     pub body_bucket: Vec<u32>,
+    pub body_dims: Vec<Option<(f64, f64)>>,
+    /// Per-body cached `(entity_id, dims, hard_collides, obstructs_cart)` to
+    /// eliminate repeated `EntityTable::get` string lookups in `refresh_bodies`.
+    pub body_meta: Vec<BodyMeta>,
     pub grid_buckets: Vec<Vec<usize>>,
-    pub bucket_yz: Vec<[f64; 4]>,
     pub shove_obstacles: Vec<([f64; 3], [f64; 3])>,
+    pub rider_indices: Vec<usize>,
+    pub grid_valid: bool,
+    pub grid_all_frozen: bool,
+    pub grid_edit_gen: u64,
+    pub grid_bodies_len: usize,
+    pub grid_min_bx: i32,
+    pub grid_last_bx: i32,
+    pub grid_min_by: i32,
+    pub grid_last_by: i32,
+    pub grid_min_bz: i32,
+    pub grid_last_bz: i32,
+    pub grid_ny: usize,
+    pub grid_nz: usize,
+    pub margin_xz_lo: f64,
+    pub margin_xz_hi: f64,
+    pub margin_y_lo: f64,
+    pub margin_y_hi: f64,
+    pub env_min: [f64; 3],
+    pub env_max: [f64; 3],
 }
 
 /// The runtime: a world, its behaviours, its queues and its logs.

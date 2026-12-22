@@ -1575,25 +1575,26 @@ impl Simulation {
         // Insertion order, which is what `tickBlockEntities` walks — and the
         // index rides along, because *when* another move's cell turns solid
         // depends on whether its block entity has already ticked this tick.
-        let sweeps: smallvec::SmallVec<[_; 8]> = self
-            .moves
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| ticking.as_ref().is_none_or(|bounds| bounds.contains(m.pos)))
-            .filter_map(|(index, m)| {
-                let sweep = m.sweep?;
-                // `progress` before this step. A move resolves two ticks after
-                // the event that made it, and the two half-block steps are the
-                // two ticks in between — so the ticks remaining name the step.
-                let progress = match m.resolve_on.checked_sub(tick)? {
-                    2 => 0.0,
-                    1 => crate::piston::PISTON_STEP,
-                    _ => return None,
-                };
-                Some((index, m.pos, sweep, progress, m.source_piston, m.state))
-            })
-            .collect();
-        if sweeps.is_empty() {
+        let mut scratch = std::mem::take(&mut self.piston_displace_scratch);
+        scratch.sweeps.clear();
+        for (index, m) in self.moves.iter().enumerate() {
+            if !ticking.as_ref().is_none_or(|bounds| bounds.contains(m.pos)) {
+                continue;
+            }
+            let Some(sweep) = m.sweep else {
+                continue;
+            };
+            let progress = match m.resolve_on.checked_sub(tick) {
+                Some(2) => 0.0,
+                Some(1) => crate::piston::PISTON_STEP,
+                _ => continue,
+            };
+            scratch
+                .sweeps
+                .push((index, m.pos, sweep, progress, m.source_piston, m.state));
+        }
+        if scratch.sweeps.is_empty() {
+            self.piston_displace_scratch = scratch;
             return;
         }
         if self.bodies_dirty {
@@ -1607,84 +1608,175 @@ impl Simulation {
         }
         let mut slots: smallvec::SmallVec<[Slot; 32]> = smallvec::SmallVec::new();
         let mut boxes: smallvec::SmallVec<[crate::piston::SweptBox; 8]> = smallvec::SmallVec::new();
-        let mut scratch = std::mem::take(&mut self.piston_displace_scratch);
         let slime_state = self.registry.get("minecraft:slime_block");
         let honey_state = self.registry.get("minecraft:honey_block");
-        // Coarse 2-block X-bucket spatial index with per-bucket Y/Z bounds over
-        // eligible non-rider bodies when many bodies are present. Avoids
-        // O(sweeps * N_bodies) scans and repeated `body_position` lookups while
-        // preserving exact body-index ordering and zero per-tick heap churn.
+        // Persistent 3D 4x4x4 `(X, Y, Z)` spatial grid with tight dynamic
+        // margins and cached `(width, height)` dims over eligible non-rider bodies.
+        // Rebuilt only when entities are added/removed/restored or non-Frozen
+        // bodies exist; incremental updates keep it exact across piston shoves.
         let initial_bodies_len = self.bodies.len();
         let mut use_body_grid = initial_bodies_len > 16;
-        let mut grid_min_bx: i32 = 0;
-        let mut grid_last_b: i32 = 0;
-        let mut env_min = [f64::INFINITY; 3];
-        let mut env_max = [f64::NEG_INFINITY; 3];
-        let mut rider_indices: smallvec::SmallVec<[usize; 8]> = smallvec::SmallVec::new();
-        if use_body_grid {
+        let can_reuse_grid = use_body_grid
+            && scratch.grid_valid
+            && scratch.grid_all_frozen
+            && scratch.grid_edit_gen == self.entity_edit_gen
+            && scratch.grid_bodies_len == initial_bodies_len;
+        let mut grid_min_bx: i32 = scratch.grid_min_bx;
+        let mut grid_last_bx: i32 = scratch.grid_last_bx;
+        let mut grid_min_by: i32 = scratch.grid_min_by;
+        let mut grid_last_by: i32 = scratch.grid_last_by;
+        let mut grid_min_bz: i32 = scratch.grid_min_bz;
+        let mut grid_last_bz: i32 = scratch.grid_last_bz;
+        let mut grid_ny: usize = scratch.grid_ny;
+        let mut grid_nz: usize = scratch.grid_nz;
+        let mut margin_xz_lo: f64 = scratch.margin_xz_lo;
+        let mut margin_xz_hi: f64 = scratch.margin_xz_hi;
+        let mut margin_y_lo: f64 = scratch.margin_y_lo;
+        let mut margin_y_hi: f64 = scratch.margin_y_hi;
+        let mut env_min = scratch.env_min;
+        let mut env_max = scratch.env_max;
+        if use_body_grid && !can_reuse_grid {
+            env_min = [f64::INFINITY; 3];
+            env_max = [f64::NEG_INFINITY; 3];
             scratch.body_pos_cache.clear();
             scratch.body_pos_cache.resize(initial_bodies_len, [f64::NAN; 3]);
             scratch.body_bucket.clear();
             scratch.body_bucket.resize(initial_bodies_len, u32::MAX);
+            scratch.body_dims.clear();
+            scratch.body_dims.resize(initial_bodies_len, None);
+            scratch.rider_indices.clear();
+            let mut all_frozen = true;
             let mut min_bx = i32::MAX;
             let mut max_bx = i32::MIN;
+            let mut min_by = i32::MAX;
+            let mut max_by = i32::MIN;
+            let mut min_bz = i32::MAX;
+            let mut max_bz = i32::MIN;
+            let mut max_half_w: f64 = 0.5;
+            let mut max_h: f64 = 1.0;
             for (index, body) in self.bodies.iter().enumerate() {
                 let maybe_pos = match body.physics {
-                    crate::entity::BodyPhysics::Frozen { pos }
-                    | crate::entity::BodyPhysics::Hen { pos, .. }
-                    | crate::entity::BodyPhysics::Chick { pos, .. } => Some(pos),
+                    crate::entity::BodyPhysics::Frozen { pos } => Some(pos),
+                    crate::entity::BodyPhysics::Hen { pos, .. }
+                    | crate::entity::BodyPhysics::Chick { pos, .. } => {
+                        all_frozen = false;
+                        Some(pos)
+                    }
                     crate::entity::BodyPhysics::Ballistic { pos, .. }
                         if body.kind == "minecraft:armor_stand" =>
                     {
+                        all_frozen = false;
                         Some(pos)
                     }
                     crate::entity::BodyPhysics::Rider { .. } => {
-                        rider_indices.push(index);
+                        all_frozen = false;
+                        scratch.rider_indices.push(index);
                         None
                     }
-                    _ => None,
+                    _ => {
+                        all_frozen = false;
+                        None
+                    }
                 };
                 if let Some(pos) = maybe_pos {
                     scratch.body_pos_cache[index] = pos;
-                    let bx = (pos[0].floor() as i32) >> 1;
+                    let dims = if let Some(&(mid, md, _, _)) = scratch.body_meta.get(index) {
+                        if mid == body.id {
+                            md
+                        } else {
+                            crate::entity::entity_dimensions(&body.kind)
+                        }
+                    } else {
+                        crate::entity::entity_dimensions(&body.kind)
+                    };
+                    scratch.body_dims[index] = dims;
+                    if let Some((w, h)) = dims {
+                        max_half_w = max_half_w.max(w * 0.5);
+                        max_h = max_h.max(h);
+                    }
+                    let bx = (pos[0].floor() as i32) >> 2;
+                    let by = (pos[1].floor() as i32) >> 2;
+                    let bz = (pos[2].floor() as i32) >> 2;
                     min_bx = min_bx.min(bx);
                     max_bx = max_bx.max(bx);
+                    min_by = min_by.min(by);
+                    max_by = max_by.max(by);
+                    min_bz = min_bz.min(bz);
+                    max_bz = max_bz.max(bz);
                     for a in 0..3 {
                         env_min[a] = env_min[a].min(pos[a]);
                         env_max[a] = env_max[a].max(pos[a]);
                     }
                 }
             }
-            if min_bx <= max_bx && (max_bx as i64 - min_bx as i64) < 4096 {
-                grid_min_bx = min_bx - 2;
-                let num_buckets = ((max_bx + 2) - grid_min_bx + 1) as usize;
-                grid_last_b = (num_buckets - 1) as i32;
+            margin_xz_lo = 1.0 + max_half_w + 0.05;
+            margin_xz_hi = 2.0 + max_half_w + 0.05;
+            margin_y_lo = 1.0 + max_h + 0.05;
+            margin_y_hi = 2.05;
+            let nx_raw = if min_bx <= max_bx {
+                (max_bx as i64 - min_bx as i64) + 33
+            } else {
+                0
+            };
+            let ny_raw = if min_by <= max_by {
+                (max_by as i64 - min_by as i64) + 5
+            } else {
+                0
+            };
+            let nz_raw = if min_bz <= max_bz {
+                (max_bz as i64 - min_bz as i64) + 5
+            } else {
+                0
+            };
+            if nx_raw > 0 && ny_raw > 0 && nz_raw > 0 && nx_raw * ny_raw * nz_raw <= 32_768 {
+                grid_min_bx = min_bx - 16;
+                grid_min_by = min_by - 2;
+                grid_min_bz = min_bz - 2;
+                let nx = nx_raw as usize;
+                grid_ny = ny_raw as usize;
+                grid_nz = nz_raw as usize;
+                grid_last_bx = (nx - 1) as i32;
+                grid_last_by = (grid_ny - 1) as i32;
+                grid_last_bz = (grid_nz - 1) as i32;
+                let num_buckets = nx * grid_ny * grid_nz;
                 if scratch.grid_buckets.len() < num_buckets {
                     scratch.grid_buckets.resize_with(num_buckets, Vec::new);
                 }
                 for b in &mut scratch.grid_buckets[..num_buckets] {
                     b.clear();
                 }
-                scratch.bucket_yz.clear();
-                scratch.bucket_yz.resize(
-                    num_buckets,
-                    [f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY],
-                );
                 for (index, pos) in scratch.body_pos_cache.iter().enumerate() {
                     if !pos[0].is_nan() {
-                        let b = (((pos[0].floor() as i32) >> 1) - grid_min_bx)
-                            .clamp(0, grid_last_b) as usize;
+                        let bx = (((pos[0].floor() as i32) >> 2) - grid_min_bx)
+                            .clamp(0, grid_last_bx) as usize;
+                        let by = (((pos[1].floor() as i32) >> 2) - grid_min_by)
+                            .clamp(0, grid_last_by) as usize;
+                        let bz = (((pos[2].floor() as i32) >> 2) - grid_min_bz)
+                            .clamp(0, grid_last_bz) as usize;
+                        let b = (bx * grid_ny + by) * grid_nz + bz;
                         scratch.body_bucket[index] = b as u32;
                         scratch.grid_buckets[b].push(index);
-                        let yz = &mut scratch.bucket_yz[b];
-                        yz[0] = yz[0].min(pos[1]);
-                        yz[1] = yz[1].max(pos[1]);
-                        yz[2] = yz[2].min(pos[2]);
-                        yz[3] = yz[3].max(pos[2]);
                     }
                 }
+                scratch.grid_valid = true;
+                scratch.grid_all_frozen = all_frozen;
+                scratch.grid_edit_gen = self.entity_edit_gen;
+                scratch.grid_bodies_len = initial_bodies_len;
+                scratch.grid_min_bx = grid_min_bx;
+                scratch.grid_last_bx = grid_last_bx;
+                scratch.grid_min_by = grid_min_by;
+                scratch.grid_last_by = grid_last_by;
+                scratch.grid_min_bz = grid_min_bz;
+                scratch.grid_last_bz = grid_last_bz;
+                scratch.grid_ny = grid_ny;
+                scratch.grid_nz = grid_nz;
+                scratch.margin_xz_lo = margin_xz_lo;
+                scratch.margin_xz_hi = margin_xz_hi;
+                scratch.margin_y_lo = margin_y_lo;
+                scratch.margin_y_hi = margin_y_hi;
             } else {
                 use_body_grid = false;
+                scratch.grid_valid = false;
             }
         }
         #[derive(Clone, Copy)]
@@ -1693,7 +1785,10 @@ impl Simulation {
             Body(usize),
             Tnt(usize),
         }
-        for (shover, destination, sweep, progress, source_piston, state) in sweeps {
+        let sweep_count = scratch.sweeps.len();
+        for sweep_idx in 0..sweep_count {
+            let (shover, destination, sweep, progress, source_piston, state) =
+                scratch.sweeps[sweep_idx];
             if use_body_grid && self.bodies.len() != initial_bodies_len {
                 use_body_grid = false;
             }
@@ -1743,45 +1838,57 @@ impl Simulation {
             }
             let body_slot_start = slots.len();
             if use_body_grid {
-                if fx + 3.0 >= env_min[0]
-                    && fx - 2.0 <= env_max[0]
-                    && fy + 3.0 >= env_min[1]
-                    && fy - 4.5 <= env_max[1]
-                    && fz + 3.0 >= env_min[2]
-                    && fz - 2.0 <= env_max[2]
+                let x_lo = fx - margin_xz_lo;
+                let x_hi = fx + margin_xz_hi;
+                let y_lo = fy - margin_y_lo;
+                let y_hi = fy + margin_y_hi;
+                let z_lo = fz - margin_xz_lo;
+                let z_hi = fz + margin_xz_hi;
+                if x_hi >= env_min[0]
+                    && x_lo <= env_max[0]
+                    && y_hi >= env_min[1]
+                    && y_lo <= env_max[1]
+                    && z_hi >= env_min[2]
+                    && z_lo <= env_max[2]
                 {
-                    let b0 = (((fx - 2.0).floor() as i32 >> 1) - grid_min_bx).clamp(0, grid_last_b)
-                        as usize;
-                    let b1 = (((fx + 3.0).floor() as i32 >> 1) - grid_min_bx).clamp(0, grid_last_b)
-                        as usize;
-                    for b in b0..=b1 {
-                        let bucket = &scratch.grid_buckets[b];
-                        if bucket.is_empty() {
-                            continue;
-                        }
-                        let yz = scratch.bucket_yz[b];
-                        if fy + 3.0 < yz[0]
-                            || fy - 4.5 > yz[1]
-                            || fz + 3.0 < yz[2]
-                            || fz - 2.0 > yz[3]
-                        {
-                            continue;
-                        }
-                        for &index in bucket {
-                            let pos = scratch.body_pos_cache[index];
-                            if pos[0] >= fx - 2.0
-                                && pos[0] <= fx + 3.0
-                                && pos[2] >= fz - 2.0
-                                && pos[2] <= fz + 3.0
-                                && pos[1] >= fy - 4.5
-                                && pos[1] <= fy + 3.0
-                            {
-                                slots.push(Slot::Body(index));
+                    let bx0 = (((x_lo.floor() as i32) >> 2) - grid_min_bx)
+                        .clamp(0, grid_last_bx) as usize;
+                    let bx1 = (((x_hi.floor() as i32) >> 2) - grid_min_bx)
+                        .clamp(0, grid_last_bx) as usize;
+                    let by0 = (((y_lo.floor() as i32) >> 2) - grid_min_by)
+                        .clamp(0, grid_last_by) as usize;
+                    let by1 = (((y_hi.floor() as i32) >> 2) - grid_min_by)
+                        .clamp(0, grid_last_by) as usize;
+                    let bz0 = (((z_lo.floor() as i32) >> 2) - grid_min_bz)
+                        .clamp(0, grid_last_bz) as usize;
+                    let bz1 = (((z_hi.floor() as i32) >> 2) - grid_min_bz)
+                        .clamp(0, grid_last_bz) as usize;
+                    for bx in bx0..=bx1 {
+                        let x_base = bx * grid_ny;
+                        for by in by0..=by1 {
+                            let xy_base = (x_base + by) * grid_nz;
+                            for bz in bz0..=bz1 {
+                                let bucket = &scratch.grid_buckets[xy_base + bz];
+                                if bucket.is_empty() {
+                                    continue;
+                                }
+                                for &index in bucket {
+                                    let pos = scratch.body_pos_cache[index];
+                                    if pos[0] >= x_lo
+                                        && pos[0] <= x_hi
+                                        && pos[2] >= z_lo
+                                        && pos[2] <= z_hi
+                                        && pos[1] >= y_lo
+                                        && pos[1] <= y_hi
+                                    {
+                                        slots.push(Slot::Body(index));
+                                    }
+                                }
                             }
                         }
                     }
                 }
-                for &index in &rider_indices {
+                for &index in &scratch.rider_indices {
                     let body = &self.bodies[index];
                     let eligible = match body.physics {
                         crate::entity::BodyPhysics::Rider { piston_pos, .. } => {
@@ -1893,13 +2000,25 @@ impl Simulation {
                     }
                     Slot::Body(index) => {
                         let body = &self.bodies[*index];
-                        let Some(pos) = self.body_position(body) else {
-                            continue;
-                        };
-                        let Some((min, max)) = body.bounds(pos) else {
-                            continue;
-                        };
-                        (body.id, false, min, max)
+                        if use_body_grid
+                            && *index < scratch.body_pos_cache.len()
+                            && scratch.body_bucket[*index] != u32::MAX
+                        {
+                            let pos = scratch.body_pos_cache[*index];
+                            let Some(dims) = scratch.body_dims[*index] else {
+                                continue;
+                            };
+                            let (min, max) = crate::entity::box_at(dims, pos);
+                            (body.id, false, min, max)
+                        } else {
+                            let Some(pos) = self.body_position(body) else {
+                                continue;
+                            };
+                            let Some((min, max)) = body.bounds(pos) else {
+                                continue;
+                            };
+                            (body.id, false, min, max)
+                        }
                     }
                     Slot::Tnt(index) => {
                         let tnt = &self.tnts[*index];
@@ -2078,8 +2197,13 @@ impl Simulation {
                                         env_min[a] = env_min[a].min(new_pos[a]);
                                         env_max[a] = env_max[a].max(new_pos[a]);
                                     }
-                                    let new_b = (((new_pos[0].floor() as i32) >> 1) - grid_min_bx)
-                                        .clamp(0, grid_last_b) as usize;
+                                    let bx = (((new_pos[0].floor() as i32) >> 2) - grid_min_bx)
+                                        .clamp(0, grid_last_bx) as usize;
+                                    let by = (((new_pos[1].floor() as i32) >> 2) - grid_min_by)
+                                        .clamp(0, grid_last_by) as usize;
+                                    let bz = (((new_pos[2].floor() as i32) >> 2) - grid_min_bz)
+                                        .clamp(0, grid_last_bz) as usize;
+                                    let new_b = (bx * grid_ny + by) * grid_nz + bz;
                                     let old_b = scratch.body_bucket[*index] as usize;
                                     if new_b != old_b {
                                         if let Some(p) = scratch.grid_buckets[old_b]
@@ -2091,11 +2215,6 @@ impl Simulation {
                                         scratch.grid_buckets[new_b].push(*index);
                                         scratch.body_bucket[*index] = new_b as u32;
                                     }
-                                    let yz = &mut scratch.bucket_yz[new_b];
-                                    yz[0] = yz[0].min(new_pos[1]);
-                                    yz[1] = yz[1].max(new_pos[1]);
-                                    yz[2] = yz[2].min(new_pos[2]);
-                                    yz[3] = yz[3].max(new_pos[2]);
                                 }
                             }
                         }
@@ -2258,9 +2377,21 @@ impl Simulation {
                 }
             }
         }
+        scratch.env_min = env_min;
+        scratch.env_max = env_max;
+        if !use_body_grid {
+            scratch.grid_valid = false;
+        }
         self.piston_displace_scratch = scratch;
         if any_shoved || self.bodies_dirty {
             self.refresh_bodies();
+        }
+        if self.piston_displace_scratch.grid_valid
+            && self.piston_displace_scratch.grid_bodies_len == self.bodies.len()
+        {
+            // Keep our incrementally-maintained spatial grid valid across the
+            // entity_edit_gen bump that `refresh_bodies` just performed.
+            self.piston_displace_scratch.grid_edit_gen = self.entity_edit_gen;
         }
         self.notify_piston_probes();
     }
@@ -2292,6 +2423,9 @@ impl Simulation {
             if ready { due.push(*m); }
             !ready
         });
+        if !due.is_empty() {
+            self.world.move_pos_invalidate();
+        }
         due
     }
 
@@ -2702,15 +2836,41 @@ impl Simulation {
         obstacles
     }
 
-    fn append_blocks_in_flight(&self, obstacles: &mut Vec<crate::piston::ShapeBox>) {
+    fn append_blocks_in_flight_near(
+        &self,
+        obstacles: &mut Vec<crate::piston::ShapeBox>,
+        env: Option<([i32; 3], [i32; 3])>,
+    ) {
         if !self.shapes.is_empty() {
             for m in &self.moves {
+                if let Some((lo, hi)) = env {
+                    if m.pos.x < lo[0]
+                        || m.pos.x > hi[0]
+                        || m.pos.y < lo[1]
+                        || m.pos.y > hi[1]
+                        || m.pos.z < lo[2]
+                        || m.pos.z > hi[2]
+                    {
+                        continue;
+                    }
+                }
                 let progress = 1.0 - 0.5 * m.resolve_on.saturating_sub(self.tick) as f64;
                 self.moving_shape(m, progress, None, obstacles);
             }
             return;
         }
         for m in &self.moves {
+            if let Some((lo, hi)) = env {
+                if m.pos.x < lo[0]
+                    || m.pos.x > hi[0]
+                    || m.pos.y < lo[1]
+                    || m.pos.y > hi[1]
+                    || m.pos.z < lo[2]
+                    || m.pos.z > hi[2]
+                {
+                    continue;
+                }
+            }
             if m.sweep.is_some() && self.solidity.get(m.state.raw() as usize) == Some(&true) {
                 let lo = [f64::from(m.pos.x), f64::from(m.pos.y), f64::from(m.pos.z)];
                 obstacles.push((lo, lo.map(|v| v + 1.0)));
@@ -2718,18 +2878,55 @@ impl Simulation {
         }
     }
 
+    fn append_blocks_in_flight(&self, obstacles: &mut Vec<crate::piston::ShapeBox>) {
+        self.append_blocks_in_flight_near(obstacles, None);
+    }
+
     /// Start with the cart order used by `tick_minecart_among`, excluding the
     /// first live cart. Piston shapes and frozen bodies stay fixed throughout
     /// the cart loop, so append those just once, in their original order.
     pub(super) fn fill_cart_obstacle_prefix(&self, out: &mut Vec<crate::piston::ShapeBox>) -> usize {
         out.clear();
-        let mut carts = self.minecarts.iter().filter(|cart| !cart.removed);
-        if carts.next().is_none() {
+        let mut cmin = [f64::INFINITY; 3];
+        let mut cmax = [f64::NEG_INFINITY; 3];
+        let mut first = true;
+        let mut other_carts = 0usize;
+        for cart in &self.minecarts {
+            if cart.removed {
+                continue;
+            }
+            let pad_x = cart.vel[0].abs() + 3.0;
+            let pad_y = cart.vel[1].abs() + 3.0;
+            let pad_z = cart.vel[2].abs() + 3.0;
+            cmin[0] = cmin[0].min(cart.pos[0] - pad_x);
+            cmax[0] = cmax[0].max(cart.pos[0] + pad_x);
+            cmin[1] = cmin[1].min(cart.pos[1] - pad_y);
+            cmax[1] = cmax[1].max(cart.pos[1] + pad_y);
+            cmin[2] = cmin[2].min(cart.pos[2] - pad_z);
+            cmax[2] = cmax[2].max(cart.pos[2] + pad_z);
+            if first {
+                first = false;
+            } else {
+                out.push(crate::minecart::cart_aabb(cart.pos));
+                other_carts += 1;
+            }
+        }
+        if first {
             return 0;
         }
-        out.extend(carts.map(|cart| crate::minecart::cart_aabb(cart.pos)));
-        let other_carts = out.len();
-        self.append_blocks_in_flight(out);
+        let env = (
+            [
+                cmin[0].floor() as i32,
+                cmin[1].floor() as i32,
+                cmin[2].floor() as i32,
+            ],
+            [
+                cmax[0].ceil() as i32,
+                cmax[1].ceil() as i32,
+                cmax[2].ceil() as i32,
+            ],
+        );
+        self.append_blocks_in_flight_near(out, Some(env));
         if self.has_cart_blocking_bodies {
             for body in &self.bodies {
                 if matches!(body.physics, crate::entity::BodyPhysics::Frozen { .. }) {
@@ -2927,28 +3124,60 @@ impl Simulation {
         }
         self.has_hopper_carts = has_hopper_carts;
         self.has_tnt_minecarts = has_tnt_minecarts;
-        self.has_egg_layers = self.bodies.iter().any(|b| {
-            matches!(
-                b.physics,
+        // Sync per-body metadata cache (`dims`, `hard_collides`, `obstructs_cart`)
+        // keyed by entity id so repeated refreshes do zero `EntityTable::get`
+        // string HashMap lookups.
+        let mut body_meta = std::mem::take(&mut self.piston_displace_scratch.body_meta);
+        let meta_match = body_meta.len() == self.bodies.len()
+            && body_meta
+                .iter()
+                .zip(self.bodies.iter())
+                .all(|(&(id, _, _, _), b)| id == b.id);
+        if !meta_match {
+            body_meta.clear();
+            body_meta.reserve(self.bodies.len());
+            for b in &self.bodies {
+                let dims = crate::entity::entity_dimensions(&b.kind);
+                let hard = crate::entity::hard_collides(&b.kind);
+                let obstructs = crate::entity::entity_behaviour(&b.kind)
+                    .is_some_and(|k| k.obstructs_a_cart());
+                body_meta.push((b.id, dims, hard, obstructs));
+            }
+        }
+        let mut has_egg_layers = false;
+        let mut has_hard_colliding = false;
+        let mut has_cart_blocking = false;
+        let mut has_riders = false;
+        for (b, &(_, _, hard, obstructs)) in self.bodies.iter().zip(body_meta.iter()) {
+            match b.physics {
                 crate::entity::BodyPhysics::Rider {
                     egg_lay_time: Some(_),
                     ..
-                } | crate::entity::BodyPhysics::Hen { .. }
-            )
-        });
-        self.has_hard_colliding_bodies = self
-            .bodies
-            .iter()
-            .any(|b| crate::entity::hard_collides(&b.kind));
-        self.has_cart_blocking_bodies = self.bodies.iter().any(|b| {
-            matches!(b.physics, crate::entity::BodyPhysics::Frozen { .. })
-                && crate::entity::entity_behaviour(&b.kind)
-                    .is_some_and(|k| k.obstructs_a_cart())
-        });
-        self.has_riders = self
-            .bodies
-            .iter()
-            .any(|b| matches!(b.physics, crate::entity::BodyPhysics::Rider { .. }));
+                } => {
+                    has_egg_layers = true;
+                    has_riders = true;
+                }
+                crate::entity::BodyPhysics::Rider { .. } => {
+                    has_riders = true;
+                }
+                crate::entity::BodyPhysics::Hen { .. } => {
+                    has_egg_layers = true;
+                }
+                crate::entity::BodyPhysics::Frozen { .. } => {
+                    if obstructs {
+                        has_cart_blocking = true;
+                    }
+                }
+                _ => {}
+            }
+            if hard {
+                has_hard_colliding = true;
+            }
+        }
+        self.has_egg_layers = has_egg_layers;
+        self.has_hard_colliding_bodies = has_hard_colliding;
+        self.has_cart_blocking_bodies = has_cart_blocking;
+        self.has_riders = has_riders;
         self.invalidate_entity_sleep();
         // Standing bodies, then riders — two passes over the one collection,
         // because the order this view is built in is observable (it is the order
@@ -2958,7 +3187,7 @@ impl Simulation {
         // Refreshing this view is not a vehicle tick. A piston-displaced
         // rider keeps its live position across refreshes and checkpoints.
         for standing in [true, false] {
-            for body in &self.bodies {
+            for (idx, body) in self.bodies.iter().enumerate() {
                 if matches!(body.physics, crate::entity::BodyPhysics::Frozen { .. }) != standing {
                     continue;
                 }
@@ -2967,13 +3196,20 @@ impl Simulation {
                 };
                 // Refused at spawn if the kind had no dimensions, so this cannot
                 // fall back to a guessed box.
-                let Some((min, max)) = body.bounds(pos) else {
+                let dims = if matches!(body.physics, crate::entity::BodyPhysics::Chick { .. }) {
+                    Some((f64::from(0.2_f32), f64::from(0.35_f32)))
+                } else {
+                    body_meta[idx].1
+                };
+                let Some(dims) = dims else {
                     continue;
                 };
+                let (min, max) = crate::entity::box_at(dims, pos);
                 // Detector rails select carts, never their riders.
                 write(body.id, &body.kind, (min, max), false, body.leashed);
             }
         }
+        self.piston_displace_scratch.body_meta = body_meta;
         for powder in &self.item_entities.powder {
             write(powder.id, "minecraft:falling_block", powder.bounds(), false, false);
         }

@@ -48,6 +48,16 @@ pub const WATER_DROP_OFF: u8 = 1;
 /// `WaterFluid.getSlopeFindDistance`.
 pub const SLOPE_FIND_DISTANCE: u8 = 4;
 
+/// Packed 1-byte fluid metadata flags indexed by `StateId::raw()`.
+/// Low nibble (`0x0F`): `0`=none, `1..=7`=Flowing(1..=7), `8`=Source, `9`=Falling.
+pub(crate) const FLUID_CODE_MASK: u8 = 0x0F;
+pub(crate) const FLUID_CODE_SOURCE: u8 = 8;
+pub(crate) const FLUID_CODE_FALLING: u8 = 9;
+pub(crate) const FLUID_SOLID: u8 = 1 << 4;
+pub(crate) const FLUID_FLOOR: u8 = 1 << 5;
+pub(crate) const FLUID_WATERLOGGABLE: u8 = 1 << 6;
+pub(crate) const FLUID_AIR: u8 = 1 << 7;
+
 // `Direction.Plane.HORIZONTAL` order — clockwise, not `values()` order.
 const HORIZONTALS: [Dir; 4] = [Dir::North, Dir::East, Dir::South, Dir::West];
 
@@ -141,6 +151,13 @@ pub trait FluidWorld: Send + Sync {
     #[inline]
     fn can_flow_into_state(&self, world: &World, pos: Pos, _state: StateId) -> bool {
         self.can_flow_into(world, pos)
+    }
+
+    /// Optional packed 1-byte fluid metadata table indexed by `StateId::raw()`
+    /// for zero-bounds-check interior fluid spread and BFS slope search.
+    #[inline]
+    fn fluid_info_table(&self) -> Option<&[u8]> {
+        None
     }
 }
 
@@ -295,6 +312,236 @@ fn slope_distance<R: FluidWorld + ?Sized>(
     best
 }
 
+/// `getNewLiquid` using flat-slice indexing and packed 1-byte `fluid_info`.
+#[inline]
+fn new_liquid_fast(
+    states: &[StateId],
+    finfo: &[u8],
+    idx: usize,
+    sx: isize,
+    layer: isize,
+) -> Option<WaterKind> {
+    let f_at = |i: usize| -> u8 {
+        let raw = states[i].raw() as usize;
+        finfo.get(raw).copied().unwrap_or(0)
+    };
+    let mut strongest = 0u8;
+    let mut sources = 0u32;
+    for step in [-sx, 1isize, sx, -1isize] {
+        let code = f_at(idx.wrapping_add_signed(step)) & FLUID_CODE_MASK;
+        if code != 0 {
+            if code == FLUID_CODE_SOURCE {
+                sources += 1;
+                strongest = 8;
+            } else if code == FLUID_CODE_FALLING {
+                strongest = 8;
+            } else if code > strongest {
+                strongest = code;
+            }
+        }
+    }
+    if sources >= 2 {
+        let bf = f_at(idx.wrapping_add_signed(-layer));
+        if (bf & FLUID_FLOOR != 0) || (bf & FLUID_CODE_MASK == FLUID_CODE_SOURCE) {
+            return Some(WaterKind::Source);
+        }
+    }
+    if f_at(idx.wrapping_add_signed(layer)) & FLUID_CODE_MASK != 0 {
+        return Some(WaterKind::Falling);
+    }
+    let amount = strongest.saturating_sub(WATER_DROP_OFF);
+    (amount > 0).then_some(WaterKind::Flowing(amount))
+}
+
+/// `getSpread` fast path for interior cells (`>= 5` blocks from horizontal world
+/// borders and `>= 1` vertically): uses direct flat-slice indexing, packed 1-byte
+/// `fluid_info`, immediate distance-0 / single-candidate shortcuts (skipping BFS
+/// completely), and lockstep depth-by-depth BFS sharing an 11x11 memo cache.
+fn spread_directions_fast(
+    states: &[StateId],
+    finfo: &[u8],
+    base: usize,
+    sx: isize,
+    layer: isize,
+) -> smallvec::SmallVec<[(Dir, WaterKind); 4]> {
+    let f_at = |i: usize| -> u8 {
+        let raw = states[i].raw() as usize;
+        finfo.get(raw).copied().unwrap_or(0)
+    };
+    const DIR_DELTAS: [(Dir, i8, i8); 4] = [
+        (Dir::North, 0, -1),
+        (Dir::East, 1, 0),
+        (Dir::South, 0, 1),
+        (Dir::West, -1, 0),
+    ];
+    let steps = [-sx, 1isize, sx, -1isize];
+    let slot_steps: [i8; 4] = [-11, 1, 11, -1];
+
+    // Pass 1: inspect all 4 immediate neighbours before doing any BFS or
+    // touching the 121-byte slope cache.
+    // Record (dir, start_slot, t_idx, can_replace, can_waterlog, is_hole).
+    let mut holes: smallvec::SmallVec<[(Dir, WaterKind); 4]> = smallvec::SmallVec::new();
+    let mut non_holes: [(Dir, u8, usize, bool, bool); 4] = [(Dir::North, 0, 0, false, false); 4];
+    let mut non_hole_len = 0usize;
+
+    for (di, &(dir, dx0, dz0)) in DIR_DELTAS.iter().enumerate() {
+        let t_idx = base.wrapping_add_signed(steps[di]);
+        let tf = f_at(t_idx);
+        if tf & FLUID_SOLID != 0 {
+            continue;
+        }
+        let t_code = tf & FLUID_CODE_MASK;
+        if t_code == FLUID_CODE_SOURCE {
+            continue;
+        }
+        let can_replace = (tf & FLUID_AIR != 0) || t_code != 0;
+        let can_waterlog = !can_replace && (tf & FLUID_WATERLOGGABLE != 0);
+        if !can_replace && !can_waterlog {
+            continue;
+        }
+        let bf = f_at(t_idx.wrapping_add_signed(-layer));
+        let target_is_hole =
+            (bf & FLUID_SOLID == 0) && ((bf & FLUID_AIR != 0) || (bf & FLUID_CODE_MASK != 0));
+        if target_is_hole {
+            let Some(landing) = new_liquid_fast(states, finfo, t_idx, sx, layer) else {
+                continue;
+            };
+            if !can_replace && (!can_waterlog || !landing.is_source()) {
+                continue;
+            }
+            holes.push((dir, landing));
+        } else if holes.is_empty() {
+            let start_slot = ((dz0 + 5) * 11 + (dx0 + 5)) as u8;
+            non_holes[non_hole_len] = (dir, start_slot, t_idx, can_replace, can_waterlog);
+            non_hole_len += 1;
+        }
+    }
+    // Distance-0 hole found: no non-hole direction can tie or beat distance 0.
+    if !holes.is_empty() {
+        return holes;
+    }
+    if non_hole_len == 0 {
+        return holes;
+    }
+
+    // Filter non-hole candidates through `new_liquid_fast` and waterlog check.
+    let mut cands: [(Dir, WaterKind, u8, usize, bool); 4] =
+        [(Dir::North, WaterKind::Source, 0, 0, false); 4];
+    let mut cand_len = 0usize;
+    for &(dir, start_slot, t_idx, can_replace, can_waterlog) in &non_holes[..non_hole_len] {
+        let Some(landing) = new_liquid_fast(states, finfo, t_idx, sx, layer) else {
+            continue;
+        };
+        if !can_replace && (!can_waterlog || !landing.is_source()) {
+            continue;
+        }
+        cands[cand_len] = (dir, landing, start_slot, t_idx, can_replace);
+        cand_len += 1;
+    }
+    if cand_len == 0 {
+        return holes;
+    }
+    // Exact mathematical identity: with a single valid direction, any distance
+    // (1..=4 or 1000) satisfies `distance <= 1000`, so BFS cannot change the result.
+    if cand_len == 1 {
+        holes.push((cands[0].0, cands[0].1));
+        return holes;
+    }
+
+    // 11x11 shared passability/hole cache centered at (5, 5) = slot 60.
+    // 0 = unknown, 1 = blocked, 2 = passable (no hole), 3 = passable (hole below).
+    let mut cache = [0u8; 121];
+    // Compact lockstep depth-by-depth BFS using 1-byte slots (96 bytes total vs
+    // 2.5 KB with usize pairs) so the instant ANY direction hits a hole at depth `d`,
+    // no direction searches past depth `d`.
+    let mut visited = [0u128; 4];
+    let mut qa = [[0u8; 12]; 4];
+    let mut qb = [[0u8; 12]; 4];
+    let mut qlen = [0u8; 4];
+    for c in 0..cand_len {
+        let start_slot = cands[c].2;
+        if cands[c].4 {
+            cache[start_slot as usize] = 2;
+        }
+        visited[c] = (1u128 << 60) | (1u128 << start_slot);
+        qa[c][0] = start_slot;
+        qlen[c] = 1;
+    }
+
+    let mut hit_mask = 0u8;
+    for depth in 1..=SLOPE_FIND_DISTANCE {
+        let (cur_q, next_q) = if depth & 1 == 1 {
+            (&qa, &mut qb)
+        } else {
+            (&qb, &mut qa)
+        };
+        let mut next_len = [0u8; 4];
+        for c in 0..cand_len {
+            let mut nlen = 0usize;
+            let mut vis = visited[c];
+            'cand: for &cur_slot in &cur_q[c][..usize::from(qlen[c])] {
+                let cdx = (cur_slot % 11) as isize - 5;
+                let cdz = (cur_slot / 11) as isize - 5;
+                let cur_idx = base.wrapping_add_signed(cdx + cdz * sx);
+                for s in 0..4 {
+                    let nslot = (cur_slot as i8 + slot_steps[s]) as u8;
+                    let bit = 1u128 << nslot;
+                    if vis & bit != 0 {
+                        continue;
+                    }
+                    vis |= bit;
+                    let mut cv = cache[nslot as usize];
+                    if cv == 0 {
+                        let nidx = cur_idx.wrapping_add_signed(steps[s]);
+                        let nf = f_at(nidx);
+                        let passable = (nf & FLUID_SOLID == 0)
+                            && ((nf & FLUID_AIR != 0)
+                                || ((nf & FLUID_CODE_MASK) != 0
+                                    && (nf & FLUID_CODE_MASK) != FLUID_CODE_SOURCE));
+                        cv = if !passable {
+                            1
+                        } else {
+                            let nbf = f_at(nidx.wrapping_add_signed(-layer));
+                            let hole = (nbf & FLUID_SOLID == 0)
+                                && ((nbf & FLUID_AIR != 0) || (nbf & FLUID_CODE_MASK != 0));
+                            if hole { 3 } else { 2 }
+                        };
+                        cache[nslot as usize] = cv;
+                    }
+                    if cv == 1 {
+                        continue;
+                    }
+                    if cv == 3 {
+                        hit_mask |= 1u8 << c;
+                        break 'cand;
+                    }
+                    if depth < SLOPE_FIND_DISTANCE && hit_mask == 0 {
+                        next_q[c][nlen] = nslot;
+                        nlen += 1;
+                    }
+                }
+            }
+            visited[c] = vis;
+            next_len[c] = nlen as u8;
+        }
+        if hit_mask != 0 {
+            for (c, cand) in cands[..cand_len].iter().enumerate() {
+                if hit_mask & (1u8 << c) != 0 {
+                    holes.push((cand.0, cand.1));
+                }
+            }
+            return holes;
+        }
+        qlen = next_len;
+    }
+
+    // No hole found within SLOPE_FIND_DISTANCE in any direction: all candidates tie at 1000.
+    for cand in &cands[..cand_len] {
+        holes.push((cand.0, cand.1));
+    }
+    holes
+}
+
 /// `getSpread`: the minimum-hole-distance directions and what lands in each —
 /// the landing state is `getNewLiquid` at the target, not merely amount − 1,
 /// which is how converging flows take the stronger value.
@@ -303,6 +550,26 @@ fn spread_directions<R: FluidWorld + ?Sized>(
     world: &World,
     pos: Pos,
 ) -> smallvec::SmallVec<[(Dir, WaterKind); 4]> {
+    if let Some(finfo) = rules.fluid_info_table() {
+        let b = world.bounds();
+        if pos.x >= b.min.x + 5
+            && pos.x <= b.max.x - 5
+            && pos.z >= b.min.z + 5
+            && pos.z <= b.max.z - 5
+            && pos.y > b.min.y
+            && pos.y < b.max.y
+        {
+            if let Some(base) = world.index(pos) {
+                return spread_directions_fast(
+                    world.states_slice(),
+                    finfo,
+                    base,
+                    world.size_x() as isize,
+                    world.layer_stride() as isize,
+                );
+            }
+        }
+    }
     let mut best = 1000u16;
     let mut chosen: smallvec::SmallVec<[(Dir, WaterKind); 4]> = smallvec::SmallVec::new();
     for dir in HORIZONTALS {
@@ -381,6 +648,84 @@ pub fn spread<R: FluidWorld + ?Sized>(
     pos: Pos,
     kind: WaterKind,
 ) {
+    // Fast flat-slice interior path covering Source, Falling, and Flowing cells
+    // with zero `world.get` bounds checks for the below/horizontal checks.
+    if let Some(finfo) = rules.fluid_info_table() {
+        let b = ctx.world.bounds();
+        if pos.x > b.min.x
+            && pos.x < b.max.x
+            && pos.z > b.min.z
+            && pos.z < b.max.z
+            && pos.y > b.min.y
+        {
+            if let Some(base) = ctx.world.index(pos) {
+                let states = ctx.world.states_slice();
+                let sx = ctx.world.size_x() as isize;
+                let layer = ctx.world.layer_stride() as isize;
+                let f_at = |i: usize| -> u8 {
+                    finfo.get(states[i].raw() as usize).copied().unwrap_or(0)
+                };
+                let bf = f_at(base.wrapping_add_signed(-layer));
+                let below_solid = bf & FLUID_SOLID != 0;
+                let below_water = bf & FLUID_CODE_MASK != 0;
+                if !below_solid && !below_water {
+                    if bf & FLUID_AIR != 0 {
+                        let mut srcs = 0u32;
+                        for step in [-sx, 1isize, sx, -1isize] {
+                            if f_at(base.wrapping_add_signed(step)) & FLUID_CODE_MASK
+                                == FLUID_CODE_SOURCE
+                            {
+                                srcs += 1;
+                            }
+                        }
+                        spread_to(rules, ctx, pos.offset(Dir::Down), WaterKind::Falling);
+                        if srcs >= 3 {
+                            spread_to_sides(rules, ctx, pos, kind);
+                        }
+                        return;
+                    } else if bf & FLUID_WATERLOGGABLE != 0 {
+                        let below = pos.offset(Dir::Down);
+                        if new_liquid(rules, ctx.world, below) == Some(WaterKind::Source) {
+                            let mut srcs = 0u32;
+                            for step in [-sx, 1isize, sx, -1isize] {
+                                if f_at(base.wrapping_add_signed(step)) & FLUID_CODE_MASK
+                                    == FLUID_CODE_SOURCE
+                                {
+                                    srcs += 1;
+                                }
+                            }
+                            spread_to(rules, ctx, below, WaterKind::Source);
+                            if srcs >= 3 {
+                                spread_to_sides(rules, ctx, pos, kind);
+                            }
+                            return;
+                        }
+                    }
+                }
+                if !kind.is_source() {
+                    // Below is a hole iff not solid and (water or air).
+                    let below_is_hole = !below_solid && (below_water || (bf & FLUID_AIR != 0));
+                    if below_is_hole {
+                        return;
+                    }
+                } else {
+                    // Ocean-interior instant exit: all 4 horizontal neighbors are
+                    // solid, source, or non-holdable blocks.
+                    let blocked_h = |step: isize| -> bool {
+                        let f = f_at(base.wrapping_add_signed(step));
+                        (f & FLUID_SOLID != 0)
+                            || (f & FLUID_CODE_MASK == FLUID_CODE_SOURCE)
+                            || (f & (FLUID_AIR | FLUID_WATERLOGGABLE | FLUID_CODE_MASK) == 0)
+                    };
+                    if blocked_h(-sx) && blocked_h(1) && blocked_h(sx) && blocked_h(-1) {
+                        return;
+                    }
+                }
+                spread_to_sides(rules, ctx, pos, kind);
+                return;
+            }
+        }
+    }
     let below = pos.offset(Dir::Down);
     if !rules.is_solid(ctx.world, below) && rules.water(ctx.world, below).is_none() {
         let below_landing = if rules.can_flow_into(ctx.world, below) {
@@ -430,7 +775,33 @@ impl<R: FluidWorld + 'static> BlockBehaviour for Water<R> {
     fn on_fluid_tick(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
         let mut kind = self.kind;
         if !kind.is_source() {
-            match new_liquid(&self.rules, ctx.world, pos) {
+            let computed = if let Some(finfo) = self.rules.fluid_info_table() {
+                let b = ctx.world.bounds();
+                if pos.x > b.min.x
+                    && pos.x < b.max.x
+                    && pos.z > b.min.z
+                    && pos.z < b.max.z
+                    && pos.y > b.min.y
+                    && pos.y < b.max.y
+                {
+                    if let Some(base) = ctx.world.index(pos) {
+                        new_liquid_fast(
+                            ctx.world.states_slice(),
+                            finfo,
+                            base,
+                            ctx.world.size_x() as isize,
+                            ctx.world.layer_stride() as isize,
+                        )
+                    } else {
+                        new_liquid(&self.rules, ctx.world, pos)
+                    }
+                } else {
+                    new_liquid(&self.rules, ctx.world, pos)
+                }
+            } else {
+                new_liquid(&self.rules, ctx.world, pos)
+            };
+            match computed {
                 None => {
                     // Emptied. Vanilla sets air (loud) and the subsequent
                     // spread of an empty fluid does nothing.

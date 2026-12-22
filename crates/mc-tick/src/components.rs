@@ -3280,9 +3280,14 @@ pub struct NoteBlock<P: PowerSource> {
     pub cycled: StateId,
     /// This state's `instrument`.
     pub instrument: &'static str,
-    /// The same state under each instrument this engine knows, for the
-    /// shape-update recomputation.
-    pub instrument_states: Vec<(&'static str, StateId)>,
+    /// Numeric instrument index (`0 = harp, 1 = basedrum, 2 = snare`).
+    pub instrument_id: u8,
+    /// The same state under each instrument (`[harp, basedrum, snare]`), for
+    /// O(1) shape-update recomputation without string lookup.
+    pub instrument_states: [Option<StateId>; 3],
+    /// Dense per-`StateId` instrument table (`0 = harp, 1 = basedrum, 2 = snare`)
+    /// shared across all note blocks in the simulation.
+    pub instrument_table: std::sync::Arc<[u8]>,
     /// How power is read.
     pub power: P,
 }
@@ -3322,25 +3327,30 @@ impl<P: PowerSource> BlockBehaviour for NoteBlock<P> {
         if !matches!(from, Dir::Up | Dir::Down) {
             return;
         }
-        let below = ctx
-            .states
-            .descriptor(ctx.world.get(pos.offset(Dir::Down)))
-            .unwrap_or("minecraft:air");
-        let wanted = crate::vanilla::instrument_below(below);
-        if wanted == self.instrument {
+        let below_id = ctx.world.get(pos.offset(Dir::Down));
+        let wanted_id = if !self.instrument_table.is_empty() {
+            self.instrument_table
+                .get(below_id.raw() as usize)
+                .copied()
+                .unwrap_or(0)
+        } else {
+            let below = ctx.states.descriptor(below_id).unwrap_or("minecraft:air");
+            match crate::vanilla::instrument_below(below) {
+                "basedrum" => 1,
+                "snare" => 2,
+                _ => 0,
+            }
+        };
+        if wanted_id == self.instrument_id {
             return;
         }
-        if let Some((_, state)) = self
-            .instrument_states
-            .iter()
-            .find(|(name, _)| *name == wanted)
-        {
+        if let Some(state) = self.instrument_states.get(usize::from(wanted_id)).copied().flatten() {
             // A falling support changes the instrument. The replacement
             // reaches an observer watching the note block in the same tick.
             if ctx.item_entities.data_version == Some(3953) {
-                ctx.set_shape_only(pos, *state);
+                ctx.set_shape_only(pos, state);
             } else {
-                ctx.set_quiet(pos, *state);
+                ctx.set_quiet(pos, state);
             }
         }
     }

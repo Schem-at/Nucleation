@@ -4,7 +4,7 @@ use super::{wire_shape_index, VanillaRules, WireFaces, WIRE_SIDE_VALUES};
 use crate::behaviour::{
     BehaviourTable, Inert, FLAG_HAS_ENTITY_INSIDE, FLAG_HAS_ON_REMOVED,
     FLAG_HAS_ON_STATE_CHANGED, FLAG_HOPPER_DISABLED, FLAG_NON_TOPO_BOUNDARY, FLAG_NO_NEIGHBOR,
-    FLAG_NO_SHAPE_UPDATE, FLAG_SHAPE_WATCHES_WIRE_POWER,
+    FLAG_NO_SHAPE_UPDATE, FLAG_PLAIN_WATER, FLAG_SHAPE_WATCHES_WIRE_POWER,
 };
 use crate::blockpedia::physics::{self, Physics};
 use crate::components::{
@@ -253,7 +253,11 @@ pub fn register_all_at(
         .map(|(id, d)| (*id, DescriptorRef::parse(d)))
         .collect();
     for (id, descriptor) in &descriptors {
-        let slots = slots_for(descriptor.name, descriptor.kind() == "minecraft:shulker_box");
+        let is_shulker = descriptor.kind() == "minecraft:shulker_box";
+        if is_shulker {
+            rules.shulker_boxes.push(*id);
+        }
+        let slots = slots_for(descriptor.name, is_shulker);
         match descriptor.name {
             n if CONSTANT_SOURCES.contains(&n) => {
                 rules.powered.push(*id);
@@ -328,7 +332,9 @@ pub fn register_all_at(
                 rules
                     .waters
                     .insert(*id, crate::fluid::WaterKind::from_level(level));
-                rules.water_levels.insert(level, *id);
+                if usize::from(level) < rules.water_levels.len() {
+                    rules.water_levels[usize::from(level)] = Some(*id);
+                }
             }
             "minecraft:bubble_column" => {
                 // A bubble column's fluid state is a full water source.
@@ -701,6 +707,7 @@ pub fn register_all_at(
     // Second pass: register behaviour, resolving paired states through the
     // registry so a block can find its own opposite.
     let mut wall_families = HashMap::<String, Arc<[Option<StateId>; 162]>>::new();
+    let mut note_instrument_table: Option<Arc<[u8]>> = None;
     for (id, descriptor) in &descriptors {
         let name = descriptor.name;
 
@@ -1007,19 +1014,30 @@ pub fn register_all_at(
                 let Some(cycled) = registry.get(&descriptor.with("note", &next.to_string())) else {
                     continue;
                 };
-                let instrument_states: Vec<(&'static str, StateId)> = ["harp", "basedrum", "snare"]
-                    .into_iter()
-                    .filter_map(|name| {
-                        registry
-                            .get(&descriptor.with("instrument", name))
-                            .map(|state| (name, state))
-                    })
-                    .collect();
-                let instrument = match descriptor.get("instrument") {
-                    Some("basedrum") => "basedrum",
-                    Some("snare") => "snare",
-                    _ => "harp",
+                let instrument_states = [
+                    registry.get(&descriptor.with("instrument", "harp")),
+                    registry.get(&descriptor.with("instrument", "basedrum")),
+                    registry.get(&descriptor.with("instrument", "snare")),
+                ];
+                let (instrument, instrument_id) = match descriptor.get("instrument") {
+                    Some("basedrum") => ("basedrum", 1u8),
+                    Some("snare") => ("snare", 2u8),
+                    _ => ("harp", 0u8),
                 };
+                let instrument_table = note_instrument_table
+                    .get_or_insert_with(|| {
+                        let table: Vec<u8> = registry
+                            .descriptors_slice()
+                            .iter()
+                            .map(|desc| match super::environment::instrument_below(desc) {
+                                "basedrum" => 1u8,
+                                "snare" => 2u8,
+                                _ => 0u8,
+                            })
+                            .collect();
+                        table.into()
+                    })
+                    .clone();
                 table.register_vanilla(
                     *id,
                     Box::new(NoteBlock {
@@ -1027,7 +1045,9 @@ pub fn register_all_at(
                         states,
                         cycled,
                         instrument,
+                        instrument_id,
                         instrument_states,
+                        instrument_table,
                         power: rules.clone(),
                     }),
                     FLAG_NON_TOPO_BOUNDARY,
@@ -1450,7 +1470,7 @@ pub fn register_all_at(
                         kind: crate::fluid::WaterKind::from_level(level),
                         rules: rules.clone(),
                     }),
-                    FLAG_NO_SHAPE_UPDATE | FLAG_HAS_ON_STATE_CHANGED,
+                    FLAG_NO_SHAPE_UPDATE | FLAG_HAS_ON_STATE_CHANGED | FLAG_PLAIN_WATER,
                 );
             }
             // Bubble columns are inert as *blocks* here; their column-integrity

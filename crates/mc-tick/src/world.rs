@@ -156,6 +156,12 @@ pub struct World {
     /// by the external host world: internal ticks/updates cannot mutate or
     /// schedule them, while interior blocks still read their pinned state.
     sim_bounds: Option<Bounds>,
+    /// O(1) position -> index acceleration map for active `Simulation::moves`
+    /// entries (`resolve_on != u64::MAX`), synced lazily by length and
+    /// maintained incrementally across pushes/tombstones.
+    moves_index: std::collections::HashMap<Pos, u32, crate::pos::PosBuildHasher>,
+    moves_indexed_len: usize,
+    moves_has_dup_pos: bool,
 }
 
 impl PartialEq for World {
@@ -245,7 +251,93 @@ impl World {
             entity_watch_active: false,
             entity_block_gen: 1,
             sim_bounds: None,
+            moves_index: std::collections::HashMap::with_hasher(crate::pos::PosBuildHasher),
+            moves_indexed_len: usize::MAX,
+            moves_has_dup_pos: false,
         }
+    }
+
+    #[inline]
+    pub(crate) fn move_pos_invalidate(&mut self) {
+        self.moves_indexed_len = usize::MAX;
+        self.moves_has_dup_pos = false;
+    }
+
+    #[inline]
+    pub(crate) fn move_pos_push(&mut self, pos: Pos, idx: usize, new_len: usize) {
+        if self.moves_indexed_len == idx {
+            match self.moves_index.entry(pos) {
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert(idx as u32);
+                }
+                std::collections::hash_map::Entry::Occupied(_) => {
+                    self.moves_has_dup_pos = true;
+                }
+            }
+            self.moves_indexed_len = new_len;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn move_pos_tombstone(&mut self, pos: Pos, idx: usize, cur_len: usize) {
+        if self.moves_indexed_len == cur_len {
+            if self.moves_has_dup_pos {
+                self.moves_indexed_len = usize::MAX;
+                self.moves_has_dup_pos = false;
+            } else if self.moves_index.get(&pos).copied() == Some(idx as u32) {
+                self.moves_index.remove(&pos);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn find_move_at(
+        &mut self,
+        moves: &[crate::behaviour::PendingMove],
+        pos: Pos,
+    ) -> Option<usize> {
+        let len = moves.len();
+        if len == 0 {
+            return None;
+        }
+        if len <= 8 {
+            return moves
+                .iter()
+                .position(|m| m.resolve_on != u64::MAX && m.pos == pos);
+        }
+        if self.moves_indexed_len != len {
+            self.moves_index.clear();
+            self.moves_has_dup_pos = false;
+            for (i, m) in moves.iter().enumerate() {
+                if m.resolve_on != u64::MAX {
+                    match self.moves_index.entry(m.pos) {
+                        std::collections::hash_map::Entry::Vacant(v) => {
+                            v.insert(i as u32);
+                        }
+                        std::collections::hash_map::Entry::Occupied(_) => {
+                            self.moves_has_dup_pos = true;
+                        }
+                    }
+                }
+            }
+            self.moves_indexed_len = len;
+        }
+        let idx = *self.moves_index.get(&pos)? as usize;
+        if let Some(m) = moves.get(idx) {
+            if m.resolve_on != u64::MAX && m.pos == pos {
+                return Some(idx);
+            }
+        }
+        // Fallback if external code mutated `moves` in-place preserving length.
+        self.moves_indexed_len = usize::MAX;
+        moves
+            .iter()
+            .position(|m| m.resolve_on != u64::MAX && m.pos == pos)
+    }
+
+    #[inline]
+    pub(crate) fn moves_has_dup_pos(&self) -> bool {
+        self.moves_has_dup_pos
     }
 
     /// Enable opt-in 256-cell dirty-page bitset tracking so external delta
@@ -807,13 +899,18 @@ impl World {
         let dx_off = (old.min.x - grown.min.x) as usize;
         let dy_off = (old.min.y - grown.min.y) as usize;
         let dz_off = (old.min.z - grown.min.z) as usize;
-        for oy in 0..old_sy {
-            let src_y = oy * old_layer;
-            let dst_y = (dy_off + oy) * new_layer;
-            for oz in 0..old_sz {
-                let src = src_y + oz * old_sx;
-                let dst = dst_y + (dz_off + oz) * new_sx + dx_off;
-                states[dst..dst + old_sx].copy_from_slice(&self.states[src..src + old_sx]);
+        if old_sx == new_sx && old_sz == z as usize && dx_off == 0 && dz_off == 0 {
+            let dst = dy_off * new_layer;
+            states[dst..dst + self.states.len()].copy_from_slice(&self.states);
+        } else {
+            for oy in 0..old_sy {
+                let src_y = oy * old_layer;
+                let dst_y = (dy_off + oy) * new_layer;
+                for oz in 0..old_sz {
+                    let src = src_y + oz * old_sx;
+                    let dst = dst_y + (dz_off + oz) * new_sx + dx_off;
+                    states[dst..dst + old_sx].copy_from_slice(&self.states[src..src + old_sx]);
+                }
             }
         }
         self.size = [x, y, z];
@@ -842,7 +939,7 @@ impl World {
     }
 
     #[inline]
-    fn index(&self, pos: Pos) -> Option<usize> {
+    pub(crate) fn index(&self, pos: Pos) -> Option<usize> {
         let x = pos.x.wrapping_sub(self.bounds.min.x) as u32;
         let y = pos.y.wrapping_sub(self.bounds.min.y) as u32;
         let z = pos.z.wrapping_sub(self.bounds.min.z) as u32;

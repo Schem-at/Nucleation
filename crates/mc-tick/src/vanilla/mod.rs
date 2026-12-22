@@ -47,7 +47,6 @@ pub use register::{register_all, register_all_at};
 use crate::blockpedia::physics::Physics;
 use crate::pos::{Dir, Pos};
 use crate::state::{StateId, StateSet, StateTable};
-use std::collections::HashMap;
 #[cfg(feature = "live-wire-plans")]
 use std::sync::Arc;
 
@@ -229,11 +228,20 @@ pub struct VanillaRules {
     /// Dry `SimpleWaterloggedBlock` state -> `waterlogged=true` counterpart
     /// (`LiquidBlockContainer.placeLiquid` when infinite water forms a source).
     waterlog_wet: StateTable<StateId>,
+    /// Dense O(1) lookup indexed by `StateId::raw()` for `waterlog_wet` (`StateId::AIR` = none).
+    waterlog_wet_table: Vec<StateId>,
+    /// Shulker-box states (for `MOV_SHULKER` without runtime descriptor parsing).
+    shulker_boxes: StateSet,
     /// Vanilla `BlockStateBase.isSolid()` floor predicate for infinite-water
     /// source conversion (`FlowingFluid.getNewLiquid`).
     fluid_floors: StateSet,
-    /// The plain `minecraft:water` state for each legacy `level` value.
-    water_levels: HashMap<u8, StateId>,
+    /// Compact 1-byte packed fluid metadata indexed by `StateId::raw()`:
+    /// bits 0..=3 = water code (0=none, 1..=7=Flowing(1..=7), 8=Source, 9=Falling),
+    /// bit 4 = `FLUID_SOLID`, bit 5 = `FLUID_FLOOR`, bit 6 = `FLUID_WATERLOGGABLE`,
+    /// bit 7 = `FLUID_AIR`.
+    fluid_info: Vec<u8>,
+    /// The plain `minecraft:water` state for each legacy `level` value (0..16).
+    water_levels: [Option<StateId>; 16],
     /// Bubble columns: `Some(drag_down)`.
     bubbles: StateTable<bool>,
     /// States with live block-entity output (comparators and loaded jukeboxes).
