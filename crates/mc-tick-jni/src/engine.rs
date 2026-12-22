@@ -342,7 +342,6 @@ impl SparseFlushedStates {
 
 enum ActiveJit {
     Pure(Box<NativeTickGraph>),
-    #[allow(dead_code)]
     Hybrid(Box<HybridTickGraph>),
 }
 
@@ -1571,12 +1570,17 @@ impl FabricRegionEngine {
         if has_halo_blocks {
             return;
         }
-        // NOTE: HybridTickGraph is intentionally gated off here until its large-seam
-        // parity and O(all_ports) polling overhead are resolved — Tier 1 LiveCompiled
-        // already accelerates mixed logic+piston machines (e.g. Sudoku Generator at
-        // 26.9k TPS with 0 diffs), and Tier 0 Dynamic runs piston-dominated map displays
-        // at 171k-389k TPS.
-        let _ = HybridTickGraph::compile;
+        // Mixed regions with pistons/hoppers/crafters/observers/entities: partition
+        // automatically so large static logic islands compile to Cranelift native JIT!
+        // `HybridTickGraph::compile` enforces vanilla-exact seam parity, O(changed)
+        // event-driven seam routing, and <2.5ms rejection of piston-dominated builds.
+        if let Ok(hybrid) = HybridTickGraph::compile(&self.sim, DEFAULT_MAX_JIT_NODES) {
+            let st = hybrid.stats();
+            if st.static_nodes >= 256 || (st.static_nodes >= 8 && st.static_nodes >= st.dyn_seeds) {
+                self.jit_graph = Some(ActiveJit::Hybrid(Box::new(hybrid)));
+                self.jit_dirty = false;
+            }
+        }
     }
 
     fn flush_jit_to_sim(&mut self) {
