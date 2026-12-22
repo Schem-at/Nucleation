@@ -29,10 +29,22 @@ import org.joml.Vector3f;
 final class SpigotShaderOverlay {
     private static final NamespacedKey MODEL_ID = new NamespacedKey("nucleation", "region_field");
     private static final Display.Brightness SHADER_BRIGHTNESS = new Display.Brightness(15, 13);
+    private static final Quaternionf IDENTITY_ROT = new Quaternionf();
+    private static final Vector3f VOXEL_SCALE = new Vector3f(1.055f, 1.055f, 1.055f);
+    private static final Transformation HIDDEN_VOXEL_TRANSFORM = new Transformation(
+            new Vector3f(0.0f, 0.0f, 0.0f),
+            IDENTITY_ROT,
+            new Vector3f(0.0f, 0.0f, 0.0f),
+            IDENTITY_ROT
+    );
+    static final int MAX_ACTIVITY_VOXELS = 64;
 
     private final NucleationSpigotPlugin plugin;
     private final IntBox box;
     private final IntBox viewBox;
+    private final float centerX;
+    private final float centerY;
+    private final float centerZ;
     private final Set<UUID> viewers = new HashSet<>();
     private final Set<UUID> scratchShouldSee = new HashSet<>();
 
@@ -50,14 +62,40 @@ final class SpigotShaderOverlay {
     private int lastActEncodedColor = -1;
     private boolean activityBoundsDirty = false;
 
+    // Pooled, capped 3D glowing voxel markers for STYLE_WAVEFRONT and STYLE_HEATMAP.
+    private final ItemDisplay[] voxelPool = new ItemDisplay[MAX_ACTIVITY_VOXELS];
+    private final int[] voxelLastX = new int[MAX_ACTIVITY_VOXELS];
+    private final int[] voxelLastY = new int[MAX_ACTIVITY_VOXELS];
+    private final int[] voxelLastZ = new int[MAX_ACTIVITY_VOXELS];
+    private final int[] voxelLastColor = new int[MAX_ACTIVITY_VOXELS];
+    private final boolean[] voxelVisible = new boolean[MAX_ACTIVITY_VOXELS];
+    private int voxelPoolSize = 0;
+    private final Set<UUID> voxelViewers = new HashSet<>();
+    private int voxelViewerProbeTick = 0;
+    private boolean cachedHasVoxelViewers = false;
+
     SpigotShaderOverlay(NucleationSpigotPlugin plugin, IntBox box) {
         this.plugin = plugin;
         this.box = box;
         this.viewBox = box.inflatedBy(160);
+        this.centerX = box.minX() + box.spanX() * 0.5f;
+        this.centerY = box.minY() + box.spanY() * 0.5f;
+        this.centerZ = box.minZ() + box.spanZ() * 0.5f;
     }
 
     public int getStyle() {
         return style;
+    }
+
+    public boolean isVoxelOverlayActive() {
+        return style == SpigotPackServer.STYLE_WAVEFRONT
+                || style == SpigotPackServer.STYLE_HEATMAP;
+    }
+
+    public int getActivityMode() {
+        return style == SpigotPackServer.STYLE_HEATMAP
+                ? SpigotPackServer.VOXEL_MODE_HEATMAP
+                : SpigotPackServer.VOXEL_MODE_WAVEFRONT;
     }
 
     public String getStyleName() {
@@ -66,6 +104,8 @@ final class SpigotShaderOverlay {
             case SpigotPackServer.STYLE_FRAME -> "frame";
             case SpigotPackServer.STYLE_GRID -> "grid";
             case SpigotPackServer.STYLE_CORNERS -> "corners";
+            case SpigotPackServer.STYLE_WAVEFRONT -> "wavefront";
+            case SpigotPackServer.STYLE_HEATMAP -> "heatmap";
             default -> "off";
         };
     }
@@ -92,6 +132,9 @@ final class SpigotShaderOverlay {
         this.lastEncodedColor = -1;
         if (newStyle == SpigotPackServer.STYLE_OFF) {
             destroyMainBox();
+        }
+        if (!isVoxelOverlayActive()) {
+            destroyVoxelPool();
         }
     }
 
@@ -124,7 +167,7 @@ final class SpigotShaderOverlay {
             editRippleTicks--;
         }
         if (world == null || !SpigotPackServer.isReady()) {
-            if (entity != null || activityEntity != null) {
+            if (entity != null || activityEntity != null || voxelPoolSize > 0) {
                 destroy();
             }
             return;
@@ -221,9 +264,170 @@ final class SpigotShaderOverlay {
         }
     }
 
+    public boolean hasPotentialVoxelViewers(World world) {
+        if (!isVoxelOverlayActive() || world == null || !SpigotPackServer.isReady()) {
+            return false;
+        }
+        if (!voxelViewers.isEmpty()) {
+            return true;
+        }
+        voxelViewerProbeTick++;
+        if ((voxelViewerProbeTick & 7) != 1) {
+            return cachedHasVoxelViewers;
+        }
+        for (Player p : world.getPlayers()) {
+            if (SpigotPackServer.hasPackLoaded(p.getUniqueId()) && viewBox.contains(p.getLocation())) {
+                cachedHasVoxelViewers = true;
+                return true;
+            }
+        }
+        cachedHasVoxelViewers = false;
+        return false;
+    }
+
+    public void updateActivityVoxels(World world, int[] packedVoxels) {
+        if (!isVoxelOverlayActive() || world == null || !SpigotPackServer.isReady()) {
+            if (voxelPoolSize > 0 || !voxelViewers.isEmpty()) {
+                destroyVoxelPool();
+            }
+            return;
+        }
+
+        boolean scanViewers = (tickCounter & 3) == 1 || voxelViewers.isEmpty();
+        if (scanViewers) {
+            scratchShouldSee.clear();
+            for (Player p : world.getPlayers()) {
+                if (SpigotPackServer.hasPackLoaded(p.getUniqueId()) && viewBox.contains(p.getLocation())) {
+                    scratchShouldSee.add(p.getUniqueId());
+                }
+            }
+            Iterator<UUID> it = voxelViewers.iterator();
+            while (it.hasNext()) {
+                UUID id = it.next();
+                if (!scratchShouldSee.contains(id)) {
+                    it.remove();
+                    Player p = Bukkit.getPlayer(id);
+                    if (p != null) {
+                        for (int i = 0; i < voxelPoolSize; i++) {
+                            if (voxelPool[i] != null && voxelPool[i].isValid()) {
+                                p.hideEntity(plugin, voxelPool[i]);
+                            }
+                        }
+                    }
+                }
+            }
+            for (UUID id : scratchShouldSee) {
+                if (voxelViewers.add(id)) {
+                    Player p = Bukkit.getPlayer(id);
+                    if (p != null) {
+                        for (int i = 0; i < voxelPoolSize; i++) {
+                            if (voxelPool[i] != null && voxelPool[i].isValid()) {
+                                p.showEntity(plugin, voxelPool[i]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (voxelViewers.isEmpty()) {
+            return;
+        }
+
+        int mode = getActivityMode();
+        int count = packedVoxels != null ? Math.min(MAX_ACTIVITY_VOXELS, packedVoxels.length / 4) : 0;
+
+        for (int i = 0; i < count; i++) {
+            int lx = packedVoxels[i * 4];
+            int ly = packedVoxels[i * 4 + 1];
+            int lz = packedVoxels[i * 4 + 2];
+            int intensity = packedVoxels[i * 4 + 3];
+            int encoded = SpigotPackServer.encodeActivityVoxel(mode, intensity);
+
+            if (i >= voxelPoolSize || voxelPool[i] == null || !voxelPool[i].isValid()) {
+                voxelPool[i] = createVoxelEntity(world);
+                if (i >= voxelPoolSize) {
+                    voxelPoolSize = i + 1;
+                }
+                voxelVisible[i] = false;
+                voxelLastColor[i] = -1;
+                for (UUID id : voxelViewers) {
+                    Player p = Bukkit.getPlayer(id);
+                    if (p != null) {
+                        p.showEntity(plugin, voxelPool[i]);
+                    }
+                }
+            }
+            ItemDisplay d = voxelPool[i];
+            if (!voxelVisible[i] || lx != voxelLastX[i] || ly != voxelLastY[i] || lz != voxelLastZ[i]) {
+                voxelLastX[i] = lx;
+                voxelLastY[i] = ly;
+                voxelLastZ[i] = lz;
+                d.setTransformation(new Transformation(
+                        new Vector3f(
+                                box.minX() + lx + 0.5f - centerX,
+                                box.minY() + ly + 0.5f - centerY,
+                                box.minZ() + lz + 0.5f - centerZ
+                        ),
+                        IDENTITY_ROT,
+                        VOXEL_SCALE,
+                        IDENTITY_ROT
+                ));
+            }
+            if (!voxelVisible[i] || encoded != voxelLastColor[i]) {
+                voxelLastColor[i] = encoded;
+                d.setItemStack(buildShaderItem(encoded));
+            }
+            voxelVisible[i] = true;
+        }
+
+        for (int i = count; i < voxelPoolSize; i++) {
+            if (voxelVisible[i]) {
+                voxelVisible[i] = false;
+                voxelLastColor[i] = -1;
+                ItemDisplay d = voxelPool[i];
+                if (d != null && d.isValid()) {
+                    d.setItemStack(new ItemStack(Material.AIR));
+                    d.setTransformation(HIDDEN_VOXEL_TRANSFORM);
+                }
+            }
+        }
+    }
+
+    private ItemDisplay createVoxelEntity(World world) {
+        Location loc = new Location(world, centerX, centerY, centerZ);
+        return world.spawn(loc, ItemDisplay.class, d -> {
+            d.setPersistent(false);
+            d.setVisibleByDefault(false);
+            d.setItemDisplayTransform(ItemDisplay.ItemDisplayTransform.NONE);
+            d.setBrightness(SHADER_BRIGHTNESS);
+            d.setTransformation(HIDDEN_VOXEL_TRANSFORM);
+            d.setViewRange(8.0f);
+            d.setDisplayWidth(0.0f);
+            d.setDisplayHeight(0.0f);
+            d.setShadowRadius(0.0f);
+            d.setShadowStrength(0.0f);
+        });
+    }
+
+    private void destroyVoxelPool() {
+        for (int i = 0; i < voxelPoolSize; i++) {
+            if (voxelPool[i] != null && voxelPool[i].isValid()) {
+                voxelPool[i].remove();
+            }
+            voxelPool[i] = null;
+            voxelVisible[i] = false;
+            voxelLastColor[i] = -1;
+        }
+        voxelPoolSize = 0;
+        voxelViewers.clear();
+        cachedHasVoxelViewers = false;
+    }
+
     public void destroy() {
         destroyMainBox();
         destroyActivityBox();
+        destroyVoxelPool();
     }
 
     private void destroyMainBox() {

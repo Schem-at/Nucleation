@@ -1601,6 +1601,36 @@ public final class RegionEngine {
 
     public void setShaderStyle(ServerLevel level, int style) {
         shaderOverlay.setStyle(style, level);
+        boolean track = shaderOverlay.isVoxelOverlayActive();
+        withNativeLock(() -> {
+            if (handle != 0) {
+                NativeTickBridge.nativeSetActivityTracking(handle, track);
+            }
+        });
+        if (track && level != null) {
+            refreshActivityVoxels(level);
+        }
+    }
+
+    private void refreshActivityVoxels(ServerLevel level) {
+        if (!shaderOverlay.isVoxelOverlayActive() || handle == 0) {
+            return;
+        }
+        if (!shaderOverlay.hasPotentialVoxelViewers(level)) {
+            return;
+        }
+        if (rate > 1 && (serverTickCounter & 1) == 1) {
+            return;
+        }
+        int mode = shaderOverlay.getActivityMode();
+        final int[][] packedOut = new int[1][];
+        withNativeLock(() -> {
+            if (handle != 0) {
+                packedOut[0] = NativeTickBridge.nativeFetchActivityVoxels(
+                        handle, mode, RegionShaderOverlay.MAX_ACTIVITY_VOXELS);
+            }
+        });
+        shaderOverlay.updateActivityVoxels(level, packedOut[0]);
     }
 
     public boolean isShaderActivityEnabled() {
@@ -1904,6 +1934,7 @@ public final class RegionEngine {
         mapSyncer.maybeRefreshMaps(level, serverTickCounter);
         tickOutlineParticles(level);
         shaderOverlay.tick(level, lastStats.tier(), activeWarp, paused, lastBlockDeltas);
+        refreshActivityVoxels(level);
         updateWarpBossBar(level);
 
         // Flush interior player/WorldEdit edits immediately on every server tick.

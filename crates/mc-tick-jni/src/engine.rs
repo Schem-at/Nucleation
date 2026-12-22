@@ -23,6 +23,8 @@ use mc_tick::structure::{
 use mc_tick::{Bounds, Pos, Simulation, StateId, StopReason, TickPriority};
 use mc_tick_jit::{HybridStepOutcome, HybridTickGraph, NativeTickGraph, TickGraph};
 
+use crate::heatmap::ActivityTracker;
+
 /// Padding margin around the bound region inside `mc-tick` so the 1-block outer
 /// halo and edge neighbor reads stay strictly interior without panics.
 const MARGIN: i32 = 4;
@@ -282,6 +284,7 @@ pub struct InventorySlotDelta {
 /// `ServerLevel`. Eliminates multi-megabyte dense air allocations on sparse
 /// mega-regions (e.g. 26 MB -> ~3 MB on 13M-cell Sudoku) and lets full-sync
 /// drains skip empty 4096-block sections in O(1).
+#[derive(Clone)]
 struct SparseFlushedStates {
     sec_sx: usize,
     sec_sz: usize,
@@ -458,6 +461,17 @@ pub struct FabricRegionEngine {
     /// Stretched pulses currently held active on the host world:
     /// `pos -> (remaining_flushes_to_hold, held_active_state)`.
     pending_pulse_release: HashMap<Pos, (u8, StateId), PosBuildHasher>,
+    /// Opt-in 3D wavefront / heatmap activity tracker (disabled by default -> zero overhead).
+    activity_tracker: ActivityTracker,
+    /// Sparse shadow of last-observed interior block states when `activity_tracker` is enabled.
+    activity_shadow: Option<SparseFlushedStates>,
+    /// Dirty 256-cell pages drained during per-tick activity sampling, retained so
+    /// `drain_block_deltas_into` still visits every touched page losslessly.
+    retained_dirty_pages: HashSet<usize>,
+    /// Retained `need_full` flag if `drain_dirty_pages` requested a full rescan during sampling.
+    retained_need_full: bool,
+    /// Reusable scratch buffer for per-tick activity dirty-page scans.
+    activity_pages_scratch: Vec<usize>,
 }
 
 #[inline]
@@ -919,6 +933,11 @@ impl FabricRegionEngine {
             pulse_stretch: false,
             latched_boundary_pulses: HashMap::with_hasher(PosBuildHasher),
             pending_pulse_release: HashMap::with_hasher(PosBuildHasher),
+            activity_tracker: ActivityTracker::new(),
+            activity_shadow: None,
+            retained_dirty_pages: HashSet::new(),
+            retained_need_full: false,
+            activity_pages_scratch: Vec::new(),
         };
         engine.refresh_visual_classes();
         // Compile small regions synchronously (<2 ms); defer huge regions (>100k cells)
@@ -1456,6 +1475,7 @@ impl FabricRegionEngine {
         if !self.jit_enabled
             || self.pulse_stretch
             || self.history.is_recording()
+            || self.activity_tracker.is_enabled()
             || self.jit_graph.is_some()
             || self.jit_compile_attempted
         {
@@ -1713,6 +1733,12 @@ impl FabricRegionEngine {
         self.has_deferred_comp_deltas = true;
         self.flushed_inv_gen = u64::MAX;
         self.has_staged_deltas = false;
+        self.retained_dirty_pages.clear();
+        self.retained_need_full = false;
+        if self.activity_tracker.is_enabled() {
+            self.activity_tracker.clear();
+            self.rebuild_activity_shadow_from_world();
+        }
         Ok(self.sim.tick_count())
     }
 
@@ -2017,6 +2043,9 @@ impl FabricRegionEngine {
             }
             self.flushed_states
                 .set(local_pos.x, local_pos.y, local_pos.z, state);
+            if let Some(ref mut shadow) = self.activity_shadow {
+                shadow.set(local_pos.x, local_pos.y, local_pos.z, state);
+            }
             self.update_column_top(local_pos.x, local_pos.y, local_pos.z, state);
         } else if is_distance1_halo(local_pos, sx, sy, sz) {
             if let Some(slots) = mc_tick::vanilla::container_slots(block_name) {
@@ -2168,6 +2197,175 @@ impl FabricRegionEngine {
 
     pub fn pulse_stretch(&self) -> bool {
         self.pulse_stretch
+    }
+
+    /// Enable or disable opt-in 3D wavefront / heatmap activity tracking.
+    /// When disabled (default), incurs zero CPU or memory overhead.
+    pub fn set_activity_tracking(&mut self, enabled: bool) {
+        if self.activity_tracker.is_enabled() == enabled {
+            return;
+        }
+        if enabled {
+            self.drop_jit();
+            self.activity_shadow = Some(self.flushed_states.clone());
+            self.activity_tracker.set_enabled(true);
+            // Sync any pre-existing dirty pages into the shadow without emitting
+            // false-positive activity events for blocks that changed before enable.
+            self.sample_activity_dirty_pages(false);
+        } else {
+            self.activity_tracker.set_enabled(false);
+            self.activity_shadow = None;
+            self.activity_pages_scratch.clear();
+            self.activity_pages_scratch.shrink_to_fit();
+            self.jit_compile_attempted = false;
+        }
+    }
+
+    /// Returns whether opt-in 3D activity/wavefront tracking is currently enabled.
+    pub fn activity_tracking(&self) -> bool {
+        self.activity_tracker.is_enabled()
+    }
+
+    /// Export up to `max_voxels` active interior cells as packed
+    /// `[lx, ly, lz, intensity_0_to_255, ...]` (`mode`: 0 = wavefront, 1 = heatmap).
+    pub fn fetch_activity_voxels(&mut self, mode: u8, max_voxels: usize) -> Vec<i32> {
+        if !self.activity_tracker.is_enabled() {
+            return Vec::new();
+        }
+        self.flush_jit_to_sim();
+        let tick = self.sim.tick_count();
+        self.activity_tracker
+            .export_activity_voxels(mode, max_voxels, tick)
+    }
+
+    fn rebuild_activity_shadow_from_world(&mut self) {
+        let (sx, sy, sz) = self.size;
+        let mut shadow = SparseFlushedStates::new(sx, sy, sz);
+        for y in 0..sy {
+            for z in 0..sz {
+                for x in 0..sx {
+                    let s = self.sim.world().get(Pos::new(x, y, z));
+                    if s != StateId::AIR {
+                        shadow.set(x, y, z, s);
+                    }
+                }
+            }
+        }
+        self.activity_shadow = Some(shadow);
+    }
+
+    /// Drain dirty 256-cell pages from `sim.world()` to record per-tick interior
+    /// block transitions into `activity_tracker`, retaining every drained page so
+    /// `drain_block_deltas_into` stays 100% lossless.
+    fn sample_activity_dirty_pages(&mut self, record_events: bool) {
+        if !self.activity_tracker.is_enabled() {
+            return;
+        }
+        let Some(mut shadow) = self.activity_shadow.take() else {
+            return;
+        };
+        let tick = self.sim.tick_count();
+        let mut pages = std::mem::take(&mut self.activity_pages_scratch);
+        pages.clear();
+        let need_full = self.sim.drain_dirty_pages(|p| pages.push(p));
+        let (sx, sy, sz) = self.size;
+
+        if need_full {
+            self.retained_need_full = true;
+            for y in 0..sy {
+                let sy_i = (y >> 4) as usize;
+                for z in 0..sz {
+                    let sz_i = (z >> 4) as usize;
+                    let mut x = 0i32;
+                    while x < sx {
+                        let sx_i = (x >> 4) as usize;
+                        let x_end = (x + 16).min(sx);
+                        let span = (x_end - x) as usize;
+                        let mut buf = [StateId::AIR; 16];
+                        let all_air = if let Some(slice) =
+                            self.sim.world().row_slice(x, y, z, span)
+                        {
+                            buf[..span].copy_from_slice(slice);
+                            slice.iter().all(|&s| s == StateId::AIR)
+                        } else {
+                            let mut air = true;
+                            for (dx, slot) in buf.iter_mut().enumerate().take(span) {
+                                let s = self.sim.world().get(Pos::new(x + dx as i32, y, z));
+                                *slot = s;
+                                if s != StateId::AIR {
+                                    air = false;
+                                }
+                            }
+                            air
+                        };
+                        if !shadow.has_section(sx_i, sy_i, sz_i) && all_air {
+                            x = x_end;
+                            continue;
+                        }
+                        for (dx, &cur) in buf[..span].iter().enumerate() {
+                            let cx = x + dx as i32;
+                            if cur != shadow.get(cx, y, z) {
+                                shadow.set(cx, y, z, cur);
+                                if record_events {
+                                    self.activity_tracker
+                                        .record_change(Pos::new(cx, y, z), tick);
+                                }
+                            }
+                        }
+                        x = x_end;
+                    }
+                }
+            }
+        } else if !pages.is_empty() {
+            let states = self.sim.world().states_slice();
+            let total_states = states.len();
+            let w_bounds = self.sim.world().bounds();
+            let (wx_len, _, wz_len) = w_bounds.size();
+            let w_row = wx_len as usize;
+            let w_layer = w_row * (wz_len as usize);
+
+            for &page in &pages {
+                self.retained_dirty_pages.insert(page);
+                let start = page << 8;
+                let end = (start + 256).min(total_states);
+                if start >= end {
+                    continue;
+                }
+                let mut wi = start;
+                let mut wy_idx = wi / w_layer;
+                let rem = wi - wy_idx * w_layer;
+                let mut wz_idx = rem / w_row;
+                let mut wx_idx = rem - wz_idx * w_row;
+
+                while wi < end {
+                    let x = w_bounds.min.x + wx_idx as i32;
+                    let y = w_bounds.min.y + wy_idx as i32;
+                    let z = w_bounds.min.z + wz_idx as i32;
+                    if x >= 0 && x < sx && y >= 0 && y < sy && z >= 0 && z < sz {
+                        let cur = states[wi];
+                        if cur != shadow.get(x, y, z) {
+                            shadow.set(x, y, z, cur);
+                            if record_events {
+                                self.activity_tracker.record_change(Pos::new(x, y, z), tick);
+                            }
+                        }
+                    }
+                    wi += 1;
+                    wx_idx += 1;
+                    if wx_idx == w_row {
+                        wx_idx = 0;
+                        wz_idx += 1;
+                        if wz_idx == wz_len as usize {
+                            wz_idx = 0;
+                            wy_idx += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        self.activity_pages_scratch = pages;
+        self.activity_shadow = Some(shadow);
     }
 
     #[inline]
@@ -2383,13 +2581,17 @@ impl FabricRegionEngine {
             && self.jit_enabled
             && self.probes.is_empty()
             && !self.history.is_recording()
+            && !self.activity_tracker.is_enabled()
             && self.jit_graph.is_none()
         {
             self.try_compile_jit();
         }
 
         if let Some(ref mut jit) = self.jit_graph {
-            if self.probes.is_empty() && !self.history.is_recording() {
+            if self.probes.is_empty()
+                && !self.history.is_recording()
+                && !self.activity_tracker.is_enabled()
+            {
                 match jit {
                     ActiveJit::Pure(pure) => {
                         let (ticks_run, stop_reason) = if stop_on_quiescent {
@@ -2472,13 +2674,39 @@ impl FabricRegionEngine {
         if recording {
             self.history.prepare_for_step(&self.sim);
         }
+        let track_activity = self.activity_tracker.is_enabled();
         let need_per_tick = !self.probes.is_empty() || self.pulse_stretch || recording;
-        let reason = if !need_per_tick {
+        let reason = if !need_per_tick && !track_activity {
             if stop_on_quiescent {
                 self.sim.run_until_quiescent(ticks)
             } else {
                 self.sim.run(ticks)
             }
+        } else if !need_per_tick && track_activity && ticks > 128 {
+            // Large warp batch while activity tracking is enabled: run the bulk
+            // at full compiled speed, then sample the final 32 ticks per-tick so
+            // both heatmaps and trailing wavefronts stay crisp without slowing warps.
+            let fast = ticks - 32;
+            let mut last = if stop_on_quiescent {
+                self.sim.run_until_quiescent(fast)
+            } else {
+                self.sim.run(fast)
+            };
+            self.sample_activity_dirty_pages(true);
+            if matches!(last, StopReason::Completed) {
+                for _ in 0..32 {
+                    last = self.sim.step();
+                    self.sample_activity_dirty_pages(true);
+                    if matches!(last, StopReason::Unsupported | StopReason::EventChainLimit) {
+                        break;
+                    }
+                    if stop_on_quiescent && self.sim.is_quiescent() {
+                        last = StopReason::Quiescent;
+                        break;
+                    }
+                }
+            }
+            last
         } else {
             let mut last = StopReason::Completed;
             for _ in 0..ticks {
@@ -2492,6 +2720,9 @@ impl FabricRegionEngine {
                 }
                 if self.pulse_stretch {
                     self.capture_boundary_pulses();
+                }
+                if track_activity {
+                    self.sample_activity_dirty_pages(true);
                 }
                 if matches!(last, StopReason::Unsupported | StopReason::EventChainLimit) {
                     break;
@@ -2586,7 +2817,24 @@ impl FabricRegionEngine {
 
         let mut pages = std::mem::take(&mut self.dirty_pages_scratch);
         pages.clear();
-        let need_full = self.sim.drain_dirty_pages(|p| pages.push(p));
+        let mut need_full = self.sim.drain_dirty_pages(|p| pages.push(p));
+        if self.retained_need_full {
+            need_full = true;
+            self.retained_need_full = false;
+        }
+        if !self.retained_dirty_pages.is_empty() {
+            for p in self.retained_dirty_pages.drain() {
+                pages.push(p);
+            }
+            pages.sort_unstable();
+            pages.dedup();
+        }
+        let track_activity = self.activity_tracker.is_enabled() && !force_full_sync;
+        let activity_tick = if track_activity {
+            self.sim.tick_count()
+        } else {
+            0
+        };
 
         let do_full = force_full_sync
             || forced_full
@@ -2632,6 +2880,15 @@ impl FabricRegionEngine {
                             let cx = x + dx as i32;
                             let prev = self.flushed_states.get(cx, y, z);
                             if cur != prev {
+                                if track_activity {
+                                    if let Some(ref mut shadow) = self.activity_shadow {
+                                        if cur != shadow.get(cx, y, z) {
+                                            shadow.set(cx, y, z, cur);
+                                            self.activity_tracker
+                                                .record_change(Pos::new(cx, y, z), activity_tick);
+                                        }
+                                    }
+                                }
                                 if (effective_mask & VISUAL_MAP_ONLY) != 0 {
                                     self.update_column_top(cx, y, z, cur);
                                 }
@@ -2684,6 +2941,15 @@ impl FabricRegionEngine {
                         let cur = self.sim.world().states_slice()[wi];
                         let prev = self.flushed_states.get(x, y, z);
                         if cur != prev {
+                            if track_activity {
+                                if let Some(ref mut shadow) = self.activity_shadow {
+                                    if cur != shadow.get(x, y, z) {
+                                        shadow.set(x, y, z, cur);
+                                        self.activity_tracker
+                                            .record_change(Pos::new(x, y, z), activity_tick);
+                                    }
+                                }
+                            }
                             if (effective_mask & VISUAL_MAP_ONLY) != 0 {
                                 self.update_column_top(x, y, z, cur);
                             }
@@ -5016,5 +5282,85 @@ mod tests {
         engine.clear_history();
         assert_eq!(engine.history_info(), [0, 0, -1, -1, -1]);
         assert!(engine.scrub_history(-1, true).is_err());
+    }
+
+    #[test]
+    fn activity_tracking_disabled_by_default_and_tracks_wavefront_and_heatmap() {
+        // 4x1x1 repeater chain: lever at (0,0,0), three 1-tick repeaters at x=1,2,3.
+        let snap = RegionSnapshot {
+            origin: Pos::new(0, 0, 0),
+            size: (4, 1, 1),
+            palette: vec![
+                "minecraft:air".into(),
+                "minecraft:lever[face=floor,facing=north,powered=false]".into(),
+                "minecraft:repeater[delay=1,facing=west,locked=false,powered=false]".into(),
+            ],
+            blocks: vec![
+                (Pos::new(0, 0, 0), 1),
+                (Pos::new(1, 0, 0), 2),
+                (Pos::new(2, 0, 0), 2),
+                (Pos::new(3, 0, 0), 2),
+            ],
+            block_entities: Vec::new(),
+            data_version: 0,
+            comparator_outputs: Vec::new(),
+            containers: Vec::new(),
+            pending_ticks: Vec::new(),
+            entities: Vec::new(),
+        };
+        let mut engine = FabricRegionEngine::from_snapshot(snap).expect("bind");
+        assert!(!engine.activity_tracking(), "activity tracking must default to off");
+
+        // Stepping while disabled records nothing.
+        engine.use_block(Pos::new(0, 0, 0)).expect("flip lever on");
+        engine.step(8, false);
+        let _ = engine.drain_block_deltas();
+        assert!(engine.fetch_activity_voxels(0, 64).is_empty());
+        assert!(engine.fetch_activity_voxels(1, 64).is_empty());
+
+        // Enable tracking; static blocks must not produce false positives.
+        engine.set_activity_tracking(true);
+        assert!(engine.activity_tracking());
+        assert!(engine.fetch_activity_voxels(0, 64).is_empty());
+
+        // Toggle lever off -> wavefront propagates x=0 -> x=1 (t+2) -> x=2 (t+4) -> x=3 (t+6).
+        engine.use_block(Pos::new(0, 0, 0)).expect("flip lever off");
+        let _ = engine.drain_block_deltas();
+        engine.step(6, false);
+        let _ = engine.drain_block_deltas();
+
+        let wf = engine.fetch_activity_voxels(0, 64);
+        let wf_voxels = wf.as_chunks::<4>().0;
+        assert!(wf_voxels.len() >= 3, "wavefront must capture propagating repeaters: {wf_voxels:?}");
+        // Leading edge (x=3) flipped most recently, so it must outrank x=1!
+        let pos_intensity = |tx: i32| {
+            wf_voxels
+                .iter()
+                .find(|v| v[0] == tx && v[1] == 0 && v[2] == 0)
+                .map(|v| v[3])
+                .unwrap_or(0)
+        };
+        assert!(
+            pos_intensity(3) > pos_intensity(1),
+            "leading edge x=3 ({}) must be brighter than trailing x=1 ({})",
+            pos_intensity(3),
+            pos_intensity(1)
+        );
+
+        // Toggle lever rapidly so x=0 & x=1 toggle many more times than x=3 -> heatmap ranks hottest first!
+        for _ in 0..4 {
+            engine.use_block(Pos::new(0, 0, 0)).expect("toggle lever");
+            let _ = engine.drain_block_deltas();
+            engine.step(1, false);
+            let _ = engine.drain_block_deltas();
+        }
+        let hm = engine.fetch_activity_voxels(1, 64);
+        let hm_voxels = hm.as_chunks::<4>().0;
+        assert!(!hm_voxels.is_empty(), "heatmap must contain active cells");
+        assert_eq!(hm_voxels[0][3], 255, "hottest heatmap cell must normalize to 255");
+        assert_eq!(
+            hm_voxels[0][0], 0,
+            "rapidly toggled lever at x=0 must rank hottest: {hm_voxels:?}"
+        );
     }
 }

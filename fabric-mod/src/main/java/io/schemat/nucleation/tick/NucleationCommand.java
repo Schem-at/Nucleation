@@ -158,6 +158,16 @@ public final class NucleationCommand {
                                 .then(Commands.argument("name", StringArgumentType.word())
                                         .suggests(REGION_SUGGESTIONS)
                                         .executes(ctx -> setShaderStyle(ctx, NucleationPackServer.STYLE_CORNERS, StringArgumentType.getString(ctx, "name")))))
+                        .then(Commands.literal("wavefront")
+                                .executes(ctx -> setShaderStyle(ctx, NucleationPackServer.STYLE_WAVEFRONT, null))
+                                .then(Commands.argument("name", StringArgumentType.word())
+                                        .suggests(REGION_SUGGESTIONS)
+                                        .executes(ctx -> setShaderStyle(ctx, NucleationPackServer.STYLE_WAVEFRONT, StringArgumentType.getString(ctx, "name")))))
+                        .then(Commands.literal("heatmap")
+                                .executes(ctx -> setShaderStyle(ctx, NucleationPackServer.STYLE_HEATMAP, null))
+                                .then(Commands.argument("name", StringArgumentType.word())
+                                        .suggests(REGION_SUGGESTIONS)
+                                        .executes(ctx -> setShaderStyle(ctx, NucleationPackServer.STYLE_HEATMAP, StringArgumentType.getString(ctx, "name")))))
                         .then(Commands.literal("off")
                                 .executes(ctx -> setShaderStyle(ctx, NucleationPackServer.STYLE_OFF, null))
                                 .then(Commands.argument("name", StringArgumentType.word())
@@ -1064,7 +1074,7 @@ public final class NucleationCommand {
                 .append(button(
                         "FX:" + r.getShaderStyleName(),
                         "/nuc shader " + nextShaderStyle(r.getShaderStyle()) + " " + n,
-                        "Cycle shader overlay (field -> frame -> grid -> corners -> off)",
+                        "Cycle shader overlay (field -> frame -> grid -> corners -> wavefront -> heatmap -> off)",
                         ChatFormatting.AQUA
                 ))
                 .append(Component.literal(" "))
@@ -1104,7 +1114,9 @@ public final class NucleationCommand {
             case NucleationPackServer.STYLE_FIELD -> "frame";
             case NucleationPackServer.STYLE_FRAME -> "grid";
             case NucleationPackServer.STYLE_GRID -> "corners";
-            case NucleationPackServer.STYLE_CORNERS -> "off";
+            case NucleationPackServer.STYLE_CORNERS -> "wavefront";
+            case NucleationPackServer.STYLE_WAVEFRONT -> "heatmap";
+            case NucleationPackServer.STYLE_HEATMAP -> "off";
             default -> "field";
         };
     }
@@ -1135,7 +1147,7 @@ public final class NucleationCommand {
         ctx.getSource().sendSuccess(() -> Component.literal("  /nuc record [on|off|clear] [name] - Record tick history for time-travel scrubbing").withStyle(ChatFormatting.GRAY), false);
         ctx.getSource().sendSuccess(() -> Component.literal("  /nuc back|fwd [ticks] / scrub <frame> - Step backward/forward through recorded ticks").withStyle(ChatFormatting.GRAY), false);
         ctx.getSource().sendSuccess(() -> Component.literal("  /nuc visual <all|nodust|display|map> - Skip heavy visual updates (sim stays exact)").withStyle(ChatFormatting.GRAY), false);
-        ctx.getSource().sendSuccess(() -> Component.literal("  /nuc shader <field|frame|grid|corners|activity|off|pack> - Region visual overlay").withStyle(ChatFormatting.GRAY), false);
+        ctx.getSource().sendSuccess(() -> Component.literal("  /nuc shader <field|frame|grid|corners|wavefront|heatmap|activity|off|pack> - Region visual overlay").withStyle(ChatFormatting.GRAY), false);
         ctx.getSource().sendSuccess(() -> Component.literal("  /nuc probe [wand|add <label>|list|remove <ch>|clear] - Unlimited signal probes").withStyle(ChatFormatting.GRAY), false);
         ctx.getSource().sendSuccess(() -> Component.literal("  /nuc scope [off|export|trigger <ch> <rising|falling|gt|lt|eq>|arm] - 64t Scope").withStyle(ChatFormatting.GRAY), false);
         ctx.getSource().sendSuccess(() -> Component.literal("  /nuc fuzz <quick|seeds N|locationality WxHxL|spam csv|replay seed> [door|storage|shulker|farm]").withStyle(ChatFormatting.GRAY), false);

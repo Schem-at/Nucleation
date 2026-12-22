@@ -335,4 +335,8 @@ public final class NativeTickBridge {
     public static native long[] nativeGetHistoryInfo(long handle);
 
     public static native long nativeScrubHistory(long handle, long target, boolean relative);
+
+    public static native void nativeSetActivityTracking(long handle, boolean enabled);
+
+    public static native int[] nativeFetchActivityVoxels(long handle, int mode, int maxVoxels);
 }

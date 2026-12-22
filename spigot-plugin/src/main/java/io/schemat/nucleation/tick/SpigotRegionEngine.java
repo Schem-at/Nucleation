@@ -697,7 +697,43 @@ public final class SpigotRegionEngine {
     public void setFlushInterval(int interval) { this.flushInterval = Math.max(1, interval); }
     public void setFlushBudgetMs(int budgetMs) { this.flushBudgetMs = Math.max(0, budgetMs); }
 
-    public void setShaderStyle(int style) { shaderOverlay.setStyle(style); }
+    public void setShaderStyle(int style) {
+        shaderOverlay.setStyle(style);
+        boolean track = shaderOverlay.isVoxelOverlayActive();
+        withNativeLock(() -> {
+            if (handle != 0) {
+                NativeTickBridge.nativeSetActivityTracking(handle, track);
+            }
+        });
+        if (track) {
+            World w = getWorld();
+            if (w != null) {
+                refreshActivityVoxels(w);
+            }
+        }
+    }
+
+    private void refreshActivityVoxels(World world) {
+        if (!shaderOverlay.isVoxelOverlayActive() || world == null || handle == 0) {
+            return;
+        }
+        if (!shaderOverlay.hasPotentialVoxelViewers(world)) {
+            return;
+        }
+        if (rate > 1 && (serverTickCounter & 1) == 1) {
+            return;
+        }
+        int mode = shaderOverlay.getActivityMode();
+        final int[][] packedOut = new int[1][];
+        withNativeLock(() -> {
+            if (handle != 0) {
+                packedOut[0] = NativeTickBridge.nativeFetchActivityVoxels(
+                        handle, mode, SpigotShaderOverlay.MAX_ACTIVITY_VOXELS);
+            }
+        });
+        shaderOverlay.updateActivityVoxels(world, packedOut[0]);
+    }
+
     public void setShaderActivityEnabled(boolean enabled) { shaderOverlay.setActivityHighlightEnabled(enabled); }
 
     public void setJitEnabled(boolean enabled) {
@@ -922,6 +958,7 @@ public final class SpigotRegionEngine {
         serverTickCounter++;
         mapSyncer.maybeRefreshMaps(world, serverTickCounter);
         shaderOverlay.tick(world, lastStats.tier(), activeWarp, paused);
+        refreshActivityVoxels(world);
         updateWarpBossBar(world);
 
         boolean flushHaloNow = paused || rate >= 1.0;

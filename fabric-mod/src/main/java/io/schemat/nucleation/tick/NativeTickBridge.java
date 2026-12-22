@@ -388,4 +388,10 @@ public final class NativeTickBridge {
      * Returns restored {@code simTick}, or {@code -1} if unavailable or out of range.
      */
     public static native long nativeScrubHistory(long handle, long target, boolean relative);
+
+    /** Enable or disable opt-in 3D activity heatmap / signal wavefront tracking. */
+    public static native void nativeSetActivityTracking(long handle, boolean enabled);
+
+    /** Fetch packed activity voxels {@code [lx, ly, lz, intensity_0_to_255, ...]} (mode: 0=wavefront, 1=heatmap). */
+    public static native int[] nativeFetchActivityVoxels(long handle, int mode, int maxVoxels);
 }
