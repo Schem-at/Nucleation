@@ -65,6 +65,10 @@ public final class NucleationCommand {
             (ctx, builder) -> SharedSuggestionProvider.suggest(
                     List.of("wire", "diodes", "torches", "internal", "maponly"), builder);
 
+    private static final SuggestionProvider<CommandSourceStack> FUZZ_PRESET_SUGGESTIONS =
+            (ctx, builder) -> SharedSuggestionProvider.suggest(
+                    List.of("door", "storage", "shulker", "farm"), builder);
+
     private NucleationCommand() {}
 
     public static void register(CommandDispatcher<CommandSourceStack> dispatcher) {
@@ -300,10 +304,19 @@ public final class NucleationCommand {
                                 .suggests(REGION_SUGGESTIONS)
                                 .executes(ctx -> scopePlaceForPlayer(ctx, StringArgumentType.getString(ctx, "name")))))
                 .then(Commands.literal("fuzz")
+                        .then(Commands.literal("quick")
+                                .executes(ctx -> launchFuzz(ctx, "door", 64, 0L, 1, 1, 1, new int[0], true, null))
+                                .then(Commands.argument("preset", StringArgumentType.word())
+                                        .suggests(FUZZ_PRESET_SUGGESTIONS)
+                                        .executes(ctx -> launchFuzz(ctx, StringArgumentType.getString(ctx, "preset"), 64, 0L, 1, 1, 1, new int[0], true, null))
+                                        .then(Commands.argument("name", StringArgumentType.word())
+                                                .suggests(REGION_SUGGESTIONS)
+                                                .executes(ctx -> launchFuzz(ctx, StringArgumentType.getString(ctx, "preset"), 64, 0L, 1, 1, 1, new int[0], true, StringArgumentType.getString(ctx, "name"))))))
                         .then(Commands.literal("seeds")
                                 .then(Commands.argument("count", IntegerArgumentType.integer(1, 100_000))
                                         .executes(ctx -> runFuzzSeeds(ctx, IntegerArgumentType.getInteger(ctx, "count"), "door", null))
                                         .then(Commands.argument("preset", StringArgumentType.word())
+                                                .suggests(FUZZ_PRESET_SUGGESTIONS)
                                                 .executes(ctx -> runFuzzSeeds(ctx, IntegerArgumentType.getInteger(ctx, "count"), StringArgumentType.getString(ctx, "preset"), null))
                                                 .then(Commands.argument("name", StringArgumentType.word())
                                                         .suggests(REGION_SUGGESTIONS)
@@ -312,6 +325,7 @@ public final class NucleationCommand {
                                 .then(Commands.argument("grid", StringArgumentType.word())
                                         .executes(ctx -> runFuzzLocationality(ctx, StringArgumentType.getString(ctx, "grid"), "door", null))
                                         .then(Commands.argument("preset", StringArgumentType.word())
+                                                .suggests(FUZZ_PRESET_SUGGESTIONS)
                                                 .executes(ctx -> runFuzzLocationality(ctx, StringArgumentType.getString(ctx, "grid"), StringArgumentType.getString(ctx, "preset"), null))
                                                 .then(Commands.argument("name", StringArgumentType.word())
                                                         .suggests(REGION_SUGGESTIONS)
@@ -320,6 +334,7 @@ public final class NucleationCommand {
                                 .then(Commands.argument("delays", StringArgumentType.word())
                                         .executes(ctx -> runFuzzSpam(ctx, StringArgumentType.getString(ctx, "delays"), "door", null))
                                         .then(Commands.argument("preset", StringArgumentType.word())
+                                                .suggests(FUZZ_PRESET_SUGGESTIONS)
                                                 .executes(ctx -> runFuzzSpam(ctx, StringArgumentType.getString(ctx, "delays"), StringArgumentType.getString(ctx, "preset"), null))
                                                 .then(Commands.argument("name", StringArgumentType.word())
                                                         .suggests(REGION_SUGGESTIONS)
@@ -330,6 +345,19 @@ public final class NucleationCommand {
                                         .then(Commands.argument("name", StringArgumentType.word())
                                                 .suggests(REGION_SUGGESTIONS)
                                                 .executes(ctx -> replayFuzzSeed(ctx, LongArgumentType.getLong(ctx, "seed"), StringArgumentType.getString(ctx, "name")))))))
+                .then(Commands.literal("stretch")
+                        .executes(ctx -> togglePulseStretch(ctx, null, null))
+                        .then(Commands.argument("enabled", BoolArgumentType.bool())
+                                .executes(ctx -> togglePulseStretch(ctx, BoolArgumentType.getBool(ctx, "enabled"), null))
+                                .then(Commands.argument("name", StringArgumentType.word())
+                                        .suggests(REGION_SUGGESTIONS)
+                                        .executes(ctx -> togglePulseStretch(
+                                                ctx,
+                                                BoolArgumentType.getBool(ctx, "enabled"),
+                                                StringArgumentType.getString(ctx, "name")))))
+                        .then(Commands.argument("name", StringArgumentType.word())
+                                .suggests(REGION_SUGGESTIONS)
+                                .executes(ctx -> togglePulseStretch(ctx, null, StringArgumentType.getString(ctx, "name")))))
                 .then(Commands.literal("help")
                         .executes(NucleationCommand::showHelp))
                 .then(Commands.literal("outline")
@@ -1049,7 +1077,8 @@ public final class NucleationCommand {
         ctx.getSource().sendSuccess(() -> Component.literal("  /nuc shader <field|frame|grid|corners|activity|off|pack> - Region visual overlay").withStyle(ChatFormatting.GRAY), false);
         ctx.getSource().sendSuccess(() -> Component.literal("  /nuc probe [wand|add <label>|list|remove <ch>|clear] - Unlimited signal probes").withStyle(ChatFormatting.GRAY), false);
         ctx.getSource().sendSuccess(() -> Component.literal("  /nuc scope [off|export|trigger <ch> <rising|falling|gt|lt|eq>|arm] - 64t Scope").withStyle(ChatFormatting.GRAY), false);
-        ctx.getSource().sendSuccess(() -> Component.literal("  /nuc fuzz <seeds N|locationality WxHxL|spam csv|replay seed> - Multi-core fuzzer").withStyle(ChatFormatting.GRAY), false);
+        ctx.getSource().sendSuccess(() -> Component.literal("  /nuc fuzz <quick|seeds N|locationality WxHxL|spam csv|replay seed> [door|storage|shulker|farm]").withStyle(ChatFormatting.GRAY), false);
+        ctx.getSource().sendSuccess(() -> Component.literal("  /nuc stretch [true|false] [name] - Stretch fast (>20 TPS) boundary pulses onto vanilla buses").withStyle(ChatFormatting.GRAY), false);
         ctx.getSource().sendSuccess(() -> Component.literal("  /nuc hud                - Toggle live ActionBar status").withStyle(ChatFormatting.GRAY), false);
         return 1;
     }
@@ -1421,7 +1450,7 @@ public final class NucleationCommand {
     // ---- In-Game Multi-Core mc-lab Fuzzing & Deterministic Seed Replay ----
 
     private static int runFuzzSeeds(CommandContext<CommandSourceStack> ctx, int count, String preset, String name) {
-        return launchFuzz(ctx, preset, count, 0L, 1, 1, 1, new int[0], name);
+        return launchFuzz(ctx, preset, count, 0L, 1, 1, 1, new int[0], false, name);
     }
 
     private static int runFuzzLocationality(CommandContext<CommandSourceStack> ctx, String gridSpec, String preset, String name) {
@@ -1433,7 +1462,7 @@ public final class NucleationCommand {
         int ox = Math.max(1, Integer.parseInt(parts[0]));
         int oy = Math.max(1, Integer.parseInt(parts[1]));
         int oz = Math.max(1, Integer.parseInt(parts[2]));
-        return launchFuzz(ctx, preset, 1, 0L, ox, oy, oz, new int[0], name);
+        return launchFuzz(ctx, preset, 1, 0L, ox, oy, oz, new int[0], false, name);
     }
 
     private static int runFuzzSpam(CommandContext<CommandSourceStack> ctx, String csv, String preset, String name) {
@@ -1442,7 +1471,7 @@ public final class NucleationCommand {
         for (int i = 0; i < parts.length; i++) {
             delays[i] = Math.max(1, Integer.parseInt(parts[i].trim()));
         }
-        return launchFuzz(ctx, preset, 1, 0L, 1, 1, 1, delays, name);
+        return launchFuzz(ctx, preset, 1, 0L, 1, 1, 1, delays, false, name);
     }
 
     private static int launchFuzz(
@@ -1452,6 +1481,7 @@ public final class NucleationCommand {
             long seedStart,
             int ox, int oy, int oz,
             int[] spamDelays,
+            boolean stopFirst,
             String name
     ) {
         RegionEngine r = resolve(ctx, name);
@@ -1464,23 +1494,44 @@ public final class NucleationCommand {
             ctx.getSource().sendFailure(Component.literal("[Nucleation] Dimension not loaded."));
             return 0;
         }
-        String cleanPreset = "storage".equalsIgnoreCase(preset) ? "storage" : "door";
-        int uses = "storage".equals(cleanPreset) ? 1 : 2;
+        String lower = preset == null ? "door" : preset.toLowerCase(Locale.ROOT);
+        String cleanPreset = switch (lower) {
+            case "storage", "shulker", "farm" -> lower;
+            default -> "door";
+        };
+        int uses = ("storage".equals(cleanPreset) || "shulker".equals(cleanPreset) || "farm".equals(cleanPreset)) ? 1 : 2;
         CommandSourceStack src = ctx.getSource();
         UUID init = src.getPlayer() != null ? src.getPlayer().getUUID() : null;
         try {
             r.startAsyncFuzz(level, cleanPreset, seeds, seedStart, ox, oy, oz, spamDelays,
-                    null, uses, 40L, 120L, false, init, obj -> sendFuzzReport(src, r.getName(), cleanPreset, obj));
+                    null, uses, 40L, 120L, stopFirst, init, obj -> sendFuzzReport(src, r.getName(), cleanPreset, obj));
             src.sendSuccess(() -> Component.literal(String.format(
                     Locale.ROOT,
-                    "[Nucleation] Fuzzing '%s' (%s preset: %d seed(s), %dx%dx%d origins) across all CPU cores...",
-                    r.getName(), cleanPreset, seeds, ox, oy, oz
+                    "[Nucleation] Fuzzing '%s' (%s preset: %d seed(s), %dx%dx%d origins%s) across all CPU cores...",
+                    r.getName(), cleanPreset, seeds, ox, oy, oz, stopFirst ? ", stop-on-first" : ""
             )), false);
             return 1;
         } catch (RuntimeException e) {
             src.sendFailure(Component.literal("[Nucleation] Fuzz failed: " + e.getMessage()));
             return 0;
         }
+    }
+
+    private static int togglePulseStretch(CommandContext<CommandSourceStack> ctx, Boolean enabled, String name) {
+        RegionEngine r = resolve(ctx, name);
+        if (r == null) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] No matching region found."));
+            return 0;
+        }
+        boolean next = enabled != null ? enabled : !r.isPulseStretch();
+        r.setPulseStretch(next);
+        NucleationRegionManager.saveRegions(ctx.getSource().getServer());
+        ctx.getSource().sendSuccess(() -> Component.literal(String.format(
+                Locale.ROOT,
+                "[Nucleation] Boundary pulse-stretching on '%s' is now %s.",
+                r.getName(), next ? "ON (fast >20 TPS pulses latched for vanilla buses)" : "OFF"
+        )), false);
+        return 1;
     }
 
     private static void sendFuzzReport(CommandSourceStack src, String regionName, String preset, JsonObject obj) {

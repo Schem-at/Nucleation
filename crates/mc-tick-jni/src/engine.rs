@@ -444,6 +444,28 @@ pub struct FabricRegionEngine {
     staged_stats: StepStats,
     has_staged_deltas: bool,
     last_tier: ExecutionTier,
+    /// Opt-in outgoing boundary pulse stretching for fast (`> 20 TPS`) regions:
+    /// latches brief sub-server-tick active pulses on boundary-face blocks so
+    /// 20 TPS vanilla buses (dust, repeaters, pistons, observers) never miss them.
+    pulse_stretch: bool,
+    /// Boundary-face positions that went redstone-active during recent ticks.
+    latched_boundary_pulses: HashMap<Pos, StateId, PosBuildHasher>,
+    /// Stretched pulses currently held active on the host world:
+    /// `pos -> (remaining_flushes_to_hold, held_active_state)`.
+    pending_pulse_release: HashMap<Pos, (u8, StateId), PosBuildHasher>,
+}
+
+#[inline]
+fn is_distance1_halo(pos: Pos, sx: i32, sy: i32, sz: i32) -> bool {
+    let in_x = pos.x >= 0 && pos.x < sx;
+    let in_y = pos.y >= 0 && pos.y < sy;
+    let in_z = pos.z >= 0 && pos.z < sz;
+    if in_x && in_y && in_z {
+        return false;
+    }
+    ((pos.x == -1 || pos.x == sx) && in_y && in_z)
+        || ((pos.y == -1 || pos.y == sy) && in_x && in_z)
+        || ((pos.z == -1 || pos.z == sz) && in_x && in_y)
 }
 
 fn priority_from_i32(p: i32) -> TickPriority {
@@ -730,9 +752,10 @@ impl FabricRegionEngine {
                 && c.pos.y < sy
                 && c.pos.z >= 0
                 && c.pos.z < sz;
-            if interior {
+            let halo_face = !interior && is_distance1_halo(c.pos, sx, sy, sz);
+            if interior || halo_face {
                 all_container_positions.push(c.pos);
-                if is_active_item_mover(&c.block_name) {
+                if interior && is_active_item_mover(&c.block_name) {
                     mover_positions.insert(c.pos);
                 }
                 flushed_inventories.insert(c.pos, c.stacks.clone());
@@ -886,6 +909,9 @@ impl FabricRegionEngine {
             staged_stats: StepStats::default(),
             has_staged_deltas: false,
             last_tier: ExecutionTier::Dynamic,
+            pulse_stretch: false,
+            latched_boundary_pulses: HashMap::with_hasher(PosBuildHasher),
+            pending_pulse_release: HashMap::with_hasher(PosBuildHasher),
         };
         engine.refresh_visual_classes();
         // Compile small regions synchronously (<2 ms); defer huge regions (>100k cells)
@@ -1166,9 +1192,9 @@ impl FabricRegionEngine {
         }
         let (sx, sy, sz) = self.size;
         let mut blocks = Vec::new();
-        for y in -1..=sy {
-            for z in -1..=sz {
-                for x in -1..=sx {
+        for y in -2..=(sy + 1) {
+            for z in -2..=(sz + 1) {
+                for x in -2..=(sx + 1) {
                     let pos = Pos::new(x, y, z);
                     let sid = self.sim.world().get(pos);
                     if sid != StateId::AIR {
@@ -1187,7 +1213,7 @@ impl FabricRegionEngine {
         let mut block_entities = Vec::new();
         let mut containers = Vec::new();
         for (&pos, inv) in self.sim.inventories() {
-            if !self.in_bounds(pos) {
+            if !self.in_halo_bounds(pos) {
                 continue;
             }
             block_entities.push(pos);
@@ -1206,6 +1232,39 @@ impl FabricRegionEngine {
                 block_entities.push(pos);
             }
         }
+        let mut entities = Vec::new();
+        for item in self.sim.item_entities() {
+            if item.removed {
+                continue;
+            }
+            entities.push(SpawnedEntity::Item(mc_tick::structure::SpawnedItem {
+                item: item.item.clone(),
+                pos: item.pos,
+                motion: item.vel,
+                pickup_delay: item.pickup_delay,
+                age: item.age,
+                on_ground: item.on_ground,
+            }));
+        }
+        for cart in self.sim.minecarts() {
+            if cart.removed {
+                continue;
+            }
+            entities.push(SpawnedEntity::Minecart(mc_tick::structure::SpawnedMinecart {
+                kind: cart.kind.clone(),
+                pos: cart.pos,
+                motion: cart.vel,
+                yaw: cart.yaw,
+                no_gravity: cart.no_gravity,
+                on_ground: cart.on_ground,
+                items: cart
+                    .inventory
+                    .as_ref()
+                    .map(|inv| inv.stacks.clone())
+                    .unwrap_or_default(),
+                passengers: Vec::new(),
+            }));
+        }
         crate::fuzz::FuzzSnapshot {
             origin: self.origin,
             size: self.size,
@@ -1214,6 +1273,7 @@ impl FabricRegionEngine {
             block_entities,
             comparator_outputs,
             containers,
+            entities,
         }
     }
 
@@ -1382,7 +1442,11 @@ impl FabricRegionEngine {
     }
 
     fn try_compile_jit(&mut self) {
-        if !self.jit_enabled || self.jit_graph.is_some() || self.jit_compile_attempted {
+        if !self.jit_enabled
+            || self.pulse_stretch
+            || self.jit_graph.is_some()
+            || self.jit_compile_attempted
+        {
             return;
         }
         if !self.sim.is_quiescent() {
@@ -1835,8 +1899,9 @@ impl FabricRegionEngine {
     fn apply_external_block_state(&mut self, local_pos: Pos, descriptor: &str, state: StateId) {
         self.sim.place_block(local_pos, state);
 
+        let block_name = descriptor.split('[').next().unwrap_or(descriptor);
+        let (sx, sy, sz) = self.size;
         if self.in_bounds(local_pos) {
-            let block_name = descriptor.split('[').next().unwrap_or(descriptor);
             if let Some(slots) = mc_tick::vanilla::container_slots(block_name) {
                 if !self.sim.inventories().contains_key(&local_pos) {
                     self.sim
@@ -1870,7 +1935,48 @@ impl FabricRegionEngine {
             self.flushed_states
                 .set(local_pos.x, local_pos.y, local_pos.z, state);
             self.update_column_top(local_pos.x, local_pos.y, local_pos.z, state);
+        } else if is_distance1_halo(local_pos, sx, sy, sz) {
+            if let Some(slots) = mc_tick::vanilla::container_slots(block_name) {
+                if !self.sim.inventories().contains_key(&local_pos) {
+                    self.sim
+                        .set_inventory(local_pos, Inventory::empty(slots));
+                    self.flushed_inventories.insert(local_pos, Vec::new());
+                }
+                if self.all_container_set.insert(local_pos) {
+                    self.all_container_positions.push(local_pos);
+                }
+                if self.has_adjacent_interior_mover(local_pos)
+                    && self.active_container_set.insert(local_pos)
+                {
+                    self.active_container_positions.push(local_pos);
+                }
+            }
         }
+    }
+
+    fn has_adjacent_interior_mover(&self, pos: Pos) -> bool {
+        let reg = self.sim.registry();
+        for d in [
+            Pos::new(1, 0, 0),
+            Pos::new(-1, 0, 0),
+            Pos::new(0, 1, 0),
+            Pos::new(0, -1, 0),
+            Pos::new(0, 0, 1),
+            Pos::new(0, 0, -1),
+        ] {
+            let nb = Pos::new(pos.x + d.x, pos.y + d.y, pos.z + d.z);
+            if !self.in_bounds(nb) {
+                continue;
+            }
+            let sid = self.sim.world().get(nb);
+            if let Some(desc) = reg.descriptor(sid) {
+                let bname = desc.split('[').next().unwrap_or(desc);
+                if is_active_item_mover(bname) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     #[inline]
@@ -1912,7 +2018,9 @@ impl FabricRegionEngine {
         };
         self.drop_jit();
         let interior = self.in_bounds(local_pos);
-        if interior {
+        let (sx, sy, sz) = self.size;
+        let halo_face = !interior && is_distance1_halo(local_pos, sx, sy, sz);
+        if interior || halo_face {
             for stack in &stacks {
                 self.intern_item_id(&stack.id);
             }
@@ -1937,11 +2045,197 @@ impl FabricRegionEngine {
             if self.active_container_set.insert(local_pos) {
                 self.active_container_positions.push(local_pos);
             }
+        } else if halo_face {
+            self.flushed_inventories.insert(local_pos, stacks);
+            if was_clean {
+                self.flushed_inv_gen = self.sim.world().inv_gen();
+            }
+            if self.all_container_set.insert(local_pos) {
+                self.all_container_positions.push(local_pos);
+            }
+            if self.has_adjacent_interior_mover(local_pos)
+                && self.active_container_set.insert(local_pos)
+            {
+                self.active_container_positions.push(local_pos);
+            }
         } else if was_clean {
             self.flushed_inv_gen = self.sim.world().inv_gen();
         }
         self.sim.notify_comparator_output_changed(local_pos);
         Ok(())
+    }
+
+    /// Enable or disable outgoing boundary pulse stretching for fast (`> 20 TPS`) regions.
+    pub fn set_pulse_stretch(&mut self, enabled: bool) {
+        self.pulse_stretch = enabled;
+        if enabled {
+            self.drop_jit();
+        } else {
+            self.latched_boundary_pulses.clear();
+            self.pending_pulse_release.clear();
+        }
+    }
+
+    pub fn pulse_stretch(&self) -> bool {
+        self.pulse_stretch
+    }
+
+    #[inline]
+    fn is_boundary_face(&self, pos: Pos) -> bool {
+        let (sx, sy, sz) = self.size;
+        pos.x >= 0
+            && pos.x < sx
+            && pos.y >= 0
+            && pos.y < sy
+            && pos.z >= 0
+            && pos.z < sz
+            && (pos.x == 0
+                || pos.x == sx - 1
+                || pos.y == 0
+                || pos.y == sy - 1
+                || pos.z == 0
+                || pos.z == sz - 1)
+    }
+
+    #[inline]
+    fn is_redstone_pulse_active(&self, pos: Pos, sid: StateId) -> bool {
+        let code = self
+            .state_probe_signal
+            .get(sid.raw() as usize)
+            .copied()
+            .unwrap_or(0);
+        if (1..=15).contains(&code) {
+            return true;
+        }
+        if code == PROBE_SIG_COMPARATOR {
+            return self.sim.comparator_outputs().get(&pos).copied().unwrap_or(0) > 0;
+        }
+        false
+    }
+
+    /// Scan boundary-face cells for active redstone states and latch them for
+    /// outgoing pulse stretching when stepping fast (`> 20 TPS`) regions.
+    fn capture_boundary_pulses(&mut self) {
+        self.refresh_visual_classes();
+        let (sx, sy, sz) = self.size;
+        let mut record = |pos: Pos| {
+            let sid = self.sim.world().get(pos);
+            if sid != StateId::AIR && self.is_redstone_pulse_active(pos, sid) {
+                self.latched_boundary_pulses.insert(pos, sid);
+            }
+        };
+        for y in 0..sy {
+            for z in 0..sz {
+                record(Pos::new(0, y, z));
+                if sx > 1 {
+                    record(Pos::new(sx - 1, y, z));
+                }
+            }
+        }
+        for y in 0..sy {
+            for x in 1..(sx - 1).max(1) {
+                record(Pos::new(x, y, 0));
+                if sz > 1 {
+                    record(Pos::new(x, y, sz - 1));
+                }
+            }
+        }
+        for z in 1..(sz - 1).max(1) {
+            for x in 1..(sx - 1).max(1) {
+                record(Pos::new(x, 0, z));
+                if sy > 1 {
+                    record(Pos::new(x, sy - 1, z));
+                }
+            }
+        }
+    }
+
+    /// Drain item entities that crossed outside the region bounds so the host
+    /// server (or an adjacent region) can spawn them seamlessly.
+    /// Format per entry: `"itemId|count|lx|ly|lz|vx|vy|vz|age|pickupDelay"`.
+    pub fn drain_exited_items(&mut self) -> Vec<String> {
+        self.flush_jit_to_sim();
+        let exited = self.sim.take_exited_item_entities();
+        if exited.is_empty() {
+            return Vec::new();
+        }
+        exited
+            .into_iter()
+            .map(|it| {
+                format!(
+                    "{}|{}|{:.6}|{:.6}|{:.6}|{:.6}|{:.6}|{:.6}|{}|{}",
+                    it.item_id,
+                    it.count,
+                    it.pos[0],
+                    it.pos[1],
+                    it.pos[2],
+                    it.vel[0],
+                    it.vel[1],
+                    it.vel[2],
+                    it.age,
+                    it.pickup_delay,
+                )
+            })
+            .collect()
+    }
+
+    /// Export all currently live native item entities (used on `/nuc unbind` so
+    /// in-flight items are handed back cleanly to vanilla `ServerLevel`).
+    pub fn export_all_items(&mut self) -> Vec<String> {
+        self.flush_jit_to_sim();
+        self.sim
+            .export_all_item_entities()
+            .into_iter()
+            .map(|it| {
+                format!(
+                    "{}|{}|{:.6}|{:.6}|{:.6}|{:.6}|{:.6}|{:.6}|{}|{}",
+                    it.item_id,
+                    it.count,
+                    it.pos[0],
+                    it.pos[1],
+                    it.pos[2],
+                    it.vel[0],
+                    it.vel[1],
+                    it.vel[2],
+                    it.age,
+                    it.pickup_delay,
+                )
+            })
+            .collect()
+    }
+
+    /// Drain minecarts that rolled outside the region bounds so the host server
+    /// can release ownership and resume vanilla rail physics seamlessly.
+    /// Format per entry: `"id|lx|ly|lz|vx|vy|vz|yaw|slot:count:itemId,..."`.
+    pub fn drain_exited_minecarts(&mut self) -> Vec<String> {
+        self.flush_jit_to_sim();
+        let exited = self.sim.take_exited_minecarts();
+        if exited.is_empty() {
+            return Vec::new();
+        }
+        exited
+            .into_iter()
+            .map(|c| {
+                let inv_str = c
+                    .inventory
+                    .iter()
+                    .map(|s| format!("{}:{}:{}", s.slot, s.count, s.id))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!(
+                    "{}|{:.6}|{:.6}|{:.6}|{:.6}|{:.6}|{:.6}|{:.3}|{}",
+                    c.id,
+                    c.pos[0],
+                    c.pos[1],
+                    c.pos[2],
+                    c.vel[0],
+                    c.vel[1],
+                    c.vel[2],
+                    c.yaw,
+                    inv_str
+                )
+            })
+            .collect()
     }
 
     /// Update a player's look vector `(yaw, pitch)` for `AIM_DEFLECT`.
@@ -2083,7 +2377,8 @@ impl FabricRegionEngine {
         }
 
         let start_tick = self.sim.tick_count();
-        let reason = if self.probes.is_empty() {
+        let need_per_tick = !self.probes.is_empty() || self.pulse_stretch;
+        let reason = if !need_per_tick {
             if stop_on_quiescent {
                 self.sim.run_until_quiescent(ticks)
             } else {
@@ -2093,7 +2388,12 @@ impl FabricRegionEngine {
             let mut last = StopReason::Completed;
             for _ in 0..ticks {
                 last = self.sim.step();
-                self.sample_all_probes();
+                if !self.probes.is_empty() {
+                    self.sample_all_probes();
+                }
+                if self.pulse_stretch {
+                    self.capture_boundary_pulses();
+                }
                 if matches!(last, StopReason::Unsupported | StopReason::EventChainLimit) {
                     break;
                 }
@@ -2306,6 +2606,84 @@ impl FabricRegionEngine {
         }
 
         self.dirty_pages_scratch = pages;
+
+        // Outgoing boundary pulse-stretching for fast (>20 TPS) regions:
+        // Hold brief sub-server-tick active boundary pulses for 2 server flushes
+        // so 20 TPS vanilla dust/repeaters/pistons/observers reliably catch them.
+        if self.pulse_stretch && !force_full_sync {
+            let mut held_active: HashMap<Pos, StateId, PosBuildHasher> =
+                HashMap::with_hasher(PosBuildHasher);
+            if !self.pending_pulse_release.is_empty() {
+                let mut to_release = Vec::new();
+                for (&pos, (rem, active_sid)) in &mut self.pending_pulse_release {
+                    if *rem > 1 {
+                        *rem -= 1;
+                        held_active.insert(pos, *active_sid);
+                    } else {
+                        to_release.push(pos);
+                    }
+                }
+                for pos in to_release {
+                    self.pending_pulse_release.remove(&pos);
+                    let cur = self.sim.world().get(pos);
+                    let prev = self.flushed_states.get(pos.x, pos.y, pos.z);
+                    if cur != prev {
+                        self.flushed_states.set(pos.x, pos.y, pos.z, cur);
+                        out.push(pos.x);
+                        out.push(pos.y);
+                        out.push(pos.z);
+                        out.push(i32::from(cur.raw()));
+                    }
+                }
+            }
+
+            // If a normal delta tried to overwrite a still-held stretched pulse
+            // back to inactive, suppress that drop AND restore `flushed_states`
+            // to the exact held active state so Flush 3 (and `/nuc sync`) always
+            // know vanilla is still displaying the stretched pulse.
+            if !held_active.is_empty() {
+                let mut write = 0usize;
+                let mut read = 0usize;
+                while read + 3 < out.len() {
+                    let p = Pos::new(out[read], out[read + 1], out[read + 2]);
+                    let sid = StateId(out[read + 3] as u16);
+                    if let Some(&active_sid) = held_active.get(&p) {
+                        if !self.is_redstone_pulse_active(p, sid) {
+                            self.flushed_states.set(p.x, p.y, p.z, active_sid);
+                            read += 4;
+                            continue;
+                        }
+                    }
+                    if write != read {
+                        out.copy_within(read..read + 4, write);
+                    }
+                    write += 4;
+                    read += 4;
+                }
+                out.truncate(write);
+            }
+
+            if !self.latched_boundary_pulses.is_empty() {
+                let latched = std::mem::take(&mut self.latched_boundary_pulses);
+                for (pos, active_sid) in latched {
+                    if !self.is_boundary_face(pos) {
+                        continue;
+                    }
+                    let cur = self.sim.world().get(pos);
+                    let prev = self.flushed_states.get(pos.x, pos.y, pos.z);
+                    if !self.is_redstone_pulse_active(pos, cur)
+                        && !self.is_redstone_pulse_active(pos, prev)
+                    {
+                        self.flushed_states.set(pos.x, pos.y, pos.z, active_sid);
+                        out.push(pos.x);
+                        out.push(pos.y);
+                        out.push(pos.z);
+                        out.push(i32::from(active_sid.raw()));
+                        self.pending_pulse_release.insert(pos, (2, active_sid));
+                    }
+                }
+            }
+        }
     }
 
     /// Compute and drain changed comparator `OutputSignal` values as packed
@@ -3996,7 +4374,7 @@ mod tests {
         assert_eq!(exported.len(), 14, "2 entities * 7 doubles");
         let mut saw_cart = false;
         let mut saw_stand = false;
-        for chunk in exported.chunks_exact(7) {
+        for chunk in exported.as_chunks::<7>().0 {
             let id = chunk[0] as u32;
             if id == cart_id {
                 assert!(chunk[1] > 1.5, "minecart should have rolled east: x={}", chunk[1]);
@@ -4054,5 +4432,214 @@ mod tests {
         assert_eq!(specs.len(), 2, "minecart + shulker rider");
         assert!(specs[0].contains("|minecraft:minecart|") && specs[0].ends_with("|-1"));
         assert!(specs[1].contains("|minecraft:shulker|") && !specs[1].ends_with("|-1"));
+    }
+
+    #[test]
+    fn boundary_hopper_pushes_into_and_pulls_from_halo_chests() {
+        // Region [0..1, 0..1, 0..1]: interior hopper at (0,0,0) facing east
+        // Halo chest above at (0,1,0) with 3 stones; empty halo chest east at (1,0,0).
+        let snap = RegionSnapshot {
+            origin: Pos::new(0, 0, 0),
+            size: (1, 1, 1),
+            palette: vec![
+                "minecraft:air".into(),
+                "minecraft:hopper[enabled=true,facing=east]".into(),
+                "minecraft:chest[facing=north,type=single,waterlogged=false]".into(),
+            ],
+            blocks: vec![
+                (Pos::new(0, 0, 0), 1),
+                (Pos::new(0, 1, 0), 2),
+                (Pos::new(1, 0, 0), 2),
+            ],
+            block_entities: Vec::new(),
+            data_version: 0,
+            comparator_outputs: Vec::new(),
+            containers: vec![
+                ContainerSnapshot {
+                    pos: Pos::new(0, 0, 0),
+                    block_name: "minecraft:hopper".into(),
+                    stacks: Vec::new(),
+                    blocked_slots: 0,
+                },
+                ContainerSnapshot {
+                    pos: Pos::new(0, 1, 0),
+                    block_name: "minecraft:chest".into(),
+                    stacks: vec![ItemStack {
+                        slot: 0,
+                        id: "minecraft:stone".into(),
+                        count: 3,
+                        contents: None,
+                    }],
+                    blocked_slots: 0,
+                },
+                ContainerSnapshot {
+                    pos: Pos::new(1, 0, 0),
+                    block_name: "minecraft:chest".into(),
+                    stacks: Vec::new(),
+                    blocked_slots: 0,
+                },
+            ],
+            pending_ticks: Vec::new(),
+            entities: Vec::new(),
+        };
+        let mut engine = FabricRegionEngine::from_snapshot(snap).expect("bind");
+        engine.step(25, false);
+        let deltas = engine.drain_inventory_deltas();
+        assert!(
+            deltas
+                .iter()
+                .any(|d| d.pos == Pos::new(1, 0, 0) && d.item_id == "minecraft:stone" && d.count >= 1),
+            "interior hopper must flush pushed items to distance-1 halo chest: {deltas:?}"
+        );
+        assert!(
+            deltas
+                .iter()
+                .any(|d| d.pos == Pos::new(0, 1, 0) && d.count < 3),
+            "interior hopper must flush decremented source halo chest above: {deltas:?}"
+        );
+    }
+
+    #[test]
+    fn boundary_dropper_ejects_item_across_sim_bounds() {
+        // Dropper at (0,0,0) facing east (+X, outside 1x1x1 region), button on west? Use redstone_block in halo (-1,0,0).
+        let snap = RegionSnapshot {
+            origin: Pos::new(0, 0, 0),
+            size: (1, 1, 1),
+            palette: vec![
+                "minecraft:air".into(),
+                "minecraft:dropper[facing=east,triggered=false]".into(),
+            ],
+            blocks: vec![(Pos::new(0, 0, 0), 1)],
+            block_entities: Vec::new(),
+            data_version: 0,
+            comparator_outputs: Vec::new(),
+            containers: vec![ContainerSnapshot {
+                pos: Pos::new(0, 0, 0),
+                block_name: "minecraft:dropper".into(),
+                stacks: vec![ItemStack {
+                    slot: 0,
+                    id: "minecraft:diamond".into(),
+                    count: 2,
+                    contents: None,
+                }],
+                blocked_slots: 0,
+            }],
+            pending_ticks: Vec::new(),
+            entities: Vec::new(),
+        };
+        let mut engine = FabricRegionEngine::from_snapshot(snap).expect("bind");
+        engine
+            .set_block(Pos::new(-1, 0, 0), "minecraft:redstone_block")
+            .expect("power dropper from halo");
+        engine.step(6, false);
+        let exited = engine.drain_exited_items();
+        assert_eq!(exited.len(), 1, "expected 1 exited diamond item: {exited:?}");
+        assert!(exited[0].starts_with("minecraft:diamond|1|"), "spec={}", exited[0]);
+    }
+
+    #[test]
+    fn boundary_minecart_exits_sim_bounds_cleanly() {
+        let cart = FabricRegionEngine::build_spawned_minecart(
+            "minecraft:minecart".into(),
+            [1.5, 1.0625, 0.5],
+            [0.6, 0.0, 0.0],
+            0.0,
+            false,
+            true,
+            Vec::new(),
+            Vec::new(),
+        );
+        let snap = RegionSnapshot {
+            origin: Pos::new(0, 0, 0),
+            size: (2, 2, 1),
+            palette: vec![
+                "minecraft:air".into(),
+                "minecraft:stone".into(),
+                "minecraft:rail[shape=east_west,waterlogged=false]".into(),
+            ],
+            blocks: vec![
+                (Pos::new(0, 0, 0), 1),
+                (Pos::new(1, 0, 0), 1),
+                (Pos::new(2, 0, 0), 1),
+                (Pos::new(0, 1, 0), 2),
+                (Pos::new(1, 1, 0), 2),
+                (Pos::new(2, 1, 0), 2),
+            ],
+            block_entities: Vec::new(),
+            data_version: 0,
+            comparator_outputs: Vec::new(),
+            containers: Vec::new(),
+            pending_ticks: Vec::new(),
+            entities: vec![cart],
+        };
+        let mut engine = FabricRegionEngine::from_snapshot(snap).expect("bind");
+        engine.step(5, false);
+        let exited = engine.drain_exited_minecarts();
+        assert_eq!(exited.len(), 1, "minecart rolling past x=2 must exit: {exited:?}");
+        assert!(engine.export_entities().is_empty(), "exited minecart must be removed from native");
+    }
+
+    #[test]
+    fn pulse_stretch_catches_sub_batch_observer_pulse() {
+        // Region 2x1x1: lever at (0,0,0), boundary observer at (1,0,0) facing west (watches lever, outputs east).
+        let snap = RegionSnapshot {
+            origin: Pos::new(0, 0, 0),
+            size: (2, 1, 1),
+            palette: vec![
+                "minecraft:air".into(),
+                "minecraft:lever[face=floor,facing=north,powered=false]".into(),
+                "minecraft:observer[facing=west,powered=false]".into(),
+            ],
+            blocks: vec![(Pos::new(0, 0, 0), 1), (Pos::new(1, 0, 0), 2)],
+            block_entities: Vec::new(),
+            data_version: 0,
+            comparator_outputs: Vec::new(),
+            containers: Vec::new(),
+            pending_ticks: Vec::new(),
+            entities: Vec::new(),
+        };
+        let mut engine = FabricRegionEngine::from_snapshot(snap).expect("bind");
+        engine.set_pulse_stretch(true);
+        // Flip lever and run 5 ticks at once (observer fires at tick 1 and turns off at tick 3!).
+        engine.use_block(Pos::new(0, 0, 0)).expect("flip lever");
+        engine.step(5, false);
+        let d1 = engine.drain_block_deltas();
+        let palette = engine.palette_descriptors_since(0);
+        let obs_on = d1.as_chunks::<4>().0.iter().any(|c| {
+            c[0] == 1
+                && c[1] == 0
+                && c[2] == 0
+                && palette
+                    .get(c[3] as usize)
+                    .is_some_and(|s| s.contains("observer") && s.contains("powered=true"))
+        });
+        assert!(obs_on, "flush 1 must stretch the missed 2-tick observer pulse: {d1:?}");
+
+        // Next flush holds the stretched pulse for 1 more vanilla tick — even if
+        // a vanilla halo block (e.g. a copper bulb) mutates and dirties the same
+        // 256-cell page!
+        engine
+            .set_block(Pos::new(2, 0, 0), "minecraft:redstone_lamp[lit=true]")
+            .expect("halo lamp turns on");
+        engine.step(1, false);
+        let d2 = engine.drain_block_deltas();
+        assert!(
+            !d2.as_chunks::<4>().0.iter().any(|c| c[0] == 1 && c[1] == 0 && c[2] == 0),
+            "flush 2 must hold pulse active even when halo dirties page: {d2:?}"
+        );
+
+        // Following flush cleanly releases back to powered=false.
+        engine.step(1, false);
+        let d3 = engine.drain_block_deltas();
+        let palette = engine.palette_descriptors_since(0);
+        let obs_off = d3.as_chunks::<4>().0.iter().any(|c| {
+            c[0] == 1
+                && c[1] == 0
+                && c[2] == 0
+                && palette
+                    .get(c[3] as usize)
+                    .is_some_and(|s| s.contains("observer") && s.contains("powered=false"))
+        });
+        assert!(obs_off, "flush 3 must release stretched pulse back to powered=false: {d3:?}");
     }
 }

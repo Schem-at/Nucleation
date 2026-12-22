@@ -19,6 +19,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
@@ -26,6 +27,10 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.entity.vehicle.minecart.AbstractMinecart;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
@@ -54,6 +59,7 @@ public final class NucleationRegionManager {
         boolean paused = false;
         boolean jitEnabled = true;
         boolean fastWire = false;
+        boolean pulseStretch = false;
         boolean autocompile = true;
         boolean keepLoaded = false;
         int flushInterval = 1;
@@ -163,6 +169,82 @@ public final class NucleationRegionManager {
             }
         }
         return false;
+    }
+
+    /**
+     * Seamlessly adopt a vanilla {@link ItemEntity} or {@link AbstractMinecart}
+     * that enters a bound region so items and minecarts cross smoothly from the
+     * vanilla world (or an adjacent region) into native accelerated physics.
+     */
+    public static boolean tryAdoptIncomingEntity(ServerLevel level, Entity entity) {
+        if (entity == null || !entity.isAlive() || isFlushing()) {
+            return false;
+        }
+        if (!(entity instanceof ItemEntity) && !(entity instanceof AbstractMinecart)) {
+            return false;
+        }
+        RegionEngine target = findContaining(level, entity.blockPosition());
+        if (target == null || target.isSnbtManaged() || target.ownsEntity(entity.getUUID())) {
+            return false;
+        }
+        return target.adoptIncomingEntity(level, entity);
+    }
+
+    /**
+     * Hand off an item entity that exited {@code source}'s bounds: if it landed
+     * inside another Nucleation region, inject it directly there; otherwise spawn
+     * a real vanilla {@link ItemEntity} with exact position and momentum.
+     */
+    public static void handOffExitedItem(
+            ServerLevel level,
+            String itemId,
+            int count,
+            double wx,
+            double wy,
+            double wz,
+            double vx,
+            double vy,
+            double vz,
+            int age,
+            int pickupDelay,
+            RegionEngine source
+    ) {
+        if (level == null || count <= 0 || itemId == null || itemId.isEmpty()) {
+            return;
+        }
+        BlockPos bp = BlockPos.containing(wx, wy, wz);
+        RegionEngine dest = findContaining(level, bp);
+        if (dest != null && dest != source && !dest.isSnbtManaged()) {
+            dest.injectNativeItem(itemId, count, wx, wy, wz, vx, vy, vz, pickupDelay, age, false);
+            return;
+        }
+        Item item = BuiltInRegistries.ITEM.getOptional(Identifier.parse(itemId)).orElse(null);
+        if (item == null) {
+            return;
+        }
+        ItemStack stack = new ItemStack(item, Math.min(64, count));
+        ItemEntity ent = new ItemEntity(level, wx, wy, wz, stack, vx, vy, vz);
+        ent.setPickUpDelay(Math.max(0, Math.min(32767, pickupDelay)));
+        level.addFreshEntity(ent);
+    }
+
+    /**
+     * Notify any other region whose interior or 2-block halo contains {@code pos}
+     * after {@code source} wrote a boundary/halo container delta (e.g. a hopper
+     * pushing into or pulling from a shared chest across the seam).
+     */
+    public static void onRegionContainerChanged(ServerLevel level, BlockPos pos, RegionEngine source) {
+        RegionEngine[] regions = REGION_ARRAY;
+        if (regions.length <= 1) {
+            return;
+        }
+        ResourceKey<Level> dim = level.dimension();
+        for (int i = 0; i < regions.length; i++) {
+            RegionEngine region = regions[i];
+            if (region != source && region.getDimension().equals(dim) && region.containsWithHalo(pos)) {
+                region.onExternalContainerChanged(pos);
+            }
+        }
     }
 
     public static RegionEngine findContaining(Level level, BlockPos pos) {
@@ -473,6 +555,7 @@ public final class NucleationRegionManager {
             e.paused = r.isPaused();
             e.jitEnabled = r.isJitEnabled();
             e.fastWire = r.isFastWire();
+            e.pulseStretch = r.isPulseStretch();
             e.autocompile = r.isAutocompileEnabled();
             e.keepLoaded = r.isKeepLoaded();
             e.flushInterval = r.getFlushInterval();
@@ -562,6 +645,7 @@ public final class NucleationRegionManager {
                 engine.setPaused(e.paused);
                 engine.setJitEnabled(e.jitEnabled);
                 engine.setFastWire(e.fastWire);
+                engine.setPulseStretch(e.pulseStretch);
                 engine.setAutocompile(e.autocompile);
                 engine.setKeepLoaded(level, e.keepLoaded);
                 engine.setFlushInterval(e.flushInterval);

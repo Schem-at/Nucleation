@@ -246,6 +246,7 @@ public final class SpigotRegionManager {
                 sr.paused = r.isPaused();
                 sr.jitEnabled = r.isJitEnabled();
                 sr.fastWire = r.isFastWire();
+                sr.pulseStretch = r.isPulseStretch();
                 sr.autocompile = r.isAutocompileEnabled();
                 sr.keepLoaded = r.isKeepLoaded();
                 sr.flushInterval = r.getFlushInterval();
@@ -295,6 +296,7 @@ public final class SpigotRegionManager {
                 eng.setPaused(sr.paused);
                 eng.setJitEnabled(sr.jitEnabled);
                 eng.setFastWire(sr.fastWire);
+                eng.setPulseStretch(sr.pulseStretch);
                 eng.setAutocompile(sr.autocompile);
                 eng.setKeepLoaded(sr.keepLoaded);
                 eng.setFlushInterval(sr.flushInterval);
@@ -337,6 +339,7 @@ public final class SpigotRegionManager {
         boolean paused = false;
         boolean jitEnabled = true;
         boolean fastWire = false;
+        boolean pulseStretch = false;
         boolean autocompile = true;
         boolean keepLoaded = false;
         int flushInterval = 1;

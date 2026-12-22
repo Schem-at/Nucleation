@@ -319,4 +319,12 @@ public final class NativeTickBridge {
             long ticks,
             boolean stopFirst
     );
+
+    public static native void nativeSetPulseStretch(long handle, boolean enabled);
+
+    public static native String[] nativeDrainExitedItems(long handle);
+
+    public static native String[] nativeExportAllItems(long handle);
+
+    public static native String[] nativeDrainExitedMinecarts(long handle);
 }

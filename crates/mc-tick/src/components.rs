@@ -1835,7 +1835,7 @@ impl<P: PowerSource> BlockBehaviour for Dropper<P> {
         // below the target is empty, straight up otherwise.
         if self.dispenser && crate::vanilla::has_dynamic_shape(&id) {
             let front = pos.offset(self.facing);
-            if ctx.world.get(front) == StateId::AIR {
+            if ctx.world.in_sim_bounds(front) && ctx.world.get(front) == StateId::AIR {
                 let below_empty = ctx.world.get(front.offset(Dir::Down)) == StateId::AIR;
                 let facing = if below_empty { self.facing } else { Dir::Up };
                 let descriptor = format!("{}[facing={}]", id, dir_name(facing));
@@ -1916,7 +1916,7 @@ impl<P: PowerSource> BlockBehaviour for Dropper<P> {
                     // and `BucketItem`'s gate reduces to the same thing for a
                     // dispenser (no living entity, so no shift, and no hit
                     // result): strictly air, not "replaceable".
-                    if ctx.world.get(front) == StateId::AIR {
+                    if ctx.world.in_sim_bounds(front) && ctx.world.get(front) == StateId::AIR {
                         let state = ctx.states.get(block).unwrap_or_else(|| {
                             panic!(
                                 "dispenser at {pos:?} holds {id}, whose contents are {block}, \
@@ -1949,6 +1949,9 @@ impl<P: PowerSource> BlockBehaviour for Dropper<P> {
                         .descriptor(ctx.world.get(front))
                         .unwrap_or_default()
                         .to_string();
+                    if !ctx.world.in_sim_bounds(front) {
+                        // Do not mutate pinned host-world fluid/powder-snow blocks outside sim_bounds.
+                    } else {
                     match crate::vanilla::bucket_pickup(&front_descriptor) {
                         crate::vanilla::BucketPickupOutcome::Yields(item) => {
                             // Flags 11 — the extra bit over 3 is client-side
@@ -1965,6 +1968,7 @@ impl<P: PowerSource> BlockBehaviour for Dropper<P> {
                         ),
                         // Not a pickup at all: eject, which is measured.
                         crate::vanilla::BucketPickupOutcome::Ejects => {}
+                    }
                     }
                 }
                 Some(crate::vanilla::BucketDispense::Unmeasured) => panic!(

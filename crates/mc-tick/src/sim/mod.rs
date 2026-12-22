@@ -22,6 +22,7 @@ pub use transitions::{TransitionRunner, TransitionStats};
 
 mod checkpoint;
 mod entities;
+pub use entities::{ExitedItem, ExitedMinecart};
 mod phases;
 #[cfg(test)]
 mod tests;

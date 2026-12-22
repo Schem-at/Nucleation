@@ -10,6 +10,7 @@ use mc_lab::{
     Perturbation, ReturnToBaseline, Scenario, StopPolicy, TimedAction,
 };
 use mc_tick::inventory::{Inventory, ItemStack};
+use mc_tick::structure::SpawnedEntity;
 use mc_tick::{intern_companions, register_all_at, Bounds, Pos, Simulation};
 use serde::Serialize;
 
@@ -23,6 +24,7 @@ pub struct FuzzSnapshot {
     pub block_entities: Vec<Pos>,
     pub comparator_outputs: Vec<(Pos, u8)>,
     pub containers: Vec<(Pos, u32, Vec<ItemStack>, u16)>,
+    pub entities: Vec<SpawnedEntity>,
 }
 
 #[derive(Debug, Clone)]
@@ -154,6 +156,36 @@ impl FuzzSnapshot {
                 sim.add_block_entity_ticker(pos);
             }
         }
+        for ent in &self.entities {
+            match ent {
+                SpawnedEntity::Item(item) => {
+                    let _ = sim.spawn_authored_item(item);
+                }
+                SpawnedEntity::Minecart(cart) => {
+                    let veh = sim.spawn_authored_minecart(cart, None);
+                    for rider in &cart.passengers {
+                        let _ = sim.spawn_authored_rider(veh, rider);
+                    }
+                }
+                SpawnedEntity::FurnaceMinecart(cart) => {
+                    let _ = sim.spawn_authored_furnace_minecart(cart, None);
+                }
+                SpawnedEntity::Body(body) => {
+                    if let Ok(veh) = sim.spawn_authored_body(body) {
+                        for rider in &body.passengers {
+                            let _ = sim.spawn_authored_rider(veh, rider);
+                        }
+                    }
+                }
+                SpawnedEntity::Arrow(arrow) => {
+                    let _ = sim.spawn_authored_arrow(arrow);
+                }
+                SpawnedEntity::WindCharge(wc) => {
+                    let _ = sim.spawn_authored_wind_charge(wc);
+                }
+            }
+        }
+        sim.set_sim_bounds(Some(region_bounds));
         sim.discard_recording();
         (sim, region_bounds)
     }
@@ -189,11 +221,14 @@ impl FuzzSnapshot {
             Pos::new(self.size.0 - 1, self.size.1 - 1, self.size.2 - 1),
         );
         match req.preset.as_str() {
-            "storage" => {
+            "storage" | "shulker" => {
                 checks = checks
                     .with(ItemConservation)
                     .with(NoEscapedItems { allowed: Some(region_bounds) })
                     .with(NoLingeringItems { max_allowed: 0 });
+            }
+            "farm" => {
+                checks = checks.with(MustSettle);
             }
             _ => {
                 checks = checks.with(MustSettle).with(ReturnToBaseline);

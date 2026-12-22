@@ -210,6 +210,7 @@ public final class RegionEngine {
     private volatile boolean paused = false;
     private volatile boolean jitEnabled = true;
     private volatile boolean fastWire = false;
+    private volatile boolean pulseStretch = false;
     private volatile boolean autocompile = true;
     private volatile boolean keepLoaded = false;
     private volatile boolean hasCheckpoint = false;
@@ -230,6 +231,7 @@ public final class RegionEngine {
     private final List<BlockPos> deferredBoundaryPositions = new ArrayList<>(32);
     private final List<BlockState> deferredBoundaryStates = new ArrayList<>(32);
     private final List<BlockPos> deferredComparatorPositions = new ArrayList<>(16);
+    private final List<BlockPos> deferredHaloContainerPositions = new ArrayList<>(8);
     // Containers newly placed or externally edited inside the region whose items should sync on next tick.
     private final Map<BlockPos, Boolean> pendingContainerSyncs = new LinkedHashMap<>();
     private final Map<BlockPos, String> lastSyncedContainerDigest = new HashMap<>();
@@ -1218,6 +1220,139 @@ public final class RegionEngine {
                 NativeTickBridge.nativeSetFastWire(handle, enabled);
             }
         });
+    }
+
+    public boolean isPulseStretch() {
+        return pulseStretch;
+    }
+
+    public void setPulseStretch(boolean enabled) {
+        this.pulseStretch = enabled;
+        withNativeLock(() -> {
+            if (handle != 0) {
+                NativeTickBridge.nativeSetPulseStretch(handle, enabled);
+            }
+        });
+    }
+
+    /** Inject an item entity (e.g. handed off from an adjacent region) directly into native physics. */
+    public void injectNativeItem(
+            String itemId,
+            int count,
+            double wx, double wy, double wz,
+            double vx, double vy, double vz,
+            int pickupDelay,
+            int age,
+            boolean onGround
+    ) {
+        withNativeLock(() -> {
+            if (handle != 0) {
+                NativeTickBridge.nativeAddItem(
+                        handle,
+                        itemId,
+                        count,
+                        wx - originX,
+                        wy - originY,
+                        wz - originZ,
+                        vx, vy, vz,
+                        pickupDelay,
+                        age,
+                        onGround
+                );
+            }
+        });
+    }
+
+    /** Seamlessly adopt an incoming vanilla ItemEntity or AbstractMinecart crossing into this region. */
+    public boolean adoptIncomingEntity(ServerLevel level, Entity ent) {
+        if (closed || handle == 0 || ent == null || !ent.isAlive()) {
+            return false;
+        }
+        Vec3 pos = ent.position();
+        Vec3 v = ent.getDeltaMovement();
+        double lx = pos.x - originX;
+        double ly = pos.y - originY;
+        double lz = pos.z - originZ;
+        if (ent instanceof ItemEntity itemEnt) {
+            ItemStack stack = itemEnt.getItem();
+            if (stack.isEmpty()) {
+                return false;
+            }
+            String itemId = BuiltInRegistries.ITEM.getKey(stack.getItem()).toString();
+            withNativeLock(() -> {
+                if (handle != 0) {
+                    NativeTickBridge.nativeAddItem(
+                            handle,
+                            itemId,
+                            stack.getCount(),
+                            lx, ly, lz,
+                            v.x, v.y, v.z,
+                            0,
+                            itemEnt.getAge(),
+                            itemEnt.onGround()
+                    );
+                }
+            });
+            itemEnt.discard();
+            return true;
+        }
+        if (ent instanceof AbstractMinecart cart) {
+            String kind = BuiltInRegistries.ENTITY_TYPE.getKey(cart.getType()).toString();
+            List<Integer> scBuf = new ArrayList<>();
+            List<String> cartItems = new ArrayList<>();
+            if (cart instanceof AbstractMinecartContainer cont) {
+                for (int s = 0; s < cont.getContainerSize(); s++) {
+                    ItemStack st = cont.getItem(s);
+                    if (!st.isEmpty()) {
+                        scBuf.add(s);
+                        scBuf.add(st.getCount());
+                        cartItems.add(BuiltInRegistries.ITEM.getKey(st.getItem()).toString());
+                    }
+                }
+            }
+            List<String> passengerKinds = new ArrayList<>();
+            for (Entity rider : cart.getPassengers()) {
+                passengerKinds.add(BuiltInRegistries.ENTITY_TYPE.getKey(rider.getType()).toString());
+            }
+            final int fFuel = (cart instanceof MinecartFurnace fc) ? ((MinecartFurnaceAccessor) fc).nucleation$getFuel() : 0;
+            final double fPushX = (cart instanceof MinecartFurnace fc) ? fc.push.x : 0.0;
+            final double fPushZ = (cart instanceof MinecartFurnace fc) ? fc.push.z : 0.0;
+            int[] scArr = new int[scBuf.size()];
+            for (int k = 0; k < scBuf.size(); k++) {
+                scArr[k] = scBuf.get(k);
+            }
+            double vx = Math.abs(v.x) < 1e-4 ? 0.0 : v.x;
+            double vy = (cart.onGround() || Math.abs(v.y) < 0.08) ? 0.0 : v.y;
+            double vz = Math.abs(v.z) < 1e-4 ? 0.0 : v.z;
+            final int[] nidOut = new int[] { -1 };
+            withNativeLock(() -> {
+                if (handle != 0) {
+                    nidOut[0] = NativeTickBridge.nativeAddMinecart(
+                            handle,
+                            kind,
+                            lx, ly, lz,
+                            vx, vy, vz,
+                            cart.getYRot(),
+                            cart.isNoGravity(),
+                            cart.onGround(),
+                            fFuel, fPushX, fPushZ,
+                            scArr,
+                            cartItems.toArray(String[]::new),
+                            passengerKinds.toArray(String[]::new)
+                    );
+                }
+            });
+            if (nidOut[0] >= 0) {
+                nativeEntityToUuid.put(nidOut[0], cart.getUUID());
+                ownedEntityUuids.add(cart.getUUID());
+                for (Entity rider : cart.getPassengers()) {
+                    ownedEntityUuids.add(rider.getUUID());
+                }
+                hasOwnedEntities = true;
+                return true;
+            }
+        }
+        return false;
     }
 
     public boolean isAutocompileEnabled() {
@@ -2444,6 +2579,14 @@ public final class RegionEngine {
                 applyDirectBufferToLevel(level, true);
             }
             syncNativeEntitiesToLevel(level);
+            // Hand back any live native item entities to vanilla ServerLevel before destroying native handle.
+            final String[][] remainingItems = new String[1][];
+            withNativeLock(() -> {
+                if (handle != 0) {
+                    remainingItems[0] = NativeTickBridge.nativeExportAllItems(handle);
+                }
+            });
+            spawnHandedOffItems(level, remainingItems[0]);
             ownedEntityUuids.clear();
             nativeEntityToUuid.clear();
             if (pending != null) {
@@ -3017,7 +3160,10 @@ public final class RegionEngine {
                     }
                     be.setChanged();
                     lastSyncedContainerDigest.remove(wp.immutable());
-                    if (lx == 0 || lx == sizeX - 1 || ly == 0 || ly == sizeY - 1 || lz == 0 || lz == sizeZ - 1) {
+                    if (!box.isInside(wp)) {
+                        deferredHaloContainerPositions.add(wp.immutable());
+                        deferredComparatorPositions.add(wp.immutable());
+                    } else if (lx == 0 || lx == sizeX - 1 || ly == 0 || ly == sizeY - 1 || lz == 0 || lz == sizeZ - 1) {
                         deferredComparatorPositions.add(wp.immutable());
                     }
                 }
@@ -3031,10 +3177,121 @@ public final class RegionEngine {
         if (mapSyncer.hasOverlappingMaps()) {
             mapSyncer.flushDirtyPixels(level);
         }
-        if (!nativeEntityToUuid.isEmpty() && (ticksRun > 0 || ignoreBudget)) {
-            syncNativeEntitiesToLevel(level);
+        if (ticksRun > 0 || ignoreBudget) {
+            drainAndHandOffExitedEntities(level);
+            if (!nativeEntityToUuid.isEmpty()) {
+                syncNativeEntitiesToLevel(level);
+            }
         }
         lastFlushNs = System.nanoTime() - t0;
+    }
+
+    private void spawnHandedOffItems(ServerLevel level, String[] specs) {
+        if (specs == null || specs.length == 0 || level == null) {
+            return;
+        }
+        for (String spec : specs) {
+            if (spec == null || spec.isEmpty()) {
+                continue;
+            }
+            String[] p = spec.split("\\|");
+            if (p.length < 10) {
+                continue;
+            }
+            try {
+                String itemId = p[0];
+                int count = Integer.parseInt(p[1]);
+                double wx = originX + Double.parseDouble(p[2]);
+                double wy = originY + Double.parseDouble(p[3]);
+                double wz = originZ + Double.parseDouble(p[4]);
+                double vx = Double.parseDouble(p[5]);
+                double vy = Double.parseDouble(p[6]);
+                double vz = Double.parseDouble(p[7]);
+                int age = Integer.parseInt(p[8]);
+                int pickupDelay = Integer.parseInt(p[9]);
+                NucleationRegionManager.handOffExitedItem(
+                        level, itemId, count, wx, wy, wz, vx, vy, vz, age, pickupDelay, this);
+            } catch (RuntimeException ignored) {
+            }
+        }
+    }
+
+    private void drainAndHandOffExitedEntities(ServerLevel level) {
+        if (closed || handle == 0 || level == null) {
+            return;
+        }
+        final String[][] exitedItems = new String[1][];
+        final String[][] exitedCarts = new String[1][];
+        withNativeLock(() -> {
+            if (handle != 0) {
+                exitedItems[0] = NativeTickBridge.nativeDrainExitedItems(handle);
+                if (!nativeEntityToUuid.isEmpty()) {
+                    exitedCarts[0] = NativeTickBridge.nativeDrainExitedMinecarts(handle);
+                }
+            }
+        });
+        spawnHandedOffItems(level, exitedItems[0]);
+
+        String[] carts = exitedCarts[0];
+        if (carts == null || carts.length == 0) {
+            return;
+        }
+        for (String spec : carts) {
+            if (spec == null || spec.isEmpty()) {
+                continue;
+            }
+            String[] p = spec.split("\\|", -1);
+            if (p.length < 9) {
+                continue;
+            }
+            try {
+                int nid = Integer.parseInt(p[0]);
+                double wx = originX + Double.parseDouble(p[1]);
+                double wy = originY + Double.parseDouble(p[2]);
+                double wz = originZ + Double.parseDouble(p[3]);
+                double vx = Double.parseDouble(p[4]);
+                double vy = Double.parseDouble(p[5]);
+                double vz = Double.parseDouble(p[6]);
+                float yaw = Float.parseFloat(p[7]);
+                String invSpec = p[8];
+                UUID uuid = nativeEntityToUuid.remove(nid);
+                if (uuid == null) {
+                    continue;
+                }
+                ownedEntityUuids.remove(uuid);
+                Entity ent = level.getEntity(uuid);
+                if (ent != null && ent.isAlive()) {
+                    for (Entity rider : ent.getPassengers()) {
+                        ownedEntityUuids.remove(rider.getUUID());
+                    }
+                    if (Double.isFinite(wx) && Double.isFinite(wy) && Double.isFinite(wz)) {
+                        ent.setPos(wx, wy, wz);
+                    }
+                    if (Double.isFinite(vx) && Double.isFinite(vy) && Double.isFinite(vz)) {
+                        ent.setDeltaMovement(vx, vy, vz);
+                    }
+                    if (Float.isFinite(yaw)) {
+                        ent.setYRot(yaw);
+                    }
+                    if (ent instanceof AbstractMinecartContainer cont && !invSpec.isEmpty()) {
+                        cont.clearContent();
+                        for (String entry : invSpec.split(",")) {
+                            String[] sc = entry.split(":", 3);
+                            if (sc.length == 3) {
+                                int slot = Integer.parseInt(sc[0]);
+                                int cnt = Integer.parseInt(sc[1]);
+                                Item item = BuiltInRegistries.ITEM.getOptional(Identifier.parse(sc[2])).orElse(null);
+                                if (item != null && slot >= 0 && slot < cont.getContainerSize()) {
+                                    cont.setItem(slot, new ItemStack(item, Math.min(64, cnt)));
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (RuntimeException ignored) {
+            }
+        }
+        hasOwnedEntities = !ownedEntityUuids.isEmpty();
     }
 
     private void syncNativeEntitiesToLevel(ServerLevel level) {
@@ -3170,15 +3427,18 @@ public final class RegionEngine {
     private void dispatchDeferredBoundaryUpdates(ServerLevel level) {
         int bCount = deferredBoundaryPositions.size();
         int cCount = deferredComparatorPositions.size();
-        if (bCount == 0 && cCount == 0) {
+        int hCount = deferredHaloContainerPositions.size();
+        if (bCount == 0 && cCount == 0 && hCount == 0) {
             return;
         }
         BlockPos[] bPos = bCount > 0 ? deferredBoundaryPositions.toArray(new BlockPos[0]) : null;
         BlockState[] bStates = bCount > 0 ? deferredBoundaryStates.toArray(new BlockState[0]) : null;
         BlockPos[] cPos = cCount > 0 ? deferredComparatorPositions.toArray(new BlockPos[0]) : null;
+        BlockPos[] hPos = hCount > 0 ? deferredHaloContainerPositions.toArray(new BlockPos[0]) : null;
         deferredBoundaryPositions.clear();
         deferredBoundaryStates.clear();
         deferredComparatorPositions.clear();
+        deferredHaloContainerPositions.clear();
 
         BlockPos.MutableBlockPos outsidePos = new BlockPos.MutableBlockPos();
         if (bPos != null) {
@@ -3222,6 +3482,11 @@ public final class RegionEngine {
                         }
                     }
                 }
+            }
+        }
+        if (hPos != null) {
+            for (int i = 0; i < hPos.length; i++) {
+                NucleationRegionManager.onRegionContainerChanged(level, hPos[i], this);
             }
         }
     }

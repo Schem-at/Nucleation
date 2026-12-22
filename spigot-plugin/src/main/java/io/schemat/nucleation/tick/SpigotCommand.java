@@ -37,7 +37,7 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
             "bind", "rebind", "unbind", "status", "list", "regions", "rate", "warp", "stop", "step",
             "pause", "resume", "save", "checkpoint", "rewind", "reset", "use",
             "visual", "sync", "flush", "budget", "shader", "probe", "scope", "fuzz",
-            "hud", "jit", "fastwire", "autocompile", "keeploaded", "help"
+            "hud", "jit", "fastwire", "stretch", "autocompile", "keeploaded", "help"
     );
 
     private final NucleationSpigotPlugin plugin;
@@ -84,6 +84,7 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
                 case "hud" -> cmdHud(sender, arg(args, 1));
                 case "jit" -> cmdBoolFlag(sender, "Turbo mode", args, (r, v) -> r.setJitEnabled(v));
                 case "fastwire" -> cmdBoolFlag(sender, "Fast-wire", args, (r, v) -> r.setFastWire(v));
+                case "stretch" -> cmdBoolFlag(sender, "Boundary pulse-stretching", args, (r, v) -> r.setPulseStretch(v));
                 case "autocompile" -> cmdBoolFlag(sender, "Auto-optimize", args, (r, v) -> r.setAutocompile(v));
                 case "keeploaded" -> cmdBoolFlag(sender, "Chunk keep-loaded", args, (r, v) -> r.setKeepLoaded(v));
                 default -> {
@@ -121,7 +122,8 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
         s.sendMessage(ChatColor.GRAY + "  /nuc shader <field|frame|grid|corners|activity|off|pack>");
         s.sendMessage(ChatColor.GRAY + "  /nuc probe [wand|add <label>|list|remove <ch>|clear] - Unlimited signal probes");
         s.sendMessage(ChatColor.GRAY + "  /nuc scope [off|export|trigger <ch> <rising|falling|gt|lt|eq>|arm]");
-        s.sendMessage(ChatColor.GRAY + "  /nuc fuzz <seeds N|locationality WxHxL|spam csv|replay seed>");
+        s.sendMessage(ChatColor.GRAY + "  /nuc fuzz <quick|seeds N|locationality WxHxL|spam csv|replay seed> [door|storage|shulker|farm]");
+        s.sendMessage(ChatColor.GRAY + "  /nuc stretch [true|false] [region]     - Stretch fast (>20 TPS) boundary pulses onto vanilla buses");
         s.sendMessage(ChatColor.GRAY + "  /nuc hud                               - Toggle live ActionBar status");
         return true;
     }
@@ -897,12 +899,16 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
     }
 
     private boolean cmdFuzz(CommandSender s, String[] args) {
-        if (args.length < 3) {
-            s.sendMessage(ChatColor.RED + "Usage: /nuc fuzz <seeds N|locationality WxHxL|spam csv|replay seed> [preset] [region]");
+        if (args.length < 2) {
+            s.sendMessage(ChatColor.RED + "Usage: /nuc fuzz <quick|seeds N|locationality WxHxL|spam csv|replay seed> [door|storage|shulker|farm] [region]");
             return true;
         }
         String mode = args[1].toLowerCase(Locale.ROOT);
         if ("replay".equals(mode)) {
+            if (args.length < 3) {
+                s.sendMessage(ChatColor.RED + "Usage: /nuc fuzz replay <seed> [region]");
+                return true;
+            }
             long seed = Long.parseLong(args[2]);
             SpigotRegionEngine r = resolve(s, arg(args, 3));
             if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
@@ -913,33 +919,43 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
         }
         int seeds = 1, ox = 1, oy = 1, oz = 1;
         int[] spam = new int[0];
-        if ("seeds".equals(mode)) {
+        boolean stopFirst = false;
+        int presetIdx = 3;
+        if ("quick".equals(mode)) {
+            seeds = 64;
+            stopFirst = true;
+            presetIdx = 2;
+        } else if ("seeds".equals(mode)) {
+            if (args.length < 3) { s.sendMessage(ChatColor.RED + "Usage: /nuc fuzz seeds <count> [preset] [region]"); return true; }
             seeds = Math.max(1, Integer.parseInt(args[2]));
         } else if ("locationality".equals(mode)) {
+            if (args.length < 3) { s.sendMessage(ChatColor.RED + "Usage: /nuc fuzz locationality <WxHxL> [preset] [region]"); return true; }
             String[] g = args[2].toLowerCase(Locale.ROOT).split("x");
             if (g.length != 3) { s.sendMessage(ChatColor.RED + "Grid must be WxHxL (e.g. 4x1x4)."); return true; }
             ox = Math.max(1, Integer.parseInt(g[0]));
             oy = Math.max(1, Integer.parseInt(g[1]));
             oz = Math.max(1, Integer.parseInt(g[2]));
         } else if ("spam".equals(mode)) {
+            if (args.length < 3) { s.sendMessage(ChatColor.RED + "Usage: /nuc fuzz spam <delaysCsv> [preset] [region]"); return true; }
             String[] d = args[2].split(",");
             spam = new int[d.length];
             for (int i = 0; i < d.length; i++) spam[i] = Math.max(1, Integer.parseInt(d[i].trim()));
         } else {
-            s.sendMessage(ChatColor.RED + "Unknown fuzz mode '" + mode + "'. Valid: seeds, locationality, spam, replay.");
+            s.sendMessage(ChatColor.RED + "Unknown fuzz mode '" + mode + "'. Valid: quick, seeds, locationality, spam, replay.");
             return true;
         }
         String preset = "door";
-        String regName = arg(args, 3);
-        if ("door".equalsIgnoreCase(regName) || "storage".equalsIgnoreCase(regName)) {
+        String regName = arg(args, presetIdx);
+        if (regName != null && ("door".equalsIgnoreCase(regName) || "storage".equalsIgnoreCase(regName)
+                || "shulker".equalsIgnoreCase(regName) || "farm".equalsIgnoreCase(regName))) {
             preset = regName.toLowerCase(Locale.ROOT);
-            regName = arg(args, 4);
+            regName = arg(args, presetIdx + 1);
         }
         SpigotRegionEngine r = resolve(s, regName);
         if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
-        int uses = "storage".equals(preset) ? 1 : 2;
+        int uses = ("storage".equals(preset) || "shulker".equals(preset) || "farm".equals(preset)) ? 1 : 2;
         final String finalPreset = preset;
-        r.startAsyncFuzz(preset, seeds, 0L, ox, oy, oz, spam, uses, 40L, 120L, false, asPlayer(s), obj -> {
+        r.startAsyncFuzz(preset, seeds, 0L, ox, oy, oz, spam, uses, 40L, 120L, stopFirst, asPlayer(s), obj -> {
             int total = obj.has("totalRuns") ? obj.get("totalRuns").getAsInt() : 0;
             int passed = obj.has("passed") ? obj.get("passed").getAsInt() : 0;
             int failed = obj.has("failed") ? obj.get("failed").getAsInt() : 0;
@@ -1028,10 +1044,10 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
                 case "shader" -> prefixFilter(List.of("field", "frame", "grid", "corners", "activity", "off", "pack"), args[1]);
                 case "probe" -> prefixFilter(List.of("wand", "add", "list", "remove", "clear"), args[1]);
                 case "scope" -> prefixFilter(List.of("off", "trigger", "arm", "export"), args[1]);
-                case "fuzz" -> prefixFilter(List.of("seeds", "locationality", "spam", "replay"), args[1]);
+                case "fuzz" -> prefixFilter(List.of("quick", "seeds", "locationality", "spam", "replay"), args[1]);
                 case "rate" -> prefixFilter(List.of("0.1", "0.25", "0.5", "1", "10", "100"), args[1]);
                 case "warp" -> prefixFilter(List.of("idle", "100", "1000", "10000"), args[1]);
-                case "jit", "fastwire", "autocompile", "keeploaded", "hud" -> prefixFilter(List.of("true", "false"), args[1]);
+                case "jit", "fastwire", "stretch", "autocompile", "keeploaded", "hud" -> prefixFilter(List.of("true", "false"), args[1]);
                 default -> prefixFilter(SpigotRegionManager.names(), args[1]);
             };
         }

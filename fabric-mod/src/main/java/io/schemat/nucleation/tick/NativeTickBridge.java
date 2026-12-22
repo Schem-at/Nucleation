@@ -358,4 +358,16 @@ public final class NativeTickBridge {
             long ticks,
             boolean stopFirst
     );
+
+    /** Enable/disable outgoing boundary pulse stretching for fast (>20 TPS) regions. */
+    public static native void nativeSetPulseStretch(long handle, boolean enabled);
+
+    /** Drain item entities that exited the region bounds ("itemId|count|lx|ly|lz|vx|vy|vz|age|pickupDelay"). */
+    public static native String[] nativeDrainExitedItems(long handle);
+
+    /** Export all live native item entities (for unbind handoff back to vanilla). */
+    public static native String[] nativeExportAllItems(long handle);
+
+    /** Drain minecarts that rolled outside the region bounds ("id|lx|ly|lz|vx|vy|vz|yaw|slot:count:itemId,..."). */
+    public static native String[] nativeDrainExitedMinecarts(long handle);
 }

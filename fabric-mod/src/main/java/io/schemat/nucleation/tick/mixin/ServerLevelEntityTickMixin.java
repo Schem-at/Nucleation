@@ -28,6 +28,10 @@ public abstract class ServerLevelEntityTickMixin {
         if (!(entity instanceof Player) && NucleationRegionManager.shouldDiscardForeignEntity(self, entity)) {
             entity.discard();
             ci.cancel();
+            return;
+        }
+        if (!(entity instanceof Player) && NucleationRegionManager.tryAdoptIncomingEntity(self, entity)) {
+            ci.cancel();
         }
     }
 }

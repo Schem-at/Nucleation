@@ -2105,7 +2105,7 @@ impl<'a> Parser<'a> {
                     _ => false,
                 };
                 if !matches!(data_version, Some(4189..)) || !time_ok {
-                    return Err(refuse("requires an awake/dormant linked heart with fixed day time in 1.21.4+"));
+                    return Err(refuse("requires fixed Overworld night (or dormant linked heart with fixed day time) in 1.21.4+"));
                 }
                 let uuid = heart_uuids.remove(&pos).ok_or_else(|| refuse("heart has no creaking UUID"))?;
                 let (ordinal, home) = links.remove(&uuid).ok_or_else(|| {

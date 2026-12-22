@@ -647,7 +647,7 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeAd
                     return -1;
                 }
             };
-            for (idx, pair) in sc.chunks_exact(2).enumerate() {
+            for (idx, pair) in sc.as_chunks::<2>().0.iter().enumerate() {
                 if let Some(raw_item) = ids.get(idx) {
                     let (item_id, contents) = engine::decode_item_spec(raw_item);
                     stacks.push(ItemStack {
@@ -1447,4 +1447,99 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeRu
     };
     let json = snap.run_fuzz_json(&req);
     env.new_string(json).unwrap_or_default()
+}
+
+/// Enable or disable outgoing boundary pulse stretching for fast (`> 20 TPS`) regions.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeSetPulseStretch<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    enabled: jboolean,
+) {
+    if handle == 0 {
+        return;
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    engine.set_pulse_stretch(enabled == JNI_TRUE);
+}
+
+fn vec_string_to_java_array<'local>(
+    env: &mut JNIEnv<'local>,
+    items: &[String],
+) -> jni::sys::jobjectArray {
+    let Ok(str_cls) = env.find_class("java/lang/String") else {
+        return std::ptr::null_mut();
+    };
+    let Ok(arr) = env.new_object_array(items.len() as i32, str_cls, jni::objects::JObject::null()) else {
+        return std::ptr::null_mut();
+    };
+    for (i, s) in items.iter().enumerate() {
+        if let Ok(js) = env.new_string(s) {
+            let _ = env.set_object_array_element(&arr, i as i32, js);
+        }
+    }
+    arr.into_raw()
+}
+
+/// Drain item entities that exited the region bounds as `"itemId|count|lx|ly|lz|vx|vy|vz|age|pickupDelay"`.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeDrainExitedItems<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> jni::sys::jobjectArray {
+    if handle == 0 {
+        return std::ptr::null_mut();
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    let items = engine.drain_exited_items();
+    if items.is_empty() {
+        return std::ptr::null_mut();
+    }
+    vec_string_to_java_array(&mut env, &items)
+}
+
+/// Export all live native item entities (for unbind handoff back to vanilla).
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeExportAllItems<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> jni::sys::jobjectArray {
+    if handle == 0 {
+        return std::ptr::null_mut();
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    let items = engine.export_all_items();
+    if items.is_empty() {
+        return std::ptr::null_mut();
+    }
+    vec_string_to_java_array(&mut env, &items)
+}
+
+/// Drain minecarts that rolled outside the region bounds as `"id|lx|ly|lz|vx|vy|vz|yaw|slot:count:itemId,..."`.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeDrainExitedMinecarts<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> jni::sys::jobjectArray {
+    if handle == 0 {
+        return std::ptr::null_mut();
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    let carts = engine.drain_exited_minecarts();
+    if carts.is_empty() {
+        return std::ptr::null_mut();
+    }
+    vec_string_to_java_array(&mut env, &carts)
 }

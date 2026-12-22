@@ -51,7 +51,175 @@ fn supported_parked_boat(body: &crate::structure::SpawnedBody, motion: [f64; 3])
         && (tether_residue || free_root_at_rest)
 }
 
+/// An item entity that crossed outside `world.sim_bounds()` and should be
+/// handed off back to the host server (or an adjacent region).
+#[derive(Debug, Clone)]
+pub struct ExitedItem {
+    /// Namespaced item identifier (e.g. `minecraft:diamond`).
+    pub item_id: String,
+    /// Stack size (`1..=64`).
+    pub count: u8,
+    /// Region-local feet position `[x, y, z]`.
+    pub pos: [f64; 3],
+    /// Velocity `[vx, vy, vz]` in blocks per tick.
+    pub vel: [f64; 3],
+    /// Item age in ticks.
+    pub age: u32,
+    /// Remaining pickup delay in ticks.
+    pub pickup_delay: u32,
+    /// Nested container contents (for dropped shulker boxes).
+    pub contents: Vec<crate::inventory::ItemStack>,
+}
+
+/// A minecart that crossed outside `world.sim_bounds()` and should be released
+/// back to vanilla physics (or adopted by an adjacent region).
+#[derive(Debug, Clone)]
+pub struct ExitedMinecart {
+    /// Native simulation entity id.
+    pub id: u32,
+    /// Namespaced minecart entity id (e.g. `minecraft:chest_minecart`).
+    pub kind: String,
+    /// Region-local feet position `[x, y, z]`.
+    pub pos: [f64; 3],
+    /// Velocity `[vx, vy, vz]` in blocks per tick.
+    pub vel: [f64; 3],
+    /// Polar yaw angle in degrees.
+    pub yaw: f64,
+    /// Container inventory stacks for chest/hopper minecarts.
+    pub inventory: Vec<crate::inventory::ItemStack>,
+}
+
 impl Simulation {
+    /// Drain all live item entities whose position has crossed outside
+    /// `self.world.sim_bounds()`, removing them from the simulation so the host
+    /// world (or an adjacent region) can seamlessly take ownership.
+    pub fn take_exited_item_entities(&mut self) -> Vec<ExitedItem> {
+        let Some(bounds) = self.world.sim_bounds() else {
+            return Vec::new();
+        };
+        if self.item_entities.items.is_empty() {
+            return Vec::new();
+        }
+        let min_x = f64::from(bounds.min.x);
+        let max_x = f64::from(bounds.max.x + 1);
+        let min_y = f64::from(bounds.min.y);
+        let max_y = f64::from(bounds.max.y + 1);
+        let min_z = f64::from(bounds.min.z);
+        let max_z = f64::from(bounds.max.z + 1);
+
+        let mut exited = Vec::new();
+        let mut keep = Vec::with_capacity(self.item_entities.items.len());
+        let old = std::mem::take(&mut self.item_entities.items);
+        for item in old {
+            if item.removed {
+                continue;
+            }
+            let outside = item.pos[0] < min_x
+                || item.pos[0] >= max_x
+                || item.pos[1] < min_y
+                || item.pos[1] >= max_y
+                || item.pos[2] < min_z
+                || item.pos[2] >= max_z;
+            if outside {
+                let contents = self.item_entities.contents.remove(&item.id).unwrap_or_default();
+                self.item_entities.rest_phase.remove(&item.id);
+                exited.push(ExitedItem {
+                    item_id: item.item.0,
+                    count: item.item.1,
+                    pos: item.pos,
+                    vel: item.vel,
+                    age: item.age,
+                    pickup_delay: item.pickup_delay,
+                    contents,
+                });
+            } else {
+                keep.push(item);
+            }
+        }
+        self.item_entities.items = keep;
+        exited
+    }
+
+    /// Export all live item entities (e.g. when unbinding a region so items
+    /// return cleanly to vanilla `ServerLevel`).
+    pub fn export_all_item_entities(&self) -> Vec<ExitedItem> {
+        self.item_entities
+            .items
+            .iter()
+            .filter(|i| !i.removed)
+            .map(|item| ExitedItem {
+                item_id: item.item.0.clone(),
+                count: item.item.1,
+                pos: item.pos,
+                vel: item.vel,
+                age: item.age,
+                pickup_delay: item.pickup_delay,
+                contents: self
+                    .item_entities
+                    .contents
+                    .get(&item.id)
+                    .cloned()
+                    .unwrap_or_default(),
+            })
+            .collect()
+    }
+
+    /// Drain all live minecarts whose position has crossed outside
+    /// `self.world.sim_bounds()`, marking them removed and stripping their
+    /// collision obstacle mirror so the host server can resume vanilla rail
+    /// physics seamlessly.
+    pub fn take_exited_minecarts(&mut self) -> Vec<ExitedMinecart> {
+        let Some(bounds) = self.world.sim_bounds() else {
+            return Vec::new();
+        };
+        if self.minecarts.is_empty() {
+            return Vec::new();
+        }
+        let min_x = f64::from(bounds.min.x);
+        let max_x = f64::from(bounds.max.x + 1);
+        let min_y = f64::from(bounds.min.y);
+        let max_y = f64::from(bounds.max.y + 1);
+        let min_z = f64::from(bounds.min.z);
+        let max_z = f64::from(bounds.max.z + 1);
+
+        let mut exited = Vec::new();
+        let mut exited_ids = Vec::new();
+        for cart in &mut self.minecarts {
+            if cart.removed {
+                continue;
+            }
+            let outside = cart.pos[0] < min_x
+                || cart.pos[0] >= max_x
+                || cart.pos[1] < min_y
+                || cart.pos[1] >= max_y
+                || cart.pos[2] < min_z
+                || cart.pos[2] >= max_z;
+            if outside {
+                cart.removed = true;
+                exited_ids.push(cart.id);
+                exited.push(ExitedMinecart {
+                    id: cart.id,
+                    kind: cart.kind.clone(),
+                    pos: cart.pos,
+                    vel: cart.vel,
+                    yaw: cart.yaw,
+                    inventory: cart
+                        .inventory
+                        .as_ref()
+                        .map(|inv| inv.stacks.clone())
+                        .unwrap_or_default(),
+                });
+            }
+        }
+        if !exited_ids.is_empty() {
+            self.minecarts.retain(|c| !c.removed);
+            self.item_entities
+                .others
+                .retain(|b| !exited_ids.contains(&b.id));
+        }
+        exited
+    }
+
     /// Spawn an item entity with the id a capture recorded for it — the id
     /// feeds vanilla's rest-flush phase, so conformance runs must match it.
     pub fn spawn_item_with_id(

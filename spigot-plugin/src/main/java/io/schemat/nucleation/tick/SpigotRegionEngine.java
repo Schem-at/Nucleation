@@ -129,6 +129,7 @@ public final class SpigotRegionEngine {
     private volatile boolean paused = false;
     private volatile boolean jitEnabled = true;
     private volatile boolean fastWire = false;
+    private volatile boolean pulseStretch = false;
     private volatile boolean autocompile = true;
     private volatile boolean keepLoaded = false;
     private volatile boolean hasCheckpoint = false;
@@ -566,6 +567,11 @@ public final class SpigotRegionEngine {
     public boolean isPaused() { return paused; }
     public boolean isJitEnabled() { return jitEnabled; }
     public boolean isFastWire() { return fastWire; }
+    public boolean isPulseStretch() { return pulseStretch; }
+    public void setPulseStretch(boolean enabled) {
+        this.pulseStretch = enabled;
+        withNativeLock(() -> { if (handle != 0) NativeTickBridge.nativeSetPulseStretch(handle, enabled); });
+    }
     public boolean isAutocompileEnabled() { return autocompile; }
     public boolean isKeepLoaded() { return keepLoaded; }
     public boolean hasCheckpoint() { return hasCheckpoint; }
@@ -1742,10 +1748,78 @@ public final class SpigotRegionEngine {
         if (mapSyncer.hasOverlappingMaps()) {
             mapSyncer.flushDirtyPixels(world);
         }
-        if (!nativeEntityToUuid.isEmpty() && (ticksRun > 0 || ignoreBudget)) {
-            syncNativeEntitiesToWorld(world);
+        if (ticksRun > 0 || ignoreBudget) {
+            drainAndHandOffExitedEntities(world);
+            if (!nativeEntityToUuid.isEmpty()) {
+                syncNativeEntitiesToWorld(world);
+            }
         }
         lastFlushNs = System.nanoTime() - t0;
+    }
+
+    private void drainAndHandOffExitedEntities(World world) {
+        if (closed || handle == 0 || world == null) return;
+        final String[][] exitedItems = new String[1][];
+        final String[][] exitedCarts = new String[1][];
+        withNativeLock(() -> {
+            if (handle != 0) {
+                exitedItems[0] = NativeTickBridge.nativeDrainExitedItems(handle);
+                if (!nativeEntityToUuid.isEmpty()) {
+                    exitedCarts[0] = NativeTickBridge.nativeDrainExitedMinecarts(handle);
+                }
+            }
+        });
+        if (exitedItems[0] != null) {
+            for (String spec : exitedItems[0]) {
+                if (spec == null || spec.isEmpty()) continue;
+                String[] p = spec.split("\\|");
+                if (p.length < 10) continue;
+                try {
+                    String itemId = p[0];
+                    int count = Integer.parseInt(p[1]);
+                    double wx = originX + Double.parseDouble(p[2]);
+                    double wy = originY + Double.parseDouble(p[3]);
+                    double wz = originZ + Double.parseDouble(p[4]);
+                    double vx = Double.parseDouble(p[5]);
+                    double vy = Double.parseDouble(p[6]);
+                    double vz = Double.parseDouble(p[7]);
+                    int pickupDelay = Integer.parseInt(p[9]);
+                    Material mat = Material.matchMaterial(itemId);
+                    if (mat != null && count > 0) {
+                        org.bukkit.entity.Item dropped = world.dropItem(
+                                new Location(world, wx, wy, wz),
+                                new ItemStack(mat, Math.min(64, count)));
+                        dropped.setVelocity(new Vector(vx, vy, vz));
+                        dropped.setPickupDelay(Math.max(0, pickupDelay));
+                    }
+                } catch (RuntimeException ignored) {}
+            }
+        }
+        if (exitedCarts[0] != null) {
+            for (String spec : exitedCarts[0]) {
+                if (spec == null || spec.isEmpty()) continue;
+                String[] p = spec.split("\\|", -1);
+                if (p.length < 9) continue;
+                try {
+                    int nid = Integer.parseInt(p[0]);
+                    double wx = originX + Double.parseDouble(p[1]);
+                    double wy = originY + Double.parseDouble(p[2]);
+                    double wz = originZ + Double.parseDouble(p[3]);
+                    double vx = Double.parseDouble(p[4]);
+                    double vy = Double.parseDouble(p[5]);
+                    double vz = Double.parseDouble(p[6]);
+                    float yaw = Float.parseFloat(p[7]);
+                    UUID uuid = nativeEntityToUuid.remove(nid);
+                    if (uuid == null) continue;
+                    Entity ent = Bukkit.getEntity(uuid);
+                    if (ent != null && ent.isValid()) {
+                        ent.teleport(new Location(world, wx, wy, wz, yaw, 0f));
+                        ent.setVelocity(new Vector(vx, vy, vz));
+                    }
+                } catch (RuntimeException ignored) {}
+            }
+            hasOwnedEntities = !nativeEntityToUuid.isEmpty();
+        }
     }
 
     private void syncNativeEntitiesToWorld(World world) {
