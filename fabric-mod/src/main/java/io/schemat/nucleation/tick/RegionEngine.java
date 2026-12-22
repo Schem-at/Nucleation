@@ -42,6 +42,7 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.HoverEvent;
 import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.network.protocol.game.ClientboundBlockEntityDataPacket;
+import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.level.ChunkPos;
@@ -3623,7 +3624,10 @@ public final class RegionEngine {
                 if (!nativeEntityToUuid.isEmpty()) {
                     syncNativeEntitiesToLevel(level);
                 }
-                syncMovingPistonsToLevel(level);
+                syncMovingPistonsToLevel(level, (int) ticksRun);
+                if (ticksRun > 0 && !paused && rate <= 2.0) {
+                    G4mespeedBridge.onRegionSimTickAdvanced(level, this, (int) ticksRun);
+                }
                 lastEntitySyncTick = totalTicks;
             }
             lastFlushNs = System.nanoTime() - t0;
@@ -3809,7 +3813,10 @@ public final class RegionEngine {
             if (!nativeEntityToUuid.isEmpty()) {
                 syncNativeEntitiesToLevel(level);
             }
-            syncMovingPistonsToLevel(level);
+            syncMovingPistonsToLevel(level, (int) ticksRun);
+            if (ticksRun > 0 && !paused && rate <= 2.0) {
+                G4mespeedBridge.onRegionSimTickAdvanced(level, this, (int) ticksRun);
+            }
             lastEntitySyncTick = totalTicks;
         }
         lastFlushNs = System.nanoTime() - t0;
@@ -3823,7 +3830,7 @@ public final class RegionEngine {
      * Completely skipped during high-speed warps ({@code rate > 2x}) for zero
      * performance overhead.
      */
-    private void syncMovingPistonsToLevel(ServerLevel level) {
+    private void syncMovingPistonsToLevel(ServerLevel level, int ticksRun) {
         if (handle == 0 || activeWarp || (!paused && rate > 2.0)) {
             if (!mirroredMovingPistons.isEmpty()) {
                 mirroredMovingPistons.clear();
@@ -3845,7 +3852,12 @@ public final class RegionEngine {
         }
         Set<BlockPos> activeNow = new HashSet<>(packed.length / 8 * 2);
         ServerChunkCache chunkSource = level.getChunkSource();
-        boolean syncProgressUpdates = paused || rate < 1.0;
+        // When unpaused, the client's DeltaTracker is already locked to this
+        // region's exact TPS via ClientboundTickingStatePacket + GSServerSyncPacket,
+        // so we only send the initial BlockUpdate + BlockEntityData packet once
+        // per move and let the client glide 0.0 -> 0.5 -> 1.0 smoothly without stutter.
+        // When paused (single-stepping), sync explicit progress changes too.
+        boolean syncProgressUpdates = paused && ticksRun > 0;
 
         for (int i = 0; i + 7 < packed.length; i += 8) {
             int wx = originX + packed[i];
@@ -3910,11 +3922,21 @@ public final class RegionEngine {
                 chunk.setBlockEntity(pmbe);
             }
             if (isNew || syncProgressUpdates) {
-                ClientboundBlockEntityDataPacket pkt =
+                // CRITICAL: Send ClientboundBlockUpdatePacket(MOVING_PISTON) BEFORE
+                // ClientboundBlockEntityDataPacket so the client has already created
+                // the PistonMovingBlockEntity at `wp` (ChunkHolder.broadcastChanges
+                // otherwise flushes block updates *after* this method returns).
+                ClientboundBlockUpdatePacket blkPkt = isNew
+                        ? new ClientboundBlockUpdatePacket(wp, curState)
+                        : null;
+                ClientboundBlockEntityDataPacket bePkt =
                         ClientboundBlockEntityDataPacket.create(pmbe, BlockEntity::getUpdateTag);
-                if (pkt != null) {
+                if (bePkt != null) {
                     for (ServerPlayer sp : chunkSource.chunkMap.getPlayers(new ChunkPos(wx >> 4, wz >> 4), false)) {
-                        sp.connection.send(pkt);
+                        if (blkPkt != null) {
+                            sp.connection.send(blkPkt);
+                        }
+                        sp.connection.send(bePkt);
                     }
                 }
             }

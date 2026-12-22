@@ -12,6 +12,8 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.network.codec.StreamCodec;
 import net.minecraft.network.protocol.common.ClientboundCustomPayloadPacket;
 import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
+import net.minecraft.network.protocol.game.ClientboundTickingStatePacket;
+import net.minecraft.network.protocol.game.ClientboundTickingStepPacket;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
@@ -55,6 +57,7 @@ public final class G4mespeedBridge {
     private static final int CORE_UID = 1129271877; // 0x434F5245 ("CORE")
     private static final long CORE_UID_HIGH = ((long) CORE_UID) << 32;
     private static final long PACKET_TPS_HOTKEY = CORE_UID_HIGH | 1L;
+    private static final long PACKET_SERVER_SYNC = CORE_UID_HIGH | 3L;
     private static final long PACKET_CONNECTION = CORE_UID_HIGH | 10L;
     private static final long PACKET_SERVER_TPS = CORE_UID_HIGH | 11L;
 
@@ -74,6 +77,7 @@ public final class G4mespeedBridge {
 
     private static final Set<UUID> G4MESPEED_CLIENTS = ConcurrentHashMap.newKeySet();
     private static final Map<UUID, Float> LAST_SENT_REGION_TPS = new ConcurrentHashMap<>();
+    private static final Map<UUID, Long> LAST_SENT_CLIENT_TICK_STATE = new ConcurrentHashMap<>();
     private static final ThreadLocal<Boolean> SENDING_REGION_PACKET =
             ThreadLocal.withInitial(() -> Boolean.FALSE);
 
@@ -179,6 +183,7 @@ public final class G4mespeedBridge {
         if (uuid != null) {
             G4MESPEED_CLIENTS.remove(uuid);
             LAST_SENT_REGION_TPS.remove(uuid);
+            LAST_SENT_CLIENT_TICK_STATE.remove(uuid);
         }
     }
 
@@ -225,9 +230,10 @@ public final class G4mespeedBridge {
     }
 
     /**
-     * Suppresses G4mespeed's global {@code GSServerTpsPacket} (20.0 TPS) when a
-     * player is currently inside a Nucleation region so their G4mespeed TPS HUD
-     * stays smoothly locked to the region's TPS without flickering.
+     * Suppresses G4mespeed's global {@code GSServerTpsPacket} (20.0 TPS) and
+     * global 20-TPS {@code GSServerSyncPacket} when a player is currently inside
+     * a Nucleation region so their G4mespeed TPS HUD and {@code GSServerTickTimer}
+     * stay smoothly phase-locked to the region's own tick cadence.
      */
     public static boolean shouldSuppressGlobalTpsPacket(ServerPlayer player, CustomPacketPayload payload) {
         if (!G4MESPEED_SERVER_LOADED || isSendingRegionPacket() || player == null || payload == null) {
@@ -239,7 +245,8 @@ public final class G4mespeedBridge {
         if (!G4MESPEED_CLIENTS.contains(player.getUUID())) {
             return false;
         }
-        if (NucleationRegionManager.findForPlayer(player) == null) {
+        RegionEngine region = NucleationRegionManager.findForPlayer(player);
+        if (region == null) {
             return false;
         }
         Method getBuf = gsGetBufferMethod;
@@ -251,7 +258,17 @@ public final class G4mespeedBridge {
             Object res = getBuf.invoke(payload);
             if (res instanceof ByteBuf bb) {
                 copy = bb;
-                return bb.readableBytes() >= 8 && bb.getLong(bb.readerIndex()) == PACKET_SERVER_TPS;
+                if (bb.readableBytes() < 8) {
+                    return false;
+                }
+                long id = bb.getLong(bb.readerIndex());
+                if (id == PACKET_SERVER_TPS) {
+                    return true;
+                }
+                // Suppress global 20-TPS server sync pulses while the player is
+                // viewing a slow-mo / normal / paused region so G4mespeed's client
+                // DeltaTracker phase-locks to the region's own tick pulses instead.
+                return id == PACKET_SERVER_SYNC && (region.isPaused() || region.getRate() <= 2.0);
             }
         } catch (ReflectiveOperationException ignored) {
             return false;
@@ -360,6 +377,7 @@ public final class G4mespeedBridge {
         if (G4MESPEED_CLIENTS.contains(player.getUUID())) {
             sendRegionTpsPacket(player, display);
         }
+        syncClientTickState(player, region);
         String tpsStr = TPS_FMT.format(clampedTps);
         String rateStr = TPS_FMT.format(newRate);
         Component msg = Component.literal("⚡ ")
@@ -378,34 +396,90 @@ public final class G4mespeedBridge {
     }
 
     /**
-     * Per-server-tick hook keeping every G4mespeed client's TPS HUD synced with
-     * the Nucleation region they are standing in (and restoring 20 TPS on exit).
+     * Per-server-tick hook keeping every player's client tick timer (for smooth
+     * slow-mo piston interpolation & pause/step) and every G4mespeed client's
+     * TPS HUD synced with the Nucleation region they are standing in.
      */
     public static void onServerTick(MinecraftServer server) {
-        if (G4MESPEED_CLIENTS.isEmpty()) {
-            return;
-        }
         tickCounter++;
         boolean periodic = (tickCounter % 10L) == 0L;
-        for (UUID uuid : G4MESPEED_CLIENTS) {
-            ServerPlayer player = server.getPlayerList().getPlayer(uuid);
-            if (player == null) {
-                G4MESPEED_CLIENTS.remove(uuid);
-                LAST_SENT_REGION_TPS.remove(uuid);
-                continue;
-            }
+        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+            UUID uuid = player.getUUID();
             RegionEngine region = NucleationRegionManager.findForPlayer(player);
             if (region != null) {
-                float tps = computeDisplayTps(region);
-                Float prev = LAST_SENT_REGION_TPS.get(uuid);
-                if (periodic || prev == null || Math.abs(prev - tps) > 0.05f) {
-                    sendRegionTpsPacket(player, tps);
+                syncClientTickState(player, region);
+                if (G4MESPEED_CLIENTS.contains(uuid)) {
+                    float tps = computeDisplayTps(region);
+                    Float prev = LAST_SENT_REGION_TPS.get(uuid);
+                    if (periodic || prev == null || Math.abs(prev - tps) > 0.05f) {
+                        sendRegionTpsPacket(player, tps);
+                    }
                 }
-            } else if (LAST_SENT_REGION_TPS.remove(uuid) != null) {
-                // Player stepped outside all Nucleation regions: restore server TPS.
-                sendRawTpsPacket(player, 20.0f);
+            } else {
+                if (LAST_SENT_CLIENT_TICK_STATE.remove(uuid) != null) {
+                    sendClientTickStatePacket(player, 20.0f, false);
+                }
+                if (LAST_SENT_REGION_TPS.remove(uuid) != null && G4MESPEED_CLIENTS.contains(uuid)) {
+                    sendRawTpsPacket(player, 20.0f);
+                }
             }
         }
+    }
+
+    /**
+     * Called by {@link RegionEngine} right when a slow-mo / normal-speed region
+     * advances simulation ticks so G4mespeed clients inside the region receive
+     * a phase-locked {@code GSServerSyncPacket(1)} pulse on the exact sim beat.
+     */
+    public static void onRegionSimTickAdvanced(ServerLevel level, RegionEngine region, int ticksAdvanced) {
+        if (level == null || region == null || ticksAdvanced <= 0 || G4MESPEED_CLIENTS.isEmpty()) {
+            return;
+        }
+        if (region.isWarpActive() || region.getRate() > 2.0) {
+            return;
+        }
+        int interval = Math.max(1, Math.min(255, ticksAdvanced));
+        for (ServerPlayer player : level.players()) {
+            if (G4MESPEED_CLIENTS.contains(player.getUUID())
+                    && NucleationRegionManager.findForPlayer(player) == region) {
+                sendRawSyncPacket(player, interval);
+            }
+        }
+    }
+
+    private static void syncClientTickState(ServerPlayer player, RegionEngine region) {
+        boolean paused = region.isPaused();
+        double rate = region.getRate();
+        // Drive the client's DeltaTracker at the exact region TPS when in slow-mo,
+        // normal speed (<= 2x / 40 TPS), or paused so PistonMovingBlockEntity slides
+        // glide smoothly at 60-240 FPS. Above 2x (warp), keep client timer at 20 TPS
+        // while GSServerTpsPacket displays the full high-speed TPS on the HUD.
+        float targetClientTps = (!region.isWarpActive() && (paused || rate <= 2.0))
+                ? (float) Math.max(0.2, Math.min(40.0, rate * 20.0))
+                : 20.0f;
+        boolean frozen = !region.isWarpActive() && paused;
+        long encoded = ((long) Float.floatToRawIntBits(targetClientTps) << 1) | (frozen ? 1L : 0L);
+        Long prev = LAST_SENT_CLIENT_TICK_STATE.get(player.getUUID());
+        if (prev == null || prev != encoded) {
+            LAST_SENT_CLIENT_TICK_STATE.put(player.getUUID(), encoded);
+            sendClientTickStatePacket(player, targetClientTps, frozen);
+        }
+    }
+
+    private static void sendClientTickStatePacket(ServerPlayer player, float tickRate, boolean frozen) {
+        SENDING_REGION_PACKET.set(Boolean.TRUE);
+        try {
+            player.connection.send(new ClientboundTickingStatePacket(tickRate, frozen));
+        } finally {
+            SENDING_REGION_PACKET.set(Boolean.FALSE);
+        }
+    }
+
+    private static void sendRawSyncPacket(ServerPlayer player, int tickInterval) {
+        ByteBuf buf = Unpooled.buffer(9);
+        buf.writeLong(PACKET_SERVER_SYNC);
+        buf.writeByte(tickInterval & 0xFF);
+        sendRawPayload(player, buf);
     }
 
     private static float computeDisplayTps(RegionEngine region) {
@@ -550,6 +624,7 @@ public final class G4mespeedBridge {
         if (G4MESPEED_CLIENTS.contains(player.getUUID())) {
             sendRegionTpsPacket(player, computeDisplayTps(region));
         }
+        syncClientTickState(player, region);
         source.sendSuccess(() -> Component.literal("⚡ Region ")
                 .withStyle(ChatFormatting.GOLD)
                 .append(Component.literal(region.getName()).withStyle(ChatFormatting.AQUA))
@@ -565,8 +640,15 @@ public final class G4mespeedBridge {
         int n = Math.max(1, ticks);
         if (!region.isPaused()) {
             region.setPaused(true);
+            syncClientTickState(player, region);
         }
         RegionEngine.StepStats stats = region.stepWhilePaused(level, n);
+        int stepped = (int) Math.max(1L, Math.min(Integer.MAX_VALUE, stats.ticksRun()));
+        for (ServerPlayer sp : level.players()) {
+            if (NucleationRegionManager.findForPlayer(sp) == region) {
+                sp.connection.send(new ClientboundTickingStepPacket(stepped));
+            }
+        }
         source.sendSuccess(() -> Component.literal("⚡ Stepped ")
                 .withStyle(ChatFormatting.GOLD)
                 .append(Component.literal(region.getName()).withStyle(ChatFormatting.AQUA))
