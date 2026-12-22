@@ -3343,6 +3343,10 @@ name = "mc-lab"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "cranelift-codegen",
+ "cranelift-frontend",
+ "cranelift-jit",
+ "cranelift-module",
  "mc-tick",
  "pollster",
  "serde",
