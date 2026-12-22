@@ -42,7 +42,6 @@ const INERT: &[&str] = &[
     "minecraft:smooth_stone",
     "minecraft:cobblestone",
     "minecraft:dirt",
-    "minecraft:grass_block",
     "minecraft:obsidian",
     "minecraft:bedrock",
     "minecraft:barrier",
@@ -365,8 +364,51 @@ pub fn register_all_at(
             _ => {
                 if descriptor.get("waterlogged") == Some("true") {
                     rules.waters.insert(*id, crate::fluid::WaterKind::Source);
+                } else if descriptor.get("waterlogged") == Some("false")
+                    && !(descriptor.kind() == "minecraft:slab"
+                        && descriptor.get("type") == Some("double"))
+                {
+                    if let Some(wet_id) = registry.get(&descriptor.with("waterlogged", "true")) {
+                        rules.waterlog_wet.insert(*id, wet_id);
+                    }
                 }
             }
+        }
+        // Vanilla `BlockStateBase.isSolid()` floor predicate for infinite water
+        // (`FlowingFluid.getNewLiquid`).
+        let is_fluid_floor = is_full_cube(descriptor)
+            || descriptor.cross_kind().is_some()
+            || descriptor.kind() == "minecraft:wall"
+            || descriptor.trapdoor()
+            || descriptor.door()
+            || matches!(
+                descriptor.kind(),
+                "minecraft:fence_gate" | "minecraft:slab" | "minecraft:stair" | "minecraft:anvil"
+            )
+            || matches!(
+                descriptor.name,
+                "minecraft:piston"
+                    | "minecraft:sticky_piston"
+                    | "minecraft:piston_head"
+                    | "minecraft:hopper"
+                    | "minecraft:soul_sand"
+                    | "minecraft:chest"
+                    | "minecraft:trapped_chest"
+                    | "minecraft:composter"
+                    | "minecraft:cauldron"
+                    | "minecraft:water_cauldron"
+                    | "minecraft:lava_cauldron"
+                    | "minecraft:powder_snow_cauldron"
+                    | "minecraft:daylight_detector"
+                    | "minecraft:enchanting_table"
+                    | "minecraft:lectern"
+                    | "minecraft:stonecutter"
+                    | "minecraft:grindstone"
+                    | "minecraft:bell"
+                    | "minecraft:brewing_stand"
+            );
+        if is_fluid_floor {
+            rules.fluid_floors.push(*id);
         }
         if descriptor.name == "minecraft:redstone_wire" {
             let power = descriptor
@@ -910,15 +952,27 @@ pub fn register_all_at(
                 let Some(states) = trapdoor_pair(registry, descriptor) else {
                     continue;
                 };
-                table.register_vanilla(
-                    *id,
-                    Box::new(Trapdoor {
-                        powered: descriptor.flag("powered"),
-                        states,
-                        power: rules.clone(),
-                    }),
-                    FLAG_NO_SHAPE_UPDATE,
-                );
+                if descriptor.flag("waterlogged") {
+                    table.register_vanilla(
+                        *id,
+                        Box::new(crate::components::WaterloggedTrapdoor {
+                            powered: descriptor.flag("powered"),
+                            states,
+                            rules: rules.clone(),
+                        }),
+                        0,
+                    );
+                } else {
+                    table.register_vanilla(
+                        *id,
+                        Box::new(Trapdoor {
+                            powered: descriptor.flag("powered"),
+                            states,
+                            power: rules.clone(),
+                        }),
+                        FLAG_NO_SHAPE_UPDATE,
+                    );
+                }
             }
             // Weighted plates carry `power` rather than `powered`, so they must
             // be turned away *before* this arm — matching `_pressure_plate` and
@@ -1075,6 +1129,21 @@ pub fn register_all_at(
                     }),
                     FLAG_NO_NEIGHBOR | FLAG_HAS_ON_STATE_CHANGED,
                 );
+            }
+            "minecraft:grass_block" | "minecraft:mycelium" | "minecraft:podzol" => {
+                if let (Some(snowy_false), Some(snowy_true)) = (
+                    registry.get(&descriptor.with("snowy", "false")),
+                    registry.get(&descriptor.with("snowy", "true")),
+                ) {
+                    table.register_vanilla(
+                        *id,
+                        Box::new(crate::components::SnowyBlock {
+                            snowy_false,
+                            snowy_true,
+                        }),
+                        FLAG_NO_NEIGHBOR,
+                    );
+                }
             }
             _ if descriptor.leaves() => {
                 let distance = descriptor

@@ -606,6 +606,12 @@ pub fn intern_companions(registry: &mut StateRegistry) {
                     descriptor.with("lit", "true"),
                 ]
             }
+            "minecraft:grass_block" | "minecraft:mycelium" | "minecraft:podzol" => {
+                vec![
+                    descriptor.with("snowy", "false"),
+                    descriptor.with("snowy", "true"),
+                ]
+            }
             // Melting needs somewhere to melt to.
             "minecraft:ice" => vec!["minecraft:water[level=0]".to_string()],
             // An accept test_block's latched variant must exist before its
@@ -642,13 +648,27 @@ pub fn intern_companions(registry: &mut StateRegistry) {
                 variants
             }
             // A trapdoor's power write flips `open` and `powered` together,
-            // but a structure may hold any of the four combinations.
+            // but a structure may hold any of the four combinations; and
+            // piston-moved or infinite-water-flooded trapdoors transition
+            // between `waterlogged=false` and `waterlogged=true`.
             _ if descriptor.trapdoor() => {
                 let mut variants = Vec::new();
-                for open in ["false", "true"] {
-                    let opened = Descriptor::parse(&descriptor.with("open", open));
-                    for powered in ["false", "true"] {
-                        variants.push(opened.with("powered", powered));
+                let wet_vals: &[&str] = if descriptor.get("waterlogged").is_some() {
+                    &["false", "true"]
+                } else {
+                    &[""]
+                };
+                for &wet in wet_vals {
+                    let base = if wet.is_empty() {
+                        descriptor.to_owned()
+                    } else {
+                        Descriptor::parse(&descriptor.with("waterlogged", wet))
+                    };
+                    for open in ["false", "true"] {
+                        let opened = Descriptor::parse(&base.with("open", open));
+                        for powered in ["false", "true"] {
+                            variants.push(opened.with("powered", powered));
+                        }
                     }
                 }
                 variants
@@ -761,7 +781,13 @@ pub fn intern_companions(registry: &mut StateRegistry) {
                     ),
                 ]
             }
-            _ => Vec::new(),
+            _ => {
+                if descriptor.get("waterlogged") == Some("true") {
+                    vec![descriptor.with("waterlogged", "false")]
+                } else {
+                    Vec::new()
+                }
+            }
         };
         for companion in companions {
             let _ = registry.intern(&companion);

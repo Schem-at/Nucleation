@@ -935,6 +935,40 @@ impl Simulation {
         StopReason::Completed
     }
 
+    /// Run one tick while accumulating elapsed nanoseconds per [`Phase`] into
+    /// `phase_ns` (indexed by [`PHASE_ORDER`]). Forces the full dynamic path
+    /// so phase attribution is exact.
+    pub fn step_profiled(&mut self, phase_ns: &mut [u64; 10]) -> StopReason {
+        if self.refusal().is_some() {
+            return StopReason::Unsupported;
+        }
+        self.in_tick = true;
+        for (idx, phase) in PHASE_ORDER.into_iter().enumerate() {
+            let t0 = std::time::Instant::now();
+            let stop = self
+                .run_phase(phase)
+                .or_else(|| self.refusal().map(|_| StopReason::Unsupported));
+            phase_ns[idx] += t0.elapsed().as_nanos() as u64;
+            if let Some(stop) = stop {
+                self.in_tick = false;
+                self.phase = None;
+                return stop;
+            }
+        }
+        self.emit_entity_events();
+        self.evict_out_of_bounds_entities();
+        self.in_tick = false;
+        self.phase = None;
+        self.tick += 1;
+        if !self.toggles.is_empty() {
+            let horizon = self
+                .tick
+                .saturating_sub(crate::components::TORCH_BURNOUT_WINDOW);
+            self.toggles.retain(|(_, t)| *t >= horizon);
+        }
+        StopReason::Completed
+    }
+
     /// Opt-in fast (Alternate-Current-style) wire-network collapsing.
     ///
     /// Default `false` keeps 100% vanilla-exact update order and collapses only
@@ -2415,9 +2449,19 @@ impl Simulation {
                     || crate::diagnostics::trace_updates_enabled()
                     || crate::diagnostics::trace_notify_enabled();
                 let trace_events = crate::diagnostics::trace_events_enabled();
-                for entry in due.drain(..) {
+                for mut entry in due.drain(..) {
                     if !self.world.in_sim_bounds(entry.pos) {
                         continue;
+                    }
+                    // Vanilla `PistonMovingBlockEntity.tick`: any moved block with
+                    // `WATERLOGGED == true` clears `waterlogged=false` on landing.
+                    if let Some(dry_id) = self
+                        .dry_waterlogged
+                        .get(entry.state.raw() as usize)
+                        .copied()
+                        .flatten()
+                    {
+                        entry.state = dry_id;
                     }
                     let Some(previous) = self.world.swap(entry.pos, entry.state) else {
                         continue;
@@ -2519,12 +2563,10 @@ impl Simulation {
                     // it returns — which is how a landed piston queues its own
                     // extend before it wakes the piston underneath it.
                     // Level.setBlock compares the actual state after onPlace
-                    // with the requested state before notifying. A powered
-                    // observer can clear itself on landing (flag 18). Only
+                    // with the requested state before notifying (`if (getBlockState(pos) == state)`).
+                    // A powered observer clears itself on landing (flag 18), so only
                     // its front update reaches other blocks in that case.
-                    if !matches!(self.data_version, Some(4310..))
-                        || self.world.get(entry.pos) == entry.state
-                    {
+                    if self.world.get(entry.pos) == post_shape_state {
                         self.queue_neighbors_at(entry.pos);
                         self.propagate();
                         self.queue_neighbor_shapes(entry.pos);

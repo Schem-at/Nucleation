@@ -1109,26 +1109,79 @@ impl crate::fluid::FluidWorld for VanillaRules {
         self.full_cubes.contains(&world.get(pos))
     }
 
+    fn is_fluid_floor(&self, world: &World, pos: Pos) -> bool {
+        self.fluid_floors.contains(&world.get(pos))
+    }
+
+    fn waterlogged_counterpart(&self, world: &World, pos: Pos) -> Option<StateId> {
+        self.waterlog_wet.get(&world.get(pos)).copied()
+    }
+
+    #[inline]
     fn water_state(&self, level: u8) -> Option<StateId> {
         self.water_levels.get(&level).copied()
+    }
+
+    #[inline]
+    fn water_of_state(&self, _world: &World, _pos: Pos, state: StateId) -> Option<crate::fluid::WaterKind> {
+        self.waters.get(&state).copied()
+    }
+
+    #[inline]
+    fn is_solid_state(&self, _world: &World, _pos: Pos, state: StateId) -> bool {
+        self.full_cubes.contains(&state)
+    }
+
+    #[inline]
+    fn can_flow_into_state(&self, _world: &World, _pos: Pos, state: StateId) -> bool {
+        state == StateId::AIR
     }
 }
 
 impl crate::fluid::FluidWorld for Arc<VanillaRules> {
+    #[inline]
     fn water(&self, world: &World, pos: Pos) -> Option<crate::fluid::WaterKind> {
         <VanillaRules as crate::fluid::FluidWorld>::water(self.as_ref(), world, pos)
     }
 
+    #[inline]
     fn can_flow_into(&self, world: &World, pos: Pos) -> bool {
         <VanillaRules as crate::fluid::FluidWorld>::can_flow_into(self.as_ref(), world, pos)
     }
 
+    #[inline]
     fn is_solid(&self, world: &World, pos: Pos) -> bool {
         <VanillaRules as crate::fluid::FluidWorld>::is_solid(self.as_ref(), world, pos)
     }
 
+    #[inline]
+    fn is_fluid_floor(&self, world: &World, pos: Pos) -> bool {
+        <VanillaRules as crate::fluid::FluidWorld>::is_fluid_floor(self.as_ref(), world, pos)
+    }
+
+    #[inline]
+    fn waterlogged_counterpart(&self, world: &World, pos: Pos) -> Option<StateId> {
+        <VanillaRules as crate::fluid::FluidWorld>::waterlogged_counterpart(self.as_ref(), world, pos)
+    }
+
+    #[inline]
     fn water_state(&self, level: u8) -> Option<StateId> {
         <VanillaRules as crate::fluid::FluidWorld>::water_state(self.as_ref(), level)
+    }
+
+    #[inline]
+    fn water_of_state(&self, world: &World, pos: Pos, state: StateId) -> Option<crate::fluid::WaterKind> {
+        <VanillaRules as crate::fluid::FluidWorld>::water_of_state(self.as_ref(), world, pos, state)
+    }
+
+    #[inline]
+    fn is_solid_state(&self, world: &World, pos: Pos, state: StateId) -> bool {
+        <VanillaRules as crate::fluid::FluidWorld>::is_solid_state(self.as_ref(), world, pos, state)
+    }
+
+    #[inline]
+    fn can_flow_into_state(&self, world: &World, pos: Pos, state: StateId) -> bool {
+        <VanillaRules as crate::fluid::FluidWorld>::can_flow_into_state(self.as_ref(), world, pos, state)
     }
 }
 

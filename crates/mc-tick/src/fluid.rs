@@ -111,34 +111,75 @@ pub trait FluidWorld: Send + Sync {
     fn can_flow_into(&self, world: &World, pos: Pos) -> bool;
     /// Whether `pos` is a full collision cube (`blocksMotion` / sturdy faces).
     fn is_solid(&self, world: &World, pos: Pos) -> bool;
+    /// Vanilla `BlockStateBase.isSolid()` floor predicate for infinite-water
+    /// source conversion (`FlowingFluid.getNewLiquid`). Defaults to `is_solid`.
+    fn is_fluid_floor(&self, world: &World, pos: Pos) -> bool {
+        self.is_solid(world, pos)
+    }
+    /// If `pos` holds a dry `SimpleWaterloggedBlock` (`waterlogged=false`),
+    /// returns its `waterlogged=true` counterpart (`SimpleWaterloggedBlock.placeLiquid`
+    /// accepts still `Fluids.WATER` sources).
+    fn waterlogged_counterpart(&self, _world: &World, _pos: Pos) -> Option<StateId> {
+        None
+    }
     /// The `minecraft:water` state with the given legacy `level`.
     fn water_state(&self, level: u8) -> Option<StateId>;
+
+    /// Fast state-level water check avoiding redundant `world.get(pos)` lookups.
+    #[inline]
+    fn water_of_state(&self, world: &World, pos: Pos, _state: StateId) -> Option<WaterKind> {
+        self.water(world, pos)
+    }
+
+    /// Fast state-level full-cube solidity check.
+    #[inline]
+    fn is_solid_state(&self, world: &World, pos: Pos, _state: StateId) -> bool {
+        self.is_solid(world, pos)
+    }
+
+    /// Fast state-level replaceable flow check.
+    #[inline]
+    fn can_flow_into_state(&self, world: &World, pos: Pos, _state: StateId) -> bool {
+        self.can_flow_into(world, pos)
+    }
 }
 
 /// Whether flow can pass into `pos`: not solid, not a source, and either
 /// already flowing water or replaceable — vanilla's `canPassThrough`
 /// (`canMaybePassThrough` + `!isSourceBlockOfThisType` + `canHoldFluid`).
-fn can_pass_through(rules: &dyn FluidWorld, world: &World, pos: Pos) -> bool {
-    if rules.is_solid(world, pos) {
+#[inline]
+fn can_pass_through<R: FluidWorld + ?Sized>(rules: &R, world: &World, pos: Pos) -> bool {
+    let state = world.get(pos);
+    if state == StateId::AIR {
+        return true;
+    }
+    if rules.is_solid_state(world, pos, state) {
         return false;
     }
-    match rules.water(world, pos) {
+    match rules.water_of_state(world, pos, state) {
         Some(kind) => !kind.is_source(),
-        None => rules.can_flow_into(world, pos),
+        None => rules.can_flow_into_state(world, pos, state),
     }
 }
 
 /// `isWaterHole`: the cell below a candidate can swallow flow — same fluid or
 /// a cell water could enter.
-fn is_hole(rules: &dyn FluidWorld, world: &World, below: Pos) -> bool {
-    if rules.is_solid(world, below) {
+#[inline]
+fn is_hole<R: FluidWorld + ?Sized>(rules: &R, world: &World, below: Pos) -> bool {
+    let state = world.get(below);
+    if state == StateId::AIR {
+        return true;
+    }
+    if rules.is_solid_state(world, below, state) {
         return false;
     }
-    rules.water(world, below).is_some() || rules.can_flow_into(world, below)
+    rules.water_of_state(world, below, state).is_some()
+        || rules.can_flow_into_state(world, below, state)
 }
 
 /// How many of the four horizontal neighbours are sources (`sourceNeighborCount`).
-fn source_neighbour_count(rules: &dyn FluidWorld, world: &World, pos: Pos) -> usize {
+#[inline]
+fn source_neighbour_count<R: FluidWorld + ?Sized>(rules: &R, world: &World, pos: Pos) -> usize {
     HORIZONTALS
         .iter()
         .filter(|dir| {
@@ -151,7 +192,12 @@ fn source_neighbour_count(rules: &dyn FluidWorld, world: &World, pos: Pos) -> us
 
 /// `getNewLiquid`: what the cell at `pos` should contain, judged from its
 /// neighbours. `None` means empty.
-pub fn new_liquid(rules: &dyn FluidWorld, world: &World, pos: Pos) -> Option<WaterKind> {
+#[inline]
+pub fn new_liquid<R: FluidWorld + ?Sized>(
+    rules: &R,
+    world: &World,
+    pos: Pos,
+) -> Option<WaterKind> {
     let mut strongest = 0u8;
     let mut sources = 0usize;
     for dir in HORIZONTALS {
@@ -165,7 +211,7 @@ pub fn new_liquid(rules: &dyn FluidWorld, world: &World, pos: Pos) -> Option<Wat
     // Infinite water: two flanking sources over a solid or source floor.
     if sources >= 2 {
         let below = pos.offset(Dir::Down);
-        if rules.is_solid(world, below)
+        if rules.is_fluid_floor(world, below)
             || rules.water(world, below).is_some_and(WaterKind::is_source)
         {
             return Some(WaterKind::Source);
@@ -181,7 +227,20 @@ pub fn new_liquid(rules: &dyn FluidWorld, world: &World, pos: Pos) -> Option<Wat
 
 /// Write water into `pos` and schedule its own tick — `spreadTo` plus the
 /// `LiquidBlock.onPlace` schedule that a real placement gets.
-fn spread_to(rules: &dyn FluidWorld, ctx: &mut TickCtx<'_>, pos: Pos, kind: WaterKind) {
+#[inline]
+fn spread_to<R: FluidWorld + ?Sized>(
+    rules: &R,
+    ctx: &mut TickCtx<'_>,
+    pos: Pos,
+    kind: WaterKind,
+) {
+    if kind.is_source() {
+        if let Some(wet) = rules.waterlogged_counterpart(ctx.world, pos) {
+            ctx.set(pos, wet);
+            schedule_fluid(ctx, pos);
+            return;
+        }
+    }
     let Some(state) = rules.water_state(kind.legacy_level()) else {
         return;
     };
@@ -191,20 +250,24 @@ fn spread_to(rules: &dyn FluidWorld, ctx: &mut TickCtx<'_>, pos: Pos, kind: Wate
 
 /// Schedule a water tick. The queue dedupes per position on its own, exactly as
 /// the game's fluid ticks do.
+#[inline]
 pub fn schedule_fluid(ctx: &mut TickCtx<'_>, pos: Pos) {
     ctx.schedule_fluid(pos, WATER_TICK_DELAY);
 }
 
-/// `getSlopeDistance`: nearest hole within [`SLOPE_FIND_DISTANCE`], walking
-/// passable cells and never doubling back.
-fn slope_distance(
-    rules: &dyn FluidWorld,
+/// `getSlopeDistance`: nearest hole within `max_depth` (`<= SLOPE_FIND_DISTANCE`),
+/// walking passable cells and never doubling back, with exact alpha-beta depth
+/// pruning whenever a shallower hole is found.
+fn slope_distance<R: FluidWorld + ?Sized>(
+    rules: &R,
     world: &World,
     pos: Pos,
     depth: u8,
     excluding: Dir,
+    max_depth: u8,
 ) -> u16 {
     let mut best = 1000u16;
+    let mut limit = max_depth;
     for dir in HORIZONTALS {
         if dir == excluding {
             continue;
@@ -216,14 +279,17 @@ fn slope_distance(
         if is_hole(rules, world, target.offset(Dir::Down)) {
             return u16::from(depth);
         }
-        if depth < SLOPE_FIND_DISTANCE {
-            best = best.min(slope_distance(
-                rules,
-                world,
-                target,
-                depth + 1,
-                dir.opposite(),
-            ));
+        if depth < limit {
+            let sub = slope_distance(rules, world, target, depth + 1, dir.opposite(), limit);
+            if sub < best {
+                best = sub;
+                // A branch found a hole at `best`; sibling branches only matter
+                // if they beat `best`, so cap their recursion depth strictly below it.
+                if best <= u16::from(depth) {
+                    return best;
+                }
+                limit = limit.min((best - 1) as u8);
+            }
         }
     }
     best
@@ -232,34 +298,71 @@ fn slope_distance(
 /// `getSpread`: the minimum-hole-distance directions and what lands in each —
 /// the landing state is `getNewLiquid` at the target, not merely amount − 1,
 /// which is how converging flows take the stronger value.
-fn spread_directions(rules: &dyn FluidWorld, world: &World, pos: Pos) -> Vec<(Dir, WaterKind)> {
+fn spread_directions<R: FluidWorld + ?Sized>(
+    rules: &R,
+    world: &World,
+    pos: Pos,
+) -> smallvec::SmallVec<[(Dir, WaterKind); 4]> {
     let mut best = 1000u16;
-    let mut chosen: Vec<(Dir, WaterKind)> = Vec::new();
+    let mut chosen: smallvec::SmallVec<[(Dir, WaterKind); 4]> = smallvec::SmallVec::new();
     for dir in HORIZONTALS {
         let target = pos.offset(dir);
-        if !can_pass_through(rules, world, target) {
+        let t_state = world.get(target);
+        let (target_water, can_replace, can_waterlog) = if t_state == StateId::AIR {
+            (None, true, false)
+        } else {
+            if rules.is_solid_state(world, target, t_state) {
+                continue;
+            }
+            let tw = rules.water_of_state(world, target, t_state);
+            if tw.is_some_and(WaterKind::is_source) {
+                continue;
+            }
+            let replace = tw.is_some() || rules.can_flow_into_state(world, target, t_state);
+            let wl = !replace && rules.waterlogged_counterpart(world, target).is_some();
+            if !replace && !wl {
+                continue;
+            }
+            (tw, replace, wl)
+        };
+        let target_is_hole = is_hole(rules, world, target.offset(Dir::Down));
+        if best == 0 && !target_is_hole {
+            // Another direction already drops into a hole at distance 0;
+            // any non-hole direction has distance >= 1 and cannot tie or win.
             continue;
         }
-        let distance = if is_hole(rules, world, target.offset(Dir::Down)) {
+        let Some(landing) = new_liquid(rules, world, target) else {
+            continue;
+        };
+        if !can_replace && (!can_waterlog || !landing.is_source()) {
+            continue;
+        }
+        let _ = target_water;
+        let distance = if target_is_hole {
             0
         } else {
-            slope_distance(rules, world, target, 1, dir.opposite())
+            let limit = best.min(u16::from(SLOPE_FIND_DISTANCE)) as u8;
+            slope_distance(rules, world, target, 1, dir.opposite(), limit)
         };
         if distance < best {
             chosen.clear();
         }
         if distance <= best {
             best = distance;
-            if let Some(kind) = new_liquid(rules, world, target) {
-                chosen.push((dir, kind));
-            }
+            chosen.push((dir, landing));
         }
     }
     chosen
 }
 
 /// `spreadToSides`: hand the slope-search winners their water.
-fn spread_to_sides(rules: &dyn FluidWorld, ctx: &mut TickCtx<'_>, pos: Pos, kind: WaterKind) {
+#[inline]
+fn spread_to_sides<R: FluidWorld + ?Sized>(
+    rules: &R,
+    ctx: &mut TickCtx<'_>,
+    pos: Pos,
+    kind: WaterKind,
+) {
     let spread_amount = kind.amount().saturating_sub(WATER_DROP_OFF);
     if spread_amount == 0 {
         return;
@@ -272,17 +375,30 @@ fn spread_to_sides(rules: &dyn FluidWorld, ctx: &mut TickCtx<'_>, pos: Pos, kind
 
 /// `spread`: down first and stop (side spread only with 3+ source neighbours);
 /// otherwise sideways unless the flow is already pouring into a hole.
-pub fn spread(rules: &dyn FluidWorld, ctx: &mut TickCtx<'_>, pos: Pos, kind: WaterKind) {
+pub fn spread<R: FluidWorld + ?Sized>(
+    rules: &R,
+    ctx: &mut TickCtx<'_>,
+    pos: Pos,
+    kind: WaterKind,
+) {
     let below = pos.offset(Dir::Down);
-    let below_receives = !rules.is_solid(ctx.world, below)
-        && rules.water(ctx.world, below).is_none()
-        && rules.can_flow_into(ctx.world, below);
-    if below_receives {
-        spread_to(rules, ctx, below, WaterKind::Falling);
-        if source_neighbour_count(rules, ctx.world, pos) >= 3 {
-            spread_to_sides(rules, ctx, pos, kind);
+    if !rules.is_solid(ctx.world, below) && rules.water(ctx.world, below).is_none() {
+        let below_landing = if rules.can_flow_into(ctx.world, below) {
+            Some(WaterKind::Falling)
+        } else if rules.waterlogged_counterpart(ctx.world, below).is_some()
+            && new_liquid(rules, ctx.world, below) == Some(WaterKind::Source)
+        {
+            Some(WaterKind::Source)
+        } else {
+            None
+        };
+        if let Some(landing) = below_landing {
+            spread_to(rules, ctx, below, landing);
+            if source_neighbour_count(rules, ctx.world, pos) >= 3 {
+                spread_to_sides(rules, ctx, pos, kind);
+            }
+            return;
         }
-        return;
     }
     if kind.is_source() || !is_hole(rules, ctx.world, below) {
         spread_to_sides(rules, ctx, pos, kind);

@@ -2685,6 +2685,44 @@ impl<R: CrossWorld> BlockBehaviour for CrossCollision<R> {
     }
 }
 
+/// `SnowyBlock` (`grass_block`, `mycelium`, `podzol`): `updateShape` checks
+/// `direction == Direction.UP` and sets `snowy = neighborState.is(BlockTags.SNOW)`
+/// (`minecraft:snow`, `minecraft:snow_block`, `minecraft:powder_snow`).
+pub struct SnowyBlock {
+    /// State with `snowy=false`.
+    pub snowy_false: StateId,
+    /// State with `snowy=true`.
+    pub snowy_true: StateId,
+}
+
+impl BlockBehaviour for SnowyBlock {
+    fn on_shape_update(&self, ctx: &mut TickCtx<'_>, pos: Pos, from: Dir) {
+        if from != Dir::Up {
+            return;
+        }
+        let above = ctx.world.get(pos.offset(Dir::Up));
+        let snowy = ctx.states.descriptor(above).is_some_and(|d| {
+            let name = d.split('[').next().unwrap_or(d);
+            matches!(
+                name,
+                "minecraft:snow" | "minecraft:snow_block" | "minecraft:powder_snow"
+            )
+        });
+        let target = if snowy {
+            self.snowy_true
+        } else {
+            self.snowy_false
+        };
+        if ctx.world.get(pos) != target {
+            ctx.set_shape_only(pos, target);
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        "snowy_block"
+    }
+}
+
 /// A trapdoor — any wood variant or iron.
 ///
 /// `TrapDoorBlock.neighborChanged`, from bytecode: `hasNeighborSignal` (plain —
@@ -2717,6 +2755,38 @@ impl<P: PowerSource> BlockBehaviour for Trapdoor<P> {
             // watching this trapdoor in the horizontal plot-door fixture.
             ctx.set_shape_only(pos, self.states.get(signal));
         }
+    }
+
+    fn name(&self) -> &'static str {
+        "trapdoor"
+    }
+}
+
+/// Waterlogged trapdoor (`waterlogged=true`): reacts to redstone power identically
+/// to [`Trapdoor`], and also schedules/runs source-water spread on shape updates
+/// and fluid ticks (`TrapDoorBlock.updateShape` + `SimpleWaterloggedBlock`).
+pub(crate) struct WaterloggedTrapdoor<P: PowerSource + crate::fluid::FluidWorld> {
+    pub powered: bool,
+    pub states: StatePair,
+    pub rules: P,
+}
+
+impl<P: PowerSource + crate::fluid::FluidWorld> BlockBehaviour for WaterloggedTrapdoor<P> {
+    fn on_neighbor_changed(&self, ctx: &mut TickCtx<'_>, pos: Pos, _from: Dir) {
+        let signal = self
+            .rules
+            .has_neighbor_signal(ctx.world, ctx.comparator_out, pos);
+        if signal != self.powered {
+            ctx.set_shape_only(pos, self.states.get(signal));
+        }
+    }
+
+    fn on_shape_update(&self, ctx: &mut TickCtx<'_>, pos: Pos, _from: Dir) {
+        crate::fluid::schedule_fluid(ctx, pos);
+    }
+
+    fn on_fluid_tick(&self, ctx: &mut TickCtx<'_>, pos: Pos) {
+        crate::fluid::spread(&self.rules, ctx, pos, crate::fluid::WaterKind::Source);
     }
 
     fn name(&self) -> &'static str {

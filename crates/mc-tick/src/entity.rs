@@ -932,6 +932,15 @@ fn apply_webs(entity: &mut ItemEntityState, world: &dyn CollisionWorld) {
 /// vanilla's x-outer/z-inner order.
 fn water_interaction(entity: &ItemEntityState, world: &dyn CollisionWorld) -> (f64, [f64; 3]) {
     let (bmin, bmax) = item_aabb(entity.pos);
+    water_in_box(bmin, bmax, world)
+}
+
+/// Generic `EntityFluidInteraction.update` water scan for any entity AABB.
+pub(crate) fn water_in_box(
+    bmin: [f64; 3],
+    bmax: [f64; 3],
+    world: &dyn CollisionWorld,
+) -> (f64, [f64; 3]) {
     let min = [bmin[0] + 0.001, bmin[1] + 0.001, bmin[2] + 0.001];
     let max = [bmax[0] - 0.001, bmax[1] - 0.001, bmax[2] - 0.001];
     let mut height = 0.0f64;

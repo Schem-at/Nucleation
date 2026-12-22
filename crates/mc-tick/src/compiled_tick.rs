@@ -725,7 +725,7 @@ impl CompiledTickEngine {
                     CompiledCellKind::Boundary {
                         push_dir: Some(_),
                         ..
-                    }
+                    } | CompiledCellKind::Target { .. }
                 )
             });
         let mut is_d_core: Vec<u8> = if has_dynamic_zones {

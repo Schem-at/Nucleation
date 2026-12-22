@@ -7,6 +7,7 @@ use crate::state::StateRegistry;
 /// an unknown block at the explosion site is an error rather than a guess.
 pub fn blast_resistance(name: &str) -> Option<f32> {
     let p = physics::descriptor(name)
+        .or_else(|| (name == "minecraft:chain").then(|| physics::descriptor("minecraft:iron_chain")).flatten())
         .unwrap_or_else(|| panic!("an explosion reached {name}, whose blast resistance is unknown"));
     (!p.is_air()).then(|| p.blast_resistance())
 }
@@ -661,6 +662,7 @@ pub(super) fn is_material(d: &DescriptorRef<'_>) -> bool {
             | "minecraft:cartography_table"
             | "minecraft:cave_vines"
             | "minecraft:ceiling_hanging_sign"
+            | "minecraft:chain"
             | "minecraft:chiseled_book_shelf"
             | "minecraft:chorus_flower"
             | "minecraft:colored_falling"

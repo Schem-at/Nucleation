@@ -1116,7 +1116,21 @@ impl Simulation {
                 }
                 let descriptor = registry.descriptor(state).unwrap_or("minecraft:air");
                 let name = descriptor.split('[').next().unwrap_or(descriptor);
-                crate::vanilla::blast_resistance(name)
+                let block_res = crate::vanilla::blast_resistance(name);
+                // Vanilla `ExplosionDamageCalculator.getBlockExplosionResistance`:
+                // `Math.max(block.getExplosionResistance(), fluidState.getExplosionResistance())`.
+                // Waterlogged blocks (trapdoors, walls, stairs, coral) have water's 100.0 resistance!
+                let in_water = self
+                    .water_kinds
+                    .get(state.raw() as usize)
+                    .copied()
+                    .flatten()
+                    .is_some();
+                if in_water {
+                    Some(block_res.unwrap_or(0.0).max(100.0))
+                } else {
+                    block_res
+                }
             },
             |pos| !shielded(pos),
         );
@@ -1582,38 +1596,133 @@ impl Simulation {
         if sweeps.is_empty() {
             return;
         }
+        if self.bodies_dirty {
+            self.refresh_bodies();
+        }
         let mut riders_snapshotted = false;
+        let mut any_shoved = false;
         let mut cart_contact = smallvec::SmallVec::<[bool; 32]>::new();
         if self.experimental_minecarts {
             cart_contact.resize(self.minecarts.len(), false);
         }
         let mut slots: smallvec::SmallVec<[Slot; 32]> = smallvec::SmallVec::new();
         let mut boxes: smallvec::SmallVec<[crate::piston::SweptBox; 8]> = smallvec::SmallVec::new();
+        let mut scratch = std::mem::take(&mut self.piston_displace_scratch);
+        let slime_state = self.registry.get("minecraft:slime_block");
+        let honey_state = self.registry.get("minecraft:honey_block");
+        // Coarse 2-block X-bucket spatial index with per-bucket Y/Z bounds over
+        // eligible non-rider bodies when many bodies are present. Avoids
+        // O(sweeps * N_bodies) scans and repeated `body_position` lookups while
+        // preserving exact body-index ordering and zero per-tick heap churn.
+        let initial_bodies_len = self.bodies.len();
+        let mut use_body_grid = initial_bodies_len > 16;
+        let mut grid_min_bx: i32 = 0;
+        let mut grid_last_b: i32 = 0;
+        let mut env_min = [f64::INFINITY; 3];
+        let mut env_max = [f64::NEG_INFINITY; 3];
+        let mut rider_indices: smallvec::SmallVec<[usize; 8]> = smallvec::SmallVec::new();
+        if use_body_grid {
+            scratch.body_pos_cache.clear();
+            scratch.body_pos_cache.resize(initial_bodies_len, [f64::NAN; 3]);
+            scratch.body_bucket.clear();
+            scratch.body_bucket.resize(initial_bodies_len, u32::MAX);
+            let mut min_bx = i32::MAX;
+            let mut max_bx = i32::MIN;
+            for (index, body) in self.bodies.iter().enumerate() {
+                let maybe_pos = match body.physics {
+                    crate::entity::BodyPhysics::Frozen { pos }
+                    | crate::entity::BodyPhysics::Hen { pos, .. }
+                    | crate::entity::BodyPhysics::Chick { pos, .. } => Some(pos),
+                    crate::entity::BodyPhysics::Ballistic { pos, .. }
+                        if body.kind == "minecraft:armor_stand" =>
+                    {
+                        Some(pos)
+                    }
+                    crate::entity::BodyPhysics::Rider { .. } => {
+                        rider_indices.push(index);
+                        None
+                    }
+                    _ => None,
+                };
+                if let Some(pos) = maybe_pos {
+                    scratch.body_pos_cache[index] = pos;
+                    let bx = (pos[0].floor() as i32) >> 1;
+                    min_bx = min_bx.min(bx);
+                    max_bx = max_bx.max(bx);
+                    for a in 0..3 {
+                        env_min[a] = env_min[a].min(pos[a]);
+                        env_max[a] = env_max[a].max(pos[a]);
+                    }
+                }
+            }
+            if min_bx <= max_bx && (max_bx as i64 - min_bx as i64) < 4096 {
+                grid_min_bx = min_bx - 2;
+                let num_buckets = ((max_bx + 2) - grid_min_bx + 1) as usize;
+                grid_last_b = (num_buckets - 1) as i32;
+                if scratch.grid_buckets.len() < num_buckets {
+                    scratch.grid_buckets.resize_with(num_buckets, Vec::new);
+                }
+                for b in &mut scratch.grid_buckets[..num_buckets] {
+                    b.clear();
+                }
+                scratch.bucket_yz.clear();
+                scratch.bucket_yz.resize(
+                    num_buckets,
+                    [f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY],
+                );
+                for (index, pos) in scratch.body_pos_cache.iter().enumerate() {
+                    if !pos[0].is_nan() {
+                        let b = (((pos[0].floor() as i32) >> 1) - grid_min_bx)
+                            .clamp(0, grid_last_b) as usize;
+                        scratch.body_bucket[index] = b as u32;
+                        scratch.grid_buckets[b].push(index);
+                        let yz = &mut scratch.bucket_yz[b];
+                        yz[0] = yz[0].min(pos[1]);
+                        yz[1] = yz[1].max(pos[1]);
+                        yz[2] = yz[2].min(pos[2]);
+                        yz[3] = yz[3].max(pos[2]);
+                    }
+                }
+            } else {
+                use_body_grid = false;
+            }
+        }
         #[derive(Clone, Copy)]
         enum Slot {
             Cart(usize),
             Body(usize),
+            Tnt(usize),
         }
         for (shover, destination, sweep, progress, source_piston, state) in sweeps {
-            let parts = (!self.shapes.is_empty()).then(|| self.carried_shape(state));
-            crate::piston::shove_shape_with_parts_into(
-                destination,
-                sweep,
-                progress,
-                source_piston,
-                parts,
-                &mut boxes,
-            );
+            if use_body_grid && self.bodies.len() != initial_bodies_len {
+                use_body_grid = false;
+            }
             let fx = f64::from(destination.x);
             let fy = f64::from(destination.y);
             let fz = f64::from(destination.z);
-            for powder in &self.item_entities.powder {
-                let (min, max) = powder.bounds();
-                if crate::piston::moved_shape_displacement(&boxes, sweep.travel, min, max).is_some() {
-                    self.item_entities.refusal.get_or_insert_with(|| {
-                        format!("piston contacts falling concrete powder at {:?}", powder.pos)
-                    });
-                    return;
+            let mut shape_built = false;
+            if !self.item_entities.powder.is_empty() {
+                let parts = (!self.shapes.is_empty()).then(|| self.carried_shape(state));
+                crate::piston::shove_shape_with_parts_into(
+                    destination,
+                    sweep,
+                    progress,
+                    source_piston,
+                    parts,
+                    &mut boxes,
+                );
+                shape_built = true;
+                for powder in &self.item_entities.powder {
+                    let (min, max) = powder.bounds();
+                    if crate::piston::moved_shape_displacement(&boxes, sweep.travel, min, max)
+                        .is_some()
+                    {
+                        self.item_entities.refusal.get_or_insert_with(|| {
+                            format!("piston contacts falling concrete powder at {:?}", powder.pos)
+                        });
+                        self.piston_displace_scratch = scratch;
+                        return;
+                    }
                 }
             }
             // Carts first, followed by the other bodies including riders.
@@ -1632,38 +1741,135 @@ impl Simulation {
                     }
                 }
             }
-            for (index, body) in self.bodies.iter().enumerate() {
-                let eligible = match body.physics {
-                    crate::entity::BodyPhysics::Frozen { .. }
-                    | crate::entity::BodyPhysics::Hen { .. }
-                    | crate::entity::BodyPhysics::Chick { .. } => true,
-                    crate::entity::BodyPhysics::Rider { piston_pos, .. } => {
-                        if riders_snapshotted {
-                            piston_pos.is_some()
-                        } else {
-                            self.body_position(body).is_some()
+            let body_slot_start = slots.len();
+            if use_body_grid {
+                if fx + 3.0 >= env_min[0]
+                    && fx - 2.0 <= env_max[0]
+                    && fy + 3.0 >= env_min[1]
+                    && fy - 4.5 <= env_max[1]
+                    && fz + 3.0 >= env_min[2]
+                    && fz - 2.0 <= env_max[2]
+                {
+                    let b0 = (((fx - 2.0).floor() as i32 >> 1) - grid_min_bx).clamp(0, grid_last_b)
+                        as usize;
+                    let b1 = (((fx + 3.0).floor() as i32 >> 1) - grid_min_bx).clamp(0, grid_last_b)
+                        as usize;
+                    for b in b0..=b1 {
+                        let bucket = &scratch.grid_buckets[b];
+                        if bucket.is_empty() {
+                            continue;
+                        }
+                        let yz = scratch.bucket_yz[b];
+                        if fy + 3.0 < yz[0]
+                            || fy - 4.5 > yz[1]
+                            || fz + 3.0 < yz[2]
+                            || fz - 2.0 > yz[3]
+                        {
+                            continue;
+                        }
+                        for &index in bucket {
+                            let pos = scratch.body_pos_cache[index];
+                            if pos[0] >= fx - 2.0
+                                && pos[0] <= fx + 3.0
+                                && pos[2] >= fz - 2.0
+                                && pos[2] <= fz + 3.0
+                                && pos[1] >= fy - 4.5
+                                && pos[1] <= fy + 3.0
+                            {
+                                slots.push(Slot::Body(index));
+                            }
                         }
                     }
-                    crate::entity::BodyPhysics::Ballistic { .. } => {
-                        body.kind == "minecraft:armor_stand"
+                }
+                for &index in &rider_indices {
+                    let body = &self.bodies[index];
+                    let eligible = match body.physics {
+                        crate::entity::BodyPhysics::Rider { piston_pos, .. } => {
+                            if riders_snapshotted {
+                                piston_pos.is_some()
+                            } else {
+                                self.body_position(body).is_some()
+                            }
+                        }
+                        _ => false,
+                    };
+                    if eligible {
+                        if let Some(pos) = self.body_position(body) {
+                            if pos[0] >= fx - 2.0
+                                && pos[0] <= fx + 3.0
+                                && pos[2] >= fz - 2.0
+                                && pos[2] <= fz + 3.0
+                                && pos[1] >= fy - 4.5
+                                && pos[1] <= fy + 3.0
+                            {
+                                slots.push(Slot::Body(index));
+                            }
+                        }
                     }
-                };
-                if eligible {
-                    if let Some(pos) = self.body_position(body) {
-                        if pos[0] >= fx - 2.0
-                            && pos[0] <= fx + 3.0
-                            && pos[2] >= fz - 2.0
-                            && pos[2] <= fz + 3.0
-                            && pos[1] >= fy - 4.5
-                            && pos[1] <= fy + 3.0
-                        {
-                            slots.push(Slot::Body(index));
+                }
+                if slots.len() - body_slot_start > 1 {
+                    slots[body_slot_start..].sort_unstable_by_key(|s| match s {
+                        Slot::Body(i) => *i,
+                        _ => usize::MAX,
+                    });
+                }
+            } else {
+                for (index, body) in self.bodies.iter().enumerate() {
+                    let eligible = match body.physics {
+                        crate::entity::BodyPhysics::Frozen { .. }
+                        | crate::entity::BodyPhysics::Hen { .. }
+                        | crate::entity::BodyPhysics::Chick { .. } => true,
+                        crate::entity::BodyPhysics::Rider { piston_pos, .. } => {
+                            if riders_snapshotted {
+                                piston_pos.is_some()
+                            } else {
+                                self.body_position(body).is_some()
+                            }
+                        }
+                        crate::entity::BodyPhysics::Ballistic { .. } => {
+                            body.kind == "minecraft:armor_stand"
+                        }
+                    };
+                    if eligible {
+                        if let Some(pos) = self.body_position(body) {
+                            if pos[0] >= fx - 2.0
+                                && pos[0] <= fx + 3.0
+                                && pos[2] >= fz - 2.0
+                                && pos[2] <= fz + 3.0
+                                && pos[1] >= fy - 4.5
+                                && pos[1] <= fy + 3.0
+                            {
+                                slots.push(Slot::Body(index));
+                            }
                         }
                     }
                 }
             }
-            if slots.is_empty() {
-                continue;
+            for (index, tnt) in self.tnts.iter().enumerate() {
+                if !tnt.removed {
+                    let pos = tnt.pos;
+                    if pos[0] >= fx - 2.0
+                        && pos[0] <= fx + 3.0
+                        && pos[2] >= fz - 2.0
+                        && pos[2] <= fz + 3.0
+                        && pos[1] >= fy - 2.5
+                        && pos[1] <= fy + 3.0
+                    {
+                        slots.push(Slot::Tnt(index));
+                    }
+                }
+            }
+            if !slots.is_empty() {
+            if !shape_built {
+                let parts = (!self.shapes.is_empty()).then(|| self.carried_shape(state));
+                crate::piston::shove_shape_with_parts_into(
+                    destination,
+                    sweep,
+                    progress,
+                    source_piston,
+                    parts,
+                    &mut boxes,
+                );
             }
             if self.data_version == Some(3953) {
                 // A loaded section visits a passenger immediately after its
@@ -1672,8 +1878,10 @@ impl Simulation {
                 slots.sort_by_key(|slot| match slot {
                     Slot::Cart(index) => self.minecarts[*index].id,
                     Slot::Body(index) => self.bodies[*index].id,
+                    Slot::Tnt(index) => self.tnts[*index].id,
                 });
             }
+            let is_slime_block = slime_state.is_some_and(|s| s == state);
             let mut sweep_shoved = false;
             for slot_i in 0..slots.len() {
                 let slot = slots[slot_i];
@@ -1692,6 +1900,11 @@ impl Simulation {
                             continue;
                         };
                         (body.id, false, min, max)
+                    }
+                    Slot::Tnt(index) => {
+                        let tnt = &self.tnts[*index];
+                        let (min, max) = crate::explosion::tnt_aabb(tnt.pos);
+                        (tnt.id, false, min, max)
                     }
                 };
                 // `moveCollidedEntities`: the shape's swept slabs, max
@@ -1759,6 +1972,7 @@ impl Simulation {
                         id,
                         is_cart,
                         (shover, sweep.travel),
+                        &mut scratch.shove_obstacles,
                     );
                     if crate::diagnostics::var_os("MC_TICK_TRACE_SHOVE").is_some() {
                         eprintln!(
@@ -1854,6 +2068,46 @@ impl Simulation {
                                 for axis in 0..3 {
                                     pos[axis] += moved[axis];
                                 }
+                                if use_body_grid
+                                    && *index < scratch.body_pos_cache.len()
+                                    && scratch.body_bucket[*index] != u32::MAX
+                                {
+                                    let new_pos = *pos;
+                                    scratch.body_pos_cache[*index] = new_pos;
+                                    for a in 0..3 {
+                                        env_min[a] = env_min[a].min(new_pos[a]);
+                                        env_max[a] = env_max[a].max(new_pos[a]);
+                                    }
+                                    let new_b = (((new_pos[0].floor() as i32) >> 1) - grid_min_bx)
+                                        .clamp(0, grid_last_b) as usize;
+                                    let old_b = scratch.body_bucket[*index] as usize;
+                                    if new_b != old_b {
+                                        if let Some(p) = scratch.grid_buckets[old_b]
+                                            .iter()
+                                            .position(|&i| i == *index)
+                                        {
+                                            scratch.grid_buckets[old_b].swap_remove(p);
+                                        }
+                                        scratch.grid_buckets[new_b].push(*index);
+                                        scratch.body_bucket[*index] = new_b as u32;
+                                    }
+                                    let yz = &mut scratch.bucket_yz[new_b];
+                                    yz[0] = yz[0].min(new_pos[1]);
+                                    yz[1] = yz[1].max(new_pos[1]);
+                                    yz[2] = yz[2].min(new_pos[2]);
+                                    yz[3] = yz[3].max(new_pos[2]);
+                                }
+                            }
+                        }
+                        Slot::Tnt(index) => {
+                            let tnt = &mut sim.tnts[*index];
+                            for (p, &m) in tnt.pos.iter_mut().zip(&moved) {
+                                *p += m;
+                            }
+                            if is_slime_block {
+                                let (dx, dy, dz) = travel.delta();
+                                let axis = travel.axis() as usize;
+                                tnt.vel[axis] = f64::from([dx, dy, dz][axis]);
                             }
                         }
                     }
@@ -1892,8 +2146,121 @@ impl Simulation {
                 }
             }
             if sweep_shoved {
-                self.refresh_bodies();
+                any_shoved = true;
+                if self.bodies_dirty {
+                    self.refresh_bodies();
+                }
             }
+            } // end if !slots.is_empty()
+            // Vanilla `PistonMovingBlockEntity.moveStuckEntities`: a horizontally
+            // moving `minecraft:honey_block` carries on-ground entities standing on
+            // (or within 0.500001 blocks above) its top face by exactly `PISTON_STEP`.
+            if honey_state.is_some_and(|h| h == state) && sweep.travel.axis() != 1 {
+                let (tdx, _tdy, tdz) = sweep.travel.delta();
+                let shift = progress - 1.0;
+                let smin = [
+                    fx + f64::from(tdx) * shift,
+                    fy + 0.9375,
+                    fz + f64::from(tdz) * shift,
+                ];
+                let smax = [
+                    fx + 1.0 + f64::from(tdx) * shift,
+                    fy + 1.5000010000000001,
+                    fz + 1.0 + f64::from(tdz) * shift,
+                ];
+                let aabb_hits = |amin: [f64; 3], amax: [f64; 3]| -> bool {
+                    amin[0] < smax[0]
+                        && amax[0] > smin[0]
+                        && amin[1] < smax[1]
+                        && amax[1] > smin[1]
+                        && amin[2] < smax[2]
+                        && amax[2] > smin[2]
+                };
+                let mut stuck_moved = false;
+                for ci in 0..self.minecarts.len() {
+                    if self.minecarts[ci].removed || !self.minecarts[ci].on_ground {
+                        continue;
+                    }
+                    let pos = self.minecarts[ci].pos;
+                    if pos[0] < smin[0] || pos[0] > smax[0] || pos[2] < smin[2] || pos[2] > smax[2]
+                    {
+                        continue;
+                    }
+                    let (min, max) = crate::minecart::cart_aabb(pos);
+                    if !aabb_hits(min, max) {
+                        continue;
+                    }
+                    let id = self.minecarts[ci].id;
+                    if let Some(amount) =
+                        self.limit_piston_movement(id, sweep.travel, crate::piston::PISTON_STEP)
+                    {
+                        let moved = self.shove(
+                            min,
+                            max,
+                            sweep.travel,
+                            amount,
+                            id,
+                            true,
+                            (shover, sweep.travel),
+                            &mut scratch.shove_obstacles,
+                        );
+                        if moved.iter().any(|&d| d != 0.0) {
+                            for (p, &m) in self.minecarts[ci].pos.iter_mut().zip(&moved) {
+                                *p += m;
+                            }
+                            let nmin = [min[0] + moved[0], min[1] + moved[1], min[2] + moved[2]];
+                            let nmax = [max[0] + moved[0], max[1] + moved[1], max[2] + moved[2]];
+                            self.notify_shoved(id, nmin, nmax);
+                            stuck_moved = true;
+                        }
+                    }
+                }
+                for ti in 0..self.tnts.len() {
+                    if self.tnts[ti].removed {
+                        continue;
+                    }
+                    let pos = self.tnts[ti].pos;
+                    if pos[0] < smin[0] || pos[0] > smax[0] || pos[2] < smin[2] || pos[2] > smax[2]
+                    {
+                        continue;
+                    }
+                    let (min, max) = crate::explosion::tnt_aabb(pos);
+                    if !aabb_hits(min, max) {
+                        continue;
+                    }
+                    let id = self.tnts[ti].id;
+                    if let Some(amount) =
+                        self.limit_piston_movement(id, sweep.travel, crate::piston::PISTON_STEP)
+                    {
+                        let moved = self.shove(
+                            min,
+                            max,
+                            sweep.travel,
+                            amount,
+                            id,
+                            false,
+                            (shover, sweep.travel),
+                            &mut scratch.shove_obstacles,
+                        );
+                        if moved.iter().any(|&d| d != 0.0) {
+                            for (p, &m) in self.tnts[ti].pos.iter_mut().zip(&moved) {
+                                *p += m;
+                            }
+                            stuck_moved = true;
+                        }
+                    }
+                }
+                if stuck_moved {
+                    any_shoved = true;
+                    if self.bodies_dirty {
+                        self.refresh_bodies();
+                    }
+                }
+            }
+        }
+        self.piston_displace_scratch = scratch;
+        if any_shoved || self.bodies_dirty {
+            self.refresh_bodies();
         }
         self.notify_piston_probes();
     }
@@ -2012,7 +2379,7 @@ impl Simulation {
 
     /// `entityInside` for every cell one box overlaps.
     fn notify_entity_inside(&mut self, emin: [f64; 3], emax: [f64; 3]) {
-        let mut cells: Vec<Pos> = Vec::new();
+        let mut cells: smallvec::SmallVec<[Pos; 8]> = smallvec::SmallVec::new();
         for x in (emin[0].floor() as i32)..=(emax[0].floor() as i32) {
             for y in (emin[1].floor() as i32)..=(emax[1].floor() as i32) {
                 for z in (emin[2].floor() as i32)..=(emax[2].floor() as i32) {
@@ -2023,6 +2390,9 @@ impl Simulation {
         for cell in cells {
             let state = self.world.get(cell);
             if state == StateId::AIR {
+                continue;
+            }
+            if self.behaviours.flags_of(state) & crate::behaviour::FLAG_HAS_ENTITY_INSIDE == 0 {
                 continue;
             }
             let Some(behaviour) = self.behaviours.get(state) else {
@@ -2088,6 +2458,7 @@ impl Simulation {
     /// surface that does it and the capture that pins it, and
     /// [`Simulation::retracting_base_boxes`] for the 12/16 slab a retracting
     /// piston's own square keeps solid.
+    #[allow(clippy::too_many_arguments)]
     fn shove(
         &self,
         min: [f64; 3],
@@ -2097,6 +2468,7 @@ impl Simulation {
         moving_id: u32,
         moving_is_cart: bool,
         shover: (usize, Dir),
+        obstacles: &mut Vec<([f64; 3], [f64; 3])>,
     ) -> [f64; 3] {
         let (dx, dy, dz) = travel.delta();
         let movement = [
@@ -2104,31 +2476,58 @@ impl Simulation {
             f64::from(dy) * distance,
             f64::from(dz) * distance,
         ];
+        // Swept AABB of the shoved entity — obstacles outside this envelope
+        // cannot clip the movement on any axis.
+        let smin = [
+            min[0].min(min[0] + movement[0]) - 1e-4,
+            min[1].min(min[1] + movement[1]) - 1e-4,
+            min[2].min(min[2] + movement[2]) - 1e-4,
+        ];
+        let smax = [
+            max[0].max(max[0] + movement[0]) + 1e-4,
+            max[1].max(max[1] + movement[1]) + 1e-4,
+            max[2].max(max[2] + movement[2]) + 1e-4,
+        ];
+        obstacles.clear();
         // A vehicle and its passenger never stop each other. Their boxes
         // normally overlap but a previous piston shove may have split them.
-        let attached = self.bodies.iter().find_map(|body| match body.physics {
-            crate::entity::BodyPhysics::Rider { vehicle, .. } if vehicle == moving_id => {
-                Some(body.id)
-            }
-            crate::entity::BodyPhysics::Rider { vehicle, .. } if body.id == moving_id => {
-                Some(vehicle)
-            }
-            _ => None,
-        });
-        let mut obstacles: Vec<([f64; 3], [f64; 3])> = self
-            .item_entities
-            .others
-            .iter()
-            .filter(|body| body.id != moving_id && Some(body.id) != attached)
-            .filter(|body| {
-                if moving_is_cart {
+        if moving_is_cart || self.has_hard_colliding_bodies {
+            let attached = if self.has_riders {
+                self.bodies.iter().find_map(|body| match body.physics {
+                    crate::entity::BodyPhysics::Rider { vehicle, .. } if vehicle == moving_id => {
+                        Some(body.id)
+                    }
+                    crate::entity::BodyPhysics::Rider { vehicle, .. } if body.id == moving_id => {
+                        Some(vehicle)
+                    }
+                    _ => None,
+                })
+            } else {
+                None
+            };
+            for body in &self.item_entities.others {
+                if body.id == moving_id || Some(body.id) == attached {
+                    continue;
+                }
+                if body.max[0] <= smin[0]
+                    || body.min[0] >= smax[0]
+                    || body.max[1] <= smin[1]
+                    || body.min[1] >= smax[1]
+                    || body.max[2] <= smin[2]
+                    || body.min[2] >= smax[2]
+                {
+                    continue;
+                }
+                let blocks = if moving_is_cart {
                     crate::entity::blocks_a_cart(&body.kind) == Some(true)
                 } else {
                     crate::entity::hard_collides(&body.kind)
+                };
+                if blocks {
+                    obstacles.push((body.min, body.max));
                 }
-            })
-            .map(|body| (body.min, body.max))
-            .collect();
+            }
+        }
         // What each in-flight cell contributes depends on whether its block
         // entity has already ticked this tick, which is insertion order:
         //
@@ -2142,7 +2541,24 @@ impl Simulation {
         //   shover's NOCLIP exemption reduces it to
         //   `getCollisionShape`'s early return: the extended base's 12/16 slab
         //   for a retracting source piston, nothing at all otherwise.
+        // A moving block's collision shape always lies inside
+        // `[m.pos - 1, m.pos + 2]`, so distant moves cannot clip this shove.
+        let mx_lo = (smin[0] - 2.0).floor() as i32;
+        let mx_hi = (smax[0] + 1.0).ceil() as i32;
+        let my_lo = (smin[1] - 2.0).floor() as i32;
+        let my_hi = (smax[1] + 1.0).ceil() as i32;
+        let mz_lo = (smin[2] - 2.0).floor() as i32;
+        let mz_hi = (smax[2] + 1.0).ceil() as i32;
         for (index, m) in self.moves.iter().enumerate() {
+            if m.pos.x < mx_lo
+                || m.pos.x > mx_hi
+                || m.pos.y < my_lo
+                || m.pos.y > my_hi
+                || m.pos.z < mz_lo
+                || m.pos.z > mz_hi
+            {
+                continue;
+            }
             let Some(sw) = m.sweep else { continue };
             let steps_left = m.resolve_on.saturating_sub(self.tick);
             if !(1..=2).contains(&steps_left) {
@@ -2152,7 +2568,7 @@ impl Simulation {
                 let progress = 1.0 - 0.5 * (steps_left - u64::from(index < shover.0)) as f64;
                 // Even the correction pointing out of a retracting base
                 // exempts the direction of the original shove.
-                self.moving_shape(m, progress, Some(shover.1), &mut obstacles);
+                self.moving_shape(m, progress, Some(shover.1), obstacles);
             } else if steps_left == 1 && index < shover.0 {
                 if self
                     .solidity
@@ -2181,7 +2597,7 @@ impl Simulation {
             conductors: &self.conductors,
         };
         let (clipped, _) =
-            crate::entity::collide_move_among(&collision, min, max, movement, &obstacles);
+            crate::entity::collide_move_among(&collision, min, max, movement, obstacles);
         clipped
     }
 
@@ -2314,10 +2730,12 @@ impl Simulation {
         out.extend(carts.map(|cart| crate::minecart::cart_aabb(cart.pos)));
         let other_carts = out.len();
         self.append_blocks_in_flight(out);
-        for body in &self.bodies {
-            if matches!(body.physics, crate::entity::BodyPhysics::Frozen { .. }) {
-                if let Some(bounds) = self.cart_body_obstacle(body) {
-                    out.push(bounds);
+        if self.has_cart_blocking_bodies {
+            for body in &self.bodies {
+                if matches!(body.physics, crate::entity::BodyPhysics::Frozen { .. }) {
+                    if let Some(bounds) = self.cart_body_obstacle(body) {
+                        out.push(bounds);
+                    }
                 }
             }
         }
@@ -2518,6 +2936,19 @@ impl Simulation {
                 } | crate::entity::BodyPhysics::Hen { .. }
             )
         });
+        self.has_hard_colliding_bodies = self
+            .bodies
+            .iter()
+            .any(|b| crate::entity::hard_collides(&b.kind));
+        self.has_cart_blocking_bodies = self.bodies.iter().any(|b| {
+            matches!(b.physics, crate::entity::BodyPhysics::Frozen { .. })
+                && crate::entity::entity_behaviour(&b.kind)
+                    .is_some_and(|k| k.obstructs_a_cart())
+        });
+        self.has_riders = self
+            .bodies
+            .iter()
+            .any(|b| matches!(b.physics, crate::entity::BodyPhysics::Rider { .. }));
         self.invalidate_entity_sleep();
         // Standing bodies, then riders — two passes over the one collection,
         // because the order this view is built in is observable (it is the order
@@ -2575,6 +3006,11 @@ impl Simulation {
     /// The live minecarts.
     pub fn minecarts(&self) -> &[crate::minecart::MinecartState] {
         &self.minecarts
+    }
+
+    /// The live primed TNT entities.
+    pub fn primed_tnts(&self) -> &[crate::explosion::PrimedTnt] {
+        &self.tnts
     }
 
     /// The live non-minecart body/rider instances.

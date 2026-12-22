@@ -722,52 +722,102 @@ impl World {
         if self.bounds.contains(pos) {
             return true;
         }
-        // Round outwards to a whole step, so travel costs one reallocation per
-        // `GROWTH_STEP` blocks rather than one per block. Saturating, so a
-        // coordinate near the end of the range cannot wrap the overshoot round
-        // into a small number.
+        // Grow geometrically along any breached axis (at least `GROWTH_STEP`,
+        // rounded to `GROWTH_STEP`) so travelling machines or falling fluid do
+        // O(log N) reallocations instead of O(N) copies every 16 blocks. If
+        // geometric growth would exceed `growth_limit`, fall back to the exact
+        // minimal `GROWTH_STEP` expansion.
         let floor_step = |v: i32| v.div_euclid(GROWTH_STEP) * GROWTH_STEP;
-        let lo = |current: i32, p: i32| current.min(floor_step(p));
-        let hi = |current: i32, p: i32| current.max(floor_step(p).saturating_add(GROWTH_STEP - 1));
-        let (min, max) = (
+        let round_up_step = |v: i32| ((v.saturating_add(GROWTH_STEP - 1)) / GROWTH_STEP) * GROWTH_STEP;
+        let lo_min = |current: i32, p: i32| current.min(floor_step(p));
+        let hi_min = |current: i32, p: i32| current.max(floor_step(p).saturating_add(GROWTH_STEP - 1));
+        let span = |a: i32, b: i32| u128::from((i64::from(b) - i64::from(a) + 1) as u64);
+
+        let cur = self.bounds;
+        let (sx_cur, sy_cur, sz_cur) = cur.size();
+        let lo_geo = |current: i32, p: i32, axis_len: u32| {
+            if p < current {
+                let extra = round_up_step((axis_len as i32 / 2).max(GROWTH_STEP));
+                floor_step(p).min(current.saturating_sub(extra))
+            } else {
+                current
+            }
+        };
+        let hi_geo = |current: i32, p: i32, axis_len: u32| {
+            if p > current {
+                let extra = round_up_step((axis_len as i32 / 2).max(GROWTH_STEP));
+                floor_step(p)
+                    .saturating_add(GROWTH_STEP - 1)
+                    .max(current.saturating_add(extra))
+            } else {
+                current
+            }
+        };
+        let (geo_min, geo_max) = (
             Pos::new(
-                lo(self.bounds.min.x, pos.x),
-                lo(self.bounds.min.y, pos.y),
-                lo(self.bounds.min.z, pos.z),
+                lo_geo(cur.min.x, pos.x, sx_cur),
+                lo_geo(cur.min.y, pos.y, sy_cur),
+                lo_geo(cur.min.z, pos.z, sz_cur),
             ),
             Pos::new(
-                hi(self.bounds.max.x, pos.x),
-                hi(self.bounds.max.y, pos.y),
-                hi(self.bounds.max.z, pos.z),
+                hi_geo(cur.max.x, pos.x, sx_cur),
+                hi_geo(cur.max.y, pos.y, sy_cur),
+                hi_geo(cur.max.z, pos.z, sz_cur),
             ),
         );
-        // Measured before the region is built, and in `u128`: `Bounds::size`
-        // subtracts in `i32` and `volume` multiplies into a `u64`, so a write
-        // far enough away overflows *both* — and a wrapped volume would look
-        // small, slip past the cap, and allocate whatever the garbage said.
-        let span = |a: i32, b: i32| u128::from((i64::from(b) - i64::from(a) + 1) as u64);
-        if span(min.x, max.x) * span(min.y, max.y) * span(min.z, max.z)
-            > u128::from(self.growth_limit)
+        let (min, max) = if span(geo_min.x, geo_max.x)
+            * span(geo_min.y, geo_max.y)
+            * span(geo_min.z, geo_max.z)
+            <= u128::from(self.growth_limit)
         {
-            return false;
-        }
+            (geo_min, geo_max)
+        } else {
+            let (m_min, m_max) = (
+                Pos::new(
+                    lo_min(cur.min.x, pos.x),
+                    lo_min(cur.min.y, pos.y),
+                    lo_min(cur.min.z, pos.z),
+                ),
+                Pos::new(
+                    hi_min(cur.max.x, pos.x),
+                    hi_min(cur.max.y, pos.y),
+                    hi_min(cur.max.z, pos.z),
+                ),
+            );
+            if span(m_min.x, m_max.x) * span(m_min.y, m_max.y) * span(m_min.z, m_max.z)
+                > u128::from(self.growth_limit)
+            {
+                return false;
+            }
+            (m_min, m_max)
+        };
         let grown = Bounds::new(min, max);
         let mut states = vec![StateId::AIR; grown.volume() as usize];
-        // Only non-air needs carrying over, and skipping air makes the copy
-        // proportional to what the build actually contains rather than to the
-        // volume it rattles around in.
+        // Contiguous X-row copies avoid per-cell division/modulo coordinate decoding.
         let old = self.bounds;
-        for (index, state) in self.states.iter().enumerate() {
-            if *state == StateId::AIR {
-                continue;
-            }
-            if let Some(index) = old.position_of(index).and_then(|p| grown.index(p)) {
-                states[index] = *state;
+        let (old_sx, old_sy, old_sz) = (
+            self.size[0] as usize,
+            self.size[1] as usize,
+            self.size[2] as usize,
+        );
+        let old_layer = self.layer_stride;
+        let (x, y, z) = grown.size();
+        let new_sx = x as usize;
+        let new_layer = new_sx * z as usize;
+        let dx_off = (old.min.x - grown.min.x) as usize;
+        let dy_off = (old.min.y - grown.min.y) as usize;
+        let dz_off = (old.min.z - grown.min.z) as usize;
+        for oy in 0..old_sy {
+            let src_y = oy * old_layer;
+            let dst_y = (dy_off + oy) * new_layer;
+            for oz in 0..old_sz {
+                let src = src_y + oz * old_sx;
+                let dst = dst_y + (dz_off + oz) * new_sx + dx_off;
+                states[dst..dst + old_sx].copy_from_slice(&self.states[src..src + old_sx]);
             }
         }
-        let (x, y, z) = grown.size();
         self.size = [x, y, z];
-        self.layer_stride = self.size[0] as usize * self.size[2] as usize;
+        self.layer_stride = new_layer;
         self.bounds = grown;
         self.states = states;
         if !self.dirty_pages.is_empty() {

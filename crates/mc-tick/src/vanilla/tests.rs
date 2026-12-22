@@ -972,6 +972,262 @@ fn a_decorated_build_loads_and_its_piston_still_fires() {
     );
 }
 
+#[test]
+fn glazed_terracotta_push_only_is_never_pulled_directly_or_via_slime() {
+    use crate::Bounds;
+    let mut sim = crate::Simulation::new(Bounds::new(Pos::new(0, 0, 0), Pos::new(15, 8, 8)));
+    let sp = sim
+        .registry_mut()
+        .intern("minecraft:sticky_piston[extended=false,facing=east]")
+        .unwrap();
+    let glazed = sim
+        .registry_mut()
+        .intern("minecraft:white_glazed_terracotta[facing=north]")
+        .unwrap();
+    let slime = sim.registry_mut().intern("minecraft:slime_block").unwrap();
+    let lever = sim
+        .registry_mut()
+        .intern("minecraft:lever[face=floor,facing=north,powered=false]")
+        .unwrap();
+    let stone = sim.registry_mut().intern("minecraft:stone").unwrap();
+
+    // Case 1 (z=2): Sticky piston directly pushes glazed terracotta, then retracts -> must NOT pull it back.
+    sim.world_mut().set(Pos::new(2, 2, 2), sp);
+    sim.world_mut().set(Pos::new(3, 2, 2), glazed);
+    sim.world_mut().set(Pos::new(2, 1, 1), stone);
+    sim.world_mut().set(Pos::new(2, 2, 1), lever);
+
+    // Case 2 (z=5): Sticky piston pushes slime + glazed terracotta above slime -> glazed moves forward
+    // on push? No, glazed is non-sticky on side, so place glazed BEHIND slime along push line?
+    // Place piston at (2,2,5) pushing east -> slime at (3,2,5) -> glazed at (4,2,5). On retract,
+    // sticky piston pulls slime from (4,2,5) to (3,2,5), and slime must NOT pull glazed from (5,2,5)!
+    sim.world_mut().set(Pos::new(2, 2, 5), sp);
+    sim.world_mut().set(Pos::new(3, 2, 5), slime);
+    sim.world_mut().set(Pos::new(4, 2, 5), glazed);
+    sim.world_mut().set(Pos::new(2, 1, 6), stone);
+    sim.world_mut().set(Pos::new(2, 2, 6), lever);
+
+    intern_companions(sim.registry_mut());
+    let mut table = std::mem::take(sim.behaviours_mut());
+    register_all(sim.registry_mut(), &mut table);
+    *sim.behaviours_mut() = table;
+
+    // Extend both pistons
+    sim.use_block(Pos::new(2, 2, 1));
+    sim.use_block(Pos::new(2, 2, 6));
+    sim.run_until_quiescent(20);
+    assert_eq!(sim.world().get(Pos::new(4, 2, 2)), glazed, "direct push moves glazed");
+    assert_eq!(sim.world().get(Pos::new(5, 2, 5)), glazed, "slime push moves glazed");
+
+    // Retract both pistons
+    sim.use_block(Pos::new(2, 2, 1));
+    sim.use_block(Pos::new(2, 2, 6));
+    sim.run_until_quiescent(20);
+    assert_eq!(
+        sim.world().get(Pos::new(4, 2, 2)),
+        glazed,
+        "sticky piston must NOT pull PUSH_ONLY glazed terracotta directly"
+    );
+    assert_eq!(
+        sim.world().get(Pos::new(5, 2, 5)),
+        glazed,
+        "slime chain must NOT pull PUSH_ONLY glazed terracotta backwards"
+    );
+    assert_eq!(sim.world().get(Pos::new(3, 2, 5)), slime, "slime itself retracts");
+}
+
+#[test]
+fn snowy_grass_block_updates_and_triggers_observer() {
+    use crate::Bounds;
+    let mut sim = crate::Simulation::new(Bounds::new(Pos::new(0, 0, 0), Pos::new(10, 8, 8)));
+    let grass = sim
+        .registry_mut()
+        .intern("minecraft:grass_block[snowy=true]")
+        .unwrap();
+    let powder = sim.registry_mut().intern("minecraft:powder_snow").unwrap();
+    let obs = sim
+        .registry_mut()
+        .intern("minecraft:observer[facing=east,powered=false]")
+        .unwrap();
+    let piston = sim
+        .registry_mut()
+        .intern("minecraft:piston[extended=false,facing=east]")
+        .unwrap();
+    let lever = sim
+        .registry_mut()
+        .intern("minecraft:lever[face=floor,facing=north,powered=false]")
+        .unwrap();
+    let stone = sim.registry_mut().intern("minecraft:stone").unwrap();
+
+    // Grass at (4,2,3) with powder_snow at (4,3,3) and observer at (3,2,3) watching east.
+    // Piston at (3,3,3) pushes powder_snow east off the grass block.
+    sim.world_mut().set(Pos::new(4, 2, 3), grass);
+    sim.world_mut().set(Pos::new(4, 3, 3), powder);
+    sim.world_mut().set(Pos::new(3, 2, 3), obs);
+    sim.world_mut().set(Pos::new(3, 3, 3), piston);
+    sim.world_mut().set(Pos::new(3, 2, 2), stone);
+    sim.world_mut().set(Pos::new(3, 3, 2), lever);
+
+    intern_companions(sim.registry_mut());
+    let mut table = std::mem::take(sim.behaviours_mut());
+    register_all(sim.registry_mut(), &mut table);
+    *sim.behaviours_mut() = table;
+    assert_eq!(sim.unknown_report(), None);
+
+    sim.use_block(Pos::new(3, 3, 2));
+    let mut observer_fired = false;
+    for _ in 0..20 {
+        sim.step();
+        let d = sim.registry().descriptor(sim.world().get(Pos::new(3, 2, 3))).unwrap();
+        if d.contains("powered=true") {
+            observer_fired = true;
+        }
+    }
+    assert_eq!(
+        sim.registry().descriptor(sim.world().get(Pos::new(4, 2, 3))),
+        Some("minecraft:grass_block[snowy=false]")
+    );
+    assert!(observer_fired, "observer watching grass_block must fire when snowy flips");
+}
+
+#[test]
+fn waterlogged_block_strips_on_piston_land_and_rewaterlogs_from_infinite_water() {
+    use crate::Bounds;
+    let mut sim = crate::Simulation::new(Bounds::new(Pos::new(0, 0, 0), Pos::new(12, 8, 8)));
+    let water = sim.registry_mut().intern("minecraft:water[level=0]").unwrap();
+    let fence = sim
+        .registry_mut()
+        .intern("minecraft:oak_fence[east=false,north=false,south=false,waterlogged=false,west=false]")
+        .unwrap();
+    let wall_wet = sim
+        .registry_mut()
+        .intern("minecraft:cobblestone_wall[east=none,north=none,south=none,up=true,waterlogged=true,west=none]")
+        .unwrap();
+    let piston = sim
+        .registry_mut()
+        .intern("minecraft:piston[extended=false,facing=east]")
+        .unwrap();
+    let lever = sim
+        .registry_mut()
+        .intern("minecraft:lever[face=floor,facing=north,powered=false]")
+        .unwrap();
+    let stone = sim.registry_mut().intern("minecraft:stone").unwrap();
+
+    // Piston pushes wet wall from (3,2,3) to (4,2,3). Below (4,2,3) is a solid-floor fence (4,1,3).
+    // Two water sources flank (4,2,3) at (4,2,2) and (4,2,4) with stone containment around.
+    sim.world_mut().set(Pos::new(2, 2, 3), piston);
+    sim.world_mut().set(Pos::new(3, 2, 3), wall_wet);
+    sim.world_mut().set(Pos::new(4, 1, 3), fence);
+    sim.world_mut().set(Pos::new(4, 2, 2), water);
+    sim.world_mut().set(Pos::new(4, 2, 4), water);
+    // Contain the flanking sources so they don't drain.
+    for (x, y, z) in [
+        (4, 1, 2), (4, 1, 4), (3, 2, 2), (5, 2, 2), (4, 2, 1),
+        (3, 2, 4), (5, 2, 4), (4, 2, 5), (5, 2, 3),
+    ] {
+        sim.world_mut().set(Pos::new(x, y, z), stone);
+    }
+    sim.world_mut().set(Pos::new(2, 1, 2), stone);
+    sim.world_mut().set(Pos::new(2, 2, 2), lever);
+
+    intern_companions(sim.registry_mut());
+    let mut table = std::mem::take(sim.behaviours_mut());
+    register_all(sim.registry_mut(), &mut table);
+    *sim.behaviours_mut() = table;
+    let (water_kinds, bubble_kinds) = fluid_tables(sim.registry());
+    sim.set_fluid_tables(water_kinds, bubble_kinds);
+
+    sim.use_block(Pos::new(2, 2, 2));
+    // Step 3 ticks so the piston finishes moving (tick 0 event -> lands tick 2).
+    for _ in 0..3 {
+        sim.step();
+    }
+    let landed = sim.registry().descriptor(sim.world().get(Pos::new(4, 2, 3))).unwrap();
+    assert!(
+        landed.contains("cobblestone_wall") && landed.contains("waterlogged=false"),
+        "normal piston landing must strip waterlogged=true, got {landed}"
+    );
+    // Advance 10 ticks so the two flanking sources re-waterlog (4,2,3) via infinite water!
+    for _ in 0..10 {
+        sim.step();
+    }
+    let flooded = sim.registry().descriptor(sim.world().get(Pos::new(4, 2, 3))).unwrap();
+    assert!(
+        flooded.contains("cobblestone_wall") && flooded.contains("waterlogged=true"),
+        "infinite water over solid floor must re-waterlog dry SimpleWaterloggedBlock, got {flooded}"
+    );
+}
+
+#[test]
+fn horizontal_honey_block_carries_grounded_minecart() {
+    use crate::Bounds;
+    let mut sim = crate::Simulation::new(Bounds::new(Pos::new(0, 0, 0), Pos::new(12, 8, 8)));
+    let honey = sim.registry_mut().intern("minecraft:honey_block").unwrap();
+    let rail = sim
+        .registry_mut()
+        .intern("minecraft:detector_rail[powered=false,shape=east_west,waterlogged=false]")
+        .unwrap();
+    let piston = sim
+        .registry_mut()
+        .intern("minecraft:piston[extended=false,facing=east]")
+        .unwrap();
+    let lever = sim
+        .registry_mut()
+        .intern("minecraft:lever[face=floor,facing=north,powered=false]")
+        .unwrap();
+    let stone = sim.registry_mut().intern("minecraft:stone").unwrap();
+
+    sim.world_mut().set(Pos::new(2, 2, 3), piston);
+    sim.world_mut().set(Pos::new(3, 2, 3), honey);
+    sim.world_mut().set(Pos::new(3, 3, 3), rail);
+    sim.world_mut().set(Pos::new(2, 1, 2), stone);
+    sim.world_mut().set(Pos::new(2, 2, 2), lever);
+
+    intern_companions(sim.registry_mut());
+    let mut table = std::mem::take(sim.behaviours_mut());
+    register_all(sim.registry_mut(), &mut table);
+    *sim.behaviours_mut() = table;
+    let (mut solidity, frictions, mut heights, webs) = physics_tables(sim.registry());
+    solidity[honey.raw() as usize] = true;
+    heights[honey.raw() as usize] = 0.9375;
+    sim.set_physics_tables(solidity, frictions, heights, webs);
+    let (rails, conductors) = rail_tables(sim.registry());
+    sim.set_rail_tables(rails, conductors);
+
+    // Spawn a minecart resting directly on top of the honey block (no rail needed).
+    sim.world_mut().set(Pos::new(3, 3, 3), StateId::AIR);
+    sim.spawn_minecart("minecraft:minecart".to_string(), [3.5, 2.9375, 3.5], [0.0, 0.0, 0.0]);
+    sim.step(); // settle on_ground = true
+    assert!(sim.minecarts()[0].on_ground, "cart should rest on honey block");
+    let x_before = sim.minecarts()[0].pos[0];
+
+    sim.use_block(Pos::new(2, 2, 2));
+    for _ in 0..5 {
+        sim.step();
+    }
+    let x_after = sim.minecarts()[0].pos[0];
+    assert!(
+        (x_after - (x_before + 1.0)).abs() < 1e-6,
+        "honey block should carry grounded minecart +1.0 east: {x_before} -> {x_after}"
+    );
+}
+
+#[test]
+fn pre_1_21_9_chain_is_accepted_as_material() {
+    use crate::Bounds;
+    let mut sim = crate::Simulation::new(Bounds::new(Pos::new(0, 0, 0), Pos::new(4, 4, 4)));
+    let chain = sim
+        .registry_mut()
+        .intern("minecraft:chain[axis=y,waterlogged=false]")
+        .unwrap();
+    sim.world_mut().set(Pos::new(1, 1, 1), chain);
+    intern_companions(sim.registry_mut());
+    let mut table = std::mem::take(sim.behaviours_mut());
+    register_all(sim.registry_mut(), &mut table);
+    *sim.behaviours_mut() = table;
+    assert_eq!(sim.unknown_report(), None);
+}
+
 mod indexed_wire_tests {
     use super::*;
     use crate::wire::{WireSide, WireWorld};

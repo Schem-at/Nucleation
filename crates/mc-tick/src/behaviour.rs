@@ -1221,8 +1221,10 @@ impl<'a> TickCtx<'a> {
                 self.drain();
             }
         }
-        self.update_neighbors_and_drain(pos);
-        self.update_neighbour_shapes_and_drain(pos);
+        if self.world.get(pos) == state {
+            self.update_neighbors_and_drain(pos);
+            self.update_neighbour_shapes_and_drain(pos);
+        }
         let final_state = self.world.get(pos);
         let final_flags = self.behaviours.map_or(0, |t| t.flags_of(final_state));
         if observing || (final_flags & (FLAG_INERT | FLAG_NO_NEIGHBOR) == 0) {

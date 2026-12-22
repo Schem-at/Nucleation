@@ -286,6 +286,7 @@ fn add_block_line_flags(
             || !adheres_flags(previous_f, back_f)
             || (back_f & MOV_MOVABLE == 0)
             || (back_f & MOV_DESTROYS != 0)
+            || (back_f & MOV_PUSH_ONLY != 0)
             || back == piston
         {
             break;
@@ -507,7 +508,10 @@ fn resolve_pull_flags(world: &World, table: &[u8], piston: Pos, facing: Dir) -> 
     }
 
     let start_f = mov_flags(world, table, start);
-    if (start_f & MOV_EMPTY != 0) || (start_f & MOV_MOVABLE == 0) {
+    if (start_f & MOV_EMPTY != 0)
+        || (start_f & MOV_MOVABLE == 0)
+        || (start_f & MOV_PUSH_ONLY != 0)
+    {
         return SmallPushPlan {
             to_push: SmallPosVec::new(),
             to_destroy: SmallPosVec::new(),
@@ -522,7 +526,7 @@ fn resolve_pull_flags(world: &World, table: &[u8], piston: Pos, facing: Dir) -> 
         piston,
         push_dir,
         start,
-        push_dir,
+        facing,
         &mut to_push,
         &mut to_destroy,
     ) {
@@ -741,6 +745,9 @@ fn add_block_line(
             || !movability.is_movable(world, back)
             // allowDestroy is false here too: a breakable block ends the chain.
             || movability.destroys(world, back)
+            // `PistonBaseBlock.isPushable(..., push_dir.opposite())`: PUSH_ONLY
+            // (glazed terracotta) can never be pulled in the backward sticky chain.
+            || movability.push_only(world, back)
             || back == piston
         {
             break;
@@ -892,7 +899,10 @@ fn resolve_pull_small(
         };
     }
 
-    if movability.is_empty(world, start) || !movability.is_movable(world, start) {
+    if movability.is_empty(world, start)
+        || !movability.is_movable(world, start)
+        || movability.push_only(world, start)
+    {
         return SmallPushPlan {
             to_push: SmallPosVec::new(),
             to_destroy: SmallPosVec::new(),
@@ -907,7 +917,7 @@ fn resolve_pull_small(
         piston,
         push_dir,
         start,
-        push_dir,
+        facing,
         &mut to_push,
         &mut to_destroy,
     ) {

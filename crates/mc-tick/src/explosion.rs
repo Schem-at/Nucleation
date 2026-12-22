@@ -47,6 +47,18 @@ pub fn tnt_aabb(pos: [f64; 3]) -> ([f64; 3], [f64; 3]) {
 /// Returns `true` when the fuse ran out — the caller owns the explosion,
 /// because the explosion needs the whole simulation.
 pub fn tick_tnt(tnt: &mut PrimedTnt, world: &dyn CollisionWorld) -> bool {
+    let (wmin, wmax) = tnt_aabb(tnt.pos);
+    let (_water_h, flow_sum) = crate::entity::water_in_box(wmin, wmax, world);
+    let flow_len_sq =
+        flow_sum[0] * flow_sum[0] + flow_sum[1] * flow_sum[1] + flow_sum[2] * flow_sum[2];
+    if flow_len_sq >= 1.0e-5 {
+        let len = flow_len_sq.sqrt();
+        if len >= 1.0e-4 {
+            for (vel, axis) in tnt.vel.iter_mut().zip(flow_sum) {
+                *vel += axis / len * 0.014;
+            }
+        }
+    }
     tnt.vel[1] -= 0.04;
     let (min, max) = tnt_aabb(tnt.pos);
     let (moved, on_ground) = move_box(world, min, max, tnt.vel);

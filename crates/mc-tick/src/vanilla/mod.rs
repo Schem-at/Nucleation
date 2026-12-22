@@ -226,6 +226,12 @@ pub struct VanillaRules {
     /// Water per state: plain water blocks, waterlogged states and bubble
     /// columns (`getFluidState`).
     waters: StateTable<crate::fluid::WaterKind>,
+    /// Dry `SimpleWaterloggedBlock` state -> `waterlogged=true` counterpart
+    /// (`LiquidBlockContainer.placeLiquid` when infinite water forms a source).
+    waterlog_wet: StateTable<StateId>,
+    /// Vanilla `BlockStateBase.isSolid()` floor predicate for infinite-water
+    /// source conversion (`FlowingFluid.getNewLiquid`).
+    fluid_floors: StateSet,
     /// The plain `minecraft:water` state for each legacy `level` value.
     water_levels: HashMap<u8, StateId>,
     /// Bubble columns: `Some(drag_down)`.

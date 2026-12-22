@@ -401,6 +401,19 @@ impl Simulation {
                 } | crate::entity::BodyPhysics::Hen { .. }
             )
         });
+        self.has_hard_colliding_bodies = self
+            .bodies
+            .iter()
+            .any(|b| crate::entity::hard_collides(&b.kind));
+        self.has_cart_blocking_bodies = self.bodies.iter().any(|b| {
+            matches!(b.physics, crate::entity::BodyPhysics::Frozen { .. })
+                && crate::entity::entity_behaviour(&b.kind)
+                    .is_some_and(|k| k.obstructs_a_cart())
+        });
+        self.has_riders = self
+            .bodies
+            .iter()
+            .any(|b| matches!(b.physics, crate::entity::BodyPhysics::Rider { .. }));
         self.tnts = checkpoint.tnts.clone();
         self.arrows = checkpoint.arrows.clone();
         self.wind_charges = checkpoint.wind_charges.clone();

@@ -47,7 +47,7 @@ impl Descriptor {
     }
 
     pub(crate) fn physics(&self) -> Option<Physics> {
-        physics::lookup(&self.name, |k| self.get(k))
+        lookup_physics(&self.name, |k| self.get(k))
     }
 
     /// A boolean property, defaulting to false.
@@ -125,6 +125,19 @@ fn format_descriptor(name: &str, props: &mut [(&str, &str)]) -> String {
     out
 }
 
+/// Look up blockpedia physics with pre-1.21.9 legacy name aliases (e.g.
+/// `minecraft:chain` → `minecraft:iron_chain`).
+fn lookup_physics<'a>(
+    name: &str,
+    prop: impl Fn(&str) -> Option<&'a str> + Copy,
+) -> Option<Physics> {
+    physics::lookup(name, prop).or_else(|| {
+        (name == "minecraft:chain")
+            .then(|| physics::lookup("minecraft:iron_chain", prop))
+            .flatten()
+    })
+}
+
 /// Zero-allocation borrowed view of a parsed block descriptor for internal
 /// registration and table-building passes.
 pub(super) struct DescriptorRef<'a> {
@@ -147,7 +160,7 @@ impl<'a> DescriptorRef<'a> {
             properties,
             physics: None,
         };
-        d.physics = physics::lookup(name, |k| d.get(k));
+        d.physics = lookup_physics(name, |k| d.get(k));
         d
     }
 

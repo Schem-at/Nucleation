@@ -475,6 +475,18 @@ pub struct Checkpoint {
 /// meaningfully. Duplicating a *run* is what [`Checkpoint`] is for, and that
 /// carries the mutable state rather than the behaviour table — which is
 /// immutable once built anyway.
+/// Reusable scratch buffers for `displace_entities_by_pistons` so ticks with
+/// many moving pistons and entities perform zero per-tick heap allocations.
+#[derive(Debug, Default)]
+pub(super) struct PistonDisplaceScratch {
+    pub body_pos_cache: Vec<[f64; 3]>,
+    pub body_bucket: Vec<u32>,
+    pub grid_buckets: Vec<Vec<usize>>,
+    pub bucket_yz: Vec<[f64; 4]>,
+    pub shove_obstacles: Vec<([f64; 3], [f64; 3])>,
+}
+
+/// The runtime: a world, its behaviours, its queues and its logs.
 #[derive(Debug)]
 pub struct Simulation {
     registry: StateRegistry,
@@ -497,6 +509,7 @@ pub struct Simulation {
     /// Deferred writes awaiting their block-entities phase.
     moves: Vec<PendingMove>,
     moving_phase_scratch: MovingPhaseScratch,
+    piston_displace_scratch: PistonDisplaceScratch,
     /// Torch toggle history for burnout, pruned as it ages out.
     toggles: Vec<(Pos, u64)>,
     /// Stored comparator output strengths; vanilla's ComparatorBlockEntity.
@@ -544,8 +557,14 @@ pub struct Simulation {
     has_hopper_carts: bool,
     has_tnt_minecarts: bool,
     has_egg_layers: bool,
+    has_hard_colliding_bodies: bool,
+    has_cart_blocking_bodies: bool,
+    has_riders: bool,
     /// Water per state, indexed by `StateId`; see [`Simulation::set_fluid_tables`].
     water_kinds: Vec<Option<crate::fluid::WaterKind>>,
+    /// Precomputed `waterlogged=true` -> `waterlogged=false` lookup table
+    /// indexed by `StateId::raw()` for O(1) piston landing without string work.
+    dry_waterlogged: Vec<Option<StateId>>,
     lava_kinds: Vec<Option<crate::fluid::WaterKind>>,
     /// Bubble columns per state (`Some(drag_down)`), indexed by `StateId`.
     bubble_kinds: Vec<Option<bool>>,
@@ -773,6 +792,7 @@ impl Simulation {
             pending: Vec::new(),
             moves: Vec::new(),
             moving_phase_scratch: MovingPhaseScratch::default(),
+            piston_displace_scratch: PistonDisplaceScratch::default(),
             toggles: Vec::new(),
             comparator_out: Default::default(),
             inventories: Default::default(),
@@ -797,7 +817,11 @@ impl Simulation {
             has_hopper_carts: false,
             has_tnt_minecarts: false,
             has_egg_layers: false,
+            has_hard_colliding_bodies: false,
+            has_cart_blocking_bodies: false,
+            has_riders: false,
             water_kinds: Vec::new(),
+            dry_waterlogged: Vec::new(),
             lava_kinds: Vec::new(),
             bubble_kinds: Vec::new(),
             rails: Vec::new(),
@@ -913,7 +937,20 @@ impl Simulation {
         water_kinds: Vec<Option<crate::fluid::WaterKind>>,
         bubble_kinds: Vec<Option<bool>>,
     ) {
+        let mut dry = vec![None; water_kinds.len()];
+        for (raw, kind) in water_kinds.iter().enumerate() {
+            if kind.is_some() {
+                let id = StateId(raw as u16);
+                if let Some(desc) = self.registry.descriptor(id) {
+                    if desc.contains("waterlogged=true") {
+                        let dry_desc = desc.replace("waterlogged=true", "waterlogged=false");
+                        dry[raw] = self.registry.get(&dry_desc);
+                    }
+                }
+            }
+        }
         self.water_kinds = water_kinds;
+        self.dry_waterlogged = dry;
         self.bubble_kinds = bubble_kinds;
     }
 
