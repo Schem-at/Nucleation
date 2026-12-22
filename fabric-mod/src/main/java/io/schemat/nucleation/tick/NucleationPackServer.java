@@ -33,15 +33,21 @@ public final class NucleationPackServer {
     public static final int MAGIC_PREFIX = 0xF88000;
     public static final int SCOPE_MAGIC_PREFIX = 0xF70000;
     public static final int PIN_MAGIC_PREFIX = 0xF60000;
+    public static final int VOXEL_MAGIC_PREFIX = 0xF50000;
     public static final int SCOPE_COLUMNS = 64;
+
+    public static final int VOXEL_MODE_WAVEFRONT = 0;
+    public static final int VOXEL_MODE_HEATMAP = 1;
 
     public static final int STYLE_OFF = 0;
     public static final int STYLE_FIELD = 1;
     public static final int STYLE_FRAME = 2;
     public static final int STYLE_GRID = 3;
     public static final int STYLE_CORNERS = 4;
+    public static final int STYLE_WAVEFRONT = 5;
+    public static final int STYLE_HEATMAP = 6;
     /** Internal style for the live ticking-activity highlight box inside a region. */
-    public static final int STYLE_ACTIVITY = 5;
+    public static final int STYLE_ACTIVITY = 7;
 
     public static final int STATE_DYNAMIC = 0;
     public static final int STATE_LIVE_COMPILED = 1;
@@ -86,6 +92,13 @@ public final class NucleationPackServer {
         int c = colorId & 15;
         int s = Math.max(0, Math.min(15, signal));
         return PIN_MAGIC_PREFIX | (c << 8) | s;
+    }
+
+    /** Encode a 3D activity/wavefront voxel (`R=0xF5, G=mode 0..1, B=intensity 0..255`). */
+    public static int encodeActivityVoxel(int mode, int intensity) {
+        int m = mode & 0xFF;
+        int v = Math.max(0, Math.min(255, intensity));
+        return VOXEL_MAGIC_PREFIX | (m << 8) | v;
     }
 
     public static synchronized boolean isReady() {
@@ -379,14 +392,21 @@ public final class NucleationPackServer {
                     if (bytes.r == 0xf7) {
                         // 64-column oscilloscope lane slice: packed 16-bit (val, prev, colorId, flags)
                         int packed = (bytes.g << 8) | bytes.b;
-                        nucInfo = vec4(7.0, float(packed), uv);
+                        nucInfo = vec4(10.0, float(packed), uv);
                         nucPos = vec4(Position, 0.0);
                         return;
                     }
                     if (bytes.r == 0xf6) {
                         // 16-color glowing 3D probe pin on a probed block
                         int packed = (bytes.g << 8) | bytes.b;
-                        nucInfo = vec4(6.0, float(packed), uv);
+                        nucInfo = vec4(9.0, float(packed), uv);
+                        nucPos = vec4(Position, 0.0);
+                        return;
+                    }
+                    if (bytes.r == 0xf5) {
+                        // 3D wavefront / heatmap activity voxel: G=mode (0=wavefront, 1=heatmap), B=intensity (0..255)
+                        int packed = (bytes.g << 8) | bytes.b;
+                        nucInfo = vec4(8.0, float(packed), uv);
                         nucPos = vec4(Position, 0.0);
                         return;
                     }
@@ -535,15 +555,78 @@ public final class NucleationPackServer {
                     return vec4(rgb, 1.0);
                 }
 
+                vec3 nucWavefrontColor(float v) {
+                    vec3 c0 = vec3(0.95, 0.42, 0.10); // deep amber trailing wake
+                    vec3 c1 = vec3(1.00, 0.76, 0.18); // warm gold wake
+                    vec3 c2 = vec3(0.18, 0.52, 1.00); // electric blue mid-wave
+                    vec3 c3 = vec3(0.12, 0.96, 1.00); // crisp cyan
+                    vec3 c4 = vec3(0.94, 1.00, 1.00); // white-hot leading edge
+                    if (v < 0.25) return mix(c0, c1, v / 0.25);
+                    if (v < 0.55) return mix(c1, c2, (v - 0.25) / 0.30);
+                    if (v < 0.85) return mix(c2, c3, (v - 0.55) / 0.30);
+                    return mix(c3, c4, (v - 0.85) / 0.15);
+                }
+
+                vec3 nucHeatmapColor(float v) {
+                    vec3 c0 = vec3(0.12, 0.38, 1.00); // thermal blue
+                    vec3 c1 = vec3(0.14, 0.92, 0.48); // emerald
+                    vec3 c2 = vec3(1.00, 0.90, 0.14); // yellow
+                    vec3 c3 = vec3(1.00, 0.16, 0.18); // hot crimson
+                    if (v < 0.33) return mix(c0, c1, v / 0.33);
+                    if (v < 0.66) return mix(c1, c2, (v - 0.33) / 0.33);
+                    return mix(c2, c3, (v - 0.66) / 0.34);
+                }
+
+                vec4 nucShadeVoxel(int packed, vec2 uv) {
+                    int mode = (packed >> 8) & 255;
+                    float lvl = clamp(float(packed & 255) / 255.0, 0.0, 1.0);
+                    if (lvl < 0.01) {
+                        discard;
+                    }
+                    vec2 edge = min(uv, 1.0 - uv);
+                    float minE = min(edge.x, edge.y);
+                    float maxE = max(edge.x, edge.y);
+                    float t = GameTime * 1200.0;
+
+                    float edgeW = 0.045 + 0.055 * lvl;
+                    float border = 1.0 - smoothstep(edgeW * 0.45, edgeW, minE);
+                    float bracket = (1.0 - smoothstep(0.06, 0.12 + 0.04 * lvl, minE)) * step(maxE, 0.34);
+
+                    float band = (mode == 0)
+                            ? fract((uv.x + uv.y) * 5.0 - t * 0.45)
+                            : fract((uv.x - uv.y) * 4.0 + t * 0.18);
+                    float bandWidth = 0.08 + 0.34 * lvl * lvl;
+                    float holoFill = step(band, bandWidth) * smoothstep(0.18, 0.85, lvl) * 0.68;
+
+                    vec2 c = abs(uv - 0.5);
+                    float core = (1.0 - smoothstep(0.06, 0.14, c.x + c.y)) * smoothstep(0.72, 0.96, lvl) * 0.75;
+
+                    float mask = max(max(border, bracket), max(holoFill, core));
+                    if (mask < 0.28) {
+                        discard;
+                    }
+
+                    vec3 baseRgb = (mode == 0) ? nucWavefrontColor(lvl) : nucHeatmapColor(lvl);
+                    float shimmer = (mode == 0)
+                            ? (0.90 + 0.10 * sin(t * 2.2 + (uv.x + uv.y) * 6.28318))
+                            : (0.92 + 0.08 * sin(t * 1.4 + (uv.x - uv.y) * 6.28318));
+                    float hotWhite = clamp(bracket * 0.25 + core * 0.45 + smoothstep(0.82, 1.0, lvl) * 0.28, 0.0, 0.65);
+                    vec3 rgb = mix(baseRgb, vec3(1.0), hotWhite) * shimmer * (0.65 + 0.35 * lvl);
+                    return vec4(rgb, 1.0);
+                }
+
                 vec4 nucShadeField() {
                     int style = int(nucInfo.x + 0.5);
                     int state = int(nucInfo.y + 0.5);
                     vec2 uv = nucInfo.zw;
-                    if (style == 7) {
+                    if (style == 10) {
                         return nucShadeScope(state, uv);
                     }
-                    if (style == 6) {
+                    if (style == 9) {
                         return nucShadePin(state, uv);
+                    }
+                    if (style == 8) {
+                        return nucShadeVoxel(state, uv);
                     }
                     float boost = clamp(nucPos.w, 0.0, 1.0);
 
@@ -625,8 +708,12 @@ public final class NucleationPackServer {
                         // Corners: ultra-clean L-brackets at the 8 corners only
                         frameMask = bracket;
                         pattern = scanWave * bracket * 0.35;
+                    } else if (style == 5 || style == 6) {
+                        // Wavefront / Heatmap outer frame: subtle hairline + corner brackets so interior voxels stand out
+                        frameMask = max(border * 0.68, bracket * 0.90);
+                        pattern = 0.0;
                     } else {
-                        // Activity (style 5, opt-in): subtle thin dashed outline around actively ticking blocks
+                        // Activity (style 7, opt-in): subtle thin dashed outline around actively ticking blocks
                         float dash = step(0.45, fract((bPos.x + bPos.y) * 0.65 - t * 0.25));
                         float thinEdge = (1.0 - smoothstep(0.025, 0.065, minEdge)) * dash;
                         frameMask = max(bracket * 0.75, thinEdge);

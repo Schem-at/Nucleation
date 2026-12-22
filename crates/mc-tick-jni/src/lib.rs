@@ -5,6 +5,7 @@
 
 pub mod engine;
 pub mod fuzz;
+pub mod heatmap;
 
 use engine::{ContainerSnapshot, FabricRegionEngine, RegionSnapshot, ScheduledTickSnapshot};
 use jni::objects::{JByteBuffer, JClass, JDoubleArray, JIntArray, JLongArray, JObjectArray, JString};
@@ -1542,4 +1543,52 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeDr
         return std::ptr::null_mut();
     }
     vec_string_to_java_array(&mut env, &carts)
+}
+
+/// Enable or disable opt-in 3D activity heatmap / signal wavefront tracking.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeSetActivityTracking<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    enabled: jboolean,
+) {
+    if handle == 0 {
+        return;
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    engine.set_activity_tracking(enabled == JNI_TRUE);
+}
+
+/// Export up to `max_voxels` active interior cells as packed `[lx, ly, lz, intensity_0_to_255, ...]`.
+/// `mode == 0`: Wavefront (most recent 16 sim ticks), `mode == 1`: Heatmap (decayed EWMA toggle rate).
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeFetchActivityVoxels<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    mode: jint,
+    max_voxels: jint,
+) -> JIntArray<'local> {
+    if handle == 0 || max_voxels <= 0 {
+        return JIntArray::default();
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    let packed = engine.fetch_activity_voxels(mode.clamp(0, 255) as u8, max_voxels as usize);
+    match env.new_int_array(packed.len() as i32) {
+        Ok(out) => {
+            if !packed.is_empty() {
+                let _ = env.set_int_array_region(&out, 0, &packed);
+            }
+            out
+        }
+        Err(e) => {
+            throw_runtime(&mut env, &format!("new_int_array: {e}"));
+            JIntArray::default()
+        }
+    }
 }

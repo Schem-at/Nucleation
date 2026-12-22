@@ -119,7 +119,7 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
         s.sendMessage(ChatColor.GRAY + "  /nuc step [ticks] [region]             - Single-step while paused");
         s.sendMessage(ChatColor.GRAY + "  /nuc save / rewind [region]            - Instant state snapshot & restore");
         s.sendMessage(ChatColor.GRAY + "  /nuc visual <all|nodust|display|map>   - Visual filter (sim stays 100% exact)");
-        s.sendMessage(ChatColor.GRAY + "  /nuc shader <field|frame|grid|corners|activity|off|pack>");
+        s.sendMessage(ChatColor.GRAY + "  /nuc shader <field|frame|grid|corners|wavefront|heatmap|activity|off|pack>");
         s.sendMessage(ChatColor.GRAY + "  /nuc probe [wand|add <label>|list|remove <ch>|clear] - Unlimited signal probes");
         s.sendMessage(ChatColor.GRAY + "  /nuc scope [off|export|trigger <ch> <rising|falling|gt|lt|eq>|arm]");
         s.sendMessage(ChatColor.GRAY + "  /nuc fuzz <quick|seeds N|locationality WxHxL|spam csv|replay seed> [door|storage|shulker|farm]");
@@ -382,7 +382,9 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
                 case SpigotPackServer.STYLE_FIELD -> "frame";
                 case SpigotPackServer.STYLE_FRAME -> "grid";
                 case SpigotPackServer.STYLE_GRID -> "corners";
-                case SpigotPackServer.STYLE_CORNERS -> "off";
+                case SpigotPackServer.STYLE_CORNERS -> "wavefront";
+                case SpigotPackServer.STYLE_WAVEFRONT -> "heatmap";
+                case SpigotPackServer.STYLE_HEATMAP -> "off";
                 default -> "field";
             };
             ComponentBuilder r2 = new ComponentBuilder("  Tools: ").color(ChatColor.DARK_GRAY);
@@ -598,7 +600,7 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
 
     private boolean cmdShader(CommandSender s, String[] args) {
         if (args.length < 2) {
-            s.sendMessage(ChatColor.RED + "Usage: /nuc shader <field|frame|grid|corners|activity|off|pack> [region]");
+            s.sendMessage(ChatColor.RED + "Usage: /nuc shader <field|frame|grid|corners|wavefront|heatmap|activity|off|pack> [region]");
             return true;
         }
         String mode = args[1].toLowerCase(Locale.ROOT);
@@ -630,6 +632,8 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
             case "frame" -> SpigotPackServer.STYLE_FRAME;
             case "grid" -> SpigotPackServer.STYLE_GRID;
             case "corners" -> SpigotPackServer.STYLE_CORNERS;
+            case "wavefront" -> SpigotPackServer.STYLE_WAVEFRONT;
+            case "heatmap" -> SpigotPackServer.STYLE_HEATMAP;
             case "off" -> SpigotPackServer.STYLE_OFF;
             default -> -1;
         };
@@ -1041,7 +1045,7 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
         if (args.length == 2) {
             return switch (sub) {
                 case "visual" -> prefixFilter(List.of("all", "nodust", "display", "map"), args[1]);
-                case "shader" -> prefixFilter(List.of("field", "frame", "grid", "corners", "activity", "off", "pack"), args[1]);
+                case "shader" -> prefixFilter(List.of("field", "frame", "grid", "corners", "wavefront", "heatmap", "activity", "off", "pack"), args[1]);
                 case "probe" -> prefixFilter(List.of("wand", "add", "list", "remove", "clear"), args[1]);
                 case "scope" -> prefixFilter(List.of("off", "trigger", "arm", "export"), args[1]);
                 case "fuzz" -> prefixFilter(List.of("quick", "seeds", "locationality", "spam", "replay"), args[1]);

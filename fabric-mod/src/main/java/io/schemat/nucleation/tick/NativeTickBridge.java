@@ -370,4 +370,10 @@ public final class NativeTickBridge {
 
     /** Drain minecarts that rolled outside the region bounds ("id|lx|ly|lz|vx|vy|vz|yaw|slot:count:itemId,..."). */
     public static native String[] nativeDrainExitedMinecarts(long handle);
+
+    /** Enable or disable opt-in 3D activity heatmap / signal wavefront tracking. */
+    public static native void nativeSetActivityTracking(long handle, boolean enabled);
+
+    /** Fetch packed activity voxels {@code [lx, ly, lz, intensity_0_to_255, ...]} (mode: 0=wavefront, 1=heatmap). */
+    public static native int[] nativeFetchActivityVoxels(long handle, int mode, int maxVoxels);
 }

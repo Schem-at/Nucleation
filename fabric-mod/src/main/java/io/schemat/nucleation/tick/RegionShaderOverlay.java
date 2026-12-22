@@ -35,9 +35,21 @@ import org.joml.Vector3f;
 final class RegionShaderOverlay {
     private static final Identifier MODEL_ID = Identifier.fromNamespaceAndPath("nucleation", "region_field");
     private static final Brightness SHADER_BRIGHTNESS = new Brightness(15, 13);
+    private static final Quaternionf IDENTITY_ROT = new Quaternionf();
+    private static final Vector3f VOXEL_SCALE = new Vector3f(1.055f, 1.055f, 1.055f);
+    private static final Transformation HIDDEN_VOXEL_TRANSFORM = new Transformation(
+            new Vector3f(0.0f, 0.0f, 0.0f),
+            IDENTITY_ROT,
+            new Vector3f(0.0f, 0.0f, 0.0f),
+            IDENTITY_ROT
+    );
+    static final int MAX_ACTIVITY_VOXELS = 64;
 
     private final BoundingBox box;
     private final BoundingBox viewBox;
+    private final float centerX;
+    private final float centerY;
+    private final float centerZ;
     private final Set<UUID> viewers = new HashSet<>();
     private final Set<UUID> scratchShouldSee = new HashSet<>();
 
@@ -56,13 +68,39 @@ final class RegionShaderOverlay {
     private int lastActEncodedColor = -1;
     private boolean activityBoundsDirty = false;
 
+    // Pooled, capped 3D glowing voxel markers for STYLE_WAVEFRONT and STYLE_HEATMAP.
+    private final Display.ItemDisplay[] voxelPool = new Display.ItemDisplay[MAX_ACTIVITY_VOXELS];
+    private final int[] voxelLastX = new int[MAX_ACTIVITY_VOXELS];
+    private final int[] voxelLastY = new int[MAX_ACTIVITY_VOXELS];
+    private final int[] voxelLastZ = new int[MAX_ACTIVITY_VOXELS];
+    private final int[] voxelLastColor = new int[MAX_ACTIVITY_VOXELS];
+    private final boolean[] voxelVisible = new boolean[MAX_ACTIVITY_VOXELS];
+    private int voxelPoolSize = 0;
+    private final Set<UUID> voxelViewers = new HashSet<>();
+    private int voxelViewerProbeTick = 0;
+    private boolean cachedHasVoxelViewers = false;
+
     RegionShaderOverlay(BoundingBox box) {
         this.box = box;
         this.viewBox = box.inflatedBy(160);
+        this.centerX = box.minX() + box.getXSpan() * 0.5f;
+        this.centerY = box.minY() + box.getYSpan() * 0.5f;
+        this.centerZ = box.minZ() + box.getZSpan() * 0.5f;
     }
 
     public int getStyle() {
         return style;
+    }
+
+    public boolean isVoxelOverlayActive() {
+        return style == NucleationPackServer.STYLE_WAVEFRONT
+                || style == NucleationPackServer.STYLE_HEATMAP;
+    }
+
+    public int getActivityMode() {
+        return style == NucleationPackServer.STYLE_HEATMAP
+                ? NucleationPackServer.VOXEL_MODE_HEATMAP
+                : NucleationPackServer.VOXEL_MODE_WAVEFRONT;
     }
 
     public String getStyleName() {
@@ -71,6 +109,8 @@ final class RegionShaderOverlay {
             case NucleationPackServer.STYLE_FRAME -> "frame";
             case NucleationPackServer.STYLE_GRID -> "grid";
             case NucleationPackServer.STYLE_CORNERS -> "corners";
+            case NucleationPackServer.STYLE_WAVEFRONT -> "wavefront";
+            case NucleationPackServer.STYLE_HEATMAP -> "heatmap";
             default -> "off";
         };
     }
@@ -97,6 +137,9 @@ final class RegionShaderOverlay {
         this.lastEncodedColor = -1;
         if (newStyle == NucleationPackServer.STYLE_OFF && level != null) {
             destroyMainBox(level);
+        }
+        if (!isVoxelOverlayActive() && level != null) {
+            destroyVoxelPool(level);
         }
     }
 
@@ -132,7 +175,7 @@ final class RegionShaderOverlay {
         }
 
         if (!NucleationPackServer.isReady()) {
-            if (!viewers.isEmpty() || !activityViewers.isEmpty()) {
+            if (!viewers.isEmpty() || !activityViewers.isEmpty() || voxelPoolSize > 0) {
                 destroy(level);
             }
             return;
@@ -278,9 +321,276 @@ final class RegionShaderOverlay {
         }
     }
 
+    public boolean hasPotentialVoxelViewers(ServerLevel level) {
+        if (!isVoxelOverlayActive() || !NucleationPackServer.isReady()) {
+            return false;
+        }
+        if (!voxelViewers.isEmpty()) {
+            return true;
+        }
+        voxelViewerProbeTick++;
+        if ((voxelViewerProbeTick & 7) != 1) {
+            return cachedHasVoxelViewers;
+        }
+        List<ServerPlayer> players = level.players();
+        for (int i = 0, n = players.size(); i < n; i++) {
+            ServerPlayer p = players.get(i);
+            if (NucleationPackServer.hasPackLoaded(p.getUUID())
+                    && viewBox.isInside(p.blockPosition())) {
+                cachedHasVoxelViewers = true;
+                return true;
+            }
+        }
+        cachedHasVoxelViewers = false;
+        return false;
+    }
+
+    /**
+     * Synchronize pooled packet-only 3D glowing voxel markers for
+     * {@link NucleationPackServer#STYLE_WAVEFRONT} / {@link NucleationPackServer#STYLE_HEATMAP}.
+     */
+    public void updateActivityVoxels(ServerLevel level, int[] packedVoxels) {
+        if (!isVoxelOverlayActive() || !NucleationPackServer.isReady()) {
+            if (voxelPoolSize > 0 || !voxelViewers.isEmpty()) {
+                destroyVoxelPool(level);
+            }
+            return;
+        }
+
+        List<ServerPlayer> players = level.players();
+        boolean scanViewers = (tickCounter & 3) == 1 || voxelViewers.isEmpty();
+        java.util.List<ServerPlayer> newlyJoined = null;
+
+        if (scanViewers) {
+            scratchShouldSee.clear();
+            for (int i = 0, n = players.size(); i < n; i++) {
+                ServerPlayer p = players.get(i);
+                if (NucleationPackServer.hasPackLoaded(p.getUUID())
+                        && viewBox.isInside(p.blockPosition())) {
+                    scratchShouldSee.add(p.getUUID());
+                }
+            }
+            if (!voxelViewers.isEmpty()) {
+                int[] poolIds = null;
+                var it = voxelViewers.iterator();
+                while (it.hasNext()) {
+                    UUID id = it.next();
+                    if (!scratchShouldSee.contains(id)) {
+                        it.remove();
+                        if (voxelPoolSize > 0) {
+                            ServerPlayer p = level.getServer().getPlayerList().getPlayer(id);
+                            if (p != null) {
+                                if (poolIds == null) {
+                                    poolIds = activeVoxelEntityIds();
+                                }
+                                p.connection.send(new ClientboundRemoveEntitiesPacket(poolIds));
+                            }
+                        }
+                    }
+                }
+            }
+            for (int i = 0, n = players.size(); i < n; i++) {
+                ServerPlayer p = players.get(i);
+                if (scratchShouldSee.contains(p.getUUID()) && voxelViewers.add(p.getUUID())) {
+                    if (newlyJoined == null) {
+                        newlyJoined = new java.util.ArrayList<>();
+                    }
+                    newlyJoined.add(p);
+                }
+            }
+        }
+
+        if (voxelViewers.isEmpty()) {
+            return;
+        }
+
+        int mode = getActivityMode();
+        int count = packedVoxels != null ? Math.min(MAX_ACTIVITY_VOXELS, packedVoxels.length / 4) : 0;
+        int prevPoolSize = voxelPoolSize;
+
+        for (int i = 0; i < count; i++) {
+            int lx = packedVoxels[i * 4];
+            int ly = packedVoxels[i * 4 + 1];
+            int lz = packedVoxels[i * 4 + 2];
+            int intensity = packedVoxels[i * 4 + 3];
+            int encoded = NucleationPackServer.encodeActivityVoxel(mode, intensity);
+
+            boolean newlyCreated = false;
+            if (i >= voxelPoolSize) {
+                voxelPool[i] = createVoxelEntity(level);
+                voxelPoolSize = i + 1;
+                voxelVisible[i] = false;
+                voxelLastColor[i] = -1;
+                newlyCreated = true;
+            }
+            Display.ItemDisplay d = voxelPool[i];
+            boolean changed = false;
+            if (!voxelVisible[i] || lx != voxelLastX[i] || ly != voxelLastY[i] || lz != voxelLastZ[i]) {
+                voxelLastX[i] = lx;
+                voxelLastY[i] = ly;
+                voxelLastZ[i] = lz;
+                d.setTransformation(new Transformation(
+                        new Vector3f(
+                                box.minX() + lx + 0.5f - centerX,
+                                box.minY() + ly + 0.5f - centerY,
+                                box.minZ() + lz + 0.5f - centerZ
+                        ),
+                        IDENTITY_ROT,
+                        VOXEL_SCALE,
+                        IDENTITY_ROT
+                ));
+                changed = true;
+            }
+            if (!voxelVisible[i] || encoded != voxelLastColor[i]) {
+                voxelLastColor[i] = encoded;
+                d.setItemStack(buildShaderItem(encoded));
+                changed = true;
+            }
+            voxelVisible[i] = true;
+
+            if (!newlyCreated && changed) {
+                broadcastVoxelDirty(level, d, newlyJoined);
+            }
+        }
+
+        for (int i = count; i < voxelPoolSize; i++) {
+            if (voxelVisible[i]) {
+                voxelVisible[i] = false;
+                voxelLastColor[i] = -1;
+                Display.ItemDisplay d = voxelPool[i];
+                d.setItemStack(ItemStack.EMPTY);
+                d.setTransformation(HIDDEN_VOXEL_TRANSFORM);
+                broadcastVoxelDirty(level, d, newlyJoined);
+            }
+        }
+
+        // Send spawn packets for newly allocated pool slots to existing viewers.
+        if (voxelPoolSize > prevPoolSize) {
+            for (int i = prevPoolSize; i < voxelPoolSize; i++) {
+                sendVoxelSpawnToExisting(level, voxelPool[i], newlyJoined);
+            }
+        }
+
+        // Send full pool state to any newly-joined viewers.
+        if (newlyJoined != null) {
+            for (int i = 0; i < voxelPoolSize; i++) {
+                Display.ItemDisplay d = voxelPool[i];
+                ClientboundAddEntityPacket addPkt = buildAddPacket(d);
+                List<SynchedEntityData.DataValue<?>> allData = d.getEntityData().getNonDefaultValues();
+                ClientboundSetEntityDataPacket dataPkt = (allData != null && !allData.isEmpty())
+                        ? new ClientboundSetEntityDataPacket(d.getId(), allData)
+                        : null;
+                for (ServerPlayer p : newlyJoined) {
+                    p.connection.send(addPkt);
+                    if (dataPkt != null) {
+                        p.connection.send(dataPkt);
+                    }
+                }
+            }
+        }
+    }
+
+    private void broadcastVoxelDirty(
+            ServerLevel level,
+            Display.ItemDisplay d,
+            java.util.List<ServerPlayer> excludeNewlyJoined
+    ) {
+        List<SynchedEntityData.DataValue<?>> dirty = d.getEntityData().packDirty();
+        if (dirty == null || dirty.isEmpty()) {
+            return;
+        }
+        ClientboundSetEntityDataPacket pkt = new ClientboundSetEntityDataPacket(d.getId(), dirty);
+        for (UUID id : voxelViewers) {
+            ServerPlayer p = level.getServer().getPlayerList().getPlayer(id);
+            if (p != null && (excludeNewlyJoined == null || !excludeNewlyJoined.contains(p))) {
+                p.connection.send(pkt);
+            }
+        }
+    }
+
+    private void sendVoxelSpawnToExisting(
+            ServerLevel level,
+            Display.ItemDisplay d,
+            java.util.List<ServerPlayer> excludeNewlyJoined
+    ) {
+        ClientboundAddEntityPacket addPkt = buildAddPacket(d);
+        List<SynchedEntityData.DataValue<?>> allData = d.getEntityData().getNonDefaultValues();
+        ClientboundSetEntityDataPacket dataPkt = (allData != null && !allData.isEmpty())
+                ? new ClientboundSetEntityDataPacket(d.getId(), allData)
+                : null;
+        for (UUID id : voxelViewers) {
+            ServerPlayer p = level.getServer().getPlayerList().getPlayer(id);
+            if (p != null && (excludeNewlyJoined == null || !excludeNewlyJoined.contains(p))) {
+                p.connection.send(addPkt);
+                if (dataPkt != null) {
+                    p.connection.send(dataPkt);
+                }
+            }
+        }
+    }
+
+    private static ClientboundAddEntityPacket buildAddPacket(Display.ItemDisplay d) {
+        return new ClientboundAddEntityPacket(
+                d.getId(),
+                d.getUUID(),
+                d.getX(),
+                d.getY(),
+                d.getZ(),
+                0.0f,
+                0.0f,
+                d.getType(),
+                0,
+                Vec3.ZERO,
+                0.0
+        );
+    }
+
+    private int[] activeVoxelEntityIds() {
+        int[] ids = new int[voxelPoolSize];
+        for (int i = 0; i < voxelPoolSize; i++) {
+            ids[i] = voxelPool[i].getId();
+        }
+        return ids;
+    }
+
+    private Display.ItemDisplay createVoxelEntity(ServerLevel level) {
+        Display.ItemDisplay d = new Display.ItemDisplay(EntityTypes.ITEM_DISPLAY, level);
+        d.setPos(centerX, centerY, centerZ);
+        d.setItemTransform(ItemDisplayContext.NONE);
+        d.setBrightnessOverride(SHADER_BRIGHTNESS);
+        d.setTransformation(HIDDEN_VOXEL_TRANSFORM);
+        d.setViewRange(8.0f);
+        d.setWidth(0.0f);
+        d.setHeight(0.0f);
+        d.setShadowRadius(0.0f);
+        d.setShadowStrength(0.0f);
+        return d;
+    }
+
+    private void destroyVoxelPool(ServerLevel level) {
+        if (voxelPoolSize > 0 && level != null && !voxelViewers.isEmpty()) {
+            ClientboundRemoveEntitiesPacket pkt = new ClientboundRemoveEntitiesPacket(activeVoxelEntityIds());
+            for (UUID id : voxelViewers) {
+                ServerPlayer p = level.getServer().getPlayerList().getPlayer(id);
+                if (p != null) {
+                    p.connection.send(pkt);
+                }
+            }
+        }
+        for (int i = 0; i < voxelPoolSize; i++) {
+            voxelPool[i] = null;
+            voxelVisible[i] = false;
+            voxelLastColor[i] = -1;
+        }
+        voxelPoolSize = 0;
+        voxelViewers.clear();
+        cachedHasVoxelViewers = false;
+    }
+
     public void destroy(ServerLevel level) {
         destroyMainBox(level);
         destroyActivityBox(level);
+        destroyVoxelPool(level);
     }
 
     private void destroyMainBox(ServerLevel level) {

@@ -327,4 +327,8 @@ public final class NativeTickBridge {
     public static native String[] nativeExportAllItems(long handle);
 
     public static native String[] nativeDrainExitedMinecarts(long handle);
+
+    public static native void nativeSetActivityTracking(long handle, boolean enabled);
+
+    public static native int[] nativeFetchActivityVoxels(long handle, int mode, int maxVoxels);
 }
