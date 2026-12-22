@@ -12,10 +12,12 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.Condition;
@@ -142,8 +144,12 @@ public final class SpigotRegionEngine {
     private final Map<Long, String> pendingInteriorEdits = new LinkedHashMap<>();
     private final Map<Long, String> pendingHaloEdits = new LinkedHashMap<>();
     private final Map<Long, String> deferredHaloFollowup = new LinkedHashMap<>();
+    private final Map<Long, BlockData> lastHaloBlockData = new HashMap<>();
+    private final Set<Long> trackedHaloContainers = new HashSet<>();
     private final List<Block> deferredBoundaryBlocks = new ArrayList<>(32);
     private final List<BlockData> deferredBoundaryData = new ArrayList<>(32);
+    private final List<Block> deferredComparatorBlocks = new ArrayList<>(16);
+    private final List<Long> deferredHaloContainerKeys = new ArrayList<>(8);
     private final List<Long> pendingContainerSyncs = new ArrayList<>();
     private final Map<Long, String> lastSyncedContainerDigest = new HashMap<>();
     private final Map<UUID, double[]> lastSyncedPlayerPose = new HashMap<>();
@@ -254,6 +260,11 @@ public final class SpigotRegionEngine {
         Map<String, Integer> itemNameIds = new HashMap<>();
         List<String> itemNames = new ArrayList<>();
 
+        IntBox haloBox = box.inflatedBy(2);
+        Map<Long, BlockData> initialHaloBlocks = new HashMap<>();
+        Set<Long> initialHaloContainers = new HashSet<>();
+        Map<Long, String> initialContainerDigests = new HashMap<>();
+
         int haloMinX = ox - 2, haloMaxX = ox + sx + 1;
         int haloMinY = oy - 2, haloMaxY = oy + sy + 1;
         int haloMinZ = oz - 2, haloMaxZ = oz + sz + 1;
@@ -302,20 +313,27 @@ public final class SpigotRegionEngine {
                                     palette.add(data.getAsString());
                                 }
                                 blocks.add4(wx - ox, ly, lz, pidx);
+                                if (!box.contains(wx, wy, wz)) {
+                                    initialHaloBlocks.put(packPos(wx, wy, wz), data.clone());
+                                }
                             }
                         }
                     }
                 }
 
-                // Scan tile entities once per chunk.
+                // Scan tile entities once per chunk — include containers/comparators in the
+                // 2-block outer halo so interior hoppers/comparators work seamlessly across the seam.
                 for (BlockState tile : chunk.getTileEntities()) {
-                    if (!box.contains(tile.getX(), tile.getY(), tile.getZ())) {
+                    boolean inside = box.contains(tile.getX(), tile.getY(), tile.getZ());
+                    if (!inside && !haloBox.contains(tile.getX(), tile.getY(), tile.getZ())) {
                         continue;
                     }
                     int lx = tile.getX() - ox;
                     int ly = tile.getY() - oy;
                     int lz = tile.getZ() - oz;
-                    blockEntities.add3(lx, ly, lz);
+                    if (inside) {
+                        blockEntities.add3(lx, ly, lz);
+                    }
 
                     if (tile.getType() == Material.COMPARATOR
                             && tile.getBlockData() instanceof Powerable p && p.isPowered()) {
@@ -339,6 +357,7 @@ public final class SpigotRegionEngine {
                         Inventory inv = container.getInventory();
                         int stackCount = 0;
                         int size = inv.getSize();
+                        StringBuilder dig = new StringBuilder(64).append(blockName).append('#').append(blockedMask);
                         for (int slot = 0; slot < size; slot++) {
                             ItemStack stack = inv.getItem(slot);
                             if (stack != null && !stack.getType().isAir() && stack.getAmount() > 0) {
@@ -349,10 +368,16 @@ public final class SpigotRegionEngine {
                                     return id;
                                 });
                                 containerSlots.add3(slot, stack.getAmount(), itemIdx);
+                                dig.append('|').append(slot).append(':').append(stack.getAmount()).append(':').append(itemId);
                                 stackCount++;
                             }
                         }
                         containerHeaders.add6(lx, ly, lz, cnameIdx, blockedMask, stackCount);
+                        long cKey = packPos(tile.getX(), tile.getY(), tile.getZ());
+                        initialContainerDigests.put(cKey, dig.toString());
+                        if (!inside) {
+                            initialHaloContainers.add(cKey);
+                        }
                     }
                 }
             }
@@ -529,6 +554,9 @@ public final class SpigotRegionEngine {
         }
 
         SpigotRegionEngine engine = new SpigotRegionEngine(plugin, name, world, box, handle);
+        engine.lastHaloBlockData.putAll(initialHaloBlocks);
+        engine.trackedHaloContainers.addAll(initialHaloContainers);
+        engine.lastSyncedContainerDigest.putAll(initialContainerDigests);
         engine.nativeEntityToUuid.putAll(trackedEntities);
         if (!trackedEntities.isEmpty()) {
             engine.hasOwnedEntities = true;
@@ -877,6 +905,12 @@ public final class SpigotRegionEngine {
                 syncContainerFromWorld(world, unpackX(k), unpackY(k), unpackZ(k), false);
             }
         }
+        if (!trackedHaloContainers.isEmpty()) {
+            List<Long> haloCheck = new ArrayList<>(trackedHaloContainers);
+            for (long k : haloCheck) {
+                syncContainerFromWorld(world, unpackX(k), unpackY(k), unpackZ(k), false);
+            }
+        }
         if (syncedEdits > 0) {
             shaderOverlay.triggerEditRipple();
             awaitingAutocompileNotice = autocompile;
@@ -1003,6 +1037,12 @@ public final class SpigotRegionEngine {
                 syncContainerFromWorld(world, unpackX(k), unpackY(k), unpackZ(k), false);
             }
         }
+        if (!trackedHaloContainers.isEmpty()) {
+            List<Long> haloCheck = new ArrayList<>(trackedHaloContainers);
+            for (long k : haloCheck) {
+                syncContainerFromWorld(world, unpackX(k), unpackY(k), unpackZ(k), false);
+            }
+        }
         yieldRequested.set(true);
         nativeLock.lock();
         try {
@@ -1043,6 +1083,20 @@ public final class SpigotRegionEngine {
         return false;
     }
 
+    /**
+     * Deduplicated synchronous halo block-change hook fired from {@code BlockPhysicsEvent}
+     * (catches {@code /setblock}, vanilla observers, levers, pistons, etc. in the 2-block outer halo).
+     */
+    public void onExternalHaloPhysics(int wx, int wy, int wz, BlockData newData) {
+        if (!haloBox.contains(wx, wy, wz) || box.contains(wx, wy, wz)) return;
+        long key = packPos(wx, wy, wz);
+        BlockData prev = lastHaloBlockData.get(key);
+        if (prev != null ? newData.equals(prev) : newData.getMaterial().isAir()) {
+            return;
+        }
+        onExternalSetBlock(wx, wy, wz, newData);
+    }
+
     public void onExternalSetBlock(int wx, int wy, int wz, BlockData newData) {
         if (!haloBox.contains(wx, wy, wz)) return;
         long key = packPos(wx, wy, wz);
@@ -1056,6 +1110,17 @@ public final class SpigotRegionEngine {
                 hasPlayerSensitiveBlocks = true;
             }
             return;
+        }
+        if (newData.getMaterial().isAir()) {
+            lastHaloBlockData.remove(key);
+        } else {
+            lastHaloBlockData.put(key, newData.clone());
+        }
+        if (isContainerMaterial(newData.getMaterial())) {
+            trackedHaloContainers.add(key);
+        } else {
+            trackedHaloContainers.remove(key);
+            lastSyncedContainerDigest.remove(key);
         }
         if (rate < 1.0 && !paused) {
             String queued = pendingHaloEdits.get(key);
@@ -1074,8 +1139,16 @@ public final class SpigotRegionEngine {
     public void syncContainerFromWorld(World world, int wx, int wy, int wz, boolean notifyPlayer) {
         if (!haloBox.contains(wx, wy, wz)) return;
         boolean inside = box.contains(wx, wy, wz);
+        long key = packPos(wx, wy, wz);
         BlockState tile = world.getBlockAt(wx, wy, wz).getState();
-        if (!(tile instanceof Container container)) return;
+        if (!(tile instanceof Container container)) {
+            trackedHaloContainers.remove(key);
+            lastSyncedContainerDigest.remove(key);
+            return;
+        }
+        if (!inside) {
+            trackedHaloContainers.add(key);
+        }
         String blockName = tile.getType().getKey().toString();
         int blockedMask = 0;
         if (tile instanceof Crafter crafter) {
@@ -1100,7 +1173,6 @@ public final class SpigotRegionEngine {
         for (int i = 0; i < idArr.length; i++) {
             dig.append('|').append(scArr[i * 2]).append(':').append(scArr[i * 2 + 1]).append(':').append(idArr[i]);
         }
-        long key = packPos(wx, wy, wz);
         String digest = dig.toString();
         if (digest.equals(lastSyncedContainerDigest.get(key))) return;
         lastSyncedContainerDigest.put(key, digest);
@@ -1635,8 +1707,11 @@ public final class SpigotRegionEngine {
         }
         lastBlockDeltas = blockDeltaCount;
         if (blockDeltaCount == 0 && compDeltaCount == 0 && invDeltaCount == 0) {
-            if (!nativeEntityToUuid.isEmpty() && (ticksRun > 0 || ignoreBudget)) {
-                syncNativeEntitiesToWorld(world);
+            if (ticksRun > 0 || ignoreBudget) {
+                drainAndHandOffExitedEntities(world);
+                if (!nativeEntityToUuid.isEmpty()) {
+                    syncNativeEntitiesToWorld(world);
+                }
             }
             lastFlushNs = System.nanoTime() - t0;
             return;
@@ -1691,7 +1766,24 @@ public final class SpigotRegionEngine {
                 Block b = cachedChunk.getBlock(wx & 15, wy, wz & 15);
                 BlockData newData = resolveBlockData(sid);
                 Material oldMat = b.getType();
-                b.setBlockData(newData, false);
+                boolean isBoundary = lx == 0 || lx == sizeX - 1
+                        || ly == 0 || ly == sizeY - 1
+                        || lz == 0 || lz == sizeZ - 1;
+                if (isBoundary) {
+                    // Defer boundary block writes until AFTER endFlush() so setBlockData(newData, true)
+                    // transitions oldData -> newData with full vanilla neighborChanged + shape updates
+                    // onto outside redstone/observers while RegionListener suppresses interior physics!
+                    if (!b.getBlockData().equals(newData)) {
+                        if (oldMat != newData.getMaterial() && isContainerMaterial(newData.getMaterial())) {
+                            // Newly placed container on boundary must exist before invDelta loop below.
+                            b.setBlockData(newData, false);
+                        }
+                        deferredBoundaryBlocks.add(b);
+                        deferredBoundaryData.add(newData);
+                    }
+                } else {
+                    b.setBlockData(newData, false);
+                }
                 if (mapSyncer.hasOverlappingMaps() && oldMat != newData.getMaterial()) {
                     mapSyncer.markColumnDirty(wx, wz);
                 }
@@ -1704,21 +1796,24 @@ public final class SpigotRegionEngine {
                     if (wy > actMaxY) actMaxY = wy;
                     if (wz > actMaxZ) actMaxZ = wz;
                 }
-                // Defer outgoing boundary notifications until AFTER endFlush() so
-                // Spigot's RegionListener forwards cascading vanilla bus updates to other regions!
-                if (lx == 0 || lx == sizeX - 1 || ly == 0 || ly == sizeY - 1 || lz == 0 || lz == sizeZ - 1) {
-                    deferredBoundaryBlocks.add(b);
-                    deferredBoundaryData.add(newData);
-                }
             }
             if (trackActivity && actMinX <= actMaxX) {
                 shaderOverlay.recordActiveBounds(actMinX, actMinY, actMinZ, actMaxX, actMaxY, actMaxZ);
             }
 
-            // Skip comparator raw signals on pure Spigot (BlockData powered flag already flushed above).
-            off += compDeltaCount * 16;
+            // Boundary comparator analog updates: wake adjacent vanilla dust/repeaters/comparators.
+            for (int i = 0; i < compDeltaCount; i++) {
+                int lx = buf.getInt(off);
+                int ly = buf.getInt(off + 4);
+                int lz = buf.getInt(off + 8);
+                off += 16;
+                if (lx == 0 || lx == sizeX - 1 || ly == 0 || ly == sizeY - 1 || lz == 0 || lz == sizeZ - 1) {
+                    deferredComparatorBlocks.add(world.getBlockAt(originX + lx, originY + ly, originZ + lz));
+                }
+            }
 
-            // Apply container inventory slot deltas.
+            // Apply container inventory slot deltas (interior + halo boundary containers).
+            Set<Long> touchedContainers = invDeltaCount > 0 ? new HashSet<>() : null;
             for (int i = 0; i < invDeltaCount; i++) {
                 int lx = buf.getInt(off);
                 int ly = buf.getInt(off + 4);
@@ -1727,7 +1822,8 @@ public final class SpigotRegionEngine {
                 int count = buf.getInt(off + 16);
                 int itemIdx = buf.getInt(off + 20);
                 off += 24;
-                BlockState tile = world.getBlockAt(originX + lx, originY + ly, originZ + lz).getState();
+                int wx = originX + lx, wy = originY + ly, wz = originZ + lz;
+                BlockState tile = world.getBlockAt(wx, wy, wz).getState();
                 if (tile instanceof Container c) {
                     Inventory inv = c.getInventory();
                     if (slot >= 0 && slot < inv.getSize()) {
@@ -1737,6 +1833,28 @@ public final class SpigotRegionEngine {
                             ItemStack copy = itemPaletteCache.get(itemIdx).clone();
                             copy.setAmount(count);
                             inv.setItem(slot, copy);
+                        }
+                        touchedContainers.add(packPos(wx, wy, wz));
+                    }
+                }
+            }
+            if (touchedContainers != null) {
+                for (long cKey : touchedContainers) {
+                    int wx = unpackX(cKey), wy = unpackY(cKey), wz = unpackZ(cKey);
+                    Block cb = world.getBlockAt(wx, wy, wz);
+                    BlockState tile = cb.getState();
+                    if (tile instanceof Container c) {
+                        lastSyncedContainerDigest.put(cKey, computeContainerDigest(tile, c));
+                    } else {
+                        lastSyncedContainerDigest.remove(cKey);
+                    }
+                    if (!box.contains(wx, wy, wz)) {
+                        deferredHaloContainerKeys.add(cKey);
+                        deferredComparatorBlocks.add(cb);
+                    } else {
+                        int lx = wx - originX, ly = wy - originY, lz = wz - originZ;
+                        if (lx == 0 || lx == sizeX - 1 || ly == 0 || ly == sizeY - 1 || lz == 0 || lz == sizeZ - 1) {
+                            deferredComparatorBlocks.add(cb);
                         }
                     }
                 }
@@ -1887,13 +2005,19 @@ public final class SpigotRegionEngine {
                     Block b = cachedChunk.getBlock(wx & 15, wy, wz & 15);
                     BlockData nd = resolveBlockData(sid);
                     Material oldMat = b.getType();
-                    b.setBlockData(nd, false);
+                    boolean isBoundary = lx == 0 || lx == sizeX - 1
+                            || ly == 0 || ly == sizeY - 1
+                            || lz == 0 || lz == sizeZ - 1;
+                    if (isBoundary) {
+                        if (!b.getBlockData().equals(nd)) {
+                            deferredBoundaryBlocks.add(b);
+                            deferredBoundaryData.add(nd);
+                        }
+                    } else {
+                        b.setBlockData(nd, false);
+                    }
                     if (mapSyncer.hasOverlappingMaps() && oldMat != nd.getMaterial()) {
                         mapSyncer.markColumnDirty(wx, wz);
-                    }
-                    if (lx == 0 || lx == sizeX - 1 || ly == 0 || ly == sizeY - 1 || lz == 0 || lz == sizeZ - 1) {
-                        deferredBoundaryBlocks.add(b);
-                        deferredBoundaryData.add(nd);
                     }
                 }
             }
@@ -1909,21 +2033,71 @@ public final class SpigotRegionEngine {
         overflowCount = 0;
     }
 
+    private static String computeContainerDigest(BlockState tile, Container container) {
+        String blockName = tile.getType().getKey().toString();
+        int blockedMask = 0;
+        if (tile instanceof Crafter crafter) {
+            for (int s = 0; s < 9; s++) {
+                if (crafter.isSlotDisabled(s)) blockedMask |= (1 << s);
+            }
+        }
+        Inventory inv = container.getInventory();
+        StringBuilder dig = new StringBuilder(64).append(blockName).append('#').append(blockedMask);
+        for (int slot = 0, size = inv.getSize(); slot < size; slot++) {
+            ItemStack stack = inv.getItem(slot);
+            if (stack != null && !stack.getType().isAir() && stack.getAmount() > 0) {
+                dig.append('|').append(slot).append(':').append(stack.getAmount()).append(':').append(encodeItemSpec(stack));
+            }
+        }
+        return dig.toString();
+    }
+
     private void dispatchDeferredBoundaryUpdates(World world) {
-        int count = deferredBoundaryBlocks.size();
-        if (count == 0) return;
-        Block[] blocks = deferredBoundaryBlocks.toArray(new Block[0]);
-        BlockData[] datas = deferredBoundaryData.toArray(new BlockData[0]);
+        int bCount = deferredBoundaryBlocks.size();
+        int cCount = deferredComparatorBlocks.size();
+        int hCount = deferredHaloContainerKeys.size();
+        if (bCount == 0 && cCount == 0 && hCount == 0) return;
+
+        Block[] blocks = bCount > 0 ? deferredBoundaryBlocks.toArray(new Block[0]) : null;
+        BlockData[] datas = bCount > 0 ? deferredBoundaryData.toArray(new BlockData[0]) : null;
+        Block[] compBlocks = cCount > 0 ? deferredComparatorBlocks.toArray(new Block[0]) : null;
+        long[] haloKeys = null;
+        if (hCount > 0) {
+            haloKeys = new long[hCount];
+            for (int i = 0; i < hCount; i++) haloKeys[i] = deferredHaloContainerKeys.get(i);
+        }
         deferredBoundaryBlocks.clear();
         deferredBoundaryData.clear();
-        for (int i = 0; i < blocks.length; i++) {
-            Block b = blocks[i];
-            SpigotRegionManager.onRegionBoundaryChanged(world, b.getX(), b.getY(), b.getZ(), datas[i], this);
-            for (BlockFace f : CARDINALS) {
-                Block nb = b.getRelative(f);
-                if (!box.contains(nb)) {
-                    nb.getState().update(true, true);
+        deferredComparatorBlocks.clear();
+        deferredHaloContainerKeys.clear();
+
+        if (blocks != null) {
+            for (int i = 0; i < blocks.length; i++) {
+                Block b = blocks[i];
+                BlockData newData = datas[i];
+                if (!b.getBlockData().equals(newData)) {
+                    b.setBlockData(newData, true);
+                } else {
+                    b.getState().update(true, true);
                 }
+                SpigotRegionManager.onRegionBoundaryChanged(world, b.getX(), b.getY(), b.getZ(), newData, this);
+                for (BlockFace f : CARDINALS) {
+                    Block nb = b.getRelative(f);
+                    if (!box.contains(nb) && nb.getType().isOccluding()) {
+                        nb.getState().update(true, true);
+                    }
+                }
+            }
+        }
+        if (compBlocks != null) {
+            for (Block cb : compBlocks) {
+                cb.getState().update(true, true);
+            }
+        }
+        if (haloKeys != null) {
+            for (long hk : haloKeys) {
+                SpigotRegionManager.onRegionContainerChanged(
+                        world, unpackX(hk), unpackY(hk), unpackZ(hk), this);
             }
         }
     }

@@ -475,7 +475,12 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
             s.sendMessage(ChatColor.RED + "[Nucleation] Exceeds max-warp-ticks (" + maxWarp + ").");
             return true;
         }
-        r.startAsyncWarp(ticks, quiescent, msg -> s.sendMessage(ChatColor.LIGHT_PURPLE + msg));
+        r.startAsyncWarp(ticks, quiescent, msg -> {
+            s.sendMessage(ChatColor.LIGHT_PURPLE + msg);
+            if (!(s instanceof Player)) {
+                plugin.getLogger().info(ChatColor.stripColor(msg));
+            }
+        });
         s.sendMessage(ChatColor.LIGHT_PURPLE + String.format(Locale.ROOT,
                 "[Nucleation] Warping '%s' for up to %,d ticks%s (/nuc stop to cancel).",
                 r.getName(), ticks, quiescent ? " until settled" : ""));
@@ -962,11 +967,15 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
             double ms = obj.has("elapsedMs") ? obj.get("elapsedMs").getAsDouble() : 0.0;
             double rps = obj.has("runsPerSec") ? obj.get("runsPerSec").getAsDouble() : 0.0;
             ChatColor col = failed == 0 ? ChatColor.GREEN : ChatColor.RED;
-            s.sendMessage(ChatColor.AQUA + "" + ChatColor.BOLD + "⚡ Fuzz Report: "
+            String reportLine = ChatColor.AQUA + "" + ChatColor.BOLD + "⚡ Fuzz Report: "
                     + ChatColor.WHITE + ChatColor.BOLD + r.getName()
                     + ChatColor.GRAY + " (" + finalPreset + ")  •  "
                     + col + ChatColor.BOLD + passed + "/" + total + " passed"
-                    + ChatColor.GRAY + String.format(Locale.ROOT, "  •  %.0f ms (%.1f runs/s)", ms, rps));
+                    + ChatColor.GRAY + String.format(Locale.ROOT, "  •  %.0f ms (%.1f runs/s)", ms, rps);
+            s.sendMessage(reportLine);
+            if (!(s instanceof Player)) {
+                plugin.getLogger().info(ChatColor.stripColor(reportLine));
+            }
             if (failed > 0 && obj.has("clusters") && obj.get("clusters").isJsonArray()) {
                 JsonArray arr = obj.getAsJsonArray("clusters");
                 for (int i = 0; i < arr.size(); i++) {
@@ -980,7 +989,9 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
                                         "Rewind, load failing RNG seed " + seed + ", and trigger live!", ChatColor.GOLD));
                         pl.spigot().sendMessage(cb.create());
                     } else {
-                        s.sendMessage("  • [" + cnt + "×] " + sig + " (replay: /nuc fuzz replay " + seed + " " + r.getName() + ")");
+                        String clusterLine = "  • [" + cnt + "×] " + sig + " (replay: /nuc fuzz replay " + seed + " " + r.getName() + ")";
+                        s.sendMessage(clusterLine);
+                        plugin.getLogger().info(clusterLine);
                     }
                 }
             }
