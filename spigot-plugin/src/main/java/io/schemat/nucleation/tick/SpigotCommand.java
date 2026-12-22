@@ -36,7 +36,7 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
     private static final List<String> ROOT_SUBS = List.of(
             "bind", "rebind", "unbind", "status", "list", "regions", "rate", "warp", "stop", "step",
             "pause", "resume", "save", "checkpoint", "rewind", "reset", "record", "back", "fwd", "scrub", "use",
-            "visual", "sync", "flush", "budget", "shader", "probe", "scope", "fuzz",
+            "visual", "sync", "flush", "budget", "shader", "probe", "scope", "fuzz", "evolve",
             "hud", "jit", "fastwire", "stretch", "autocompile", "keeploaded", "help"
     );
 
@@ -85,6 +85,7 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
                 case "probe" -> cmdProbe(sender, args);
                 case "scope" -> cmdScope(sender, args);
                 case "fuzz" -> cmdFuzz(sender, args);
+                case "evolve" -> cmdEvolve(sender, args);
                 case "hud" -> cmdHud(sender, arg(args, 1));
                 case "jit" -> cmdBoolFlag(sender, "Turbo mode", args, (r, v) -> r.setJitEnabled(v));
                 case "fastwire" -> cmdBoolFlag(sender, "Fast-wire", args, (r, v) -> r.setFastWire(v));
@@ -129,6 +130,7 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
         s.sendMessage(ChatColor.GRAY + "  /nuc probe [wand|add <label>|list|remove <ch>|clear] - Unlimited signal probes");
         s.sendMessage(ChatColor.GRAY + "  /nuc scope [off|export|trigger <ch> <rising|falling|gt|lt|eq>|arm]");
         s.sendMessage(ChatColor.GRAY + "  /nuc fuzz <quick|seeds N|locationality WxHxL|spam csv|replay seed> [door|storage|shulker|farm]");
+        s.sendMessage(ChatColor.GRAY + "  /nuc evolve [gens] [pop] [fast|door|storage|shulker|repair] / apply [region] - Genetic optimizer");
         s.sendMessage(ChatColor.GRAY + "  /nuc stretch [true|false] [region]     - Stretch fast (>20 TPS) boundary pulses onto vanilla buses");
         s.sendMessage(ChatColor.GRAY + "  /nuc hud                               - Toggle live ActionBar status");
         return true;
@@ -1092,7 +1094,7 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
             presetIdx = 2;
         } else if ("seeds".equals(mode)) {
             if (args.length < 3) { s.sendMessage(ChatColor.RED + "Usage: /nuc fuzz seeds <count> [preset] [region]"); return true; }
-            seeds = Math.max(1, Integer.parseInt(args[2]));
+            seeds = Math.max(1, Math.min(1_000_000, Integer.parseInt(args[2])));
         } else if ("locationality".equals(mode)) {
             if (args.length < 3) { s.sendMessage(ChatColor.RED + "Usage: /nuc fuzz locationality <WxHxL> [preset] [region]"); return true; }
             String[] g = args[2].toLowerCase(Locale.ROOT).split("x");
@@ -1124,13 +1126,29 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
             int total = obj.has("totalRuns") ? obj.get("totalRuns").getAsInt() : 0;
             int passed = obj.has("passed") ? obj.get("passed").getAsInt() : 0;
             int failed = obj.has("failed") ? obj.get("failed").getAsInt() : 0;
+            double failureRate = obj.has("failureRate") ? obj.get("failureRate").getAsDouble()
+                    : (total > 0 ? (double) failed / total : 0.0);
+            double wilsonLow = obj.has("wilsonLow") ? obj.get("wilsonLow").getAsDouble() : 0.0;
+            double wilsonHigh = obj.has("wilsonHigh") ? obj.get("wilsonHigh").getAsDouble() : 0.0;
             double ms = obj.has("elapsedMs") ? obj.get("elapsedMs").getAsDouble() : 0.0;
             double rps = obj.has("runsPerSec") ? obj.get("runsPerSec").getAsDouble() : 0.0;
             ChatColor col = failed == 0 ? ChatColor.GREEN : ChatColor.RED;
+            String ciText = "";
+            if (total >= 32) {
+                if (failed == 0) {
+                    ciText = ChatColor.GREEN + String.format(Locale.ROOT, "  •  0 failures [95%% CI < %.2f%%]", wilsonHigh * 100.0);
+                } else {
+                    ciText = ChatColor.GOLD + String.format(
+                            Locale.ROOT,
+                            "  •  fail rate %.2f%% [95%% CI: %.2f%%–%.2f%%]",
+                            failureRate * 100.0, wilsonLow * 100.0, wilsonHigh * 100.0);
+                }
+            }
             String reportLine = ChatColor.AQUA + "" + ChatColor.BOLD + "⚡ Fuzz Report: "
                     + ChatColor.WHITE + ChatColor.BOLD + r.getName()
                     + ChatColor.GRAY + " (" + finalPreset + ")  •  "
                     + col + ChatColor.BOLD + passed + "/" + total + " passed"
+                    + ciText
                     + ChatColor.GRAY + String.format(Locale.ROOT, "  •  %.0f ms (%.1f runs/s)", ms, rps);
             s.sendMessage(reportLine);
             if (!(s instanceof Player)) {
@@ -1160,6 +1178,150 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
                 "[Nucleation] Fuzzing '%s' (%s: %d seed(s), %dx%dx%d origins) across all CPU cores...",
                 r.getName(), preset, seeds, ox, oy, oz));
         return true;
+    }
+
+    private boolean cmdEvolve(CommandSender s, String[] args) {
+        if (args.length >= 2 && "apply".equalsIgnoreCase(args[1])) {
+            SpigotRegionEngine r = resolve(s, arg(args, 2));
+            if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+            int applied = r.applyEvolveWinner();
+            if (applied == 0) {
+                s.sendMessage(ChatColor.RED + "[Nucleation] No pending evolved edits on '" + r.getName() + "'. Run /nuc evolve first.");
+                return true;
+            }
+            if (s instanceof Player pl) {
+                ComponentBuilder cb = new ComponentBuilder(
+                        "[Nucleation] Saved checkpoint and applied " + applied + " evolved block edit(s) live to '"
+                                + r.getName() + "'. ").color(ChatColor.GREEN)
+                        .append(btn("Rewind", "/nuc rewind " + r.getName(),
+                                "Undo applied changes and restore the pre-apply checkpoint", ChatColor.GOLD));
+                pl.spigot().sendMessage(cb.create());
+            } else {
+                s.sendMessage(ChatColor.GREEN + "[Nucleation] Saved checkpoint and applied " + applied
+                        + " evolved block edit(s) live to '" + r.getName() + "'.");
+            }
+            return true;
+        }
+
+        int generations = 20;
+        int population = 32;
+        String preset = "fast";
+        String regName = null;
+        int idx = 1;
+        if (idx < args.length && isLong(args[idx])) {
+            generations = Math.max(1, Math.min(200, Integer.parseInt(args[idx++])));
+        }
+        if (idx < args.length && isLong(args[idx])) {
+            population = Math.max(4, Math.min(256, Integer.parseInt(args[idx++])));
+        }
+        if (idx < args.length && isEvolvePreset(args[idx])) {
+            preset = args[idx++].toLowerCase(Locale.ROOT);
+        }
+        if (idx < args.length) {
+            regName = args[idx];
+        }
+
+        SpigotRegionEngine r = resolve(s, regName);
+        if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+        final String finalPreset = preset;
+        final String rName = r.getName();
+        r.startAsyncEvolve(finalPreset, generations, population, 0L, asPlayer(s), obj -> {
+            int geneCount = obj.has("geneCount") ? obj.get("geneCount").getAsInt() : 0;
+            int gens = obj.has("generations") ? obj.get("generations").getAsInt() : 0;
+            int evals = obj.has("totalEvaluations") ? obj.get("totalEvaluations").getAsInt() : 0;
+            double ms = obj.has("elapsedMs") ? obj.get("elapsedMs").getAsDouble() : 0.0;
+            double eps = obj.has("evalsPerSec") ? obj.get("evalsPerSec").getAsDouble() : 0.0;
+            String backend = obj.has("backend") ? obj.get("backend").getAsString() : "Pooled-mc-tick";
+            long baseTicks = obj.has("baselineSettleTicks") ? obj.get("baselineSettleTicks").getAsLong() : 0L;
+            long bestTicks = obj.has("bestSettleTicks") ? obj.get("bestSettleTicks").getAsLong() : 0L;
+            int baseDelay = obj.has("baselineDelaySum") ? obj.get("baselineDelaySum").getAsInt() : 0;
+            int bestDelay = obj.has("bestDelaySum") ? obj.get("bestDelaySum").getAsInt() : 0;
+            boolean basePass = !obj.has("baselinePassed") || obj.get("baselinePassed").getAsBoolean();
+            boolean bestPass = !obj.has("bestPassed") || obj.get("bestPassed").getAsBoolean();
+            JsonArray changes = (obj.has("changedBlocks") && obj.get("changedBlocks").isJsonArray())
+                    ? obj.getAsJsonArray("changedBlocks")
+                    : new JsonArray();
+
+            String header = ChatColor.LIGHT_PURPLE + "" + ChatColor.BOLD + "🧬 Evolve Report: "
+                    + ChatColor.WHITE + ChatColor.BOLD + rName
+                    + ChatColor.GRAY + " (" + finalPreset + " • " + backend + ")  •  "
+                    + String.format(Locale.ROOT, "%dg / %d evals • %.0f ms (%.0f evals/s)", gens, evals, ms, eps);
+            s.sendMessage(header);
+            if (!(s instanceof Player)) {
+                plugin.getLogger().info(ChatColor.stripColor(header));
+            }
+            if (geneCount == 0) {
+                s.sendMessage(ChatColor.YELLOW + "  No tunable repeaters or comparators found in region.");
+                return;
+            }
+            String tickSummary;
+            if (bestTicks < baseTicks && baseTicks > 0) {
+                double pct = ((double) (baseTicks - bestTicks) / (double) baseTicks) * 100.0;
+                tickSummary = String.format(Locale.ROOT, "%dt → %dt (-%.0f%%)", baseTicks, bestTicks, pct);
+            } else {
+                tickSummary = baseTicks + "t → " + bestTicks + "t";
+            }
+            String statusTag = (!basePass && bestPass) ? "REPAIRED! " : (bestPass ? "" : "UNRESOLVED ");
+            if (s instanceof Player pl) {
+                ComponentBuilder cb = new ComponentBuilder("  • ").color(ChatColor.GRAY);
+                if (!statusTag.isEmpty()) {
+                    cb.append(statusTag).color(bestPass ? ChatColor.GREEN : ChatColor.RED).bold(true);
+                }
+                cb.append("Settle: ").color(ChatColor.GRAY).bold(false)
+                        .append(tickSummary).color(bestTicks < baseTicks ? ChatColor.GREEN : ChatColor.WHITE).bold(true)
+                        .append("  •  Delay sum: ").color(ChatColor.GRAY).bold(false)
+                        .append(baseDelay + " → " + bestDelay).color(bestDelay < baseDelay ? ChatColor.AQUA : ChatColor.WHITE).bold(true)
+                        .append("  •  " + changes.size() + " edit(s) ").color(ChatColor.GRAY).bold(false);
+                if (!changes.isEmpty()) {
+                    cb.append(btn("Apply Winner", "/nuc evolve apply " + rName,
+                            "Save a checkpoint and apply all " + changes.size() + " optimized block state(s) live!", ChatColor.GREEN))
+                            .append(" ");
+                }
+                cb.append(btn("Rewind", "/nuc rewind " + rName,
+                        "Restore the checkpoint saved before applying changes", ChatColor.GOLD));
+                pl.spigot().sendMessage(cb.create());
+            } else {
+                String line = "  • " + statusTag + "Settle: " + tickSummary + "  •  Delay sum: "
+                        + baseDelay + " → " + bestDelay + "  •  " + changes.size()
+                        + " edit(s) (apply: /nuc evolve apply " + rName + ")";
+                s.sendMessage(line);
+                plugin.getLogger().info(line);
+            }
+            int preview = Math.min(changes.size(), 5);
+            for (int i = 0; i < preview; i++) {
+                JsonObject c = changes.get(i).getAsJsonObject();
+                String from = summarizeBlockStateDiff(c.has("from") ? c.get("from").getAsString() : "");
+                String to = summarizeBlockStateDiff(c.has("to") ? c.get("to").getAsString() : "");
+                s.sendMessage(ChatColor.DARK_GRAY + String.format(Locale.ROOT, "    (%d,%d,%d): %s → %s",
+                        c.get("x").getAsInt(), c.get("y").getAsInt(), c.get("z").getAsInt(), from, to));
+            }
+            if (changes.size() > preview) {
+                s.sendMessage(ChatColor.DARK_GRAY + "    ... and " + (changes.size() - preview) + " more block edit(s)");
+            }
+        });
+        s.sendMessage(ChatColor.LIGHT_PURPLE + String.format(Locale.ROOT,
+                "[Nucleation] Evolving '%s' (%s: %d generations × %d pop) across all CPU cores...",
+                rName, finalPreset, generations, population));
+        return true;
+    }
+
+    private static boolean isEvolvePreset(String s) {
+        return "fast".equalsIgnoreCase(s) || "door".equalsIgnoreCase(s)
+                || "storage".equalsIgnoreCase(s) || "shulker".equalsIgnoreCase(s)
+                || "repair".equalsIgnoreCase(s);
+    }
+
+    private static String summarizeBlockStateDiff(String desc) {
+        if (desc.startsWith("minecraft:repeater")) {
+            int idx = desc.indexOf("delay=");
+            if (idx >= 0 && idx + 6 < desc.length()) {
+                return "repeater[delay=" + desc.charAt(idx + 6) + "]";
+            }
+        } else if (desc.startsWith("minecraft:comparator")) {
+            if (desc.contains("mode=subtract")) return "comparator[subtract]";
+            if (desc.contains("mode=compare")) return "comparator[compare]";
+        }
+        return desc.replace("minecraft:", "");
     }
 
     static String abbreviateBlockName(String key) {
@@ -1216,6 +1378,7 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
                 case "probe" -> prefixFilter(List.of("wand", "add", "list", "remove", "clear"), args[1]);
                 case "scope" -> prefixFilter(List.of("off", "trigger", "arm", "export"), args[1]);
                 case "fuzz" -> prefixFilter(List.of("quick", "seeds", "locationality", "spam", "replay"), args[1]);
+                case "evolve" -> prefixFilter(List.of("apply", "10", "20", "40"), args[1]);
                 case "rate" -> prefixFilter(List.of("0.1", "0.25", "0.5", "1", "10", "100"), args[1]);
                 case "warp" -> prefixFilter(List.of("idle", "100", "1000", "10000"), args[1]);
                 case "record" -> prefixFilter(List.of("on", "off", "clear"), args[1]);
@@ -1224,6 +1387,14 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
                 case "jit", "fastwire", "stretch", "autocompile", "keeploaded", "hud" -> prefixFilter(List.of("true", "false"), args[1]);
                 default -> prefixFilter(SpigotRegionManager.names(), args[1]);
             };
+        }
+        if ("evolve".equals(sub) && !"apply".equalsIgnoreCase(args[1])) {
+            if (args.length == 3) {
+                return prefixFilter(List.of("16", "32", "64"), args[2]);
+            }
+            if (args.length == 4) {
+                return prefixFilter(List.of("fast", "door", "storage", "shulker", "repair"), args[3]);
+            }
         }
         return prefixFilter(SpigotRegionManager.names(), args[args.length - 1]);
     }

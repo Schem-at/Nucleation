@@ -1361,6 +1361,17 @@ impl FabricRegionEngine {
         }
     }
 
+    /// Clone a lock-free `EvolveSnapshot` of the current region state (including
+    /// any attached logic-analyzer probe positions) for off-thread genetic optimization.
+    pub fn export_evolve_snapshot(&mut self) -> crate::evolve_jni::EvolveSnapshot {
+        let fuzz = self.export_fuzz_snapshot();
+        let probe_positions = self.probes.iter().map(|p| p.pos).collect();
+        crate::evolve_jni::EvolveSnapshot {
+            fuzz,
+            probe_positions,
+        }
+    }
+
     /// Re-arm a frozen trigger capture.
     pub fn rearm_probe_trigger(&mut self) {
         if self.probe_trigger_channel != 0 {
@@ -2054,6 +2065,71 @@ impl FabricRegionEngine {
             self.apply_external_block_state(pos, &descriptors[i], sid);
         }
         Ok(())
+    }
+
+    /// Apply a batch of engine-originated block mutations (e.g. from `/nuc evolve apply`)
+    /// inside the bound region, rebuilding behaviours & physics tables at most ONCE and
+    /// leaving `flushed_states` untouched so the next delta drain flushes every mutated
+    /// block cleanly back to `ServerLevel`.
+    pub fn apply_block_mutations(
+        &mut self,
+        coords: &[i32],
+        descriptors: &[String],
+    ) -> Result<usize, String> {
+        let n = descriptors.len().min(coords.len() / 3);
+        if n == 0 {
+            return Ok(0);
+        }
+        self.flush_jit_to_sim();
+        let mut any_new = false;
+        let mut resolved: Vec<(Pos, StateId)> = Vec::with_capacity(n);
+        for (i, chunk) in coords.as_chunks::<3>().0.iter().take(n).enumerate() {
+            let pos = Pos::new(chunk[0], chunk[1], chunk[2]);
+            if !self.in_bounds(pos) {
+                continue;
+            }
+            let desc = &descriptors[i];
+            let sid = if let Some(existing) = self.sim.registry().get(desc) {
+                existing
+            } else {
+                any_new = true;
+                self.sim
+                    .registry_mut()
+                    .intern(desc)
+                    .map_err(|e| format!("interning `{desc}`: {e:?}"))?
+            };
+            resolved.push((pos, sid));
+        }
+        if resolved.is_empty() {
+            return Ok(0);
+        }
+        self.mark_live_edit_debounce();
+        if any_new {
+            self.rebuild_behaviours_and_physics();
+        }
+        let applied = resolved.len();
+        for (pos, sid) in resolved {
+            if self.history.is_recording() {
+                self.history
+                    .record_input(&self.sim, HistoryInput::SetBlock { pos, state: sid });
+            }
+            self.sim.place_block(pos, sid);
+        }
+        self.force_full_block_sync = true;
+        self.has_deferred_visual_deltas = true;
+        self.has_staged_deltas = false;
+        Ok(applied)
+    }
+
+    /// Return the current Minecraft block-state descriptor at `local_pos` (flushing JIT first).
+    pub fn block_descriptor_at(&mut self, local_pos: Pos) -> String {
+        self.flush_jit_to_sim();
+        let sid = self.sim.world().get(local_pos);
+        self.sim
+            .registry()
+            .descriptor(sid)
+            .unwrap_or("minecraft:air")
+            .to_string()
     }
 
     fn apply_external_block_state(&mut self, local_pos: Pos, descriptor: &str, state: StateId) {

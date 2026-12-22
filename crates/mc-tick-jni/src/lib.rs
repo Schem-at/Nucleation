@@ -4,6 +4,7 @@
 //! (`nativeStepIntoBuffer`) to eliminate per-tick JNI array/String allocations.
 
 pub mod engine;
+pub mod evolve_jni;
 pub mod fuzz;
 pub mod heatmap;
 pub mod history;
@@ -1449,6 +1450,110 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeRu
     };
     let json = snap.run_fuzz_json(&req);
     env.new_string(json).unwrap_or_default()
+}
+
+/// Clone a lock-free `EvolveSnapshot` handle for off-thread multi-core genetic optimization.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeExportEvolveSnapshot<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> jlong {
+    if handle == 0 {
+        return 0;
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    let snap = engine.export_evolve_snapshot();
+    Box::into_raw(Box::new(snap)) as jlong
+}
+
+/// Free a previously exported `EvolveSnapshot` handle.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeFreeEvolveSnapshot<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    snap_handle: jlong,
+) {
+    if snap_handle != 0 {
+        unsafe {
+            drop(Box::from_raw(snap_handle as *mut evolve_jni::EvolveSnapshot));
+        }
+    }
+}
+
+/// Run genetic circuit optimization on an `EvolveSnapshot` off-thread; returns JSON report.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeRunEvolveSnapshot<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    snap_handle: jlong,
+    preset: JString<'local>,
+    generations: jint,
+    population: jint,
+    seed: jlong,
+    has_input: jboolean,
+    in_x: jint,
+    in_y: jint,
+    in_z: jint,
+) -> JString<'local> {
+    if snap_handle == 0 {
+        return env.new_string("{}").unwrap_or_default();
+    }
+    let snap = unsafe { &*(snap_handle as *const evolve_jni::EvolveSnapshot) };
+    let preset_str: String = env
+        .get_string(&preset)
+        .map(Into::into)
+        .unwrap_or_else(|_| "fast".into());
+    let req = evolve_jni::EvolveRequest {
+        preset: preset_str,
+        generations: generations.max(1) as usize,
+        population: population.max(4) as usize,
+        seed: seed as u64,
+        input_local: if has_input == JNI_TRUE {
+            Some([in_x, in_y, in_z])
+        } else {
+            None
+        },
+    };
+    let json = snap.run_evolve_json(&req);
+    env.new_string(json).unwrap_or_default()
+}
+
+/// Apply engine-originated block mutations (e.g. from `/nuc evolve apply`) into the live region
+/// so the subsequent full-sync delta drain pushes them into `ServerLevel`.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeApplyBlocksBatch<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    coords: JIntArray<'local>,
+    descriptors: JObjectArray<'local>,
+) -> jint {
+    if handle == 0 {
+        return 0;
+    }
+    let res: Result<usize, String> = (|| {
+        let raw_coords = read_int_array(&env, &coords)?;
+        let raw_descs = read_string_array(&mut env, &descriptors)?;
+        let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+        engine.apply_block_mutations(&raw_coords, &raw_descs)
+    })();
+    match res {
+        Ok(n) => n.min(i32::MAX as usize) as jint,
+        Err(e) => {
+            throw_runtime(&mut env, &e);
+            0
+        }
+    }
 }
 
 /// Enable or disable outgoing boundary pulse stretching for fast (`> 20 TPS`) regions.

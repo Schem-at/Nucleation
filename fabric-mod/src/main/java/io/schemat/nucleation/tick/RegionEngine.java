@@ -2345,6 +2345,151 @@ public final class RegionEngine {
         return fired;
     }
 
+    // ---- In-game multi-core genetic circuit optimizer (/nuc evolve) ----
+
+    public record EvolvedBlockChange(int x, int y, int z, String from, String to) {}
+
+    private final AtomicBoolean evolveRunning = new AtomicBoolean(false);
+    private volatile List<EvolvedBlockChange> lastEvolveChanges = List.of();
+
+    public boolean isEvolveRunning() {
+        return evolveRunning.get();
+    }
+
+    public int getPendingEvolveChangeCount() {
+        return lastEvolveChanges.size();
+    }
+
+    public void startAsyncEvolve(
+            ServerLevel level,
+            String preset,
+            int generations,
+            int population,
+            long seed,
+            BlockPos explicitInput,
+            UUID initiatorUuid,
+            Consumer<JsonObject> onComplete
+    ) {
+        if (!evolveRunning.compareAndSet(false, true)) {
+            throw new IllegalStateException("An evolution run is already active on '" + name + "'.");
+        }
+        final long[] snapHolder = new long[1];
+        withNativeLock(() -> {
+            if (handle != 0) {
+                flushPendingEditsLocked();
+                snapHolder[0] = NativeTickBridge.nativeExportEvolveSnapshot(handle);
+            }
+        });
+        long snapHandle = snapHolder[0];
+        if (snapHandle == 0) {
+            evolveRunning.set(false);
+            throw new IllegalStateException("Region handle closed.");
+        }
+
+        ServerBossEvent bar = new ServerBossEvent(
+                UUID.randomUUID(),
+                Component.literal("🧬 Evolving " + name + " (" + preset + ", " + generations + "g × " + population + ")..."),
+                BossEvent.BossBarColor.PURPLE,
+                BossEvent.BossBarOverlay.PROGRESS
+        );
+        bar.setProgress(0.35f);
+        if (initiatorUuid != null) {
+            ServerPlayer p = level.getServer().getPlayerList().getPlayer(initiatorUuid);
+            if (p != null) {
+                bar.addPlayer(p);
+            }
+        }
+
+        boolean hasInput = explicitInput != null && box.isInside(explicitInput);
+        int inX = hasInput ? explicitInput.getX() - originX : 0;
+        int inY = hasInput ? explicitInput.getY() - originY : 0;
+        int inZ = hasInput ? explicitInput.getZ() - originZ : 0;
+
+        Thread t = new Thread(() -> {
+            String json = "{}";
+            try {
+                json = NativeTickBridge.nativeRunEvolveSnapshot(
+                        snapHandle, preset, generations, population, seed,
+                        hasInput, inX, inY, inZ
+                );
+            } finally {
+                NativeTickBridge.nativeFreeEvolveSnapshot(snapHandle);
+                evolveRunning.set(false);
+            }
+            final String finalJson = json;
+            level.getServer().execute(() -> {
+                bar.removeAllPlayers();
+                try {
+                    JsonObject obj = JsonParser.parseString(finalJson).getAsJsonObject();
+                    List<EvolvedBlockChange> parsed = new ArrayList<>();
+                    if (obj.has("changedBlocks") && obj.get("changedBlocks").isJsonArray()) {
+                        JsonArray arr = obj.getAsJsonArray("changedBlocks");
+                        for (int i = 0; i < arr.size(); i++) {
+                            JsonObject c = arr.get(i).getAsJsonObject();
+                            parsed.add(new EvolvedBlockChange(
+                                    c.get("x").getAsInt(),
+                                    c.get("y").getAsInt(),
+                                    c.get("z").getAsInt(),
+                                    c.has("from") ? c.get("from").getAsString() : "",
+                                    c.get("to").getAsString()
+                            ));
+                        }
+                    }
+                    lastEvolveChanges = List.copyOf(parsed);
+                    onComplete.accept(obj);
+                } catch (Exception e) {
+                    NucleationTickMod.LOGGER.error("[nucleation-tick] Failed to parse evolve report", e);
+                }
+            });
+        }, "nucleation-evolve-" + name);
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /**
+     * Save a checkpoint for clean {@code /nuc rewind}, then apply every winning
+     * {@code /nuc evolve} block mutation live into the native region and flush
+     * immediately to {@code ServerLevel}.
+     */
+    public int applyEvolveWinner(ServerLevel level) {
+        List<EvolvedBlockChange> changes = lastEvolveChanges;
+        if (changes == null || changes.isEmpty()) {
+            return 0;
+        }
+        saveCheckpoint();
+        int n = changes.size();
+        int[] coords = new int[n * 3];
+        String[] descriptors = new String[n];
+        for (int i = 0; i < n; i++) {
+            EvolvedBlockChange c = changes.get(i);
+            coords[i * 3] = c.x();
+            coords[i * 3 + 1] = c.y();
+            coords[i * 3 + 2] = c.z();
+            descriptors[i] = c.to();
+        }
+        int applied;
+        yieldRequested.set(true);
+        nativeLock.lock();
+        try {
+            yieldRequested.set(false);
+            if (handle == 0) {
+                throw new IllegalStateException("Region is closed.");
+            }
+            flushPendingEditsLocked();
+            applied = NativeTickBridge.nativeApplyBlocksBatch(handle, coords, descriptors);
+            overflowBlockDeltas = null;
+            overflowCursor = 0;
+            overflowCount = 0;
+            drainIntoDirectBufferLocked(0L, false, true, true);
+        } finally {
+            nativeLock.unlock();
+        }
+        applyDirectBufferToLevel(level, true);
+        resyncHaloFromLevel(level);
+        shaderOverlay.triggerEditRipple();
+        return applied;
+    }
+
     public void rearmProbeTrigger(ServerLevel level) {
         final int[][] packedOut = new int[1][];
         withNativeLock(() -> {

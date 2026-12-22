@@ -1,13 +1,15 @@
 //! Lock-free in-game `mc-lab` fuzzing snapshot & multi-core runner for `mc-tick-jni`.
 //!
 //! Snapshots the live region's blocks, containers, and comparators under lock in ~1 ms,
-//! then runs `mc_lab::LabRunner` across all CPU cores completely lock-free so the
-//! Minecraft server stays at a steady 20 TPS while fuzzing hundreds of seeds/origins.
+//! then runs checkpoint-pooled `mc_lab::MassFuzzer` (for pure seed sweeps at 100k–800k
+//! seeds/s) or `mc_lab::LabRunner` (for locationality & spam-click sweeps) across all CPU
+//! cores completely lock-free so the Minecraft server stays at a steady 20 TPS.
 
 use mc_lab::{
     cartesian_product, origin_sweep, seed_sweep, spam_click_sweep, Action, CheckSet,
-    ItemConservation, LabRunner, MustSettle, NoEscapedItems, NoLingeringItems, NoRefusal,
-    Perturbation, ReturnToBaseline, Scenario, StopPolicy, TimedAction,
+    ItemConservation, LabRunner, MassFuzzer, MassStopPolicy, MustSettle, NoEscapedItems,
+    NoLingeringItems, NoRefusal, Perturbation, ReturnToBaseline, Scenario, StopPolicy, TimedAction,
+    WilsonInterval,
 };
 use mc_tick::inventory::{Inventory, ItemStack};
 use mc_tick::structure::SpawnedEntity;
@@ -57,6 +59,9 @@ struct FuzzReportDto {
     total_runs: usize,
     passed: usize,
     failed: usize,
+    failure_rate: f64,
+    wilson_low: f64,
+    wilson_high: f64,
     elapsed_ms: f64,
     runs_per_sec: f64,
     input_pos: Option<[i32; 3]>,
@@ -87,7 +92,7 @@ impl FuzzSnapshot {
         None
     }
 
-    fn build_sim(&self, origin: [i32; 3]) -> (Simulation, Bounds) {
+    pub(crate) fn build_sim(&self, origin: [i32; 3]) -> (Simulation, Bounds) {
         let (sx, sy, sz) = self.size;
         let region_bounds = Bounds::new(Pos::new(0, 0, 0), Pos::new(sx - 1, sy - 1, sz - 1));
         let sim_bounds = Bounds::new(Pos::new(-2, -2, -2), Pos::new(sx + 1, sy + 1, sz + 1));
@@ -204,6 +209,7 @@ impl FuzzSnapshot {
         }
 
         let base_origin = [self.origin.x, self.origin.y, self.origin.z];
+        let is_storage = matches!(req.preset.as_str(), "storage" | "shulker");
         let base = Scenario {
             schematic: None,
             origin: base_origin,
@@ -211,7 +217,7 @@ impl FuzzSnapshot {
             warmup_ticks: 4,
             actions,
             settle_ticks: req.ticks.max(1),
-            stop_on_quiescent: false,
+            stop_on_quiescent: !is_storage,
             label: None,
         };
 
@@ -235,6 +241,51 @@ impl FuzzSnapshot {
             }
         }
 
+        // Fast path: pure RNG seed sweep -> checkpoint-pooled zero-allocation MassFuzzer!
+        if req.origin_span == [1, 1, 1] && req.spam_delays.is_empty() {
+            let seed_count = if req.seeds > 0 { req.seeds } else { 64 };
+            let stop_policy = if req.stop_first {
+                MassStopPolicy::StopAfterTotalFailures(1)
+            } else {
+                MassStopPolicy::RunAll
+            };
+            let fuzzer = MassFuzzer::new().with_stop_policy(stop_policy);
+            let report = fuzzer.fuzz_seed_range(
+                &base,
+                req.seed_start,
+                seed_count,
+                &checks,
+                |origin| self.build_sim(origin),
+            );
+            let clusters = report
+                .clusters
+                .into_iter()
+                .take(8)
+                .map(|c| FuzzClusterDto {
+                    signature: c.signature,
+                    count: c.count,
+                    seed: Some(c.first_seed),
+                    origin: c.first_scenario.origin,
+                    message: c.message,
+                })
+                .collect();
+            let ci = report.failure_rate_ci_95;
+            let dto = FuzzReportDto {
+                total_runs: report.total_runs,
+                passed: report.passed,
+                failed: report.failed,
+                failure_rate: ci.point_estimate,
+                wilson_low: ci.lower,
+                wilson_high: ci.upper,
+                elapsed_ms: report.elapsed_ms,
+                runs_per_sec: report.seeds_per_sec,
+                input_pos: input,
+                clusters,
+            };
+            return serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string());
+        }
+
+        // General path: locationality (`origin_span > 1`) and/or spam-click sweeps via LabRunner.
         let mut axes: Vec<Vec<Perturbation>> = Vec::new();
         if req.seeds > 0 {
             axes.push(seed_sweep(req.seed_start, req.seeds));
@@ -279,6 +330,7 @@ impl FuzzSnapshot {
         } else {
             0.0
         };
+        let ci = WilsonInterval::from_counts(report.failed, report.total_runs);
         let clusters = report
             .clusters
             .into_iter()
@@ -296,11 +348,77 @@ impl FuzzSnapshot {
             total_runs: report.total_runs,
             passed: report.passed,
             failed: report.failed,
+            failure_rate: ci.point_estimate,
+            wilson_low: ci.lower,
+            wilson_high: ci.upper,
             elapsed_ms,
             runs_per_sec,
             input_pos: input,
             clusters,
         };
         serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{FabricRegionEngine, RegionSnapshot};
+
+    #[test]
+    fn mass_fuzzer_1000_seeds_populates_wilson_ci() {
+        // Simple deterministic lever -> repeater -> lamp circuit: 1,000 seeds via MassFuzzer.
+        let snap = RegionSnapshot {
+            origin: Pos::new(0, 64, 0),
+            size: (5, 2, 3),
+            data_version: 4435,
+            palette: vec![
+                "minecraft:air".into(),
+                "minecraft:stone".into(),
+                "minecraft:lever[face=floor,facing=east,powered=false]".into(),
+                "minecraft:repeater[delay=1,facing=west,locked=false,powered=false]".into(),
+                "minecraft:redstone_lamp[lit=false]".into(),
+            ],
+            blocks: vec![
+                (Pos::new(1, 0, 1), 1),
+                (Pos::new(2, 0, 1), 1),
+                (Pos::new(3, 0, 1), 1),
+                (Pos::new(1, 1, 1), 2),
+                (Pos::new(2, 1, 1), 3),
+                (Pos::new(3, 1, 1), 4),
+            ],
+            block_entities: Vec::new(),
+            comparator_outputs: Vec::new(),
+            containers: Vec::new(),
+            pending_ticks: Vec::new(),
+            entities: Vec::new(),
+        };
+        let mut engine = FabricRegionEngine::from_snapshot(snap).expect("bind");
+        let fuzz_snap = engine.export_fuzz_snapshot();
+        let json = fuzz_snap.run_fuzz_json(&FuzzRequest {
+            preset: "door".into(),
+            seeds: 1_000,
+            seed_start: 0,
+            origin_span: [1, 1, 1],
+            spam_delays: Vec::new(),
+            input_local: None,
+            uses: 2,
+            dwell: 12,
+            ticks: 30,
+            stop_first: false,
+        });
+        let val: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+        assert_eq!(val["totalRuns"].as_u64(), Some(1_000));
+        assert_eq!(val["passed"].as_u64(), Some(1_000));
+        assert_eq!(val["failed"].as_u64(), Some(0));
+        assert_eq!(val["failureRate"].as_f64(), Some(0.0));
+        let lo = val["wilsonLow"].as_f64().expect("wilsonLow present");
+        assert!(lo < 1e-12, "expected ~0.0 Wilson lower bound, got {lo}");
+        let hi = val["wilsonHigh"].as_f64().expect("wilsonHigh present");
+        // Exact 95% Wilson upper bound for 0/1000 is ~0.003827 (0.38%).
+        assert!(
+            (0.003..0.005).contains(&hi),
+            "expected ~0.00383 Wilson 95% upper bound for 0/1000, got {hi}"
+        );
     }
 }

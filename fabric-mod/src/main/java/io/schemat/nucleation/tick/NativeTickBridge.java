@@ -359,6 +359,28 @@ public final class NativeTickBridge {
             boolean stopFirst
     );
 
+    /** Clone a lock-free EvolveSnapshot handle for off-thread genetic circuit optimization. */
+    public static native long nativeExportEvolveSnapshot(long handle);
+
+    /** Free a previously exported EvolveSnapshot handle. */
+    public static native void nativeFreeEvolveSnapshot(long snapHandle);
+
+    /** Run multi-core genetic optimization on an EvolveSnapshot (safe off-thread); returns JSON report. */
+    public static native String nativeRunEvolveSnapshot(
+            long snapHandle,
+            String preset,
+            int generations,
+            int population,
+            long seed,
+            boolean hasInput,
+            int inX,
+            int inY,
+            int inZ
+    );
+
+    /** Apply engine-originated block mutations (e.g. from /nuc evolve apply) and mark for ServerLevel flush. */
+    public static native int nativeApplyBlocksBatch(long handle, int[] coords, String[] descriptors);
+
     /** Enable/disable outgoing boundary pulse stretching for fast (>20 TPS) regions. */
     public static native void nativeSetPulseStretch(long handle, boolean enabled);
 

@@ -1479,6 +1479,114 @@ public final class SpigotRegionEngine {
         return null;
     }
 
+    public record EvolvedBlockChange(int x, int y, int z, String from, String to) {}
+
+    private final AtomicBoolean evolveRunning = new AtomicBoolean(false);
+    private volatile List<EvolvedBlockChange> lastEvolveChanges = List.of();
+
+    public boolean isEvolveRunning() {
+        return evolveRunning.get();
+    }
+
+    public int getPendingEvolveChangeCount() {
+        return lastEvolveChanges.size();
+    }
+
+    public void startAsyncEvolve(
+            String preset, int generations, int population, long seed,
+            Player initiator, Consumer<JsonObject> onComplete
+    ) {
+        if (!evolveRunning.compareAndSet(false, true)) {
+            throw new IllegalStateException("An evolution run is already active on '" + name + "'.");
+        }
+        final long[] snapHolder = new long[1];
+        withNativeLock(() -> {
+            if (handle != 0) {
+                flushPendingEditsLocked();
+                snapHolder[0] = NativeTickBridge.nativeExportEvolveSnapshot(handle);
+            }
+        });
+        long snapHandle = snapHolder[0];
+        if (snapHandle == 0) {
+            evolveRunning.set(false);
+            throw new IllegalStateException("Region handle closed.");
+        }
+        BossBar bar = Bukkit.createBossBar(
+                "🧬 Evolving " + name + " (" + preset + ", " + generations + "g × " + population + ")...",
+                BarColor.PURPLE, BarStyle.SOLID);
+        bar.setProgress(0.35);
+        if (initiator != null) bar.addPlayer(initiator);
+
+        Thread t = new Thread(() -> {
+            String json = "{}";
+            try {
+                json = NativeTickBridge.nativeRunEvolveSnapshot(
+                        snapHandle, preset, generations, population, seed, false, 0, 0, 0);
+            } finally {
+                NativeTickBridge.nativeFreeEvolveSnapshot(snapHandle);
+                evolveRunning.set(false);
+            }
+            final String finalJson = json;
+            Bukkit.getScheduler().runTask(plugin, () -> {
+                bar.removeAll();
+                try {
+                    JsonObject obj = JsonParser.parseString(finalJson).getAsJsonObject();
+                    List<EvolvedBlockChange> parsed = new ArrayList<>();
+                    if (obj.has("changedBlocks") && obj.get("changedBlocks").isJsonArray()) {
+                        JsonArray arr = obj.getAsJsonArray("changedBlocks");
+                        for (int i = 0; i < arr.size(); i++) {
+                            JsonObject c = arr.get(i).getAsJsonObject();
+                            parsed.add(new EvolvedBlockChange(
+                                    c.get("x").getAsInt(),
+                                    c.get("y").getAsInt(),
+                                    c.get("z").getAsInt(),
+                                    c.has("from") ? c.get("from").getAsString() : "",
+                                    c.get("to").getAsString()
+                            ));
+                        }
+                    }
+                    lastEvolveChanges = List.copyOf(parsed);
+                    onComplete.accept(obj);
+                } catch (Exception e) {
+                    plugin.getLogger().severe("Failed to parse evolve report: " + e.getMessage());
+                }
+            });
+        }, "nucleation-spigot-evolve-" + name);
+        t.setDaemon(true);
+        t.start();
+    }
+
+    public int applyEvolveWinner() {
+        List<EvolvedBlockChange> changes = lastEvolveChanges;
+        if (changes == null || changes.isEmpty()) {
+            return 0;
+        }
+        saveCheckpoint();
+        int n = changes.size();
+        int[] coords = new int[n * 3];
+        String[] descriptors = new String[n];
+        for (int i = 0; i < n; i++) {
+            EvolvedBlockChange c = changes.get(i);
+            coords[i * 3] = c.x();
+            coords[i * 3 + 1] = c.y();
+            coords[i * 3 + 2] = c.z();
+            descriptors[i] = c.to();
+        }
+        final int[] applied = new int[1];
+        withNativeLock(() -> {
+            if (handle == 0) return;
+            flushPendingEditsLocked();
+            applied[0] = NativeTickBridge.nativeApplyBlocksBatch(handle, coords, descriptors);
+            drainIntoDirectBufferLocked(0L, false, true, true);
+        });
+        World world = getWorld();
+        if (world != null) {
+            applyDirectBufferToWorld(world, true);
+            refreshProbeOverlay(world);
+        }
+        return applied[0];
+    }
+
     public void rearmProbeTrigger(World world) {
         final int[][] packedOut = new int[1][];
         withNativeLock(() -> {

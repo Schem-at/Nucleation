@@ -69,6 +69,10 @@ public final class NucleationCommand {
             (ctx, builder) -> SharedSuggestionProvider.suggest(
                     List.of("door", "storage", "shulker", "farm"), builder);
 
+    private static final SuggestionProvider<CommandSourceStack> EVOLVE_PRESET_SUGGESTIONS =
+            (ctx, builder) -> SharedSuggestionProvider.suggest(
+                    List.of("fast", "door", "storage", "shulker", "repair"), builder);
+
     private NucleationCommand() {}
 
     public static void register(CommandDispatcher<CommandSourceStack> dispatcher) {
@@ -323,7 +327,7 @@ public final class NucleationCommand {
                                                 .suggests(REGION_SUGGESTIONS)
                                                 .executes(ctx -> launchFuzz(ctx, StringArgumentType.getString(ctx, "preset"), 64, 0L, 1, 1, 1, new int[0], true, StringArgumentType.getString(ctx, "name"))))))
                         .then(Commands.literal("seeds")
-                                .then(Commands.argument("count", IntegerArgumentType.integer(1, 100_000))
+                                .then(Commands.argument("count", IntegerArgumentType.integer(1, 1_000_000))
                                         .executes(ctx -> runFuzzSeeds(ctx, IntegerArgumentType.getInteger(ctx, "count"), "door", null))
                                         .then(Commands.argument("preset", StringArgumentType.word())
                                                 .suggests(FUZZ_PRESET_SUGGESTIONS)
@@ -355,6 +359,33 @@ public final class NucleationCommand {
                                         .then(Commands.argument("name", StringArgumentType.word())
                                                 .suggests(REGION_SUGGESTIONS)
                                                 .executes(ctx -> replayFuzzSeed(ctx, LongArgumentType.getLong(ctx, "seed"), StringArgumentType.getString(ctx, "name")))))))
+                .then(Commands.literal("evolve")
+                        .executes(ctx -> launchEvolve(ctx, 20, 32, "fast", null))
+                        .then(Commands.literal("apply")
+                                .executes(ctx -> applyEvolveWinner(ctx, null))
+                                .then(Commands.argument("name", StringArgumentType.word())
+                                        .suggests(REGION_SUGGESTIONS)
+                                        .executes(ctx -> applyEvolveWinner(ctx, StringArgumentType.getString(ctx, "name")))))
+                        .then(Commands.argument("generations", IntegerArgumentType.integer(1, 200))
+                                .executes(ctx -> launchEvolve(ctx, IntegerArgumentType.getInteger(ctx, "generations"), 32, "fast", null))
+                                .then(Commands.argument("population", IntegerArgumentType.integer(4, 256))
+                                        .executes(ctx -> launchEvolve(ctx, IntegerArgumentType.getInteger(ctx, "generations"), IntegerArgumentType.getInteger(ctx, "population"), "fast", null))
+                                        .then(Commands.argument("preset", StringArgumentType.word())
+                                                .suggests(EVOLVE_PRESET_SUGGESTIONS)
+                                                .executes(ctx -> launchEvolve(
+                                                        ctx,
+                                                        IntegerArgumentType.getInteger(ctx, "generations"),
+                                                        IntegerArgumentType.getInteger(ctx, "population"),
+                                                        StringArgumentType.getString(ctx, "preset"),
+                                                        null))
+                                                .then(Commands.argument("name", StringArgumentType.word())
+                                                        .suggests(REGION_SUGGESTIONS)
+                                                        .executes(ctx -> launchEvolve(
+                                                                ctx,
+                                                                IntegerArgumentType.getInteger(ctx, "generations"),
+                                                                IntegerArgumentType.getInteger(ctx, "population"),
+                                                                StringArgumentType.getString(ctx, "preset"),
+                                                                StringArgumentType.getString(ctx, "name"))))))))
                 .then(Commands.literal("stretch")
                         .executes(ctx -> togglePulseStretch(ctx, null, null))
                         .then(Commands.argument("enabled", BoolArgumentType.bool())
@@ -1151,6 +1182,7 @@ public final class NucleationCommand {
         ctx.getSource().sendSuccess(() -> Component.literal("  /nuc probe [wand|add <label>|list|remove <ch>|clear] - Unlimited signal probes").withStyle(ChatFormatting.GRAY), false);
         ctx.getSource().sendSuccess(() -> Component.literal("  /nuc scope [off|export|trigger <ch> <rising|falling|gt|lt|eq>|arm] - 64t Scope").withStyle(ChatFormatting.GRAY), false);
         ctx.getSource().sendSuccess(() -> Component.literal("  /nuc fuzz <quick|seeds N|locationality WxHxL|spam csv|replay seed> [door|storage|shulker|farm]").withStyle(ChatFormatting.GRAY), false);
+        ctx.getSource().sendSuccess(() -> Component.literal("  /nuc evolve [gens] [pop] [fast|door|storage|shulker|repair] / apply [name] - Genetic timing optimizer").withStyle(ChatFormatting.GRAY), false);
         ctx.getSource().sendSuccess(() -> Component.literal("  /nuc stretch [true|false] [name] - Stretch fast (>20 TPS) boundary pulses onto vanilla buses").withStyle(ChatFormatting.GRAY), false);
         ctx.getSource().sendSuccess(() -> Component.literal("  /nuc hud                - Toggle live ActionBar status").withStyle(ChatFormatting.GRAY), false);
         return 1;
@@ -1611,14 +1643,32 @@ public final class NucleationCommand {
         int total = obj.has("totalRuns") ? obj.get("totalRuns").getAsInt() : 0;
         int passed = obj.has("passed") ? obj.get("passed").getAsInt() : 0;
         int failed = obj.has("failed") ? obj.get("failed").getAsInt() : 0;
+        double failureRate = obj.has("failureRate") ? obj.get("failureRate").getAsDouble()
+                : (total > 0 ? (double) failed / total : 0.0);
+        double wilsonLow = obj.has("wilsonLow") ? obj.get("wilsonLow").getAsDouble() : 0.0;
+        double wilsonHigh = obj.has("wilsonHigh") ? obj.get("wilsonHigh").getAsDouble() : 0.0;
         double ms = obj.has("elapsedMs") ? obj.get("elapsedMs").getAsDouble() : 0.0;
         double rps = obj.has("runsPerSec") ? obj.get("runsPerSec").getAsDouble() : 0.0;
 
         ChatFormatting statusCol = failed == 0 ? ChatFormatting.GREEN : ChatFormatting.RED;
+        String ciText = "";
+        if (total >= 32) {
+            if (failed == 0) {
+                ciText = String.format(Locale.ROOT, "  •  0 failures [95%% CI < %.2f%%]", wilsonHigh * 100.0);
+            } else {
+                ciText = String.format(
+                        Locale.ROOT,
+                        "  •  fail rate %.2f%% [95%% CI: %.2f%%–%.2f%%]",
+                        failureRate * 100.0, wilsonLow * 100.0, wilsonHigh * 100.0
+                );
+            }
+        }
+        final String finalCiText = ciText;
         src.sendSuccess(() -> Component.literal("⚡ Fuzz Report: ").withStyle(ChatFormatting.AQUA, ChatFormatting.BOLD)
                 .append(Component.literal(regionName).withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
                 .append(Component.literal(" (" + preset + ")  •  ").withStyle(ChatFormatting.GRAY))
                 .append(Component.literal(passed + "/" + total + " passed").withStyle(statusCol, ChatFormatting.BOLD))
+                .append(Component.literal(finalCiText).withStyle(failed == 0 ? ChatFormatting.GREEN : ChatFormatting.GOLD))
                 .append(Component.literal(String.format(Locale.ROOT, "  •  %.0f ms (%.1f runs/s)", ms, rps))
                         .withStyle(ChatFormatting.GRAY)), true);
 
@@ -1660,6 +1710,184 @@ public final class NucleationCommand {
         ctx.getSource().sendSuccess(() -> Component.literal(
                 "[Nucleation] Rewound '" + r.getName() + "', loaded deterministic RNG seed " + seed + suffix + "."), false);
         return 1;
+    }
+
+    // ---- In-Game Genetic Circuit Optimizer (/nuc evolve) ----
+
+    private static int launchEvolve(
+            CommandContext<CommandSourceStack> ctx,
+            int generations,
+            int population,
+            String preset,
+            String name
+    ) {
+        RegionEngine r = resolve(ctx, name);
+        if (r == null) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] No matching region found."));
+            return 0;
+        }
+        ServerLevel level = ctx.getSource().getServer().getLevel(r.getDimension());
+        if (level == null) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] Dimension not loaded."));
+            return 0;
+        }
+        String lower = preset == null ? "fast" : preset.toLowerCase(Locale.ROOT);
+        String cleanPreset = switch (lower) {
+            case "door", "storage", "shulker", "repair" -> lower;
+            default -> "fast";
+        };
+        CommandSourceStack src = ctx.getSource();
+        UUID init = src.getPlayer() != null ? src.getPlayer().getUUID() : null;
+        try {
+            r.startAsyncEvolve(level, cleanPreset, generations, population, 0L, null, init,
+                    obj -> sendEvolveReport(src, r.getName(), cleanPreset, obj));
+            src.sendSuccess(() -> Component.literal(String.format(
+                    Locale.ROOT,
+                    "[Nucleation] Evolving '%s' (%s preset: %d generations × %d pop) across all CPU cores...",
+                    r.getName(), cleanPreset, generations, population
+            )), false);
+            return 1;
+        } catch (RuntimeException e) {
+            src.sendFailure(Component.literal("[Nucleation] Evolve failed: " + e.getMessage()));
+            return 0;
+        }
+    }
+
+    private static void sendEvolveReport(
+            CommandSourceStack src, String regionName, String preset, JsonObject obj
+    ) {
+        int geneCount = obj.has("geneCount") ? obj.get("geneCount").getAsInt() : 0;
+        int gens = obj.has("generations") ? obj.get("generations").getAsInt() : 0;
+        int evals = obj.has("totalEvaluations") ? obj.get("totalEvaluations").getAsInt() : 0;
+        double ms = obj.has("elapsedMs") ? obj.get("elapsedMs").getAsDouble() : 0.0;
+        double eps = obj.has("evalsPerSec") ? obj.get("evalsPerSec").getAsDouble() : 0.0;
+        String backend = obj.has("backend") ? obj.get("backend").getAsString() : "Pooled-mc-tick";
+        long baseTicks = obj.has("baselineSettleTicks") ? obj.get("baselineSettleTicks").getAsLong() : 0L;
+        long bestTicks = obj.has("bestSettleTicks") ? obj.get("bestSettleTicks").getAsLong() : 0L;
+        int baseDelay = obj.has("baselineDelaySum") ? obj.get("baselineDelaySum").getAsInt() : 0;
+        int bestDelay = obj.has("bestDelaySum") ? obj.get("bestDelaySum").getAsInt() : 0;
+        boolean basePass = !obj.has("baselinePassed") || obj.get("baselinePassed").getAsBoolean();
+        boolean bestPass = !obj.has("bestPassed") || obj.get("bestPassed").getAsBoolean();
+        JsonArray changes = (obj.has("changedBlocks") && obj.get("changedBlocks").isJsonArray())
+                ? obj.getAsJsonArray("changedBlocks")
+                : new JsonArray();
+
+        src.sendSuccess(() -> Component.literal("🧬 Evolve Report: ").withStyle(ChatFormatting.LIGHT_PURPLE, ChatFormatting.BOLD)
+                .append(Component.literal(regionName).withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
+                .append(Component.literal(" (" + preset + " • " + backend + ")  •  ").withStyle(ChatFormatting.GRAY))
+                .append(Component.literal(String.format(Locale.ROOT, "%dg / %d evals • %.0f ms (%.0f evals/s)", gens, evals, ms, eps))
+                        .withStyle(ChatFormatting.GRAY)), true);
+
+        if (geneCount == 0) {
+            src.sendSuccess(() -> Component.literal("  No tunable repeaters or comparators found in region.")
+                    .withStyle(ChatFormatting.YELLOW), false);
+            return;
+        }
+
+        String tickSummary;
+        if (bestTicks < baseTicks && baseTicks > 0) {
+            double pct = ((double) (baseTicks - bestTicks) / (double) baseTicks) * 100.0;
+            tickSummary = String.format(Locale.ROOT, "%dt → %dt (-%.0f%%)", baseTicks, bestTicks, pct);
+        } else {
+            tickSummary = baseTicks + "t → " + bestTicks + "t";
+        }
+        String delaySummary = baseDelay + " → " + bestDelay;
+        String statusTag = (!basePass && bestPass) ? "REPAIRED! " : (bestPass ? "" : "UNRESOLVED ");
+
+        MutableComponent summaryRow = Component.literal("  • ").withStyle(ChatFormatting.GRAY);
+        if (!statusTag.isEmpty()) {
+            summaryRow.append(Component.literal(statusTag).withStyle(
+                    bestPass ? ChatFormatting.GREEN : ChatFormatting.RED, ChatFormatting.BOLD));
+        }
+        summaryRow.append(Component.literal("Settle: ").withStyle(ChatFormatting.GRAY))
+                .append(Component.literal(tickSummary).withStyle(
+                        bestTicks < baseTicks ? ChatFormatting.GREEN : ChatFormatting.WHITE, ChatFormatting.BOLD))
+                .append(Component.literal("  •  Delay sum: ").withStyle(ChatFormatting.GRAY))
+                .append(Component.literal(delaySummary).withStyle(
+                        bestDelay < baseDelay ? ChatFormatting.AQUA : ChatFormatting.WHITE, ChatFormatting.BOLD))
+                .append(Component.literal("  •  " + changes.size() + " edit(s) ").withStyle(ChatFormatting.GRAY));
+
+        if (!changes.isEmpty()) {
+            summaryRow.append(button(
+                    "Apply Winner",
+                    "/nuc evolve apply " + regionName,
+                    "Save a checkpoint and apply all " + changes.size() + " optimized block state(s) live!",
+                    ChatFormatting.GREEN
+            ));
+            summaryRow.append(Component.literal(" "));
+        }
+        summaryRow.append(button(
+                "Rewind",
+                "/nuc rewind " + regionName,
+                "Restore the checkpoint saved before applying changes",
+                ChatFormatting.GOLD
+        ));
+        src.sendSuccess(() -> summaryRow, false);
+
+        int preview = Math.min(changes.size(), 5);
+        for (int i = 0; i < preview; i++) {
+            JsonObject c = changes.get(i).getAsJsonObject();
+            int x = c.get("x").getAsInt();
+            int y = c.get("y").getAsInt();
+            int z = c.get("z").getAsInt();
+            String from = summarizeBlockStateDiff(c.has("from") ? c.get("from").getAsString() : "");
+            String to = summarizeBlockStateDiff(c.has("to") ? c.get("to").getAsString() : "");
+            src.sendSuccess(() -> Component.literal(String.format(
+                    Locale.ROOT, "    (%d,%d,%d): %s → %s", x, y, z, from, to
+            )).withStyle(ChatFormatting.DARK_GRAY), false);
+        }
+        if (changes.size() > preview) {
+            int rem = changes.size() - preview;
+            src.sendSuccess(() -> Component.literal("    ... and " + rem + " more block edit(s)")
+                    .withStyle(ChatFormatting.DARK_GRAY), false);
+        }
+    }
+
+    private static String summarizeBlockStateDiff(String desc) {
+        if (desc.startsWith("minecraft:repeater")) {
+            int idx = desc.indexOf("delay=");
+            if (idx >= 0 && idx + 6 < desc.length()) {
+                return "repeater[delay=" + desc.charAt(idx + 6) + "]";
+            }
+        } else if (desc.startsWith("minecraft:comparator")) {
+            if (desc.contains("mode=subtract")) return "comparator[subtract]";
+            if (desc.contains("mode=compare")) return "comparator[compare]";
+        }
+        return desc.replace("minecraft:", "");
+    }
+
+    private static int applyEvolveWinner(CommandContext<CommandSourceStack> ctx, String name) {
+        RegionEngine r = resolve(ctx, name);
+        if (r == null) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] No matching region found."));
+            return 0;
+        }
+        ServerLevel level = ctx.getSource().getServer().getLevel(r.getDimension());
+        if (level == null) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] Dimension not loaded."));
+            return 0;
+        }
+        try {
+            int applied = r.applyEvolveWinner(level);
+            if (applied == 0) {
+                ctx.getSource().sendFailure(Component.literal(
+                        "[Nucleation] No pending evolved edits on '" + r.getName() + "'. Run /nuc evolve first."));
+                return 0;
+            }
+            ctx.getSource().sendSuccess(() -> Component.literal(
+                    "[Nucleation] Saved checkpoint and applied " + applied + " evolved block edit(s) live to '"
+                            + r.getName() + "'. ").withStyle(ChatFormatting.GREEN)
+                    .append(button(
+                            "Rewind",
+                            "/nuc rewind " + r.getName(),
+                            "Undo applied changes and restore the pre-apply checkpoint",
+                            ChatFormatting.GOLD
+                    )), true);
+            return 1;
+        } catch (RuntimeException e) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] Apply failed: " + e.getMessage()));
+            return 0;
+        }
     }
 
     private static int scopeArm(CommandContext<CommandSourceStack> ctx, String name) {

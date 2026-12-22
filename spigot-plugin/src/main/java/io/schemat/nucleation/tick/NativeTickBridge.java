@@ -320,6 +320,24 @@ public final class NativeTickBridge {
             boolean stopFirst
     );
 
+    public static native long nativeExportEvolveSnapshot(long handle);
+
+    public static native void nativeFreeEvolveSnapshot(long snapHandle);
+
+    public static native String nativeRunEvolveSnapshot(
+            long snapHandle,
+            String preset,
+            int generations,
+            int population,
+            long seed,
+            boolean hasInput,
+            int inX,
+            int inY,
+            int inZ
+    );
+
+    public static native int nativeApplyBlocksBatch(long handle, int[] coords, String[] descriptors);
+
     public static native void nativeSetPulseStretch(long handle, boolean enabled);
 
     public static native String[] nativeDrainExitedItems(long handle);
