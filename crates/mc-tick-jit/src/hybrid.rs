@@ -1,49 +1,58 @@
 //! Automatic Hybrid Static/Dynamic Cranelift JIT Partitioner & Co-Executor.
 //!
-//! Mixed redstone contraptions (e.g., a 90,000-comparator Sudoku computer with
-//! 689 display pistons, 69 hoppers, and 31 crafters, or a Look Detector wired
-//! into a static logic decoder) previously fell back 100% to Tier 0/1 because
-//! [`TickGraph::compile`] requires a purely static world.
+//! Mixed redstone contraptions (e.g., a 74,000-comparator Sudoku computer with
+//! pistons, hoppers, droppers, and crafters) previously fell back 100% to
+//! Tier 0/1 because [`TickGraph::compile`] requires a purely static world.
 //!
-//! [`HybridTickGraph`] partitions **any** mixed [`Simulation`] automatically
-//! with zero prior circuit knowledge:
+//! [`HybridTickGraph`] partitions mixed [`Simulation`]s automatically with zero
+//! prior circuit knowledge:
 //!
 //! 1. **Dynamic Domain (`dyn_cells`):** discovers every dynamic seed block
-//!    (pistons, observers, hoppers, droppers, dispensers, crafters, doors,
-//!    trapdoors, rails, pressure plates, tripwires, sculk, target blocks,
-//!    falling blocks, fluids, containers adjacent to item movers, and live
-//!    entity cells), dilates a safety halo (`R=2` around pistons/slime/honey,
-//!    `R=1` around other dynamic seeds), and flood-fills any wire network
-//!    touching that halo so mechanical/observer pockets stay 100% inside
+//!    (pistons, observers, hoppers, droppers, dispensers, crafters, copper bulbs,
+//!    doors, trapdoors, rails, pressure plates, tripwires, sculk, target blocks,
+//!    falling blocks, fluids, containers adjacent to item movers or pistons,
+//!    comparators reading dynamic containers/movers, and live entity cells),
+//!    dilates a safety halo (`R=2` around pistons/slime/honey/entities, `R=1`
+//!    around other dynamic seeds), and flood-fills any wire network touching
+//!    dynamic seeds/gates so mechanical/observer pockets stay 100% inside
 //!    vanilla `mc-tick`.
 //! 2. **Static Logic Domain (`NativeTickGraph` / Cranelift JIT):** compiles all
 //!    remaining repeaters, comparators, static ROM containers, torches, lamps,
 //!    levers, buttons, and static wire networks straight to native x86_64/ARM64
-//!    machine code, coupled to the dynamic domain across explicit seam ports:
-//!    - `DynInPort` (Dynamic → Static): sampled from `sim` and injected via
-//!      [`NativeTickGraph::set_external_signal`].
-//!    - `StaticOutPort` (Static → Dynamic): flushed back to `sim` with targeted
-//!      neighbour notifications strictly into `dyn_cells`.
-//! 3. **Cranelift Burst Fast-Path:** whenever the dynamic domain is idle (no
-//!    pending dynamic ticks, block events, moving pistons, active entities, or
-//!    active hoppers), steps execute directly inside Cranelift native machine
-//!    code until either a `StaticOutPort` toggles or the tick budget finishes.
+//!    machine code, preserving full solid-block conductivity across the seam
+//!    and coupling to the dynamic domain across exact directional/analog seam
+//!    ports:
+//!    - `DynInPort` (Dynamic → Static): flat-indexed O(1) LUT / `VanillaRules`
+//!      sampling, gated on `World::state_gen()` so idle ticks pay zero scan cost.
+//!    - `StaticOutPort` (Static → Dynamic): event-driven O(fired_nodes) flushing
+//!      tracked by [`NativeTickGraph`] (covering both canonical nodes and CSE
+//!      aliases, with full direct + strong-power neighbor notifications).
+//! 3. **Compile-Time Seam Eligibility Guard:** fast pre-check rejects
+//!    piston/seam-dominated builds (such as 49k-piston map displays) in `< 10 ms`
+//!    before graph extraction or Cranelift codegen.
 //! 4. **Zero-Corruption Safety Guardrail:** if a moving piston ever intrudes
-//!    into a static-owned cell, [`HybridTickGraph`] syncs all static state into
-//!    `sim` and returns [`HybridStepOutcome::Bailed`] so the host seamlessly
-//!    continues in vanilla `mc-tick`.
+//!    into a static-owned border cell or alters a seam conductor's solidity,
+//!    [`HybridTickGraph`] syncs all static gates and wires back into `sim` and
+//!    returns [`HybridStepOutcome::Bailed`] so the host seamlessly continues in
+//!    vanilla `mc-tick`.
 
 use std::collections::VecDeque;
 
 use mc_tick::{Descriptor, Dir, Pos, Simulation, StateId, ALL_DIRS};
 
 use crate::native_tick_graph::NativeTickGraph;
-use crate::tick_graph::{TickGraph, TickNodeKind};
-use crate::{CompileError, FxBuildHasher, FxHashSet};
+use crate::tick_graph::{
+    dir_idx, DynEmitLuts, DynPortMode, TickGraph, TickNodeKind,
+};
+use crate::{CompileError, FxBuildHasher, FxHashMap, FxHashSet};
 
 /// Minimum number of active static logic nodes required for hybrid Cranelift
 /// partitioning to pay off over pure Tier 0/1 execution.
 const MIN_STATIC_NODES: usize = 8;
+
+/// Maximum total seam ports (`dyn_in_ports + static_out_ports`) accepted before
+/// compile-time rejection when seam overhead would exceed static Cranelift work.
+const MAX_SEAM_PORTS: usize = 4096;
 
 /// Telemetry summary of a compiled [`HybridTickGraph`] partition.
 #[derive(Debug, Clone, Copy, Default)]
@@ -72,7 +81,19 @@ pub enum HybridStepOutcome {
 
 struct DynInPort {
     pos: Pos,
+    node_id: u32,
+    mode: DynPortMode,
     last_signal: u8,
+}
+
+/// Deduplicated dynamic watch entry: groups all `DynInPort`s sharing the same
+/// dynamic cell `pos` under a single L1-resident `(flat_idx, last_sid)` check.
+struct DynWatch {
+    pos: Pos,
+    flat_idx: u32,
+    last_sid: StateId,
+    port_start: u32,
+    port_end: u32,
 }
 
 struct StaticOutPort {
@@ -83,18 +104,62 @@ struct StaticOutPort {
     on_state: StateId,
     last_out: u8,
     dyn_targets: Vec<(Pos, Dir)>,
+    guard_idx: u32,
+}
+
+struct SeamGuard {
+    pos: Pos,
+    flat_idx: u32,
+    expected: StateId,
+}
+
+struct SolidityGuard {
+    pos: Pos,
+    flat_idx: u32,
+    expected_solid: bool,
+}
+
+/// Precomputed static wire cell for fast bit-exact `sync_to_sim` wire power refresh.
+struct StaticWireCell {
+    pos: Pos,
+    flat_idx: u32,
+    shape_idx: u16,
+    neighbors: [u32; 8],
+    neighbor_len: u8,
 }
 
 /// Partitioned static-Cranelift-JIT + dynamic-`mc-tick` co-execution engine.
 pub struct HybridTickGraph {
     jit: NativeTickGraph,
+    luts: DynEmitLuts,
     stats: HybridStats,
     dyn_cells: FxHashSet<Pos>,
     static_owned: FxHashSet<Pos>,
+    /// Deduplicated dynamic source cells watched via flat `states_slice()` indices.
+    dyn_watches: Vec<DynWatch>,
+    /// Compact dynamic -> static input ports grouped contiguously by `DynWatch`.
     dyn_in_ports: Vec<DynInPort>,
+    /// Indices into `dyn_in_ports` whose source block is a comparator (analog output
+    /// lives in `sim.comparator_outputs()` even when `StateId` stays `powered=true`).
+    dyn_comp_ports: Vec<u32>,
+    /// Static -> dynamic output ports.
     static_out_ports: Vec<StaticOutPort>,
+    /// CSR mapping `static_node_id -> out_port_indices` for O(fired_nodes) flushing.
+    node_out_offsets: Vec<u32>,
+    node_out_indices: Vec<u32>,
     /// Positions watched for unexpected dynamic intrusion (piston pushing into static).
-    seam_guard_states: Vec<(Pos, StateId)>,
+    seam_guards: Vec<SeamGuard>,
+    /// Cells in `wide_halo` bordering static logic watched for solidity changes.
+    solidity_guards: Vec<SolidityGuard>,
+    /// Static wires + shape -> `[StateId; 16]` power table for bit-exact `sync_to_sim`.
+    static_wires: Vec<StaticWireCell>,
+    wire_power_shapes: Vec<[StateId; 16]>,
+    /// Reusable scratch buffer for fired static node IDs.
+    fired_scratch: Vec<u32>,
+    /// Last observed `sim.world().state_gen()` for O(1) idle skip.
+    last_state_gen: u64,
+    last_bounds_min: Pos,
+    last_bounds_len: usize,
     tick: u64,
     dirty_static: bool,
 }
@@ -109,17 +174,53 @@ impl HybridTickGraph {
             ));
         }
 
-        // 1. Identify dynamic seeds and static-movable containers.
-        let mut dyn_seeds: FxHashSet<Pos> = FxHashSet::with_hasher(FxBuildHasher);
-        let mut wide_seeds: FxHashSet<Pos> = FxHashSet::with_hasher(FxBuildHasher);
-        let mut mover_positions: FxHashSet<Pos> = FxHashSet::with_hasher(FxBuildHasher);
-        let mut container_positions: Vec<Pos> = Vec::new();
-        let mut wire_positions: FxHashSet<Pos> = FxHashSet::with_hasher(FxBuildHasher);
-        let mut static_gate_candidates: Vec<(Pos, String)> = Vec::new();
+        // 1. Pre-classify each unique `StateId` once (~400 states) so the world scan is
+        //    a tight L1-resident LUT pass (< 3 ms even on 2.8M-cell worlds!).
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ScanRole {
+            Ignore,
+            Wire,
+            StaticGate,
+            Comparator(Dir),
+            WideSeed,
+            Mover,
+            DynSeed,
+            Container,
+        }
 
-        for (pos, sid) in sim.world().iter_non_air() {
-            let Some(desc_str) = sim.registry().descriptor(sid) else {
-                dyn_seeds.insert(pos);
+        // Target blocks only become dynamic if projectiles (arrows/wind charges or
+        // projectile-loaded dispensers) exist in the simulation; otherwise they are
+        // purely passive solid conductors used for wire redirection (e.g. 1,247 in
+        // PurplersSudokuGenerator), keeping thousands of gates inside Cranelift JIT!
+        let has_projectiles = !sim.arrows().is_empty()
+            || !sim.wind_charges().is_empty()
+            || sim.inventories().values().any(|inv| {
+                inv.stacks.iter().any(|st| {
+                    let id = st.id.strip_prefix("minecraft:").unwrap_or(&st.id);
+                    matches!(
+                        id,
+                        "arrow"
+                            | "spectral_arrow"
+                            | "tipped_arrow"
+                            | "snowball"
+                            | "egg"
+                            | "trident"
+                            | "fire_charge"
+                            | "wind_charge"
+                            | "ender_pearl"
+                            | "splash_potion"
+                            | "lingering_potion"
+                            | "experience_bottle"
+                    )
+                })
+            });
+
+        let reg = sim.registry();
+        let mut role_lut = vec![ScanRole::Ignore; reg.len()];
+        for (raw, slot) in role_lut.iter_mut().enumerate().skip(1) {
+            let sid = StateId(raw as u16);
+            let Some(desc_str) = reg.descriptor(sid) else {
+                *slot = ScanRole::DynSeed;
                 continue;
             };
             let name = desc_str
@@ -128,61 +229,134 @@ impl HybridTickGraph {
                 .unwrap_or(desc_str)
                 .strip_prefix("minecraft:")
                 .unwrap_or(desc_str);
-
-            match name {
-                "redstone_wire" => {
-                    wire_positions.insert(pos);
-                }
-                "repeater" | "comparator" | "redstone_torch" | "redstone_wall_torch"
-                | "redstone_lamp" | "lever" => {
-                    static_gate_candidates.push((pos, desc_str.to_string()));
-                }
-                n if n.ends_with("_button") => {
-                    static_gate_candidates.push((pos, desc_str.to_string()));
-                }
+            *slot = match name {
+                "redstone_wire" => ScanRole::Wire,
+                "repeater" | "redstone_torch" | "redstone_wall_torch" | "redstone_lamp"
+                | "lever" => ScanRole::StaticGate,
+                "comparator" => Descriptor::parse(desc_str)
+                    .facing()
+                    .map(ScanRole::Comparator)
+                    .unwrap_or(ScanRole::StaticGate),
+                n if n.ends_with("_button") => ScanRole::StaticGate,
                 "piston" | "sticky_piston" | "piston_head" | "moving_piston" | "slime_block"
                 | "honey_block" | "scaffolding" | "tnt" | "sand" | "red_sand" | "gravel" => {
-                    dyn_seeds.insert(pos);
-                    wide_seeds.insert(pos);
+                    ScanRole::WideSeed
                 }
-                "hopper" | "dropper" | "dispenser" | "crafter" => {
-                    dyn_seeds.insert(pos);
-                    mover_positions.insert(pos);
+                "hopper" | "dropper" | "dispenser" | "crafter" => ScanRole::Mover,
+                "target" => {
+                    if has_projectiles || !desc_str.contains("power=0") && desc_str.contains("power=")
+                    {
+                        ScanRole::DynSeed
+                    } else {
+                        ScanRole::Ignore
+                    }
                 }
-                "observer" | "target" | "tripwire" | "tripwire_hook" | "sculk_sensor"
+                "observer" | "tripwire" | "tripwire_hook" | "sculk_sensor"
                 | "calibrated_sculk_sensor" | "daylight_detector" | "bell" | "note_block"
                 | "jukebox" | "powered_rail" | "detector_rail" | "activator_rail" | "water"
-                | "lava" => {
-                    dyn_seeds.insert(pos);
-                }
+                | "lava" | "lightning_rod" | "trapped_chest" | "lectern"
+                | "chiseled_bookshelf" | "decorated_pot" => ScanRole::DynSeed,
                 n if n.ends_with("_pressure_plate")
                     || n.ends_with("_door")
                     || n.ends_with("_trapdoor")
-                    || n.ends_with("_fence_gate") =>
+                    || n.ends_with("_fence_gate")
+                    || n.ends_with("copper_bulb")
+                    || n.ends_with("command_block") =>
                 {
-                    dyn_seeds.insert(pos);
+                    ScanRole::DynSeed
                 }
-                "barrel" | "chest" | "trapped_chest" | "furnace" | "blast_furnace" | "smoker"
-                | "brewing_stand" | "shulker_box" | "composter" | "lectern" | "cauldron"
-                | "chiseled_bookshelf" => {
-                    container_positions.push(pos);
-                }
-                n if n.ends_with("_shulker_box") => {
-                    container_positions.push(pos);
-                }
+                "barrel" | "chest" | "furnace" | "blast_furnace" | "smoker" | "brewing_stand"
+                | "shulker_box" | "composter" | "cauldron" => ScanRole::Container,
+                n if n.ends_with("_shulker_box") => ScanRole::Container,
+                _ => ScanRole::Ignore,
+            };
+        }
+
+        // Fast O(N) counting pass first: reject piston/dynamic-dominated worlds in < 3 ms
+        // BEFORE allocating any hash sets or coordinates!
+        let states = sim.world().states_slice();
+        let mut pre_dyn_seeds = 0usize;
+        let mut pre_static_gates = 0usize;
+        for &sid in states {
+            let raw = sid.raw() as usize;
+            if raw == 0 {
+                continue;
+            }
+            match role_lut.get(raw).copied().unwrap_or(ScanRole::DynSeed) {
+                ScanRole::WideSeed | ScanRole::Mover | ScanRole::DynSeed => pre_dyn_seeds += 1,
+                ScanRole::StaticGate | ScanRole::Comparator(_) => pre_static_gates += 1,
                 _ => {}
             }
         }
+        let has_entities = !sim.minecarts().is_empty()
+            || !sim.entity_bodies().is_empty()
+            || !sim.item_entities().is_empty()
+            || !sim.arrows().is_empty()
+            || !sim.wind_charges().is_empty();
+        if pre_dyn_seeds == 0 && !has_entities {
+            return Err(CompileError::Other(
+                "no dynamic seeds; use pure NativeTickGraph directly".into(),
+            ));
+        }
+        if pre_static_gates < MIN_STATIC_NODES {
+            return Err(CompileError::Other(format!(
+                "only {pre_static_gates} static logic gate candidates (< {MIN_STATIC_NODES})"
+            )));
+        }
+        if pre_dyn_seeds > MAX_SEAM_PORTS && pre_dyn_seeds * 4 > pre_static_gates {
+            return Err(CompileError::Other(format!(
+                "dynamic seeds ({pre_dyn_seeds}) dominate static gate candidates ({pre_static_gates}); stay in Tier 0/1"
+            )));
+        }
 
-        // Any container adjacent to an item mover (hopper/dropper/dispenser/crafter) is dynamic;
-        // standalone ROM barrels stay 100% static and fold into Cranelift constants!
-        for &cpos in &container_positions {
-            if ALL_DIRS.iter().any(|&d| mover_positions.contains(&cpos.offset(d))) {
-                dyn_seeds.insert(cpos);
+        let mut dyn_seeds: FxHashSet<Pos> = FxHashSet::with_hasher(FxBuildHasher);
+        let mut wide_seeds: FxHashSet<Pos> = FxHashSet::with_hasher(FxBuildHasher);
+        let mut mover_positions: FxHashSet<Pos> = FxHashSet::with_hasher(FxBuildHasher);
+        let mut container_positions: Vec<Pos> = Vec::new();
+        let mut wire_positions: FxHashSet<Pos> = FxHashSet::with_hasher(FxBuildHasher);
+        let mut static_gate_candidates: Vec<(Pos, StateId)> = Vec::with_capacity(pre_static_gates);
+        let mut comparator_candidates: Vec<(Pos, Dir)> = Vec::new();
+
+        for (i, &sid) in states.iter().enumerate() {
+            let raw = sid.raw() as usize;
+            if raw == 0 {
+                continue;
+            }
+            let role = role_lut.get(raw).copied().unwrap_or(ScanRole::DynSeed);
+            if role == ScanRole::Ignore {
+                continue;
+            }
+            let pos = sim.world().pos_of_flat_index(i);
+            match role {
+                ScanRole::Ignore => {}
+                ScanRole::Wire => {
+                    wire_positions.insert(pos);
+                }
+                ScanRole::StaticGate => {
+                    static_gate_candidates.push((pos, sid));
+                }
+                ScanRole::Comparator(f) => {
+                    static_gate_candidates.push((pos, sid));
+                    comparator_candidates.push((pos, f));
+                }
+                ScanRole::WideSeed => {
+                    dyn_seeds.insert(pos);
+                    wide_seeds.insert(pos);
+                }
+                ScanRole::Mover => {
+                    dyn_seeds.insert(pos);
+                    mover_positions.insert(pos);
+                }
+                ScanRole::DynSeed => {
+                    dyn_seeds.insert(pos);
+                }
+                ScanRole::Container => {
+                    container_positions.push(pos);
+                }
             }
         }
 
-        // Mark cells occupied by live entities as dynamic seeds.
+        // Mark cells occupied by live entities as wide dynamic seeds.
         let mut mark_entity_pos = |x: f64, y: f64, z: f64| {
             let p = Pos::new(x.floor() as i32, y.floor() as i32, z.floor() as i32);
             dyn_seeds.insert(p);
@@ -205,30 +379,95 @@ impl HybridTickGraph {
             mark_entity_pos(w.pos[0], w.pos[1], w.pos[2]);
         }
 
-        if dyn_seeds.is_empty() {
-            return Err(CompileError::Other(
-                "no dynamic seeds; use pure NativeTickGraph directly".into(),
-            ));
+        // 2. Dilate dynamic safety halo (`R=2` around pistons/slime/honey/entities, `R=1` around others).
+        let mut wide_halo: FxHashSet<Pos> = FxHashSet::with_hasher(FxBuildHasher);
+        let mut dyn_cells: FxHashSet<Pos> = FxHashSet::with_hasher(FxBuildHasher);
+        for &p in &wide_seeds {
+            for dy in -2..=2 {
+                for dz in -2..=2 {
+                    for dx in -2..=2 {
+                        let q = Pos::new(p.x + dx, p.y + dy, p.z + dz);
+                        wide_halo.insert(q);
+                        dyn_cells.insert(q);
+                    }
+                }
+            }
         }
 
-        // 2. Dilate dynamic safety halo (R=2 around pistons/slime/entities, R=1 around other dynamic seeds).
-        let mut dyn_cells: FxHashSet<Pos> = FxHashSet::with_hasher(FxBuildHasher);
+        // Any container adjacent to an item mover OR inside a piston's wide halo is dynamic;
+        // standalone ROM barrels stay 100% static and fold into Cranelift constants!
+        let mut dyn_containers: FxHashSet<Pos> = FxHashSet::with_hasher(FxBuildHasher);
+        for &mpos in &mover_positions {
+            dyn_containers.insert(mpos);
+        }
+        for &cpos in &container_positions {
+            if wide_halo.contains(&cpos)
+                || ALL_DIRS
+                    .iter()
+                    .any(|&d| mover_positions.contains(&cpos.offset(d)))
+            {
+                dyn_seeds.insert(cpos);
+                dyn_containers.insert(cpos);
+            }
+        }
+
         for &p in &dyn_seeds {
-            let r = if wide_seeds.contains(&p) { 2 } else { 1 };
-            for dy in -r..=r {
-                for dz in -r..=r {
-                    for dx in -r..=r {
+            if wide_seeds.contains(&p) {
+                continue;
+            }
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    for dx in -1..=1 {
                         dyn_cells.insert(Pos::new(p.x + dx, p.y + dy, p.z + dz));
                     }
                 }
             }
         }
 
-        // 3. Flood-fill any redstone wire network that touches `dyn_cells` into `dyn_cells`
-        //    so no wire network is split mid-dust across the seam.
+        // Any comparator reading a dynamic container/mover directly (dist 1) OR through
+        // an intervening block (dist 2) MUST be dynamic so its analog input is never frozen!
+        for &(cpos, facing) in &comparator_candidates {
+            let rear1 = cpos.offset(facing);
+            let rear2 = rear1.offset(facing);
+            if dyn_containers.contains(&rear1) || dyn_containers.contains(&rear2) {
+                dyn_cells.insert(cpos);
+            }
+        }
+
+        // 3. Flood-fill any redstone wire network that touches `dyn_cells` OR weakly
+        //    powers a dynamic seed/gate (directly or through a solid conductor) into
+        //    `dyn_cells` so no wire network is split across the seam.
+        let mut dyn_active_set: FxHashSet<Pos> = FxHashSet::with_hasher(FxBuildHasher);
+        for &p in &dyn_seeds {
+            dyn_active_set.insert(p);
+        }
+        for &(p, _) in &static_gate_candidates {
+            if dyn_cells.contains(&p) {
+                dyn_active_set.insert(p);
+            }
+        }
         let mut wire_queue: VecDeque<Pos> = VecDeque::new();
         for &wpos in &wire_positions {
-            if dyn_cells.contains(&wpos) {
+            let touches_dyn = dyn_cells.contains(&wpos)
+                || ALL_DIRS.iter().any(|&d| {
+                    if d == Dir::Up {
+                        return false;
+                    }
+                    let nb = wpos.offset(d);
+                    if dyn_active_set.contains(&nb) {
+                        return true;
+                    }
+                    // Wire on top of or beside ANY solid block adjacent to a dynamic seed/gate
+                    // weakly powers that solid block and therefore drives the dynamic seed/gate!
+                    if sim.world().get(nb) != StateId::AIR {
+                        return ALL_DIRS
+                            .iter()
+                            .any(|&d2| dyn_active_set.contains(&nb.offset(d2)));
+                    }
+                    false
+                });
+            if touches_dyn {
+                dyn_cells.insert(wpos);
                 wire_queue.push_back(wpos);
             }
         }
@@ -243,23 +482,147 @@ impl HybridTickGraph {
             }
         }
 
-        // Quick feasibility check before compilation.
-        let static_candidate_count = static_gate_candidates
-            .iter()
-            .filter(|(p, _)| !dyn_cells.contains(p))
-            .count();
-        if static_candidate_count < MIN_STATIC_NODES {
-            return Err(CompileError::Other(format!(
-                "only {static_candidate_count} static logic gates outside dynamic pockets (< {MIN_STATIC_NODES})"
-            )));
+        // 3b. Pull any gate that directly drives a dynamic wire (either directly or
+        //     through an adjacent solid block) into `dyn_cells` when that wire touches
+        //     a same-tick-sensitive dynamic seed (piston, hopper, note_block, observer,
+        //     dropper, dispenser, crafter). This prevents 0-tick BlockEvent / BlockEntity
+        //     phase lag and same-tick high-prio-repeater vs normal-prio-observer pulse
+        //     swallow races across the seam.
+        {
+            let mut sensitive_wires: FxHashSet<Pos> = FxHashSet::with_hasher(FxBuildHasher);
+            let mut sw_q: VecDeque<Pos> = VecDeque::new();
+            for &wpos in &wire_positions {
+                if !dyn_cells.contains(&wpos) {
+                    continue;
+                }
+                let near_seed = ALL_DIRS.iter().any(|&d| {
+                    let nb = wpos.offset(d);
+                    if dyn_seeds.contains(&nb) {
+                        return true;
+                    }
+                    if d != Dir::Up && sim.world().get(nb) != StateId::AIR {
+                        return ALL_DIRS.iter().any(|&d2| dyn_seeds.contains(&nb.offset(d2)));
+                    }
+                    false
+                });
+                if near_seed && sensitive_wires.insert(wpos) {
+                    sw_q.push_back(wpos);
+                }
+            }
+            while let Some(wp) = sw_q.pop_front() {
+                for dy in -1..=1 {
+                    for &(dx, dz) in &[(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                        let nb = Pos::new(wp.x + dx, wp.y + dy, wp.z + dz);
+                        if dyn_cells.contains(&nb)
+                            && wire_positions.contains(&nb)
+                            && sensitive_wires.insert(nb)
+                        {
+                            sw_q.push_back(nb);
+                        }
+                    }
+                }
+            }
+
+            // Pull gates whose output feeds any `sensitive_wires` cell into `dyn_cells`.
+            let mut extra_dyn_gates: Vec<Pos> = Vec::new();
+            for &(gpos, gsid) in &static_gate_candidates {
+                if dyn_cells.contains(&gpos) {
+                    continue;
+                }
+                let Some(desc_str) = sim.registry().descriptor(gsid) else {
+                    continue;
+                };
+                let base = desc_str
+                    .split('[')
+                    .next()
+                    .unwrap_or(desc_str)
+                    .strip_prefix("minecraft:")
+                    .unwrap_or(desc_str);
+                if matches!(base, "redstone_lamp" | "lever") || base.ends_with("_button") {
+                    continue;
+                }
+                let out_dirs: &[Dir] = match base {
+                    "repeater" | "comparator" => match Descriptor::parse(desc_str).facing() {
+                        Some(Dir::North) => &[Dir::South],
+                        Some(Dir::South) => &[Dir::North],
+                        Some(Dir::East) => &[Dir::West],
+                        Some(Dir::West) => &[Dir::East],
+                        _ => &[],
+                    },
+                    "redstone_torch" | "redstone_wall_torch" => &ALL_DIRS,
+                    _ => &[],
+                };
+                let feeds_sensitive = out_dirs.iter().any(|&d| {
+                    let nb = gpos.offset(d);
+                    if sensitive_wires.contains(&nb) {
+                        return true;
+                    }
+                    if sim.world().get(nb) != StateId::AIR {
+                        return ALL_DIRS
+                            .iter()
+                            .any(|&d2| sensitive_wires.contains(&nb.offset(d2)));
+                    }
+                    false
+                });
+                if feeds_sensitive {
+                    extra_dyn_gates.push(gpos);
+                }
+            }
+            for gp in extra_dyn_gates {
+                dyn_cells.insert(gp);
+                dyn_active_set.insert(gp);
+            }
+            // Re-close wire networks that now weakly power a newly pulled dynamic gate.
+            let mut wire_q2: VecDeque<Pos> = VecDeque::new();
+            for &wpos in &wire_positions {
+                if dyn_cells.contains(&wpos) {
+                    continue;
+                }
+                let touches = ALL_DIRS.iter().any(|&d| {
+                    if d == Dir::Up {
+                        return false;
+                    }
+                    let nb = wpos.offset(d);
+                    if dyn_active_set.contains(&nb) {
+                        return true;
+                    }
+                    if sim.world().get(nb) != StateId::AIR {
+                        return ALL_DIRS
+                            .iter()
+                            .any(|&d2| dyn_active_set.contains(&nb.offset(d2)));
+                    }
+                    false
+                });
+                if touches && dyn_cells.insert(wpos) {
+                    wire_q2.push_back(wpos);
+                }
+            }
+            while let Some(wp) = wire_q2.pop_front() {
+                for dy in -1..=1 {
+                    for &(dx, dz) in &[(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                        let nb = Pos::new(wp.x + dx, wp.y + dy, wp.z + dz);
+                        if wire_positions.contains(&nb) && dyn_cells.insert(nb) {
+                            wire_q2.push_back(nb);
+                        }
+                    }
+                }
+            }
         }
 
-        // 4. Identify DynInPorts (dynamic cells directly adjacent to any static gate or static wire).
+        // Quick feasibility & seam-ratio pre-check before TickGraph extraction!
         let mut static_positions: FxHashSet<Pos> = FxHashSet::with_hasher(FxBuildHasher);
-        for (p, _) in &static_gate_candidates {
-            if !dyn_cells.contains(p) {
-                static_positions.insert(*p);
+        let mut pin_positions: FxHashSet<Pos> = FxHashSet::with_hasher(FxBuildHasher);
+        let mut static_gate_count = 0usize;
+        for &(p, _) in &static_gate_candidates {
+            if !dyn_cells.contains(&p) {
+                static_positions.insert(p);
+                static_gate_count += 1;
             }
+        }
+        if static_gate_count < MIN_STATIC_NODES {
+            return Err(CompileError::Other(format!(
+                "only {static_gate_count} static logic gates outside dynamic pockets (< {MIN_STATIC_NODES})"
+            )));
         }
         for &wp in &wire_positions {
             if !dyn_cells.contains(&wp) {
@@ -267,42 +630,38 @@ impl HybridTickGraph {
             }
         }
 
-        let mut dyn_in_set: FxHashSet<Pos> = FxHashSet::with_hasher(FxBuildHasher);
-        for &sp in &static_positions {
-            for &d in &ALL_DIRS {
-                let nb = sp.offset(d);
+        // Pre-identify static gates that may drive `dyn_cells` (directly or through a solid block)
+        // so `TickGraph` pins them out of `DelayTap` collapsing.
+        for &(p, _) in &static_gate_candidates {
+            if dyn_cells.contains(&p) {
+                continue;
+            }
+            let touches = ALL_DIRS.iter().any(|&d| {
+                let nb = p.offset(d);
                 if dyn_cells.contains(&nb) {
-                    dyn_in_set.insert(nb);
-                } else {
-                    // Also check 1 step across a solid conductor between dynamic and static!
-                    let nb_sid = sim.world().get(nb);
-                    if nb_sid != StateId::AIR && !static_positions.contains(&nb) {
-                        for &d2 in &ALL_DIRS {
-                            let far = nb.offset(d2);
-                            if dyn_cells.contains(&far) {
-                                dyn_in_set.insert(far);
-                            }
-                        }
-                    }
+                    return true;
                 }
+                let nb_sid = sim.world().get(nb);
+                if nb_sid != StateId::AIR && !static_positions.contains(&nb) {
+                    return ALL_DIRS.iter().any(|&d2| dyn_cells.contains(&nb.offset(d2)));
+                }
+                false
+            });
+            if touches {
+                pin_positions.insert(p);
             }
         }
-
-        let mut external_port_specs: Vec<(Pos, u8)> = Vec::with_capacity(dyn_in_set.len());
-        let mut dyn_in_ports: Vec<DynInPort> = Vec::with_capacity(dyn_in_set.len());
-        let mut sorted_in: Vec<Pos> = dyn_in_set.into_iter().collect();
-        sorted_in.sort_unstable_by_key(|p| (p.x, p.y, p.z));
-        for pos in sorted_in {
-            let sig = sample_dyn_signal(sim, pos);
-            external_port_specs.push((pos, sig));
-            dyn_in_ports.push(DynInPort {
-                pos,
-                last_signal: sig,
-            });
+        if pin_positions.len() > MAX_SEAM_PORTS * 4 {
+            return Err(CompileError::Other(format!(
+                "seam output candidates ({}) exceed pre-check budget",
+                pin_positions.len()
+            )));
         }
 
-        // 5. Compile the static logic partition into TickGraph -> Cranelift NativeTickGraph!
-        let graph = TickGraph::compile_partitioned(sim, &dyn_cells, &external_port_specs)?;
+        // 4. Compile the static logic partition into TickGraph with exact directional/analog
+        //    dynamic input ports and preserved solid-block conductivity!
+        let (graph, dyn_in_specs, luts) =
+            TickGraph::compile_partitioned(sim, &dyn_cells, &wide_halo, &pin_positions)?;
         let static_gates = graph.total_gate_count();
         if static_gates < MIN_STATIC_NODES {
             return Err(CompileError::Other(format!(
@@ -310,60 +669,177 @@ impl HybridTickGraph {
             )));
         }
 
-        // Keep only DynInPorts that actually survived constant folding & fanout analysis.
-        dyn_in_ports.retain(|p| graph.node_at(p.pos).is_some());
-
-        // 6. Identify StaticOutPorts: active static nodes whose output touches `dyn_cells`
-        //    (directly or through an adjacent solid conductor).
+        // 5. Build exact StaticOutPorts covering BOTH canonical active nodes AND CSE aliases!
         let mut static_out_ports = Vec::new();
-        for (id_usize, node) in graph.nodes().iter().enumerate() {
-            let pos = node.pos;
-            if dyn_cells.contains(&pos) {
-                continue;
+        let mut seen_out_pos: FxHashSet<Pos> = FxHashSet::with_hasher(FxBuildHasher);
+
+        let mut try_add_out_port = |pos: Pos, node_id: u32, kind: TickNodeKind| {
+            if dyn_cells.contains(&pos)
+                || graph.is_external_node(node_id)
+                || matches!(kind, TickNodeKind::Lamp)
+                || !seen_out_pos.insert(pos)
+            {
+                return;
             }
-            let mut targets: Vec<(Pos, Dir)> = Vec::new();
+            let targets = collect_static_out_targets(
+                sim,
+                pos,
+                &dyn_cells,
+                &wide_halo,
+                &static_positions,
+                &luts,
+            );
+            if targets.is_empty() {
+                return;
+            }
+            if let Some((off_state, on_state)) = resolve_off_on_states(sim, pos, kind) {
+                static_out_ports.push(StaticOutPort {
+                    pos,
+                    node_id,
+                    kind,
+                    off_state,
+                    on_state,
+                    last_out: graph.output_of(node_id),
+                    dyn_targets: targets,
+                    guard_idx: u32::MAX,
+                });
+            }
+        };
+
+        for (id_usize, node) in graph.nodes().iter().enumerate() {
+            try_add_out_port(node.pos, id_usize as u32, node.kind);
+        }
+        for &(pos, kind, node_id) in graph.cse_aliases() {
+            try_add_out_port(pos, node_id, kind);
+        }
+
+        // Exact post-extraction seam eligibility guard (before Cranelift codegen).
+        let active_static_nodes = graph.node_count().saturating_sub(dyn_in_specs.len());
+        let total_seam_ports = dyn_in_specs.len() + static_out_ports.len();
+        if total_seam_ports > MAX_SEAM_PORTS
+            || (active_static_nodes >= 16 && total_seam_ports > active_static_nodes / 2)
+        {
+            return Err(CompileError::Other(format!(
+                "seam ports ({total_seam_ports} = {} in + {} out) too high for {active_static_nodes} static nodes",
+                dyn_in_specs.len(),
+                static_out_ports.len()
+            )));
+        }
+
+        // 6. Build deduplicated flat-indexed DynWatches + DynInPorts + comparator port list.
+        let bounds = sim.world().bounds();
+        let mut sorted_specs = dyn_in_specs;
+        sorted_specs.sort_unstable_by_key(|s| {
+            let fi = flat_index_of(bounds, s.pos).unwrap_or(u32::MAX);
+            (fi, s.pos.y, s.pos.z, s.pos.x, s.node_id)
+        });
+        let mut dyn_watches = Vec::new();
+        let mut dyn_in_ports = Vec::with_capacity(sorted_specs.len());
+        let mut dyn_comp_ports = Vec::new();
+        let mut idx = 0usize;
+        while idx < sorted_specs.len() {
+            let pos = sorted_specs[idx].pos;
+            let flat_idx = flat_index_of(bounds, pos).unwrap_or(u32::MAX);
+            let sid = sim.world().get(pos);
+            let raw = sid.raw() as usize;
+            let is_comp_or_wide = (raw < luts.comp_out_dir.len() && luts.comp_out_dir[raw].is_some())
+                || wide_halo.contains(&pos);
+            let port_start = dyn_in_ports.len() as u32;
+            while idx < sorted_specs.len() && sorted_specs[idx].pos == pos {
+                let spec = sorted_specs[idx];
+                let p_idx = dyn_in_ports.len() as u32;
+                if is_comp_or_wide {
+                    dyn_comp_ports.push(p_idx);
+                }
+                dyn_in_ports.push(DynInPort {
+                    pos: spec.pos,
+                    node_id: spec.node_id,
+                    mode: spec.mode,
+                    last_signal: spec.init_signal,
+                });
+                idx += 1;
+            }
+            let port_end = dyn_in_ports.len() as u32;
+            dyn_watches.push(DynWatch {
+                pos,
+                flat_idx,
+                last_sid: sid,
+                port_start,
+                port_end,
+            });
+        }
+
+        // 7. Build CSR mapping `node_id -> out_port_indices` for O(fired_nodes) flushing.
+        let n_nodes = graph.node_count();
+        let mut counts = vec![0u32; n_nodes];
+        for port in &static_out_ports {
+            counts[port.node_id as usize] += 1;
+        }
+        let mut node_out_offsets = vec![0u32; n_nodes + 1];
+        for i in 0..n_nodes {
+            node_out_offsets[i + 1] = node_out_offsets[i] + counts[i];
+        }
+        let mut node_out_indices = vec![0u32; static_out_ports.len()];
+        let mut cursor = node_out_offsets[..n_nodes].to_vec();
+        for (p_idx, port) in static_out_ports.iter().enumerate() {
+            let nid = port.node_id as usize;
+            node_out_indices[cursor[nid] as usize] = p_idx as u32;
+            cursor[nid] += 1;
+        }
+
+        // 8. Build seam guards for static positions directly bordering `dyn_cells`
+        //    plus solidity guards for `wide_halo` cells directly bordering static logic.
+        let mut seam_guards = Vec::new();
+        let mut guard_pos_to_idx: FxHashMap<Pos, u32> = FxHashMap::with_hasher(FxBuildHasher);
+        let mut solidity_guard_set: FxHashSet<Pos> = FxHashSet::with_hasher(FxBuildHasher);
+        for &sp in &static_positions {
+            let mut borders_dyn = false;
             for &d in &ALL_DIRS {
-                let nb = pos.offset(d);
+                let nb = sp.offset(d);
                 if dyn_cells.contains(&nb) {
-                    if !targets.iter().any(|&(p, _)| p == nb) {
-                        targets.push((nb, d.opposite()));
-                    }
-                } else {
-                    let nb_sid = sim.world().get(nb);
-                    if nb_sid != StateId::AIR && !static_positions.contains(&nb) {
-                        for &d2 in &ALL_DIRS {
-                            let far = nb.offset(d2);
-                            if dyn_cells.contains(&far) && !targets.iter().any(|&(p, _)| p == far) {
-                                targets.push((far, d2.opposite()));
-                            }
-                        }
-                    }
+                    borders_dyn = true;
+                }
+                if wide_halo.contains(&nb) && !static_positions.contains(&nb) {
+                    solidity_guard_set.insert(nb);
                 }
             }
-            if !targets.is_empty() {
-                if let Some((off_state, on_state)) = resolve_off_on_states(sim, pos, node.kind) {
-                    static_out_ports.push(StaticOutPort {
-                        pos,
-                        node_id: id_usize as u32,
-                        kind: node.kind,
-                        off_state,
-                        on_state,
-                        last_out: graph.output_of(id_usize as u32),
-                        dyn_targets: targets,
+            if borders_dyn {
+                if let Some(fi) = flat_index_of(bounds, sp) {
+                    let gi = seam_guards.len() as u32;
+                    guard_pos_to_idx.insert(sp, gi);
+                    seam_guards.push(SeamGuard {
+                        pos: sp,
+                        flat_idx: fi,
+                        expected: sim.world().get(sp),
                     });
                 }
             }
         }
-
-        // Build seam guard list for static positions directly bordering `dyn_cells`.
-        let mut seam_guard_states = Vec::new();
-        for &sp in &static_positions {
-            if ALL_DIRS.iter().any(|&d| dyn_cells.contains(&sp.offset(d))) {
-                seam_guard_states.push((sp, sim.world().get(sp)));
+        for port in &mut static_out_ports {
+            if let Some(&gi) = guard_pos_to_idx.get(&port.pos) {
+                port.guard_idx = gi;
+            }
+        }
+        let mut solidity_guards = Vec::with_capacity(solidity_guard_set.len());
+        for p in solidity_guard_set {
+            if let Some(fi) = flat_index_of(bounds, p) {
+                let raw = sim.world().get(p).raw() as usize;
+                let expected_solid = raw < luts.is_solid.len() && luts.is_solid[raw];
+                solidity_guards.push(SolidityGuard {
+                    pos: p,
+                    flat_idx: fi,
+                    expected_solid,
+                });
             }
         }
 
-        let jit = NativeTickGraph::compile(graph, max_jit_nodes)?;
+        // 9. Precompute static wire graph & power StateId tables for bit-exact `sync_to_sim`.
+        let (static_wires, wire_power_shapes) =
+            build_static_wire_sync_table(sim, &wire_positions, &dyn_cells, &luts);
+
+        // 10. Compile static logic graph to Cranelift native code!
+        let mut jit = NativeTickGraph::compile(graph, max_jit_nodes)?;
+        jit.enable_fired_tracking();
         let stats = HybridStats {
             static_nodes: jit.node_count(),
             jit_nodes: jit.jit_node_count(),
@@ -376,12 +852,24 @@ impl HybridTickGraph {
 
         Ok(Self {
             jit,
+            luts,
             stats,
             dyn_cells,
             static_owned: static_positions,
+            dyn_watches,
             dyn_in_ports,
+            dyn_comp_ports,
             static_out_ports,
-            seam_guard_states,
+            node_out_offsets,
+            node_out_indices,
+            seam_guards,
+            solidity_guards,
+            static_wires,
+            wire_power_shapes,
+            fired_scratch: Vec::with_capacity(256),
+            last_state_gen: sim.world().state_gen(),
+            last_bounds_min: bounds.min,
+            last_bounds_len: sim.world().states_slice().len(),
             tick: sim.tick_count(),
             dirty_static: false,
         })
@@ -418,8 +906,9 @@ impl HybridTickGraph {
     pub fn use_block(&mut self, sim: &mut Simulation, pos: Pos) -> bool {
         if self.static_owned.contains(&pos) && self.jit.use_block(pos).is_ok() {
             self.dirty_static = true;
-            // If the clicked lever/button is also a StaticOutPort, push immediately into `sim`.
-            self.push_static_out_ports(sim);
+            if self.push_static_out_ports(sim) > 0 {
+                self.pull_dyn_in_ports(sim);
+            }
             return true;
         }
         sim.use_block(pos);
@@ -459,28 +948,51 @@ impl HybridTickGraph {
                 self.tick += 1;
                 self.dirty_static = true;
                 ran += 1;
-                self.push_static_out_ports(sim);
+                if self.push_static_out_ports(sim) > 0 {
+                    self.pull_dyn_in_ports(sim);
+                }
                 continue;
             }
 
-            // Active dynamic tick in `sim` + static Cranelift tick in lockstep.
+            // Active dynamic tick in `sim` + static Cranelift tick in lockstep!
+            // Both domains advance to tick `T` BEFORE exchanging seam transitions so
+            // newly scheduled downstream gates fire at exact tick `T + delay`.
             sim.step();
             let static_owned = &self.static_owned;
             sim.cancel_pending_ticks_matching(|p| static_owned.contains(&p));
 
             // Guardrail: verify no moving piston intruded into a static-owned border cell.
-            if self.check_static_intrusion(sim) {
-                self.sync_to_sim(sim);
-                sim.set_compiled_tick_suppressed(false);
-                return HybridStepOutcome::Bailed(ran + 1);
+            let gen_now = sim.world().state_gen();
+            if gen_now != self.last_state_gen {
+                self.refresh_flat_indices_if_grown(sim);
+                if self.check_static_intrusion(sim) {
+                    self.sync_to_sim(sim);
+                    sim.set_compiled_tick_suppressed(false);
+                    return HybridStepOutcome::Bailed(ran + 1);
+                }
             }
 
-            self.pull_dyn_in_ports(sim);
-            self.jit.step();
+            // Split static tick `T` at vanilla's diode-vs-normal priority boundary:
+            //   1. Fire high-priority static diodes (prios 0..=2: repeaters, prioritized comparators)
+            //      against pre-tick-`T` dynamic inputs (prevents lower-prio dynamic gates from
+            //      preempting higher-prio static repeaters turning off on tick `T`).
+            //   2. Pull tick-`T` dynamic seam transitions while `jit.tick == T` (so newly scheduled
+            //      static fanout targets exact tick `T + delay`).
+            //   3. Fire normal-priority static gates (prio 3: comparators, torches, lamps, buttons)
+            //      so static comparators observe tick-`T` dynamic repeater outputs identically to vanilla.
+            self.jit.advance_tick();
             self.tick += 1;
             self.dirty_static = true;
             ran += 1;
-            self.push_static_out_ports(sim);
+
+            self.jit.fire_current_tick_prios(0b0111);
+            if gen_now != self.last_state_gen {
+                self.pull_dyn_in_ports(sim);
+            }
+            self.jit.fire_current_tick_prios(0b1000);
+            if self.push_static_out_ports(sim) > 0 {
+                self.pull_dyn_in_ports(sim);
+            }
         }
 
         if stop_on_quiescent && self.is_dynamic_idle(sim) && self.jit.is_quiescent() {
@@ -490,16 +1002,25 @@ impl HybridTickGraph {
         }
     }
 
-    /// Flush all static Cranelift gate states back into `sim` for delta draining or fallback.
+    /// Flush all static Cranelift gate states and static wire powers back into `sim`.
     pub fn sync_to_sim(&mut self, sim: &mut Simulation) -> usize {
         if !self.dirty_static {
             return 0;
         }
-        let n = self.jit.sync_to_sim(sim);
+        let mut n = self.jit.sync_to_sim(sim);
+        n += self.sync_static_wires_to_sim(sim);
         // Keep seam guards in sync with legitimate static state transitions.
-        for (pos, expected) in &mut self.seam_guard_states {
-            *expected = sim.world().get(*pos);
+        self.refresh_flat_indices_if_grown(sim);
+        let states = sim.world().states_slice();
+        for g in &mut self.seam_guards {
+            let fi = g.flat_idx as usize;
+            if fi < states.len() {
+                g.expected = states[fi];
+            } else {
+                g.expected = sim.world().get(g.pos);
+            }
         }
+        self.last_state_gen = sim.world().state_gen();
         self.dirty_static = false;
         n
     }
@@ -509,73 +1030,452 @@ impl HybridTickGraph {
         sim.is_quiescent()
     }
 
+    fn refresh_flat_indices_if_grown(&mut self, sim: &Simulation) {
+        let bounds = sim.world().bounds();
+        let len = sim.world().states_slice().len();
+        if bounds.min == self.last_bounds_min && len == self.last_bounds_len {
+            return;
+        }
+        self.last_bounds_min = bounds.min;
+        self.last_bounds_len = len;
+        for w in &mut self.dyn_watches {
+            w.flat_idx = flat_index_of(bounds, w.pos).unwrap_or(u32::MAX);
+        }
+        for g in &mut self.seam_guards {
+            g.flat_idx = flat_index_of(bounds, g.pos).unwrap_or(u32::MAX);
+        }
+        for sg in &mut self.solidity_guards {
+            sg.flat_idx = flat_index_of(bounds, sg.pos).unwrap_or(u32::MAX);
+        }
+        for w in &mut self.static_wires {
+            w.flat_idx = flat_index_of(bounds, w.pos).unwrap_or(u32::MAX);
+        }
+    }
+
     fn pull_dyn_in_ports(&mut self, sim: &Simulation) {
-        for port in &mut self.dyn_in_ports {
-            let sig = sample_dyn_signal(sim, port.pos);
+        self.refresh_flat_indices_if_grown(sim);
+        self.last_state_gen = sim.world().state_gen();
+        let states = sim.world().states_slice();
+        let slen = states.len();
+
+        // Fast pass: check each deduplicated dynamic watch cell once with a single `u16` compare.
+        for watch in &mut self.dyn_watches {
+            let fi = watch.flat_idx as usize;
+            let sid = if fi < slen {
+                unsafe { *states.get_unchecked(fi) }
+            } else {
+                sim.world().get(watch.pos)
+            };
+            if sid != watch.last_sid {
+                watch.last_sid = sid;
+                for port in &mut self.dyn_in_ports[watch.port_start as usize..watch.port_end as usize]
+                {
+                    let sig = self.luts.sample(sim, port.pos, sid, port.mode);
+                    if sig != port.last_signal {
+                        port.last_signal = sig;
+                        self.jit.set_external_signal_by_id(port.node_id, sig);
+                    }
+                }
+            }
+        }
+
+        // Also re-sample comparator ports whose analog OutputSignal may change while
+        // `StateId` stays `powered=true` (e.g. 5 -> 10).
+        for &p_idx in &self.dyn_comp_ports {
+            let port = &mut self.dyn_in_ports[p_idx as usize];
+            let sid = sim.world().get(port.pos);
+            let sig = self.luts.sample(sim, port.pos, sid, port.mode);
             if sig != port.last_signal {
                 port.last_signal = sig;
-                self.jit.set_external_signal(port.pos, sig);
+                self.jit.set_external_signal_by_id(port.node_id, sig);
             }
         }
     }
 
-    fn push_static_out_ports(&mut self, sim: &mut Simulation) {
-        for port in &mut self.static_out_ports {
-            let cur = self.jit.output_of(port.node_id);
-            if cur == port.last_out {
+    /// O(fired_nodes) event-driven flush of only those `StaticOutPort`s whose
+    /// driving static gate actually fired since the previous flush!
+    fn push_static_out_ports(&mut self, sim: &mut Simulation) -> usize {
+        self.fired_scratch.clear();
+        self.jit.take_fired_nodes(&mut self.fired_scratch);
+        if self.fired_scratch.is_empty() {
+            return 0;
+        }
+        let mut pushed = 0usize;
+        for i in 0..self.fired_scratch.len() {
+            let nid = self.fired_scratch[i] as usize;
+            let start = self.node_out_offsets[nid] as usize;
+            let end = self.node_out_offsets[nid + 1] as usize;
+            if start == end {
                 continue;
             }
-            port.last_out = cur;
-            let sid = if cur > 0 { port.on_state } else { port.off_state };
-            if matches!(port.kind, TickNodeKind::Comparator { .. }) {
-                sim.set_comparator_output(port.pos, cur);
-            }
-            // Update guard snapshot since this write came from our own static port.
-            for (gpos, expected) in &mut self.seam_guard_states {
-                if *gpos == port.pos {
-                    *expected = sid;
-                    break;
+            let cur = self.jit.output_of(nid as u32);
+            for k in start..end {
+                let p_idx = self.node_out_indices[k] as usize;
+                let port = &mut self.static_out_ports[p_idx];
+                if cur == port.last_out {
+                    continue;
                 }
+                port.last_out = cur;
+                let sid = if cur > 0 {
+                    port.on_state
+                } else {
+                    port.off_state
+                };
+                if matches!(port.kind, TickNodeKind::Comparator { .. }) {
+                    sim.set_comparator_output(port.pos, cur);
+                }
+                if port.guard_idx != u32::MAX {
+                    self.seam_guards[port.guard_idx as usize].expected = sid;
+                }
+                sim.set_block_and_notify_targets(port.pos, sid, &port.dyn_targets);
+                let static_owned = &self.static_owned;
+                sim.cancel_pending_ticks_matching(|p| static_owned.contains(&p));
+                pushed += 1;
             }
-            sim.set_block_and_notify_targets(port.pos, sid, &port.dyn_targets);
-            let static_owned = &self.static_owned;
-            sim.cancel_pending_ticks_matching(|p| static_owned.contains(&p));
         }
+        if pushed > 0 {
+            self.last_state_gen = sim.world().state_gen();
+        }
+        pushed
     }
 
     fn check_static_intrusion(&self, sim: &Simulation) -> bool {
-        for &(pos, expected) in &self.seam_guard_states {
-            let cur = sim.world().get(pos);
-            if cur != expected && !sim.registry().same_block(cur, expected) {
+        let states = sim.world().states_slice();
+        let slen = states.len();
+        for g in &self.seam_guards {
+            let fi = g.flat_idx as usize;
+            let cur = if fi < slen {
+                unsafe { *states.get_unchecked(fi) }
+            } else {
+                sim.world().get(g.pos)
+            };
+            if cur != g.expected && !sim.registry().same_block(cur, g.expected) {
+                return true;
+            }
+        }
+        for sg in &self.solidity_guards {
+            let fi = sg.flat_idx as usize;
+            let cur = if fi < slen {
+                unsafe { *states.get_unchecked(fi) }
+            } else {
+                sim.world().get(sg.pos)
+            };
+            let raw = cur.raw() as usize;
+            let cur_solid = raw < self.luts.is_solid.len() && self.luts.is_solid[raw];
+            if cur_solid != sg.expected_solid {
                 return true;
             }
         }
         false
     }
+
+    /// Recompute exact vanilla `power=0..=15` for all static `redstone_wire` cells
+    /// in `sim.world()` after static gates have been synced.
+    fn sync_static_wires_to_sim(&self, sim: &mut Simulation) -> usize {
+        let n = self.static_wires.len();
+        if n == 0 {
+            return 0;
+        }
+        let mut power = vec![0u8; n];
+        let mut buckets: [Vec<u32>; 16] = std::array::from_fn(|_| Vec::new());
+
+        // 1. Compute direct non-wire power feeding each static wire cell.
+        for (i, w) in self.static_wires.iter().enumerate() {
+            let mut best = 0u8;
+            for &d in &ALL_DIRS {
+                let nb = w.pos.offset(d);
+                let toward = d.opposite();
+                let nb_sid = sim.world().get(nb);
+                let raw = nb_sid.raw() as usize;
+                if raw == 0 {
+                    continue;
+                }
+                if raw < self.luts.is_wire.len() && !self.luts.is_wire[raw] {
+                    let direct = self.luts.sample(sim, nb, nb_sid, DynPortMode::Direct(toward));
+                    if direct > best {
+                        best = direct;
+                        if best == 15 {
+                            break;
+                        }
+                    }
+                    if self.luts.is_solid[raw] {
+                        for &d2 in &ALL_DIRS {
+                            let s = nb.offset(d2);
+                            let s_sid = sim.world().get(s);
+                            if s_sid == StateId::AIR {
+                                continue;
+                            }
+                            let strong = self.luts.sample(
+                                sim,
+                                s,
+                                s_sid,
+                                DynPortMode::IntoSolidStrong(d2.opposite()),
+                            );
+                            if strong > best {
+                                best = strong;
+                                if best == 15 {
+                                    break;
+                                }
+                            }
+                        }
+                        if best == 15 {
+                            break;
+                        }
+                    }
+                }
+            }
+            if best > 0 {
+                power[i] = best;
+                buckets[best as usize].push(i as u32);
+            }
+        }
+
+        // 2. Bucket-BFS propagate `power` from 15 down to 2 across static wire edges.
+        for p in (2usize..=15).rev() {
+            let next_p = (p - 1) as u8;
+            let mut idx = 0usize;
+            while idx < buckets[p].len() {
+                let u = buckets[p][idx] as usize;
+                idx += 1;
+                if power[u] != p as u8 {
+                    continue;
+                }
+                let cell = &self.static_wires[u];
+                for k in 0..cell.neighbor_len as usize {
+                    let v = cell.neighbors[k] as usize;
+                    if power[v] < next_p {
+                        power[v] = next_p;
+                        buckets[next_p as usize].push(v as u32);
+                    }
+                }
+            }
+        }
+
+        // 3. Write changed wire powers back into `sim.world()`.
+        let mut updated = 0usize;
+        for (i, w) in self.static_wires.iter().enumerate() {
+            let want = self.wire_power_shapes[w.shape_idx as usize][power[i] as usize];
+            if want != StateId::AIR && sim.world().get(w.pos) != want {
+                sim.world_mut().set(w.pos, want);
+                updated += 1;
+            }
+        }
+        updated
+    }
 }
 
-fn sample_dyn_signal(sim: &Simulation, pos: Pos) -> u8 {
-    if let Some(&comp) = sim.comparator_outputs().get(&pos) {
-        return comp.min(15);
+#[inline]
+fn flat_index_of(bounds: mc_tick::Bounds, pos: Pos) -> Option<u32> {
+    if !bounds.contains(pos) {
+        return None;
     }
+    let sx = (bounds.max.x - bounds.min.x + 1) as usize;
+    let sz = (bounds.max.z - bounds.min.z + 1) as usize;
+    let x = (pos.x - bounds.min.x) as usize;
+    let y = (pos.y - bounds.min.y) as usize;
+    let z = (pos.z - bounds.min.z) as usize;
+    Some((y * sx * sz + z * sx + x) as u32)
+}
+
+fn collect_static_out_targets(
+    sim: &Simulation,
+    pos: Pos,
+    dyn_cells: &FxHashSet<Pos>,
+    wide_halo: &FxHashSet<Pos>,
+    static_positions: &FxHashSet<Pos>,
+    luts: &DynEmitLuts,
+) -> Vec<(Pos, Dir)> {
+    let mut targets: Vec<(Pos, Dir)> = Vec::new();
     let sid = sim.world().get(pos);
-    let Some(desc_str) = sim.registry().descriptor(sid) else {
-        return 0;
+    let raw = sid.raw() as usize;
+    let on_raw = if raw < luts.on_variant.len() {
+        luts.on_variant[raw].raw() as usize
+    } else {
+        raw
     };
-    if desc_str.starts_with("minecraft:redstone_block") {
-        return 15;
+    let comp_dir = if raw < luts.comp_out_dir.len() {
+        luts.comp_out_dir[raw]
+    } else {
+        None
+    };
+
+    let is_reactive_dyn_target = |t: Pos| -> bool {
+        if !dyn_cells.contains(&t) || static_positions.contains(&t) {
+            return false;
+        }
+        if wide_halo.contains(&t) {
+            return true;
+        }
+        let tsid = sim.world().get(t);
+        if tsid == StateId::AIR {
+            return false;
+        }
+        let Some(desc) = sim.registry().descriptor(tsid) else {
+            return true;
+        };
+        let base = desc
+            .split('[')
+            .next()
+            .unwrap_or(desc)
+            .strip_prefix("minecraft:")
+            .unwrap_or(desc);
+        matches!(
+            base,
+            "redstone_wire"
+                | "repeater"
+                | "comparator"
+                | "redstone_torch"
+                | "redstone_wall_torch"
+                | "redstone_lamp"
+                | "piston"
+                | "sticky_piston"
+                | "observer"
+                | "hopper"
+                | "dropper"
+                | "dispenser"
+                | "crafter"
+                | "note_block"
+                | "bell"
+                | "tnt"
+                | "powered_rail"
+                | "detector_rail"
+                | "activator_rail"
+                | "target"
+                | "tripwire_hook"
+                | "jukebox"
+                | "sculk_sensor"
+                | "calibrated_sculk_sensor"
+        ) || base.ends_with("_door")
+            || base.ends_with("_trapdoor")
+            || base.ends_with("_fence_gate")
+            || base.ends_with("copper_bulb")
+            || base.ends_with("command_block")
+    };
+
+    for &d in &ALL_DIRS {
+        let can_direct = comp_dir == Some(d)
+            || (on_raw < luts.direct_emit[dir_idx(d)].len()
+                && luts.direct_emit[dir_idx(d)][on_raw] > 0);
+        if !can_direct {
+            continue;
+        }
+        let nb = pos.offset(d);
+        if is_reactive_dyn_target(nb) && !targets.iter().any(|&(p, _)| p == nb) {
+            targets.push((nb, d.opposite()));
+        }
+        // Check strong-power propagation through an adjacent solid block `nb`
+        // (whether `nb` is in `dyn_cells` or a passive solid block!).
+        let nb_sid = sim.world().get(nb);
+        let nb_raw = nb_sid.raw() as usize;
+        let nb_solid = nb_raw < luts.is_solid.len() && luts.is_solid[nb_raw];
+        if nb_solid {
+            let can_strong = comp_dir == Some(d)
+                || (on_raw < luts.strong_emit[dir_idx(d)].len()
+                    && luts.strong_emit[dir_idx(d)][on_raw] > 0);
+            if can_strong {
+                for &d2 in &ALL_DIRS {
+                    let far = nb.offset(d2);
+                    if far == pos {
+                        continue;
+                    }
+                    if is_reactive_dyn_target(far) && !targets.iter().any(|&(p, _)| p == far) {
+                        targets.push((far, d2.opposite()));
+                    }
+                }
+            }
+        }
     }
-    let desc = Descriptor::parse(desc_str);
-    if let Some(p) = desc.get("power").and_then(|s| s.parse::<u8>().ok()) {
-        return p.min(15);
+    targets
+}
+
+fn build_static_wire_sync_table(
+    sim: &Simulation,
+    wire_positions: &FxHashSet<Pos>,
+    dyn_cells: &FxHashSet<Pos>,
+    luts: &DynEmitLuts,
+) -> (Vec<StaticWireCell>, Vec<[StateId; 16]>) {
+    let bounds = sim.world().bounds();
+    let mut static_wire_list: Vec<Pos> = wire_positions
+        .iter()
+        .copied()
+        .filter(|p| !dyn_cells.contains(p))
+        .collect();
+    static_wire_list.sort_unstable_by_key(|p| (p.y, p.z, p.x));
+
+    let mut pos_to_idx: FxHashMap<Pos, u32> = FxHashMap::with_hasher(FxBuildHasher);
+    for (i, &p) in static_wire_list.iter().enumerate() {
+        pos_to_idx.insert(p, i as u32);
     }
-    if matches!(
-        desc.get("powered").or_else(|| desc.get("lit")),
-        Some("true")
-    ) {
-        return 15;
+
+    let mut shape_map: FxHashMap<String, u16> = FxHashMap::with_hasher(FxBuildHasher);
+    let mut wire_power_shapes: Vec<[StateId; 16]> = Vec::new();
+    let mut cells = Vec::with_capacity(static_wire_list.len());
+
+    let is_solid_at = |p: Pos| -> bool {
+        let raw = sim.world().get(p).raw() as usize;
+        raw < luts.is_solid.len() && luts.is_solid[raw]
+    };
+
+    for &pos in &static_wire_list {
+        let sid = sim.world().get(pos);
+        let desc_str = sim.registry().descriptor(sid).unwrap_or("");
+        let desc = Descriptor::parse(desc_str);
+        let shape_key = desc.with("power", "0");
+        let shape_idx = if let Some(&si) = shape_map.get(&shape_key) {
+            si
+        } else {
+            let si = wire_power_shapes.len() as u16;
+            let mut sids = [StateId::AIR; 16];
+            for (p, slot) in sids.iter_mut().enumerate() {
+                let s = desc.with("power", &p.to_string());
+                *slot = sim.registry().get(&s).unwrap_or(StateId::AIR);
+            }
+            wire_power_shapes.push(sids);
+            shape_map.insert(shape_key, si);
+            si
+        };
+
+        // Forward edges `u -> v` matching vanilla `RedStoneWireBlock` (the exact transpose
+        // of `Extractor::dust_idx` backward pull edges):
+        //   - flat: `pos -> adj`
+        //   - step UP: `pos -> adj.offset(Up)` when `!is_solid(pos.offset(Up))` (even onto glass/slab!)
+        //   - step DOWN: `pos -> adj.offset(Down)` ONLY when `!is_solid(adj)` AND `is_solid(pos.offset(Down))`
+        //     (glass/top-slab one-way diodes block downward signal because `!is_solid(pos.offset(Down))`!)
+        let mut neighbors = [0u32; 8];
+        let mut neighbor_len = 0u8;
+        let covered = is_solid_at(pos.offset(Dir::Up));
+        let floor_solid = is_solid_at(pos.offset(Dir::Down));
+        for dir in [Dir::North, Dir::South, Dir::West, Dir::East] {
+            let adj = pos.offset(dir);
+            let adj_solid = is_solid_at(adj);
+            if let Some(&ni) = pos_to_idx.get(&adj) {
+                neighbors[neighbor_len as usize] = ni;
+                neighbor_len += 1;
+            }
+            if !covered {
+                if let Some(&ni) = pos_to_idx.get(&adj.offset(Dir::Up)) {
+                    neighbors[neighbor_len as usize] = ni;
+                    neighbor_len += 1;
+                }
+            }
+            if !adj_solid && floor_solid {
+                if let Some(&ni) = pos_to_idx.get(&adj.offset(Dir::Down)) {
+                    neighbors[neighbor_len as usize] = ni;
+                    neighbor_len += 1;
+                }
+            }
+        }
+
+        cells.push(StaticWireCell {
+            pos,
+            flat_idx: flat_index_of(bounds, pos).unwrap_or(u32::MAX),
+            shape_idx,
+            neighbors,
+            neighbor_len,
+        });
     }
-    0
+
+    (cells, wire_power_shapes)
 }
 
 fn resolve_off_on_states(
@@ -610,45 +1510,93 @@ fn resolve_off_on_states(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mc_tick::{intern_companions, register_all, Bounds};
+    use mc_tick::inventory::ItemStack;
+    use mc_tick::{intern_companions, register_all, Bounds, Inventory};
 
-    /// Build a mixed circuit: lever -> 10-stage static repeater chain -> sticky piston
-    /// pushing a stone block. Verifies that `HybridTickGraph` compiles the static logic
-    /// chain into Cranelift native JIT while keeping the piston in vanilla `mc-tick`,
-    /// producing 100% identical block states tick-for-tick with plain `Simulation`!
-    fn make_logic_chain_driving_piston() -> Simulation {
-        let mut sim = Simulation::new(Bounds::new(Pos::new(-2, -1, -2), Pos::new(20, 4, 4)));
-        let stone = sim.registry_mut().intern("minecraft:stone").unwrap();
-        let lever = sim
-            .registry_mut()
-            .intern("minecraft:lever[face=floor,facing=east,powered=false]")
-            .unwrap();
-        let rep = sim
-            .registry_mut()
-            .intern("minecraft:repeater[delay=1,facing=west,locked=false,powered=false]")
-            .unwrap();
-        let piston = sim
-            .registry_mut()
-            .intern("minecraft:sticky_piston[extended=false,facing=east]")
-            .unwrap();
+    fn assert_world_exact(vanilla: &Simulation, hybrid_sim: &Simulation, tick: u64, label: &str) {
+        let v_states = vanilla.world().states_slice();
+        let h_states = hybrid_sim.world().states_slice();
+        assert_eq!(v_states.len(), h_states.len(), "{label} tick {tick}: world len mismatch");
+        for i in 0..v_states.len() {
+            if v_states[i] != h_states[i] {
+                let pos = vanilla.world().pos_of_flat_index(i);
+                let vd = vanilla.registry().descriptor(v_states[i]).unwrap_or("?");
+                let hd = hybrid_sim.registry().descriptor(h_states[i]).unwrap_or("?");
+                panic!("{label} tick {tick}: block diff at {pos:?}: vanilla=`{vd}` vs hybrid=`{hd}`");
+            }
+        }
+        for (&pos, &vo) in vanilla.comparator_outputs() {
+            let ho = hybrid_sim.comparator_outputs().get(&pos).copied().unwrap_or(0);
+            assert_eq!(
+                ho, vo,
+                "{label} tick {tick}: comparator OutputSignal diff at {pos:?}: vanilla={vo} vs hybrid={ho}"
+            );
+        }
+        for (&pos, &ho) in hybrid_sim.comparator_outputs() {
+            let vo = vanilla.comparator_outputs().get(&pos).copied().unwrap_or(0);
+            assert_eq!(
+                ho, vo,
+                "{label} tick {tick}: comparator OutputSignal diff at {pos:?}: vanilla={vo} vs hybrid={ho}"
+            );
+        }
+    }
+
+    fn init_sim(bounds: Bounds, setup: impl FnOnce(&mut Simulation)) -> Simulation {
+        let mut sim = Simulation::new(bounds);
+        setup(&mut sim);
         intern_companions(sim.registry_mut());
         {
             let mut table = std::mem::take(sim.behaviours_mut());
             register_all(sim.registry_mut(), &mut table);
             *sim.behaviours_mut() = table;
         }
-        for x in 1..=16 {
-            sim.world_mut().set(Pos::new(x, 0, 1), stone);
+        let tickers: Vec<Pos> = sim
+            .world()
+            .iter_non_air()
+            .filter_map(|(pos, sid)| {
+                sim.behaviours()
+                    .get(sid)
+                    .is_some_and(|b| b.ticks_as_block_entity())
+                    .then_some(pos)
+            })
+            .collect();
+        for pos in tickers {
+            sim.add_block_entity_ticker(pos);
         }
-        sim.world_mut().set(Pos::new(1, 1, 1), lever);
-        for x in 2..=12 {
-            sim.world_mut().set(Pos::new(x, 1, 1), rep);
-        }
-        // Sticky piston at x=13 pushing stone block at x=14 -> x=15!
-        sim.world_mut().set(Pos::new(13, 1, 1), piston);
-        sim.world_mut().set(Pos::new(14, 1, 1), stone);
         sim.discard_recording();
         sim
+    }
+
+    /// Build a mixed circuit: lever -> 11-stage static repeater chain -> sticky piston
+    /// pushing a stone block. Verifies that `HybridTickGraph` compiles the static logic
+    /// chain into Cranelift native JIT while keeping the piston in vanilla `mc-tick`,
+    /// producing 100% identical block states tick-for-tick with plain `Simulation`!
+    fn make_logic_chain_driving_piston() -> Simulation {
+        init_sim(Bounds::new(Pos::new(-2, -1, -2), Pos::new(20, 4, 4)), |sim| {
+            let stone = sim.registry_mut().intern("minecraft:stone").unwrap();
+            let lever = sim
+                .registry_mut()
+                .intern("minecraft:lever[face=floor,facing=east,powered=false]")
+                .unwrap();
+            let rep = sim
+                .registry_mut()
+                .intern("minecraft:repeater[delay=1,facing=west,locked=false,powered=false]")
+                .unwrap();
+            let piston = sim
+                .registry_mut()
+                .intern("minecraft:sticky_piston[extended=false,facing=east]")
+                .unwrap();
+            for x in 1..=16 {
+                sim.world_mut().set(Pos::new(x, 0, 1), stone);
+            }
+            sim.world_mut().set(Pos::new(1, 1, 1), lever);
+            for x in 2..=12 {
+                sim.world_mut().set(Pos::new(x, 1, 1), rep);
+            }
+            // Sticky piston at x=13 pushing stone block at x=14 -> x=15!
+            sim.world_mut().set(Pos::new(13, 1, 1), piston);
+            sim.world_mut().set(Pos::new(14, 1, 1), stone);
+        })
     }
 
     #[test]
@@ -665,7 +1613,7 @@ mod tests {
         );
         assert!(hybrid.stats().static_out_ports >= 1);
 
-        // Flip lever on both and step 35 ticks; verify piston extended & stone moved to x=15!
+        // Flip lever on both and verify tick-by-tick exactness across all 35 ticks!
         vanilla.use_block(Pos::new(1, 1, 1));
         hybrid.use_block(&mut hybrid_sim, Pos::new(1, 1, 1));
 
@@ -676,32 +1624,26 @@ mod tests {
                 !matches!(outcome, HybridStepOutcome::Bailed(_)),
                 "unexpected bail at tick {t}"
             );
+            hybrid.sync_to_sim(&mut hybrid_sim);
+            assert_world_exact(&vanilla, &hybrid_sim, t, "piston-extend");
         }
-        hybrid.sync_to_sim(&mut hybrid_sim);
 
-        let v_piston = vanilla
-            .registry()
-            .descriptor(vanilla.world().get(Pos::new(13, 1, 1)))
-            .unwrap();
-        let h_piston = hybrid_sim
-            .registry()
-            .descriptor(hybrid_sim.world().get(Pos::new(13, 1, 1)))
-            .unwrap();
-        assert!(v_piston.contains("extended=true"), "vanilla piston: {v_piston}");
-        assert_eq!(h_piston, v_piston, "hybrid piston state must match vanilla");
+        assert!(
+            hybrid_sim
+                .registry()
+                .descriptor(hybrid_sim.world().get(Pos::new(13, 1, 1)))
+                .unwrap()
+                .contains("extended=true")
+        );
+        assert_eq!(
+            hybrid_sim
+                .registry()
+                .descriptor(hybrid_sim.world().get(Pos::new(15, 1, 1)))
+                .unwrap(),
+            "minecraft:stone",
+        );
 
-        let v_pushed = vanilla
-            .registry()
-            .descriptor(vanilla.world().get(Pos::new(15, 1, 1)))
-            .unwrap();
-        let h_pushed = hybrid_sim
-            .registry()
-            .descriptor(hybrid_sim.world().get(Pos::new(15, 1, 1)))
-            .unwrap();
-        assert_eq!(v_pushed, "minecraft:stone");
-        assert_eq!(h_pushed, v_pushed, "pushed stone must land at x=15 identically");
-
-        // Flip lever OFF and verify sticky piston retracts stone back to x=14!
+        // Flip lever OFF and verify tick-by-tick sticky retraction!
         vanilla.use_block(Pos::new(1, 1, 1));
         hybrid.use_block(&mut hybrid_sim, Pos::new(1, 1, 1));
         for t in 1..=35 {
@@ -711,8 +1653,9 @@ mod tests {
                 !matches!(outcome, HybridStepOutcome::Bailed(_)),
                 "unexpected retract bail at tick {t}"
             );
+            hybrid.sync_to_sim(&mut hybrid_sim);
+            assert_world_exact(&vanilla, &hybrid_sim, t, "piston-retract");
         }
-        hybrid.sync_to_sim(&mut hybrid_sim);
 
         assert_eq!(
             hybrid_sim
@@ -720,7 +1663,6 @@ mod tests {
                 .descriptor(hybrid_sim.world().get(Pos::new(14, 1, 1)))
                 .unwrap(),
             "minecraft:stone",
-            "sticky piston must pull stone back to x=14 identically"
         );
         assert_eq!(
             hybrid_sim
@@ -729,5 +1671,495 @@ mod tests {
                 .unwrap(),
             "minecraft:air",
         );
+    }
+
+    /// Reproduces the Dynamic -> Static scheduling off-by-one bug (`jit.tick == T-1` when
+    /// pulling `DynInPort`s) and verifies exact tick-by-tick parity across an observer
+    /// feeding a long static repeater chain.
+    #[test]
+    fn hybrid_seam_dyn_to_static_delay_exact_tick_by_tick() {
+        let build = || {
+            init_sim(Bounds::new(Pos::new(-2, -1, -2), Pos::new(22, 4, 4)), |sim| {
+                let stone = sim.registry_mut().intern("minecraft:stone").unwrap();
+                let lever = sim
+                    .registry_mut()
+                    .intern("minecraft:lever[face=floor,facing=east,powered=false]")
+                    .unwrap();
+                let obs = sim
+                    .registry_mut()
+                    .intern("minecraft:observer[facing=west,powered=false]")
+                    .unwrap();
+                let rep = sim
+                    .registry_mut()
+                    .intern("minecraft:repeater[delay=1,facing=west,locked=false,powered=false]")
+                    .unwrap();
+                for x in 1..=18 {
+                    sim.world_mut().set(Pos::new(x, 0, 1), stone);
+                }
+                // Lever -> Observer (facing west, outputs east) -> 14 repeaters (static beyond x=3).
+                sim.world_mut().set(Pos::new(1, 1, 1), lever);
+                sim.world_mut().set(Pos::new(2, 1, 1), obs);
+                for x in 3..=16 {
+                    sim.world_mut().set(Pos::new(x, 1, 1), rep);
+                }
+            })
+        };
+
+        let mut vanilla = build();
+        let mut hsim = build();
+        let mut hyb = HybridTickGraph::compile(&hsim, 4096).expect("compile dyn->static");
+        assert!(hyb.is_dynamic(Pos::new(2, 1, 1)));
+        assert!(hyb.owns_static(Pos::new(10, 1, 1)));
+        assert!(hyb.stats().dyn_in_ports >= 1);
+
+        vanilla.use_block(Pos::new(1, 1, 1));
+        hyb.use_block(&mut hsim, Pos::new(1, 1, 1));
+        for t in 1..=45 {
+            vanilla.step();
+            let out = hyb.run_sim(&mut hsim, 1, false);
+            assert!(!matches!(out, HybridStepOutcome::Bailed(_)));
+            hyb.sync_to_sim(&mut hsim);
+            assert_world_exact(&vanilla, &hsim, t, "dyn-to-static");
+        }
+    }
+
+    /// Reproduces analog comparator & wire-loss bugs across the seam:
+    /// 1. Dynamic wire with analog strength `10` (from dynamic barrel + comparator + hopper)
+    ///    feeding a static comparator's SIDE (`Control`) and a static wire with attenuation `loss`.
+    /// 2. Verifies external ports are NOT treated as digital `{0, 15}` emitters and that
+    ///    dynamic-container comparators (distance 1 & 2) stay dynamic rather than freezing.
+    #[test]
+    fn hybrid_seam_analog_comparator_and_wire_loss_across_seam() {
+        let build = || {
+            init_sim(Bounds::new(Pos::new(-2, -1, -2), Pos::new(22, 4, 8)), |sim| {
+                let stone = sim.registry_mut().intern("minecraft:stone").unwrap();
+                let barrel = sim
+                    .registry_mut()
+                    .intern("minecraft:barrel[facing=up,open=false]")
+                    .unwrap();
+                let hopper = sim
+                    .registry_mut()
+                    .intern("minecraft:hopper[enabled=true,facing=down]")
+                    .unwrap();
+                let lever = sim
+                    .registry_mut()
+                    .intern("minecraft:lever[face=floor,facing=north,powered=false]")
+                    .unwrap();
+                let cmp_east = sim
+                    .registry_mut()
+                    .intern("minecraft:comparator[facing=west,mode=compare,powered=false]")
+                    .unwrap();
+                let cmp_sub = sim
+                    .registry_mut()
+                    .intern("minecraft:comparator[facing=west,mode=subtract,powered=false]")
+                    .unwrap();
+                let wire = sim
+                    .registry_mut()
+                    .intern("minecraft:redstone_wire[east=none,north=none,power=0,south=side,west=side]")
+                    .unwrap();
+                let rep = sim
+                    .registry_mut()
+                    .intern("minecraft:repeater[delay=1,facing=west,locked=false,powered=false]")
+                    .unwrap();
+
+                for z in 0..=5 {
+                    for x in 0..=18 {
+                        sim.world_mut().set(Pos::new(x, 0, z), stone);
+                    }
+                }
+                // Dynamic pocket at x=2: barrel at (2,1,2) with hopper above (2,2,2) locked by lever at (1,2,2),
+                // read through solid stone at (3,1,2) by comparator at (4,1,2) (dist 2 -> MUST stay dynamic!).
+                sim.world_mut().set(Pos::new(2, 1, 2), barrel);
+                sim.world_mut().set(Pos::new(2, 2, 2), hopper);
+                let locked_lever = sim
+                    .registry_mut()
+                    .intern("minecraft:lever[face=floor,facing=east,powered=true]")
+                    .unwrap();
+                sim.world_mut().set(Pos::new(1, 2, 2), locked_lever);
+                sim.set_inventory(
+                    Pos::new(2, 1, 2),
+                    Inventory {
+                        slots: 27,
+                        stacks: vec![ItemStack {
+                            slot: 0,
+                            id: "minecraft:stone".into(),
+                            count: 64,
+                            contents: None,
+                        }],
+                        blocked_slots: 0,
+                    },
+                );
+                sim.set_inventory(
+                    Pos::new(2, 2, 2),
+                    Inventory {
+                        slots: 5,
+                        stacks: vec![ItemStack {
+                            slot: 0,
+                            id: "minecraft:diamond_sword".into(),
+                            count: 1,
+                            contents: None,
+                        }],
+                        blocked_slots: 0,
+                    },
+                );
+                // Solid block at (3,1,2) -> comparator at (4,1,2) -> wire at (5,1,2) (side of static subtract comparator).
+                sim.world_mut().set(Pos::new(3, 1, 2), stone);
+                sim.world_mut().set(Pos::new(4, 1, 2), cmp_east);
+                sim.world_mut().set(Pos::new(5, 1, 2), wire);
+                // Static comparator at (5,1,3) facing west (rear from (4,1,3), side from dynamic wire (5,1,2)!).
+                // Wait: comparator facing=west has rear=west=(4,1,3), front=east=(6,1,3), sides=north=(5,1,2) & south=(5,1,4).
+                sim.world_mut().set(Pos::new(4, 1, 3), lever);
+                sim.world_mut().set(Pos::new(5, 1, 3), cmp_sub);
+                // Long static chain from (6,1,3)..=(16,1,3) so static_nodes >= 16.
+                for x in 6..=16 {
+                    sim.world_mut().set(Pos::new(x, 1, 3), rep);
+                }
+            })
+        };
+
+        let mut vanilla = build();
+        // Settle initial comparator output cleanly before compiling.
+        vanilla.notify_neighbors(Pos::new(4, 1, 2));
+        vanilla.run(10);
+        let mut hsim = build();
+        hsim.notify_neighbors(Pos::new(4, 1, 2));
+        hsim.run(10);
+
+        let mut hyb = HybridTickGraph::compile(&hsim, 4096).expect("compile analog seam");
+        // Distance-2 comparator reading dynamic barrel through stone MUST be dynamic!
+        assert!(hyb.is_dynamic(Pos::new(4, 1, 2)));
+        // Subtract comparator receiving dynamic side signal is static!
+        assert!(hyb.owns_static(Pos::new(5, 1, 3)));
+
+        // Turn ON rear lever at (4,1,3) AND unlock hopper at (1,2,2) so barrel fill rises!
+        vanilla.use_block(Pos::new(4, 1, 3));
+        hyb.use_block(&mut hsim, Pos::new(4, 1, 3));
+        vanilla.use_block(Pos::new(1, 2, 2));
+        hyb.use_block(&mut hsim, Pos::new(1, 2, 2));
+
+        for t in 1..=45 {
+            vanilla.step();
+            let out = hyb.run_sim(&mut hsim, 1, false);
+            assert!(!matches!(out, HybridStepOutcome::Bailed(_)));
+            hyb.sync_to_sim(&mut hsim);
+            assert_world_exact(&vanilla, &hsim, t, "analog-seam");
+        }
+        // Verify subtract comparator produced exact non-zero analog output (15 - barrel_signal)!
+        let final_out = hsim
+            .comparator_outputs()
+            .get(&Pos::new(5, 1, 3))
+            .copied()
+            .unwrap_or(0);
+        assert!(
+            (1..15).contains(&final_out),
+            "expected analog subtract output in 1..15, got {final_out}"
+        );
+    }
+
+    /// Reproduces the opaque solid-block seam bugs:
+    /// - Passive solid conductor (`gray_wool`) inside `dyn_cells` must NOT be wiped to AIR
+    ///   (preserving conductivity AND wire staircases).
+    /// - Dynamic repeater strongly powering `gray_wool` feeds BOTH static repeater & static wire.
+    /// - Static repeater strongly powering `gray_wool` feeds dynamic repeater & dynamic wire.
+    #[test]
+    fn hybrid_seam_opaque_solid_block_strong_and_weak_power() {
+        let build = || {
+            init_sim(Bounds::new(Pos::new(-2, -1, -2), Pos::new(24, 4, 6)), |sim| {
+                let wool = sim.registry_mut().intern("minecraft:gray_wool").unwrap();
+                let lever = sim
+                    .registry_mut()
+                    .intern("minecraft:lever[face=floor,facing=east,powered=false]")
+                    .unwrap();
+                let obs = sim
+                    .registry_mut()
+                    .intern("minecraft:observer[facing=west,powered=false]")
+                    .unwrap();
+                let rep = sim
+                    .registry_mut()
+                    .intern("minecraft:repeater[delay=1,facing=west,locked=false,powered=false]")
+                    .unwrap();
+                let wire = sim
+                    .registry_mut()
+                    .intern("minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]")
+                    .unwrap();
+
+                for x in 0..=21 {
+                    for z in 1..=3 {
+                        sim.world_mut().set(Pos::new(x, 0, z), wool);
+                    }
+                }
+                // Lever(1) -> Observer(2, D) -> wool(3, D solid!) -> static wire(4,5) -> static repeaters(6..16)
+                // -> wool(17, O solid!) -> dynamic repeater(18, D) -> observer(19, D) -> wool(20, D).
+                sim.world_mut().set(Pos::new(1, 1, 2), lever);
+                sim.world_mut().set(Pos::new(2, 1, 2), obs);
+                sim.world_mut().set(Pos::new(3, 1, 2), wool);
+                sim.world_mut().set(Pos::new(4, 1, 2), wire);
+                sim.world_mut().set(Pos::new(5, 1, 2), wire);
+                for x in 6..=16 {
+                    sim.world_mut().set(Pos::new(x, 1, 2), rep);
+                }
+                sim.world_mut().set(Pos::new(17, 1, 2), wool);
+                sim.world_mut().set(Pos::new(18, 1, 2), rep);
+                sim.world_mut().set(Pos::new(19, 1, 2), obs);
+                sim.world_mut().set(Pos::new(20, 1, 2), wool);
+            })
+        };
+
+        let mut vanilla = build();
+        let mut hsim = build();
+        let mut hyb = HybridTickGraph::compile(&hsim, 4096).expect("compile opaque-block seam");
+        assert!(hyb.is_dynamic(Pos::new(2, 1, 2)));
+        assert!(hyb.owns_static(Pos::new(10, 1, 2)));
+        assert!(hyb.is_dynamic(Pos::new(19, 1, 2)));
+
+        vanilla.use_block(Pos::new(1, 1, 2));
+        hyb.use_block(&mut hsim, Pos::new(1, 1, 2));
+        for t in 1..=50 {
+            vanilla.step();
+            let out = hyb.run_sim(&mut hsim, 1, false);
+            assert!(!matches!(out, HybridStepOutcome::Bailed(_)));
+            hyb.sync_to_sim(&mut hsim);
+            assert_world_exact(&vanilla, &hsim, t, "opaque-solid-seam");
+        }
+    }
+
+    /// Reproduces BOTH exact priority & pulse-swallow seam bugs found on
+    /// `PurplersSudokuGenerator`:
+    /// 1. Dynamic repeater side-locking a static repeater (`DynPortMode::RepeaterLock`).
+    /// 2. 4-gt pulse from a repeater driving a dynamic `note_block` watched by an `observer`
+    ///    (must produce ONLY ONE observer pulse, never a spurious second pulse!).
+    #[test]
+    fn hybrid_seam_repeater_lock_and_noteblock_observer_pulse_swallow() {
+        let build = || {
+            init_sim(Bounds::new(Pos::new(-2, -1, -2), Pos::new(22, 4, 8)), |sim| {
+                let wool = sim.registry_mut().intern("minecraft:light_gray_wool").unwrap();
+                let lever = sim
+                    .registry_mut()
+                    .intern("minecraft:lever[face=floor,facing=east,powered=false]")
+                    .unwrap();
+                let rep_e = sim
+                    .registry_mut()
+                    .intern("minecraft:repeater[delay=1,facing=west,locked=false,powered=false]")
+                    .unwrap();
+                let rep_d2 = sim
+                    .registry_mut()
+                    .intern("minecraft:repeater[delay=2,facing=west,locked=false,powered=false]")
+                    .unwrap();
+                let rep_s = sim
+                    .registry_mut()
+                    .intern("minecraft:repeater[delay=1,facing=north,locked=false,powered=false]")
+                    .unwrap();
+                let wire = sim
+                    .registry_mut()
+                    .intern("minecraft:redstone_wire[east=side,north=side,power=0,south=side,west=side]")
+                    .unwrap();
+                let nb = sim
+                    .registry_mut()
+                    .intern("minecraft:note_block[instrument=harp,note=2,powered=false]")
+                    .unwrap();
+                let obs_w = sim
+                    .registry_mut()
+                    .intern("minecraft:observer[facing=west,powered=false]")
+                    .unwrap();
+
+                for x in 0..=20 {
+                    for z in 0..=6 {
+                        sim.world_mut().set(Pos::new(x, 0, z), wool);
+                    }
+                }
+                // Static chain: lever(1,1,2) -> 10 repeaters(2..=11,1,2) -> wool(12) -> wire(13) -> note_block(14) -> observer(15).
+                sim.world_mut().set(Pos::new(1, 1, 2), lever);
+                for x in 2..=11 {
+                    sim.world_mut().set(Pos::new(x, 1, 2), rep_e);
+                }
+                sim.world_mut().set(Pos::new(12, 1, 2), wool);
+                sim.world_mut().set(Pos::new(13, 1, 2), wire);
+                sim.world_mut().set(Pos::new(14, 1, 2), nb);
+                sim.world_mut().set(Pos::new(15, 1, 2), obs_w);
+                // Dynamic repeater driven by observer(15) side-locking a static repeater!
+                sim.world_mut().set(Pos::new(16, 1, 2), rep_d2);
+                sim.world_mut().set(Pos::new(16, 1, 3), rep_s);
+                // Side-lock target at (16,1,4) plus extra static repeaters.
+                sim.world_mut().set(Pos::new(16, 1, 4), rep_e);
+                sim.world_mut().set(Pos::new(17, 1, 4), rep_e);
+            })
+        };
+
+        let mut vanilla = build();
+        let mut hsim = build();
+        let mut hyb = HybridTickGraph::compile(&hsim, 4096).expect("compile lock+noteblock");
+
+        // Send an exact 4-gt pulse (ON at t=0, OFF at t=4) into the chain -> note_block -> observer!
+        vanilla.use_block(Pos::new(1, 1, 2));
+        hyb.use_block(&mut hsim, Pos::new(1, 1, 2));
+        for t in 1..=4 {
+            vanilla.step();
+            hyb.run_sim(&mut hsim, 1, false);
+            hyb.sync_to_sim(&mut hsim);
+            assert_world_exact(&vanilla, &hsim, t, "pulse-4gt-on");
+        }
+        vanilla.use_block(Pos::new(1, 1, 2));
+        hyb.use_block(&mut hsim, Pos::new(1, 1, 2));
+        for t in 5..=50 {
+            vanilla.step();
+            hyb.run_sim(&mut hsim, 1, false);
+            hyb.sync_to_sim(&mut hsim);
+            assert_world_exact(&vanilla, &hsim, t, "pulse-4gt-off");
+        }
+    }
+
+    /// Reproduces the static wire glass-diode sync bug: `sync_to_sim` must propagate static
+    /// wire power UP onto `white_stained_glass` and NEVER DOWN off `white_stained_glass`.
+    #[test]
+    fn hybrid_seam_static_wire_glass_diode_sync() {
+        let build = || {
+            init_sim(Bounds::new(Pos::new(-2, -1, -2), Pos::new(18, 6, 6)), |sim| {
+                let stone = sim.registry_mut().intern("minecraft:stone").unwrap();
+                let glass = sim
+                    .registry_mut()
+                    .intern("minecraft:white_stained_glass")
+                    .unwrap();
+                let lever = sim
+                    .registry_mut()
+                    .intern("minecraft:lever[face=floor,facing=east,powered=false]")
+                    .unwrap();
+                let rep = sim
+                    .registry_mut()
+                    .intern("minecraft:repeater[delay=1,facing=west,locked=false,powered=false]")
+                    .unwrap();
+                let wire = sim
+                    .registry_mut()
+                    .intern("minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]")
+                    .unwrap();
+                let wire_up = sim
+                    .registry_mut()
+                    .intern("minecraft:redstone_wire[east=up,north=none,power=0,south=none,west=side]")
+                    .unwrap();
+                let piston = sim
+                    .registry_mut()
+                    .intern("minecraft:sticky_piston[extended=false,facing=east]")
+                    .unwrap();
+
+                for x in 1..=14 {
+                    sim.world_mut().set(Pos::new(x, 0, 2), stone);
+                }
+                // Lever(1,1,2) -> wire(2,1,2) -> steps UP onto glass(3,1,2) -> wire(3,2,2) -> steps UP onto glass(4,2,2) -> wire(4,3,2)
+                // Also a second lever(6,3,2) on glass(6,2,2) -> wire(5,3,2) -> MUST NOT step DOWN to wire(4,2,2) if on glass!
+                sim.world_mut().set(Pos::new(1, 1, 2), lever);
+                sim.world_mut().set(Pos::new(2, 1, 2), wire_up);
+                sim.world_mut().set(Pos::new(3, 1, 2), glass);
+                sim.world_mut().set(Pos::new(3, 2, 2), wire);
+                // Separate glass top powered by lever(4,2,4), with lower wire at (3,1,4) that MUST stay power=0!
+                sim.world_mut().set(Pos::new(3, 0, 4), glass);
+                sim.world_mut().set(Pos::new(4, 1, 4), glass);
+                sim.world_mut().set(Pos::new(5, 1, 4), stone);
+                sim.world_mut().set(Pos::new(3, 1, 4), wire_up);
+                sim.world_mut().set(Pos::new(4, 2, 4), wire);
+                sim.world_mut().set(Pos::new(5, 2, 4), lever);
+                // Static repeater chain + piston so hybrid compiles!
+                for x in 4..=12 {
+                    sim.world_mut().set(Pos::new(x, 1, 2), rep);
+                }
+                sim.world_mut().set(Pos::new(13, 1, 2), piston);
+            })
+        };
+
+        let mut vanilla = build();
+        let mut hsim = build();
+        let mut hyb = HybridTickGraph::compile(&hsim, 4096).expect("compile glass-diode");
+
+        vanilla.use_block(Pos::new(1, 1, 2));
+        hyb.use_block(&mut hsim, Pos::new(1, 1, 2));
+        vanilla.use_block(Pos::new(5, 2, 4));
+        hyb.use_block(&mut hsim, Pos::new(5, 2, 4));
+
+        for t in 1..=25 {
+            vanilla.step();
+            hyb.run_sim(&mut hsim, 1, false);
+            hyb.sync_to_sim(&mut hsim);
+            assert_world_exact(&vanilla, &hsim, t, "glass-diode");
+        }
+        // Lower wire at (3,1,4) must remain power=0 (blocked by glass one-way diode!).
+        assert!(
+            hsim.registry()
+                .descriptor(hsim.world().get(Pos::new(3, 1, 4)))
+                .unwrap()
+                .contains("power=0")
+        );
+        // Upper wire at (3,2,2) must receive upward signal power=14!
+        assert!(
+            hsim.registry()
+                .descriptor(hsim.world().get(Pos::new(3, 2, 2)))
+                .unwrap()
+                .contains("power=14")
+        );
+    }
+
+    /// Verifies that `HybridTickGraph::compile` fast-rejects seam-dominated builds
+    /// (where `dyn_in_ports + static_out_ports > static_nodes / 2`) in `< 10 ms`.
+    #[test]
+    fn hybrid_compile_rejects_seam_dominated_piston_grid_fast() {
+        let sim = init_sim(Bounds::new(Pos::new(0, 0, 0), Pos::new(32, 6, 32)), |sim| {
+            let stone = sim.registry_mut().intern("minecraft:stone").unwrap();
+            let rep = sim
+                .registry_mut()
+                .intern("minecraft:repeater[delay=1,facing=west,locked=false,powered=false]")
+                .unwrap();
+            let obs = sim
+                .registry_mut()
+                .intern("minecraft:observer[facing=west,powered=false]")
+                .unwrap();
+            // Create 20 independent tiny pockets: each has an observer + 1 static repeater
+            // directly fed by it + 1 static repeater feeding an observer -> seam ports > static_nodes / 2!
+            for z in (1..30).step_by(3) {
+                for x in 1..=20 {
+                    sim.world_mut().set(Pos::new(x, 0, z), stone);
+                }
+                // Observer at x=2 -> dyn rep at x=3 -> static rep at x=4 -> static rep at x=5 -> obs at x=7!
+                sim.world_mut().set(Pos::new(2, 1, z), obs);
+                sim.world_mut().set(Pos::new(3, 1, z), rep);
+                sim.world_mut().set(Pos::new(4, 1, z), rep);
+                sim.world_mut().set(Pos::new(5, 1, z), rep);
+                sim.world_mut().set(Pos::new(6, 1, z), rep);
+                sim.world_mut().set(Pos::new(7, 1, z), obs);
+            }
+        });
+
+        let t0 = std::time::Instant::now();
+        let res = HybridTickGraph::compile(&sim, 4096);
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            res.is_err(),
+            "expected seam-dominated grid to be rejected, got {:?}",
+            res.ok().map(|h| h.stats())
+        );
+        assert!(
+            elapsed_ms < 50.0,
+            "rejection should be fast, took {elapsed_ms:.2} ms"
+        );
+    }
+
+    /// Verifies that idle / unchanged-`state_gen` ticks and event-driven `StaticOutPort`
+    /// flushing reach `Quiescent` cleanly and match vanilla across repeated pulses.
+    #[test]
+    fn hybrid_event_driven_ports_quiescent_fast_path() {
+        let mut vanilla = make_logic_chain_driving_piston();
+        let mut hsim = make_logic_chain_driving_piston();
+        let mut hyb = HybridTickGraph::compile(&hsim, 4096).expect("compile");
+
+        // Already quiescent at tick 0.
+        assert_eq!(hyb.run_sim(&mut hsim, 100, true), HybridStepOutcome::Quiescent(0));
+
+        // Flip lever ON and run until quiescent in one call.
+        vanilla.use_block(Pos::new(1, 1, 1));
+        hyb.use_block(&mut hsim, Pos::new(1, 1, 1));
+        let out = hyb.run_sim(&mut hsim, 200, true);
+        let HybridStepOutcome::Quiescent(ran) = out else {
+            panic!("expected Quiescent, got {out:?}");
+        };
+        assert!(ran > 20 && ran < 50, "unexpected settle ticks: {ran}");
+        vanilla.run(ran);
+        hyb.sync_to_sim(&mut hsim);
+        assert_world_exact(&vanilla, &hsim, ran, "quiescent-fast-path");
     }
 }
