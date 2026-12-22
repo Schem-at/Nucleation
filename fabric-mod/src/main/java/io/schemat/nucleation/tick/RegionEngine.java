@@ -2225,10 +2225,15 @@ public final class RegionEngine {
     // ---- In-game multi-core mc-lab fuzzing & deterministic seed replay ----
 
     private volatile BlockPos lastFuzzInputWorldPos = null;
+    private volatile JsonObject lastFuzzReportJson = null;
     private final AtomicBoolean fuzzRunning = new AtomicBoolean(false);
 
     public boolean isFuzzRunning() {
         return fuzzRunning.get();
+    }
+
+    public JsonObject getLastFuzzReportJson() {
+        return lastFuzzReportJson;
     }
 
     public void startAsyncFuzz(
@@ -2303,6 +2308,10 @@ public final class RegionEngine {
                 bar.removeAllPlayers();
                 try {
                     JsonObject obj = JsonParser.parseString(finalJson).getAsJsonObject();
+                    if (!obj.has("preset")) {
+                        obj.addProperty("preset", preset);
+                    }
+                    lastFuzzReportJson = obj;
                     if (obj.has("inputPos") && obj.get("inputPos").isJsonArray()) {
                         JsonArray arr = obj.getAsJsonArray("inputPos");
                         if (arr.size() == 3) {
@@ -2313,7 +2322,9 @@ public final class RegionEngine {
                             );
                         }
                     }
-                    onComplete.accept(obj);
+                    if (onComplete != null) {
+                        onComplete.accept(obj);
+                    }
                 } catch (Exception e) {
                     NucleationTickMod.LOGGER.error("[nucleation-tick] Failed to parse fuzz report", e);
                 }
@@ -2351,6 +2362,7 @@ public final class RegionEngine {
 
     private final AtomicBoolean evolveRunning = new AtomicBoolean(false);
     private volatile List<EvolvedBlockChange> lastEvolveChanges = List.of();
+    private volatile JsonObject lastEvolveReportJson = null;
 
     public boolean isEvolveRunning() {
         return evolveRunning.get();
@@ -2358,6 +2370,10 @@ public final class RegionEngine {
 
     public int getPendingEvolveChangeCount() {
         return lastEvolveChanges.size();
+    }
+
+    public JsonObject getLastEvolveReportJson() {
+        return lastEvolveReportJson;
     }
 
     public void startAsyncEvolve(
@@ -2421,6 +2437,10 @@ public final class RegionEngine {
                 bar.removeAllPlayers();
                 try {
                     JsonObject obj = JsonParser.parseString(finalJson).getAsJsonObject();
+                    if (!obj.has("preset")) {
+                        obj.addProperty("preset", preset);
+                    }
+                    lastEvolveReportJson = obj;
                     List<EvolvedBlockChange> parsed = new ArrayList<>();
                     if (obj.has("changedBlocks") && obj.get("changedBlocks").isJsonArray()) {
                         JsonArray arr = obj.getAsJsonArray("changedBlocks");
@@ -2436,7 +2456,9 @@ public final class RegionEngine {
                         }
                     }
                     lastEvolveChanges = List.copyOf(parsed);
-                    onComplete.accept(obj);
+                    if (onComplete != null) {
+                        onComplete.accept(obj);
+                    }
                 } catch (Exception e) {
                     NucleationTickMod.LOGGER.error("[nucleation-tick] Failed to parse evolve report", e);
                 }
