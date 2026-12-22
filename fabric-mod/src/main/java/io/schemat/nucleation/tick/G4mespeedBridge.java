@@ -230,6 +230,19 @@ public final class G4mespeedBridge {
     }
 
     /**
+     * Suppresses unsolicited global {@code ClientboundTickingStatePacket}s while
+     * a player is inside or viewing a slow-mo / normal / paused Nucleation region
+     * so their client tick timer stays locked to the region's TPS.
+     */
+    public static boolean shouldSuppressGlobalTickStatePacket(ServerPlayer player) {
+        if (isSendingRegionPacket() || player == null) {
+            return false;
+        }
+        RegionEngine region = NucleationRegionManager.findForPlayer(player);
+        return region != null && !region.isWarpActive() && (region.isPaused() || region.getRate() <= 2.0);
+    }
+
+    /**
      * Suppresses G4mespeed's global {@code GSServerTpsPacket} (20.0 TPS) and
      * global 20-TPS {@code GSServerSyncPacket} when a player is currently inside
      * a Nucleation region so their G4mespeed TPS HUD and {@code GSServerTickTimer}

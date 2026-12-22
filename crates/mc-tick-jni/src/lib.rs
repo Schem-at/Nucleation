@@ -763,6 +763,53 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeFe
     }
 }
 
+/// Enable or disable recording of executed vanilla block events for smooth client
+/// piston animations (kept disabled during fast warps for zero overhead).
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeSetRecordBlockEvents<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    enabled: jboolean,
+) {
+    if handle == 0 {
+        return;
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    engine.set_record_block_events(enabled == JNI_TRUE);
+}
+
+/// Drain recorded executed block events as packed 6-tuples:
+/// `[lx, ly, lz, block_state_id, event_id, param]`.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeDrainBlockEvents<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> JIntArray<'local> {
+    if handle == 0 {
+        return JIntArray::default();
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    let data = engine.drain_block_events();
+    match env.new_int_array(data.len() as i32) {
+        Ok(arr) => {
+            if !data.is_empty() {
+                let _ = env.set_int_array_region(&arr, 0, &data);
+            }
+            arr
+        }
+        Err(e) => {
+            throw_runtime(&mut env, &format!("new_int_array: {e}"));
+            JIntArray::default()
+        }
+    }
+}
+
 /// Spawn a wind charge / breeze wind charge entity.
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]

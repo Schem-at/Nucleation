@@ -383,6 +383,23 @@ pub enum StopReason {
     Unsupported,
 }
 
+/// A block event that executed and succeeded during [`Phase::BlockEvents`].
+///
+/// Opt-in via [`Simulation::set_record_block_events`] so interactive hosts
+/// (e.g. Fabric) can forward exact vanilla `ClientboundBlockEventPacket`s for
+/// smooth client-side piston animations at zero cost during headless / warp runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordedBlockEvent {
+    /// Block position where the event fired.
+    pub pos: Pos,
+    /// Block state at `pos` when the event was dispatched.
+    pub state: StateId,
+    /// Vanilla event ID (e.g. `0` = extend, `1` = contract, `2` = drop).
+    pub id: u8,
+    /// Vanilla event parameter (e.g. `Dir as u8`, matching MC 3D direction index).
+    pub param: u8,
+}
+
 /// One block a piston is currently carrying between two cells.
 ///
 /// The presentable view of a [`PendingMove`] that has a
@@ -703,6 +720,9 @@ pub struct Simulation {
     upd_saved: Option<Vec<crate::behaviour::UpdateRecord>>,
     /// Rich run recording, independently opt-in from the conformance log.
     timeline: Option<crate::timeline::TimelineRecorder>,
+    /// Opt-in recording of executed block events for real-time client animation sync.
+    record_block_events: bool,
+    recorded_block_events: Vec<RecordedBlockEvent>,
     /// The phase currently executing, `None` between ticks.
     phase: Option<Phase>,
     /// Whether a tick's phase walk is currently executing.
@@ -880,6 +900,8 @@ impl Simulation {
             upd_log: None,
             upd_saved: None,
             timeline: None,
+            record_block_events: false,
+            recorded_block_events: Vec::new(),
             phase: None,
             in_tick: false,
             ticking: None,
@@ -1403,6 +1425,24 @@ impl Simulation {
     /// Queue a block event for this tick's block-events phase.
     pub fn queue_event(&mut self, event: BlockEvent) {
         self.events.push(event);
+    }
+
+    /// Enable or disable recording of executed block events during
+    /// [`Phase::BlockEvents`]. Kept `false` by default for zero overhead during
+    /// headless / warp runs; interactive hosts enable it at `<= 2x` / paused to
+    /// forward vanilla `ClientboundBlockEventPacket`s for smooth piston motion.
+    pub fn set_record_block_events(&mut self, enabled: bool) {
+        self.record_block_events = enabled;
+        if !enabled {
+            self.recorded_block_events.clear();
+        }
+    }
+
+    /// Drain all executed block events recorded since the last drain.
+    pub fn drain_recorded_block_events(
+        &mut self,
+    ) -> std::vec::Drain<'_, RecordedBlockEvent> {
+        self.recorded_block_events.drain(..)
     }
 
     /// The first unsupported runtime interaction. Steps stay stopped until

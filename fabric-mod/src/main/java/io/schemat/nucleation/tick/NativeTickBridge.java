@@ -232,6 +232,15 @@ public final class NativeTickBridge {
      */
     public static native int[] nativeFetchMovingBlocks(long handle);
 
+    /** Enable/disable recording of executed block events for smooth client piston animations. */
+    public static native void nativeSetRecordBlockEvents(long handle, boolean enabled);
+
+    /**
+     * Drain recorded executed block events as packed 6-tuples:
+     * {@code [lx, ly, lz, block_state_id, event_id, param]}.
+     */
+    public static native int[] nativeDrainBlockEvents(long handle);
+
     public static native void nativeAddBodyWithPassengers(
             long handle,
             String kind,

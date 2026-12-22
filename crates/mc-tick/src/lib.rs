@@ -95,7 +95,7 @@ pub use projectiles::{vanilla_view_vector, ArrowState, VirtualPlayer, WindCharge
 pub use pos::{Bounds, Dir, Pos, ALL_DIRS};
 pub use redstone::{RedstoneNetwork, MAX_POWER};
 pub use schedule::{BlockEvent, EventQueue, ScheduledTick, TickPriority, TickQueue};
-pub use sim::{Checkpoint, MovingBlock, Simulation, StopReason};
+pub use sim::{Checkpoint, MovingBlock, RecordedBlockEvent, Simulation, StopReason};
 pub use state::{StateError, StateId, StateRegistry};
 pub use structure::{Structure, StructureError};
 pub use timeline::{

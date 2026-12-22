@@ -41,12 +41,13 @@ import net.minecraft.network.chat.ClickEvent;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.HoverEvent;
 import net.minecraft.network.chat.MutableComponent;
-import net.minecraft.network.protocol.game.ClientboundBlockEntityDataPacket;
-import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
+import net.minecraft.network.protocol.game.ClientboundBlockEventPacket;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.level.ChunkHolder;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.piston.MovingPistonBlock;
+import net.minecraft.world.level.block.piston.PistonBaseBlock;
 import net.minecraft.world.level.block.piston.PistonMovingBlockEntity;
 import net.minecraft.server.level.ServerBossEvent;
 import net.minecraft.server.level.ServerChunkCache;
@@ -257,6 +258,7 @@ public final class RegionEngine {
     private final Map<Integer, UUID> nativeEntityToUuid = new LinkedHashMap<>();
     private final Set<UUID> ownedEntityUuids = new HashSet<>();
     private final Map<BlockPos, Long> mirroredMovingPistons = new HashMap<>();
+    private boolean recordingBlockEvents = false;
     private volatile boolean hasOwnedEntities = false;
     private String sourceSnbtPath = null;
     private volatile boolean hasPlayerSensitiveBlocks = false;
@@ -2132,7 +2134,13 @@ public final class RegionEngine {
                 return;
             }
             rateAccumulator = Math.max(0.0, rateAccumulator - ticksDue);
-            stepAndFlushInline(level, ticksDue, false);
+            if (ticksDue > 1L && rate <= 2.0) {
+                for (long t = 0L; t < ticksDue; t++) {
+                    stepAndFlushInline(level, 1L, false);
+                }
+            } else {
+                stepAndFlushInline(level, ticksDue, false);
+            }
             recordTpsSample();
             checkFlushBudgetHint(level);
             refreshProbeOverlay(level);
@@ -3412,6 +3420,11 @@ public final class RegionEngine {
             boolean drainDeltas,
             boolean forceFullSync
     ) {
+        boolean wantRecord = !activeWarp && (paused || rate <= 2.0);
+        if (wantRecord != recordingBlockEvents) {
+            recordingBlockEvents = wantRecord;
+            NativeTickBridge.nativeSetRecordBlockEvents(handle, wantRecord);
+        }
         int needed = NativeTickBridge.nativeStepIntoBuffer(
                 handle, ticks, stopOnQuiescent, drainDeltas, forceFullSync, directBuf);
         if (needed > 0) {
@@ -3642,6 +3655,48 @@ public final class RegionEngine {
             });
         }
 
+        // Smooth slow-mo / normal-speed piston animations:
+        // Vanilla & G4mespeed clients create PistonMovingBlockEntity via
+        // ClientboundBlockEventPacket (MovingPistonBlock.newBlockEntity() returns null,
+        // so ClientboundBlockEntityDataPacket alone is dropped by the client unless
+        // G4mespeed's paranoidMode is enabled). Emit executed piston block events
+        // BEFORE overwriting pre-move blocks so client PistonBaseBlock.triggerEvent
+        // sees the exact pre-move blocks and smoothly glides 0.0 -> 0.5 -> 1.0!
+        boolean smoothRealtimeSync = !activeWarp && (paused || rate <= 2.0);
+        if (recordingBlockEvents) {
+            final int[][] evHolder = new int[1][];
+            withNativeLock(() -> {
+                if (handle != 0) {
+                    evHolder[0] = NativeTickBridge.nativeDrainBlockEvents(handle);
+                }
+            });
+            int[] events = evHolder[0];
+            if (!ignoreBudget && smoothRealtimeSync && events != null && events.length >= 6) {
+                ServerChunkCache evChunkSource = level.getChunkSource();
+                for (int i = 0; i + 5 < events.length; i += 6) {
+                    int wx = originX + events[i];
+                    int wy = originY + events[i + 1];
+                    int wz = originZ + events[i + 2];
+                    int stateId = events[i + 3];
+                    int eventId = events[i + 4];
+                    int param = events[i + 5];
+                    if (stateId < 0 || stateId >= paletteCache.size()) {
+                        continue;
+                    }
+                    Block block = resolveBlockState(level, stateId).getBlock();
+                    if (!(block instanceof PistonBaseBlock)) {
+                        continue;
+                    }
+                    BlockPos evPos = new BlockPos(wx, wy, wz);
+                    ClientboundBlockEventPacket evPkt =
+                            new ClientboundBlockEventPacket(evPos, block, eventId, param);
+                    for (ServerPlayer sp : evChunkSource.chunkMap.getPlayers(new ChunkPos(wx >> 4, wz >> 4), false)) {
+                        sp.connection.send(evPkt);
+                    }
+                }
+            }
+        }
+
         long budgetDeadline = (!ignoreBudget && flushBudgetMs > 0 && blockDeltaCount > 256)
                 ? (t0 + flushBudgetMs * 1_000_000L)
                 : Long.MAX_VALUE;
@@ -3650,6 +3705,7 @@ public final class RegionEngine {
         ServerChunkCache chunkSource = level.getChunkSource();
         BlockPos.MutableBlockPos wp = new BlockPos.MutableBlockPos();
         BlockPos.MutableBlockPos outsidePos = new BlockPos.MutableBlockPos();
+        Set<LevelChunk> touchedChunks = smoothRealtimeSync ? new HashSet<>(8) : null;
 
         LevelChunk cachedChunk = null;
         int cachedCx = Integer.MIN_VALUE;
@@ -3705,6 +3761,9 @@ public final class RegionEngine {
                 BlockState oldState = applyBlockStateFast(cachedChunk, wp, newState);
                 if (oldState != null && oldState != newState) {
                     chunkSource.blockChanged(wp);
+                    if (touchedChunks != null) {
+                        touchedChunks.add(cachedChunk);
+                    }
                     if (mapSyncer.hasOverlappingMaps()
                             && (oldState.getBlock() != newState.getBlock()
                                     || !oldState.getFluidState().equals(newState.getFluidState()))) {
@@ -3805,6 +3864,18 @@ public final class RegionEngine {
         // Fire outgoing boundary notifications AFTER endFlush() so isFlushing() == false
         // and any cascading vanilla redstone bus updates propagate cleanly into other regions!
         dispatchDeferredBoundaryUpdates(level);
+        // Because NucleationRegionManager.onServerTick runs in END_SERVER_TICK (after
+        // ServerLevel.tick's broadcast pass), immediately flush touched ChunkHolders in
+        // slow-mo / normal / paused mode so landed piston blocks & redstone changes
+        // arrive in the exact same packet batch as ClientboundBlockEventPacket & GSServerSyncPacket!
+        if (touchedChunks != null && !touchedChunks.isEmpty()) {
+            for (LevelChunk ch : touchedChunks) {
+                ChunkHolder holder = chunkSource.chunkMap.getUpdatingChunkIfPresent(ch.getPos().pack());
+                if (holder != null) {
+                    holder.broadcastChanges(ch);
+                }
+            }
+        }
         if (mapSyncer.hasOverlappingMaps()) {
             mapSyncer.flushDirtyPixels(level);
         }
@@ -3920,25 +3991,6 @@ public final class RegionEngine {
             ((PistonMovingBlockEntityAccessor) pmbe).nucleation$setProgressO(progress);
             if (isNew) {
                 chunk.setBlockEntity(pmbe);
-            }
-            if (isNew || syncProgressUpdates) {
-                // CRITICAL: Send ClientboundBlockUpdatePacket(MOVING_PISTON) BEFORE
-                // ClientboundBlockEntityDataPacket so the client has already created
-                // the PistonMovingBlockEntity at `wp` (ChunkHolder.broadcastChanges
-                // otherwise flushes block updates *after* this method returns).
-                ClientboundBlockUpdatePacket blkPkt = isNew
-                        ? new ClientboundBlockUpdatePacket(wp, curState)
-                        : null;
-                ClientboundBlockEntityDataPacket bePkt =
-                        ClientboundBlockEntityDataPacket.create(pmbe, BlockEntity::getUpdateTag);
-                if (bePkt != null) {
-                    for (ServerPlayer sp : chunkSource.chunkMap.getPlayers(new ChunkPos(wx >> 4, wz >> 4), false)) {
-                        if (blkPkt != null) {
-                            sp.connection.send(blkPkt);
-                        }
-                        sp.connection.send(bePkt);
-                    }
-                }
             }
             mirroredMovingPistons.put(wp, sig);
         }

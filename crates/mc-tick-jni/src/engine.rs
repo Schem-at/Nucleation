@@ -1899,6 +1899,27 @@ impl FabricRegionEngine {
         out
     }
 
+    /// Enable or disable recording of executed vanilla block events for smooth
+    /// slow-mo / normal-speed client piston animations.
+    pub fn set_record_block_events(&mut self, enabled: bool) {
+        self.sim.set_record_block_events(enabled);
+    }
+
+    /// Drain recorded executed block events as packed 6-tuples:
+    /// `[lx, ly, lz, block_state_id, event_id, param]`.
+    pub fn drain_block_events(&mut self) -> Vec<i32> {
+        let mut out = Vec::new();
+        for ev in self.sim.drain_recorded_block_events() {
+            out.push(ev.pos.x);
+            out.push(ev.pos.y);
+            out.push(ev.pos.z);
+            out.push(i32::from(ev.state.raw()));
+            out.push(i32::from(ev.id));
+            out.push(i32::from(ev.param));
+        }
+        out
+    }
+
     /// Export entity spawn specs in topological order (vehicles before riders) as
     /// `"id|kind|lx|ly|lz|yaw|vehicleId"` strings so `ServerLevel` can spawn 1:1 visual
     /// mirror entities for `/nuc load`.

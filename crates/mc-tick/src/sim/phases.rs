@@ -3255,6 +3255,14 @@ impl Simulation {
                     refused.push(event);
                 }
                 if handled {
+                    if self.record_block_events {
+                        self.recorded_block_events.push(super::RecordedBlockEvent {
+                            pos: event.pos,
+                            state,
+                            id: event.id,
+                            param: event.param,
+                        });
+                    }
                     if let (Some(timeline), Some(piston)) = (self.timeline.as_mut(), piston) {
                         timeline.pistons.push(piston);
                     }
