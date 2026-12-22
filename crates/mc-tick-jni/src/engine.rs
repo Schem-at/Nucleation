@@ -342,6 +342,7 @@ impl SparseFlushedStates {
 
 enum ActiveJit {
     Pure(Box<NativeTickGraph>),
+    #[allow(dead_code)]
     Hybrid(Box<HybridTickGraph>),
 }
 
@@ -5502,7 +5503,7 @@ mod tests {
         engine.set_visual_skip_mask(VISUAL_MAP_ONLY);
         // Overhead glass+dust at y=3,4 must NOT hide the map-opaque lamp at y=2!
         assert_eq!(
-            engine.column_top_y[1 * 3 + 1],
+            engine.column_top_y[4],
             2,
             "column_top_y must ignore MapColor.NONE glass and redstone_wire"
         );
