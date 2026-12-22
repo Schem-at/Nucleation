@@ -278,6 +278,21 @@ impl Shape {
                     s.add([l, 0, z, h, y, zz]);
                 }
             }
+            "minecraft:end_rod" | "minecraft:lightning_rod" => {
+                match axis {
+                    0 => s.add([0, 6, 6, 16, 10, 10]),
+                    1 => s.add([6, 0, 6, 10, 16, 10]),
+                    _ => s.add([6, 6, 0, 10, 10, 16]),
+                }
+            }
+            "minecraft:chain" | "minecraft:iron_chain" => {
+                let (lo, hi) = match d.get("axis") {
+                    Some("x") => ([0.0, 6.5 / 16.0, 6.5 / 16.0], [1.0, 9.5 / 16.0, 9.5 / 16.0]),
+                    Some("z") => ([6.5 / 16.0, 6.5 / 16.0, 0.0], [9.5 / 16.0, 9.5 / 16.0, 1.0]),
+                    _ => ([6.5 / 16.0, 0.0, 6.5 / 16.0], [9.5 / 16.0, 1.0, 9.5 / 16.0]),
+                };
+                s.parts.push((lo, hi));
+            }
             "minecraft:piston" | "minecraft:sticky_piston" if d.flag("extended") => {
                 s.parts
                     .push(retracting_base_box(Pos::new(0, 0, 0), facing.opposite()));

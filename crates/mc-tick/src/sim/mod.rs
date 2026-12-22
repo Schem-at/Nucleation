@@ -491,6 +491,9 @@ pub(super) struct PistonDisplaceScratch {
     /// eliminate repeated `EntityTable::get` string lookups in `refresh_bodies`.
     pub body_meta: Vec<BodyMeta>,
     pub grid_buckets: Vec<Vec<usize>>,
+    /// 1-bit-per-bucket occupancy bitset mirroring `grid_buckets` so empty
+    /// 4×4×4 cells reject in 1 L1 word load instead of touching 24B `Vec` headers.
+    pub grid_nonempty: Vec<u64>,
     pub shove_obstacles: Vec<([f64; 3], [f64; 3])>,
     pub rider_indices: Vec<usize>,
     pub grid_valid: bool,

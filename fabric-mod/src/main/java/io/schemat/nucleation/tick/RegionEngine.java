@@ -63,6 +63,7 @@ import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.monster.breeze.Breeze;
 import net.minecraft.world.entity.projectile.Projectile;
 import net.minecraft.world.entity.projectile.arrow.AbstractArrow;
+import net.minecraft.world.entity.projectile.hurtingprojectile.LargeFireball;
 import net.minecraft.world.entity.projectile.hurtingprojectile.SmallFireball;
 import net.minecraft.world.entity.projectile.hurtingprojectile.windcharge.AbstractWindCharge;
 import net.minecraft.world.entity.vehicle.boat.AbstractBoat;
@@ -789,6 +790,19 @@ public final class RegionEngine {
                     if (nid >= 0) {
                         trackedEntities.put(nid, stand.getUUID());
                         ownedUuids.add(stand.getUUID());
+                        foundOwnedEntities = true;
+                    }
+                } else if (ent instanceof LargeFireball) {
+                    int nid = NativeTickBridge.nativeAddTrackedBody(
+                            handle,
+                            "minecraft:fireball",
+                            lx, ly, lz,
+                            0.0, 0.0, 0.0,
+                            false
+                    );
+                    if (nid >= 0) {
+                        trackedEntities.put(nid, ent.getUUID());
+                        ownedUuids.add(ent.getUUID());
                         foundOwnedEntities = true;
                     }
                 } else if (ent instanceof SmallFireball) {

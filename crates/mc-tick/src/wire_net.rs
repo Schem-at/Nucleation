@@ -1126,8 +1126,10 @@ pub(crate) fn try_collapse(
         net_table.changed.resize(n, 0);
     }
     {
-        let (states, dirty_pages) = ctx.world.raw_states_and_dirty_wire_mut();
+        let (states, dirty_pages, power_chunks, min_pos, pcx, pc_layer) =
+            ctx.world.raw_states_and_dirty_wire_mut();
         let track_dirty = !dirty_pages.is_empty();
+        let track_power = !power_chunks.is_empty();
         for (i, cell) in net.cells.iter().enumerate() {
             let old_state = states[cell.world_idx];
             let old_p = ((info[old_state.raw() as usize] >> SHIFT_LEVEL) & 15) as u8;
@@ -1135,6 +1137,17 @@ pub(crate) fn try_collapse(
             if new_p != old_p {
                 let new_state = rules.wire_state_by_code(new_p, cell.shape_code);
                 states[cell.world_idx] = new_state;
+                if track_power && (old_p == 0) != (new_p == 0) {
+                    let cx = ((cell.pos.x - min_pos.x) as usize) >> 2;
+                    let cy = ((cell.pos.y - min_pos.y) as usize) >> 2;
+                    let cz = ((cell.pos.z - min_pos.z) as usize) >> 2;
+                    let pidx = cy * pc_layer + cz * pcx + cx;
+                    if new_p != 0 {
+                        power_chunks[pidx] += 1;
+                    } else {
+                        power_chunks[pidx] -= 1;
+                    }
+                }
                 if track_dirty {
                     dirty_pages[cell.world_idx >> 14] |= 1u64 << ((cell.world_idx >> 8) & 63);
                 }

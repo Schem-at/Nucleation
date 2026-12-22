@@ -526,6 +526,9 @@ impl VanillaRules {
         if !self.power_info.is_empty() {
             let pinfo = self.power_info_slice();
             let rules_ptr = pinfo.as_ptr() as usize;
+            if world.no_power_near_interior(rules_ptr, pos, 2) {
+                return Some(0);
+            }
             let base = reader.base;
             if let Some(cached) = world.memo_block_signal_get(rules_ptr, base) {
                 return Some(cached);
@@ -967,6 +970,9 @@ impl crate::wire::WireWorld for VanillaRules {
         if !self.power_info.is_empty() {
             let pinfo = self.power_info_slice();
             if let Some(reader) = world.local_reader(pos) {
+                if world.no_power_near_interior(pinfo.as_ptr() as usize, pos, 2) {
+                    return 0;
+                }
                 let states = reader.states;
                 let base = reader.base;
                 let row = reader.row;
@@ -1785,6 +1791,10 @@ impl PowerSource for VanillaRules {
         if !self.power_info.is_empty() {
             if let Some(reader) = world.piston_reader(pos) {
                 let pinfo = self.power_info_slice();
+                let rules_ptr = pinfo.as_ptr() as usize;
+                if world.no_power_near_interior(rules_ptr, pos, 3) {
+                    return false;
+                }
                 let base = reader.base;
                 let states = reader.states;
                 let row = reader.row;
@@ -1877,7 +1887,6 @@ impl PowerSource for VanillaRules {
                 if or_all & INFO_CONDUCTOR == 0 {
                     return false;
                 }
-                let rules_ptr = pinfo.as_ptr() as usize;
                 if let Some(cached) = world.memo_piston_get(rules_ptr, base, facing) {
                     return cached;
                 }
@@ -1950,6 +1959,10 @@ impl PowerSource for VanillaRules {
         if !self.power_info.is_empty() {
             if let Some(reader) = world.local_reader(pos) {
                 let pinfo = self.power_info_slice();
+                let rules_ptr = pinfo.as_ptr() as usize;
+                if world.no_power_near_interior(rules_ptr, pos, 2) {
+                    return false;
+                }
                 let base = reader.base;
                 let states = reader.states;
                 let row = reader.row;
@@ -2001,7 +2014,6 @@ impl PowerSource for VanillaRules {
                 if or_all & INFO_CONDUCTOR == 0 {
                     return false;
                 }
-                let rules_ptr = pinfo.as_ptr() as usize;
                 if let Some(cached) = world.memo_neighbor_signal_get(rules_ptr, base) {
                     return cached;
                 }
@@ -2056,6 +2068,9 @@ impl PowerSource for VanillaRules {
         if !self.power_info.is_empty() {
             let pinfo = self.power_info_slice();
             if let Some(reader) = world.local_reader(pos) {
+                if world.no_power_near_interior(pinfo.as_ptr() as usize, pos, 2) {
+                    return false;
+                }
                 let states = reader.states;
                 let base = reader.base;
                 let info = pinfo.get(states[base].raw() as usize).copied().unwrap_or(0);

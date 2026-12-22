@@ -237,6 +237,44 @@ fn main() {
         }
     }
     let elapsed = t_sim.elapsed();
+    if std::env::var_os("USS_FB_DEBUG").is_some() {
+        let mut by_delta = std::collections::BTreeMap::<i32, usize>::new();
+        let mut min_dx = f64::INFINITY;
+        let mut max_dx = f64::NEG_INFINITY;
+        let mut init_xs: Vec<(usize, [f64; 3])> = Vec::new();
+        for ent in &structure.entities {
+            if let mc_tick::structure::SpawnedEntity::Body(b) = ent {
+                init_xs.push((init_xs.len(), b.pos));
+            }
+        }
+        let mut stuck = Vec::new();
+        for (idx, body) in sim.bodies().iter().enumerate() {
+            if let Some(p) = sim.live_body_position(body) {
+                let ix = init_xs.get(idx).map(|x| x.1).unwrap_or(p);
+                let dx = p[0] - ix[0];
+                min_dx = min_dx.min(dx);
+                max_dx = max_dx.max(dx);
+                *by_delta.entry(dx.round() as i32).or_default() += 1;
+                if dx > -1.0 {
+                    stuck.push((idx, ix, p));
+                }
+            }
+        }
+        println!("\n=== FIREBALL DELTAS (min_dx={min_dx:.2}, max_dx={max_dx:.2}) ===");
+        for (d, c) in &by_delta {
+            println!("  dx≈{d:+3}: {c} fireballs");
+        }
+        if !stuck.is_empty() {
+            println!("  Stuck samples (dx > -1.0):");
+            let mut seen = std::collections::HashSet::new();
+            for (_, ix, p) in &stuck {
+                let k = (ix[0].round() as i32, ix[1].round() as i32, ix[2].round() as i32);
+                if seen.insert(k) {
+                    println!("    start={ix:?} -> now={p:?}");
+                }
+            }
+        }
+    }
     let ran = tick_times_us.len();
     let tps = (ran as f64) / elapsed.as_secs_f64();
     let (after_min_x, after_max_x, after_com_x, after_cnt) = ship_stats(&sim, &structure);

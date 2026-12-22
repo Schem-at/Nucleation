@@ -15,14 +15,14 @@ use crate::pos::{Pos, PosBuildHasher};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Compact L1-resident spatial bitset of `Pos` using 8x8x8 subchunks (`[u64; 8]`
-/// = 64 bytes = 1 cache line each) with a 64-slot direct-mapped packed-key cache.
+/// = 64 bytes = 1 cache line each) with a 256-slot direct-mapped packed-key cache.
 /// Eliminates per-position hash-table churn and cross-chunk ping-pong in `TickQueue`.
 #[derive(Debug, Clone)]
 struct PendingPosSet {
     chunks: Vec<[u64; 8]>,
     chunk_map: HashMap<u64, u32, PosBuildHasher>,
-    cache_keys: [u64; 64],
-    cache_idx: [u32; 64],
+    cache_keys: [u64; 256],
+    cache_idx: [u32; 256],
     len: usize,
 }
 
@@ -33,8 +33,8 @@ impl Default for PendingPosSet {
         Self {
             chunks: Vec::new(),
             chunk_map: HashMap::with_hasher(PosBuildHasher),
-            cache_keys: [EMPTY_CHUNK_KEY; 64],
-            cache_idx: [u32::MAX; 64],
+            cache_keys: [EMPTY_CHUNK_KEY; 256],
+            cache_idx: [u32::MAX; 256],
             len: 0,
         }
     }
@@ -42,7 +42,7 @@ impl Default for PendingPosSet {
 
 impl PendingPosSet {
     #[inline(always)]
-    fn split(pos: Pos) -> (u64, usize, usize, u64) {
+    fn split(pos: Pos) -> (u64, usize, usize, usize) {
         let kx = (pos.x >> 3) as u32;
         let ky = (pos.y >> 3) as u32;
         let kz = (pos.z >> 3) as u32;
@@ -51,10 +51,10 @@ impl PendingPosSet {
         let key = (u64::from(kx & 0x1F_FFFF) << 42)
             | (u64::from(ky & 0x1F_FFFF) << 21)
             | u64::from(kz & 0x1F_FFFF);
-        let slot = ((kx ^ ky.wrapping_mul(11) ^ kz.wrapping_mul(29)) & 63) as usize;
+        let slot = ((kx ^ ky.wrapping_mul(11) ^ kz.wrapping_mul(29)) & 255) as usize;
         let word = (pos.y & 7) as usize;
-        let bit = 1u64 << (((pos.z & 7) << 3) | (pos.x & 7));
-        (key, slot, word, bit)
+        let bit_idx = (((pos.z & 7) << 3) | (pos.x & 7)) as usize;
+        (key, slot, word, bit_idx)
     }
 
     #[inline(always)]
@@ -67,9 +67,12 @@ impl PendingPosSet {
         self.len
     }
 
+    /// Insert `pos` and return its packed direct bit-handle `(chunk_idx << 9) | (word << 6) | bit_idx`
+    /// if newly inserted, or `None` if already present.
     #[inline]
-    fn insert(&mut self, pos: Pos) -> bool {
-        let (key, cslot, word, bit) = Self::split(pos);
+    fn insert_handle(&mut self, pos: Pos) -> Option<u64> {
+        let (key, cslot, word, bit_idx) = Self::split(pos);
+        let bit = 1u64 << bit_idx;
         let idx = if self.cache_keys[cslot] == key {
             self.cache_idx[cslot] as usize
         } else {
@@ -88,11 +91,25 @@ impl PendingPosSet {
         };
         let slot = &mut self.chunks[idx][word];
         if *slot & bit != 0 {
-            return false;
+            return None;
         }
         *slot |= bit;
         self.len += 1;
-        true
+        Some(((idx as u64) << 9) | ((word as u64) << 6) | (bit_idx as u64))
+    }
+
+    #[inline]
+    fn remove_handles(&mut self, handles: &[u64]) {
+        for &h in handles {
+            let idx = (h >> 9) as usize;
+            let word = ((h >> 6) & 7) as usize;
+            let bit = 1u64 << (h & 63);
+            let slot = &mut self.chunks[idx][word];
+            if *slot & bit != 0 {
+                *slot &= !bit;
+                self.len -= 1;
+            }
+        }
     }
 
     #[inline]
@@ -100,7 +117,8 @@ impl PendingPosSet {
         if self.len == 0 {
             return false;
         }
-        let (key, cslot, word, bit) = Self::split(pos);
+        let (key, cslot, word, bit_idx) = Self::split(pos);
+        let bit = 1u64 << bit_idx;
         let idx = if self.cache_keys[cslot] == key {
             self.cache_idx[cslot] as usize
         } else if let Some(&i) = self.chunk_map.get(&key) {
@@ -116,7 +134,8 @@ impl PendingPosSet {
         if self.len == 0 {
             return false;
         }
-        let (key, cslot, word, bit) = Self::split(pos);
+        let (key, cslot, word, bit_idx) = Self::split(pos);
+        let bit = 1u64 << bit_idx;
         let idx = if self.cache_keys[cslot] == key {
             self.cache_idx[cslot] as usize
         } else if let Some(&i) = self.chunk_map.get(&key) {
@@ -147,8 +166,8 @@ impl PendingPosSet {
         if self.chunks.len() > 256 {
             self.chunks.clear();
             self.chunk_map.clear();
-            self.cache_keys = [EMPTY_CHUNK_KEY; 64];
-            self.cache_idx = [u32::MAX; 64];
+            self.cache_keys = [EMPTY_CHUNK_KEY; 256];
+            self.cache_idx = [u32::MAX; 256];
         }
     }
 }
@@ -205,6 +224,9 @@ const RUNNING_SET_THRESHOLD: usize = 8;
 /// or slot collisions, plus fast-hashed dedup/running membership sets.
 pub struct TickQueue {
     ring: Box<[(u64, Vec<ScheduledTick>); RING_SLOTS]>,
+    /// Direct `PendingPosSet` bit handles parallel to `ring[slot].1` so
+    /// `drain_due_into` clears membership bits in O(1) without hash lookups.
+    ring_handles: Box<[Vec<u64>; RING_SLOTS]>,
     ring_mask: u64,
     /// Bit `slot` is set when any entry in `ring[slot]` has `priority != Normal`
     /// (allowing `drain_due_into` to skip sorting uniform-priority single-slot drains).
@@ -223,6 +245,7 @@ impl Default for TickQueue {
     fn default() -> Self {
         Self {
             ring: Box::new(std::array::from_fn(|_| (0u64, Vec::new()))),
+            ring_handles: Box::new(std::array::from_fn(|_| Vec::new())),
             ring_mask: 0,
             ring_needs_sort: 0,
             overflow: BTreeMap::new(),
@@ -238,14 +261,18 @@ impl Clone for TickQueue {
     fn clone(&self) -> Self {
         let mut ring: Box<[(u64, Vec<ScheduledTick>); RING_SLOTS]> =
             Box::new(std::array::from_fn(|_| (0u64, Vec::new())));
+        let mut ring_handles: Box<[Vec<u64>; RING_SLOTS]> =
+            Box::new(std::array::from_fn(|_| Vec::new()));
         let mut mask = self.ring_mask;
         while mask != 0 {
             let i = mask.trailing_zeros() as usize;
             mask &= mask - 1;
             ring[i] = self.ring[i].clone();
+            ring_handles[i] = self.ring_handles[i].clone();
         }
         Self {
             ring,
+            ring_handles,
             ring_mask: self.ring_mask,
             ring_needs_sort: self.ring_needs_sort,
             overflow: self.overflow.clone(),
@@ -366,6 +393,7 @@ impl TickQueue {
             let i = mask.trailing_zeros() as usize;
             mask &= mask - 1;
             self.ring[i].1.clear();
+            self.ring_handles[i].clear();
         }
         self.ring_mask = 0;
         self.ring_needs_sort = 0;
@@ -402,9 +430,9 @@ impl TickQueue {
     /// Schedule a tick at `pos` to fire `delay` ticks after `now`.
     #[inline]
     pub fn schedule(&mut self, pos: Pos, now: u64, delay: u64, priority: TickPriority) {
-        if !self.pending_set.insert(pos) {
+        let Some(handle) = self.pending_set.insert_handle(pos) else {
             return;
-        }
+        };
         let target = now.saturating_add(delay);
         let entry = ScheduledTick {
             pos,
@@ -418,11 +446,16 @@ impl TickQueue {
         if self.ring_mask & bit == 0 {
             self.ring[slot].0 = target;
             self.ring[slot].1.push(entry);
+            self.ring_handles[slot].clear();
+            self.ring_handles[slot].push(handle);
             self.ring_mask |= bit;
             if priority != TickPriority::Normal {
                 self.ring_needs_sort |= bit;
             }
         } else if self.ring[slot].0 == target {
+            if self.ring_handles[slot].len() == self.ring[slot].1.len() {
+                self.ring_handles[slot].push(handle);
+            }
             self.ring[slot].1.push(entry);
             if priority != TickPriority::Normal {
                 self.ring_needs_sort |= bit;
@@ -520,11 +553,17 @@ impl TickQueue {
                 }
                 buckets_drained += 1;
                 let list = &mut self.ring[slot].1;
+                let handles = &mut self.ring_handles[slot];
                 if self.ring_mask != 0 || !self.overflow.is_empty() {
-                    for entry in list.iter() {
-                        self.pending_set.remove(entry.pos);
+                    if handles.len() == list.len() {
+                        self.pending_set.remove_handles(handles);
+                    } else {
+                        for entry in list.iter() {
+                            self.pending_set.remove(entry.pos);
+                        }
                     }
                 }
+                handles.clear();
                 if out.is_empty() {
                     std::mem::swap(out, list);
                 } else {
@@ -596,10 +635,15 @@ impl TickQueue {
             let slot = mask.trailing_zeros() as usize;
             mask &= mask - 1;
             let list = &mut self.ring[slot].1;
+            let handles = &mut self.ring_handles[slot];
+            let has_handles = handles.len() == list.len();
             let mut i = 0;
             while i < list.len() {
                 if pred(list[i].pos) {
                     let entry = list.remove(i);
+                    if has_handles {
+                        handles.remove(i);
+                    }
                     self.pending_set.remove(entry.pos);
                     extracted.push(entry);
                 } else {
@@ -607,6 +651,7 @@ impl TickQueue {
                 }
             }
             if list.is_empty() {
+                handles.clear();
                 self.ring_mask &= !(1u64 << slot);
             }
         }
@@ -672,6 +717,7 @@ impl TickQueue {
             let slot = mask.trailing_zeros() as usize;
             mask &= mask - 1;
             self.ring[slot].1.clear();
+            self.ring_handles[slot].clear();
         }
         self.ring_mask = 0;
         self.ring_needs_sort = 0;

@@ -162,6 +162,18 @@ pub struct World {
     moves_index: std::collections::HashMap<Pos, u32, crate::pos::PosBuildHasher>,
     moves_indexed_len: usize,
     moves_has_dup_pos: bool,
+    /// Small `(pos, facing, state_gen)` cache for resolved extend push plans so
+    /// `Piston::on_block_event` reuses the exact plan computed in `on_neighbor_changed`
+    /// whenever no block mutated in between.
+    push_plan_cache: Vec<(Pos, Dir, u64, crate::piston::SmallPushPlan)>,
+    /// 4×4×4 subchunk counts of power-emitting blocks (`INFO_POWERED | INFO_LIT_WIRE`)
+    /// keyed by `VanillaRules::power_info_slice().as_ptr() as usize`, enabling
+    /// O(1) L1-resident rejection of unpowered piston/neighbor queries.
+    power_rules_ptr: usize,
+    power_emit_mask: Vec<u8>,
+    power_chunks: Vec<u8>,
+    power_chunk_x: usize,
+    power_chunk_layer: usize,
 }
 
 impl PartialEq for World {
@@ -254,7 +266,169 @@ impl World {
             moves_index: std::collections::HashMap::with_hasher(crate::pos::PosBuildHasher),
             moves_indexed_len: usize::MAX,
             moves_has_dup_pos: false,
+            push_plan_cache: Vec::new(),
+            power_rules_ptr: 0,
+            power_emit_mask: Vec::new(),
+            power_chunks: Vec::new(),
+            power_chunk_x: 0,
+            power_chunk_layer: 0,
         }
+    }
+
+    /// Ensure 8×8×8 subchunk power-source counts are initialized for `rules_ptr`.
+    /// O(1) pointer check on every tick after first init.
+    #[inline]
+    pub(crate) fn ensure_power_chunks(&mut self, rules_ptr: usize, mask: &[u8]) {
+        if rules_ptr == 0 || mask.is_empty() {
+            return;
+        }
+        if self.power_rules_ptr == rules_ptr && !self.power_chunks.is_empty() {
+            return;
+        }
+        self.power_rules_ptr = rules_ptr;
+        self.power_emit_mask.clear();
+        self.power_emit_mask.extend_from_slice(mask);
+        self.rebuild_power_chunks();
+    }
+
+    fn rebuild_power_chunks(&mut self) {
+        let sx = self.size[0] as usize;
+        let sy = self.size[1] as usize;
+        let sz = self.size[2] as usize;
+        let pcx = (sx + 3) >> 2;
+        let pcy = (sy + 3) >> 2;
+        let pcz = (sz + 3) >> 2;
+        let pc_layer = pcx * pcz;
+        self.power_chunk_x = pcx;
+        self.power_chunk_layer = pc_layer;
+        self.power_chunks.clear();
+        self.power_chunks.resize(pcy * pc_layer, 0);
+        let mask = &self.power_emit_mask;
+        let layer_stride = self.layer_stride;
+        for y in 0..sy {
+            let y_base = y * layer_stride;
+            let cy_base = (y >> 2) * pc_layer;
+            for z in 0..sz {
+                let row_start = y_base + z * sx;
+                let cz_base = cy_base + (z >> 2) * pcx;
+                let row = &self.states[row_start..row_start + sx];
+                for (x, &st) in row.iter().enumerate() {
+                    if st != StateId::AIR
+                        && mask.get(st.raw() as usize).copied().unwrap_or(0) != 0
+                    {
+                        self.power_chunks[cz_base + (x >> 2)] += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn update_power_chunk(&mut self, pos: Pos, previous: StateId, state: StateId) {
+        if self.power_chunks.is_empty() {
+            return;
+        }
+        let was_p = self
+            .power_emit_mask
+            .get(previous.raw() as usize)
+            .copied()
+            .unwrap_or(0);
+        let is_p = self
+            .power_emit_mask
+            .get(state.raw() as usize)
+            .copied()
+            .unwrap_or(0);
+        if was_p == is_p {
+            return;
+        }
+        let cx = ((pos.x - self.bounds.min.x) as usize) >> 2;
+        let cy = ((pos.y - self.bounds.min.y) as usize) >> 2;
+        let cz = ((pos.z - self.bounds.min.z) as usize) >> 2;
+        let idx = cy * self.power_chunk_layer + cz * self.power_chunk_x + cx;
+        if is_p != 0 {
+            self.power_chunks[idx] += 1;
+        } else {
+            self.power_chunks[idx] -= 1;
+        }
+    }
+
+    /// Return `true` when every 4×4×4 subchunk overlapping
+    /// `[pos.x-2..=pos.x+2, pos.y-2..=pos.y+max_dy, pos.z-2..=pos.z+2]`
+    /// contains zero power-emitting blocks (`INFO_POWERED | INFO_LIT_WIRE`).
+    /// Caller must have already verified the box lies inside `self.bounds`
+    /// (e.g. via `piston_reader` for `max_dy = 3` or `local_reader` for `max_dy = 2`).
+    #[inline(always)]
+    pub(crate) fn no_power_near_interior(
+        &self,
+        rules_ptr: usize,
+        pos: Pos,
+        max_dy: usize,
+    ) -> bool {
+        if self.power_rules_ptr != rules_ptr || self.power_chunks.is_empty() {
+            return false;
+        }
+        let rx = (pos.x - self.bounds.min.x) as usize;
+        let ry = (pos.y - self.bounds.min.y) as usize;
+        let rz = (pos.z - self.bounds.min.z) as usize;
+        let cx0 = (rx - 2) >> 2;
+        let cx1 = (rx + 2) >> 2;
+        let cy0 = (ry - 2) >> 2;
+        let cy1 = (ry + max_dy) >> 2;
+        let cz0 = (rz - 2) >> 2;
+        let cz1 = (rz + 2) >> 2;
+        let pcx = self.power_chunk_x;
+        let pc_layer = self.power_chunk_layer;
+        for cy in cy0..=cy1 {
+            let cy_base = cy * pc_layer;
+            for cz in cz0..=cz1 {
+                let cz_base = cy_base + cz * pcx;
+                for cx in cx0..=cx1 {
+                    if self.power_chunks[cz_base + cx] != 0 {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Cache a resolved `TRIGGER_EXTEND` push plan stamped with the current `state_gen`.
+    #[inline]
+    pub(crate) fn cache_push_plan(
+        &mut self,
+        pos: Pos,
+        facing: Dir,
+        plan: crate::piston::SmallPushPlan,
+    ) {
+        let gen = self.state_gen;
+        if let Some(slot) = self
+            .push_plan_cache
+            .iter_mut()
+            .find(|(p, f, _, _)| *p == pos && *f == facing)
+        {
+            slot.2 = gen;
+            slot.3 = plan;
+            return;
+        }
+        if self.push_plan_cache.len() >= 16 {
+            self.push_plan_cache.clear();
+        }
+        self.push_plan_cache.push((pos, facing, gen, plan));
+    }
+
+    /// Take a cached `TRIGGER_EXTEND` push plan if `state_gen` is unchanged.
+    #[inline]
+    pub(crate) fn take_cached_push_plan(
+        &mut self,
+        pos: Pos,
+        facing: Dir,
+    ) -> Option<crate::piston::SmallPushPlan> {
+        let gen = self.state_gen;
+        let idx = self
+            .push_plan_cache
+            .iter()
+            .position(|(p, f, g, _)| *p == pos && *f == facing && *g == gen)?;
+        Some(self.push_plan_cache.swap_remove(idx).3)
     }
 
     #[inline]
@@ -913,10 +1087,53 @@ impl World {
                 }
             }
         }
+        let old_pcx = self.power_chunk_x;
+        let old_pc_layer = self.power_chunk_layer;
+        let old_pcy = if old_pc_layer > 0 {
+            self.power_chunks.len() / old_pc_layer
+        } else {
+            0
+        };
+        let old_pcz = if old_pcx > 0 {
+            old_pc_layer / old_pcx
+        } else {
+            0
+        };
         self.size = [x, y, z];
         self.layer_stride = new_layer;
         self.bounds = grown;
         self.states = states;
+        if self.power_rules_ptr != 0 {
+            if !self.power_chunks.is_empty()
+                && (dx_off & 3) == 0
+                && (dy_off & 3) == 0
+                && (dz_off & 3) == 0
+            {
+                let new_pcx = ((x as usize) + 3) >> 2;
+                let new_pcy = ((y as usize) + 3) >> 2;
+                let new_pcz = ((z as usize) + 3) >> 2;
+                let new_pc_layer = new_pcx * new_pcz;
+                let mut new_pc = vec![0u8; new_pcy * new_pc_layer];
+                let cdx = dx_off >> 2;
+                let cdy = dy_off >> 2;
+                let cdz = dz_off >> 2;
+                for ocy in 0..old_pcy {
+                    let src_y = ocy * old_pc_layer;
+                    let dst_y = (cdy + ocy) * new_pc_layer;
+                    for ocz in 0..old_pcz {
+                        let src = src_y + ocz * old_pcx;
+                        let dst = dst_y + (cdz + ocz) * new_pcx + cdx;
+                        new_pc[dst..dst + old_pcx]
+                            .copy_from_slice(&self.power_chunks[src..src + old_pcx]);
+                    }
+                }
+                self.power_chunk_x = new_pcx;
+                self.power_chunk_layer = new_pc_layer;
+                self.power_chunks = new_pc;
+            } else {
+                self.rebuild_power_chunks();
+            }
+        }
         if !self.dirty_pages.is_empty() {
             let pages = (self.states.len() + 255) >> 8;
             let words = (pages + 63) >> 6;
@@ -1115,6 +1332,7 @@ impl World {
         let previous = self.states[index];
         self.states[index] = state;
         if previous != state {
+            self.update_power_chunk(pos, previous, state);
             if self.hybrid_tracking {
                 self.hybrid_changed_blocks.push((pos, previous, state));
             }
@@ -1142,6 +1360,7 @@ impl World {
                 return None;
             }
             self.states[index] = state;
+            self.update_power_chunk(pos, previous, state);
             if self.hybrid_tracking {
                 self.hybrid_changed_blocks.push((pos, previous, state));
             }
@@ -1164,6 +1383,7 @@ impl World {
             return None;
         }
         self.states[index] = state;
+        self.update_power_chunk(pos, previous, state);
         if self.hybrid_tracking {
             self.hybrid_changed_blocks.push((pos, previous, state));
         }
@@ -1189,6 +1409,7 @@ impl World {
             return None;
         }
         self.states[index] = state;
+        self.update_power_chunk(pos, previous, state);
         if self.hybrid_tracking {
             self.hybrid_changed_blocks.push((pos, previous, state));
         }
@@ -1298,15 +1519,27 @@ impl World {
     pub(crate) fn raw_states_and_dirty_mut(&mut self) -> (&mut [StateId], &mut [u64], &mut Vec<Pos>) {
         self.bump_gen();
         self.entity_block_gen = self.entity_block_gen.wrapping_add(1);
+        self.power_chunks.clear();
+        self.power_rules_ptr = 0;
         (&mut self.states, &mut self.dirty_pages, &mut self.dirty_comparators)
     }
 
-    /// Mutable access to raw states and dirty page bitmap for wire power-only
-    /// updates. Caller must call `bump_state_gen()` if any cell actually changes.
+    /// Mutable access to raw states, dirty page bitmap, and 4×4×4 power-chunk
+    /// counts for wire power-only updates. Caller must call `bump_state_gen()`
+    /// if any cell actually changes.
     #[cfg(feature = "live-wire-plans")]
     #[inline]
-    pub(crate) fn raw_states_and_dirty_wire_mut(&mut self) -> (&mut [StateId], &mut [u64]) {
-        (&mut self.states, &mut self.dirty_pages)
+    pub(crate) fn raw_states_and_dirty_wire_mut(
+        &mut self,
+    ) -> (&mut [StateId], &mut [u64], &mut [u8], Pos, usize, usize) {
+        (
+            &mut self.states,
+            &mut self.dirty_pages,
+            &mut self.power_chunks,
+            self.bounds.min,
+            self.power_chunk_x,
+            self.power_chunk_layer,
+        )
     }
 
     #[cfg(feature = "live-wire-plans")]

@@ -1745,6 +1745,9 @@ impl Simulation {
                 for b in &mut scratch.grid_buckets[..num_buckets] {
                     b.clear();
                 }
+                let words = (num_buckets + 63) >> 6;
+                scratch.grid_nonempty.clear();
+                scratch.grid_nonempty.resize(words, 0);
                 for (index, pos) in scratch.body_pos_cache.iter().enumerate() {
                     if !pos[0].is_nan() {
                         let bx = (((pos[0].floor() as i32) >> 2) - grid_min_bx)
@@ -1756,6 +1759,7 @@ impl Simulation {
                         let b = (bx * grid_ny + by) * grid_nz + bz;
                         scratch.body_bucket[index] = b as u32;
                         scratch.grid_buckets[b].push(index);
+                        scratch.grid_nonempty[b >> 6] |= 1u64 << (b & 63);
                     }
                 }
                 scratch.grid_valid = true;
@@ -1785,6 +1789,103 @@ impl Simulation {
             Body(usize),
             Tnt(usize),
         }
+        // Per-tick tight envelopes across carts, TNTs, and all bodies so
+        // distant piston sweeps reject in ~2 ns before scanning any entity list.
+        let initial_carts_len = self.minecarts.len();
+        let initial_tnts_len = self.tnts.len();
+        let mut carts_min = [f64::INFINITY; 3];
+        let mut carts_max = [f64::NEG_INFINITY; 3];
+        let mut has_carts = false;
+        for cart in &self.minecarts {
+            if !cart.removed {
+                has_carts = true;
+                for a in 0..3 {
+                    carts_min[a] = carts_min[a].min(cart.pos[a]);
+                    carts_max[a] = carts_max[a].max(cart.pos[a]);
+                }
+            }
+        }
+        let mut tnts_min = [f64::INFINITY; 3];
+        let mut tnts_max = [f64::NEG_INFINITY; 3];
+        let mut has_tnts = false;
+        for tnt in &self.tnts {
+            if !tnt.removed {
+                has_tnts = true;
+                for a in 0..3 {
+                    tnts_min[a] = tnts_min[a].min(tnt.pos[a]);
+                    tnts_max[a] = tnts_max[a].max(tnt.pos[a]);
+                }
+            }
+        }
+        let mut all_min = [f64::INFINITY; 3];
+        let mut all_max = [f64::NEG_INFINITY; 3];
+        if has_carts {
+            for a in 0..3 {
+                all_min[a] = all_min[a].min(carts_min[a]);
+                all_max[a] = all_max[a].max(carts_max[a]);
+            }
+        }
+        if has_tnts {
+            for a in 0..3 {
+                all_min[a] = all_min[a].min(tnts_min[a]);
+                all_max[a] = all_max[a].max(tnts_max[a]);
+            }
+        }
+        let mut has_bodies_in_env = false;
+        if use_body_grid {
+            if env_min[0] <= env_max[0] {
+                has_bodies_in_env = true;
+                for a in 0..3 {
+                    all_min[a] = all_min[a].min(env_min[a]);
+                    all_max[a] = all_max[a].max(env_max[a]);
+                }
+            }
+            for &index in &scratch.rider_indices {
+                if let Some(pos) = self.body_position(&self.bodies[index]) {
+                    has_bodies_in_env = true;
+                    for a in 0..3 {
+                        all_min[a] = all_min[a].min(pos[a]);
+                        all_max[a] = all_max[a].max(pos[a]);
+                    }
+                }
+            }
+        } else {
+            for body in &self.bodies {
+                if let Some(pos) = self.body_position(body) {
+                    has_bodies_in_env = true;
+                    for a in 0..3 {
+                        all_min[a] = all_min[a].min(pos[a]);
+                        all_max[a] = all_max[a].max(pos[a]);
+                    }
+                }
+            }
+        }
+        let all_xz_lo = if use_body_grid {
+            margin_xz_lo.max(2.0)
+        } else {
+            2.0
+        };
+        let all_xz_hi = if use_body_grid {
+            margin_xz_hi.max(3.0)
+        } else {
+            3.0
+        };
+        let all_y_lo = if use_body_grid {
+            margin_y_lo.max(4.5)
+        } else {
+            4.5
+        };
+        let all_y_hi = if use_body_grid {
+            margin_y_hi.max(3.0)
+        } else {
+            3.0
+        };
+        let has_powder = !self.item_entities.powder.is_empty();
+        if !has_powder && !has_carts && !has_tnts && !has_bodies_in_env {
+            self.piston_displace_scratch = scratch;
+            self.notify_piston_probes();
+            return;
+        }
         let sweep_count = scratch.sweeps.len();
         for sweep_idx in 0..sweep_count {
             let (shover, destination, sweep, progress, source_piston, state) =
@@ -1792,9 +1893,32 @@ impl Simulation {
             if use_body_grid && self.bodies.len() != initial_bodies_len {
                 use_body_grid = false;
             }
+            if self.bodies.len() != initial_bodies_len
+                || self.minecarts.len() != initial_carts_len
+                || self.tnts.len() != initial_tnts_len
+            {
+                all_min = [f64::NEG_INFINITY; 3];
+                all_max = [f64::INFINITY; 3];
+                carts_min = [f64::NEG_INFINITY; 3];
+                carts_max = [f64::INFINITY; 3];
+                tnts_min = [f64::NEG_INFINITY; 3];
+                tnts_max = [f64::INFINITY; 3];
+                has_carts = !self.minecarts.is_empty();
+                has_tnts = !self.tnts.is_empty();
+            }
             let fx = f64::from(destination.x);
             let fy = f64::from(destination.y);
             let fz = f64::from(destination.z);
+            if !has_powder
+                && (fx + all_xz_hi < all_min[0]
+                    || fx - all_xz_lo > all_max[0]
+                    || fy + all_y_hi < all_min[1]
+                    || fy - all_y_lo > all_max[1]
+                    || fz + all_xz_hi < all_min[2]
+                    || fz - all_xz_lo > all_max[2])
+            {
+                continue;
+            }
             let mut shape_built = false;
             if !self.item_entities.powder.is_empty() {
                 let parts = (!self.shapes.is_empty()).then(|| self.carried_shape(state));
@@ -1822,17 +1946,26 @@ impl Simulation {
             }
             // Carts first, followed by the other bodies including riders.
             slots.clear();
-            for index in 0..self.minecarts.len() {
-                if !self.minecarts[index].removed {
-                    let pos = self.minecarts[index].pos;
-                    if pos[0] >= fx - 2.0
-                        && pos[0] <= fx + 3.0
-                        && pos[2] >= fz - 2.0
-                        && pos[2] <= fz + 3.0
-                        && pos[1] >= fy - 2.5
-                        && pos[1] <= fy + 3.0
-                    {
-                        slots.push(Slot::Cart(index));
+            let carts_near = has_carts
+                && fx + 3.0 >= carts_min[0]
+                && fx - 2.0 <= carts_max[0]
+                && fy + 3.0 >= carts_min[1]
+                && fy - 2.5 <= carts_max[1]
+                && fz + 3.0 >= carts_min[2]
+                && fz - 2.0 <= carts_max[2];
+            if carts_near {
+                for index in 0..self.minecarts.len() {
+                    if !self.minecarts[index].removed {
+                        let pos = self.minecarts[index].pos;
+                        if pos[0] >= fx - 2.0
+                            && pos[0] <= fx + 3.0
+                            && pos[2] >= fz - 2.0
+                            && pos[2] <= fz + 3.0
+                            && pos[1] >= fy - 2.5
+                            && pos[1] <= fy + 3.0
+                        {
+                            slots.push(Slot::Cart(index));
+                        }
                     }
                 }
             }
@@ -1868,10 +2001,11 @@ impl Simulation {
                         for by in by0..=by1 {
                             let xy_base = (x_base + by) * grid_nz;
                             for bz in bz0..=bz1 {
-                                let bucket = &scratch.grid_buckets[xy_base + bz];
-                                if bucket.is_empty() {
+                                let b = xy_base + bz;
+                                if (scratch.grid_nonempty[b >> 6] >> (b & 63)) & 1 == 0 {
                                     continue;
                                 }
+                                let bucket = &scratch.grid_buckets[b];
                                 for &index in bucket {
                                     let pos = scratch.body_pos_cache[index];
                                     if pos[0] >= x_lo
@@ -1952,17 +2086,26 @@ impl Simulation {
                     }
                 }
             }
-            for (index, tnt) in self.tnts.iter().enumerate() {
-                if !tnt.removed {
-                    let pos = tnt.pos;
-                    if pos[0] >= fx - 2.0
-                        && pos[0] <= fx + 3.0
-                        && pos[2] >= fz - 2.0
-                        && pos[2] <= fz + 3.0
-                        && pos[1] >= fy - 2.5
-                        && pos[1] <= fy + 3.0
-                    {
-                        slots.push(Slot::Tnt(index));
+            let tnts_near = has_tnts
+                && fx + 3.0 >= tnts_min[0]
+                && fx - 2.0 <= tnts_max[0]
+                && fy + 3.0 >= tnts_min[1]
+                && fy - 2.5 <= tnts_max[1]
+                && fz + 3.0 >= tnts_min[2]
+                && fz - 2.0 <= tnts_max[2];
+            if tnts_near {
+                for (index, tnt) in self.tnts.iter().enumerate() {
+                    if !tnt.removed {
+                        let pos = tnt.pos;
+                        if pos[0] >= fx - 2.0
+                            && pos[0] <= fx + 3.0
+                            && pos[2] >= fz - 2.0
+                            && pos[2] <= fz + 3.0
+                            && pos[1] >= fy - 2.5
+                            && pos[1] <= fy + 3.0
+                        {
+                            slots.push(Slot::Tnt(index));
+                        }
                     }
                 }
             }
@@ -1990,6 +2133,19 @@ impl Simulation {
             }
             let is_slime_block = slime_state.is_some_and(|s| s == state);
             let mut sweep_shoved = false;
+            let trace_shove = crate::diagnostics::var_os("MC_TICK_TRACE_SHOVE").is_some();
+            #[derive(Clone, Copy)]
+            struct CachedFrozenShove {
+                min: [f64; 3],
+                max: [f64; 3],
+                amount: f64,
+                moved: [f64; 3],
+                state_gen: u64,
+            }
+            // Cache identical stacked non-hard-colliding Frozen body shoves
+            // (e.g. 16 stacked fireballs at the exact same AABB) within one sweep.
+            let mut cached_frozen_shove: Option<CachedFrozenShove> = None;
+            let mut others_hint: usize = 0;
             for slot_i in 0..slots.len() {
                 let slot = slots[slot_i];
                 let (id, is_cart, min, max) = match &slot {
@@ -2026,6 +2182,115 @@ impl Simulation {
                         (tnt.id, false, min, max)
                     }
                 };
+                // Fast path for identical stacked Frozen non-hard-colliding bodies
+                // in the same sweep (zero redundant `shove`/`collide_move_among`/`notify_entity_inside`).
+                if !trace_shove
+                    && !self.has_hard_colliding_bodies
+                    && (sweep.extending || !source_piston)
+                {
+                    if let (
+                        Slot::Body(index),
+                        Some(CachedFrozenShove {
+                            min: cmin,
+                            max: cmax,
+                            amount: camount,
+                            moved: cmoved,
+                            state_gen: cgen,
+                        }),
+                    ) = (slot, cached_frozen_shove)
+                    {
+                        if min == cmin
+                            && max == cmax
+                            && self.world.state_gen() == cgen
+                            && matches!(
+                                self.bodies[index].physics,
+                                crate::entity::BodyPhysics::Frozen { .. }
+                            )
+                        {
+                            let distance = crate::piston::moved_shape_displacement(
+                                &boxes,
+                                sweep.travel,
+                                min,
+                                max,
+                            );
+                            let amount = distance
+                                .and_then(|d| self.limit_piston_movement(id, sweep.travel, d));
+                            if amount == Some(camount) {
+                                sweep_shoved = true;
+                                if let crate::entity::BodyPhysics::Frozen { pos } =
+                                    &mut self.bodies[index].physics
+                                {
+                                    for axis in 0..3 {
+                                        pos[axis] += cmoved[axis];
+                                        all_min[axis] = all_min[axis].min(pos[axis]);
+                                        all_max[axis] = all_max[axis].max(pos[axis]);
+                                    }
+                                    if use_body_grid
+                                        && index < scratch.body_pos_cache.len()
+                                        && scratch.body_bucket[index] != u32::MAX
+                                    {
+                                        let new_pos = *pos;
+                                        scratch.body_pos_cache[index] = new_pos;
+                                        for a in 0..3 {
+                                            env_min[a] = env_min[a].min(new_pos[a]);
+                                            env_max[a] = env_max[a].max(new_pos[a]);
+                                        }
+                                        let bx = (((new_pos[0].floor() as i32) >> 2) - grid_min_bx)
+                                            .clamp(0, grid_last_bx)
+                                            as usize;
+                                        let by = (((new_pos[1].floor() as i32) >> 2) - grid_min_by)
+                                            .clamp(0, grid_last_by)
+                                            as usize;
+                                        let bz = (((new_pos[2].floor() as i32) >> 2) - grid_min_bz)
+                                            .clamp(0, grid_last_bz)
+                                            as usize;
+                                        let new_b = (bx * grid_ny + by) * grid_nz + bz;
+                                        let old_b = scratch.body_bucket[index] as usize;
+                                        if new_b != old_b {
+                                            if let Some(p) = scratch.grid_buckets[old_b]
+                                                .iter()
+                                                .position(|&i| i == index)
+                                            {
+                                                scratch.grid_buckets[old_b].swap_remove(p);
+                                            }
+                                            if scratch.grid_buckets[old_b].is_empty() {
+                                                scratch.grid_nonempty[old_b >> 6] &=
+                                                    !(1u64 << (old_b & 63));
+                                            }
+                                            scratch.grid_buckets[new_b].push(index);
+                                            scratch.grid_nonempty[new_b >> 6] |=
+                                                1u64 << (new_b & 63);
+                                            scratch.body_bucket[index] = new_b as u32;
+                                        }
+                                    }
+                                }
+                                if cmoved.iter().any(|&d| d != 0.0) {
+                                    let nmin = [
+                                        min[0] + cmoved[0],
+                                        min[1] + cmoved[1],
+                                        min[2] + cmoved[2],
+                                    ];
+                                    let nmax = [
+                                        max[0] + cmoved[0],
+                                        max[1] + cmoved[1],
+                                        max[2] + cmoved[2],
+                                    ];
+                                    let others = &mut self.item_entities.others;
+                                    if others.get(others_hint).is_some_and(|b| b.id == id) {
+                                        others[others_hint].min = nmin;
+                                        others[others_hint].max = nmax;
+                                        others_hint += 1;
+                                    } else if let Some(s) = others.iter().position(|b| b.id == id) {
+                                        others[s].min = nmin;
+                                        others[s].max = nmax;
+                                        others_hint = s + 1;
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
                 // `moveCollidedEntities`: the shape's swept slabs, max
                 // penetration, capped at the step plus the overshoot.
                 let Some(distance) =
@@ -2052,7 +2317,7 @@ impl Simulation {
                     riders_snapshotted = true;
                 }
                 sweep_shoved = true;
-                if crate::diagnostics::var_os("MC_TICK_TRACE_SHOVE").is_some() {
+                if trace_shove {
                     eprintln!(
                         "t{tick} SHOVE id={id} cart={is_cart} dest={destination:?} \
                          sweep={sweep:?} progress={progress} src={source_piston} \
@@ -2060,6 +2325,8 @@ impl Simulation {
                     );
                 }
                 let mut current = (min, max);
+                let mut last_moved = [0.0; 3];
+                let mut last_had_inside = true;
                 let mut apply = |sim: &mut Self, from: ([f64; 3], [f64; 3]), travel: Dir, amount| {
                     let Some(amount) = amount else {
                         // When the piston cap swallows a second shove, Entity.move
@@ -2093,7 +2360,8 @@ impl Simulation {
                         (shover, sweep.travel),
                         &mut scratch.shove_obstacles,
                     );
-                    if crate::diagnostics::var_os("MC_TICK_TRACE_SHOVE").is_some() {
+                    last_moved = moved;
+                    if trace_shove {
                         eprintln!(
                             "        APPLY id={id} travel={travel:?} asked={amount} moved={moved:?}"
                         );
@@ -2132,6 +2400,10 @@ impl Simulation {
                                     sim.physics_origin[axis]
                                 };
                                 cart.pos[axis] = (cart.pos[axis] + offset + moved[axis]) - offset;
+                                carts_min[axis] = carts_min[axis].min(cart.pos[axis]);
+                                carts_max[axis] = carts_max[axis].max(cart.pos[axis]);
+                                all_min[axis] = all_min[axis].min(cart.pos[axis]);
+                                all_max[axis] = all_max[axis].max(cart.pos[axis]);
                             }
                             if !sim.shapes.is_empty() {
                                 let factor = crate::collision::cart_speed_factor(
@@ -2186,6 +2458,8 @@ impl Simulation {
                             {
                                 for axis in 0..3 {
                                     pos[axis] += moved[axis];
+                                    all_min[axis] = all_min[axis].min(pos[axis]);
+                                    all_max[axis] = all_max[axis].max(pos[axis]);
                                 }
                                 if use_body_grid
                                     && *index < scratch.body_pos_cache.len()
@@ -2212,7 +2486,13 @@ impl Simulation {
                                         {
                                             scratch.grid_buckets[old_b].swap_remove(p);
                                         }
+                                        if scratch.grid_buckets[old_b].is_empty() {
+                                            scratch.grid_nonempty[old_b >> 6] &=
+                                                !(1u64 << (old_b & 63));
+                                        }
                                         scratch.grid_buckets[new_b].push(*index);
+                                        scratch.grid_nonempty[new_b >> 6] |=
+                                            1u64 << (new_b & 63);
                                         scratch.body_bucket[*index] = new_b as u32;
                                     }
                                 }
@@ -2220,8 +2500,12 @@ impl Simulation {
                         }
                         Slot::Tnt(index) => {
                             let tnt = &mut sim.tnts[*index];
-                            for (p, &m) in tnt.pos.iter_mut().zip(&moved) {
+                            for (a, (p, &m)) in tnt.pos.iter_mut().zip(&moved).enumerate() {
                                 *p += m;
+                                tnts_min[a] = tnts_min[a].min(*p);
+                                tnts_max[a] = tnts_max[a].max(*p);
+                                all_min[a] = all_min[a].min(*p);
+                                all_max[a] = all_max[a].max(*p);
                             }
                             if is_slime_block {
                                 let (dx, dy, dz) = travel.delta();
@@ -2239,7 +2523,9 @@ impl Simulation {
                     // The body view is updated to this entity's new box only,
                     // leaving everyone else where this instant has them.
                     if moved.iter().any(|&d| d != 0.0) {
-                        sim.notify_shoved(id, nmin, nmax);
+                        last_had_inside = sim.notify_shoved(id, nmin, nmax, &mut others_hint);
+                    } else {
+                        last_had_inside = false;
                     }
                     (nmin, nmax)
                 };
@@ -2262,6 +2548,21 @@ impl Simulation {
                         let amount = self.limit_piston_movement(id, out, fix);
                         apply(self, current, out, amount);
                     }
+                } else if !last_had_inside && !self.has_hard_colliding_bodies {
+                    if let (Slot::Body(index), Some(amt)) = (slot, amount) {
+                        if matches!(
+                            self.bodies[index].physics,
+                            crate::entity::BodyPhysics::Frozen { .. }
+                        ) {
+                            cached_frozen_shove = Some(CachedFrozenShove {
+                                min,
+                                max,
+                                amount: amt,
+                                moved: last_moved,
+                                state_gen: self.world.state_gen(),
+                            });
+                        }
+                    }
                 }
             }
             if sweep_shoved {
@@ -2274,7 +2575,10 @@ impl Simulation {
             // Vanilla `PistonMovingBlockEntity.moveStuckEntities`: a horizontally
             // moving `minecraft:honey_block` carries on-ground entities standing on
             // (or within 0.500001 blocks above) its top face by exactly `PISTON_STEP`.
-            if honey_state.is_some_and(|h| h == state) && sweep.travel.axis() != 1 {
+            if (carts_near || tnts_near)
+                && honey_state.is_some_and(|h| h == state)
+                && sweep.travel.axis() != 1
+            {
                 let (tdx, _tdy, tdz) = sweep.travel.delta();
                 let shift = progress - 1.0;
                 let smin = [
@@ -2296,6 +2600,7 @@ impl Simulation {
                         && amax[2] > smin[2]
                 };
                 let mut stuck_moved = false;
+                if carts_near {
                 for ci in 0..self.minecarts.len() {
                     if self.minecarts[ci].removed || !self.minecarts[ci].on_ground {
                         continue;
@@ -2324,16 +2629,25 @@ impl Simulation {
                             &mut scratch.shove_obstacles,
                         );
                         if moved.iter().any(|&d| d != 0.0) {
-                            for (p, &m) in self.minecarts[ci].pos.iter_mut().zip(&moved) {
+                            for (a, (p, &m)) in
+                                self.minecarts[ci].pos.iter_mut().zip(&moved).enumerate()
+                            {
                                 *p += m;
+                                carts_min[a] = carts_min[a].min(*p);
+                                carts_max[a] = carts_max[a].max(*p);
+                                all_min[a] = all_min[a].min(*p);
+                                all_max[a] = all_max[a].max(*p);
                             }
                             let nmin = [min[0] + moved[0], min[1] + moved[1], min[2] + moved[2]];
                             let nmax = [max[0] + moved[0], max[1] + moved[1], max[2] + moved[2]];
-                            self.notify_shoved(id, nmin, nmax);
+                            let mut hint = 0;
+                            self.notify_shoved(id, nmin, nmax, &mut hint);
                             stuck_moved = true;
                         }
                     }
                 }
+                }
+                if tnts_near {
                 for ti in 0..self.tnts.len() {
                     if self.tnts[ti].removed {
                         continue;
@@ -2362,12 +2676,19 @@ impl Simulation {
                             &mut scratch.shove_obstacles,
                         );
                         if moved.iter().any(|&d| d != 0.0) {
-                            for (p, &m) in self.tnts[ti].pos.iter_mut().zip(&moved) {
+                            for (a, (p, &m)) in
+                                self.tnts[ti].pos.iter_mut().zip(&moved).enumerate()
+                            {
                                 *p += m;
+                                tnts_min[a] = tnts_min[a].min(*p);
+                                tnts_max[a] = tnts_max[a].max(*p);
+                                all_min[a] = all_min[a].min(*p);
+                                all_max[a] = all_max[a].max(*p);
                             }
                             stuck_moved = true;
                         }
                     }
+                }
                 }
                 if stuck_moved {
                     any_shoved = true;
@@ -2473,12 +2794,18 @@ impl Simulation {
     /// at the new box now, and anything counting bodies mid-tick — a weighted
     /// plate pressed by the first of two stacked fireballs — must see exactly
     /// this instant's arrangement, later movers still at their old boxes.
-    fn notify_shoved(&mut self, id: u32, min: [f64; 3], max: [f64; 3]) {
-        if let Some(slot) = self.item_entities.others.iter().position(|b| b.id == id) {
-            self.item_entities.others[slot].min = min;
-            self.item_entities.others[slot].max = max;
+    fn notify_shoved(&mut self, id: u32, min: [f64; 3], max: [f64; 3], hint: &mut usize) -> bool {
+        let others = &mut self.item_entities.others;
+        if others.get(*hint).is_some_and(|b| b.id == id) {
+            others[*hint].min = min;
+            others[*hint].max = max;
+            *hint += 1;
+        } else if let Some(slot) = others.iter().position(|b| b.id == id) {
+            others[slot].min = min;
+            others[slot].max = max;
+            *hint = slot + 1;
         }
-        self.notify_entity_inside(min, max);
+        self.notify_entity_inside(min, max)
     }
 
     /// Fire `entityInside` at each intermediate box a piston carried an entity
@@ -2512,14 +2839,28 @@ impl Simulation {
     }
 
     /// `entityInside` for every cell one box overlaps.
-    fn notify_entity_inside(&mut self, emin: [f64; 3], emax: [f64; 3]) {
+    /// Returns `true` if any overlapped cell had `FLAG_HAS_ENTITY_INSIDE`.
+    fn notify_entity_inside(&mut self, emin: [f64; 3], emax: [f64; 3]) -> bool {
+        if !self.behaviours.any_entity_inside {
+            return false;
+        }
         let mut cells: smallvec::SmallVec<[Pos; 8]> = smallvec::SmallVec::new();
         for x in (emin[0].floor() as i32)..=(emax[0].floor() as i32) {
             for y in (emin[1].floor() as i32)..=(emax[1].floor() as i32) {
                 for z in (emin[2].floor() as i32)..=(emax[2].floor() as i32) {
-                    cells.push(Pos::new(x, y, z));
+                    let cell = Pos::new(x, y, z);
+                    let state = self.world.get(cell);
+                    if state != StateId::AIR
+                        && self.behaviours.flags_of(state) & crate::behaviour::FLAG_HAS_ENTITY_INSIDE
+                            != 0
+                    {
+                        cells.push(cell);
+                    }
                 }
             }
+        }
+        if cells.is_empty() {
+            return false;
         }
         for cell in cells {
             let state = self.world.get(cell);
@@ -2565,6 +2906,7 @@ impl Simulation {
             behaviour.on_entity_inside(&mut ctx, cell);
             self.propagate();
         }
+        true
     }
 
     /// One `moveEntityByPiston`: displace a box `distance` along `travel`,

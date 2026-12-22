@@ -853,6 +853,10 @@ impl Simulation {
         if self.refusal().is_some() {
             return StopReason::Unsupported;
         }
+        self.world.ensure_power_chunks(
+            self.behaviours.power_rules_ptr(),
+            self.behaviours.power_emit_mask(),
+        );
         #[cfg(feature = "live-wire-plans")]
         if self.ensure_compiled_tick() {
             let mut eng = self.compiled_tick.take().unwrap();
@@ -942,6 +946,10 @@ impl Simulation {
         if self.refusal().is_some() {
             return StopReason::Unsupported;
         }
+        self.world.ensure_power_chunks(
+            self.behaviours.power_rules_ptr(),
+            self.behaviours.power_emit_mask(),
+        );
         self.in_tick = true;
         for (idx, phase) in PHASE_ORDER.into_iter().enumerate() {
             let t0 = std::time::Instant::now();
@@ -2568,17 +2576,27 @@ impl Simulation {
                                 }
                             }
                         }
-                        if ctx.world.get(pos) == post_shape_state {
+                        let gen_after_placed = ctx.world.state_gen();
+                        let moves_after_placed = ctx.moves.len();
+                        if ctx.world.get(pos) == post_shape_state
+                            && !ctx.try_direct_set_notify(pos)
+                        {
                             ctx.update_neighbors_and_drain(pos);
                             ctx.update_neighbour_shapes_and_drain(pos);
                         }
                         let final_state = ctx.world.get(pos);
                         let final_flags = self.behaviours.flags_of(final_state);
-                        if observing
-                            || (final_flags
-                                & (crate::behaviour::FLAG_INERT
-                                    | crate::behaviour::FLAG_NO_NEIGHBOR)
-                                == 0)
+                        let skip_dup_piston = !observing
+                            && final_state == post_shape_state
+                            && (final_flags & crate::behaviour::FLAG_VANILLA_PISTON != 0)
+                            && ctx.world.state_gen() == gen_after_placed
+                            && ctx.moves.len() == moves_after_placed;
+                        if !skip_dup_piston
+                            && (observing
+                                || (final_flags
+                                    & (crate::behaviour::FLAG_INERT
+                                        | crate::behaviour::FLAG_NO_NEIGHBOR)
+                                    == 0))
                         {
                             if !observing && ctx.updates.is_empty() {
                                 self.behaviours.dispatch_neighbor(
