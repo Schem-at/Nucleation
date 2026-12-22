@@ -89,17 +89,34 @@ pub struct ExitedMinecart {
     pub inventory: Vec<crate::inventory::ItemStack>,
 }
 
+/// An arrow projectile that flew outside `sim_bounds()` and should be handed
+/// back to vanilla physics (or adopted by an adjacent region).
+#[derive(Debug, Clone)]
+pub struct ExitedArrow {
+    /// Native simulation entity id.
+    pub id: u32,
+    /// Region-local position `[x, y, z]`.
+    pub pos: [f64; 3],
+    /// Velocity `[vx, vy, vz]` in blocks per tick.
+    pub vel: [f64; 3],
+    /// Optional 4-int shooter UUID.
+    pub owner: Option<[i32; 4]>,
+    /// Vanilla pickup flag (`0` = disallowed, `1` = allowed, `2` = creative only).
+    pub pickup: u8,
+    /// Base arrow damage.
+    pub damage: f64,
+}
+
 impl Simulation {
-    /// Drain all live item entities whose position has crossed outside
-    /// `self.world.sim_bounds()`, removing them from the simulation so the host
-    /// world (or an adjacent region) can seamlessly take ownership.
-    pub fn take_exited_item_entities(&mut self) -> Vec<ExitedItem> {
+    /// Immediately evict any live item, minecart, or airborne arrow that has
+    /// crossed outside `self.world.sim_bounds()` into the pending exit queues.
+    /// Called at the end of every single `Simulation::step()` so multi-tick
+    /// batches in fast regions capture exact boundary exit positions/velocities
+    /// on the exact crossing tick instead of overshooting into empty margin air.
+    pub(super) fn evict_out_of_bounds_entities(&mut self) {
         let Some(bounds) = self.world.sim_bounds() else {
-            return Vec::new();
+            return;
         };
-        if self.item_entities.items.is_empty() {
-            return Vec::new();
-        }
         let min_x = f64::from(bounds.min.x);
         let max_x = f64::from(bounds.max.x + 1);
         let min_y = f64::from(bounds.min.y);
@@ -107,37 +124,124 @@ impl Simulation {
         let min_z = f64::from(bounds.min.z);
         let max_z = f64::from(bounds.max.z + 1);
 
-        let mut exited = Vec::new();
-        let mut keep = Vec::with_capacity(self.item_entities.items.len());
-        let old = std::mem::take(&mut self.item_entities.items);
-        for item in old {
-            if item.removed {
-                continue;
+        let is_outside = |pos: [f64; 3]| -> bool {
+            pos[0] < min_x
+                || pos[0] >= max_x
+                || pos[1] < min_y
+                || pos[1] >= max_y
+                || pos[2] < min_z
+                || pos[2] >= max_z
+        };
+
+        if !self.item_entities.items.is_empty()
+            && self
+                .item_entities
+                .items
+                .iter()
+                .any(|it| !it.removed && is_outside(it.pos))
+        {
+            let mut keep = Vec::with_capacity(self.item_entities.items.len());
+            let old = std::mem::take(&mut self.item_entities.items);
+            for item in old {
+                if item.removed {
+                    continue;
+                }
+                if is_outside(item.pos) {
+                    let contents = self
+                        .item_entities
+                        .contents
+                        .remove(&item.id)
+                        .unwrap_or_default();
+                    self.item_entities.rest_phase.remove(&item.id);
+                    self.pending_exited_items.push(ExitedItem {
+                        item_id: item.item.0,
+                        count: item.item.1,
+                        pos: item.pos,
+                        vel: item.vel,
+                        age: item.age,
+                        pickup_delay: item.pickup_delay,
+                        contents,
+                    });
+                } else {
+                    keep.push(item);
+                }
             }
-            let outside = item.pos[0] < min_x
-                || item.pos[0] >= max_x
-                || item.pos[1] < min_y
-                || item.pos[1] >= max_y
-                || item.pos[2] < min_z
-                || item.pos[2] >= max_z;
-            if outside {
-                let contents = self.item_entities.contents.remove(&item.id).unwrap_or_default();
-                self.item_entities.rest_phase.remove(&item.id);
-                exited.push(ExitedItem {
-                    item_id: item.item.0,
-                    count: item.item.1,
-                    pos: item.pos,
-                    vel: item.vel,
-                    age: item.age,
-                    pickup_delay: item.pickup_delay,
-                    contents,
-                });
-            } else {
-                keep.push(item);
+            self.item_entities.items = keep;
+        }
+
+        if !self.minecarts.is_empty()
+            && self
+                .minecarts
+                .iter()
+                .any(|c| !c.removed && is_outside(c.pos))
+        {
+            let mut exited_ids = Vec::new();
+            for cart in &mut self.minecarts {
+                if cart.removed {
+                    continue;
+                }
+                if is_outside(cart.pos) {
+                    cart.removed = true;
+                    exited_ids.push(cart.id);
+                    self.pending_exited_minecarts.push(ExitedMinecart {
+                        id: cart.id,
+                        kind: cart.kind.clone(),
+                        pos: cart.pos,
+                        vel: cart.vel,
+                        yaw: cart.yaw,
+                        inventory: cart
+                            .inventory
+                            .as_ref()
+                            .map(|inv| inv.stacks.clone())
+                            .unwrap_or_default(),
+                    });
+                }
+            }
+            if !exited_ids.is_empty() {
+                self.minecarts.retain(|c| !c.removed);
+                self.item_entities
+                    .others
+                    .retain(|b| !exited_ids.contains(&b.id));
+                self.invalidate_entity_sleep();
             }
         }
-        self.item_entities.items = keep;
-        exited
+
+        if !self.arrows.is_empty()
+            && self
+                .arrows
+                .iter()
+                .any(|a| !a.removed && !a.in_ground && is_outside(a.pos))
+        {
+            let mut any = false;
+            for arrow in &mut self.arrows {
+                if arrow.removed || arrow.in_ground {
+                    continue;
+                }
+                if is_outside(arrow.pos) {
+                    arrow.removed = true;
+                    any = true;
+                    self.pending_exited_arrows.push(ExitedArrow {
+                        id: arrow.id,
+                        pos: arrow.pos,
+                        vel: arrow.vel,
+                        owner: arrow.owner,
+                        pickup: arrow.pickup,
+                        damage: arrow.damage,
+                    });
+                }
+            }
+            if any {
+                self.arrows.retain(|a| !a.removed);
+            }
+        }
+    }
+
+    /// Drain all live item entities whose position has crossed outside
+    /// `self.world.sim_bounds()`, removing them from the simulation so the host
+    /// world (or an adjacent region) can seamlessly take ownership.
+    pub fn take_exited_item_entities(&mut self) -> Vec<ExitedItem> {
+        self.evict_out_of_bounds_entities();
+        std::mem::take(&mut self.pending_exited_items)
     }
 
     /// Export all live item entities (e.g. when unbinding a region so items
@@ -169,55 +273,16 @@ impl Simulation {
     /// collision obstacle mirror so the host server can resume vanilla rail
     /// physics seamlessly.
     pub fn take_exited_minecarts(&mut self) -> Vec<ExitedMinecart> {
-        let Some(bounds) = self.world.sim_bounds() else {
-            return Vec::new();
-        };
-        if self.minecarts.is_empty() {
-            return Vec::new();
-        }
-        let min_x = f64::from(bounds.min.x);
-        let max_x = f64::from(bounds.max.x + 1);
-        let min_y = f64::from(bounds.min.y);
-        let max_y = f64::from(bounds.max.y + 1);
-        let min_z = f64::from(bounds.min.z);
-        let max_z = f64::from(bounds.max.z + 1);
+        self.evict_out_of_bounds_entities();
+        std::mem::take(&mut self.pending_exited_minecarts)
+    }
 
-        let mut exited = Vec::new();
-        let mut exited_ids = Vec::new();
-        for cart in &mut self.minecarts {
-            if cart.removed {
-                continue;
-            }
-            let outside = cart.pos[0] < min_x
-                || cart.pos[0] >= max_x
-                || cart.pos[1] < min_y
-                || cart.pos[1] >= max_y
-                || cart.pos[2] < min_z
-                || cart.pos[2] >= max_z;
-            if outside {
-                cart.removed = true;
-                exited_ids.push(cart.id);
-                exited.push(ExitedMinecart {
-                    id: cart.id,
-                    kind: cart.kind.clone(),
-                    pos: cart.pos,
-                    vel: cart.vel,
-                    yaw: cart.yaw,
-                    inventory: cart
-                        .inventory
-                        .as_ref()
-                        .map(|inv| inv.stacks.clone())
-                        .unwrap_or_default(),
-                });
-            }
-        }
-        if !exited_ids.is_empty() {
-            self.minecarts.retain(|c| !c.removed);
-            self.item_entities
-                .others
-                .retain(|b| !exited_ids.contains(&b.id));
-        }
-        exited
+    /// Drain all airborne arrows that flew outside `self.world.sim_bounds()`
+    /// so the host server (or an adjacent region) can resume vanilla arrow
+    /// flight seamlessly.
+    pub fn take_exited_arrows(&mut self) -> Vec<ExitedArrow> {
+        self.evict_out_of_bounds_entities();
+        std::mem::take(&mut self.pending_exited_arrows)
     }
 
     /// Spawn an item entity with the id a capture recorded for it — the id
@@ -230,6 +295,10 @@ impl Simulation {
         vel: [f64; 3],
         pickup_delay: u32,
     ) -> u32 {
+        #[cfg(feature = "live-wire-plans")]
+        if self.world.sim_bounds().is_some() {
+            self.flush_and_drop_compiled();
+        }
         self.item_entities
             .spawn_with_id(id, item, pos, vel, pickup_delay)
     }
@@ -242,6 +311,10 @@ impl Simulation {
         vel: [f64; 3],
         pickup_delay: u32,
     ) -> u32 {
+        #[cfg(feature = "live-wire-plans")]
+        if self.world.sim_bounds().is_some() {
+            self.flush_and_drop_compiled();
+        }
         self.item_entities.spawn(item, pos, vel, pickup_delay)
     }
 
@@ -702,6 +775,30 @@ impl Simulation {
                         },
                         // `/summon` has no leash argument.
                         leashed: false,
+                    });
+                }
+                crate::entity::PendingSpawn::Arrow {
+                    pos,
+                    vel,
+                    pickup,
+                    damage,
+                } => {
+                    let id = self.item_entities.next_id;
+                    self.item_entities.next_id += 1;
+                    self.arrows.push(crate::projectiles::ArrowState {
+                        id,
+                        pos,
+                        vel,
+                        owner: None,
+                        in_ground: false,
+                        last_state: None,
+                        last_state_id: None,
+                        life: 0,
+                        tick_count: 0,
+                        pickup,
+                        damage,
+                        left_owner: true,
+                        removed: false,
                     });
                 }
             }
@@ -1344,6 +1441,8 @@ impl Simulation {
     }
 
     fn push_minecart(&mut self, id: u32, kind: String, pos: [f64; 3], vel: [f64; 3]) {
+        #[cfg(feature = "live-wire-plans")]
+        self.flush_and_drop_compiled();
         let inventory =
             crate::minecart::cart_container_slots(&kind).map(crate::inventory::Inventory::empty);
         self.minecarts.push(crate::minecart::MinecartState {
@@ -2545,6 +2644,8 @@ impl Simulation {
     /// Spawn an authored `minecraft:arrow`, preserving its `Owner` UUID and
     /// `inGround` / `inBlockState` state.
     pub fn spawn_authored_arrow(&mut self, arrow: &crate::structure::SpawnedArrow) -> u32 {
+        #[cfg(feature = "live-wire-plans")]
+        self.flush_and_drop_compiled();
         let id = self.item_entities.next_id;
         self.item_entities.next_id += 1;
         let motion = self.motion_semantics.load_motion(arrow.motion, [0.0; 3]);
@@ -2584,6 +2685,8 @@ impl Simulation {
         vel: [f64; 3],
         owner: Option<[i32; 4]>,
     ) -> u32 {
+        #[cfg(feature = "live-wire-plans")]
+        self.flush_and_drop_compiled();
         let id = self.item_entities.next_id;
         self.item_entities.next_id += 1;
         self.arrows.push(crate::projectiles::ArrowState {
@@ -2609,6 +2712,8 @@ impl Simulation {
         &mut self,
         wc: &crate::structure::SpawnedWindCharge,
     ) -> u32 {
+        #[cfg(feature = "live-wire-plans")]
+        self.flush_and_drop_compiled();
         let id = self.item_entities.next_id;
         self.item_entities.next_id += 1;
         let motion = self.motion_semantics.load_motion(wc.motion, [0.0; 3]);
@@ -2909,6 +3014,25 @@ impl Simulation {
                     continue;
                 }
             } else if let Some(bh) = block_hit {
+                // If the arrow crossed outside `sim_bounds()` and would strike a
+                // host-owned halo block (e.g. a vanilla Target Block just outside
+                // the region), hand it off airborne at `start` with its exact
+                // velocity so the host world (or adjacent region) processes the hit!
+                if let Some(sb) = self.world.sim_bounds() {
+                    if !sb.contains(bh.block_pos) {
+                        let a = &mut self.arrows[ai];
+                        a.removed = true;
+                        self.pending_exited_arrows.push(ExitedArrow {
+                            id: a.id,
+                            pos: start,
+                            vel,
+                            owner: a.owner,
+                            pickup: a.pickup,
+                            damage: a.damage,
+                        });
+                        continue;
+                    }
+                }
                 let hit_state = self.world.get(bh.block_pos);
                 let is_target = colliders
                     .get(hit_state.raw() as usize)
@@ -2949,10 +3073,12 @@ impl Simulation {
             if !self.arrows[ai].in_ground {
                 self.arrows[ai].vel[1] -= 0.05;
             }
-            let p = self.arrows[ai].pos;
-            let cell = Pos::new(p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32);
-            if !self.world.bounds().contains(cell) {
-                self.arrows[ai].removed = true;
+            if self.world.sim_bounds().is_none() {
+                let p = self.arrows[ai].pos;
+                let cell = Pos::new(p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32);
+                if !self.world.bounds().contains(cell) {
+                    self.arrows[ai].removed = true;
+                }
             }
         }
 

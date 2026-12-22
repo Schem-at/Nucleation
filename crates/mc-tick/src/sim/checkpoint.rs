@@ -406,6 +406,9 @@ impl Simulation {
         self.wind_charges = checkpoint.wind_charges.clone();
         self.breeze_ai = checkpoint.breeze_ai.clone();
         self.players = checkpoint.players.clone();
+        self.pending_exited_items.clear();
+        self.pending_exited_minecarts.clear();
+        self.pending_exited_arrows.clear();
         // Event emission restarts from the restored state.
         self.entity_snapshot.clear();
         for item in &self.item_entities.items {

@@ -221,6 +221,7 @@ public final class RegionEngine {
     /** Max ms spent flushing visual block deltas per server tick (0 = unlimited). */
     private volatile int flushBudgetMs = 12;
     private long serverTickCounter = 0;
+    private long lastEntitySyncTick = -1L;
 
     // Batched external interior edits (always flushed immediately on every server tick).
     private final Map<BlockPos, BlockState> pendingInteriorEdits = new LinkedHashMap<>();
@@ -1262,9 +1263,38 @@ public final class RegionEngine {
                 );
             }
         });
+        lastEntitySyncTick = -1L;
     }
 
-    /** Seamlessly adopt an incoming vanilla ItemEntity or AbstractMinecart crossing into this region. */
+    /** Inject an airborne arrow directly from an adjacent region's exit handoff. */
+    public void injectNativeArrow(
+            double wx, double wy, double wz,
+            double vx, double vy, double vz,
+            boolean hasOwner, int u0, int u1, int u2, int u3,
+            int pickup, double damage
+    ) {
+        withNativeLock(() -> {
+            if (handle != 0) {
+                NativeTickBridge.nativeAddArrow(
+                        handle,
+                        wx - originX,
+                        wy - originY,
+                        wz - originZ,
+                        vx, vy, vz,
+                        hasOwner, u0, u1, u2, u3,
+                        false,
+                        "",
+                        0,
+                        pickup,
+                        damage,
+                        true
+                );
+            }
+        });
+        lastEntitySyncTick = -1L;
+    }
+
+    /** Seamlessly adopt an incoming vanilla ItemEntity, AbstractMinecart, or airborne AbstractArrow crossing into this region. */
     public boolean adoptIncomingEntity(ServerLevel level, Entity ent) {
         if (closed || handle == 0 || ent == null || !ent.isAlive()) {
             return false;
@@ -1294,7 +1324,37 @@ public final class RegionEngine {
                     );
                 }
             });
+            lastEntitySyncTick = -1L;
             itemEnt.discard();
+            return true;
+        }
+        if (ent instanceof AbstractArrow arrow) {
+            AbstractArrowAccessor acc = (AbstractArrowAccessor) arrow;
+            if (acc.nucleation$isInGround()) {
+                return false;
+            }
+            UUID ownerUuid = extractProjectileOwnerUuid(arrow);
+            int[] u = ownerUuid != null ? uuidToInts(ownerUuid) : new int[4];
+            int pickupOrd = arrow.pickup != null ? arrow.pickup.ordinal() : 0;
+            double dmg = acc.nucleation$getBaseDamage();
+            withNativeLock(() -> {
+                if (handle != 0) {
+                    NativeTickBridge.nativeAddArrow(
+                            handle,
+                            lx, ly, lz,
+                            v.x, v.y, v.z,
+                            ownerUuid != null, u[0], u[1], u[2], u[3],
+                            false,
+                            "",
+                            0,
+                            pickupOrd,
+                            dmg,
+                            true
+                    );
+                }
+            });
+            lastEntitySyncTick = -1L;
+            arrow.discard();
             return true;
         }
         if (ent instanceof AbstractMinecart cart) {
@@ -1322,9 +1382,9 @@ public final class RegionEngine {
             for (int k = 0; k < scBuf.size(); k++) {
                 scArr[k] = scBuf.get(k);
             }
-            double vx = Math.abs(v.x) < 1e-4 ? 0.0 : v.x;
+            double vx = Math.abs(v.x) < 1e-6 ? 0.0 : v.x;
             double vy = (cart.onGround() || Math.abs(v.y) < 0.08) ? 0.0 : v.y;
-            double vz = Math.abs(v.z) < 1e-4 ? 0.0 : v.z;
+            double vz = Math.abs(v.z) < 1e-6 ? 0.0 : v.z;
             final int[] nidOut = new int[] { -1 };
             withNativeLock(() -> {
                 if (handle != 0) {
@@ -1350,6 +1410,7 @@ public final class RegionEngine {
                     ownedEntityUuids.add(rider.getUUID());
                 }
                 hasOwnedEntities = true;
+                lastEntitySyncTick = -1L;
                 return true;
             }
         }
@@ -3285,10 +3346,17 @@ public final class RegionEngine {
                     ticksRun, stopReason, tier, compiledCompiles, jitCodeBytes, elapsedNs, totalTicks);
         }
         lastBlockDeltas = blockDeltaCount;
+        // Async fast regions (rate > INLINE_RATE_THRESHOLD) step ticks in workerLoop
+        // and drain here with ticksRun == 0, so also detect progress via totalTicks!
+        boolean entitiesNeedSync = ticksRun > 0 || ignoreBudget || totalTicks != lastEntitySyncTick;
 
         if (blockDeltaCount == 0 && compDeltaCount == 0 && invDeltaCount == 0) {
-            if (!nativeEntityToUuid.isEmpty() && (ticksRun > 0 || ignoreBudget)) {
-                syncNativeEntitiesToLevel(level);
+            if (entitiesNeedSync) {
+                drainAndHandOffExitedEntities(level);
+                if (!nativeEntityToUuid.isEmpty()) {
+                    syncNativeEntitiesToLevel(level);
+                }
+                lastEntitySyncTick = totalTicks;
             }
             lastFlushNs = System.nanoTime() - t0;
             return;
@@ -3468,13 +3536,48 @@ public final class RegionEngine {
         if (mapSyncer.hasOverlappingMaps()) {
             mapSyncer.flushDirtyPixels(level);
         }
-        if (ticksRun > 0 || ignoreBudget) {
+        if (entitiesNeedSync) {
             drainAndHandOffExitedEntities(level);
             if (!nativeEntityToUuid.isEmpty()) {
                 syncNativeEntitiesToLevel(level);
             }
+            lastEntitySyncTick = totalTicks;
         }
         lastFlushNs = System.nanoTime() - t0;
+    }
+
+    private void spawnHandedOffArrows(ServerLevel level, String[] specs) {
+        if (specs == null || specs.length == 0 || level == null) {
+            return;
+        }
+        for (String spec : specs) {
+            if (spec == null || spec.isEmpty()) {
+                continue;
+            }
+            String[] p = spec.split("\\|", -1);
+            if (p.length < 14) {
+                continue;
+            }
+            try {
+                double wx = originX + Double.parseDouble(p[1]);
+                double wy = originY + Double.parseDouble(p[2]);
+                double wz = originZ + Double.parseDouble(p[3]);
+                double vx = Double.parseDouble(p[4]);
+                double vy = Double.parseDouble(p[5]);
+                double vz = Double.parseDouble(p[6]);
+                int pickup = Integer.parseInt(p[7]);
+                double damage = Double.parseDouble(p[8]);
+                boolean hasOwner = Integer.parseInt(p[9]) != 0;
+                int u0 = Integer.parseInt(p[10]);
+                int u1 = Integer.parseInt(p[11]);
+                int u2 = Integer.parseInt(p[12]);
+                int u3 = Integer.parseInt(p[13]);
+                NucleationRegionManager.handOffExitedArrow(
+                        level, wx, wy, wz, vx, vy, vz, pickup, damage,
+                        hasOwner, u0, u1, u2, u3, this);
+            } catch (RuntimeException ignored) {
+            }
+        }
     }
 
     private void spawnHandedOffItems(ServerLevel level, String[] specs) {
@@ -3512,16 +3615,19 @@ public final class RegionEngine {
             return;
         }
         final String[][] exitedItems = new String[1][];
+        final String[][] exitedArrows = new String[1][];
         final String[][] exitedCarts = new String[1][];
         withNativeLock(() -> {
             if (handle != 0) {
                 exitedItems[0] = NativeTickBridge.nativeDrainExitedItems(handle);
+                exitedArrows[0] = NativeTickBridge.nativeDrainExitedArrows(handle);
                 if (!nativeEntityToUuid.isEmpty()) {
                     exitedCarts[0] = NativeTickBridge.nativeDrainExitedMinecarts(handle);
                 }
             }
         });
         spawnHandedOffItems(level, exitedItems[0]);
+        spawnHandedOffArrows(level, exitedArrows[0]);
 
         String[] carts = exitedCarts[0];
         if (carts == null || carts.length == 0) {
@@ -3556,14 +3662,37 @@ public final class RegionEngine {
                         ownedEntityUuids.remove(rider.getUUID());
                     }
                     if (Double.isFinite(wx) && Double.isFinite(wy) && Double.isFinite(wz)) {
+                        // Ensure floating-point rounding on an exact face never leaves the
+                        // released cart inside this region's integer block box.
+                        BlockPos bp = BlockPos.containing(wx, wy, wz);
+                        if (box.isInside(bp)) {
+                            if (vx > 1e-6 && bp.getX() == box.maxX()) {
+                                wx = (box.maxX() + 1) + 1e-3;
+                            } else if (vx < -1e-6 && bp.getX() == box.minX()) {
+                                wx = box.minX() - 1e-3;
+                            }
+                            if (vz > 1e-6 && bp.getZ() == box.maxZ()) {
+                                wz = (box.maxZ() + 1) + 1e-3;
+                            } else if (vz < -1e-6 && bp.getZ() == box.minZ()) {
+                                wz = box.minZ() - 1e-3;
+                            }
+                            if (vy > 1e-6 && bp.getY() == box.maxY()) {
+                                wy = (box.maxY() + 1) + 1e-3;
+                            } else if (vy < -1e-6 && bp.getY() == box.minY()) {
+                                wy = box.minY() - 1e-3;
+                            }
+                        }
                         ent.setPos(wx, wy, wz);
+                        ent.setOldPosAndRot();
                     }
+                    ent.setNoGravity(false);
                     if (Double.isFinite(vx) && Double.isFinite(vy) && Double.isFinite(vz)) {
                         ent.setDeltaMovement(vx, vy, vz);
                     }
                     if (Float.isFinite(yaw)) {
                         ent.setYRot(yaw);
                     }
+                    ent.needsSync = true;
                     if (ent instanceof AbstractMinecartContainer cont && !invSpec.isEmpty()) {
                         cont.clearContent();
                         for (String entry : invSpec.split(",")) {
@@ -3577,6 +3706,14 @@ public final class RegionEngine {
                                 }
                             }
                         }
+                    }
+                    // If the cart crossed straight into another Nucleation region, hand it
+                    // off immediately; otherwise record exit grace against this region.
+                    RegionEngine dest = NucleationRegionManager.findContaining(level, ent.blockPosition());
+                    if (dest != null && dest != this && !dest.isSnbtManaged()) {
+                        dest.adoptIncomingEntity(level, ent);
+                    } else {
+                        NucleationRegionManager.recordExitGrace(ent.getUUID(), this);
                     }
                 }
             } catch (RuntimeException ignored) {
@@ -3621,6 +3758,7 @@ public final class RegionEngine {
             Vec3 cur = ent.position();
             if (Math.abs(cur.x - wx) > 1e-5 || Math.abs(cur.y - wy) > 1e-5 || Math.abs(cur.z - wz) > 1e-5) {
                 ent.setPos(wx, wy, wz);
+                ent.needsSync = true;
                 for (Entity rider : ent.getPassengers()) {
                     ent.positionRider(rider);
                 }

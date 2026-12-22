@@ -393,6 +393,9 @@ public final class NativeTickBridge {
     /** Drain minecarts that rolled outside the region bounds ("id|lx|ly|lz|vx|vy|vz|yaw|slot:count:itemId,..."). */
     public static native String[] nativeDrainExitedMinecarts(long handle);
 
+    /** Drain airborne arrows that exited the region bounds ("id|lx|ly|lz|vx|vy|vz|pickup|damage|hasOwner|u0|u1|u2|u3"). */
+    public static native String[] nativeDrainExitedArrows(long handle);
+
     /** Enable/disable per-region tick history recording (capacity 0 = default 512, max 4096). */
     public static native void nativeSetHistoryRecording(long handle, boolean enabled, int capacity);
 

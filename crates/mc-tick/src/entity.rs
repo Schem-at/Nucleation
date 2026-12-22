@@ -704,6 +704,17 @@ pub enum PendingSpawn {
         /// Spawn position.
         pos: [f64; 3],
     },
+    /// A projectile arrow fired by a dispenser (`ArrowDispenseBehavior`).
+    Arrow {
+        /// Spawn position (dispenser mouth).
+        pos: [f64; 3],
+        /// Initial velocity in blocks/tick.
+        vel: [f64; 3],
+        /// Vanilla pickup flag (`1` = allowed).
+        pickup: u8,
+        /// Base damage (`2.0`).
+        damage: f64,
+    },
 }
 
 /// A projectile launched inside a neighbouring target. It hits the target

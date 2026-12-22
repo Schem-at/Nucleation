@@ -3,6 +3,7 @@ package io.schemat.nucleation.tick;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.reflect.TypeToken;
+import io.schemat.nucleation.tick.mixin.AbstractArrowAccessor;
 import java.io.IOException;
 import java.io.Reader;
 import java.io.Writer;
@@ -11,6 +12,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -28,9 +30,12 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.entity.projectile.arrow.AbstractArrow;
+import net.minecraft.world.entity.projectile.arrow.Arrow;
 import net.minecraft.world.entity.vehicle.minecart.AbstractMinecart;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
@@ -83,6 +88,8 @@ public final class NucleationRegionManager {
     private static volatile RegionEngine[] REGION_ARRAY = new RegionEngine[0];
     private static final Map<UUID, WatchedContainer> WATCHED_CONTAINERS = new LinkedHashMap<>();
     private static final Set<UUID> HUD_SUBSCRIBERS = new HashSet<>();
+    /** Entities that just exited a region and must not be re-adopted by that same region until they leave it. */
+    private static final Map<UUID, RegionEngine> EXIT_GRACE = new HashMap<>();
     private static final ThreadLocal<Boolean> FLUSHING = ThreadLocal.withInitial(() -> Boolean.FALSE);
     private static long hudTickCounter = 0;
 
@@ -171,23 +178,84 @@ public final class NucleationRegionManager {
         return false;
     }
 
+    public static void recordExitGrace(UUID entityUuid, RegionEngine source) {
+        if (entityUuid == null || source == null) {
+            return;
+        }
+        if (EXIT_GRACE.size() > 1024) {
+            EXIT_GRACE.clear();
+        }
+        EXIT_GRACE.put(entityUuid, source);
+    }
+
     /**
-     * Seamlessly adopt a vanilla {@link ItemEntity} or {@link AbstractMinecart}
-     * that enters a bound region so items and minecarts cross smoothly from the
-     * vanilla world (or an adjacent region) into native accelerated physics.
+     * Seamlessly adopt a vanilla {@link ItemEntity}, {@link AbstractMinecart},
+     * or airborne {@link AbstractArrow} that enters a bound region so entities
+     * cross smoothly from the vanilla world (or an adjacent region) into native
+     * accelerated physics.
      */
     public static boolean tryAdoptIncomingEntity(ServerLevel level, Entity entity) {
         if (entity == null || !entity.isAlive() || isFlushing()) {
             return false;
         }
-        if (!(entity instanceof ItemEntity) && !(entity instanceof AbstractMinecart)) {
+        boolean isArrow = entity instanceof AbstractArrow;
+        if (!(entity instanceof ItemEntity) && !(entity instanceof AbstractMinecart) && !isArrow) {
+            return false;
+        }
+        if (isArrow && ((AbstractArrowAccessor) entity).nucleation$isInGround()) {
             return false;
         }
         RegionEngine target = findContaining(level, entity.blockPosition());
+        RegionEngine graceSource = EXIT_GRACE.get(entity.getUUID());
+        if (graceSource != null) {
+            if (target == graceSource) {
+                return false;
+            }
+            EXIT_GRACE.remove(entity.getUUID());
+        }
         if (target == null || target.isSnbtManaged() || target.ownsEntity(entity.getUUID())) {
             return false;
         }
         return target.adoptIncomingEntity(level, entity);
+    }
+
+    /**
+     * Hand off an airborne arrow that exited {@code source}'s bounds (or is
+     * about to strike a host-owned halo block): inject directly into another
+     * region if it landed inside one, else spawn a real vanilla {@link Arrow}.
+     */
+    public static void handOffExitedArrow(
+            ServerLevel level,
+            double wx, double wy, double wz,
+            double vx, double vy, double vz,
+            int pickup, double damage,
+            boolean hasOwner, int u0, int u1, int u2, int u3,
+            RegionEngine source
+    ) {
+        if (level == null || !Double.isFinite(wx) || !Double.isFinite(wy) || !Double.isFinite(wz)) {
+            return;
+        }
+        BlockPos bp = BlockPos.containing(wx, wy, wz);
+        RegionEngine dest = findContaining(level, bp);
+        if (dest != null && dest != source && !dest.isSnbtManaged()) {
+            dest.injectNativeArrow(wx, wy, wz, vx, vy, vz, hasOwner, u0, u1, u2, u3, pickup, damage);
+            return;
+        }
+        Arrow arrow = new Arrow(level, wx, wy, wz, new ItemStack(Items.ARROW), null);
+        arrow.setDeltaMovement(vx, vy, vz);
+        arrow.setBaseDamage(damage);
+        arrow.pickup = AbstractArrow.Pickup.byOrdinal(Math.max(0, Math.min(2, pickup)));
+        if (hasOwner) {
+            long msb = ((long) u0 << 32) | (u1 & 0xFFFFFFFFL);
+            long lsb = ((long) u2 << 32) | (u3 & 0xFFFFFFFFL);
+            Entity owner = level.getEntity(new UUID(msb, lsb));
+            if (owner != null) {
+                arrow.setOwner(owner);
+            }
+        }
+        arrow.needsSync = true;
+        recordExitGrace(arrow.getUUID(), source);
+        level.addFreshEntity(arrow);
     }
 
     /**

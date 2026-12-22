@@ -1651,6 +1651,26 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeDr
     vec_string_to_java_array(&mut env, &carts)
 }
 
+/// Drain airborne arrows that exited the region bounds as `"id|lx|ly|lz|vx|vy|vz|pickup|damage|hasOwner|u0|u1|u2|u3"`.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeDrainExitedArrows<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> jni::sys::jobjectArray {
+    if handle == 0 {
+        return std::ptr::null_mut();
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    let arrows = engine.drain_exited_arrows();
+    if arrows.is_empty() {
+        return std::ptr::null_mut();
+    }
+    vec_string_to_java_array(&mut env, &arrows)
+}
+
 /// Enable or disable per-region tick history recording (ring-buffer capacity `1..=4096`, `0` = default 512).
 #[no_mangle]
 pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeSetHistoryRecording<

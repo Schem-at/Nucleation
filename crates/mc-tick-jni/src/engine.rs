@@ -2606,7 +2606,7 @@ impl FabricRegionEngine {
             .into_iter()
             .map(|it| {
                 format!(
-                    "{}|{}|{:.6}|{:.6}|{:.6}|{:.6}|{:.6}|{:.6}|{}|{}",
+                    "{}|{}|{:.9}|{:.9}|{:.9}|{:.9}|{:.9}|{:.9}|{}|{}",
                     it.item_id,
                     it.count,
                     it.pos[0],
@@ -2631,7 +2631,7 @@ impl FabricRegionEngine {
             .into_iter()
             .map(|it| {
                 format!(
-                    "{}|{}|{:.6}|{:.6}|{:.6}|{:.6}|{:.6}|{:.6}|{}|{}",
+                    "{}|{}|{:.9}|{:.9}|{:.9}|{:.9}|{:.9}|{:.9}|{}|{}",
                     it.item_id,
                     it.count,
                     it.pos[0],
@@ -2666,7 +2666,7 @@ impl FabricRegionEngine {
                     .collect::<Vec<_>>()
                     .join(",");
                 format!(
-                    "{}|{:.6}|{:.6}|{:.6}|{:.6}|{:.6}|{:.6}|{:.3}|{}",
+                    "{}|{:.9}|{:.9}|{:.9}|{:.9}|{:.9}|{:.9}|{:.3}|{}",
                     c.id,
                     c.pos[0],
                     c.pos[1],
@@ -2676,6 +2676,44 @@ impl FabricRegionEngine {
                     c.vel[2],
                     c.yaw,
                     inv_str
+                )
+            })
+            .collect()
+    }
+
+    /// Drain airborne arrows that flew outside the region bounds (or struck a
+    /// host-owned halo block) so the host server or an adjacent region can
+    /// resume vanilla flight and target-block impacts seamlessly.
+    /// Format per entry: `"id|lx|ly|lz|vx|vy|vz|pickup|damage|hasOwner|u0|u1|u2|u3"`.
+    pub fn drain_exited_arrows(&mut self) -> Vec<String> {
+        self.flush_jit_to_sim();
+        let exited = self.sim.take_exited_arrows();
+        if exited.is_empty() {
+            return Vec::new();
+        }
+        exited
+            .into_iter()
+            .map(|a| {
+                let (has_owner, u) = match a.owner {
+                    Some(u) => (1, u),
+                    None => (0, [0; 4]),
+                };
+                format!(
+                    "{}|{:.9}|{:.9}|{:.9}|{:.9}|{:.9}|{:.9}|{}|{:.6}|{}|{}|{}|{}|{}",
+                    a.id,
+                    a.pos[0],
+                    a.pos[1],
+                    a.pos[2],
+                    a.vel[0],
+                    a.vel[1],
+                    a.vel[2],
+                    a.pickup,
+                    a.damage,
+                    has_owner,
+                    u[0],
+                    u[1],
+                    u[2],
+                    u[3],
                 )
             })
             .collect()
@@ -5137,6 +5175,173 @@ mod tests {
         let exited = engine.drain_exited_minecarts();
         assert_eq!(exited.len(), 1, "minecart rolling past x=2 must exit: {exited:?}");
         assert!(engine.export_entities().is_empty(), "exited minecart must be removed from native");
+    }
+
+    #[test]
+    fn fast_batch_minecart_exits_at_exact_boundary_without_overshooting() {
+        // 8x3x1 powered-rail strip; starts empty so Tier 1/2 compiles first,
+        // then adopts a chest minecart and runs a 200-tick fast batch.
+        let mut blocks = Vec::new();
+        for x in 0..8 {
+            blocks.push((Pos::new(x, 0, 0), 1));
+            blocks.push((Pos::new(x, 1, 0), 2));
+        }
+        let snap = RegionSnapshot {
+            origin: Pos::new(0, 0, 0),
+            size: (8, 3, 1),
+            palette: vec![
+                "minecraft:air".into(),
+                "minecraft:stone".into(),
+                "minecraft:powered_rail[powered=true,shape=east_west,waterlogged=false]".into(),
+            ],
+            blocks,
+            block_entities: Vec::new(),
+            data_version: 0,
+            comparator_outputs: Vec::new(),
+            containers: Vec::new(),
+            pending_ticks: Vec::new(),
+            entities: Vec::new(),
+        };
+        let mut engine = FabricRegionEngine::from_snapshot(snap).expect("bind");
+        // Warm up so Tier 1 / Tier 2 activates on the empty region.
+        engine.step(20, false);
+
+        let cart = FabricRegionEngine::build_spawned_minecart(
+            "minecraft:chest_minecart".into(),
+            [0.5, 1.0625, 0.5],
+            [0.4, 0.0, 0.0],
+            0.0,
+            false,
+            true,
+            vec![ItemStack {
+                slot: 0,
+                id: "minecraft:diamond".into(),
+                count: 3,
+                contents: None,
+            }],
+            Vec::new(),
+        );
+        engine.spawn_entity(&cart).expect("adopt chest_minecart");
+
+        // Single 200-tick fast batch (like a 200x region).
+        engine.step(200, false);
+        let exited = engine.drain_exited_minecarts();
+        assert_eq!(exited.len(), 1, "chest minecart must exit cleanly: {exited:?}");
+        let parts: Vec<&str> = exited[0].split('|').collect();
+        let lx: f64 = parts[1].parse().expect("lx");
+        let ly: f64 = parts[2].parse().expect("ly");
+        let vx: f64 = parts[4].parse().expect("vx");
+        assert!(
+            (8.0..=9.5).contains(&lx),
+            "cart must exit right across x=8 without overshooting into margin air: lx={lx}, spec={}",
+            exited[0]
+        );
+        assert!(ly >= 0.9, "cart must not fall into void before exiting: ly={ly}");
+        assert!(vx > 0.2, "cart must keep forward momentum on exit: vx={vx}");
+        assert!(
+            parts[8].contains("0:3:minecraft:diamond"),
+            "chest minecart inventory must survive exit: {}",
+            parts[8]
+        );
+        assert!(engine.export_entities().is_empty());
+    }
+
+    #[test]
+    fn dispenser_arrow_hits_interior_target_block() {
+        let snap = RegionSnapshot {
+            origin: Pos::new(0, 0, 0),
+            size: (5, 3, 1),
+            palette: vec![
+                "minecraft:air".into(),
+                "minecraft:dispenser[facing=east,triggered=false]".into(),
+                "minecraft:target[power=0]".into(),
+            ],
+            blocks: vec![(Pos::new(0, 1, 0), 1), (Pos::new(4, 1, 0), 2)],
+            block_entities: Vec::new(),
+            data_version: 0,
+            comparator_outputs: Vec::new(),
+            containers: vec![ContainerSnapshot {
+                pos: Pos::new(0, 1, 0),
+                block_name: "minecraft:dispenser".into(),
+                stacks: vec![ItemStack {
+                    slot: 0,
+                    id: "minecraft:arrow".into(),
+                    count: 4,
+                    contents: None,
+                }],
+                blocked_slots: 0,
+            }],
+            pending_ticks: Vec::new(),
+            entities: Vec::new(),
+        };
+        let mut engine = FabricRegionEngine::from_snapshot(snap).expect("bind");
+        engine
+            .set_block(Pos::new(-1, 1, 0), "minecraft:redstone_block")
+            .expect("power dispenser");
+        engine.step(12, false);
+        let desc = engine
+            .sim
+            .registry()
+            .descriptor(engine.sim.world().get(Pos::new(4, 1, 0)))
+            .unwrap_or("");
+        assert!(
+            desc.starts_with("minecraft:target[power=") && desc != "minecraft:target[power=0]",
+            "dispenser arrow must hit interior target block and emit power: got {desc}"
+        );
+        assert!(engine.drain_exited_arrows().is_empty());
+    }
+
+    #[test]
+    fn dispenser_arrow_exits_region_without_swallowing_halo_target() {
+        let snap = RegionSnapshot {
+            origin: Pos::new(0, 0, 0),
+            size: (3, 3, 1),
+            palette: vec![
+                "minecraft:air".into(),
+                "minecraft:dispenser[facing=east,triggered=false]".into(),
+                "minecraft:target[power=0]".into(),
+            ],
+            blocks: vec![
+                (Pos::new(0, 1, 0), 1),
+                // Halo target block just outside sim_bounds (x=3 >= size.0=3)
+                (Pos::new(3, 1, 0), 2),
+            ],
+            block_entities: Vec::new(),
+            data_version: 0,
+            comparator_outputs: Vec::new(),
+            containers: vec![ContainerSnapshot {
+                pos: Pos::new(0, 1, 0),
+                block_name: "minecraft:dispenser".into(),
+                stacks: vec![ItemStack {
+                    slot: 0,
+                    id: "minecraft:arrow".into(),
+                    count: 4,
+                    contents: None,
+                }],
+                blocked_slots: 0,
+            }],
+            pending_ticks: Vec::new(),
+            entities: Vec::new(),
+        };
+        let mut engine = FabricRegionEngine::from_snapshot(snap).expect("bind");
+        engine
+            .set_block(Pos::new(-1, 1, 0), "minecraft:redstone_block")
+            .expect("power dispenser");
+        engine.step(12, false);
+        let exited = engine.drain_exited_arrows();
+        assert_eq!(exited.len(), 1, "arrow heading into halo target must exit to host: {exited:?}");
+        let parts: Vec<&str> = exited[0].split('|').collect();
+        let vx: f64 = parts[4].parse().expect("vx");
+        assert!(vx > 0.5, "exited arrow must keep east velocity: vx={vx}, spec={}", exited[0]);
+        let halo_desc = engine
+            .sim
+            .registry()
+            .descriptor(engine.sim.world().get(Pos::new(3, 1, 0)))
+            .unwrap_or("");
+        assert_eq!(
+            halo_desc, "minecraft:target[power=0]",
+            "halo target must remain untouched so host vanilla world handles the impact"
+        );
     }
 
     #[test]

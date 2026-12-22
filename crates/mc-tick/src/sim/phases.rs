@@ -283,6 +283,10 @@ impl Simulation {
             || self.item_entities.wire_orientation.is_some()
             || !self.minecarts.is_empty()
             || !self.tnts.is_empty()
+            || !self.arrows.is_empty()
+            || !self.wind_charges.is_empty()
+            || !self.breeze_ai.is_empty()
+            || (self.world.sim_bounds().is_some() && !self.item_entities.items.is_empty())
             || self
                 .bodies
                 .iter()
@@ -880,6 +884,7 @@ impl Simulation {
                         }
                     }
                     self.emit_entity_events();
+                    self.evict_out_of_bounds_entities();
                     self.in_tick = false;
                     self.phase = None;
                 }
@@ -907,6 +912,7 @@ impl Simulation {
             }
         }
         self.emit_entity_events();
+        self.evict_out_of_bounds_entities();
         self.in_tick = false;
         self.phase = None;
         self.tick += 1;
@@ -1135,6 +1141,7 @@ impl Simulation {
                             }
                         }
                         self.emit_entity_events();
+                        self.evict_out_of_bounds_entities();
                         self.in_tick = false;
                         self.phase = None;
                         self.tick += 1;

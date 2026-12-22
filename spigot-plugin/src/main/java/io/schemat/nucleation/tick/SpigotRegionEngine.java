@@ -141,6 +141,7 @@ public final class SpigotRegionEngine {
     private volatile int visualSkipMask = NativeTickBridge.VISUAL_PRESET_ALL;
     private volatile int flushBudgetMs = 12;
     private long serverTickCounter = 0;
+    private long lastEntitySyncTick = -1L;
 
     private final Map<Long, String> pendingInteriorEdits = new LinkedHashMap<>();
     private final Map<Long, String> pendingHaloEdits = new LinkedHashMap<>();
@@ -1920,12 +1921,14 @@ public final class SpigotRegionEngine {
             lastStats = new StepStats(ticksRun, stopReason, tier, compiledCompiles, jitCodeBytes, elapsedNs, totalTicks);
         }
         lastBlockDeltas = blockDeltaCount;
+        boolean entitiesNeedSync = ticksRun > 0 || ignoreBudget || totalTicks != lastEntitySyncTick;
         if (blockDeltaCount == 0 && compDeltaCount == 0 && invDeltaCount == 0) {
-            if (ticksRun > 0 || ignoreBudget) {
+            if (entitiesNeedSync) {
                 drainAndHandOffExitedEntities(world);
                 if (!nativeEntityToUuid.isEmpty()) {
                     syncNativeEntitiesToWorld(world);
                 }
+                lastEntitySyncTick = totalTicks;
             }
             lastFlushNs = System.nanoTime() - t0;
             return;
@@ -2080,11 +2083,12 @@ public final class SpigotRegionEngine {
         if (mapSyncer.hasOverlappingMaps()) {
             mapSyncer.flushDirtyPixels(world);
         }
-        if (ticksRun > 0 || ignoreBudget) {
+        if (entitiesNeedSync) {
             drainAndHandOffExitedEntities(world);
             if (!nativeEntityToUuid.isEmpty()) {
                 syncNativeEntitiesToWorld(world);
             }
+            lastEntitySyncTick = totalTicks;
         }
         lastFlushNs = System.nanoTime() - t0;
     }
@@ -2092,10 +2096,12 @@ public final class SpigotRegionEngine {
     private void drainAndHandOffExitedEntities(World world) {
         if (closed || handle == 0 || world == null) return;
         final String[][] exitedItems = new String[1][];
+        final String[][] exitedArrows = new String[1][];
         final String[][] exitedCarts = new String[1][];
         withNativeLock(() -> {
             if (handle != 0) {
                 exitedItems[0] = NativeTickBridge.nativeDrainExitedItems(handle);
+                exitedArrows[0] = NativeTickBridge.nativeDrainExitedArrows(handle);
                 if (!nativeEntityToUuid.isEmpty()) {
                     exitedCarts[0] = NativeTickBridge.nativeDrainExitedMinecarts(handle);
                 }
@@ -2127,6 +2133,32 @@ public final class SpigotRegionEngine {
                 } catch (RuntimeException ignored) {}
             }
         }
+        if (exitedArrows[0] != null) {
+            for (String spec : exitedArrows[0]) {
+                if (spec == null || spec.isEmpty()) continue;
+                String[] p = spec.split("\\|", -1);
+                if (p.length < 14) continue;
+                try {
+                    double wx = originX + Double.parseDouble(p[1]);
+                    double wy = originY + Double.parseDouble(p[2]);
+                    double wz = originZ + Double.parseDouble(p[3]);
+                    double vx = Double.parseDouble(p[4]);
+                    double vy = Double.parseDouble(p[5]);
+                    double vz = Double.parseDouble(p[6]);
+                    int pickup = Integer.parseInt(p[7]);
+                    double damage = Double.parseDouble(p[8]);
+                    org.bukkit.entity.Arrow arrow = world.spawn(
+                            new Location(world, wx, wy, wz), org.bukkit.entity.Arrow.class);
+                    arrow.setVelocity(new Vector(vx, vy, vz));
+                    arrow.setDamage(damage);
+                    arrow.setPickupStatus(switch (pickup) {
+                        case 1 -> AbstractArrow.PickupStatus.ALLOWED;
+                        case 2 -> AbstractArrow.PickupStatus.CREATIVE_ONLY;
+                        default -> AbstractArrow.PickupStatus.DISALLOWED;
+                    });
+                } catch (RuntimeException ignored) {}
+            }
+        }
         if (exitedCarts[0] != null) {
             for (String spec : exitedCarts[0]) {
                 if (spec == null || spec.isEmpty()) continue;
@@ -2145,6 +2177,14 @@ public final class SpigotRegionEngine {
                     if (uuid == null) continue;
                     Entity ent = Bukkit.getEntity(uuid);
                     if (ent != null && ent.isValid()) {
+                        int bx = (int) Math.floor(wx), by = (int) Math.floor(wy), bz = (int) Math.floor(wz);
+                        if (box.contains(bx, by, bz)) {
+                            if (vx > 1e-6 && bx == box.maxX()) wx = (box.maxX() + 1) + 1e-3;
+                            else if (vx < -1e-6 && bx == box.minX()) wx = box.minX() - 1e-3;
+                            if (vz > 1e-6 && bz == box.maxZ()) wz = (box.maxZ() + 1) + 1e-3;
+                            else if (vz < -1e-6 && bz == box.minZ()) wz = box.minZ() - 1e-3;
+                        }
+                        ent.setGravity(true);
                         ent.teleport(new Location(world, wx, wy, wz, yaw, 0f));
                         ent.setVelocity(new Vector(vx, vy, vz));
                     }

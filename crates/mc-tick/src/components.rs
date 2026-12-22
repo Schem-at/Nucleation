@@ -1806,6 +1806,52 @@ impl<P: PowerSource> BlockBehaviour for Dropper<P> {
         let Some((id, count)) = ctx.inventory_slot(pos, slot) else {
             return;
         };
+        if self.dispenser
+            && matches!(
+                id.as_str(),
+                "minecraft:arrow"
+                    | "minecraft:spectral_arrow"
+                    | "minecraft:tipped_arrow"
+                    | "arrow"
+                    | "spectral_arrow"
+                    | "tipped_arrow"
+            )
+        {
+            // Vanilla `ProjectileDispenseBehavior` / `ArrowItem.asProjectile`:
+            // spawns at the block centre offset by 0.7 along `facing`, then
+            // `Projectile.shoot(dx, dy + 0.1, dz, 1.1f, 6.0f)`.
+            let (dx, dy, dz) = self.facing.delta();
+            let sx = f64::from(pos.x) + 0.5 + 0.7 * f64::from(dx);
+            let sy = f64::from(pos.y) + 0.5 + 0.7 * f64::from(dy);
+            let sz = f64::from(pos.z) + 0.5 + 0.7 * f64::from(dz);
+            let mut vx = f64::from(dx);
+            let mut vy = f64::from(dy) + 0.1;
+            let mut vz = f64::from(dz);
+            let norm = (vx * vx + vy * vy + vz * vz).sqrt();
+            if norm > 1e-9 {
+                vx /= norm;
+                vy /= norm;
+                vz /= norm;
+            }
+            if let Some(rng) = ctx.item_entities.rng.as_mut() {
+                const SPREAD: f64 = 0.007_499_999_832_361_937 * 6.0;
+                vx += rng.next_gaussian() * SPREAD;
+                vy += rng.next_gaussian() * SPREAD;
+                vz += rng.next_gaussian() * SPREAD;
+            }
+            const ARROW_POWER: f64 = 1.1;
+            ctx.item_entities
+                .pending_spawns
+                .push(crate::entity::PendingSpawn::Arrow {
+                    pos: [sx, sy, sz],
+                    vel: [vx * ARROW_POWER, vy * ARROW_POWER, vz * ARROW_POWER],
+                    pickup: 1,
+                    damage: 2.0,
+                });
+            let remaining = count - 1;
+            ctx.set_inventory_slot(pos, slot, (remaining > 0).then(|| (id.clone(), remaining)));
+            return;
+        }
         if self.dispenser && crate::vanilla::is_projectile_egg(&id) {
             let target = pos.offset(self.facing);
             let states = ctx.states;

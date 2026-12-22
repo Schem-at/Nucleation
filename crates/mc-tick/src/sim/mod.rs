@@ -22,7 +22,7 @@ pub use transitions::{TransitionRunner, TransitionStats};
 
 mod checkpoint;
 mod entities;
-pub use entities::{ExitedItem, ExitedMinecart};
+pub use entities::{ExitedArrow, ExitedItem, ExitedMinecart};
 mod phases;
 #[cfg(test)]
 mod tests;
@@ -574,6 +574,12 @@ pub struct Simulation {
     wind_charges: Vec<crate::projectiles::WindChargeState>,
     breeze_ai: std::collections::HashMap<u32, crate::projectiles::BreezeAiState>,
     players: std::collections::HashMap<[i32; 4], crate::projectiles::VirtualPlayer>,
+    /// Boundary-exited entities captured immediately on the exact tick they
+    /// cross outside `world.sim_bounds()` so multi-tick fast batches never
+    /// overshoot them into empty margin air.
+    pending_exited_items: Vec<ExitedItem>,
+    pending_exited_minecarts: Vec<ExitedMinecart>,
+    pending_exited_arrows: Vec<ExitedArrow>,
     /// Which version's `Entity.load` Motion handling the authored spawns run
     /// under. See [`crate::motion`] — it decides whether a nan cart exists.
     motion_semantics: crate::motion::MotionSemantics,
@@ -803,6 +809,9 @@ impl Simulation {
             wind_charges: Vec::new(),
             breeze_ai: std::collections::HashMap::new(),
             players: std::collections::HashMap::new(),
+            pending_exited_items: Vec::new(),
+            pending_exited_minecarts: Vec::new(),
+            pending_exited_arrows: Vec::new(),
             motion_semantics: crate::motion::MotionSemantics::default(),
             data_version: None,
             experimental_minecarts: false,
