@@ -1,23 +1,27 @@
 //! Evolutionary / genetic redstone circuit optimizer built on top of
-//! [`mc_tick::batch::PopulationRunner`] and [`crate::CheckSet`].
+//! persistent thread-local checkpoint pooling ([`PooledPopulationEvaluator`])
+//! and 64-lane bit-sliced SIMD evaluation ([`crate::simd_batch::SimdCircuit`]).
 //!
 //! Automatically discovers tunable circuit timing/mode parameters (repeater
 //! delays `1..=4`, and optionally comparator modes `compare`/`subtract`) from
 //! any [`Simulation`] without prior circuit knowledge, then searches across CPU
-//! cores using zero-allocation checkpoint restoration to:
+//! cores using zero-allocation checkpoint restoration (or 64-lane bit-sliced
+//! SIMD for pure logic circuits) to:
 //!
 //! - repair mistimed / broken circuits so every [`crate::Check`] passes, and
 //! - minimize settle latency (ticks) and unnecessary edits once passing.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
-use mc_tick::batch::PopulationRunner;
-use mc_tick::{intern_companions, register_all_at, Bounds, Pos, Simulation, StateId, StopReason};
+use mc_tick::{intern_companions, register_all_at, Bounds, Pos, Simulation, StateId};
 use serde::{Deserialize, Serialize};
 
 use crate::check::{Baseline, CheckSet};
 use crate::scenario::{execute_scenario, RunSummary, Scenario};
+use crate::simd_batch::{eval_genomes_simd_parallel, SimdCircuit};
 
 /// Category of tunable redstone block parameter discovered in a circuit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -407,7 +411,223 @@ pub struct EvolutionReport {
     pub history: Vec<GenerationSummary>,
 }
 
-/// Parallel elitist genetic algorithm engine powered by [`PopulationRunner`].
+/// One lever input event applied across all 64 SIMD lanes at `tick`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimdTimedInput {
+    /// Tick offset when this lever state change fires.
+    pub tick: u64,
+    /// Input lever index into [`SimdCircuit::input_positions`].
+    pub input_index: usize,
+    /// Target lever state (`true` = powered, `false` = unpowered).
+    pub powered: bool,
+}
+
+/// Expected output probe state verified at the end of a [`SimdEvalScenario`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimdOutputExpectation {
+    /// Output probe index into [`SimdCircuit::output_positions`].
+    pub output_index: usize,
+    /// Expected boolean state (`true` = powered/lit, `false` = unpowered).
+    pub expected_on: bool,
+}
+
+/// Self-contained timed logic scenario evaluated 64 genomes simultaneously in
+/// [`EvolutionEngine::evolve_simd`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SimdEvalScenario {
+    /// Timed lever input events (sorted automatically before execution).
+    pub inputs: Vec<SimdTimedInput>,
+    /// Maximum game ticks to advance after the final input event.
+    pub settle_ticks: u64,
+    /// Require the circuit to settle (reach quiescence) within `settle_ticks`.
+    pub require_settle: bool,
+    /// Expected post-settle output probe states.
+    pub expected_outputs: Vec<SimdOutputExpectation>,
+}
+
+/// Persistent multi-core thread-local checkpoint pool for evaluating batches of
+/// arbitrary structural or parametric variants across many GA/ML generations
+/// with zero per-generation [`Simulation`] reconstruction.
+#[derive(Debug, Clone, Copy)]
+pub struct PooledPopulationEvaluator {
+    threads: usize,
+}
+
+impl Default for PooledPopulationEvaluator {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
+impl PooledPopulationEvaluator {
+    /// Create a persistent evaluator pool (`threads == 0` uses all available CPU cores).
+    pub fn new(threads: usize) -> Self {
+        let workers = if threads == 0 {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+        } else {
+            threads
+        }
+        .max(1);
+        Self { threads: workers }
+    }
+
+    /// Number of persistent worker threads managed by this pool.
+    pub fn threads(&self) -> usize {
+        self.threads
+    }
+
+    /// Launch a scoped worker pool where each thread runs `init_worker()`
+    /// **once** (e.g. building its own [`Simulation`] + [`mc_tick::Checkpoint`]),
+    /// then executes `driver` which may call [`PooledBatchHandle::eval_batch`]
+    /// repeatedly across any number of generations.
+    pub fn run_session<W, V, T, R, Init, Eval, Driver>(
+        &self,
+        init_worker: Init,
+        eval_variant: Eval,
+        driver: Driver,
+    ) -> R
+    where
+        V: Send + Sync,
+        T: Send,
+        Init: Fn() -> W + Sync,
+        Eval: Fn(&mut W, &V) -> T + Sync,
+        Driver: FnOnce(&mut PooledBatchHandle<'_, V, T>) -> R,
+    {
+        struct BatchState<V, T> {
+            epoch: u64,
+            shutdown: bool,
+            items: Arc<[V]>,
+            results: Vec<Option<T>>,
+            remaining_workers: usize,
+        }
+
+        let workers = self.threads;
+        let state = Mutex::new(BatchState::<V, T> {
+            epoch: 0,
+            shutdown: false,
+            items: Arc::from(Vec::new()),
+            results: Vec::new(),
+            remaining_workers: 0,
+        });
+        let next_idx = AtomicUsize::new(0);
+        let work_cv = Condvar::new();
+        let done_cv = Condvar::new();
+
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    let mut worker_state = init_worker();
+                    let mut seen_epoch = 0u64;
+                    let mut local_out: Vec<(usize, T)> = Vec::new();
+
+                    loop {
+                        let (epoch, items) = {
+                            let mut guard = state.lock().expect("pool lock poisoned");
+                            while !guard.shutdown && guard.epoch == seen_epoch {
+                                guard = work_cv.wait(guard).expect("pool condvar poisoned");
+                            }
+                            if guard.shutdown {
+                                break;
+                            }
+                            (guard.epoch, Arc::clone(&guard.items))
+                        };
+                        seen_epoch = epoch;
+                        local_out.clear();
+
+                        let len = items.len();
+                        loop {
+                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                            if idx >= len {
+                                break;
+                            }
+                            let val = eval_variant(&mut worker_state, &items[idx]);
+                            local_out.push((idx, val));
+                        }
+
+                        let mut guard = state.lock().expect("pool lock poisoned");
+                        for (idx, val) in local_out.drain(..) {
+                            guard.results[idx] = Some(val);
+                        }
+                        guard.remaining_workers -= 1;
+                        if guard.remaining_workers == 0 {
+                            done_cv.notify_one();
+                        }
+                    }
+                });
+            }
+
+            let mut submit = |variants: Vec<V>| -> Vec<T> {
+                let n = variants.len();
+                if n == 0 {
+                    return Vec::new();
+                }
+                let mut results = Vec::with_capacity(n);
+                results.resize_with(n, || None);
+                {
+                    let mut guard = state.lock().expect("pool lock poisoned");
+                    guard.items = Arc::from(variants);
+                    guard.results = results;
+                    guard.remaining_workers = workers;
+                    next_idx.store(0, Ordering::Release);
+                    guard.epoch += 1;
+                    work_cv.notify_all();
+
+                    while guard.remaining_workers > 0 {
+                        guard = done_cv.wait(guard).expect("pool condvar poisoned");
+                    }
+                    let done = std::mem::take(&mut guard.results);
+                    guard.items = Arc::from(Vec::new());
+                    done.into_iter()
+                        .map(|opt| opt.expect("missing pooled worker outcome"))
+                        .collect()
+                }
+            };
+
+            struct ShutdownGuard<'a, V, T> {
+                state: &'a Mutex<BatchState<V, T>>,
+                work_cv: &'a Condvar,
+            }
+            impl<V, T> Drop for ShutdownGuard<'_, V, T> {
+                fn drop(&mut self) {
+                    if let Ok(mut guard) = self.state.lock() {
+                        guard.shutdown = true;
+                        self.work_cv.notify_all();
+                    }
+                }
+            }
+            let _guard = ShutdownGuard {
+                state: &state,
+                work_cv: &work_cv,
+            };
+
+            let mut handle = PooledBatchHandle {
+                submit: &mut submit,
+            };
+            driver(&mut handle)
+        })
+    }
+}
+
+/// Handle passed to the driver closure inside
+/// [`PooledPopulationEvaluator::run_session`] for submitting multi-generation
+/// evaluation batches.
+pub struct PooledBatchHandle<'a, V, T> {
+    submit: &'a mut dyn FnMut(Vec<V>) -> Vec<T>,
+}
+
+impl<V, T> PooledBatchHandle<'_, V, T> {
+    /// Evaluate `variants` in parallel across all persistent worker threads,
+    /// returning outputs in exact input order.
+    pub fn eval_batch(&mut self, variants: Vec<V>) -> Vec<T> {
+        (self.submit)(variants)
+    }
+}
+
+/// Parallel elitist genetic algorithm engine powered by persistent thread-local
+/// checkpoint pooling ([`PooledPopulationEvaluator`]) and optional 64-lane
+/// bit-sliced SIMD evaluation ([`Self::evolve_simd`]).
 pub struct EvolutionEngine {
     config: EvolutionConfig,
 }
@@ -421,8 +641,9 @@ impl EvolutionEngine {
     /// Evolve a circuit against one or more [`Scenario`]s and a [`CheckSet`].
     ///
     /// `make_sim` builds a fresh `(Simulation, Bounds)` for a given world origin
-    /// (called once per worker thread per generation, then checkpoint-reused
-    /// across all candidates in that generation).
+    /// **once per worker thread for the entire evolution run**, reusing each
+    /// thread's [`mc_tick::Checkpoint`] and pre-resolved [`StateId`] tables
+    /// across every generation and candidate.
     pub fn evolve<MakeSim>(
         &self,
         scenarios: &[Scenario],
@@ -455,20 +676,261 @@ impl EvolutionEngine {
         let space = GeneSpace::discover(&probe_sim, self.config.include_comparators);
         let baseline_genome = space.baseline_genome();
 
-        let runner = if self.config.threads == 0 {
-            PopulationRunner::new()
-        } else {
-            PopulationRunner::with_threads(self.config.threads)
-        };
+        let pool = PooledPopulationEvaluator::new(self.config.threads);
+        let fast_wire = self.config.fast_wire;
+        let cfg = &self.config;
 
+        pool.run_session(
+            || {
+                let (mut sim, _) = make_sim(base_origin);
+                sim.world_mut().set_live_wire_plans(true);
+                if fast_wire {
+                    sim.set_fast_wire(true);
+                }
+                let resolved = space.prepare_simulation(&mut sim, base_origin);
+                let base_cp = sim.checkpoint();
+                (sim, base_cp, resolved)
+            },
+            |(sim, base_cp, resolved), genome: &Genome| {
+                sim.restore(base_cp);
+                let mut passed = 0usize;
+                let mut ticks_sum = 0u64;
+                let mut bonus_sum = 0.0f64;
+
+                for (s_idx, scenario) in scenarios.iter().enumerate() {
+                    if s_idx > 0 {
+                        sim.restore(base_cp);
+                    }
+                    space.apply_resolved(sim, resolved, genome);
+                    if let Some(seed) = scenario.rng_seed {
+                        sim.set_rng_seed(seed);
+                    }
+                    if scenario.warmup_ticks > 0 {
+                        let _ = sim.run_until_quiescent(scenario.warmup_ticks);
+                    }
+                    let baseline = Baseline::capture(sim, bounds);
+                    let summary = execute_scenario(sim, scenario);
+                    ticks_sum += summary.ticks_run;
+                    bonus_sum += bonus(sim, &summary);
+                    if checks.verify(sim, &baseline, &summary).is_ok() {
+                        passed += 1;
+                    }
+                }
+
+                let mutations = space.mutations_from_base(genome);
+                let delay_sum = space.delay_sum(genome);
+                let fitness = compute_fitness(
+                    passed,
+                    scenarios.len(),
+                    ticks_sum,
+                    mutations,
+                    delay_sum,
+                    bonus_sum,
+                    cfg,
+                );
+                (
+                    ticks_sum,
+                    CandidateScore {
+                        fitness,
+                        passed_scenarios: passed,
+                        total_scenarios: scenarios.len(),
+                        total_settle_ticks: ticks_sum,
+                        mutations_from_base: mutations,
+                        delay_sum,
+                    },
+                )
+            },
+            |handle| {
+                self.run_ga_loop(&space, baseline_genome, t0, |uncached| {
+                    let outcomes = handle.eval_batch(uncached);
+                    let mut ticks = 0u64;
+                    let mut scores = Vec::with_capacity(outcomes.len());
+                    for (t, score) in outcomes {
+                        ticks += t;
+                        scores.push(score);
+                    }
+                    (ticks, scores)
+                })
+            },
+        )
+    }
+
+    /// Evolve repeater delays and/or comparator modes using the 64-lane
+    /// bit-sliced SIMD evaluator ([`SimdCircuit`]), evaluating **64 distinct
+    /// candidate genomes simultaneously per CPU core**!
+    pub fn evolve_simd(
+        &self,
+        circuit: &SimdCircuit,
+        space: &GeneSpace,
+        scenarios: &[SimdEvalScenario],
+    ) -> EvolutionReport {
+        let t0 = Instant::now();
+        let baseline_genome = space.baseline_genome();
+        let cfg = &self.config;
+        let threads = cfg.threads;
+
+        // Pre-sort each scenario's timed inputs once.
+        let prepared: Vec<(Vec<SimdTimedInput>, u64, bool, &[SimdOutputExpectation])> = scenarios
+            .iter()
+            .map(|s| {
+                let mut ins = s.inputs.clone();
+                ins.sort_by_key(|a| a.tick);
+                (
+                    ins,
+                    s.settle_ticks,
+                    s.require_settle,
+                    s.expected_outputs.as_slice(),
+                )
+            })
+            .collect();
+
+        self.run_ga_loop(space, baseline_genome, t0, |uncached| {
+            let chunk_scores: Vec<(u64, CandidateScore)> = eval_genomes_simd_parallel(
+                circuit,
+                space,
+                &uncached,
+                threads,
+                |circ, state, active| {
+                    let mut passed_counts = [0usize; 64];
+                    let mut settle_ticks_sum = [0u64; 64];
+                    let mut sim_ticks_sum = [0u64; 64];
+
+                    for (s_idx, (inputs, settle_budget, require_settle, expected)) in
+                        prepared.iter().enumerate()
+                    {
+                        if s_idx > 0 {
+                            state.reset_keep_mutations(circ);
+                        }
+
+                        let mut elapsed = 0u64;
+                        let mut last_active_tick = [0u64; 64];
+
+                        for ev in inputs {
+                            if ev.tick > elapsed {
+                                let gap = ev.tick - elapsed;
+                                for _ in 0..gap {
+                                    let act = state.step(circ);
+                                    elapsed += 1;
+                                    if act != 0 {
+                                        let mut bits = act;
+                                        while bits != 0 {
+                                            let lane = bits.trailing_zeros() as usize;
+                                            last_active_tick[lane] = elapsed;
+                                            bits &= bits - 1;
+                                        }
+                                    }
+                                }
+                            }
+                            let mask = if ev.powered { !0u64 } else { 0u64 };
+                            state.set_input_mask(circ, ev.input_index, mask);
+                        }
+
+                        let mut remaining_mask = !0u64;
+                        let settle_start = elapsed;
+                        let mut settle_steps_run = 0u64;
+                        for _ in 0..*settle_budget {
+                            if state.is_all_quiescent() {
+                                break;
+                            }
+                            let act = state.step(circ);
+                            elapsed += 1;
+                            settle_steps_run += 1;
+                            if act != 0 {
+                                let mut bits = act;
+                                while bits != 0 {
+                                    let lane = bits.trailing_zeros() as usize;
+                                    last_active_tick[lane] = elapsed;
+                                    bits &= bits - 1;
+                                }
+                            }
+                        }
+
+                        let still_pending = state.pending_lanes();
+                        if *require_settle {
+                            remaining_mask &= !still_pending;
+                        }
+
+                        for exp in *expected {
+                            let actual = state.output_mask(circ, exp.output_index);
+                            let ok = if exp.expected_on { actual } else { !actual };
+                            remaining_mask &= ok;
+                        }
+
+                        for lane in 0..active {
+                            if ((remaining_mask >> lane) & 1) != 0 {
+                                passed_counts[lane] += 1;
+                            }
+                            let lane_ticks = if ((still_pending >> lane) & 1) != 0 {
+                                settle_start + *settle_budget
+                            } else if last_active_tick[lane] > 0 {
+                                last_active_tick[lane]
+                            } else {
+                                settle_start + settle_steps_run
+                            };
+                            settle_ticks_sum[lane] += lane_ticks;
+                            sim_ticks_sum[lane] += settle_start + settle_steps_run;
+                        }
+                    }
+
+                    (0..active)
+                        .map(|lane| {
+                            (
+                                sim_ticks_sum[lane],
+                                CandidateScore {
+                                    fitness: 0.0,
+                                    passed_scenarios: passed_counts[lane],
+                                    total_scenarios: prepared.len(),
+                                    total_settle_ticks: settle_ticks_sum[lane],
+                                    mutations_from_base: 0,
+                                    delay_sum: 0,
+                                },
+                            )
+                        })
+                        .collect()
+                },
+            );
+
+            let mut total_t = 0u64;
+            let mut scores = Vec::with_capacity(uncached.len());
+            for (genome, (t, mut score)) in uncached.iter().zip(chunk_scores) {
+                total_t += t;
+                let mutations = space.mutations_from_base(genome);
+                let delay_sum = space.delay_sum(genome);
+                score.mutations_from_base = mutations;
+                score.delay_sum = delay_sum;
+                score.fitness = compute_fitness(
+                    score.passed_scenarios,
+                    score.total_scenarios,
+                    score.total_settle_ticks,
+                    mutations,
+                    delay_sum,
+                    0.0,
+                    cfg,
+                );
+                scores.push(score);
+            }
+            (total_t, scores)
+        })
+    }
+
+    fn run_ga_loop<EvalBatch>(
+        &self,
+        space: &GeneSpace,
+        baseline_genome: Genome,
+        t0: Instant,
+        mut eval_uncached: EvalBatch,
+    ) -> EvolutionReport
+    where
+        EvalBatch: FnMut(Vec<Genome>) -> (u64, Vec<CandidateScore>),
+    {
         let mut cache: HashMap<Genome, CandidateScore> = HashMap::new();
         let mut total_evals = 0usize;
         let mut total_ticks = 0u64;
 
-        let eval_batch = |batch: &[Genome],
-                          cache: &mut HashMap<Genome, CandidateScore>,
-                          total_evals: &mut usize,
-                          total_ticks: &mut u64| {
+        let mut eval_batch = |batch: &[Genome],
+                              cache: &mut HashMap<Genome, CandidateScore>,
+                              total_evals: &mut usize,
+                              total_ticks: &mut u64| {
             let mut uncached: Vec<Genome> = Vec::new();
             for g in batch {
                 if !cache.contains_key(g) && !uncached.contains(g) {
@@ -478,83 +940,12 @@ impl EvolutionEngine {
             if uncached.is_empty() {
                 return 0usize;
             }
-
-            let res = runner.eval_mutations_with(
-                &uncached,
-                || {
-                    let (mut sim, _) = make_sim(base_origin);
-                    sim.world_mut().set_live_wire_plans(true);
-                    if self.config.fast_wire {
-                        sim.set_fast_wire(true);
-                    }
-                    let _ = space.prepare_simulation(&mut sim, base_origin);
-                    sim
-                },
-                |sim, genome| {
-                    let resolved = space.prepare_simulation(sim, base_origin);
-                    let mut passed = 0usize;
-                    let mut ticks_sum = 0u64;
-                    let mut bonus_sum = 0.0f64;
-                    let mut last_reason = StopReason::Quiescent;
-                    let pre_scenario_cp = if scenarios.len() > 1 {
-                        Some(sim.checkpoint())
-                    } else {
-                        None
-                    };
-
-                    for (s_idx, scenario) in scenarios.iter().enumerate() {
-                        if s_idx > 0 {
-                            if let Some(ref cp) = pre_scenario_cp {
-                                sim.restore(cp);
-                            }
-                        }
-                        space.apply_resolved(sim, &resolved, genome);
-                        if let Some(seed) = scenario.rng_seed {
-                            sim.set_rng_seed(seed);
-                        }
-                        if scenario.warmup_ticks > 0 {
-                            let _ = sim.run_until_quiescent(scenario.warmup_ticks);
-                        }
-                        let baseline = Baseline::capture(sim, bounds);
-                        let summary = execute_scenario(sim, scenario);
-                        last_reason = summary.stop_reason;
-                        ticks_sum += summary.ticks_run;
-                        bonus_sum += bonus(sim, &summary);
-                        if checks.verify(sim, &baseline, &summary).is_ok() {
-                            passed += 1;
-                        }
-                    }
-
-                    let mutations = space.mutations_from_base(genome);
-                    let delay_sum = space.delay_sum(genome);
-                    let fitness = compute_fitness(
-                        passed,
-                        scenarios.len(),
-                        ticks_sum,
-                        mutations,
-                        delay_sum,
-                        bonus_sum,
-                        &self.config,
-                    );
-                    (
-                        last_reason,
-                        CandidateScore {
-                            fitness,
-                            passed_scenarios: passed,
-                            total_scenarios: scenarios.len(),
-                            total_settle_ticks: ticks_sum,
-                            mutations_from_base: mutations,
-                            delay_sum,
-                        },
-                    )
-                },
-            );
-
             let count = uncached.len();
+            let (ticks, scores) = eval_uncached(uncached.clone());
             *total_evals += count;
-            *total_ticks += res.stats.total_ticks;
-            for (genome, outcome) in uncached.into_iter().zip(res.outcomes) {
-                cache.insert(genome, outcome.value);
+            *total_ticks += ticks;
+            for (genome, score) in uncached.into_iter().zip(scores) {
+                cache.insert(genome, score);
             }
             count
         };
@@ -965,5 +1356,78 @@ mod tests {
         assert!(!report.baseline.all_passed(), "baseline should fail the 14-tick deadline");
         assert!(report.best.all_passed(), "evolved circuit should pass the 14-tick deadline");
         assert!(report.best.total_settle_ticks <= 14);
+    }
+
+    #[test]
+    fn evolve_simd_tightens_and_repairs_repeater_chain_with_mc_tick_parity() {
+        let (mut sim, _bounds) = make_slow_repeater_chain([0, 0, 0]);
+        let space = GeneSpace::discover(&sim, false);
+        let circuit =
+            SimdCircuit::compile(&sim, &[Pos::new(1, 1, 1)], &[Pos::new(6, 1, 1)]).unwrap();
+
+        let simd_scenario = SimdEvalScenario {
+            inputs: vec![SimdTimedInput {
+                tick: 0,
+                input_index: 0,
+                powered: true,
+            }],
+            settle_ticks: 14,
+            require_settle: true,
+            expected_outputs: vec![SimdOutputExpectation {
+                output_index: 0,
+                expected_on: true,
+            }],
+        };
+
+        let engine = EvolutionEngine::new(EvolutionConfig {
+            population: 64,
+            generations: 8,
+            threads: 4,
+            ..EvolutionConfig::default()
+        });
+        let report = engine.evolve_simd(&circuit, &space, &[simd_scenario]);
+        assert!(!report.baseline.all_passed());
+        assert!(report.best.all_passed());
+        assert_eq!(report.best.delay_sum, 4, "all 4 repeaters tightened to delay=1");
+
+        // Verify the SIMD-evolved winning genome passes on full vanilla mc-tick!
+        let resolved = space.prepare_simulation(&mut sim, [0, 0, 0]);
+        space.apply_resolved(&mut sim, &resolved, &report.best_genome);
+        sim.use_block(Pos::new(1, 1, 1));
+        let stop = sim.run_until_quiescent(14);
+        assert_eq!(stop, mc_tick::StopReason::Quiescent);
+        let desc = sim
+            .registry()
+            .descriptor(sim.world().get(Pos::new(6, 1, 1)))
+            .unwrap();
+        assert!(desc.contains("lit=true"));
+    }
+
+    #[test]
+    fn pooled_population_evaluator_reuses_worker_state_across_generations() {
+        use std::sync::atomic::AtomicUsize;
+        let init_calls = AtomicUsize::new(0);
+        let pool = PooledPopulationEvaluator::new(4);
+
+        let sum = pool.run_session(
+            || {
+                init_calls.fetch_add(1, Ordering::Relaxed);
+                make_slow_repeater_chain([0, 0, 0]).0
+            },
+            |_sim, &x: &usize| x * 2,
+            |handle| {
+                let mut total = 0usize;
+                for gen in 0..5 {
+                    let batch: Vec<usize> = (0..16).map(|i| gen * 16 + i).collect();
+                    let out = handle.eval_batch(batch);
+                    total += out.into_iter().sum::<usize>();
+                }
+                total
+            },
+        );
+        // Built exactly 1 Simulation per worker thread across all 5 generations!
+        assert_eq!(init_calls.load(Ordering::Relaxed), 4);
+        let expected: usize = (0..80).map(|x| x * 2).sum();
+        assert_eq!(sum, expected);
     }
 }

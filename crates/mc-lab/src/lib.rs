@@ -17,8 +17,10 @@
 
 pub mod check;
 pub mod evolve;
+pub mod mass_fuzz;
 pub mod runner;
 pub mod scenario;
+pub mod simd_batch;
 pub mod sweep;
 
 pub use check::{
@@ -27,10 +29,18 @@ pub use check::{
 };
 pub use evolve::{
     CandidateScore, EvolutionConfig, EvolutionEngine, EvolutionReport, Gene, GeneChange, GeneKind,
-    GeneSpace, GenerationSummary, Genome,
+    GeneSpace, GenerationSummary, Genome, PooledBatchHandle, PooledPopulationEvaluator,
+    SimdEvalScenario, SimdOutputExpectation, SimdTimedInput,
+};
+pub use mass_fuzz::{
+    MassFailureCluster, MassFuzzConfig, MassFuzzReport, MassFuzzer, MassStopPolicy, WilsonInterval,
 };
 pub use runner::{FailureCluster, LabReport, LabRunner, ReplayResult, StopPolicy};
 pub use scenario::{apply_action, count_total_items, execute_scenario, Action, RunSummary, Scenario, TimedAction};
+pub use simd_batch::{
+    eval_genomes_simd_parallel, SimdCircuit, SimdCompileError, SimdEdge, SimdNode, SimdNodeKind,
+    SimdSeqBatch256, SimdSeqState,
+};
 pub use sweep::{cartesian_product, origin_sweep, seed_sweep, spam_click_sweep, Perturbation};
 
 #[cfg(test)]
