@@ -257,11 +257,306 @@ pub(crate) struct TickTopology {
     pub(crate) chain_stages: FxHashMap<u32, Vec<(u8, bool)>>,
     /// Initial runtime state for each `DelayChain` (indexed by `hot_nodes[id].side_ref`).
     pub(crate) initial_chains: Vec<DelayChainState>,
-    /// Virtual external boundary port positions owned by a dynamic host (skipped by `sync_to_sim`).
-    pub(crate) external_ports: FxHashSet<Pos>,
+    /// Per-active-node flag: `true` for virtual external boundary port nodes owned by a
+    /// dynamic host (skipped by `sync_to_sim` and treated as analog `0..=15` emitters).
+    pub(crate) external_nodes: Vec<bool>,
     pub(crate) folded_constants: usize,
     pub(crate) folded_cse: usize,
     pub(crate) folded_chains: usize,
+}
+
+/// How a dynamic boundary cell (`DynInPort`) couples into a static consumer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum DynPortMode {
+    /// Direct emission from `pos` toward `dir` (read by `VanillaRules::signal_strength`).
+    Direct(Dir),
+    /// Power emitted by `pos` INTO an adjacent solid conductor in direction `dir`
+    /// (`with_wires = true`: includes dynamic wire weak power and strong power).
+    IntoSolidWithWire(Dir),
+    /// Strong power emitted by `pos` INTO an adjacent solid conductor in direction `dir`
+    /// (`with_wires = false`: excludes redstone_wire; read by static wires).
+    IntoSolidStrong(Dir),
+    /// Side control input from `pos` toward `dir` (static comparator side).
+    Control(Dir),
+    /// Repeater side lock from `pos` toward `dir` (dynamic repeater/comparator pointing `dir`).
+    RepeaterLock(Dir),
+}
+
+/// A compiled Dynamic -> Static boundary port returned by [`TickGraph::compile_partitioned`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DynInPortSpec {
+    pub pos: Pos,
+    pub mode: DynPortMode,
+    pub node_id: u32,
+    pub init_signal: u8,
+}
+
+#[inline(always)]
+pub(crate) fn dir_idx(d: Dir) -> usize {
+    match d {
+        Down => 0,
+        Up => 1,
+        North => 2,
+        South => 3,
+        West => 4,
+        East => 5,
+    }
+}
+
+/// Precomputed per-`StateId` vanilla redstone emission LUTs for O(1) runtime
+/// sampling of dynamic seam ports (zero `Descriptor::parse` at runtime).
+pub(crate) struct DynEmitLuts {
+    pub rules: VanillaRules,
+    pub is_solid: Vec<bool>,
+    pub is_wire: Vec<bool>,
+    pub is_repeater: Vec<bool>,
+    /// `Some(output_dir)` if this `StateId` is a comparator (`facing.opposite()`).
+    pub comp_out_dir: Vec<Option<Dir>>,
+    /// Direct weak emission `direct_emit[dir_idx(toward)][sid]` (0..=15, non-wire/non-comp).
+    pub direct_emit: [Vec<u8>; 6],
+    /// Strong emission into solid block `strong_emit[dir_idx(into_dir)][sid]` (0..=15, non-wire/non-comp).
+    pub strong_emit: [Vec<u8>; 6],
+    /// Control input signal `control_emit[dir_idx(toward)][sid]` (0..=15, non-comp).
+    pub control_emit: [Vec<u8>; 6],
+    /// Companion "maximum powered" StateId for compile-time reachability probing.
+    pub on_variant: Vec<StateId>,
+}
+
+impl DynEmitLuts {
+    pub(crate) fn build(sim: &Simulation) -> Result<Self, CompileError> {
+        let mut reg = sim.registry().clone();
+        let stone_sid = reg
+            .intern("minecraft:stone")
+            .map_err(|e| CompileError::Other(e.to_string()))?;
+
+        // First intern max-powered companion variants for every existing dynamic emitter state
+        // so `rules` registers power_info for both current states and probed ON states.
+        let orig_len = reg.len();
+        let mut on_variant = vec![StateId::AIR; orig_len];
+        for (raw, slot) in on_variant.iter_mut().enumerate().skip(1) {
+            let sid = StateId(raw as u16);
+            *slot = sid;
+            let Some(desc_str) = reg.descriptor(sid).map(str::to_owned) else {
+                continue;
+            };
+            let desc = Descriptor::parse(&desc_str);
+            let name = desc.name.strip_prefix("minecraft:").unwrap_or(&desc.name);
+            let on_str = match name {
+                "redstone_wire" | "target" | "daylight_detector" | "sculk_sensor"
+                | "calibrated_sculk_sensor" | "light_weighted_pressure_plate"
+                | "heavy_weighted_pressure_plate" => Some(desc.with("power", "15")),
+                "repeater" | "comparator" | "observer" | "lever" | "detector_rail"
+                | "tripwire_hook" | "lectern" | "lightning_rod" => Some(desc.with("powered", "true")),
+                "redstone_torch" | "redstone_wall_torch" => Some(desc.with("lit", "true")),
+                n if n.ends_with("_button") || n.ends_with("_pressure_plate") => {
+                    Some(desc.with("powered", "true"))
+                }
+                _ => None,
+            };
+            if let Some(s) = on_str {
+                if let Ok(on_id) = reg.intern(&s) {
+                    *slot = on_id;
+                }
+            }
+        }
+
+        let rules = mc_tick::register_all(&mut reg, &mut Default::default());
+        let len = reg.len();
+        on_variant.resize(len, StateId::AIR);
+        for (raw, slot) in on_variant.iter_mut().enumerate().skip(orig_len) {
+            *slot = StateId(raw as u16);
+        }
+
+        let mut is_solid = vec![false; len];
+        let mut is_wire = vec![false; len];
+        let mut is_repeater = vec![false; len];
+        let mut comp_out_dir = vec![None; len];
+        let mut direct_emit: [Vec<u8>; 6] = std::array::from_fn(|_| vec![0u8; len]);
+        let mut strong_emit: [Vec<u8>; 6] = std::array::from_fn(|_| vec![0u8; len]);
+        let mut control_emit: [Vec<u8>; 6] = std::array::from_fn(|_| vec![0u8; len]);
+
+        let center = Pos::new(1, 1, 1);
+        let mut probe_w = World::new(mc_tick::Bounds::new(Pos::new(0, 0, 0), Pos::new(2, 2, 2)));
+        let empty_outs = ComparatorOutputs::default();
+
+        for raw in 1..len {
+            let sid = StateId(raw as u16);
+            let desc_str = reg.descriptor(sid).unwrap_or("");
+            let base = desc_str
+                .split('[')
+                .next()
+                .unwrap_or(desc_str)
+                .strip_prefix("minecraft:")
+                .unwrap_or(desc_str);
+            if base == "redstone_wire" {
+                is_wire[raw] = true;
+            } else if base == "repeater" {
+                is_repeater[raw] = true;
+            } else if base == "comparator" {
+                let desc = Descriptor::parse(desc_str);
+                if let Some(f) = desc.facing() {
+                    comp_out_dir[raw] = Some(f.opposite());
+                }
+            }
+
+            probe_w.set(center, sid);
+            is_solid[raw] = rules.is_conductor(&probe_w, center);
+
+            for &d in &ALL_DIRS {
+                let di = dir_idx(d);
+                control_emit[di][raw] = rules.control_input_signal(&probe_w, &empty_outs, center, d);
+                if !is_wire[raw] && comp_out_dir[raw].is_none() {
+                    direct_emit[di][raw] = rules.signal_strength(&probe_w, &empty_outs, center, d);
+                    let adj = center.offset(d);
+                    probe_w.set(adj, stone_sid);
+                    strong_emit[di][raw] = rules.signal_strength(&probe_w, &empty_outs, adj, d);
+                    probe_w.set(adj, StateId::AIR);
+                }
+            }
+            probe_w.set(center, StateId::AIR);
+        }
+
+        Ok(Self {
+            rules,
+            is_solid,
+            is_wire,
+            is_repeater,
+            comp_out_dir,
+            direct_emit,
+            strong_emit,
+            control_emit,
+            on_variant,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn sample(&self, sim: &Simulation, pos: Pos, sid: StateId, mode: DynPortMode) -> u8 {
+        let raw = sid.raw() as usize;
+        if raw == 0 {
+            return 0;
+        }
+        if raw >= self.is_wire.len() {
+            return sample_unregistered_fallback(sim, pos, sid, mode);
+        }
+        if let Some(out_dir) = self.comp_out_dir[raw] {
+            let need = match mode {
+                DynPortMode::Direct(d)
+                | DynPortMode::IntoSolidWithWire(d)
+                | DynPortMode::IntoSolidStrong(d)
+                | DynPortMode::Control(d)
+                | DynPortMode::RepeaterLock(d) => d,
+            };
+            return if out_dir == need {
+                sim.comparator_outputs().get(&pos).copied().unwrap_or(0).min(15)
+            } else {
+                0
+            };
+        }
+        match mode {
+            DynPortMode::Direct(d) => {
+                if self.is_wire[raw] {
+                    self.rules
+                        .signal_strength(sim.world(), sim.comparator_outputs(), pos, d)
+                } else {
+                    self.direct_emit[dir_idx(d)][raw]
+                }
+            }
+            DynPortMode::IntoSolidWithWire(d) => {
+                if self.is_wire[raw] {
+                    self.rules
+                        .signal_strength(sim.world(), sim.comparator_outputs(), pos, d)
+                } else {
+                    self.strong_emit[dir_idx(d)][raw]
+                }
+            }
+            DynPortMode::IntoSolidStrong(d) => {
+                if self.is_wire[raw] {
+                    0
+                } else {
+                    self.strong_emit[dir_idx(d)][raw]
+                }
+            }
+            DynPortMode::Control(d) => self.control_emit[dir_idx(d)][raw],
+            DynPortMode::RepeaterLock(d) => {
+                if self.is_repeater[raw] {
+                    self.strong_emit[dir_idx(d)][raw]
+                } else {
+                    0
+                }
+            }
+        }
+    }
+}
+
+#[cold]
+fn sample_unregistered_fallback(
+    sim: &Simulation,
+    pos: Pos,
+    sid: StateId,
+    mode: DynPortMode,
+) -> u8 {
+    let Some(desc_str) = sim.registry().descriptor(sid) else {
+        return 0;
+    };
+    let desc = Descriptor::parse(desc_str);
+    let name = desc.name.strip_prefix("minecraft:").unwrap_or(&desc.name);
+    match name {
+        "redstone_block" => match mode {
+            DynPortMode::Direct(_) | DynPortMode::Control(_) => 15,
+            _ => 0,
+        },
+        "comparator" => {
+            let need = match mode {
+                DynPortMode::Direct(d)
+                | DynPortMode::IntoSolidWithWire(d)
+                | DynPortMode::IntoSolidStrong(d)
+                | DynPortMode::Control(d)
+                | DynPortMode::RepeaterLock(d) => d,
+            };
+            if desc.facing().map(Dir::opposite) == Some(need) {
+                sim.comparator_outputs().get(&pos).copied().unwrap_or(0).min(15)
+            } else {
+                0
+            }
+        }
+        "redstone_wire" => match mode {
+            DynPortMode::IntoSolidStrong(_) | DynPortMode::RepeaterLock(_) => 0,
+            _ => desc
+                .get("power")
+                .and_then(|s| s.parse::<u8>().ok())
+                .unwrap_or(0)
+                .min(15),
+        },
+        "repeater" => {
+            let need = match mode {
+                DynPortMode::Direct(d)
+                | DynPortMode::IntoSolidWithWire(d)
+                | DynPortMode::IntoSolidStrong(d)
+                | DynPortMode::Control(d)
+                | DynPortMode::RepeaterLock(d) => d,
+            };
+            if desc.facing().map(Dir::opposite) == Some(need)
+                && desc.get("powered") == Some("true")
+            {
+                15
+            } else {
+                0
+            }
+        }
+        _ => {
+            if matches!(
+                desc.get("powered").or_else(|| desc.get("lit")),
+                Some("true")
+            ) {
+                15
+            } else {
+                desc.get("power")
+                    .and_then(|s| s.parse::<u8>().ok())
+                    .unwrap_or(0)
+                    .min(15)
+            }
+        }
+    }
 }
 
 /// Static structural summary of any compiled [`TickGraph`].
@@ -368,15 +663,21 @@ impl TickGraph {
         extract_tick_graph(sim)
     }
 
-    /// Compile the static logic subset of a mixed `Simulation`, treating all
-    /// positions in `excluded` as opaque passive cells except `external_ports`,
-    /// which become runtime-drivable external signal sources (`0..=15`).
+    /// Compile the static logic subset of a mixed `Simulation`, preserving full
+    /// solid-block conductivity while isolating dynamic emitters inside `excluded`
+    /// behind exact directional/analog boundary ports.
     pub(crate) fn compile_partitioned(
         sim: &Simulation,
         excluded: &FxHashSet<Pos>,
-        external_ports: &[(Pos, u8)],
-    ) -> Result<Self, CompileError> {
-        extract_tick_graph_with_exclusions(sim, Some(excluded), external_ports)
+        wide_halo: &FxHashSet<Pos>,
+        pin_positions: &FxHashSet<Pos>,
+    ) -> Result<(Self, Vec<DynInPortSpec>, DynEmitLuts), CompileError> {
+        let luts = DynEmitLuts::build(sim)?;
+        let (graph, ports) = extract_tick_graph_with_exclusions(
+            sim,
+            Some((excluded, wide_halo, pin_positions, &luts)),
+        )?;
+        Ok((graph, ports, luts))
     }
 
     /// Number of active dynamic gates after compile-time constant folding.
@@ -661,6 +962,7 @@ impl TickGraph {
             &self.topo.nodes,
             &self.topo.rear_edges,
             &self.topo.side_edges,
+            &self.topo.external_nodes,
         );
 
         Ok(self.rebuild_with_order(&order))
@@ -825,6 +1127,13 @@ impl TickGraph {
             chain_stages.insert(old_to_new[old_id as usize], delays.clone());
         }
 
+        let mut external_nodes = vec![false; n];
+        for (old_idx, &is_ext) in self.topo.external_nodes.iter().enumerate() {
+            if is_ext {
+                external_nodes[old_to_new[old_idx] as usize] = true;
+            }
+        }
+
         let (node_tag, fanout_tagged, lock_banks, lock_bank_rears) =
             build_fast_tags_and_lock_banks(
                 &nodes,
@@ -832,6 +1141,7 @@ impl TickGraph {
                 &side_edges,
                 &fanout,
                 &mut hot_nodes,
+                &external_nodes,
             );
 
         let state = initial_state.clone();
@@ -859,7 +1169,7 @@ impl TickGraph {
             chain_taps,
             chain_stages,
             initial_chains,
-            external_ports: self.topo.external_ports.clone(),
+            external_nodes,
             folded_constants: self.topo.folded_constants,
             folded_cse: self.topo.folded_cse,
             folded_chains: self.topo.folded_chains,
@@ -969,7 +1279,7 @@ impl TickGraph {
         };
 
         for (idx, n) in self.topo.nodes.iter().enumerate() {
-            if self.topo.external_ports.contains(&n.pos) {
+            if self.topo.external_nodes.get(idx).copied().unwrap_or(false) {
                 continue;
             }
             updated += sync_one(sim, n.pos, n.kind, self.state[idx]);
@@ -1009,6 +1319,19 @@ impl TickGraph {
     /// Read-only access to the active node metadata table (also consumed by `GpuTickGraph`).
     pub fn nodes(&self) -> &[TickNode] {
         &self.topo.nodes
+    }
+
+    pub(crate) fn cse_aliases(&self) -> &[(Pos, TickNodeKind, u32)] {
+        &self.topo.cse_aliases
+    }
+
+    #[inline]
+    pub(crate) fn is_external_node(&self, id: u32) -> bool {
+        self.topo
+            .external_nodes
+            .get(id as usize)
+            .copied()
+            .unwrap_or(false)
     }
 
     /// Read-only rear fan-in CSR edges.
@@ -2206,7 +2529,91 @@ impl Terms {
     }
 }
 
-struct Extractor {
+struct DynProbeCtx<'a> {
+    sim: &'a Simulation,
+    excluded: &'a FxHashSet<Pos>,
+    wide_halo: &'a FxHashSet<Pos>,
+    luts: &'a DynEmitLuts,
+    probe_world: World,
+    empty_outs: ComparatorOutputs,
+    base_raw_id: u32,
+    port_map: FxHashMap<(Pos, DynPortMode), u32>,
+    ports: Vec<(Pos, DynPortMode, u8)>,
+}
+
+impl<'a> DynProbeCtx<'a> {
+    fn can_emit(&mut self, src: Pos, mode: DynPortMode) -> bool {
+        let sid = self.sim.world().get(src);
+        let raw = sid.raw() as usize;
+        if raw < self.luts.is_wire.len() && raw != 0 {
+            if let Some(out_dir) = self.luts.comp_out_dir[raw] {
+                let need = match mode {
+                    DynPortMode::Direct(d)
+                    | DynPortMode::IntoSolidWithWire(d)
+                    | DynPortMode::IntoSolidStrong(d)
+                    | DynPortMode::Control(d)
+                    | DynPortMode::RepeaterLock(d) => d,
+                };
+                return out_dir == need;
+            }
+            if self.luts.is_wire[raw] {
+                return match mode {
+                    DynPortMode::Control(_) => true,
+                    DynPortMode::IntoSolidStrong(_) | DynPortMode::RepeaterLock(_) => false,
+                    DynPortMode::Direct(d) | DynPortMode::IntoSolidWithWire(d) => {
+                        if d == Up {
+                            return false;
+                        }
+                        if d == Down || self.wide_halo.contains(&src) {
+                            return true;
+                        }
+                        let on_sid = self.luts.on_variant[raw];
+                        self.probe_world.set(src, on_sid);
+                        let sig = self.luts.rules.signal_strength(
+                            &self.probe_world,
+                            &self.empty_outs,
+                            src,
+                            d,
+                        );
+                        self.probe_world.set(src, sid);
+                        sig > 0
+                    }
+                };
+            }
+            let on_raw = self.luts.on_variant[raw].raw() as usize;
+            let emitted = match mode {
+                DynPortMode::Direct(d) => self.luts.direct_emit[dir_idx(d)][on_raw] > 0,
+                DynPortMode::IntoSolidWithWire(d) | DynPortMode::IntoSolidStrong(d) => {
+                    self.luts.strong_emit[dir_idx(d)][on_raw] > 0
+                }
+                DynPortMode::Control(d) => self.luts.control_emit[dir_idx(d)][on_raw] > 0,
+                DynPortMode::RepeaterLock(d) => {
+                    self.luts.is_repeater[raw] && self.luts.strong_emit[dir_idx(d)][on_raw] > 0
+                }
+            };
+            if emitted {
+                return true;
+            }
+        }
+        // In a piston-movable halo, a `redstone_block` may move into `src` at runtime.
+        self.wide_halo.contains(&src)
+            && matches!(mode, DynPortMode::Direct(_) | DynPortMode::Control(_))
+    }
+
+    fn get_or_add(&mut self, src: Pos, mode: DynPortMode) -> u32 {
+        if let Some(&id) = self.port_map.get(&(src, mode)) {
+            return id;
+        }
+        let id = self.base_raw_id + self.ports.len() as u32;
+        let sid = self.sim.world().get(src);
+        let init_sig = self.luts.sample(self.sim, src, sid, mode);
+        self.port_map.insert((src, mode), id);
+        self.ports.push((src, mode, init_sig));
+        id
+    }
+}
+
+struct Extractor<'a> {
     world: World,
     parts: Vec<Option<Part>>,
     is_solid: Vec<bool>,
@@ -2220,9 +2627,10 @@ struct Extractor {
     paths_pool: Vec<Terms>,
     dust_visited: FxHashSet<Pos>,
     dust_q: VecDeque<(Pos, u8)>,
+    dyn_ctx: Option<DynProbeCtx<'a>>,
 }
 
-impl Extractor {
+impl<'a> Extractor<'a> {
     #[inline(always)]
     fn part(&self, p: Pos) -> Part {
         self.parts[self.world.get(p).raw() as usize].unwrap()
@@ -2246,9 +2654,72 @@ impl Extractor {
         }
     }
 
-    fn sense(&mut self, p: Pos, toward: Dir, side: bool, wires: bool, terms: &mut Terms) {
+    fn sense_dynamic(
+        &mut self,
+        p: Pos,
+        toward: Dir,
+        side: bool,
+        allow_wire_into_solid: bool,
+        p_solid: bool,
+        terms: &mut Terms,
+    ) {
+        let Some(dctx) = self.dyn_ctx.as_mut() else {
+            return;
+        };
+        if dctx.excluded.contains(&p) {
+            if side {
+                let mode = DynPortMode::Control(toward);
+                if dctx.can_emit(p, mode) {
+                    let id = dctx.get_or_add(p, mode);
+                    terms.add_edge(id, 0);
+                }
+            } else {
+                let sid = dctx.sim.world().get(p);
+                let raw = sid.raw() as usize;
+                let is_wire = raw < dctx.luts.is_wire.len() && dctx.luts.is_wire[raw];
+                if allow_wire_into_solid || !is_wire {
+                    let mode = DynPortMode::Direct(toward);
+                    if dctx.can_emit(p, mode) {
+                        let id = dctx.get_or_add(p, mode);
+                        terms.add_edge(id, 0);
+                    }
+                }
+            }
+        }
+        if !side && p_solid {
+            for d in ALL_DIRS {
+                let src = p.offset(d);
+                if !dctx.excluded.contains(&src) {
+                    continue;
+                }
+                let into_dir = d.opposite();
+                let mode = if allow_wire_into_solid {
+                    DynPortMode::IntoSolidWithWire(into_dir)
+                } else {
+                    DynPortMode::IntoSolidStrong(into_dir)
+                };
+                if dctx.can_emit(src, mode) {
+                    let id = dctx.get_or_add(src, mode);
+                    terms.add_edge(id, 0);
+                }
+            }
+        }
+    }
+
+    fn sense(
+        &mut self,
+        p: Pos,
+        toward: Dir,
+        side: bool,
+        wires: bool,
+        allow_wire_into_solid: bool,
+        terms: &mut Terms,
+    ) {
         let p_part = self.part(p);
         let p_solid = !side && self.solid(p);
+        if self.dyn_ctx.is_some() {
+            self.sense_dynamic(p, toward, side, allow_wire_into_solid, p_solid, terms);
+        }
         // Fast skip for inert non-conductor passive blocks (air, slabs, glass, signs, etc.)
         if matches!(p_part.kind, BlockKind::Passive | BlockKind::Lamp | BlockKind::Container)
             && !p_solid
@@ -2314,7 +2785,7 @@ impl Extractor {
         }
         let mut t = Terms::default();
         for d in ALL_DIRS {
-            self.sense(p.offset(d), d.opposite(), false, false, &mut t);
+            self.sense(p.offset(d), d.opposite(), false, false, false, &mut t);
         }
         let idx = if t.floor == 0 && t.edges.is_empty() {
             u32::MAX
@@ -2393,7 +2864,7 @@ impl Extractor {
     }
 
     fn sense_with_wires(&mut self, p: Pos, toward: Dir, side: bool, terms: &mut Terms) {
-        self.sense(p, toward, side, false, terms);
+        self.sense(p, toward, side, false, true, terms);
         if terms.floor == 15 {
             return;
         }
@@ -2554,34 +3025,26 @@ impl RawNode {
 }
 
 fn extract_tick_graph(sim: &Simulation) -> Result<TickGraph, CompileError> {
-    extract_tick_graph_with_exclusions(sim, None, &[])
+    extract_tick_graph_with_exclusions(sim, None).map(|(g, _)| g)
 }
+
+type PartitionCtx<'a> = (
+    &'a FxHashSet<Pos>,
+    &'a FxHashSet<Pos>,
+    &'a FxHashSet<Pos>,
+    &'a DynEmitLuts,
+);
 
 fn extract_tick_graph_with_exclusions(
     sim: &Simulation,
-    excluded: Option<&FxHashSet<Pos>>,
-    external_ports: &[(Pos, u8)],
-) -> Result<TickGraph, CompileError> {
+    partition: Option<PartitionCtx<'_>>,
+) -> Result<(TickGraph, Vec<DynInPortSpec>), CompileError> {
     let mut world = sim.world().clone();
     let mut reg = sim.registry().clone();
 
-    let mut ext_map: FxHashMap<Pos, u8> = FxHashMap::with_hasher(FxBuildHasher);
-    let mut external_port_set: FxHashSet<Pos> = FxHashSet::with_hasher(FxBuildHasher);
-    for &(p, sig) in external_ports {
-        ext_map.insert(p, sig.min(15));
-        external_port_set.insert(p);
-    }
-    let ext_lever_off = if !ext_map.is_empty() {
+    let stone_sid = if partition.is_some() {
         Some(
-            reg.intern("minecraft:lever[face=floor,facing=north,powered=false]")
-                .map_err(|e| CompileError::Other(e.to_string()))?,
-        )
-    } else {
-        None
-    };
-    let ext_lever_on = if !ext_map.is_empty() {
-        Some(
-            reg.intern("minecraft:lever[face=floor,facing=north,powered=true]")
+            reg.intern("minecraft:stone")
                 .map_err(|e| CompileError::Other(e.to_string()))?,
         )
     } else {
@@ -2596,21 +3059,28 @@ fn extract_tick_graph_with_exclusions(
     let mut initial_locked: Vec<u8> = Vec::new();
 
     for (pos, sid) in sim.world().iter_non_air() {
-        if let Some(&init_sig) = ext_map.get(&pos) {
-            let id = node_positions.len() as u32;
-            pos_to_id.insert(pos, id);
-            node_positions.push((pos, BlockKind::Lever));
-            initial_output.push(init_sig);
-            initial_locked.push(0);
-            if let Some(loff) = ext_lever_off {
-                world.set(pos, loff);
+        if let Some((excluded, _, _, luts)) = partition {
+            if excluded.contains(&pos) {
+                // Keep passive solid/transparent blocks untouched so solid-block conduction
+                // and static wire staircases stay 100% vanilla-exact; neutralize active
+                // dynamic blocks/emitters to stone (if solid conductor) or air (if not).
+                let raw = sid.raw() as usize;
+                let keep_passive = classify_block(sid, &mut reg)
+                    .map(|p| matches!(p.kind, BlockKind::Passive | BlockKind::Container))
+                    .unwrap_or(false);
+                if !keep_passive {
+                    let is_cond = raw < luts.is_solid.len() && luts.is_solid[raw];
+                    world.set(
+                        pos,
+                        if is_cond {
+                            stone_sid.unwrap()
+                        } else {
+                            StateId::AIR
+                        },
+                    );
+                }
+                continue;
             }
-            continue;
-        }
-        if excluded.is_some_and(|ex| ex.contains(&pos)) {
-            // Excluded dynamic cell: neutralize so it never acts as a constant power source.
-            world.set(pos, StateId::AIR);
-            continue;
         }
         let sidx = sid.raw() as usize;
         if raw_parts.len() <= sidx {
@@ -2672,32 +3142,6 @@ fn extract_tick_graph_with_exclusions(
             BlockKind::Passive | BlockKind::RedstoneBlock | BlockKind::Container => {}
         }
     }
-    // Also register any air-positioned external ports (e.g. dynamic piston target space).
-    for (&pos, &init_sig) in &ext_map {
-        if let std::collections::hash_map::Entry::Vacant(e) = pos_to_id.entry(pos) {
-            let id = node_positions.len() as u32;
-            e.insert(id);
-            node_positions.push((pos, BlockKind::Lever));
-            initial_output.push(init_sig);
-            initial_locked.push(0);
-            if let Some(loff) = ext_lever_off {
-                world.set(pos, loff);
-            }
-        }
-    }
-    if let (Some(loff), Some(lon)) = (ext_lever_off, ext_lever_on) {
-        let p = Part {
-            kind: BlockKind::Lever,
-            off: loff,
-            on: lon,
-        };
-        let need = (loff.raw().max(lon.raw()) as usize) + 1;
-        if raw_parts.len() < need {
-            raw_parts.resize(need, None);
-        }
-        raw_parts[loff.raw() as usize] = Some(p);
-        raw_parts[lon.raw() as usize] = Some(p);
-    }
 
     let rules = mc_tick::register_all(&mut reg, &mut Default::default());
     let mut parts: Vec<Option<Part>> = vec![
@@ -2722,6 +3166,19 @@ fn extract_tick_graph_with_exclusions(
         *slot = rules.is_conductor(&probe_w, Pos::new(0, 0, 0));
     }
 
+    let static_raw_count = node_positions.len();
+    let dyn_ctx = partition.map(|(excluded, wide_halo, _, luts)| DynProbeCtx {
+        sim,
+        excluded,
+        wide_halo,
+        luts,
+        probe_world: sim.world().clone(),
+        empty_outs: ComparatorOutputs::default(),
+        base_raw_id: static_raw_count as u32,
+        port_map: FxHashMap::with_hasher(FxBuildHasher),
+        ports: Vec::new(),
+    });
+
     let mut ex = Extractor {
         world,
         parts,
@@ -2730,17 +3187,41 @@ fn extract_tick_graph_with_exclusions(
         outputs: ComparatorOutputs::default(),
         pos_to_id,
         feeds_idx: FxHashMap::with_hasher(FxBuildHasher),
-        feeds_pool: Vec::with_capacity(node_positions.len() / 2),
+        feeds_pool: Vec::with_capacity(static_raw_count / 2),
         paths_idx: FxHashMap::with_hasher(FxBuildHasher),
-        paths_pool: Vec::with_capacity(node_positions.len()),
+        paths_pool: Vec::with_capacity(static_raw_count),
         dust_visited: FxHashSet::with_hasher(FxBuildHasher),
         dust_q: VecDeque::new(),
+        dyn_ctx,
     };
 
-    // 2. Extract raw rear & side fan-in edges for every gate.
-    let raw_count = node_positions.len();
-    let mut raw_nodes: Vec<RawNode> = Vec::with_capacity(raw_count);
-    let mut raw_fanout: Vec<Vec<u32>> = vec![Vec::new(); raw_count];
+    // Helper: check whether `front` holds a diode facing a different direction (even in `dyn_cells`).
+    let front_prioritize = |ex: &Extractor<'_>, front: Pos, out_dir: Dir| -> bool {
+        match ex.kind(front) {
+            BlockKind::Repeater(f, _) | BlockKind::Comparator(f, _) => f != out_dir,
+            _ => {
+                if let Some(dctx) = ex.dyn_ctx.as_ref() {
+                    if dctx.excluded.contains(&front) {
+                        let fsid = dctx.sim.world().get(front);
+                        if let Some(ds) = dctx.sim.registry().descriptor(fsid) {
+                            if ds.starts_with("minecraft:repeater[")
+                                || ds.starts_with("minecraft:comparator[")
+                            {
+                                if let Some(f) = Descriptor::parse(ds).facing() {
+                                    return f != out_dir;
+                                }
+                            }
+                        }
+                    }
+                }
+                false
+            }
+        }
+    };
+
+    // 2. Extract raw rear & side fan-in edges for every static gate.
+    let mut raw_nodes: Vec<RawNode> = Vec::with_capacity(static_raw_count);
+    let mut raw_fanout: Vec<Vec<u32>> = vec![Vec::new(); static_raw_count];
 
     for (id_usize, &(pos, kind)) in node_positions.iter().enumerate() {
         let id = id_usize as u32;
@@ -2759,16 +3240,21 @@ fn extract_tick_graph_with_exclusions(
                                 side.add_edge(src_id, 0);
                             }
                         }
-                        _ => {}
+                        _ => {
+                            if let Some(dctx) = ex.dyn_ctx.as_mut() {
+                                if dctx.excluded.contains(&sp) {
+                                    let mode = DynPortMode::RepeaterLock(sd.opposite());
+                                    if dctx.can_emit(sp, mode) {
+                                        let src_id = dctx.get_or_add(sp, mode);
+                                        side.add_edge(src_id, 0);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 let front = pos.offset(facing.opposite());
-                let prioritize = match ex.kind(front) {
-                    BlockKind::Repeater(f, _) | BlockKind::Comparator(f, _) => {
-                        f != facing.opposite()
-                    }
-                    _ => false,
-                };
+                let prioritize = front_prioritize(&ex, front, facing.opposite());
                 TickNodeKind::Repeater { delay, prioritize }
             }
             BlockKind::Comparator(facing, subtract) => {
@@ -2786,12 +3272,7 @@ fn extract_tick_graph_with_exclusions(
                     ex.sense_with_wires(pos.offset(sd), sd.opposite(), true, &mut side);
                 }
                 let front = pos.offset(facing.opposite());
-                let prioritize = match ex.kind(front) {
-                    BlockKind::Repeater(f, _) | BlockKind::Comparator(f, _) => {
-                        f != facing.opposite()
-                    }
-                    _ => false,
-                };
+                let prioritize = front_prioritize(&ex, front, facing.opposite());
                 TickNodeKind::Comparator {
                     subtract,
                     prioritize,
@@ -2816,10 +3297,18 @@ fn extract_tick_graph_with_exclusions(
         };
 
         for &(src, _) in &rear.edges {
-            raw_fanout[src as usize].push(id);
+            let s_idx = src as usize;
+            if s_idx >= raw_fanout.len() {
+                raw_fanout.resize_with(s_idx + 1, Vec::new);
+            }
+            raw_fanout[s_idx].push(id);
         }
         for &(src, _) in &side.edges {
-            raw_fanout[src as usize].push(id);
+            let s_idx = src as usize;
+            if s_idx >= raw_fanout.len() {
+                raw_fanout.resize_with(s_idx + 1, Vec::new);
+            }
+            raw_fanout[s_idx].push(id);
         }
 
         raw_nodes.push(RawNode {
@@ -2832,6 +3321,31 @@ fn extract_tick_graph_with_exclusions(
             init_out: initial_output[id_usize],
             init_locked: initial_locked[id_usize],
         });
+    }
+
+    // Append dynamically discovered external input ports as `RawNode`s (`static_raw_count..raw_count`).
+    let ext_ports_discovered: Vec<(Pos, DynPortMode, u8)> = ex
+        .dyn_ctx
+        .take()
+        .map(|d| d.ports)
+        .unwrap_or_default();
+    for &(epos, _, init_sig) in &ext_ports_discovered {
+        raw_nodes.push(RawNode {
+            pos: epos,
+            kind: TickNodeKind::Lever,
+            rear_const: 0,
+            side_const: 0,
+            rear_edges: Vec::new(),
+            side_edges: Vec::new(),
+            init_out: init_sig,
+            init_locked: 0,
+        });
+    }
+    let raw_count = raw_nodes.len();
+    raw_fanout.resize_with(raw_count, Vec::new);
+    let mut is_external_raw = vec![false; raw_count];
+    for slot in &mut is_external_raw[static_raw_count..raw_count] {
+        *slot = true;
     }
 
     for list in &mut raw_fanout {
@@ -2909,8 +3423,8 @@ fn extract_tick_graph_with_exclusions(
     // single canonical gate (cascading to fixed point across entire fanout trees)
     // while keeping every original gate position readable via `pos_to_gate`/`cse_aliases`.
     let mut rep_of: Vec<u32> = (0..raw_count as u32).collect();
-    let is_digital_emitter = |kind: TickNodeKind| -> bool {
-        !matches!(kind, TickNodeKind::Comparator { .. })
+    let is_digital_emitter = |raw_idx: usize, kind: TickNodeKind| -> bool {
+        !is_external_raw[raw_idx] && !matches!(kind, TickNodeKind::Comparator { .. })
     };
     let normalize_edges = |edges: &mut Vec<(u32, u8)>,
                            rep_of: &[u32],
@@ -2922,7 +3436,7 @@ fn extract_tick_graph_with_exclusions(
                 r = rep_of[r as usize];
             }
             *src = r;
-            if bool_input && is_digital_emitter(raw_nodes[r as usize].kind) {
+            if bool_input && is_digital_emitter(r as usize, raw_nodes[r as usize].kind) {
                 *loss = 0;
             }
         }
@@ -3070,6 +3584,15 @@ fn extract_tick_graph_with_exclusions(
     //   - Repeater -> Repeater: d_next <= d_prev && (!prio_prev || prio_next || d_prev > d_next)
     //   - Torch -> Repeater(d=2) or Torch -> Torch: always safe (prio 3 <= FIFO)
     //   - Repeater(d>=4) -> Torch: safe (d_prev > 2 avoids 2-gt torch pulse swallow)
+    let mut pinned_raw = vec![false; raw_count];
+    if let Some((_, _, pin_positions, _)) = partition {
+        for (i, rn) in raw_nodes.iter().enumerate() {
+            if !is_external_raw[i] && pin_positions.contains(&rn.pos) {
+                pinned_raw[rep_of[i] as usize] = true;
+            }
+        }
+    }
+
     let mut collapsed_tap: Vec<Option<(u32, u8, bool, bool)>> = vec![None; raw_count];
     let mut raw_chain_stages: FxHashMap<u32, Vec<(u8, bool)>> =
         FxHashMap::with_hasher(FxBuildHasher);
@@ -3078,7 +3601,7 @@ fn extract_tick_graph_with_exclusions(
         // Returns `(delay, prioritize, is_torch, src)` for a pure 1-input digital chain link.
         let is_pure_chain_link =
             |i: usize, raw_nodes: &[RawNode]| -> Option<(u8, bool, bool, u32)> {
-                if const_val[i].is_some() || rep_of[i] != i as u32 {
+                if const_val[i].is_some() || rep_of[i] != i as u32 || pinned_raw[i] {
                     return None;
                 }
                 let rn = &raw_nodes[i];
@@ -3099,7 +3622,7 @@ fn extract_tick_graph_with_exclusions(
                 if src == i as u32 {
                     return None;
                 }
-                if loss > 0 && !is_digital_emitter(raw_nodes[src as usize].kind) {
+                if loss > 0 && !is_digital_emitter(src as usize, raw_nodes[src as usize].kind) {
                     return None;
                 }
                 Some((delay, prioritize, is_torch, src))
@@ -3400,8 +3923,10 @@ fn extract_tick_graph_with_exclusions(
                     let (r_src, r_loss) = rn.rear_edges[0];
                     let (s_src, s_loss) = rn.side_edges[0];
                     if r_src != s_src
-                        && (r_loss == 0 || is_digital_emitter(raw_nodes[r_src as usize].kind))
-                        && (s_loss == 0 || is_digital_emitter(raw_nodes[s_src as usize].kind))
+                        && (r_loss == 0
+                            || is_digital_emitter(r_src as usize, raw_nodes[r_src as usize].kind))
+                        && (s_loss == 0
+                            || is_digital_emitter(s_src as usize, raw_nodes[s_src as usize].kind))
                     {
                         bank_groups
                             .entry((s_src, delay, prioritize))
@@ -3624,12 +4149,12 @@ fn extract_tick_graph_with_exclusions(
         fanout_start: fanout.len() as u32,
     });
 
-    // Build full Pos -> GateRef map + CSE alias & DelayTap tables (preserving every original gate!).
+    // Build full Pos -> GateRef map + CSE alias & DelayTap tables (preserving every static gate!).
     let mut pos_to_gate: FxHashMap<Pos, GateRef> = FxHashMap::with_hasher(FxBuildHasher);
-    let mut all_gates: Vec<(Pos, GateRef)> = Vec::with_capacity(raw_count);
+    let mut all_gates: Vec<(Pos, GateRef)> = Vec::with_capacity(static_raw_count);
     let mut cse_aliases: Vec<(Pos, TickNodeKind, u32)> = Vec::with_capacity(folded_cse);
     let mut chain_taps: Vec<(Pos, bool, u32, u8, bool)> = Vec::with_capacity(folded_chains);
-    for (i, rn) in raw_nodes.iter().enumerate() {
+    for (i, rn) in raw_nodes[..static_raw_count].iter().enumerate() {
         let gref = match const_val[i] {
             Some(v) => GateRef::Constant(v),
             None => {
@@ -3655,8 +4180,32 @@ fn extract_tick_graph_with_exclusions(
         all_gates.push((rn.pos, gref));
     }
 
-    let (node_tag, fanout_tagged, lock_banks, lock_bank_rears) =
-        build_fast_tags_and_lock_banks(&nodes, &rear_edges, &side_edges, &fanout, &mut hot_nodes);
+    let mut external_nodes = vec![false; n_active];
+    let mut dyn_in_specs: Vec<DynInPortSpec> = Vec::with_capacity(ext_ports_discovered.len());
+    for (k, &(epos, mode, init_signal)) in ext_ports_discovered.iter().enumerate() {
+        let raw_id = static_raw_count + k;
+        let nid = old_to_new[raw_id];
+        if nid != u32::MAX && !raw_fanout[raw_id].is_empty() {
+            external_nodes[nid as usize] = true;
+            dyn_in_specs.push(DynInPortSpec {
+                pos: epos,
+                mode,
+                node_id: nid,
+                init_signal,
+            });
+        } else if nid != u32::MAX {
+            external_nodes[nid as usize] = true;
+        }
+    }
+
+    let (node_tag, fanout_tagged, lock_banks, lock_bank_rears) = build_fast_tags_and_lock_banks(
+        &nodes,
+        &rear_edges,
+        &side_edges,
+        &fanout,
+        &mut hot_nodes,
+        &external_nodes,
+    );
 
     let state = initial_state.clone();
     let chains = initial_chains.clone();
@@ -3683,24 +4232,27 @@ fn extract_tick_graph_with_exclusions(
         chain_taps,
         chain_stages,
         initial_chains,
-        external_ports: external_port_set,
+        external_nodes,
         folded_constants,
         folded_cse,
         folded_chains,
     });
 
-    Ok(TickGraph {
-        topo,
-        tick: 0,
-        state,
-        scheduled,
-        wheel: std::array::from_fn(|_| [Vec::new(), Vec::new(), Vec::new(), Vec::new()]),
-        wheel_mask: 0,
-        prio_mask: [0u8; WHEEL_SIZE],
-        scratch: Vec::with_capacity(256),
-        chains,
-        total_updates: 0,
-    })
+    Ok((
+        TickGraph {
+            topo,
+            tick: 0,
+            state,
+            scheduled,
+            wheel: std::array::from_fn(|_| [Vec::new(), Vec::new(), Vec::new(), Vec::new()]),
+            wheel_mask: 0,
+            prio_mask: [0u8; WHEEL_SIZE],
+            scratch: Vec::with_capacity(256),
+            chains,
+            total_updates: 0,
+        },
+        dyn_in_specs,
+    ))
 }
 
 /// Reorder `order` so any Auto-SLP SIMD lock bank (`>= 4` lockable 1-input pure-digital
@@ -3710,9 +4262,12 @@ fn group_lock_banks_in_order(
     nodes: &[TickNode],
     rear_edges: &[TickEdge],
     side_edges: &[TickEdge],
+    external_nodes: &[bool],
 ) -> Vec<u32> {
     let is_digital_edge = |e: TickEdge| -> bool {
-        e.loss == 0 || !matches!(nodes[e.src as usize].kind, TickNodeKind::Comparator { .. })
+        e.loss == 0
+            || (!external_nodes.get(e.src as usize).copied().unwrap_or(false)
+                && !matches!(nodes[e.src as usize].kind, TickNodeKind::Comparator { .. }))
     };
     let mut pos_in_order = vec![0u32; nodes.len()];
     for (p, &id) in order.iter().enumerate() {
@@ -3776,9 +4331,12 @@ fn build_fast_tags_and_lock_banks(
     side_edges: &[TickEdge],
     fanout: &[u32],
     hot_nodes: &mut [HotNode],
+    external_nodes: &[bool],
 ) -> (Vec<u8>, Vec<u32>, Vec<LockBank>, Vec<u32>) {
     let is_digital_edge = |e: TickEdge| -> bool {
-        e.loss == 0 || !matches!(nodes[e.src as usize].kind, TickNodeKind::Comparator { .. })
+        e.loss == 0
+            || (!external_nodes.get(e.src as usize).copied().unwrap_or(false)
+                && !matches!(nodes[e.src as usize].kind, TickNodeKind::Comparator { .. }))
     };
     let mut node_tag = vec![TAG_GENERAL as u8; nodes.len()];
     for (i, n) in nodes.iter().enumerate() {

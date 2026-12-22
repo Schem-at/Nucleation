@@ -479,6 +479,8 @@ unsafe extern "C" fn host_push_overflow(ctx: *mut JitCtx, dst: u32, bucket: u32)
 pub struct NativeTickGraph {
     host: Box<NativeHost>,
     due_scratch: Vec<u32>,
+    track_fired: bool,
+    fired_nodes: Vec<u32>,
     tick: u64,
     wheel_mask: u32,
     total_updates: u64,
@@ -710,6 +712,8 @@ impl NativeTickGraph {
         Ok(Self {
             host,
             due_scratch: Vec::with_capacity(256),
+            track_fired: false,
+            fired_nodes: Vec::new(),
             tick: 0,
             wheel_mask: 0,
             total_updates: 0,
@@ -817,9 +821,18 @@ impl NativeTickGraph {
         self.tick = 0;
         self.wheel_mask = 0;
         self.total_updates = 0;
+        self.fired_nodes.clear();
         self.host.graph.reset();
         self.host.wheel_len.fill(0);
         self.host.prio_mask.fill(0);
+    }
+
+    pub(crate) fn enable_fired_tracking(&mut self) {
+        self.track_fired = true;
+    }
+
+    pub(crate) fn take_fired_nodes(&mut self, out: &mut Vec<u32>) {
+        out.append(&mut self.fired_nodes);
     }
 
     #[inline(always)]
@@ -877,6 +890,9 @@ impl NativeTickGraph {
         };
         self.wheel_mask = ctx.wheel_mask;
         self.total_updates = ctx.total_updates;
+        if res.is_ok() && self.track_fired {
+            self.fired_nodes.push(id);
+        }
         res
     }
 
@@ -887,6 +903,12 @@ impl NativeTickGraph {
         let Some(id) = self.host.graph.node_at(pos) else {
             return false;
         };
+        self.set_external_signal_by_id(id, strength)
+    }
+
+    /// O(1) direct drive of an external boundary port node by its active `id`.
+    #[inline]
+    pub(crate) fn set_external_signal_by_id(&mut self, id: u32, strength: u8) -> bool {
         let idx = id as usize;
         let next = strength.min(15);
         let cur = self.host.graph.state[idx] & 15;
@@ -932,6 +954,9 @@ impl NativeTickGraph {
             unsafe {
                 fire_fn(&mut ctx, due_ptr, len as u32);
             }
+            if self.track_fired {
+                self.fired_nodes.extend_from_slice(&self.due_scratch);
+            }
         }
         self.wheel_mask = ctx.wheel_mask;
         self.total_updates = ctx.total_updates;
@@ -939,11 +964,61 @@ impl NativeTickGraph {
 
     #[inline]
     pub fn step(&mut self) {
+        self.advance_tick();
+        self.fire_current_tick_prios(0b1111);
+    }
+
+    #[inline]
+    pub(crate) fn advance_tick(&mut self) {
         self.tick += 1;
+    }
+
+    #[inline]
+    pub(crate) fn fire_current_tick_prios(&mut self, prio_bitmask: u8) {
         let slot_idx = (self.tick as usize) & WHEEL_MASK;
-        if (self.wheel_mask & (1u32 << slot_idx)) != 0 {
-            self.fire_slot(slot_idx);
+        if (self.wheel_mask & (1u32 << slot_idx)) == 0 {
+            return;
         }
+        let avail = unsafe { *self.host.prio_mask.get_unchecked(slot_idx) };
+        let mut pmask = avail & prio_bitmask;
+        if pmask == 0 {
+            return;
+        }
+        let remain = avail & !prio_bitmask;
+        unsafe {
+            *self.host.prio_mask.get_unchecked_mut(slot_idx) = remain;
+        }
+        if remain == 0 {
+            self.wheel_mask &= !(1u32 << slot_idx);
+        }
+
+        let mut ctx = self.make_ctx();
+        let fire_fn = self.fire_batch_fn;
+        while pmask != 0 {
+            let prio = pmask.trailing_zeros() as usize;
+            pmask &= pmask - 1;
+            let bucket = (slot_idx << 2) | prio;
+            let len = unsafe { *self.host.wheel_len.get_unchecked(bucket) } as usize;
+            unsafe {
+                *self.host.wheel_len.get_unchecked_mut(bucket) = 0;
+            }
+            if len == 0 {
+                continue;
+            }
+            let base = bucket * self.host.bucket_cap;
+            self.due_scratch.clear();
+            self.due_scratch
+                .extend_from_slice(&self.host.wheel_data[base..base + len]);
+            let due_ptr = self.due_scratch.as_ptr();
+            unsafe {
+                fire_fn(&mut ctx, due_ptr, len as u32);
+            }
+            if self.track_fired {
+                self.fired_nodes.extend_from_slice(&self.due_scratch);
+            }
+        }
+        self.wheel_mask = ctx.wheel_mask;
+        self.total_updates = ctx.total_updates;
     }
 
     pub fn run(&mut self, ticks: u64) {
