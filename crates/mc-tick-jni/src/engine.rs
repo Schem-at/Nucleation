@@ -1857,6 +1857,48 @@ impl FabricRegionEngine {
         out
     }
 
+    /// Export active in-flight piston moves as packed 8-tuples:
+    /// `[lx, ly, lz, moved_state_id, facing_3d_id, extending_01, source_piston_01, progress_milli]`
+    /// so Fabric can mirror real `PistonMovingBlockEntity` instances at `<= 2x` / paused
+    /// for smooth vanilla & G4mespeed piston animations.
+    pub fn export_moving_blocks(&mut self) -> Vec<i32> {
+        let moves = self.sim.moving_blocks();
+        if moves.is_empty() {
+            return Vec::new();
+        }
+        let tick = self.sim.tick_count();
+        let mut out = Vec::with_capacity(moves.len() * 8);
+        for mb in moves {
+            let facing = if mb.extending {
+                mb.travel
+            } else {
+                mb.travel.opposite()
+            };
+            let facing_3d = match facing {
+                mc_tick::Dir::Down => 0,
+                mc_tick::Dir::Up => 1,
+                mc_tick::Dir::North => 2,
+                mc_tick::Dir::South => 3,
+                mc_tick::Dir::West => 4,
+                mc_tick::Dir::East => 5,
+            };
+            let span = mb.lands_on.saturating_sub(mb.started_on).max(1);
+            // `sim.tick_count()` has already incremented past the tick the move was
+            // started on; subtract 1 so step 0 starts at progress 0.0 and step 1 at 0.5.
+            let elapsed = tick.saturating_sub(mb.started_on.saturating_add(1));
+            let progress_milli = ((elapsed * 1000) / span).min(1000) as i32;
+            out.push(mb.to.x);
+            out.push(mb.to.y);
+            out.push(mb.to.z);
+            out.push(i32::from(mb.state.raw()));
+            out.push(facing_3d);
+            out.push(i32::from(mb.extending));
+            out.push(i32::from(mb.source_piston));
+            out.push(progress_milli);
+        }
+        out
+    }
+
     /// Export entity spawn specs in topological order (vehicles before riders) as
     /// `"id|kind|lx|ly|lz|yaw|vehicleId"` strings so `ServerLevel` can spawn 1:1 visual
     /// mirror entities for `/nuc load`.

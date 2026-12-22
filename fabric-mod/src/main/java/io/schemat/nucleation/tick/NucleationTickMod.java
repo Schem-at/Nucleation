@@ -43,6 +43,7 @@ public final class NucleationTickMod implements ModInitializer {
     @Override
     public void onInitialize() {
         NucleationConfig.load();
+        G4mespeedBridge.init();
         try {
             NativeTickBridge.ensureLoaded();
             LOGGER.info("[nucleation-tick] Loaded native mc-tick + Cranelift JIT backend from {}",
@@ -91,7 +92,10 @@ public final class NucleationTickMod implements ModInitializer {
             }
             return InteractionResult.SUCCESS;
         });
-        ServerTickEvents.END_SERVER_TICK.register(NucleationRegionManager::onServerTick);
+        ServerTickEvents.END_SERVER_TICK.register(server -> {
+            NucleationRegionManager.onServerTick(server);
+            G4mespeedBridge.onServerTick(server);
+        });
         ServerLifecycleEvents.SERVER_STARTED.register(server -> {
             NucleationPackServer.start(server);
             NucleationRegionManager.onServerStarted(server);
@@ -100,11 +104,13 @@ public final class NucleationTickMod implements ModInitializer {
             NucleationRegionManager.onServerStopping(server);
             NucleationPackServer.stop();
         });
-        ServerPlayConnectionEvents.JOIN.register((handler, sender, server) ->
-                NucleationPackServer.pushToPlayer(handler.player)
-        );
-        ServerPlayConnectionEvents.DISCONNECT.register((handler, server) ->
-                NucleationPackServer.clearPlayer(handler.player.getUUID())
-        );
+        ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
+            NucleationPackServer.pushToPlayer(handler.player);
+            G4mespeedBridge.onPlayerJoin(handler.player);
+        });
+        ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> {
+            NucleationPackServer.clearPlayer(handler.player.getUUID());
+            G4mespeedBridge.onPlayerDisconnect(handler.player.getUUID());
+        });
     }
 }

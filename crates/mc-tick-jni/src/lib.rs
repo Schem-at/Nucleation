@@ -734,6 +734,35 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeFe
     }
 }
 
+/// Export active in-flight piston moves as packed 8-tuples:
+/// `[lx, ly, lz, moved_state_id, facing_3d_id, extending_01, source_piston_01, progress_milli]`.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeFetchMovingBlocks<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> JIntArray<'local> {
+    if handle == 0 {
+        return JIntArray::default();
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    let data = engine.export_moving_blocks();
+    match env.new_int_array(data.len() as i32) {
+        Ok(arr) => {
+            if !data.is_empty() {
+                let _ = env.set_int_array_region(&arr, 0, &data);
+            }
+            arr
+        }
+        Err(e) => {
+            throw_runtime(&mut env, &format!("new_int_array: {e}"));
+            JIntArray::default()
+        }
+    }
+}
+
 /// Spawn a wind charge / breeze wind charge entity.
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]

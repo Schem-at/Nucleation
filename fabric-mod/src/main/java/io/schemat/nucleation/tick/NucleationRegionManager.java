@@ -331,6 +331,46 @@ public final class NucleationRegionManager {
         return null;
     }
 
+    /**
+     * Find the Nucleation region a player is currently controlling — first
+     * checking strict containment, then a 4-block margin around the region
+     * (so standing right beside a contraption or control panel works seamlessly).
+     */
+    public static RegionEngine findForPlayer(ServerPlayer player) {
+        if (player == null) {
+            return null;
+        }
+        RegionEngine[] regions = REGION_ARRAY;
+        if (regions.length == 0) {
+            return null;
+        }
+        BlockPos pos = player.blockPosition();
+        ResourceKey<Level> dim = player.level().dimension();
+        RegionEngine bestMargin = null;
+        double bestDistSq = Double.MAX_VALUE;
+        for (int i = 0; i < regions.length; i++) {
+            RegionEngine region = regions[i];
+            if (!region.getDimension().equals(dim)) {
+                continue;
+            }
+            if (region.contains(pos)) {
+                return region;
+            }
+            BoundingBox b = region.getBox();
+            int dx = pos.getX() < b.minX() ? b.minX() - pos.getX() : (pos.getX() > b.maxX() ? pos.getX() - b.maxX() : 0);
+            int dy = pos.getY() < b.minY() ? b.minY() - pos.getY() : (pos.getY() > b.maxY() ? pos.getY() - b.maxY() : 0);
+            int dz = pos.getZ() < b.minZ() ? b.minZ() - pos.getZ() : (pos.getZ() > b.maxZ() ? pos.getZ() - b.maxZ() : 0);
+            if (dx <= 4 && dy <= 4 && dz <= 4) {
+                double d2 = (double) dx * dx + (double) dy * dy + (double) dz * dz;
+                if (d2 < bestDistSq) {
+                    bestDistSq = d2;
+                    bestMargin = region;
+                }
+            }
+        }
+        return bestMargin;
+    }
+
     public static boolean onPlayerUseBlock(ServerLevel level, BlockPos pos, BlockState clickedState) {
         RegionEngine[] regions = REGION_ARRAY;
         if (regions.length == 0) {

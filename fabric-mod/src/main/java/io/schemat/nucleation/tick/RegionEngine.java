@@ -6,6 +6,7 @@ import com.google.gson.JsonParser;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import io.schemat.nucleation.tick.mixin.AbstractArrowAccessor;
 import io.schemat.nucleation.tick.mixin.MinecartFurnaceAccessor;
+import io.schemat.nucleation.tick.mixin.PistonMovingBlockEntityAccessor;
 import io.schemat.nucleation.tick.mixin.ProjectileAccessor;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -40,8 +41,12 @@ import net.minecraft.network.chat.ClickEvent;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.HoverEvent;
 import net.minecraft.network.chat.MutableComponent;
+import net.minecraft.network.protocol.game.ClientboundBlockEntityDataPacket;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.block.piston.MovingPistonBlock;
+import net.minecraft.world.level.block.piston.PistonMovingBlockEntity;
 import net.minecraft.server.level.ServerBossEvent;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
@@ -250,6 +255,7 @@ public final class RegionEngine {
     private final Map<UUID, double[]> lastSyncedPlayerPose = new HashMap<>();
     private final Map<Integer, UUID> nativeEntityToUuid = new LinkedHashMap<>();
     private final Set<UUID> ownedEntityUuids = new HashSet<>();
+    private final Map<BlockPos, Long> mirroredMovingPistons = new HashMap<>();
     private volatile boolean hasOwnedEntities = false;
     private String sourceSnbtPath = null;
     private volatile boolean hasPlayerSensitiveBlocks = false;
@@ -3200,6 +3206,7 @@ public final class RegionEngine {
             spawnHandedOffItems(level, remainingItems[0]);
             ownedEntityUuids.clear();
             nativeEntityToUuid.clear();
+            mirroredMovingPistons.clear();
             if (pending != null) {
                 for (int i = 0; i + 3 < pending.length; i += 4) {
                     BlockPos wp = new BlockPos(
@@ -3616,6 +3623,7 @@ public final class RegionEngine {
                 if (!nativeEntityToUuid.isEmpty()) {
                     syncNativeEntitiesToLevel(level);
                 }
+                syncMovingPistonsToLevel(level);
                 lastEntitySyncTick = totalTicks;
             }
             lastFlushNs = System.nanoTime() - t0;
@@ -3801,9 +3809,121 @@ public final class RegionEngine {
             if (!nativeEntityToUuid.isEmpty()) {
                 syncNativeEntitiesToLevel(level);
             }
+            syncMovingPistonsToLevel(level);
             lastEntitySyncTick = totalTicks;
         }
         lastFlushNs = System.nanoTime() - t0;
+    }
+
+    /**
+     * Mirrors active {@code mc-tick} {@code PendingMove} entries as real vanilla
+     * {@link PistonMovingBlockEntity} instances when running at normal speed,
+     * slow-motion ({@code rate <= 2x}), or paused/stepping so both vanilla and
+     * G4mespeed clients render smooth piston animations and capture/playback.
+     * Completely skipped during high-speed warps ({@code rate > 2x}) for zero
+     * performance overhead.
+     */
+    private void syncMovingPistonsToLevel(ServerLevel level) {
+        if (handle == 0 || activeWarp || (!paused && rate > 2.0)) {
+            if (!mirroredMovingPistons.isEmpty()) {
+                mirroredMovingPistons.clear();
+            }
+            return;
+        }
+        final int[][] holder = new int[1][];
+        withNativeLock(() -> {
+            if (handle != 0) {
+                holder[0] = NativeTickBridge.nativeFetchMovingBlocks(handle);
+            }
+        });
+        int[] packed = holder[0];
+        if (packed == null || packed.length < 8) {
+            if (!mirroredMovingPistons.isEmpty()) {
+                mirroredMovingPistons.clear();
+            }
+            return;
+        }
+        Set<BlockPos> activeNow = new HashSet<>(packed.length / 8 * 2);
+        ServerChunkCache chunkSource = level.getChunkSource();
+        boolean syncProgressUpdates = paused || rate < 1.0;
+
+        for (int i = 0; i + 7 < packed.length; i += 8) {
+            int wx = originX + packed[i];
+            int wy = originY + packed[i + 1];
+            int wz = originZ + packed[i + 2];
+            int movedStateId = packed[i + 3];
+            int facing3d = packed[i + 4];
+            boolean extending = packed[i + 5] != 0;
+            boolean sourcePiston = packed[i + 6] != 0;
+            int progressMilli = packed[i + 7];
+
+            if (movedStateId < 0 || movedStateId >= paletteCache.size()) {
+                continue;
+            }
+            BlockPos wp = new BlockPos(wx, wy, wz);
+            LevelChunk chunk = chunkSource.getChunkNow(wx >> 4, wz >> 4);
+            if (chunk == null) {
+                continue;
+            }
+            BlockState curState = chunk.getBlockState(wp);
+            if (!curState.is(Blocks.MOVING_PISTON)) {
+                continue;
+            }
+            activeNow.add(wp);
+            long sig = (((long) movedStateId) << 16)
+                    | (((long) (facing3d & 7)) << 12)
+                    | (extending ? (1L << 11) : 0L)
+                    | (sourcePiston ? (1L << 10) : 0L)
+                    | (syncProgressUpdates ? (progressMilli & 0x3FFL) : 0L);
+            Long prevSig = mirroredMovingPistons.get(wp);
+            if (prevSig != null && prevSig == sig) {
+                continue;
+            }
+
+            BlockState movedState = resolveBlockState(level, movedStateId);
+            Direction dir = Direction.from3DDataValue(facing3d);
+            float progress = Math.max(0.0f, Math.min(1.0f, progressMilli / 1000.0f));
+
+            BlockEntity existing = chunk.getBlockEntity(wp);
+            PistonMovingBlockEntity pmbe = null;
+            boolean isNew = true;
+            if (existing instanceof PistonMovingBlockEntity cur
+                    && cur.getMovedState() == movedState
+                    && cur.getDirection() == dir
+                    && cur.isExtending() == extending
+                    && cur.isSourcePiston() == sourcePiston) {
+                pmbe = cur;
+                isNew = false;
+            } else {
+                BlockEntity created = MovingPistonBlock.newMovingBlockEntity(
+                        wp, curState, movedState, dir, extending, sourcePiston);
+                if (created instanceof PistonMovingBlockEntity createdPmbe) {
+                    pmbe = createdPmbe;
+                }
+            }
+            if (pmbe == null) {
+                continue;
+            }
+            ((PistonMovingBlockEntityAccessor) pmbe).nucleation$setProgress(progress);
+            ((PistonMovingBlockEntityAccessor) pmbe).nucleation$setProgressO(progress);
+            if (isNew) {
+                chunk.setBlockEntity(pmbe);
+            }
+            if (isNew || syncProgressUpdates) {
+                ClientboundBlockEntityDataPacket pkt =
+                        ClientboundBlockEntityDataPacket.create(pmbe, BlockEntity::getUpdateTag);
+                if (pkt != null) {
+                    for (ServerPlayer sp : chunkSource.chunkMap.getPlayers(new ChunkPos(wx >> 4, wz >> 4), false)) {
+                        sp.connection.send(pkt);
+                    }
+                }
+            }
+            mirroredMovingPistons.put(wp, sig);
+        }
+
+        if (!mirroredMovingPistons.isEmpty()) {
+            mirroredMovingPistons.keySet().retainAll(activeNow);
+        }
     }
 
     private void spawnHandedOffArrows(ServerLevel level, String[] specs) {

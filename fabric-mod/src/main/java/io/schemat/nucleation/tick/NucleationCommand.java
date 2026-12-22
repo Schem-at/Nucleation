@@ -78,6 +78,39 @@ public final class NucleationCommand {
     public static void register(CommandDispatcher<CommandSourceStack> dispatcher) {
         dispatcher.register(buildRoot("nucleation"));
         dispatcher.register(buildRoot("nuc"));
+        // When G4mespeed is not installed on the server, expose G4mespeed's /tps
+        // command directly for per-region TPS control with Brigadier tab-completion.
+        if (!G4mespeedBridge.G4MESPEED_SERVER_LOADED) {
+            dispatcher.register(Commands.literal("tps")
+                    .requires(Commands.hasPermission(Commands.LEVEL_GAMEMASTERS))
+                    .executes(ctx -> {
+                        if (G4mespeedBridge.tryHandleTpsCommand(ctx.getSource(), "tps")) {
+                            return 1;
+                        }
+                        ctx.getSource().sendFailure(Component.literal(
+                                "Step inside a bound Nucleation region to use /tps per-region (or use /nuc speed)."));
+                        return 0;
+                    })
+                    .then(Commands.literal("reset")
+                            .executes(ctx -> {
+                                if (G4mespeedBridge.tryHandleTpsCommand(ctx.getSource(), "tps reset")) {
+                                    return 1;
+                                }
+                                ctx.getSource().sendFailure(Component.literal(
+                                        "Step inside a bound Nucleation region to use /tps reset."));
+                                return 0;
+                            }))
+                    .then(Commands.argument("newTps", FloatArgumentType.floatArg(0.2f, 2_000_000.0f))
+                            .executes(ctx -> {
+                                float val = FloatArgumentType.getFloat(ctx, "newTps");
+                                if (G4mespeedBridge.tryHandleTpsCommand(ctx.getSource(), "tps " + val)) {
+                                    return 1;
+                                }
+                                ctx.getSource().sendFailure(Component.literal(
+                                        "Step inside a bound Nucleation region to use /tps <rate>."));
+                                return 0;
+                            })));
+        }
     }
 
     private static LiteralArgumentBuilder<CommandSourceStack> buildRoot(String literal) {

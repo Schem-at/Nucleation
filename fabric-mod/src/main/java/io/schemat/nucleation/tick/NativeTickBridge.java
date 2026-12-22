@@ -226,6 +226,12 @@ public final class NativeTickBridge {
     /** Packed 7-tuples {@code [id, lx, ly, lz, vx, vy, vz, ...]}. */
     public static native double[] nativeFetchEntities(long handle);
 
+    /**
+     * Export active in-flight piston moves as packed 8-tuples:
+     * {@code [lx, ly, lz, moved_state_id, facing_3d_id, extending_01, source_piston_01, progress_milli]}.
+     */
+    public static native int[] nativeFetchMovingBlocks(long handle);
+
     public static native void nativeAddBodyWithPassengers(
             long handle,
             String kind,

@@ -13,7 +13,12 @@
     "ResourcePackResponseMixin",
     "ProjectileAccessor",
     "AbstractArrowAccessor",
-    "MinecartFurnaceAccessor"
+    "MinecartFurnaceAccessor",
+    "PistonMovingBlockEntityAccessor",
+    "G4mespeedPacketMixin",
+    "G4mespeedOutboundMixin",
+    "TickCommandMixin",
+    "CommandsPerformMixin"
   ],
   "injectors": {
     "defaultRequire": 1
