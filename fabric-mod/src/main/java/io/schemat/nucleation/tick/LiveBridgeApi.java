@@ -131,7 +131,7 @@ final class LiveBridgeApi {
                         JsonObject o = new JsonObject();
                         o.addProperty("ok", true);
                         o.addProperty("platform", "fabric");
-                        o.addProperty("version", "0.22.0");
+                        o.addProperty("version", "0.23.0");
                         o.addProperty("regions", NucleationRegionManager.all().size());
                         o.addProperty("packUrl", NucleationPackServer.getPackUrl());
                         o.addProperty("nativeLoaded", NativeTickBridge.isLoaded());
