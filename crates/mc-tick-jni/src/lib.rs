@@ -11,7 +11,7 @@ pub mod history;
 
 use engine::{ContainerSnapshot, FabricRegionEngine, RegionSnapshot, ScheduledTickSnapshot};
 use jni::objects::{JByteBuffer, JClass, JDoubleArray, JIntArray, JLongArray, JObjectArray, JString};
-use jni::sys::{jboolean, jdouble, jfloat, jint, jlong, JNI_TRUE};
+use jni::sys::{jboolean, jdouble, jfloat, jint, jlong, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use mc_tick::inventory::ItemStack;
 use mc_tick::Pos;
@@ -1799,5 +1799,110 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeFe
             throw_runtime(&mut env, &format!("new_int_array: {e}"));
             JIntArray::default()
         }
+    }
+}
+
+/// Update dynamic local simulation bounds `[min..=max]` for sliding/expanding regions.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeSetSimBounds<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    min_x: jint,
+    min_y: jint,
+    min_z: jint,
+    max_x: jint,
+    max_y: jint,
+    max_z: jint,
+) -> jboolean {
+    if handle == 0 {
+        return JNI_FALSE;
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    match engine.set_sim_bounds(Pos::new(min_x, min_y, min_z), Pos::new(max_x, max_y, max_z)) {
+        Ok(()) => JNI_TRUE,
+        Err(e) => {
+            throw_runtime(&mut env, &e);
+            JNI_FALSE
+        }
+    }
+}
+
+/// Silently ingest a host-world block inside a newly annexed leading-edge strip.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeIngestHostBlockQuiet<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    lx: jint,
+    ly: jint,
+    lz: jint,
+    descriptor: JString<'local>,
+) {
+    if handle == 0 {
+        return;
+    }
+    let Ok(desc) = env.get_string(&descriptor) else {
+        return;
+    };
+    let desc_str: String = desc.into();
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    engine.ingest_host_block_quiet(Pos::new(lx, ly, lz), &desc_str);
+}
+
+/// Return `[minLx, minLy, minLz, maxLx, maxLy, maxLz]` of active non-fluid non-air
+/// writes & in-flight piston moves, or `null` if none.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeGetActivityBounds<
+    'local,
+>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> JIntArray<'local> {
+    if handle == 0 {
+        return JIntArray::default();
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    let Some(bounds) = engine.activity_bounds() else {
+        return JIntArray::default();
+    };
+    match env.new_int_array(6) {
+        Ok(arr) => {
+            let _ = env.set_int_array_region(&arr, 0, &bounds);
+            arr
+        }
+        Err(_) => JIntArray::default(),
+    }
+}
+
+/// Return `true` iff `[min..=max]` contains zero non-air non-fluid blocks,
+/// zero pending piston moves, and zero tracked entities.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeIsBoxEmpty<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    min_x: jint,
+    min_y: jint,
+    min_z: jint,
+    max_x: jint,
+    max_y: jint,
+    max_z: jint,
+) -> jboolean {
+    if handle == 0 {
+        return JNI_FALSE;
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    if engine.is_box_empty(Pos::new(min_x, min_y, min_z), Pos::new(max_x, max_y, max_z)) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
     }
 }

@@ -399,6 +399,19 @@ public final class NucleationCommand {
                         .then(Commands.argument("name", StringArgumentType.word())
                                 .suggests(REGION_SUGGESTIONS)
                                 .executes(ctx -> togglePulseStretch(ctx, null, StringArgumentType.getString(ctx, "name")))))
+                .then(Commands.literal("follow")
+                        .executes(ctx -> toggleAutoFollow(ctx, null, null))
+                        .then(Commands.argument("enabled", BoolArgumentType.bool())
+                                .executes(ctx -> toggleAutoFollow(ctx, BoolArgumentType.getBool(ctx, "enabled"), null))
+                                .then(Commands.argument("name", StringArgumentType.word())
+                                        .suggests(REGION_SUGGESTIONS)
+                                        .executes(ctx -> toggleAutoFollow(
+                                                ctx,
+                                                BoolArgumentType.getBool(ctx, "enabled"),
+                                                StringArgumentType.getString(ctx, "name")))))
+                        .then(Commands.argument("name", StringArgumentType.word())
+                                .suggests(REGION_SUGGESTIONS)
+                                .executes(ctx -> toggleAutoFollow(ctx, null, StringArgumentType.getString(ctx, "name")))))
                 .then(Commands.literal("help")
                         .executes(NucleationCommand::showHelp))
                 .then(Commands.literal("outline")
@@ -1635,6 +1648,23 @@ public final class NucleationCommand {
                 Locale.ROOT,
                 "[Nucleation] Boundary pulse-stretching on '%s' is now %s.",
                 r.getName(), next ? "ON (fast >20 TPS pulses latched for vanilla buses)" : "OFF"
+        )), false);
+        return 1;
+    }
+
+    private static int toggleAutoFollow(CommandContext<CommandSourceStack> ctx, Boolean enabled, String name) {
+        RegionEngine r = resolve(ctx, name);
+        if (r == null) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] No matching region found."));
+            return 0;
+        }
+        boolean next = enabled != null ? enabled : !r.isAutoFollow();
+        r.setAutoFollow(next);
+        NucleationRegionManager.saveRegions(ctx.getSource().getServer());
+        ctx.getSource().sendSuccess(() -> Component.literal(String.format(
+                Locale.ROOT,
+                "[Nucleation] Auto-follow sliding bounds on '%s' is now %s.",
+                r.getName(), next ? "ON (region expands/slides with flying machines)" : "OFF"
         )), false);
         return 1;
     }

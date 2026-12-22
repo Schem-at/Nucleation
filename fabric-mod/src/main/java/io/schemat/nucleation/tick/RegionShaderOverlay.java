@@ -45,11 +45,11 @@ final class RegionShaderOverlay {
     );
     static final int MAX_ACTIVITY_VOXELS = 64;
 
-    private final BoundingBox box;
-    private final BoundingBox viewBox;
-    private final float centerX;
-    private final float centerY;
-    private final float centerZ;
+    private BoundingBox box;
+    private BoundingBox viewBox;
+    private float centerX;
+    private float centerY;
+    private float centerZ;
     private final Set<UUID> viewers = new HashSet<>();
     private final Set<UUID> scratchShouldSee = new HashSet<>();
 
@@ -86,6 +86,22 @@ final class RegionShaderOverlay {
         this.centerX = box.minX() + box.getXSpan() * 0.5f;
         this.centerY = box.minY() + box.getYSpan() * 0.5f;
         this.centerZ = box.minZ() + box.getZSpan() * 0.5f;
+    }
+
+    /** Update overlay bounds when an auto-following region slides or expands. */
+    public void updateBox(BoundingBox newBox, ServerLevel level) {
+        if (newBox == null || newBox.equals(this.box)) {
+            return;
+        }
+        if (level != null) {
+            destroyMainBox(level);
+        }
+        this.box = newBox;
+        this.viewBox = newBox.inflatedBy(160);
+        this.centerX = newBox.minX() + newBox.getXSpan() * 0.5f;
+        this.centerY = newBox.minY() + newBox.getYSpan() * 0.5f;
+        this.centerZ = newBox.minZ() + newBox.getZSpan() * 0.5f;
+        this.lastEncodedColor = -1;
     }
 
     public int getStyle() {

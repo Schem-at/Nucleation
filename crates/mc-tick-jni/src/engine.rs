@@ -281,31 +281,24 @@ pub struct InventorySlotDelta {
 }
 
 /// Sparse 16×16×16 section-backed snapshot of the last `StateId` flushed to
-/// `ServerLevel`. Eliminates multi-megabyte dense air allocations on sparse
-/// mega-regions (e.g. 26 MB -> ~3 MB on 13M-cell Sudoku) and lets full-sync
-/// drains skip empty 4096-block sections in O(1).
+/// `ServerLevel`. Uses signed section coordinates `(x >> 4, y >> 4, z >> 4)` so
+/// sliding/expanding regions (negative or grown local coords) work in O(1) with
+/// zero reallocations or full-buffer copies.
 #[derive(Clone)]
 struct SparseFlushedStates {
-    sec_sx: usize,
-    sec_sz: usize,
-    sections: Vec<Option<Box<[StateId; 4096]>>>,
+    sections: HashMap<(i32, i32, i32), Box<[StateId; 4096]>, PosBuildHasher>,
 }
 
 impl SparseFlushedStates {
-    fn new(sx: i32, sy: i32, sz: i32) -> Self {
-        let sec_sx = ((sx + 15) >> 4).max(1) as usize;
-        let sec_sy = ((sy + 15) >> 4).max(1) as usize;
-        let sec_sz = ((sz + 15) >> 4).max(1) as usize;
+    fn new(_sx: i32, _sy: i32, _sz: i32) -> Self {
         Self {
-            sec_sx,
-            sec_sz,
-            sections: vec![None; sec_sx * sec_sy * sec_sz],
+            sections: HashMap::with_hasher(PosBuildHasher),
         }
     }
 
     #[inline(always)]
-    fn sec_index(&self, x: i32, y: i32, z: i32) -> usize {
-        (((y >> 4) as usize) * self.sec_sz + ((z >> 4) as usize)) * self.sec_sx + ((x >> 4) as usize)
+    fn sec_key(x: i32, y: i32, z: i32) -> (i32, i32, i32) {
+        (x >> 4, y >> 4, z >> 4)
     }
 
     #[inline(always)]
@@ -315,7 +308,7 @@ impl SparseFlushedStates {
 
     #[inline(always)]
     fn get(&self, x: i32, y: i32, z: i32) -> StateId {
-        match &self.sections[self.sec_index(x, y, z)] {
+        match self.sections.get(&Self::sec_key(x, y, z)) {
             Some(sec) => sec[Self::local_index(x, y, z)],
             None => StateId::AIR,
         }
@@ -323,20 +316,40 @@ impl SparseFlushedStates {
 
     #[inline(always)]
     fn set(&mut self, x: i32, y: i32, z: i32, sid: StateId) {
-        let si = self.sec_index(x, y, z);
+        let key = Self::sec_key(x, y, z);
         if sid == StateId::AIR {
-            if let Some(sec) = &mut self.sections[si] {
+            if let Some(sec) = self.sections.get_mut(&key) {
                 sec[Self::local_index(x, y, z)] = StateId::AIR;
             }
             return;
         }
-        let sec = self.sections[si].get_or_insert_with(|| Box::new([StateId::AIR; 4096]));
+        let sec = self
+            .sections
+            .entry(key)
+            .or_insert_with(|| Box::new([StateId::AIR; 4096]));
         sec[Self::local_index(x, y, z)] = sid;
     }
 
     #[inline(always)]
-    fn has_section(&self, sx_i: usize, sy_i: usize, sz_i: usize) -> bool {
-        self.sections[(sy_i * self.sec_sz + sz_i) * self.sec_sx + sx_i].is_some()
+    fn has_section_key(&self, sx_i: i32, sy_i: i32, sz_i: i32) -> bool {
+        self.sections.contains_key(&(sx_i, sy_i, sz_i))
+    }
+
+    fn evict_outside(&mut self, min: Pos, max: Pos) {
+        let min_cx = min.x >> 4;
+        let min_cy = min.y >> 4;
+        let min_cz = min.z >> 4;
+        let max_cx = max.x >> 4;
+        let max_cy = max.y >> 4;
+        let max_cz = max.z >> 4;
+        self.sections.retain(|&(cx, cy, cz), _| {
+            cx >= min_cx
+                && cx <= max_cx
+                && cy >= min_cy
+                && cy <= max_cy
+                && cz >= min_cz
+                && cz <= max_cz
+        });
     }
 }
 
@@ -376,6 +389,15 @@ impl ActiveJit {
 pub struct FabricRegionEngine {
     pub origin: Pos,
     pub size: (i32, i32, i32),
+    /// Dynamic inclusive local simulation bounds (initially `(0,0,0)..(sx-1,sy-1,sz-1)`).
+    /// Can expand or slide into arbitrary signed local coordinates while keeping `origin` fixed.
+    sim_min: Pos,
+    sim_max: Pos,
+    /// Bounding box of recent non-fluid non-air deltas & active piston moves,
+    /// used by auto-follow mode to expand/slide ahead of moving contraptions.
+    last_activity_bounds: Option<(Pos, Pos)>,
+    /// Precomputed plain fluid (`minecraft:water` / `minecraft:lava`) flags indexed by `StateId::raw()`.
+    state_is_fluid: Vec<bool>,
     sim: Simulation,
     jit_enabled: bool,
     jit_compile_attempted: bool,
@@ -479,16 +501,16 @@ pub struct FabricRegionEngine {
 }
 
 #[inline]
-fn is_distance1_halo(pos: Pos, sx: i32, sy: i32, sz: i32) -> bool {
-    let in_x = pos.x >= 0 && pos.x < sx;
-    let in_y = pos.y >= 0 && pos.y < sy;
-    let in_z = pos.z >= 0 && pos.z < sz;
+fn is_distance1_halo_bounds(pos: Pos, min: Pos, max: Pos) -> bool {
+    let in_x = pos.x >= min.x && pos.x <= max.x;
+    let in_y = pos.y >= min.y && pos.y <= max.y;
+    let in_z = pos.z >= min.z && pos.z <= max.z;
     if in_x && in_y && in_z {
         return false;
     }
-    ((pos.x == -1 || pos.x == sx) && in_y && in_z)
-        || ((pos.y == -1 || pos.y == sy) && in_x && in_z)
-        || ((pos.z == -1 || pos.z == sz) && in_x && in_y)
+    ((pos.x == min.x - 1 || pos.x == max.x + 1) && in_y && in_z)
+        || ((pos.y == min.y - 1 || pos.y == max.y + 1) && in_x && in_z)
+        || ((pos.z == min.z - 1 || pos.z == max.z + 1) && in_x && in_y)
 }
 
 fn priority_from_i32(p: i32) -> TickPriority {
@@ -812,7 +834,12 @@ impl FabricRegionEngine {
                 && c.pos.y < sy
                 && c.pos.z >= 0
                 && c.pos.z < sz;
-            let halo_face = !interior && is_distance1_halo(c.pos, sx, sy, sz);
+            let halo_face = !interior
+                && is_distance1_halo_bounds(
+                    c.pos,
+                    Pos::new(0, 0, 0),
+                    Pos::new(sx - 1, sy - 1, sz - 1),
+                );
             if interior || halo_face {
                 all_container_positions.push(c.pos);
                 if interior && is_active_item_mover(&c.block_name) {
@@ -930,6 +957,10 @@ impl FabricRegionEngine {
         let mut engine = Self {
             origin: snap.origin,
             size: snap.size,
+            sim_min: Pos::new(0, 0, 0),
+            sim_max: Pos::new(sx - 1, sy - 1, sz - 1),
+            last_activity_bounds: None,
+            state_is_fluid: Vec::new(),
             sim,
             jit_enabled: true,
             jit_compile_attempted: false,
@@ -1010,6 +1041,16 @@ impl FabricRegionEngine {
             for i in self.state_map_opaque.len()..total {
                 let desc = reg.descriptor(StateId(i as u16)).unwrap_or("minecraft:air");
                 self.state_map_opaque.push(is_map_opaque_block(desc));
+            }
+        }
+        if self.state_is_fluid.len() < total {
+            self.state_is_fluid
+                .reserve(total - self.state_is_fluid.len());
+            for i in self.state_is_fluid.len()..total {
+                let desc = reg.descriptor(StateId(i as u16)).unwrap_or("minecraft:air");
+                let bname = desc.split('[').next().unwrap_or(desc);
+                self.state_is_fluid
+                    .push(bname == "minecraft:water" || bname == "minecraft:lava");
             }
         }
         if self.state_probe_signal.len() < total {
@@ -1458,26 +1499,183 @@ impl FabricRegionEngine {
 
     #[inline]
     fn in_bounds(&self, pos: Pos) -> bool {
-        pos.x >= 0
-            && pos.x < self.size.0
-            && pos.y >= 0
-            && pos.y < self.size.1
-            && pos.z >= 0
-            && pos.z < self.size.2
+        pos.x >= self.sim_min.x
+            && pos.x <= self.sim_max.x
+            && pos.y >= self.sim_min.y
+            && pos.y <= self.sim_max.y
+            && pos.z >= self.sim_min.z
+            && pos.z <= self.sim_max.z
     }
 
     #[inline]
     fn in_halo_bounds(&self, pos: Pos) -> bool {
-        pos.x >= -2
-            && pos.x <= self.size.0 + 1
-            && pos.y >= -2
-            && pos.y <= self.size.1 + 1
-            && pos.z >= -2
-            && pos.z <= self.size.2 + 1
+        pos.x >= self.sim_min.x - 2
+            && pos.x <= self.sim_max.x + 2
+            && pos.y >= self.sim_min.y - 2
+            && pos.y <= self.sim_max.y + 2
+            && pos.z >= self.sim_min.z - 2
+            && pos.z <= self.sim_max.z + 2
+    }
+
+    /// Update the dynamic local simulation bounds `[min..=max]` while keeping
+    /// `self.origin` anchored. Grows the backing `World` buffer if needed and
+    /// evicts `SparseFlushedStates` sections strictly outside the new window.
+    pub fn set_sim_bounds(&mut self, min: Pos, max: Pos) -> Result<(), String> {
+        if min.x > max.x || min.y > max.y || min.z > max.z {
+            return Err(format!("invalid sim bounds {min:?}..={max:?}"));
+        }
+        self.flush_jit_to_sim();
+        self.drop_jit();
+        let pad_min = Pos::new(min.x - MARGIN, min.y - MARGIN, min.z - MARGIN);
+        let pad_max = Pos::new(max.x + MARGIN, max.y + MARGIN, max.z + MARGIN);
+        if !self.sim.world_mut().grow_to_include(pad_min)
+            || !self.sim.world_mut().grow_to_include(pad_max)
+        {
+            return Err(format!(
+                "world growth limit exceeded when expanding sim bounds to {min:?}..={max:?}"
+            ));
+        }
+        self.sim_min = min;
+        self.sim_max = max;
+        self.sim.set_sim_bounds(Some(Bounds::new(min, max)));
+        self.flushed_states.evict_outside(min, max);
+        if let Some(ref mut shadow) = self.activity_shadow {
+            shadow.evict_outside(min, max);
+        }
+        self.last_activity_bounds = None;
+        Ok(())
+    }
+
+    /// Silently import a host-world block inside a newly annexed leading-edge
+    /// strip without triggering neighbor updates or queueing a redundant delta
+    /// back to `ServerLevel`.
+    pub fn ingest_host_block_quiet(&mut self, local_pos: Pos, descriptor: &str) {
+        self.flush_jit_to_sim();
+        let Ok(state) = self.intern_or_get_state(descriptor) else {
+            return;
+        };
+        if state == StateId::AIR {
+            return;
+        }
+        let _ = self.sim.world_mut().grow_to_include(local_pos);
+        self.sim.world_mut().set(local_pos, state);
+        self.flushed_states
+            .set(local_pos.x, local_pos.y, local_pos.z, state);
+        if let Some(ref mut shadow) = self.activity_shadow {
+            shadow.set(local_pos.x, local_pos.y, local_pos.z, state);
+        }
+        let block_name = descriptor.split('[').next().unwrap_or(descriptor);
+        if let Some(slots) = mc_tick::vanilla::container_slots(block_name) {
+            if !self.sim.inventories().contains_key(&local_pos) {
+                self.sim.set_inventory(local_pos, Inventory::empty(slots));
+                self.flushed_inventories.insert(local_pos, Vec::new());
+            }
+            if self.all_container_set.insert(local_pos) {
+                self.all_container_positions.push(local_pos);
+            }
+        }
+        let is_ticker = self
+            .sim
+            .behaviours()
+            .get(state)
+            .is_some_and(|b| b.ticks_as_block_entity());
+        if is_ticker {
+            self.sim.add_block_entity_ticker(local_pos);
+        }
+    }
+
+    /// Return `[min_x, min_y, min_z, max_x, max_y, max_z]` of active non-fluid
+    /// non-air block writes and in-flight piston moves from the latest drain,
+    /// or `None` if nothing non-fluid moved.
+    pub fn activity_bounds(&self) -> Option<[i32; 6]> {
+        let mut bounds = self.last_activity_bounds;
+        for m in self.sim.moving_blocks() {
+            for p in [m.to, m.from] {
+                bounds = Some(match bounds {
+                    Some((mn, mx)) => (
+                        Pos::new(mn.x.min(p.x), mn.y.min(p.y), mn.z.min(p.z)),
+                        Pos::new(mx.x.max(p.x), mx.y.max(p.y), mx.z.max(p.z)),
+                    ),
+                    None => (p, p),
+                });
+            }
+        }
+        bounds.map(|(mn, mx)| [mn.x, mn.y, mn.z, mx.x, mx.y, mx.z])
+    }
+
+    /// Fast slice check for sliding-window trailing-edge release: returns `true`
+    /// iff `[min..=max]` contains zero non-air non-fluid blocks, zero pending
+    /// piston moves, and zero tracked entities.
+    pub fn is_box_empty(&mut self, min: Pos, max: Pos) -> bool {
+        self.refresh_visual_classes();
+        let w = self.sim.world();
+        for y in min.y..=max.y {
+            for z in min.z..=max.z {
+                let mut x = min.x;
+                while x <= max.x {
+                    let span = (max.x - x + 1).min(16) as usize;
+                    if let Some(slice) = w.row_slice(x, y, z, span) {
+                        for &s in slice {
+                            if s != StateId::AIR
+                                && !self.state_is_fluid.get(s.raw() as usize).copied().unwrap_or(false)
+                            {
+                                return false;
+                            }
+                        }
+                    } else {
+                        for dx in 0..span {
+                            let s = w.get(Pos::new(x + dx as i32, y, z));
+                            if s != StateId::AIR
+                                && !self.state_is_fluid.get(s.raw() as usize).copied().unwrap_or(false)
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                    x += span as i32;
+                }
+            }
+        }
+        let in_box_f = |p: [f64; 3]| {
+            let bx = p[0].floor() as i32;
+            let by = p[1].floor() as i32;
+            let bz = p[2].floor() as i32;
+            bx >= min.x && bx <= max.x && by >= min.y && by <= max.y && bz >= min.z && bz <= max.z
+        };
+        for m in self.sim.moving_blocks() {
+            for p in [m.to, m.from] {
+                if p.x >= min.x
+                    && p.x <= max.x
+                    && p.y >= min.y
+                    && p.y <= max.y
+                    && p.z >= min.z
+                    && p.z <= max.z
+                {
+                    return false;
+                }
+            }
+        }
+        for c in self.sim.minecarts() {
+            if !c.removed && in_box_f(c.pos) {
+                return false;
+            }
+        }
+        for b in self.sim.bodies() {
+            if let Some(p) = self.sim.live_body_position(b) {
+                if in_box_f(p) {
+                    return false;
+                }
+            }
+        }
+        for t in self.sim.primed_tnts() {
+            if in_box_f(t.pos) {
+                return false;
+            }
+        }
+        true
     }
 
     fn has_non_air_halo(&self) -> bool {
-        let (sx, sy, sz) = self.size;
         let world = self.sim.world();
         let reg = self.sim.registry();
         let is_active = |sid: StateId| -> bool {
@@ -1507,10 +1705,18 @@ impl FabricRegionEngine {
             ) || name.ends_with("_button")
                 || name.ends_with("_pressure_plate")
         };
-        for y in -2..=(sy + 1) {
-            for z in -2..=(sz + 1) {
-                for x in -2..=(sx + 1) {
-                    if x >= 0 && x < sx && y >= 0 && y < sy && z >= 0 && z < sz {
+        let sim_min = self.sim_min;
+        let sim_max = self.sim_max;
+        for y in (sim_min.y - 2)..=(sim_max.y + 2) {
+            for z in (sim_min.z - 2)..=(sim_max.z + 2) {
+                for x in (sim_min.x - 2)..=(sim_max.x + 2) {
+                    if x >= sim_min.x
+                        && x <= sim_max.x
+                        && y >= sim_min.y
+                        && y <= sim_max.y
+                        && z >= sim_min.z
+                        && z <= sim_max.z
+                    {
                         continue;
                     }
                     if is_active(world.get(Pos::new(x, y, z))) {
@@ -2145,7 +2351,6 @@ impl FabricRegionEngine {
         self.sim.place_block(local_pos, state);
 
         let block_name = descriptor.split('[').next().unwrap_or(descriptor);
-        let (sx, sy, sz) = self.size;
         if self.in_bounds(local_pos) {
             if let Some(slots) = mc_tick::vanilla::container_slots(block_name) {
                 if !self.sim.inventories().contains_key(&local_pos) {
@@ -2183,7 +2388,7 @@ impl FabricRegionEngine {
                 shadow.set(local_pos.x, local_pos.y, local_pos.z, state);
             }
             self.update_column_top(local_pos.x, local_pos.y, local_pos.z, state);
-        } else if is_distance1_halo(local_pos, sx, sy, sz) {
+        } else if is_distance1_halo_bounds(local_pos, self.sim_min, self.sim_max) {
             if let Some(slots) = mc_tick::vanilla::container_slots(block_name) {
                 if !self.sim.inventories().contains_key(&local_pos) {
                     self.sim
@@ -2244,6 +2449,9 @@ impl FabricRegionEngine {
 
     #[inline]
     fn update_column_top(&mut self, x: i32, y: i32, z: i32, new_state: StateId) -> Option<i32> {
+        if x < 0 || x >= self.size.0 || z < 0 || z >= self.size.2 {
+            return None;
+        }
         let sx = self.size.0 as usize;
         let col_idx = (z as usize) * sx + (x as usize);
         let cur_top = self.column_top_y[col_idx];
@@ -2285,8 +2493,7 @@ impl FabricRegionEngine {
         };
         self.drop_jit();
         let interior = self.in_bounds(local_pos);
-        let (sx, sy, sz) = self.size;
-        let halo_face = !interior && is_distance1_halo(local_pos, sx, sy, sz);
+        let halo_face = !interior && is_distance1_halo_bounds(local_pos, self.sim_min, self.sim_max);
         if interior || halo_face {
             for stack in &stacks {
                 self.intern_item_id(&stack.id);
@@ -2423,18 +2630,20 @@ impl FabricRegionEngine {
         let mut pages = std::mem::take(&mut self.activity_pages_scratch);
         pages.clear();
         let need_full = self.sim.drain_dirty_pages(|p| pages.push(p));
-        let (sx, sy, sz) = self.size;
+        let sim_min = self.sim_min;
+        let sim_max = self.sim_max;
 
         if need_full {
             self.retained_need_full = true;
-            for y in 0..sy {
-                let sy_i = (y >> 4) as usize;
-                for z in 0..sz {
-                    let sz_i = (z >> 4) as usize;
-                    let mut x = 0i32;
-                    while x < sx {
-                        let sx_i = (x >> 4) as usize;
-                        let x_end = (x + 16).min(sx);
+            for y in sim_min.y..=sim_max.y {
+                let sy_i = y >> 4;
+                for z in sim_min.z..=sim_max.z {
+                    let sz_i = z >> 4;
+                    let mut x = sim_min.x;
+                    while x <= sim_max.x {
+                        let sx_i = x >> 4;
+                        let sec_end = ((sx_i + 1) << 4) - 1;
+                        let x_end = sec_end.min(sim_max.x) + 1;
                         let span = (x_end - x) as usize;
                         let mut buf = [StateId::AIR; 16];
                         let all_air = if let Some(slice) =
@@ -2453,7 +2662,7 @@ impl FabricRegionEngine {
                             }
                             air
                         };
-                        if !shadow.has_section(sx_i, sy_i, sz_i) && all_air {
+                        if !shadow.has_section_key(sx_i, sy_i, sz_i) && all_air {
                             x = x_end;
                             continue;
                         }
@@ -2496,7 +2705,13 @@ impl FabricRegionEngine {
                     let x = w_bounds.min.x + wx_idx as i32;
                     let y = w_bounds.min.y + wy_idx as i32;
                     let z = w_bounds.min.z + wz_idx as i32;
-                    if x >= 0 && x < sx && y >= 0 && y < sy && z >= 0 && z < sz {
+                    if x >= sim_min.x
+                        && x <= sim_max.x
+                        && y >= sim_min.y
+                        && y <= sim_max.y
+                        && z >= sim_min.z
+                        && z <= sim_max.z
+                    {
                         let cur = states[wi];
                         if cur != shadow.get(x, y, z) {
                             shadow.set(x, y, z, cur);
@@ -2525,19 +2740,13 @@ impl FabricRegionEngine {
 
     #[inline]
     fn is_boundary_face(&self, pos: Pos) -> bool {
-        let (sx, sy, sz) = self.size;
-        pos.x >= 0
-            && pos.x < sx
-            && pos.y >= 0
-            && pos.y < sy
-            && pos.z >= 0
-            && pos.z < sz
-            && (pos.x == 0
-                || pos.x == sx - 1
-                || pos.y == 0
-                || pos.y == sy - 1
-                || pos.z == 0
-                || pos.z == sz - 1)
+        self.in_bounds(pos)
+            && (pos.x == self.sim_min.x
+                || pos.x == self.sim_max.x
+                || pos.y == self.sim_min.y
+                || pos.y == self.sim_max.y
+                || pos.z == self.sim_min.z
+                || pos.z == self.sim_max.z)
     }
 
     #[inline]
@@ -2975,9 +3184,14 @@ impl FabricRegionEngine {
         if mask == 0 {
             return false;
         }
-        let (sx, sy, sz) = self.size;
         // Never skip outer boundary faces so signals crossing out to vanilla always fire.
-        if x == 0 || x == sx - 1 || y == 0 || y == sy - 1 || z == 0 || z == sz - 1 {
+        if x == self.sim_min.x
+            || x == self.sim_max.x
+            || y == self.sim_min.y
+            || y == self.sim_max.y
+            || z == self.sim_min.z
+            || z == self.sim_max.z
+        {
             return false;
         }
         let cur_cls = self
@@ -2989,7 +3203,10 @@ impl FabricRegionEngine {
             if (cur_cls & CLASS_INTERACTIVE) != 0 {
                 return false;
             }
-            let top = self.column_top_y[(z as usize) * (sx as usize) + (x as usize)];
+            if x < 0 || x >= self.size.0 || z < 0 || z >= self.size.2 {
+                return false;
+            }
+            let top = self.column_top_y[(z as usize) * (self.size.0 as usize) + (x as usize)];
             if y < top {
                 return true;
             }
@@ -3042,19 +3259,33 @@ impl FabricRegionEngine {
             || need_full
             || (effective_mask == 0 && self.has_deferred_visual_deltas);
 
-        let (sx, sy, sz) = self.size;
+        let sim_min = self.sim_min;
+        let sim_max = self.sim_max;
+        let mut act_bounds: Option<(Pos, Pos)> = None;
+        let record_act = |ab: &mut Option<(Pos, Pos)>, x: i32, y: i32, z: i32, cur: StateId, is_fluid: &[bool]| {
+            if cur != StateId::AIR && !is_fluid.get(cur.raw() as usize).copied().unwrap_or(false) {
+                *ab = Some(match *ab {
+                    Some((mn, mx)) => (
+                        Pos::new(mn.x.min(x), mn.y.min(y), mn.z.min(z)),
+                        Pos::new(mx.x.max(x), mx.y.max(y), mx.z.max(z)),
+                    ),
+                    None => (Pos::new(x, y, z), Pos::new(x, y, z)),
+                });
+            }
+        };
         if do_full {
             if effective_mask == 0 {
                 self.has_deferred_visual_deltas = false;
             }
-            for y in 0..sy {
-                let sy_i = (y >> 4) as usize;
-                for z in 0..sz {
-                    let sz_i = (z >> 4) as usize;
-                    let mut x = 0i32;
-                    while x < sx {
-                        let sx_i = (x >> 4) as usize;
-                        let x_end = (x + 16).min(sx);
+            for y in sim_min.y..=sim_max.y {
+                let sy_i = y >> 4;
+                for z in sim_min.z..=sim_max.z {
+                    let sz_i = z >> 4;
+                    let mut x = sim_min.x;
+                    while x <= sim_max.x {
+                        let sx_i = x >> 4;
+                        let sec_end = ((sx_i + 1) << 4) - 1;
+                        let x_end = sec_end.min(sim_max.x) + 1;
                         let span = (x_end - x) as usize;
                         let mut buf = [StateId::AIR; 16];
                         let all_air = if let Some(slice) =
@@ -3073,7 +3304,7 @@ impl FabricRegionEngine {
                             }
                             air
                         };
-                        if !self.flushed_states.has_section(sx_i, sy_i, sz_i) && all_air {
+                        if !self.flushed_states.has_section_key(sx_i, sy_i, sz_i) && all_air {
                             x = x_end;
                             continue;
                         }
@@ -3081,6 +3312,9 @@ impl FabricRegionEngine {
                             let cx = x + dx as i32;
                             let prev = self.flushed_states.get(cx, y, z);
                             if cur != prev {
+                                if !force_full_sync {
+                                    record_act(&mut act_bounds, cx, y, z, cur, &self.state_is_fluid);
+                                }
                                 if track_activity {
                                     if let Some(ref mut shadow) = self.activity_shadow {
                                         if cur != shadow.get(cx, y, z) {
@@ -3150,10 +3384,17 @@ impl FabricRegionEngine {
                     let x = w_bounds.min.x + wx_idx as i32;
                     let y = w_bounds.min.y + wy_idx as i32;
                     let z = w_bounds.min.z + wz_idx as i32;
-                    if x >= 0 && x < sx && y >= 0 && y < sy && z >= 0 && z < sz {
+                    if x >= sim_min.x
+                        && x <= sim_max.x
+                        && y >= sim_min.y
+                        && y <= sim_max.y
+                        && z >= sim_min.z
+                        && z <= sim_max.z
+                    {
                         let cur = self.sim.world().states_slice()[wi];
                         let prev = self.flushed_states.get(x, y, z);
                         if cur != prev {
+                            record_act(&mut act_bounds, x, y, z, cur, &self.state_is_fluid);
                             if track_activity {
                                 if let Some(ref mut shadow) = self.activity_shadow {
                                     if cur != shadow.get(x, y, z) {
@@ -3201,6 +3442,9 @@ impl FabricRegionEngine {
                     }
                 }
             }
+        }
+        if !force_full_sync {
+            self.last_activity_bounds = act_bounds;
         }
 
         self.dirty_pages_scratch = pages;
@@ -3303,17 +3547,11 @@ impl FabricRegionEngine {
         self.sim.drain_dirty_comparators(&mut dirty);
 
         if skip_comps {
-            let (sx, sy, sz) = self.size;
             for &pos in &dirty {
                 if !self.in_bounds(pos) {
                     continue;
                 }
-                let on_boundary = pos.x == 0
-                    || pos.x == sx - 1
-                    || pos.y == 0
-                    || pos.y == sy - 1
-                    || pos.z == 0
-                    || pos.z == sz - 1;
+                let on_boundary = self.is_boundary_face(pos);
                 if on_boundary {
                     let strength = self.sim.comparator_outputs().get(&pos).copied().unwrap_or(0);
                     let prev = self.flushed_comparators.get(&pos).copied().unwrap_or(0);
@@ -5812,5 +6050,54 @@ mod tests {
             flushed_lamp,
             "VISUAL_MAP_ONLY must flush map-opaque surface changes under overhead glass/dust: {deltas:?}"
         );
+    }
+
+    #[test]
+    fn sliding_sim_bounds_allows_negative_piston_push_and_empty_slice_detection() {
+        let snap = RegionSnapshot {
+            origin: Pos::new(100, 40, 100),
+            size: (4, 3, 3),
+            data_version: 5023,
+            palette: vec![
+                "minecraft:air".into(),
+                "minecraft:piston[extended=false,facing=west]".into(),
+                "minecraft:stone".into(),
+                "minecraft:redstone_block".into(),
+            ],
+            blocks: vec![
+                (Pos::new(1, 1, 1), 1), // piston facing west at x=1
+                (Pos::new(0, 1, 1), 2), // stone at x=0 (edge!)
+            ],
+            block_entities: Vec::new(),
+            comparator_outputs: Vec::new(),
+            containers: Vec::new(),
+            pending_ticks: Vec::new(),
+            entities: Vec::new(),
+        };
+        let mut engine = FabricRegionEngine::from_snapshot(snap).expect("bind");
+        // Expand sim_bounds to include negative x = -16..=3 (as auto-follow does).
+        engine
+            .set_sim_bounds(Pos::new(-16, 0, 0), Pos::new(3, 2, 2))
+            .expect("expand sim bounds");
+        // Trailing slice x=2..=3 is empty air.
+        assert!(engine.is_box_empty(Pos::new(2, 0, 0), Pos::new(3, 2, 2)));
+        assert!(!engine.is_box_empty(Pos::new(0, 0, 0), Pos::new(1, 2, 2)));
+        // Power piston at (1,1,1) -> pushes stone from x=0 to x=-1!
+        engine
+            .set_block(Pos::new(1, 2, 1), "minecraft:redstone_block")
+            .expect("power piston");
+        engine.step(4, false);
+        let deltas = engine.drain_block_deltas();
+        let stone_at_neg1 = deltas
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|c| c[0] == -1 && c[1] == 1 && c[2] == 1 && c[3] != 0);
+        assert!(
+            stone_at_neg1,
+            "stone pushed across x=0 into x=-1 must flush cleanly after set_sim_bounds: {deltas:?}"
+        );
+        let act = engine.activity_bounds().expect("activity bounds recorded");
+        assert!(act[0] <= -1, "activity_bounds must capture negative-x push: {act:?}");
     }
 }

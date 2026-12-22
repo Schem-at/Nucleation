@@ -67,6 +67,7 @@ public final class NucleationRegionManager {
         boolean pulseStretch = false;
         boolean autocompile = true;
         boolean keepLoaded = false;
+        boolean autoFollow = false;
         int flushInterval = 1;
         int visualSkipMask = NativeTickBridge.VISUAL_PRESET_ALL;
         int flushBudgetMs = 12;
@@ -509,6 +510,7 @@ public final class NucleationRegionManager {
         fresh.setFastWire(fastWire);
         fresh.setAutocompile(autocompile);
         fresh.setKeepLoaded(level, keepLoaded);
+        fresh.setAutoFollow(old.isAutoFollow());
         fresh.setFlushInterval(flushInterval);
         fresh.setVisualSkipMask(visualMask);
         fresh.setFlushBudgetMs(flushBudgetMs);
@@ -626,6 +628,7 @@ public final class NucleationRegionManager {
             e.pulseStretch = r.isPulseStretch();
             e.autocompile = r.isAutocompileEnabled();
             e.keepLoaded = r.isKeepLoaded();
+            e.autoFollow = r.isAutoFollow();
             e.flushInterval = r.getFlushInterval();
             e.visualSkipMask = r.getVisualSkipMask();
             e.flushBudgetMs = r.getFlushBudgetMs();
@@ -716,6 +719,7 @@ public final class NucleationRegionManager {
                 engine.setPulseStretch(e.pulseStretch);
                 engine.setAutocompile(e.autocompile);
                 engine.setKeepLoaded(level, e.keepLoaded);
+                engine.setAutoFollow(e.autoFollow);
                 engine.setFlushInterval(e.flushInterval);
                 engine.setVisualSkipMask(e.visualSkipMask);
                 engine.setFlushBudgetMs(e.flushBudgetMs);

@@ -419,4 +419,38 @@ public final class NativeTickBridge {
 
     /** Fetch packed activity voxels {@code [lx, ly, lz, intensity_0_to_255, ...]} (mode: 0=wavefront, 1=heatmap). */
     public static native int[] nativeFetchActivityVoxels(long handle, int mode, int maxVoxels);
+
+    /** Update dynamic local simulation bounds {@code [min..=max]} for auto-following/sliding regions. */
+    public static native boolean nativeSetSimBounds(
+            long handle,
+            int minLx,
+            int minLy,
+            int minLz,
+            int maxLx,
+            int maxLy,
+            int maxLz
+    );
+
+    /** Silently ingest a host-world block inside a newly annexed leading-edge strip. */
+    public static native void nativeIngestHostBlockQuiet(
+            long handle,
+            int lx,
+            int ly,
+            int lz,
+            String descriptor
+    );
+
+    /** Return {@code [minLx, minLy, minLz, maxLx, maxLy, maxLz]} of active non-fluid non-air changes & moves, or null. */
+    public static native int[] nativeGetActivityBounds(long handle);
+
+    /** Return true iff local box {@code [min..=max]} has zero non-fluid non-air blocks, moves, or entities. */
+    public static native boolean nativeIsBoxEmpty(
+            long handle,
+            int minLx,
+            int minLy,
+            int minLz,
+            int maxLx,
+            int maxLy,
+            int maxLz
+    );
 }

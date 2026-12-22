@@ -183,14 +183,20 @@ public final class RegionEngine {
 
     private final String name;
     private final ResourceKey<Level> dimension;
-    private final BoundingBox box;
-    private final BoundingBox haloBox;
+    private volatile BoundingBox box;
+    private volatile BoundingBox haloBox;
     private final int originX;
     private final int originY;
     private final int originZ;
-    private final int sizeX;
-    private final int sizeY;
-    private final int sizeZ;
+    private final int initialSizeX;
+    private final int initialSizeY;
+    private final int initialSizeZ;
+    private volatile int simMinX;
+    private volatile int simMinY;
+    private volatile int simMinZ;
+    private volatile int simMaxX;
+    private volatile int simMaxY;
+    private volatile int simMaxZ;
 
     private final ReentrantLock nativeLock = new ReentrantLock();
     private final Condition workerWake = nativeLock.newCondition();
@@ -214,6 +220,9 @@ public final class RegionEngine {
     private volatile boolean pulseStretch = false;
     private volatile boolean autocompile = true;
     private volatile boolean keepLoaded = false;
+    private volatile boolean autoFollow = false;
+    private static final int FOLLOW_MARGIN = 6;
+    private static final int FOLLOW_STEP = 16;
     private volatile boolean hasCheckpoint = false;
     private volatile long checkpointTick = -1L;
     private volatile int flushInterval = 1;
@@ -304,9 +313,15 @@ public final class RegionEngine {
         this.originX = box.minX();
         this.originY = box.minY();
         this.originZ = box.minZ();
-        this.sizeX = box.getXSpan();
-        this.sizeY = box.getYSpan();
-        this.sizeZ = box.getZSpan();
+        this.initialSizeX = box.getXSpan();
+        this.initialSizeY = box.getYSpan();
+        this.initialSizeZ = box.getZSpan();
+        this.simMinX = 0;
+        this.simMinY = 0;
+        this.simMinZ = 0;
+        this.simMaxX = this.initialSizeX - 1;
+        this.simMaxY = this.initialSizeY - 1;
+        this.simMaxZ = this.initialSizeZ - 1;
         this.handle = handle;
         if (preseededStates != null) {
             this.knownBlockStates.putAll(preseededStates);
@@ -1434,6 +1449,14 @@ public final class RegionEngine {
         return keepLoaded;
     }
 
+    public boolean isAutoFollow() {
+        return autoFollow;
+    }
+
+    public void setAutoFollow(boolean enabled) {
+        this.autoFollow = enabled;
+    }
+
     public void setKeepLoaded(ServerLevel level, boolean keep) {
         if (this.keepLoaded == keep) {
             return;
@@ -1616,16 +1639,17 @@ public final class RegionEngine {
             return;
         }
         BlockPos.MutableBlockPos mp = new BlockPos.MutableBlockPos();
-        int minX = originX - 2, maxX = originX + sizeX + 1;
-        int minY = Math.max(level.getMinY(), originY - 2);
-        int maxY = Math.min(level.getMaxY(), originY + sizeY + 1);
-        int minZ = originZ - 2, maxZ = originZ + sizeZ + 1;
+        BoundingBox b = this.box;
+        int minX = b.minX() - 2, maxX = b.maxX() + 2;
+        int minY = Math.max(level.getMinY(), b.minY() - 2);
+        int maxY = Math.min(level.getMaxY(), b.maxY() + 2);
+        int minZ = b.minZ() - 2, maxZ = b.maxZ() + 2;
         for (int wy = minY; wy <= maxY; wy++) {
             for (int wz = minZ; wz <= maxZ; wz++) {
                 for (int wx = minX; wx <= maxX; wx++) {
-                    if (wx >= originX && wx < originX + sizeX
-                            && wy >= originY && wy < originY + sizeY
-                            && wz >= originZ && wz < originZ + sizeZ) {
+                    if (wx >= b.minX() && wx <= b.maxX()
+                            && wy >= b.minY() && wy <= b.maxY()
+                            && wz >= b.minZ() && wz <= b.maxZ()) {
                         continue;
                     }
                     mp.set(wx, wy, wz);
@@ -1731,7 +1755,8 @@ public final class RegionEngine {
     }
 
     public long getVolume() {
-        return (long) sizeX * sizeY * sizeZ;
+        BoundingBox b = this.box;
+        return (long) b.getXSpan() * b.getYSpan() * b.getZSpan();
     }
 
     public String getRefusal() {
@@ -2137,6 +2162,7 @@ public final class RegionEngine {
         if (hasFrame) {
             applyDirectBufferToLevel(level, false);
             checkFlushBudgetHint(level);
+            maybeFollowMovingStructure(level);
         }
         recordTpsSample();
         refreshProbeOverlay(level);
@@ -2638,7 +2664,227 @@ public final class RegionEngine {
             nativeLock.unlock();
         }
         applyDirectBufferToLevel(level, false);
+        maybeFollowMovingStructure(level);
         return lastStats;
+    }
+
+    /**
+     * Auto-follow mode for flying machines & mobile contraptions:
+     * checks active non-fluid block / moving-piston bounds against the region faces
+     * and expands (or slides as a constant-size window when the trailing 16-block
+     * slice is empty air) by 16-block chunk strides with near-zero amortized overhead.
+     */
+    private void maybeFollowMovingStructure(ServerLevel level) {
+        if (!autoFollow || level == null || handle == 0) {
+            return;
+        }
+        int[] act;
+        nativeLock.lock();
+        try {
+            if (handle == 0) {
+                return;
+            }
+            act = NativeTickBridge.nativeGetActivityBounds(handle);
+        } finally {
+            nativeLock.unlock();
+        }
+        if (act == null || act.length < 6) {
+            return;
+        }
+        int aMinX = act[0], aMinY = act[1], aMinZ = act[2];
+        int aMaxX = act[3], aMaxY = act[4], aMaxZ = act[5];
+
+        int oldMinX = simMinX, oldMinY = simMinY, oldMinZ = simMinZ;
+        int oldMaxX = simMaxX, oldMaxY = simMaxY, oldMaxZ = simMaxZ;
+        int newMinX = oldMinX, newMinY = oldMinY, newMinZ = oldMinZ;
+        int newMaxX = oldMaxX, newMaxY = oldMaxY, newMaxZ = oldMaxZ;
+
+        int worldMinLy = level.getMinY() + 2 - originY;
+        int worldMaxLy = level.getMaxY() - 2 - originY;
+
+        if (aMinX <= oldMinX + FOLLOW_MARGIN) newMinX -= FOLLOW_STEP;
+        if (aMaxX >= oldMaxX - FOLLOW_MARGIN) newMaxX += FOLLOW_STEP;
+        if (aMinZ <= oldMinZ + FOLLOW_MARGIN) newMinZ -= FOLLOW_STEP;
+        if (aMaxZ >= oldMaxZ - FOLLOW_MARGIN) newMaxZ += FOLLOW_STEP;
+        if (aMinY <= oldMinY + FOLLOW_MARGIN) newMinY = Math.max(worldMinLy, newMinY - FOLLOW_STEP);
+        if (aMaxY >= oldMaxY - FOLLOW_MARGIN) newMaxY = Math.min(worldMaxLy, newMaxY + FOLLOW_STEP);
+
+        if (newMinX == oldMinX && newMaxX == oldMaxX
+                && newMinY == oldMinY && newMaxY == oldMaxY
+                && newMinZ == oldMinZ && newMaxZ == oldMaxZ) {
+            return;
+        }
+
+        // Sliding window: if we expanded on one side and the opposite trailing
+        // 16-block slice is empty of non-fluid blocks/entities, pull the tail forward!
+        nativeLock.lock();
+        try {
+            if (handle == 0) {
+                return;
+            }
+            if (newMinX < oldMinX && newMaxX == oldMaxX && (newMaxX - newMinX + 1) > initialSizeX + FOLLOW_STEP) {
+                int tailLo = oldMaxX - FOLLOW_STEP + 1;
+                if (tailLo > aMaxX + FOLLOW_MARGIN
+                        && NativeTickBridge.nativeIsBoxEmpty(handle, tailLo, oldMinY, oldMinZ, oldMaxX, oldMaxY, oldMaxZ)) {
+                    newMaxX = tailLo - 1;
+                }
+            }
+            if (newMaxX > oldMaxX && newMinX == oldMinX && (newMaxX - newMinX + 1) > initialSizeX + FOLLOW_STEP) {
+                int tailHi = oldMinX + FOLLOW_STEP - 1;
+                if (tailHi < aMinX - FOLLOW_MARGIN
+                        && NativeTickBridge.nativeIsBoxEmpty(handle, oldMinX, oldMinY, oldMinZ, tailHi, oldMaxY, oldMaxZ)) {
+                    newMinX = tailHi + 1;
+                }
+            }
+            if (newMinZ < oldMinZ && newMaxZ == oldMaxZ && (newMaxZ - newMinZ + 1) > initialSizeZ + FOLLOW_STEP) {
+                int tailLo = oldMaxZ - FOLLOW_STEP + 1;
+                if (tailLo > aMaxZ + FOLLOW_MARGIN
+                        && NativeTickBridge.nativeIsBoxEmpty(handle, oldMinX, oldMinY, tailLo, oldMaxX, oldMaxY, oldMaxZ)) {
+                    newMaxZ = tailLo - 1;
+                }
+            }
+            if (newMaxZ > oldMaxZ && newMinZ == oldMinZ && (newMaxZ - newMinZ + 1) > initialSizeZ + FOLLOW_STEP) {
+                int tailHi = oldMinZ + FOLLOW_STEP - 1;
+                if (tailHi < aMinZ - FOLLOW_MARGIN
+                        && NativeTickBridge.nativeIsBoxEmpty(handle, oldMinX, oldMinY, oldMinZ, oldMaxX, oldMaxY, tailHi)) {
+                    newMinZ = tailHi + 1;
+                }
+            }
+
+            // Safety cap: keep total region volume <= 24M cells.
+            long newVol = (long) (newMaxX - newMinX + 1)
+                    * (newMaxY - newMinY + 1)
+                    * (newMaxZ - newMinZ + 1);
+            if (newVol > 24_000_000L) {
+                return;
+            }
+
+            // Ensure leading-edge chunks are loaded (and force-loaded if keepLoaded).
+            BoundingBox oldBox = this.box;
+            BoundingBox newBox = new BoundingBox(
+                    originX + newMinX, originY + newMinY, originZ + newMinZ,
+                    originX + newMaxX, originY + newMaxY, originZ + newMaxZ
+            );
+            for (int cx = (newBox.minX() - 2) >> 4; cx <= (newBox.maxX() + 2) >> 4; cx++) {
+                for (int cz = (newBox.minZ() - 2) >> 4; cz <= (newBox.maxZ() + 2) >> 4; cz++) {
+                    level.getChunk(cx, cz);
+                    if (keepLoaded) {
+                        level.setChunkForced(cx, cz, true);
+                    }
+                }
+            }
+
+            if (!NativeTickBridge.nativeSetSimBounds(
+                    handle, newMinX, newMinY, newMinZ, newMaxX, newMaxY, newMaxZ)) {
+                return;
+            }
+
+            // Ingest any non-air host blocks in newly annexed strips using hasOnlyAir() fast skip.
+            if (newMinX < oldMinX) {
+                ingestHostStripLocked(level, newMinX, newMinY, newMinZ, oldMinX - 1, newMaxY, newMaxZ);
+            }
+            if (newMaxX > oldMaxX) {
+                ingestHostStripLocked(level, oldMaxX + 1, newMinY, newMinZ, newMaxX, newMaxY, newMaxZ);
+            }
+            if (newMinZ < oldMinZ) {
+                ingestHostStripLocked(level, Math.max(newMinX, oldMinX), newMinY, newMinZ, Math.min(newMaxX, oldMaxX), newMaxY, oldMinZ - 1);
+            }
+            if (newMaxZ > oldMaxZ) {
+                ingestHostStripLocked(level, Math.max(newMinX, oldMinX), newMinY, oldMaxZ + 1, Math.min(newMaxX, oldMaxX), newMaxY, newMaxZ);
+            }
+            if (newMinY < oldMinY) {
+                ingestHostStripLocked(level, Math.max(newMinX, oldMinX), newMinY, Math.max(newMinZ, oldMinZ), Math.min(newMaxX, oldMaxX), oldMinY - 1, Math.min(newMaxZ, oldMaxZ));
+            }
+            if (newMaxY > oldMaxY) {
+                ingestHostStripLocked(level, Math.max(newMinX, oldMinX), oldMaxY + 1, Math.max(newMinZ, oldMinZ), Math.min(newMaxX, oldMaxX), newMaxY, Math.min(newMaxZ, oldMaxZ));
+            }
+
+            this.simMinX = newMinX;
+            this.simMinY = newMinY;
+            this.simMinZ = newMinZ;
+            this.simMaxX = newMaxX;
+            this.simMaxY = newMaxY;
+            this.simMaxZ = newMaxZ;
+            this.box = newBox;
+            this.haloBox = newBox.inflatedBy(2);
+            this.shaderOverlay.updateBox(newBox, level);
+
+            // Release force-loaded chunks strictly outside the new bounds when sliding.
+            if (keepLoaded) {
+                int newMinCx = (newBox.minX() - 2) >> 4;
+                int newMaxCx = (newBox.maxX() + 2) >> 4;
+                int newMinCz = (newBox.minZ() - 2) >> 4;
+                int newMaxCz = (newBox.maxZ() + 2) >> 4;
+                for (int cx = (oldBox.minX() - 2) >> 4; cx <= (oldBox.maxX() + 2) >> 4; cx++) {
+                    for (int cz = (oldBox.minZ() - 2) >> 4; cz <= (oldBox.maxZ() + 2) >> 4; cz++) {
+                        if (cx < newMinCx || cx > newMaxCx || cz < newMinCz || cz > newMaxCz) {
+                            level.setChunkForced(cx, cz, false);
+                        }
+                    }
+                }
+            }
+        } finally {
+            nativeLock.unlock();
+        }
+    }
+
+    /** Fast chunk-section host block ingest for newly annexed auto-follow strips. */
+    private void ingestHostStripLocked(
+            ServerLevel level,
+            int minLx, int minLy, int minLz,
+            int maxLx, int maxLy, int maxLz
+    ) {
+        if (minLx > maxLx || minLy > maxLy || minLz > maxLz) {
+            return;
+        }
+        int minWx = originX + minLx, maxWx = originX + maxLx;
+        int minWy = Math.max(level.getMinY(), originY + minLy);
+        int maxWy = Math.min(level.getMaxY(), originY + maxLy);
+        int minWz = originZ + minLz, maxWz = originZ + maxLz;
+        if (minWy > maxWy) {
+            return;
+        }
+        int minSecY = level.getMinSectionY();
+        for (int cx = minWx >> 4; cx <= maxWx >> 4; cx++) {
+            int cMinX = Math.max(minWx, cx << 4);
+            int cMaxX = Math.min(maxWx, (cx << 4) + 15);
+            for (int cz = minWz >> 4; cz <= maxWz >> 4; cz++) {
+                int cMinZ = Math.max(minWz, cz << 4);
+                int cMaxZ = Math.min(maxWz, (cz << 4) + 15);
+                LevelChunk chunk = level.getChunk(cx, cz);
+                LevelChunkSection[] sections = chunk.getSections();
+                for (int sy = minWy >> 4; sy <= maxWy >> 4; sy++) {
+                    int secIdx = sy - minSecY;
+                    if (secIdx < 0 || secIdx >= sections.length) {
+                        continue;
+                    }
+                    LevelChunkSection sec = sections[secIdx];
+                    if (sec == null || sec.hasOnlyAir()) {
+                        continue;
+                    }
+                    int sMinY = Math.max(minWy, sy << 4);
+                    int sMaxY = Math.min(maxWy, (sy << 4) + 15);
+                    for (int wy = sMinY; wy <= sMaxY; wy++) {
+                        int secLy = wy & 15;
+                        for (int wz = cMinZ; wz <= cMaxZ; wz++) {
+                            int secLz = wz & 15;
+                            for (int wx = cMinX; wx <= cMaxX; wx++) {
+                                BlockState st = sec.getBlockState(wx & 15, secLy, secLz);
+                                if (!st.isAir()) {
+                                    NativeTickBridge.nativeIngestHostBlockQuiet(
+                                            handle,
+                                            wx - originX,
+                                            wy - originY,
+                                            wz - originZ,
+                                            BlockStateParser.serialize(st)
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     public boolean onPlayerUseBlock(ServerLevel level, BlockPos worldPos, BlockState clickedState) {
@@ -3447,9 +3693,9 @@ public final class RegionEngine {
                         if (wz > actMaxZ) actMaxZ = wz;
                     }
 
-                    if (lx == 0 || lx == sizeX - 1
-                            || ly == 0 || ly == sizeY - 1
-                            || lz == 0 || lz == sizeZ - 1) {
+                    if (lx == simMinX || lx == simMaxX
+                            || ly == simMinY || ly == simMaxY
+                            || lz == simMinZ || lz == simMaxZ) {
                         deferredBoundaryPositions.add(wp.immutable());
                         deferredBoundaryStates.add(newState);
                     }
@@ -3484,7 +3730,7 @@ public final class RegionEngine {
                     comp.setOutputSignal(sig);
                     comp.setChanged();
                 }
-                if (lx == 0 || lx == sizeX - 1 || ly == 0 || ly == sizeY - 1 || lz == 0 || lz == sizeZ - 1) {
+                if (lx == simMinX || lx == simMaxX || ly == simMinY || ly == simMaxY || lz == simMinZ || lz == simMaxZ) {
                     deferredComparatorPositions.add(wp.immutable());
                 }
             }
@@ -3522,7 +3768,7 @@ public final class RegionEngine {
                     if (!box.isInside(wp)) {
                         deferredHaloContainerPositions.add(wp.immutable());
                         deferredComparatorPositions.add(wp.immutable());
-                    } else if (lx == 0 || lx == sizeX - 1 || ly == 0 || ly == sizeY - 1 || lz == 0 || lz == sizeZ - 1) {
+                    } else if (lx == simMinX || lx == simMaxX || ly == simMinY || ly == simMaxY || lz == simMinZ || lz == simMaxZ) {
                         deferredComparatorPositions.add(wp.immutable());
                     }
                 }
@@ -3823,9 +4069,9 @@ public final class RegionEngine {
                                     || !oldState.getFluidState().equals(newState.getFluidState()))) {
                         mapSyncer.markColumnDirty(wx, wz);
                     }
-                    if (lx == 0 || lx == sizeX - 1
-                            || ly == 0 || ly == sizeY - 1
-                            || lz == 0 || lz == sizeZ - 1) {
+                    if (lx == simMinX || lx == simMaxX
+                            || ly == simMinY || ly == simMaxY
+                            || lz == simMinZ || lz == simMaxZ) {
                         deferredBoundaryPositions.add(wp.immutable());
                         deferredBoundaryStates.add(newState);
                     }
