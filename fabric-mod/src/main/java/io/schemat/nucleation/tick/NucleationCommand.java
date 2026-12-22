@@ -403,6 +403,55 @@ public final class NucleationCommand {
                         .then(Commands.argument("name", StringArgumentType.word())
                                 .suggests(REGION_SUGGESTIONS)
                                 .executes(ctx -> rewindCheckpoint(ctx, StringArgumentType.getString(ctx, "name")))))
+                .then(Commands.literal("record")
+                        .executes(ctx -> recordHistory(ctx, "toggle", null))
+                        .then(Commands.literal("on")
+                                .executes(ctx -> recordHistory(ctx, "on", null))
+                                .then(Commands.argument("name", StringArgumentType.word())
+                                        .suggests(REGION_SUGGESTIONS)
+                                        .executes(ctx -> recordHistory(ctx, "on", StringArgumentType.getString(ctx, "name")))))
+                        .then(Commands.literal("off")
+                                .executes(ctx -> recordHistory(ctx, "off", null))
+                                .then(Commands.argument("name", StringArgumentType.word())
+                                        .suggests(REGION_SUGGESTIONS)
+                                        .executes(ctx -> recordHistory(ctx, "off", StringArgumentType.getString(ctx, "name")))))
+                        .then(Commands.literal("clear")
+                                .executes(ctx -> recordHistory(ctx, "clear", null))
+                                .then(Commands.argument("name", StringArgumentType.word())
+                                        .suggests(REGION_SUGGESTIONS)
+                                        .executes(ctx -> recordHistory(ctx, "clear", StringArgumentType.getString(ctx, "name"))))))
+                .then(Commands.literal("back")
+                        .executes(ctx -> scrubHistory(ctx, -1L, true, null))
+                        .then(Commands.argument("ticks", LongArgumentType.longArg(1, 4096))
+                                .executes(ctx -> scrubHistory(ctx, -LongArgumentType.getLong(ctx, "ticks"), true, null))
+                                .then(Commands.argument("name", StringArgumentType.word())
+                                        .suggests(REGION_SUGGESTIONS)
+                                        .executes(ctx -> scrubHistory(
+                                                ctx,
+                                                -LongArgumentType.getLong(ctx, "ticks"),
+                                                true,
+                                                StringArgumentType.getString(ctx, "name"))))))
+                .then(Commands.literal("fwd")
+                        .executes(ctx -> scrubHistory(ctx, 1L, true, null))
+                        .then(Commands.argument("ticks", LongArgumentType.longArg(1, 4096))
+                                .executes(ctx -> scrubHistory(ctx, LongArgumentType.getLong(ctx, "ticks"), true, null))
+                                .then(Commands.argument("name", StringArgumentType.word())
+                                        .suggests(REGION_SUGGESTIONS)
+                                        .executes(ctx -> scrubHistory(
+                                                ctx,
+                                                LongArgumentType.getLong(ctx, "ticks"),
+                                                true,
+                                                StringArgumentType.getString(ctx, "name"))))))
+                .then(Commands.literal("scrub")
+                        .then(Commands.argument("frameIndex", LongArgumentType.longArg(0, 4095))
+                                .executes(ctx -> scrubHistory(ctx, LongArgumentType.getLong(ctx, "frameIndex"), false, null))
+                                .then(Commands.argument("name", StringArgumentType.word())
+                                        .suggests(REGION_SUGGESTIONS)
+                                        .executes(ctx -> scrubHistory(
+                                                ctx,
+                                                LongArgumentType.getLong(ctx, "frameIndex"),
+                                                false,
+                                                StringArgumentType.getString(ctx, "name"))))))
                 .then(Commands.literal("rate")
                         .then(Commands.argument("ticksPerServerTick", DoubleArgumentType.doubleArg(0.0, 100_000.0))
                                 .executes(ctx -> setRate(ctx, DoubleArgumentType.getDouble(ctx, "ticksPerServerTick"), null))
@@ -990,10 +1039,20 @@ public final class NucleationCommand {
                 .append(button("Warp", "/nuc warp 1000 " + n, "Fast-forward 1,000 ticks in background", ChatFormatting.LIGHT_PURPLE));
 
         String nextVis = nextVisualMode(r.describeVisualMode());
+        long[] histInfo = r.getHistoryInfo();
+        boolean recOn = histInfo[0] != 0L;
         MutableComponent row2 = Component.literal("  ").withStyle(ChatFormatting.DARK_GRAY)
                 .append(button("Save", "/nuc checkpoint " + n, "Save snapshot", ChatFormatting.GREEN))
                 .append(Component.literal(" "))
                 .append(button("Rewind", "/nuc rewind " + n, "Restore last snapshot", ChatFormatting.GOLD))
+                .append(Component.literal(" "))
+                .append(button(
+                        recOn ? "Rec:ON" : "Rec",
+                        (recOn ? "/nuc record off " : "/nuc record on ") + n,
+                        recOn ? "Stop recording tick history (" + histInfo[1] + " frames)"
+                                : "Start recording tick history for /nuc back & /nuc scrub",
+                        recOn ? ChatFormatting.RED : ChatFormatting.GOLD
+                ))
                 .append(Component.literal(" "))
                 .append(button(
                         "Vis:" + r.describeVisualModeFriendly(),
@@ -1073,6 +1132,8 @@ public final class NucleationCommand {
         ctx.getSource().sendSuccess(() -> Component.literal("  /nuc warp <ticks|idle>  - Fast-forward in background (server stays 20 TPS)").withStyle(ChatFormatting.GRAY), false);
         ctx.getSource().sendSuccess(() -> Component.literal("  /nuc step [ticks]       - Single-step while paused for debugging").withStyle(ChatFormatting.GRAY), false);
         ctx.getSource().sendSuccess(() -> Component.literal("  /nuc save / rewind      - Instant state snapshot & restore").withStyle(ChatFormatting.GRAY), false);
+        ctx.getSource().sendSuccess(() -> Component.literal("  /nuc record [on|off|clear] [name] - Record tick history for time-travel scrubbing").withStyle(ChatFormatting.GRAY), false);
+        ctx.getSource().sendSuccess(() -> Component.literal("  /nuc back|fwd [ticks] / scrub <frame> - Step backward/forward through recorded ticks").withStyle(ChatFormatting.GRAY), false);
         ctx.getSource().sendSuccess(() -> Component.literal("  /nuc visual <all|nodust|display|map> - Skip heavy visual updates (sim stays exact)").withStyle(ChatFormatting.GRAY), false);
         ctx.getSource().sendSuccess(() -> Component.literal("  /nuc shader <field|frame|grid|corners|activity|off|pack> - Region visual overlay").withStyle(ChatFormatting.GRAY), false);
         ctx.getSource().sendSuccess(() -> Component.literal("  /nuc probe [wand|add <label>|list|remove <ch>|clear] - Unlimited signal probes").withStyle(ChatFormatting.GRAY), false);
@@ -1728,6 +1789,126 @@ public final class NucleationCommand {
             ctx.getSource().sendFailure(Component.literal("[Nucleation] Rewind failed: " + e.getMessage()));
             return 0;
         }
+    }
+
+    private static int recordHistory(CommandContext<CommandSourceStack> ctx, String action, String name) {
+        RegionEngine r = resolve(ctx, name);
+        if (r == null) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] No matching region found."));
+            return 0;
+        }
+        String n = r.getName();
+        switch (action) {
+            case "clear" -> {
+                r.clearHistory();
+                ctx.getSource().sendSuccess(() -> Component.literal(
+                        "[Nucleation] Cleared recorded tick history on '" + n + "'."), false);
+            }
+            case "on" -> {
+                r.setHistoryRecording(true, RegionEngine.DEFAULT_HISTORY_CAPACITY);
+                long[] info = r.getHistoryInfo();
+                ctx.getSource().sendSuccess(() -> Component.literal(String.format(
+                        Locale.ROOT,
+                        "[Nucleation] Recording tick history on '%s' (up to %d ticks, starting at tick %,d). Use /nuc back to scrub.",
+                        n, RegionEngine.DEFAULT_HISTORY_CAPACITY, info[3]
+                )).withStyle(ChatFormatting.GOLD), false);
+            }
+            case "off" -> {
+                r.setHistoryRecording(false, RegionEngine.DEFAULT_HISTORY_CAPACITY);
+                long[] info = r.getHistoryInfo();
+                ctx.getSource().sendSuccess(() -> Component.literal(String.format(
+                        Locale.ROOT,
+                        "[Nucleation] Stopped recording on '%s' (%d frame(s) retained for scrubbing; /nuc record clear to free).",
+                        n, info[1]
+                )).withStyle(ChatFormatting.YELLOW), false);
+            }
+            default -> {
+                boolean next = !r.isHistoryRecording();
+                r.setHistoryRecording(next, RegionEngine.DEFAULT_HISTORY_CAPACITY);
+                long[] info = r.getHistoryInfo();
+                if (next) {
+                    ctx.getSource().sendSuccess(() -> Component.literal(String.format(
+                            Locale.ROOT,
+                            "[Nucleation] Recording tick history on '%s' (up to %d ticks, starting at tick %,d). Use /nuc back to scrub.",
+                            n, RegionEngine.DEFAULT_HISTORY_CAPACITY, info[3]
+                    )).withStyle(ChatFormatting.GOLD), false);
+                } else {
+                    ctx.getSource().sendSuccess(() -> Component.literal(String.format(
+                            Locale.ROOT,
+                            "[Nucleation] Stopped recording on '%s' (%d frame(s) retained for scrubbing; /nuc record clear to free).",
+                            n, info[1]
+                    )).withStyle(ChatFormatting.YELLOW), false);
+                }
+            }
+        }
+        return 1;
+    }
+
+    private static int scrubHistory(CommandContext<CommandSourceStack> ctx, long target, boolean relative, String name) {
+        RegionEngine r = resolve(ctx, name);
+        if (r == null) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] No matching region found."));
+            return 0;
+        }
+        ServerLevel level = ctx.getSource().getServer().getLevel(r.getDimension());
+        if (level == null) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] Target dimension not loaded."));
+            return 0;
+        }
+        long restored = r.scrubHistory(level, target, relative);
+        if (restored < 0L) {
+            long[] info = r.getHistoryInfo();
+            if (info[1] <= 0L) {
+                ctx.getSource().sendFailure(Component.literal(
+                        "[Nucleation] No recorded tick history on '" + r.getName() + "'. Enable with /nuc record on."));
+            } else {
+                ctx.getSource().sendFailure(Component.literal(String.format(
+                        Locale.ROOT,
+                        "[Nucleation] Frame %d out of range 0..%d on '%s'.",
+                        target, Math.max(0L, info[1] - 1L), r.getName()
+                )));
+            }
+            return 0;
+        }
+        sendScrubTimeline(ctx.getSource(), r, restored);
+        return 1;
+    }
+
+    private static void sendScrubTimeline(CommandSourceStack src, RegionEngine r, long restoredTick) {
+        long[] info = r.getHistoryInfo();
+        boolean rec = info[0] != 0L;
+        long frameCount = info[1];
+        long cursor = info[2];
+        long maxFrame = Math.max(0L, frameCount - 1L);
+        long firstTick = info[3];
+        long lastTick = info[4];
+        String n = r.getName();
+
+        String hover = String.format(
+                Locale.ROOT,
+                "Region: %s\nFrames: 0..%d (%d total)\nSim ticks: %,d..%,d\nRecording: %s",
+                n, maxFrame, frameCount, firstTick, lastTick, rec ? "ON" : "OFF"
+        );
+        MutableComponent bar = Component.literal(String.format(
+                Locale.ROOT, "⏮ Frame %d/%d (tick %,d)", cursor, maxFrame, restoredTick
+        )).withStyle(s -> s
+                .withColor(ChatFormatting.GOLD)
+                .withBold(true)
+                .withHoverEvent(new HoverEvent.ShowText(Component.literal(hover))));
+
+        if (src.getPlayer() != null) {
+            bar.append(Component.literal(" "))
+                    .append(button("◀-10", "/nuc back 10 " + n, "Scrub back 10 ticks", ChatFormatting.AQUA))
+                    .append(Component.literal(" "))
+                    .append(button("◀-1", "/nuc back 1 " + n, "Scrub back 1 tick", ChatFormatting.AQUA))
+                    .append(Component.literal(" "))
+                    .append(button("▶+1", "/nuc fwd 1 " + n, "Scrub forward 1 tick", ChatFormatting.AQUA))
+                    .append(Component.literal(" "))
+                    .append(button("▶+10", "/nuc fwd 10 " + n, "Scrub forward 10 ticks", ChatFormatting.AQUA))
+                    .append(Component.literal(" "))
+                    .append(button("Resume", "/nuc resume " + n, "Resume simulation from this tick", ChatFormatting.GREEN));
+        }
+        src.sendSuccess(() -> bar, false);
     }
 
     private static int setRate(CommandContext<CommandSourceStack> ctx, double rate, String name) {

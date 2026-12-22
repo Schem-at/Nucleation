@@ -35,7 +35,7 @@ import org.bukkit.persistence.PersistentDataType;
 final class SpigotCommand implements CommandExecutor, TabCompleter {
     private static final List<String> ROOT_SUBS = List.of(
             "bind", "rebind", "unbind", "status", "list", "regions", "rate", "warp", "stop", "step",
-            "pause", "resume", "save", "checkpoint", "rewind", "reset", "use",
+            "pause", "resume", "save", "checkpoint", "rewind", "reset", "record", "back", "fwd", "scrub", "use",
             "visual", "sync", "flush", "budget", "shader", "probe", "scope", "fuzz",
             "hud", "jit", "fastwire", "stretch", "autocompile", "keeploaded", "help"
     );
@@ -72,6 +72,10 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
                 case "resume" -> cmdPaused(sender, false, arg(args, 1));
                 case "save", "checkpoint" -> cmdCheckpoint(sender, arg(args, 1));
                 case "rewind", "reset" -> cmdRewind(sender, arg(args, 1));
+                case "record" -> cmdRecord(sender, args);
+                case "back" -> cmdBack(sender, args);
+                case "fwd" -> cmdFwd(sender, args);
+                case "scrub" -> cmdScrub(sender, args);
                 case "use" -> cmdUse(sender, args);
                 case "visual" -> cmdVisual(sender, args);
                 case "sync" -> cmdSync(sender, arg(args, 1));
@@ -118,6 +122,8 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
         s.sendMessage(ChatColor.GRAY + "  /nuc warp <ticks|idle> [region]        - Fast-forward in background");
         s.sendMessage(ChatColor.GRAY + "  /nuc step [ticks] [region]             - Single-step while paused");
         s.sendMessage(ChatColor.GRAY + "  /nuc save / rewind [region]            - Instant state snapshot & restore");
+        s.sendMessage(ChatColor.GRAY + "  /nuc record [on|off|clear] [region]    - Record tick history for time-travel scrubbing");
+        s.sendMessage(ChatColor.GRAY + "  /nuc back|fwd [ticks] / scrub <frame>  - Step backward/forward through recorded ticks");
         s.sendMessage(ChatColor.GRAY + "  /nuc visual <all|nodust|display|map>   - Visual filter (sim stays 100% exact)");
         s.sendMessage(ChatColor.GRAY + "  /nuc shader <field|frame|grid|corners|activity|off|pack>");
         s.sendMessage(ChatColor.GRAY + "  /nuc probe [wand|add <label>|list|remove <ch>|clear] - Unlimited signal probes");
@@ -385,9 +391,18 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
                 case SpigotPackServer.STYLE_CORNERS -> "off";
                 default -> "field";
             };
+            long[] histInfo = r.getHistoryInfo();
+            boolean recOn = histInfo[0] != 0L;
             ComponentBuilder r2 = new ComponentBuilder("  Tools: ").color(ChatColor.DARK_GRAY);
             r2.append(btn("Save", "/nuc save " + n, "Save state checkpoint", ChatColor.GREEN));
             r2.append(" ").append(btn("Rewind", "/nuc rewind " + n, "Restore last checkpoint", ChatColor.GOLD));
+            r2.append(" ").append(btn(
+                    recOn ? "Rec:ON" : "Rec",
+                    (recOn ? "/nuc record off " : "/nuc record on ") + n,
+                    recOn ? "Stop recording tick history (" + histInfo[1] + " frames)"
+                            : "Start recording tick history for /nuc back & /nuc scrub",
+                    recOn ? ChatColor.RED : ChatColor.GOLD
+            ));
             r2.append(" ").append(btn("Vis:" + r.describeVisualModeFriendly(), "/nuc visual " + nextVis + " " + n, "Cycle visual filter", ChatColor.AQUA));
             r2.append(" ").append(btn("Shader:" + r.getShaderStyleName(), "/nuc shader " + nextShader + " " + n, "Cycle region shader", ChatColor.AQUA));
             r2.append(" ").append(btn(r.getProbeCount() > 0 ? "Probes:" + r.getProbeCount() : "Probe",
@@ -518,6 +533,147 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
                 "[Nucleation] Rewound '%s' back to tick %,d in %.1f ms (%d blocks restored).",
                 r.getName(), tick, (System.nanoTime() - t0) / 1e6, r.getLastBlockDeltas()));
         return true;
+    }
+
+    private boolean cmdRecord(CommandSender s, String[] args) {
+        String action = "toggle";
+        String regName = null;
+        if (args.length >= 2) {
+            String tok = args[1].toLowerCase(Locale.ROOT);
+            if ("on".equals(tok) || "off".equals(tok) || "clear".equals(tok)) {
+                action = tok;
+                regName = arg(args, 2);
+            } else {
+                regName = args[1];
+            }
+        }
+        SpigotRegionEngine r = resolve(s, regName);
+        if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+        String n = r.getName();
+        switch (action) {
+            case "clear" -> {
+                r.clearHistory();
+                s.sendMessage(ChatColor.YELLOW + "[Nucleation] Cleared recorded tick history on '" + n + "'.");
+            }
+            case "on" -> {
+                r.setHistoryRecording(true, SpigotRegionEngine.DEFAULT_HISTORY_CAPACITY);
+                long[] info = r.getHistoryInfo();
+                s.sendMessage(ChatColor.GOLD + String.format(Locale.ROOT,
+                        "[Nucleation] Recording tick history on '%s' (up to %d ticks, starting at tick %,d). Use /nuc back to scrub.",
+                        n, SpigotRegionEngine.DEFAULT_HISTORY_CAPACITY, info[3]));
+            }
+            case "off" -> {
+                r.setHistoryRecording(false, SpigotRegionEngine.DEFAULT_HISTORY_CAPACITY);
+                long[] info = r.getHistoryInfo();
+                s.sendMessage(ChatColor.YELLOW + String.format(Locale.ROOT,
+                        "[Nucleation] Stopped recording on '%s' (%d frame(s) retained for scrubbing; /nuc record clear to free).",
+                        n, info[1]));
+            }
+            default -> {
+                boolean next = !r.isHistoryRecording();
+                r.setHistoryRecording(next, SpigotRegionEngine.DEFAULT_HISTORY_CAPACITY);
+                long[] info = r.getHistoryInfo();
+                if (next) {
+                    s.sendMessage(ChatColor.GOLD + String.format(Locale.ROOT,
+                            "[Nucleation] Recording tick history on '%s' (up to %d ticks, starting at tick %,d). Use /nuc back to scrub.",
+                            n, SpigotRegionEngine.DEFAULT_HISTORY_CAPACITY, info[3]));
+                } else {
+                    s.sendMessage(ChatColor.YELLOW + String.format(Locale.ROOT,
+                            "[Nucleation] Stopped recording on '%s' (%d frame(s) retained for scrubbing; /nuc record clear to free).",
+                            n, info[1]));
+                }
+            }
+        }
+        return true;
+    }
+
+    private boolean cmdBack(CommandSender s, String[] args) {
+        long ticks = 1L;
+        String regName = null;
+        if (args.length >= 2) {
+            if (isLong(args[1])) {
+                ticks = Math.max(1L, Long.parseLong(args[1]));
+                regName = arg(args, 2);
+            } else {
+                regName = args[1];
+            }
+        }
+        return performScrub(s, -ticks, true, regName);
+    }
+
+    private boolean cmdFwd(CommandSender s, String[] args) {
+        long ticks = 1L;
+        String regName = null;
+        if (args.length >= 2) {
+            if (isLong(args[1])) {
+                ticks = Math.max(1L, Long.parseLong(args[1]));
+                regName = arg(args, 2);
+            } else {
+                regName = args[1];
+            }
+        }
+        return performScrub(s, ticks, true, regName);
+    }
+
+    private boolean cmdScrub(CommandSender s, String[] args) {
+        if (args.length < 2 || !isLong(args[1])) {
+            s.sendMessage(ChatColor.RED + "Usage: /nuc scrub <frameIndex> [region]");
+            return true;
+        }
+        long frameIndex = Long.parseLong(args[1]);
+        return performScrub(s, frameIndex, false, arg(args, 2));
+    }
+
+    private boolean performScrub(CommandSender s, long target, boolean relative, String regName) {
+        SpigotRegionEngine r = resolve(s, regName);
+        if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+        long restored = r.scrubHistory(target, relative);
+        if (restored < 0L) {
+            long[] info = r.getHistoryInfo();
+            if (info[1] <= 0L) {
+                s.sendMessage(ChatColor.RED + "[Nucleation] No recorded tick history on '" + r.getName() + "'. Enable with /nuc record on.");
+            } else {
+                s.sendMessage(ChatColor.RED + String.format(Locale.ROOT,
+                        "[Nucleation] Frame %d out of range 0..%d on '%s'.",
+                        target, Math.max(0L, info[1] - 1L), r.getName()));
+            }
+            return true;
+        }
+        sendScrubTimeline(s, r, restored);
+        return true;
+    }
+
+    private void sendScrubTimeline(CommandSender s, SpigotRegionEngine r, long restoredTick) {
+        long[] info = r.getHistoryInfo();
+        boolean rec = info[0] != 0L;
+        long frameCount = info[1];
+        long cursor = info[2];
+        long maxFrame = Math.max(0L, frameCount - 1L);
+        long firstTick = info[3];
+        long lastTick = info[4];
+        String n = r.getName();
+
+        String label = String.format(Locale.ROOT, "⏮ Frame %d/%d (tick %,d)", cursor, maxFrame, restoredTick);
+        if (s instanceof Player p) {
+            String hover = String.format(Locale.ROOT,
+                    "Region: %s\nFrames: 0..%d (%d total)\nSim ticks: %,d..%,d\nRecording: %s",
+                    n, maxFrame, frameCount, firstTick, lastTick, rec ? "ON" : "OFF");
+            TextComponent head = new TextComponent(label);
+            head.setColor(ChatColor.GOLD);
+            head.setBold(true);
+            head.setHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT, new Text(hover)));
+
+            ComponentBuilder cb = new ComponentBuilder()
+                    .append(head)
+                    .append(" ").append(btn("◀-10", "/nuc back 10 " + n, "Scrub back 10 ticks", ChatColor.AQUA))
+                    .append(" ").append(btn("◀-1", "/nuc back 1 " + n, "Scrub back 1 tick", ChatColor.AQUA))
+                    .append(" ").append(btn("▶+1", "/nuc fwd 1 " + n, "Scrub forward 1 tick", ChatColor.AQUA))
+                    .append(" ").append(btn("▶+10", "/nuc fwd 10 " + n, "Scrub forward 10 ticks", ChatColor.AQUA))
+                    .append(" ").append(btn("Resume", "/nuc resume " + n, "Resume simulation from this tick", ChatColor.GREEN));
+            p.spigot().sendMessage(cb.create());
+        } else {
+            s.sendMessage(ChatColor.GOLD + label + ChatColor.GRAY + " [" + n + "]");
+        }
     }
 
     private boolean cmdUse(CommandSender s, String[] args) {
@@ -1047,6 +1203,9 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
                 case "fuzz" -> prefixFilter(List.of("quick", "seeds", "locationality", "spam", "replay"), args[1]);
                 case "rate" -> prefixFilter(List.of("0.1", "0.25", "0.5", "1", "10", "100"), args[1]);
                 case "warp" -> prefixFilter(List.of("idle", "100", "1000", "10000"), args[1]);
+                case "record" -> prefixFilter(List.of("on", "off", "clear"), args[1]);
+                case "back", "fwd" -> prefixFilter(List.of("1", "5", "10", "20"), args[1]);
+                case "scrub" -> prefixFilter(List.of("0"), args[1]);
                 case "jit", "fastwire", "stretch", "autocompile", "keeploaded", "hud" -> prefixFilter(List.of("true", "false"), args[1]);
                 default -> prefixFilter(SpigotRegionManager.names(), args[1]);
             };

@@ -370,4 +370,22 @@ public final class NativeTickBridge {
 
     /** Drain minecarts that rolled outside the region bounds ("id|lx|ly|lz|vx|vy|vz|yaw|slot:count:itemId,..."). */
     public static native String[] nativeDrainExitedMinecarts(long handle);
+
+    /** Enable/disable per-region tick history recording (capacity 0 = default 512, max 4096). */
+    public static native void nativeSetHistoryRecording(long handle, boolean enabled, int capacity);
+
+    /** Clear all recorded tick history frames on this region. */
+    public static native void nativeClearHistory(long handle);
+
+    /**
+     * Return tick history metadata as {@code long[5]}:
+     * {@code [recording?1:0, frameCount, cursorIdx, firstSimTick, lastSimTick]}.
+     */
+    public static native long[] nativeGetHistoryInfo(long handle);
+
+    /**
+     * Scrub tick history to {@code target} (relative offset if {@code relative}, else 0-based frame index).
+     * Returns restored {@code simTick}, or {@code -1} if unavailable or out of range.
+     */
+    public static native long nativeScrubHistory(long handle, long target, boolean relative);
 }

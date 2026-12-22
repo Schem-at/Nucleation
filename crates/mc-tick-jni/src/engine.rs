@@ -13,6 +13,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
+use crate::history::{HistoryInput, TickHistory};
 use mc_tick::inventory::{Inventory, ItemStack};
 use mc_tick::pos::PosBuildHasher;
 use mc_tick::structure::{
@@ -386,6 +387,10 @@ pub struct FabricRegionEngine {
     edit_quiet_ticks: u32,
     /// Optional user-created checkpoint for instant `/nuc rewind`.
     saved_checkpoint: Option<mc_tick::Checkpoint>,
+    /// Opt-in tick history ring buffer for interactive time-travel scrubbing.
+    history: TickHistory,
+    /// Forces a full block-delta diff on the next drain (e.g. after scrubbing/checkpoint restore).
+    force_full_block_sync: bool,
     /// Sparse 16³ section snapshot of the last `StateId` actually flushed to
     /// `ServerLevel`. Skipped visual deltas intentionally leave this untouched
     /// so `/nucleation sync` or `unbind` restores 100% exact parity.
@@ -875,6 +880,8 @@ impl FabricRegionEngine {
             autocompile_enabled: true,
             edit_quiet_ticks: 0,
             saved_checkpoint: None,
+            history: TickHistory::new(),
+            force_full_block_sync: false,
             flushed_states,
             column_top_y,
             flushed_comparators,
@@ -1174,6 +1181,10 @@ impl FabricRegionEngine {
     /// Set the deterministic simulation RNG seed (e.g. when replaying a failing `mc-lab` fuzz seed live).
     pub fn set_rng_seed(&mut self, seed: i64) {
         self.drop_jit();
+        if self.history.is_recording() {
+            self.history
+                .record_input(&self.sim, HistoryInput::SetRngSeed(seed));
+        }
         self.sim.set_rng_seed(seed);
     }
 
@@ -1444,6 +1455,7 @@ impl FabricRegionEngine {
     fn try_compile_jit(&mut self) {
         if !self.jit_enabled
             || self.pulse_stretch
+            || self.history.is_recording()
             || self.jit_graph.is_some()
             || self.jit_compile_attempted
         {
@@ -1687,17 +1699,68 @@ impl FabricRegionEngine {
         self.sim.restore(&cp);
         self.sim.discard_recording();
         self.sim.world_mut().enable_dirty_tracking();
-        if self.autocompile_enabled {
+        if self.autocompile_enabled && !self.history.is_recording() {
             self.sim.world_mut().set_live_wire_plans(true);
             self.edit_quiet_ticks = 0;
             self.jit_compile_attempted = false;
             self.try_compile_jit();
         }
+        if self.history.is_recording() {
+            self.history.seed(&self.sim);
+        }
+        self.force_full_block_sync = true;
         self.has_deferred_visual_deltas = true;
         self.has_deferred_comp_deltas = true;
         self.flushed_inv_gen = u64::MAX;
         self.has_staged_deltas = false;
         Ok(self.sim.tick_count())
+    }
+
+    /// Enable or disable per-region tick history recording (`capacity == 0` -> default 512, max 4096).
+    pub fn set_history_recording(&mut self, enabled: bool, capacity: usize) {
+        self.flush_jit_to_sim();
+        if enabled {
+            self.drop_jit();
+        }
+        self.history.set_recording(enabled, capacity, &self.sim);
+        if !enabled && self.jit_enabled && self.autocompile_enabled {
+            self.jit_compile_attempted = false;
+        }
+    }
+
+    /// Clear all recorded tick history frames on this region.
+    pub fn clear_history(&mut self) {
+        self.history.clear();
+    }
+
+    /// Return tick history metadata: `[recording?1:0, frame_count, cursor_idx, first_sim_tick, last_sim_tick]`.
+    pub fn history_info(&self) -> [i64; 5] {
+        self.history.info()
+    }
+
+    /// Scrub tick history to `target` (relative delta if `relative == true`, else 0-based frame index).
+    ///
+    /// Restores the exact simulation state (including scheduled ticks, moving pistons,
+    /// hopper cooldowns, entities, and RNG state), returns the restored `sim_tick`, and
+    /// forces a full sync on the next delta drain so `ServerLevel` updates instantly.
+    pub fn scrub_history(&mut self, target: i64, relative: bool) -> Result<i64, String> {
+        self.drop_jit();
+        let restored = self.history.scrub(&mut self.sim, target, relative)?;
+        self.sim.discard_recording();
+        self.sim.world_mut().enable_dirty_tracking();
+        if self.autocompile_enabled && !self.history.is_recording() {
+            self.sim.world_mut().set_live_wire_plans(true);
+            self.edit_quiet_ticks = 0;
+            self.jit_compile_attempted = false;
+        }
+        self.force_full_block_sync = true;
+        self.has_deferred_visual_deltas = true;
+        self.has_deferred_comp_deltas = true;
+        self.flushed_inv_gen = u64::MAX;
+        self.has_staged_deltas = false;
+        self.latched_boundary_pulses.clear();
+        self.pending_pulse_release.clear();
+        Ok(restored)
     }
 
     /// Set the visual block-class skip mask (`VISUAL_SKIP_*` / `VISUAL_MAP_ONLY`).
@@ -1749,6 +1812,13 @@ impl FabricRegionEngine {
     pub fn use_block(&mut self, local_pos: Pos) -> Result<(), String> {
         if !self.in_bounds(local_pos) {
             return Err(format!("pos {local_pos:?} out of region bounds"));
+        }
+        if self.history.is_recording() {
+            self.drop_jit();
+            self.history
+                .record_input(&self.sim, HistoryInput::UseBlock(local_pos));
+            self.sim.use_block(local_pos);
+            return Ok(());
         }
         if let Some(ref mut jit) = self.jit_graph {
             match jit {
@@ -1831,6 +1901,15 @@ impl FabricRegionEngine {
             // wire plans or debounce auto-compile on every bus signal!
             self.drop_jit();
         }
+        if self.history.is_recording() {
+            self.history.record_input(
+                &self.sim,
+                HistoryInput::SetBlock {
+                    pos: local_pos,
+                    state,
+                },
+            );
+        }
         self.apply_external_block_state(local_pos, descriptor, state);
         Ok(())
     }
@@ -1890,6 +1969,10 @@ impl FabricRegionEngine {
         for (pos, sid, i) in resolved {
             if !self.in_bounds(pos) && self.sim.world().get(pos) == sid {
                 continue;
+            }
+            if self.history.is_recording() {
+                self.history
+                    .record_input(&self.sim, HistoryInput::SetBlock { pos, state: sid });
             }
             self.apply_external_block_state(pos, &descriptors[i], sid);
         }
@@ -2026,14 +2109,21 @@ impl FabricRegionEngine {
             }
         }
         let was_clean = self.sim.world().inv_gen() == self.flushed_inv_gen;
-        self.sim.set_inventory(
-            local_pos,
-            Inventory {
-                slots,
-                stacks: stacks.clone(),
-                blocked_slots,
-            },
-        );
+        let inv = Inventory {
+            slots,
+            stacks: stacks.clone(),
+            blocked_slots,
+        };
+        if self.history.is_recording() {
+            self.history.record_input(
+                &self.sim,
+                HistoryInput::SyncContainer {
+                    pos: local_pos,
+                    inventory: inv.clone(),
+                },
+            );
+        }
+        self.sim.set_inventory(local_pos, inv);
         if interior {
             self.flushed_inventories.insert(local_pos, stacks);
             if was_clean {
@@ -2292,13 +2382,14 @@ impl FabricRegionEngine {
             && self.edit_quiet_ticks == 0
             && self.jit_enabled
             && self.probes.is_empty()
+            && !self.history.is_recording()
             && self.jit_graph.is_none()
         {
             self.try_compile_jit();
         }
 
         if let Some(ref mut jit) = self.jit_graph {
-            if self.probes.is_empty() {
+            if self.probes.is_empty() && !self.history.is_recording() {
                 match jit {
                     ActiveJit::Pure(pure) => {
                         let (ticks_run, stop_reason) = if stop_on_quiescent {
@@ -2377,7 +2468,11 @@ impl FabricRegionEngine {
         }
 
         let start_tick = self.sim.tick_count();
-        let need_per_tick = !self.probes.is_empty() || self.pulse_stretch;
+        let recording = self.history.is_recording();
+        if recording {
+            self.history.prepare_for_step(&self.sim);
+        }
+        let need_per_tick = !self.probes.is_empty() || self.pulse_stretch || recording;
         let reason = if !need_per_tick {
             if stop_on_quiescent {
                 self.sim.run_until_quiescent(ticks)
@@ -2387,7 +2482,11 @@ impl FabricRegionEngine {
         } else {
             let mut last = StopReason::Completed;
             for _ in 0..ticks {
+                let tick_before = self.sim.tick_count();
                 last = self.sim.step();
+                if recording && self.sim.tick_count() > tick_before {
+                    self.history.record_tick(&self.sim);
+                }
                 if !self.probes.is_empty() {
                     self.sample_all_probes();
                 }
@@ -2478,7 +2577,8 @@ impl FabricRegionEngine {
         self.flush_jit_to_sim();
         self.refresh_visual_classes();
 
-        let effective_mask = if force_full_sync {
+        let forced_full = std::mem::take(&mut self.force_full_block_sync);
+        let effective_mask = if force_full_sync || forced_full {
             0
         } else {
             self.visual_skip_mask
@@ -2489,6 +2589,7 @@ impl FabricRegionEngine {
         let need_full = self.sim.drain_dirty_pages(|p| pages.push(p));
 
         let do_full = force_full_sync
+            || forced_full
             || need_full
             || (effective_mask == 0 && self.has_deferred_visual_deltas);
 
@@ -2537,6 +2638,12 @@ impl FabricRegionEngine {
                                 if self.should_skip_visual(cx, y, z, prev, cur, effective_mask) {
                                     self.has_deferred_visual_deltas = true;
                                 } else {
+                                    if !self.sim.registry().same_block(cur, prev) {
+                                        let pos = Pos::new(cx, y, z);
+                                        if self.all_container_set.contains(&pos) {
+                                            self.flushed_inventories.remove(&pos);
+                                        }
+                                    }
                                     self.flushed_states.set(cx, y, z, cur);
                                     out.push(cx);
                                     out.push(y);
@@ -4641,5 +4748,273 @@ mod tests {
                     .is_some_and(|s| s.contains("observer") && s.contains("powered=false"))
         });
         assert!(obs_off, "flush 3 must release stretched pulse back to powered=false: {d3:?}");
+    }
+
+    #[test]
+    fn tick_history_records_repeater_observer_piston_and_scrubs_losslessly() {
+        // Circuit along X (y=1, z=1) on stone floor (y=0, z=1):
+        //   (1,1,1): lever (facing east)
+        //   (2,1,1): repeater delay=2 facing west (reads lever, outputs east -> powers at tick 4)
+        //   (3,1,1): observer facing west (watches repeater, outputs east)
+        //   (4,1,1): repeater delay=2 facing west (reads observer, outputs east)
+        //   (5,1,1): sticky_piston facing east (pushes iron_block at (6,1,1) -> (7,1,1))
+        //   (6,1,1): iron_block
+        let snap = RegionSnapshot {
+            origin: Pos::new(0, 64, 0),
+            size: (10, 3, 3),
+            data_version: 5023,
+            palette: vec![
+                "minecraft:stone".into(),
+                "minecraft:lever[face=floor,facing=east,powered=false]".into(),
+                "minecraft:repeater[delay=2,facing=west,locked=false,powered=false]".into(),
+                "minecraft:observer[facing=west,powered=false]".into(),
+                "minecraft:piston[extended=false,facing=east]".into(),
+                "minecraft:iron_block".into(),
+            ],
+            blocks: vec![
+                (Pos::new(1, 0, 1), 0),
+                (Pos::new(2, 0, 1), 0),
+                (Pos::new(3, 0, 1), 0),
+                (Pos::new(4, 0, 1), 0),
+                (Pos::new(5, 0, 1), 0),
+                (Pos::new(6, 0, 1), 0),
+                (Pos::new(7, 0, 1), 0),
+                (Pos::new(1, 1, 1), 1),
+                (Pos::new(2, 1, 1), 2),
+                (Pos::new(3, 1, 1), 3),
+                (Pos::new(4, 1, 1), 2),
+                (Pos::new(5, 1, 1), 4),
+                (Pos::new(6, 1, 1), 5),
+            ],
+            block_entities: vec![],
+            comparator_outputs: vec![],
+            containers: vec![],
+            pending_ticks: vec![],
+            entities: vec![],
+        };
+
+        let watch = [
+            Pos::new(1, 1, 1),
+            Pos::new(2, 1, 1),
+            Pos::new(3, 1, 1),
+            Pos::new(4, 1, 1),
+            Pos::new(5, 1, 1),
+            Pos::new(6, 1, 1),
+            Pos::new(7, 1, 1),
+        ];
+        let capture_row = |eng: &FabricRegionEngine| -> Vec<String> {
+            let reg = eng.sim.registry();
+            watch
+                .iter()
+                .map(|&p| {
+                    let sid = eng.sim.world().get(p);
+                    reg.descriptor(sid).unwrap_or("minecraft:air").to_string()
+                })
+                .collect()
+        };
+
+        let mut engine = FabricRegionEngine::from_snapshot(snap).expect("build engine");
+        assert_eq!(engine.history_info(), [0, 0, -1, -1, -1]);
+
+        engine.set_history_recording(true, 512);
+        assert_eq!(engine.history_info(), [1, 1, 0, 0, 0]);
+
+        let mut recorded_rows: Vec<Vec<String>> = Vec::with_capacity(21);
+        recorded_rows.push(capture_row(&engine)); // frame 0 (lever off)
+
+        // Flip lever between frame 0 and frame 1, then step 20 ticks one-by-one to capture reference.
+        engine.use_block(Pos::new(1, 1, 1)).expect("flip lever");
+        for _ in 0..20 {
+            engine.step(1, false);
+            recorded_rows.push(capture_row(&engine));
+        }
+
+        // Verify the circuit actually animated (repeater, observer, and piston all fired).
+        assert_eq!(engine.history_info(), [1, 21, 20, 0, 20]);
+        assert!(
+            recorded_rows
+                .iter()
+                .any(|row| row[2].contains("observer") && row[2].contains("powered=true")),
+            "observer should fire during 20-tick sequence"
+        );
+        assert!(
+            recorded_rows
+                .iter()
+                .any(|row| row[5].contains("moving_piston") || row[6].contains("moving_piston")),
+            "piston should pass through mid-flight moving_piston during 20-tick sequence"
+        );
+        assert!(
+            recorded_rows
+                .iter()
+                .any(|row| row[4].contains("extended=true") && row[6] == "minecraft:iron_block"),
+            "sticky piston should extend iron_block to (7,1,1)"
+        );
+
+        // Drain current deltas so flushed_states matches frame 20.
+        let _ = engine.drain_block_deltas();
+
+        // Scrub backward to frame 5 (relative -15) and verify exact state + instant full sync deltas!
+        let t5 = engine.scrub_history(-15, true).expect("scrub back to 5");
+        assert_eq!(t5, 5);
+        assert_eq!(engine.history_info(), [1, 21, 5, 0, 20]);
+        assert_eq!(capture_row(&engine), recorded_rows[5]);
+        let revert_deltas = engine.drain_block_deltas();
+        assert!(
+            !revert_deltas.is_empty(),
+            "scrubbing backward must emit full-sync block deltas immediately"
+        );
+
+        // Scrub forward to frame 15 (relative +10) and verify exact state!
+        let t15 = engine.scrub_history(10, true).expect("scrub forward to 15");
+        assert_eq!(t15, 15);
+        assert_eq!(engine.history_info(), [1, 21, 15, 0, 20]);
+        assert_eq!(capture_row(&engine), recorded_rows[15]);
+
+        // Scrub directly (absolute) to frame 0 -> lever must be unpowered!
+        let t0 = engine.scrub_history(0, false).expect("scrub to frame 0");
+        assert_eq!(t0, 0);
+        assert_eq!(capture_row(&engine), recorded_rows[0]);
+
+        // Out-of-range absolute scrub fails cleanly without moving cursor.
+        assert!(engine.scrub_history(21, false).is_err());
+        assert!(engine.scrub_history(-1, false).is_err());
+        assert_eq!(engine.history_info()[2], 0);
+
+        // Scrub to frame 3 (repeater 1 has a pending scheduled tick in flight!), then resume cleanly!
+        let t3 = engine.scrub_history(3, false).expect("scrub to frame 3");
+        assert_eq!(t3, 3);
+        assert_eq!(capture_row(&engine), recorded_rows[3]);
+        assert!(
+            engine.pending_tick_count() > 0,
+            "hidden scheduled ticks must be preserved at frame 3"
+        );
+
+        // Step 17 more ticks from frame 3 -> future frames 4..20 truncate & re-simulate identically!
+        for (expected_frame, expected_row) in recorded_rows.iter().enumerate().skip(4) {
+            engine.step(1, false);
+            assert_eq!(
+                &capture_row(&engine),
+                expected_row,
+                "resumed state at tick {expected_frame} must match original recording 100%"
+            );
+        }
+        assert_eq!(engine.history_info(), [1, 21, 20, 0, 20]);
+    }
+
+    #[test]
+    fn tick_history_ring_buffer_eviction_and_branch_truncation() {
+        let snap = RegionSnapshot {
+            origin: Pos::new(0, 64, 0),
+            size: (5, 2, 1),
+            data_version: 5023,
+            palette: vec![
+                "minecraft:stone".into(),
+                "minecraft:lever[face=floor,facing=east,powered=false]".into(),
+                "minecraft:repeater[delay=1,facing=west,locked=false,powered=false]".into(),
+                "minecraft:redstone_lamp[lit=false]".into(),
+            ],
+            blocks: vec![
+                (Pos::new(0, 0, 0), 0),
+                (Pos::new(1, 0, 0), 0),
+                (Pos::new(2, 0, 0), 0),
+                (Pos::new(0, 1, 0), 1),
+                (Pos::new(1, 1, 0), 2),
+                (Pos::new(2, 1, 0), 3),
+            ],
+            block_entities: vec![],
+            comparator_outputs: vec![],
+            containers: vec![],
+            pending_ticks: vec![],
+            entities: vec![],
+        };
+
+        let mut engine = FabricRegionEngine::from_snapshot(snap).expect("build engine");
+        // Small capacity (40 frames) while stepping 80 ticks -> spans keyframes 0, 32, 64 and evicts 0..=40!
+        engine.set_history_recording(true, 40);
+        for tick in 0..80 {
+            if tick == 10 || tick == 45 || tick == 68 {
+                engine.use_block(Pos::new(0, 1, 0)).expect("toggle lever");
+            }
+            engine.step(1, false);
+        }
+        // Frames 41..=80 (40 frames total) retained.
+        let info = engine.history_info();
+        assert_eq!(info, [1, 40, 39, 41, 80]);
+
+        // Scrub to oldest retained frame (idx 0 -> tick 41, lever ON from tick 10)
+        assert_eq!(engine.scrub_history(0, false).expect("scrub oldest"), 41);
+        let lamp_at_41 = engine
+            .sim
+            .registry()
+            .descriptor(engine.sim.world().get(Pos::new(2, 1, 0)))
+            .unwrap()
+            .to_string();
+        assert_eq!(lamp_at_41, "minecraft:redstone_lamp[lit=true]");
+
+        // Scrub to tick 55 (idx 14, after tick-45 toggle turned lever OFF -> lamp OFF)
+        assert_eq!(engine.scrub_history(14, false).expect("scrub mid"), 55);
+        let lamp_at_55 = engine
+            .sim
+            .registry()
+            .descriptor(engine.sim.world().get(Pos::new(2, 1, 0)))
+            .unwrap()
+            .to_string();
+        assert_eq!(lamp_at_55, "minecraft:redstone_lamp[lit=false]");
+
+        // Scrub to tick 75 (idx 34, after tick-68 toggle turned lever ON -> lamp ON)
+        assert_eq!(engine.scrub_history(34, false).expect("scrub near end"), 75);
+        let lamp_at_75 = engine
+            .sim
+            .registry()
+            .descriptor(engine.sim.world().get(Pos::new(2, 1, 0)))
+            .unwrap()
+            .to_string();
+        assert_eq!(lamp_at_75, "minecraft:redstone_lamp[lit=true]");
+
+        // Branch from tick 55 (idx 14): place a redstone_block at (3,1,0) next to lamp -> truncates future!
+        assert_eq!(engine.scrub_history(14, false).expect("scrub to branch"), 55);
+        engine
+            .set_block(Pos::new(3, 1, 0), "minecraft:redstone_block")
+            .expect("place redstone block");
+        engine.step(5, false);
+        assert_eq!(engine.history_info(), [1, 20, 19, 41, 60]);
+        let lamp_branched = engine
+            .sim
+            .registry()
+            .descriptor(engine.sim.world().get(Pos::new(2, 1, 0)))
+            .unwrap()
+            .to_string();
+        assert_eq!(lamp_branched, "minecraft:redstone_lamp[lit=true]");
+
+        // Scrub back to idx 14 (before set_block) and forward to idx 19 (after set_block)!
+        assert_eq!(engine.scrub_history(14, false).expect("before branch"), 55);
+        assert_eq!(
+            engine
+                .sim
+                .registry()
+                .descriptor(engine.sim.world().get(Pos::new(3, 1, 0)))
+                .unwrap(),
+            "minecraft:air"
+        );
+        assert_eq!(engine.scrub_history(19, false).expect("after branch"), 60);
+        assert_eq!(
+            engine
+                .sim
+                .registry()
+                .descriptor(engine.sim.world().get(Pos::new(3, 1, 0)))
+                .unwrap(),
+            "minecraft:redstone_block"
+        );
+
+        // Turning recording off preserves recorded frames for scrubbing; clear wipes them.
+        engine.set_history_recording(false, 512);
+        assert_eq!(engine.history_info()[0], 0);
+        assert_eq!(engine.history_info()[1], 20);
+        assert_eq!(engine.scrub_history(-100, true).expect("clamped relative"), 41);
+        assert_eq!(engine.scrub_history(100, true).expect("clamped forward"), 60);
+
+        engine.clear_history();
+        assert_eq!(engine.history_info(), [0, 0, -1, -1, -1]);
+        assert!(engine.scrub_history(-1, true).is_err());
     }
 }

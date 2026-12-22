@@ -178,6 +178,7 @@ public final class RegionEngine {
     private static final long INLINE_RATE_THRESHOLD = 8L;
     private static final long WORKER_SLICE_TARGET_NS = 2_000_000L;
     private static final int INITIAL_DIRECT_BUFFER_BYTES = 256 * 1024;
+    public static final int DEFAULT_HISTORY_CAPACITY = 512;
     private static final Direction[] ALL_DIRECTIONS = Direction.values();
 
     private final String name;
@@ -1446,6 +1447,97 @@ public final class RegionEngine {
         }
         applyDirectBufferToLevel(level, true);
         resyncHaloFromLevel(level);
+        shaderOverlay.triggerEditRipple();
+        return restored;
+    }
+
+    public void setHistoryRecording(boolean enabled, int capacity) {
+        yieldRequested.set(true);
+        nativeLock.lock();
+        try {
+            yieldRequested.set(false);
+            if (handle == 0) {
+                return;
+            }
+            flushPendingEditsLocked();
+            NativeTickBridge.nativeSetHistoryRecording(handle, enabled, capacity);
+        } finally {
+            nativeLock.unlock();
+        }
+    }
+
+    public void clearHistory() {
+        yieldRequested.set(true);
+        nativeLock.lock();
+        try {
+            yieldRequested.set(false);
+            if (handle != 0) {
+                NativeTickBridge.nativeClearHistory(handle);
+            }
+        } finally {
+            nativeLock.unlock();
+        }
+    }
+
+    /** Returns {@code [recording?1:0, frameCount, cursorIdx, firstSimTick, lastSimTick]}. */
+    public long[] getHistoryInfo() {
+        yieldRequested.set(true);
+        nativeLock.lock();
+        try {
+            yieldRequested.set(false);
+            if (handle == 0) {
+                return new long[]{0L, 0L, -1L, -1L, -1L};
+            }
+            long[] info = NativeTickBridge.nativeGetHistoryInfo(handle);
+            if (info == null || info.length < 5) {
+                return new long[]{0L, 0L, -1L, -1L, -1L};
+            }
+            return info;
+        } finally {
+            nativeLock.unlock();
+        }
+    }
+
+    public boolean isHistoryRecording() {
+        return getHistoryInfo()[0] != 0L;
+    }
+
+    /**
+     * Pause this region, scrub tick history to {@code target} (relative delta if {@code relative},
+     * else 0-based frame index), and flush all reverted blocks/containers/entities immediately.
+     *
+     * @return restored simulation tick, or {@code -1} if unavailable or out of range
+     */
+    public long scrubHistory(ServerLevel level, long target, boolean relative) {
+        yieldRequested.set(true);
+        nativeLock.lock();
+        long restored;
+        try {
+            yieldRequested.set(false);
+            if (handle == 0) {
+                return -1L;
+            }
+            pendingInteriorEdits.clear();
+            pendingHaloEdits.clear();
+            deferredHaloFollowup.clear();
+            activeWarp = false;
+            queuedBgTicks = 0;
+            clearWarpBossBar();
+            restored = NativeTickBridge.nativeScrubHistory(handle, target, relative);
+            if (restored < 0L) {
+                return -1L;
+            }
+            this.paused = true;
+            resetTpsWindow();
+            overflowBlockDeltas = null;
+            overflowCursor = 0;
+            overflowCount = 0;
+            drainIntoDirectBufferLocked(0L, false, true, true);
+        } finally {
+            nativeLock.unlock();
+        }
+        applyDirectBufferToLevel(level, true);
+        refreshProbeOverlay(level);
         shaderOverlay.triggerEditRipple();
         return restored;
     }
@@ -2989,7 +3081,8 @@ public final class RegionEngine {
         int compDeltaCount = (int) buf.getLong(80);
         int invDeltaCount = (int) buf.getLong(88);
 
-        if (ticksRun > 0 || lastStats.totalTicks() == 0) {
+        if (ticksRun > 0 || lastStats.totalTicks() == 0
+                || (ignoreBudget && totalTicks != lastStats.totalTicks())) {
             lastStats = new StepStats(
                     ticksRun, stopReason, tier, compiledCompiles, jitCodeBytes, elapsedNs, totalTicks);
         }

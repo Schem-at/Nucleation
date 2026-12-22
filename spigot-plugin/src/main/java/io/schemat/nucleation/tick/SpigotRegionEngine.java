@@ -99,6 +99,7 @@ public final class SpigotRegionEngine {
     private static final long INLINE_RATE_THRESHOLD = 8L;
     private static final long WORKER_SLICE_TARGET_NS = 2_000_000L;
     private static final int INITIAL_DIRECT_BUFFER_BYTES = 256 * 1024;
+    public static final int DEFAULT_HISTORY_CAPACITY = 512;
     private static final BlockFace[] CARDINALS = {
             BlockFace.NORTH, BlockFace.SOUTH, BlockFace.EAST, BlockFace.WEST, BlockFace.UP, BlockFace.DOWN
     };
@@ -784,6 +785,73 @@ public final class SpigotRegionEngine {
             refreshProbeOverlay(world);
         }
         return tick[0];
+    }
+
+    public void setHistoryRecording(boolean enabled, int capacity) {
+        withNativeLock(() -> {
+            if (handle == 0) return;
+            flushPendingEditsLocked();
+            NativeTickBridge.nativeSetHistoryRecording(handle, enabled, capacity);
+        });
+    }
+
+    public void clearHistory() {
+        withNativeLock(() -> {
+            if (handle != 0) NativeTickBridge.nativeClearHistory(handle);
+        });
+    }
+
+    /** Returns {@code [recording?1:0, frameCount, cursorIdx, firstSimTick, lastSimTick]}. */
+    public long[] getHistoryInfo() {
+        final long[][] out = new long[1][];
+        withNativeLock(() -> {
+            if (handle != 0) out[0] = NativeTickBridge.nativeGetHistoryInfo(handle);
+        });
+        if (out[0] == null || out[0].length < 5) {
+            return new long[]{0L, 0L, -1L, -1L, -1L};
+        }
+        return out[0];
+    }
+
+    public boolean isHistoryRecording() {
+        return getHistoryInfo()[0] != 0L;
+    }
+
+    /**
+     * Pause this region, scrub tick history to {@code target} (relative delta if {@code relative},
+     * else 0-based frame index), and flush all reverted blocks/containers/entities immediately.
+     *
+     * @return restored simulation tick, or {@code -1} if unavailable or out of range
+     */
+    public long scrubHistory(long target, boolean relative) {
+        World world = getWorld();
+        final long[] restored = new long[]{-1L};
+        withNativeLock(() -> {
+            if (handle == 0) return;
+            pendingInteriorEdits.clear();
+            pendingHaloEdits.clear();
+            deferredHaloFollowup.clear();
+            activeWarp = false;
+            queuedBgTicks = 0;
+            restored[0] = NativeTickBridge.nativeScrubHistory(handle, target, relative);
+            if (restored[0] < 0L) return;
+            this.paused = true;
+            resetTpsWindow();
+            overflowBlockDeltas = null;
+            overflowCursor = 0;
+            overflowCount = 0;
+            drainIntoDirectBufferLocked(0L, false, true, true);
+        });
+        if (restored[0] < 0L) {
+            return -1L;
+        }
+        clearWarpBossBar();
+        if (world != null) {
+            applyDirectBufferToWorld(world, true);
+            refreshProbeOverlay(world);
+            shaderOverlay.triggerEditRipple();
+        }
+        return restored[0];
     }
 
     public int forceSync() {
@@ -1630,7 +1698,8 @@ public final class SpigotRegionEngine {
         int compDeltaCount = (int) buf.getLong(80);
         int invDeltaCount = (int) buf.getLong(88);
 
-        if (ticksRun > 0 || lastStats.totalTicks() == 0) {
+        if (ticksRun > 0 || lastStats.totalTicks() == 0
+                || (ignoreBudget && totalTicks != lastStats.totalTicks())) {
             lastStats = new StepStats(ticksRun, stopReason, tier, compiledCompiles, jitCodeBytes, elapsedNs, totalTicks);
         }
         lastBlockDeltas = blockDeltaCount;

@@ -5,6 +5,7 @@
 
 pub mod engine;
 pub mod fuzz;
+pub mod history;
 
 use engine::{ContainerSnapshot, FabricRegionEngine, RegionSnapshot, ScheduledTickSnapshot};
 use jni::objects::{JByteBuffer, JClass, JDoubleArray, JIntArray, JLongArray, JObjectArray, JString};
@@ -1542,4 +1543,87 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeDr
         return std::ptr::null_mut();
     }
     vec_string_to_java_array(&mut env, &carts)
+}
+
+/// Enable or disable per-region tick history recording (ring-buffer capacity `1..=4096`, `0` = default 512).
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeSetHistoryRecording<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    enabled: jboolean,
+    capacity: jint,
+) {
+    if handle == 0 {
+        return;
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    engine.set_history_recording(enabled == JNI_TRUE, capacity.max(0) as usize);
+}
+
+/// Clear all recorded tick history frames on this region.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeClearHistory<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) {
+    if handle == 0 {
+        return;
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    engine.clear_history();
+}
+
+/// Return tick history metadata as `long[5]`:
+/// `[recording?1:0, frame_count, cursor_idx, first_sim_tick, last_sim_tick]`.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeGetHistoryInfo<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> JLongArray<'local> {
+    let info: [i64; 5] = if handle == 0 {
+        [0, 0, -1, -1, -1]
+    } else {
+        let engine = unsafe { &*(handle as *const FabricRegionEngine) };
+        engine.history_info()
+    };
+    match env.new_long_array(5) {
+        Ok(out) => {
+            let _ = env.set_long_array_region(&out, 0, &info);
+            out
+        }
+        Err(e) => {
+            throw_runtime(&mut env, &format!("new_long_array: {e}"));
+            JLongArray::default()
+        }
+    }
+}
+
+/// Scrub tick history to `target` (relative offset if `relative == true`, else absolute 0-based frame index).
+/// Returns the restored `sim_tick`, or `-1` if unavailable or out of range.
+#[no_mangle]
+pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeScrubHistory<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    target: jlong,
+    relative: jboolean,
+) -> jlong {
+    if handle == 0 {
+        return -1;
+    }
+    let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    engine
+        .scrub_history(target, relative == JNI_TRUE)
+        .unwrap_or(-1)
 }

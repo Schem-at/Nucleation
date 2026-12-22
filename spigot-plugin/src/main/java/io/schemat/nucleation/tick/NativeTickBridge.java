@@ -327,4 +327,12 @@ public final class NativeTickBridge {
     public static native String[] nativeExportAllItems(long handle);
 
     public static native String[] nativeDrainExitedMinecarts(long handle);
+
+    public static native void nativeSetHistoryRecording(long handle, boolean enabled, int capacity);
+
+    public static native void nativeClearHistory(long handle);
+
+    public static native long[] nativeGetHistoryInfo(long handle);
+
+    public static native long nativeScrubHistory(long handle, long target, boolean relative);
 }
