@@ -17,6 +17,8 @@
 
 pub mod check;
 pub mod evolve;
+#[cfg(feature = "gpu")]
+pub mod gpu_batch;
 pub mod mass_fuzz;
 pub mod runner;
 pub mod scenario;
@@ -31,6 +33,11 @@ pub use evolve::{
     CandidateScore, EvolutionConfig, EvolutionEngine, EvolutionReport, Gene, GeneChange, GeneKind,
     GeneSpace, GenerationSummary, Genome, PooledBatchHandle, PooledPopulationEvaluator,
     SimdEvalScenario, SimdOutputExpectation, SimdTimedInput,
+};
+#[cfg(feature = "gpu")]
+pub use gpu_batch::{
+    evolve_gpu, gpu_bit_u4_extract_lane, GpuContext, GpuGaScore, GpuSimdEvaluator, GpuTimedInput,
+    GpuVariantWord,
 };
 pub use mass_fuzz::{
     MassFailureCluster, MassFuzzConfig, MassFuzzReport, MassFuzzer, MassStopPolicy, WilsonInterval,

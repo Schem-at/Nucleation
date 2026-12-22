@@ -3342,9 +3342,12 @@ dependencies = [
 name = "mc-lab"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "mc-tick",
+ "pollster",
  "serde",
  "serde_json",
+ "wgpu",
 ]
 
 [[package]]
