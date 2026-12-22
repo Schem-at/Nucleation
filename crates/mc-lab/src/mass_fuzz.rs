@@ -107,6 +107,7 @@ impl WilsonInterval {
 
 /// Configuration for [`MassFuzzer`].
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MassFuzzConfig {
     /// Worker thread count (`0` = all available hardware threads).
     pub threads: usize,
