@@ -181,6 +181,8 @@ impl HybridTickGraph {
             Ignore,
             Wire,
             StaticGate,
+            ImmediateStatic,
+            Observer(Dir),
             Comparator(Dir),
             WideSeed,
             Mover,
@@ -237,7 +239,18 @@ impl HybridTickGraph {
                     .facing()
                     .map(ScanRole::Comparator)
                     .unwrap_or(ScanRole::StaticGate),
+                "observer" => Descriptor::parse(desc_str)
+                    .facing()
+                    .map(ScanRole::Observer)
+                    .unwrap_or(ScanRole::DynSeed),
+                "note_block" => ScanRole::ImmediateStatic,
                 n if n.ends_with("_button") => ScanRole::StaticGate,
+                n if n.ends_with("copper_bulb")
+                    || n.ends_with("_trapdoor")
+                    || n.ends_with("_fence_gate") =>
+                {
+                    ScanRole::ImmediateStatic
+                }
                 "piston" | "sticky_piston" | "piston_head" | "moving_piston" | "slime_block"
                 | "honey_block" | "scaffolding" | "tnt" | "sand" | "red_sand" | "gravel" => {
                     ScanRole::WideSeed
@@ -251,16 +264,13 @@ impl HybridTickGraph {
                         ScanRole::Ignore
                     }
                 }
-                "observer" | "tripwire" | "tripwire_hook" | "sculk_sensor"
-                | "calibrated_sculk_sensor" | "daylight_detector" | "bell" | "note_block"
+                "tripwire" | "tripwire_hook" | "sculk_sensor"
+                | "calibrated_sculk_sensor" | "daylight_detector" | "bell"
                 | "jukebox" | "powered_rail" | "detector_rail" | "activator_rail" | "water"
                 | "lava" | "lightning_rod" | "trapped_chest" | "lectern"
                 | "chiseled_bookshelf" | "decorated_pot" => ScanRole::DynSeed,
                 n if n.ends_with("_pressure_plate")
                     || n.ends_with("_door")
-                    || n.ends_with("_trapdoor")
-                    || n.ends_with("_fence_gate")
-                    || n.ends_with("copper_bulb")
                     || n.ends_with("command_block") =>
                 {
                     ScanRole::DynSeed
@@ -284,7 +294,10 @@ impl HybridTickGraph {
             }
             match role_lut.get(raw).copied().unwrap_or(ScanRole::DynSeed) {
                 ScanRole::WideSeed | ScanRole::Mover | ScanRole::DynSeed => pre_dyn_seeds += 1,
-                ScanRole::StaticGate | ScanRole::Comparator(_) => pre_static_gates += 1,
+                ScanRole::StaticGate
+                | ScanRole::ImmediateStatic
+                | ScanRole::Observer(_)
+                | ScanRole::Comparator(_) => pre_static_gates += 1,
                 _ => {}
             }
         }
@@ -316,6 +329,8 @@ impl HybridTickGraph {
         let mut wire_positions: FxHashSet<Pos> = FxHashSet::with_hasher(FxBuildHasher);
         let mut static_gate_candidates: Vec<(Pos, StateId)> = Vec::with_capacity(pre_static_gates);
         let mut comparator_candidates: Vec<(Pos, Dir)> = Vec::new();
+        let mut immediate_static_candidates: Vec<Pos> = Vec::new();
+        let mut observer_candidates: Vec<(Pos, Dir)> = Vec::new();
 
         for (i, &sid) in states.iter().enumerate() {
             let raw = sid.raw() as usize;
@@ -334,6 +349,14 @@ impl HybridTickGraph {
                 }
                 ScanRole::StaticGate => {
                     static_gate_candidates.push((pos, sid));
+                }
+                ScanRole::ImmediateStatic => {
+                    static_gate_candidates.push((pos, sid));
+                    immediate_static_candidates.push(pos);
+                }
+                ScanRole::Observer(f) => {
+                    static_gate_candidates.push((pos, sid));
+                    observer_candidates.push((pos, f));
                 }
                 ScanRole::Comparator(f) => {
                     static_gate_candidates.push((pos, sid));
@@ -426,11 +449,24 @@ impl HybridTickGraph {
 
         // Any comparator reading a dynamic container/mover directly (dist 1) OR through
         // an intervening block (dist 2) MUST be dynamic so its analog input is never frozen!
+        // Also keep any comparator reading a copper_bulb through a solid block dynamic.
         for &(cpos, facing) in &comparator_candidates {
             let rear1 = cpos.offset(facing);
             let rear2 = rear1.offset(facing);
-            if dyn_containers.contains(&rear1) || dyn_containers.contains(&rear2) {
+            let rear2_is_bulb = sim
+                .registry()
+                .descriptor(sim.world().get(rear2))
+                .is_some_and(|d| {
+                    d.split('[')
+                        .next()
+                        .unwrap_or(d)
+                        .ends_with("copper_bulb")
+                });
+            if dyn_containers.contains(&rear1) || dyn_containers.contains(&rear2) || rear2_is_bulb {
                 dyn_cells.insert(cpos);
+                if rear2_is_bulb {
+                    dyn_cells.insert(rear2);
+                }
             }
         }
 
@@ -477,6 +513,91 @@ impl HybridTickGraph {
                     let nb = Pos::new(wp.x + dx, wp.y + dy, wp.z + dz);
                     if wire_positions.contains(&nb) && dyn_cells.insert(nb) {
                         wire_queue.push_back(nb);
+                    }
+                }
+            }
+        }
+
+        // 3a. Pull any static `Observer` watching a dynamic cell/container/wire, or any
+        //     0-tick immediate static block (`CopperBulb`, `NoteBlock`, `Trapdoor`,
+        //     `FenceGate`) bordering `dyn_cells`, into `dyn_cells` (iterating to fixed
+        //     point and re-closing touched wire networks).
+        loop {
+            let mut changed = false;
+            for &(opos, facing) in &observer_candidates {
+                if dyn_cells.contains(&opos) {
+                    if dyn_seeds.insert(opos) {
+                        dyn_active_set.insert(opos);
+                    }
+                    continue;
+                }
+                let watched = opos.offset(facing);
+                if dyn_cells.contains(&watched) || dyn_containers.contains(&watched) {
+                    dyn_seeds.insert(opos);
+                    dyn_active_set.insert(opos);
+                    for dy in -1..=1 {
+                        for dz in -1..=1 {
+                            for dx in -1..=1 {
+                                dyn_cells.insert(Pos::new(opos.x + dx, opos.y + dy, opos.z + dz));
+                            }
+                        }
+                    }
+                    changed = true;
+                }
+            }
+            for &ipos in &immediate_static_candidates {
+                if dyn_cells.contains(&ipos) {
+                    if dyn_seeds.insert(ipos) {
+                        dyn_active_set.insert(ipos);
+                    }
+                    continue;
+                }
+                if ALL_DIRS.iter().any(|&d| dyn_cells.contains(&ipos.offset(d))) {
+                    dyn_seeds.insert(ipos);
+                    dyn_cells.insert(ipos);
+                    dyn_active_set.insert(ipos);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+            for &(p, _) in &static_gate_candidates {
+                if dyn_cells.contains(&p) {
+                    dyn_active_set.insert(p);
+                }
+            }
+            let mut wq: VecDeque<Pos> = VecDeque::new();
+            for &wpos in &wire_positions {
+                if dyn_cells.contains(&wpos) {
+                    continue;
+                }
+                let touches = ALL_DIRS.iter().any(|&d| {
+                    if d == Dir::Up {
+                        return false;
+                    }
+                    let nb = wpos.offset(d);
+                    if dyn_active_set.contains(&nb) {
+                        return true;
+                    }
+                    if sim.world().get(nb) != StateId::AIR {
+                        return ALL_DIRS
+                            .iter()
+                            .any(|&d2| dyn_active_set.contains(&nb.offset(d2)));
+                    }
+                    false
+                });
+                if touches && dyn_cells.insert(wpos) {
+                    wq.push_back(wpos);
+                }
+            }
+            while let Some(wp) = wq.pop_front() {
+                for dy in -1..=1 {
+                    for &(dx, dz) in &[(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                        let nb = Pos::new(wp.x + dx, wp.y + dy, wp.z + dz);
+                        if wire_positions.contains(&nb) && dyn_cells.insert(nb) {
+                            wq.push_back(nb);
+                        }
                     }
                 }
             }
@@ -542,13 +663,17 @@ impl HybridTickGraph {
                     continue;
                 }
                 let out_dirs: &[Dir] = match base {
-                    "repeater" | "comparator" => match Descriptor::parse(desc_str).facing() {
-                        Some(Dir::North) => &[Dir::South],
-                        Some(Dir::South) => &[Dir::North],
-                        Some(Dir::East) => &[Dir::West],
-                        Some(Dir::West) => &[Dir::East],
-                        _ => &[],
-                    },
+                    "repeater" | "comparator" | "observer" => {
+                        match Descriptor::parse(desc_str).facing() {
+                            Some(Dir::North) => &[Dir::South],
+                            Some(Dir::South) => &[Dir::North],
+                            Some(Dir::East) => &[Dir::West],
+                            Some(Dir::West) => &[Dir::East],
+                            Some(Dir::Up) => &[Dir::Down],
+                            Some(Dir::Down) => &[Dir::Up],
+                            None => &[],
+                        }
+                    }
                     "redstone_torch" | "redstone_wall_torch" => &ALL_DIRS,
                     _ => &[],
                 };
@@ -603,6 +728,84 @@ impl HybridTickGraph {
                         let nb = Pos::new(wp.x + dx, wp.y + dy, wp.z + dz);
                         if wire_positions.contains(&nb) && dyn_cells.insert(nb) {
                             wire_q2.push_back(nb);
+                        }
+                    }
+                }
+            }
+            // Re-close observers & 0-tick immediate blocks against newly pulled dynamic cells.
+            loop {
+                let mut changed = false;
+                for &(opos, facing) in &observer_candidates {
+                    if dyn_cells.contains(&opos) {
+                        continue;
+                    }
+                    let watched = opos.offset(facing);
+                    if dyn_cells.contains(&watched) || dyn_containers.contains(&watched) {
+                        dyn_seeds.insert(opos);
+                        dyn_active_set.insert(opos);
+                        for dy in -1..=1 {
+                            for dz in -1..=1 {
+                                for dx in -1..=1 {
+                                    dyn_cells.insert(Pos::new(
+                                        opos.x + dx,
+                                        opos.y + dy,
+                                        opos.z + dz,
+                                    ));
+                                }
+                            }
+                        }
+                        changed = true;
+                    }
+                }
+                for &ipos in &immediate_static_candidates {
+                    if dyn_cells.contains(&ipos) {
+                        continue;
+                    }
+                    if ALL_DIRS.iter().any(|&d| dyn_cells.contains(&ipos.offset(d))) {
+                        dyn_cells.insert(ipos);
+                        dyn_active_set.insert(ipos);
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+                for &(p, _) in &static_gate_candidates {
+                    if dyn_cells.contains(&p) {
+                        dyn_active_set.insert(p);
+                    }
+                }
+                let mut wq3: VecDeque<Pos> = VecDeque::new();
+                for &wpos in &wire_positions {
+                    if dyn_cells.contains(&wpos) {
+                        continue;
+                    }
+                    let touches = ALL_DIRS.iter().any(|&d| {
+                        if d == Dir::Up {
+                            return false;
+                        }
+                        let nb = wpos.offset(d);
+                        if dyn_active_set.contains(&nb) {
+                            return true;
+                        }
+                        if sim.world().get(nb) != StateId::AIR {
+                            return ALL_DIRS
+                                .iter()
+                                .any(|&d2| dyn_active_set.contains(&nb.offset(d2)));
+                        }
+                        false
+                    });
+                    if touches && dyn_cells.insert(wpos) {
+                        wq3.push_back(wpos);
+                    }
+                }
+                while let Some(wp) = wq3.pop_front() {
+                    for dy in -1..=1 {
+                        for &(dx, dz) in &[(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                            let nb = Pos::new(wp.x + dx, wp.y + dy, wp.z + dz);
+                            if wire_positions.contains(&nb) && dyn_cells.insert(nb) {
+                                wq3.push_back(nb);
+                            }
                         }
                     }
                 }
@@ -676,7 +879,14 @@ impl HybridTickGraph {
         let mut try_add_out_port = |pos: Pos, node_id: u32, kind: TickNodeKind| {
             if dyn_cells.contains(&pos)
                 || graph.is_external_node(node_id)
-                || matches!(kind, TickNodeKind::Lamp)
+                || matches!(
+                    kind,
+                    TickNodeKind::Lamp
+                        | TickNodeKind::CopperBulb
+                        | TickNodeKind::NoteBlock
+                        | TickNodeKind::Trapdoor
+                        | TickNodeKind::WireProbe
+                )
                 || !seen_out_pos.insert(pos)
             {
                 return;
@@ -1490,7 +1700,8 @@ fn resolve_off_on_states(
         TickNodeKind::Repeater { .. }
         | TickNodeKind::Comparator { .. }
         | TickNodeKind::Lever
-        | TickNodeKind::Button { .. } => "powered",
+        | TickNodeKind::Button { .. }
+        | TickNodeKind::Observer => "powered",
         TickNodeKind::Torch | TickNodeKind::Lamp => "lit",
         TickNodeKind::DelayChain { tail_is_torch, .. } => {
             if tail_is_torch {
@@ -1499,6 +1710,10 @@ fn resolve_off_on_states(
                 "powered"
             }
         }
+        TickNodeKind::CopperBulb
+        | TickNodeKind::NoteBlock
+        | TickNodeKind::Trapdoor
+        | TickNodeKind::WireProbe => return None,
     };
     let off_str = desc.with(prop, "false");
     let on_str = desc.with(prop, "true");
@@ -1693,12 +1908,19 @@ mod tests {
                     .registry_mut()
                     .intern("minecraft:repeater[delay=1,facing=west,locked=false,powered=false]")
                     .unwrap();
+                // Place an inert dynamic seed (hopper) next to the observer so the observer
+                // stays inside `dyn_cells` and tests the dynamic -> static seam directly.
+                let hopper = sim
+                    .registry_mut()
+                    .intern("minecraft:hopper[enabled=true,facing=down]")
+                    .unwrap();
                 for x in 1..=18 {
                     sim.world_mut().set(Pos::new(x, 0, 1), stone);
                 }
                 // Lever -> Observer (facing west, outputs east) -> 14 repeaters (static beyond x=3).
                 sim.world_mut().set(Pos::new(1, 1, 1), lever);
                 sim.world_mut().set(Pos::new(2, 1, 1), obs);
+                sim.world_mut().set(Pos::new(2, 2, 1), hopper);
                 for x in 3..=16 {
                     sim.world_mut().set(Pos::new(x, 1, 1), rep);
                 }
@@ -1882,6 +2104,10 @@ mod tests {
                     .registry_mut()
                     .intern("minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]")
                     .unwrap();
+                let hopper = sim
+                    .registry_mut()
+                    .intern("minecraft:hopper[enabled=true,facing=down]")
+                    .unwrap();
 
                 for x in 0..=21 {
                     for z in 1..=3 {
@@ -1892,6 +2118,7 @@ mod tests {
                 // -> wool(17, O solid!) -> dynamic repeater(18, D) -> observer(19, D) -> wool(20, D).
                 sim.world_mut().set(Pos::new(1, 1, 2), lever);
                 sim.world_mut().set(Pos::new(2, 1, 2), obs);
+                sim.world_mut().set(Pos::new(2, 2, 2), hopper);
                 sim.world_mut().set(Pos::new(3, 1, 2), wool);
                 sim.world_mut().set(Pos::new(4, 1, 2), wire);
                 sim.world_mut().set(Pos::new(5, 1, 2), wire);
@@ -1901,6 +2128,7 @@ mod tests {
                 sim.world_mut().set(Pos::new(17, 1, 2), wool);
                 sim.world_mut().set(Pos::new(18, 1, 2), rep);
                 sim.world_mut().set(Pos::new(19, 1, 2), obs);
+                sim.world_mut().set(Pos::new(19, 2, 2), hopper);
                 sim.world_mut().set(Pos::new(20, 1, 2), wool);
             })
         };
@@ -1961,6 +2189,10 @@ mod tests {
                     .registry_mut()
                     .intern("minecraft:observer[facing=west,powered=false]")
                     .unwrap();
+                let hopper = sim
+                    .registry_mut()
+                    .intern("minecraft:hopper[enabled=true,facing=down]")
+                    .unwrap();
 
                 for x in 0..=20 {
                     for z in 0..=6 {
@@ -1976,6 +2208,7 @@ mod tests {
                 sim.world_mut().set(Pos::new(13, 1, 2), wire);
                 sim.world_mut().set(Pos::new(14, 1, 2), nb);
                 sim.world_mut().set(Pos::new(15, 1, 2), obs_w);
+                sim.world_mut().set(Pos::new(15, 2, 2), hopper);
                 // Dynamic repeater driven by observer(15) side-locking a static repeater!
                 sim.world_mut().set(Pos::new(16, 1, 2), rep_d2);
                 sim.world_mut().set(Pos::new(16, 1, 3), rep_s);
