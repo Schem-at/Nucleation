@@ -448,11 +448,15 @@ impl CompiledTickEngine {
             if pre_logic < 4 {
                 return TryCompileOutcome::Ineligible;
             }
-            if pre_pistons > 4 && pre_logic < pre_pistons * 8 {
-                return TryCompileOutcome::Ineligible;
-            }
-            if pre_boundaries > 512 && pre_logic < pre_boundaries * 2 {
-                return TryCompileOutcome::Ineligible;
+            // Allow large mega-machines (e.g. full Sudoku generator + piston map
+            // display bound in one region) when pure logic dominates at scale.
+            if pre_logic < 50_000 {
+                if pre_pistons > 4 && pre_logic < pre_pistons * 8 {
+                    return TryCompileOutcome::Ineligible;
+                }
+                if pre_boundaries > 512 && pre_logic < pre_boundaries * 2 {
+                    return TryCompileOutcome::Ineligible;
+                }
             }
             pre_nodes = pre_logic + pre_boundaries;
         }

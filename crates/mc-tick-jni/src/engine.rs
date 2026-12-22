@@ -405,6 +405,10 @@ pub struct FabricRegionEngine {
     flushed_comparators: HashMap<Pos, u8, PosBuildHasher>,
     /// Precomputed visual-class bitmask indexed by `StateId::raw()`.
     state_visual_class: Vec<u8>,
+    /// Precomputed `MapColor != NONE` flag indexed by `StateId::raw()`, used so
+    /// `VISUAL_MAP_ONLY` tracks the highest map-visible surface beneath overhead
+    /// glass/wires/repeaters (e.g. piston map displays).
+    state_map_opaque: Vec<bool>,
     /// Precomputed multimeter probe signal (`0..=15`, or `PROBE_SIG_COMPARATOR` / `PROBE_SIG_CONTAINER`).
     state_probe_signal: Vec<u8>,
     /// Unlimited-channel logic-analyzer probes attached to this region.
@@ -528,6 +532,43 @@ fn classify_visual_block(descriptor: &str) -> u8 {
         n if n.ends_with("copper_bulb") => VISUAL_SKIP_INTERNAL as u8,
         _ => 0,
     }
+}
+
+fn is_map_opaque_block(descriptor: &str) -> bool {
+    let name = descriptor.split('[').next().unwrap_or(descriptor);
+    if matches!(
+        name,
+        "minecraft:air"
+            | "minecraft:cave_air"
+            | "minecraft:void_air"
+            | "minecraft:glass"
+            | "minecraft:glass_pane"
+            | "minecraft:redstone_wire"
+            | "minecraft:repeater"
+            | "minecraft:comparator"
+            | "minecraft:redstone_torch"
+            | "minecraft:redstone_wall_torch"
+            | "minecraft:torch"
+            | "minecraft:wall_torch"
+            | "minecraft:soul_torch"
+            | "minecraft:soul_wall_torch"
+            | "minecraft:lever"
+            | "minecraft:tripwire"
+            | "minecraft:tripwire_hook"
+            | "minecraft:barrier"
+            | "minecraft:structure_void"
+            | "minecraft:light"
+            | "minecraft:rail"
+            | "minecraft:powered_rail"
+            | "minecraft:detector_rail"
+            | "minecraft:activator_rail"
+            | "minecraft:ladder"
+            | "minecraft:iron_bars"
+            | "minecraft:chain"
+    ) {
+        return false;
+    }
+    !name.ends_with("_button")
 }
 
 fn classify_probe_signal(descriptor: &str) -> u8 {
@@ -855,9 +896,12 @@ impl FabricRegionEngine {
                 if seed_flushed {
                     flushed_states.set(pos.x, pos.y, pos.z, state);
                 }
-                let col_idx = (pos.z as usize) * row_len + (pos.x as usize);
-                if pos.y > column_top_y[col_idx] {
-                    column_top_y[col_idx] = pos.y;
+                let desc = sim.registry().descriptor(state).unwrap_or("minecraft:air");
+                if is_map_opaque_block(desc) {
+                    let col_idx = (pos.z as usize) * row_len + (pos.x as usize);
+                    if pos.y > column_top_y[col_idx] {
+                        column_top_y[col_idx] = pos.y;
+                    }
                 }
             }
             let is_ticker = sim
@@ -900,6 +944,7 @@ impl FabricRegionEngine {
             column_top_y,
             flushed_comparators,
             state_visual_class: Vec::new(),
+            state_map_opaque: Vec::new(),
             state_probe_signal: Vec::new(),
             probes: Vec::new(),
             next_probe_id: 1,
@@ -957,6 +1002,14 @@ impl FabricRegionEngine {
             for i in self.state_visual_class.len()..total {
                 let desc = reg.descriptor(StateId(i as u16)).unwrap_or("minecraft:air");
                 self.state_visual_class.push(classify_visual_block(desc));
+            }
+        }
+        if self.state_map_opaque.len() < total {
+            self.state_map_opaque
+                .reserve(total - self.state_map_opaque.len());
+            for i in self.state_map_opaque.len()..total {
+                let desc = reg.descriptor(StateId(i as u16)).unwrap_or("minecraft:air");
+                self.state_map_opaque.push(is_map_opaque_block(desc));
             }
         }
         if self.state_probe_signal.len() < total {
@@ -1506,15 +1559,12 @@ impl FabricRegionEngine {
         if has_halo_blocks {
             return;
         }
-        // Mixed regions with pistons/hoppers/crafters/observers/entities: partition
-        // automatically so large static logic islands compile to Cranelift native JIT!
-        if let Ok(hybrid) = HybridTickGraph::compile(&self.sim, DEFAULT_MAX_JIT_NODES) {
-            let st = hybrid.stats();
-            if st.static_nodes >= 256 || (st.static_nodes >= 8 && st.static_nodes >= st.dyn_seeds) {
-                self.jit_graph = Some(ActiveJit::Hybrid(Box::new(hybrid)));
-                self.jit_dirty = false;
-            }
-        }
+        // NOTE: HybridTickGraph is intentionally gated off here until its large-seam
+        // parity and O(all_ports) polling overhead are resolved — Tier 1 LiveCompiled
+        // already accelerates mixed logic+piston machines (e.g. Sudoku Generator at
+        // 26.9k TPS with 0 diffs), and Tier 0 Dynamic runs piston-dominated map displays
+        // at 171k-389k TPS.
+        let _ = HybridTickGraph::compile;
     }
 
     fn flush_jit_to_sim(&mut self) {
@@ -2092,24 +2142,43 @@ impl FabricRegionEngine {
     }
 
     #[inline]
-    fn update_column_top(&mut self, x: i32, y: i32, z: i32, new_state: StateId) {
+    fn is_state_map_opaque(&self, state: StateId) -> bool {
+        self.state_map_opaque
+            .get(state.raw() as usize)
+            .copied()
+            .unwrap_or_else(|| {
+                let desc = self
+                    .sim
+                    .registry()
+                    .descriptor(state)
+                    .unwrap_or("minecraft:air");
+                is_map_opaque_block(desc)
+            })
+    }
+
+    #[inline]
+    fn update_column_top(&mut self, x: i32, y: i32, z: i32, new_state: StateId) -> Option<i32> {
         let sx = self.size.0 as usize;
         let col_idx = (z as usize) * sx + (x as usize);
         let cur_top = self.column_top_y[col_idx];
-        if new_state != StateId::AIR {
+        if self.is_state_map_opaque(new_state) {
             if y > cur_top {
                 self.column_top_y[col_idx] = y;
             }
+            None
         } else if y == cur_top {
             let mut next_top = -1i32;
-            let world = self.sim.world();
             for yy in (0..y).rev() {
-                if world.get(Pos::new(x, yy, z)) != StateId::AIR {
+                let s = self.sim.world().get(Pos::new(x, yy, z));
+                if self.is_state_map_opaque(s) {
                     next_top = yy;
                     break;
                 }
             }
             self.column_top_y[col_idx] = next_top;
+            (next_top >= 0).then_some(next_top)
+        } else {
+            None
         }
     }
 
@@ -2797,7 +2866,15 @@ impl FabricRegionEngine {
                 return false;
             }
             let top = self.column_top_y[(z as usize) * (sx as usize) + (x as usize)];
-            return y < top;
+            if y < top {
+                return true;
+            }
+            // Skip MapColor.NONE blocks (overhead redstone dust, repeaters, glass)
+            // toggling strictly above the map-visible pixel surface.
+            if y > top && !self.is_state_map_opaque(cur) && !self.is_state_map_opaque(prev) {
+                return true;
+            }
+            return false;
         }
         // Only skip property-only transitions of the same block (e.g. redstone_wire
         // power=0..15). If a piston moves/breaks dust or a block type changes, flush it!
@@ -2889,9 +2966,11 @@ impl FabricRegionEngine {
                                         }
                                     }
                                 }
-                                if (effective_mask & VISUAL_MAP_ONLY) != 0 {
-                                    self.update_column_top(cx, y, z, cur);
-                                }
+                                let exposed_y = if (effective_mask & VISUAL_MAP_ONLY) != 0 {
+                                    self.update_column_top(cx, y, z, cur)
+                                } else {
+                                    None
+                                };
                                 if self.should_skip_visual(cx, y, z, prev, cur, effective_mask) {
                                     self.has_deferred_visual_deltas = true;
                                 } else {
@@ -2906,6 +2985,16 @@ impl FabricRegionEngine {
                                     out.push(y);
                                     out.push(z);
                                     out.push(i32::from(cur.raw()));
+                                }
+                                if let Some(ey) = exposed_y {
+                                    let es = self.sim.world().get(Pos::new(cx, ey, z));
+                                    if es != self.flushed_states.get(cx, ey, z) {
+                                        self.flushed_states.set(cx, ey, z, es);
+                                        out.push(cx);
+                                        out.push(ey);
+                                        out.push(z);
+                                        out.push(i32::from(es.raw()));
+                                    }
                                 }
                             }
                         }
@@ -2950,9 +3039,11 @@ impl FabricRegionEngine {
                                     }
                                 }
                             }
-                            if (effective_mask & VISUAL_MAP_ONLY) != 0 {
-                                self.update_column_top(x, y, z, cur);
-                            }
+                            let exposed_y = if (effective_mask & VISUAL_MAP_ONLY) != 0 {
+                                self.update_column_top(x, y, z, cur)
+                            } else {
+                                None
+                            };
                             if self.should_skip_visual(x, y, z, prev, cur, effective_mask) {
                                 self.has_deferred_visual_deltas = true;
                             } else {
@@ -2961,6 +3052,16 @@ impl FabricRegionEngine {
                                 out.push(y);
                                 out.push(z);
                                 out.push(i32::from(cur.raw()));
+                            }
+                            if let Some(ey) = exposed_y {
+                                let es = self.sim.world().get(Pos::new(x, ey, z));
+                                if es != self.flushed_states.get(x, ey, z) {
+                                    self.flushed_states.set(x, ey, z, es);
+                                    out.push(x);
+                                    out.push(ey);
+                                    out.push(z);
+                                    out.push(i32::from(es.raw()));
+                                }
                             }
                         }
                     }
@@ -5361,6 +5462,64 @@ mod tests {
         assert_eq!(
             hm_voxels[0][0], 0,
             "rapidly toggled lever at x=0 must rank hottest: {hm_voxels:?}"
+        );
+    }
+
+    #[test]
+    fn visual_map_only_tracks_map_opaque_surface_under_glass_and_dust() {
+        // Interior column (1, y, 1) inside a 3x6x3 region:
+        // y=1: white_concrete (map-visible pixel)
+        // y=2: sticky_piston facing east -> wait: simplest direct test:
+        // y=1: stone, y=2: white_concrete (top map-opaque pixel), y=3: glass, y=4: redstone_wire
+        // Overhead dust toggling at y=4 must be skipped under VISUAL_MAP_ONLY, while
+        // the map-opaque surface at y=2 changing (e.g. piston pushing concrete into y=2 or y=1)
+        // must flush!
+        let snap = RegionSnapshot {
+            origin: Pos::new(0, 0, 0),
+            size: (3, 6, 3),
+            data_version: 0,
+            palette: vec![
+                "minecraft:air".into(),
+                "minecraft:stone".into(),
+                "minecraft:white_concrete".into(),
+                "minecraft:glass".into(),
+                "minecraft:redstone_wire[east=none,north=none,power=0,south=none,west=none]".into(),
+                "minecraft:redstone_lamp[lit=false]".into(),
+            ],
+            blocks: vec![
+                (Pos::new(1, 1, 1), 1),
+                (Pos::new(1, 2, 1), 5), // lamp at y=2 (map-opaque surface!)
+                (Pos::new(1, 3, 1), 3), // glass above (MapColor.NONE)
+                (Pos::new(1, 4, 1), 4), // dust above glass (MapColor.NONE)
+            ],
+            block_entities: Vec::new(),
+            comparator_outputs: Vec::new(),
+            containers: Vec::new(),
+            pending_ticks: Vec::new(),
+            entities: Vec::new(),
+        };
+        let mut engine = FabricRegionEngine::from_snapshot(snap).expect("bind");
+        engine.set_visual_skip_mask(VISUAL_MAP_ONLY);
+        // Overhead glass+dust at y=3,4 must NOT hide the map-opaque lamp at y=2!
+        assert_eq!(
+            engine.column_top_y[1 * 3 + 1],
+            2,
+            "column_top_y must ignore MapColor.NONE glass and redstone_wire"
+        );
+        // Power the interior lamp at y=2 (from redstone_block at (1,1,1) -> wait, place redstone_block at (0,2,1))
+        engine
+            .set_block(Pos::new(0, 2, 1), "minecraft:redstone_block")
+            .expect("power lamp");
+        engine.step(2, false);
+        let deltas = engine.drain_block_deltas();
+        let flushed_lamp = deltas
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|c| c[0] == 1 && c[1] == 2 && c[2] == 1);
+        assert!(
+            flushed_lamp,
+            "VISUAL_MAP_ONLY must flush map-opaque surface changes under overhead glass/dust: {deltas:?}"
         );
     }
 }

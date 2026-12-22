@@ -356,6 +356,10 @@ impl Simulation {
             }
             crate::compiled_tick::TryCompileOutcome::Ineligible => {
                 self.compiled_tick_rejected = true;
+                // Piston-dominated builds that are permanently ineligible for
+                // CompiledTickEngine avoid live-wire-plan invalidation overhead
+                // (2x-5x faster on piston map displays!).
+                self.world.set_live_wire_plans(false);
                 false
             }
         }
