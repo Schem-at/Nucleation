@@ -949,6 +949,16 @@ impl GpuTickGraph {
                 TickNodeKind::Lamp => (KIND_LAMP, 0, 31, 31),
                 TickNodeKind::Lever => (KIND_LEVER, 0, 31, 31),
                 TickNodeKind::Button { duration } => (KIND_BUTTON, u32::from(duration), 31, 31),
+                TickNodeKind::CopperBulb
+                | TickNodeKind::NoteBlock
+                | TickNodeKind::Trapdoor
+                | TickNodeKind::Observer
+                | TickNodeKind::WireProbe => {
+                    return Err(CompileError::UnsupportedComponent(format!(
+                        "{:?} is not yet supported by GpuTickGraph",
+                        n.kind
+                    )));
+                }
             };
             let packed = kind
                 | (param << 4)
@@ -1216,7 +1226,12 @@ impl GpuTickGraph {
             TickNodeKind::Comparator { .. }
             | TickNodeKind::Torch
             | TickNodeKind::Lamp
-            | TickNodeKind::Lever => true,
+            | TickNodeKind::Lever
+            | TickNodeKind::CopperBulb
+            | TickNodeKind::NoteBlock
+            | TickNodeKind::Trapdoor
+            | TickNodeKind::Observer
+            | TickNodeKind::WireProbe => true,
         });
 
         Ok(Self {

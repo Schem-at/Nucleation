@@ -8,16 +8,19 @@
 //!   machine-code immediates),
 //! - `match tag` jump tables in both gate firing and fanout notification,
 //! - comparator `containers` HashMap lookups and `eval_rear`/`eval_side` loops,
-//! - Rust `Vec::push` overhead via a flat fixed-stride 128-bucket timing wheel
-//!   driven by 5 shared 12-instruction Cranelift scheduling helpers (keeping
-//!   generated code ~10-15x smaller so it stays inside L1 I-cache).
+//! - Rust `Vec::push` and per-tick FFI overhead via a native Cranelift outer
+//!   tick-wheel loop (`tg_run_ticks`) driving a flat fixed-stride 128-bucket
+//!   timing wheel and 5 shared 12-instruction Cranelift scheduling helpers,
+//! - C-ABI callbacks for collapsed [`TickNodeKind::DelayChain`]s and Auto-SLP
+//!   SIMD [`LockBank`]s via inline Cranelift IR (`types::I8X16` vector ops),
+//! - cold-gate fallback cliffs above `DEFAULT_MAX_JIT_NODES` via tiered lazy
+//!   hot-chunk promotion into arena-backed native `JITModule`s.
 //!
-//! Cold gates (`>= K`), collapsed [`TickNodeKind::DelayChain`]s, and Auto-SLP
-//! SIMD [`LockBank`]s seamlessly invoke shared runtime helpers operating on the
-//! exact same live `state`, `scheduled`, and flat timing wheel — preserving
-//! 100.0000% tick-for-tick exactness with `mc-tick` on every circuit.
+//! Preserves 100.0000% tick-for-tick exactness with `mc-tick` on every circuit,
+//! including static-geometry blocks (`CopperBulb`, `NoteBlock`, `Trapdoor` /
+//! `FenceGate`, static `Observer`, and observed `redstone_wire` probes).
 
-use std::mem::offset_of;
+use std::mem::{offset_of, size_of};
 use std::time::Instant;
 
 use cranelift_codegen::ir::condcodes::IntCC;
@@ -30,9 +33,10 @@ use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
 use mc_tick::{Pos, Simulation};
 
 use crate::tick_graph::{
-    simd_or_16, simd_unlock_and_diff_16_buf, simd_unlock_and_diff_16_contiguous, GateRef,
-    TickEdge, TickGraph, TickNode, TickNodeKind, KIND_BUTTON, KIND_COMPARATOR, KIND_DELAY_CHAIN,
-    KIND_LAMP, KIND_LEVER, KIND_REPEATER, KIND_TORCH, META_CHAIN_INVERT_BIT,
+    simd_or_16, simd_unlock_and_diff_16_buf, simd_unlock_and_diff_16_contiguous, DelayChainState,
+    GateRef, TickEdge, TickGraph, TickNode, TickNodeKind, EXT_COPPER_BULB, EXT_NOTE_BLOCK,
+    EXT_OBSERVER, EXT_TRAPDOOR, EXT_WIRE_PROBE, KIND_BUTTON, KIND_COMPARATOR, KIND_DELAY_CHAIN,
+    KIND_EXT, KIND_LAMP, KIND_LEVER, KIND_REPEATER, KIND_TORCH, META_CHAIN_INVERT_BIT,
     META_CHAIN_TAIL_TORCH_BIT, META_PRIO_BIT, NODE_ID_MASK, PRIO_EXTREMELY_HIGH, PRIO_HIGH,
     PRIO_NORMAL, PRIO_VERY_HIGH, TAG_LOCK_BANK, TAG_SHIFT, WHEEL_MASK, WHEEL_SIZE,
 };
@@ -41,13 +45,27 @@ use crate::CompileError;
 /// Number of hottest gates (`0..INLINE_LIMIT`) dispatched directly inside `fire_batch`
 /// with zero function-call overhead across the entire priority bucket.
 const INLINE_LIMIT: usize = 512;
-/// Number of gates per out-of-line native chunk function for gates `INLINE_LIMIT..jit_limit`.
+/// Number of gates per out-of-line native chunk function for gates `>= INLINE_LIMIT`.
 const CHUNK_SIZE: usize = 256;
 /// Initial capacity per `(slot, prio)` bucket in the flat 128-bucket timing wheel.
 const INIT_BUCKET_CAP: usize = 512;
 const NUM_BUCKETS: usize = WHEEL_SIZE * 4;
+/// Number of cold gate fires in a 256-gate chunk before lazy native JIT promotion
+/// for pure `NativeTickGraph` (`2.0` fires/gate average — skips 1-shot cold waves
+/// while immediately promoting any repeatedly active or oscillating chunk).
+const HOT_CHUNK_THRESHOLD: u32 = 512;
+/// Higher promotion threshold when `HybridTickGraph` runs with `track_fired`,
+/// avoiding JIT compile pauses during short interactive bursts on huge circuits.
+const HOT_CHUNK_THRESHOLD_HYBRID: u32 = 16_384;
+/// Upper cap on lazily promoted 256-gate chunks (~65K extra native gates).
+const MAX_LAZY_CHUNKS: usize = 256;
+/// Maximum inline 0-tick cascade recursion depth in Cranelift IR.
+const MAX_INLINE_NOTIFY_DEPTH: usize = 3;
+/// Maximum `LockBank` lane count emitted inline with `I8X16` Cranelift IR.
+const MAX_INLINE_LOCK_BANK_LANES: usize = 64;
 
 type FireBatchFn = unsafe extern "C" fn(*mut JitCtx, *const u32, u32);
+type RunTicksFn = unsafe extern "C" fn(*mut JitCtx, u64);
 
 /// Flat ABI context shared between Rust driver and Cranelift native machine code.
 #[repr(C)]
@@ -62,9 +80,10 @@ struct JitCtx {
     tick: u64,
     total_updates: u64,
     slot_d2: u32,
-    _pad: u32,
+    has_pending_promote: u32,
     host: *mut NativeHost,
     chunks: *const usize,
+    chains: *mut DelayChainState,
 }
 
 /// Heap-pinned runtime storage owned by [`NativeTickGraph`] and accessed by
@@ -72,9 +91,18 @@ struct JitCtx {
 struct NativeHost {
     graph: TickGraph,
     wheel_data: Vec<u32>,
+    /// Old `wheel_data` allocations kept alive until the active `tg_run_ticks` /
+    /// `tg_fire_batch` call returns so zero-copy bucket slices can never dangle.
+    retired_wheels: Vec<Vec<u32>>,
     wheel_len: [u32; NUM_BUCKETS],
     prio_mask: [u8; WHEEL_SIZE],
     bucket_cap: usize,
+    inline_limit: usize,
+    cold_chunk_fires: Vec<u32>,
+    chunk_queued_or_compiled: Vec<bool>,
+    pending_promote_chunks: Vec<u32>,
+    lazy_chunks_promoted: usize,
+    hot_chunk_threshold: u32,
 }
 
 impl NativeHost {
@@ -116,7 +144,8 @@ impl NativeHost {
                 new_data[dst..dst + len].copy_from_slice(&self.wheel_data[src..src + len]);
             }
         }
-        self.wheel_data = new_data;
+        let old = std::mem::replace(&mut self.wheel_data, new_data);
+        self.retired_wheels.push(old);
         self.bucket_cap = new_cap;
         ctx.wheel_data = self.wheel_data.as_mut_ptr();
         ctx.bucket_cap = new_cap as u32;
@@ -206,6 +235,16 @@ impl NativeHost {
     }
 
     fn notify_fanout_generic(&mut self, ctx: &mut JitCtx, src: u32, src_on: bool) {
+        self.notify_fanout_generic_ext(ctx, src, src_on, true);
+    }
+
+    fn notify_fanout_generic_ext(
+        &mut self,
+        ctx: &mut JitCtx,
+        src: u32,
+        src_on: bool,
+        shape_changed: bool,
+    ) {
         let s_idx = src as usize;
         let f_start =
             unsafe { self.graph.topo.hot_nodes.get_unchecked(s_idx).fanout_start } as usize;
@@ -218,12 +257,39 @@ impl NativeHost {
             if tag == TAG_LOCK_BANK {
                 self.notify_lock_bank(ctx, dst, src_on);
             } else {
-                self.notify_one_generic(ctx, dst);
+                self.notify_one_generic_ext(ctx, dst, shape_changed);
+            }
+        }
+    }
+
+    fn notify_observer_watchers_generic(&mut self, ctx: &mut JitCtx, src: u32) {
+        let s_idx = src as usize;
+        let f_start =
+            unsafe { self.graph.topo.hot_nodes.get_unchecked(s_idx).fanout_start } as usize;
+        let f_end =
+            unsafe { self.graph.topo.hot_nodes.get_unchecked(s_idx + 1).fanout_start } as usize;
+        for pos in f_start..f_end {
+            let entry = unsafe { *self.graph.topo.fanout_tagged.get_unchecked(pos) };
+            let tag = entry >> TAG_SHIFT;
+            if tag == TAG_LOCK_BANK {
+                continue;
+            }
+            let dst = entry & NODE_ID_MASK;
+            let m = unsafe { self.graph.topo.hot_nodes.get_unchecked(dst as usize).meta };
+            if (m & 7) == KIND_EXT
+                && ((m >> 3) & 7) == EXT_OBSERVER
+                && unsafe { *self.graph.state.get_unchecked(dst as usize) } == 0
+            {
+                self.schedule_flat(ctx, dst, 2, PRIO_NORMAL);
             }
         }
     }
 
     fn notify_one_generic(&mut self, ctx: &mut JitCtx, id: u32) {
+        self.notify_one_generic_ext(ctx, id, true);
+    }
+
+    fn notify_one_generic_ext(&mut self, ctx: &mut JitCtx, id: u32, shape_changed: bool) {
         let idx = id as usize;
         let hn = unsafe { *self.graph.topo.hot_nodes.get_unchecked(idx) };
         let m = hn.meta;
@@ -290,6 +356,7 @@ impl NativeHost {
                         *self.graph.state.get_unchecked_mut(idx) = 15;
                     }
                     ctx.total_updates += 1;
+                    self.notify_fanout_generic(ctx, id, true);
                 } else if !sig && lit && !self.graph.is_scheduled(idx) {
                     self.schedule_flat(ctx, id, 4, PRIO_NORMAL);
                 }
@@ -323,6 +390,63 @@ impl NativeHost {
                     }
                 }
             }
+            KIND_EXT => match (m >> 3) & 7 {
+                EXT_COPPER_BULB => {
+                    let st = unsafe { *self.graph.state.get_unchecked(idx) };
+                    let old_powered = (st & 16) != 0;
+                    let new_powered = self.graph.eval_rear(idx, &hn) > 0;
+                    if new_powered != old_powered {
+                        let old_lit = (st & 15) != 0;
+                        let new_lit = if new_powered { !old_lit } else { old_lit };
+                        unsafe {
+                            *self.graph.state.get_unchecked_mut(idx) =
+                                (if new_lit { 15 } else { 0 }) | (u8::from(new_powered) << 4);
+                        }
+                        ctx.total_updates += 1;
+                        self.notify_fanout_generic(ctx, id, new_lit);
+                    }
+                }
+                EXT_NOTE_BLOCK => {
+                    let old_powered = (unsafe { *self.graph.state.get_unchecked(idx) } & 15) != 0;
+                    let new_powered = self.graph.eval_rear(idx, &hn) > 0;
+                    if new_powered != old_powered {
+                        unsafe {
+                            *self.graph.state.get_unchecked_mut(idx) =
+                                if new_powered { 15 } else { 0 };
+                        }
+                        ctx.total_updates += 1;
+                        self.notify_fanout_generic(ctx, id, new_powered);
+                    }
+                }
+                EXT_TRAPDOOR => {
+                    let old_powered = (unsafe { *self.graph.state.get_unchecked(idx) } & 15) != 0;
+                    let new_powered = self.graph.eval_rear(idx, &hn) > 0;
+                    if new_powered != old_powered {
+                        unsafe {
+                            *self.graph.state.get_unchecked_mut(idx) =
+                                if new_powered { 15 | 16 } else { 0 };
+                        }
+                        ctx.total_updates += 1;
+                        self.notify_fanout_generic(ctx, id, new_powered);
+                    }
+                }
+                EXT_OBSERVER => {
+                    if shape_changed && unsafe { *self.graph.state.get_unchecked(idx) } == 0 {
+                        self.schedule_flat(ctx, id, 2, PRIO_NORMAL);
+                    }
+                }
+                EXT_WIRE_PROBE => {
+                    let old_p = unsafe { *self.graph.state.get_unchecked(idx) } & 15;
+                    let new_p = self.graph.eval_rear(idx, &hn);
+                    if new_p != old_p {
+                        unsafe {
+                            *self.graph.state.get_unchecked_mut(idx) = new_p;
+                        }
+                        self.notify_fanout_generic(ctx, id, new_p > 0);
+                    }
+                }
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -376,7 +500,8 @@ impl NativeHost {
                         *self.graph.state.get_unchecked_mut(idx) = want;
                     }
                     ctx.total_updates += 1;
-                    self.notify_fanout_generic(ctx, id, want > 0);
+                    let powered_changed = (want > 0) != (cur > 0);
+                    self.notify_fanout_generic_ext(ctx, id, want > 0, powered_changed);
                 }
             }
             KIND_LAMP => {
@@ -387,6 +512,7 @@ impl NativeHost {
                         *self.graph.state.get_unchecked_mut(idx) = 0;
                     }
                     ctx.total_updates += 1;
+                    self.notify_fanout_generic(ctx, id, false);
                 }
             }
             KIND_BUTTON => {
@@ -429,7 +555,48 @@ impl NativeHost {
                     self.notify_fanout_generic(ctx, id, next_on);
                 }
             }
+            KIND_EXT => {
+                if ((m >> 3) & 7) == EXT_OBSERVER {
+                    let powered = (unsafe { *self.graph.state.get_unchecked(idx) } & 15) != 0;
+                    if powered {
+                        unsafe {
+                            *self.graph.state.get_unchecked_mut(idx) = 0;
+                        }
+                        ctx.total_updates += 1;
+                        self.notify_fanout_generic(ctx, id, false);
+                    } else {
+                        unsafe {
+                            *self.graph.state.get_unchecked_mut(idx) = 15;
+                        }
+                        ctx.total_updates += 1;
+                        self.notify_observer_watchers_generic(ctx, id);
+                        self.schedule_flat(ctx, id, 2, PRIO_NORMAL);
+                        self.notify_fanout_generic_ext(ctx, id, true, false);
+                    }
+                }
+            }
             _ => {}
+        }
+    }
+
+    #[inline]
+    fn record_cold_fire(&mut self, ctx: &mut JitCtx, id: u32) {
+        let idx = id as usize;
+        if idx < self.inline_limit {
+            return;
+        }
+        let c_idx = (idx - self.inline_limit) >> 8;
+        if c_idx >= self.cold_chunk_fires.len() || self.chunk_queued_or_compiled[c_idx] {
+            return;
+        }
+        let cnt = self.cold_chunk_fires[c_idx].saturating_add(1);
+        self.cold_chunk_fires[c_idx] = cnt;
+        if cnt >= self.hot_chunk_threshold
+            && self.lazy_chunks_promoted + self.pending_promote_chunks.len() < MAX_LAZY_CHUNKS
+        {
+            self.chunk_queued_or_compiled[c_idx] = true;
+            self.pending_promote_chunks.push(c_idx as u32);
+            ctx.has_pending_promote = 1;
         }
     }
 }
@@ -438,6 +605,7 @@ unsafe extern "C" fn host_cold_fire(ctx: *mut JitCtx, id: u32) {
     let ctx_ref = &mut *ctx;
     let host = &mut *ctx_ref.host;
     host.fire_one_generic(ctx_ref, id);
+    host.record_cold_fire(ctx_ref, id);
 }
 
 unsafe extern "C" fn host_cold_notify(ctx: *mut JitCtx, dst: u32) {
@@ -485,11 +653,15 @@ pub struct NativeTickGraph {
     wheel_mask: u32,
     total_updates: u64,
     fire_batch_fn: FireBatchFn,
+    run_ticks_fn: RunTicksFn,
+    /// Fixed-length table covering ALL chunks `inline_limit..n`. Uncompiled cold
+    /// chunks hold `0`; lazily promoted chunks store their native function pointer.
     chunk_fns: Vec<usize>,
-    jit_limit: u32,
+    jit_nodes_compiled: usize,
     code_bytes: usize,
     compile_ms: f64,
     module: Option<JITModule>,
+    extra_modules: Vec<JITModule>,
 }
 
 impl Drop for NativeTickGraph {
@@ -497,6 +669,10 @@ impl Drop for NativeTickGraph {
         if let Some(m) = self.module.take() {
             // SAFETY: all function pointers belong solely to `self` and are never
             // invoked after `drop`.
+            unsafe { m.free_memory() };
+        }
+        for m in self.extra_modules.drain(..) {
+            // SAFETY: same ownership invariant as primary `module`.
             unsafe { m.free_memory() };
         }
     }
@@ -511,47 +687,129 @@ impl TickGraph {
     }
 }
 
+fn new_arena_jit_module() -> Result<JITModule, CompileError> {
+    let mut jit_builder =
+        JITBuilder::with_flags(&[("opt_level", "speed")], default_libcall_names())
+            .map_err(|e| CompileError::Other(e.to_string()))?;
+    // Reserve a single contiguous 16 MiB virtual arena (pages are demand-committed
+    // by the OS so RSS stays tiny) so colocated `Linkage::Local` helper calls
+    // (`X86CallPCRel4` ±2 GiB / `Arm64Call` ±128 MiB) can never overflow even inside
+    // a JVM with fragmented virtual address space on Linux x86_64.
+    if let Ok(arena) = ArenaMemoryProvider::new_with_size(16 << 20) {
+        jit_builder.memory_provider(Box::new(arena));
+    }
+    jit_builder.symbol("host_cold_fire", host_cold_fire as *const u8);
+    jit_builder.symbol("host_cold_notify", host_cold_notify as *const u8);
+    jit_builder.symbol("host_cold_fanout", host_cold_fanout as *const u8);
+    jit_builder.symbol("host_lock_bank", host_lock_bank as *const u8);
+    jit_builder.symbol("host_push_overflow", host_push_overflow as *const u8);
+    Ok(JITModule::new(jit_builder))
+}
+
+fn build_module_imports(
+    module: &mut JITModule,
+    code_bytes: &mut usize,
+) -> Result<(Imports, cranelift_codegen::ir::Signature), CompileError> {
+    let ptr_ty = module.target_config().pointer_type();
+    let sig_void_ptr_u32 = {
+        let mut s = module.make_signature();
+        s.params.push(AbiParam::new(ptr_ty));
+        s.params.push(AbiParam::new(types::I32));
+        s
+    };
+    let sig_void_ptr_u32_u32 = {
+        let mut s = module.make_signature();
+        s.params.push(AbiParam::new(ptr_ty));
+        s.params.push(AbiParam::new(types::I32));
+        s.params.push(AbiParam::new(types::I32));
+        s
+    };
+
+    let cold_fire_id = module
+        .declare_function("host_cold_fire", Linkage::Import, &sig_void_ptr_u32)
+        .map_err(|e| CompileError::Other(e.to_string()))?;
+    let cold_notify_id = module
+        .declare_function("host_cold_notify", Linkage::Import, &sig_void_ptr_u32)
+        .map_err(|e| CompileError::Other(e.to_string()))?;
+    let cold_fanout_id = module
+        .declare_function("host_cold_fanout", Linkage::Import, &sig_void_ptr_u32_u32)
+        .map_err(|e| CompileError::Other(e.to_string()))?;
+    let lock_bank_id = module
+        .declare_function("host_lock_bank", Linkage::Import, &sig_void_ptr_u32_u32)
+        .map_err(|e| CompileError::Other(e.to_string()))?;
+    let overflow_id = module
+        .declare_function("host_push_overflow", Linkage::Import, &sig_void_ptr_u32_u32)
+        .map_err(|e| CompileError::Other(e.to_string()))?;
+
+    let mut ctx_cl = module.make_context();
+    let mut fb_ctx = FunctionBuilderContext::new();
+
+    let mut sched_d2_ids = [cold_fire_id; 4];
+    for (prio, slot) in sched_d2_ids.iter_mut().enumerate() {
+        let name = format!("tg_sched_d2_p{prio}");
+        let fid = module
+            .declare_function(&name, Linkage::Local, &sig_void_ptr_u32)
+            .map_err(|e| CompileError::Other(e.to_string()))?;
+        ctx_cl.func.signature = sig_void_ptr_u32.clone();
+        ctx_cl.func.name = UserFuncName::user(1, prio as u32);
+        compile_sched_d2_helper(
+            module,
+            &mut ctx_cl.func,
+            &mut fb_ctx,
+            ptr_ty,
+            prio,
+            overflow_id,
+        );
+        module
+            .define_function(fid, &mut ctx_cl)
+            .map_err(|e| CompileError::Other(e.to_string()))?;
+        if let Some(comp) = ctx_cl.compiled_code() {
+            *code_bytes += comp.code_buffer().len();
+        }
+        module.clear_context(&mut ctx_cl);
+        *slot = fid;
+    }
+
+    let sched_any_id = module
+        .declare_function("tg_sched_any", Linkage::Local, &sig_void_ptr_u32_u32)
+        .map_err(|e| CompileError::Other(e.to_string()))?;
+    ctx_cl.func.signature = sig_void_ptr_u32_u32;
+    ctx_cl.func.name = UserFuncName::user(1, 4);
+    compile_sched_any_helper(module, &mut ctx_cl.func, &mut fb_ctx, ptr_ty, overflow_id);
+    module
+        .define_function(sched_any_id, &mut ctx_cl)
+        .map_err(|e| CompileError::Other(e.to_string()))?;
+    if let Some(comp) = ctx_cl.compiled_code() {
+        *code_bytes += comp.code_buffer().len();
+    }
+    module.clear_context(&mut ctx_cl);
+
+    let imports = Imports {
+        cold_fire: cold_fire_id,
+        cold_notify: cold_notify_id,
+        cold_fanout: cold_fanout_id,
+        lock_bank: lock_bank_id,
+        sched_d2: sched_d2_ids,
+        sched_any: sched_any_id,
+        chunk_sig: sig_void_ptr_u32.clone(),
+    };
+    Ok((imports, sig_void_ptr_u32))
+}
+
 impl NativeTickGraph {
-    /// Compile a [`TickGraph`] to native host machine code (compiling up to
-    /// `max_jit_nodes` hot gates starting from node ID `0`).
+    /// Compile a [`TickGraph`] to native host machine code (eagerly compiling up
+    /// to `max_jit_nodes` hot gates starting from node ID `0`, and lazily promoting
+    /// any cold 256-gate chunk that crosses [`HOT_CHUNK_THRESHOLD`] fires).
     pub fn compile(mut graph: TickGraph, max_jit_nodes: usize) -> Result<Self, CompileError> {
         graph.reset();
         let t0 = Instant::now();
         let n = graph.node_count();
         let jit_limit = n.min(max_jit_nodes);
         let inline_limit = jit_limit.min(INLINE_LIMIT);
+        let total_chunks = n.saturating_sub(inline_limit).div_ceil(CHUNK_SIZE);
 
-        let mut jit_builder =
-            JITBuilder::with_flags(&[("opt_level", "speed")], default_libcall_names())
-                .map_err(|e| CompileError::Other(e.to_string()))?;
-        // Reserve a single contiguous 16 MiB virtual arena (pages are demand-committed
-        // by the OS so RSS stays tiny) so colocated `Linkage::Local` helper calls
-        // (`X86CallPCRel4` ±2 GiB / `Arm64Call` ±128 MiB) can never overflow even inside
-        // a JVM with fragmented virtual address space on Linux x86_64.
-        if let Ok(arena) = ArenaMemoryProvider::new_with_size(16 << 20) {
-            jit_builder.memory_provider(Box::new(arena));
-        }
-        jit_builder.symbol("host_cold_fire", host_cold_fire as *const u8);
-        jit_builder.symbol("host_cold_notify", host_cold_notify as *const u8);
-        jit_builder.symbol("host_cold_fanout", host_cold_fanout as *const u8);
-        jit_builder.symbol("host_lock_bank", host_lock_bank as *const u8);
-        jit_builder.symbol("host_push_overflow", host_push_overflow as *const u8);
-        let mut module = JITModule::new(jit_builder);
-
+        let mut module = new_arena_jit_module()?;
         let ptr_ty = module.target_config().pointer_type();
-        let sig_void_ptr_u32 = {
-            let mut s = module.make_signature();
-            s.params.push(AbiParam::new(ptr_ty));
-            s.params.push(AbiParam::new(types::I32));
-            s
-        };
-        let sig_void_ptr_u32_u32 = {
-            let mut s = module.make_signature();
-            s.params.push(AbiParam::new(ptr_ty));
-            s.params.push(AbiParam::new(types::I32));
-            s.params.push(AbiParam::new(types::I32));
-            s
-        };
         let sig_fire_batch = {
             let mut s = module.make_signature();
             s.params.push(AbiParam::new(ptr_ty));
@@ -559,86 +817,22 @@ impl NativeTickGraph {
             s.params.push(AbiParam::new(types::I32));
             s
         };
+        let sig_run_ticks = {
+            let mut s = module.make_signature();
+            s.params.push(AbiParam::new(ptr_ty));
+            s.params.push(AbiParam::new(types::I64));
+            s
+        };
 
-        let cold_fire_id = module
-            .declare_function("host_cold_fire", Linkage::Import, &sig_void_ptr_u32)
-            .map_err(|e| CompileError::Other(e.to_string()))?;
-        let cold_notify_id = module
-            .declare_function("host_cold_notify", Linkage::Import, &sig_void_ptr_u32)
-            .map_err(|e| CompileError::Other(e.to_string()))?;
-        let cold_fanout_id = module
-            .declare_function("host_cold_fanout", Linkage::Import, &sig_void_ptr_u32_u32)
-            .map_err(|e| CompileError::Other(e.to_string()))?;
-        let lock_bank_id = module
-            .declare_function("host_lock_bank", Linkage::Import, &sig_void_ptr_u32_u32)
-            .map_err(|e| CompileError::Other(e.to_string()))?;
-        let overflow_id = module
-            .declare_function("host_push_overflow", Linkage::Import, &sig_void_ptr_u32_u32)
-            .map_err(|e| CompileError::Other(e.to_string()))?;
+        let mut code_bytes = 0usize;
+        let (imports, sig_void_ptr_u32) = build_module_imports(&mut module, &mut code_bytes)?;
 
         let mut ctx_cl = module.make_context();
         let mut fb_ctx = FunctionBuilderContext::new();
-        let mut code_bytes = 0usize;
 
-        // 0. Compile 5 ultra-compact shared native scheduling helpers (~250 bytes total!)
-        //    so every gate's fanout edge emits a single 4-byte `bl` instead of 140 bytes!
-        let mut sched_d2_ids = [cold_fire_id; 4];
-        for (prio, slot) in sched_d2_ids.iter_mut().enumerate() {
-            let name = format!("tg_sched_d2_p{prio}");
-            let fid = module
-                .declare_function(&name, Linkage::Local, &sig_void_ptr_u32)
-                .map_err(|e| CompileError::Other(e.to_string()))?;
-            ctx_cl.func.signature = sig_void_ptr_u32.clone();
-            ctx_cl.func.name = UserFuncName::user(1, prio as u32);
-            compile_sched_d2_helper(
-                &mut module,
-                &mut ctx_cl.func,
-                &mut fb_ctx,
-                ptr_ty,
-                prio,
-                overflow_id,
-            );
-            module
-                .define_function(fid, &mut ctx_cl)
-                .map_err(|e| CompileError::Other(e.to_string()))?;
-            if let Some(comp) = ctx_cl.compiled_code() {
-                code_bytes += comp.code_buffer().len();
-            }
-            module.clear_context(&mut ctx_cl);
-            *slot = fid;
-        }
-        let sched_any_id = module
-            .declare_function("tg_sched_any", Linkage::Local, &sig_void_ptr_u32_u32)
-            .map_err(|e| CompileError::Other(e.to_string()))?;
-        ctx_cl.func.signature = sig_void_ptr_u32_u32.clone();
-        ctx_cl.func.name = UserFuncName::user(1, 4);
-        compile_sched_any_helper(
-            &mut module,
-            &mut ctx_cl.func,
-            &mut fb_ctx,
-            ptr_ty,
-            overflow_id,
-        );
-        module
-            .define_function(sched_any_id, &mut ctx_cl)
-            .map_err(|e| CompileError::Other(e.to_string()))?;
-        if let Some(comp) = ctx_cl.compiled_code() {
-            code_bytes += comp.code_buffer().len();
-        }
-        module.clear_context(&mut ctx_cl);
-
-        let imports = Imports {
-            cold_fire: cold_fire_id,
-            cold_notify: cold_notify_id,
-            cold_fanout: cold_fanout_id,
-            lock_bank: lock_bank_id,
-            sched_d2: sched_d2_ids,
-            sched_any: sched_any_id,
-            chunk_sig: sig_void_ptr_u32.clone(),
-        };
-
-        // 1. Compile out-of-line native chunk functions for `inline_limit..jit_limit`.
-        let mut chunk_ids = Vec::new();
+        // 1. Eagerly compile out-of-line native chunk functions for `inline_limit..jit_limit`.
+        let mut chunk_ids: Vec<(usize, FuncId)> = Vec::new();
+        let mut chunk_queued_or_compiled = vec![false; total_chunks];
         let mut start = inline_limit;
         let mut chunk_idx = 0usize;
         while start < jit_limit {
@@ -656,7 +850,6 @@ impl NativeTickGraph {
                 &graph,
                 start,
                 end,
-                jit_limit,
                 ptr_ty,
                 &imports,
             );
@@ -667,12 +860,14 @@ impl NativeTickGraph {
                 code_bytes += comp.code_buffer().len();
             }
             module.clear_context(&mut ctx_cl);
-            chunk_ids.push(fid);
+            chunk_ids.push((chunk_idx, fid));
+            chunk_queued_or_compiled[chunk_idx] = true;
             start = end;
             chunk_idx += 1;
         }
 
-        // 2. Compile main `fire_batch` function with `0..inline_limit` directly inlined!
+        // 2. Compile main `fire_batch` function with `0..inline_limit` directly inlined
+        //    and null-checked indirect dispatch into `chunk_fns` for `inline_limit..n`.
         let fire_batch_id = module
             .declare_function("tg_fire_batch", Linkage::Local, &sig_fire_batch)
             .map_err(|e| CompileError::Other(e.to_string()))?;
@@ -684,12 +879,33 @@ impl NativeTickGraph {
             &mut fb_ctx,
             &graph,
             inline_limit,
-            jit_limit,
+            total_chunks > 0,
             ptr_ty,
             &imports,
         );
         module
             .define_function(fire_batch_id, &mut ctx_cl)
+            .map_err(|e| CompileError::Other(e.to_string()))?;
+        if let Some(comp) = ctx_cl.compiled_code() {
+            code_bytes += comp.code_buffer().len();
+        }
+        module.clear_context(&mut ctx_cl);
+
+        // 3. Compile native outer tick-wheel loop `tg_run_ticks(ctx, target_tick)`.
+        let run_ticks_id = module
+            .declare_function("tg_run_ticks", Linkage::Local, &sig_run_ticks)
+            .map_err(|e| CompileError::Other(e.to_string()))?;
+        ctx_cl.func.signature = sig_run_ticks;
+        ctx_cl.func.name = UserFuncName::user(2, 0);
+        compile_run_ticks_fn(
+            &mut module,
+            &mut ctx_cl.func,
+            &mut fb_ctx,
+            ptr_ty,
+            fire_batch_id,
+        );
+        module
+            .define_function(run_ticks_id, &mut ctx_cl)
             .map_err(|e| CompileError::Other(e.to_string()))?;
         if let Some(comp) = ctx_cl.compiled_code() {
             code_bytes += comp.code_buffer().len();
@@ -702,18 +918,27 @@ impl NativeTickGraph {
 
         let fire_batch_fn: FireBatchFn =
             unsafe { std::mem::transmute(module.get_finalized_function(fire_batch_id)) };
-        let chunk_fns: Vec<usize> = chunk_ids
-            .into_iter()
-            .map(|fid| module.get_finalized_function(fid) as usize)
-            .collect();
+        let run_ticks_fn: RunTicksFn =
+            unsafe { std::mem::transmute(module.get_finalized_function(run_ticks_id)) };
+        let mut chunk_fns = vec![0usize; total_chunks];
+        for (c_idx, fid) in chunk_ids {
+            chunk_fns[c_idx] = module.get_finalized_function(fid) as usize;
+        }
 
         let compile_ms = t0.elapsed().as_secs_f64() * 1e3;
         let host = Box::new(NativeHost {
             graph,
             wheel_data: vec![0u32; NUM_BUCKETS * INIT_BUCKET_CAP],
+            retired_wheels: Vec::new(),
             wheel_len: [0u32; NUM_BUCKETS],
             prio_mask: [0u8; WHEEL_SIZE],
             bucket_cap: INIT_BUCKET_CAP,
+            inline_limit,
+            cold_chunk_fires: vec![0u32; total_chunks],
+            chunk_queued_or_compiled,
+            pending_promote_chunks: Vec::new(),
+            lazy_chunks_promoted: 0,
+            hot_chunk_threshold: HOT_CHUNK_THRESHOLD,
         });
 
         Ok(Self {
@@ -725,16 +950,98 @@ impl NativeTickGraph {
             wheel_mask: 0,
             total_updates: 0,
             fire_batch_fn,
+            run_ticks_fn,
             chunk_fns,
-            jit_limit: jit_limit as u32,
+            jit_nodes_compiled: jit_limit,
             code_bytes,
             compile_ms,
             module: Some(module),
+            extra_modules: Vec::new(),
         })
     }
 
+    /// Lazily compile all warm 256-gate chunks queued in `pending_promote_chunks`
+    /// into one arena-backed `JITModule` and publish their pointers into `chunk_fns`.
+    #[cold]
+    fn promote_hot_chunks(&mut self) {
+        if self.host.pending_promote_chunks.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.host.pending_promote_chunks);
+        let n = self.host.graph.node_count();
+        let inline_limit = self.host.inline_limit;
+
+        let Ok(mut extra) = new_arena_jit_module() else {
+            return;
+        };
+        let ptr_ty = extra.target_config().pointer_type();
+        let mut added_bytes = 0usize;
+        let Ok((imports, sig_void_ptr_u32)) = build_module_imports(&mut extra, &mut added_bytes)
+        else {
+            return;
+        };
+
+        let mut ctx_cl = extra.make_context();
+        let mut fb_ctx = FunctionBuilderContext::new();
+        let mut compiled: Vec<(usize, FuncId, usize)> = Vec::with_capacity(pending.len());
+
+        for c_u32 in pending {
+            let c_idx = c_u32 as usize;
+            if c_idx >= self.chunk_fns.len() || self.chunk_fns[c_idx] != 0 {
+                continue;
+            }
+            let start = inline_limit + c_idx * CHUNK_SIZE;
+            let end = (start + CHUNK_SIZE).min(n);
+            if start >= end {
+                continue;
+            }
+            let name = format!("tg_lazy_chunk_{c_idx}");
+            let Ok(fid) = extra.declare_function(&name, Linkage::Local, &sig_void_ptr_u32) else {
+                continue;
+            };
+            ctx_cl.func.signature = sig_void_ptr_u32.clone();
+            ctx_cl.func.name = UserFuncName::user(3, c_u32);
+            compile_chunk_fn(
+                &mut extra,
+                &mut ctx_cl.func,
+                &mut fb_ctx,
+                &self.host.graph,
+                start,
+                end,
+                ptr_ty,
+                &imports,
+            );
+            if extra.define_function(fid, &mut ctx_cl).is_err() {
+                extra.clear_context(&mut ctx_cl);
+                continue;
+            }
+            if let Some(comp) = ctx_cl.compiled_code() {
+                added_bytes += comp.code_buffer().len();
+            }
+            extra.clear_context(&mut ctx_cl);
+            compiled.push((c_idx, fid, end - start));
+        }
+
+        if compiled.is_empty() || extra.finalize_definitions().is_err() {
+            unsafe { extra.free_memory() };
+            return;
+        }
+        for (c_idx, fid, count) in compiled {
+            self.chunk_fns[c_idx] = extra.get_finalized_function(fid) as usize;
+            self.jit_nodes_compiled += count;
+            self.host.lazy_chunks_promoted += 1;
+        }
+        self.code_bytes += added_bytes;
+        self.extra_modules.push(extra);
+    }
+
     pub fn jit_node_count(&self) -> usize {
-        self.jit_limit as usize
+        self.jit_nodes_compiled
+    }
+
+    /// Number of cold 256-gate chunks lazily promoted into native machine code at runtime.
+    pub fn lazy_promoted_chunks(&self) -> usize {
+        self.host.lazy_chunks_promoted
     }
 
     pub fn code_bytes(&self) -> usize {
@@ -832,10 +1139,12 @@ impl NativeTickGraph {
         self.host.graph.reset();
         self.host.wheel_len.fill(0);
         self.host.prio_mask.fill(0);
+        self.host.retired_wheels.clear();
     }
 
     pub(crate) fn enable_fired_tracking(&mut self) {
         self.track_fired = true;
+        self.host.hot_chunk_threshold = HOT_CHUNK_THRESHOLD_HYBRID;
     }
 
     pub(crate) fn take_fired_nodes(&mut self, out: &mut Vec<u32>) {
@@ -856,9 +1165,10 @@ impl NativeTickGraph {
             tick: self.tick,
             total_updates: self.total_updates,
             slot_d2: ((self.tick + 2) as u32) & (WHEEL_MASK as u32),
-            _pad: 0,
+            has_pending_promote: u32::from(!self.host.pending_promote_chunks.is_empty()),
             host: host_ptr,
             chunks: self.chunk_fns.as_ptr(),
+            chains: self.host.graph.chains.as_mut_ptr(),
         }
     }
 
@@ -897,6 +1207,7 @@ impl NativeTickGraph {
         };
         self.wheel_mask = ctx.wheel_mask;
         self.total_updates = ctx.total_updates;
+        self.host.retired_wheels.clear();
         if res.is_ok() && self.track_fired {
             self.fired_nodes.push(id);
         }
@@ -929,11 +1240,12 @@ impl NativeTickGraph {
         host.notify_fanout_generic(&mut ctx, id, next > 0);
         self.wheel_mask = ctx.wheel_mask;
         self.total_updates = ctx.total_updates;
+        self.host.retired_wheels.clear();
         true
     }
 
     #[inline(always)]
-    fn fire_slot(&mut self, slot_idx: usize) {
+    fn fire_slot_tracked(&mut self, slot_idx: usize) {
         let mut pmask = unsafe { *self.host.prio_mask.get_unchecked(slot_idx) };
         unsafe {
             *self.host.prio_mask.get_unchecked_mut(slot_idx) = 0;
@@ -967,6 +1279,10 @@ impl NativeTickGraph {
         }
         self.wheel_mask = ctx.wheel_mask;
         self.total_updates = ctx.total_updates;
+        self.host.retired_wheels.clear();
+        if !self.host.pending_promote_chunks.is_empty() {
+            self.promote_hot_chunks();
+        }
     }
 
     #[inline]
@@ -1026,40 +1342,88 @@ impl NativeTickGraph {
         }
         self.wheel_mask = ctx.wheel_mask;
         self.total_updates = ctx.total_updates;
+        self.host.retired_wheels.clear();
+        if !self.host.pending_promote_chunks.is_empty() {
+            self.promote_hot_chunks();
+        }
     }
 
     pub fn run(&mut self, ticks: u64) {
         let target = self.tick + ticks;
+        if self.track_fired {
+            while self.tick < target {
+                if self.wheel_mask == 0 {
+                    self.tick = target;
+                    break;
+                }
+                let next_slot = ((self.tick + 1) as u32) & (WHEEL_MASK as u32);
+                let skip = self.wheel_mask.rotate_right(next_slot).trailing_zeros() as u64;
+                let due_tick = self.tick + 1 + skip;
+                if due_tick > target {
+                    self.tick = target;
+                    break;
+                }
+                self.tick = due_tick;
+                self.fire_slot_tracked((due_tick as usize) & WHEEL_MASK);
+            }
+            return;
+        }
+        let run_fn = self.run_ticks_fn;
         while self.tick < target {
             if self.wheel_mask == 0 {
                 self.tick = target;
                 break;
             }
-            let next_slot = ((self.tick + 1) as u32) & (WHEEL_MASK as u32);
-            let skip = self.wheel_mask.rotate_right(next_slot).trailing_zeros() as u64;
-            let due_tick = self.tick + 1 + skip;
-            if due_tick > target {
-                self.tick = target;
-                break;
+            if !self.host.pending_promote_chunks.is_empty() {
+                self.promote_hot_chunks();
             }
-            self.tick = due_tick;
-            self.fire_slot((due_tick as usize) & WHEEL_MASK);
+            let mut ctx = self.make_ctx();
+            unsafe {
+                run_fn(&mut ctx, target);
+            }
+            self.tick = ctx.tick;
+            self.wheel_mask = ctx.wheel_mask;
+            self.total_updates = ctx.total_updates;
+            self.host.retired_wheels.clear();
+            if !self.host.pending_promote_chunks.is_empty() {
+                self.promote_hot_chunks();
+            }
         }
     }
 
     pub fn run_until_quiescent(&mut self, max_ticks: u64) -> u64 {
         let start = self.tick;
         let target = start + max_ticks;
-        while self.tick < target && self.wheel_mask != 0 {
-            let next_slot = ((self.tick + 1) as u32) & (WHEEL_MASK as u32);
-            let skip = self.wheel_mask.rotate_right(next_slot).trailing_zeros() as u64;
-            let due_tick = self.tick + 1 + skip;
-            if due_tick > target {
-                self.tick = target;
-                break;
+        if self.track_fired {
+            while self.tick < target && self.wheel_mask != 0 {
+                let next_slot = ((self.tick + 1) as u32) & (WHEEL_MASK as u32);
+                let skip = self.wheel_mask.rotate_right(next_slot).trailing_zeros() as u64;
+                let due_tick = self.tick + 1 + skip;
+                if due_tick > target {
+                    self.tick = target;
+                    break;
+                }
+                self.tick = due_tick;
+                self.fire_slot_tracked((due_tick as usize) & WHEEL_MASK);
             }
-            self.tick = due_tick;
-            self.fire_slot((due_tick as usize) & WHEEL_MASK);
+            return self.tick - start;
+        }
+        let run_fn = self.run_ticks_fn;
+        while self.tick < target && self.wheel_mask != 0 {
+            if !self.host.pending_promote_chunks.is_empty() {
+                self.promote_hot_chunks();
+            }
+            let mut ctx = self.make_ctx();
+            unsafe {
+                run_fn(&mut ctx, target);
+            }
+            self.tick = ctx.tick;
+            self.wheel_mask = ctx.wheel_mask;
+            self.total_updates = ctx.total_updates;
+            self.host.retired_wheels.clear();
+            if !self.host.pending_promote_chunks.is_empty() {
+                self.promote_hot_chunks();
+            }
         }
         self.tick - start
     }
@@ -1120,7 +1484,17 @@ fn compile_sched_d2_helper(
     } else {
         b.ins().bor_imm(slot_shl2, prio as i64)
     };
-    emit_flat_push_helper(&mut b, ptr_ty, ctx, dst, slot, bucket, prio as i64, overflow_ref, ret_blk);
+    emit_flat_push_helper(
+        &mut b,
+        ptr_ty,
+        ctx,
+        dst,
+        slot,
+        bucket,
+        prio as i64,
+        overflow_ref,
+        ret_blk,
+    );
 
     b.switch_to_block(ret_blk);
     b.seal_block(ret_blk);
@@ -1208,10 +1582,11 @@ fn compile_sched_any_helper(
     let wdata = b
         .ins()
         .load(ptr_ty, flags, ctx, offset_of!(JitCtx, wheel_data) as i32);
-    let base_idx = b.ins().imul(bucket, cap);
-    let elem_idx = b.ins().iadd(base_idx, cur_len);
-    let elem_ext = b.ins().uextend(ptr_ty, elem_idx);
-    let elem_off = b.ins().ishl_imm(elem_ext, 2);
+    let cap_ext = b.ins().uextend(ptr_ty, cap);
+    let base_idx = b.ins().imul(b_ext, cap_ext);
+    let cur_ext = b.ins().uextend(ptr_ty, cur_len);
+    let elem_idx = b.ins().iadd(base_idx, cur_ext);
+    let elem_off = b.ins().ishl_imm(elem_idx, 2);
     let dst_addr = b.ins().iadd(wdata, elem_off);
     b.ins().store(flags, dst, dst_addr, 0);
 
@@ -1284,10 +1659,11 @@ fn emit_flat_push_helper(
     let wdata = b
         .ins()
         .load(ptr_ty, flags, ctx, offset_of!(JitCtx, wheel_data) as i32);
-    let base_idx = b.ins().imul(bucket, cap);
-    let elem_idx = b.ins().iadd(base_idx, cur_len);
-    let elem_ext = b.ins().uextend(ptr_ty, elem_idx);
-    let elem_off = b.ins().ishl_imm(elem_ext, 2);
+    let cap_ext = b.ins().uextend(ptr_ty, cap);
+    let base_idx = b.ins().imul(b_ext, cap_ext);
+    let cur_ext = b.ins().uextend(ptr_ty, cur_len);
+    let elem_idx = b.ins().iadd(base_idx, cur_ext);
+    let elem_off = b.ins().ishl_imm(elem_idx, 2);
     let dst_addr = b.ins().iadd(wdata, elem_off);
     b.ins().store(flags, dst, dst_addr, 0);
 
@@ -1316,6 +1692,178 @@ fn emit_flat_push_helper(
     b.ins().jump(ret_blk, &[]);
 }
 
+/// Native Cranelift outer tick-wheel loop `tg_run_ticks(ctx, target_tick)`:
+/// skips empty slots via `rotr` + `ctz`, drains priority buckets directly from
+/// `wheel_data` without copying (safe across `grow_wheel` via `retired_wheels`),
+/// and calls `tg_fire_batch` with zero Rust FFI transitions per tick.
+fn compile_run_ticks_fn(
+    module: &mut JITModule,
+    func: &mut cranelift_codegen::ir::Function,
+    fb_ctx: &mut FunctionBuilderContext,
+    ptr_ty: types::Type,
+    fire_batch_id: FuncId,
+) {
+    let fire_batch_ref = module.declare_func_in_func(fire_batch_id, func);
+    let mut b = FunctionBuilder::new(func, fb_ctx);
+    let entry = b.create_block();
+    b.append_block_params_for_function_params(entry);
+    b.switch_to_block(entry);
+    b.seal_block(entry);
+
+    let ctx = b.block_params(entry)[0];
+    let target = b.block_params(entry)[1];
+    let flags = MemFlags::trusted();
+
+    let wlen_ptr = b
+        .ins()
+        .load(ptr_ty, flags, ctx, offset_of!(JitCtx, wheel_len) as i32);
+    let pmask_ptr = b
+        .ins()
+        .load(ptr_ty, flags, ctx, offset_of!(JitCtx, prio_mask) as i32);
+    let zero32 = b.ins().iconst(types::I32, 0);
+    let one32 = b.ins().iconst(types::I32, 1);
+
+    let tick_var = b.declare_var(types::I64);
+    let init_tick = b
+        .ins()
+        .load(types::I64, flags, ctx, offset_of!(JitCtx, tick) as i32);
+    b.def_var(tick_var, init_tick);
+
+    let outer_hdr = b.create_block();
+    let check_wm = b.create_block();
+    let skip_blk = b.create_block();
+    let clamp_exit = b.create_block();
+    let fire_slot_blk = b.create_block();
+    let prio_hdr = b.create_block();
+    let prio_body = b.create_block();
+    let prio_call = b.create_block();
+    let prio_next = b.create_block();
+    let after_slot = b.create_block();
+    let exit_blk = b.create_block();
+
+    b.ins().jump(outer_hdr, &[]);
+
+    b.switch_to_block(outer_hdr);
+    let cur_tick = b.use_var(tick_var);
+    let not_done = b.ins().icmp(IntCC::UnsignedLessThan, cur_tick, target);
+    b.ins().brif(not_done, check_wm, &[], exit_blk, &[]);
+
+    b.switch_to_block(check_wm);
+    let wm = b
+        .ins()
+        .load(types::I32, flags, ctx, offset_of!(JitCtx, wheel_mask) as i32);
+    let wm_nz = b.ins().icmp_imm(IntCC::NotEqual, wm, 0);
+    b.ins().brif(wm_nz, skip_blk, &[], exit_blk, &[]);
+
+    b.switch_to_block(skip_blk);
+    b.seal_block(skip_blk);
+    let tick_p1 = b.ins().iadd_imm(cur_tick, 1);
+    let next_slot64 = b.ins().band_imm(tick_p1, WHEEL_MASK as i64);
+    let next_slot32 = b.ins().ireduce(types::I32, next_slot64);
+    let rot = b.ins().rotr(wm, next_slot32);
+    let skip32 = b.ins().ctz(rot);
+    let skip64 = b.ins().uextend(types::I64, skip32);
+    let due_tick = b.ins().iadd(tick_p1, skip64);
+    let past_target = b.ins().icmp(IntCC::UnsignedGreaterThan, due_tick, target);
+    b.ins().brif(past_target, clamp_exit, &[], fire_slot_blk, &[]);
+
+    b.switch_to_block(clamp_exit);
+    b.seal_block(clamp_exit);
+    b.ins()
+        .store(flags, target, ctx, offset_of!(JitCtx, tick) as i32);
+    b.ins().jump(exit_blk, &[]);
+
+    b.switch_to_block(fire_slot_blk);
+    b.seal_block(fire_slot_blk);
+    b.def_var(tick_var, due_tick);
+    b.ins()
+        .store(flags, due_tick, ctx, offset_of!(JitCtx, tick) as i32);
+    let due_p2 = b.ins().iadd_imm(due_tick, 2);
+    let slot_d2_64 = b.ins().band_imm(due_p2, WHEEL_MASK as i64);
+    let slot_d2 = b.ins().ireduce(types::I32, slot_d2_64);
+    b.ins()
+        .store(flags, slot_d2, ctx, offset_of!(JitCtx, slot_d2) as i32);
+
+    let slot64 = b.ins().band_imm(due_tick, WHEEL_MASK as i64);
+    let slot32 = b.ins().ireduce(types::I32, slot64);
+    let slot_ext = b.ins().uextend(ptr_ty, slot32);
+    let pm_addr = b.ins().iadd(pmask_ptr, slot_ext);
+    let pm_init = b.ins().uload8(types::I32, flags, pm_addr, 0);
+    b.ins().istore8(flags, zero32, pm_addr, 0);
+
+    let s_bit = b.ins().ishl(one32, slot32);
+    let inv_s_bit = b.ins().bnot(s_bit);
+    let wm_cleared = b.ins().band(wm, inv_s_bit);
+    b.ins()
+        .store(flags, wm_cleared, ctx, offset_of!(JitCtx, wheel_mask) as i32);
+
+    let pm_var = b.declare_var(types::I32);
+    b.def_var(pm_var, pm_init);
+    let slot_shl2 = b.ins().ishl_imm(slot32, 2);
+    b.ins().jump(prio_hdr, &[]);
+
+    b.switch_to_block(prio_hdr);
+    let pm_cur = b.use_var(pm_var);
+    let pm_nz = b.ins().icmp_imm(IntCC::NotEqual, pm_cur, 0);
+    b.ins().brif(pm_nz, prio_body, &[], after_slot, &[]);
+
+    b.switch_to_block(prio_body);
+    let prio = b.ins().ctz(pm_cur);
+    let pm_m1 = b.ins().iadd_imm(pm_cur, -1);
+    let pm_rem = b.ins().band(pm_cur, pm_m1);
+    b.def_var(pm_var, pm_rem);
+
+    let bucket = b.ins().bor(slot_shl2, prio);
+    let b_ext = b.ins().uextend(ptr_ty, bucket);
+    let b_off4 = b.ins().ishl_imm(b_ext, 2);
+    let len_addr = b.ins().iadd(wlen_ptr, b_off4);
+    let len = b.ins().load(types::I32, flags, len_addr, 0);
+    b.ins().store(flags, zero32, len_addr, 0);
+    let len_nz = b.ins().icmp_imm(IntCC::NotEqual, len, 0);
+    b.ins().brif(len_nz, prio_call, &[], prio_next, &[]);
+
+    b.switch_to_block(prio_call);
+    b.seal_block(prio_call);
+    let wdata = b
+        .ins()
+        .load(ptr_ty, flags, ctx, offset_of!(JitCtx, wheel_data) as i32);
+    let cap = b
+        .ins()
+        .load(types::I32, flags, ctx, offset_of!(JitCtx, bucket_cap) as i32);
+    let cap_ext = b.ins().uextend(ptr_ty, cap);
+    let base_idx = b.ins().imul(b_ext, cap_ext);
+    let base_off = b.ins().ishl_imm(base_idx, 2);
+    let due_ptr = b.ins().iadd(wdata, base_off);
+    b.ins().call(fire_batch_ref, &[ctx, due_ptr, len]);
+    b.ins().jump(prio_next, &[]);
+
+    b.switch_to_block(prio_next);
+    b.seal_block(prio_next);
+    b.ins().jump(prio_hdr, &[]);
+
+    b.seal_block(prio_body);
+    b.seal_block(prio_hdr);
+
+    b.switch_to_block(after_slot);
+    b.seal_block(after_slot);
+    let pend = b.ins().load(
+        types::I32,
+        flags,
+        ctx,
+        offset_of!(JitCtx, has_pending_promote) as i32,
+    );
+    let has_pend = b.ins().icmp_imm(IntCC::NotEqual, pend, 0);
+    b.ins().brif(has_pend, exit_blk, &[], outer_hdr, &[]);
+
+    b.seal_block(check_wm);
+    b.seal_block(outer_hdr);
+
+    b.switch_to_block(exit_blk);
+    b.seal_block(exit_blk);
+    b.ins().return_(&[]);
+    b.finalize();
+}
+
 struct Imports {
     cold_fire: FuncId,
     cold_notify: FuncId,
@@ -1342,6 +1890,7 @@ struct Regs {
     ctx: Value,
     state: Value,
     sched: Value,
+    ptr_ty: types::Type,
 }
 
 impl Regs {
@@ -1353,7 +1902,12 @@ impl Regs {
         let sched = b
             .ins()
             .load(ptr_ty, flags, ctx, offset_of!(JitCtx, scheduled) as i32);
-        Self { ctx, state, sched }
+        Self {
+            ctx,
+            state,
+            sched,
+            ptr_ty,
+        }
     }
 
     #[inline]
@@ -1396,7 +1950,7 @@ fn compile_fire_batch_fn(
     fb_ctx: &mut FunctionBuilderContext,
     graph: &TickGraph,
     inline_limit: usize,
-    jit_limit: usize,
+    has_chunks: bool,
     ptr_ty: types::Type,
     imports: &Imports,
 ) {
@@ -1469,15 +2023,7 @@ fn compile_fire_batch_fn(
         for (gate_id, &blk) in targets.iter().enumerate() {
             b.switch_to_block(blk);
             b.seal_block(blk);
-            emit_gate_fire(
-                &mut b,
-                &regs,
-                &refs,
-                graph,
-                gate_id as u32,
-                jit_limit,
-                loop_next,
-            );
+            emit_gate_fire(&mut b, &regs, &refs, graph, gate_id as u32, loop_next);
         }
     } else {
         b.ins().jump(out_of_inline, &[]);
@@ -1485,21 +2031,20 @@ fn compile_fire_batch_fn(
 
     b.switch_to_block(out_of_inline);
     b.seal_block(out_of_inline);
-    if jit_limit > inline_limit {
+    if has_chunks {
         let chunk_blk = b.create_block();
         let cold_blk = b.create_block();
-        let jit_lim_v = b.ins().iconst(types::I32, jit_limit as i64);
-        let in_chunks = b.ins().icmp(IntCC::UnsignedLessThan, id, jit_lim_v);
-        b.ins().brif(in_chunks, chunk_blk, &[], cold_blk, &[]);
-
-        b.switch_to_block(chunk_blk);
-        b.seal_block(chunk_blk);
         let rel = b.ins().iadd_imm(id, -(inline_limit as i64));
         let c_idx32 = b.ins().ushr_imm(rel, 8);
         let c_idx = b.ins().uextend(ptr_ty, c_idx32);
         let c_off = b.ins().ishl_imm(c_idx, 3);
         let fn_addr = b.ins().iadd(chunks_ptr, c_off);
         let fn_ptr = b.ins().load(ptr_ty, flags, fn_addr, 0);
+        let has_fn = b.ins().icmp_imm(IntCC::NotEqual, fn_ptr, 0);
+        b.ins().brif(has_fn, chunk_blk, &[], cold_blk, &[]);
+
+        b.switch_to_block(chunk_blk);
+        b.seal_block(chunk_blk);
         b.ins()
             .call_indirect(refs.chunk_sig_ref, fn_ptr, &[ctx, id]);
         b.ins().jump(loop_next, &[]);
@@ -1536,7 +2081,6 @@ fn compile_chunk_fn(
     graph: &TickGraph,
     start: usize,
     end: usize,
-    jit_limit: usize,
     ptr_ty: types::Type,
     imports: &Imports,
 ) {
@@ -1569,15 +2113,7 @@ fn compile_chunk_fn(
     for (offset, &blk) in targets.iter().enumerate() {
         b.switch_to_block(blk);
         b.seal_block(blk);
-        emit_gate_fire(
-            &mut b,
-            &regs,
-            &refs,
-            graph,
-            (start + offset) as u32,
-            jit_limit,
-            exit_blk,
-        );
+        emit_gate_fire(&mut b, &regs, &refs, graph, (start + offset) as u32, exit_blk);
     }
 
     b.switch_to_block(exit_blk);
@@ -1587,16 +2123,22 @@ fn compile_chunk_fn(
 }
 
 // ---------------------------------------------------------------------------
-// Compact per-gate native IR emission helpers (~16-24 bytes per fanout edge!)
+// Compact per-gate native IR emission helpers
 // ---------------------------------------------------------------------------
 
 #[inline]
 fn is_digital_edge(graph: &TickGraph, e: TickEdge) -> bool {
     e.loss == 0
-        || !matches!(
-            graph.topo.nodes[e.src as usize].kind,
-            TickNodeKind::Comparator { .. }
-        )
+        || (!graph
+            .topo
+            .external_nodes
+            .get(e.src as usize)
+            .copied()
+            .unwrap_or(false)
+            && !matches!(
+                graph.topo.nodes[e.src as usize].kind,
+                TickNodeKind::Comparator { .. } | TickNodeKind::WireProbe
+            ))
 }
 
 #[inline]
@@ -1609,6 +2151,13 @@ fn load_state_byte(b: &mut FunctionBuilder, regs: &Regs, node_id: u32) -> Value 
 fn store_state_byte(b: &mut FunctionBuilder, regs: &Regs, node_id: u32, val: Value) {
     b.ins()
         .istore8(MemFlags::trusted(), val, regs.state, node_id as i32);
+}
+
+#[inline]
+fn unaligned_notrap() -> MemFlags {
+    let mut f = MemFlags::new();
+    f.set_notrap();
+    f
 }
 
 #[inline]
@@ -1677,12 +2226,28 @@ fn emit_eval_analog(
     const_floor: u8,
     edges: &[TickEdge],
 ) -> Value {
-    let mut acc = b.ins().iconst(types::I32, i64::from(const_floor));
     if const_floor == 15 || edges.is_empty() {
-        return acc;
+        return b.ins().iconst(types::I32, i64::from(const_floor));
     }
     let zero = b.ins().iconst(types::I32, 0);
-    for &e in edges {
+    let mut acc = if const_floor == 0 {
+        let e0 = edges[0];
+        let v = load_state_byte(b, regs, e0.src);
+        let out = b.ins().band_imm(v, 15);
+        if e0.loss == 0 {
+            out
+        } else {
+            let gt = b
+                .ins()
+                .icmp_imm(IntCC::UnsignedGreaterThan, out, i64::from(e0.loss));
+            let diff = b.ins().iadd_imm(out, -i64::from(e0.loss));
+            b.ins().select(gt, diff, zero)
+        }
+    } else {
+        b.ins().iconst(types::I32, i64::from(const_floor))
+    };
+    let rest = if const_floor == 0 { &edges[1..] } else { edges };
+    for &e in rest {
         let v = load_state_byte(b, regs, e.src);
         let out = b.ins().band_imm(v, 15);
         let sig = if e.loss == 0 {
@@ -1772,6 +2337,356 @@ fn emit_if_not_scheduled(
     b.seal_block(skip_blk);
 }
 
+/// Emit inline Cranelift `I8X16` SIMD LockBank broadcast (zero `host_lock_bank` C-ABI call!).
+fn emit_lock_bank_inline(
+    b: &mut FunctionBuilder,
+    regs: &Regs,
+    refs: &FuncRefs,
+    graph: &TickGraph,
+    bank_id: u32,
+    locked: bool,
+) {
+    let bank = graph.topo.lock_banks[bank_id as usize];
+    let base = bank.base as usize;
+    let len = bank.len as usize;
+    if len > MAX_INLINE_LOCK_BANK_LANES {
+        let bid_v = b.ins().iconst(types::I32, i64::from(bank_id));
+        let on_v = b.ins().iconst(types::I32, i64::from(u8::from(locked)));
+        b.ins().call(refs.lock_bank, &[regs.ctx, bid_v, on_v]);
+        return;
+    }
+
+    let unaligned = unaligned_notrap();
+    let trusted = MemFlags::trusted();
+
+    if locked {
+        let mut off = 0usize;
+        if len >= 16 {
+            let c16 = b.ins().iconst(types::I8, 16);
+            let v16 = b.ins().splat(types::I8X16, c16);
+            while off + 16 <= len {
+                let disp = (base + off) as i32;
+                let v = b.ins().load(types::I8X16, unaligned, regs.state, disp);
+                let v_or = b.ins().bor(v, v16);
+                b.ins().store(unaligned, v_or, regs.state, disp);
+                off += 16;
+            }
+        }
+        while off + 8 <= len {
+            let disp = (base + off) as i32;
+            let v = b.ins().load(types::I64, unaligned, regs.state, disp);
+            let c = b.ins().iconst(types::I64, 0x1010_1010_1010_1010u64 as i64);
+            let v_or = b.ins().bor(v, c);
+            b.ins().store(unaligned, v_or, regs.state, disp);
+            off += 8;
+        }
+        while off + 4 <= len {
+            let disp = (base + off) as i32;
+            let v = b.ins().load(types::I32, unaligned, regs.state, disp);
+            let c = b.ins().iconst(types::I32, 0x1010_1010u32 as i64);
+            let v_or = b.ins().bor(v, c);
+            b.ins().store(unaligned, v_or, regs.state, disp);
+            off += 4;
+        }
+        while off < len {
+            let disp = (base + off) as i32;
+            let v = b.ins().uload8(types::I32, trusted, regs.state, disp);
+            let v_or = b.ins().bor_imm(v, 16);
+            b.ins().istore8(trusted, v_or, regs.state, disp);
+            off += 1;
+        }
+        return;
+    }
+
+    // Unlocking: clear bit 4 across `base..base+len`, diff against rear inputs in
+    // 16-lane `I8X16` SIMD chunks (`vhigh_bits` + `ctz` bit-scan), and schedule changes!
+    let rears_start = bank.rears_start as usize;
+    let delay = bank.delay;
+    let prioritize = bank.prioritize;
+    let mut off = 0usize;
+
+    if len >= 16 {
+        let c15 = b.ins().iconst(types::I8, 15);
+        let v15 = b.ins().splat(types::I8X16, c15);
+        let c0 = b.ins().iconst(types::I8, 0);
+        let vzero = b.ins().splat(types::I8X16, c0);
+        let prio_vh = b.ins().iconst(types::I32, PRIO_VERY_HIGH as i64);
+        let prio_h = b.ins().iconst(types::I32, PRIO_HIGH as i64);
+
+        while off + 16 <= len {
+            let st_base = base + off;
+            let v_cur_raw = b
+                .ins()
+                .load(types::I8X16, unaligned, regs.state, st_base as i32);
+            let v_cur = b.ins().band(v_cur_raw, v15);
+            b.ins().store(unaligned, v_cur, regs.state, st_base as i32);
+
+            let v_rear_raw = if bank.rear_contiguous {
+                let r_base = bank.rear_base as usize + off;
+                b.ins()
+                    .load(types::I8X16, unaligned, regs.state, r_base as i32)
+            } else {
+                let mut acc = vzero;
+                for k in 0..16 {
+                    let r_id = graph.topo.lock_bank_rears[rears_start + off + k];
+                    let rv = b.ins().load(types::I8, trusted, regs.state, r_id as i32);
+                    acc = b.ins().insertlane(acc, rv, k as u8);
+                }
+                acc
+            };
+            let v_rear = b.ins().band(v_rear_raw, v15);
+            let cur_z = b.ins().icmp(IntCC::Equal, v_cur, vzero);
+            let rear_z = b.ins().icmp(IntCC::Equal, v_rear, vzero);
+            let diff = b.ins().bxor(cur_z, rear_z);
+            let mask = b.ins().vhigh_bits(types::I32, diff);
+            let any_diff = b.ins().icmp_imm(IntCC::NotEqual, mask, 0);
+
+            let loop_hdr = b.create_block();
+            let loop_body = b.create_block();
+            let done_chunk = b.create_block();
+            let m_var = b.declare_var(types::I32);
+            b.def_var(m_var, mask);
+            b.ins().brif(any_diff, loop_hdr, &[], done_chunk, &[]);
+
+            b.switch_to_block(loop_hdr);
+            let m_cur = b.use_var(m_var);
+            let m_nz = b.ins().icmp_imm(IntCC::NotEqual, m_cur, 0);
+            b.ins().brif(m_nz, loop_body, &[], done_chunk, &[]);
+
+            b.switch_to_block(loop_body);
+            let lane = b.ins().ctz(m_cur);
+            let m_m1 = b.ins().iadd_imm(m_cur, -1);
+            let m_rem = b.ins().band(m_cur, m_m1);
+            b.def_var(m_var, m_rem);
+
+            let d_idx = b.ins().iadd_imm(lane, st_base as i64);
+            if prioritize {
+                if delay == 2 {
+                    b.ins()
+                        .call(refs.sched_d2[PRIO_EXTREMELY_HIGH], &[regs.ctx, d_idx]);
+                } else {
+                    let packed = b.ins().iconst(
+                        types::I32,
+                        (i64::from(delay) << 2) | (PRIO_EXTREMELY_HIGH as i64),
+                    );
+                    b.ins().call(refs.sched_any, &[regs.ctx, d_idx, packed]);
+                }
+            } else {
+                let d_ext = b.ins().uextend(regs.ptr_ty, d_idx);
+                let st_addr = b.ins().iadd(regs.state, d_ext);
+                let cur_b = b.ins().uload8(types::I32, trusted, st_addr, 0);
+                let cur_on = b.ins().icmp_imm(IntCC::NotEqual, cur_b, 0);
+                let prio = b.ins().select(cur_on, prio_vh, prio_h);
+                let packed = b.ins().bor_imm(prio, i64::from(delay) << 2);
+                b.ins().call(refs.sched_any, &[regs.ctx, d_idx, packed]);
+            }
+            b.ins().jump(loop_hdr, &[]);
+
+            b.seal_block(loop_body);
+            b.seal_block(loop_hdr);
+            b.switch_to_block(done_chunk);
+            b.seal_block(done_chunk);
+
+            off += 16;
+        }
+    }
+
+    // Scalar inline tail for remaining `< 16` lanes.
+    while off < len {
+        let d_id = (base + off) as u32;
+        let r_id = if bank.rear_contiguous {
+            bank.rear_base + off as u32
+        } else {
+            graph.topo.lock_bank_rears[rears_start + off]
+        };
+        let st = load_state_byte(b, regs, d_id);
+        let cur_out = b.ins().band_imm(st, 15);
+        store_state_byte(b, regs, d_id, cur_out);
+
+        let r_st = load_state_byte(b, regs, r_id);
+        let r_out = b.ins().band_imm(r_st, 15);
+        let cur_on = b.ins().icmp_imm(IntCC::NotEqual, cur_out, 0);
+        let r_on = b.ins().icmp_imm(IntCC::NotEqual, r_out, 0);
+        let diff = b.ins().icmp(IntCC::NotEqual, cur_on, r_on);
+
+        let s_blk = b.create_block();
+        let next_blk = b.create_block();
+        b.ins().brif(diff, s_blk, &[], next_blk, &[]);
+        b.switch_to_block(s_blk);
+        b.seal_block(s_blk);
+        if prioritize {
+            emit_schedule_call(b, regs, refs, d_id, delay, PRIO_EXTREMELY_HIGH);
+            b.ins().jump(next_blk, &[]);
+        } else {
+            let off_blk = b.create_block();
+            let on_blk = b.create_block();
+            b.ins().brif(cur_on, off_blk, &[], on_blk, &[]);
+            b.switch_to_block(off_blk);
+            b.seal_block(off_blk);
+            emit_schedule_call(b, regs, refs, d_id, delay, PRIO_VERY_HIGH);
+            b.ins().jump(next_blk, &[]);
+            b.switch_to_block(on_blk);
+            b.seal_block(on_blk);
+            emit_schedule_call(b, regs, refs, d_id, delay, PRIO_HIGH);
+            b.ins().jump(next_blk, &[]);
+        }
+        b.switch_to_block(next_blk);
+        b.seal_block(next_blk);
+        off += 1;
+    }
+}
+
+/// Emit inline Cranelift IR for notifying a collapsed [`TickNodeKind::DelayChain`].
+#[allow(clippy::too_many_arguments)]
+fn emit_delay_chain_notify(
+    b: &mut FunctionBuilder,
+    regs: &Regs,
+    refs: &FuncRefs,
+    graph: &TickGraph,
+    dst: u32,
+    src_on: bool,
+    total_delay: u8,
+    prioritize: bool,
+    invert: bool,
+    tail_is_torch: bool,
+) {
+    let flags = MemFlags::trusted();
+    let c_idx = graph.topo.hot_nodes[dst as usize].side_ref as usize;
+    let ch_off = (c_idx * size_of::<DelayChainState>()) as i64;
+    let chains_ptr = b
+        .ins()
+        .load(regs.ptr_ty, flags, regs.ctx, offset_of!(JitCtx, chains) as i32);
+    let ch_base = b.ins().iadd_imm(chains_ptr, ch_off);
+
+    let tail_on = src_on ^ invert;
+    let bit = i64::from(u8::from(tail_on));
+    let last_in = b.ins().uload8(
+        types::I32,
+        flags,
+        ch_base,
+        offset_of!(DelayChainState, last_in) as i32,
+    );
+    let changed = b.ins().icmp_imm(IntCC::NotEqual, last_in, bit);
+    let push_blk = b.create_block();
+    let done_blk = b.create_block();
+    b.ins().brif(changed, push_blk, &[], done_blk, &[]);
+
+    b.switch_to_block(push_blk);
+    b.seal_block(push_blk);
+    let bit_v = b.ins().iconst(types::I32, bit);
+    b.ins().istore8(
+        flags,
+        bit_v,
+        ch_base,
+        offset_of!(DelayChainState, last_in) as i32,
+    );
+    let head = b.ins().uload8(
+        types::I32,
+        flags,
+        ch_base,
+        offset_of!(DelayChainState, head) as i32,
+    );
+    let tail = b.ins().uload8(
+        types::I32,
+        flags,
+        ch_base,
+        offset_of!(DelayChainState, tail) as i32,
+    );
+    let was_empty = b.ins().icmp(IntCC::Equal, head, tail);
+
+    let tick = b
+        .ins()
+        .load(types::I64, flags, regs.ctx, offset_of!(JitCtx, tick) as i32);
+    let due = b.ins().iadd_imm(tick, i64::from(total_delay));
+    let due32 = b.ins().ireduce(types::I32, due);
+    let due15 = b.ins().band_imm(due32, 0x7FFF);
+    let item_hi = b.ins().ishl_imm(due15, 1);
+    let item = if bit != 0 {
+        b.ins().bor_imm(item_hi, 1)
+    } else {
+        item_hi
+    };
+    let slot = b.ins().band_imm(tail, 15);
+    let slot_ext = b.ins().uextend(regs.ptr_ty, slot);
+    let slot_off = b.ins().ishl_imm(slot_ext, 1);
+    let ring_addr = b.ins().iadd(ch_base, slot_off);
+    b.ins().istore16(
+        flags,
+        item,
+        ring_addr,
+        offset_of!(DelayChainState, ring) as i32,
+    );
+    let tail_next = b.ins().iadd_imm(tail, 1);
+    b.ins().istore8(
+        flags,
+        tail_next,
+        ch_base,
+        offset_of!(DelayChainState, tail) as i32,
+    );
+
+    let sched_blk = b.create_block();
+    b.ins().brif(was_empty, sched_blk, &[], done_blk, &[]);
+    b.switch_to_block(sched_blk);
+    b.seal_block(sched_blk);
+    let prio = if tail_is_torch {
+        PRIO_NORMAL
+    } else if prioritize {
+        PRIO_EXTREMELY_HIGH
+    } else if tail_on {
+        PRIO_HIGH
+    } else {
+        PRIO_VERY_HIGH
+    };
+    emit_schedule_call(b, regs, refs, dst, total_delay, prio);
+    b.ins().jump(done_blk, &[]);
+
+    b.switch_to_block(done_blk);
+    b.seal_block(done_blk);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FanoutFilter {
+    All,
+    ObserversOnly,
+    NonObserversOnly,
+    /// Only targets that do NOT depend on compile-time `src_on` (general Comparators).
+    GeneralComparatorsOnly,
+    /// Everything except general Comparators (used in split `on`/`off` branches to avoid
+    /// duplicating large `emit_eval_comparator` blocks twice).
+    ExceptGeneralComparators,
+}
+
+#[inline]
+fn is_general_comparator_target(graph: &TickGraph, src_id: u32, dst: u32) -> bool {
+    let dn = &graph.topo.nodes[dst as usize];
+    let TickNodeKind::Comparator {
+        container_direct,
+        container_through,
+        ..
+    } = dn.kind
+    else {
+        return false;
+    };
+    let fast_digital_cmp = dn.rear_len == 1
+        && dn.side_len == 0
+        && dn.rear_const == 0
+        && dn.side_const == 0
+        && container_direct.is_none()
+        && container_through.is_none()
+        && !graph
+            .topo
+            .external_nodes
+            .get(src_id as usize)
+            .copied()
+            .unwrap_or(false)
+        && !matches!(
+            graph.topo.nodes[src_id as usize].kind,
+            TickNodeKind::Comparator { .. } | TickNodeKind::WireProbe
+        );
+    !fast_digital_cmp
+}
+
+#[allow(clippy::too_many_arguments)]
 fn emit_notify_fanout(
     b: &mut FunctionBuilder,
     regs: &Regs,
@@ -1779,7 +2694,8 @@ fn emit_notify_fanout(
     graph: &TickGraph,
     src_id: u32,
     src_on: bool,
-    jit_limit: usize,
+    filter: FanoutFilter,
+    depth: usize,
 ) {
     let s_idx = src_id as usize;
     let f_start = graph.topo.hot_nodes[s_idx].fanout_start as usize;
@@ -1788,29 +2704,60 @@ fn emit_notify_fanout(
     if f_len == 0 {
         return;
     }
-    if f_len > 12 {
+    let small_graph = graph.node_count() <= INLINE_LIMIT;
+    let max_fanout_inline = if small_graph { 36 } else { 12 };
+    if f_len > max_fanout_inline && filter == FanoutFilter::All {
         let sid_v = b.ins().iconst(types::I32, i64::from(src_id));
         let on_v = b.ins().iconst(types::I32, i64::from(u8::from(src_on)));
         b.ins().call(refs.cold_fanout, &[regs.ctx, sid_v, on_v]);
         return;
     }
 
+    let max_notify_inputs = if small_graph { 20 } else { 6 };
     for pos in f_start..f_end {
         let entry = graph.topo.fanout_tagged[pos];
         let tag = entry >> TAG_SHIFT;
         let dst = entry & NODE_ID_MASK;
 
         if tag == TAG_LOCK_BANK {
-            let bid_v = b.ins().iconst(types::I32, i64::from(dst));
-            let on_v = b.ins().iconst(types::I32, i64::from(u8::from(src_on)));
-            b.ins().call(refs.lock_bank, &[regs.ctx, bid_v, on_v]);
+            if matches!(
+                filter,
+                FanoutFilter::ObserversOnly | FanoutFilter::GeneralComparatorsOnly
+            ) {
+                continue;
+            }
+            emit_lock_bank_inline(b, regs, refs, graph, dst, src_on);
             continue;
         }
 
         let dn = &graph.topo.nodes[dst as usize];
-        let too_complex = (dst as usize) >= jit_limit
-            || usize::from(dn.rear_len) + usize::from(dn.side_len) > 6
-            || matches!(dn.kind, TickNodeKind::DelayChain { .. });
+        let is_obs = matches!(dn.kind, TickNodeKind::Observer);
+        match filter {
+            FanoutFilter::All => {}
+            FanoutFilter::ObserversOnly if !is_obs => continue,
+            FanoutFilter::NonObserversOnly if is_obs => continue,
+            FanoutFilter::GeneralComparatorsOnly
+                if !is_general_comparator_target(graph, src_id, dst) =>
+            {
+                continue;
+            }
+            FanoutFilter::ExceptGeneralComparators
+                if is_general_comparator_target(graph, src_id, dst) =>
+            {
+                continue;
+            }
+            _ => {}
+        }
+
+        let too_complex = usize::from(dn.rear_len) + usize::from(dn.side_len) > max_notify_inputs
+            || (depth >= MAX_INLINE_NOTIFY_DEPTH
+                && matches!(
+                    dn.kind,
+                    TickNodeKind::CopperBulb
+                        | TickNodeKind::NoteBlock
+                        | TickNodeKind::Trapdoor
+                        | TickNodeKind::WireProbe
+                ));
         if too_complex {
             let dst_v = b.ins().iconst(types::I32, i64::from(dst));
             b.ins().call(refs.cold_notify, &[regs.ctx, dst_v]);
@@ -1996,23 +2943,67 @@ fn emit_notify_fanout(
                     });
                 }
             }
-            TickNodeKind::Comparator { prioritize, .. } => {
-                emit_if_not_scheduled(b, regs, dst, |b| {
-                    let want = emit_eval_comparator(b, regs, graph, dn);
+            TickNodeKind::Comparator {
+                prioritize,
+                container_direct,
+                container_through,
+                ..
+            } => {
+                // Ultra-compact 16-byte fast path when a 1-input comparator has no side/container
+                // and is driven directly by a digital gate (output known at compile time: 15 or 0!).
+                let fast_digital_cmp = dn.rear_len == 1
+                    && dn.side_len == 0
+                    && dn.rear_const == 0
+                    && dn.side_const == 0
+                    && container_direct.is_none()
+                    && container_through.is_none()
+                    && !graph
+                        .topo
+                        .external_nodes
+                        .get(src_id as usize)
+                        .copied()
+                        .unwrap_or(false)
+                    && !matches!(
+                        graph.topo.nodes[src_id as usize].kind,
+                        TickNodeKind::Comparator { .. } | TickNodeKind::WireProbe
+                    );
+                if fast_digital_cmp {
+                    let loss = graph.topo.rear_edges[rs].loss;
+                    let want_const = if src_on {
+                        i64::from(15u8.saturating_sub(loss))
+                    } else {
+                        0i64
+                    };
                     let cur = load_state_byte(b, regs, dst);
-                    let cur_out = b.ins().band_imm(cur, 15);
-                    let diff = b.ins().icmp(IntCC::NotEqual, want, cur_out);
+                    let diff = b.ins().icmp_imm(IntCC::NotEqual, cur, want_const);
                     let s_blk = b.create_block();
-                    let done_blk = b.create_block();
-                    b.ins().brif(diff, s_blk, &[], done_blk, &[]);
+                    let next_blk = b.create_block();
+                    b.ins().brif(diff, s_blk, &[], next_blk, &[]);
                     b.switch_to_block(s_blk);
                     b.seal_block(s_blk);
                     let prio = if prioritize { PRIO_HIGH } else { PRIO_NORMAL };
                     emit_schedule_call(b, regs, refs, dst, 2, prio);
-                    b.ins().jump(done_blk, &[]);
-                    b.switch_to_block(done_blk);
-                    b.seal_block(done_blk);
-                });
+                    b.ins().jump(next_blk, &[]);
+                    b.switch_to_block(next_blk);
+                    b.seal_block(next_blk);
+                } else {
+                    emit_if_not_scheduled(b, regs, dst, |b| {
+                        let want = emit_eval_comparator(b, regs, graph, dn);
+                        let cur = load_state_byte(b, regs, dst);
+                        let cur_out = b.ins().band_imm(cur, 15);
+                        let diff = b.ins().icmp(IntCC::NotEqual, want, cur_out);
+                        let s_blk = b.create_block();
+                        let done_blk = b.create_block();
+                        b.ins().brif(diff, s_blk, &[], done_blk, &[]);
+                        b.switch_to_block(s_blk);
+                        b.seal_block(s_blk);
+                        let prio = if prioritize { PRIO_HIGH } else { PRIO_NORMAL };
+                        emit_schedule_call(b, regs, refs, dst, 2, prio);
+                        b.ins().jump(done_blk, &[]);
+                        b.switch_to_block(done_blk);
+                        b.seal_block(done_blk);
+                    });
+                }
             }
             TickNodeKind::Lamp => {
                 if dn.rear_len == 1
@@ -2030,6 +3021,22 @@ fn emit_notify_fanout(
                         let v15 = b.ins().iconst(types::I32, 15);
                         store_state_byte(b, regs, dst, v15);
                         regs.inc_updates(b);
+                        if dn.fanout_len > 0 && depth < MAX_INLINE_NOTIFY_DEPTH {
+                            emit_notify_fanout(
+                                b,
+                                regs,
+                                refs,
+                                graph,
+                                dst,
+                                true,
+                                FanoutFilter::All,
+                                depth + 1,
+                            );
+                        } else if dn.fanout_len > 0 {
+                            let d_v = b.ins().iconst(types::I32, i64::from(dst));
+                            let one = b.ins().iconst(types::I32, 1);
+                            b.ins().call(refs.cold_fanout, &[regs.ctx, d_v, one]);
+                        }
                         b.ins().jump(next_blk, &[]);
                         b.switch_to_block(next_blk);
                         b.seal_block(next_blk);
@@ -2050,9 +3057,260 @@ fn emit_notify_fanout(
                     b.ins().call(refs.cold_notify, &[regs.ctx, dst_v]);
                 }
             }
-            _ => {}
+            TickNodeKind::DelayChain {
+                total_delay,
+                prioritize,
+                invert,
+                tail_is_torch,
+                ..
+            } => {
+                emit_delay_chain_notify(
+                    b,
+                    regs,
+                    refs,
+                    graph,
+                    dst,
+                    src_on,
+                    total_delay,
+                    prioritize,
+                    invert,
+                    tail_is_torch,
+                );
+            }
+            TickNodeKind::Observer => {
+                let cur = load_state_byte(b, regs, dst);
+                let is_off = b.ins().icmp_imm(IntCC::Equal, cur, 0);
+                let s_blk = b.create_block();
+                let next_blk = b.create_block();
+                b.ins().brif(is_off, s_blk, &[], next_blk, &[]);
+                b.switch_to_block(s_blk);
+                b.seal_block(s_blk);
+                emit_schedule_call(b, regs, refs, dst, 2, PRIO_NORMAL);
+                b.ins().jump(next_blk, &[]);
+                b.switch_to_block(next_blk);
+                b.seal_block(next_blk);
+            }
+            TickNodeKind::CopperBulb => {
+                let st = load_state_byte(b, regs, dst);
+                let old_pow_b = b.ins().band_imm(st, 16);
+                let old_pow = b.ins().icmp_imm(IntCC::NotEqual, old_pow_b, 0);
+                let new_pow = if dn.rear_len == 1
+                    && dn.rear_const == 0
+                    && is_digital_edge(graph, graph.topo.rear_edges[rs])
+                {
+                    b.ins().iconst(types::I8, i64::from(u8::from(src_on)))
+                } else {
+                    let r_val = emit_eval_bool(
+                        b,
+                        regs,
+                        graph,
+                        dn.rear_const,
+                        &graph.topo.rear_edges[rs..re],
+                    );
+                    b.ins().icmp_imm(IntCC::NotEqual, r_val, 0)
+                };
+                let pow_changed = b.ins().icmp(IntCC::NotEqual, old_pow, new_pow);
+                let flip_blk = b.create_block();
+                let next_blk = b.create_block();
+                b.ins().brif(pow_changed, flip_blk, &[], next_blk, &[]);
+
+                b.switch_to_block(flip_blk);
+                b.seal_block(flip_blk);
+                let old_lit_v = b.ins().band_imm(st, 15);
+                let old_lit = b.ins().icmp_imm(IntCC::NotEqual, old_lit_v, 0);
+                // Rising edge toggles `lit`; falling edge preserves `lit`.
+                let toggled_lit = b.ins().bxor(old_lit, new_pow);
+                let v15 = b.ins().iconst(types::I32, 15);
+                let v16 = b.ins().iconst(types::I32, 16);
+                let v0 = b.ins().iconst(types::I32, 0);
+                let lit_bits = b.ins().select(toggled_lit, v15, v0);
+                let pow_bits = b.ins().select(new_pow, v16, v0);
+                let new_st = b.ins().bor(lit_bits, pow_bits);
+                store_state_byte(b, regs, dst, new_st);
+                regs.inc_updates(b);
+                if dn.fanout_len > 0 {
+                    let lit_on_blk = b.create_block();
+                    let lit_off_blk = b.create_block();
+                    b.ins().brif(toggled_lit, lit_on_blk, &[], lit_off_blk, &[]);
+                    b.switch_to_block(lit_on_blk);
+                    b.seal_block(lit_on_blk);
+                    emit_notify_fanout(
+                        b,
+                        regs,
+                        refs,
+                        graph,
+                        dst,
+                        true,
+                        FanoutFilter::All,
+                        depth + 1,
+                    );
+                    b.ins().jump(next_blk, &[]);
+                    b.switch_to_block(lit_off_blk);
+                    b.seal_block(lit_off_blk);
+                    emit_notify_fanout(
+                        b,
+                        regs,
+                        refs,
+                        graph,
+                        dst,
+                        false,
+                        FanoutFilter::All,
+                        depth + 1,
+                    );
+                    b.ins().jump(next_blk, &[]);
+                } else {
+                    b.ins().jump(next_blk, &[]);
+                }
+                b.switch_to_block(next_blk);
+                b.seal_block(next_blk);
+            }
+            TickNodeKind::NoteBlock | TickNodeKind::Trapdoor => {
+                let on_val = if matches!(dn.kind, TickNodeKind::Trapdoor) {
+                    15 | 16
+                } else {
+                    15
+                };
+                let st = load_state_byte(b, regs, dst);
+                let old_pow_v = b.ins().band_imm(st, 15);
+                let old_pow = b.ins().icmp_imm(IntCC::NotEqual, old_pow_v, 0);
+                if dn.rear_len == 1
+                    && dn.rear_const == 0
+                    && is_digital_edge(graph, graph.topo.rear_edges[rs])
+                {
+                    let changed = if src_on {
+                        b.ins().icmp_imm(IntCC::Equal, old_pow_v, 0)
+                    } else {
+                        b.ins().icmp_imm(IntCC::NotEqual, old_pow_v, 0)
+                    };
+                    let flip_blk = b.create_block();
+                    let next_blk = b.create_block();
+                    b.ins().brif(changed, flip_blk, &[], next_blk, &[]);
+                    b.switch_to_block(flip_blk);
+                    b.seal_block(flip_blk);
+                    let nv = b
+                        .ins()
+                        .iconst(types::I32, if src_on { on_val } else { 0 });
+                    store_state_byte(b, regs, dst, nv);
+                    regs.inc_updates(b);
+                    emit_notify_fanout(
+                        b,
+                        regs,
+                        refs,
+                        graph,
+                        dst,
+                        src_on,
+                        FanoutFilter::All,
+                        depth + 1,
+                    );
+                    b.ins().jump(next_blk, &[]);
+                    b.switch_to_block(next_blk);
+                    b.seal_block(next_blk);
+                } else {
+                    let r_val = emit_eval_bool(
+                        b,
+                        regs,
+                        graph,
+                        dn.rear_const,
+                        &graph.topo.rear_edges[rs..re],
+                    );
+                    let new_pow = b.ins().icmp_imm(IntCC::NotEqual, r_val, 0);
+                    let changed = b.ins().icmp(IntCC::NotEqual, old_pow, new_pow);
+                    let flip_blk = b.create_block();
+                    let next_blk = b.create_block();
+                    b.ins().brif(changed, flip_blk, &[], next_blk, &[]);
+                    b.switch_to_block(flip_blk);
+                    b.seal_block(flip_blk);
+                    let von = b.ins().iconst(types::I32, on_val);
+                    let v0 = b.ins().iconst(types::I32, 0);
+                    let nv = b.ins().select(new_pow, von, v0);
+                    store_state_byte(b, regs, dst, nv);
+                    regs.inc_updates(b);
+                    if dn.fanout_len > 0 {
+                        let on_blk = b.create_block();
+                        let off_blk = b.create_block();
+                        b.ins().brif(new_pow, on_blk, &[], off_blk, &[]);
+                        b.switch_to_block(on_blk);
+                        b.seal_block(on_blk);
+                        emit_notify_fanout(
+                            b,
+                            regs,
+                            refs,
+                            graph,
+                            dst,
+                            true,
+                            FanoutFilter::All,
+                            depth + 1,
+                        );
+                        b.ins().jump(next_blk, &[]);
+                        b.switch_to_block(off_blk);
+                        b.seal_block(off_blk);
+                        emit_notify_fanout(
+                            b,
+                            regs,
+                            refs,
+                            graph,
+                            dst,
+                            false,
+                            FanoutFilter::All,
+                            depth + 1,
+                        );
+                        b.ins().jump(next_blk, &[]);
+                    } else {
+                        b.ins().jump(next_blk, &[]);
+                    }
+                    b.switch_to_block(next_blk);
+                    b.seal_block(next_blk);
+                }
+            }
+            TickNodeKind::WireProbe => {
+                let old_p = load_state_byte(b, regs, dst);
+                let new_p = emit_eval_analog(
+                    b,
+                    regs,
+                    dn.rear_const,
+                    &graph.topo.rear_edges[rs..re],
+                );
+                let changed = b.ins().icmp(IntCC::NotEqual, old_p, new_p);
+                let flip_blk = b.create_block();
+                let next_blk = b.create_block();
+                b.ins().brif(changed, flip_blk, &[], next_blk, &[]);
+                b.switch_to_block(flip_blk);
+                b.seal_block(flip_blk);
+                store_state_byte(b, regs, dst, new_p);
+                emit_notify_fanout(
+                    b,
+                    regs,
+                    refs,
+                    graph,
+                    dst,
+                    true,
+                    FanoutFilter::ObserversOnly,
+                    depth + 1,
+                );
+                b.ins().jump(next_blk, &[]);
+                b.switch_to_block(next_blk);
+                b.seal_block(next_blk);
+            }
+            TickNodeKind::Lever | TickNodeKind::Button { .. } => {}
         }
     }
+}
+
+fn fanout_has_observer(graph: &TickGraph, src_id: u32) -> bool {
+    let s_idx = src_id as usize;
+    let f_start = graph.topo.hot_nodes[s_idx].fanout_start as usize;
+    let f_end = graph.topo.hot_nodes[s_idx + 1].fanout_start as usize;
+    for pos in f_start..f_end {
+        let entry = graph.topo.fanout_tagged[pos];
+        if (entry >> TAG_SHIFT) == TAG_LOCK_BANK {
+            continue;
+        }
+        let dst = (entry & NODE_ID_MASK) as usize;
+        if matches!(graph.topo.nodes[dst].kind, TickNodeKind::Observer) {
+            return true;
+        }
+    }
+    false
 }
 
 fn emit_gate_fire(
@@ -2061,13 +3319,15 @@ fn emit_gate_fire(
     refs: &FuncRefs,
     graph: &TickGraph,
     id: u32,
-    jit_limit: usize,
     done_blk: Block,
 ) {
     let n = &graph.topo.nodes[id as usize];
-    if usize::from(n.rear_len) + usize::from(n.side_len) > 10
-        || matches!(n.kind, TickNodeKind::DelayChain { .. })
-    {
+    let max_fire_inputs = if (id as usize) < INLINE_LIMIT && graph.node_count() <= 16_384 {
+        24
+    } else {
+        10
+    };
+    if usize::from(n.rear_len) + usize::from(n.side_len) > max_fire_inputs {
         let id_v = b.ins().iconst(types::I32, i64::from(id));
         b.ins().call(refs.cold_fire, &[regs.ctx, id_v]);
         b.ins().jump(done_blk, &[]);
@@ -2117,7 +3377,7 @@ fn emit_gate_fire(
             let v0 = b.ins().iconst(types::I32, 0);
             store_state_byte(b, regs, id, v0);
             regs.inc_updates(b);
-            emit_notify_fanout(b, regs, refs, graph, id, false, jit_limit);
+            emit_notify_fanout(b, regs, refs, graph, id, false, FanoutFilter::All, 0);
             b.ins().jump(done_blk, &[]);
 
             b.switch_to_block(is_off_blk);
@@ -2135,7 +3395,7 @@ fn emit_gate_fire(
             b.ins().jump(notify_on_blk, &[]);
             b.switch_to_block(notify_on_blk);
             b.seal_block(notify_on_blk);
-            emit_notify_fanout(b, regs, refs, graph, id, true, jit_limit);
+            emit_notify_fanout(b, regs, refs, graph, id, true, FanoutFilter::All, 0);
             b.ins().jump(done_blk, &[]);
         }
         TickNodeKind::Torch => {
@@ -2154,6 +3414,7 @@ fn emit_gate_fire(
             b.ins().brif(toggle, do_toggle, &[], done_blk, &[]);
             b.switch_to_block(do_toggle);
             b.seal_block(do_toggle);
+            regs.inc_updates(b);
 
             let turn_off = b.create_block();
             let turn_on = b.create_block();
@@ -2163,16 +3424,14 @@ fn emit_gate_fire(
             b.seal_block(turn_off);
             let v0 = b.ins().iconst(types::I32, 0);
             store_state_byte(b, regs, id, v0);
-            regs.inc_updates(b);
-            emit_notify_fanout(b, regs, refs, graph, id, false, jit_limit);
+            emit_notify_fanout(b, regs, refs, graph, id, false, FanoutFilter::All, 0);
             b.ins().jump(done_blk, &[]);
 
             b.switch_to_block(turn_on);
             b.seal_block(turn_on);
             let v15 = b.ins().iconst(types::I32, 15);
             store_state_byte(b, regs, id, v15);
-            regs.inc_updates(b);
-            emit_notify_fanout(b, regs, refs, graph, id, true, jit_limit);
+            emit_notify_fanout(b, regs, refs, graph, id, true, FanoutFilter::All, 0);
             b.ins().jump(done_blk, &[]);
         }
         TickNodeKind::Comparator { .. } => {
@@ -2187,20 +3446,112 @@ fn emit_gate_fire(
             store_state_byte(b, regs, id, want);
             regs.inc_updates(b);
 
+            let has_obs = fanout_has_observer(graph, id);
+            let f_start = graph.topo.hot_nodes[id as usize].fanout_start as usize;
+            let f_end = graph.topo.hot_nodes[id as usize + 1].fanout_start as usize;
+            let f_len = f_end - f_start;
+            let small_graph = graph.node_count() <= INLINE_LIMIT;
+            let max_fanout_inline = if small_graph { 36 } else { 12 };
+            let split_gen_cmps = !has_obs
+                && f_len > 2
+                && f_len <= max_fanout_inline
+                && (f_start..f_end).any(|p| {
+                    let e = graph.topo.fanout_tagged[p];
+                    (e >> TAG_SHIFT) != TAG_LOCK_BANK
+                        && is_general_comparator_target(graph, id, e & NODE_ID_MASK)
+                });
             let want_nz = b.ins().icmp_imm(IntCC::NotEqual, want, 0);
             let on_blk = b.create_block();
             let off_blk = b.create_block();
             b.ins().brif(want_nz, on_blk, &[], off_blk, &[]);
 
-            b.switch_to_block(on_blk);
-            b.seal_block(on_blk);
-            emit_notify_fanout(b, regs, refs, graph, id, true, jit_limit);
-            b.ins().jump(done_blk, &[]);
+            if split_gen_cmps {
+                let shared_cmp_blk = b.create_block();
+                b.switch_to_block(on_blk);
+                b.seal_block(on_blk);
+                emit_notify_fanout(
+                    b,
+                    regs,
+                    refs,
+                    graph,
+                    id,
+                    true,
+                    FanoutFilter::ExceptGeneralComparators,
+                    0,
+                );
+                b.ins().jump(shared_cmp_blk, &[]);
 
-            b.switch_to_block(off_blk);
-            b.seal_block(off_blk);
-            emit_notify_fanout(b, regs, refs, graph, id, false, jit_limit);
-            b.ins().jump(done_blk, &[]);
+                b.switch_to_block(off_blk);
+                b.seal_block(off_blk);
+                emit_notify_fanout(
+                    b,
+                    regs,
+                    refs,
+                    graph,
+                    id,
+                    false,
+                    FanoutFilter::ExceptGeneralComparators,
+                    0,
+                );
+                b.ins().jump(shared_cmp_blk, &[]);
+
+                b.switch_to_block(shared_cmp_blk);
+                b.seal_block(shared_cmp_blk);
+                emit_notify_fanout(
+                    b,
+                    regs,
+                    refs,
+                    graph,
+                    id,
+                    true,
+                    FanoutFilter::GeneralComparatorsOnly,
+                    0,
+                );
+                b.ins().jump(done_blk, &[]);
+            } else {
+                b.switch_to_block(on_blk);
+                b.seal_block(on_blk);
+                if has_obs {
+                    // Only notify watching observers if `powered` transitioned `false -> true`.
+                    let was_off = b.ins().icmp_imm(IntCC::Equal, cur_out, 0);
+                    let obs_blk = b.create_block();
+                    let rest_blk = b.create_block();
+                    b.ins().brif(was_off, obs_blk, &[], rest_blk, &[]);
+                    b.switch_to_block(obs_blk);
+                    b.seal_block(obs_blk);
+                    emit_notify_fanout(
+                        b,
+                        regs,
+                        refs,
+                        graph,
+                        id,
+                        true,
+                        FanoutFilter::ObserversOnly,
+                        0,
+                    );
+                    b.ins().jump(rest_blk, &[]);
+                    b.switch_to_block(rest_blk);
+                    b.seal_block(rest_blk);
+                    emit_notify_fanout(
+                        b,
+                        regs,
+                        refs,
+                        graph,
+                        id,
+                        true,
+                        FanoutFilter::NonObserversOnly,
+                        0,
+                    );
+                } else {
+                    emit_notify_fanout(b, regs, refs, graph, id, true, FanoutFilter::All, 0);
+                }
+                b.ins().jump(done_blk, &[]);
+
+                b.switch_to_block(off_blk);
+                b.seal_block(off_blk);
+                emit_notify_fanout(b, regs, refs, graph, id, false, FanoutFilter::All, 0);
+                b.ins().jump(done_blk, &[]);
+            }
         }
         TickNodeKind::Lamp => {
             let st = load_state_byte(b, regs, id);
@@ -2224,6 +3575,7 @@ fn emit_gate_fire(
             let v0 = b.ins().iconst(types::I32, 0);
             store_state_byte(b, regs, id, v0);
             regs.inc_updates(b);
+            emit_notify_fanout(b, regs, refs, graph, id, false, FanoutFilter::All, 0);
             b.ins().jump(done_blk, &[]);
         }
         TickNodeKind::Button { .. } => {
@@ -2236,10 +3588,175 @@ fn emit_gate_fire(
             let v0 = b.ins().iconst(types::I32, 0);
             store_state_byte(b, regs, id, v0);
             regs.inc_updates(b);
-            emit_notify_fanout(b, regs, refs, graph, id, false, jit_limit);
+            emit_notify_fanout(b, regs, refs, graph, id, false, FanoutFilter::All, 0);
             b.ins().jump(done_blk, &[]);
         }
-        TickNodeKind::Lever | TickNodeKind::DelayChain { .. } => {
+        TickNodeKind::Observer => {
+            let st = load_state_byte(b, regs, id);
+            let is_on = b.ins().icmp_imm(IntCC::NotEqual, st, 0);
+            regs.inc_updates(b);
+            let fall_blk = b.create_block();
+            let rise_blk = b.create_block();
+            b.ins().brif(is_on, fall_blk, &[], rise_blk, &[]);
+
+            b.switch_to_block(fall_blk);
+            b.seal_block(fall_blk);
+            let v0 = b.ins().iconst(types::I32, 0);
+            store_state_byte(b, regs, id, v0);
+            emit_notify_fanout(b, regs, refs, graph, id, false, FanoutFilter::All, 0);
+            b.ins().jump(done_blk, &[]);
+
+            b.switch_to_block(rise_blk);
+            b.seal_block(rise_blk);
+            let v15 = b.ins().iconst(types::I32, 15);
+            store_state_byte(b, regs, id, v15);
+            // Match vanilla `ObserverBlock.tick`: watchers schedule BEFORE self turn-off!
+            emit_notify_fanout(
+                b,
+                regs,
+                refs,
+                graph,
+                id,
+                true,
+                FanoutFilter::ObserversOnly,
+                0,
+            );
+            emit_schedule_call(b, regs, refs, id, 2, PRIO_NORMAL);
+            emit_notify_fanout(
+                b,
+                regs,
+                refs,
+                graph,
+                id,
+                true,
+                FanoutFilter::NonObserversOnly,
+                0,
+            );
+            b.ins().jump(done_blk, &[]);
+        }
+        TickNodeKind::DelayChain {
+            prioritize,
+            tail_is_torch,
+            ..
+        } => {
+            let flags = MemFlags::trusted();
+            let c_idx = graph.topo.hot_nodes[id as usize].side_ref as usize;
+            let ch_off = (c_idx * size_of::<DelayChainState>()) as i64;
+            let chains_ptr = b.ins().load(
+                regs.ptr_ty,
+                flags,
+                regs.ctx,
+                offset_of!(JitCtx, chains) as i32,
+            );
+            let ch_base = b.ins().iadd_imm(chains_ptr, ch_off);
+            let head = b.ins().uload8(
+                types::I32,
+                flags,
+                ch_base,
+                offset_of!(DelayChainState, head) as i32,
+            );
+            let tail = b.ins().uload8(
+                types::I32,
+                flags,
+                ch_base,
+                offset_of!(DelayChainState, tail) as i32,
+            );
+            let is_empty = b.ins().icmp(IntCC::Equal, head, tail);
+            let pop_blk = b.create_block();
+            b.ins().brif(is_empty, done_blk, &[], pop_blk, &[]);
+
+            b.switch_to_block(pop_blk);
+            b.seal_block(pop_blk);
+            let slot = b.ins().band_imm(head, 15);
+            let slot_ext = b.ins().uextend(regs.ptr_ty, slot);
+            let slot_off = b.ins().ishl_imm(slot_ext, 1);
+            let ring_addr = b.ins().iadd(ch_base, slot_off);
+            let item = b.ins().uload16(
+                types::I32,
+                flags,
+                ring_addr,
+                offset_of!(DelayChainState, ring) as i32,
+            );
+            let head_next_raw = b.ins().iadd_imm(head, 1);
+            let head_next = b.ins().band_imm(head_next_raw, 255);
+            b.ins().istore8(
+                flags,
+                head_next,
+                ch_base,
+                offset_of!(DelayChainState, head) as i32,
+            );
+
+            let has_more = b.ins().icmp(IntCC::NotEqual, head_next, tail);
+            let resched_blk = b.create_block();
+            let commit_blk = b.create_block();
+            b.ins().brif(has_more, resched_blk, &[], commit_blk, &[]);
+
+            b.switch_to_block(resched_blk);
+            b.seal_block(resched_blk);
+            let nslot = b.ins().band_imm(head_next, 15);
+            let nslot_ext = b.ins().uextend(regs.ptr_ty, nslot);
+            let nslot_off = b.ins().ishl_imm(nslot_ext, 1);
+            let nring_addr = b.ins().iadd(ch_base, nslot_off);
+            let next_item = b.ins().uload16(
+                types::I32,
+                flags,
+                nring_addr,
+                offset_of!(DelayChainState, ring) as i32,
+            );
+            let next_due15 = b.ins().ushr_imm(next_item, 1);
+            let tick = b
+                .ins()
+                .load(types::I64, flags, regs.ctx, offset_of!(JitCtx, tick) as i32);
+            let tick32 = b.ins().ireduce(types::I32, tick);
+            let diff = b.ins().isub(next_due15, tick32);
+            let rem_raw = b.ins().band_imm(diff, 0x7FFF);
+            let one32 = b.ins().iconst(types::I32, 1);
+            let rem = b.ins().umax(rem_raw, one32);
+            let prio = if tail_is_torch {
+                b.ins().iconst(types::I32, PRIO_NORMAL as i64)
+            } else if prioritize {
+                b.ins().iconst(types::I32, PRIO_EXTREMELY_HIGH as i64)
+            } else {
+                let nb = b.ins().band_imm(next_item, 1);
+                let nb_nz = b.ins().icmp_imm(IntCC::NotEqual, nb, 0);
+                let ph = b.ins().iconst(types::I32, PRIO_HIGH as i64);
+                let pvh = b.ins().iconst(types::I32, PRIO_VERY_HIGH as i64);
+                b.ins().select(nb_nz, ph, pvh)
+            };
+            let rem_shl2 = b.ins().ishl_imm(rem, 2);
+            let packed = b.ins().bor(rem_shl2, prio);
+            let id_v = b.ins().iconst(types::I32, i64::from(id));
+            b.ins().call(refs.sched_any, &[regs.ctx, id_v, packed]);
+            b.ins().jump(commit_blk, &[]);
+
+            b.switch_to_block(commit_blk);
+            b.seal_block(commit_blk);
+            regs.inc_updates(b);
+            let next_bit = b.ins().band_imm(item, 1);
+            let next_on = b.ins().icmp_imm(IntCC::NotEqual, next_bit, 0);
+            let on_blk = b.create_block();
+            let off_blk = b.create_block();
+            b.ins().brif(next_on, on_blk, &[], off_blk, &[]);
+
+            b.switch_to_block(on_blk);
+            b.seal_block(on_blk);
+            let v15 = b.ins().iconst(types::I32, 15);
+            store_state_byte(b, regs, id, v15);
+            emit_notify_fanout(b, regs, refs, graph, id, true, FanoutFilter::All, 0);
+            b.ins().jump(done_blk, &[]);
+
+            b.switch_to_block(off_blk);
+            b.seal_block(off_blk);
+            let v0 = b.ins().iconst(types::I32, 0);
+            store_state_byte(b, regs, id, v0);
+            emit_notify_fanout(b, regs, refs, graph, id, false, FanoutFilter::All, 0);
+            b.ins().jump(done_blk, &[]);
+        }
+        TickNodeKind::Lever
+        | TickNodeKind::CopperBulb
+        | TickNodeKind::NoteBlock
+        | TickNodeKind::Trapdoor
+        | TickNodeKind::WireProbe => {
             b.ins().jump(done_blk, &[]);
         }
     }

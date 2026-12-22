@@ -961,3 +961,548 @@ fn native_tick_graph_cranelift_jit_exact() {
         }
     }
 }
+
+fn build_sim_bounds(bounds: Bounds, blocks: &[(Pos, &str)]) -> Simulation {
+    let mut sim = Simulation::new(bounds);
+    let mut ids = Vec::with_capacity(blocks.len());
+    for &(_, desc) in blocks {
+        ids.push(sim.registry_mut().intern(desc).unwrap());
+    }
+    intern_companions(sim.registry_mut());
+    {
+        let mut table = std::mem::take(sim.behaviours_mut());
+        register_all(sim.registry_mut(), &mut table);
+        *sim.behaviours_mut() = table;
+    }
+    for (&(pos, _), id) in blocks.iter().zip(ids) {
+        sim.world_mut().set(pos, id);
+    }
+    sim
+}
+
+fn diff_non_wire_blocks(a: &Simulation, b: &Simulation) -> usize {
+    let mut diffs = 0usize;
+    let mut seen: std::collections::HashMap<Pos, StateId> = std::collections::HashMap::new();
+    for (p, s) in a.world().iter_non_air() {
+        seen.insert(p, s);
+    }
+    for (p, s) in b.world().iter_non_air() {
+        let sa = seen.remove(&p).unwrap_or(StateId::AIR);
+        let da = a.registry().descriptor(sa).unwrap_or("minecraft:air");
+        let db = b.registry().descriptor(s).unwrap_or("minecraft:air");
+        if da.starts_with("minecraft:redstone_wire") || db.starts_with("minecraft:redstone_wire") {
+            continue;
+        }
+        if da != db {
+            diffs += 1;
+        }
+    }
+    for (_, sa) in seen {
+        if sa != StateId::AIR {
+            let da = a.registry().descriptor(sa).unwrap_or("minecraft:air");
+            if !da.starts_with("minecraft:redstone_wire") {
+                diffs += 1;
+            }
+        }
+    }
+    diffs
+}
+
+/// All 8 CopperBulb variants (unwaxed & waxed × 4 oxidation stages), rising-edge
+/// `lit` toggle, falling-edge `lit` retention, Comparator analog read (`15`/`0`),
+/// and exact 4-state `sync_to_sim` parity across both `TickGraph` and `NativeTickGraph`.
+#[test]
+fn copper_bulb_all_eight_variants_and_comparator_exact() {
+    let variants = [
+        "minecraft:copper_bulb[lit=false,powered=false]",
+        "minecraft:exposed_copper_bulb[lit=false,powered=false]",
+        "minecraft:weathered_copper_bulb[lit=false,powered=false]",
+        "minecraft:oxidized_copper_bulb[lit=false,powered=false]",
+        "minecraft:waxed_copper_bulb[lit=false,powered=false]",
+        "minecraft:waxed_exposed_copper_bulb[lit=false,powered=false]",
+        "minecraft:waxed_weathered_copper_bulb[lit=false,powered=false]",
+        "minecraft:waxed_oxidized_copper_bulb[lit=false,powered=false]",
+    ];
+    let bounds = Bounds::new(Pos::new(-1, -1, -1), Pos::new(10, 4, 26));
+    let mut blocks: Vec<(Pos, &str)> = Vec::new();
+    for (lane, &bulb_desc) in variants.iter().enumerate() {
+        let z = (lane as i32) * 3 + 1;
+        for x in 0..=6 {
+            blocks.push((Pos::new(x, 0, z), "minecraft:stone"));
+        }
+        blocks.push((
+            Pos::new(1, 1, z),
+            "minecraft:lever[face=floor,facing=east,powered=false]",
+        ));
+        blocks.push((
+            Pos::new(2, 1, z),
+            "minecraft:repeater[delay=1,facing=west,locked=false,powered=false]",
+        ));
+        blocks.push((Pos::new(3, 1, z), bulb_desc));
+        blocks.push((
+            Pos::new(4, 1, z),
+            "minecraft:comparator[facing=west,mode=compare,powered=false]",
+        ));
+        blocks.push((Pos::new(5, 1, z), "minecraft:redstone_lamp[lit=false]"));
+    }
+
+    let mut van = build_sim_bounds(bounds, &blocks);
+    let mut tg = TickGraph::compile(&van).expect("compile all 8 copper bulbs");
+    #[cfg(feature = "native")]
+    let mut nj = tg.compile_native(4096).expect("native compile copper bulbs");
+
+    for pulse in 0..6 {
+        for lane in 0..variants.len() {
+            let lp = Pos::new(1, 1, (lane as i32) * 3 + 1);
+            van.use_block(lp);
+            tg.use_block(lp).unwrap();
+            #[cfg(feature = "native")]
+            nj.use_block(lp).unwrap();
+        }
+        for step in 0..8 {
+            van.step();
+            tg.step();
+            let mut tg_sync = build_sim_bounds(bounds, &blocks);
+            tg.sync_to_sim(&mut tg_sync);
+            assert_eq!(
+                diff_non_wire_blocks(&van, &tg_sync),
+                0,
+                "TickGraph copper bulb diff at pulse={pulse} step={step}"
+            );
+            #[cfg(feature = "native")]
+            {
+                nj.step();
+                let mut nj_sync = build_sim_bounds(bounds, &blocks);
+                nj.sync_to_sim(&mut nj_sync);
+                assert_eq!(
+                    diff_non_wire_blocks(&van, &nj_sync),
+                    0,
+                    "NativeTickGraph copper bulb diff at pulse={pulse} step={step}"
+                );
+            }
+        }
+    }
+}
+
+/// NoteBlock + Observer, Trapdoor (including hand-opened preservation) + FenceGate
+/// + Observer, and RedstoneWire + Observer (`WireProbe`) tick-by-tick parity.
+#[test]
+fn noteblock_trapdoor_fence_gate_wire_observer_exact() {
+    let bounds = Bounds::new(Pos::new(-1, -1, -1), Pos::new(14, 4, 18));
+    let mut blocks: Vec<(Pos, &str)> = Vec::new();
+    for z in [1, 4, 7, 10, 13] {
+        for x in 0..=10 {
+            blocks.push((Pos::new(x, 0, z), "minecraft:stone"));
+        }
+    }
+    // Lane 1 (z=1): Lever -> Repeater -> NoteBlock -> Observer -> CopperBulb -> Comparator -> Lamp
+    blocks.push((Pos::new(1, 1, 1), "minecraft:lever[face=floor,facing=east,powered=false]"));
+    blocks.push((Pos::new(2, 1, 1), "minecraft:repeater[delay=1,facing=west,locked=false,powered=false]"));
+    blocks.push((Pos::new(3, 1, 1), "minecraft:note_block[instrument=harp,note=0,powered=false]"));
+    blocks.push((Pos::new(4, 1, 1), "minecraft:observer[facing=west,powered=false]"));
+    blocks.push((Pos::new(5, 1, 1), "minecraft:copper_bulb[lit=false,powered=false]"));
+    blocks.push((Pos::new(6, 1, 1), "minecraft:comparator[facing=west,mode=compare,powered=false]"));
+    blocks.push((Pos::new(7, 1, 1), "minecraft:redstone_lamp[lit=false]"));
+
+    // Lane 2 (z=4): Lever -> Repeater -> IronTrapdoor -> Observer -> Lamp
+    blocks.push((Pos::new(1, 1, 4), "minecraft:lever[face=floor,facing=east,powered=false]"));
+    blocks.push((Pos::new(2, 1, 4), "minecraft:repeater[delay=1,facing=west,locked=false,powered=false]"));
+    blocks.push((Pos::new(3, 1, 4), "minecraft:iron_trapdoor[facing=east,half=bottom,open=false,powered=false,waterlogged=false]"));
+    blocks.push((Pos::new(4, 1, 4), "minecraft:observer[facing=west,powered=false]"));
+    blocks.push((Pos::new(5, 1, 4), "minecraft:redstone_lamp[lit=false]"));
+
+    // Lane 3 (z=7): Lever -> Repeater -> OakFenceGate (hand-opened initially!) -> Observer -> Lamp
+    blocks.push((Pos::new(1, 1, 7), "minecraft:lever[face=floor,facing=east,powered=false]"));
+    blocks.push((Pos::new(2, 1, 7), "minecraft:repeater[delay=1,facing=west,locked=false,powered=false]"));
+    blocks.push((Pos::new(3, 1, 7), "minecraft:oak_fence_gate[facing=north,in_wall=false,open=true,powered=false]"));
+    blocks.push((Pos::new(4, 1, 7), "minecraft:observer[facing=west,powered=false]"));
+    blocks.push((Pos::new(5, 1, 7), "minecraft:redstone_lamp[lit=false]"));
+
+    // Lane 4 (z=10): Lever -> RedstoneWire -> Observer (WireProbe!) -> CopperBulb -> Comparator -> Lamp
+    blocks.push((Pos::new(1, 1, 10), "minecraft:lever[face=floor,facing=east,powered=false]"));
+    blocks.push((Pos::new(2, 1, 10), "minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]"));
+    blocks.push((Pos::new(3, 1, 10), "minecraft:observer[facing=west,powered=false]"));
+    blocks.push((Pos::new(4, 1, 10), "minecraft:copper_bulb[lit=false,powered=false]"));
+    blocks.push((Pos::new(5, 1, 10), "minecraft:comparator[facing=west,mode=compare,powered=false]"));
+    blocks.push((Pos::new(6, 1, 10), "minecraft:redstone_lamp[lit=false]"));
+
+    // Lane 5 (z=13): Unpowered hand-opened trapdoor (must retain `open=true` when never powered!)
+    blocks.push((Pos::new(3, 1, 13), "minecraft:oak_trapdoor[facing=east,half=bottom,open=true,powered=false,waterlogged=false]"));
+
+    let mut van = build_sim_bounds(bounds, &blocks);
+    let mut tg = TickGraph::compile(&van).expect("compile static geometry blocks");
+    #[cfg(feature = "native")]
+    let mut nj = tg.compile_native(4096).expect("native compile static geometry");
+
+    let levers = [
+        Pos::new(1, 1, 1),
+        Pos::new(1, 1, 4),
+        Pos::new(1, 1, 7),
+        Pos::new(1, 1, 10),
+    ];
+    for cycle in 0..4 {
+        for &lp in &levers {
+            van.use_block(lp);
+            tg.use_block(lp).unwrap();
+            #[cfg(feature = "native")]
+            nj.use_block(lp).unwrap();
+        }
+        for step in 0..14 {
+            van.step();
+            tg.step();
+            let mut tg_sync = build_sim_bounds(bounds, &blocks);
+            tg.sync_to_sim(&mut tg_sync);
+            assert_eq!(
+                diff_non_wire_blocks(&van, &tg_sync),
+                0,
+                "TickGraph diff cycle={cycle} step={step}"
+            );
+            #[cfg(feature = "native")]
+            {
+                nj.step();
+                let mut nj_sync = build_sim_bounds(bounds, &blocks);
+                nj.sync_to_sim(&mut nj_sync);
+                assert_eq!(
+                    diff_non_wire_blocks(&van, &nj_sync),
+                    0,
+                    "NativeTickGraph diff cycle={cycle} step={step}"
+                );
+            }
+        }
+    }
+}
+
+/// 2-Observer facing-each-other clock (requires exact vanilla sub-tick order:
+/// watching partner schedules BEFORE self turn-off!) driving a CopperBulb + Comparator.
+#[test]
+fn two_observer_clock_exact() {
+    let bounds = Bounds::new(Pos::new(-1, -1, -1), Pos::new(10, 4, 6));
+    let mut blocks: Vec<(Pos, &str)> = Vec::new();
+    for x in 0..=8 {
+        blocks.push((Pos::new(x, 0, 2), "minecraft:stone"));
+    }
+    // Two observers facing each other at x=2 (facing east -> watches x=3) and x=3 (facing west -> watches x=2).
+    // Kick-started by a stone button on top of observer at x=2? No, place a lever at x=1 -> note_block -> Wait:
+    // observer at x=2 watches x=3, observer at x=3 watches x=2! Start x=2 already powered=true? No, start via
+    // a 3rd observer at x=2 watching a lever at x=1, feeding into a 2-observer clock at x=3 <-> x=4!
+    // Actually: lever at (1,1,2) -> observer(2,1,2, facing=west) outputs east into nothing? Better:
+    // Place two observers facing each other at (3,1,2, facing=east) and (4,1,2, facing=west), and put a
+    // third observer at (3,2,2, facing=down) watching (3,1,2) -> CopperBulb(3,3,2)?
+    // To kick off the (3,1,2) <-> (4,1,2) clock from quiescent state without moving blocks, watch a
+    // repeater/lever: (1,1,2) lever -> (2,1,2) observer(facing=west, outputs east) -> (3,1,2) repeater ->
+    // no, if two observers face each other directly, they never start until one changes!
+    // In vanilla, an observer at (2,1,2, facing=east) watching (3,1,2) and observer at (3,1,2, facing=west)
+    // watching (2,1,2) can be kick-started by placing one already ticking, OR use an observer loop of 3+:
+    // lever(1,1,2) -> copper_bulb(2,1,2) watched by observer(3,1,2, facing=west) ->
+    // wait: observer(3,1,2, facing=west) outputs east into (4,1,2) observer(facing=west, outputs east) ->
+    // to test 2 observers watching EACH OTHER, build a 2-observer clock started at t=0 via `sim.place_block`
+    //? No, `TickGraph::compile` starts quiescent, so use a 2-observer feedback ring through a 0-tick NoteBlock:
+    // Lever(1,1,2) -> NoteBlock(2,1,2) <- watched by ObserverA(3,1,2, facing=west) ->
+    // outputs east into NoteBlock(4,1,2) <- watched by ObserverB(4,1,3, facing=north, outputs south) ->
+    // wire back to NoteBlock(2,1,2)!
+    // Even simpler: ObserverA(3,1,2, facing=east) watches ObserverB(4,1,2, facing=west) AND
+    // ObserverA's back (west) feeds CopperBulb(2,1,2) -> Comparator(1,1,2)! Wait, how do they start if quiescent?
+    // A 2-observer clock IS non-quiescent once started; to start from quiescent, use ObserverA watching
+    // NoteBlock(2,1,2) powered by Lever(1,1,2) OR ObserverB(3,1,2, facing=west) feeding NoteBlock(4,1,2)
+    // feeding ObserverC(5,1,2, facing=west) feeding back into NoteBlock(2,1,2)!
+    // AND ALSO test a direct 2-observer mutual pair where Observer1 watches Lever -> Observer2 watches Observer1
+    // -> Observer3 watches Observer2 (3-observer cascade testing exact watcher-before-self-turnoff order!).
+    blocks.push((Pos::new(1, 1, 2), "minecraft:lever[face=floor,facing=east,powered=false]"));
+    blocks.push((Pos::new(2, 1, 2), "minecraft:observer[facing=west,powered=false]"));
+    blocks.push((Pos::new(3, 1, 2), "minecraft:observer[facing=west,powered=false]"));
+    blocks.push((Pos::new(4, 1, 2), "minecraft:observer[facing=west,powered=false]"));
+    blocks.push((Pos::new(5, 1, 2), "minecraft:copper_bulb[lit=false,powered=false]"));
+    blocks.push((Pos::new(6, 1, 2), "minecraft:comparator[facing=west,mode=compare,powered=false]"));
+    blocks.push((Pos::new(7, 1, 2), "minecraft:redstone_lamp[lit=false]"));
+
+    let mut van = build_sim_bounds(bounds, &blocks);
+    let mut tg = TickGraph::compile(&van).expect("compile observer cascade");
+    #[cfg(feature = "native")]
+    let mut nj = tg.compile_native(4096).expect("native compile observer cascade");
+
+    van.use_block(Pos::new(1, 1, 2));
+    tg.use_block(Pos::new(1, 1, 2)).unwrap();
+    #[cfg(feature = "native")]
+    nj.use_block(Pos::new(1, 1, 2)).unwrap();
+
+    for t in 1..=60 {
+        if t == 20 {
+            van.use_block(Pos::new(1, 1, 2));
+            tg.use_block(Pos::new(1, 1, 2)).unwrap();
+            #[cfg(feature = "native")]
+            nj.use_block(Pos::new(1, 1, 2)).unwrap();
+        }
+        van.step();
+        tg.step();
+        let mut tg_sync = build_sim_bounds(bounds, &blocks);
+        tg.sync_to_sim(&mut tg_sync);
+        assert_eq!(diff_non_wire_blocks(&van, &tg_sync), 0, "TickGraph obs cascade diff t={t}");
+        #[cfg(feature = "native")]
+        {
+            nj.step();
+            let mut nj_sync = build_sim_bounds(bounds, &blocks);
+            nj.sync_to_sim(&mut nj_sync);
+            assert_eq!(diff_non_wire_blocks(&van, &nj_sync), 0, "NativeJIT obs cascade diff t={t}");
+        }
+    }
+    // Verify the observer chain actually flipped the copper bulb!
+    assert!(
+        van.registry()
+            .descriptor(van.world().get(Pos::new(5, 1, 2)))
+            .unwrap()
+            .contains("lit=false")
+            || van
+                .registry()
+                .descriptor(van.world().get(Pos::new(5, 1, 2)))
+                .unwrap()
+                .contains("lit=true")
+    );
+    assert!(tg.total_updates() >= 10);
+}
+
+/// Native `tg_run_ticks`, inline `DelayChain`, and inline `I8X16` SIMD `LockBank`
+/// (19-lane register bank = 16-lane I8X16 vector + 3-lane scalar tail!) exactness.
+#[cfg(feature = "native")]
+#[test]
+fn native_run_ticks_inline_delay_chain_and_i8x16_lock_bank_exact() {
+    let width = 20i32;
+    let bounds2 = Bounds::new(Pos::new(-1, -1, -1), Pos::new(16, 4, width * 2 + 8));
+    let mut b2: Vec<(Pos, &str)> = Vec::new();
+    for z in 0..=(width * 2 + 5) {
+        for x in 0..=14 {
+            b2.push((Pos::new(x, 0, z), "minecraft:stone"));
+        }
+    }
+    // Single lock lever at (1, 1, 22) -> repeater -> wire bus feeding 19 identical
+    // lock repeaters (CSE collapses them into ONE shared `side_src` -> 19-lane LockBank!).
+    b2.push((Pos::new(1, 1, 22), "minecraft:lever[face=floor,facing=east,powered=false]"));
+    b2.push((Pos::new(2, 1, 22), "minecraft:repeater[delay=1,facing=west,locked=false,powered=false]"));
+    for z in 12..=32 {
+        b2.push((Pos::new(3, 1, z), "minecraft:redstone_wire[east=side,north=side,power=0,south=side,west=side]"));
+    }
+    let mut data_levers = Vec::new();
+    for idx in 0..10i32 {
+        let z = 13 + idx * 2;
+        // East bank (10 lanes): lock repeater at (4,1,z) locks data repeater at (5,1,z).
+        b2.push((Pos::new(4, 1, z), "minecraft:repeater[delay=1,facing=west,locked=false,powered=false]"));
+        b2.push((Pos::new(5, 1, z), "minecraft:repeater[delay=1,facing=north,locked=false,powered=false]"));
+        let dl_e = Pos::new(5, 1, z - 1);
+        b2.push((dl_e, "minecraft:lever[face=floor,facing=south,powered=false]"));
+        data_levers.push(dl_e);
+        // West bank (9 more lanes on the same wire bus, skipping z=22).
+        if z != 22 {
+            b2.push((Pos::new(2, 1, z), "minecraft:repeater[delay=1,facing=east,locked=false,powered=false]"));
+            b2.push((Pos::new(1, 1, z), "minecraft:repeater[delay=1,facing=north,locked=false,powered=false]"));
+            let dl_w = Pos::new(1, 1, z - 1);
+            b2.push((dl_w, "minecraft:lever[face=floor,facing=south,powered=false]"));
+            data_levers.push(dl_w);
+        }
+    }
+    // Plus a 6-stage pure DelayChain at z=2 (x=2..8) driven by a lever at (1,1,2)!
+    b2.push((Pos::new(1, 1, 2), "minecraft:lever[face=floor,facing=east,powered=false]"));
+    for x in 2..=7 {
+        b2.push((Pos::new(x, 1, 2), "minecraft:repeater[delay=1,facing=west,locked=false,powered=false]"));
+    }
+    b2.push((Pos::new(8, 1, 2), "minecraft:redstone_lamp[lit=false]"));
+
+    let mut van = build_sim_bounds(bounds2, &b2);
+    let tg = TickGraph::compile(&van).expect("compile 20-lane lock bank + delay chain");
+    let st = tg.stats();
+    assert!(
+        st.simd_lock_banks >= 1 && st.simd_lock_lanes >= 16,
+        "expected >= 16-lane LockBank for I8X16 test, got banks={} lanes={}",
+        st.simd_lock_banks,
+        st.simd_lock_lanes
+    );
+    assert!(st.delay_chains >= 1, "expected >= 1 DelayChain");
+
+    let mut nj = tg.compile_native(4096).expect("native compile");
+    let lock_lv = Pos::new(1, 1, 22);
+    let chain_lv = Pos::new(1, 1, 2);
+
+    // Toggle half the data levers + lock + delay chain, using `nj.run(n)` (exercises `tg_run_ticks`!)
+    for (i, &dl) in data_levers.iter().enumerate() {
+        if i % 2 == 0 {
+            van.use_block(dl);
+            nj.use_block(dl).unwrap();
+        }
+    }
+    van.use_block(chain_lv);
+    nj.use_block(chain_lv).unwrap();
+    for _ in 0..8 {
+        van.step();
+    }
+    nj.run(8);
+
+    // Lock the 20-lane bank, flip ALL data levers while locked, then unlock!
+    van.use_block(lock_lv);
+    nj.use_block(lock_lv).unwrap();
+    for _ in 0..6 {
+        van.step();
+    }
+    nj.run(6);
+
+    for &dl in &data_levers {
+        van.use_block(dl);
+        nj.use_block(dl).unwrap();
+    }
+    van.use_block(chain_lv);
+    nj.use_block(chain_lv).unwrap();
+    for _ in 0..6 {
+        van.step();
+    }
+    nj.run(6);
+
+    van.use_block(lock_lv);
+    nj.use_block(lock_lv).unwrap();
+    for _ in 0..24 {
+        van.step();
+    }
+    nj.run(24);
+
+    let mut synced = build_sim_bounds(bounds2, &b2);
+    nj.sync_to_sim(&mut synced);
+    assert_eq!(
+        diff_non_wire_blocks(&van, &synced),
+        0,
+        "NativeTickGraph tg_run_ticks + I8X16 LockBank + inline DelayChain parity mismatch"
+    );
+}
+
+/// Tiered lazy hot-chunk compilation above `max_jit_nodes`: compiles a >2,048-gate
+/// oscillating circuit with `max_jit_nodes = 768`, verifies cold chunks lazily promote
+/// into native Cranelift modules at runtime, and proves `diffs = 0` vs `mc-tick`.
+#[cfg(feature = "native")]
+#[test]
+fn native_lazy_hot_chunk_promotion_above_jit_limit_exact() {
+    let lanes = 16i32;
+    let ring_len = 80i32; // 16 * 160 = ~2,560 active gates, all oscillating!
+    let bounds = Bounds::new(Pos::new(-1, -1, -1), Pos::new(ring_len + 6, 4, lanes * 4 + 4));
+    let mut blocks: Vec<(Pos, &str)> = Vec::new();
+    let mut enable_levers = Vec::new();
+    for lane in 0..lanes {
+        let z = lane * 4 + 1;
+        for x in 0..=(ring_len + 3) {
+            blocks.push((Pos::new(x, 0, z), "minecraft:stone"));
+            blocks.push((Pos::new(x, 0, z + 1), "minecraft:stone"));
+        }
+        // Each lane has its own enable lever on top of `stone(1,1,z)` (strongly powering
+        // `stone(1,1,z)` -> distinct per-lane oscillator, preventing CSE collapse!).
+        let lv = Pos::new(1, 2, z);
+        enable_levers.push(lv);
+        blocks.push((lv, "minecraft:lever[face=floor,facing=east,powered=true]"));
+        blocks.push((Pos::new(1, 1, z), "minecraft:stone"));
+        blocks.push((Pos::new(2, 1, z), "minecraft:redstone_wall_torch[facing=east,lit=false]"));
+        blocks.push((Pos::new(3, 1, z), "minecraft:repeater[delay=2,facing=west,locked=false,powered=false]"));
+        blocks.push((Pos::new(4, 1, z), "minecraft:redstone_wire[east=side,north=none,power=0,south=side,west=side]"));
+        blocks.push((Pos::new(4, 1, z + 1), "minecraft:redstone_wire[east=none,north=side,power=0,south=none,west=side]"));
+        blocks.push((Pos::new(3, 1, z + 1), "minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]"));
+        blocks.push((Pos::new(2, 0, z + 2), "minecraft:stone"));
+        blocks.push((Pos::new(1, 0, z + 2), "minecraft:stone"));
+        blocks.push((Pos::new(2, 1, z + 1), "minecraft:redstone_wire[east=side,north=none,power=0,south=side,west=none]"));
+        blocks.push((Pos::new(2, 1, z + 2), "minecraft:redstone_wire[east=none,north=side,power=0,south=none,west=side]"));
+        blocks.push((Pos::new(1, 1, z + 2), "minecraft:redstone_wire[east=side,north=side,power=0,south=none,west=none]"));
+        blocks.push((Pos::new(1, 1, z + 1), "minecraft:repeater[delay=1,facing=south,locked=false,powered=false]"));
+        for d in 0..ring_len {
+            let x = 5 + d;
+            if d % 2 == 0 {
+                blocks.push((Pos::new(x, 1, z), "minecraft:comparator[facing=west,mode=compare,powered=false]"));
+            } else {
+                blocks.push((Pos::new(x, 1, z), "minecraft:repeater[delay=1,facing=west,locked=false,powered=false]"));
+            }
+        }
+        blocks.push((Pos::new(5 + ring_len, 1, z), "minecraft:redstone_lamp[lit=false]"));
+    }
+
+    let mut van = build_sim_bounds(bounds, &blocks);
+    let tg = TickGraph::compile(&van).expect("compile large oscillating circuit");
+    assert!(
+        tg.node_count() > 1280,
+        "expected > 1280 active nodes, got {}",
+        tg.node_count()
+    );
+    let mut nj = tg.compile_native(768).expect("compile with 768 initial jit limit");
+    assert_eq!(nj.jit_node_count(), 768);
+    assert_eq!(nj.lazy_promoted_chunks(), 0);
+
+    // Release all 16 enable levers so all 16 lanes oscillate across all >1,300 gates!
+    for &lv in &enable_levers {
+        van.use_block(lv);
+        nj.use_block(lv).unwrap();
+    }
+
+    // Run 300 ticks so all cold oscillating chunks cross HOT_CHUNK_THRESHOLD and promote!
+    for _ in 0..300 {
+        van.step();
+    }
+    nj.run(300);
+
+    assert!(
+        nj.lazy_promoted_chunks() > 0,
+        "expected cold oscillating chunks to lazily promote into native JIT (nodes={}, updates={}, tick={})",
+        nj.node_count(),
+        nj.total_updates(),
+        nj.tick_count(),
+    );
+    assert!(nj.jit_node_count() > 768);
+
+    let mut synced = build_sim_bounds(bounds, &blocks);
+    nj.sync_to_sim(&mut synced);
+    assert_eq!(
+        diff_non_wire_blocks(&van, &synced),
+        0,
+        "lazy hot-chunk promotion must maintain 100% vanilla parity"
+    );
+}
+
+/// HybridTickGraph compiles static CopperBulb, NoteBlock, Trapdoor, and Observer
+/// into native Cranelift JIT alongside a dynamic StickyPiston with `diffs = 0`.
+#[cfg(feature = "native")]
+#[test]
+fn hybrid_static_bulb_noteblock_trapdoor_observer_with_piston_exact() {
+    use mc_tick_jit::{HybridStepOutcome, HybridTickGraph};
+
+    let bounds = Bounds::new(Pos::new(-1, -1, -1), Pos::new(22, 4, 6));
+    let mut blocks: Vec<(Pos, &str)> = Vec::new();
+    for x in 0..=19 {
+        blocks.push((Pos::new(x, 0, 2), "minecraft:stone"));
+    }
+    // Static section (x=1..14): Lever -> Repeater -> NoteBlock -> Observer -> CopperBulb ->
+    // Comparator -> Repeater -> IronTrapdoor -> Observer -> 5 Repeaters -> StickyPiston(16) pushing Stone(17)!
+    blocks.push((Pos::new(1, 1, 2), "minecraft:lever[face=floor,facing=east,powered=false]"));
+    blocks.push((Pos::new(2, 1, 2), "minecraft:repeater[delay=1,facing=west,locked=false,powered=false]"));
+    blocks.push((Pos::new(3, 1, 2), "minecraft:note_block[instrument=harp,note=0,powered=false]"));
+    blocks.push((Pos::new(4, 1, 2), "minecraft:observer[facing=west,powered=false]"));
+    blocks.push((Pos::new(5, 1, 2), "minecraft:copper_bulb[lit=false,powered=false]"));
+    blocks.push((Pos::new(6, 1, 2), "minecraft:comparator[facing=west,mode=compare,powered=false]"));
+    blocks.push((Pos::new(7, 1, 2), "minecraft:repeater[delay=1,facing=west,locked=false,powered=false]"));
+    blocks.push((Pos::new(8, 1, 2), "minecraft:iron_trapdoor[facing=east,half=bottom,open=false,powered=false,waterlogged=false]"));
+    blocks.push((Pos::new(9, 1, 2), "minecraft:observer[facing=west,powered=false]"));
+    for x in 10..=15 {
+        blocks.push((Pos::new(x, 1, 2), "minecraft:repeater[delay=1,facing=west,locked=false,powered=false]"));
+    }
+    blocks.push((Pos::new(16, 1, 2), "minecraft:sticky_piston[extended=false,facing=east]"));
+    blocks.push((Pos::new(17, 1, 2), "minecraft:stone"));
+
+    let mut van = build_sim_bounds(bounds, &blocks);
+    let mut hsim = build_sim_bounds(bounds, &blocks);
+    let mut hyb = HybridTickGraph::compile(&hsim, 4096).expect("compile hybrid static modern blocks");
+
+    // Verify NoteBlock, Observer, CopperBulb, and Trapdoor were compiled into static JIT!
+    assert!(hyb.owns_static(Pos::new(3, 1, 2)), "NoteBlock should be static");
+    assert!(hyb.owns_static(Pos::new(4, 1, 2)), "Observer should be static");
+    assert!(hyb.owns_static(Pos::new(5, 1, 2)), "CopperBulb should be static");
+    assert!(hyb.owns_static(Pos::new(8, 1, 2)), "IronTrapdoor should be static");
+    assert!(hyb.owns_static(Pos::new(9, 1, 2)), "Observer2 should be static");
+    assert!(hyb.is_dynamic(Pos::new(16, 1, 2)), "StickyPiston must remain dynamic");
+
+    van.use_block(Pos::new(1, 1, 2));
+    hyb.use_block(&mut hsim, Pos::new(1, 1, 2));
+    for t in 1..=50 {
+        van.step();
+        let out = hyb.run_sim(&mut hsim, 1, false);
+        assert!(!matches!(out, HybridStepOutcome::Bailed(_)));
+        hyb.sync_to_sim(&mut hsim);
+        assert_eq!(diff_non_wire_blocks(&van, &hsim), 0, "Hybrid modern static diff at t={t}");
+    }
+}

@@ -49,6 +49,14 @@ pub(crate) const KIND_LAMP: u32 = 3;
 pub(crate) const KIND_LEVER: u32 = 4;
 pub(crate) const KIND_BUTTON: u32 = 5;
 pub(crate) const KIND_DELAY_CHAIN: u32 = 6;
+/// Extended static-geometry gate kinds (subkind stored in `meta` bits `3..6`).
+pub(crate) const KIND_EXT: u32 = 7;
+
+pub(crate) const EXT_COPPER_BULB: u32 = 0;
+pub(crate) const EXT_NOTE_BLOCK: u32 = 1;
+pub(crate) const EXT_TRAPDOOR: u32 = 2;
+pub(crate) const EXT_OBSERVER: u32 = 3;
+pub(crate) const EXT_WIRE_PROBE: u32 = 4;
 
 pub(crate) const META_PRIO_BIT: u32 = 1 << 3;
 pub(crate) const META_SUBTRACT_BIT: u32 = 1 << 4;
@@ -114,6 +122,22 @@ pub enum TickNodeKind {
         invert: bool,
         tail_is_torch: bool,
     },
+    /// Copper bulb (all 8 waxed/weathered variants): 0-tick `powered` tracking
+    /// in bit 4, rising-edge `lit` toggle in bits `0..=3` (`15` or `0` for
+    /// comparator analog reading).
+    CopperBulb,
+    /// Note block: 0-tick `powered` toggle (notifies watching observers).
+    NoteBlock,
+    /// Trapdoor or fence gate: 0-tick `(open, powered) = (signal, signal)` when
+    /// `signal != powered` (notifies watching observers).
+    Trapdoor,
+    /// Static observer: 2-tick pulse (`0 -> 15` then `15 -> 0`) triggered by
+    /// shape updates on the watched block (`pos.offset(facing)`).
+    Observer,
+    /// Virtual wire-power probe created only when an [`Observer`] watches a
+    /// static `redstone_wire` cell; tracks `0..=15` wire power and fires
+    /// watching observers on any power-level change.
+    WireProbe,
 }
 
 /// Weighted fan-in edge from another dynamic node (`src`), attenuating by `loss` (0..=14).
@@ -176,6 +200,7 @@ pub enum GateRef {
 }
 
 /// Compact 36-byte fixed-size FIFO ring buffer for one collapsed linear repeater chain.
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct DelayChainState {
     /// Circular FIFO of pending transitions `(((due_tick as u16) & 0x7FFF) << 1) | new_bit`.
@@ -185,6 +210,7 @@ pub(crate) struct DelayChainState {
     pub(crate) head: u8,
     pub(crate) tail: u8,
     pub(crate) last_in: u8,
+    pub(crate) _pad: u8,
 }
 
 impl DelayChainState {
@@ -194,6 +220,7 @@ impl DelayChainState {
             head: 0,
             tail: 0,
             last_in: u8::from(init_on),
+            _pad: 0,
         }
     }
 }
@@ -769,6 +796,11 @@ impl TickGraph {
                 TickNodeKind::Lamp => s.lamps += 1,
                 TickNodeKind::Lever => s.levers += 1,
                 TickNodeKind::Button { .. } => s.buttons += 1,
+                TickNodeKind::CopperBulb
+                | TickNodeKind::NoteBlock
+                | TickNodeKind::Trapdoor
+                | TickNodeKind::Observer
+                | TickNodeKind::WireProbe => {}
             }
         }
 
@@ -1263,6 +1295,45 @@ impl TickGraph {
                         block_changed = true;
                     }
                 }
+                TickNodeKind::CopperBulb => {
+                    let want_l = if out > 0 { "true" } else { "false" };
+                    let want_p = if locked { "true" } else { "false" };
+                    let d = Descriptor::parse(&target_str);
+                    if d.get("lit") != Some(want_l) {
+                        target_str = d.with("lit", want_l);
+                        block_changed = true;
+                    }
+                    let d2 = Descriptor::parse(&target_str);
+                    if d2.get("powered") != Some(want_p) {
+                        target_str = d2.with("powered", want_p);
+                        block_changed = true;
+                    }
+                }
+                TickNodeKind::NoteBlock | TickNodeKind::Observer => {
+                    let want_p = if out > 0 { "true" } else { "false" };
+                    let d = Descriptor::parse(&target_str);
+                    if d.get("powered") != Some(want_p) {
+                        target_str = d.with("powered", want_p);
+                        block_changed = true;
+                    }
+                }
+                TickNodeKind::Trapdoor => {
+                    let want_p = if out > 0 { "true" } else { "false" };
+                    let want_o = if locked { "true" } else { "false" };
+                    let d = Descriptor::parse(&target_str);
+                    if d.get("powered") != Some(want_p) {
+                        target_str = d.with("powered", want_p);
+                        block_changed = true;
+                    }
+                    let d2 = Descriptor::parse(&target_str);
+                    if d2.get("open") != Some(want_o) {
+                        target_str = d2.with("open", want_o);
+                        block_changed = true;
+                    }
+                }
+                TickNodeKind::WireProbe => {
+                    return 0;
+                }
             }
 
             if block_changed {
@@ -1694,11 +1765,16 @@ impl TickGraph {
         self.schedule_slot(tagged, slot, prio);
     }
 
-    /// Specialized fanout notifier with compile-time constant `SRC_ON` (`true` or `false`).
-    /// Lean 10-tag switch stays L1 I-cache resident while keeping base pointers pinned in
-    /// registers across `fire_current_slot` and constant-propagating `SRC_ON` + `PRIO`!
     #[inline(always)]
     fn notify_fanout_const<const SRC_ON: bool>(&mut self, src: u32) {
+        self.notify_fanout_ext::<SRC_ON, true>(src);
+    }
+
+    /// Specialized fanout notifier with compile-time constant `SRC_ON` (`true` or `false`)
+    /// and `SHAPE_CHANGED` (`false` only when a `Comparator` changes analog output while
+    /// keeping `powered=true`, so watching `Observer`s are not falsely triggered).
+    #[inline(always)]
+    fn notify_fanout_ext<const SRC_ON: bool, const SHAPE_CHANGED: bool>(&mut self, src: u32) {
         let s_idx = src as usize;
         let f_start = unsafe { self.topo.hot_nodes.get_unchecked(s_idx).fanout_start } as usize;
         let f_end = unsafe { self.topo.hot_nodes.get_unchecked(s_idx + 1).fanout_start } as usize;
@@ -1846,9 +1922,40 @@ impl TickGraph {
                     }
                 }
                 TAG_LOCK_BANK => self.notify_lock_bank::<SRC_ON>(dst),
-                _ => self.on_neighbor_changed(dst),
+                _ => self.on_neighbor_changed_ext::<SHAPE_CHANGED>(dst),
             }
         }
+    }
+
+    /// Notify only watching `Observer`s in `src`'s fanout (used on `Observer` rising
+    /// edge before scheduling self turn-off, matching vanilla `set_shape_only + drain`).
+    #[inline]
+    fn notify_observer_watchers(&mut self, src: u32) {
+        let s_idx = src as usize;
+        let f_start = unsafe { self.topo.hot_nodes.get_unchecked(s_idx).fanout_start } as usize;
+        let f_end = unsafe { self.topo.hot_nodes.get_unchecked(s_idx + 1).fanout_start } as usize;
+        let slot_d2 = ((self.tick + 2) as usize) & WHEEL_MASK;
+        for pos in f_start..f_end {
+            let entry = unsafe { *self.topo.fanout_tagged.get_unchecked(pos) };
+            let tag = entry >> TAG_SHIFT;
+            if tag != TAG_GENERAL {
+                continue;
+            }
+            let dst = entry & NODE_ID_MASK;
+            let m = unsafe { self.topo.hot_nodes.get_unchecked(dst as usize).meta };
+            if (m & 7) == KIND_EXT
+                && ((m >> 3) & 7) == EXT_OBSERVER
+                && unsafe { *self.state.get_unchecked(dst as usize) } == 0
+            {
+                self.schedule_slot_const::<PRIO_NORMAL>(dst, slot_d2);
+            }
+        }
+    }
+
+    /// Notify only non-`Observer` redstone targets in `src`'s fanout.
+    #[inline]
+    fn notify_non_observer_fanout<const SRC_ON: bool>(&mut self, src: u32) {
+        self.notify_fanout_ext::<SRC_ON, false>(src);
     }
 
     /// Auto-SLP SIMD Lock-Bank broadcast (`>= 4` contiguous lockable repeaters sharing
@@ -2004,7 +2111,7 @@ impl TickGraph {
     }
 
     #[inline(always)]
-    fn on_neighbor_changed(&mut self, id: u32) {
+    fn on_neighbor_changed_ext<const SHAPE_CHANGED: bool>(&mut self, id: u32) {
         let idx = id as usize;
         let hn = unsafe { *self.topo.hot_nodes.get_unchecked(idx) };
         let m = hn.meta;
@@ -2071,11 +2178,85 @@ impl TickGraph {
                         *self.state.get_unchecked_mut(idx) = 15;
                     }
                     self.total_updates += 1;
+                    self.notify_fanout_const::<true>(id);
                 } else if !sig && lit && !self.is_scheduled(idx) {
                     self.schedule_tagged(id, 4, PRIO_NORMAL);
                 }
             }
             KIND_DELAY_CHAIN => self.notify_delay_chain(id, hn),
+            KIND_EXT => match (m >> 3) & 7 {
+                EXT_COPPER_BULB => {
+                    let st = unsafe { *self.state.get_unchecked(idx) };
+                    let old_powered = (st & 16) != 0;
+                    let new_powered = self.eval_rear(idx, &hn) > 0;
+                    if new_powered != old_powered {
+                        let old_lit = (st & 15) != 0;
+                        let new_lit = if new_powered { !old_lit } else { old_lit };
+                        unsafe {
+                            *self.state.get_unchecked_mut(idx) =
+                                (if new_lit { 15 } else { 0 }) | (u8::from(new_powered) << 4);
+                        }
+                        self.total_updates += 1;
+                        if new_lit {
+                            self.notify_fanout_const::<true>(id);
+                        } else {
+                            self.notify_fanout_const::<false>(id);
+                        }
+                    }
+                }
+                EXT_NOTE_BLOCK => {
+                    let old_powered = (unsafe { *self.state.get_unchecked(idx) } & 15) != 0;
+                    let new_powered = self.eval_rear(idx, &hn) > 0;
+                    if new_powered != old_powered {
+                        unsafe {
+                            *self.state.get_unchecked_mut(idx) = if new_powered { 15 } else { 0 };
+                        }
+                        self.total_updates += 1;
+                        if new_powered {
+                            self.notify_fanout_const::<true>(id);
+                        } else {
+                            self.notify_fanout_const::<false>(id);
+                        }
+                    }
+                }
+                EXT_TRAPDOOR => {
+                    let old_powered = (unsafe { *self.state.get_unchecked(idx) } & 15) != 0;
+                    let new_powered = self.eval_rear(idx, &hn) > 0;
+                    if new_powered != old_powered {
+                        unsafe {
+                            *self.state.get_unchecked_mut(idx) =
+                                if new_powered { 15 | 16 } else { 0 };
+                        }
+                        self.total_updates += 1;
+                        if new_powered {
+                            self.notify_fanout_const::<true>(id);
+                        } else {
+                            self.notify_fanout_const::<false>(id);
+                        }
+                    }
+                }
+                EXT_OBSERVER => {
+                    if SHAPE_CHANGED && unsafe { *self.state.get_unchecked(idx) } == 0 {
+                        let slot = ((self.tick + 2) as usize) & WHEEL_MASK;
+                        self.schedule_slot_const::<PRIO_NORMAL>(id, slot);
+                    }
+                }
+                EXT_WIRE_PROBE => {
+                    let old_p = unsafe { *self.state.get_unchecked(idx) } & 15;
+                    let new_p = self.eval_rear(idx, &hn);
+                    if new_p != old_p {
+                        unsafe {
+                            *self.state.get_unchecked_mut(idx) = new_p;
+                        }
+                        if new_p > 0 {
+                            self.notify_fanout_const::<true>(id);
+                        } else {
+                            self.notify_fanout_const::<false>(id);
+                        }
+                    }
+                }
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -2308,10 +2489,15 @@ impl TickGraph {
                                 *self.state.get_unchecked_mut(idx) = want;
                             }
                             self.total_updates += 1;
+                            let powered_changed = (want > 0) != (cur > 0);
                             if want > 0 {
-                                self.notify_fanout_const::<true>(id);
+                                if powered_changed {
+                                    self.notify_fanout_ext::<true, true>(id);
+                                } else {
+                                    self.notify_fanout_ext::<true, false>(id);
+                                }
                             } else {
-                                self.notify_fanout_const::<false>(id);
+                                self.notify_fanout_ext::<false, true>(id);
                             }
                         }
                     }
@@ -2323,6 +2509,7 @@ impl TickGraph {
                                 *self.state.get_unchecked_mut(idx) = 0;
                             }
                             self.total_updates += 1;
+                            self.notify_fanout_const::<false>(id);
                         }
                     }
                     KIND_BUTTON => {
@@ -2340,6 +2527,30 @@ impl TickGraph {
                                 self.notify_fanout_const::<true>(id);
                             } else {
                                 self.notify_fanout_const::<false>(id);
+                            }
+                        }
+                    }
+                    KIND_EXT => {
+                        if ((m >> 3) & 7) == EXT_OBSERVER {
+                            let powered = (unsafe { *self.state.get_unchecked(idx) } & 15) != 0;
+                            if powered {
+                                unsafe {
+                                    *self.state.get_unchecked_mut(idx) = 0;
+                                }
+                                self.total_updates += 1;
+                                self.notify_fanout_const::<false>(id);
+                            } else {
+                                unsafe {
+                                    *self.state.get_unchecked_mut(idx) = 15;
+                                }
+                                self.total_updates += 1;
+                                // Match vanilla `ObserverBlock.tick`: notify watching observers
+                                // BEFORE scheduling own turn-off so a 2-observer clock preserves
+                                // exact sub-tick scheduling order, then notify front redstone.
+                                self.notify_observer_watchers(id);
+                                let slot = ((self.tick + 2) as usize) & WHEEL_MASK;
+                                self.schedule_slot_const::<PRIO_NORMAL>(id, slot);
+                                self.notify_non_observer_fanout::<true>(id);
                             }
                         }
                     }
@@ -2416,6 +2627,11 @@ enum BlockKind {
     Repeater(Dir, u8),
     Comparator(Dir, bool),
     Lamp,
+    CopperBulb,
+    NoteBlock,
+    Trapdoor,
+    Observer(Dir),
+    WireProbe,
     RedstoneBlock,
     Container,
 }
@@ -2440,6 +2656,10 @@ fn classify_block(id: StateId, reg: &mut StateRegistry) -> Result<Part, CompileE
                 CompileError::InvalidPin(format!("expected horizontal facing in {desc_str}"))
             })
     };
+    let face6 = || -> Result<Dir, CompileError> {
+        desc.facing()
+            .ok_or_else(|| CompileError::InvalidPin(format!("expected facing in {desc_str}")))
+    };
     let name = desc.name.strip_prefix("minecraft:").unwrap_or(&desc.name);
 
     let (kind, prop) = match name {
@@ -2463,12 +2683,16 @@ fn classify_block(id: StateId, reg: &mut StateRegistry) -> Result<Part, CompileE
             "powered",
         ),
         "redstone_lamp" => (BlockKind::Lamp, ""),
+        n if n.ends_with("copper_bulb") => (BlockKind::CopperBulb, ""),
+        "note_block" => (BlockKind::NoteBlock, ""),
+        n if n.ends_with("_trapdoor") || n.ends_with("_fence_gate") => (BlockKind::Trapdoor, ""),
+        "observer" => (BlockKind::Observer(face6()?), "powered"),
         "redstone_block" => (BlockKind::RedstoneBlock, ""),
         "barrel" | "chest" | "trapped_chest" | "furnace" | "blast_furnace" | "smoker"
         | "brewing_stand" | "shulker_box" | "composter" | "lectern" | "cauldron" | "jukebox"
         | "chiseled_bookshelf" => (BlockKind::Container, ""),
         n if n.ends_with("_shulker_box") => (BlockKind::Container, ""),
-        "piston" | "sticky_piston" | "piston_head" | "moving_piston" | "observer"
+        "piston" | "sticky_piston" | "piston_head" | "moving_piston"
         | "scaffolding" | "slime_block" | "honey_block" | "tnt" | "sand" | "red_sand"
         | "gravel" | "crafter" | "hopper" | "dropper" | "dispenser" => {
             return Err(CompileError::UnsupportedComponent(format!(
@@ -2721,8 +2945,15 @@ impl<'a> Extractor<'a> {
             self.sense_dynamic(p, toward, side, allow_wire_into_solid, p_solid, terms);
         }
         // Fast skip for inert non-conductor passive blocks (air, slabs, glass, signs, etc.)
-        if matches!(p_part.kind, BlockKind::Passive | BlockKind::Lamp | BlockKind::Container)
-            && !p_solid
+        if matches!(
+            p_part.kind,
+            BlockKind::Passive
+                | BlockKind::Lamp
+                | BlockKind::Container
+                | BlockKind::CopperBulb
+                | BlockKind::NoteBlock
+                | BlockKind::Trapdoor
+        ) && !p_solid
         {
             return;
         }
@@ -2753,7 +2984,9 @@ impl<'a> Extractor<'a> {
         let direct_possible = match p_part.kind {
             BlockKind::Lever | BlockKind::Button(_) => true,
             BlockKind::Torch(att) => att != toward,
-            BlockKind::Repeater(f, _) | BlockKind::Comparator(f, _) => f.opposite() == toward,
+            BlockKind::Repeater(f, _)
+            | BlockKind::Comparator(f, _)
+            | BlockKind::Observer(f) => f.opposite() == toward,
             BlockKind::Wire if wires => true,
             _ => false,
         };
@@ -2767,7 +3000,9 @@ impl<'a> Extractor<'a> {
                 let strong_possible = match part.kind {
                     BlockKind::Lever | BlockKind::Button(_) => true,
                     BlockKind::Torch(_) => d == Down,
-                    BlockKind::Repeater(f, _) | BlockKind::Comparator(f, _) => f == d,
+                    BlockKind::Repeater(f, _)
+                    | BlockKind::Comparator(f, _)
+                    | BlockKind::Observer(f) => f == d,
                     _ => false,
                 };
                 if strong_possible {
@@ -3020,6 +3255,40 @@ impl RawNode {
                 }
                 None
             }
+            TickNodeKind::CopperBulb => {
+                // `init_locked` stores initial `powered` bit; `init_out` stores `lit ? 15 : 0`.
+                if self.rear_const > 0 && self.init_locked != 0 {
+                    return Some(self.init_out);
+                }
+                if self.rear_edges.is_empty() && (self.rear_const > 0) == (self.init_locked != 0) {
+                    return Some(self.init_out);
+                }
+                None
+            }
+            TickNodeKind::NoteBlock | TickNodeKind::Trapdoor => {
+                if self.rear_const > 0 && self.init_out != 0 {
+                    return Some(15);
+                }
+                if self.rear_edges.is_empty() && (self.rear_const > 0) == (self.init_out != 0) {
+                    return Some(self.init_out);
+                }
+                None
+            }
+            TickNodeKind::Observer => {
+                if self.rear_edges.is_empty() && self.init_out == 0 {
+                    return Some(0);
+                }
+                None
+            }
+            TickNodeKind::WireProbe => {
+                if self.rear_const == 15 && self.init_out == 15 {
+                    return Some(15);
+                }
+                if self.rear_edges.is_empty() && self.rear_const == self.init_out {
+                    return Some(self.init_out);
+                }
+                None
+            }
         }
     }
 }
@@ -3128,6 +3397,35 @@ fn extract_tick_graph_with_exclusions(
                 initial_output.push(if desc.contains("lit=true") { 15 } else { 0 });
                 initial_locked.push(0);
             }
+            BlockKind::CopperBulb => {
+                let id = node_positions.len() as u32;
+                pos_to_id.insert(pos, id);
+                node_positions.push((pos, part.kind));
+                initial_output.push(if desc.contains("lit=true") { 15 } else { 0 });
+                initial_locked.push(if desc.contains("powered=true") { 1 } else { 0 });
+            }
+            BlockKind::NoteBlock => {
+                let id = node_positions.len() as u32;
+                pos_to_id.insert(pos, id);
+                node_positions.push((pos, part.kind));
+                initial_output.push(if desc.contains("powered=true") { 15 } else { 0 });
+                initial_locked.push(0);
+            }
+            BlockKind::Trapdoor => {
+                let id = node_positions.len() as u32;
+                pos_to_id.insert(pos, id);
+                node_positions.push((pos, part.kind));
+                initial_output.push(if desc.contains("powered=true") { 15 } else { 0 });
+                initial_locked.push(if desc.contains("open=true") { 1 } else { 0 });
+            }
+            BlockKind::Observer(_) => {
+                let id = node_positions.len() as u32;
+                pos_to_id.insert(pos, id);
+                node_positions.push((pos, part.kind));
+                initial_output.push(if desc.contains("powered=true") { 15 } else { 0 });
+                initial_locked.push(0);
+                world.set(pos, part.off);
+            }
             BlockKind::Lever | BlockKind::Button(_) => {
                 let id = node_positions.len() as u32;
                 pos_to_id.insert(pos, id);
@@ -3139,9 +3437,15 @@ fn extract_tick_graph_with_exclusions(
             BlockKind::Wire => {
                 world.set(pos, part.off);
             }
-            BlockKind::Passive | BlockKind::RedstoneBlock | BlockKind::Container => {}
+            BlockKind::WireProbe
+            | BlockKind::Passive
+            | BlockKind::RedstoneBlock
+            | BlockKind::Container => {}
         }
     }
+
+    // Real physical gate count (before any virtual `WireProbe` nodes).
+    let real_gate_count = node_positions.len();
 
     let rules = mc_tick::register_all(&mut reg, &mut Default::default());
     let mut parts: Vec<Option<Part>> = vec![
@@ -3155,6 +3459,32 @@ fn extract_tick_graph_with_exclusions(
     for p in raw_parts.into_iter().flatten() {
         parts[p.off.raw() as usize] = Some(p);
         parts[p.on.raw() as usize] = Some(p);
+    }
+
+    // Create deduplicated virtual `WireProbe` nodes for any `Observer` watching a static wire.
+    let mut wire_probe_ids: FxHashMap<Pos, u32> = FxHashMap::with_hasher(FxBuildHasher);
+    for idx in 0..real_gate_count {
+        if let (obs_pos, BlockKind::Observer(facing)) = node_positions[idx] {
+            let watched = obs_pos.offset(facing);
+            let w_sid = world.get(watched);
+            let w_kind = parts[w_sid.raw() as usize]
+                .map(|p| p.kind)
+                .unwrap_or(BlockKind::Passive);
+            if matches!(w_kind, BlockKind::Wire) && !wire_probe_ids.contains_key(&watched) {
+                let orig_sid = sim.world().get(watched);
+                let orig_desc = sim.registry().descriptor(orig_sid).unwrap_or("");
+                let init_p = Descriptor::parse(orig_desc)
+                    .get("power")
+                    .and_then(|s| s.parse::<u8>().ok())
+                    .unwrap_or(0)
+                    .min(15);
+                let pid = node_positions.len() as u32;
+                wire_probe_ids.insert(watched, pid);
+                node_positions.push((watched, BlockKind::WireProbe));
+                initial_output.push(init_p);
+                initial_locked.push(0);
+            }
+        }
     }
 
     // Precompute O(1) StateId -> is_conductor table (avoids ~5M rules lookups during BFS).
@@ -3259,13 +3589,38 @@ fn extract_tick_graph_with_exclusions(
             }
             BlockKind::Comparator(facing, subtract) => {
                 let rear_pos = pos.offset(facing);
-                let container_direct = container_signal_at(sim, rear_pos);
-                let container_through = if container_direct.is_none() && ex.solid(rear_pos) {
-                    container_signal_at(sim, rear_pos.offset(facing))
+                let direct_bulb = if matches!(ex.kind(rear_pos), BlockKind::CopperBulb) {
+                    ex.pos_to_id.get(&rear_pos).copied()
                 } else {
                     None
                 };
-                if container_direct.is_none() {
+                let container_direct = if direct_bulb.is_some() {
+                    None
+                } else {
+                    container_signal_at(sim, rear_pos)
+                };
+                let through_pos = rear_pos.offset(facing);
+                if direct_bulb.is_none()
+                    && container_direct.is_none()
+                    && ex.solid(rear_pos)
+                    && matches!(ex.kind(through_pos), BlockKind::CopperBulb)
+                {
+                    return Err(CompileError::UnsupportedComponent(
+                        "comparator reading copper_bulb through solid block requires mc-tick"
+                            .into(),
+                    ));
+                }
+                let container_through = if direct_bulb.is_none()
+                    && container_direct.is_none()
+                    && ex.solid(rear_pos)
+                {
+                    container_signal_at(sim, through_pos)
+                } else {
+                    None
+                };
+                if let Some(bulb_id) = direct_bulb {
+                    rear.add_edge(bulb_id, 0);
+                } else if container_direct.is_none() {
                     ex.sense_with_wires(rear_pos, facing.opposite(), false, &mut rear);
                 }
                 for sd in sides(facing) {
@@ -3290,6 +3645,44 @@ fn extract_tick_graph_with_exclusions(
                     ex.sense_with_wires(pos.offset(d), d.opposite(), false, &mut rear);
                 }
                 TickNodeKind::Lamp
+            }
+            BlockKind::CopperBulb => {
+                for d in ALL_DIRS {
+                    ex.sense_with_wires(pos.offset(d), d.opposite(), false, &mut rear);
+                }
+                TickNodeKind::CopperBulb
+            }
+            BlockKind::NoteBlock => {
+                for d in ALL_DIRS {
+                    ex.sense_with_wires(pos.offset(d), d.opposite(), false, &mut rear);
+                }
+                TickNodeKind::NoteBlock
+            }
+            BlockKind::Trapdoor => {
+                for d in ALL_DIRS {
+                    ex.sense_with_wires(pos.offset(d), d.opposite(), false, &mut rear);
+                }
+                TickNodeKind::Trapdoor
+            }
+            BlockKind::Observer(facing) => {
+                let watched = pos.offset(facing);
+                if let Some(&w_id) = ex
+                    .pos_to_id
+                    .get(&watched)
+                    .or_else(|| wire_probe_ids.get(&watched))
+                {
+                    rear.add_edge(w_id, 0);
+                }
+                TickNodeKind::Observer
+            }
+            BlockKind::WireProbe => {
+                let pidx = ex.dust_idx(pos);
+                if pidx != u32::MAX {
+                    let dt = ex.paths_pool[pidx as usize].clone();
+                    rear.floor = dt.floor;
+                    rear.edges = dt.edges;
+                }
+                TickNodeKind::WireProbe
             }
             BlockKind::Lever => TickNodeKind::Lever,
             BlockKind::Button(duration) => TickNodeKind::Button { duration },
@@ -3375,11 +3768,15 @@ fn extract_tick_graph_with_exclusions(
             }
             let dn = &mut raw_nodes[d_idx];
             // Substitute `u -> val` in rear_edges
+            let is_observer = matches!(dn.kind, TickNodeKind::Observer);
             let mut i = 0;
             while i < dn.rear_edges.len() {
                 if dn.rear_edges[i].0 == u {
                     let loss = dn.rear_edges[i].1;
-                    dn.rear_const = dn.rear_const.max(val.saturating_sub(loss));
+                    // Observers react to state *changes*, not constant levels.
+                    if !is_observer {
+                        dn.rear_const = dn.rear_const.max(val.saturating_sub(loss));
+                    }
                     dn.rear_edges.swap_remove(i);
                 } else {
                     i += 1;
@@ -3424,7 +3821,8 @@ fn extract_tick_graph_with_exclusions(
     // while keeping every original gate position readable via `pos_to_gate`/`cse_aliases`.
     let mut rep_of: Vec<u32> = (0..raw_count as u32).collect();
     let is_digital_emitter = |raw_idx: usize, kind: TickNodeKind| -> bool {
-        !is_external_raw[raw_idx] && !matches!(kind, TickNodeKind::Comparator { .. })
+        !is_external_raw[raw_idx]
+            && !matches!(kind, TickNodeKind::Comparator { .. } | TickNodeKind::WireProbe)
     };
     let normalize_edges = |edges: &mut Vec<(u32, u8)>,
                            rep_of: &[u32],
@@ -3486,10 +3884,15 @@ fn extract_tick_graph_with_exclusions(
             ),
             TickNodeKind::Torch => Some(3),
             TickNodeKind::Lamp => Some(4),
-            // Never merge interactive levers, buttons, or delay chains!
-            TickNodeKind::Lever | TickNodeKind::Button { .. } | TickNodeKind::DelayChain { .. } => {
-                None
-            }
+            // Never merge interactive levers, buttons, delay chains, or extended static blocks!
+            TickNodeKind::Lever
+            | TickNodeKind::Button { .. }
+            | TickNodeKind::DelayChain { .. }
+            | TickNodeKind::CopperBulb
+            | TickNodeKind::NoteBlock
+            | TickNodeKind::Trapdoor
+            | TickNodeKind::Observer
+            | TickNodeKind::WireProbe => None,
         }
     };
 
@@ -4063,6 +4466,11 @@ fn extract_tick_graph_with_exclusions(
                     u32::from(total_delay & 63),
                 )
             }
+            TickNodeKind::CopperBulb => (KIND_EXT, false, false, false, EXT_COPPER_BULB, 0),
+            TickNodeKind::NoteBlock => (KIND_EXT, false, false, false, EXT_NOTE_BLOCK, 0),
+            TickNodeKind::Trapdoor => (KIND_EXT, false, false, false, EXT_TRAPDOOR, 0),
+            TickNodeKind::Observer => (KIND_EXT, false, false, false, EXT_OBSERVER, 0),
+            TickNodeKind::WireProbe => (KIND_EXT, false, false, false, EXT_WIRE_PROBE, 0),
         };
 
         let rlen_field = if rear_len >= LEN_OVERFLOW {
@@ -4084,6 +4492,11 @@ fn extract_tick_graph_with_exclusions(
                 | if sub { META_CHAIN_INVERT_BIT } else { 0 }
                 | if has_c { META_CHAIN_TAIL_TORCH_BIT } else { 0 }
                 | (chain_delay_bits << 8)
+        } else if kind_code == KIND_EXT {
+            KIND_EXT
+                | ((param_bits & 7) << 3)
+                | (u32::from(rn.rear_const & 15) << 8)
+                | (rlen_field << 16)
         } else {
             kind_code
                 | if prio { META_PRIO_BIT } else { 0 }
@@ -4149,12 +4562,12 @@ fn extract_tick_graph_with_exclusions(
         fanout_start: fanout.len() as u32,
     });
 
-    // Build full Pos -> GateRef map + CSE alias & DelayTap tables (preserving every static gate!).
+    // Build full Pos -> GateRef map + CSE alias & DelayTap tables (preserving every real static gate!).
     let mut pos_to_gate: FxHashMap<Pos, GateRef> = FxHashMap::with_hasher(FxBuildHasher);
-    let mut all_gates: Vec<(Pos, GateRef)> = Vec::with_capacity(static_raw_count);
+    let mut all_gates: Vec<(Pos, GateRef)> = Vec::with_capacity(real_gate_count);
     let mut cse_aliases: Vec<(Pos, TickNodeKind, u32)> = Vec::with_capacity(folded_cse);
     let mut chain_taps: Vec<(Pos, bool, u32, u8, bool)> = Vec::with_capacity(folded_chains);
-    for (i, rn) in raw_nodes[..static_raw_count].iter().enumerate() {
+    for (i, rn) in raw_nodes[..real_gate_count].iter().enumerate() {
         let gref = match const_val[i] {
             Some(v) => GateRef::Constant(v),
             None => {
@@ -4267,7 +4680,10 @@ fn group_lock_banks_in_order(
     let is_digital_edge = |e: TickEdge| -> bool {
         e.loss == 0
             || (!external_nodes.get(e.src as usize).copied().unwrap_or(false)
-                && !matches!(nodes[e.src as usize].kind, TickNodeKind::Comparator { .. }))
+                && !matches!(
+                    nodes[e.src as usize].kind,
+                    TickNodeKind::Comparator { .. } | TickNodeKind::WireProbe
+                ))
     };
     let mut pos_in_order = vec![0u32; nodes.len()];
     for (p, &id) in order.iter().enumerate() {
@@ -4336,7 +4752,10 @@ fn build_fast_tags_and_lock_banks(
     let is_digital_edge = |e: TickEdge| -> bool {
         e.loss == 0
             || (!external_nodes.get(e.src as usize).copied().unwrap_or(false)
-                && !matches!(nodes[e.src as usize].kind, TickNodeKind::Comparator { .. }))
+                && !matches!(
+                    nodes[e.src as usize].kind,
+                    TickNodeKind::Comparator { .. } | TickNodeKind::WireProbe
+                ))
     };
     let mut node_tag = vec![TAG_GENERAL as u8; nodes.len()];
     for (i, n) in nodes.iter().enumerate() {
@@ -4358,7 +4777,7 @@ fn build_fast_tags_and_lock_banks(
                     _ => TAG_GENERAL,
                 },
                 TickNodeKind::Torch => TAG_FAST_TORCH,
-                TickNodeKind::Lamp => TAG_FAST_LAMP,
+                TickNodeKind::Lamp if n.fanout_len == 0 => TAG_FAST_LAMP,
                 _ => TAG_GENERAL,
             };
             node_tag[i] = tag as u8;

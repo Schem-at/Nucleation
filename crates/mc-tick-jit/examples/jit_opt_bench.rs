@@ -581,7 +581,7 @@ fn load_schem(path: &Path) -> Result<(Simulation, Vec<Pos>), BoxErr> {
     Ok((sim, buttons))
 }
 
-fn bench_sudoku(path: &Path) -> Result<(), BoxErr> {
+fn bench_sudoku(path: &Path, all_buttons: bool) -> Result<(), BoxErr> {
     let (mut van, buttons) = load_schem(path)?;
     let btn = buttons.first().copied().ok_or("no buttons")?;
 
@@ -620,6 +620,28 @@ fn bench_sudoku(path: &Path) -> Result<(), BoxErr> {
         van_ms,
         van_ms / hyb_ms
     );
+
+    if all_buttons {
+        let mut total_diffs = diffs;
+        for (i, &bpos) in buttons.iter().enumerate().skip(1) {
+            let (mut v, _) = load_schem(path)?;
+            v.use_block(bpos);
+            step_n(&mut v, 500);
+            let (mut sh, _) = load_schem(path)?;
+            let mut h = HybridTickGraph::compile(&sh, DEFAULT_MAX_JIT)?;
+            h.use_block(&mut sh, bpos);
+            h.run_sim(&mut sh, 500, false);
+            h.sync_to_sim(&mut sh);
+            let d = diff_worlds(&v, &sh, true);
+            total_diffs += d;
+            println!("  btn [{}/{}] {bpos:?}: diffs={d}", i + 1, buttons.len());
+        }
+        println!(
+            "  ALL {}/{} Sudoku buttons x 500t total_diffs={total_diffs}",
+            buttons.len(),
+            buttons.len()
+        );
+    }
     Ok(())
 }
 
@@ -631,10 +653,12 @@ fn main() -> Result<(), BoxErr> {
     bench_clock_delay_chains();
     bench_lock_bank_regfile();
     bench_mega_8192_gates();
-    if let Some(arg) = std::env::args().nth(1) {
-        let p = Path::new(&arg);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let all_buttons = args.iter().any(|a| a == "--all-buttons");
+    if let Some(arg) = args.iter().find(|a| !a.starts_with("--")) {
+        let p = Path::new(arg);
         if p.exists() {
-            bench_sudoku(p)?;
+            bench_sudoku(p, all_buttons)?;
         }
     }
     Ok(())
