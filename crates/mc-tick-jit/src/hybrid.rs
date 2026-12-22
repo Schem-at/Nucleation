@@ -1241,8 +1241,8 @@ impl HybridTickGraph {
                     continue;
                 }
                 let cell = &self.static_wires[u];
-                for k in 0..cell.neighbor_len as usize {
-                    let v = cell.neighbors[k] as usize;
+                for &nb in &cell.neighbors[..cell.neighbor_len as usize] {
+                    let v = nb as usize;
                     if power[v] < next_p {
                         power[v] = next_p;
                         buckets[next_p as usize].push(v as u32);
