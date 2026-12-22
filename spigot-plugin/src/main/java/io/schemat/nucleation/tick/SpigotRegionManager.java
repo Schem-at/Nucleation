@@ -97,6 +97,34 @@ public final class SpigotRegionManager {
         }
     }
 
+    /** Forward a deduplicated external physics update to regions whose outer 2-block halo covers it. */
+    public static void onExternalHaloPhysics(
+            World world, int wx, int wy, int wz, org.bukkit.block.data.BlockData data
+    ) {
+        SpigotRegionEngine[] arr = REGION_ARRAY;
+        if (arr.length == 0 || world == null) return;
+        String wn = world.getName();
+        for (SpigotRegionEngine r : arr) {
+            if (r.getWorldName().equals(wn) && r.containsWithHalo(wx, wy, wz) && !r.contains(wx, wy, wz)) {
+                r.onExternalHaloPhysics(wx, wy, wz, data);
+            }
+        }
+    }
+
+    /** Sync an externally modified container (interior or halo) into every overlapping region. */
+    public static void onExternalContainerChanged(
+            World world, int wx, int wy, int wz, boolean notifyPlayer
+    ) {
+        SpigotRegionEngine[] arr = REGION_ARRAY;
+        if (arr.length == 0 || world == null) return;
+        String wn = world.getName();
+        for (SpigotRegionEngine r : arr) {
+            if (r.getWorldName().equals(wn) && r.containsWithHalo(wx, wy, wz)) {
+                r.syncContainerFromWorld(world, wx, wy, wz, notifyPlayer && r.contains(wx, wy, wz));
+            }
+        }
+    }
+
     /** Forward a boundary-face change flushed by {@code source} to any other region whose halo covers it. */
     public static void onRegionBoundaryChanged(
             World world, int wx, int wy, int wz, org.bukkit.block.data.BlockData data, SpigotRegionEngine source
@@ -107,6 +135,20 @@ public final class SpigotRegionManager {
         for (SpigotRegionEngine r : arr) {
             if (r != source && r.getWorldName().equals(wn) && r.containsWithHalo(wx, wy, wz)) {
                 r.onExternalSetBlock(wx, wy, wz, data);
+            }
+        }
+    }
+
+    /** Forward a halo container change flushed by {@code source} to any other region whose halo covers it. */
+    public static void onRegionContainerChanged(
+            World world, int wx, int wy, int wz, SpigotRegionEngine source
+    ) {
+        SpigotRegionEngine[] arr = REGION_ARRAY;
+        if (arr.length <= 1 || world == null) return;
+        String wn = world.getName();
+        for (SpigotRegionEngine r : arr) {
+            if (r != source && r.getWorldName().equals(wn) && r.containsWithHalo(wx, wy, wz)) {
+                r.syncContainerFromWorld(world, wx, wy, wz, false);
             }
         }
     }

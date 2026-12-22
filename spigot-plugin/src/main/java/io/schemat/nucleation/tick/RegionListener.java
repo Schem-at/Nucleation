@@ -58,9 +58,17 @@ final class RegionListener implements Listener {
     public void onBlockPhysics(BlockPhysicsEvent e) {
         if (SpigotRegionManager.isFlushing()) return;
         Block b = e.getBlock();
+        Block src = e.getSourceBlock();
+        // Forward any halo block change (/setblock, observer, lever, piston, etc.)
+        // synchronously before suppressing interior physics!
+        if (src != null) {
+            SpigotRegionManager.onExternalHaloPhysics(src.getWorld(), src.getX(), src.getY(), src.getZ(), src.getBlockData());
+        }
         if (SpigotRegionManager.findContaining(b.getWorld(), b.getX(), b.getY(), b.getZ()) != null) {
             e.setCancelled(true);
+            return;
         }
+        SpigotRegionManager.onExternalHaloPhysics(b.getWorld(), b.getX(), b.getY(), b.getZ(), b.getBlockData());
     }
 
     @EventHandler(priority = EventPriority.HIGHEST)
@@ -84,6 +92,35 @@ final class RegionListener implements Listener {
         Block b = e.getBlock();
         if (SpigotRegionManager.findContaining(b.getWorld(), b.getX(), b.getY(), b.getZ()) != null) {
             e.setCancelled(true);
+            return;
+        }
+        // If a vanilla piston moves blocks in a region's halo, sync moved cells after the stroke.
+        boolean touchesHalo = SpigotRegionManager.findContainingWithHalo(b.getWorld(), b.getX(), b.getY(), b.getZ()) != null;
+        if (!touchesHalo) {
+            for (Block mb : e.getBlocks()) {
+                Block dst = mb.getRelative(e.getDirection());
+                if (SpigotRegionManager.findContainingWithHalo(mb.getWorld(), mb.getX(), mb.getY(), mb.getZ()) != null
+                        || SpigotRegionManager.findContainingWithHalo(dst.getWorld(), dst.getX(), dst.getY(), dst.getZ()) != null) {
+                    touchesHalo = true;
+                    break;
+                }
+            }
+        }
+        if (touchesHalo) {
+            var dir = e.getDirection();
+            var moved = new java.util.ArrayList<Block>(e.getBlocks().size() * 2 + 2);
+            moved.add(b);
+            moved.add(b.getRelative(dir));
+            for (Block mb : e.getBlocks()) {
+                moved.add(mb);
+                moved.add(mb.getRelative(dir));
+            }
+            Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                for (Block cell : moved) {
+                    SpigotRegionManager.onExternalHaloPhysics(
+                            cell.getWorld(), cell.getX(), cell.getY(), cell.getZ(), cell.getBlockData());
+                }
+            }, 3L);
         }
     }
 
@@ -93,20 +130,64 @@ final class RegionListener implements Listener {
         Block b = e.getBlock();
         if (SpigotRegionManager.findContaining(b.getWorld(), b.getX(), b.getY(), b.getZ()) != null) {
             e.setCancelled(true);
+            return;
+        }
+        boolean touchesHalo = SpigotRegionManager.findContainingWithHalo(b.getWorld(), b.getX(), b.getY(), b.getZ()) != null;
+        if (!touchesHalo) {
+            for (Block mb : e.getBlocks()) {
+                Block dst = mb.getRelative(e.getDirection());
+                if (SpigotRegionManager.findContainingWithHalo(mb.getWorld(), mb.getX(), mb.getY(), mb.getZ()) != null
+                        || SpigotRegionManager.findContainingWithHalo(dst.getWorld(), dst.getX(), dst.getY(), dst.getZ()) != null) {
+                    touchesHalo = true;
+                    break;
+                }
+            }
+        }
+        if (touchesHalo) {
+            var dir = e.getDirection();
+            var moved = new java.util.ArrayList<Block>(e.getBlocks().size() * 2 + 2);
+            moved.add(b);
+            moved.add(b.getRelative(dir.getOppositeFace()));
+            for (Block mb : e.getBlocks()) {
+                moved.add(mb);
+                moved.add(mb.getRelative(dir));
+            }
+            Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                for (Block cell : moved) {
+                    SpigotRegionManager.onExternalHaloPhysics(
+                            cell.getWorld(), cell.getX(), cell.getY(), cell.getZ(), cell.getBlockData());
+                }
+            }, 3L);
         }
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onHopperMove(InventoryMoveItemEvent e) {
         if (SpigotRegionManager.isFlushing()) return;
-        Location src = e.getSource().getLocation();
-        if (src != null && SpigotRegionManager.findContaining(src.getWorld(), src.getBlockX(), src.getBlockY(), src.getBlockZ()) != null) {
+        Location init = e.getInitiator().getLocation();
+        if (init != null && SpigotRegionManager.findContaining(init.getWorld(), init.getBlockX(), init.getBlockY(), init.getBlockZ()) != null) {
             e.setCancelled(true);
             return;
         }
+        // Vanilla hopper outside all regions: if source or destination is inside any region's
+        // interior or 2-block halo, let vanilla move the item and sync both containers on next tick.
+        Location src = e.getSource().getLocation();
         Location dst = e.getDestination().getLocation();
-        if (dst != null && SpigotRegionManager.findContaining(dst.getWorld(), dst.getBlockX(), dst.getBlockY(), dst.getBlockZ()) != null) {
-            e.setCancelled(true);
+        boolean syncSrc = src != null && src.getWorld() != null
+                && SpigotRegionManager.findContainingWithHalo(src.getWorld(), src.getBlockX(), src.getBlockY(), src.getBlockZ()) != null;
+        boolean syncDst = dst != null && dst.getWorld() != null
+                && SpigotRegionManager.findContainingWithHalo(dst.getWorld(), dst.getBlockX(), dst.getBlockY(), dst.getBlockZ()) != null;
+        if (syncSrc || syncDst) {
+            Bukkit.getScheduler().runTask(plugin, () -> {
+                if (syncSrc) {
+                    SpigotRegionManager.onExternalContainerChanged(
+                            src.getWorld(), src.getBlockX(), src.getBlockY(), src.getBlockZ(), false);
+                }
+                if (syncDst) {
+                    SpigotRegionManager.onExternalContainerChanged(
+                            dst.getWorld(), dst.getBlockX(), dst.getBlockY(), dst.getBlockZ(), false);
+                }
+            });
         }
     }
 
@@ -223,23 +304,20 @@ final class RegionListener implements Listener {
     public void onInventoryClose(InventoryCloseEvent e) {
         Location loc = e.getInventory().getLocation();
         if (loc == null || loc.getWorld() == null) return;
-        SpigotRegionEngine r = SpigotRegionManager.findContaining(
-                loc.getWorld(), loc.getBlockX(), loc.getBlockY(), loc.getBlockZ());
-        if (r != null) {
-            r.syncContainerFromWorld(loc.getWorld(), loc.getBlockX(), loc.getBlockY(), loc.getBlockZ(), true);
-        }
+        SpigotRegionManager.onExternalContainerChanged(
+                loc.getWorld(), loc.getBlockX(), loc.getBlockY(), loc.getBlockZ(), true);
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onInventoryClick(InventoryClickEvent e) {
         Location loc = e.getInventory().getLocation();
         if (loc == null || loc.getWorld() == null) return;
-        SpigotRegionEngine r = SpigotRegionManager.findContaining(
-                loc.getWorld(), loc.getBlockX(), loc.getBlockY(), loc.getBlockZ());
-        if (r != null) {
+        if (SpigotRegionManager.findContainingWithHalo(
+                loc.getWorld(), loc.getBlockX(), loc.getBlockY(), loc.getBlockZ()) != null) {
             // Sync on next tick after Bukkit applies the click to the inventory.
             Bukkit.getScheduler().runTask(plugin, () ->
-                    r.syncContainerFromWorld(loc.getWorld(), loc.getBlockX(), loc.getBlockY(), loc.getBlockZ(), true));
+                    SpigotRegionManager.onExternalContainerChanged(
+                            loc.getWorld(), loc.getBlockX(), loc.getBlockY(), loc.getBlockZ(), true));
         }
     }
 
@@ -247,11 +325,11 @@ final class RegionListener implements Listener {
     public void onInventoryDrag(InventoryDragEvent e) {
         Location loc = e.getInventory().getLocation();
         if (loc == null || loc.getWorld() == null) return;
-        SpigotRegionEngine r = SpigotRegionManager.findContaining(
-                loc.getWorld(), loc.getBlockX(), loc.getBlockY(), loc.getBlockZ());
-        if (r != null) {
+        if (SpigotRegionManager.findContainingWithHalo(
+                loc.getWorld(), loc.getBlockX(), loc.getBlockY(), loc.getBlockZ()) != null) {
             Bukkit.getScheduler().runTask(plugin, () ->
-                    r.syncContainerFromWorld(loc.getWorld(), loc.getBlockX(), loc.getBlockY(), loc.getBlockZ(), true));
+                    SpigotRegionManager.onExternalContainerChanged(
+                            loc.getWorld(), loc.getBlockX(), loc.getBlockY(), loc.getBlockZ(), true));
         }
     }
 
