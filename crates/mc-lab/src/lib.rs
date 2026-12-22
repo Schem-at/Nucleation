@@ -23,6 +23,7 @@ pub mod mass_fuzz;
 pub mod runner;
 pub mod scenario;
 pub mod simd_batch;
+pub mod structural;
 pub mod sweep;
 
 pub use check::{
@@ -47,6 +48,12 @@ pub use scenario::{apply_action, count_total_items, execute_scenario, Action, Ru
 pub use simd_batch::{
     eval_genomes_simd_parallel, SimdCircuit, SimdCompileError, SimdEdge, SimdNode, SimdNodeKind,
     SimdSeqBatch256, SimdSeqState,
+};
+pub use structural::{
+    count_active_blocks, extract_pareto_frontier, ParetoCandidate, ParetoObjective,
+    StructuralAllele, StructuralConfig, StructuralEdit, StructuralEvolutionEngine,
+    StructuralEvolutionReport, StructuralFacing, StructuralGene, StructuralGeneKind,
+    StructuralGeneSpace, StructuralGenome,
 };
 pub use sweep::{cartesian_product, origin_sweep, seed_sweep, spam_click_sweep, Perturbation};
 
