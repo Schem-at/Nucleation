@@ -439,7 +439,16 @@ public final class NucleationUi {
                 .append(sp())
                 .append(hudPill("BossBar", "boss", hudMode == NucleationHudManager.HudMode.BOSS))
                 .append(sp())
-                .append(hudPill("Off", "off", hudMode == NucleationHudManager.HudMode.OFF));
+                .append(hudPill("Off", "off", hudMode == NucleationHudManager.HudMode.OFF))
+                .append(sep())
+                .append(r.getPinnedHudCount() > 0
+                        ? primaryPill("📌 Pin (" + r.getPinnedHudCount() + ")", "/nuc hud pin " + n,
+                                "Pin another 3D glass HUD onto the face you're looking at", ChatFormatting.AQUA)
+                        : pill("📌 Pin", "/nuc hud pin " + n,
+                                "Pin a 3D glass HUD directly onto this region's surface", ChatFormatting.GREEN));
+        if (r.getPinnedHudCount() > 0) {
+            row3.append(sp()).append(pill("✕", "/nuc hud unpin " + n, "Unpin 3D HUDs from this region", ChatFormatting.RED));
+        }
 
         src.sendSuccess(() -> row1, false);
         src.sendSuccess(() -> row2, false);
@@ -566,6 +575,7 @@ public final class NucleationUi {
                 helpLine(src, "/nuc visual <all|nodust|display|map>", "Skip heavy visual block updates (simulation stays exact)");
                 helpLine(src, "/nuc sync", "Force-flush all visually skipped blocks & maps");
                 helpLine(src, "/nuc hud [cockpit|sidebar|boss|off]", "Switch live HUD (Hotbar Glass Cockpit, Sidebar card, BossBar, or Off)");
+                helpLine(src, "/nuc hud pin [here|face <dir>|scale <x>|off]", "Pin a 3D glass HUD onto a region surface or in world space");
             }
             case "tools" -> {
                 helpLine(src, "/nuc probe [wand|add <label>|list|remove <ch>|clear]", "Unlimited redstone signal probes");

@@ -55,6 +55,45 @@ public final class HudKit {
 
     private HudKit() {}
 
+    /**
+     * Three depth-separated layers (backdrop, neon rim, foreground) for zero-Z-fighting
+     * 3D world {@code TextDisplay} rendering, plus a single-entity plain-text fallback.
+     */
+    public record Layered3d(Component bg, Component rim, Component fg, Component plain) {}
+
+    /**
+     * Stacks multiple {@link Layered3d} rows vertically with an exact 4px transparent air gap
+     * ({@code "\n\n"} = 18px line advance minus 14px pill height = 4px gap) across all layers.
+     */
+    public static Layered3d stack3d(List<Layered3d> rows) {
+        if (rows == null || rows.isEmpty()) {
+            return new Layered3d(Component.empty(), Component.empty(), Component.empty(), Component.empty());
+        }
+        if (rows.size() == 1) {
+            return rows.get(0);
+        }
+        MutableComponent bg = Component.empty();
+        MutableComponent rim = Component.empty();
+        MutableComponent fg = Component.empty();
+        MutableComponent plain = Component.empty();
+        Component glassSep = Component.literal("\n\n");
+        Component plainSep = Component.literal("\n");
+        for (int i = 0; i < rows.size(); i++) {
+            Layered3d row = rows.get(i);
+            if (i > 0) {
+                bg.append(glassSep);
+                rim.append(glassSep);
+                fg.append(glassSep);
+                plain.append(plainSep);
+            }
+            bg.append(row.bg());
+            rim.append(row.rim());
+            fg.append(row.fg());
+            plain.append(row.plain());
+        }
+        return new Layered3d(bg, rim, fg, plain);
+    }
+
     public static Dock dock() {
         return new Dock();
     }
@@ -114,6 +153,29 @@ public final class HudKit {
                 pills.get(i).appendPlainTo(out);
             }
             return out;
+        }
+
+        /**
+         * Builds three pixel-width-matched layers (bg, rim, fg) for 3D {@code TextDisplay}
+         * mounting with 4mm local Z separation (100% zero Z-fighting at any angle/distance!).
+         */
+        public Layered3d buildLayered3d() {
+            if (pills.isEmpty()) {
+                return new Layered3d(Component.empty(), Component.empty(), Component.empty(), Component.empty());
+            }
+            MutableComponent bg = Component.empty();
+            MutableComponent rim = Component.empty();
+            MutableComponent fg = Component.empty();
+            Component gap = Component.literal(NucleationHudAssets.shift(PILL_GAP)).withStyle(HUD_RAW);
+            for (int i = 0; i < pills.size(); i++) {
+                if (i > 0) {
+                    bg.append(gap);
+                    rim.append(gap);
+                    fg.append(gap);
+                }
+                pills.get(i).appendLayersTo(bg, rim, fg);
+            }
+            return new Layered3d(bg, rim, fg, buildPlain());
         }
     }
 
@@ -332,6 +394,32 @@ public final class HudKit {
             int trailing = totalW - padLeft - innerW;
             if (trailing != 0) {
                 out.append(Component.literal(NucleationHudAssets.shift(trailing)).withStyle(HUD_RAW));
+            }
+        }
+
+        private void appendLayersTo(MutableComponent bgOut, MutableComponent rimOut, MutableComponent fgOut) {
+            int innerW = 0;
+            for (Part p : parts) {
+                innerW += p.widthPx();
+            }
+            int totalW = Math.max(NucleationHudAssets.PILL_CAP_WIDTH * 2, padLeft + innerW + padRight);
+
+            // Layer 1: Backdrop (exact width totalW)
+            bgOut.append(Component.literal(NucleationHudAssets.composePillSlices(totalW, false)).withStyle(HUD_RAW));
+
+            // Layer 2: Neon rim (exact width totalW)
+            rimOut.append(Component.literal(NucleationHudAssets.composePillSlices(totalW, true)).withStyle(graphic(rimRgb)));
+
+            // Layer 3: Foreground content padded to exact totalW so TextDisplay center-alignment matches 1:1!
+            if (padLeft != 0) {
+                fgOut.append(Component.literal(NucleationHudAssets.shift(padLeft)).withStyle(HUD_RAW));
+            }
+            for (Part p : parts) {
+                p.appendGlass(fgOut);
+            }
+            int trailing = totalW - padLeft - innerW;
+            if (trailing != 0) {
+                fgOut.append(Component.literal(NucleationHudAssets.shift(trailing)).withStyle(HUD_RAW));
             }
         }
 

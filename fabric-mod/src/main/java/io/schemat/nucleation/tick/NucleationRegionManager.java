@@ -78,6 +78,7 @@ public final class NucleationRegionManager {
         boolean scopeVisible = false;
         double scopeX, scopeY, scopeZ;
         float scopeYaw = 0.0f;
+        List<PinnedHudOverlay.SavedPin> pinnedHuds;
     }
 
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
@@ -511,6 +512,7 @@ public final class NucleationRegionManager {
         int shaderStyle = old.getShaderStyle();
         boolean shaderActivity = old.isShaderActivityEnabled();
         String snbtPath = old.getSourceSnbtPath();
+        List<PinnedHudOverlay.SavedPin> savedPins = old.exportPinnedHuds();
 
         REGIONS.remove(name);
         rebuildRegionArray();
@@ -540,6 +542,9 @@ public final class NucleationRegionManager {
         fresh.setFlushBudgetMs(flushBudgetMs);
         fresh.setShaderStyle(level, shaderStyle);
         fresh.setShaderActivityEnabled(level, shaderActivity);
+        if (!savedPins.isEmpty()) {
+            fresh.restorePinnedHuds(level, savedPins);
+        }
         REGIONS.put(name, fresh);
         rebuildRegionArray();
         saveRegions(server);
@@ -678,6 +683,10 @@ public final class NucleationRegionManager {
                 e.scopeZ = r.getScopePos().z;
                 e.scopeYaw = r.getScopeYaw();
             }
+            List<PinnedHudOverlay.SavedPin> pinnedHuds = r.exportPinnedHuds();
+            if (!pinnedHuds.isEmpty()) {
+                e.pinnedHuds = pinnedHuds;
+            }
             list.add(e);
         }
         try {
@@ -759,6 +768,9 @@ public final class NucleationRegionManager {
                 }
                 if (e.scopeVisible) {
                     engine.placeScope(level, new Vec3(e.scopeX, e.scopeY, e.scopeZ), e.scopeYaw);
+                }
+                if (e.pinnedHuds != null && !e.pinnedHuds.isEmpty()) {
+                    engine.restorePinnedHuds(level, e.pinnedHuds);
                 }
                 REGIONS.put(e.name, engine);
                 restored++;

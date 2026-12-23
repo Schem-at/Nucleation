@@ -567,6 +567,184 @@ public final class NucleationHudManager {
         return dock;
     }
 
+    /**
+     * Builds the layered 3D surface/world-pinned glass HUD for a region:
+     * <ul>
+     *   <li><b>Row 1:</b> Core region speed pill + live 8-bar oscilloscope / warp gauge / timeline scrubber.</li>
+     *   <li><b>Row 2:</b> Compact tick + frame timing chip, plus live color-coded probes / REC / Save chips when active.</li>
+     * </ul>
+     */
+    public static HudKit.Layered3d buildPinned3dHud(RegionEngine r, long frameTick) {
+        RegionEngine.StepStats st = r.getLastStats();
+        boolean warping = r.isWarpActive();
+        boolean paused = r.isPaused();
+        boolean recording = r.isCachedHistoryRecording();
+        long histFrames = r.getCachedHistoryFrames();
+        long histCursor = r.getCachedHistoryCursor();
+        double target = r.getTargetTps();
+        double actual = r.hasTpsMeasurement() ? r.getActualTps() : target;
+        double pct = r.getHoldUpPct();
+        boolean lagging = !warping && !paused && r.hasTpsMeasurement() && pct < 75.0;
+        boolean warning = !warping && !paused && r.hasTpsMeasurement() && pct < 92.0 && !lagging;
+        boolean slowMo = !warping && !paused && r.getRate() < 1.0 && !lagging && !warning;
+
+        int rimRgb;
+        String iconGlyph;
+        String iconPlain;
+        if (warping) {
+            rimRgb = HudKit.VIOLET;
+            iconGlyph = NucleationHudAssets.ICON_WARP;
+            iconPlain = "⏩";
+        } else if (paused) {
+            rimRgb = HudKit.AMBER;
+            iconGlyph = NucleationHudAssets.ICON_PAUSE;
+            iconPlain = "⏸";
+        } else if (lagging) {
+            rimRgb = HudKit.CRIMSON;
+            iconGlyph = NucleationHudAssets.ICON_WARN;
+            iconPlain = "⚠";
+        } else if (warning) {
+            rimRgb = HudKit.AMBER;
+            iconGlyph = NucleationHudAssets.ICON_WARN;
+            iconPlain = "⚠";
+        } else if (slowMo) {
+            rimRgb = HudKit.CYAN;
+            iconGlyph = NucleationHudAssets.ICON_SLOW;
+            iconPlain = "◔";
+        } else {
+            rimRgb = st.tier() == 2 ? HudKit.CYAN : HudKit.EMERALD;
+            iconGlyph = NucleationHudAssets.ICON_BOLT;
+            iconPlain = "⚡";
+        }
+
+        String valText;
+        int valRgb;
+        String subText;
+        if (warping) {
+            long req = Math.max(1L, r.getWarpRequestedTicks());
+            long done = Math.min(req, r.getWarpExecutedTicks());
+            valText = (done * 100L / req) + "%";
+            valRgb = HudKit.VIOLET;
+            subText = " " + RegionEngine.formatTps(currentWarpTps(r, done));
+        } else if (paused) {
+            valText = "Paused";
+            valRgb = HudKit.AMBER;
+            subText = " " + RegionEngine.formatRate(r.getRate());
+        } else if (lagging || warning) {
+            valText = RegionEngine.formatTps(actual);
+            valRgb = lagging ? HudKit.CRIMSON : HudKit.AMBER;
+            subText = "/" + RegionEngine.formatTps(target);
+        } else {
+            valText = RegionEngine.formatTps(actual);
+            valRgb = slowMo ? HudKit.CYAN : HudKit.EMERALD;
+            subText = Math.abs(r.getRate() - 1.0) > 1e-3
+                    ? " " + RegionEngine.formatRate(r.getRate())
+                    : " TPS";
+        }
+
+        // Row 1: Primary region pill + always-visible live 8-bar scope / warp gauge / timeline scrubber
+        HudKit.Dock row1 = HudKit.dock();
+        row1.pill(rimRgb)
+                .icon(iconGlyph, rimRgb, iconPlain)
+                .gap(3)
+                .truncatedText(r.getName(), 56, HudKit.WHITE, true)
+                .gap(5)
+                .text(valText, valRgb, true)
+                .text(subText, HudKit.MUTED, false)
+            .done();
+
+        if (warping) {
+            long req = Math.max(1L, r.getWarpRequestedTicks());
+            long done = Math.min(req, r.getWarpExecutedTicks());
+            float frac = Math.max(0.0f, Math.min(1.0f, (float) done / (float) req));
+            row1.pill(HudKit.VIOLET)
+                    .padding(5, 5)
+                    .gauge(NucleationHudAssets.SCOPE_BAR_COUNT, frac, HudKit.VIOLET, HudKit.SLATE, "")
+                .done();
+        } else if (paused && histFrames > 0) {
+            row1.pill(HudKit.AMBER)
+                    .padding(5, 5)
+                    .timeline(NucleationHudAssets.SCOPE_BAR_COUNT,
+                            (int) Math.max(0L, histCursor), (int) histFrames, HudKit.AMBER, HudKit.SLATE)
+                    .gap(4)
+                    .text((histCursor + 1) + "/" + histFrames, HudKit.MUTED, false)
+                .done();
+        } else {
+            int[] spark = new int[NucleationHudAssets.SCOPE_BAR_COUNT];
+            r.copyHudSparkline(spark);
+            int[] levels = new int[spark.length];
+            int[] rgbs = new int[spark.length];
+            for (int i = 0; i < spark.length; i++) {
+                int packed = spark[i];
+                levels[i] = packed & 0xFF;
+                int bState = packed >>> 8;
+                rgbs[i] = paused
+                        ? (levels[i] > 1 ? HudKit.MUTED_GOLD : HudKit.SLATE)
+                        : switch (bState) {
+                            case 3 -> HudKit.CRIMSON;
+                            case 2 -> HudKit.AMBER;
+                            case 4 -> HudKit.CYAN;
+                            case 1 -> st.tier() == 2 ? HudKit.CYAN : HudKit.EMERALD;
+                            default -> HudKit.SLATE;
+                        };
+            }
+            row1.pill(rimRgb)
+                    .padding(5, 5)
+                    .bars(levels, rgbs, "")
+                .done();
+        }
+
+        // Row 2: Compact tick + frame ms chip, plus live probes / REC / Save chips when active
+        HudKit.Dock row2 = HudKit.dock();
+        double simMs = r.getAvgSimMs();
+        double flushMs = r.getAvgFlushMs();
+        int timingRgb = (lagging || flushMs >= 4.0) ? HudKit.AMBER : HudKit.MUTED;
+        row2.pill(lagging ? HudKit.CRIMSON : HudKit.SLATE)
+                .text("#" + formatCount(st.totalTicks()), HudKit.WHITE, false)
+                .gap(5)
+                .text(String.format(Locale.ROOT, "%.1f/%.1fms", simMs, flushMs), timingRgb, false)
+            .done();
+
+        if (r.getProbeCount() > 0) {
+            List<ProbeScopeOverlay.ProbeReading> readings = r.getLiveProbeReadings(8);
+            if (!readings.isEmpty()) {
+                int[] levels = new int[readings.size()];
+                int[] rgbs = new int[readings.size()];
+                for (int i = 0; i < readings.size(); i++) {
+                    ProbeScopeOverlay.ProbeReading pr = readings.get(i);
+                    int v = Math.max(0, Math.min(15, pr.value()));
+                    levels[i] = v == 0 ? 0 : Math.max(2, (v * 10 + 7) / 15);
+                    rgbs[i] = v > 0 ? ProbeScopeOverlay.channelColorRgb(pr.channelId()) : HudKit.SLATE;
+                }
+                row2.pill(HudKit.CYAN)
+                        .padding(5, 5)
+                        .icon(NucleationHudAssets.ICON_PROBE, HudKit.CYAN, "◈")
+                        .gap(3)
+                        .bars(levels, rgbs, readings.size() + "p")
+                    .done();
+            }
+        }
+
+        if (recording) {
+            boolean blink = ((frameTick >> 2) & 1L) == 0L;
+            row2.pill(HudKit.CRIMSON)
+                    .padding(5, 5)
+                    .icon(NucleationHudAssets.ICON_REC, blink ? HudKit.CRIMSON : 0x7A242D, "●")
+                    .gap(2)
+                    .text(Long.toString(histFrames), HudKit.WHITE, true)
+                .done();
+        } else if (r.hasCheckpoint()) {
+            row2.pill(HudKit.EMERALD)
+                    .padding(5, 5)
+                    .icon(NucleationHudAssets.ICON_SAVE, HudKit.EMERALD, "💾")
+                    .gap(2)
+                    .text("#" + formatCount(r.getCheckpointTick()), HudKit.MUTED, false)
+                .done();
+        }
+
+        return HudKit.stack3d(List.of(row1.buildLayered3d(), row2.buildLayered3d()));
+    }
+
     // ---- 1B. Clean 1-line ActionBar (fallback when resource pack is declined) ----
 
     public static Component formatActionBar(RegionEngine r) {

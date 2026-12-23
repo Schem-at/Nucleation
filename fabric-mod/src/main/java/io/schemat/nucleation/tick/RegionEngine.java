@@ -278,6 +278,7 @@ public final class RegionEngine {
     // Visual UX: particle outline timer, shader field overlay, probe/scope overlay, map syncer, warp BossBar, and smart flush hint.
     private final RegionShaderOverlay shaderOverlay;
     private final ProbeScopeOverlay probeOverlay;
+    private final PinnedHudOverlay pinnedHudOverlay;
     private final MapDisplaySyncer mapSyncer;
     private volatile int activeProbeCount = 0;
     private int outlineTicksRemaining = 0;
@@ -348,6 +349,7 @@ public final class RegionEngine {
         }
         this.shaderOverlay = new RegionShaderOverlay(box);
         this.probeOverlay = new ProbeScopeOverlay(box);
+        this.pinnedHudOverlay = new PinnedHudOverlay(box);
         this.mapSyncer = new MapDisplaySyncer(box);
         this.mapSyncer.maybeRefreshMaps(level, 0L);
         NucleationConfig cfg = NucleationConfig.get();
@@ -1854,6 +1856,48 @@ public final class RegionEngine {
         return probeOverlay.getLiveReadings(max);
     }
 
+    // ---- 3D Surface & World-Space Pinned Glass HUDs ----
+
+    public PinnedHudOverlay.SavedPin pinHudSurface(
+            ServerLevel level, ServerPlayer player, Direction explicitFace, float scaleOverride
+    ) {
+        PinnedHudOverlay.SavedPin pin = pinnedHudOverlay.pinToSurface(level, player, explicitFace, scaleOverride);
+        pinnedHudOverlay.forceTick(level, this);
+        return pin;
+    }
+
+    public PinnedHudOverlay.SavedPin pinHudWorld(
+            ServerLevel level, ServerPlayer player, float scaleOverride
+    ) {
+        PinnedHudOverlay.SavedPin pin = pinnedHudOverlay.pinInWorld(level, player, scaleOverride);
+        pinnedHudOverlay.forceTick(level, this);
+        return pin;
+    }
+
+    public int setPinnedHudScale(ServerLevel level, float scale) {
+        int n = pinnedHudOverlay.setScale(level, scale);
+        if (n > 0 && level != null) {
+            pinnedHudOverlay.forceTick(level, this);
+        }
+        return n;
+    }
+
+    public int clearPinnedHuds(ServerLevel level) {
+        return pinnedHudOverlay.clearAll(level);
+    }
+
+    public int getPinnedHudCount() {
+        return pinnedHudOverlay.getPinCount();
+    }
+
+    public List<PinnedHudOverlay.SavedPin> exportPinnedHuds() {
+        return pinnedHudOverlay.exportSavedPins();
+    }
+
+    public void restorePinnedHuds(ServerLevel level, List<PinnedHudOverlay.SavedPin> saved) {
+        pinnedHudOverlay.restoreSavedPins(level, saved);
+    }
+
     public StepStats getLastStats() {
         return lastStats;
     }
@@ -2097,6 +2141,7 @@ public final class RegionEngine {
         mapSyncer.maybeRefreshMaps(level, serverTickCounter);
         tickOutlineParticles(level);
         shaderOverlay.tick(level, lastStats.tier(), activeWarp, paused, lastBlockDeltas);
+        pinnedHudOverlay.tick(level, this);
         refreshActivityVoxels(level);
         updateWarpBossBar(level);
 
@@ -2899,6 +2944,7 @@ public final class RegionEngine {
             this.box = newBox;
             this.haloBox = newBox.inflatedBy(2);
             this.shaderOverlay.updateBox(newBox, level);
+            this.pinnedHudOverlay.updateBox(newBox, level);
             NucleationClientSync.markDirty();
 
             // Release force-loaded chunks strictly outside the new bounds when sliding.
@@ -3228,6 +3274,7 @@ public final class RegionEngine {
         clearWarpBossBar();
         shaderOverlay.destroy(level);
         probeOverlay.destroy(level);
+        pinnedHudOverlay.destroy(level);
         activeProbeCount = 0;
         if (keepLoaded && level != null) {
             applyChunkForceLoad(level, false);

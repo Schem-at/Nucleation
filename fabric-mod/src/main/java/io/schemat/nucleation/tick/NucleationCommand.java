@@ -227,6 +227,46 @@ public final class NucleationCommand {
                                 .executes(ctx -> setHudMode(ctx, NucleationHudManager.HudMode.OFF)))
                         .then(Commands.literal("on")
                                 .executes(ctx -> setHudMode(ctx, NucleationHudManager.HudMode.BAR)))
+                        .then(Commands.literal("pin")
+                                .executes(ctx -> pinHudSurface(ctx, null, null))
+                                .then(Commands.literal("here")
+                                        .executes(ctx -> pinHudWorld(ctx, null))
+                                        .then(Commands.argument("name", StringArgumentType.word())
+                                                .suggests(REGION_SUGGESTIONS)
+                                                .executes(ctx -> pinHudWorld(ctx, StringArgumentType.getString(ctx, "name")))))
+                                .then(Commands.literal("face")
+                                        .then(Commands.argument("dir", StringArgumentType.word())
+                                                .suggests((c, b) -> SharedSuggestionProvider.suggest(
+                                                        List.of("north", "south", "east", "west", "up"), b))
+                                                .executes(ctx -> pinHudSurface(ctx, StringArgumentType.getString(ctx, "dir"), null))
+                                                .then(Commands.argument("name", StringArgumentType.word())
+                                                        .suggests(REGION_SUGGESTIONS)
+                                                        .executes(ctx -> pinHudSurface(
+                                                                ctx,
+                                                                StringArgumentType.getString(ctx, "dir"),
+                                                                StringArgumentType.getString(ctx, "name"))))))
+                                .then(Commands.literal("scale")
+                                        .then(Commands.argument("scale", FloatArgumentType.floatArg(0.5f, 4.0f))
+                                                .executes(ctx -> setPinnedHudScale(ctx, FloatArgumentType.getFloat(ctx, "scale"), null))
+                                                .then(Commands.argument("name", StringArgumentType.word())
+                                                        .suggests(REGION_SUGGESTIONS)
+                                                        .executes(ctx -> setPinnedHudScale(
+                                                                ctx,
+                                                                FloatArgumentType.getFloat(ctx, "scale"),
+                                                                StringArgumentType.getString(ctx, "name"))))))
+                                .then(Commands.literal("off")
+                                        .executes(ctx -> unpinHud(ctx, null))
+                                        .then(Commands.argument("name", StringArgumentType.word())
+                                                .suggests(REGION_SUGGESTIONS)
+                                                .executes(ctx -> unpinHud(ctx, StringArgumentType.getString(ctx, "name")))))
+                                .then(Commands.argument("name", StringArgumentType.word())
+                                        .suggests(REGION_SUGGESTIONS)
+                                        .executes(ctx -> pinHudSurface(ctx, null, StringArgumentType.getString(ctx, "name")))))
+                        .then(Commands.literal("unpin")
+                                .executes(ctx -> unpinHud(ctx, null))
+                                .then(Commands.argument("name", StringArgumentType.word())
+                                        .suggests(REGION_SUGGESTIONS)
+                                        .executes(ctx -> unpinHud(ctx, StringArgumentType.getString(ctx, "name")))))
                         .then(Commands.argument("enabled", BoolArgumentType.bool())
                                 .executes(ctx -> setHudMode(ctx, BoolArgumentType.getBool(ctx, "enabled")
                                         ? NucleationHudManager.HudMode.BAR
@@ -1870,6 +1910,93 @@ public final class NucleationCommand {
                 ? NucleationHudManager.toggle(player)
                 : NucleationHudManager.setMode(player, explicit);
         NucleationUi.sendHudStatus(ctx.getSource(), active);
+        return 1;
+    }
+
+    private static int pinHudSurface(CommandContext<CommandSourceStack> ctx, String faceArg, String name) {
+        ServerPlayer player = ctx.getSource().getPlayer();
+        if (player == null) {
+            NucleationUi.fail(ctx.getSource(), "HUD pinning can only be run by a player.");
+            return 0;
+        }
+        RegionEngine r = resolve(ctx, name);
+        if (r == null) {
+            NucleationUi.fail(ctx.getSource(), "No matching region found.");
+            return 0;
+        }
+        ServerLevel level = ctx.getSource().getServer().getLevel(r.getDimension());
+        if (level == null) {
+            NucleationUi.fail(ctx.getSource(), "Region dimension is not loaded.");
+            return 0;
+        }
+        net.minecraft.core.Direction explicitFace = faceArg != null ? PinnedHudOverlay.parseFace(faceArg) : null;
+        PinnedHudOverlay.SavedPin pin = r.pinHudSurface(level, player, explicitFace, -1.0f);
+        NucleationRegionManager.saveRegions(level.getServer());
+        NucleationUi.okRegion(ctx.getSource(), r.getName(),
+                Component.literal("Pinned 3D HUD onto " + pin.face + " surface ")
+                        .withStyle(ChatFormatting.GREEN)
+                        .append(NucleationUi.pill("✕ Unpin", "/nuc hud unpin " + r.getName(),
+                                "Remove pinned 3D HUDs from this region", ChatFormatting.RED)));
+        return 1;
+    }
+
+    private static int pinHudWorld(CommandContext<CommandSourceStack> ctx, String name) {
+        ServerPlayer player = ctx.getSource().getPlayer();
+        if (player == null) {
+            NucleationUi.fail(ctx.getSource(), "HUD pinning can only be run by a player.");
+            return 0;
+        }
+        RegionEngine r = resolve(ctx, name);
+        if (r == null) {
+            NucleationUi.fail(ctx.getSource(), "No matching region found.");
+            return 0;
+        }
+        ServerLevel level = ctx.getSource().getServer().getLevel(r.getDimension());
+        if (level == null) {
+            NucleationUi.fail(ctx.getSource(), "Region dimension is not loaded.");
+            return 0;
+        }
+        r.pinHudWorld(level, player, -1.0f);
+        NucleationRegionManager.saveRegions(level.getServer());
+        NucleationUi.okRegion(ctx.getSource(), r.getName(),
+                Component.literal("Pinned floating 3D HUD in space ")
+                        .withStyle(ChatFormatting.GREEN)
+                        .append(NucleationUi.pill("✕ Unpin", "/nuc hud unpin " + r.getName(),
+                                "Remove pinned 3D HUDs from this region", ChatFormatting.RED)));
+        return 1;
+    }
+
+    private static int setPinnedHudScale(CommandContext<CommandSourceStack> ctx, float scale, String name) {
+        RegionEngine r = resolve(ctx, name);
+        if (r == null) {
+            NucleationUi.fail(ctx.getSource(), "No matching region found.");
+            return 0;
+        }
+        ServerLevel level = ctx.getSource().getServer().getLevel(r.getDimension());
+        int n = r.setPinnedHudScale(level, scale);
+        if (n == 0) {
+            NucleationUi.fail(ctx.getSource(), "No pinned 3D HUD on '" + r.getName() + "' — run /nuc hud pin first.");
+            return 0;
+        }
+        NucleationRegionManager.saveRegions(ctx.getSource().getServer());
+        NucleationUi.okRegion(ctx.getSource(), r, String.format(Locale.ROOT, "Pinned HUD scale → %.2f×", scale));
+        return 1;
+    }
+
+    private static int unpinHud(CommandContext<CommandSourceStack> ctx, String name) {
+        RegionEngine r = resolve(ctx, name);
+        if (r == null) {
+            NucleationUi.fail(ctx.getSource(), "No matching region found.");
+            return 0;
+        }
+        ServerLevel level = ctx.getSource().getServer().getLevel(r.getDimension());
+        int removed = r.clearPinnedHuds(level);
+        NucleationRegionManager.saveRegions(ctx.getSource().getServer());
+        if (removed == 0) {
+            NucleationUi.fail(ctx.getSource(), "No pinned 3D HUDs on '" + r.getName() + "'.");
+            return 0;
+        }
+        NucleationUi.okRegion(ctx.getSource(), r, "Unpinned " + removed + " 3D HUD(s)");
         return 1;
     }
 
