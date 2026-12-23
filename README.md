@@ -2,13 +2,16 @@
 
 # Nucleation
 
-**A Minecraft schematic engine in Rust: load, build, simulate, mesh, and render
-schematics from seven languages.**
+**A Minecraft schematic & vanilla-exact tick simulation engine in Rust —
+available as a Fabric/Paper server mod, seven-language SDK, CLI, Studio MCP,
+and standalone remote compute worker.**
 
+[![GitHub Release](https://img.shields.io/github/v/release/Schem-at/Nucleation)](https://github.com/Schem-at/Nucleation/releases)
 [![Crates.io](https://img.shields.io/crates/v/nucleation.svg)](https://crates.io/crates/nucleation)
 [![npm](https://img.shields.io/npm/v/nucleation.svg)](https://www.npmjs.com/package/nucleation)
 [![PyPI](https://img.shields.io/pypi/v/nucleation.svg)](https://pypi.org/project/nucleation)
-[![CI](https://github.com/Schem-at/Nucleation/actions/workflows/ci.yml/badge.svg)](https://github.com/Schem-at/Nucleation/actions/workflows/ci.yml)
+[![Dev Tiers](https://github.com/Schem-at/Nucleation/actions/workflows/dev-tiers.yml/badge.svg)](https://github.com/Schem-at/Nucleation/actions/workflows/dev-tiers.yml)
+[![Docs](https://github.com/Schem-at/Nucleation/actions/workflows/docs.yml/badge.svg)](https://schem-at.github.io/Nucleation/)
 
 <img src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/docs/media/hero.gif" width="760" alt="A scorched animated 3x7 torus knot whose braided geometry and raised cellular surface flow in a seamless loop">
 
@@ -19,7 +22,27 @@ scorched plates over a molten core. It was built **and rendered** by nucleation
 
 </div>
 
-## Install
+## Quick Start
+
+### 1. Minecraft Server Mod & Plugin (Fabric 26.3 · Paper/Spigot)
+
+Run individual 3D regions of a live Minecraft server from **0.2 TPS slow-motion** up to **100,000+ TPS** on Rust `mc-tick` + **Cranelift native JIT** while the rest of the server stays at 20 TPS — complete with 2× HiDPI glass HUDs, 3D surface-pinned telemetry panels, unlimited redstone probes + floating oscilloscope, 3D schematic placement ghosts, seed fuzzing, G4mespeed integration, and optional remote compute offloading.
+
+1. Download the all-in-one JAR (bundled natives included — no manual `.so`/`.dylib` setup) from **[GitHub Releases](https://github.com/Schem-at/Nucleation/releases)**:
+   - **Fabric 26.3 Server:** `nucleation-tick-fabric-v*.jar` → `mods/`
+   - **Fabric 26.3 Client *(optional)*:** `nucleation-client-fabric-v*.jar` → client `mods/` (isolated per-region slow-mo clocks for G4mespeed)
+   - **Paper / Spigot 1.21.4+:** `nucleation-tick-spigot-v*.jar` → `plugins/`
+2. Jump in-game:
+   ```text
+   /nuc paste my_door.litematic   # aim 3D placement ghost, /nuc rotate, /nuc confirm
+   /nuc tps 4000                  # run this region at 200× (or /nuc tps 2 for 0.1× slow-mo)
+   /nuc hud cockpit               # slim 2× HiDPI glass cockpit + 8-bar scope (/nuc hud pin for 3D)
+   /nuc probe wand                # click blocks to attach live oscilloscope channels
+   ```
+
+> **Full install guide, every `/nuc` command, HUD presets, and build instructions:** **[`minecraft/README.md`](minecraft/README.md)** · **Off-machine worker setup:** **[`services/worker/README.md`](services/worker/README.md)**
+
+### 2. SDK & Libraries (Seven Languages)
 
 ```bash
 cargo add nucleation        # Rust
@@ -30,6 +53,10 @@ pip  install nucleation     # Python (CPython 3.12+)
 Kotlin/JVM, PHP, C, and C++ ship as archives on
 [Releases](https://github.com/Schem-at/Nucleation/releases); see the
 [quickstarts](docs/features/bindings-and-languages.md).
+
+### 3. Studio MCP Server & CLI
+
+Run the interactive 3D Studio + MCP server (`nucleation-mcp`) or CLI (`nucleation`) — see [`services/mcp/README.md`](services/mcp/README.md) or grab prebuilt bundles from [Releases](https://github.com/Schem-at/Nucleation/releases).
 
 ## Features
 
@@ -110,8 +137,8 @@ Nucleation is organized as a unified Rust + JVM + Web monorepo:
 | Directory | Contents |
 |---|---|
 | [`crates/`](crates/) | Publishable & embeddable Rust libraries: `nucleation` (core schematic engine), `blockpedia-core`, `mc-tick` (`#![forbid(unsafe_code)]` vanilla-accurate tick simulator), `mc-tick-jit` (Cranelift native JIT), `mc-tick-trace`, `mc-test`, `mc-lab` (fuzzer & genetic optimizer), `mc-tick-jni`, `pnr-core`, `nucleation-routing`, `nucleation-hdl` |
-| [`services/`](services/) | Standalone Rust binaries & daemons: [`cli`](services/cli/) (`nucleation` CLI/TUI), [`mcp`](services/mcp/) (MCP 2026 server + Studio UI), and [`worker`](services/worker/) (`nucleation-worker` remote TCP compute daemon with `/healthz`, `/readyz`, `/metrics`) |
-| [`minecraft/`](minecraft/) | Unified Gradle multi-project: [`common`](minecraft/common/) (shared pure-Java `RegionBackend`, `RemoteWorkerBackend`, 2× HiDPI `HudSpriteAssets`), [`fabric-server`](minecraft/fabric-server/) (`nucleation-tick`), [`fabric-client`](minecraft/fabric-client/) (`nucleation-client` G4mespeed per-region clock companion), [`spigot-plugin`](minecraft/spigot-plugin/), and [`gametest`](minecraft/gametest/) |
+| [`services/`](services/) | Standalone Rust binaries & daemons: [`cli`](services/cli/) (`nucleation` CLI/TUI), [`mcp`](services/mcp/README.md) (MCP 2026 server + Studio UI), and [`worker`](services/worker/README.md) (`nucleation-worker` remote TCP compute daemon with `/healthz`, `/readyz`, `/metrics`) |
+| [`minecraft/`](minecraft/README.md) | Unified Gradle multi-project: [`common`](minecraft/common/) (shared pure-Java `RegionBackend`, pipelined `RemoteWorkerBackend`, 2× HiDPI `HudSpriteAssets`), [`fabric-server`](minecraft/fabric-server/README.md) (`nucleation-tick`), [`fabric-client`](minecraft/fabric-client/) (`nucleation-client` G4mespeed per-region clock companion), [`spigot-plugin`](minecraft/spigot-plugin/), and [`gametest`](minecraft/gametest/README.md) |
 | [`bindings/`](bindings/) | Diplomat-generated FFI & language SDKs (`c`, `cpp`, `js`, `npm`, `kotlin`, `php`, `python`) |
 | [`apps/`](apps/) | Web & WebAssembly applications (`eda-studio`, `door-cert`, `flying-ga`, `schematic-atlas`, `sim-lab-wasm`, `web`) |
 | [`deploy/`](deploy/) | Containers ([`docker/`](deploy/docker/)), Kubernetes manifests ([`k8s/nucleation-worker.yaml`](deploy/k8s/nucleation-worker.yaml)), systemd unit ([`systemd/`](deploy/systemd/)), and installers ([`install/`](deploy/install/)) |
@@ -120,22 +147,24 @@ Nucleation is organized as a unified Rust + JVM + Web monorepo:
 
 ## Minecraft Mods, Plugins & Remote Workers
 
+See **[`minecraft/README.md`](minecraft/README.md)** for full install instructions, HUD presets, and the complete `/nuc` command reference, and **[`services/worker/README.md`](services/worker/README.md)** for running standalone remote compute workers.
+
 Build all Minecraft artifacts (`:common`, Fabric server mod, Fabric client companion, and Spigot/Paper plugin) from one Gradle root:
 
 ```bash
 cd minecraft && ./gradlew build --no-daemon
 ```
 
-By default every bound region runs **in-process locally** via JNI (`LocalJniBackend`) with zero network overhead. To optionally offload heavy regions, million-tick warps, or multi-core fuzzing to a separate machine or Kubernetes cluster, run the standalone worker daemon:
+By default every bound region runs **in-process locally** via JNI (`LocalJniBackend`) with zero network overhead. To optionally offload heavy regions, million-tick warps, or multi-core fuzzing to a separate machine or Kubernetes cluster:
 
 ```bash
 cargo run --release -p nucleation-worker -- --bind 0.0.0.0:25595 --metrics-bind 0.0.0.0:9090
-# Or build the container / apply the K8s manifest:
+# Or via Docker / Kubernetes:
 docker build -f deploy/docker/Dockerfile.worker -t nucleation-worker .
 kubectl apply -f deploy/k8s/nucleation-worker.yaml
 ```
 
-Then connect in-game with `/nuc worker connect <host:port> [token]` or `/nuc worker migrate remote <region>`.
+Then connect live in-game with `/nuc worker connect <host:port> [token]` and `/nuc worker migrate <region> remote`.
 
 ## Redstone EDA
 
