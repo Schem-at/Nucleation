@@ -1,0 +1,131 @@
+# Kubernetes Deployment + Service + HPA for standalone nucleation-worker compute pods.
+#
+# Each bound Minecraft region opens a persistent TCP connection to the Service
+# (`nucleation-worker:25595`), so kube-proxy naturally spreads regions across pods
+# while keeping each region sticky to its assigned pod.
+#
+# Usage:
+#   kubectl apply -f deploy/k8s/nucleation-worker.yaml
+#   # In Minecraft: /nuc worker connect nucleation-worker.<namespace>.svc.cluster.local:25595 <token>
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: nucleation-worker-secret
+type: Opaque
+stringData:
+  token: "change-me-in-production"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nucleation-worker
+  labels:
+    app: nucleation-worker
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: nucleation-worker
+  template:
+    metadata:
+      labels:
+        app: nucleation-worker
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: "/metrics"
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+      containers:
+        - name: worker
+          image: ghcr.io/schem-at/nucleation-worker:0.23.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: rpc
+              containerPort: 25595
+              protocol: TCP
+            - name: metrics
+              containerPort: 9090
+              protocol: TCP
+          env:
+            - name: NUCLEATION_BIND
+              value: "0.0.0.0:25595"
+            - name: NUCLEATION_METRICS_BIND
+              value: "0.0.0.0:9090"
+            - name: NUCLEATION_MAX_REGIONS
+              value: "16"
+            - name: NUCLEATION_DRAIN_TIMEOUT_SECS
+              value: "20"
+            - name: NUCLEATION_WORKER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: nucleation-worker-secret
+                  key: token
+          resources:
+            requests:
+              cpu: "1000m"
+              memory: "512Mi"
+            limits:
+              cpu: "4000m"
+              memory: "4Gi"
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nucleation-worker
+  labels:
+    app: nucleation-worker
+spec:
+  type: ClusterIP
+  selector:
+    app: nucleation-worker
+  ports:
+    - name: rpc
+      port: 25595
+      targetPort: rpc
+      protocol: TCP
+    - name: metrics
+      port: 9090
+      targetPort: metrics
+      protocol: TCP
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: nucleation-worker
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: nucleation-worker
+  minReplicas: 1
+  maxReplicas: 8
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70

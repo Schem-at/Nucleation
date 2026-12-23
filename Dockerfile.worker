@@ -1,0 +1,41 @@
+# Multi-stage minimal image for standalone / Kubernetes nucleation-worker daemon.
+# Build from repo root:
+#   docker build -f Dockerfile.worker -t nucleation-worker:0.23.0 .
+
+FROM rust:1.86-slim-bookworm AS builder
+WORKDIR /src
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        pkg-config build-essential ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY Cargo.toml Cargo.lock build.rs ./
+COPY crates ./crates
+COPY src ./src
+COPY data ./data
+COPY tools ./tools
+
+RUN cargo build --release --locked -p nucleation-worker \
+    && strip target/release/nucleation-worker
+
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --no-create-home nucleation
+
+COPY --from=builder /src/target/release/nucleation-worker /usr/local/bin/nucleation-worker
+
+ENV NUCLEATION_BIND=0.0.0.0:25595 \
+    NUCLEATION_METRICS_BIND=0.0.0.0:9090 \
+    NUCLEATION_MAX_REGIONS=0 \
+    NUCLEATION_DRAIN_TIMEOUT_SECS=15
+
+EXPOSE 25595 9090
+
+USER 10001:10001
+
+HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:9090/healthz || exit 1
+
+ENTRYPOINT ["/usr/local/bin/nucleation-worker"]

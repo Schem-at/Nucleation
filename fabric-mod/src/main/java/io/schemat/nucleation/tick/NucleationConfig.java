@@ -42,6 +42,12 @@ public final class NucleationConfig {
     public String apiToken = "";
     /** Allow unauthenticated non-loopback requests to /api/v1/* (default false). */
     public boolean apiAllowRemote = false;
+    /** Optional remote nucleation-worker host:port (empty = local JNI only, the default). */
+    public String workerEndpoint = "";
+    /** Optional bearer token for the remote nucleation-worker. */
+    public String workerToken = "";
+    /** Whether newly bound regions default to the remote worker when workerEndpoint is set. */
+    public boolean workerDefault = false;
 
     public static NucleationConfig get() {
         return instance;
@@ -77,6 +83,8 @@ public final class NucleationConfig {
         if (maxRegionVolume < 1024L || maxRegionVolume > 64_000_000L) maxRegionVolume = 32_000_000L;
         if (maxWarpTicks < 100L || maxWarpTicks > 100_000_000L) maxWarpTicks = 10_000_000L;
         if (apiToken == null) apiToken = "";
+        if (workerEndpoint == null) workerEndpoint = "";
+        if (workerToken == null) workerToken = "";
     }
 
     private static void save(Path path, NucleationConfig cfg) {

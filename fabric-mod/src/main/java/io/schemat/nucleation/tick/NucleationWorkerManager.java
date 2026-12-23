@@ -16,6 +16,36 @@ public final class NucleationWorkerManager {
 
     private NucleationWorkerManager() {}
 
+    public static synchronized void configureFromStartup() {
+        NucleationConfig cfg = NucleationConfig.get();
+        String endpoint = System.getenv("NUCLEATION_WORKER_ENDPOINT");
+        if (endpoint == null || endpoint.isBlank()) {
+            endpoint = cfg.workerEndpoint;
+        }
+        if (endpoint == null || endpoint.isBlank()) {
+            return;
+        }
+        String token = System.getenv("NUCLEATION_WORKER_TOKEN");
+        if (token == null || token.isBlank()) {
+            token = cfg.workerToken;
+        }
+        boolean useDefault = cfg.workerDefault
+                || "true".equalsIgnoreCase(System.getenv("NUCLEATION_WORKER_DEFAULT"));
+        try {
+            RemoteWorkerBackend.PingResult p = connect(endpoint, token);
+            defaultToRemote = useDefault;
+            NucleationTickMod.LOGGER.info(
+                    "[nucleation-tick] Connected to remote worker {} ({}, {} cores, {} ms RTT, default={})",
+                    getEndpointLabel(), p.platform(), p.cores(),
+                    String.format(java.util.Locale.ROOT, "%.2f", p.rttMs()),
+                    defaultToRemote ? "remote" : "local");
+        } catch (Exception e) {
+            NucleationTickMod.LOGGER.warn(
+                    "[nucleation-tick] Configured remote worker '{}' unreachable on startup ({}); staying on local JNI.",
+                    endpoint, e.getMessage());
+        }
+    }
+
     public static synchronized RemoteWorkerBackend.PingResult connect(String hostPort, String token) throws IOException {
         String host = hostPort.trim();
         int port = DEFAULT_PORT;

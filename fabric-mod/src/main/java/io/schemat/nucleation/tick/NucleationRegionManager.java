@@ -738,6 +738,7 @@ public final class NucleationRegionManager {
     }
 
     public static void onServerStarted(MinecraftServer server) {
+        NucleationWorkerManager.configureFromStartup();
         Path path = server.getWorldPath(LevelResource.ROOT).resolve(REGIONS_FILENAME);
         if (!Files.exists(path)) {
             return;
@@ -861,6 +862,9 @@ public final class NucleationRegionManager {
             }
             try {
                 region.onServerTick(level);
+                if (region.consumeNeedsRemoteRecovery()) {
+                    recoverRemoteRegion(region, server);
+                }
             } catch (RuntimeException e) {
                 NucleationTickMod.LOGGER.error(
                         "[nucleation-tick] Error stepping region '{}'; pausing region.",
@@ -871,6 +875,31 @@ public final class NucleationRegionManager {
 
         // Update live per-player telemetry HUDs (Sidebar / BossBar / ActionBar).
         NucleationHudManager.onServerTick(server);
+    }
+
+    private static void recoverRemoteRegion(RegionEngine failed, MinecraftServer server) {
+        String name = failed.getName();
+        RegionBackend next = LocalJniBackend.INSTANCE;
+        if (NucleationWorkerManager.isConfigured()) {
+            try {
+                next = NucleationWorkerManager.openRemoteBackend();
+            } catch (Exception e) {
+                NucleationTickMod.LOGGER.warn(
+                        "[nucleation-tick] Remote worker unavailable while recovering '{}'; falling back to local JNI.",
+                        name);
+            }
+        }
+        try {
+            RegionEngine fresh = reloadWithBackend(name, server, next);
+            if (fresh != null) {
+                NucleationTickMod.LOGGER.info(
+                        "[nucleation-tick] Auto-recovered region '{}' onto {}",
+                        name, fresh.getBackendDescription());
+            }
+        } catch (Exception e) {
+            NucleationTickMod.LOGGER.error(
+                    "[nucleation-tick] Failed to auto-recover region '{}': {}", name, e.getMessage());
+        }
     }
 
     public static void onServerStopping(MinecraftServer server) {

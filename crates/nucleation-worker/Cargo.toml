@@ -9,3 +9,6 @@ description = "Standalone remote compute worker daemon hosting Nucleation mc-tic
 [dependencies]
 mc-tick = { path = "../mc-tick", features = ["live-wire-plans"] }
 mc-tick-jni = { path = "../mc-tick-jni" }
+
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.3"

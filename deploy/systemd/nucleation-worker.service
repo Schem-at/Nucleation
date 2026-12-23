@@ -1,0 +1,25 @@
+[Unit]
+Description=Nucleation Remote Simulation Worker Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nucleation
+Group=nucleation
+ExecStart=/usr/local/bin/nucleation-worker
+Environment=NUCLEATION_BIND=0.0.0.0:25595
+Environment=NUCLEATION_METRICS_BIND=127.0.0.1:9090
+Environment=NUCLEATION_MAX_REGIONS=32
+Environment=NUCLEATION_DRAIN_TIMEOUT_SECS=15
+# Environment=NUCLEATION_WORKER_TOKEN=your-secret-here
+Restart=always
+RestartSec=3
+TimeoutStopSec=25
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

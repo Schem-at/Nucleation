@@ -19,39 +19,121 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 pub struct WorkerState {
     next_id: AtomicU64,
     total_steps: AtomicU64,
     total_sim_ticks: AtomicU64,
+    active_connections: AtomicU64,
     regions: Mutex<HashMap<u64, Arc<Mutex<FabricRegionEngine>>>>,
     fuzz_snaps: Mutex<HashMap<u64, Arc<FuzzSnapshot>>>,
     evolve_snaps: Mutex<HashMap<u64, Arc<EvolveSnapshot>>>,
     token: Option<String>,
+    max_regions: usize,
+    draining: AtomicBool,
     shutdown: AtomicBool,
+    started_at: Instant,
 }
 
 impl WorkerState {
-    pub fn new(token: Option<String>) -> Arc<Self> {
+    pub fn new(token: Option<String>, max_regions: usize) -> Arc<Self> {
         Arc::new(Self {
             next_id: AtomicU64::new(1),
             total_steps: AtomicU64::new(0),
             total_sim_ticks: AtomicU64::new(0),
+            active_connections: AtomicU64::new(0),
             regions: Mutex::new(HashMap::new()),
             fuzz_snaps: Mutex::new(HashMap::new()),
             evolve_snaps: Mutex::new(HashMap::new()),
             token,
+            max_regions,
+            draining: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
+            started_at: Instant::now(),
         })
     }
 
-    #[allow(dead_code)]
+    pub fn begin_drain(&self) {
+        self.draining.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::SeqCst)
+    }
+
     pub fn shutdown(&self) {
-        self.shutdown.store(true, Ordering::Relaxed);
+        self.draining.store(true, Ordering::SeqCst);
+        self.shutdown.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::SeqCst)
+    }
+
+    pub fn region_count(&self) -> usize {
+        self.regions.lock().unwrap().len()
+    }
+
+    pub fn is_at_capacity(&self) -> bool {
+        self.max_regions > 0 && self.region_count() >= self.max_regions
+    }
+
+    pub fn render_prometheus_metrics(&self) -> String {
+        let regions = self.region_count();
+        let conns = self.active_connections.load(Ordering::Relaxed);
+        let steps = self.total_steps.load(Ordering::Relaxed);
+        let ticks = self.total_sim_ticks.load(Ordering::Relaxed);
+        let draining = if self.is_draining() { 1 } else { 0 };
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let uptime = self.started_at.elapsed().as_secs_f64();
+        format!(
+            "# HELP nucleation_worker_regions Active hosted Nucleation regions on this worker\n\
+             # TYPE nucleation_worker_regions gauge\n\
+             nucleation_worker_regions {regions}\n\
+             # HELP nucleation_worker_max_regions Configured max regions (0 = unlimited)\n\
+             # TYPE nucleation_worker_max_regions gauge\n\
+             nucleation_worker_max_regions {}\n\
+             # HELP nucleation_worker_connections Active client TCP connections\n\
+             # TYPE nucleation_worker_connections gauge\n\
+             nucleation_worker_connections {conns}\n\
+             # HELP nucleation_worker_draining 1 if worker is draining for shutdown\n\
+             # TYPE nucleation_worker_draining gauge\n\
+             nucleation_worker_draining {draining}\n\
+             # HELP nucleation_worker_cpu_cores Available CPU cores on this worker\n\
+             # TYPE nucleation_worker_cpu_cores gauge\n\
+             nucleation_worker_cpu_cores {cores}\n\
+             # HELP nucleation_worker_steps_total Total remote step RPC calls executed\n\
+             # TYPE nucleation_worker_steps_total counter\n\
+             nucleation_worker_steps_total {steps}\n\
+             # HELP nucleation_worker_sim_ticks_total Total simulation ticks executed\n\
+             # TYPE nucleation_worker_sim_ticks_total counter\n\
+             nucleation_worker_sim_ticks_total {ticks}\n\
+             # HELP nucleation_worker_uptime_seconds Worker process uptime in seconds\n\
+             # TYPE nucleation_worker_uptime_seconds gauge\n\
+             nucleation_worker_uptime_seconds {uptime:.3}\n",
+            self.max_regions
+        )
     }
 
     fn alloc_id(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn check_accept_new_region(&self) -> Result<(), String> {
+        if self.is_draining() {
+            return Err("worker is draining for shutdown".into());
+        }
+        if self.is_at_capacity() {
+            return Err(format!(
+                "worker at capacity ({}/{})",
+                self.region_count(),
+                self.max_regions
+            ));
+        }
+        Ok(())
     }
 
     fn get_region(&self, id: u64) -> Result<Arc<Mutex<FabricRegionEngine>>, String> {
@@ -65,31 +147,64 @@ impl WorkerState {
 }
 
 pub fn serve(listener: TcpListener, state: Arc<WorkerState>) -> std::io::Result<()> {
-    for incoming in listener.incoming() {
-        if state.shutdown.load(Ordering::Relaxed) {
+    listener.set_nonblocking(true)?;
+    loop {
+        if state.is_shutdown() {
             break;
         }
-        match incoming {
-            Ok(stream) => {
-                let peer = stream.peer_addr().ok();
+        match listener.accept() {
+            Ok((stream, peer)) => {
+                let _ = stream.set_nonblocking(false);
                 let st = Arc::clone(&state);
                 thread::Builder::new()
-                    .name(format!(
-                        "nuc-worker-{}",
-                        peer.map(|p| p.to_string()).unwrap_or_else(|| "peer".into())
-                    ))
-                    .spawn(move || handle_connection(stream, peer, st))
+                    .name(format!("nuc-worker-{peer}"))
+                    .spawn(move || handle_connection(stream, Some(peer), st))
                     .ok();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(5));
             }
             Err(e) => {
                 eprintln!("[nucleation-worker] accept error: {e}");
+                thread::sleep(Duration::from_millis(25));
             }
         }
     }
     Ok(())
 }
 
+struct ConnectionGuard {
+    state: Arc<WorkerState>,
+    owned_regions: Vec<u64>,
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.state.active_connections.fetch_sub(1, Ordering::Relaxed);
+        if !self.owned_regions.is_empty() {
+            let mut map = self.state.regions.lock().unwrap();
+            let mut reaped = 0usize;
+            for id in &self.owned_regions {
+                if map.remove(id).is_some() {
+                    reaped += 1;
+                }
+            }
+            if reaped > 0 {
+                eprintln!(
+                    "[nucleation-worker] reaped {reaped} orphaned region(s) after client disconnect"
+                );
+            }
+        }
+    }
+}
+
 fn handle_connection(stream: TcpStream, peer: Option<SocketAddr>, state: Arc<WorkerState>) {
+    state.active_connections.fetch_add(1, Ordering::Relaxed);
+    let mut guard = ConnectionGuard {
+        state: Arc::clone(&state),
+        owned_regions: Vec::new(),
+    };
+
     let _ = stream.set_nodelay(true);
     let reader_stream = match stream.try_clone() {
         Ok(s) => s,
@@ -139,7 +254,15 @@ fn handle_connection(stream: TcpStream, peer: Option<SocketAddr>, state: Arc<Wor
             }
 
             let mut r = Reader::new(&req_buf);
-            dispatch(opcode, handle, &mut r, &mut resp, &mut step_buf, &state)
+            dispatch(
+                opcode,
+                handle,
+                &mut r,
+                &mut resp,
+                &mut step_buf,
+                &state,
+                &mut guard.owned_regions,
+            )
         })();
 
         let write_res = match result {
@@ -167,6 +290,7 @@ fn dispatch(
     w: &mut Writer,
     step_buf: &mut Vec<u8>,
     state: &Arc<WorkerState>,
+    owned_regions: &mut Vec<u64>,
 ) -> Result<(), String> {
     match opcode {
         protocol::OP_PING => {
@@ -195,6 +319,7 @@ fn dispatch(
 
         // ---- Region Lifecycle ----
         protocol::OP_CREATE => {
+            state.check_accept_new_region()?;
             let meta = r.read_i32_vec()?;
             if meta.len() < 7 {
                 return Err("originSizeDv requires 7 ints".into());
@@ -287,10 +412,12 @@ fn dispatch(
                 .lock()
                 .unwrap()
                 .insert(id, Arc::new(Mutex::new(eng)));
+            owned_regions.push(id);
             w.write_u64(id);
             Ok(())
         }
         protocol::OP_CREATE_FROM_SNBT => {
+            state.check_accept_new_region()?;
             let snbt = r.read_string()?;
             let ox = r.read_i32()?;
             let oy = r.read_i32()?;
@@ -303,11 +430,13 @@ fn dispatch(
                 .lock()
                 .unwrap()
                 .insert(id, Arc::new(Mutex::new(eng)));
+            owned_regions.push(id);
             w.write_i64_slice(&[id as i64, sx as i64, sy as i64, sz as i64, dv as i64]);
             Ok(())
         }
         protocol::OP_DESTROY => {
             state.regions.lock().unwrap().remove(&handle);
+            owned_regions.retain(|&id| id != handle);
             Ok(())
         }
 

@@ -217,6 +217,7 @@ public final class RegionEngine {
     private final AtomicBoolean yieldRequested = new AtomicBoolean(false);
     private final AtomicLong pendingRemoteTicks = new AtomicLong(0L);
     private final AtomicReference<byte[]> readyRemoteFrame = new AtomicReference<>(null);
+    private final AtomicBoolean needsRemoteRecovery = new AtomicBoolean(false);
     private ByteBuffer workerRemoteBuf = null;
     private volatile boolean closed = false;
     private Thread workerThread;
@@ -381,6 +382,10 @@ public final class RegionEngine {
 
     public long getLastBackendRttMicros() {
         return backend.getLastRttMicros();
+    }
+
+    public boolean consumeNeedsRemoteRecovery() {
+        return needsRemoteRecovery.getAndSet(false);
     }
 
     public String getSourceSnbtPath() {
@@ -3572,6 +3577,16 @@ public final class RegionEngine {
                     }
                 }
             } catch (RuntimeException e) {
+                if (backend.isRemote() && !closed) {
+                    NucleationTickMod.LOGGER.warn(
+                            "[nucleation-tick] Remote worker connection lost for region '{}' ({}); scheduling auto-recovery.",
+                            name, e.getMessage());
+                    activeWarp = false;
+                    queuedBgTicks = 0;
+                    pendingRemoteTicks.set(0L);
+                    needsRemoteRecovery.set(true);
+                    return;
+                }
                 NucleationTickMod.LOGGER.error(
                         "[nucleation-tick] Worker error on region '{}'; pausing.", name, e);
                 paused = true;

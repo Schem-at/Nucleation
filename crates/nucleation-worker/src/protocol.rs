@@ -238,6 +238,7 @@ impl Writer {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
+    #[allow(dead_code)]
     pub fn write_f64(&mut self, v: f64) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
