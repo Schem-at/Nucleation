@@ -343,10 +343,9 @@ public final class NucleationShaderSource {
                     }
                     if (bytes.r == 0xf6) {
                         int packed = (bytes.g << 8) | bytes.b;
-                        int pinState = (packed >> 4) & 3;
-                        // Armed & hit 3D gyroscope breakpoints get projective X-Ray so buried triggers stay visible
-                        float xray = (pinState >= 1) ? 1.0 : 0.0;
-                        nucInfo = vec4(9.0, float(packed), xray, 0.0);
+                        // Both probes and 3D split-bezel breakpoints get projective Reverse-Z X-Ray so
+                        // 3D beads/bezels inside solid redstone blocks are never occluded by the block itself!
+                        nucInfo = vec4(9.0, float(packed), 1.0, 0.0);
                         return;
                     }
                     if (bytes.r == 0xf5) {
@@ -738,19 +737,19 @@ public final class NucleationShaderSource {
                     if (isProbe) {
                         vec3 ch = nucToLinear(nucChannelColor(cid));
                         lamp = mix(ch, vec3(dot(ch, vec3(0.2126, 0.7152, 0.0722))), 0.10);
-                        level = (sig > 0) ? mix(0.35, 2.4, sigNorm * sigNorm) : 0.06;
-                        lensR = 0.105;
-                        ring = vec4(0.175, 0.011, 0.012, 0.0015);
+                        level = (sig > 0) ? mix(0.55, 2.8, sigNorm * sigNorm) : 0.14;
+                        lensR = 0.140;
+                        ring = vec4(0.225, 0.014, 0.014, 0.0020);
                     } else if (isHit) {
                         lamp = vec3(1.00, 0.094, 0.008);
-                        level = 3.4 + 0.9 * sin(t * 3.14159265);
-                        lensR = 0.165;
-                        ring = vec4(0.300, 0.026, 0.022, 0.026);
+                        level = 3.8 + 1.0 * sin(t * 3.14159265);
+                        lensR = 0.195;
+                        ring = vec4(0.350, 0.030, 0.025, 0.038);
                     } else {
                         lamp = vec3(0.93, 0.27, 0.012);
-                        level = 1.5;
-                        lensR = 0.165;
-                        ring = vec4(0.300, 0.026, 0.026, 0.0020);
+                        level = 1.8;
+                        lensR = 0.195;
+                        ring = vec4(0.350, 0.030, 0.030, 0.0025);
                     }
 
                     // Glass lens: analytic sphere. Snell keeps the interior impact parameter at rho / n.
@@ -872,17 +871,17 @@ public final class NucleationShaderSource {
                         float x2 = x * x;
                         float k = x2 * x2 * x;
                         vec3 heat = nucHeatmapColor(lvl);
-                        float a = 1.0 - exp(-k * mix(0.12, 0.55, lvl));
-                        float kernel = nucDot(rho, 0.022, pf);
+                        float a = 1.0 - exp(-k * mix(0.26, 0.78, lvl));
+                        float kernel = nucDot(rho, 0.032, pf);
                         nucOver(body, emit, NUC_SMOKE, a,
-                                heat * (k * mix(0.30, 1.30, lvl) + kernel * mix(0.40, 2.20, lvl)));
+                                heat * (k * mix(0.65, 2.60, lvl) + kernel * mix(0.75, 3.40, lvl)));
                         return nucResolve(body, emit);
                     }
 
-                    // Wavefront: a fixed-size glass cell. Only the light inside it changes.
-                    const float cellB = 0.150;
-                    const float cellR = 0.040;
-                    float bound = 0.232 + pf;
+                    // Wavefront: fixed-size optical glass prism with cooling incandescent ember inside
+                    const float cellB = 0.280;
+                    const float cellR = 0.075;
+                    float bound = 0.435 + pf;
                     float disc = bound * bound - rho2;
                     if (disc <= 0.0) {
                         discard;
@@ -898,7 +897,7 @@ public final class NucleationShaderSource {
                             sBest = s;
                         }
                         if (d < 0.0012 || s > sEnd) break;
-                        s += max(d, 0.004);
+                        s += max(d, 0.006);
                     }
                     float cov = clamp(1.0 - max(best - 0.0012, 0.0) / pf, 0.0, 1.0);
                     vec3 hp = ro + rd * sBest;
@@ -908,15 +907,15 @@ public final class NucleationShaderSource {
                     vec3 safeRd = mix(vec3(1e-4), rd, step(vec3(1e-4), abs(rd)));
                     vec3 tOut = (sign(safeRd) * cellB - ro) / safeRd;
                     float chord = max(min(tOut.x, min(tOut.y, tOut.z)) - sBest, 0.0);
-                    float presence = smoothstep(0.0, 0.35, lvl);
-                    float a = cov * presence * (0.18 + 0.60 * (1.0 - exp(-5.0 * chord)));
+                    float presence = smoothstep(0.0, 0.25, lvl);
+                    float a = cov * presence * (0.24 + 0.62 * (1.0 - exp(-4.2 * chord)));
 
-                    float x = sqrt(max(1.0 - rho2 / 0.0196, 0.0));
+                    float x = sqrt(max(1.0 - rho2 / 0.055, 0.0));
                     float x2 = x * x;
                     float ember = x2 * x2 * x;
                     vec3 wave = nucWavefrontColor(lvl);
-                    vec3 e = wave * (ember * mix(0.35, 4.20, lvl * lvl) + 0.10 * lvl)
-                           + nucCoat(n, rd, 0.050, 310.0) * presence;
+                    vec3 e = wave * (ember * mix(0.65, 5.20, lvl * lvl) + 0.18 * lvl)
+                           + nucCoat(n, rd, 0.065, 310.0) * presence * 1.4;
                     nucOver(body, emit, NUC_SMOKE, a, e * cov);
                     return nucResolve(body, emit);
                 }
@@ -1019,32 +1018,43 @@ public final class NucleationShaderSource {
                     float reachCut  = (style == 4) ? nucCov(run - reach, alongFw) : 1.0;
                     float reachFade = (style == 4) ? 1.0 - smoothstep(reach * 0.45, reach, run) : 1.0;
 
-                    // Glass pane (Field only): absent head-on, coated and smoky at grazing angles
+                    // Glass pane (Field only): thin-film coated optical glass on vertical walls (clear
+                    // head-on so redstone is unobstructed, iridescent smoked glass at grazing angles).
+                    // Top/bottom interiors stay discarded so MC 26.3 OIT never clips floor redstone dust!
                     if (style == 1) {
-                        float rim = max(1.0 - across / min(0.90, dim * 0.45), 0.0);
-                        float tau = (0.007 + 0.075 * rim * rim) / max(cosV, 0.12);
-                        float height = clamp(g.y / size.y, 0.0, 1.0);
-                        float nm = mix(430.0, 250.0, height)
-                                 + 16.0 * sin(g.x * 0.45 + 1.3 * sin(g.y * 0.31) + t * 0.20943951);
-                        float fr = nucSchlick(cosV, 0.04) - 0.04;
-                        vec3 film = mix(vec3(0.5), nucThinFilm(cosV, nm), 0.60) * 1.5;
-                        nucOver(body, emit, NUC_SMOKE, 1.0 - exp(-tau),
-                                nucStudio(reflect(rd, N)) * fr * film * 0.42);
+                        bool isWall = abs(N.y) < 0.5;
+                        float rimSpan = isWall ? min(0.75, dim * 0.42) : min(0.22, dim * 0.22);
+                        float rim = max(1.0 - across / max(rimSpan, 0.01), 0.0);
+                        float angleMask = isWall ? (1.0 - smoothstep(0.68, 0.90, cosV)) : 0.0;
+                        float tau = (0.045 * angleMask + 0.18 * rim * rim) / max(cosV, 0.18);
+                        if (tau > 0.008) {
+                            float height = clamp(g.y / size.y, 0.0, 1.0);
+                            float nm = mix(460.0, 240.0, height)
+                                     + 22.0 * sin(g.x * 0.42 + 1.2 * sin(g.y * 0.30) + t * 0.20943951);
+                            float fr = nucSchlick(cosV, 0.06);
+                            vec3 film = mix(vec3(0.55), nucThinFilm(cosV, nm), 0.72) * 1.85;
+                            float sweep = isWall
+                                    ? pow(max(0.5 + 0.5 * sin(g.y * 0.85 - t * max(0.35, st.w * 0.22)), 0.0), 8.0) * 0.22
+                                    : 0.0;
+                            vec3 glassEmit = (nucStudio(reflect(rd, N)) * fr * film * 0.55 + lamp * (0.14 * rim * rim + sweep))
+                                           * max(angleMask, rim * rim);
+                            nucOver(body, emit, NUC_SMOKE, 1.0 - exp(-tau), glassEmit);
+                        }
                     }
 
-                    // Survey grid (Grid only): block dots, 4-block hairlines and registration crosses
+                    // Survey grid (Grid only): crisp block dots, 4-block blueprint hairlines & registration crosses
                     if (style == 3) {
                         vec2 g1 = abs(fract(g + 0.5) - 0.5);
                         vec2 g4 = abs(fract(g * 0.25 + 0.5) - 0.5) * 4.0;
-                        float near1 = 1.0 - smoothstep(0.15, 0.45, fwMax);
-                        float near4 = 1.0 - smoothstep(0.60, 1.80, fwMax);
-                        float dots = nucDot(length(g1), 0.016, fwMax) * near1;
-                        float lines = max(nucHair(g4.x, 0.0045, fw.x), nucHair(g4.y, 0.0045, fw.y)) * near4;
-                        float marks = max(nucHair(g4.x, 0.0080, fw.x) * nucCov(g4.y - 0.16, fw.y),
-                                          nucHair(g4.y, 0.0080, fw.y) * nucCov(g4.x - 0.16, fw.x)) * near4;
-                        vec3 ink = mix(vec3(0.75, 0.82, 0.90), lamp, 0.25);
-                        nucOver(body, emit, NUC_SMOKE, max(marks * 0.45, lines * 0.16),
-                                ink * (dots * 0.22 + lines * 0.055 + marks * 0.42));
+                        float near1 = 1.0 - smoothstep(0.18, 0.55, fwMax);
+                        float near4 = 1.0 - smoothstep(0.75, 2.20, fwMax);
+                        float dots = nucDot(length(g1), 0.028, fwMax) * near1;
+                        float lines = max(nucHair(g4.x, 0.011, fw.x), nucHair(g4.y, 0.011, fw.y)) * near4;
+                        float marks = max(nucHair(g4.x, 0.015, fw.x) * nucCov(g4.y - 0.24, fw.y),
+                                          nucHair(g4.y, 0.015, fw.y) * nucCov(g4.x - 0.24, fw.x)) * near4;
+                        vec3 ink = mix(vec3(0.75, 0.85, 0.96), lamp, 0.38);
+                        nucOver(body, emit, NUC_GRAPHITE, max(marks * 0.65, lines * 0.34),
+                                ink * (dots * 0.55 + lines * 0.42 + marks * 0.95));
                     }
 
                     // Uniform physical mitred corner fitting (identical 0.30-block hardware across all 3 meeting faces!)
@@ -1074,7 +1084,7 @@ public final class NucleationShaderSource {
                     nucOver(body, emit, NUC_GRAPHITE, rail * railA, sheen * rail * railA);
 
                     // Filament and its compact halo. Edits raise the lamp instead of adding another effect.
-                    float drive = (1.15 + 2.60 * pulse + 1.10 * boost) * gain * reachFade * (1.0 - fit);
+                    float drive = (1.25 + 3.40 * pulse + 1.20 * boost) * gain * reachFade * (1.0 - fit);
                     float dFil = abs(across - 0.026);
                     float filament = nucHair(dFil, 0.0065, acrossFw) * reachCut;
                     float halo = nucHalo(dFil, 0.17) * clamp(0.17 / acrossFw, 0.0, 1.0) * 0.040;

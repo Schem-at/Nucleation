@@ -676,14 +676,14 @@ final class RegionShaderOverlay {
             float inflate
     ) {
         Display.ItemDisplay d = new Display.ItemDisplay(EntityTypes.ITEM_DISPLAY, level);
-        // Lift Y by +0.008 so bottom wireframe rests cleanly above floor blocks without Z-fighting!
-        d.setPos(minX + spanX * 0.5, minY + spanY * 0.5 + 0.008, minZ + spanZ * 0.5);
+        // Lift Y by +0.003 (bottom at minY + 0.002): cleanly above floor blocks & well below redstone dust (+0.0156)!
+        d.setPos(minX + spanX * 0.5, minY + spanY * 0.5 + 0.003, minZ + spanZ * 0.5);
         d.setItemTransform(ItemDisplayContext.NONE);
         d.setBrightnessOverride(SHADER_BRIGHTNESS);
         d.setTransformation(new Transformation(
                 new Vector3f(0.0f, 0.0f, 0.0f),
                 new Quaternionf(),
-                new Vector3f(spanX + inflate, spanY + 0.004f, spanZ + inflate),
+                new Vector3f(spanX + inflate, spanY + 0.002f, spanZ + inflate),
                 new Quaternionf()
         ));
         d.setViewRange(8.0f);
