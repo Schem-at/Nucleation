@@ -103,11 +103,11 @@ public final class NucleationUi {
     public static void sendHudStatus(CommandSourceStack src, NucleationHudManager.HudMode active) {
         MutableComponent line = brand()
                 .append(Component.literal("HUD ").withStyle(ChatFormatting.GRAY))
+                .append(hudPill("Cockpit", "bar", active == NucleationHudManager.HudMode.BAR))
+                .append(sp())
                 .append(hudPill("Sidebar", "sidebar", active == NucleationHudManager.HudMode.SIDEBAR))
                 .append(sp())
                 .append(hudPill("BossBar", "boss", active == NucleationHudManager.HudMode.BOSS))
-                .append(sp())
-                .append(hudPill("ActionBar", "bar", active == NucleationHudManager.HudMode.BAR))
                 .append(sp())
                 .append(hudPill("Off", "off", active == NucleationHudManager.HudMode.OFF));
         src.sendSuccess(() -> line, false);
@@ -116,9 +116,9 @@ public final class NucleationUi {
     private static MutableComponent hudPill(String label, String key, boolean active) {
         String cmd = "/nuc hud " + key;
         String hover = switch (key) {
+            case "bar" -> "2x HiDPI glass cockpit bar + live 12-bar oscilloscope right above your hotbar";
             case "sidebar" -> "Clean translucent right-edge card (no red numbers, zero ActionBar conflict)";
             case "boss" -> "Top progress bar showing live TPS hold-up %";
-            case "bar" -> "Minimal 1-line ActionBar (auto-yields to ghosts & toasts)";
             default -> "Hide Nucleation HUD";
         };
         return active
@@ -433,11 +433,11 @@ public final class NucleationUi {
 
         MutableComponent row3 = Component.literal("  HUD ")
                 .withStyle(ChatFormatting.GRAY)
+                .append(hudPill("Cockpit", "bar", hudMode == NucleationHudManager.HudMode.BAR))
+                .append(sp())
                 .append(hudPill("Sidebar", "sidebar", hudMode == NucleationHudManager.HudMode.SIDEBAR))
                 .append(sp())
                 .append(hudPill("BossBar", "boss", hudMode == NucleationHudManager.HudMode.BOSS))
-                .append(sp())
-                .append(hudPill("ActionBar", "bar", hudMode == NucleationHudManager.HudMode.BAR))
                 .append(sp())
                 .append(hudPill("Off", "off", hudMode == NucleationHudManager.HudMode.OFF));
 
@@ -565,7 +565,7 @@ public final class NucleationUi {
                 helpLine(src, "/nuc shader <field|frame|grid|corners|wavefront|heatmap|off>", "3D shader containment overlay");
                 helpLine(src, "/nuc visual <all|nodust|display|map>", "Skip heavy visual block updates (simulation stays exact)");
                 helpLine(src, "/nuc sync", "Force-flush all visually skipped blocks & maps");
-                helpLine(src, "/nuc hud [sidebar|boss|bar|off]", "Switch live HUD card (Sidebar, BossBar, ActionBar, or Off)");
+                helpLine(src, "/nuc hud [cockpit|sidebar|boss|off]", "Switch live HUD (Hotbar Glass Cockpit, Sidebar card, BossBar, or Off)");
             }
             case "tools" -> {
                 helpLine(src, "/nuc probe [wand|add <label>|list|remove <ch>|clear]", "Unlimited redstone signal probes");

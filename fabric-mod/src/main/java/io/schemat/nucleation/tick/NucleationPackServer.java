@@ -277,6 +277,7 @@ public final class NucleationPackServer {
         files.put("assets/nucleation/models/scope_lane.json", buildScopeLaneModelJson().getBytes(StandardCharsets.UTF_8));
         files.put("assets/nucleation/items/scope_lane.json", buildScopeLaneItemJson().getBytes(StandardCharsets.UTF_8));
         files.put("assets/nucleation/textures/item/region_field.png", buildSolidWhitePng16());
+        NucleationHudAssets.addPackEntries(files);
 
         ByteArrayOutputStream baos = new ByteArrayOutputStream(8192);
         try (ZipOutputStream zos = new ZipOutputStream(baos)) {

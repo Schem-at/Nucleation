@@ -246,6 +246,9 @@ public final class RegionEngine {
     private volatile int flushBudgetMs = 12;
     private long serverTickCounter = 0;
     private long lastEntitySyncTick = -1L;
+    private final int[] hudSparkline = new int[NucleationHudAssets.SCOPE_BAR_COUNT];
+    private int hudSparkIdx = 0;
+    private int hudSparkWindowDeltas = 0;
 
     // Batched external interior edits (always flushed immediately on every server tick).
     private final Map<BlockPos, BlockState> pendingInteriorEdits = new LinkedHashMap<>();
@@ -1040,6 +1043,41 @@ public final class RegionEngine {
         }
         this.avgFlushMs = (sumFlush / (double) sampleCount) / 1e6;
         this.avgSimMs = (sumSim / (double) sampleCount) / 1e6;
+
+        // Push one oscilloscope bar sample every 4 ticks (5 Hz) for the live Cockpit HUD.
+        hudSparkWindowDeltas += Math.max(0, lastBlockDeltas);
+        if ((serverTickCounter & 3L) == 0L && !paused) {
+            double pct = getHoldUpPct();
+            int level;
+            int state;
+            if (hasTpsMeasurement() && pct < 70.0) {
+                level = Math.max(1, (int) Math.round(pct / 10.0));
+                state = 3; // red lag
+            } else if (hasTpsMeasurement() && pct < 92.0) {
+                level = Math.max(2, (int) Math.round(pct / 10.0));
+                state = 2; // amber warn
+            } else if (hudSparkWindowDeltas > 0) {
+                // Logarithmic activity meter: 1 block -> lvl 4, 10 -> lvl 7, 100+ -> lvl 10
+                level = Math.max(3, Math.min(10, 3 + (int) Math.round(Math.log10(hudSparkWindowDeltas + 1.0) * 3.4)));
+                state = rate < 1.0 ? 4 : 1; // cyan slow-mo or bright emerald active
+            } else {
+                // Calm heartbeat baseline when region is holding 100% and currently quiet
+                level = ((serverTickCounter >> 2) & 3L) == 0L ? 2 : 1;
+                state = 0; // calm idle
+            }
+            hudSparkline[hudSparkIdx] = (state << 8) | level;
+            hudSparkIdx = (hudSparkIdx + 1) % hudSparkline.length;
+            hudSparkWindowDeltas = 0;
+        }
+    }
+
+    /** Copies the last 12 oscilloscope bars (oldest -> newest) into {@code out}. */
+    public void copyHudSparkline(int[] out) {
+        int n = Math.min(out.length, hudSparkline.length);
+        int start = hudSparkIdx;
+        for (int i = 0; i < n; i++) {
+            out[i] = hudSparkline[(start + i) % hudSparkline.length];
+        }
     }
 
     public double getTargetTps() {

@@ -3,7 +3,10 @@ package io.schemat.nucleation.tick;
 import net.minecraft.ChatFormatting;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.FontDescription;
 import net.minecraft.network.chat.MutableComponent;
+import net.minecraft.network.chat.Style;
+import net.minecraft.network.chat.TextColor;
 import net.minecraft.network.chat.numbers.BlankFormat;
 import net.minecraft.network.chat.numbers.FixedFormat;
 import net.minecraft.network.protocol.game.ClientboundResetScorePacket;
@@ -44,9 +47,9 @@ import java.util.UUID;
 public final class NucleationHudManager {
     public enum HudMode {
         OFF("off", "Off"),
+        BAR("bar", "Cockpit"),
         SIDEBAR("sidebar", "Sidebar"),
-        BOSS("boss", "BossBar"),
-        BAR("bar", "ActionBar");
+        BOSS("boss", "BossBar");
 
         public final String key;
         public final String label;
@@ -71,7 +74,7 @@ public final class NucleationHudManager {
 
     private static final class PlayerHudState {
         HudMode mode = HudMode.OFF;
-        HudMode preferredMode = HudMode.SIDEBAR;
+        HudMode preferredMode = HudMode.BAR;
         long actionBarDeferUntilTick = 0L;
 
         // Sidebar packet-diff state
@@ -263,13 +266,215 @@ public final class NucleationHudManager {
                 if (tickCounter < st.actionBarDeferUntilTick) {
                     return;
                 }
-                player.sendOverlayMessage(formatActionBar(r));
+                Component bar = NucleationPackServer.hasPackLoaded(player.getUUID())
+                        ? formatCockpitBar(r, tickCounter)
+                        : formatActionBar(r);
+                player.sendOverlayMessage(bar);
             }
             case OFF -> {}
         }
     }
 
-    // ---- 1. Clean 1-line ActionBar ----
+    // ---- 1A. 2x HiDPI Obsidian-Glass Cockpit Bar (custom resource pack font!) ----
+
+    private static final int RGB_CYAN = 0x22EEFF;
+    private static final int RGB_EMERALD = 0x3CF078;
+    private static final int RGB_AMBER = 0xFFB830;
+    private static final int RGB_VIOLET = 0xC86BFF;
+    private static final int RGB_CRIMSON = 0xFF4D5E;
+    private static final int RGB_SLATE = 0x4A637D;
+    private static final int RGB_MUTED_GOLD = 0xB8913A;
+    private static final int SHADOW_DARK = 0xB0040810;
+
+    private static final Style HUD_RAW = Style.EMPTY.withFont(NucleationHudAssets.HUD_FONT).withoutShadow();
+
+    private static Style hudGraphic(int rgb) {
+        return HUD_RAW.withColor(TextColor.fromRgb(rgb));
+    }
+
+    private static Style hudText(int rgb, boolean bold) {
+        return Style.EMPTY
+                .withFont(FontDescription.DEFAULT)
+                .withColor(TextColor.fromRgb(rgb))
+                .withBold(bold)
+                .withShadowColor(SHADOW_DARK);
+    }
+
+    /**
+     * Renders the 182px-wide 2x HiDPI obsidian-glass cockpit HUD directly above
+     * the player's hotbar: glowing state rim, crisp pixel-art status icon,
+     * region name, live TPS readout, and a real-time 12-bar scrolling oscilloscope.
+     */
+    public static Component formatCockpitBar(RegionEngine r, long frameTick) {
+        RegionEngine.StepStats st = r.getLastStats();
+        boolean warping = r.isWarpActive();
+        boolean paused = r.isPaused();
+        boolean recording = r.isCachedHistoryRecording();
+        double target = r.getTargetTps();
+        double actual = r.hasTpsMeasurement() ? r.getActualTps() : target;
+        double pct = r.getHoldUpPct();
+        boolean lagging = !warping && !paused && r.hasTpsMeasurement() && pct < 75.0;
+        boolean warning = !warping && !paused && r.hasTpsMeasurement() && pct < 92.0 && !lagging;
+        boolean slowMo = !warping && !paused && r.getRate() < 1.0 && !lagging && !warning;
+
+        int rimRgb;
+        String iconGlyph;
+        int iconRgb;
+        if (warping) {
+            rimRgb = RGB_VIOLET;
+            iconGlyph = NucleationHudAssets.ICON_WARP;
+            iconRgb = RGB_VIOLET;
+        } else if (paused) {
+            rimRgb = RGB_AMBER;
+            iconGlyph = NucleationHudAssets.ICON_PAUSE;
+            iconRgb = RGB_AMBER;
+        } else if (lagging) {
+            rimRgb = RGB_CRIMSON;
+            iconGlyph = NucleationHudAssets.ICON_WARN;
+            iconRgb = RGB_CRIMSON;
+        } else if (warning) {
+            rimRgb = RGB_AMBER;
+            iconGlyph = NucleationHudAssets.ICON_WARN;
+            iconRgb = RGB_AMBER;
+        } else if (slowMo) {
+            rimRgb = RGB_CYAN;
+            iconGlyph = NucleationHudAssets.ICON_SLOW;
+            iconRgb = RGB_CYAN;
+        } else {
+            rimRgb = st.tier() == 2 ? RGB_CYAN : RGB_EMERALD;
+            iconGlyph = NucleationHudAssets.ICON_BOLT;
+            iconRgb = rimRgb;
+        }
+
+        // Override icon with pulsing red REC LED every other half-second while recording
+        if (recording && ((frameTick >> 3) & 1L) == 1L) {
+            iconGlyph = NucleationHudAssets.ICON_REC;
+            iconRgb = RGB_CRIMSON;
+        }
+
+        MutableComponent out = Component.empty();
+
+        // Layer 1 + 2: 182px dark-glass capsule backdrop + dynamically tinted neon rim
+        out.append(Component.literal(NucleationHudAssets.GLYPH_BG).withStyle(HUD_RAW));
+        out.append(Component.literal(NucleationHudAssets.shift(-NucleationHudAssets.CAPSULE_WIDTH)).withStyle(HUD_RAW));
+        out.append(Component.literal(NucleationHudAssets.GLYPH_RIM).withStyle(hudGraphic(rimRgb)));
+        out.append(Component.literal(NucleationHudAssets.shift(-NucleationHudAssets.CAPSULE_WIDTH)).withStyle(HUD_RAW));
+
+        // Cursor is now at x = 0 inside the 182px capsule!
+        int x = 0;
+
+        // Layer 3: Crisp 2x HiDPI status icon at x = 6 (advance = 10 -> x = 16)
+        out.append(Component.literal(NucleationHudAssets.shift(6)).withStyle(HUD_RAW));
+        out.append(Component.literal(iconGlyph).withStyle(hudGraphic(iconRgb)));
+        x = 16;
+
+        // Layer 4: Region name + primary telemetry readout (fits x = 19 .. 130)
+        String valText;
+        int valRgb;
+        String subText = "";
+        int subRgb = 0x8FA4BD;
+
+        if (warping) {
+            long req = Math.max(1L, r.getWarpRequestedTicks());
+            long done = Math.min(req, r.getWarpExecutedTicks());
+            long wpct = done * 100L / req;
+            valText = wpct + "%";
+            valRgb = RGB_VIOLET;
+            subText = " " + RegionEngine.formatTps(currentWarpTps(r, done));
+        } else if (paused) {
+            valText = "PAUSED";
+            valRgb = RGB_AMBER;
+            if (recording) {
+                subText = " REC";
+                subRgb = RGB_CRIMSON;
+            }
+        } else if (lagging || warning) {
+            valText = RegionEngine.formatTps(actual);
+            valRgb = lagging ? RGB_CRIMSON : RGB_AMBER;
+            subText = "/" + RegionEngine.formatTps(target);
+        } else {
+            valText = RegionEngine.formatTps(actual);
+            valRgb = slowMo ? RGB_CYAN : RGB_EMERALD;
+            if (Math.abs(r.getRate() - 1.0) > 1e-3) {
+                subText = " " + RegionEngine.formatRate(r.getRate());
+            } else {
+                subText = " TPS";
+            }
+        }
+
+        int valW = NucleationHudAssets.measureText(valText, true)
+                + (subText.isEmpty() ? 0 : NucleationHudAssets.measureText(subText, false));
+        int nameMaxPx = Math.max(20, 108 - valW);
+        String displayName = NucleationHudAssets.truncateToPx(r.getName(), nameMaxPx, true);
+        int nameW = NucleationHudAssets.measureText(displayName, true);
+
+        out.append(Component.literal(NucleationHudAssets.shift(3)).withStyle(HUD_RAW));
+        x += 3; // x = 19
+        out.append(Component.literal(displayName).withStyle(hudText(0xF2F7FF, true)));
+        x += nameW;
+
+        // Right-align telemetry readout against the divider (x = 130) with at least 4px gap after name
+        int valTargetX = Math.max(x + 4, 130 - valW);
+        if (valTargetX > x) {
+            out.append(Component.literal(NucleationHudAssets.shift(valTargetX - x)).withStyle(HUD_RAW));
+            x = valTargetX;
+        }
+        out.append(Component.literal(valText).withStyle(hudText(valRgb, true)));
+        x += NucleationHudAssets.measureText(valText, true);
+        if (!subText.isEmpty()) {
+            out.append(Component.literal(subText).withStyle(hudText(subRgb, false)));
+            x += NucleationHudAssets.measureText(subText, false);
+        }
+
+        // Layer 5: Jump cleanly into the recessed oscilloscope bay at x = 139 (12 bars * 3px = 36px -> x = 175)
+        int scopeStartX = 139;
+        out.append(Component.literal(NucleationHudAssets.shift(scopeStartX - x)).withStyle(HUD_RAW));
+        x = scopeStartX;
+
+        if (warping) {
+            long req = Math.max(1L, r.getWarpRequestedTicks());
+            long done = Math.min(req, r.getWarpExecutedTicks());
+            float frac = Math.max(0.0f, Math.min(1.0f, (float) done / (float) req));
+            int litBars = Math.round(frac * NucleationHudAssets.SCOPE_BAR_COUNT);
+            for (int i = 0; i < NucleationHudAssets.SCOPE_BAR_COUNT; i++) {
+                boolean lit = i < litBars;
+                int lvl = lit ? 9 : 1;
+                int rgb = lit ? RGB_VIOLET : RGB_SLATE;
+                out.append(Component.literal(NucleationHudAssets.barGlyph(lvl)).withStyle(hudGraphic(rgb)));
+            }
+        } else {
+            int[] spark = new int[NucleationHudAssets.SCOPE_BAR_COUNT];
+            r.copyHudSparkline(spark);
+            for (int i = 0; i < NucleationHudAssets.SCOPE_BAR_COUNT; i++) {
+                int packed = spark[i];
+                int lvl = packed & 0xFF;
+                int bState = packed >>> 8;
+                int rgb;
+                if (paused) {
+                    rgb = lvl > 1 ? RGB_MUTED_GOLD : RGB_SLATE;
+                } else {
+                    rgb = switch (bState) {
+                        case 3 -> RGB_CRIMSON;
+                        case 2 -> RGB_AMBER;
+                        case 4 -> RGB_CYAN;
+                        case 1 -> st.tier() == 2 ? RGB_CYAN : RGB_EMERALD;
+                        default -> RGB_SLATE;
+                    };
+                }
+                out.append(Component.literal(NucleationHudAssets.barGlyph(lvl)).withStyle(hudGraphic(rgb)));
+            }
+        }
+        x += NucleationHudAssets.SCOPE_BAR_COUNT * NucleationHudAssets.BAR_ADVANCE; // x = 175
+
+        // Pad to EXACT 182px total advance so the entire cockpit bar stays locked above the hotbar with zero jitter!
+        int trailing = NucleationHudAssets.CAPSULE_WIDTH - x;
+        if (trailing != 0) {
+            out.append(Component.literal(NucleationHudAssets.shift(trailing)).withStyle(HUD_RAW));
+        }
+        return out;
+    }
+
+    // ---- 1B. Clean 1-line ActionBar (fallback when resource pack is declined) ----
 
     public static Component formatActionBar(RegionEngine r) {
         RegionEngine.StepStats st = r.getLastStats();
