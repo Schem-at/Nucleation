@@ -1392,9 +1392,11 @@ pub extern "system" fn Java_io_schemat_nucleation_tick_NativeTickBridge_nativeSe
         return;
     }
     let engine = unsafe { &mut *(handle as *mut FabricRegionEngine) };
+    let brk_bit = if (mode & 0x80) != 0 { 0x80u8 } else { 0u8 };
+    let base_mode = (mode & 0x7F).clamp(0, 4) as u8;
     engine.set_probe_trigger_ex(
         channel_id.max(0) as u32,
-        mode.clamp(0, 4) as u8,
+        base_mode | brk_bit,
         threshold.clamp(0, 15) as u8,
         single_shot == JNI_TRUE,
     );

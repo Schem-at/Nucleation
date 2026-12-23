@@ -1020,7 +1020,8 @@ public final class SpigotRegionEngine {
         this.lastProbeFrozen = false;
         this.breakpointArmed = true;
         syncBreakpointToOverlay();
-        setProbeTriggerEx(world, chId, mode, threshold, true);
+        // Bit 0x80 enables immediate-halt hardware breakpoint mode in mc-tick-jni (stops stepping on exact hit tick)
+        setProbeTriggerEx(world, chId, (mode & 0x7F) | 0x80, threshold, true);
         return getBreakpointSummary();
     }
 
@@ -1309,6 +1310,10 @@ public final class SpigotRegionEngine {
             flushPendingEditsLocked();
             syncPlayersLocked(world);
             drainIntoDirectBufferLocked(ticks, stopOnQuiescent, true, false);
+            if (lastStats.stopReason() == 5) {
+                this.paused = true;
+                this.queuedBgTicks = 0L;
+            }
         } finally {
             nativeLock.unlock();
         }
@@ -1994,12 +1999,16 @@ public final class SpigotRegionEngine {
                     warpStopReason = stopReason;
                     if (warpExecutedTicks >= warpRequestedTicks
                             || (warpStopOnQuiescent && stopReason == 1)
-                            || stopReason == 3 || stopReason == 4) {
+                            || stopReason == 3 || stopReason == 4 || stopReason == 5) {
                         finishWarpLocked();
+                        if (stopReason == 5) {
+                            paused = true;
+                            queuedBgTicks = 0;
+                        }
                     }
                 } else {
                     queuedBgTicks = Math.max(0L, queuedBgTicks - ran);
-                    if (stopReason == 3 || stopReason == 4) {
+                    if (stopReason == 3 || stopReason == 4 || stopReason == 5) {
                         paused = true;
                         queuedBgTicks = 0;
                     }

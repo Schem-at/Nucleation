@@ -441,6 +441,7 @@ pub struct FabricRegionEngine {
     probe_trigger_mode: u8,
     probe_trigger_threshold: u8,
     probe_trigger_single: bool,
+    probe_trigger_breakpoint: bool,
     probe_trigger_armed: bool,
     probe_trigger_post_left: usize,
     probe_frozen: Option<Vec<(u32, [u8; PROBE_HISTORY])>>,
@@ -983,6 +984,7 @@ impl FabricRegionEngine {
             probe_trigger_mode: 0,
             probe_trigger_threshold: 0,
             probe_trigger_single: false,
+            probe_trigger_breakpoint: false,
             probe_trigger_armed: false,
             probe_trigger_post_left: 0,
             probe_frozen: None,
@@ -1103,9 +1105,12 @@ impl FabricRegionEngine {
         }
     }
 
-    fn sample_all_probes(&mut self) {
+    /// Sample all probes at the end of a tick. Returns `true` when an immediate-halt
+    /// hardware breakpoint fired on this exact tick so the simulation loop breaks out
+    /// immediately with zero overshoot ticks.
+    fn sample_all_probes(&mut self) -> bool {
         if self.probes.is_empty() {
-            return;
+            return false;
         }
         if self.state_probe_signal.len() < self.sim.registry().len() {
             self.refresh_visual_classes();
@@ -1139,7 +1144,20 @@ impl FabricRegionEngine {
             }
         }
         if trigger_fired {
-            // Capture 57 post-trigger ticks so the rising edge lands at column 6!
+            if self.probe_trigger_breakpoint {
+                // Hardware breakpoint: freeze IMMEDIATELY on the exact hit tick with zero post-trigger overshoot!
+                let snap: Vec<(u32, [u8; PROBE_HISTORY])> = self
+                    .probes
+                    .iter()
+                    .map(|p| (p.id, p.chronological()))
+                    .collect();
+                self.probe_frozen = Some(snap);
+                self.probe_trigger_col = (PROBE_HISTORY - 1) as i32;
+                self.probe_trigger_post_left = 0;
+                self.probe_trigger_armed = false;
+                return true;
+            }
+            // Oscilloscope trigger: capture 57 post-trigger ticks so the edge lands at column 6.
             self.probe_trigger_post_left = PROBE_HISTORY - 1 - PROBE_PRE_TRIGGER;
         } else if self.probe_trigger_post_left > 0 {
             self.probe_trigger_post_left -= 1;
@@ -1156,6 +1174,7 @@ impl FabricRegionEngine {
                 }
             }
         }
+        false
     }
 
     /// Attach a new logic-analyzer probe at `local_pos`; returns its channel ID (`1, 2, ...`).
@@ -1179,6 +1198,7 @@ impl FabricRegionEngine {
         if self.probe_trigger_channel == channel_id {
             self.probe_trigger_channel = 0;
             self.probe_trigger_armed = false;
+            self.probe_trigger_breakpoint = false;
             self.probe_trigger_post_left = 0;
             self.probe_frozen = None;
             self.probe_trigger_col = -1;
@@ -1195,6 +1215,7 @@ impl FabricRegionEngine {
         self.next_probe_id = 1;
         self.probe_trigger_channel = 0;
         self.probe_trigger_single = false;
+        self.probe_trigger_breakpoint = false;
         self.probe_trigger_armed = false;
         self.probe_trigger_post_left = 0;
         self.probe_frozen = None;
@@ -1208,6 +1229,7 @@ impl FabricRegionEngine {
     }
 
     /// Configure oscilloscope trigger with mode (`0=Rising, 1=Falling, 2=Gt, 3=Lt, 4=Eq`) and threshold `0..=15`.
+    /// Setting bit `0x80` on `mode` enables immediate-halt hardware breakpoint mode (stops stepping on the exact hit tick).
     pub fn set_probe_trigger_ex(
         &mut self,
         channel_id: u32,
@@ -1216,9 +1238,10 @@ impl FabricRegionEngine {
         single_shot: bool,
     ) {
         self.probe_trigger_channel = channel_id;
-        self.probe_trigger_mode = mode;
+        self.probe_trigger_breakpoint = channel_id != 0 && (mode & 0x80) != 0;
+        self.probe_trigger_mode = mode & 0x7F;
         self.probe_trigger_threshold = threshold.min(15);
-        self.probe_trigger_single = single_shot;
+        self.probe_trigger_single = single_shot || self.probe_trigger_breakpoint;
         self.probe_trigger_armed = channel_id != 0;
         self.probe_trigger_post_left = 0;
         self.probe_frozen = None;
@@ -1438,7 +1461,8 @@ impl FabricRegionEngine {
         let tick = self.sim.tick_count();
         let flags = (if self.probe_trigger_armed { 1 } else { 0 })
             | (if self.probe_trigger_single { 2 } else { 0 })
-            | (if self.probe_frozen.is_some() { 4 } else { 0 });
+            | (if self.probe_frozen.is_some() { 4 } else { 0 })
+            | (if self.probe_trigger_breakpoint { 8 } else { 0 });
         out.push(count as i32);
         out.push(self.probe_trigger_channel as i32);
         out.push(self.probe_trigger_col);
@@ -3141,6 +3165,7 @@ impl FabricRegionEngine {
         }
         let track_activity = self.activity_tracker.is_enabled();
         let need_per_tick = !self.probes.is_empty() || self.pulse_stretch || recording;
+        let mut hit_breakpoint = false;
         let reason = if !need_per_tick && !track_activity {
             if stop_on_quiescent {
                 self.sim.run_until_quiescent(ticks)
@@ -3180,8 +3205,9 @@ impl FabricRegionEngine {
                 if recording && self.sim.tick_count() > tick_before {
                     self.history.record_tick(&self.sim);
                 }
-                if !self.probes.is_empty() {
-                    self.sample_all_probes();
+                if !self.probes.is_empty() && self.sample_all_probes() {
+                    hit_breakpoint = true;
+                    break;
                 }
                 if self.pulse_stretch {
                     self.capture_boundary_pulses();
@@ -3207,12 +3233,16 @@ impl FabricRegionEngine {
             ExecutionTier::Dynamic
         };
         self.last_tier = tier;
-        let stop_reason = match reason {
-            StopReason::Completed => 0,
-            StopReason::Quiescent => 1,
-            StopReason::BudgetExhausted => 2,
-            StopReason::EventChainLimit => 3,
-            StopReason::Unsupported => 4,
+        let stop_reason = if hit_breakpoint {
+            5
+        } else {
+            match reason {
+                StopReason::Completed => 0,
+                StopReason::Quiescent => 1,
+                StopReason::BudgetExhausted => 2,
+                StopReason::EventChainLimit => 3,
+                StopReason::Unsupported => 4,
+            }
         };
         let elapsed_ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         StepStats {
@@ -5205,6 +5235,22 @@ mod tests {
         assert!(vcd.contains("$var reg 4 ! CH1_lever $end"));
         assert!(vcd.contains("b1111 !"));
         assert!(vcd.contains("b0000 !"));
+
+        // Verify immediate-halt hardware breakpoint mode (0x80 flag): stops a 100-tick batch on the EXACT rising-edge tick!
+        engine.set_probe_trigger_ex(6, 0x80, 0, true); // Breakpoint: rising edge on lamp (CH6)
+        engine.use_block(Pos::new(1, 1, 2)).expect("flip lever on for breakpoint");
+        let brk_stats = engine.step(100, false);
+        assert_eq!(brk_stats.stop_reason, 5, "breakpoint should return stop_reason 5");
+        assert!(
+            brk_stats.ticks_run <= 12,
+            "breakpoint must halt immediately on exact hit tick, not run all 100 ticks (ran {})",
+            brk_stats.ticks_run
+        );
+        let packed_brk = engine.fetch_probes_packed();
+        assert_eq!(packed_brk[3] & 4, 4, "breakpoint immediately froze capture on hit tick");
+        assert_eq!(packed_brk[3] & 8, 8, "breakpoint flag bit set");
+        assert_eq!(packed_brk[3] & 1, 0, "breakpoint auto-disarmed after hit");
+        assert_eq!(packed_brk[2], (PROBE_HISTORY - 1) as i32, "trigger col lands on latest tick");
 
         let fuzz_snap = engine.export_fuzz_snapshot();
         let fuzz_json = fuzz_snap.run_fuzz_json(&crate::fuzz::FuzzRequest {

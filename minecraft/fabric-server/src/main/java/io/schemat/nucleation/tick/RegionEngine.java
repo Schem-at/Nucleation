@@ -3082,7 +3082,8 @@ public final class RegionEngine {
         this.lastProbeFrozen = false;
         this.breakpointArmed = true;
         syncBreakpointToOverlay();
-        setProbeTriggerEx(level, channelId, mode, threshold, true);
+        // Bit 0x80 enables immediate-halt hardware breakpoint mode in mc-tick-jni (stops stepping on exact hit tick)
+        setProbeTriggerEx(level, channelId, (mode & 0x7F) | 0x80, threshold, true);
         return getBreakpointSummary();
     }
 
@@ -3210,6 +3211,10 @@ public final class RegionEngine {
             flushPendingEditsLocked();
             syncPlayersLocked(level);
             drainIntoDirectBufferLocked(ticks, stopOnQuiescent, true, false);
+            if (lastStats.stopReason() == 5) {
+                this.paused = true;
+                this.queuedBgTicks = 0L;
+            }
         } finally {
             nativeLock.unlock();
         }
@@ -4008,12 +4013,17 @@ public final class RegionEngine {
                     if (warpExecutedTicks >= warpRequestedTicks
                             || (warpStopOnQuiescent && stopReason == 1)
                             || stopReason == 3
-                            || stopReason == 4) {
+                            || stopReason == 4
+                            || stopReason == 5) {
                         finishWarpLocked();
+                        if (stopReason == 5) {
+                            paused = true;
+                            queuedBgTicks = 0;
+                        }
                     }
                 } else {
                     queuedBgTicks = Math.max(0L, queuedBgTicks - ran);
-                    if (stopReason == 3 || stopReason == 4) {
+                    if (stopReason == 3 || stopReason == 4 || stopReason == 5) {
                         paused = true;
                         queuedBgTicks = 0;
                     }
