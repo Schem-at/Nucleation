@@ -139,7 +139,8 @@ public final class NucleationShaderSource {
 
     /**
      * Double-sided 1×1×1 cube model with per-axis {@code tintindex} (`0=up/down`, `1=north/south`, `2=east/west`).
-     * Fragment shader discards {@code !gl_FrontFacing} so outward and inward coplanar faces never Z-fight.
+     * UVs are slightly inset (`0.002..15.998`) so {@code texelFetch + fract(atlasPx)} reconstructs
+     * exact continuous 0..1 face UVs with zero boundary wrap and zero dependence on {@code gl_VertexIndex}.
      */
     public static String buildRegionModelJson() {
         return """
@@ -155,37 +156,37 @@ public final class NucleationShaderSource {
                       "to": [16, 16, 16],
                       "shade": false,
                       "faces": {
-                        "down":  {"uv": [0, 0, 16, 16], "texture": "#face", "tintindex": 0},
-                        "up":    {"uv": [0, 0, 16, 16], "texture": "#face", "tintindex": 0},
-                        "north": {"uv": [0, 0, 16, 16], "texture": "#face", "tintindex": 1},
-                        "south": {"uv": [0, 0, 16, 16], "texture": "#face", "tintindex": 1},
-                        "west":  {"uv": [0, 0, 16, 16], "texture": "#face", "tintindex": 2},
-                        "east":  {"uv": [0, 0, 16, 16], "texture": "#face", "tintindex": 2}
+                        "down":  {"uv": [0.002, 0.002, 15.998, 15.998], "texture": "#face", "tintindex": 0},
+                        "up":    {"uv": [0.002, 0.002, 15.998, 15.998], "texture": "#face", "tintindex": 0},
+                        "north": {"uv": [0.002, 0.002, 15.998, 15.998], "texture": "#face", "tintindex": 1},
+                        "south": {"uv": [0.002, 0.002, 15.998, 15.998], "texture": "#face", "tintindex": 1},
+                        "west":  {"uv": [0.002, 0.002, 15.998, 15.998], "texture": "#face", "tintindex": 2},
+                        "east":  {"uv": [0.002, 0.002, 15.998, 15.998], "texture": "#face", "tintindex": 2}
                       }
                     },
                     {
                       "from": [0, 0, 0], "to": [16, 0, 16], "shade": false,
-                      "faces": {"up": {"uv": [0, 0, 16, 16], "texture": "#face", "tintindex": 0}}
+                      "faces": {"up": {"uv": [0.002, 0.002, 15.998, 15.998], "texture": "#face", "tintindex": 0}}
                     },
                     {
                       "from": [0, 16, 0], "to": [16, 16, 16], "shade": false,
-                      "faces": {"down": {"uv": [0, 0, 16, 16], "texture": "#face", "tintindex": 0}}
+                      "faces": {"down": {"uv": [0.002, 0.002, 15.998, 15.998], "texture": "#face", "tintindex": 0}}
                     },
                     {
                       "from": [0, 0, 0], "to": [16, 16, 0], "shade": false,
-                      "faces": {"south": {"uv": [0, 0, 16, 16], "texture": "#face", "tintindex": 1}}
+                      "faces": {"south": {"uv": [0.002, 0.002, 15.998, 15.998], "texture": "#face", "tintindex": 1}}
                     },
                     {
                       "from": [0, 0, 16], "to": [16, 16, 16], "shade": false,
-                      "faces": {"north": {"uv": [0, 0, 16, 16], "texture": "#face", "tintindex": 1}}
+                      "faces": {"north": {"uv": [0.002, 0.002, 15.998, 15.998], "texture": "#face", "tintindex": 1}}
                     },
                     {
                       "from": [0, 0, 0], "to": [0, 16, 16], "shade": false,
-                      "faces": {"east": {"uv": [0, 0, 16, 16], "texture": "#face", "tintindex": 2}}
+                      "faces": {"east": {"uv": [0.002, 0.002, 15.998, 15.998], "texture": "#face", "tintindex": 2}}
                     },
                     {
                       "from": [16, 0, 0], "to": [16, 16, 16], "shade": false,
-                      "faces": {"west": {"uv": [0, 0, 16, 16], "texture": "#face", "tintindex": 2}}
+                      "faces": {"west": {"uv": [0.002, 0.002, 15.998, 15.998], "texture": "#face", "tintindex": 2}}
                     }
                   ]
                 }
@@ -218,8 +219,8 @@ public final class NucleationShaderSource {
             double x1 = (i + 1) * (16.0 / SCOPE_COLUMNS);
             sb.append(String.format(Locale.ROOT,
                     "    {\"from\":[%.4f,0,8],\"to\":[%.4f,16,8],\"shade\":false,\"faces\":{"
-                            + "\"south\":{\"uv\":[0,0,16,16],\"texture\":\"#face\",\"tintindex\":%d},"
-                            + "\"north\":{\"uv\":[0,0,16,16],\"texture\":\"#face\",\"tintindex\":%d}}}%s\n",
+                            + "\"south\":{\"uv\":[0.002,0.002,15.998,15.998],\"texture\":\"#face\",\"tintindex\":%d},"
+                            + "\"north\":{\"uv\":[0.002,0.002,15.998,15.998],\"texture\":\"#face\",\"tintindex\":%d}}}%s\n",
                     x0, x1, i, i, (i + 1 < SCOPE_COLUMNS) ? "," : ""));
         }
         sb.append("  ]\n}\n");
@@ -239,7 +240,16 @@ public final class NucleationShaderSource {
         return sb.toString();
     }
 
-    /** Generates a 16×16 white RGBA PNG with {@code alpha = 254 (0xFE)} to route quads into MC 26.3 OIT translucency. */
+    /**
+     * Generates a 16×16 UV-index lookup RGBA PNG ({@code R = x * 17, G = y * 17, B = 255, A = 254}):
+     * <ul>
+     *   <li>{@code alpha = 254 (0xFE)} routes all quads into MC 26.3's OIT translucent pass.</li>
+     *   <li>{@code (R, G)} stores exact integer texel coordinates {@code (0..15, 0..15)} so the
+     *       fragment shader reconstructs continuous 32-bit float face UVs via
+     *       {@code (texelFetch(Sampler0, px, 0).rg * 15 + fract(atlasPx)) / 16} — 100% immune to
+     *       Sodium/ImmediatelyFast vertex-batch {@code gl_VertexIndex} shifts and flickering!</li>
+     * </ul>
+     */
     public static byte[] buildTranslucentWhitePng16() throws IOException {
         int w = 16;
         int h = 16;
@@ -249,10 +259,10 @@ public final class NucleationShaderSource {
             raw[row] = 0;
             for (int x = 0; x < w; x++) {
                 int p = row + 1 + x * 4;
-                raw[p] = (byte) 0xFF;
-                raw[p + 1] = (byte) 0xFF;
+                raw[p] = (byte) (x * 17);     // 0..255 exact (x / 15)
+                raw[p + 1] = (byte) (y * 17); // 0..255 exact (y / 15)
                 raw[p + 2] = (byte) 0xFF;
-                raw[p + 3] = (byte) 0xFE;
+                raw[p + 3] = (byte) 0xFE;     // 254/255: triggers translucent OIT pass
             }
         }
         Deflater def = new Deflater(Deflater.BEST_COMPRESSION);
@@ -282,7 +292,7 @@ public final class NucleationShaderSource {
     public static String patchVertexShader(String base) {
         String header = """
                 #include <minecraft:globals.glsl>
-                layout(location = 7) out vec4 nucInfo;
+                layout(location = 7) flat out vec4 nucInfo;
                 layout(location = 8) flat out vec3 nucMeta;
                 layout(location = 9) out vec3 nucViewPos;
                 layout(location = 10) out vec3 nucViewNormal;
@@ -301,21 +311,19 @@ public final class NucleationShaderSource {
                     nucViewNormal = mat3(ModelViewMat) * Normal;
                     if (UV2.x != 240 || UV2.y != 208) return;
                     ivec3 bytes = ivec3(round(Color.rgb * 255.0));
-                    int corner = gl_VertexIndex & 3;
-                    vec2 uv = vec2(float(corner >= 2), float(corner == 1 || corner == 2));
                     if (bytes.r == 0xf7) {
                         int packed = (bytes.g << 8) | bytes.b;
-                        nucInfo = vec4(10.0, float(packed), uv);
+                        nucInfo = vec4(10.0, float(packed), 0.0, 0.0);
                         return;
                     }
                     if (bytes.r == 0xf6) {
                         int packed = (bytes.g << 8) | bytes.b;
-                        nucInfo = vec4(9.0, float(packed), uv);
+                        nucInfo = vec4(9.0, float(packed), 0.0, 0.0);
                         return;
                     }
                     if (bytes.r == 0xf5) {
                         int packed = (bytes.g << 8) | bytes.b;
-                        nucInfo = vec4(8.0, float(packed), uv);
+                        nucInfo = vec4(8.0, float(packed), 0.0, 0.0);
                         return;
                     }
                     int tag = (bytes.r << 16) | (bytes.g << 8) | bytes.b;
@@ -326,7 +334,7 @@ public final class NucleationShaderSource {
                         float boost = float((tag >> 12) & 3) / 3.0;
                         float spanU = nucDecodeSpan6((tag >> 6) & 63);
                         float spanV = nucDecodeSpan6(tag & 63);
-                        nucInfo = vec4(float(style), float(state), uv);
+                        nucInfo = vec4(float(style), float(state), 0.0, 0.0);
                         nucMeta = vec3(spanU, spanV, boost);
                         return;
                     }
@@ -334,7 +342,7 @@ public final class NucleationShaderSource {
                     int style = (tag >> 11) & 7;
                     int state = (tag >> 7) & 7;
                     float boost = float((tag >> 3) & 15) / 15.0;
-                    nucInfo = vec4(float(style), float(state), uv);
+                    nucInfo = vec4(float(style), float(state), 0.0, 0.0);
                     nucMeta = vec3(12.0, 12.0, boost);
                 }
 
@@ -361,7 +369,7 @@ public final class NucleationShaderSource {
                 #ifndef GLINT
                 #include <minecraft:globals.glsl>
                 #endif
-                layout(location = 7) in vec4 nucInfo;
+                layout(location = 7) flat in vec4 nucInfo;
                 layout(location = 8) flat in vec3 nucMeta;
                 layout(location = 9) in vec3 nucViewPos;
                 layout(location = 10) in vec3 nucViewNormal;
@@ -461,7 +469,7 @@ public final class NucleationShaderSource {
                 }
 
                 // Precision 3D probe clamps & holographic hardware breakpoint targeting reticle
-                vec4 nucShadePin(int packed, vec2 uv) {
+                vec4 nucShadePin(int packed, vec2 uv, vec2 uvFw) {
                     int cid = (packed >> 8) & 15;
                     int pinState = (packed >> 4) & 3; // 0=probe, 1=brk armed, 2=brk hit
                     int sig = packed & 15;
@@ -471,7 +479,7 @@ public final class NucleationShaderSource {
                     vec2 edge = min(uv, 1.0 - uv);
                     float minE = min(edge.x, edge.y);
                     float maxE = max(edge.x, edge.y);
-                    float fw = clamp(fwidth(minE), 0.004, 0.025);
+                    float fw = clamp((edge.x < edge.y) ? uvFw.x : uvFw.y, 0.004, 0.025);
 
                     vec2 c = uv - 0.5;
                     float acx = abs(c.x);
@@ -570,7 +578,7 @@ public final class NucleationShaderSource {
                     return mix(c2, c3, (v - 0.66) / 0.34);
                 }
 
-                vec4 nucShadeVoxel(int packed, vec2 uv) {
+                vec4 nucShadeVoxel(int packed, vec2 uv, vec2 uvFw) {
                     int mode = (packed >> 8) & 255;
                     float lvl = clamp(float(packed & 255) / 255.0, 0.0, 1.0);
                     if (lvl < 0.01) {
@@ -579,7 +587,7 @@ public final class NucleationShaderSource {
                     vec2 edge = min(uv, 1.0 - uv);
                     float minE = min(edge.x, edge.y);
                     float maxE = max(edge.x, edge.y);
-                    float fw = clamp(fwidth(minE), 0.006, 0.03);
+                    float fw = clamp((edge.x < edge.y) ? uvFw.x : uvFw.y, 0.006, 0.03);
                     float t = GameTime * 1200.0;
 
                     float edgeW = max(0.036 + 0.032 * lvl, fw * 1.15);
@@ -599,6 +607,21 @@ public final class NucleationShaderSource {
                     return nucFinalize(rgb, alpha);
                 }
 
+                // Reconstruct exact 32-bit float face UVs [0..1]x[0..1] directly from atlas texCoord0 +
+                // mip-0 UV-index sprite — 100% immune to Sodium/ImmediatelyFast gl_VertexIndex shifts!
+                // Screen-space derivatives uvFw are computed purely from linear texCoord0 (zero texel-seam spikes).
+                vec2 nucExactFaceUv(out vec2 uvFw) {
+                    vec2 atlasSize = vec2(textureSize(Sampler0, 0));
+                    vec2 atlasPx = texCoord0 * atlasSize;
+                    uvFw = fwidth(atlasPx) / 15.996;
+                    vec2 cell = floor(atlasPx);
+                    vec2 sub = atlasPx - cell;
+                    ivec2 pxCoord = clamp(ivec2(cell), ivec2(0), ivec2(atlasSize) - ivec2(1));
+                    vec2 localCell = round(texelFetch(Sampler0, pxCoord, 0).rg * 15.0);
+                    vec2 rawPx = localCell + sub;
+                    return clamp((rawPx - 0.002) / 15.996, vec2(0.0), vec2(1.0));
+                }
+
                 vec4 nucShadeField() {
                     // Eliminate 100% of double-sided coplanar Z-fighting (works whether GL_CULL_FACE is on or off!)
                     if (!gl_FrontFacing) {
@@ -607,10 +630,11 @@ public final class NucleationShaderSource {
 
                     int style = int(nucInfo.x + 0.5);
                     int state = int(nucInfo.y + 0.5);
-                    vec2 uv = nucInfo.zw;
+                    vec2 uvFw;
+                    vec2 uv = nucExactFaceUv(uvFw);
                     if (style == 10) return nucShadeScope(state, uv);
-                    if (style == 9)  return nucShadePin(state, uv);
-                    if (style == 8)  return nucShadeVoxel(state, uv);
+                    if (style == 9)  return nucShadePin(state, uv, uvFw);
+                    if (style == 8)  return nucShadeVoxel(state, uv, uvFw);
 
                     // Exact CPU-supplied physical block dimensions (ZERO dFdx/dFdy determinant jitter!)
                     vec2 faceBlocks = max(nucMeta.xy, vec2(1.0));
@@ -631,9 +655,10 @@ public final class NucleationShaderSource {
                     float cornerDist = length(bEdge);
                     float minFaceDim = min(faceBlocks.x, faceBlocks.y);
 
-                    // Smooth, tightly clamped screen-space pixel width for clean anti-aliasing without bloat
-                    float fw = clamp(min(fwidth(bPos.x), fwidth(bPos.y)), 0.004, 0.032);
-                    float edgeFw = clamp(fwidth(minEdge), 0.004, 0.038);
+                    // Smooth, purely linear screen-space pixel width (zero texelFetch discontinuity or diagonal kink!)
+                    vec2 blockFw = uvFw * faceBlocks;
+                    float fw = clamp(min(blockFw.x, blockFw.y), 0.004, 0.032);
+                    float edgeFw = clamp((bEdge.x < bEdge.y) ? blockFw.x : blockFw.y, 0.004, 0.038);
 
                     float t = GameTime * 1200.0;
 
@@ -802,7 +827,7 @@ public final class NucleationShaderSource {
                 out vec4 lightMapColor;
                 out vec4 overlayColor;
                 out vec2 texCoord0;
-                out vec4 nucInfo;
+                flat out vec4 nucInfo;
                 flat out vec3 nucMeta;
 
                 float nucDecodeSpan6(int code) {
@@ -817,21 +842,19 @@ public final class NucleationShaderSource {
                     nucMeta = vec3(8.0, 8.0, 0.0);
                     if (UV2.x == 240 && UV2.y == 208) {
                         ivec3 bytes = ivec3(round(Color.rgb * 255.0));
-                        int corner = gl_VertexID & 3;
-                        vec2 uv = vec2(float(corner >= 2), float(corner == 1 || corner == 2));
                         if (bytes.r == 0xf7) {
-                            nucInfo = vec4(10.0, float((bytes.g << 8) | bytes.b), uv);
+                            nucInfo = vec4(10.0, float((bytes.g << 8) | bytes.b), 0.0, 0.0);
                         } else if (bytes.r == 0xf6) {
-                            nucInfo = vec4(9.0, float((bytes.g << 8) | bytes.b), uv);
+                            nucInfo = vec4(9.0, float((bytes.g << 8) | bytes.b), 0.0, 0.0);
                         } else if (bytes.r == 0xf5) {
-                            nucInfo = vec4(8.0, float((bytes.g << 8) | bytes.b), uv);
+                            nucInfo = vec4(8.0, float((bytes.g << 8) | bytes.b), 0.0, 0.0);
                         } else {
                             int tag = (bytes.r << 16) | (bytes.g << 8) | bytes.b;
                             if ((tag & 0xf00000) == 0xe00000) {
-                                nucInfo = vec4(float((tag >> 17) & 7), float((tag >> 14) & 7), uv);
+                                nucInfo = vec4(float((tag >> 17) & 7), float((tag >> 14) & 7), 0.0, 0.0);
                                 nucMeta = vec3(nucDecodeSpan6((tag >> 6) & 63), nucDecodeSpan6(tag & 63), float((tag >> 12) & 3) / 3.0);
                             } else if ((tag & 0xff8000) == 0xf88000) {
-                                nucInfo = vec4(float((tag >> 11) & 7), float((tag >> 7) & 7), uv);
+                                nucInfo = vec4(float((tag >> 11) & 7), float((tag >> 7) & 7), 0.0, 0.0);
                                 nucMeta = vec3(12.0, 12.0, float((tag >> 3) & 15) / 15.0);
                             }
                         }
@@ -862,7 +885,7 @@ public final class NucleationShaderSource {
                 in vec4 lightMapColor;
                 in vec4 overlayColor;
                 in vec2 texCoord0;
-                in vec4 nucInfo;
+                flat in vec4 nucInfo;
                 flat in vec3 nucMeta;
 
                 out vec4 fragColor;
@@ -916,18 +939,32 @@ public final class NucleationShaderSource {
                     return vec4(mix(col, vec3(1.0), 0.30), alpha);
                 }
 
+                vec2 nucExactFaceUv(out vec2 uvFw) {
+                    vec2 atlasSize = vec2(textureSize(Sampler0, 0));
+                    vec2 atlasPx = texCoord0 * atlasSize;
+                    uvFw = fwidth(atlasPx) / 15.996;
+                    vec2 cell = floor(atlasPx);
+                    vec2 sub = atlasPx - cell;
+                    ivec2 pxCoord = clamp(ivec2(cell), ivec2(0), ivec2(atlasSize) - ivec2(1));
+                    vec2 localCell = round(texelFetch(Sampler0, pxCoord, 0).rg * 15.0);
+                    vec2 rawPx = localCell + sub;
+                    return clamp((rawPx - 0.002) / 15.996, vec2(0.0), vec2(1.0));
+                }
+
                 vec4 nucShadeField() {
                     if (!gl_FrontFacing) discard;
                     int style = int(nucInfo.x + 0.5);
                     int state = int(nucInfo.y + 0.5);
-                    vec2 uv = nucInfo.zw;
+                    vec2 uvFw;
+                    vec2 uv = nucExactFaceUv(uvFw);
                     if (style == 9) return nucShadePin(state, uv);
                     vec2 faceBlocks = max(nucMeta.xy, vec2(1.0));
                     vec2 bPos = uv * faceBlocks;
                     vec2 bEdge = min(bPos, faceBlocks - bPos);
                     float minEdge = min(bEdge.x, bEdge.y);
                     float maxEdge = max(bEdge.x, bEdge.y);
-                    float edgeFw = clamp(fwidth(minEdge), 0.005, 0.04);
+                    vec2 blockFw = uvFw * faceBlocks;
+                    float edgeFw = clamp((bEdge.x < bEdge.y) ? blockFw.x : blockFw.y, 0.005, 0.04);
                     float border = 1.0 - smoothstep(0.024 - edgeFw * 0.5, 0.028 + edgeFw * 0.5, minEdge);
                     float brkLen = min(1.2, min(faceBlocks.x, faceBlocks.y) * 0.34);
                     float bracket = (1.0 - smoothstep(0.036, 0.046 + edgeFw, minEdge)) * step(maxEdge, brkLen);
