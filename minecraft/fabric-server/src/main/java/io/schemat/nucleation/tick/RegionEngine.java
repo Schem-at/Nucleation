@@ -1853,9 +1853,9 @@ public final class RegionEngine {
                     flushPendingEditsLocked();
                     syncPlayersLocked(level);
                     drainIntoDirectBufferLocked(target, false, true, false);
-                    extraStepped = Math.max(1L, lastStats.ticksRun());
+                    extraStepped = Math.max(1L, directBuf.getLong(0));
                     refreshCachedHistoryInfoLocked();
-                    restored = lastStats.totalTicks();
+                    restored = directBuf.getLong(48);
                 } else {
                     long availFwd = Math.max(0L, (frameCount - 1L) - cursor);
                     if (availFwd > 0L) {
@@ -1877,8 +1877,8 @@ public final class RegionEngine {
                         // Past end of recorded history: seamlessly step forward & keep recording!
                         syncPlayersLocked(level);
                         drainIntoDirectBufferLocked(extra, false, true, availFwd > 0L);
-                        extraStepped = Math.max(1L, lastStats.ticksRun());
-                        restored = lastStats.totalTicks();
+                        extraStepped = Math.max(1L, directBuf.getLong(0));
+                        restored = directBuf.getLong(48);
                     } else {
                         drainIntoDirectBufferLocked(0L, false, true, true);
                     }

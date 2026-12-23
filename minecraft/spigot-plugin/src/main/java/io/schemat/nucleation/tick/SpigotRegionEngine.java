@@ -1099,7 +1099,7 @@ public final class SpigotRegionEngine {
                     if (world != null) syncPlayersLocked(world);
                     drainIntoDirectBufferLocked(target, false, true, false);
                     fullSync[0] = false;
-                    restored[0] = lastStats.totalTicks();
+                    restored[0] = directBuf.getLong(48);
                     return;
                 }
                 long availFwd = Math.max(0L, (frameCount - 1L) - cursor);
@@ -1120,7 +1120,7 @@ public final class SpigotRegionEngine {
                     if (world != null) syncPlayersLocked(world);
                     drainIntoDirectBufferLocked(extra, false, true, availFwd > 0L);
                     fullSync[0] = availFwd > 0L;
-                    restored[0] = lastStats.totalTicks();
+                    restored[0] = directBuf.getLong(48);
                 } else {
                     drainIntoDirectBufferLocked(0L, false, true, true);
                 }
