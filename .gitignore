@@ -135,6 +135,7 @@ apps/*/verify-*-out.json
 apps/preview.pid
 
 # Per-agent gametest scratch dirs (jars, .class files, staged worlds)
+worlds/
 /tools/gametest/work-*/
 
 # Stray nanobind object files: the Python binding build writes these into the

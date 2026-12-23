@@ -653,36 +653,126 @@ pub fn java_hash_order(pos: Pos, origin: Pos) -> Vec<Pos> {
     java_hash_order_array(pos, origin).to_vec()
 }
 
-#[inline]
-fn java_bucket(p: Pos, origin: Pos) -> u8 {
-    let x = p.x.wrapping_add(origin.x);
-    let y = p.y.wrapping_add(origin.y);
-    let z = p.z.wrapping_add(origin.z);
-    let hash = y.wrapping_add(z.wrapping_mul(31)).wrapping_mul(31).wrapping_add(x);
+#[inline(always)]
+fn java_hash_bucket(hash: i32) -> u8 {
     ((hash ^ (((hash as u32) >> 16) as i32)) & 15) as u8
+}
+
+/// Branchless 16-comparator optimal sorting network for 7 packed `(bucket << 3) | idx` bytes.
+/// Because `idx` is `0..7` in insertion order, ascending sort is automatically stable.
+#[inline(always)]
+fn sort7_u8(a: &mut [u8; 7]) {
+    macro_rules! cswap {
+        ($i:expr, $j:expr) => {{
+            let x = a[$i];
+            let y = a[$j];
+            a[$i] = x.min(y);
+            a[$j] = x.max(y);
+        }};
+    }
+    cswap!(0, 6); cswap!(2, 3); cswap!(4, 5);
+    cswap!(0, 2); cswap!(1, 4); cswap!(3, 6);
+    cswap!(0, 1); cswap!(2, 5); cswap!(3, 4);
+    cswap!(1, 2); cswap!(4, 6);
+    cswap!(2, 3); cswap!(4, 5);
+    cswap!(1, 2); cswap!(3, 4); cswap!(5, 6);
+}
+
+/// Pack the 7 Java `HashSet` neighbor centers into 21 bits (`7 × 3` bits):
+/// `0 = self, 1 = Down, 2 = Up, 3 = North, 4 = South, 5 = West, 6 = East`.
+///
+/// For 97.1% of positions (`(h0 as u16) in 961..=64574`), adding `±1`, `±31`,
+/// and `±961` cannot carry/borrow into bit 16 of `h0`, so `h >>> 16` is
+/// identical across all 7 hashes and `31 ≡ -1 (mod 16)`, `961 ≡ +1 (mod 16)`
+/// collapse the 7 centers into 3 distinct buckets `{0}`, `{1,4,6}`, `{2,3,5}`
+/// sorted in 8 branchless instructions without `sort7_u8`.
+#[inline]
+pub(crate) fn java_hash_order_packed(pos: Pos, origin: Pos) -> u32 {
+    const fn pack7(v: [u32; 7]) -> u32 {
+        v[0] | (v[1] << 3)
+            | (v[2] << 6)
+            | (v[3] << 9)
+            | (v[4] << 12)
+            | (v[5] << 15)
+            | (v[6] << 18)
+    }
+    // Indexed by `((a < b) as usize) | (((b < c) as usize) << 1) | (((a < c) as usize) << 2)`:
+    //   0b000: c < b < a -> [2, 3, 5, 1, 4, 6, 0]
+    //   0b001: c < a < b -> [2, 3, 5, 0, 1, 4, 6]
+    //   0b010: b < c < a -> [1, 4, 6, 2, 3, 5, 0]
+    //   0b101: a < c < b -> [0, 2, 3, 5, 1, 4, 6]
+    //   0b110: b < a < c -> [1, 4, 6, 0, 2, 3, 5]
+    //   0b111: a < b < c -> [0, 1, 4, 6, 2, 3, 5]
+    const FAST_ORDERS: [u32; 8] = [
+        pack7([2, 3, 5, 1, 4, 6, 0]),
+        pack7([2, 3, 5, 0, 1, 4, 6]),
+        pack7([1, 4, 6, 2, 3, 5, 0]),
+        0,
+        0,
+        pack7([0, 2, 3, 5, 1, 4, 6]),
+        pack7([1, 4, 6, 0, 2, 3, 5]),
+        pack7([0, 1, 4, 6, 2, 3, 5]),
+    ];
+
+    let x = pos.x.wrapping_add(origin.x);
+    let y = pos.y.wrapping_add(origin.y);
+    let z = pos.z.wrapping_add(origin.z);
+    // `Vec3i.hashCode()` = (y + z * 31) * 31 + x = 31*y + 961*z + x.
+    let h0 = y.wrapping_add(z.wrapping_mul(31)).wrapping_mul(31).wrapping_add(x);
+    if (h0 as u16).wrapping_sub(961) <= (u16::MAX - 1922) {
+        let hi = ((h0 as u32) >> 16) & 15;
+        let lo = (h0 as u32) & 15;
+        let a = lo ^ hi;
+        let b = ((lo + 1) & 15) ^ hi;
+        let c = (lo.wrapping_sub(1) & 15) ^ hi;
+        let key = usize::from(a < b) | (usize::from(b < c) << 1) | (usize::from(a < c) << 2);
+        return FAST_ORDERS[key];
+    }
+    java_hash_order_packed_slow(h0)
+}
+
+#[cold]
+#[inline(never)]
+fn java_hash_order_packed_slow(h0: i32) -> u32 {
+    let mut keys = [
+        (java_hash_bucket(h0) << 3) | 0,
+        (java_hash_bucket(h0.wrapping_sub(31)) << 3) | 1,  // Down
+        (java_hash_bucket(h0.wrapping_add(31)) << 3) | 2,  // Up
+        (java_hash_bucket(h0.wrapping_sub(961)) << 3) | 3, // North
+        (java_hash_bucket(h0.wrapping_add(961)) << 3) | 4, // South
+        (java_hash_bucket(h0.wrapping_sub(1)) << 3) | 5,   // West
+        (java_hash_bucket(h0.wrapping_add(1)) << 3) | 6,   // East
+    ];
+    sort7_u8(&mut keys);
+    u32::from(keys[0] & 7)
+        | (u32::from(keys[1] & 7) << 3)
+        | (u32::from(keys[2] & 7) << 6)
+        | (u32::from(keys[3] & 7) << 9)
+        | (u32::from(keys[4] & 7) << 12)
+        | (u32::from(keys[5] & 7) << 15)
+        | (u32::from(keys[6] & 7) << 18)
 }
 
 #[inline]
 pub(crate) fn java_hash_order_array(pos: Pos, origin: Pos) -> [Pos; 7] {
-    let mut keyed = [(0u8, pos); 7];
-    keyed[0] = (java_bucket(pos, origin), pos);
-    for (i, dir) in crate::pos::JAVA_DIRECTIONS.into_iter().enumerate() {
-        let p = pos.offset(dir);
-        keyed[i + 1] = (java_bucket(p, origin), p);
-    }
-    // Stable insertion sort over 7 precomputed buckets retains insertion order
-    // within a Java bucket collision without re-hashing or drift-sort overhead.
-    for i in 1..7 {
-        let entry = keyed[i];
-        let mut j = i;
-        while j > 0 && keyed[j - 1].0 > entry.0 {
-            keyed[j] = keyed[j - 1];
-            j -= 1;
-        }
-        keyed[j] = entry;
-    }
+    let packed = java_hash_order_packed(pos, origin);
+    let pts = [
+        pos,
+        Pos::new(pos.x, pos.y - 1, pos.z),
+        Pos::new(pos.x, pos.y + 1, pos.z),
+        Pos::new(pos.x, pos.y, pos.z - 1),
+        Pos::new(pos.x, pos.y, pos.z + 1),
+        Pos::new(pos.x - 1, pos.y, pos.z),
+        Pos::new(pos.x + 1, pos.y, pos.z),
+    ];
     [
-        keyed[0].1, keyed[1].1, keyed[2].1, keyed[3].1, keyed[4].1, keyed[5].1, keyed[6].1,
+        pts[(packed & 7) as usize],
+        pts[((packed >> 3) & 7) as usize],
+        pts[((packed >> 6) & 7) as usize],
+        pts[((packed >> 9) & 7) as usize],
+        pts[((packed >> 12) & 7) as usize],
+        pts[((packed >> 15) & 7) as usize],
+        pts[((packed >> 18) & 7) as usize],
     ]
 }
 
@@ -693,6 +783,8 @@ pub fn update_power_strength(rules: &dyn WireWorld, ctx: &mut TickCtx<'_>, pos: 
     });
 }
 
+#[cold]
+#[inline(never)]
 pub(crate) fn update_power_strength_concrete<R: WireWorld>(
     rules: &R,
     ctx: &mut TickCtx<'_>,
@@ -739,8 +831,14 @@ fn update_power_strength_with<R: WireWorld + ?Sized>(
         ctx.set_wire_power_only(pos, state);
     }
     // Seven updateNeighborsAt entries, in the HashSet's iteration order.
-    for p in java_hash_order_array(pos, rules.hash_origin()) {
-        ctx.update_neighbors_at(p);
+    if crate::diagnostics::trace_updates_enabled() {
+        for p in java_hash_order_array(pos, rules.hash_origin()) {
+            ctx.update_neighbors_at(p);
+        }
+    } else {
+        let order = java_hash_order_packed(pos, rules.hash_origin());
+        ctx.updates
+            .push(crate::behaviour::UpdateEntry::wire_neighbors(pos, order));
     }
 }
 
@@ -863,14 +961,44 @@ pub struct Wire<R: WireWorld + Clone> {
 }
 
 impl Wire<std::sync::Arc<crate::vanilla::VanillaRules>> {
+    /// Vanilla-specialized neighbour callback with pre-resolved flat `world_idx`
+    /// for instant `wire_settled` rejection and fused single-reader evaluation.
+    #[inline]
+    pub(crate) fn on_neighbor_changed_vanilla_at(
+        &self,
+        ctx: &mut TickCtx<'_>,
+        pos: Pos,
+        from: Dir,
+        world_idx: usize,
+    ) {
+        if ctx.item_entities.wire_orientation.is_none()
+            && !crate::diagnostics::tracing()
+            && ctx.world.is_wire_settled(world_idx)
+        {
+            return;
+        }
+        self.on_neighbor_changed_vanilla_inner(ctx, pos, from, world_idx);
+    }
+
     /// Vanilla-specialized neighbour callback that collapses eligible wire
-    /// networks in O(N) before falling back to cell-by-cell vanilla relaxation.
+    /// networks in O(N) before falling back to fused interior vanilla relaxation.
     #[inline]
     pub(crate) fn on_neighbor_changed_vanilla(
         &self,
         ctx: &mut TickCtx<'_>,
         pos: Pos,
         from: Dir,
+    ) {
+        self.on_neighbor_changed_vanilla_inner(ctx, pos, from, usize::MAX);
+    }
+
+    #[inline]
+    fn on_neighbor_changed_vanilla_inner(
+        &self,
+        ctx: &mut TickCtx<'_>,
+        pos: Pos,
+        from: Dir,
+        world_idx: usize,
     ) {
         #[cfg(feature = "live-wire-plans")]
         if ctx.world.wire_nets_should_try()
@@ -881,6 +1009,52 @@ impl Wire<std::sync::Arc<crate::vanilla::VanillaRules>> {
             && crate::wire_net::try_collapse(self.rules.as_ref(), ctx, pos)
         {
             return;
+        }
+        #[cfg(feature = "live-wire-plans")]
+        let live_active = ctx.world.live_wire_plans_active();
+        #[cfg(not(feature = "live-wire-plans"))]
+        let live_active = false;
+        if !live_active && ctx.item_entities.wire_orientation.is_none() {
+            let rules = self.rules.as_ref();
+            if let Some((target, base, row, layer, has_watcher)) = rules.wire_target_interior_at(
+                ctx.world,
+                ctx.comparator_out,
+                ctx.behaviours,
+                pos,
+                self.power_level,
+                world_idx,
+            ) {
+                if target == self.power_level {
+                    ctx.world.mark_wire_settled(base);
+                    return;
+                }
+                let cur_state = ctx.world.raw_states()[base];
+                if let Some(new_state) = rules.wire_with_power_state(cur_state, target) {
+                    let power_crossed = (self.power_level == 0) != (target == 0);
+                    ctx.set_wire_power_only_at(
+                        pos,
+                        base,
+                        row,
+                        layer,
+                        new_state,
+                        power_crossed,
+                        !has_watcher,
+                    );
+                }
+                ctx.world.mark_wire_settled(base);
+                if crate::diagnostics::trace_updates_enabled() {
+                    let order = java_hash_order_array(pos, rules.hash_origin());
+                    ctx.updates.reserve(7);
+                    for p in order {
+                        ctx.update_neighbors_at(p);
+                    }
+                } else {
+                    let order = java_hash_order_packed(pos, rules.hash_origin());
+                    ctx.updates
+                        .push(crate::behaviour::UpdateEntry::wire_neighbors(pos, order));
+                }
+                return;
+            }
         }
         update_power_strength_concrete(&self.rules, ctx, pos, self.power_level, from);
     }
@@ -1194,6 +1368,14 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for p in &order {
             assert!(seen.insert(*p));
+        }
+        // Exhaustive 0-1 principle check of sort7_u8 across all 128 binary inputs.
+        for mask in 0u8..128 {
+            let mut a = std::array::from_fn(|i| (((mask >> i) & 1) << 3) | (i as u8));
+            let mut expected = a;
+            expected.sort();
+            sort7_u8(&mut a);
+            assert_eq!(a, expected, "sort7_u8 failed on mask {mask:07b}");
         }
     }
 }
@@ -1512,5 +1694,22 @@ fn bucket_reference(pos: Pos, origin: Pos) -> Vec<Pos> {
             let p = Pos::new(x,y,z);
             for origin in origins { assert_eq!(java_hash_order_array(p, origin).as_slice(), bucket_reference(p,origin)); }
         } } }
+    }
+
+    #[test]
+    fn packed_fast_path_matches_slow_across_all_low16_and_hi_nibbles() {
+        for hi in 0..16i32 {
+            let base = hi << 16;
+            for x in [0, 1, 960, 961, 962, 1000, 12345, 32767, 64573, 64574, 64575, 65535] {
+                let p = Pos::new(base.wrapping_add(x), 0, 0);
+                assert_eq!(java_hash_order_array(p, Pos::new(0, 0, 0)).as_slice(), bucket_reference(p, Pos::new(0, 0, 0)));
+            }
+        }
+        // Exhaustively sweep all 65,536 low-16 bit patterns for hi = 5.
+        for lo in 0..=65535i32 {
+            let p = Pos::new((5 << 16) + lo, 0, 0);
+            let h0 = p.x;
+            assert_eq!(java_hash_order_packed(p, Pos::new(0, 0, 0)), java_hash_order_packed_slow(h0));
+        }
     }
 }

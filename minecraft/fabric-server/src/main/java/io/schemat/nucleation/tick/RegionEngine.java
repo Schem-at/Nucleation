@@ -8,6 +8,8 @@ import io.schemat.nucleation.tick.mixin.AbstractArrowAccessor;
 import io.schemat.nucleation.tick.mixin.MinecartFurnaceAccessor;
 import io.schemat.nucleation.tick.mixin.PistonMovingBlockEntityAccessor;
 import io.schemat.nucleation.tick.mixin.ProjectileAccessor;
+import it.unimi.dsi.fastutil.longs.LongIterator;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -35,6 +37,7 @@ import net.minecraft.commands.arguments.blocks.BlockStateParser;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.HolderLookup;
+import net.minecraft.core.SectionPos;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.particles.DustParticleOptions;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -66,6 +69,7 @@ import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.ai.village.poi.PoiTypes;
 import net.minecraft.world.entity.animal.chicken.Chicken;
 import net.minecraft.world.entity.decoration.ArmorStand;
 import net.minecraft.world.entity.item.ItemEntity;
@@ -83,6 +87,8 @@ import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.component.ItemContainerContents;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.level.lighting.LightEngine;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.ButtonBlock;
@@ -322,6 +328,9 @@ public final class RegionEngine {
     private int[] overflowBlockDeltas = null;
     private int overflowCursor = 0;
     private int overflowCount = 0;
+    // Chunks whose skylight propagation was skipped during high-rate / warp fast-flush;
+    // asynchronously re-lit via ThreadedLevelLightEngine when pausing or slowing back down.
+    private final LongOpenHashSet deferredRelightChunks = new LongOpenHashSet(64);
 
     // Background stepping / warp state (guarded by nativeLock).
     private long queuedBgTicks = 0;
@@ -1393,6 +1402,7 @@ public final class RegionEngine {
             nativeLock.unlock();
         }
         applyDirectBufferToLevel(level, true);
+        drainDeferredRelights(level, Integer.MAX_VALUE);
         if (mapSyncer.hasOverlappingMaps()) {
             mapSyncer.forceSyncRegionMaps(level);
         }
@@ -2344,6 +2354,12 @@ public final class RegionEngine {
         }
         serverTickCounter++;
         mapSyncer.maybeRefreshMaps(level, serverTickCounter);
+        if (mapSyncer.hasOverlappingMaps()) {
+            mapSyncer.syncNewPlayers(level);
+        }
+        if (!activeWarp && (paused || rate <= 2.0) && !deferredRelightChunks.isEmpty()) {
+            drainDeferredRelights(level, 8);
+        }
         tickOutlineParticles(level);
         shaderOverlay.tick(level, lastStats.tier(), activeWarp, paused, rate < 1.0 && rate > 0.0, isBreakpointHit(), lastBlockDeltas);
         pinnedHudOverlay.tick(level, this);
@@ -2412,6 +2428,10 @@ public final class RegionEngine {
                     : Long.MAX_VALUE;
             flushOverflowBlockDeltas(level, budgetEnd);
             if (overflowCursor < overflowCount) {
+                // Keep the background simulation worker fed while draining visual overflow
+                // so extreme-TPS runs never stall or starve the worker!
+                feedBackgroundWorkerNonBlocking();
+                recordTpsSample();
                 checkFlushBudgetHint(level);
                 return;
             }
@@ -2481,6 +2501,9 @@ public final class RegionEngine {
         if (!useAsync) {
             lastQueuedBgTicks = 0L;
             if (paused || rate <= 0.0) {
+                if (mapSyncer.hasDirtyColumns()) {
+                    mapSyncer.flushDirtyPixels(level);
+                }
                 recordTpsSample();
                 refreshProbeOverlay(level);
                 return;
@@ -2488,6 +2511,9 @@ public final class RegionEngine {
             rateAccumulator += rate;
             long ticksDue = (long) Math.floor(rateAccumulator + 1e-9);
             if (ticksDue <= 0L) {
+                if (mapSyncer.hasDirtyColumns()) {
+                    mapSyncer.flushDirtyPixels(level);
+                }
                 recordTpsSample();
                 refreshProbeOverlay(level);
                 return;
@@ -3417,6 +3443,7 @@ public final class RegionEngine {
             this.haloBox = newBox.inflatedBy(2);
             this.shaderOverlay.updateBox(newBox, level);
             this.pinnedHudOverlay.updateBox(newBox, level);
+            this.mapSyncer.updateBox(newBox);
             NucleationClientSync.markDirty();
 
             // Release force-loaded chunks strictly outside the new bounds when sliding.
@@ -3583,6 +3610,9 @@ public final class RegionEngine {
             return;
         }
         BlockPos imm = worldPos.immutable();
+        if (mapSyncer.hasOverlappingMaps()) {
+            mapSyncer.invalidateColumn(imm.getX(), imm.getZ());
+        }
         if (box.isInside(imm)) {
             pendingInteriorEdits.put(imm, newState);
             if (newState.hasBlockEntity()) {
@@ -3812,6 +3842,8 @@ public final class RegionEngine {
             if (hasFinalFrame) {
                 applyDirectBufferToLevel(level, true);
             }
+            drainDeferredRelights(level, Integer.MAX_VALUE);
+            mapSyncer.close();
             syncNativeEntitiesToLevel(level);
             // Hand back any live native item entities to vanilla ServerLevel before destroying native handle.
             final String[][] remainingItems = new String[1][];
@@ -4054,7 +4086,7 @@ public final class RegionEngine {
                     if (elapsedNs > 0 && ran > 0) {
                         long nsPerTick = Math.max(1L, elapsedNs / ran);
                         long target = WORKER_SLICE_TARGET_NS / nsPerTick;
-                        workerSliceTicks = Math.max(4L, Math.min(4096L, target));
+                        workerSliceTicks = Math.max(4L, Math.min(65_536L, target));
                     }
                 }
 
@@ -4257,19 +4289,111 @@ public final class RegionEngine {
     }
 
     /**
-     * Fast direct chunk-section state write for property-only redstone changes
-     * (e.g. wire power, repeater powered/locked, observer powered, lever/button,
-     * rails) where block type, light emission, light opacity, and BE presence
-     * are provably unchanged. Bypasses 4x Heightmap.update, LightEngine, POI,
-     * and onRemove/onPlace cascades (~5-10x faster per block delta!).
+     * Non-blocking background worker feeder used when visual block-delta overflow
+     * spans multiple ticks so background simulation TPS never starves.
      */
-    private static BlockState applyBlockStateFast(LevelChunk chunk, BlockPos wp, BlockState newState) {
+    private void feedBackgroundWorkerNonBlocking() {
+        if (backend.isRemote()) {
+            ensureWorkerStarted();
+            if (!activeWarp && !paused && rate > 0.0) {
+                rateAccumulator += rate;
+                long due = (long) Math.floor(rateAccumulator + 1e-9);
+                if (due > 0L) {
+                    rateAccumulator = Math.max(0.0, rateAccumulator - due);
+                    long maxBacklog = Math.max(8L, Math.round(rate * 50.0));
+                    pendingRemoteTicks.updateAndGet(cur -> Math.min(maxBacklog, cur + due));
+                    if (nativeLock.tryLock()) {
+                        try {
+                            workerWake.signal();
+                        } finally {
+                            nativeLock.unlock();
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if (activeWarp || (!paused && rate > INLINE_RATE_THRESHOLD)) {
+            ensureWorkerStarted();
+            if (nativeLock.tryLock()) {
+                try {
+                    if (!activeWarp && !paused && rate > 0.0) {
+                        long rateTicks = Math.max(1L, Math.round(rate));
+                        long maxBacklog = Math.max(rateTicks * 2L, 64L);
+                        queuedBgTicks = Math.min(maxBacklog, queuedBgTicks + rateTicks);
+                    }
+                    lastQueuedBgTicks = queuedBgTicks;
+                    if (activeWarp || queuedBgTicks > 0) {
+                        workerWake.signal();
+                    }
+                } finally {
+                    nativeLock.unlock();
+                }
+            }
+        }
+    }
+
+    /**
+     * Asynchronously re-primes skylight sources and queues chunk relight on MC's
+     * background light thread for chunks that took the high-rate skylight-skip fast path.
+     */
+    private void drainDeferredRelights(ServerLevel level, int maxChunks) {
+        if (deferredRelightChunks.isEmpty() || level == null) {
+            return;
+        }
+        ServerChunkCache chunkSource = level.getChunkSource();
+        var lightEngine = chunkSource.getLightEngine();
+        LongIterator it = deferredRelightChunks.iterator();
+        int done = 0;
+        while (it.hasNext() && done < maxChunks) {
+            long packed = it.nextLong();
+            it.remove();
+            LevelChunk ch = chunkSource.getChunkNow(ChunkPos.getX(packed), ChunkPos.getZ(packed));
+            if (ch != null) {
+                ch.getSkyLightSources().fillFrom(ch);
+                lightEngine.lightChunk(ch, false);
+                done++;
+            }
+        }
+    }
+
+    /**
+     * Fast direct chunk-section state write with three tiers:
+     * <ol>
+     *   <li>Property-only redstone changes (wire/repeater/observer/etc.): bypasses
+     *       heightmaps, LightEngine, POI, and BE checks completely.</li>
+     *   <li>Safe non-BE, non-fluid, non-POI swaps with identical light properties
+     *       (or zero light emission during high-rate / warp {@code fastLightSkip}):
+     *       writes directly to {@link LevelChunkSection}, updates the 4 cached
+     *       {@link Heightmap} references directly (zero {@code EnumMap.get} per block),
+     *       maintains section emptiness status, and skips the massive
+     *       {@code skyLightSources.update + lightEngine.checkBlock} BFS storm during
+     *       high-rate / warp runs (recording the chunk for async relight on settle).</li>
+     *   <li>Fallback to {@link LevelChunk#setBlockState} for BEs, fluids, POIs,
+     *       and light-emitting blocks (lamps, torches, copper bulbs).</li>
+     * </ol>
+     */
+    private BlockState applyBlockStateFast(
+            ServerChunkCache chunkSource,
+            LevelChunk chunk,
+            Heightmap hmMotionBlocking,
+            Heightmap hmMotionBlockingNoLeaves,
+            Heightmap hmOceanFloor,
+            Heightmap hmWorldSurface,
+            BlockPos wp,
+            BlockState newState,
+            boolean fastLightSkip
+    ) {
         int wy = wp.getY();
         int secIdx = chunk.getSectionIndex(wy);
         LevelChunkSection[] sections = chunk.getSections();
         if (secIdx >= 0 && secIdx < sections.length) {
             LevelChunkSection section = sections[secIdx];
-            if (section != null && !section.hasOnlyAir()) {
+            if (section != null) {
+                boolean wasOnlyAir = section.hasOnlyAir();
+                if (wasOnlyAir && newState.isAir()) {
+                    return null;
+                }
                 int lx = wp.getX() & 15;
                 int ly = wy & 15;
                 int lz = wp.getZ() & 15;
@@ -4277,12 +4401,43 @@ public final class RegionEngine {
                 if (cur == newState) {
                     return cur;
                 }
-                if (cur.getBlock() == newState.getBlock() && isFastSectionFlushBlock(cur.getBlock())) {
+                if (!wasOnlyAir && cur.getBlock() == newState.getBlock() && isFastSectionFlushBlock(cur.getBlock())) {
                     section.setBlockState(lx, ly, lz, newState, false);
                     chunk.markUnsaved();
                     return cur;
                 }
-                if (cur.getBlock() != newState.getBlock() && cur.hasBlockEntity()) {
+                if (!cur.hasBlockEntity()
+                        && !newState.hasBlockEntity()
+                        && cur.getFluidState().isEmpty()
+                        && newState.getFluidState().isEmpty()
+                        && !PoiTypes.hasPoi(cur)
+                        && !PoiTypes.hasPoi(newState)) {
+                    boolean sameLight = !LightEngine.hasDifferentLightProperties(cur, newState);
+                    boolean skipLightNow = fastLightSkip
+                            && cur.getLightEmission() == 0
+                            && newState.getLightEmission() == 0;
+                    if (sameLight || skipLightNow) {
+                        section.setBlockState(lx, ly, lz, newState, false);
+                        hmMotionBlocking.update(lx, wy, lz, newState);
+                        hmMotionBlockingNoLeaves.update(lx, wy, lz, newState);
+                        hmOceanFloor.update(lx, wy, lz, newState);
+                        hmWorldSurface.update(lx, wy, lz, newState);
+                        boolean nowOnlyAir = section.hasOnlyAir();
+                        if (wasOnlyAir != nowOnlyAir) {
+                            int secY = SectionPos.blockToSectionCoord(wy);
+                            chunkSource.getLightEngine().updateSectionStatus(
+                                    SectionPos.of(chunk.getPos().x(), secY, chunk.getPos().z()), nowOnlyAir);
+                            chunkSource.onSectionEmptinessChanged(
+                                    chunk.getPos().x(), secY, chunk.getPos().z(), nowOnlyAir);
+                        }
+                        if (!sameLight) {
+                            deferredRelightChunks.add(chunk.getPos().pack());
+                        }
+                        chunk.markUnsaved();
+                        return cur;
+                    }
+                }
+                if (!wasOnlyAir && cur.getBlock() != newState.getBlock() && cur.hasBlockEntity()) {
                     BlockEntity oldBe = chunk.getBlockEntity(wp);
                     if (oldBe instanceof Clearable clearable) {
                         clearable.clearContent();
@@ -4517,8 +4672,15 @@ public final class RegionEngine {
         BlockPos.MutableBlockPos wp = new BlockPos.MutableBlockPos();
         BlockPos.MutableBlockPos outsidePos = new BlockPos.MutableBlockPos();
         Set<LevelChunk> touchedChunks = smoothRealtimeSync ? new HashSet<>(8) : null;
+        boolean fastLightSkip = !ignoreBudget && (activeWarp || rate > 2.0);
 
         LevelChunk cachedChunk = null;
+        Heightmap hmMotionBlocking = null;
+        Heightmap hmMotionBlockingNoLeaves = null;
+        Heightmap hmOceanFloor = null;
+        Heightmap hmWorldSurface = null;
+        ChunkHolder cachedHolder = null;
+        boolean holderRegisteredForBroadcast = false;
         int cachedCx = Integer.MIN_VALUE;
         int cachedCz = Integer.MIN_VALUE;
 
@@ -4529,6 +4691,7 @@ public final class RegionEngine {
             boolean trackActivity = shaderOverlay.isActivityHighlightEnabled();
             int actMinX = Integer.MAX_VALUE, actMinY = Integer.MAX_VALUE, actMinZ = Integer.MAX_VALUE;
             int actMaxX = Integer.MIN_VALUE, actMaxY = Integer.MIN_VALUE, actMaxZ = Integer.MIN_VALUE;
+            boolean hasMaps = mapSyncer.hasOverlappingMaps();
             for (int i = 0; i < blockDeltaCount; i++) {
                 if (budgetDeadline != Long.MAX_VALUE && (i & 255) == 255 && System.nanoTime() >= budgetDeadline) {
                     int remaining = blockDeltaCount - i;
@@ -4564,21 +4727,37 @@ public final class RegionEngine {
                 int cz = wz >> 4;
                 if (cx != cachedCx || cz != cachedCz) {
                     cachedChunk = level.getChunk(cx, cz);
+                    hmMotionBlocking = cachedChunk.getOrCreateHeightmapUnprimed(Heightmap.Types.MOTION_BLOCKING);
+                    hmMotionBlockingNoLeaves = cachedChunk.getOrCreateHeightmapUnprimed(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES);
+                    hmOceanFloor = cachedChunk.getOrCreateHeightmapUnprimed(Heightmap.Types.OCEAN_FLOOR);
+                    hmWorldSurface = cachedChunk.getOrCreateHeightmapUnprimed(Heightmap.Types.WORLD_SURFACE);
+                    cachedHolder = null;
+                    holderRegisteredForBroadcast = false;
                     cachedCx = cx;
                     cachedCz = cz;
                 }
 
                 BlockState newState = resolveBlockState(level, sid);
-                BlockState oldState = applyBlockStateFast(cachedChunk, wp, newState);
+                BlockState oldState = applyBlockStateFast(
+                        chunkSource, cachedChunk,
+                        hmMotionBlocking, hmMotionBlockingNoLeaves, hmOceanFloor, hmWorldSurface,
+                        wp, newState, fastLightSkip
+                );
                 if (oldState != null && oldState != newState) {
-                    chunkSource.blockChanged(wp);
+                    if (!holderRegisteredForBroadcast) {
+                        chunkSource.blockChanged(wp);
+                        cachedHolder = chunkSource.chunkMap.getUpdatingChunkIfPresent(cachedChunk.getPos().pack());
+                        holderRegisteredForBroadcast = true;
+                    } else if (cachedHolder != null) {
+                        cachedHolder.blockChanged(wp);
+                    } else {
+                        chunkSource.blockChanged(wp);
+                    }
                     if (touchedChunks != null) {
                         touchedChunks.add(cachedChunk);
                     }
-                    if (mapSyncer.hasOverlappingMaps()
-                            && (oldState.getBlock() != newState.getBlock()
-                                    || !oldState.getFluidState().equals(newState.getFluidState()))) {
-                        mapSyncer.markColumnDirty(wx, wz);
+                    if (hasMaps) {
+                        mapSyncer.onBlockChanged(level, cachedChunk, wx, wy, wz, oldState, newState);
                     }
                     if (trackActivity) {
                         if (wx < actMinX) actMinX = wx;
@@ -4687,7 +4866,9 @@ public final class RegionEngine {
                 }
             }
         }
-        if (mapSyncer.hasOverlappingMaps()) {
+        // Only flush map display once the complete frame has landed (prevents tearing
+        // when a huge warp frame temporarily overflows into overflowBlockDeltas).
+        if (mapSyncer.hasOverlappingMaps() && overflowCursor >= overflowCount) {
             mapSyncer.flushDirtyPixels(level);
         }
         if (entitiesNeedSync) {
@@ -5072,7 +5253,17 @@ public final class RegionEngine {
         ServerChunkCache chunkSource = level.getChunkSource();
         BlockPos.MutableBlockPos wp = new BlockPos.MutableBlockPos();
         BlockPos.MutableBlockPos outsidePos = new BlockPos.MutableBlockPos();
+        boolean smoothRealtimeSync = !activeWarp && (paused || rate <= 2.0);
+        boolean fastLightSkip = budgetDeadline != Long.MAX_VALUE && (activeWarp || rate > 2.0);
+        Set<LevelChunk> touchedChunks = smoothRealtimeSync ? new HashSet<>(8) : null;
+        boolean hasMaps = mapSyncer.hasOverlappingMaps();
         LevelChunk cachedChunk = null;
+        Heightmap hmMotionBlocking = null;
+        Heightmap hmMotionBlockingNoLeaves = null;
+        Heightmap hmOceanFloor = null;
+        Heightmap hmWorldSurface = null;
+        ChunkHolder cachedHolder = null;
+        boolean holderRegisteredForBroadcast = false;
         int cachedCx = Integer.MIN_VALUE;
         int cachedCz = Integer.MIN_VALUE;
         int applied = 0;
@@ -5103,17 +5294,36 @@ public final class RegionEngine {
                 int cz = wz >> 4;
                 if (cx != cachedCx || cz != cachedCz) {
                     cachedChunk = level.getChunk(cx, cz);
+                    hmMotionBlocking = cachedChunk.getOrCreateHeightmapUnprimed(Heightmap.Types.MOTION_BLOCKING);
+                    hmMotionBlockingNoLeaves = cachedChunk.getOrCreateHeightmapUnprimed(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES);
+                    hmOceanFloor = cachedChunk.getOrCreateHeightmapUnprimed(Heightmap.Types.OCEAN_FLOOR);
+                    hmWorldSurface = cachedChunk.getOrCreateHeightmapUnprimed(Heightmap.Types.WORLD_SURFACE);
+                    cachedHolder = null;
+                    holderRegisteredForBroadcast = false;
                     cachedCx = cx;
                     cachedCz = cz;
                 }
                 BlockState newState = resolveBlockState(level, sid);
-                BlockState oldState = applyBlockStateFast(cachedChunk, wp, newState);
+                BlockState oldState = applyBlockStateFast(
+                        chunkSource, cachedChunk,
+                        hmMotionBlocking, hmMotionBlockingNoLeaves, hmOceanFloor, hmWorldSurface,
+                        wp, newState, fastLightSkip
+                );
                 if (oldState != null && oldState != newState) {
-                    chunkSource.blockChanged(wp);
-                    if (mapSyncer.hasOverlappingMaps()
-                            && (oldState.getBlock() != newState.getBlock()
-                                    || !oldState.getFluidState().equals(newState.getFluidState()))) {
-                        mapSyncer.markColumnDirty(wx, wz);
+                    if (!holderRegisteredForBroadcast) {
+                        chunkSource.blockChanged(wp);
+                        cachedHolder = chunkSource.chunkMap.getUpdatingChunkIfPresent(cachedChunk.getPos().pack());
+                        holderRegisteredForBroadcast = true;
+                    } else if (cachedHolder != null) {
+                        cachedHolder.blockChanged(wp);
+                    } else {
+                        chunkSource.blockChanged(wp);
+                    }
+                    if (touchedChunks != null) {
+                        touchedChunks.add(cachedChunk);
+                    }
+                    if (hasMaps) {
+                        mapSyncer.onBlockChanged(level, cachedChunk, wx, wy, wz, oldState, newState);
                     }
                     if (lx == simMinX || lx == simMaxX
                             || ly == simMinY || ly == simMaxY
@@ -5132,7 +5342,15 @@ public final class RegionEngine {
             NucleationRegionManager.endFlush();
         }
         dispatchDeferredBoundaryUpdates(level);
-        if (mapSyncer.hasOverlappingMaps()) {
+        if (touchedChunks != null && !touchedChunks.isEmpty()) {
+            for (LevelChunk ch : touchedChunks) {
+                ChunkHolder holder = chunkSource.chunkMap.getUpdatingChunkIfPresent(ch.getPos().pack());
+                if (holder != null) {
+                    holder.broadcastChanges(ch);
+                }
+            }
+        }
+        if (mapSyncer.hasOverlappingMaps() && overflowCursor >= overflowCount) {
             mapSyncer.flushDirtyPixels(level);
         }
         lastBlockDeltas = applied;

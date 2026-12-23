@@ -2736,6 +2736,25 @@ impl Simulation {
         }
         let tick = self.tick;
         let ticking = self.ticking;
+        if ticking.is_none() {
+            let mut any_ready = false;
+            let mut all_ready = true;
+            for m in &self.moves {
+                if m.resolve_on <= tick {
+                    any_ready = true;
+                } else {
+                    all_ready = false;
+                }
+            }
+            if !any_ready {
+                return due;
+            }
+            if all_ready {
+                std::mem::swap(&mut self.moves, &mut due);
+                self.world.move_pos_invalidate();
+                return due;
+            }
+        }
         // Stable extraction finishes before any callback. A callback can
         // inspect, clear or append moves without touching this phase's snapshot.
         self.moves.retain(|m| {

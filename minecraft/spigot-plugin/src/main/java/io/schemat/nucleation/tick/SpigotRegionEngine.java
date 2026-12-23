@@ -1273,6 +1273,23 @@ public final class SpigotRegionEngine {
                     : Long.MAX_VALUE;
             flushOverflowBlockDeltas(world, budgetEnd);
             if (overflowCursor < overflowCount) {
+                if (activeWarp || (!paused && rate > INLINE_RATE_THRESHOLD)) {
+                    ensureWorkerStarted();
+                    if (nativeLock.tryLock()) {
+                        try {
+                            if (!activeWarp && !paused && rate > 0.0) {
+                                long rateTicks = Math.max(1L, Math.round(rate));
+                                queuedBgTicks = Math.min(Math.max(rateTicks * 2L, 64L), queuedBgTicks + rateTicks);
+                            }
+                            if (activeWarp || queuedBgTicks > 0) {
+                                workerWake.signal();
+                            }
+                        } finally {
+                            nativeLock.unlock();
+                        }
+                    }
+                }
+                recordTpsSample();
                 return;
             }
         }
@@ -2036,7 +2053,7 @@ public final class SpigotRegionEngine {
 
                 if (elapsedNs > 0 && ran > 0) {
                     long nsPerTick = Math.max(1L, elapsedNs / ran);
-                    workerSliceTicks = Math.max(4L, Math.min(4096L, WORKER_SLICE_TARGET_NS / nsPerTick));
+                    workerSliceTicks = Math.max(4L, Math.min(65_536L, WORKER_SLICE_TARGET_NS / nsPerTick));
                 }
                 lastStats = new StepStats(ran, stopReason, (int) raw[2], raw[3], raw[4], elapsedNs, raw[6]);
 
@@ -2408,7 +2425,7 @@ public final class SpigotRegionEngine {
             SpigotRegionManager.endFlush();
         }
         dispatchDeferredBoundaryUpdates(world);
-        if (mapSyncer.hasOverlappingMaps()) {
+        if (mapSyncer.hasOverlappingMaps() && overflowCursor >= overflowCount) {
             mapSyncer.flushDirtyPixels(world);
         }
         if (entitiesNeedSync) {
@@ -2607,7 +2624,7 @@ public final class SpigotRegionEngine {
             SpigotRegionManager.endFlush();
         }
         dispatchDeferredBoundaryUpdates(world);
-        if (mapSyncer.hasOverlappingMaps()) {
+        if (mapSyncer.hasOverlappingMaps() && overflowCursor >= overflowCount) {
             mapSyncer.flushDirtyPixels(world);
         }
         overflowBlockDeltas = null;

@@ -171,9 +171,47 @@ type SmallPosVec = smallvec::SmallVec<[Pos; 16]>;
 
 #[derive(Clone)]
 pub(crate) struct SmallPushPlan {
-    to_push: SmallPosVec,
-    to_destroy: SmallPosVec,
+    push_pos: [Pos; MAX_PUSH_DEPTH],
+    push_idx: [usize; MAX_PUSH_DEPTH],
+    push_state: [StateId; MAX_PUSH_DEPTH],
+    push_len: u8,
+    step: isize,
+    interior: bool,
+    to_destroy: Vec<Pos>,
     possible: bool,
+}
+
+impl SmallPushPlan {
+    #[inline(always)]
+    fn empty(possible: bool) -> Self {
+        Self {
+            push_pos: [Pos::new(0, 0, 0); MAX_PUSH_DEPTH],
+            push_idx: [usize::MAX; MAX_PUSH_DEPTH],
+            push_state: [StateId::AIR; MAX_PUSH_DEPTH],
+            push_len: 0,
+            step: 0,
+            interior: false,
+            to_destroy: Vec::new(),
+            possible,
+        }
+    }
+
+    #[inline(always)]
+    fn single(pos: Pos, idx: usize, state: StateId, step: isize, interior: bool) -> Self {
+        let mut p = Self::empty(true);
+        p.push_pos[0] = pos;
+        p.push_idx[0] = idx;
+        p.push_state[0] = state;
+        p.push_len = 1;
+        p.step = step;
+        p.interior = interior;
+        p
+    }
+
+    #[inline(always)]
+    fn to_push(&self) -> &[Pos] {
+        &self.push_pos[..self.push_len as usize]
+    }
 }
 
 #[inline(always)]
@@ -186,16 +224,6 @@ fn dir_stride(dir: Dir, sx: isize, layer: isize) -> isize {
         Dir::Down => -layer,
         Dir::Up => layer,
     }
-}
-
-/// Fast single-axis bounds + flat-index lookup for piston line/branch walks.
-#[inline(always)]
-fn mov_flags_fast(world: &World, table: &[u8], states: &[StateId], pos: Pos) -> u8 {
-    let raw = match world.index(pos) {
-        Some(idx) => states[idx].raw() as usize,
-        None => StateId::AIR.raw() as usize,
-    };
-    table.get(raw).copied().unwrap_or(MOV_MOVABLE)
 }
 
 #[inline(always)]
@@ -273,191 +301,377 @@ fn trace_pull_fail_branch(piston: Pos, pos: Pos, to_push: &[Pos]) {
     );
 }
 
-#[allow(clippy::too_many_arguments)]
-fn add_block_line_flags(
-    world: &World,
-    table: &[u8],
+/// Reusable stack-resident scratch for fast flag-based piston resolution
+/// (`MAX_PUSH_DEPTH == 12`, so all metadata lives in registers / L1 stack).
+struct ResolveState<'a> {
+    world: &'a World,
+    states: &'a [StateId],
+    table: &'a [u8],
+    bounds: crate::pos::Bounds,
+    interior: bool,
     piston: Pos,
+    piston_idx: usize,
     push_dir: Dir,
-    origin: Pos,
-    face: Dir,
-    to_push: &mut SmallPosVec,
-    to_destroy: &mut SmallPosVec,
-) -> bool {
-    let states = world.states_slice();
-    let b = world.bounds();
-    let sx = world.size_x() as isize;
-    let layer = world.layer_stride() as isize;
-    let push_step = dir_stride(push_dir, sx, layer);
-    let opp = push_dir.opposite();
-    let opp_step = -push_step;
+    opp: Dir,
+    push_step: isize,
+    opp_step: isize,
+    branch_dirs: [(Dir, isize); 4],
+    push_pos: [Pos; MAX_PUSH_DEPTH],
+    push_idx: [usize; MAX_PUSH_DEPTH],
+    push_state: [StateId; MAX_PUSH_DEPTH],
+    push_flags: [u8; MAX_PUSH_DEPTH],
+    push_len: usize,
+    seen_bloom: u64,
+    to_destroy: Vec<Pos>,
+}
 
-    let origin_idx = world.index(origin);
-    let origin_f = match origin_idx {
-        Some(i) => table.get(states[i].raw() as usize).copied().unwrap_or(MOV_MOVABLE),
-        None => MOV_EMPTY,
-    };
-    if origin_f & MOV_EMPTY != 0 {
-        return true;
-    }
-    if face != push_dir && (origin_f & MOV_PUSH_ONLY != 0) {
-        return true;
-    }
-    if (origin_f & MOV_MOVABLE == 0) || (origin_f & MOV_DESTROYS != 0) {
-        return true;
-    }
-    if origin == piston || to_push.contains(&origin) {
-        return true;
-    }
+#[inline(always)]
+fn idx_bloom_bit(idx: usize) -> u64 {
+    1u64 << ((idx ^ (idx >> 6)) & 63)
+}
 
-    let mut chain = 1usize;
-    if chain + to_push.len() > MAX_PUSH_DEPTH {
-        return false;
-    }
-    let mut previous_f = origin_f;
-    let mut cur_back = origin;
-    let mut cur_back_idx = origin_idx;
-    while previous_f & MOV_STICKY_MASK != 0 {
-        cur_back = cur_back.offset(opp);
-        let back_f = if let Some(bi) = cur_back_idx {
-            if b.contains(cur_back) {
-                let ni = bi.wrapping_add_signed(opp_step);
-                cur_back_idx = Some(ni);
-                table.get(states[ni].raw() as usize).copied().unwrap_or(MOV_MOVABLE)
-            } else {
-                cur_back_idx = None;
-                MOV_EMPTY
-            }
-        } else {
-            MOV_EMPTY
+impl<'a> ResolveState<'a> {
+    #[inline(always)]
+    fn new(world: &'a World, table: &'a [u8], piston: Pos, push_dir: Dir) -> Self {
+        let sx = world.size_x() as isize;
+        let layer = world.layer_stride() as isize;
+        let push_step = dir_stride(push_dir, sx, layer);
+        let bounds = world.bounds();
+        // Margin >= 14 in all 3 axes guarantees every cell reachable within
+        // `MAX_PUSH_DEPTH == 12` steps from `piston` lies strictly inside `bounds`.
+        let interior = piston.x - bounds.min.x >= 14
+            && bounds.max.x - piston.x >= 14
+            && piston.y - bounds.min.y >= 14
+            && bounds.max.y - piston.y >= 14
+            && piston.z - bounds.min.z >= 14
+            && bounds.max.z - piston.z >= 14;
+        let piston_idx = world.index(piston).unwrap_or(usize::MAX);
+        let branch_dirs = match push_dir.axis() {
+            0 => [
+                (Dir::Down, -layer),
+                (Dir::Up, layer),
+                (Dir::North, -sx),
+                (Dir::South, sx),
+            ],
+            1 => [
+                (Dir::North, -sx),
+                (Dir::South, sx),
+                (Dir::West, -1),
+                (Dir::East, 1),
+            ],
+            _ => [
+                (Dir::Down, -layer),
+                (Dir::Up, layer),
+                (Dir::West, -1),
+                (Dir::East, 1),
+            ],
         };
-        if (back_f & MOV_EMPTY != 0)
-            || !adheres_flags(previous_f, back_f)
-            || (back_f & MOV_MOVABLE == 0)
-            || (back_f & MOV_DESTROYS != 0)
-            || (back_f & MOV_PUSH_ONLY != 0)
-            || cur_back == piston
-        {
-            break;
+        Self {
+            world,
+            states: world.states_slice(),
+            table,
+            bounds,
+            interior,
+            piston,
+            piston_idx,
+            push_dir,
+            opp: push_dir.opposite(),
+            push_step,
+            opp_step: -push_step,
+            branch_dirs,
+            push_pos: [piston; MAX_PUSH_DEPTH],
+            push_idx: [usize::MAX; MAX_PUSH_DEPTH],
+            push_state: [StateId::AIR; MAX_PUSH_DEPTH],
+            push_flags: [0; MAX_PUSH_DEPTH],
+            push_len: 0,
+            seen_bloom: 0,
+            to_destroy: Vec::new(),
         }
-        chain += 1;
-        if chain + to_push.len() > MAX_PUSH_DEPTH {
+    }
+
+    #[inline(always)]
+    fn push_block(&mut self, pos: Pos, idx: usize, state: StateId, flags: u8) {
+        let n = self.push_len;
+        self.push_pos[n] = pos;
+        self.push_idx[n] = idx;
+        self.push_state[n] = state;
+        self.push_flags[n] = flags;
+        self.push_len = n + 1;
+        // Every pushed block is non-air and therefore strictly inside `self.bounds`,
+        // so `idx != usize::MAX` always holds.
+        self.seen_bloom |= idx_bloom_bit(idx);
+    }
+
+    #[inline(always)]
+    fn contains_pos(&self, _pos: Pos, idx: usize) -> bool {
+        if idx == usize::MAX || (self.seen_bloom & idx_bloom_bit(idx)) == 0 {
             return false;
         }
-        previous_f = back_f;
+        self.push_idx[..self.push_len].contains(&idx)
     }
 
-    let mut added = 0usize;
-    for step in (0..chain).rev() {
-        to_push.push(origin.offset_by(opp, step as i32));
-        added += 1;
+    #[inline(always)]
+    fn position_of(&self, _pos: Pos, idx: usize) -> Option<usize> {
+        if idx == usize::MAX || (self.seen_bloom & idx_bloom_bit(idx)) == 0 {
+            return None;
+        }
+        self.push_idx[..self.push_len].iter().position(|&i| i == idx)
     }
 
-    let mut cur_next = origin;
-    let mut cur_next_idx = origin_idx;
-    loop {
-        cur_next = cur_next.offset(push_dir);
-        let next = cur_next;
-        if let Some(collision) = to_push.iter().position(|pos| *pos == next) {
-            reorder_at_collision(to_push, added, collision);
-            let limit = (collision + added).min(to_push.len().saturating_sub(1));
-            for index in 0..=limit {
-                let pos = to_push[index];
-                let pf = mov_flags_fast(world, table, states, pos);
-                if (pf & MOV_STICKY_MASK != 0)
-                    && !add_branching_blocks_flags(
-                        world, table, piston, push_dir, pos, pf, to_push, to_destroy,
-                    )
+    #[inline(always)]
+    fn into_plan(self, possible: bool) -> SmallPushPlan {
+        // `on_block_event` only needs every pushed cell AND its destination
+        // (`from + push_dir`) AND `head_slot` to be strictly interior-1 inside
+        // `self.bounds` — true whenever every cell lies within `bounds` inset by 2.
+        let plan_interior = if self.interior {
+            true
+        } else {
+            let b = self.bounds;
+            let in2 = |p: Pos| {
+                p.x - b.min.x >= 2
+                    && b.max.x - p.x >= 2
+                    && p.y - b.min.y >= 2
+                    && b.max.y - p.y >= 2
+                    && p.z - b.min.z >= 2
+                    && b.max.z - p.z >= 2
+            };
+            in2(self.piston)
+                && self.push_pos[..self.push_len].iter().all(|&p| in2(p))
+        };
+        SmallPushPlan {
+            push_pos: self.push_pos,
+            push_idx: self.push_idx,
+            push_state: self.push_state,
+            push_len: self.push_len as u8,
+            step: self.push_step,
+            interior: plan_interior,
+            to_destroy: self.to_destroy,
+            possible,
+        }
+    }
+
+    #[inline(always)]
+    fn flags_of_state(&self, st: StateId) -> u8 {
+        if st == StateId::AIR {
+            MOV_EMPTY
+        } else {
+            self.table.get(st.raw() as usize).copied().unwrap_or(MOV_MOVABLE)
+        }
+    }
+
+    fn add_block_line(
+        &mut self,
+        origin: Pos,
+        origin_idx: usize,
+        origin_st: StateId,
+        origin_f: u8,
+        face: Dir,
+    ) -> bool {
+        if origin_f & MOV_EMPTY != 0 {
+            return true;
+        }
+        if face != self.push_dir && (origin_f & MOV_PUSH_ONLY != 0) {
+            return true;
+        }
+        if (origin_f & MOV_MOVABLE == 0) || (origin_f & MOV_DESTROYS != 0) {
+            return true;
+        }
+        if origin == self.piston || self.contains_pos(origin, origin_idx) {
+            return true;
+        }
+
+        let mut chain = 1usize;
+        if chain + self.push_len > MAX_PUSH_DEPTH {
+            return false;
+        }
+        let mut back_pos = [origin; MAX_PUSH_DEPTH];
+        let mut back_idx = [origin_idx; MAX_PUSH_DEPTH];
+        let mut back_st = [origin_st; MAX_PUSH_DEPTH];
+        let mut back_flg = [origin_f; MAX_PUSH_DEPTH];
+        let mut previous_f = origin_f;
+        let mut cur_back = origin;
+        let mut cur_back_idx = origin_idx;
+        while previous_f & MOV_STICKY_MASK != 0 {
+            cur_back = cur_back.offset(self.opp);
+            let (back_st_cur, back_f) = if self.interior {
+                let ni = cur_back_idx.wrapping_add_signed(self.opp_step);
+                cur_back_idx = ni;
+                let st = self.states[ni];
+                (st, self.flags_of_state(st))
+            } else if cur_back_idx != usize::MAX && self.bounds.contains(cur_back) {
+                let ni = cur_back_idx.wrapping_add_signed(self.opp_step);
+                cur_back_idx = ni;
+                let st = self.states[ni];
+                (st, self.flags_of_state(st))
+            } else {
+                cur_back_idx = usize::MAX;
+                (StateId::AIR, MOV_EMPTY)
+            };
+            if (back_f & MOV_EMPTY != 0)
+                || !adheres_flags(previous_f, back_f)
+                || (back_f & MOV_MOVABLE == 0)
+                || (back_f & MOV_DESTROYS != 0)
+                || (back_f & MOV_PUSH_ONLY != 0)
+                || cur_back == self.piston
+            {
+                break;
+            }
+            if chain + 1 + self.push_len > MAX_PUSH_DEPTH {
+                return false;
+            }
+            back_pos[chain] = cur_back;
+            back_idx[chain] = cur_back_idx;
+            back_st[chain] = back_st_cur;
+            back_flg[chain] = back_f;
+            chain += 1;
+            previous_f = back_f;
+        }
+
+        let mut added = 0usize;
+        for step in (0..chain).rev() {
+            self.push_block(back_pos[step], back_idx[step], back_st[step], back_flg[step]);
+            added += 1;
+        }
+
+        let mut cur_next = origin;
+        let mut cur_next_idx = origin_idx;
+        loop {
+            cur_next = cur_next.offset(self.push_dir);
+            let next = cur_next;
+            let (next_idx_cur, next_st, next_f) = if self.interior {
+                let n2 = cur_next_idx.wrapping_add_signed(self.push_step);
+                cur_next_idx = n2;
+                let st = self.states[n2];
+                (n2, st, self.flags_of_state(st))
+            } else if cur_next_idx != usize::MAX && self.bounds.contains(next) {
+                let n2 = cur_next_idx.wrapping_add_signed(self.push_step);
+                cur_next_idx = n2;
+                let st = self.states[n2];
+                (n2, st, self.flags_of_state(st))
+            } else {
+                cur_next_idx = usize::MAX;
+                (usize::MAX, StateId::AIR, MOV_EMPTY)
+            };
+            if let Some(collision) = self.position_of(next, next_idx_cur) {
+                let len = self.push_len;
+                reorder_at_collision(&mut self.push_pos[..len], added, collision);
+                self.push_idx[collision..len].rotate_right(added);
+                self.push_state[collision..len].rotate_right(added);
+                self.push_flags[collision..len].rotate_right(added);
+                let limit = (collision + added).min(len.saturating_sub(1));
+                for index in 0..=limit {
+                    let pf = self.push_flags[index];
+                    if (pf & MOV_STICKY_MASK != 0)
+                        && !self.add_branching_blocks(
+                            self.push_pos[index],
+                            self.push_idx[index],
+                            pf,
+                        )
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            if next_f & MOV_EMPTY != 0 {
+                if crate::diagnostics::var_os("MC_TICK_TRACE_LINE").is_some() {
+                    trace_line_stopped(origin, self.push_dir, next, self.push_len);
+                }
+                return true;
+            }
+            if (next_f & MOV_MOVABLE == 0) || next == self.piston {
+                if crate::diagnostics::var_os("MC_TICK_TRACE_LINE").is_some() {
+                    trace_line_failed(origin, self.push_dir, next, self.push_len);
+                }
+                return false;
+            }
+            if next_f & MOV_DESTROYS != 0 {
+                if crate::diagnostics::var_os("MC_TICK_TRACE_REACH").is_some() {
+                    trace_reach(
+                        self.piston,
+                        self.push_dir,
+                        origin,
+                        next,
+                        &self.push_pos[..self.push_len],
+                    );
+                }
+                if !self.to_destroy.contains(&next) {
+                    self.to_destroy.push(next);
+                }
+                return true;
+            }
+            if self.push_len >= MAX_PUSH_DEPTH {
+                return false;
+            }
+            self.push_block(next, next_idx_cur, next_st, next_f);
+            added += 1;
+        }
+    }
+
+    fn add_branching_blocks(&mut self, pos: Pos, base_idx: usize, pos_f: u8) -> bool {
+        if self.interior {
+            let dirs = self.branch_dirs;
+            for (dir, step) in dirs {
+                let nidx = base_idx.wrapping_add_signed(step);
+                if nidx == self.piston_idx
+                    || ((self.seen_bloom & idx_bloom_bit(nidx)) != 0
+                        && self.push_idx[..self.push_len].contains(&nidx))
                 {
+                    continue;
+                }
+                let st = self.states[nidx];
+                if st == StateId::AIR {
+                    continue;
+                }
+                let nf = self.table.get(st.raw() as usize).copied().unwrap_or(MOV_MOVABLE);
+                if (nf & MOV_EMPTY != 0)
+                    || !adheres_flags(pos_f, nf)
+                    || (nf & (MOV_PUSH_ONLY | MOV_DESTROYS) != 0)
+                    || (nf & MOV_MOVABLE == 0)
+                {
+                    continue;
+                }
+                if !self.add_block_line(pos.offset(dir), nidx, st, nf, dir) {
                     return false;
                 }
             }
             return true;
         }
-        let next_f = if let Some(ni) = cur_next_idx {
-            if b.contains(next) {
-                let n2 = ni.wrapping_add_signed(push_step);
-                cur_next_idx = Some(n2);
-                table.get(states[n2].raw() as usize).copied().unwrap_or(MOV_MOVABLE)
+        let dirs = self.branch_dirs;
+        for (dir, step) in dirs {
+            let neighbour = pos.offset(dir);
+            if neighbour == self.piston {
+                continue;
+            }
+            let nidx = if base_idx != usize::MAX && self.bounds.contains(neighbour) {
+                base_idx.wrapping_add_signed(step)
             } else {
-                cur_next_idx = None;
-                MOV_EMPTY
+                match self.world.index(neighbour) {
+                    Some(ni) => ni,
+                    None => continue,
+                }
+            };
+            if self.contains_pos(neighbour, nidx) {
+                continue;
             }
-        } else {
-            MOV_EMPTY
-        };
-        if next_f & MOV_EMPTY != 0 {
-            if crate::diagnostics::var_os("MC_TICK_TRACE_LINE").is_some() {
-                trace_line_stopped(origin, push_dir, next, to_push.len());
+            let st = self.states[nidx];
+            if st == StateId::AIR {
+                continue;
             }
-            return true;
+            let nf = self.flags_of_state(st);
+            if (nf & MOV_EMPTY != 0)
+                || !adheres_flags(pos_f, nf)
+                || (nf & (MOV_PUSH_ONLY | MOV_DESTROYS) != 0)
+                || (nf & MOV_MOVABLE == 0)
+            {
+                continue;
+            }
+            if !self.add_block_line(neighbour, nidx, st, nf, dir) {
+                return false;
+            }
         }
-        if (next_f & MOV_MOVABLE == 0) || next == piston {
-            if crate::diagnostics::var_os("MC_TICK_TRACE_LINE").is_some() {
-                trace_line_failed(origin, push_dir, next, to_push.len());
-            }
-            return false;
-        }
-        if next_f & MOV_DESTROYS != 0 {
-            if crate::diagnostics::var_os("MC_TICK_TRACE_REACH").is_some() {
-                trace_reach(piston, push_dir, origin, next, to_push);
-            }
-            if !to_destroy.contains(&next) {
-                to_destroy.push(next);
-            }
-            return true;
-        }
-        if to_push.len() >= MAX_PUSH_DEPTH {
-            return false;
-        }
-        to_push.push(next);
-        added += 1;
+        true
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn add_branching_blocks_flags(
-    world: &World,
-    table: &[u8],
-    piston: Pos,
-    push_dir: Dir,
-    pos: Pos,
-    pos_f: u8,
-    to_push: &mut SmallPosVec,
-    to_destroy: &mut SmallPosVec,
-) -> bool {
-    let states = world.states_slice();
-    let b = world.bounds();
-    let base_idx = world.index(pos);
-    let sx = world.size_x() as isize;
-    let layer = world.layer_stride() as isize;
-    let dirs = match push_dir.axis() {
-        0 => [Dir::Down, Dir::Up, Dir::North, Dir::South],
-        1 => [Dir::North, Dir::South, Dir::West, Dir::East],
-        _ => [Dir::Down, Dir::Up, Dir::West, Dir::East],
-    };
-    for dir in dirs {
-        let neighbour = pos.offset(dir);
-        let nf = if let Some(bi) = base_idx {
-            if b.contains(neighbour) {
-                let ni = bi.wrapping_add_signed(dir_stride(dir, sx, layer));
-                table.get(states[ni].raw() as usize).copied().unwrap_or(MOV_MOVABLE)
-            } else {
-                MOV_EMPTY
-            }
-        } else {
-            mov_flags_fast(world, table, states, neighbour)
-        };
-        if (nf & MOV_EMPTY != 0) || !adheres_flags(pos_f, nf) {
-            continue;
-        }
-        if !add_block_line_flags(
-            world, table, piston, push_dir, neighbour, dir, to_push, to_destroy,
-        ) {
-            return false;
-        }
-    }
-    true
 }
 
 /// When `world.sim_bounds()` is restricted (region with a pinned external
@@ -490,40 +704,88 @@ fn plan_in_sim_bounds(
     true
 }
 
+fn can_push_flags(world: &World, table: &[u8], piston: Pos, dir: Dir) -> bool {
+    let start = piston.offset(dir);
+    if !world.in_sim_bounds(start) {
+        return false;
+    }
+    let states = world.states_slice();
+    let start_idx = world.index(start).unwrap_or(usize::MAX);
+    let (start_st, start_f) = if start_idx != usize::MAX {
+        let st = states[start_idx];
+        let f = if st == StateId::AIR {
+            MOV_EMPTY
+        } else {
+            table.get(st.raw() as usize).copied().unwrap_or(MOV_MOVABLE)
+        };
+        (st, f)
+    } else {
+        (StateId::AIR, MOV_EMPTY)
+    };
+    if start_f & MOV_EMPTY != 0 {
+        return true;
+    }
+    if start_f & MOV_MOVABLE == 0 {
+        return start_f & MOV_DESTROYS != 0;
+    }
+    if start_f & (MOV_DESTROYS | MOV_STICKY_MASK) == 0 {
+        let after = start.offset(dir);
+        let after_f = mov_flags(world, table, after);
+        if after_f & MOV_EMPTY != 0 {
+            return world.in_sim_bounds(after);
+        }
+    }
+    let mut rs = ResolveState::new(world, table, piston, dir);
+    if !rs.add_block_line(start, start_idx, start_st, start_f, dir) {
+        return false;
+    }
+    let mut index = 0;
+    while index < rs.push_len {
+        let pf = rs.push_flags[index];
+        if (pf & MOV_STICKY_MASK != 0)
+            && !rs.add_branching_blocks(rs.push_pos[index], rs.push_idx[index], pf)
+        {
+            return false;
+        }
+        index += 1;
+    }
+    plan_in_sim_bounds(
+        world,
+        start,
+        dir,
+        &rs.push_pos[..rs.push_len],
+        &rs.to_destroy,
+    )
+}
+
 fn resolve_push_flags(world: &World, table: &[u8], piston: Pos, dir: Dir) -> SmallPushPlan {
     let start = piston.offset(dir);
     if !world.in_sim_bounds(start) {
-        return SmallPushPlan {
-            to_push: SmallPosVec::new(),
-            to_destroy: SmallPosVec::new(),
-            possible: false,
-        };
+        return SmallPushPlan::empty(false);
     }
-    let mut to_push = SmallPosVec::new();
-    let mut to_destroy = SmallPosVec::new();
-
-    let start_f = mov_flags(world, table, start);
-    if start_f & MOV_EMPTY != 0 {
-        return SmallPushPlan {
-            to_push,
-            to_destroy,
-            possible: true,
+    let states = world.states_slice();
+    let start_idx = world.index(start).unwrap_or(usize::MAX);
+    let (start_st, start_f) = if start_idx != usize::MAX {
+        let st = states[start_idx];
+        let f = if st == StateId::AIR {
+            MOV_EMPTY
+        } else {
+            table.get(st.raw() as usize).copied().unwrap_or(MOV_MOVABLE)
         };
+        (st, f)
+    } else {
+        (StateId::AIR, MOV_EMPTY)
+    };
+    if start_f & MOV_EMPTY != 0 {
+        return SmallPushPlan::empty(true);
     }
     if start_f & MOV_MOVABLE == 0 {
         if start_f & MOV_DESTROYS != 0 {
-            to_destroy.push(start);
-            return SmallPushPlan {
-                to_push,
-                to_destroy,
-                possible: true,
-            };
+            let mut p = SmallPushPlan::empty(true);
+            p.to_destroy.push(start);
+            return p;
         }
-        return SmallPushPlan {
-            to_push,
-            to_destroy,
-            possible: false,
-        };
+        return SmallPushPlan::empty(false);
     }
     // Fast 1-block non-sticky push shortcut (air right behind `start`).
     if start_f & (MOV_DESTROYS | MOV_STICKY_MASK) == 0 {
@@ -531,173 +793,139 @@ fn resolve_push_flags(world: &World, table: &[u8], piston: Pos, dir: Dir) -> Sma
         let after_f = mov_flags(world, table, after);
         if after_f & MOV_EMPTY != 0 {
             if world.in_sim_bounds(after) {
-                to_push.push(start);
-                return SmallPushPlan {
-                    to_push,
-                    to_destroy,
-                    possible: true,
-                };
+                let b = world.bounds();
+                let interior = start_idx != usize::MAX
+                    && piston.x - b.min.x >= 3
+                    && b.max.x - piston.x >= 3
+                    && piston.y - b.min.y >= 3
+                    && b.max.y - piston.y >= 3
+                    && piston.z - b.min.z >= 3
+                    && b.max.z - piston.z >= 3;
+                let step = dir_stride(dir, world.size_x() as isize, world.layer_stride() as isize);
+                return SmallPushPlan::single(start, start_idx, start_st, step, interior);
             }
-            return SmallPushPlan {
-                to_push,
-                to_destroy,
-                possible: false,
-            };
+            return SmallPushPlan::empty(false);
         }
     }
-    if !add_block_line_flags(
-        world,
-        table,
-        piston,
-        dir,
-        start,
-        dir,
-        &mut to_push,
-        &mut to_destroy,
-    ) {
-        return SmallPushPlan {
-            to_push,
-            to_destroy,
-            possible: false,
-        };
+    let mut rs = ResolveState::new(world, table, piston, dir);
+    if !rs.add_block_line(start, start_idx, start_st, start_f, dir) {
+        return rs.into_plan(false);
     }
     let mut index = 0;
-    while index < to_push.len() {
-        let pos = to_push[index];
-        let pf = mov_flags(world, table, pos);
+    while index < rs.push_len {
+        let pf = rs.push_flags[index];
         if (pf & MOV_STICKY_MASK != 0)
-            && !add_branching_blocks_flags(
-                world,
-                table,
-                piston,
-                dir,
-                pos,
-                pf,
-                &mut to_push,
-                &mut to_destroy,
-            )
+            && !rs.add_branching_blocks(rs.push_pos[index], rs.push_idx[index], pf)
         {
-            return SmallPushPlan {
-                to_push,
-                to_destroy,
-                possible: false,
-            };
+            return rs.into_plan(false);
         }
         index += 1;
     }
 
-    if !plan_in_sim_bounds(world, start, dir, &to_push, &to_destroy) {
-        return SmallPushPlan {
-            to_push: SmallPosVec::new(),
-            to_destroy: SmallPosVec::new(),
-            possible: false,
-        };
+    if !plan_in_sim_bounds(
+        world,
+        start,
+        dir,
+        &rs.push_pos[..rs.push_len],
+        &rs.to_destroy,
+    ) {
+        return SmallPushPlan::empty(false);
     }
 
-    SmallPushPlan {
-        to_push,
-        to_destroy,
-        possible: true,
-    }
+    rs.into_plan(true)
 }
 
 fn resolve_pull_flags(world: &World, table: &[u8], piston: Pos, facing: Dir) -> SmallPushPlan {
     let push_dir = facing.opposite();
     let start = piston.offset(facing).offset(facing);
     if !world.in_sim_bounds(start) {
-        return SmallPushPlan {
-            to_push: SmallPosVec::new(),
-            to_destroy: SmallPosVec::new(),
-            possible: false,
-        };
+        return SmallPushPlan::empty(false);
     }
 
-    let start_f = mov_flags(world, table, start);
+    let states = world.states_slice();
+    let start_idx = world.index(start).unwrap_or(usize::MAX);
+    let (start_st, start_f) = if start_idx != usize::MAX {
+        let st = states[start_idx];
+        let f = if st == StateId::AIR {
+            MOV_EMPTY
+        } else {
+            table.get(st.raw() as usize).copied().unwrap_or(MOV_MOVABLE)
+        };
+        (st, f)
+    } else {
+        (StateId::AIR, MOV_EMPTY)
+    };
     if (start_f & MOV_EMPTY != 0)
         || (start_f & MOV_MOVABLE == 0)
         || (start_f & MOV_PUSH_ONLY != 0)
     {
-        return SmallPushPlan {
-            to_push: SmallPosVec::new(),
-            to_destroy: SmallPosVec::new(),
-            possible: false,
-        };
+        return SmallPushPlan::empty(false);
     }
     // Fast 1-block non-sticky pull shortcut (head slot is already air).
     if start_f & (MOV_DESTROYS | MOV_STICKY_MASK) == 0 {
         let head = piston.offset(facing);
         if (mov_flags(world, table, head) & MOV_EMPTY != 0) && world.in_sim_bounds(head) {
-            let mut to_push = SmallPosVec::new();
-            to_push.push(start);
-            return SmallPushPlan {
-                possible: true,
-                to_push,
-                to_destroy: SmallPosVec::new(),
-            };
+            let b = world.bounds();
+            let interior = start_idx != usize::MAX
+                && piston.x - b.min.x >= 3
+                && b.max.x - piston.x >= 3
+                && piston.y - b.min.y >= 3
+                && b.max.y - piston.y >= 3
+                && piston.z - b.min.z >= 3
+                && b.max.z - piston.z >= 3;
+            let step = dir_stride(push_dir, world.size_x() as isize, world.layer_stride() as isize);
+            return SmallPushPlan::single(start, start_idx, start_st, step, interior);
         }
     }
-    let mut to_push = SmallPosVec::new();
-    let mut to_destroy = SmallPosVec::new();
-    if !add_block_line_flags(
-        world,
-        table,
-        piston,
-        push_dir,
-        start,
-        facing,
-        &mut to_push,
-        &mut to_destroy,
-    ) {
+    let mut rs = ResolveState::new(world, table, piston, push_dir);
+    if !rs.add_block_line(start, start_idx, start_st, start_f, facing) {
         if crate::diagnostics::trace_events_enabled() {
-            trace_pull_fail_line(piston, &to_push);
+            trace_pull_fail_line(piston, &rs.push_pos[..rs.push_len]);
         }
-        return SmallPushPlan {
-            to_push: SmallPosVec::new(),
-            to_destroy: SmallPosVec::new(),
-            possible: false,
-        };
+        return SmallPushPlan::empty(false);
     }
     let mut index = 0;
-    while index < to_push.len() {
-        let pos = to_push[index];
-        let pf = mov_flags(world, table, pos);
+    while index < rs.push_len {
+        let pf = rs.push_flags[index];
         if (pf & MOV_STICKY_MASK != 0)
-            && !add_branching_blocks_flags(
-                world,
-                table,
-                piston,
-                push_dir,
-                pos,
-                pf,
-                &mut to_push,
-                &mut to_destroy,
-            )
+            && !rs.add_branching_blocks(rs.push_pos[index], rs.push_idx[index], pf)
         {
             if crate::diagnostics::trace_events_enabled() {
-                trace_pull_fail_branch(piston, pos, &to_push);
+                trace_pull_fail_branch(piston, rs.push_pos[index], &rs.push_pos[..rs.push_len]);
             }
-            return SmallPushPlan {
-                to_push: SmallPosVec::new(),
-                to_destroy: SmallPosVec::new(),
-                possible: false,
-            };
+            return SmallPushPlan::empty(false);
         }
         index += 1;
     }
 
-    if !plan_in_sim_bounds(world, start, push_dir, &to_push, &to_destroy) {
-        return SmallPushPlan {
-            to_push: SmallPosVec::new(),
-            to_destroy: SmallPosVec::new(),
-            possible: false,
-        };
+    if !plan_in_sim_bounds(
+        world,
+        start,
+        push_dir,
+        &rs.push_pos[..rs.push_len],
+        &rs.to_destroy,
+    ) {
+        return SmallPushPlan::empty(false);
     }
 
-    SmallPushPlan {
-        possible: true,
-        to_push,
-        to_destroy,
+    rs.into_plan(true)
+}
+
+fn plan_from_small_vecs(
+    world: &World,
+    to_push: SmallPosVec,
+    to_destroy: SmallPosVec,
+    possible: bool,
+) -> SmallPushPlan {
+    let mut plan = SmallPushPlan::empty(possible);
+    let len = to_push.len().min(MAX_PUSH_DEPTH);
+    for i in 0..len {
+        plan.push_pos[i] = to_push[i];
+        plan.push_state[i] = world.get(to_push[i]);
     }
+    plan.push_len = len as u8;
+    plan.to_destroy = to_destroy.into_vec();
+    plan
 }
 
 fn resolve_push_small(
@@ -711,11 +939,7 @@ fn resolve_push_small(
     }
     let start = piston.offset(dir);
     if !world.in_sim_bounds(start) {
-        return SmallPushPlan {
-            to_push: SmallPosVec::new(),
-            to_destroy: SmallPosVec::new(),
-            possible: false,
-        };
+        return SmallPushPlan::empty(false);
     }
     let mut to_push = SmallPosVec::new();
     let mut to_destroy = SmallPosVec::new();
@@ -723,17 +947,9 @@ fn resolve_push_small(
     if !movability.is_empty(world, start) && !movability.is_movable(world, start) {
         if movability.destroys(world, start) {
             to_destroy.push(start);
-            return SmallPushPlan {
-                to_push,
-                to_destroy,
-                possible: true,
-            };
+            return plan_from_small_vecs(world, to_push, to_destroy, true);
         }
-        return SmallPushPlan {
-            to_push,
-            to_destroy,
-            possible: false,
-        };
+        return SmallPushPlan::empty(false);
     }
     if !add_block_line(
         world,
@@ -745,11 +961,7 @@ fn resolve_push_small(
         &mut to_push,
         &mut to_destroy,
     ) {
-        return SmallPushPlan {
-            to_push,
-            to_destroy,
-            possible: false,
-        };
+        return plan_from_small_vecs(world, to_push, to_destroy, false);
     }
     let mut index = 0;
     while index < to_push.len() {
@@ -765,28 +977,16 @@ fn resolve_push_small(
                 &mut to_destroy,
             )
         {
-            return SmallPushPlan {
-                to_push,
-                to_destroy,
-                possible: false,
-            };
+            return plan_from_small_vecs(world, to_push, to_destroy, false);
         }
         index += 1;
     }
 
     if !plan_in_sim_bounds(world, start, dir, &to_push, &to_destroy) {
-        return SmallPushPlan {
-            to_push: SmallPosVec::new(),
-            to_destroy: SmallPosVec::new(),
-            possible: false,
-        };
+        return SmallPushPlan::empty(false);
     }
 
-    SmallPushPlan {
-        to_push,
-        to_destroy,
-        possible: true,
-    }
+    plan_from_small_vecs(world, to_push, to_destroy, true)
 }
 
 /// Work out what extending a piston at `piston` facing `dir` would move.
@@ -797,8 +997,8 @@ fn resolve_push_small(
 pub fn resolve_push(world: &World, movability: &dyn Movability, piston: Pos, dir: Dir) -> PushPlan {
     let small = resolve_push_small(world, movability, piston, dir);
     PushPlan {
-        to_push: small.to_push.into_vec(),
-        to_destroy: small.to_destroy.into_vec(),
+        to_push: small.to_push().to_vec(),
+        to_destroy: small.to_destroy,
         possible: small.possible,
     }
 }
@@ -1010,22 +1210,14 @@ fn resolve_pull_small(
     let push_dir = facing.opposite();
     let start = piston.offset(facing).offset(facing);
     if !world.in_sim_bounds(start) {
-        return SmallPushPlan {
-            to_push: SmallPosVec::new(),
-            to_destroy: SmallPosVec::new(),
-            possible: false,
-        };
+        return SmallPushPlan::empty(false);
     }
 
     if movability.is_empty(world, start)
         || !movability.is_movable(world, start)
         || movability.push_only(world, start)
     {
-        return SmallPushPlan {
-            to_push: SmallPosVec::new(),
-            to_destroy: SmallPosVec::new(),
-            possible: false,
-        };
+        return SmallPushPlan::empty(false);
     }
     let mut to_push = SmallPosVec::new();
     let mut to_destroy = SmallPosVec::new();
@@ -1047,11 +1239,7 @@ fn resolve_pull_small(
                 to_push.iter().map(|p| (p.x, p.y, p.z)).collect::<Vec<_>>()
             );
         }
-        return SmallPushPlan {
-            to_push: SmallPosVec::new(),
-            to_destroy: SmallPosVec::new(),
-            possible: false,
-        };
+        return SmallPushPlan::empty(false);
     }
     let mut index = 0;
     while index < to_push.len() {
@@ -1076,28 +1264,16 @@ fn resolve_pull_small(
                     to_push.iter().map(|p| (p.x, p.y, p.z)).collect::<Vec<_>>()
                 );
             }
-            return SmallPushPlan {
-                to_push: SmallPosVec::new(),
-                to_destroy: SmallPosVec::new(),
-                possible: false,
-            };
+            return SmallPushPlan::empty(false);
         }
         index += 1;
     }
 
     if !plan_in_sim_bounds(world, start, push_dir, &to_push, &to_destroy) {
-        return SmallPushPlan {
-            to_push: SmallPosVec::new(),
-            to_destroy: SmallPosVec::new(),
-            possible: false,
-        };
+        return SmallPushPlan::empty(false);
     }
 
-    SmallPushPlan {
-        possible: true,
-        to_push,
-        to_destroy,
-    }
+    plan_from_small_vecs(world, to_push, to_destroy, true)
 }
 
 /// Work out what a sticky piston retracting would pull back.
@@ -1115,8 +1291,8 @@ pub fn resolve_pull(
     let small = resolve_pull_small(world, movability, piston, facing);
     PushPlan {
         possible: small.possible,
-        to_push: small.to_push.into_vec(),
-        to_destroy: small.to_destroy.into_vec(),
+        to_push: small.to_push().to_vec(),
+        to_destroy: small.to_destroy,
     }
 }
 
@@ -1294,7 +1470,7 @@ impl<P: PowerSource, M: Movability> Piston<P, M> {
             return;
         }
         let line: Vec<String> = plan
-            .to_push
+            .to_push()
             .iter()
             .map(|p| {
                 format!(
@@ -1308,11 +1484,11 @@ impl<P: PowerSource, M: Movability> Piston<P, M> {
                 )
             })
             .collect();
-        let blocker = plan.to_push.last().map(|p| p.offset(self.facing));
+        let blocker = plan.to_push().last().map(|p| p.offset(self.facing));
         eprintln!(
             "[pwr] {:?} resolve REFUSED n={} blocker={:?} line=[{}]",
             (pos.x, pos.y, pos.z),
-            plan.to_push.len(),
+            plan.to_push().len(),
             blocker.map(|b| (
                 (b.x, b.y, b.z),
                 ctx.states.descriptor(ctx.world.get(b)).unwrap_or("?")
@@ -1387,7 +1563,7 @@ impl<P: PowerSource, M: Movability> Piston<P, M> {
 #[inline(never)]
 fn trace_plan_event(label: &str, ctx: &TickCtx<'_>, pos: Pos, plan: &SmallPushPlan) {
     let names: Vec<String> = plan
-        .to_push
+        .to_push()
         .iter()
         .map(|p| {
             let d = ctx.states.descriptor(ctx.world.get(*p)).unwrap_or("?");
@@ -1403,7 +1579,7 @@ fn trace_plan_event(label: &str, ctx: &TickCtx<'_>, pos: Pos, plan: &SmallPushPl
         ctx.tick,
         (pos.x, pos.y, pos.z),
         plan.possible,
-        plan.to_push.len(),
+        plan.to_push().len(),
         names.join(", ")
     );
 }
@@ -1421,6 +1597,102 @@ fn trace_retract_slow(ctx: &TickCtx<'_>, pos: Pos, id: u8, head: Pos) {
             .iter()
             .any(|m| m.resolve_on != u64::MAX && m.pos == head)
     );
+}
+
+impl Piston<std::sync::Arc<crate::vanilla::VanillaRules>, std::sync::Arc<crate::vanilla::VanillaRules>> {
+    /// Vanilla-specialized neighbour callback with pre-resolved `world_idx`:
+    /// checks the `bool_power_gen` piston memo BEFORE `piston_reader(pos)`,
+    /// short-circuits duplicate `TRIGGER_CONTRACT` when no moves are in flight,
+    /// and marks `piston_noop` without re-indexing `pos`.
+    #[inline]
+    pub(crate) fn on_neighbor_changed_at(
+        &self,
+        ctx: &mut TickCtx<'_>,
+        pos: Pos,
+        from: Dir,
+        world_idx: usize,
+    ) {
+        if crate::diagnostics::tracing() {
+            self.on_neighbor_changed(ctx, pos, from);
+            return;
+        }
+        if !self.extended
+            && ctx.events.contains(&crate::schedule::BlockEvent {
+                pos,
+                id: TRIGGER_EXTEND,
+                param: self.facing as u8,
+                block: self.states.get(false),
+            })
+        {
+            return;
+        }
+        if self.extended
+            && ctx.moves.is_empty()
+            && ctx.events.contains(&crate::schedule::BlockEvent {
+                pos,
+                id: TRIGGER_CONTRACT,
+                param: self.facing as u8,
+                block: self.states.get(true),
+            })
+        {
+            return;
+        }
+        let rules = self.power.as_ref();
+        let rules_ptr = rules.power_info_slice().as_ptr() as usize;
+        let powered = if rules_ptr != 0 {
+            match ctx.world.memo_piston_get(rules_ptr, world_idx, self.facing) {
+                Some(p) => p,
+                None => self.is_powered(ctx.world, ctx.comparator_out, pos),
+            }
+        } else {
+            self.is_powered(ctx.world, ctx.comparator_out, pos)
+        };
+        if powered == self.extended {
+            if ctx.world.has_memo_piston(world_idx, self.facing) {
+                ctx.world.mark_piston_noop(world_idx);
+            }
+            return;
+        }
+        let trigger = if powered {
+            if !ctx.events.is_empty() {
+                if let Some(table) = self.movability.flags_table() {
+                    if !can_push_flags(ctx.world, table, pos, self.facing) {
+                        return;
+                    }
+                    TRIGGER_EXTEND
+                } else {
+                    let plan = resolve_push_small(ctx.world, &self.movability, pos, self.facing);
+                    if !plan.possible {
+                        return;
+                    }
+                    TRIGGER_EXTEND
+                }
+            } else {
+                let plan = resolve_push_small(ctx.world, &self.movability, pos, self.facing);
+                if !plan.possible {
+                    return;
+                }
+                ctx.world.cache_push_plan(pos, self.facing, plan);
+                TRIGGER_EXTEND
+            }
+        } else {
+            let target = pos.offset(self.facing).offset(self.facing);
+            let target_in_flight = if ctx.moves.is_empty() {
+                false
+            } else if let Some(table) = self.movability.flags_table() {
+                (mov_flags(ctx.world, table, target) & MOV_MOVING_PISTON != 0)
+                    && ctx.find_move_at(target).is_some()
+            } else {
+                ctx.find_move_at(target).is_some()
+            };
+            if target_in_flight {
+                TRIGGER_DROP
+            } else {
+                TRIGGER_CONTRACT
+            }
+        };
+        ctx.queue_event(pos, trigger, self.facing as u8);
+    }
 }
 
 impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
@@ -1460,6 +1732,13 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
         }
         let powered = self.is_powered(ctx.world, ctx.comparator_out, pos);
         if powered == self.extended {
+            if !crate::diagnostics::tracing() {
+                if let Some(idx) = ctx.world.index(pos) {
+                    if ctx.world.has_memo_piston(idx, self.facing) {
+                        ctx.world.mark_piston_noop(idx);
+                    }
+                }
+            }
             return;
         }
         // Straight to a block event, exactly as PistonBaseBlock does — no scheduled
@@ -1472,15 +1751,31 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
             // while refused events are dropped — once they are rescheduled the
             // way the game reschedules them, a phantom event queued here
             // survives and fires a tick later.
-            let plan = resolve_push_small(ctx.world, &self.movability, pos, self.facing);
-            if !plan.possible {
-                if crate::diagnostics::var_os("MC_TICK_TRACE_POWER").is_some() {
-                    self.trace_refused_push(ctx, pos, &plan);
+            if !ctx.events.is_empty() && crate::diagnostics::var_os("MC_TICK_TRACE_POWER").is_none()
+            {
+                if let Some(table) = self.movability.flags_table() {
+                    if !can_push_flags(ctx.world, table, pos, self.facing) {
+                        return;
+                    }
+                    TRIGGER_EXTEND
+                } else {
+                    let plan = resolve_push_small(ctx.world, &self.movability, pos, self.facing);
+                    if !plan.possible {
+                        return;
+                    }
+                    TRIGGER_EXTEND
                 }
-                return;
+            } else {
+                let plan = resolve_push_small(ctx.world, &self.movability, pos, self.facing);
+                if !plan.possible {
+                    if crate::diagnostics::var_os("MC_TICK_TRACE_POWER").is_some() {
+                        self.trace_refused_push(ctx, pos, &plan);
+                    }
+                    return;
+                }
+                ctx.world.cache_push_plan(pos, self.facing, plan);
+                TRIGGER_EXTEND
             }
-            ctx.world.cache_push_plan(pos, self.facing, plan);
-            TRIGGER_EXTEND
         } else {
             // `checkIfExtend` retracts with TRIGGER_DROP instead of
             // TRIGGER_CONTRACT when the block beyond the head is still mid-flight
@@ -1527,13 +1822,11 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
                 if !plan.possible {
                     return false;
                 }
-                // Read every source state *before* writing anything: the writes
-                // below overwrite positions that later entries still need to read.
-                let carried: smallvec::SmallVec<[(Pos, StateId); MAX_PUSH_DEPTH]> = plan
-                    .to_push
-                    .iter()
-                    .map(|from| (*from, ctx.world.get(*from)))
-                    .collect();
+                // Source states were already captured during structure resolution
+                // before any writes occur.
+                let push_len = plan.push_len as usize;
+                let push_pos = &plan.push_pos[..push_len];
+                let push_state = &plan.push_state[..push_len];
 
                 // Vanilla replaces both ends with `moving_piston` placeholders now
                 // and resolves them two ticks later in the block-entities phase.
@@ -1542,14 +1835,30 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
                 // every block but the last moves into a slot another block just
                 // vacated. Clearing those would wipe what had only just arrived, so
                 // only positions that purely lose a block become air.
-                let destinations: smallvec::SmallVec<[Pos; MAX_PUSH_DEPTH]> = carried
-                    .iter()
-                    .map(|(from, _)| from.offset(self.facing))
-                    .collect();
+                let mut destinations = [Pos::new(0, 0, 0); MAX_PUSH_DEPTH];
+                for i in 0..push_len {
+                    destinations[i] = push_pos[i].offset(self.facing);
+                }
+                let dest_slice = &destinations[..push_len];
                 let mut vacated_mask = 0u16;
-                for (i, (from, _)) in carried.iter().enumerate() {
-                    if *from != head_slot && !destinations.contains(from) {
-                        vacated_mask |= 1u16 << i;
+                if plan.interior {
+                    let push_idx = &plan.push_idx[..push_len];
+                    let step = plan.step;
+                    let mut dest_idx = [0usize; MAX_PUSH_DEPTH];
+                    for i in 0..push_len {
+                        dest_idx[i] = push_idx[i].wrapping_add_signed(step);
+                    }
+                    let dslice = &dest_idx[..push_len];
+                    for i in 0..push_len {
+                        if push_pos[i] != head_slot && !dslice.contains(&push_idx[i]) {
+                            vacated_mask |= 1u16 << i;
+                        }
+                    }
+                } else {
+                    for (i, from) in push_pos.iter().enumerate() {
+                        if *from != head_slot && !dest_slice.contains(from) {
+                            vacated_mask |= 1u16 << i;
+                        }
                     }
                 }
 
@@ -1632,23 +1941,39 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
                     }
                     ctx.set_quiet(pos, StateId::AIR);
                 }
-                for (i, (from, state)) in carried.iter().enumerate().rev() {
-                    let to = from.offset(self.facing);
-                    // A vacated source becomes **air**, not a placeholder — captured
-                    // from vanilla, where a slime block's dragged neighbours left
-                    // `stone -> air` behind them. Only the slot directly in front of
-                    // the piston holds a placeholder, because that one resolves into
-                    // the head rather than emptying.
+                let plan_bgen = ctx.world.bounds_gen();
+                let use_idx = plan.interior;
+                let push_idx = &plan.push_idx[..push_len];
+                let step = plan.step;
+                let head_idx = if use_idx {
+                    ctx.world.index(head_slot)
+                } else {
+                    None
+                };
+                for i in (0..push_len).rev() {
+                    let from = push_pos[i];
+                    let state = push_state[i];
+                    let to = dest_slice[i];
+                    let fast = use_idx && ctx.world.bounds_gen() == plan_bgen;
                     if vacated_mask & (1u16 << i) != 0 {
-                        ctx.set_piston_moved(*from, StateId::AIR, false);
+                        if fast {
+                            ctx.set_piston_moved_at::<false>(from, push_idx[i], StateId::AIR);
+                        } else {
+                            ctx.set_piston_moved(from, StateId::AIR, false);
+                        }
                     }
-                    ctx.set_piston_moved(to, self.moving_block, true);
+                    if fast && ctx.world.bounds_gen() == plan_bgen {
+                        let to_idx = push_idx[i].wrapping_add_signed(step);
+                        ctx.set_piston_moved_at::<true>(to, to_idx, self.moving_block);
+                    } else {
+                        ctx.set_piston_moved(to, self.moving_block, true);
+                    }
                     if !ctx.updates.is_empty() {
                         ctx.drain();
                     }
                     ctx.defer(
                         to,
-                        *state,
+                        state,
                         PISTON_MOVE_TICKS,
                         Some(Sweep {
                             travel: self.facing,
@@ -1657,7 +1982,11 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
                     );
                 }
                 // The head slot is itself in motion until the move completes.
-                ctx.set_piston_moved(head_slot, self.moving, true);
+                if let Some(hi) = head_idx.filter(|_| ctx.world.bounds_gen() == plan_bgen) {
+                    ctx.set_piston_moved_at::<true>(head_slot, hi, self.moving);
+                } else {
+                    ctx.set_piston_moved(head_slot, self.moving, true);
+                }
                 if !ctx.updates.is_empty() {
                     ctx.drain();
                 }
@@ -1676,18 +2005,30 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
                     }),
                 );
 
-                for (i, (from, _)) in carried.iter().enumerate().rev() {
+                for i in (0..push_len).rev() {
                     if vacated_mask & (1u16 << i) != 0 {
-                        ctx.update_neighbour_shapes_and_drain(*from);
+                        if use_idx && ctx.world.bounds_gen() == plan_bgen {
+                            ctx.update_neighbour_shapes_and_drain_at(push_pos[i], push_idx[i]);
+                        } else {
+                            ctx.update_neighbour_shapes_and_drain(push_pos[i]);
+                        }
                     }
                 }
                 for pos in plan.to_destroy.iter().rev() {
                     ctx.update_neighbors_and_drain(*pos);
                 }
-                for (from, _) in carried.iter().rev() {
-                    ctx.update_neighbors_and_drain(*from);
+                for i in (0..push_len).rev() {
+                    if use_idx && ctx.world.bounds_gen() == plan_bgen {
+                        ctx.update_neighbors_and_drain_at(push_pos[i], push_idx[i]);
+                    } else {
+                        ctx.update_neighbors_and_drain(push_pos[i]);
+                    }
                 }
-                ctx.update_neighbors_and_drain(head_slot);
+                if let Some(hi) = head_idx.filter(|_| ctx.world.bounds_gen() == plan_bgen) {
+                    ctx.update_neighbors_and_drain_at(head_slot, hi);
+                } else {
+                    ctx.update_neighbors_and_drain(head_slot);
+                }
 
                 // The base state is written *after* the moves, with notifications
                 // (vanilla flag 67) — the one loud write of the whole event.
@@ -1826,13 +2167,14 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
                             trace_plan_event("pull", ctx, pos, &plan);
                         }
                         if plan.possible {
-                            let carried: smallvec::SmallVec<[(Pos, StateId); MAX_PUSH_DEPTH]> = plan
-                                .to_push
-                                .iter()
-                                .map(|from| (*from, ctx.world.get(*from)))
-                                .collect();
-                            let destinations: smallvec::SmallVec<[Pos; MAX_PUSH_DEPTH]> =
-                                carried.iter().map(|(from, _)| from.offset(back)).collect();
+                            let push_len = plan.push_len as usize;
+                            let push_pos = &plan.push_pos[..push_len];
+                            let push_state = &plan.push_state[..push_len];
+                            let mut destinations = [Pos::new(0, 0, 0); MAX_PUSH_DEPTH];
+                            for i in 0..push_len {
+                                destinations[i] = push_pos[i].offset(back);
+                            }
+                            let dest_slice = &destinations[..push_len];
                             // Backwards, exactly as the extension path walks it.
                             // `moveBlocks` is one method for both strokes and
                             // always runs `for (i = toPush.size() - 1; i >= 0;
@@ -1843,18 +2185,28 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
                             // they book their scheduled ticks in: BB's two
                             // observers then raced in the wrong direction and a
                             // piston extended that vanilla leaves retracted.
-                            for (from, state) in carried.iter().rev() {
-                                let to = from.offset(back);
+                            let plan_bgen = ctx.world.bounds_gen();
+                            let use_idx = plan.interior;
+                            let push_idx = &plan.push_idx[..push_len];
+                            let step = plan.step;
+                            for i in (0..push_len).rev() {
+                                let to = dest_slice[i];
+                                let state = push_state[i];
                                 // Flag 324, the same as a push: the placeholder
                                 // write propagates shape, and does so before the
                                 // next one is written.
-                                ctx.set_piston_moved(to, self.moving_block, true);
+                                if use_idx && ctx.world.bounds_gen() == plan_bgen {
+                                    let to_idx = push_idx[i].wrapping_add_signed(step);
+                                    ctx.set_piston_moved_at::<true>(to, to_idx, self.moving_block);
+                                } else {
+                                    ctx.set_piston_moved(to, self.moving_block, true);
+                                }
                                 if !ctx.updates.is_empty() {
                                     ctx.drain();
                                 }
                                 ctx.defer(
                                     to,
-                                    *state,
+                                    state,
                                     PISTON_MOVE_TICKS,
                                     Some(Sweep {
                                         travel: back,
@@ -1863,19 +2215,52 @@ impl<P: PowerSource, M: Movability> BlockBehaviour for Piston<P, M> {
                                 );
                             }
                             let mut vacated_mask = 0u16;
-                            for (i, (from, _)) in carried.iter().enumerate() {
-                                if !destinations.contains(from) {
-                                    vacated_mask |= 1u16 << i;
-                                    ctx.set_piston_moved(*from, StateId::AIR, false);
+                            if use_idx {
+                                let mut dest_idx = [0usize; MAX_PUSH_DEPTH];
+                                for i in 0..push_len {
+                                    dest_idx[i] = push_idx[i].wrapping_add_signed(step);
+                                }
+                                let dslice = &dest_idx[..push_len];
+                                for i in 0..push_len {
+                                    if !dslice.contains(&push_idx[i]) {
+                                        vacated_mask |= 1u16 << i;
+                                        if ctx.world.bounds_gen() == plan_bgen {
+                                            ctx.set_piston_moved_at::<false>(
+                                                push_pos[i],
+                                                push_idx[i],
+                                                StateId::AIR,
+                                            );
+                                        } else {
+                                            ctx.set_piston_moved(push_pos[i], StateId::AIR, false);
+                                        }
+                                    }
+                                }
+                            } else {
+                                for (i, from) in push_pos.iter().enumerate() {
+                                    if !dest_slice.contains(from) {
+                                        vacated_mask |= 1u16 << i;
+                                        ctx.set_piston_moved(*from, StateId::AIR, false);
+                                    }
                                 }
                             }
-                            for (i, (from, _)) in carried.iter().enumerate().rev() {
+                            for i in (0..push_len).rev() {
                                 if vacated_mask & (1u16 << i) != 0 {
-                                    ctx.update_neighbour_shapes(*from);
+                                    if use_idx && ctx.world.bounds_gen() == plan_bgen {
+                                        ctx.update_neighbour_shapes_and_drain_at(
+                                            push_pos[i],
+                                            push_idx[i],
+                                        );
+                                    } else {
+                                        ctx.update_neighbour_shapes_and_drain(push_pos[i]);
+                                    }
                                 }
                             }
-                            for (from, _) in carried.iter().rev() {
-                                ctx.update_neighbors_and_drain(*from);
+                            for i in (0..push_len).rev() {
+                                if use_idx && ctx.world.bounds_gen() == plan_bgen {
+                                    ctx.update_neighbors_and_drain_at(push_pos[i], push_idx[i]);
+                                } else {
+                                    ctx.update_neighbors_and_drain(push_pos[i]);
+                                }
                             }
                         } else {
                             ctx.set(head, StateId::AIR);

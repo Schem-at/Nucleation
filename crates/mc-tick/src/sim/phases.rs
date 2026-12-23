@@ -855,6 +855,7 @@ impl Simulation {
         }
         self.world.ensure_power_chunks(
             self.behaviours.power_rules_ptr(),
+            self.behaviours.chunk_meta_version(),
             self.behaviours.power_emit_mask(),
         );
         #[cfg(feature = "live-wire-plans")]
@@ -948,6 +949,7 @@ impl Simulation {
         }
         self.world.ensure_power_chunks(
             self.behaviours.power_rules_ptr(),
+            self.behaviours.chunk_meta_version(),
             self.behaviours.power_emit_mask(),
         );
         self.in_tick = true;
@@ -2454,15 +2456,45 @@ impl Simulation {
                     return None;
                 }
                 let mut due = self.take_due_moves();
-                if due.len() > 1 {
+                if due.len() > 1 && !due.is_sorted_by_key(|m| m.resolve_on) {
                     due.sort_by_key(|m| m.resolve_on);
                 }
                 let observing = self.upd_log.is_some()
                     || crate::diagnostics::trace_updates_enabled()
                     || crate::diagnostics::trace_notify_enabled();
                 let trace_events = crate::diagnostics::trace_events_enabled();
+                let mut ctx = TickCtx {
+                    drain: Some(crate::behaviour::Drain {
+                        pending: &mut self.pending,
+                        unknown_seen: &mut self.unknown_seen,
+                        upd_log: self.upd_log.as_mut(),
+                        phase: self.phase,
+                    }),
+                    behaviours: Some(&self.behaviours),
+                    world: &mut self.world,
+                    ticks: &mut self.ticks,
+                    fluids: &mut self.fluids,
+                    events: &mut self.events,
+                    states: &self.registry,
+                    tick: self.tick,
+                    boundary: false,
+                    updates: &mut self.updates,
+                    moves: &mut self.moves,
+                    toggles: &mut self.toggles,
+                    comparator_out: &mut self.comparator_out,
+                    inventories: &mut self.inventories,
+                    hopper_state: &mut self.hopper_state,
+                    commands: &self.commands,
+                    command_powered: &mut self.command_powered,
+                    tickers: &mut self.tickers,
+                    item_entities: &mut self.item_entities,
+                    minecarts: &mut self.minecarts,
+                    conductors: &self.conductors,
+                    inv_log: self.inv_log.as_mut(),
+                    log: self.log.as_mut(),
+                };
                 for mut entry in due.drain(..) {
-                    if !self.world.in_sim_bounds(entry.pos) {
+                    if !ctx.world.in_sim_bounds(entry.pos) {
                         continue;
                     }
                     // Vanilla `PistonMovingBlockEntity.tick`: any moved block with
@@ -2475,9 +2507,12 @@ impl Simulation {
                     {
                         entry.state = dry_id;
                     }
-                    let Some(previous) = self.world.swap(entry.pos, entry.state) else {
+                    let Some((previous, land_base, land_interior)) =
+                        ctx.world.swap_with_index(entry.pos, entry.state)
+                    else {
                         continue;
                     };
+                    let land_bounds_gen = ctx.world.bounds_gen();
                     if trace_events {
                         eprintln!(
                             "[t{}] land   ({}, {}, {}) -> {}",
@@ -2491,7 +2526,7 @@ impl Simulation {
                     // Record here too. These writes bypass TickCtx, and leaving
                     // them out of the log made a trace end two ticks early —
                     // the movement landed but the diff never saw it.
-                    if let Some(log) = self.log.as_mut() {
+                    if let Some(log) = ctx.log.as_deref_mut() {
                         log.push(BlockChange {
                             tick: self.tick,
                             pos: entry.pos,
@@ -2499,6 +2534,7 @@ impl Simulation {
                             to: entry.state,
                         });
                     }
+                    let pos = entry.pos;
                     // `PistonMovingBlockEntity.finalTick` runs the landed state
                     // through `updateFromNeighbourShapes` — a shape update from
                     // every side — and then `neighborChanged`s the position
@@ -2512,59 +2548,25 @@ impl Simulation {
                                 | crate::behaviour::FLAG_NO_SHAPE_UPDATE)
                             != 0);
                     if !skip_own_shapes {
-                        self.queue_own_shapes(entry.pos);
+                        ctx.update_self_shapes(pos);
                         // Drained per landing, not once at the end. Each moving
                         // block entity's tick completes — shapes, onPlace, neighbour
                         // updates — before the next one starts, so a neighbour woken
                         // by the first landing sees the rest of the column still in
                         // flight.
-                        self.propagate();
+                        ctx.drain();
                     }
                     let post_shape_state = if skip_own_shapes {
                         entry.state
                     } else {
-                        self.world.get(entry.pos)
+                        ctx.world.get(pos)
                     };
-                    // Reuse one `TickCtx` across `on_placed`, `markAndNotifyBlock`
-                    // (direct-batch neighbors + neighbor shapes), and the trailing
-                    // self-`neighborChanged`, avoiding 3x `updates`/`pending` round-trips
-                    // per landed block.
                     {
-                        let pos = entry.pos;
-                        let mut ctx = TickCtx {
-                            drain: Some(crate::behaviour::Drain {
-                                pending: &mut self.pending,
-                                unknown_seen: &mut self.unknown_seen,
-                                upd_log: self.upd_log.as_mut(),
-                                phase: self.phase,
-                            }),
-                            behaviours: Some(&self.behaviours),
-                            world: &mut self.world,
-                            ticks: &mut self.ticks,
-                            fluids: &mut self.fluids,
-                            events: &mut self.events,
-                            states: &self.registry,
-                            tick: self.tick,
-                            boundary: false,
-                            updates: &mut self.updates,
-                            moves: &mut self.moves,
-                            toggles: &mut self.toggles,
-                            comparator_out: &mut self.comparator_out,
-                            inventories: &mut self.inventories,
-                            hopper_state: &mut self.hopper_state,
-                            commands: &self.commands,
-                            command_powered: &mut self.command_powered,
-                            tickers: &mut self.tickers,
-                            item_entities: &mut self.item_entities,
-                            minecarts: &mut self.minecarts,
-                            conductors: &self.conductors,
-                            inv_log: self.inv_log.as_mut(),
-                            log: self.log.as_mut(),
-                        };
-                        if self.behaviours.flags_of(post_shape_state)
-                            & crate::behaviour::FLAG_INERT
-                            == 0
-                        {
+                        let post_is_inert =
+                            self.behaviours.flags_of(post_shape_state)
+                                & crate::behaviour::FLAG_INERT
+                                != 0;
+                        if !post_is_inert {
                             if let Some(behaviour) = self.behaviours.get(post_shape_state) {
                                 behaviour.on_placed(&mut ctx, pos);
                                 if !ctx.updates.is_empty() {
@@ -2576,50 +2578,135 @@ impl Simulation {
                                 }
                             }
                         }
-                        let gen_after_placed = ctx.world.state_gen();
-                        let moves_after_placed = ctx.moves.len();
-                        if ctx.world.get(pos) == post_shape_state
-                            && !ctx.try_direct_set_notify(pos)
-                        {
-                            ctx.update_neighbors_and_drain(pos);
-                            ctx.update_neighbour_shapes_and_drain(pos);
-                        }
-                        let final_state = ctx.world.get(pos);
-                        let final_flags = self.behaviours.flags_of(final_state);
-                        let skip_dup_piston = !observing
-                            && final_state == post_shape_state
-                            && (final_flags & crate::behaviour::FLAG_VANILLA_PISTON != 0)
-                            && ctx.world.state_gen() == gen_after_placed
-                            && ctx.moves.len() == moves_after_placed;
-                        if !skip_dup_piston
-                            && (observing
-                                || (final_flags
-                                    & (crate::behaviour::FLAG_INERT
-                                        | crate::behaviour::FLAG_NO_NEIGHBOR)
-                                    == 0))
-                        {
-                            if !observing && ctx.updates.is_empty() {
-                                self.behaviours.dispatch_neighbor(
-                                    final_state,
-                                    &mut ctx,
-                                    pos,
-                                    crate::pos::Dir::Down,
-                                );
-                                if !ctx.updates.is_empty() {
+                        if post_is_inert && !observing {
+                            let direct_ok = if land_interior
+                                && ctx.world.bounds_gen() == land_bounds_gen
+                            {
+                                let row = ctx.world.size_x() as isize;
+                                let layer = ctx.world.layer_stride() as isize;
+                                ctx.try_direct_set_notify_at(pos, land_base, row, layer)
+                            } else {
+                                ctx.try_direct_set_notify(pos)
+                            };
+                            if !direct_ok {
+                                if land_interior && ctx.world.bounds_gen() == land_bounds_gen {
+                                    ctx.update_neighbors_and_drain_at(pos, land_base);
+                                    if ctx.world.bounds_gen() == land_bounds_gen {
+                                        ctx.update_neighbour_shapes_and_drain_at(pos, land_base);
+                                    } else {
+                                        ctx.update_neighbour_shapes_and_drain(pos);
+                                    }
+                                } else {
+                                    ctx.update_neighbors_and_drain(pos);
+                                    ctx.update_neighbour_shapes_and_drain(pos);
+                                }
+                                let final_state = if ctx.world.bounds_gen() == land_bounds_gen {
+                                    ctx.world.raw_states()[land_base]
+                                } else {
+                                    ctx.world.get(pos)
+                                };
+                                if final_state != post_shape_state {
+                                    let final_flags = self.behaviours.flags_of(final_state);
+                                    if final_flags
+                                        & (crate::behaviour::FLAG_INERT
+                                            | crate::behaviour::FLAG_NO_NEIGHBOR)
+                                        == 0
+                                    {
+                                        if ctx.updates.is_empty() {
+                                            self.behaviours.dispatch_neighbor(
+                                                final_state,
+                                                &mut ctx,
+                                                pos,
+                                                crate::pos::Dir::Down,
+                                            );
+                                            if !ctx.updates.is_empty() {
+                                                ctx.drain();
+                                            }
+                                        } else {
+                                            ctx.updates.push(crate::behaviour::UpdateEntry::single(
+                                                pos,
+                                                crate::pos::Dir::Down,
+                                                crate::behaviour::UpdateKind::Neighbor,
+                                            ));
+                                            ctx.drain();
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            let gen_after_placed = ctx.world.state_gen();
+                            let moves_after_placed = ctx.moves.len();
+                            let cur_after_placed = if ctx.world.bounds_gen() == land_bounds_gen {
+                                ctx.world.raw_states()[land_base]
+                            } else {
+                                ctx.world.get(pos)
+                            };
+                            if cur_after_placed == post_shape_state {
+                                let direct_ok = if land_interior
+                                    && ctx.world.bounds_gen() == land_bounds_gen
+                                {
+                                    let row = ctx.world.size_x() as isize;
+                                    let layer = ctx.world.layer_stride() as isize;
+                                    ctx.try_direct_set_notify_at(pos, land_base, row, layer)
+                                } else {
+                                    ctx.try_direct_set_notify(pos)
+                                };
+                                if !direct_ok {
+                                    if land_interior && ctx.world.bounds_gen() == land_bounds_gen {
+                                        ctx.update_neighbors_and_drain_at(pos, land_base);
+                                        if ctx.world.bounds_gen() == land_bounds_gen {
+                                            ctx.update_neighbour_shapes_and_drain_at(pos, land_base);
+                                        } else {
+                                            ctx.update_neighbour_shapes_and_drain(pos);
+                                        }
+                                    } else {
+                                        ctx.update_neighbors_and_drain(pos);
+                                        ctx.update_neighbour_shapes_and_drain(pos);
+                                    }
+                                }
+                            }
+                            let final_state = if ctx.world.bounds_gen() == land_bounds_gen {
+                                ctx.world.raw_states()[land_base]
+                            } else {
+                                ctx.world.get(pos)
+                            };
+                            let final_flags = self.behaviours.flags_of(final_state);
+                            let skip_dup_piston = !observing
+                                && final_state == post_shape_state
+                                && (final_flags & crate::behaviour::FLAG_VANILLA_PISTON != 0)
+                                && ctx.world.state_gen() == gen_after_placed
+                                && ctx.moves.len() == moves_after_placed;
+                            if !skip_dup_piston
+                                && (observing
+                                    || (final_flags
+                                        & (crate::behaviour::FLAG_INERT
+                                            | crate::behaviour::FLAG_NO_NEIGHBOR)
+                                        == 0))
+                            {
+                                if !observing && ctx.updates.is_empty() {
+                                    self.behaviours.dispatch_neighbor(
+                                        final_state,
+                                        &mut ctx,
+                                        pos,
+                                        crate::pos::Dir::Down,
+                                    );
+                                    if !ctx.updates.is_empty() {
+                                        ctx.drain();
+                                    }
+                                } else {
+                                    ctx.updates.push(crate::behaviour::UpdateEntry::single(
+                                        pos,
+                                        crate::pos::Dir::Down,
+                                        crate::behaviour::UpdateKind::Neighbor,
+                                    ));
+                                    crate::behaviour::trace_update("neighbor", pos);
                                     ctx.drain();
                                 }
-                            } else {
-                                ctx.updates.push(crate::behaviour::UpdateEntry::single(
-                                    pos,
-                                    crate::pos::Dir::Down,
-                                    crate::behaviour::UpdateKind::Neighbor,
-                                ));
-                                crate::behaviour::trace_update("neighbor", pos);
-                                ctx.drain();
                             }
                         }
                     }
                 }
+                drop(ctx);
                 self.moving_phase_scratch.due = due;
                 if land_first {
                     self.displace_entities_by_pistons();

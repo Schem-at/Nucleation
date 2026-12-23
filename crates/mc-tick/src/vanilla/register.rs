@@ -692,15 +692,6 @@ pub fn register_all_at(
     // Behaviours only read the completed rules. Share that immutable table
     // instead of deep-cloning every map into every registered state.
     let rules = Arc::new(rules);
-    {
-        let pinfo = rules.power_info_slice();
-        let emit_mask: Vec<u8> = pinfo
-            .iter()
-            .map(|&bits| u8::from(bits & (super::INFO_POWERED | super::INFO_LIT_WIRE) != 0))
-            .collect();
-        table.set_power_emit_mask(pinfo.as_ptr() as usize, emit_mask);
-    }
-
     // Register all canonical wire states first on the direct fast path.
     for &(id, power) in &fast_wires {
         table.register_vanilla_wire(
@@ -1622,6 +1613,24 @@ pub fn register_all_at(
             _ => {}
         }
     }
+
+    // Build the combined power-emitter + 4×4×4 subchunk listener table AFTER
+    // all behaviours are registered so `table.flags` is complete.
+    let pinfo = rules.power_info_slice();
+    let emit_mask: Vec<u16> = pinfo
+        .iter()
+        .map(|&v| {
+            let mut m = 0u16;
+            if (v & super::INFO_POWERED) != 0 {
+                m |= 0x0001;
+            }
+            if (v & super::INFO_LIT_WIRE) != 0 {
+                m |= 0x0100;
+            }
+            m
+        })
+        .collect();
+    table.set_power_emit_mask(pinfo.as_ptr() as usize, emit_mask);
 
     (*rules).clone()
 }

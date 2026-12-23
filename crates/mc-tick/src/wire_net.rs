@@ -972,28 +972,33 @@ pub(crate) fn try_collapse(
             // hugely from collapsing their static dust nets.
             let mut large_wire_world = false;
             if !fast_wire {
-                let flags = table.flags_slice();
-                let pinfo = rules.power_info_slice();
-                let mut pistons = 0usize;
-                let mut wires = 0usize;
-                for &sid in ctx.world.raw_states() {
-                    if sid == StateId::AIR {
-                        continue;
-                    }
-                    let raw = sid.raw() as usize;
-                    if flags.get(raw).copied().unwrap_or(0) & crate::behaviour::FLAG_PISTON != 0 {
-                        pistons += 1;
-                    } else if pinfo.get(raw).copied().unwrap_or(0) & INFO_WIRE != 0 {
-                        wires += 1;
-                        if wires >= 1024 {
-                            large_wire_world = true;
-                            break;
-                        }
-                    }
-                }
-                if !large_wire_world && pistons > 8 && wires < pistons * 16 {
+                let (pistons, wires) =
+                    if let Some(counts) = ctx.world.initial_piston_wire_counts(table.chunk_meta_version()) {
+                        counts
+                    } else {
+                        let flags = table.flags_slice();
+                        let pinfo = rules.power_info_slice();
+                        let mut pistons = 0usize;
+                        let mut wires = 0usize;
+                        ctx.world.for_each_non_air_state(|_, sid| {
+                            let raw = sid.raw() as usize;
+                            if flags.get(raw).copied().unwrap_or(0)
+                                & crate::behaviour::FLAG_PISTON
+                                != 0
+                            {
+                                pistons += 1;
+                            } else if pinfo.get(raw).copied().unwrap_or(0) & INFO_WIRE != 0 {
+                                wires += 1;
+                            }
+                        });
+                        (pistons, wires)
+                    };
+                if pistons > 8 && wires < pistons * 16 {
                     ctx.world.set_wire_nets_bypass();
                     return false;
+                }
+                if wires >= 1024 {
+                    large_wire_world = true;
                 }
             }
             NetTable::new(world_len, row, layer, rules, table, large_wire_world)
@@ -1121,6 +1126,7 @@ pub(crate) fn try_collapse(
     let small_net = n <= 64;
     let mut changed_mask = 0u64;
     let mut any_changed = false;
+    let mut any_bool_changed = false;
     if !small_net {
         net_table.changed.clear();
         net_table.changed.resize(n, 0);
@@ -1137,15 +1143,18 @@ pub(crate) fn try_collapse(
             if new_p != old_p {
                 let new_state = rules.wire_state_by_code(new_p, cell.shape_code);
                 states[cell.world_idx] = new_state;
-                if track_power && (old_p == 0) != (new_p == 0) {
-                    let cx = ((cell.pos.x - min_pos.x) as usize) >> 2;
-                    let cy = ((cell.pos.y - min_pos.y) as usize) >> 2;
-                    let cz = ((cell.pos.z - min_pos.z) as usize) >> 2;
-                    let pidx = cy * pc_layer + cz * pcx + cx;
-                    if new_p != 0 {
-                        power_chunks[pidx] += 1;
-                    } else {
-                        power_chunks[pidx] -= 1;
+                if (old_p == 0) != (new_p == 0) {
+                    any_bool_changed = true;
+                    if track_power {
+                        let cx = ((cell.pos.x - min_pos.x) as usize) >> 2;
+                        let cy = ((cell.pos.y - min_pos.y) as usize) >> 2;
+                        let cz = ((cell.pos.z - min_pos.z) as usize) >> 2;
+                        let pidx = cy * pc_layer + cz * pcx + cx;
+                        if new_p != 0 {
+                            power_chunks[pidx] = power_chunks[pidx].wrapping_add(0x0100);
+                        } else {
+                            power_chunks[pidx] = power_chunks[pidx].wrapping_sub(0x0100);
+                        }
                     }
                 }
                 if track_dirty {
@@ -1170,8 +1179,12 @@ pub(crate) fn try_collapse(
         ctx.world.restore_wire_net_table(net_table);
         return true;
     }
-    // Wire power-only writes only affect state_gen (pistons/wires), never non_wire_gen!
-    ctx.world.bump_state_gen();
+    // Wire power-only writes only affect state_gen (and bool_power_gen when crossing 0), never non_wire_gen!
+    if any_bool_changed {
+        ctx.world.bump_state_and_bool_gen();
+    } else {
+        ctx.world.bump_state_gen();
+    }
 
     // 3. Notify watching observers (in fast_wire mode), affected boundary listeners,
     //    and any unsettled neighbouring disconnected wire nets.

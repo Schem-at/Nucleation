@@ -413,38 +413,76 @@ impl CompiledTickEngine {
             }
         }
 
-        // Zero-allocation ratio-aware logic/piston/boundary pre-check before
-        // allocating world-sized scratch arrays: rejects piston doors in ~200ns
-        // while allowing large redstone machines with utility pistons/droppers.
-        let mut pre_wires = 0usize;
+        // Zero-allocation branchless ratio-aware logic/piston/boundary pre-check
+        // before allocating world-sized scratch arrays: uses `non_air_pages` to
+        // skip empty air pages so piston-dominated worlds reject in microseconds.
+        let pre_wires;
         let pre_nodes;
         {
-            let mut pre_logic = 0usize;
-            let mut pre_pistons = 0usize;
-            let mut pre_boundaries = 0usize;
-            for &sid in states {
-                if sid == StateId::AIR {
-                    continue;
-                }
-                let kind = state_kinds
-                    .get(sid.raw() as usize)
-                    .copied()
-                    .unwrap_or(CompiledCellKind::Unregistered);
-                match kind {
-                    CompiledCellKind::Inert => {}
-                    CompiledCellKind::Target { power: 0 } if !has_projectiles => {}
-                    CompiledCellKind::Target { .. } => pre_boundaries += 1,
-                    CompiledCellKind::Wire => pre_wires += 1,
-                    CompiledCellKind::Unregistered => return TryCompileOutcome::Ineligible,
-                    CompiledCellKind::Boundary { is_piston, .. } => {
-                        if is_piston {
-                            pre_pistons += 1;
-                        }
-                        pre_boundaries += 1;
-                    }
-                    _ => pre_logic += 1,
-                }
+            // Category per StateId:
+            // 0 = Inert / Air, 1 = Wire, 2 = Logic, 3 = Piston, 4 = OtherBoundary, 5 = Unregistered
+            let state_cat: Vec<u8> = state_kinds
+                .iter()
+                .map(|&kind| match kind {
+                    CompiledCellKind::Inert => 0,
+                    CompiledCellKind::Target { power: 0 } if !has_projectiles => 0,
+                    CompiledCellKind::Wire => 1,
+                    CompiledCellKind::Boundary {
+                        is_piston: true, ..
+                    } => 3,
+                    CompiledCellKind::Boundary { .. } | CompiledCellKind::Target { .. } => 4,
+                    CompiledCellKind::Unregistered => 5,
+                    _ => 2,
+                })
+                .collect();
+            let cat_len = state_cat.len();
+            let mut counts = [0usize; 6];
+            #[inline(always)]
+            fn cat_of(state_cat: &[u8], cat_len: usize, sid: StateId) -> u8 {
+                let raw = sid.raw() as usize;
+                if raw < cat_len { state_cat[raw] } else { 5 }
             }
+            world.for_each_non_air_page(|_, page| {
+                // Branchless 4-wide fast skip: >90% of cells are Air/Inert (cat 0),
+                // avoiding store-to-load forwarding stalls on `counts[0]`.
+                let mut i = 0usize;
+                let n = page.len();
+                while i + 4 <= n {
+                    let s0 = page[i];
+                    let s1 = page[i + 1];
+                    let s2 = page[i + 2];
+                    let s3 = page[i + 3];
+                    if (s0.raw() | s1.raw() | s2.raw() | s3.raw()) == 0 {
+                        i += 4;
+                        continue;
+                    }
+                    let c0 = cat_of(&state_cat, cat_len, s0);
+                    let c1 = cat_of(&state_cat, cat_len, s1);
+                    let c2 = cat_of(&state_cat, cat_len, s2);
+                    let c3 = cat_of(&state_cat, cat_len, s3);
+                    if (c0 | c1 | c2 | c3) != 0 {
+                        if c0 != 0 { counts[c0 as usize] += 1; }
+                        if c1 != 0 { counts[c1 as usize] += 1; }
+                        if c2 != 0 { counts[c2 as usize] += 1; }
+                        if c3 != 0 { counts[c3 as usize] += 1; }
+                    }
+                    i += 4;
+                }
+                while i < n {
+                    let c = cat_of(&state_cat, cat_len, page[i]);
+                    if c != 0 {
+                        counts[c as usize] += 1;
+                    }
+                    i += 1;
+                }
+            });
+            if counts[5] > 0 {
+                return TryCompileOutcome::Ineligible;
+            }
+            let pre_logic = counts[2];
+            let pre_pistons = counts[3];
+            let pre_boundaries = counts[3] + counts[4];
+            pre_wires = counts[1];
             if pre_logic < 4 {
                 return TryCompileOutcome::Ineligible;
             }
@@ -4087,7 +4125,7 @@ impl CompiledTickEngine {
         if self.dirty_seam_nodes.is_empty() && self.dirty_seam_nets.is_empty() {
             return;
         }
-        let (states, dirty_pages, dirty_comps) = world.raw_states_and_dirty_mut();
+        let (states, dirty_pages, non_air_pages, dirty_comps) = world.raw_states_and_dirty_mut();
         let track_dirty = !dirty_pages.is_empty();
         let mut mutated_topology = false;
         for &nid in &self.dirty_seam_nodes {
@@ -4128,6 +4166,11 @@ impl CompiledTickEngine {
                 | NodeKind::Boundary => continue,
             };
             states[node.world_idx] = new_state;
+            if new_state != StateId::AIR {
+                if let Some(slot) = non_air_pages.get_mut(node.world_idx >> 12) {
+                    *slot |= 1u64 << ((node.world_idx >> 6) & 63);
+                }
+            }
             if track_dirty {
                 dirty_pages[node.world_idx >> 14] |= 1u64 << ((node.world_idx >> 8) & 63);
             }
@@ -4200,7 +4243,7 @@ impl CompiledTickEngine {
             self.dirty_seam_net_mark[net_id as usize] = 0;
         }
         self.dirty_seam_nets.clear();
-        let (states, dirty_pages, dirty_comps) = world.raw_states_and_dirty_mut();
+        let (states, dirty_pages, non_air_pages, dirty_comps) = world.raw_states_and_dirty_mut();
         let track_dirty = !dirty_pages.is_empty();
         let mut mutated_topology = false;
         for &nid in &self.dirty_nodes {
@@ -4241,6 +4284,11 @@ impl CompiledTickEngine {
                 | NodeKind::Boundary => continue,
             };
             states[node.world_idx] = new_state;
+            if new_state != StateId::AIR {
+                if let Some(slot) = non_air_pages.get_mut(node.world_idx >> 12) {
+                    *slot |= 1u64 << ((node.world_idx >> 6) & 63);
+                }
+            }
             if track_dirty {
                 dirty_pages[node.world_idx >> 14] |= 1u64 << ((node.world_idx >> 8) & 63);
             }

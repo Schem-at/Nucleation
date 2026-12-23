@@ -105,6 +105,19 @@ pub enum UpdateKind {
     Shape,
 }
 
+#[inline(always)]
+fn wire_center_pos(pos: Pos, code: usize) -> Pos {
+    match code {
+        0 => pos,
+        1 => Pos::new(pos.x, pos.y - 1, pos.z),
+        2 => Pos::new(pos.x, pos.y + 1, pos.z),
+        3 => Pos::new(pos.x, pos.y, pos.z - 1),
+        4 => Pos::new(pos.x, pos.y, pos.z + 1),
+        5 => Pos::new(pos.x - 1, pos.y, pos.z),
+        _ => Pos::new(pos.x + 1, pos.y, pos.z),
+    }
+}
+
 #[derive(Debug, Clone)]
 enum UpdateEntryRepr {
     Single {
@@ -127,6 +140,13 @@ enum UpdateEntryRepr {
     OwnShapes {
         pos: Pos,
         cursor: u8,
+    },
+    /// Fused 7-center vanilla wire neighbor wave (`pos` + 6 orthogonal offsets
+    /// in Java `HashSet` iteration order): bits `0..21` = 7 × 3-bit center codes,
+    /// bits `21..24` = `center` (`0..=7`), bits `24..27` = `cursor` (`0..=6`).
+    WireNeighbors {
+        pos: Pos,
+        packed: u32,
     },
     Custom(Box<(Vec<(Pos, Dir, UpdateKind)>, usize)>),
 }
@@ -174,6 +194,10 @@ impl PartialEq for UpdateEntry {
                 UpdateEntryRepr::OwnShapes { pos: a, cursor: ca },
                 UpdateEntryRepr::OwnShapes { pos: b, cursor: cb },
             ) => a == b && ca == cb,
+            (
+                UpdateEntryRepr::WireNeighbors { pos: a, packed: pa },
+                UpdateEntryRepr::WireNeighbors { pos: b, packed: pb },
+            ) => a == b && pa == pb,
             (
                 UpdateEntryRepr::Custom(a),
                 UpdateEntryRepr::Custom(b),
@@ -319,6 +343,17 @@ impl UpdateEntry {
         }
     }
 
+    /// Fused 7-center vanilla wire neighbor wave without heap allocation.
+    #[inline(always)]
+    pub(crate) fn wire_neighbors(pos: Pos, order_21bit: u32) -> Self {
+        Self {
+            repr: UpdateEntryRepr::WireNeighbors {
+                pos,
+                packed: order_21bit & 0x001F_FFFF,
+            },
+        }
+    }
+
     /// One `updateNeighborsAt(pos)`: the six neighbours in `UPDATE_ORDER`.
     #[inline]
     pub fn neighbors_at(pos: Pos) -> Self {
@@ -404,6 +439,24 @@ impl UpdateEntry {
                 *cursor += 1;
                 let dir = crate::pos::UPDATE_SHAPE_ORDER[idx];
                 Some((*pos, dir, UpdateKind::Shape))
+            }
+            UpdateEntryRepr::WireNeighbors { pos, packed } => {
+                let mut center = ((*packed >> 21) & 7) as usize;
+                let mut cursor = ((*packed >> 24) & 7) as usize;
+                if center >= 7 {
+                    return None;
+                }
+                let code = ((*packed >> (center * 3)) & 7) as usize;
+                let origin = wire_center_pos(*pos, code);
+                let dir = crate::pos::UPDATE_ORDER[cursor];
+                cursor += 1;
+                if cursor >= 6 {
+                    cursor = 0;
+                    center += 1;
+                }
+                *packed =
+                    (*packed & 0x001F_FFFF) | ((center as u32) << 21) | ((cursor as u32) << 24);
+                Some((origin.offset(dir), dir.opposite(), UpdateKind::Neighbor))
             }
             UpdateEntryRepr::Custom(custom) => {
                 let item = custom.0.get(custom.1).copied();
@@ -650,27 +703,39 @@ impl<'a> TickCtx<'a> {
         except: Option<Dir>,
     ) -> Option<usize> {
         let (base, row, layer) = self.world.interior_neighbors_base(origin)?;
+        Some(self.notify_batch_at::<SHAPE>(table, origin, base, row, layer, cursor, unknown_seen, except))
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn notify_batch_at<const SHAPE: bool>(
+        &mut self,
+        table: &BehaviourTable,
+        origin: Pos,
+        base: usize,
+        row: isize,
+        layer: isize,
+        cursor: &mut u8,
+        unknown_seen: &mut Vec<StateId>,
+        except: Option<Dir>,
+    ) -> usize {
         let start = *cursor;
         let mut omitted = 0;
-        let bounds = self.world.bounds();
+        let bounds_gen = self.world.bounds_gen();
         let sim_bounded = self.world.sim_bounds().is_some();
         let hybrid_blocking = self.world.hybrid_blocking_compiled();
-        let (steps, order, skip) = if SHAPE {
+        let meta_ver = table.chunk_meta_version();
+        let (steps, order) = if SHAPE {
             (
                 [-1, 1, -row, row, -layer, layer],
                 crate::pos::UPDATE_SHAPE_ORDER,
-                FLAG_INERT | FLAG_NO_SHAPE_UPDATE,
             )
         } else {
             (
                 [-1, 1, -layer, layer, -row, row],
                 crate::pos::UPDATE_ORDER,
-                FLAG_INERT | FLAG_NO_NEIGHBOR,
             )
         };
-        // Encoded `order[i].opposite() as u8 + 1` matching `BehaviourTable::obs_watch`.
-        // `UPDATE_SHAPE_ORDER = [West, East, North, South, Down, Up]` ->
-        // opposites `[East, West, South, North, Up, Down]`.
         const SHAPE_OPP_CODES: [u8; 6] = [
             Dir::East as u8 + 1,
             Dir::West as u8 + 1,
@@ -679,64 +744,113 @@ impl<'a> TickCtx<'a> {
             Dir::Up as u8 + 1,
             Dir::Down as u8 + 1,
         ];
-        let flags_slice = table.flags_slice();
-        let obs_watch = table.obs_watch_slice();
-        for i in *cursor as usize..6 {
-            if except == Some(order[i]) {
-                omitted = 1;
-                continue;
-            }
-            let target_idx = base.wrapping_add_signed(steps[i]);
-            let state = self.world.raw_states()[target_idx];
-            let raw = state.raw() as usize;
-            let flags = flags_slice.get(raw).copied().unwrap_or(0);
-            if flags & skip != 0 {
-                continue;
-            }
-            if flags == 0 {
-                if state != StateId::AIR {
-                    unknown_seen.push(state);
+        let act_slice = if SHAPE {
+            table.shape_action_slice()
+        } else {
+            table.nb_action_slice()
+        };
+        let act_len = act_slice.len();
+        let can_skip_settled =
+            !SHAPE && self.item_entities.wire_orientation.is_none() && !crate::diagnostics::tracing();
+        let i = *cursor as usize;
+        if self.world.cell_active_slice(meta_ver).is_none() {
+            return self.notify_batch_fallback::<SHAPE>(
+                table,
+                origin,
+                base,
+                row,
+                layer,
+                cursor,
+                unknown_seen,
+                except,
+            );
+        }
+        let mut nwg = self.world.non_wire_gen();
+        let bit_shift = if SHAPE { 1u32 } else { 0u32 };
+        #[inline(always)]
+        fn ca_mask6(ca: &[u64], base: usize, steps: [isize; 6], sh: u32) -> u8 {
+            let lane = base & 31;
+            let we = if lane != 0 && lane != 31 {
+                let w = ca[base >> 5];
+                (((w >> (((lane - 1) << 1) + sh as usize)) & 1) as u8)
+                    | ((((w >> (((lane + 1) << 1) + sh as usize)) & 1) as u8) << 1)
+            } else {
+                let i0 = base.wrapping_add_signed(-1);
+                let i1 = base.wrapping_add_signed(1);
+                (((ca[i0 >> 5] >> (((i0 & 31) << 1) + sh as usize)) & 1) as u8)
+                    | ((((ca[i1 >> 5] >> (((i1 & 31) << 1) + sh as usize)) & 1) as u8) << 1)
+            };
+            let i2 = base.wrapping_add_signed(steps[2]);
+            let i3 = base.wrapping_add_signed(steps[3]);
+            let i4 = base.wrapping_add_signed(steps[4]);
+            let i5 = base.wrapping_add_signed(steps[5]);
+            we | ((((ca[i2 >> 5] >> (((i2 & 31) << 1) + sh as usize)) & 1) as u8) << 2)
+                | ((((ca[i3 >> 5] >> (((i3 & 31) << 1) + sh as usize)) & 1) as u8) << 3)
+                | ((((ca[i4 >> 5] >> (((i4 & 31) << 1) + sh as usize)) & 1) as u8) << 4)
+                | ((((ca[i5 >> 5] >> (((i5 & 31) << 1) + sh as usize)) & 1) as u8) << 5)
+        }
+        let mut active = {
+            let ca = self.world.cell_active_slice(meta_ver).unwrap();
+            let mut m = ca_mask6(ca, base, steps, bit_shift) & !((1u8 << i) - 1);
+            if let Some(ex) = except {
+                for k in i..6 {
+                    if order[k] == ex {
+                        omitted = 1;
+                        m &= !(1u8 << k);
+                        break;
+                    }
                 }
-                continue;
             }
-            if SHAPE {
-                // Fast-reject 5/6 non-watched faces AND powered observers, and
-                // inline unpowered `Observer::on_shape_update` directly without
-                // enum dispatch or `updates`/`bounds` rechecks.
-                let watch = obs_watch.get(raw).copied().unwrap_or(0);
-                if watch != 0 {
-                    if (watch & 0x7F) != SHAPE_OPP_CODES[i] || (watch & 0x80) != 0 {
+            m
+        };
+        while active != 0 {
+            let mut found: Option<(usize, usize, StateId, u8)> = None;
+            {
+                let world = &*self.world;
+                let states = world.raw_states();
+                while active != 0 {
+                    let hit_i = active.trailing_zeros() as usize;
+                    active &= active - 1;
+                    let target_idx = base.wrapping_add_signed(steps[hit_i]);
+                    if can_skip_settled && world.is_wire_settled_or_piston_noop(target_idx) {
                         continue;
                     }
-                    let dir = order[i];
-                    let target_pos = origin.offset(dir);
-                    if sim_bounded && !self.world.in_sim_bounds(target_pos) {
+                    let state = states[target_idx];
+                    let raw = state.raw() as usize;
+                    let act = if raw < act_len {
+                        act_slice[raw]
+                    } else if SHAPE {
+                        SHAPE_ACT_UNKNOWN
+                    } else {
+                        NB_ACT_UNKNOWN
+                    };
+                    if act == 0 {
                         continue;
                     }
-                    if hybrid_blocking && self.world.is_compiled_owned_idx(target_idx) {
-                        self.world.record_hybrid_blocked(
-                            target_pos,
-                            dir.opposite(),
-                            UpdateKind::Shape,
-                        );
+                    if SHAPE {
+                        if act <= 6 && act != SHAPE_OPP_CODES[hit_i] {
+                            continue;
+                        }
+                        if act == SHAPE_ACT_UNKNOWN {
+                            if state != StateId::AIR {
+                                unknown_seen.push(state);
+                            }
+                            continue;
+                        }
+                    } else if act == NB_ACT_UNKNOWN {
+                        if state != StateId::AIR {
+                            unknown_seen.push(state);
+                        }
                         continue;
                     }
-                    if crate::diagnostics::trace_sched_enabled() {
-                        trace_sched_slow(
-                            self.tick,
-                            target_pos,
-                            crate::observer::OBSERVER_PULSE_TICKS,
-                            TickPriority::Normal,
-                            self.boundary,
-                        );
-                    }
-                    let delay = crate::observer::OBSERVER_PULSE_TICKS - u64::from(self.boundary);
-                    self.ticks
-                        .schedule(target_pos, self.tick, delay, TickPriority::Normal);
-                    continue;
+                    found = Some((hit_i, target_idx, state, act));
+                    break;
                 }
             }
-            let dir = order[i];
+            let Some((hit_i, target_idx, state, act)) = found else {
+                break;
+            };
+            let dir = order[hit_i];
             let target_pos = origin.offset(dir);
             if sim_bounded && !self.world.in_sim_bounds(target_pos) {
                 continue;
@@ -753,9 +867,24 @@ impl<'a> TickCtx<'a> {
                 );
                 continue;
             }
-            if !SHAPE && (flags & FLAG_PLAIN_WATER != 0) {
-                // Inline `Water::on_neighbor_changed`: avoids vtable dispatch and
-                // never mutates `self.updates` or `self.world.bounds()`.
+            if SHAPE {
+                if act <= 6 {
+                    if crate::diagnostics::trace_sched_enabled() {
+                        trace_sched_slow(
+                            self.tick,
+                            target_pos,
+                            crate::observer::OBSERVER_PULSE_TICKS,
+                            TickPriority::Normal,
+                            self.boundary,
+                        );
+                    }
+                    let delay = crate::observer::OBSERVER_PULSE_TICKS - u64::from(self.boundary);
+                    self.ticks
+                        .schedule(target_pos, self.tick, delay, TickPriority::Normal);
+                    continue;
+                }
+                table.dispatch_shape(state, self, target_pos, dir.opposite());
+            } else if act == NB_ACT_WATER {
                 let delay = crate::fluid::WATER_TICK_DELAY - u64::from(self.boundary);
                 self.fluids.schedule(
                     target_pos,
@@ -764,19 +893,666 @@ impl<'a> TickCtx<'a> {
                     crate::schedule::TickPriority::Normal,
                 );
                 continue;
-            }
-            if SHAPE {
-                table.dispatch_shape(state, self, target_pos, dir.opposite());
             } else {
-                table.dispatch_neighbor(state, self, target_pos, dir.opposite());
+                table.dispatch_neighbor_at(state, self, target_pos, dir.opposite(), target_idx);
             }
-            if !self.updates.is_empty() || self.world.bounds() != bounds {
-                *cursor = (i + 1) as u8;
-                return Some(usize::from(*cursor - start) - omitted);
+            if !self.updates.is_empty() || self.world.bounds_gen() != bounds_gen {
+                *cursor = (hit_i + 1) as u8;
+                return usize::from(*cursor - start) - omitted;
+            }
+            if self.world.non_wire_gen() != nwg {
+                nwg = self.world.non_wire_gen();
+                let next_i = hit_i + 1;
+                if next_i >= 6 {
+                    break;
+                }
+                let Some(ca) = self.world.cell_active_slice(meta_ver) else {
+                    *cursor = next_i as u8;
+                    return usize::from(next_i as u8 - start) - omitted;
+                };
+                let mut m = ca_mask6(ca, base, steps, bit_shift) & !((1u8 << next_i) - 1);
+                if let Some(ex) = except {
+                    for k in next_i..6 {
+                        if order[k] == ex {
+                            m &= !(1u8 << k);
+                            break;
+                        }
+                    }
+                }
+                active = m;
             }
         }
         *cursor = 6;
-        Some(usize::from(*cursor - start) - omitted)
+        usize::from(6 - start) - omitted
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn notify_batch_fallback<const SHAPE: bool>(
+        &mut self,
+        table: &BehaviourTable,
+        origin: Pos,
+        base: usize,
+        row: isize,
+        layer: isize,
+        cursor: &mut u8,
+        unknown_seen: &mut Vec<StateId>,
+        except: Option<Dir>,
+    ) -> usize {
+        let start = *cursor;
+        let mut omitted = 0;
+        let bounds_gen = self.world.bounds_gen();
+        let sim_bounded = self.world.sim_bounds().is_some();
+        let hybrid_blocking = self.world.hybrid_blocking_compiled();
+        let (steps, order) = if SHAPE {
+            (
+                [-1, 1, -row, row, -layer, layer],
+                crate::pos::UPDATE_SHAPE_ORDER,
+            )
+        } else {
+            (
+                [-1, 1, -layer, layer, -row, row],
+                crate::pos::UPDATE_ORDER,
+            )
+        };
+        const SHAPE_OPP_CODES: [u8; 6] = [
+            Dir::East as u8 + 1,
+            Dir::West as u8 + 1,
+            Dir::South as u8 + 1,
+            Dir::North as u8 + 1,
+            Dir::Up as u8 + 1,
+            Dir::Down as u8 + 1,
+        ];
+        let act_slice = if SHAPE {
+            table.shape_action_slice()
+        } else {
+            table.nb_action_slice()
+        };
+        let act_len = act_slice.len();
+        let can_skip_settled =
+            !SHAPE && self.item_entities.wire_orientation.is_none() && !crate::diagnostics::tracing();
+        let mut i = *cursor as usize;
+        while i < 6 {
+            let mut found: Option<(usize, usize, StateId, u8)> = None;
+            {
+                let states = self.world.raw_states();
+                while i < 6 {
+                    if except == Some(order[i]) {
+                        omitted = 1;
+                        i += 1;
+                        continue;
+                    }
+                    let target_idx = base.wrapping_add_signed(steps[i]);
+                    let state = states[target_idx];
+                    let raw = state.raw() as usize;
+                    let act = if raw < act_len {
+                        act_slice[raw]
+                    } else if SHAPE {
+                        SHAPE_ACT_UNKNOWN
+                    } else {
+                        NB_ACT_UNKNOWN
+                    };
+                    if act == 0 {
+                        i += 1;
+                        continue;
+                    }
+                    if SHAPE {
+                        if act <= 6 && act != SHAPE_OPP_CODES[i] {
+                            i += 1;
+                            continue;
+                        }
+                        if act == SHAPE_ACT_UNKNOWN {
+                            if state != StateId::AIR {
+                                unknown_seen.push(state);
+                            }
+                            i += 1;
+                            continue;
+                        }
+                    } else {
+                        if act == NB_ACT_UNKNOWN {
+                            if state != StateId::AIR {
+                                unknown_seen.push(state);
+                            }
+                            i += 1;
+                            continue;
+                        }
+                        if can_skip_settled {
+                            if act == NB_ACT_WIRE && self.world.is_wire_settled(target_idx) {
+                                i += 1;
+                                continue;
+                            }
+                            if act == NB_ACT_PISTON && self.world.is_piston_noop(target_idx) {
+                                i += 1;
+                                continue;
+                            }
+                        }
+                    }
+                    found = Some((i, target_idx, state, act));
+                    break;
+                }
+            }
+            let Some((hit_i, target_idx, state, act)) = found else {
+                break;
+            };
+            i = hit_i + 1;
+            let dir = order[hit_i];
+            let target_pos = origin.offset(dir);
+            if sim_bounded && !self.world.in_sim_bounds(target_pos) {
+                continue;
+            }
+            if hybrid_blocking && self.world.is_compiled_owned_idx(target_idx) {
+                self.world.record_hybrid_blocked(
+                    target_pos,
+                    dir.opposite(),
+                    if SHAPE {
+                        UpdateKind::Shape
+                    } else {
+                        UpdateKind::Neighbor
+                    },
+                );
+                continue;
+            }
+            if SHAPE {
+                if act <= 6 {
+                    if crate::diagnostics::trace_sched_enabled() {
+                        trace_sched_slow(
+                            self.tick,
+                            target_pos,
+                            crate::observer::OBSERVER_PULSE_TICKS,
+                            TickPriority::Normal,
+                            self.boundary,
+                        );
+                    }
+                    let delay = crate::observer::OBSERVER_PULSE_TICKS - u64::from(self.boundary);
+                    self.ticks
+                        .schedule(target_pos, self.tick, delay, TickPriority::Normal);
+                    continue;
+                }
+                table.dispatch_shape(state, self, target_pos, dir.opposite());
+            } else {
+                if act == NB_ACT_WATER {
+                    let delay = crate::fluid::WATER_TICK_DELAY - u64::from(self.boundary);
+                    self.fluids.schedule(
+                        target_pos,
+                        self.tick,
+                        delay,
+                        crate::schedule::TickPriority::Normal,
+                    );
+                    continue;
+                }
+                table.dispatch_neighbor_at(state, self, target_pos, dir.opposite(), target_idx);
+            }
+            if !self.updates.is_empty() || self.world.bounds_gen() != bounds_gen {
+                *cursor = i as u8;
+                return usize::from(*cursor - start) - omitted;
+            }
+        }
+        *cursor = 6;
+        usize::from(*cursor - start) - omitted
+    }
+
+    /// Fused interior fast path for a 7-center vanilla wire neighbor wave:
+    /// validates `local_reader(pos)` (margin >= 2 in all 3 axes) ONCE, then
+    /// reads the 25-cell L1-radius-2 `cell_active` diamond from the L1-resident
+    /// `wire_diamond_memo` (1 L1 load on hits across resumes and multi-step
+    /// falling edges; 13 `cell_active` loads on miss) and expands it to 7×6-bit
+    /// center masks in pure ALU ops.
+    ///
+    /// Outlined (`#[inline(never)]`) to keep `TickCtx::drain` compact and keep
+    /// hot loop pointers in registers without stack spilling.
+    #[inline(never)]
+    fn notify_wire_neighbors(
+        &mut self,
+        table: &BehaviourTable,
+        pos: Pos,
+        packed: &mut u32,
+        unknown_seen: &mut Vec<StateId>,
+    ) -> Option<usize> {
+        let reader = self.world.local_reader(pos)?;
+        let base0 = reader.base;
+        let row = reader.row;
+        let layer = reader.layer;
+        let order = *packed & 0x001F_FFFF;
+        let mut c = ((*packed >> 21) & 7) as usize;
+        let mut i = ((*packed >> 24) & 7) as usize;
+        if c >= 7 {
+            return Some(0);
+        }
+        let meta_ver = table.chunk_meta_version();
+        if self.world.cell_active_slice(meta_ver).is_none() {
+            return Some(self.notify_wire_neighbors_fallback(
+                table,
+                pos,
+                base0,
+                row,
+                layer,
+                packed,
+                unknown_seen,
+            ));
+        }
+
+        #[inline(always)]
+        fn ca_bit(ca: &[u64], idx: usize) -> u32 {
+            ((ca[idx >> 5] >> ((idx & 31) << 1)) & 1) as u32
+        }
+
+        #[inline(always)]
+        fn ca_trio(ca: &[u64], center: usize) -> (u32, u32, u32) {
+            let lane = center & 31;
+            if lane != 0 && lane != 31 {
+                let w = (ca[center >> 5] >> ((lane - 1) << 1)) as u32;
+                (w & 1, (w >> 2) & 1, (w >> 4) & 1)
+            } else {
+                (
+                    ca_bit(ca, center.wrapping_add_signed(-1)),
+                    ca_bit(ca, center),
+                    ca_bit(ca, center.wrapping_add_signed(1)),
+                )
+            }
+        }
+
+        #[inline(always)]
+        fn ca_five(ca: &[u64], center: usize) -> (u32, u32, u32, u32, u32) {
+            let lane = center & 31;
+            if lane >= 2 && lane <= 29 {
+                let w = (ca[center >> 5] >> ((lane - 2) << 1)) as u32;
+                (
+                    w & 1,
+                    (w >> 2) & 1,
+                    (w >> 4) & 1,
+                    (w >> 6) & 1,
+                    (w >> 8) & 1,
+                )
+            } else {
+                (
+                    ca_bit(ca, center.wrapping_add_signed(-2)),
+                    ca_bit(ca, center.wrapping_add_signed(-1)),
+                    ca_bit(ca, center),
+                    ca_bit(ca, center.wrapping_add_signed(1)),
+                    ca_bit(ca, center.wrapping_add_signed(2)),
+                )
+            }
+        }
+
+        #[inline(always)]
+        fn ca_diamond25(ca: &[u64], base0: usize, row: isize, layer: isize) -> u32 {
+            let (w2, w1, c0, e1, e2) = ca_five(ca, base0);
+            let bd = base0.wrapping_add_signed(-layer);
+            let bu = base0.wrapping_add_signed(layer);
+            let bn = base0.wrapping_add_signed(-row);
+            let bs = base0.wrapping_add_signed(row);
+            let (d_w, d_c, d_e) = ca_trio(ca, bd);
+            let (u_w, u_c, u_e) = ca_trio(ca, bu);
+            let (n_w, n_c, n_e) = ca_trio(ca, bn);
+            let (s_w, s_c, s_e) = ca_trio(ca, bs);
+            let d2 = ca_bit(ca, bd.wrapping_add_signed(-layer));
+            let u2 = ca_bit(ca, bu.wrapping_add_signed(layer));
+            let n2 = ca_bit(ca, bn.wrapping_add_signed(-row));
+            let s2 = ca_bit(ca, bs.wrapping_add_signed(row));
+            let dn = ca_bit(ca, bd.wrapping_add_signed(-row));
+            let ds = ca_bit(ca, bd.wrapping_add_signed(row));
+            let un = ca_bit(ca, bu.wrapping_add_signed(-row));
+            let us = ca_bit(ca, bu.wrapping_add_signed(row));
+            c0 | (w1 << 1)
+                | (e1 << 2)
+                | (d_c << 3)
+                | (u_c << 4)
+                | (n_c << 5)
+                | (s_c << 6)
+                | (w2 << 7)
+                | (e2 << 8)
+                | (d2 << 9)
+                | (u2 << 10)
+                | (n2 << 11)
+                | (s2 << 12)
+                | (d_w << 13)
+                | (d_e << 14)
+                | (u_w << 15)
+                | (u_e << 16)
+                | (n_w << 17)
+                | (n_e << 18)
+                | (s_w << 19)
+                | (s_e << 20)
+                | (dn << 21)
+                | (ds << 22)
+                | (un << 23)
+                | (us << 24)
+        }
+
+        #[inline(always)]
+        fn expand_diamond25(d: u32) -> u64 {
+            let b = |k: u32| u64::from((d >> k) & 1);
+            let c0 = b(0);
+            let w1 = b(1);
+            let e1 = b(2);
+            let d_c = b(3);
+            let u_c = b(4);
+            let n_c = b(5);
+            let s_c = b(6);
+            let w2 = b(7);
+            let e2 = b(8);
+            let d2 = b(9);
+            let u2 = b(10);
+            let n2 = b(11);
+            let s2 = b(12);
+            let d_w = b(13);
+            let d_e = b(14);
+            let u_w = b(15);
+            let u_e = b(16);
+            let n_w = b(17);
+            let n_e = b(18);
+            let s_w = b(19);
+            let s_e = b(20);
+            let dn = b(21);
+            let ds = b(22);
+            let un = b(23);
+            let us = b(24);
+            let m0 = w1 | (e1 << 1) | (d_c << 2) | (u_c << 3) | (n_c << 4) | (s_c << 5);
+            let m1 = d_w | (d_e << 1) | (d2 << 2) | (c0 << 3) | (dn << 4) | (ds << 5);
+            let m2 = u_w | (u_e << 1) | (c0 << 2) | (u2 << 3) | (un << 4) | (us << 5);
+            let m3 = n_w | (n_e << 1) | (dn << 2) | (un << 3) | (n2 << 4) | (c0 << 5);
+            let m4 = s_w | (s_e << 1) | (ds << 2) | (us << 3) | (c0 << 4) | (s2 << 5);
+            let m5 = w2 | (c0 << 1) | (d_w << 2) | (u_w << 3) | (n_w << 4) | (s_w << 5);
+            let m6 = c0 | (e2 << 1) | (d_e << 2) | (u_e << 3) | (n_e << 4) | (s_e << 5);
+            m0 | (m1 << 6)
+                | (m2 << 12)
+                | (m3 << 18)
+                | (m4 << 24)
+                | (m5 << 30)
+                | (m6 << 36)
+        }
+
+        let start_total = c * 6 + i;
+        let bounds_gen = self.world.bounds_gen();
+        let sim_bounded = self.world.sim_bounds().is_some();
+        let hybrid_blocking = self.world.hybrid_blocking_compiled();
+        let can_skip_settled =
+            self.item_entities.wire_orientation.is_none() && !crate::diagnostics::tracing();
+        let nb_action = table.nb_action_slice();
+        let act_len = nb_action.len();
+        let center_steps: [isize; 7] = [0, -layer, layer, -row, row, -1, 1];
+        const OPP_SELF_DIR: [usize; 7] = [usize::MAX, 3, 2, 5, 4, 1, 0];
+        let nb_steps: [isize; 6] = [-1, 1, -layer, layer, -row, row];
+
+        let mut cag = self.world.cell_active_gen();
+        let d25 = if let Some(cached) = self.world.wire_diamond_get(base0) {
+            cached
+        } else {
+            let Some(ca) = self.world.cell_active_slice(meta_ver) else {
+                return Some(0);
+            };
+            let d = ca_diamond25(ca, base0, row, layer);
+            self.world.wire_diamond_put(base0, d);
+            d
+        };
+        let mut sg = self.world.state_gen();
+        let mut self_settled = can_skip_settled && self.world.is_wire_settled(base0);
+        // Fast exit: no active listener anywhere in the 24 surrounding cells.
+        if (d25 & !1u32) == 0 && self_settled {
+            *packed = order | (7u32 << 21);
+            return Some(42 - start_total);
+        }
+        let mut m42 = expand_diamond25(d25);
+
+        while c < 7 {
+            let code = ((order >> (c * 3)) & 7) as usize;
+            let mut active = (((m42 >> (code * 6)) & 0x3F) as u8) & !((1u8 << i) - 1);
+            let opp_self = OPP_SELF_DIR[code];
+            if opp_self < 6 && self_settled {
+                active &= !(1u8 << opp_self);
+            }
+            if active != 0 {
+                let cbase = base0.wrapping_add_signed(center_steps[code]);
+                while active != 0 {
+                    let mut found: Option<(usize, usize, StateId, u8)> = None;
+                    {
+                        let world = &*self.world;
+                        let states = world.raw_states();
+                        while active != 0 {
+                            let hit_i = active.trailing_zeros() as usize;
+                            active &= active - 1;
+                            let target_idx = cbase.wrapping_add_signed(nb_steps[hit_i]);
+                            if can_skip_settled && world.is_wire_settled_or_piston_noop(target_idx)
+                            {
+                                continue;
+                            }
+                            let state = states[target_idx];
+                            let raw = state.raw() as usize;
+                            let act = if raw < act_len {
+                                nb_action[raw]
+                            } else {
+                                NB_ACT_UNKNOWN
+                            };
+                            if act == NB_ACT_SKIP {
+                                continue;
+                            }
+                            if act == NB_ACT_UNKNOWN {
+                                if state != StateId::AIR {
+                                    unknown_seen.push(state);
+                                }
+                                continue;
+                            }
+                            found = Some((hit_i, target_idx, state, act));
+                            break;
+                        }
+                    }
+                    let Some((hit_i, target_idx, state, act)) = found else {
+                        break;
+                    };
+                    let origin = wire_center_pos(pos, code);
+                    let dir = crate::pos::UPDATE_ORDER[hit_i];
+                    let target_pos = origin.offset(dir);
+                    if sim_bounded && !self.world.in_sim_bounds(target_pos) {
+                        continue;
+                    }
+                    if hybrid_blocking && self.world.is_compiled_owned_idx(target_idx) {
+                        self.world.record_hybrid_blocked(
+                            target_pos,
+                            dir.opposite(),
+                            UpdateKind::Neighbor,
+                        );
+                        continue;
+                    }
+                    if act == NB_ACT_WATER {
+                        let delay = crate::fluid::WATER_TICK_DELAY - u64::from(self.boundary);
+                        self.fluids.schedule(
+                            target_pos,
+                            self.tick,
+                            delay,
+                            crate::schedule::TickPriority::Normal,
+                        );
+                        continue;
+                    }
+                    table.dispatch_neighbor_at(state, self, target_pos, dir.opposite(), target_idx);
+                    if !self.updates.is_empty() || self.world.bounds_gen() != bounds_gen {
+                        let mut ni = hit_i + 1;
+                        let mut nc = c;
+                        if ni >= 6 {
+                            nc += 1;
+                            ni = 0;
+                        }
+                        *packed = order | ((nc as u32) << 21) | ((ni as u32) << 24);
+                        return Some((nc * 6 + ni) - start_total);
+                    }
+                    if can_skip_settled && self.world.state_gen() != sg {
+                        sg = self.world.state_gen();
+                        self_settled = self.world.is_wire_settled(base0);
+                    }
+                    if self.world.cell_active_gen() != cag {
+                        cag = self.world.cell_active_gen();
+                        let Some(ca) = self.world.cell_active_slice(meta_ver) else {
+                            let next_i = hit_i + 1;
+                            let (nc, ni) = if next_i >= 6 { (c + 1, 0) } else { (c, next_i) };
+                            *packed = order | ((nc as u32) << 21) | ((ni as u32) << 24);
+                            return Some((nc * 6 + ni) - start_total);
+                        };
+                        let d = ca_diamond25(ca, base0, row, layer);
+                        self.world.wire_diamond_put(base0, d);
+                        m42 = expand_diamond25(d);
+                        let next_i = hit_i + 1;
+                        if next_i >= 6 {
+                            break;
+                        }
+                        active =
+                            (((m42 >> (code * 6)) & 0x3F) as u8) & !((1u8 << next_i) - 1);
+                        if opp_self < 6 && self_settled {
+                            active &= !(1u8 << opp_self);
+                        }
+                    }
+                }
+            }
+            c += 1;
+            i = 0;
+        }
+        *packed = order | (7u32 << 21);
+        Some(42 - start_total)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn notify_wire_neighbors_fallback(
+        &mut self,
+        table: &BehaviourTable,
+        pos: Pos,
+        base0: usize,
+        row: isize,
+        layer: isize,
+        packed: &mut u32,
+        unknown_seen: &mut Vec<StateId>,
+    ) -> usize {
+        let order = *packed & 0x001F_FFFF;
+        let mut c = ((*packed >> 21) & 7) as usize;
+        let mut i = ((*packed >> 24) & 7) as usize;
+        let start_total = c * 6 + i;
+        let bounds_gen = self.world.bounds_gen();
+        let sim_bounded = self.world.sim_bounds().is_some();
+        let hybrid_blocking = self.world.hybrid_blocking_compiled();
+        let can_skip_settled =
+            self.item_entities.wire_orientation.is_none() && !crate::diagnostics::tracing();
+        let nb_action = table.nb_action_slice();
+        let act_len = nb_action.len();
+        let center_steps: [isize; 7] = [0, -layer, layer, -row, row, -1, 1];
+        const OPP_SELF_DIR: [usize; 7] = [usize::MAX, 3, 2, 5, 4, 1, 0];
+        let nb_steps: [isize; 6] = [-1, 1, -layer, layer, -row, row];
+
+        while c < 7 {
+            let code = ((order >> (c * 3)) & 7) as usize;
+            let cbase = base0.wrapping_add_signed(center_steps[code]);
+            let opp_self = OPP_SELF_DIR[code];
+            while i < 6 {
+                let mut found: Option<(usize, usize, StateId, u8)> = None;
+                {
+                    let states = self.world.raw_states();
+                    let self_settled = can_skip_settled && self.world.is_wire_settled(base0);
+                    while i < 6 {
+                        if i == opp_self && self_settled {
+                            i += 1;
+                            continue;
+                        }
+                        let target_idx = cbase.wrapping_add_signed(nb_steps[i]);
+                        let state = states[target_idx];
+                        let raw = state.raw() as usize;
+                        let act = if raw < act_len {
+                            nb_action[raw]
+                        } else {
+                            NB_ACT_UNKNOWN
+                        };
+                        if act == NB_ACT_SKIP {
+                            i += 1;
+                            continue;
+                        }
+                        if act == NB_ACT_UNKNOWN {
+                            if state != StateId::AIR {
+                                unknown_seen.push(state);
+                            }
+                            i += 1;
+                            continue;
+                        }
+                        if can_skip_settled {
+                            if act == NB_ACT_WIRE && self.world.is_wire_settled(target_idx) {
+                                i += 1;
+                                continue;
+                            }
+                            if act == NB_ACT_PISTON && self.world.is_piston_noop(target_idx) {
+                                i += 1;
+                                continue;
+                            }
+                        }
+                        found = Some((i, target_idx, state, act));
+                        break;
+                    }
+                }
+                let Some((hit_i, target_idx, state, act)) = found else {
+                    break;
+                };
+                i = hit_i + 1;
+                let origin = wire_center_pos(pos, code);
+                let dir = crate::pos::UPDATE_ORDER[hit_i];
+                let target_pos = origin.offset(dir);
+                if sim_bounded && !self.world.in_sim_bounds(target_pos) {
+                    continue;
+                }
+                if hybrid_blocking && self.world.is_compiled_owned_idx(target_idx) {
+                    self.world.record_hybrid_blocked(
+                        target_pos,
+                        dir.opposite(),
+                        UpdateKind::Neighbor,
+                    );
+                    continue;
+                }
+                if act == NB_ACT_WATER {
+                    let delay = crate::fluid::WATER_TICK_DELAY - u64::from(self.boundary);
+                    self.fluids.schedule(
+                        target_pos,
+                        self.tick,
+                        delay,
+                        crate::schedule::TickPriority::Normal,
+                    );
+                    continue;
+                }
+                table.dispatch_neighbor_at(state, self, target_pos, dir.opposite(), target_idx);
+                if !self.updates.is_empty() || self.world.bounds_gen() != bounds_gen {
+                    if i >= 6 {
+                        c += 1;
+                        i = 0;
+                    }
+                    *packed = order | ((c as u32) << 21) | ((i as u32) << 24);
+                    return (c * 6 + i) - start_total;
+                }
+            }
+            c += 1;
+            i = 0;
+        }
+        *packed = order | (7u32 << 21);
+        42 - start_total
+    }
+
+    /// Direct stack-based `update_neighbors_at(pos) + drain()` fast path when
+    /// interior flat `base` is already known.
+    #[inline]
+    pub(crate) fn update_neighbors_and_drain_at(&mut self, pos: Pos, base: usize) {
+        let row = self.world.size_x() as isize;
+        let layer = self.world.layer_stride() as isize;
+        if self.try_direct_batch_at::<false>(pos, base, row, layer) {
+            return;
+        }
+        self.update_neighbors_at(pos);
+        self.drain();
+    }
+
+    /// Direct stack-based `update_neighbour_shapes(pos) + drain()` fast path when
+    /// interior flat `base` is already known.
+    #[inline]
+    pub(crate) fn update_neighbour_shapes_and_drain_at(&mut self, pos: Pos, base: usize) {
+        let row = self.world.size_x() as isize;
+        let layer = self.world.layer_stride() as isize;
+        if self.try_direct_batch_at::<true>(pos, base, row, layer) {
+            return;
+        }
+        self.update_neighbour_shapes(pos);
+        self.drain();
     }
 
     /// Direct stack-based `update_neighbors_at(pos) + drain()` fast path: avoids
@@ -809,6 +1585,20 @@ impl<'a> TickCtx<'a> {
     /// inline in ~10 ns without a second lookup or `self.updates` round-trip.
     #[inline]
     pub(crate) fn try_direct_set_notify(&mut self, pos: Pos) -> bool {
+        let Some((base, row, layer)) = self.world.interior_neighbors_base(pos) else {
+            return false;
+        };
+        self.try_direct_set_notify_at(pos, base, row, layer)
+    }
+
+    #[inline]
+    pub(crate) fn try_direct_set_notify_at(
+        &mut self,
+        pos: Pos,
+        base: usize,
+        row: isize,
+        layer: isize,
+    ) -> bool {
         if !self.updates.is_empty()
             || crate::diagnostics::trace_updates_enabled()
             || crate::diagnostics::trace_notify_enabled()
@@ -827,13 +1617,49 @@ impl<'a> TickCtx<'a> {
             self.drain = Some(pump);
             return false;
         }
-        let Some((base, row, layer)) = self.world.interior_neighbors_base(pos) else {
-            self.drain = Some(pump);
-            return false;
-        };
+        let meta_ver = table.chunk_meta_version();
+        if let Some(ca) = self.world.cell_active_slice(meta_ver) {
+            #[inline(always)]
+            fn bits2(ca: &[u64], idx: usize) -> u64 {
+                (ca[idx >> 5] >> ((idx & 31) << 1)) & 3
+            }
+            let lane = base & 31;
+            let we = if lane != 0 && lane != 31 {
+                let w = ca[base >> 5];
+                ((w >> ((lane - 1) << 1)) | (w >> ((lane + 1) << 1))) & 3
+            } else {
+                bits2(ca, base.wrapping_add_signed(-1)) | bits2(ca, base.wrapping_add_signed(1))
+            };
+            let or6 = we
+                | bits2(ca, base.wrapping_add_signed(-layer))
+                | bits2(ca, base.wrapping_add_signed(layer))
+                | bits2(ca, base.wrapping_add_signed(-row))
+                | bits2(ca, base.wrapping_add_signed(row));
+            if or6 == 0 {
+                self.drain = Some(pump);
+                return true;
+            }
+        } else {
+            let air_inert = table.flags_of(StateId::AIR) & FLAG_INERT != 0;
+            if air_inert
+                && !table.has_custom
+                && (self.world.orth_listener_bits_interior(meta_ver, pos)
+                    & (CHUNK_HAS_NB_LISTENER | CHUNK_HAS_SHAPE_LISTENER))
+                    == 0
+            {
+                self.drain = Some(pump);
+                return true;
+            }
+        }
         let states = self.world.raw_states();
-        let flags_slice = table.flags_slice();
-        let obs_watch = table.obs_watch_slice();
+        let nb_action = table.nb_action_slice();
+        let shape_action = table.shape_action_slice();
+        let nlen = nb_action.len();
+        #[inline(always)]
+        fn load_u8(slice: &[u8], len: usize, s: StateId, fallback: u8) -> u8 {
+            let r = s.raw() as usize;
+            if r < len { slice[r] } else { fallback }
+        }
         // UPDATE_ORDER: [West, East, Down, Up, North, South]
         let s0 = states[base.wrapping_add_signed(-1)];
         let s1 = states[base.wrapping_add_signed(1)];
@@ -841,94 +1667,80 @@ impl<'a> TickCtx<'a> {
         let s3 = states[base.wrapping_add_signed(layer)];
         let s4 = states[base.wrapping_add_signed(-row)];
         let s5 = states[base.wrapping_add_signed(row)];
-        let r0 = s0.raw() as usize;
-        let r1 = s1.raw() as usize;
-        let r2 = s2.raw() as usize;
-        let r3 = s3.raw() as usize;
-        let r4 = s4.raw() as usize;
-        let r5 = s5.raw() as usize;
-        let f0 = flags_slice.get(r0).copied().unwrap_or(0);
-        let f1 = flags_slice.get(r1).copied().unwrap_or(0);
-        let f2 = flags_slice.get(r2).copied().unwrap_or(0);
-        let f3 = flags_slice.get(r3).copied().unwrap_or(0);
-        let f4 = flags_slice.get(r4).copied().unwrap_or(0);
-        let f5 = flags_slice.get(r5).copied().unwrap_or(0);
-        let w0 = obs_watch.get(r0).copied().unwrap_or(0);
-        let w1 = obs_watch.get(r1).copied().unwrap_or(0);
-        let w2 = obs_watch.get(r2).copied().unwrap_or(0);
-        let w3 = obs_watch.get(r3).copied().unwrap_or(0);
-        let w4 = obs_watch.get(r4).copied().unwrap_or(0);
-        let w5 = obs_watch.get(r5).copied().unwrap_or(0);
-        let nb_ok = |f: u16| f != 0 && (f & (FLAG_INERT | FLAG_NO_NEIGHBOR | FLAG_PLAIN_WATER) != 0);
-        let sh_ok = |f: u16, w: u8| (f & (FLAG_INERT | FLAG_NO_SHAPE_UPDATE) != 0) || w != 0;
-        if nb_ok(f0)
-            && nb_ok(f1)
-            && nb_ok(f2)
-            && nb_ok(f3)
-            && nb_ok(f4)
-            && nb_ok(f5)
-            && sh_ok(f0, w0)
-            && sh_ok(f1, w1)
-            && sh_ok(f2, w2)
-            && sh_ok(f3, w3)
-            && sh_ok(f4, w4)
-            && sh_ok(f5, w5)
-        {
-            let tick = self.tick;
-            let any_water = (f0 | f1 | f2 | f3 | f4 | f5) & FLAG_PLAIN_WATER != 0;
-            if any_water {
-                let delay = crate::fluid::WATER_TICK_DELAY - u64::from(self.boundary);
-                if f0 & FLAG_PLAIN_WATER != 0 {
-                    self.fluids.schedule(pos.offset(Dir::West), tick, delay, crate::schedule::TickPriority::Normal);
-                }
-                if f1 & FLAG_PLAIN_WATER != 0 {
-                    self.fluids.schedule(pos.offset(Dir::East), tick, delay, crate::schedule::TickPriority::Normal);
-                }
-                if f2 & FLAG_PLAIN_WATER != 0 {
-                    self.fluids.schedule(pos.offset(Dir::Down), tick, delay, crate::schedule::TickPriority::Normal);
-                }
-                if f3 & FLAG_PLAIN_WATER != 0 {
-                    self.fluids.schedule(pos.offset(Dir::Up), tick, delay, crate::schedule::TickPriority::Normal);
-                }
-                if f4 & FLAG_PLAIN_WATER != 0 {
-                    self.fluids.schedule(pos.offset(Dir::North), tick, delay, crate::schedule::TickPriority::Normal);
-                }
-                if f5 & FLAG_PLAIN_WATER != 0 {
-                    self.fluids.schedule(pos.offset(Dir::South), tick, delay, crate::schedule::TickPriority::Normal);
-                }
+        let na0 = load_u8(nb_action, nlen, s0, NB_ACT_UNKNOWN);
+        let na1 = load_u8(nb_action, nlen, s1, NB_ACT_UNKNOWN);
+        let na2 = load_u8(nb_action, nlen, s2, NB_ACT_UNKNOWN);
+        let na3 = load_u8(nb_action, nlen, s3, NB_ACT_UNKNOWN);
+        let na4 = load_u8(nb_action, nlen, s4, NB_ACT_UNKNOWN);
+        let na5 = load_u8(nb_action, nlen, s5, NB_ACT_UNKNOWN);
+        let na_or = na0 | na1 | na2 | na3 | na4 | na5;
+        if na_or <= NB_ACT_WATER {
+            let sa0 = load_u8(shape_action, nlen, s0, SHAPE_ACT_UNKNOWN);
+            let sa1 = load_u8(shape_action, nlen, s1, SHAPE_ACT_UNKNOWN);
+            let sa2 = load_u8(shape_action, nlen, s2, SHAPE_ACT_UNKNOWN);
+            let sa3 = load_u8(shape_action, nlen, s3, SHAPE_ACT_UNKNOWN);
+            let sa4 = load_u8(shape_action, nlen, s4, SHAPE_ACT_UNKNOWN);
+            let sa5 = load_u8(shape_action, nlen, s5, SHAPE_ACT_UNKNOWN);
+            let sa_or = sa0 | sa1 | sa2 | sa3 | sa4 | sa5;
+            if (na_or | sa_or) == 0 {
+                self.drain = Some(pump);
+                return true;
             }
-            if (w0 | w1 | w2 | w3 | w4 | w5) != 0 {
-                // UPDATE_SHAPE_ORDER = [West(0), East(1), North(4), South(5), Down(2), Up(3)]
-                let obs_delay = crate::observer::OBSERVER_PULSE_TICKS - u64::from(self.boundary);
-                let trace_sched = crate::diagnostics::trace_sched_enabled();
-                let obs_slots: [(u8, Dir, u8); 6] = [
-                    (w0, Dir::West, Dir::East as u8 + 1),
-                    (w1, Dir::East, Dir::West as u8 + 1),
-                    (w4, Dir::North, Dir::South as u8 + 1),
-                    (w5, Dir::South, Dir::North as u8 + 1),
-                    (w2, Dir::Down, Dir::Up as u8 + 1),
-                    (w3, Dir::Up, Dir::Down as u8 + 1),
-                ];
-                for (w, dir, opp_code) in obs_slots {
-                    if w == opp_code {
-                        // Top bit (powered) is 0 and facing matches opp_code.
-                        let target_pos = pos.offset(dir);
-                        if trace_sched {
-                            trace_sched_slow(
-                                tick,
-                                target_pos,
-                                crate::observer::OBSERVER_PULSE_TICKS,
-                                TickPriority::Normal,
-                                self.boundary,
-                            );
-                        }
-                        self.ticks
-                            .schedule(target_pos, tick, obs_delay, TickPriority::Normal);
+            if (sa_or & SHAPE_ACT_OTHER) == 0 {
+                let tick = self.tick;
+                if na_or != 0 {
+                    let delay = crate::fluid::WATER_TICK_DELAY - u64::from(self.boundary);
+                    if na0 == NB_ACT_WATER {
+                        self.fluids.schedule(pos.offset(Dir::West), tick, delay, crate::schedule::TickPriority::Normal);
+                    }
+                    if na1 == NB_ACT_WATER {
+                        self.fluids.schedule(pos.offset(Dir::East), tick, delay, crate::schedule::TickPriority::Normal);
+                    }
+                    if na2 == NB_ACT_WATER {
+                        self.fluids.schedule(pos.offset(Dir::Down), tick, delay, crate::schedule::TickPriority::Normal);
+                    }
+                    if na3 == NB_ACT_WATER {
+                        self.fluids.schedule(pos.offset(Dir::Up), tick, delay, crate::schedule::TickPriority::Normal);
+                    }
+                    if na4 == NB_ACT_WATER {
+                        self.fluids.schedule(pos.offset(Dir::North), tick, delay, crate::schedule::TickPriority::Normal);
+                    }
+                    if na5 == NB_ACT_WATER {
+                        self.fluids.schedule(pos.offset(Dir::South), tick, delay, crate::schedule::TickPriority::Normal);
                     }
                 }
+                if sa_or != 0 {
+                    // UPDATE_SHAPE_ORDER = [West(0), East(1), North(4), South(5), Down(2), Up(3)]
+                    let obs_delay = crate::observer::OBSERVER_PULSE_TICKS - u64::from(self.boundary);
+                    let trace_sched = crate::diagnostics::trace_sched_enabled();
+                    let obs_slots: [(u8, Dir, u8); 6] = [
+                        (sa0, Dir::West, Dir::East as u8 + 1),
+                        (sa1, Dir::East, Dir::West as u8 + 1),
+                        (sa4, Dir::North, Dir::South as u8 + 1),
+                        (sa5, Dir::South, Dir::North as u8 + 1),
+                        (sa2, Dir::Down, Dir::Up as u8 + 1),
+                        (sa3, Dir::Up, Dir::Down as u8 + 1),
+                    ];
+                    for (w, dir, opp_code) in obs_slots {
+                        if w == opp_code {
+                            let target_pos = pos.offset(dir);
+                            if trace_sched {
+                                trace_sched_slow(
+                                    tick,
+                                    target_pos,
+                                    crate::observer::OBSERVER_PULSE_TICKS,
+                                    TickPriority::Normal,
+                                    self.boundary,
+                                );
+                            }
+                            self.ticks
+                                .schedule(target_pos, tick, obs_delay, TickPriority::Normal);
+                        }
+                    }
+                }
+                self.drain = Some(pump);
+                return true;
             }
-            self.drain = Some(pump);
-            return true;
         }
         self.drain = Some(pump);
         false
@@ -936,6 +1748,20 @@ impl<'a> TickCtx<'a> {
 
     #[inline]
     fn try_direct_batch<const SHAPE: bool>(&mut self, pos: Pos) -> bool {
+        let Some((base, row, layer)) = self.world.interior_neighbors_base(pos) else {
+            return false;
+        };
+        self.try_direct_batch_at::<SHAPE>(pos, base, row, layer)
+    }
+
+    #[inline]
+    fn try_direct_batch_at<const SHAPE: bool>(
+        &mut self,
+        pos: Pos,
+        base: usize,
+        row: isize,
+        layer: isize,
+    ) -> bool {
         if !self.updates.is_empty()
             || crate::diagnostics::trace_updates_enabled()
             || crate::diagnostics::trace_notify_enabled()
@@ -945,19 +1771,66 @@ impl<'a> TickCtx<'a> {
         let Some(table) = self.behaviours else {
             return false;
         };
+        let Some(pump_ref) = self.drain.as_ref() else {
+            return false;
+        };
+        if !pump_ref.pending.is_empty() || pump_ref.upd_log.is_some() {
+            return false;
+        }
+        // Ultra-fast zero-active exit: ~90% of piston-moved blocks (slime, honey,
+        // concrete, terracotta, glass) have zero active neighbors in `cell_active`.
+        // Checking `cell_active` directly here avoids `self.drain.take()`,
+        // `notify_batch_at` setup, and returns in 5 L2 loads + 0 calls.
+        let meta_ver = table.chunk_meta_version();
+        if let Some(ca) = self.world.cell_active_slice(meta_ver) {
+            let sh = if SHAPE { 1usize } else { 0usize };
+            #[inline(always)]
+            fn bit1(ca: &[u64], idx: usize, sh: usize) -> u64 {
+                (ca[idx >> 5] >> (((idx & 31) << 1) + sh)) & 1
+            }
+            let lane = base & 31;
+            let we = if lane != 0 && lane != 31 {
+                let w = ca[base >> 5];
+                ((w >> (((lane - 1) << 1) + sh)) | (w >> (((lane + 1) << 1) + sh))) & 1
+            } else {
+                bit1(ca, base.wrapping_add_signed(-1), sh)
+                    | bit1(ca, base.wrapping_add_signed(1), sh)
+            };
+            let any = we
+                | bit1(ca, base.wrapping_add_signed(-layer), sh)
+                | bit1(ca, base.wrapping_add_signed(layer), sh)
+                | bit1(ca, base.wrapping_add_signed(-row), sh)
+                | bit1(ca, base.wrapping_add_signed(row), sh);
+            if any == 0 {
+                return true;
+            }
+        }
+        self.try_direct_batch_at_active::<SHAPE>(table, pos, base, row, layer)
+    }
+
+    #[inline(never)]
+    fn try_direct_batch_at_active<const SHAPE: bool>(
+        &mut self,
+        table: &BehaviourTable,
+        pos: Pos,
+        base: usize,
+        row: isize,
+        layer: isize,
+    ) -> bool {
         let Some(pump) = self.drain.take() else {
             return false;
         };
-        if !pump.pending.is_empty() || pump.upd_log.is_some() {
-            self.drain = Some(pump);
-            return false;
-        }
         let mut cursor = 0u8;
-        let ran = self.notify_batch::<SHAPE>(table, pos, &mut cursor, pump.unknown_seen, None);
-        let Some(_) = ran else {
-            self.drain = Some(pump);
-            return false;
-        };
+        let _ = self.notify_batch_at::<SHAPE>(
+            table,
+            pos,
+            base,
+            row,
+            layer,
+            &mut cursor,
+            pump.unknown_seen,
+            None,
+        );
         if cursor == 6 && self.updates.is_empty() {
             self.drain = Some(pump);
             return true;
@@ -1017,6 +1890,19 @@ impl<'a> TickCtx<'a> {
                     break;
                 };
                 match &mut top.repr {
+                    UpdateEntryRepr::WireNeighbors { pos, packed }
+                        if delivered <= MAX_UPDATE_CASCADE - 42 =>
+                    {
+                        if let Some(n) =
+                            self.notify_wire_neighbors(table, *pos, packed, pump.unknown_seen)
+                        {
+                            delivered += n;
+                            if ((*packed >> 21) & 7) >= 7 {
+                                pump.pending.pop();
+                            }
+                            continue;
+                        }
+                    }
                     UpdateEntryRepr::NeighborsAt { pos, cursor } => {
                         if let Some(n) =
                             self.notify_batch::<false>(table, *pos, cursor, pump.unknown_seen, None)
@@ -1334,9 +2220,10 @@ impl<'a> TickCtx<'a> {
             return;
         }
         trace_write("set(flag3)", pos, self.states, state);
-        let Some(previous) = self.world.swap(pos, state) else {
+        let Some((previous, base, interior)) = self.world.swap_with_index(pos, state) else {
             return;
         };
+        let bounds_gen = self.world.bounds_gen();
         if let Some(log) = self.log.as_deref_mut() {
             log.push(BlockChange {
                 tick: self.tick,
@@ -1365,24 +2252,20 @@ impl<'a> TickCtx<'a> {
                 }
             }
         }
-        // markAndNotifyBlock, flag 3: neighbour updates first, then the shape
-        // pass that observers listen to.
-        //
-        // The neighbour updates are *dispatched* before the shape pass is even
-        // requested. `blockUpdated` goes through `addAndRun`, which runs on the
-        // spot whenever the updater's stack is empty, and only when it returns
-        // does `markAndNotifyBlock` reach `updateNeighbourShapes`. Queueing both
-        // and draining once puts every shape update ahead of anything the
-        // neighbour updates set off — including a piston head forwarding to its
-        // base, which is how this first showed up.
-        //
-        // Nested calls are unaffected: `drain` is a no-op while a drain is
-        // already running, which is exactly what `addAndRun` does.
         let no_indirect = self.behaviours.is_some_and(|t| {
             !t.has_indirect_shapes(previous) && !t.has_indirect_shapes(state)
         });
-        if no_indirect && self.try_direct_set_notify(pos) {
-            return;
+        if no_indirect {
+            let direct_ok = if interior && self.world.bounds_gen() == bounds_gen {
+                let row = self.world.size_x() as isize;
+                let layer = self.world.layer_stride() as isize;
+                self.try_direct_set_notify_at(pos, base, row, layer)
+            } else {
+                self.try_direct_set_notify(pos)
+            };
+            if direct_ok {
+                return;
+            }
         }
         self.update_neighbors_and_drain(pos);
         self.indirect_shapes(pos, previous);
@@ -1497,6 +2380,81 @@ impl<'a> TickCtx<'a> {
         self.indirect_shapes(pos, state);
     }
 
+    /// Fast flag-2 write for a wire power-only change when the interior flat
+    /// index `(base, row, layer)` is already known.
+    #[inline]
+    pub(crate) fn set_wire_power_only_at(
+        &mut self,
+        pos: Pos,
+        base: usize,
+        row: isize,
+        layer: isize,
+        state: StateId,
+        power_crossed: bool,
+        known_no_shape_watcher: bool,
+    ) {
+        if !self.world.in_sim_bounds(pos) {
+            return;
+        }
+        let recording_updates = self
+            .drain
+            .as_ref()
+            .is_some_and(|d| d.upd_log.is_some())
+            || crate::diagnostics::trace_updates_enabled()
+            || crate::diagnostics::trace_notify_enabled();
+        if recording_updates {
+            self.set_shape_only(pos, state);
+            return;
+        }
+        trace_write("set_shape_only", pos, self.states, state);
+        let Some(previous) = self
+            .world
+            .swap_wire_power_at_known(base, pos, state, power_crossed)
+        else {
+            return;
+        };
+        if let Some(log) = self.log.as_deref_mut() {
+            log.push(BlockChange {
+                tick: self.tick,
+                pos,
+                from: previous,
+                to: state,
+            });
+        }
+        if known_no_shape_watcher {
+            return;
+        }
+        if let Some(table) = self.behaviours {
+            let needs_shape = if !table.has_custom
+                && (self
+                    .world
+                    .orth_listener_bits_interior(table.chunk_meta_version(), pos)
+                    & CHUNK_HAS_WIRE_SHAPE_WATCHER)
+                    == 0
+            {
+                false
+            } else {
+                let states = self.world.raw_states();
+                let flags_slice = table.flags_slice();
+                let steps = [-1, 1, -row, row, -layer, layer];
+                steps.into_iter().any(|step| {
+                    let s = states[base.wrapping_add_signed(step)];
+                    s != StateId::AIR
+                        && (flags_slice.get(s.raw() as usize).copied().unwrap_or(0)
+                            & FLAG_SHAPE_WATCHES_WIRE_POWER
+                            != 0)
+                })
+            };
+            if needs_shape {
+                self.update_neighbour_shapes(pos);
+            }
+        } else {
+            self.indirect_shapes(pos, previous);
+            self.update_neighbour_shapes(pos);
+            self.indirect_shapes(pos, state);
+        }
+    }
+
     /// Fast flag-2 write specifically for a wire power-only change (same wire
     /// connection shape). When update recording/tracing is off and none of the
     /// six orthogonal neighbours have a shape handler that can observe a wire's
@@ -1558,6 +2516,71 @@ impl<'a> TickCtx<'a> {
         }
     }
 
+    /// Piston movement write at a known strictly-interior flat `base` index
+    /// (zero `world.index()` and zero `interior_neighbors_base()` recomputation).
+    #[inline]
+    pub(crate) fn set_piston_moved_at<const SHAPES: bool>(
+        &mut self,
+        pos: Pos,
+        base: usize,
+        state: StateId,
+    ) {
+        if !self.world.in_sim_bounds(pos) {
+            return;
+        }
+        trace_write("set_quiet", pos, self.states, state);
+        let Some(previous) = self.world.swap_at_known(base, pos, state) else {
+            return;
+        };
+        let bounds_gen = self.world.bounds_gen();
+        if let Some(log) = self.log.as_deref_mut() {
+            log.push(BlockChange {
+                tick: self.tick,
+                pos,
+                from: previous,
+                to: state,
+            });
+        }
+        // Single flags check: 95%+ of piston-moved cells (air, slime, honey,
+        // concrete, terracotta, glass, moving_piston) are FLAG_INERT and have
+        // no block-entity ticker, no `on_removed`, and no `indirect_shapes`.
+        let both_inert = self.behaviours.is_some_and(|t| {
+            (t.flags_of(previous) & t.flags_of(state) & FLAG_INERT) != 0
+        });
+        if !both_inert {
+            self.reconcile_ticker(pos, previous, state);
+            if let Some(table) = self.behaviours {
+                if table.has_on_removed(previous) && !self.states.same_block(previous, state) {
+                    if let Some(behaviour) = table.get(previous) {
+                        behaviour.on_removed(self, pos);
+                        self.drain();
+                    }
+                }
+            }
+        }
+        if SHAPES {
+            let no_indirect = both_inert
+                || self.behaviours.is_some_and(|t| {
+                    !t.has_indirect_shapes(previous) && !t.has_indirect_shapes(state)
+                });
+            if no_indirect {
+                let direct_ok = if self.world.bounds_gen() == bounds_gen {
+                    let row = self.world.size_x() as isize;
+                    let layer = self.world.layer_stride() as isize;
+                    self.try_direct_batch_at::<true>(pos, base, row, layer)
+                } else {
+                    self.try_direct_batch::<true>(pos)
+                };
+                if direct_ok {
+                    return;
+                }
+            }
+            self.indirect_shapes(pos, previous);
+            self.update_neighbour_shapes(pos);
+            self.indirect_shapes(pos, state);
+        }
+    }
+
     /// Piston movement writes (flags 82/324). `UPDATE_MOVE_BY_PISTON` still
     /// invokes the removed block's callback even without ordinary neighbor
     /// updates. A moved, pulsing observer must withdraw its output here.
@@ -1566,9 +2589,10 @@ impl<'a> TickCtx<'a> {
             return;
         }
         trace_write("set_quiet", pos, self.states, state);
-        let Some(previous) = self.world.swap(pos, state) else {
+        let Some((previous, base, interior)) = self.world.swap_with_index(pos, state) else {
             return;
         };
+        let bounds_gen = self.world.bounds_gen();
         if let Some(log) = self.log.as_deref_mut() {
             log.push(BlockChange {
                 tick: self.tick,
@@ -1590,8 +2614,17 @@ impl<'a> TickCtx<'a> {
             let no_indirect = self.behaviours.is_some_and(|t| {
                 !t.has_indirect_shapes(previous) && !t.has_indirect_shapes(state)
             });
-            if no_indirect && self.try_direct_batch::<true>(pos) {
-                return;
+            if no_indirect {
+                let direct_ok = if interior && self.world.bounds_gen() == bounds_gen {
+                    let row = self.world.size_x() as isize;
+                    let layer = self.world.layer_stride() as isize;
+                    self.try_direct_batch_at::<true>(pos, base, row, layer)
+                } else {
+                    self.try_direct_batch::<true>(pos)
+                };
+                if direct_ok {
+                    return;
+                }
             }
             self.indirect_shapes(pos, previous);
             self.update_neighbour_shapes(pos);
@@ -2202,7 +3235,27 @@ impl BlockBehaviour for Inert {
     }
 }
 
-/// Per-state capability bits stored in [`BehaviourTable::flags`].
+/// Compact 1-byte/StateId neighbor-update action codes (L1-resident).
+const NB_ACT_SKIP: u8 = 0;
+const NB_ACT_WATER: u8 = 1;
+const NB_ACT_WIRE: u8 = 2;
+const NB_ACT_PISTON: u8 = 3;
+const NB_ACT_OTHER: u8 = 4;
+const NB_ACT_UNKNOWN: u8 = 5;
+
+/// Compact 1-byte/StateId shape-update action codes (L1-resident).
+/// `0` = skip, `1..=6` = unpowered vanilla observer watching `Dir as u8 + 1`,
+/// `8` = other shape listener, `9` = unregistered.
+const SHAPE_ACT_SKIP: u8 = 0;
+const SHAPE_ACT_OTHER: u8 = 8;
+const SHAPE_ACT_UNKNOWN: u8 = 9;
+
+/// Chunk-level conservative listener masks (stored in 4-bit nibbles per 4×4×4 subchunk).
+pub(crate) const CHUNK_HAS_NB_LISTENER: u8 = 1 << 0;
+pub(crate) const CHUNK_HAS_SHAPE_LISTENER: u8 = 1 << 1;
+pub(crate) const CHUNK_HAS_WIRE_SHAPE_WATCHER: u8 = 1 << 2;
+const CHUNK_ALL_LISTENERS: u8 =
+    CHUNK_HAS_NB_LISTENER | CHUNK_HAS_SHAPE_LISTENER | CHUNK_HAS_WIRE_SHAPE_WATCHER;
 ///
 /// Any publicly registered custom [`BlockBehaviour`] receives the conservative
 /// full mask so every override executes identically; audited vanilla behaviours
@@ -2354,15 +3407,18 @@ pub struct BehaviourTable {
     /// Compact 2-byte capability mask per `StateId` for L1-cache-resident
     /// pruning of inert/no-op dispatches.
     flags: Vec<u16>,
-    /// Encoded `(facing as u8 + 1) | (powered ? 0x80 : 0)` for vanilla observers, `0` otherwise,
-    /// enabling `notify_batch::<true>` to reject non-watched faces and inline unpowered triggers.
-    obs_watch: Vec<u8>,
+    /// Compact 1-byte/StateId neighbor-update action code (`NB_ACT_*`).
+    nb_action: Vec<u8>,
+    /// Compact 1-byte/StateId shape-update action code (`SHAPE_ACT_*` or `1..=6` unpowered observer).
+    shape_action: Vec<u8>,
     /// Pointer identity (`VanillaRules::power_info_slice().as_ptr() as usize`)
     /// matching `power_emit_mask`, or `0` if no vanilla power rules are installed.
     power_rules_ptr: usize,
-    /// Per-`StateId` byte (`1` if `INFO_POWERED | INFO_LIT_WIRE != 0`, else `0`)
-    /// for maintaining `World`'s 8×8×8 subchunk power-source counts.
-    power_emit_mask: Vec<u8>,
+    /// Monotonic version bumped whenever `entries`/`flags` or `power_emit_mask` change.
+    chunk_meta_version: u64,
+    /// Per-`StateId` packed `u32`: low 16 bits = `power_emit` (`0x0001` non-wire,
+    /// `0x0100` lit wire), bits `16..20` = `CHUNK_HAS_*` listener bits.
+    power_emit_mask: Vec<u32>,
     /// Whether any registered state implements `ticks_as_block_entity`.
     any_tickers: bool,
     /// Whether any registered state implements `on_entity_inside`.
@@ -2382,8 +3438,10 @@ impl BehaviourTable {
             has_custom: false,
             entries: Vec::new(),
             flags: Vec::new(),
-            obs_watch: Vec::new(),
+            nb_action: Vec::new(),
+            shape_action: Vec::new(),
             power_rules_ptr: 0,
+            chunk_meta_version: 1,
             power_emit_mask: Vec::new(),
             any_tickers: false,
             any_entity_inside: false,
@@ -2436,7 +3494,8 @@ impl BehaviourTable {
         if self.entries.len() <= index {
             self.entries.resize_with(index + 1, || None);
             self.flags.resize(index + 1, 0);
-            self.obs_watch.resize(index + 1, 0);
+            self.nb_action.resize(index + 1, NB_ACT_UNKNOWN);
+            self.shape_action.resize(index + 1, SHAPE_ACT_UNKNOWN);
         }
         if flags & FLAG_TICKER != 0 {
             self.any_tickers = true;
@@ -2444,20 +3503,73 @@ impl BehaviourTable {
         if flags & FLAG_HAS_ENTITY_INSIDE != 0 {
             self.any_entity_inside = true;
         }
-        self.obs_watch[index] = match &behaviour {
-            RegisteredBehaviour::VanillaObserver(o) => {
-                (o.facing as u8 + 1) | if o.powered { 0x80 } else { 0 }
-            }
-            _ => 0,
-        };
         let flags = if matches!(&behaviour, RegisteredBehaviour::VanillaPiston(_)) {
             flags | FLAG_VANILLA_PISTON
         } else {
             flags
         };
+        self.nb_action[index] = if flags & (FLAG_INERT | FLAG_NO_NEIGHBOR) != 0 {
+            NB_ACT_SKIP
+        } else if flags & FLAG_PLAIN_WATER != 0 {
+            NB_ACT_WATER
+        } else {
+            match &behaviour {
+                RegisteredBehaviour::VanillaWire(_) => NB_ACT_WIRE,
+                RegisteredBehaviour::VanillaPiston(_) => NB_ACT_PISTON,
+                _ => NB_ACT_OTHER,
+            }
+        };
+        self.shape_action[index] = if flags & (FLAG_INERT | FLAG_NO_SHAPE_UPDATE) != 0 {
+            SHAPE_ACT_SKIP
+        } else {
+            match &behaviour {
+                RegisteredBehaviour::VanillaObserver(o) => {
+                    if o.powered {
+                        SHAPE_ACT_SKIP
+                    } else {
+                        o.facing as u8 + 1
+                    }
+                }
+                _ => SHAPE_ACT_OTHER,
+            }
+        };
         self.entries[index] = Some(behaviour);
         self.flags[index] = flags;
         self.unknown.remove(&state);
+        self.chunk_meta_version = self.chunk_meta_version.wrapping_add(1);
+        if self.power_rules_ptr != 0 {
+            if self.power_emit_mask.len() <= index {
+                self.power_emit_mask
+                    .resize(index + 1, u32::from(CHUNK_ALL_LISTENERS) << 16);
+            }
+            let lbits = Self::listener_bits_for_entry(
+                flags,
+                self.nb_action[index],
+                self.shape_action[index],
+            );
+            let kind_bits = (u32::from(flags & FLAG_PISTON != 0) << 20)
+                | (u32::from(self.nb_action[index] == NB_ACT_WIRE) << 21);
+            self.power_emit_mask[index] =
+                (self.power_emit_mask[index] & 0xFFFF) | (u32::from(lbits) << 16) | kind_bits;
+        }
+    }
+
+    #[inline(always)]
+    fn listener_bits_for_entry(flags: u16, nb_act: u8, shape_act: u8) -> u8 {
+        if flags == 0 {
+            return CHUNK_ALL_LISTENERS;
+        }
+        let mut b = 0u8;
+        if nb_act != NB_ACT_SKIP {
+            b |= CHUNK_HAS_NB_LISTENER;
+        }
+        if shape_act != SHAPE_ACT_SKIP {
+            b |= CHUNK_HAS_SHAPE_LISTENER;
+            if flags & FLAG_SHAPE_WATCHES_WIRE_POWER != 0 {
+                b |= CHUNK_HAS_WIRE_SHAPE_WATCHER;
+            }
+        }
+        b
     }
 
     /// Only the vanilla installer opts into typed dispatch. Public/custom
@@ -2591,13 +3703,42 @@ impl BehaviourTable {
     }
 
     #[inline(always)]
-    pub(crate) fn obs_watch_slice(&self) -> &[u8] {
-        &self.obs_watch
+    pub(crate) fn nb_action_slice(&self) -> &[u8] {
+        &self.nb_action
     }
 
-    pub(crate) fn set_power_emit_mask(&mut self, rules_ptr: usize, mask: Vec<u8>) {
+    #[inline(always)]
+    pub(crate) fn shape_action_slice(&self) -> &[u8] {
+        &self.shape_action
+    }
+
+    pub(crate) fn set_power_emit_mask(&mut self, rules_ptr: usize, mask: Vec<u16>) {
         self.power_rules_ptr = rules_ptr;
-        self.power_emit_mask = mask;
+        let len = mask.len().max(self.flags.len());
+        let mut packed = Vec::with_capacity(len);
+        for raw in 0..len {
+            let p = mask.get(raw).copied().unwrap_or(0);
+            let fl = self.flags.get(raw).copied().unwrap_or(0);
+            let nb_act = self.nb_action.get(raw).copied().unwrap_or(NB_ACT_UNKNOWN);
+            let sh_act = self
+                .shape_action
+                .get(raw)
+                .copied()
+                .unwrap_or(SHAPE_ACT_UNKNOWN);
+            let l = Self::listener_bits_for_entry(fl, nb_act, sh_act);
+            let kind_bits = (u32::from(fl & FLAG_PISTON != 0) << 20)
+                | (u32::from(nb_act == NB_ACT_WIRE) << 21);
+            packed.push(u32::from(p) | (u32::from(l) << 16) | kind_bits);
+        }
+        self.power_emit_mask = packed;
+        self.chunk_meta_version = self.chunk_meta_version.wrapping_add(1);
+    }
+
+    /// Re-sync packed listener bits in `power_emit_mask` after all behaviours
+    /// have been registered (called lazily once per registration batch).
+    #[inline]
+    pub(crate) fn chunk_meta_version(&self) -> u64 {
+        self.chunk_meta_version
     }
 
     #[inline(always)]
@@ -2606,7 +3747,7 @@ impl BehaviourTable {
     }
 
     #[inline(always)]
-    pub(crate) fn power_emit_mask(&self) -> &[u8] {
+    pub(crate) fn power_emit_mask(&self) -> &[u32] {
         &self.power_emit_mask
     }
 
@@ -2775,6 +3916,44 @@ impl BehaviourTable {
     #[inline]
     pub(crate) fn has_on_state_changed(&self, state: StateId) -> bool {
         self.flags_of(state) & FLAG_HAS_ON_STATE_CHANGED != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn dispatch_neighbor_at(
+        &self,
+        state: StateId,
+        ctx: &mut TickCtx<'_>,
+        pos: Pos,
+        from: Dir,
+        world_idx: usize,
+    ) {
+        let Some(entry) = self.entries[state.raw() as usize].as_ref() else {
+            return;
+        };
+        match entry {
+            RegisteredBehaviour::VanillaWire(wire) => {
+                wire.on_neighbor_changed_vanilla_at(ctx, pos, from, world_idx);
+            }
+            RegisteredBehaviour::VanillaPiston(piston) => {
+                piston.on_neighbor_changed_at(ctx, pos, from, world_idx);
+            }
+            RegisteredBehaviour::VanillaRepeater(repeater) => {
+                repeater.on_neighbor_changed(ctx, pos, from);
+            }
+            RegisteredBehaviour::VanillaComparator(comparator) => {
+                comparator.on_neighbor_changed(ctx, pos, from);
+            }
+            RegisteredBehaviour::VanillaTorch(torch) => {
+                torch.on_neighbor_changed(ctx, pos, from);
+            }
+            RegisteredBehaviour::VanillaLamp(lamp) => {
+                lamp.on_neighbor_changed(ctx, pos, from);
+            }
+            RegisteredBehaviour::Dynamic(behaviour) => {
+                behaviour.on_neighbor_changed(ctx, pos, from);
+            }
+            _ => {}
+        }
     }
 
     #[inline]

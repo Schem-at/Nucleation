@@ -168,6 +168,11 @@ impl Plans {
             }
         }
     }
+    #[inline(always)]
+    pub(crate) fn is_active(&self, vol: usize) -> bool {
+        !self.disabled && vol <= MAX_CELLS
+    }
+
     #[inline]
     pub(crate) fn query(
         &mut self,

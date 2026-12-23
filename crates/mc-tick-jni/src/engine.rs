@@ -331,6 +331,11 @@ impl SparseFlushedStates {
     }
 
     #[inline(always)]
+    fn section_ref(&self, cx: i32, cy: i32, cz: i32) -> Option<&[StateId; 4096]> {
+        self.sections.get(&(cx, cy, cz)).map(|b| b.as_ref())
+    }
+
+    #[inline(always)]
     fn has_section_key(&self, sx_i: i32, sy_i: i32, sz_i: i32) -> bool {
         self.sections.contains_key(&(sx_i, sy_i, sz_i))
     }
@@ -492,9 +497,11 @@ pub struct FabricRegionEngine {
     activity_tracker: ActivityTracker,
     /// Sparse shadow of last-observed interior block states when `activity_tracker` is enabled.
     activity_shadow: Option<SparseFlushedStates>,
-    /// Dirty 256-cell pages drained during per-tick activity sampling, retained so
-    /// `drain_block_deltas_into` still visits every touched page losslessly.
-    retained_dirty_pages: HashSet<usize>,
+    /// Flat bitset (1 bit per 256-cell dirty page) retained during per-tick
+    /// activity sampling so `drain_block_deltas_into` visits every touched page
+    /// with O(1) insert and zero hashing/sorting overhead.
+    retained_dirty_pages: Vec<u64>,
+    retained_dirty_any: bool,
     /// Retained `need_full` flag if `drain_dirty_pages` requested a full rescan during sampling.
     retained_need_full: bool,
     /// Reusable scratch buffer for per-tick activity dirty-page scans.
@@ -575,6 +582,8 @@ fn is_map_opaque_block(descriptor: &str) -> bool {
             | "minecraft:wall_torch"
             | "minecraft:soul_torch"
             | "minecraft:soul_wall_torch"
+            | "minecraft:copper_torch"
+            | "minecraft:copper_wall_torch"
             | "minecraft:lever"
             | "minecraft:tripwire"
             | "minecraft:tripwire_hook"
@@ -588,10 +597,28 @@ fn is_map_opaque_block(descriptor: &str) -> bool {
             | "minecraft:ladder"
             | "minecraft:iron_bars"
             | "minecraft:chain"
+            | "minecraft:end_rod"
+            | "minecraft:flower_pot"
+            | "minecraft:nether_portal"
+            | "minecraft:cake"
+            | "minecraft:player_head"
+            | "minecraft:player_wall_head"
+            | "minecraft:skeleton_skull"
+            | "minecraft:skeleton_wall_skull"
+            | "minecraft:wither_skeleton_skull"
+            | "minecraft:wither_skeleton_wall_skull"
+            | "minecraft:zombie_head"
+            | "minecraft:zombie_wall_head"
+            | "minecraft:creeper_head"
+            | "minecraft:creeper_wall_head"
+            | "minecraft:dragon_head"
+            | "minecraft:dragon_wall_head"
+            | "minecraft:piglin_head"
+            | "minecraft:piglin_wall_head"
     ) {
         return false;
     }
-    !name.ends_with("_button")
+    !name.ends_with("_button") && !name.starts_with("minecraft:potted_")
 }
 
 fn classify_probe_signal(descriptor: &str) -> u8 {
@@ -1013,7 +1040,8 @@ impl FabricRegionEngine {
             pending_pulse_release: HashMap::with_hasher(PosBuildHasher),
             activity_tracker: ActivityTracker::new(),
             activity_shadow: None,
-            retained_dirty_pages: HashSet::new(),
+            retained_dirty_pages: Vec::new(),
+            retained_dirty_any: false,
             retained_need_full: false,
             activity_pages_scratch: Vec::new(),
         };
@@ -2097,7 +2125,8 @@ impl FabricRegionEngine {
         self.has_deferred_comp_deltas = true;
         self.flushed_inv_gen = u64::MAX;
         self.has_staged_deltas = false;
-        self.retained_dirty_pages.clear();
+        self.retained_dirty_pages.fill(0);
+        self.retained_dirty_any = false;
         self.retained_need_full = false;
         if self.activity_tracker.is_enabled() {
             self.activity_tracker.clear();
@@ -2534,8 +2563,18 @@ impl FabricRegionEngine {
             })
     }
 
+    /// Update `column_top_y` for `(x, y, z) -> new_state`.
+    /// When the previous top map-opaque block at `old_top == y` becomes
+    /// non-opaque, returns `Some((old_top, next_top))` where `next_top` is the
+    /// newly exposed highest map-opaque `y` below `old_top` (or `-1` if none).
     #[inline]
-    fn update_column_top(&mut self, x: i32, y: i32, z: i32, new_state: StateId) -> Option<i32> {
+    fn update_column_top(
+        &mut self,
+        x: i32,
+        y: i32,
+        z: i32,
+        new_state: StateId,
+    ) -> Option<(i32, i32)> {
         if x < 0 || x >= self.size.0 || z < 0 || z >= self.size.2 {
             return None;
         }
@@ -2549,17 +2588,78 @@ impl FabricRegionEngine {
             None
         } else if y == cur_top {
             let mut next_top = -1i32;
-            for yy in (0..y).rev() {
-                let s = self.sim.world().get(Pos::new(x, yy, z));
-                if self.is_state_map_opaque(s) {
-                    next_top = yy;
-                    break;
+            let world = self.sim.world();
+            let wb = world.bounds();
+            let states = world.states_slice();
+            let (wx, _, wz) = wb.size();
+            let layer = (wx as usize) * (wz as usize);
+            if y > 0 && x >= wb.min.x && x <= wb.max.x && z >= wb.min.z && z <= wb.max.z {
+                let top_y = (y - 1).min(wb.max.y);
+                let bot_y = 0i32.max(wb.min.y);
+                if top_y >= bot_y {
+                    let rx = (x - wb.min.x) as usize;
+                    let rz = (z - wb.min.z) as usize;
+                    let mut idx =
+                        ((top_y - wb.min.y) as usize) * layer + rz * (wx as usize) + rx;
+                    let mut yy = top_y;
+                    loop {
+                        let s = states[idx];
+                        if s != StateId::AIR && self.is_state_map_opaque(s) {
+                            next_top = yy;
+                            break;
+                        }
+                        if yy == bot_y {
+                            break;
+                        }
+                        yy -= 1;
+                        idx -= layer;
+                    }
                 }
             }
             self.column_top_y[col_idx] = next_top;
-            (next_top >= 0).then_some(next_top)
+            Some((cur_top, next_top))
         } else {
             None
+        }
+    }
+
+    /// When `VISUAL_MAP_ONLY` lowers a column's `column_top_y` from `old_top`
+    /// to `next_top`, clear any stale map-opaque blocks still lingering in
+    /// `flushed_states` strictly between `(next_top, old_top)` (e.g. when two
+    /// stacked opaque layers both slid away in one multi-tick batch) and emit
+    /// the newly exposed `next_top` block if its flushed state is stale.
+    #[inline]
+    fn emit_exposed_column_surface(
+        &mut self,
+        x: i32,
+        z: i32,
+        old_top: i32,
+        next_top: i32,
+        out: &mut Vec<i32>,
+    ) {
+        let clear_from = (next_top + 1).max(0);
+        for yy in clear_from..old_top {
+            let flushed = self.flushed_states.get(x, yy, z);
+            if flushed != StateId::AIR && self.is_state_map_opaque(flushed) {
+                let live = self.sim.world().get(Pos::new(x, yy, z));
+                if live != flushed {
+                    self.flushed_states.set(x, yy, z, live);
+                    out.push(x);
+                    out.push(yy);
+                    out.push(z);
+                    out.push(i32::from(live.raw()));
+                }
+            }
+        }
+        if next_top >= 0 {
+            let es = self.sim.world().get(Pos::new(x, next_top, z));
+            if es != self.flushed_states.get(x, next_top, z) {
+                self.flushed_states.set(x, next_top, z, es);
+                out.push(x);
+                out.push(next_top);
+                out.push(z);
+                out.push(i32::from(es.raw()));
+            }
         }
     }
 
@@ -2776,7 +2876,12 @@ impl FabricRegionEngine {
             let w_layer = w_row * (wz_len as usize);
 
             for &page in &pages {
-                self.retained_dirty_pages.insert(page);
+                let word = page >> 6;
+                if word >= self.retained_dirty_pages.len() {
+                    self.retained_dirty_pages.resize(word + 1, 0);
+                }
+                self.retained_dirty_pages[word] |= 1u64 << (page & 63);
+                self.retained_dirty_any = true;
                 let start = page << 8;
                 let end = (start + 256).min(total_states);
                 if start >= end {
@@ -3333,12 +3438,32 @@ impl FabricRegionEngine {
             need_full = true;
             self.retained_need_full = false;
         }
-        if !self.retained_dirty_pages.is_empty() {
-            for p in self.retained_dirty_pages.drain() {
-                pages.push(p);
+        if self.retained_dirty_any {
+            let mut has_new = false;
+            for &p in &pages {
+                let w = p >> 6;
+                if w >= self.retained_dirty_pages.len() {
+                    self.retained_dirty_pages.resize(w + 1, 0);
+                }
+                self.retained_dirty_pages[w] |= 1u64 << (p & 63);
+                has_new = true;
             }
-            pages.sort_unstable();
-            pages.dedup();
+            pages.clear();
+            let _ = has_new;
+            for (wi, word) in self.retained_dirty_pages.iter_mut().enumerate() {
+                let mut w = *word;
+                if w == 0 {
+                    continue;
+                }
+                *word = 0;
+                let base = wi << 6;
+                while w != 0 {
+                    let tz = w.trailing_zeros() as usize;
+                    pages.push(base + tz);
+                    w &= w - 1;
+                }
+            }
+            self.retained_dirty_any = false;
         }
         let track_activity = self.activity_tracker.is_enabled() && !force_full_sync;
         let activity_tick = if track_activity {
@@ -3417,7 +3542,7 @@ impl FabricRegionEngine {
                                         }
                                     }
                                 }
-                                let exposed_y = if (effective_mask & VISUAL_MAP_ONLY) != 0 {
+                                let exposed = if (effective_mask & VISUAL_MAP_ONLY) != 0 {
                                     self.update_column_top(cx, y, z, cur)
                                 } else {
                                     None
@@ -3437,15 +3562,10 @@ impl FabricRegionEngine {
                                     out.push(z);
                                     out.push(i32::from(cur.raw()));
                                 }
-                                if let Some(ey) = exposed_y {
-                                    let es = self.sim.world().get(Pos::new(cx, ey, z));
-                                    if es != self.flushed_states.get(cx, ey, z) {
-                                        self.flushed_states.set(cx, ey, z, es);
-                                        out.push(cx);
-                                        out.push(ey);
-                                        out.push(z);
-                                        out.push(i32::from(es.raw()));
-                                    }
+                                if let Some((old_top, next_top)) = exposed {
+                                    self.emit_exposed_column_surface(
+                                        cx, z, old_top, next_top, out,
+                                    );
                                 }
                             }
                         }
@@ -3454,12 +3574,17 @@ impl FabricRegionEngine {
                 }
             }
         } else if !pages.is_empty() {
-            // O(dirty pages) fast path: only inspect 256-cell pages actually touched!
+            // O(dirty pages) fast path: only inspect 256-cell pages actually touched,
+            // caching the current 16x16x16 flushed section across contiguous X runs (16x
+            // fewer HashMap lookups per dirty page!).
             let total_states = self.sim.world().states_slice().len();
             let w_bounds = self.sim.world().bounds();
             let (wx_len, _, wz_len) = w_bounds.size();
             let w_row = wx_len as usize;
             let w_layer = w_row * (wz_len as usize);
+
+            let mut cached_key = (i32::MIN, i32::MIN, i32::MIN);
+            let mut cached_sec: Option<*const [StateId; 4096]> = None;
 
             for &page in &pages {
                 let start = page << 8;
@@ -3485,7 +3610,21 @@ impl FabricRegionEngine {
                         && z <= sim_max.z
                     {
                         let cur = self.sim.world().states_slice()[wi];
-                        let prev = self.flushed_states.get(x, y, z);
+                        let skey = (x >> 4, y >> 4, z >> 4);
+                        if skey != cached_key {
+                            cached_key = skey;
+                            cached_sec = self
+                                .flushed_states
+                                .section_ref(skey.0, skey.1, skey.2)
+                                .map(|r| r as *const [StateId; 4096]);
+                        }
+                        let prev = match cached_sec {
+                            // Safety: `cached_sec` is invalidated whenever `flushed_states.set` mutates the map.
+                            Some(ptr) => unsafe {
+                                (*ptr)[SparseFlushedStates::local_index(x, y, z)]
+                            },
+                            None => StateId::AIR,
+                        };
                         if cur != prev {
                             record_act(&mut act_bounds, x, y, z, cur, &self.state_is_fluid);
                             if track_activity {
@@ -3497,7 +3636,7 @@ impl FabricRegionEngine {
                                     }
                                 }
                             }
-                            let exposed_y = if (effective_mask & VISUAL_MAP_ONLY) != 0 {
+                            let exposed = if (effective_mask & VISUAL_MAP_ONLY) != 0 {
                                 self.update_column_top(x, y, z, cur)
                             } else {
                                 None
@@ -3505,21 +3644,27 @@ impl FabricRegionEngine {
                             if self.should_skip_visual(x, y, z, prev, cur, effective_mask) {
                                 self.has_deferred_visual_deltas = true;
                             } else {
+                                if !self.all_container_set.is_empty()
+                                    && !self.sim.registry().same_block(cur, prev)
+                                {
+                                    let pos = Pos::new(x, y, z);
+                                    if self.all_container_set.contains(&pos) {
+                                        self.flushed_inventories.remove(&pos);
+                                    }
+                                }
                                 self.flushed_states.set(x, y, z, cur);
+                                // Re-sync cached pointer in case `flushed_states.sections` rehashed.
+                                cached_key = (i32::MIN, i32::MIN, i32::MIN);
+                                cached_sec = None;
                                 out.push(x);
                                 out.push(y);
                                 out.push(z);
                                 out.push(i32::from(cur.raw()));
                             }
-                            if let Some(ey) = exposed_y {
-                                let es = self.sim.world().get(Pos::new(x, ey, z));
-                                if es != self.flushed_states.get(x, ey, z) {
-                                    self.flushed_states.set(x, ey, z, es);
-                                    out.push(x);
-                                    out.push(ey);
-                                    out.push(z);
-                                    out.push(i32::from(es.raw()));
-                                }
+                            if let Some((old_top, next_top)) = exposed {
+                                self.emit_exposed_column_surface(x, z, old_top, next_top, out);
+                                cached_key = (i32::MIN, i32::MIN, i32::MIN);
+                                cached_sec = None;
                             }
                         }
                     }
@@ -6159,6 +6304,105 @@ mod tests {
             flushed_lamp,
             "VISUAL_MAP_ONLY must flush map-opaque surface changes under overhead glass/dust: {deltas:?}"
         );
+    }
+
+    #[test]
+    fn map_opaque_matches_vanilla_map_color_none_blocks() {
+        for transparent in [
+            "minecraft:air",
+            "minecraft:glass",
+            "minecraft:glass_pane",
+            "minecraft:player_head[rotation=0]",
+            "minecraft:player_wall_head[facing=north]",
+            "minecraft:skeleton_skull[rotation=0]",
+            "minecraft:end_rod[facing=up]",
+            "minecraft:flower_pot",
+            "minecraft:potted_oak_sapling",
+            "minecraft:tripwire[attached=false]",
+            "minecraft:barrier",
+            "minecraft:redstone_wire[power=15]",
+            "minecraft:stone_button[powered=true]",
+        ] {
+            assert!(
+                !is_map_opaque_block(transparent),
+                "{transparent} must be MapColor.NONE (non-opaque)"
+            );
+        }
+        for opaque in [
+            "minecraft:white_concrete",
+            "minecraft:slime_block",
+            "minecraft:honey_block",
+            "minecraft:piston_head[facing=up,short=false,type=sticky]",
+            "minecraft:redstone_lamp[lit=true]",
+            "minecraft:stone",
+        ] {
+            assert!(
+                is_map_opaque_block(opaque),
+                "{opaque} must be map-opaque"
+            );
+        }
+    }
+
+    #[test]
+    fn visual_map_only_clears_ghost_intermediate_layer_when_multiple_layers_slide_away() {
+        // Interior column (1, y, 1) with 3 stacked opaque layers (y=1, y=3, y=5)
+        // under glass at y=6. When BOTH y=5 AND y=3 clear to air in one batch
+        // (and y=1 changes color), VISUAL_MAP_ONLY must emit:
+        //   - (1, 5, 1) -> AIR (old top)
+        //   - (1, 3, 1) -> AIR (intermediate ghost layer cleared!)
+        //   - (1, 1, 1) -> red_concrete (newly exposed lower surface)
+        let snap = RegionSnapshot {
+            origin: Pos::new(0, 0, 0),
+            size: (3, 8, 3),
+            data_version: 5023,
+            palette: vec![
+                "minecraft:air".into(),
+                "minecraft:white_concrete".into(),
+                "minecraft:blue_concrete".into(),
+                "minecraft:red_concrete".into(),
+                "minecraft:glass".into(),
+            ],
+            blocks: vec![
+                (Pos::new(1, 1, 1), 2), // bottom layer: blue_concrete
+                (Pos::new(1, 3, 1), 1), // middle layer: white_concrete
+                (Pos::new(1, 5, 1), 1), // top layer: white_concrete
+                (Pos::new(1, 6, 1), 4), // overhead glass (MapColor.NONE)
+            ],
+            block_entities: Vec::new(),
+            comparator_outputs: Vec::new(),
+            containers: Vec::new(),
+            pending_ticks: Vec::new(),
+            entities: Vec::new(),
+        };
+        let mut engine = FabricRegionEngine::from_snapshot(snap).expect("bind");
+        engine.set_visual_skip_mask(VISUAL_MAP_ONLY);
+        assert_eq!(engine.column_top_y[4], 5);
+
+        // Mutate directly inside the simulation world before draining (simulating
+        // a multi-tick piston batch where both y=5 and y=3 slide away and y=1 updates).
+        let red_id = engine
+            .sim
+            .registry()
+            .get("minecraft:red_concrete")
+            .expect("red_concrete interned");
+        engine.sim.world_mut().set(Pos::new(1, 1, 1), red_id);
+        engine.sim.world_mut().set(Pos::new(1, 3, 1), StateId::AIR);
+        engine.sim.world_mut().set(Pos::new(1, 5, 1), StateId::AIR);
+
+        let deltas = engine.drain_block_deltas();
+        let chunks = deltas.as_chunks::<4>().0;
+        let has_y5_air = chunks.iter().any(|c| c[0] == 1 && c[1] == 5 && c[2] == 1 && c[3] == 0);
+        let has_y3_air = chunks.iter().any(|c| c[0] == 1 && c[1] == 3 && c[2] == 1 && c[3] == 0);
+        let has_y1_red = chunks
+            .iter()
+            .any(|c| c[0] == 1 && c[1] == 1 && c[2] == 1 && c[3] == i32::from(red_id.raw()));
+        assert!(has_y5_air, "must clear old top y=5 to AIR: {deltas:?}");
+        assert!(has_y3_air, "must clear ghost intermediate layer y=3 to AIR: {deltas:?}");
+        assert!(has_y1_red, "must expose updated lower layer y=1 red_concrete: {deltas:?}");
+        assert_eq!(engine.column_top_y[4], 1);
+        assert_eq!(engine.flushed_states.get(1, 5, 1), StateId::AIR);
+        assert_eq!(engine.flushed_states.get(1, 3, 1), StateId::AIR);
+        assert_eq!(engine.flushed_states.get(1, 1, 1), red_id);
     }
 
     #[test]

@@ -18,7 +18,8 @@
     "G4mespeedPacketMixin",
     "G4mespeedOutboundMixin",
     "TickCommandMixin",
-    "CommandsPerformMixin"
+    "CommandsPerformMixin",
+    "MapItemUpdateMixin"
   ],
   "injectors": {
     "defaultRequire": 1

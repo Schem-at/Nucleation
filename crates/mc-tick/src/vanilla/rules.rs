@@ -526,94 +526,23 @@ impl VanillaRules {
         if !self.power_info.is_empty() {
             let pinfo = self.power_info_slice();
             let rules_ptr = pinfo.as_ptr() as usize;
-            if world.no_power_near_interior(rules_ptr, pos, 2) {
-                return Some(0);
-            }
             let base = reader.base;
             if let Some(cached) = world.memo_block_signal_get(rules_ptr, base) {
                 return Some(cached);
             }
-            let mut best = 0u8;
-            let mut saw_comparator = false;
-            let states = reader.states;
-            let row = reader.row;
-            let layer = reader.layer;
-            let steps: [(Dir, isize, u32); 6] = [
-                (Dir::Down, -layer, 2),
-                (Dir::Up, layer, 1),
-                (Dir::North, -row, 4),
-                (Dir::South, row, 3),
-                (Dir::West, -1, 6),
-                (Dir::East, 1, 5),
-            ];
-            let mut m = dir_mask & 0x3F;
-            while m != 0 {
-                let fi = m.trailing_zeros() as usize;
-                m &= m - 1;
-                let (dir, step, toward_code) = steps[fi];
-                let n_idx = base.wrapping_add_signed(step);
-                let state = states[n_idx];
-                let info = pinfo.get(state.raw() as usize).copied().unwrap_or(0);
-                if info & (INFO_POWERED | INFO_CONDUCTOR) == 0 {
-                    continue;
-                }
-                let mut signal = if info & INFO_POWERED != 0 {
-                    let only = (info >> SHIFT_EMIT_ONLY) & 7;
-                    let except = (info >> SHIFT_EMIT_EXCEPT) & 7;
-                    if (only == 0 || only == toward_code) && (except == 0 || except != toward_code)
-                    {
-                        if info & INFO_COMPARATOR != 0 {
-                            saw_comparator = true;
-                            outs.get(&pos.offset(dir)).copied().unwrap_or(0)
-                        } else {
-                            ((info >> SHIFT_LEVEL) & 15) as u8
-                        }
-                    } else {
-                        0
-                    }
-                } else {
-                    0
-                };
-                if signal < 15 && (info & INFO_CONDUCTOR != 0) {
-                    for &(sdir, sstep, st_code) in &steps {
-                        let source = states[n_idx.wrapping_add_signed(sstep)];
-                        let sinfo = pinfo.get(source.raw() as usize).copied().unwrap_or(0);
-                        if sinfo & INFO_STRONG_POWERED == 0 {
-                            continue;
-                        }
-                        if ((sinfo >> SHIFT_STRONG_INTO) & 7) == st_code {
-                            let only = (sinfo >> SHIFT_EMIT_ONLY) & 7;
-                            let except = (sinfo >> SHIFT_EMIT_EXCEPT) & 7;
-                            if (only == 0 || only == st_code) && (except == 0 || except != st_code)
-                            {
-                                let emitted = if sinfo & INFO_COMPARATOR != 0 {
-                                    saw_comparator = true;
-                                    outs.get(&pos.offset(dir).offset(sdir))
-                                        .copied()
-                                        .unwrap_or(0)
-                                } else {
-                                    ((sinfo >> SHIFT_LEVEL) & 15) as u8
-                                };
-                                if emitted > signal {
-                                    signal = emitted;
-                                    if signal == 15 {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if signal > best {
-                    best = signal;
-                    if best == 15 {
-                        break;
-                    }
-                }
+            if world.no_non_wire_power_near_interior(rules_ptr, pos) {
+                return Some(0);
             }
-            if !saw_comparator && best <= 15 {
-                world.memo_block_signal_put(rules_ptr, base, best);
-            }
+            let (best, _) = self.block_signal_scan_interior(
+                outs,
+                pinfo,
+                pos,
+                reader.states,
+                base,
+                reader.row,
+                reader.layer,
+                dir_mask,
+            );
             return Some(best);
         }
         let mut best = 0u8;
@@ -646,6 +575,463 @@ impl VanillaRules {
             if best == 15 { break; }
         }
         Some(best)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn block_signal_scan_interior(
+        &self,
+        outs: &crate::behaviour::ComparatorOutputs,
+        pinfo: &[u32],
+        pos: Pos,
+        states: &[StateId],
+        base: usize,
+        row: isize,
+        layer: isize,
+        dir_mask: u8,
+    ) -> (u8, bool) {
+        let mut best = 0u8;
+        let mut saw_comparator = false;
+        let steps: [(Dir, isize, u32); 6] = [
+            (Dir::Down, -layer, 2),
+            (Dir::Up, layer, 1),
+            (Dir::North, -row, 4),
+            (Dir::South, row, 3),
+            (Dir::West, -1, 6),
+            (Dir::East, 1, 5),
+        ];
+        let mut m = dir_mask & 0x3F;
+        while m != 0 {
+            let fi = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let (dir, step, toward_code) = steps[fi];
+            let n_idx = base.wrapping_add_signed(step);
+            let state = states[n_idx];
+            if state == StateId::AIR {
+                continue;
+            }
+            let info = pinfo.get(state.raw() as usize).copied().unwrap_or(0);
+            if info & (INFO_POWERED | INFO_CONDUCTOR) == 0 {
+                continue;
+            }
+            let mut signal = if info & INFO_POWERED != 0 {
+                let only = (info >> SHIFT_EMIT_ONLY) & 7;
+                let except = (info >> SHIFT_EMIT_EXCEPT) & 7;
+                if (only == 0 || only == toward_code) && (except == 0 || except != toward_code) {
+                    if info & INFO_COMPARATOR != 0 {
+                        saw_comparator = true;
+                        outs.get(&pos.offset(dir)).copied().unwrap_or(0)
+                    } else {
+                        ((info >> SHIFT_LEVEL) & 15) as u8
+                    }
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            if signal < 15 && (info & INFO_CONDUCTOR != 0) {
+                // Straight-line 6-neighbor bitwise OR fast-exit: skips full check
+                // whenever no strong-powered block touches this conductor.
+                let s0 = pinfo
+                    .get(states[n_idx.wrapping_add_signed(-layer)].raw() as usize)
+                    .copied()
+                    .unwrap_or(0);
+                let s1 = pinfo
+                    .get(states[n_idx.wrapping_add_signed(layer)].raw() as usize)
+                    .copied()
+                    .unwrap_or(0);
+                let s2 = pinfo
+                    .get(states[n_idx.wrapping_add_signed(-row)].raw() as usize)
+                    .copied()
+                    .unwrap_or(0);
+                let s3 = pinfo
+                    .get(states[n_idx.wrapping_add_signed(row)].raw() as usize)
+                    .copied()
+                    .unwrap_or(0);
+                let s4 = pinfo
+                    .get(states[n_idx.wrapping_add_signed(-1)].raw() as usize)
+                    .copied()
+                    .unwrap_or(0);
+                let s5 = pinfo
+                    .get(states[n_idx.wrapping_add_signed(1)].raw() as usize)
+                    .copied()
+                    .unwrap_or(0);
+                if (s0 | s1 | s2 | s3 | s4 | s5) & INFO_STRONG_POWERED != 0 {
+                    let sinfos = [s0, s1, s2, s3, s4, s5];
+                    for (si, &(sdir, _, st_code)) in steps.iter().enumerate() {
+                        let sinfo = sinfos[si];
+                        if sinfo & INFO_STRONG_POWERED == 0 {
+                            continue;
+                        }
+                        if ((sinfo >> SHIFT_STRONG_INTO) & 7) == st_code {
+                            let only = (sinfo >> SHIFT_EMIT_ONLY) & 7;
+                            let except = (sinfo >> SHIFT_EMIT_EXCEPT) & 7;
+                            if (only == 0 || only == st_code) && (except == 0 || except != st_code)
+                            {
+                                let emitted = if sinfo & INFO_COMPARATOR != 0 {
+                                    saw_comparator = true;
+                                    outs.get(&pos.offset(dir).offset(sdir))
+                                        .copied()
+                                        .unwrap_or(0)
+                                } else {
+                                    ((sinfo >> SHIFT_LEVEL) & 15) as u8
+                                };
+                                if emitted > signal {
+                                    signal = emitted;
+                                    if signal == 15 {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if signal > best {
+                best = signal;
+                if best == 15 {
+                    break;
+                }
+            }
+        }
+        (best, saw_comparator)
+    }
+
+    /// Compute `(incoming_signal, 12bit_wire_mask)` from `reader` in one pass.
+    /// Bit `0..4`: `[North, South, West, East]`,
+    /// Bit `4..8`: `[North+Up, South+Up, West+Up, East+Up]`,
+    /// Bit `8..12`: `[North+Down, South+Down, West+Down, East+Down]`.
+    #[inline(always)]
+    fn incoming_signal_and_mask_from_reader(
+        pinfo: &[u32],
+        states: &[StateId],
+        base: usize,
+        row: isize,
+        layer: isize,
+    ) -> (u8, u16) {
+        let up_state = states[base.wrapping_add_signed(layer)];
+        let covered = up_state != StateId::AIR
+            && (pinfo.get(up_state.raw() as usize).copied().unwrap_or(0) & INFO_CONDUCTOR != 0);
+        let mut best = 0u8;
+        let mut mask = 0u16;
+        let hsteps = [-row, row, -1, 1];
+        for (i, &step) in hsteps.iter().enumerate() {
+            let side_idx = base.wrapping_add_signed(step);
+            let side_state = states[side_idx];
+            if side_state == StateId::AIR {
+                let down_state = states[side_idx.wrapping_add_signed(-layer)];
+                if down_state != StateId::AIR {
+                    let dinfo = pinfo.get(down_state.raw() as usize).copied().unwrap_or(0);
+                    if dinfo & INFO_WIRE != 0 {
+                        mask |= 1u16 << (i + 8);
+                        let lvl = ((dinfo >> SHIFT_LEVEL) & 15) as u8;
+                        if lvl > best {
+                            best = lvl;
+                        }
+                    }
+                }
+                continue;
+            }
+            let sinfo = pinfo.get(side_state.raw() as usize).copied().unwrap_or(0);
+            if sinfo & INFO_WIRE != 0 {
+                mask |= 1u16 << i;
+                let lvl = ((sinfo >> SHIFT_LEVEL) & 15) as u8;
+                if lvl > best {
+                    best = lvl;
+                }
+            }
+            if sinfo & INFO_CONDUCTOR != 0 {
+                if !covered {
+                    let up_diag = states[side_idx.wrapping_add_signed(layer)];
+                    if up_diag != StateId::AIR {
+                        let uinfo = pinfo.get(up_diag.raw() as usize).copied().unwrap_or(0);
+                        if uinfo & INFO_WIRE != 0 {
+                            mask |= 1u16 << (i + 4);
+                            let lvl = ((uinfo >> SHIFT_LEVEL) & 15) as u8;
+                            if lvl > best {
+                                best = lvl;
+                            }
+                        }
+                    }
+                }
+            } else {
+                let down_diag = states[side_idx.wrapping_add_signed(-layer)];
+                if down_diag != StateId::AIR {
+                    let dinfo = pinfo.get(down_diag.raw() as usize).copied().unwrap_or(0);
+                    if dinfo & INFO_WIRE != 0 {
+                        mask |= 1u16 << (i + 8);
+                        let lvl = ((dinfo >> SHIFT_LEVEL) & 15) as u8;
+                        if lvl > best {
+                            best = lvl;
+                        }
+                    }
+                }
+            }
+        }
+        (best.saturating_sub(1), mask)
+    }
+
+    #[inline(always)]
+    fn incoming_signal_from_mask(
+        pinfo: &[u32],
+        states: &[StateId],
+        base: usize,
+        row: isize,
+        layer: isize,
+        mut mask: u16,
+    ) -> u8 {
+        if mask == 0 {
+            return 0;
+        }
+        let mut best = 0u8;
+        // Fast path for horizontal-only dust runs (~90% of wire cells): avoids
+        // eagerly computing 8 unused vertical offsets and jump-table dispatch.
+        if (mask & 0x0FF0) == 0 {
+            #[inline(always)]
+            fn check_lvl(pinfo: &[u32], states: &[StateId], idx: usize, best: &mut u8) -> bool {
+                let st = states[idx];
+                let lvl = ((pinfo[st.raw() as usize] >> SHIFT_LEVEL) & 15) as u8;
+                if lvl > *best {
+                    *best = lvl;
+                    if lvl == 15 {
+                        return true;
+                    }
+                }
+                false
+            }
+            if (mask & 1) != 0 && check_lvl(pinfo, states, base.wrapping_add_signed(-row), &mut best) {
+                return 14;
+            }
+            if (mask & 2) != 0 && check_lvl(pinfo, states, base.wrapping_add_signed(row), &mut best) {
+                return 14;
+            }
+            if (mask & 4) != 0 && check_lvl(pinfo, states, base.wrapping_add_signed(-1), &mut best) {
+                return 14;
+            }
+            if (mask & 8) != 0 && check_lvl(pinfo, states, base.wrapping_add_signed(1), &mut best) {
+                return 14;
+            }
+            return best.saturating_sub(1);
+        }
+        while mask != 0 {
+            let k = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let off = match k {
+                0 => -row,
+                1 => row,
+                2 => -1,
+                3 => 1,
+                4 => -row + layer,
+                5 => row + layer,
+                6 => -1 + layer,
+                7 => 1 + layer,
+                8 => -row - layer,
+                9 => row - layer,
+                10 => -1 - layer,
+                _ => 1 - layer,
+            };
+            let st = states[base.wrapping_add_signed(off)];
+            let lvl = ((pinfo[st.raw() as usize] >> SHIFT_LEVEL) & 15) as u8;
+            if lvl > best {
+                best = lvl;
+                if best == 15 {
+                    return 14;
+                }
+            }
+        }
+        best.saturating_sub(1)
+    }
+
+    /// Fused interior vanilla wire target evaluation (`max(block_signal, incoming_signal)`)
+    /// when `world_idx` is already known: checks the `non_wire_gen`-stamped L1
+    /// `memo_wire_plan` BEFORE calling `local_reader(pos)`, avoiding coordinate
+    /// math on ~85% of cascade hits. Also returns `has_shape_watcher` cached in
+    /// bit 47 of the same slot so `set_wire_power_only_at` skips chunk/neighbor
+    /// shape-watcher checks on 99%+ of wire writes.
+    #[inline]
+    pub(crate) fn wire_target_interior_at(
+        &self,
+        world: &World,
+        outs: &crate::behaviour::ComparatorOutputs,
+        behaviours: Option<&crate::behaviour::BehaviourTable>,
+        pos: Pos,
+        current: u8,
+        world_idx: usize,
+    ) -> Option<(u8, usize, isize, isize, bool)> {
+        if self.power_info.is_empty() {
+            return None;
+        }
+        let pinfo = self.power_info_slice();
+        let rules_ptr = pinfo.as_ptr() as usize;
+        if world_idx != usize::MAX {
+            if let Some((blk, wire_mask, has_watcher)) =
+                world.memo_wire_plan_get(rules_ptr, world_idx)
+            {
+                let row = world.size_x() as isize;
+                let layer = world.layer_stride() as isize;
+                if blk == 15 || wire_mask == 0 {
+                    return Some((blk, world_idx, row, layer, has_watcher));
+                }
+                let inc = Self::incoming_signal_from_mask(
+                    pinfo,
+                    world.raw_states(),
+                    world_idx,
+                    row,
+                    layer,
+                    wire_mask,
+                );
+                return Some((blk.max(inc), world_idx, row, layer, has_watcher));
+            }
+        }
+        self.wire_target_interior_miss(world, outs, behaviours, pos, current)
+    }
+
+    /// Outlined cache-miss path for `wire_target_interior_at` to keep the hot
+    /// vanilla wire callback tiny in I-cache.
+    #[inline(never)]
+    fn wire_target_interior_miss(
+        &self,
+        world: &World,
+        outs: &crate::behaviour::ComparatorOutputs,
+        behaviours: Option<&crate::behaviour::BehaviourTable>,
+        pos: Pos,
+        current: u8,
+    ) -> Option<(u8, usize, isize, isize, bool)> {
+        self.wire_target_interior(world, outs, behaviours, pos, current)
+    }
+
+    /// Compute whether any of the 6 orthogonal neighbors of interior `base`
+    /// watches wire power shape updates.
+    #[inline]
+    fn compute_wire_shape_watcher(
+        world: &World,
+        behaviours: Option<&crate::behaviour::BehaviourTable>,
+        pos: Pos,
+        states: &[StateId],
+        base: usize,
+        row: isize,
+        layer: isize,
+    ) -> bool {
+        let Some(table) = behaviours else {
+            return true;
+        };
+        if !table.has_custom
+            && (world.orth_listener_bits_interior(table.chunk_meta_version(), pos)
+                & crate::behaviour::CHUNK_HAS_WIRE_SHAPE_WATCHER)
+                == 0
+        {
+            return false;
+        }
+        let flags_slice = table.flags_slice();
+        let steps = [-1, 1, -row, row, -layer, layer];
+        steps.into_iter().any(|step| {
+            let s = states[base.wrapping_add_signed(step)];
+            s != StateId::AIR
+                && (flags_slice.get(s.raw() as usize).copied().unwrap_or(0)
+                    & crate::behaviour::FLAG_SHAPE_WATCHES_WIRE_POWER
+                    != 0)
+        })
+    }
+
+    /// Fused interior vanilla wire target evaluation (`max(block_signal, incoming_signal)`)
+    /// sharing a single `local_reader(pos)`, `non_wire_gen`-stamped L1 `(block_signal, wire_mask)`
+    /// cache, and split non-wire/lit-wire chunk counts.
+    #[inline]
+    pub(crate) fn wire_target_interior(
+        &self,
+        world: &World,
+        outs: &crate::behaviour::ComparatorOutputs,
+        behaviours: Option<&crate::behaviour::BehaviourTable>,
+        pos: Pos,
+        current: u8,
+    ) -> Option<(u8, usize, isize, isize, bool)> {
+        if self.power_info.is_empty() {
+            return None;
+        }
+        let reader = world.local_reader(pos)?;
+        let pinfo = self.power_info_slice();
+        let rules_ptr = pinfo.as_ptr() as usize;
+        let base = reader.base;
+        let row = reader.row;
+        let layer = reader.layer;
+        if let Some((blk, wire_mask, has_watcher)) = world.memo_wire_plan_get(rules_ptr, base) {
+            if blk == 15 || wire_mask == 0 {
+                return Some((blk, base, row, layer, has_watcher));
+            }
+            let inc =
+                Self::incoming_signal_from_mask(pinfo, reader.states, base, row, layer, wire_mask);
+            return Some((blk.max(inc), base, row, layer, has_watcher));
+        }
+        let (has_non_wire, has_lit_wire) = if current == 0 {
+            world.power_presence_near_interior(rules_ptr, pos)
+        } else {
+            // `current > 0` guarantees this wire itself is lit in its 4x4x4 chunk.
+            (!world.no_non_wire_power_near_interior(rules_ptr, pos), true)
+        };
+        let (blk, saw_comparator) = if !has_non_wire {
+            (0u8, false)
+        } else {
+            self.block_signal_scan_interior(
+                outs,
+                pinfo,
+                pos,
+                reader.states,
+                base,
+                row,
+                layer,
+                0x3F,
+            )
+        };
+        if blk == 15 {
+            let has_watcher =
+                Self::compute_wire_shape_watcher(world, behaviours, pos, reader.states, base, row, layer);
+            if !saw_comparator {
+                world.memo_wire_plan_put(rules_ptr, base, 15, 0, has_watcher);
+            }
+            return Some((15, base, row, layer, has_watcher));
+        }
+        if !has_lit_wire && blk == 0 {
+            // Completely dark neighborhood; avoid scanning 9 neighbors just to build
+            // wire_mask for a cell that may never light up.
+            return Some((0, base, row, layer, true));
+        }
+        let (inc, wire_mask) =
+            Self::incoming_signal_and_mask_from_reader(pinfo, reader.states, base, row, layer);
+        let has_watcher = if !saw_comparator && blk <= 15 {
+            let hw = Self::compute_wire_shape_watcher(
+                world,
+                behaviours,
+                pos,
+                reader.states,
+                base,
+                row,
+                layer,
+            );
+            world.memo_wire_plan_put(rules_ptr, base, blk, wire_mask, hw);
+            hw
+        } else {
+            true
+        };
+        Some((blk.max(inc), base, row, layer, has_watcher))
+    }
+
+    /// Look up the wire state matching `state`'s connection shape with `power`
+    /// without re-reading the world.
+    #[inline(always)]
+    pub(crate) fn wire_with_power_state(&self, state: StateId, power: u8) -> Option<StateId> {
+        if power > 15 || self.wire_shape_code.is_empty() {
+            return None;
+        }
+        let code = *self.wire_shape_code.get(state.raw() as usize)?;
+        if code < 81 {
+            self.wire_shapes
+                .get(usize::from(power) * 81 + usize::from(code))
+                .copied()
+                .flatten()
+        } else {
+            None
+        }
     }
 
     /// Why `pos` does or does not power `toward` — a diagnostic for tracing a
@@ -1427,9 +1813,12 @@ impl VanillaRules {
         false
     }
 
+    /// Check whether a conductor at `cell_idx` receives strong power or lit wire
+    /// from any of its 6 neighbors (given preloaded `[Down, Up, N, S, W, E]` info
+    /// values; pass `u32::MAX` for any slot not yet loaded).
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn piston_conductor_powers(
+    fn piston_conductor_powers_preloaded(
         &self,
         pinfo: &[u32],
         world: &World,
@@ -1440,36 +1829,23 @@ impl VanillaRules {
         origin_pos: Pos,
         dir_from_origin: Dir,
         skip_sidx: usize,
+        pre: [u32; 6],
         saw_comparator: &mut bool,
     ) -> bool {
-        // Straight-line 6-neighbor bitwise OR fast exit: ~98% of solid conductors
-        // (slime, stone, terracotta, honey) touch no strong source or lit wire.
-        // A piston never sets INFO_STRONG_POWERED or INFO_LIT_WIRE, so including
-        // `skip_sidx` in this fast rejection is 100% sound.
-        let i0 = pinfo
-            .get(states[cell_idx.wrapping_add_signed(steps[0].1)].raw() as usize)
-            .copied()
-            .unwrap_or(0);
-        let i1 = pinfo
-            .get(states[cell_idx.wrapping_add_signed(steps[1].1)].raw() as usize)
-            .copied()
-            .unwrap_or(0);
-        let i2 = pinfo
-            .get(states[cell_idx.wrapping_add_signed(steps[2].1)].raw() as usize)
-            .copied()
-            .unwrap_or(0);
-        let i3 = pinfo
-            .get(states[cell_idx.wrapping_add_signed(steps[3].1)].raw() as usize)
-            .copied()
-            .unwrap_or(0);
-        let i4 = pinfo
-            .get(states[cell_idx.wrapping_add_signed(steps[4].1)].raw() as usize)
-            .copied()
-            .unwrap_or(0);
-        let i5 = pinfo
-            .get(states[cell_idx.wrapping_add_signed(steps[5].1)].raw() as usize)
-            .copied()
-            .unwrap_or(0);
+        #[inline(always)]
+        fn resolve(pinfo: &[u32], states: &[StateId], idx: usize, v: u32) -> u32 {
+            if v != u32::MAX {
+                v
+            } else {
+                pinfo.get(states[idx].raw() as usize).copied().unwrap_or(0)
+            }
+        }
+        let i0 = resolve(pinfo, states, cell_idx.wrapping_add_signed(steps[0].1), pre[0]);
+        let i1 = resolve(pinfo, states, cell_idx.wrapping_add_signed(steps[1].1), pre[1]);
+        let i2 = resolve(pinfo, states, cell_idx.wrapping_add_signed(steps[2].1), pre[2]);
+        let i3 = resolve(pinfo, states, cell_idx.wrapping_add_signed(steps[3].1), pre[3]);
+        let i4 = resolve(pinfo, states, cell_idx.wrapping_add_signed(steps[4].1), pre[4]);
+        let i5 = resolve(pinfo, states, cell_idx.wrapping_add_signed(steps[5].1), pre[5]);
         if (i0 | i1 | i2 | i3 | i4 | i5) & (INFO_STRONG_POWERED | INFO_LIT_WIRE) == 0 {
             return false;
         }
@@ -1518,6 +1894,36 @@ impl VanillaRules {
             }
         }
         false
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn piston_conductor_powers(
+        &self,
+        pinfo: &[u32],
+        world: &World,
+        outs: &crate::behaviour::ComparatorOutputs,
+        states: &[StateId],
+        steps: &[(Dir, isize, Dir, u32); 6],
+        cell_idx: usize,
+        origin_pos: Pos,
+        dir_from_origin: Dir,
+        skip_sidx: usize,
+        saw_comparator: &mut bool,
+    ) -> bool {
+        self.piston_conductor_powers_preloaded(
+            pinfo,
+            world,
+            outs,
+            states,
+            steps,
+            cell_idx,
+            origin_pos,
+            dir_from_origin,
+            skip_sidx,
+            [u32::MAX; 6],
+            saw_comparator,
+        )
     }
 }
 
@@ -1792,10 +2198,14 @@ impl PowerSource for VanillaRules {
             if let Some(reader) = world.piston_reader(pos) {
                 let pinfo = self.power_info_slice();
                 let rules_ptr = pinfo.as_ptr() as usize;
+                let base = reader.base;
+                if let Some(cached) = world.memo_piston_get(rules_ptr, base, facing) {
+                    return cached;
+                }
                 if world.no_power_near_interior(rules_ptr, pos, 3) {
+                    world.memo_piston_put(rules_ptr, base, facing, false);
                     return false;
                 }
-                let base = reader.base;
                 let states = reader.states;
                 let row = reader.row;
                 let layer = reader.layer;
@@ -1803,12 +2213,12 @@ impl PowerSource for VanillaRules {
 
                 #[inline(always)]
                 fn load_info(pinfo: &[u32], states: &[StateId], idx: usize) -> u32 {
-                    pinfo.get(states[idx].raw() as usize).copied().unwrap_or(0)
+                    pinfo
+                        .get(states[idx].raw() as usize)
+                        .copied()
+                        .unwrap_or(0)
                 }
 
-                // Load all 6 direct neighbors (masking out `facing` with 0) and
-                // all 5 QC neighbors above in straight-line code before touching
-                // any atomic memo slot or branches.
                 let skip_idx = match facing {
                     Dir::Down => 0usize,
                     Dir::Up => 1,
@@ -1817,7 +2227,7 @@ impl PowerSource for VanillaRules {
                     Dir::West => 4,
                     Dir::East => 5,
                 };
-                let mut di = [
+                let di_raw = [
                     load_info(pinfo, states, base.wrapping_add_signed(-layer)),
                     load_info(pinfo, states, up_base),
                     load_info(pinfo, states, base.wrapping_add_signed(-row)),
@@ -1825,6 +2235,7 @@ impl PowerSource for VanillaRules {
                     load_info(pinfo, states, base.wrapping_add_signed(-1)),
                     load_info(pinfo, states, base.wrapping_add_signed(1)),
                 ];
+                let mut di = di_raw;
                 di[skip_idx] = 0;
                 let qi = [
                     load_info(pinfo, states, up_base.wrapping_add_signed(layer)),
@@ -1836,6 +2247,7 @@ impl PowerSource for VanillaRules {
                 let or_all = di[0] | di[1] | di[2] | di[3] | di[4] | di[5]
                     | qi[0] | qi[1] | qi[2] | qi[3] | qi[4];
                 if or_all & (INFO_POWERED | INFO_LIT_WIRE | INFO_CONDUCTOR) == 0 {
+                    world.memo_piston_put(rules_ptr, base, facing, false);
                     return false;
                 }
                 let steps: [(Dir, isize, Dir, u32); 6] = [
@@ -1862,6 +2274,9 @@ impl PowerSource for VanillaRules {
                                 toward_code,
                                 &mut saw_comparator,
                             ) {
+                                if !saw_comparator {
+                                    world.memo_piston_put(rules_ptr, base, facing, true);
+                                }
                                 return true;
                             }
                         }
@@ -1879,22 +2294,95 @@ impl PowerSource for VanillaRules {
                                 toward_code,
                                 &mut saw_comparator,
                             ) {
+                                if !saw_comparator {
+                                    world.memo_piston_put(rules_ptr, base, facing, true);
+                                }
                                 return true;
                             }
                         }
                     }
                 }
                 if or_all & INFO_CONDUCTOR == 0 {
+                    if !saw_comparator {
+                        world.memo_piston_put(rules_ptr, base, facing, false);
+                    }
                     return false;
-                }
-                if let Some(cached) = world.memo_piston_get(rules_ptr, base, facing) {
-                    return cached;
                 }
                 const OPP_IDX: [usize; 6] = [1, 0, 3, 2, 5, 4];
                 for (i, &info) in di.iter().enumerate() {
                     if info & INFO_CONDUCTOR != 0 {
+                        // `i == 1` is `up_pos`, whose 5 non-Down neighbors are
+                        // already loaded in `qi[0..5]`: skip reloading them!
+                        if i == 1 {
+                            if (qi[0] | qi[1] | qi[2] | qi[3] | qi[4])
+                                & (INFO_STRONG_POWERED | INFO_LIT_WIRE)
+                                == 0
+                            {
+                                continue;
+                            }
+                            for (qidx, &sinfo) in qi.iter().enumerate() {
+                                if sinfo & (INFO_STRONG_POWERED | INFO_LIT_WIRE) == 0 {
+                                    continue;
+                                }
+                                let (sdir, _, st, st_code) = steps[qidx + 1];
+                                if (sinfo & INFO_STRONG_POWERED != 0)
+                                    && (((sinfo >> SHIFT_STRONG_INTO) & 7) == st_code)
+                                {
+                                    let only = (sinfo >> SHIFT_EMIT_ONLY) & 7;
+                                    let except = (sinfo >> SHIFT_EMIT_EXCEPT) & 7;
+                                    if (only == 0 || only == st_code)
+                                        && (except == 0 || except != st_code)
+                                    {
+                                        if sinfo & INFO_COMPARATOR != 0 {
+                                            saw_comparator = true;
+                                            if outs
+                                                .get(&up_pos.offset(sdir))
+                                                .copied()
+                                                .unwrap_or(0)
+                                                > 0
+                                            {
+                                                return true;
+                                            }
+                                        } else {
+                                            if !saw_comparator {
+                                                world.memo_piston_put(rules_ptr, base, facing, true);
+                                            }
+                                            return true;
+                                        }
+                                    }
+                                }
+                                if sinfo & INFO_LIT_WIRE != 0 {
+                                    let wire_powers = match st {
+                                        Dir::Down => true,
+                                        Dir::Up => false,
+                                        side => crate::wire::connects_toward_fast(
+                                            self,
+                                            world,
+                                            up_pos.offset(sdir),
+                                            sinfo & INFO_WIRE_CONNECTED != 0,
+                                            side,
+                                        ),
+                                    };
+                                    if wire_powers {
+                                        if !saw_comparator {
+                                            world.memo_piston_put(rules_ptr, base, facing, true);
+                                        }
+                                        return true;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         let (dir, step, _, _) = steps[i];
-                        if self.piston_conductor_powers(
+                        let opp_i = OPP_IDX[i];
+                        let mut pre = [u32::MAX; 6];
+                        // `pos` itself is the piston base (never emits strong power/lit wire).
+                        pre[opp_i] = 0;
+                        // For horizontal neighbors `i in 2..6`, their `Up` cell is `qi[i - 1]`.
+                        if i >= 2 {
+                            pre[1] = qi[i - 1];
+                        }
+                        if self.piston_conductor_powers_preloaded(
                             pinfo,
                             world,
                             outs,
@@ -1903,7 +2391,8 @@ impl PowerSource for VanillaRules {
                             base.wrapping_add_signed(step),
                             pos,
                             dir,
-                            OPP_IDX[i],
+                            opp_i,
+                            pre,
                             &mut saw_comparator,
                         ) {
                             if !saw_comparator {
@@ -1916,7 +2405,14 @@ impl PowerSource for VanillaRules {
                 for (i, &info) in qi.iter().enumerate() {
                     if info & INFO_CONDUCTOR != 0 {
                         let (dir, step, _, _) = steps[i + 1];
-                        if self.piston_conductor_powers(
+                        let mut pre = [u32::MAX; 6];
+                        // Opposite face is `up_pos` (`di_raw[1]`).
+                        pre[OPP_IDX[i + 1]] = di_raw[1];
+                        // For horizontal QC neighbors `i in 1..5`, their `Down` cell is `di_raw[i + 1]`.
+                        if i >= 1 {
+                            pre[0] = di_raw[i + 1];
+                        }
+                        if self.piston_conductor_powers_preloaded(
                             pinfo,
                             world,
                             outs,
@@ -1926,6 +2422,7 @@ impl PowerSource for VanillaRules {
                             up_pos,
                             dir,
                             usize::MAX,
+                            pre,
                             &mut saw_comparator,
                         ) {
                             if !saw_comparator {
@@ -1960,16 +2457,23 @@ impl PowerSource for VanillaRules {
             if let Some(reader) = world.local_reader(pos) {
                 let pinfo = self.power_info_slice();
                 let rules_ptr = pinfo.as_ptr() as usize;
+                let base = reader.base;
+                if let Some(cached) = world.memo_neighbor_signal_get(rules_ptr, base) {
+                    return cached;
+                }
                 if world.no_power_near_interior(rules_ptr, pos, 2) {
+                    world.memo_neighbor_signal_put(rules_ptr, base, false);
                     return false;
                 }
-                let base = reader.base;
                 let states = reader.states;
                 let row = reader.row;
                 let layer = reader.layer;
                 #[inline(always)]
                 fn load_info(pinfo: &[u32], states: &[StateId], idx: usize) -> u32 {
-                    pinfo.get(states[idx].raw() as usize).copied().unwrap_or(0)
+                    pinfo
+                        .get(states[idx].raw() as usize)
+                        .copied()
+                        .unwrap_or(0)
                 }
                 let di = [
                     load_info(pinfo, states, base.wrapping_add_signed(-layer)),
@@ -1981,6 +2485,7 @@ impl PowerSource for VanillaRules {
                 ];
                 let or_all = di[0] | di[1] | di[2] | di[3] | di[4] | di[5];
                 if or_all & (INFO_POWERED | INFO_LIT_WIRE | INFO_CONDUCTOR) == 0 {
+                    world.memo_neighbor_signal_put(rules_ptr, base, false);
                     return false;
                 }
                 let steps: [(Dir, isize, Dir, u32); 6] = [
@@ -2006,16 +2511,19 @@ impl PowerSource for VanillaRules {
                                 toward_code,
                                 &mut saw_comparator,
                             ) {
+                                if !saw_comparator {
+                                    world.memo_neighbor_signal_put(rules_ptr, base, true);
+                                }
                                 return true;
                             }
                         }
                     }
                 }
                 if or_all & INFO_CONDUCTOR == 0 {
+                    if !saw_comparator {
+                        world.memo_neighbor_signal_put(rules_ptr, base, false);
+                    }
                     return false;
-                }
-                if let Some(cached) = world.memo_neighbor_signal_get(rules_ptr, base) {
-                    return cached;
                 }
                 const OPP_IDX: [usize; 6] = [1, 0, 3, 2, 5, 4];
                 let self_info = load_info(pinfo, states, base);
