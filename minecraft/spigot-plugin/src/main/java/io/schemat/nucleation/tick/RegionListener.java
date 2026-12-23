@@ -252,13 +252,44 @@ final class RegionListener implements Listener {
         ItemMeta meta = hand.getItemMeta();
         if (meta != null && meta.getPersistentDataContainer().has(plugin.getProbeWandKey(), PersistentDataType.BYTE)) {
             e.setCancelled(true);
+            if (!p.hasPermission(NucleationPermissions.DEBUG) && !p.hasPermission(NucleationPermissions.ADMIN)) {
+                p.spigot().sendMessage(ChatMessageType.ACTION_BAR,
+                        new TextComponent(ChatColor.RED + "✖ Missing permission: " + NucleationPermissions.DEBUG));
+                return;
+            }
             SpigotRegionEngine r = SpigotRegionManager.findContaining(b.getWorld(), b.getX(), b.getY(), b.getZ());
             if (r == null) {
                 p.spigot().sendMessage(ChatMessageType.ACTION_BAR,
                         new TextComponent(ChatColor.YELLOW + "⚡ Block is outside any bound Nucleation region"));
                 return;
             }
+            String plotDeny = PlotSquaredHook.checkRegionControl(p, r, plugin.getPluginConfig());
+            if (plotDeny != null) {
+                p.spigot().sendMessage(ChatMessageType.ACTION_BAR, new TextComponent(ChatColor.RED + "✖ " + plotDeny));
+                return;
+            }
             int existing = r.findProbeChannelAt(b.getX(), b.getY(), b.getZ());
+            if (p.isSneaking()) {
+                int ch = existing;
+                if (ch <= 0) {
+                    String label = ProbeScopeModel.abbreviateBlockName(b.getType().getKey().getKey());
+                    ch = r.addProbe(b.getWorld(), b.getX(), b.getY(), b.getZ(), label);
+                }
+                if (r.isBreakpointArmed() && r.getBreakpointChannel() == ch) {
+                    r.clearBreakpoint(b.getWorld());
+                    p.playSound(b.getLocation(), Sound.UI_BUTTON_CLICK, 0.5f, 0.75f);
+                    p.spigot().sendMessage(ChatMessageType.ACTION_BAR,
+                            new TextComponent(ChatColor.YELLOW + "🎯 Breakpoint disarmed on CH" + ch));
+                } else {
+                    String sum = r.armBreakpoint(b.getWorld(), ch, ProbeScopeModel.MODE_RISING, 0);
+                    SpigotRegionManager.saveRegions(plugin);
+                    p.playSound(b.getLocation(), Sound.BLOCK_AMETHYST_BLOCK_CHIME, 0.7f, 1.35f);
+                    p.spigot().sendMessage(ChatMessageType.ACTION_BAR,
+                            new TextComponent(ChatColor.GOLD + "" + ChatColor.BOLD + "🎯 Breakpoint ARMED · "
+                                    + sum + " (" + r.getProbeLabel(ch) + ")"));
+                }
+                return;
+            }
             if (existing > 0) {
                 r.removeProbe(b.getWorld(), existing);
                 SpigotRegionManager.saveRegions(plugin);
@@ -266,7 +297,7 @@ final class RegionListener implements Listener {
                 p.spigot().sendMessage(ChatMessageType.ACTION_BAR,
                         new TextComponent(ChatColor.RED + "⚡ Detached probe CH" + existing));
             } else {
-                String label = SpigotCommand.abbreviateBlockName(b.getType().getKey().getKey());
+                String label = ProbeScopeModel.abbreviateBlockName(b.getType().getKey().getKey());
                 int ch = r.addProbe(b.getWorld(), b.getX(), b.getY(), b.getZ(), label);
                 SpigotRegionManager.saveRegions(plugin);
                 p.playSound(b.getLocation(), Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 0.5f, 1.4f);

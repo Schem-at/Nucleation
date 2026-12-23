@@ -505,7 +505,10 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
             r2.append(" ").append(btn(r.isScopeVisible() ? "Scope:on" : "Scope",
                     r.isScopeVisible() ? "/nuc scope off " + n : "/nuc scope " + n, "Toggle 64t oscilloscope",
                     r.isScopeVisible() ? ChatColor.GREEN : ChatColor.AQUA));
-            r2.append(" ").append(btn("HUD", "/nuc hud", "Toggle ActionBar HUD", ChatColor.YELLOW));
+            r2.append(" ").append(btn(r.isBreakpointArmed() ? "🎯 " + r.getBreakpointSummary() : "Break",
+                    "/nuc break " + n, "Hardware breakpoint panel",
+                    r.isBreakpointArmed() ? ChatColor.GOLD : ChatColor.YELLOW));
+            r2.append(" ").append(btn("HUD", "/nuc hud", "Toggle composable HUD", ChatColor.YELLOW));
             if (SpigotRegionManager.all().size() > 1) {
                 r2.append(" ").append(btn("All (" + SpigotRegionManager.all().size() + ")", "/nuc list", "Show all bound regions", ChatColor.GRAY));
             }
@@ -932,7 +935,21 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
                 wand.setItemMeta(meta);
             }
             p.getInventory().addItem(wand);
-            s.sendMessage(ChatColor.AQUA + "[Nucleation] Given Probe Wand! Right-click any block in a region to attach/detach probes.");
+            s.sendMessage(ChatColor.AQUA + "⚡ Probe Wand ready — Right-click: attach/detach probe · Sneak+Right-click: arm breakpoint");
+            return true;
+        }
+        if ("rename".equals(sub)) {
+            if (args.length < 4) { s.sendMessage(ChatColor.RED + "Usage: /nuc probe rename <channel> <label> [region]"); return true; }
+            int ch = Integer.parseInt(args[2]);
+            String label = args[3];
+            SpigotRegionEngine r = resolve(s, arg(args, 4));
+            if (r == null) { s.sendMessage(ChatColor.RED + "✖ No matching region found."); return true; }
+            if (r.renameProbe(r.getWorld(), ch, label)) {
+                SpigotRegionManager.saveRegions(plugin);
+                s.sendMessage(ChatColor.AQUA + "⚡ " + ChatColor.WHITE + r.getName() + ChatColor.GRAY + " · Renamed CH" + ch + " → " + label);
+            } else {
+                s.sendMessage(ChatColor.RED + "✖ No probe CH" + ch + " on '" + r.getName() + "'.");
+            }
             return true;
         }
         if ("bus".equals(sub)) {
@@ -1043,60 +1060,112 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
         ChatColor cc = SpigotProbeScopeOverlay.channelChatColor(chId);
         if (s instanceof Player p) {
             String n = r.getName();
-            ComponentBuilder cb = new ComponentBuilder("⚡ ").color(ChatColor.AQUA)
+            ComponentBuilder cb = new ComponentBuilder("⚡ ").color(ChatColor.AQUA).bold(true)
+                    .append(n).color(ChatColor.WHITE).bold(true)
+                    .append(" · ").color(ChatColor.DARK_GRAY).bold(false)
                     .append("CH" + chId + " " + label).color(cc).bold(true)
-                    .append(" attached at " + x + "," + y + "," + z + " on '" + n + "'  ").color(ChatColor.GRAY).bold(false)
-                    .append(btn("Scope", "/nuc scope " + n, "Place floating oscilloscope", ChatColor.AQUA))
+                    .append(" attached @ " + x + "," + y + "," + z + "  ").color(ChatColor.GRAY).bold(false)
+                    .append(btn("🎯 Break", "/nuc break " + chId + " rising " + n, "Arm rising-edge breakpoint on CH" + chId, ChatColor.GOLD))
                     .append(" ")
-                    .append(btn("Trig", "/nuc scope trigger " + chId + " single " + n, "Single-shot trigger on CH" + chId, ChatColor.YELLOW))
+                    .append(btn("Scope", "/nuc scope " + n, "Place floating 3D Logic Analyzer", ChatColor.AQUA))
                     .append(" ")
                     .append(btn("List", "/nuc probe list " + n, "Show multimeter table", ChatColor.GREEN));
             p.spigot().sendMessage(cb.create());
         } else {
-            s.sendMessage("⚡ CH" + chId + " " + label + " attached at " + x + "," + y + "," + z + " on '" + r.getName() + "'");
+            s.sendMessage("⚡ " + r.getName() + " · CH" + chId + " " + label + " attached @ " + x + "," + y + "," + z);
         }
         return true;
     }
 
     private boolean probeList(CommandSender s, String name) {
         SpigotRegionEngine r = resolve(s, name);
-        if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+        if (r == null) { s.sendMessage(ChatColor.RED + "✖ No matching region found."); return true; }
         int[] packed = r.fetchProbesPacked();
-        int count = packed.length >= SpigotProbeScopeOverlay.PACKED_HEADER_LEN ? packed[0] : 0;
-        if (count == 0) {
-            s.sendMessage(ChatColor.YELLOW + "[Nucleation] No probes on '" + r.getName() + "'. Look at a block and run /nuc probe.");
+        ProbeScopeModel.FrameSnapshot frame = ProbeScopeModel.decode(packed);
+        String n = r.getName();
+        if (frame.count() <= 0) {
+            if (s instanceof Player p) {
+                ComponentBuilder empty = new ComponentBuilder("⚡ ").color(ChatColor.AQUA).bold(true)
+                        .append(n).color(ChatColor.WHITE).bold(true)
+                        .append(" · No probes attached  ").color(ChatColor.GRAY).bold(false)
+                        .append(btn("+ Probe", "/nuc probe", "Attach probe to looked-at block", ChatColor.AQUA))
+                        .append(" ")
+                        .append(btn("Wand", "/nuc probe wand", "Right-click: probe · Sneak+click: breakpoint", ChatColor.YELLOW));
+                p.spigot().sendMessage(empty.create());
+            } else {
+                s.sendMessage(ChatColor.GRAY + "⚡ " + n + " · No probes attached.");
+            }
             return true;
         }
-        int trigCh = packed[1], trigFlags = packed[3];
-        boolean armed = (trigFlags & 1) != 0, single = (trigFlags & 2) != 0, frozen = (trigFlags & 4) != 0;
-        String trigLabel = trigCh == 0 ? "Free"
-                : "CH" + trigCh + (frozen ? " (FROZEN)" : (armed ? (single ? " (SINGLE)" : " (ARMED)") : " (HOLD)"));
-        s.sendMessage(ChatColor.AQUA + "" + ChatColor.BOLD + "⚡ Probes on " + ChatColor.WHITE + ChatColor.BOLD + r.getName()
-                + ChatColor.GRAY + " (" + count + " ch • Trigger: " + trigLabel + ")");
+
+        String badge = frame.modeBadge(
+                r.getBreakpointChannel(), r.isBreakpointArmed(), r.getBreakpointMode(), r.getBreakpointThreshold());
+        if (s instanceof Player p) {
+            ComponentBuilder hdr = new ComponentBuilder("⚡ ").color(ChatColor.AQUA).bold(true)
+                    .append(n).color(ChatColor.WHITE).bold(true)
+                    .append(" · Probes (" + frame.count() + ") ").color(ChatColor.GRAY).bold(false)
+                    .append(badge + "  ").color(r.isBreakpointArmed() ? ChatColor.GOLD : ChatColor.AQUA).bold(true)
+                    .append(btn(r.isScopeVisible() ? "Scope:ON" : "Scope",
+                            r.isScopeVisible() ? "/nuc scope off " + n : "/nuc scope " + n,
+                            "Toggle 3D Logic Analyzer", r.isScopeVisible() ? ChatColor.GREEN : ChatColor.AQUA))
+                    .append(" ")
+                    .append(btn("Break", "/nuc break " + n, "Open breakpoint panel", ChatColor.GOLD))
+                    .append(" ")
+                    .append(btn("VCD", "/nuc scope export " + n, "Export 64-tick VCD trace", ChatColor.LIGHT_PURPLE))
+                    .append(" ")
+                    .append(btn("Clear", "/nuc probe clear " + n, "Remove all probes", ChatColor.RED));
+            p.spigot().sendMessage(hdr.create());
+        } else {
+            s.sendMessage("⚡ " + n + " · Probes (" + frame.count() + ") " + badge);
+        }
 
         int ox = r.getBox().minX(), oy = r.getBox().minY(), oz = r.getBox().minZ();
-        final String sparks = "▁▂▃▄▅▆▇█";
-        for (int i = 0; i < count; i++) {
-            int base = SpigotProbeScopeOverlay.PACKED_HEADER_LEN + i * SpigotProbeScopeOverlay.PACKED_CHANNEL_STRIDE;
-            if (base + SpigotProbeScopeOverlay.PACKED_CHANNEL_STRIDE > packed.length) break;
-            int chId = packed[base];
-            int wx = ox + packed[base + 1], wy = oy + packed[base + 2], wz = oz + packed[base + 3];
-            int cur = packed[base + 4], edges = packed[base + 7], period = packed[base + 8], pulse = packed[base + 9], dutyX10 = packed[base + 10];
-            StringBuilder spark = new StringBuilder(16);
-            int end = base + SpigotProbeScopeOverlay.PACKED_CHANNEL_STRIDE;
-            for (int k = end - 16; k < end; k++) {
-                int v = Math.max(0, Math.min(15, packed[k]));
-                spark.append(sparks.charAt((v * 7) / 15));
-            }
-            String freq = period > 0 ? String.format(Locale.ROOT, "%.1fHz", 20.0 / period)
-                    : (edges > 0 ? edges + "↑" : "DC");
+        for (ProbeScopeModel.ChannelSnapshot ch : frame.channels()) {
+            int chId = ch.channelId();
+            int wx = ox + ch.relX(), wy = oy + ch.relY(), wz = oz + ch.relZ();
+            String label = r.getProbeLabel(chId);
             ChatColor cc = SpigotProbeScopeOverlay.channelChatColor(chId);
-            s.sendMessage(cc + "" + ChatColor.BOLD + String.format(Locale.ROOT, "  CH%-2d ", chId)
-                    + ChatColor.WHITE + String.format(Locale.ROOT, "%-10s ", r.getProbeLabel(chId))
-                    + (cur > 0 ? ChatColor.GREEN : ChatColor.DARK_GRAY) + ChatColor.BOLD + String.format(Locale.ROOT, "val=%2d ", cur)
-                    + cc + spark
-                    + ChatColor.GRAY + String.format(Locale.ROOT, " %s pw=%dt %.0f%% (%d,%d,%d)",
-                    freq, pulse, dutyX10 / 10.0, wx, wy, wz));
+            boolean isBrk = r.getBreakpointChannel() == chId && (r.isBreakpointArmed() || r.isBreakpointHit());
+            List<ProbeScopeModel.WaveRun> runs = ProbeScopeModel.buildWaveRuns(
+                    packed, ch.sampleBase(), -1, ProbeScopeModel.SCOPE_COLUMNS - 16, 16, false);
+            ChatColor deltaCol = switch (ch.deltaKind()) {
+                case 0 -> ChatColor.YELLOW;
+                case 1 -> ChatColor.GREEN;
+                case 2 -> ChatColor.AQUA;
+                default -> ChatColor.DARK_GRAY;
+            };
+            if (s instanceof Player p) {
+                String hover = String.format(Locale.ROOT,
+                        "CH%d · %s\nPos: (%d, %d, %d)\nSignal: %d · %s · Δt %s\nEdges: %d · Duty: %.0f%%",
+                        chId, label, wx, wy, wz, ch.current(), ch.metricLabel(), ch.deltaLabel(), ch.edges(), ch.dutyX10() / 10.0);
+                ComponentBuilder row = new ComponentBuilder("  ")
+                        .append(isBrk ? "🎯 " : "● ").color(isBrk ? ChatColor.GOLD : cc).bold(true);
+                TextComponent namePart = new TextComponent(String.format(Locale.ROOT, "CH%-2d %-9s ", chId, ProbeScopeModel.truncate(label, 9)));
+                namePart.setColor(ChatColor.WHITE);
+                namePart.setClickEvent(new ClickEvent(ClickEvent.Action.SUGGEST_COMMAND, "/nuc probe rename " + chId + " "));
+                namePart.setHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT, new Text(hover)));
+                row.append(namePart)
+                        .append(String.format(Locale.ROOT, "%2d ", ch.current()))
+                        .color(ch.current() > 0 ? ChatColor.GREEN : ChatColor.DARK_GRAY).bold(true);
+                for (ProbeScopeModel.WaveRun run : runs) {
+                    row.append(run.glyphs()).color(run.kind() == 1 ? cc : ChatColor.DARK_GRAY).bold(false);
+                }
+                row.append(" " + ch.deltaLabel()).color(deltaCol).bold(true)
+                        .append(" " + ch.metricLabel() + " ").color(ChatColor.GRAY).bold(false)
+                        .append(btn("🎯", isBrk ? "/nuc break clear " + n : "/nuc break " + chId + " rising " + n,
+                                isBrk ? "Disarm breakpoint" : "Arm rising-edge breakpoint on CH" + chId,
+                                isBrk ? ChatColor.GOLD : ChatColor.YELLOW))
+                        .append(" ")
+                        .append(btn("Trig", "/nuc scope trigger " + chId + " single " + n, "Single-shot scope trigger on CH" + chId, ChatColor.AQUA))
+                        .append(" ")
+                        .append(btn("×", "/nuc probe remove " + chId + " " + n, "Remove CH" + chId, ChatColor.RED));
+                p.spigot().sendMessage(row.create());
+            } else {
+                StringBuilder wave = new StringBuilder(16);
+                for (ProbeScopeModel.WaveRun run : runs) wave.append(run.glyphs());
+                s.sendMessage(String.format(Locale.ROOT, "  CH%-2d %-9s %2d %s %s %s (%d,%d,%d)",
+                        chId, label, ch.current(), wave, ch.deltaLabel(), ch.metricLabel(), wx, wy, wz));
+            }
         }
         return true;
     }
@@ -1139,7 +1208,6 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
                 s.sendMessage(ChatColor.AQUA + "[Nucleation] Scope on '" + r.getName() + "' set to Free-Run.");
                 return true;
             }
-            int ch = Integer.parseInt(args[2]);
             int mode = 0, thr = 0, idx = 3;
             if (idx < args.length) {
                 String tok = args[idx].toLowerCase(Locale.ROOT);
@@ -1152,17 +1220,13 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
             boolean single = idx < args.length && "single".equalsIgnoreCase(args[idx]);
             if (single) idx++;
             SpigotRegionEngine r = resolve(s, arg(args, idx));
-            if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+            if (r == null) { s.sendMessage(ChatColor.RED + "✖ No matching region found."); return true; }
+            int ch = r.resolveProbeChannel(args[2]);
+            if (ch <= 0) { s.sendMessage(ChatColor.RED + "✖ No probe '" + args[2] + "' on '" + r.getName() + "'."); return true; }
             r.setProbeTriggerEx(r.getWorld(), ch, mode, thr, single);
-            String mDesc = switch (mode) {
-                case 1 -> "falling-edge";
-                case 2 -> "analog > " + thr;
-                case 3 -> "analog < " + thr;
-                case 4 -> "analog == " + thr;
-                default -> "rising-edge";
-            };
-            s.sendMessage(ChatColor.GREEN + "[Nucleation] Scope on '" + r.getName() + "' armed for "
-                    + (single ? "single-shot " : "auto ") + mDesc + " trigger on CH" + ch + ".");
+            String mDesc = ProbeScopeModel.formatConditionWord(mode, thr);
+            s.sendMessage(ChatColor.GREEN + "⚡ " + r.getName() + " · Trigger armed: "
+                    + (single ? "single-shot " : "auto ") + mDesc + " on CH" + ch + " (" + r.getProbeLabel(ch) + ")");
             return true;
         }
         if (args.length >= 5 && isLong(args[1])) {
@@ -1470,16 +1534,7 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
     }
 
     static String abbreviateBlockName(String key) {
-        return switch (key) {
-            case "redstone_wire" -> "wire";
-            case "redstone_torch", "redstone_wall_torch" -> "torch";
-            case "redstone_lamp" -> "lamp";
-            case "sticky_piston" -> "spiston";
-            case "comparator" -> "comp";
-            case "repeater" -> "rep";
-            case "observer" -> "obs";
-            default -> key.length() > 12 ? key.substring(0, 12) : key;
-        };
+        return ProbeScopeModel.abbreviateBlockName(key);
     }
 
     private boolean cmdTps(CommandSender s, String[] args) {
@@ -1510,35 +1565,146 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
         return true;
     }
 
+    private void sendBreakpointPanel(CommandSender s, SpigotRegionEngine r) {
+        String n = r.getName();
+        if (r.isBreakpointArmed()) {
+            String lbl = r.getProbeLabel(r.getBreakpointChannel());
+            if (s instanceof Player p) {
+                ComponentBuilder cb = new ComponentBuilder("⚡ ").color(ChatColor.AQUA).bold(true)
+                        .append(n).color(ChatColor.WHITE).bold(true)
+                        .append(" · 🎯 ARMED ").color(ChatColor.GOLD).bold(true)
+                        .append(r.getBreakpointSummary() + " (" + lbl + ")  ").color(ChatColor.WHITE).bold(false)
+                        .append(btn("Scope", "/nuc scope " + n, "Show 3D Logic Analyzer", ChatColor.AQUA))
+                        .append(" ")
+                        .append(btn("✕ Disarm", "/nuc break clear " + n, "Disarm breakpoint", ChatColor.RED));
+                p.spigot().sendMessage(cb.create());
+            } else {
+                s.sendMessage("⚡ " + n + " · 🎯 ARMED " + r.getBreakpointSummary() + " (" + lbl + ")");
+            }
+            return;
+        }
+        if (r.isBreakpointHit()) {
+            String lbl = r.getProbeLabel(r.getBreakpointChannel());
+            if (s instanceof Player p) {
+                ComponentBuilder cb = new ComponentBuilder("⚡ ").color(ChatColor.AQUA).bold(true)
+                        .append(n).color(ChatColor.WHITE).bold(true)
+                        .append(" · 🎯 HIT ").color(ChatColor.YELLOW).bold(true)
+                        .append(r.getBreakpointSummary() + " (" + lbl + ") @ #" + r.getLastStats().totalTicks() + "  ").color(ChatColor.GRAY).bold(false)
+                        .append(btn("◀ -1t", "/nuc back 1 " + n, "Scrub back 1 tick", ChatColor.AQUA))
+                        .append(" ")
+                        .append(btn("◀ -5t", "/nuc back 5 " + n, "Scrub back 5 ticks", ChatColor.AQUA))
+                        .append(" ")
+                        .append(btn("▶ +1t", "/nuc step 1 " + n, "Step forward 1 tick", ChatColor.GREEN))
+                        .append(" ")
+                        .append(btn("▶ Resume", "/nuc resume " + n, "Resume running", ChatColor.GREEN))
+                        .append(" ")
+                        .append(btn("🎯 Re-arm", "/nuc break arm " + n, "Re-arm breakpoint & resume", ChatColor.GOLD))
+                        .append(" ")
+                        .append(btn("✕ Clear", "/nuc break clear " + n, "Clear breakpoint", ChatColor.RED));
+                p.spigot().sendMessage(cb.create());
+            } else {
+                s.sendMessage("⚡ " + n + " · 🎯 HIT " + r.getBreakpointSummary() + " @ #" + r.getLastStats().totalTicks());
+            }
+            return;
+        }
+
+        ProbeScopeModel.FrameSnapshot frame = ProbeScopeModel.decode(r.fetchProbesPacked());
+        if (s instanceof Player p) {
+            ComponentBuilder hdr = new ComponentBuilder("⚡ ").color(ChatColor.AQUA).bold(true)
+                    .append(n).color(ChatColor.WHITE).bold(true)
+                    .append(" · Breakpoints").color(ChatColor.WHITE).bold(true)
+                    .append(" · idle  ").color(ChatColor.GRAY).bold(false)
+                    .append(btn("🎯 Break Here", "/nuc break here", "Auto-probe & arm rising-edge breakpoint on looked-at block", ChatColor.GOLD))
+                    .append(" ")
+                    .append(btn("Wand", "/nuc probe wand", "Right-click: probe · Sneak+click: breakpoint", ChatColor.AQUA));
+            p.spigot().sendMessage(hdr.create());
+            if (frame.count() <= 0) {
+                s.sendMessage(ChatColor.GRAY + "  Attach a probe first, or look at a block and click [🎯 Break Here].");
+                return;
+            }
+            ComponentBuilder pick = new ComponentBuilder("  Arm: ").color(ChatColor.DARK_GRAY);
+            int shown = Math.min(frame.channels().size(), 6);
+            for (int i = 0; i < shown; i++) {
+                ProbeScopeModel.ChannelSnapshot ch = frame.channels().get(i);
+                String lbl = ProbeScopeModel.truncate(r.getProbeLabel(ch.channelId()), 7);
+                if (i > 0) pick.append(" ");
+                pick.append(btn("CH" + ch.channelId() + " " + lbl + " ↑",
+                        "/nuc break " + ch.channelId() + " rising " + n,
+                        "Pause on rising edge of CH" + ch.channelId() + " (" + lbl + ")", ChatColor.YELLOW));
+            }
+            p.spigot().sendMessage(pick.create());
+        } else {
+            s.sendMessage("⚡ " + n + " · Breakpoints idle (" + frame.count() + " probe(s)). Use /nuc break <ch|label> [rising|falling|gt|lt|eq]");
+        }
+    }
+
     private boolean cmdBreak(CommandSender s, String[] args) {
         if (args.length == 1) {
             SpigotRegionEngine r = resolve(s, null);
-            if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
-            s.sendMessage(ChatColor.GOLD + "⚡ " + r.getName() + " · "
-                    + (r.isBreakpointArmed()
-                            ? ("Breakpoint ARMED on " + r.getBreakpointSummary())
-                            : "No breakpoint armed — use /nuc break <ch> [rising|falling|gt|lt|eq]"));
+            if (r == null) { s.sendMessage(ChatColor.RED + "✖ No matching region found."); return true; }
+            sendBreakpointPanel(s, r);
             return true;
         }
         String a1 = args[1].toLowerCase(Locale.ROOT);
         if ("arm".equals(a1)) {
             SpigotRegionEngine r = resolve(s, arg(args, 2));
-            if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+            if (r == null) { s.sendMessage(ChatColor.RED + "✖ No matching region found."); return true; }
             if (!r.rearmBreakpoint(r.getWorld())) {
-                s.sendMessage(ChatColor.RED + "[Nucleation] No previous breakpoint on '" + r.getName() + "'.");
+                s.sendMessage(ChatColor.RED + "✖ No active probe breakpoint on '" + r.getName() + "'.");
                 return true;
             }
-            s.sendMessage(ChatColor.GOLD + "🎯 " + r.getName() + " · Re-armed breakpoint " + r.getBreakpointSummary() + " & resumed");
+            s.sendMessage(ChatColor.GOLD + "🎯 " + r.getName() + " · Re-armed " + r.getBreakpointSummary() + " & resumed");
             return true;
         }
         if ("clear".equals(a1) || "off".equals(a1)) {
             SpigotRegionEngine r = resolve(s, arg(args, 2));
-            if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+            if (r == null) { s.sendMessage(ChatColor.RED + "✖ No matching region found."); return true; }
             r.clearBreakpoint(r.getWorld());
             s.sendMessage(ChatColor.GREEN + "⚡ " + r.getName() + " · Breakpoint disarmed");
             return true;
         }
-        int ch = Integer.parseInt(a1);
+        if ("here".equals(a1)) {
+            Player p = asPlayer(s);
+            if (p == null) { s.sendMessage(ChatColor.RED + "Players only."); return true; }
+            Block target = p.getTargetBlockExact(24);
+            if (target == null || target.getType().isAir()) {
+                s.sendMessage(ChatColor.RED + "✖ Look at a block inside a bound region (within 24 blocks).");
+                return true;
+            }
+            SpigotRegionEngine r = SpigotRegionManager.findContaining(target.getWorld(), target.getX(), target.getY(), target.getZ());
+            if (r == null) { s.sendMessage(ChatColor.RED + "✖ That block is outside any bound region."); return true; }
+            String deny = PlotSquaredHook.checkRegionControl(p, r, plugin.getPluginConfig());
+            if (deny != null) { s.sendMessage(ChatColor.RED + "✖ " + deny); return true; }
+            int mode = 0, thr = 0;
+            if (args.length >= 3) {
+                switch (args[2].toLowerCase(Locale.ROOT)) {
+                    case "falling" -> mode = 1;
+                    case "gt" -> { mode = 2; thr = Integer.parseInt(args[3]); }
+                    case "lt" -> { mode = 3; thr = Integer.parseInt(args[3]); }
+                    case "eq" -> { mode = 4; thr = Integer.parseInt(args[3]); }
+                }
+            }
+            int ch = r.findProbeChannelAt(target.getX(), target.getY(), target.getZ());
+            if (ch <= 0) {
+                ch = r.addProbe(target.getWorld(), target.getX(), target.getY(), target.getZ(),
+                        ProbeScopeModel.abbreviateBlockName(target.getType().getKey().getKey()));
+                SpigotRegionManager.saveRegions(plugin);
+            }
+            r.armBreakpoint(r.getWorld(), ch, mode, thr);
+            sendBreakpointPanel(s, r);
+            return true;
+        }
+        // If args.length == 2 and args[1] is a region name (not a probe channel), show that region's panel
+        if (args.length == 2) {
+            SpigotRegionEngine focused = resolve(s, null);
+            if (focused == null || focused.resolveProbeChannel(args[1]) <= 0) {
+                SpigotRegionEngine byReg = SpigotRegionManager.get(args[1]);
+                if (byReg != null) {
+                    sendBreakpointPanel(s, byReg);
+                    return true;
+                }
+            }
+        }
         int mode = 0;
         int thr = 0;
         String regionName = null;
@@ -1554,9 +1720,14 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
             }
         }
         SpigotRegionEngine r = resolve(s, regionName);
-        if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
-        String summary = r.armBreakpoint(r.getWorld(), ch, mode, thr);
-        s.sendMessage(ChatColor.GOLD + "🎯 " + r.getName() + " · Breakpoint ARMED on " + summary + " (recording 1,024t history)");
+        if (r == null) { s.sendMessage(ChatColor.RED + "✖ No matching region found."); return true; }
+        int ch = r.resolveProbeChannel(args[1]);
+        if (ch <= 0) {
+            s.sendMessage(ChatColor.RED + "✖ No probe '" + args[1] + "' on '" + r.getName() + "' — attach one or run /nuc break here.");
+            return true;
+        }
+        r.armBreakpoint(r.getWorld(), ch, mode, thr);
+        sendBreakpointPanel(s, r);
         return true;
     }
 
@@ -1714,16 +1885,20 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
             return switch (sub) {
                 case "visual" -> prefixFilter(List.of("all", "nodust", "display", "map"), args[1]);
                 case "shader" -> prefixFilter(List.of("field", "frame", "grid", "corners", "wavefront", "heatmap", "activity", "off", "pack"), args[1]);
-                case "probe" -> prefixFilter(List.of("wand", "add", "list", "remove", "clear"), args[1]);
+                case "probe" -> prefixFilter(List.of("wand", "add", "bus", "rename", "list", "remove", "clear"), args[1]);
                 case "scope" -> prefixFilter(List.of("off", "trigger", "arm", "export"), args[1]);
+                case "break" -> prefixFilter(List.of("here", "arm", "clear", "1", "2"), args[1]);
+                case "update" -> prefixFilter(List.of("check", "apply", "ci"), args[1]);
                 case "fuzz" -> prefixFilter(List.of("quick", "seeds", "locationality", "spam", "replay"), args[1]);
                 case "evolve" -> prefixFilter(List.of("apply", "10", "20", "40"), args[1]);
                 case "rate" -> prefixFilter(List.of("0.1", "0.25", "0.5", "1", "10", "100"), args[1]);
+                case "tps" -> prefixFilter(List.of("2", "5", "20", "200", "2000", "reset"), args[1]);
                 case "warp" -> prefixFilter(List.of("idle", "100", "1000", "10000"), args[1]);
                 case "record" -> prefixFilter(List.of("on", "off", "clear"), args[1]);
                 case "back", "fwd" -> prefixFilter(List.of("1", "5", "10", "20"), args[1]);
                 case "scrub" -> prefixFilter(List.of("0"), args[1]);
-                case "jit", "fastwire", "stretch", "autocompile", "keeploaded", "hud" -> prefixFilter(List.of("true", "false"), args[1]);
+                case "hud" -> prefixFilter(List.of("compact", "cockpit", "debug", "probes", "timing", "boss", "widget", "pin", "unpin", "off"), args[1]);
+                case "jit", "fastwire", "stretch", "autocompile", "keeploaded" -> prefixFilter(List.of("true", "false"), args[1]);
                 default -> prefixFilter(SpigotRegionManager.names(), args[1]);
             };
         }

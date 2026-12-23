@@ -41,11 +41,13 @@ import org.joml.Vector3f;
  * <p>Spawns zero persistent entities and touches zero chunk NBT:
  * <ul>
  *   <li>Every probed block gets a 16-color glowing 3D pin ({@code nucleation:region_field},
- *       shader-pack viewers) plus a floating live signal badge ({@link Display.TextDisplay}).</li>
- *   <li>When {@code /nuc scope} is placed, renders a single crisp {@code VERTICAL}-billboard
- *       64-tick Logic Analyzer panel that always faces the player from any angle, works with
- *       or without the shader pack, and shows aligned 64-tick waveforms, tick ruler, trigger
- *       cursor, pulse width, and exact channel-to-channel {@code Δt} rising-edge skew.</li>
+ *       shader-pack viewers) plus a sleek floating signal badge ({@link Display.TextDisplay}).
+ *       Normal badges respect depth occlusion to avoid visual clutter; only an active
+ *       breakpoint channel renders see-through with a {@code 🎯} indicator.</li>
+ *   <li>When {@code /nuc scope} is placed, renders a clean {@code VERTICAL}-billboard
+ *       Logic Analyzer panel with high-contrast dim-baseline/bright-pulse waveforms,
+ *       inline trigger cursor, channel-to-channel {@code Δt} skew, pulse metrics,
+ *       and live hardware breakpoint status.</li>
  * </ul>
  */
 final class ProbeScopeOverlay {
@@ -53,62 +55,22 @@ final class ProbeScopeOverlay {
             Identifier.fromNamespaceAndPath("nucleation", "region_field");
     private static final Brightness SHADER_BRIGHTNESS = new Brightness(15, 13);
     private static final Brightness FULL_BRIGHT = new Brightness(15, 15);
-    private static final String SPARKS = "▁▂▃▄▅▆▇█";
 
-    static final int PACKED_HEADER_LEN = 6;
-    static final int PACKED_CHANNEL_META = 11;
-    static final int PACKED_CHANNEL_STRIDE = PACKED_CHANNEL_META + NucleationPackServer.SCOPE_COLUMNS;
+    static final int PACKED_HEADER_LEN = ProbeScopeModel.PACKED_HEADER_LEN;
+    static final int PACKED_CHANNEL_META = ProbeScopeModel.PACKED_CHANNEL_META;
+    static final int PACKED_CHANNEL_STRIDE = ProbeScopeModel.PACKED_CHANNEL_STRIDE;
     private static final double VIEW_DISTANCE_SQ = 112.0 * 112.0;
 
-    /** 16-color neon channel palette matching {@code nucChannelColor()} in {@code item.fsh} 1:1. */
-    static final int[] CHANNEL_RGB = {
-            0x26EBFF, // 0 Cyan
-            0xFF4DD1, // 1 Magenta
-            0x52FF73, // 2 Lime
-            0xFFB829, // 3 Amber
-            0xFF6157, // 4 Coral
-            0x6BADFF, // 5 Sky
-            0xC26BFF, // 6 Violet
-            0x3DFFC7, // 7 Mint
-            0xFFEB52, // 8 Gold
-            0xFF7AA8, // 9 Rose
-            0x29C7C2, // 10 Teal
-            0x8A8FFF, // 11 Indigo
-            0xFF9E6B, // 12 Peach
-            0xC2FF47, // 13 Chartreuse
-            0xDBADFF, // 14 Lavender
-            0xF2F7FF, // 15 White
-    };
-
     static int channelColorRgb(int channelId) {
-        return CHANNEL_RGB[Math.floorMod(channelId - 1, CHANNEL_RGB.length)];
+        return ProbeScopeModel.channelColorRgb(channelId);
     }
 
     static TextColor channelTextColor(int channelId) {
         return TextColor.fromRgb(channelColorRgb(channelId));
     }
 
-    /**
-     * Find the first rising edge (0 -&gt; &gt;0) in a 64-tick channel window.
-     * If {@code minCol >= 0}, prefers the first rising edge at or after {@code minCol};
-     * otherwise falls back to the earliest rising edge in the capture window.
-     */
     static int findRisingEdgeCol(int[] packed, int sampleBase, int minCol) {
-        int cols = NucleationPackServer.SCOPE_COLUMNS;
-        int earliest = -1;
-        for (int c = 1; c < cols; c++) {
-            int prev = packed[sampleBase + c - 1];
-            int cur = packed[sampleBase + c];
-            if (prev == 0 && cur > 0) {
-                if (earliest < 0) {
-                    earliest = c;
-                }
-                if (minCol < 0 || c >= minCol) {
-                    return c;
-                }
-            }
-        }
-        return earliest;
+        return ProbeScopeModel.findRisingEdgeCol(packed, sampleBase, minCol);
     }
 
     private static final class PinVisual {
@@ -119,6 +81,7 @@ final class ProbeScopeOverlay {
         int lastPinColor = -1;
         int lastBadgeCur = Integer.MIN_VALUE;
         String lastBadgeLabel = null;
+        int lastBadgeBrkState = -1; // 0=none, 1=armed, 2=hit
 
         PinVisual(int channelId, BlockPos worldPos, Display.ItemDisplay pinBox, Display.TextDisplay badge) {
             this.channelId = channelId;
@@ -143,6 +106,13 @@ final class ProbeScopeOverlay {
     private Display.TextDisplay scopePanel = null;
     private long lastPanelHash = Long.MIN_VALUE;
 
+    // Live hardware breakpoint metadata mirrored from RegionEngine.
+    private int breakpointChannel = 0;
+    private boolean breakpointArmed = false;
+    private int breakpointMode = 0;
+    private int breakpointThreshold = 0;
+    private boolean breakpointHit = false;
+
     // Tracked viewers: shader-capable players (see 3D pin boxes) & text-all players (see badges + Logic Analyzer).
     private final Set<UUID> shaderViewers = new HashSet<>();
     private final Set<UUID> textViewers = new HashSet<>();
@@ -153,6 +123,28 @@ final class ProbeScopeOverlay {
     private int tickCounter = 0;
     private int viewerProbeTick = 0;
     private boolean cachedHasNearbyPlayers = true;
+
+    ProbeScopeOverlay(BoundingBox regionBox) {
+        this.regionBox = regionBox;
+        this.originX = regionBox.minX();
+        this.originY = regionBox.minY();
+        this.originZ = regionBox.minZ();
+    }
+
+    public void setBreakpointState(int channelId, boolean armed, int mode, int threshold, boolean hit) {
+        if (this.breakpointChannel != channelId
+                || this.breakpointArmed != armed
+                || this.breakpointMode != mode
+                || this.breakpointThreshold != threshold
+                || this.breakpointHit != hit) {
+            this.breakpointChannel = channelId;
+            this.breakpointArmed = armed;
+            this.breakpointMode = mode;
+            this.breakpointThreshold = threshold;
+            this.breakpointHit = hit;
+            this.lastPanelHash = Long.MIN_VALUE;
+        }
+    }
 
     /** Lightweight viewer gate: returns false when zero players are within 112 blocks, avoiding JNI polls. */
     public boolean hasPotentialViewers(ServerLevel level) {
@@ -185,13 +177,6 @@ final class ProbeScopeOverlay {
         return false;
     }
 
-    ProbeScopeOverlay(BoundingBox regionBox) {
-        this.regionBox = regionBox;
-        this.originX = regionBox.minX();
-        this.originY = regionBox.minY();
-        this.originZ = regionBox.minZ();
-    }
-
     public void setLabel(int channelId, String label) {
         if (label != null && !label.isBlank()) {
             labels.put(channelId, label);
@@ -201,6 +186,19 @@ final class ProbeScopeOverlay {
 
     public String getLabel(int channelId) {
         return labels.getOrDefault(channelId, "CH" + channelId);
+    }
+
+    public int findChannelByLabel(String token) {
+        if (token == null || token.isBlank()) {
+            return -1;
+        }
+        String t = token.trim();
+        for (Map.Entry<Integer, String> e : labels.entrySet()) {
+            if (t.equalsIgnoreCase(e.getValue())) {
+                return e.getKey();
+            }
+        }
+        return -1;
     }
 
     public void removeLabel(int channelId) {
@@ -279,6 +277,11 @@ final class ProbeScopeOverlay {
         destroyScopeEntities(level);
     }
 
+    public void clearPinsOnly(ServerLevel level) {
+        destroyAllPins(level);
+        lastPanelHash = Long.MIN_VALUE;
+    }
+
     public void destroy(ServerLevel level) {
         destroyScopeEntities(level);
         destroyAllPins(level);
@@ -288,12 +291,12 @@ final class ProbeScopeOverlay {
 
     /**
      * Synchronize packet-only probe pins, floating signal badges, and the unified
-     * billboard 64-tick Logic Analyzer panel from the latest packed native buffer.
+     * billboard Logic Analyzer panel from the latest packed native buffer.
      */
     public void tick(ServerLevel level, int[] packed, String regionName) {
         tickCounter++;
         int count = (packed != null && packed.length >= PACKED_HEADER_LEN) ? packed[0] : 0;
-        if (count <= 0) {
+        if (count <= 0 && !scopeVisible) {
             if (!pins.isEmpty()) {
                 destroyAllPins(level);
             }
@@ -393,13 +396,16 @@ final class ProbeScopeOverlay {
             int cur = packed[base + 4];
             int colorId = Math.floorMod(chId - 1, 16);
             String label = labels.getOrDefault(chId, "");
+            int brkState = (breakpointChannel == chId)
+                    ? (breakpointArmed ? 1 : (breakpointHit ? 2 : 0))
+                    : 0;
 
             PinVisual pin = pins.get(chId);
             boolean pinNew = false;
             if (pin == null) {
                 BlockPos wp = new BlockPos(wx, wy, wz);
                 Display.ItemDisplay boxEnt = createPinBoxEntity(level, wp);
-                Display.TextDisplay badgeEnt = createPinBadgeEntity(level, wp);
+                Display.TextDisplay badgeEnt = createPinBadgeEntity(level, wp, brkState > 0);
                 pin = new PinVisual(chId, wp, boxEnt, badgeEnt);
                 pins.put(chId, pin);
                 pinNew = true;
@@ -422,14 +428,28 @@ final class ProbeScopeOverlay {
                 }
             }
 
-            if (cur != pin.lastBadgeCur || !label.equals(pin.lastBadgeLabel)) {
+            if (cur != pin.lastBadgeCur || !label.equals(pin.lastBadgeLabel) || brkState != pin.lastBadgeBrkState) {
                 pin.lastBadgeCur = cur;
                 pin.lastBadgeLabel = label;
+                pin.lastBadgeBrkState = brkState;
+                // Only the active breakpoint pin renders see-through so normal pins stay crisp and uncluttered
+                byte flags = brkState > 0
+                        ? (byte) (Display.TextDisplay.FLAG_SHADOW | Display.TextDisplay.FLAG_SEE_THROUGH)
+                        : Display.TextDisplay.FLAG_SHADOW;
+                pin.badge.setFlags(flags);
+                pin.badge.setBackgroundColor(brkState == 2 ? 0xD0422406 : (brkState == 1 ? 0xC82E2206 : 0xB8091018));
+
                 TextColor tc = channelTextColor(chId);
-                MutableComponent badgeText = Component.literal("● CH" + chId)
-                        .withStyle(s -> s.withColor(tc).withBold(true));
+                MutableComponent badgeText = Component.empty();
+                if (brkState > 0) {
+                    badgeText.append(Component.literal("🎯 ")
+                            .withStyle(brkState == 2 ? ChatFormatting.YELLOW : ChatFormatting.GOLD, ChatFormatting.BOLD));
+                }
+                badgeText.append(Component.literal("● " + chId)
+                        .withStyle(s -> s.withColor(tc).withBold(true)));
                 if (!label.isEmpty() && !label.equalsIgnoreCase("CH" + chId)) {
-                    badgeText.append(Component.literal(" " + label).withStyle(ChatFormatting.GRAY));
+                    badgeText.append(Component.literal(" " + ProbeScopeModel.truncate(label, 10))
+                            .withStyle(ChatFormatting.GRAY));
                 }
                 badgeText.append(Component.literal(" " + cur)
                         .withStyle(cur > 0 ? ChatFormatting.WHITE : ChatFormatting.DARK_GRAY, ChatFormatting.BOLD));
@@ -440,7 +460,7 @@ final class ProbeScopeOverlay {
             }
         }
 
-        // 4. Unified billboard 64-tick Logic Analyzer panel (only sends 1 packet when samples/trigger change).
+        // 4. Unified billboard Logic Analyzer panel (only sends 1 packet when samples/trigger/breakpoint change).
         if (scopeVisible && scopePos != null) {
             boolean panelNew = false;
             if (scopePanel == null) {
@@ -452,10 +472,13 @@ final class ProbeScopeOverlay {
                 }
                 newlySpawnedTextEntities.add(scopePanel);
             }
-            long hash = computePanelHash(packed, count, regionName);
+            long hash = ProbeScopeModel.computePanelHash(
+                    packed, regionName,
+                    breakpointChannel, breakpointArmed, breakpointMode, breakpointThreshold,
+                    this::getLabel);
             if (panelNew || hash != lastPanelHash) {
                 lastPanelHash = hash;
-                scopePanel.setText(buildLogicAnalyzerPanel(packed, count, regionName));
+                scopePanel.setText(buildLogicAnalyzerPanel(packed, regionName));
                 if (!panelNew) {
                     broadcastDirty(level, scopePanel, textViewers, newlyJoinedText);
                 }
@@ -494,152 +517,65 @@ final class ProbeScopeOverlay {
         }
     }
 
-    private long computePanelHash(int[] packed, int count, String regionName) {
-        long h = 1469598103934665603L;
-        h = (h ^ regionName.hashCode()) * 1099511628211L;
-        h = (h ^ packed[0]) * 1099511628211L;
-        h = (h ^ packed[1]) * 1099511628211L;
-        h = (h ^ packed[2]) * 1099511628211L;
-        h = (h ^ packed[3]) * 1099511628211L;
-        for (int i = 0; i < count; i++) {
-            int base = PACKED_HEADER_LEN + i * PACKED_CHANNEL_STRIDE;
-            if (base + PACKED_CHANNEL_STRIDE > packed.length) {
-                break;
-            }
-            int chId = packed[base];
-            h = (h ^ chId) * 1099511628211L;
-            h = (h ^ getLabel(chId).hashCode()) * 1099511628211L;
-            for (int k = 4; k < PACKED_CHANNEL_STRIDE; k++) {
-                h = (h ^ packed[base + k]) * 1099511628211L;
-            }
-        }
-        return h;
-    }
-
-    private Component buildLogicAnalyzerPanel(int[] packed, int count, String regionName) {
-        int triggerChannel = packed[1];
-        int triggerCol = packed[2];
-        int trigFlags = packed[3];
-        boolean armed = (trigFlags & 1) != 0;
-        boolean single = (trigFlags & 2) != 0;
-        boolean frozen = (trigFlags & 4) != 0;
-
-        String trigDesc = triggerChannel == 0
-                ? "LIVE"
-                : "CH" + triggerChannel + (frozen ? " [CAPTURED]" : (armed ? (single ? " [ARMED]" : " [AUTO]") : " [HOLD]"));
-        ChatFormatting trigColor = frozen ? ChatFormatting.YELLOW
-                : (triggerChannel != 0 ? ChatFormatting.GREEN : ChatFormatting.AQUA);
+    private Component buildLogicAnalyzerPanel(int[] packed, String regionName) {
+        ProbeScopeModel.FrameSnapshot frame = ProbeScopeModel.decode(packed);
+        String badge = frame.modeBadge(breakpointChannel, breakpointArmed, breakpointMode, breakpointThreshold);
+        ChatFormatting badgeCol = (breakpointChannel > 0 && (breakpointArmed || frame.frozen()))
+                ? ChatFormatting.GOLD
+                : (frame.frozen() ? ChatFormatting.YELLOW : (frame.triggerChannel() > 0 ? ChatFormatting.GREEN : ChatFormatting.AQUA));
 
         MutableComponent out = Component.literal("⚡ ").withStyle(ChatFormatting.AQUA, ChatFormatting.BOLD)
                 .append(Component.literal(regionName).withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
-                .append(Component.literal("  •  Logic Analyzer (64t)  •  ").withStyle(ChatFormatting.GRAY))
-                .append(Component.literal(trigDesc).withStyle(trigColor, ChatFormatting.BOLD));
+                .append(Component.literal(" · Scope  ").withStyle(ChatFormatting.DARK_GRAY))
+                .append(Component.literal(badge).withStyle(badgeCol, ChatFormatting.BOLD));
 
-        // Find reference channel & rising edge for exact Δt timing skew across all channels.
-        int refChId = triggerChannel > 0 ? triggerChannel : packed[PACKED_HEADER_LEN];
-        int refEdgeCol = -1;
-        for (int i = 0; i < count; i++) {
-            int base = PACKED_HEADER_LEN + i * PACKED_CHANNEL_STRIDE;
-            if (base + PACKED_CHANNEL_STRIDE > packed.length) break;
-            if (packed[base] == refChId) {
-                refEdgeCol = (triggerChannel == refChId && triggerCol >= 0)
-                        ? triggerCol
-                        : findRisingEdgeCol(packed, base + PACKED_CHANNEL_META, -1);
-                break;
-            }
+        if (frame.count() <= 0) {
+            out.append(Component.literal("\nNo probes attached yet").withStyle(ChatFormatting.GRAY))
+                    .append(Component.literal("\nRight-click blocks with Probe Wand or run /nuc probe")
+                            .withStyle(ChatFormatting.DARK_GRAY));
+            return out;
         }
 
-        // Tick ruler line (32 compressed columns = 2 ticks/glyph, or full 64 ticks when crisp).
-        int cols = NucleationPackServer.SCOPE_COLUMNS;
-        StringBuilder ruler = new StringBuilder(cols + 32);
-        ruler.append("\n").append("                 ");
-        for (int c = 0; c < cols; c++) {
-            if (c == triggerCol) {
-                ruler.append('▼');
-            } else if (c == 0) {
-                ruler.append('0');
-            } else if ((c & 15) == 0) {
-                ruler.append('┆');
-            } else if ((c & 7) == 0) {
-                ruler.append('·');
-            } else {
-                ruler.append(' ');
-            }
-        }
-        ruler.append("  Δt    Pulse");
-        out.append(Component.literal(ruler.toString()).withStyle(ChatFormatting.DARK_GRAY));
+        for (ProbeScopeModel.ChannelSnapshot ch : frame.channels()) {
+            TextColor tc = channelTextColor(ch.channelId());
+            String label = ProbeScopeModel.truncate(getLabel(ch.channelId()), 8);
+            boolean isBrk = breakpointChannel == ch.channelId() && (breakpointArmed || breakpointHit);
 
-        for (int i = 0; i < count; i++) {
-            int base = PACKED_HEADER_LEN + i * PACKED_CHANNEL_STRIDE;
-            if (base + PACKED_CHANNEL_STRIDE > packed.length) {
-                break;
-            }
-            int chId = packed[base];
-            int cur = packed[base + 4];
-            int edges = packed[base + 7];
-            int period = packed[base + 8];
-            int pulse = packed[base + 9];
-            int dutyX10 = packed[base + 10];
-            String label = truncate(getLabel(chId), 8);
-            TextColor tc = channelTextColor(chId);
-
-            int sampleBase = base + PACKED_CHANNEL_META;
-            int edgeCol = findRisingEdgeCol(packed, sampleBase, refEdgeCol >= 0 ? Math.max(0, refEdgeCol - 4) : -1);
-            String deltaStr;
-            ChatFormatting deltaCol;
-            if (chId == refChId) {
-                deltaStr = refEdgeCol >= 0 ? "REF " : "DC  ";
-                deltaCol = ChatFormatting.YELLOW;
-            } else if (refEdgeCol >= 0 && edgeCol >= 0) {
-                int dt = edgeCol - refEdgeCol;
-                deltaStr = dt == 0 ? "0t  " : String.format(Locale.ROOT, "%+dt", dt);
-                if (deltaStr.length() < 4) deltaStr = String.format(Locale.ROOT, "%-4s", deltaStr);
-                deltaCol = dt == 0 ? ChatFormatting.GREEN : ChatFormatting.AQUA;
-            } else {
-                deltaStr = "—   ";
-                deltaCol = ChatFormatting.DARK_GRAY;
-            }
-
-            String pulseStr = period > 0
-                    ? String.format(Locale.ROOT, "pw%-2dt %.1fHz", pulse, 20.0 / period)
-                    : (pulse > 0
-                            ? String.format(Locale.ROOT, "pw%-2dt %.0f%%", pulse, dutyX10 / 10.0)
-                            : (edges > 0 ? edges + "↑" : "DC"));
-
-            out.append(Component.literal("\n● ").withStyle(s -> s.withColor(tc).withBold(true)))
-                    .append(Component.literal(String.format(Locale.ROOT, "CH%-2d %-8s ", chId, label))
+            out.append(Component.literal("\n"))
+                    .append(Component.literal(isBrk ? "🎯 " : "● ")
+                            .withStyle(s -> s.withColor(isBrk ? TextColor.fromLegacyFormat(ChatFormatting.GOLD) : tc).withBold(true)))
+                    .append(Component.literal(String.format(Locale.ROOT, "%-2d %-8s ", ch.channelId(), label))
                             .withStyle(ChatFormatting.WHITE))
-                    .append(Component.literal(String.format(Locale.ROOT, "%2d ", cur))
-                            .withStyle(cur > 0 ? ChatFormatting.GREEN : ChatFormatting.DARK_GRAY, ChatFormatting.BOLD));
+                    .append(Component.literal(String.format(Locale.ROOT, "%2d ", ch.current()))
+                            .withStyle(ch.current() > 0 ? ChatFormatting.GREEN : ChatFormatting.DARK_GRAY, ChatFormatting.BOLD));
 
-            // Render 64-tick waveform with yellow trigger cursor if armed/captured.
-            StringBuilder waveSeg = new StringBuilder(cols);
-            for (int c = 0; c < cols; c++) {
-                if (c == triggerCol) {
-                    if (!waveSeg.isEmpty()) {
-                        String seg = waveSeg.toString();
-                        out.append(Component.literal(seg).withStyle(s -> s.withColor(tc)));
-                        waveSeg.setLength(0);
-                    }
-                    out.append(Component.literal("┃").withStyle(ChatFormatting.YELLOW, ChatFormatting.BOLD));
-                    continue;
+            // 32-column high-contrast view of the full 64-tick capture (dim baseline, bright active pulses, gold trigger cursor)
+            List<ProbeScopeModel.WaveRun> runs = ProbeScopeModel.buildWaveRuns(
+                    packed, ch.sampleBase(), frame.triggerCol(), 0, ProbeScopeModel.SCOPE_COLUMNS, true);
+            for (ProbeScopeModel.WaveRun run : runs) {
+                if (run.kind() == 2) {
+                    out.append(Component.literal(run.glyphs()).withStyle(ChatFormatting.YELLOW, ChatFormatting.BOLD));
+                } else if (run.kind() == 1) {
+                    out.append(Component.literal(run.glyphs()).withStyle(s -> s.withColor(tc)));
+                } else {
+                    out.append(Component.literal(run.glyphs()).withStyle(ChatFormatting.DARK_GRAY));
                 }
-                int v = Math.max(0, Math.min(15, packed[sampleBase + c]));
-                waveSeg.append(SPARKS.charAt((v * 7) / 15));
-            }
-            if (!waveSeg.isEmpty()) {
-                String seg = waveSeg.toString();
-                out.append(Component.literal(seg).withStyle(s -> s.withColor(tc)));
             }
 
-            out.append(Component.literal("  " + deltaStr + " ").withStyle(deltaCol, ChatFormatting.BOLD))
-                    .append(Component.literal(pulseStr).withStyle(ChatFormatting.GRAY));
+            ChatFormatting deltaCol = switch (ch.deltaKind()) {
+                case 0 -> ChatFormatting.YELLOW;
+                case 1 -> ChatFormatting.GREEN;
+                case 2 -> ChatFormatting.AQUA;
+                default -> ChatFormatting.DARK_GRAY;
+            };
+            out.append(Component.literal(String.format(Locale.ROOT, "  %-4s ", ch.deltaLabel()))
+                    .withStyle(deltaCol, ChatFormatting.BOLD))
+                    .append(Component.literal(ch.metricLabel()).withStyle(ChatFormatting.GRAY));
         }
-        return out;
-    }
 
-    private static String truncate(String s, int max) {
-        return s.length() <= max ? s : s.substring(0, max - 1) + "…";
+        out.append(Component.literal("\n64t window (2t/col) · /nuc scope arm | live | export · /nuc break")
+                .withStyle(ChatFormatting.DARK_GRAY));
+        return out;
     }
 
     // ---- Entity builders ----
@@ -663,18 +599,20 @@ final class ProbeScopeOverlay {
         return d;
     }
 
-    private Display.TextDisplay createPinBadgeEntity(ServerLevel level, BlockPos wp) {
+    private Display.TextDisplay createPinBadgeEntity(ServerLevel level, BlockPos wp, boolean seeThrough) {
         Display.TextDisplay d = new Display.TextDisplay(EntityTypes.TEXT_DISPLAY, level);
-        d.setPos(wp.getX() + 0.5, wp.getY() + 1.18, wp.getZ() + 0.5);
+        d.setPos(wp.getX() + 0.5, wp.getY() + 1.16, wp.getZ() + 0.5);
         d.setBillboardConstraints(Display.BillboardConstraints.CENTER);
         d.setBrightnessOverride(FULL_BRIGHT);
-        d.setBackgroundColor(0xB8081018);
-        d.setFlags((byte) (Display.TextDisplay.FLAG_SHADOW | Display.TextDisplay.FLAG_SEE_THROUGH));
-        d.setLineWidth(160);
+        d.setBackgroundColor(0xB8091018);
+        d.setFlags(seeThrough
+                ? (byte) (Display.TextDisplay.FLAG_SHADOW | Display.TextDisplay.FLAG_SEE_THROUGH)
+                : Display.TextDisplay.FLAG_SHADOW);
+        d.setLineWidth(140);
         d.setTransformation(new Transformation(
                 new Vector3f(0.0f, 0.0f, 0.0f),
                 new Quaternionf(),
-                new Vector3f(0.45f, 0.45f, 0.45f),
+                new Vector3f(0.42f, 0.42f, 0.42f),
                 new Quaternionf()
         ));
         d.setViewRange(4.0f);
@@ -690,13 +628,13 @@ final class ProbeScopeOverlay {
         d.setPos(scopePos.x, scopePos.y - 0.3, scopePos.z);
         d.setBillboardConstraints(Display.BillboardConstraints.VERTICAL);
         d.setBrightnessOverride(FULL_BRIGHT);
-        d.setBackgroundColor(0xE4060B14);
+        d.setBackgroundColor(0xE8070C16);
         d.setFlags((byte) (Display.TextDisplay.FLAG_SHADOW | Display.TextDisplay.FLAG_ALIGN_LEFT));
-        d.setLineWidth(1200);
+        d.setLineWidth(760);
         d.setTransformation(new Transformation(
                 new Vector3f(0.0f, 0.0f, 0.0f),
                 new Quaternionf(),
-                new Vector3f(0.48f, 0.48f, 0.48f),
+                new Vector3f(0.56f, 0.56f, 0.56f),
                 new Quaternionf()
         ));
         d.setViewRange(6.0f);
@@ -803,13 +741,12 @@ final class ProbeScopeOverlay {
                 Vec3.ZERO,
                 0.0
         );
-        List<SynchedEntityData.DataValue<?>> allData = entity.getEntityData().getNonDefaultValues();
-        ClientboundSetEntityDataPacket dataPkt = (allData != null && !allData.isEmpty())
-                ? new ClientboundSetEntityDataPacket(entity.getId(), allData)
+        List<SynchedEntityData.DataValue<?>> allVals = entity.getEntityData().getNonDefaultValues();
+        ClientboundSetEntityDataPacket dataPkt = allVals != null && !allVals.isEmpty()
+                ? new ClientboundSetEntityDataPacket(entity.getId(), allVals)
                 : null;
-        for (UUID id : viewerIds) {
-            ServerPlayer p = level.getServer().getPlayerList().getPlayer(id);
-            if (p == null) {
+        for (ServerPlayer p : level.players()) {
+            if (!viewerIds.contains(p.getUUID())) {
                 continue;
             }
             if (excludeNewlyJoined != null && excludeNewlyJoined.contains(p)) {
@@ -819,26 +756,6 @@ final class ProbeScopeOverlay {
             if (dataPkt != null) {
                 p.connection.send(dataPkt);
             }
-        }
-    }
-
-    private static void sendSpawn(ServerPlayer player, Display entity) {
-        player.connection.send(new ClientboundAddEntityPacket(
-                entity.getId(),
-                entity.getUUID(),
-                entity.getX(),
-                entity.getY(),
-                entity.getZ(),
-                entity.getXRot(),
-                entity.getYRot(),
-                entity.getType(),
-                0,
-                Vec3.ZERO,
-                0.0
-        ));
-        List<SynchedEntityData.DataValue<?>> allData = entity.getEntityData().getNonDefaultValues();
-        if (allData != null && !allData.isEmpty()) {
-            player.connection.send(new ClientboundSetEntityDataPacket(entity.getId(), allData));
         }
     }
 
@@ -853,9 +770,8 @@ final class ProbeScopeOverlay {
             return;
         }
         ClientboundSetEntityDataPacket pkt = new ClientboundSetEntityDataPacket(entity.getId(), dirty);
-        for (UUID id : viewerIds) {
-            ServerPlayer p = level.getServer().getPlayerList().getPlayer(id);
-            if (p == null) {
+        for (ServerPlayer p : level.players()) {
+            if (!viewerIds.contains(p.getUUID())) {
                 continue;
             }
             if (excludeNewlyJoined != null && excludeNewlyJoined.contains(p)) {
@@ -865,11 +781,31 @@ final class ProbeScopeOverlay {
         }
     }
 
-    private static int[] toIntArray(List<Integer> list) {
-        int[] out = new int[list.size()];
-        for (int i = 0; i < out.length; i++) {
-            out[i] = list.get(i);
+    private void sendSpawn(ServerPlayer p, Display entity) {
+        p.connection.send(new ClientboundAddEntityPacket(
+                entity.getId(),
+                entity.getUUID(),
+                entity.getX(),
+                entity.getY(),
+                entity.getZ(),
+                entity.getXRot(),
+                entity.getYRot(),
+                entity.getType(),
+                0,
+                Vec3.ZERO,
+                0.0
+        ));
+        List<SynchedEntityData.DataValue<?>> allVals = entity.getEntityData().getNonDefaultValues();
+        if (allVals != null && !allVals.isEmpty()) {
+            p.connection.send(new ClientboundSetEntityDataPacket(entity.getId(), allVals));
         }
-        return out;
+    }
+
+    private static int[] toIntArray(List<Integer> list) {
+        int[] arr = new int[list.size()];
+        for (int i = 0; i < arr.length; i++) {
+            arr[i] = list.get(i);
+        }
+        return arr;
     }
 }

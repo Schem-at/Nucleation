@@ -992,21 +992,25 @@ public final class SpigotRegionEngine {
     // ---- Hardware Debugger Breakpoints & Bus Probing ----
 
     public boolean isBreakpointArmed() { return breakpointArmed; }
+    public boolean isBreakpointHit() { return breakpointChannel > 0 && !breakpointArmed && lastProbeFrozen; }
     public int getBreakpointChannel() { return breakpointChannel; }
+    public int getBreakpointMode() { return breakpointMode; }
+    public int getBreakpointThreshold() { return breakpointThreshold; }
 
     public String getBreakpointSummary() {
-        if (breakpointChannel <= 0) return "none";
-        String m = switch (breakpointMode) {
-            case 1 -> "falling";
-            case 2 -> ">" + breakpointThreshold;
-            case 3 -> "<" + breakpointThreshold;
-            case 4 -> "==" + breakpointThreshold;
-            default -> "rising";
-        };
-        return "CH" + breakpointChannel + " " + m;
+        return ProbeScopeModel.formatBreakpointSummary(breakpointChannel, breakpointMode, breakpointThreshold);
+    }
+
+    private void syncBreakpointToOverlay() {
+        probeOverlay.setBreakpointState(
+                breakpointChannel, breakpointArmed, breakpointMode, breakpointThreshold,
+                breakpointChannel > 0 && !breakpointArmed && lastProbeFrozen);
     }
 
     public String armBreakpoint(World world, int chId, int mode, int threshold) {
+        if (!hasProbeChannel(chId)) {
+            return null;
+        }
         if (!isHistoryRecording()) {
             setHistoryRecording(true, 1024);
         }
@@ -1015,14 +1019,16 @@ public final class SpigotRegionEngine {
         this.breakpointThreshold = threshold;
         this.lastProbeFrozen = false;
         this.breakpointArmed = true;
+        syncBreakpointToOverlay();
         setProbeTriggerEx(world, chId, mode, threshold, true);
         return getBreakpointSummary();
     }
 
     public boolean rearmBreakpoint(World world) {
-        if (breakpointChannel <= 0) return false;
+        if (breakpointChannel <= 0 || !hasProbeChannel(breakpointChannel)) return false;
         this.lastProbeFrozen = false;
         this.breakpointArmed = true;
+        syncBreakpointToOverlay();
         rearmProbeTrigger(world);
         if (paused) setPaused(false);
         return true;
@@ -1032,6 +1038,7 @@ public final class SpigotRegionEngine {
         this.breakpointArmed = false;
         this.breakpointChannel = 0;
         this.lastProbeFrozen = false;
+        syncBreakpointToOverlay();
         setProbeTriggerEx(world, 0, 0, 0, false);
     }
 
@@ -1515,17 +1522,62 @@ public final class SpigotRegionEngine {
         });
         if (removed[0]) {
             probeOverlay.removeLabel(chId);
+            if (breakpointChannel == chId) {
+                breakpointArmed = false;
+                breakpointChannel = 0;
+                lastProbeFrozen = false;
+                syncBreakpointToOverlay();
+            }
             activeProbeCount = (packedOut[0] != null && packedOut[0].length > 0) ? packedOut[0][0] : 0;
             if (world != null) probeOverlay.tick(world, packedOut[0], name);
         }
         return removed[0];
     }
 
+    public boolean renameProbe(World world, int chId, String label) {
+        if (!hasProbeChannel(chId) || label == null || label.isBlank()) return false;
+        probeOverlay.setLabel(chId, label.trim());
+        refreshProbeOverlay(world);
+        return true;
+    }
+
+    public boolean hasProbeChannel(int chId) {
+        if (chId <= 0) return false;
+        int[] packed = fetchProbesPacked();
+        int count = packed.length >= SpigotProbeScopeOverlay.PACKED_HEADER_LEN ? packed[0] : 0;
+        for (int i = 0; i < count; i++) {
+            int base = SpigotProbeScopeOverlay.PACKED_HEADER_LEN + i * SpigotProbeScopeOverlay.PACKED_CHANNEL_STRIDE;
+            if (base + SpigotProbeScopeOverlay.PACKED_CHANNEL_STRIDE > packed.length) break;
+            if (packed[base] == chId) return true;
+        }
+        return false;
+    }
+
+    public int resolveProbeChannel(String token) {
+        if (token == null || token.isBlank()) return -1;
+        String t = token.trim();
+        String digits = t.toLowerCase(Locale.ROOT).startsWith("ch") ? t.substring(2) : t;
+        try {
+            int parsed = Integer.parseInt(digits);
+            if (hasProbeChannel(parsed)) return parsed;
+        } catch (NumberFormatException ignored) {}
+        int byLabel = probeOverlay.findChannelByLabel(t);
+        return (byLabel > 0 && hasProbeChannel(byLabel)) ? byLabel : -1;
+    }
+
     public void clearProbes() {
         withNativeLock(() -> { if (handle != 0) NativeTickBridge.nativeClearProbes(handle); });
         activeProbeCount = 0;
+        breakpointArmed = false;
+        breakpointChannel = 0;
+        lastProbeFrozen = false;
+        syncBreakpointToOverlay();
         probeOverlay.clearLabels();
-        probeOverlay.destroy();
+        probeOverlay.clearPinsOnly();
+        World w = getWorld();
+        if (w != null && probeOverlay.isScopeVisible()) {
+            probeOverlay.tick(w, new int[]{0, 0, -1, 0, 0, 0}, name);
+        }
     }
 
     public void setProbeTrigger(World world, int chId, boolean singleShot) {
@@ -1533,6 +1585,11 @@ public final class SpigotRegionEngine {
     }
 
     public void setProbeTriggerEx(World world, int chId, int mode, int threshold, boolean singleShot) {
+        if (chId <= 0) {
+            this.breakpointArmed = false;
+            this.lastProbeFrozen = false;
+            syncBreakpointToOverlay();
+        }
         final int[][] packedOut = new int[1][];
         withNativeLock(() -> {
             if (handle == 0) return;
@@ -1789,7 +1846,7 @@ public final class SpigotRegionEngine {
     }
 
     private void refreshProbeOverlay(World world) {
-        if (activeProbeCount <= 0 || world == null || handle == 0) return;
+        if ((activeProbeCount <= 0 && !probeOverlay.isScopeVisible()) || world == null || handle == 0) return;
         if (!breakpointArmed && !probeOverlay.hasPotentialViewers(world)) return;
         if (!breakpointArmed && rate > 1 && (serverTickCounter & 1) == 1) return;
         int[] packed = fetchProbesPacked();
@@ -1799,6 +1856,7 @@ public final class SpigotRegionEngine {
             if (frozen && !lastProbeFrozen) {
                 lastProbeFrozen = true;
                 breakpointArmed = false;
+                syncBreakpointToOverlay();
                 if (activeWarp) cancelWarp();
                 if (!paused) setPaused(true);
                 notifyBreakpointHit(world);

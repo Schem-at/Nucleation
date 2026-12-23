@@ -24,27 +24,19 @@ import org.joml.Vector3f;
 
 /**
  * Pure-Bukkit unlimited-channel probe pins &amp; unified billboard 64-tick Logic Analyzer
- * overlay for Spigot/Paper.
+ * overlay for Spigot/Paper, powered by shared {@link ProbeScopeModel}.
  *
  * <p>All spawned display entities are marked {@code setPersistent(false)} and
  * {@code setVisibleByDefault(false)} so zero entities ever save to chunk NBT.
  */
 final class SpigotProbeScopeOverlay {
-    static final int PACKED_HEADER_LEN = 6;
-    static final int PACKED_CHANNEL_META = 11;
-    static final int PACKED_CHANNEL_STRIDE = PACKED_CHANNEL_META + SpigotPackServer.SCOPE_COLUMNS;
+    static final int PACKED_HEADER_LEN = ProbeScopeModel.PACKED_HEADER_LEN;
+    static final int PACKED_CHANNEL_META = ProbeScopeModel.PACKED_CHANNEL_META;
+    static final int PACKED_CHANNEL_STRIDE = ProbeScopeModel.PACKED_CHANNEL_STRIDE;
     private static final double VIEW_DISTANCE_SQ = 112.0 * 112.0;
-    private static final String SPARKS = "▁▂▃▄▅▆▇█";
-
-    static final int[] CHANNEL_RGB = {
-            0x26EBFF, 0xFF4DD1, 0x52FF73, 0xFFB829,
-            0xFF6157, 0x6BADFF, 0xC26BFF, 0x3DFFC7,
-            0xFFEB52, 0xFF7AA8, 0x29C7C2, 0x8A8FFF,
-            0xFF9E6B, 0xC2FF47, 0xDBADFF, 0xF2F7FF
-    };
 
     static int channelColorRgb(int channelId) {
-        return CHANNEL_RGB[Math.floorMod(channelId - 1, CHANNEL_RGB.length)];
+        return ProbeScopeModel.channelColorRgb(channelId);
     }
 
     static ChatColor channelChatColor(int channelId) {
@@ -52,15 +44,7 @@ final class SpigotProbeScopeOverlay {
     }
 
     static int findRisingEdgeCol(int[] packed, int sampleBase, int minCol) {
-        int cols = SpigotPackServer.SCOPE_COLUMNS;
-        int earliest = -1;
-        for (int c = 1; c < cols; c++) {
-            if (packed[sampleBase + c - 1] == 0 && packed[sampleBase + c] > 0) {
-                if (earliest < 0) earliest = c;
-                if (minCol < 0 || c >= minCol) return c;
-            }
-        }
-        return earliest;
+        return ProbeScopeModel.findRisingEdgeCol(packed, sampleBase, minCol);
     }
 
     private static final class PinVisual {
@@ -71,6 +55,7 @@ final class SpigotProbeScopeOverlay {
         int lastPinColor = -1;
         int lastBadgeCur = Integer.MIN_VALUE;
         String lastBadgeLabel = null;
+        int lastBadgeBrkState = -1;
 
         PinVisual(int chId, int wx, int wy, int wz, ItemDisplay pinBox, TextDisplay badge) {
             this.channelId = chId;
@@ -93,6 +78,12 @@ final class SpigotProbeScopeOverlay {
     private TextDisplay scopePanel = null;
     private long lastPanelHash = Long.MIN_VALUE;
 
+    private int breakpointChannel = 0;
+    private boolean breakpointArmed = false;
+    private int breakpointMode = 0;
+    private int breakpointThreshold = 0;
+    private boolean breakpointHit = false;
+
     private final Set<UUID> shaderViewers = new HashSet<>();
     private final Set<UUID> textViewers = new HashSet<>();
     private final Set<UUID> scratchTextShouldSee = new HashSet<>();
@@ -105,6 +96,21 @@ final class SpigotProbeScopeOverlay {
     SpigotProbeScopeOverlay(NucleationSpigotPlugin plugin, IntBox regionBox) {
         this.plugin = plugin;
         this.regionBox = regionBox;
+    }
+
+    public void setBreakpointState(int channelId, boolean armed, int mode, int threshold, boolean hit) {
+        if (this.breakpointChannel != channelId
+                || this.breakpointArmed != armed
+                || this.breakpointMode != mode
+                || this.breakpointThreshold != threshold
+                || this.breakpointHit != hit) {
+            this.breakpointChannel = channelId;
+            this.breakpointArmed = armed;
+            this.breakpointMode = mode;
+            this.breakpointThreshold = threshold;
+            this.breakpointHit = hit;
+            this.lastPanelHash = Long.MIN_VALUE;
+        }
     }
 
     public boolean hasPotentialViewers(World world) {
@@ -158,6 +164,19 @@ final class SpigotProbeScopeOverlay {
         return labels.getOrDefault(chId, "CH" + chId);
     }
 
+    public int findChannelByLabel(String token) {
+        if (token == null || token.isBlank()) {
+            return -1;
+        }
+        String t = token.trim();
+        for (Map.Entry<Integer, String> e : labels.entrySet()) {
+            if (t.equalsIgnoreCase(e.getValue())) {
+                return e.getKey();
+            }
+        }
+        return -1;
+    }
+
     public void removeLabel(int chId) {
         labels.remove(chId);
         lastPanelHash = Long.MIN_VALUE;
@@ -208,6 +227,11 @@ final class SpigotProbeScopeOverlay {
         destroyScopeEntities();
     }
 
+    public void clearPinsOnly() {
+        destroyAllPins();
+        lastPanelHash = Long.MIN_VALUE;
+    }
+
     public void destroy() {
         destroyScopeEntities();
         destroyAllPins();
@@ -218,7 +242,7 @@ final class SpigotProbeScopeOverlay {
     public void tick(World world, int[] packed, String regionName) {
         tickCounter++;
         int count = (world != null && packed != null && packed.length >= PACKED_HEADER_LEN) ? packed[0] : 0;
-        if (count <= 0) {
+        if (world == null || (count <= 0 && !scopeVisible)) {
             if (!pins.isEmpty() || scopePanel != null) {
                 destroy();
             }
@@ -285,6 +309,9 @@ final class SpigotProbeScopeOverlay {
             int cur = packed[base + 4];
             int colorId = Math.floorMod(chId - 1, 16);
             String label = labels.getOrDefault(chId, "");
+            int brkState = (breakpointChannel == chId)
+                    ? (breakpointArmed ? 1 : (breakpointHit ? 2 : 0))
+                    : 0;
 
             PinVisual pin = pins.get(chId);
             if (pin == null || !pin.pinBox.isValid() || !pin.badge.isValid()) {
@@ -293,7 +320,7 @@ final class SpigotProbeScopeOverlay {
                     safeRemove(pin.badge);
                 }
                 ItemDisplay boxEnt = createPinBoxEntity(world, wx, wy, wz);
-                TextDisplay badgeEnt = createPinBadgeEntity(world, wx, wy, wz);
+                TextDisplay badgeEnt = createPinBadgeEntity(world, wx, wy, wz, brkState > 0);
                 pin = new PinVisual(chId, wx, wy, wz, boxEnt, badgeEnt);
                 pins.put(chId, pin);
                 showToSet(boxEnt, shaderViewers);
@@ -306,13 +333,21 @@ final class SpigotProbeScopeOverlay {
                 pin.pinBox.setItemStack(SpigotShaderOverlay.buildShaderItem(pinColor));
             }
 
-            if (cur != pin.lastBadgeCur || !label.equals(pin.lastBadgeLabel)) {
+            if (cur != pin.lastBadgeCur || !label.equals(pin.lastBadgeLabel) || brkState != pin.lastBadgeBrkState) {
                 pin.lastBadgeCur = cur;
                 pin.lastBadgeLabel = label;
+                pin.lastBadgeBrkState = brkState;
+                pin.badge.setSeeThrough(brkState > 0);
+                pin.badge.setBackgroundColor(brkState == 2
+                        ? Color.fromARGB(0xD0, 0x42, 0x24, 0x06)
+                        : (brkState == 1 ? Color.fromARGB(0xC8, 0x2E, 0x22, 0x06) : Color.fromARGB(0xB8, 0x09, 0x10, 0x18)));
+                String brkPrefix = brkState > 0
+                        ? ((brkState == 2 ? ChatColor.YELLOW : ChatColor.GOLD) + "" + ChatColor.BOLD + "🎯 ")
+                        : "";
                 String lblPart = (!label.isEmpty() && !label.equalsIgnoreCase("CH" + chId))
-                        ? ChatColor.GRAY + " " + label : "";
+                        ? ChatColor.GRAY + " " + ProbeScopeModel.truncate(label, 10) : "";
                 ChatColor valCol = cur > 0 ? ChatColor.WHITE : ChatColor.DARK_GRAY;
-                pin.badge.setText(channelChatColor(chId) + "" + ChatColor.BOLD + "● CH" + chId
+                pin.badge.setText(brkPrefix + channelChatColor(chId) + "" + ChatColor.BOLD + "● " + chId
                         + lblPart + " " + valCol + ChatColor.BOLD + cur);
             }
         }
@@ -325,128 +360,73 @@ final class SpigotProbeScopeOverlay {
                 panelNew = true;
                 lastPanelHash = Long.MIN_VALUE;
             }
-            long hash = computePanelHash(packed, count, regionName);
+            long hash = ProbeScopeModel.computePanelHash(
+                    packed, regionName,
+                    breakpointChannel, breakpointArmed, breakpointMode, breakpointThreshold,
+                    this::getLabel);
             if (panelNew || hash != lastPanelHash) {
                 lastPanelHash = hash;
-                scopePanel.setText(buildLogicAnalyzerText(packed, count, regionName));
+                scopePanel.setText(buildLogicAnalyzerText(packed, regionName));
             }
         }
     }
 
-    private long computePanelHash(int[] packed, int count, String regionName) {
-        long h = 1469598103934665603L;
-        h = (h ^ regionName.hashCode()) * 1099511628211L;
-        for (int k = 0; k < 4; k++) h = (h ^ packed[k]) * 1099511628211L;
-        for (int i = 0; i < count; i++) {
-            int base = PACKED_HEADER_LEN + i * PACKED_CHANNEL_STRIDE;
-            if (base + PACKED_CHANNEL_STRIDE > packed.length) break;
-            int chId = packed[base];
-            h = (h ^ chId) * 1099511628211L;
-            h = (h ^ getLabel(chId).hashCode()) * 1099511628211L;
-            for (int k = 4; k < PACKED_CHANNEL_STRIDE; k++) {
-                h = (h ^ packed[base + k]) * 1099511628211L;
-            }
-        }
-        return h;
-    }
+    private String buildLogicAnalyzerText(int[] packed, String regionName) {
+        ProbeScopeModel.FrameSnapshot frame = ProbeScopeModel.decode(packed);
+        String badge = frame.modeBadge(breakpointChannel, breakpointArmed, breakpointMode, breakpointThreshold);
+        ChatColor badgeCol = (breakpointChannel > 0 && (breakpointArmed || frame.frozen()))
+                ? ChatColor.GOLD
+                : (frame.frozen() ? ChatColor.YELLOW : (frame.triggerChannel() > 0 ? ChatColor.GREEN : ChatColor.AQUA));
 
-    private String buildLogicAnalyzerText(int[] packed, int count, String regionName) {
-        int triggerChannel = packed[1];
-        int triggerCol = packed[2];
-        int trigFlags = packed[3];
-        boolean armed = (trigFlags & 1) != 0;
-        boolean single = (trigFlags & 2) != 0;
-        boolean frozen = (trigFlags & 4) != 0;
-
-        String trigDesc = triggerChannel == 0
-                ? "LIVE"
-                : "CH" + triggerChannel + (frozen ? " [CAPTURED]" : (armed ? (single ? " [ARMED]" : " [AUTO]") : " [HOLD]"));
-        ChatColor tc = frozen ? ChatColor.YELLOW : (triggerChannel != 0 ? ChatColor.GREEN : ChatColor.AQUA);
-
-        int refChId = triggerChannel > 0 ? triggerChannel : packed[PACKED_HEADER_LEN];
-        int refEdgeCol = -1;
-        for (int i = 0; i < count; i++) {
-            int base = PACKED_HEADER_LEN + i * PACKED_CHANNEL_STRIDE;
-            if (base + PACKED_CHANNEL_STRIDE > packed.length) break;
-            if (packed[base] == refChId) {
-                refEdgeCol = (triggerChannel == refChId && triggerCol >= 0)
-                        ? triggerCol
-                        : findRisingEdgeCol(packed, base + PACKED_CHANNEL_META, -1);
-                break;
-            }
-        }
-
-        int cols = SpigotPackServer.SCOPE_COLUMNS;
         StringBuilder sb = new StringBuilder(512);
         sb.append(ChatColor.AQUA).append(ChatColor.BOLD).append("⚡ ")
                 .append(ChatColor.WHITE).append(ChatColor.BOLD).append(regionName)
-                .append(ChatColor.GRAY).append("  •  Logic Analyzer (64t)  •  ")
-                .append(tc).append(ChatColor.BOLD).append(trigDesc)
-                .append("\n").append(ChatColor.DARK_GRAY).append("                 ");
-        for (int c = 0; c < cols; c++) {
-            if (c == triggerCol) sb.append('▼');
-            else if (c == 0) sb.append('0');
-            else if ((c & 15) == 0) sb.append('┆');
-            else if ((c & 7) == 0) sb.append('·');
-            else sb.append(' ');
+                .append(ChatColor.DARK_GRAY).append(" · Scope  ")
+                .append(badgeCol).append(ChatColor.BOLD).append(badge);
+
+        if (frame.count() <= 0) {
+            sb.append("\n").append(ChatColor.GRAY).append("No probes attached yet")
+                    .append("\n").append(ChatColor.DARK_GRAY).append("Right-click blocks with Probe Wand or run /nuc probe");
+            return sb.toString();
         }
-        sb.append("  Δt    Pulse");
 
-        for (int i = 0; i < count; i++) {
-            int base = PACKED_HEADER_LEN + i * PACKED_CHANNEL_STRIDE;
-            if (base + PACKED_CHANNEL_STRIDE > packed.length) break;
-            int chId = packed[base];
-            int cur = packed[base + 4];
-            int edges = packed[base + 7];
-            int period = packed[base + 8];
-            int pulse = packed[base + 9];
-            int dutyX10 = packed[base + 10];
-            String label = truncate(getLabel(chId), 8);
-            ChatColor cc = channelChatColor(chId);
+        for (ProbeScopeModel.ChannelSnapshot ch : frame.channels()) {
+            ChatColor cc = channelChatColor(ch.channelId());
+            String label = ProbeScopeModel.truncate(getLabel(ch.channelId()), 8);
+            boolean isBrk = breakpointChannel == ch.channelId() && (breakpointArmed || breakpointHit);
 
-            int sampleBase = base + PACKED_CHANNEL_META;
-            int edgeCol = findRisingEdgeCol(packed, sampleBase, refEdgeCol >= 0 ? Math.max(0, refEdgeCol - 4) : -1);
-            String deltaStr;
-            ChatColor deltaCol;
-            if (chId == refChId) {
-                deltaStr = refEdgeCol >= 0 ? "REF " : "DC  ";
-                deltaCol = ChatColor.YELLOW;
-            } else if (refEdgeCol >= 0 && edgeCol >= 0) {
-                int dt = edgeCol - refEdgeCol;
-                deltaStr = dt == 0 ? "0t  " : String.format(Locale.ROOT, "%-4s", String.format(Locale.ROOT, "%+dt", dt));
-                deltaCol = dt == 0 ? ChatColor.GREEN : ChatColor.AQUA;
-            } else {
-                deltaStr = "—   ";
-                deltaCol = ChatColor.DARK_GRAY;
-            }
+            sb.append("\n")
+                    .append(isBrk ? ChatColor.GOLD : cc).append(ChatColor.BOLD).append(isBrk ? "🎯 " : "● ")
+                    .append(ChatColor.WHITE).append(String.format(Locale.ROOT, "%-2d %-8s ", ch.channelId(), label))
+                    .append(ch.current() > 0 ? ChatColor.GREEN : ChatColor.DARK_GRAY).append(ChatColor.BOLD)
+                    .append(String.format(Locale.ROOT, "%2d ", ch.current()));
 
-            String pulseStr = period > 0
-                    ? String.format(Locale.ROOT, "pw%-2dt %.1fHz", pulse, 20.0 / period)
-                    : (pulse > 0
-                            ? String.format(Locale.ROOT, "pw%-2dt %.0f%%", pulse, dutyX10 / 10.0)
-                            : (edges > 0 ? edges + "↑" : "DC"));
-
-            sb.append("\n").append(cc).append(ChatColor.BOLD).append("● ")
-                    .append(ChatColor.WHITE).append(String.format(Locale.ROOT, "CH%-2d %-8s ", chId, label))
-                    .append(cur > 0 ? ChatColor.GREEN : ChatColor.DARK_GRAY).append(ChatColor.BOLD)
-                    .append(String.format(Locale.ROOT, "%2d ", cur))
-                    .append(cc);
-            for (int c = 0; c < cols; c++) {
-                if (c == triggerCol) {
-                    sb.append(ChatColor.YELLOW).append(ChatColor.BOLD).append('┃').append(cc);
+            List<ProbeScopeModel.WaveRun> runs = ProbeScopeModel.buildWaveRuns(
+                    packed, ch.sampleBase(), frame.triggerCol(), 0, ProbeScopeModel.SCOPE_COLUMNS, true);
+            for (ProbeScopeModel.WaveRun run : runs) {
+                if (run.kind() == 2) {
+                    sb.append(ChatColor.YELLOW).append(ChatColor.BOLD).append(run.glyphs());
+                } else if (run.kind() == 1) {
+                    sb.append(cc).append(run.glyphs());
                 } else {
-                    int v = Math.max(0, Math.min(15, packed[sampleBase + c]));
-                    sb.append(SPARKS.charAt((v * 7) / 15));
+                    sb.append(ChatColor.DARK_GRAY).append(run.glyphs());
                 }
             }
-            sb.append("  ").append(deltaCol).append(ChatColor.BOLD).append(deltaStr)
-                    .append(" ").append(ChatColor.GRAY).append(pulseStr);
-        }
-        return sb.toString();
-    }
 
-    private static String truncate(String s, int max) {
-        return s.length() <= max ? s : s.substring(0, max - 1) + "…";
+            ChatColor deltaCol = switch (ch.deltaKind()) {
+                case 0 -> ChatColor.YELLOW;
+                case 1 -> ChatColor.GREEN;
+                case 2 -> ChatColor.AQUA;
+                default -> ChatColor.DARK_GRAY;
+            };
+            sb.append("  ").append(deltaCol).append(ChatColor.BOLD)
+                    .append(String.format(Locale.ROOT, "%-4s ", ch.deltaLabel()))
+                    .append(ChatColor.GRAY).append(ch.metricLabel());
+        }
+
+        sb.append("\n").append(ChatColor.DARK_GRAY)
+                .append("64t window (2t/col) · /nuc scope arm | live | export · /nuc break");
+        return sb.toString();
     }
 
     private ItemDisplay createPinBoxEntity(World world, int wx, int wy, int wz) {
@@ -463,18 +443,18 @@ final class SpigotProbeScopeOverlay {
         });
     }
 
-    private TextDisplay createPinBadgeEntity(World world, int wx, int wy, int wz) {
-        return world.spawn(new Location(world, wx + 0.5, wy + 1.18, wz + 0.5), TextDisplay.class, d -> {
+    private TextDisplay createPinBadgeEntity(World world, int wx, int wy, int wz, boolean seeThrough) {
+        return world.spawn(new Location(world, wx + 0.5, wy + 1.16, wz + 0.5), TextDisplay.class, d -> {
             d.setPersistent(false);
             d.setVisibleByDefault(false);
             d.setBillboard(Display.Billboard.CENTER);
             d.setBrightness(new Display.Brightness(15, 15));
-            d.setBackgroundColor(Color.fromARGB(0xB8, 0x08, 0x10, 0x18));
+            d.setBackgroundColor(Color.fromARGB(0xB8, 0x09, 0x10, 0x18));
             d.setShadowed(true);
-            d.setSeeThrough(true);
-            d.setLineWidth(160);
+            d.setSeeThrough(seeThrough);
+            d.setLineWidth(140);
             d.setTransformation(new Transformation(
-                    new Vector3f(0, 0, 0), new Quaternionf(), new Vector3f(0.45f, 0.45f, 0.45f), new Quaternionf()));
+                    new Vector3f(0, 0, 0), new Quaternionf(), new Vector3f(0.42f, 0.42f, 0.42f), new Quaternionf()));
             d.setViewRange(4.0f);
         });
     }
@@ -485,12 +465,12 @@ final class SpigotProbeScopeOverlay {
             d.setVisibleByDefault(false);
             d.setBillboard(Display.Billboard.VERTICAL);
             d.setBrightness(new Display.Brightness(15, 15));
-            d.setBackgroundColor(Color.fromARGB(0xE4, 0x06, 0x0B, 0x14));
+            d.setBackgroundColor(Color.fromARGB(0xE8, 0x07, 0x0C, 0x16));
             d.setShadowed(true);
             d.setAlignment(TextDisplay.TextAlignment.LEFT);
-            d.setLineWidth(1200);
+            d.setLineWidth(760);
             d.setTransformation(new Transformation(
-                    new Vector3f(0, 0, 0), new Quaternionf(), new Vector3f(0.48f, 0.48f, 0.48f), new Quaternionf()));
+                    new Vector3f(0, 0, 0), new Quaternionf(), new Vector3f(0.56f, 0.56f, 0.56f), new Quaternionf()));
             d.setViewRange(6.0f);
         });
     }

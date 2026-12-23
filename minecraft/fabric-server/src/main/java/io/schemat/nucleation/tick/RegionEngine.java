@@ -2570,12 +2570,60 @@ public final class RegionEngine {
         });
         if (removed[0]) {
             probeOverlay.removeLabel(channelId);
+            if (breakpointChannel == channelId) {
+                breakpointArmed = false;
+                breakpointChannel = 0;
+                lastProbeFrozen = false;
+                syncBreakpointToOverlay();
+            }
             activeProbeCount = (packedOut[0] != null && packedOut[0].length > 0) ? packedOut[0][0] : 0;
             if (level != null) {
                 probeOverlay.tick(level, packedOut[0], name);
             }
         }
         return removed[0];
+    }
+
+    public boolean renameProbe(ServerLevel level, int channelId, String label) {
+        if (!hasProbeChannel(channelId) || label == null || label.isBlank()) {
+            return false;
+        }
+        probeOverlay.setLabel(channelId, label.trim());
+        refreshProbeOverlay(level);
+        return true;
+    }
+
+    public boolean hasProbeChannel(int channelId) {
+        if (channelId <= 0) {
+            return false;
+        }
+        int[] packed = fetchProbesPacked();
+        int count = packed.length >= ProbeScopeOverlay.PACKED_HEADER_LEN ? packed[0] : 0;
+        for (int i = 0; i < count; i++) {
+            int base = ProbeScopeOverlay.PACKED_HEADER_LEN + i * ProbeScopeOverlay.PACKED_CHANNEL_STRIDE;
+            if (base + ProbeScopeOverlay.PACKED_CHANNEL_STRIDE > packed.length) break;
+            if (packed[base] == channelId) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public int resolveProbeChannel(String token) {
+        if (token == null || token.isBlank()) {
+            return -1;
+        }
+        String t = token.trim();
+        String digits = t.toLowerCase(Locale.ROOT).startsWith("ch") ? t.substring(2) : t;
+        try {
+            int parsed = Integer.parseInt(digits);
+            if (hasProbeChannel(parsed)) {
+                return parsed;
+            }
+        } catch (NumberFormatException ignored) {
+        }
+        int byLabel = probeOverlay.findChannelByLabel(t);
+        return (byLabel > 0 && hasProbeChannel(byLabel)) ? byLabel : -1;
     }
 
     public void clearProbes(ServerLevel level) {
@@ -2585,9 +2633,16 @@ public final class RegionEngine {
             }
         });
         activeProbeCount = 0;
+        breakpointArmed = false;
+        breakpointChannel = 0;
+        lastProbeFrozen = false;
+        syncBreakpointToOverlay();
         probeOverlay.clearLabels();
         if (level != null) {
-            probeOverlay.destroy(level);
+            probeOverlay.clearPinsOnly(level);
+            if (probeOverlay.isScopeVisible()) {
+                probeOverlay.tick(level, new int[]{0, 0, -1, 0, 0, 0}, name);
+            }
         }
     }
 
@@ -2598,6 +2653,11 @@ public final class RegionEngine {
     /** Trigger modes: 0=Rising, 1=Falling, 2=Gt (>thr), 3=Lt (<thr), 4=Eq (==thr). */
     public void setProbeTriggerEx(
             ServerLevel level, int channelId, int mode, int threshold, boolean singleShot) {
+        if (channelId <= 0) {
+            this.breakpointArmed = false;
+            this.lastProbeFrozen = false;
+            syncBreakpointToOverlay();
+        }
         final int[][] packedOut = new int[1][];
         withNativeLock(() -> {
             if (handle == 0) {
@@ -2979,30 +3039,40 @@ public final class RegionEngine {
         return breakpointArmed;
     }
 
+    public boolean isBreakpointHit() {
+        return breakpointChannel > 0 && !breakpointArmed && lastProbeFrozen;
+    }
+
     public int getBreakpointChannel() {
         return breakpointChannel;
     }
 
+    public int getBreakpointMode() {
+        return breakpointMode;
+    }
+
+    public int getBreakpointThreshold() {
+        return breakpointThreshold;
+    }
+
     public String getBreakpointSummary() {
-        if (breakpointChannel <= 0) {
-            return "none";
-        }
-        String modeStr = switch (breakpointMode) {
-            case 1 -> "falling";
-            case 2 -> ">" + breakpointThreshold;
-            case 3 -> "<" + breakpointThreshold;
-            case 4 -> "==" + breakpointThreshold;
-            default -> "rising";
-        };
-        return "CH" + breakpointChannel + " " + modeStr;
+        return ProbeScopeModel.formatBreakpointSummary(breakpointChannel, breakpointMode, breakpointThreshold);
+    }
+
+    private void syncBreakpointToOverlay() {
+        probeOverlay.setBreakpointState(
+                breakpointChannel, breakpointArmed, breakpointMode, breakpointThreshold,
+                breakpointChannel > 0 && !breakpointArmed && lastProbeFrozen);
     }
 
     /**
-     * Hardware debugger breakpoint: auto-enables tick history recording (1024 frames)
-     * and arms a single-shot probe trigger. When the condition trips in Rust, the region
-     * automatically pauses on that exact tick so players can scrub backward with `/nuc back`.
+     * Hardware debugger breakpoint: validates probe existence, auto-enables tick history recording
+     * (1024 frames), and arms a single-shot trigger. Returns {@code null} if {@code channelId} is missing.
      */
     public String armBreakpoint(ServerLevel level, int channelId, int mode, int threshold) {
+        if (!hasProbeChannel(channelId)) {
+            return null;
+        }
         if (!cachedHistoryRecording) {
             setHistoryRecording(true, 1024);
         }
@@ -3011,16 +3081,18 @@ public final class RegionEngine {
         this.breakpointThreshold = threshold;
         this.lastProbeFrozen = false;
         this.breakpointArmed = true;
+        syncBreakpointToOverlay();
         setProbeTriggerEx(level, channelId, mode, threshold, true);
         return getBreakpointSummary();
     }
 
     public boolean rearmBreakpoint(ServerLevel level) {
-        if (breakpointChannel <= 0) {
+        if (breakpointChannel <= 0 || !hasProbeChannel(breakpointChannel)) {
             return false;
         }
         this.lastProbeFrozen = false;
         this.breakpointArmed = true;
+        syncBreakpointToOverlay();
         rearmProbeTrigger(level);
         if (paused) {
             setPaused(false);
@@ -3032,6 +3104,7 @@ public final class RegionEngine {
         this.breakpointArmed = false;
         this.breakpointChannel = 0;
         this.lastProbeFrozen = false;
+        syncBreakpointToOverlay();
         setProbeTriggerEx(level, 0, 0, 0, false);
     }
 
@@ -3066,7 +3139,7 @@ public final class RegionEngine {
     }
 
     private void refreshProbeOverlay(ServerLevel level) {
-        if (activeProbeCount <= 0 || level == null || handle == 0) {
+        if ((activeProbeCount <= 0 && !probeOverlay.isScopeVisible()) || level == null || handle == 0) {
             return;
         }
         // Skip JNI fetch when zero players are nearby UNLESS a hardware breakpoint is actively armed!
@@ -3084,6 +3157,7 @@ public final class RegionEngine {
             if (frozen && !lastProbeFrozen) {
                 lastProbeFrozen = true;
                 breakpointArmed = false;
+                syncBreakpointToOverlay();
                 if (activeWarp) {
                     cancelWarp();
                 }

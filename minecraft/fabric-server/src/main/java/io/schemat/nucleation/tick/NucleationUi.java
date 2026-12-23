@@ -6,9 +6,11 @@ import net.minecraft.network.chat.ClickEvent;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.HoverEvent;
 import net.minecraft.network.chat.MutableComponent;
+import net.minecraft.network.chat.TextColor;
 import net.minecraft.server.level.ServerPlayer;
 
 import java.util.Collection;
+import java.util.List;
 import java.util.Locale;
 
 /**
@@ -351,7 +353,7 @@ public final class NucleationUi {
                 .append(sp())
                 .append(tabPill("Visuals", TAB_VISUALS, tab, n))
                 .append(sp())
-                .append(tabPill("Tools", TAB_TOOLS, tab, n))
+                .append(tabPill("Debug", TAB_TOOLS, tab, n))
                 .append(sp())
                 .append(tabPill("Config", TAB_CONFIG, tab, n));
         src.sendSuccess(() -> tabs, false);
@@ -491,11 +493,15 @@ public final class NucleationUi {
 
         MutableComponent row3 = Component.literal("  HUD ")
                 .withStyle(ChatFormatting.GRAY)
-                .append(hudPill("Cockpit", "bar", hudMode == NucleationHudManager.HudMode.BAR))
+                .append(hudPill("Compact", "compact", hudMode == NucleationHudManager.HudMode.COMPACT))
+                .append(sp())
+                .append(hudPill("Cockpit", "cockpit", hudMode == NucleationHudManager.HudMode.BAR))
+                .append(sp())
+                .append(hudPill("Debug", "debug", hudMode == NucleationHudManager.HudMode.DEBUG))
                 .append(sp())
                 .append(hudPill("Sidebar", "sidebar", hudMode == NucleationHudManager.HudMode.SIDEBAR))
                 .append(sp())
-                .append(hudPill("BossBar", "boss", hudMode == NucleationHudManager.HudMode.BOSS))
+                .append(hudPill("Boss", "boss", hudMode == NucleationHudManager.HudMode.BOSS))
                 .append(sp())
                 .append(hudPill("Off", "off", hudMode == NucleationHudManager.HudMode.OFF))
                 .append(sep())
@@ -533,28 +539,222 @@ public final class NucleationUi {
                 .withStyle(ChatFormatting.GRAY)
                 .append(pill("+ Probe", "/nuc probe", "Attach probe to looked-at block", ChatFormatting.LIGHT_PURPLE))
                 .append(sp())
-                .append(pill("Wand", "/nuc probe wand", "Give right-click Probe Wand", ChatFormatting.AQUA))
+                .append(suggestPill("+ Bus", "/nuc probe bus data 8", "Auto-probe a multi-bit bus starting at looked-at block", ChatFormatting.LIGHT_PURPLE))
                 .append(sp())
-                .append(pill("List:" + r.getProbeCount(), "/nuc probe list " + n, "Show multimeter readout", ChatFormatting.WHITE))
+                .append(pill("Wand", "/nuc probe wand", "Right-click: probe · Sneak+Right-click: breakpoint", ChatFormatting.AQUA))
                 .append(sp())
-                .append(r.isScopeVisible()
-                        ? primaryPill("Scope:ON", "/nuc scope off " + n, "Hide 64-tick oscilloscope", ChatFormatting.GREEN)
-                        : pill("Scope", "/nuc scope " + n, "Place 64-tick floating oscilloscope", ChatFormatting.AQUA))
-                .append(sp())
-                .append(pill("VCD", "/nuc scope export " + n, "Export GTKWave .vcd trace", ChatFormatting.GRAY));
-
-        MutableComponent row2 = Component.literal("  Lab    ")
-                .withStyle(ChatFormatting.GRAY)
-                .append(pill("Fuzz Door", "/nuc fuzz quick door " + n, "Run 64-seed door reliability fuzz", ChatFormatting.GOLD))
-                .append(sp())
-                .append(pill("Fuzz Storage", "/nuc fuzz quick storage " + n, "Run 64-seed storage/shulker fuzz", ChatFormatting.GOLD))
+                .append(pill("List:" + r.getProbeCount(), "/nuc probe list " + n, "Open live multimeter readout", ChatFormatting.WHITE))
                 .append(sep())
+                .append(r.isScopeVisible()
+                        ? primaryPill("Scope:ON", "/nuc scope off " + n, "Hide 3D Logic Analyzer panel", ChatFormatting.GREEN)
+                        : pill("Scope", "/nuc scope " + n, "Place floating 3D Logic Analyzer", ChatFormatting.AQUA))
+                .append(sp())
+                .append(pill("VCD", "/nuc scope export " + n, "Export 64-tick GTKWave .vcd trace", ChatFormatting.GRAY));
+
+        MutableComponent row2 = Component.literal("  Debug  ").withStyle(ChatFormatting.GRAY);
+        if (r.isBreakpointArmed()) {
+            row2.append(primaryPill("🎯 " + r.getBreakpointSummary(), "/nuc break " + n, "Inspect active hardware breakpoint", ChatFormatting.GOLD))
+                    .append(sp())
+                    .append(pill("✕ Disarm", "/nuc break clear " + n, "Disarm hardware breakpoint", ChatFormatting.RED));
+        } else if (r.isBreakpointHit()) {
+            row2.append(primaryPill("🎯 HIT " + r.getBreakpointSummary(), "/nuc break " + n, "Open breakpoint scrub controls", ChatFormatting.YELLOW))
+                    .append(sp())
+                    .append(pill("◀-1t", "/nuc back 1 " + n, "Scrub back 1 tick", ChatFormatting.AQUA))
+                    .append(sp())
+                    .append(pill("▶+1t", "/nuc step 1 " + n, "Step forward 1 tick", ChatFormatting.GREEN))
+                    .append(sp())
+                    .append(pill("Re-arm", "/nuc break arm " + n, "Re-arm breakpoint & resume", ChatFormatting.GOLD));
+        } else {
+            row2.append(pill("🎯 Breakpoints", "/nuc break " + n, "Open hardware breakpoint panel", ChatFormatting.GOLD));
+            if (r.getProbeCount() > 0) {
+                row2.append(sp())
+                        .append(pill("Break Here", "/nuc break here", "Arm rising-edge breakpoint on looked-at block", ChatFormatting.YELLOW));
+            }
+        }
+        row2.append(sep())
+                .append(pill("Fuzz", "/nuc fuzz quick door " + n, "Run 64-seed reliability fuzz", ChatFormatting.GOLD))
+                .append(sp())
                 .append(pill("Evolve", "/nuc evolve 20 32 fast " + n, "Optimize repeater/comparator timings", ChatFormatting.LIGHT_PURPLE))
                 .append(sp())
-                .append(pill("Apply", "/nuc evolve apply " + n, "Apply winning evolved timings live", ChatFormatting.GREEN));
+                .append(pill("Apply", "/nuc evolve apply " + n, "Apply winning evolved timings", ChatFormatting.GREEN));
 
         src.sendSuccess(() -> row1, false);
         src.sendSuccess(() -> row2, false);
+    }
+
+    // -------------------------------------------------------------------------
+    // Unified Probe, Scope & Breakpoint Panels
+    // -------------------------------------------------------------------------
+
+    public static void sendProbeList(CommandSourceStack src, RegionEngine r, int[] packed) {
+        String n = r.getName();
+        ProbeScopeModel.FrameSnapshot frame = ProbeScopeModel.decode(packed);
+        if (frame.count() <= 0) {
+            MutableComponent empty = regionPrefix(n)
+                    .append(Component.literal("No probes attached  ").withStyle(ChatFormatting.GRAY))
+                    .append(pill("+ Probe", "/nuc probe", "Attach probe to looked-at block", ChatFormatting.AQUA))
+                    .append(sp())
+                    .append(pill("Wand", "/nuc probe wand", "Right-click: probe · Sneak+Right-click: breakpoint", ChatFormatting.YELLOW))
+                    .append(sp())
+                    .append(suggestPill("+ Bus", "/nuc probe bus data 8", "Auto-probe multi-bit redstone bus", ChatFormatting.LIGHT_PURPLE));
+            src.sendSuccess(() -> empty, false);
+            return;
+        }
+
+        String badge = frame.modeBadge(
+                r.getBreakpointChannel(), r.isBreakpointArmed(), r.getBreakpointMode(), r.getBreakpointThreshold());
+        MutableComponent header = regionPrefix(n)
+                .append(Component.literal("Probes (" + frame.count() + ") ").withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
+                .append(Component.literal(badge + "  ").withStyle(r.isBreakpointArmed() ? ChatFormatting.GOLD : ChatFormatting.AQUA, ChatFormatting.BOLD))
+                .append(r.isScopeVisible()
+                        ? primaryPill("Scope:ON", "/nuc scope off " + n, "Hide 3D Logic Analyzer", ChatFormatting.GREEN)
+                        : pill("Scope", "/nuc scope " + n, "Place 3D Logic Analyzer", ChatFormatting.AQUA))
+                .append(sp())
+                .append(pill("Break", "/nuc break " + n, "Open hardware breakpoint panel", ChatFormatting.GOLD))
+                .append(sp())
+                .append(pill("VCD", "/nuc scope export " + n, "Export 64-tick VCD trace", ChatFormatting.LIGHT_PURPLE))
+                .append(sp())
+                .append(pill("Clear", "/nuc probe clear " + n, "Remove all probes", ChatFormatting.RED));
+        src.sendSuccess(() -> header, false);
+
+        int ox = r.getBox().minX();
+        int oy = r.getBox().minY();
+        int oz = r.getBox().minZ();
+        for (ProbeScopeModel.ChannelSnapshot ch : frame.channels()) {
+            int chId = ch.channelId();
+            int wx = ox + ch.relX();
+            int wy = oy + ch.relY();
+            int wz = oz + ch.relZ();
+            String label = r.getProbeLabel(chId);
+            TextColor tc = ProbeScopeOverlay.channelTextColor(chId);
+            boolean isBrk = r.getBreakpointChannel() == chId && (r.isBreakpointArmed() || r.isBreakpointHit());
+            String detailHover = String.format(
+                    Locale.ROOT,
+                    "CH%d · %s\nPos: (%d, %d, %d)\nSignal: %d · %s · Δt %s\nEdges: %d · Duty: %.0f%%\nClick to rename",
+                    chId, label, wx, wy, wz, ch.current(), ch.metricLabel(), ch.deltaLabel(), ch.edges(), ch.dutyX10() / 10.0);
+
+            MutableComponent row = Component.literal("  ")
+                    .append(Component.literal(isBrk ? "🎯 " : "● ")
+                            .withStyle(s -> s.withColor(isBrk ? TextColor.fromLegacyFormat(ChatFormatting.GOLD) : tc).withBold(true)))
+                    .append(Component.literal(String.format(Locale.ROOT, "CH%-2d %-9s ", chId, ProbeScopeModel.truncate(label, 9)))
+                            .withStyle(s -> s
+                                    .withColor(ChatFormatting.WHITE)
+                                    .withClickEvent(new ClickEvent.SuggestCommand("/nuc probe rename " + chId + " "))
+                                    .withHoverEvent(new HoverEvent.ShowText(Component.literal(detailHover)))))
+                    .append(Component.literal(String.format(Locale.ROOT, "%2d ", ch.current()))
+                            .withStyle(ch.current() > 0 ? ChatFormatting.GREEN : ChatFormatting.DARK_GRAY, ChatFormatting.BOLD));
+
+            // Last 16 ticks with dim-baseline / bright-active contrast
+            List<ProbeScopeModel.WaveRun> runs = ProbeScopeModel.buildWaveRuns(
+                    packed, ch.sampleBase(), -1, ProbeScopeModel.SCOPE_COLUMNS - 16, 16, false);
+            for (ProbeScopeModel.WaveRun run : runs) {
+                if (run.kind() == 1) {
+                    row.append(Component.literal(run.glyphs()).withStyle(s -> s.withColor(tc)));
+                } else {
+                    row.append(Component.literal(run.glyphs()).withStyle(ChatFormatting.DARK_GRAY));
+                }
+            }
+
+            ChatFormatting deltaCol = switch (ch.deltaKind()) {
+                case 0 -> ChatFormatting.YELLOW;
+                case 1 -> ChatFormatting.GREEN;
+                case 2 -> ChatFormatting.AQUA;
+                default -> ChatFormatting.DARK_GRAY;
+            };
+            row.append(Component.literal(" " + ch.deltaLabel()).withStyle(deltaCol, ChatFormatting.BOLD))
+                    .append(Component.literal(" " + ch.metricLabel() + " ").withStyle(ChatFormatting.GRAY))
+                    .append(isBrk
+                            ? primaryPill("🎯", "/nuc break clear " + n, "Disarm breakpoint on CH" + chId, ChatFormatting.GOLD)
+                            : pill("🎯", "/nuc break " + chId + " rising " + n, "Arm rising-edge breakpoint on CH" + chId, ChatFormatting.YELLOW))
+                    .append(sp())
+                    .append(pill("Trig", "/nuc scope trigger " + chId + " single " + n, "Single-shot scope trigger on CH" + chId, ChatFormatting.AQUA))
+                    .append(sp())
+                    .append(pill("×", "/nuc probe remove " + chId + " " + n, "Remove CH" + chId, ChatFormatting.RED));
+            src.sendSuccess(() -> row, false);
+        }
+    }
+
+    public static void sendBreakpointPanel(CommandSourceStack src, RegionEngine r) {
+        String n = r.getName();
+        if (r.isBreakpointArmed()) {
+            String lbl = r.getProbeLabel(r.getBreakpointChannel());
+            MutableComponent line = regionPrefix(n)
+                    .append(Component.literal("🎯 ARMED ").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD))
+                    .append(Component.literal(r.getBreakpointSummary() + " (" + lbl + ")  ").withStyle(ChatFormatting.WHITE))
+                    .append(pill("Scope", "/nuc scope " + n, "Show 3D Logic Analyzer", ChatFormatting.AQUA))
+                    .append(sp())
+                    .append(pill("✕ Disarm", "/nuc break clear " + n, "Disarm breakpoint", ChatFormatting.RED));
+            src.sendSuccess(() -> line, false);
+            return;
+        }
+        if (r.isBreakpointHit()) {
+            String lbl = r.getProbeLabel(r.getBreakpointChannel());
+            MutableComponent line1 = regionPrefix(n)
+                    .append(Component.literal("🎯 HIT ").withStyle(ChatFormatting.YELLOW, ChatFormatting.BOLD))
+                    .append(Component.literal(r.getBreakpointSummary() + " (" + lbl + ") @ #" + r.getLastStats().totalTicks() + "  ")
+                            .withStyle(ChatFormatting.GRAY))
+                    .append(pill("◀ -1t", "/nuc back 1 " + n, "Scrub back 1 tick", ChatFormatting.AQUA))
+                    .append(sp())
+                    .append(pill("◀ -5t", "/nuc back 5 " + n, "Scrub back 5 ticks", ChatFormatting.AQUA))
+                    .append(sp())
+                    .append(pill("▶ +1t", "/nuc step 1 " + n, "Step forward 1 tick", ChatFormatting.GREEN))
+                    .append(sp())
+                    .append(pill("▶ Resume", "/nuc resume " + n, "Resume running", ChatFormatting.GREEN))
+                    .append(sp())
+                    .append(primaryPill("🎯 Re-arm", "/nuc break arm " + n, "Re-arm breakpoint & resume", ChatFormatting.GOLD))
+                    .append(sp())
+                    .append(pill("✕ Clear", "/nuc break clear " + n, "Clear breakpoint", ChatFormatting.RED));
+            src.sendSuccess(() -> line1, false);
+            return;
+        }
+
+        int[] packed = r.fetchProbesPacked();
+        ProbeScopeModel.FrameSnapshot frame = ProbeScopeModel.decode(packed);
+        MutableComponent head = regionPrefix(n)
+                .append(Component.literal("Breakpoints").withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
+                .append(Component.literal(" · idle  ").withStyle(ChatFormatting.GRAY))
+                .append(pill("🎯 Break Here", "/nuc break here", "Auto-probe & arm rising-edge breakpoint on looked-at block", ChatFormatting.GOLD))
+                .append(sp())
+                .append(pill("Wand", "/nuc probe wand", "Right-click: probe · Sneak+Right-click: breakpoint", ChatFormatting.AQUA));
+        src.sendSuccess(() -> head, false);
+
+        if (frame.count() <= 0) {
+            src.sendSuccess(() -> Component.literal("  Attach a probe first, or look at a block and click [🎯 Break Here].")
+                    .withStyle(ChatFormatting.GRAY), false);
+            return;
+        }
+
+        MutableComponent pick = Component.literal("  Arm: ").withStyle(ChatFormatting.DARK_GRAY);
+        int shown = Math.min(frame.channels().size(), 6);
+        for (int i = 0; i < shown; i++) {
+            ProbeScopeModel.ChannelSnapshot ch = frame.channels().get(i);
+            String lbl = ProbeScopeModel.truncate(r.getProbeLabel(ch.channelId()), 7);
+            if (i > 0) pick.append(sp());
+            pick.append(pill("CH" + ch.channelId() + " " + lbl + " ↑",
+                    "/nuc break " + ch.channelId() + " rising " + n,
+                    "Pause on rising edge of CH" + ch.channelId() + " (" + lbl + ")",
+                    ChatFormatting.YELLOW));
+        }
+        if (frame.channels().size() > shown) {
+            pick.append(sp()).append(pill("All…", "/nuc probe list " + n, "View all channels", ChatFormatting.GRAY));
+        }
+        src.sendSuccess(() -> pick, false);
+    }
+
+    public static void sendScopeControls(CommandSourceStack src, RegionEngine r, String headline) {
+        String n = r.getName();
+        MutableComponent msg = regionPrefix(n)
+                .append(Component.literal(headline + "  ").withStyle(ChatFormatting.AQUA))
+                .append(pill("Re-arm", "/nuc scope arm " + n, "Arm next single-shot edge capture", ChatFormatting.GREEN))
+                .append(sp())
+                .append(pill("Live", "/nuc scope trigger free " + n, "Switch to live scrolling mode", ChatFormatting.YELLOW))
+                .append(sp())
+                .append(pill("Break", "/nuc break " + n, "Open hardware breakpoint panel", ChatFormatting.GOLD))
+                .append(sp())
+                .append(pill("VCD", "/nuc scope export " + n, "Export 64-tick waveform to GTKWave .vcd", ChatFormatting.LIGHT_PURPLE))
+                .append(sp())
+                .append(pill("Hide", "/nuc scope off " + n, "Hide 3D Logic Analyzer panel", ChatFormatting.GRAY));
+        src.sendSuccess(() -> msg, false);
     }
 
     private static void sendConfigTab(CommandSourceStack src, RegionEngine r) {
@@ -632,12 +832,13 @@ public final class NucleationUi {
                 helpLine(src, "/nuc shader <field|frame|grid|corners|wavefront|heatmap|off>", "3D shader containment overlay");
                 helpLine(src, "/nuc visual <all|nodust|display|map>", "Skip heavy visual block updates (simulation stays exact)");
                 helpLine(src, "/nuc sync", "Force-flush all visually skipped blocks & maps");
-                helpLine(src, "/nuc hud [cockpit|sidebar|boss|off]", "Switch live HUD (Hotbar Glass Cockpit, Sidebar card, BossBar, or Off)");
-                helpLine(src, "/nuc hud pin [here|face <dir>|scale <x>|off]", "Pin a 3D glass HUD onto a region surface or in world space");
+                helpLine(src, "/nuc hud [compact|cockpit|debug|probes|timing|sidebar|boss|off]", "Switch composable HUD preset or toggle widgets");
+                helpLine(src, "/nuc hud pin [here|face <dir>|preset <p>|scale <x>|off]", "Pin a composable 3D glass HUD onto a region face");
             }
-            case "tools" -> {
-                helpLine(src, "/nuc probe [wand|add <label>|list|remove <ch>|clear]", "Unlimited redstone signal probes");
-                helpLine(src, "/nuc scope [off|arm|export|trigger <ch> ...]", "Floating 64-tick logic analyzer & VCD export");
+            case "tools", "debug" -> {
+                helpLine(src, "/nuc probe [wand|add <lbl>|bus <lbl> [bits]|rename <ch> <lbl>|list]", "Redstone probes (Wand: Sneak+click = breakpoint)");
+                helpLine(src, "/nuc break [here|<ch|label> [rising|falling|gt|lt|eq]|arm|clear]", "Hardware breakpoint: auto-records & pauses on hit");
+                helpLine(src, "/nuc scope [off|arm|export|trigger <free|ch|label> ...]", "Floating 3D 64-tick logic analyzer & VCD export");
                 helpLine(src, "/nuc fuzz <quick|seeds N|locationality WxHxL|spam csv|replay>", "Multi-core reliability fuzzer");
                 helpLine(src, "/nuc evolve [gens] [pop] [preset]  ·  /nuc evolve apply", "Genetic repeater/comparator timing optimizer");
             }
@@ -683,7 +884,7 @@ public final class NucleationUi {
         return switch (tab.toLowerCase(Locale.ROOT)) {
             case TAB_TIME, "t" -> TAB_TIME;
             case TAB_VISUALS, "vis", "v" -> TAB_VISUALS;
-            case TAB_TOOLS, "lab" -> TAB_TOOLS;
+            case TAB_TOOLS, "debug", "dbg", "lab" -> TAB_TOOLS;
             case TAB_CONFIG, "settings", "set" -> TAB_CONFIG;
             default -> TAB_SPEED;
         };

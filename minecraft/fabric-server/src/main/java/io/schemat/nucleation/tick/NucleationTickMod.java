@@ -74,6 +74,30 @@ public final class NucleationTickMod implements ModInitializer {
                 return InteractionResult.SUCCESS;
             }
             int existing = r.findProbeChannelAt(pos);
+            if (sp.isShiftKeyDown()) {
+                // Sneak + Right-Click: instant hardware breakpoint toggle on this block!
+                int ch = existing;
+                if (ch <= 0) {
+                    String path = BuiltInRegistries.BLOCK.getKey(level.getBlockState(pos).getBlock()).getPath();
+                    String label = ProbeScopeModel.abbreviateBlockName(path);
+                    ch = r.addProbe(level, pos, label);
+                }
+                if (r.isBreakpointArmed() && r.getBreakpointChannel() == ch) {
+                    r.clearBreakpoint(level);
+                    level.playSound(null, pos, SoundEvents.UI_BUTTON_CLICK.value(), SoundSource.PLAYERS, 0.5f, 0.75f);
+                    NucleationHudManager.deferActionBar(sp.getUUID(), 50);
+                    sp.sendOverlayMessage(Component.literal("🎯 Breakpoint disarmed on CH" + ch)
+                            .withStyle(ChatFormatting.YELLOW));
+                } else {
+                    String sum = r.armBreakpoint(level, ch, ProbeScopeModel.MODE_RISING, 0);
+                    NucleationRegionManager.saveRegions(level.getServer());
+                    level.playSound(null, pos, SoundEvents.AMETHYST_BLOCK_CHIME, SoundSource.PLAYERS, 0.7f, 1.35f);
+                    NucleationHudManager.deferActionBar(sp.getUUID(), 60);
+                    sp.sendOverlayMessage(Component.literal("🎯 Breakpoint ARMED · " + sum + " (" + r.getProbeLabel(ch) + ")")
+                            .withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD));
+                }
+                return InteractionResult.SUCCESS;
+            }
             if (existing > 0) {
                 String oldLabel = r.getProbeLabel(existing);
                 r.removeProbe(level, existing);
@@ -82,7 +106,7 @@ public final class NucleationTickMod implements ModInitializer {
                 NucleationHudManager.showProbeToast(sp, existing, oldLabel, false);
             } else {
                 String path = BuiltInRegistries.BLOCK.getKey(level.getBlockState(pos).getBlock()).getPath();
-                String label = NucleationCommand.abbreviateBlockName(path);
+                String label = ProbeScopeModel.abbreviateBlockName(path);
                 int ch = r.addProbe(level, pos, label);
                 NucleationRegionManager.saveRegions(level.getServer());
                 level.playSound(null, pos, SoundEvents.EXPERIENCE_ORB_PICKUP, SoundSource.PLAYERS, 0.5f, 1.4f);

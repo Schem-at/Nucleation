@@ -364,6 +364,21 @@ public final class NucleationCommand {
                 .then(Commands.literal("break")
                         .requires(src -> FabricPermissions.has(src, NucleationPermissions.DEBUG))
                         .executes(ctx -> breakpointStatus(ctx, null))
+                        .then(Commands.literal("here")
+                                .executes(ctx -> breakpointLookingAt(ctx, 0, 0))
+                                .then(Commands.literal("rising")
+                                        .executes(ctx -> breakpointLookingAt(ctx, 0, 0)))
+                                .then(Commands.literal("falling")
+                                        .executes(ctx -> breakpointLookingAt(ctx, 1, 0)))
+                                .then(Commands.literal("gt")
+                                        .then(Commands.argument("threshold", IntegerArgumentType.integer(0, 14))
+                                                .executes(ctx -> breakpointLookingAt(ctx, 2, IntegerArgumentType.getInteger(ctx, "threshold")))))
+                                .then(Commands.literal("lt")
+                                        .then(Commands.argument("threshold", IntegerArgumentType.integer(1, 15))
+                                                .executes(ctx -> breakpointLookingAt(ctx, 3, IntegerArgumentType.getInteger(ctx, "threshold")))))
+                                .then(Commands.literal("eq")
+                                        .then(Commands.argument("threshold", IntegerArgumentType.integer(0, 15))
+                                                .executes(ctx -> breakpointLookingAt(ctx, 4, IntegerArgumentType.getInteger(ctx, "threshold"))))))
                         .then(Commands.literal("arm")
                                 .executes(ctx -> breakpointRearm(ctx, null))
                                 .then(Commands.argument("name", StringArgumentType.word())
@@ -379,31 +394,31 @@ public final class NucleationCommand {
                                 .then(Commands.argument("name", StringArgumentType.word())
                                         .suggests(REGION_SUGGESTIONS)
                                         .executes(ctx -> breakpointClear(ctx, StringArgumentType.getString(ctx, "name")))))
-                        .then(Commands.argument("channel", IntegerArgumentType.integer(1))
-                                .executes(ctx -> breakpointSet(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 0, 0, null))
+                        .then(Commands.argument("target", StringArgumentType.word())
+                                .executes(ctx -> breakpointTargetOrStatus(ctx, StringArgumentType.getString(ctx, "target")))
                                 .then(Commands.literal("rising")
-                                        .executes(ctx -> breakpointSet(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 0, 0, null))
+                                        .executes(ctx -> breakpointSetByToken(ctx, StringArgumentType.getString(ctx, "target"), 0, 0, null))
                                         .then(Commands.argument("name", StringArgumentType.word()).suggests(REGION_SUGGESTIONS)
-                                                .executes(ctx -> breakpointSet(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 0, 0, StringArgumentType.getString(ctx, "name")))))
+                                                .executes(ctx -> breakpointSetByToken(ctx, StringArgumentType.getString(ctx, "target"), 0, 0, StringArgumentType.getString(ctx, "name")))))
                                 .then(Commands.literal("falling")
-                                        .executes(ctx -> breakpointSet(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 1, 0, null))
+                                        .executes(ctx -> breakpointSetByToken(ctx, StringArgumentType.getString(ctx, "target"), 1, 0, null))
                                         .then(Commands.argument("name", StringArgumentType.word()).suggests(REGION_SUGGESTIONS)
-                                                .executes(ctx -> breakpointSet(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 1, 0, StringArgumentType.getString(ctx, "name")))))
+                                                .executes(ctx -> breakpointSetByToken(ctx, StringArgumentType.getString(ctx, "target"), 1, 0, StringArgumentType.getString(ctx, "name")))))
                                 .then(Commands.literal("gt")
                                         .then(Commands.argument("threshold", IntegerArgumentType.integer(0, 14))
-                                                .executes(ctx -> breakpointSet(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 2, IntegerArgumentType.getInteger(ctx, "threshold"), null))
+                                                .executes(ctx -> breakpointSetByToken(ctx, StringArgumentType.getString(ctx, "target"), 2, IntegerArgumentType.getInteger(ctx, "threshold"), null))
                                                 .then(Commands.argument("name", StringArgumentType.word()).suggests(REGION_SUGGESTIONS)
-                                                        .executes(ctx -> breakpointSet(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 2, IntegerArgumentType.getInteger(ctx, "threshold"), StringArgumentType.getString(ctx, "name"))))))
+                                                        .executes(ctx -> breakpointSetByToken(ctx, StringArgumentType.getString(ctx, "target"), 2, IntegerArgumentType.getInteger(ctx, "threshold"), StringArgumentType.getString(ctx, "name"))))))
                                 .then(Commands.literal("lt")
                                         .then(Commands.argument("threshold", IntegerArgumentType.integer(1, 15))
-                                                .executes(ctx -> breakpointSet(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 3, IntegerArgumentType.getInteger(ctx, "threshold"), null))
+                                                .executes(ctx -> breakpointSetByToken(ctx, StringArgumentType.getString(ctx, "target"), 3, IntegerArgumentType.getInteger(ctx, "threshold"), null))
                                                 .then(Commands.argument("name", StringArgumentType.word()).suggests(REGION_SUGGESTIONS)
-                                                        .executes(ctx -> breakpointSet(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 3, IntegerArgumentType.getInteger(ctx, "threshold"), StringArgumentType.getString(ctx, "name"))))))
+                                                        .executes(ctx -> breakpointSetByToken(ctx, StringArgumentType.getString(ctx, "target"), 3, IntegerArgumentType.getInteger(ctx, "threshold"), StringArgumentType.getString(ctx, "name"))))))
                                 .then(Commands.literal("eq")
                                         .then(Commands.argument("threshold", IntegerArgumentType.integer(0, 15))
-                                                .executes(ctx -> breakpointSet(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 4, IntegerArgumentType.getInteger(ctx, "threshold"), null))
+                                                .executes(ctx -> breakpointSetByToken(ctx, StringArgumentType.getString(ctx, "target"), 4, IntegerArgumentType.getInteger(ctx, "threshold"), null))
                                                 .then(Commands.argument("name", StringArgumentType.word()).suggests(REGION_SUGGESTIONS)
-                                                        .executes(ctx -> breakpointSet(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 4, IntegerArgumentType.getInteger(ctx, "threshold"), StringArgumentType.getString(ctx, "name"))))))))
+                                                        .executes(ctx -> breakpointSetByToken(ctx, StringArgumentType.getString(ctx, "target"), 4, IntegerArgumentType.getInteger(ctx, "threshold"), StringArgumentType.getString(ctx, "name"))))))))
                 .then(Commands.literal("update")
                         .requires(src -> FabricPermissions.has(src, NucleationPermissions.UPDATE))
                         .executes(ctx -> { NucleationFabricUpdater.checkAsync(ctx.getSource(), false); return 1; })
@@ -474,6 +489,21 @@ public final class NucleationCommand {
                                                         ctx,
                                                         BlockPosArgument.getBlockPos(ctx, "pos"),
                                                         StringArgumentType.getString(ctx, "label"))))))
+                        .then(Commands.literal("rename")
+                                .then(Commands.argument("channel", IntegerArgumentType.integer(1))
+                                        .then(Commands.argument("label", StringArgumentType.word())
+                                                .executes(ctx -> probeRename(
+                                                        ctx,
+                                                        IntegerArgumentType.getInteger(ctx, "channel"),
+                                                        StringArgumentType.getString(ctx, "label"),
+                                                        null))
+                                                .then(Commands.argument("name", StringArgumentType.word())
+                                                        .suggests(REGION_SUGGESTIONS)
+                                                        .executes(ctx -> probeRename(
+                                                                ctx,
+                                                                IntegerArgumentType.getInteger(ctx, "channel"),
+                                                                StringArgumentType.getString(ctx, "label"),
+                                                                StringArgumentType.getString(ctx, "name")))))))
                         .then(Commands.literal("remove")
                                 .then(Commands.argument("channel", IntegerArgumentType.integer(1))
                                         .executes(ctx -> probeRemove(ctx, IntegerArgumentType.getInteger(ctx, "channel"), null))
@@ -529,59 +559,59 @@ public final class NucleationCommand {
                                         .then(Commands.argument("name", StringArgumentType.word())
                                                 .suggests(REGION_SUGGESTIONS)
                                                 .executes(ctx -> scopeTriggerEx(ctx, 0, 0, 0, false, StringArgumentType.getString(ctx, "name")))))
-                                .then(Commands.argument("channel", IntegerArgumentType.integer(1))
-                                        .executes(ctx -> scopeTriggerEx(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 0, 0, false, null))
+                                .then(Commands.argument("target", StringArgumentType.word())
+                                        .executes(ctx -> scopeTriggerByToken(ctx, StringArgumentType.getString(ctx, "target"), 0, 0, false, null))
                                         .then(Commands.literal("rising")
-                                                .executes(ctx -> scopeTriggerEx(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 0, 0, false, null))
+                                                .executes(ctx -> scopeTriggerByToken(ctx, StringArgumentType.getString(ctx, "target"), 0, 0, false, null))
                                                 .then(Commands.literal("single")
-                                                        .executes(ctx -> scopeTriggerEx(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 0, 0, true, null))
+                                                        .executes(ctx -> scopeTriggerByToken(ctx, StringArgumentType.getString(ctx, "target"), 0, 0, true, null))
                                                         .then(Commands.argument("name", StringArgumentType.word()).suggests(REGION_SUGGESTIONS)
-                                                                .executes(ctx -> scopeTriggerEx(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 0, 0, true, StringArgumentType.getString(ctx, "name")))))
+                                                                .executes(ctx -> scopeTriggerByToken(ctx, StringArgumentType.getString(ctx, "target"), 0, 0, true, StringArgumentType.getString(ctx, "name")))))
                                                 .then(Commands.argument("name", StringArgumentType.word()).suggests(REGION_SUGGESTIONS)
-                                                        .executes(ctx -> scopeTriggerEx(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 0, 0, false, StringArgumentType.getString(ctx, "name")))))
+                                                        .executes(ctx -> scopeTriggerByToken(ctx, StringArgumentType.getString(ctx, "target"), 0, 0, false, StringArgumentType.getString(ctx, "name")))))
                                         .then(Commands.literal("falling")
-                                                .executes(ctx -> scopeTriggerEx(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 1, 0, false, null))
+                                                .executes(ctx -> scopeTriggerByToken(ctx, StringArgumentType.getString(ctx, "target"), 1, 0, false, null))
                                                 .then(Commands.literal("single")
-                                                        .executes(ctx -> scopeTriggerEx(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 1, 0, true, null))
+                                                        .executes(ctx -> scopeTriggerByToken(ctx, StringArgumentType.getString(ctx, "target"), 1, 0, true, null))
                                                         .then(Commands.argument("name", StringArgumentType.word()).suggests(REGION_SUGGESTIONS)
-                                                                .executes(ctx -> scopeTriggerEx(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 1, 0, true, StringArgumentType.getString(ctx, "name")))))
+                                                                .executes(ctx -> scopeTriggerByToken(ctx, StringArgumentType.getString(ctx, "target"), 1, 0, true, StringArgumentType.getString(ctx, "name")))))
                                                 .then(Commands.argument("name", StringArgumentType.word()).suggests(REGION_SUGGESTIONS)
-                                                        .executes(ctx -> scopeTriggerEx(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 1, 0, false, StringArgumentType.getString(ctx, "name")))))
+                                                        .executes(ctx -> scopeTriggerByToken(ctx, StringArgumentType.getString(ctx, "target"), 1, 0, false, StringArgumentType.getString(ctx, "name")))))
                                         .then(Commands.literal("gt")
                                                 .then(Commands.argument("threshold", IntegerArgumentType.integer(0, 14))
-                                                        .executes(ctx -> scopeTriggerEx(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 2, IntegerArgumentType.getInteger(ctx, "threshold"), false, null))
+                                                        .executes(ctx -> scopeTriggerByToken(ctx, StringArgumentType.getString(ctx, "target"), 2, IntegerArgumentType.getInteger(ctx, "threshold"), false, null))
                                                         .then(Commands.literal("single")
-                                                                .executes(ctx -> scopeTriggerEx(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 2, IntegerArgumentType.getInteger(ctx, "threshold"), true, null))
+                                                                .executes(ctx -> scopeTriggerByToken(ctx, StringArgumentType.getString(ctx, "target"), 2, IntegerArgumentType.getInteger(ctx, "threshold"), true, null))
                                                                 .then(Commands.argument("name", StringArgumentType.word()).suggests(REGION_SUGGESTIONS)
-                                                                        .executes(ctx -> scopeTriggerEx(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 2, IntegerArgumentType.getInteger(ctx, "threshold"), true, StringArgumentType.getString(ctx, "name")))))))
+                                                                        .executes(ctx -> scopeTriggerByToken(ctx, StringArgumentType.getString(ctx, "target"), 2, IntegerArgumentType.getInteger(ctx, "threshold"), true, StringArgumentType.getString(ctx, "name")))))))
                                         .then(Commands.literal("lt")
                                                 .then(Commands.argument("threshold", IntegerArgumentType.integer(1, 15))
-                                                        .executes(ctx -> scopeTriggerEx(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 3, IntegerArgumentType.getInteger(ctx, "threshold"), false, null))
+                                                        .executes(ctx -> scopeTriggerByToken(ctx, StringArgumentType.getString(ctx, "target"), 3, IntegerArgumentType.getInteger(ctx, "threshold"), false, null))
                                                         .then(Commands.literal("single")
-                                                                .executes(ctx -> scopeTriggerEx(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 3, IntegerArgumentType.getInteger(ctx, "threshold"), true, null))
+                                                                .executes(ctx -> scopeTriggerByToken(ctx, StringArgumentType.getString(ctx, "target"), 3, IntegerArgumentType.getInteger(ctx, "threshold"), true, null))
                                                                 .then(Commands.argument("name", StringArgumentType.word()).suggests(REGION_SUGGESTIONS)
-                                                                        .executes(ctx -> scopeTriggerEx(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 3, IntegerArgumentType.getInteger(ctx, "threshold"), true, StringArgumentType.getString(ctx, "name")))))))
+                                                                        .executes(ctx -> scopeTriggerByToken(ctx, StringArgumentType.getString(ctx, "target"), 3, IntegerArgumentType.getInteger(ctx, "threshold"), true, StringArgumentType.getString(ctx, "name")))))))
                                         .then(Commands.literal("eq")
                                                 .then(Commands.argument("threshold", IntegerArgumentType.integer(0, 15))
-                                                        .executes(ctx -> scopeTriggerEx(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 4, IntegerArgumentType.getInteger(ctx, "threshold"), false, null))
+                                                        .executes(ctx -> scopeTriggerByToken(ctx, StringArgumentType.getString(ctx, "target"), 4, IntegerArgumentType.getInteger(ctx, "threshold"), false, null))
                                                         .then(Commands.literal("single")
-                                                                .executes(ctx -> scopeTriggerEx(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 4, IntegerArgumentType.getInteger(ctx, "threshold"), true, null))
+                                                                .executes(ctx -> scopeTriggerByToken(ctx, StringArgumentType.getString(ctx, "target"), 4, IntegerArgumentType.getInteger(ctx, "threshold"), true, null))
                                                                 .then(Commands.argument("name", StringArgumentType.word()).suggests(REGION_SUGGESTIONS)
-                                                                        .executes(ctx -> scopeTriggerEx(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 4, IntegerArgumentType.getInteger(ctx, "threshold"), true, StringArgumentType.getString(ctx, "name")))))))
+                                                                        .executes(ctx -> scopeTriggerByToken(ctx, StringArgumentType.getString(ctx, "target"), 4, IntegerArgumentType.getInteger(ctx, "threshold"), true, StringArgumentType.getString(ctx, "name")))))))
                                         .then(Commands.literal("single")
-                                                .executes(ctx -> scopeTriggerEx(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 0, 0, true, null))
+                                                .executes(ctx -> scopeTriggerByToken(ctx, StringArgumentType.getString(ctx, "target"), 0, 0, true, null))
                                                 .then(Commands.argument("name", StringArgumentType.word())
                                                         .suggests(REGION_SUGGESTIONS)
-                                                        .executes(ctx -> scopeTriggerEx(
+                                                        .executes(ctx -> scopeTriggerByToken(
                                                                 ctx,
-                                                                IntegerArgumentType.getInteger(ctx, "channel"),
+                                                                StringArgumentType.getString(ctx, "target"),
                                                                 0, 0, true,
                                                                 StringArgumentType.getString(ctx, "name")))))
                                         .then(Commands.argument("name", StringArgumentType.word())
                                                 .suggests(REGION_SUGGESTIONS)
-                                                .executes(ctx -> scopeTriggerEx(
+                                                .executes(ctx -> scopeTriggerByToken(
                                                         ctx,
-                                                        IntegerArgumentType.getInteger(ctx, "channel"),
+                                                        StringArgumentType.getString(ctx, "target"),
                                                         0, 0, false,
                                                         StringArgumentType.getString(ctx, "name"))))))
                         .then(Commands.argument("pos", BlockPosArgument.blockPos())
@@ -1327,14 +1357,12 @@ public final class NucleationCommand {
     private static int probeLookingAt(CommandContext<CommandSourceStack> ctx, String explicitLabel) {
         ServerPlayer player = ctx.getSource().getPlayer();
         if (player == null) {
-            ctx.getSource().sendFailure(Component.literal(
-                    "[Nucleation] Console must pass coordinates: /nuc probe add <label> <x y z>"));
+            NucleationUi.fail(ctx.getSource(), "Console must pass coordinates: /nuc probe add <label> <x y z>");
             return 0;
         }
         HitResult hit = player.pick(24.0, 0.0f, false);
         if (hit.getType() != HitResult.Type.BLOCK || !(hit instanceof BlockHitResult bhr)) {
-            ctx.getSource().sendFailure(Component.literal(
-                    "[Nucleation] Look at a block inside a Nucleation region (within 24 blocks) and run /nuc probe."));
+            NucleationUi.fail(ctx.getSource(), "Look at a block inside a Nucleation region (within 24 blocks).");
             return 0;
         }
         return probeAtPos(ctx, bhr.getBlockPos(), explicitLabel);
@@ -1344,84 +1372,83 @@ public final class NucleationCommand {
         ServerLevel level = ctx.getSource().getLevel();
         RegionEngine r = NucleationRegionManager.findContaining(level, pos);
         if (r == null) {
-            ctx.getSource().sendFailure(Component.literal(
-                    "[Nucleation] Block at " + pos.toShortString() + " is not inside any bound region."));
+            NucleationUi.fail(ctx.getSource(), "Block at " + pos.toShortString() + " is outside any bound region.");
             return 0;
         }
         String label = explicitLabel;
         if (label == null || label.isBlank()) {
             Identifier blockId = BuiltInRegistries.BLOCK.getKey(level.getBlockState(pos).getBlock());
-            label = abbreviateBlockName(blockId.getPath());
+            label = ProbeScopeModel.abbreviateBlockName(blockId.getPath());
         }
         int chId = r.addProbe(level, pos, label);
         NucleationRegionManager.saveRegions(ctx.getSource().getServer());
         TextColor tc = ProbeScopeOverlay.channelTextColor(chId);
         String n = r.getName();
-        MutableComponent msg = Component.literal("⚡ ").withStyle(ChatFormatting.AQUA)
-                .append(Component.literal("CH" + chId + " " + label).withStyle(s -> s.withColor(tc).withBold(true)))
-                .append(Component.literal(" attached at " + pos.toShortString() + " on '" + n + "'  ").withStyle(ChatFormatting.GRAY))
-                .append(button("Scope", "/nuc scope " + n, "Place floating oscilloscope in front of you", ChatFormatting.AQUA))
-                .append(Component.literal(" "))
-                .append(button("Trig", "/nuc scope trigger " + chId + " single " + n,
-                        "Arm single-shot rising-edge trigger on CH" + chId, ChatFormatting.YELLOW))
-                .append(Component.literal(" "))
-                .append(button("List", "/nuc probe list " + n, "Show multimeter readout for all probes", ChatFormatting.GREEN));
-        ctx.getSource().sendSuccess(() -> msg, false);
+        MutableComponent body = Component.literal("CH" + chId + " " + label).withStyle(s -> s.withColor(tc).withBold(true))
+                .append(Component.literal(" attached @ " + pos.toShortString() + "  ").withStyle(ChatFormatting.GRAY))
+                .append(NucleationUi.pill("🎯 Break", "/nuc break " + chId + " rising " + n,
+                        "Arm rising-edge hardware breakpoint on CH" + chId, ChatFormatting.GOLD))
+                .append(NucleationUi.sp())
+                .append(NucleationUi.pill("Scope", "/nuc scope " + n, "Place floating 3D Logic Analyzer", ChatFormatting.AQUA))
+                .append(NucleationUi.sp())
+                .append(NucleationUi.pill("List", "/nuc probe list " + n, "Show multimeter table", ChatFormatting.GREEN));
+        NucleationUi.okRegion(ctx.getSource(), n, body);
         return 1;
     }
 
     static String abbreviateBlockName(String path) {
-        return switch (path) {
-            case "redstone_wire" -> "wire";
-            case "redstone_torch", "redstone_wall_torch" -> "torch";
-            case "redstone_lamp" -> "lamp";
-            case "redstone_block" -> "rblock";
-            case "sticky_piston" -> "spiston";
-            case "comparator" -> "comp";
-            case "repeater" -> "rep";
-            case "observer" -> "obs";
-            case "target" -> "target";
-            case "calibrated_sculk_sensor" -> "sculk";
-            default -> path.length() > 12 ? path.substring(0, 12) : path;
-        };
+        return ProbeScopeModel.abbreviateBlockName(path);
+    }
+
+    private static int probeRename(CommandContext<CommandSourceStack> ctx, int chId, String label, String name) {
+        RegionEngine r = resolve(ctx, name);
+        if (r == null) {
+            NucleationUi.fail(ctx.getSource(), "No matching region found.");
+            return 0;
+        }
+        ServerLevel level = ctx.getSource().getServer().getLevel(r.getDimension());
+        if (!r.renameProbe(level, chId, label)) {
+            NucleationUi.fail(ctx.getSource(), "No probe CH" + chId + " on '" + r.getName() + "'.");
+            return 0;
+        }
+        NucleationRegionManager.saveRegions(ctx.getSource().getServer());
+        NucleationUi.okRegion(ctx.getSource(), r, "Renamed CH" + chId + " → " + label);
+        return 1;
     }
 
     private static int probeRemove(CommandContext<CommandSourceStack> ctx, int chId, String name) {
         RegionEngine r = resolve(ctx, name);
         if (r == null) {
-            ctx.getSource().sendFailure(Component.literal("[Nucleation] No matching region found."));
+            NucleationUi.fail(ctx.getSource(), "No matching region found.");
             return 0;
         }
         ServerLevel level = ctx.getSource().getServer().getLevel(r.getDimension());
         if (!r.removeProbe(level, chId)) {
-            ctx.getSource().sendFailure(Component.literal(
-                    "[Nucleation] No probe CH" + chId + " on region '" + r.getName() + "'."));
+            NucleationUi.fail(ctx.getSource(), "No probe CH" + chId + " on '" + r.getName() + "'.");
             return 0;
         }
         NucleationRegionManager.saveRegions(ctx.getSource().getServer());
-        ctx.getSource().sendSuccess(() -> Component.literal(
-                "[Nucleation] Removed probe CH" + chId + " from '" + r.getName() + "'."), false);
+        NucleationUi.okRegion(ctx.getSource(), r, "Removed probe CH" + chId);
         return 1;
     }
 
     private static int probeClear(CommandContext<CommandSourceStack> ctx, String name) {
         RegionEngine r = resolve(ctx, name);
         if (r == null) {
-            ctx.getSource().sendFailure(Component.literal("[Nucleation] No matching region found."));
+            NucleationUi.fail(ctx.getSource(), "No matching region found.");
             return 0;
         }
         ServerLevel level = ctx.getSource().getServer().getLevel(r.getDimension());
         r.clearProbes(level);
         NucleationRegionManager.saveRegions(ctx.getSource().getServer());
-        ctx.getSource().sendSuccess(() -> Component.literal(
-                "[Nucleation] Cleared all probes on '" + r.getName() + "'."), false);
+        NucleationUi.okRegion(ctx.getSource(), r, "Cleared all probes & disarmed breakpoint");
         return 1;
     }
 
     private static int giveProbeWand(CommandContext<CommandSourceStack> ctx) {
         ServerPlayer player = ctx.getSource().getPlayer();
         if (player == null) {
-            ctx.getSource().sendFailure(Component.literal("[Nucleation] Only players can receive the Probe Wand."));
+            NucleationUi.fail(ctx.getSource(), "Only players can receive the Probe Wand.");
             return 0;
         }
         ItemStack wand = new ItemStack(Items.BLAZE_ROD);
@@ -1432,140 +1459,40 @@ public final class NucleationCommand {
                 .withStyle(ChatFormatting.AQUA, ChatFormatting.BOLD));
         wand.set(DataComponents.ENCHANTMENT_GLINT_OVERRIDE, true);
         player.getInventory().add(wand);
-        ctx.getSource().sendSuccess(() -> Component.literal(
-                "[Nucleation] Given Probe Wand! Right-click any block in a region to attach/detach probes."), false);
+        NucleationUi.ok(ctx.getSource(), "Probe Wand ready — Right-click: attach/detach probe · Sneak+Right-click: arm breakpoint");
         return 1;
     }
 
     private static int probeList(CommandContext<CommandSourceStack> ctx, String name) {
         RegionEngine r = resolve(ctx, name);
         if (r == null) {
-            ctx.getSource().sendFailure(Component.literal("[Nucleation] No matching region found."));
+            NucleationUi.fail(ctx.getSource(), "No matching region found.");
             return 0;
         }
-        int[] packed = r.fetchProbesPacked();
-        int count = packed.length >= ProbeScopeOverlay.PACKED_HEADER_LEN ? packed[0] : 0;
-        if (count == 0) {
-            ctx.getSource().sendSuccess(() -> Component.literal(
-                    "[Nucleation] No probes on '" + r.getName() + "'. Look at a block and run /nuc probe."), false);
-            return 1;
-        }
-        int trigCh = packed[1];
-        int trigFlags = packed[3];
-        boolean armed = (trigFlags & 1) != 0;
-        boolean single = (trigFlags & 2) != 0;
-        boolean frozen = (trigFlags & 4) != 0;
-        String trigLabel = trigCh == 0
-                ? "Free"
-                : "CH" + trigCh + (frozen ? " (FROZEN)" : (armed ? (single ? " (SINGLE)" : " (ARMED)") : " (HOLD)"));
-
-        String n = r.getName();
-        MutableComponent header = Component.literal("⚡ Probes on ").withStyle(ChatFormatting.AQUA, ChatFormatting.BOLD)
-                .append(Component.literal(n).withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
-                .append(Component.literal(" (" + count + " ch • Trigger: " + trigLabel + ")  ").withStyle(ChatFormatting.GRAY))
-                .append(button(r.isScopeVisible() ? "Hide Scope" : "Place Scope",
-                        r.isScopeVisible() ? "/nuc scope off " + n : "/nuc scope " + n,
-                        "Toggle floating 64-tick oscilloscope", ChatFormatting.AQUA))
-                .append(Component.literal(" "))
-                .append(button("Clear", "/nuc probe clear " + n, "Remove all probes", ChatFormatting.RED));
-        ctx.getSource().sendSuccess(() -> header, false);
-
-        int ox = r.getBox().minX();
-        int oy = r.getBox().minY();
-        int oz = r.getBox().minZ();
-        int refChId = trigCh > 0 ? trigCh : packed[ProbeScopeOverlay.PACKED_HEADER_LEN];
-        int refEdgeCol = -1;
-        for (int i = 0; i < count; i++) {
-            int base = ProbeScopeOverlay.PACKED_HEADER_LEN + i * ProbeScopeOverlay.PACKED_CHANNEL_STRIDE;
-            if (base + ProbeScopeOverlay.PACKED_CHANNEL_STRIDE > packed.length) break;
-            if (packed[base] == refChId) {
-                refEdgeCol = (trigCh == refChId && packed[2] >= 0)
-                        ? packed[2]
-                        : ProbeScopeOverlay.findRisingEdgeCol(packed, base + ProbeScopeOverlay.PACKED_CHANNEL_META, -1);
-                break;
-            }
-        }
-        final String sparks = "▁▂▃▄▅▆▇█";
-        for (int i = 0; i < count; i++) {
-            int base = ProbeScopeOverlay.PACKED_HEADER_LEN + i * ProbeScopeOverlay.PACKED_CHANNEL_STRIDE;
-            if (base + ProbeScopeOverlay.PACKED_CHANNEL_STRIDE > packed.length) {
-                break;
-            }
-            int chId = packed[base];
-            int wx = ox + packed[base + 1];
-            int wy = oy + packed[base + 2];
-            int wz = oz + packed[base + 3];
-            int cur = packed[base + 4];
-            int edges = packed[base + 7];
-            int period = packed[base + 8];
-            int pulse = packed[base + 9];
-            int dutyX10 = packed[base + 10];
-            String label = r.getProbeLabel(chId);
-
-            // Compact 16-tick sparkline + Δt rising-edge skew right in chat!
-            int sampleBase = base + ProbeScopeOverlay.PACKED_CHANNEL_META;
-            int edgeCol = ProbeScopeOverlay.findRisingEdgeCol(
-                    packed, sampleBase, refEdgeCol >= 0 ? Math.max(0, refEdgeCol - 4) : -1);
-            String deltaStr = chId == refChId
-                    ? (refEdgeCol >= 0 ? "REF" : "DC")
-                    : (refEdgeCol >= 0 && edgeCol >= 0
-                            ? (edgeCol == refEdgeCol ? "0t" : String.format(Locale.ROOT, "%+dt", edgeCol - refEdgeCol))
-                            : "—");
-
-            StringBuilder spark = new StringBuilder(16);
-            int sampleEnd = base + ProbeScopeOverlay.PACKED_CHANNEL_STRIDE;
-            for (int k = sampleEnd - 16; k < sampleEnd; k++) {
-                int v = Math.max(0, Math.min(15, packed[k]));
-                spark.append(sparks.charAt((v * 7) / 15));
-            }
-
-            String freq = period > 0
-                    ? String.format(Locale.ROOT, "%.1fHz", 20.0 / period)
-                    : (edges > 0 ? edges + "↑" : "DC");
-            TextColor tc = ProbeScopeOverlay.channelTextColor(chId);
-            MutableComponent row = Component.literal(String.format(Locale.ROOT, "  CH%-2d ", chId))
-                    .withStyle(s -> s.withColor(tc).withBold(true))
-                    .append(Component.literal(String.format(Locale.ROOT, "%-10s ", label)).withStyle(ChatFormatting.WHITE))
-                    .append(Component.literal(String.format(Locale.ROOT, "val=%2d ", cur))
-                            .withStyle(cur > 0 ? ChatFormatting.GREEN : ChatFormatting.DARK_GRAY, ChatFormatting.BOLD))
-                    .append(Component.literal(spark.toString()).withStyle(s -> s.withColor(tc)))
-                    .append(Component.literal(" Δ" + deltaStr).withStyle(ChatFormatting.AQUA, ChatFormatting.BOLD))
-                    .append(Component.literal(String.format(
-                            Locale.ROOT, " %s pw=%dt %.0f%% (%d,%d,%d) ",
-                            freq, pulse, dutyX10 / 10.0, wx, wy, wz
-                    )).withStyle(ChatFormatting.GRAY))
-                    .append(button("Trig", "/nuc scope trigger " + chId + " single " + n,
-                            "Single-shot rising-edge trigger on CH" + chId, ChatFormatting.YELLOW))
-                    .append(Component.literal(" "))
-                    .append(button("×", "/nuc probe remove " + chId + " " + n,
-                            "Remove CH" + chId, ChatFormatting.RED));
-            ctx.getSource().sendSuccess(() -> row, false);
-        }
+        NucleationUi.sendProbeList(ctx.getSource(), r, r.fetchProbesPacked());
         return 1;
     }
 
     private static int scopePlaceForPlayer(CommandContext<CommandSourceStack> ctx, String name) {
         ServerPlayer player = ctx.getSource().getPlayer();
         if (player == null) {
-            ctx.getSource().sendFailure(Component.literal(
-                    "[Nucleation] Console must pass coordinates & yaw: /nuc scope <x y z> <yaw> [region]"));
+            NucleationUi.fail(ctx.getSource(), "Console must pass coordinates & yaw: /nuc scope <x y z> <yaw> [region]");
             return 0;
         }
         RegionEngine r = resolve(ctx, name);
         if (r == null) {
-            ctx.getSource().sendFailure(Component.literal("[Nucleation] No matching region found."));
+            NucleationUi.fail(ctx.getSource(), "No matching region found.");
             return 0;
         }
         ServerLevel level = ctx.getSource().getServer().getLevel(r.getDimension());
         if (level == null) {
-            ctx.getSource().sendFailure(Component.literal("[Nucleation] Target dimension not loaded."));
+            NucleationUi.fail(ctx.getSource(), "Target dimension not loaded.");
             return 0;
         }
         float yaw = player.getYRot();
         double yawRad = Math.toRadians(yaw);
         Vec3 forward = new Vec3(-Math.sin(yawRad), 0.0, Math.cos(yawRad));
         Vec3 pos = player.getEyePosition().add(forward.scale(3.6));
-        // Auto-arm single-shot rising-edge capture on CH1 when placing the Logic Analyzer so fast circuits don't blur!
         int[] packed = r.fetchProbesPacked();
         boolean autoArmed = false;
         if (packed.length >= ProbeScopeOverlay.PACKED_HEADER_LEN + ProbeScopeOverlay.PACKED_CHANNEL_STRIDE
@@ -1576,21 +1503,11 @@ public final class NucleationCommand {
         }
         r.placeScope(level, pos, yaw);
         NucleationRegionManager.saveRegions(ctx.getSource().getServer());
-        String n = r.getName();
-        String hint = r.getProbeCount() == 0
-                ? " Look at blocks and run /nuc probe to attach channels."
-                : (autoArmed ? " Armed single-shot capture on CH1 (" + r.getProbeCount() + " ch)."
-                        : " Tracking " + r.getProbeCount() + " channel(s).");
-        MutableComponent msg = Component.literal("⚡ Logic Analyzer placed for '" + n + "'." + hint + " ")
-                .withStyle(ChatFormatting.AQUA)
-                .append(button("Re-arm", "/nuc scope arm " + n, "Arm next single-shot edge capture", ChatFormatting.GREEN))
-                .append(Component.literal(" "))
-                .append(button("Live", "/nuc scope trigger free " + n, "Switch to live scrolling mode", ChatFormatting.YELLOW))
-                .append(Component.literal(" "))
-                .append(button("VCD", "/nuc scope export " + n, "Export 64-tick waveform to GTKWave .vcd", ChatFormatting.LIGHT_PURPLE))
-                .append(Component.literal(" "))
-                .append(button("Hide", "/nuc scope off " + n, "Hide Logic Analyzer panel", ChatFormatting.GRAY));
-        ctx.getSource().sendSuccess(() -> msg, false);
+        String headline = r.getProbeCount() == 0
+                ? "Scope placed (no probes yet — click blocks with Probe Wand)"
+                : (autoArmed ? "Scope placed · armed CH1 (" + r.getProbeCount() + " ch)"
+                        : "Scope placed (" + r.getProbeCount() + " ch)");
+        NucleationUi.sendScopeControls(ctx.getSource(), r, headline);
         return 1;
     }
 
@@ -1598,34 +1515,53 @@ public final class NucleationCommand {
             CommandContext<CommandSourceStack> ctx, BlockPos pos, float yaw, String name) {
         RegionEngine r = resolve(ctx, name);
         if (r == null) {
-            ctx.getSource().sendFailure(Component.literal("[Nucleation] No matching region found."));
+            NucleationUi.fail(ctx.getSource(), "No matching region found.");
             return 0;
         }
         ServerLevel level = ctx.getSource().getServer().getLevel(r.getDimension());
         if (level == null) {
-            ctx.getSource().sendFailure(Component.literal("[Nucleation] Target dimension not loaded."));
+            NucleationUi.fail(ctx.getSource(), "Target dimension not loaded.");
             return 0;
         }
         r.placeScope(level, Vec3.atCenterOf(pos), yaw);
         NucleationRegionManager.saveRegions(ctx.getSource().getServer());
-        ctx.getSource().sendSuccess(() -> Component.literal(
-                "[Nucleation] Placed floating 64-tick oscilloscope for '" + r.getName()
-                        + "' at " + pos.toShortString() + " (" + r.getProbeCount() + " ch)."), false);
+        NucleationUi.sendScopeControls(ctx.getSource(), r,
+                "Scope placed @ " + pos.toShortString() + " (" + r.getProbeCount() + " ch)");
         return 1;
     }
 
     private static int scopeHide(CommandContext<CommandSourceStack> ctx, String name) {
         RegionEngine r = resolve(ctx, name);
         if (r == null) {
-            ctx.getSource().sendFailure(Component.literal("[Nucleation] No matching region found."));
+            NucleationUi.fail(ctx.getSource(), "No matching region found.");
             return 0;
         }
         ServerLevel level = ctx.getSource().getServer().getLevel(r.getDimension());
         r.hideScope(level);
         NucleationRegionManager.saveRegions(ctx.getSource().getServer());
-        ctx.getSource().sendSuccess(() -> Component.literal(
-                "[Nucleation] Hidden oscilloscope for '" + r.getName() + "' (probe pins remain active)."), false);
+        NucleationUi.okRegion(ctx.getSource(), r, "Scope hidden (probe pins remain active)");
         return 1;
+    }
+
+    private static int scopeTriggerByToken(
+            CommandContext<CommandSourceStack> ctx,
+            String targetToken,
+            int mode,
+            int threshold,
+            boolean singleShot,
+            String name
+    ) {
+        RegionEngine r = resolve(ctx, name);
+        if (r == null) {
+            NucleationUi.fail(ctx.getSource(), "No matching region found.");
+            return 0;
+        }
+        int ch = r.resolveProbeChannel(targetToken);
+        if (ch <= 0) {
+            NucleationUi.fail(ctx.getSource(), "No probe '" + targetToken + "' on '" + r.getName() + "' — run /nuc probe list.");
+            return 0;
+        }
+        return scopeTriggerEx(ctx, ch, mode, threshold, singleShot, r.getName());
     }
 
     private static int scopeTriggerEx(
@@ -1638,26 +1574,22 @@ public final class NucleationCommand {
     ) {
         RegionEngine r = resolve(ctx, name);
         if (r == null) {
-            ctx.getSource().sendFailure(Component.literal("[Nucleation] No matching region found."));
+            NucleationUi.fail(ctx.getSource(), "No matching region found.");
+            return 0;
+        }
+        if (channelId > 0 && !r.hasProbeChannel(channelId)) {
+            NucleationUi.fail(ctx.getSource(), "No probe CH" + channelId + " on '" + r.getName() + "'.");
             return 0;
         }
         ServerLevel level = ctx.getSource().getServer().getLevel(r.getDimension());
         r.setProbeTriggerEx(level, channelId, mode, threshold, singleShot);
         if (channelId == 0) {
-            ctx.getSource().sendSuccess(() -> Component.literal(
-                    "[Nucleation] Scope on '" + r.getName() + "' set to Free-Run mode."), false);
+            NucleationUi.sendScopeControls(ctx.getSource(), r, "Scope → LIVE (free-run)");
         } else {
-            String modeDesc = switch (mode) {
-                case 1 -> "falling-edge";
-                case 2 -> "analog > " + threshold;
-                case 3 -> "analog < " + threshold;
-                case 4 -> "analog == " + threshold;
-                default -> "rising-edge";
-            };
-            ctx.getSource().sendSuccess(() -> Component.literal(
-                    "[Nucleation] Scope on '" + r.getName() + "' armed for "
-                            + (singleShot ? "single-shot " : "auto ")
-                            + modeDesc + " trigger on CH" + channelId + "."), false);
+            String desc = (singleShot ? "single-shot " : "auto ")
+                    + ProbeScopeModel.formatConditionWord(mode, threshold)
+                    + " on CH" + channelId + " (" + r.getProbeLabel(channelId) + ")";
+            NucleationUi.sendScopeControls(ctx.getSource(), r, "Trigger armed: " + desc);
         }
         return 1;
     }
@@ -1665,23 +1597,22 @@ public final class NucleationCommand {
     private static int scopeExportVcd(CommandContext<CommandSourceStack> ctx, String name) {
         RegionEngine r = resolve(ctx, name);
         if (r == null) {
-            ctx.getSource().sendFailure(Component.literal("[Nucleation] No matching region found."));
+            NucleationUi.fail(ctx.getSource(), "No matching region found.");
             return 0;
         }
         if (r.getProbeCount() == 0) {
-            ctx.getSource().sendFailure(Component.literal("[Nucleation] No probes attached to export."));
+            NucleationUi.fail(ctx.getSource(), "No probes attached to export.");
             return 0;
         }
         Path dir = ctx.getSource().getServer().getWorldPath(LevelResource.ROOT).resolve("nucleation-traces");
         String file = r.getName() + "-" + Instant.now().getEpochSecond() + ".vcd";
         try {
             Path out = r.exportProbesVcd(dir.resolve(file));
-            ctx.getSource().sendSuccess(() -> Component.literal(
-                    "[Nucleation] Exported 64-tick VCD waveform (" + r.getProbeCount()
-                            + " ch) to " + out.toAbsolutePath()), false);
+            NucleationUi.okRegion(ctx.getSource(), r,
+                    "Exported 64-tick VCD (" + r.getProbeCount() + " ch) → " + out.getFileName());
             return 1;
         } catch (IOException e) {
-            ctx.getSource().sendFailure(Component.literal("[Nucleation] VCD export failed: " + e.getMessage()));
+            NucleationUi.fail(ctx.getSource(), "VCD export failed: " + e.getMessage());
             return 0;
         }
     }
@@ -2036,13 +1967,12 @@ public final class NucleationCommand {
     private static int scopeArm(CommandContext<CommandSourceStack> ctx, String name) {
         RegionEngine r = resolve(ctx, name);
         if (r == null) {
-            ctx.getSource().sendFailure(Component.literal("[Nucleation] No matching region found."));
+            NucleationUi.fail(ctx.getSource(), "No matching region found.");
             return 0;
         }
         ServerLevel level = ctx.getSource().getServer().getLevel(r.getDimension());
         r.rearmProbeTrigger(level);
-        ctx.getSource().sendSuccess(() -> Component.literal(
-                "[Nucleation] Re-armed scope trigger on '" + r.getName() + "'."), false);
+        NucleationUi.sendScopeControls(ctx.getSource(), r, "Re-armed scope trigger");
         return 1;
     }
 
@@ -2311,13 +2241,63 @@ public final class NucleationCommand {
             NucleationUi.fail(ctx.getSource(), "No matching region found.");
             return 0;
         }
-        if (r.isBreakpointArmed()) {
-            NucleationUi.okRegion(ctx.getSource(), r, "Breakpoint ARMED on " + r.getBreakpointSummary()
-                    + " (auto-pauses with history recording on trigger)");
-        } else {
-            NucleationUi.okRegion(ctx.getSource(), r, "No breakpoint armed — use /nuc break <ch> [rising|falling|gt|lt|eq]");
-        }
+        NucleationUi.sendBreakpointPanel(ctx.getSource(), r);
         return 1;
+    }
+
+    private static int breakpointTargetOrStatus(CommandContext<CommandSourceStack> ctx, String token) {
+        RegionEngine focused = resolve(ctx, null);
+        if (focused != null && focused.resolveProbeChannel(token) > 0) {
+            return breakpointSetByToken(ctx, token, 0, 0, focused.getName());
+        }
+        RegionEngine byRegion = NucleationRegionManager.get(token);
+        if (byRegion != null) {
+            NucleationUi.sendBreakpointPanel(ctx.getSource(), byRegion);
+            return 1;
+        }
+        return breakpointSetByToken(ctx, token, 0, 0, null);
+    }
+
+    private static int breakpointLookingAt(CommandContext<CommandSourceStack> ctx, int mode, int threshold) {
+        ServerPlayer player = ctx.getSource().getPlayer();
+        if (player == null) {
+            NucleationUi.fail(ctx.getSource(), "Look-at breakpoint requires a player.");
+            return 0;
+        }
+        HitResult hit = player.pick(24.0, 0.0f, false);
+        if (hit.getType() != HitResult.Type.BLOCK || !(hit instanceof BlockHitResult bhr)) {
+            NucleationUi.fail(ctx.getSource(), "Look at a block inside a bound region (within 24 blocks).");
+            return 0;
+        }
+        BlockPos pos = bhr.getBlockPos();
+        ServerLevel level = player.level();
+        RegionEngine r = NucleationRegionManager.findContaining(level, pos);
+        if (r == null) {
+            NucleationUi.fail(ctx.getSource(), "Block at " + pos.toShortString() + " is outside any bound region.");
+            return 0;
+        }
+        int ch = r.findProbeChannelAt(pos);
+        if (ch <= 0) {
+            Identifier blockId = BuiltInRegistries.BLOCK.getKey(level.getBlockState(pos).getBlock());
+            ch = r.addProbe(level, pos, ProbeScopeModel.abbreviateBlockName(blockId.getPath()));
+            NucleationRegionManager.saveRegions(level.getServer());
+        }
+        return breakpointSet(ctx, ch, mode, threshold, r.getName());
+    }
+
+    private static int breakpointSetByToken(CommandContext<CommandSourceStack> ctx, String token, int mode, int threshold, String name) {
+        RegionEngine r = resolve(ctx, name);
+        if (r == null) {
+            NucleationUi.fail(ctx.getSource(), "No matching region found.");
+            return 0;
+        }
+        int ch = r.resolveProbeChannel(token);
+        if (ch <= 0) {
+            NucleationUi.fail(ctx.getSource(), "No probe '" + token + "' on '" + r.getName()
+                    + "' — attach a probe first or run /nuc break here.");
+            return 0;
+        }
+        return breakpointSet(ctx, ch, mode, threshold, r.getName());
     }
 
     private static int breakpointSet(CommandContext<CommandSourceStack> ctx, int channel, int mode, int threshold, String name) {
@@ -2328,11 +2308,11 @@ public final class NucleationCommand {
         }
         ServerLevel level = ctx.getSource().getServer().getLevel(r.getDimension());
         String summary = r.armBreakpoint(level, channel, mode, threshold);
-        NucleationUi.okRegion(ctx.getSource(), r.getName(),
-                Component.literal("🎯 Breakpoint ARMED on " + summary + " (recording 1,024t history)  ")
-                        .withStyle(ChatFormatting.GOLD)
-                        .append(NucleationUi.pill("✕ Disarm", "/nuc break clear " + r.getName(),
-                                "Clear hardware breakpoint", ChatFormatting.RED)));
+        if (summary == null) {
+            NucleationUi.fail(ctx.getSource(), "No probe CH" + channel + " on '" + r.getName() + "' — run /nuc probe list.");
+            return 0;
+        }
+        NucleationUi.sendBreakpointPanel(ctx.getSource(), r);
         return 1;
     }
 
@@ -2344,10 +2324,10 @@ public final class NucleationCommand {
         }
         ServerLevel level = ctx.getSource().getServer().getLevel(r.getDimension());
         if (!r.rearmBreakpoint(level)) {
-            NucleationUi.fail(ctx.getSource(), "No previous breakpoint on '" + r.getName() + "' — run /nuc break <ch> first.");
+            NucleationUi.fail(ctx.getSource(), "No active probe breakpoint on '" + r.getName() + "' — run /nuc break <ch|label> first.");
             return 0;
         }
-        NucleationUi.okRegion(ctx.getSource(), r, "🎯 Re-armed breakpoint " + r.getBreakpointSummary() + " & resumed");
+        NucleationUi.okRegion(ctx.getSource(), r, "🎯 Re-armed " + r.getBreakpointSummary() + " & resumed");
         return 1;
     }
 
@@ -2512,51 +2492,37 @@ public final class NucleationCommand {
     private static int recordHistory(CommandContext<CommandSourceStack> ctx, String action, String name) {
         RegionEngine r = resolve(ctx, name);
         if (r == null) {
-            ctx.getSource().sendFailure(Component.literal("[Nucleation] No matching region found."));
+            NucleationUi.fail(ctx.getSource(), "No matching region found.");
             return 0;
         }
         String n = r.getName();
         switch (action) {
             case "clear" -> {
                 r.clearHistory();
-                ctx.getSource().sendSuccess(() -> Component.literal(
-                        "[Nucleation] Cleared recorded tick history on '" + n + "'."), false);
+                NucleationUi.okRegion(ctx.getSource(), r, "Cleared recorded tick history");
             }
             case "on" -> {
                 r.setHistoryRecording(true, RegionEngine.DEFAULT_HISTORY_CAPACITY);
                 long[] info = r.getHistoryInfo();
-                ctx.getSource().sendSuccess(() -> Component.literal(String.format(
-                        Locale.ROOT,
-                        "[Nucleation] Recording tick history on '%s' (up to %d ticks, starting at tick %,d). Use /nuc back to scrub.",
-                        n, RegionEngine.DEFAULT_HISTORY_CAPACITY, info[3]
-                )).withStyle(ChatFormatting.GOLD), false);
+                NucleationUi.okRegion(ctx.getSource(), n,
+                        Component.literal(String.format(Locale.ROOT,
+                                "● Recording history (up to %dt, from #%,d)  ",
+                                RegionEngine.DEFAULT_HISTORY_CAPACITY, info[3])).withStyle(ChatFormatting.GOLD)
+                                .append(NucleationUi.pill("◀ -1t", "/nuc back 1 " + n, "Scrub back 1 tick", ChatFormatting.AQUA))
+                                .append(NucleationUi.sp())
+                                .append(NucleationUi.pill("■ Stop", "/nuc record off " + n, "Stop recording", ChatFormatting.YELLOW)));
             }
             case "off" -> {
                 r.setHistoryRecording(false, RegionEngine.DEFAULT_HISTORY_CAPACITY);
                 long[] info = r.getHistoryInfo();
-                ctx.getSource().sendSuccess(() -> Component.literal(String.format(
-                        Locale.ROOT,
-                        "[Nucleation] Stopped recording on '%s' (%d frame(s) retained for scrubbing; /nuc record clear to free).",
-                        n, info[1]
-                )).withStyle(ChatFormatting.YELLOW), false);
+                NucleationUi.okRegion(ctx.getSource(), n,
+                        Component.literal(String.format(Locale.ROOT,
+                                "Stopped recording (%d frame(s) kept)  ", info[1])).withStyle(ChatFormatting.YELLOW)
+                                .append(NucleationUi.pill("Clear", "/nuc record clear " + n, "Free recorded frames", ChatFormatting.GRAY)));
             }
             default -> {
                 boolean next = !r.isHistoryRecording();
-                r.setHistoryRecording(next, RegionEngine.DEFAULT_HISTORY_CAPACITY);
-                long[] info = r.getHistoryInfo();
-                if (next) {
-                    ctx.getSource().sendSuccess(() -> Component.literal(String.format(
-                            Locale.ROOT,
-                            "[Nucleation] Recording tick history on '%s' (up to %d ticks, starting at tick %,d). Use /nuc back to scrub.",
-                            n, RegionEngine.DEFAULT_HISTORY_CAPACITY, info[3]
-                    )).withStyle(ChatFormatting.GOLD), false);
-                } else {
-                    ctx.getSource().sendSuccess(() -> Component.literal(String.format(
-                            Locale.ROOT,
-                            "[Nucleation] Stopped recording on '%s' (%d frame(s) retained for scrubbing; /nuc record clear to free).",
-                            n, info[1]
-                    )).withStyle(ChatFormatting.YELLOW), false);
-                }
+                return recordHistory(ctx, next ? "on" : "off", name);
             }
         }
         return 1;
@@ -2565,26 +2531,23 @@ public final class NucleationCommand {
     private static int scrubHistory(CommandContext<CommandSourceStack> ctx, long target, boolean relative, String name) {
         RegionEngine r = resolve(ctx, name);
         if (r == null) {
-            ctx.getSource().sendFailure(Component.literal("[Nucleation] No matching region found."));
+            NucleationUi.fail(ctx.getSource(), "No matching region found.");
             return 0;
         }
         ServerLevel level = ctx.getSource().getServer().getLevel(r.getDimension());
         if (level == null) {
-            ctx.getSource().sendFailure(Component.literal("[Nucleation] Target dimension not loaded."));
+            NucleationUi.fail(ctx.getSource(), "Target dimension not loaded.");
             return 0;
         }
         long restored = r.scrubHistory(level, target, relative);
         if (restored < 0L) {
             long[] info = r.getHistoryInfo();
             if (info[1] <= 0L) {
-                ctx.getSource().sendFailure(Component.literal(
-                        "[Nucleation] No recorded tick history on '" + r.getName() + "'. Enable with /nuc record on."));
+                NucleationUi.fail(ctx.getSource(), "No recorded history on '" + r.getName() + "' — run /nuc record on (or arm a breakpoint).");
             } else {
-                ctx.getSource().sendFailure(Component.literal(String.format(
-                        Locale.ROOT,
-                        "[Nucleation] Frame %d out of range 0..%d on '%s'.",
-                        target, Math.max(0L, info[1] - 1L), r.getName()
-                )));
+                NucleationUi.fail(ctx.getSource(), String.format(
+                        Locale.ROOT, "Frame %d out of range 0..%d on '%s'.",
+                        target, Math.max(0L, info[1] - 1L), r.getName()));
             }
             return 0;
         }
@@ -2607,26 +2570,26 @@ public final class NucleationCommand {
                 "Region: %s\nFrames: 0..%d (%d total)\nSim ticks: %,d..%,d\nRecording: %s",
                 n, maxFrame, frameCount, firstTick, lastTick, rec ? "ON" : "OFF"
         );
-        MutableComponent bar = Component.literal(String.format(
-                Locale.ROOT, "⏮ Frame %d/%d (tick %,d)", cursor, maxFrame, restoredTick
+        MutableComponent body = Component.literal(String.format(
+                Locale.ROOT, "⏮ %d/%d (#%,d)", cursor, maxFrame, restoredTick
         )).withStyle(s -> s
                 .withColor(ChatFormatting.GOLD)
                 .withBold(true)
                 .withHoverEvent(new HoverEvent.ShowText(Component.literal(hover))));
 
         if (src.getPlayer() != null) {
-            bar.append(Component.literal(" "))
-                    .append(button("◀-10", "/nuc back 10 " + n, "Scrub back 10 ticks", ChatFormatting.AQUA))
-                    .append(Component.literal(" "))
-                    .append(button("◀-1", "/nuc back 1 " + n, "Scrub back 1 tick", ChatFormatting.AQUA))
-                    .append(Component.literal(" "))
-                    .append(button("▶+1", "/nuc fwd 1 " + n, "Scrub forward 1 tick", ChatFormatting.AQUA))
-                    .append(Component.literal(" "))
-                    .append(button("▶+10", "/nuc fwd 10 " + n, "Scrub forward 10 ticks", ChatFormatting.AQUA))
-                    .append(Component.literal(" "))
-                    .append(button("Resume", "/nuc resume " + n, "Resume simulation from this tick", ChatFormatting.GREEN));
+            body.append(NucleationUi.sp())
+                    .append(NucleationUi.pill("◀-10", "/nuc back 10 " + n, "Scrub back 10 ticks", ChatFormatting.AQUA))
+                    .append(NucleationUi.sp())
+                    .append(NucleationUi.pill("◀-1", "/nuc back 1 " + n, "Scrub back 1 tick", ChatFormatting.AQUA))
+                    .append(NucleationUi.sp())
+                    .append(NucleationUi.pill("▶+1", "/nuc fwd 1 " + n, "Scrub forward 1 tick", ChatFormatting.AQUA))
+                    .append(NucleationUi.sp())
+                    .append(NucleationUi.pill("▶+10", "/nuc fwd 10 " + n, "Scrub forward 10 ticks", ChatFormatting.AQUA))
+                    .append(NucleationUi.sp())
+                    .append(NucleationUi.primaryPill("▶ Play", "/nuc resume " + n, "Resume simulation from this tick", ChatFormatting.GREEN));
         }
-        src.sendSuccess(() -> bar, false);
+        NucleationUi.okRegion(src, n, body);
     }
 
     private static int setRate(CommandContext<CommandSourceStack> ctx, double rate, String name) {
