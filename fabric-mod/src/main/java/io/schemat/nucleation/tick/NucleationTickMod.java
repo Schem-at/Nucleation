@@ -97,6 +97,7 @@ public final class NucleationTickMod implements ModInitializer {
             NucleationRegionManager.onServerTick(server);
             G4mespeedBridge.onServerTick(server);
             NucleationClientSync.onServerTick(server);
+            PlacementGhostManager.onServerTick(server);
         });
         ServerLifecycleEvents.SERVER_STARTED.register(server -> {
             NucleationPackServer.start(server);
@@ -114,6 +115,7 @@ public final class NucleationTickMod implements ModInitializer {
             NucleationPackServer.clearPlayer(handler.player.getUUID());
             G4mespeedBridge.onPlayerDisconnect(handler.player.getUUID());
             NucleationClientSync.onPlayerDisconnect(handler.player.getUUID());
+            PlacementGhostManager.onPlayerDisconnect(handler.player.getUUID());
         });
     }
 }

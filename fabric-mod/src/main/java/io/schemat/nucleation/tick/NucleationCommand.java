@@ -73,6 +73,18 @@ public final class NucleationCommand {
             (ctx, builder) -> SharedSuggestionProvider.suggest(
                     List.of("fast", "door", "storage", "shulker", "repair"), builder);
 
+    private static final SuggestionProvider<CommandSourceStack> STRUCTURE_FILE_SUGGESTIONS =
+            (ctx, builder) -> {
+                for (String fn : SchematicLoader.listAvailableNames()) {
+                    String suggestion = fn.contains(" ") ? ("\"" + fn + "\"") : fn;
+                    if (suggestion.toLowerCase(Locale.ROOT).startsWith(builder.getRemainingLowerCase())
+                            || fn.toLowerCase(Locale.ROOT).startsWith(builder.getRemainingLowerCase())) {
+                        builder.suggest(suggestion);
+                    }
+                }
+                return builder.buildFuture();
+            };
+
     private NucleationCommand() {}
 
     public static void register(CommandDispatcher<CommandSourceStack> dispatcher) {
@@ -143,16 +155,30 @@ public final class NucleationCommand {
                                                         StringArgumentType.getString(ctx, "name"),
                                                         BlockPosArgument.getBlockPos(ctx, "pos")
                                                 ))))))
-                .then(Commands.literal("load")
-                        .then(Commands.argument("file", StringArgumentType.string())
-                                .then(Commands.argument("name", StringArgumentType.word())
-                                        .then(Commands.argument("pos", BlockPosArgument.blockPos())
-                                                .executes(ctx -> loadSnbtAndBind(
+                .then(buildLoadSubcommand("load"))
+                .then(buildLoadSubcommand("paste"))
+                .then(Commands.literal("confirm")
+                        .executes(NucleationCommand::confirmGhost))
+                .then(Commands.literal("rotate")
+                        .executes(ctx -> rotateGhost(ctx, 1))
+                        .then(Commands.argument("degrees", IntegerArgumentType.integer(-270, 270))
+                                .executes(ctx -> rotateGhost(ctx, Math.round(IntegerArgumentType.getInteger(ctx, "degrees") / 90.0f)))))
+                .then(Commands.literal("lock")
+                        .executes(NucleationCommand::toggleGhostLock))
+                .then(Commands.literal("nudge")
+                        .then(Commands.argument("dx", IntegerArgumentType.integer(-64, 64))
+                                .then(Commands.argument("dy", IntegerArgumentType.integer(-64, 64))
+                                        .then(Commands.argument("dz", IntegerArgumentType.integer(-64, 64))
+                                                .executes(ctx -> nudgeGhost(
                                                         ctx,
-                                                        StringArgumentType.getString(ctx, "file"),
-                                                        StringArgumentType.getString(ctx, "name"),
-                                                        BlockPosArgument.getBlockPos(ctx, "pos")
+                                                        IntegerArgumentType.getInteger(ctx, "dx"),
+                                                        IntegerArgumentType.getInteger(ctx, "dy"),
+                                                        IntegerArgumentType.getInteger(ctx, "dz")
                                                 ))))))
+                .then(Commands.literal("cancel")
+                        .executes(NucleationCommand::cancelGhost))
+                .then(Commands.literal("undo")
+                        .executes(NucleationCommand::undoPaste))
                 .then(Commands.literal("rebind")
                         .executes(ctx -> rebind(ctx, null))
                         .then(Commands.argument("name", StringArgumentType.word())
@@ -728,44 +754,178 @@ public final class NucleationCommand {
         return bindBox(ctx, name, ctx.getSource().getLevel(), box);
     }
 
+    private static LiteralArgumentBuilder<CommandSourceStack> buildLoadSubcommand(String literal) {
+        return Commands.literal(literal)
+                .then(Commands.argument("file", StringArgumentType.string())
+                        .suggests(STRUCTURE_FILE_SUGGESTIONS)
+                        .executes(ctx -> startPlacementGhost(
+                                ctx,
+                                StringArgumentType.getString(ctx, "file"),
+                                null
+                        ))
+                        .then(Commands.argument("name", StringArgumentType.word())
+                                .executes(ctx -> startPlacementGhost(
+                                        ctx,
+                                        StringArgumentType.getString(ctx, "file"),
+                                        StringArgumentType.getString(ctx, "name")
+                                ))
+                                .then(Commands.argument("pos", BlockPosArgument.blockPos())
+                                        .executes(ctx -> loadStructureAndBind(
+                                                ctx,
+                                                StringArgumentType.getString(ctx, "file"),
+                                                StringArgumentType.getString(ctx, "name"),
+                                                BlockPosArgument.getBlockPos(ctx, "pos")
+                                        )))));
+    }
+
+    private static int startPlacementGhost(
+            CommandContext<CommandSourceStack> ctx,
+            String fileName,
+            String explicitName
+    ) {
+        ServerPlayer player = ctx.getSource().getPlayer();
+        if (player == null) {
+            ctx.getSource().sendFailure(Component.literal(
+                    "Console must specify name and coordinates: /nuc load <file> <name> <x y z>"));
+            return 0;
+        }
+        Path file = SchematicLoader.resolveFile(fileName);
+        if (file == null) {
+            ctx.getSource().sendFailure(Component.literal(
+                    "[Nucleation] Schematic not found: '" + fileName
+                            + "' (checked config/nucleation/structures/ & config/worldedit/schematics/)"));
+            return 0;
+        }
+        String regionName = (explicitName != null && !explicitName.isBlank())
+                ? explicitName
+                : SchematicLoader.defaultRegionNameFor(file);
+        try {
+            SchematicLoader.LoadedSchematic schem = SchematicLoader.load(player.level(), file);
+            PlacementGhostManager.startGhost(player, schem, regionName);
+            return 1;
+        } catch (Exception ex) {
+            ctx.getSource().sendFailure(Component.literal(
+                    "[Nucleation] Failed to load '" + fileName + "': " + ex.getMessage()));
+            return 0;
+        }
+    }
+
+    private static int confirmGhost(CommandContext<CommandSourceStack> ctx) {
+        ServerPlayer player = ctx.getSource().getPlayer();
+        if (player == null) {
+            return 0;
+        }
+        try {
+            long t0 = System.nanoTime();
+            RegionEngine engine = PlacementGhostManager.confirmGhost(player);
+            if (engine == null) {
+                ctx.getSource().sendFailure(Component.literal(
+                        "[Nucleation] No active placement ghost. Run /nuc load <file> first."));
+                return 0;
+            }
+            double ms = (System.nanoTime() - t0) / 1e6;
+            sendPasteSuccess(ctx.getSource(), engine, ms);
+            return 1;
+        } catch (Exception ex) {
+            ctx.getSource().sendFailure(Component.literal(
+                    "[Nucleation] Paste failed: " + ex.getMessage()));
+            return 0;
+        }
+    }
+
+    private static int rotateGhost(CommandContext<CommandSourceStack> ctx, int quarterTurns) {
+        ServerPlayer player = ctx.getSource().getPlayer();
+        if (player == null || !PlacementGhostManager.rotateGhost(player, quarterTurns == 0 ? 1 : quarterTurns)) {
+            ctx.getSource().sendFailure(Component.literal(
+                    "[Nucleation] No active placement ghost to rotate."));
+            return 0;
+        }
+        return 1;
+    }
+
+    private static int toggleGhostLock(CommandContext<CommandSourceStack> ctx) {
+        ServerPlayer player = ctx.getSource().getPlayer();
+        if (player == null || !PlacementGhostManager.toggleLock(player)) {
+            ctx.getSource().sendFailure(Component.literal(
+                    "[Nucleation] No active placement ghost to lock."));
+            return 0;
+        }
+        return 1;
+    }
+
+    private static int nudgeGhost(CommandContext<CommandSourceStack> ctx, int dx, int dy, int dz) {
+        ServerPlayer player = ctx.getSource().getPlayer();
+        if (player == null || !PlacementGhostManager.nudgeGhost(player, dx, dy, dz)) {
+            ctx.getSource().sendFailure(Component.literal(
+                    "[Nucleation] No active placement ghost to nudge."));
+            return 0;
+        }
+        return 1;
+    }
+
+    private static int cancelGhost(CommandContext<CommandSourceStack> ctx) {
+        ServerPlayer player = ctx.getSource().getPlayer();
+        if (player == null || !PlacementGhostManager.cancelGhost(player, true)) {
+            ctx.getSource().sendFailure(Component.literal(
+                    "[Nucleation] No active placement ghost to cancel."));
+            return 0;
+        }
+        return 1;
+    }
+
+    private static int undoPaste(CommandContext<CommandSourceStack> ctx) {
+        ServerPlayer player = ctx.getSource().getPlayer();
+        if (player == null) {
+            ctx.getSource().sendFailure(Component.literal("[Nucleation] /nuc undo is player-only."));
+            return 0;
+        }
+        return PlacementGhostManager.undoLastPaste(player);
+    }
+
+    private static void sendPasteSuccess(CommandSourceStack source, RegionEngine engine, double ms) {
+        BoundingBox b = engine.getBox();
+        Component msg = Component.literal(String.format(
+                Locale.ROOT,
+                "[Nucleation] Loaded lossless '%s' (%dx%dx%d = %,d blocks) in %.1f ms • Mode: %s ",
+                engine.getName(), b.getXSpan(), b.getYSpan(), b.getZSpan(),
+                (long) b.getXSpan() * b.getYSpan() * b.getZSpan(),
+                ms, engine.getLastStats().modeName()
+        )).withStyle(ChatFormatting.GREEN)
+                .append(Component.literal("[↩ Undo]").withStyle(s -> s
+                        .withColor(ChatFormatting.YELLOW)
+                        .withBold(true)
+                        .withClickEvent(new ClickEvent.RunCommand("/nuc undo"))
+                        .withHoverEvent(new HoverEvent.ShowText(
+                                Component.literal("Unbind region & restore original terrain")))));
+        source.sendSuccess(() -> msg, false);
+    }
+
     /**
-     * Silently places a vanilla structure template (zero neighbor updates, zero
-     * shape re-derivation, zero {@code onPlace} tick triggers — preserving exact
-     * comparator/observer/memory-cell states) and immediately binds it as a
-     * Nucleation region with a clean tick-0 checkpoint.
+     * Silently places any supported structure ({@code .snbt}, {@code .schem},
+     * {@code .litematic}, {@code .nbt}) with zero neighbor updates, records an
+     * undo snapshot, and binds it immediately with a clean tick-0 checkpoint.
      */
-    private static int loadSnbtAndBind(
+    private static int loadStructureAndBind(
             CommandContext<CommandSourceStack> ctx,
             String fileName,
             String name,
             BlockPos origin
     ) {
-        Path baseDir = FabricLoader.getInstance()
-                .getConfigDir()
-                .resolve("nucleation")
-                .resolve("structures");
-        Path candidate = baseDir.resolve(fileName);
-        if (!Files.isRegularFile(candidate) && !fileName.endsWith(".snbt")) {
-            candidate = baseDir.resolve(fileName + ".snbt");
-        }
-        if (!Files.isRegularFile(candidate)) {
+        Path file = SchematicLoader.resolveFile(fileName);
+        if (file == null) {
             ctx.getSource().sendFailure(Component.literal(
-                    "[Nucleation] SNBT structure not found: " + candidate.toAbsolutePath()));
+                    "[Nucleation] Schematic not found: '" + fileName
+                            + "' (checked config/nucleation/structures/ & config/worldedit/schematics/)"));
             return 0;
         }
         ServerLevel level = ctx.getSource().getLevel();
+        ServerPlayer player = ctx.getSource().getPlayer();
         try {
             long t0 = System.nanoTime();
-            RegionEngine engine = NucleationRegionManager.loadFromSnbt(name, level, origin, candidate);
+            SchematicLoader.LoadedSchematic schem = SchematicLoader.load(level, file);
+            RegionEngine engine = PlacementGhostManager.pasteAndBind(level, player, schem, name, origin, 0);
             double ms = (System.nanoTime() - t0) / 1e6;
-            BoundingBox b = engine.getBox();
-            ctx.getSource().sendSuccess(() -> Component.literal(String.format(
-                    Locale.ROOT,
-                    "[Nucleation] Loaded lossless '%s' (%dx%dx%d = %,d blocks) in %.1f ms • Mode: %s",
-                    name, b.getXSpan(), b.getYSpan(), b.getZSpan(),
-                    (long) b.getXSpan() * b.getYSpan() * b.getZSpan(),
-                    ms, engine.getLastStats().modeName()
-            )).withStyle(ChatFormatting.GREEN), false);
+            sendPasteSuccess(ctx.getSource(), engine, ms);
             return 1;
         } catch (Exception ex) {
             ctx.getSource().sendFailure(Component.literal(
