@@ -105,7 +105,7 @@ pub struct RegionSnapshot {
 
 /// Decode an item specification string (`"minecraft:redstone"` or
 /// `"minecraft:white_shulker_box|0:64:minecraft:redstone,..."`) into `(id, contents)`.
-pub(crate) fn decode_item_spec(spec: &str) -> (String, Option<Vec<ItemStack>>) {
+pub fn decode_item_spec(spec: &str) -> (String, Option<Vec<ItemStack>>) {
     let Some((base, rest)) = spec.split_once('|') else {
         return (spec.to_string(), None);
     };

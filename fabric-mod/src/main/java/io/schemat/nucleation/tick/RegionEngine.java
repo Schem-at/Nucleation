@@ -24,6 +24,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
@@ -213,12 +215,16 @@ public final class RegionEngine {
     private final ReentrantLock nativeLock = new ReentrantLock();
     private final Condition workerWake = nativeLock.newCondition();
     private final AtomicBoolean yieldRequested = new AtomicBoolean(false);
+    private final AtomicLong pendingRemoteTicks = new AtomicLong(0L);
+    private final AtomicReference<byte[]> readyRemoteFrame = new AtomicReference<>(null);
+    private ByteBuffer workerRemoteBuf = null;
     private volatile boolean closed = false;
     private Thread workerThread;
 
+    private final RegionBackend backend;
     private long handle;
     private ByteBuffer directBuf = ByteBuffer.allocateDirect(INITIAL_DIRECT_BUFFER_BYTES)
-            .order(ByteOrder.nativeOrder());
+            .order(ByteOrder.LITTLE_ENDIAN);
     private final List<String> paletteDescriptors = new ArrayList<>();
     private final List<BlockState> paletteCache = new ArrayList<>();
     private final Map<String, BlockState> knownBlockStates = new HashMap<>(256);
@@ -324,6 +330,7 @@ public final class RegionEngine {
             String name,
             ServerLevel level,
             BoundingBox box,
+            RegionBackend backend,
             long handle,
             Map<String, BlockState> preseededStates
     ) {
@@ -343,6 +350,7 @@ public final class RegionEngine {
         this.simMaxX = this.initialSizeX - 1;
         this.simMaxY = this.initialSizeY - 1;
         this.simMaxZ = this.initialSizeZ - 1;
+        this.backend = backend;
         this.handle = handle;
         if (preseededStates != null) {
             this.knownBlockStates.putAll(preseededStates);
@@ -358,9 +366,21 @@ public final class RegionEngine {
         int defaultVis = cfg.defaultVisualSkipMask();
         if (defaultVis != NativeTickBridge.VISUAL_PRESET_ALL) {
             this.visualSkipMask = defaultVis;
-            NativeTickBridge.nativeSetVisualSkipMask(handle, defaultVis);
+            backend.nativeSetVisualSkipMask(handle, defaultVis);
         }
         syncPalettes(level, Integer.MAX_VALUE, Integer.MAX_VALUE);
+    }
+
+    public boolean isRemoteBackend() {
+        return backend.isRemote();
+    }
+
+    public String getBackendDescription() {
+        return backend.describe();
+    }
+
+    public long getLastBackendRttMicros() {
+        return backend.getLastRttMicros();
     }
 
     public String getSourceSnbtPath() {
@@ -384,11 +404,21 @@ public final class RegionEngine {
             String snbt,
             String snbtPath
     ) {
-        NativeTickBridge.ensureLoaded();
+        return loadFromSnbt(name, level, origin, snbt, snbtPath, NucleationWorkerManager.openDefaultBackend());
+    }
+
+    public static RegionEngine loadFromSnbt(
+            String name,
+            ServerLevel level,
+            BlockPos origin,
+            String snbt,
+            String snbtPath,
+            RegionBackend backend
+    ) {
         int ox = origin.getX();
         int oy = origin.getY();
         int oz = origin.getZ();
-        long[] meta = NativeTickBridge.nativeCreateFromSnbt(snbt, ox, oy, oz);
+        long[] meta = backend.nativeCreateFromSnbt(snbt, ox, oy, oz);
         if (meta == null || meta.length < 5 || meta[0] == 0) {
             throw new IllegalStateException("Failed to create native engine from SNBT.");
         }
@@ -444,7 +474,7 @@ public final class RegionEngine {
         level.getBlockTicks().clearArea(box);
         level.clearBlockEvents(box);
 
-        RegionEngine engine = new RegionEngine(name, level, box, handle, null);
+        RegionEngine engine = new RegionEngine(name, level, box, backend, handle, null);
         engine.sourceSnbtPath = snbtPath;
 
         // Flush all initial blocks, comparators, and container inventories to ServerLevel.
@@ -464,7 +494,7 @@ public final class RegionEngine {
         engine.pendingContainerSyncs.clear();
 
         // Spawn 1:1 visual mirror entities in topological order (vehicles before riders).
-        String[] specs = NativeTickBridge.nativeFetchEntitySpecs(handle);
+        String[] specs = backend.nativeFetchEntitySpecs(handle);
         if (specs != null && specs.length > 0) {
             Map<Integer, Entity> spawnedByNativeId = new HashMap<>(specs.length * 2);
             for (String spec : specs) {
@@ -532,7 +562,10 @@ public final class RegionEngine {
     }
 
     public static RegionEngine bind(String name, ServerLevel level, BoundingBox box) {
-        NativeTickBridge.ensureLoaded();
+        return bind(name, level, box, NucleationWorkerManager.openDefaultBackend());
+    }
+
+    public static RegionEngine bind(String name, ServerLevel level, BoundingBox box, RegionBackend backend) {
 
         int ox = box.minX();
         int oy = box.minY();
@@ -709,7 +742,7 @@ public final class RegionEngine {
 
         int dataVersion = SharedConstants.getCurrentVersion().dataVersion().version();
         int[] originSizeDv = new int[]{ox, oy, oz, sx, sy, sz, dataVersion};
-        long handle = NativeTickBridge.nativeCreate(
+        long handle = backend.nativeCreate(
                 originSizeDv,
                 palette.toArray(String[]::new),
                 blocks.toArray(),
@@ -772,7 +805,7 @@ public final class RegionEngine {
                         }
                         passengerKinds.add(rk);
                     }
-                    int nid = NativeTickBridge.nativeAddMinecart(
+                    int nid = backend.nativeAddMinecart(
                             handle,
                             kind,
                             lx, ly, lz,
@@ -801,7 +834,7 @@ public final class RegionEngine {
                     double vy = (stand.onGround() && vx == 0.0 && vz == 0.0 && !stand.isNoGravity())
                             ? (-0.08 * (double) 0.98f)
                             : v.y;
-                    int nid = NativeTickBridge.nativeAddTrackedBody(
+                    int nid = backend.nativeAddTrackedBody(
                             handle,
                             "minecraft:armor_stand",
                             lx, ly, lz,
@@ -814,7 +847,7 @@ public final class RegionEngine {
                         foundOwnedEntities = true;
                     }
                 } else if (ent instanceof LargeFireball) {
-                    int nid = NativeTickBridge.nativeAddTrackedBody(
+                    int nid = backend.nativeAddTrackedBody(
                             handle,
                             "minecraft:fireball",
                             lx, ly, lz,
@@ -827,7 +860,7 @@ public final class RegionEngine {
                         foundOwnedEntities = true;
                     }
                 } else if (ent instanceof SmallFireball) {
-                    int nid = NativeTickBridge.nativeAddTrackedBody(
+                    int nid = backend.nativeAddTrackedBody(
                             handle,
                             "minecraft:small_fireball",
                             lx, ly, lz,
@@ -845,7 +878,7 @@ public final class RegionEngine {
                     int[] u = ownerUuid != null ? uuidToInts(ownerUuid) : new int[4];
                     BlockState lastState = acc.nucleation$getLastState();
                     String inBlock = lastState != null ? BlockStateParser.serialize(lastState) : "";
-                    NativeTickBridge.nativeAddArrow(
+                    backend.nativeAddArrow(
                             handle,
                             lx, ly, lz,
                             v.x, v.y, v.z,
@@ -861,7 +894,7 @@ public final class RegionEngine {
                     UUID ownerUuid = extractProjectileOwnerUuid(wc);
                     int[] u = ownerUuid != null ? uuidToInts(ownerUuid) : new int[4];
                     String kind = BuiltInRegistries.ENTITY_TYPE.getKey(ent.getType()).toString();
-                    NativeTickBridge.nativeAddWindCharge(
+                    backend.nativeAddWindCharge(
                             handle,
                             kind,
                             lx, ly, lz,
@@ -878,7 +911,7 @@ public final class RegionEngine {
                     double vx = Math.abs(v.x) < 1e-4 ? 0.0 : v.x;
                     double vy = (ent.onGround() || Math.abs(v.y) < 0.08) ? 0.0 : v.y;
                     double vz = Math.abs(v.z) < 1e-4 ? 0.0 : v.z;
-                    NativeTickBridge.nativeAddBodyWithPassengers(
+                    backend.nativeAddBodyWithPassengers(
                             handle,
                             kind,
                             lx, ly, lz,
@@ -897,7 +930,7 @@ public final class RegionEngine {
                         vy = 0.0;
                         vz = 0.0;
                     }
-                    NativeTickBridge.nativeAddBody(
+                    backend.nativeAddBody(
                             handle,
                             "minecraft:breeze",
                             lx, ly, lz,
@@ -905,7 +938,7 @@ public final class RegionEngine {
                             false
                     );
                 } else if (ent instanceof Chicken chicken) {
-                    int nid = NativeTickBridge.nativeAddConfinedMob(
+                    int nid = backend.nativeAddConfinedMob(
                             handle, "minecraft:chicken", lx, ly, lz, chicken.eggTime);
                     if (nid >= 0) {
                         trackedEntities.put(nid, chicken.getUUID());
@@ -914,7 +947,7 @@ public final class RegionEngine {
                     }
                 } else if ("minecraft:armadillo".equals(
                         BuiltInRegistries.ENTITY_TYPE.getKey(ent.getType()).toString())) {
-                    int nid = NativeTickBridge.nativeAddConfinedMob(
+                    int nid = backend.nativeAddConfinedMob(
                             handle, "minecraft:armadillo", lx, ly, lz, -1);
                     if (nid >= 0) {
                         trackedEntities.put(nid, ent.getUUID());
@@ -925,7 +958,7 @@ public final class RegionEngine {
                     ItemStack stack = itemEnt.getItem();
                     if (!stack.isEmpty()) {
                         String itemId = BuiltInRegistries.ITEM.getKey(stack.getItem()).toString();
-                        NativeTickBridge.nativeAddItem(
+                        backend.nativeAddItem(
                                 handle,
                                 itemId,
                                 stack.getCount(),
@@ -946,7 +979,7 @@ public final class RegionEngine {
 
         // Clear vanilla scheduled ticks inside the bound region now that native owns them.
         level.getBlockTicks().clearArea(box);
-        RegionEngine engine = new RegionEngine(name, level, box, handle, descToState);
+        RegionEngine engine = new RegionEngine(name, level, box, backend, handle, descToState);
         engine.hasOwnedEntities = foundOwnedEntities;
         engine.nativeEntityToUuid.putAll(trackedEntities);
         engine.ownedEntityUuids.addAll(ownedUuids);
@@ -1253,7 +1286,7 @@ public final class RegionEngine {
         this.visualSkipMask = mask;
         withNativeLock(() -> {
             if (handle != 0) {
-                NativeTickBridge.nativeSetVisualSkipMask(handle, mask);
+                backend.nativeSetVisualSkipMask(handle, mask);
             }
         });
     }
@@ -1297,7 +1330,7 @@ public final class RegionEngine {
         this.jitEnabled = enabled;
         withNativeLock(() -> {
             if (handle != 0) {
-                NativeTickBridge.nativeSetJitEnabled(handle, enabled);
+                backend.nativeSetJitEnabled(handle, enabled);
             }
         });
     }
@@ -1310,7 +1343,7 @@ public final class RegionEngine {
         this.fastWire = enabled;
         withNativeLock(() -> {
             if (handle != 0) {
-                NativeTickBridge.nativeSetFastWire(handle, enabled);
+                backend.nativeSetFastWire(handle, enabled);
             }
         });
     }
@@ -1323,7 +1356,7 @@ public final class RegionEngine {
         this.pulseStretch = enabled;
         withNativeLock(() -> {
             if (handle != 0) {
-                NativeTickBridge.nativeSetPulseStretch(handle, enabled);
+                backend.nativeSetPulseStretch(handle, enabled);
             }
         });
     }
@@ -1340,7 +1373,7 @@ public final class RegionEngine {
     ) {
         withNativeLock(() -> {
             if (handle != 0) {
-                NativeTickBridge.nativeAddItem(
+                backend.nativeAddItem(
                         handle,
                         itemId,
                         count,
@@ -1366,7 +1399,7 @@ public final class RegionEngine {
     ) {
         withNativeLock(() -> {
             if (handle != 0) {
-                NativeTickBridge.nativeAddArrow(
+                backend.nativeAddArrow(
                         handle,
                         wx - originX,
                         wy - originY,
@@ -1403,7 +1436,7 @@ public final class RegionEngine {
             String itemId = BuiltInRegistries.ITEM.getKey(stack.getItem()).toString();
             withNativeLock(() -> {
                 if (handle != 0) {
-                    NativeTickBridge.nativeAddItem(
+                    backend.nativeAddItem(
                             handle,
                             itemId,
                             stack.getCount(),
@@ -1430,7 +1463,7 @@ public final class RegionEngine {
             double dmg = acc.nucleation$getBaseDamage();
             withNativeLock(() -> {
                 if (handle != 0) {
-                    NativeTickBridge.nativeAddArrow(
+                    backend.nativeAddArrow(
                             handle,
                             lx, ly, lz,
                             v.x, v.y, v.z,
@@ -1479,7 +1512,7 @@ public final class RegionEngine {
             final int[] nidOut = new int[] { -1 };
             withNativeLock(() -> {
                 if (handle != 0) {
-                    nidOut[0] = NativeTickBridge.nativeAddMinecart(
+                    nidOut[0] = backend.nativeAddMinecart(
                             handle,
                             kind,
                             lx, ly, lz,
@@ -1516,7 +1549,7 @@ public final class RegionEngine {
         this.autocompile = enabled;
         withNativeLock(() -> {
             if (handle != 0) {
-                NativeTickBridge.nativeSetAutocompile(handle, enabled);
+                backend.nativeSetAutocompile(handle, enabled);
             }
         });
     }
@@ -1572,7 +1605,7 @@ public final class RegionEngine {
                 return -1L;
             }
             flushPendingEditsLocked();
-            long saved = NativeTickBridge.nativeSaveCheckpoint(handle);
+            long saved = backend.nativeSaveCheckpoint(handle);
             this.hasCheckpoint = saved >= 0;
             this.checkpointTick = saved;
             shaderOverlay.triggerEditRipple();
@@ -1597,7 +1630,7 @@ public final class RegionEngine {
             activeWarp = false;
             queuedBgTicks = 0;
             clearWarpBossBar();
-            restored = NativeTickBridge.nativeRestoreCheckpoint(handle);
+            restored = backend.nativeRestoreCheckpoint(handle);
             overflowBlockDeltas = null;
             overflowCursor = 0;
             overflowCount = 0;
@@ -1621,7 +1654,7 @@ public final class RegionEngine {
                 return;
             }
             flushPendingEditsLocked();
-            NativeTickBridge.nativeSetHistoryRecording(handle, enabled, capacity);
+            backend.nativeSetHistoryRecording(handle, enabled, capacity);
             refreshCachedHistoryInfoLocked();
         } finally {
             nativeLock.unlock();
@@ -1634,7 +1667,7 @@ public final class RegionEngine {
         try {
             yieldRequested.set(false);
             if (handle != 0) {
-                NativeTickBridge.nativeClearHistory(handle);
+                backend.nativeClearHistory(handle);
                 refreshCachedHistoryInfoLocked();
             }
         } finally {
@@ -1649,7 +1682,7 @@ public final class RegionEngine {
             cachedHistoryCursor = -1L;
             return;
         }
-        long[] info = NativeTickBridge.nativeGetHistoryInfo(handle);
+        long[] info = backend.nativeGetHistoryInfo(handle);
         if (info != null && info.length >= 3) {
             cachedHistoryRecording = info[0] != 0L;
             cachedHistoryFrames = info[1];
@@ -1678,7 +1711,7 @@ public final class RegionEngine {
             if (handle == 0) {
                 return new long[]{0L, 0L, -1L, -1L, -1L};
             }
-            long[] info = NativeTickBridge.nativeGetHistoryInfo(handle);
+            long[] info = backend.nativeGetHistoryInfo(handle);
             if (info == null || info.length < 5) {
                 return new long[]{0L, 0L, -1L, -1L, -1L};
             }
@@ -1716,7 +1749,7 @@ public final class RegionEngine {
             activeWarp = false;
             queuedBgTicks = 0;
             clearWarpBossBar();
-            restored = NativeTickBridge.nativeScrubHistory(handle, target, relative);
+            restored = backend.nativeScrubHistory(handle, target, relative);
             if (restored < 0L) {
                 return -1L;
             }
@@ -1799,7 +1832,7 @@ public final class RegionEngine {
         boolean track = shaderOverlay.isVoxelOverlayActive();
         withNativeLock(() -> {
             if (handle != 0) {
-                NativeTickBridge.nativeSetActivityTracking(handle, track);
+                backend.nativeSetActivityTracking(handle, track);
             }
         });
         if (track && level != null) {
@@ -1821,7 +1854,7 @@ public final class RegionEngine {
         final int[][] packedOut = new int[1][];
         withNativeLock(() -> {
             if (handle != 0) {
-                packedOut[0] = NativeTickBridge.nativeFetchActivityVoxels(
+                packedOut[0] = backend.nativeFetchActivityVoxels(
                         handle, mode, RegionShaderOverlay.MAX_ACTIVITY_VOXELS);
             }
         });
@@ -1924,7 +1957,7 @@ public final class RegionEngine {
         nativeLock.lock();
         try {
             yieldRequested.set(false);
-            return handle != 0 ? NativeTickBridge.nativeGetRefusal(handle) : null;
+            return handle != 0 ? backend.nativeGetRefusal(handle) : null;
         } finally {
             nativeLock.unlock();
         }
@@ -2212,6 +2245,58 @@ public final class RegionEngine {
             }
         }
 
+        if (backend.isRemote()) {
+            ensureWorkerStarted();
+            if (!activeWarp && !paused && rate > 0.0) {
+                rateAccumulator += rate;
+                long due = (long) Math.floor(rateAccumulator + 1e-9);
+                if (due > 0L) {
+                    rateAccumulator = Math.max(0.0, rateAccumulator - due);
+                    long maxBacklog = Math.max(4L, Math.round(rate * 20.0));
+                    pendingRemoteTicks.updateAndGet(cur -> Math.min(maxBacklog, cur + due));
+                    if (nativeLock.tryLock()) {
+                        try {
+                            workerWake.signal();
+                        } finally {
+                            nativeLock.unlock();
+                        }
+                    }
+                }
+            }
+            byte[] frame = readyRemoteFrame.getAndSet(null);
+            if (frame != null) {
+                if (directBuf.capacity() < frame.length) {
+                    directBuf = ByteBuffer.allocateDirect(Math.max(frame.length, directBuf.capacity() * 2))
+                            .order(ByteOrder.LITTLE_ENDIAN);
+                }
+                directBuf.clear();
+                directBuf.put(frame);
+                directBuf.flip();
+                applyDirectBufferToLevel(level, false);
+            }
+            String completionMsg = null;
+            Consumer<String> completionCb = null;
+            if (pendingWarpCompletionMessage != null && nativeLock.tryLock()) {
+                try {
+                    if (pendingWarpCompletionMessage != null) {
+                        completionMsg = pendingWarpCompletionMessage;
+                        completionCb = warpCompletionCallback;
+                        pendingWarpCompletionMessage = null;
+                        warpCompletionCallback = null;
+                        clearWarpBossBar();
+                    }
+                } finally {
+                    nativeLock.unlock();
+                }
+            }
+            recordTpsSample();
+            checkFlushBudgetHint(level);
+            if (completionMsg != null && completionCb != null) {
+                completionCb.accept(completionMsg);
+            }
+            return;
+        }
+
         boolean shouldFlush = (serverTickCounter % flushInterval == 0)
                 || (pendingWarpCompletionMessage != null);
 
@@ -2335,8 +2420,8 @@ public final class RegionEngine {
                 return;
             }
             flushPendingEditsLocked();
-            chOut[0] = NativeTickBridge.nativeAddProbe(handle, lx, ly, lz);
-            packedOut[0] = NativeTickBridge.nativeFetchProbes(handle);
+            chOut[0] = backend.nativeAddProbe(handle, lx, ly, lz);
+            packedOut[0] = backend.nativeFetchProbes(handle);
         });
         int chId = chOut[0];
         if (chId > 0) {
@@ -2358,8 +2443,8 @@ public final class RegionEngine {
             if (handle == 0) {
                 return;
             }
-            removed[0] = NativeTickBridge.nativeRemoveProbe(handle, channelId);
-            packedOut[0] = NativeTickBridge.nativeFetchProbes(handle);
+            removed[0] = backend.nativeRemoveProbe(handle, channelId);
+            packedOut[0] = backend.nativeFetchProbes(handle);
         });
         if (removed[0]) {
             probeOverlay.removeLabel(channelId);
@@ -2374,7 +2459,7 @@ public final class RegionEngine {
     public void clearProbes(ServerLevel level) {
         withNativeLock(() -> {
             if (handle != 0) {
-                NativeTickBridge.nativeClearProbes(handle);
+                backend.nativeClearProbes(handle);
             }
         });
         activeProbeCount = 0;
@@ -2396,8 +2481,8 @@ public final class RegionEngine {
             if (handle == 0) {
                 return;
             }
-            NativeTickBridge.nativeSetProbeTriggerEx(handle, channelId, mode, threshold, singleShot);
-            packedOut[0] = NativeTickBridge.nativeFetchProbes(handle);
+            backend.nativeSetProbeTriggerEx(handle, channelId, mode, threshold, singleShot);
+            packedOut[0] = backend.nativeFetchProbes(handle);
         });
         if (level != null && packedOut[0] != null) {
             probeOverlay.tick(level, packedOut[0], name);
@@ -2431,7 +2516,7 @@ public final class RegionEngine {
         final String[] vcdOut = new String[1];
         withNativeLock(() -> {
             if (handle != 0) {
-                vcdOut[0] = NativeTickBridge.nativeExportProbesVcd(handle, name, labels);
+                vcdOut[0] = backend.nativeExportProbesVcd(handle, name, labels);
             }
         });
         return vcdOut[0] != null ? vcdOut[0] : "";
@@ -2485,7 +2570,7 @@ public final class RegionEngine {
         withNativeLock(() -> {
             if (handle != 0) {
                 flushPendingEditsLocked();
-                snapHolder[0] = NativeTickBridge.nativeExportFuzzSnapshot(handle);
+                snapHolder[0] = backend.nativeExportFuzzSnapshot(handle);
             }
         });
         long snapHandle = snapHolder[0];
@@ -2517,12 +2602,12 @@ public final class RegionEngine {
         Thread t = new Thread(() -> {
             String json = "{}";
             try {
-                json = NativeTickBridge.nativeRunFuzzSnapshot(
+                json = backend.nativeRunFuzzSnapshot(
                         snapHandle, preset, seeds, seedStart, oxSpan, oySpan, ozSpan,
                         delays, hasInput, inX, inY, inZ, uses, dwell, ticks, stopFirst
                 );
             } finally {
-                NativeTickBridge.nativeFreeFuzzSnapshot(snapHandle);
+                backend.nativeFreeFuzzSnapshot(snapHandle);
                 fuzzRunning.set(false);
             }
             final String finalJson = json;
@@ -2567,7 +2652,7 @@ public final class RegionEngine {
         }
         withNativeLock(() -> {
             if (handle != 0) {
-                NativeTickBridge.nativeSetRngSeed(handle, seed);
+                backend.nativeSetRngSeed(handle, seed);
             }
         });
         BlockPos fired = null;
@@ -2615,7 +2700,7 @@ public final class RegionEngine {
         withNativeLock(() -> {
             if (handle != 0) {
                 flushPendingEditsLocked();
-                snapHolder[0] = NativeTickBridge.nativeExportEvolveSnapshot(handle);
+                snapHolder[0] = backend.nativeExportEvolveSnapshot(handle);
             }
         });
         long snapHandle = snapHolder[0];
@@ -2646,12 +2731,12 @@ public final class RegionEngine {
         Thread t = new Thread(() -> {
             String json = "{}";
             try {
-                json = NativeTickBridge.nativeRunEvolveSnapshot(
+                json = backend.nativeRunEvolveSnapshot(
                         snapHandle, preset, generations, population, seed,
                         hasInput, inX, inY, inZ
                 );
             } finally {
-                NativeTickBridge.nativeFreeEvolveSnapshot(snapHandle);
+                backend.nativeFreeEvolveSnapshot(snapHandle);
                 evolveRunning.set(false);
             }
             final String finalJson = json;
@@ -2720,7 +2805,7 @@ public final class RegionEngine {
                 throw new IllegalStateException("Region is closed.");
             }
             flushPendingEditsLocked();
-            applied = NativeTickBridge.nativeApplyBlocksBatch(handle, coords, descriptors);
+            applied = backend.nativeApplyBlocksBatch(handle, coords, descriptors);
             overflowBlockDeltas = null;
             overflowCursor = 0;
             overflowCount = 0;
@@ -2741,8 +2826,8 @@ public final class RegionEngine {
             if (handle == 0) {
                 return;
             }
-            NativeTickBridge.nativeRearmProbeTrigger(handle);
-            packedOut[0] = NativeTickBridge.nativeFetchProbes(handle);
+            backend.nativeRearmProbeTrigger(handle);
+            packedOut[0] = backend.nativeFetchProbes(handle);
         });
         if (level != null && packedOut[0] != null) {
             probeOverlay.tick(level, packedOut[0], name);
@@ -2762,7 +2847,7 @@ public final class RegionEngine {
         final int[][] packedOut = new int[1][];
         withNativeLock(() -> {
             if (handle != 0) {
-                packedOut[0] = NativeTickBridge.nativeFetchProbes(handle);
+                packedOut[0] = backend.nativeFetchProbes(handle);
             }
         });
         return packedOut[0] != null ? packedOut[0] : new int[]{0, 0, -1, 0, 0, 0};
@@ -2820,7 +2905,7 @@ public final class RegionEngine {
             if (handle == 0) {
                 return;
             }
-            act = NativeTickBridge.nativeGetActivityBounds(handle);
+            act = backend.nativeGetActivityBounds(handle);
         } finally {
             nativeLock.unlock();
         }
@@ -2861,28 +2946,28 @@ public final class RegionEngine {
             if (newMinX < oldMinX && newMaxX == oldMaxX && (newMaxX - newMinX + 1) > initialSizeX + FOLLOW_STEP) {
                 int tailLo = oldMaxX - FOLLOW_STEP + 1;
                 if (tailLo > aMaxX + FOLLOW_MARGIN
-                        && NativeTickBridge.nativeIsBoxEmpty(handle, tailLo, oldMinY, oldMinZ, oldMaxX, oldMaxY, oldMaxZ)) {
+                        && backend.nativeIsBoxEmpty(handle, tailLo, oldMinY, oldMinZ, oldMaxX, oldMaxY, oldMaxZ)) {
                     newMaxX = tailLo - 1;
                 }
             }
             if (newMaxX > oldMaxX && newMinX == oldMinX && (newMaxX - newMinX + 1) > initialSizeX + FOLLOW_STEP) {
                 int tailHi = oldMinX + FOLLOW_STEP - 1;
                 if (tailHi < aMinX - FOLLOW_MARGIN
-                        && NativeTickBridge.nativeIsBoxEmpty(handle, oldMinX, oldMinY, oldMinZ, tailHi, oldMaxY, oldMaxZ)) {
+                        && backend.nativeIsBoxEmpty(handle, oldMinX, oldMinY, oldMinZ, tailHi, oldMaxY, oldMaxZ)) {
                     newMinX = tailHi + 1;
                 }
             }
             if (newMinZ < oldMinZ && newMaxZ == oldMaxZ && (newMaxZ - newMinZ + 1) > initialSizeZ + FOLLOW_STEP) {
                 int tailLo = oldMaxZ - FOLLOW_STEP + 1;
                 if (tailLo > aMaxZ + FOLLOW_MARGIN
-                        && NativeTickBridge.nativeIsBoxEmpty(handle, oldMinX, oldMinY, tailLo, oldMaxX, oldMaxY, oldMaxZ)) {
+                        && backend.nativeIsBoxEmpty(handle, oldMinX, oldMinY, tailLo, oldMaxX, oldMaxY, oldMaxZ)) {
                     newMaxZ = tailLo - 1;
                 }
             }
             if (newMaxZ > oldMaxZ && newMinZ == oldMinZ && (newMaxZ - newMinZ + 1) > initialSizeZ + FOLLOW_STEP) {
                 int tailHi = oldMinZ + FOLLOW_STEP - 1;
                 if (tailHi < aMinZ - FOLLOW_MARGIN
-                        && NativeTickBridge.nativeIsBoxEmpty(handle, oldMinX, oldMinY, oldMinZ, oldMaxX, oldMaxY, tailHi)) {
+                        && backend.nativeIsBoxEmpty(handle, oldMinX, oldMinY, oldMinZ, oldMaxX, oldMaxY, tailHi)) {
                     newMinZ = tailHi + 1;
                 }
             }
@@ -2910,7 +2995,7 @@ public final class RegionEngine {
                 }
             }
 
-            if (!NativeTickBridge.nativeSetSimBounds(
+            if (!backend.nativeSetSimBounds(
                     handle, newMinX, newMinY, newMinZ, newMaxX, newMaxY, newMaxZ)) {
                 return;
             }
@@ -3009,7 +3094,7 @@ public final class RegionEngine {
                             for (int wx = cMinX; wx <= cMaxX; wx++) {
                                 BlockState st = sec.getBlockState(wx & 15, secLy, secLz);
                                 if (!st.isAir()) {
-                                    NativeTickBridge.nativeIngestHostBlockQuiet(
+                                    backend.nativeIngestHostBlockQuiet(
                                             handle,
                                             wx - originX,
                                             wy - originY,
@@ -3044,7 +3129,7 @@ public final class RegionEngine {
                 return false;
             }
             flushPendingEditsLocked();
-            NativeTickBridge.nativeUseBlock(
+            backend.nativeUseBlock(
                     handle,
                     worldPos.getX() - originX,
                     worldPos.getY() - originY,
@@ -3140,7 +3225,7 @@ public final class RegionEngine {
             BlockPos wp = only.getKey();
             String desc = BlockStateParser.serialize(only.getValue());
             src.clear();
-            NativeTickBridge.nativeSetBlock(
+            backend.nativeSetBlock(
                     handle,
                     wp.getX() - originX,
                     wp.getY() - originY,
@@ -3175,7 +3260,7 @@ public final class RegionEngine {
             }
             pendingHaloEdits.clear();
         }
-        NativeTickBridge.nativeSetBlocksBatch(handle, coords, descs);
+        backend.nativeSetBlocksBatch(handle, coords, descs);
         if (includeHalo) {
             promoteDeferredHaloFollowup();
         }
@@ -3239,7 +3324,7 @@ public final class RegionEngine {
         withNativeLock(() -> {
             if (handle != 0) {
                 flushPendingEditsLocked();
-                NativeTickBridge.nativeSyncContainer(
+                backend.nativeSyncContainer(
                         handle,
                         worldPos.getX() - originX,
                         worldPos.getY() - originY,
@@ -3293,7 +3378,7 @@ public final class RegionEngine {
                 // Force full sync on unbind so any visually-skipped dust/diodes catch up 100%!
                 drainIntoDirectBufferLocked(0L, false, true, true);
                 hasFinalFrame = true;
-                pending = NativeTickBridge.nativeExportPendingTicks(handle);
+                pending = backend.nativeExportPendingTicks(handle);
             }
         } finally {
             nativeLock.unlock();
@@ -3319,7 +3404,7 @@ public final class RegionEngine {
             final String[][] remainingItems = new String[1][];
             withNativeLock(() -> {
                 if (handle != 0) {
-                    remainingItems[0] = NativeTickBridge.nativeExportAllItems(handle);
+                    remainingItems[0] = backend.nativeExportAllItems(handle);
                 }
             });
             spawnHandedOffItems(level, remainingItems[0]);
@@ -3345,7 +3430,7 @@ public final class RegionEngine {
             long h = handle;
             handle = 0;
             if (h != 0) {
-                NativeTickBridge.nativeDestroy(h);
+                backend.nativeDestroy(h);
             }
         } finally {
             nativeLock.unlock();
@@ -3367,10 +3452,13 @@ public final class RegionEngine {
             boolean stopOnQuiescent;
             nativeLock.lock();
             try {
-                while (!closed && (yieldRequested.get() || (!activeWarp && queuedBgTicks <= 0))) {
+                while (!closed && (yieldRequested.get()
+                        || (!activeWarp && queuedBgTicks <= 0 && pendingRemoteTicks.get() <= 0))) {
                     try {
                         if (yieldRequested.get()) {
                             workerWake.awaitNanos(50_000L);
+                        } else if (backend.isRemote()) {
+                            workerWake.awaitNanos(10_000_000L);
                         } else {
                             workerWake.await();
                         }
@@ -3383,31 +3471,89 @@ public final class RegionEngine {
                 if (closed || handle == 0) {
                     return;
                 }
+                if (backend.isRemote()) {
+                    long extra = pendingRemoteTicks.getAndSet(0L);
+                    if (extra > 0L) {
+                        queuedBgTicks += extra;
+                    }
+                    if (!activeWarp && queuedBgTicks <= 0L) {
+                        continue;
+                    }
+                }
                 if (activeWarp) {
                     long remaining = warpRequestedTicks - warpExecutedTicks;
                     if (remaining <= 0) {
                         finishWarpLocked();
                         continue;
                     }
-                    sliceTicks = Math.min(remaining, workerSliceTicks);
+                    long maxWarpSlice = backend.isRemote() ? Math.max(workerSliceTicks, 16_384L) : workerSliceTicks;
+                    sliceTicks = Math.min(remaining, maxWarpSlice);
                     stopOnQuiescent = warpStopOnQuiescent;
                 } else {
-                    sliceTicks = Math.min(queuedBgTicks, workerSliceTicks);
+                    sliceTicks = backend.isRemote()
+                            ? Math.min(queuedBgTicks, Math.max(workerSliceTicks, 4096L))
+                            : Math.min(queuedBgTicks, workerSliceTicks);
                     stopOnQuiescent = false;
                 }
 
-                long[] raw = NativeTickBridge.nativeStep(handle, sliceTicks, stopOnQuiescent);
-                long ran = raw[0];
-                int stopReason = (int) raw[1];
-                long elapsedNs = raw[5];
-
-                if (elapsedNs > 0 && ran > 0) {
-                    long nsPerTick = Math.max(1L, elapsedNs / ran);
-                    long target = WORKER_SLICE_TARGET_NS / nsPerTick;
-                    workerSliceTicks = Math.max(4L, Math.min(4096L, target));
+                long ran;
+                int stopReason;
+                int tier;
+                long compiles;
+                long jitBytes;
+                long elapsedNs;
+                long totalTicks;
+                if (backend.isRemote()) {
+                    if (workerRemoteBuf == null) {
+                        workerRemoteBuf = ByteBuffer.allocateDirect(INITIAL_DIRECT_BUFFER_BYTES)
+                                .order(ByteOrder.LITTLE_ENDIAN);
+                    }
+                    int req = backend.nativeStepIntoBuffer(
+                            handle, sliceTicks, stopOnQuiescent, true, false, workerRemoteBuf);
+                    if (req > 0) {
+                        workerRemoteBuf = ByteBuffer.allocateDirect(Math.max(req, workerRemoteBuf.capacity() * 2))
+                                .order(ByteOrder.LITTLE_ENDIAN);
+                        backend.nativeStepIntoBuffer(handle, 0L, false, true, false, workerRemoteBuf);
+                    }
+                    ran = workerRemoteBuf.getLong(0);
+                    stopReason = (int) workerRemoteBuf.getLong(8);
+                    tier = (int) workerRemoteBuf.getLong(16);
+                    compiles = workerRemoteBuf.getLong(24);
+                    jitBytes = workerRemoteBuf.getLong(32);
+                    elapsedNs = workerRemoteBuf.getLong(40);
+                    totalTicks = workerRemoteBuf.getLong(48);
+                    int blkCnt = (int) workerRemoteBuf.getLong(72);
+                    int cmpCnt = (int) workerRemoteBuf.getLong(80);
+                    int invCnt = (int) workerRemoteBuf.getLong(88);
+                    int used = NativeTickBridge.BUFFER_HEADER_BYTES + (blkCnt * 4 + cmpCnt * 4 + invCnt * 6) * 4;
+                    if (blkCnt > 0 || cmpCnt > 0 || invCnt > 0 || readyRemoteFrame.get() == null) {
+                        byte[] copy = new byte[used];
+                        workerRemoteBuf.position(0);
+                        workerRemoteBuf.get(copy, 0, used);
+                        readyRemoteFrame.set(copy);
+                    }
+                    if (elapsedNs > 0 && ran > 0) {
+                        long nsPerTick = Math.max(1L, elapsedNs / ran);
+                        long target = 40_000_000L / nsPerTick; // 40ms of remote CPU work per RPC
+                        workerSliceTicks = Math.max(64L, Math.min(200_000L, target));
+                    }
+                } else {
+                    long[] raw = backend.nativeStep(handle, sliceTicks, stopOnQuiescent);
+                    ran = raw[0];
+                    stopReason = (int) raw[1];
+                    tier = (int) raw[2];
+                    compiles = raw[3];
+                    jitBytes = raw[4];
+                    elapsedNs = raw[5];
+                    totalTicks = raw[6];
+                    if (elapsedNs > 0 && ran > 0) {
+                        long nsPerTick = Math.max(1L, elapsedNs / ran);
+                        long target = WORKER_SLICE_TARGET_NS / nsPerTick;
+                        workerSliceTicks = Math.max(4L, Math.min(4096L, target));
+                    }
                 }
 
-                lastStats = new StepStats(ran, stopReason, (int) raw[2], raw[3], raw[4], elapsedNs, raw[6]);
+                lastStats = new StepStats(ran, stopReason, tier, compiles, jitBytes, elapsedNs, totalTicks);
 
                 if (activeWarp) {
                     warpExecutedTicks += ran;
@@ -3512,7 +3658,7 @@ public final class RegionEngine {
             prev[4] = pitch;
             long msb = uuid.getMostSignificantBits();
             long lsb = uuid.getLeastSignificantBits();
-            NativeTickBridge.nativeSetPlayer(
+            backend.nativeSetPlayer(
                     handle,
                     (int) (msb >>> 32),
                     (int) msb,
@@ -3534,14 +3680,14 @@ public final class RegionEngine {
         boolean wantRecord = !activeWarp && (paused || rate <= 2.0);
         if (wantRecord != recordingBlockEvents) {
             recordingBlockEvents = wantRecord;
-            NativeTickBridge.nativeSetRecordBlockEvents(handle, wantRecord);
+            backend.nativeSetRecordBlockEvents(handle, wantRecord);
         }
-        int needed = NativeTickBridge.nativeStepIntoBuffer(
+        int needed = backend.nativeStepIntoBuffer(
                 handle, ticks, stopOnQuiescent, drainDeltas, forceFullSync, directBuf);
         if (needed > 0) {
             int newCap = Math.max(directBuf.capacity() * 2, needed + 4096);
             directBuf = ByteBuffer.allocateDirect(newCap).order(ByteOrder.nativeOrder());
-            int retry = NativeTickBridge.nativeStepIntoBuffer(
+            int retry = backend.nativeStepIntoBuffer(
                     handle, 0L, false, drainDeltas, forceFullSync, directBuf);
             if (retry != 0) {
                 throw new IllegalStateException("DirectByteBuffer retry failed: needed=" + retry);
@@ -3551,7 +3697,7 @@ public final class RegionEngine {
 
     private void syncPalettes(ServerLevel level, int expectedBlockPalLen, int expectedItemPalLen) {
         if (expectedBlockPalLen > paletteDescriptors.size()) {
-            String[] added = NativeTickBridge.nativeFetchPaletteSince(handle, paletteDescriptors.size());
+            String[] added = backend.nativeFetchPaletteSince(handle, paletteDescriptors.size());
             if (added != null && added.length > 0) {
                 for (String desc : added) {
                     paletteDescriptors.add(desc);
@@ -3561,7 +3707,7 @@ public final class RegionEngine {
             }
         }
         if (expectedItemPalLen > itemPaletteCache.size()) {
-            String[] addedItems = NativeTickBridge.nativeFetchItemPaletteSince(handle, itemPaletteCache.size());
+            String[] addedItems = backend.nativeFetchItemPaletteSince(handle, itemPaletteCache.size());
             if (addedItems != null && addedItems.length > 0) {
                 for (String itemSpec : addedItems) {
                     itemPaletteCache.add(decodeItemTemplate(itemSpec));
@@ -3778,7 +3924,7 @@ public final class RegionEngine {
             final int[][] evHolder = new int[1][];
             withNativeLock(() -> {
                 if (handle != 0) {
-                    evHolder[0] = NativeTickBridge.nativeDrainBlockEvents(handle);
+                    evHolder[0] = backend.nativeDrainBlockEvents(handle);
                 }
             });
             int[] events = evHolder[0];
@@ -4022,7 +4168,7 @@ public final class RegionEngine {
         final int[][] holder = new int[1][];
         withNativeLock(() -> {
             if (handle != 0) {
-                holder[0] = NativeTickBridge.nativeFetchMovingBlocks(handle);
+                holder[0] = backend.nativeFetchMovingBlocks(handle);
             }
         });
         int[] packed = holder[0];
@@ -4184,10 +4330,10 @@ public final class RegionEngine {
         final String[][] exitedCarts = new String[1][];
         withNativeLock(() -> {
             if (handle != 0) {
-                exitedItems[0] = NativeTickBridge.nativeDrainExitedItems(handle);
-                exitedArrows[0] = NativeTickBridge.nativeDrainExitedArrows(handle);
+                exitedItems[0] = backend.nativeDrainExitedItems(handle);
+                exitedArrows[0] = backend.nativeDrainExitedArrows(handle);
                 if (!nativeEntityToUuid.isEmpty()) {
-                    exitedCarts[0] = NativeTickBridge.nativeDrainExitedMinecarts(handle);
+                    exitedCarts[0] = backend.nativeDrainExitedMinecarts(handle);
                 }
             }
         });
@@ -4294,7 +4440,7 @@ public final class RegionEngine {
         final double[][] holder = new double[1][];
         withNativeLock(() -> {
             if (handle != 0) {
-                holder[0] = NativeTickBridge.nativeFetchEntities(handle);
+                holder[0] = backend.nativeFetchEntities(handle);
             }
         });
         double[] packed = holder[0];

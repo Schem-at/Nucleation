@@ -213,6 +213,26 @@ public final class NucleationCommand {
                                                 DoubleArgumentType.getDouble(ctx, "targetTps") / 20.0,
                                                 StringArgumentType.getString(ctx, "name")
                                         )))))
+                .then(Commands.literal("worker")
+                        .executes(NucleationCommand::workerStatus)
+                        .then(Commands.literal("status")
+                                .executes(NucleationCommand::workerStatus))
+                        .then(Commands.literal("local")
+                                .executes(NucleationCommand::workerUseLocal))
+                        .then(Commands.literal("connect")
+                                .then(Commands.argument("endpoint", StringArgumentType.greedyString())
+                                        .executes(ctx -> workerConnectGreedy(ctx, StringArgumentType.getString(ctx, "endpoint")))))
+                        .then(Commands.literal("migrate")
+                                .then(Commands.literal("remote")
+                                        .executes(ctx -> workerMigrate(ctx, null, true))
+                                        .then(Commands.argument("name", StringArgumentType.word())
+                                                .suggests(REGION_SUGGESTIONS)
+                                                .executes(ctx -> workerMigrate(ctx, StringArgumentType.getString(ctx, "name"), true))))
+                                .then(Commands.literal("local")
+                                        .executes(ctx -> workerMigrate(ctx, null, false))
+                                        .then(Commands.argument("name", StringArgumentType.word())
+                                                .suggests(REGION_SUGGESTIONS)
+                                                .executes(ctx -> workerMigrate(ctx, StringArgumentType.getString(ctx, "name"), false))))))
                 .then(Commands.literal("hud")
                         .executes(ctx -> setHudMode(ctx, null))
                         .then(Commands.literal("cockpit")
@@ -1898,6 +1918,90 @@ public final class NucleationCommand {
         NucleationPackServer.pushToPlayer(player);
         NucleationUi.ok(ctx.getSource(), "Pushed shader resource pack");
         return 1;
+    }
+
+    private static int workerConnectGreedy(CommandContext<CommandSourceStack> ctx, String raw) {
+        String trimmed = raw.trim();
+        String hostPort = trimmed;
+        String token = null;
+        int sp = trimmed.indexOf(' ');
+        if (sp > 0) {
+            hostPort = trimmed.substring(0, sp).trim();
+            token = trimmed.substring(sp + 1).trim();
+        }
+        return workerConnect(ctx, hostPort, token);
+    }
+
+    private static int workerConnect(CommandContext<CommandSourceStack> ctx, String hostPort, String token) {
+        try {
+            RemoteWorkerBackend.PingResult p = NucleationWorkerManager.connect(hostPort, token);
+            NucleationUi.ok(ctx.getSource(), String.format(
+                    Locale.ROOT,
+                    "Connected to remote worker %s (%s, %d cores, %.2f ms RTT) — new binds run off-machine",
+                    NucleationWorkerManager.getEndpointLabel(), p.platform(), p.cores(), p.rttMs()));
+            return 1;
+        } catch (Exception e) {
+            NucleationUi.fail(ctx.getSource(), "Worker connect failed: " + e.getMessage());
+            return 0;
+        }
+    }
+
+    private static int workerUseLocal(CommandContext<CommandSourceStack> ctx) {
+        NucleationWorkerManager.useLocalDefault();
+        NucleationUi.ok(ctx.getSource(), "Default region backend → local JNI (existing remote regions keep running)");
+        return 1;
+    }
+
+    private static int workerStatus(CommandContext<CommandSourceStack> ctx) {
+        int remoteCount = 0;
+        int localCount = 0;
+        for (RegionEngine r : NucleationRegionManager.all()) {
+            if (r.isRemoteBackend()) remoteCount++;
+            else localCount++;
+        }
+        if (!NucleationWorkerManager.isConfigured()) {
+            NucleationUi.ok(ctx.getSource(), String.format(
+                    Locale.ROOT, "Worker: local JNI only (%d local region%s) — run /nuc worker connect <host:port>",
+                    localCount, localCount == 1 ? "" : "s"));
+            return 1;
+        }
+        try {
+            RemoteWorkerBackend.WorkerStats st = NucleationWorkerManager.fetchStats();
+            NucleationUi.ok(ctx.getSource(), String.format(
+                    Locale.ROOT,
+                    "Worker %s (%s, %d cores, %.2f ms RTT) · default=%s · %d remote / %d local · %,d sim ticks served",
+                    NucleationWorkerManager.getEndpointLabel(), st.platform(), st.cores(), st.rttMs(),
+                    NucleationWorkerManager.isDefaultRemote() ? "remote" : "local",
+                    remoteCount, localCount, st.totalSimTicks()));
+            return 1;
+        } catch (Exception e) {
+            NucleationUi.fail(ctx.getSource(), "Worker " + NucleationWorkerManager.getEndpointLabel()
+                    + " unreachable: " + e.getMessage());
+            return 0;
+        }
+    }
+
+    private static int workerMigrate(CommandContext<CommandSourceStack> ctx, String name, boolean toRemote) {
+        RegionEngine r = resolve(ctx, name);
+        if (r == null) {
+            NucleationUi.fail(ctx.getSource(), "No matching region found.");
+            return 0;
+        }
+        try {
+            RegionBackend target = toRemote
+                    ? NucleationWorkerManager.openRemoteBackend()
+                    : LocalJniBackend.INSTANCE;
+            long t0 = System.nanoTime();
+            RegionEngine migrated = NucleationRegionManager.reloadWithBackend(
+                    r.getName(), ctx.getSource().getServer(), target);
+            double ms = (System.nanoTime() - t0) / 1e6;
+            NucleationUi.okRegion(ctx.getSource(), migrated, String.format(
+                    Locale.ROOT, "Migrated → %s (%.1f ms)", migrated.getBackendDescription(), ms));
+            return 1;
+        } catch (Exception e) {
+            NucleationUi.fail(ctx.getSource(), "Migration failed: " + e.getMessage());
+            return 0;
+        }
     }
 
     private static int setHudMode(CommandContext<CommandSourceStack> ctx, NucleationHudManager.HudMode explicit) {

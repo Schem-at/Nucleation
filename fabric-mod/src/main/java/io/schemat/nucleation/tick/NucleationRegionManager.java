@@ -491,12 +491,18 @@ public final class NucleationRegionManager {
 
     /** Re-snapshot an existing region from {@code ServerLevel}, preserving all settings. */
     public static RegionEngine rebind(String name, MinecraftServer server) {
+        return reloadWithBackend(name, server, NucleationWorkerManager.openDefaultBackend());
+    }
+
+    public static RegionEngine reloadWithBackend(String name, MinecraftServer server, RegionBackend targetBackend) {
         RegionEngine old = REGIONS.get(name);
         if (old == null) {
+            targetBackend.close();
             return null;
         }
         ServerLevel level = server.getLevel(old.getDimension());
         if (level == null) {
+            targetBackend.close();
             throw new IllegalStateException("Dimension for '" + name + "' is not loaded.");
         }
         BoundingBox box = old.getBox();
@@ -504,6 +510,7 @@ public final class NucleationRegionManager {
         boolean paused = old.isPaused();
         boolean jit = old.isJitEnabled();
         boolean fastWire = old.isFastWire();
+        boolean pulseStretch = old.isPulseStretch();
         boolean autocompile = old.isAutocompileEnabled();
         boolean keepLoaded = old.isKeepLoaded();
         int flushInterval = old.getFlushInterval();
@@ -512,6 +519,7 @@ public final class NucleationRegionManager {
         int shaderStyle = old.getShaderStyle();
         boolean shaderActivity = old.isShaderActivityEnabled();
         String snbtPath = old.getSourceSnbtPath();
+        List<ProbeScopeOverlay.SavedProbe> savedProbes = old.exportSavedProbes();
         List<PinnedHudOverlay.SavedPin> savedPins = old.exportPinnedHuds();
 
         REGIONS.remove(name);
@@ -519,21 +527,42 @@ public final class NucleationRegionManager {
         old.unbind(level);
 
         RegionEngine fresh;
-        if (snbtPath != null && Files.isRegularFile(Path.of(snbtPath))) {
-            try {
-                String snbt = Files.readString(Path.of(snbtPath));
-                fresh = RegionEngine.loadFromSnbt(
-                        name, level, new BlockPos(box.minX(), box.minY(), box.minZ()), snbt, snbtPath);
-            } catch (IOException ex) {
-                fresh = RegionEngine.bind(name, level, box);
+        try {
+            if (snbtPath != null && Files.isRegularFile(Path.of(snbtPath))) {
+                try {
+                    String snbt = Files.readString(Path.of(snbtPath));
+                    fresh = RegionEngine.loadFromSnbt(
+                            name, level, new BlockPos(box.minX(), box.minY(), box.minZ()), snbt, snbtPath, targetBackend);
+                } catch (IOException ex) {
+                    fresh = RegionEngine.bind(name, level, box, targetBackend);
+                }
+            } else {
+                fresh = RegionEngine.bind(name, level, box, targetBackend);
             }
-        } else {
-            fresh = RegionEngine.bind(name, level, box);
+        } catch (RuntimeException ex) {
+            targetBackend.close();
+            // Never lose a region on a failed remote migration: restore it cleanly on local JNI!
+            if (targetBackend.isRemote()) {
+                try {
+                    RegionEngine restored = RegionEngine.bind(name, level, box, LocalJniBackend.INSTANCE);
+                    restored.setRate(rate);
+                    restored.setPaused(paused);
+                    restored.setShaderStyle(level, shaderStyle);
+                    if (!savedPins.isEmpty()) {
+                        restored.restorePinnedHuds(level, savedPins);
+                    }
+                    REGIONS.put(name, restored);
+                    rebuildRegionArray();
+                } catch (RuntimeException ignored) {
+                }
+            }
+            throw ex;
         }
         fresh.setRate(rate);
         fresh.setPaused(paused);
         fresh.setJitEnabled(jit);
         fresh.setFastWire(fastWire);
+        fresh.setPulseStretch(pulseStretch);
         fresh.setAutocompile(autocompile);
         fresh.setKeepLoaded(level, keepLoaded);
         fresh.setAutoFollow(old.isAutoFollow());
@@ -542,6 +571,12 @@ public final class NucleationRegionManager {
         fresh.setFlushBudgetMs(flushBudgetMs);
         fresh.setShaderStyle(level, shaderStyle);
         fresh.setShaderActivityEnabled(level, shaderActivity);
+        for (ProbeScopeOverlay.SavedProbe sp : savedProbes) {
+            BlockPos pp = new BlockPos(sp.x(), sp.y(), sp.z());
+            if (fresh.contains(pp)) {
+                fresh.addProbe(level, pp, sp.label());
+            }
+        }
         if (!savedPins.isEmpty()) {
             fresh.restorePinnedHuds(level, savedPins);
         }

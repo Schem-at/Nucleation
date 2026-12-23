@@ -1,0 +1,11 @@
+[package]
+name = "nucleation-worker"
+version = "0.23.0"
+edition = "2021"
+publish = false
+license = "MIT"
+description = "Standalone remote compute worker daemon hosting Nucleation mc-tick + Cranelift JIT regions over binary TCP"
+
+[dependencies]
+mc-tick = { path = "../mc-tick", features = ["live-wire-plans"] }
+mc-tick-jni = { path = "../mc-tick-jni" }

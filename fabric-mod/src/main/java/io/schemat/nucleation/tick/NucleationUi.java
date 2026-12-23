@@ -588,6 +588,7 @@ public final class NucleationUi {
                 helpLine(src, "/nuc set <follow|stretch|keeploaded> <bool>", "Flying-machine auto-follow, bus pulse stretch, chunk keep-load");
                 helpLine(src, "/nuc set <flush|budget> <val>", "Tune flush tick interval or per-tick MSPT budget");
                 helpLine(src, "/nuc set reload  ·  /nuc set outline [sec]", "Reload blocks from world or flash 3D particle border");
+                helpLine(src, "/nuc worker <connect|local|status|migrate>", "Offload region ticking to a remote nucleation-worker machine");
             }
             default -> {
                 helpLine(src, "/nuc", "Open compact tabbed dashboard for your current region");

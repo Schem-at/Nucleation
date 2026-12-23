@@ -971,10 +971,16 @@ public final class NucleationHudManager {
             default -> ChatFormatting.GOLD;
         };
         MutableComponent engineVal = Component.literal(shortMode).withStyle(tierCol);
-        int maps = r.getOverlappingMapCount();
-        if (maps > 0) {
-            engineVal.append(Component.literal(" · " + maps + (maps == 1 ? " map" : " maps"))
+        if (r.isRemoteBackend()) {
+            double rttMs = r.getLastBackendRttMicros() / 1000.0;
+            engineVal.append(Component.literal(String.format(Locale.ROOT, " · ☁ %.1fms", rttMs))
                     .withStyle(ChatFormatting.AQUA));
+        } else {
+            int maps = r.getOverlappingMapCount();
+            if (maps > 0) {
+                engineVal.append(Component.literal(" · " + maps + (maps == 1 ? " map" : " maps"))
+                        .withStyle(ChatFormatting.AQUA));
+            }
         }
         rows.add(row("Engine", engineVal));
 
