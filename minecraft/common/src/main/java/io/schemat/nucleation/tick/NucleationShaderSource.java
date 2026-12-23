@@ -315,7 +315,8 @@ public final class NucleationShaderSource {
 
                 vec3 nucFaceTangentObj(vec3 n) {
                     vec3 an = abs(n);
-                    if (an.y > 0.5) return vec3(1.0, 0.0, 0.0);
+                    // ItemDisplayRenderer rotates models 180 deg around Y (Axis.YP, PI), flipping +U on up/down to -X
+                    if (an.y > 0.5) return vec3(-1.0, 0.0, 0.0);
                     if (an.z > 0.5) return vec3(n.z > 0.0 ? 1.0 : -1.0, 0.0, 0.0);
                     return vec3(0.0, 0.0, n.x > 0.0 ? -1.0 : 1.0);
                 }
@@ -380,12 +381,13 @@ public final class NucleationShaderSource {
                         return;
                     }
                     if (nucInfo.z > 0.5) {
-                        // Projective-exact X-Ray depth compression: passes through solid blocks while preserving
-                        // relative depth ordering and exact near-plane clipping (linear in clip z & w!).
+                        // MC 26.3 uses Reverse-Z (CompareOp.GREATER_THAN_OR_EQUAL: near = 1.0, far = 0.0/-1.0).
+                        // Projective-exact compression near the near plane passes through ALL solid blocks
+                        // while preserving relative depth ordering and exact near-plane clipping!
                         #ifdef RENDERPEARL_DEPTH_IS_ZERO_TO_ONE
-                        gl_Position.z = gl_Position.z * 0.02 + 0.008 * gl_Position.w;
+                        gl_Position.z = gl_Position.z * 0.02 + 0.975 * gl_Position.w;
                         #else
-                        gl_Position.z = gl_Position.z * 0.02 - 0.96 * gl_Position.w;
+                        gl_Position.z = gl_Position.z * 0.02 + 0.96 * gl_Position.w;
                         #endif
                     }
                 }
@@ -463,7 +465,7 @@ public final class NucleationShaderSource {
                 void nucCubeRay(vec2 uv, out vec3 ro, out vec3 rd) {
                     vec3 Nobj = nucObjNormal;
                     vec3 an = abs(Nobj);
-                    vec3 Tobj = (an.y > 0.5) ? vec3(1.0, 0.0, 0.0)
+                    vec3 Tobj = (an.y > 0.5) ? vec3(-1.0, 0.0, 0.0)
                               : ((an.z > 0.5) ? vec3(Nobj.z > 0.0 ? 1.0 : -1.0, 0.0, 0.0)
                                               : vec3(0.0, 0.0, Nobj.x > 0.0 ? -1.0 : 1.0));
                     vec3 Bobj = cross(Tobj, Nobj);
@@ -819,51 +821,55 @@ public final class NucleationShaderSource {
                     vec3 ro, rd;
                     nucCubeRay(uv, ro, rd);
 
-                    float orbR = mix(0.11, 0.33, lvl);
+                    float orbR = mix(0.10, 0.28, lvl);
                     float phaseSpeed = (mode == 0) ? 2.2 : 0.9;
-                    float s = 0.02;
+                    float s = 0.01;
                     float minD = 1e5;
                     bool hit = false;
                     vec3 hp = ro;
                     for (int i = 0; i < 16; i++) {
                         vec3 p = ro + rd * s;
                         if (max(abs(p.x), max(abs(p.y), abs(p.z))) > 0.54) break;
-                        float wobble = 0.028 * lvl * sin(p.x * 13.0 + t * phaseSpeed)
+                        float wobble = 0.022 * lvl * sin(p.x * 13.0 + t * phaseSpeed)
                                                    * cos(p.y * 13.0 - t * phaseSpeed * 0.8)
                                                    * sin(p.z * 13.0 + t * phaseSpeed * 0.9);
                         float d = length(p) - orbR + wobble;
                         minD = min(minD, d);
-                        if (d < 0.006) {
+                        if (d < 0.005) {
                             hit = true;
                             hp = p;
                             break;
                         }
-                        s += max(d * 0.85, 0.018);
-                        if (s > 1.5) break;
+                        s += max(d * 0.85, 0.016);
+                        if (s > 1.55) break;
                     }
 
-                    vec3 baseRgb = (mode == 0) ? nucWavefrontColor(lvl) : nucHeatmapColor(lvl);
-                    float aura = exp(-max(minD, 0.0) / (0.11 + 0.08 * lvl)) * (0.28 + 0.38 * lvl);
+                    // True volumetric glowing plasma heart at ray's closest approach to cube center (0,0,0)
+                    float sClosest = max(-dot(ro, rd), 0.0);
+                    float rCenter = length(ro + rd * sClosest);
+                    float innerHeart = exp(-rCenter / (0.065 + 0.075 * lvl)) * (0.35 + 0.50 * lvl);
 
-                    vec3 rgb = baseRgb;
-                    float orbA = aura;
+                    vec3 baseRgb = (mode == 0) ? nucWavefrontColor(lvl) : nucHeatmapColor(lvl);
+                    float aura = exp(-max(minD, 0.0) / (0.095 + 0.075 * lvl)) * (0.22 + 0.30 * lvl);
+
+                    vec3 rgb = mix(baseRgb, vec3(1.0), clamp(innerHeart * 0.72, 0.0, 0.82));
+                    float orbA = max(aura, innerHeart * 0.78);
                     if (hit) {
                         vec3 n3 = normalize(hp + vec3(
                             0.08 * cos(hp.x * 13.0 + t * phaseSpeed),
                             -0.08 * sin(hp.y * 13.0 - t * phaseSpeed * 0.8),
                             0.08 * cos(hp.z * 13.0 + t * phaseSpeed * 0.9)
                         ));
-                        float fres = pow(clamp(1.0 - abs(dot(n3, rd)), 0.0, 1.0), 1.8);
-                        float coreHot = clamp(1.0 - length(hp) / max(orbR, 0.05), 0.0, 1.0);
-                        rgb = mix(baseRgb * (0.78 + 0.32 * lvl), vec3(1.0),
-                                  clamp(0.45 * fres + 0.50 * coreHot * lvl + smoothstep(0.80, 1.0, lvl) * 0.25, 0.0, 0.85));
-                        orbA = max(orbA, 0.42 + 0.44 * lvl + 0.14 * fres);
+                        float fres = pow(clamp(1.0 - abs(dot(n3, rd)), 0.0, 1.0), 1.9);
+                        rgb = mix(baseRgb * (0.82 + 0.28 * lvl), vec3(1.0),
+                                  clamp(0.42 * fres + 0.55 * innerHeart + smoothstep(0.80, 1.0, lvl) * 0.22, 0.0, 0.88));
+                        orbA = max(orbA, 0.28 + 0.38 * lvl + 0.26 * fres);
                     }
 
-                    // Whisper-light rounded outer block hint so X-Ray orbs stay spatially anchored to exact blocks
+                    // Delicate rounded outer block hint so X-Ray orbs stay spatially anchored without visual clutter
                     float sdCell = abs(nucSdRoundedBox(c, vec2(0.45), 0.14));
-                    float cellHint = (1.0 - smoothstep(0.014, 0.018 + fw * 1.2, sdCell)) * (0.14 + 0.16 * lvl);
-                    float alpha = clamp(max(orbA, cellHint), 0.0, 0.86);
+                    float cellHint = (1.0 - smoothstep(0.012, 0.015 + fw * 1.1, sdCell)) * (0.08 + 0.12 * lvl);
+                    float alpha = clamp(max(orbA, cellHint), 0.0, 0.82);
                     return nucFinalize(rgb, alpha);
                 }
 
