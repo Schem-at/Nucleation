@@ -198,39 +198,98 @@ public final class RemoteWorkerBackend implements RegionBackend {
         }
     }
 
+    private void writeFrame(byte opcode, long handle, byte[] body) throws IOException {
+        int bodyLen = body == null ? 0 : body.length;
+        int frameLen = 9 + bodyLen;
+        byte[] hdr = new byte[13];
+        ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(frameLen)
+                .put(opcode)
+                .putLong(handle);
+        out.write(hdr);
+        if (bodyLen > 0) {
+            out.write(body);
+        }
+    }
+
+    private byte[] readFrame() throws IOException {
+        byte[] lenBytes = new byte[4];
+        in.readFully(lenBytes);
+        int respLen = ByteBuffer.wrap(lenBytes).order(ByteOrder.LITTLE_ENDIAN).getInt();
+        if (respLen < 1) {
+            throw new IOException("Invalid empty worker response");
+        }
+        byte status = in.readByte();
+        byte[] payload = new byte[respLen - 1];
+        if (payload.length > 0) {
+            in.readFully(payload);
+        }
+        if (status != STATUS_OK) {
+            String msg = payload.length >= 4 ? readStr(le(payload)) : ("worker error status=" + status);
+            throw new RuntimeException("Remote worker (" + host + ":" + port + "): " + msg);
+        }
+        return payload;
+    }
+
     private synchronized byte[] call(byte opcode, long handle, byte[] body) {
         try {
             long t0 = System.nanoTime();
-            int bodyLen = body == null ? 0 : body.length;
-            int frameLen = 9 + bodyLen;
-            byte[] hdr = new byte[13];
-            ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN)
-                    .putInt(frameLen)
-                    .put(opcode)
-                    .putLong(handle);
-            out.write(hdr);
-            if (bodyLen > 0) {
-                out.write(body);
+            writeFrame(opcode, handle, body);
+            out.flush();
+            byte[] payload = readFrame();
+            lastRttMicros = (System.nanoTime() - t0) / 1000L;
+            return payload;
+        } catch (IOException e) {
+            throw new RuntimeException("Remote worker I/O error (" + host + ":" + port + "): " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Pipelined single-RTT batch: writes all queued player block interactions
+     * ({@code OP_USE_BLOCK}) and the subsequent {@code OP_STEP_INTO_BUFFER} in one
+     * TCP flush, cutting lever-click-to-update latency over WAN links from 5-6 RTTs
+     * down to 1 single RTT.
+     */
+    public synchronized int nativeUseAndStepIntoBuffer(
+            long handle,
+            java.util.List<int[]> uses,
+            long ticks, boolean stopOnQuiescent,
+            boolean drainDeltas, boolean forceFullSync,
+            ByteBuffer outDirectBuffer) {
+        if (uses == null || uses.isEmpty()) {
+            return nativeStepIntoBuffer(handle, ticks, stopOnQuiescent, drainDeltas, forceFullSync, outDirectBuffer);
+        }
+        try {
+            long t0 = System.nanoTime();
+            pendingStepBytes = null;
+            for (int[] u : uses) {
+                reqBuf.reset();
+                writeInt(reqBuf, u[0]);
+                writeInt(reqBuf, u[1]);
+                writeInt(reqBuf, u[2]);
+                writeFrame(OP_USE_BLOCK, handle, reqBuf.toByteArray());
             }
+            reqBuf.reset();
+            writeLong(reqBuf, ticks);
+            writeBool(reqBuf, stopOnQuiescent);
+            writeBool(reqBuf, drainDeltas);
+            writeBool(reqBuf, forceFullSync);
+            writeFrame(OP_STEP_INTO_BUFFER, handle, reqBuf.toByteArray());
             out.flush();
 
-            byte[] lenBytes = new byte[4];
-            in.readFully(lenBytes);
-            int respLen = ByteBuffer.wrap(lenBytes).order(ByteOrder.LITTLE_ENDIAN).getInt();
-            if (respLen < 1) {
-                throw new IOException("Invalid empty worker response");
+            for (int i = 0; i < uses.size(); i++) {
+                readFrame();
             }
-            byte status = in.readByte();
-            byte[] payload = new byte[respLen - 1];
-            if (payload.length > 0) {
-                in.readFully(payload);
-            }
+            byte[] frame = readFrame();
             lastRttMicros = (System.nanoTime() - t0) / 1000L;
-            if (status != STATUS_OK) {
-                String msg = payload.length >= 4 ? readStr(le(payload)) : ("worker error status=" + status);
-                throw new RuntimeException("Remote worker (" + host + ":" + port + "): " + msg);
+            if (outDirectBuffer.capacity() < frame.length) {
+                pendingStepBytes = frame;
+                return frame.length;
             }
-            return payload;
+            outDirectBuffer.clear();
+            outDirectBuffer.put(frame);
+            outDirectBuffer.flip();
+            return 0;
         } catch (IOException e) {
             throw new RuntimeException("Remote worker I/O error (" + host + ":" + port + "): " + e.getMessage(), e);
         }

@@ -228,6 +228,8 @@ public final class RegionEngine {
     private final Condition workerWake = nativeLock.newCondition();
     private final AtomicBoolean yieldRequested = new AtomicBoolean(false);
     private final AtomicLong pendingRemoteTicks = new AtomicLong(0L);
+    private final java.util.concurrent.ConcurrentLinkedQueue<int[]> pendingRemoteUses =
+            new java.util.concurrent.ConcurrentLinkedQueue<>();
     private final AtomicReference<RemoteFrame> readyRemoteFrame = new AtomicReference<>(null);
     private final AtomicBoolean needsRemoteRecovery = new AtomicBoolean(false);
     private ByteBuffer workerRemoteBuf = null;
@@ -3137,6 +3139,32 @@ public final class RegionEngine {
         if (!box.isInside(worldPos)) {
             return false;
         }
+        if (backend.isRemote()) {
+            // Non-blocking 1-RTT pipelined remote interaction: play click feedback immediately
+            // (0ms server stall) and pipeline OP_USE_BLOCK + OP_STEP_INTO_BUFFER on the worker thread.
+            pendingRemoteUses.add(new int[]{
+                    worldPos.getX() - originX,
+                    worldPos.getY() - originY,
+                    worldPos.getZ() - originZ
+            });
+            ensureWorkerStarted();
+            if (nativeLock.tryLock()) {
+                try {
+                    workerWake.signal();
+                } finally {
+                    nativeLock.unlock();
+                }
+            }
+            Block block = clickedState.getBlock();
+            if (block instanceof LeverBlock) {
+                float pitch = clickedState.hasProperty(LeverBlock.POWERED)
+                        && clickedState.getValue(LeverBlock.POWERED) ? 0.5f : 0.6f;
+                level.playSound(null, worldPos, SoundEvents.LEVER_CLICK, SoundSource.BLOCKS, 0.3f, pitch);
+            } else if (block instanceof ButtonBlock) {
+                level.playSound(null, worldPos, SoundEvents.STONE_BUTTON_CLICK_ON, SoundSource.BLOCKS, 0.3f, 0.6f);
+            }
+            return true;
+        }
         if (!pendingContainerSyncs.isEmpty()) {
             Map<BlockPos, Boolean> toSync = new LinkedHashMap<>(pendingContainerSyncs);
             pendingContainerSyncs.clear();
@@ -3476,12 +3504,13 @@ public final class RegionEngine {
             nativeLock.lock();
             try {
                 while (!closed && (yieldRequested.get()
-                        || (!activeWarp && queuedBgTicks <= 0 && pendingRemoteTicks.get() <= 0))) {
+                        || (!activeWarp && queuedBgTicks <= 0 && pendingRemoteTicks.get() <= 0
+                            && pendingRemoteUses.isEmpty()))) {
                     try {
                         if (yieldRequested.get()) {
                             workerWake.awaitNanos(50_000L);
                         } else if (backend.isRemote()) {
-                            workerWake.awaitNanos(10_000_000L);
+                            workerWake.awaitNanos(2_000_000L);
                         } else {
                             workerWake.await();
                         }
@@ -3494,12 +3523,20 @@ public final class RegionEngine {
                 if (closed || handle == 0) {
                     return;
                 }
+                List<int[]> remoteUses = null;
                 if (backend.isRemote()) {
                     long extra = pendingRemoteTicks.getAndSet(0L);
                     if (extra > 0L) {
                         queuedBgTicks += extra;
                     }
-                    if (!activeWarp && queuedBgTicks <= 0L) {
+                    int[] u;
+                    while ((u = pendingRemoteUses.poll()) != null) {
+                        if (remoteUses == null) {
+                            remoteUses = new ArrayList<>(2);
+                        }
+                        remoteUses.add(u);
+                    }
+                    if (!activeWarp && queuedBgTicks <= 0L && remoteUses == null) {
                         continue;
                     }
                 }
@@ -3516,6 +3553,9 @@ public final class RegionEngine {
                     sliceTicks = backend.isRemote()
                             ? Math.min(queuedBgTicks, Math.max(workerSliceTicks, 250_000L))
                             : Math.min(queuedBgTicks, workerSliceTicks);
+                    if (remoteUses != null && !paused && sliceTicks == 0L && rate > 0.0) {
+                        sliceTicks = Math.max(1L, Math.round(rate));
+                    }
                     stopOnQuiescent = false;
                 }
 
@@ -3531,8 +3571,14 @@ public final class RegionEngine {
                         workerRemoteBuf = ByteBuffer.allocateDirect(INITIAL_DIRECT_BUFFER_BYTES)
                                 .order(ByteOrder.LITTLE_ENDIAN);
                     }
-                    int req = backend.nativeStepIntoBuffer(
-                            handle, sliceTicks, stopOnQuiescent, true, false, workerRemoteBuf);
+                    int req;
+                    if (remoteUses != null && backend instanceof RemoteWorkerBackend rwb) {
+                        req = rwb.nativeUseAndStepIntoBuffer(
+                                handle, remoteUses, sliceTicks, stopOnQuiescent, true, false, workerRemoteBuf);
+                    } else {
+                        req = backend.nativeStepIntoBuffer(
+                                handle, sliceTicks, stopOnQuiescent, true, false, workerRemoteBuf);
+                    }
                     if (req > 0) {
                         workerRemoteBuf = ByteBuffer.allocateDirect(Math.max(req, workerRemoteBuf.capacity() * 2))
                                 .order(ByteOrder.LITTLE_ENDIAN);
