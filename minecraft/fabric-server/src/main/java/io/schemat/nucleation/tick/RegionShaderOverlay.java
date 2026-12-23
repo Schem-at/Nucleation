@@ -183,7 +183,7 @@ final class RegionShaderOverlay {
         activityLingerTicks = 24;
     }
 
-    public void tick(ServerLevel level, int tier, boolean warping, boolean paused, int lastBlockDeltas) {
+    public void tick(ServerLevel level, int tier, boolean warping, boolean paused, boolean slowMo, boolean breakpointHit, int lastBlockDeltas) {
         tickCounter++;
         int ripple = editRippleTicks;
         if (editRippleTicks > 0) {
@@ -200,9 +200,18 @@ final class RegionShaderOverlay {
         // Gentle edit-ack shimmer only — keep the main frame calm while circuits/pistons tick.
         int intensity = ripple > 0 ? Math.min(10, ripple + 4) : 0;
 
-        int stateCode = paused
-                ? NucleationPackServer.STATE_PAUSED
-                : (warping ? NucleationPackServer.STATE_WARPING : tier);
+        int stateCode;
+        if (breakpointHit) {
+            stateCode = NucleationPackServer.STATE_BREAKPOINT_HIT;
+        } else if (paused) {
+            stateCode = NucleationPackServer.STATE_PAUSED;
+        } else if (warping) {
+            stateCode = NucleationPackServer.STATE_WARPING;
+        } else if (slowMo) {
+            stateCode = NucleationPackServer.STATE_SLOWMO;
+        } else {
+            stateCode = tier;
+        }
 
         boolean scanViewers = (tickCounter & 3) == 1 || viewers.isEmpty();
 

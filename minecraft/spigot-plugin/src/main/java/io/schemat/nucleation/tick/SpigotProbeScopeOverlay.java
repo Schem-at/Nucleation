@@ -327,28 +327,38 @@ final class SpigotProbeScopeOverlay {
                 showToSet(badgeEnt, textViewers);
             }
 
-            int pinColor = SpigotPackServer.encodeProbePin(colorId, cur);
+            int pinColor = SpigotPackServer.encodeProbePin(colorId, cur, brkState);
             if (pinColor != pin.lastPinColor) {
                 pin.lastPinColor = pinColor;
                 pin.pinBox.setItemStack(SpigotShaderOverlay.buildShaderItem(pinColor));
+                float s = brkState > 0 ? 1.065f : 1.045f;
+                pin.pinBox.setTransformation(new Transformation(
+                        new Vector3f(0, 0, 0), new Quaternionf(), new Vector3f(s, s, s), new Quaternionf()));
             }
 
             if (cur != pin.lastBadgeCur || !label.equals(pin.lastBadgeLabel) || brkState != pin.lastBadgeBrkState) {
                 pin.lastBadgeCur = cur;
                 pin.lastBadgeLabel = label;
                 pin.lastBadgeBrkState = brkState;
-                pin.badge.setSeeThrough(brkState > 0);
-                pin.badge.setBackgroundColor(brkState == 2
-                        ? Color.fromARGB(0xD0, 0x42, 0x24, 0x06)
-                        : (brkState == 1 ? Color.fromARGB(0xC8, 0x2E, 0x22, 0x06) : Color.fromARGB(0xB8, 0x09, 0x10, 0x18)));
-                String brkPrefix = brkState > 0
-                        ? ((brkState == 2 ? ChatColor.YELLOW : ChatColor.GOLD) + "" + ChatColor.BOLD + "🎯 ")
-                        : "";
+                pin.badge.setSeeThrough(false);
+                pin.badge.setBackgroundColor(Color.fromARGB(0xA4, 0x07, 0x0C, 0x14));
                 String lblPart = (!label.isEmpty() && !label.equalsIgnoreCase("CH" + chId))
-                        ? ChatColor.GRAY + " " + ProbeScopeModel.truncate(label, 10) : "";
+                        ? " " + ProbeScopeModel.truncate(label, 9) : "";
                 ChatColor valCol = cur > 0 ? ChatColor.WHITE : ChatColor.DARK_GRAY;
-                pin.badge.setText(brkPrefix + channelChatColor(chId) + "" + ChatColor.BOLD + "● " + chId
-                        + lblPart + " " + valCol + ChatColor.BOLD + cur);
+                if (brkState == 2) {
+                    pin.badge.setText(ChatColor.RED + "" + ChatColor.BOLD + "HIT "
+                            + ChatColor.GOLD + ChatColor.BOLD + chId
+                            + ChatColor.WHITE + lblPart
+                            + ChatColor.YELLOW + ChatColor.BOLD + " · " + cur);
+                } else if (brkState == 1) {
+                    pin.badge.setText(ChatColor.GOLD + "" + ChatColor.BOLD + "BRK "
+                            + channelChatColor(chId) + ChatColor.BOLD + chId
+                            + ChatColor.GRAY + lblPart
+                            + valCol + ChatColor.BOLD + " · " + cur);
+                } else {
+                    pin.badge.setText(channelChatColor(chId) + "" + ChatColor.BOLD + "● " + chId
+                            + ChatColor.GRAY + lblPart + " " + valCol + ChatColor.BOLD + cur);
+                }
             }
         }
 
@@ -444,18 +454,18 @@ final class SpigotProbeScopeOverlay {
     }
 
     private TextDisplay createPinBadgeEntity(World world, int wx, int wy, int wz, boolean seeThrough) {
-        return world.spawn(new Location(world, wx + 0.5, wy + 1.16, wz + 0.5), TextDisplay.class, d -> {
+        return world.spawn(new Location(world, wx + 0.5, wy + 1.12, wz + 0.5), TextDisplay.class, d -> {
             d.setPersistent(false);
             d.setVisibleByDefault(false);
             d.setBillboard(Display.Billboard.CENTER);
             d.setBrightness(new Display.Brightness(15, 15));
-            d.setBackgroundColor(Color.fromARGB(0xB8, 0x09, 0x10, 0x18));
+            d.setBackgroundColor(Color.fromARGB(0xA4, 0x07, 0x0C, 0x14));
             d.setShadowed(true);
-            d.setSeeThrough(seeThrough);
+            d.setSeeThrough(false);
             d.setLineWidth(140);
             d.setTransformation(new Transformation(
-                    new Vector3f(0, 0, 0), new Quaternionf(), new Vector3f(0.42f, 0.42f, 0.42f), new Quaternionf()));
-            d.setViewRange(4.0f);
+                    new Vector3f(0, 0, 0), new Quaternionf(), new Vector3f(0.34f, 0.34f, 0.34f), new Quaternionf()));
+            d.setViewRange(3.5f);
         });
     }
 

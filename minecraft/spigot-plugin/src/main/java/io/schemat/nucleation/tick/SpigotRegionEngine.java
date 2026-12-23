@@ -1214,7 +1214,7 @@ public final class SpigotRegionEngine {
 
         serverTickCounter++;
         mapSyncer.maybeRefreshMaps(world, serverTickCounter);
-        shaderOverlay.tick(world, lastStats.tier(), activeWarp, paused);
+        shaderOverlay.tick(world, lastStats.tier(), activeWarp, paused, rate < 1.0 && rate > 0.0, isBreakpointHit());
         pinnedHudOverlay.tick(world, this);
         refreshActivityVoxels(world);
         updateWarpBossBar(world);

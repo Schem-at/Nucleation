@@ -2345,7 +2345,7 @@ public final class RegionEngine {
         serverTickCounter++;
         mapSyncer.maybeRefreshMaps(level, serverTickCounter);
         tickOutlineParticles(level);
-        shaderOverlay.tick(level, lastStats.tier(), activeWarp, paused, lastBlockDeltas);
+        shaderOverlay.tick(level, lastStats.tier(), activeWarp, paused, rate < 1.0 && rate > 0.0, isBreakpointHit(), lastBlockDeltas);
         pinnedHudOverlay.tick(level, this);
         refreshActivityVoxels(level);
         updateWarpBossBar(level);

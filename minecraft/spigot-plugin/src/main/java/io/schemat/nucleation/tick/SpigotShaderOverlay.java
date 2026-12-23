@@ -160,7 +160,7 @@ final class SpigotShaderOverlay {
         activityLingerTicks = 24;
     }
 
-    public void tick(World world, int tier, boolean warping, boolean paused) {
+    public void tick(World world, int tier, boolean warping, boolean paused, boolean slowMo, boolean breakpointHit) {
         tickCounter++;
         int ripple = editRippleTicks;
         if (editRippleTicks > 0) {
@@ -174,9 +174,18 @@ final class SpigotShaderOverlay {
         }
 
         int intensity = ripple > 0 ? Math.min(10, ripple + 4) : 0;
-        int stateCode = paused
-                ? SpigotPackServer.STATE_PAUSED
-                : (warping ? SpigotPackServer.STATE_WARPING : tier);
+        int stateCode;
+        if (breakpointHit) {
+            stateCode = SpigotPackServer.STATE_BREAKPOINT_HIT;
+        } else if (paused) {
+            stateCode = SpigotPackServer.STATE_PAUSED;
+        } else if (warping) {
+            stateCode = SpigotPackServer.STATE_WARPING;
+        } else if (slowMo) {
+            stateCode = SpigotPackServer.STATE_SLOWMO;
+        } else {
+            stateCode = tier;
+        }
 
         boolean scanViewers = (tickCounter & 3) == 1 || viewers.isEmpty();
 

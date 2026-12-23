@@ -419,10 +419,17 @@ final class ProbeScopeOverlay {
                 newlySpawnedTextEntities.add(badgeEnt);
             }
 
-            int pinColor = NucleationPackServer.encodeProbePin(colorId, cur);
+            int pinColor = NucleationPackServer.encodeProbePin(colorId, cur, brkState);
             if (pinColor != pin.lastPinColor) {
                 pin.lastPinColor = pinColor;
                 pin.pinBox.setItemStack(buildPinItem(pinColor));
+                float s = brkState > 0 ? 1.065f : 1.045f;
+                pin.pinBox.setTransformation(new Transformation(
+                        new Vector3f(0.0f, 0.0f, 0.0f),
+                        new Quaternionf(),
+                        new Vector3f(s, s, s),
+                        new Quaternionf()
+                ));
                 if (!pinNew) {
                     broadcastDirty(level, pin.pinBox, shaderViewers, newlyJoinedShader);
                 }
@@ -432,27 +439,39 @@ final class ProbeScopeOverlay {
                 pin.lastBadgeCur = cur;
                 pin.lastBadgeLabel = label;
                 pin.lastBadgeBrkState = brkState;
-                // Only the active breakpoint pin renders see-through so normal pins stay crisp and uncluttered
-                byte flags = brkState > 0
-                        ? (byte) (Display.TextDisplay.FLAG_SHADOW | Display.TextDisplay.FLAG_SEE_THROUGH)
-                        : Display.TextDisplay.FLAG_SHADOW;
-                pin.badge.setFlags(flags);
-                pin.badge.setBackgroundColor(brkState == 2 ? 0xD0422406 : (brkState == 1 ? 0xC82E2206 : 0xB8091018));
+                // Keep all micro-tags clean & depth-occluded; the 3D GLSL shader reticle carries the visual highlight
+                pin.badge.setFlags(Display.TextDisplay.FLAG_SHADOW);
+                pin.badge.setBackgroundColor(0xA4070C14);
 
                 TextColor tc = channelTextColor(chId);
                 MutableComponent badgeText = Component.empty();
-                if (brkState > 0) {
-                    badgeText.append(Component.literal("🎯 ")
-                            .withStyle(brkState == 2 ? ChatFormatting.YELLOW : ChatFormatting.GOLD, ChatFormatting.BOLD));
+                if (brkState == 2) {
+                    badgeText.append(Component.literal("HIT ").withStyle(ChatFormatting.RED, ChatFormatting.BOLD))
+                            .append(Component.literal(String.valueOf(chId)).withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD));
+                    if (!label.isEmpty() && !label.equalsIgnoreCase("CH" + chId)) {
+                        badgeText.append(Component.literal(" " + ProbeScopeModel.truncate(label, 9))
+                                .withStyle(ChatFormatting.WHITE));
+                    }
+                    badgeText.append(Component.literal(" · " + cur).withStyle(ChatFormatting.YELLOW, ChatFormatting.BOLD));
+                } else if (brkState == 1) {
+                    badgeText.append(Component.literal("BRK ").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD))
+                            .append(Component.literal(String.valueOf(chId)).withStyle(s -> s.withColor(tc).withBold(true)));
+                    if (!label.isEmpty() && !label.equalsIgnoreCase("CH" + chId)) {
+                        badgeText.append(Component.literal(" " + ProbeScopeModel.truncate(label, 9))
+                                .withStyle(ChatFormatting.GRAY));
+                    }
+                    badgeText.append(Component.literal(" · " + cur)
+                            .withStyle(cur > 0 ? ChatFormatting.WHITE : ChatFormatting.DARK_GRAY, ChatFormatting.BOLD));
+                } else {
+                    badgeText.append(Component.literal("● " + chId)
+                            .withStyle(s -> s.withColor(tc).withBold(true)));
+                    if (!label.isEmpty() && !label.equalsIgnoreCase("CH" + chId)) {
+                        badgeText.append(Component.literal(" " + ProbeScopeModel.truncate(label, 9))
+                                .withStyle(ChatFormatting.GRAY));
+                    }
+                    badgeText.append(Component.literal(" " + cur)
+                            .withStyle(cur > 0 ? ChatFormatting.WHITE : ChatFormatting.DARK_GRAY, ChatFormatting.BOLD));
                 }
-                badgeText.append(Component.literal("● " + chId)
-                        .withStyle(s -> s.withColor(tc).withBold(true)));
-                if (!label.isEmpty() && !label.equalsIgnoreCase("CH" + chId)) {
-                    badgeText.append(Component.literal(" " + ProbeScopeModel.truncate(label, 10))
-                            .withStyle(ChatFormatting.GRAY));
-                }
-                badgeText.append(Component.literal(" " + cur)
-                        .withStyle(cur > 0 ? ChatFormatting.WHITE : ChatFormatting.DARK_GRAY, ChatFormatting.BOLD));
                 pin.badge.setText(badgeText);
                 if (!pinNew) {
                     broadcastDirty(level, pin.badge, textViewers, newlyJoinedText);
@@ -601,21 +620,19 @@ final class ProbeScopeOverlay {
 
     private Display.TextDisplay createPinBadgeEntity(ServerLevel level, BlockPos wp, boolean seeThrough) {
         Display.TextDisplay d = new Display.TextDisplay(EntityTypes.TEXT_DISPLAY, level);
-        d.setPos(wp.getX() + 0.5, wp.getY() + 1.16, wp.getZ() + 0.5);
+        d.setPos(wp.getX() + 0.5, wp.getY() + 1.12, wp.getZ() + 0.5);
         d.setBillboardConstraints(Display.BillboardConstraints.CENTER);
         d.setBrightnessOverride(FULL_BRIGHT);
-        d.setBackgroundColor(0xB8091018);
-        d.setFlags(seeThrough
-                ? (byte) (Display.TextDisplay.FLAG_SHADOW | Display.TextDisplay.FLAG_SEE_THROUGH)
-                : Display.TextDisplay.FLAG_SHADOW);
+        d.setBackgroundColor(0xA4070C14);
+        d.setFlags(Display.TextDisplay.FLAG_SHADOW);
         d.setLineWidth(140);
         d.setTransformation(new Transformation(
                 new Vector3f(0.0f, 0.0f, 0.0f),
                 new Quaternionf(),
-                new Vector3f(0.42f, 0.42f, 0.42f),
+                new Vector3f(0.34f, 0.34f, 0.34f),
                 new Quaternionf()
         ));
-        d.setViewRange(4.0f);
+        d.setViewRange(3.5f);
         d.setWidth(0.0f);
         d.setHeight(0.0f);
         d.setShadowRadius(0.0f);
