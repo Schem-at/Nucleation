@@ -1,6 +1,6 @@
 [package]
 name = "nucleation-mcp"
-version = "0.23.0"
+version = "0.24.0"
 edition = "2021"
 description = "Interactive MCP 2026 server for Nucleation (Code Mode, Skills over MCP, Tasks, stdio + Streamable HTTP)"
 license = "MIT"

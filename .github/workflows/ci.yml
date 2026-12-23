@@ -194,19 +194,19 @@ jobs:
           sudo apt-get update && sudo apt-get install -y php-cli lld
           php -m | grep -i ffi
       - name: C smoke
-        run: ./examples/bridge_smoke/c/run.sh
+        run: ./crates/nucleation/examples/bridge_smoke/c/run.sh
         env: { CC: clang }
       - name: C++ smoke
-        run: ./examples/bridge_smoke/cpp/run.sh
+        run: ./crates/nucleation/examples/bridge_smoke/cpp/run.sh
         env: { CXX: clang++ }
       - name: PHP smoke
-        run: php -d ffi.enable=1 -r 'require "examples/bridge_smoke/php/main.php";'
+        run: php -d ffi.enable=1 -r 'require "crates/nucleation/examples/bridge_smoke/php/main.php";'
         env:
           NUCLEATION_LIBRARY_PATH: target/release/libnucleation.so
       - name: JS smoke
-        run: ./examples/bridge_smoke/js/run.sh
+        run: ./crates/nucleation/examples/bridge_smoke/js/run.sh
       - name: Python smoke
-        run: ./examples/bridge_smoke/python/run.sh
+        run: ./crates/nucleation/examples/bridge_smoke/python/run.sh
 
   # Exercise the networked Store backends (S3/Redis/Postgres) against real
   # services. testcontainers spins throwaway containers via the runner's docker,
@@ -519,7 +519,7 @@ jobs:
           mkdir sdist-unpacked
           tar -xzf sdist/*.tar.gz -C sdist-unpacked
           test -f sdist-unpacked/nucleation-*/rust/Cargo.toml
-          test -f sdist-unpacked/nucleation-*/rust/src/animation/builder.rs
+          test -f sdist-unpacked/nucleation-*/rust/crates/nucleation/src/animation/builder.rs
           python -m venv sdist-test-venv
           sdist-test-venv/bin/python -m pip install sdist/*.tar.gz
           sdist-test-venv/bin/python -c \
@@ -627,10 +627,11 @@ jobs:
         run: |
           npm ci
           npm run build
-      - name: Build nucleation-mcp and nucleation CLI (release)
+      - name: Build nucleation-mcp, nucleation CLI, and nucleation-worker (release)
         run: |
           cargo build --release --locked -p nucleation-mcp
           cargo build --release --locked -p nucleation-cli --features mcp-http
+          cargo build --release --locked -p nucleation-worker
       - name: Package release bundle (Unix)
         if: matrix.ext == 'tar.gz'
         shell: bash
@@ -638,8 +639,10 @@ jobs:
           mkdir -p bundle/ui
           cp target/release/nucleation-mcp bundle/nucleation-mcp
           cp target/release/nucleation bundle/nucleation
+          cp target/release/nucleation-worker bundle/nucleation-worker
           cp -R services/mcp/ui/dist/. bundle/ui/
           tar -czf "nucleation-mcp-${{ matrix.os_tag }}-${{ matrix.arch_tag }}.tar.gz" -C bundle .
+          tar -czf "nucleation-worker-${{ matrix.os_tag }}-${{ matrix.arch_tag }}.tar.gz" -C target/release nucleation-worker
       - name: Package release bundle (Windows)
         if: matrix.ext == 'zip'
         shell: pwsh
@@ -647,12 +650,16 @@ jobs:
           New-Item -ItemType Directory -Force -Path bundle\ui | Out-Null
           Copy-Item target\release\nucleation-mcp.exe bundle\nucleation-mcp.exe
           Copy-Item target\release\nucleation.exe bundle\nucleation.exe
+          Copy-Item target\release\nucleation-worker.exe bundle\nucleation-worker.exe
           Copy-Item -Recurse services\mcp\ui\dist\* bundle\ui\
           Compress-Archive -Path bundle\* -DestinationPath "nucleation-mcp-${{ matrix.os_tag }}-${{ matrix.arch_tag }}.zip" -Force
+          Compress-Archive -Path target\release\nucleation-worker.exe -DestinationPath "nucleation-worker-${{ matrix.os_tag }}-${{ matrix.arch_tag }}.zip" -Force
       - uses: actions/upload-artifact@v4
         with:
           name: nucleation-mcp-bundle-${{ matrix.os_tag }}-${{ matrix.arch_tag }}
-          path: nucleation-mcp-${{ matrix.os_tag }}-${{ matrix.arch_tag }}.${{ matrix.ext }}
+          path: |
+            nucleation-mcp-${{ matrix.os_tag }}-${{ matrix.arch_tag }}.${{ matrix.ext }}
+            nucleation-worker-${{ matrix.os_tag }}-${{ matrix.arch_tag }}.${{ matrix.ext }}
 
   build-mc-tick-jni:
     needs: [check-version]

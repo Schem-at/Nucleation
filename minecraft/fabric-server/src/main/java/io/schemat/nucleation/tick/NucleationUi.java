@@ -103,11 +103,17 @@ public final class NucleationUi {
     public static void sendHudStatus(CommandSourceStack src, NucleationHudManager.HudMode active) {
         MutableComponent line = brand()
                 .append(Component.literal("HUD ").withStyle(ChatFormatting.GRAY))
-                .append(hudPill("Cockpit", "bar", active == NucleationHudManager.HudMode.BAR))
+                .append(hudPill("Compact", "compact", active == NucleationHudManager.HudMode.COMPACT))
+                .append(sp())
+                .append(hudPill("Cockpit", "cockpit", active == NucleationHudManager.HudMode.BAR))
+                .append(sp())
+                .append(hudPill("Debug", "debug", active == NucleationHudManager.HudMode.DEBUG))
                 .append(sp())
                 .append(hudPill("Sidebar", "sidebar", active == NucleationHudManager.HudMode.SIDEBAR))
                 .append(sp())
-                .append(hudPill("BossBar", "boss", active == NucleationHudManager.HudMode.BOSS))
+                .append(hudPill("Boss", "boss", active == NucleationHudManager.HudMode.BOSS))
+                .append(sp())
+                .append(pill("📌 Pin 3D", "/nuc hud pin", "Pin a 3D glass telemetry panel onto the nearest region face", ChatFormatting.YELLOW))
                 .append(sp())
                 .append(hudPill("Off", "off", active == NucleationHudManager.HudMode.OFF));
         src.sendSuccess(() -> line, false);
@@ -116,7 +122,9 @@ public final class NucleationUi {
     private static MutableComponent hudPill(String label, String key, boolean active) {
         String cmd = "/nuc hud " + key;
         String hover = switch (key) {
-            case "bar" -> "2x HiDPI glass cockpit bar + live 12-bar oscilloscope right above your hotbar";
+            case "compact" -> "Minimal single glass pill above hotbar (stays out of the way)";
+            case "cockpit", "bar" -> "Adaptive 2x HiDPI glass cockpit + 8-bar oscilloscope, live probes & cloud RTT";
+            case "debug" -> "Full telemetry preset: Sidebar card + Cockpit glass bar together";
             case "sidebar" -> "Clean translucent right-edge card (no red numbers, zero ActionBar conflict)";
             case "boss" -> "Top progress bar showing live TPS hold-up %";
             default -> "Hide Nucleation HUD";

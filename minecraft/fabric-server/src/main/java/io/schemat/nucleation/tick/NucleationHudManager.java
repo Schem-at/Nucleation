@@ -47,7 +47,9 @@ import java.util.UUID;
 public final class NucleationHudManager {
     public enum HudMode {
         OFF("off", "Off"),
-        BAR("bar", "Cockpit"),
+        COMPACT("compact", "Compact"),
+        BAR("cockpit", "Cockpit"),
+        DEBUG("debug", "Debug"),
         SIDEBAR("sidebar", "Sidebar"),
         BOSS("boss", "BossBar");
 
@@ -57,6 +59,14 @@ public final class NucleationHudManager {
         HudMode(String key, String label) {
             this.key = key;
             this.label = label;
+        }
+
+        public boolean usesSidebar() {
+            return this == SIDEBAR || this == DEBUG;
+        }
+
+        public boolean usesActionBar() {
+            return this == COMPACT || this == BAR || this == DEBUG;
         }
     }
 
@@ -116,11 +126,13 @@ public final class NucleationHudManager {
         if (prev == newMode) {
             return newMode;
         }
-        if (prev == HudMode.SIDEBAR) {
+        if (prev.usesSidebar() && !newMode.usesSidebar()) {
             hideSidebar(player, st);
-        } else if (prev == HudMode.BOSS) {
+        }
+        if (prev == HudMode.BOSS && newMode != HudMode.BOSS) {
             hideBossBar(st);
-        } else if (prev == HudMode.BAR) {
+        }
+        if (prev.usesActionBar() && !newMode.usesActionBar()) {
             player.sendOverlayMessage(Component.empty());
         }
         st.mode = newMode;
@@ -288,9 +300,10 @@ public final class NucleationHudManager {
             }
             RegionEngine target = resolveHudRegion(player);
             if (target == null) {
-                if (st.mode == HudMode.SIDEBAR) {
+                if (st.mode.usesSidebar()) {
                     hideSidebar(player, st);
-                } else if (st.mode == HudMode.BOSS) {
+                }
+                if (st.mode == HudMode.BOSS) {
                     hideBossBar(st);
                 }
                 continue;
@@ -357,36 +370,42 @@ public final class NucleationHudManager {
     // -------------------------------------------------------------------------
 
     private static void renderPlayer(ServerPlayer player, PlayerHudState st, RegionEngine r) {
-        switch (st.mode) {
-            case SIDEBAR -> renderSidebar(player, st, r);
-            case BOSS -> renderBossBar(player, st, r);
-            case BAR -> {
-                if (PlacementGhostManager.hasActiveGhost(player.getUUID())) {
-                    return;
-                }
-                if (tickCounter < st.actionBarDeferUntilTick) {
-                    return;
-                }
-                Component bar = formatCockpitDock(r, tickCounter)
-                        .build(NucleationPackServer.hasPackLoaded(player.getUUID()));
-                player.sendOverlayMessage(bar);
+        if (st.mode.usesSidebar()) {
+            renderSidebar(player, st, r);
+        }
+        if (st.mode == HudMode.BOSS) {
+            renderBossBar(player, st, r);
+        }
+        if (st.mode.usesActionBar()) {
+            if (PlacementGhostManager.hasActiveGhost(player.getUUID())) {
+                return;
             }
-            case OFF -> {}
+            if (tickCounter < st.actionBarDeferUntilTick) {
+                return;
+            }
+            boolean compact = st.mode == HudMode.COMPACT;
+            Component bar = formatCockpitDock(r, tickCounter, compact)
+                    .build(NucleationPackServer.hasPackLoaded(player.getUUID()));
+            player.sendOverlayMessage(bar);
         }
     }
 
     // ---- 1A. Slim 14px Adaptive Multi-Pill Glass Cockpit (HudKit 9-slice) ----
 
+    public static HudKit.Dock formatCockpitDock(RegionEngine r, long frameTick) {
+        return formatCockpitDock(r, frameTick, false);
+    }
+
     /**
      * Builds the slim, shrink-wrapped modular HUD dock for a region:
      * <ul>
-     *   <li><b>Quiet &amp; healthy:</b> single tiny pill {@code [⚡ 6x6  20.0 TPS]} (~88px, &lt;half hotbar).</li>
-     *   <li><b>Active / slow-mo / warping / lagging:</b> pops in a compact 8-bar oscilloscope chip.</li>
-     *   <li><b>Probes attached:</b> pops in a compact live multi-channel color-coded signal chip.</li>
-     *   <li><b>Recording / scrubbing:</b> pops in a blinking REC chip or live timeline scrubber chip.</li>
+     *   <li><b>Compact preset ({@code compact=true}):</b> single unobtrusive pill
+     *       {@code [⚡ 6x6  20.0 TPS]} (only adds warp bar or lag warning when urgent).</li>
+     *   <li><b>Cockpit / Debug preset ({@code compact=false}):</b> adaptive multi-pill dock
+     *       adding 8-bar oscilloscope, live multi-channel probes, REC LED, and remote worker RTT.</li>
      * </ul>
      */
-    public static HudKit.Dock formatCockpitDock(RegionEngine r, long frameTick) {
+    public static HudKit.Dock formatCockpitDock(RegionEngine r, long frameTick, boolean compact) {
         RegionEngine.StepStats st = r.getLastStats();
         boolean warping = r.isWarpActive();
         boolean paused = r.isPaused();
@@ -463,14 +482,38 @@ public final class NucleationHudManager {
 
         // Pill 1: Core compact shrink-wrapped telemetry pill (always present)
         HudKit.Dock dock = HudKit.dock();
-        dock.pill(rimRgb)
+        var core = dock.pill(rimRgb)
                 .icon(iconGlyph, iconRgb, iconPlain)
                 .gap(3)
                 .truncatedText(r.getName(), 48, HudKit.WHITE, true)
                 .gap(5)
                 .text(valText, valRgb, true)
-                .text(subText, HudKit.MUTED, false)
-            .done();
+                .text(subText, HudKit.MUTED, false);
+        if (compact && r.isRemoteBackend()) {
+            core.gap(4).text("☁", HudKit.CYAN, false);
+        }
+        core.done();
+
+        // Compact preset stays unobtrusive: only pop a second chip if actively warping or lagging
+        if (compact) {
+            if (warping) {
+                long req = Math.max(1L, r.getWarpRequestedTicks());
+                long done = Math.min(req, r.getWarpExecutedTicks());
+                float frac = Math.max(0.0f, Math.min(1.0f, (float) done / (float) req));
+                dock.pill(HudKit.VIOLET)
+                        .padding(5, 5)
+                        .gauge(NucleationHudAssets.SCOPE_BAR_COUNT, frac, HudKit.VIOLET, HudKit.SLATE, "")
+                    .done();
+            } else if (lagging) {
+                double hotMs = Math.max(r.getAvgSimMs(), r.getAvgFlushMs());
+                String kind = r.getAvgFlushMs() >= r.getAvgSimMs() ? "flush" : "sim";
+                dock.pill(HudKit.CRIMSON)
+                        .padding(5, 5)
+                        .text(String.format(Locale.ROOT, "%s %.1fms", kind, hotMs), HudKit.AMBER, false)
+                    .done();
+            }
+            return dock;
+        }
 
         // Pill 2: Adaptive mini oscilloscope / warp gauge / timeline scrubber (ONLY shown when useful!)
         if (warping) {
@@ -561,6 +604,18 @@ public final class NucleationHudManager {
             dock.pill(HudKit.CRIMSON)
                     .padding(5, 5)
                     .text(String.format(Locale.ROOT, "%s %.1fms", kind, hotMs), HudKit.AMBER, false)
+                .done();
+        }
+
+        // Pill 5: Remote compute worker badge (ONLY when offloaded to nucleation-worker)
+        if (r.isRemoteBackend()) {
+            double rttMs = r.getLastBackendRttMicros() / 1000.0;
+            String rttStr = rttMs >= 10.0
+                    ? String.format(Locale.ROOT, "☁ %.0fms", rttMs)
+                    : String.format(Locale.ROOT, "☁ %.1fms", rttMs);
+            dock.pill(HudKit.CYAN)
+                    .padding(5, 5)
+                    .text(rttStr, HudKit.CYAN, false)
                 .done();
         }
 
@@ -739,6 +794,17 @@ public final class NucleationHudManager {
                     .icon(NucleationHudAssets.ICON_SAVE, HudKit.EMERALD, "💾")
                     .gap(2)
                     .text("#" + formatCount(r.getCheckpointTick()), HudKit.MUTED, false)
+                .done();
+        }
+
+        if (r.isRemoteBackend()) {
+            double rttMs = r.getLastBackendRttMicros() / 1000.0;
+            String rttStr = rttMs >= 10.0
+                    ? String.format(Locale.ROOT, "☁ %.0fms", rttMs)
+                    : String.format(Locale.ROOT, "☁ %.1fms", rttMs);
+            row2.pill(HudKit.CYAN)
+                    .padding(5, 5)
+                    .text(rttStr, HudKit.CYAN, false)
                 .done();
         }
 

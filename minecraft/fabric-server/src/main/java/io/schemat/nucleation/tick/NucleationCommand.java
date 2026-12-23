@@ -219,6 +219,8 @@ public final class NucleationCommand {
                                 .executes(NucleationCommand::workerStatus))
                         .then(Commands.literal("local")
                                 .executes(NucleationCommand::workerUseLocal))
+                        .then(Commands.literal("disconnect")
+                                .executes(NucleationCommand::workerDisconnect))
                         .then(Commands.literal("connect")
                                 .then(Commands.argument("endpoint", StringArgumentType.greedyString())
                                         .executes(ctx -> workerConnectGreedy(ctx, StringArgumentType.getString(ctx, "endpoint")))))
@@ -232,13 +234,27 @@ public final class NucleationCommand {
                                         .executes(ctx -> workerMigrate(ctx, null, false))
                                         .then(Commands.argument("name", StringArgumentType.word())
                                                 .suggests(REGION_SUGGESTIONS)
+                                                .executes(ctx -> workerMigrate(ctx, StringArgumentType.getString(ctx, "name"), false))))
+                                .then(Commands.argument("name", StringArgumentType.word())
+                                        .suggests(REGION_SUGGESTIONS)
+                                        .then(Commands.literal("remote")
+                                                .executes(ctx -> workerMigrate(ctx, StringArgumentType.getString(ctx, "name"), true)))
+                                        .then(Commands.literal("local")
                                                 .executes(ctx -> workerMigrate(ctx, StringArgumentType.getString(ctx, "name"), false))))))
                 .then(Commands.literal("hud")
                         .executes(ctx -> setHudMode(ctx, null))
+                        .then(Commands.literal("compact")
+                                .executes(ctx -> setHudMode(ctx, NucleationHudManager.HudMode.COMPACT)))
+                        .then(Commands.literal("minimal")
+                                .executes(ctx -> setHudMode(ctx, NucleationHudManager.HudMode.COMPACT)))
                         .then(Commands.literal("cockpit")
                                 .executes(ctx -> setHudMode(ctx, NucleationHudManager.HudMode.BAR)))
                         .then(Commands.literal("bar")
                                 .executes(ctx -> setHudMode(ctx, NucleationHudManager.HudMode.BAR)))
+                        .then(Commands.literal("debug")
+                                .executes(ctx -> setHudMode(ctx, NucleationHudManager.HudMode.DEBUG)))
+                        .then(Commands.literal("full")
+                                .executes(ctx -> setHudMode(ctx, NucleationHudManager.HudMode.DEBUG)))
                         .then(Commands.literal("sidebar")
                                 .executes(ctx -> setHudMode(ctx, NucleationHudManager.HudMode.SIDEBAR)))
                         .then(Commands.literal("boss")
@@ -1949,6 +1965,28 @@ public final class NucleationCommand {
     private static int workerUseLocal(CommandContext<CommandSourceStack> ctx) {
         NucleationWorkerManager.useLocalDefault();
         NucleationUi.ok(ctx.getSource(), "Default region backend → local JNI (existing remote regions keep running)");
+        return 1;
+    }
+
+    private static int workerDisconnect(CommandContext<CommandSourceStack> ctx) {
+        int migrated = 0;
+        for (RegionEngine r : new java.util.ArrayList<>(NucleationRegionManager.all())) {
+            if (r.isRemoteBackend()) {
+                try {
+                    NucleationRegionManager.reloadWithBackend(
+                            r.getName(), ctx.getSource().getServer(), LocalJniBackend.INSTANCE);
+                    migrated++;
+                } catch (Exception e) {
+                    NucleationUi.fail(ctx.getSource(), "Failed to migrate '" + r.getName() + "' back to local: " + e.getMessage());
+                }
+            }
+        }
+        String prev = NucleationWorkerManager.getEndpointLabel();
+        NucleationWorkerManager.disconnect();
+        NucleationUi.ok(ctx.getSource(), migrated > 0
+                ? String.format(Locale.ROOT, "Disconnected from worker %s (migrated %d region%s back to local JNI)",
+                        prev, migrated, migrated == 1 ? "" : "s")
+                : "Disconnected from remote worker — running local JNI only");
         return 1;
     }
 
