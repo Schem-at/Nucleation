@@ -12,11 +12,11 @@ Run individual 3D regions of a live Minecraft server at **0.2 TPS slow-motion** 
 
 | Module | Artifact | Platform | Purpose |
 |---|---|---|---|
-| [`fabric-server/`](fabric-server/) | `nucleation-tick-fabric-v*.jar` | Fabric **26.3** (Java 25) | Full server-side tick engine, `/nuc` suite, HUD, shaders, probes, ghosts, G4mespeed bridge, remote worker client |
-| [`fabric-client/`](fabric-client/) | `nucleation-client-fabric-v*.jar` | Fabric **26.3** (Client, optional) | Per-region local client tick clocks so slow-mo / warped regions animate smoothly without affecting vanilla areas outside the box |
-| [`spigot-plugin/`](spigot-plugin/) | `nucleation-tick-spigot-v*.jar` | Paper / Spigot **1.21.4+** (Java 21+) | Paper/Spigot port sharing `:common`, shaders, probes, map sync, and remote worker support |
+| [`fabric-server/`](fabric-server/README.md) | `nucleation-tick-fabric-v*.jar` | Fabric **26.3** (Java 25) | Full server-side tick engine, `/nuc` suite, HUD, shaders, probes, ghosts, G4mespeed bridge, remote worker client |
+| [`fabric-client/`](fabric-client/README.md) | `nucleation-client-fabric-v*.jar` | Fabric **26.3** (Client, optional) | Per-region local client tick clocks so slow-mo / warped regions animate smoothly without affecting vanilla areas outside the box |
+| [`spigot-plugin/`](spigot-plugin/README.md) | `nucleation-tick-spigot-v*.jar` | Paper / Spigot **1.21+** (Java 21+) | Paper/Spigot port sharing `:common`, shaders, probes, map sync, and fuzzing/evolve |
 | [`common/`](common/) | *(bundled automatically)* | Java 21 | Shared `RegionBackend`, pipelined TCP `RemoteWorkerBackend`, and pure-Java 2× HiDPI `HudSpriteAssets` |
-| [`gametest/`](gametest/) | *(dev harness)* | Fabric GameTest | Automated vanilla-vs-`mc-tick` parity capture & verification suite |
+| [`gametest/`](gametest/README.md) | *(dev harness)* | Fabric GameTest | Automated vanilla-vs-`mc-tick` parity capture & verification suite |
 
 ---
 

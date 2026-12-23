@@ -29,9 +29,9 @@ scorched plates over a molten core. It was built **and rendered** by nucleation
 Run individual 3D regions of a live Minecraft server from **0.2 TPS slow-motion** up to **100,000+ TPS** on Rust `mc-tick` + **Cranelift native JIT** while the rest of the server stays at 20 TPS — complete with 2× HiDPI glass HUDs, 3D surface-pinned telemetry panels, unlimited redstone probes + floating oscilloscope, 3D schematic placement ghosts, seed fuzzing, G4mespeed integration, and optional remote compute offloading.
 
 1. Download the all-in-one JAR (bundled natives included — no manual `.so`/`.dylib` setup) from **[GitHub Releases](https://github.com/Schem-at/Nucleation/releases)**:
-   - **Fabric 26.3 Server:** `nucleation-tick-fabric-v*.jar` → `mods/`
-   - **Fabric 26.3 Client *(optional)*:** `nucleation-client-fabric-v*.jar` → client `mods/` (isolated per-region slow-mo clocks for G4mespeed)
-   - **Paper / Spigot 1.21.4+:** `nucleation-tick-spigot-v*.jar` → `plugins/`
+   - **Fabric 26.3 Server:** `nucleation-tick-fabric-v*.jar` → `mods/` ([Fabric Server README](minecraft/fabric-server/README.md))
+   - **Fabric 26.3 Client *(optional)*:** `nucleation-client-fabric-v*.jar` → client `mods/` ([Fabric Client README](minecraft/fabric-client/README.md))
+   - **Paper / Spigot 1.21+:** `nucleation-tick-spigot-v*.jar` → `plugins/` ([Spigot/Paper Plugin README](minecraft/spigot-plugin/README.md))
 2. Jump in-game:
    ```text
    /nuc paste my_door.litematic   # aim 3D placement ghost, /nuc rotate, /nuc confirm
@@ -40,7 +40,7 @@ Run individual 3D regions of a live Minecraft server from **0.2 TPS slow-motion*
    /nuc probe wand                # click blocks to attach live oscilloscope channels
    ```
 
-> **Full install guide, every `/nuc` command, HUD presets, and build instructions:** **[`minecraft/README.md`](minecraft/README.md)** · **Off-machine worker setup:** **[`services/worker/README.md`](services/worker/README.md)**
+> **Minecraft overview:** [`minecraft/README.md`](minecraft/README.md) · **Fabric Server:** [`minecraft/fabric-server/README.md`](minecraft/fabric-server/README.md) · **Paper/Spigot:** [`minecraft/spigot-plugin/README.md`](minecraft/spigot-plugin/README.md) · **Client Mod:** [`minecraft/fabric-client/README.md`](minecraft/fabric-client/README.md) · **Remote Worker:** [`services/worker/README.md`](services/worker/README.md)
 
 ### 2. SDK & Libraries (Seven Languages)
 
@@ -86,7 +86,7 @@ Every capability, with its own deep-dive doc:
 - [Animating a build](docs/features/animation.md) — assembly, layer printing, reveals along a curve
 - [Analysis](docs/features/analysis.md) — diff, fingerprint, auto-stack
 - [Versions and translation](docs/features/versions-and-translation.md) — data-version migration, Java <-> Bedrock
-- [The block database](docs/features/block-database.md) — 1,196 blocks, facts and measured colors
+- [The block database](docs/features/block-database.md) — 1,286 blocks, facts and measured colors
 - [Embedded scripting](docs/features/scripting.md) — Lua and JS against the full API
 - [Pluggable storage](docs/features/storage.md) — mem, fs, SSH, S3, Redis, Postgres
 - [Bindings and languages](docs/features/bindings-and-languages.md) — one generated API, seven languages
@@ -138,7 +138,7 @@ Nucleation is organized as a unified Rust + JVM + Web monorepo:
 |---|---|
 | [`crates/`](crates/) | Publishable & embeddable Rust libraries: `nucleation` (core schematic engine), `blockpedia-core`, `mc-tick` (`#![forbid(unsafe_code)]` vanilla-accurate tick simulator), `mc-tick-jit` (Cranelift native JIT), `mc-tick-trace`, `mc-test`, `mc-lab` (fuzzer & genetic optimizer), `mc-tick-jni`, `pnr-core`, `nucleation-routing`, `nucleation-hdl` |
 | [`services/`](services/) | Standalone Rust binaries & daemons: [`cli`](services/cli/) (`nucleation` CLI/TUI), [`mcp`](services/mcp/README.md) (MCP 2026 server + Studio UI), and [`worker`](services/worker/README.md) (`nucleation-worker` remote TCP compute daemon with `/healthz`, `/readyz`, `/metrics`) |
-| [`minecraft/`](minecraft/README.md) | Unified Gradle multi-project: [`common`](minecraft/common/) (shared pure-Java `RegionBackend`, pipelined `RemoteWorkerBackend`, 2× HiDPI `HudSpriteAssets`), [`fabric-server`](minecraft/fabric-server/README.md) (`nucleation-tick`), [`fabric-client`](minecraft/fabric-client/) (`nucleation-client` G4mespeed per-region clock companion), [`spigot-plugin`](minecraft/spigot-plugin/), and [`gametest`](minecraft/gametest/README.md) |
+| [`minecraft/`](minecraft/README.md) | Unified Gradle multi-project: [`common`](minecraft/common/) (shared pure-Java `RegionBackend`, pipelined `RemoteWorkerBackend`, 2× HiDPI `HudSpriteAssets`), [`fabric-server`](minecraft/fabric-server/README.md) (`nucleation-tick`), [`fabric-client`](minecraft/fabric-client/README.md) (`nucleation-client` G4mespeed per-region clock companion), [`spigot-plugin`](minecraft/spigot-plugin/README.md), and [`gametest`](minecraft/gametest/README.md) |
 | [`bindings/`](bindings/) | Diplomat-generated FFI & language SDKs (`c`, `cpp`, `js`, `npm`, `kotlin`, `php`, `python`) |
 | [`apps/`](apps/) | Web & WebAssembly applications (`eda-studio`, `door-cert`, `flying-ga`, `schematic-atlas`, `sim-lab-wasm`, `web`) |
 | [`deploy/`](deploy/) | Containers ([`docker/`](deploy/docker/)), Kubernetes manifests ([`k8s/nucleation-worker.yaml`](deploy/k8s/nucleation-worker.yaml)), systemd unit ([`systemd/`](deploy/systemd/)), and installers ([`install/`](deploy/install/)) |
