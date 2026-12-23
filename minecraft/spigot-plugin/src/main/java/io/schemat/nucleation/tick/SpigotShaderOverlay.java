@@ -132,9 +132,6 @@ final class SpigotShaderOverlay {
         if (this.style == newStyle) {
             return;
         }
-        if (NucleationShaderSource.isDemoStyle(newStyle) != NucleationShaderSource.isDemoStyle(this.style)) {
-            destroyMainBox();
-        }
         this.style = newStyle;
         this.lastEncodedColor = -1;
         if (newStyle == SpigotPackServer.STYLE_OFF) {
@@ -476,7 +473,7 @@ final class SpigotShaderOverlay {
                 world,
                 box.minX(), box.minY(), box.minZ(),
                 box.spanX(), box.spanY(), box.spanZ(),
-                NucleationShaderSource.isDemoStyle(style) ? -0.016f : 0.016f
+                0.016f
         );
     }
 

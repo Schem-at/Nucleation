@@ -30,11 +30,14 @@ public final class NucleationShaderSource {
     public static final int MAGIC_PREFIX = 0xF88000;
     /** Exact-span per-face encoding: {@code 0xE00000 | (style<<17) | (state<<14) | (boost2<<12) | (uSpan6<<6) | vSpan6}. */
     public static final int FACE_MAGIC_PREFIX = 0xE00000;
-    /** Demo encoding: {@code 0xD00000 | (boost1<<19) | (demoIdx<<17) | (state<<14) | (ix*625 + iy*25 + iz)}. */
+    /** Demo inward encoding: {@code 0xD00000 | (demoIdx<<18) | (state<<15) | (ix<<10) | (iy<<5) | iz}. */
     public static final int DEMO_MAGIC_PREFIX = 0xD00000;
-    /** Mirrored by NUC_SPANS in the vertex shader. */
+    /** Demo outward encoding: {@code 0xC00000 | (demoIdx<<18) | (state<<15) | (ix<<10) | (iy<<5) | iz}. */
+    public static final int DEMO_OUTWARD_PREFIX = 0xC00000;
+    /** 32-entry table mirrored by NUC_SPANS in the vertex shader (1..20 exact!). */
     private static final int[] DEMO_SPANS = {
-            1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 128, 192, 384};
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+            17, 18, 19, 20, 22, 24, 28, 32, 40, 48, 64, 96, 128, 192, 256, 384};
     public static final int SCOPE_MAGIC_PREFIX = 0xF70000;
     public static final int PIN_MAGIC_PREFIX = 0xF60000;
     public static final int VOXEL_MAGIC_PREFIX = 0xF50000;
@@ -111,22 +114,28 @@ public final class NucleationShaderSource {
         return best;
     }
 
-    /** One tint for all inward faces: a volume march needs all three spans, not just the two of its own face. */
-    public static int encodeDemoColor(int style, int state, int boost0to15, int spanX, int spanY, int spanZ) {
+    /** Encode a demo volume face tint with all three spans (5 bits each, 1..20 exact). */
+    public static int encodeDemoColor(int prefix, int style, int state, int boost0to15, int spanX, int spanY, int spanZ) {
         int demo = Math.max(0, Math.min(3, style - STYLE_OPTICS));
         int st = Math.max(0, Math.min(7, state));
-        int b1 = boost0to15 > 0 ? 1 : 0;
-        int spans = (nearestDemoSpan(spanX) * 25 + nearestDemoSpan(spanY)) * 25 + nearestDemoSpan(spanZ);
-        return DEMO_MAGIC_PREFIX | (b1 << 19) | (demo << 17) | (st << 14) | spans;
+        int ix = nearestDemoSpan(spanX);
+        int iy = nearestDemoSpan(spanY);
+        int iz = nearestDemoSpan(spanZ);
+        return prefix | (demo << 18) | (st << 15) | (ix << 10) | (iy << 5) | iz;
+    }
+
+    /** Encode an inward demo volume tint (retained for API compatibility). */
+    public static int encodeDemoColor(int style, int state, int boost0to15, int spanX, int spanY, int spanZ) {
+        return encodeDemoColor(DEMO_MAGIC_PREFIX, style, state, boost0to15, spanX, spanY, spanZ);
     }
 
     /** Build the 6-tint list (`outward [Y,Z,X]` + `inward [Y,Z,X]`) for a double-sided region box. */
     public static List<Integer> encodeBoxColors(int style, int state, int boost0to15, int spanX, int spanY, int spanZ) {
         if (isDemoStyle(style)) {
-            // Outward: the ordinary frame. Inward: the demo, on the face where each ray leaves the box.
-            List<Integer> frame = encodeBoxColors(STYLE_FRAME, state, boost0to15, spanX, spanY, spanZ);
-            int d = encodeDemoColor(style, state, boost0to15, spanX, spanY, spanZ);
-            return List.of(frame.get(0), frame.get(1), frame.get(2), d, d, d);
+            // Outward front faces run the 3D raymarch when outside; inward far faces take over when inside.
+            int dOut = encodeDemoColor(DEMO_OUTWARD_PREFIX, style, state, boost0to15, spanX, spanY, spanZ);
+            int dIn = encodeDemoColor(DEMO_MAGIC_PREFIX, style, state, boost0to15, spanX, spanY, spanZ);
+            return List.of(dOut, dOut, dOut, dIn, dIn, dIn);
         }
         int cY = encodeFaceColor(style, state, boost0to15, spanX, spanZ);
         int cZ = encodeFaceColor(style, state, boost0to15, spanX, spanY);
@@ -353,8 +362,9 @@ public final class NucleationShaderSource {
                 layout(location = 12) out vec3 nucViewTangent;
                 layout(location = 13) flat out vec3 nucDims;
 
-                const int NUC_SPANS[25] = int[25](
-                    1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 128, 192, 384);
+                const int NUC_SPANS[32] = int[32](
+                    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+                    17, 18, 19, 20, 22, 24, 28, 32, 40, 48, 64, 96, 128, 192, 256, 384);
 
                 float nucDecodeSpan6(int code) {
                     if (code < 32) return float(code + 1);
@@ -416,14 +426,18 @@ public final class NucleationShaderSource {
                         nucMeta = vec3(spanU, spanV, boost);
                         return;
                     }
-                    if ((tag & 0xf00000) == 0xd00000) {
-                        // Tech demo volume: all three spans on every face
-                        int spans = min(tag & 0x3fff, 15624);
-                        nucDims = vec3(NUC_SPANS[spans / 625], NUC_SPANS[(spans / 25) % 25], NUC_SPANS[spans % 25]);
+                    if ((tag & 0xf00000) == 0xd00000 || (tag & 0xf00000) == 0xc00000) {
+                        // Tech demo volume: all three spans on every face (1..20 exact); w=1.0 outward, 0.0 inward
+                        nucDims = vec3(
+                            float(NUC_SPANS[(tag >> 10) & 31]),
+                            float(NUC_SPANS[(tag >> 5) & 31]),
+                            float(NUC_SPANS[tag & 31])
+                        );
                         vec3 an = abs(Normal);
                         vec2 face = (an.y > 0.5) ? nucDims.xz : ((an.z > 0.5) ? nucDims.xy : nucDims.zy);
-                        nucInfo = vec4(12.0 + float((tag >> 17) & 3), float((tag >> 14) & 7), 0.0, 0.0);
-                        nucMeta = vec3(face, float((tag >> 19) & 1));
+                        float isOut = ((tag & 0xf00000) == 0xc00000) ? 1.0 : 0.0;
+                        nucInfo = vec4(12.0 + float((tag >> 18) & 3), float((tag >> 15) & 7), 0.0, isOut);
+                        nucMeta = vec3(face, 0.0);
                         return;
                     }
                     if ((tag & 0xff8000) != 0xf88000) return;
@@ -474,6 +488,9 @@ public final class NucleationShaderSource {
         String header = """
                 #ifndef GLINT
                 #include <minecraft:globals.glsl>
+                #endif
+                #ifndef OIT
+                #include <minecraft:projection.glsl>
                 #endif
                 layout(location = 7) flat in vec4 nucInfo;
                 layout(location = 8) flat in vec3 nucMeta;
@@ -1105,9 +1122,92 @@ public final class NucleationShaderSource {
                     return vec4(0.950, 0.270, 0.012, 2.0);                         // Live: tungsten amber
                 }
 
+                // Project a world-block distance along the current camera ray through MC's ProjMat
+                // into exact device depth (works identically under Vulkan Reverse-Z and OpenGL Forward-Z).
+                float nucProjectDepth(float sBlocks) {
+                    vec3 vp = nucViewPos * (max(sBlocks, 0.06) / max(length(nucViewPos), 1e-5));
+                    vec4 clip = ProjMat * vec4(vp, 1.0);
+                    float z = clip.z / max(clip.w, 1e-5);
+                    #ifndef RENDERPEARL_DEPTH_IS_ZERO_TO_ONE
+                    z = z * 0.5 + 0.5;
+                    #endif
+                    return clamp(z, 0.00001, 0.99999);
+                }
+
+                #ifdef OIT_TRANSMITTANCE
+                void nucAddTransmittanceAtDepth(float transmittance, float deviceDepth) {
+                    float coefficients[OIT_COEFF_COUNT];
+                    for (int i = 0; i < OIT_COEFF_COUNT; i++) {
+                        coefficients[i] = 0.0;
+                    }
+                    float absorbance = toAbsorbance(transmittance);
+                    float originalDepth = normalizeDepth(deviceDepth);
+                    float depth = originalDepth * float(OIT_NUMBER_OF_DEPTH_BINS - 1) / float(OIT_NUMBER_OF_DEPTH_BINS);
+                    coefficients[0] = absorbance * (1.0 - depth);
+                    int depthBinIndex = int(floor(originalDepth * float(OIT_NUMBER_OF_DEPTH_BINS - 1)));
+                    int treeIndex = depthBinIndex + OIT_COEFF_COUNT;
+                    for (int waveletLevel = 0; waveletLevel <= OIT_WAVELET_RANK; waveletLevel++) {
+                        int power = OIT_WAVELET_RANK - waveletLevel;
+                        int parentIndex = treeIndex >> 1;
+                        float indexAtParentLevel = float(parentIndex & ((1 << power) - 1));
+                        int isRightHalf = treeIndex & 1;
+                        int waveletSign = 1 - (isRightHalf << 1);
+                        float waveletWidth = exp2(-float(power));
+                        float waveletHeightScale = exp2(float(power) * 0.5);
+                        float depthOffsetRelativeToWavelet = depth - waveletWidth * indexAtParentLevel;
+                        float distanceFromWaveletEdge = float(isRightHalf) * waveletWidth + float(waveletSign) * depthOffsetRelativeToWavelet;
+                        coefficients[parentIndex] = distanceFromWaveletEdge * waveletHeightScale * absorbance;
+                        treeIndex = parentIndex;
+                    }
+                    for (int attachmentIndex = 0; attachmentIndex < OIT_COEFF_ATTACHMENT_COUNT; attachmentIndex++) {
+                        for (int i = 0; i < 4; i++) {
+                            coeff[attachmentIndex][i] = coefficients[attachmentIndex * 4 + i];
+                        }
+                    }
+                }
+                #endif
+
+                #ifdef OIT_ALPHA_ONLY
+                void nucExecuteAlphaOnlyPhase(float deviceDepth, float alpha) {
+                    #ifdef OIT_DEPTH_BOUNDS
+                    if (alpha < 0.01) {
+                        discard;
+                    }
+                    calculateDepthBounds(deviceDepth, alpha);
+                    #elif defined(OIT_ADDITIVE)
+                    discard;
+                    #elif defined(OIT_TRANSMITTANCE)
+                    nucAddTransmittanceAtDepth(1.0 - alpha, deviceDepth);
+                    #endif
+                }
+                #endif
+
+                #ifdef OIT_ACCUMULATE
+                vec4 nucCalculateFinalColor(vec4 color, float deviceDepth) {
+                    color.rgb = mix(overlayColor.rgb, color.rgb, overlayColor.a);
+                    color *= lightMapColor;
+                    #ifdef GLINT
+                    vec4 glintColor = GlintAlpha * texture(GlintSampler, texCoordGlint);
+                    color.rgb += glintColor.rgb * glintColor.rgb;
+                    #endif
+                    #ifdef OIT_ADDITIVE
+                    float transmittance = 1.0;
+                    float accumAlpha = 0.0;
+                    #else
+                    float transmittance = 1.0 - color.a;
+                    float accumAlpha = color.a;
+                    #endif
+                    float sampledTransmittance = sampleTransmittance(ivec2(gl_FragCoord.xy), normalizeDepth(deviceDepth), transmittance);
+                    color = vec4(color.rgb * color.a, accumAlpha) * sampledTransmittance;
+                    vec4 fogColor = vec4(FogColor.rgb * color.a, FogColor.a);
+                    return apply_fog(color, sphericalVertexDistance, cylindricalVertexDistance, FogEnvironmentalStart, FogEnvironmentalEnd, FogRenderDistanceStart, FogRenderDistanceEnd, fogColor);
+                }
+                #endif
+
                 //NUC_DEMO_LIBRARY
 
-                vec4 nucShadeField() {
+                vec4 nucShadeField(out float outDepth) {
+                    outDepth = gl_FragCoord.z;
                     // Eliminates double-sided coplanar Z-fighting whether GL_CULL_FACE is on or off
                     if (!gl_FrontFacing) {
                         discard;
@@ -1115,6 +1215,7 @@ public final class NucleationShaderSource {
 
                     int style = int(nucInfo.x + 0.5);
                     int state = int(nucInfo.y + 0.5);
+                    bool isOutward = nucInfo.w > 0.5;
                     vec2 uvFw;
                     vec2 uv = nucExactFaceUv(uvFw);
                     if (style == 10) return nucShadeScope(state, uv);
@@ -1167,8 +1268,12 @@ public final class NucleationShaderSource {
                         return nucResolve(body, emit);
                     }
 
-                    // The singularity is a window: its frame sits on top. The other demos stand in front of the far frame.
-                    if (style == 15) nucDemo(style, uv, T, B, N, rd, st, t, boost, body, emit);
+                    // Outward front faces: demo sits behind front frame rails, so trace demo first.
+                    // Inward far faces: singularity sits behind far frame, while optics/plasma/crystal sit in front.
+                    float demoS = 1e5;
+                    if (style >= 12 && (isOutward || style == 15)) {
+                        nucDemo(style, uv, T, B, N, rd, isOutward, st, t, boost, body, emit, demoS);
+                    }
 
                     // Per-style balance. The construction is shared.
                     bool cage = (style == 5 || style == 6);
@@ -1291,7 +1396,20 @@ public final class NucleationShaderSource {
                     emit += lamp * (nucDot(dLed, 0.013, fwMax) * 2.4 + nucHalo(dLed, 0.12) * 0.05)
                           * (cage ? 0.40 : 1.0) * (1.0 + boost);
 
-                    if (style >= 12 && style < 15) nucDemo(style, uv, T, B, N, rd, st, t, boost, body, emit);
+                    float frameCov = max(rail * railA, fit * fitA);
+                    if (style >= 12 && style < 15 && !isOutward) {
+                        nucDemo(style, uv, T, B, N, rd, isOutward, st, t, boost, body, emit, demoS);
+                    }
+
+                    if (style >= 12 && demoS < 1e4) {
+                        if (isOutward) {
+                            if (frameCov < 0.15) {
+                                outDepth = nucProjectDepth(demoS);
+                            }
+                        } else if (demoS < length(nucViewPos) - 0.02 || frameCov < 0.15) {
+                            outDepth = nucProjectDepth(demoS);
+                        }
+                    }
 
                     return nucResolve(body, emit);
                 }
@@ -1304,9 +1422,17 @@ public final class NucleationShaderSource {
                 .replace("void main() {", header)
                 .replace(
                         "color *= vertexColor * ColorModulator;",
-                        "color *= vertexColor * ColorModulator;\n    if (nucInfo.x > 0.5) { color = nucShadeField(); }"
+                        "color *= vertexColor * ColorModulator;\n    float nucFragDepth = gl_FragCoord.z;\n    if (nucInfo.x > 0.5) { color = nucShadeField(nucFragDepth); }"
+                )
+                .replace(
+                        "executeAlphaOnlyPhase(gl_FragCoord.z, color.a);",
+                        "nucExecuteAlphaOnlyPhase(nucFragDepth, color.a);\n    gl_FragDepth = nucFragDepth;"
+                )
+                .replace(
+                        "fragColor = calculateFinalColor(color);",
+                        "#ifdef OIT_ACCUMULATE\n    fragColor = (nucInfo.x > 11.5) ? nucCalculateFinalColor(color, nucFragDepth) : calculateFinalColor(color);\n    #else\n    fragColor = calculateFinalColor(color);\n    #endif\n    gl_FragDepth = nucFragDepth;"
                 );
-        if (!out.contains("nucShadeField()")) {
+        if (!out.contains("nucShadeField(nucFragDepth)") || !out.contains("gl_FragDepth = nucFragDepth;")) {
             throw new IllegalStateException("Failed to patch item.fsh for Nucleation shader");
         }
         return out;
@@ -1354,7 +1480,11 @@ public final class NucleationShaderSource {
                         if (bytes.r == 0xf4) {
                             nucInfo = vec4(11.0, 0.0, 0.0, 0.0);
                         } else if ((bytes.r & 0xf0) == 0xd0) {
-                            nucInfo = vec4(11.0, 0.0, 0.0, 0.0); // 1.21 clients: demos fall back to their outer frame
+                            nucInfo = vec4(11.0, 0.0, 0.0, 0.0); // 1.21 clients: cull inward demo faces
+                        } else if ((bytes.r & 0xf0) == 0xc0) {
+                            int tag = (bytes.r << 16) | (bytes.g << 8) | bytes.b;
+                            nucInfo = vec4(2.0, float((tag >> 15) & 7), 0.0, 0.0); // 1.21 clients: outward falls back to frame
+                            nucMeta = vec3(12.0, 12.0, 0.0);
                         } else if (bytes.r == 0xf7) {
                             nucInfo = vec4(10.0, float((bytes.g << 8) | bytes.b), 0.0, 0.0);
                         } else if (bytes.r == 0xf6) {

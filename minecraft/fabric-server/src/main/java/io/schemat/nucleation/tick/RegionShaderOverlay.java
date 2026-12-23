@@ -153,9 +153,6 @@ final class RegionShaderOverlay {
         if (this.style == newStyle) {
             return;
         }
-        if (level != null && NucleationShaderSource.isDemoStyle(newStyle) != NucleationShaderSource.isDemoStyle(this.style)) {
-            destroyMainBox(level); // demo boxes are inset, so the transform changes
-        }
         this.style = newStyle;
         this.lastEncodedColor = -1;
         if (newStyle == NucleationPackServer.STYLE_OFF && level != null) {
@@ -672,8 +669,7 @@ final class RegionShaderOverlay {
                 level,
                 box.minX(), box.minY(), box.minZ(),
                 box.getXSpan(), box.getYSpan(), box.getZSpan(),
-                // Demos draw on the far walls: keep those just inside the region so neighbouring blocks cannot hide them
-                NucleationShaderSource.isDemoStyle(style) ? -0.016f : 0.016f
+                0.016f
         );
     }
 

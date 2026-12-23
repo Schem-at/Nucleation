@@ -3,9 +3,12 @@ package io.schemat.nucleation.tick;
 /**
  * GLSL for the four tech demo styles, spliced into the item fragment shader.
  *
- * <p>Every ray leaves a box through exactly one front-facing inward face, whether the camera is outside
- * or inside. The demos shade only that face, so a volume is never drawn twice, the viewer can walk in,
- * and depth sits on the far wall where it cannot clip redstone inside the region.
+ * <p>Outward front faces run the volume raymarch when the camera is outside the region, and inward
+ * far faces seamlessly take over when the camera walks inside (single execution per ray). Every demo
+ * outputs its exact world-block hit distance {@code hitS}, which {@code item.fsh} projects through
+ * {@code ProjMat} into both {@code gl_FragDepth} and MC 26.3's OIT depth/transmittance/accumulation
+ * passes so real Minecraft blocks, pistons, and translucent redstone physically slice through the 3D
+ * raymarched geometry with zero client mod required.
  */
 final class NucleationDemoShaders {
     private NucleationDemoShaders() {}
@@ -105,7 +108,7 @@ final class NucleationDemoShaders {
                 }
 
                 void nucBarrel(vec3 o, vec3 d, vec3 rdW, bool ax, float s, float side, float L, float pf, vec3 lamp, float level,
-                               inout vec4 body, inout vec3 emit) {
+                               float R, inout float hitS, inout vec4 body, inout vec3 emit) {
                     if (s <= 0.0) return;
                     vec3 p = o + d * s;
                     float pitch = L / 3.0;
@@ -118,6 +121,7 @@ final class NucleationDemoShaders {
                     float rod = nucCov(abs(a.x - a.y) * 0.70710678 - 0.018, fw) * nucCov(abs(p.z) - L, pf * s);
                     float cov = max(band, rod);
                     if (cov < 0.001) return;
+                    if (cov > 0.02) hitS = min(hitS, max(s, 0.02) * R);
                     vec3 n = vec3(p.xy, 0.0) * side;
                     float cham = smoothstep(0.028, 0.034, dz) * band;
                     n = normalize(n + vec3(0.0, 0.0, sign(p.z - k * pitch) * cham));
@@ -127,7 +131,8 @@ final class NucleationDemoShaders {
                 }
 
                 void nucOptics(vec3 ro, vec3 rd, vec3 h, float px, vec4 st, float boost, float t,
-                               inout vec4 body, inout vec3 emit) {
+                               inout vec4 body, inout vec3 emit, out float hitS) {
+                    hitS = 1e5;
                     bool ax = h.x > h.z;
                     vec3 hh = ax ? h.zyx : h;
                     float R = 0.84 * min(hh.x, hh.y);
@@ -143,7 +148,7 @@ final class NucleationDemoShaders {
                     bool hitCyl = disc > 0.0;
                     float run = fract(t * max(st.w, 0.0) / 24.0) * 9.0 - 1.0;
 
-                    if (hitCyl) nucBarrel(o, d, rd, ax, (-b + sq) / a, -1.0, L, px, lamp, 1.1 + boost, body, emit);
+                    if (hitCyl) nucBarrel(o, d, rd, ax, (-b + sq) / a, -1.0, L, px, lamp, 1.1 + boost, R, hitS, body, emit);
 
                     vec3 nz = ax ? vec3(-sign(d.z), 0.0, 0.0) : vec3(0.0, 0.0, -sign(d.z));
                     vec3 sheen = nucCoat(nz, rd, 0.055, 330.0);
@@ -157,6 +162,7 @@ final class NucleationDemoShaders {
                         float fw = px * s / max(abs(d.z), 0.10);
                         float cov = nucCov(r - 0.985, fw);
                         if (cov < 0.001) continue;
+                        if (cov > 0.02) hitS = min(hitS, max(s, 0.02) * R);
                         vec2 ink = nucGraticule(i, q, r, fw, t);
                         float fire = exp(-1.6 * abs(run - float(i))) * step(0.001, st.w);
                         // Edge-lit glass: the engraving catches light travelling inside the plate
@@ -166,7 +172,7 @@ final class NucleationDemoShaders {
                         nucOver(body, emit, NUC_SMOKE, cov * (0.055 + 0.30 * max(ink.x, ink.y)), e * cov);
                     }
 
-                    if (hitCyl) nucBarrel(o, d, rd, ax, (-b - sq) / a, 1.0, L, px, lamp, 1.1 + boost, body, emit);
+                    if (hitCyl) nucBarrel(o, d, rd, ax, (-b - sq) / a, 1.0, L, px, lamp, 1.1 + boost, R, hitS, body, emit);
 
                     // Collimated sight: focused at infinity, so it depends on direction only and is masked by both end apertures
                     vec2 front = o.xy + d.xy * ((-L - o.z) / d.z);
@@ -203,7 +209,8 @@ final class NucleationDemoShaders {
                 }
 
                 void nucPlasma(vec3 ro, vec3 rd, vec3 h, float px, vec4 st, float boost, float t,
-                               inout vec4 body, inout vec3 emit) {
+                               inout vec4 body, inout vec3 emit, out float hitS) {
+                    hitS = 1e5;
                     float S = min(0.94 * min(h.x, h.z) / 1.52, 0.94 * h.y / 0.52);
                     vec3 o = ro / S;
                     vec3 d = nucSafe(rd);
@@ -311,6 +318,25 @@ final class NucleationDemoShaders {
                         s += dl;
                     }
                     nucOver(body, emit, NUC_SMOKE, 1.0 - Tr, glow);
+
+                    // Bit-identical OIT depth: sphere-traced coils + deterministic front surface of the plasma torus
+                    if (coil > 0.05) hitS = min(hitS, max(sHit, 0.02) * S);
+                    float ts = s0;
+                    float tHit = 1e5;
+                    for (int i = 0; i < 10; i++) {
+                        if (ts > sEnd) break;
+                        vec3 tp = o + d * ts;
+                        float td = length(vec2(length(tp.xz) - 1.0, tp.y)) - 0.34;
+                        if (td < 0.008) {
+                            tHit = ts;
+                            break;
+                        }
+                        ts += max(td, 0.015);
+                    }
+                    if (tHit < sEnd) hitS = min(hitS, max(tHit, 0.02) * S);
+                    else if (coil <= 0.05 && (1.0 - Tr > 0.005 || dot(glow, glow) > 0.0004)) {
+                        hitS = min(hitS, max(0.5 * (s0 + sEnd), 0.02) * S);
+                    }
                 }
 
                 // --- 14: Brilliant ----------------------------------------------------
@@ -421,7 +447,8 @@ final class NucleationDemoShaders {
                 }
 
                 void nucCrystal(vec3 ro, vec3 rd, vec3 h, float px, vec4 st, float boost, float t,
-                                inout vec4 body, inout vec3 emit) {
+                                inout vec4 body, inout vec3 emit, out float hitS) {
+                    hitS = 1e5;
                     float S = 0.70 * min(h.x, min(h.y, h.z));
                     vec3 lamp = st.rgb;
 
@@ -489,6 +516,9 @@ final class NucleationDemoShaders {
                         gemE *= gem * 0.95;
                     }
                     #endif
+
+                    if (gem > 0.01) hitS = min(hitS, max(hit.x, 0.02) * S);
+                    if (mr.x > 0.01) hitS = min(hitS, max(mr.y, 0.02) * S);
 
                     if (gem > 0.0 && mr.y > hit.x) {
                         nucOver(body, emit, NUC_GRAPHITE, 0.94 * mr.x, ringE);
@@ -564,17 +594,43 @@ final class NucleationDemoShaders {
                     return col + lamp * grid * 0.16;
                 }
 
-                void nucSingularity(vec3 ro, vec3 rd, vec3 h, vec4 st, float boost, float t, inout vec4 body, inout vec3 emit) {
+                void nucSingularity(vec3 ro, vec3 rd, vec3 h, vec4 st, float boost, float t, float sFar,
+                                    inout vec4 body, inout vec3 emit, out float hitS) {
                     body = vec4(0.0, 0.0, 0.0, 0.96);
-                    #ifndef OIT_ALPHA_ONLY
                     float rs = 0.112 * min(min(h.x, h.z), 5.0 * h.y);
                     mat3 M = nucGimbal(0.5, 0.26);
-                    vec3 p = M * (ro / rs);
-                    vec3 v = M * rd;
+                    vec3 p0 = M * (ro / rs);
+                    vec3 v0 = M * rd;
+                    float b0 = dot(p0, v0);
+                    float rho2 = max(dot(p0, p0) - b0 * b0, 0.0);
+
+                    // Analytic 3D depth (identical across all 3 OIT passes):
+                    // Starfield backdrop sits on the far box wall so real blocks inside stand in front of it,
+                    // while the black hole shadow, Einstein arches, and equatorial accretion disc sit at true 3D depth!
+                    hitS = sFar;
+                    float shDisc = 2.65 * 2.65 - rho2;
+                    if (shDisc > 0.0 && (-b0 + sqrt(shDisc)) > 0.0) {
+                        hitS = min(hitS, max(-b0 - sqrt(shDisc), 0.02) * rs);
+                    } else if (rho2 < 4.3 * 4.3 && -b0 > 0.0) {
+                        hitS = min(hitS, max(-b0, 0.02) * rs);
+                    }
+                    if (abs(v0.y) > 1e-4) {
+                        float sPl = -p0.y / v0.y;
+                        if (sPl > 0.0) {
+                            float rPl = length((p0 + v0 * sPl).xz);
+                            if (rPl >= 2.95 && rPl <= 8.5) {
+                                hitS = min(hitS, max(sPl, 0.02) * rs);
+                            }
+                        }
+                    }
+
+                    #ifndef OIT_ALPHA_ONLY
+                    vec3 p = p0;
+                    vec3 v = v0;
 
                     // Space is taken as flat beyond 16 radii
                     const float RB = 16.0;
-                    float b = dot(p, v);
+                    float b = b0;
                     float disc = b * b - dot(p, p) + RB * RB;
                     bool enters = disc > 0.0 && (-b + sqrt(max(disc, 0.0))) > 0.0;
                     vec3 col = vec3(0.0);
@@ -616,17 +672,25 @@ final class NucleationDemoShaders {
                     #endif
                 }
 
-                // Shared entry: camera ray in region space
-                void nucDemo(int style, vec2 uv, vec3 T, vec3 B, vec3 N, vec3 rd, vec4 st, float t, float boost,
-                             inout vec4 body, inout vec3 emit) {
+                // Shared entry: camera ray in region space. Runs on outward front faces when outside,
+                // or inward far faces when the camera walks inside (single execution per ray).
+                void nucDemo(int style, vec2 uv, vec3 T, vec3 B, vec3 N, vec3 rd, bool isOutward, vec4 st, float t, float boost,
+                             inout vec4 body, inout vec3 emit, out float hitS) {
+                    hitS = 1e5;
                     vec3 h = 0.5 * nucDims;
-                    vec3 wall = T * ((uv.x - 0.5) * nucMeta.x) + B * ((uv.y - 0.5) * nucMeta.y) - N * dot(abs(N), h);
-                    vec3 ro = wall - rd * length(nucViewPos);
+                    float sWall = length(nucViewPos);
+                    vec3 wall = T * ((uv.x - 0.5) * nucMeta.x) + B * ((uv.y - 0.5) * nucMeta.y)
+                              + N * (isOutward ? 1.0 : -1.0) * dot(abs(N), h);
+                    vec3 ro = wall - rd * sWall;
+                    if (!isOutward && !all(lessThan(abs(ro), h + vec3(0.02)))) return;
+                    vec3 safeRd = nucSafe(rd);
+                    vec3 tExit = (sign(safeRd) * h - ro) / safeRd;
+                    float sFar = max(min(tExit.x, min(tExit.y, tExit.z)), sWall);
                     float px = clamp(max(length(dFdx(rd)), length(dFdy(rd))), 1e-5, 0.02);
-                    if (style == 12) nucOptics(ro, rd, h, px, st, boost, t, body, emit);
-                    else if (style == 13) nucPlasma(ro, rd, h, px, st, boost, t, body, emit);
-                    else if (style == 14) nucCrystal(ro, rd, h, px, st, boost, t, body, emit);
-                    else nucSingularity(ro, rd, h, st, boost, t, body, emit);
+                    if (style == 12) nucOptics(ro, rd, h, px, st, boost, t, body, emit, hitS);
+                    else if (style == 13) nucPlasma(ro, rd, h, px, st, boost, t, body, emit, hitS);
+                    else if (style == 14) nucCrystal(ro, rd, h, px, st, boost, t, body, emit, hitS);
+                    else nucSingularity(ro, rd, h, st, boost, t, sFar, body, emit, hitS);
                 }
                 """;
     }
