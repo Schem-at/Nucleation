@@ -96,6 +96,7 @@ public final class NucleationRegionManager {
 
     private static void rebuildRegionArray() {
         REGION_ARRAY = REGIONS.values().toArray(RegionEngine[]::new);
+        NucleationClientSync.markDirty();
     }
 
     private NucleationRegionManager() {}
@@ -360,7 +361,7 @@ public final class NucleationRegionManager {
             int dx = pos.getX() < b.minX() ? b.minX() - pos.getX() : (pos.getX() > b.maxX() ? pos.getX() - b.maxX() : 0);
             int dy = pos.getY() < b.minY() ? b.minY() - pos.getY() : (pos.getY() > b.maxY() ? pos.getY() - b.maxY() : 0);
             int dz = pos.getZ() < b.minZ() ? b.minZ() - pos.getZ() : (pos.getZ() > b.maxZ() ? pos.getZ() - b.maxZ() : 0);
-            if (dx <= 16 && dy <= 16 && dz <= 16) {
+            if (dx <= 4 && dy <= 4 && dz <= 4) {
                 double d2 = (double) dx * dx + (double) dy * dy + (double) dz * dz;
                 if (d2 < bestDistSq) {
                     bestDistSq = d2;

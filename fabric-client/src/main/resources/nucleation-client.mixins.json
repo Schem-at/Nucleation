@@ -1,0 +1,16 @@
+{
+  "required": true,
+  "package": "io.schemat.nucleation.client.mixin",
+  "compatibilityLevel": "JAVA_25",
+  "client": [
+    "MinecraftClientMixin",
+    "PistonMovingBlockEntityMixin",
+    "LevelBlockEntityTickerMixin",
+    "ClientLevelEntityTickMixin",
+    "EntityRenderDispatcherMixin",
+    "SoundEngineMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

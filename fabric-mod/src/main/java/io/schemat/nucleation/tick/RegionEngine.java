@@ -189,6 +189,10 @@ public final class RegionEngine {
     public static final int DEFAULT_HISTORY_CAPACITY = 512;
     private static final Direction[] ALL_DIRECTIONS = Direction.values();
 
+    private static final java.util.concurrent.atomic.AtomicInteger NEXT_REGION_ID =
+            new java.util.concurrent.atomic.AtomicInteger(1);
+
+    private final int regionId = NEXT_REGION_ID.getAndIncrement();
     private final String name;
     private final ResourceKey<Level> dimension;
     private volatile BoundingBox box;
@@ -954,6 +958,10 @@ public final class RegionEngine {
                 || desc.contains("detector_rail");
     }
 
+    public int getRegionId() {
+        return regionId;
+    }
+
     public String getName() {
         return name;
     }
@@ -990,6 +998,7 @@ public final class RegionEngine {
         if (this.rate > INLINE_RATE_THRESHOLD) {
             ensureWorkerStarted();
         }
+        NucleationClientSync.markDirty();
     }
 
     private void resetTpsWindow() {
@@ -1234,6 +1243,7 @@ public final class RegionEngine {
     public void setPaused(boolean paused) {
         this.paused = paused;
         resetTpsWindow();
+        NucleationClientSync.markDirty();
     }
 
     public boolean isJitEnabled() {
@@ -1811,6 +1821,7 @@ public final class RegionEngine {
             this.pendingWarpCompletionMessage = null;
             this.queuedBgTicks = 0;
             workerWake.signal();
+            NucleationClientSync.markDirty();
         } finally {
             nativeLock.unlock();
         }
@@ -1828,6 +1839,7 @@ public final class RegionEngine {
             warpCompletionCallback = null;
             pendingWarpCompletionMessage = null;
             clearWarpBossBar();
+            NucleationClientSync.markDirty();
             return true;
         } finally {
             nativeLock.unlock();
@@ -2837,6 +2849,7 @@ public final class RegionEngine {
             this.box = newBox;
             this.haloBox = newBox.inflatedBy(2);
             this.shaderOverlay.updateBox(newBox, level);
+            NucleationClientSync.markDirty();
 
             // Release force-loaded chunks strictly outside the new bounds when sliding.
             if (keepLoaded) {
@@ -3346,6 +3359,7 @@ public final class RegionEngine {
                 name, warpExecutedTicks, stopName, st.modeName(), totalMs, tps
         );
         activeWarp = false;
+        NucleationClientSync.markDirty();
     }
 
     private void withNativeLock(Runnable r) {

@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "id": "nucleation-client",
+  "version": "${version}",
+  "name": "Nucleation Client Companion",
+  "description": "Per-region independent client tick clocks for smooth slow-mo pistons, entities, and pitch-shifted sounds inside Nucleation regions while keeping the vanilla world outside at full 20 TPS. Hooks cleanly into G4mespeed.",
+  "authors": ["Schem.at / Nucleation"],
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "client": ["io.schemat.nucleation.client.NucleationClientMod"]
+  },
+  "mixins": ["nucleation-client.mixins.json"],
+  "depends": {
+    "fabricloader": ">=0.20.1",
+    "minecraft": "~26.3",
+    "java": ">=25",
+    "fabric-api": "*"
+  },
+  "suggests": {
+    "g4mespeed": ">=1.6.1"
+  }
+}

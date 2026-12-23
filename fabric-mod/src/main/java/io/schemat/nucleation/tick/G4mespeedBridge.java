@@ -187,6 +187,21 @@ public final class G4mespeedBridge {
         }
     }
 
+    /**
+     * Called when {@code nucleation-client} finishes its handshake: immediately
+     * restores the player's global client {@code DeltaTracker} to untouched
+     * 20 TPS so vanilla space outside regions never slows down or pops, while
+     * {@code nucleation-client} drives per-region local clocks independently.
+     */
+    public static void onNucleationClientConnected(ServerPlayer player) {
+        if (player == null) {
+            return;
+        }
+        if (LAST_SENT_CLIENT_TICK_STATE.remove(player.getUUID()) != null) {
+            sendClientTickStatePacket(player, 20.0f, false);
+        }
+    }
+
     public static boolean isSendingRegionPacket() {
         return Boolean.TRUE.equals(SENDING_REGION_PACKET.get());
     }
@@ -235,7 +250,7 @@ public final class G4mespeedBridge {
      * so their client tick timer stays locked to the region's TPS.
      */
     public static boolean shouldSuppressGlobalTickStatePacket(ServerPlayer player) {
-        if (isSendingRegionPacket() || player == null) {
+        if (isSendingRegionPacket() || player == null || NucleationClientSync.hasClient(player.getUUID())) {
             return false;
         }
         RegionEngine region = NucleationRegionManager.findForPlayer(player);
@@ -278,9 +293,12 @@ public final class G4mespeedBridge {
                 if (id == PACKET_SERVER_TPS) {
                     return true;
                 }
-                // Suppress global 20-TPS server sync pulses while the player is
-                // viewing a slow-mo / normal / paused region so G4mespeed's client
-                // DeltaTracker phase-locks to the region's own tick pulses instead.
+                // Suppress global 20-TPS server sync pulses ONLY for legacy clients
+                // without nucleation-client (which lock their global DeltaTracker to
+                // the region). Clients with nucleation-client keep global 20 TPS sync!
+                if (NucleationClientSync.hasClient(player.getUUID())) {
+                    return false;
+                }
                 return id == PACKET_SERVER_SYNC && (region.isPaused() || region.getRate() <= 2.0);
             }
         } catch (ReflectiveOperationException ignored) {
@@ -445,15 +463,21 @@ public final class G4mespeedBridge {
      * a phase-locked {@code GSServerSyncPacket(1)} pulse on the exact sim beat.
      */
     public static void onRegionSimTickAdvanced(ServerLevel level, RegionEngine region, int ticksAdvanced) {
-        if (level == null || region == null || ticksAdvanced <= 0 || G4MESPEED_CLIENTS.isEmpty()) {
+        if (level == null || region == null || ticksAdvanced <= 0) {
             return;
         }
         if (region.isWarpActive() || region.getRate() > 2.0) {
             return;
         }
+        NucleationClientSync.sendRegionBeat(level, region, ticksAdvanced, false);
+        if (G4MESPEED_CLIENTS.isEmpty()) {
+            return;
+        }
         int interval = Math.max(1, Math.min(255, ticksAdvanced));
         for (ServerPlayer player : level.players()) {
-            if (G4MESPEED_CLIENTS.contains(player.getUUID())
+            UUID uuid = player.getUUID();
+            if (!NucleationClientSync.hasClient(uuid)
+                    && G4MESPEED_CLIENTS.contains(uuid)
                     && NucleationRegionManager.findForPlayer(player) == region) {
                 sendRawSyncPacket(player, interval);
             }
@@ -461,6 +485,14 @@ public final class G4mespeedBridge {
     }
 
     private static void syncClientTickState(ServerPlayer player, RegionEngine region) {
+        // Players with nucleation-client keep their global client DeltaTracker at
+        // untouched 20 TPS and run independent local clocks per region instead!
+        if (NucleationClientSync.hasClient(player.getUUID())) {
+            if (LAST_SENT_CLIENT_TICK_STATE.remove(player.getUUID()) != null) {
+                sendClientTickStatePacket(player, 20.0f, false);
+            }
+            return;
+        }
         boolean paused = region.isPaused();
         double rate = region.getRate();
         // Drive the client's DeltaTracker at the exact region TPS when in slow-mo,
@@ -657,8 +689,10 @@ public final class G4mespeedBridge {
         }
         RegionEngine.StepStats stats = region.stepWhilePaused(level, n);
         int stepped = (int) Math.max(1L, Math.min(Integer.MAX_VALUE, stats.ticksRun()));
+        NucleationClientSync.sendRegionBeat(level, region, stepped, true);
         for (ServerPlayer sp : level.players()) {
-            if (NucleationRegionManager.findForPlayer(sp) == region) {
+            if (!NucleationClientSync.hasClient(sp.getUUID())
+                    && NucleationRegionManager.findForPlayer(sp) == region) {
                 sp.connection.send(new ClientboundTickingStepPacket(stepped));
             }
         }

@@ -44,6 +44,7 @@ public final class NucleationTickMod implements ModInitializer {
     public void onInitialize() {
         NucleationConfig.load();
         G4mespeedBridge.init();
+        NucleationClientSync.init();
         try {
             NativeTickBridge.ensureLoaded();
             LOGGER.info("[nucleation-tick] Loaded native mc-tick + Cranelift JIT backend from {}",
@@ -95,6 +96,7 @@ public final class NucleationTickMod implements ModInitializer {
         ServerTickEvents.END_SERVER_TICK.register(server -> {
             NucleationRegionManager.onServerTick(server);
             G4mespeedBridge.onServerTick(server);
+            NucleationClientSync.onServerTick(server);
         });
         ServerLifecycleEvents.SERVER_STARTED.register(server -> {
             NucleationPackServer.start(server);
@@ -111,6 +113,7 @@ public final class NucleationTickMod implements ModInitializer {
         ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> {
             NucleationPackServer.clearPlayer(handler.player.getUUID());
             G4mespeedBridge.onPlayerDisconnect(handler.player.getUUID());
+            NucleationClientSync.onPlayerDisconnect(handler.player.getUUID());
         });
     }
 }

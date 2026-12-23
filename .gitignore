@@ -180,11 +180,14 @@ tests/corpus/lithium/
 # Downloaded and converted external performance fixtures.
 /tests/benchmark-fixtures/
 
-# Fabric 26.3 server mod Gradle build/runtime outputs
+# Fabric 26.3 server & client mod Gradle build/runtime outputs
 /fabric-mod/build/
 /fabric-mod/.gradle/
 /fabric-mod/run/
 /fabric-mod/natives/
+/fabric-client/build/
+/fabric-client/.gradle/
+/fabric-client/run/
 /spigot-plugin/build/
 /spigot-plugin/.gradle/
 /spigot-plugin/natives/
