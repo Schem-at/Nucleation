@@ -666,7 +666,8 @@ final class ProbeScopeOverlay {
         ItemStack stack = new ItemStack(Items.PAPER);
         stack.set(DataComponents.ITEM_MODEL, PIN_MODEL_ID);
         stack.set(DataComponents.CUSTOM_MODEL_DATA,
-                new CustomModelData(List.of(), List.of(), List.of(), List.of(encodedColor)));
+                new CustomModelData(List.of(), List.of(), List.of(),
+                        NucleationShaderSource.uniformBoxColors(encodedColor)));
         return stack;
     }
 

@@ -226,7 +226,8 @@ final class RegionShaderOverlay {
             boolean metaChanged = false;
             if (encoded != lastEncodedColor) {
                 lastEncodedColor = encoded;
-                entity.setItemStack(buildShaderItem(encoded));
+                entity.setItemStack(buildBoxShaderItem(style, stateCode, intensity,
+                        box.getXSpan(), box.getYSpan(), box.getZSpan()));
                 metaChanged = true;
             }
             if (scanViewers || metaChanged) {
@@ -247,6 +248,9 @@ final class RegionShaderOverlay {
                     NucleationPackServer.STATE_WARPING,
                     actIntensity
             );
+            int actSx = (actMaxX - actMinX) + 1;
+            int actSy = (actMaxY - actMinY) + 1;
+            int actSz = (actMaxZ - actMinZ) + 1;
             boolean respawn = activityEntity == null || activityBoundsDirty;
             if (respawn) {
                 if (!activityViewers.isEmpty()) {
@@ -256,19 +260,23 @@ final class RegionShaderOverlay {
                 activityEntity = createBoxEntity(
                         level,
                         actMinX, actMinY, actMinZ,
-                        (actMaxX - actMinX) + 1,
-                        (actMaxY - actMinY) + 1,
-                        (actMaxZ - actMinZ) + 1,
-                        0.08f
+                        actSx, actSy, actSz,
+                        0.03f
                 );
-                activityEntity.setItemStack(buildShaderItem(actEncoded));
+                activityEntity.setItemStack(buildBoxShaderItem(
+                        NucleationPackServer.STYLE_ACTIVITY,
+                        NucleationPackServer.STATE_WARPING,
+                        actIntensity, actSx, actSy, actSz));
                 lastActEncodedColor = actEncoded;
                 syncEntityToViewers(level, activityEntity, activityViewers, false);
             } else {
                 boolean metaChanged = actEncoded != lastActEncodedColor;
                 if (metaChanged) {
                     lastActEncodedColor = actEncoded;
-                    activityEntity.setItemStack(buildShaderItem(actEncoded));
+                    activityEntity.setItemStack(buildBoxShaderItem(
+                            NucleationPackServer.STYLE_ACTIVITY,
+                            NucleationPackServer.STATE_WARPING,
+                            actIntensity, actSx, actSy, actSz));
                 }
                 if (scanViewers || metaChanged) {
                     syncEntityToViewers(level, activityEntity, activityViewers, metaChanged);
@@ -657,7 +665,7 @@ final class RegionShaderOverlay {
                 level,
                 box.minX(), box.minY(), box.minZ(),
                 box.getXSpan(), box.getYSpan(), box.getZSpan(),
-                0.04f
+                0.016f
         );
     }
 
@@ -668,13 +676,14 @@ final class RegionShaderOverlay {
             float inflate
     ) {
         Display.ItemDisplay d = new Display.ItemDisplay(EntityTypes.ITEM_DISPLAY, level);
-        d.setPos(minX + spanX * 0.5, minY + spanY * 0.5, minZ + spanZ * 0.5);
+        // Lift Y by +0.008 so bottom wireframe rests cleanly above floor blocks without Z-fighting!
+        d.setPos(minX + spanX * 0.5, minY + spanY * 0.5 + 0.008, minZ + spanZ * 0.5);
         d.setItemTransform(ItemDisplayContext.NONE);
         d.setBrightnessOverride(SHADER_BRIGHTNESS);
         d.setTransformation(new Transformation(
                 new Vector3f(0.0f, 0.0f, 0.0f),
                 new Quaternionf(),
-                new Vector3f(spanX + inflate, spanY + inflate, spanZ + inflate),
+                new Vector3f(spanX + inflate, spanY + 0.004f, spanZ + inflate),
                 new Quaternionf()
         ));
         d.setViewRange(8.0f);
@@ -685,6 +694,18 @@ final class RegionShaderOverlay {
         return d;
     }
 
+    private static ItemStack buildBoxShaderItem(int style, int state, int boost, int spanX, int spanY, int spanZ) {
+        ItemStack stack = new ItemStack(Items.PAPER);
+        stack.set(DataComponents.ITEM_MODEL, MODEL_ID);
+        stack.set(DataComponents.CUSTOM_MODEL_DATA, new CustomModelData(
+                List.of(),
+                List.of(),
+                List.of(),
+                NucleationShaderSource.encodeBoxColors(style, state, boost, spanX, spanY, spanZ)
+        ));
+        return stack;
+    }
+
     private static ItemStack buildShaderItem(int encodedColor) {
         ItemStack stack = new ItemStack(Items.PAPER);
         stack.set(DataComponents.ITEM_MODEL, MODEL_ID);
@@ -692,7 +713,7 @@ final class RegionShaderOverlay {
                 List.of(),
                 List.of(),
                 List.of(),
-                List.of(encodedColor)
+                NucleationShaderSource.uniformBoxColors(encodedColor)
         ));
         return stack;
     }

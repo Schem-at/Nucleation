@@ -750,7 +750,8 @@ public final class PlacementGhostManager {
                 : NucleationPackServer.encodeColor(
                         NucleationPackServer.STYLE_FRAME, NucleationPackServer.STATE_CRANELIFT_JIT, 13);
         stack.set(DataComponents.CUSTOM_MODEL_DATA,
-                new CustomModelData(List.of(), List.of(), List.of(), List.of(encoded)));
+                new CustomModelData(List.of(), List.of(), List.of(),
+                        NucleationShaderSource.uniformBoxColors(encoded)));
         return stack;
     }
 

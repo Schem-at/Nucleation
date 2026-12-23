@@ -3,6 +3,7 @@ package io.schemat.nucleation.tick;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Locale;
 import java.util.zip.CRC32;
 import java.util.zip.Deflater;
@@ -12,15 +13,22 @@ import java.util.zip.Deflater;
  * 24-bit CustomModelData tint encoders for Nucleation's 3D region containment fields,
  * holographic probe pins, hardware breakpoint targeting reticles, and activity voxels.
  *
- * <p>Uses a translucent (`alpha = 254/255`) 16×16 white texture so Minecraft 26.3's
- * {@code ItemQuads.split} automatically routes all overlay quads into the Order-Independent
- * Transparency (OIT) translucent pipeline — enabling smooth {@code fwidth} anti-aliased
- * wireframes, soft volumetric edge glow, view-angle Fresnel hex containment veils, and
- * crisp 3D holographic breakpoint reticles with zero alpha-sorting artifacts.
+ * <p>Key visual engineering:
+ * <ul>
+ *   <li>Translucent ({@code alpha = 254/255}) sprite triggers MC 26.3's OIT translucent
+ *       pipeline for smooth anti-aliased wireframes, bloom halos, and Fresnel glass.</li>
+ *   <li>Per-face exact block dimensions are encoded directly into the 3 face tints
+ *       ({@code tintindex 0=Y-faces, 1=Z-faces, 2=X-faces}) and passed as a {@code flat}
+ *       vertex output — zero noisy {@code dFdx/dFdy} determinant inversions at grazing angles.</li>
+ *   <li>{@code if (!gl_FrontFacing) discard;} eliminates 100% of double-sided coplanar
+ *       Z-fighting while remaining cleanly visible from both outside and inside regions.</li>
+ * </ul>
  */
 public final class NucleationShaderSource {
     public static final int MAGIC_MASK = 0xFF8000;
     public static final int MAGIC_PREFIX = 0xF88000;
+    /** Exact-span per-face encoding: {@code 0xE00000 | (style<<17) | (state<<14) | (boost2<<12) | (uSpan6<<6) | vSpan6}. */
+    public static final int FACE_MAGIC_PREFIX = 0xE00000;
     public static final int SCOPE_MAGIC_PREFIX = 0xF70000;
     public static final int PIN_MAGIC_PREFIX = 0xF60000;
     public static final int VOXEL_MAGIC_PREFIX = 0xF50000;
@@ -53,7 +61,46 @@ public final class NucleationShaderSource {
 
     private NucleationShaderSource() {}
 
-    /** Encode {@code (style 1..7, state 0..7, intensity 0..15)} into a 24-bit RGB tint. */
+    /** Quantize a physical block span (1..384) into 6 bits (1..32 exact, 34..64 by 2, 72..128 by 8, 160..384 by 32). */
+    public static int encodeSpan6(int blocks) {
+        int b = Math.max(1, Math.min(384, blocks));
+        if (b <= 32) {
+            return b - 1; // 0..31 -> 1..32
+        }
+        if (b <= 64) {
+            return 32 + Math.min(15, (b - 33) / 2); // 32..47 -> 34..64
+        }
+        if (b <= 128) {
+            return 48 + Math.min(7, (b - 65) / 8); // 48..55 -> 72..128
+        }
+        return 56 + Math.min(7, (b - 129) / 32); // 56..63 -> 160..384
+    }
+
+    /** Encode one axis-aligned face tint with exact physical `(spanU, spanV)` dimensions. */
+    public static int encodeFaceColor(int style, int state, int boost0to15, int spanU, int spanV) {
+        int s = Math.max(0, Math.min(7, style));
+        int st = Math.max(0, Math.min(7, state));
+        int b2 = Math.max(0, Math.min(3, (boost0to15 + 3) / 4));
+        int u6 = encodeSpan6(spanU);
+        int v6 = encodeSpan6(spanV);
+        return FACE_MAGIC_PREFIX | (s << 17) | (st << 14) | (b2 << 12) | (u6 << 6) | v6;
+    }
+
+    /** Build the 3-tint list (`[Y-faces(X,Z), Z-faces(X,Y), X-faces(Z,Y)]`) for a region box. */
+    public static List<Integer> encodeBoxColors(int style, int state, int boost0to15, int spanX, int spanY, int spanZ) {
+        return List.of(
+                encodeFaceColor(style, state, boost0to15, spanX, spanZ),
+                encodeFaceColor(style, state, boost0to15, spanX, spanY),
+                encodeFaceColor(style, state, boost0to15, spanZ, spanY)
+        );
+    }
+
+    /** Build a 3-tint uniform list for 1×1×1 markers (probe pins, breakpoint reticles, activity voxels). */
+    public static List<Integer> uniformBoxColors(int color) {
+        return List.of(color, color, color);
+    }
+
+    /** Legacy single-tint encoder (kept for fallback compatibility). */
     public static int encodeColor(int style, int state, int intensity) {
         int s = Math.max(0, Math.min(7, style));
         int st = Math.max(0, Math.min(7, state));
@@ -61,7 +108,6 @@ public final class NucleationShaderSource {
         return MAGIC_PREFIX | (s << 11) | (st << 7) | (lvl << 3);
     }
 
-    /** Encode one 64-column oscilloscope tick slice into a 24-bit RGB tint. */
     public static int encodeScopeSlice(int val, int prevVal, int colorId, int flags) {
         int v = Math.max(0, Math.min(15, val));
         int pv = Math.max(0, Math.min(15, prevVal));
@@ -85,14 +131,16 @@ public final class NucleationShaderSource {
         return encodeProbePin(colorId, signal, PIN_STATE_PROBE);
     }
 
-    /** Encode a 3D activity/wavefront voxel ({@code R=0xF5, G=mode, B=intensity 0..255}). */
     public static int encodeActivityVoxel(int mode, int intensity) {
         int m = mode & 0xFF;
         int v = Math.max(0, Math.min(255, intensity));
         return VOXEL_MAGIC_PREFIX | (m << 8) | v;
     }
 
-    /** Double-sided 1×1×1 cube model (6 outward faces + 6 inward faces). */
+    /**
+     * Double-sided 1×1×1 cube model with per-axis {@code tintindex} (`0=up/down`, `1=north/south`, `2=east/west`).
+     * Fragment shader discards {@code !gl_FrontFacing} so outward and inward coplanar faces never Z-fight.
+     */
     public static String buildRegionModelJson() {
         return """
                 {
@@ -109,10 +157,10 @@ public final class NucleationShaderSource {
                       "faces": {
                         "down":  {"uv": [0, 0, 16, 16], "texture": "#face", "tintindex": 0},
                         "up":    {"uv": [0, 0, 16, 16], "texture": "#face", "tintindex": 0},
-                        "north": {"uv": [0, 0, 16, 16], "texture": "#face", "tintindex": 0},
-                        "south": {"uv": [0, 0, 16, 16], "texture": "#face", "tintindex": 0},
-                        "west":  {"uv": [0, 0, 16, 16], "texture": "#face", "tintindex": 0},
-                        "east":  {"uv": [0, 0, 16, 16], "texture": "#face", "tintindex": 0}
+                        "north": {"uv": [0, 0, 16, 16], "texture": "#face", "tintindex": 1},
+                        "south": {"uv": [0, 0, 16, 16], "texture": "#face", "tintindex": 1},
+                        "west":  {"uv": [0, 0, 16, 16], "texture": "#face", "tintindex": 2},
+                        "east":  {"uv": [0, 0, 16, 16], "texture": "#face", "tintindex": 2}
                       }
                     },
                     {
@@ -125,19 +173,19 @@ public final class NucleationShaderSource {
                     },
                     {
                       "from": [0, 0, 0], "to": [16, 16, 0], "shade": false,
-                      "faces": {"south": {"uv": [0, 0, 16, 16], "texture": "#face", "tintindex": 0}}
+                      "faces": {"south": {"uv": [0, 0, 16, 16], "texture": "#face", "tintindex": 1}}
                     },
                     {
                       "from": [0, 0, 16], "to": [16, 16, 16], "shade": false,
-                      "faces": {"north": {"uv": [0, 0, 16, 16], "texture": "#face", "tintindex": 0}}
+                      "faces": {"north": {"uv": [0, 0, 16, 16], "texture": "#face", "tintindex": 1}}
                     },
                     {
                       "from": [0, 0, 0], "to": [0, 16, 16], "shade": false,
-                      "faces": {"east": {"uv": [0, 0, 16, 16], "texture": "#face", "tintindex": 0}}
+                      "faces": {"east": {"uv": [0, 0, 16, 16], "texture": "#face", "tintindex": 2}}
                     },
                     {
                       "from": [16, 0, 0], "to": [16, 16, 16], "shade": false,
-                      "faces": {"west": {"uv": [0, 0, 16, 16], "texture": "#face", "tintindex": 0}}
+                      "faces": {"west": {"uv": [0, 0, 16, 16], "texture": "#face", "tintindex": 2}}
                     }
                   ]
                 }
@@ -151,11 +199,9 @@ public final class NucleationShaderSource {
                     "type": "minecraft:model",
                     "model": "nucleation:region_field",
                     "tints": [
-                      {
-                        "type": "minecraft:custom_model_data",
-                        "index": 0,
-                        "default": -1
-                      }
+                      {"type": "minecraft:custom_model_data", "index": 0, "default": -1},
+                      {"type": "minecraft:custom_model_data", "index": 1, "default": -1},
+                      {"type": "minecraft:custom_model_data", "index": 2, "default": -1}
                     ]
                   }
                 }
@@ -193,24 +239,20 @@ public final class NucleationShaderSource {
         return sb.toString();
     }
 
-    /**
-     * Generates a 16×16 white RGBA PNG with {@code alpha = 254 (0xFE)} so MC 26.3's
-     * {@code ItemQuads.split} places all Nucleation overlay quads on the true OIT
-     * translucent pass (smooth anti-aliased edges + glow + Fresnel glass!).
-     */
+    /** Generates a 16×16 white RGBA PNG with {@code alpha = 254 (0xFE)} to route quads into MC 26.3 OIT translucency. */
     public static byte[] buildTranslucentWhitePng16() throws IOException {
         int w = 16;
         int h = 16;
         byte[] raw = new byte[(1 + w * 4) * h];
         for (int y = 0; y < h; y++) {
             int row = y * (1 + w * 4);
-            raw[row] = 0; // filter None
+            raw[row] = 0;
             for (int x = 0; x < w; x++) {
                 int p = row + 1 + x * 4;
                 raw[p] = (byte) 0xFF;
                 raw[p + 1] = (byte) 0xFF;
                 raw[p + 2] = (byte) 0xFF;
-                raw[p + 3] = (byte) 0xFE; // 254/255: triggers translucent OIT render pass!
+                raw[p + 3] = (byte) 0xFE;
             }
         }
         Deflater def = new Deflater(Deflater.BEST_COMPRESSION);
@@ -229,8 +271,8 @@ public final class NucleationShaderSource {
         byte[] ihdr = new byte[13];
         writeInt(ihdr, 0, w);
         writeInt(ihdr, 4, h);
-        ihdr[8] = 8; // bit depth
-        ihdr[9] = 6; // RGBA
+        ihdr[8] = 8;
+        ihdr[9] = 6;
         writePngChunk(png, "IHDR", ihdr);
         writePngChunk(png, "IDAT", compressed.toByteArray());
         writePngChunk(png, "IEND", new byte[0]);
@@ -241,13 +283,22 @@ public final class NucleationShaderSource {
         String header = """
                 #include <minecraft:globals.glsl>
                 layout(location = 7) out vec4 nucInfo;
-                layout(location = 8) out vec4 nucPos;
+                layout(location = 8) flat out vec3 nucMeta;
                 layout(location = 9) out vec3 nucViewPos;
+                layout(location = 10) out vec3 nucViewNormal;
+
+                float nucDecodeSpan6(int code) {
+                    if (code < 32) return float(code + 1);
+                    if (code < 48) return float(34 + (code - 32) * 2);
+                    if (code < 56) return float(72 + (code - 48) * 8);
+                    return float(160 + (code - 56) * 32);
+                }
 
                 void nucVertex() {
                     nucInfo = vec4(0.0);
-                    nucPos = vec4(Position, 0.0);
+                    nucMeta = vec3(8.0, 8.0, 0.0);
                     nucViewPos = (ModelViewMat * vec4(Position, 1.0)).xyz;
+                    nucViewNormal = mat3(ModelViewMat) * Normal;
                     if (UV2.x != 240 || UV2.y != 208) return;
                     ivec3 bytes = ivec3(round(Color.rgb * 255.0));
                     int corner = gl_VertexIndex & 3;
@@ -268,12 +319,23 @@ public final class NucleationShaderSource {
                         return;
                     }
                     int tag = (bytes.r << 16) | (bytes.g << 8) | bytes.b;
+                    if ((tag & 0xf00000) == 0xe00000) {
+                        // Exact per-face span encoding (zero derivative jitter!)
+                        int style = (tag >> 17) & 7;
+                        int state = (tag >> 14) & 7;
+                        float boost = float((tag >> 12) & 3) / 3.0;
+                        float spanU = nucDecodeSpan6((tag >> 6) & 63);
+                        float spanV = nucDecodeSpan6(tag & 63);
+                        nucInfo = vec4(float(style), float(state), uv);
+                        nucMeta = vec3(spanU, spanV, boost);
+                        return;
+                    }
                     if ((tag & 0xff8000) != 0xf88000) return;
                     int style = (tag >> 11) & 7;
                     int state = (tag >> 7) & 7;
                     float boost = float((tag >> 3) & 15) / 15.0;
                     nucInfo = vec4(float(style), float(state), uv);
-                    nucPos = vec4(Position, boost);
+                    nucMeta = vec3(12.0, 12.0, boost);
                 }
 
                 void main() {
@@ -300,8 +362,9 @@ public final class NucleationShaderSource {
                 #include <minecraft:globals.glsl>
                 #endif
                 layout(location = 7) in vec4 nucInfo;
-                layout(location = 8) in vec4 nucPos;
+                layout(location = 8) flat in vec3 nucMeta;
                 layout(location = 9) in vec3 nucViewPos;
+                layout(location = 10) in vec3 nucViewNormal;
 
                 float nucHexDist(vec2 p) {
                     p = abs(p);
@@ -339,15 +402,15 @@ public final class NucleationShaderSource {
 
                 vec4 nucFinalize(vec3 rgb, float alpha) {
                     #ifdef ALPHA_CUTOUT
-                    if (alpha < 0.24) {
+                    if (alpha < 0.22) {
                         discard;
                     }
                     return vec4(rgb, 1.0);
                     #else
-                    if (alpha < 0.008) {
+                    if (alpha < 0.01) {
                         discard;
                     }
-                    return vec4(rgb, clamp(alpha, 0.0, 0.98));
+                    return vec4(rgb, clamp(alpha, 0.0, 0.96));
                     #endif
                 }
 
@@ -408,35 +471,34 @@ public final class NucleationShaderSource {
                     vec2 edge = min(uv, 1.0 - uv);
                     float minE = min(edge.x, edge.y);
                     float maxE = max(edge.x, edge.y);
-                    float fw = max(fwidth(minE), 0.008);
+                    float fw = clamp(fwidth(minE), 0.004, 0.025);
 
                     vec2 c = uv - 0.5;
                     float acx = abs(c.x);
                     float acy = abs(c.y);
 
                     if (pinState == 0) {
-                        // Normal probe: sleek anti-aliased corner clamps + live 0..15 vertical signal bar
                         vec3 chCol = nucChannelColor(cid);
-                        float clampW = max(0.048, fw * 1.3);
+                        float clampW = max(0.042, fw * 1.15);
                         float bracket = (1.0 - smoothstep(clampW - fw, clampW + fw, minE))
-                                      * (1.0 - smoothstep(0.24 - fw, 0.27 + fw, maxE));
-                        float hair = (1.0 - smoothstep(0.014, 0.014 + fw * 1.4, minE)) * 0.35;
-                        float halo = (1.0 - smoothstep(0.0, 0.11, minE)) * (1.0 - smoothstep(0.20, 0.34, maxE)) * 0.22;
+                                      * (1.0 - smoothstep(0.24 - fw, 0.26 + fw, maxE));
+                        float hair = (1.0 - smoothstep(0.014, 0.014 + fw * 1.2, minE)) * 0.36;
+                        float halo = exp(-minE / 0.055) * (1.0 - smoothstep(0.18, 0.32, maxE)) * 0.24;
 
-                        // Live analog signal gauge along left & right vertical edges (bottom=0 -> top=15)
+                        // Live analog 0..15 signal gauge along left & right vertical edges
                         float yUp = 1.0 - uv.y;
-                        float inBarZone = (1.0 - smoothstep(0.032, 0.048, edge.x))
+                        float inBarZone = (1.0 - smoothstep(0.028, 0.044, edge.x))
                                         * step(0.12, yUp) * step(yUp, 0.88);
                         float fillH = 0.12 + 0.76 * sigNorm;
-                        float barFill = inBarZone * (1.0 - smoothstep(fillH - 0.02, fillH + 0.02, yUp));
+                        float barFill = inBarZone * (1.0 - smoothstep(fillH - 0.018, fillH + 0.018, yUp));
 
-                        float alpha = clamp(max(max(bracket * 0.92, hair), max(halo, barFill * 0.85)), 0.0, 0.95);
-                        vec3 rgb = mix(chCol * (0.55 + 0.45 * sigNorm), vec3(1.0),
-                                       clamp(bracket * 0.28 * sigNorm + barFill * 0.32, 0.0, 0.55));
+                        float alpha = clamp(max(max(bracket * 0.90, hair), max(halo, barFill * 0.85)), 0.0, 0.94);
+                        vec3 rgb = mix(chCol * (0.58 + 0.42 * sigNorm), vec3(1.0),
+                                       clamp(bracket * 0.26 * sigNorm + barFill * 0.30, 0.0, 0.55));
                         return nucFinalize(rgb, alpha);
                     }
 
-                    // Hardware Breakpoint (1 = ARMED, 2 = HIT): holographic CAD targeting reticle!
+                    // Hardware Breakpoint (1 = ARMED, 2 = HIT): holographic CAD targeting reticle
                     bool isHit = (pinState == 2);
                     vec3 gold  = vec3(1.00, 0.76, 0.16);
                     vec3 coral = vec3(1.00, 0.32, 0.24);
@@ -444,52 +506,45 @@ public final class NucleationShaderSource {
                             ? mix(gold, coral, 0.5 + 0.5 * sin(t * 2.8))
                             : mix(gold, vec3(1.00, 0.90, 0.48), 0.35 + 0.35 * sin(t * 1.1));
 
-                    // 1. Chamfered precision corner locks
-                    float lockW = max(isHit ? 0.058 : 0.046, fw * 1.4);
-                    float lockLen = isHit ? 0.30 : 0.26;
+                    float lockW = max(isHit ? 0.050 : 0.042, fw * 1.25);
+                    float lockLen = isHit ? 0.29 : 0.25;
                     float cornerLock = (1.0 - smoothstep(lockW - fw, lockW + fw, minE))
                                      * (1.0 - smoothstep(lockLen - fw, lockLen + fw, maxE));
-                    float cornerHalo = (1.0 - smoothstep(0.0, 0.13, minE))
-                                     * (1.0 - smoothstep(lockLen - 0.04, lockLen + 0.10, maxE))
-                                     * (isHit ? 0.34 : 0.20);
+                    float cornerHalo = exp(-minE / 0.06)
+                                     * (1.0 - smoothstep(lockLen - 0.03, lockLen + 0.08, maxE))
+                                     * (isHit ? 0.36 : 0.22);
 
-                    // 2. Crisp midpoint crosshair ticks (top/bottom/left/right)
-                    float tickLen = isHit ? 0.16 : 0.12;
-                    float tickW = max(0.018, fw * 1.1);
+                    float tickLen = isHit ? 0.15 : 0.11;
+                    float tickW = max(0.016, fw * 1.0);
                     float hTick = (1.0 - smoothstep(tickW - fw, tickW + fw, acy))
                                 * (1.0 - smoothstep(tickLen - fw, tickLen + fw, edge.x));
                     float vTick = (1.0 - smoothstep(tickW - fw, tickW + fw, acx))
                                 * (1.0 - smoothstep(tickLen - fw, tickLen + fw, edge.y));
                     float ticks = max(hTick, vTick);
 
-                    // 3. Rotating holographic diamond reticle around block center
                     float ang = isHit ? (t * 0.45) : (t * 0.22);
                     float ca = cos(ang), sa = sin(ang);
                     vec2 rc = vec2(c.x * ca - c.y * sa, c.x * sa + c.y * ca);
                     float diam = abs(rc.x) + abs(rc.y);
-                    float targetR = isHit ? 0.29 : (0.25 + 0.015 * sin(t * 1.4));
-                    float ringW = max(0.018, fw * 1.2);
+                    float targetR = isHit ? 0.28 : (0.24 + 0.014 * sin(t * 1.4));
+                    float ringW = max(0.016, fw * 1.1);
                     float reticle = 1.0 - smoothstep(ringW * 0.5, ringW * 1.5, abs(diam - targetR));
-                    float reticleGlow = (1.0 - smoothstep(0.0, 0.08, abs(diam - targetR))) * (isHit ? 0.28 : 0.14);
+                    float reticleGlow = exp(-abs(diam - targetR) / 0.045) * (isHit ? 0.28 : 0.14);
 
-                    // 4. On HIT: expanding diamond shockwave + soft glass veil so halted block pops cleanly
                     float shock = 0.0;
-                    float veil = 0.0;
+                    float veil = isHit ? (0.10 + 0.04 * sin(t * 2.8)) : 0.03;
                     if (isHit) {
                         float phase = fract(t * 0.55);
                         float waveR = mix(0.14, 0.72, phase);
                         float d0 = acx + acy;
-                        shock = (1.0 - smoothstep(0.015, 0.065, abs(d0 - waveR))) * (1.0 - phase) * 0.72;
-                        veil = 0.11 + 0.05 * sin(t * 2.8);
-                    } else {
-                        veil = 0.035;
+                        shock = (1.0 - smoothstep(0.014, 0.055, abs(d0 - waveR))) * (1.0 - phase) * 0.72;
                     }
 
-                    float lineMask = max(max(cornerLock, ticks * 0.88), reticle * (isHit ? 0.92 : 0.74));
+                    float lineMask = max(max(cornerLock, ticks * 0.88), reticle * (isHit ? 0.92 : 0.76));
                     float glowMask = max(max(cornerHalo, reticleGlow), max(shock, veil));
-                    float alpha = clamp(max(lineMask * 0.94, glowMask), 0.0, 0.96);
+                    float alpha = clamp(max(lineMask * 0.92, glowMask), 0.0, 0.94);
 
-                    vec3 rgb = mix(coreCol, vec3(1.0), clamp(lineMask * 0.36 + shock * 0.45, 0.0, 0.70));
+                    vec3 rgb = mix(coreCol, vec3(1.0), clamp(lineMask * 0.34 + shock * 0.45, 0.0, 0.68));
                     return nucFinalize(rgb, alpha);
                 }
 
@@ -524,12 +579,12 @@ public final class NucleationShaderSource {
                     vec2 edge = min(uv, 1.0 - uv);
                     float minE = min(edge.x, edge.y);
                     float maxE = max(edge.x, edge.y);
-                    float fw = max(fwidth(minE), 0.01);
+                    float fw = clamp(fwidth(minE), 0.006, 0.03);
                     float t = GameTime * 1200.0;
 
-                    float edgeW = max(0.036 + 0.036 * lvl, fw * 1.2);
+                    float edgeW = max(0.036 + 0.032 * lvl, fw * 1.15);
                     float border = 1.0 - smoothstep(edgeW - fw, edgeW + fw, minE);
-                    float bracket = (1.0 - smoothstep(0.055, 0.095 + 0.03 * lvl, minE)) * step(maxE, 0.32);
+                    float bracket = (1.0 - smoothstep(0.052, 0.090 + 0.025 * lvl, minE)) * step(maxE, 0.32);
 
                     float scan = 0.5 + 0.5 * sin(((mode == 0) ? (uv.x + uv.y) : (uv.x - uv.y)) * 18.0 - t * (mode == 0 ? 1.8 : 0.7));
                     float glassFill = (0.12 + 0.24 * lvl + 0.12 * scan * lvl) * smoothstep(0.10, 0.90, lvl);
@@ -545,6 +600,11 @@ public final class NucleationShaderSource {
                 }
 
                 vec4 nucShadeField() {
+                    // Eliminate 100% of double-sided coplanar Z-fighting (works whether GL_CULL_FACE is on or off!)
+                    if (!gl_FrontFacing) {
+                        discard;
+                    }
+
                     int style = int(nucInfo.x + 0.5);
                     int state = int(nucInfo.y + 0.5);
                     vec2 uv = nucInfo.zw;
@@ -552,41 +612,34 @@ public final class NucleationShaderSource {
                     if (style == 9)  return nucShadePin(state, uv);
                     if (style == 8)  return nucShadeVoxel(state, uv);
 
-                    float boost = clamp(nucPos.w, 0.0, 1.0);
+                    // Exact CPU-supplied physical block dimensions (ZERO dFdx/dFdy determinant jitter!)
+                    vec2 faceBlocks = max(nucMeta.xy, vec2(1.0));
+                    float boost = clamp(nucMeta.z, 0.0, 1.0);
 
-                    // Reconstruct physical block dimensions & view-space surface normal via derivatives
-                    vec2 duvX = dFdx(uv);
-                    vec2 duvY = dFdy(uv);
-                    vec3 dpX = dFdx(nucPos.xyz);
-                    vec3 dpY = dFdy(nucPos.xyz);
-                    float det = duvX.x * duvY.y - duvX.y * duvY.x;
-                    vec2 faceBlocks = vec2(8.0);
-                    if (abs(det) > 1e-8) {
-                        vec3 dPdu = (dpX * duvY.y - dpY * duvX.y) / det;
-                        vec3 dPdv = (dpY * duvX.x - dpX * duvY.x) / det;
-                        faceBlocks = clamp(vec2(length(dPdu), length(dPdv)), vec2(1.0), vec2(512.0));
-                    }
-
-                    // View-space Fresnel factor: 0 when looking straight through, 1 at grazing angles!
-                    vec3 vdpX = dFdx(nucViewPos);
-                    vec3 vdpY = dFdy(nucViewPos);
-                    vec3 nView = cross(vdpX, vdpY);
-                    float nLen = length(nView);
-                    float ndotv = (nLen > 1e-7) ? abs(dot(nView / nLen, normalize(-nucViewPos))) : 0.7;
-                    float fresnel = pow(clamp(1.0 - ndotv, 0.0, 1.0), 2.4);
+                    // Exact smooth vertex-normal Fresnel (zero 2x2 quad derivative noise!)
+                    float nLen = length(nucViewNormal);
+                    float vLen = length(nucViewPos);
+                    float ndotv = (nLen > 1e-6 && vLen > 1e-6)
+                            ? abs(dot(nucViewNormal / nLen, -nucViewPos / vLen))
+                            : 0.7;
+                    float fresnel = pow(clamp(1.0 - ndotv, 0.0, 1.0), 2.2);
 
                     vec2 bPos = uv * faceBlocks;
                     vec2 bEdge = min(bPos, faceBlocks - bPos);
                     float minEdge = min(bEdge.x, bEdge.y);
                     float maxEdge = max(bEdge.x, bEdge.y);
                     float cornerDist = length(bEdge);
-                    float fw = clamp(fwidth(minEdge), 0.008, 0.14);
+                    float minFaceDim = min(faceBlocks.x, faceBlocks.y);
+
+                    // Smooth, tightly clamped screen-space pixel width for clean anti-aliasing without bloat
+                    float fw = clamp(min(fwidth(bPos.x), fwidth(bPos.y)), 0.004, 0.032);
+                    float edgeFw = clamp(fwidth(minEdge), 0.004, 0.038);
 
                     float t = GameTime * 1200.0;
 
-                    // Rich semantic state palette
+                    // Semantic simulation state palette
                     vec3 primary = vec3(1.00, 0.68, 0.16); // 0 Live (warm amber)
-                    vec3 accent  = vec3(1.00, 0.92, 0.56);
+                    vec3 accent  = vec3(1.00, 0.93, 0.60);
                     float flowSpeed = 1.6;
                     if (state == 1) {                      // 1 Fast (electric violet -> cyan)
                         primary = vec3(0.72, 0.34, 1.00);
@@ -594,19 +647,19 @@ public final class NucleationShaderSource {
                         flowSpeed = 2.8;
                     } else if (state == 2) {               // 2 Turbo JIT (crisp cyan -> white-ice)
                         primary = vec3(0.14, 0.92, 1.00);
-                        accent  = vec3(0.78, 0.99, 1.00);
+                        accent  = vec3(0.80, 0.99, 1.00);
                         flowSpeed = 4.2;
-                    } else if (state == 3) {               // 3 Warping (luminous emerald -> neon mint)
+                    } else if (state == 3) {               // 3 Warping (luminous emerald)
                         primary = vec3(0.14, 1.00, 0.62);
-                        accent  = vec3(0.75, 1.00, 0.92);
+                        accent  = vec3(0.76, 1.00, 0.92);
                         flowSpeed = 8.5;
                     } else if (state == 4) {               // 4 Paused (crimson-coral, stationary)
                         primary = vec3(1.00, 0.28, 0.36);
-                        accent  = vec3(1.00, 0.66, 0.70);
+                        accent  = vec3(1.00, 0.68, 0.72);
                         flowSpeed = 0.0;
                     } else if (state == 5) {               // 5 Slow-Mo (tranquil glacial blue)
                         primary = vec3(0.28, 0.82, 1.00);
-                        accent  = vec3(0.76, 0.97, 1.00);
+                        accent  = vec3(0.78, 0.97, 1.00);
                         flowSpeed = 0.55;
                     } else if (state == 6) {               // 6 Breakpoint Hit (amber <-> coral alert)
                         float alt = 0.5 + 0.5 * sin(t * 2.4);
@@ -615,95 +668,98 @@ public final class NucleationShaderSource {
                         flowSpeed = 0.0;
                     }
 
-                    // 1. Distance-stable anti-aliased hairline core + soft translucent outer bloom halo
-                    float coreW = max(0.032 + boost * 0.018, fw * 1.15);
-                    float coreLine = 1.0 - smoothstep(coreW - fw * 0.65, coreW + fw * 0.65, minEdge);
-                    float edgeHalo = exp(-minEdge / max(0.13 + boost * 0.06, fw * 2.8)) * (0.28 + boost * 0.16);
+                    // 1. Sleek, uniform hairline wireframe core + soft translucent bloom halo
+                    float coreW = max(0.026 + boost * 0.012, edgeFw * 0.95);
+                    float coreLine = 1.0 - smoothstep(coreW - edgeFw * 0.55, coreW + edgeFw * 0.55, minEdge);
+                    float edgeHalo = exp(-minEdge / max(0.11 + boost * 0.05, edgeFw * 2.4)) * (0.22 + boost * 0.14);
 
-                    // 2. Chamfered CAD corner L-brackets + tiny corner glow veil (never obscures center!)
-                    float bracketLen = min(1.35, min(faceBlocks.x, faceBlocks.y) * 0.32);
-                    float brkW = max(0.072 + boost * 0.025, fw * 1.55);
-                    float bracket = (1.0 - smoothstep(brkW - fw * 0.7, brkW + fw * 0.7, minEdge))
-                                  * (1.0 - smoothstep(bracketLen - fw, bracketLen + fw, maxEdge));
-                    // Subtle diagonal notch accent on paused/breakpoint-hit corners
+                    // 2. Harmonious corner L-brackets (smoothly proportioned so 1-block-tall regions never pinch!)
+                    float bracketLen = min(1.25, minFaceDim * 0.34);
+                    float brkExtra = smoothstep(1.5, 4.0, minFaceDim) * 0.022;
+                    float brkW = max(0.036 + brkExtra + boost * 0.014, edgeFw * 1.15);
+                    float bracket = (1.0 - smoothstep(brkW - edgeFw * 0.55, brkW + edgeFw * 0.55, minEdge))
+                                  * (1.0 - smoothstep(bracketLen - edgeFw, bracketLen + edgeFw, maxEdge));
                     if (state == 4 || state == 6) {
-                        float hatch = 0.65 + 0.35 * step(0.45, fract((bPos.x + bPos.y) * 3.5));
+                        float hatch = 0.68 + 0.32 * step(0.45, fract((bPos.x + bPos.y) * 3.5));
                         bracket *= hatch;
                     }
-                    float cornerVeil = (1.0 - smoothstep(0.15, min(1.4, bracketLen * 1.1), cornerDist))
-                                     * (0.12 + 0.16 * fresnel + boost * 0.14);
+                    // Crisp glowing specular nodes right at the 8 corners of the box
+                    float cornerNode = 1.0 - smoothstep(0.045, 0.095 + edgeFw, cornerDist);
+                    float cornerVeil = (1.0 - smoothstep(0.12, min(1.1, bracketLen * 1.05), cornerDist))
+                                     * (0.08 + 0.12 * fresnel + boost * 0.12);
 
-                    // 3. Precision 4-block architectural ruler ticks along edges (tiny 0.16-block inward ticks)
+                    // 3. Precision 4-block architectural ruler ticks (only on edges >= 4 blocks long!)
                     float edgeCoord = (bEdge.x < bEdge.y) ? bPos.y : bPos.x;
+                    float edgeLen = (bEdge.x < bEdge.y) ? faceBlocks.y : faceBlocks.x;
                     float tickDist = abs(fract(edgeCoord * 0.25 + 0.5) - 0.5) * 4.0;
-                    float tickFw = max(fw, 0.015);
-                    float rulerTick = (1.0 - smoothstep(0.024, 0.024 + tickFw, tickDist))
-                                    * (1.0 - smoothstep(0.14, 0.20, minEdge))
-                                    * step(bracketLen, maxEdge) * 0.52;
+                    float rulerTick = step(4.0, edgeLen)
+                                    * (1.0 - smoothstep(0.020, 0.020 + fw * 1.2, tickDist))
+                                    * (1.0 - smoothstep(0.13, 0.19, minEdge))
+                                    * step(bracketLen, maxEdge) * 0.46;
 
-                    // 4. Dual traveling energy packets gliding smoothly along the 12 wireframe edges
+                    // 4. Dual traveling energy packets gliding smoothly along all 12 wireframe edges
                     float perimeterCoord = bPos.x + bPos.y;
                     float p1 = fract(perimeterCoord * 0.085 - t * flowSpeed * 0.075);
                     float p2 = fract(perimeterCoord * 0.085 + t * flowSpeed * 0.055 + 0.5);
                     float packet1 = smoothstep(0.84, 0.985, p1) * (1.0 - smoothstep(0.985, 1.0, p1));
                     float packet2 = smoothstep(0.88, 0.99, p2) * (1.0 - smoothstep(0.99, 1.0, p2)) * 0.65;
                     float edgePacket = (flowSpeed > 0.01 ? max(packet1, packet2) : 0.0)
-                                     * max(coreLine, edgeHalo * 2.2);
+                                     * max(coreLine, edgeHalo * 2.0);
 
                     // 5. Style composition
                     float alpha = 0.0;
                     float accentMix = 0.0;
 
                     if (style == 1) {
-                        // Field: full holographic containment showcase — Fresnel hex membrane + sleek frame!
-                        float hexEdge = 1.0 - smoothstep(0.018, 0.052 + fw * 0.4, nucHexGrid(bPos * 1.15));
-                        float cornerHex = (1.0 - smoothstep(0.5, 2.8, cornerDist)) * 0.34;
-                        float fresnelHex = hexEdge * (0.045 + 0.40 * fresnel + cornerHex);
-                        float glassMembrane = 0.02 + 0.14 * fresnel;
-                        float scanBand = smoothstep(0.92, 0.985, fract(bPos.y * 0.08 - t * max(0.3, flowSpeed) * 0.04))
-                                       * (1.0 - smoothstep(0.985, 1.0, fract(bPos.y * 0.08 - t * max(0.3, flowSpeed) * 0.04)))
-                                       * (0.10 + 0.28 * fresnel);
+                        // Field: full holographic containment showcase — Fresnel hex membrane + sleek frame
+                        float hexEdge = 1.0 - smoothstep(0.018, 0.048 + fw * 0.6, nucHexGrid(bPos * 1.15));
+                        float cornerHex = (1.0 - smoothstep(0.4, 2.5, cornerDist)) * 0.28;
+                        float fresnelHex = hexEdge * (0.04 + 0.36 * fresnel + cornerHex);
+                        float glassMembrane = 0.015 + 0.12 * fresnel;
+                        float scanP = fract(bPos.y * 0.08 - t * max(0.3, flowSpeed) * 0.04);
+                        float scanBand = smoothstep(0.92, 0.985, scanP) * (1.0 - smoothstep(0.985, 1.0, scanP))
+                                       * (0.08 + 0.24 * fresnel);
 
-                        float frameA = max(max(coreLine * 0.90, bracket * 0.96), max(edgeHalo, rulerTick));
+                        float frameA = max(max(coreLine * 0.88, bracket * 0.95), max(edgeHalo, max(rulerTick, cornerNode)));
                         alpha = max(frameA, max(fresnelHex + glassMembrane, scanBand));
-                        accentMix = clamp(bracket * 0.42 + edgePacket * 0.85 + scanBand * 1.6 + fresnel * 0.30, 0.0, 1.0);
+                        accentMix = clamp(bracket * 0.35 + cornerNode * 0.75 + edgePacket * 0.85 + scanBand * 1.5, 0.0, 1.0);
                     } else if (style == 2) {
-                        // Frame (default): ultra-clean CAD containment cage — crystal-clear interior!
-                        float frameA = max(max(coreLine * 0.86, bracket * 0.95), max(edgeHalo, max(rulerTick, cornerVeil)));
-                        alpha = max(frameA, edgePacket * 0.95);
-                        accentMix = clamp(bracket * 0.38 + edgePacket * 0.90 + boost * 0.45, 0.0, 1.0);
+                        // Frame (default): razor-clean CAD containment cage — crystal-clear interior
+                        float frameA = max(max(coreLine * 0.84, bracket * 0.94),
+                                           max(max(edgeHalo, rulerTick), max(cornerVeil, cornerNode)));
+                        alpha = max(frameA, edgePacket * 0.92);
+                        accentMix = clamp(bracket * 0.32 + cornerNode * 0.70 + edgePacket * 0.88 + boost * 0.40, 0.0, 1.0);
                     } else if (style == 3) {
-                        // Grid: crisp anti-aliased translucent 1-block & 4-block architectural blueprint grid
+                        // Grid: crisp anti-aliased translucent 1-block & 4-block blueprint grid
                         vec2 g1 = abs(fract(bPos + 0.5) - 0.5);
                         float g1Dist = min(g1.x, g1.y);
-                        float fine = (1.0 - smoothstep(0.014, 0.014 + fw * 1.3, g1Dist)) * (0.14 + 0.12 * fresnel);
+                        float fine = (1.0 - smoothstep(0.012, 0.012 + fw * 1.2, g1Dist)) * (0.14 + 0.12 * fresnel);
                         vec2 g4 = abs(fract(bPos * 0.25 + 0.5) - 0.5) * 4.0;
                         float g4Dist = min(g4.x, g4.y);
-                        float major = (1.0 - smoothstep(0.022, 0.022 + fw * 1.4, g4Dist)) * (0.34 + 0.20 * fresnel);
-                        float frameA = max(max(coreLine * 0.88, bracket * 0.95), edgeHalo);
+                        float major = (1.0 - smoothstep(0.020, 0.020 + fw * 1.3, g4Dist)) * (0.34 + 0.18 * fresnel);
+                        float frameA = max(max(coreLine * 0.86, bracket * 0.94), max(edgeHalo, cornerNode));
                         alpha = max(frameA, max(fine, major));
-                        accentMix = clamp(bracket * 0.40 + major * 0.45 + edgePacket * 0.80, 0.0, 1.0);
+                        accentMix = clamp(bracket * 0.35 + cornerNode * 0.65 + major * 0.42 + edgePacket * 0.80, 0.0, 1.0);
                     } else if (style == 4) {
-                        // Corners: ultra-minimal chamfered L-brackets + gentle corner glow only
-                        alpha = max(bracket * 0.94, cornerVeil * 0.9);
-                        accentMix = clamp(0.35 + edgePacket * 0.80 + boost * 0.45, 0.0, 1.0);
+                        // Corners: ultra-minimal chamfered L-brackets + subtle corner glow only
+                        alpha = max(max(bracket * 0.92, cornerNode), cornerVeil * 0.85);
+                        accentMix = clamp(0.30 + cornerNode * 0.70 + edgePacket * 0.80 + boost * 0.40, 0.0, 1.0);
                     } else if (style == 5 || style == 6) {
-                        // Wavefront / Heatmap outer cage: subtle frame so interior glowing voxels own the stage
-                        alpha = max(max(coreLine * 0.52, bracket * 0.82), edgeHalo * 0.55);
-                        accentMix = bracket * 0.35;
+                        // Wavefront / Heatmap outer cage: subtle frame so interior glowing voxels stand out
+                        alpha = max(max(coreLine * 0.48, bracket * 0.78), edgeHalo * 0.45);
+                        accentMix = bracket * 0.30;
                     } else {
                         // Activity sub-box (style 7): smooth animated dashed outline
                         float dash = smoothstep(0.35, 0.50, fract((bPos.x + bPos.y) * 0.55 - t * 0.28));
                         float thinEdge = coreLine * dash * 0.78;
-                        alpha = max(bracket * 0.82, max(thinEdge, edgeHalo * 0.5));
+                        alpha = max(bracket * 0.80, max(thinEdge, edgeHalo * 0.45));
                         accentMix = 0.45;
                     }
 
-                    // Gentle ambient breathing + edit-ack flare
                     float breath = (flowSpeed > 0.01)
-                            ? (0.93 + 0.07 * sin(t * max(0.4, flowSpeed * 0.45) + perimeterCoord * 0.18))
+                            ? (0.94 + 0.06 * sin(t * max(0.4, flowSpeed * 0.45) + perimeterCoord * 0.18))
                             : 1.0;
-                    vec3 hotAccent = mix(accent, vec3(1.0), clamp(edgePacket * 0.55 + boost * 0.45, 0.0, 0.85));
+                    vec3 hotAccent = mix(accent, vec3(1.0), clamp(cornerNode * 0.55 + edgePacket * 0.50 + boost * 0.45, 0.0, 0.85));
                     vec3 rgb = mix(primary, hotAccent, accentMix) * breath;
                     return nucFinalize(rgb, alpha);
                 }
@@ -747,13 +803,18 @@ public final class NucleationShaderSource {
                 out vec4 overlayColor;
                 out vec2 texCoord0;
                 out vec4 nucInfo;
-                out vec4 nucPos;
-                out vec3 nucViewPos;
+                flat out vec3 nucMeta;
+
+                float nucDecodeSpan6(int code) {
+                    if (code < 32) return float(code + 1);
+                    if (code < 48) return float(34 + (code - 32) * 2);
+                    if (code < 56) return float(72 + (code - 48) * 8);
+                    return float(160 + (code - 56) * 32);
+                }
 
                 void main() {
                     nucInfo = vec4(0.0);
-                    nucPos = vec4(Position, 0.0);
-                    nucViewPos = (ModelViewMat * vec4(Position, 1.0)).xyz;
+                    nucMeta = vec3(8.0, 8.0, 0.0);
                     if (UV2.x == 240 && UV2.y == 208) {
                         ivec3 bytes = ivec3(round(Color.rgb * 255.0));
                         int corner = gl_VertexID & 3;
@@ -766,12 +827,12 @@ public final class NucleationShaderSource {
                             nucInfo = vec4(8.0, float((bytes.g << 8) | bytes.b), uv);
                         } else {
                             int tag = (bytes.r << 16) | (bytes.g << 8) | bytes.b;
-                            if ((tag & 0xff8000) == 0xf88000) {
-                                int style = (tag >> 11) & 7;
-                                int state = (tag >> 7) & 7;
-                                float boost = float((tag >> 3) & 15) / 15.0;
-                                nucInfo = vec4(float(style), float(state), uv);
-                                nucPos = vec4(Position, boost);
+                            if ((tag & 0xf00000) == 0xe00000) {
+                                nucInfo = vec4(float((tag >> 17) & 7), float((tag >> 14) & 7), uv);
+                                nucMeta = vec3(nucDecodeSpan6((tag >> 6) & 63), nucDecodeSpan6(tag & 63), float((tag >> 12) & 3) / 3.0);
+                            } else if ((tag & 0xff8000) == 0xf88000) {
+                                nucInfo = vec4(float((tag >> 11) & 7), float((tag >> 7) & 7), uv);
+                                nucMeta = vec3(12.0, 12.0, float((tag >> 3) & 15) / 15.0);
                             }
                         }
                     }
@@ -802,8 +863,7 @@ public final class NucleationShaderSource {
                 in vec4 overlayColor;
                 in vec2 texCoord0;
                 in vec4 nucInfo;
-                in vec4 nucPos;
-                in vec3 nucViewPos;
+                flat in vec3 nucMeta;
 
                 out vec4 fragColor;
 
@@ -836,7 +896,6 @@ public final class NucleationShaderSource {
                     vec2 edge = min(uv, 1.0 - uv);
                     float minE = min(edge.x, edge.y);
                     float maxE = max(edge.x, edge.y);
-                    float fw = max(fwidth(minE), 0.008);
                     if (pinState == 0) {
                         vec3 chCol = nucChannelColor(cid);
                         float bracket = (1.0 - smoothstep(0.04, 0.06, minE)) * step(maxE, 0.27);
@@ -858,17 +917,21 @@ public final class NucleationShaderSource {
                 }
 
                 vec4 nucShadeField() {
+                    if (!gl_FrontFacing) discard;
                     int style = int(nucInfo.x + 0.5);
                     int state = int(nucInfo.y + 0.5);
                     vec2 uv = nucInfo.zw;
                     if (style == 9) return nucShadePin(state, uv);
-                    vec2 edge = min(uv, 1.0 - uv);
-                    float minE = min(edge.x, edge.y);
-                    float maxE = max(edge.x, edge.y);
-                    float fw = max(fwidth(minE), 0.005);
-                    float border = 1.0 - smoothstep(max(0.008, fw), max(0.018, fw * 2.0), minE);
-                    float bracket = (1.0 - smoothstep(0.014, 0.028, minE)) * step(maxE, 0.16);
-                    float alpha = (style == 4) ? bracket * 0.92 : max(border * 0.84, bracket * 0.95);
+                    vec2 faceBlocks = max(nucMeta.xy, vec2(1.0));
+                    vec2 bPos = uv * faceBlocks;
+                    vec2 bEdge = min(bPos, faceBlocks - bPos);
+                    float minEdge = min(bEdge.x, bEdge.y);
+                    float maxEdge = max(bEdge.x, bEdge.y);
+                    float edgeFw = clamp(fwidth(minEdge), 0.005, 0.04);
+                    float border = 1.0 - smoothstep(0.024 - edgeFw * 0.5, 0.028 + edgeFw * 0.5, minEdge);
+                    float brkLen = min(1.2, min(faceBlocks.x, faceBlocks.y) * 0.34);
+                    float bracket = (1.0 - smoothstep(0.036, 0.046 + edgeFw, minEdge)) * step(maxEdge, brkLen);
+                    float alpha = (style == 4) ? bracket * 0.92 : max(border * 0.84, bracket * 0.94);
                     if (alpha < 0.02) discard;
                     vec3 primary = vec3(1.00, 0.68, 0.16);
                     if (state == 1) primary = vec3(0.72, 0.34, 1.00);

@@ -199,7 +199,8 @@ final class SpigotShaderOverlay {
             if (entity != null) {
                 if (encoded != lastEncodedColor) {
                     lastEncodedColor = encoded;
-                    entity.setItemStack(buildShaderItem(encoded));
+                    entity.setItemStack(buildBoxShaderItem(style, stateCode, intensity,
+                            box.spanX(), box.spanY(), box.spanZ()));
                 }
                 if (scanViewers) {
                     syncViewers(world, entity, viewers);
@@ -468,7 +469,7 @@ final class SpigotShaderOverlay {
                 world,
                 box.minX(), box.minY(), box.minZ(),
                 box.spanX(), box.spanY(), box.spanZ(),
-                0.04f
+                0.016f
         );
     }
 
@@ -478,7 +479,7 @@ final class SpigotShaderOverlay {
             int spanX, int spanY, int spanZ,
             float inflate
     ) {
-        Location loc = new Location(world, minX + spanX * 0.5, minY + spanY * 0.5, minZ + spanZ * 0.5);
+        Location loc = new Location(world, minX + spanX * 0.5, minY + spanY * 0.5 + 0.008, minZ + spanZ * 0.5);
         return world.spawn(loc, ItemDisplay.class, d -> {
             d.setPersistent(false);
             d.setVisibleByDefault(false);
@@ -487,7 +488,7 @@ final class SpigotShaderOverlay {
             d.setTransformation(new Transformation(
                     new Vector3f(0.0f, 0.0f, 0.0f),
                     new Quaternionf(),
-                    new Vector3f(spanX + inflate, spanY + inflate, spanZ + inflate),
+                    new Vector3f(spanX + inflate, spanY + 0.004f, spanZ + inflate),
                     new Quaternionf()
             ));
             d.setViewRange(8.0f);
@@ -498,13 +499,32 @@ final class SpigotShaderOverlay {
         });
     }
 
+    static ItemStack buildBoxShaderItem(int style, int state, int boost, int spanX, int spanY, int spanZ) {
+        ItemStack stack = new ItemStack(Material.PAPER);
+        ItemMeta meta = stack.getItemMeta();
+        if (meta != null) {
+            meta.setItemModel(MODEL_ID);
+            CustomModelDataComponent cmd = meta.getCustomModelDataComponent();
+            List<Integer> raw = NucleationShaderSource.encodeBoxColors(style, state, boost, spanX, spanY, spanZ);
+            cmd.setColors(List.of(
+                    Color.fromRGB(raw.get(0) & 0xFFFFFF),
+                    Color.fromRGB(raw.get(1) & 0xFFFFFF),
+                    Color.fromRGB(raw.get(2) & 0xFFFFFF)
+            ));
+            meta.setCustomModelDataComponent(cmd);
+            stack.setItemMeta(meta);
+        }
+        return stack;
+    }
+
     static ItemStack buildShaderItem(int encodedColor) {
         ItemStack stack = new ItemStack(Material.PAPER);
         ItemMeta meta = stack.getItemMeta();
         if (meta != null) {
             meta.setItemModel(MODEL_ID);
             CustomModelDataComponent cmd = meta.getCustomModelDataComponent();
-            cmd.setColors(List.of(Color.fromRGB(encodedColor & 0xFFFFFF)));
+            Color c = Color.fromRGB(encodedColor & 0xFFFFFF);
+            cmd.setColors(List.of(c, c, c));
             meta.setCustomModelDataComponent(cmd);
             stack.setItemMeta(meta);
         }
