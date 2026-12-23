@@ -506,11 +506,11 @@ final class SpigotShaderOverlay {
             meta.setItemModel(MODEL_ID);
             CustomModelDataComponent cmd = meta.getCustomModelDataComponent();
             List<Integer> raw = NucleationShaderSource.encodeBoxColors(style, state, boost, spanX, spanY, spanZ);
-            cmd.setColors(List.of(
-                    Color.fromRGB(raw.get(0) & 0xFFFFFF),
-                    Color.fromRGB(raw.get(1) & 0xFFFFFF),
-                    Color.fromRGB(raw.get(2) & 0xFFFFFF)
-            ));
+            java.util.List<Color> colors = new java.util.ArrayList<>(raw.size());
+            for (int rgb : raw) {
+                colors.add(Color.fromRGB(rgb & 0xFFFFFF));
+            }
+            cmd.setColors(colors);
             meta.setCustomModelDataComponent(cmd);
             stack.setItemMeta(meta);
         }
