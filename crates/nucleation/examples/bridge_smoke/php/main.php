@@ -1,6 +1,6 @@
 <?php
 // End-to-end smoke test for the generated PHP bindings (same coverage as ../c).
-require __DIR__ . '/../../../bindings/php/index.php';
+require __DIR__ . '/../../../../../bindings/php/index.php';
 
 use Stencil\Autostack;
 use Stencil\AnimationEffect;
@@ -22,7 +22,7 @@ use Stencil\VoxelPipeline;
 $lib = getenv('NUCLEATION_LIBRARY_PATH');
 if ($lib === false) {
     $ext = PHP_OS_FAMILY === 'Darwin' ? 'dylib' : 'so';
-    $lib = __DIR__ . "/../../../target/release/libnucleation.$ext";
+    $lib = __DIR__ . "/../../../../../target/release/libnucleation.$ext";
 }
 Lib::init($lib);
 

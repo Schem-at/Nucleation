@@ -12,7 +12,7 @@ import {
   SchematicBuilder,
   SchematicRegions,
   VoxelPipeline,
-} from "../../../bindings/js/index.mjs";
+} from "../../../../../bindings/js/index.mjs";
 
 function expect(cond, what) {
   if (!cond) throw new Error(`FAILED: ${what}`);

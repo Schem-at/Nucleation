@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
-ROOT="../../.."
+ROOT="../../../../.."
 
 cargo build --release --lib --features bridge-full --manifest-path "$ROOT/Cargo.toml"
 BIN="$(mktemp -d)/bridge_smoke_cpp"

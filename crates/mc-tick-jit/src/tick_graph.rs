@@ -2687,28 +2687,26 @@ impl TickGraph {
                             }
                         }
                     }
-                    KIND_EXT => {
-                        if ((m >> 3) & 7) == EXT_OBSERVER {
-                            let powered = (unsafe { *self.state.get_unchecked(idx) } & 15) != 0;
-                            if powered {
-                                unsafe {
-                                    *self.state.get_unchecked_mut(idx) = 0;
-                                }
-                                self.total_updates += 1;
-                                self.notify_fanout_const::<false>(id);
-                            } else {
-                                unsafe {
-                                    *self.state.get_unchecked_mut(idx) = 15;
-                                }
-                                self.total_updates += 1;
-                                // Match vanilla `ObserverBlock.tick`: notify watching observers
-                                // BEFORE scheduling own turn-off so a 2-observer clock preserves
-                                // exact sub-tick scheduling order, then notify front redstone.
-                                self.notify_observer_watchers(id);
-                                let slot = ((self.tick + 2) as usize) & WHEEL_MASK;
-                                self.schedule_slot_const::<PRIO_NORMAL>(id, slot);
-                                self.notify_non_observer_fanout::<true>(id);
+                    KIND_EXT if ((m >> 3) & 7) == EXT_OBSERVER => {
+                        let powered = (unsafe { *self.state.get_unchecked(idx) } & 15) != 0;
+                        if powered {
+                            unsafe {
+                                *self.state.get_unchecked_mut(idx) = 0;
                             }
+                            self.total_updates += 1;
+                            self.notify_fanout_const::<false>(id);
+                        } else {
+                            unsafe {
+                                *self.state.get_unchecked_mut(idx) = 15;
+                            }
+                            self.total_updates += 1;
+                            // Match vanilla `ObserverBlock.tick`: notify watching observers
+                            // BEFORE scheduling own turn-off so a 2-observer clock preserves
+                            // exact sub-tick scheduling order, then notify front redstone.
+                            self.notify_observer_watchers(id);
+                            let slot = ((self.tick + 2) as usize) & WHEEL_MASK;
+                            self.schedule_slot_const::<PRIO_NORMAL>(id, slot);
+                            self.notify_non_observer_fanout::<true>(id);
                         }
                     }
                     _ => {}

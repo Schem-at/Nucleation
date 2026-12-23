@@ -385,7 +385,7 @@ fn main() {
     );
     fixture(small, "55 3x3", Pos::new(9, 2, 19), 200, samples);
     let large = build(
-        include_str!("../crates/mc-tick/tests/corpus/structures/door_6x6_inworld.snbt"),
+        include_str!("../../mc-tick/tests/corpus/structures/door_6x6_inworld.snbt"),
         Pos::new(15, -64, 0),
         None,
     );

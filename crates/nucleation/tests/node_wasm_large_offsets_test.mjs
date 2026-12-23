@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import * as rt from '../bindings/js/diplomat-runtime.mjs';
+import * as rt from '../../../bindings/js/diplomat-runtime.mjs';
 
 // A real wasm32 buffer with only a few touched pages. Returning signed i32
 // addresses reproduces the failure without allocating a multi-million-block scan.

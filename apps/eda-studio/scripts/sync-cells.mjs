@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const app = path.join(here, "..");
-const src = path.join(app, "..", "..", "computational_schematics", "enhanced");
+const src = path.join(app, "..", "..", "research", "computational-schematics", "enhanced");
 const out = path.join(app, "public", "cells");
 
 rmSync(out, { recursive: true, force: true });

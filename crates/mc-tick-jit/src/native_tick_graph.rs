@@ -617,24 +617,22 @@ impl NativeHost {
                     self.notify_fanout_generic(ctx, id, next_on);
                 }
             }
-            KIND_EXT => {
-                if ((m >> 3) & 7) == EXT_OBSERVER {
-                    let powered = (unsafe { *self.graph.state.get_unchecked(idx) } & 15) != 0;
-                    if powered {
-                        unsafe {
-                            *self.graph.state.get_unchecked_mut(idx) = 0;
-                        }
-                        ctx.total_updates += 1;
-                        self.notify_fanout_generic(ctx, id, false);
-                    } else {
-                        unsafe {
-                            *self.graph.state.get_unchecked_mut(idx) = 15;
-                        }
-                        ctx.total_updates += 1;
-                        self.notify_observer_watchers_generic(ctx, id);
-                        self.schedule_flat(ctx, id, 2, PRIO_NORMAL);
-                        self.notify_fanout_generic_ext(ctx, id, true, false);
+            KIND_EXT if ((m >> 3) & 7) == EXT_OBSERVER => {
+                let powered = (unsafe { *self.graph.state.get_unchecked(idx) } & 15) != 0;
+                if powered {
+                    unsafe {
+                        *self.graph.state.get_unchecked_mut(idx) = 0;
                     }
+                    ctx.total_updates += 1;
+                    self.notify_fanout_generic(ctx, id, false);
+                } else {
+                    unsafe {
+                        *self.graph.state.get_unchecked_mut(idx) = 15;
+                    }
+                    ctx.total_updates += 1;
+                    self.notify_observer_watchers_generic(ctx, id);
+                    self.schedule_flat(ctx, id, 2, PRIO_NORMAL);
+                    self.notify_fanout_generic_ext(ctx, id, true, false);
                 }
             }
             _ => {}

@@ -29,7 +29,7 @@ kineglyph:
   theme: theme/kineglyph.mjs
   width: 960
 snippets:
-  roots: [".", ".."]        # ".." because --8<-- paths are repo-root relative (examples/…)
+  roots: [".", "..", "../crates/nucleation"]        # ".." and "../crates/nucleation" for repo/crate-relative --8<-- snippets
 
 # ---------------------------------------------------------------------------
 # nav

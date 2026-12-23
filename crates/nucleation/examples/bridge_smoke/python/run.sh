@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
-ROOT="../../.."
+ROOT="../../../../.."
 
 # The generated dealloc shim uses nanobind's public low-level instance API
 # (diplomat fork branch nanobind-public-api), so any nanobind >= 2.12 works,
