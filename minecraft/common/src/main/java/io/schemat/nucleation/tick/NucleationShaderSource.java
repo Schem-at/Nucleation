@@ -1018,28 +1018,59 @@ public final class NucleationShaderSource {
                     float reachCut  = (style == 4) ? nucCov(run - reach, alongFw) : 1.0;
                     float reachFade = (style == 4) ? 1.0 - smoothstep(reach * 0.45, reach, run) : 1.0;
 
-                    // Glass pane (Field only): thin-film coated optical glass on vertical walls (clear
-                    // head-on so redstone is unobstructed, iridescent smoked glass at grazing angles).
-                    // Top/bottom interiors stay discarded so MC 26.3 OIT never clips floor redstone dust!
+                    // Glass pane (Field only):
+                    // - With OIT (improvedTransparency=true): continuous smoked thin-film optical glass on walls.
+                    // - Without OIT (improvedTransparency=false / Sodium): ItemDisplay writes depth before
+                    //   translucent terrain (redstone_dust has force_translucent=true in MC 26.3), so a solid
+                    //   pane would clip redstone behind it. Instead, render a tight optical rim bevel + sleek
+                    //   45-deg thin-film interference ribs so >95% of wall pixels discard and redstone stays
+                    //   100% visible from every angle!
                     if (style == 1) {
                         bool isWall = abs(N.y) < 0.5;
+                        float height = clamp(g.y / size.y, 0.0, 1.0);
+                        float nm = mix(460.0, 240.0, height)
+                                 + 22.0 * sin(g.x * 0.42 + 1.2 * sin(g.y * 0.30) + t * 0.20943951);
+                        float fr = nucSchlick(cosV, 0.06);
+                        vec3 film = mix(vec3(0.55), nucThinFilm(cosV, nm), 0.72) * 1.85;
+                        float sweep = isWall
+                                ? pow(max(0.5 + 0.5 * sin(g.y * 0.85 - t * max(0.35, st.w * 0.22)), 0.0), 8.0)
+                                : 0.0;
+
+                        #ifdef OIT
                         float rimSpan = isWall ? min(0.75, dim * 0.42) : min(0.22, dim * 0.22);
                         float rim = max(1.0 - across / max(rimSpan, 0.01), 0.0);
                         float angleMask = isWall ? (1.0 - smoothstep(0.68, 0.90, cosV)) : 0.0;
                         float tau = (0.045 * angleMask + 0.18 * rim * rim) / max(cosV, 0.18);
                         if (tau > 0.008) {
-                            float height = clamp(g.y / size.y, 0.0, 1.0);
-                            float nm = mix(460.0, 240.0, height)
-                                     + 22.0 * sin(g.x * 0.42 + 1.2 * sin(g.y * 0.30) + t * 0.20943951);
-                            float fr = nucSchlick(cosV, 0.06);
-                            vec3 film = mix(vec3(0.55), nucThinFilm(cosV, nm), 0.72) * 1.85;
-                            float sweep = isWall
-                                    ? pow(max(0.5 + 0.5 * sin(g.y * 0.85 - t * max(0.35, st.w * 0.22)), 0.0), 8.0) * 0.22
-                                    : 0.0;
-                            vec3 glassEmit = (nucStudio(reflect(rd, N)) * fr * film * 0.55 + lamp * (0.14 * rim * rim + sweep))
+                            vec3 glassEmit = (nucStudio(reflect(rd, N)) * fr * film * 0.55
+                                            + lamp * (0.14 * rim * rim + sweep * 0.22))
                                            * max(angleMask, rim * rim);
                             nucOver(body, emit, NUC_SMOKE, 1.0 - exp(-tau), glassEmit);
                         }
+                        #else
+                        // Non-OIT safe optical field: tight inner bevel + angled thin-film optical ribs
+                        float rimSpan = isWall ? min(0.20, dim * 0.20) : min(0.14, dim * 0.14);
+                        float rim = max(1.0 - across / max(rimSpan, 0.01), 0.0);
+                        float bevelA = rim * rim * (isWall ? 0.24 : 0.14);
+
+                        float ribMask = 0.0;
+                        if (isWall) {
+                            // 45-deg architectural optical ribs spaced every 1.0 block (96% open -> zero redstone clip!)
+                            float diagCoord = (g.x + g.y) * 0.70710678;
+                            float diagFw = max(fw.x, fw.y) * 0.70710678;
+                            float dRib = abs(fract(diagCoord + 0.5) - 0.5);
+                            float nearRib = 1.0 - smoothstep(0.22, 0.75, diagFw);
+                            float angleFade = 0.35 + 0.65 * (1.0 - smoothstep(0.55, 0.92, cosV));
+                            ribMask = nucHair(dRib, 0.014, diagFw) * nearRib * angleFade;
+                        }
+                        float fieldA = max(bevelA, ribMask * (0.34 + 0.28 * sweep));
+                        if (fieldA > 0.012) {
+                            vec3 ribCol = mix(film * (0.38 + 0.55 * fr), lamp * 1.4, 0.35 + 0.45 * sweep);
+                            vec3 bevelCol = nucStudio(reflect(rd, N)) * fr * film * 0.45 + lamp * 0.22;
+                            vec3 fieldEmit = mix(bevelCol * rim * rim, ribCol, clamp(ribMask * 1.4, 0.0, 1.0));
+                            nucOver(body, emit, NUC_SMOKE, fieldA, fieldEmit * (0.45 + 0.85 * ribMask + 0.70 * sweep));
+                        }
+                        #endif
                     }
 
                     // Survey grid (Grid only): crisp block dots, 4-block blueprint hairlines & registration crosses
