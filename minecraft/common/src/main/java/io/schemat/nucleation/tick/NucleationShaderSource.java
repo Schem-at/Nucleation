@@ -494,13 +494,13 @@ public final class NucleationShaderSource {
                 float nucStudio(vec3 d) {
                     float dome = 0.035 + 0.11 * smoothstep(-0.35, 0.95, d.y);
                     vec2 k = abs(d.xz / max(d.y, 0.08) - vec2(0.35, -0.25)) - vec2(0.95, 0.34);
-                    float key = (1.0 - smoothstep(0.0, 0.22, max(k.x, k.y))) * smoothstep(0.08, 0.22, d.y);
+                    float key = (1.0 - smoothstep(0.0, 0.45, max(k.x, k.y))) * smoothstep(0.06, 0.28, d.y);
                     float f = dot(d, vec3(-0.8, 0.0, 0.6));
                     vec2 m = vec2(dot(d, vec3(0.6, 0.0, 0.8)), d.y) / max(f, 0.08);
-                    float strip = (1.0 - smoothstep(0.0, 0.06, abs(m.x) - 0.10))
-                                * (1.0 - smoothstep(0.0, 0.30, abs(m.y - 0.15) - 0.90))
-                                * smoothstep(0.08, 0.20, f);
-                    return dome + 2.6 * key + 1.5 * strip;
+                    float strip = (1.0 - smoothstep(0.0, 0.14, abs(m.x) - 0.10))
+                                * (1.0 - smoothstep(0.0, 0.35, abs(m.y - 0.15) - 0.90))
+                                * smoothstep(0.08, 0.24, f);
+                    return dome + 2.4 * key + 1.4 * strip;
                 }
 
                 // Studio reflection off a thin-film coated surface
@@ -522,17 +522,12 @@ public final class NucleationShaderSource {
                 }
 
                 vec4 nucFinalize(vec3 rgb, float alpha) {
-                    #ifdef ALPHA_CUTOUT
-                    if (alpha < 0.22) {
-                        discard;
-                    }
-                    return vec4(rgb, 1.0);
-                    #else
+                    // MC 26.3's OIT_ITEM_SNIPPET defines ALPHA_CUTOUT=0.1 even on translucent OIT passes,
+                    // so NEVER force alpha=1.0 or hard-cut at 0.22 under #ifdef ALPHA_CUTOUT!
                     if (alpha < 0.01) {
                         discard;
                     }
                     return vec4(rgb, clamp(alpha, 0.0, 0.96));
-                    #endif
                 }
 
                 vec4 nucResolve(vec4 body, vec3 emit) {
@@ -1019,7 +1014,8 @@ public final class NucleationShaderSource {
                     float railA = cage ? 0.40 : 0.86;
                     float fitA  = cage ? 0.58 : 0.92;
                     float gain  = cage ? 0.22 : 1.0;
-                    float reach = clamp(dim * 0.30, 0.30, 1.50);
+                    float edgeLen = alongX ? size.x : size.y;
+                    float reach = min(1.20, edgeLen * 0.34);
                     float reachCut  = (style == 4) ? nucCov(run - reach, alongFw) : 1.0;
                     float reachFade = (style == 4) ? 1.0 - smoothstep(reach * 0.45, reach, run) : 1.0;
 
@@ -1033,7 +1029,7 @@ public final class NucleationShaderSource {
                         float fr = nucSchlick(cosV, 0.04) - 0.04;
                         vec3 film = mix(vec3(0.5), nucThinFilm(cosV, nm), 0.60) * 1.5;
                         nucOver(body, emit, NUC_SMOKE, 1.0 - exp(-tau),
-                                nucStudio(reflect(rd, N)) * fr * film * 0.55);
+                                nucStudio(reflect(rd, N)) * fr * film * 0.42);
                     }
 
                     // Survey grid (Grid only): block dots, 4-block hairlines and registration crosses
@@ -1051,11 +1047,11 @@ public final class NucleationShaderSource {
                                 ink * (dots * 0.22 + lines * 0.055 + marks * 0.42));
                     }
 
-                    // Mitred corner fitting
-                    float fitL = clamp(dim * 0.22, 0.18, 0.70);
-                    float fit = nucFitting(run, across, fitL, 0.095, alongFw, acrossFw);
+                    // Uniform physical mitred corner fitting (identical 0.30-block hardware across all 3 meeting faces!)
+                    float fitL = min(0.30, edgeLen * 0.30);
+                    float fit = nucFitting(run, across, fitL, 0.082, alongFw, acrossFw);
 
-                    // Ruler graduations: one per block, longer every fourth
+                    // Ruler graduations: one per block, longer every fourth (strictly outside corner fittings)
                     if (style <= 3) {
                         float a1 = abs(fract(along + 0.5) - 0.5);
                         float a4 = abs(fract(along * 0.25 + 0.5) - 0.5) * 4.0;
@@ -1063,7 +1059,8 @@ public final class NucleationShaderSource {
                                     * (1.0 - smoothstep(0.15, 0.45, alongFw));
                         float major = nucHair(a4, 0.0075, alongFw) * nucCov(across - 0.150, acrossFw)
                                     * (1.0 - smoothstep(0.60, 1.80, alongFw));
-                        float grad = max(minor * 0.45, major) * (1.0 - fit);
+                        float outsideFit = nucCov(fitL + 0.02 - run, alongFw);
+                        float grad = max(minor * 0.45, major) * outsideFit;
                         nucOver(body, emit, NUC_GRAPHITE, grad * 0.50, vec3(0.62, 0.66, 0.72) * grad * 0.42);
                     }
 
@@ -1084,10 +1081,10 @@ public final class NucleationShaderSource {
                     emit += lamp * drive * (filament + halo);
 
                     // Fitting on top, with a lit inner arris and a pilot lamp
-                    float arris = nucHair(abs(across - 0.090), 0.0040, acrossFw) * nucCov(run + across - fitL, alongFw);
+                    float arris = nucHair(abs(across - 0.078), 0.0040, acrossFw) * nucCov(run + across - fitL, alongFw);
                     vec3 fitE = nucCoat(N, rd, 0.070, 300.0) + vec3(0.10, 0.105, 0.115) * arris;
                     nucOver(body, emit, NUC_GRAPHITE, fit * fitA, fitE * fit * fitA);
-                    float dLed = length(e - vec2(0.0475));
+                    float dLed = length(e - vec2(0.041));
                     emit += lamp * (nucDot(dLed, 0.013, fwMax) * 2.4 + nucHalo(dLed, 0.12) * 0.05)
                           * (cage ? 0.40 : 1.0) * (1.0 + boost);
 
