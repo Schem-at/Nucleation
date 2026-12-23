@@ -1,0 +1,590 @@
+package io.schemat.nucleation.tick;
+
+import net.minecraft.ChatFormatting;
+import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.network.chat.ClickEvent;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.HoverEvent;
+import net.minecraft.network.chat.MutableComponent;
+
+import java.util.Collection;
+import java.util.Locale;
+
+/**
+ * Shared chat UI design system for Nucleation:
+ * consistent color hierarchy, non-wrapping compact dashboards, tabbed region
+ * controls, clickable categorized help, and clean single-line feedback with
+ * zero op-broadcast chat spam.
+ */
+public final class NucleationUi {
+    public static final String TAB_SPEED = "speed";
+    public static final String TAB_TIME = "time";
+    public static final String TAB_VISUALS = "visuals";
+    public static final String TAB_TOOLS = "tools";
+    public static final String TAB_CONFIG = "config";
+
+    private NucleationUi() {}
+
+    // -------------------------------------------------------------------------
+    // Core Primitives
+    // -------------------------------------------------------------------------
+
+    public static MutableComponent brand() {
+        return Component.literal("⚡ ").withStyle(ChatFormatting.AQUA, ChatFormatting.BOLD);
+    }
+
+    public static MutableComponent regionPrefix(String regionName) {
+        return Component.literal("⚡ ").withStyle(ChatFormatting.AQUA, ChatFormatting.BOLD)
+                .append(Component.literal(regionName).withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
+                .append(Component.literal(" · ").withStyle(ChatFormatting.DARK_GRAY));
+    }
+
+    public static void ok(CommandSourceStack src, String message) {
+        src.sendSuccess(() -> brand().append(Component.literal(message).withStyle(ChatFormatting.GRAY)), false);
+    }
+
+    public static void okRegion(CommandSourceStack src, RegionEngine r, String message) {
+        src.sendSuccess(() -> regionPrefix(r.getName())
+                .append(Component.literal(message).withStyle(ChatFormatting.GRAY)), false);
+    }
+
+    public static void okRegion(CommandSourceStack src, String regionName, Component body) {
+        src.sendSuccess(() -> regionPrefix(regionName).append(body), false);
+    }
+
+    public static void fail(CommandSourceStack src, String message) {
+        src.sendFailure(Component.literal("✖ " + message).withStyle(ChatFormatting.RED));
+    }
+
+    public static MutableComponent pill(String label, String command, String hover, ChatFormatting color) {
+        return Component.literal("[" + label + "]").withStyle(s -> s
+                .withColor(color)
+                .withClickEvent(new ClickEvent.RunCommand(command))
+                .withHoverEvent(new HoverEvent.ShowText(Component.literal(hover))));
+    }
+
+    public static MutableComponent primaryPill(String label, String command, String hover, ChatFormatting color) {
+        return Component.literal("[" + label + "]").withStyle(s -> s
+                .withColor(color)
+                .withBold(true)
+                .withClickEvent(new ClickEvent.RunCommand(command))
+                .withHoverEvent(new HoverEvent.ShowText(Component.literal(hover))));
+    }
+
+    public static MutableComponent activePill(String label, String command, String hover, ChatFormatting color) {
+        return Component.literal("[● " + label + "]").withStyle(s -> s
+                .withColor(color)
+                .withBold(true)
+                .withClickEvent(new ClickEvent.RunCommand(command))
+                .withHoverEvent(new HoverEvent.ShowText(Component.literal(hover))));
+    }
+
+    public static MutableComponent suggestPill(String label, String command, String hover, ChatFormatting color) {
+        return Component.literal("[" + label + "]").withStyle(s -> s
+                .withColor(color)
+                .withBold(true)
+                .withClickEvent(new ClickEvent.SuggestCommand(command))
+                .withHoverEvent(new HoverEvent.ShowText(Component.literal(hover))));
+    }
+
+    public static MutableComponent sep() {
+        return Component.literal(" │ ").withStyle(ChatFormatting.DARK_GRAY);
+    }
+
+    public static MutableComponent sp() {
+        return Component.literal(" ");
+    }
+
+    // -------------------------------------------------------------------------
+    // Empty State & Region Index
+    // -------------------------------------------------------------------------
+
+    public static void sendEmptyMenu(CommandSourceStack src) {
+        MutableComponent line1 = brand()
+                .append(Component.literal("Nucleation").withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
+                .append(Component.literal(" · no active regions").withStyle(ChatFormatting.GRAY));
+        MutableComponent line2 = Component.literal("  ")
+                .append(suggestPill("+ Bind", "/nuc bind ", "Bind your WorldEdit selection (type a region name)", ChatFormatting.AQUA))
+                .append(sp())
+                .append(suggestPill("📌 Paste", "/nuc paste ", "Load a .snbt / .schem / .litematic with 3D ghost preview", ChatFormatting.GREEN))
+                .append(sp())
+                .append(pill("HUD", "/nuc hud", "Toggle live ActionBar telemetry", ChatFormatting.YELLOW))
+                .append(sp())
+                .append(pill("? Help", "/nuc help", "Browse categorized commands", ChatFormatting.GRAY));
+        src.sendSuccess(() -> line1, false);
+        src.sendSuccess(() -> line2, false);
+    }
+
+    public static void sendRegionList(CommandSourceStack src) {
+        Collection<RegionEngine> all = NucleationRegionManager.all();
+        if (all.isEmpty()) {
+            sendEmptyMenu(src);
+            return;
+        }
+        MutableComponent header = brand()
+                .append(Component.literal("Regions").withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
+                .append(Component.literal(" (" + all.size() + ")  ").withStyle(ChatFormatting.GRAY))
+                .append(suggestPill("+ Bind", "/nuc bind ", "Bind current WorldEdit selection", ChatFormatting.AQUA))
+                .append(sp())
+                .append(suggestPill("📌 Paste", "/nuc paste ", "Load a schematic with 3D placement ghost", ChatFormatting.GREEN))
+                .append(sp())
+                .append(pill("HUD", "/nuc hud", "Toggle live ActionBar HUD", ChatFormatting.YELLOW))
+                .append(sp())
+                .append(pill("?", "/nuc help", "Categorized help", ChatFormatting.GRAY));
+        src.sendSuccess(() -> header, false);
+
+        for (RegionEngine r : all) {
+            RegionEngine.StepStats st = r.getLastStats();
+            ChatFormatting tierColor = tierColor(st.tier());
+            String n = r.getName();
+            String speedStr;
+            ChatFormatting speedColor;
+            if (r.isWarpActive()) {
+                speedStr = "Warping";
+                speedColor = ChatFormatting.LIGHT_PURPLE;
+            } else if (r.isPaused()) {
+                speedStr = "Paused";
+                speedColor = ChatFormatting.YELLOW;
+            } else {
+                double target = r.getTargetTps();
+                double actual = r.hasTpsMeasurement() ? r.getActualTps() : target;
+                double pct = r.getHoldUpPct();
+                speedStr = String.format(Locale.ROOT, "%s TPS (%s)",
+                        RegionEngine.formatTps(actual), RegionEngine.formatRate(r.getRate()));
+                speedColor = (r.getRate() < 1.0 && pct >= 90.0) ? ChatFormatting.AQUA : RegionEngine.holdUpColor(pct);
+            }
+
+            MutableComponent row = Component.literal("  ● ").withStyle(tierColor)
+                    .append(Component.literal(n).withStyle(s -> s
+                            .withColor(ChatFormatting.WHITE)
+                            .withBold(true)
+                            .withClickEvent(new ClickEvent.RunCommand("/nuc ui speed " + n))
+                            .withHoverEvent(new HoverEvent.ShowText(Component.literal("Open dashboard for '" + n + "'")))))
+                    .append(Component.literal("  " + st.modeName()).withStyle(tierColor))
+                    .append(Component.literal("  " + speedStr + "  ").withStyle(speedColor))
+                    .append(pill("Open", "/nuc ui speed " + n, "Open controls for '" + n + "'", ChatFormatting.AQUA))
+                    .append(sp())
+                    .append(r.isPaused()
+                            ? pill("▶", "/nuc resume " + n, "Resume '" + n + "'", ChatFormatting.GREEN)
+                            : pill("⏸", "/nuc pause " + n, "Pause '" + n + "'", ChatFormatting.YELLOW))
+                    .append(sp())
+                    .append(pill("✕", "/nuc unbind " + n, "Sync blocks and unbind '" + n + "'", ChatFormatting.RED));
+            src.sendSuccess(() -> row, false);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Tabbed Compact Region Dashboard (Always 4 crisp non-wrapping lines!)
+    // -------------------------------------------------------------------------
+
+    public static void sendDashboard(CommandSourceStack src, RegionEngine r, String requestedTab) {
+        String tab = normalizeTab(requestedTab);
+        RegionEngine.StepStats st = r.getLastStats();
+        ChatFormatting tierCol = tierColor(st.tier());
+        String n = r.getName();
+
+        double targetTps = r.getTargetTps();
+        double actualTps = r.hasTpsMeasurement() ? r.getActualTps() : targetTps;
+        double holdUpPct = r.getHoldUpPct();
+        double rate = r.getRate();
+        String bottleneck = r.getBottleneckLabel();
+        int overflow = r.getPendingOverflowBlocks();
+        int mapCount = r.getOverlappingMapCount();
+
+        ChatFormatting healthCol = r.isWarpActive()
+                ? ChatFormatting.LIGHT_PURPLE
+                : (r.isPaused()
+                        ? ChatFormatting.YELLOW
+                        : (rate < 1.0 && holdUpPct >= 90.0 ? ChatFormatting.AQUA : RegionEngine.holdUpColor(holdUpPct)));
+
+        String speedBadge = r.isWarpActive()
+                ? String.format(Locale.ROOT, "Warping %,d/%,d", r.getWarpExecutedTicks(), r.getWarpRequestedTicks())
+                : (r.isPaused()
+                        ? "Paused"
+                        : String.format(Locale.ROOT, "%s TPS (%s · %.0f%%)",
+                                RegionEngine.formatTps(actualTps), RegionEngine.formatRate(rate), holdUpPct));
+
+        String techHover = String.format(
+                Locale.ROOT,
+                "%s (%dx%dx%d = %,d blocks)\nTarget: %s TPS (%s) · Actual: %s TPS (%.1f%%)\nSim: %.2f ms · Flush: %.2f ms (%d deltas%s, budget %dms)\nTotal ticks: %,d · Checkpoint: %s\nMaps: %d · Visuals: %s · Shader: %s\nJIT: %,d B · Plans: %d",
+                st.technicalTierName(),
+                r.getBox().getXSpan(), r.getBox().getYSpan(), r.getBox().getZSpan(),
+                r.getVolume(),
+                RegionEngine.formatTps(targetTps), RegionEngine.formatRate(rate),
+                RegionEngine.formatTps(actualTps), holdUpPct,
+                r.getAvgSimMs(), r.getAvgFlushMs(),
+                r.getLastBlockDeltas(),
+                overflow > 0 ? " +" + overflow + " queued" : "",
+                r.getFlushBudgetMs(),
+                st.totalTicks(),
+                r.hasCheckpoint() ? "@" + r.getCheckpointTick() : "none",
+                mapCount,
+                r.describeVisualModeFriendly(),
+                r.getShaderStyleName(),
+                st.jitCodeBytes(),
+                st.compiledCompiles()
+        );
+
+        // Line 1: Header with hoverable telemetry + compact nav
+        MutableComponent header = Component.literal("⚡ ").withStyle(tierCol, ChatFormatting.BOLD)
+                .append(Component.literal(n).withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
+                .append(Component.literal(" · ").withStyle(ChatFormatting.DARK_GRAY))
+                .append(Component.literal(st.modeName()).withStyle(s -> s
+                        .withColor(tierCol)
+                        .withBold(true)
+                        .withHoverEvent(new HoverEvent.ShowText(Component.literal(techHover)))))
+                .append(Component.literal(" · ").withStyle(ChatFormatting.DARK_GRAY))
+                .append(Component.literal(speedBadge).withStyle(s -> s
+                        .withColor(healthCol)
+                        .withBold(true)
+                        .withHoverEvent(new HoverEvent.ShowText(Component.literal(techHover)))));
+        if (!"holding".equals(bottleneck)) {
+            header.append(Component.literal(" [" + bottleneck + "]").withStyle(ChatFormatting.RED));
+        }
+        String refusal = r.getRefusal();
+        if (refusal != null) {
+            header.append(Component.literal(" ⚠ " + refusal).withStyle(ChatFormatting.RED));
+        }
+        if (src.getPlayer() != null) {
+            int count = NucleationRegionManager.all().size();
+            header.append(Component.literal("  "))
+                    .append(pill("Regions:" + count, "/nuc list", "All bound regions", ChatFormatting.GRAY))
+                    .append(sp())
+                    .append(pill("?", "/nuc help", "Quick command guide", ChatFormatting.DARK_GRAY));
+        }
+        src.sendSuccess(() -> header, false);
+
+        if (src.getPlayer() == null) {
+            return;
+        }
+
+        // Line 2: Clean 5-tab bar
+        MutableComponent tabs = Component.literal("  ")
+                .append(tabPill("Speed", TAB_SPEED, tab, n))
+                .append(sp())
+                .append(tabPill("Time", TAB_TIME, tab, n))
+                .append(sp())
+                .append(tabPill("Visuals", TAB_VISUALS, tab, n))
+                .append(sp())
+                .append(tabPill("Tools", TAB_TOOLS, tab, n))
+                .append(sp())
+                .append(tabPill("Config", TAB_CONFIG, tab, n));
+        src.sendSuccess(() -> tabs, false);
+
+        // Lines 3–4: Active tab body (always 2 tight lines!)
+        switch (tab) {
+            case TAB_TIME -> sendTimeTab(src, r);
+            case TAB_VISUALS -> sendVisualsTab(src, r);
+            case TAB_TOOLS -> sendToolsTab(src, r);
+            case TAB_CONFIG -> sendConfigTab(src, r);
+            default -> sendSpeedTab(src, r);
+        }
+    }
+
+    private static MutableComponent tabPill(String label, String key, String activeTab, String regionName) {
+        String cmd = "/nuc ui " + key + " " + regionName;
+        if (key.equals(activeTab)) {
+            return activePill(label, cmd, "Viewing " + label + " controls", ChatFormatting.AQUA);
+        }
+        return pill(label, cmd, "Open " + label + " controls", ChatFormatting.GRAY);
+    }
+
+    private static void sendSpeedTab(CommandSourceStack src, RegionEngine r) {
+        String n = r.getName();
+        double rate = r.getRate();
+        MutableComponent row1 = Component.literal("  ")
+                .append(r.isPaused()
+                        ? primaryPill("▶ Play", "/nuc resume " + n, "Resume ticking '" + n + "'", ChatFormatting.GREEN)
+                        : primaryPill("⏸ Pause", "/nuc pause " + n, "Pause ticking '" + n + "'", ChatFormatting.YELLOW))
+                .append(sp())
+                .append(pill("+1t", "/nuc step 1 " + n, "Step 1 tick while paused", ChatFormatting.AQUA))
+                .append(sep())
+                .append(ratePill("2 TPS", 0.1, rate, n))
+                .append(sp())
+                .append(ratePill("5 TPS", 0.25, rate, n))
+                .append(sp())
+                .append(ratePill("20", 1.0, rate, n))
+                .append(sp())
+                .append(ratePill("10×", 10.0, rate, n))
+                .append(sp())
+                .append(ratePill("100×", 100.0, rate, n));
+
+        MutableComponent row2 = Component.literal("  ")
+                .append(r.isWarpActive()
+                        ? primaryPill("■ Stop Warp", "/nuc stop " + n, "Cancel running background warp", ChatFormatting.RED)
+                        : pill("⚡ Warp 1kt", "/nuc warp 1000 " + n, "Fast-forward 1,000 ticks in background", ChatFormatting.LIGHT_PURPLE))
+                .append(sp())
+                .append(pill("💾 Save", "/nuc save " + n, "Save instant checkpoint", ChatFormatting.GREEN))
+                .append(sp())
+                .append(pill("↩ Rewind", "/nuc rewind " + n, "Restore last checkpoint", ChatFormatting.GOLD))
+                .append(sep())
+                .append(suggestPill("📌 Paste", "/nuc paste ", "Load a schematic with 3D ghost", ChatFormatting.AQUA))
+                .append(sp())
+                .append(pill("✕ Unbind", "/nuc unbind " + n, "Sync blocks and return to vanilla", ChatFormatting.RED));
+
+        src.sendSuccess(() -> row1, false);
+        src.sendSuccess(() -> row2, false);
+    }
+
+    private static MutableComponent ratePill(String label, double targetRate, double currentRate, String n) {
+        boolean active = Math.abs(currentRate - targetRate) < Math.max(0.005, targetRate * 0.02);
+        String hover = String.format(Locale.ROOT, "Set speed to %s (%.1f TPS)",
+                RegionEngine.formatRate(targetRate), targetRate * 20.0);
+        String cmd = "/nuc rate " + targetRate + " " + n;
+        return active
+                ? primaryPill(label, cmd, hover, ChatFormatting.AQUA)
+                : pill(label, cmd, hover, ChatFormatting.WHITE);
+    }
+
+    private static void sendTimeTab(CommandSourceStack src, RegionEngine r) {
+        String n = r.getName();
+        long[] hist = r.getHistoryInfo();
+        boolean rec = hist[0] != 0L;
+        MutableComponent row1 = Component.literal("  ")
+                .append(pill("💾 Save", "/nuc save " + n, "Save state checkpoint", ChatFormatting.GREEN))
+                .append(sp())
+                .append(pill("↩ Rewind", "/nuc rewind " + n, "Restore last saved checkpoint", ChatFormatting.GOLD))
+                .append(sep())
+                .append(rec
+                        ? primaryPill("● Rec (" + hist[1] + ")", "/nuc record off " + n, "Stop recording tick history", ChatFormatting.RED)
+                        : pill("○ Rec", "/nuc record on " + n, "Record tick history for time-travel scrubbing", ChatFormatting.GOLD))
+                .append(sp())
+                .append(pill("Clear", "/nuc record clear " + n, "Free recorded tick frames", ChatFormatting.GRAY));
+
+        MutableComponent row2 = Component.literal("  ")
+                .append(pill("◀-10", "/nuc back 10 " + n, "Scrub back 10 ticks", ChatFormatting.AQUA))
+                .append(sp())
+                .append(pill("◀-1", "/nuc back 1 " + n, "Scrub back 1 tick", ChatFormatting.AQUA))
+                .append(sp())
+                .append(pill("▶+1", "/nuc fwd 1 " + n, "Scrub forward 1 tick", ChatFormatting.AQUA))
+                .append(sp())
+                .append(pill("▶+10", "/nuc fwd 10 " + n, "Scrub forward 10 ticks", ChatFormatting.AQUA))
+                .append(sep())
+                .append(pill("Warp Idle", "/nuc warp idle " + n, "Fast-forward until settled", ChatFormatting.LIGHT_PURPLE))
+                .append(sp())
+                .append(pill("■ Stop", "/nuc stop " + n, "Cancel warp", ChatFormatting.RED));
+
+        src.sendSuccess(() -> row1, false);
+        src.sendSuccess(() -> row2, false);
+    }
+
+    private static void sendVisualsTab(CommandSourceStack src, RegionEngine r) {
+        String n = r.getName();
+        int s = r.getShaderStyle();
+        MutableComponent row1 = Component.literal("  Shader ")
+                .withStyle(ChatFormatting.GRAY)
+                .append(stylePill("Field", "field", s == NucleationPackServer.STYLE_FIELD, n))
+                .append(sp())
+                .append(stylePill("Frame", "frame", s == NucleationPackServer.STYLE_FRAME, n))
+                .append(sp())
+                .append(stylePill("Grid", "grid", s == NucleationPackServer.STYLE_GRID, n))
+                .append(sp())
+                .append(stylePill("Corners", "corners", s == NucleationPackServer.STYLE_CORNERS, n))
+                .append(sp())
+                .append(stylePill("Wave", "wavefront", s == NucleationPackServer.STYLE_WAVEFRONT, n))
+                .append(sp())
+                .append(stylePill("Heat", "heatmap", s == NucleationPackServer.STYLE_HEATMAP, n))
+                .append(sp())
+                .append(stylePill("Off", "off", s == NucleationPackServer.STYLE_OFF, n));
+
+        String vm = r.describeVisualMode();
+        MutableComponent row2 = Component.literal("  Filter ")
+                .withStyle(ChatFormatting.GRAY)
+                .append(visPill("All", "all", "all".equals(vm), n))
+                .append(sp())
+                .append(visPill("NoDust", "nodust", "nodust".equals(vm), n))
+                .append(sp())
+                .append(visPill("Display", "display", "display".equals(vm), n))
+                .append(sp())
+                .append(visPill("Map", "map", "map".equals(vm), n))
+                .append(sep())
+                .append(pill("HUD", "/nuc hud", "Toggle ActionBar telemetry", ChatFormatting.YELLOW))
+                .append(sp())
+                .append(pill("Sync", "/nuc sync " + n, "Force-flush all skipped visual blocks", ChatFormatting.GREEN));
+
+        src.sendSuccess(() -> row1, false);
+        src.sendSuccess(() -> row2, false);
+    }
+
+    private static MutableComponent stylePill(String label, String key, boolean active, String n) {
+        String cmd = "/nuc shader " + key + " " + n;
+        return active
+                ? primaryPill(label, cmd, "Active shader overlay", ChatFormatting.AQUA)
+                : pill(label, cmd, "Switch shader overlay to " + label, ChatFormatting.WHITE);
+    }
+
+    private static MutableComponent visPill(String label, String key, boolean active, String n) {
+        String cmd = "/nuc visual " + key + " " + n;
+        return active
+                ? primaryPill(label, cmd, "Active visual filter", ChatFormatting.AQUA)
+                : pill(label, cmd, "Switch visual filter to " + label, ChatFormatting.WHITE);
+    }
+
+    private static void sendToolsTab(CommandSourceStack src, RegionEngine r) {
+        String n = r.getName();
+        MutableComponent row1 = Component.literal("  Probes ")
+                .withStyle(ChatFormatting.GRAY)
+                .append(pill("+ Probe", "/nuc probe", "Attach probe to looked-at block", ChatFormatting.LIGHT_PURPLE))
+                .append(sp())
+                .append(pill("Wand", "/nuc probe wand", "Give right-click Probe Wand", ChatFormatting.AQUA))
+                .append(sp())
+                .append(pill("List:" + r.getProbeCount(), "/nuc probe list " + n, "Show multimeter readout", ChatFormatting.WHITE))
+                .append(sp())
+                .append(r.isScopeVisible()
+                        ? primaryPill("Scope:ON", "/nuc scope off " + n, "Hide 64-tick oscilloscope", ChatFormatting.GREEN)
+                        : pill("Scope", "/nuc scope " + n, "Place 64-tick floating oscilloscope", ChatFormatting.AQUA))
+                .append(sp())
+                .append(pill("VCD", "/nuc scope export " + n, "Export GTKWave .vcd trace", ChatFormatting.GRAY));
+
+        MutableComponent row2 = Component.literal("  Lab    ")
+                .withStyle(ChatFormatting.GRAY)
+                .append(pill("Fuzz Door", "/nuc fuzz quick door " + n, "Run 64-seed door reliability fuzz", ChatFormatting.GOLD))
+                .append(sp())
+                .append(pill("Fuzz Storage", "/nuc fuzz quick storage " + n, "Run 64-seed storage/shulker fuzz", ChatFormatting.GOLD))
+                .append(sep())
+                .append(pill("Evolve", "/nuc evolve 20 32 fast " + n, "Optimize repeater/comparator timings", ChatFormatting.LIGHT_PURPLE))
+                .append(sp())
+                .append(pill("Apply", "/nuc evolve apply " + n, "Apply winning evolved timings live", ChatFormatting.GREEN));
+
+        src.sendSuccess(() -> row1, false);
+        src.sendSuccess(() -> row2, false);
+    }
+
+    private static void sendConfigTab(CommandSourceStack src, RegionEngine r) {
+        String n = r.getName();
+        MutableComponent row1 = Component.literal("  ")
+                .append(togglePill("Turbo", r.isJitEnabled(), "/nuc set jit " + !r.isJitEnabled() + " " + n,
+                        "Toggle Cranelift native JIT compilation"))
+                .append(sp())
+                .append(togglePill("AutoOpt", r.isAutocompileEnabled(), "/nuc set autocompile " + !r.isAutocompileEnabled() + " " + n,
+                        "Toggle automatic live optimization after edits"))
+                .append(sp())
+                .append(togglePill("Follow", r.isAutoFollow(), "/nuc set follow " + !r.isAutoFollow() + " " + n,
+                        "Auto-slide bounds to follow flying machines"))
+                .append(sp())
+                .append(togglePill("Stretch", r.isPulseStretch(), "/nuc set stretch " + !r.isPulseStretch() + " " + n,
+                        "Stretch fast (>20 TPS) boundary pulses onto vanilla buses"));
+
+        MutableComponent row2 = Component.literal("  ")
+                .append(togglePill("KeepLoaded", r.isKeepLoaded(), "/nuc set keeploaded " + !r.isKeepLoaded() + " " + n,
+                        "Force-load chunks overlapping this region"))
+                .append(sp())
+                .append(togglePill("FastWire", r.isFastWire(), "/nuc set fastwire " + !r.isFastWire() + " " + n,
+                        "Experimental fast wire solver"))
+                .append(sep())
+                .append(pill("↻ Reload", "/nuc set reload " + n, "Re-read region blocks from world", ChatFormatting.YELLOW))
+                .append(sp())
+                .append(pill("Outline", "/nuc set outline 10 " + n, "Show 10s 3D particle border", ChatFormatting.AQUA));
+
+        src.sendSuccess(() -> row1, false);
+        src.sendSuccess(() -> row2, false);
+    }
+
+    private static MutableComponent togglePill(String label, boolean on, String cmd, String hover) {
+        return pill(label + ":" + (on ? "ON" : "OFF"), cmd, hover, on ? ChatFormatting.GREEN : ChatFormatting.GRAY);
+    }
+
+    // -------------------------------------------------------------------------
+    // Categorized Compact Help (Zero wall-of-text!)
+    // -------------------------------------------------------------------------
+
+    public static void sendHelp(CommandSourceStack src, String topic) {
+        String t = topic == null ? "basics" : topic.toLowerCase(Locale.ROOT);
+        MutableComponent header = brand()
+                .append(Component.literal("Help").withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
+                .append(Component.literal(" · ").withStyle(ChatFormatting.DARK_GRAY))
+                .append(helpTab("Basics", "basics", t))
+                .append(sp())
+                .append(helpTab("Paste", "paste", t))
+                .append(sp())
+                .append(helpTab("Time", "time", t))
+                .append(sp())
+                .append(helpTab("Visuals", "visuals", t))
+                .append(sp())
+                .append(helpTab("Tools", "tools", t))
+                .append(sp())
+                .append(helpTab("Config", "config", t));
+        src.sendSuccess(() -> header, false);
+
+        switch (t) {
+            case "paste" -> {
+                helpLine(src, "/nuc paste <file> [name]", "Open live 3D shader/hologram placement ghost (.snbt/.schem/.litematic/.nbt)");
+                helpLine(src, "/nuc paste <file> <name> <x y z>", "Lossless zero-update paste & bind at exact coordinates");
+                helpLine(src, "/nuc confirm  ·  /nuc cancel", "Paste at ghost position or dismiss preview");
+                helpLine(src, "/nuc rotate [deg]  ·  /nuc lock", "Rotate 90° CW or lock ghost to fly around & inspect");
+                helpLine(src, "/nuc nudge <dx dy dz>  ·  /nuc undo", "Fine-tune ghost offset or undo last paste & restore terrain");
+            }
+            case "time" -> {
+                helpLine(src, "/nuc save  ·  /nuc rewind", "Instant tick snapshot & lossless restore");
+                helpLine(src, "/nuc step [ticks]  ·  /nuc pause|resume", "Single-step paused simulation or resume playback");
+                helpLine(src, "/nuc warp <ticks|idle>  ·  /nuc stop", "Async background fast-forward (server stays 20 TPS)");
+                helpLine(src, "/nuc record [on|off|clear]", "Record tick history for time-travel scrubbing");
+                helpLine(src, "/nuc back|fwd [n]  ·  /nuc scrub <frame>", "Step backward or forward through recorded ticks");
+            }
+            case "visuals" -> {
+                helpLine(src, "/nuc shader <field|frame|grid|corners|wavefront|heatmap|off>", "3D shader containment overlay");
+                helpLine(src, "/nuc visual <all|nodust|display|map>", "Skip heavy visual block updates (simulation stays exact)");
+                helpLine(src, "/nuc sync", "Force-flush all visually skipped blocks & maps");
+                helpLine(src, "/nuc hud [true|false]", "Toggle live ActionBar TPS & MSPT telemetry");
+            }
+            case "tools" -> {
+                helpLine(src, "/nuc probe [wand|add <label>|list|remove <ch>|clear]", "Unlimited redstone signal probes");
+                helpLine(src, "/nuc scope [off|arm|export|trigger <ch> ...]", "Floating 64-tick logic analyzer & VCD export");
+                helpLine(src, "/nuc fuzz <quick|seeds N|locationality WxHxL|spam csv|replay>", "Multi-core reliability fuzzer");
+                helpLine(src, "/nuc evolve [gens] [pop] [preset]  ·  /nuc evolve apply", "Genetic repeater/comparator timing optimizer");
+            }
+            case "config" -> {
+                helpLine(src, "/nuc set <jit|autocompile|fastwire> <bool>", "Toggle Cranelift JIT, auto-optimization, or fast wire");
+                helpLine(src, "/nuc set <follow|stretch|keeploaded> <bool>", "Flying-machine auto-follow, bus pulse stretch, chunk keep-load");
+                helpLine(src, "/nuc set <flush|budget> <val>", "Tune flush tick interval or per-tick MSPT budget");
+                helpLine(src, "/nuc set reload  ·  /nuc set outline [sec]", "Reload blocks from world or flash 3D particle border");
+            }
+            default -> {
+                helpLine(src, "/nuc", "Open compact tabbed dashboard for your current region");
+                helpLine(src, "/nuc bind [name] [from to]", "Accelerate WorldEdit selection or explicit box");
+                helpLine(src, "/nuc paste <file> [name]", "Preview & losslessly paste .snbt / .schem / .litematic / .nbt");
+                helpLine(src, "/nuc tps <value|reset>  ·  /nuc rate <mult>", "Set region speed in TPS (e.g. 2, 20, 200) or multiplier");
+                helpLine(src, "/nuc list  ·  /nuc unbind [name|all]", "List active regions or return region to vanilla");
+            }
+        }
+    }
+
+    private static MutableComponent helpTab(String label, String key, String active) {
+        String cmd = "/nuc help " + key;
+        return key.equals(active)
+                ? primaryPill(label, cmd, "Viewing " + label + " help", ChatFormatting.AQUA)
+                : pill(label, cmd, "Show " + label + " commands", ChatFormatting.GRAY);
+    }
+
+    private static void helpLine(CommandSourceStack src, String usage, String desc) {
+        String baseCmd = usage.split("\\s+·\\s+")[0].split("\\s+<")[0].split("\\s+\\[")[0];
+        MutableComponent row = Component.literal("  ")
+                .append(Component.literal(usage).withStyle(s -> s
+                        .withColor(ChatFormatting.AQUA)
+                        .withClickEvent(new ClickEvent.SuggestCommand(baseCmd + " "))
+                        .withHoverEvent(new HoverEvent.ShowText(Component.literal("Click to insert '" + baseCmd + "'")))))
+                .append(Component.literal(" — " + desc).withStyle(ChatFormatting.GRAY));
+        src.sendSuccess(() -> row, false);
+    }
+
+    private static String normalizeTab(String tab) {
+        if (tab == null) {
+            return TAB_SPEED;
+        }
+        return switch (tab.toLowerCase(Locale.ROOT)) {
+            case TAB_TIME, "t" -> TAB_TIME;
+            case TAB_VISUALS, "vis", "v" -> TAB_VISUALS;
+            case TAB_TOOLS, "lab" -> TAB_TOOLS;
+            case TAB_CONFIG, "settings", "set" -> TAB_CONFIG;
+            default -> TAB_SPEED;
+        };
+    }
+
+    public static ChatFormatting tierColor(int tier) {
+        return switch (tier) {
+            case 2 -> ChatFormatting.AQUA;
+            case 1 -> ChatFormatting.LIGHT_PURPLE;
+            default -> ChatFormatting.GOLD;
+        };
+    }
+}

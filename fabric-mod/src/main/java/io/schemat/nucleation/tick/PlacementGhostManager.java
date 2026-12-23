@@ -751,50 +751,45 @@ public final class PlacementGhostManager {
 
     private static void sendGhostActionBar(ServerPlayer player, ActiveGhost ghost) {
         SchematicLoader.LoadedSchematic s = ghost.rotatedSchematic;
-        player.sendOverlayMessage(Component.literal("⚡ Preview ")
-                .withStyle(ChatFormatting.AQUA)
+        player.sendOverlayMessage(Component.literal("⚡ Ghost ")
+                .withStyle(ChatFormatting.AQUA, ChatFormatting.BOLD)
                 .append(Component.literal(ghost.regionName).withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
                 .append(Component.literal(String.format(
-                        Locale.ROOT, " (%dx%dx%d, %d°, %s)  •  ",
+                        Locale.ROOT, " · %dx%dx%d · %d° · %s · ",
                         s.sizeX(), s.sizeY(), s.sizeZ(), ghost.rotationSteps * 90,
                         ghost.locked ? "Locked" : "Aiming"
                 )).withStyle(ChatFormatting.GRAY))
                 .append(Component.literal("/nuc confirm").withStyle(ChatFormatting.GREEN))
-                .append(Component.literal(" | ").withStyle(ChatFormatting.DARK_GRAY))
+                .append(Component.literal(" · ").withStyle(ChatFormatting.DARK_GRAY))
                 .append(Component.literal("/nuc rotate").withStyle(ChatFormatting.YELLOW))
-                .append(Component.literal(" | ").withStyle(ChatFormatting.DARK_GRAY))
+                .append(Component.literal(" · ").withStyle(ChatFormatting.DARK_GRAY))
                 .append(Component.literal("/nuc cancel").withStyle(ChatFormatting.RED)));
     }
 
     private static void sendControlBar(ServerPlayer player, ActiveGhost ghost) {
         SchematicLoader.LoadedSchematic s = ghost.rotatedSchematic;
-        MutableComponent line = Component.literal("⚡ Placement ghost for ")
-                .withStyle(ChatFormatting.GOLD)
-                .append(Component.literal(ghost.baseSchematic.displayName()).withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
+        MutableComponent line1 = NucleationUi.brand()
+                .append(Component.literal("Ghost").withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
+                .append(Component.literal(" · ").withStyle(ChatFormatting.DARK_GRAY))
+                .append(Component.literal(ghost.baseSchematic.displayName()).withStyle(ChatFormatting.AQUA))
                 .append(Component.literal(String.format(
-                        Locale.ROOT, " (%dx%dx%d, %,d blocks)\n",
-                        s.sizeX(), s.sizeY(), s.sizeZ(), s.nonAirCount())).withStyle(ChatFormatting.GRAY))
-                .append(button("[✔ Paste Here]", "/nuc confirm", ChatFormatting.GREEN,
-                        "Losslessly paste & bind here (zero neighbor updates; /nuc undo restores terrain)"))
-                .append(Component.literal(" "))
-                .append(button("[↻ Rotate 90°]", "/nuc rotate", ChatFormatting.YELLOW, "Rotate ghost 90° clockwise"))
-                .append(Component.literal(" "))
-                .append(button("[📌 Lock/Unlock]", "/nuc lock", ChatFormatting.AQUA, "Lock position to fly around and inspect"))
-                .append(Component.literal(" "))
-                .append(button("[▲ Y+1]", "/nuc nudge 0 1 0", ChatFormatting.WHITE, "Move up 1 block"))
-                .append(Component.literal(" "))
-                .append(button("[▼ Y-1]", "/nuc nudge 0 -1 0", ChatFormatting.WHITE, "Move down 1 block"))
-                .append(Component.literal(" "))
-                .append(button("[✕ Cancel]", "/nuc cancel", ChatFormatting.RED, "Dismiss placement preview"));
-        player.sendSystemMessage(line);
-    }
-
-    private static Component button(String label, String cmd, ChatFormatting color, String hover) {
-        return Component.literal(label).withStyle(s -> s
-                .withColor(color)
-                .withBold(true)
-                .withClickEvent(new ClickEvent.RunCommand(cmd))
-                .withHoverEvent(new HoverEvent.ShowText(Component.literal(hover))));
+                        Locale.ROOT, " (%dx%dx%d · %,d blocks)",
+                        s.sizeX(), s.sizeY(), s.sizeZ(), s.nonAirCount())).withStyle(ChatFormatting.GRAY));
+        MutableComponent line2 = Component.literal("  ")
+                .append(NucleationUi.primaryPill("✔ Paste", "/nuc confirm",
+                        "Losslessly paste & bind here (zero neighbor updates; /nuc undo restores terrain)", ChatFormatting.GREEN))
+                .append(NucleationUi.sp())
+                .append(NucleationUi.pill("↻ 90°", "/nuc rotate", "Rotate ghost 90° clockwise", ChatFormatting.YELLOW))
+                .append(NucleationUi.sp())
+                .append(NucleationUi.pill("📌 Lock", "/nuc lock", "Lock/unlock ghost to fly around & inspect", ChatFormatting.AQUA))
+                .append(NucleationUi.sp())
+                .append(NucleationUi.pill("▲ Y+1", "/nuc nudge 0 1 0", "Move up 1 block", ChatFormatting.WHITE))
+                .append(NucleationUi.sp())
+                .append(NucleationUi.pill("▼ Y-1", "/nuc nudge 0 -1 0", "Move down 1 block", ChatFormatting.WHITE))
+                .append(NucleationUi.sp())
+                .append(NucleationUi.pill("✕ Cancel", "/nuc cancel", "Dismiss placement preview", ChatFormatting.RED));
+        player.sendSystemMessage(line1);
+        player.sendSystemMessage(line2);
     }
 
     private static void sendSpawn(ServerPlayer player, Display display) {

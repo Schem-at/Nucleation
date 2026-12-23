@@ -411,13 +411,11 @@ public final class G4mespeedBridge {
         syncClientTickState(player, region);
         String tpsStr = TPS_FMT.format(clampedTps);
         String rateStr = TPS_FMT.format(newRate);
-        Component msg = Component.literal("⚡ ")
-                .withStyle(ChatFormatting.GOLD)
-                .append(Component.literal(region.getName()).withStyle(ChatFormatting.AQUA))
-                .append(Component.literal(" → " + tpsStr + " TPS (" + rateStr + "×)")
-                        .withStyle(ChatFormatting.WHITE))
+        Component msg = NucleationUi.regionPrefix(region.getName())
+                .append(Component.literal(tpsStr + " TPS").withStyle(ChatFormatting.AQUA, ChatFormatting.BOLD))
+                .append(Component.literal(" (" + rateStr + "×)").withStyle(ChatFormatting.GRAY))
                 .append(region.isPaused()
-                        ? Component.literal(" [Paused]").withStyle(ChatFormatting.RED)
+                        ? Component.literal(" · Paused").withStyle(ChatFormatting.YELLOW)
                         : Component.empty());
         if (overlayOnly) {
             player.sendOverlayMessage(msg);
