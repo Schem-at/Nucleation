@@ -777,7 +777,14 @@ public final class SpigotRegionEngine {
         return s.substring(0, end) + "×";
     }
 
-    public void setPaused(boolean paused) { this.paused = paused; resetTpsWindow(); }
+    public void setPaused(boolean paused) {
+        this.paused = paused;
+        if (!paused && !breakpointArmed && lastProbeFrozen) {
+            this.lastProbeFrozen = false;
+            syncBreakpointToOverlay();
+        }
+        resetTpsWindow();
+    }
     public void setFlushInterval(int interval) { this.flushInterval = Math.max(1, interval); }
     public void setFlushBudgetMs(int budgetMs) { this.flushBudgetMs = Math.max(0, budgetMs); }
 
@@ -1073,6 +1080,7 @@ public final class SpigotRegionEngine {
     public long scrubHistory(long target, boolean relative) {
         World world = getWorld();
         final long[] restored = new long[]{-1L};
+        final boolean[] fullSync = new boolean[]{true};
         withNativeLock(() -> {
             if (handle == 0) return;
             pendingInteriorEdits.clear();
@@ -1080,6 +1088,44 @@ public final class SpigotRegionEngine {
             deferredHaloFollowup.clear();
             activeWarp = false;
             queuedBgTicks = 0;
+            if (relative && target > 0L) {
+                long[] info = NativeTickBridge.nativeGetHistoryInfo(handle);
+                long frameCount = (info != null && info.length >= 3) ? info[1] : 0L;
+                long cursor = (info != null && info.length >= 3) ? info[2] : -1L;
+                if (frameCount <= 0L) {
+                    this.paused = true;
+                    resetTpsWindow();
+                    flushPendingEditsLocked();
+                    if (world != null) syncPlayersLocked(world);
+                    drainIntoDirectBufferLocked(target, false, true, false);
+                    fullSync[0] = false;
+                    restored[0] = lastStats.totalTicks();
+                    return;
+                }
+                long availFwd = Math.max(0L, (frameCount - 1L) - cursor);
+                if (availFwd > 0L) {
+                    long r = NativeTickBridge.nativeScrubHistory(handle, Math.min(target, availFwd), true);
+                    if (r < 0L) return;
+                    restored[0] = r;
+                } else {
+                    restored[0] = lastStats.totalTicks();
+                }
+                long extra = target - availFwd;
+                this.paused = true;
+                resetTpsWindow();
+                overflowBlockDeltas = null;
+                overflowCursor = 0;
+                overflowCount = 0;
+                if (extra > 0L) {
+                    if (world != null) syncPlayersLocked(world);
+                    drainIntoDirectBufferLocked(extra, false, true, availFwd > 0L);
+                    fullSync[0] = availFwd > 0L;
+                    restored[0] = lastStats.totalTicks();
+                } else {
+                    drainIntoDirectBufferLocked(0L, false, true, true);
+                }
+                return;
+            }
             restored[0] = NativeTickBridge.nativeScrubHistory(handle, target, relative);
             if (restored[0] < 0L) return;
             this.paused = true;
@@ -1094,7 +1140,7 @@ public final class SpigotRegionEngine {
         }
         clearWarpBossBar();
         if (world != null) {
-            applyDirectBufferToWorld(world, true);
+            applyDirectBufferToWorld(world, fullSync[0]);
             refreshProbeOverlay(world);
             shaderOverlay.triggerEditRipple();
         }

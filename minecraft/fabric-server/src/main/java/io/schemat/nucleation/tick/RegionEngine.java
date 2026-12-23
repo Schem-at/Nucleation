@@ -1405,6 +1405,10 @@ public final class RegionEngine {
 
     public void setPaused(boolean paused) {
         this.paused = paused;
+        if (!paused && !breakpointArmed && lastProbeFrozen) {
+            this.lastProbeFrozen = false;
+            syncBreakpointToOverlay();
+        }
         resetTpsWindow();
         NucleationClientSync.markDirty();
     }
@@ -1822,6 +1826,7 @@ public final class RegionEngine {
      * @return restored simulation tick, or {@code -1} if unavailable or out of range
      */
     public long scrubHistory(ServerLevel level, long target, boolean relative) {
+        long extraStepped = 0L;
         yieldRequested.set(true);
         nativeLock.lock();
         long restored;
@@ -1836,21 +1841,69 @@ public final class RegionEngine {
             activeWarp = false;
             queuedBgTicks = 0;
             clearWarpBossBar();
-            restored = backend.nativeScrubHistory(handle, target, relative);
-            if (restored < 0L) {
-                return -1L;
+
+            if (relative && target > 0L) {
+                long[] info = backend.nativeGetHistoryInfo(handle);
+                long frameCount = (info != null && info.length >= 3) ? info[1] : 0L;
+                long cursor = (info != null && info.length >= 3) ? info[2] : -1L;
+                if (frameCount <= 0L) {
+                    // No recorded tape yet — advance simulation directly while staying paused!
+                    this.paused = true;
+                    resetTpsWindow();
+                    flushPendingEditsLocked();
+                    syncPlayersLocked(level);
+                    drainIntoDirectBufferLocked(target, false, true, false);
+                    extraStepped = Math.max(1L, lastStats.ticksRun());
+                    refreshCachedHistoryInfoLocked();
+                    restored = lastStats.totalTicks();
+                } else {
+                    long availFwd = Math.max(0L, (frameCount - 1L) - cursor);
+                    if (availFwd > 0L) {
+                        long scrubDelta = Math.min(target, availFwd);
+                        restored = backend.nativeScrubHistory(handle, scrubDelta, true);
+                        if (restored < 0L) {
+                            return -1L;
+                        }
+                    } else {
+                        restored = lastStats.totalTicks();
+                    }
+                    long extra = target - availFwd;
+                    this.paused = true;
+                    resetTpsWindow();
+                    overflowBlockDeltas = null;
+                    overflowCursor = 0;
+                    overflowCount = 0;
+                    if (extra > 0L) {
+                        // Past end of recorded history: seamlessly step forward & keep recording!
+                        syncPlayersLocked(level);
+                        drainIntoDirectBufferLocked(extra, false, true, availFwd > 0L);
+                        extraStepped = Math.max(1L, lastStats.ticksRun());
+                        restored = lastStats.totalTicks();
+                    } else {
+                        drainIntoDirectBufferLocked(0L, false, true, true);
+                    }
+                    refreshCachedHistoryInfoLocked();
+                }
+            } else {
+                restored = backend.nativeScrubHistory(handle, target, relative);
+                if (restored < 0L) {
+                    return -1L;
+                }
+                this.paused = true;
+                resetTpsWindow();
+                overflowBlockDeltas = null;
+                overflowCursor = 0;
+                overflowCount = 0;
+                refreshCachedHistoryInfoLocked();
+                drainIntoDirectBufferLocked(0L, false, true, true);
             }
-            this.paused = true;
-            resetTpsWindow();
-            overflowBlockDeltas = null;
-            overflowCursor = 0;
-            overflowCount = 0;
-            refreshCachedHistoryInfoLocked();
-            drainIntoDirectBufferLocked(0L, false, true, true);
         } finally {
             nativeLock.unlock();
         }
-        applyDirectBufferToLevel(level, true);
+        applyDirectBufferToLevel(level, extraStepped == 0L);
+        if (extraStepped > 0L) {
+            NucleationClientSync.sendRegionBeat(level, this, (int) Math.min(Integer.MAX_VALUE, extraStepped), true);
+        }
         refreshProbeOverlay(level);
         shaderOverlay.triggerEditRipple();
         return restored;
