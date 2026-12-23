@@ -91,6 +91,7 @@ public final class MapDisplaySyncer {
         final int originX;
         final int originZ;
         final Set<UUID> syncedPlayers = new HashSet<>(4);
+        boolean initialSyncDone = false;
 
         TrackedMap(MapId mapId, MapItemSavedData data, int step, int originX, int originZ) {
             this.mapId = mapId;
@@ -422,6 +423,10 @@ public final class MapDisplaySyncer {
 
         boolean hasBounds() {
             return chunksW > 0 || sparseFallback;
+        }
+
+        boolean isChunkInBounds(int cx, int cz) {
+            return hasBounds() && cx >= minCx && cx <= maxCx && cz >= minCz && cz <= maxCz;
         }
 
         boolean hasDirtyColumns() {
@@ -1221,6 +1226,13 @@ public final class MapDisplaySyncer {
                 return cachedChunk;
             }
             LevelChunk ch = chunkSource.getChunkNow(cx, cz);
+            if (ch == null && level != null && surfaceCache.isChunkInBounds(cx, cz)) {
+                // Region chunks outside player view-distance have no ticking ticket, so
+                // getChunkNow() returns null even immediately after RegionEngine flushed to
+                // level.getChunk(cx, cz). Fall back to level.getChunk() within our bound
+                // map-cache footprint so far-side animation pixels are never skipped or lost.
+                ch = level.getChunk(cx, cz);
+            }
             cachedChunk = ch;
             cachedCx = cx;
             cachedCz = cz;
@@ -1448,12 +1460,56 @@ public final class MapDisplaySyncer {
 
     /** Periodically discover loaded maps whose XZ bounds intersect this region. */
     public void maybeRefreshMaps(ServerLevel level, long serverTick) {
-        if (serverTick - lastScanTick < RESCAN_INTERVAL_TICKS && initialDiskScanDone) {
+        if (initialDiskScanDone && serverTick - lastScanTick < RESCAN_INTERVAL_TICKS) {
+            // Fast O(players) check every tick: if any player creates or switches to a new
+            // map in hand that is not yet tracked, discover & populate it immediately (1 tick
+            // latency instead of waiting up to 5 seconds!).
+            if (!hasUntrackedHeldMap(level)) {
+                return;
+            }
+            discoverOverlappingMaps(level, false);
             return;
         }
         lastScanTick = serverTick;
         discoverOverlappingMaps(level, !initialDiskScanDone);
         initialDiskScanDone = true;
+    }
+
+    private boolean hasUntrackedHeldMap(ServerLevel level) {
+        List<ServerPlayer> players = level.players();
+        for (int p = 0, pn = players.size(); p < pn; p++) {
+            ServerPlayer sp = players.get(p);
+            if (isUntrackedMapStack(level, sp.getMainHandItem())
+                    || isUntrackedMapStack(level, sp.getOffhandItem())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isUntrackedMapStack(ServerLevel level, ItemStack stack) {
+        if (stack.isEmpty()) {
+            return false;
+        }
+        MapId mid = stack.get(DataComponents.MAP_ID);
+        if (mid == null) {
+            return false;
+        }
+        int rawId = mid.id();
+        for (int i = 0, n = overlappingMaps.size(); i < n; i++) {
+            if (overlappingMaps.get(i).mapId.id() == rawId) {
+                return false;
+            }
+        }
+        MapItemSavedData data = level.getMapData(mid);
+        if (data == null || data.locked || !level.dimension().equals(data.dimension)) {
+            return false;
+        }
+        int step = 1 << data.scale;
+        int ox = MapPixelMath.mapOrigin(data.centerX, step);
+        int oz = MapPixelMath.mapOrigin(data.centerZ, step);
+        return ox + MAP_SIZE * step - 1 >= box.minX() && ox <= box.maxX()
+                && oz + MAP_SIZE * step - 1 >= box.minZ() && oz <= box.maxZ();
     }
 
     public void discoverOverlappingMaps(ServerLevel level, boolean includeDiskIndex) {
@@ -1578,7 +1634,55 @@ public final class MapDisplaySyncer {
         }
 
         updateCacheBoundsFromMaps();
+
+        // Populate any newly-discovered overlapping map immediately (even chunks outside
+        // view-distance!) so new maps created while flying around fill completely in 1 tick
+        // instead of stalling with blank pixels once managed by MapItemUpdateMixin.
+        boolean anyNeedInitialSync = false;
+        for (int i = 0, n = overlappingMaps.size(); i < n; i++) {
+            if (!overlappingMaps.get(i).initialSyncDone) {
+                anyNeedInitialSync = true;
+                break;
+            }
+        }
+        if (anyNeedInitialSync) {
+            levelScanner.bind(level);
+            try {
+                boolean hasCeiling = level.dimensionType().hasCeiling();
+                for (int i = 0, n = overlappingMaps.size(); i < n; i++) {
+                    TrackedMap tm = overlappingMaps.get(i);
+                    if (!tm.initialSyncDone && !tm.data.locked) {
+                        syncSingleMapRegionLocked(level, tm, hasCeiling);
+                    }
+                }
+            } finally {
+                levelScanner.unbind();
+            }
+        }
+
         refreshFullyManagedRegistrations();
+    }
+
+    /** Populates all pixels of {@code tm} overlapping this region using warm cache + fallback chunk loads. */
+    private void syncSingleMapRegionLocked(ServerLevel level, TrackedMap tm, boolean hasCeiling) {
+        int minPx = Math.max(0, Math.floorDiv(box.minX() - tm.originX, tm.step));
+        int maxPx = Math.min(MAP_SIZE - 1, Math.floorDiv(box.maxX() - tm.originX, tm.step));
+        int minPz = Math.max(0, Math.floorDiv(box.minZ() - tm.originZ, tm.step));
+        int maxPz = Math.min(MAP_SIZE - 1, Math.floorDiv(box.maxZ() - tm.originZ, tm.step) + 1);
+        int count = 0;
+        for (int pz = minPz; pz <= maxPz; pz++) {
+            int rowBase = pz << 7;
+            for (int px = minPx; px <= maxPx; px++) {
+                dirtyPixelBuf[count++] = rowBase | px;
+            }
+        }
+        if (count > 0) {
+            // Clear syncedPlayers so all online players receive one clean full 128x128 snapshot
+            // once the newly-discovered map is populated.
+            tm.syncedPlayers.clear();
+            updateAndBroadcastPixels(level, tm, count, hasCeiling);
+        }
+        tm.initialSyncDone = true;
     }
 
     /**
@@ -1658,10 +1762,12 @@ public final class MapDisplaySyncer {
         Set<MapItemSavedData> desired = null;
         for (int i = 0, n = overlappingMaps.size(); i < n; i++) {
             TrackedMap tm = overlappingMaps.get(i);
+            // Only suppress vanilla MapItem.update() after our initial full-region sync has
+            // populated every pixel inside the region (so newly created maps never stall blank!).
             if (!tm.data.locked
+                    && tm.initialSyncDone
                     && box.minX() <= tm.originX && box.maxX() >= tm.maxX()
-                    && box.minZ() <= tm.originZ && box.maxZ() >= tm.maxZ()
-                    && hasNonZeroPixels(tm.data.colors)) {
+                    && box.minZ() <= tm.originZ && box.maxZ() >= tm.maxZ()) {
                 if (desired == null) {
                     desired = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
                 }
@@ -1867,7 +1973,9 @@ public final class MapDisplaySyncer {
                     }
                 }
                 if (count > 0) {
+                    tm.syncedPlayers.clear();
                     totalChanged += updateAndBroadcastPixels(level, tm, count, hasCeiling);
+                    tm.initialSyncDone = true;
                 }
             }
         } finally {
