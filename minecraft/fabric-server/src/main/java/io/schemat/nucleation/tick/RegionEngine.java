@@ -330,10 +330,17 @@ public final class RegionEngine {
 
     // Telemetry (volatile / updated on server thread).
     private static final int TPS_WINDOW = 20;
+    private static final int ADV_WINDOW = 32;
     private final long[] sampleWallNs = new long[TPS_WINDOW];
     private final long[] sampleSimTicks = new long[TPS_WINDOW];
     private final long[] sampleFlushNs = new long[TPS_WINDOW];
     private final long[] sampleSimNs = new long[TPS_WINDOW];
+    private final long[] advWallNs = new long[ADV_WINDOW];
+    private final long[] advSimTicks = new long[ADV_WINDOW];
+    private int advIdx = 0;
+    private int advCount = 0;
+    private long lastAdvTicks = -1L;
+    private long lastAdvWallNs = 0L;
     private int sampleIdx = 0;
     private int sampleCount = 0;
     private volatile double actualTps = 0.0;
@@ -1067,6 +1074,10 @@ public final class RegionEngine {
     private void resetTpsWindow() {
         this.sampleIdx = 0;
         this.sampleCount = 0;
+        this.advIdx = 0;
+        this.advCount = 0;
+        this.lastAdvTicks = -1L;
+        this.lastAdvWallNs = 0L;
         this.actualTps = 0.0;
     }
 
@@ -1085,11 +1096,58 @@ public final class RegionEngine {
         if (sampleCount < TPS_WINDOW) {
             sampleCount++;
         }
-        if (sampleCount >= 2) {
-            int oldest = (sampleIdx - sampleCount + TPS_WINDOW) % TPS_WINDOW;
-            double dtSec = (nowNs - sampleWallNs[oldest]) / 1e9;
-            long dTicks = Math.max(0L, curTicks - sampleSimTicks[oldest]);
-            this.actualTps = dtSec > 0.02 ? (dTicks / dtSec) : 0.0;
+
+        // Arrival-aligned TPS meter: record samples ONLY when curTicks actually advances.
+        // Eliminates sawtooth quantization jitter (e.g. 13 <-> 27 TPS around 20 TPS) caused
+        // by discrete remote-worker RTT batches or slow-motion (<20 TPS) tick intervals.
+        if (lastAdvTicks < 0L || curTicks < lastAdvTicks) {
+            advIdx = 0;
+            advCount = 1;
+            advWallNs[0] = nowNs;
+            advSimTicks[0] = curTicks;
+            lastAdvTicks = curTicks;
+            lastAdvWallNs = nowNs;
+        } else if (curTicks > lastAdvTicks) {
+            advIdx = (advIdx + 1) % ADV_WINDOW;
+            advWallNs[advIdx] = nowNs;
+            advSimTicks[advIdx] = curTicks;
+            if (advCount < ADV_WINDOW) {
+                advCount++;
+            }
+            lastAdvTicks = curTicks;
+            lastAdvWallNs = nowNs;
+
+            if (advCount >= 2) {
+                // Span up to ~2.5s of actual tick arrivals so WAN RTT batches average smoothly
+                long windowNs = backend.isRemote() ? 2_500_000_000L : 1_500_000_000L;
+                int oldest = advIdx;
+                for (int i = 1; i < advCount; i++) {
+                    int cand = (advIdx - i + ADV_WINDOW) % ADV_WINDOW;
+                    oldest = cand;
+                    if (nowNs - advWallNs[cand] >= windowNs) {
+                        break;
+                    }
+                }
+                double dtSec = (nowNs - advWallNs[oldest]) / 1e9;
+                long dTicks = Math.max(0L, curTicks - advSimTicks[oldest]);
+                if (dtSec > 0.02) {
+                    double rawTps = dTicks / dtSec;
+                    this.actualTps = (this.actualTps <= 0.0)
+                            ? rawTps
+                            : (this.actualTps * 0.55 + rawTps * 0.45);
+                }
+            }
+        } else if (!paused && advCount >= 2) {
+            // Only decay TPS if no tick advance arrived within the expected arrival grace window
+            double rttSec = backend.isRemote() ? Math.max(0.1, backend.getLastRttMicros() / 1e6) : 0.0;
+            double target = Math.max(0.1, getTargetTps());
+            double graceSec = Math.max(1.0, Math.max(3.0 * rttSec, 2.0 / target));
+            if ((nowNs - lastAdvWallNs) / 1e9 > graceSec) {
+                int oldest = (advIdx - advCount + 1 + ADV_WINDOW) % ADV_WINDOW;
+                double dtSec = (nowNs - advWallNs[oldest]) / 1e9;
+                long dTicks = Math.max(0L, curTicks - advSimTicks[oldest]);
+                this.actualTps = dtSec > 0.02 ? (dTicks / dtSec) : 0.0;
+            }
         }
         long sumFlush = 0L;
         long sumSim = 0L;
