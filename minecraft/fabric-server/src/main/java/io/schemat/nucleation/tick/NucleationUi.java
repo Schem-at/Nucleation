@@ -473,6 +473,15 @@ public final class NucleationUi {
                 .append(stylePill("Heat", "heatmap", s == NucleationPackServer.STYLE_HEATMAP, n))
                 .append(sp())
                 .append(stylePill("Off", "off", s == NucleationPackServer.STYLE_OFF, n));
+        MutableComponent demoRow = Component.literal("  Demo ")
+                .withStyle(ChatFormatting.GRAY)
+                .append(stylePill("Optics", "optics", s == NucleationPackServer.STYLE_OPTICS, n))
+                .append(sp())
+                .append(stylePill("Plasma", "plasma", s == NucleationPackServer.STYLE_PLASMA, n))
+                .append(sp())
+                .append(stylePill("Crystal", "crystal", s == NucleationPackServer.STYLE_CRYSTAL, n))
+                .append(sp())
+                .append(stylePill("Singularity", "singularity", s == NucleationPackServer.STYLE_SINGULARITY, n));
 
         String vm = r.describeVisualMode();
         ServerPlayer sp = src.getPlayer();
@@ -515,6 +524,7 @@ public final class NucleationUi {
         }
 
         src.sendSuccess(() -> row1, false);
+        src.sendSuccess(() -> demoRow, false);
         src.sendSuccess(() -> row2, false);
         src.sendSuccess(() -> row3, false);
     }

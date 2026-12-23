@@ -106,6 +106,10 @@ final class SpigotShaderOverlay {
             case SpigotPackServer.STYLE_CORNERS -> "corners";
             case SpigotPackServer.STYLE_WAVEFRONT -> "wavefront";
             case SpigotPackServer.STYLE_HEATMAP -> "heatmap";
+            case SpigotPackServer.STYLE_OPTICS -> "optics";
+            case SpigotPackServer.STYLE_PLASMA -> "plasma";
+            case SpigotPackServer.STYLE_CRYSTAL -> "crystal";
+            case SpigotPackServer.STYLE_SINGULARITY -> "singularity";
             default -> "off";
         };
     }
@@ -127,6 +131,9 @@ final class SpigotShaderOverlay {
     public void setStyle(int newStyle) {
         if (this.style == newStyle) {
             return;
+        }
+        if (NucleationShaderSource.isDemoStyle(newStyle) != NucleationShaderSource.isDemoStyle(this.style)) {
+            destroyMainBox();
         }
         this.style = newStyle;
         this.lastEncodedColor = -1;
@@ -469,7 +476,7 @@ final class SpigotShaderOverlay {
                 world,
                 box.minX(), box.minY(), box.minZ(),
                 box.spanX(), box.spanY(), box.spanZ(),
-                0.016f
+                NucleationShaderSource.isDemoStyle(style) ? -0.016f : 0.016f
         );
     }
 
@@ -488,7 +495,7 @@ final class SpigotShaderOverlay {
             d.setTransformation(new Transformation(
                     new Vector3f(0.0f, 0.0f, 0.0f),
                     new Quaternionf(),
-                    new Vector3f(spanX + inflate, spanY + 0.002f, spanZ + inflate),
+                    new Vector3f(spanX + inflate, spanY + (inflate < 0.0f ? -0.010f : 0.002f), spanZ + inflate),
                     new Quaternionf()
             ));
             d.setViewRange(8.0f);

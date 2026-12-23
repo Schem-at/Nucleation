@@ -127,6 +127,10 @@ final class RegionShaderOverlay {
             case NucleationPackServer.STYLE_CORNERS -> "corners";
             case NucleationPackServer.STYLE_WAVEFRONT -> "wavefront";
             case NucleationPackServer.STYLE_HEATMAP -> "heatmap";
+            case NucleationPackServer.STYLE_OPTICS -> "optics";
+            case NucleationPackServer.STYLE_PLASMA -> "plasma";
+            case NucleationPackServer.STYLE_CRYSTAL -> "crystal";
+            case NucleationPackServer.STYLE_SINGULARITY -> "singularity";
             default -> "off";
         };
     }
@@ -148,6 +152,9 @@ final class RegionShaderOverlay {
     public void setStyle(int newStyle, ServerLevel level) {
         if (this.style == newStyle) {
             return;
+        }
+        if (level != null && NucleationShaderSource.isDemoStyle(newStyle) != NucleationShaderSource.isDemoStyle(this.style)) {
+            destroyMainBox(level); // demo boxes are inset, so the transform changes
         }
         this.style = newStyle;
         this.lastEncodedColor = -1;
@@ -665,7 +672,8 @@ final class RegionShaderOverlay {
                 level,
                 box.minX(), box.minY(), box.minZ(),
                 box.getXSpan(), box.getYSpan(), box.getZSpan(),
-                0.016f
+                // Demos draw on the far walls: keep those just inside the region so neighbouring blocks cannot hide them
+                NucleationShaderSource.isDemoStyle(style) ? -0.016f : 0.016f
         );
     }
 
@@ -683,7 +691,7 @@ final class RegionShaderOverlay {
         d.setTransformation(new Transformation(
                 new Vector3f(0.0f, 0.0f, 0.0f),
                 new Quaternionf(),
-                new Vector3f(spanX + inflate, spanY + 0.002f, spanZ + inflate),
+                new Vector3f(spanX + inflate, spanY + (inflate < 0.0f ? -0.010f : 0.002f), spanZ + inflate),
                 new Quaternionf()
         ));
         d.setViewRange(8.0f);

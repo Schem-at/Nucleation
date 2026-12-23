@@ -56,6 +56,7 @@ final class SpigotProbeScopeOverlay {
         int lastBadgeCur = Integer.MIN_VALUE;
         String lastBadgeLabel = null;
         int lastBadgeBrkState = -1;
+        int hitTick = 0;
 
         PinVisual(int chId, int wx, int wy, int wz, ItemDisplay pinBox, TextDisplay badge) {
             this.channelId = chId;
@@ -327,7 +328,10 @@ final class SpigotProbeScopeOverlay {
                 showToSet(badgeEnt, textViewers);
             }
 
-            int pinColor = SpigotPackServer.encodeProbePin(colorId, cur, brkState);
+            if (brkState == 2 && pin.lastBadgeBrkState != 2) {
+                pin.hitTick = (int) (world.getGameTime() & 63L);
+            }
+            int pinColor = NucleationShaderSource.encodeProbePin(colorId, cur, brkState, brkState == 2 ? pin.hitTick : 0);
             if (pinColor != pin.lastPinColor) {
                 pin.lastPinColor = pinColor;
                 pin.pinBox.setItemStack(SpigotShaderOverlay.buildShaderItem(pinColor));

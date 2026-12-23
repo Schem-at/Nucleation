@@ -461,6 +461,11 @@ public final class NucleationCommand {
                                 .then(Commands.argument("name", StringArgumentType.word())
                                         .suggests(REGION_SUGGESTIONS)
                                         .executes(ctx -> setShaderStyle(ctx, NucleationPackServer.STYLE_HEATMAP, StringArgumentType.getString(ctx, "name")))))
+                        .then(shaderStyleNode("optics", NucleationPackServer.STYLE_OPTICS))
+                        .then(shaderStyleNode("plasma", NucleationPackServer.STYLE_PLASMA))
+                        .then(shaderStyleNode("crystal", NucleationPackServer.STYLE_CRYSTAL))
+                        .then(shaderStyleNode("singularity", NucleationPackServer.STYLE_SINGULARITY))
+                        .then(Commands.literal("demo").executes(NucleationCommand::nextShaderDemo))
                         .then(Commands.literal("off")
                                 .executes(ctx -> setShaderStyle(ctx, NucleationPackServer.STYLE_OFF, null))
                                 .then(Commands.argument("name", StringArgumentType.word())
@@ -1976,6 +1981,23 @@ public final class NucleationCommand {
         return 1;
     }
 
+    private static com.mojang.brigadier.builder.LiteralArgumentBuilder<CommandSourceStack> shaderStyleNode(String key, int style) {
+        return Commands.literal(key)
+                .executes(ctx -> setShaderStyle(ctx, style, null))
+                .then(Commands.argument("name", StringArgumentType.word())
+                        .suggests(REGION_SUGGESTIONS)
+                        .executes(ctx -> setShaderStyle(ctx, style, StringArgumentType.getString(ctx, "name"))));
+    }
+
+    /** Step through the tech demo set. */
+    private static int nextShaderDemo(CommandContext<CommandSourceStack> ctx) {
+        RegionEngine r = resolve(ctx, null);
+        int cur = r != null ? r.getShaderStyle() : NucleationPackServer.STYLE_OFF;
+        int next = NucleationShaderSource.isDemoStyle(cur) && cur != NucleationPackServer.STYLE_SINGULARITY
+                ? cur + 1
+                : NucleationPackServer.STYLE_OPTICS;
+        return setShaderStyle(ctx, next, null);
+    }
     private static int setShaderStyle(CommandContext<CommandSourceStack> ctx, int style, String name) {
         RegionEngine r = resolve(ctx, name);
         if (r == null) {

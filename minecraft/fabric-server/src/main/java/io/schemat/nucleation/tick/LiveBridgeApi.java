@@ -776,12 +776,16 @@ final class LiveBridgeApi {
             case "corners" -> NucleationPackServer.STYLE_CORNERS;
             case "wavefront" -> NucleationPackServer.STYLE_WAVEFRONT;
             case "heatmap" -> NucleationPackServer.STYLE_HEATMAP;
+            case "optics" -> NucleationPackServer.STYLE_OPTICS;
+            case "plasma" -> NucleationPackServer.STYLE_PLASMA;
+            case "crystal" -> NucleationPackServer.STYLE_CRYSTAL;
+            case "singularity" -> NucleationPackServer.STYLE_SINGULARITY;
             default -> -1;
         };
         if (styleCode < 0) {
             return statusError(400,
                     "unknown shader style `" + raw
-                            + "`; valid: off, frame, field, grid, corners, wavefront, heatmap, xray, pulse");
+                            + "`; valid: off, frame, field, grid, corners, wavefront, heatmap, xray, pulse, optics, plasma, crystal, singularity");
         }
         r.setShaderStyle(level, styleCode);
         NucleationRegionManager.saveRegions(server);

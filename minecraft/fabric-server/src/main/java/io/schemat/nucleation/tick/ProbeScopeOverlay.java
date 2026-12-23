@@ -82,6 +82,7 @@ final class ProbeScopeOverlay {
         int lastBadgeCur = Integer.MIN_VALUE;
         String lastBadgeLabel = null;
         int lastBadgeBrkState = -1; // 0=none, 1=armed, 2=hit
+        int hitTick = 0; // game tick of the last breakpoint hit, mod 64: drives the iris
 
         PinVisual(int channelId, BlockPos worldPos, Display.ItemDisplay pinBox, Display.TextDisplay badge) {
             this.channelId = channelId;
@@ -419,7 +420,10 @@ final class ProbeScopeOverlay {
                 newlySpawnedTextEntities.add(badgeEnt);
             }
 
-            int pinColor = NucleationPackServer.encodeProbePin(colorId, cur, brkState);
+            if (brkState == 2 && pin.lastBadgeBrkState != 2) {
+                pin.hitTick = (int) (level.getGameTime() & 63L);
+            }
+            int pinColor = NucleationShaderSource.encodeProbePin(colorId, cur, brkState, brkState == 2 ? pin.hitTick : 0);
             if (pinColor != pin.lastPinColor) {
                 pin.lastPinColor = pinColor;
                 pin.pinBox.setItemStack(buildPinItem(pinColor));

@@ -46,6 +46,10 @@ public final class NucleationPackServer {
     public static final int STYLE_WAVEFRONT = NucleationShaderSource.STYLE_WAVEFRONT;
     public static final int STYLE_HEATMAP = NucleationShaderSource.STYLE_HEATMAP;
     public static final int STYLE_ACTIVITY = NucleationShaderSource.STYLE_ACTIVITY;
+    public static final int STYLE_OPTICS = NucleationShaderSource.STYLE_OPTICS;
+    public static final int STYLE_PLASMA = NucleationShaderSource.STYLE_PLASMA;
+    public static final int STYLE_CRYSTAL = NucleationShaderSource.STYLE_CRYSTAL;
+    public static final int STYLE_SINGULARITY = NucleationShaderSource.STYLE_SINGULARITY;
 
     public static final int STATE_DYNAMIC = NucleationShaderSource.STATE_DYNAMIC;
     public static final int STATE_LIVE_COMPILED = NucleationShaderSource.STATE_LIVE_COMPILED;

@@ -30,6 +30,11 @@ public final class NucleationShaderSource {
     public static final int MAGIC_PREFIX = 0xF88000;
     /** Exact-span per-face encoding: {@code 0xE00000 | (style<<17) | (state<<14) | (boost2<<12) | (uSpan6<<6) | vSpan6}. */
     public static final int FACE_MAGIC_PREFIX = 0xE00000;
+    /** Demo encoding: {@code 0xD00000 | (boost1<<19) | (demoIdx<<17) | (state<<14) | (ix*625 + iy*25 + iz)}. */
+    public static final int DEMO_MAGIC_PREFIX = 0xD00000;
+    /** Mirrored by NUC_SPANS in the vertex shader. */
+    private static final int[] DEMO_SPANS = {
+            1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 128, 192, 384};
     public static final int SCOPE_MAGIC_PREFIX = 0xF70000;
     public static final int PIN_MAGIC_PREFIX = 0xF60000;
     public static final int VOXEL_MAGIC_PREFIX = 0xF50000;
@@ -47,6 +52,11 @@ public final class NucleationShaderSource {
     public static final int STYLE_HEATMAP = 6;
     /** Internal style for the live ticking-activity highlight box inside a region. */
     public static final int STYLE_ACTIVITY = 7;
+    /** Tech demo set. Drawn on the inward faces only; see {@link NucleationDemoShaders}. */
+    public static final int STYLE_OPTICS = 12;
+    public static final int STYLE_PLASMA = 13;
+    public static final int STYLE_CRYSTAL = 14;
+    public static final int STYLE_SINGULARITY = 15;
 
     public static final int STATE_DYNAMIC = 0;
     public static final int STATE_LIVE_COMPILED = 1;
@@ -87,8 +97,37 @@ public final class NucleationShaderSource {
         return FACE_MAGIC_PREFIX | (s << 17) | (st << 14) | (b2 << 12) | (u6 << 6) | v6;
     }
 
+    public static boolean isDemoStyle(int style) {
+        return style >= STYLE_OPTICS && style <= STYLE_SINGULARITY;
+    }
+
+    private static int nearestDemoSpan(int blocks) {
+        int best = 0;
+        for (int i = 1; i < DEMO_SPANS.length; i++) {
+            if (Math.abs(DEMO_SPANS[i] - blocks) < Math.abs(DEMO_SPANS[best] - blocks)) {
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    /** One tint for all inward faces: a volume march needs all three spans, not just the two of its own face. */
+    public static int encodeDemoColor(int style, int state, int boost0to15, int spanX, int spanY, int spanZ) {
+        int demo = Math.max(0, Math.min(3, style - STYLE_OPTICS));
+        int st = Math.max(0, Math.min(7, state));
+        int b1 = boost0to15 > 0 ? 1 : 0;
+        int spans = (nearestDemoSpan(spanX) * 25 + nearestDemoSpan(spanY)) * 25 + nearestDemoSpan(spanZ);
+        return DEMO_MAGIC_PREFIX | (b1 << 19) | (demo << 17) | (st << 14) | spans;
+    }
+
     /** Build the 6-tint list (`outward [Y,Z,X]` + `inward [Y,Z,X]`) for a double-sided region box. */
     public static List<Integer> encodeBoxColors(int style, int state, int boost0to15, int spanX, int spanY, int spanZ) {
+        if (isDemoStyle(style)) {
+            // Outward: the ordinary frame. Inward: the demo, on the face where each ray leaves the box.
+            List<Integer> frame = encodeBoxColors(STYLE_FRAME, state, boost0to15, spanX, spanY, spanZ);
+            int d = encodeDemoColor(style, state, boost0to15, spanX, spanY, spanZ);
+            return List.of(frame.get(0), frame.get(1), frame.get(2), d, d, d);
+        }
         int cY = encodeFaceColor(style, state, boost0to15, spanX, spanZ);
         int cZ = encodeFaceColor(style, state, boost0to15, spanX, spanY);
         int cX = encodeFaceColor(style, state, boost0to15, spanZ, spanY);
@@ -130,6 +169,12 @@ public final class NucleationShaderSource {
         int st = Math.max(0, Math.min(3, pinState));
         int s = Math.max(0, Math.min(15, signal));
         return PIN_MAGIC_PREFIX | (c << 8) | (st << 4) | s;
+    }
+
+    /** As above, plus the game tick of a breakpoint hit (mod 64) in the unused bits 15..12 and 7..6. */
+    public static int encodeProbePin(int colorId, int signal, int pinState, int hitTick) {
+        int h = hitTick & 63;
+        return encodeProbePin(colorId, signal, pinState) | ((h >> 2) << 12) | ((h & 3) << 6);
     }
 
     public static int encodeProbePin(int colorId, int signal) {
@@ -306,6 +351,10 @@ public final class NucleationShaderSource {
                 layout(location = 10) out vec3 nucViewNormal;
                 layout(location = 11) flat out vec3 nucObjNormal;
                 layout(location = 12) out vec3 nucViewTangent;
+                layout(location = 13) flat out vec3 nucDims;
+
+                const int NUC_SPANS[25] = int[25](
+                    1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 128, 192, 384);
 
                 float nucDecodeSpan6(int code) {
                     if (code < 32) return float(code + 1);
@@ -325,6 +374,7 @@ public final class NucleationShaderSource {
                 void nucVertex() {
                     nucInfo = vec4(0.0);
                     nucMeta = vec3(8.0, 8.0, 0.0);
+                    nucDims = vec3(1.0);
                     nucViewPos = (ModelViewMat * vec4(Position, 1.0)).xyz;
                     nucViewNormal = mat3(ModelViewMat) * Normal;
                     nucObjNormal = Normal;
@@ -366,6 +416,16 @@ public final class NucleationShaderSource {
                         nucMeta = vec3(spanU, spanV, boost);
                         return;
                     }
+                    if ((tag & 0xf00000) == 0xd00000) {
+                        // Tech demo volume: all three spans on every face
+                        int spans = min(tag & 0x3fff, 15624);
+                        nucDims = vec3(NUC_SPANS[spans / 625], NUC_SPANS[(spans / 25) % 25], NUC_SPANS[spans % 25]);
+                        vec3 an = abs(Normal);
+                        vec2 face = (an.y > 0.5) ? nucDims.xz : ((an.z > 0.5) ? nucDims.xy : nucDims.zy);
+                        nucInfo = vec4(12.0 + float((tag >> 17) & 3), float((tag >> 14) & 7), 0.0, 0.0);
+                        nucMeta = vec3(face, float((tag >> 19) & 1));
+                        return;
+                    }
                     if ((tag & 0xff8000) != 0xf88000) return;
                     int style = (tag >> 11) & 7;
                     int state = (tag >> 7) & 7;
@@ -375,7 +435,7 @@ public final class NucleationShaderSource {
                 }
 
                 void nucAdjustClipPos() {
-                    if (nucInfo.x > 10.5) {
+                    if (nucInfo.x > 10.5 && nucInfo.x < 11.5) {
                         // Cull inward faces of 1x1x1 raymarched cubes before rasterization
                         gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
                         return;
@@ -421,6 +481,7 @@ public final class NucleationShaderSource {
                 layout(location = 10) in vec3 nucViewNormal;
                 layout(location = 11) flat in vec3 nucObjNormal;
                 layout(location = 12) in vec3 nucViewTangent;
+                layout(location = 13) flat in vec3 nucDims;
 
                 // ---------------------------------------------------------------------
                 // Coverage: every edge is box-filtered against its true pixel footprint
@@ -712,6 +773,33 @@ public final class NucleationShaderSource {
                     return vec4(col, 0.96);
                 }
 
+                // Planck's law at the three display wavelengths, white at 6500 K, unit luminance
+                vec3 nucBlackbody(float kelvin) {
+                    const vec3 um = vec3(0.612, 0.549, 0.465);
+                    vec3 b = vec3(1.0) / (pow(um, vec3(5.0)) * (exp(14387.77 / (um * kelvin)) - 1.0));
+                    b *= vec3(1.1546, 1.0268, 0.9364);
+                    return b / dot(b, vec3(0.2126, 0.7152, 0.0722));
+                }
+
+                // Six-blade aperture. x = distance to the opening (negative inside), y = distance to a blade seam, z = blade
+                vec3 nucIris(vec2 p, float ra, float swirl) {
+                    float c = cos(swirl), s = sin(swirl);
+                    p = vec2(c * p.x - s * p.y, s * p.x + c * p.y);
+                    vec2 n = vec2(1.0, 0.0);
+                    float prev = dot(p, vec2(0.5, -0.8660254)) - ra;
+                    vec3 res = vec3(-10.0, 10.0, 0.0);
+                    for (int k = 0; k < 6; k++) {
+                        float v = dot(p, n) - ra;
+                        float u = dot(p, vec2(-n.y, n.x));
+                        res.x = max(res.x, v);
+                        if (u > 0.57735 * ra) res.y = min(res.y, abs(v));
+                        if (v >= 0.0 && prev < 0.0) res.z = float(k);
+                        prev = v;
+                        n = vec2(0.5 * n.x - 0.8660254 * n.y, 0.8660254 * n.x + 0.5 * n.y);
+                    }
+                    return res;
+                }
+
                 // ---------------------------------------------------------------------
                 // Probe (0), breakpoint armed (1), breakpoint hit (2)
                 // ---------------------------------------------------------------------
@@ -776,6 +864,54 @@ public final class NucleationShaderSource {
                     mat3 M = nucGimbal(yaw, isProbe ? 0.0 : 0.42);
                     vec3 rRo = M * ro;
                     vec3 rRd = M * rd;
+
+                    // Breakpoint aperture: six blades in the ring plane, under the glass dome.
+                    // On a hit it springs open at the hit tick and re-cocks every 3.2 s.
+                    float irisCov = 0.0;
+                    float irisS = 20.0;
+                    vec3 irisE = vec3(0.0);
+                    if (!isProbe) {
+                        float stamp = float((((packed >> 12) & 15) << 2) | ((packed >> 6) & 3));
+                        float age = mod(GameTime * 24000.0 - stamp, 64.0) / 20.0;
+                        float dil = isHit ? (1.0 - exp(-8.0 * age) * cos(20.0 * age)) * (1.0 - smoothstep(2.90, 3.15, age)) : 0.0;
+                        float ra = mix(0.050, 0.150, dil);
+                        float swirl = 1.10 * dil;
+                        float side = (rRo.y > 0.0) ? 1.0 : -1.0;
+                        float py = (abs(rRd.y) < 1e-3) ? -side * 1e-3 : rRd.y;
+
+                        // Blades outside the dome
+                        irisS = -rRo.y / py;
+                        vec2 ip = rRo.xz + rRd.xz * irisS;
+                        vec3 iris = nucIris(ip, ra, swirl);
+                        float ipR = length(ip);
+                        float irisPf = pf / max(abs(rRd.y), 0.15);
+                        irisCov = (irisS > 0.0) ? nucCov(ipR - 0.326, irisPf) * nucCov(-iris.x, irisPf) : 0.0;
+                        float tone = iris.z * 1.04719755 - swirl;
+                        vec3 bladeN = normalize(vec3(0.16 * cos(tone), side, 0.16 * sin(tone))) * M;
+                        irisE = (nucCoat(bladeN, rd, 0.110, 270.0)
+                               + lamp * level * (0.10 * nucHalo(max(iris.x, 0.0), 0.12) + 0.05 * nucHair(iris.y, 0.0016, irisPf))) * irisCov;
+
+                        // Blades and lamp seen through the dome: each wavelength refracts to its own spot
+                        vec3 sp = ro + rd * lensS;
+                        vec3 seen = vec3(0.0);
+                        vec3 spR = M * sp;
+                        const vec3 domeIor = vec3(1.44, 1.50, 1.59);
+                        for (int c = 0; c < 3; c++) {
+                            vec3 q = M * refract(rd, lensN, 1.0 / domeIor[c]);
+                            float qy = (abs(q.y) < 1e-3) ? -side * 1e-3 : q.y;
+                            float qs = -spR.y / qy;
+                            vec2 qp = spR.xz + q.xz * qs;
+                            float inside = step(0.0, qs) * nucCov(length(qp) - lensR, pf);
+                            vec3 ir = nucIris(qp, ra, swirl);
+                            float open = nucCov(ir.x, pf);
+                            float bore = 0.30 + 0.70 * nucHalo(length(qp), 2.2 * ra);
+                            float blade = 0.05 * nucHalo(max(ir.x, 0.0), 0.09) + 0.04 * nucHair(ir.y, 0.0016, pf);
+                            seen[c] = inside * mix(blade, bore, open);
+                        }
+                        lensA = lensCov * 0.93;
+                        lensE = (lamp * level * seen * 1.35 + nucCoat(lensN, rd, 0.045, 330.0)) * lensCov;
+                    }
+
                     vec2 mr = nucMarchBezel(rRo, rRd, ring, pf);
                     float ringCov = mr.x;
                     vec3 ringE = vec3(0.0);
@@ -795,12 +931,20 @@ public final class NucleationShaderSource {
                     if (!isProbe) {
                         emit += lamp * level * nucHalo(rho, 0.46) * (isHit ? 0.050 : 0.018);
                     }
-                    if (mr.y < lensS) {
-                        nucOver(body, emit, NUC_SMOKE, lensA, lensE);
-                        nucOver(body, emit, NUC_GRAPHITE, 0.94 * ringCov, ringE);
-                    } else {
-                        nucOver(body, emit, NUC_GRAPHITE, 0.94 * ringCov, ringE);
-                        nucOver(body, emit, NUC_SMOKE, lensA, lensE);
+                    // Lens, bezel and blades, composited far to near
+                    vec3 depth = vec3(lensS, mr.y, irisS);
+                    for (int k = 0; k < 3; k++) {
+                        float far = max(depth.x, max(depth.y, depth.z));
+                        if (depth.z == far) {
+                            nucOver(body, emit, NUC_GRAPHITE, 0.94 * irisCov, irisE);
+                            depth.z = -100.0;
+                        } else if (depth.y == far) {
+                            nucOver(body, emit, NUC_GRAPHITE, 0.94 * ringCov, ringE);
+                            depth.y = -100.0;
+                        } else {
+                            nucOver(body, emit, NUC_SMOKE, lensA, lensE);
+                            depth.x = -100.0;
+                        }
                     }
 
                     // Mitred corner brackets on the block surface, with a hairline inlay
@@ -836,10 +980,9 @@ public final class NucleationShaderSource {
                 // Wavefront (0) and heatmap (1) voxels
                 // ---------------------------------------------------------------------
 
-                // Cooling ember: cobalt (old) to ice white (just changed). Linear light.
+                // Cooling ember: a true blackbody, 10500 K when just changed, 1400 K when old. Linear light.
                 vec3 nucWavefrontColor(float v) {
-                    vec3 c = mix(vec3(0.020, 0.070, 0.420), vec3(0.100, 0.420, 1.000), smoothstep(0.0, 0.55, v));
-                    return mix(c, vec3(0.800, 0.950, 1.000), smoothstep(0.55, 1.0, v));
+                    return nucBlackbody(mix(1400.0, 10500.0, v * v));
                 }
 
                 // Luminance-ordered thermal ramp: indigo, crimson, orange, straw. Linear light.
@@ -910,11 +1053,25 @@ public final class NucleationShaderSource {
                     float presence = smoothstep(0.0, 0.25, lvl);
                     float a = cov * presence * (0.24 + 0.62 * (1.0 - exp(-4.2 * chord)));
 
-                    float x = sqrt(max(1.0 - rho2 / 0.055, 0.0));
-                    float x2 = x * x;
-                    float ember = x2 * x2 * x;
+                    // Each wavelength refracts to its own ember, plus one internal reflection off the exit facet
+                    const vec3 cellIor = vec3(1.48, 1.53, 1.61);
+                    vec3 ember = vec3(0.0);
+                    for (int c = 0; c < 3; c++) {
+                        vec3 q = refract(rd, n, 1.0 / cellIor[c]);
+                        vec3 sq = mix(vec3(1e-4), q, step(vec3(1e-4), abs(q)));
+                        vec3 tq = (sign(sq) * cellB - hp) / sq;
+                        float te = min(tq.x, min(tq.y, tq.z));
+                        vec3 ex = hp + q * te;
+                        vec3 back = q * (vec3(1.0) - 2.0 * step(tq, vec3(te)));
+                        float b1 = dot(hp, q);
+                        float b2 = dot(ex, back);
+                        vec2 r2 = vec2(dot(hp, hp) - b1 * b1, dot(ex, ex) - b2 * b2);
+                        vec2 x = sqrt(max(vec2(1.0) - r2 / vec2(0.026, 0.020), vec2(0.0)));
+                        vec2 x2 = x * x;
+                        ember[c] = dot(x2 * x2 * x, vec2(1.0, 0.22 * step(b2, 0.0)));
+                    }
                     vec3 wave = nucWavefrontColor(lvl);
-                    vec3 e = wave * (ember * mix(0.65, 5.20, lvl * lvl) + 0.18 * lvl)
+                    vec3 e = wave * (ember * mix(0.35, 2.60, lvl * lvl) + 0.05 * lvl)
                            + nucCoat(n, rd, 0.065, 310.0) * presence * 1.4;
                     nucOver(body, emit, NUC_SMOKE, a, e * cov);
                     return nucResolve(body, emit);
@@ -947,6 +1104,8 @@ public final class NucleationShaderSource {
                     if (state == 6) return vec4(vec3(1.000, 0.094, 0.008) * (1.6 + 0.5 * sin(t * 3.14159265)), 0.0); // Hit
                     return vec4(0.950, 0.270, 0.012, 2.0);                         // Live: tungsten amber
                 }
+
+                //NUC_DEMO_LIBRARY
 
                 vec4 nucShadeField() {
                     // Eliminates double-sided coplanar Z-fighting whether GL_CULL_FACE is on or off
@@ -1007,6 +1166,9 @@ public final class NucleationShaderSource {
                         nucOver(body, emit, NUC_GRAPHITE, seat * dash * 0.55 * fade, lamp * ink * 1.3 * fade);
                         return nucResolve(body, emit);
                     }
+
+                    // The singularity is a window: its frame sits on top. The other demos stand in front of the far frame.
+                    if (style == 15) nucDemo(style, uv, T, B, N, rd, st, t, boost, body, emit);
 
                     // Per-style balance. The construction is shared.
                     bool cage = (style == 5 || style == 6);
@@ -1129,11 +1291,15 @@ public final class NucleationShaderSource {
                     emit += lamp * (nucDot(dLed, 0.013, fwMax) * 2.4 + nucHalo(dLed, 0.12) * 0.05)
                           * (cage ? 0.40 : 1.0) * (1.0 + boost);
 
+                    if (style >= 12 && style < 15) nucDemo(style, uv, T, B, N, rd, st, t, boost, body, emit);
+
                     return nucResolve(body, emit);
                 }
 
                 void main() {
                 """;
+        // A method call, so javac cannot fold both sources into one constant past the 65535-byte limit
+        header = header.replace("//NUC_DEMO_LIBRARY", NucleationDemoShaders.glsl());
         String out = base
                 .replace("void main() {", header)
                 .replace(
@@ -1187,6 +1353,8 @@ public final class NucleationShaderSource {
                         ivec3 bytes = ivec3(round(Color.rgb * 255.0));
                         if (bytes.r == 0xf4) {
                             nucInfo = vec4(11.0, 0.0, 0.0, 0.0);
+                        } else if ((bytes.r & 0xf0) == 0xd0) {
+                            nucInfo = vec4(11.0, 0.0, 0.0, 0.0); // 1.21 clients: demos fall back to their outer frame
                         } else if (bytes.r == 0xf7) {
                             nucInfo = vec4(10.0, float((bytes.g << 8) | bytes.b), 0.0, 0.0);
                         } else if (bytes.r == 0xf6) {
