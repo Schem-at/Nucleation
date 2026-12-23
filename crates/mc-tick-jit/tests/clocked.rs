@@ -72,7 +72,7 @@ fn phase_state_and_reset_match_a_physical_lock() {
 #[test]
 fn real_counter_wraps_and_replays() {
     let path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../redstone-eda/showcase/counter4.schem");
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../research/redstone-eda/showcase/counter4.schem");
     let sim = support::board(&path).unwrap();
     let clock = Pos::new(46, 1, 7);
     let pins: Vec<_> = (0..4).map(|k| Pos::new(48, 1, 10 + 13 * k)).collect();
@@ -95,7 +95,7 @@ fn real_counter_wraps_and_replays() {
 #[test]
 fn comparator_self_tap_is_boolean_only() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../redstone-eda/showcase/adder4_cells.schem");
+        .join("../../research/redstone-eda/showcase/adder4_cells.schem");
     let sim = support::board(&path).unwrap();
     let mut pins = vec![Pos::new(23, 1, 0)];
     for z in [3, 7] {

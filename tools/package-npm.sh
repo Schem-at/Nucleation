@@ -79,7 +79,7 @@ fi
 
 stamp_inputs() {
   printf 'features=%s\nsplit=%s\nbuild_std=%s\n' "$FEATURES" "$SPLIT" "$USE_BUILD_STD"
-  find src crates bindings/js bindings/npm build.rs Cargo.toml Cargo.lock \
+  find crates services bindings/js bindings/npm Cargo.toml Cargo.lock \
     -type f \( -name '*.rs' -o -name '*.toml' -o -name '*.lock' -o -name '*.mjs' \
                -o -name '*.ts' -o -name '*.mts' -o -name '*.json' -o -name '*.md' \) \
     -exec stat "$STAT_FLAG" "$STAT_FMT" {} + 2>/dev/null | sort

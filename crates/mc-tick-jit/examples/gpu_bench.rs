@@ -239,7 +239,7 @@ fn bench_clocked(
 }
 
 fn main() -> Result<(), Error> {
-    let dir = Path::new("redstone-eda/showcase");
+    let dir = Path::new("research/redstone-eda/showcase");
     let mut seed = 20261220u64;
 
     // 1. Real combinational showcase circuits

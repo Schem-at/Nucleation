@@ -17,7 +17,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-BRIDGE = ROOT / "src" / "bridge"
+BRIDGE = ROOT / "crates" / "nucleation" / "src" / "bridge"
 BASELINE = ROOT / "tools" / "bridge_coverage" / "old_ffi_surface.txt"
 EXCLUSIONS = ROOT / "tools" / "bridge_coverage" / "exclusions.txt"
 

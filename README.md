@@ -15,7 +15,7 @@ schematics from seven languages.**
 *Every frame of this 3x7 knot is a separately generated schematic: its braid
 advances while a periodic cellular field flows along the curve, cutting raised
 scorched plates over a molten core. It was built **and rendered** by nucleation
-([Python source](examples/readme/hero/) · [frame 0 `.schem`](docs/downloads/readme/hero/scorched-3x7-frame-000.schem) · [SDFs and fields](docs/features/sdf-and-fields.md)).*
+([Python source](crates/nucleation/examples/readme/hero/) · [frame 0 `.schem`](docs/downloads/readme/hero/scorched-3x7-frame-000.schem) · [SDFs and fields](docs/features/sdf-and-fields.md)).*
 
 </div>
 
@@ -103,14 +103,50 @@ interference, and type set in blocks.
 Every one is a few dozen lines. Open the [gallery](docs/gallery.md) for all ten
 with their code.
 
+## Monorepo Structure
+
+Nucleation is organized as a unified Rust + JVM + Web monorepo:
+
+| Directory | Contents |
+|---|---|
+| [`crates/`](crates/) | Publishable & embeddable Rust libraries: `nucleation` (core schematic engine), `blockpedia-core`, `mc-tick` (`#![forbid(unsafe_code)]` vanilla-accurate tick simulator), `mc-tick-jit` (Cranelift native JIT), `mc-tick-trace`, `mc-test`, `mc-lab` (fuzzer & genetic optimizer), `mc-tick-jni`, `pnr-core`, `nucleation-routing`, `nucleation-hdl` |
+| [`services/`](services/) | Standalone Rust binaries & daemons: [`cli`](services/cli/) (`nucleation` CLI/TUI), [`mcp`](services/mcp/) (MCP 2026 server + Studio UI), and [`worker`](services/worker/) (`nucleation-worker` remote TCP compute daemon with `/healthz`, `/readyz`, `/metrics`) |
+| [`minecraft/`](minecraft/) | Unified Gradle multi-project: [`common`](minecraft/common/) (shared pure-Java `RegionBackend`, `RemoteWorkerBackend`, 2× HiDPI `HudSpriteAssets`), [`fabric-server`](minecraft/fabric-server/) (`nucleation-tick`), [`fabric-client`](minecraft/fabric-client/) (`nucleation-client` G4mespeed per-region clock companion), [`spigot-plugin`](minecraft/spigot-plugin/), and [`gametest`](minecraft/gametest/) |
+| [`bindings/`](bindings/) | Diplomat-generated FFI & language SDKs (`c`, `cpp`, `js`, `npm`, `kotlin`, `php`, `python`) |
+| [`apps/`](apps/) | Web & WebAssembly applications (`eda-studio`, `door-cert`, `flying-ga`, `schematic-atlas`, `sim-lab-wasm`, `web`) |
+| [`deploy/`](deploy/) | Containers ([`docker/`](deploy/docker/)), Kubernetes manifests ([`k8s/nucleation-worker.yaml`](deploy/k8s/nucleation-worker.yaml)), systemd unit ([`systemd/`](deploy/systemd/)), and installers ([`install/`](deploy/install/)) |
+| [`research/`](research/) | Prototypes, EDA corpus, reference circuits, and design notes (`redstone-eda`, `circuit-adapters`, `computational-schematics`, `samples`, `notes`) |
+| [`docs/`](docs/) & [`tools/`](tools/) | Material for MkDocs documentation site (`docs/overrides/`) and developer/benchmark tooling (`tools/tick/`, `tools/docs/`, `tools/mc-data/`) |
+
+## Minecraft Mods, Plugins & Remote Workers
+
+Build all Minecraft artifacts (`:common`, Fabric server mod, Fabric client companion, and Spigot/Paper plugin) from one Gradle root:
+
+```bash
+cd minecraft && ./gradlew build --no-daemon
+```
+
+By default every bound region runs **in-process locally** via JNI (`LocalJniBackend`) with zero network overhead. To optionally offload heavy regions, million-tick warps, or multi-core fuzzing to a separate machine or Kubernetes cluster, run the standalone worker daemon:
+
+```bash
+cargo run --release -p nucleation-worker -- --bind 0.0.0.0:25595 --metrics-bind 0.0.0.0:9090
+# Or build the container / apply the K8s manifest:
+docker build -f deploy/docker/Dockerfile.worker -t nucleation-worker .
+kubectl apply -f deploy/k8s/nucleation-worker.yaml
+```
+
+Then connect in-game with `/nuc worker connect <host:port> [token]` or `/nuc worker migrate remote <region>`.
+
 ## Redstone EDA
 
 Electronic design automation for redstone lives in
-[`redstone-eda/`](redstone-eda/README.md): **Verilog in, exhaustively
+[`research/redstone-eda/`](research/redstone-eda/README.md) (with the Rust compiler
+and P&R libraries in [`crates/nucleation-hdl`](crates/nucleation-hdl/) and
+[`crates/nucleation-routing`](crates/nucleation-routing/)): **Verilog in, exhaustively
 sim-verified `.schem` out.**
 
 <div align="center">
-<a href="redstone-eda/README.md"><img src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/redstone-eda/docs/img/kogge_stone_32bit.png" width="900" alt="A 32-bit Kogge-Stone prefix adder in redstone, 154,152 blocks, emitted by the HDL compiler"></a>
+<a href="research/redstone-eda/README.md"><img src="https://raw.githubusercontent.com/Schem-at/Nucleation/master/research/redstone-eda/docs/img/kogge_stone_32bit.png" width="900" alt="A 32-bit Kogge-Stone prefix adder in redstone, 154,152 blocks, emitted by the HDL compiler"></a>
 </div>
 
 An HDL compiler (combinational *and* sequential — `always @(posedge clk)`
@@ -166,9 +202,9 @@ tools/dev.sh pre-land               # tests + wasm32 + studio + smoke — minute
 tools/dev.sh full                   # the merge gate — exhaustive, all features
 tools/doctor.sh                     # "why is my loop slow?" / disk hygiene
 
-cargo test                          # core suite
+cargo test                          # core suite (default-members = crates/nucleation)
 ./tools/gen-bindings.sh             # regenerate bindings (diplomat-tool fork)
-./examples/bridge_smoke/js/run.sh   # end-to-end smoke per language
+./crates/nucleation/examples/bridge_smoke/js/run.sh   # end-to-end smoke per language
 ```
 
 `.github/workflows/dev-tiers.yml` runs those same tiers on push and PR with

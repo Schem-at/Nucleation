@@ -30,8 +30,8 @@ rustc-wrapper = "tools/rustc-wrapper.sh"
 #   cargo ck        — canonical check (what tools/dev.sh fast runs)
 #   cargo ct        — canonical test
 [alias]
-ck = "check --features bridge-full,routing,hdl,meshing --all-targets"
-ct = "test --features bridge-full,routing,hdl,meshing"
+ck = "check -p nucleation --features bridge-full,routing,hdl,meshing --all-targets"
+ct = "test -p nucleation --features bridge-full,routing,hdl,meshing"
 
 # NOTE ON LINKERS (measured, 2026-08-09): no alternative linker is configured
 # on purpose. Xcode's default on this machine is ld-prime (ld-1167.4.1), which

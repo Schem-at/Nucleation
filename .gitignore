@@ -171,23 +171,20 @@ tests/corpus/lithium/
 /nucleation-pipe-test/
 /pack.zip
 /build.png
-/redstone-eda/adversarial/work/
-/redstone-eda/adversarial/work2/
-/redstone-eda/adversarial/work3/
-/redstone-eda/adversarial/codex_log.jsonl
+/research/redstone-eda/adversarial/work/
+/research/redstone-eda/adversarial/work2/
+/research/redstone-eda/adversarial/work3/
+/research/redstone-eda/adversarial/codex_log.jsonl
 **/__pycache__/
 
 # Downloaded and converted external performance fixtures.
-/tests/benchmark-fixtures/
+/crates/nucleation/tests/benchmark-fixtures/
 
-# Fabric 26.3 server & client mod Gradle build/runtime outputs
-/fabric-mod/build/
-/fabric-mod/.gradle/
-/fabric-mod/run/
-/fabric-mod/natives/
-/fabric-client/build/
-/fabric-client/.gradle/
-/fabric-client/run/
-/spigot-plugin/build/
-/spigot-plugin/.gradle/
-/spigot-plugin/natives/
+# Unified Minecraft Gradle monorepo builds
+minecraft/.gradle/
+minecraft/**/.gradle/
+minecraft/build/
+minecraft/*/build/
+minecraft/*/run/
+minecraft/*/natives/
+dist/

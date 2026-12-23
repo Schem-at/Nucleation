@@ -57,9 +57,9 @@ def cfg_enabled(expression: str, features: set[str]) -> bool:
 def disabled_items(repo: Path, features: set[str]) -> tuple[set[str], dict[str, set[str]]]:
     disabled: set[str] = set()
     methods: dict[str, set[str]] = {}
-    module_source = (repo / 'src/bridge/mod.rs').read_text()
+    module_source = (repo / 'crates/nucleation/src/bridge/mod.rs').read_text()
     for gate, module in re.findall(r'(?:#\[cfg\(([^\n]+)\)\]\s*)?pub mod (\w+);', module_source):
-        source = (repo / f'src/bridge/{module}.rs').read_text()
+        source = (repo / f'crates/nucleation/src/bridge/{module}.rs').read_text()
         if gate and not cfg_enabled(gate, features):
             disabled.update(re.findall(r'pub (?:struct|enum) (\w+)', source))
             continue

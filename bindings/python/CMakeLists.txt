@@ -66,10 +66,10 @@ endif()
 # Resolve feature aliases from Cargo and cfg gates from the Rust bridge. The
 # generated entry point must omit the same registrations as the source list.
 set(BINDING_BUILD_DIR "${CMAKE_CURRENT_BINARY_DIR}/selected-bindings")
-file(GLOB BRIDGE_SOURCES "${REPO_ROOT}/src/bridge/*.rs")
+file(GLOB BRIDGE_SOURCES "${REPO_ROOT}/crates/nucleation/src/bridge/*.rs")
 file(GLOB_RECURSE BINDING_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-  "${REPO_ROOT}/Cargo.toml" ${BRIDGE_SOURCES} ${BINDING_SOURCES}
+  "${REPO_ROOT}/crates/nucleation/Cargo.toml" ${BRIDGE_SOURCES} ${BINDING_SOURCES}
   "${CMAKE_CURRENT_SOURCE_DIR}/configure_bindings.py")
 execute_process(
   COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/configure_bindings.py"

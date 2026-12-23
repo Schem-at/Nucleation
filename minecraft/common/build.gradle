@@ -1,0 +1,14 @@
+plugins {
+    id 'java-library'
+}
+
+// Compiled to Java 21 so both Fabric (Java 25) and Spigot/Paper (Java 21) can consume :common directly.
+tasks.withType(JavaCompile).configureEach {
+    it.options.release = 21
+    it.options.encoding = 'UTF-8'
+}
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_21
+    targetCompatibility = JavaVersion.VERSION_21
+}

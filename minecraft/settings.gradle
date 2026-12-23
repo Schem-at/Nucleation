@@ -1,0 +1,17 @@
+pluginManagement {
+    repositories {
+        maven {
+            name = 'Fabric'
+            url = 'https://maven.fabricmc.net/'
+        }
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+
+rootProject.name = 'nucleation-minecraft'
+
+include 'common'
+include 'fabric-server'
+include 'fabric-client'
+include 'spigot-plugin'

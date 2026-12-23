@@ -48,11 +48,11 @@ CHECKS: list[tuple[str, list[str]]] = [
             "--no-deps --format-version 1 >/dev/null",
         ],
     ),
-    ("smoke: C", ["./examples/bridge_smoke/c/run.sh"]),
-    ("smoke: C++", ["./examples/bridge_smoke/cpp/run.sh"]),
-    ("smoke: PHP", ["./examples/bridge_smoke/php/run.sh"]),
-    ("smoke: JS", ["./examples/bridge_smoke/js/run.sh"]),
-    ("smoke: Python", ["./examples/bridge_smoke/python/run.sh"]),
+    ("smoke: C", ["./crates/nucleation/examples/bridge_smoke/c/run.sh"]),
+    ("smoke: C++", ["./crates/nucleation/examples/bridge_smoke/cpp/run.sh"]),
+    ("smoke: PHP", ["./crates/nucleation/examples/bridge_smoke/php/run.sh"]),
+    ("smoke: JS", ["./crates/nucleation/examples/bridge_smoke/js/run.sh"]),
+    ("smoke: Python", ["./crates/nucleation/examples/bridge_smoke/python/run.sh"]),
 ]
 
 

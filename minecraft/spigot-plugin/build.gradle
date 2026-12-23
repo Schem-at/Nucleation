@@ -1,0 +1,76 @@
+plugins {
+    id 'java'
+}
+
+base {
+    archivesName = 'nucleation-tick-spigot'
+}
+
+repositories {
+    mavenCentral()
+    maven {
+        name = 'spigotmc-repo'
+        url = 'https://hub.spigotmc.org/nexus/content/repositories/snapshots/'
+    }
+    maven {
+        name = 'enginehub-repo'
+        url = 'https://maven.enginehub.org/repo/'
+    }
+}
+
+dependencies {
+    implementation project(':common')
+    compileOnly 'org.spigotmc:spigot-api:26.3-R0.1-SNAPSHOT'
+    compileOnly('com.sk89q.worldedit:worldedit-bukkit:7.3.11') {
+        exclude group: 'com.google.guava'
+        exclude group: 'com.google.code.gson'
+    }
+}
+
+jar {
+    from(project(':common').sourceSets.main.output)
+}
+
+processResources {
+    dependsOn(':fabric-server:processResources')
+    def pluginVersion = project.version
+    inputs.property 'version', pluginVersion
+    if (file('natives').isDirectory()) {
+        inputs.dir(file('natives'))
+    } else if (file('../fabric-server/natives').isDirectory()) {
+        inputs.dir(file('../fabric-server/natives'))
+    }
+    filesMatching('plugin.yml') {
+        expand 'version': pluginVersion
+    }
+    doLast {
+        // Bundle MC 26.3 vanilla core base shaders extracted by :fabric-server (if present)
+        def baseShaders = file('../fabric-server/build/resources/main/nucleation/base_shaders')
+        if (baseShaders.isDirectory()) {
+            copy {
+                from baseShaders
+                into new File(destinationDir, 'nucleation/base_shaders')
+            }
+        }
+        // Bundle multi-platform native libraries from spigot-plugin/natives/ or ../fabric-server/natives/
+        def localNatives = file('natives')
+        def sharedNatives = file('../fabric-server/natives')
+        def nativesSrc = localNatives.isDirectory() ? localNatives : sharedNatives
+        if (nativesSrc.isDirectory()) {
+            copy {
+                from nativesSrc
+                into new File(destinationDir, 'natives')
+            }
+        }
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    it.options.release = 21
+    it.options.encoding = 'UTF-8'
+}
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_21
+    targetCompatibility = JavaVersion.VERSION_21
+}

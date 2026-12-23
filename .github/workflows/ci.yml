@@ -94,7 +94,7 @@ jobs:
         env:
           RESUME_TAG: ${{ steps.resume.outputs.tag }}
         run: |
-          CARGO_VERSION=$(grep -m1 'version = ' Cargo.toml | cut -d '"' -f2)
+          CARGO_VERSION=$(grep -m1 'version = ' crates/nucleation/Cargo.toml | cut -d '"' -f2)
           if [[ "$GITHUB_REF" == refs/tags/v* || -n "$RESUME_TAG" ]]; then
             RELEASE_TAG="${RESUME_TAG:-$GITHUB_REF_NAME}"
             TAG_VERSION="${RELEASE_TAG#v}"
@@ -109,7 +109,7 @@ jobs:
           echo "version=$CARGO_VERSION" >> $GITHUB_OUTPUT
       - name: Check version is in sync across packaging
         run: |
-          CARGO_VERSION=$(grep -m1 'version = ' Cargo.toml | cut -d '"' -f2)
+          CARGO_VERSION=$(grep -m1 'version = ' crates/nucleation/Cargo.toml | cut -d '"' -f2)
           PYTHON_VERSION=$(grep -m1 '^version = ' bindings/python/pyproject.toml | cut -d '"' -f2)
           NPM_VERSION=$(node -p "require('./bindings/npm/package.json').version")
           if [[ "$NPM_VERSION" != "$CARGO_VERSION" ]]; then
@@ -144,7 +144,7 @@ jobs:
           cargo test --features bridge,voxelize --lib voxelize::
           cargo test --features bridge,voxelize --test voxelize_tests --test voxelize_golden --test voxelize_bridge_export --test voxelize_configured_bridge --test voxelize_materials --test palette_materials
       - name: Build untrusted-input fuzz targets
-        run: cargo check --manifest-path fuzz/Cargo.toml --bins
+        run: cargo check --manifest-path crates/nucleation/fuzz/Cargo.toml --bins
       - name: Build the bridge surface
         run: cargo build --lib --features bridge
 
@@ -623,7 +623,7 @@ jobs:
         with:
           node-version: '22'
       - name: Build Studio Web UI
-        working-directory: crates/nucleation-mcp/ui
+        working-directory: services/mcp/ui
         run: |
           npm ci
           npm run build
@@ -638,7 +638,7 @@ jobs:
           mkdir -p bundle/ui
           cp target/release/nucleation-mcp bundle/nucleation-mcp
           cp target/release/nucleation bundle/nucleation
-          cp -R crates/nucleation-mcp/ui/dist/. bundle/ui/
+          cp -R services/mcp/ui/dist/. bundle/ui/
           tar -czf "nucleation-mcp-${{ matrix.os_tag }}-${{ matrix.arch_tag }}.tar.gz" -C bundle .
       - name: Package release bundle (Windows)
         if: matrix.ext == 'zip'
@@ -647,7 +647,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path bundle\ui | Out-Null
           Copy-Item target\release\nucleation-mcp.exe bundle\nucleation-mcp.exe
           Copy-Item target\release\nucleation.exe bundle\nucleation.exe
-          Copy-Item -Recurse crates\nucleation-mcp\ui\dist\* bundle\ui\
+          Copy-Item -Recurse services\mcp\ui\dist\* bundle\ui\
           Compress-Archive -Path bundle\* -DestinationPath "nucleation-mcp-${{ matrix.os_tag }}-${{ matrix.arch_tag }}.zip" -Force
       - uses: actions/upload-artifact@v4
         with:
@@ -714,19 +714,17 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           pattern: mc-tick-jni-*
-          path: fabric-mod/natives
+          path: minecraft/fabric-server/natives
           merge-multiple: true
-      - name: Build all-in-one Fabric mod JAR
-        working-directory: fabric-mod
+      - name: Build all Minecraft JARs (common, Fabric server, Fabric client, Spigot/Paper)
+        working-directory: minecraft
         run: ./gradlew clean build --no-daemon
-      - name: Build all-in-one Spigot/Paper plugin JAR
-        working-directory: spigot-plugin
-        run: ./gradlew clean build --no-daemon
-      - name: Stage Minecraft server JARs
+      - name: Stage Minecraft JARs
         run: |
           mkdir -p mc-jars
-          cp fabric-mod/build/libs/nucleation-tick-*.jar "mc-jars/nucleation-tick-fabric-v${{ needs.check-version.outputs.version }}.jar"
-          cp spigot-plugin/build/libs/nucleation-tick-spigot-*.jar "mc-jars/nucleation-tick-spigot-v${{ needs.check-version.outputs.version }}.jar"
+          cp minecraft/fabric-server/build/libs/nucleation-tick-*.jar "mc-jars/nucleation-tick-fabric-v${{ needs.check-version.outputs.version }}.jar"
+          cp minecraft/fabric-client/build/libs/nucleation-client-*.jar "mc-jars/nucleation-client-fabric-v${{ needs.check-version.outputs.version }}.jar"
+          cp minecraft/spigot-plugin/build/libs/nucleation-tick-spigot-*.jar "mc-jars/nucleation-tick-spigot-v${{ needs.check-version.outputs.version }}.jar"
           ls -lh mc-jars/
       - uses: actions/upload-artifact@v4
         with:
@@ -820,8 +818,8 @@ jobs:
         # cargo publish resolves to the version side on its own.
         run: |
           python3 tools/strip-git-deps.py
-          cargo publish --allow-dirty --token ${{ secrets.CRATES_IO_TOKEN }}
-          git checkout Cargo.toml
+          cargo publish -p nucleation --allow-dirty --token ${{ secrets.CRATES_IO_TOKEN }}
+          git checkout crates/nucleation/Cargo.toml
 
       - name: Setup Node.js
         uses: actions/setup-node@v4

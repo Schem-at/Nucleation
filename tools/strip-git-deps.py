@@ -24,7 +24,7 @@ import re
 import sys
 from pathlib import Path
 
-manifest = Path(__file__).resolve().parent.parent / "Cargo.toml"
+manifest = Path(__file__).resolve().parent.parent / "crates" / "nucleation" / "Cargo.toml"
 text = manifest.read_text()
 original = text
 

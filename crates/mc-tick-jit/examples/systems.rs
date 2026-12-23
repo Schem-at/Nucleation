@@ -264,7 +264,7 @@ fn bench(dir: &Path, name: &str, limit: usize) -> Result<(), Error> {
 }
 fn main() -> Result<(), Error> {
     let args: Vec<_> = std::env::args().collect();
-    let dir = Path::new(args.get(1).map_or("redstone-eda/showcase", String::as_str));
+    let dir = Path::new(args.get(1).map_or("research/redstone-eda/showcase", String::as_str));
     let limit = args.get(2).map_or(Ok(0), |s| s.parse::<usize>())?;
     let mut failed = false;
     println!("name,blocks,cases,game_ticks,ops,compile_ms,tick_us,jit_ns");

@@ -8,7 +8,7 @@ copyright: Copyright &copy; 2026 Nucleation contributors · MIT licensed
 
 theme:
   name: material
-  custom_dir: overrides
+  custom_dir: docs/overrides
   font: false
   language: en
   icon:

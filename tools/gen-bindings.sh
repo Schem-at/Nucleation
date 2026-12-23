@@ -10,7 +10,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 DT="${DIPLOMAT_TOOL:-diplomat-tool}"
-ENTRY="src/bridge/mod.rs"
+ENTRY="crates/nucleation/src/bridge/mod.rs"
 
 command -v "$DT" >/dev/null || {
     echo "diplomat-tool not found; install with:" >&2

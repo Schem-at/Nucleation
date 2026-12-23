@@ -98,12 +98,12 @@ tier_fast() {
   # the `full` tier. `--quick`/`--bits 2`/`--cases` are the sampling levers the
   # scripts already provide, so nothing here forks their logic.
   step "sim: adder (sampled, --quick)" \
-    python3 redstone-eda/build_adder.py --quick --bits 4 || true
+    python3 research/redstone-eda/build_adder.py --quick --bits 4 || true
   step "sim: rca cells (sampled, --bits 2)" \
-    python3 redstone-eda/rca_cells.py --bits 2 || true
+    python3 research/redstone-eda/rca_cells.py --bits 2 || true
   step "sim: hdl popcnt4 (sampled, --cases $SAMPLE_CASES)" \
-    python3 redstone-eda/hdl/hdl2redstone.py \
-      --verilog redstone-eda/hdl/popcnt4.v --top popcnt4 --cases "$SAMPLE_CASES" || true
+    python3 research/redstone-eda/hdl/hdl2redstone.py \
+      --verilog research/redstone-eda/hdl/popcnt4.v --top popcnt4 --cases "$SAMPLE_CASES" || true
 }
 
 # ------------------------------------------------------------ tier: workspace
@@ -129,8 +129,10 @@ tier_workspace() {
     apps)
       step "test: nucleation-cli" cargo test -p nucleation-cli || true
       step "test: nucleation-mcp" cargo test -p nucleation-mcp || true
+      step "test: nucleation-worker" cargo test -p nucleation-worker || true
       step "clippy: nucleation-cli" cargo clippy --no-deps -p nucleation-cli --bins || true
       step "clippy: nucleation-mcp" cargo clippy --no-deps -p nucleation-mcp --all-targets || true
+      step "clippy: nucleation-worker" cargo clippy --no-deps -p nucleation-worker --all-targets || true
       ;;
     all)
       tier_workspace core
@@ -146,7 +148,7 @@ tier_workspace() {
 # ---------------------------------------------------------- tier: studio-wasm
 # WASM compatibility checks, npm EDA engine bundle, and headless Studio verify.
 tier_studio_wasm() {
-  step "wasm32 unsigned buffer offsets" node --test tests/node_wasm_large_offsets_test.mjs || true
+  step "wasm32 unsigned buffer offsets" node --test crates/nucleation/tests/node_wasm_large_offsets_test.mjs || true
 
   # wasm32 x3. WASM compatibility is a REQUIREMENT for the routing crates and
   # the browser engine; these break on fs/thread/rng use that native never sees.
@@ -187,7 +189,7 @@ tier_studio_wasm() {
 # the superset in `full`).
 tier_pre_land_tests() {
   step "test (canonical, full)" cargo test --features "$CANON" || true
-  step "python demo smoke" ./examples/bridge_smoke/python/run.sh || true
+  step "python demo smoke" ./crates/nucleation/examples/bridge_smoke/python/run.sh || true
 }
 
 # ------------------------------------------------------------ tier: pre-land
@@ -234,17 +236,17 @@ tier_full() {
   # geometry separately. Never invoke build_alu.py/build_ppa.py with their
   # larger defaults and no --cases: that is 524,288 ALU cases at 8 bits and an
   # effectively unbounded truth table at the PPA's 32-bit default.
-  step "sim: adder exhaustive"    python3 redstone-eda/build_adder.py || true
-  step "sim: rca exhaustive"      python3 redstone-eda/rca_cells.py || true
-  step "sim: alu 4-bit exhaustive" python3 redstone-eda/build_alu.py --width 4 || true
-  step "audit: alu 8-bit structure" python3 redstone-eda/build_alu.py --width 8 --no-sim || true
-  step "sim: ppa 4-bit exhaustive" python3 redstone-eda/build_ppa.py --width 4 || true
-  step "audit: ppa 32-bit structure" python3 redstone-eda/build_ppa.py --width 32 --no-sim || true
-  step "sim: genlib cells"        python3 redstone-eda/genlib_map.py --cells || true
+  step "sim: adder exhaustive"    python3 research/redstone-eda/build_adder.py || true
+  step "sim: rca exhaustive"      python3 research/redstone-eda/rca_cells.py || true
+  step "sim: alu 4-bit exhaustive" python3 research/redstone-eda/build_alu.py --width 4 || true
+  step "audit: alu 8-bit structure" python3 research/redstone-eda/build_alu.py --width 8 --no-sim || true
+  step "sim: ppa 4-bit exhaustive" python3 research/redstone-eda/build_ppa.py --width 4 || true
+  step "audit: ppa 32-bit structure" python3 research/redstone-eda/build_ppa.py --width 32 --no-sim || true
+  step "sim: genlib cells"        python3 research/redstone-eda/genlib_map.py --cells || true
   for d in seg7 cmp4 popcnt4; do
-    step "sim: genlib $d"         python3 redstone-eda/genlib_map.py --design "$d" || true
-    step "sim: hdl $d exhaustive" python3 redstone-eda/hdl/hdl2redstone.py \
-      --verilog "redstone-eda/hdl/$d.v" --top "$d" || true
+    step "sim: genlib $d"         python3 research/redstone-eda/genlib_map.py --design "$d" || true
+    step "sim: hdl $d exhaustive" python3 research/redstone-eda/hdl/hdl2redstone.py \
+      --verilog "research/redstone-eda/hdl/$d.v" --top "$d" || true
   done
 
   # Wheel + npm rebuild. Only the bridge surface affects these; the guards in

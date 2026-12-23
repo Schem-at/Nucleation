@@ -5,8 +5,8 @@ on:
     branches: [master]
     paths:
       - "docs/**"
-      - "examples/readme/**"
-      - "overrides/**"
+      - "crates/nucleation/examples/readme/**"
+      - "docs/overrides/**"
       - "mkdocs.yml"
       - "requirements-docs.txt"
       - "tools/sync-kineglyph-illustrations.mjs"
@@ -15,8 +15,8 @@ on:
   pull_request:
     paths:
       - "docs/**"
-      - "examples/readme/**"
-      - "overrides/**"
+      - "crates/nucleation/examples/readme/**"
+      - "docs/overrides/**"
       - "mkdocs.yml"
       - "requirements-docs.txt"
       - "tools/sync-kineglyph-illustrations.mjs"
