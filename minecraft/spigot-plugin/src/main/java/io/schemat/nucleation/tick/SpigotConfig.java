@@ -17,6 +17,9 @@ public final class SpigotConfig {
     public final boolean apiEnabled;
     public final String apiToken;
     public final boolean apiAllowRemote;
+    public final boolean autoUpdateCheck;
+    public final String updateRepo;
+    public final String updateToken;
 
     public SpigotConfig(FileConfiguration cfg) {
         this.maxRegionVolume = Math.max(1L, cfg.getLong("max-region-volume", 16_777_216L));
@@ -31,6 +34,10 @@ public final class SpigotConfig {
         this.apiEnabled = cfg.getBoolean("api.enabled", true);
         this.apiToken = cfg.getString("api.token", "");
         this.apiAllowRemote = cfg.getBoolean("api.allow-remote", false);
+        this.autoUpdateCheck = cfg.getBoolean("updates.auto-check", true);
+        String repo = cfg.getString("updates.repo", NucleationUpdater.DEFAULT_REPO);
+        this.updateRepo = (repo == null || repo.isBlank()) ? NucleationUpdater.DEFAULT_REPO : repo;
+        this.updateToken = cfg.getString("updates.token", "");
     }
 
     public int defaultVisualSkipMask() {

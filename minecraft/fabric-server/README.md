@@ -83,8 +83,10 @@ When `[name]` is omitted, commands target the region you are inside, looking at,
 ### HUD, 3D Pinned Panels, Shaders & Visual Filters
 | Command | Description |
 |---|---|
-| `/nuc hud [compact\|cockpit\|debug\|sidebar\|boss\|off]` | Switch HUD preset or open the clickable HUD bar in chat |
-| `/nuc hud pin [face <dir>\|here\|scale <0.5..4>\|off] [name]` | Pin/scale/remove a 3D glass panel on a region face or floating in space |
+| `/nuc hud [compact\|cockpit\|debug\|probes\|timing\|sidebar\|boss\|off]` | Switch HUD preset (default `compact`) or open clickable HUD & widget controls |
+| `/nuc hud widget <speed\|scope\|probes\|timing\|status> [on\|off]` | Toggle individual composable HUD widgets |
+| `/nuc hud pin [here\|face <dir>\|preset <p>\|widget <w> [on\|off]\|scale <f>\|off] [name]` | Pin & customize composable 3D glass panels on a region face or in world space |
+| `/nuc update [check\|apply\|ci]` | Check GitHub Releases (or GitHub Actions CI artifacts with token) and self-update into `mods/` |
 | `/nuc shader <field\|frame\|grid\|corners\|wavefront\|heatmap\|off> [name]` | Switch custom GLSL region shader style (`/nuc shader pack` re-sends resource pack) |
 | `/nuc shader activity [true\|false] [name]` | Toggle live redstone activity highlight voxels |
 | `/nuc visual <all\|nodust\|display\|map> [name]` | Filter visual block updates for massive builds (simulation remains 100% vanilla-exact) |
@@ -94,8 +96,9 @@ When `[name]` is omitted, commands target the region you are inside, looking at,
 ### Multimeter Probes, Oscilloscope, Fuzzing & Genetic Optimizer
 | Command | Description |
 |---|---|
-| `/nuc probe [pos]` · `/nuc probe add <label> [pos]` · `/nuc probe wand` | Attach unlimited redstone signal probes or grab the click-to-probe wand |
+| `/nuc probe [pos]` · `/nuc probe add <label> [pos]` · `/nuc probe bus <label> [bits]` · `/nuc probe wand` | Attach individual probes, auto-probe a multi-bit bus, or grab the probe wand |
 | `/nuc probe list` · `/nuc probe remove <ch>` · `/nuc probe clear` | Manage attached probe channels |
+| `/nuc break <ch> [rising\|falling\|gt <n>\|lt <n>\|eq <n>] [name]` · `/nuc break arm\|clear` | Hardware breakpoint: auto-records history & pauses on the exact trigger tick with scrub controls |
 | `/nuc scope [pos yaw]` · `/nuc scope off` | Spawn or hide the floating 3D multi-channel oscilloscope |
 | `/nuc scope trigger <free\|ch rising\|falling\|gt\|lt\|eq [n] [single]>` · `/nuc scope arm` · `/nuc scope export` | Hardware-style trigger controls and `.vcd` waveform export (GTKWave / Surfer) |
 | `/nuc fuzz quick [door\|storage\|shulker\|farm]` | Multi-threaded seed fuzzing to catch rare RNG/item-trajectory failures |

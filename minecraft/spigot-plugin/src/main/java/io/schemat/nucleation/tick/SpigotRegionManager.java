@@ -233,41 +233,7 @@ public final class SpigotRegionManager {
         for (SpigotRegionEngine r : arr) {
             r.onServerTick();
         }
-        hudTick++;
-        if ((hudTick & 3) == 0 && !HUD_SUBSCRIBERS.isEmpty() && arr.length > 0) {
-            for (UUID id : HUD_SUBSCRIBERS) {
-                Player p = Bukkit.getPlayer(id);
-                if (p == null) continue;
-                SpigotRegionEngine r = resolveTarget(null, p);
-                if (r == null) continue;
-                SpigotRegionEngine.StepStats st = r.getLastStats();
-                ChatColor tc = switch (st.tier()) {
-                    case 2 -> ChatColor.AQUA;
-                    case 1 -> ChatColor.LIGHT_PURPLE;
-                    default -> ChatColor.GOLD;
-                };
-                String speed;
-                if (r.isPaused()) {
-                    speed = ChatColor.RED + "Paused";
-                } else {
-                    double target = r.getTargetTps();
-                    double actual = r.hasTpsMeasurement() ? r.getActualTps() : target;
-                    double pct = r.getHoldUpPct();
-                    ChatColor hc = (r.getRate() < 1.0 && pct >= 90.0) ? ChatColor.AQUA : SpigotRegionEngine.holdUpColor(pct);
-                    speed = ChatColor.WHITE + SpigotRegionEngine.formatRate(r.getRate()) + " "
-                            + hc + ChatColor.BOLD + String.format(Locale.ROOT, "%s/%s TPS (%.0f%%)",
-                            SpigotRegionEngine.formatTps(actual), SpigotRegionEngine.formatTps(target), pct);
-                }
-                String bottleneck = r.getBottleneckLabel();
-                String timing = ChatColor.GRAY + String.format(Locale.ROOT, " • sim %.1fms flush %.1fms",
-                        r.getAvgSimMs(), r.getAvgFlushMs())
-                        + (!"holding".equals(bottleneck) ? ChatColor.RED + " [" + bottleneck + "]" : "");
-                String msg = tc + "⚡ " + ChatColor.WHITE + ChatColor.BOLD + r.getName()
-                        + ChatColor.DARK_GRAY + " │ " + tc + ChatColor.BOLD + st.modeName()
-                        + ChatColor.DARK_GRAY + " │ " + speed + timing;
-                p.spigot().sendMessage(ChatMessageType.ACTION_BAR, new TextComponent(msg));
-            }
-        }
+        SpigotHudManager.onServerTick();
     }
 
     // ---- Persistence ----
@@ -311,6 +277,10 @@ public final class SpigotRegionManager {
                     sr.scopeY = r.getScopeY();
                     sr.scopeZ = r.getScopeZ();
                     sr.scopeYaw = r.getScopeYaw();
+                }
+                List<SpigotPinnedHudOverlay.SavedPin> pins = r.exportPinnedHuds();
+                if (!pins.isEmpty()) {
+                    sr.pinnedHuds = pins;
                 }
                 list.add(sr);
             }
@@ -356,6 +326,9 @@ public final class SpigotRegionManager {
                 if (sr.scopeVisible) {
                     eng.placeScope(w, sr.scopeX, sr.scopeY, sr.scopeZ, sr.scopeYaw);
                 }
+                if (sr.pinnedHuds != null && !sr.pinnedHuds.isEmpty()) {
+                    eng.restorePinnedHuds(sr.pinnedHuds);
+                }
                 REGIONS.put(sr.name, eng);
                 loaded++;
             }
@@ -393,5 +366,6 @@ public final class SpigotRegionManager {
         boolean scopeVisible = false;
         double scopeX, scopeY, scopeZ;
         float scopeYaw = 0.0f;
+        List<SpigotPinnedHudOverlay.SavedPin> pinnedHuds;
     }
 }

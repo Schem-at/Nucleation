@@ -340,11 +340,13 @@ final class RegionListener implements Listener {
         if (SpigotPackServer.isReady()) {
             Bukkit.getScheduler().runTaskLater(plugin, () -> SpigotPackServer.pushToPlayer(e.getPlayer()), 10L);
         }
+        Bukkit.getScheduler().runTaskLater(plugin, () -> SpigotUpdater.onPlayerJoin(e.getPlayer()), 30L);
     }
 
     @EventHandler
     public void onQuit(PlayerQuitEvent e) {
         SpigotPackServer.onPlayerDisconnect(e.getPlayer().getUniqueId());
+        SpigotHudManager.onPlayerDisconnect(e.getPlayer().getUniqueId());
     }
 
     @EventHandler

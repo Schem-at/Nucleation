@@ -67,7 +67,7 @@ When `[region]` is omitted, commands automatically target the region you are ins
 | `/nuc list` (alias `regions`) · `/nuc status [region]` | List bound regions or inspect live TPS, tier, JIT size, and deltas |
 | `/nuc bind <name> [x1 y1 z1 x2 y2 z2]` · `/nuc rebind [region]` | Bind WorldEdit/FAWE selection or coordinates; re-snapshot world blocks |
 | `/nuc unbind [region\|all]` | Flush final blocks & pending ticks back to vanilla and unbind |
-| `/nuc rate <0.05..100000> [region]` | Set speed multiplier (`1` = 20 TPS, `0.25` = 5 TPS, `200` = 4,000 TPS) |
+| `/nuc tps <0.2..2000000\|reset> [region]` · `/nuc rate <0.05..100000> [region]` | Set target TPS directly or via speed multiplier (`1` = 20 TPS, `0.25` = 5 TPS, `200` = 4,000 TPS) |
 | `/nuc pause [region]` · `/nuc resume [region]` · `/nuc step [ticks] [region]` | Freeze, resume, or single-step exact ticks |
 | `/nuc warp <ticks\|idle> [region]` · `/nuc stop [region]` | Run background async warp or cancel it |
 | `/nuc use <x y z> [region]` | Trigger a lever/button/door interaction inside a region |
@@ -77,11 +77,14 @@ When `[region]` is omitted, commands automatically target the region you are ins
 ### Visuals, Shaders, Probes & Analysis
 | Command | Description |
 |---|---|
-| `/nuc hud [on\|off]` | Toggle live ActionBar telemetry |
+| `/nuc hud [compact\|cockpit\|debug\|probes\|timing\|boss\|off]` · `/nuc hud widget <w> [on\|off]` | Composable HUD presets (default `compact`) and individual widget toggles |
+| `/nuc hud pin [here\|face <dir>\|preset <p>\|widget <w> [on\|off]\|scale <f>\|off] [region]` | Pin & customize composable 3D `TextDisplay` panels on region surfaces or world space |
+| `/nuc break <ch> [rising\|falling\|gt <n>\|lt <n>\|eq <n>] [region]` · `/nuc break arm\|clear` | Hardware debugger breakpoint: auto-records history & pauses on exact trigger tick |
+| `/nuc update [check\|apply\|ci]` | Check GitHub Releases (or CI artifacts with token) and stage update in `plugins/update/` |
 | `/nuc visual <all\|nodust\|display\|map> [region]` | Filter visual block updates for massive builds (simulation stays 100% vanilla-exact) |
 | `/nuc sync [region]` · `/nuc flush <ticks>` · `/nuc budget <ms>` | Force sync or tune visual flush interval & per-tick ms budget |
 | `/nuc shader <field\|frame\|grid\|corners\|wavefront\|heatmap\|activity\|off\|pack> [region]` | Configure GLSL region shader style or resend resource pack |
-| `/nuc probe [wand\|add <label>\|list\|remove <ch>\|clear]` | Attach unlimited redstone signal probes |
+| `/nuc probe [wand\|add <label>\|bus <label> [bits]\|list\|remove <ch>\|clear]` | Attach unlimited probes or auto-probe a multi-bit redstone bus |
 | `/nuc scope [off\|export\|trigger <ch> <rising\|falling\|gt\|lt\|eq>\|arm]` | Control floating 3D oscilloscope, hardware triggers, and `.vcd` export |
 | `/nuc fuzz <quick\|seeds N\|locationality WxHxL\|spam csv\|replay seed> [door\|storage\|shulker\|farm]` | Multi-threaded seed & reliability fuzzing |
 | `/nuc evolve [gens] [pop] [fast\|door\|storage\|shulker\|repair]` · `/nuc evolve apply [region]` | Genetic timing/layout optimizer with one-click apply |

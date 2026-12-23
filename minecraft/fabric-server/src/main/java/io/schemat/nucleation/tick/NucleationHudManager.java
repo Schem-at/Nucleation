@@ -84,7 +84,10 @@ public final class NucleationHudManager {
 
     private static final class PlayerHudState {
         HudMode mode = HudMode.OFF;
-        HudMode preferredMode = HudMode.BAR;
+        /** Sane default when toggling HUD on: unobtrusive single glass pill (`COMPACT`). */
+        HudMode preferredMode = HudMode.COMPACT;
+        /** Composable widget bitmask for ActionBar / Cockpit rendering. */
+        int widgetMask = HudProfile.PRESET_COMPACT;
         long actionBarDeferUntilTick = 0L;
 
         // Sidebar packet-diff state
@@ -136,6 +139,13 @@ public final class NucleationHudManager {
             player.sendOverlayMessage(Component.empty());
         }
         st.mode = newMode;
+        if (newMode == HudMode.COMPACT) {
+            st.widgetMask = HudProfile.PRESET_COMPACT;
+        } else if (newMode == HudMode.BAR) {
+            st.widgetMask = HudProfile.PRESET_COCKPIT;
+        } else if (newMode == HudMode.DEBUG) {
+            st.widgetMask = HudProfile.PRESET_DEBUG;
+        }
         if (newMode != HudMode.OFF) {
             st.preferredMode = newMode;
             RegionEngine target = resolveHudRegion(player);
@@ -144,6 +154,66 @@ public final class NucleationHudManager {
             }
         }
         return newMode;
+    }
+
+    public static int getWidgetMask(UUID playerUuid) {
+        PlayerHudState st = STATES.get(playerUuid);
+        return st != null ? st.widgetMask : HudProfile.PRESET_COMPACT;
+    }
+
+    public static int setPreset(ServerPlayer player, String presetName) {
+        String norm = HudProfile.normalizePreset(presetName);
+        int mask = HudProfile.maskForPreset(norm);
+        if (mask <= 0) {
+            mask = HudProfile.PRESET_COCKPIT;
+        }
+        PlayerHudState st = STATES.computeIfAbsent(player.getUUID(), k -> new PlayerHudState());
+        HudMode targetMode = switch (norm) {
+            case "compact" -> HudMode.COMPACT;
+            case "debug" -> HudMode.DEBUG;
+            default -> HudMode.BAR;
+        };
+        setMode(player, targetMode);
+        st.widgetMask = mask;
+        RegionEngine target = resolveHudRegion(player);
+        if (target != null) {
+            renderPlayer(player, st, target);
+        }
+        return mask;
+    }
+
+    public static int setWidget(ServerPlayer player, int widgetBit, Boolean explicit) {
+        PlayerHudState st = STATES.computeIfAbsent(player.getUUID(), k -> new PlayerHudState());
+        if (st.mode == HudMode.OFF || !st.mode.usesActionBar()) {
+            setMode(player, HudMode.BAR);
+        }
+        boolean nextVal = explicit != null ? explicit : !HudProfile.has(st.widgetMask, widgetBit);
+        st.widgetMask = HudProfile.setWidget(st.widgetMask, widgetBit, nextVal);
+        RegionEngine target = resolveHudRegion(player);
+        if (target != null) {
+            renderPlayer(player, st, target);
+        }
+        return st.widgetMask;
+    }
+
+    /** Shows a glowing gold hardware-debugger breakpoint hit toast above the hotbar. */
+    public static void showBreakpointToast(
+            ServerPlayer player, String regionName, int channelId, String label, long tick
+    ) {
+        int chRgb = ProbeScopeOverlay.channelColorRgb(channelId);
+        HudKit.Dock dock = HudKit.dock()
+                .pill(HudKit.AMBER)
+                    .icon(NucleationHudAssets.ICON_PAUSE, HudKit.AMBER, "🎯")
+                    .gap(3)
+                    .text("BREAK", HudKit.AMBER, true)
+                    .gap(4)
+                    .text("CH" + channelId, chRgb, true)
+                    .gap(4)
+                    .truncatedText(label, 42, HudKit.WHITE, false)
+                    .gap(5)
+                    .text("#" + formatCount(tick), HudKit.MUTED, false)
+                .done();
+        showToast(player, dock, 70);
     }
 
     public static HudMode toggle(ServerPlayer player) {
@@ -383,29 +453,32 @@ public final class NucleationHudManager {
             if (tickCounter < st.actionBarDeferUntilTick) {
                 return;
             }
-            boolean compact = st.mode == HudMode.COMPACT;
-            Component bar = formatCockpitDock(r, tickCounter, compact)
+            Component bar = formatCockpitDock(r, tickCounter, st.widgetMask)
                     .build(NucleationPackServer.hasPackLoaded(player.getUUID()));
             player.sendOverlayMessage(bar);
         }
     }
 
-    // ---- 1A. Slim 14px Adaptive Multi-Pill Glass Cockpit (HudKit 9-slice) ----
+    // ---- 1A. Composable Slim 14px Multi-Pill Glass Cockpit (HudKit 9-slice) ----
 
     public static HudKit.Dock formatCockpitDock(RegionEngine r, long frameTick) {
-        return formatCockpitDock(r, frameTick, false);
+        return formatCockpitDock(r, frameTick, HudProfile.PRESET_COCKPIT);
+    }
+
+    public static HudKit.Dock formatCockpitDock(RegionEngine r, long frameTick, boolean compact) {
+        return formatCockpitDock(r, frameTick, compact ? HudProfile.PRESET_COMPACT : HudProfile.PRESET_COCKPIT);
     }
 
     /**
-     * Builds the slim, shrink-wrapped modular HUD dock for a region:
-     * <ul>
-     *   <li><b>Compact preset ({@code compact=true}):</b> single unobtrusive pill
-     *       {@code [⚡ 6x6  20.0 TPS]} (only adds warp bar or lag warning when urgent).</li>
-     *   <li><b>Cockpit / Debug preset ({@code compact=false}):</b> adaptive multi-pill dock
-     *       adding 8-bar oscilloscope, live multi-channel probes, REC LED, and remote worker RTT.</li>
-     * </ul>
+     * Builds the composable modular HUD dock for a region using {@link HudProfile} widget bitflags.
      */
-    public static HudKit.Dock formatCockpitDock(RegionEngine r, long frameTick, boolean compact) {
+    public static HudKit.Dock formatCockpitDock(RegionEngine r, long frameTick, int widgetMask) {
+        boolean showSpeed  = HudProfile.has(widgetMask, HudProfile.WIDGET_SPEED);
+        boolean showScope  = HudProfile.has(widgetMask, HudProfile.WIDGET_SCOPE);
+        boolean showProbes = HudProfile.has(widgetMask, HudProfile.WIDGET_PROBES);
+        boolean showTiming = HudProfile.has(widgetMask, HudProfile.WIDGET_TIMING);
+        boolean showStatus = HudProfile.has(widgetMask, HudProfile.WIDGET_STATUS);
+        boolean compact = (widgetMask == HudProfile.PRESET_COMPACT);
         RegionEngine.StepStats st = r.getLastStats();
         boolean warping = r.isWarpActive();
         boolean paused = r.isPaused();
@@ -480,19 +553,24 @@ public final class NucleationHudManager {
                     : " TPS";
         }
 
-        // Pill 1: Core compact shrink-wrapped telemetry pill (always present)
+        // Pill 1: Core compact shrink-wrapped telemetry pill
         HudKit.Dock dock = HudKit.dock();
-        var core = dock.pill(rimRgb)
-                .icon(iconGlyph, iconRgb, iconPlain)
-                .gap(3)
-                .truncatedText(r.getName(), 48, HudKit.WHITE, true)
-                .gap(5)
-                .text(valText, valRgb, true)
-                .text(subText, HudKit.MUTED, false);
-        if (compact && r.isRemoteBackend()) {
-            core.gap(4).text("☁", HudKit.CYAN, false);
+        if (showSpeed) {
+            var core = dock.pill(rimRgb)
+                    .icon(iconGlyph, iconRgb, iconPlain)
+                    .gap(3)
+                    .truncatedText(r.getName(), 48, HudKit.WHITE, true)
+                    .gap(5)
+                    .text(valText, valRgb, true)
+                    .text(subText, HudKit.MUTED, false);
+            if (compact && r.isRemoteBackend()) {
+                core.gap(4).text("☁", HudKit.CYAN, false);
+            }
+            if (compact && r.isBreakpointArmed()) {
+                core.gap(4).text("🎯", HudKit.AMBER, false);
+            }
+            core.done();
         }
-        core.done();
 
         // Compact preset stays unobtrusive: only pop a second chip if actively warping or lagging
         if (compact) {
@@ -515,7 +593,8 @@ public final class NucleationHudManager {
             return dock;
         }
 
-        // Pill 2: Adaptive mini oscilloscope / warp gauge / timeline scrubber (ONLY shown when useful!)
+        // Pill 2: Adaptive mini oscilloscope / warp gauge / timeline scrubber
+        if (showScope) {
         if (warping) {
             long req = Math.max(1L, r.getWarpRequestedTicks());
             long done = Math.min(req, r.getWarpExecutedTicks());
@@ -566,9 +645,10 @@ public final class NucleationHudManager {
                     .done();
             }
         }
+        } // end showScope
 
-        // Pill 3: Live multi-channel Redstone Probe signal meter (ONLY when probes are attached!)
-        if (r.getProbeCount() > 0 && !warping) {
+        // Pill 3: Live multi-channel Redstone Probe signal meter
+        if (showProbes && r.getProbeCount() > 0 && !warping) {
             List<ProbeScopeOverlay.ProbeReading> readings = r.getLiveProbeReadings(8);
             if (!readings.isEmpty()) {
                 int[] levels = new int[readings.size()];
@@ -588,48 +668,72 @@ public final class NucleationHudManager {
             }
         }
 
-        // Pill 4: Compact REC LED chip (ONLY while recording!)
-        if (recording) {
-            boolean blink = ((frameTick >> 2) & 1L) == 0L;
-            dock.pill(HudKit.CRIMSON)
+        // Pill 4: Compact timing chip (when WIDGET_TIMING enabled)
+        if (showTiming) {
+            double simMs = r.getAvgSimMs();
+            double flushMs = r.getAvgFlushMs();
+            int timingRgb = (lagging || flushMs >= 4.0) ? HudKit.AMBER : HudKit.MUTED;
+            dock.pill(lagging ? HudKit.CRIMSON : HudKit.SLATE)
                     .padding(5, 5)
-                    .icon(NucleationHudAssets.ICON_REC, blink ? HudKit.CRIMSON : 0x7A242D, "●")
-                    .gap(2)
-                    .text(Long.toString(histFrames), HudKit.WHITE, true)
-                .done();
-        } else if (lagging) {
-            // Compact bottleneck chip ONLY when lagging
-            double hotMs = Math.max(r.getAvgSimMs(), r.getAvgFlushMs());
-            String kind = r.getAvgFlushMs() >= r.getAvgSimMs() ? "flush" : "sim";
-            dock.pill(HudKit.CRIMSON)
-                    .padding(5, 5)
-                    .text(String.format(Locale.ROOT, "%s %.1fms", kind, hotMs), HudKit.AMBER, false)
+                    .text("#" + formatCount(st.totalTicks()), HudKit.WHITE, false)
+                    .gap(4)
+                    .text(String.format(Locale.ROOT, "%.1f/%.1fms", simMs, flushMs), timingRgb, false)
                 .done();
         }
 
-        // Pill 5: Remote compute worker badge (ONLY when offloaded to nucleation-worker)
-        if (r.isRemoteBackend()) {
-            double rttMs = r.getLastBackendRttMicros() / 1000.0;
-            String rttStr = rttMs >= 10.0
-                    ? String.format(Locale.ROOT, "☁ %.0fms", rttMs)
-                    : String.format(Locale.ROOT, "☁ %.1fms", rttMs);
-            dock.pill(HudKit.CYAN)
-                    .padding(5, 5)
-                    .text(rttStr, HudKit.CYAN, false)
-                .done();
+        // Pill 5: Contextual status chips (Breakpoint / REC / bottleneck / Remote cloud RTT)
+        if (showStatus) {
+            if (r.isBreakpointArmed()) {
+                dock.pill(HudKit.AMBER)
+                        .padding(5, 5)
+                        .text("🎯 CH" + r.getBreakpointChannel(), HudKit.AMBER, true)
+                    .done();
+            } else if (recording) {
+                boolean blink = ((frameTick >> 2) & 1L) == 0L;
+                dock.pill(HudKit.CRIMSON)
+                        .padding(5, 5)
+                        .icon(NucleationHudAssets.ICON_REC, blink ? HudKit.CRIMSON : 0x7A242D, "●")
+                        .gap(2)
+                        .text(Long.toString(histFrames), HudKit.WHITE, true)
+                    .done();
+            } else if (lagging && !showTiming) {
+                double hotMs = Math.max(r.getAvgSimMs(), r.getAvgFlushMs());
+                String kind = r.getAvgFlushMs() >= r.getAvgSimMs() ? "flush" : "sim";
+                dock.pill(HudKit.CRIMSON)
+                        .padding(5, 5)
+                        .text(String.format(Locale.ROOT, "%s %.1fms", kind, hotMs), HudKit.AMBER, false)
+                    .done();
+            }
+
+            if (r.isRemoteBackend()) {
+                double rttMs = r.getLastBackendRttMicros() / 1000.0;
+                String rttStr = rttMs >= 10.0
+                        ? String.format(Locale.ROOT, "☁ %.0fms", rttMs)
+                        : String.format(Locale.ROOT, "☁ %.1fms", rttMs);
+                dock.pill(HudKit.CYAN)
+                        .padding(5, 5)
+                        .text(rttStr, HudKit.CYAN, false)
+                    .done();
+            }
         }
 
         return dock;
     }
 
-    /**
-     * Builds the layered 3D surface/world-pinned glass HUD for a region:
-     * <ul>
-     *   <li><b>Row 1:</b> Core region speed pill + live 8-bar oscilloscope / warp gauge / timeline scrubber.</li>
-     *   <li><b>Row 2:</b> Compact tick + frame timing chip, plus live color-coded probes / REC / Save chips when active.</li>
-     * </ul>
-     */
     public static HudKit.Layered3d buildPinned3dHud(RegionEngine r, long frameTick) {
+        return buildPinned3dHud(r, frameTick, HudProfile.PRESET_COCKPIT);
+    }
+
+    /**
+     * Builds a composable 3D surface/world-pinned glass HUD driven by the exact same
+     * {@link HudProfile} widget bitmask as the hotbar cockpit.
+     */
+    public static HudKit.Layered3d buildPinned3dHud(RegionEngine r, long frameTick, int widgetMask) {
+        boolean showSpeed  = HudProfile.has(widgetMask, HudProfile.WIDGET_SPEED);
+        boolean showScope  = HudProfile.has(widgetMask, HudProfile.WIDGET_SCOPE);
+        boolean showProbes = HudProfile.has(widgetMask, HudProfile.WIDGET_PROBES);
+        boolean showTiming = HudProfile.has(widgetMask, HudProfile.WIDGET_TIMING);
+        boolean showStatus = HudProfile.has(widgetMask, HudProfile.WIDGET_STATUS);
         RegionEngine.StepStats st = r.getLastStats();
         boolean warping = r.isWarpActive();
         boolean paused = r.isPaused();
@@ -697,17 +801,23 @@ public final class NucleationHudManager {
                     : " TPS";
         }
 
-        // Row 1: Primary region pill + always-visible live 8-bar scope / warp gauge / timeline scrubber
+        // Row 1: Primary region pill + live 8-bar scope / warp gauge / timeline scrubber
         HudKit.Dock row1 = HudKit.dock();
-        row1.pill(rimRgb)
-                .icon(iconGlyph, rimRgb, iconPlain)
-                .gap(3)
-                .truncatedText(r.getName(), 56, HudKit.WHITE, true)
-                .gap(5)
-                .text(valText, valRgb, true)
-                .text(subText, HudKit.MUTED, false)
-            .done();
+        if (showSpeed) {
+            var p1 = row1.pill(rimRgb)
+                    .icon(iconGlyph, rimRgb, iconPlain)
+                    .gap(3)
+                    .truncatedText(r.getName(), 56, HudKit.WHITE, true)
+                    .gap(5)
+                    .text(valText, valRgb, true)
+                    .text(subText, HudKit.MUTED, false);
+            if (!showStatus && r.isRemoteBackend()) {
+                p1.gap(4).text("☁", HudKit.CYAN, false);
+            }
+            p1.done();
+        }
 
+        if (showScope) {
         if (warping) {
             long req = Math.max(1L, r.getWarpRequestedTicks());
             long done = Math.min(req, r.getWarpExecutedTicks());
@@ -748,19 +858,22 @@ public final class NucleationHudManager {
                     .bars(levels, rgbs, "")
                 .done();
         }
+        } // end showScope
 
-        // Row 2: Compact tick + frame ms chip, plus live probes / REC / Save chips when active
+        // Row 2: Composable timing + probes + status chips (omitted completely when empty!)
         HudKit.Dock row2 = HudKit.dock();
-        double simMs = r.getAvgSimMs();
-        double flushMs = r.getAvgFlushMs();
-        int timingRgb = (lagging || flushMs >= 4.0) ? HudKit.AMBER : HudKit.MUTED;
-        row2.pill(lagging ? HudKit.CRIMSON : HudKit.SLATE)
-                .text("#" + formatCount(st.totalTicks()), HudKit.WHITE, false)
-                .gap(5)
-                .text(String.format(Locale.ROOT, "%.1f/%.1fms", simMs, flushMs), timingRgb, false)
-            .done();
+        if (showTiming) {
+            double simMs = r.getAvgSimMs();
+            double flushMs = r.getAvgFlushMs();
+            int timingRgb = (lagging || flushMs >= 4.0) ? HudKit.AMBER : HudKit.MUTED;
+            row2.pill(lagging ? HudKit.CRIMSON : HudKit.SLATE)
+                    .text("#" + formatCount(st.totalTicks()), HudKit.WHITE, false)
+                    .gap(5)
+                    .text(String.format(Locale.ROOT, "%.1f/%.1fms", simMs, flushMs), timingRgb, false)
+                .done();
+        }
 
-        if (r.getProbeCount() > 0) {
+        if (showProbes && r.getProbeCount() > 0) {
             List<ProbeScopeOverlay.ProbeReading> readings = r.getLiveProbeReadings(8);
             if (!readings.isEmpty()) {
                 int[] levels = new int[readings.size()];
@@ -780,35 +893,49 @@ public final class NucleationHudManager {
             }
         }
 
-        if (recording) {
-            boolean blink = ((frameTick >> 2) & 1L) == 0L;
-            row2.pill(HudKit.CRIMSON)
-                    .padding(5, 5)
-                    .icon(NucleationHudAssets.ICON_REC, blink ? HudKit.CRIMSON : 0x7A242D, "●")
-                    .gap(2)
-                    .text(Long.toString(histFrames), HudKit.WHITE, true)
-                .done();
-        } else if (r.hasCheckpoint()) {
-            row2.pill(HudKit.EMERALD)
-                    .padding(5, 5)
-                    .icon(NucleationHudAssets.ICON_SAVE, HudKit.EMERALD, "💾")
-                    .gap(2)
-                    .text("#" + formatCount(r.getCheckpointTick()), HudKit.MUTED, false)
-                .done();
+        if (showStatus) {
+            if (r.isBreakpointArmed()) {
+                row2.pill(HudKit.AMBER)
+                        .padding(5, 5)
+                        .text("🎯 CH" + r.getBreakpointChannel(), HudKit.AMBER, true)
+                    .done();
+            } else if (recording) {
+                boolean blink = ((frameTick >> 2) & 1L) == 0L;
+                row2.pill(HudKit.CRIMSON)
+                        .padding(5, 5)
+                        .icon(NucleationHudAssets.ICON_REC, blink ? HudKit.CRIMSON : 0x7A242D, "●")
+                        .gap(2)
+                        .text(Long.toString(histFrames), HudKit.WHITE, true)
+                    .done();
+            } else if (r.hasCheckpoint()) {
+                row2.pill(HudKit.EMERALD)
+                        .padding(5, 5)
+                        .icon(NucleationHudAssets.ICON_SAVE, HudKit.EMERALD, "💾")
+                        .gap(2)
+                        .text("#" + formatCount(r.getCheckpointTick()), HudKit.MUTED, false)
+                    .done();
+            }
+
+            if (r.isRemoteBackend()) {
+                double rttMs = r.getLastBackendRttMicros() / 1000.0;
+                String rttStr = rttMs >= 10.0
+                        ? String.format(Locale.ROOT, "☁ %.0fms", rttMs)
+                        : String.format(Locale.ROOT, "☁ %.1fms", rttMs);
+                row2.pill(HudKit.CYAN)
+                        .padding(5, 5)
+                        .text(rttStr, HudKit.CYAN, false)
+                    .done();
+            }
         }
 
-        if (r.isRemoteBackend()) {
-            double rttMs = r.getLastBackendRttMicros() / 1000.0;
-            String rttStr = rttMs >= 10.0
-                    ? String.format(Locale.ROOT, "☁ %.0fms", rttMs)
-                    : String.format(Locale.ROOT, "☁ %.1fms", rttMs);
-            row2.pill(HudKit.CYAN)
-                    .padding(5, 5)
-                    .text(rttStr, HudKit.CYAN, false)
-                .done();
+        List<HudKit.Layered3d> rows = new ArrayList<>(2);
+        if (!row1.isEmpty()) {
+            rows.add(row1.buildLayered3d());
         }
-
-        return HudKit.stack3d(List.of(row1.buildLayered3d(), row2.buildLayered3d()));
+        if (!row2.isEmpty()) {
+            rows.add(row2.buildLayered3d());
+        }
+        return rows.isEmpty() ? row1.buildLayered3d() : HudKit.stack3d(rows);
     }
 
     // ---- 1B. Clean 1-line ActionBar (fallback when resource pack is declined) ----

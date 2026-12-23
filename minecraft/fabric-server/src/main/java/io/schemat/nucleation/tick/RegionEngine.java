@@ -299,6 +299,13 @@ public final class RegionEngine {
     private int lastAnnouncedTier = -1;
     private boolean awaitingAutocompileNotice = false;
 
+    // Hardware debugger auto-breakpoint state (single-shot trigger -> auto-pause + history scrub)
+    private volatile boolean breakpointArmed = false;
+    private volatile int breakpointChannel = 0;
+    private volatile int breakpointMode = 0;
+    private volatile int breakpointThreshold = 0;
+    private volatile boolean lastProbeFrozen = false;
+
     // Visual UX: particle outline timer, shader field overlay, probe/scope overlay, map syncer, warp BossBar, and smart flush hint.
     private final RegionShaderOverlay shaderOverlay;
     private final ProbeScopeOverlay probeOverlay;
@@ -1974,7 +1981,13 @@ public final class RegionEngine {
     public PinnedHudOverlay.SavedPin pinHudSurface(
             ServerLevel level, ServerPlayer player, Direction explicitFace, float scaleOverride
     ) {
-        PinnedHudOverlay.SavedPin pin = pinnedHudOverlay.pinToSurface(level, player, explicitFace, scaleOverride);
+        return pinHudSurface(level, player, explicitFace, scaleOverride, "cockpit");
+    }
+
+    public PinnedHudOverlay.SavedPin pinHudSurface(
+            ServerLevel level, ServerPlayer player, Direction explicitFace, float scaleOverride, String preset
+    ) {
+        PinnedHudOverlay.SavedPin pin = pinnedHudOverlay.pinToSurface(level, player, explicitFace, scaleOverride, preset);
         pinnedHudOverlay.forceTick(level, this);
         return pin;
     }
@@ -1982,7 +1995,13 @@ public final class RegionEngine {
     public PinnedHudOverlay.SavedPin pinHudWorld(
             ServerLevel level, ServerPlayer player, float scaleOverride
     ) {
-        PinnedHudOverlay.SavedPin pin = pinnedHudOverlay.pinInWorld(level, player, scaleOverride);
+        return pinHudWorld(level, player, scaleOverride, "cockpit");
+    }
+
+    public PinnedHudOverlay.SavedPin pinHudWorld(
+            ServerLevel level, ServerPlayer player, float scaleOverride, String preset
+    ) {
+        PinnedHudOverlay.SavedPin pin = pinnedHudOverlay.pinInWorld(level, player, scaleOverride, preset);
         pinnedHudOverlay.forceTick(level, this);
         return pin;
     }
@@ -1993,6 +2012,26 @@ public final class RegionEngine {
             pinnedHudOverlay.forceTick(level, this);
         }
         return n;
+    }
+
+    public int setPinnedHudPreset(ServerLevel level, String preset) {
+        int n = pinnedHudOverlay.setPreset(preset);
+        if (n > 0 && level != null) {
+            pinnedHudOverlay.forceTick(level, this);
+        }
+        return n;
+    }
+
+    public int setPinnedHudWidget(ServerLevel level, int widgetBit, Boolean explicit) {
+        int n = pinnedHudOverlay.setWidget(widgetBit, explicit);
+        if (n > 0 && level != null) {
+            pinnedHudOverlay.forceTick(level, this);
+        }
+        return n;
+    }
+
+    public int getPinnedHudEffectiveMask() {
+        return pinnedHudOverlay.getFirstEffectiveMask();
     }
 
     public int clearPinnedHuds(ServerLevel level) {
@@ -2936,21 +2975,154 @@ public final class RegionEngine {
         return packedOut[0] != null ? packedOut[0] : new int[]{0, 0, -1, 0, 0, 0};
     }
 
+    public boolean isBreakpointArmed() {
+        return breakpointArmed;
+    }
+
+    public int getBreakpointChannel() {
+        return breakpointChannel;
+    }
+
+    public String getBreakpointSummary() {
+        if (breakpointChannel <= 0) {
+            return "none";
+        }
+        String modeStr = switch (breakpointMode) {
+            case 1 -> "falling";
+            case 2 -> ">" + breakpointThreshold;
+            case 3 -> "<" + breakpointThreshold;
+            case 4 -> "==" + breakpointThreshold;
+            default -> "rising";
+        };
+        return "CH" + breakpointChannel + " " + modeStr;
+    }
+
+    /**
+     * Hardware debugger breakpoint: auto-enables tick history recording (1024 frames)
+     * and arms a single-shot probe trigger. When the condition trips in Rust, the region
+     * automatically pauses on that exact tick so players can scrub backward with `/nuc back`.
+     */
+    public String armBreakpoint(ServerLevel level, int channelId, int mode, int threshold) {
+        if (!cachedHistoryRecording) {
+            setHistoryRecording(true, 1024);
+        }
+        this.breakpointChannel = channelId;
+        this.breakpointMode = mode;
+        this.breakpointThreshold = threshold;
+        this.lastProbeFrozen = false;
+        this.breakpointArmed = true;
+        setProbeTriggerEx(level, channelId, mode, threshold, true);
+        return getBreakpointSummary();
+    }
+
+    public boolean rearmBreakpoint(ServerLevel level) {
+        if (breakpointChannel <= 0) {
+            return false;
+        }
+        this.lastProbeFrozen = false;
+        this.breakpointArmed = true;
+        rearmProbeTrigger(level);
+        if (paused) {
+            setPaused(false);
+        }
+        return true;
+    }
+
+    public void clearBreakpoint(ServerLevel level) {
+        this.breakpointArmed = false;
+        this.breakpointChannel = 0;
+        this.lastProbeFrozen = false;
+        setProbeTriggerEx(level, 0, 0, 0, false);
+    }
+
+    /**
+     * Attach up to {@code maxBits} labeled probes along a horizontal bus starting at {@code startPos}
+     * stepping along {@code stepDir}. Stops on air or outside the region bounds.
+     */
+    public List<Integer> addBusProbes(ServerLevel level, BlockPos startPos, Direction stepDir, String baseLabel, int maxBits) {
+        int limit = Math.max(1, Math.min(16, maxBits));
+        List<Integer> added = new ArrayList<>(limit);
+        BlockPos cur = startPos;
+        for (int i = 0; i < limit; i++) {
+            if (!box.isInside(cur)) {
+                break;
+            }
+            BlockState st = level.getBlockState(cur);
+            if (st.isAir()) {
+                // Allow 1-block gap (2-wide bus spacing) before stopping
+                BlockPos skip = cur.relative(stepDir);
+                if (i > 0 && box.isInside(skip) && !level.getBlockState(skip).isAir()) {
+                    cur = skip;
+                } else {
+                    break;
+                }
+            }
+            String lbl = baseLabel + "[" + i + "]";
+            int ch = addProbe(level, cur, lbl);
+            added.add(ch);
+            cur = cur.relative(stepDir);
+        }
+        return added;
+    }
+
     private void refreshProbeOverlay(ServerLevel level) {
         if (activeProbeCount <= 0 || level == null || handle == 0) {
             return;
         }
-        // Skip JNI fetch completely when zero players are within 112 blocks of the region or scope!
-        if (!probeOverlay.hasPotentialViewers(level)) {
+        // Skip JNI fetch when zero players are nearby UNLESS a hardware breakpoint is actively armed!
+        if (!breakpointArmed && !probeOverlay.hasPotentialViewers(level)) {
             return;
         }
-        // At accelerated rates (>1x), update scope visuals at 10 Hz while Rust samples every tick at 100% accuracy.
-        if (rate > 1 && (serverTickCounter & 1) == 1) {
+        // At accelerated rates (>1x), update scope visuals at 10 Hz unless a breakpoint is armed.
+        if (!breakpointArmed && rate > 1 && (serverTickCounter & 1) == 1) {
             return;
         }
         int[] packed = fetchProbesPacked();
         activeProbeCount = packed.length > 0 ? packed[0] : 0;
+        if (breakpointArmed && packed.length >= ProbeScopeOverlay.PACKED_HEADER_LEN) {
+            boolean frozen = (packed[3] & 4) != 0;
+            if (frozen && !lastProbeFrozen) {
+                lastProbeFrozen = true;
+                breakpointArmed = false;
+                if (activeWarp) {
+                    cancelWarp();
+                }
+                if (!paused) {
+                    setPaused(true);
+                }
+                notifyBreakpointHit(level);
+            }
+        }
         probeOverlay.tick(level, packed, name);
+    }
+
+    private void notifyBreakpointHit(ServerLevel level) {
+        long hitTick = lastStats.totalTicks();
+        String chLabel = probeOverlay.getLabel(breakpointChannel);
+        String cond = getBreakpointSummary();
+        BoundingBox notifyBox = box.inflatedBy(96);
+        MutableComponent chat = Component.literal("🎯 ").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD)
+                .append(Component.literal(name).withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
+                .append(Component.literal(" · Breakpoint hit: ").withStyle(ChatFormatting.GRAY))
+                .append(Component.literal(cond).withStyle(ChatFormatting.YELLOW, ChatFormatting.BOLD))
+                .append(Component.literal(" (" + chLabel + ") @ #" + hitTick + "  ").withStyle(ChatFormatting.GRAY))
+                .append(NucleationUi.pill("◀ -1t", "/nuc back 1 " + name, "Scrub back 1 gametick", ChatFormatting.AQUA))
+                .append(Component.literal(" "))
+                .append(NucleationUi.pill("◀ -5t", "/nuc back 5 " + name, "Scrub back 5 gameticks", ChatFormatting.AQUA))
+                .append(Component.literal(" "))
+                .append(NucleationUi.pill("▶ +1t", "/nuc step 1 " + name, "Step forward 1 gametick", ChatFormatting.GREEN))
+                .append(Component.literal(" "))
+                .append(NucleationUi.pill("▶ Resume", "/nuc resume " + name, "Resume running", ChatFormatting.GREEN))
+                .append(Component.literal(" "))
+                .append(NucleationUi.pill("🎯 Re-arm", "/nuc break arm " + name, "Re-arm breakpoint & resume", ChatFormatting.GOLD))
+                .append(Component.literal(" "))
+                .append(NucleationUi.pill("📤 VCD", "/nuc scope export " + name, "Export captured waveform to VCD", ChatFormatting.LIGHT_PURPLE));
+        for (ServerPlayer p : level.players()) {
+            if (notifyBox.isInside(p.blockPosition())) {
+                p.sendSystemMessage(chat);
+                NucleationHudManager.showBreakpointToast(p, name, breakpointChannel, chLabel, hitTick);
+            }
+        }
     }
 
     public StepStats stepAndFlushInline(ServerLevel level, long ticks, boolean stopOnQuiescent) {

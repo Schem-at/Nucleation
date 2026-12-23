@@ -52,8 +52,8 @@ public final class PinnedHudOverlay {
 
     /** Serializable pin descriptor saved in {@code nucleation-regions.json}. */
     public static final class SavedPin {
-        public String mode = "surface"; // "surface" or "world"
-        public String face = "north";   // north, south, east, west, up
+        public String mode = "surface";   // "surface" or "world"
+        public String face = "north";     // north, south, east, west, up
         public float relU = 0.5f;
         public float relV = 0.5f;
         public double worldX;
@@ -61,8 +61,16 @@ public final class PinnedHudOverlay {
         public double worldZ;
         public float yaw = 0.0f;
         public float scale = 1.6f;
+        /** Composable HUD preset: compact, cockpit, debug, probes, timing. */
+        public String preset = "cockpit";
+        /** Optional explicit HudProfile widget bitmask (-1 = follow preset). */
+        public int widgetMask = -1;
 
         public SavedPin() {}
+
+        public int effectiveWidgetMask() {
+            return HudProfile.resolveEffectiveMask(preset, widgetMask);
+        }
     }
 
     private static final class ActivePin {
@@ -109,6 +117,12 @@ public final class PinnedHudOverlay {
 
     /** Pin onto a face of the simulation box (auto-detecting the face + hit point if {@code explicitFace == null}). */
     public SavedPin pinToSurface(ServerLevel level, ServerPlayer player, Direction explicitFace, float scaleOverride) {
+        return pinToSurface(level, player, explicitFace, scaleOverride, "cockpit");
+    }
+
+    public SavedPin pinToSurface(
+            ServerLevel level, ServerPlayer player, Direction explicitFace, float scaleOverride, String preset
+    ) {
         Vec3 eye = player.getEyePosition();
         Vec3 look = player.getLookAngle();
         double minX = box.minX();
@@ -179,6 +193,8 @@ public final class PinnedHudOverlay {
         spec.relV = relV;
         spec.yaw = snapCardinalYaw(player.getYRot());
         spec.scale = scale;
+        spec.preset = HudProfile.normalizePreset(preset);
+        spec.widgetMask = -1;
 
         // Replace any existing surface pin on the exact same face so re-running repositions cleanly
         removeSurfacePinsOnFace(level, spec.face);
@@ -188,6 +204,10 @@ public final class PinnedHudOverlay {
 
     /** Pin a floating 3D glass HUD right in front of the player in free world space. */
     public SavedPin pinInWorld(ServerLevel level, ServerPlayer player, float scaleOverride) {
+        return pinInWorld(level, player, scaleOverride, "cockpit");
+    }
+
+    public SavedPin pinInWorld(ServerLevel level, ServerPlayer player, float scaleOverride, String preset) {
         Vec3 pos = player.getEyePosition().add(player.getLookAngle().scale(3.2));
         SavedPin spec = new SavedPin();
         spec.mode = "world";
@@ -196,6 +216,8 @@ public final class PinnedHudOverlay {
         spec.worldZ = pos.z;
         spec.yaw = player.getYRot();
         spec.scale = scaleOverride > 0.0f ? clampScale(scaleOverride) : 1.5f;
+        spec.preset = HudProfile.normalizePreset(preset);
+        spec.widgetMask = -1;
 
         // Replace existing world pin if any, or allow multiple surface + 1 world pin
         Iterator<ActivePin> it = pins.iterator();
@@ -217,6 +239,30 @@ public final class PinnedHudOverlay {
             pin.lastScale = Float.NaN; // force transform refresh on next tick
         }
         return pins.size();
+    }
+
+    public int setPreset(String preset) {
+        String norm = HudProfile.normalizePreset(preset);
+        for (ActivePin pin : pins) {
+            pin.spec.preset = norm;
+            pin.spec.widgetMask = -1;
+        }
+        return pins.size();
+    }
+
+    public int setWidget(int widgetBit, Boolean explicit) {
+        for (ActivePin pin : pins) {
+            int cur = pin.spec.effectiveWidgetMask();
+            boolean nextVal = explicit != null ? explicit : !HudProfile.has(cur, widgetBit);
+            int nextMask = HudProfile.setWidget(cur, widgetBit, nextVal);
+            pin.spec.widgetMask = nextMask;
+            pin.spec.preset = HudProfile.presetLabelForMask(nextMask);
+        }
+        return pins.size();
+    }
+
+    public int getFirstEffectiveMask() {
+        return pins.isEmpty() ? HudProfile.PRESET_COCKPIT : pins.get(0).spec.effectiveWidgetMask();
     }
 
     public int clearAll(ServerLevel level) {
@@ -290,10 +336,13 @@ public final class PinnedHudOverlay {
             return;
         }
 
-        // Build the shared layered 3D HUD once per tick for all pins on this region!
-        HudKit.Layered3d layered = NucleationHudManager.buildPinned3dHud(region, tickCounter);
+        // Cache built layered 3D HUDs by effective widget mask so pins sharing a layout build once!
+        java.util.Map<Integer, HudKit.Layered3d> cacheByMask = new java.util.HashMap<>(2);
 
         for (ActivePin pin : pins) {
+            int mask = pin.spec.effectiveWidgetMask();
+            HudKit.Layered3d layered = cacheByMask.computeIfAbsent(
+                    mask, m -> NucleationHudManager.buildPinned3dHud(region, tickCounter, m));
             Pose pose = computePose(pin.spec);
             ensureEntities(level, pin, pose);
 

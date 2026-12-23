@@ -57,6 +57,7 @@ public final class NucleationSpigotPlugin extends JavaPlugin {
 
         SpigotRegionManager.loadRegions(this);
         this.tickTask = Bukkit.getScheduler().runTaskTimer(this, SpigotRegionManager::tickAll, 1L, 1L);
+        SpigotUpdater.checkOnStartup(this);
     }
 
     @Override
@@ -65,6 +66,7 @@ public final class NucleationSpigotPlugin extends JavaPlugin {
             tickTask.cancel();
             tickTask = null;
         }
+        SpigotHudManager.clearAll();
         SpigotRegionManager.shutdownAll();
         SpigotPackServer.stop();
     }

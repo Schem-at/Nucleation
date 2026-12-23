@@ -163,8 +163,14 @@ public final class SpigotRegionEngine {
 
     private final SpigotShaderOverlay shaderOverlay;
     private final SpigotProbeScopeOverlay probeOverlay;
+    private final SpigotPinnedHudOverlay pinnedHudOverlay;
     private final SpigotMapDisplaySyncer mapSyncer;
     private volatile int activeProbeCount = 0;
+    private volatile boolean breakpointArmed = false;
+    private volatile int breakpointChannel = 0;
+    private volatile int breakpointMode = 0;
+    private volatile int breakpointThreshold = 0;
+    private volatile boolean lastProbeFrozen = false;
     private BossBar warpBossBar = null;
 
     private int[] overflowBlockDeltas = null;
@@ -183,10 +189,17 @@ public final class SpigotRegionEngine {
     private long workerSliceTicks = 32;
 
     private static final int TPS_WINDOW = 20;
+    private static final int ADV_WINDOW = 32;
     private final long[] sampleWallNs = new long[TPS_WINDOW];
     private final long[] sampleSimTicks = new long[TPS_WINDOW];
     private final long[] sampleFlushNs = new long[TPS_WINDOW];
     private final long[] sampleSimNs = new long[TPS_WINDOW];
+    private final long[] advWallNs = new long[ADV_WINDOW];
+    private final long[] advSimTicks = new long[ADV_WINDOW];
+    private int advIdx = 0;
+    private int advCount = 0;
+    private long lastAdvTicks = -1L;
+    private long lastAdvWallNs = 0L;
     private int sampleIdx = 0;
     private int sampleCount = 0;
     private volatile double actualTps = 0.0;
@@ -217,6 +230,7 @@ public final class SpigotRegionEngine {
         this.handle = handle;
         this.shaderOverlay = new SpigotShaderOverlay(plugin, box);
         this.probeOverlay = new SpigotProbeScopeOverlay(plugin, box);
+        this.pinnedHudOverlay = new SpigotPinnedHudOverlay(box);
         this.mapSyncer = new SpigotMapDisplaySyncer(box);
         this.mapSyncer.maybeRefreshMaps(world, 0L);
 
@@ -636,6 +650,10 @@ public final class SpigotRegionEngine {
     private void resetTpsWindow() {
         this.sampleIdx = 0;
         this.sampleCount = 0;
+        this.advIdx = 0;
+        this.advCount = 0;
+        this.lastAdvTicks = -1L;
+        this.lastAdvWallNs = 0L;
         this.actualTps = 0.0;
     }
 
@@ -649,12 +667,45 @@ public final class SpigotRegionEngine {
         sampleSimNs[slot] = lastStats.elapsedNs();
         sampleIdx = (slot + 1) % TPS_WINDOW;
         if (sampleCount < TPS_WINDOW) sampleCount++;
-        if (sampleCount >= 2) {
-            int oldest = (sampleIdx - sampleCount + TPS_WINDOW) % TPS_WINDOW;
-            double dtSec = (nowNs - sampleWallNs[oldest]) / 1e9;
-            long dTicks = Math.max(0L, curTicks - sampleSimTicks[oldest]);
-            this.actualTps = dtSec > 0.02 ? (dTicks / dtSec) : 0.0;
+
+        if (lastAdvTicks < 0L || curTicks < lastAdvTicks) {
+            advIdx = 0;
+            advCount = 1;
+            advWallNs[0] = nowNs;
+            advSimTicks[0] = curTicks;
+            lastAdvTicks = curTicks;
+            lastAdvWallNs = nowNs;
+        } else if (curTicks > lastAdvTicks) {
+            advIdx = (advIdx + 1) % ADV_WINDOW;
+            advWallNs[advIdx] = nowNs;
+            advSimTicks[advIdx] = curTicks;
+            if (advCount < ADV_WINDOW) advCount++;
+            lastAdvTicks = curTicks;
+            lastAdvWallNs = nowNs;
+            if (advCount >= 2) {
+                int oldest = advIdx;
+                for (int i = 1; i < advCount; i++) {
+                    int cand = (advIdx - i + ADV_WINDOW) % ADV_WINDOW;
+                    oldest = cand;
+                    if (nowNs - advWallNs[cand] >= 1_500_000_000L) break;
+                }
+                double dtSec = (nowNs - advWallNs[oldest]) / 1e9;
+                long dTicks = Math.max(0L, curTicks - advSimTicks[oldest]);
+                if (dtSec > 0.02) {
+                    double rawTps = dTicks / dtSec;
+                    this.actualTps = (this.actualTps <= 0.0) ? rawTps : (this.actualTps * 0.55 + rawTps * 0.45);
+                }
+            }
+        } else if (!paused && advCount >= 2) {
+            double graceSec = Math.max(1.0, 2.0 / Math.max(0.1, getTargetTps()));
+            if ((nowNs - lastAdvWallNs) / 1e9 > graceSec) {
+                int oldest = (advIdx - advCount + 1 + ADV_WINDOW) % ADV_WINDOW;
+                double dtSec = (nowNs - advWallNs[oldest]) / 1e9;
+                long dTicks = Math.max(0L, curTicks - advSimTicks[oldest]);
+                this.actualTps = dtSec > 0.02 ? (dTicks / dtSec) : 0.0;
+            }
         }
+
         long sumFlush = 0L, sumSim = 0L;
         for (int i = 0; i < sampleCount; i++) {
             int idx = (sampleIdx - 1 - i + TPS_WINDOW) % TPS_WINDOW;
@@ -882,6 +933,125 @@ public final class SpigotRegionEngine {
         return getHistoryInfo()[0] != 0L;
     }
 
+    public long getHistoryFrameCount() {
+        return getHistoryInfo()[1];
+    }
+
+    // ---- Composable 3D Pinned HUDs ----
+
+    public SpigotPinnedHudOverlay.SavedPin pinHudSurface(World world, Player player, String face, float scale, String preset) {
+        SpigotPinnedHudOverlay.SavedPin pin = pinnedHudOverlay.pinToSurface(world, player, face, scale, preset);
+        pinnedHudOverlay.forceTick(world, this);
+        return pin;
+    }
+
+    public SpigotPinnedHudOverlay.SavedPin pinHudWorld(World world, Player player, float scale, String preset) {
+        SpigotPinnedHudOverlay.SavedPin pin = pinnedHudOverlay.pinInWorld(world, player, scale, preset);
+        pinnedHudOverlay.forceTick(world, this);
+        return pin;
+    }
+
+    public int setPinnedHudScale(World world, float scale) {
+        int n = pinnedHudOverlay.setScale(scale);
+        if (n > 0 && world != null) pinnedHudOverlay.forceTick(world, this);
+        return n;
+    }
+
+    public int setPinnedHudPreset(World world, String preset) {
+        int n = pinnedHudOverlay.setPreset(preset);
+        if (n > 0 && world != null) pinnedHudOverlay.forceTick(world, this);
+        return n;
+    }
+
+    public int setPinnedHudWidget(World world, int bit, Boolean explicit) {
+        int n = pinnedHudOverlay.setWidget(bit, explicit);
+        if (n > 0 && world != null) pinnedHudOverlay.forceTick(world, this);
+        return n;
+    }
+
+    public int getPinnedHudEffectiveMask() {
+        return pinnedHudOverlay.getFirstEffectiveMask();
+    }
+
+    public int clearPinnedHuds() {
+        return pinnedHudOverlay.clearAll();
+    }
+
+    public List<SpigotPinnedHudOverlay.SavedPin> exportPinnedHuds() {
+        return pinnedHudOverlay.exportSavedPins();
+    }
+
+    public void restorePinnedHuds(List<SpigotPinnedHudOverlay.SavedPin> saved) {
+        pinnedHudOverlay.restoreSavedPins(saved);
+    }
+
+    // ---- Hardware Debugger Breakpoints & Bus Probing ----
+
+    public boolean isBreakpointArmed() { return breakpointArmed; }
+    public int getBreakpointChannel() { return breakpointChannel; }
+
+    public String getBreakpointSummary() {
+        if (breakpointChannel <= 0) return "none";
+        String m = switch (breakpointMode) {
+            case 1 -> "falling";
+            case 2 -> ">" + breakpointThreshold;
+            case 3 -> "<" + breakpointThreshold;
+            case 4 -> "==" + breakpointThreshold;
+            default -> "rising";
+        };
+        return "CH" + breakpointChannel + " " + m;
+    }
+
+    public String armBreakpoint(World world, int chId, int mode, int threshold) {
+        if (!isHistoryRecording()) {
+            setHistoryRecording(true, 1024);
+        }
+        this.breakpointChannel = chId;
+        this.breakpointMode = mode;
+        this.breakpointThreshold = threshold;
+        this.lastProbeFrozen = false;
+        this.breakpointArmed = true;
+        setProbeTriggerEx(world, chId, mode, threshold, true);
+        return getBreakpointSummary();
+    }
+
+    public boolean rearmBreakpoint(World world) {
+        if (breakpointChannel <= 0) return false;
+        this.lastProbeFrozen = false;
+        this.breakpointArmed = true;
+        rearmProbeTrigger(world);
+        if (paused) setPaused(false);
+        return true;
+    }
+
+    public void clearBreakpoint(World world) {
+        this.breakpointArmed = false;
+        this.breakpointChannel = 0;
+        this.lastProbeFrozen = false;
+        setProbeTriggerEx(world, 0, 0, 0, false);
+    }
+
+    public List<Integer> addBusProbes(World world, int sx, int sy, int sz, int dx, int dz, String baseLabel, int maxBits) {
+        int limit = Math.max(1, Math.min(16, maxBits));
+        List<Integer> added = new ArrayList<>(limit);
+        int x = sx, z = sz;
+        for (int i = 0; i < limit; i++) {
+            if (!box.contains(x, sy, z)) break;
+            if (world.getBlockAt(x, sy, z).getType().isAir()) {
+                int nx = x + dx, nz = z + dz;
+                if (i > 0 && box.contains(nx, sy, nz) && !world.getBlockAt(nx, sy, nz).getType().isAir()) {
+                    x = nx; z = nz;
+                } else {
+                    break;
+                }
+            }
+            int ch = addProbe(world, x, sy, z, baseLabel + "[" + i + "]");
+            added.add(ch);
+            x += dx; z += dz;
+        }
+        return added;
+    }
+
     /**
      * Pause this region, scrub tick history to {@code target} (relative delta if {@code relative},
      * else 0-based frame index), and flush all reverted blocks/containers/entities immediately.
@@ -987,6 +1157,7 @@ public final class SpigotRegionEngine {
         serverTickCounter++;
         mapSyncer.maybeRefreshMaps(world, serverTickCounter);
         shaderOverlay.tick(world, lastStats.tier(), activeWarp, paused);
+        pinnedHudOverlay.tick(world, this);
         refreshActivityVoxels(world);
         updateWarpBossBar(world);
 
@@ -1615,11 +1786,50 @@ public final class SpigotRegionEngine {
 
     private void refreshProbeOverlay(World world) {
         if (activeProbeCount <= 0 || world == null || handle == 0) return;
-        if (!probeOverlay.hasPotentialViewers(world)) return;
-        if (rate > 1 && (serverTickCounter & 1) == 1) return;
+        if (!breakpointArmed && !probeOverlay.hasPotentialViewers(world)) return;
+        if (!breakpointArmed && rate > 1 && (serverTickCounter & 1) == 1) return;
         int[] packed = fetchProbesPacked();
         activeProbeCount = packed.length > 0 ? packed[0] : 0;
+        if (breakpointArmed && packed.length >= 6) {
+            boolean frozen = (packed[3] & 4) != 0;
+            if (frozen && !lastProbeFrozen) {
+                lastProbeFrozen = true;
+                breakpointArmed = false;
+                if (activeWarp) cancelWarp();
+                if (!paused) setPaused(true);
+                notifyBreakpointHit(world);
+            }
+        }
         probeOverlay.tick(world, packed, name);
+    }
+
+    private void notifyBreakpointHit(World world) {
+        long hitTick = lastStats.totalTicks();
+        String chLabel = probeOverlay.getLabel(breakpointChannel);
+        String cond = getBreakpointSummary();
+        IntBox notify = box.inflatedBy(96);
+        net.md_5.bungee.api.chat.TextComponent msg = new net.md_5.bungee.api.chat.TextComponent(
+                ChatColor.GOLD + "" + ChatColor.BOLD + "🎯 " + ChatColor.WHITE + ChatColor.BOLD + name
+                        + ChatColor.GRAY + " · Breakpoint hit: " + ChatColor.YELLOW + ChatColor.BOLD + cond
+                        + ChatColor.GRAY + " (" + chLabel + ") @ #" + hitTick + "  ");
+        msg.addExtra(SpigotHudManager.actionPill("◀ -1t", "/nuc back 1 " + name, "Scrub back 1 tick", ChatColor.AQUA));
+        msg.addExtra(" ");
+        msg.addExtra(SpigotHudManager.actionPill("◀ -5t", "/nuc back 5 " + name, "Scrub back 5 ticks", ChatColor.AQUA));
+        msg.addExtra(" ");
+        msg.addExtra(SpigotHudManager.actionPill("▶ +1t", "/nuc step 1 " + name, "Step forward 1 tick", ChatColor.GREEN));
+        msg.addExtra(" ");
+        msg.addExtra(SpigotHudManager.actionPill("▶ Resume", "/nuc resume " + name, "Resume running", ChatColor.GREEN));
+        msg.addExtra(" ");
+        msg.addExtra(SpigotHudManager.actionPill("🎯 Re-arm", "/nuc break arm " + name, "Re-arm breakpoint & resume", ChatColor.GOLD));
+        msg.addExtra(" ");
+        msg.addExtra(SpigotHudManager.actionPill("📤 VCD", "/nuc scope export " + name, "Export waveform to VCD", ChatColor.LIGHT_PURPLE));
+        for (Player p : world.getPlayers()) {
+            Location l = p.getLocation();
+            if (notify.contains(l.getBlockX(), l.getBlockY(), l.getBlockZ())) {
+                p.spigot().sendMessage(msg);
+                SpigotHudManager.showBreakpointToast(p, name, breakpointChannel, chLabel, hitTick);
+            }
+        }
     }
 
     public void unbind() {
@@ -1627,6 +1837,7 @@ public final class SpigotRegionEngine {
         clearWarpBossBar();
         shaderOverlay.destroy();
         probeOverlay.destroy();
+        pinnedHudOverlay.clearAll();
         activeProbeCount = 0;
         if (keepLoaded) {
             setKeepLoaded(false);

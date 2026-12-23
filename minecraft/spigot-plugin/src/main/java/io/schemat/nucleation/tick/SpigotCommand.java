@@ -34,10 +34,10 @@ import org.bukkit.persistence.PersistentDataType;
  */
 final class SpigotCommand implements CommandExecutor, TabCompleter {
     private static final List<String> ROOT_SUBS = List.of(
-            "bind", "rebind", "unbind", "status", "list", "regions", "rate", "warp", "stop", "step",
+            "bind", "rebind", "unbind", "status", "list", "regions", "tps", "rate", "warp", "stop", "step",
             "pause", "resume", "save", "checkpoint", "rewind", "reset", "record", "back", "fwd", "scrub", "use",
-            "visual", "sync", "flush", "budget", "shader", "probe", "scope", "fuzz", "evolve",
-            "hud", "jit", "fastwire", "stretch", "autocompile", "keeploaded", "help"
+            "visual", "sync", "flush", "budget", "shader", "probe", "scope", "break", "fuzz", "evolve",
+            "hud", "update", "jit", "fastwire", "stretch", "autocompile", "keeploaded", "help"
     );
 
     private final NucleationSpigotPlugin plugin;
@@ -64,6 +64,7 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
                 case "bind" -> cmdBind(sender, args);
                 case "rebind" -> cmdRebind(sender, arg(args, 1));
                 case "unbind" -> cmdUnbind(sender, arg(args, 1));
+                case "tps" -> cmdTps(sender, args);
                 case "rate" -> cmdRate(sender, args);
                 case "step" -> cmdStep(sender, args);
                 case "warp" -> cmdWarp(sender, args);
@@ -84,9 +85,11 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
                 case "shader" -> cmdShader(sender, args);
                 case "probe" -> cmdProbe(sender, args);
                 case "scope" -> cmdScope(sender, args);
+                case "break" -> cmdBreak(sender, args);
                 case "fuzz" -> cmdFuzz(sender, args);
                 case "evolve" -> cmdEvolve(sender, args);
-                case "hud" -> cmdHud(sender, arg(args, 1));
+                case "hud" -> cmdHud(sender, args);
+                case "update" -> cmdUpdate(sender, args);
                 case "jit" -> cmdBoolFlag(sender, "Turbo mode", args, (r, v) -> r.setJitEnabled(v));
                 case "fastwire" -> cmdBoolFlag(sender, "Fast-wire", args, (r, v) -> r.setFastWire(v));
                 case "stretch" -> cmdBoolFlag(sender, "Boundary pulse-stretching", args, (r, v) -> r.setPulseStretch(v));
@@ -829,6 +832,45 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
             s.sendMessage(ChatColor.AQUA + "[Nucleation] Given Probe Wand! Right-click any block in a region to attach/detach probes.");
             return true;
         }
+        if ("bus".equals(sub)) {
+            Player p = asPlayer(s);
+            if (p == null) { s.sendMessage(ChatColor.RED + "Players only."); return true; }
+            String label = arg(args, 2);
+            if (label == null || label.isBlank()) { s.sendMessage(ChatColor.RED + "Usage: /nuc probe bus <label> [bits]"); return true; }
+            int bits = 8;
+            if (args.length >= 4) {
+                try { bits = Integer.parseInt(args[3]); } catch (NumberFormatException ignored) {}
+            }
+            Block target = p.getTargetBlockExact(12);
+            if (target == null || target.getType().isAir()) {
+                s.sendMessage(ChatColor.RED + "[Nucleation] Look directly at the first block of the bus (within 12 blocks).");
+                return true;
+            }
+            SpigotRegionEngine r = SpigotRegionManager.findContaining(target.getWorld(), target.getX(), target.getY(), target.getZ());
+            if (r == null) {
+                s.sendMessage(ChatColor.RED + "[Nucleation] That block is outside any bound region.");
+                return true;
+            }
+            // Right-hand horizontal axis perpendicular to player facing
+            org.bukkit.block.BlockFace facing = p.getFacing();
+            int dx = 0, dz = 0;
+            switch (facing) {
+                case NORTH -> dx = 1;
+                case SOUTH -> dx = -1;
+                case EAST -> dz = 1;
+                case WEST -> dz = -1;
+                default -> dx = 1;
+            }
+            List<Integer> chs = r.addBusProbes(target.getWorld(), target.getX(), target.getY(), target.getZ(), dx, dz, label, bits);
+            if (chs.isEmpty()) {
+                s.sendMessage(ChatColor.RED + "[Nucleation] No non-air blocks found along bus.");
+                return true;
+            }
+            SpigotRegionManager.saveRegions(plugin);
+            s.sendMessage(ChatColor.GREEN + "⚡ " + r.getName() + " · Attached " + chs.size()
+                    + "-bit bus '" + label + "' (CH" + chs.get(0) + "..CH" + chs.get(chs.size() - 1) + ")");
+            return true;
+        }
         if ("list".equals(sub)) {
             return probeList(s, arg(args, 2));
         }
@@ -1337,16 +1379,200 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
         };
     }
 
-    private boolean cmdHud(CommandSender s, String explicit) {
+    private boolean cmdTps(CommandSender s, String[] args) {
+        if (args.length < 2) { s.sendMessage(ChatColor.RED + "Usage: /nuc tps <0.2..2000000|reset> [region]"); return true; }
+        SpigotRegionEngine r = resolve(s, arg(args, 2));
+        if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+        double rate;
+        if ("reset".equalsIgnoreCase(args[1])) {
+            rate = 1.0;
+        } else {
+            double tps = Double.parseDouble(args[1]);
+            rate = Math.max(0.01, Math.min(100_000.0, tps / 20.0));
+        }
+        r.setRate(rate);
+        SpigotRegionManager.saveRegions(plugin);
+        s.sendMessage(ChatColor.GREEN + "⚡ " + r.getName() + " · "
+                + SpigotRegionEngine.formatTps(rate * 20.0) + " TPS (" + SpigotRegionEngine.formatRate(rate) + ")");
+        return true;
+    }
+
+    private boolean cmdBreak(CommandSender s, String[] args) {
+        if (args.length == 1) {
+            SpigotRegionEngine r = resolve(s, null);
+            if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+            s.sendMessage(ChatColor.GOLD + "⚡ " + r.getName() + " · "
+                    + (r.isBreakpointArmed()
+                            ? ("Breakpoint ARMED on " + r.getBreakpointSummary())
+                            : "No breakpoint armed — use /nuc break <ch> [rising|falling|gt|lt|eq]"));
+            return true;
+        }
+        String a1 = args[1].toLowerCase(Locale.ROOT);
+        if ("arm".equals(a1)) {
+            SpigotRegionEngine r = resolve(s, arg(args, 2));
+            if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+            if (!r.rearmBreakpoint(r.getWorld())) {
+                s.sendMessage(ChatColor.RED + "[Nucleation] No previous breakpoint on '" + r.getName() + "'.");
+                return true;
+            }
+            s.sendMessage(ChatColor.GOLD + "🎯 " + r.getName() + " · Re-armed breakpoint " + r.getBreakpointSummary() + " & resumed");
+            return true;
+        }
+        if ("clear".equals(a1) || "off".equals(a1)) {
+            SpigotRegionEngine r = resolve(s, arg(args, 2));
+            if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+            r.clearBreakpoint(r.getWorld());
+            s.sendMessage(ChatColor.GREEN + "⚡ " + r.getName() + " · Breakpoint disarmed");
+            return true;
+        }
+        int ch = Integer.parseInt(a1);
+        int mode = 0;
+        int thr = 0;
+        String regionName = null;
+        if (args.length >= 3) {
+            String m = args[2].toLowerCase(Locale.ROOT);
+            switch (m) {
+                case "rising" -> { mode = 0; regionName = arg(args, 3); }
+                case "falling" -> { mode = 1; regionName = arg(args, 3); }
+                case "gt" -> { mode = 2; thr = Integer.parseInt(args[3]); regionName = arg(args, 4); }
+                case "lt" -> { mode = 3; thr = Integer.parseInt(args[3]); regionName = arg(args, 4); }
+                case "eq" -> { mode = 4; thr = Integer.parseInt(args[3]); regionName = arg(args, 4); }
+                default -> regionName = args[2];
+            }
+        }
+        SpigotRegionEngine r = resolve(s, regionName);
+        if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+        String summary = r.armBreakpoint(r.getWorld(), ch, mode, thr);
+        s.sendMessage(ChatColor.GOLD + "🎯 " + r.getName() + " · Breakpoint ARMED on " + summary + " (recording 1,024t history)");
+        return true;
+    }
+
+    private boolean cmdUpdate(CommandSender s, String[] args) {
+        String sub = args.length >= 2 ? args[1].toLowerCase(Locale.ROOT) : "check";
+        if ("apply".equals(sub)) {
+            boolean ci = args.length >= 3 && "ci".equalsIgnoreCase(args[2]);
+            SpigotUpdater.applyAsync(plugin, s, ci);
+            return true;
+        }
+        boolean ci = "ci".equals(sub);
+        SpigotUpdater.checkAsync(plugin, s, ci);
+        return true;
+    }
+
+    private boolean cmdHud(CommandSender s, String[] args) {
         Player p = asPlayer(s);
         if (p == null) { s.sendMessage(ChatColor.RED + "Players only."); return true; }
-        boolean now;
-        if (explicit == null) now = SpigotRegionManager.toggleHud(p.getUniqueId());
-        else {
-            now = Boolean.parseBoolean(explicit);
-            SpigotRegionManager.setHud(p.getUniqueId(), now);
+        if (args.length == 1) {
+            SpigotHudManager.HudMode active = SpigotHudManager.toggle(p);
+            SpigotHudManager.sendHudStatus(p, active, SpigotHudManager.getWidgetMask(p.getUniqueId()));
+            return true;
         }
-        s.sendMessage(ChatColor.AQUA + "[Nucleation] Live ActionBar HUD " + (now ? "enabled." : "disabled."));
+        String sub = args[1].toLowerCase(Locale.ROOT);
+        switch (sub) {
+            case "off", "false" -> {
+                SpigotHudManager.setMode(p, SpigotHudManager.HudMode.OFF);
+                SpigotHudManager.sendHudStatus(p, SpigotHudManager.HudMode.OFF, SpigotHudManager.getWidgetMask(p.getUniqueId()));
+            }
+            case "on", "true", "compact", "minimal" -> {
+                int mask = SpigotHudManager.setPreset(p, "compact");
+                SpigotHudManager.sendHudStatus(p, SpigotHudManager.getMode(p.getUniqueId()), mask);
+            }
+            case "cockpit", "bar" -> {
+                int mask = SpigotHudManager.setPreset(p, "cockpit");
+                SpigotHudManager.sendHudStatus(p, SpigotHudManager.getMode(p.getUniqueId()), mask);
+            }
+            case "debug", "full" -> {
+                int mask = SpigotHudManager.setPreset(p, "debug");
+                SpigotHudManager.sendHudStatus(p, SpigotHudManager.getMode(p.getUniqueId()), mask);
+            }
+            case "probes", "timing" -> {
+                int mask = SpigotHudManager.setPreset(p, sub);
+                SpigotHudManager.sendHudStatus(p, SpigotHudManager.getMode(p.getUniqueId()), mask);
+            }
+            case "preset" -> {
+                String pr = arg(args, 2);
+                int mask = SpigotHudManager.setPreset(p, pr != null ? pr : "cockpit");
+                SpigotHudManager.sendHudStatus(p, SpigotHudManager.getMode(p.getUniqueId()), mask);
+            }
+            case "widget" -> {
+                String wName = arg(args, 2);
+                int bit = HudProfile.parseWidgetBit(wName);
+                if (bit == 0) {
+                    s.sendMessage(ChatColor.RED + "Usage: /nuc hud widget <speed|scope|probes|timing|status> [on|off]");
+                    return true;
+                }
+                Boolean exp = null;
+                if (args.length >= 4) exp = "on".equalsIgnoreCase(args[3]) || "true".equalsIgnoreCase(args[3]);
+                int mask = SpigotHudManager.setWidget(p, bit, exp);
+                SpigotHudManager.sendHudStatus(p, SpigotHudManager.getMode(p.getUniqueId()), mask);
+            }
+            case "boss" -> {
+                SpigotHudManager.setMode(p, SpigotHudManager.HudMode.BOSS);
+                SpigotHudManager.sendHudStatus(p, SpigotHudManager.HudMode.BOSS, SpigotHudManager.getWidgetMask(p.getUniqueId()));
+            }
+            case "unpin" -> {
+                SpigotRegionEngine r = resolve(s, arg(args, 2));
+                if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+                int n = r.clearPinnedHuds();
+                SpigotRegionManager.saveRegions(plugin);
+                s.sendMessage(ChatColor.GREEN + "⚡ " + r.getName() + " · Removed " + n + " pinned 3D HUD(s)");
+            }
+            case "pin" -> {
+                String pSub = args.length >= 3 ? args[2].toLowerCase(Locale.ROOT) : "";
+                if ("off".equals(pSub)) {
+                    SpigotRegionEngine r = resolve(s, arg(args, 3));
+                    if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+                    r.clearPinnedHuds();
+                    SpigotRegionManager.saveRegions(plugin);
+                    s.sendMessage(ChatColor.GREEN + "⚡ " + r.getName() + " · Unpinned 3D HUDs");
+                } else if ("here".equals(pSub)) {
+                    SpigotRegionEngine r = resolve(s, arg(args, 3));
+                    if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+                    SpigotPinnedHudOverlay.SavedPin pin = r.pinHudWorld(r.getWorld(), p, -1.0f, "cockpit");
+                    SpigotRegionManager.saveRegions(plugin);
+                    SpigotHudManager.sendPinnedControls(p, r.getName(), "Pinned floating 3D HUD", pin.effectiveWidgetMask());
+                } else if ("preset".equals(pSub)) {
+                    String pr = arg(args, 3);
+                    SpigotRegionEngine r = resolve(s, arg(args, 4));
+                    if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+                    r.setPinnedHudPreset(r.getWorld(), pr != null ? pr : "cockpit");
+                    SpigotRegionManager.saveRegions(plugin);
+                    SpigotHudManager.sendPinnedControls(p, r.getName(), "Pinned HUD → " + HudProfile.normalizePreset(pr), r.getPinnedHudEffectiveMask());
+                } else if ("widget".equals(pSub)) {
+                    int bit = HudProfile.parseWidgetBit(arg(args, 3));
+                    if (bit == 0) { s.sendMessage(ChatColor.RED + "Usage: /nuc hud pin widget <speed|scope|probes|timing|status> [on|off] [region]"); return true; }
+                    Boolean exp = args.length >= 5 ? ("on".equalsIgnoreCase(args[4]) || "true".equalsIgnoreCase(args[4])) : null;
+                    SpigotRegionEngine r = resolve(s, arg(args, 5));
+                    if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+                    r.setPinnedHudWidget(r.getWorld(), bit, exp);
+                    SpigotRegionManager.saveRegions(plugin);
+                    SpigotHudManager.sendPinnedControls(p, r.getName(), "Pinned widgets updated", r.getPinnedHudEffectiveMask());
+                } else if ("scale".equals(pSub)) {
+                    float sc = Float.parseFloat(args[3]);
+                    SpigotRegionEngine r = resolve(s, arg(args, 4));
+                    if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+                    r.setPinnedHudScale(r.getWorld(), sc);
+                    SpigotRegionManager.saveRegions(plugin);
+                    s.sendMessage(ChatColor.GREEN + "⚡ " + r.getName() + " · Pinned HUD scale → " + sc + "×");
+                } else if ("face".equals(pSub)) {
+                    String face = arg(args, 3);
+                    SpigotRegionEngine r = resolve(s, arg(args, 4));
+                    if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+                    SpigotPinnedHudOverlay.SavedPin pin = r.pinHudSurface(r.getWorld(), p, face, -1.0f, "cockpit");
+                    SpigotRegionManager.saveRegions(plugin);
+                    SpigotHudManager.sendPinnedControls(p, r.getName(), "Pinned onto " + pin.face + " surface", pin.effectiveWidgetMask());
+                } else {
+                    SpigotRegionEngine r = resolve(s, pSub.isEmpty() ? null : args[2]);
+                    if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+                    SpigotPinnedHudOverlay.SavedPin pin = r.pinHudSurface(r.getWorld(), p, null, -1.0f, "cockpit");
+                    SpigotRegionManager.saveRegions(plugin);
+                    SpigotHudManager.sendPinnedControls(p, r.getName(), "Pinned onto " + pin.face + " surface", pin.effectiveWidgetMask());
+                }
+            }
+            default -> {
+                s.sendMessage(ChatColor.RED + "Usage: /nuc hud [compact|cockpit|debug|probes|timing|boss|off|widget|pin|unpin]");
+            }
+        }
         return true;
     }
 

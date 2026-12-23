@@ -27,3 +27,10 @@ api:
   token: ""
   # Set true to allow unauthenticated remote access (not recommended on public servers).
   allow-remote: false
+
+# Automatic GitHub Releases / GitHub Actions artifact update detection (/nuc update)
+updates:
+  auto-check: true
+  repo: "Schem-at/Nucleation"
+  # Optional GitHub token (only needed for /nuc update ci actions artifacts or private repos)
+  token: ""

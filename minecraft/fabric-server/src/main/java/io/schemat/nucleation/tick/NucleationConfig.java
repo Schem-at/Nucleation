@@ -48,6 +48,12 @@ public final class NucleationConfig {
     public String workerToken = "";
     /** Whether newly bound regions default to the remote worker when workerEndpoint is set. */
     public boolean workerDefault = false;
+    /** Check GitHub Releases on server startup and notify admins on join if an update exists. */
+    public boolean autoUpdateCheck = true;
+    /** GitHub repository slug used for /nuc update checks. */
+    public String updateRepo = NucleationUpdater.DEFAULT_REPO;
+    /** Optional GitHub token (only needed for /nuc update ci actions artifacts or private repos). */
+    public String updateToken = "";
 
     public static NucleationConfig get() {
         return instance;
@@ -85,6 +91,8 @@ public final class NucleationConfig {
         if (apiToken == null) apiToken = "";
         if (workerEndpoint == null) workerEndpoint = "";
         if (workerToken == null) workerToken = "";
+        if (updateRepo == null || updateRepo.isBlank()) updateRepo = NucleationUpdater.DEFAULT_REPO;
+        if (updateToken == null) updateToken = "";
     }
 
     private static void save(Path path, NucleationConfig cfg) {

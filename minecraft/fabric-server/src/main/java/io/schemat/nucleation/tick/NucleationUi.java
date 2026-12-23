@@ -100,12 +100,12 @@ public final class NucleationUi {
     // Empty State & Region Index
     // -------------------------------------------------------------------------
 
-    public static void sendHudStatus(CommandSourceStack src, NucleationHudManager.HudMode active) {
+    public static void sendHudStatus(CommandSourceStack src, NucleationHudManager.HudMode active, int widgetMask) {
         MutableComponent line = brand()
                 .append(Component.literal("HUD ").withStyle(ChatFormatting.GRAY))
                 .append(hudPill("Compact", "compact", active == NucleationHudManager.HudMode.COMPACT))
                 .append(sp())
-                .append(hudPill("Cockpit", "cockpit", active == NucleationHudManager.HudMode.BAR))
+                .append(hudPill("Cockpit", "cockpit", active == NucleationHudManager.HudMode.BAR && widgetMask == HudProfile.PRESET_COCKPIT))
                 .append(sp())
                 .append(hudPill("Debug", "debug", active == NucleationHudManager.HudMode.DEBUG))
                 .append(sp())
@@ -113,10 +113,60 @@ public final class NucleationUi {
                 .append(sp())
                 .append(hudPill("Boss", "boss", active == NucleationHudManager.HudMode.BOSS))
                 .append(sp())
-                .append(pill("📌 Pin 3D", "/nuc hud pin", "Pin a 3D glass telemetry panel onto the nearest region face", ChatFormatting.YELLOW))
+                .append(pill("📌 Pin 3D", "/nuc hud pin", "Pin a composable 3D glass panel onto the nearest region face", ChatFormatting.YELLOW))
                 .append(sp())
                 .append(hudPill("Off", "off", active == NucleationHudManager.HudMode.OFF));
         src.sendSuccess(() -> line, false);
+        if (active != NucleationHudManager.HudMode.OFF && active.usesActionBar()) {
+            MutableComponent widgets = Component.literal("  Widgets ").withStyle(ChatFormatting.DARK_GRAY);
+            String[][] wDefs = {
+                    {"Speed", "speed", String.valueOf(HudProfile.WIDGET_SPEED)},
+                    {"Scope", "scope", String.valueOf(HudProfile.WIDGET_SCOPE)},
+                    {"Probes", "probes", String.valueOf(HudProfile.WIDGET_PROBES)},
+                    {"Timing", "timing", String.valueOf(HudProfile.WIDGET_TIMING)},
+                    {"Status", "status", String.valueOf(HudProfile.WIDGET_STATUS)},
+            };
+            for (int i = 0; i < wDefs.length; i++) {
+                int bit = Integer.parseInt(wDefs[i][2]);
+                boolean on = HudProfile.has(widgetMask, bit);
+                if (i > 0) widgets.append(sp());
+                widgets.append(on
+                        ? primaryPill(wDefs[i][0], "/nuc hud widget " + wDefs[i][1] + " off", "Hide " + wDefs[i][0] + " widget", ChatFormatting.GREEN)
+                        : pill(wDefs[i][0], "/nuc hud widget " + wDefs[i][1] + " on", "Show " + wDefs[i][0] + " widget", ChatFormatting.DARK_GRAY));
+            }
+            src.sendSuccess(() -> widgets, false);
+        }
+    }
+
+    public static void sendHudStatus(CommandSourceStack src, NucleationHudManager.HudMode active) {
+        sendHudStatus(src, active, HudProfile.PRESET_COCKPIT);
+    }
+
+    public static void sendPinnedHudControls(CommandSourceStack src, String regionName, String headline, int mask) {
+        String preset = HudProfile.presetLabelForMask(mask);
+        MutableComponent line = brand()
+                .append(Component.literal(regionName).withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
+                .append(Component.literal(" · " + headline + "  ").withStyle(ChatFormatting.GREEN))
+                .append(pinPresetPill("Compact", "compact", regionName, "compact".equals(preset)))
+                .append(sp())
+                .append(pinPresetPill("Cockpit", "cockpit", regionName, "cockpit".equals(preset)))
+                .append(sp())
+                .append(pinPresetPill("Probes", "probes", regionName, "probes".equals(preset)))
+                .append(sp())
+                .append(pinPresetPill("Timing", "timing", regionName, "timing".equals(preset)))
+                .append(sp())
+                .append(pinPresetPill("Debug", "debug", regionName, "debug".equals(preset)))
+                .append(sp())
+                .append(pill("✕ Unpin", "/nuc hud unpin " + regionName, "Remove pinned 3D HUDs from this region", ChatFormatting.RED));
+        src.sendSuccess(() -> line, false);
+    }
+
+    private static MutableComponent pinPresetPill(String label, String preset, String regionName, boolean active) {
+        String cmd = "/nuc hud pin preset " + preset + " " + regionName;
+        String hover = "Switch pinned 3D panel to '" + preset + "' preset (" + HudProfile.describeWidgets(HudProfile.maskForPreset(preset)) + ")";
+        return active
+                ? primaryPill(label, cmd, hover, ChatFormatting.AQUA)
+                : pill(label, cmd, hover, ChatFormatting.GRAY);
     }
 
     private static MutableComponent hudPill(String label, String key, boolean active) {
