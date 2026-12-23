@@ -212,13 +212,28 @@ public final class RegionEngine {
     private volatile int simMaxY;
     private volatile int simMaxZ;
 
+    private record RemoteFrame(
+            byte[] buffer,
+            String[] addedBlockPalette,
+            String[] addedItemPalette,
+            int[] blockEvents,
+            int[] movingBlocks,
+            double[] entities,
+            String[] exitedItems,
+            String[] exitedArrows,
+            String[] exitedCarts
+    ) {}
+
     private final ReentrantLock nativeLock = new ReentrantLock();
     private final Condition workerWake = nativeLock.newCondition();
     private final AtomicBoolean yieldRequested = new AtomicBoolean(false);
     private final AtomicLong pendingRemoteTicks = new AtomicLong(0L);
-    private final AtomicReference<byte[]> readyRemoteFrame = new AtomicReference<>(null);
+    private final AtomicReference<RemoteFrame> readyRemoteFrame = new AtomicReference<>(null);
     private final AtomicBoolean needsRemoteRecovery = new AtomicBoolean(false);
     private ByteBuffer workerRemoteBuf = null;
+    private int remoteKnownBlockPalLen = 0;
+    private int remoteKnownItemPalLen = 0;
+    private long remoteStepCounter = 0L;
     private volatile boolean closed = false;
     private Thread workerThread;
 
@@ -1846,7 +1861,7 @@ public final class RegionEngine {
     }
 
     private void refreshActivityVoxels(ServerLevel level) {
-        if (!shaderOverlay.isVoxelOverlayActive() || handle == 0) {
+        if (backend.isRemote() || !shaderOverlay.isVoxelOverlayActive() || handle == 0) {
             return;
         }
         if (!shaderOverlay.hasPotentialVoxelViewers(level)) {
@@ -2257,7 +2272,9 @@ public final class RegionEngine {
                 long due = (long) Math.floor(rateAccumulator + 1e-9);
                 if (due > 0L) {
                     rateAccumulator = Math.max(0.0, rateAccumulator - due);
-                    long maxBacklog = Math.max(4L, Math.round(rate * 20.0));
+                    // Buffer up to 2.5 seconds of target rate so high WAN RTTs (e.g. 300ms over Tailscale)
+                    // batch cleanly into 1 RPC per RTT and still hit 100% of target TPS.
+                    long maxBacklog = Math.max(8L, Math.round(rate * 50.0));
                     pendingRemoteTicks.updateAndGet(cur -> Math.min(maxBacklog, cur + due));
                     if (nativeLock.tryLock()) {
                         try {
@@ -2268,16 +2285,17 @@ public final class RegionEngine {
                     }
                 }
             }
-            byte[] frame = readyRemoteFrame.getAndSet(null);
+            RemoteFrame frame = readyRemoteFrame.getAndSet(null);
             if (frame != null) {
-                if (directBuf.capacity() < frame.length) {
-                    directBuf = ByteBuffer.allocateDirect(Math.max(frame.length, directBuf.capacity() * 2))
+                byte[] raw = frame.buffer();
+                if (directBuf.capacity() < raw.length) {
+                    directBuf = ByteBuffer.allocateDirect(Math.max(raw.length, directBuf.capacity() * 2))
                             .order(ByteOrder.LITTLE_ENDIAN);
                 }
                 directBuf.clear();
-                directBuf.put(frame);
+                directBuf.put(raw);
                 directBuf.flip();
-                applyDirectBufferToLevel(level, false);
+                applyDirectBufferToLevel(level, false, frame);
             }
             String completionMsg = null;
             Consumer<String> completionCb = null;
@@ -3491,12 +3509,12 @@ public final class RegionEngine {
                         finishWarpLocked();
                         continue;
                     }
-                    long maxWarpSlice = backend.isRemote() ? Math.max(workerSliceTicks, 16_384L) : workerSliceTicks;
+                    long maxWarpSlice = backend.isRemote() ? Math.max(workerSliceTicks, 65_536L) : workerSliceTicks;
                     sliceTicks = Math.min(remaining, maxWarpSlice);
                     stopOnQuiescent = warpStopOnQuiescent;
                 } else {
                     sliceTicks = backend.isRemote()
-                            ? Math.min(queuedBgTicks, Math.max(workerSliceTicks, 4096L))
+                            ? Math.min(queuedBgTicks, Math.max(workerSliceTicks, 250_000L))
                             : Math.min(queuedBgTicks, workerSliceTicks);
                     stopOnQuiescent = false;
                 }
@@ -3527,20 +3545,94 @@ public final class RegionEngine {
                     jitBytes = workerRemoteBuf.getLong(32);
                     elapsedNs = workerRemoteBuf.getLong(40);
                     totalTicks = workerRemoteBuf.getLong(48);
+                    int blockPalLen = (int) workerRemoteBuf.getLong(56);
+                    int itemPalLen = (int) workerRemoteBuf.getLong(64);
                     int blkCnt = (int) workerRemoteBuf.getLong(72);
                     int cmpCnt = (int) workerRemoteBuf.getLong(80);
                     int invCnt = (int) workerRemoteBuf.getLong(88);
                     int used = NativeTickBridge.BUFFER_HEADER_BYTES + (blkCnt * 4 + cmpCnt * 4 + invCnt * 6) * 4;
-                    if (blkCnt > 0 || cmpCnt > 0 || invCnt > 0 || readyRemoteFrame.get() == null) {
+
+                    // Pre-fetch any auxiliary data ON THE WORKER THREAD so the Minecraft server thread
+                    // NEVER blocks on a synchronous TCP RPC while flushing remote frames.
+                    if (remoteKnownBlockPalLen == 0) {
+                        remoteKnownBlockPalLen = paletteDescriptors.size();
+                    }
+                    if (remoteKnownItemPalLen == 0) {
+                        remoteKnownItemPalLen = itemPaletteCache.size();
+                    }
+                    String[] addedBlockPal = null;
+                    if (blockPalLen > remoteKnownBlockPalLen) {
+                        addedBlockPal = backend.nativeFetchPaletteSince(handle, remoteKnownBlockPalLen);
+                        if (addedBlockPal != null) {
+                            remoteKnownBlockPalLen += addedBlockPal.length;
+                        }
+                    }
+                    String[] addedItemPal = null;
+                    if (itemPalLen > remoteKnownItemPalLen) {
+                        addedItemPal = backend.nativeFetchItemPaletteSince(handle, remoteKnownItemPalLen);
+                        if (addedItemPal != null) {
+                            remoteKnownItemPalLen += addedItemPal.length;
+                        }
+                    }
+                    boolean smoothRealtime = !activeWarp && (paused || rate <= 2.0);
+                    int[] blockEvents = (recordingBlockEvents && smoothRealtime && blkCnt > 0)
+                            ? backend.nativeDrainBlockEvents(handle) : null;
+                    int[] movingBlocks = smoothRealtime
+                            ? backend.nativeFetchMovingBlocks(handle) : null;
+                    double[] entities = hasOwnedEntities
+                            ? backend.nativeFetchEntities(handle) : null;
+                    String[] exitedItems = null;
+                    String[] exitedArrows = null;
+                    String[] exitedCarts = null;
+                    remoteStepCounter++;
+                    if (hasOwnedEntities) {
+                        exitedItems = backend.nativeDrainExitedItems(handle);
+                        exitedArrows = backend.nativeDrainExitedArrows(handle);
+                        exitedCarts = backend.nativeDrainExitedMinecarts(handle);
+                    } else if (blkCnt > 0 && (remoteStepCounter & 7L) == 0L) {
+                        exitedItems = backend.nativeDrainExitedItems(handle);
+                        exitedArrows = backend.nativeDrainExitedArrows(handle);
+                    }
+
+                    if (blkCnt > 0 || cmpCnt > 0 || invCnt > 0
+                            || addedBlockPal != null || addedItemPal != null
+                            || blockEvents != null || movingBlocks != null || entities != null
+                            || exitedItems != null || exitedArrows != null || exitedCarts != null
+                            || readyRemoteFrame.get() == null) {
                         byte[] copy = new byte[used];
                         workerRemoteBuf.position(0);
                         workerRemoteBuf.get(copy, 0, used);
-                        readyRemoteFrame.set(copy);
+                        RemoteFrame prevFrame = readyRemoteFrame.get();
+                        // Preserve any unfetched palette entries if a prior frame wasn't consumed yet
+                        if (prevFrame != null && prevFrame.addedBlockPalette() != null) {
+                            if (addedBlockPal == null) {
+                                addedBlockPal = prevFrame.addedBlockPalette();
+                            } else {
+                                String[] merged = new String[prevFrame.addedBlockPalette().length + addedBlockPal.length];
+                                System.arraycopy(prevFrame.addedBlockPalette(), 0, merged, 0, prevFrame.addedBlockPalette().length);
+                                System.arraycopy(addedBlockPal, 0, merged, prevFrame.addedBlockPalette().length, addedBlockPal.length);
+                                addedBlockPal = merged;
+                            }
+                        }
+                        if (prevFrame != null && prevFrame.addedItemPalette() != null) {
+                            if (addedItemPal == null) {
+                                addedItemPal = prevFrame.addedItemPalette();
+                            } else {
+                                String[] merged = new String[prevFrame.addedItemPalette().length + addedItemPal.length];
+                                System.arraycopy(prevFrame.addedItemPalette(), 0, merged, 0, prevFrame.addedItemPalette().length);
+                                System.arraycopy(addedItemPal, 0, merged, prevFrame.addedItemPalette().length, addedItemPal.length);
+                                addedItemPal = merged;
+                            }
+                        }
+                        readyRemoteFrame.set(new RemoteFrame(
+                                copy, addedBlockPal, addedItemPal,
+                                blockEvents, movingBlocks, entities,
+                                exitedItems, exitedArrows, exitedCarts));
                     }
                     if (elapsedNs > 0 && ran > 0) {
                         long nsPerTick = Math.max(1L, elapsedNs / ran);
                         long target = 40_000_000L / nsPerTick; // 40ms of remote CPU work per RPC
-                        workerSliceTicks = Math.max(64L, Math.min(200_000L, target));
+                        workerSliceTicks = Math.max(64L, Math.min(500_000L, target));
                     }
                 } else {
                     long[] raw = backend.nativeStep(handle, sliceTicks, stopOnQuiescent);
@@ -3877,8 +3969,27 @@ public final class RegionEngine {
     }
 
     private void applyDirectBufferToLevel(ServerLevel level, boolean ignoreBudget) {
+        applyDirectBufferToLevel(level, ignoreBudget, null);
+    }
+
+    private void applyDirectBufferToLevel(ServerLevel level, boolean ignoreBudget, RemoteFrame remoteFrame) {
         long t0 = System.nanoTime();
         ByteBuffer buf = this.directBuf;
+
+        // Apply any prefetched remote palette additions off-lock before reading deltas
+        if (remoteFrame != null) {
+            if (remoteFrame.addedBlockPalette() != null) {
+                for (String desc : remoteFrame.addedBlockPalette()) {
+                    paletteDescriptors.add(desc);
+                    paletteCache.add(knownBlockStates.get(desc));
+                }
+            }
+            if (remoteFrame.addedItemPalette() != null) {
+                for (String itemSpec : remoteFrame.addedItemPalette()) {
+                    itemPaletteCache.add(decodeItemTemplate(itemSpec));
+                }
+            }
+        }
 
         long ticksRun = buf.getLong(0);
         int stopReason = (int) buf.getLong(8);
@@ -3905,11 +4016,21 @@ public final class RegionEngine {
 
         if (blockDeltaCount == 0 && compDeltaCount == 0 && invDeltaCount == 0) {
             if (entitiesNeedSync) {
-                drainAndHandOffExitedEntities(level);
-                if (!nativeEntityToUuid.isEmpty()) {
-                    syncNativeEntitiesToLevel(level);
+                if (remoteFrame != null) {
+                    applyExitedEntities(level, remoteFrame.exitedItems(), remoteFrame.exitedArrows(), remoteFrame.exitedCarts());
+                    if (!nativeEntityToUuid.isEmpty() && remoteFrame.entities() != null) {
+                        applyNativeEntitiesToLevel(level, remoteFrame.entities());
+                    }
+                    if (remoteFrame.movingBlocks() != null) {
+                        applyMovingPistonsToLevel(level, (int) ticksRun, remoteFrame.movingBlocks());
+                    }
+                } else {
+                    drainAndHandOffExitedEntities(level);
+                    if (!nativeEntityToUuid.isEmpty()) {
+                        syncNativeEntitiesToLevel(level);
+                    }
+                    syncMovingPistonsToLevel(level, (int) ticksRun);
                 }
-                syncMovingPistonsToLevel(level, (int) ticksRun);
                 if (ticksRun > 0 && !paused && rate <= 2.0) {
                     G4mespeedBridge.onRegionSimTickAdvanced(level, this, (int) ticksRun);
                 }
@@ -3919,7 +4040,7 @@ public final class RegionEngine {
             return;
         }
 
-        if (blockPalLen > paletteCache.size() || itemPalLen > itemPaletteCache.size()) {
+        if (remoteFrame == null && (blockPalLen > paletteCache.size() || itemPalLen > itemPaletteCache.size())) {
             withNativeLock(() -> {
                 if (handle != 0) {
                     syncPalettes(level, blockPalLen, itemPalLen);
@@ -3936,13 +4057,18 @@ public final class RegionEngine {
         // sees the exact pre-move blocks and smoothly glides 0.0 -> 0.5 -> 1.0!
         boolean smoothRealtimeSync = !activeWarp && (paused || rate <= 2.0);
         if (recordingBlockEvents) {
-            final int[][] evHolder = new int[1][];
-            withNativeLock(() -> {
-                if (handle != 0) {
-                    evHolder[0] = backend.nativeDrainBlockEvents(handle);
-                }
-            });
-            int[] events = evHolder[0];
+            int[] events;
+            if (remoteFrame != null) {
+                events = remoteFrame.blockEvents();
+            } else {
+                final int[][] evHolder = new int[1][];
+                withNativeLock(() -> {
+                    if (handle != 0) {
+                        evHolder[0] = backend.nativeDrainBlockEvents(handle);
+                    }
+                });
+                events = evHolder[0];
+            }
             if (!ignoreBudget && smoothRealtimeSync && events != null && events.length >= 6) {
                 ServerChunkCache evChunkSource = level.getChunkSource();
                 for (int i = 0; i + 5 < events.length; i += 6) {
@@ -4152,11 +4278,21 @@ public final class RegionEngine {
             mapSyncer.flushDirtyPixels(level);
         }
         if (entitiesNeedSync) {
-            drainAndHandOffExitedEntities(level);
-            if (!nativeEntityToUuid.isEmpty()) {
-                syncNativeEntitiesToLevel(level);
+            if (remoteFrame != null) {
+                applyExitedEntities(level, remoteFrame.exitedItems(), remoteFrame.exitedArrows(), remoteFrame.exitedCarts());
+                if (!nativeEntityToUuid.isEmpty() && remoteFrame.entities() != null) {
+                    applyNativeEntitiesToLevel(level, remoteFrame.entities());
+                }
+                if (remoteFrame.movingBlocks() != null) {
+                    applyMovingPistonsToLevel(level, (int) ticksRun, remoteFrame.movingBlocks());
+                }
+            } else {
+                drainAndHandOffExitedEntities(level);
+                if (!nativeEntityToUuid.isEmpty()) {
+                    syncNativeEntitiesToLevel(level);
+                }
+                syncMovingPistonsToLevel(level, (int) ticksRun);
             }
-            syncMovingPistonsToLevel(level, (int) ticksRun);
             if (ticksRun > 0 && !paused && rate <= 2.0) {
                 G4mespeedBridge.onRegionSimTickAdvanced(level, this, (int) ticksRun);
             }
@@ -4186,7 +4322,16 @@ public final class RegionEngine {
                 holder[0] = backend.nativeFetchMovingBlocks(handle);
             }
         });
-        int[] packed = holder[0];
+        applyMovingPistonsToLevel(level, ticksRun, holder[0]);
+    }
+
+    private void applyMovingPistonsToLevel(ServerLevel level, int ticksRun, int[] packed) {
+        if (handle == 0 || activeWarp || (!paused && rate > 2.0)) {
+            if (!mirroredMovingPistons.isEmpty()) {
+                mirroredMovingPistons.clear();
+            }
+            return;
+        }
         if (packed == null || packed.length < 8) {
             if (!mirroredMovingPistons.isEmpty()) {
                 mirroredMovingPistons.clear();
@@ -4352,10 +4497,15 @@ public final class RegionEngine {
                 }
             }
         });
-        spawnHandedOffItems(level, exitedItems[0]);
-        spawnHandedOffArrows(level, exitedArrows[0]);
+        applyExitedEntities(level, exitedItems[0], exitedArrows[0], exitedCarts[0]);
+    }
 
-        String[] carts = exitedCarts[0];
+    private void applyExitedEntities(ServerLevel level, String[] exitedItems, String[] exitedArrows, String[] carts) {
+        if (level == null) {
+            return;
+        }
+        spawnHandedOffItems(level, exitedItems);
+        spawnHandedOffArrows(level, exitedArrows);
         if (carts == null || carts.length == 0) {
             return;
         }
@@ -4458,8 +4608,11 @@ public final class RegionEngine {
                 holder[0] = backend.nativeFetchEntities(handle);
             }
         });
-        double[] packed = holder[0];
-        if (packed == null || packed.length < 7) {
+        applyNativeEntitiesToLevel(level, holder[0]);
+    }
+
+    private void applyNativeEntitiesToLevel(ServerLevel level, double[] packed) {
+        if (nativeEntityToUuid.isEmpty() || handle == 0 || packed == null || packed.length < 7) {
             return;
         }
         for (int i = 0; i + 6 < packed.length; i += 7) {
