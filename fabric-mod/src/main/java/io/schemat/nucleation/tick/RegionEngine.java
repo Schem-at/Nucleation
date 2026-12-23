@@ -237,6 +237,9 @@ public final class RegionEngine {
     private static final int FOLLOW_STEP = 16;
     private volatile boolean hasCheckpoint = false;
     private volatile long checkpointTick = -1L;
+    private volatile boolean cachedHistoryRecording = false;
+    private volatile long cachedHistoryFrames = 0L;
+    private volatile long cachedHistoryCursor = -1L;
     private volatile int flushInterval = 1;
     private volatile int visualSkipMask = NativeTickBridge.VISUAL_PRESET_ALL;
     /** Max ms spent flushing visual block deltas per server tick (0 = unlimited). */
@@ -1558,6 +1561,7 @@ public final class RegionEngine {
             overflowBlockDeltas = null;
             overflowCursor = 0;
             overflowCount = 0;
+            refreshCachedHistoryInfoLocked();
             drainIntoDirectBufferLocked(0L, false, true, true);
         } finally {
             nativeLock.unlock();
@@ -1578,6 +1582,7 @@ public final class RegionEngine {
             }
             flushPendingEditsLocked();
             NativeTickBridge.nativeSetHistoryRecording(handle, enabled, capacity);
+            refreshCachedHistoryInfoLocked();
         } finally {
             nativeLock.unlock();
         }
@@ -1590,10 +1595,38 @@ public final class RegionEngine {
             yieldRequested.set(false);
             if (handle != 0) {
                 NativeTickBridge.nativeClearHistory(handle);
+                refreshCachedHistoryInfoLocked();
             }
         } finally {
             nativeLock.unlock();
         }
+    }
+
+    private void refreshCachedHistoryInfoLocked() {
+        if (handle == 0) {
+            cachedHistoryRecording = false;
+            cachedHistoryFrames = 0L;
+            cachedHistoryCursor = -1L;
+            return;
+        }
+        long[] info = NativeTickBridge.nativeGetHistoryInfo(handle);
+        if (info != null && info.length >= 3) {
+            cachedHistoryRecording = info[0] != 0L;
+            cachedHistoryFrames = info[1];
+            cachedHistoryCursor = info[2];
+        }
+    }
+
+    public boolean isCachedHistoryRecording() {
+        return cachedHistoryRecording;
+    }
+
+    public long getCachedHistoryFrames() {
+        return cachedHistoryFrames;
+    }
+
+    public long getCachedHistoryCursor() {
+        return cachedHistoryCursor;
     }
 
     /** Returns {@code [recording?1:0, frameCount, cursorIdx, firstSimTick, lastSimTick]}. */
@@ -1609,6 +1642,9 @@ public final class RegionEngine {
             if (info == null || info.length < 5) {
                 return new long[]{0L, 0L, -1L, -1L, -1L};
             }
+            cachedHistoryRecording = info[0] != 0L;
+            cachedHistoryFrames = info[1];
+            cachedHistoryCursor = info[2];
             return info;
         } finally {
             nativeLock.unlock();
@@ -1649,6 +1685,7 @@ public final class RegionEngine {
             overflowBlockDeltas = null;
             overflowCursor = 0;
             overflowCount = 0;
+            refreshCachedHistoryInfoLocked();
             drainIntoDirectBufferLocked(0L, false, true, true);
         } finally {
             nativeLock.unlock();
@@ -1771,6 +1808,14 @@ public final class RegionEngine {
         return warpRequestedTicks;
     }
 
+    public long getWarpStartNs() {
+        return warpStartNs;
+    }
+
+    public List<ProbeScopeOverlay.ProbeReading> getLiveProbeReadings(int max) {
+        return probeOverlay.getLiveReadings(max);
+    }
+
     public StepStats getLastStats() {
         return lastStats;
     }
@@ -1891,9 +1936,10 @@ public final class RegionEngine {
         warpBossBar.setVisible(true);
 
         for (ServerPlayer player : level.players()) {
-            boolean show = (warpInitiatorUuid != null && warpInitiatorUuid.equals(player.getUUID()))
-                    || box.inflatedBy(48).isInside(player.blockPosition())
-                    || NucleationRegionManager.isHudEnabled(player.getUUID());
+            boolean show = !NucleationHudManager.hasBossHud(player.getUUID())
+                    && ((warpInitiatorUuid != null && warpInitiatorUuid.equals(player.getUUID()))
+                            || box.inflatedBy(48).isInside(player.blockPosition())
+                            || NucleationRegionManager.isHudEnabled(player.getUUID()));
             if (show) {
                 warpBossBar.addPlayer(player);
             } else {
@@ -1952,49 +1998,7 @@ public final class RegionEngine {
     }
 
     public Component formatActionBarHud() {
-        StepStats st = lastStats;
-        ChatFormatting tierColor = switch (st.tier()) {
-            case 2 -> ChatFormatting.AQUA;
-            case 1 -> ChatFormatting.LIGHT_PURPLE;
-            default -> ChatFormatting.GOLD;
-        };
-        MutableComponent line = Component.literal("⚡ ")
-                .withStyle(tierColor)
-                .append(Component.literal(name).withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
-                .append(Component.literal(" • ").withStyle(ChatFormatting.DARK_GRAY))
-                .append(Component.literal(st.modeName()).withStyle(tierColor, ChatFormatting.BOLD))
-                .append(Component.literal(" • ").withStyle(ChatFormatting.DARK_GRAY));
-        if (activeWarp) {
-            long pct = warpRequestedTicks > 0 ? (warpExecutedTicks * 100L / warpRequestedTicks) : 0L;
-            long elapsedNs = Math.max(1L, System.nanoTime() - warpStartNs);
-            double warpTps = warpExecutedTicks * 1e9 / elapsedNs;
-            line.append(Component.literal(String.format(
-                    Locale.ROOT, "Warping %d%% (%s TPS)", pct, formatTps(warpTps)))
-                    .withStyle(ChatFormatting.GREEN));
-        } else if (paused) {
-            line.append(Component.literal("Paused").withStyle(ChatFormatting.RED));
-        } else {
-            double target = getTargetTps();
-            double actual = hasTpsMeasurement() ? actualTps : target;
-            double pct = getHoldUpPct();
-            ChatFormatting hc = rate < 1.0 && pct >= 90.0 ? ChatFormatting.AQUA : holdUpColor(pct);
-            line.append(Component.literal(formatRate(rate) + " ").withStyle(ChatFormatting.WHITE))
-                    .append(Component.literal(String.format(
-                            Locale.ROOT, "%s/%s TPS (%.0f%%)",
-                            formatTps(actual), formatTps(target), pct
-                    )).withStyle(hc, ChatFormatting.BOLD));
-        }
-        line.append(Component.literal(String.format(
-                Locale.ROOT, " • sim %.1fms flush %.1fms", avgSimMs, avgFlushMs
-        )).withStyle(avgFlushMs >= 4.0 ? ChatFormatting.YELLOW : ChatFormatting.GRAY));
-        String bottleneck = getBottleneckLabel();
-        if (!"holding".equals(bottleneck)) {
-            line.append(Component.literal(" [" + bottleneck + "]").withStyle(ChatFormatting.RED));
-        } else if (mapSyncer.getOverlappingMapCount() > 0) {
-            line.append(Component.literal(" • " + mapSyncer.getOverlappingMapCount() + " map"
-                    + (mapSyncer.getOverlappingMapCount() == 1 ? "" : "s")).withStyle(ChatFormatting.AQUA));
-        }
-        return line;
+        return NucleationHudManager.formatActionBar(this);
     }
 
     private void checkFlushBudgetHint(ServerLevel level) {
@@ -2206,6 +2210,13 @@ public final class RegionEngine {
             maybeFollowMovingStructure(level);
         }
         recordTpsSample();
+        if (cachedHistoryRecording && (serverTickCounter & 3L) == 0L && nativeLock.tryLock()) {
+            try {
+                refreshCachedHistoryInfoLocked();
+            } finally {
+                nativeLock.unlock();
+            }
+        }
         refreshProbeOverlay(level);
         if (completionMsg != null && completionCb != null) {
             completionCb.accept(completionMsg);
@@ -2630,6 +2641,7 @@ public final class RegionEngine {
             overflowBlockDeltas = null;
             overflowCursor = 0;
             overflowCount = 0;
+            refreshCachedHistoryInfoLocked();
             drainIntoDirectBufferLocked(0L, false, true, true);
         } finally {
             nativeLock.unlock();

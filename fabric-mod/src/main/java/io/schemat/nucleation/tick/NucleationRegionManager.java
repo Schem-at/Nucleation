@@ -88,7 +88,6 @@ public final class NucleationRegionManager {
     /** Zero-allocation snapshot array for hot per-block hooks (setBlock / scheduleTick). */
     private static volatile RegionEngine[] REGION_ARRAY = new RegionEngine[0];
     private static final Map<UUID, WatchedContainer> WATCHED_CONTAINERS = new LinkedHashMap<>();
-    private static final Set<UUID> HUD_SUBSCRIBERS = new HashSet<>();
     /** Entities that just exited a region and must not be re-adopted by that same region until they leave it. */
     private static final Map<UUID, RegionEngine> EXIT_GRACE = new HashMap<>();
     private static final ThreadLocal<Boolean> FLUSHING = ThreadLocal.withInitial(() -> Boolean.FALSE);
@@ -114,23 +113,7 @@ public final class NucleationRegionManager {
     }
 
     public static boolean isHudEnabled(UUID playerUuid) {
-        return HUD_SUBSCRIBERS.contains(playerUuid);
-    }
-
-    public static boolean toggleHud(UUID playerUuid) {
-        if (!HUD_SUBSCRIBERS.add(playerUuid)) {
-            HUD_SUBSCRIBERS.remove(playerUuid);
-            return false;
-        }
-        return true;
-    }
-
-    public static void setHud(UUID playerUuid, boolean enabled) {
-        if (enabled) {
-            HUD_SUBSCRIBERS.add(playerUuid);
-        } else {
-            HUD_SUBSCRIBERS.remove(playerUuid);
-        }
+        return NucleationHudManager.isEnabled(playerUuid);
     }
 
     public static boolean isTickSuppressed(Level level, BlockPos pos) {
@@ -839,20 +822,8 @@ public final class NucleationRegionManager {
             }
         }
 
-        // Stream live ActionBar HUD updates every 4 ticks (5 Hz) to subscribed players.
-        if (!HUD_SUBSCRIBERS.isEmpty() && (hudTickCounter & 3) == 0) {
-            for (UUID playerId : new ArrayList<>(HUD_SUBSCRIBERS)) {
-                ServerPlayer player = server.getPlayerList().getPlayer(playerId);
-                if (player == null) {
-                    HUD_SUBSCRIBERS.remove(playerId);
-                    continue;
-                }
-                RegionEngine target = resolveTarget(null, player);
-                if (target != null) {
-                    player.sendOverlayMessage(target.formatActionBarHud());
-                }
-            }
-        }
+        // Update live per-player telemetry HUDs (Sidebar / BossBar / ActionBar).
+        NucleationHudManager.onServerTick(server);
     }
 
     public static void onServerStopping(MinecraftServer server) {
@@ -862,7 +833,7 @@ public final class NucleationRegionManager {
         REGIONS.clear();
         rebuildRegionArray();
         WATCHED_CONTAINERS.clear();
-        HUD_SUBSCRIBERS.clear();
+        NucleationHudManager.clearAll();
         for (RegionEngine r : copy) {
             r.unbind(server != null ? server.getLevel(r.getDimension()) : null);
         }

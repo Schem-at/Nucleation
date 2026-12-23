@@ -225,6 +225,23 @@ final class ProbeScopeOverlay {
         return scopeYaw;
     }
 
+    public record ProbeReading(int channelId, String label, int value) {}
+
+    public List<ProbeReading> getLiveReadings(int max) {
+        if (pins.isEmpty() || max <= 0) {
+            return List.of();
+        }
+        List<ProbeReading> out = new ArrayList<>(Math.min(max, pins.size()));
+        for (PinVisual pin : pins.values()) {
+            int val = pin.lastBadgeCur == Integer.MIN_VALUE ? 0 : pin.lastBadgeCur;
+            out.add(new ProbeReading(pin.channelId, getLabel(pin.channelId), val));
+            if (out.size() >= max) {
+                break;
+            }
+        }
+        return out;
+    }
+
     public int findChannelAt(BlockPos worldPos) {
         for (PinVisual pin : pins.values()) {
             if (pin.worldPos.equals(worldPos)) {

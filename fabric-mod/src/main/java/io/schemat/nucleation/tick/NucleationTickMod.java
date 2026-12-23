@@ -68,6 +68,7 @@ public final class NucleationTickMod implements ModInitializer {
             ServerLevel level = (ServerLevel) world;
             RegionEngine r = NucleationRegionManager.findContaining(level, pos);
             if (r == null) {
+                NucleationHudManager.deferActionBar(sp.getUUID(), 45);
                 sp.sendOverlayMessage(Component.literal("⚡ Block is outside any bound Nucleation region")
                         .withStyle(ChatFormatting.YELLOW));
                 return InteractionResult.SUCCESS;
@@ -77,6 +78,7 @@ public final class NucleationTickMod implements ModInitializer {
                 r.removeProbe(level, existing);
                 NucleationRegionManager.saveRegions(level.getServer());
                 level.playSound(null, pos, SoundEvents.UI_BUTTON_CLICK.value(), SoundSource.PLAYERS, 0.5f, 0.7f);
+                NucleationHudManager.deferActionBar(sp.getUUID(), 45);
                 sp.sendOverlayMessage(Component.literal("⚡ Detached probe CH" + existing + " from " + pos.toShortString())
                         .withStyle(ChatFormatting.RED));
             } else {
@@ -85,6 +87,7 @@ public final class NucleationTickMod implements ModInitializer {
                 int ch = r.addProbe(level, pos, label);
                 NucleationRegionManager.saveRegions(level.getServer());
                 level.playSound(null, pos, SoundEvents.EXPERIENCE_ORB_PICKUP, SoundSource.PLAYERS, 0.5f, 1.4f);
+                NucleationHudManager.deferActionBar(sp.getUUID(), 45);
                 sp.sendOverlayMessage(Component.literal("⚡ Attached ")
                         .withStyle(ChatFormatting.AQUA)
                         .append(Component.literal("CH" + ch + " " + label)
@@ -116,6 +119,7 @@ public final class NucleationTickMod implements ModInitializer {
             G4mespeedBridge.onPlayerDisconnect(handler.player.getUUID());
             NucleationClientSync.onPlayerDisconnect(handler.player.getUUID());
             PlacementGhostManager.onPlayerDisconnect(handler.player.getUUID());
+            NucleationHudManager.onPlayerDisconnect(handler.player.getUUID());
         });
     }
 }

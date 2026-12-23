@@ -214,9 +214,21 @@ public final class NucleationCommand {
                                                 StringArgumentType.getString(ctx, "name")
                                         )))))
                 .then(Commands.literal("hud")
-                        .executes(ctx -> toggleHud(ctx, null))
+                        .executes(ctx -> setHudMode(ctx, null))
+                        .then(Commands.literal("sidebar")
+                                .executes(ctx -> setHudMode(ctx, NucleationHudManager.HudMode.SIDEBAR)))
+                        .then(Commands.literal("boss")
+                                .executes(ctx -> setHudMode(ctx, NucleationHudManager.HudMode.BOSS)))
+                        .then(Commands.literal("bar")
+                                .executes(ctx -> setHudMode(ctx, NucleationHudManager.HudMode.BAR)))
+                        .then(Commands.literal("off")
+                                .executes(ctx -> setHudMode(ctx, NucleationHudManager.HudMode.OFF)))
+                        .then(Commands.literal("on")
+                                .executes(ctx -> setHudMode(ctx, NucleationHudManager.HudMode.SIDEBAR)))
                         .then(Commands.argument("enabled", BoolArgumentType.bool())
-                                .executes(ctx -> toggleHud(ctx, BoolArgumentType.getBool(ctx, "enabled")))))
+                                .executes(ctx -> setHudMode(ctx, BoolArgumentType.getBool(ctx, "enabled")
+                                        ? NucleationHudManager.HudMode.SIDEBAR
+                                        : NucleationHudManager.HudMode.OFF))))
                 .then(Commands.literal("shader")
                         .then(Commands.literal("field")
                                 .executes(ctx -> setShaderStyle(ctx, NucleationPackServer.STYLE_FIELD, null))
@@ -1846,20 +1858,16 @@ public final class NucleationCommand {
         return 1;
     }
 
-    private static int toggleHud(CommandContext<CommandSourceStack> ctx, Boolean explicit) {
+    private static int setHudMode(CommandContext<CommandSourceStack> ctx, NucleationHudManager.HudMode explicit) {
         ServerPlayer player = ctx.getSource().getPlayer();
         if (player == null) {
-            NucleationUi.fail(ctx.getSource(), "HUD can only be toggled by a player.");
+            NucleationUi.fail(ctx.getSource(), "HUD can only be configured by a player.");
             return 0;
         }
-        boolean now;
-        if (explicit == null) {
-            now = NucleationRegionManager.toggleHud(player.getUUID());
-        } else {
-            NucleationRegionManager.setHud(player.getUUID(), explicit);
-            now = explicit;
-        }
-        NucleationUi.ok(ctx.getSource(), "ActionBar HUD → " + (now ? "ON" : "OFF"));
+        NucleationHudManager.HudMode active = (explicit == null)
+                ? NucleationHudManager.toggle(player)
+                : NucleationHudManager.setMode(player, explicit);
+        NucleationUi.sendHudStatus(ctx.getSource(), active);
         return 1;
     }
 

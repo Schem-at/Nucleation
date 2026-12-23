@@ -6,6 +6,7 @@ import net.minecraft.network.chat.ClickEvent;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.HoverEvent;
 import net.minecraft.network.chat.MutableComponent;
+import net.minecraft.server.level.ServerPlayer;
 
 import java.util.Collection;
 import java.util.Locale;
@@ -98,6 +99,32 @@ public final class NucleationUi {
     // -------------------------------------------------------------------------
     // Empty State & Region Index
     // -------------------------------------------------------------------------
+
+    public static void sendHudStatus(CommandSourceStack src, NucleationHudManager.HudMode active) {
+        MutableComponent line = brand()
+                .append(Component.literal("HUD ").withStyle(ChatFormatting.GRAY))
+                .append(hudPill("Sidebar", "sidebar", active == NucleationHudManager.HudMode.SIDEBAR))
+                .append(sp())
+                .append(hudPill("BossBar", "boss", active == NucleationHudManager.HudMode.BOSS))
+                .append(sp())
+                .append(hudPill("ActionBar", "bar", active == NucleationHudManager.HudMode.BAR))
+                .append(sp())
+                .append(hudPill("Off", "off", active == NucleationHudManager.HudMode.OFF));
+        src.sendSuccess(() -> line, false);
+    }
+
+    private static MutableComponent hudPill(String label, String key, boolean active) {
+        String cmd = "/nuc hud " + key;
+        String hover = switch (key) {
+            case "sidebar" -> "Clean translucent right-edge card (no red numbers, zero ActionBar conflict)";
+            case "boss" -> "Top progress bar showing live TPS hold-up %";
+            case "bar" -> "Minimal 1-line ActionBar (auto-yields to ghosts & toasts)";
+            default -> "Hide Nucleation HUD";
+        };
+        return active
+                ? primaryPill(label, cmd, hover, ChatFormatting.AQUA)
+                : pill(label, cmd, hover, "off".equals(key) ? ChatFormatting.GRAY : ChatFormatting.WHITE);
+    }
 
     public static void sendEmptyMenu(CommandSourceStack src) {
         MutableComponent line1 = brand()
@@ -388,6 +415,10 @@ public final class NucleationUi {
                 .append(stylePill("Off", "off", s == NucleationPackServer.STYLE_OFF, n));
 
         String vm = r.describeVisualMode();
+        ServerPlayer sp = src.getPlayer();
+        NucleationHudManager.HudMode hudMode = sp != null
+                ? NucleationHudManager.getMode(sp.getUUID())
+                : NucleationHudManager.HudMode.OFF;
         MutableComponent row2 = Component.literal("  Filter ")
                 .withStyle(ChatFormatting.GRAY)
                 .append(visPill("All", "all", "all".equals(vm), n))
@@ -398,12 +429,21 @@ public final class NucleationUi {
                 .append(sp())
                 .append(visPill("Map", "map", "map".equals(vm), n))
                 .append(sep())
-                .append(pill("HUD", "/nuc hud", "Toggle ActionBar telemetry", ChatFormatting.YELLOW))
-                .append(sp())
                 .append(pill("Sync", "/nuc sync " + n, "Force-flush all skipped visual blocks", ChatFormatting.GREEN));
+
+        MutableComponent row3 = Component.literal("  HUD ")
+                .withStyle(ChatFormatting.GRAY)
+                .append(hudPill("Sidebar", "sidebar", hudMode == NucleationHudManager.HudMode.SIDEBAR))
+                .append(sp())
+                .append(hudPill("BossBar", "boss", hudMode == NucleationHudManager.HudMode.BOSS))
+                .append(sp())
+                .append(hudPill("ActionBar", "bar", hudMode == NucleationHudManager.HudMode.BAR))
+                .append(sp())
+                .append(hudPill("Off", "off", hudMode == NucleationHudManager.HudMode.OFF));
 
         src.sendSuccess(() -> row1, false);
         src.sendSuccess(() -> row2, false);
+        src.sendSuccess(() -> row3, false);
     }
 
     private static MutableComponent stylePill(String label, String key, boolean active, String n) {
@@ -525,7 +565,7 @@ public final class NucleationUi {
                 helpLine(src, "/nuc shader <field|frame|grid|corners|wavefront|heatmap|off>", "3D shader containment overlay");
                 helpLine(src, "/nuc visual <all|nodust|display|map>", "Skip heavy visual block updates (simulation stays exact)");
                 helpLine(src, "/nuc sync", "Force-flush all visually skipped blocks & maps");
-                helpLine(src, "/nuc hud [true|false]", "Toggle live ActionBar TPS & MSPT telemetry");
+                helpLine(src, "/nuc hud [sidebar|boss|bar|off]", "Switch live HUD card (Sidebar, BossBar, ActionBar, or Off)");
             }
             case "tools" -> {
                 helpLine(src, "/nuc probe [wand|add <label>|list|remove <ch>|clear]", "Unlimited redstone signal probes");

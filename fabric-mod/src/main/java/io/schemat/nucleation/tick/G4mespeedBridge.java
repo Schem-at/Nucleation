@@ -343,6 +343,7 @@ public final class G4mespeedBridge {
         RegionEngine region = NucleationRegionManager.findForPlayer(player);
         if (region == null) {
             if (!g4mespeedOnServer) {
+                NucleationHudManager.deferActionBar(player.getUUID(), 45);
                 player.sendOverlayMessage(Component.literal(
                         "⚡ Step inside a Nucleation region to use G4mespeed hotkeys per-region")
                         .withStyle(ChatFormatting.YELLOW));
@@ -418,6 +419,7 @@ public final class G4mespeedBridge {
                         ? Component.literal(" · Paused").withStyle(ChatFormatting.YELLOW)
                         : Component.empty());
         if (overlayOnly) {
+            NucleationHudManager.deferActionBar(player.getUUID(), 45);
             player.sendOverlayMessage(msg);
         } else {
             player.sendSystemMessage(msg);
