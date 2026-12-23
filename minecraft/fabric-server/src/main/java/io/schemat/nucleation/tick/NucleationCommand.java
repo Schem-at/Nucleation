@@ -135,7 +135,7 @@ public final class NucleationCommand {
 
     private static LiteralArgumentBuilder<CommandSourceStack> buildRoot(String literal) {
         return Commands.literal(literal)
-                .requires(Commands.hasPermission(Commands.LEVEL_GAMEMASTERS))
+                .requires(src -> FabricPermissions.has(src, NucleationPermissions.USE))
                 .executes(NucleationCommand::openMenu)
                 .then(Commands.literal("list")
                         .executes(NucleationCommand::statusIndex))
@@ -156,6 +156,7 @@ public final class NucleationCommand {
                                                 StringArgumentType.getString(ctx, "name")
                                         )))))
                 .then(Commands.literal("bind")
+                        .requires(src -> FabricPermissions.has(src, NucleationPermissions.BIND))
                         .executes(ctx -> bindSelection(ctx, "default"))
                         .then(Commands.argument("name", StringArgumentType.word())
                                 .executes(ctx -> bindSelection(ctx, StringArgumentType.getString(ctx, "name")))
@@ -168,8 +169,10 @@ public final class NucleationCommand {
                                                         BlockPosArgument.getBlockPos(ctx, "to")
                                                 ))))))
                 .then(Commands.literal("unbind")
+                        .requires(src -> FabricPermissions.has(src, NucleationPermissions.BIND))
                         .executes(ctx -> unbind(ctx, null))
                         .then(Commands.literal("all")
+                                .requires(src -> FabricPermissions.has(src, NucleationPermissions.ADMIN))
                                 .executes(NucleationCommand::unbindAll))
                         .then(Commands.argument("name", StringArgumentType.word())
                                 .suggests(REGION_SUGGESTIONS)
@@ -177,14 +180,18 @@ public final class NucleationCommand {
                 .then(buildLoadSubcommand("paste"))
                 .then(buildLoadSubcommand("load"))
                 .then(Commands.literal("confirm")
+                        .requires(src -> FabricPermissions.has(src, NucleationPermissions.PASTE))
                         .executes(NucleationCommand::confirmGhost))
                 .then(Commands.literal("rotate")
+                        .requires(src -> FabricPermissions.has(src, NucleationPermissions.PASTE))
                         .executes(ctx -> rotateGhost(ctx, 1))
                         .then(Commands.argument("degrees", IntegerArgumentType.integer(-270, 270))
                                 .executes(ctx -> rotateGhost(ctx, Math.round(IntegerArgumentType.getInteger(ctx, "degrees") / 90.0f)))))
                 .then(Commands.literal("lock")
+                        .requires(src -> FabricPermissions.has(src, NucleationPermissions.PASTE))
                         .executes(NucleationCommand::toggleGhostLock))
                 .then(Commands.literal("nudge")
+                        .requires(src -> FabricPermissions.has(src, NucleationPermissions.PASTE))
                         .then(Commands.argument("dx", IntegerArgumentType.integer(-64, 64))
                                 .then(Commands.argument("dy", IntegerArgumentType.integer(-64, 64))
                                         .then(Commands.argument("dz", IntegerArgumentType.integer(-64, 64))
@@ -195,10 +202,13 @@ public final class NucleationCommand {
                                                         IntegerArgumentType.getInteger(ctx, "dz")
                                                 ))))))
                 .then(Commands.literal("cancel")
+                        .requires(src -> FabricPermissions.has(src, NucleationPermissions.PASTE))
                         .executes(NucleationCommand::cancelGhost))
                 .then(Commands.literal("undo")
+                        .requires(src -> FabricPermissions.has(src, NucleationPermissions.PASTE))
                         .executes(NucleationCommand::undoPaste))
                 .then(Commands.literal("tps")
+                        .requires(src -> FabricPermissions.has(src, NucleationPermissions.SPEED))
                         .then(Commands.literal("reset")
                                 .executes(ctx -> setRate(ctx, 1.0, null))
                                 .then(Commands.argument("name", StringArgumentType.word())
@@ -214,6 +224,7 @@ public final class NucleationCommand {
                                                 StringArgumentType.getString(ctx, "name")
                                         )))))
                 .then(Commands.literal("worker")
+                        .requires(src -> FabricPermissions.has(src, NucleationPermissions.WORKER))
                         .executes(NucleationCommand::workerStatus)
                         .then(Commands.literal("status")
                                 .executes(NucleationCommand::workerStatus))
@@ -351,6 +362,7 @@ public final class NucleationCommand {
                                         ? NucleationHudManager.HudMode.COMPACT
                                         : NucleationHudManager.HudMode.OFF))))
                 .then(Commands.literal("break")
+                        .requires(src -> FabricPermissions.has(src, NucleationPermissions.DEBUG))
                         .executes(ctx -> breakpointStatus(ctx, null))
                         .then(Commands.literal("arm")
                                 .executes(ctx -> breakpointRearm(ctx, null))
@@ -393,6 +405,7 @@ public final class NucleationCommand {
                                                 .then(Commands.argument("name", StringArgumentType.word()).suggests(REGION_SUGGESTIONS)
                                                         .executes(ctx -> breakpointSet(ctx, IntegerArgumentType.getInteger(ctx, "channel"), 4, IntegerArgumentType.getInteger(ctx, "threshold"), StringArgumentType.getString(ctx, "name"))))))))
                 .then(Commands.literal("update")
+                        .requires(src -> FabricPermissions.has(src, NucleationPermissions.UPDATE))
                         .executes(ctx -> { NucleationFabricUpdater.checkAsync(ctx.getSource(), false); return 1; })
                         .then(Commands.literal("check")
                                 .executes(ctx -> { NucleationFabricUpdater.checkAsync(ctx.getSource(), false); return 1; }))
@@ -451,6 +464,7 @@ public final class NucleationCommand {
                         .then(Commands.literal("pack")
                                 .executes(NucleationCommand::pushShaderPack)))
                 .then(Commands.literal("probe")
+                        .requires(src -> FabricPermissions.has(src, NucleationPermissions.DEBUG))
                         .executes(ctx -> probeLookingAt(ctx, null))
                         .then(Commands.literal("add")
                                 .then(Commands.argument("label", StringArgumentType.word())
@@ -492,6 +506,7 @@ public final class NucleationCommand {
                         .then(Commands.argument("pos", BlockPosArgument.blockPos())
                                 .executes(ctx -> probeAtPos(ctx, BlockPosArgument.getBlockPos(ctx, "pos"), null))))
                 .then(Commands.literal("scope")
+                        .requires(src -> FabricPermissions.has(src, NucleationPermissions.DEBUG))
                         .executes(ctx -> scopePlaceForPlayer(ctx, null))
                         .then(Commands.literal("off")
                                 .executes(ctx -> scopeHide(ctx, null))
@@ -587,6 +602,7 @@ public final class NucleationCommand {
                                 .suggests(REGION_SUGGESTIONS)
                                 .executes(ctx -> scopePlaceForPlayer(ctx, StringArgumentType.getString(ctx, "name")))))
                 .then(Commands.literal("fuzz")
+                        .requires(src -> FabricPermissions.has(src, NucleationPermissions.LAB))
                         .then(Commands.literal("quick")
                                 .executes(ctx -> launchFuzz(ctx, "door", 64, 0L, 1, 1, 1, new int[0], true, null))
                                 .then(Commands.argument("preset", StringArgumentType.word())
@@ -629,6 +645,7 @@ public final class NucleationCommand {
                                                 .suggests(REGION_SUGGESTIONS)
                                                 .executes(ctx -> replayFuzzSeed(ctx, LongArgumentType.getLong(ctx, "seed"), StringArgumentType.getString(ctx, "name")))))))
                 .then(Commands.literal("evolve")
+                        .requires(src -> FabricPermissions.has(src, NucleationPermissions.LAB))
                         .executes(ctx -> launchEvolve(ctx, 20, 32, "fast", null))
                         .then(Commands.literal("apply")
                                 .executes(ctx -> applyEvolveWinner(ctx, null))
@@ -661,6 +678,7 @@ public final class NucleationCommand {
                                 .suggests(HELP_TOPIC_SUGGESTIONS)
                                 .executes(ctx -> showHelp(ctx, StringArgumentType.getString(ctx, "topic")))))
                 .then(Commands.literal("step")
+                        .requires(src -> FabricPermissions.has(src, NucleationPermissions.SPEED))
                         .executes(ctx -> stepTicks(ctx, 1L, null))
                         .then(Commands.argument("ticks", LongArgumentType.longArg(1, 10_000))
                                 .executes(ctx -> stepTicks(ctx, LongArgumentType.getLong(ctx, "ticks"), null))
@@ -681,6 +699,7 @@ public final class NucleationCommand {
                                 .suggests(REGION_SUGGESTIONS)
                                 .executes(ctx -> rewindCheckpoint(ctx, StringArgumentType.getString(ctx, "name")))))
                 .then(Commands.literal("record")
+                        .requires(src -> FabricPermissions.has(src, NucleationPermissions.DEBUG))
                         .executes(ctx -> recordHistory(ctx, "toggle", null))
                         .then(Commands.literal("on")
                                 .executes(ctx -> recordHistory(ctx, "on", null))
@@ -698,6 +717,7 @@ public final class NucleationCommand {
                                         .suggests(REGION_SUGGESTIONS)
                                         .executes(ctx -> recordHistory(ctx, "clear", StringArgumentType.getString(ctx, "name"))))))
                 .then(Commands.literal("back")
+                        .requires(src -> FabricPermissions.has(src, NucleationPermissions.DEBUG))
                         .executes(ctx -> scrubHistory(ctx, -1L, true, null))
                         .then(Commands.argument("ticks", LongArgumentType.longArg(1, 4096))
                                 .executes(ctx -> scrubHistory(ctx, -LongArgumentType.getLong(ctx, "ticks"), true, null))
@@ -709,6 +729,7 @@ public final class NucleationCommand {
                                                 true,
                                                 StringArgumentType.getString(ctx, "name"))))))
                 .then(Commands.literal("fwd")
+                        .requires(src -> FabricPermissions.has(src, NucleationPermissions.DEBUG))
                         .executes(ctx -> scrubHistory(ctx, 1L, true, null))
                         .then(Commands.argument("ticks", LongArgumentType.longArg(1, 4096))
                                 .executes(ctx -> scrubHistory(ctx, LongArgumentType.getLong(ctx, "ticks"), true, null))
@@ -720,6 +741,7 @@ public final class NucleationCommand {
                                                 true,
                                                 StringArgumentType.getString(ctx, "name"))))))
                 .then(Commands.literal("scrub")
+                        .requires(src -> FabricPermissions.has(src, NucleationPermissions.DEBUG))
                         .then(Commands.argument("frameIndex", LongArgumentType.longArg(0, 4095))
                                 .executes(ctx -> scrubHistory(ctx, LongArgumentType.getLong(ctx, "frameIndex"), false, null))
                                 .then(Commands.argument("name", StringArgumentType.word())
@@ -730,6 +752,7 @@ public final class NucleationCommand {
                                                 false,
                                                 StringArgumentType.getString(ctx, "name"))))))
                 .then(Commands.literal("rate")
+                        .requires(src -> FabricPermissions.has(src, NucleationPermissions.SPEED))
                         .then(Commands.argument("ticksPerServerTick", DoubleArgumentType.doubleArg(0.0, 100_000.0))
                                 .executes(ctx -> setRate(ctx, DoubleArgumentType.getDouble(ctx, "ticksPerServerTick"), null))
                                 .then(Commands.argument("name", StringArgumentType.word())
@@ -781,6 +804,7 @@ public final class NucleationCommand {
                                 .suggests(REGION_SUGGESTIONS)
                                 .executes(ctx -> forceSync(ctx, StringArgumentType.getString(ctx, "name")))))
                 .then(Commands.literal("warp")
+                        .requires(src -> FabricPermissions.has(src, NucleationPermissions.SPEED))
                         .then(Commands.literal("idle")
                                 .executes(ctx -> warp(ctx, 100_000L, true, null))
                                 .then(Commands.argument("maxTicks", LongArgumentType.longArg(1, 10_000_000))
@@ -813,16 +837,19 @@ public final class NucleationCommand {
                                                 false,
                                                 StringArgumentType.getString(ctx, "name"))))))
                 .then(Commands.literal("stop")
+                        .requires(src -> FabricPermissions.has(src, NucleationPermissions.SPEED))
                         .executes(ctx -> stopWarp(ctx, null))
                         .then(Commands.argument("name", StringArgumentType.word())
                                 .suggests(REGION_SUGGESTIONS)
                                 .executes(ctx -> stopWarp(ctx, StringArgumentType.getString(ctx, "name")))))
                 .then(Commands.literal("pause")
+                        .requires(src -> FabricPermissions.has(src, NucleationPermissions.SPEED))
                         .executes(ctx -> setPaused(ctx, true, null))
                         .then(Commands.argument("name", StringArgumentType.word())
                                 .suggests(REGION_SUGGESTIONS)
                                 .executes(ctx -> setPaused(ctx, true, StringArgumentType.getString(ctx, "name")))))
                 .then(Commands.literal("resume")
+                        .requires(src -> FabricPermissions.has(src, NucleationPermissions.SPEED))
                         .executes(ctx -> setPaused(ctx, false, null))
                         .then(Commands.argument("name", StringArgumentType.word())
                                 .suggests(REGION_SUGGESTIONS)
@@ -927,6 +954,7 @@ public final class NucleationCommand {
 
     private static LiteralArgumentBuilder<CommandSourceStack> buildLoadSubcommand(String literal) {
         return Commands.literal(literal)
+                .requires(src -> FabricPermissions.has(src, NucleationPermissions.PASTE))
                 .then(Commands.argument("file", StringArgumentType.string())
                         .suggests(STRUCTURE_FILE_SUGGESTIONS)
                         .executes(ctx -> startPlacementGhost(
@@ -1164,6 +1192,13 @@ public final class NucleationCommand {
     }
 
     private static int bindBox(CommandContext<CommandSourceStack> ctx, String name, ServerLevel level, BoundingBox box) {
+        long vol = (long) box.getXSpan() * box.getYSpan() * box.getZSpan();
+        long maxVol = FabricPermissions.maxVolume(ctx.getSource());
+        if (vol > maxVol) {
+            NucleationUi.fail(ctx.getSource(), String.format(
+                    Locale.ROOT, "Region volume (%,d blocks) exceeds your rank limit (%,d blocks).", vol, maxVol));
+            return 0;
+        }
         long t0 = System.nanoTime();
         try {
             RegionEngine region = NucleationRegionManager.bind(name, level, box);
@@ -2595,6 +2630,13 @@ public final class NucleationCommand {
     }
 
     private static int setRate(CommandContext<CommandSourceStack> ctx, double rate, String name) {
+        double maxTps = FabricPermissions.maxTps(ctx.getSource());
+        if (rate * 20.0 > maxTps + 1e-6) {
+            NucleationUi.fail(ctx.getSource(), String.format(
+                    Locale.ROOT, "Target %s TPS exceeds your rank limit (%s TPS).",
+                    RegionEngine.formatTps(rate * 20.0), RegionEngine.formatTps(maxTps)));
+            return 0;
+        }
         RegionEngine r = resolve(ctx, name);
         if (r == null) {
             NucleationUi.fail(ctx.getSource(), "No matching region found.");
@@ -2706,10 +2748,10 @@ public final class NucleationCommand {
             NucleationUi.fail(ctx.getSource(), "No matching region found.");
             return 0;
         }
-        long maxWarp = NucleationConfig.get().maxWarpTicks;
+        long maxWarp = Math.min(NucleationConfig.get().maxWarpTicks, FabricPermissions.maxWarpTicks(ctx.getSource()));
         if (ticks > maxWarp) {
             NucleationUi.fail(ctx.getSource(), String.format(
-                    Locale.ROOT, "Requested %,d ticks exceeds maxWarpTicks (%,d).", ticks, maxWarp));
+                    Locale.ROOT, "Requested %,d ticks exceeds your rank warp limit (%,d).", ticks, maxWarp));
             return 0;
         }
         CommandSourceStack src = ctx.getSource();

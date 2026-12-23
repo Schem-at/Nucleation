@@ -100,6 +100,9 @@ public final class NucleationTickMod implements ModInitializer {
             NucleationPackServer.start(server);
             NucleationRegionManager.onServerStarted(server);
             NucleationFabricUpdater.checkOnStartup(server);
+            if (NucleationPermissions.isLuckPermsAvailable()) {
+                LOGGER.info("[nucleation-tick] Detected LuckPerms — enabled granular per-rank permissions and meta limits.");
+            }
         });
         ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
             NucleationRegionManager.onServerStopping(server);

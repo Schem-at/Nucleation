@@ -20,6 +20,15 @@ public final class SpigotConfig {
     public final boolean autoUpdateCheck;
     public final String updateRepo;
     public final String updateToken;
+    public final boolean plotSquaredEnabled;
+    public final boolean plotEnforceBounds;
+    public final boolean plotAllowMembers;
+    public final boolean plotAutoBindCurrent;
+    public final boolean plotAutoUnbindOnClear;
+    public final int defaultMaxRegions;
+    public final double defaultMaxTps;
+    public final long defaultMaxVolume;
+    public final long defaultMaxWarp;
 
     public SpigotConfig(FileConfiguration cfg) {
         this.maxRegionVolume = Math.max(1L, cfg.getLong("max-region-volume", 16_777_216L));
@@ -38,6 +47,15 @@ public final class SpigotConfig {
         String repo = cfg.getString("updates.repo", NucleationUpdater.DEFAULT_REPO);
         this.updateRepo = (repo == null || repo.isBlank()) ? NucleationUpdater.DEFAULT_REPO : repo;
         this.updateToken = cfg.getString("updates.token", "");
+        this.plotSquaredEnabled = cfg.getBoolean("plotsquared.enabled", true);
+        this.plotEnforceBounds = cfg.getBoolean("plotsquared.enforce-plot-bounds", true);
+        this.plotAllowMembers = cfg.getBoolean("plotsquared.allow-members", true);
+        this.plotAutoBindCurrent = cfg.getBoolean("plotsquared.auto-bind-current-plot", true);
+        this.plotAutoUnbindOnClear = cfg.getBoolean("plotsquared.auto-unbind-on-clear", true);
+        this.defaultMaxRegions = Math.max(1, cfg.getInt("limits.default-max-regions", 2));
+        this.defaultMaxTps = Math.max(20.0, cfg.getDouble("limits.default-max-tps", 200.0));
+        this.defaultMaxVolume = Math.max(1024L, cfg.getLong("limits.default-max-volume", 131_072L));
+        this.defaultMaxWarp = Math.max(100L, cfg.getLong("limits.default-max-warp", 100_000L));
     }
 
     public int defaultVisualSkipMask() {

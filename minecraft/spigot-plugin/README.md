@@ -4,7 +4,7 @@
 
 - **All-in-one plugin JAR** — bundles `:common` and `libmc_tick_jni` native libraries for Linux (`x86_64`, `arm64`), macOS (`arm64`), and Windows (`x86_64`) with zero manual `.so`/`.dylib` setup.
 - **Full redstone & contraption toolkit** — vanilla tick-exact redstone/pistons/hoppers/minecarts/items, custom GLSL region shaders, unlimited multimeter probes + floating 3D oscilloscope, checkpoints & time-travel scrubbing, map display tick-warp sync, seed fuzzing, and genetic optimization.
-- **Optional WorldEdit / FastAsyncWorldEdit integration** — auto-detects WorldEdit & FAWE selections for `/nuc bind`.
+- **Optional WorldEdit / FAWE, PlotSquared v7 & LuckPerms integration** — auto-detects WorldEdit/FAWE selections, enforces PlotSquared plot ownership & auto-unbinds on `/plot clear`/`delete`, and reads LuckPerms granular permissions + per-rank numeric caps (zero hard dependencies).
 
 > Looking for the Fabric 26.3 server/client mods or an overview of all Minecraft modules? See [`minecraft/fabric-server/README.md`](../fabric-server/README.md), [`minecraft/fabric-client/README.md`](../fabric-client/README.md), and [`minecraft/README.md`](../README.md).
 
@@ -13,7 +13,7 @@
 ## Requirements & Installation
 
 - **Server:** Paper, Purpur, or Spigot **`1.21+`** (API `1.21`, Java **`21+`**)
-- **Optional:** WorldEdit or FastAsyncWorldEdit (`softdepend`)
+- **Optional:** WorldEdit / FastAsyncWorldEdit, **PlotSquared v7**, **LuckPerms** (all `softdepend`, zero hard dependencies)
 
 ### Install
 1. Download `nucleation-tick-spigot-v*.jar` from **[GitHub Releases](https://github.com/Schem-at/Nucleation/releases)**.
@@ -22,11 +22,62 @@
 
 ---
 
-## Permissions
+## Permissions & LuckPerms Integration
+
+Nucleation exposes a hierarchical permission tree compatible with **LuckPerms** (and any Bukkit permissions plugin). Granting `nucleation.admin` automatically grants every child node.
 
 | Permission | Default | Description |
 |---|---|---|
-| `nucleation.admin` | `op` | Full access to `/nuc` / `/nucleation` commands, regions, probes, oscilloscope, and fuzzing |
+| `nucleation.admin` | `op` | Full access to all `/nuc` commands, `/nuc unbind all`, and bypasses plot & rank caps |
+| `nucleation.use` | `op` | Base access to `/nuc`, `/nuc list`, `/nuc status`, `/nuc hud`, `/nuc shader`, `/nuc visual`, `/nuc use` |
+| `nucleation.bind` | `op` | Bind, rebind, and unbind simulation regions (`/nuc bind`, `/nuc rebind`, `/nuc unbind`) |
+| `nucleation.speed` | `op` | Control speed, pause/resume, single-step, checkpoints, and warping (`/nuc tps`, `/nuc rate`, `/nuc warp`, `/nuc pause`, `/nuc step`, `/nuc save`, `/nuc rewind`) |
+| `nucleation.debug` | `op` | Multimeter probes, 3D oscilloscope, hardware breakpoints, and time-travel scrubbing (`/nuc probe`, `/nuc scope`, `/nuc break`, `/nuc record`, `/nuc back`/`fwd`/`scrub`) |
+| `nucleation.lab` | `op` | Multi-threaded seed fuzzing and genetic optimizer (`/nuc fuzz`, `/nuc evolve`) |
+| `nucleation.update` | `op` | Check and apply GitHub Release / CI updates (`/nuc update`) and receive join update alerts |
+| `nucleation.bypass.plot` | `op` | Bypass PlotSquared plot ownership and boundary restrictions |
+| `nucleation.bypass.limits` | `op` | Bypass per-rank region count, TPS, volume, and warp limits |
+
+### Dynamic Per-Rank Limits (LuckPerms Meta or Permission Nodes)
+
+When **LuckPerms** is installed, Nucleation automatically reads per-rank numeric caps from either **LuckPerms meta** (recommended) or numeric permission suffixes (highest value wins across inherited groups):
+
+| Limit | LuckPerms Meta Key | Alternative Permission Node | `config.yml` Fallback |
+|---|---|---|---|
+| Max active regions owned | `nucleation.max-regions` | `nucleation.limit.regions.<N>` | `limits.default-max-regions` (`3`) |
+| Max target TPS | `nucleation.max-tps` | `nucleation.limit.tps.<N>` | `limits.default-max-tps` (`2000`) |
+| Max region volume (blocks) | `nucleation.max-volume` | `nucleation.limit.volume.<N>` | `limits.default-max-volume` (`262144`) |
+| Max single `/nuc warp` ticks | `nucleation.max-warp` | `nucleation.limit.warp.<N>` | `limits.default-max-warp` (`100000`) |
+
+Example LuckPerms setup for a creative redstone server:
+```text
+# Builders: up to 2 regions inside their own plot, up to 1,000 TPS & 64k blocks
+/lp group builder permission set nucleation.use true
+/lp group builder permission set nucleation.bind true
+/lp group builder permission set nucleation.speed true
+/lp group builder permission set nucleation.debug true
+/lp group builder meta set nucleation.max-regions 2
+/lp group builder meta set nucleation.max-tps 1000
+/lp group builder meta set nucleation.max-volume 65536
+/lp group builder meta set nucleation.max-warp 50000
+
+# Engineers / VIP: larger builds, faster TPS, plus fuzzing & evolve lab
+/lp group engineer parent add builder
+/lp group engineer permission set nucleation.lab true
+/lp group engineer meta set nucleation.max-regions 6
+/lp group engineer meta set nucleation.max-tps 20000
+/lp group engineer meta set nucleation.max-volume 1048576
+```
+
+---
+
+## PlotSquared v7 Integration
+
+When **PlotSquared v7** is installed, Nucleation hooks cleanly via reflection (no extra jars or addons needed):
+
+- **One-command plot bind:** Run `/nuc bind` or `/nuc bind plot [name]` while standing in your plot (supports merged plots!) to automatically bind the plot bounds without needing a WorldEdit selection.
+- **Plot boundary & ownership protection:** Players can only bind, rebind, unbind, or control regions inside plots where they are an owner, trusted, or (configurable) member. Admins or players with `nucleation.bypass.plot` can bypass this check.
+- **Automatic cleanup on plot events:** Clearing (`/plot clear`), deleting (`/plot delete`), or unlinking (`/plot unlink`) a plot automatically unbinds any overlapping Nucleation regions so no stale native simulation state is left behind.
 
 ---
 
@@ -65,7 +116,7 @@ When `[region]` is omitted, commands automatically target the region you are ins
 |---|---|
 | `/nuc` · `/nuc help` | Open clickable region menu or quick guide |
 | `/nuc list` (alias `regions`) · `/nuc status [region]` | List bound regions or inspect live TPS, tier, JIT size, and deltas |
-| `/nuc bind <name> [x1 y1 z1 x2 y2 z2]` · `/nuc rebind [region]` | Bind WorldEdit/FAWE selection or coordinates; re-snapshot world blocks |
+| `/nuc bind [plot] [name] [x1 y1 z1 x2 y2 z2]` · `/nuc rebind [region]` | Bind WorldEdit/FAWE selection, current PlotSquared plot, or coordinates; re-snapshot world blocks |
 | `/nuc unbind [region\|all]` | Flush final blocks & pending ticks back to vanilla and unbind |
 | `/nuc tps <0.2..2000000\|reset> [region]` · `/nuc rate <0.05..100000> [region]` | Set target TPS directly or via speed multiplier (`1` = 20 TPS, `0.25` = 5 TPS, `200` = 4,000 TPS) |
 | `/nuc pause [region]` · `/nuc resume [region]` · `/nuc step [ticks] [region]` | Freeze, resume, or single-step exact ticks |
@@ -112,6 +163,19 @@ shader-pack:
   port: 0                      # 0 = auto-pick free port
   public-host: ""              # set public IP/domain if behind NAT or reverse proxy
   url: ""                      # optional external pack URL override
+
+plotsquared:
+  enabled: true
+  enforce-plot-bounds: true     # require bound regions to stay inside plots the player can build in
+  allow-members: true           # allow plot members (not just owners/trusted) to control regions
+  auto-bind-current-plot: true  # allow `/nuc bind` or `/nuc bind plot` without a WorldEdit selection
+  auto-unbind-on-clear: true    # auto-unbind regions when a plot is cleared, deleted, or unlinked
+
+limits:
+  default-max-regions: 3        # overridden per-rank via LuckPerms meta `nucleation.max-regions`
+  default-max-tps: 2000.0       # overridden per-rank via LuckPerms meta `nucleation.max-tps`
+  default-max-volume: 262144    # overridden per-rank via LuckPerms meta `nucleation.max-volume`
+  default-max-warp: 100000      # overridden per-rank via LuckPerms meta `nucleation.max-warp`
 
 api:
   enabled: true

@@ -16,6 +16,7 @@
 - **Minecraft:** `26.3` (Java `25`)
 - **Required:** Fabric Loader `>= 0.18.0`, Fabric API
 - **Optional:**
+  - **LuckPerms (Fabric)** — enables granular per-subcommand permissions (`nucleation.use`, `bind`, `speed`, `debug`, `lab`, `paste`, `worker`, `update`) and dynamic per-rank numeric caps via LuckPerms meta; falls back seamlessly to vanilla OP level 2 when absent
   - **WorldEdit** — enables `/nuc bind` directly from your `//pos1` / `//pos2` selection
   - **G4mespeed** — enables native per-region speed hotkeys and `/tps` routing inside bound regions
   - **[`nucleation-client`](../fabric-client/README.md)** — optional client mod for per-region isolated smooth slow-motion animations
@@ -134,6 +135,7 @@ When `[name]` is omitted, commands target the region you are inside, looking at,
 
 Created automatically at `<server>/config/nucleation/config.json`:
 - Built-in HTTP resource-pack server (`packEnabled`, `packPort`, `packPublicHost`, `packUrl`) serving GLSL shaders and 2× HiDPI `HudKit` sprites automatically to joining players.
+- Optional **LuckPerms Fabric** default rank limits (`defaultMaxRegions`, `defaultMaxTps`, `defaultMaxVolume`, `defaultMaxWarp`), dynamically overridable per group via LuckPerms meta (`nucleation.max-tps`, `nucleation.max-volume`, `nucleation.max-warp`, `nucleation.max-regions`) or permission suffixes (`nucleation.limit.tps.<N>`, etc.). Bypassed by `nucleation.admin` / `nucleation.bypass.limits` or OP level 2 when LuckPerms is absent.
 - Optional startup remote worker (`workerEndpoint`, `workerToken`, `workerDefault`, or env vars `NUCLEATION_WORKER_ENDPOINT`, `NUCLEATION_WORKER_TOKEN`, `NUCLEATION_WORKER_DEFAULT`).
 - Persisted regions & 3D pinned HUDs are saved automatically per world in `nucleation-regions.json`.
 

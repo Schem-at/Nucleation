@@ -48,14 +48,19 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
 
     @Override
     public boolean onCommand(CommandSender sender, Command cmd, String label, String[] args) {
-        if (!sender.hasPermission("nucleation.admin")) {
-            sender.sendMessage(ChatColor.RED + "[Nucleation] You lack permission (nucleation.admin).");
+        if (!hasPerm(sender, NucleationPermissions.USE)) {
+            sender.sendMessage(ChatColor.RED + "[Nucleation] You lack permission (" + NucleationPermissions.USE + ").");
             return true;
         }
         if (args.length == 0) {
             return cmdOpenMenu(sender);
         }
         String sub = args[0].toLowerCase(Locale.ROOT);
+        String needed = requiredPermissionFor(sub);
+        if (needed != null && !hasPerm(sender, needed)) {
+            sender.sendMessage(ChatColor.RED + "[Nucleation] You lack permission (" + needed + ").");
+            return true;
+        }
         try {
             return switch (sub) {
                 case "help" -> cmdHelp(sender);
@@ -106,12 +111,44 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
         }
     }
 
+    private static boolean hasPerm(CommandSender s, String node) {
+        return s.hasPermission(NucleationPermissions.ADMIN) || s.hasPermission(node);
+    }
+
+    private static boolean bypassesLimits(CommandSender s) {
+        return s.hasPermission(NucleationPermissions.ADMIN) || s.hasPermission(NucleationPermissions.BYPASS_LIMITS);
+    }
+
+    private static String requiredPermissionFor(String sub) {
+        return switch (sub) {
+            case "help", "status", "list", "regions", "hud" -> NucleationPermissions.USE;
+            case "bind", "rebind", "unbind" -> NucleationPermissions.BIND;
+            case "tps", "rate", "step", "warp", "stop", "pause", "resume", "use" -> NucleationPermissions.SPEED;
+            case "save", "checkpoint", "rewind", "reset", "record", "back", "fwd", "scrub",
+                 "visual", "sync", "flush", "budget", "shader", "probe", "scope", "break",
+                 "jit", "fastwire", "stretch", "autocompile" -> NucleationPermissions.DEBUG;
+            case "fuzz", "evolve" -> NucleationPermissions.LAB;
+            case "update" -> NucleationPermissions.UPDATE;
+            case "keeploaded" -> NucleationPermissions.ADMIN;
+            default -> null;
+        };
+    }
+
     private Player asPlayer(CommandSender s) {
         return s instanceof Player p ? p : null;
     }
 
     private SpigotRegionEngine resolve(CommandSender s, String name) {
-        return SpigotRegionManager.resolveTarget(name, asPlayer(s));
+        SpigotRegionEngine r = SpigotRegionManager.resolveTarget(name, asPlayer(s));
+        if (r == null) return null;
+        Player p = asPlayer(s);
+        if (p != null) {
+            String err = PlotSquaredHook.checkRegionControl(p, r, plugin.getPluginConfig());
+            if (err != null) {
+                throw new SecurityException(err);
+            }
+        }
+        return r;
     }
 
     private static String arg(String[] args, int idx) {
@@ -140,8 +177,9 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
     }
 
     private boolean cmdBind(CommandSender sender, String[] args) {
-        String name = args.length >= 2 ? args[1] : "default";
+        String name = args.length >= 2 ? args[1] : null;
         Player p = asPlayer(sender);
+        SpigotConfig cfg = plugin.getPluginConfig();
         World world;
         IntBox box;
         if (args.length >= 8) {
@@ -158,18 +196,63 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
                 sender.sendMessage(ChatColor.RED + "Console must pass coordinates: /nuc bind <name> <x1> <y1> <z1> <x2> <y2> <z2>");
                 return true;
             }
-            box = (Bukkit.getPluginManager().getPlugin("WorldEdit") != null
-                    || Bukkit.getPluginManager().getPlugin("FastAsyncWorldEdit") != null)
+            boolean explicitPlot = "plot".equalsIgnoreCase(name);
+            if (explicitPlot) {
+                name = args.length >= 3 ? args[2] : null;
+            }
+            box = (!explicitPlot && (Bukkit.getPluginManager().getPlugin("WorldEdit") != null
+                    || Bukkit.getPluginManager().getPlugin("FastAsyncWorldEdit") != null))
                     ? WorldEditHook.getSelection(p)
                     : null;
+            if (box == null && PlotSquaredHook.isAvailable() && cfg.plotSquaredEnabled && (explicitPlot || cfg.plotAutoBindCurrent)) {
+                PlotSquaredHook.PlotBounds pb = PlotSquaredHook.getCurrentPlotBounds(p);
+                if (pb != null) {
+                    box = pb.box();
+                    if (name == null || name.isBlank()) {
+                        name = pb.plotId();
+                    }
+                }
+            }
             if (box == null) {
-                sender.sendMessage(ChatColor.RED + "[Nucleation] Select a region with WorldEdit (//pos1 & //pos2) or pass coordinates.");
+                sender.sendMessage(ChatColor.RED + (PlotSquaredHook.isAvailable()
+                        ? "[Nucleation] Stand inside your PlotSquared plot, select a WorldEdit region (//pos1 & //pos2), or pass coordinates."
+                        : "[Nucleation] Select a region with WorldEdit (//pos1 & //pos2) or pass coordinates."));
                 return true;
             }
             world = p.getWorld();
         }
+        if (name == null || name.isBlank()) {
+            name = "default";
+        }
+        if (p != null) {
+            String plotErr = PlotSquaredHook.checkBoxAccess(p, world, box, cfg);
+            if (plotErr != null) {
+                sender.sendMessage(ChatColor.RED + "[Nucleation] " + plotErr);
+                return true;
+            }
+            if (!bypassesLimits(sender)) {
+                long maxVol = Math.min(cfg.maxRegionVolume,
+                        NucleationPermissions.getMaxVolume(p.getUniqueId(), cfg.defaultMaxVolume));
+                if (box.volume() > maxVol) {
+                    sender.sendMessage(ChatColor.RED + String.format(
+                            Locale.ROOT, "[Nucleation] Region volume (%,d blocks) exceeds your rank limit (%,d blocks).",
+                            box.volume(), maxVol));
+                    return true;
+                }
+                boolean replacingOwn = SpigotRegionManager.get(name) != null
+                        && p.getUniqueId().equals(SpigotRegionManager.get(name).getOwnerUuid());
+                int maxRegs = NucleationPermissions.getMaxRegions(p.getUniqueId(), cfg.defaultMaxRegions);
+                int curRegs = SpigotRegionManager.countOwnedBy(p.getUniqueId());
+                if (!replacingOwn && curRegs >= maxRegs) {
+                    sender.sendMessage(ChatColor.RED + String.format(
+                            Locale.ROOT, "[Nucleation] You already own %d/%d active Nucleation region(s) (unbind one first).",
+                            curRegs, maxRegs));
+                    return true;
+                }
+            }
+        }
         long t0 = System.nanoTime();
-        SpigotRegionEngine r = SpigotRegionManager.bind(plugin, name, world, box);
+        SpigotRegionEngine r = SpigotRegionManager.bind(plugin, name, world, box, p != null ? p.getUniqueId() : null);
         double ms = (System.nanoTime() - t0) / 1e6;
         sender.sendMessage(ChatColor.GREEN + String.format(
                 Locale.ROOT,
@@ -189,10 +272,11 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
         World w = r.getWorld();
         IntBox box = r.getBox();
         String rName = r.getName();
+        java.util.UUID oldOwner = r.getOwnerUuid();
         double oldRate = r.getRate();
         int oldVis = r.getVisualSkipMask();
         int oldShader = r.getShaderStyle();
-        SpigotRegionEngine fresh = SpigotRegionManager.bind(plugin, rName, w, box);
+        SpigotRegionEngine fresh = SpigotRegionManager.bind(plugin, rName, w, box, oldOwner);
         fresh.setRate(oldRate);
         fresh.setVisualSkipMask(oldVis);
         fresh.setShaderStyle(oldShader);
@@ -203,6 +287,10 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
 
     private boolean cmdUnbind(CommandSender sender, String name) {
         if ("all".equalsIgnoreCase(name)) {
+            if (!sender.hasPermission(NucleationPermissions.ADMIN)) {
+                sender.sendMessage(ChatColor.RED + "[Nucleation] '/nuc unbind all' requires " + NucleationPermissions.ADMIN + ".");
+                return true;
+            }
             int n = SpigotRegionManager.unbindAll(plugin);
             sender.sendMessage(ChatColor.GREEN + "[Nucleation] Unbound " + n + " region(s) and returned them to vanilla.");
             return true;
@@ -447,6 +535,16 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
         }
         SpigotRegionEngine r = resolve(s, arg(args, 2));
         if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
+        Player p = asPlayer(s);
+        if (p != null && !bypassesLimits(s)) {
+            double maxTps = NucleationPermissions.getMaxTps(p.getUniqueId(), plugin.getPluginConfig().defaultMaxTps);
+            if (rate * 20.0 > maxTps + 1e-6) {
+                s.sendMessage(ChatColor.RED + String.format(
+                        Locale.ROOT, "[Nucleation] Target %s TPS exceeds your rank limit (%s TPS).",
+                        SpigotRegionEngine.formatTps(rate * 20.0), SpigotRegionEngine.formatTps(maxTps)));
+                return true;
+            }
+        }
         r.setRate(rate);
         SpigotRegionManager.saveRegions(plugin);
         double targetTps = rate * 20.0;
@@ -493,8 +591,13 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
         SpigotRegionEngine r = resolve(s, regionName);
         if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
         long maxWarp = plugin.getPluginConfig().maxWarpTicks;
+        Player p = asPlayer(s);
+        if (p != null && !bypassesLimits(s)) {
+            maxWarp = Math.min(maxWarp,
+                    NucleationPermissions.getMaxWarpTicks(p.getUniqueId(), plugin.getPluginConfig().defaultMaxWarp));
+        }
         if (ticks > maxWarp) {
-            s.sendMessage(ChatColor.RED + "[Nucleation] Exceeds max-warp-ticks (" + maxWarp + ").");
+            s.sendMessage(ChatColor.RED + "[Nucleation] Exceeds max warp limit (" + maxWarp + " ticks).");
             return true;
         }
         r.startAsyncWarp(ticks, quiescent, msg -> {
@@ -1388,6 +1491,16 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
             rate = 1.0;
         } else {
             double tps = Double.parseDouble(args[1]);
+            Player p = asPlayer(s);
+            if (p != null && !bypassesLimits(s)) {
+                double maxTps = NucleationPermissions.getMaxTps(p.getUniqueId(), plugin.getPluginConfig().defaultMaxTps);
+                if (tps > maxTps + 1e-6) {
+                    s.sendMessage(ChatColor.RED + String.format(
+                            Locale.ROOT, "[Nucleation] Target %s TPS exceeds your rank limit (%s TPS).",
+                            SpigotRegionEngine.formatTps(tps), SpigotRegionEngine.formatTps(maxTps)));
+                    return true;
+                }
+            }
             rate = Math.max(0.01, Math.min(100_000.0, tps / 20.0));
         }
         r.setRate(rate);

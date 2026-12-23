@@ -165,6 +165,7 @@ public final class SpigotRegionEngine {
     private final SpigotProbeScopeOverlay probeOverlay;
     private final SpigotPinnedHudOverlay pinnedHudOverlay;
     private final SpigotMapDisplaySyncer mapSyncer;
+    private volatile UUID ownerUuid = null;
     private volatile int activeProbeCount = 0;
     private volatile boolean breakpointArmed = false;
     private volatile int breakpointChannel = 0;
@@ -633,6 +634,9 @@ public final class SpigotRegionEngine {
     public int getShaderStyle() { return shaderOverlay.getStyle(); }
     public String getShaderStyleName() { return shaderOverlay.getStyleName(); }
     public boolean isShaderActivityEnabled() { return shaderOverlay.isActivityHighlightEnabled(); }
+    public UUID getOwnerUuid() { return ownerUuid; }
+    public void setOwnerUuid(UUID ownerUuid) { this.ownerUuid = ownerUuid; }
+
     public int getProbeCount() { return activeProbeCount; }
     public boolean isScopeVisible() { return probeOverlay.isScopeVisible(); }
     public String getProbeLabel(int chId) { return probeOverlay.getLabel(chId); }

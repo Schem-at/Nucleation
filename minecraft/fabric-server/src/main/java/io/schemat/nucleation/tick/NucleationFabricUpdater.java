@@ -80,7 +80,7 @@ public final class NucleationFabricUpdater {
 
     /** Notify OP admins on join when a newer release has been detected. */
     public static void onPlayerJoin(ServerPlayer player) {
-        if (player == null || !player.level().getServer().getPlayerList().isOp(player.nameAndId())) {
+        if (player == null || !FabricPermissions.has(player, NucleationPermissions.UPDATE)) {
             return;
         }
         NucleationUpdater.UpdateInfo info = cachedLatest;

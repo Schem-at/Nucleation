@@ -54,6 +54,11 @@ public final class NucleationConfig {
     public String updateRepo = NucleationUpdater.DEFAULT_REPO;
     /** Optional GitHub token (only needed for /nuc update ci actions artifacts or private repos). */
     public String updateToken = "";
+    /** Default per-player rank limits when LuckPerms grants non-OP permissions (overridden via LuckPerms meta). */
+    public int defaultMaxRegions = 2;
+    public double defaultMaxTps = 200.0;
+    public long defaultMaxVolume = 131_072L;
+    public long defaultMaxWarp = 100_000L;
 
     public static NucleationConfig get() {
         return instance;
@@ -93,6 +98,10 @@ public final class NucleationConfig {
         if (workerToken == null) workerToken = "";
         if (updateRepo == null || updateRepo.isBlank()) updateRepo = NucleationUpdater.DEFAULT_REPO;
         if (updateToken == null) updateToken = "";
+        if (defaultMaxRegions < 1) defaultMaxRegions = 2;
+        if (defaultMaxTps < 20.0) defaultMaxTps = 200.0;
+        if (defaultMaxVolume < 1024L) defaultMaxVolume = 131_072L;
+        if (defaultMaxWarp < 100L) defaultMaxWarp = 100_000L;
     }
 
     private static void save(Path path, NucleationConfig cfg) {

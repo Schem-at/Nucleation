@@ -153,7 +153,39 @@ public final class SpigotRegionManager {
         }
     }
 
+    public static int countOwnedBy(UUID ownerUuid) {
+        if (ownerUuid == null) return 0;
+        int n = 0;
+        for (SpigotRegionEngine r : REGIONS.values()) {
+            if (ownerUuid.equals(r.getOwnerUuid())) n++;
+        }
+        return n;
+    }
+
+    public static int unbindOverlapping(NucleationSpigotPlugin plugin, String worldName, IntBox area) {
+        if (worldName == null || area == null) return 0;
+        List<String> toRemove = new ArrayList<>();
+        for (SpigotRegionEngine r : REGIONS.values()) {
+            if (worldName.equals(r.getWorldName()) && r.getBox().intersects(area)) {
+                toRemove.add(r.getName());
+            }
+        }
+        for (String name : toRemove) {
+            SpigotRegionEngine r = REGIONS.remove(name);
+            if (r != null) r.unbind();
+        }
+        if (!toRemove.isEmpty()) {
+            rebuildArray();
+            if (plugin != null) saveRegions(plugin);
+        }
+        return toRemove.size();
+    }
+
     public static SpigotRegionEngine bind(NucleationSpigotPlugin plugin, String name, World world, IntBox box) {
+        return bind(plugin, name, world, box, null);
+    }
+
+    public static SpigotRegionEngine bind(NucleationSpigotPlugin plugin, String name, World world, IntBox box, UUID ownerUuid) {
         SpigotRegionEngine existing = REGIONS.remove(name);
         if (existing != null) existing.unbind();
         for (SpigotRegionEngine other : REGIONS.values()) {
@@ -162,6 +194,7 @@ public final class SpigotRegionManager {
             }
         }
         SpigotRegionEngine engine = SpigotRegionEngine.bind(plugin, name, world, box);
+        engine.setOwnerUuid(ownerUuid);
         REGIONS.put(name, engine);
         rebuildArray();
         saveRegions(plugin);
@@ -248,6 +281,7 @@ public final class SpigotRegionManager {
                 SavedRegion sr = new SavedRegion();
                 sr.name = r.getName();
                 sr.world = r.getWorldName();
+                sr.ownerUuid = r.getOwnerUuid() != null ? r.getOwnerUuid().toString() : null;
                 sr.minX = b.minX(); sr.minY = b.minY(); sr.minZ = b.minZ();
                 sr.maxX = b.maxX(); sr.maxY = b.maxY(); sr.maxZ = b.maxZ();
                 sr.rate = r.getRate();
@@ -304,6 +338,9 @@ public final class SpigotRegionManager {
                 if (w == null) continue;
                 IntBox box = new IntBox(sr.minX, sr.minY, sr.minZ, sr.maxX, sr.maxY, sr.maxZ);
                 SpigotRegionEngine eng = SpigotRegionEngine.bind(plugin, sr.name, w, box);
+                if (sr.ownerUuid != null && !sr.ownerUuid.isBlank()) {
+                    try { eng.setOwnerUuid(UUID.fromString(sr.ownerUuid)); } catch (IllegalArgumentException ignored) {}
+                }
                 eng.setRate(sr.rate);
                 eng.setPaused(sr.paused);
                 eng.setJitEnabled(sr.jitEnabled);
@@ -349,6 +386,7 @@ public final class SpigotRegionManager {
     private static final class SavedRegion {
         String name;
         String world;
+        String ownerUuid;
         int minX, minY, minZ, maxX, maxY, maxZ;
         double rate = 1.0;
         boolean paused = false;

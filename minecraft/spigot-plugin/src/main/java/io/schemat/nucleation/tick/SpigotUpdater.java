@@ -57,7 +57,11 @@ public final class SpigotUpdater {
     }
 
     public static void onPlayerJoin(Player player) {
-        if (player == null || !player.hasPermission("nucleation.admin")) return;
+        if (player == null) return;
+        if (!player.hasPermission(NucleationPermissions.ADMIN)
+                && !player.hasPermission(NucleationPermissions.UPDATE)) {
+            return;
+        }
         NucleationUpdater.UpdateInfo info = cachedLatest;
         if (info == null || !info.updateAvailable()) return;
         TextComponent msg = new TextComponent(ChatColor.AQUA + "⚡ " + ChatColor.GRAY

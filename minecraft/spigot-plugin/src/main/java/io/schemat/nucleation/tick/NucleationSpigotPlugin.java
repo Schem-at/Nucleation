@@ -47,6 +47,12 @@ public final class NucleationSpigotPlugin extends JavaPlugin {
                 || Bukkit.getPluginManager().getPlugin("FastAsyncWorldEdit") != null) {
             WorldEditHook.registerLiveSync(this);
         }
+        if (pluginConfig.plotSquaredEnabled) {
+            PlotSquaredHook.init(this);
+        }
+        if (NucleationPermissions.isLuckPermsAvailable()) {
+            getLogger().info("Detected LuckPerms — enabled granular per-rank permissions and meta limits.");
+        }
 
         SpigotCommand cmdExec = new SpigotCommand(this);
         PluginCommand cmd = getCommand("nucleation");

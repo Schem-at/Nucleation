@@ -34,3 +34,24 @@ updates:
   repo: "Schem-at/Nucleation"
   # Optional GitHub token (only needed for /nuc update ci actions artifacts or private repos)
   token: ""
+
+# PlotSquared v7 integration (auto-detected when PlotSquared is installed)
+plotsquared:
+  enabled: true
+  # Non-admins can only bind/control regions strictly inside plots they own/are added to
+  enforce-plot-bounds: true
+  # Allow plot members (in addition to owners & trusted players) to control regions in the plot
+  allow-members: true
+  # Allow `/nuc bind` with no WorldEdit selection to automatically bind your current plot
+  auto-bind-current-plot: true
+  # Automatically unbind any Nucleation regions when a plot is cleared or deleted
+  auto-unbind-on-clear: true
+
+# Default per-player limits for non-admin players (overridden per-rank by LuckPerms meta:
+# nucleation.max-regions, nucleation.max-tps, nucleation.max-volume, nucleation.max-warp
+# or permissions: nucleation.limit.regions.<N>, nucleation.limit.tps.<N>, etc.)
+limits:
+  default-max-regions: 2
+  default-max-tps: 200.0
+  default-max-volume: 131072
+  default-max-warp: 100000

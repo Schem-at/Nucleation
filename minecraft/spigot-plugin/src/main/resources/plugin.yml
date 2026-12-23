@@ -2,18 +2,58 @@ name: NucleationTick
 version: '${version}'
 main: io.schemat.nucleation.tick.NucleationSpigotPlugin
 api-version: '1.21'
-description: High-speed vanilla-exact mc-tick + Cranelift JIT redstone/physics tick backend, GLSL region shader, and unlimited-channel oscilloscope for Spigot/Paper servers.
+description: High-speed vanilla-exact mc-tick + Cranelift JIT redstone/physics tick backend, GLSL region shader, composable HUD, hardware debugger, and PlotSquared + LuckPerms integration for Spigot/Paper servers.
 authors: [Schem.at / Nucleation]
-softdepend: [WorldEdit, FastAsyncWorldEdit]
+softdepend: [WorldEdit, FastAsyncWorldEdit, PlotSquared, LuckPerms]
 
 commands:
   nucleation:
-    description: Control Nucleation accelerated tick regions, multimeter probes, and oscilloscope.
+    description: Control Nucleation accelerated tick regions, debugger breakpoints, probes, oscilloscope, and HUD.
     aliases: [nuc]
-    usage: /nuc <bind|unbind|status|rate|warp|step|pause|resume|save|rewind|visual|shader|probe|scope|hud|help>
-    permission: nucleation.admin
+    usage: /nuc <bind|unbind|status|tps|rate|warp|step|pause|resume|save|rewind|visual|shader|probe|scope|break|hud|update|help>
 
 permissions:
   nucleation.admin:
-    description: Full access to Nucleation tick regions, probes, and oscilloscope.
+    description: Full unrestricted admin access to Nucleation (bypasses plot & rank limits).
+    default: op
+    children:
+      nucleation.use: true
+      nucleation.bind: true
+      nucleation.speed: true
+      nucleation.debug: true
+      nucleation.lab: true
+      nucleation.paste: true
+      nucleation.worker: true
+      nucleation.update: true
+      nucleation.bypass.plot: true
+      nucleation.bypass.limits: true
+  nucleation.use:
+    description: Base access to /nuc menu, status, list, and personal HUD.
+    default: op
+  nucleation.bind:
+    description: Bind, rebind, and unbind regions (scoped to owned/trusted PlotSquared plots when installed).
+    default: op
+  nucleation.speed:
+    description: Control region speed (/nuc tps, rate, pause, resume, step, warp, stop).
+    default: op
+  nucleation.debug:
+    description: Use probes, oscilloscope, breakpoints, checkpoints, time-travel scrubbing, shaders, and visual filters.
+    default: op
+  nucleation.lab:
+    description: Run multi-threaded seed fuzzing (/nuc fuzz) and genetic optimizer (/nuc evolve).
+    default: op
+  nucleation.paste:
+    description: Paste schematics with 3D placement ghosts.
+    default: op
+  nucleation.worker:
+    description: Manage off-machine remote compute workers (/nuc worker).
+    default: op
+  nucleation.update:
+    description: Receive update alerts and run /nuc update self-updater.
+    default: op
+  nucleation.bypass.plot:
+    description: Bypass PlotSquared plot boundary and ownership checks.
+    default: op
+  nucleation.bypass.limits:
+    description: Bypass LuckPerms per-rank max-regions, max-volume, max-tps, and max-warp caps.
     default: op
