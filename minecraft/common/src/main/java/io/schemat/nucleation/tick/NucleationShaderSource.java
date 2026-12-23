@@ -374,6 +374,25 @@ public final class NucleationShaderSource {
                 layout(location = 9) in vec3 nucViewPos;
                 layout(location = 10) in vec3 nucViewNormal;
 
+                // Inigo Quilez cubic polynomial smooth-minimum for organic liquid-light SDF filleting
+                float nucSmin(float a, float b, float k) {
+                    float h = max(k - abs(a - b), 0.0) / max(k, 1e-5);
+                    return min(a, b) - h * h * h * k * (1.0 / 6.0);
+                }
+
+                // Exact 2D rounded rectangle SDF (negative inside, 0 on contour, positive outside)
+                float nucSdRoundedBox(vec2 p, vec2 b, float r) {
+                    vec2 q = abs(p) - b + vec2(r);
+                    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+                }
+
+                // Exact 2D capsule / line-segment SDF
+                float nucSdSegment(vec2 p, vec2 a, vec2 b) {
+                    vec2 pa = p - a, ba = b - a;
+                    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+                    return length(pa - ba * h);
+                }
+
                 float nucHexDist(vec2 p) {
                     p = abs(p);
                     return max(dot(p, normalize(vec2(1.0, 1.7320508))), p.x);
@@ -386,6 +405,28 @@ public final class NucleationShaderSource {
                     vec2 b = mod(p - h, r) - h;
                     vec2 gv = dot(a, a) < dot(b, b) ? a : b;
                     return 0.5 - nucHexDist(gv);
+                }
+
+                // Domain-warped organic liquid-light caustic field in [0..1]
+                float nucOrgCaustic(vec2 p, float t) {
+                    vec2 q = p * 1.15;
+                    vec2 w = vec2(
+                        sin(q.y * 1.7 + t * 0.65) + 0.55 * cos(q.x * 1.3 - t * 0.45),
+                        cos(q.x * 1.6 - t * 0.55) + 0.55 * sin(q.y * 1.4 + t * 0.72)
+                    );
+                    vec2 r = q + 0.48 * w;
+                    float f = 0.5 + 0.5 * sin(r.x * 2.1 + cos(r.y * 1.9 - t * 0.85));
+                    float g = 0.5 + 0.5 * cos(r.y * 2.4 - sin(r.x * 1.6 + t * 0.62));
+                    return f * g;
+                }
+
+                // Organic living cellular membrane (domain-warped rounded bio-cells)
+                float nucOrgMembrane(vec2 p, float t) {
+                    vec2 warp = 0.17 * vec2(
+                        sin(p.y * 1.35 + t * 0.55) + 0.5 * cos((p.x + p.y) * 0.90 - t * 0.35),
+                        cos(p.x * 1.25 - t * 0.48) + 0.5 * sin((p.x - p.y) * 0.95 + t * 0.42)
+                    );
+                    return nucHexGrid(p + warp);
                 }
 
                 vec3 nucChannelColor(int cid) {
@@ -468,7 +509,7 @@ public final class NucleationShaderSource {
                     return vec4(col, 0.96);
                 }
 
-                // Precision 3D probe clamps & holographic hardware breakpoint targeting reticle
+                // Organic SDF 3D probe clasps & living harmonic hardware breakpoint iris
                 vec4 nucShadePin(int packed, vec2 uv, vec2 uvFw) {
                     int cid = (packed >> 8) & 15;
                     int pinState = (packed >> 4) & 3; // 0=probe, 1=brk armed, 2=brk hit
@@ -476,83 +517,86 @@ public final class NucleationShaderSource {
                     float sigNorm = float(sig) / 15.0;
                     float t = GameTime * 1200.0;
 
-                    vec2 edge = min(uv, 1.0 - uv);
-                    float minE = min(edge.x, edge.y);
-                    float maxE = max(edge.x, edge.y);
-                    float fw = clamp((edge.x < edge.y) ? uvFw.x : uvFw.y, 0.004, 0.025);
-
                     vec2 c = uv - 0.5;
-                    float acx = abs(c.x);
-                    float acy = abs(c.y);
+                    vec2 ac = abs(c);
+                    float r = length(c);
+                    float ang = (r > 1e-4) ? atan(c.y, c.x) : 0.0;
+                    float fw = clamp(max(uvFw.x, uvFw.y), 0.004, 0.025);
+
+                    // Sculpted organic rounded-box corner clasps (zero harsh 90-degree blocky edges)
+                    float dBox = abs(nucSdRoundedBox(c, vec2(0.455), 0.15));
+                    float cornerArcMask = smoothstep(0.14, 0.24, min(ac.x, ac.y));
+                    float claspCore = (1.0 - smoothstep(0.018, 0.018 + fw * 1.2, dBox)) * cornerArcMask;
+                    float claspGlow = exp(-dBox / 0.055) * cornerArcMask * 0.30;
 
                     if (pinState == 0) {
                         vec3 chCol = nucChannelColor(cid);
-                        float clampW = max(0.042, fw * 1.15);
-                        float bracket = (1.0 - smoothstep(clampW - fw, clampW + fw, minE))
-                                      * (1.0 - smoothstep(0.24 - fw, 0.26 + fw, maxE));
-                        float hair = (1.0 - smoothstep(0.014, 0.014 + fw * 1.2, minE)) * 0.36;
-                        float halo = exp(-minE / 0.055) * (1.0 - smoothstep(0.18, 0.32, maxE)) * 0.24;
+                        float softRing = (1.0 - smoothstep(0.008, 0.010 + fw * 1.1, dBox)) * 0.24;
 
-                        // Live analog 0..15 signal gauge along left & right vertical edges
-                        float yUp = 1.0 - uv.y;
-                        float inBarZone = (1.0 - smoothstep(0.028, 0.044, edge.x))
-                                        * step(0.12, yUp) * step(yUp, 0.88);
-                        float fillH = 0.12 + 0.76 * sigNorm;
-                        float barFill = inBarZone * (1.0 - smoothstep(fillH - 0.018, fillH + 0.018, yUp));
+                        // Smooth SDF capsule signal meter along left & right edges (0..15)
+                        float fillTop = -0.34 + 0.68 * sigNorm;
+                        vec2 barP = vec2(ac.x, 0.5 - uv.y); // +y upward
+                        float dTrack = nucSdSegment(barP, vec2(0.455, -0.34), vec2(0.455, 0.34));
+                        float dFill = nucSdSegment(barP, vec2(0.455, -0.34), vec2(0.455, fillTop));
+                        float track = (1.0 - smoothstep(0.016, 0.018 + fw, dTrack)) * 0.22;
+                        float fill = (sig > 0 ? 1.0 : 0.0) * (1.0 - smoothstep(0.024, 0.026 + fw * 1.1, dFill));
+                        float meniscusOrb = (sig > 0 ? 1.0 : 0.0)
+                                          * exp(-length(barP - vec2(0.455, fillTop)) / 0.048) * 0.55;
 
-                        float alpha = clamp(max(max(bracket * 0.90, hair), max(halo, barFill * 0.85)), 0.0, 0.94);
-                        vec3 rgb = mix(chCol * (0.58 + 0.42 * sigNorm), vec3(1.0),
-                                       clamp(bracket * 0.26 * sigNorm + barFill * 0.30, 0.0, 0.55));
+                        float alpha = clamp(max(max(claspCore * 0.90, max(softRing, claspGlow)),
+                                                max(track, max(fill * 0.88, meniscusOrb))), 0.0, 0.94);
+                        vec3 rgb = mix(chCol * (0.62 + 0.38 * sigNorm), vec3(1.0),
+                                       clamp(claspCore * 0.25 * sigNorm + fill * 0.28 + meniscusOrb * 0.55, 0.0, 0.68));
                         return nucFinalize(rgb, alpha);
                     }
 
-                    // Hardware Breakpoint (1 = ARMED, 2 = HIT): holographic CAD targeting reticle
+                    // Hardware Breakpoint (1 = ARMED, 2 = HIT): living organic SDF harmonic iris
                     bool isHit = (pinState == 2);
-                    vec3 gold  = vec3(1.00, 0.76, 0.16);
-                    vec3 coral = vec3(1.00, 0.32, 0.24);
-                    vec3 coreCol = isHit
-                            ? mix(gold, coral, 0.5 + 0.5 * sin(t * 2.8))
-                            : mix(gold, vec3(1.00, 0.90, 0.48), 0.35 + 0.35 * sin(t * 1.1));
+                    vec3 gold  = vec3(1.00, 0.78, 0.22);
+                    vec3 peach = vec3(1.00, 0.52, 0.20);
+                    vec3 coral = vec3(1.00, 0.28, 0.26);
+                    float pulse = 0.5 + 0.5 * sin(t * (isHit ? 2.6 : 1.05));
+                    vec3 baseCol = isHit ? mix(gold, coral, pulse) : mix(gold, peach, 0.32 * pulse);
 
-                    float lockW = max(isHit ? 0.050 : 0.042, fw * 1.25);
-                    float lockLen = isHit ? 0.29 : 0.25;
-                    float cornerLock = (1.0 - smoothstep(lockW - fw, lockW + fw, minE))
-                                     * (1.0 - smoothstep(lockLen - fw, lockLen + fw, maxE));
-                    float cornerHalo = exp(-minE / 0.06)
-                                     * (1.0 - smoothstep(lockLen - 0.03, lockLen + 0.08, maxE))
-                                     * (isHit ? 0.36 : 0.22);
+                    // Gently undulating 3-lobe + 5-lobe harmonic SDF iris ring
+                    float waveAmp = isHit ? 0.020 : 0.013;
+                    float harmonic = waveAmp * sin(3.0 * ang - t * (isHit ? 1.9 : 0.95))
+                                   + (waveAmp * 0.55) * cos(5.0 * ang + t * (isHit ? 1.3 : 0.62));
+                    float irisR = (isHit ? 0.25 : 0.215) + 0.010 * sin(t * 1.3) + harmonic;
+                    float dIris = abs(r - irisR);
+                    float irisCore = 1.0 - smoothstep(0.013, 0.015 + fw * 1.1, dIris);
+                    float irisBloom = exp(-dIris / (isHit ? 0.062 : 0.045)) * (isHit ? 0.42 : 0.24);
 
-                    float tickLen = isHit ? 0.15 : 0.11;
-                    float tickW = max(0.016, fw * 1.0);
-                    float hTick = (1.0 - smoothstep(tickW - fw, tickW + fw, acy))
-                                * (1.0 - smoothstep(tickLen - fw, tickLen + fw, edge.x));
-                    float vTick = (1.0 - smoothstep(tickW - fw, tickW + fw, acx))
-                                * (1.0 - smoothstep(tickLen - fw, tickLen + fw, edge.y));
-                    float ticks = max(hTick, vTick);
+                    // 4 smooth-filleted SDF inward compass needles at N/S/E/W
+                    float dNeedles = min(
+                        nucSdSegment(ac, vec2(0.32, 0.0), vec2(0.41, 0.0)),
+                        nucSdSegment(ac, vec2(0.0, 0.32), vec2(0.0, 0.41))
+                    );
+                    float needles = 1.0 - smoothstep(0.014, 0.016 + fw * 1.1, dNeedles);
+                    float needleGlow = exp(-dNeedles / 0.042) * 0.20;
 
-                    float ang = isHit ? (t * 0.45) : (t * 0.22);
-                    float ca = cos(ang), sa = sin(ang);
-                    vec2 rc = vec2(c.x * ca - c.y * sa, c.x * sa + c.y * ca);
-                    float diam = abs(rc.x) + abs(rc.y);
-                    float targetR = isHit ? 0.28 : (0.24 + 0.014 * sin(t * 1.4));
-                    float ringW = max(0.016, fw * 1.1);
-                    float reticle = 1.0 - smoothstep(ringW * 0.5, ringW * 1.5, abs(diam - targetR));
-                    float reticleGlow = exp(-abs(diam - targetR) / 0.045) * (isHit ? 0.28 : 0.14);
+                    // Soft luminous center core orb (calm bead when armed, bright plasma heart when hit)
+                    float coreOrb = exp(-r / (isHit ? 0.085 : 0.045)) * (isHit ? 0.68 : 0.26);
+                    float caustic = nucOrgCaustic(c * 4.5, t * 0.7) * exp(-r / 0.28) * (isHit ? 0.22 : 0.06);
 
+                    // Dual expanding circular SDF shockwave ripples when breakpoint is HIT
                     float shock = 0.0;
-                    float veil = isHit ? (0.10 + 0.04 * sin(t * 2.8)) : 0.03;
                     if (isHit) {
-                        float phase = fract(t * 0.55);
-                        float waveR = mix(0.14, 0.72, phase);
-                        float d0 = acx + acy;
-                        shock = (1.0 - smoothstep(0.014, 0.055, abs(d0 - waveR))) * (1.0 - phase) * 0.72;
+                        float p1 = fract(t * 0.52);
+                        float p2 = fract(t * 0.52 + 0.5);
+                        float edgeFade = 1.0 - smoothstep(0.34, 0.50, r);
+                        float w1 = exp(-abs(r - mix(0.08, 0.48, p1)) / 0.026) * (1.0 - p1) * edgeFade;
+                        float w2 = exp(-abs(r - mix(0.08, 0.48, p2)) / 0.026) * (1.0 - p2) * edgeFade * 0.75;
+                        shock = max(w1, w2) * 0.85;
                     }
 
-                    float lineMask = max(max(cornerLock, ticks * 0.88), reticle * (isHit ? 0.92 : 0.76));
-                    float glowMask = max(max(cornerHalo, reticleGlow), max(shock, veil));
-                    float alpha = clamp(max(lineMask * 0.92, glowMask), 0.0, 0.94);
+                    float lineMask = max(max(claspCore * 0.92, irisCore * 0.94), needles * 0.85);
+                    float glowMask = max(max(claspGlow * (isHit ? 1.35 : 0.95), irisBloom),
+                                         max(max(needleGlow, coreOrb), max(shock, caustic)));
+                    float alpha = clamp(max(lineMask, glowMask), 0.0, 0.94);
 
-                    vec3 rgb = mix(coreCol, vec3(1.0), clamp(lineMask * 0.34 + shock * 0.45, 0.0, 0.68));
+                    vec3 rgb = mix(baseCol, vec3(1.0, 0.97, 0.88),
+                                   clamp(lineMask * 0.38 + coreOrb * 0.65 + shock * 0.55, 0.0, 0.78));
                     return nucFinalize(rgb, alpha);
                 }
 
@@ -584,26 +628,23 @@ public final class NucleationShaderSource {
                     if (lvl < 0.01) {
                         discard;
                     }
-                    vec2 edge = min(uv, 1.0 - uv);
-                    float minE = min(edge.x, edge.y);
-                    float maxE = max(edge.x, edge.y);
-                    float fw = clamp((edge.x < edge.y) ? uvFw.x : uvFw.y, 0.006, 0.03);
+                    vec2 c = uv - 0.5;
+                    float fw = clamp(max(uvFw.x, uvFw.y), 0.006, 0.03);
                     float t = GameTime * 1200.0;
 
-                    float edgeW = max(0.036 + 0.032 * lvl, fw * 1.15);
-                    float border = 1.0 - smoothstep(edgeW - fw, edgeW + fw, minE);
-                    float bracket = (1.0 - smoothstep(0.052, 0.090 + 0.025 * lvl, minE)) * step(maxE, 0.32);
+                    float sdCell = nucSdRoundedBox(c, vec2(0.44), 0.14);
+                    float rim = 1.0 - smoothstep(0.018 + 0.018 * lvl, 0.022 + 0.018 * lvl + fw * 1.2, abs(sdCell));
+                    float rimGlow = exp(-abs(sdCell) / 0.075) * (0.28 + 0.26 * lvl);
+                    float inside = 1.0 - smoothstep(-0.01, 0.02, sdCell);
 
-                    float scan = 0.5 + 0.5 * sin(((mode == 0) ? (uv.x + uv.y) : (uv.x - uv.y)) * 18.0 - t * (mode == 0 ? 1.8 : 0.7));
-                    float glassFill = (0.12 + 0.24 * lvl + 0.12 * scan * lvl) * smoothstep(0.10, 0.90, lvl);
+                    float caustic = nucOrgCaustic(c * 4.0 + vec2(mode * 1.7), t * (mode == 0 ? 1.1 : 0.45));
+                    float glassFill = inside * (0.08 + 0.20 * lvl + 0.14 * caustic * lvl) * smoothstep(0.08, 0.90, lvl);
+                    float coreOrb = exp(-length(c) / (0.10 + 0.08 * lvl)) * smoothstep(0.55, 0.96, lvl) * 0.65;
 
-                    vec2 c = abs(uv - 0.5);
-                    float core = (1.0 - smoothstep(0.05, 0.15, c.x + c.y)) * smoothstep(0.68, 0.96, lvl) * 0.60;
-
-                    float alpha = clamp(max(max(border * 0.88, bracket * 0.94), max(glassFill, core)), 0.0, 0.92);
+                    float alpha = clamp(max(max(rim * 0.90, rimGlow), max(glassFill, coreOrb)), 0.0, 0.92);
                     vec3 baseRgb = (mode == 0) ? nucWavefrontColor(lvl) : nucHeatmapColor(lvl);
-                    float hotWhite = clamp(bracket * 0.24 + core * 0.45 + smoothstep(0.82, 1.0, lvl) * 0.26, 0.0, 0.65);
-                    vec3 rgb = mix(baseRgb, vec3(1.0), hotWhite) * (0.72 + 0.28 * lvl);
+                    float hotWhite = clamp(rim * 0.22 + coreOrb * 0.55 + smoothstep(0.82, 1.0, lvl) * 0.24, 0.0, 0.68);
+                    vec3 rgb = mix(baseRgb, vec3(1.0), hotWhite) * (0.74 + 0.26 * lvl);
                     return nucFinalize(rgb, alpha);
                 }
 
@@ -693,99 +734,141 @@ public final class NucleationShaderSource {
                         flowSpeed = 0.0;
                     }
 
-                    // 1. Sleek, uniform hairline wireframe core + soft translucent bloom halo
-                    float coreW = max(0.026 + boost * 0.012, edgeFw * 0.95);
-                    float coreLine = 1.0 - smoothstep(coreW - edgeFw * 0.55, coreW + edgeFw * 0.55, minEdge);
-                    float edgeHalo = exp(-minEdge / max(0.11 + boost * 0.05, edgeFw * 2.4)) * (0.22 + boost * 0.14);
+                    // Organic SDF geometry in exact physical block coordinates
+                    vec2 halfSize = faceBlocks * 0.5;
+                    vec2 pCentered = bPos - halfSize;
+                    float filletR = min(0.62, minFaceDim * 0.34);
 
-                    // 2. Harmonious corner L-brackets (smoothly proportioned so 1-block-tall regions never pinch!)
-                    float bracketLen = min(1.25, minFaceDim * 0.34);
-                    float brkExtra = smoothstep(1.5, 4.0, minFaceDim) * 0.022;
-                    float brkW = max(0.036 + brkExtra + boost * 0.014, edgeFw * 1.15);
-                    float bracket = (1.0 - smoothstep(brkW - edgeFw * 0.55, brkW + edgeFw * 0.55, minEdge))
-                                  * (1.0 - smoothstep(bracketLen - edgeFw, bracketLen + edgeFw, maxEdge));
+                    // Signed distance to the smooth organic meniscus curve tangent to all 4 edges:
+                    //   sdMeniscus == 0 on the straight rails & curved corner arcs
+                    //   sdMeniscus <  0 inside the 4 curved corner surface-tension webs
+                    //   sdMeniscus >  0 inside the open transparent interior of the face
+                    float sdMeniscus = -nucSdRoundedBox(pCentered, halfSize, filletR);
+
+                    // Organic traveling bioluminescent plasma waves along the perimeter
+                    float flowPhase = (bPos.x + bPos.y) * 0.26 + 0.42 * sin((bPos.x - bPos.y) * 0.42);
+                    float wave1 = pow(max(0.5 + 0.5 * sin(flowPhase - t * flowSpeed * 0.52), 0.0), 5.0);
+                    float wave2 = pow(max(0.5 + 0.5 * sin(flowPhase * 1.45 + t * flowSpeed * 0.36 + 2.1), 0.0), 7.0) * 0.65;
+                    float flowPulse = (flowSpeed > 0.01)
+                            ? max(wave1, wave2)
+                            : (0.12 + 0.10 * sin(t * 1.4));
+
+                    // Smooth organic caustic field for living iridescent shimmer & corner webs
+                    float causticT = t * max(0.18, flowSpeed * 0.28);
+                    float caustic = nucOrgCaustic(bPos * 0.55, causticT);
+                    float microRipple = 0.008 * sin((bPos.x - bPos.y) * 1.6 - t * max(0.35, flowSpeed * 0.35));
+
+                    // 1. Sleek outer containment filament (exact block boundary) + smooth-min organic swell
+                    float dCornerPearl = cornerDist - (0.065 + 0.028 * flowPulse + 0.025 * boost);
+                    float dSculpted = nucSmin(minEdge, max(dCornerPearl, 0.0), min(0.16, filletR * 0.45));
+                    float outerCoreW = max(0.020 + 0.011 * flowPulse + boost * 0.014, edgeFw * 0.90);
+                    float outerCore = 1.0 - smoothstep(outerCoreW - edgeFw * 0.5, outerCoreW + edgeFw * 0.5, dSculpted);
+                    float outerBloom = exp(-dSculpted / max(0.095 + 0.055 * flowPulse + boost * 0.06, edgeFw * 2.2))
+                                     * (0.20 + 0.16 * flowPulse + boost * 0.18);
+
+                    // 2. Curved inner SDF meniscus ribbon (gracefully fillets all 4 corners like liquid surface tension!)
+                    float inCornerZone = 1.0 - smoothstep(filletR * 0.85, filletR * 1.55, cornerDist);
+                    float dInnerArc = abs(sdMeniscus + microRipple * inCornerZone);
+                    float arcW = max(0.015 + 0.009 * flowPulse, edgeFw * 0.85);
+                    float meniscusArc = (1.0 - smoothstep(arcW - edgeFw * 0.5, arcW + edgeFw * 0.5, dInnerArc))
+                                      * (0.35 + 0.65 * inCornerZone);
+                    float meniscusHalo = exp(-dInnerArc / 0.085) * inCornerZone * (0.26 + 0.18 * flowPulse);
+
+                    // Translucent caustic-lit plasma web suspended inside the 4 curved corner pockets
+                    float inWeb = 1.0 - smoothstep(-edgeFw * 1.5, edgeFw, sdMeniscus);
+                    float cornerWeb = inWeb * (0.14 + 0.24 * caustic + 0.18 * fresnel + 0.16 * flowPulse);
                     if (state == 4 || state == 6) {
-                        float hatch = 0.68 + 0.32 * step(0.45, fract((bPos.x + bPos.y) * 3.5));
-                        bracket *= hatch;
+                        // Subtle paused/alert harmonic ripple inside the corner web
+                        float pauseBands = 0.65 + 0.35 * sin(cornerDist * 18.0 - (state == 6 ? t * 3.0 : 0.0));
+                        cornerWeb *= pauseBands;
+                        meniscusArc *= pauseBands;
                     }
-                    // Crisp glowing specular nodes right at the 8 corners of the box
-                    float cornerNode = 1.0 - smoothstep(0.045, 0.095 + edgeFw, cornerDist);
-                    float cornerVeil = (1.0 - smoothstep(0.12, min(1.1, bracketLen * 1.05), cornerDist))
-                                     * (0.08 + 0.12 * fresnel + boost * 0.12);
 
-                    // 3. Precision 4-block architectural ruler ticks (only on edges >= 4 blocks long!)
-                    float edgeCoord = (bEdge.x < bEdge.y) ? bPos.y : bPos.x;
-                    float edgeLen = (bEdge.x < bEdge.y) ? faceBlocks.y : faceBlocks.x;
-                    float tickDist = abs(fract(edgeCoord * 0.25 + 0.5) - 0.5) * 4.0;
-                    float rulerTick = step(4.0, edgeLen)
-                                    * (1.0 - smoothstep(0.020, 0.020 + fw * 1.2, tickDist))
-                                    * (1.0 - smoothstep(0.13, 0.19, minEdge))
-                                    * step(bracketLen, maxEdge) * 0.46;
+                    // Specular pearlescent light bead at each box corner
+                    float cornerBead = exp(-cornerDist / (0.065 + 0.030 * flowPulse + 0.035 * boost)) * 0.82;
 
-                    // 4. Dual traveling energy packets gliding smoothly along all 12 wireframe edges
-                    float perimeterCoord = bPos.x + bPos.y;
-                    float p1 = fract(perimeterCoord * 0.085 - t * flowSpeed * 0.075);
-                    float p2 = fract(perimeterCoord * 0.085 + t * flowSpeed * 0.055 + 0.5);
-                    float packet1 = smoothstep(0.84, 0.985, p1) * (1.0 - smoothstep(0.985, 1.0, p1));
-                    float packet2 = smoothstep(0.88, 0.99, p2) * (1.0 - smoothstep(0.99, 1.0, p2)) * 0.65;
-                    float edgePacket = (flowSpeed > 0.01 ? max(packet1, packet2) : 0.0)
-                                     * max(coreLine, edgeHalo * 2.0);
+                    // Soft organic edit-ack ripple wave when the player modifies blocks/containers
+                    float editWave = 0.0;
+                    if (boost > 0.02) {
+                        float waveR = (1.0 - boost) * min(1.4, minFaceDim * 0.48);
+                        float dEdit = abs(sdMeniscus - waveR);
+                        editWave = exp(-dEdit / 0.075) * boost * 0.62;
+                    }
 
-                    // 5. Style composition
+                    // 3. Style composition
                     float alpha = 0.0;
                     float accentMix = 0.0;
+                    float pearlMix = 0.0;
 
                     if (style == 1) {
-                        // Field: full holographic containment showcase — Fresnel hex membrane + sleek frame
-                        float hexEdge = 1.0 - smoothstep(0.018, 0.048 + fw * 0.6, nucHexGrid(bPos * 1.15));
-                        float cornerHex = (1.0 - smoothstep(0.4, 2.5, cornerDist)) * 0.28;
-                        float fresnelHex = hexEdge * (0.04 + 0.36 * fresnel + cornerHex);
-                        float glassMembrane = 0.015 + 0.12 * fresnel;
-                        float scanP = fract(bPos.y * 0.08 - t * max(0.3, flowSpeed) * 0.04);
-                        float scanBand = smoothstep(0.92, 0.985, scanP) * (1.0 - smoothstep(0.985, 1.0, scanP))
-                                       * (0.08 + 0.24 * fresnel);
+                        // Field: living organic cellular SDF membrane + Fresnel iridescence + flowing aurora
+                        float cellDist = nucOrgMembrane(bPos * 0.90, t * max(0.20, flowSpeed * 0.22));
+                        float cellWall = 1.0 - smoothstep(0.015, 0.055 + fw * 0.7, cellDist);
+                        float cellGlow = exp(-max(cellDist, 0.0) / 0.12) * 0.22;
+                        float edgeWeight = (1.0 - smoothstep(0.0, 2.4, sdMeniscus)) * 0.45;
+                        float viewWeight = 0.035 + 0.52 * fresnel + edgeWeight;
+                        float membrane = (cellWall * 0.58 + cellGlow * 0.45 + 0.08 * caustic) * viewWeight;
 
-                        float frameA = max(max(coreLine * 0.88, bracket * 0.95), max(edgeHalo, max(rulerTick, cornerNode)));
-                        alpha = max(frameA, max(fresnelHex + glassMembrane, scanBand));
-                        accentMix = clamp(bracket * 0.35 + cornerNode * 0.75 + edgePacket * 0.85 + scanBand * 1.5, 0.0, 1.0);
+                        // Undulating organic aurora wave drifting upward across the shield
+                        float auroraY = bPos.y + 0.55 * sin(bPos.x * 0.55 + t * 0.35);
+                        float aurora = pow(max(0.5 + 0.5 * sin(auroraY * 0.45 - t * max(0.35, flowSpeed * 0.32)), 0.0), 6.0)
+                                     * (0.06 + 0.30 * fresnel + 0.14 * cellWall);
+
+                        float frameA = max(max(outerCore * 0.88, meniscusArc * 0.90),
+                                           max(max(outerBloom, meniscusHalo), max(cornerWeb, cornerBead)));
+                        alpha = max(frameA, max(membrane + aurora, editWave));
+                        accentMix = clamp(meniscusArc * 0.42 + flowPulse * 0.65 + caustic * 0.35 + aurora * 1.4, 0.0, 1.0);
+                        pearlMix = clamp(cornerBead * 0.70 + flowPulse * outerCore * 0.65 + editWave * 0.85, 0.0, 0.85);
                     } else if (style == 2) {
-                        // Frame (default): razor-clean CAD containment cage — crystal-clear interior
-                        float frameA = max(max(coreLine * 0.84, bracket * 0.94),
-                                           max(max(edgeHalo, rulerTick), max(cornerVeil, cornerNode)));
-                        alpha = max(frameA, edgePacket * 0.92);
-                        accentMix = clamp(bracket * 0.32 + cornerNode * 0.70 + edgePacket * 0.88 + boost * 0.40, 0.0, 1.0);
+                        // Frame (default): sculpted organic SDF containment meniscus — crystal-clear center!
+                        float frameA = max(max(outerCore * 0.86, meniscusArc * 0.88),
+                                           max(max(outerBloom, meniscusHalo), max(cornerWeb, cornerBead)));
+                        alpha = max(frameA, editWave);
+                        accentMix = clamp(meniscusArc * 0.45 + cornerWeb * 0.80 + flowPulse * 0.72 + fresnel * 0.25, 0.0, 1.0);
+                        pearlMix = clamp(cornerBead * 0.72 + flowPulse * outerCore * 0.70 + editWave * 0.90, 0.0, 0.85);
                     } else if (style == 3) {
-                        // Grid: crisp anti-aliased translucent 1-block & 4-block blueprint grid
+                        // Grid: organic holographic lattice (smooth-min rounded 4-block cross-nodes + delicate 1-block dots)
                         vec2 g1 = abs(fract(bPos + 0.5) - 0.5);
-                        float g1Dist = min(g1.x, g1.y);
-                        float fine = (1.0 - smoothstep(0.012, 0.012 + fw * 1.2, g1Dist)) * (0.14 + 0.12 * fresnel);
+                        float dotNode = 1.0 - smoothstep(0.032, 0.048 + fw, length(g1));
+                        float fineLine = (1.0 - smoothstep(0.010, 0.012 + fw * 1.1, min(g1.x, g1.y))) * (0.08 + 0.10 * fresnel);
+
                         vec2 g4 = abs(fract(bPos * 0.25 + 0.5) - 0.5) * 4.0;
-                        float g4Dist = min(g4.x, g4.y);
-                        float major = (1.0 - smoothstep(0.020, 0.020 + fw * 1.3, g4Dist)) * (0.34 + 0.18 * fresnel);
-                        float frameA = max(max(coreLine * 0.86, bracket * 0.94), max(edgeHalo, cornerNode));
-                        alpha = max(frameA, max(fine, major));
-                        accentMix = clamp(bracket * 0.35 + cornerNode * 0.65 + major * 0.42 + edgePacket * 0.80, 0.0, 1.0);
+                        float dCross = nucSmin(g4.x, g4.y, 0.14);
+                        float majorGrid = (1.0 - smoothstep(0.016, 0.020 + fw * 1.2, dCross))
+                                        * (0.22 + 0.22 * fresnel + 0.10 * caustic);
+                        float majorNode = exp(-length(g4) / 0.12) * (0.28 + 0.18 * fresnel);
+
+                        float frameA = max(max(outerCore * 0.86, meniscusArc * 0.85), max(outerBloom, cornerBead));
+                        alpha = max(frameA, max(max(fineLine, dotNode * 0.22), max(majorGrid, majorNode)));
+                        accentMix = clamp(meniscusArc * 0.40 + majorNode * 0.85 + flowPulse * 0.65, 0.0, 1.0);
+                        pearlMix = clamp(cornerBead * 0.68 + majorNode * 0.45 + flowPulse * outerCore * 0.60, 0.0, 0.80);
                     } else if (style == 4) {
-                        // Corners: ultra-minimal chamfered L-brackets + subtle corner glow only
-                        alpha = max(max(bracket * 0.92, cornerNode), cornerVeil * 0.85);
-                        accentMix = clamp(0.30 + cornerNode * 0.70 + edgePacket * 0.80 + boost * 0.40, 0.0, 1.0);
+                        // Corners: ultra-minimal sculpted organic meniscus arcs + corner pearls only
+                        float cornerRail = outerCore * inCornerZone;
+                        alpha = max(max(cornerRail * 0.90, meniscusArc * 0.92),
+                                    max(max(meniscusHalo, cornerWeb * 1.15), cornerBead));
+                        accentMix = clamp(0.28 + meniscusArc * 0.45 + flowPulse * 0.60, 0.0, 1.0);
+                        pearlMix = clamp(cornerBead * 0.78 + editWave * 0.80, 0.0, 0.85);
                     } else if (style == 5 || style == 6) {
-                        // Wavefront / Heatmap outer cage: subtle frame so interior glowing voxels stand out
-                        alpha = max(max(coreLine * 0.48, bracket * 0.78), edgeHalo * 0.45);
-                        accentMix = bracket * 0.30;
+                        // Wavefront / Heatmap outer cage: whisper-clean meniscus frame so glowing voxels pop
+                        alpha = max(max(outerCore * 0.42, meniscusArc * 0.62), max(outerBloom * 0.45, cornerBead * 0.55));
+                        accentMix = clamp(meniscusArc * 0.35 + flowPulse * 0.40, 0.0, 1.0);
+                        pearlMix = cornerBead * 0.40;
                     } else {
-                        // Activity sub-box (style 7): smooth animated dashed outline
-                        float dash = smoothstep(0.35, 0.50, fract((bPos.x + bPos.y) * 0.55 - t * 0.28));
-                        float thinEdge = coreLine * dash * 0.78;
-                        alpha = max(bracket * 0.80, max(thinEdge, edgeHalo * 0.45));
-                        accentMix = 0.45;
+                        // Activity sub-box (style 7): smooth flowing organic energy aura around ticking blocks
+                        float organicDash = smoothstep(0.22, 0.68, 0.5 + 0.5 * sin((bPos.x + bPos.y) * 2.8 - t * 1.6));
+                        alpha = max(meniscusArc * 0.80, max(outerCore * organicDash * 0.82, outerBloom * 0.65));
+                        accentMix = 0.55;
+                        pearlMix = cornerBead * 0.50;
                     }
 
+                    // Iridescent organic color blend: primary -> semantic accent -> pearlescent specular rim
+                    float iridShift = clamp(accentMix + 0.16 * fresnel * (0.4 + 0.6 * caustic), 0.0, 1.0);
                     float breath = (flowSpeed > 0.01)
-                            ? (0.94 + 0.06 * sin(t * max(0.4, flowSpeed * 0.45) + perimeterCoord * 0.18))
+                            ? (0.93 + 0.07 * sin(t * max(0.45, flowSpeed * 0.42) + flowPhase * 0.7))
                             : 1.0;
-                    vec3 hotAccent = mix(accent, vec3(1.0), clamp(cornerNode * 0.55 + edgePacket * 0.50 + boost * 0.45, 0.0, 0.85));
-                    vec3 rgb = mix(primary, hotAccent, accentMix) * breath;
+                    vec3 baseTint = mix(primary, accent, iridShift);
+                    vec3 rgb = mix(baseTint, vec3(0.98, 0.99, 1.00), pearlMix) * breath;
                     return nucFinalize(rgb, alpha);
                 }
 
@@ -910,33 +993,38 @@ public final class NucleationShaderSource {
                     return vec3(0.95, 0.97, 1.00);
                 }
 
+                float nucSdRoundedBox(vec2 p, vec2 b, float r) {
+                    vec2 q = abs(p) - b + vec2(r);
+                    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+                }
+
                 vec4 nucShadePin(int packed, vec2 uv) {
                     int cid = (packed >> 8) & 15;
                     int pinState = (packed >> 4) & 3;
                     int sig = packed & 15;
                     float sigNorm = float(sig) / 15.0;
                     float t = GameTime * 1200.0;
-                    vec2 edge = min(uv, 1.0 - uv);
-                    float minE = min(edge.x, edge.y);
-                    float maxE = max(edge.x, edge.y);
+                    vec2 c = uv - 0.5;
+                    vec2 ac = abs(c);
+                    float r = length(c);
+                    float ang = (r > 1e-4) ? atan(c.y, c.x) : 0.0;
+                    float dBox = abs(nucSdRoundedBox(c, vec2(0.455), 0.15));
+                    float clasp = (1.0 - smoothstep(0.018, 0.036, dBox)) * smoothstep(0.14, 0.24, min(ac.x, ac.y));
                     if (pinState == 0) {
                         vec3 chCol = nucChannelColor(cid);
-                        float bracket = (1.0 - smoothstep(0.04, 0.06, minE)) * step(maxE, 0.27);
-                        float alpha = max(bracket * 0.92, (1.0 - smoothstep(0.015, 0.035, minE)) * 0.35);
+                        float alpha = max(clasp * 0.92, (1.0 - smoothstep(0.010, 0.025, dBox)) * 0.26);
                         if (alpha < 0.02) discard;
-                        return vec4(mix(chCol * (0.55 + 0.45 * sigNorm), vec3(1.0), bracket * 0.28 * sigNorm), alpha);
+                        return vec4(mix(chCol * (0.60 + 0.40 * sigNorm), vec3(1.0), clasp * 0.28 * sigNorm), alpha);
                     }
                     bool isHit = (pinState == 2);
-                    vec3 gold = vec3(1.00, 0.76, 0.16);
-                    vec3 coral = vec3(1.00, 0.32, 0.24);
-                    vec3 col = isHit ? mix(gold, coral, 0.5 + 0.5 * sin(t * 2.8)) : gold;
-                    vec2 c = uv - 0.5;
-                    float diam = abs(c.x) + abs(c.y);
-                    float bracket = (1.0 - smoothstep(0.045, 0.065, minE)) * step(maxE, 0.28);
-                    float reticle = 1.0 - smoothstep(0.012, 0.032, abs(diam - (isHit ? 0.29 : 0.25)));
-                    float alpha = max(bracket * 0.94, reticle * 0.85);
+                    vec3 gold = vec3(1.00, 0.78, 0.22);
+                    vec3 coral = vec3(1.00, 0.28, 0.26);
+                    vec3 col = isHit ? mix(gold, coral, 0.5 + 0.5 * sin(t * 2.6)) : gold;
+                    float irisR = (isHit ? 0.25 : 0.22) + 0.014 * sin(3.0 * ang - t * 1.1);
+                    float iris = 1.0 - smoothstep(0.014, 0.032, abs(r - irisR));
+                    float alpha = max(max(clasp * 0.94, iris * 0.92), exp(-r / (isHit ? 0.08 : 0.04)) * 0.45);
                     if (alpha < 0.02) discard;
-                    return vec4(mix(col, vec3(1.0), 0.30), alpha);
+                    return vec4(mix(col, vec3(1.0), 0.32), alpha);
                 }
 
                 vec2 nucExactFaceUv(out vec2 uvFw) {
@@ -962,13 +1050,20 @@ public final class NucleationShaderSource {
                     vec2 bPos = uv * faceBlocks;
                     vec2 bEdge = min(bPos, faceBlocks - bPos);
                     float minEdge = min(bEdge.x, bEdge.y);
-                    float maxEdge = max(bEdge.x, bEdge.y);
+                    float cornerDist = length(bEdge);
+                    float minFaceDim = min(faceBlocks.x, faceBlocks.y);
                     vec2 blockFw = uvFw * faceBlocks;
                     float edgeFw = clamp((bEdge.x < bEdge.y) ? blockFw.x : blockFw.y, 0.005, 0.04);
-                    float border = 1.0 - smoothstep(0.024 - edgeFw * 0.5, 0.028 + edgeFw * 0.5, minEdge);
-                    float brkLen = min(1.2, min(faceBlocks.x, faceBlocks.y) * 0.34);
-                    float bracket = (1.0 - smoothstep(0.036, 0.046 + edgeFw, minEdge)) * step(maxEdge, brkLen);
-                    float alpha = (style == 4) ? bracket * 0.92 : max(border * 0.84, bracket * 0.94);
+                    float filletR = min(0.62, minFaceDim * 0.34);
+                    float sdMeniscus = -nucSdRoundedBox(bPos - faceBlocks * 0.5, faceBlocks * 0.5, filletR);
+                    float outer = 1.0 - smoothstep(0.020 - edgeFw * 0.5, 0.024 + edgeFw * 0.5, minEdge);
+                    float arc = 1.0 - smoothstep(0.015 - edgeFw * 0.5, 0.020 + edgeFw * 0.5, abs(sdMeniscus));
+                    float web = (1.0 - smoothstep(-edgeFw * 1.5, edgeFw, sdMeniscus)) * 0.24;
+                    float bead = exp(-cornerDist / 0.075) * 0.80;
+                    float inCorner = 1.0 - smoothstep(filletR * 0.85, filletR * 1.55, cornerDist);
+                    float alpha = (style == 4)
+                            ? max(max(outer * inCorner * 0.90, arc * inCorner * 0.92), max(web, bead))
+                            : max(max(outer * 0.86, arc * 0.88), max(web, bead));
                     if (alpha < 0.02) discard;
                     vec3 primary = vec3(1.00, 0.68, 0.16);
                     if (state == 1) primary = vec3(0.72, 0.34, 1.00);
@@ -977,7 +1072,7 @@ public final class NucleationShaderSource {
                     else if (state == 4) primary = vec3(1.00, 0.28, 0.36);
                     else if (state == 5) primary = vec3(0.28, 0.82, 1.00);
                     else if (state == 6) primary = vec3(1.00, 0.52, 0.22);
-                    return vec4(primary, alpha);
+                    return vec4(mix(primary, vec3(1.0), bead * 0.65), alpha);
                 }
 
                 void main() {
