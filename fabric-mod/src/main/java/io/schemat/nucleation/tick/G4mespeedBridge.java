@@ -419,8 +419,7 @@ public final class G4mespeedBridge {
                         ? Component.literal(" · Paused").withStyle(ChatFormatting.YELLOW)
                         : Component.empty());
         if (overlayOnly) {
-            NucleationHudManager.deferActionBar(player.getUUID(), 45);
-            player.sendOverlayMessage(msg);
+            NucleationHudManager.showSpeedToast(player, region.getName(), clampedTps, newRate, region.isPaused());
         } else {
             player.sendSystemMessage(msg);
         }

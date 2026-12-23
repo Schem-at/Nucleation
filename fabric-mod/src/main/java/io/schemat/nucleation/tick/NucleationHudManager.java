@@ -145,10 +145,111 @@ public final class NucleationHudManager {
         if (playerUuid == null) {
             return;
         }
-        PlayerHudState st = STATES.get(playerUuid);
-        if (st != null) {
-            st.actionBarDeferUntilTick = Math.max(st.actionBarDeferUntilTick, tickCounter + ticks);
+        PlayerHudState st = STATES.computeIfAbsent(playerUuid, k -> new PlayerHudState());
+        st.actionBarDeferUntilTick = Math.max(st.actionBarDeferUntilTick, tickCounter + ticks);
+    }
+
+    /**
+     * Shows a sleek, auto-expiring 2x HiDPI glass pill toast above the player's hotbar
+     * (works even when persistent HUD is off; falls back to clean plain text if pack declined).
+     */
+    public static void showToast(ServerPlayer player, HudKit.Dock dock, int durationTicks) {
+        if (player == null || dock == null || dock.isEmpty()) {
+            return;
         }
+        deferActionBar(player.getUUID(), durationTicks);
+        player.sendOverlayMessage(dock.build(NucleationPackServer.hasPackLoaded(player.getUUID())));
+    }
+
+    /** Shows a sleek cyan speed-gauge glass toast (G4mespeed hotkeys / `/nuc tps`). */
+    public static void showSpeedToast(ServerPlayer player, String regionName, double tps, double rate, boolean paused) {
+        int accent = paused ? HudKit.AMBER : (rate < 1.0 ? HudKit.CYAN : (rate > 1.0 ? HudKit.VIOLET : HudKit.EMERALD));
+        String icon = paused ? NucleationHudAssets.ICON_PAUSE
+                : (rate < 1.0 ? NucleationHudAssets.ICON_SLOW
+                : (rate > 1.0 ? NucleationHudAssets.ICON_WARP : NucleationHudAssets.ICON_BOLT));
+        // Logarithmic speed meter mapping 0.2 TPS .. 2000 TPS cleanly across 8 bars
+        double logFrac = (Math.log10(Math.max(0.2, tps)) - Math.log10(0.2)) / (Math.log10(2000.0) - Math.log10(0.2));
+        float frac = (float) Math.max(0.08, Math.min(1.0, logFrac));
+
+        HudKit.Dock dock = HudKit.dock()
+                .pill(accent)
+                    .icon(icon, accent, "⚡")
+                    .gap(3)
+                    .truncatedText(regionName, 44, HudKit.WHITE, true)
+                    .gap(5)
+                    .text(RegionEngine.formatTps(tps), accent, true)
+                    .text(" TPS", HudKit.MUTED, false)
+                    .text(paused ? " · Paused" : "", HudKit.AMBER, false)
+                .done()
+                .pill(accent)
+                    .padding(5, 5)
+                    .gauge(8, frac, accent, HudKit.SLATE, RegionEngine.formatRate(rate))
+                .done();
+        showToast(player, dock, 45);
+    }
+
+    /** Shows a channel-colored glass toast when attaching/detaching a redstone probe with the wand. */
+    public static void showProbeToast(ServerPlayer player, int channelId, String label, boolean attached) {
+        int rgb = ProbeScopeOverlay.channelColorRgb(channelId);
+        HudKit.Dock dock = HudKit.dock()
+                .pill(attached ? rgb : HudKit.CRIMSON)
+                    .icon(NucleationHudAssets.ICON_PROBE, rgb, "◈")
+                    .gap(3)
+                    .text("CH" + channelId, rgb, true)
+                    .gap(4)
+                    .truncatedText(label, 52, HudKit.WHITE, false)
+                    .gap(5)
+                    .text(attached ? "ON" : "OFF", attached ? HudKit.EMERALD : HudKit.CRIMSON, true)
+                .done();
+        showToast(player, dock, 45);
+    }
+
+    /** Shows an emerald/amber glass toast on `/nuc save` or `/nuc rewind`. */
+    public static void showCheckpointToast(ServerPlayer player, String regionName, long tick, boolean rewound) {
+        int rgb = rewound ? HudKit.AMBER : HudKit.EMERALD;
+        HudKit.Dock dock = HudKit.dock()
+                .pill(rgb)
+                    .icon(NucleationHudAssets.ICON_SAVE, rgb, rewound ? "↩" : "💾")
+                    .gap(3)
+                    .truncatedText(regionName, 44, HudKit.WHITE, true)
+                    .gap(5)
+                    .text(rewound ? "Rewound" : "Saved", rgb, true)
+                    .text(" #" + formatCount(tick), HudKit.MUTED, false)
+                .done();
+        showToast(player, dock, 45);
+    }
+
+    /** Formats the sleek slim placement-ghost HUD dock for `/nuc paste <file>`. */
+    public static Component formatPlacementHud(
+            ServerPlayer player,
+            String regionName,
+            int sx, int sy, int sz,
+            int rotationSteps,
+            boolean locked
+    ) {
+        int rim = locked ? HudKit.AMBER : HudKit.CYAN;
+        String facing = switch (Math.floorMod(rotationSteps, 4)) {
+            case 1 -> "90° E";
+            case 2 -> "180° S";
+            case 3 -> "270° W";
+            default -> "0° N";
+        };
+        HudKit.Dock dock = HudKit.dock()
+                .pill(rim)
+                    .icon(NucleationHudAssets.ICON_CUBE, rim, "▣")
+                    .gap(3)
+                    .truncatedText(regionName, 56, HudKit.WHITE, true)
+                    .gap(5)
+                    .text(sx + "x" + sy + "x" + sz, HudKit.MUTED, false)
+                .done()
+                .pill(rim)
+                    .icon(NucleationHudAssets.ICON_COMPASS, rim, "↻")
+                    .gap(3)
+                    .text(facing, HudKit.WHITE, true)
+                    .gap(5)
+                    .text(locked ? "Locked" : "Aiming", rim, true)
+                .done();
+        return dock.build(NucleationPackServer.hasPackLoaded(player.getUUID()));
     }
 
     public static void onPlayerDisconnect(UUID playerUuid) {
@@ -266,50 +367,32 @@ public final class NucleationHudManager {
                 if (tickCounter < st.actionBarDeferUntilTick) {
                     return;
                 }
-                Component bar = NucleationPackServer.hasPackLoaded(player.getUUID())
-                        ? formatCockpitBar(r, tickCounter)
-                        : formatActionBar(r);
+                Component bar = formatCockpitDock(r, tickCounter)
+                        .build(NucleationPackServer.hasPackLoaded(player.getUUID()));
                 player.sendOverlayMessage(bar);
             }
             case OFF -> {}
         }
     }
 
-    // ---- 1A. 2x HiDPI Obsidian-Glass Cockpit Bar (custom resource pack font!) ----
-
-    private static final int RGB_CYAN = 0x22EEFF;
-    private static final int RGB_EMERALD = 0x3CF078;
-    private static final int RGB_AMBER = 0xFFB830;
-    private static final int RGB_VIOLET = 0xC86BFF;
-    private static final int RGB_CRIMSON = 0xFF4D5E;
-    private static final int RGB_SLATE = 0x4A637D;
-    private static final int RGB_MUTED_GOLD = 0xB8913A;
-    private static final int SHADOW_DARK = 0xB0040810;
-
-    private static final Style HUD_RAW = Style.EMPTY.withFont(NucleationHudAssets.HUD_FONT).withoutShadow();
-
-    private static Style hudGraphic(int rgb) {
-        return HUD_RAW.withColor(TextColor.fromRgb(rgb));
-    }
-
-    private static Style hudText(int rgb, boolean bold) {
-        return Style.EMPTY
-                .withFont(FontDescription.DEFAULT)
-                .withColor(TextColor.fromRgb(rgb))
-                .withBold(bold)
-                .withShadowColor(SHADOW_DARK);
-    }
+    // ---- 1A. Slim 14px Adaptive Multi-Pill Glass Cockpit (HudKit 9-slice) ----
 
     /**
-     * Renders the 182px-wide 2x HiDPI obsidian-glass cockpit HUD directly above
-     * the player's hotbar: glowing state rim, crisp pixel-art status icon,
-     * region name, live TPS readout, and a real-time 12-bar scrolling oscilloscope.
+     * Builds the slim, shrink-wrapped modular HUD dock for a region:
+     * <ul>
+     *   <li><b>Quiet &amp; healthy:</b> single tiny pill {@code [⚡ 6x6  20.0 TPS]} (~88px, &lt;half hotbar).</li>
+     *   <li><b>Active / slow-mo / warping / lagging:</b> pops in a compact 8-bar oscilloscope chip.</li>
+     *   <li><b>Probes attached:</b> pops in a compact live multi-channel color-coded signal chip.</li>
+     *   <li><b>Recording / scrubbing:</b> pops in a blinking REC chip or live timeline scrubber chip.</li>
+     * </ul>
      */
-    public static Component formatCockpitBar(RegionEngine r, long frameTick) {
+    public static HudKit.Dock formatCockpitDock(RegionEngine r, long frameTick) {
         RegionEngine.StepStats st = r.getLastStats();
         boolean warping = r.isWarpActive();
         boolean paused = r.isPaused();
         boolean recording = r.isCachedHistoryRecording();
+        long histFrames = r.getCachedHistoryFrames();
+        long histCursor = r.getCachedHistoryCursor();
         double target = r.getTargetTps();
         double actual = r.hasTpsMeasurement() ? r.getActualTps() : target;
         double pct = r.getHoldUpPct();
@@ -319,159 +402,169 @@ public final class NucleationHudManager {
 
         int rimRgb;
         String iconGlyph;
+        String iconPlain;
         int iconRgb;
         if (warping) {
-            rimRgb = RGB_VIOLET;
+            rimRgb = HudKit.VIOLET;
             iconGlyph = NucleationHudAssets.ICON_WARP;
-            iconRgb = RGB_VIOLET;
+            iconPlain = "⏩";
+            iconRgb = HudKit.VIOLET;
         } else if (paused) {
-            rimRgb = RGB_AMBER;
+            rimRgb = HudKit.AMBER;
             iconGlyph = NucleationHudAssets.ICON_PAUSE;
-            iconRgb = RGB_AMBER;
+            iconPlain = "⏸";
+            iconRgb = HudKit.AMBER;
         } else if (lagging) {
-            rimRgb = RGB_CRIMSON;
+            rimRgb = HudKit.CRIMSON;
             iconGlyph = NucleationHudAssets.ICON_WARN;
-            iconRgb = RGB_CRIMSON;
+            iconPlain = "⚠";
+            iconRgb = HudKit.CRIMSON;
         } else if (warning) {
-            rimRgb = RGB_AMBER;
+            rimRgb = HudKit.AMBER;
             iconGlyph = NucleationHudAssets.ICON_WARN;
-            iconRgb = RGB_AMBER;
+            iconPlain = "⚠";
+            iconRgb = HudKit.AMBER;
         } else if (slowMo) {
-            rimRgb = RGB_CYAN;
+            rimRgb = HudKit.CYAN;
             iconGlyph = NucleationHudAssets.ICON_SLOW;
-            iconRgb = RGB_CYAN;
+            iconPlain = "◔";
+            iconRgb = HudKit.CYAN;
         } else {
-            rimRgb = st.tier() == 2 ? RGB_CYAN : RGB_EMERALD;
+            rimRgb = st.tier() == 2 ? HudKit.CYAN : HudKit.EMERALD;
             iconGlyph = NucleationHudAssets.ICON_BOLT;
+            iconPlain = "⚡";
             iconRgb = rimRgb;
         }
 
-        // Override icon with pulsing red REC LED every other half-second while recording
-        if (recording && ((frameTick >> 3) & 1L) == 1L) {
-            iconGlyph = NucleationHudAssets.ICON_REC;
-            iconRgb = RGB_CRIMSON;
-        }
-
-        MutableComponent out = Component.empty();
-
-        // Layer 1 + 2: 182px dark-glass capsule backdrop + dynamically tinted neon rim
-        out.append(Component.literal(NucleationHudAssets.GLYPH_BG).withStyle(HUD_RAW));
-        out.append(Component.literal(NucleationHudAssets.shift(-NucleationHudAssets.CAPSULE_WIDTH)).withStyle(HUD_RAW));
-        out.append(Component.literal(NucleationHudAssets.GLYPH_RIM).withStyle(hudGraphic(rimRgb)));
-        out.append(Component.literal(NucleationHudAssets.shift(-NucleationHudAssets.CAPSULE_WIDTH)).withStyle(HUD_RAW));
-
-        // Cursor is now at x = 0 inside the 182px capsule!
-        int x = 0;
-
-        // Layer 3: Crisp 2x HiDPI status icon at x = 6 (advance = 10 -> x = 16)
-        out.append(Component.literal(NucleationHudAssets.shift(6)).withStyle(HUD_RAW));
-        out.append(Component.literal(iconGlyph).withStyle(hudGraphic(iconRgb)));
-        x = 16;
-
-        // Layer 4: Region name + primary telemetry readout (fits x = 19 .. 130)
         String valText;
         int valRgb;
         String subText = "";
-        int subRgb = 0x8FA4BD;
-
         if (warping) {
             long req = Math.max(1L, r.getWarpRequestedTicks());
             long done = Math.min(req, r.getWarpExecutedTicks());
-            long wpct = done * 100L / req;
-            valText = wpct + "%";
-            valRgb = RGB_VIOLET;
+            valText = (done * 100L / req) + "%";
+            valRgb = HudKit.VIOLET;
             subText = " " + RegionEngine.formatTps(currentWarpTps(r, done));
         } else if (paused) {
-            valText = "PAUSED";
-            valRgb = RGB_AMBER;
-            if (recording) {
-                subText = " REC";
-                subRgb = RGB_CRIMSON;
-            }
+            valText = "Paused";
+            valRgb = HudKit.AMBER;
+            subText = " #" + formatCount(st.totalTicks());
         } else if (lagging || warning) {
             valText = RegionEngine.formatTps(actual);
-            valRgb = lagging ? RGB_CRIMSON : RGB_AMBER;
+            valRgb = lagging ? HudKit.CRIMSON : HudKit.AMBER;
             subText = "/" + RegionEngine.formatTps(target);
         } else {
             valText = RegionEngine.formatTps(actual);
-            valRgb = slowMo ? RGB_CYAN : RGB_EMERALD;
-            if (Math.abs(r.getRate() - 1.0) > 1e-3) {
-                subText = " " + RegionEngine.formatRate(r.getRate());
-            } else {
-                subText = " TPS";
-            }
+            valRgb = slowMo ? HudKit.CYAN : HudKit.EMERALD;
+            subText = Math.abs(r.getRate() - 1.0) > 1e-3
+                    ? " " + RegionEngine.formatRate(r.getRate())
+                    : " TPS";
         }
 
-        int valW = NucleationHudAssets.measureText(valText, true)
-                + (subText.isEmpty() ? 0 : NucleationHudAssets.measureText(subText, false));
-        int nameMaxPx = Math.max(20, 108 - valW);
-        String displayName = NucleationHudAssets.truncateToPx(r.getName(), nameMaxPx, true);
-        int nameW = NucleationHudAssets.measureText(displayName, true);
+        // Pill 1: Core compact shrink-wrapped telemetry pill (always present)
+        HudKit.Dock dock = HudKit.dock();
+        dock.pill(rimRgb)
+                .icon(iconGlyph, iconRgb, iconPlain)
+                .gap(3)
+                .truncatedText(r.getName(), 48, HudKit.WHITE, true)
+                .gap(5)
+                .text(valText, valRgb, true)
+                .text(subText, HudKit.MUTED, false)
+            .done();
 
-        out.append(Component.literal(NucleationHudAssets.shift(3)).withStyle(HUD_RAW));
-        x += 3; // x = 19
-        out.append(Component.literal(displayName).withStyle(hudText(0xF2F7FF, true)));
-        x += nameW;
-
-        // Right-align telemetry readout against the divider (x = 130) with at least 4px gap after name
-        int valTargetX = Math.max(x + 4, 130 - valW);
-        if (valTargetX > x) {
-            out.append(Component.literal(NucleationHudAssets.shift(valTargetX - x)).withStyle(HUD_RAW));
-            x = valTargetX;
-        }
-        out.append(Component.literal(valText).withStyle(hudText(valRgb, true)));
-        x += NucleationHudAssets.measureText(valText, true);
-        if (!subText.isEmpty()) {
-            out.append(Component.literal(subText).withStyle(hudText(subRgb, false)));
-            x += NucleationHudAssets.measureText(subText, false);
-        }
-
-        // Layer 5: Jump cleanly into the recessed oscilloscope bay at x = 139 (12 bars * 3px = 36px -> x = 175)
-        int scopeStartX = 139;
-        out.append(Component.literal(NucleationHudAssets.shift(scopeStartX - x)).withStyle(HUD_RAW));
-        x = scopeStartX;
-
+        // Pill 2: Adaptive mini oscilloscope / warp gauge / timeline scrubber (ONLY shown when useful!)
         if (warping) {
             long req = Math.max(1L, r.getWarpRequestedTicks());
             long done = Math.min(req, r.getWarpExecutedTicks());
             float frac = Math.max(0.0f, Math.min(1.0f, (float) done / (float) req));
-            int litBars = Math.round(frac * NucleationHudAssets.SCOPE_BAR_COUNT);
-            for (int i = 0; i < NucleationHudAssets.SCOPE_BAR_COUNT; i++) {
-                boolean lit = i < litBars;
-                int lvl = lit ? 9 : 1;
-                int rgb = lit ? RGB_VIOLET : RGB_SLATE;
-                out.append(Component.literal(NucleationHudAssets.barGlyph(lvl)).withStyle(hudGraphic(rgb)));
-            }
+            dock.pill(HudKit.VIOLET)
+                    .padding(5, 5)
+                    .gauge(NucleationHudAssets.SCOPE_BAR_COUNT, frac, HudKit.VIOLET, HudKit.SLATE, "")
+                .done();
+        } else if (paused && histFrames > 0) {
+            // Live time-travel scrubber chip when paused with recorded history!
+            dock.pill(HudKit.AMBER)
+                    .padding(5, 5)
+                    .timeline(NucleationHudAssets.SCOPE_BAR_COUNT,
+                            (int) Math.max(0L, histCursor), (int) histFrames, HudKit.AMBER, HudKit.SLATE)
+                    .gap(4)
+                    .text((histCursor + 1) + "/" + histFrames, HudKit.MUTED, false)
+                .done();
         } else {
             int[] spark = new int[NucleationHudAssets.SCOPE_BAR_COUNT];
             r.copyHudSparkline(spark);
-            for (int i = 0; i < NucleationHudAssets.SCOPE_BAR_COUNT; i++) {
-                int packed = spark[i];
-                int lvl = packed & 0xFF;
-                int bState = packed >>> 8;
-                int rgb;
-                if (paused) {
-                    rgb = lvl > 1 ? RGB_MUTED_GOLD : RGB_SLATE;
-                } else {
-                    rgb = switch (bState) {
-                        case 3 -> RGB_CRIMSON;
-                        case 2 -> RGB_AMBER;
-                        case 4 -> RGB_CYAN;
-                        case 1 -> st.tier() == 2 ? RGB_CYAN : RGB_EMERALD;
-                        default -> RGB_SLATE;
-                    };
+            boolean hasActivity = lagging || warning || slowMo;
+            for (int packed : spark) {
+                if ((packed >>> 8) != 0) {
+                    hasActivity = true;
+                    break;
                 }
-                out.append(Component.literal(NucleationHudAssets.barGlyph(lvl)).withStyle(hudGraphic(rgb)));
+            }
+            if (hasActivity) {
+                int[] levels = new int[spark.length];
+                int[] rgbs = new int[spark.length];
+                for (int i = 0; i < spark.length; i++) {
+                    int packed = spark[i];
+                    levels[i] = packed & 0xFF;
+                    int bState = packed >>> 8;
+                    rgbs[i] = paused
+                            ? (levels[i] > 1 ? HudKit.MUTED_GOLD : HudKit.SLATE)
+                            : switch (bState) {
+                                case 3 -> HudKit.CRIMSON;
+                                case 2 -> HudKit.AMBER;
+                                case 4 -> HudKit.CYAN;
+                                case 1 -> st.tier() == 2 ? HudKit.CYAN : HudKit.EMERALD;
+                                default -> HudKit.SLATE;
+                            };
+                }
+                dock.pill(rimRgb)
+                        .padding(5, 5)
+                        .bars(levels, rgbs, "")
+                    .done();
             }
         }
-        x += NucleationHudAssets.SCOPE_BAR_COUNT * NucleationHudAssets.BAR_ADVANCE; // x = 175
 
-        // Pad to EXACT 182px total advance so the entire cockpit bar stays locked above the hotbar with zero jitter!
-        int trailing = NucleationHudAssets.CAPSULE_WIDTH - x;
-        if (trailing != 0) {
-            out.append(Component.literal(NucleationHudAssets.shift(trailing)).withStyle(HUD_RAW));
+        // Pill 3: Live multi-channel Redstone Probe signal meter (ONLY when probes are attached!)
+        if (r.getProbeCount() > 0 && !warping) {
+            List<ProbeScopeOverlay.ProbeReading> readings = r.getLiveProbeReadings(8);
+            if (!readings.isEmpty()) {
+                int[] levels = new int[readings.size()];
+                int[] rgbs = new int[readings.size()];
+                for (int i = 0; i < readings.size(); i++) {
+                    ProbeScopeOverlay.ProbeReading pr = readings.get(i);
+                    int v = Math.max(0, Math.min(15, pr.value()));
+                    levels[i] = v == 0 ? 0 : Math.max(2, (v * 10 + 7) / 15);
+                    rgbs[i] = v > 0 ? ProbeScopeOverlay.channelColorRgb(pr.channelId()) : HudKit.SLATE;
+                }
+                dock.pill(HudKit.CYAN)
+                        .padding(5, 5)
+                        .icon(NucleationHudAssets.ICON_PROBE, HudKit.CYAN, "◈")
+                        .gap(3)
+                        .bars(levels, rgbs, readings.size() + "p")
+                    .done();
+            }
         }
-        return out;
+
+        // Pill 4: Compact REC LED chip (ONLY while recording!)
+        if (recording) {
+            boolean blink = ((frameTick >> 2) & 1L) == 0L;
+            dock.pill(HudKit.CRIMSON)
+                    .padding(5, 5)
+                    .icon(NucleationHudAssets.ICON_REC, blink ? HudKit.CRIMSON : 0x7A242D, "●")
+                    .gap(2)
+                    .text(Long.toString(histFrames), HudKit.WHITE, true)
+                .done();
+        } else if (lagging) {
+            // Compact bottleneck chip ONLY when lagging
+            double hotMs = Math.max(r.getAvgSimMs(), r.getAvgFlushMs());
+            String kind = r.getAvgFlushMs() >= r.getAvgSimMs() ? "flush" : "sim";
+            dock.pill(HudKit.CRIMSON)
+                    .padding(5, 5)
+                    .text(String.format(Locale.ROOT, "%s %.1fms", kind, hotMs), HudKit.AMBER, false)
+                .done();
+        }
+
+        return dock;
     }
 
     // ---- 1B. Clean 1-line ActionBar (fallback when resource pack is declined) ----

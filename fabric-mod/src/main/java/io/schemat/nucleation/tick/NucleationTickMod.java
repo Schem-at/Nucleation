@@ -75,24 +75,18 @@ public final class NucleationTickMod implements ModInitializer {
             }
             int existing = r.findProbeChannelAt(pos);
             if (existing > 0) {
+                String oldLabel = r.getProbeLabel(existing);
                 r.removeProbe(level, existing);
                 NucleationRegionManager.saveRegions(level.getServer());
                 level.playSound(null, pos, SoundEvents.UI_BUTTON_CLICK.value(), SoundSource.PLAYERS, 0.5f, 0.7f);
-                NucleationHudManager.deferActionBar(sp.getUUID(), 45);
-                sp.sendOverlayMessage(Component.literal("⚡ Detached probe CH" + existing + " from " + pos.toShortString())
-                        .withStyle(ChatFormatting.RED));
+                NucleationHudManager.showProbeToast(sp, existing, oldLabel, false);
             } else {
                 String path = BuiltInRegistries.BLOCK.getKey(level.getBlockState(pos).getBlock()).getPath();
                 String label = NucleationCommand.abbreviateBlockName(path);
                 int ch = r.addProbe(level, pos, label);
                 NucleationRegionManager.saveRegions(level.getServer());
                 level.playSound(null, pos, SoundEvents.EXPERIENCE_ORB_PICKUP, SoundSource.PLAYERS, 0.5f, 1.4f);
-                NucleationHudManager.deferActionBar(sp.getUUID(), 45);
-                sp.sendOverlayMessage(Component.literal("⚡ Attached ")
-                        .withStyle(ChatFormatting.AQUA)
-                        .append(Component.literal("CH" + ch + " " + label)
-                                .withStyle(s -> s.withColor(ProbeScopeOverlay.channelTextColor(ch)).withBold(true)))
-                        .append(Component.literal(" at " + pos.toShortString()).withStyle(ChatFormatting.GRAY)));
+                NucleationHudManager.showProbeToast(sp, ch, label, true);
             }
             return InteractionResult.SUCCESS;
         });

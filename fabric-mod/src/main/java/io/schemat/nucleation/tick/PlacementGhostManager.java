@@ -775,13 +775,13 @@ public final class PlacementGhostManager {
 
     private static void sendGhostActionBar(ServerPlayer player, ActiveGhost ghost) {
         SchematicLoader.LoadedSchematic s = ghost.rotatedSchematic;
-        player.sendOverlayMessage(Component.literal("⚡ " + ghost.regionName)
-                .withStyle(ChatFormatting.AQUA, ChatFormatting.BOLD)
-                .append(Component.literal(String.format(
-                        Locale.ROOT, " · %dx%dx%d · %d° · %s",
-                        s.sizeX(), s.sizeY(), s.sizeZ(), ghost.rotationSteps * 90,
-                        ghost.locked ? "Locked" : "Aiming"
-                )).withStyle(ChatFormatting.GRAY)));
+        player.sendOverlayMessage(NucleationHudManager.formatPlacementHud(
+                player,
+                ghost.regionName,
+                s.sizeX(), s.sizeY(), s.sizeZ(),
+                ghost.rotationSteps,
+                ghost.locked
+        ));
     }
 
     private static void sendControlBar(ServerPlayer player, ActiveGhost ghost) {

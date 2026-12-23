@@ -1914,6 +1914,9 @@ public final class NucleationCommand {
         long t0 = System.nanoTime();
         long tick = r.saveCheckpoint();
         double ms = (System.nanoTime() - t0) / 1e6;
+        if (ctx.getSource().getPlayer() != null) {
+            NucleationHudManager.showCheckpointToast(ctx.getSource().getPlayer(), r.getName(), tick, false);
+        }
         NucleationUi.okRegion(ctx.getSource(), r.getName(),
                 Component.literal(String.format(Locale.ROOT, "Saved @tick %,d (%.1f ms)  ", tick, ms))
                         .withStyle(ChatFormatting.GREEN)
@@ -1937,6 +1940,9 @@ public final class NucleationCommand {
         try {
             long tick = r.rewindCheckpoint(level);
             double ms = (System.nanoTime() - t0) / 1e6;
+            if (ctx.getSource().getPlayer() != null) {
+                NucleationHudManager.showCheckpointToast(ctx.getSource().getPlayer(), r.getName(), tick, true);
+            }
             NucleationUi.okRegion(ctx.getSource(), r, String.format(
                     Locale.ROOT, "Rewound to tick %,d in %.1f ms (%d blocks)",
                     tick, ms, r.getLastBlockDeltas()));

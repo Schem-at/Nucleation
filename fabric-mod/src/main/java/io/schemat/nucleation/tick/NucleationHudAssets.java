@@ -11,17 +11,11 @@ import java.util.zip.CRC32;
 import java.util.zip.Deflater;
 
 /**
- * Procedurally generates 2x HiDPI RGBA HUD sprites and custom bitmap/space font
- * definitions bundled directly into Nucleation's server-side resource pack.
+ * Procedurally generates 2x HiDPI RGBA sprites and custom bitmap/space font
+ * definitions for Nucleation's slim 14px 9-slice glass pill HUD engine.
  *
- * <p>Renders a crisp, 182px-wide obsidian-glass cockpit bar right above the
- * player's hotbar (matching the Minecraft hotbar width 1:1) featuring:
- * <ul>
- *   <li>Translucent dark-glass chamfered capsule with specular sheen &amp; divider</li>
- *   <li>Dynamically tintable neon rim &amp; left status stripe</li>
- *   <li>6 custom 2x HiDPI status icons (bolt, pause, warp, slow-mo, warning, rec LED)</li>
- *   <li>Live 12-bar scrolling TPS/health oscilloscope waveform inside a recessed scope bay</li>
- * </ul>
+ * <p>All sprites live inside the server-pushed resource pack (~4 KB total)
+ * and work on 100% vanilla and Sodium clients with zero client mod required.
  */
 public final class NucleationHudAssets {
     public static final Identifier HUD_FONT_ID =
@@ -29,27 +23,35 @@ public final class NucleationHudAssets {
     public static final FontDescription HUD_FONT =
             new FontDescription.Resource(HUD_FONT_ID);
 
-    /** Total capsule GUI width in pixels (matches vanilla 182px hotbar 1:1). */
-    public static final int CAPSULE_WIDTH = 182;
+    // 9-slice slim 14px pill sprites (28px tall @ 2x HiDPI -> height 14, ascent 10)
+    // Cell order in both sheets: [0:L(4px), 1:R(4px), 2:B1, 3:B2, 4:B4, 5:B8, 6:B16, 7:B32, 8:B64]
+    public static final char BG_LEFT = '\uE000';
+    public static final char BG_RIGHT = '\uE001';
+    public static final char BG_BODY_BASE = '\uE002'; // +0..+6 for 1,2,4,8,16,32,64 px
+    public static final char RIM_LEFT = '\uE030';
+    public static final char RIM_RIGHT = '\uE031';
+    public static final char RIM_BODY_BASE = '\uE032'; // +0..+6 for 1,2,4,8,16,32,64 px
+    public static final int PILL_CAP_WIDTH = 4;
+    public static final int PILL_BODY_BITS = 7; // 1..64 px
 
-    // Backdrop & tintable rim (362x36 @ 2x HiDPI -> height 18, ascent 12, advance 182)
-    public static final String GLYPH_BG = "\uE001";
-    public static final String GLYPH_RIM = "\uE002";
-
-    // 2x HiDPI status icons (20x20 each -> height 10, ascent 8, advance 10)
+    // 10 crisp 2x HiDPI status icons (18x18 each -> height 9, ascent 8, exact advance 9px)
     public static final String ICON_BOLT = "\uE010";
     public static final String ICON_PAUSE = "\uE011";
     public static final String ICON_WARP = "\uE012";
     public static final String ICON_SLOW = "\uE013";
     public static final String ICON_WARN = "\uE014";
     public static final String ICON_REC = "\uE015";
-    public static final int ICON_ADVANCE = 10;
+    public static final String ICON_CUBE = "\uE016";
+    public static final String ICON_SAVE = "\uE017";
+    public static final String ICON_PROBE = "\uE018";
+    public static final String ICON_COMPASS = "\uE019";
+    public static final int ICON_ADVANCE = 9;
 
-    // 11 oscilloscope bar levels 0..10 (4x20 each @ 2x HiDPI -> height 10, ascent 8, advance 3)
+    // 11 micro-bar levels 0..10 (4x16 @ 2x HiDPI -> height 8, ascent 7, exact advance 3px)
     public static final char BAR_BASE = '\uE020';
-    public static final int BAR_LEVELS = 11; // 0..10
+    public static final int BAR_LEVELS = 11;
     public static final int BAR_ADVANCE = 3;
-    public static final int SCOPE_BAR_COUNT = 12;
+    public static final int SCOPE_BAR_COUNT = 8;
 
     // Binary negative/positive pixel advance codepoints (space provider)
     private static final char NEG_BASE = '\uE100'; // -1, -2, -4, -8, -16, -32, -64, -128, -256
@@ -58,7 +60,7 @@ public final class NucleationHudAssets {
 
     private NucleationHudAssets() {}
 
-    /** Returns the custom space-font string advancing the cursor by {@code px} GUI pixels (negative or positive). */
+    /** Returns the custom space-font string advancing the cursor by {@code px} GUI pixels. */
     public static String shift(int px) {
         if (px == 0) {
             return "";
@@ -79,7 +81,36 @@ public final class NucleationHudAssets {
         return sb.toString();
     }
 
-    /** Returns the oscilloscope bar glyph for level {@code 0..10}. */
+    /**
+     * Composes a seamless 9-slice pill glyph sequence of exact {@code totalWidthPx} GUI pixels
+     * (minimum {@code 8px}), using {@code -1px} kerning after each slice so zero gaps or seams appear.
+     */
+    public static String composePillSlices(int totalWidthPx, boolean rim) {
+        int w = Math.max(PILL_CAP_WIDTH * 2, totalWidthPx);
+        int inner = w - PILL_CAP_WIDTH * 2;
+        char left = rim ? RIM_LEFT : BG_LEFT;
+        char right = rim ? RIM_RIGHT : BG_RIGHT;
+        char bodyBase = rim ? RIM_BODY_BASE : BG_BODY_BASE;
+        String neg1 = shift(-1);
+
+        StringBuilder sb = new StringBuilder(24);
+        sb.append(left).append(neg1);
+        int rem = inner;
+        while (rem > 0) {
+            for (int bit = PILL_BODY_BITS - 1; bit >= 0; bit--) {
+                int step = 1 << bit;
+                if (rem >= step) {
+                    sb.append((char) (bodyBase + bit)).append(neg1);
+                    rem -= step;
+                    break;
+                }
+            }
+        }
+        sb.append(right).append(neg1);
+        return sb.toString();
+    }
+
+    /** Returns the micro-bar glyph for level {@code 0..10}. */
     public static String barGlyph(int level) {
         int clamped = Math.max(0, Math.min(BAR_LEVELS - 1, level));
         return String.valueOf((char) (BAR_BASE + clamped));
@@ -130,17 +161,17 @@ public final class NucleationHudAssets {
     /** Adds `assets/nucleation/font/hud.json` and all 2x HiDPI HUD sprite PNGs into the pack ZIP map. */
     public static void addPackEntries(Map<String, byte[]> files) throws IOException {
         files.put("assets/nucleation/font/hud.json", buildHudFontJson().getBytes(StandardCharsets.UTF_8));
-        files.put("assets/nucleation/textures/font/hud_bg.png", buildCapsuleBgPng());
-        files.put("assets/nucleation/textures/font/hud_rim.png", buildCapsuleRimPng());
+        files.put("assets/nucleation/textures/font/hud_pill_bg.png", buildPillSheetPng(false));
+        files.put("assets/nucleation/textures/font/hud_pill_rim.png", buildPillSheetPng(true));
         files.put("assets/nucleation/textures/font/hud_icons.png", buildIconsPng());
         files.put("assets/nucleation/textures/font/hud_bars.png", buildBarsPng());
     }
 
     private static String buildHudFontJson() {
-        StringBuilder sb = new StringBuilder(1024);
+        StringBuilder sb = new StringBuilder(1400);
         sb.append("{\n  \"providers\": [\n");
 
-        // 1. Space advances (negative + positive powers of 2)
+        // 1. Binary space advances
         sb.append("    {\n      \"type\": \"space\",\n      \"advances\": {\n");
         for (int bit = 0; bit < SHIFT_BITS; bit++) {
             int step = 1 << bit;
@@ -153,34 +184,34 @@ public final class NucleationHudAssets {
         }
         sb.append("      }\n    },\n");
 
-        // 2. Obsidian-glass capsule backdrop (362x36 -> height 18, ascent 12 -> advance 182px)
+        // 2. Slim 14px 9-slice glass pill backdrop + tintable rim
         sb.append("""
                     {
                       "type": "bitmap",
-                      "file": "nucleation:font/hud_bg.png",
-                      "height": 18,
-                      "ascent": 12,
-                      "chars": ["\\ue001"]
+                      "file": "nucleation:font/hud_pill_bg.png",
+                      "height": 14,
+                      "ascent": 10,
+                      "chars": ["\\ue000\\ue001\\ue002\\ue003\\ue004\\ue005\\ue006\\ue007\\ue008"]
                     },
                     {
                       "type": "bitmap",
-                      "file": "nucleation:font/hud_rim.png",
-                      "height": 18,
-                      "ascent": 12,
-                      "chars": ["\\ue002"]
+                      "file": "nucleation:font/hud_pill_rim.png",
+                      "height": 14,
+                      "ascent": 10,
+                      "chars": ["\\ue030\\ue031\\ue032\\ue033\\ue034\\ue035\\ue036\\ue037\\ue038"]
                     },
                     {
                       "type": "bitmap",
                       "file": "nucleation:font/hud_icons.png",
-                      "height": 10,
+                      "height": 9,
                       "ascent": 8,
-                      "chars": ["\\ue010\\ue011\\ue012\\ue013\\ue014\\ue015"]
+                      "chars": ["\\ue010\\ue011\\ue012\\ue013\\ue014\\ue015\\ue016\\ue017\\ue018\\ue019"]
                     },
                     {
                       "type": "bitmap",
                       "file": "nucleation:font/hud_bars.png",
-                      "height": 10,
-                      "ascent": 8,
+                      "height": 8,
+                      "ascent": 7,
                       "chars": ["\\ue020\\ue021\\ue022\\ue023\\ue024\\ue025\\ue026\\ue027\\ue028\\ue029\\ue02a"]
                     }
                   ]
@@ -190,243 +221,247 @@ public final class NucleationHudAssets {
     }
 
     // -------------------------------------------------------------------------
-    // Procedural 2x HiDPI RGBA Texture Generators (zero AWT dependency)
+    // Procedural 2x HiDPI 9-Slice Pill Sheet (zero seams, zero overlap!)
     // -------------------------------------------------------------------------
 
     /**
-     * 362x36 translucent dark obsidian-glass capsule with chamfered corners,
-     * subtle top specular sheen, vertical frosted divider at x=264, and a
-     * recessed live oscilloscope bay (x=270..354, y=6..30) with faint gridlines.
+     * Generates a 9-cell sprite sheet (each cell 128x28 @ 2x HiDPI, height 14 -> scale 0.5).
+     * Minecraft trims trailing transparent columns per cell via {@code getActualGlyphWidth},
+     * yielding exact advances: L=5 (4+1), R=5 (4+1), B1..B64 = 2,3,5,9,17,33,65.
      */
-    private static byte[] buildCapsuleBgPng() throws IOException {
-        final int w = 362;
-        final int h = 36;
+    private static byte[] buildPillSheetPng(boolean rim) throws IOException {
+        final int cellW = 128;
+        final int cellH = 28;
+        final int cells = 9;
+        final int w = cellW * cells;
+        final int h = cellH;
         final float radius = 6.0f;
+        // Reference full capsule width 48px (2x HiDPI) so left cap=0..7, body=24, right cap=40..47
+        final int refW = 48;
         byte[] rgba = new byte[w * h * 4];
 
-        for (int y = 0; y < h; y++) {
-            float yf = y / (float) (h - 1);
-            for (int x = 0; x < w; x++) {
-                float d = roundedRectSdf(x + 0.5f, y + 0.5f, w, h, radius);
-                if (d > 0.5f) {
-                    continue;
-                }
-                float cov = clamp01(0.5f - d);
-
-                // Base obsidian-navy gradient
-                float r = lerp(12.0f, 6.0f, yf);
-                float g = lerp(17.0f, 9.0f, yf);
-                float b = lerp(29.0f, 17.0f, yf);
-                float a = 216.0f * cov;
-
-                // Subtle top glass specular highlight
-                if (y >= 2 && y <= 5 && x >= 6 && x < w - 6) {
-                    float sheen = (y <= 3 ? 28.0f : 12.0f);
-                    r += sheen;
-                    g += sheen * 1.1f;
-                    b += sheen * 1.35f;
-                }
-
-                // Crisp vertical frosted divider between telemetry and scope bay (x = 132 GUI px -> 264 HiDPI)
-                if ((x == 264 || x == 265) && y >= 7 && y <= h - 8) {
-                    r = 110.0f;
-                    g = 140.0f;
-                    b = 175.0f;
-                    a = 90.0f * cov;
-                }
-
-                // Recessed dark oscilloscope bay (x = 270..354, y = 6..30)
-                if (x >= 270 && x <= 354 && y >= 6 && y <= 30) {
-                    float sd = roundedRectSdf(x - 270 + 0.5f, y - 6 + 0.5f, 85, 25, 3.0f);
-                    if (sd <= 0.0f) {
-                        r = 4.0f;
-                        g = 7.0f;
-                        b = 13.0f;
-                        a = 235.0f * cov;
-                        // Faint horizontal scope reference lines (100% top, 50% mid, 0% baseline)
-                        if (y == 9 || y == 18 || y == 27) {
-                            if ((x & 3) < 2) {
-                                r = 40.0f;
-                                g = 85.0f;
-                                b = 115.0f;
-                            }
-                        }
-                    }
-                }
-
-                setPixel(rgba, w, x, y, clampByte(r), clampByte(g), clampByte(b), clampByte(a));
+        // Cell 0: Left cap (x = 0..7 in ref capsule)
+        for (int y = 0; y < cellH; y++) {
+            for (int x = 0; x < 8; x++) {
+                drawCapsulePixel(rgba, w, x, y, x, y, refW, cellH, radius, rim, true);
             }
         }
-        return encodePng(w, h, rgba);
-    }
-
-    /**
-     * 362x36 pure-white alpha overlay tinted dynamically via Component TextColor:
-     * outer neon border, soft inner edge bloom, and bright left status accent bar.
-     */
-    private static byte[] buildCapsuleRimPng() throws IOException {
-        final int w = 362;
-        final int h = 36;
-        final float radius = 6.0f;
-        byte[] rgba = new byte[w * h * 4];
-
-        for (int y = 0; y < h; y++) {
-            for (int x = 0; x < w; x++) {
-                float d = roundedRectSdf(x + 0.5f, y + 0.5f, w, h, radius);
-                if (d > 0.5f) {
-                    continue;
-                }
-                float cov = clamp01(0.5f - d);
-                float alpha = 0.0f;
-
-                // Crisp 1.5px HiDPI outer neon rim
-                if (d >= -2.0f) {
-                    float edge = clamp01((d + 2.0f) / 1.6f);
-                    alpha = Math.max(alpha, 195.0f * edge * cov);
-                } else if (d >= -5.5f) {
-                    // Subtle inner bloom halo
-                    float bloom = clamp01(1.0f - (-d - 2.0f) / 3.5f);
-                    alpha = Math.max(alpha, 34.0f * bloom * bloom * cov);
-                }
-
-                // Bright vertical left status power-stripe (x = 4..7, y = 7..28)
-                if (x >= 4 && x <= 7 && y >= 7 && y <= 28) {
-                    float barD = roundedRectSdf(x - 4 + 0.5f, y - 7 + 0.5f, 4, 22, 1.5f);
-                    if (barD <= 0.5f) {
-                        alpha = Math.max(alpha, 245.0f * clamp01(0.5f - barD));
-                    }
-                }
-
-                // Subtle scope bay border accent
-                if (x >= 269 && x <= 355 && y >= 5 && y <= 31) {
-                    float sd = roundedRectSdf(x - 269 + 0.5f, y - 5 + 0.5f, 87, 27, 3.5f);
-                    if (sd <= 0.5f && sd >= -1.4f) {
-                        alpha = Math.max(alpha, 72.0f * clamp01(0.5f - sd));
-                    }
-                }
-
-                if (alpha >= 1.0f) {
-                    setPixel(rgba, w, x, y, 255, 255, 255, clampByte(alpha));
+        // Cell 1: Right cap (x = refW-8..refW-1 in ref capsule)
+        for (int y = 0; y < cellH; y++) {
+            for (int x = 0; x < 8; x++) {
+                drawCapsulePixel(rgba, w, cellW + x, y, refW - 8 + x, y, refW, cellH, radius, rim, false);
+            }
+        }
+        // Cells 2..8: Body slices of exact HiDPI width 2, 4, 8, 16, 32, 64, 128 (GUI width 1..64)
+        for (int bit = 0; bit < PILL_BODY_BITS; bit++) {
+            int sliceW = 2 << bit;
+            int ox = (2 + bit) * cellW;
+            for (int y = 0; y < cellH; y++) {
+                for (int x = 0; x < sliceW; x++) {
+                    drawCapsulePixel(rgba, w, ox + x, y, refW / 2, y, refW, cellH, radius, rim, false);
                 }
             }
         }
         return encodePng(w, h, rgba);
     }
 
-    /**
-     * 6 crisp 20x20 2x HiDPI status icons (total 120x20, height 10 -> scale 0.5).
-     * Every cell anchors column x=17 so actualGlyphWidth=18 -> exact advance=10px.
-     */
+    private static void drawCapsulePixel(
+            byte[] rgba, int stride, int dstX, int dstY,
+            int refX, int refY, int refW, int refH, float radius,
+            boolean rim, boolean isLeftCap
+    ) {
+        float d = roundedRectSdf(refX + 0.5f, refY + 0.5f, refW, refH, radius);
+        if (d > 0.5f) {
+            return;
+        }
+        float cov = clamp01(0.5f - d);
+        if (!rim) {
+            float yf = refY / (float) (refH - 1);
+            float r = lerp(11.0f, 6.0f, yf);
+            float g = lerp(16.0f, 9.0f, yf);
+            float b = lerp(28.0f, 17.0f, yf);
+            float a = 208.0f * cov;
+            // Subtle top specular sheen
+            if (refY >= 2 && refY <= 4 && d <= -1.2f) {
+                float sheen = (refY <= 3 ? 24.0f : 10.0f);
+                r += sheen;
+                g += sheen * 1.1f;
+                b += sheen * 1.35f;
+            }
+            setPixel(rgba, stride, dstX, dstY, clampByte(r), clampByte(g), clampByte(b), clampByte(a));
+        } else {
+            float alpha = 0.0f;
+            // Crisp 1.5px HiDPI outer neon rim
+            if (d >= -1.8f) {
+                float edge = clamp01((d + 1.8f) / 1.5f);
+                alpha = Math.max(alpha, 190.0f * edge * cov);
+            } else if (d >= -4.8f) {
+                float bloom = clamp01(1.0f - (-d - 1.8f) / 3.0f);
+                alpha = Math.max(alpha, 30.0f * bloom * bloom * cov);
+            }
+            // Subtle bright vertical left power accent on the left cap
+            if (isLeftCap && refX >= 4 && refX <= 6 && refY >= 6 && refY <= refH - 7) {
+                float barD = roundedRectSdf(refX - 4 + 0.5f, refY - 6 + 0.5f, 3, refH - 12, 1.2f);
+                if (barD <= 0.5f) {
+                    alpha = Math.max(alpha, 235.0f * clamp01(0.5f - barD));
+                }
+            }
+            if (alpha >= 1.0f) {
+                setPixel(rgba, stride, dstX, dstY, 255, 255, 255, clampByte(alpha));
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 10 Crisp 18x18 2x HiDPI Status Icons (height 9 -> exact advance 9px)
+    // -------------------------------------------------------------------------
+
     private static byte[] buildIconsPng() throws IOException {
-        final int cell = 20;
-        final int count = 6;
+        final int cell = 18;
+        final int count = 10;
         final int w = cell * count;
         final int h = cell;
         byte[] rgba = new byte[w * h * 4];
 
-        // 0: Sharp Nucleation Lightning Bolt (\uE010)
-        int[][] boltPoly = {
-                {11, 2}, {4, 11}, {9, 11}, {7, 18}, {15, 9}, {10, 9}
-        };
-        drawPolygon(rgba, w, 0, boltPoly, 255, 255, 255, 255);
+        // 0: Lightning Bolt (\uE010)
+        drawPolygon(rgba, w, 0, cell, new int[][]{
+                {10, 1}, {3, 10}, {8, 10}, {6, 17}, {14, 8}, {9, 8}
+        }, 255, 255, 255, 255);
 
-        // 1: Rounded Pause Bars (\uE011)
-        drawRoundedBox(rgba, w, cell + 4, 3, 4, 14, 1.5f, 255, 255, 255, 255);
-        drawRoundedBox(rgba, w, cell + 11, 3, 4, 14, 1.5f, 255, 255, 255, 255);
+        // 1: Pause Bars (\uE011)
+        drawRoundedBox(rgba, w, cell + 3, 2, 4, 14, 1.3f, 255, 255, 255, 255);
+        drawRoundedBox(rgba, w, cell + 10, 2, 4, 14, 1.3f, 255, 255, 255, 255);
 
-        // 2: Double Warp Fast-Forward Chevrons (\uE012)
-        int[][] tri1 = {{3, 4}, {10, 10}, {3, 16}};
-        int[][] tri2 = {{10, 4}, {17, 10}, {10, 16}};
-        drawPolygon(rgba, w, cell * 2, tri1, 255, 255, 255, 255);
-        drawPolygon(rgba, w, cell * 2, tri2, 255, 255, 255, 255);
+        // 2: Warp Fast-Forward Chevrons (\uE012)
+        drawPolygon(rgba, w, cell * 2, cell, new int[][]{{2, 3}, {9, 9}, {2, 15}}, 255, 255, 255, 255);
+        drawPolygon(rgba, w, cell * 2, cell, new int[][]{{9, 3}, {16, 9}, {9, 15}}, 255, 255, 255, 255);
 
         // 3: Slow-Mo Clock Dial (\uE013)
         int ox3 = cell * 3;
         for (int y = 0; y < cell; y++) {
             for (int x = 0; x < cell; x++) {
-                float dx = (x + 0.5f) - 9.5f;
-                float dy = (y + 0.5f) - 10.0f;
-                float r = (float) Math.hypot(dx, dy);
-                float ring = clamp01(1.3f - Math.abs(r - 6.8f));
-                float alpha = ring * 245.0f;
-                // Clock hands (12 o'clock + 4 o'clock)
-                if (x >= 9 && x <= 10 && y >= 5 && y <= 10) {
-                    alpha = 255.0f;
-                }
-                if (y >= 9 && y <= 10 && x >= 9 && x <= 13) {
-                    alpha = 255.0f;
-                }
-                if (alpha >= 2.0f) {
-                    setPixel(rgba, w, ox3 + x, y, 255, 255, 255, clampByte(alpha));
-                }
+                float r = (float) Math.hypot((x + 0.5f) - 8.5f, (y + 0.5f) - 9.0f);
+                float alpha = clamp01(1.3f - Math.abs(r - 6.2f)) * 245.0f;
+                if (x >= 8 && x <= 9 && y >= 4 && y <= 9) alpha = 255.0f;
+                if (y >= 8 && y <= 9 && x >= 8 && x <= 12) alpha = 255.0f;
+                if (alpha >= 2.0f) setPixel(rgba, w, ox3 + x, y, 255, 255, 255, clampByte(alpha));
             }
         }
 
-        // 4: Warning Triangle + ! (\uE014)
+        // 4: Warning Triangle (\uE014)
         int ox4 = cell * 4;
-        int[][] warnTri = {{9, 2}, {2, 17}, {17, 17}};
-        drawPolygon(rgba, w, ox4, warnTri, 255, 255, 255, 255);
-        // Punch out exclamation mark inside triangle
-        for (int y = 7; y <= 12; y++) {
-            setPixel(rgba, w, ox4 + 9, y, 20, 20, 25, 240);
-            setPixel(rgba, w, ox4 + 10, y, 20, 20, 25, 240);
+        drawPolygon(rgba, w, ox4, cell, new int[][]{{8, 1}, {1, 16}, {16, 16}}, 255, 255, 255, 255);
+        for (int y = 6; y <= 11; y++) {
+            setPixel(rgba, w, ox4 + 8, y, 16, 18, 24, 240);
+            setPixel(rgba, w, ox4 + 9, y, 16, 18, 24, 240);
         }
-        for (int y = 14; y <= 15; y++) {
-            setPixel(rgba, w, ox4 + 9, y, 20, 20, 25, 240);
-            setPixel(rgba, w, ox4 + 10, y, 20, 20, 25, 240);
+        for (int y = 13; y <= 14; y++) {
+            setPixel(rgba, w, ox4 + 8, y, 16, 18, 24, 240);
+            setPixel(rgba, w, ox4 + 9, y, 16, 18, 24, 240);
         }
 
-        // 5: Glowing Recording LED Dot (\uE015)
+        // 5: Pulsing Record LED (\uE015)
         int ox5 = cell * 5;
         for (int y = 0; y < cell; y++) {
             for (int x = 0; x < cell; x++) {
-                float r = (float) Math.hypot((x + 0.5f) - 9.5f, (y + 0.5f) - 10.0f);
-                if (r <= 4.2f) {
+                float r = (float) Math.hypot((x + 0.5f) - 8.5f, (y + 0.5f) - 9.0f);
+                if (r <= 4.0f) {
                     setPixel(rgba, w, ox5 + x, y, 255, 255, 255, 255);
-                } else if (r <= 7.8f) {
-                    float glow = clamp01(1.0f - (r - 4.2f) / 3.6f);
-                    setPixel(rgba, w, ox5 + x, y, 255, 255, 255, clampByte(glow * glow * 130.0f));
+                } else if (r <= 7.4f) {
+                    float g = clamp01(1.0f - (r - 4.0f) / 3.4f);
+                    setPixel(rgba, w, ox5 + x, y, 255, 255, 255, clampByte(g * g * 135.0f));
                 }
             }
         }
 
-        // Anchor column x=17 in every cell with invisible alpha=1 so every icon has exact advance = 10px!
+        // 6: Placement Wireframe Cube (\uE016)
+        int ox6 = cell * 6;
+        drawRoundedBox(rgba, w, ox6 + 2, 2, 13, 14, 1.5f, 255, 255, 255, 240);
+        for (int y = 5; y <= 12; y++) {
+            for (int x = 5; x <= 11; x++) {
+                setPixel(rgba, w, ox6 + x, y, 255, 255, 255, 55);
+            }
+        }
+        drawRoundedBox(rgba, w, ox6 + 7, 7, 3, 4, 0.8f, 255, 255, 255, 255);
+
+        // 7: Save / Checkpoint Diamond (\uE017)
+        drawPolygon(rgba, w, cell * 7, cell, new int[][]{
+                {8, 1}, {15, 9}, {8, 16}, {1, 9}
+        }, 255, 255, 255, 245);
+        drawRoundedBox(rgba, w, cell * 7 + 6, 7, 5, 4, 1.0f, 16, 22, 32, 220);
+
+        // 8: Probe Pin / Multimeter (\uE018)
+        int ox8 = cell * 8;
+        for (int y = 0; y < cell; y++) {
+            for (int x = 0; x < cell; x++) {
+                float r = (float) Math.hypot((x + 0.5f) - 8.5f, (y + 0.5f) - 6.5f);
+                if (r <= 4.5f) {
+                    setPixel(rgba, w, ox8 + x, y, 255, 255, 255, 255);
+                }
+            }
+        }
+        drawRoundedBox(rgba, w, ox8 + 7, 10, 3, 7, 0.8f, 255, 255, 255, 235);
+
+        // 9: Compass / Rotate Arrow (\uE019)
+        int ox9 = cell * 9;
+        for (int y = 0; y < cell; y++) {
+            for (int x = 0; x < cell; x++) {
+                float dx = (x + 0.5f) - 8.5f;
+                float dy = (y + 0.5f) - 9.0f;
+                float r = (float) Math.hypot(dx, dy);
+                double ang = Math.atan2(dy, dx);
+                // Open 270-degree arc
+                if (ang > -2.6 && ang < 2.2) {
+                    float ring = clamp01(1.35f - Math.abs(r - 5.6f));
+                    if (ring > 0.02f) {
+                        setPixel(rgba, w, ox9 + x, y, 255, 255, 255, clampByte(ring * 245.0f));
+                    }
+                }
+            }
+        }
+        drawPolygon(rgba, w, ox9, cell, new int[][]{{12, 2}, {16, 7}, {10, 7}}, 255, 255, 255, 255);
+
+        // Anchor column x=15 in every cell (actualGlyphWidth=16, scale=0.5 -> exact advance = 9px!)
         for (int i = 0; i < count; i++) {
-            int ax = i * cell + 17;
+            int ax = i * cell + 15;
             int idx = ((cell - 1) * w + ax) * 4;
             if ((rgba[idx + 3] & 0xFF) == 0) {
                 setPixel(rgba, w, ax, cell - 1, 255, 255, 255, 1);
+            }
+            // Clear cols 16..17 so no icon exceeds 16px width
+            for (int y = 0; y < cell; y++) {
+                setPixel(rgba, w, i * cell + 16, y, 0, 0, 0, 0);
+                setPixel(rgba, w, i * cell + 17, y, 0, 0, 0, 0);
             }
         }
         return encodePng(w, h, rgba);
     }
 
-    /**
-     * 11 crisp 4x20 2x HiDPI oscilloscope bar glyphs (levels 0..10, height 10 -> scale 0.5).
-     * Every level fills columns x=0..3 so actualGlyphWidth=4 -> exact advance=3px (2px bar + 1px gap).
-     */
+    // -------------------------------------------------------------------------
+    // 11 Crisp 4x16 2x HiDPI Micro-Bars (height 8 -> exact advance 3px)
+    // -------------------------------------------------------------------------
+
     private static byte[] buildBarsPng() throws IOException {
         final int cellW = 4;
-        final int cellH = 20;
+        final int cellH = 16;
         final int w = cellW * BAR_LEVELS;
         final int h = cellH;
         byte[] rgba = new byte[w * h * 4];
 
         for (int lvl = 0; lvl < BAR_LEVELS; lvl++) {
             int ox = lvl * cellW;
-            // Level 0 = subtle dim baseline tick (2 HiDPI px tall); levels 1..10 = 2..18 HiDPI px tall
-            int barH = (lvl == 0) ? 2 : Math.min(18, 2 + lvl * 16 / 10);
-            int topY = 18 - barH;
-            int botY = 18;
+            int barH = (lvl == 0) ? 2 : Math.min(14, 2 + lvl * 12 / 10);
+            int topY = 15 - barH;
+            int botY = 15;
             for (int y = topY; y < botY; y++) {
                 float t = (botY - topY <= 1) ? 0.0f : (y - topY) / (float) (botY - topY - 1);
                 int alpha;
                 if (lvl == 0) {
-                    alpha = 65;
+                    alpha = 70;
                 } else if (y < topY + 2) {
-                    alpha = 255; // Crisp bright neon peak cap
+                    alpha = 255;
                 } else {
-                    alpha = clampByte(lerp(225.0f, 115.0f, t));
+                    alpha = clampByte(lerp(225.0f, 120.0f, t));
                 }
                 for (int x = 0; x < cellW; x++) {
                     setPixel(rgba, w, ox + x, y, 255, 255, 255, alpha);
@@ -465,12 +500,11 @@ public final class NucleationHudAssets {
     }
 
     private static void drawPolygon(
-            byte[] rgba, int stride, int ox, int[][] pts,
+            byte[] rgba, int stride, int ox, int cell, int[][] pts,
             int cr, int cg, int cb, int ca
     ) {
-        // 4x4 supersampled anti-aliased polygon rasterizer
-        for (int y = 0; y < 20; y++) {
-            for (int x = 0; x < 20; x++) {
+        for (int y = 0; y < cell; y++) {
+            for (int x = 0; x < cell; x++) {
                 int hits = 0;
                 for (int sy = 0; sy < 4; sy++) {
                     float py = y + (sy + 0.5f) * 0.25f;
@@ -526,7 +560,7 @@ public final class NucleationHudAssets {
         byte[] raw = new byte[(1 + w * 4) * h];
         for (int y = 0; y < h; y++) {
             int dstRow = y * (1 + w * 4);
-            raw[dstRow] = 0; // Filter: None
+            raw[dstRow] = 0;
             System.arraycopy(rgba, y * w * 4, raw, dstRow + 1, w * 4);
         }
         Deflater def = new Deflater(Deflater.BEST_COMPRESSION);
@@ -545,8 +579,8 @@ public final class NucleationHudAssets {
         byte[] ihdr = new byte[13];
         writeInt(ihdr, 0, w);
         writeInt(ihdr, 4, h);
-        ihdr[8] = 8; // bit depth
-        ihdr[9] = 6; // RGBA
+        ihdr[8] = 8;
+        ihdr[9] = 6;
         writeChunk(png, "IHDR", ihdr);
         writeChunk(png, "IDAT", compressed.toByteArray());
         writeChunk(png, "IEND", new byte[0]);
