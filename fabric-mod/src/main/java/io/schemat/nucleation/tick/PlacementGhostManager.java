@@ -15,6 +15,7 @@ import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundEntityPositionSyncPacket;
 import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
 import net.minecraft.network.protocol.game.ClientboundSetEntityDataPacket;
+import net.minecraft.network.protocol.game.ClientboundSetPassengersPacket;
 import net.minecraft.network.syncher.SynchedEntityData;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
@@ -69,11 +70,13 @@ import java.util.UUID;
 public final class PlacementGhostManager {
     private static final Identifier FIELD_MODEL_ID =
             Identifier.fromNamespaceAndPath("nucleation", "region_field");
-    private static final Brightness GHOST_BRIGHTNESS = new Brightness(15, 15);
+    /** Must be exact (15, 13) -> UV2 (240, 208) so item.vsh/item.fsh activates the transparent wireframe shader! */
+    private static final Brightness SHADER_BRIGHTNESS = new Brightness(15, 13);
+    private static final Brightness HOLOGRAM_BRIGHTNESS = new Brightness(15, 15);
     private static final Quaternionf IDENTITY_ROT = new Quaternionf();
-    private static final Vector3f HOLOGRAM_BLOCK_SCALE = new Vector3f(0.96f, 0.96f, 0.96f);
-    private static final Vector3f HOLOGRAM_BLOCK_OFFSET = new Vector3f(0.02f, 0.02f, 0.02f);
-    private static final int MAX_PREVIEW_BLOCKS = 192;
+    private static final Vector3f HOLOGRAM_BLOCK_SCALE = new Vector3f(0.985f, 0.985f, 0.985f);
+    private static final float HOLOGRAM_BLOCK_INSET = 0.0075f;
+    private static final int MAX_PREVIEW_BLOCKS = 1024;
     private static final int MAX_UNDO_HISTORY = 10;
 
     private static final int SILENT_PLACE_FLAGS =
@@ -599,12 +602,19 @@ public final class PlacementGhostManager {
     private static void spawnGhostEntities(ServerPlayer player, ServerLevel level, ActiveGhost ghost) {
         SchematicLoader.LoadedSchematic schem = ghost.rotatedSchematic;
         BlockPos o = ghost.origin;
+        float halfX = schem.sizeX() * 0.5f;
+        float halfY = schem.sizeY() * 0.5f;
+        float halfZ = schem.sizeZ() * 0.5f;
+        double anchorX = o.getX() + halfX;
+        double anchorY = o.getY() + halfY;
+        double anchorZ = o.getZ() + halfZ;
+        boolean hasShaderPack = NucleationPackServer.hasPackLoaded(player.getUUID());
 
-        // 1. Shader containment box (reuses nucleation:region_field shader!).
+        // 1. Anchor + transparent GLSL wireframe box (uses exact Brightness(15, 13) so shader activates!).
         Display.ItemDisplay box = new Display.ItemDisplay(EntityTypes.ITEM_DISPLAY, level);
-        box.setPos(o.getX() + schem.sizeX() * 0.5, o.getY() + schem.sizeY() * 0.5, o.getZ() + schem.sizeZ() * 0.5);
+        box.setPos(anchorX, anchorY, anchorZ);
         box.setItemTransform(ItemDisplayContext.NONE);
-        box.setBrightnessOverride(GHOST_BRIGHTNESS);
+        box.setBrightnessOverride(SHADER_BRIGHTNESS);
         box.setPosRotInterpolationDuration(2);
         box.setTransformation(new Transformation(
                 new Vector3f(0.0f, 0.0f, 0.0f),
@@ -617,76 +627,83 @@ public final class PlacementGhostManager {
         box.setHeight(0.0f);
         box.setShadowRadius(0.0f);
         box.setShadowStrength(0.0f);
-        box.setItemStack(buildGhostBoxStack(ghost.locked));
+        box.setItemStack(hasShaderPack ? buildGhostBoxStack(ghost.locked) : ItemStack.EMPTY);
         ghost.boxEntity = box;
         sendSpawn(player, box);
 
-        // 2. Overhead billboard label.
+        // 2. Overhead billboard label (mounted as passenger so 1 anchor packet moves everything in lockstep!).
         Display.TextDisplay label = new Display.TextDisplay(EntityTypes.TEXT_DISPLAY, level);
-        label.setPos(o.getX() + schem.sizeX() * 0.5, o.getY() + schem.sizeY() + 1.0, o.getZ() + schem.sizeZ() * 0.5);
+        label.setPos(anchorX, anchorY, anchorZ);
         label.setBillboardConstraints(Display.BillboardConstraints.CENTER);
-        label.setBrightnessOverride(GHOST_BRIGHTNESS);
-        label.setPosRotInterpolationDuration(2);
+        label.setBrightnessOverride(HOLOGRAM_BRIGHTNESS);
+        label.setTransformation(new Transformation(
+                new Vector3f(0.0f, halfY + 0.9f, 0.0f),
+                IDENTITY_ROT,
+                new Vector3f(1.0f, 1.0f, 1.0f),
+                IDENTITY_ROT
+        ));
         label.setLineWidth(260);
         label.setBackgroundColor(0xB0101820);
         label.setViewRange(10.0f);
+        label.setWidth(0.0f);
+        label.setHeight(0.0f);
         label.setText(formatGhostLabel(ghost));
+        label.startRiding(box, true, false);
         ghost.labelEntity = label;
         sendSpawn(player, label);
 
-        // 3. Sampled 3D BlockDisplay hologram silhouette.
+        // 3. Full 3D BlockDisplay hologram (up to 1,024 surface blocks, mounted as passengers of `box`!).
         ghost.blockEntities.clear();
-        Transformation blockTransform = new Transformation(
-                HOLOGRAM_BLOCK_OFFSET, IDENTITY_ROT, HOLOGRAM_BLOCK_SCALE, IDENTITY_ROT);
         for (SchematicLoader.PreviewBlock pb : ghost.previewBlocks) {
             Display.BlockDisplay bd = new Display.BlockDisplay(EntityTypes.BLOCK_DISPLAY, level);
-            bd.setPos(o.getX() + pb.x(), o.getY() + pb.y(), o.getZ() + pb.z());
+            bd.setPos(anchorX, anchorY, anchorZ);
             bd.setBlockState(pb.state());
-            bd.setTransformation(blockTransform);
-            bd.setBrightnessOverride(GHOST_BRIGHTNESS);
-            bd.setPosRotInterpolationDuration(2);
-            bd.setViewRange(6.0f);
+            bd.setTransformation(new Transformation(
+                    new Vector3f(
+                            pb.x() - halfX + HOLOGRAM_BLOCK_INSET,
+                            pb.y() - halfY + HOLOGRAM_BLOCK_INSET,
+                            pb.z() - halfZ + HOLOGRAM_BLOCK_INSET
+                    ),
+                    IDENTITY_ROT,
+                    HOLOGRAM_BLOCK_SCALE,
+                    IDENTITY_ROT
+            ));
+            bd.setBrightnessOverride(HOLOGRAM_BRIGHTNESS);
+            bd.setViewRange(8.0f);
+            bd.setWidth(0.0f);
+            bd.setHeight(0.0f);
             bd.setShadowRadius(0.0f);
             bd.setShadowStrength(0.0f);
+            bd.startRiding(box, true, false);
             ghost.blockEntities.add(bd);
             sendSpawn(player, bd);
         }
+
+        // Mount label + all hologram blocks onto `box` in ONE packet so moving the ghost costs 1 packet/tick!
+        player.connection.send(new ClientboundSetPassengersPacket(box));
     }
 
     private static void moveGhostEntities(ServerPlayer player, ActiveGhost ghost) {
+        if (ghost.boxEntity == null) {
+            return;
+        }
         SchematicLoader.LoadedSchematic schem = ghost.rotatedSchematic;
         BlockPos o = ghost.origin;
-
-        if (ghost.boxEntity != null) {
-            ghost.boxEntity.setPos(
-                    o.getX() + schem.sizeX() * 0.5,
-                    o.getY() + schem.sizeY() * 0.5,
-                    o.getZ() + schem.sizeZ() * 0.5
-            );
-            player.connection.send(ClientboundEntityPositionSyncPacket.of(ghost.boxEntity));
-        }
-        if (ghost.labelEntity != null) {
-            ghost.labelEntity.setPos(
-                    o.getX() + schem.sizeX() * 0.5,
-                    o.getY() + schem.sizeY() + 1.0,
-                    o.getZ() + schem.sizeZ() * 0.5
-            );
-            player.connection.send(ClientboundEntityPositionSyncPacket.of(ghost.labelEntity));
-        }
-        int n = Math.min(ghost.blockEntities.size(), ghost.previewBlocks.size());
-        for (int i = 0; i < n; i++) {
-            Display.BlockDisplay bd = ghost.blockEntities.get(i);
-            SchematicLoader.PreviewBlock pb = ghost.previewBlocks.get(i);
-            bd.setPos(o.getX() + pb.x(), o.getY() + pb.y(), o.getZ() + pb.z());
-            player.connection.send(ClientboundEntityPositionSyncPacket.of(bd));
-        }
+        ghost.boxEntity.setPos(
+                o.getX() + schem.sizeX() * 0.5,
+                o.getY() + schem.sizeY() * 0.5,
+                o.getZ() + schem.sizeZ() * 0.5
+        );
+        // Single atomic teleport moves the wireframe box, label, and all <=1,024 hologram blocks together!
+        player.connection.send(ClientboundEntityPositionSyncPacket.of(ghost.boxEntity));
     }
 
     private static void updateGhostBoxStyle(ServerPlayer player, ActiveGhost ghost) {
         if (ghost.boxEntity == null) {
             return;
         }
-        ghost.boxEntity.setItemStack(buildGhostBoxStack(ghost.locked));
+        boolean hasShaderPack = NucleationPackServer.hasPackLoaded(player.getUUID());
+        ghost.boxEntity.setItemStack(hasShaderPack ? buildGhostBoxStack(ghost.locked) : ItemStack.EMPTY);
         sendDirtyData(player, ghost.boxEntity);
     }
 
@@ -725,11 +742,13 @@ public final class PlacementGhostManager {
     private static ItemStack buildGhostBoxStack(boolean locked) {
         ItemStack stack = new ItemStack(Items.PAPER);
         stack.set(DataComponents.ITEM_MODEL, FIELD_MODEL_ID);
+        // STYLE_FRAME renders clean, completely transparent interior with crisp glowing edges
+        // so the full 3D BlockDisplay hologram inside is 100% visible!
         int encoded = locked
                 ? NucleationPackServer.encodeColor(
                         NucleationPackServer.STYLE_FRAME, NucleationPackServer.STATE_DYNAMIC, 14)
                 : NucleationPackServer.encodeColor(
-                        NucleationPackServer.STYLE_GRID, NucleationPackServer.STATE_CRANELIFT_JIT, 12);
+                        NucleationPackServer.STYLE_FRAME, NucleationPackServer.STATE_CRANELIFT_JIT, 13);
         stack.set(DataComponents.CUSTOM_MODEL_DATA,
                 new CustomModelData(List.of(), List.of(), List.of(), List.of(encoded)));
         return stack;
@@ -737,43 +756,40 @@ public final class PlacementGhostManager {
 
     private static Component formatGhostLabel(ActiveGhost ghost) {
         SchematicLoader.LoadedSchematic s = ghost.rotatedSchematic;
-        int deg = ghost.rotationSteps * 90;
+        String facing = switch (ghost.rotationSteps) {
+            case 1 -> "90° E";
+            case 2 -> "180° S";
+            case 3 -> "270° W";
+            default -> "0° N";
+        };
         return Component.literal("⚡ " + ghost.regionName)
                 .withStyle(ChatFormatting.AQUA, ChatFormatting.BOLD)
                 .append(Component.literal(String.format(
-                        Locale.ROOT, " (%dx%dx%d • %d°)\n", s.sizeX(), s.sizeY(), s.sizeZ(), deg))
+                        Locale.ROOT, " (%dx%dx%d · %s)\n", s.sizeX(), s.sizeY(), s.sizeZ(), facing))
                         .withStyle(ChatFormatting.WHITE))
-                .append(Component.literal(ghost.locked ? "📌 Locked" : "👁 Following aim")
+                .append(Component.literal(ghost.locked ? "📌 Locked" : "👁 Aiming")
                         .withStyle(ghost.locked ? ChatFormatting.GOLD : ChatFormatting.GREEN))
-                .append(Component.literal("  •  " + ghost.origin.toShortString())
+                .append(Component.literal(" · " + ghost.origin.toShortString())
                         .withStyle(ChatFormatting.GRAY));
     }
 
     private static void sendGhostActionBar(ServerPlayer player, ActiveGhost ghost) {
         SchematicLoader.LoadedSchematic s = ghost.rotatedSchematic;
-        player.sendOverlayMessage(Component.literal("⚡ Ghost ")
+        player.sendOverlayMessage(Component.literal("⚡ " + ghost.regionName)
                 .withStyle(ChatFormatting.AQUA, ChatFormatting.BOLD)
-                .append(Component.literal(ghost.regionName).withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
                 .append(Component.literal(String.format(
-                        Locale.ROOT, " · %dx%dx%d · %d° · %s · ",
+                        Locale.ROOT, " · %dx%dx%d · %d° · %s",
                         s.sizeX(), s.sizeY(), s.sizeZ(), ghost.rotationSteps * 90,
                         ghost.locked ? "Locked" : "Aiming"
-                )).withStyle(ChatFormatting.GRAY))
-                .append(Component.literal("/nuc confirm").withStyle(ChatFormatting.GREEN))
-                .append(Component.literal(" · ").withStyle(ChatFormatting.DARK_GRAY))
-                .append(Component.literal("/nuc rotate").withStyle(ChatFormatting.YELLOW))
-                .append(Component.literal(" · ").withStyle(ChatFormatting.DARK_GRAY))
-                .append(Component.literal("/nuc cancel").withStyle(ChatFormatting.RED)));
+                )).withStyle(ChatFormatting.GRAY)));
     }
 
     private static void sendControlBar(ServerPlayer player, ActiveGhost ghost) {
         SchematicLoader.LoadedSchematic s = ghost.rotatedSchematic;
         MutableComponent line1 = NucleationUi.brand()
-                .append(Component.literal("Ghost").withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
-                .append(Component.literal(" · ").withStyle(ChatFormatting.DARK_GRAY))
-                .append(Component.literal(ghost.baseSchematic.displayName()).withStyle(ChatFormatting.AQUA))
+                .append(Component.literal(ghost.regionName).withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
                 .append(Component.literal(String.format(
-                        Locale.ROOT, " (%dx%dx%d · %,d blocks)",
+                        Locale.ROOT, " · %dx%dx%d (%,d blocks)",
                         s.sizeX(), s.sizeY(), s.sizeZ(), s.nonAirCount())).withStyle(ChatFormatting.GRAY));
         MutableComponent line2 = Component.literal("  ")
                 .append(NucleationUi.primaryPill("✔ Paste", "/nuc confirm",
