@@ -296,15 +296,9 @@ public final class NucleationHudAssets {
                 float edge = clamp01((d + 1.8f) / 1.5f);
                 alpha = Math.max(alpha, 190.0f * edge * cov);
             } else if (d >= -4.8f) {
+                // Subtle inner bloom halo
                 float bloom = clamp01(1.0f - (-d - 1.8f) / 3.0f);
                 alpha = Math.max(alpha, 30.0f * bloom * bloom * cov);
-            }
-            // Subtle bright vertical left power accent on the left cap
-            if (isLeftCap && refX >= 4 && refX <= 6 && refY >= 6 && refY <= refH - 7) {
-                float barD = roundedRectSdf(refX - 4 + 0.5f, refY - 6 + 0.5f, 3, refH - 12, 1.2f);
-                if (barD <= 0.5f) {
-                    alpha = Math.max(alpha, 235.0f * clamp01(0.5f - barD));
-                }
             }
             if (alpha >= 1.0f) {
                 setPixel(rgba, stride, dstX, dstY, 255, 255, 255, clampByte(alpha));

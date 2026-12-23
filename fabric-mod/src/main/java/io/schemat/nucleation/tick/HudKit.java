@@ -45,7 +45,7 @@ public final class HudKit {
     public static final int MUTED_GOLD = 0xB8913A;
     public static final int SHADOW_DARK = 0xB0040810;
 
-    private static final int PILL_PAD_LEFT = 6;
+    private static final int PILL_PAD_LEFT = 5;
     private static final int PILL_PAD_RIGHT = 5;
     private static final int PILL_GAP = 4;
 
