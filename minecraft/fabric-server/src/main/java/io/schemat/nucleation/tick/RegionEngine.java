@@ -2471,6 +2471,7 @@ public final class RegionEngine {
             }
         }
         if (syncedInteriorEdits > 0) {
+            randomTickHasActiveSections = true;
             shaderOverlay.triggerEditRipple();
             awaitingAutocompileNotice = autocompile;
             String suffix = autocompile ? " (optimizing...)" : "";
@@ -5174,7 +5175,7 @@ public final class RegionEngine {
 
         boolean doSectionScan = randomTickHasActiveSections
                 || warpBurst
-                || (serverTickCounter - lastRandomTickEmptyScanTick >= 40L);
+                || (serverTickCounter - lastRandomTickEmptyScanTick >= 200L);
         if (doSectionScan) {
             secs = new LevelChunkSection[cap];
             baseX = new int[cap];

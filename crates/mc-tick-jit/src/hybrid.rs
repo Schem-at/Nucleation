@@ -143,7 +143,11 @@ pub struct HybridTickGraph {
     dyn_comp_ports: Vec<u32>,
     /// Static -> dynamic output ports.
     static_out_ports: Vec<StaticOutPort>,
-    /// CSR mapping `static_node_id -> out_port_indices` for O(fired_nodes) flushing.
+    /// Deduplicated static node IDs watched inline by native Cranelift `tg_run_ticks`.
+    watched_outport_nodes: Vec<u32>,
+    /// Last synced raw state byte for each entry in `watched_outport_nodes`.
+    watched_outport_last: Vec<u8>,
+    /// CSR mapping `static_node_id -> out_port_indices` for O(out_ports) flushing.
     node_out_offsets: Vec<u32>,
     node_out_indices: Vec<u32>,
     /// Positions watched for unexpected dynamic intrusion (piston pushing into static).
@@ -176,8 +180,6 @@ pub struct HybridTickGraph {
     tap_chain_wire_nets: Vec<(u32, u32)>,
     /// Reusable scratch buffer for per-net bucket-BFS power propagation (0 for untouched cells).
     wire_power_scratch: Vec<u8>,
-    /// Reusable scratch buffer for fired static node IDs.
-    fired_scratch: Vec<u32>,
     /// Last observed `sim.world().state_gen()` for O(1) idle skip.
     last_state_gen: u64,
     last_bounds_min: Pos,
@@ -1138,7 +1140,17 @@ impl HybridTickGraph {
 
         // 10. Compile static logic graph to Cranelift native code!
         let mut jit = NativeTickGraph::compile(graph, max_jit_nodes)?;
-        jit.enable_fired_tracking();
+        let mut watched_outport_nodes = Vec::new();
+        for nid in 0..n_nodes {
+            if node_out_offsets[nid] != node_out_offsets[nid + 1] {
+                watched_outport_nodes.push(nid as u32);
+            }
+        }
+        let watched_outport_last: Vec<u8> = watched_outport_nodes
+            .iter()
+            .map(|&nid| jit.raw_state(nid))
+            .collect();
+        jit.set_hybrid_outport_watch(&watched_outport_nodes);
         let sim_bounds_opt = sim.world().sim_bounds();
         let mut wire_net_on_boundary = vec![false; num_wire_nets];
         if let Some(sb) = sim_bounds_opt {
@@ -1180,6 +1192,8 @@ impl HybridTickGraph {
             dyn_in_ports,
             dyn_comp_ports,
             static_out_ports,
+            watched_outport_nodes,
+            watched_outport_last,
             node_out_offsets,
             node_out_indices,
             seam_guards,
@@ -1198,7 +1212,6 @@ impl HybridTickGraph {
             deferred_wire_nets_scratch: Vec::new(),
             tap_chain_wire_nets: wire_sync.tap_chain_wire_nets,
             wire_power_scratch,
-            fired_scratch: Vec::with_capacity(256),
             last_state_gen: sim.world().state_gen(),
             last_bounds_min: bounds.min,
             last_bounds_len: sim.world().states_slice().len(),
@@ -1236,12 +1249,18 @@ impl HybridTickGraph {
 
     /// Route a player right-click (`use_block`) to whichever domain owns `pos`.
     pub fn use_block(&mut self, sim: &mut Simulation, pos: Pos) -> bool {
-        if self.static_owned.contains(&pos) && self.jit.use_block(pos).is_ok() {
-            self.dirty_static = true;
-            if self.push_static_out_ports(sim) > 0 {
-                self.pull_dyn_in_ports(sim);
+        if self.static_owned.contains(&pos) {
+            let nid_opt = self.jit.node_at(pos);
+            if self.jit.use_block(pos).is_ok() {
+                if let Some(nid) = nid_opt {
+                    self.mark_node_wire_nets_dirty(nid as usize);
+                }
+                self.dirty_static = true;
+                if self.push_static_out_ports(sim) > 0 {
+                    self.pull_dyn_in_ports(sim);
+                }
+                return true;
             }
-            return true;
         }
         sim.use_block(pos);
         let static_owned = &self.static_owned;
@@ -1274,12 +1293,17 @@ impl HybridTickGraph {
                 break;
             }
 
-            // Fast Cranelift burst while dynamic domain is completely idle!
+            // Native Cranelift multi-tick burst while dynamic domain is completely idle!
+            // Stays 100% inside `tg_run_ticks` with zero per-tick FFI until `rem` ticks
+            // finish, the static wheel empties, or any watched out-port actually changes.
             if dyn_idle {
-                self.jit.step();
-                self.tick += 1;
-                self.dirty_static = true;
-                ran += 1;
+                let rem = ticks - ran;
+                let stepped = self.jit.run_burst_until_outport(rem);
+                self.tick += stepped;
+                ran += stepped;
+                if stepped > 0 {
+                    self.dirty_static = true;
+                }
                 if self.push_static_out_ports(sim) > 0 {
                     self.pull_dyn_in_ports(sim);
                 }
@@ -1353,15 +1377,21 @@ impl HybridTickGraph {
         if !self.dirty_static && (!sync_wires || self.dirty_wire_nets.is_empty()) {
             return 0;
         }
-        // Drain any residual fired nodes into dirty wire nets.
-        self.fired_scratch.clear();
-        self.jit.take_fired_nodes(&mut self.fired_scratch);
-        for i in 0..self.fired_scratch.len() {
-            let nid = self.fired_scratch[i] as usize;
-            self.mark_node_wire_nets_dirty(nid);
-        }
-
-        let mut n = self.jit.sync_to_sim_hybrid(sim);
+        let node_wire_offsets = &self.node_wire_offsets;
+        let node_wire_nets = &self.node_wire_nets;
+        let dirty_wire_net_mark = &mut self.dirty_wire_net_mark;
+        let dirty_wire_nets = &mut self.dirty_wire_nets;
+        let mut n = self.jit.sync_to_sim_hybrid_with_cb(sim, |nid| {
+            let ws = node_wire_offsets[nid] as usize;
+            let we = node_wire_offsets[nid + 1] as usize;
+            for &net_u32 in &node_wire_nets[ws..we] {
+                let net = net_u32 as usize;
+                if dirty_wire_net_mark[net] == 0 {
+                    dirty_wire_net_mark[net] = 1;
+                    dirty_wire_nets.push(net_u32);
+                }
+            }
+        });
         n += self.sync_static_wires_to_sim(sim, sync_wires);
         if n > 0 {
             // Keep seam guards in sync with legitimate static state transitions.
@@ -1475,24 +1505,26 @@ impl HybridTickGraph {
         }
     }
 
-    /// O(fired_nodes) event-driven flush of only those `StaticOutPort`s whose
-    /// driving static gate actually fired since the previous flush!
+    /// O(out_ports) flush of only those watched `StaticOutPort`s whose driving
+    /// static gate state byte actually changed since the previous check.
     fn push_static_out_ports(&mut self, sim: &mut Simulation) -> usize {
-        self.fired_scratch.clear();
-        self.jit.take_fired_nodes(&mut self.fired_scratch);
-        if self.fired_scratch.is_empty() {
+        if self.watched_outport_nodes.is_empty() {
             return 0;
         }
         let mut pushed = 0usize;
-        for i in 0..self.fired_scratch.len() {
-            let nid = self.fired_scratch[i] as usize;
-            self.mark_node_wire_nets_dirty(nid);
-            let start = self.node_out_offsets[nid] as usize;
-            let end = self.node_out_offsets[nid + 1] as usize;
-            if start == end {
+        for w_idx in 0..self.watched_outport_nodes.len() {
+            let nid_u32 = self.watched_outport_nodes[w_idx];
+            let raw_st = self.jit.raw_state(nid_u32);
+            if raw_st == self.watched_outport_last[w_idx] {
                 continue;
             }
-            let cur = self.jit.output_of(nid as u32);
+            self.watched_outport_last[w_idx] = raw_st;
+            self.jit.update_outport_last(w_idx, raw_st);
+            let nid = nid_u32 as usize;
+            self.mark_node_wire_nets_dirty(nid);
+            let cur = raw_st & 15;
+            let start = self.node_out_offsets[nid] as usize;
+            let end = self.node_out_offsets[nid + 1] as usize;
             for k in start..end {
                 let p_idx = self.node_out_indices[k] as usize;
                 let port = &mut self.static_out_ports[p_idx];

@@ -1290,7 +1290,7 @@ impl TickGraph {
     /// `TickGraph` fast-forwarded states in O(changed_gates).
     pub fn sync_to_sim(&self, sim: &mut Simulation) -> usize {
         let mut cache = SyncStateCache::default();
-        self.sync_to_sim_with_cache(sim, &mut cache, false)
+        self.sync_to_sim_with_cache(sim, &mut cache, false, |_| {})
     }
 
     pub(crate) fn sync_to_sim_with_cache(
@@ -1298,6 +1298,7 @@ impl TickGraph {
         sim: &mut Simulation,
         cache: &mut SyncStateCache,
         allow_external_world_gen: bool,
+        mut on_changed_node: impl FnMut(usize),
     ) -> usize {
         let sim_ptr = (sim as *const Simulation) as usize;
         let world_ptr = sim.world().states_slice().as_ptr() as usize;
@@ -1339,6 +1340,7 @@ impl TickGraph {
                         continue;
                     }
                     cache.synced_state[idx] = st;
+                    on_changed_node(idx);
                     updated += self.sync_node_idx(sim, cache, idx, st);
                 }
             }
@@ -1348,11 +1350,16 @@ impl TickGraph {
                     continue;
                 }
                 cache.synced_state[idx] = st;
+                on_changed_node(idx);
                 updated += self.sync_node_idx(sim, cache, idx, st);
             }
         } else {
             for (idx, &st) in cur_state[..n].iter().enumerate() {
-                updated += self.sync_node_idx(sim, cache, idx, st);
+                let d = self.sync_node_idx(sim, cache, idx, st);
+                if d > 0 {
+                    on_changed_node(idx);
+                    updated += d;
+                }
             }
             cache.synced_state.clear();
             cache.synced_state.extend_from_slice(cur_state);

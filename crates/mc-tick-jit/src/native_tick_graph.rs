@@ -57,7 +57,7 @@ const NUM_BUCKETS: usize = WHEEL_SIZE * 4;
 const HOT_CHUNK_THRESHOLD: u32 = 512;
 /// Higher promotion threshold when `HybridTickGraph` runs with `track_fired`,
 /// avoiding JIT compile pauses during short interactive bursts on huge circuits.
-const HOT_CHUNK_THRESHOLD_HYBRID: u32 = 16_384;
+const HOT_CHUNK_THRESHOLD_HYBRID: u32 = 2_048;
 /// Upper cap on lazily promoted 256-gate chunks (~65K extra native gates).
 const MAX_LAZY_CHUNKS: usize = 256;
 /// Maximum inline 0-tick cascade recursion depth in Cranelift IR.
@@ -87,6 +87,9 @@ struct JitCtx {
     chains: *mut DelayChainState,
     wall_luts: *const u8,
     wall_obs_maps: *const u8,
+    outport_nodes: *const u32,
+    outport_last: *const u8,
+    outport_count: u32,
 }
 
 /// Heap-pinned runtime storage owned by [`NativeTickGraph`] and accessed by
@@ -106,6 +109,10 @@ struct NativeHost {
     pending_promote_chunks: Vec<u32>,
     lazy_chunks_promoted: usize,
     hot_chunk_threshold: u32,
+    /// Watched static->dynamic out-port node IDs & last observed state bytes
+    /// checked inline inside native Cranelift `tg_run_ticks` (~1ns/port/tick).
+    outport_nodes: Vec<u32>,
+    outport_last: Vec<u8>,
 }
 
 impl NativeHost {
@@ -1000,6 +1007,8 @@ impl NativeTickGraph {
             pending_promote_chunks: Vec::new(),
             lazy_chunks_promoted: 0,
             hot_chunk_threshold: HOT_CHUNK_THRESHOLD,
+            outport_nodes: Vec::new(),
+            outport_last: Vec::new(),
         });
 
         Ok(Self {
@@ -1199,14 +1208,18 @@ impl NativeTickGraph {
         self.host.graph.tick = self.tick;
         self.host
             .graph
-            .sync_to_sim_with_cache(sim, &mut self.sync_cache, false)
+            .sync_to_sim_with_cache(sim, &mut self.sync_cache, false, |_| {})
     }
 
-    pub(crate) fn sync_to_sim_hybrid(&mut self, sim: &mut Simulation) -> usize {
+    pub(crate) fn sync_to_sim_hybrid_with_cb(
+        &mut self,
+        sim: &mut Simulation,
+        on_changed_node: impl FnMut(usize),
+    ) -> usize {
         self.host.graph.tick = self.tick;
         self.host
             .graph
-            .sync_to_sim_with_cache(sim, &mut self.sync_cache, true)
+            .sync_to_sim_with_cache(sim, &mut self.sync_cache, true, on_changed_node)
     }
 
     pub fn reset(&mut self) {
@@ -1219,15 +1232,82 @@ impl NativeTickGraph {
         self.host.wheel_len.fill(0);
         self.host.prio_mask.fill(0);
         self.host.retired_wheels.clear();
+        for (i, &nid) in self.host.outport_nodes.iter().enumerate() {
+            self.host.outport_last[i] = self.host.graph.state[nid as usize];
+        }
     }
 
-    pub(crate) fn enable_fired_tracking(&mut self) {
-        self.track_fired = true;
+    /// Configure inline out-port change watches for [`crate::HybridTickGraph`]
+    /// so native `tg_run_ticks` runs multi-tick bursts with zero per-tick FFI
+    /// and exits on the exact tick any watched seam node changes state.
+    pub(crate) fn set_hybrid_outport_watch(&mut self, nodes: &[u32]) {
+        self.track_fired = false;
+        self.fired_nodes.clear();
         self.host.hot_chunk_threshold = HOT_CHUNK_THRESHOLD_HYBRID;
+        self.host.outport_nodes.clear();
+        self.host.outport_nodes.extend_from_slice(nodes);
+        self.host.outport_last.clear();
+        self.host.outport_last.reserve(nodes.len());
+        for &nid in nodes {
+            self.host.outport_last.push(self.host.graph.state[nid as usize]);
+        }
     }
 
-    pub(crate) fn take_fired_nodes(&mut self, out: &mut Vec<u32>) {
-        out.append(&mut self.fired_nodes);
+    #[inline]
+    pub(crate) fn raw_state(&self, id: u32) -> u8 {
+        self.host.graph.state[id as usize]
+    }
+
+    #[inline]
+    pub(crate) fn update_outport_last(&mut self, watch_idx: usize, st: u8) {
+        self.host.outport_last[watch_idx] = st;
+    }
+
+    #[inline]
+    fn any_outport_changed(&self) -> bool {
+        let states = &self.host.graph.state;
+        for (&nid, &last) in self
+            .host
+            .outport_nodes
+            .iter()
+            .zip(self.host.outport_last.iter())
+        {
+            if states[nid as usize] != last {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Execute up to `max_ticks` inside native Cranelift `tg_run_ticks` while the
+    /// dynamic pocket is idle, automatically promoting hot chunks and returning
+    /// immediately on the exact tick any watched out-port changes state (or wheel empties).
+    pub(crate) fn run_burst_until_outport(&mut self, max_ticks: u64) -> u64 {
+        let start = self.tick;
+        let target = start + max_ticks;
+        let run_fn = self.run_ticks_fn;
+        while self.tick < target && self.wheel_mask != 0 {
+            if !self.host.pending_promote_chunks.is_empty() {
+                self.promote_hot_chunks();
+            }
+            let mut ctx = self.make_ctx();
+            unsafe {
+                run_fn(&mut ctx, target);
+            }
+            self.tick = ctx.tick;
+            self.wheel_mask = ctx.wheel_mask;
+            self.total_updates = ctx.total_updates;
+            self.host.retired_wheels.clear();
+            if !self.host.pending_promote_chunks.is_empty() {
+                self.promote_hot_chunks();
+                if self.any_outport_changed() {
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+        self.tick - start
     }
 
     #[inline(always)]
@@ -1250,6 +1330,9 @@ impl NativeTickGraph {
             chains: self.host.graph.chains.as_mut_ptr(),
             wall_luts: self.host.graph.topo.wall_luts.as_ptr(),
             wall_obs_maps: self.host.graph.topo.wall_obs_maps.as_ptr(),
+            outport_nodes: self.host.outport_nodes.as_ptr(),
+            outport_last: self.host.outport_last.as_ptr(),
+            outport_count: self.host.outport_nodes.len() as u32,
         }
     }
 
@@ -1801,10 +1884,24 @@ fn compile_run_ticks_fn(
     let pmask_ptr = b
         .ins()
         .load(ptr_ty, flags, ctx, offset_of!(JitCtx, prio_mask) as i32);
+    let state_ptr = b
+        .ins()
+        .load(ptr_ty, flags, ctx, offset_of!(JitCtx, state) as i32);
+    let out_nodes_ptr = b
+        .ins()
+        .load(ptr_ty, flags, ctx, offset_of!(JitCtx, outport_nodes) as i32);
+    let out_last_ptr = b
+        .ins()
+        .load(ptr_ty, flags, ctx, offset_of!(JitCtx, outport_last) as i32);
+    let out_cnt = b
+        .ins()
+        .load(types::I32, flags, ctx, offset_of!(JitCtx, outport_count) as i32);
     let zero32 = b.ins().iconst(types::I32, 0);
     let one32 = b.ins().iconst(types::I32, 1);
 
     let tick_var = b.declare_var(types::I64);
+    let out_idx_var = b.declare_var(types::I32);
+    b.def_var(out_idx_var, zero32);
     let init_tick = b
         .ins()
         .load(types::I64, flags, ctx, offset_of!(JitCtx, tick) as i32);
@@ -1820,6 +1917,9 @@ fn compile_run_ticks_fn(
     let prio_call = b.create_block();
     let prio_next = b.create_block();
     let after_slot = b.create_block();
+    let out_check_hdr = b.create_block();
+    let out_loop_hdr = b.create_block();
+    let out_loop_body = b.create_block();
     let exit_blk = b.create_block();
 
     b.ins().jump(outer_hdr, &[]);
@@ -1934,7 +2034,35 @@ fn compile_run_ticks_fn(
         offset_of!(JitCtx, has_pending_promote) as i32,
     );
     let has_pend = b.ins().icmp_imm(IntCC::NotEqual, pend, 0);
-    b.ins().brif(has_pend, exit_blk, &[], outer_hdr, &[]);
+    b.ins().brif(has_pend, exit_blk, &[], out_check_hdr, &[]);
+
+    b.switch_to_block(out_check_hdr);
+    b.seal_block(out_check_hdr);
+    let has_out = b.ins().icmp_imm(IntCC::NotEqual, out_cnt, 0);
+    b.def_var(out_idx_var, zero32);
+    b.ins().brif(has_out, out_loop_hdr, &[], outer_hdr, &[]);
+
+    b.switch_to_block(out_loop_hdr);
+    let oi = b.use_var(out_idx_var);
+    let more_out = b.ins().icmp(IntCC::UnsignedLessThan, oi, out_cnt);
+    b.ins().brif(more_out, out_loop_body, &[], outer_hdr, &[]);
+
+    b.switch_to_block(out_loop_body);
+    b.seal_block(out_loop_body);
+    let oi_ext = b.ins().uextend(ptr_ty, oi);
+    let nid_off = b.ins().ishl_imm(oi_ext, 2);
+    let nid_addr = b.ins().iadd(out_nodes_ptr, nid_off);
+    let nid = b.ins().load(types::I32, flags, nid_addr, 0);
+    let nid_ext = b.ins().uextend(ptr_ty, nid);
+    let st_addr = b.ins().iadd(state_ptr, nid_ext);
+    let cur_st = b.ins().uload8(types::I32, flags, st_addr, 0);
+    let last_addr = b.ins().iadd(out_last_ptr, oi_ext);
+    let prev_st = b.ins().uload8(types::I32, flags, last_addr, 0);
+    let out_changed = b.ins().icmp(IntCC::NotEqual, cur_st, prev_st);
+    let oi_next = b.ins().iadd_imm(oi, 1);
+    b.def_var(out_idx_var, oi_next);
+    b.ins().brif(out_changed, exit_blk, &[], out_loop_hdr, &[]);
+    b.seal_block(out_loop_hdr);
 
     b.seal_block(check_wm);
     b.seal_block(outer_hdr);
