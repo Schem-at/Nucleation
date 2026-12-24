@@ -122,7 +122,6 @@ struct SolidityGuard {
 /// Precomputed static wire cell for fast bit-exact `sync_to_sim` wire power refresh.
 struct StaticWireCell {
     pos: Pos,
-    flat_idx: u32,
     shape_idx: u16,
     neighbors: [u32; 8],
     neighbor_len: u8,
@@ -154,6 +153,25 @@ pub struct HybridTickGraph {
     /// Static wires + shape -> `[StateId; 16]` power table for bit-exact `sync_to_sim`.
     static_wires: Vec<StaticWireCell>,
     wire_power_shapes: Vec<[StateId; 16]>,
+    /// Connected static wire networks (`net_cell_offsets[n]..net_cell_offsets[n+1]` -> cell indices)
+    /// so `sync_to_sim` refreshes only nets touched by changed drivers — O(dirty) instead of O(all wires),
+    /// while preserving untouched stale schematic wires 100% bit-exact with Dynamic `Simulation`!
+    wire_net_offsets: Vec<u32>,
+    wire_net_cells: Vec<u32>,
+    /// CSR mapping `static_node_id -> static wire net IDs` driven directly or through a solid block.
+    node_wire_offsets: Vec<u32>,
+    node_wire_nets: Vec<u32>,
+    /// CSR mapping `dyn_watch_idx -> static wire net IDs` potentially driven by that dynamic cell.
+    dyn_watch_wire_offsets: Vec<u32>,
+    dyn_watch_wire_nets: Vec<u32>,
+    /// Dirty static wire nets waiting for `sync_to_sim`.
+    dirty_wire_nets: Vec<u32>,
+    dirty_wire_net_mark: Vec<u8>,
+    /// `(chain_node, net_id)` pairs where an intermediate `DelayTap` drives a static wire net
+    /// (ensures exact mid-chain wire sync even before the chain tail fires).
+    tap_chain_wire_nets: Vec<(u32, u32)>,
+    /// Reusable scratch buffer for per-net bucket-BFS power propagation (0 for untouched cells).
+    wire_power_scratch: Vec<u8>,
     /// Reusable scratch buffer for fired static node IDs.
     fired_scratch: Vec<u32>,
     /// Last observed `sim.world().state_gen()` for O(1) idle skip.
@@ -191,13 +209,16 @@ impl HybridTickGraph {
             Container,
         }
 
-        // Target blocks only become dynamic if projectiles (arrows/wind charges or
-        // projectile-loaded dispensers) exist in the simulation; otherwise they are
-        // purely passive solid conductors used for wire redirection (e.g. 1,247 in
-        // PurplersSudokuGenerator), keeping thousands of gates inside Cranelift JIT!
-        let has_projectiles = !sim.arrows().is_empty()
-            || !sim.wind_charges().is_empty()
-            || sim.inventories().values().any(|inv| {
+        // Target blocks only become dynamic if projectiles can actually hit them:
+        // live arrows/wind charges in the world, OR at least one dispenser exists
+        // alongside projectile items (in inventories). Standalone ROM barrels/chests
+        // packed with snowballs/eggs (e.g. Bycl RISC-V CPU's 12,076 barrels holding
+        // 197k snowballs for analog fill levels) can NEVER fire projectiles, so
+        // their passive `target[power=0]` blocks stay 100% static!
+        let has_live_projectiles =
+            !sim.arrows().is_empty() || !sim.wind_charges().is_empty();
+        let has_inv_projectiles = !has_live_projectiles
+            && sim.inventories().values().any(|inv| {
                 inv.stacks.iter().any(|st| {
                     let id = st.id.strip_prefix("minecraft:").unwrap_or(&st.id);
                     matches!(
@@ -217,6 +238,21 @@ impl HybridTickGraph {
                     )
                 })
             });
+        let has_dispenser = has_inv_projectiles && {
+            let reg = sim.registry();
+            let mut is_disp = vec![false; reg.len()];
+            for (raw, slot) in is_disp.iter_mut().enumerate().skip(1) {
+                if let Some(d) = reg.descriptor(StateId(raw as u16)) {
+                    let base = d.split('[').next().unwrap_or(d);
+                    *slot = matches!(base, "minecraft:dispenser" | "dispenser");
+                }
+            }
+            sim.world()
+                .states_slice()
+                .iter()
+                .any(|&sid| is_disp.get(sid.raw() as usize).copied().unwrap_or(false))
+        };
+        let has_projectiles = has_live_projectiles || has_dispenser;
 
         let reg = sim.registry();
         let mut role_lut = vec![ScanRole::Ignore; reg.len()];
@@ -275,7 +311,7 @@ impl HybridTickGraph {
                 "tripwire" | "tripwire_hook" | "sculk_sensor"
                 | "calibrated_sculk_sensor" | "daylight_detector" | "bell"
                 | "jukebox" | "powered_rail" | "detector_rail" | "activator_rail" | "water"
-                | "lava" | "lightning_rod" | "trapped_chest" | "lectern"
+                | "bubble_column" | "lava" | "lightning_rod" | "trapped_chest" | "lectern"
                 | "chiseled_bookshelf" | "decorated_pot" => ScanRole::DynSeed,
                 n if n.ends_with("_pressure_plate")
                     || n.ends_with("_door")
@@ -1083,9 +1119,18 @@ impl HybridTickGraph {
             }
         }
 
-        // 9. Precompute static wire graph & power StateId tables for bit-exact `sync_to_sim`.
-        let (static_wires, wire_power_shapes) =
-            build_static_wire_sync_table(sim, &wire_positions, &dyn_cells, &luts);
+        // 9. Precompute static wire graph, connected wire nets, and driver->net CSR maps
+        //    for O(dirty) bit-exact `sync_to_sim` (leaves untouched stale schematic wires intact!).
+        let wire_sync = build_static_wire_sync_table(
+            sim,
+            &wire_positions,
+            &dyn_cells,
+            &luts,
+            &graph,
+            &dyn_watches,
+        );
+        let num_wire_nets = wire_sync.net_offsets.len().saturating_sub(1);
+        let wire_power_scratch = vec![0u8; wire_sync.cells.len()];
 
         // 10. Compile static logic graph to Cranelift native code!
         let mut jit = NativeTickGraph::compile(graph, max_jit_nodes)?;
@@ -1114,8 +1159,18 @@ impl HybridTickGraph {
             node_out_indices,
             seam_guards,
             solidity_guards,
-            static_wires,
-            wire_power_shapes,
+            static_wires: wire_sync.cells,
+            wire_power_shapes: wire_sync.shapes,
+            wire_net_offsets: wire_sync.net_offsets,
+            wire_net_cells: wire_sync.net_cells,
+            node_wire_offsets: wire_sync.node_wire_offsets,
+            node_wire_nets: wire_sync.node_wire_nets,
+            dyn_watch_wire_offsets: wire_sync.dyn_watch_wire_offsets,
+            dyn_watch_wire_nets: wire_sync.dyn_watch_wire_nets,
+            dirty_wire_nets: Vec::new(),
+            dirty_wire_net_mark: vec![0u8; num_wire_nets],
+            tap_chain_wire_nets: wire_sync.tap_chain_wire_nets,
+            wire_power_scratch,
             fired_scratch: Vec::with_capacity(256),
             last_state_gen: sim.world().state_gen(),
             last_bounds_min: bounds.min,
@@ -1297,8 +1352,31 @@ impl HybridTickGraph {
         for sg in &mut self.solidity_guards {
             sg.flat_idx = flat_index_of(bounds, sg.pos).unwrap_or(u32::MAX);
         }
-        for w in &mut self.static_wires {
-            w.flat_idx = flat_index_of(bounds, w.pos).unwrap_or(u32::MAX);
+    }
+
+    #[inline]
+    fn mark_node_wire_nets_dirty(&mut self, nid: usize) {
+        let ws = self.node_wire_offsets[nid] as usize;
+        let we = self.node_wire_offsets[nid + 1] as usize;
+        for k in ws..we {
+            let net = self.node_wire_nets[k] as usize;
+            if self.dirty_wire_net_mark[net] == 0 {
+                self.dirty_wire_net_mark[net] = 1;
+                self.dirty_wire_nets.push(net as u32);
+            }
+        }
+    }
+
+    #[inline]
+    fn mark_dyn_watch_wire_nets_dirty(&mut self, watch_idx: usize) {
+        let ws = self.dyn_watch_wire_offsets[watch_idx] as usize;
+        let we = self.dyn_watch_wire_offsets[watch_idx + 1] as usize;
+        for k in ws..we {
+            let net = self.dyn_watch_wire_nets[k] as usize;
+            if self.dirty_wire_net_mark[net] == 0 {
+                self.dirty_wire_net_mark[net] = 1;
+                self.dirty_wire_nets.push(net as u32);
+            }
         }
     }
 
@@ -1309,17 +1387,21 @@ impl HybridTickGraph {
         let slen = states.len();
 
         // Fast pass: check each deduplicated dynamic watch cell once with a single `u16` compare.
-        for watch in &mut self.dyn_watches {
-            let fi = watch.flat_idx as usize;
+        let n_watches = self.dyn_watches.len();
+        for w_idx in 0..n_watches {
+            let (fi, pos, last_sid, p_start, p_end) = {
+                let w = &self.dyn_watches[w_idx];
+                (w.flat_idx as usize, w.pos, w.last_sid, w.port_start as usize, w.port_end as usize)
+            };
             let sid = if fi < slen {
                 unsafe { *states.get_unchecked(fi) }
             } else {
-                sim.world().get(watch.pos)
+                sim.world().get(pos)
             };
-            if sid != watch.last_sid {
-                watch.last_sid = sid;
-                for port in &mut self.dyn_in_ports[watch.port_start as usize..watch.port_end as usize]
-                {
+            if sid != last_sid {
+                self.dyn_watches[w_idx].last_sid = sid;
+                self.mark_dyn_watch_wire_nets_dirty(w_idx);
+                for port in &mut self.dyn_in_ports[p_start..p_end] {
                     let sig = self.luts.sample(sim, port.pos, sid, port.mode);
                     if sig != port.last_signal {
                         port.last_signal = sig;
@@ -1353,6 +1435,7 @@ impl HybridTickGraph {
         let mut pushed = 0usize;
         for i in 0..self.fired_scratch.len() {
             let nid = self.fired_scratch[i] as usize;
+            self.mark_node_wire_nets_dirty(nid);
             let start = self.node_out_offsets[nid] as usize;
             let end = self.node_out_offsets[nid + 1] as usize;
             if start == end {
@@ -1419,95 +1502,121 @@ impl HybridTickGraph {
         false
     }
 
-    /// Recompute exact vanilla `power=0..=15` for all static `redstone_wire` cells
-    /// in `sim.world()` after static gates have been synced.
-    fn sync_static_wires_to_sim(&self, sim: &mut Simulation) -> usize {
-        let n = self.static_wires.len();
-        if n == 0 {
+    /// Recompute exact vanilla `power=0..=15` ONLY for static wire networks
+    /// touched by changed drivers since the last `sync_to_sim` (O(dirty_cells)).
+    /// Untouched networks — including stale/un-notified wires in captured
+    /// schematics — remain 100% bit-exact with Dynamic `Simulation`!
+    fn sync_static_wires_to_sim(&mut self, sim: &mut Simulation) -> usize {
+        for &(chain_node, net) in &self.tap_chain_wire_nets {
+            if self.jit.is_chain_active(chain_node) && self.dirty_wire_net_mark[net as usize] == 0 {
+                self.dirty_wire_net_mark[net as usize] = 1;
+                self.dirty_wire_nets.push(net);
+            }
+        }
+        if self.dirty_wire_nets.is_empty() {
             return 0;
         }
-        let mut power = vec![0u8; n];
         let mut buckets: [Vec<u32>; 16] = std::array::from_fn(|_| Vec::new());
+        let mut updated = 0usize;
 
-        // 1. Compute direct non-wire power feeding each static wire cell.
-        for (i, w) in self.static_wires.iter().enumerate() {
-            let mut best = 0u8;
-            for &d in &ALL_DIRS {
-                let nb = w.pos.offset(d);
-                let toward = d.opposite();
-                let nb_sid = sim.world().get(nb);
-                let raw = nb_sid.raw() as usize;
-                if raw == 0 {
-                    continue;
-                }
-                if raw < self.luts.is_wire.len() && !self.luts.is_wire[raw] {
-                    let direct = self.luts.sample(sim, nb, nb_sid, DynPortMode::Direct(toward));
-                    if direct > best {
-                        best = direct;
-                        if best == 15 {
-                            break;
-                        }
+        while let Some(net_u32) = self.dirty_wire_nets.pop() {
+            let net = net_u32 as usize;
+            self.dirty_wire_net_mark[net] = 0;
+            let cs = self.wire_net_offsets[net] as usize;
+            let ce = self.wire_net_offsets[net + 1] as usize;
+            if cs == ce {
+                continue;
+            }
+            for b in &mut buckets {
+                b.clear();
+            }
+
+            // 1. Compute direct non-wire power feeding each cell in this dirty net.
+            for k in cs..ce {
+                let i = self.wire_net_cells[k] as usize;
+                let w = &self.static_wires[i];
+                let mut best = 0u8;
+                for &d in &ALL_DIRS {
+                    let nb = w.pos.offset(d);
+                    let toward = d.opposite();
+                    let nb_sid = sim.world().get(nb);
+                    let raw = nb_sid.raw() as usize;
+                    if raw == 0 {
+                        continue;
                     }
-                    if self.luts.is_solid[raw] {
-                        for &d2 in &ALL_DIRS {
-                            let s = nb.offset(d2);
-                            let s_sid = sim.world().get(s);
-                            if s_sid == StateId::AIR {
-                                continue;
+                    if raw < self.luts.is_wire.len() && !self.luts.is_wire[raw] {
+                        let direct =
+                            self.luts.sample(sim, nb, nb_sid, DynPortMode::Direct(toward));
+                        if direct > best {
+                            best = direct;
+                            if best == 15 {
+                                break;
                             }
-                            let strong = self.luts.sample(
-                                sim,
-                                s,
-                                s_sid,
-                                DynPortMode::IntoSolidStrong(d2.opposite()),
-                            );
-                            if strong > best {
-                                best = strong;
-                                if best == 15 {
-                                    break;
+                        }
+                        if self.luts.is_solid[raw] {
+                            for &d2 in &ALL_DIRS {
+                                let s = nb.offset(d2);
+                                let s_sid = sim.world().get(s);
+                                if s_sid == StateId::AIR {
+                                    continue;
+                                }
+                                let strong = self.luts.sample(
+                                    sim,
+                                    s,
+                                    s_sid,
+                                    DynPortMode::IntoSolidStrong(d2.opposite()),
+                                );
+                                if strong > best {
+                                    best = strong;
+                                    if best == 15 {
+                                        break;
+                                    }
                                 }
                             }
+                            if best == 15 {
+                                break;
+                            }
                         }
-                        if best == 15 {
-                            break;
+                    }
+                }
+                if best > 0 {
+                    self.wire_power_scratch[i] = best;
+                    buckets[best as usize].push(i as u32);
+                }
+            }
+
+            // 2. Bucket-BFS propagate `power` from 15 down to 2 across net edges.
+            for p in (2usize..=15).rev() {
+                let next_p = (p - 1) as u8;
+                let mut idx = 0usize;
+                while idx < buckets[p].len() {
+                    let u = buckets[p][idx] as usize;
+                    idx += 1;
+                    if self.wire_power_scratch[u] != p as u8 {
+                        continue;
+                    }
+                    let cell = &self.static_wires[u];
+                    for &nb in &cell.neighbors[..cell.neighbor_len as usize] {
+                        let v = nb as usize;
+                        if self.wire_power_scratch[v] < next_p {
+                            self.wire_power_scratch[v] = next_p;
+                            buckets[next_p as usize].push(v as u32);
                         }
                     }
                 }
             }
-            if best > 0 {
-                power[i] = best;
-                buckets[best as usize].push(i as u32);
-            }
-        }
 
-        // 2. Bucket-BFS propagate `power` from 15 down to 2 across static wire edges.
-        for p in (2usize..=15).rev() {
-            let next_p = (p - 1) as u8;
-            let mut idx = 0usize;
-            while idx < buckets[p].len() {
-                let u = buckets[p][idx] as usize;
-                idx += 1;
-                if power[u] != p as u8 {
-                    continue;
+            // 3. Write changed wire powers back into `sim.world()` and reset scratch.
+            for k in cs..ce {
+                let i = self.wire_net_cells[k] as usize;
+                let p = self.wire_power_scratch[i];
+                self.wire_power_scratch[i] = 0;
+                let w = &self.static_wires[i];
+                let want = self.wire_power_shapes[w.shape_idx as usize][p as usize];
+                if want != StateId::AIR && sim.world().get(w.pos) != want {
+                    sim.world_mut().set(w.pos, want);
+                    updated += 1;
                 }
-                let cell = &self.static_wires[u];
-                for &nb in &cell.neighbors[..cell.neighbor_len as usize] {
-                    let v = nb as usize;
-                    if power[v] < next_p {
-                        power[v] = next_p;
-                        buckets[next_p as usize].push(v as u32);
-                    }
-                }
-            }
-        }
-
-        // 3. Write changed wire powers back into `sim.world()`.
-        let mut updated = 0usize;
-        for (i, w) in self.static_wires.iter().enumerate() {
-            let want = self.wire_power_shapes[w.shape_idx as usize][power[i] as usize];
-            if want != StateId::AIR && sim.world().get(w.pos) != want {
-                sim.world_mut().set(w.pos, want);
-                updated += 1;
             }
         }
         updated
@@ -1638,13 +1747,26 @@ fn collect_static_out_targets(
     targets
 }
 
+struct StaticWireSyncTable {
+    cells: Vec<StaticWireCell>,
+    shapes: Vec<[StateId; 16]>,
+    net_offsets: Vec<u32>,
+    net_cells: Vec<u32>,
+    node_wire_offsets: Vec<u32>,
+    node_wire_nets: Vec<u32>,
+    dyn_watch_wire_offsets: Vec<u32>,
+    dyn_watch_wire_nets: Vec<u32>,
+    tap_chain_wire_nets: Vec<(u32, u32)>,
+}
+
 fn build_static_wire_sync_table(
     sim: &Simulation,
     wire_positions: &FxHashSet<Pos>,
     dyn_cells: &FxHashSet<Pos>,
     luts: &DynEmitLuts,
-) -> (Vec<StaticWireCell>, Vec<[StateId; 16]>) {
-    let bounds = sim.world().bounds();
+    graph: &TickGraph,
+    dyn_watches: &[DynWatch],
+) -> StaticWireSyncTable {
     let mut static_wire_list: Vec<Pos> = wire_positions
         .iter()
         .copied()
@@ -1659,14 +1781,17 @@ fn build_static_wire_sync_table(
 
     let mut shape_map: FxHashMap<String, u16> = FxHashMap::with_hasher(FxBuildHasher);
     let mut wire_power_shapes: Vec<[StateId; 16]> = Vec::new();
-    let mut cells = Vec::with_capacity(static_wire_list.len());
+    let n_wires = static_wire_list.len();
+    let mut cells = Vec::with_capacity(n_wires);
+    let mut undir_adj: Vec<Vec<u32>> = vec![Vec::new(); n_wires];
 
     let is_solid_at = |p: Pos| -> bool {
         let raw = sim.world().get(p).raw() as usize;
         raw < luts.is_solid.len() && luts.is_solid[raw]
     };
 
-    for &pos in &static_wire_list {
+    for (u_idx, &pos) in static_wire_list.iter().enumerate() {
+        let u = u_idx as u32;
         let sid = sim.world().get(pos);
         let desc_str = sim.registry().descriptor(sid).unwrap_or("");
         let desc = Descriptor::parse(desc_str);
@@ -1685,12 +1810,10 @@ fn build_static_wire_sync_table(
             si
         };
 
-        // Forward edges `u -> v` matching vanilla `RedStoneWireBlock` (the exact transpose
-        // of `Extractor::dust_idx` backward pull edges):
+        // Forward edges `u -> v` matching vanilla `RedStoneWireBlock`:
         //   - flat: `pos -> adj`
-        //   - step UP: `pos -> adj.offset(Up)` when `!is_solid(pos.offset(Up))` (even onto glass/slab!)
+        //   - step UP: `pos -> adj.offset(Up)` when `!is_solid(pos.offset(Up))`
         //   - step DOWN: `pos -> adj.offset(Down)` ONLY when `!is_solid(adj)` AND `is_solid(pos.offset(Down))`
-        //     (glass/top-slab one-way diodes block downward signal because `!is_solid(pos.offset(Down))`!)
         let mut neighbors = [0u32; 8];
         let mut neighbor_len = 0u8;
         let covered = is_solid_at(pos.offset(Dir::Up));
@@ -1701,31 +1824,147 @@ fn build_static_wire_sync_table(
             if let Some(&ni) = pos_to_idx.get(&adj) {
                 neighbors[neighbor_len as usize] = ni;
                 neighbor_len += 1;
+                undir_adj[u_idx].push(ni);
+                undir_adj[ni as usize].push(u);
             }
             if !covered {
                 if let Some(&ni) = pos_to_idx.get(&adj.offset(Dir::Up)) {
                     neighbors[neighbor_len as usize] = ni;
                     neighbor_len += 1;
+                    undir_adj[u_idx].push(ni);
+                    undir_adj[ni as usize].push(u);
                 }
             }
             if !adj_solid && floor_solid {
                 if let Some(&ni) = pos_to_idx.get(&adj.offset(Dir::Down)) {
                     neighbors[neighbor_len as usize] = ni;
                     neighbor_len += 1;
+                    undir_adj[u_idx].push(ni);
+                    undir_adj[ni as usize].push(u);
                 }
             }
         }
 
         cells.push(StaticWireCell {
             pos,
-            flat_idx: flat_index_of(bounds, pos).unwrap_or(u32::MAX),
             shape_idx,
             neighbors,
             neighbor_len,
         });
     }
 
-    (cells, wire_power_shapes)
+    // Partition static wire cells into undirected connected components (`wire_nets`).
+    let mut cell_net = vec![u32::MAX; n_wires];
+    let mut net_offsets = Vec::new();
+    let mut net_cells = Vec::with_capacity(n_wires);
+    let mut bfs_q = VecDeque::new();
+    for start in 0..n_wires {
+        if cell_net[start] != u32::MAX {
+            continue;
+        }
+        let net_id = net_offsets.len() as u32;
+        net_offsets.push(net_cells.len() as u32);
+        cell_net[start] = net_id;
+        bfs_q.push_back(start as u32);
+        while let Some(u) = bfs_q.pop_front() {
+            net_cells.push(u);
+            for &v in &undir_adj[u as usize] {
+                if cell_net[v as usize] == u32::MAX {
+                    cell_net[v as usize] = net_id;
+                    bfs_q.push_back(v);
+                }
+            }
+        }
+    }
+    net_offsets.push(net_cells.len() as u32);
+
+    // Build reverse CSR maps:
+    //   - `static_node_id -> wire nets` driven directly or through a solid block
+    //     (maps CSE aliases -> canonical `node_id` and `DelayTap`s -> `chain_node`).
+    //   - `dyn_watch_idx -> wire nets` potentially driven directly or through a solid block.
+    let n_nodes = graph.node_count();
+    let mut node_lists: Vec<Vec<u32>> = vec![Vec::new(); n_nodes];
+    let mut watch_pos_to_idx: FxHashMap<Pos, u32> = FxHashMap::with_hasher(FxBuildHasher);
+    for (wi, w) in dyn_watches.iter().enumerate() {
+        watch_pos_to_idx.insert(w.pos, wi as u32);
+    }
+    let mut watch_lists: Vec<Vec<u32>> = vec![Vec::new(); dyn_watches.len()];
+    let mut tap_chain_wire_nets: Vec<(u32, u32)> = Vec::new();
+
+    let mut register_driver = |src: Pos, net_id: u32| {
+        if let Some(gref) = graph.topo.pos_to_gate.get(&src).copied() {
+            let nid_opt = match gref {
+                crate::tick_graph::GateRef::Active(id) => Some(id),
+                crate::tick_graph::GateRef::DelayTap { chain_node, .. } => {
+                    tap_chain_wire_nets.push((chain_node, net_id));
+                    Some(chain_node)
+                }
+                crate::tick_graph::GateRef::Constant(_) => None,
+            };
+            if let Some(nid) = nid_opt {
+                let list = &mut node_lists[nid as usize];
+                if list.last().copied() != Some(net_id) {
+                    list.push(net_id);
+                }
+            }
+        }
+        if let Some(&widx) = watch_pos_to_idx.get(&src) {
+            let list = &mut watch_lists[widx as usize];
+            if list.last().copied() != Some(net_id) {
+                list.push(net_id);
+            }
+        }
+    };
+
+    for (i, w) in cells.iter().enumerate() {
+        let net_id = cell_net[i];
+        for &d in &ALL_DIRS {
+            let nb = w.pos.offset(d);
+            let nb_sid = sim.world().get(nb);
+            let raw = nb_sid.raw() as usize;
+            if raw == 0 || (raw < luts.is_wire.len() && luts.is_wire[raw]) {
+                continue;
+            }
+            register_driver(nb, net_id);
+            if raw < luts.is_solid.len() && luts.is_solid[raw] {
+                for &d2 in &ALL_DIRS {
+                    let s = nb.offset(d2);
+                    if s != w.pos && sim.world().get(s) != StateId::AIR {
+                        register_driver(s, net_id);
+                    }
+                }
+            }
+        }
+    }
+
+    let flatten_csr = |mut lists: Vec<Vec<u32>>| -> (Vec<u32>, Vec<u32>) {
+        let mut offsets = Vec::with_capacity(lists.len() + 1);
+        let mut flat = Vec::new();
+        for list in &mut lists {
+            offsets.push(flat.len() as u32);
+            list.sort_unstable();
+            list.dedup();
+            flat.extend_from_slice(list);
+        }
+        offsets.push(flat.len() as u32);
+        (offsets, flat)
+    };
+    let (node_wire_offsets, node_wire_nets) = flatten_csr(node_lists);
+    let (dyn_watch_wire_offsets, dyn_watch_wire_nets) = flatten_csr(watch_lists);
+    tap_chain_wire_nets.sort_unstable();
+    tap_chain_wire_nets.dedup();
+
+    StaticWireSyncTable {
+        cells,
+        shapes: wire_power_shapes,
+        net_offsets,
+        net_cells,
+        node_wire_offsets,
+        node_wire_nets,
+        dyn_watch_wire_offsets,
+        dyn_watch_wire_nets,
+        tap_chain_wire_nets,
+    }
 }
 
 fn resolve_off_on_states(
@@ -2435,5 +2674,111 @@ mod tests {
         vanilla.run(ran);
         hyb.sync_to_sim(&mut hsim);
         assert_world_exact(&vanilla, &hsim, ran, "quiescent-fast-path");
+    }
+
+    /// Regression test for Bycl-style mega-CPUs:
+    /// - Static ROM barrels filled with `snowball`s (stack size 16) MUST NOT cause
+    ///   `has_projectiles` to flip true when zero dispensers exist, so passive
+    ///   `target[power=0]` blocks stay static.
+    /// - One unrelated `dropper` stays isolated in `dyn_cells` with zero blowout.
+    /// - Untouched stale schematic wires stay untouched (`sync_static_wires_to_sim`
+    ///   only refreshes dirty wire nets), while intermediate `DelayTap` wires sync
+    ///   accurately tick-by-tick.
+    #[test]
+    fn hybrid_snowball_rom_barrel_keeps_target_static_and_preserves_stale_wires() {
+        let build = || {
+            init_sim(Bounds::new(Pos::new(-2, -1, -2), Pos::new(26, 5, 10)), |sim| {
+                let stone = sim.registry_mut().intern("minecraft:stone").unwrap();
+                let barrel = sim
+                    .registry_mut()
+                    .intern("minecraft:barrel[facing=up,open=false]")
+                    .unwrap();
+                let target = sim
+                    .registry_mut()
+                    .intern("minecraft:target[power=0]")
+                    .unwrap();
+                let dropper = sim
+                    .registry_mut()
+                    .intern("minecraft:dropper[facing=west,triggered=false]")
+                    .unwrap();
+                let lever = sim
+                    .registry_mut()
+                    .intern("minecraft:lever[face=floor,facing=east,powered=false]")
+                    .unwrap();
+                let rep = sim
+                    .registry_mut()
+                    .intern("minecraft:repeater[delay=1,facing=west,locked=false,powered=false]")
+                    .unwrap();
+                let wire = sim
+                    .registry_mut()
+                    .intern("minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]")
+                    .unwrap();
+                let rb = sim
+                    .registry_mut()
+                    .intern("minecraft:redstone_block")
+                    .unwrap();
+
+                for x in 0..=22 {
+                    for z in 0..=8 {
+                        sim.world_mut().set(Pos::new(x, 0, z), stone);
+                    }
+                }
+                // Static ROM barrel holding snowballs (NOT a dispenser!) + passive target block.
+                sim.world_mut().set(Pos::new(2, 1, 6), barrel);
+                sim.set_inventory(
+                    Pos::new(2, 1, 6),
+                    Inventory {
+                        slots: 27,
+                        stacks: vec![ItemStack {
+                            slot: 0,
+                            id: "minecraft:snowball".into(),
+                            count: 16,
+                            contents: None,
+                        }],
+                        blocked_slots: 0,
+                    },
+                );
+                sim.world_mut().set(Pos::new(4, 1, 6), target);
+                // Isolated dynamic dropper far from the logic chain.
+                sim.world_mut().set(Pos::new(20, 2, 7), dropper);
+                // Deliberately stale untouched wire adjacent to a redstone_block (power=0).
+                sim.world_mut().set(Pos::new(10, 1, 7), rb);
+                sim.world_mut().set(Pos::new(11, 1, 7), wire);
+
+                // Active chain: lever -> 6 repeaters (forms a DelayChain) -> wire tap -> 6 repeaters.
+                // Plus a wire directly fed by an intermediate repeater inside the first chain!
+                sim.world_mut().set(Pos::new(1, 1, 2), lever);
+                for x in 2..=12 {
+                    sim.world_mut().set(Pos::new(x, 1, 2), rep);
+                }
+                // Wire tapping off the 3rd repeater output side (x=4 -> z=3) so mid-chain sync is checked.
+                sim.world_mut().set(Pos::new(4, 1, 3), wire);
+                sim.world_mut().set(Pos::new(5, 1, 3), wire);
+            })
+        };
+
+        let mut vanilla = build();
+        let mut hsim = build();
+        let mut hyb = HybridTickGraph::compile(&hsim, 4096).expect("compile snowball ROM hybrid");
+        assert!(!hyb.is_dynamic(Pos::new(4, 1, 6)), "target[power=0] must stay static without dispensers");
+        assert!(hyb.is_dynamic(Pos::new(20, 2, 7)), "dropper must stay dynamic");
+
+        vanilla.use_block(Pos::new(1, 1, 2));
+        hyb.use_block(&mut hsim, Pos::new(1, 1, 2));
+        hyb.sync_to_sim(&mut hsim);
+        for t in 1..=35 {
+            vanilla.step();
+            let out = hyb.run_sim(&mut hsim, 1, false);
+            assert!(!matches!(out, HybridStepOutcome::Bailed(_)));
+            hyb.sync_to_sim(&mut hsim);
+            assert_world_exact(&vanilla, &hsim, t, "snowball-rom-and-stale-wire");
+        }
+        // Stale wire at (11,1,7) must have remained power=0 just like Dynamic Simulation!
+        assert!(
+            hsim.registry()
+                .descriptor(hsim.world().get(Pos::new(11, 1, 7)))
+                .unwrap()
+                .contains("power=0")
+        );
     }
 }

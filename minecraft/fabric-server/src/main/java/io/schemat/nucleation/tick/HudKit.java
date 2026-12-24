@@ -45,6 +45,31 @@ public final class HudKit {
     public static final int MUTED_GOLD = 0xB8913A;
     public static final int SHADOW_DARK = 0xB0040810;
 
+    /** Smooth 0..15 redstone signal strength RGB palette (dim slate -> crimson -> amber -> gold -> emerald 15). */
+    private static final int[] SIGNAL_RGB = {
+            0x5C6B7A, // 0  OFF
+            0xB83B3B, // 1
+            0xCC413B, // 2
+            0xDF493B, // 3
+            0xF2533B, // 4
+            0xFF6438, // 5
+            0xFF7A33, // 6
+            0xFF912E, // 7
+            0xFFA829, // 8
+            0xFFBD29, // 9
+            0xFFD030, // 10
+            0xFFE13D, // 11
+            0xFFF054, // 12
+            0xD4FF5C, // 13
+            0x99FF66, // 14
+            0x4DFF7E, // 15 FULL
+    };
+
+    /** Returns crisp RGB color for a 0..15 redstone signal power level. */
+    public static int signalRgb(int power) {
+        return SIGNAL_RGB[Math.max(0, Math.min(15, power))];
+    }
+
     private static final int PILL_PAD_LEFT = 5;
     private static final int PILL_PAD_RIGHT = 5;
     private static final int PILL_GAP = 4;
@@ -78,9 +103,12 @@ public final class HudKit {
         MutableComponent plain = Component.empty();
         Component glassSep = Component.literal("\n\n");
         Component plainSep = Component.literal("\n");
-        for (int i = 0; i < rows.size(); i++) {
-            Layered3d row = rows.get(i);
-            if (i > 0) {
+        int appended = 0;
+        for (Layered3d row : rows) {
+            if (row == null || (row.bg().getString().isEmpty() && row.fg().getString().isEmpty() && row.plain().getString().isEmpty())) {
+                continue;
+            }
+            if (appended > 0) {
                 bg.append(glassSep);
                 rim.append(glassSep);
                 fg.append(glassSep);
@@ -90,6 +118,7 @@ public final class HudKit {
             rim.append(row.rim());
             fg.append(row.fg());
             plain.append(row.plain());
+            appended++;
         }
         return new Layered3d(bg, rim, fg, plain);
     }
@@ -199,7 +228,7 @@ public final class HudKit {
         @Override
         public void appendPlain(MutableComponent out) {
             if (plainFallback != null && !plainFallback.isEmpty()) {
-                out.append(Component.literal(plainFallback + " ")
+                out.append(Component.literal(plainFallback)
                         .withStyle(Style.EMPTY.withColor(TextColor.fromRgb(rgb))));
             }
         }
@@ -247,17 +276,19 @@ public final class HudKit {
     private record BarsPart(int[] levels, int[] rgbs, String plainFallback) implements Part {
         @Override
         public int widthPx() {
+            int n = Math.min(levels.length, rgbs.length);
             // Trailing 1px space of last bar sits neatly inside right padding
-            return Math.max(0, levels.length * NucleationHudAssets.BAR_ADVANCE - 1);
+            return Math.max(0, n * NucleationHudAssets.BAR_ADVANCE - 1);
         }
 
         @Override
         public void appendGlass(MutableComponent out) {
-            for (int i = 0; i < levels.length; i++) {
+            int n = Math.min(levels.length, rgbs.length);
+            for (int i = 0; i < n; i++) {
                 out.append(Component.literal(NucleationHudAssets.barGlyph(levels[i]))
                         .withStyle(graphic(rgbs[i])));
             }
-            if (levels.length > 0) {
+            if (n > 0) {
                 // Reclaim trailing 1px glyph kerning so right margin stays symmetric
                 out.append(Component.literal(NucleationHudAssets.shift(-1)).withStyle(HUD_RAW));
             }
@@ -266,8 +297,9 @@ public final class HudKit {
         @Override
         public void appendPlain(MutableComponent out) {
             if (plainFallback != null && !plainFallback.isEmpty()) {
+                int n = Math.min(levels.length, rgbs.length);
                 out.append(Component.literal(plainFallback)
-                        .withStyle(Style.EMPTY.withColor(TextColor.fromRgb(rgbs.length > 0 ? rgbs[rgbs.length - 1] : CYAN))));
+                        .withStyle(Style.EMPTY.withColor(TextColor.fromRgb(n > 0 ? rgbs[n - 1] : CYAN))));
             }
         }
     }
@@ -318,6 +350,11 @@ public final class HudKit {
                 parts.add(new GapPart(px));
             }
             return this;
+        }
+
+        /** Subtle inline divider dot inside a single pill (keeps compact HUDs sleek). */
+        public Pill sep() {
+            return gap(4).text("·", SLATE, false).gap(4);
         }
 
         /** Appends a compact multi-bar graph (oscilloscope, live probe signals, progress gauge, or timeline). */

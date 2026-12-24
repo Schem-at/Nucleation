@@ -1289,11 +1289,98 @@ impl TickGraph {
     /// circuit so viewers (e.g. Nucleation Studio / MCP `take_delta`) reflect
     /// `TickGraph` fast-forwarded states in O(changed_gates).
     pub fn sync_to_sim(&self, sim: &mut Simulation) -> usize {
+        // Precompute a tiny per-StateId bitmask LUT (~500 states, < 0.01ms) so unchanged
+        // gates across 100k+ node mega-CPUs take 1 array load + 1 compare instead of
+        // heap-allocating `String` and running `Descriptor::parse` on every gate.
+        const LUT_OUT_TRUE: u8 = 1 << 0;
+        const LUT_LOCK_TRUE: u8 = 1 << 1;
+        let reg = sim.registry();
+        let mut state_lut = vec![0u8; reg.len()];
+        for (raw, slot) in state_lut.iter_mut().enumerate().skip(1) {
+            let Some(desc) = reg.descriptor(StateId(raw as u16)) else {
+                continue;
+            };
+            let mut flags = 0u8;
+            if desc.contains("powered=true") || desc.contains("lit=true") {
+                flags |= LUT_OUT_TRUE;
+            }
+            if desc.contains("locked=true") || desc.contains("open=true") {
+                flags |= LUT_LOCK_TRUE;
+            }
+            *slot = flags;
+        }
+        let lut_len = state_lut.len();
+
         let mut updated = 0usize;
         let sync_one = |sim: &mut Simulation, pos: Pos, kind: TickNodeKind, st: u8| -> usize {
             let out = st & 15;
             let locked = (st >> 4) & 1 != 0;
             let sid = sim.world().get(pos);
+            let raw = sid.raw() as usize;
+            if raw < lut_len {
+                let flags = state_lut[raw];
+                let want_out = out > 0;
+                match kind {
+                    TickNodeKind::Repeater { .. }
+                    | TickNodeKind::DelayChain {
+                        tail_is_torch: false,
+                        ..
+                    } => {
+                        if ((flags & LUT_OUT_TRUE) != 0) == want_out
+                            && ((flags & LUT_LOCK_TRUE) != 0) == locked
+                        {
+                            return 0;
+                        }
+                    }
+                    TickNodeKind::Comparator { .. } => {
+                        if ((flags & LUT_OUT_TRUE) != 0) == want_out {
+                            let prev_out =
+                                sim.comparator_outputs().get(&pos).copied().unwrap_or(0);
+                            if prev_out == out {
+                                return 0;
+                            }
+                            sim.set_comparator_output(pos, out);
+                            return 1;
+                        }
+                    }
+                    TickNodeKind::Torch
+                    | TickNodeKind::Lamp
+                    | TickNodeKind::DelayChain {
+                        tail_is_torch: true,
+                        ..
+                    }
+                    | TickNodeKind::Lever
+                    | TickNodeKind::Button { .. }
+                    | TickNodeKind::NoteBlock
+                    | TickNodeKind::Observer => {
+                        if ((flags & LUT_OUT_TRUE) != 0) == want_out {
+                            return 0;
+                        }
+                    }
+                    TickNodeKind::CopperBulb => {
+                        // For CopperBulb, `powered` is stored in bit 4 (`locked`) and `lit` in bits 0..4.
+                        let (cur_lit, cur_pow) = sim
+                            .registry()
+                            .descriptor(sid)
+                            .map_or((false, false), |d| {
+                                (d.contains("lit=true"), d.contains("powered=true"))
+                            });
+                        if cur_lit == want_out && cur_pow == locked {
+                            return 0;
+                        }
+                    }
+                    TickNodeKind::Trapdoor => {
+                        if ((flags & LUT_OUT_TRUE) != 0) == want_out
+                            && ((flags & LUT_LOCK_TRUE) != 0) == locked
+                        {
+                            return 0;
+                        }
+                    }
+                    TickNodeKind::WireProbe | TickNodeKind::Wall { .. } => {
+                        return 0;
+                    }
+                }
+            }
             let Some(cur_desc_str) = sim.registry().descriptor(sid).map(str::to_owned) else {
                 return 0;
             };
@@ -2957,14 +3044,25 @@ impl<'a> DynProbeCtx<'a> {
                             return true;
                         }
                         let on_sid = self.luts.on_variant[raw];
-                        self.probe_world.set(src, on_sid);
+                        let c = Pos::new(2, 2, 2);
+                        let sim_w = self.sim.world();
+                        for dy in -1..=1 {
+                            for dz in -1..=1 {
+                                for dx in -1..=1 {
+                                    self.probe_world.set(
+                                        Pos::new(2 + dx, 2 + dy, 2 + dz),
+                                        sim_w.get(Pos::new(src.x + dx, src.y + dy, src.z + dz)),
+                                    );
+                                }
+                            }
+                        }
+                        self.probe_world.set(c, on_sid);
                         let sig = self.luts.rules.signal_strength(
                             &self.probe_world,
                             &self.empty_outs,
-                            src,
+                            c,
                             d,
                         );
-                        self.probe_world.set(src, sid);
                         sig > 0
                     }
                 };
@@ -4090,7 +4188,7 @@ fn extract_tick_graph_with_exclusions(
         excluded,
         wide_halo,
         luts,
-        probe_world: sim.world().clone(),
+        probe_world: World::new(mc_tick::Bounds::new(Pos::new(0, 0, 0), Pos::new(4, 4, 4))),
         empty_outs: ComparatorOutputs::default(),
         base_raw_id: static_raw_count as u32,
         port_map: FxHashMap::with_hasher(FxBuildHasher),

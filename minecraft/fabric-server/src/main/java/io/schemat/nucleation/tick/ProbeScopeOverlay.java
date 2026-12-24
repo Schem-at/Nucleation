@@ -69,6 +69,15 @@ final class ProbeScopeOverlay {
         return TextColor.fromRgb(channelColorRgb(channelId));
     }
 
+    /** Crisp 0..15 redstone signal strength RGB (dim slate -> crimson -> amber -> gold -> emerald 15). */
+    static int signalColorRgb(int power) {
+        return HudKit.signalRgb(power);
+    }
+
+    static TextColor signalTextColor(int power) {
+        return TextColor.fromRgb(signalColorRgb(power));
+    }
+
     static int findRisingEdgeCol(int[] packed, int sampleBase, int minCol) {
         return ProbeScopeModel.findRisingEdgeCol(packed, sampleBase, minCol);
     }
@@ -276,14 +285,23 @@ final class ProbeScopeOverlay {
     public void hideScope(ServerLevel level) {
         this.scopeVisible = false;
         destroyScopeEntities(level);
+        if (pins.isEmpty()) {
+            shaderViewers.clear();
+            textViewers.clear();
+        }
     }
 
     public void clearPinsOnly(ServerLevel level) {
         destroyAllPins(level);
         lastPanelHash = Long.MIN_VALUE;
+        if (!scopeVisible) {
+            shaderViewers.clear();
+            textViewers.clear();
+        }
     }
 
     public void destroy(ServerLevel level) {
+        this.scopeVisible = false;
         destroyScopeEntities(level);
         destroyAllPins(level);
         shaderViewers.clear();
@@ -443,38 +461,49 @@ final class ProbeScopeOverlay {
                 pin.lastBadgeCur = cur;
                 pin.lastBadgeLabel = label;
                 pin.lastBadgeBrkState = brkState;
-                // Keep all micro-tags clean & depth-occluded; the 3D GLSL shader reticle carries the visual highlight
-                pin.badge.setFlags(Display.TextDisplay.FLAG_SHADOW);
-                pin.badge.setBackgroundColor(0xA4070C14);
+                // Normal & armed tags stay depth-occluded; triggered breakpoint HIT peeks through so it's unmistakable
+                pin.badge.setFlags(brkState == 2
+                        ? (byte) (Display.TextDisplay.FLAG_SHADOW | Display.TextDisplay.FLAG_SEE_THROUGH)
+                        : Display.TextDisplay.FLAG_SHADOW);
+                pin.badge.setBackgroundColor(switch (brkState) {
+                    case 2 -> 0xCC24080C;
+                    case 1 -> 0xB8181206;
+                    default -> 0xA4070C14;
+                });
 
                 TextColor tc = channelTextColor(chId);
+                TextColor sigCol = signalTextColor(cur);
+                boolean showLabel = !label.isEmpty() && !label.equalsIgnoreCase("CH" + chId);
+                String shortLabel = showLabel ? ProbeScopeModel.truncate(label, 8) : "";
+
                 MutableComponent badgeText = Component.empty();
                 if (brkState == 2) {
-                    badgeText.append(Component.literal("HIT ").withStyle(ChatFormatting.RED, ChatFormatting.BOLD))
-                            .append(Component.literal(String.valueOf(chId)).withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD));
-                    if (!label.isEmpty() && !label.equalsIgnoreCase("CH" + chId)) {
-                        badgeText.append(Component.literal(" " + ProbeScopeModel.truncate(label, 9))
-                                .withStyle(ChatFormatting.WHITE));
+                    badgeText.append(Component.literal("🎯 HIT ").withStyle(ChatFormatting.RED, ChatFormatting.BOLD))
+                            .append(Component.literal("CH" + chId).withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD));
+                    if (showLabel) {
+                        badgeText.append(Component.literal(" " + shortLabel).withStyle(ChatFormatting.WHITE));
                     }
-                    badgeText.append(Component.literal(" · " + cur).withStyle(ChatFormatting.YELLOW, ChatFormatting.BOLD));
+                    badgeText.append(Component.literal(" · ").withStyle(ChatFormatting.DARK_GRAY))
+                            .append(Component.literal(String.valueOf(cur))
+                                    .withStyle(s -> s.withColor(sigCol).withBold(true)));
                 } else if (brkState == 1) {
-                    badgeText.append(Component.literal("BRK ").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD))
+                    badgeText.append(Component.literal("🎯 ").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD))
                             .append(Component.literal(String.valueOf(chId)).withStyle(s -> s.withColor(tc).withBold(true)));
-                    if (!label.isEmpty() && !label.equalsIgnoreCase("CH" + chId)) {
-                        badgeText.append(Component.literal(" " + ProbeScopeModel.truncate(label, 9))
-                                .withStyle(ChatFormatting.GRAY));
+                    if (showLabel) {
+                        badgeText.append(Component.literal(" " + shortLabel).withStyle(ChatFormatting.GRAY));
                     }
-                    badgeText.append(Component.literal(" · " + cur)
-                            .withStyle(cur > 0 ? ChatFormatting.WHITE : ChatFormatting.DARK_GRAY, ChatFormatting.BOLD));
+                    badgeText.append(Component.literal(" · ").withStyle(ChatFormatting.DARK_GRAY))
+                            .append(Component.literal(String.valueOf(cur))
+                                    .withStyle(s -> s.withColor(sigCol).withBold(true)));
                 } else {
-                    badgeText.append(Component.literal("● " + chId)
+                    badgeText.append(Component.literal("●" + chId)
                             .withStyle(s -> s.withColor(tc).withBold(true)));
-                    if (!label.isEmpty() && !label.equalsIgnoreCase("CH" + chId)) {
-                        badgeText.append(Component.literal(" " + ProbeScopeModel.truncate(label, 9))
-                                .withStyle(ChatFormatting.GRAY));
+                    if (showLabel) {
+                        badgeText.append(Component.literal(" " + shortLabel).withStyle(ChatFormatting.GRAY));
                     }
-                    badgeText.append(Component.literal(" " + cur)
-                            .withStyle(cur > 0 ? ChatFormatting.WHITE : ChatFormatting.DARK_GRAY, ChatFormatting.BOLD));
+                    badgeText.append(Component.literal(" · ").withStyle(ChatFormatting.DARK_GRAY))
+                            .append(Component.literal(String.valueOf(cur))
+                                    .withStyle(s -> s.withColor(sigCol).withBold(true)));
                 }
                 pin.badge.setText(badgeText);
                 if (!pinNew) {
@@ -484,7 +513,9 @@ final class ProbeScopeOverlay {
         }
 
         // 4. Unified billboard Logic Analyzer panel (only sends 1 packet when samples/trigger/breakpoint change).
-        if (scopeVisible && scopePos != null) {
+        if (!scopeVisible && scopePanel != null) {
+            destroyScopeEntities(level);
+        } else if (scopeVisible && scopePos != null) {
             boolean panelNew = false;
             if (scopePanel == null) {
                 scopePanel = createScopePanel(level);
@@ -543,9 +574,12 @@ final class ProbeScopeOverlay {
     private Component buildLogicAnalyzerPanel(int[] packed, String regionName) {
         ProbeScopeModel.FrameSnapshot frame = ProbeScopeModel.decode(packed);
         String badge = frame.modeBadge(breakpointChannel, breakpointArmed, breakpointMode, breakpointThreshold);
-        ChatFormatting badgeCol = (breakpointChannel > 0 && (breakpointArmed || frame.frozen()))
-                ? ChatFormatting.GOLD
-                : (frame.frozen() ? ChatFormatting.YELLOW : (frame.triggerChannel() > 0 ? ChatFormatting.GREEN : ChatFormatting.AQUA));
+        ChatFormatting badgeCol = (breakpointChannel > 0 && breakpointHit && !breakpointArmed)
+                ? ChatFormatting.RED
+                : (breakpointChannel > 0 && (breakpointArmed || frame.frozen()))
+                        ? ChatFormatting.GOLD
+                        : (frame.frozen() ? ChatFormatting.YELLOW
+                                : (frame.triggerChannel() > 0 ? ChatFormatting.GREEN : ChatFormatting.AQUA));
 
         MutableComponent out = Component.literal("⚡ ").withStyle(ChatFormatting.AQUA, ChatFormatting.BOLD)
                 .append(Component.literal(regionName).withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
@@ -554,23 +588,28 @@ final class ProbeScopeOverlay {
 
         if (frame.count() <= 0) {
             out.append(Component.literal("\nNo probes attached yet").withStyle(ChatFormatting.GRAY))
-                    .append(Component.literal("\nRight-click blocks with Probe Wand or run /nuc probe")
+                    .append(Component.literal("\nAim at a block & run /nuc probe  ·  or use Probe Wand")
                             .withStyle(ChatFormatting.DARK_GRAY));
             return out;
         }
 
         for (ProbeScopeModel.ChannelSnapshot ch : frame.channels()) {
             TextColor tc = channelTextColor(ch.channelId());
+            TextColor sigCol = signalTextColor(ch.current());
             String label = ProbeScopeModel.truncate(getLabel(ch.channelId()), 8);
-            boolean isBrk = breakpointChannel == ch.channelId() && (breakpointArmed || breakpointHit);
+            boolean isBrkHit = breakpointChannel == ch.channelId() && breakpointHit && !breakpointArmed;
+            boolean isBrkArmed = breakpointChannel == ch.channelId() && breakpointArmed;
 
             out.append(Component.literal("\n"))
-                    .append(Component.literal(isBrk ? "🎯 " : "● ")
-                            .withStyle(s -> s.withColor(isBrk ? TextColor.fromLegacyFormat(ChatFormatting.GOLD) : tc).withBold(true)))
+                    .append(Component.literal((isBrkHit || isBrkArmed) ? "🎯 " : "● ")
+                            .withStyle(s -> s.withColor(
+                                    isBrkHit ? TextColor.fromLegacyFormat(ChatFormatting.RED)
+                                            : (isBrkArmed ? TextColor.fromLegacyFormat(ChatFormatting.GOLD) : tc))
+                                    .withBold(true)))
                     .append(Component.literal(String.format(Locale.ROOT, "%-2d %-8s ", ch.channelId(), label))
-                            .withStyle(ChatFormatting.WHITE))
+                            .withStyle(isBrkHit ? ChatFormatting.YELLOW : ChatFormatting.WHITE))
                     .append(Component.literal(String.format(Locale.ROOT, "%2d ", ch.current()))
-                            .withStyle(ch.current() > 0 ? ChatFormatting.GREEN : ChatFormatting.DARK_GRAY, ChatFormatting.BOLD));
+                            .withStyle(s -> s.withColor(sigCol).withBold(true)));
 
             // 32-column high-contrast view of the full 64-tick capture (dim baseline, bright active pulses, gold trigger cursor)
             List<ProbeScopeModel.WaveRun> runs = ProbeScopeModel.buildWaveRuns(
@@ -596,7 +635,7 @@ final class ProbeScopeOverlay {
                     .append(Component.literal(ch.metricLabel()).withStyle(ChatFormatting.GRAY));
         }
 
-        out.append(Component.literal("\n64t window (2t/col) · /nuc scope arm | live | export · /nuc break")
+        out.append(Component.literal("\n64t (2t/col) · /nuc debug · /nuc scope arm|live|export · /nuc break")
                 .withStyle(ChatFormatting.DARK_GRAY));
         return out;
     }
@@ -735,11 +774,26 @@ final class ProbeScopeOverlay {
     }
 
     private void sendRemoveToAll(ServerLevel level, List<Integer> entityIds) {
+        if (level == null || entityIds.isEmpty()) {
+            return;
+        }
         int[] arr = toIntArray(entityIds);
         ClientboundRemoveEntitiesPacket pkt = new ClientboundRemoveEntitiesPacket(arr);
-        for (ServerPlayer p : level.players()) {
-            if (textViewers.contains(p.getUUID()) || shaderViewers.contains(p.getUUID())) {
-                p.connection.send(pkt);
+        Set<UUID> notified = new HashSet<>(textViewers.size() + shaderViewers.size());
+        for (UUID id : textViewers) {
+            if (notified.add(id)) {
+                ServerPlayer p = level.getServer().getPlayerList().getPlayer(id);
+                if (p != null) {
+                    p.connection.send(pkt);
+                }
+            }
+        }
+        for (UUID id : shaderViewers) {
+            if (notified.add(id)) {
+                ServerPlayer p = level.getServer().getPlayerList().getPlayer(id);
+                if (p != null) {
+                    p.connection.send(pkt);
+                }
             }
         }
     }

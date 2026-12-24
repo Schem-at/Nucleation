@@ -30,7 +30,7 @@ public final class NucleationFabricUpdater {
         return FabricLoader.getInstance()
                 .getModContainer(NucleationTickMod.MOD_ID)
                 .map(c -> c.getMetadata().getVersion().getFriendlyString())
-                .orElse("0.24.0");
+                .orElse("0.25.0");
     }
 
     public static String resolveToken() {

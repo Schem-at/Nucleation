@@ -9,6 +9,8 @@ import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.util.Locale;
 import java.util.regex.Matcher;
@@ -25,7 +27,7 @@ public final class NucleationUpdater {
     public static final String DEFAULT_REPO = "Schem-at/Nucleation";
 
     public enum Platform {
-        FABRIC_SERVER("nucleation-tick-fabric-", "fabric.mod.json"),
+        FABRIC_SERVER("nucleation-tick-", "fabric.mod.json"),
         SPIGOT_PLUGIN("nucleation-tick-spigot-", "plugin.yml");
 
         public final String assetPrefix;
@@ -34,6 +36,26 @@ public final class NucleationUpdater {
         Platform(String assetPrefix, String requiredDescriptor) {
             this.assetPrefix = assetPrefix;
             this.requiredDescriptor = requiredDescriptor;
+        }
+
+        /**
+         * Returns {@code true} if {@code fileName} is a release/CI JAR targeting this platform.
+         * Accepts both {@code nucleation-tick-<ver>.jar} and legacy {@code nucleation-tick-fabric-<ver>.jar}
+         * for Fabric while rejecting Spigot, sources, dev, and javadoc JARs.
+         */
+        public boolean matchesAsset(String fileName) {
+            if (fileName == null || !fileName.endsWith(".jar")) {
+                return false;
+            }
+            String lower = fileName.toLowerCase(Locale.ROOT);
+            if (lower.endsWith("-sources.jar") || lower.endsWith("-dev.jar") || lower.endsWith("-javadoc.jar")) {
+                return false;
+            }
+            return switch (this) {
+                case SPIGOT_PLUGIN -> lower.startsWith("nucleation-tick-spigot-");
+                case FABRIC_SERVER -> lower.startsWith("nucleation-tick-")
+                        && !lower.startsWith("nucleation-tick-spigot-");
+            };
         }
     }
 
@@ -46,8 +68,24 @@ public final class NucleationUpdater {
             String downloadUrl,
             String pageUrl,
             long sizeBytes,
-            boolean isZipBundle
-    ) {}
+            boolean isZipBundle,
+            String checksumsUrl
+    ) {
+        public UpdateInfo(
+                String currentVersion,
+                String latestVersion,
+                boolean updateAvailable,
+                String source,
+                String assetName,
+                String downloadUrl,
+                String pageUrl,
+                long sizeBytes,
+                boolean isZipBundle
+        ) {
+            this(currentVersion, latestVersion, updateAvailable, source, assetName,
+                    downloadUrl, pageUrl, sizeBytes, isZipBundle, null);
+        }
+    }
 
     public record InstallResult(
             String installedVersion,
@@ -100,11 +138,12 @@ public final class NucleationUpdater {
         String latestVer = stripLeadingV(tagName);
 
         // Locate the exact matching asset in the "assets" array
-        AssetMatch match = findReleaseAsset(body, platform.assetPrefix);
+        AssetMatch match = findReleaseAsset(body, platform);
         if (match == null) {
             throw new IOException("Release " + tagName + " does not contain an asset matching '"
                     + platform.assetPrefix + "*.jar' (CI may still be building)");
         }
+        AssetMatch checksums = findNamedAsset(body, "SHA256SUMS.txt");
         boolean newer = isNewerVersion(currentVersion, latestVer);
         return new UpdateInfo(
                 stripLeadingV(currentVersion),
@@ -115,7 +154,8 @@ public final class NucleationUpdater {
                 match.downloadUrl,
                 htmlUrl != null ? htmlUrl : ("https://github.com/" + slug + "/releases/tag/" + tagName),
                 match.sizeBytes,
-                false
+                false,
+                checksums != null ? checksums.downloadUrl : null
         );
     }
 
@@ -208,14 +248,21 @@ public final class NucleationUpdater {
 
             String finalJarName;
             if (info.isZipBundle()) {
-                finalJarName = extractJarFromArtifactZip(tmpDownload, tmpJar, platform.assetPrefix);
+                finalJarName = extractJarFromArtifactZip(tmpDownload, tmpJar, platform);
             } else {
                 Files.move(tmpDownload, tmpJar, StandardCopyOption.REPLACE_EXISTING);
                 finalJarName = info.assetName();
             }
 
+            // Verify SHA-256 against SHA256SUMS.txt when published alongside the release!
+            boolean shaVerified = false;
+            if (!info.isZipBundle() && info.checksumsUrl() != null && !info.checksumsUrl().isBlank()) {
+                shaVerified = verifySha256FromChecksums(tmpJar, finalJarName, info.checksumsUrl(), info.currentVersion(), optionalToken);
+            }
+
             // Validate integrity BEFORE touching existing jars!
             validatePluginJar(tmpJar, platform);
+            String shaNote = shaVerified ? " (SHA-256 verified)" : "";
 
             if (platform == Platform.SPIGOT_PLUGIN) {
                 // Paper/Spigot natively hot-swaps any JAR in plugins/update/<sameName> on restart!
@@ -230,7 +277,7 @@ public final class NucleationUpdater {
                         info.latestVersion(),
                         staged,
                         true,
-                        "Staged v" + info.latestVersion() + " in plugins/update/" + targetName
+                        "Staged v" + info.latestVersion() + " in plugins/update/" + targetName + shaNote
                                 + " — restart the server to apply!"
                 );
             } else {
@@ -250,8 +297,8 @@ public final class NucleationUpdater {
                         info.latestVersion(),
                         dest,
                         false,
-                        "Installed " + finalJarName + " into mods/ — restart the server to activate v"
-                                + info.latestVersion() + "!"
+                        "Installed " + finalJarName + " into mods/" + shaNote
+                                + " — restart the server to activate v" + info.latestVersion() + "!"
                 );
             }
         } finally {
@@ -260,18 +307,83 @@ public final class NucleationUpdater {
         }
     }
 
-    private static String extractJarFromArtifactZip(Path zipPath, Path outJar, String prefix) throws IOException {
+    private static String extractJarFromArtifactZip(Path zipPath, Path outJar, Platform platform) throws IOException {
         try (ZipInputStream zis = new ZipInputStream(Files.newInputStream(zipPath))) {
             ZipEntry entry;
             while ((entry = zis.getNextEntry()) != null) {
                 String n = Path.of(entry.getName()).getFileName().toString();
-                if (!entry.isDirectory() && n.startsWith(prefix) && n.endsWith(".jar")) {
+                if (!entry.isDirectory() && platform.matchesAsset(n)) {
                     Files.copy(zis, outJar, StandardCopyOption.REPLACE_EXISTING);
                     return n;
                 }
             }
         }
-        throw new IOException("CI artifact ZIP did not contain a JAR starting with '" + prefix + "'");
+        throw new IOException("CI artifact ZIP did not contain a JAR matching '" + platform.assetPrefix + "*.jar'");
+    }
+
+    private static boolean verifySha256FromChecksums(
+            Path jarPath,
+            String assetName,
+            String checksumsUrl,
+            String currentVersion,
+            String optionalToken
+    ) throws IOException, InterruptedException {
+        HttpRequest.Builder req = HttpRequest.newBuilder(URI.create(checksumsUrl))
+                .timeout(Duration.ofSeconds(15))
+                .header("User-Agent", "Nucleation-Updater/" + currentVersion);
+        if (optionalToken != null && !optionalToken.isBlank()) {
+            req.header("Authorization", "Bearer " + optionalToken.trim());
+        }
+        HttpResponse<String> resp = HTTP.send(req.build(), HttpResponse.BodyHandlers.ofString());
+        if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+            return false;
+        }
+        String expected = null;
+        for (String rawLine : resp.body().split("\\R")) {
+            String line = rawLine.trim();
+            if (line.isEmpty() || line.startsWith("#")) continue;
+            String[] parts = line.split("\\s+", 2);
+            if (parts.length == 2 && parts[0].length() == 64) {
+                String listedName = parts[1].trim();
+                if (listedName.startsWith("*")) listedName = listedName.substring(1);
+                if (listedName.equals(assetName) || Path.of(listedName).getFileName().toString().equals(assetName)) {
+                    expected = parts[0].toLowerCase(Locale.ROOT);
+                    break;
+                }
+            }
+        }
+        if (expected == null) {
+            return false;
+        }
+        String actual = sha256Hex(jarPath);
+        if (!expected.equals(actual)) {
+            throw new IOException("SHA-256 verification failed for " + assetName
+                    + " (expected " + expected + ", got " + actual + ")");
+        }
+        return true;
+    }
+
+    private static String sha256Hex(Path file) throws IOException {
+        MessageDigest md;
+        try {
+            md = MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+            throw new IOException("SHA-256 unavailable", e);
+        }
+        byte[] buf = new byte[16_384];
+        try (InputStream in = Files.newInputStream(file)) {
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                md.update(buf, 0, n);
+            }
+        }
+        byte[] digest = md.digest();
+        StringBuilder sb = new StringBuilder(digest.length * 2);
+        for (byte b : digest) {
+            sb.append(Character.forDigit((b >>> 4) & 0xF, 16));
+            sb.append(Character.forDigit(b & 0xF, 16));
+        }
+        return sb.toString();
     }
 
     private static void validatePluginJar(Path jarPath, Platform platform) throws IOException {
@@ -337,7 +449,7 @@ public final class NucleationUpdater {
 
     private record AssetMatch(String name, String downloadUrl, long sizeBytes) {}
 
-    private static AssetMatch findReleaseAsset(String json, String prefix) {
+    private static AssetMatch findReleaseAsset(String json, Platform platform) {
         int assetsPos = json.indexOf("\"assets\"");
         if (assetsPos < 0) return null;
         String sub = json.substring(assetsPos);
@@ -352,7 +464,30 @@ public final class NucleationUpdater {
             String name = extractString(block, "name");
             String url = extractString(block, "browser_download_url");
             long size = extractLong(block, "size");
-            if (name != null && url != null && name.startsWith(prefix) && name.endsWith(".jar")) {
+            if (name != null && url != null && platform.matchesAsset(name)) {
+                return new AssetMatch(name, url, size);
+            }
+            idx = dlPos + 22;
+        }
+        return null;
+    }
+
+    private static AssetMatch findNamedAsset(String json, String exactName) {
+        int assetsPos = json.indexOf("\"assets\"");
+        if (assetsPos < 0) return null;
+        String sub = json.substring(assetsPos);
+        int idx = 0;
+        while (idx < sub.length()) {
+            int dlPos = sub.indexOf("\"browser_download_url\"", idx);
+            if (dlPos < 0) break;
+            int blockStart = Math.max(0, sub.lastIndexOf('{', dlPos));
+            int blockEnd = sub.indexOf('}', dlPos);
+            if (blockEnd < 0) blockEnd = Math.min(sub.length(), dlPos + 400);
+            String block = sub.substring(blockStart, blockEnd);
+            String name = extractString(block, "name");
+            String url = extractString(block, "browser_download_url");
+            long size = extractLong(block, "size");
+            if (name != null && url != null && name.equalsIgnoreCase(exactName)) {
                 return new AssetMatch(name, url, size);
             }
             idx = dlPos + 22;

@@ -1142,6 +1142,13 @@ impl NativeTickGraph {
     }
 
     #[inline]
+    pub(crate) fn is_chain_active(&self, chain_node: u32) -> bool {
+        let c_idx = self.host.graph.topo.hot_nodes[chain_node as usize].side_ref as usize;
+        let ch = &self.host.graph.chains[c_idx];
+        ch.head != ch.tail
+    }
+
+    #[inline]
     pub fn node_at(&self, pos: Pos) -> Option<u32> {
         self.host.graph.node_at(pos)
     }

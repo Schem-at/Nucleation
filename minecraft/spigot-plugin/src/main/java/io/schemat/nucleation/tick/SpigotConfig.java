@@ -31,8 +31,10 @@ public final class SpigotConfig {
     public final long defaultMaxWarp;
 
     public SpigotConfig(FileConfiguration cfg) {
-        this.maxRegionVolume = Math.max(1L, cfg.getLong("max-region-volume", 128_000_000L));
-        this.maxWarpTicks = Math.max(1L, cfg.getLong("max-warp-ticks", 10_000_000L));
+        long rawVol = cfg.getLong("max-region-volume", 128_000_000L);
+        this.maxRegionVolume = (rawVol < 1024L || rawVol > 256_000_000L) ? 128_000_000L : rawVol;
+        long rawWarp = cfg.getLong("max-warp-ticks", 10_000_000L);
+        this.maxWarpTicks = (rawWarp < 100L || rawWarp > 100_000_000L) ? 10_000_000L : rawWarp;
         this.defaultFlushBudgetMs = Math.max(0, cfg.getInt("default-flush-budget-ms", 12));
         this.defaultVisualMode = cfg.getString("default-visual-mode", "all");
         this.defaultShaderStyle = cfg.getString("default-shader-style", "frame");
@@ -61,8 +63,8 @@ public final class SpigotConfig {
     public int defaultVisualSkipMask() {
         return switch (defaultVisualMode == null ? "all" : defaultVisualMode.toLowerCase(Locale.ROOT)) {
             case "nodust" -> NativeTickBridge.VISUAL_PRESET_NODUST;
-            case "display" -> NativeTickBridge.VISUAL_PRESET_DISPLAY;
-            case "map" -> NativeTickBridge.VISUAL_PRESET_MAP;
+            case "display", "displays" -> NativeTickBridge.VISUAL_PRESET_DISPLAY;
+            case "map", "maps" -> NativeTickBridge.VISUAL_PRESET_MAP;
             default -> NativeTickBridge.VISUAL_PRESET_ALL;
         };
     }

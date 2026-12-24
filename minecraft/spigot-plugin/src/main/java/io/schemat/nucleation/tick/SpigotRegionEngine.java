@@ -743,7 +743,10 @@ public final class SpigotRegionEngine {
     public double getAvgFlushMs() { return avgFlushMs; }
     public double getAvgSimMs() { return avgSimMs; }
     public int getOverlappingMapCount() { return mapSyncer.getOverlappingMapCount(); }
+    public List<Integer> getOverlappingMapIds() { return mapSyncer.getOverlappingMapIds(); }
     public int getLastMapPixelsUpdated() { return mapSyncer.getLastPixelsUpdated(); }
+    public long getLastMapSyncNs() { return mapSyncer.getLastSyncNs(); }
+    public int forceSyncMaps(World world) { return mapSyncer.forceSyncRegionMaps(world); }
 
     public String getBottleneckLabel() {
         if (getPendingOverflowBlocks() > 0) return "flush queue";
@@ -876,7 +879,13 @@ public final class SpigotRegionEngine {
         if (m == NativeTickBridge.VISUAL_PRESET_NODUST) return "nodust";
         if (m == NativeTickBridge.VISUAL_PRESET_DISPLAY) return "display";
         if (m == NativeTickBridge.VISUAL_PRESET_MAP) return "map";
-        return "custom(0x" + Integer.toHexString(m) + ")";
+        List<String> parts = new ArrayList<>();
+        if ((m & NativeTickBridge.VISUAL_SKIP_WIRE) != 0) parts.add("wire");
+        if ((m & NativeTickBridge.VISUAL_SKIP_DIODES) != 0) parts.add("diodes");
+        if ((m & NativeTickBridge.VISUAL_SKIP_TORCHES) != 0) parts.add("torches");
+        if ((m & NativeTickBridge.VISUAL_SKIP_INTERNAL) != 0) parts.add("internal");
+        if ((m & NativeTickBridge.VISUAL_MAP_ONLY) != 0) parts.add("maponly");
+        return parts.isEmpty() ? ("custom(0x" + Integer.toHexString(m) + ")") : ("skip:" + String.join("+", parts));
     }
 
     public String describeVisualModeFriendly() {
@@ -1168,6 +1177,9 @@ public final class SpigotRegionEngine {
             drainIntoDirectBufferLocked(0L, false, true, true);
         });
         applyDirectBufferToWorld(world, true);
+        if (mapSyncer.hasOverlappingMaps()) {
+            mapSyncer.forceSyncRegionMaps(world);
+        }
         return lastBlockDeltas;
     }
 
@@ -1226,6 +1238,9 @@ public final class SpigotRegionEngine {
 
         serverTickCounter++;
         mapSyncer.maybeRefreshMaps(world, serverTickCounter);
+        if (mapSyncer.hasOverlappingMaps()) {
+            mapSyncer.syncNewPlayers(world);
+        }
         shaderOverlay.tick(world, lastStats.tier(), activeWarp, paused, rate < 1.0 && rate > 0.0, isBreakpointHit());
         pinnedHudOverlay.tick(world, this);
         refreshActivityVoxels(world);
@@ -1320,6 +1335,9 @@ public final class SpigotRegionEngine {
                 || (!paused && rate > INLINE_RATE_THRESHOLD);
         if (!useAsync) {
             if (paused || rate <= 0.0) {
+                if (mapSyncer.hasDirtyColumns()) {
+                    mapSyncer.flushDirtyPixels(world);
+                }
                 recordTpsSample();
                 refreshProbeOverlay(world);
                 return;
@@ -1327,6 +1345,9 @@ public final class SpigotRegionEngine {
             rateAccumulator += rate;
             long ticksDue = (long) Math.floor(rateAccumulator + 1e-9);
             if (ticksDue <= 0L) {
+                if (mapSyncer.hasDirtyColumns()) {
+                    mapSyncer.flushDirtyPixels(world);
+                }
                 recordTpsSample();
                 refreshProbeOverlay(world);
                 return;
@@ -1473,6 +1494,9 @@ public final class SpigotRegionEngine {
 
     public void onExternalSetBlock(int wx, int wy, int wz, BlockData newData) {
         if (!haloBox.contains(wx, wy, wz)) return;
+        if (mapSyncer.hasOverlappingMaps()) {
+            mapSyncer.invalidateColumn(wx, wz);
+        }
         long key = packPos(wx, wy, wz);
         String desc = newData.getAsString();
         if (box.contains(wx, wy, wz)) {
@@ -1987,6 +2011,7 @@ public final class SpigotRegionEngine {
     public void unbind() {
         closed = true;
         clearWarpBossBar();
+        mapSyncer.close();
         shaderOverlay.destroy();
         probeOverlay.destroy();
         pinnedHudOverlay.clearAll();
@@ -2333,6 +2358,7 @@ public final class SpigotRegionEngine {
             boolean trackActivity = shaderOverlay.isActivityHighlightEnabled();
             int actMinX = Integer.MAX_VALUE, actMinY = Integer.MAX_VALUE, actMinZ = Integer.MAX_VALUE;
             int actMaxX = Integer.MIN_VALUE, actMaxY = Integer.MIN_VALUE, actMaxZ = Integer.MIN_VALUE;
+            boolean hasMaps = mapSyncer.hasOverlappingMaps();
 
             for (int i = 0; i < blockDeltaCount; i++) {
                 if (budgetDeadline != Long.MAX_VALUE && (i & 255) == 255 && System.nanoTime() >= budgetDeadline) {
@@ -2365,16 +2391,17 @@ public final class SpigotRegionEngine {
                 }
                 Block b = cachedChunk.getBlock(wx & 15, wy, wz & 15);
                 BlockData newData = resolveBlockData(sid);
-                Material oldMat = b.getType();
                 boolean isBoundary = lx == 0 || lx == sizeX - 1
                         || ly == 0 || ly == sizeY - 1
                         || lz == 0 || lz == sizeZ - 1;
+                boolean checkMap = hasMaps && !mapSyncer.canSkipBlockDeltaFast(wx, wy, wz);
+                BlockData oldData = (checkMap || isBoundary) ? b.getBlockData() : null;
                 if (isBoundary) {
                     // Defer boundary block writes until AFTER endFlush() so setBlockData(newData, true)
                     // transitions oldData -> newData with full vanilla neighborChanged + shape updates
                     // onto outside redstone/observers while RegionListener suppresses interior physics!
-                    if (!b.getBlockData().equals(newData)) {
-                        if (oldMat != newData.getMaterial() && isContainerMaterial(newData.getMaterial())) {
+                    if (!oldData.equals(newData)) {
+                        if (oldData.getMaterial() != newData.getMaterial() && isContainerMaterial(newData.getMaterial())) {
                             // Newly placed container on boundary must exist before invDelta loop below.
                             b.setBlockData(newData, false);
                         }
@@ -2384,8 +2411,8 @@ public final class SpigotRegionEngine {
                 } else {
                     b.setBlockData(newData, false);
                 }
-                if (mapSyncer.hasOverlappingMaps() && oldMat != newData.getMaterial()) {
-                    mapSyncer.markColumnDirty(wx, wz);
+                if (checkMap) {
+                    mapSyncer.onBlockChanged(world, wx, wy, wz, oldData, newData);
                 }
 
                 if (trackActivity) {
@@ -2693,6 +2720,7 @@ public final class SpigotRegionEngine {
             Chunk cachedChunk = null;
             int cachedCx = Integer.MIN_VALUE;
             int cachedCz = Integer.MIN_VALUE;
+            boolean hasMaps = mapSyncer.hasOverlappingMaps();
             while (overflowCursor < overflowCount) {
                 if (budgetEnd != Long.MAX_VALUE && (overflowCursor & 255) == 255 && System.nanoTime() >= budgetEnd) {
                     return;
@@ -2713,20 +2741,21 @@ public final class SpigotRegionEngine {
                     }
                     Block b = cachedChunk.getBlock(wx & 15, wy, wz & 15);
                     BlockData nd = resolveBlockData(sid);
-                    Material oldMat = b.getType();
                     boolean isBoundary = lx == 0 || lx == sizeX - 1
                             || ly == 0 || ly == sizeY - 1
                             || lz == 0 || lz == sizeZ - 1;
+                    boolean checkMap = hasMaps && !mapSyncer.canSkipBlockDeltaFast(wx, wy, wz);
+                    BlockData oldData = (checkMap || isBoundary) ? b.getBlockData() : null;
                     if (isBoundary) {
-                        if (!b.getBlockData().equals(nd)) {
+                        if (!oldData.equals(nd)) {
                             deferredBoundaryBlocks.add(b);
                             deferredBoundaryData.add(nd);
                         }
                     } else {
                         b.setBlockData(nd, false);
                     }
-                    if (mapSyncer.hasOverlappingMaps() && oldMat != nd.getMaterial()) {
-                        mapSyncer.markColumnDirty(wx, wz);
+                    if (checkMap) {
+                        mapSyncer.onBlockChanged(world, wx, wy, wz, oldData, nd);
                     }
                 }
             }

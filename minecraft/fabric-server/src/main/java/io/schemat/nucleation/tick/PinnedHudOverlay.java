@@ -136,7 +136,7 @@ public final class PinnedHudOverlay {
         Vec3 hitPoint = null;
 
         if (chosenFace == null) {
-            // Try intersecting player's look ray with the region bounding box
+            // Try intersecting player's look ray with the region bounding box (works both outside and inside!)
             RayBoxHit hit = intersectRayBox(eye, look, minX, minY, minZ, maxX, maxY, maxZ);
             if (hit != null && hit.face != Direction.DOWN) {
                 chosenFace = hit.face;
@@ -162,27 +162,29 @@ public final class PinnedHudOverlay {
             chosenFace = Direction.NORTH;
         }
 
-        // Compute normalized (relU, relV) on the chosen face
+        // Compute normalized (relU, relV) on the chosen face:
+        // use exact ray hit when aiming at the box; center cleanly otherwise (avoids ugly corner clamping).
         float relU = 0.5f;
-        float relV = 0.55f;
-        Vec3 sample = hitPoint != null ? hitPoint : eye;
-        double sx = Math.max(1.0, maxX - minX);
-        double sy = Math.max(1.0, maxY - minY);
-        double sz = Math.max(1.0, maxZ - minZ);
-        switch (chosenFace) {
-            case NORTH, SOUTH -> {
-                relU = clampFrac((sample.x - minX) / sx);
-                relV = clampFrac((sample.y - minY) / sy);
+        float relV = chosenFace == Direction.UP ? 0.5f : 0.55f;
+        if (hitPoint != null) {
+            double sx = Math.max(1.0, maxX - minX);
+            double sy = Math.max(1.0, maxY - minY);
+            double sz = Math.max(1.0, maxZ - minZ);
+            switch (chosenFace) {
+                case NORTH, SOUTH -> {
+                    relU = clampFrac((hitPoint.x - minX) / sx);
+                    relV = clampFrac((hitPoint.y - minY) / sy);
+                }
+                case EAST, WEST -> {
+                    relU = clampFrac((hitPoint.z - minZ) / sz);
+                    relV = clampFrac((hitPoint.y - minY) / sy);
+                }
+                case UP -> {
+                    relU = clampFrac((hitPoint.x - minX) / sx);
+                    relV = clampFrac((hitPoint.z - minZ) / sz);
+                }
+                default -> {}
             }
-            case EAST, WEST -> {
-                relU = clampFrac((sample.z - minZ) / sz);
-                relV = clampFrac((sample.y - minY) / sy);
-            }
-            case UP -> {
-                relU = clampFrac((sample.x - minX) / sx);
-                relV = clampFrac((sample.z - minZ) / sz);
-            }
-            default -> {}
         }
 
         float scale = scaleOverride > 0.0f ? clampScale(scaleOverride) : defaultScaleForBox(box);
@@ -191,7 +193,8 @@ public final class PinnedHudOverlay {
         spec.face = chosenFace.getName();
         spec.relU = relU;
         spec.relV = relV;
-        spec.yaw = snapCardinalYaw(player.getYRot());
+        // For UP face (pitch -90), displayYaw = playerYaw + 180 keeps text upright from player's viewing angle
+        spec.yaw = snapCardinalYaw(player.getYRot() + 180.0f);
         spec.scale = scale;
         spec.preset = HudProfile.normalizePreset(preset);
         spec.widgetMask = -1;
@@ -263,6 +266,23 @@ public final class PinnedHudOverlay {
 
     public int getFirstEffectiveMask() {
         return pins.isEmpty() ? HudProfile.PRESET_COCKPIT : pins.get(0).spec.effectiveWidgetMask();
+    }
+
+    /** Next preset in the clean 1-click cycle: compact -> cockpit -> perf (timing) -> probes -> debug -> compact. */
+    public static String nextPreset(String current) {
+        return switch (HudProfile.normalizePreset(current)) {
+            case "compact" -> "cockpit";
+            case "cockpit" -> "timing";
+            case "timing" -> "probes";
+            case "probes" -> "debug";
+            default -> "compact";
+        };
+    }
+
+    /** Human-friendly display label for a pinned HUD preset (uses 'perf' for timing). */
+    public static String displayPresetName(String preset) {
+        String norm = HudProfile.normalizePreset(preset);
+        return "timing".equals(norm) ? "perf" : norm;
     }
 
     public int clearAll(ServerLevel level) {
@@ -547,6 +567,9 @@ public final class PinnedHudOverlay {
         td.setBrightnessOverride(FULL_BRIGHT);
         td.setLineWidth(420);
         td.setBackgroundColor(bgColor);
+        if (bgColor != 0x00000000) {
+            td.setFlags(Display.TextDisplay.FLAG_SHADOW);
+        }
         td.setViewRange(8.0f);
         td.setWidth(0.0f);
         td.setHeight(0.0f);
@@ -605,6 +628,10 @@ public final class PinnedHudOverlay {
         pin.rimEntity = null;
         pin.fgEntity = null;
         pin.plainEntity = null;
+        pin.lastBg = null;
+        pin.lastRim = null;
+        pin.lastFg = null;
+        pin.lastPlain = null;
     }
 
     private static void sendSpawn(ServerPlayer player, Display.TextDisplay td) {
@@ -629,7 +656,7 @@ public final class PinnedHudOverlay {
 
     private record RayBoxHit(Direction face, Vec3 point) {}
 
-    /** Slab ray-AABB intersection returning the first hit face + exact world hit point (within 64 blocks). */
+    /** Slab ray-AABB intersection returning the entry face (when outside) or exit face (when inside), within 64 blocks. */
     private static RayBoxHit intersectRayBox(
             Vec3 origin, Vec3 dir,
             double minX, double minY, double minZ,
@@ -638,6 +665,7 @@ public final class PinnedHudOverlay {
         double tMin = 0.0;
         double tMax = 64.0;
         Direction hitFace = null;
+        Direction exitFace = null;
 
         // X slab
         if (Math.abs(dir.x) < 1e-8) {
@@ -647,15 +675,20 @@ public final class PinnedHudOverlay {
             double t1 = (minX - origin.x) * inv;
             double t2 = (maxX - origin.x) * inv;
             Direction f1 = Direction.WEST;
+            Direction f2 = Direction.EAST;
             if (t1 > t2) {
                 double tmp = t1; t1 = t2; t2 = tmp;
                 f1 = Direction.EAST;
+                f2 = Direction.WEST;
             }
             if (t1 > tMin) {
                 tMin = t1;
                 hitFace = f1;
             }
-            tMax = Math.min(tMax, t2);
+            if (t2 < tMax) {
+                tMax = t2;
+                exitFace = f2;
+            }
             if (tMin > tMax) return null;
         }
 
@@ -667,15 +700,20 @@ public final class PinnedHudOverlay {
             double t1 = (minY - origin.y) * inv;
             double t2 = (maxY - origin.y) * inv;
             Direction f1 = Direction.DOWN;
+            Direction f2 = Direction.UP;
             if (t1 > t2) {
                 double tmp = t1; t1 = t2; t2 = tmp;
                 f1 = Direction.UP;
+                f2 = Direction.DOWN;
             }
             if (t1 > tMin) {
                 tMin = t1;
                 hitFace = f1;
             }
-            tMax = Math.min(tMax, t2);
+            if (t2 < tMax) {
+                tMax = t2;
+                exitFace = f2;
+            }
             if (tMin > tMax) return null;
         }
 
@@ -687,22 +725,31 @@ public final class PinnedHudOverlay {
             double t1 = (minZ - origin.z) * inv;
             double t2 = (maxZ - origin.z) * inv;
             Direction f1 = Direction.NORTH;
+            Direction f2 = Direction.SOUTH;
             if (t1 > t2) {
                 double tmp = t1; t1 = t2; t2 = tmp;
                 f1 = Direction.SOUTH;
+                f2 = Direction.NORTH;
             }
             if (t1 > tMin) {
                 tMin = t1;
                 hitFace = f1;
             }
-            tMax = Math.min(tMax, t2);
+            if (t2 < tMax) {
+                tMax = t2;
+                exitFace = f2;
+            }
             if (tMin > tMax) return null;
         }
 
-        if (hitFace == null) {
-            return null;
+        if (hitFace != null) {
+            return new RayBoxHit(hitFace, origin.add(dir.scale(tMin)));
         }
-        return new RayBoxHit(hitFace, origin.add(dir.scale(tMin)));
+        // Origin is inside the box: anchor onto the face the player is looking toward
+        if (exitFace != null && tMax > 0.0 && tMax < 64.0) {
+            return new RayBoxHit(exitFace, origin.add(dir.scale(tMax)));
+        }
+        return null;
     }
 
     public static Direction parseFace(String name) {

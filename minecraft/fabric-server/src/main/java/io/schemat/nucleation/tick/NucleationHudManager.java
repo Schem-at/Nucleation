@@ -162,6 +162,19 @@ public final class NucleationHudManager {
     }
 
     public static int setPreset(ServerPlayer player, String presetName) {
+        String raw = presetName == null ? "" : presetName.toLowerCase(Locale.ROOT).trim();
+        if ("off".equals(raw) || "none".equals(raw) || "hide".equals(raw)) {
+            setMode(player, HudMode.OFF);
+            return 0;
+        }
+        if ("sidebar".equals(raw)) {
+            setMode(player, HudMode.SIDEBAR);
+            return getWidgetMask(player.getUUID());
+        }
+        if ("boss".equals(raw) || "bossbar".equals(raw)) {
+            setMode(player, HudMode.BOSS);
+            return getWidgetMask(player.getUUID());
+        }
         String norm = HudProfile.normalizePreset(presetName);
         int mask = HudProfile.maskForPreset(norm);
         if (mask <= 0) {
@@ -173,7 +186,15 @@ public final class NucleationHudManager {
             case "debug" -> HudMode.DEBUG;
             default -> HudMode.BAR;
         };
-        setMode(player, targetMode);
+        HudMode prev = st.mode;
+        if (prev.usesSidebar() && !targetMode.usesSidebar()) {
+            hideSidebar(player, st);
+        }
+        if (prev == HudMode.BOSS && targetMode != HudMode.BOSS) {
+            hideBossBar(st);
+        }
+        st.mode = targetMode;
+        st.preferredMode = targetMode;
         st.widgetMask = mask;
         RegionEngine target = resolveHudRegion(player);
         if (target != null) {
@@ -196,16 +217,16 @@ public final class NucleationHudManager {
         return st.widgetMask;
     }
 
-    /** Shows a glowing gold hardware-debugger breakpoint hit toast above the hotbar. */
+    /** Shows an unmistakable crimson/gold hardware-debugger breakpoint hit toast above the hotbar. */
     public static void showBreakpointToast(
             ServerPlayer player, String regionName, int channelId, String label, long tick
     ) {
         int chRgb = ProbeScopeOverlay.channelColorRgb(channelId);
         HudKit.Dock dock = HudKit.dock()
-                .pill(HudKit.AMBER)
+                .pill(HudKit.CRIMSON)
                     .icon(NucleationHudAssets.ICON_PAUSE, HudKit.AMBER, "🎯")
                     .gap(3)
-                    .text("BREAK", HudKit.AMBER, true)
+                    .text("BREAK HIT", HudKit.AMBER, true)
                     .gap(4)
                     .text("CH" + channelId, chRgb, true)
                     .gap(4)
@@ -213,7 +234,7 @@ public final class NucleationHudManager {
                     .gap(5)
                     .text("#" + formatCount(tick), HudKit.MUTED, false)
                 .done();
-        showToast(player, dock, 70);
+        showToast(player, dock, 80);
     }
 
     public static HudMode toggle(ServerPlayer player) {
@@ -482,6 +503,8 @@ public final class NucleationHudManager {
         RegionEngine.StepStats st = r.getLastStats();
         boolean warping = r.isWarpActive();
         boolean paused = r.isPaused();
+        boolean brkHit = r.isBreakpointHit();
+        boolean brkArmed = r.isBreakpointArmed();
         boolean recording = r.isCachedHistoryRecording();
         long histFrames = r.getCachedHistoryFrames();
         long histCursor = r.getCachedHistoryCursor();
@@ -501,6 +524,11 @@ public final class NucleationHudManager {
             iconGlyph = NucleationHudAssets.ICON_WARP;
             iconPlain = "⏩";
             iconRgb = HudKit.VIOLET;
+        } else if (brkHit) {
+            rimRgb = HudKit.CRIMSON;
+            iconGlyph = NucleationHudAssets.ICON_PAUSE;
+            iconPlain = "🎯";
+            iconRgb = HudKit.AMBER;
         } else if (paused) {
             rimRgb = HudKit.AMBER;
             iconGlyph = NucleationHudAssets.ICON_PAUSE;
@@ -537,7 +565,7 @@ public final class NucleationHudManager {
             valText = (done * 100L / req) + "%";
             valRgb = HudKit.VIOLET;
             subText = " " + RegionEngine.formatTps(currentWarpTps(r, done));
-        } else if (paused) {
+        } else if (paused || brkHit) {
             valText = "Paused";
             valRgb = HudKit.AMBER;
             subText = " #" + formatCount(st.totalTicks());
@@ -563,18 +591,34 @@ public final class NucleationHudManager {
                     .gap(5)
                     .text(valText, valRgb, true)
                     .text(subText, HudKit.MUTED, false);
-            if (compact && r.isRemoteBackend()) {
-                core.gap(4).text("☁", HudKit.CYAN, false);
-            }
-            if (compact && r.isBreakpointArmed()) {
-                core.gap(4).text("🎯", HudKit.AMBER, false);
+            if (compact) {
+                if (brkArmed) {
+                    core.sep().text("🎯 CH" + r.getBreakpointChannel(), HudKit.AMBER, true);
+                } else if (recording && !brkHit) {
+                    boolean blink = ((frameTick >> 2) & 1L) == 0L;
+                    core.sep().text("●", blink ? HudKit.CRIMSON : 0x7A242D, false)
+                            .gap(2).text(Long.toString(histFrames), HudKit.WHITE, false);
+                } else if (paused && !brkHit && histFrames > 0) {
+                    core.sep().text((histCursor + 1) + "/" + histFrames, HudKit.AMBER, false);
+                }
+                if (r.isRemoteBackend()) {
+                    core.gap(4).text("☁", HudKit.CYAN, false);
+                }
             }
             core.done();
         }
 
-        // Compact preset stays unobtrusive: only pop a second chip if actively warping or lagging
+        // Compact preset stays unobtrusive: only pop a second chip for urgent state (breakpoint hit, warp, or lag)
         if (compact) {
-            if (warping) {
+            if (brkHit) {
+                int chId = r.getBreakpointChannel();
+                dock.pill(HudKit.CRIMSON)
+                        .padding(5, 5)
+                        .text("🎯 HIT", HudKit.AMBER, true)
+                        .gap(4)
+                        .text("CH" + chId, ProbeScopeOverlay.channelColorRgb(chId), true)
+                    .done();
+            } else if (warping) {
                 long req = Math.max(1L, r.getWarpRequestedTicks());
                 long done = Math.min(req, r.getWarpExecutedTicks());
                 float frac = Math.max(0.0f, Math.min(1.0f, (float) done / (float) req));
@@ -681,12 +725,23 @@ public final class NucleationHudManager {
                 .done();
         }
 
-        // Pill 5: Contextual status chips (Breakpoint / REC / bottleneck / Remote cloud RTT)
+        // Pill 5: Contextual status chips (Breakpoint Hit/Armed / REC / bottleneck / Remote cloud RTT)
         if (showStatus) {
-            if (r.isBreakpointArmed()) {
+            if (brkHit) {
+                int chId = r.getBreakpointChannel();
+                dock.pill(HudKit.CRIMSON)
+                        .padding(5, 5)
+                        .text("🎯 HIT", HudKit.AMBER, true)
+                        .gap(4)
+                        .text("CH" + chId, ProbeScopeOverlay.channelColorRgb(chId), true)
+                    .done();
+            } else if (brkArmed) {
+                int chId = r.getBreakpointChannel();
                 dock.pill(HudKit.AMBER)
                         .padding(5, 5)
-                        .text("🎯 CH" + r.getBreakpointChannel(), HudKit.AMBER, true)
+                        .text("🎯", HudKit.AMBER, true)
+                        .gap(3)
+                        .text("CH" + chId, ProbeScopeOverlay.channelColorRgb(chId), true)
                     .done();
             } else if (recording) {
                 boolean blink = ((frameTick >> 2) & 1L) == 0L;
@@ -734,9 +789,12 @@ public final class NucleationHudManager {
         boolean showProbes = HudProfile.has(widgetMask, HudProfile.WIDGET_PROBES);
         boolean showTiming = HudProfile.has(widgetMask, HudProfile.WIDGET_TIMING);
         boolean showStatus = HudProfile.has(widgetMask, HudProfile.WIDGET_STATUS);
+        boolean compact    = (widgetMask == HudProfile.PRESET_COMPACT);
         RegionEngine.StepStats st = r.getLastStats();
         boolean warping = r.isWarpActive();
         boolean paused = r.isPaused();
+        boolean brkHit = r.isBreakpointHit();
+        boolean brkArmed = r.isBreakpointArmed();
         boolean recording = r.isCachedHistoryRecording();
         long histFrames = r.getCachedHistoryFrames();
         long histCursor = r.getCachedHistoryCursor();
@@ -750,30 +808,42 @@ public final class NucleationHudManager {
         int rimRgb;
         String iconGlyph;
         String iconPlain;
+        int iconRgb;
         if (warping) {
             rimRgb = HudKit.VIOLET;
             iconGlyph = NucleationHudAssets.ICON_WARP;
             iconPlain = "⏩";
+            iconRgb = HudKit.VIOLET;
+        } else if (brkHit) {
+            rimRgb = HudKit.CRIMSON;
+            iconGlyph = NucleationHudAssets.ICON_PAUSE;
+            iconPlain = "🎯";
+            iconRgb = HudKit.AMBER;
         } else if (paused) {
             rimRgb = HudKit.AMBER;
             iconGlyph = NucleationHudAssets.ICON_PAUSE;
             iconPlain = "⏸";
+            iconRgb = HudKit.AMBER;
         } else if (lagging) {
             rimRgb = HudKit.CRIMSON;
             iconGlyph = NucleationHudAssets.ICON_WARN;
             iconPlain = "⚠";
+            iconRgb = HudKit.CRIMSON;
         } else if (warning) {
             rimRgb = HudKit.AMBER;
             iconGlyph = NucleationHudAssets.ICON_WARN;
             iconPlain = "⚠";
+            iconRgb = HudKit.AMBER;
         } else if (slowMo) {
             rimRgb = HudKit.CYAN;
             iconGlyph = NucleationHudAssets.ICON_SLOW;
             iconPlain = "◔";
+            iconRgb = HudKit.CYAN;
         } else {
             rimRgb = st.tier() == 2 ? HudKit.CYAN : HudKit.EMERALD;
             iconGlyph = NucleationHudAssets.ICON_BOLT;
             iconPlain = "⚡";
+            iconRgb = rimRgb;
         }
 
         String valText;
@@ -785,10 +855,10 @@ public final class NucleationHudManager {
             valText = (done * 100L / req) + "%";
             valRgb = HudKit.VIOLET;
             subText = " " + RegionEngine.formatTps(currentWarpTps(r, done));
-        } else if (paused) {
+        } else if (paused || brkHit) {
             valText = "Paused";
             valRgb = HudKit.AMBER;
-            subText = " " + RegionEngine.formatRate(r.getRate());
+            subText = " #" + formatCount(st.totalTicks());
         } else if (lagging || warning) {
             valText = RegionEngine.formatTps(actual);
             valRgb = lagging ? HudKit.CRIMSON : HudKit.AMBER;
@@ -805,12 +875,23 @@ public final class NucleationHudManager {
         HudKit.Dock row1 = HudKit.dock();
         if (showSpeed) {
             var p1 = row1.pill(rimRgb)
-                    .icon(iconGlyph, rimRgb, iconPlain)
+                    .icon(iconGlyph, iconRgb, iconPlain)
                     .gap(3)
                     .truncatedText(r.getName(), 56, HudKit.WHITE, true)
                     .gap(5)
                     .text(valText, valRgb, true)
                     .text(subText, HudKit.MUTED, false);
+            if (compact) {
+                if (brkHit) {
+                    p1.sep().text("🎯 HIT CH" + r.getBreakpointChannel(), HudKit.AMBER, true);
+                } else if (brkArmed) {
+                    p1.sep().text("🎯 CH" + r.getBreakpointChannel(), HudKit.AMBER, true);
+                } else if (recording) {
+                    boolean blink = ((frameTick >> 2) & 1L) == 0L;
+                    p1.sep().text("●", blink ? HudKit.CRIMSON : 0x7A242D, false)
+                            .gap(2).text(Long.toString(histFrames), HudKit.WHITE, false);
+                }
+            }
             if (!showStatus && r.isRemoteBackend()) {
                 p1.gap(4).text("☁", HudKit.CYAN, false);
             }
@@ -894,10 +975,21 @@ public final class NucleationHudManager {
         }
 
         if (showStatus) {
-            if (r.isBreakpointArmed()) {
+            if (brkHit) {
+                int chId = r.getBreakpointChannel();
+                row2.pill(HudKit.CRIMSON)
+                        .padding(5, 5)
+                        .text("🎯 HIT", HudKit.AMBER, true)
+                        .gap(4)
+                        .text("CH" + chId, ProbeScopeOverlay.channelColorRgb(chId), true)
+                    .done();
+            } else if (brkArmed) {
+                int chId = r.getBreakpointChannel();
                 row2.pill(HudKit.AMBER)
                         .padding(5, 5)
-                        .text("🎯 CH" + r.getBreakpointChannel(), HudKit.AMBER, true)
+                        .text("🎯", HudKit.AMBER, true)
+                        .gap(3)
+                        .text("CH" + chId, ProbeScopeOverlay.channelColorRgb(chId), true)
                     .done();
             } else if (recording) {
                 boolean blink = ((frameTick >> 2) & 1L) == 0L;
@@ -907,7 +999,7 @@ public final class NucleationHudManager {
                         .gap(2)
                         .text(Long.toString(histFrames), HudKit.WHITE, true)
                     .done();
-            } else if (r.hasCheckpoint()) {
+            } else if (showTiming && r.hasCheckpoint()) {
                 row2.pill(HudKit.EMERALD)
                         .padding(5, 5)
                         .icon(NucleationHudAssets.ICON_SAVE, HudKit.EMERALD, "💾")
@@ -993,7 +1085,13 @@ public final class NucleationHudManager {
             }
         }
 
-        if (r.isCachedHistoryRecording()) {
+        if (r.isBreakpointHit()) {
+            line.append(Component.literal("  🎯 HIT " + r.getBreakpointSummary())
+                    .withStyle(ChatFormatting.RED, ChatFormatting.BOLD));
+        } else if (r.isBreakpointArmed()) {
+            line.append(Component.literal("  🎯 " + r.getBreakpointSummary())
+                    .withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD));
+        } else if (r.isCachedHistoryRecording()) {
             line.append(Component.literal("  ● Rec " + r.getCachedHistoryFrames())
                     .withStyle(ChatFormatting.RED));
         }
@@ -1021,12 +1119,21 @@ public final class NucleationHudManager {
                     Locale.ROOT, "Warping %.0f%% (%,d / %,d) · %s TPS",
                     progress * 100.0f, done, req, RegionEngine.formatTps(warpTps)))
                     .withStyle(ChatFormatting.LIGHT_PURPLE));
+        } else if (r.isBreakpointHit()) {
+            progress = 1.0f;
+            barColor = BossEvent.BossBarColor.RED;
+            title.append(Component.literal("🎯 HIT " + r.getBreakpointSummary())
+                    .withStyle(ChatFormatting.YELLOW, ChatFormatting.BOLD))
+                    .append(Component.literal("  ·  t#" + formatCount(stats.totalTicks())).withStyle(ChatFormatting.GRAY));
         } else if (r.isPaused()) {
             progress = 1.0f;
             barColor = BossEvent.BossBarColor.WHITE;
             title.append(Component.literal("⏸ Paused").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD))
                     .append(Component.literal("  ·  t#" + formatCount(stats.totalTicks())).withStyle(ChatFormatting.GRAY));
-            if (r.isCachedHistoryRecording()) {
+            if (r.isBreakpointArmed()) {
+                title.append(Component.literal("  ·  🎯 " + r.getBreakpointSummary())
+                        .withStyle(ChatFormatting.GOLD));
+            } else if (r.isCachedHistoryRecording()) {
                 title.append(Component.literal("  ·  ● Rec " + r.getCachedHistoryFrames())
                         .withStyle(ChatFormatting.RED));
             }
@@ -1062,7 +1169,10 @@ public final class NucleationHudManager {
                                 Locale.ROOT, "  ·  sim %.1fms · flush %.1fms",
                                 r.getAvgSimMs(), r.getAvgFlushMs())).withStyle(ChatFormatting.YELLOW));
             }
-            if (r.isCachedHistoryRecording()) {
+            if (r.isBreakpointArmed()) {
+                title.append(Component.literal("  ·  🎯 " + r.getBreakpointSummary())
+                        .withStyle(ChatFormatting.GOLD));
+            } else if (r.isCachedHistoryRecording()) {
                 title.append(Component.literal("  ·  ● Rec " + r.getCachedHistoryFrames())
                         .withStyle(ChatFormatting.RED));
             }
@@ -1179,6 +1289,15 @@ public final class NucleationHudManager {
         }
         rows.add(row("Engine", engineVal));
 
+        // Contextual: Hardware breakpoint status (unmistakable when HIT)
+        if (r.isBreakpointHit() && rows.size() < MAX_SIDEBAR_ROWS) {
+            rows.add(row("Break", Component.literal("🎯 HIT " + r.getBreakpointSummary())
+                    .withStyle(ChatFormatting.RED, ChatFormatting.BOLD)));
+        } else if (r.isBreakpointArmed() && rows.size() < MAX_SIDEBAR_ROWS) {
+            rows.add(row("Break", Component.literal("🎯 " + r.getBreakpointSummary())
+                    .withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD)));
+        }
+
         // Contextual: History recording / scrub frames
         boolean rec = r.isCachedHistoryRecording();
         long histFrames = r.getCachedHistoryFrames();
@@ -1209,9 +1328,8 @@ public final class NucleationHudManager {
                 Component left = Component.literal("● ")
                         .withStyle(s -> s.withColor(ProbeScopeOverlay.channelTextColor(pr.channelId())))
                         .append(Component.literal(lbl).withStyle(ChatFormatting.GRAY));
-                Component right = pr.value() > 0
-                        ? Component.literal(Integer.toString(pr.value())).withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD)
-                        : Component.literal("0").withStyle(ChatFormatting.DARK_GRAY);
+                Component right = Component.literal(Integer.toString(pr.value()))
+                        .withStyle(s -> s.withColor(ProbeScopeOverlay.signalTextColor(pr.value())).withBold(true));
                 rows.add(new SidebarRow(left, right));
             }
         }

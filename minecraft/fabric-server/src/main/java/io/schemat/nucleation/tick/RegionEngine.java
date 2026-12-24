@@ -8,6 +8,7 @@ import io.schemat.nucleation.tick.mixin.AbstractArrowAccessor;
 import io.schemat.nucleation.tick.mixin.MinecartFurnaceAccessor;
 import io.schemat.nucleation.tick.mixin.PistonMovingBlockEntityAccessor;
 import io.schemat.nucleation.tick.mixin.ProjectileAccessor;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongIterator;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.io.IOException;
@@ -50,6 +51,7 @@ import net.minecraft.network.protocol.game.ClientboundBlockEventPacket;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ChunkHolder;
+import net.minecraft.server.level.ChunkMap;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.piston.MovingPistonBlock;
 import net.minecraft.world.level.block.piston.PistonBaseBlock;
@@ -337,9 +339,52 @@ public final class RegionEngine {
     private int[] overflowBlockDeltas = null;
     private int overflowCursor = 0;
     private int overflowCount = 0;
-    // Chunks whose skylight propagation was skipped during high-rate / warp fast-flush;
-    // asynchronously re-lit via ThreadedLevelLightEngine when pausing or slowing back down.
+    // Chunks whose skylight propagation was skipped during high-rate / warp / remote-map fast-flush;
+    // asynchronously re-lit via ThreadedLevelLightEngine when pausing, slowing down, or a player approaches.
     private final LongOpenHashSet deferredRelightChunks = new LongOpenHashSet(64);
+
+    // Zero-allocation per-flush chunk metadata cache (cleared in finally after every flush so
+    // no LevelChunk / ChunkHolder references are ever retained across server ticks).
+    private static final class FlushChunkEntry {
+        LevelChunk chunk;
+        Heightmap hmMotionBlocking;
+        Heightmap hmMotionBlockingNoLeaves;
+        Heightmap hmOceanFloor;
+        Heightmap hmWorldSurface;
+        ChunkHolder holder;
+        boolean holderRegistered;
+        boolean trackedByPlayer;
+        boolean viewedByPlayer;
+
+        void init(LevelChunk ch, boolean tracked, boolean viewed) {
+            this.chunk = ch;
+            this.hmMotionBlocking = ch.getOrCreateHeightmapUnprimed(Heightmap.Types.MOTION_BLOCKING);
+            this.hmMotionBlockingNoLeaves = ch.getOrCreateHeightmapUnprimed(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES);
+            this.hmOceanFloor = ch.getOrCreateHeightmapUnprimed(Heightmap.Types.OCEAN_FLOOR);
+            this.hmWorldSurface = ch.getOrCreateHeightmapUnprimed(Heightmap.Types.WORLD_SURFACE);
+            this.holder = null;
+            this.holderRegistered = false;
+            this.trackedByPlayer = tracked;
+            this.viewedByPlayer = viewed;
+        }
+
+        void clear() {
+            this.chunk = null;
+            this.hmMotionBlocking = null;
+            this.hmMotionBlockingNoLeaves = null;
+            this.hmOceanFloor = null;
+            this.hmWorldSurface = null;
+            this.holder = null;
+            this.holderRegistered = false;
+            this.trackedByPlayer = false;
+            this.viewedByPlayer = false;
+        }
+    }
+
+    private final Long2ObjectOpenHashMap<FlushChunkEntry> flushChunkCache =
+            new Long2ObjectOpenHashMap<>(64);
+    private final List<FlushChunkEntry> flushChunkPool = new ArrayList<>(64);
+    private int flushChunkPoolUsed = 0;
 
     // Background stepping / warp state (guarded by nativeLock).
     private long queuedBgTicks = 0;
@@ -2377,8 +2422,13 @@ public final class RegionEngine {
         if (mapSyncer.hasOverlappingMaps()) {
             mapSyncer.syncNewPlayers(level);
         }
-        if (!activeWarp && (paused || rate <= 2.0) && !deferredRelightChunks.isEmpty()) {
-            drainDeferredRelights(level, 8);
+        if (!activeWarp && !deferredRelightChunks.isEmpty()) {
+            boolean visualMapOnly = (visualSkipMask & NativeTickBridge.VISUAL_MAP_ONLY) != 0;
+            if (paused || (!visualMapOnly && rate <= 2.0)) {
+                drainDeferredRelights(level, 8, false);
+            } else if (visualMapOnly && (serverTickCounter % 10L) == 0L && !level.players().isEmpty()) {
+                drainDeferredRelights(level, 8, true);
+            }
         }
         tickOutlineParticles(level);
         shaderOverlay.tick(level, lastStats.tier(), activeWarp, paused, rate < 1.0 && rate > 0.0, isBreakpointHit(), lastBlockDeltas);
@@ -3469,7 +3519,7 @@ public final class RegionEngine {
             this.haloBox = newBox.inflatedBy(2);
             this.shaderOverlay.updateBox(newBox, level);
             this.pinnedHudOverlay.updateBox(newBox, level);
-            this.mapSyncer.updateBox(newBox);
+            this.mapSyncer.updateBox(level, newBox);
             NucleationClientSync.markDirty();
 
             // Release force-loaded chunks strictly outside the new bounds when sliding.
@@ -3885,7 +3935,7 @@ public final class RegionEngine {
                 applyDirectBufferToLevel(level, true);
             }
             drainDeferredRelights(level, Integer.MAX_VALUE);
-            mapSyncer.close();
+            mapSyncer.close(level);
             syncNativeEntitiesToLevel(level);
             // Hand back any live native item entities to vanilla ServerLevel before destroying native handle.
             final String[][] remainingItems = new String[1][];
@@ -3910,6 +3960,8 @@ public final class RegionEngine {
                     level.scheduleTick(wp, block, delay);
                 }
             }
+        } else {
+            mapSyncer.close();
         }
 
         nativeLock.lock();
@@ -4380,22 +4432,117 @@ public final class RegionEngine {
         }
     }
 
+    private static boolean anyPlayerTrackingChunk(
+            List<ServerPlayer> players,
+            ChunkMap chunkMap,
+            int cx,
+            int cz
+    ) {
+        for (int p = 0, n = players.size(); p < n; p++) {
+            if (chunkMap.isChunkTracked(players.get(p), cx, cz)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean anyPlayerViewingChunk(
+            List<ServerPlayer> players,
+            int cx,
+            int cz
+    ) {
+        for (int p = 0, n = players.size(); p < n; p++) {
+            if (players.get(p).getChunkTrackingView().contains(cx, cz)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private FlushChunkEntry resolveFlushChunkEntry(
+            ServerLevel level,
+            ServerChunkCache chunkSource,
+            List<ServerPlayer> players,
+            boolean hasAnyPlayers,
+            int cx,
+            int cz
+    ) {
+        long packed = ChunkPos.pack(cx, cz);
+        FlushChunkEntry entry = flushChunkCache.get(packed);
+        if (entry != null) {
+            return entry;
+        }
+        LevelChunk ch = chunkSource.getChunkNow(cx, cz);
+        if (ch == null) {
+            ch = level.getChunk(cx, cz);
+        }
+        if (flushChunkPoolUsed < flushChunkPool.size()) {
+            entry = flushChunkPool.get(flushChunkPoolUsed++);
+        } else {
+            entry = new FlushChunkEntry();
+            flushChunkPool.add(entry);
+            flushChunkPoolUsed++;
+        }
+        boolean tracked = hasAnyPlayers && anyPlayerTrackingChunk(players, chunkSource.chunkMap, cx, cz);
+        boolean viewed = tracked || (hasAnyPlayers && anyPlayerViewingChunk(players, cx, cz));
+        entry.init(ch, tracked, viewed);
+        flushChunkCache.put(packed, entry);
+        return entry;
+    }
+
+    private LevelChunk resolveFlushChunk(
+            ServerLevel level,
+            ServerChunkCache chunkSource,
+            int cx,
+            int cz
+    ) {
+        long packed = ChunkPos.pack(cx, cz);
+        FlushChunkEntry cached = flushChunkCache.get(packed);
+        if (cached != null) {
+            return cached.chunk;
+        }
+        LevelChunk ch = chunkSource.getChunkNow(cx, cz);
+        return ch != null ? ch : level.getChunk(cx, cz);
+    }
+
+    private void clearFlushChunkCache() {
+        for (int i = 0; i < flushChunkPoolUsed; i++) {
+            flushChunkPool.get(i).clear();
+        }
+        flushChunkPoolUsed = 0;
+        flushChunkCache.clear();
+    }
+
     /**
      * Asynchronously re-primes skylight sources and queues chunk relight on MC's
-     * background light thread for chunks that took the high-rate skylight-skip fast path.
+     * background light thread for chunks that took the high-rate / remote-map
+     * skylight-skip fast path.
      */
     private void drainDeferredRelights(ServerLevel level, int maxChunks) {
+        drainDeferredRelights(level, maxChunks, false);
+    }
+
+    private void drainDeferredRelights(ServerLevel level, int maxChunks, boolean onlyPlayerViewed) {
         if (deferredRelightChunks.isEmpty() || level == null) {
             return;
         }
         ServerChunkCache chunkSource = level.getChunkSource();
         var lightEngine = chunkSource.getLightEngine();
+        List<ServerPlayer> players = onlyPlayerViewed ? level.players() : null;
+        if (onlyPlayerViewed && players.isEmpty()) {
+            return;
+        }
         LongIterator it = deferredRelightChunks.iterator();
         int done = 0;
         while (it.hasNext() && done < maxChunks) {
             long packed = it.nextLong();
+            int cx = ChunkPos.getX(packed);
+            int cz = ChunkPos.getZ(packed);
+            if (onlyPlayerViewed && !anyPlayerViewingChunk(players, cx, cz)) {
+                continue;
+            }
             it.remove();
-            LevelChunk ch = chunkSource.getChunkNow(ChunkPos.getX(packed), ChunkPos.getZ(packed));
+            LevelChunk ch = chunkSource.getChunkNow(cx, cz);
             if (ch != null) {
                 ch.getSkyLightSources().fillFrom(ch);
                 lightEngine.lightChunk(ch, false);
@@ -4410,14 +4557,15 @@ public final class RegionEngine {
      *   <li>Property-only redstone changes (wire/repeater/observer/etc.): bypasses
      *       heightmaps, LightEngine, POI, and BE checks completely.</li>
      *   <li>Safe non-BE, non-fluid, non-POI swaps with identical light properties
-     *       (or zero light emission during high-rate / warp {@code fastLightSkip}):
-     *       writes directly to {@link LevelChunkSection}, updates the 4 cached
-     *       {@link Heightmap} references directly (zero {@code EnumMap.get} per block),
-     *       maintains section emptiness status, and skips the massive
-     *       {@code skyLightSources.update + lightEngine.checkBlock} BFS storm during
-     *       high-rate / warp runs (recording the chunk for async relight on settle).</li>
+     *       (or zero light emission during high-rate / warp / remote-map
+     *       {@code fastLightSkip}, and light-emitting blocks on remote unviewed
+     *       {@code VISUAL_MAP_ONLY} chunks): writes directly to
+     *       {@link LevelChunkSection}, updates the 4 cached {@link Heightmap}
+     *       references directly (zero {@code EnumMap.get} per block), maintains
+     *       section emptiness status, and avoids synchronous skylight walks while
+     *       recording the chunk for async relight on settle or player approach.</li>
      *   <li>Fallback to {@link LevelChunk#setBlockState} for BEs, fluids, POIs,
-     *       and light-emitting blocks (lamps, torches, copper bulbs).</li>
+     *       and player-visible light-emitting blocks (lamps, torches, copper bulbs).</li>
      * </ol>
      */
     private BlockState applyBlockStateFast(
@@ -4429,7 +4577,8 @@ public final class RegionEngine {
             Heightmap hmWorldSurface,
             BlockPos wp,
             BlockState newState,
-            boolean fastLightSkip
+            boolean fastLightSkip,
+            boolean remoteMapOnlyChunk
     ) {
         int wy = wp.getY();
         int secIdx = chunk.getSectionIndex(wy);
@@ -4460,10 +4609,9 @@ public final class RegionEngine {
                         && !PoiTypes.hasPoi(cur)
                         && !PoiTypes.hasPoi(newState)) {
                     boolean sameLight = !LightEngine.hasDifferentLightProperties(cur, newState);
-                    boolean skipLightNow = fastLightSkip
-                            && cur.getLightEmission() == 0
-                            && newState.getLightEmission() == 0;
-                    if (sameLight || skipLightNow) {
+                    boolean zeroEmission = cur.getLightEmission() == 0 && newState.getLightEmission() == 0;
+                    boolean skipLightNow = fastLightSkip && zeroEmission;
+                    if (sameLight || skipLightNow || remoteMapOnlyChunk) {
                         section.setBlockState(lx, ly, lz, newState, false);
                         hmMotionBlocking.update(lx, wy, lz, newState);
                         hmMotionBlockingNoLeaves.update(lx, wy, lz, newState);
@@ -4478,6 +4626,11 @@ public final class RegionEngine {
                                     chunk.getPos().x(), secY, chunk.getPos().z(), nowOnlyAir);
                         }
                         if (!sameLight) {
+                            if (remoteMapOnlyChunk && !zeroEmission) {
+                                // Remote light-emitting display block (e.g. Redstone Lamp / Copper Bulb):
+                                // enqueue async block-light check without main-thread skyLightSources walk.
+                                chunkSource.getLightEngine().checkBlock(wp);
+                            }
                             deferredRelightChunks.add(chunk.getPos().pack());
                         }
                         chunk.markUnsaved();
@@ -4722,17 +4875,14 @@ public final class RegionEngine {
         int off = NativeTickBridge.BUFFER_HEADER_BYTES;
         ServerChunkCache chunkSource = level.getChunkSource();
         BlockPos.MutableBlockPos wp = new BlockPos.MutableBlockPos();
-        BlockPos.MutableBlockPos outsidePos = new BlockPos.MutableBlockPos();
         Set<LevelChunk> touchedChunks = smoothRealtimeSync ? new HashSet<>(8) : null;
         boolean fastLightSkip = !ignoreBudget && (activeWarp || rate > 2.0);
+        boolean visualMapOnly = (visualSkipMask & NativeTickBridge.VISUAL_MAP_ONLY) != 0;
+        List<ServerPlayer> levelPlayers = level.players();
+        boolean hasAnyPlayers = !levelPlayers.isEmpty();
 
+        FlushChunkEntry cachedEntry = null;
         LevelChunk cachedChunk = null;
-        Heightmap hmMotionBlocking = null;
-        Heightmap hmMotionBlockingNoLeaves = null;
-        Heightmap hmOceanFloor = null;
-        Heightmap hmWorldSurface = null;
-        ChunkHolder cachedHolder = null;
-        boolean holderRegisteredForBroadcast = false;
         int cachedCx = Integer.MIN_VALUE;
         int cachedCz = Integer.MIN_VALUE;
 
@@ -4778,35 +4928,37 @@ public final class RegionEngine {
                 int cx = wx >> 4;
                 int cz = wz >> 4;
                 if (cx != cachedCx || cz != cachedCz) {
-                    cachedChunk = level.getChunk(cx, cz);
-                    hmMotionBlocking = cachedChunk.getOrCreateHeightmapUnprimed(Heightmap.Types.MOTION_BLOCKING);
-                    hmMotionBlockingNoLeaves = cachedChunk.getOrCreateHeightmapUnprimed(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES);
-                    hmOceanFloor = cachedChunk.getOrCreateHeightmapUnprimed(Heightmap.Types.OCEAN_FLOOR);
-                    hmWorldSurface = cachedChunk.getOrCreateHeightmapUnprimed(Heightmap.Types.WORLD_SURFACE);
-                    cachedHolder = null;
-                    holderRegisteredForBroadcast = false;
+                    cachedEntry = resolveFlushChunkEntry(level, chunkSource, levelPlayers, hasAnyPlayers, cx, cz);
+                    cachedChunk = cachedEntry.chunk;
                     cachedCx = cx;
                     cachedCz = cz;
                 }
 
                 BlockState newState = resolveBlockState(level, sid);
+                boolean remoteMapOnlyChunk = !ignoreBudget && visualMapOnly && !cachedEntry.viewedByPlayer;
                 BlockState oldState = applyBlockStateFast(
                         chunkSource, cachedChunk,
-                        hmMotionBlocking, hmMotionBlockingNoLeaves, hmOceanFloor, hmWorldSurface,
-                        wp, newState, fastLightSkip
+                        cachedEntry.hmMotionBlocking, cachedEntry.hmMotionBlockingNoLeaves,
+                        cachedEntry.hmOceanFloor, cachedEntry.hmWorldSurface,
+                        wp, newState, fastLightSkip || remoteMapOnlyChunk, remoteMapOnlyChunk
                 );
                 if (oldState != null && oldState != newState) {
-                    if (!holderRegisteredForBroadcast) {
-                        chunkSource.blockChanged(wp);
-                        cachedHolder = chunkSource.chunkMap.getUpdatingChunkIfPresent(cachedChunk.getPos().pack());
-                        holderRegisteredForBroadcast = true;
-                    } else if (cachedHolder != null) {
-                        cachedHolder.blockChanged(wp);
-                    } else {
-                        chunkSource.blockChanged(wp);
-                    }
-                    if (touchedChunks != null) {
-                        touchedChunks.add(cachedChunk);
+                    // Only queue client section-block broadcast packets when at least one player
+                    // is tracking this chunk; players flying over remote displays still see live
+                    // block updates while control-room players 150-400+ blocks away pay zero overhead.
+                    if (cachedEntry.trackedByPlayer) {
+                        if (!cachedEntry.holderRegistered) {
+                            chunkSource.blockChanged(wp);
+                            cachedEntry.holder = chunkSource.chunkMap.getUpdatingChunkIfPresent(cachedChunk.getPos().pack());
+                            cachedEntry.holderRegistered = true;
+                        } else if (cachedEntry.holder != null) {
+                            cachedEntry.holder.blockChanged(wp);
+                        } else {
+                            chunkSource.blockChanged(wp);
+                        }
+                        if (touchedChunks != null) {
+                            touchedChunks.add(cachedChunk);
+                        }
                     }
                     if (hasMaps) {
                         mapSyncer.onBlockChanged(level, cachedChunk, wx, wy, wz, oldState, newState);
@@ -4848,7 +5000,7 @@ public final class RegionEngine {
                 int cx = wx >> 4;
                 int cz = wz >> 4;
                 if (cx != cachedCx || cz != cachedCz) {
-                    cachedChunk = level.getChunk(cx, cz);
+                    cachedChunk = resolveFlushChunk(level, chunkSource, cx, cz);
                     cachedCx = cx;
                     cachedCz = cz;
                 }
@@ -4879,7 +5031,7 @@ public final class RegionEngine {
                 int cx = wx >> 4;
                 int cz = wz >> 4;
                 if (cx != cachedCx || cz != cachedCz) {
-                    cachedChunk = level.getChunk(cx, cz);
+                    cachedChunk = resolveFlushChunk(level, chunkSource, cx, cz);
                     cachedCx = cx;
                     cachedCz = cz;
                 }
@@ -4901,6 +5053,7 @@ public final class RegionEngine {
                 }
             }
         } finally {
+            clearFlushChunkCache();
             NucleationRegionManager.endFlush();
         }
         // Fire outgoing boundary notifications AFTER endFlush() so isFlushing() == false
@@ -5494,18 +5647,16 @@ public final class RegionEngine {
         }
         ServerChunkCache chunkSource = level.getChunkSource();
         BlockPos.MutableBlockPos wp = new BlockPos.MutableBlockPos();
-        BlockPos.MutableBlockPos outsidePos = new BlockPos.MutableBlockPos();
         boolean smoothRealtimeSync = !activeWarp && (paused || rate <= 2.0);
-        boolean fastLightSkip = budgetDeadline != Long.MAX_VALUE && (activeWarp || rate > 2.0);
+        boolean ignoreBudget = (budgetDeadline == Long.MAX_VALUE);
+        boolean fastLightSkip = !ignoreBudget && (activeWarp || rate > 2.0);
+        boolean visualMapOnly = (visualSkipMask & NativeTickBridge.VISUAL_MAP_ONLY) != 0;
+        List<ServerPlayer> levelPlayers = level.players();
+        boolean hasAnyPlayers = !levelPlayers.isEmpty();
         Set<LevelChunk> touchedChunks = smoothRealtimeSync ? new HashSet<>(8) : null;
         boolean hasMaps = mapSyncer.hasOverlappingMaps();
+        FlushChunkEntry cachedEntry = null;
         LevelChunk cachedChunk = null;
-        Heightmap hmMotionBlocking = null;
-        Heightmap hmMotionBlockingNoLeaves = null;
-        Heightmap hmOceanFloor = null;
-        Heightmap hmWorldSurface = null;
-        ChunkHolder cachedHolder = null;
-        boolean holderRegisteredForBroadcast = false;
         int cachedCx = Integer.MIN_VALUE;
         int cachedCz = Integer.MIN_VALUE;
         int applied = 0;
@@ -5535,34 +5686,33 @@ public final class RegionEngine {
                 int cx = wx >> 4;
                 int cz = wz >> 4;
                 if (cx != cachedCx || cz != cachedCz) {
-                    cachedChunk = level.getChunk(cx, cz);
-                    hmMotionBlocking = cachedChunk.getOrCreateHeightmapUnprimed(Heightmap.Types.MOTION_BLOCKING);
-                    hmMotionBlockingNoLeaves = cachedChunk.getOrCreateHeightmapUnprimed(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES);
-                    hmOceanFloor = cachedChunk.getOrCreateHeightmapUnprimed(Heightmap.Types.OCEAN_FLOOR);
-                    hmWorldSurface = cachedChunk.getOrCreateHeightmapUnprimed(Heightmap.Types.WORLD_SURFACE);
-                    cachedHolder = null;
-                    holderRegisteredForBroadcast = false;
+                    cachedEntry = resolveFlushChunkEntry(level, chunkSource, levelPlayers, hasAnyPlayers, cx, cz);
+                    cachedChunk = cachedEntry.chunk;
                     cachedCx = cx;
                     cachedCz = cz;
                 }
                 BlockState newState = resolveBlockState(level, sid);
+                boolean remoteMapOnlyChunk = !ignoreBudget && visualMapOnly && !cachedEntry.viewedByPlayer;
                 BlockState oldState = applyBlockStateFast(
                         chunkSource, cachedChunk,
-                        hmMotionBlocking, hmMotionBlockingNoLeaves, hmOceanFloor, hmWorldSurface,
-                        wp, newState, fastLightSkip
+                        cachedEntry.hmMotionBlocking, cachedEntry.hmMotionBlockingNoLeaves,
+                        cachedEntry.hmOceanFloor, cachedEntry.hmWorldSurface,
+                        wp, newState, fastLightSkip || remoteMapOnlyChunk, remoteMapOnlyChunk
                 );
                 if (oldState != null && oldState != newState) {
-                    if (!holderRegisteredForBroadcast) {
-                        chunkSource.blockChanged(wp);
-                        cachedHolder = chunkSource.chunkMap.getUpdatingChunkIfPresent(cachedChunk.getPos().pack());
-                        holderRegisteredForBroadcast = true;
-                    } else if (cachedHolder != null) {
-                        cachedHolder.blockChanged(wp);
-                    } else {
-                        chunkSource.blockChanged(wp);
-                    }
-                    if (touchedChunks != null) {
-                        touchedChunks.add(cachedChunk);
+                    if (cachedEntry.trackedByPlayer) {
+                        if (!cachedEntry.holderRegistered) {
+                            chunkSource.blockChanged(wp);
+                            cachedEntry.holder = chunkSource.chunkMap.getUpdatingChunkIfPresent(cachedChunk.getPos().pack());
+                            cachedEntry.holderRegistered = true;
+                        } else if (cachedEntry.holder != null) {
+                            cachedEntry.holder.blockChanged(wp);
+                        } else {
+                            chunkSource.blockChanged(wp);
+                        }
+                        if (touchedChunks != null) {
+                            touchedChunks.add(cachedChunk);
+                        }
                     }
                     if (hasMaps) {
                         mapSyncer.onBlockChanged(level, cachedChunk, wx, wy, wz, oldState, newState);
@@ -5581,6 +5731,7 @@ public final class RegionEngine {
                 overflowCount = 0;
             }
         } finally {
+            clearFlushChunkCache();
             NucleationRegionManager.endFlush();
         }
         dispatchDeferredBoundaryUpdates(level);

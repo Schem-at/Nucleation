@@ -138,6 +138,17 @@ final class SpigotLiveBridgeApi {
                         return;
                     }
 
+                    if ("POST".equals(method) && "visual".equals(tail)) {
+                        String body = readBody(exchange);
+                        JsonObject req = body.isBlank()
+                                ? new JsonObject()
+                                : JsonParser.parseString(body).getAsJsonObject();
+                        JsonObject res = runOnMain(plugin, () -> executeVisual(plugin, regionName, req));
+                        int code = res.has("statusCode") ? res.remove("statusCode").getAsInt() : 200;
+                        sendJson(exchange, code, res);
+                        return;
+                    }
+
                     if ("POST".equals(method) && "action".equals(tail)) {
                         String body = readBody(exchange);
                         JsonObject req = body.isBlank()
@@ -189,7 +200,13 @@ final class SpigotLiveBridgeApi {
         o.addProperty("avgFlushMs", Math.round(r.getAvgFlushMs() * 100.0) / 100.0);
         o.addProperty("bottleneck", r.getBottleneckLabel());
         o.addProperty("overlappingMaps", r.getOverlappingMapCount());
+        JsonArray mapIds = new JsonArray();
+        for (int mid : r.getOverlappingMapIds()) {
+            mapIds.add(mid);
+        }
+        o.add("overlappingMapIds", mapIds);
         o.addProperty("lastMapPixelsUpdated", r.getLastMapPixelsUpdated());
+        o.addProperty("lastMapSyncUs", r.getLastMapSyncNs() / 1000L);
         o.addProperty("paused", r.isPaused());
         o.addProperty("warping", r.isWarpActive());
         o.addProperty("jitEnabled", r.isJitEnabled());
@@ -263,6 +280,39 @@ final class SpigotLiveBridgeApi {
         }
         o.add("channels", channels);
         return o;
+    }
+
+    private static JsonObject executeVisual(NucleationSpigotPlugin plugin, String regionName, JsonObject req) {
+        SpigotRegionEngine r = SpigotRegionManager.get(regionName);
+        if (r == null) {
+            JsonObject e = errorObj("region not found: " + regionName);
+            e.addProperty("statusCode", 404);
+            return e;
+        }
+        String raw = req.has("mode") && !req.get("mode").isJsonNull()
+                ? req.get("mode").getAsString().toLowerCase(Locale.ROOT).trim()
+                : "";
+        int mask = switch (raw) {
+            case "all" -> NativeTickBridge.VISUAL_PRESET_ALL;
+            case "nodust" -> NativeTickBridge.VISUAL_PRESET_NODUST;
+            case "display", "displays" -> NativeTickBridge.VISUAL_PRESET_DISPLAY;
+            case "map", "maps" -> NativeTickBridge.VISUAL_PRESET_MAP;
+            default -> -1;
+        };
+        if (mask < 0) {
+            JsonObject e = errorObj("unknown visual mode `" + raw + "`; valid: all, nodust, display, map");
+            e.addProperty("statusCode", 400);
+            return e;
+        }
+        r.setVisualSkipMask(mask);
+        SpigotRegionManager.saveRegions(plugin);
+        JsonObject out = new JsonObject();
+        out.addProperty("ok", true);
+        out.addProperty("region", r.getName());
+        out.addProperty("mode", r.describeVisualMode());
+        out.addProperty("visualMode", r.describeVisualModeFriendly());
+        out.add("regionState", regionSummary(r));
+        return out;
     }
 
     private static JsonObject executeAction(NucleationSpigotPlugin plugin, String regionName, JsonObject req) {

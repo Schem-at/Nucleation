@@ -824,8 +824,8 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
         int mask = switch (mode) {
             case "all" -> NativeTickBridge.VISUAL_PRESET_ALL;
             case "nodust" -> NativeTickBridge.VISUAL_PRESET_NODUST;
-            case "display" -> NativeTickBridge.VISUAL_PRESET_DISPLAY;
-            case "map" -> NativeTickBridge.VISUAL_PRESET_MAP;
+            case "display", "displays" -> NativeTickBridge.VISUAL_PRESET_DISPLAY;
+            case "map", "maps" -> NativeTickBridge.VISUAL_PRESET_MAP;
             default -> -1;
         };
         if (mask < 0) {
@@ -845,8 +845,11 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
         if (r == null) { s.sendMessage(ChatColor.RED + "[Nucleation] No matching region found."); return true; }
         long t0 = System.nanoTime();
         int n = r.forceSync();
+        String mapSuffix = r.getOverlappingMapCount() > 0
+                ? String.format(Locale.ROOT, " + %d map(s) (%d px)", r.getOverlappingMapCount(), r.getLastMapPixelsUpdated())
+                : "";
         s.sendMessage(ChatColor.GREEN + String.format(Locale.ROOT,
-                "[Nucleation] Synced '%s': flushed %,d block(s) in %.2f ms.", r.getName(), n, (System.nanoTime() - t0) / 1e6));
+                "[Nucleation] Synced '%s': flushed %,d block(s)%s in %.2f ms.", r.getName(), n, mapSuffix, (System.nanoTime() - t0) / 1e6));
         return true;
     }
 

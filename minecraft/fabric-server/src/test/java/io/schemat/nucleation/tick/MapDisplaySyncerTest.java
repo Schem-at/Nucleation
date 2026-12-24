@@ -4,6 +4,7 @@ import com.google.common.collect.Iterables;
 import com.google.common.collect.LinkedHashMultiset;
 import com.google.common.collect.Multiset;
 import com.google.common.collect.Multisets;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.lang.management.ManagementFactory;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -15,6 +16,7 @@ import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -1407,6 +1409,194 @@ public final class MapDisplaySyncerTest {
         // Changes AT or ABOVE y=146 must NEVER skip!
         assertFalse(cache.canSkipBlockDeltaFast(64, 146, 64), "wool surface change at y=146 must not skip");
         assertFalse(cache.canSkipBlockDeltaFast(64, 147, 64), "block placed above y=146 must not skip");
+    }
+
+    @Test
+    void verifyMapCoveredChunkCalculationMultiDisplayAndCap() {
+        // 0. Round-trip verification of packChunkPos / unpackChunkX / unpackChunkZ (including negatives).
+        int[][] coordPairs = {{0, 0}, {17, -42}, {-128, -1}, {-1, 999}, {Integer.MIN_VALUE, Integer.MAX_VALUE}};
+        for (int[] c : coordPairs) {
+            long packed = MapDisplaySyncer.packChunkPos(c[0], c[1]);
+            assertEquals(c[0], MapDisplaySyncer.unpackChunkX(packed), "chunk X round-trip");
+            assertEquals(c[1], MapDisplaySyncer.unpackChunkZ(packed), "chunk Z round-trip");
+        }
+
+        // 1. Purplers & Nano's Rubik's Cube: 6 disjoint 128x128 (scale=0, step=1) displays at
+        //    tiles (0,0), (0,2), (0,4), (2,0), (2,2), (2,4) inside a 384x640 region box,
+        //    with central CPU / control room at tile (1,*) (x=128..255 -> cx=8..15).
+        int[][] rubiksTiles = {{0, 0}, {0, 2}, {0, 4}, {2, 0}, {2, 2}, {2, 4}};
+        List<MapDisplaySyncer.MapFootprint> rubiksMaps = new ArrayList<>();
+        for (int[] t : rubiksTiles) {
+            rubiksMaps.add(new MapDisplaySyncer.MapFootprint(t[0] * 128, t[1] * 128, 1));
+        }
+
+        LongOpenHashSet rubiksChunks = MapDisplaySyncer.computeMapCoveredChunks(
+                0, 0, 383, 639, rubiksMaps, MapDisplaySyncer.MAX_TICKETED_CHUNKS);
+        // 6 displays * (8x8 = 64 interior chunks + 8 north-border chunks) = 384 + 48 = 432 <= 512.
+        assertEquals(432, rubiksChunks.size(), "6 Rubik's Cube displays = 384 interior + 48 north border chunks");
+
+        // Every display tile's interior chunks and north-border row must be present.
+        for (int[] t : rubiksTiles) {
+            int baseCx = t[0] * 8;
+            int baseCz = t[1] * 8;
+            for (int dz = -1; dz < 8; dz++) {
+                for (int dx = 0; dx < 8; dx++) {
+                    assertTrue(
+                            rubiksChunks.contains(MapDisplaySyncer.packChunkPos(baseCx + dx, baseCz + dz)),
+                            "Expected Rubik's display chunk (" + (baseCx + dx) + "," + (baseCz + dz) + ")");
+                }
+            }
+        }
+        // Central CPU / control-room chunks (cx=8..15) must NOT be ticketed.
+        for (int cz = -1; cz <= 40; cz++) {
+            for (int cx = 8; cx <= 15; cx++) {
+                assertFalse(
+                        rubiksChunks.contains(MapDisplaySyncer.packChunkPos(cx, cz)),
+                        "Central CPU chunk (" + cx + "," + cz + ") must not be pinned");
+            }
+        }
+
+        // 2. Two-pass priority check: with cap=384, ALL 384 interior display chunks win over north-border rows!
+        LongOpenHashSet rubiksInteriorCapped = MapDisplaySyncer.computeMapCoveredChunks(
+                0, 0, 383, 639, rubiksMaps, 384);
+        assertEquals(384, rubiksInteriorCapped.size(), "Cap=384 must pin exactly 384 chunks");
+        for (int[] t : rubiksTiles) {
+            int baseCx = t[0] * 8;
+            int baseCz = t[1] * 8;
+            for (int dz = 0; dz < 8; dz++) {
+                for (int dx = 0; dx < 8; dx++) {
+                    assertTrue(
+                            rubiksInteriorCapped.contains(MapDisplaySyncer.packChunkPos(baseCx + dx, baseCz + dz)),
+                            "Interior chunk must take priority over border chunks");
+                }
+            }
+            assertFalse(
+                    rubiksInteriorCapped.contains(MapDisplaySyncer.packChunkPos(baseCx, baseCz - 1)),
+                    "North border chunk must not displace interior chunks when cap is tight");
+        }
+
+        // 3. Secret Santa: 1 scale=1 (step=2, 256x256) map -> 16x16 interior + 16 north border = 272 chunks.
+        List<MapDisplaySyncer.MapFootprint> santaMap = List.of(
+                new MapDisplaySyncer.MapFootprint(-64, -64, 2));
+        LongOpenHashSet santaChunks = MapDisplaySyncer.computeMapCoveredChunks(
+                -64, -64, 191, 191, santaMap, MapDisplaySyncer.MAX_TICKETED_CHUNKS);
+        assertEquals(272, santaChunks.size(), "Secret Santa 256x256 display = 256 + 16 north border chunks");
+
+        // 4. Partial region overlap: region covers only wx=[0..31], wz=[16..47] inside a 128x128 map at (0,0).
+        //    Interior chunks: cx=0..1, cz=1..2 (4 chunks) + south pixel row wz=48 -> cz=3 (2 chunks)
+        //    + north slope border wz=15 -> cz=0 (2 chunks) = 8 chunks total (NOT all 64+8!).
+        List<MapDisplaySyncer.MapFootprint> singleMap = List.of(
+                new MapDisplaySyncer.MapFootprint(0, 0, 1));
+        LongOpenHashSet partialChunks = MapDisplaySyncer.computeMapCoveredChunks(
+                0, 16, 31, 47, singleMap, MapDisplaySyncer.MAX_TICKETED_CHUNKS);
+        assertEquals(8, partialChunks.size(), "Partial overlap must only include intersecting + 1-pixel N/S border chunks");
+        assertFalse(partialChunks.contains(MapDisplaySyncer.packChunkPos(5, 5)), "Non-overlapping map chunk excluded");
+
+        // 5. Hard cap enforcement at MAX_TICKETED_CHUNKS (512):
+        //    5a) 10 disjoint 128x128 maps (640 interior + 80 border = 720 chunks) -> capped at 512.
+        List<MapDisplaySyncer.MapFootprint> tenMaps = new ArrayList<>();
+        for (int i = 0; i < 10; i++) {
+            tenMaps.add(new MapDisplaySyncer.MapFootprint(i * 256, 0, 1));
+        }
+        LongOpenHashSet tenMapChunks = MapDisplaySyncer.computeMapCoveredChunks(
+                0, 0, 3000, 127, tenMaps, MapDisplaySyncer.MAX_TICKETED_CHUNKS);
+        assertEquals(MapDisplaySyncer.MAX_TICKETED_CHUNKS, tenMapChunks.size(),
+                "10-map multi-display must enforce MAX_TICKETED_CHUNKS=512 cap");
+
+        //    5b) Giant scale=3 map (1024x1024 = 4096 chunks) -> capped at 512.
+        List<MapDisplaySyncer.MapFootprint> giantMap = List.of(
+                new MapDisplaySyncer.MapFootprint(0, 0, 8));
+        LongOpenHashSet giantChunks = MapDisplaySyncer.computeMapCoveredChunks(
+                0, 0, 1023, 1023, giantMap, MapDisplaySyncer.MAX_TICKETED_CHUNKS);
+        assertEquals(MapDisplaySyncer.MAX_TICKETED_CHUNKS, giantChunks.size(),
+                "Giant scale=3 map must enforce MAX_TICKETED_CHUNKS=512 cap");
+
+        //    5c) Non-overlapping map or cap=0 returns empty set.
+        assertTrue(MapDisplaySyncer.computeMapCoveredChunks(
+                5000, 5000, 5127, 5127, singleMap, 512).isEmpty());
+        assertTrue(MapDisplaySyncer.computeMapCoveredChunks(
+                0, 0, 127, 127, singleMap, 0).isEmpty());
+    }
+
+    @Test
+    void verifySharedTicketLedgerLifecycleAndCleanup() {
+        LongOpenHashSet liveTickets = new LongOpenHashSet();
+        int[] addCalls = {0};
+        int[] removeCalls = {0};
+
+        MapDisplaySyncer.SharedTicketLedger ledger = new MapDisplaySyncer.SharedTicketLedger(
+                new MapDisplaySyncer.ChunkTicketOps() {
+                    @Override
+                    public void addTicket(int cx, int cz) {
+                        addCalls[0]++;
+                        assertTrue(liveTickets.add(MapDisplaySyncer.packChunkPos(cx, cz)),
+                                "Duplicate addTicket without prior remove at (" + cx + "," + cz + ")");
+                    }
+
+                    @Override
+                    public void removeTicket(int cx, int cz) {
+                        removeCalls[0]++;
+                        assertTrue(liveTickets.remove(MapDisplaySyncer.packChunkPos(cx, cz)),
+                                "removeTicket on non-ticketed chunk (" + cx + "," + cz + ")");
+                    }
+                });
+
+        int[][] rubiksTiles = {{0, 0}, {0, 2}, {0, 4}, {2, 0}, {2, 2}, {2, 4}};
+        List<MapDisplaySyncer.MapFootprint> allSix = new ArrayList<>();
+        for (int[] t : rubiksTiles) {
+            allSix.add(new MapDisplaySyncer.MapFootprint(t[0] * 128, t[1] * 128, 1));
+        }
+
+        LongOpenHashSet region1Held = new LongOpenHashSet();
+        LongOpenHashSet desired6 = MapDisplaySyncer.computeMapCoveredChunks(
+                0, 0, 383, 639, allSix, MapDisplaySyncer.MAX_TICKETED_CHUNKS);
+
+        // 1. Initial discovery adds all 432 tickets once.
+        ledger.sync(region1Held, desired6);
+        assertEquals(432, addCalls[0]);
+        assertEquals(0, removeCalls[0]);
+        assertEquals(432, liveTickets.size());
+        assertEquals(432, region1Held.size());
+
+        // 2. Idempotent periodic rescan with identical maps triggers 0 adds & 0 removes.
+        ledger.sync(region1Held, desired6);
+        assertEquals(432, addCalls[0]);
+        assertEquals(0, removeCalls[0]);
+        assertEquals(432, liveTickets.size());
+
+        // 3. Removing/locking 1 map cleanly releases only its 72 chunks (leaving 360).
+        LongOpenHashSet desired5 = MapDisplaySyncer.computeMapCoveredChunks(
+                0, 0, 383, 639, allSix.subList(0, 5), MapDisplaySyncer.MAX_TICKETED_CHUNKS);
+        ledger.sync(region1Held, desired5);
+        assertEquals(432, addCalls[0]);
+        assertEquals(72, removeCalls[0]);
+        assertEquals(360, liveTickets.size());
+        assertEquals(360, region1Held.size());
+
+        // 4. Second region overlaps 2 of the remaining maps -> bumps refcount with 0 duplicate addTicket!
+        LongOpenHashSet region2Held = new LongOpenHashSet();
+        LongOpenHashSet desired2 = MapDisplaySyncer.computeMapCoveredChunks(
+                0, 0, 383, 639, allSix.subList(0, 2), MapDisplaySyncer.MAX_TICKETED_CHUNKS);
+        ledger.sync(region2Held, desired2);
+        assertEquals(432, addCalls[0], "Shared chunks must NOT emit duplicate addTicket");
+        assertEquals(72, removeCalls[0]);
+        assertEquals(360, liveTickets.size());
+        assertEquals(144, region2Held.size());
+
+        // 5. Region 1 unbinds -> only the 360 - 144 = 216 unshared chunks are removed; shared 144 remain!
+        ledger.releaseAll(region1Held);
+        assertTrue(region1Held.isEmpty());
+        assertEquals(72 + 216, removeCalls[0]);
+        assertEquals(144, liveTickets.size());
+        assertEquals(144, ledger.activeChunkCount());
+        assertFalse(ledger.isEmpty());
+
+        // 6. Region 2 unbinds -> remaining 144 chunks cleanly removed, zero leaked tickets!
+        ledger.releaseAll(region2Held);
+        assertTrue(region2Held.isEmpty());
+        assertEquals(432, removeCalls[0]);
+        assertTrue(liveTickets.isEmpty());
+        assertTrue(ledger.isEmpty());
     }
 
     @Test

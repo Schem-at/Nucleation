@@ -79,7 +79,13 @@ public final class NucleationCommand {
 
     private static final SuggestionProvider<CommandSourceStack> UI_TAB_SUGGESTIONS =
             (ctx, builder) -> SharedSuggestionProvider.suggest(
-                    List.of("speed", "time", "visuals", "tools", "config"), builder);
+                    List.of("speed", "time", "visuals", "debug", "tools", "config"), builder);
+
+    private static final List<String> HUD_PRESET_SUGGESTIONS =
+            List.of("compact", "minimal", "cockpit", "perf", "probes", "timing", "debug", "off");
+
+    private static final List<String> PIN_PRESET_SUGGESTIONS =
+            List.of("compact", "minimal", "cockpit", "perf", "probes", "timing", "debug");
 
     private static final SuggestionProvider<CommandSourceStack> STRUCTURE_FILE_SUGGESTIONS =
             (ctx, builder) -> {
@@ -262,6 +268,8 @@ public final class NucleationCommand {
                                 .executes(ctx -> setHudPreset(ctx, "cockpit")))
                         .then(Commands.literal("bar")
                                 .executes(ctx -> setHudPreset(ctx, "cockpit")))
+                        .then(Commands.literal("perf")
+                                .executes(ctx -> setHudPreset(ctx, "perf")))
                         .then(Commands.literal("debug")
                                 .executes(ctx -> setHudPreset(ctx, "debug")))
                         .then(Commands.literal("full")
@@ -272,7 +280,7 @@ public final class NucleationCommand {
                                 .executes(ctx -> setHudPreset(ctx, "timing")))
                         .then(Commands.literal("preset")
                                 .then(Commands.argument("preset", StringArgumentType.word())
-                                        .suggests((c, b) -> SharedSuggestionProvider.suggest(HudProfile.PRESET_NAMES, b))
+                                        .suggests((c, b) -> SharedSuggestionProvider.suggest(HUD_PRESET_SUGGESTIONS, b))
                                         .executes(ctx -> setHudPreset(ctx, StringArgumentType.getString(ctx, "preset")))))
                         .then(Commands.literal("widget")
                                 .then(Commands.argument("widget", StringArgumentType.word())
@@ -292,6 +300,11 @@ public final class NucleationCommand {
                                 .executes(ctx -> setHudMode(ctx, NucleationHudManager.HudMode.OFF)))
                         .then(Commands.literal("on")
                                 .executes(ctx -> setHudMode(ctx, NucleationHudManager.HudMode.COMPACT)))
+                        .then(Commands.literal("pins")
+                                .executes(ctx -> listPinnedHuds(ctx, null))
+                                .then(Commands.argument("name", StringArgumentType.word())
+                                        .suggests(REGION_SUGGESTIONS)
+                                        .executes(ctx -> listPinnedHuds(ctx, StringArgumentType.getString(ctx, "name")))))
                         .then(Commands.literal("pin")
                                 .executes(ctx -> pinHudSurface(ctx, null, "cockpit", null))
                                 .then(Commands.literal("here")
@@ -299,9 +312,23 @@ public final class NucleationCommand {
                                         .then(Commands.argument("name", StringArgumentType.word())
                                                 .suggests(REGION_SUGGESTIONS)
                                                 .executes(ctx -> pinHudWorld(ctx, "cockpit", StringArgumentType.getString(ctx, "name")))))
+                                .then(Commands.literal("cycle")
+                                        .executes(ctx -> cyclePinnedHudPreset(ctx, null))
+                                        .then(Commands.argument("name", StringArgumentType.word())
+                                                .suggests(REGION_SUGGESTIONS)
+                                                .executes(ctx -> cyclePinnedHudPreset(ctx, StringArgumentType.getString(ctx, "name")))))
+                                .then(Commands.literal("remove")
+                                        .then(Commands.argument("index", IntegerArgumentType.integer(1, 32))
+                                                .executes(ctx -> removePinnedHudAt(ctx, IntegerArgumentType.getInteger(ctx, "index"), null))
+                                                .then(Commands.argument("name", StringArgumentType.word())
+                                                        .suggests(REGION_SUGGESTIONS)
+                                                        .executes(ctx -> removePinnedHudAt(
+                                                                ctx,
+                                                                IntegerArgumentType.getInteger(ctx, "index"),
+                                                                StringArgumentType.getString(ctx, "name"))))))
                                 .then(Commands.literal("preset")
                                         .then(Commands.argument("preset", StringArgumentType.word())
-                                                .suggests((c, b) -> SharedSuggestionProvider.suggest(HudProfile.PRESET_NAMES, b))
+                                                .suggests((c, b) -> SharedSuggestionProvider.suggest(PIN_PRESET_SUGGESTIONS, b))
                                                 .executes(ctx -> setPinnedHudPreset(ctx, StringArgumentType.getString(ctx, "preset"), null))
                                                 .then(Commands.argument("name", StringArgumentType.word())
                                                         .suggests(REGION_SUGGESTIONS)
@@ -361,6 +388,12 @@ public final class NucleationCommand {
                                 .executes(ctx -> setHudMode(ctx, BoolArgumentType.getBool(ctx, "enabled")
                                         ? NucleationHudManager.HudMode.COMPACT
                                         : NucleationHudManager.HudMode.OFF))))
+                .then(Commands.literal("debug")
+                        .requires(src -> FabricPermissions.has(src, NucleationPermissions.DEBUG))
+                        .executes(ctx -> openDebugDashboard(ctx, null))
+                        .then(Commands.argument("name", StringArgumentType.word())
+                                .suggests(REGION_SUGGESTIONS)
+                                .executes(ctx -> openDebugDashboard(ctx, StringArgumentType.getString(ctx, "name")))))
                 .then(Commands.literal("break")
                         .requires(src -> FabricPermissions.has(src, NucleationPermissions.DEBUG))
                         .executes(ctx -> breakpointStatus(ctx, null))
@@ -778,6 +811,7 @@ public final class NucleationCommand {
                                                 StringArgumentType.getString(ctx, "name"))))))
                 .then(Commands.literal("scrub")
                         .requires(src -> FabricPermissions.has(src, NucleationPermissions.DEBUG))
+                        .executes(ctx -> openScrubOrDebug(ctx, null))
                         .then(Commands.argument("frameIndex", LongArgumentType.longArg(0, 4095))
                                 .executes(ctx -> scrubHistory(ctx, LongArgumentType.getLong(ctx, "frameIndex"), false, null))
                                 .then(Commands.argument("name", StringArgumentType.word())
@@ -1397,7 +1431,9 @@ public final class NucleationCommand {
                 .append(NucleationUi.sp())
                 .append(NucleationUi.pill("Scope", "/nuc scope " + n, "Place floating 3D Logic Analyzer", ChatFormatting.AQUA))
                 .append(NucleationUi.sp())
-                .append(NucleationUi.pill("List", "/nuc probe list " + n, "Show multimeter table", ChatFormatting.GREEN));
+                .append(NucleationUi.pill("List", "/nuc probe list " + n, "Show multimeter table", ChatFormatting.GREEN))
+                .append(NucleationUi.sp())
+                .append(NucleationUi.pill("Debug", "/nuc debug " + n, "Open unified debugger panel", ChatFormatting.GRAY));
         NucleationUi.okRegion(ctx.getSource(), n, body);
         return 1;
     }
@@ -2192,7 +2228,9 @@ public final class NucleationCommand {
         net.minecraft.core.Direction explicitFace = faceArg != null ? PinnedHudOverlay.parseFace(faceArg) : null;
         PinnedHudOverlay.SavedPin pin = r.pinHudSurface(level, player, explicitFace, -1.0f, preset);
         NucleationRegionManager.saveRegions(level.getServer());
-        NucleationUi.sendPinnedHudControls(ctx.getSource(), r.getName(), "Pinned 3D HUD onto " + pin.face + " surface", pin.effectiveWidgetMask());
+        NucleationUi.sendPinnedHudControls(ctx.getSource(), r.getName(),
+                String.format(Locale.ROOT, "Pinned 3D HUD (%s, %.1f×)", pin.face, pin.scale),
+                pin.effectiveWidgetMask(), pin.scale);
         return 1;
     }
 
@@ -2214,8 +2252,64 @@ public final class NucleationCommand {
         }
         PinnedHudOverlay.SavedPin pin = r.pinHudWorld(level, player, -1.0f, preset);
         NucleationRegionManager.saveRegions(level.getServer());
-        NucleationUi.sendPinnedHudControls(ctx.getSource(), r.getName(), "Pinned floating 3D HUD", pin.effectiveWidgetMask());
+        NucleationUi.sendPinnedHudControls(ctx.getSource(), r.getName(),
+                String.format(Locale.ROOT, "Pinned floating 3D HUD (%.1f×)", pin.scale),
+                pin.effectiveWidgetMask(), pin.scale);
         return 1;
+    }
+
+    private static int listPinnedHuds(CommandContext<CommandSourceStack> ctx, String name) {
+        RegionEngine r = resolve(ctx, name);
+        if (r == null) {
+            NucleationUi.fail(ctx.getSource(), "No matching region found.");
+            return 0;
+        }
+        NucleationUi.sendPinnedHudList(ctx.getSource(), r);
+        return 1;
+    }
+
+    private static int cyclePinnedHudPreset(CommandContext<CommandSourceStack> ctx, String name) {
+        RegionEngine r = resolve(ctx, name);
+        if (r == null) {
+            NucleationUi.fail(ctx.getSource(), "No matching region found.");
+            return 0;
+        }
+        if (r.getPinnedHudCount() == 0) {
+            NucleationUi.fail(ctx.getSource(), "No pinned 3D HUD on '" + r.getName() + "' — run /nuc hud pin first.");
+            return 0;
+        }
+        String current = HudProfile.presetLabelForMask(r.getPinnedHudEffectiveMask());
+        String next = PinnedHudOverlay.nextPreset(current);
+        return setPinnedHudPreset(ctx, next, r.getName());
+    }
+
+    private static int removePinnedHudAt(CommandContext<CommandSourceStack> ctx, int oneBasedIndex, String name) {
+        RegionEngine r = resolve(ctx, name);
+        if (r == null) {
+            NucleationUi.fail(ctx.getSource(), "No matching region found.");
+            return 0;
+        }
+        List<PinnedHudOverlay.SavedPin> current = new java.util.ArrayList<>(r.exportPinnedHuds());
+        if (oneBasedIndex < 1 || oneBasedIndex > current.size()) {
+            NucleationUi.fail(ctx.getSource(), "No pin #" + oneBasedIndex + " on '" + r.getName()
+                    + "' (active: " + current.size() + ").");
+            return 0;
+        }
+        current.remove(oneBasedIndex - 1);
+        ServerLevel level = ctx.getSource().getServer().getLevel(r.getDimension());
+        r.restorePinnedHuds(level, current);
+        if (!current.isEmpty()) {
+            // Trigger immediate visual refresh via scale re-apply
+            r.setPinnedHudScale(level, current.get(0).scale);
+        }
+        NucleationRegionManager.saveRegions(ctx.getSource().getServer());
+        NucleationUi.sendPinnedHudList(ctx.getSource(), r);
+        return 1;
+    }
+
+    private static float currentPinnedScale(RegionEngine r) {
+        List<PinnedHudOverlay.SavedPin> pins = r.exportPinnedHuds();
+        return pins.isEmpty() ? 1.6f : pins.get(0).scale;
     }
 
     private static int setPinnedHudPreset(CommandContext<CommandSourceStack> ctx, String preset, String name) {
@@ -2231,7 +2325,9 @@ public final class NucleationCommand {
             return 0;
         }
         NucleationRegionManager.saveRegions(ctx.getSource().getServer());
-        NucleationUi.sendPinnedHudControls(ctx.getSource(), r.getName(), "Pinned HUD → " + HudProfile.normalizePreset(preset), r.getPinnedHudEffectiveMask());
+        String display = PinnedHudOverlay.displayPresetName(preset);
+        NucleationUi.sendPinnedHudControls(ctx.getSource(), r.getName(),
+                "Pinned HUD → " + display, r.getPinnedHudEffectiveMask(), currentPinnedScale(r));
         return 1;
     }
 
@@ -2254,7 +2350,33 @@ public final class NucleationCommand {
         }
         NucleationRegionManager.saveRegions(ctx.getSource().getServer());
         int mask = r.getPinnedHudEffectiveMask();
-        NucleationUi.sendPinnedHudControls(ctx.getSource(), r.getName(), "Pinned widgets: " + HudProfile.describeWidgets(mask), mask);
+        NucleationUi.sendPinnedHudControls(ctx.getSource(), r.getName(),
+                "Pinned widgets: " + HudProfile.describeWidgets(mask), mask, currentPinnedScale(r));
+        return 1;
+    }
+
+    private static int openDebugDashboard(CommandContext<CommandSourceStack> ctx, String name) {
+        RegionEngine r = resolve(ctx, name);
+        if (r == null) {
+            NucleationUi.fail(ctx.getSource(), "No matching region found.");
+            return 0;
+        }
+        NucleationUi.sendDebugDashboard(ctx.getSource(), r);
+        return 1;
+    }
+
+    private static int openScrubOrDebug(CommandContext<CommandSourceStack> ctx, String name) {
+        RegionEngine r = resolve(ctx, name);
+        if (r == null) {
+            NucleationUi.fail(ctx.getSource(), "No matching region found.");
+            return 0;
+        }
+        long[] info = r.getHistoryInfo();
+        if (info[1] > 0L) {
+            NucleationUi.sendScrubTimeline(ctx.getSource(), r, r.getLastStats().totalTicks());
+        } else {
+            NucleationUi.sendDebugDashboard(ctx.getSource(), r);
+        }
         return 1;
     }
 
@@ -2411,7 +2533,9 @@ public final class NucleationCommand {
             return 0;
         }
         NucleationRegionManager.saveRegions(ctx.getSource().getServer());
-        NucleationUi.okRegion(ctx.getSource(), r, String.format(Locale.ROOT, "Pinned HUD scale → %.2f×", scale));
+        NucleationUi.sendPinnedHudControls(ctx.getSource(), r.getName(),
+                String.format(Locale.ROOT, "Pinned HUD scale → %.1f×", scale),
+                r.getPinnedHudEffectiveMask(), scale);
         return 1;
     }
 
@@ -2458,9 +2582,26 @@ public final class NucleationCommand {
         int stepped = (int) Math.max(1L, Math.min(Integer.MAX_VALUE, st.ticksRun()));
         NucleationClientSync.sendRegionBeat(level, r, stepped, true);
         NucleationRegionManager.saveRegions(ctx.getSource().getServer());
-        NucleationUi.okRegion(ctx.getSource(), r, String.format(
-                Locale.ROOT, "Stepped +%,dt (tick %,d · %d updates)",
-                st.ticksRun(), st.totalTicks(), r.getLastBlockDeltas()));
+        String n = r.getName();
+        MutableComponent body = Component.literal(String.format(
+                Locale.ROOT, "Stepped +%,dt (#%,d · %d Δ)  ",
+                st.ticksRun(), st.totalTicks(), r.getLastBlockDeltas())).withStyle(ChatFormatting.GRAY);
+        if (ctx.getSource().getPlayer() != null) {
+            if (r.getCachedHistoryFrames() > 0L) {
+                body.append(NucleationUi.pill("◀ -1t", "/nuc back 1 " + n, "Scrub back 1 tick", ChatFormatting.AQUA))
+                        .append(NucleationUi.sp());
+            }
+            body.append(NucleationUi.primaryPill("Step +1t", "/nuc step 1 " + n, "Step forward 1 tick", ChatFormatting.GREEN))
+                    .append(NucleationUi.sp())
+                    .append(NucleationUi.pill("Continue", "/nuc resume " + n, "Resume ticking", ChatFormatting.AQUA));
+            if (r.isBreakpointHit()) {
+                body.append(NucleationUi.sp())
+                        .append(NucleationUi.pill("Re-arm", "/nuc break arm " + n, "Re-arm breakpoint & resume", ChatFormatting.GOLD))
+                        .append(NucleationUi.sp())
+                        .append(NucleationUi.pill("Disarm", "/nuc break clear " + n, "Disarm breakpoint", ChatFormatting.RED));
+            }
+        }
+        NucleationUi.okRegion(ctx.getSource(), n, body);
         return 1;
     }
 
@@ -2579,40 +2720,7 @@ public final class NucleationCommand {
     }
 
     private static void sendScrubTimeline(CommandSourceStack src, RegionEngine r, long restoredTick) {
-        long[] info = r.getHistoryInfo();
-        boolean rec = info[0] != 0L;
-        long frameCount = info[1];
-        long cursor = info[2];
-        long maxFrame = Math.max(0L, frameCount - 1L);
-        long firstTick = info[3];
-        long lastTick = info[4];
-        String n = r.getName();
-
-        String hover = String.format(
-                Locale.ROOT,
-                "Region: %s\nFrames: 0..%d (%d total)\nSim ticks: %,d..%,d\nRecording: %s",
-                n, maxFrame, frameCount, firstTick, lastTick, rec ? "ON" : "OFF"
-        );
-        MutableComponent body = Component.literal(String.format(
-                Locale.ROOT, "⏮ %d/%d (#%,d)", cursor, maxFrame, restoredTick
-        )).withStyle(s -> s
-                .withColor(ChatFormatting.GOLD)
-                .withBold(true)
-                .withHoverEvent(new HoverEvent.ShowText(Component.literal(hover))));
-
-        if (src.getPlayer() != null) {
-            body.append(NucleationUi.sp())
-                    .append(NucleationUi.pill("◀-10", "/nuc back 10 " + n, "Scrub back 10 ticks", ChatFormatting.AQUA))
-                    .append(NucleationUi.sp())
-                    .append(NucleationUi.pill("◀-1", "/nuc back 1 " + n, "Scrub back 1 tick", ChatFormatting.AQUA))
-                    .append(NucleationUi.sp())
-                    .append(NucleationUi.pill("▶+1", "/nuc fwd 1 " + n, "Scrub forward 1 tick", ChatFormatting.AQUA))
-                    .append(NucleationUi.sp())
-                    .append(NucleationUi.pill("▶+10", "/nuc fwd 10 " + n, "Scrub forward 10 ticks", ChatFormatting.AQUA))
-                    .append(NucleationUi.sp())
-                    .append(NucleationUi.primaryPill("▶ Play", "/nuc resume " + n, "Resume simulation from this tick", ChatFormatting.GREEN));
-        }
-        NucleationUi.okRegion(src, n, body);
+        NucleationUi.sendScrubTimeline(src, r, restoredTick);
     }
 
     private static int setRate(CommandContext<CommandSourceStack> ctx, double rate, String name) {
@@ -2774,9 +2882,22 @@ public final class NucleationCommand {
         }
         r.setPaused(paused);
         NucleationRegionManager.saveRegions(ctx.getSource().getServer());
-        NucleationUi.okRegion(ctx.getSource(), r.getName(),
-                Component.literal(paused ? "Paused" : "Resumed")
-                        .withStyle(paused ? ChatFormatting.YELLOW : ChatFormatting.GREEN, ChatFormatting.BOLD));
+        String n = r.getName();
+        MutableComponent body = Component.literal(paused ? "Paused" : "Resumed")
+                .withStyle(paused ? ChatFormatting.YELLOW : ChatFormatting.GREEN, ChatFormatting.BOLD);
+        if (ctx.getSource().getPlayer() != null) {
+            body.append(Component.literal("  "));
+            if (paused) {
+                body.append(NucleationUi.pill("Step +1t", "/nuc step 1 " + n, "Step forward 1 tick", ChatFormatting.GREEN))
+                        .append(NucleationUi.sp())
+                        .append(NucleationUi.primaryPill("Continue", "/nuc resume " + n, "Resume ticking", ChatFormatting.AQUA))
+                        .append(NucleationUi.sp())
+                        .append(NucleationUi.pill("Debug", "/nuc debug " + n, "Open unified debugger panel", ChatFormatting.GRAY));
+            } else {
+                body.append(NucleationUi.pill("⏸ Pause", "/nuc pause " + n, "Pause ticking", ChatFormatting.YELLOW));
+            }
+        }
+        NucleationUi.okRegion(ctx.getSource(), n, body);
         return 1;
     }
 

@@ -1,6 +1,9 @@
 package io.schemat.nucleation.tick;
 
+import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongIterator;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.io.IOException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
@@ -22,8 +25,10 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.level.TicketType;
 import net.minecraft.world.entity.decoration.ItemFrame;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
@@ -70,10 +75,220 @@ public final class MapDisplaySyncer {
     static final int MAP_SIZE = 128;
     private static final int RESCAN_INTERVAL_TICKS = 100;
 
+    /**
+     * Hard safety cap on the number of map-display chunks pinned in memory per
+     * {@link MapDisplaySyncer} via {@link MapTicketHolder#MAP_DISPLAY_TICKET}.
+     * Covers multi-display contraptions such as Rubik's Cube's 6×(128×128)
+     * displays (384 interior + 48 north-border = 432 chunks) and Secret Santa's
+     * 256×256 display (256 + 16 = 272 chunks) while bounding RAM on giant maps.
+     */
+    static final int MAX_TICKETED_CHUNKS = 512;
+
+    /**
+     * Lazy holder for our MC 26.3 load-only {@link TicketType}:
+     * {@code NO_TIMEOUT} + {@code FLAG_LOADING} keeps chunks at
+     * {@code FullChunkStatus.FULL} (ticket level 33 at radius 0) for O(1)
+     * {@code ServerChunkCache.getChunkNow()} hits with zero block/entity/random
+     * ticking, zero dimension keep-alive, and zero disk persistence
+     * ({@code persist() == false}). Isolated in a holder class so unit tests can
+     * exercise {@link MapDisplaySyncer} without bootstrapping MC registries.
+     */
+    private static final class MapTicketHolder {
+        static final TicketType MAP_DISPLAY_TICKET =
+                new TicketType(TicketType.NO_TIMEOUT, TicketType.FLAG_LOADING);
+    }
+
+    // Global per-ServerLevel ref-counted ticket ledgers so multiple regions
+    // overlapping the same map chunks safely share tickets without premature
+    // removal on a single region's unbind.
+    private static final Map<ServerLevel, SharedTicketLedger> LEVEL_TICKET_LEDGERS =
+            new IdentityHashMap<>();
+
     // Global ref-counted registry of maps whose entire 128x128 world footprint
     // is actively managed by at least one live Nucleation region.
     private static final Map<MapItemSavedData, Integer> MANAGED_MAP_REFCOUNTS = new IdentityHashMap<>();
     private static volatile boolean hasAnyManagedMaps = false;
+
+    static long packChunkPos(int cx, int cz) {
+        return ((long) cx & 0xFFFFFFFFL) | (((long) cz & 0xFFFFFFFFL) << 32);
+    }
+
+    static int unpackChunkX(long packed) {
+        return (int) packed;
+    }
+
+    static int unpackChunkZ(long packed) {
+        return (int) (packed >>> 32);
+    }
+
+    record MapFootprint(int originX, int originZ, int step) {}
+
+    interface ChunkTicketOps {
+        void addTicket(int cx, int cz);
+        void removeTicket(int cx, int cz);
+    }
+
+    /**
+     * Ref-counted per-level chunk ticket ledger mediating between one or more
+     * {@link MapDisplaySyncer} instances and MC 26.3's {@code TicketStorage}
+     * (which deduplicates identical {@code (TicketType, level)} entries rather
+     * than ref-counting them).
+     */
+    static final class SharedTicketLedger {
+        private final ChunkTicketOps ops;
+        private final Long2IntOpenHashMap refCounts = new Long2IntOpenHashMap();
+
+        SharedTicketLedger(ChunkTicketOps ops) {
+            this.ops = ops;
+            this.refCounts.defaultReturnValue(0);
+        }
+
+        void sync(LongOpenHashSet held, LongOpenHashSet desired) {
+            if (!held.isEmpty()) {
+                LongIterator it = held.iterator();
+                while (it.hasNext()) {
+                    long packed = it.nextLong();
+                    if (desired == null || !desired.contains(packed)) {
+                        it.remove();
+                        decrement(packed);
+                    }
+                }
+            }
+            if (desired != null && !desired.isEmpty()) {
+                LongIterator it = desired.iterator();
+                while (it.hasNext()) {
+                    long packed = it.nextLong();
+                    if (held.add(packed)) {
+                        increment(packed);
+                    }
+                }
+            }
+        }
+
+        void releaseAll(LongOpenHashSet held) {
+            if (held.isEmpty()) {
+                return;
+            }
+            LongIterator it = held.iterator();
+            while (it.hasNext()) {
+                decrement(it.nextLong());
+            }
+            held.clear();
+        }
+
+        private void increment(long packed) {
+            int prev = refCounts.get(packed);
+            refCounts.put(packed, prev + 1);
+            if (prev == 0) {
+                ops.addTicket(unpackChunkX(packed), unpackChunkZ(packed));
+            }
+        }
+
+        private void decrement(long packed) {
+            int prev = refCounts.get(packed);
+            if (prev <= 1) {
+                if (prev == 1) {
+                    refCounts.remove(packed);
+                    ops.removeTicket(unpackChunkX(packed), unpackChunkZ(packed));
+                }
+            } else {
+                refCounts.put(packed, prev - 1);
+            }
+        }
+
+        boolean isEmpty() {
+            return refCounts.isEmpty();
+        }
+
+        int activeChunkCount() {
+            return refCounts.size();
+        }
+    }
+
+    /**
+     * Computes the exact set of chunk keys ({@link #packChunkPos}) covered by
+     * {@code maps} intersecting {@code [boxMinX..boxMaxX] x [boxMinZ..boxMaxZ]},
+     * capped at {@code maxChunks}.
+     *
+     * <p>Two-pass priority ensures that when a huge multi-map footprint exceeds
+     * {@code maxChunks}, active interior display chunks (plus the south pixel row
+     * affected by height changes) are pinned before 1-row north slope-shading
+     * border chunks.
+     */
+    static LongOpenHashSet computeMapCoveredChunks(
+            int boxMinX,
+            int boxMinZ,
+            int boxMaxX,
+            int boxMaxZ,
+            List<MapFootprint> maps,
+            int maxChunks
+    ) {
+        LongOpenHashSet chunks = new LongOpenHashSet();
+        if (maps == null || maps.isEmpty() || maxChunks <= 0
+                || boxMinX > boxMaxX || boxMinZ > boxMaxZ) {
+            return chunks;
+        }
+
+        // Pass 1: interior display chunks overlapping the region box (+ 1 south pixel row
+        // affected when surface height at boxMaxZ changes).
+        for (int i = 0, n = maps.size(); i < n && chunks.size() < maxChunks; i++) {
+            MapFootprint m = maps.get(i);
+            int step = m.step();
+            int ox = m.originX();
+            int oz = m.originZ();
+            int mapMaxX = ox + MAP_SIZE * step - 1;
+            int mapMaxZ = oz + MAP_SIZE * step - 1;
+            if (mapMaxX < boxMinX || ox > boxMaxX || mapMaxZ < boxMinZ || oz > boxMaxZ) {
+                continue;
+            }
+            int pMinX = Math.max(0, Math.floorDiv(boxMinX - ox, step));
+            int pMaxX = Math.min(MAP_SIZE - 1, Math.floorDiv(boxMaxX - ox, step));
+            int pMinZ = Math.max(0, Math.floorDiv(boxMinZ - oz, step));
+            int pMaxZ = Math.min(MAP_SIZE - 1, Math.floorDiv(boxMaxZ - oz, step) + 1);
+            int cMinX = (ox + pMinX * step) >> 4;
+            int cMaxX = (ox + pMaxX * step + step - 1) >> 4;
+            int cMinZ = (oz + pMinZ * step) >> 4;
+            int cMaxZ = (oz + pMaxZ * step + step - 1) >> 4;
+            for (int cz = cMinZ; cz <= cMaxZ && chunks.size() < maxChunks; cz++) {
+                for (int cx = cMinX; cx <= cMaxX && chunks.size() < maxChunks; cx++) {
+                    chunks.add(packChunkPos(cx, cz));
+                }
+            }
+        }
+
+        // Pass 2: 1-row north slope-shading border chunks (pMinZ - 1).
+        for (int i = 0, n = maps.size(); i < n && chunks.size() < maxChunks; i++) {
+            MapFootprint m = maps.get(i);
+            int step = m.step();
+            int ox = m.originX();
+            int oz = m.originZ();
+            int mapMaxX = ox + MAP_SIZE * step - 1;
+            int mapMaxZ = oz + MAP_SIZE * step - 1;
+            if (mapMaxX < boxMinX || ox > boxMaxX || mapMaxZ < boxMinZ || oz > boxMaxZ) {
+                continue;
+            }
+            int pMinX = Math.max(0, Math.floorDiv(boxMinX - ox, step));
+            int pMaxX = Math.min(MAP_SIZE - 1, Math.floorDiv(boxMaxX - ox, step));
+            int northPz = Math.max(0, Math.floorDiv(boxMinZ - oz, step)) - 1;
+            int cMinX = (ox + pMinX * step) >> 4;
+            int cMaxX = (ox + pMaxX * step + step - 1) >> 4;
+            int wz0 = oz + northPz * step;
+            int cMinZ = wz0 >> 4;
+            int cMaxZ = (wz0 + step - 1) >> 4;
+            for (int cz = cMinZ; cz <= cMaxZ && chunks.size() < maxChunks; cz++) {
+                for (int cx = cMinX; cx <= cMaxX && chunks.size() < maxChunks; cx++) {
+                    long key = packChunkPos(cx, cz);
+                    if (!chunks.contains(key)) {
+                        chunks.add(key);
+                        if (chunks.size() >= maxChunks) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        return chunks;
+    }
 
     public static boolean isFullyManagedMap(MapItemSavedData data) {
         if (!hasAnyManagedMaps || data == null) {
@@ -1265,6 +1480,7 @@ public final class MapDisplaySyncer {
         private LevelChunk cachedChunk;
         private int cachedCx = Integer.MIN_VALUE;
         private int cachedCz = Integer.MIN_VALUE;
+        private final Long2ObjectOpenHashMap<LevelChunk> scanChunkCache = new Long2ObjectOpenHashMap<>(64);
 
         void bind(ServerLevel level) {
             this.level = level;
@@ -1274,25 +1490,32 @@ public final class MapDisplaySyncer {
             this.cachedChunk = null;
             this.cachedCx = Integer.MIN_VALUE;
             this.cachedCz = Integer.MIN_VALUE;
+            this.scanChunkCache.clear();
         }
 
         void unbind() {
             this.level = null;
             this.chunkSource = null;
             this.cachedChunk = null;
+            this.scanChunkCache.clear();
         }
 
         private LevelChunk getChunk(int cx, int cz) {
             if (cx == cachedCx && cz == cachedCz) {
                 return cachedChunk;
             }
-            LevelChunk ch = chunkSource.getChunkNow(cx, cz);
-            if (ch == null && level != null && surfaceCache.isChunkInBounds(cx, cz)) {
-                // Region chunks outside player view-distance have no ticking ticket, so
-                // getChunkNow() returns null even immediately after RegionEngine flushed to
-                // level.getChunk(cx, cz). Fall back to level.getChunk() within our bound
-                // map-cache footprint so far-side animation pixels are never skipped or lost.
-                ch = level.getChunk(cx, cz);
+            long key = packChunkPos(cx, cz);
+            LevelChunk ch = scanChunkCache.get(key);
+            if (ch == null) {
+                ch = chunkSource.getChunkNow(cx, cz);
+                if (ch == null && level != null && surfaceCache.isChunkInBounds(cx, cz)) {
+                    // Fallback for chunks whose MAP_DISPLAY_TICKET async load has not yet
+                    // completed or for massive maps exceeding MAX_TICKETED_CHUNKS.
+                    ch = level.getChunk(cx, cz);
+                }
+                if (ch != null) {
+                    scanChunkCache.put(key, ch);
+                }
             }
             cachedChunk = ch;
             cachedCx = cx;
@@ -1453,6 +1676,10 @@ public final class MapDisplaySyncer {
     private final AdaptiveBandPacker bandPacker = new AdaptiveBandPacker();
     private final BlockPos.MutableBlockPos scratchPos = new BlockPos.MutableBlockPos();
 
+    // Lightweight load-only chunk tickets held for actively overlapping map displays.
+    private final LongOpenHashSet heldTicketChunks = new LongOpenHashSet();
+    private ServerLevel ticketLevel = null;
+
     private boolean initialDiskScanDone = false;
     private long lastScanTick = -RESCAN_INTERVAL_TICKS;
     private volatile int lastPixelsUpdated = 0;
@@ -1474,6 +1701,10 @@ public final class MapDisplaySyncer {
         return overlappingMaps.size();
     }
 
+    public int getTicketedChunkCount() {
+        return heldTicketChunks.size();
+    }
+
     public List<Integer> getOverlappingMapIds() {
         List<Integer> ids = new ArrayList<>(overlappingMaps.size());
         for (TrackedMap tm : overlappingMaps) {
@@ -1490,15 +1721,36 @@ public final class MapDisplaySyncer {
         return lastSyncNs;
     }
 
-    /** Updates region bounds (e.g. auto-follow resize) and refreshes cache footprint. */
+    /** Updates region bounds (e.g. auto-follow resize) and refreshes cache & ticket footprint. */
     public void updateBox(BoundingBox newBox) {
+        updateBox(this.ticketLevel, newBox);
+    }
+
+    /** Updates region bounds with explicit {@link ServerLevel} for map chunk ticket sync. */
+    public void updateBox(ServerLevel level, BoundingBox newBox) {
         this.box = newBox;
         updateCacheBoundsFromMaps();
+        ServerLevel targetLevel = level != null ? level : this.ticketLevel;
+        if (targetLevel != null) {
+            syncMapChunkTickets(targetLevel);
+        }
         refreshFullyManagedRegistrations();
     }
 
-    /** Releases all global fully-managed map registrations on region unbind. */
+    /** Releases all map chunk tickets and global fully-managed map registrations on region unbind. */
     public void close() {
+        close(this.ticketLevel);
+    }
+
+    /** Releases all map chunk tickets and global fully-managed map registrations on region unbind. */
+    public void close(ServerLevel level) {
+        ServerLevel targetLevel = this.ticketLevel != null ? this.ticketLevel : level;
+        if (targetLevel != null && !heldTicketChunks.isEmpty()) {
+            releaseAllMapChunkTickets(targetLevel);
+        } else {
+            heldTicketChunks.clear();
+            this.ticketLevel = null;
+        }
         if (!registeredManagedMaps.isEmpty()) {
             synchronized (MANAGED_MAP_REFCOUNTS) {
                 for (MapItemSavedData d : registeredManagedMaps) {
@@ -1517,6 +1769,74 @@ public final class MapDisplaySyncer {
         }
         overlappingMaps.clear();
         surfaceCache.clearAll();
+    }
+
+    private void syncMapChunkTickets(ServerLevel level) {
+        if (level == null) {
+            return;
+        }
+        if (ticketLevel != null && ticketLevel != level && !heldTicketChunks.isEmpty()) {
+            releaseAllMapChunkTickets(ticketLevel);
+        }
+        if (overlappingMaps.isEmpty()) {
+            if (!heldTicketChunks.isEmpty()) {
+                releaseAllMapChunkTickets(level);
+            }
+            ticketLevel = null;
+            return;
+        }
+        List<MapFootprint> footprints = new ArrayList<>(overlappingMaps.size());
+        for (int i = 0, n = overlappingMaps.size(); i < n; i++) {
+            TrackedMap tm = overlappingMaps.get(i);
+            if (!tm.data.locked) {
+                footprints.add(new MapFootprint(tm.originX, tm.originZ, tm.step));
+            }
+        }
+        LongOpenHashSet desired = computeMapCoveredChunks(
+                box.minX(), box.minZ(), box.maxX(), box.maxZ(),
+                footprints, MAX_TICKETED_CHUNKS
+        );
+        synchronized (LEVEL_TICKET_LEDGERS) {
+            SharedTicketLedger ledger = LEVEL_TICKET_LEDGERS.computeIfAbsent(level, lvl -> {
+                ServerChunkCache cs = lvl.getChunkSource();
+                return new SharedTicketLedger(new ChunkTicketOps() {
+                    @Override
+                    public void addTicket(int cx, int cz) {
+                        cs.addTicketWithRadius(MapTicketHolder.MAP_DISPLAY_TICKET, new ChunkPos(cx, cz), 0);
+                    }
+
+                    @Override
+                    public void removeTicket(int cx, int cz) {
+                        cs.removeTicketWithRadius(MapTicketHolder.MAP_DISPLAY_TICKET, new ChunkPos(cx, cz), 0);
+                    }
+                });
+            });
+            ledger.sync(heldTicketChunks, desired);
+            if (ledger.isEmpty()) {
+                LEVEL_TICKET_LEDGERS.remove(level);
+            }
+        }
+        ticketLevel = heldTicketChunks.isEmpty() ? null : level;
+    }
+
+    private void releaseAllMapChunkTickets(ServerLevel level) {
+        if (level == null || heldTicketChunks.isEmpty()) {
+            heldTicketChunks.clear();
+            ticketLevel = null;
+            return;
+        }
+        synchronized (LEVEL_TICKET_LEDGERS) {
+            SharedTicketLedger ledger = LEVEL_TICKET_LEDGERS.get(level);
+            if (ledger != null) {
+                ledger.releaseAll(heldTicketChunks);
+                if (ledger.isEmpty()) {
+                    LEVEL_TICKET_LEDGERS.remove(level);
+                }
+            } else {
+                heldTicketChunks.clear();
+            }
+        }
+        ticketLevel = null;
     }
 
     /** Periodically discover loaded maps whose XZ bounds intersect this region. */
@@ -1695,6 +2015,10 @@ public final class MapDisplaySyncer {
         }
 
         updateCacheBoundsFromMaps();
+        // Pin actively covered map-display chunks with lightweight load-only tickets BEFORE
+        // initial sync so remote display chunks stay resident in memory (eliminating repeated
+        // synchronous disk-load spikes when flushing deltas 150-400+ blocks from players).
+        syncMapChunkTickets(level);
 
         // Populate any newly-discovered overlapping map immediately (even chunks outside
         // view-distance!) so new maps created while flying around fill completely in 1 tick

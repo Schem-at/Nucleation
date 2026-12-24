@@ -1,10 +1,10 @@
 # Nucleation Tick Engine (Spigot / Paper / Purpur)
 #
 # Drop the self-contained nucleation-tick-spigot JAR into your server's plugins/ folder.
-# Native Rust mc-tick + Cranelift JIT libraries for Linux x86_64 and macOS arm64 are
-# bundled inside the JAR and extracted automatically.
+# Native Rust mc-tick + Cranelift JIT libraries for Linux x86_64, macOS arm64, and
+# Windows x86_64 are bundled inside the JAR and extracted automatically.
 
-max-region-volume: 16777216
+max-region-volume: 128000000
 max-warp-ticks: 10000000
 default-flush-budget-ms: 12
 default-visual-mode: all
