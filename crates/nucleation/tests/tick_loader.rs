@@ -135,14 +135,17 @@ fn native_volume_budget_is_explicit_and_does_not_change_the_default() {
 fn native_budget_checks_the_padded_world_before_allocating_it() {
     let mut s = UniversalSchematic::new("thin".into());
     let stone = BlockState::new("minecraft:stone");
+    // Unpadded 1x1 strip fits inside `max_cells`, while the 4-block margin on
+    // each side multiplies volume by 9*9 = 81 and exceeds DEFAULT_GROWTH_LIMIT.
+    let thin_len = (mc_tick::world::DEFAULT_GROWTH_LIMIT / 81) + 100;
     s.set_block(0, 0, 0, &stone);
-    s.set_block(399_999, 0, 0, &stone);
+    s.set_block((thin_len - 1) as i32, 0, 0, &stone);
     let result = nucleation::tick::from_schematic_with_volume_limit(
         &s,
         TickSettleMode::InWorld,
         Pos::new(0, 0, 0),
         &[],
-        400_000,
+        thin_len,
     );
     assert!(matches!(result, Err(LoadError::Volume(detail)) if detail.contains("padded")));
 }
