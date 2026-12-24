@@ -7,6 +7,7 @@ import net.minecraft.world.level.BlockEventData;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.NoteBlock;
 import net.minecraft.world.level.block.piston.PistonBaseBlock;
+import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.material.Fluid;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
@@ -51,6 +52,22 @@ public abstract class ServerLevelTickMixin {
         if ((block instanceof PistonBaseBlock || block instanceof NoteBlock)
                 && NucleationRegionManager.isTickSuppressed((ServerLevel) (Object) this, event.pos())) {
             cir.setReturnValue(false);
+        }
+    }
+
+    @Inject(method = "tickPrecipitation", at = @At("HEAD"), cancellable = true)
+    private void nucleation$suppressPrecipitation(BlockPos pos, CallbackInfo ci) {
+        if (NucleationRegionManager.isRegionRandomTicking()) {
+            return;
+        }
+        ServerLevel self = (ServerLevel) (Object) this;
+        if (!NucleationRegionManager.hasRegionInColumn(self, pos.getX(), pos.getZ())) {
+            return;
+        }
+        BlockPos top = self.getHeightmapPos(Heightmap.Types.MOTION_BLOCKING, pos);
+        if (NucleationRegionManager.isTickSuppressed(self, top)
+                || NucleationRegionManager.isTickSuppressed(self, top.below())) {
+            ci.cancel();
         }
     }
 }

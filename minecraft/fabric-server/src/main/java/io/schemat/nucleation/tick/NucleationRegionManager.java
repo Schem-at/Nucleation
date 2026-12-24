@@ -92,6 +92,7 @@ public final class NucleationRegionManager {
     /** Entities that just exited a region and must not be re-adopted by that same region until they leave it. */
     private static final Map<UUID, RegionEngine> EXIT_GRACE = new HashMap<>();
     private static final ThreadLocal<Boolean> FLUSHING = ThreadLocal.withInitial(() -> Boolean.FALSE);
+    private static final ThreadLocal<Boolean> REGION_RANDOM_TICKING = ThreadLocal.withInitial(() -> Boolean.FALSE);
     private static long hudTickCounter = 0;
 
     private static void rebuildRegionArray() {
@@ -111,6 +112,33 @@ public final class NucleationRegionManager {
 
     public static boolean isFlushing() {
         return Boolean.TRUE.equals(FLUSHING.get());
+    }
+
+    public static void beginRegionRandomTick() {
+        REGION_RANDOM_TICKING.set(Boolean.TRUE);
+    }
+
+    public static void endRegionRandomTick() {
+        REGION_RANDOM_TICKING.set(Boolean.FALSE);
+    }
+
+    public static boolean isRegionRandomTicking() {
+        return Boolean.TRUE.equals(REGION_RANDOM_TICKING.get());
+    }
+
+    public static boolean hasRegionInColumn(Level level, int blockX, int blockZ) {
+        RegionEngine[] regions = REGION_ARRAY;
+        if (regions.length == 0 || level == null) {
+            return false;
+        }
+        ResourceKey<Level> dim = level.dimension();
+        for (int i = 0; i < regions.length; i++) {
+            RegionEngine r = regions[i];
+            if (r.getDimension().equals(dim) && r.containsColumn(blockX, blockZ)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public static boolean isHudEnabled(UUID playerUuid) {

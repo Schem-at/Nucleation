@@ -144,6 +144,16 @@ public final class SpigotRegionEngine {
     private long lastEntitySyncTick = -1L;
 
     private final Map<Long, String> pendingInteriorEdits = new LinkedHashMap<>();
+    private final Map<Long, String> pendingSilentInteriorEdits = new LinkedHashMap<>();
+    private final RandomTickScheduler randomTickScheduler = new RandomTickScheduler();
+    private static final java.lang.reflect.Method PAPER_BLOCK_RANDOM_TICK;
+    static {
+        java.lang.reflect.Method m = null;
+        try {
+            m = Block.class.getMethod("randomTick");
+        } catch (NoSuchMethodException ignored) {}
+        PAPER_BLOCK_RANDOM_TICK = m;
+    }
     private final Map<Long, String> pendingHaloEdits = new LinkedHashMap<>();
     private final Map<Long, String> deferredHaloFollowup = new LinkedHashMap<>();
     private final Map<Long, BlockData> lastHaloBlockData = new HashMap<>();
@@ -1221,7 +1231,9 @@ public final class SpigotRegionEngine {
 
         boolean flushHaloNow = paused || rate >= 1.0;
         int syncedEdits = 0;
-        if (!pendingInteriorEdits.isEmpty() || (flushHaloNow && !pendingHaloEdits.isEmpty())) {
+        if (!pendingInteriorEdits.isEmpty()
+                || !pendingSilentInteriorEdits.isEmpty()
+                || (flushHaloNow && !pendingHaloEdits.isEmpty())) {
             yieldRequested.set(true);
             nativeLock.lock();
             try {
@@ -1458,7 +1470,11 @@ public final class SpigotRegionEngine {
         long key = packPos(wx, wy, wz);
         String desc = newData.getAsString();
         if (box.contains(wx, wy, wz)) {
-            pendingInteriorEdits.put(key, desc);
+            if (SpigotRegionManager.isRegionRandomTicking()) {
+                pendingSilentInteriorEdits.put(key, desc);
+            } else {
+                pendingInteriorEdits.put(key, desc);
+            }
             if (isContainerMaterial(newData.getMaterial())) {
                 pendingContainerSyncs.add(key);
             }
@@ -2113,11 +2129,14 @@ public final class SpigotRegionEngine {
     private int flushPendingEditsLocked(boolean includeHalo) {
         if (handle == 0) return 0;
         int interiorCount = pendingInteriorEdits.size();
+        int silentCount = pendingSilentInteriorEdits.size();
         int haloCount = includeHalo ? pendingHaloEdits.size() : 0;
-        int total = interiorCount + haloCount;
+        int total = interiorCount + silentCount + haloCount;
         if (total == 0) return 0;
         if (total == 1) {
-            Map<Long, String> src = interiorCount == 1 ? pendingInteriorEdits : pendingHaloEdits;
+            Map<Long, String> src = interiorCount == 1
+                    ? pendingInteriorEdits
+                    : (silentCount == 1 ? pendingSilentInteriorEdits : pendingHaloEdits);
             Map.Entry<Long, String> only = src.entrySet().iterator().next();
             long k = only.getKey();
             String desc = only.getValue();
@@ -2140,6 +2159,14 @@ public final class SpigotRegionEngine {
             descs[i++] = e.getValue();
         }
         pendingInteriorEdits.clear();
+        for (Map.Entry<Long, String> e : pendingSilentInteriorEdits.entrySet()) {
+            long k = e.getKey();
+            coords[i * 3] = unpackX(k) - originX;
+            coords[i * 3 + 1] = unpackY(k) - originY;
+            coords[i * 3 + 2] = unpackZ(k) - originZ;
+            descs[i++] = e.getValue();
+        }
+        pendingSilentInteriorEdits.clear();
         if (includeHalo) {
             for (Map.Entry<Long, String> e : pendingHaloEdits.entrySet()) {
                 long k = e.getKey();
@@ -2266,6 +2293,8 @@ public final class SpigotRegionEngine {
             lastStats = new StepStats(ticksRun, stopReason, tier, compiledCompiles, jitCodeBytes, elapsedNs, totalTicks);
         }
         lastBlockDeltas = blockDeltaCount;
+        long randomTickDelta = randomTickScheduler.consumeSimTickDelta(totalTicks, ignoreBudget);
+        boolean warpBurst = activeWarp || pendingWarpCompletionMessage != null;
         boolean entitiesNeedSync = ticksRun > 0 || ignoreBudget || totalTicks != lastEntitySyncTick;
         if (blockDeltaCount == 0 && compDeltaCount == 0 && invDeltaCount == 0) {
             if (entitiesNeedSync) {
@@ -2274,6 +2303,9 @@ public final class SpigotRegionEngine {
                     syncNativeEntitiesToWorld(world);
                 }
                 lastEntitySyncTick = totalTicks;
+            }
+            if (randomTickDelta > 0L) {
+                runRegionRandomTicks(world, randomTickDelta, warpBurst);
             }
             lastFlushNs = System.nanoTime() - t0;
             return;
@@ -2435,7 +2467,79 @@ public final class SpigotRegionEngine {
             }
             lastEntitySyncTick = totalTicks;
         }
+        if (randomTickDelta > 0L) {
+            runRegionRandomTicks(world, randomTickDelta, warpBurst);
+        }
         lastFlushNs = System.nanoTime() - t0;
+    }
+
+    /**
+     * Runs region-scaled random ticks on Paper servers (which expose {@code Block.randomTick()}),
+     * scaled linearly by {@code deltaSimTicks} and the world's {@code randomTickSpeed} gamerule.
+     */
+    private void runRegionRandomTicks(World world, long deltaSimTicks, boolean warpBurst) {
+        if (PAPER_BLOCK_RANDOM_TICK == null || deltaSimTicks <= 0L || closed || handle == 0 || world == null) {
+            return;
+        }
+        Integer speedObj = world.getGameRuleValue(org.bukkit.GameRule.RANDOM_TICK_SPEED);
+        int randomTickSpeed = speedObj != null ? speedObj : 0;
+        if (randomTickSpeed <= 0) {
+            return;
+        }
+        int spanX = box.maxX() - box.minX() + 1;
+        int spanY = box.maxY() - box.minY() + 1;
+        int spanZ = box.maxZ() - box.minZ() + 1;
+        long totalVol = (long) spanX * spanY * spanZ;
+        int plannedPicks = randomTickScheduler.planBlockPicks(deltaSimTicks, randomTickSpeed, totalVol, warpBurst);
+        if (plannedPicks <= 0) {
+            return;
+        }
+        long maxNanos = warpBurst ? RandomTickScheduler.MAX_NANOS_ON_WARP : RandomTickScheduler.MAX_NANOS_PER_TICK;
+        long deadline = System.nanoTime() + maxNanos;
+        java.util.concurrent.ThreadLocalRandom rng = java.util.concurrent.ThreadLocalRandom.current();
+        int executedPicks = 0;
+
+        SpigotRegionManager.beginRegionRandomTick();
+        try {
+            for (int i = 0; i < plannedPicks; i++) {
+                if ((i & 63) == 63 && System.nanoTime() >= deadline) {
+                    break;
+                }
+                int rx = box.minX() + rng.nextInt(spanX);
+                int ry = box.minY() + rng.nextInt(spanY);
+                int rz = box.minZ() + rng.nextInt(spanZ);
+                if (!world.isChunkLoaded(rx >> 4, rz >> 4)) {
+                    executedPicks++;
+                    continue;
+                }
+                Block blk = world.getBlockAt(rx, ry, rz);
+                if (!blk.getType().isAir()) {
+                    try {
+                        PAPER_BLOCK_RANDOM_TICK.invoke(blk);
+                    } catch (Throwable ignored) {}
+                }
+                executedPicks++;
+            }
+        } finally {
+            SpigotRegionManager.endRegionRandomTick();
+        }
+        randomTickScheduler.consumeExecutedBlockPicks(executedPicks);
+
+        if (!pendingSilentInteriorEdits.isEmpty()) {
+            yieldRequested.set(true);
+            nativeLock.lock();
+            try {
+                yieldRequested.set(false);
+                if (handle != 0) {
+                    flushPendingEditsLocked(false);
+                }
+            } finally {
+                nativeLock.unlock();
+            }
+            if (mapSyncer.hasOverlappingMaps()) {
+                mapSyncer.flushDirtyPixels(world);
+            }
+        }
     }
 
     private void drainAndHandOffExitedEntities(World world) {

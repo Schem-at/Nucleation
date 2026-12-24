@@ -4,6 +4,8 @@
   "compatibilityLevel": "JAVA_25",
   "mixins": [
     "ServerLevelTickMixin",
+    "BlockStateRandomTickMixin",
+    "FluidStateRandomTickMixin",
     "ServerLevelEntityTickMixin",
     "LevelBlockEntityTickMixin",
     "BlockEntityChangedMixin",

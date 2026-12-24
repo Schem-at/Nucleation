@@ -60,6 +60,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.sounds.SoundEvents;
 import net.minecraft.sounds.SoundSource;
+import net.minecraft.util.RandomSource;
 import net.minecraft.world.BossEvent;
 import net.minecraft.world.Clearable;
 import net.minecraft.world.Container;
@@ -109,7 +110,9 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.gamerules.GameRules;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
+import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.ticks.LevelChunkTicks;
@@ -282,6 +285,10 @@ public final class RegionEngine {
 
     // Batched external interior edits (always flushed immediately on every server tick).
     private final Map<BlockPos, BlockState> pendingInteriorEdits = new LinkedHashMap<>();
+    // Silent interior mutations produced by region-scaled random ticks / precipitation
+    // (synced into native mc-tick without triggering player edit notices or shader ripples).
+    private final Map<BlockPos, BlockState> pendingSilentInteriorEdits = new LinkedHashMap<>();
+    private final RandomTickScheduler randomTickScheduler = new RandomTickScheduler();
     // Batched external halo signal updates (silent; for slow rate < 1.0 regions, held until the
     // next sim tick with rising-edge latching so brief 20 TPS vanilla pulses are never dropped).
     private final Map<BlockPos, BlockState> pendingHaloEdits = new LinkedHashMap<>();
@@ -1062,6 +1069,11 @@ public final class RegionEngine {
 
     public boolean contains(BlockPos pos) {
         return box.isInside(pos);
+    }
+
+    public boolean containsColumn(int blockX, int blockZ) {
+        return blockX >= box.minX() && blockX <= box.maxX()
+                && blockZ >= box.minZ() && blockZ <= box.maxZ();
     }
 
     public boolean containsWithHalo(BlockPos pos) {
@@ -2371,7 +2383,9 @@ public final class RegionEngine {
         // the region actually steps a sim tick so brief 20 TPS vanilla pulses are never dropped!
         boolean flushHaloNow = paused || rate >= 1.0;
         int syncedInteriorEdits = 0;
-        if (!pendingInteriorEdits.isEmpty() || (flushHaloNow && !pendingHaloEdits.isEmpty())) {
+        if (!pendingInteriorEdits.isEmpty()
+                || !pendingSilentInteriorEdits.isEmpty()
+                || (flushHaloNow && !pendingHaloEdits.isEmpty())) {
             yieldRequested.set(true);
             nativeLock.lock();
             try {
@@ -3614,7 +3628,11 @@ public final class RegionEngine {
             mapSyncer.invalidateColumn(imm.getX(), imm.getZ());
         }
         if (box.isInside(imm)) {
-            pendingInteriorEdits.put(imm, newState);
+            if (NucleationRegionManager.isRegionRandomTicking()) {
+                pendingSilentInteriorEdits.put(imm, newState);
+            } else {
+                pendingInteriorEdits.put(imm, newState);
+            }
             if (newState.hasBlockEntity()) {
                 pendingContainerSyncs.putIfAbsent(imm, Boolean.FALSE);
             }
@@ -3657,13 +3675,16 @@ public final class RegionEngine {
             return 0;
         }
         int interiorCount = pendingInteriorEdits.size();
+        int silentCount = pendingSilentInteriorEdits.size();
         int haloCount = includeHalo ? pendingHaloEdits.size() : 0;
-        int total = interiorCount + haloCount;
+        int total = interiorCount + silentCount + haloCount;
         if (total == 0) {
             return 0;
         }
         if (total == 1) {
-            Map<BlockPos, BlockState> src = interiorCount == 1 ? pendingInteriorEdits : pendingHaloEdits;
+            Map<BlockPos, BlockState> src = interiorCount == 1
+                    ? pendingInteriorEdits
+                    : (silentCount == 1 ? pendingSilentInteriorEdits : pendingHaloEdits);
             Map.Entry<BlockPos, BlockState> only = src.entrySet().iterator().next();
             BlockPos wp = only.getKey();
             String desc = BlockStateParser.serialize(only.getValue());
@@ -3692,6 +3713,15 @@ public final class RegionEngine {
             i++;
         }
         pendingInteriorEdits.clear();
+        for (Map.Entry<BlockPos, BlockState> entry : pendingSilentInteriorEdits.entrySet()) {
+            BlockPos wp = entry.getKey();
+            coords[i * 3] = wp.getX() - originX;
+            coords[i * 3 + 1] = wp.getY() - originY;
+            coords[i * 3 + 2] = wp.getZ() - originZ;
+            descs[i] = BlockStateParser.serialize(entry.getValue());
+            i++;
+        }
+        pendingSilentInteriorEdits.clear();
         if (includeHalo) {
             for (Map.Entry<BlockPos, BlockState> entry : pendingHaloEdits.entrySet()) {
                 BlockPos wp = entry.getKey();
@@ -4578,6 +4608,8 @@ public final class RegionEngine {
                     ticksRun, stopReason, tier, compiledCompiles, jitCodeBytes, elapsedNs, totalTicks);
         }
         lastBlockDeltas = blockDeltaCount;
+        long randomTickDelta = randomTickScheduler.consumeSimTickDelta(totalTicks, ignoreBudget);
+        boolean warpBurst = activeWarp || pendingWarpCompletionMessage != null;
         // Async fast regions (rate > INLINE_RATE_THRESHOLD) step ticks in workerLoop
         // and drain here with ticksRun == 0, so also detect progress via totalTicks!
         boolean entitiesNeedSync = ticksRun > 0 || ignoreBudget || totalTicks != lastEntitySyncTick;
@@ -4603,6 +4635,9 @@ public final class RegionEngine {
                     G4mespeedBridge.onRegionSimTickAdvanced(level, this, (int) ticksRun);
                 }
                 lastEntitySyncTick = totalTicks;
+            }
+            if (randomTickDelta > 0L) {
+                runRegionRandomTicks(level, randomTickDelta, warpBurst);
             }
             lastFlushNs = System.nanoTime() - t0;
             return;
@@ -4892,7 +4927,197 @@ public final class RegionEngine {
             }
             lastEntitySyncTick = totalTicks;
         }
+        if (randomTickDelta > 0L) {
+            runRegionRandomTicks(level, randomTickDelta, warpBurst);
+        }
         lastFlushNs = System.nanoTime() - t0;
+    }
+
+    /**
+     * Runs region-scaled vanilla block/fluid random ticks and precipitation
+     * proportional to the exact simulation ticks advanced ({@code deltaSimTicks}).
+     *
+     * <p>Skips chunk sections where {@code LevelChunkSection.isRandomlyTicking()}
+     * is false in O(1), so pure redstone regions incur zero overhead. Any block
+     * changes produced by random ticks (crops, saplings, sugar cane, bamboo,
+     * cactus, grass, leaves, redstone ore, copper oxidation, ice melting, fire)
+     * are silently synced into {@code mc-tick} so observers/pistons react at the
+     * region's TPS without triggering player edit notices.
+     */
+    private void runRegionRandomTicks(ServerLevel level, long deltaSimTicks, boolean warpBurst) {
+        if (deltaSimTicks <= 0L || closed || handle == 0) {
+            return;
+        }
+        Integer speedObj = level.getGameRules().get(GameRules.RANDOM_TICK_SPEED);
+        int randomTickSpeed = speedObj != null ? speedObj : 0;
+        if (randomTickSpeed <= 0) {
+            return;
+        }
+
+        int minX = box.minX(), minY = box.minY(), minZ = box.minZ();
+        int maxX = box.maxX(), maxY = box.maxY(), maxZ = box.maxZ();
+        ServerChunkCache chunkSource = level.getChunkSource();
+        RandomSource rng = level.getRandom();
+
+        // 1. Collect overlapping loaded sections that actually contain randomly ticking blocks/fluids.
+        int minCx = minX >> 4, maxCx = maxX >> 4;
+        int minCz = minZ >> 4, maxCz = maxZ >> 4;
+        int cap = 16;
+        LevelChunkSection[] secs = new LevelChunkSection[cap];
+        int[] baseX = new int[cap];
+        int[] baseY = new int[cap];
+        int[] baseZ = new int[cap];
+        int[] x0 = new int[cap];
+        int[] y0 = new int[cap];
+        int[] z0 = new int[cap];
+        int[] dx = new int[cap];
+        int[] dy = new int[cap];
+        int[] dz = new int[cap];
+        long[] prefixVol = new long[cap];
+        int activeCount = 0;
+        long totalActiveVol = 0L;
+
+        for (int cx = minCx; cx <= maxCx; cx++) {
+            int chunkMinX = cx << 4;
+            int sx0 = Math.max(0, minX - chunkMinX);
+            int sx1 = Math.min(15, maxX - chunkMinX);
+            int sdx = sx1 - sx0 + 1;
+            for (int cz = minCz; cz <= maxCz; cz++) {
+                LevelChunk chunk = chunkSource.getChunkNow(cx, cz);
+                if (chunk == null) {
+                    continue;
+                }
+                int chunkMinZ = cz << 4;
+                int sz0 = Math.max(0, minZ - chunkMinZ);
+                int sz1 = Math.min(15, maxZ - chunkMinZ);
+                int sdz = sz1 - sz0 + 1;
+                LevelChunkSection[] chunkSections = chunk.getSections();
+                int minSecIdx = Math.max(0, chunk.getSectionIndex(minY));
+                int maxSecIdx = Math.min(chunkSections.length - 1, chunk.getSectionIndex(maxY));
+                for (int si = minSecIdx; si <= maxSecIdx; si++) {
+                    LevelChunkSection sec = chunkSections[si];
+                    if (sec == null || !sec.isRandomlyTicking()) {
+                        continue;
+                    }
+                    int secMinY = SectionPos.sectionToBlockCoord(chunk.getSectionYFromSectionIndex(si));
+                    int sy0 = Math.max(0, minY - secMinY);
+                    int sy1 = Math.min(15, maxY - secMinY);
+                    int sdy = sy1 - sy0 + 1;
+                    if (sdy <= 0) {
+                        continue;
+                    }
+                    if (activeCount == cap) {
+                        cap *= 2;
+                        secs = java.util.Arrays.copyOf(secs, cap);
+                        baseX = java.util.Arrays.copyOf(baseX, cap);
+                        baseY = java.util.Arrays.copyOf(baseY, cap);
+                        baseZ = java.util.Arrays.copyOf(baseZ, cap);
+                        x0 = java.util.Arrays.copyOf(x0, cap);
+                        y0 = java.util.Arrays.copyOf(y0, cap);
+                        z0 = java.util.Arrays.copyOf(z0, cap);
+                        dx = java.util.Arrays.copyOf(dx, cap);
+                        dy = java.util.Arrays.copyOf(dy, cap);
+                        dz = java.util.Arrays.copyOf(dz, cap);
+                        prefixVol = java.util.Arrays.copyOf(prefixVol, cap);
+                    }
+                    secs[activeCount] = sec;
+                    baseX[activeCount] = chunkMinX;
+                    baseY[activeCount] = secMinY;
+                    baseZ[activeCount] = chunkMinZ;
+                    x0[activeCount] = sx0;
+                    y0[activeCount] = sy0;
+                    z0[activeCount] = sz0;
+                    dx[activeCount] = sdx;
+                    dy[activeCount] = sdy;
+                    dz[activeCount] = sdz;
+                    totalActiveVol += (long) sdx * sdy * sdz;
+                    prefixVol[activeCount] = totalActiveVol;
+                    activeCount++;
+                }
+            }
+        }
+
+        int plannedPicks = randomTickScheduler.planBlockPicks(deltaSimTicks, randomTickSpeed, totalActiveVol, warpBurst);
+        long areaXZ = (long) (maxX - minX + 1) * (maxZ - minZ + 1);
+        int precipTicks = randomTickScheduler.consumePrecipTicks(deltaSimTicks, randomTickSpeed, areaXZ);
+        if (plannedPicks <= 0 && precipTicks <= 0) {
+            return;
+        }
+
+        long maxNanos = warpBurst ? RandomTickScheduler.MAX_NANOS_ON_WARP : RandomTickScheduler.MAX_NANOS_PER_TICK;
+        long deadline = System.nanoTime() + maxNanos;
+        int executedPicks = 0;
+
+        NucleationRegionManager.beginRegionRandomTick();
+        try {
+            if (plannedPicks > 0 && activeCount > 0) {
+                for (int i = 0; i < plannedPicks; i++) {
+                    if ((i & 63) == 63 && System.nanoTime() >= deadline) {
+                        break;
+                    }
+                    int idx = activeCount == 1
+                            ? 0
+                            : RandomTickScheduler.pickWeightedIndex(prefixVol, activeCount, nextLongBounded(rng, totalActiveVol));
+                    int lx = x0[idx] + rng.nextInt(dx[idx]);
+                    int ly = y0[idx] + rng.nextInt(dy[idx]);
+                    int lz = z0[idx] + rng.nextInt(dz[idx]);
+                    BlockState state = secs[idx].getBlockState(lx, ly, lz);
+                    if (state.isRandomlyTicking()) {
+                        BlockPos bp = new BlockPos(baseX[idx] + lx, baseY[idx] + ly, baseZ[idx] + lz);
+                        state.randomTick(level, bp, rng);
+                    }
+                    FluidState fluid = state.getFluidState();
+                    if (fluid.isRandomlyTicking()) {
+                        BlockPos bp = new BlockPos(baseX[idx] + lx, baseY[idx] + ly, baseZ[idx] + lz);
+                        fluid.randomTick(level, bp, rng);
+                    }
+                    executedPicks++;
+                }
+            }
+            if (precipTicks > 0) {
+                int spanX = maxX - minX + 1;
+                int spanZ = maxZ - minZ + 1;
+                for (int i = 0; i < precipTicks; i++) {
+                    int rx = minX + rng.nextInt(spanX);
+                    int rz = minZ + rng.nextInt(spanZ);
+                    if (chunkSource.getChunkNow(rx >> 4, rz >> 4) == null) {
+                        continue;
+                    }
+                    BlockPos probe = new BlockPos(rx, 0, rz);
+                    BlockPos top = level.getHeightmapPos(Heightmap.Types.MOTION_BLOCKING, probe);
+                    if (box.isInside(top) || box.isInside(top.below())) {
+                        level.tickPrecipitation(probe);
+                    }
+                }
+            }
+        } finally {
+            NucleationRegionManager.endRegionRandomTick();
+        }
+        randomTickScheduler.consumeExecutedBlockPicks(executedPicks);
+
+        // Immediately sync any blocks mutated by random ticks into mc-tick so observers/pistons react cleanly.
+        if (!pendingSilentInteriorEdits.isEmpty()) {
+            yieldRequested.set(true);
+            nativeLock.lock();
+            try {
+                yieldRequested.set(false);
+                if (handle != 0) {
+                    flushPendingEditsLocked(false);
+                }
+            } finally {
+                nativeLock.unlock();
+            }
+            if (mapSyncer.hasOverlappingMaps() && mapSyncer.hasDirtyColumns()) {
+                mapSyncer.flushDirtyPixels(level);
+            }
+        }
+    }
+
+    private static long nextLongBounded(RandomSource rng, long bound) {
+        if (bound <= Integer.MAX_VALUE) {
+            return rng.nextInt((int) bound);
+        }
+        return Math.floorMod(rng.nextLong(), bound);
     }
 
     /**

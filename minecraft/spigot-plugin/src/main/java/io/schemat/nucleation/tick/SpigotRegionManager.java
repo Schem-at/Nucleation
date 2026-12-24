@@ -34,6 +34,7 @@ public final class SpigotRegionManager {
     private static volatile SpigotRegionEngine[] REGION_ARRAY = new SpigotRegionEngine[0];
     private static final Set<UUID> HUD_SUBSCRIBERS = ConcurrentHashMap.newKeySet();
     private static final ThreadLocal<Boolean> FLUSHING = ThreadLocal.withInitial(() -> Boolean.FALSE);
+    private static final ThreadLocal<Boolean> REGION_RANDOM_TICKING = ThreadLocal.withInitial(() -> Boolean.FALSE);
     private static long hudTick = 0;
 
     private SpigotRegionManager() {}
@@ -45,6 +46,9 @@ public final class SpigotRegionManager {
     public static void beginFlush() { FLUSHING.set(Boolean.TRUE); }
     public static void endFlush() { FLUSHING.set(Boolean.FALSE); }
     public static boolean isFlushing() { return Boolean.TRUE.equals(FLUSHING.get()); }
+    public static void beginRegionRandomTick() { REGION_RANDOM_TICKING.set(Boolean.TRUE); }
+    public static void endRegionRandomTick() { REGION_RANDOM_TICKING.set(Boolean.FALSE); }
+    public static boolean isRegionRandomTicking() { return Boolean.TRUE.equals(REGION_RANDOM_TICKING.get()); }
 
     public static boolean toggleHud(UUID id) {
         if (!HUD_SUBSCRIBERS.add(id)) {

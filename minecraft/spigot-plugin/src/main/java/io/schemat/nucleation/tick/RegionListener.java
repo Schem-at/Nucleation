@@ -22,11 +22,17 @@ import org.bukkit.event.block.BlockDispenseEvent;
 import org.bukkit.event.block.BlockFadeEvent;
 import org.bukkit.event.block.BlockFormEvent;
 import org.bukkit.event.block.BlockFromToEvent;
+import org.bukkit.event.block.BlockGrowEvent;
+import org.bukkit.event.block.BlockIgniteEvent;
 import org.bukkit.event.block.BlockPhysicsEvent;
 import org.bukkit.event.block.BlockPistonExtendEvent;
 import org.bukkit.event.block.BlockPistonRetractEvent;
 import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.event.block.BlockRedstoneEvent;
+import org.bukkit.event.block.BlockSpreadEvent;
+import org.bukkit.event.block.LeavesDecayEvent;
+import org.bukkit.event.block.MoistureChangeEvent;
+import org.bukkit.event.world.StructureGrowEvent;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryCloseEvent;
 import org.bukkit.event.inventory.InventoryDragEvent;
@@ -215,6 +221,12 @@ final class RegionListener implements Listener {
     public void onFade(BlockFadeEvent e) {
         if (SpigotRegionManager.isFlushing()) return;
         Block b = e.getBlock();
+        if (SpigotRegionManager.isRegionRandomTicking()) {
+            if (SpigotRegionManager.findContainingWithHalo(b.getWorld(), b.getX(), b.getY(), b.getZ()) != null) {
+                SpigotRegionManager.onExternalSetBlock(b.getWorld(), b.getX(), b.getY(), b.getZ(), e.getNewState().getBlockData());
+            }
+            return;
+        }
         if (SpigotRegionManager.findContaining(b.getWorld(), b.getX(), b.getY(), b.getZ()) != null) {
             e.setCancelled(true);
         }
@@ -224,6 +236,12 @@ final class RegionListener implements Listener {
     public void onForm(BlockFormEvent e) {
         if (SpigotRegionManager.isFlushing()) return;
         Block b = e.getBlock();
+        if (SpigotRegionManager.isRegionRandomTicking()) {
+            if (SpigotRegionManager.findContainingWithHalo(b.getWorld(), b.getX(), b.getY(), b.getZ()) != null) {
+                SpigotRegionManager.onExternalSetBlock(b.getWorld(), b.getX(), b.getY(), b.getZ(), e.getNewState().getBlockData());
+            }
+            return;
+        }
         if (SpigotRegionManager.findContaining(b.getWorld(), b.getX(), b.getY(), b.getZ()) != null) {
             e.setCancelled(true);
         }
@@ -233,6 +251,110 @@ final class RegionListener implements Listener {
     public void onBurn(BlockBurnEvent e) {
         if (SpigotRegionManager.isFlushing()) return;
         Block b = e.getBlock();
+        if (SpigotRegionManager.isRegionRandomTicking()) {
+            if (SpigotRegionManager.findContainingWithHalo(b.getWorld(), b.getX(), b.getY(), b.getZ()) != null) {
+                SpigotRegionManager.onExternalSetBlock(b.getWorld(), b.getX(), b.getY(), b.getZ(), Bukkit.createBlockData(Material.AIR));
+            }
+            return;
+        }
+        if (SpigotRegionManager.findContaining(b.getWorld(), b.getX(), b.getY(), b.getZ()) != null) {
+            e.setCancelled(true);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onGrow(BlockGrowEvent e) {
+        if (SpigotRegionManager.isFlushing()) return;
+        Block b = e.getBlock();
+        if (SpigotRegionManager.isRegionRandomTicking()) {
+            if (SpigotRegionManager.findContainingWithHalo(b.getWorld(), b.getX(), b.getY(), b.getZ()) != null) {
+                SpigotRegionManager.onExternalSetBlock(b.getWorld(), b.getX(), b.getY(), b.getZ(), e.getNewState().getBlockData());
+            }
+            return;
+        }
+        if (SpigotRegionManager.findContaining(b.getWorld(), b.getX(), b.getY(), b.getZ()) != null) {
+            e.setCancelled(true);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onSpread(BlockSpreadEvent e) {
+        if (SpigotRegionManager.isFlushing()) return;
+        Block b = e.getBlock();
+        Block src = e.getSource();
+        if (SpigotRegionManager.isRegionRandomTicking()) {
+            if (SpigotRegionManager.findContainingWithHalo(b.getWorld(), b.getX(), b.getY(), b.getZ()) != null) {
+                SpigotRegionManager.onExternalSetBlock(b.getWorld(), b.getX(), b.getY(), b.getZ(), e.getNewState().getBlockData());
+            }
+            return;
+        }
+        if (SpigotRegionManager.findContaining(b.getWorld(), b.getX(), b.getY(), b.getZ()) != null
+                || (src != null && SpigotRegionManager.findContaining(src.getWorld(), src.getX(), src.getY(), src.getZ()) != null)) {
+            e.setCancelled(true);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onLeavesDecay(LeavesDecayEvent e) {
+        if (SpigotRegionManager.isFlushing()) return;
+        Block b = e.getBlock();
+        if (SpigotRegionManager.isRegionRandomTicking()) {
+            if (SpigotRegionManager.findContainingWithHalo(b.getWorld(), b.getX(), b.getY(), b.getZ()) != null) {
+                SpigotRegionManager.onExternalSetBlock(b.getWorld(), b.getX(), b.getY(), b.getZ(), Bukkit.createBlockData(Material.AIR));
+            }
+            return;
+        }
+        if (SpigotRegionManager.findContaining(b.getWorld(), b.getX(), b.getY(), b.getZ()) != null) {
+            e.setCancelled(true);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onMoistureChange(MoistureChangeEvent e) {
+        if (SpigotRegionManager.isFlushing()) return;
+        Block b = e.getBlock();
+        if (SpigotRegionManager.isRegionRandomTicking()) {
+            if (SpigotRegionManager.findContainingWithHalo(b.getWorld(), b.getX(), b.getY(), b.getZ()) != null) {
+                SpigotRegionManager.onExternalSetBlock(b.getWorld(), b.getX(), b.getY(), b.getZ(), e.getNewState().getBlockData());
+            }
+            return;
+        }
+        if (SpigotRegionManager.findContaining(b.getWorld(), b.getX(), b.getY(), b.getZ()) != null) {
+            e.setCancelled(true);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onStructureGrow(StructureGrowEvent e) {
+        if (SpigotRegionManager.isFlushing()) return;
+        Location loc = e.getLocation();
+        if (SpigotRegionManager.isRegionRandomTicking()) {
+            for (org.bukkit.block.BlockState bs : e.getBlocks()) {
+                if (SpigotRegionManager.findContainingWithHalo(bs.getWorld(), bs.getX(), bs.getY(), bs.getZ()) != null) {
+                    SpigotRegionManager.onExternalSetBlock(bs.getWorld(), bs.getX(), bs.getY(), bs.getZ(), bs.getBlockData());
+                }
+            }
+            return;
+        }
+        if (loc.getWorld() != null && SpigotRegionManager.findContaining(loc.getWorld(), loc.getBlockX(), loc.getBlockY(), loc.getBlockZ()) != null) {
+            e.setCancelled(true);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onBlockIgnite(BlockIgniteEvent e) {
+        if (SpigotRegionManager.isFlushing()) return;
+        BlockIgniteEvent.IgniteCause cause = e.getCause();
+        if (cause != BlockIgniteEvent.IgniteCause.SPREAD && cause != BlockIgniteEvent.IgniteCause.LAVA) {
+            return;
+        }
+        Block b = e.getBlock();
+        if (SpigotRegionManager.isRegionRandomTicking()) {
+            if (SpigotRegionManager.findContainingWithHalo(b.getWorld(), b.getX(), b.getY(), b.getZ()) != null) {
+                SpigotRegionManager.onExternalSetBlock(b.getWorld(), b.getX(), b.getY(), b.getZ(), Bukkit.createBlockData(Material.FIRE));
+            }
+            return;
+        }
         if (SpigotRegionManager.findContaining(b.getWorld(), b.getX(), b.getY(), b.getZ()) != null) {
             e.setCancelled(true);
         }
