@@ -137,7 +137,7 @@ fn native_budget_checks_the_padded_world_before_allocating_it() {
     let stone = BlockState::new("minecraft:stone");
     // Unpadded 1x1 strip fits inside `max_cells`, while the 4-block margin on
     // each side multiplies volume by 9*9 = 81 and exceeds DEFAULT_GROWTH_LIMIT.
-    let thin_len = (mc_tick::world::DEFAULT_GROWTH_LIMIT / 81) + 100;
+    let thin_len = ((mc_tick::world::DEFAULT_GROWTH_LIMIT / 81) + 100) as usize;
     s.set_block(0, 0, 0, &stone);
     s.set_block((thin_len - 1) as i32, 0, 0, &stone);
     let result = nucleation::tick::from_schematic_with_volume_limit(
