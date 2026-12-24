@@ -960,6 +960,231 @@ pub struct Wire<R: WireWorld + Clone> {
     pub rules: R,
 }
 
+/// Stateless, zero-allocation falling-edge compressor for vanilla redstone dust.
+///
+/// When a connected lit wire component (`<= 48` cells) loses all external power
+/// sources and has zero watching observers and zero reading comparators, vanilla's
+/// `15->13->11->...->1` intermediate steps are 100% unobservable to repeaters,
+/// torches, lamps, and pistons (every cell stays `powered > 0` and every cell
+/// still drops `1->0` in exact vanilla wave order on the very next pass).
+///
+/// Clamping downstream lit cells straight to `power = 1` and dropping the head
+/// cell to `0` collapses quadratic `O(L^2)` falling waves into a single `O(L)`
+/// `1->0` vanilla pass with zero cache memory or invalidation overhead.
+#[inline(never)]
+fn try_compress_falling_edge(
+    rules: &crate::vanilla::VanillaRules,
+    ctx: &mut TickCtx<'_>,
+    start_pos: Pos,
+    start_idx: usize,
+    row: isize,
+    layer: isize,
+) -> bool {
+    use crate::behaviour::{CHUNK_HAS_WIRE_SHAPE_WATCHER, FLAG_SHAPE_WATCHES_WIRE_POWER};
+    use crate::vanilla::{INFO_COMPARATOR, INFO_CONDUCTOR, INFO_LIT_WIRE, SHIFT_LEVEL};
+
+    #[cfg(feature = "live-wire-plans")]
+    if ctx.world.is_hybrid_tracking() {
+        return false;
+    }
+    let Some(table) = ctx.behaviours else {
+        return false;
+    };
+    if table.has_custom || !rules.has_power_info() {
+        return false;
+    }
+
+    const MAX_CELLS: usize = 128;
+    let pinfo = rules.power_info_slice();
+    let rules_ptr = pinfo.as_ptr() as usize;
+    let meta_ver = table.chunk_meta_version();
+    let orth_steps: [isize; 6] = [-layer, layer, -row, row, -1, 1];
+    let horiz: [(isize, i32, i32); 4] = [
+        (-row, 0, -1),
+        (row, 0, 1),
+        (-1, -1, 0),
+        (1, 1, 0),
+    ];
+
+    let mut visited_pos = [start_pos; MAX_CELLS];
+    let mut visited_idx = [0usize; MAX_CELLS];
+    let mut visited_state1 = [StateId::AIR; MAX_CELLS];
+    let mut visited_oldp = [0u8; MAX_CELLS];
+    let mut len = 1usize;
+    visited_idx[0] = start_idx;
+
+    {
+        let states = ctx.world.raw_states();
+        let st0 = states[start_idx];
+        let Some(s1_0) = rules.wire_with_power_state(st0, 1) else {
+            return false;
+        };
+        visited_state1[0] = s1_0;
+        visited_oldp[0] = ((pinfo[st0.raw() as usize] >> SHIFT_LEVEL) & 15) as u8;
+
+        let mut head = 0usize;
+        while head < len {
+            let u_pos = visited_pos[head];
+            let u_idx = visited_idx[head];
+            head += 1;
+
+            if head > 1
+                && (ctx.world.local_reader(u_pos).is_none() || !ctx.world.in_sim_bounds(u_pos))
+            {
+                return false;
+            }
+
+            // 1. Check for any watching observer on the 6 orthogonal faces.
+            if (ctx.world.orth_listener_bits_interior(meta_ver, u_pos)
+                & CHUNK_HAS_WIRE_SHAPE_WATCHER)
+                != 0
+            {
+                for &os in &orth_steps {
+                    let ns = states[u_idx.wrapping_add_signed(os)];
+                    if ns != StateId::AIR
+                        && (table.flags_of(ns) & FLAG_SHAPE_WATCHES_WIRE_POWER) != 0
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            // 2. Check for any comparator directly adjacent or reading through an
+            //    adjacent conductor block.
+            for (oi, &os) in orth_steps.iter().enumerate() {
+                let nidx = u_idx.wrapping_add_signed(os);
+                let ns = states[nidx];
+                if ns == StateId::AIR {
+                    continue;
+                }
+                let ni = pinfo.get(ns.raw() as usize).copied().unwrap_or(0);
+                if ni & INFO_COMPARATOR != 0 {
+                    return false;
+                }
+                if ni & INFO_CONDUCTOR != 0 {
+                    let opp = oi ^ 1;
+                    for (ci, &cs) in orth_steps.iter().enumerate() {
+                        if ci == opp {
+                            continue;
+                        }
+                        let cs_st = states[nidx.wrapping_add_signed(cs)];
+                        if cs_st != StateId::AIR
+                            && (pinfo.get(cs_st.raw() as usize).copied().unwrap_or(0)
+                                & INFO_COMPARATOR)
+                                != 0
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+
+            // 3. Check external non-wire power feeding `u_pos`: any live source
+            //    means this is NOT a pure drop-to-0 falling edge.
+            if !ctx.world.no_non_wire_power_near_interior(rules_ptr, u_pos) {
+                match rules.block_signal_cursor(ctx.world, ctx.comparator_out, u_pos) {
+                    Some(0) => {}
+                    _ => return false,
+                }
+            }
+
+            // 4. Discover connected lit wire neighbors (exact vanilla connectivity).
+            let up_st = states[u_idx.wrapping_add_signed(layer)];
+            let covered = (pinfo.get(up_st.raw() as usize).copied().unwrap_or(0) & INFO_CONDUCTOR)
+                != 0;
+            for &(hstep, dx, dz) in &horiz {
+                let side_idx = u_idx.wrapping_add_signed(hstep);
+                let side_st = states[side_idx];
+                let side_info = pinfo.get(side_st.raw() as usize).copied().unwrap_or(0);
+                let side_solid = (side_info & INFO_CONDUCTOR) != 0;
+
+                // Same-level neighbor.
+                if side_info & INFO_LIT_WIRE != 0 {
+                    if !visited_idx[..len].contains(&side_idx) {
+                        if len >= MAX_CELLS {
+                            return false;
+                        }
+                        let Some(s1) = rules.wire_with_power_state(side_st, 1) else {
+                            return false;
+                        };
+                        visited_pos[len] = Pos::new(u_pos.x + dx, u_pos.y, u_pos.z + dz);
+                        visited_idx[len] = side_idx;
+                        visited_state1[len] = s1;
+                        visited_oldp[len] = ((side_info >> SHIFT_LEVEL) & 15) as u8;
+                        len += 1;
+                    }
+                }
+                // Step-up neighbor (wire atop adjacent block when `u` isn't covered).
+                if !covered {
+                    let up_side_idx = side_idx.wrapping_add_signed(layer);
+                    let up_side_st = states[up_side_idx];
+                    let up_side_info = pinfo.get(up_side_st.raw() as usize).copied().unwrap_or(0);
+                    if (up_side_info & INFO_LIT_WIRE) != 0
+                        && !visited_idx[..len].contains(&up_side_idx)
+                    {
+                        if len >= MAX_CELLS {
+                            return false;
+                        }
+                        let Some(s1) = rules.wire_with_power_state(up_side_st, 1) else {
+                            return false;
+                        };
+                        visited_pos[len] = Pos::new(u_pos.x + dx, u_pos.y + 1, u_pos.z + dz);
+                        visited_idx[len] = up_side_idx;
+                        visited_state1[len] = s1;
+                        visited_oldp[len] = ((up_side_info >> SHIFT_LEVEL) & 15) as u8;
+                        len += 1;
+                    }
+                }
+                // Step-down neighbor (wire below adjacent non-conductor).
+                if !side_solid {
+                    let dn_side_idx = side_idx.wrapping_add_signed(-layer);
+                    let dn_side_st = states[dn_side_idx];
+                    let dn_side_info = pinfo.get(dn_side_st.raw() as usize).copied().unwrap_or(0);
+                    if (dn_side_info & INFO_LIT_WIRE) != 0
+                        && !visited_idx[..len].contains(&dn_side_idx)
+                    {
+                        if len >= MAX_CELLS {
+                            return false;
+                        }
+                        let Some(s1) = rules.wire_with_power_state(dn_side_st, 1) else {
+                            return false;
+                        };
+                        visited_pos[len] = Pos::new(u_pos.x + dx, u_pos.y - 1, u_pos.z + dz);
+                        visited_idx[len] = dn_side_idx;
+                        visited_state1[len] = s1;
+                        visited_oldp[len] = ((dn_side_info >> SHIFT_LEVEL) & 15) as u8;
+                        len += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    if len <= 1 {
+        return false;
+    }
+
+    // Clamp every downstream lit cell in `visited[1..len]` directly to `power=1`
+    // (staying lit -> zero `power_chunks` or `bool_power_gen` mutation).
+    let (states_mut, dirty_pages, _, _, _, _) = ctx.world.raw_states_and_dirty_wire_mut();
+    let track_dirty = !dirty_pages.is_empty();
+    let mut clamped_any = false;
+    for i in 1..len {
+        if visited_oldp[i] > 1 {
+            let idx = visited_idx[i];
+            states_mut[idx] = visited_state1[i];
+            if track_dirty {
+                dirty_pages[idx >> 14] |= 1u64 << ((idx >> 8) & 63);
+            }
+            clamped_any = true;
+        }
+    }
+    if clamped_any {
+        ctx.world.bump_state_gen();
+    }
+    true
+}
+
 impl Wire<std::sync::Arc<crate::vanilla::VanillaRules>> {
     /// Vanilla-specialized neighbour callback with pre-resolved flat `world_idx`
     /// for instant `wire_settled` rejection and fused single-reader evaluation.
@@ -1028,9 +1253,21 @@ impl Wire<std::sync::Arc<crate::vanilla::VanillaRules>> {
                     ctx.world.mark_wire_settled(base);
                     return;
                 }
+                let mut final_target = target;
+                if self.power_level >= 3
+                    && target < self.power_level
+                    && !has_watcher
+                    && !ctx.boundary
+                    && ctx.log.is_none()
+                    && !ctx.is_recording_updates()
+                    && !crate::diagnostics::tracing()
+                    && try_compress_falling_edge(rules, ctx, pos, base, row, layer)
+                {
+                    final_target = 0;
+                }
                 let cur_state = ctx.world.raw_states()[base];
-                if let Some(new_state) = rules.wire_with_power_state(cur_state, target) {
-                    let power_crossed = (self.power_level == 0) != (target == 0);
+                if let Some(new_state) = rules.wire_with_power_state(cur_state, final_target) {
+                    let power_crossed = (self.power_level == 0) != (final_target == 0);
                     ctx.set_wire_power_only_at(
                         pos,
                         base,

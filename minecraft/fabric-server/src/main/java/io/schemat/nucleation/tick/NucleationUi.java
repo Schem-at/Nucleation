@@ -904,6 +904,7 @@ public final class NucleationUi {
 
     public static ChatFormatting tierColor(int tier) {
         return switch (tier) {
+            case 3 -> ChatFormatting.GREEN;
             case 2 -> ChatFormatting.AQUA;
             case 1 -> ChatFormatting.LIGHT_PURPLE;
             default -> ChatFormatting.GOLD;

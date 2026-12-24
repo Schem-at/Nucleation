@@ -355,6 +355,7 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
         for (SpigotRegionEngine r : all) {
             SpigotRegionEngine.StepStats st = r.getLastStats();
             ChatColor tc = switch (st.tier()) {
+                case 3 -> ChatColor.GREEN;
                 case 2 -> ChatColor.AQUA;
                 case 1 -> ChatColor.LIGHT_PURPLE;
                 default -> ChatColor.GOLD;
@@ -415,6 +416,7 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
     private void sendStatusLine(CommandSender sender, SpigotRegionEngine r) {
         SpigotRegionEngine.StepStats st = r.getLastStats();
         ChatColor tc = switch (st.tier()) {
+            case 3 -> ChatColor.GREEN;
             case 2 -> ChatColor.AQUA;
             case 1 -> ChatColor.LIGHT_PURPLE;
             default -> ChatColor.GOLD;

@@ -2163,7 +2163,6 @@ impl<'a> TickCtx<'a> {
         }
     }
 
-    #[cfg(feature = "live-wire-plans")]
     #[inline]
     pub(crate) fn is_recording_updates(&self) -> bool {
         self.world.recording_updates || self.drain.as_ref().is_some_and(|d| d.upd_log.is_some())

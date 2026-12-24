@@ -83,6 +83,7 @@ public final class SpigotRegionEngine {
     ) {
         public String modeName() {
             return switch (tier) {
+                case 3 -> "Cached";
                 case 2 -> "Turbo";
                 case 1 -> "Fast";
                 default -> "Live";
@@ -91,6 +92,7 @@ public final class SpigotRegionEngine {
 
         public String technicalTierName() {
             return switch (tier) {
+                case 3 -> "Tier 3 · Transition Graph";
                 case 2 -> "Tier 2 · Native JIT";
                 case 1 -> "Tier 1 · Compiled Plan";
                 default -> "Tier 0 · Dynamic";
@@ -1271,7 +1273,11 @@ public final class SpigotRegionEngine {
         int curTier = lastStats.tier();
         if (awaitingAutocompileNotice && curTier > 0 && curTier != lastAnnouncedTier) {
             awaitingAutocompileNotice = false;
-            ChatColor tc = curTier == 2 ? ChatColor.AQUA : ChatColor.LIGHT_PURPLE;
+            ChatColor tc = switch (curTier) {
+                case 3 -> ChatColor.GREEN;
+                case 2 -> ChatColor.AQUA;
+                default -> ChatColor.LIGHT_PURPLE;
+            };
             sendNearbyActionBar(world,
                     tc + "⚡ " + ChatColor.WHITE + ChatColor.BOLD + name
                             + ChatColor.GRAY + "  •  Ready (" + tc + ChatColor.BOLD + lastStats.modeName()

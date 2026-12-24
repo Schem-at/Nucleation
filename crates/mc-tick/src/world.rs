@@ -2468,7 +2468,6 @@ impl World {
     /// Mutable access to raw states, dirty page bitmap, and 4×4×4 power-chunk
     /// counts for wire power-only updates. Caller must call `bump_state_gen()`
     /// (or `bump_state_and_bool_gen()`) if any cell actually changes.
-    #[cfg(feature = "live-wire-plans")]
     #[inline]
     pub(crate) fn raw_states_and_dirty_wire_mut(
         &mut self,

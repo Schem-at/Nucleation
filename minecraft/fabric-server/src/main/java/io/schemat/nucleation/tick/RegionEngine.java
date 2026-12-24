@@ -152,6 +152,7 @@ public final class RegionEngine {
     ) {
         public String modeName() {
             return switch (tier) {
+                case 3 -> "Cached";
                 case 2 -> "Turbo";
                 case 1 -> "Fast";
                 default -> "Live";
@@ -164,6 +165,7 @@ public final class RegionEngine {
 
         public String technicalTierName() {
             return switch (tier) {
+                case 3 -> "Tier 3 · Transition Graph";
                 case 2 -> "Tier 2 · Native JIT";
                 case 1 -> "Tier 1 · Compiled Plan";
                 default -> "Tier 0 · Dynamic";
@@ -2164,6 +2166,10 @@ public final class RegionEngine {
         try {
             yieldRequested.set(false);
             flushPendingEditsLocked();
+            if (recordingBlockEvents && handle != 0) {
+                recordingBlockEvents = false;
+                backend.nativeSetRecordBlockEvents(handle, false);
+            }
             this.activeWarp = true;
             this.warpStopOnQuiescent = stopOnQuiescent;
             this.warpRequestedTicks = ticks;
@@ -2221,6 +2227,7 @@ public final class RegionEngine {
         double tps = done * 1e9 / elapsedNs;
         StepStats st = lastStats;
         BossEvent.BossBarColor color = switch (st.tier()) {
+            case 3 -> BossEvent.BossBarColor.GREEN;
             case 2 -> BossEvent.BossBarColor.BLUE;
             case 1 -> BossEvent.BossBarColor.PURPLE;
             default -> BossEvent.BossBarColor.YELLOW;
@@ -2266,6 +2273,7 @@ public final class RegionEngine {
             return;
         }
         int rgb = switch (lastStats.tier()) {
+            case 3 -> 0x33FF99; // TransitionGraph: emerald mint
             case 2 -> 0x22EEFF; // CraneliftJIT: electric cyan
             case 1 -> 0xBB55FF; // LiveCompiled: vivid violet
             default -> 0xFFAA22; // Dynamic: warm amber
@@ -2423,7 +2431,11 @@ public final class RegionEngine {
         int curTier = lastStats.tier();
         if (awaitingAutocompileNotice && curTier > 0 && curTier != lastAnnouncedTier) {
             awaitingAutocompileNotice = false;
-            ChatFormatting tierColor = curTier == 2 ? ChatFormatting.AQUA : ChatFormatting.LIGHT_PURPLE;
+            ChatFormatting tierColor = switch (curTier) {
+                case 3 -> ChatFormatting.GREEN;
+                case 2 -> ChatFormatting.AQUA;
+                default -> ChatFormatting.LIGHT_PURPLE;
+            };
             sendNearbyActionBar(
                     level,
                     Component.literal("⚡ ").withStyle(tierColor)
@@ -4105,6 +4117,11 @@ public final class RegionEngine {
                         workerSliceTicks = Math.max(64L, Math.min(500_000L, target));
                     }
                 } else {
+                    boolean wantRecord = !activeWarp && (paused || rate <= 2.0);
+                    if (wantRecord != recordingBlockEvents) {
+                        recordingBlockEvents = wantRecord;
+                        backend.nativeSetRecordBlockEvents(handle, wantRecord);
+                    }
                     long[] raw = backend.nativeStep(handle, sliceTicks, stopOnQuiescent);
                     ran = raw[0];
                     stopReason = (int) raw[1];

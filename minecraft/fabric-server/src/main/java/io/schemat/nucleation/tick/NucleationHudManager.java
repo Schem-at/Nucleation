@@ -1154,11 +1154,13 @@ public final class NucleationHudManager {
 
         // Engine + maps
         String shortMode = switch (stats.tier()) {
+            case 3 -> "Cached";
             case 2 -> "JIT";
             case 1 -> "Compiled";
             default -> "Dynamic";
         };
         ChatFormatting tierCol = switch (stats.tier()) {
+            case 3 -> ChatFormatting.GREEN;
             case 2 -> ChatFormatting.AQUA;
             case 1 -> ChatFormatting.LIGHT_PURPLE;
             default -> ChatFormatting.GOLD;
@@ -1329,6 +1331,7 @@ public final class NucleationHudManager {
             return ChatFormatting.RED;
         }
         return switch (st.tier()) {
+            case 3 -> ChatFormatting.GREEN;
             case 2 -> ChatFormatting.AQUA;
             case 1 -> ChatFormatting.LIGHT_PURPLE;
             default -> ChatFormatting.GOLD;

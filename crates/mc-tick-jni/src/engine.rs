@@ -55,6 +55,9 @@ pub enum ExecutionTier {
     LiveCompiled = 1,
     /// `mc-tick-jit` Cranelift native x86_64/ARM64 `NativeTickGraph`.
     CraneliftJit = 2,
+    /// Silent delta-based exact `TransitionCache` replay graph for repeating
+    /// piston / dynamic contraptions (verified by exact canonical state equality).
+    TransitionGraph = 3,
 }
 
 /// Summary statistics returned from `step` / `warp`.
@@ -412,9 +415,12 @@ pub struct FabricRegionEngine {
     jit_dirty: bool,
     /// When `true` (default), player/WorldEdit edits stay in instant Dynamic mode
     /// during active editing and auto-promote back to LiveCompiled / CraneliftJIT
-    /// once `edit_quiet_ticks` reaches 0.
+    /// / TransitionGraph once `edit_quiet_ticks` reaches 0.
     autocompile_enabled: bool,
     edit_quiet_ticks: u32,
+    /// Silent Tier 3 delta-based exact transition replay cache for piston/dynamic
+    /// contraptions rejected by `CompiledTickEngine` and `HybridTickGraph`.
+    transition_cache: mc_tick::sim::TransitionCache,
     /// Optional user-created checkpoint for instant `/nuc rewind`.
     saved_checkpoint: Option<mc_tick::Checkpoint>,
     /// Opt-in tick history ring buffer for interactive time-travel scrubbing.
@@ -531,6 +537,35 @@ fn priority_from_i32(p: i32) -> TickPriority {
         2 => TickPriority::VeryLow,
         _ => TickPriority::ExtremelyLow,
     }
+}
+
+fn is_signal_trigger_block(descriptor: &str) -> bool {
+    let name = descriptor.split('[').next().unwrap_or(descriptor);
+    matches!(
+        name,
+        "minecraft:redstone_block"
+            | "minecraft:redstone_torch"
+            | "minecraft:redstone_wall_torch"
+            | "minecraft:lever"
+    ) || name.ends_with("_button")
+}
+
+fn is_non_structural_signal_edit(prev_desc: &str, new_desc: &str) -> bool {
+    let prev_name = prev_desc.split('[').next().unwrap_or(prev_desc);
+    let new_name = new_desc.split('[').next().unwrap_or(new_desc);
+    if is_signal_trigger_block(new_desc)
+        || (new_name == "minecraft:air" && is_signal_trigger_block(prev_desc))
+    {
+        return true;
+    }
+    // Property-only redstone signal propagation (e.g. vanilla neighbor updates on
+    // adjacent wire/lamp when `/setblock` toggles a lever). Structural edits like
+    // changing repeater delay, comparator mode, or facing always return false!
+    prev_name == new_name
+        && matches!(
+            new_name,
+            "minecraft:redstone_wire" | "minecraft:redstone_lamp"
+        )
 }
 
 fn is_active_item_mover(block_name: &str) -> bool {
@@ -996,6 +1031,7 @@ impl FabricRegionEngine {
             jit_dirty: false,
             autocompile_enabled: true,
             edit_quiet_ticks: 0,
+            transition_cache: mc_tick::sim::TransitionCache::new(),
             saved_checkpoint: None,
             history: TickHistory::new(),
             force_full_block_sync: false,
@@ -1345,6 +1381,7 @@ impl FabricRegionEngine {
     /// Set the deterministic simulation RNG seed (e.g. when replaying a failing `mc-lab` fuzz seed live).
     pub fn set_rng_seed(&mut self, seed: i64) {
         self.drop_jit();
+        self.transition_cache.note_state_changed();
         if self.history.is_recording() {
             self.history
                 .record_input(&self.sim, HistoryInput::SetRngSeed(seed));
@@ -1578,6 +1615,7 @@ impl FabricRegionEngine {
         }
         self.flush_jit_to_sim();
         self.drop_jit();
+        self.transition_cache.clear();
         let pad_min = Pos::new(min.x - MARGIN, min.y - MARGIN, min.z - MARGIN);
         let pad_max = Pos::new(max.x + MARGIN, max.y + MARGIN, max.z + MARGIN);
         if !self.sim.world_mut().grow_to_include(pad_min)
@@ -1603,6 +1641,7 @@ impl FabricRegionEngine {
     /// back to `ServerLevel`.
     pub fn ingest_host_block_quiet(&mut self, local_pos: Pos, descriptor: &str) {
         self.flush_jit_to_sim();
+        self.transition_cache.clear();
         let Ok(state) = self.intern_or_get_state(descriptor) else {
             return;
         };
@@ -1866,6 +1905,7 @@ impl FabricRegionEngine {
     /// Returns the native entity ID assigned by `mc-tick`.
     pub fn spawn_entity(&mut self, ent: &SpawnedEntity) -> Result<u32, String> {
         self.drop_jit();
+        self.transition_cache.clear();
         Self::spawn_entity_into(&mut self.sim, ent)
     }
 
@@ -1954,6 +1994,9 @@ impl FabricRegionEngine {
     /// Enable or disable recording of executed vanilla block events for smooth
     /// slow-mo / normal-speed client piston animations.
     pub fn set_record_block_events(&mut self, enabled: bool) {
+        if enabled {
+            self.transition_cache.note_state_changed();
+        }
         self.sim.set_record_block_events(enabled);
     }
 
@@ -2035,6 +2078,7 @@ impl FabricRegionEngine {
     /// Schedule a pending block tick (e.g. imported from `ServerLevel`).
     pub fn schedule_pending_tick(&mut self, pos: Pos, delay: u64, priority: i32) {
         self.drop_jit();
+        self.transition_cache.note_state_changed();
         self.sim
             .schedule_tick(pos, delay.max(1), priority_from_i32(priority));
     }
@@ -2068,12 +2112,13 @@ impl FabricRegionEngine {
         self.sim.set_fast_wire(enabled);
     }
 
-    /// Enable or disable live debounced autocompile (`Dynamic -> LiveCompiled -> CraneliftJIT`).
+    /// Enable or disable live debounced autocompile (`Dynamic -> LiveCompiled -> CraneliftJIT / TransitionGraph`).
     pub fn set_autocompile(&mut self, enabled: bool) {
         self.autocompile_enabled = enabled;
         self.edit_quiet_ticks = 0;
         if !enabled {
             self.drop_jit();
+            self.transition_cache.clear();
             self.sim.world_mut().set_live_wire_plans(false);
         } else {
             self.sim.world_mut().set_live_wire_plans(true);
@@ -2108,6 +2153,7 @@ impl FabricRegionEngine {
             return Err("no checkpoint saved yet; run /nuc checkpoint first".into());
         };
         self.drop_jit();
+        self.transition_cache.note_state_changed();
         self.sim.restore(&cp);
         self.sim.discard_recording();
         self.sim.world_mut().enable_dirty_tracking();
@@ -2164,6 +2210,7 @@ impl FabricRegionEngine {
     /// forces a full sync on the next delta drain so `ServerLevel` updates instantly.
     pub fn scrub_history(&mut self, target: i64, relative: bool) -> Result<i64, String> {
         self.drop_jit();
+        self.transition_cache.note_state_changed();
         let restored = self.history.scrub(&mut self.sim, target, relative)?;
         self.sim.discard_recording();
         self.sim.world_mut().enable_dirty_tracking();
@@ -2256,6 +2303,7 @@ impl FabricRegionEngine {
             }
         }
         self.sim.use_block(local_pos);
+        self.transition_cache.note_state_changed();
         Ok(())
     }
 
@@ -2307,8 +2355,21 @@ impl FabricRegionEngine {
             return Err(format!("pos {local_pos:?} out of region+halo bounds"));
         }
         let interior = self.in_bounds(local_pos);
+        let prev_sid = self.sim.world().get(local_pos);
+        let prev_desc = self
+            .sim
+            .registry()
+            .descriptor(prev_sid)
+            .unwrap_or("minecraft:air");
+        let is_trigger_toggle = is_non_structural_signal_edit(prev_desc, descriptor);
         if interior {
-            self.mark_live_edit_debounce();
+            if is_trigger_toggle {
+                self.drop_jit();
+                self.transition_cache.note_state_changed();
+            } else {
+                self.mark_live_edit_debounce();
+                self.transition_cache.clear();
+            }
         }
         let state = self.intern_or_get_state(descriptor)?;
         if !interior && self.sim.world().get(local_pos) == state {
@@ -2317,8 +2378,9 @@ impl FabricRegionEngine {
         if !interior {
             // Boundary halo signal toggle: drop Cranelift JIT if active so
             // `sim.place_block` propagates cleanly, but do NOT disable live
-            // wire plans or debounce auto-compile on every bus signal!
+            // wire plans, debounce auto-compile, or clear the transition graph!
             self.drop_jit();
+            self.transition_cache.note_state_changed();
         }
         if self.history.is_recording() {
             self.history.record_input(
@@ -2372,7 +2434,25 @@ impl FabricRegionEngine {
             return Ok(());
         }
         if any_interior {
-            self.mark_live_edit_debounce();
+            let all_interior_triggers = resolved.iter().all(|&(pos, _, i)| {
+                if !self.in_bounds(pos) {
+                    return true;
+                }
+                let desc = &descriptors[i];
+                let prev_desc = self
+                    .sim
+                    .registry()
+                    .descriptor(self.sim.world().get(pos))
+                    .unwrap_or("minecraft:air");
+                is_non_structural_signal_edit(prev_desc, desc)
+            });
+            if all_interior_triggers {
+                self.drop_jit();
+                self.transition_cache.note_state_changed();
+            } else {
+                self.mark_live_edit_debounce();
+                self.transition_cache.clear();
+            }
         } else {
             let any_halo_change = resolved
                 .iter()
@@ -2381,6 +2461,7 @@ impl FabricRegionEngine {
                 return Ok(());
             }
             self.drop_jit();
+            self.transition_cache.note_state_changed();
         }
         if any_new {
             self.rebuild_behaviours_and_physics();
@@ -2435,6 +2516,7 @@ impl FabricRegionEngine {
             return Ok(0);
         }
         self.mark_live_edit_debounce();
+        self.transition_cache.clear();
         if any_new {
             self.rebuild_behaviours_and_physics();
         }
@@ -2679,6 +2761,7 @@ impl FabricRegionEngine {
             return Ok(());
         };
         self.drop_jit();
+        self.transition_cache.note_state_changed();
         let interior = self.in_bounds(local_pos);
         let halo_face = !interior && is_distance1_halo_bounds(local_pos, self.sim_min, self.sim_max);
         if interior || halo_face {
@@ -3139,6 +3222,11 @@ impl FabricRegionEngine {
                 ExecutionTier::CraneliftJit
             } else if self.sim.compiled_tick_active() {
                 ExecutionTier::LiveCompiled
+            } else if self.last_tier == ExecutionTier::TransitionGraph
+                && self.transition_cache.stats().hits > 0
+                && self.transition_cache.edge_count() > 0
+            {
+                ExecutionTier::TransitionGraph
             } else {
                 ExecutionTier::Dynamic
             };
@@ -3270,8 +3358,36 @@ impl FabricRegionEngine {
         }
         let track_activity = self.activity_tracker.is_enabled();
         let need_per_tick = !self.probes.is_empty() || self.pulse_stretch || recording;
+        if self.autocompile_enabled
+            && self.edit_quiet_ticks == 0
+            && !need_per_tick
+            && !track_activity
+            && !self.sim.compiled_tick_active()
+            && !self.sim.compiled_tick_rejected()
+        {
+            // Eagerly classify whether this build compiles into Tier 1 (`LiveCompiled`)
+            // or is piston/dynamic-dominated (`compiled_tick_rejected`), so repeating
+            // piston contraptions silently start learning Tier 3 (`TransitionGraph`)
+            // on their very first cycle!
+            self.sim.probe_compiled_tick();
+        }
         let mut hit_breakpoint = false;
-        let reason = if !need_per_tick && !track_activity {
+        let mut transition_hit = false;
+        let reason = if !need_per_tick
+            && !track_activity
+            && self.autocompile_enabled
+            && self.edit_quiet_ticks == 0
+            && self.sim.compiled_tick_rejected()
+        {
+            let (r, hit) = self.transition_cache.advance_until(
+                &mut self.sim,
+                mc_tick::sim::TransitionAction::None,
+                ticks,
+                stop_on_quiescent,
+            );
+            transition_hit = hit;
+            r
+        } else if !need_per_tick && !track_activity {
             if stop_on_quiescent {
                 self.sim.run_until_quiescent(ticks)
             } else {
@@ -3332,7 +3448,9 @@ impl FabricRegionEngine {
         };
         let ticks_run = self.sim.tick_count().saturating_sub(start_tick);
 
-        let tier = if self.sim.compiled_tick_active() {
+        let tier = if transition_hit {
+            ExecutionTier::TransitionGraph
+        } else if self.sim.compiled_tick_active() {
             ExecutionTier::LiveCompiled
         } else {
             ExecutionTier::Dynamic
@@ -6452,5 +6570,100 @@ mod tests {
         );
         let act = engine.activity_bounds().expect("activity bounds recorded");
         assert!(act[0] <= -1, "activity_bounds must capture negative-x push: {act:?}");
+    }
+
+    #[test]
+    fn silent_autocompile_promotes_repeating_piston_door_to_transition_graph() {
+        let vault_snbt =
+            include_str!("../../mc-tick/tests/corpus/structures/door_4x4_vault_inworld.snbt");
+        let structure = mc_tick::structure::Structure::parse(vault_snbt).expect("parse vault");
+        let switch = Pos::new(7, 5, 1);
+
+        let mut ref_engine =
+            FabricRegionEngine::from_structure(&structure, Pos::new(36, -64, 0)).expect("ref");
+        ref_engine.set_autocompile(false);
+        ref_engine.set_rng_seed(0);
+
+        let mut auto_engine =
+            FabricRegionEngine::from_structure(&structure, Pos::new(36, -64, 0)).expect("auto");
+        auto_engine.set_rng_seed(0);
+
+        // Settle both engines initially.
+        ref_engine.step(10, false);
+        auto_engine.step(10, false);
+        let _ = ref_engine.drain_block_deltas();
+        let _ = auto_engine.drain_block_deltas();
+
+        // Cycle 1 (open + close in adaptive 4-tick slices, mimicking Fabric warp).
+        for _ in 0..2 {
+            ref_engine.use_block(switch).expect("ref use");
+            auto_engine.use_block(switch).expect("auto use");
+            for _ in 0..25 {
+                let rs = ref_engine.step(4, true);
+                let aus = auto_engine.step(4, true);
+                assert_eq!(rs.ticks_run, aus.ticks_run);
+                assert_eq!(rs.stop_reason, aus.stop_reason);
+                if rs.stop_reason == 1 {
+                    break;
+                }
+            }
+            // Let the 60-tick vanilla torch burnout history expire (normal door idle).
+            ref_engine.step(65, false);
+            auto_engine.step(65, false);
+            assert_eq!(
+                ref_engine.sim.checkpoint() == auto_engine.sim.checkpoint(),
+                true,
+                "cycle 1 must maintain exact parity"
+            );
+            let _ = ref_engine.drain_block_deltas();
+            let _ = auto_engine.drain_block_deltas();
+        }
+
+        // Cycle 2 (open + close in single 200-tick warp): MUST silently hit Tier 3!
+        let mut hit_tier3 = false;
+        for half in 0..2 {
+            ref_engine.use_block(switch).expect("ref use 2");
+            auto_engine.use_block(switch).expect("auto use 2");
+            let rs = ref_engine.step(200, true);
+            let aus = auto_engine.step(200, true);
+            assert_eq!(rs.ticks_run, aus.ticks_run, "half {half} ticks_run mismatch");
+            assert_eq!(rs.stop_reason, aus.stop_reason, "half {half} stop_reason mismatch");
+            assert_eq!(
+                aus.tier,
+                ExecutionTier::TransitionGraph as u8,
+                "expected silent TransitionGraph (tier 3) hit on cycle 2 half {half}"
+            );
+            hit_tier3 = true;
+            assert!(
+                ref_engine.sim.checkpoint() == auto_engine.sim.checkpoint(),
+                "cycle 2 half {half} checkpoint mismatch"
+            );
+            let mut rd = ref_engine.drain_block_deltas();
+            let mut ad = auto_engine.drain_block_deltas();
+            let sort_quads = |v: &mut Vec<i32>| {
+                let mut quads: Vec<[i32; 4]> =
+                    v.as_chunks::<4>().0.iter().copied().collect();
+                quads.sort_unstable();
+                quads
+            };
+            assert_eq!(
+                sort_quads(&mut rd),
+                sort_quads(&mut ad),
+                "cycle 2 half {half} drained block deltas must match 100%"
+            );
+            ref_engine.step(65, false);
+            auto_engine.step(65, false);
+            let _ = ref_engine.drain_block_deltas();
+            let _ = auto_engine.drain_block_deltas();
+        }
+        assert!(hit_tier3);
+        assert!(auto_engine.transition_cache.stats().hits >= 2);
+
+        // Structural edit must cleanly clear the transition cache.
+        auto_engine
+            .set_block(Pos::new(1, 1, 1), "minecraft:stone")
+            .expect("structural edit");
+        assert_eq!(auto_engine.transition_cache.node_count(), 0);
+        assert_eq!(auto_engine.transition_cache.edge_count(), 0);
     }
 }

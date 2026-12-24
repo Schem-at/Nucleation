@@ -146,3 +146,63 @@ fn record_block_events_bypasses_transition_cache() {
     assert_eq!(t.stats().hits, 0);
     assert!(t.simulation_mut().drain_recorded_block_events().len() > 0);
 }
+
+#[test]
+fn transition_cache_adaptive_slices_and_stop_on_quiescent_exact() {
+    use mc_tick::sim::{TransitionAction, TransitionCache};
+
+    let (mut ref_sim, mut cached_sim) = (door(false), door(false));
+    let mut cache = TransitionCache::new();
+
+    // Cycle 1: slice with small 4-tick chunks (like Fabric's adaptive workerSliceTicks),
+    // pausing 65 ticks between open and close so the 60-tick torch burnout window expires
+    // (just like real gameplay or steady-state cycling).
+    for _ in 0..2 {
+        ref_sim.use_block(SWITCH);
+        cached_sim.use_block(SWITCH);
+        cache.note_state_changed();
+        let mut ref_done = false;
+        let mut cache_done = false;
+        while !ref_done || !cache_done {
+            if !ref_done {
+                let r = ref_sim.run_until_quiescent(4);
+                if r == StopReason::Quiescent {
+                    ref_done = true;
+                }
+            }
+            if !cache_done {
+                let (r, _) = cache.advance_until(&mut cached_sim, TransitionAction::None, 4, true);
+                if r == StopReason::Quiescent {
+                    cache_done = true;
+                }
+            }
+        }
+        ref_sim.run(65);
+        cached_sim.run(65);
+        cache.note_state_changed();
+        assert!(ref_sim.checkpoint() == cached_sim.checkpoint());
+    }
+
+    // Cycle 2: ask for a single huge 500-tick warp — multi-hop chaining MUST
+    // replay all 4-tick edges in one shot and stop at the exact quiescent tick!
+    let hits_before = cache.stats().hits;
+    for cycle in 0..2 {
+        ref_sim.use_block(SWITCH);
+        cached_sim.use_block(SWITCH);
+        cache.note_state_changed();
+        let ref_reason = ref_sim.run_until_quiescent(500);
+        let (cache_reason, hit) =
+            cache.advance_until(&mut cached_sim, TransitionAction::None, 500, true);
+        assert_eq!(ref_reason, StopReason::Quiescent);
+        assert_eq!(cache_reason, StopReason::Quiescent);
+        assert!(hit, "expected multi-hop TransitionCache hit on cycle {cycle}");
+        assert!(
+            ref_sim.checkpoint() == cached_sim.checkpoint(),
+            "checkpoint mismatch on cycle {cycle}"
+        );
+        ref_sim.run(65);
+        cached_sim.run(65);
+        cache.note_state_changed();
+    }
+    assert!(cache.stats().hits >= hits_before + 2);
+}

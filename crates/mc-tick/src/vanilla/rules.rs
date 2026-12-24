@@ -511,7 +511,7 @@ impl VanillaRules {
         strength
     }
 
-    pub(super) fn block_signal_cursor(&self, world: &World, outs: &crate::behaviour::ComparatorOutputs, pos: Pos) -> Option<u8> {
+    pub(crate) fn block_signal_cursor(&self, world: &World, outs: &crate::behaviour::ComparatorOutputs, pos: Pos) -> Option<u8> {
         self.block_signal_cursor_masked(world, outs, pos, 0x3F)
     }
 

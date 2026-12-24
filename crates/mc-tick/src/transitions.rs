@@ -332,6 +332,12 @@ struct TransitionEdge {
     hopper_changed: bool,
     tickers_changed: bool,
     cmd_changed: bool,
+    /// `true` iff no strictly intermediate tick inside `(0, delta_tick)` was
+    /// quiescent (guaranteed when `delta_tick <= 1` or recorded under
+    /// `stop_on_quiescent == true`).
+    quiescent_free_interior: bool,
+    /// `true` iff `to_node` was quiescent immediately after this edge ran.
+    ended_quiescent: bool,
     /// When `Some(draws)`, the transition only invoked `next_int(1)` `draws`
     /// times (seed-independent when `sim.rng.is_some()`).
     forced_draws: Option<u32>,
@@ -340,11 +346,16 @@ struct TransitionEdge {
     rng_after: Option<JavaRandom>,
 }
 
-/// Owns exclusive access to one simulation. Configuration (physics tables,
-/// origin, behavior registry, etc.) stays fixed for the lifetime of the cache.
-/// No mutable access escapes without first flushing every learned transition.
-pub struct TransitionRunner<'a> {
-    sim: &'a mut Simulation,
+/// Owned delta-based transition replay cache that can be stored alongside a
+/// [`Simulation`] (e.g. inside `FabricRegionEngine`) for silent Tier 3
+/// auto-compilation of repeating piston/dynamic contraptions.
+///
+/// Callers MUST invoke [`TransitionCache::clear`] on structural edits or
+/// configuration changes and [`TransitionCache::note_state_changed`] after
+/// external state mutations (e.g. `use_block`, redstone signal toggles, or
+/// checkpoint restores) so `current_node` is re-verified by exact equality.
+#[derive(Default)]
+pub struct TransitionCache {
     base_bounds: Option<Bounds>,
     base_states: Vec<StateId>,
     /// Mirror of `sim.world.raw_states()` at the last known node so computing
@@ -355,39 +366,20 @@ pub struct TransitionRunner<'a> {
     node_buckets: HashMap<u64, SmallVec<[usize; 2]>>,
     edges: Vec<TransitionEdge>,
     edges_by_key: HashMap<(usize, TransitionAction, u64), SmallVec<[usize; 2]>>,
-    /// Exact verified node ID of `self.sim` when known (`None` before first
-    /// eligible transition or after a bypass/edit).
+    /// Outgoing `TransitionAction::None` edges per source node for adaptive
+    /// multi-hop chaining across variable slice sizes (e.g. live warps).
+    none_edges_from: HashMap<usize, SmallVec<[usize; 4]>>,
+    /// Exact verified node ID of the simulation when known (`None` before first
+    /// eligible transition or after an external interaction/bypass/edit).
     current_node: Option<usize>,
     stored_delta_entries: usize,
     stats: TransitionStats,
 }
 
-impl Simulation {
-    /// Opt into reuse between explicit observation boundaries. Start a fresh
-    /// runner when changing a circuit. Recording or entities select normal ticks.
-    pub fn transitions(&mut self) -> TransitionRunner<'_> {
-        self.flush_and_drop_compiled();
-        TransitionRunner {
-            sim: self,
-            base_bounds: None,
-            base_states: Vec::new(),
-            last_states: Vec::new(),
-            last_states_valid: false,
-            nodes: Vec::new(),
-            node_buckets: HashMap::new(),
-            edges: Vec::new(),
-            edges_by_key: HashMap::new(),
-            current_node: None,
-            stored_delta_entries: 0,
-            stats: Default::default(),
-        }
-    }
-}
-
-impl TransitionRunner<'_> {
-    /// Read live state at the current observation boundary.
-    pub fn simulation(&self) -> &Simulation {
-        self.sim
+impl TransitionCache {
+    /// Create an empty transition cache.
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// Inspect reuse counters.
@@ -395,7 +387,27 @@ impl TransitionRunner<'_> {
         self.stats
     }
 
-    fn clear_graph(&mut self) {
+    /// Number of learned state nodes currently cached.
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Number of learned transition edges currently cached.
+    pub fn edge_count(&self) -> usize {
+        self.edges.len()
+    }
+
+    /// Forget the current verified node pointer while keeping the learned
+    /// graph intact. Use after player interactions (`use_block`), signal
+    /// toggles, or checkpoint restores so the next step matches the exact
+    /// post-input anchor node in O(|world|) once, then resumes O(1) chaining.
+    pub fn note_state_changed(&mut self) {
+        self.current_node = None;
+        self.last_states_valid = false;
+    }
+
+    /// Drop all learned nodes and edges (e.g. after structural circuit edits).
+    pub fn clear(&mut self) {
         self.base_bounds = None;
         self.base_states.clear();
         self.last_states.clear();
@@ -404,20 +416,14 @@ impl TransitionRunner<'_> {
         self.node_buckets.clear();
         self.edges.clear();
         self.edges_by_key.clear();
+        self.none_edges_from.clear();
         self.current_node = None;
         self.stored_delta_entries = 0;
     }
 
-    /// Invalidate learned transitions before an edit or configuration change.
-    pub fn simulation_mut(&mut self) -> &mut Simulation {
-        self.clear_graph();
-        self.sim
-    }
-
-    fn eligible(&self) -> bool {
-        let s = &self.sim;
+    fn eligible(s: &Simulation) -> bool {
         let e = &s.item_entities;
-        s.tick > 0
+        (s.tick > 0 || (s.toggles.is_empty() && s.hopper_state.is_empty()))
             && s.tick < (1u64 << 62)
             && s.ticks.sequence() < (1u64 << 62)
             && s.fluids.sequence() < (1u64 << 62)
@@ -459,33 +465,42 @@ impl TransitionRunner<'_> {
             && e.refusal.is_none()
     }
 
-    fn execute(&mut self, action: TransitionAction, ticks: u64) -> StopReason {
+    fn execute(
+        sim: &mut Simulation,
+        action: TransitionAction,
+        ticks: u64,
+        stop_on_quiescent: bool,
+    ) -> StopReason {
         match action {
             TransitionAction::None => {}
             TransitionAction::UseBlock(p) => {
-                self.sim.use_block(p);
+                sim.use_block(p);
             }
             TransitionAction::PlaceBlock(p, sid) => {
-                self.sim.place_block(p, sid);
+                sim.place_block(p, sid);
             }
         }
-        self.sim.run(ticks)
+        if stop_on_quiescent {
+            sim.run_until_quiescent(ticks)
+        } else {
+            sim.run(ticks)
+        }
     }
 
-    fn ensure_base(&mut self) {
-        let cur_bounds = self.sim.world.bounds();
+    fn ensure_base(&mut self, sim: &Simulation) {
+        let cur_bounds = sim.world.bounds();
         if self.base_bounds != Some(cur_bounds) {
-            self.clear_graph();
+            self.clear();
             self.base_bounds = Some(cur_bounds);
-            let cur = self.sim.world.raw_states();
+            let cur = sim.world.raw_states();
             self.base_states = cur.to_vec();
             self.last_states = cur.to_vec();
             self.last_states_valid = true;
         }
     }
 
-    fn sync_last_states_from_world(&mut self) {
-        let cur = self.sim.world.raw_states();
+    fn sync_last_states_from_world(&mut self, sim: &Simulation) {
+        let cur = sim.world.raw_states();
         if self.last_states.len() != cur.len() {
             self.last_states = cur.to_vec();
         } else {
@@ -495,9 +510,9 @@ impl TransitionRunner<'_> {
     }
 
     /// Look up or insert the current simulation state as an anchor node.
-    fn intern_anchor_node(&mut self) -> Option<usize> {
-        let (world_diff, digest) = diff_and_digest(&self.base_states, self.sim.world.raw_states());
-        let mut node = capture_non_world(self.sim, digest);
+    fn intern_anchor_node(&mut self, sim: &Simulation) -> Option<usize> {
+        let (world_diff, digest) = diff_and_digest(&self.base_states, sim.world.raw_states());
+        let mut node = capture_non_world(sim, digest);
         if let Some(bucket) = self.node_buckets.get(&node.hash) {
             for &id in bucket {
                 if self.nodes[id].meta_eq(&node)
@@ -526,71 +541,126 @@ impl TransitionRunner<'_> {
         Some(id)
     }
 
-    fn install_edge(&mut self, edge_idx: usize) -> bool {
-        let edge = &self.edges[edge_idx];
-        let to_node = &self.nodes[edge.to_node];
-        let Some(new_tick) = self.sim.tick.checked_add(edge.delta_tick) else {
+    /// Atomically install a verified chain of one or more edges onto `sim`.
+    /// Validates every arithmetic bound before mutating `sim`.
+    fn install_edge_chain(&mut self, sim: &mut Simulation, chain: &[usize]) -> bool {
+        let Some(&last_eidx) = chain.last() else {
+            return true;
+        };
+        let last_edge = &self.edges[last_eidx];
+        let to_node = &self.nodes[last_edge.to_node];
+
+        let mut total_dt = 0u64;
+        let mut total_dbseq = 0u64;
+        let mut total_dfseq = 0u64;
+        let mut total_dnext_id = 0u32;
+        let mut inv_changed = false;
+        let mut comp_changed = false;
+        let mut hopper_changed = false;
+        let mut tickers_changed = false;
+        let mut cmd_changed = false;
+        for &eidx in chain {
+            let e = &self.edges[eidx];
+            let Some(dt) = total_dt.checked_add(e.delta_tick) else {
+                return false;
+            };
+            let Some(db) = total_dbseq.checked_add(e.delta_bseq) else {
+                return false;
+            };
+            let Some(df) = total_dfseq.checked_add(e.delta_fseq) else {
+                return false;
+            };
+            let Some(dn) = total_dnext_id.checked_add(e.delta_next_id) else {
+                return false;
+            };
+            total_dt = dt;
+            total_dbseq = db;
+            total_dfseq = df;
+            total_dnext_id = dn;
+            inv_changed |= e.inv_changed;
+            comp_changed |= e.comp_changed;
+            hopper_changed |= e.hopper_changed;
+            tickers_changed |= e.tickers_changed;
+            cmd_changed |= e.cmd_changed;
+        }
+
+        let Some(new_tick) = sim.tick.checked_add(total_dt) else {
             return false;
         };
-        let Some(new_bseq) = self.sim.ticks.sequence().checked_add(edge.delta_bseq) else {
+        let Some(new_bseq) = sim.ticks.sequence().checked_add(total_dbseq) else {
             return false;
         };
-        let Some(new_fseq) = self.sim.fluids.sequence().checked_add(edge.delta_fseq) else {
+        let Some(new_fseq) = sim.fluids.sequence().checked_add(total_dfseq) else {
             return false;
         };
-        let Some(new_next_id) = self
-            .sim
-            .item_entities
-            .next_id
-            .checked_add(edge.delta_next_id)
-        else {
+        let Some(new_next_id) = sim.item_entities.next_id.checked_add(total_dnext_id) else {
             return false;
         };
 
-        // 1. Apply sparse world block-state delta in O(|delta|).
-        if !edge.world_delta.is_empty() {
-            self.sim.world.apply_state_delta(&edge.world_delta);
-            // Keep `last_states` invalid lazily — only synced on an actual miss!
-            self.last_states_valid = false;
+        // Pre-validate all relative tick conversions so we never partially mutate `sim`.
+        for m in &to_node.moves_rel {
+            if u64::try_from(new_tick as i128 + m.started_rel as i128).is_err()
+                || u64::try_from(new_tick as i128 + m.resolve_rel as i128).is_err()
+            {
+                return false;
+            }
+        }
+        for &(_, dt) in &to_node.toggles_rel {
+            if u64::try_from(new_tick as i128 + dt as i128).is_err() {
+                return false;
+            }
+        }
+        for &(_, dt, _, ds) in &to_node.ticks_rel {
+            if u64::try_from(new_tick as i128 + dt as i128).is_err()
+                || u64::try_from(new_bseq as i128 + ds as i128).is_err()
+            {
+                return false;
+            }
+        }
+        for &(_, dt, _, ds) in &to_node.fluids_rel {
+            if u64::try_from(new_tick as i128 + dt as i128).is_err()
+                || u64::try_from(new_fseq as i128 + ds as i128).is_err()
+            {
+                return false;
+            }
+        }
+
+        // 1. Apply sparse world block-state deltas sequentially in O(|sum delta|).
+        for &eidx in chain {
+            let delta = &self.edges[eidx].world_delta;
+            if !delta.is_empty() {
+                sim.world.apply_state_delta(delta);
+                // Keep `last_states` invalid lazily — only synced on an actual miss!
+                self.last_states_valid = false;
+            }
         }
 
         // 2. Time-shift tick & fluid schedules.
-        self.sim.tick = new_tick;
-        if self
-            .sim
+        sim.tick = new_tick;
+        let _ = sim
             .ticks
-            .install_relative(&to_node.ticks_rel, new_tick, new_bseq)
-            .is_none()
-            || self
-                .sim
-                .fluids
-                .install_relative(&to_node.fluids_rel, new_tick, new_fseq)
-                .is_none()
-        {
-            return false;
-        }
+            .install_relative(&to_node.ticks_rel, new_tick, new_bseq);
+        let _ = sim
+            .fluids
+            .install_relative(&to_node.fluids_rel, new_tick, new_fseq);
 
         // 3. Events.
         if to_node.events.is_empty() {
-            if !self.sim.events.is_empty() {
-                let _ = self.sim.events.take();
+            if !sim.events.is_empty() {
+                let _ = sim.events.take();
             }
         } else {
-            self.sim.events = to_node.events.clone();
+            sim.events = to_node.events.clone();
         }
 
         // 4. Moving blocks.
-        self.sim.moves.clear();
+        sim.moves.clear();
         if !to_node.moves_rel.is_empty() {
-            self.sim.moves.reserve(to_node.moves_rel.len());
+            sim.moves.reserve(to_node.moves_rel.len());
             for m in &to_node.moves_rel {
-                let Ok(started_on) = u64::try_from(new_tick as i128 + m.started_rel as i128) else {
-                    return false;
-                };
-                let Ok(resolve_on) = u64::try_from(new_tick as i128 + m.resolve_rel as i128) else {
-                    return false;
-                };
-                self.sim.moves.push(PendingMove {
+                let started_on = (new_tick as i128 + m.started_rel as i128) as u64;
+                let resolve_on = (new_tick as i128 + m.resolve_rel as i128) as u64;
+                sim.moves.push(PendingMove {
                     pos: m.pos,
                     state: m.state,
                     carried: m.carried,
@@ -602,36 +672,33 @@ impl TransitionRunner<'_> {
                     source_piston: m.source_piston,
                 });
             }
-            self.sim.world.move_pos_invalidate();
+            sim.world.move_pos_invalidate();
         }
 
         // 5. Torch burnout toggles.
-        self.sim.toggles.clear();
+        sim.toggles.clear();
         if !to_node.toggles_rel.is_empty() {
-            self.sim.toggles.reserve(to_node.toggles_rel.len());
+            sim.toggles.reserve(to_node.toggles_rel.len());
             for &(p, dt) in &to_node.toggles_rel {
-                let Ok(t) = u64::try_from(new_tick as i128 + dt as i128) else {
-                    return false;
-                };
-                self.sim.toggles.push((p, t));
+                sim.toggles.push((p, (new_tick as i128 + dt as i128) as u64));
             }
         }
 
         // 6. Hoppers, inventories, comparators, tickers, command_powered —
         //    skip cloning unchanged maps!
-        if !edge.hopper_changed {
-            if edge.delta_tick != 0 && !self.sim.hopper_state.is_empty() {
-                let past_tick = new_tick as i64 - 1;
-                for h in self.sim.hopper_state.values_mut() {
+        if !hopper_changed {
+            if total_dt != 0 && !sim.hopper_state.is_empty() {
+                let past_tick = (new_tick as i64 - 1).max(0);
+                for h in sim.hopper_state.values_mut() {
                     if h.ticked_at >= 0 {
                         h.ticked_at = past_tick;
                     }
                 }
             }
         } else {
-            self.sim.hopper_state.clear();
+            sim.hopper_state.clear();
             for h in &to_node.hoppers_rel {
-                self.sim.hopper_state.insert(
+                sim.hopper_state.insert(
                     h.pos,
                     crate::behaviour::HopperState {
                         cooldown: h.cooldown,
@@ -642,113 +709,125 @@ impl TransitionRunner<'_> {
                     },
                 );
             }
-            self.sim.hot_tickers_key = None;
-            self.sim.tickers_rest_gen = None;
+            sim.hot_tickers_key = None;
+            sim.tickers_rest_gen = None;
         }
-        if edge.inv_changed {
-            self.sim.inventories = to_node.inventories.clone();
-            self.sim.world.bump_inv_gen();
-            self.sim.hot_tickers_key = None;
-            self.sim.tickers_rest_gen = None;
+        if inv_changed {
+            sim.inventories = to_node.inventories.clone();
+            sim.world.bump_inv_gen();
+            sim.hot_tickers_key = None;
+            sim.tickers_rest_gen = None;
         }
-        if edge.comp_changed {
-            for (&pos, &old_v) in &self.sim.comparator_out {
+        if comp_changed {
+            for (&pos, &old_v) in &sim.comparator_out {
                 if to_node.comparator_out.get(&pos).copied() != Some(old_v) {
-                    self.sim.world.mark_dirty_comparator(pos);
+                    sim.world.mark_dirty_comparator(pos);
                 }
             }
             for (&pos, &new_v) in &to_node.comparator_out {
-                if self.sim.comparator_out.get(&pos).copied() != Some(new_v) {
-                    self.sim.world.mark_dirty_comparator(pos);
+                if sim.comparator_out.get(&pos).copied() != Some(new_v) {
+                    sim.world.mark_dirty_comparator(pos);
                 }
             }
-            self.sim.comparator_out = to_node.comparator_out.clone();
-            self.sim.world.bump_gen();
+            sim.comparator_out = to_node.comparator_out.clone();
+            sim.world.bump_gen();
         }
-        if edge.tickers_changed {
-            self.sim.tickers.clone_from(&to_node.tickers);
-            self.sim.hot_tickers_key = None;
-            self.sim.tickers_rest_gen = None;
+        if tickers_changed {
+            sim.tickers.clone_from(&to_node.tickers);
+            sim.hot_tickers_key = None;
+            sim.tickers_rest_gen = None;
         }
-        if edge.cmd_changed {
-            self.sim.command_powered = to_node.command_powered.clone();
+        if cmd_changed {
+            sim.command_powered = to_node.command_powered.clone();
         }
 
         // 7. RNG & monotonic entity-id update.
-        self.sim.item_entities.next_id = new_next_id;
-        if let Some(draws) = edge.forced_draws {
-            if let Some(r) = self.sim.item_entities.rng.as_mut() {
-                for _ in 0..draws {
-                    r.next_int(1);
+        sim.item_entities.next_id = new_next_id;
+        for &eidx in chain {
+            let e = &self.edges[eidx];
+            if let Some(draws) = e.forced_draws {
+                if let Some(r) = sim.item_entities.rng.as_mut() {
+                    for _ in 0..draws {
+                        r.next_int(1);
+                    }
                 }
+            } else {
+                sim.item_entities.rng = e.rng_after.clone();
             }
-        } else {
-            self.sim.item_entities.rng = edge.rng_after.clone();
         }
 
-        self.current_node = Some(edge.to_node);
+        self.current_node = Some(last_edge.to_node);
         true
     }
 
-    /// Optionally interact once, then advance exactly `ticks` game ticks.
-    /// Use one-tick calls to observe each intermediate piston position.
-    pub fn advance(&mut self, input: Option<Pos>, ticks: u64) -> StopReason {
-        self.advance_action(TransitionAction::from(input), ticks)
-    }
-
-    /// Apply `action` at the current tick boundary, then advance exactly
-    /// `ticks` game ticks. Reuses verified sparse-delta graph edges on hit.
-    pub fn advance_action(&mut self, action: TransitionAction, ticks: u64) -> StopReason {
-        if !self.eligible()
+    /// Apply `action` and advance up to `ticks` (stopping early on quiescence
+    /// when `stop_on_quiescent` is `true`). Returns `(stop_reason, hit_cache)`.
+    pub fn advance_until(
+        &mut self,
+        sim: &mut Simulation,
+        action: TransitionAction,
+        ticks: u64,
+        stop_on_quiescent: bool,
+    ) -> (StopReason, bool) {
+        if stop_on_quiescent && action == TransitionAction::None && sim.is_quiescent() {
+            return (StopReason::Quiescent, false);
+        }
+        if ticks == 0
+            || !Self::eligible(sim)
             || ticks > 1_000_000
             || (action == TransitionAction::None
                 && ticks <= 4
-                && self.sim.is_quiescent()
-                && self.sim.tickers.is_empty())
+                && sim.is_quiescent()
+                && sim.tickers.is_empty())
         {
             self.current_node = None;
             self.last_states_valid = false;
             self.stats.bypasses += 1;
-            return self.execute(action, ticks);
+            return (Self::execute(sim, action, ticks, stop_on_quiescent), false);
         }
 
-        self.sim.flush_and_drop_compiled();
-        self.ensure_base();
+        if sim.compiled_tick_active() {
+            sim.flush_and_drop_compiled();
+        }
+        self.ensure_base(sim);
 
         // Determine current canonical node ID (O(1) on consecutive eligible steps!).
-        let from_node = match self.current_node {
+        let mut from_node = match self.current_node {
             Some(id) => id,
-            None => match self.intern_anchor_node() {
+            None => match self.intern_anchor_node(sim) {
                 Some(id) => {
                     self.current_node = Some(id);
                     id
                 }
                 None => {
-                    self.clear_graph();
-                    self.ensure_base();
-                    match self.intern_anchor_node() {
+                    self.clear();
+                    self.ensure_base(sim);
+                    match self.intern_anchor_node(sim) {
                         Some(id) => {
                             self.current_node = Some(id);
                             id
                         }
                         None => {
                             self.stats.bypasses += 1;
-                            return self.execute(action, ticks);
+                            return (Self::execute(sim, action, ticks, stop_on_quiescent), false);
                         }
                     }
                 }
             },
         };
 
-        // O(1) edge lookup from `(from_node, action, ticks)`.
+        // 1. O(1) exact edge lookup from `(from_node, action, ticks)`.
         if let Some(candidates) = self.edges_by_key.get(&(from_node, action, ticks)) {
             let mut matched = None;
             for &eidx in candidates {
                 let edge = &self.edges[eidx];
+                if stop_on_quiescent && !edge.quiescent_free_interior {
+                    continue;
+                }
                 let rng_ok = if edge.forced_draws.is_some() {
-                    self.sim.item_entities.rng.is_some()
+                    sim.item_entities.rng.is_some()
                 } else {
-                    self.sim.item_entities.rng == edge.rng_before
+                    sim.item_entities.rng == edge.rng_before
                 };
                 if rng_ok {
                     matched = Some(eidx);
@@ -756,46 +835,165 @@ impl TransitionRunner<'_> {
                 }
             }
             if let Some(eidx) = matched {
-                if self.install_edge(eidx) {
+                let dt = self.edges[eidx].delta_tick;
+                let ended_q = self.edges[eidx].ended_quiescent;
+                if self.install_edge_chain(sim, &[eidx]) {
                     self.stats.hits += 1;
-                    self.stats.reused_ticks += ticks;
-                    return StopReason::Completed;
+                    self.stats.reused_ticks += dt;
+                    let reason = if stop_on_quiescent {
+                        if ended_q {
+                            StopReason::Quiescent
+                        } else {
+                            StopReason::BudgetExhausted
+                        }
+                    } else {
+                        StopReason::Completed
+                    };
+                    return (reason, true);
                 }
-                self.clear_graph();
+                self.clear();
+                self.ensure_base(sim);
+                let Some(id) = self.intern_anchor_node(sim) else {
+                    self.stats.bypasses += 1;
+                    return (Self::execute(sim, action, ticks, stop_on_quiescent), false);
+                };
+                self.current_node = Some(id);
+                from_node = id;
             }
         }
 
-        // Cache miss: snapshot pre-step world into `last_states`, run normal
-        // vanilla-exact mc-tick, then record the compact delta edge.
+        // 2. Adaptive multi-hop chaining for `TransitionAction::None` across
+        //    variable slice budgets (e.g. live warps or 1-tick -> warp reuse).
+        let mut remaining = ticks;
+        let mut hit_prefix = false;
+        if action == TransitionAction::None && self.none_edges_from.contains_key(&from_node) {
+            let mut chain: SmallVec<[usize; 64]> = SmallVec::new();
+            let mut cursor = from_node;
+            let mut jumped_ticks = 0u64;
+            let mut reached_quiescent = false;
+            let mut sim_rng = sim.item_entities.rng.clone();
+
+            while remaining > 0 && chain.len() < 4096 {
+                let Some(outs) = self.none_edges_from.get(&cursor) else {
+                    break;
+                };
+                let mut best: Option<(usize, u64)> = None;
+                for &eidx in outs {
+                    let e = &self.edges[eidx];
+                    if e.delta_tick == 0 || e.delta_tick > remaining {
+                        continue;
+                    }
+                    if stop_on_quiescent && !e.quiescent_free_interior {
+                        continue;
+                    }
+                    let rng_ok = if e.forced_draws.is_some() {
+                        sim_rng.is_some()
+                    } else {
+                        sim_rng == e.rng_before
+                    };
+                    if !rng_ok {
+                        continue;
+                    }
+                    if best.is_none_or(|(_, best_dt)| e.delta_tick > best_dt) {
+                        best = Some((eidx, e.delta_tick));
+                    }
+                }
+                let Some((eidx, dt)) = best else {
+                    break;
+                };
+                let e = &self.edges[eidx];
+                chain.push(eidx);
+                cursor = e.to_node;
+                remaining -= dt;
+                jumped_ticks += dt;
+                if let Some(draws) = e.forced_draws {
+                    if let Some(r) = sim_rng.as_mut() {
+                        for _ in 0..draws {
+                            r.next_int(1);
+                        }
+                    }
+                } else {
+                    sim_rng = e.rng_after.clone();
+                }
+                if stop_on_quiescent && e.ended_quiescent {
+                    reached_quiescent = true;
+                    break;
+                }
+            }
+
+            if !chain.is_empty() {
+                if self.install_edge_chain(sim, &chain) {
+                    self.stats.hits += 1;
+                    self.stats.reused_ticks += jumped_ticks;
+                    hit_prefix = true;
+                    if reached_quiescent {
+                        return (StopReason::Quiescent, true);
+                    }
+                    if remaining == 0 {
+                        let reason = if stop_on_quiescent {
+                            StopReason::BudgetExhausted
+                        } else {
+                            StopReason::Completed
+                        };
+                        return (reason, true);
+                    }
+                    from_node = cursor;
+                } else {
+                    self.clear();
+                    self.ensure_base(sim);
+                    let Some(id) = self.intern_anchor_node(sim) else {
+                        self.stats.bypasses += 1;
+                        return (Self::execute(sim, action, ticks, stop_on_quiescent), false);
+                    };
+                    self.current_node = Some(id);
+                    from_node = id;
+                    remaining = ticks;
+                }
+            }
+        }
+
+        // 3. Cache miss (or uncached tail after a prefix hit): snapshot pre-step
+        //    world into `last_states`, run normal vanilla-exact mc-tick, then
+        //    record the compact delta edge.
         self.stats.misses += 1;
         if !self.last_states_valid {
-            self.sync_last_states_from_world();
+            self.sync_last_states_from_world(sim);
         }
-        let before_tick = self.sim.tick;
-        let before_bseq = self.sim.ticks.sequence();
-        let before_fseq = self.sim.fluids.sequence();
-        let before_next_id = self.sim.item_entities.next_id;
-        let rng_before = self.sim.item_entities.rng.clone();
-        if let Some(rng) = self.sim.item_entities.rng.as_mut() {
+        let exec_action = if hit_prefix {
+            TransitionAction::None
+        } else {
+            action
+        };
+        let before_tick = sim.tick;
+        let before_bseq = sim.ticks.sequence();
+        let before_fseq = sim.fluids.sequence();
+        let before_next_id = sim.item_entities.next_id;
+        let rng_before = sim.item_entities.rng.clone();
+        if let Some(rng) = sim.item_entities.rng.as_mut() {
             rng.forced_draws = Some(0);
         }
-        let result = self.execute(action, ticks);
-        let forced_draws = self
-            .sim
+        let result = Self::execute(sim, exec_action, remaining, stop_on_quiescent);
+        let forced_draws = sim
             .item_entities
             .rng
             .as_mut()
             .and_then(|r| r.forced_draws.take());
 
-        if result == StopReason::Completed
-            && self.eligible()
-            && self.base_bounds == Some(self.sim.world.bounds())
-            && self.sim.item_entities.next_id >= before_next_id
+        let recordable = matches!(
+            result,
+            StopReason::Completed | StopReason::Quiescent | StopReason::BudgetExhausted
+        );
+        let actual_dt = sim.tick.saturating_sub(before_tick);
+        if recordable
+            && actual_dt > 0
+            && Self::eligible(sim)
+            && self.base_bounds == Some(sim.world.bounds())
+            && sim.item_entities.next_id >= before_next_id
             && self.edges.len() < MAX_EDGES
         {
             // Compute exact `world_delta` directly from `last_states -> cur_states`
             // and update `last_states` in place in the same single pass!
-            let cur = self.sim.world.raw_states();
+            let cur = sim.world.raw_states();
             let mut world_delta = Vec::new();
             for (i, (prev, &now)) in self.last_states.iter_mut().zip(cur.iter()).enumerate() {
                 if *prev != now {
@@ -804,7 +1002,7 @@ impl TransitionRunner<'_> {
                 }
             }
             let (world_diff, digest) = diff_and_digest(&self.base_states, cur);
-            let mut candidate_node = capture_non_world(self.sim, digest);
+            let mut candidate_node = capture_non_world(sim, digest);
 
             // Check if destination already exists in the graph (exact equality!).
             let existing_to = self.node_buckets.get(&candidate_node.hash).and_then(|bucket| {
@@ -821,6 +1019,7 @@ impl TransitionRunner<'_> {
             });
 
             let eidx = self.edges.len();
+            let ended_quiescent = sim.is_quiescent();
             let to_node = if let Some(id) = existing_to {
                 id
             } else {
@@ -828,8 +1027,8 @@ impl TransitionRunner<'_> {
                     WorldRepr::Anchor(_) => 0u16,
                     WorldRepr::DeltaFrom { depth, .. } => depth,
                 };
-                let make_anchor = action != TransitionAction::None
-                    || self.sim.is_quiescent()
+                let make_anchor = exec_action != TransitionAction::None
+                    || ended_quiescent
                     || usize::from(parent_depth) + 1 >= ANCHOR_STRIDE;
                 let extra_entries =
                     world_delta.len() + if make_anchor { world_diff.len() } else { 0 };
@@ -837,7 +1036,7 @@ impl TransitionRunner<'_> {
                     || self.stored_delta_entries + extra_entries > MAX_DELTA_ENTRIES
                 {
                     self.current_node = None;
-                    return result;
+                    return (result, hit_prefix);
                 }
                 let id = self.nodes.len();
                 if make_anchor {
@@ -863,36 +1062,112 @@ impl TransitionRunner<'_> {
                 let b = &self.nodes[to_node];
                 let edge = TransitionEdge {
                     to_node,
-                    delta_tick: self.sim.tick - before_tick,
-                    delta_bseq: self.sim.ticks.sequence() - before_bseq,
-                    delta_fseq: self.sim.fluids.sequence() - before_fseq,
-                    delta_next_id: self.sim.item_entities.next_id - before_next_id,
+                    delta_tick: actual_dt,
+                    delta_bseq: sim.ticks.sequence() - before_bseq,
+                    delta_fseq: sim.fluids.sequence() - before_fseq,
+                    delta_next_id: sim.item_entities.next_id - before_next_id,
                     inv_changed: a.inventories != b.inventories,
                     comp_changed: a.comparator_out != b.comparator_out,
                     hopper_changed: a.hoppers_rel != b.hoppers_rel,
                     tickers_changed: a.tickers != b.tickers,
                     cmd_changed: a.command_powered != b.command_powered,
+                    quiescent_free_interior: actual_dt <= 1 || stop_on_quiescent,
+                    ended_quiescent,
                     world_delta,
                     forced_draws,
                     rng_before,
                     rng_after: if forced_draws.is_some() {
                         None
                     } else {
-                        self.sim.item_entities.rng.clone()
+                        sim.item_entities.rng.clone()
                     },
                 };
                 self.stored_delta_entries += edge.world_delta.len();
                 self.edges.push(edge);
                 self.edges_by_key
-                    .entry((from_node, action, ticks))
+                    .entry((from_node, exec_action, remaining))
                     .or_default()
                     .push(eidx);
+                if actual_dt != remaining {
+                    self.edges_by_key
+                        .entry((from_node, exec_action, actual_dt))
+                        .or_default()
+                        .push(eidx);
+                }
+                if exec_action == TransitionAction::None {
+                    self.none_edges_from
+                        .entry(from_node)
+                        .or_default()
+                        .push(eidx);
+                }
             }
             self.current_node = Some(to_node);
         } else {
             self.current_node = None;
             self.last_states_valid = false;
         }
-        result
+        (result, hit_prefix)
+    }
+
+    /// Apply `action` at the current tick boundary, then advance exactly
+    /// `ticks` game ticks.
+    pub fn advance_action(
+        &mut self,
+        sim: &mut Simulation,
+        action: TransitionAction,
+        ticks: u64,
+    ) -> StopReason {
+        self.advance_until(sim, action, ticks, false).0
+    }
+}
+
+/// Owns exclusive access to one simulation. Configuration (physics tables,
+/// origin, behavior registry, etc.) stays fixed for the lifetime of the cache.
+/// No mutable access escapes without first flushing every learned transition.
+pub struct TransitionRunner<'a> {
+    sim: &'a mut Simulation,
+    cache: TransitionCache,
+}
+
+impl Simulation {
+    /// Opt into reuse between explicit observation boundaries. Start a fresh
+    /// runner when changing a circuit. Recording or entities select normal ticks.
+    pub fn transitions(&mut self) -> TransitionRunner<'_> {
+        self.flush_and_drop_compiled();
+        TransitionRunner {
+            sim: self,
+            cache: TransitionCache::new(),
+        }
+    }
+}
+
+impl TransitionRunner<'_> {
+    /// Read live state at the current observation boundary.
+    pub fn simulation(&self) -> &Simulation {
+        self.sim
+    }
+
+    /// Inspect reuse counters.
+    pub fn stats(&self) -> TransitionStats {
+        self.cache.stats()
+    }
+
+    /// Invalidate learned transitions before an edit or configuration change.
+    pub fn simulation_mut(&mut self) -> &mut Simulation {
+        self.cache.clear();
+        self.sim
+    }
+
+    /// Optionally interact once, then advance exactly `ticks` game ticks.
+    /// Use one-tick calls to observe each intermediate piston position.
+    pub fn advance(&mut self, input: Option<Pos>, ticks: u64) -> StopReason {
+        self.cache
+            .advance_action(self.sim, TransitionAction::from(input), ticks)
+    }
+
+    /// Apply `action` at the current tick boundary, then advance exactly
+    /// `ticks` game ticks. Reuses verified sparse-delta graph edges on hit.
+    pub fn advance_action(&mut self, action: TransitionAction, ticks: u64) -> StopReason {
+        self.cache.advance_action(self.sim, action, ticks)
     }
 }

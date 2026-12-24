@@ -18,7 +18,7 @@ mod loaded_tickers;
 #[path = "../transitions.rs"]
 mod transitions;
 #[cfg(feature = "live-wire-plans")]
-pub use transitions::{TransitionAction, TransitionRunner, TransitionStats};
+pub use transitions::{TransitionAction, TransitionCache, TransitionRunner, TransitionStats};
 
 mod checkpoint;
 mod entities;

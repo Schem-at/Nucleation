@@ -215,7 +215,7 @@ final class RegionShaderOverlay {
         } else if (slowMo) {
             stateCode = NucleationPackServer.STATE_SLOWMO;
         } else {
-            stateCode = tier;
+            stateCode = tier == 3 ? NucleationPackServer.STATE_CRANELIFT_JIT : Math.min(tier, 2);
         }
 
         boolean scanViewers = (tickCounter & 3) == 1 || viewers.isEmpty();

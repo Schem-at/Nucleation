@@ -133,6 +133,43 @@ impl Simulation {
         self.compiled_tick.is_some()
     }
 
+    /// Whether the compiled tick engine permanently rejected this circuit as
+    /// dynamic/piston-dominated (e.g., giant piston doors, flying machines).
+    pub fn compiled_tick_rejected(&self) -> bool {
+        #[cfg(feature = "live-wire-plans")]
+        {
+            self.compiled_tick_rejected
+        }
+        #[cfg(not(feature = "live-wire-plans"))]
+        {
+            false
+        }
+    }
+
+    /// Probe whether this simulation can compile into `CompiledTickEngine`
+    /// right now without advancing a tick. Returns `true` if compiled is active,
+    /// or `false` if ineligible/deferred (setting `compiled_tick_rejected()`
+    /// immediately for piston-dominated builds).
+    pub fn probe_compiled_tick(&mut self) -> bool {
+        #[cfg(feature = "live-wire-plans")]
+        {
+            if self.ensure_compiled_tick() {
+                return true;
+            }
+            if !self.compiled_tick_rejected
+                && self.compiled_tick.is_none()
+                && !self.world.wire_nets_enabled()
+            {
+                self.compiled_tick_rejected = true;
+            }
+            false
+        }
+        #[cfg(not(feature = "live-wire-plans"))]
+        {
+            false
+        }
+    }
+
     /// How many times the compiled tick engine has compiled or re-entered.
     #[cfg(feature = "live-wire-plans")]
     pub fn compiled_tick_compiles(&self) -> u64 {
