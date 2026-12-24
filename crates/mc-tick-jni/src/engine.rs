@@ -6610,9 +6610,8 @@ mod tests {
             // Let the 60-tick vanilla torch burnout history expire (normal door idle).
             ref_engine.step(65, false);
             auto_engine.step(65, false);
-            assert_eq!(
+            assert!(
                 ref_engine.sim.checkpoint() == auto_engine.sim.checkpoint(),
-                true,
                 "cycle 1 must maintain exact parity"
             );
             let _ = ref_engine.drain_block_deltas();
@@ -6638,17 +6637,16 @@ mod tests {
                 ref_engine.sim.checkpoint() == auto_engine.sim.checkpoint(),
                 "cycle 2 half {half} checkpoint mismatch"
             );
-            let mut rd = ref_engine.drain_block_deltas();
-            let mut ad = auto_engine.drain_block_deltas();
-            let sort_quads = |v: &mut Vec<i32>| {
-                let mut quads: Vec<[i32; 4]> =
-                    v.as_chunks::<4>().0.iter().copied().collect();
+            let rd = ref_engine.drain_block_deltas();
+            let ad = auto_engine.drain_block_deltas();
+            let sort_quads = |v: &[i32]| {
+                let mut quads: Vec<[i32; 4]> = v.as_chunks::<4>().0.to_vec();
                 quads.sort_unstable();
                 quads
             };
             assert_eq!(
-                sort_quads(&mut rd),
-                sort_quads(&mut ad),
+                sort_quads(&rd),
+                sort_quads(&ad),
                 "cycle 2 half {half} drained block deltas must match 100%"
             );
             ref_engine.step(65, false);
