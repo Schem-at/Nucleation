@@ -1,7 +1,7 @@
 package io.schemat.nucleation.tick;
 
 /**
- * GLSL for the four tech demo styles, spliced into the item fragment shader.
+ * GLSL for the five tech demo styles, spliced into the item fragment shader.
  *
  * <p>Outward front faces run the volume raymarch when the camera is outside the region, and inward
  * far faces seamlessly take over when the camera walks inside (single execution per ray). Every demo
@@ -672,6 +672,127 @@ final class NucleationDemoShaders {
                     #endif
                 }
 
+                // --- 16: Mandelbulb ---------------------------------------------------
+                // Time-evolving 3D Mandelbulb fractal: power breathes smoothly across [2.8, 11.2]
+                // with spherical phase twist, thin-film iridescent crests, 4-tap SDF AO, and
+                // recessed HDR state-lamp orbit-trap veins.
+
+                vec4 nucBulbDE(vec3 p, float power, float twist) {
+                    vec3 z = p;
+                    float dr = 1.0;
+                    float r = 0.0;
+                    float minR = 10.0;
+                    float minY = 10.0;
+                    float it = 0.0;
+                    for (int i = 0; i < 7; i++) {
+                        r = length(z);
+                        if (r > 2.2) break;
+                        minR = min(minR, r);
+                        minY = min(minY, abs(z.y));
+                        float invR = 1.0 / max(r, 1e-5);
+                        float theta = acos(clamp(z.z * invR, -1.0, 1.0)) * power;
+                        float phi = (abs(z.x) + abs(z.y) > 1e-6 ? atan(z.y, z.x) : 0.0) * power + twist;
+                        float rp = pow(max(r, 1e-5), power - 1.0);
+                        dr = rp * power * dr + 1.0;
+                        float zr = rp * r;
+                        float st = sin(theta);
+                        z = zr * vec3(st * cos(phi), st * sin(phi), cos(theta)) + p;
+                        it += 1.0;
+                    }
+                    float dist = 0.5 * log(max(r, 1.0001)) * r / max(dr, 1e-4);
+                    return vec4(dist, minR, minY, it / 7.0);
+                }
+
+                void nucMandelbulb(vec3 ro, vec3 rd, vec3 h, float px, vec4 st, float boost, float t,
+                                   inout vec4 body, inout vec3 emit, out float hitS) {
+                    hitS = 1e5;
+                    float S = 0.72 * min(h.x, min(h.y, h.z));
+                    // Seamless across 1200s GameTime wrap: 24s + 12s power breathing, 40s twist, 80s yaw + 60s nutation
+                    float power = 7.0 + 3.2 * sin(t * 0.26179939) + 1.1 * sin(t * 0.52359878);
+                    float twist = 0.42 * sin(t * 0.15707963);
+                    mat3 G = nucGimbal(t * 0.07853982, 0.34 + 0.14 * sin(t * 0.10471976));
+
+                    vec3 o = G * (ro / S);
+                    vec3 d = G * rd;
+
+                    // Enclosing sphere early-out (Mandelbulb radius stays within ~1.28)
+                    float b = dot(o, d);
+                    float disc = b * b - dot(o, o) + 1.32 * 1.32;
+                    if (disc <= 0.0) return;
+                    float sq = sqrt(disc);
+                    float s0 = max(-b - sq, 0.0);
+                    float s1 = -b + sq;
+                    if (s1 <= s0) return;
+
+                    // Adaptive sphere trace (identical across all 3 OIT passes for exact gl_FragDepth)
+                    float s = s0;
+                    float bestRel = 10.0;
+                    float sHit = s1;
+                    vec4 hitDe = vec4(1.0);
+                    for (int i = 0; i < 52; i++) {
+                        if (s > s1) break;
+                        vec4 de = nucBulbDE(o + d * s, power, twist);
+                        float eps = max(0.0012, 0.42 * px * s);
+                        float rel = de.x / max(px * s, 1e-4);
+                        if (rel < bestRel) {
+                            bestRel = rel;
+                            sHit = s;
+                            hitDe = de;
+                        }
+                        if (de.x < eps) break;
+                        s += max(de.x * 0.85, 0.0014);
+                    }
+                    float cov = clamp(1.15 - bestRel * 0.85, 0.0, 1.0);
+                    if (cov <= 0.005) return;
+
+                    hitS = max(sHit, 0.02) * S;
+
+                    #ifndef OIT_ALPHA_ONLY
+                    vec3 hp = o + d * sHit;
+                    float e = max(0.0015, 0.48 * px * sHit);
+                    const vec2 k = vec2(1.0, -1.0);
+                    vec3 n = normalize(
+                        k.xyy * nucBulbDE(hp + k.xyy * e, power, twist).x +
+                        k.yyx * nucBulbDE(hp + k.yyx * e, power, twist).x +
+                        k.yxy * nucBulbDE(hp + k.yxy * e, power, twist).x +
+                        k.xxx * nucBulbDE(hp + k.xxx * e, power, twist).x
+                    );
+                    vec3 nW = normalize(n * G);
+
+                    // 4-tap SDF ambient occlusion for crisp sculptural cavities
+                    float occ = 0.0;
+                    float aoW = 1.0;
+                    const float aoSteps[4] = float[4](0.028, 0.075, 0.165, 0.320);
+                    for (int i = 0; i < 4; i++) {
+                        float td = aoSteps[i];
+                        float ad = nucBulbDE(hp + n * td, power, twist).x;
+                        occ += max(td - ad, 0.0) * aoW;
+                        aoW *= 0.55;
+                    }
+                    float ao = clamp(1.0 - occ * 2.1, 0.08, 1.0);
+
+                    float trapR = clamp(hitDe.y, 0.0, 1.25);
+                    float trapY = clamp(hitDe.z, 0.0, 1.0);
+                    float crevice = pow(max(clamp(1.0 - trapR * 0.90, 0.0, 1.0), 1e-5), 2.3);
+                    float pulse = 0.55 + 0.45 * sin(length(hp) * 9.5 - t * max(0.75, st.w * 0.65));
+                    float cosV = clamp(-dot(nW, rd), 0.0, 1.0);
+                    float rim = pow(max(1.0 - cosV, 1e-5), 3.0);
+
+                    // Coated dichromatic optical crests + recessed HDR state-lamp veins in deep folds
+                    float nm = mix(220.0, 580.0, clamp(trapR * 0.85, 0.0, 1.0)) + 80.0 * trapY;
+                    vec3 sheen = nucCoat(nW, rd, 0.105, nm) * ao * 1.25;
+                    vec3 keyDir = normalize(vec3(0.45, 0.82, 0.35));
+                    float diff = max(dot(nW, keyDir), 0.0) * 0.45 + 0.12;
+                    vec3 ceramic = mix(NUC_GRAPHITE, vec3(0.055, 0.062, 0.078), clamp(trapR, 0.0, 1.0)) * diff * ao;
+                    vec3 lamp = st.rgb;
+                    vec3 veins = lamp * (crevice * (2.6 + 2.0 * pulse + 1.4 * boost) * (0.35 + 0.65 * hitDe.w)
+                                       + rim * (0.28 + 0.20 * boost) * ao);
+                    nucOver(body, emit, ceramic, 0.96 * cov, (sheen + veins) * cov);
+                    #else
+                    nucOver(body, emit, NUC_GRAPHITE, 0.96 * cov, vec3(0.0));
+                    #endif
+                }
+
                 // Shared entry: camera ray in region space. Runs on outward front faces when outside,
                 // or inward far faces when the camera walks inside (single execution per ray).
                 void nucDemo(int style, vec2 uv, vec3 T, vec3 B, vec3 N, vec3 rd, bool isOutward, vec4 st, float t, float boost,
@@ -690,7 +811,8 @@ final class NucleationDemoShaders {
                     if (style == 12) nucOptics(ro, rd, h, px, st, boost, t, body, emit, hitS);
                     else if (style == 13) nucPlasma(ro, rd, h, px, st, boost, t, body, emit, hitS);
                     else if (style == 14) nucCrystal(ro, rd, h, px, st, boost, t, body, emit, hitS);
-                    else nucSingularity(ro, rd, h, st, boost, t, sFar, body, emit, hitS);
+                    else if (style == 15) nucSingularity(ro, rd, h, st, boost, t, sFar, body, emit, hitS);
+                    else nucMandelbulb(ro, rd, h, px, st, boost, t, body, emit, hitS);
                 }
                 """;
     }

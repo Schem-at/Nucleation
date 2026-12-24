@@ -910,6 +910,7 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
             case "plasma" -> SpigotPackServer.STYLE_PLASMA;
             case "crystal" -> SpigotPackServer.STYLE_CRYSTAL;
             case "singularity" -> SpigotPackServer.STYLE_SINGULARITY;
+            case "mandelbulb" -> SpigotPackServer.STYLE_MANDELBULB;
             case "off" -> SpigotPackServer.STYLE_OFF;
             default -> -1;
         };
@@ -1888,7 +1889,7 @@ final class SpigotCommand implements CommandExecutor, TabCompleter {
         if (args.length == 2) {
             return switch (sub) {
                 case "visual" -> prefixFilter(List.of("all", "nodust", "display", "map"), args[1]);
-                case "shader" -> prefixFilter(List.of("field", "frame", "grid", "corners", "wavefront", "heatmap", "optics", "plasma", "crystal", "singularity", "activity", "off", "pack"), args[1]);
+                case "shader" -> prefixFilter(List.of("field", "frame", "grid", "corners", "wavefront", "heatmap", "optics", "plasma", "crystal", "singularity", "mandelbulb", "activity", "off", "pack"), args[1]);
                 case "probe" -> prefixFilter(List.of("wand", "add", "bus", "rename", "list", "remove", "clear"), args[1]);
                 case "scope" -> prefixFilter(List.of("off", "trigger", "arm", "export"), args[1]);
                 case "break" -> prefixFilter(List.of("here", "arm", "clear", "1", "2"), args[1]);

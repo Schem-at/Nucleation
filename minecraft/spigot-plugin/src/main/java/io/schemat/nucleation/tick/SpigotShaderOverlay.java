@@ -110,6 +110,7 @@ final class SpigotShaderOverlay {
             case SpigotPackServer.STYLE_PLASMA -> "plasma";
             case SpigotPackServer.STYLE_CRYSTAL -> "crystal";
             case SpigotPackServer.STYLE_SINGULARITY -> "singularity";
+            case SpigotPackServer.STYLE_MANDELBULB -> "mandelbulb";
             default -> "off";
         };
     }

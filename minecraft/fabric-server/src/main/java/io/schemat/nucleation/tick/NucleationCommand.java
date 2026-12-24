@@ -465,6 +465,7 @@ public final class NucleationCommand {
                         .then(shaderStyleNode("plasma", NucleationPackServer.STYLE_PLASMA))
                         .then(shaderStyleNode("crystal", NucleationPackServer.STYLE_CRYSTAL))
                         .then(shaderStyleNode("singularity", NucleationPackServer.STYLE_SINGULARITY))
+                        .then(shaderStyleNode("mandelbulb", NucleationPackServer.STYLE_MANDELBULB))
                         .then(Commands.literal("demo").executes(NucleationCommand::nextShaderDemo))
                         .then(Commands.literal("off")
                                 .executes(ctx -> setShaderStyle(ctx, NucleationPackServer.STYLE_OFF, null))
@@ -1993,7 +1994,7 @@ public final class NucleationCommand {
     private static int nextShaderDemo(CommandContext<CommandSourceStack> ctx) {
         RegionEngine r = resolve(ctx, null);
         int cur = r != null ? r.getShaderStyle() : NucleationPackServer.STYLE_OFF;
-        int next = NucleationShaderSource.isDemoStyle(cur) && cur != NucleationPackServer.STYLE_SINGULARITY
+        int next = NucleationShaderSource.isDemoStyle(cur) && cur != NucleationPackServer.STYLE_MANDELBULB
                 ? cur + 1
                 : NucleationPackServer.STYLE_OPTICS;
         return setShaderStyle(ctx, next, null);

@@ -30,10 +30,14 @@ public final class NucleationShaderSource {
     public static final int MAGIC_PREFIX = 0xF88000;
     /** Exact-span per-face encoding: {@code 0xE00000 | (style<<17) | (state<<14) | (boost2<<12) | (uSpan6<<6) | vSpan6}. */
     public static final int FACE_MAGIC_PREFIX = 0xE00000;
-    /** Demo inward encoding: {@code 0xD00000 | (demoIdx<<18) | (state<<15) | (ix<<10) | (iy<<5) | iz}. */
+    /** Demo inward encoding (demos 0..3): {@code 0xD00000 | (demoIdx<<18) | (state<<15) | (ix<<10) | (iy<<5) | iz}. */
     public static final int DEMO_MAGIC_PREFIX = 0xD00000;
-    /** Demo outward encoding: {@code 0xC00000 | (demoIdx<<18) | (state<<15) | (ix<<10) | (iy<<5) | iz}. */
+    /** Demo outward encoding (demos 0..3): {@code 0xC00000 | (demoIdx<<18) | (state<<15) | (ix<<10) | (iy<<5) | iz}. */
     public static final int DEMO_OUTWARD_PREFIX = 0xC00000;
+    /** Extended demo inward encoding (demos 4..7): {@code 0xB00000 | ((demoIdx-4)<<18) | (state<<15) | (ix<<10) | (iy<<5) | iz}. */
+    public static final int DEMO_EXT_MAGIC_PREFIX = 0xB00000;
+    /** Extended demo outward encoding (demos 4..7): {@code 0xA00000 | ((demoIdx-4)<<18) | (state<<15) | (ix<<10) | (iy<<5) | iz}. */
+    public static final int DEMO_EXT_OUTWARD_PREFIX = 0xA00000;
     /** 32-entry table mirrored by NUC_SPANS in the vertex shader (1..20 exact!). */
     private static final int[] DEMO_SPANS = {
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
@@ -60,6 +64,7 @@ public final class NucleationShaderSource {
     public static final int STYLE_PLASMA = 13;
     public static final int STYLE_CRYSTAL = 14;
     public static final int STYLE_SINGULARITY = 15;
+    public static final int STYLE_MANDELBULB = 16;
 
     public static final int STATE_DYNAMIC = 0;
     public static final int STATE_LIVE_COMPILED = 1;
@@ -101,7 +106,7 @@ public final class NucleationShaderSource {
     }
 
     public static boolean isDemoStyle(int style) {
-        return style >= STYLE_OPTICS && style <= STYLE_SINGULARITY;
+        return style >= STYLE_OPTICS && style <= STYLE_MANDELBULB;
     }
 
     private static int nearestDemoSpan(int blocks) {
@@ -116,7 +121,7 @@ public final class NucleationShaderSource {
 
     /** Encode a demo volume face tint with all three spans (5 bits each, 1..20 exact). */
     public static int encodeDemoColor(int prefix, int style, int state, int boost0to15, int spanX, int spanY, int spanZ) {
-        int demo = Math.max(0, Math.min(3, style - STYLE_OPTICS));
+        int demo = Math.max(0, Math.min(7, style - STYLE_OPTICS)) & 3;
         int st = Math.max(0, Math.min(7, state));
         int ix = nearestDemoSpan(spanX);
         int iy = nearestDemoSpan(spanY);
@@ -126,15 +131,19 @@ public final class NucleationShaderSource {
 
     /** Encode an inward demo volume tint (retained for API compatibility). */
     public static int encodeDemoColor(int style, int state, int boost0to15, int spanX, int spanY, int spanZ) {
-        return encodeDemoColor(DEMO_MAGIC_PREFIX, style, state, boost0to15, spanX, spanY, spanZ);
+        int prefix = (style - STYLE_OPTICS) >= 4 ? DEMO_EXT_MAGIC_PREFIX : DEMO_MAGIC_PREFIX;
+        return encodeDemoColor(prefix, style, state, boost0to15, spanX, spanY, spanZ);
     }
 
     /** Build the 6-tint list (`outward [Y,Z,X]` + `inward [Y,Z,X]`) for a double-sided region box. */
     public static List<Integer> encodeBoxColors(int style, int state, int boost0to15, int spanX, int spanY, int spanZ) {
         if (isDemoStyle(style)) {
             // Outward front faces run the 3D raymarch when outside; inward far faces take over when inside.
-            int dOut = encodeDemoColor(DEMO_OUTWARD_PREFIX, style, state, boost0to15, spanX, spanY, spanZ);
-            int dIn = encodeDemoColor(DEMO_MAGIC_PREFIX, style, state, boost0to15, spanX, spanY, spanZ);
+            boolean ext = (style - STYLE_OPTICS) >= 4;
+            int outPrefix = ext ? DEMO_EXT_OUTWARD_PREFIX : DEMO_OUTWARD_PREFIX;
+            int inPrefix = ext ? DEMO_EXT_MAGIC_PREFIX : DEMO_MAGIC_PREFIX;
+            int dOut = encodeDemoColor(outPrefix, style, state, boost0to15, spanX, spanY, spanZ);
+            int dIn = encodeDemoColor(inPrefix, style, state, boost0to15, spanX, spanY, spanZ);
             return List.of(dOut, dOut, dOut, dIn, dIn, dIn);
         }
         int cY = encodeFaceColor(style, state, boost0to15, spanX, spanZ);
@@ -426,7 +435,8 @@ public final class NucleationShaderSource {
                         nucMeta = vec3(spanU, spanV, boost);
                         return;
                     }
-                    if ((tag & 0xf00000) == 0xd00000 || (tag & 0xf00000) == 0xc00000) {
+                    int hi = tag & 0xf00000;
+                    if (hi == 0xd00000 || hi == 0xc00000 || hi == 0xb00000 || hi == 0xa00000) {
                         // Tech demo volume: all three spans on every face (1..20 exact); w=1.0 outward, 0.0 inward
                         nucDims = vec3(
                             float(NUC_SPANS[(tag >> 10) & 31]),
@@ -435,8 +445,9 @@ public final class NucleationShaderSource {
                         );
                         vec3 an = abs(Normal);
                         vec2 face = (an.y > 0.5) ? nucDims.xz : ((an.z > 0.5) ? nucDims.xy : nucDims.zy);
-                        float isOut = ((tag & 0xf00000) == 0xc00000) ? 1.0 : 0.0;
-                        nucInfo = vec4(12.0 + float((tag >> 18) & 3), float((tag >> 15) & 7), 0.0, isOut);
+                        float isOut = (hi == 0xc00000 || hi == 0xa00000) ? 1.0 : 0.0;
+                        float demoBase = (hi == 0xa00000 || hi == 0xb00000) ? 16.0 : 12.0;
+                        nucInfo = vec4(demoBase + float((tag >> 18) & 3), float((tag >> 15) & 7), 0.0, isOut);
                         nucMeta = vec3(face, 0.0);
                         return;
                     }
@@ -1397,7 +1408,7 @@ public final class NucleationShaderSource {
                           * (cage ? 0.40 : 1.0) * (1.0 + boost);
 
                     float frameCov = max(rail * railA, fit * fitA);
-                    if (style >= 12 && style < 15 && !isOutward) {
+                    if (style >= 12 && style != 15 && !isOutward) {
                         nucDemo(style, uv, T, B, N, rd, isOutward, st, t, boost, body, emit, demoS);
                     }
 
@@ -1479,9 +1490,9 @@ public final class NucleationShaderSource {
                         ivec3 bytes = ivec3(round(Color.rgb * 255.0));
                         if (bytes.r == 0xf4) {
                             nucInfo = vec4(11.0, 0.0, 0.0, 0.0);
-                        } else if ((bytes.r & 0xf0) == 0xd0) {
+                        } else if ((bytes.r & 0xf0) == 0xd0 || (bytes.r & 0xf0) == 0xb0) {
                             nucInfo = vec4(11.0, 0.0, 0.0, 0.0); // 1.21 clients: cull inward demo faces
-                        } else if ((bytes.r & 0xf0) == 0xc0) {
+                        } else if ((bytes.r & 0xf0) == 0xc0 || (bytes.r & 0xf0) == 0xa0) {
                             int tag = (bytes.r << 16) | (bytes.g << 8) | bytes.b;
                             nucInfo = vec4(2.0, float((tag >> 15) & 7), 0.0, 0.0); // 1.21 clients: outward falls back to frame
                             nucMeta = vec3(12.0, 12.0, 0.0);

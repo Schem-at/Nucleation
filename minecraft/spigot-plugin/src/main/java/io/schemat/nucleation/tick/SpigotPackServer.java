@@ -48,6 +48,7 @@ public final class SpigotPackServer {
     public static final int STYLE_PLASMA = NucleationShaderSource.STYLE_PLASMA;
     public static final int STYLE_CRYSTAL = NucleationShaderSource.STYLE_CRYSTAL;
     public static final int STYLE_SINGULARITY = NucleationShaderSource.STYLE_SINGULARITY;
+    public static final int STYLE_MANDELBULB = NucleationShaderSource.STYLE_MANDELBULB;
 
     public static final int STATE_DYNAMIC = NucleationShaderSource.STATE_DYNAMIC;
     public static final int STATE_LIVE_COMPILED = NucleationShaderSource.STATE_LIVE_COMPILED;

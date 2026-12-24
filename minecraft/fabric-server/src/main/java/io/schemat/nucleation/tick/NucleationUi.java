@@ -481,7 +481,9 @@ public final class NucleationUi {
                 .append(sp())
                 .append(stylePill("Crystal", "crystal", s == NucleationPackServer.STYLE_CRYSTAL, n))
                 .append(sp())
-                .append(stylePill("Singularity", "singularity", s == NucleationPackServer.STYLE_SINGULARITY, n));
+                .append(stylePill("Singularity", "singularity", s == NucleationPackServer.STYLE_SINGULARITY, n))
+                .append(sp())
+                .append(stylePill("Mandelbulb", "mandelbulb", s == NucleationPackServer.STYLE_MANDELBULB, n));
 
         String vm = r.describeVisualMode();
         ServerPlayer sp = src.getPlayer();

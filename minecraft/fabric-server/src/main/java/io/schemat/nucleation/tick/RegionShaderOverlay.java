@@ -131,6 +131,7 @@ final class RegionShaderOverlay {
             case NucleationPackServer.STYLE_PLASMA -> "plasma";
             case NucleationPackServer.STYLE_CRYSTAL -> "crystal";
             case NucleationPackServer.STYLE_SINGULARITY -> "singularity";
+            case NucleationPackServer.STYLE_MANDELBULB -> "mandelbulb";
             default -> "off";
         };
     }
