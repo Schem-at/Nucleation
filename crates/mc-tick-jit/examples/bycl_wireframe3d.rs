@@ -338,6 +338,110 @@ fn write_mem_word(sim: &mut Simulation, word: usize, val: u32) {
     }
 }
 
+/// Wire a purely static, collision-free redstone bridge from `IO[13]` bit 0 lamp `(165, 145, 195)`
+/// to hyper-oly's screen clear rail at `(224, 144, 193)`, enabling autonomous inter-frame clearing.
+fn wire_auto_clear_bridge(sim: &mut Simulation, offset: Pos) {
+    let concrete = sim.registry_mut().intern("minecraft:gray_concrete").unwrap();
+    let rep_south = sim
+        .registry_mut()
+        .intern("minecraft:repeater[delay=1,facing=north,locked=false,powered=false]")
+        .unwrap();
+    let rep_east = sim
+        .registry_mut()
+        .intern("minecraft:repeater[delay=1,facing=west,locked=false,powered=false]")
+        .unwrap();
+    let rep_north = sim
+        .registry_mut()
+        .intern("minecraft:repeater[delay=1,facing=south,locked=false,powered=false]")
+        .unwrap();
+    let dust_ns = sim
+        .registry_mut()
+        .intern("minecraft:redstone_wire[east=none,north=side,power=0,south=side,west=none]")
+        .unwrap();
+    let dust_ne = sim
+        .registry_mut()
+        .intern("minecraft:redstone_wire[east=side,north=side,power=0,south=none,west=none]")
+        .unwrap();
+    let dust_ew = sim
+        .registry_mut()
+        .intern("minecraft:redstone_wire[east=side,north=none,power=0,south=none,west=side]")
+        .unwrap();
+    let dust_nw = sim
+        .registry_mut()
+        .intern("minecraft:redstone_wire[east=none,north=side,power=0,south=none,west=side]")
+        .unwrap();
+    let dust_n_sup = sim
+        .registry_mut()
+        .intern("minecraft:redstone_wire[east=none,north=side,power=0,south=up,west=none]")
+        .unwrap();
+    let dust_ews = sim
+        .registry_mut()
+        .intern("minecraft:redstone_wire[east=side,north=none,power=0,south=side,west=side]")
+        .unwrap();
+
+    // 1) Replace unused IO[13] bit 0 lamp (165,145,195) with dust on concrete (matching IO[14]/IO[15])
+    sim.world_mut().set(Pos::new(165, 144, 195), concrete);
+    sim.world_mut().set(Pos::new(165, 145, 195), dust_ns);
+
+    let mut place = |x: i32, y: i32, z: i32, sid: StateId| {
+        assert_eq!(
+            sim.world().get(Pos::new(x, y - 1, z)),
+            StateId::AIR,
+            "bridge base collision at ({x}, {}, {z})",
+            y - 1
+        );
+        assert_eq!(
+            sim.world().get(Pos::new(x, y, z)),
+            StateId::AIR,
+            "bridge wire collision at ({x}, {y}, {z})"
+        );
+        sim.world_mut().set(Pos::new(x, y - 1, z), concrete);
+        sim.world_mut().set(Pos::new(x, y, z), sid);
+    };
+
+    // South leg from IO[13] bit 0 (165, 145, 195): x=165, z=196..=203, y=145
+    place(165, 145, 196, rep_south);
+    for z in 197..=202 {
+        place(165, 145, z, dust_ns);
+    }
+    place(165, 145, 203, dust_ne);
+
+    // 2) East leg: x=166..=224, z=203, y=145 (repeaters at x=172, 186, 200, 214)
+    for x in 166..=223 {
+        let sid = if matches!(x, 172 | 186 | 200 | 214) {
+            rep_east
+        } else {
+            dust_ew
+        };
+        place(x, 145, 203, sid);
+    }
+    place(224, 145, 203, dust_nw);
+
+    // 3) North leg stepped down to y=144: x=224, z=202..=194 into clear-screen wire (224, 144, 193)
+    place(224, 144, 202, dust_n_sup);
+    for z in (199..=201).rev() {
+        place(224, 144, z, dust_ns);
+    }
+    place(224, 144, 198, rep_north);
+    for z in (195..=197).rev() {
+        place(224, 144, z, dust_ns);
+    }
+    place(224, 144, 194, rep_north);
+
+    // 4) Connect existing clear-screen wire at (224, 144, 193) south to final repeater
+    sim.world_mut().set(Pos::new(224, 144, 193), dust_ews);
+
+    // Register companion states (power=1..15, powered=true) & vanilla behaviours for new states
+    mc_tick::intern_companions(sim.registry_mut());
+    let mut table = std::mem::take(sim.behaviours_mut());
+    mc_tick::register_all_at(sim.registry_mut(), &mut table, offset);
+    *sim.behaviours_mut() = table;
+    let (solidity, frictions, heights, webs) = mc_tick::vanilla::physics_tables(sim.registry());
+    sim.set_physics_tables(solidity, frictions, heights, webs);
+    let (rails, conductors) = mc_tick::vanilla::rail_tables(sim.registry());
+    sim.set_rail_tables(rails, conductors);
+}
+
 fn is_lamp_lit(sim: &Simulation, pos: Pos) -> bool {
     let s = sim.world().get(pos);
     sim.registry()
@@ -523,6 +627,10 @@ impl Asm {
         for (idx, fx) in self.fixups {
             match fx {
                 Fixup::Branch { f3, rs1, rs2, target } => {
+                    assert!(
+                        idx % 32 != 31,
+                        "Branch to {target} landed on IMEM bank boundary word {idx}!"
+                    );
                     let tgt = *self.labels.get(&target).unwrap_or_else(|| panic!("missing label {target}"));
                     let off = ((tgt as isize) - (idx as isize)) * 4;
                     self.words[idx] = b_type(off as i32, rs2, rs1, f3);
@@ -611,27 +719,27 @@ fn build_isa_diag_program() -> [u32; 256] {
 /// Complete 3D Perspective-Projected Rotating Wireframe Cube Engine in <= 128 RV32I instructions (512 bytes)!
 ///
 /// Uses ONLY the 100% hardware-verified Bycl RV32I subset:
-///   `addi`, `add`, `sub`, `or`, `srli`, `lw` (+1 nop load-use), `sw`,
+///   `addi`, `add`, `sub`, `srli`, `lw`, `sw`,
 ///   `bne rs1, x0, off`, `bge rs1, x0, off` (and `bge x0, x0, off` as unconditional jump).
-/// Zero `rs2 != x0` branches, zero backward `jal`, zero `and`/`sll`/`srai`/`beq`/`blt`/`jalr`,
-/// and fits strictly inside Bycl's verified 4-bank (128-word / 512-byte) IMEM!
+/// Zero `or` (Bycl's `OR` ALU op carries like `ADD` on overlapping bits!), zero `rs2 != x0` branches,
+/// zero backward `jal`, zero `and`/`sll`/`srai`/`beq`/`blt`/`jalr`,
+/// and fits strictly inside Bycl's verified 4-bank (128-word / 512-byte) IMEM with zero bank-boundary branches!
 ///
 /// Demoscene 512-byte 3D architecture:
 /// - **Minsky symplectic 3D rotation** (`s += (c+512)>>2 - 128; c -= (s+512)>>2 - 128`): smooth ~14.5°/frame spin.
 /// - **90° quarter-turn vertex generator**: `(x1, z1) -> (-z1, x1)` generates all 4 ring corners in 3 instructions.
-/// - **Fixed 26.6° X-pitch tilt**: `y2 = y1 - ((z1+512)>>1 - 256)`, `z2 = z1 + y1/2`, `denom = z2 + 640`.
-/// - **Zero-sign-branch 5-bit restoring perspective division**: `floor((coord + denom/2) * 32 / denom) == floor(16 + 32*coord/denom)`.
-/// - **32-step gap-free fixed-point DDA line rasterizer** for all 12 cube edges (bottom ring, top ring, 4 pillars).
-/// - **Full-frame MMIO blit** to hyper-oly's 64×64 (32×32 logical) redstone lamp screen!
+/// - **Fixed 26.6° X-pitch tilt**: `y2 = y1 - z1/2`, `z2 = z1 + y1/2`, `denom = z2 + 600`.
+/// - **Zero-sign-branch 5-bit restoring perspective division**: `floor((coord + denom/2) * 32 / denom)`.
+/// - **Autonomous `IO[13]` auto-clear pulse** wired directly into hyper-oly's screen clear rail before rasterizing.
+/// - **Direct-to-screen 17-step fixed-point DDA rasterizer** leveraging hyper-oly's set-only hardware OR latches!
 ///
 /// DMEM map:
-/// - `0..124`   (words `0..31`):  32-word column framebuffer `fb[0..31]`
 /// - `128..156` (words `32..39`): projected 2D screen X coordinates `sx[0..7]`
 /// - `160..188` (words `40..47`): projected 2D screen Y coordinates `sy[0..7]`
+/// - `192..316` (words `48..79`): precomputed `pow2[0..31] = (1 << i)` LUT
 fn build_wireframe3d_program() -> [u32; 256] {
     let mut mem = [nop(); 256];
 
-    const FB_BASE: i32 = 0;      // bytes 0..124
     const SX_BASE: i32 = 128;    // bytes 128..156
     const SY_BASE: i32 = 160;    // bytes 160..188
     const POW2_BASE: i32 = 192;  // bytes 192..316 (precomputed 1<<0 .. 1<<31 LUT!)
@@ -639,180 +747,174 @@ fn build_wireframe3d_program() -> [u32; 256] {
     let mut a = Asm::new();
     for _ in 0..4 { a.emit(nop()); }
 
-    // Init Minsky angle (~22° for dramatic 3D perspective on frame 1) & frame counter
-    a.emit(sw(0, 0, -4));               // clear IO[0] = 0 (followed by ALU ops, >=1 gap)
-    a.emit(addi(1, 0, 48));             // s = 48
-    a.emit(addi(2, 0, 118));            // c = 118
-    a.emit(addi(3, 0, 0));              // frame_cnt = 0
+    // Init biased Minsky angle (S=s+256, C=c+256 always positive in [120..390] for all 360°!)
+    a.emit(sw(0, 0, -4));               // 4:  IO[0] = 0
+    a.emit(addi(1, 0, 304));            // 5:  S = 256 + 48 (gap between MMIO stores)
+    a.emit(sw(0, 0, -56));              // 6:  IO[13] = 0 (release auto-clear rail at boot)
+    a.emit(addi(2, 0, 374));            // 7:  C = 256 + 118
+    a.emit(addi(3, 0, 0));              // 8:  frame_cnt = 0
 
     // Precompute O(1) bitmask LUT pow2[0..31] = (1 << i) in DMEM[192..316] ONCE at boot!
-    a.emit(addi(5, 0, 0));
-    a.emit(addi(6, 0, 1));
+    a.emit(addi(5, 0, 0));              // 9
+    a.emit(addi(6, 0, 1));              // 10
     a.label("init_pow2");
-    a.emit(sw(6, 5, POW2_BASE));
-    a.emit(add(6, 6, 6));
-    a.emit(addi(5, 5, 4));
-    a.emit(addi(7, 5, -128));
-    a.bne(7, 0, "init_pow2");
+    a.emit(sw(6, 5, POW2_BASE));        // 11
+    a.emit(add(6, 6, 6));               // 12
+    a.emit(addi(5, 5, 4));              // 13
+    a.emit(addi(7, 5, -128));           // 14
+    a.bne(7, 0, "init_pow2");           // 15
 
     // ======================== FRAME LOOP ========================
     a.label("frame_loop");
 
-    // 1) Clear 32-word column framebuffer fb[0..31] = 0
-    a.emit(addi(5, 0, 124));
-    a.label("clear_fb");
-    a.emit(sw(0, 5, FB_BASE));
-    a.emit(addi(5, 5, -4));
-    a.bge(5, 0, "clear_fb");
-
-    // 2) Project all 8 cube vertices using 90° quarter-turn rotation + 26.6° X-pitch + perspective division!
+    // 1) Project all 8 cube vertices using 90° quarter-turn rotation + 26.6° X-pitch + perspective division!
     //    Algebraic identity: with y2 = y1 - z1/2 and denom = z1 + y1/2 + 600,
     //    rem_y = y2 + denom/2 = y1 + y1/4 + 300 = 440 (top ring) or 160 (bottom ring) exactly!
-    a.emit(add(8, 2, 1));               // corner 0: x1 = c + s
-    a.emit(sub(9, 2, 1));               // corner 0: z1 = c - s
-    a.emit(addi(10, 0, 440));           // top ring: rem_y = 440
-    a.emit(addi(11, 0, 56));            // top ring: y1/2 = +56
-    a.emit(addi(5, 0, 0));              // v_byte = 0, 4, ..., 28
+    a.emit(add(8, 2, 1));               // 16: C + S = c + s + 512
+    a.emit(addi(8, 8, -512));           // 17: corner 0: x1 = c + s
+    a.emit(sub(9, 2, 1));               // 18: corner 0: z1 = c - s (= C - S)
+    a.emit(addi(10, 0, 440));           // 19: top ring: rem_y = 440
+    a.emit(addi(11, 0, 56));            // 20: top ring: y1/2 = +56
+    a.emit(addi(5, 0, 0));              // 21: v_byte = 0, 4, ..., 28
     a.label("vert_loop");
 
-    a.emit(add(13, 9, 11));             // z2 = z1 + y1/2
-    a.emit(addi(13, 13, 600));          // x13 = denom = z2 + 600 (always in [360..840])
-    a.emit(srli(14, 13, 1));            // x14 = denom >> 1
+    a.emit(add(13, 9, 11));             // 22: z2 = z1 + y1/2
+    a.emit(addi(13, 13, 600));          // 23: x13 = denom = z2 + 600 (always in [349..851])
+    a.emit(srli(14, 13, 1));            // 24: x14 = denom >> 1
 
     // 2-pass unsigned-bias 5-bit restoring perspective division:
     //   pass 0: sx[v] = floor((x1 + denom/2) * 32 / denom) == floor(16 + 32*x1/denom)
     //   pass 1: sy[v] = floor(rem_y * 32 / denom)           == floor(16 + 32*y2/denom)
-    a.emit(addi(15, 0, 0));             // pass = 0 (X)
-    a.emit(add(16, 8, 14));             // rem = x1 + denom/2 (> 0 always!)
+    a.emit(addi(15, 0, 0));             // 25: pass = 0 (X)
+    a.emit(add(16, 8, 14));             // 26: rem = x1 + denom/2 (> 0 always!)
     a.label("proj_pass");
-    a.emit(addi(17, 0, 0));             // q = 0
-    a.emit(addi(18, 0, 5));             // 5 quotient bits
+    a.emit(addi(17, 0, 0));             // 27: q = 0
+    a.emit(addi(18, 0, 5));             // 28: 5 quotient bits
     a.label("p_div");
-    a.emit(add(16, 16, 16));            // rem <<= 1
-    a.emit(add(17, 17, 17));            // q <<= 1
-    a.emit(sub(19, 13, 16));            // denom - rem
-    a.emit(addi(19, 19, -1));           // denom - rem - 1 >= 0  <=>  rem < denom
-    a.bge(19, 0, "p_skip");
-    a.emit(sub(16, 16, 13));            // rem -= denom
-    a.emit(addi(17, 17, 1));            // q |= 1
+    a.emit(add(16, 16, 16));            // 29: rem <<= 1
+    a.emit(add(17, 17, 17));            // 30: q <<= 1
+    a.emit(sub(19, 13, 16));            // 31: (bank 0/1 boundary: plain ALU!) denom - rem
+    a.emit(addi(19, 19, -1));           // 32: denom - rem - 1 >= 0 <=> rem < denom
+    a.bge(19, 0, "p_skip");             // 33
+    a.emit(sub(16, 16, 13));            // 34: rem -= denom
+    a.emit(addi(17, 17, 1));            // 35: q |= 1
     a.label("p_skip");
-    a.emit(addi(18, 18, -1));
-    a.bne(18, 0, "p_div");
+    a.emit(addi(18, 18, -1));           // 36
+    a.bne(18, 0, "p_div");              // 37
 
-    a.emit(nop());                      // buffer between bne(18) and bne(15)!
-    a.bne(15, 0, "p_sy");
-    a.emit(addi(15, 0, 1));             // pass = 1 (Y)
-    a.emit(sw(17, 5, SX_BASE));         // sx[v] = q
-    a.emit(addi(16, 10, 0));            // rem = rem_y (also gap after sw before bge!)
-    a.bge(0, 0, "proj_pass");
+    a.emit(nop());                      // 38: buffer between bne(18) and bne(15)!
+    a.bne(15, 0, "p_sy");               // 39
+    a.emit(addi(15, 0, 1));             // 40: pass = 1 (Y)
+    a.emit(sw(17, 5, SX_BASE));         // 41: sx[v] = q
+    a.emit(addi(16, 10, 0));            // 42: rem = rem_y (also gap after sw before bge!)
+    a.bge(0, 0, "proj_pass");           // 43
     a.label("p_sy");
-    a.emit(addi(7, 8, 0));              // save x1 for 90° rot (gap after taken bne before sw!)
-    a.emit(sw(17, 5, SY_BASE));         // sy[v] = q
+    a.emit(addi(7, 8, 0));              // 44: save x1 for 90° rot (gap after taken bne before sw!)
+    a.emit(sw(17, 5, SY_BASE));         // 45: sy[v] = q
 
     // Finish 90° rotation (x1, z1) -> (-z1, x1) for next corner in the ring
-    a.emit(sub(8, 0, 9));
-    a.emit(addi(9, 7, 0));
+    a.emit(sub(8, 0, 9));               // 46
+    a.emit(addi(9, 7, 0));              // 47
 
     // Advance v_byte by 4; flip from top ring (440, +56) to bottom ring (160, -56) at v_byte == 16
-    a.emit(addi(5, 5, 4));
-    a.emit(addi(6, 5, -16));
-    a.bne(6, 0, "v_noflip");
-    a.emit(addi(10, 0, 160));           // bottom ring: rem_y = 160
-    a.emit(sub(11, 0, 11));             // bottom ring: y1/2 = -56
+    a.emit(addi(5, 5, 4));              // 48
+    a.emit(addi(6, 5, -16));            // 49
+    a.bne(6, 0, "v_noflip");            // 50
+    a.emit(addi(10, 0, 160));           // 51: bottom ring: rem_y = 160
+    a.emit(sub(11, 0, 11));             // 52: bottom ring: y1/2 = -56
     a.label("v_noflip");
-    a.emit(addi(6, 5, -32));
-    a.bne(6, 0, "vert_loop");
-    a.emit(nop());                      // pad so edge_loop's bge sits cleanly past bank boundary word 63!
-    a.emit(nop());
-    a.emit(nop());
+    a.emit(addi(6, 5, -32));            // 53
+    a.bne(6, 0, "vert_loop");           // 54
 
-    // 3) Rasterize all 12 cube edges via 16-step fixed-point DDA + O(1) pow2 LUT!
-    //    e_b = 0..12:  bottom ring (e_b, (e_b+4)%16)
-    //    e_b = 16..28: top ring    (e_b, 16 + (e_b+4)%16)
+    // 2) Pulse IO[13] auto-clear bridge right before drawing all 12 edges!
+    a.emit(nop());                      // 55: buffer after bne(6)
+    a.emit(addi(5, 0, 1));              // 56: x5 = 1 (bit 0 = clear screen ON)
+    a.emit(nop());                      // 57: buffer before MMIO sw
+    a.emit(sw(5, 0, -56));              // 58: IO[13] = 1 (clear screen ON!)
+    a.emit(addi(6, 0, 6));              // 59: uses x6 (keeps x5 untouched!); holds ~150+ ticks
+    a.label("clr_wait");
+    a.emit(addi(6, 6, -1));             // 60
+    a.bne(6, 0, "clr_wait");            // 61
+    a.emit(nop());                      // 62: buffer after bne before sw!
+    a.emit(nop());                      // 63: (bank 1/2 boundary: plain NOP!)
+    a.emit(sw(0, 0, -56));              // 64: IO[13] = 0 (clear screen OFF!)
+    a.emit(addi(4, 0, 44));             // 65: e_b = 44, 40, ..., 0 (gap after MMIO sw)
+
+    // 3) Rasterize all 12 cube edges directly to hyper-oly's hardware-OR lamp screen!
+    //    e_b = 0..12:  top ring    (e_b, (e_b+4)%16)
+    //    e_b = 16..28: bottom ring (e_b, 16 + (e_b+4)%16)
     //    e_b = 32..44: pillars     (e_b-32, e_b-16)
-    a.emit(addi(4, 0, 44));             // e_b = 44, 40, ..., 0 (descending saves 1 word!)
     a.label("edge_loop");
-    a.emit(addi(7, 4, -32));
-    a.bge(7, 0, "e_pillar");
-    a.emit(addi(5, 4, 0));              // v0_b = e_b
-    a.emit(addi(6, 4, 4));              // v1_b = e_b + 4
-    a.emit(addi(7, 6, -16));
-    a.bne(7, 0, "e_chk8");
-    a.emit(addi(6, 0, 0));
+    a.emit(addi(7, 4, -32));            // 66
+    a.bge(7, 0, "e_pillar");            // 67
+    a.emit(addi(5, 4, 0));              // 68: v0_b = e_b
+    a.emit(addi(6, 4, 4));              // 69: v1_b = e_b + 4
+    a.emit(addi(7, 6, -16));            // 70
+    a.bne(7, 0, "e_chk8");              // 71 (+12 bytes forward!)
+    a.emit(addi(6, 0, 0));              // 72
+    a.emit(nop());                      // 73: keep forward bne offset >= +12 bytes!
     a.label("e_chk8");
-    a.emit(addi(7, 6, -32));
-    a.bne(7, 0, "do_edge");
-    a.emit(addi(6, 0, 16));
-    a.bge(0, 0, "do_edge");
+    a.emit(nop());                      // 74: buffer at branch target!
+    a.emit(addi(8, 6, -32));            // 75: fresh reg x8
+    a.emit(nop());                      // 76: buffer before bne so x8==0 settles cleanly!
+    a.bne(8, 0, "do_edge");             // 77
+    a.emit(addi(6, 0, 16));             // 78
+    a.bge(0, 0, "do_edge");             // 79
     a.label("e_pillar");
-    a.emit(addi(5, 4, -32));            // v0_b = 0..12
-    a.emit(addi(6, 4, -16));            // v1_b = 16..28
+    a.emit(addi(5, 4, -32));            // 80: v0_b = 0..12
+    a.emit(addi(6, 4, -16));            // 81: v1_b = 16..28
 
     a.label("do_edge");
-    // Interleave all 4 loads so NO two `lw` instructions are back-to-back on Bycl's DMEM bus!
-    a.emit(lw(10, 5, SX_BASE));         // lw #1: x0
-    a.emit(addi(16, 0, 4));             // gap between lw #1 and lw #2
-    a.emit(lw(12, 6, SX_BASE));         // lw #2: x1
-    a.emit(nop());                      // gap between lw #2 and lw #3
-    a.emit(lw(11, 5, SY_BASE));         // lw #3: y0
-    a.emit(sub(14, 12, 10));            // dx = x1 - x0 (3 cycles after lw #2; gap before lw #4)
-    a.emit(lw(13, 6, SY_BASE));         // lw #4: y1
-    a.emit(nop());                      // load-use gap #1 for lw #4
-    a.emit(nop());                      // load-use gap #2 for lw #4
-    a.emit(sub(15, 13, 11));            // dy = y1 - y0 (3 cycles after lw #4!)
+    a.emit(nop());                      // 82: buffer at branch target before lw
+    a.emit(lw(10, 5, SX_BASE));         // 83: lw #1: x0
+    a.emit(addi(16, 0, 4));             // 84: gap between lw #1 and lw #2
+    a.emit(lw(12, 6, SX_BASE));         // 85: lw #2: x1
+    a.emit(nop());                      // 86: gap between lw #2 and lw #3
+    a.emit(lw(11, 5, SY_BASE));         // 87: lw #3: y0
+    a.emit(sub(14, 12, 10));            // 88: dx = x1 - x0 (3 cycles after lw #2; gap before lw #4)
+    a.emit(lw(13, 6, SY_BASE));         // 89: lw #4: y1
+    a.emit(nop());                      // 90: load-use gap #1 for lw #4
+    a.emit(nop());                      // 91: load-use gap #2 for lw #4
+    a.emit(sub(15, 13, 11));            // 92: dy = y1 - y0
     a.label("dda_sh");
-    a.emit(add(10, 10, 10));
-    a.emit(add(11, 11, 11));
-    a.emit(addi(16, 16, -1));
-    a.bne(16, 0, "dda_sh");
-    a.emit(addi(16, 0, 17));            // 17 samples (0..16 inclusive)
+    a.emit(add(10, 10, 10));            // 93
+    a.emit(add(11, 11, 11));            // 94
+    a.emit(addi(16, 16, -1));           // 95: (bank 2/3 boundary: plain ALU!)
+    a.bne(16, 0, "dda_sh");             // 96
+    a.emit(addi(16, 0, 17));            // 97: 17 samples (0..16 inclusive)
 
     a.label("dda_loop");
-    // Separate lw(19) and lw(8) by 3 ALU instructions -> ZERO DMEM bus collision!
-    a.emit(srli(18, 11, 4));            // row = y_fp >> 4
-    a.emit(add(18, 18, 18));
-    a.emit(add(18, 18, 18));            // row * 4
-    a.emit(lw(19, 18, POW2_BASE));      // lw #1: x19 = 1 << row
-    a.emit(srli(17, 10, 4));            // col = x_fp >> 4 (gap #1)
-    a.emit(add(17, 17, 17));            //                 (gap #2)
-    a.emit(add(17, 17, 17));            // col * 4         (gap #3)
-    a.emit(lw(8, 17, FB_BASE));         // lw #2: x8 = fb[col] (3 cycles after lw #1!)
-    a.emit(add(10, 10, 14));            // x_fp += dx      (load-use gap #1)
-    a.emit(add(11, 11, 15));            // y_fp += dy      (load-use gap #2)
-    a.emit(or(8, 8, 19));               // fb[col] |= 1 << row (both lw's 100% ready!)
-    a.emit(sw(8, 17, FB_BASE));
-    a.emit(addi(16, 16, -1));
-    a.bne(16, 0, "dda_loop");
+    a.emit(srli(18, 11, 4));            // 98: row = y_fp >> 4
+    a.emit(add(18, 18, 18));            // 99
+    a.emit(add(18, 18, 18));            // 100: row * 4
+    a.emit(lw(19, 18, POW2_BASE));      // 101: x19 = 1 << row
+    a.emit(srli(17, 10, 4));            // 102: col = x_fp >> 4 (load-use gap #1)
+    a.emit(add(10, 10, 14));            // 103: x_fp += dx      (load-use gap #2)
+    a.emit(add(11, 11, 15));            // 104: y_fp += dy      (load-use gap #3)
+    a.emit(sw(19, 0, -64));             // 105: IO[15] = 1 << row
+    a.emit(nop());                      // 106: gap between IO[15] and IO[14]
+    a.emit(sw(17, 0, -60));             // 107: IO[14] = col + draw strobe (hardware OR!)
+    a.emit(addi(16, 16, -1));           // 108: decrement right before bne
+    a.bne(16, 0, "dda_loop");           // 109
 
-    a.emit(addi(4, 4, -4));
-    a.bge(4, 0, "edge_loop");
+    a.emit(addi(4, 4, -4));             // 110
+    a.bge(4, 0, "edge_loop");           // 111
 
-    // 4) Blit all 32 columns to hyper-oly's 64x64 lamp screen!
-    a.emit(addi(5, 0, 0));              // byte_off = 0, 4, ..., 124
-    a.label("blit_loop");
-    a.emit(lw(7, 5, FB_BASE));
-    a.emit(srli(6, 5, 2));              // col = byte_off >> 2 (load-use gap #1)
-    a.emit(nop());                      // load-use gap #2 for lw(7) -> sw!
-    a.emit(sw(7, 0, -64));              // IO[15] = column bitmask
-    a.emit(nop());
-    a.emit(sw(6, 0, -60));              // IO[14] = col + draw strobe
-    a.emit(addi(5, 5, 4));              // also >=1 gap after MMIO sw
-    a.emit(addi(6, 5, -128));
-    a.bne(6, 0, "blit_loop");
-
-    // 5) Report completed frame count to IO[0] + Minsky 3D rotation (~14.5°/frame)
-    a.emit(addi(3, 3, 1));
-    a.emit(nop());                      // 2-cycle buffer after bne before MMIO sw!
-    a.emit(sw(3, 0, -4));               // IO[0] = completed frame count!
-    a.emit(addi(19, 2, 512));           // also >=1 gap after MMIO sw
-    a.emit(srli(19, 19, 2));
-    a.emit(addi(19, 19, -128));
-    a.emit(add(1, 1, 19));              // s += c >> 2
-    a.emit(addi(19, 1, 512));
-    a.emit(srli(19, 19, 2));
-    a.emit(addi(19, 19, -128));
-    a.emit(sub(2, 2, 19));              // c -= s >> 2
-    a.bge(0, 0, "frame_loop");
+    // 4) Report (s, c, frame_cnt) to IO[1], IO[2], IO[0] + biased positive Minsky 3D rotation (~14.5°/frame)
+    a.emit(addi(3, 3, 1));              // 112
+    a.emit(addi(19, 1, -256));          // 113: s = S - 256 (also 2-cycle buffer after bge!)
+    a.emit(sw(19, 0, -8));              // 114: IO[1] = s
+    a.emit(addi(19, 2, -256));          // 115: c = C - 256 (gap between MMIO stores)
+    a.emit(sw(19, 0, -12));             // 116: IO[2] = c
+    a.emit(srli(19, 2, 2));             // 117: C >> 2 (always positive, gap between MMIO stores)
+    a.emit(sw(3, 0, -4));               // 118: IO[0] = completed frame count!
+    a.emit(add(1, 1, 19));              // 119: S += C >> 2 (no MMIO sw interleaved in Minsky!)
+    a.emit(addi(1, 1, -64));            // 120: S -= 64 (always positive!)
+    a.emit(srli(19, 1, 2));             // 121: S >> 2 (always positive!)
+    a.emit(addi(2, 2, 64));             // 122: C += 64
+    a.emit(sub(2, 2, 19));              // 123: C -= S >> 2 (always positive!)
+    a.emit(nop());                      // 124: buffer before unconditional bge(0,0)
+    a.bge(0, 0, "frame_loop");          // 125
 
     let code = a.finish();
     println!(
@@ -910,8 +1012,11 @@ fn run_ref_frames(init_mem: &[u32; 256], target_frames: u32, max_instrs: u64) ->
                 if addr >= 0xFFFF_FFC0 && (addr & 3) == 0 {
                     let io_i = ((0xFFFF_FFFCu32.wrapping_sub(addr)) / 4) as usize;
                     st.io[io_i] = val;
+                    if io_i == 13 && (val & 1) != 0 {
+                        st.screen = [0; 32];
+                    }
                     if io_i == 14 {
-                        st.screen[(val & 31) as usize] = st.io[15];
+                        st.screen[(val & 31) as usize] |= st.io[15];
                     }
                     if io_i == 0 && val > last_frame {
                         last_frame = val;
@@ -1042,7 +1147,7 @@ fn export_patched_schem(
     println!("Exported patched schematic -> {out_path} ({out_len} bytes)");
 }
 
-fn load_bycl(path: &str) -> (Simulation, String, Tag, i32, i32, i32) {
+fn load_bycl(path: &str) -> (Simulation, String, Tag, i32, i32, i32, Pos) {
     let out = Command::new("gzip")
         .args(["-dc", path])
         .output()
@@ -1147,7 +1252,7 @@ fn load_bycl(path: &str) -> (Simulation, String, Tag, i32, i32, i32) {
     }
     sim.set_sim_bounds(Some(Bounds::new(Pos::new(0, 0, 0), Pos::new(sx - 1, sy - 1, sz - 1))));
     sim.discard_recording();
-    (sim, rname, root_tag, sx, sy, sz)
+    (sim, rname, root_tag, sx, sy, sz, offset)
 }
 
 fn main() {
@@ -1158,7 +1263,7 @@ fn main() {
     let art_dir = "/Users/harrison/.gemini/antigravity-cli/brain/c9e702a7-d256-473b-b401-db4ffda63e8c/scratch";
 
     let t0 = Instant::now();
-    let (mut sim, rname, root_tag, sx, sy, sz) = load_bycl(schem_path);
+    let (mut sim, rname, root_tag, sx, sy, sz, offset) = load_bycl(schem_path);
     println!("Loaded Bycl in {:.1}ms", t0.elapsed().as_secs_f64() * 1000.0);
 
     if mode == "diag" || mode == "diag_dyn" {
@@ -1206,9 +1311,9 @@ fn main() {
                 100_000.0 / (run_ms / 1000.0)
             );
         }
-        // Expected: col 20 has rows 14..=28 (0x1FFF_C000), col 21 has row 13 (0x0000_2000)!
+        // Expected: col 20 has rows 13..=28 (0x1FFF_E000), col 21 has row 13 (0x0000_2000)!
         let expected: [(usize, &str, u32); 3] = [
-            (0, "fb[20] rows 14..28", 0x1FFF_C000),
+            (0, "fb[20] rows 13..28", 0x1FFF_E000),
             (1, "fb[21] row 13", 0x0000_2000),
             (2, "end marker", 777),
         ];
@@ -1226,10 +1331,7 @@ fn main() {
         for (w, &word) in mem.iter().enumerate() {
             write_mem_word(&mut sim, w, word);
         }
-        sim.use_block(CLEAR_SCREEN_LEVER);
-        sim.run(40);
-        sim.use_block(CLEAR_SCREEN_LEVER);
-        sim.run(20);
+        wire_auto_clear_bridge(&mut sim, offset);
         sim.use_block(CLK_LOCK_LEVER);
         sim.use_block(RESET_LEVER);
         sim.run(60);
@@ -1276,6 +1378,7 @@ fn main() {
     for (w, &word) in mem.iter().enumerate() {
         write_mem_word(&mut sim, w, word);
     }
+    wire_auto_clear_bridge(&mut sim, offset);
     if let Some(ref p) = out_schem {
         export_patched_schem(&rname, &root_tag, &sim, sx, sy, sz, p);
     }
@@ -1288,12 +1391,7 @@ fn main() {
         hybrid.stats()
     );
 
-    // Clear initial "HELLO" from screen, unpause clock, reset PC -> 0
-    hybrid.use_block(&mut sim, CLEAR_SCREEN_LEVER);
-    hybrid.run_sim(&mut sim, 40, false);
-    hybrid.use_block(&mut sim, CLEAR_SCREEN_LEVER);
-    hybrid.run_sim(&mut sim, 20, false);
-
+    // Unpause clock and reset PC -> 0 (NO manual CLEAR_SCREEN_LEVER: IO[13] bridge self-clears autonomously!)
     hybrid.use_block(&mut sim, CLK_LOCK_LEVER);
     hybrid.use_block(&mut sim, RESET_LEVER);
     hybrid.run_sim(&mut sim, 60, false);
@@ -1355,13 +1453,6 @@ fn main() {
             println!("  Saved lamp render -> {ppm_path}");
             let _ = std::io::stdout().flush();
             captured = f_done;
-            // Clear hyper-oly's set-only lamp screen before the next spinning frame blits!
-            if captured < target_frames {
-                hybrid.use_block(&mut sim, CLEAR_SCREEN_LEVER);
-                hybrid.run_sim(&mut sim, 40, false);
-                hybrid.use_block(&mut sim, CLEAR_SCREEN_LEVER);
-                hybrid.run_sim(&mut sim, 20, false);
-            }
         }
     }
     println!(

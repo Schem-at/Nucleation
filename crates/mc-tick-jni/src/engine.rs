@@ -381,13 +381,15 @@ impl ActiveJit {
         }
     }
 
-    fn sync_to_sim(&mut self, sim: &mut Simulation) {
+    fn sync_to_sim_filtered(&mut self, sim: &mut Simulation, sync_wires: bool) -> bool {
         match self {
             Self::Pure(j) => {
                 j.sync_to_sim(sim);
+                false
             }
             Self::Hybrid(h) => {
-                h.sync_to_sim(sim);
+                h.sync_to_sim_filtered(sim, sync_wires);
+                h.has_deferred_wire_nets()
             }
         }
     }
@@ -413,6 +415,9 @@ pub struct FabricRegionEngine {
     /// Whether `jit_graph` has unsynced state that must be flushed back into `sim`
     /// before reading block/comparator deltas or falling back to `sim`.
     jit_dirty: bool,
+    /// Whether `HybridTickGraph` still holds deferred interior wire nets skipped under
+    /// `VISUAL_SKIP_WIRE` / `VISUAL_MAP_ONLY` that must flush on full sync / drop_jit.
+    jit_wires_deferred: bool,
     /// When `true` (default), player/WorldEdit edits stay in instant Dynamic mode
     /// during active editing and auto-promote back to LiveCompiled / CraneliftJIT
     /// / TransitionGraph once `edit_quiet_ticks` reaches 0.
@@ -1029,6 +1034,7 @@ impl FabricRegionEngine {
             jit_compile_attempted: false,
             jit_graph: None,
             jit_dirty: false,
+            jit_wires_deferred: false,
             autocompile_enabled: true,
             edit_quiet_ticks: 0,
             transition_cache: mc_tick::sim::TransitionCache::new(),
@@ -1900,9 +1906,19 @@ impl FabricRegionEngine {
     }
 
     fn flush_jit_to_sim(&mut self) {
-        if self.jit_dirty {
+        self.flush_jit_to_sim_filtered(true);
+    }
+
+    fn flush_jit_to_sim_filtered(&mut self, sync_wires: bool) {
+        if self.jit_dirty || (sync_wires && self.jit_wires_deferred) {
             if let Some(ref mut jit) = self.jit_graph {
-                jit.sync_to_sim(&mut self.sim);
+                let deferred = jit.sync_to_sim_filtered(&mut self.sim, sync_wires);
+                self.jit_wires_deferred = deferred;
+                if deferred {
+                    self.has_deferred_visual_deltas = true;
+                }
+            } else {
+                self.jit_wires_deferred = false;
             }
             self.jit_dirty = false;
         }
@@ -3147,7 +3163,6 @@ impl FabricRegionEngine {
     /// server (or an adjacent region) can spawn them seamlessly.
     /// Format per entry: `"itemId|count|lx|ly|lz|vx|vy|vz|age|pickupDelay"`.
     pub fn drain_exited_items(&mut self) -> Vec<String> {
-        self.flush_jit_to_sim();
         let exited = self.sim.take_exited_item_entities();
         if exited.is_empty() {
             return Vec::new();
@@ -3201,7 +3216,6 @@ impl FabricRegionEngine {
     /// can release ownership and resume vanilla rail physics seamlessly.
     /// Format per entry: `"id|lx|ly|lz|vx|vy|vz|yaw|slot:count:itemId,..."`.
     pub fn drain_exited_minecarts(&mut self) -> Vec<String> {
-        self.flush_jit_to_sim();
         let exited = self.sim.take_exited_minecarts();
         if exited.is_empty() {
             return Vec::new();
@@ -3236,7 +3250,6 @@ impl FabricRegionEngine {
     /// resume vanilla flight and target-block impacts seamlessly.
     /// Format per entry: `"id|lx|ly|lz|vx|vy|vz|pickup|damage|hasOwner|u0|u1|u2|u3"`.
     pub fn drain_exited_arrows(&mut self) -> Vec<String> {
-        self.flush_jit_to_sim();
         let exited = self.sim.take_exited_arrows();
         if exited.is_empty() {
             return Vec::new();
@@ -3611,15 +3624,17 @@ impl FabricRegionEngine {
     }
 
     fn drain_block_deltas_into(&mut self, out: &mut Vec<i32>, force_full_sync: bool) {
-        self.flush_jit_to_sim();
-        self.refresh_visual_classes();
-
         let forced_full = std::mem::take(&mut self.force_full_block_sync);
         let effective_mask = if force_full_sync || forced_full {
             0
         } else {
             self.visual_skip_mask
         };
+        let sync_wires = force_full_sync
+            || forced_full
+            || (effective_mask & (VISUAL_SKIP_WIRE | VISUAL_MAP_ONLY)) == 0;
+        self.flush_jit_to_sim_filtered(sync_wires);
+        self.refresh_visual_classes();
 
         let mut pages = std::mem::take(&mut self.dirty_pages_scratch);
         pages.clear();
@@ -3971,7 +3986,7 @@ impl FabricRegionEngine {
     }
 
     fn drain_comparator_deltas_into(&mut self, out: &mut Vec<i32>, force_full_sync: bool) {
-        self.flush_jit_to_sim();
+        self.flush_jit_to_sim_filtered(force_full_sync);
 
         let skip_comps = !force_full_sync
             && (self.visual_skip_mask & (VISUAL_SKIP_DIODES | VISUAL_MAP_ONLY)) != 0;

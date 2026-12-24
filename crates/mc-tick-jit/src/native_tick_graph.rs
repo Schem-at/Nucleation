@@ -34,9 +34,9 @@ use mc_tick::{Pos, Simulation};
 
 use crate::tick_graph::{
     simd_or_16, simd_unlock_and_diff_16_buf, simd_unlock_and_diff_16_contiguous, DelayChainState,
-    GateRef, TickEdge, TickGraph, TickNode, TickNodeKind, EXT_COPPER_BULB, EXT_NOTE_BLOCK,
-    EXT_OBSERVER, EXT_TRAPDOOR, EXT_WALL, EXT_WIRE_PROBE, KIND_BUTTON, KIND_COMPARATOR,
-    KIND_DELAY_CHAIN, KIND_EXT, KIND_LAMP, KIND_LEVER, KIND_REPEATER, KIND_TORCH,
+    GateRef, SyncStateCache, TickEdge, TickGraph, TickNode, TickNodeKind, EXT_COPPER_BULB,
+    EXT_NOTE_BLOCK, EXT_OBSERVER, EXT_TRAPDOOR, EXT_WALL, EXT_WIRE_PROBE, KIND_BUTTON,
+    KIND_COMPARATOR, KIND_DELAY_CHAIN, KIND_EXT, KIND_LAMP, KIND_LEVER, KIND_REPEATER, KIND_TORCH,
     META_CHAIN_INVERT_BIT, META_CHAIN_TAIL_TORCH_BIT, META_PRIO_BIT, NODE_ID_MASK,
     PRIO_EXTREMELY_HIGH, PRIO_HIGH, PRIO_NORMAL, PRIO_VERY_HIGH, TAG_LOCK_BANK, TAG_SHIFT,
     WHEEL_MASK, WHEEL_SIZE,
@@ -709,6 +709,7 @@ pub struct NativeTickGraph {
     due_scratch: Vec<u32>,
     track_fired: bool,
     fired_nodes: Vec<u32>,
+    sync_cache: SyncStateCache,
     tick: u64,
     wheel_mask: u32,
     total_updates: u64,
@@ -1006,6 +1007,7 @@ impl NativeTickGraph {
             due_scratch: Vec::with_capacity(256),
             track_fired: false,
             fired_nodes: Vec::new(),
+            sync_cache: SyncStateCache::default(),
             tick: 0,
             wheel_mask: 0,
             total_updates: 0,
@@ -1195,7 +1197,16 @@ impl NativeTickGraph {
 
     pub fn sync_to_sim(&mut self, sim: &mut Simulation) -> usize {
         self.host.graph.tick = self.tick;
-        self.host.graph.sync_to_sim(sim)
+        self.host
+            .graph
+            .sync_to_sim_with_cache(sim, &mut self.sync_cache, false)
+    }
+
+    pub(crate) fn sync_to_sim_hybrid(&mut self, sim: &mut Simulation) -> usize {
+        self.host.graph.tick = self.tick;
+        self.host
+            .graph
+            .sync_to_sim_with_cache(sim, &mut self.sync_cache, true)
     }
 
     pub fn reset(&mut self) {
@@ -1203,6 +1214,7 @@ impl NativeTickGraph {
         self.wheel_mask = 0;
         self.total_updates = 0;
         self.fired_nodes.clear();
+        self.sync_cache.invalidate_synced_state();
         self.host.graph.reset();
         self.host.wheel_len.fill(0);
         self.host.prio_mask.fill(0);

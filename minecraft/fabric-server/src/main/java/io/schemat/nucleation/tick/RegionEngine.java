@@ -96,15 +96,16 @@ import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.ButtonBlock;
 import net.minecraft.world.level.block.ComparatorBlock;
+import net.minecraft.world.level.block.CopperBulbBlock;
 import net.minecraft.world.level.block.DetectorRailBlock;
 import net.minecraft.world.level.block.LeverBlock;
 import net.minecraft.world.level.block.NoteBlock;
 import net.minecraft.world.level.block.ObserverBlock;
 import net.minecraft.world.level.block.PoweredRailBlock;
+import net.minecraft.world.level.block.RedstoneLampBlock;
+import net.minecraft.world.level.block.RedstoneTorchBlock;
 import net.minecraft.world.level.block.RepeaterBlock;
 import net.minecraft.world.level.block.TargetBlock;
-import net.minecraft.world.level.block.ButtonBlock;
-import net.minecraft.world.level.block.LeverBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.ComparatorBlockEntity;
 import net.minecraft.world.level.block.entity.CrafterBlockEntity;
@@ -334,6 +335,13 @@ public final class RegionEngine {
     private UUID warpInitiatorUuid = null;
     private int consecutiveOverBudgetFlushes = 0;
     private boolean flushHintShown = false;
+
+    private String[] prefetchedExitedItems = null;
+    private String[] prefetchedExitedArrows = null;
+    private String[] prefetchedExitedCarts = null;
+    private boolean hasPrefetchedExited = false;
+    private boolean randomTickHasActiveSections = true;
+    private long lastRandomTickEmptyScanTick = -100L;
 
     // Deferred block-delta overflow queue when a massive warp exceeds flushBudgetMs.
     private int[] overflowBlockDeltas = null;
@@ -4344,6 +4352,13 @@ public final class RegionEngine {
                 throw new IllegalStateException("DirectByteBuffer retry failed: needed=" + retry);
             }
         }
+        if (drainDeltas) {
+            this.prefetchedExitedItems = backend.nativeDrainExitedItems(handle);
+            this.prefetchedExitedArrows = backend.nativeDrainExitedArrows(handle);
+            this.prefetchedExitedCarts = !nativeEntityToUuid.isEmpty()
+                    ? backend.nativeDrainExitedMinecarts(handle) : null;
+            this.hasPrefetchedExited = true;
+        }
     }
 
     private void syncPalettes(ServerLevel level, int expectedBlockPalLen, int expectedItemPalLen) {
@@ -4597,10 +4612,19 @@ public final class RegionEngine {
                 if (cur == newState) {
                     return cur;
                 }
-                if (!wasOnlyAir && cur.getBlock() == newState.getBlock() && isFastSectionFlushBlock(cur.getBlock())) {
-                    section.setBlockState(lx, ly, lz, newState, false);
-                    chunk.markUnsaved();
-                    return cur;
+                if (!wasOnlyAir && cur.getBlock() == newState.getBlock()) {
+                    Block b = cur.getBlock();
+                    if (isFastSectionFlushBlock(b)) {
+                        section.setBlockState(lx, ly, lz, newState, false);
+                        chunk.markUnsaved();
+                        return cur;
+                    }
+                    if (fastLightSkip && isFastLightToggleBlock(b)) {
+                        section.setBlockState(lx, ly, lz, newState, false);
+                        deferredRelightChunks.add(chunk.getPos().pack());
+                        chunk.markUnsaved();
+                        return cur;
+                    }
                 }
                 if (!cur.hasBlockEntity()
                         && !newState.hasBlockEntity()
@@ -4651,6 +4675,7 @@ public final class RegionEngine {
     private static boolean isFastSectionFlushBlock(Block b) {
         return b == Blocks.REDSTONE_WIRE
                 || b instanceof RepeaterBlock
+                || b instanceof ComparatorBlock
                 || b instanceof ObserverBlock
                 || b instanceof TargetBlock
                 || b instanceof LeverBlock
@@ -4658,6 +4683,12 @@ public final class RegionEngine {
                 || b instanceof NoteBlock
                 || b instanceof PoweredRailBlock
                 || b instanceof DetectorRailBlock;
+    }
+
+    private static boolean isFastLightToggleBlock(Block b) {
+        return b instanceof RedstoneTorchBlock
+                || b instanceof RedstoneLampBlock
+                || b instanceof CopperBulbBlock;
     }
 
     private static String encodeItemSpec(ItemStack stack) {
@@ -4895,7 +4926,7 @@ public final class RegionEngine {
             int actMaxX = Integer.MIN_VALUE, actMaxY = Integer.MIN_VALUE, actMaxZ = Integer.MIN_VALUE;
             boolean hasMaps = mapSyncer.hasOverlappingMaps();
             for (int i = 0; i < blockDeltaCount; i++) {
-                if (budgetDeadline != Long.MAX_VALUE && (i & 255) == 255 && System.nanoTime() >= budgetDeadline) {
+                if (budgetDeadline != Long.MAX_VALUE && (i & 63) == 63 && System.nanoTime() >= budgetDeadline) {
                     int remaining = blockDeltaCount - i;
                     int[] stash = new int[remaining * 4];
                     int stashOff = off;
@@ -5007,7 +5038,7 @@ public final class RegionEngine {
                 BlockEntity be = cachedChunk.getBlockEntity(wp);
                 if (be instanceof ComparatorBlockEntity comp) {
                     comp.setOutputSignal(sig);
-                    comp.setChanged();
+                    cachedChunk.markUnsaved();
                 }
                 if (lx == simMinX || lx == simMaxX || ly == simMinY || ly == simMaxY || lz == simMinZ || lz == simMaxZ) {
                     deferredComparatorPositions.add(wp.immutable());
@@ -5130,80 +5161,97 @@ public final class RegionEngine {
         RandomSource rng = level.getRandom();
 
         // 1. Collect overlapping loaded sections that actually contain randomly ticking blocks/fluids.
-        int minCx = minX >> 4, maxCx = maxX >> 4;
-        int minCz = minZ >> 4, maxCz = maxZ >> 4;
-        int cap = 16;
-        LevelChunkSection[] secs = new LevelChunkSection[cap];
-        int[] baseX = new int[cap];
-        int[] baseY = new int[cap];
-        int[] baseZ = new int[cap];
-        int[] x0 = new int[cap];
-        int[] y0 = new int[cap];
-        int[] z0 = new int[cap];
-        int[] dx = new int[cap];
-        int[] dy = new int[cap];
-        int[] dz = new int[cap];
-        long[] prefixVol = new long[cap];
+        //    When a region has zero randomly ticking sections (e.g. pure redstone CPUs/displays),
+        //    avoid re-scanning 4,000+ chunk sections on every single tick by checking every 40 ticks.
         int activeCount = 0;
         long totalActiveVol = 0L;
+        int cap = 16;
+        LevelChunkSection[] secs = null;
+        int[] baseX = null, baseY = null, baseZ = null;
+        int[] x0 = null, y0 = null, z0 = null;
+        int[] dx = null, dy = null, dz = null;
+        long[] prefixVol = null;
 
-        for (int cx = minCx; cx <= maxCx; cx++) {
-            int chunkMinX = cx << 4;
-            int sx0 = Math.max(0, minX - chunkMinX);
-            int sx1 = Math.min(15, maxX - chunkMinX);
-            int sdx = sx1 - sx0 + 1;
-            for (int cz = minCz; cz <= maxCz; cz++) {
-                LevelChunk chunk = chunkSource.getChunkNow(cx, cz);
-                if (chunk == null) {
-                    continue;
-                }
-                int chunkMinZ = cz << 4;
-                int sz0 = Math.max(0, minZ - chunkMinZ);
-                int sz1 = Math.min(15, maxZ - chunkMinZ);
-                int sdz = sz1 - sz0 + 1;
-                LevelChunkSection[] chunkSections = chunk.getSections();
-                int minSecIdx = Math.max(0, chunk.getSectionIndex(minY));
-                int maxSecIdx = Math.min(chunkSections.length - 1, chunk.getSectionIndex(maxY));
-                for (int si = minSecIdx; si <= maxSecIdx; si++) {
-                    LevelChunkSection sec = chunkSections[si];
-                    if (sec == null || !sec.isRandomlyTicking()) {
+        boolean doSectionScan = randomTickHasActiveSections
+                || warpBurst
+                || (serverTickCounter - lastRandomTickEmptyScanTick >= 40L);
+        if (doSectionScan) {
+            secs = new LevelChunkSection[cap];
+            baseX = new int[cap];
+            baseY = new int[cap];
+            baseZ = new int[cap];
+            x0 = new int[cap];
+            y0 = new int[cap];
+            z0 = new int[cap];
+            dx = new int[cap];
+            dy = new int[cap];
+            dz = new int[cap];
+            prefixVol = new long[cap];
+
+            int minCx = minX >> 4, maxCx = maxX >> 4;
+            int minCz = minZ >> 4, maxCz = maxZ >> 4;
+            for (int cx = minCx; cx <= maxCx; cx++) {
+                int chunkMinX = cx << 4;
+                int sx0 = Math.max(0, minX - chunkMinX);
+                int sx1 = Math.min(15, maxX - chunkMinX);
+                int sdx = sx1 - sx0 + 1;
+                for (int cz = minCz; cz <= maxCz; cz++) {
+                    LevelChunk chunk = chunkSource.getChunkNow(cx, cz);
+                    if (chunk == null) {
                         continue;
                     }
-                    int secMinY = SectionPos.sectionToBlockCoord(chunk.getSectionYFromSectionIndex(si));
-                    int sy0 = Math.max(0, minY - secMinY);
-                    int sy1 = Math.min(15, maxY - secMinY);
-                    int sdy = sy1 - sy0 + 1;
-                    if (sdy <= 0) {
-                        continue;
+                    int chunkMinZ = cz << 4;
+                    int sz0 = Math.max(0, minZ - chunkMinZ);
+                    int sz1 = Math.min(15, maxZ - chunkMinZ);
+                    int sdz = sz1 - sz0 + 1;
+                    LevelChunkSection[] chunkSections = chunk.getSections();
+                    int minSecIdx = Math.max(0, chunk.getSectionIndex(minY));
+                    int maxSecIdx = Math.min(chunkSections.length - 1, chunk.getSectionIndex(maxY));
+                    for (int si = minSecIdx; si <= maxSecIdx; si++) {
+                        LevelChunkSection sec = chunkSections[si];
+                        if (sec == null || !sec.isRandomlyTicking()) {
+                            continue;
+                        }
+                        int secMinY = SectionPos.sectionToBlockCoord(chunk.getSectionYFromSectionIndex(si));
+                        int sy0 = Math.max(0, minY - secMinY);
+                        int sy1 = Math.min(15, maxY - secMinY);
+                        int sdy = sy1 - sy0 + 1;
+                        if (sdy <= 0) {
+                            continue;
+                        }
+                        if (activeCount == cap) {
+                            cap *= 2;
+                            secs = java.util.Arrays.copyOf(secs, cap);
+                            baseX = java.util.Arrays.copyOf(baseX, cap);
+                            baseY = java.util.Arrays.copyOf(baseY, cap);
+                            baseZ = java.util.Arrays.copyOf(baseZ, cap);
+                            x0 = java.util.Arrays.copyOf(x0, cap);
+                            y0 = java.util.Arrays.copyOf(y0, cap);
+                            z0 = java.util.Arrays.copyOf(z0, cap);
+                            dx = java.util.Arrays.copyOf(dx, cap);
+                            dy = java.util.Arrays.copyOf(dy, cap);
+                            dz = java.util.Arrays.copyOf(dz, cap);
+                            prefixVol = java.util.Arrays.copyOf(prefixVol, cap);
+                        }
+                        secs[activeCount] = sec;
+                        baseX[activeCount] = chunkMinX;
+                        baseY[activeCount] = secMinY;
+                        baseZ[activeCount] = chunkMinZ;
+                        x0[activeCount] = sx0;
+                        y0[activeCount] = sy0;
+                        z0[activeCount] = sz0;
+                        dx[activeCount] = sdx;
+                        dy[activeCount] = sdy;
+                        dz[activeCount] = sdz;
+                        totalActiveVol += (long) sdx * sdy * sdz;
+                        prefixVol[activeCount] = totalActiveVol;
+                        activeCount++;
                     }
-                    if (activeCount == cap) {
-                        cap *= 2;
-                        secs = java.util.Arrays.copyOf(secs, cap);
-                        baseX = java.util.Arrays.copyOf(baseX, cap);
-                        baseY = java.util.Arrays.copyOf(baseY, cap);
-                        baseZ = java.util.Arrays.copyOf(baseZ, cap);
-                        x0 = java.util.Arrays.copyOf(x0, cap);
-                        y0 = java.util.Arrays.copyOf(y0, cap);
-                        z0 = java.util.Arrays.copyOf(z0, cap);
-                        dx = java.util.Arrays.copyOf(dx, cap);
-                        dy = java.util.Arrays.copyOf(dy, cap);
-                        dz = java.util.Arrays.copyOf(dz, cap);
-                        prefixVol = java.util.Arrays.copyOf(prefixVol, cap);
-                    }
-                    secs[activeCount] = sec;
-                    baseX[activeCount] = chunkMinX;
-                    baseY[activeCount] = secMinY;
-                    baseZ[activeCount] = chunkMinZ;
-                    x0[activeCount] = sx0;
-                    y0[activeCount] = sy0;
-                    z0[activeCount] = sz0;
-                    dx[activeCount] = sdx;
-                    dy[activeCount] = sdy;
-                    dz[activeCount] = sdz;
-                    totalActiveVol += (long) sdx * sdy * sdz;
-                    prefixVol[activeCount] = totalActiveVol;
-                    activeCount++;
                 }
+            }
+            randomTickHasActiveSections = activeCount > 0;
+            if (activeCount == 0) {
+                lastRandomTickEmptyScanTick = serverTickCounter;
             }
         }
 
@@ -5474,6 +5522,17 @@ public final class RegionEngine {
         if (closed || handle == 0 || level == null) {
             return;
         }
+        if (hasPrefetchedExited) {
+            String[] items = this.prefetchedExitedItems;
+            String[] arrows = this.prefetchedExitedArrows;
+            String[] carts = this.prefetchedExitedCarts;
+            this.prefetchedExitedItems = null;
+            this.prefetchedExitedArrows = null;
+            this.prefetchedExitedCarts = null;
+            this.hasPrefetchedExited = false;
+            applyExitedEntities(level, items, arrows, carts);
+            return;
+        }
         final String[][] exitedItems = new String[1][];
         final String[][] exitedArrows = new String[1][];
         final String[][] exitedCarts = new String[1][];
@@ -5664,7 +5723,7 @@ public final class RegionEngine {
         NucleationRegionManager.beginFlush();
         try {
             while (overflowCursor < overflowCount) {
-                if (budgetDeadline != Long.MAX_VALUE && (applied & 255) == 255
+                if (budgetDeadline != Long.MAX_VALUE && (applied & 63) == 63
                         && System.nanoTime() >= budgetDeadline) {
                     break;
                 }

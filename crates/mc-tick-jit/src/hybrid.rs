@@ -167,6 +167,10 @@ pub struct HybridTickGraph {
     /// Dirty static wire nets waiting for `sync_to_sim`.
     dirty_wire_nets: Vec<u32>,
     dirty_wire_net_mark: Vec<u8>,
+    /// True if a static wire net touches a boundary face of `sim.world().sim_bounds()`.
+    wire_net_on_boundary: Vec<bool>,
+    /// Reusable buffer for interior dirty wire nets kept deferred when `sync_wires == false`.
+    deferred_wire_nets_scratch: Vec<u32>,
     /// `(chain_node, net_id)` pairs where an intermediate `DelayTap` drives a static wire net
     /// (ensures exact mid-chain wire sync even before the chain tail fires).
     tap_chain_wire_nets: Vec<(u32, u32)>,
@@ -1135,6 +1139,27 @@ impl HybridTickGraph {
         // 10. Compile static logic graph to Cranelift native code!
         let mut jit = NativeTickGraph::compile(graph, max_jit_nodes)?;
         jit.enable_fired_tracking();
+        let sim_bounds_opt = sim.world().sim_bounds();
+        let mut wire_net_on_boundary = vec![false; num_wire_nets];
+        if let Some(sb) = sim_bounds_opt {
+            for (net, on_boundary) in wire_net_on_boundary.iter_mut().enumerate() {
+                let cs = wire_sync.net_offsets[net] as usize;
+                let ce = wire_sync.net_offsets[net + 1] as usize;
+                for &cell_idx in &wire_sync.net_cells[cs..ce] {
+                    let p = wire_sync.cells[cell_idx as usize].pos;
+                    if p.x == sb.min.x
+                        || p.x == sb.max.x
+                        || p.y == sb.min.y
+                        || p.y == sb.max.y
+                        || p.z == sb.min.z
+                        || p.z == sb.max.z
+                    {
+                        *on_boundary = true;
+                        break;
+                    }
+                }
+            }
+        }
         let stats = HybridStats {
             static_nodes: jit.node_count(),
             jit_nodes: jit.jit_node_count(),
@@ -1169,6 +1194,8 @@ impl HybridTickGraph {
             dyn_watch_wire_nets: wire_sync.dyn_watch_wire_nets,
             dirty_wire_nets: Vec::new(),
             dirty_wire_net_mark: vec![0u8; num_wire_nets],
+            wire_net_on_boundary,
+            deferred_wire_nets_scratch: Vec::new(),
             tap_chain_wire_nets: wire_sync.tap_chain_wire_nets,
             wire_power_scratch,
             fired_scratch: Vec::with_capacity(256),
@@ -1309,23 +1336,47 @@ impl HybridTickGraph {
 
     /// Flush all static Cranelift gate states and static wire powers back into `sim`.
     pub fn sync_to_sim(&mut self, sim: &mut Simulation) -> usize {
-        if !self.dirty_static {
+        self.sync_to_sim_filtered(sim, true)
+    }
+
+    /// Whether interior static wire nets are still deferred awaiting a full sync.
+    pub fn has_deferred_wire_nets(&self) -> bool {
+        !self.dirty_wire_nets.is_empty()
+    }
+
+    /// O(dirty_nodes) incremental flush of fired static Cranelift gates back into `sim`.
+    ///
+    /// When `sync_wires` is `false` (e.g. under visual wire-skip filters), interior-only
+    /// static wire nets remain queued in `dirty_wire_nets` (while boundary-face wire nets
+    /// still flush immediately) and will be flushed losslessly on the next full sync.
+    pub fn sync_to_sim_filtered(&mut self, sim: &mut Simulation, sync_wires: bool) -> usize {
+        if !self.dirty_static && (!sync_wires || self.dirty_wire_nets.is_empty()) {
             return 0;
         }
-        let mut n = self.jit.sync_to_sim(sim);
-        n += self.sync_static_wires_to_sim(sim);
-        // Keep seam guards in sync with legitimate static state transitions.
-        self.refresh_flat_indices_if_grown(sim);
-        let states = sim.world().states_slice();
-        for g in &mut self.seam_guards {
-            let fi = g.flat_idx as usize;
-            if fi < states.len() {
-                g.expected = states[fi];
-            } else {
-                g.expected = sim.world().get(g.pos);
-            }
+        // Drain any residual fired nodes into dirty wire nets.
+        self.fired_scratch.clear();
+        self.jit.take_fired_nodes(&mut self.fired_scratch);
+        for i in 0..self.fired_scratch.len() {
+            let nid = self.fired_scratch[i] as usize;
+            self.mark_node_wire_nets_dirty(nid);
         }
-        self.last_state_gen = sim.world().state_gen();
+
+        let mut n = self.jit.sync_to_sim_hybrid(sim);
+        n += self.sync_static_wires_to_sim(sim, sync_wires);
+        if n > 0 {
+            // Keep seam guards in sync with legitimate static state transitions.
+            self.refresh_flat_indices_if_grown(sim);
+            let states = sim.world().states_slice();
+            for g in &mut self.seam_guards {
+                let fi = g.flat_idx as usize;
+                if fi < states.len() {
+                    g.expected = states[fi];
+                } else {
+                    g.expected = sim.world().get(g.pos);
+                }
+            }
+            self.last_state_gen = sim.world().state_gen();
+        }
         self.dirty_static = false;
         n
     }
@@ -1506,7 +1557,7 @@ impl HybridTickGraph {
     /// touched by changed drivers since the last `sync_to_sim` (O(dirty_cells)).
     /// Untouched networks — including stale/un-notified wires in captured
     /// schematics — remain 100% bit-exact with Dynamic `Simulation`!
-    fn sync_static_wires_to_sim(&mut self, sim: &mut Simulation) -> usize {
+    fn sync_static_wires_to_sim(&mut self, sim: &mut Simulation, sync_interior_wires: bool) -> usize {
         for &(chain_node, net) in &self.tap_chain_wire_nets {
             if self.jit.is_chain_active(chain_node) && self.dirty_wire_net_mark[net as usize] == 0 {
                 self.dirty_wire_net_mark[net as usize] = 1;
@@ -1518,9 +1569,16 @@ impl HybridTickGraph {
         }
         let mut buckets: [Vec<u32>; 16] = std::array::from_fn(|_| Vec::new());
         let mut updated = 0usize;
+        self.deferred_wire_nets_scratch.clear();
 
         while let Some(net_u32) = self.dirty_wire_nets.pop() {
             let net = net_u32 as usize;
+            if !sync_interior_wires && !self.wire_net_on_boundary[net] {
+                // Keep marked (`dirty_wire_net_mark[net] == 1`) so future triggers don't duplicate
+                // and a later full sync flushes every deferred interior wire net losslessly.
+                self.deferred_wire_nets_scratch.push(net_u32);
+                continue;
+            }
             self.dirty_wire_net_mark[net] = 0;
             let cs = self.wire_net_offsets[net] as usize;
             let ce = self.wire_net_offsets[net + 1] as usize;
@@ -1618,6 +1676,10 @@ impl HybridTickGraph {
                     updated += 1;
                 }
             }
+        }
+        if !self.deferred_wire_nets_scratch.is_empty() {
+            self.dirty_wire_nets
+                .append(&mut self.deferred_wire_nets_scratch);
         }
         updated
     }

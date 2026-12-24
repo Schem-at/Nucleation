@@ -141,6 +141,10 @@ public final class SpigotRegionEngine {
     private volatile long checkpointTick = -1L;
     private volatile int flushInterval = 1;
     private volatile int visualSkipMask = NativeTickBridge.VISUAL_PRESET_ALL;
+    private String[] prefetchedExitedItems = null;
+    private String[] prefetchedExitedArrows = null;
+    private String[] prefetchedExitedCarts = null;
+    private boolean hasPrefetchedExited = false;
     private volatile int flushBudgetMs = 12;
     private long serverTickCounter = 0;
     private long lastEntitySyncTick = -1L;
@@ -2264,6 +2268,13 @@ public final class SpigotRegionEngine {
                 throw new IllegalStateException("DirectByteBuffer retry failed: needed=" + retry);
             }
         }
+        if (drainDeltas) {
+            this.prefetchedExitedItems = NativeTickBridge.nativeDrainExitedItems(handle);
+            this.prefetchedExitedArrows = NativeTickBridge.nativeDrainExitedArrows(handle);
+            this.prefetchedExitedCarts = !nativeEntityToUuid.isEmpty()
+                    ? NativeTickBridge.nativeDrainExitedMinecarts(handle) : null;
+            this.hasPrefetchedExited = true;
+        }
     }
 
     private void syncPalettes(int expectedBlockPalLen, int expectedItemPalLen) {
@@ -2361,7 +2372,7 @@ public final class SpigotRegionEngine {
             boolean hasMaps = mapSyncer.hasOverlappingMaps();
 
             for (int i = 0; i < blockDeltaCount; i++) {
-                if (budgetDeadline != Long.MAX_VALUE && (i & 255) == 255 && System.nanoTime() >= budgetDeadline) {
+                if (budgetDeadline != Long.MAX_VALUE && (i & 63) == 63 && System.nanoTime() >= budgetDeadline) {
                     int remaining = blockDeltaCount - i;
                     int[] stash = new int[remaining * 4];
                     int sOff = off;
@@ -2580,15 +2591,25 @@ public final class SpigotRegionEngine {
         final String[][] exitedItems = new String[1][];
         final String[][] exitedArrows = new String[1][];
         final String[][] exitedCarts = new String[1][];
-        withNativeLock(() -> {
-            if (handle != 0) {
-                exitedItems[0] = NativeTickBridge.nativeDrainExitedItems(handle);
-                exitedArrows[0] = NativeTickBridge.nativeDrainExitedArrows(handle);
-                if (!nativeEntityToUuid.isEmpty()) {
-                    exitedCarts[0] = NativeTickBridge.nativeDrainExitedMinecarts(handle);
+        if (hasPrefetchedExited) {
+            exitedItems[0] = this.prefetchedExitedItems;
+            exitedArrows[0] = this.prefetchedExitedArrows;
+            exitedCarts[0] = this.prefetchedExitedCarts;
+            this.prefetchedExitedItems = null;
+            this.prefetchedExitedArrows = null;
+            this.prefetchedExitedCarts = null;
+            this.hasPrefetchedExited = false;
+        } else {
+            withNativeLock(() -> {
+                if (handle != 0) {
+                    exitedItems[0] = NativeTickBridge.nativeDrainExitedItems(handle);
+                    exitedArrows[0] = NativeTickBridge.nativeDrainExitedArrows(handle);
+                    if (!nativeEntityToUuid.isEmpty()) {
+                        exitedCarts[0] = NativeTickBridge.nativeDrainExitedMinecarts(handle);
+                    }
                 }
-            }
-        });
+            });
+        }
         if (exitedItems[0] != null) {
             for (String spec : exitedItems[0]) {
                 if (spec == null || spec.isEmpty()) continue;

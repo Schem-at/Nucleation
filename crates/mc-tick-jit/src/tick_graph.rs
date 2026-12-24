@@ -1289,253 +1289,75 @@ impl TickGraph {
     /// circuit so viewers (e.g. Nucleation Studio / MCP `take_delta`) reflect
     /// `TickGraph` fast-forwarded states in O(changed_gates).
     pub fn sync_to_sim(&self, sim: &mut Simulation) -> usize {
-        // Precompute a tiny per-StateId bitmask LUT (~500 states, < 0.01ms) so unchanged
-        // gates across 100k+ node mega-CPUs take 1 array load + 1 compare instead of
-        // heap-allocating `String` and running `Descriptor::parse` on every gate.
-        const LUT_OUT_TRUE: u8 = 1 << 0;
-        const LUT_LOCK_TRUE: u8 = 1 << 1;
-        let reg = sim.registry();
-        let mut state_lut = vec![0u8; reg.len()];
-        for (raw, slot) in state_lut.iter_mut().enumerate().skip(1) {
-            let Some(desc) = reg.descriptor(StateId(raw as u16)) else {
-                continue;
-            };
-            let mut flags = 0u8;
-            if desc.contains("powered=true") || desc.contains("lit=true") {
-                flags |= LUT_OUT_TRUE;
-            }
-            if desc.contains("locked=true") || desc.contains("open=true") {
-                flags |= LUT_LOCK_TRUE;
-            }
-            *slot = flags;
-        }
-        let lut_len = state_lut.len();
+        let mut cache = SyncStateCache::default();
+        self.sync_to_sim_with_cache(sim, &mut cache, false)
+    }
 
+    pub(crate) fn sync_to_sim_with_cache(
+        &self,
+        sim: &mut Simulation,
+        cache: &mut SyncStateCache,
+        allow_external_world_gen: bool,
+    ) -> usize {
+        let sim_ptr = (sim as *const Simulation) as usize;
+        let world_ptr = sim.world().states_slice().as_ptr() as usize;
+        let cur_gen = sim.world().state_gen();
+        if cache.last_sim_ptr != sim_ptr || cache.last_world_ptr != world_ptr {
+            // Different Simulation/Registry instance: reset palette & synced state caches.
+            cache.flags.clear();
+            cache.targets.clear();
+            cache.wall_sids.clear();
+            cache.synced_state.clear();
+        } else if !allow_external_world_gen && cur_gen != cache.last_state_gen {
+            // Same Simulation, externally mutated: keep palette cache but re-verify states.
+            cache.synced_state.clear();
+        }
+        cache.ensure_synced(
+            sim,
+            &self.topo.wall_state_descs,
+            &self.topo.cse_aliases,
+            self.topo.nodes.len(),
+        );
         let mut updated = 0usize;
-        let sync_one = |sim: &mut Simulation, pos: Pos, kind: TickNodeKind, st: u8| -> usize {
-            let out = st & 15;
-            let locked = (st >> 4) & 1 != 0;
-            let sid = sim.world().get(pos);
-            let raw = sid.raw() as usize;
-            if raw < lut_len {
-                let flags = state_lut[raw];
-                let want_out = out > 0;
-                match kind {
-                    TickNodeKind::Repeater { .. }
-                    | TickNodeKind::DelayChain {
-                        tail_is_torch: false,
-                        ..
-                    } => {
-                        if ((flags & LUT_OUT_TRUE) != 0) == want_out
-                            && ((flags & LUT_LOCK_TRUE) != 0) == locked
-                        {
-                            return 0;
-                        }
+        let cur_state = &self.state;
+        let n = self.topo.nodes.len();
+
+        if cache.synced_state.len() == n {
+            // Ultra-fast 8-byte word diff (~5 us for 83k nodes in L2 cache):
+            // skips all unchanged nodes with ZERO `sim.world().get(pos)` DRAM misses!
+            let words = n / 8;
+            for w in 0..words {
+                let base = w * 8;
+                let a = u64::from_ne_bytes(cur_state[base..base + 8].try_into().unwrap());
+                let b = u64::from_ne_bytes(cache.synced_state[base..base + 8].try_into().unwrap());
+                if a == b {
+                    continue;
+                }
+                for (off, &st) in cur_state[base..base + 8].iter().enumerate() {
+                    let idx = base + off;
+                    if st == cache.synced_state[idx] {
+                        continue;
                     }
-                    TickNodeKind::Comparator { .. } => {
-                        if ((flags & LUT_OUT_TRUE) != 0) == want_out {
-                            let prev_out =
-                                sim.comparator_outputs().get(&pos).copied().unwrap_or(0);
-                            if prev_out == out {
-                                return 0;
-                            }
-                            sim.set_comparator_output(pos, out);
-                            return 1;
-                        }
-                    }
-                    TickNodeKind::Torch
-                    | TickNodeKind::Lamp
-                    | TickNodeKind::DelayChain {
-                        tail_is_torch: true,
-                        ..
-                    }
-                    | TickNodeKind::Lever
-                    | TickNodeKind::Button { .. }
-                    | TickNodeKind::NoteBlock
-                    | TickNodeKind::Observer => {
-                        if ((flags & LUT_OUT_TRUE) != 0) == want_out {
-                            return 0;
-                        }
-                    }
-                    TickNodeKind::CopperBulb => {
-                        // For CopperBulb, `powered` is stored in bit 4 (`locked`) and `lit` in bits 0..4.
-                        let (cur_lit, cur_pow) = sim
-                            .registry()
-                            .descriptor(sid)
-                            .map_or((false, false), |d| {
-                                (d.contains("lit=true"), d.contains("powered=true"))
-                            });
-                        if cur_lit == want_out && cur_pow == locked {
-                            return 0;
-                        }
-                    }
-                    TickNodeKind::Trapdoor => {
-                        if ((flags & LUT_OUT_TRUE) != 0) == want_out
-                            && ((flags & LUT_LOCK_TRUE) != 0) == locked
-                        {
-                            return 0;
-                        }
-                    }
-                    TickNodeKind::WireProbe | TickNodeKind::Wall { .. } => {
-                        return 0;
-                    }
+                    cache.synced_state[idx] = st;
+                    updated += self.sync_node_idx(sim, cache, idx, st);
                 }
             }
-            let Some(cur_desc_str) = sim.registry().descriptor(sid).map(str::to_owned) else {
-                return 0;
-            };
-            let mut target_str = cur_desc_str;
-            let mut block_changed = false;
-            let mut count = 0usize;
-
-            match kind {
-                TickNodeKind::Repeater { .. }
-                | TickNodeKind::DelayChain {
-                    tail_is_torch: false,
-                    ..
-                } => {
-                    let want_p = if out > 0 { "true" } else { "false" };
-                    let want_l = if locked { "true" } else { "false" };
-                    let d = Descriptor::parse(&target_str);
-                    if d.get("powered") != Some(want_p) {
-                        target_str = d.with("powered", want_p);
-                        block_changed = true;
-                    }
-                    let d2 = Descriptor::parse(&target_str);
-                    if d2.get("locked") != Some(want_l) {
-                        target_str = d2.with("locked", want_l);
-                        block_changed = true;
-                    }
+            for (off, &st) in cur_state[words * 8..n].iter().enumerate() {
+                let idx = words * 8 + off;
+                if st == cache.synced_state[idx] {
+                    continue;
                 }
-                TickNodeKind::Comparator { .. } => {
-                    let want_p = if out > 0 { "true" } else { "false" };
-                    let d = Descriptor::parse(&target_str);
-                    if d.get("powered") != Some(want_p) {
-                        target_str = d.with("powered", want_p);
-                        block_changed = true;
-                    }
-                    let prev_out = sim.comparator_outputs().get(&pos).copied().unwrap_or(0);
-                    if prev_out != out {
-                        sim.set_comparator_output(pos, out);
-                        if !block_changed {
-                            count += 1;
-                        }
-                    }
-                }
-                TickNodeKind::Torch
-                | TickNodeKind::Lamp
-                | TickNodeKind::DelayChain {
-                    tail_is_torch: true,
-                    ..
-                } => {
-                    let want_l = if out > 0 { "true" } else { "false" };
-                    let d = Descriptor::parse(&target_str);
-                    if d.get("lit") != Some(want_l) {
-                        target_str = d.with("lit", want_l);
-                        block_changed = true;
-                    }
-                }
-                TickNodeKind::Lever | TickNodeKind::Button { .. } => {
-                    let want_p = if out > 0 { "true" } else { "false" };
-                    let d = Descriptor::parse(&target_str);
-                    if d.get("powered") != Some(want_p) {
-                        target_str = d.with("powered", want_p);
-                        block_changed = true;
-                    }
-                }
-                TickNodeKind::CopperBulb => {
-                    let want_l = if out > 0 { "true" } else { "false" };
-                    let want_p = if locked { "true" } else { "false" };
-                    let d = Descriptor::parse(&target_str);
-                    if d.get("lit") != Some(want_l) {
-                        target_str = d.with("lit", want_l);
-                        block_changed = true;
-                    }
-                    let d2 = Descriptor::parse(&target_str);
-                    if d2.get("powered") != Some(want_p) {
-                        target_str = d2.with("powered", want_p);
-                        block_changed = true;
-                    }
-                }
-                TickNodeKind::NoteBlock | TickNodeKind::Observer => {
-                    let want_p = if out > 0 { "true" } else { "false" };
-                    let d = Descriptor::parse(&target_str);
-                    if d.get("powered") != Some(want_p) {
-                        target_str = d.with("powered", want_p);
-                        block_changed = true;
-                    }
-                }
-                TickNodeKind::Trapdoor => {
-                    let want_p = if out > 0 { "true" } else { "false" };
-                    let want_o = if locked { "true" } else { "false" };
-                    let d = Descriptor::parse(&target_str);
-                    if d.get("powered") != Some(want_p) {
-                        target_str = d.with("powered", want_p);
-                        block_changed = true;
-                    }
-                    let d2 = Descriptor::parse(&target_str);
-                    if d2.get("open") != Some(want_o) {
-                        target_str = d2.with("open", want_o);
-                        block_changed = true;
-                    }
-                }
-                TickNodeKind::WireProbe | TickNodeKind::Wall { .. } => {
-                    return 0;
-                }
+                cache.synced_state[idx] = st;
+                updated += self.sync_node_idx(sim, cache, idx, st);
             }
-
-            if block_changed {
-                let new_sid = sim
-                    .registry()
-                    .get(&target_str)
-                    .or_else(|| sim.registry_mut().intern(&target_str).ok());
-                if let Some(ns) = new_sid {
-                    sim.world_mut().set(pos, ns);
-                    count += 1;
-                }
-            }
-            count
-        };
-
-        let wall_sids: Vec<StateId> = if self.topo.wall_state_descs.is_empty() {
-            Vec::new()
         } else {
-            self.topo
-                .wall_state_descs
-                .iter()
-                .map(|desc| {
-                    sim.registry()
-                        .get(desc)
-                        .or_else(|| sim.registry_mut().intern(desc).ok())
-                        .unwrap_or(StateId::AIR)
-                })
-                .collect()
-        };
+            for (idx, &st) in cur_state[..n].iter().enumerate() {
+                updated += self.sync_node_idx(sim, cache, idx, st);
+            }
+            cache.synced_state.clear();
+            cache.synced_state.extend_from_slice(cur_state);
+        }
 
-        for (idx, n) in self.topo.nodes.iter().enumerate() {
-            if self.topo.external_nodes.get(idx).copied().unwrap_or(false) {
-                continue;
-            }
-            if let TickNodeKind::Wall { wall_idx } = n.kind {
-                let s = usize::from(self.state[idx]);
-                let spec = &self.topo.wall_nodes[wall_idx as usize];
-                let m = usize::from(spec.num_states);
-                if s < m {
-                    for (h, &wpos) in spec.positions.iter().enumerate() {
-                        let target_sid = wall_sids[usize::from(spec.col_state_desc_ids[h * m + s])];
-                        if target_sid != StateId::AIR && sim.world().get(wpos) != target_sid {
-                            sim.world_mut().set(wpos, target_sid);
-                            updated += 1;
-                        }
-                    }
-                }
-            } else {
-                updated += sync_one(sim, n.pos, n.kind, self.state[idx]);
-            }
-        }
-        for &(pos, kind, id) in &self.topo.cse_aliases {
-            updated += sync_one(sim, pos, kind, self.state[id as usize]);
-        }
         for &(pos, is_torch, chain_node, rem_ticks, invert) in &self.topo.chain_taps {
             let v = self.read_gate(GateRef::DelayTap {
                 chain_node,
@@ -1550,10 +1372,384 @@ impl TickGraph {
                     prioritize: false,
                 }
             };
-            updated += sync_one(sim, pos, kind, v);
+            updated += cache.sync_one(sim, pos, kind, v);
+        }
+        cache.last_sim_ptr = sim_ptr;
+        cache.last_world_ptr = sim.world().states_slice().as_ptr() as usize;
+        cache.last_state_gen = sim.world().state_gen();
+        updated
+    }
+
+    #[inline]
+    fn sync_node_idx(
+        &self,
+        sim: &mut Simulation,
+        cache: &mut SyncStateCache,
+        idx: usize,
+        st: u8,
+    ) -> usize {
+        if self.topo.external_nodes.get(idx).copied().unwrap_or(false) {
+            return 0;
+        }
+        let n = &self.topo.nodes[idx];
+        if let TickNodeKind::Wall { wall_idx } = n.kind {
+            let mut updated = 0usize;
+            let s = usize::from(st);
+            let spec = &self.topo.wall_nodes[wall_idx as usize];
+            let m = usize::from(spec.num_states);
+            if s < m {
+                for (h, &wpos) in spec.positions.iter().enumerate() {
+                    let target_sid =
+                        cache.wall_sids[usize::from(spec.col_state_desc_ids[h * m + s])];
+                    if target_sid != StateId::AIR && sim.world().get(wpos) != target_sid {
+                        sim.world_mut().set(wpos, target_sid);
+                        updated += 1;
+                    }
+                }
+            }
+            return updated;
+        }
+        let mut updated = cache.sync_one(sim, n.pos, n.kind, st);
+        if idx + 1 < cache.cse_offsets.len() {
+            let cs = cache.cse_offsets[idx] as usize;
+            let ce = cache.cse_offsets[idx + 1] as usize;
+            for k in cs..ce {
+                let (pos, kind) = cache.cse_entries[k];
+                updated += cache.sync_one(sim, pos, kind, st);
+            }
         }
         updated
     }
+}
+
+/// Reusable L1-resident cache for zero-allocation O(changed) [`TickGraph::sync_to_sim`].
+///
+/// Tracks `synced_state` (1 byte per node) for 8-byte word-diffing (~5 µs for 83k nodes)
+/// plus per-`StateId` bitmasks and cached `[u16; 4]` target `StateId`s so repeated flushes
+/// perform zero `String` allocations or `Descriptor::parse` calls.
+#[derive(Default)]
+pub(crate) struct SyncStateCache {
+    flags: Vec<u8>,
+    targets: Vec<[u16; 4]>,
+    wall_sids: Vec<StateId>,
+    synced_state: Vec<u8>,
+    cse_offsets: Vec<u32>,
+    cse_entries: Vec<(Pos, TickNodeKind)>,
+    cse_built: bool,
+    last_sim_ptr: usize,
+    last_world_ptr: usize,
+    last_state_gen: u64,
+}
+
+const SYNC_LUT_OUT_TRUE: u8 = 1 << 0;
+const SYNC_LUT_LOCK_TRUE: u8 = 1 << 1;
+const SYNC_LUT_LIT_TRUE: u8 = 1 << 2;
+const SYNC_LUT_POW_TRUE: u8 = 1 << 3;
+
+impl SyncStateCache {
+    pub(crate) fn invalidate_synced_state(&mut self) {
+        self.synced_state.clear();
+    }
+
+    fn ensure_synced(
+        &mut self,
+        sim: &mut Simulation,
+        wall_state_descs: &[String],
+        cse_aliases: &[(Pos, TickNodeKind, u32)],
+        node_count: usize,
+    ) {
+        if !self.cse_built {
+            self.cse_built = true;
+            if !cse_aliases.is_empty() {
+                let mut counts = vec![0u32; node_count];
+                for &(_, _, id) in cse_aliases {
+                    if (id as usize) < node_count {
+                        counts[id as usize] += 1;
+                    }
+                }
+                self.cse_offsets.clear();
+                self.cse_offsets.reserve(node_count + 1);
+                self.cse_offsets.push(0);
+                for &c in &counts {
+                    self.cse_offsets
+                        .push(self.cse_offsets.last().copied().unwrap_or(0) + c);
+                }
+                let total = *self.cse_offsets.last().unwrap_or(&0) as usize;
+                self.cse_entries = vec![(Pos::new(0, 0, 0), TickNodeKind::Torch); total];
+                let mut cursor = self.cse_offsets[..node_count].to_vec();
+                for &(pos, kind, id) in cse_aliases {
+                    let idx = id as usize;
+                    if idx < node_count {
+                        let dst = cursor[idx] as usize;
+                        self.cse_entries[dst] = (pos, kind);
+                        cursor[idx] += 1;
+                    }
+                }
+            }
+        }
+        let reg_len = sim.registry().len();
+        if self.flags.len() < reg_len {
+            let old = self.flags.len();
+            self.flags.resize(reg_len, 0);
+            self.targets.resize(reg_len, [u16::MAX; 4]);
+            let reg = sim.registry();
+            for raw in old.max(1)..reg_len {
+                let Some(desc) = reg.descriptor(StateId(raw as u16)) else {
+                    continue;
+                };
+                let mut f = 0u8;
+                let has_pow = desc.contains("powered=true");
+                let has_lit = desc.contains("lit=true");
+                if has_pow || has_lit {
+                    f |= SYNC_LUT_OUT_TRUE;
+                }
+                if desc.contains("locked=true") || desc.contains("open=true") {
+                    f |= SYNC_LUT_LOCK_TRUE;
+                }
+                if has_lit {
+                    f |= SYNC_LUT_LIT_TRUE;
+                }
+                if has_pow {
+                    f |= SYNC_LUT_POW_TRUE;
+                }
+                self.flags[raw] = f;
+            }
+        }
+        if self.wall_sids.len() < wall_state_descs.len() {
+            let start = self.wall_sids.len();
+            self.wall_sids.reserve(wall_state_descs.len() - start);
+            for desc in &wall_state_descs[start..] {
+                let sid = sim
+                    .registry()
+                    .get(desc)
+                    .or_else(|| sim.registry_mut().intern(desc).ok())
+                    .unwrap_or(StateId::AIR);
+                self.wall_sids.push(sid);
+            }
+        }
+    }
+
+    #[inline]
+    fn sync_one(
+        &mut self,
+        sim: &mut Simulation,
+        pos: Pos,
+        kind: TickNodeKind,
+        st: u8,
+    ) -> usize {
+        if matches!(kind, TickNodeKind::WireProbe | TickNodeKind::Wall { .. }) {
+            return 0;
+        }
+        let out = st & 15;
+        let locked = (st >> 4) & 1 != 0;
+        let want_out = out > 0;
+        let sid = sim.world().get(pos);
+        let raw = sid.raw() as usize;
+
+        if raw < self.flags.len() {
+            let flags = self.flags[raw];
+            let (already_matches, slot) = match kind {
+                TickNodeKind::Repeater { .. }
+                | TickNodeKind::DelayChain {
+                    tail_is_torch: false,
+                    ..
+                }
+                | TickNodeKind::Trapdoor => (
+                    ((flags & SYNC_LUT_OUT_TRUE) != 0) == want_out
+                        && ((flags & SYNC_LUT_LOCK_TRUE) != 0) == locked,
+                    (usize::from(locked) << 1) | usize::from(want_out),
+                ),
+                TickNodeKind::Comparator { .. } => {
+                    if ((flags & SYNC_LUT_OUT_TRUE) != 0) == want_out {
+                        let prev_out = sim.comparator_outputs().get(&pos).copied().unwrap_or(0);
+                        if prev_out == out {
+                            return 0;
+                        }
+                        sim.set_comparator_output(pos, out);
+                        return 1;
+                    }
+                    (false, usize::from(want_out))
+                }
+                TickNodeKind::Torch
+                | TickNodeKind::Lamp
+                | TickNodeKind::DelayChain {
+                    tail_is_torch: true,
+                    ..
+                }
+                | TickNodeKind::Lever
+                | TickNodeKind::Button { .. }
+                | TickNodeKind::NoteBlock
+                | TickNodeKind::Observer => (
+                    ((flags & SYNC_LUT_OUT_TRUE) != 0) == want_out,
+                    usize::from(want_out),
+                ),
+                TickNodeKind::CopperBulb => (
+                    ((flags & SYNC_LUT_LIT_TRUE) != 0) == want_out
+                        && ((flags & SYNC_LUT_POW_TRUE) != 0) == locked,
+                    (usize::from(locked) << 1) | usize::from(want_out),
+                ),
+                TickNodeKind::WireProbe | TickNodeKind::Wall { .. } => return 0,
+            };
+            if already_matches {
+                return 0;
+            }
+            let cached = self.targets[raw][slot];
+            if cached != u16::MAX {
+                let ns = StateId(cached);
+                if matches!(kind, TickNodeKind::Comparator { .. }) {
+                    sim.set_comparator_output(pos, out);
+                }
+                if ns != sid {
+                    sim.world_mut().set(pos, ns);
+                    return 1;
+                }
+                return 0;
+            }
+        }
+
+        self.sync_one_slow(sim, pos, kind, sid, out, want_out, locked)
+    }
+
+    #[cold]
+    #[allow(clippy::too_many_arguments)]
+    fn sync_one_slow(
+        &mut self,
+        sim: &mut Simulation,
+        pos: Pos,
+        kind: TickNodeKind,
+        sid: StateId,
+        out: u8,
+        want_out: bool,
+        locked: bool,
+    ) -> usize {
+        let Some(cur_desc_str) = sim.registry().descriptor(sid).map(str::to_owned) else {
+            return 0;
+        };
+        let mut target_str = cur_desc_str;
+        let mut block_changed = false;
+        let mut count = 0usize;
+        let slot = match kind {
+            TickNodeKind::Repeater { .. }
+            | TickNodeKind::DelayChain {
+                tail_is_torch: false,
+                ..
+            } => {
+                let want_p = if want_out { "true" } else { "false" };
+                let want_l = if locked { "true" } else { "false" };
+                let d = Descriptor::parse(&target_str);
+                if d.get("powered") != Some(want_p) {
+                    target_str = d.with("powered", want_p);
+                    block_changed = true;
+                }
+                let d2 = Descriptor::parse(&target_str);
+                if d2.get("locked") != Some(want_l) {
+                    target_str = d2.with("locked", want_l);
+                    block_changed = true;
+                }
+                (usize::from(locked) << 1) | usize::from(want_out)
+            }
+            TickNodeKind::Comparator { .. } => {
+                let want_p = if want_out { "true" } else { "false" };
+                let d = Descriptor::parse(&target_str);
+                if d.get("powered") != Some(want_p) {
+                    target_str = d.with("powered", want_p);
+                    block_changed = true;
+                }
+                let prev_out = sim.comparator_outputs().get(&pos).copied().unwrap_or(0);
+                if prev_out != out {
+                    sim.set_comparator_output(pos, out);
+                    if !block_changed {
+                        count += 1;
+                    }
+                }
+                usize::from(want_out)
+            }
+            TickNodeKind::Torch
+            | TickNodeKind::Lamp
+            | TickNodeKind::DelayChain {
+                tail_is_torch: true,
+                ..
+            } => {
+                let want_l = if want_out { "true" } else { "false" };
+                let d = Descriptor::parse(&target_str);
+                if d.get("lit") != Some(want_l) {
+                    target_str = d.with("lit", want_l);
+                    block_changed = true;
+                }
+                usize::from(want_out)
+            }
+            TickNodeKind::Lever
+            | TickNodeKind::Button { .. }
+            | TickNodeKind::NoteBlock
+            | TickNodeKind::Observer => {
+                let want_p = if want_out { "true" } else { "false" };
+                let d = Descriptor::parse(&target_str);
+                if d.get("powered") != Some(want_p) {
+                    target_str = d.with("powered", want_p);
+                    block_changed = true;
+                }
+                usize::from(want_out)
+            }
+            TickNodeKind::CopperBulb => {
+                let want_l = if want_out { "true" } else { "false" };
+                let want_p = if locked { "true" } else { "false" };
+                let d = Descriptor::parse(&target_str);
+                if d.get("lit") != Some(want_l) {
+                    target_str = d.with("lit", want_l);
+                    block_changed = true;
+                }
+                let d2 = Descriptor::parse(&target_str);
+                if d2.get("powered") != Some(want_p) {
+                    target_str = d2.with("powered", want_p);
+                    block_changed = true;
+                }
+                (usize::from(locked) << 1) | usize::from(want_out)
+            }
+            TickNodeKind::Trapdoor => {
+                let want_p = if want_out { "true" } else { "false" };
+                let want_o = if locked { "true" } else { "false" };
+                let d = Descriptor::parse(&target_str);
+                if d.get("powered") != Some(want_p) {
+                    target_str = d.with("powered", want_p);
+                    block_changed = true;
+                }
+                let d2 = Descriptor::parse(&target_str);
+                if d2.get("open") != Some(want_o) {
+                    target_str = d2.with("open", want_o);
+                    block_changed = true;
+                }
+                (usize::from(locked) << 1) | usize::from(want_out)
+            }
+            TickNodeKind::WireProbe | TickNodeKind::Wall { .. } => return 0,
+        };
+
+        let target_sid = if block_changed {
+            let new_sid = sim
+                .registry()
+                .get(&target_str)
+                .or_else(|| sim.registry_mut().intern(&target_str).ok());
+            if let Some(ns) = new_sid {
+                sim.world_mut().set(pos, ns);
+                count += 1;
+                ns
+            } else {
+                sid
+            }
+        } else {
+            sid
+        };
+        let raw = sid.raw() as usize;
+        if raw < self.targets.len() {
+            self.targets[raw][slot] = target_sid.raw();
+        }
+        if sim.registry().len() > self.flags.len() {
+            self.ensure_synced(sim, &[], &[], 0);
+        }
+        count
+    }
+}
+
+impl TickGraph {
 
     /// Every original gate `(pos, GateRef)` for full-schematic inspection/verification.
     pub fn all_gates(&self) -> &[(Pos, GateRef)] {
